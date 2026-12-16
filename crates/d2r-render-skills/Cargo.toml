@@ -34,6 +34,7 @@ glam.workspace = true
 bytemuck.workspace = true
 png.workspace = true
 d2r-assets = { path = "../d2r-assets" }
+d2-mod.workspace = true
 d2r-audio = { path = "../d2r-audio", optional = true }
 # In-game overlay UI framework (pause menu, options window) in map-viewer.
 d2r-ui = { path = "../d2r-ui", features = ["gpu"], optional = true }
@@ -52,6 +53,10 @@ d2r-map = { path = "../d2r-map" }
 # optional DLSS Neural Rendering owner (official NGX SDK supplied at build time via D2R_NGX_SDK).
 d2r-ngx-nr = { path = "../d2r-ngx-nr", optional = true }
 d2r-ngx-sr = { path = "../d2r-ngx-sr", optional = true }
+
+[[bin]]
+name = "particle-pack-census"
+path = "src/bin/particle-pack-census.rs"
 
 [features]
 # Allows the crossing fixture to retain the authored start piece's render frame.
