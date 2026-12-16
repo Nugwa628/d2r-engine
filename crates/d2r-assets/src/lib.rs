@@ -17,6 +17,7 @@ pub mod prepared_bundle;
 pub mod model;
 pub mod pool;
 pub mod skeleton;
+pub mod skill_identity;
 pub mod source;
 pub mod sprite;
 pub mod stop; // start: process-wide stop request seen by library loops

@@ -7,6 +7,8 @@ extern crate d2r_shader_client as d2r_shader_iridia;
 #[cfg(feature = "shader-client")]
 extern crate d2r_shader_client as d2r_iridia_terrain;
 pub use d2r_render_scene::*;
+/// Retail-row identity of skill ids (`retail(id)`, `SkillIdentity`) for the ID-keyed presenters.
+pub use d2r_assets::skill_identity;
 
 #[cfg(test)]
 mod actor_tests;

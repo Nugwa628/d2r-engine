@@ -146,6 +146,11 @@ pub fn on() -> bool {
     crate::classes::on()
 }
 
+/// Whether skill `id` still carries its retail rows, so the hardcoded presentation of that id applies.
+fn retail(id: u32) -> bool {
+    d2r_assets::skill_identity::retail(id)
+}
+
 /// A start-class request enables the extended skill-test HUD and replay controls.
 pub fn skill_test() -> bool {
     on() && std::env::var(crate::classes::START_ENV).is_ok_and(|v| !v.trim().is_empty())
@@ -234,18 +239,19 @@ pub fn status(skill: u32) -> Option<String> {
 
 /// Unhandled class hit callbacks cannot fall through to generic test damage.
 pub fn unsupported_hit(skill: u32, handler: u16) -> bool {
-    if matches!(skill, holy_bolt::ID | fist_of_heavens::ID) && handler == holy_bolt::HIT {
+    let retail = retail(skill);
+    if retail && matches!(skill, holy_bolt::ID | fist_of_heavens::ID) && handler == holy_bolt::HIT {
         return !holy_bolt::installed();
     }
-    if skill == volcano::ID {
+    if retail && skill == volcano::ID {
         // The client-only fire overlay shares the parent and pool collision type. Volcano needs
         // distinct source receivers before any of the three can use the generic damage path.
         return true;
     }
-    if skill == bone_spirit::ID {
+    if retail && skill == bone_spirit::ID {
         return true; // Do7/Hit10 has a bound-unit check in its own flight.
     }
-    if skill == molten_boulder::ID && matches!(handler, 47 | 48) {
+    if retail && skill == molten_boulder::ID && matches!(handler, 47 | 48) {
         return true; // The Boulder ticker owns these contacts and the continuation.
     }
     handler != 0 && d2r_game::missile_unit_hit::known_srv_hit_return(handler, 1).is_none()
@@ -253,7 +259,7 @@ pub fn unsupported_hit(skill: u32, handler: u16) -> bool {
 }
 
 pub(crate) fn skip_generic_contacts(skill: u32, missile: &str) -> bool {
-    matches!((skill, missile),
+    retail(skill) && matches!((skill, missile),
         (molten_boulder::ID, molten_boulder::FRAGMENT) | (blessed_hammer::ID, blessed_hammer::MISSILE))
 }
 
@@ -309,15 +315,19 @@ pub fn timelines(skill: u32) -> Option<Arc<Value>> {
 /// The HD clip rate of a transformed melee strike cast by the actor
 /// of `entity` (None = rate 1), and why.
 pub fn transformed_action_rate(skill: u32, entity: &str, clip: &str, clip_s: f32) -> Option<(f32, String)> {
+    if !retail(skill) {
+        return None;
+    }
     transformed_melee::action_rate(skill, entity, clip, clip_s)
 }
 
 /// A class state can use a legacy cast action when its installed HD clip names no release point.
 pub fn state_action(skill: u32, clip: &str, clip_s: f32) -> Option<(cast::Release, String)> {
-    if skill == blessed_hammer::ID {
+    let retail = retail(skill);
+    if retail && skill == blessed_hammer::ID {
         return blessed_hammer::release(clip, clip_s);
     }
-    if skill == shock_wave::ID {
+    if retail && skill == shock_wave::ID {
         return shock_wave::release(clip, clip_s);
     }
     if rabies_waits_for_carrier(skill) {
@@ -326,13 +336,13 @@ pub fn state_action(skill: u32, clip: &str, clip_s: f32) -> Option<(cast::Releas
     // The Whirlwind clip names no release point. SKILLS_SrvSt38_Whirlwind is the skill's
     // start function (redivivus SkillBar.cpp, legacy code reconstruction): the state and its overlay begin at the
     // action start. `D2R_BARB_STATE=0` restores the withhold.
-    if skill == 151 && clip.ends_with("_whirlwind") && crate::map_particles::castapi::state::barb_state::on() {
+    if retail && skill == 151 && clip.ends_with("_whirlwind") && crate::map_particles::castapi::state::barb_state::on() {
         return Some((cast::Release { time: 0.0, bone: String::new(), offset: [0.; 3] },
             format!("{clip}: SKILLS_SrvSt38_Whirlwind sets the state at the action start (redivivus SkillBar.cpp, legacy code reconstruction); no release point needed")));
     }
     // The Druid ports (registry and class skills) take the installed strike release on a form
     // clip, else the legacy AnimData action tag of the clip's mode (the Druid HD clips name no release point).
-    if crate::map_particles::castapi::druid::registry_skill(skill).is_some() || (class_skill(skill).is_some() && transformed_melee::form_strike_release(skill, clip, clip_s).is_some()) {
+    if retail && (crate::map_particles::castapi::druid::registry_skill(skill).is_some() || (class_skill(skill).is_some() && transformed_melee::form_strike_release(skill, clip, clip_s).is_some())) {
         return transformed_melee::form_strike_release(skill, clip, clip_s)
             .or_else(|| sequence_step_release(skill, clip, clip_s))
             .or_else(|| timing::for_state(skill, clip, clip_s))
@@ -340,18 +350,14 @@ pub fn state_action(skill: u32, clip: &str, clip_s: f32) -> Option<(cast::Releas
     }
     // move / ord29: Grim Ward (150, client do 41), Find Potion (131, client do 38), Find Item (142, client do 40)
     // run at the Barbarian SC action frame (`BASC<STANCE>`, tick 9).
-    if grim_ward::skill(skill).is_some() {
+    if retail && grim_ward::skill(skill).is_some() {
         return timing::sc_action("bar", clip, clip_s);
     }
     // Charged Strike's client do 19 runs at the A1 action frame (the Amazon melee clips name no release point).
-    if let Some(r) = amazon::release(skill, clip, clip_s) {
-        return Some(r);
-    }
-    if let Some(r) = paladin::release(skill, clip, clip_s) {
-        return Some(r);
-    }
-    if let Some(r) = warlock_blades::release(skill, clip, clip_s) {
-        return Some(r);
+    if retail {
+        if let Some(r) = amazon::release(skill, clip, clip_s).or_else(|| paladin::release(skill, clip, clip_s)).or_else(|| warlock_blades::release(skill, clip, clip_s)) {
+            return Some(r);
+        }
     }
     class_skill(skill)?;
     timing::for_state(skill, clip, clip_s)
@@ -527,6 +533,7 @@ pub(crate) fn standard_routed(source: &str) -> bool {
 /// A skill whose plan an Amazon / Assassin port supplies (its table-chain refusal is void).
 pub(crate) fn port(skill: u32) -> bool {
     on()
+        && retail(skill)
         && (amazon::skill(skill).is_some()
             || assassin::skill(skill).is_some()
             || paladin::skill(skill).is_some()
@@ -536,15 +543,8 @@ pub(crate) fn port(skill: u32) -> bool {
             || matches!(skill, grim_ward::FIND_POTION | grim_ward::FIND_ITEM))
 }
 
-/// The class state skills read at the last [`class_plans`] (skill id -> skill; leaked once per id: a bounded
-/// set of table rows, the registry hands out `&'static`).
-static STATES: Mutex<BTreeMap<u32, &'static ClassState>> = Mutex::new(BTreeMap::new());
-
-/// The class state skill `skill` in the skill-test mode.
-pub fn class_skill(skill: u32) -> Option<&'static dyn CastSkill> {
-    if !on() {
-        return None;
-    }
+/// The retail class skills with a hardcoded presentation.
+fn hardcoded_class_skill(skill: u32) -> Option<&'static dyn CastSkill> {
     if skill == shock_wave::ID {
         return Some(&shock_wave::SKILL);
     }
@@ -609,12 +609,29 @@ pub fn class_skill(skill: u32) -> Option<&'static dyn CastSkill> {
     if let Some(k) = charge_overlay::skill(skill) {
         return Some(k);
     }
+    None
+}
+
+/// The class state skills read at the last [`class_plans`] (skill id -> skill; leaked once per id: a bounded
+/// set of table rows, the registry hands out `&'static`).
+static STATES: Mutex<BTreeMap<u32, &'static ClassState>> = Mutex::new(BTreeMap::new());
+
+/// The class state skill `skill` in the skill-test mode.
+pub fn class_skill(skill: u32) -> Option<&'static dyn CastSkill> {
+    if !on() {
+        return None;
+    }
+    if retail(skill) {
+        if let Some(k) = hardcoded_class_skill(skill) {
+            return Some(k);
+        }
+    }
     let k: &'static ClassState = *STATES.lock().ok()?.get(&skill)?;
     Some(k)
 }
 
 pub fn rabies_waits_for_carrier(skill: u32) -> bool {
-    skill == rabies_visual::ID && on() && rabies_visual::ready()
+    retail(skill) && skill == rabies_visual::ID && on() && rabies_visual::ready()
 }
 
 pub(crate) fn rabies_ticker_pending() -> bool {
@@ -622,11 +639,11 @@ pub(crate) fn rabies_ticker_pending() -> bool {
 }
 
 pub fn is_transformed_melee(skill: u32) -> bool {
-    transformed_melee::Skill::from_id(skill).is_some()
+    retail(skill) && transformed_melee::Skill::from_id(skill).is_some()
 }
 
 pub fn begin_transformed_melee(skill: u32, form: &str, clip: &str, clip_s: f32, caster: [f32; 3], target: [f32; 3]) {
-    if let Some(skill) = transformed_melee::Skill::from_id(skill) {
+    if let Some(skill) = transformed_melee::Skill::from_id(skill).filter(|_| retail(skill)) {
         transformed_melee::begin(skill, form, clip, clip_s, caster, target);
     }
 }
@@ -636,21 +653,21 @@ pub fn interrupt_fury() {
 }
 
 pub fn is_basic_shout(skill: u32) -> bool {
-    matches!(skill, basic_shout::WAR_CRY | battle_cry::ID)
+    retail(skill) && matches!(skill, basic_shout::WAR_CRY | battle_cry::ID)
 }
 
 pub fn is_class_ring(skill: u32) -> bool {
-    is_basic_shout(skill) || skill == poison_nova::ID
+    is_basic_shout(skill) || (retail(skill) && skill == poison_nova::ID)
 }
 
 pub(crate) const BATTLE_CRY_HIT: u16 = battle_cry::HIT_FUNC;
 
 pub(crate) fn battle_cry_contact(skill: u32, missile_id: i32) -> bool {
-    skill == battle_cry::ID && missile_id == battle_cry::MISSILE_ID && battle_cry::source().is_some()
+    retail(skill) && skill == battle_cry::ID && missile_id == battle_cry::MISSILE_ID && battle_cry::source().is_some()
 }
 
 pub(crate) fn uses_delayed_release(skill: u32) -> bool {
-    on() && match skill {
+    on() && retail(skill) && match skill {
         battle_cry::ID => battle_cry::source().is_some(),
         poison_nova::ID => poison_nova::source().is_some(),
         bone_armor::ID => bone_armor::ready(),
@@ -668,14 +685,14 @@ pub(crate) fn uses_delayed_release(skill: u32) -> bool {
 /// Delayed-release skills whose connected visual is driven strictly by server state/summon packets
 /// (or a dedicated warcry ring) rather than `attach_other` cast presentation.
 pub(crate) fn connected_server_only(skill: u32) -> bool {
-    matches!(
+    retail(skill) && matches!(
         skill,
         battle_cry::ID | bone_armor::ID | holy_shield::ID | poison_dagger::ID | 78 | 88 | crate::classes::BIND_DEMON
     )
 }
 
 pub fn class_ring_travel_from_release(skill: u32, missile: &str) -> bool {
-    on() && matches!((skill, missile),
+    on() && retail(skill) && matches!((skill, missile),
         (basic_shout::WAR_CRY, basic_shout::MISSILE) | (battle_cry::ID, battle_cry::MISSILE)
             | (poison_nova::ID, poison_nova::MISSILE) | (poison_explosion::ID, poison_explosion::CLOUD)
             | (molten_boulder::ID, molten_boulder::EMERGE) | (blessed_hammer::ID, blessed_hammer::MISSILE))
@@ -694,6 +711,9 @@ pub fn class_ring_travel_from_release(skill: u32, missile: &str) -> bool {
 }
 
 pub(crate) fn action_projectile_class(skill: u32) -> Option<&'static str> {
+    if !retail(skill) {
+        return None;
+    }
     match skill {
         // CL1.skill-8: Inner Sight's SrvDo006 and its rank charge wait for the Amazon SC release point.
         inner_sight::ID if inner_sight::on() => Some("ama"),
@@ -723,6 +743,9 @@ pub(crate) fn action_projectile_class(skill: u32) -> Option<&'static str> {
 }
 
 pub fn action_projectile_cost(skill: u32) -> Result<i32, &'static str> {
+    if !retail(skill) {
+        return Err("missing action projectile mana cost");
+    }
     match skill {
         inner_sight::ID => inner_sight::release_cost256(),
         teeth::ID => teeth::release_cost256(),
@@ -752,11 +775,14 @@ pub fn action_projectile_cost(skill: u32) -> Result<i32, &'static str> {
 
 /// Skills opting into the accepted actor action's live release marker.
 pub(crate) fn uses_actor_release(skill: u32) -> bool {
-    skill == fire_ball::ID && fire_ball::on()
+    retail(skill) && skill == fire_ball::ID && fire_ball::on()
 }
 
 /// A table-chain action projectile's installed charge, paid once by its release-tick build (CL1.skill-36).
 pub(crate) fn table_release_cost(skill: u32) -> Result<Option<i32>, &'static str> {
+    if !retail(skill) {
+        return Ok(None);
+    }
     if skill == fire_bolt::ID && fire_bolt::on() {
         return fire_bolt::release_cost256().map(Some);
     }
@@ -800,13 +826,13 @@ pub(crate) fn cold_lengths(skill: &str, row: &d2r_game::missile_collision::Missi
 
 /// A class skill's own SrvHit13 area radius at its cast rank; None = the shared note.
 pub(crate) fn area_radius(skill_id: u32) -> Option<std::result::Result<i32, String>> {
-    glacial_spike::area_radius(skill_id)
+    retail(skill_id).then(|| glacial_spike::area_radius(skill_id)).flatten()
 }
 
 /// A class skill's own SrvHit13 freeze / cold length at its cast rank; None = the
 /// shared note.
 pub(crate) fn area_length(skill_id: u32) -> Option<crate::map_particles::hitend::AreaLength> {
-    glacial_spike::area_length(skill_id)
+    retail(skill_id).then(|| glacial_spike::area_length(skill_id)).flatten()
 }
 
 /// Whether the live pool covers a table-chain release charge (a refusal is receipted in sweeps).
@@ -822,7 +848,7 @@ pub(crate) fn table_release_affordable(skill: u32, cost256: i32) -> bool {
 /// Charge a table-chain release once after its missiles were built (receipted in sweeps).
 pub(crate) fn table_release_pay(skill: u32, cost256: i32) -> bool {
     // CL1.skill-54: a Teleport release holds its cost for the jump (LEGACY: no charge when SrvDo027 returned 0).
-    if let Some(held) = teleport::hold(skill, cost256) {
+    if let Some(held) = teleport::hold(skill, cost256).filter(|_| retail(skill)) {
         return held;
     }
     let Some((before, after, paid)) = crate::map_player_hit::spend_player_mana(cost256) else { return false };
@@ -832,7 +858,7 @@ pub(crate) fn table_release_pay(skill: u32, cost256: i32) -> bool {
         }));
     }
     // CL1.skill-51: a paid Fire Wall release starts its skill delay (LEGACY ExecuteSkill SetDelay after the costs).
-    if paid && skill == fire_wall::ID {
+    if paid && retail(skill) && skill == fire_wall::ID {
         fire_wall::paid(cast::clock(f64::NAN));
     }
     paid
@@ -843,7 +869,7 @@ pub(crate) fn table_release_pay(skill: u32, cost256: i32) -> bool {
 /// (SOURCE SKILLS_StartSkill: the mana check precedes SrvDo018, so a refused cast removes nothing).
 pub(crate) fn ends_running_now(skill: u32, part: &crate::runcast::Part) -> bool {
     // CL1.skill-50: Shiver Armor is the same SrvDo018 defensive buff (the paid release ends the running armour).
-    if (skill == frozen_armor::ID && frozen_armor::on()) || (skill == shiver_armor::ID && shiver_armor::on()) {
+    if retail(skill) && ((skill == frozen_armor::ID && frozen_armor::on()) || (skill == shiver_armor::ID && shiver_armor::on())) {
         return frozen_armor::ends_running_at(part);
     }
     !part.release()
@@ -853,11 +879,11 @@ pub(crate) fn action_projectile_ticker(skill: u32) -> bool {
     // CL1.skill-40: Frozen Armor's state, defence and hit watch start at the paid release tick.
     // CL1.skill-42: Static Field's one aura pass (the sorclight ticker) starts at the paid release tick.
     // CL1.skill-50: Shiver Armor's state, defence and hit watch start at the paid release tick, as Frozen Armor.
-    skill == molten_boulder::ID || (skill == frozen_armor::ID && frozen_armor::on()) || (skill == shiver_armor::ID && shiver_armor::on()) || (skill == static_field::ID && static_field::on())
+    retail(skill) && (skill == molten_boulder::ID || (skill == frozen_armor::ID && frozen_armor::on()) || (skill == shiver_armor::ID && shiver_armor::on()) || (skill == static_field::ID && static_field::on()))
 }
 
 pub fn shout_vocal(class: &str, skill: u32, sound: &str, delay: i64) -> bool {
-    on() && (war_cry_presentation::vocal_ready(class, skill, sound, delay)
+    on() && retail(skill) && (war_cry_presentation::vocal_ready(class, skill, sound, delay)
         || battle_cry_presentation::vocal_ready(class, skill, sound, delay))
 }
 
@@ -877,7 +903,9 @@ impl GolemAura {
             Self::HolyFire => (102, "paladin_aura_holyfire"),
             Self::IronThorns => (90, "paladin_aura_thorns"),
         };
-        ring_presentation::queue_state_sound((skill, id, at, sound));
+        if retail(skill) {
+            ring_presentation::queue_state_sound((skill, id, at, sound));
+        }
     }
 }
 
@@ -891,14 +919,17 @@ pub(crate) fn life_tap_healed(
 }
 
 pub fn is_weaken(skill: u32) -> bool {
-    skill == weaken::ID
+    retail(skill) && skill == weaken::ID
 }
 
 pub fn is_stat_curse(skill: u32) -> bool {
-    weaken::contains(skill)
+    retail(skill) && weaken::contains(skill)
 }
 
 pub fn check_stat_curse_aim(skill: u32, origin: [f32; 3], target: [f32; 3]) -> Result<(), &'static str> {
+    if !retail(skill) {
+        return Ok(());
+    }
     weaken::can_start(skill, origin, target)
 }
 
@@ -919,7 +950,9 @@ pub fn begin_stat_curse(
     target: [f32; 3],
     victim: Option<crate::corpse::LivingHandle>,
 ) {
-    weaken::begin(skill, clip, clip_s, origin, target, victim);
+    if retail(skill) {
+        weaken::begin(skill, clip, clip_s, origin, target, victim);
+    }
 }
 
 pub fn cancel_pending_shout() {
@@ -933,7 +966,9 @@ pub fn cancel_pending_shout() {
 }
 
 pub fn begin_basic_shout(skill: u32, clip: &str, clip_s: f32) {
-    basic_shout::begin(skill, clip, clip_s);
+    if retail(skill) {
+        basic_shout::begin(skill, clip, clip_s);
+    }
 }
 
 pub fn tick_basic_shout(caster: Option<[f32; 3]>, action: Option<&str>) {
@@ -1076,14 +1111,15 @@ pub fn selected_aura() -> u32 {
 pub fn assign_right_skill(selected: Option<u32>, paladin: bool) -> Option<u32> {
     let entry = select_aura(selected);
     let aura = aura::selected();
-    prayer::select(paladin && aura == prayer::ID);
-    sanctuary::pulse::select(paladin && aura == sanctuary::ID);
-    damage_aura::select(paladin.then_some(aura));
+    let retail = retail(aura);
+    prayer::select(paladin && retail && aura == prayer::ID);
+    sanctuary::pulse::select(paladin && retail && aura == sanctuary::ID);
+    damage_aura::select((paladin && retail).then_some(aura));
     entry
 }
 
 fn concentration_damage(aura: u32, rank: i32) -> i32 {
-    if aura != crate::classfx::aura::CONCENTRATION {
+    if !retail(aura) || aura != crate::classfx::aura::CONCENTRATION {
         return 0;
     }
     let state = STATES.lock().ok().and_then(|states| states.get(&aura).copied());
@@ -1235,8 +1271,9 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
     }
     let overlays = r(OVERLAY_TXT).map(|b| tsv_rows(&b)).unwrap_or_default();
     let states = r(STATES_TXT).map(|b| tsv_rows(&b)).unwrap_or_default();
+    let retail_row = |id: u32| skills.iter().find(|s| int(s, "*Id") == Some(id as i32)).filter(|_| retail(id));
     // CL1.skill-36: the Sorceress Fire Bolt keeps its cast plan; only its release action and charge are installed here.
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(fire_bolt::ID as i32)) {
+    if let Some(row) = retail_row(fire_bolt::ID) {
         let installed = fire_bolt::install(r, row, print);
         if print {
             println!("906 classes Fire Bolt (36, sor): {}", match installed {
@@ -1247,7 +1284,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
         }
     }
     // CL1.skill-6: Magic Arrow keeps its cast plan; its A1 release action, rank charge and hit damage are installed here.
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(magic_arrow::ID as i32)) {
+    if let Some(row) = retail_row(magic_arrow::ID) {
         let installed = magic_arrow::install(r, row, print);
         if print {
             println!("906 classes Magic Arrow (6, ama): {}", match installed {
@@ -1258,7 +1295,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
         }
     }
     // CL1.skill-7: Fire Arrow keeps its cast plan; its A1 release action, rank charge and bow hit damage are installed here.
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(fire_arrow::ID as i32)) {
+    if let Some(row) = retail_row(fire_arrow::ID) {
         let installed = fire_arrow::install(r, row, print);
         if print {
             println!("906 classes Fire Arrow (7, ama): {}", match installed {
@@ -1269,7 +1306,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
         }
     }
     // CL1.skill-47 (FROM-fireball47): Fire Ball takes the same release action and installed rank charge.
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(fire_ball::ID as i32)) {
+    if let Some(row) = retail_row(fire_ball::ID) {
         let installed = fire_ball::install(r, row, print);
         if print {
             println!("906 classes Fire Ball (47, sor): {}", match installed {
@@ -1280,7 +1317,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
         }
     }
     // CL1.skill-39: Ice Bolt takes the same release action and installed charge; its chill length follows the rank.
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(ice_bolt::ID as i32)) {
+    if let Some(row) = retail_row(ice_bolt::ID) {
         let installed = ice_bolt::install(r, row, print);
         if print {
             println!("906 classes Ice Bolt (39, sor): {}", match installed {
@@ -1292,7 +1329,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
     }
     // CL1.skill-44: Frost Nova's ring waits for the same release action (LEGACY SrvDo022) and pays its rank charge
     // there (no start function); its chill length follows the rank.
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(frost_nova::ID as i32)) {
+    if let Some(row) = retail_row(frost_nova::ID) {
         let installed = frost_nova::install(r, row, print);
         if print {
             println!("906 classes Frost Nova (44, sor): {}", match installed {
@@ -1304,7 +1341,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
     }
     // CL1.skill-45: Ice Blast's default missile waits for the same release action (LEGACY default creation at the do
     // frame) and pays its rank charge there (no start function); its freeze length follows the rank.
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(ice_blast::ID as i32)) {
+    if let Some(row) = retail_row(ice_blast::ID) {
         let installed = ice_blast::install(r, row, print);
         if print {
             println!("906 classes Ice Blast (45, sor): {}", match installed {
@@ -1316,7 +1353,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
     }
     // CL1.skill-55: Glacial Spike's default missile waits for the same release action (LEGACY default creation at the
     // do frame) and pays its rank charge there (no start function); its SrvHit13 radius and freeze length follow the rank.
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(glacial_spike::ID as i32)) {
+    if let Some(row) = retail_row(glacial_spike::ID) {
         let installed = glacial_spike::install(r, row, print);
         if print {
             println!("906 classes Glacial Spike (55, sor): {}", match installed {
@@ -1328,7 +1365,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
     }
     // CL1.skill-46: Blaze (sorcfire castapi port) waits for the same release action (LEGACY SrvDo023 at the do
     // frame), pays its rank charge there and takes one state per caster at the rank (trail, flame life, velocity).
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(blaze::ID as i32)) {
+    if let Some(row) = retail_row(blaze::ID) {
         let installed = blaze::install(r, row, print);
         if print {
             println!("906 classes Blaze (46, sor): {}", match installed {
@@ -1340,7 +1377,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
     }
     // CL1.skill-48: Nova's ring waits for the same release action (LEGACY SrvDo022) and pays its rank charge there (no
     // start function); its lightning damage and radial contacts already take the installed rows at the rank.
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(nova::ID as i32)) {
+    if let Some(row) = retail_row(nova::ID) {
         let installed = nova::install(r, row, print);
         if print {
             println!("906 classes Nova (48, sor): {}", match installed {
@@ -1353,7 +1390,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
     // CL1.skill-49: Lightning's default bolt waits for the same release action (LEGACY default creation at the do
     // frame) and pays its rank charge there (no start function); its beam damage and contacts already take the
     // installed rows at the rank.
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(lightning::ID as i32)) {
+    if let Some(row) = retail_row(lightning::ID) {
         let installed = lightning::install(r, row, print);
         if print {
             println!("906 classes Lightning (49, sor): {}", match installed {
@@ -1366,7 +1403,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
     // CL1.skill-51: Fire Wall's wall (sorcfire castapi port) waits for the same release action (LEGACY SrvDo024 at
     // the do frame), pays its rank charge there (no start function, none at a town target), takes the maker Range at
     // the rank and starts the localdelay skill delay.
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(fire_wall::ID as i32)) {
+    if let Some(row) = retail_row(fire_wall::ID) {
         let installed = fire_wall::install(r, row, print);
         if print {
             println!("906 classes Fire Wall (51, sor): {}", match installed {
@@ -1379,7 +1416,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
     // CL1.skill-53: Chain Lightning's chain (sorclight castapi port) waits for the same release action (LEGACY
     // SrvDo026 at the do frame), pays its rank charge there (no start function) and takes the calc1 jump budget at the
     // rank; target order, contacts and table damage stay the port's.
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(chain_lightning::ID as i32)) {
+    if let Some(row) = retail_row(chain_lightning::ID) {
         let installed = chain_lightning::install(r, row, print);
         if print {
             println!("906 classes Chain Lightning (53, sor): {}", match installed {
@@ -1391,7 +1428,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
     }
     // CL1.skill-54: Teleport's move (casteronly + teleport_rules) waits for the same release action (LEGACY SrvDo027
     // at the do frame), checks its rank charge there and pays it only for a placed jump; town presses are refused.
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(teleport::ID as i32)) {
+    if let Some(row) = retail_row(teleport::ID) {
         let installed = teleport::install(row, print);
         if print {
             println!("906 classes Teleport (54, sor): {}", match installed {
@@ -1403,7 +1440,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
     }
     // CL1.skill-38: Charged Bolt (approved castapi port) takes the same release action and installed rank charge;
     // its bolt count follows the rank through the chargedbolt plan HOOK.
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(charged_bolt::ID as i32)) {
+    if let Some(row) = retail_row(charged_bolt::ID) {
         let installed = charged_bolt::install(r, row, print);
         if print {
             println!("906 classes Charged Bolt (38, sor): {}", match installed {
@@ -1415,7 +1452,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
     }
     // CL1.skill-8: Inner Sight keeps its target-state plan (overlay); its SC release action, rank charge, rank length
     // and radius and the target defence reduction are installed here.
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(inner_sight::ID as i32)) {
+    if let Some(row) = retail_row(inner_sight::ID) {
         let installed = inner_sight::install(r, row, print);
         if print {
             println!("906 classes Inner Sight (8, ama): {}", match installed {
@@ -1427,7 +1464,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
     }
     // CL1.skill-40: Frozen Armor takes the same release action and installed charge; its state length, defence percent
     // and attacker freeze follow the rank (sorccold state chain HOOKs, Seam A defence HOOK).
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(frozen_armor::ID as i32)) {
+    if let Some(row) = retail_row(frozen_armor::ID) {
         let installed = frozen_armor::install(r, row, print);
         if print {
             println!("906 classes Frozen Armor (40, sor): {}", match installed {
@@ -1439,7 +1476,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
     }
     // CL1.skill-50: Shiver Armor takes the same release action and installed charge; its state length, defence percent
     // and attackedinmelee cold length follow the rank (the Frozen Armor sorccold HOOKs dispatch to it).
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(shiver_armor::ID as i32)) {
+    if let Some(row) = retail_row(shiver_armor::ID) {
         let installed = shiver_armor::install(r, row, print);
         if print {
             println!("906 classes Shiver Armor (50, sor): {}", match installed {
@@ -1451,7 +1488,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
     }
     // CL1.skill-41: Inferno's requests (startmana unless the state holds, the charge at the press and per held game
     // frame, empty-mana pause and retry), get-hit interrupt, state window, rank range and Warmth synergy damage.
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(inferno::ID as i32)) {
+    if let Some(row) = retail_row(inferno::ID) {
         let installed = inferno::install(row, print);
         if print {
             println!("906 classes Inferno (41, sor): {}", match installed {
@@ -1463,7 +1500,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
     }
     // CL1.skill-42: Static Field takes the same release action and installed charge; its radius follows the rank and
     // its floor the selected difficulty (sorclight ticker HOOKs).
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(static_field::ID as i32)) {
+    if let Some(row) = retail_row(static_field::ID) {
         let installed = static_field::install(r, row, print);
         if print {
             println!("906 classes Static Field (42, sor): {}", match installed {
@@ -1475,7 +1512,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
     }
     // CL1.skill-43: Telekinesis starts on the pressed hostile (LEGACY SrvSt12 range, hostility, town) and pays its
     // installed charge when the press is accepted; the sorclight hit, roll and knockback land on that unit.
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(telekinesis::ID as i32)) {
+    if let Some(row) = retail_row(telekinesis::ID) {
         let installed = telekinesis::install(row, print);
         if print {
             println!("906 classes Telekinesis (43, sor): {}", match installed {
@@ -1486,7 +1523,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
         }
     }
     // CL1.skill-10: Amazon Jab runs its three SrvDo007 hits with the mounted spear on the classic sequence points (jab::tick).
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(jab::ID as i32)) {
+    if let Some(row) = retail_row(jab::ID) {
         let installed = jab::install(r, row, print);
         if print {
             println!("906 classes Jab (10, ama): {}", match installed {
@@ -1497,7 +1534,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
         }
     }
     // CL1.skill-37: the Sorceress Warmth passive feeds manarecoverybonus into the live pool's classic frame regen.
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(warmth::ID as i32)) {
+    if let Some(row) = retail_row(warmth::ID) {
         let installed = warmth::install(row, print);
         if print {
             println!("906 classes Warmth (37, sor): {}", match installed {
@@ -1511,7 +1548,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
         }
     }
     // CL1.skill-9: the Amazon Critical Strike passive rolls on the Magic Arrow / Fire Arrow hits (magic_arrow::roll_arrow).
-    if let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(critical_strike::ID as i32)) {
+    if let Some(row) = retail_row(critical_strike::ID) {
         let installed = critical_strike::install(row, print);
         if print {
             println!("906 classes Critical Strike (9, ama): {}", match installed {
@@ -1528,7 +1565,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
     let mut war_cry_travel = None;
     let mut warcry_rings = Vec::new(); // The other warcries' client rings
     // Regular Attack (skill 0, common skill with empty charclass) launches arrow/bolt models on bow/xbow attacks.
-    if let Some(k) = amazon::skill(amazon::ATTACK) {
+    if let Some(k) = amazon::skill(amazon::ATTACK).filter(|_| retail(amazon::ATTACK)) {
         let plan = k.plan(r);
         let status = match &plan {
             Ok(plan) => format!("regular bow/crossbow attack model missile ({})", plan.missile),
@@ -1544,8 +1581,9 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             continue;
         }
         let Some(row) = skills.iter().find(|s| int(s, "*Id") == Some(id as i32)) else { continue };
+        let hard = retail(id);
         // The Druid castapi ports keep their registry plan (their D2R_*1300=0 returns the class path).
-        if class == "dru" {
+        if hard && class == "dru" {
             if let Some(k) = crate::map_particles::castapi::druid::registry_skill(id).or_else(|| spirit_aura_overlay::skill(id)) {
                 let plan = k.plan(r);
                 lines.push((id, format!("{name} ({id}, {class}): {}", match &plan {
@@ -1557,7 +1595,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             }
         }
         #[cfg(feature = "map-viewer")]
-        if id == 97 && class == "pal" {
+        if hard && id == 97 && class == "pal" {
             let plan = paladin_might::stun_overlay::plan(r, &states, &overlays, print);
             lines.push((id, format!("Smite (97, pal): {}", match &plan {
                 Ok(p) => p.program.clone(), Err(e) => format!("stun overlay unavailable ({e})"),
@@ -1567,19 +1605,19 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             continue;
         }
         #[cfg(feature = "map-viewer")]
-        if id == 116 && class == "pal" {
+        if hard && id == 116 && class == "pal" {
             let plan = paladin_might::stun_overlay::conversion_plan(r, &states, &overlays, print);
             lines.push((id, format!("{name} (116, pal): equipped melee, timed allied target; overlay {:?}", plan.as_ref().map(|p| &p.program))));
             out.push((paladin_might::stun_overlay::CONVERSION_KEY, plan));
             out.push((id, Err("Conversion requires an equipped melee weapon and a living hostile".into())));
             continue;
         }
-        if class == "nec" && matches!(id, 78 | 88) {
+        if hard && class == "nec" && matches!(id, 78 | 88) {
             lines.push((id, format!("{name} ({id}, {class}): stationary Bone Wall actor at the source action")));
             out.push((id, Ok(clip_plan(id, &name, "", 0.))));
             continue;
         }
-        if id == poison_explosion::ID && class == "nec" {
+        if hard && id == poison_explosion::ID && class == "nec" {
             let plan = poison_explosion::plan(r, row, print);
             lines.push((id, format!("{name} ({id}, {class}): {}", match &plan {
                 Ok(_) => "corpse action, eight poison cloud missiles and client smoke puffs".into(),
@@ -1588,7 +1626,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             out.push((id, plan));
             continue;
         }
-        if id == holy_shield::ID && class == "pal" {
+        if hard && id == holy_shield::ID && class == "pal" {
             #[cfg(feature = "map-viewer")]
             out.push((holy_shield::visual::PACK_KEY, holy_shield::visual::plan(r, print)));
             let plan = holy_shield::load(r, row, &states, print);
@@ -1599,7 +1637,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             out.push((id, plan));
             continue;
         }
-        if id == bone_armor::ID && class == "nec" {
+        if hard && id == bone_armor::ID && class == "nec" {
             let plan = bone_armor::load(r, row, &states, &overlays, print);
             let status = match &plan {
                 Ok(plan) if !plan.program.is_empty() => format!("physical absorb pool with {}", plan.program),
@@ -1610,7 +1648,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             out.push((id, plan));
             continue;
         }
-        if id == 74 && class == "nec" {
+        if hard && id == 74 && class == "nec" {
             let plan = corpse_explosion::plan(r, row, print);
             lines.push((id, format!("{name} ({id}, {class}): {}", match &plan {
                 Ok(plan) => format!("armed death handle, primary {}, {} supplemental layers", plan.program, plan.subs.len()),
@@ -1619,7 +1657,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             out.push((id, plan));
             continue;
         }
-        if id == bone_spear::ID && class == "nec" {
+        if hard && id == bone_spear::ID && class == "nec" {
             let plan = bone_spear::plan(r);
             let status = match &plan {
                 Ok(plan) => format!("installed straight flight {} using the moving source owner", plan.program),
@@ -1629,7 +1667,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             out.push((id, plan));
             continue;
         }
-        if id == bone_spirit::ID && class == "nec" {
+        if hard && id == bone_spirit::ID && class == "nec" {
             let plan = bone_spirit::load(r, print);
             let status = match &plan {
                 Ok(plan) => format!("original guided travel {} with targeted live contact and terminal effect; ground replacement pending", plan.program),
@@ -1639,7 +1677,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             out.push((id, plan));
             continue;
         }
-        if id == grim_ward::ID && class == "bar" {
+        if hard && id == grim_ward::ID && class == "bar" {
             // Client do 41 (Grim Ward totem port); the table chain would withhold srvdofunc 75
             let plan = grim_ward::SKILL.plan(r);
             let status = match &plan {
@@ -1650,7 +1688,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             out.push((id, plan));
             continue;
         }
-        if id == double_throw::ID && class == "bar" {
+        if hard && id == double_throw::ID && class == "bar" {
             // One thrown weapon per hand release; the table chain would withhold srvdofunc 74
             let plan = double_throw::SKILL.plan(r);
             let status = match &plan {
@@ -1663,6 +1701,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
         }
         // The client do ports; the table chain would withhold their srvdofunc.
         let port = match class.as_str() {
+            _ if !hard => None,
             "ama" => amazon::skill(id),
             "ass" => assassin::skill(id),
             "nec" if matches!(id, necro::RAISE_SKELETON | necro::RAISE_MAGE | necro::REVIVE) => necro::skill(id),
@@ -1683,7 +1722,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             out.push((id, plan));
             continue;
         }
-        if id == teeth::ID && class == "nec" {
+        if hard && id == teeth::ID && class == "nec" {
             let plan = teeth::load(r, row, print);
             let status = match &plan {
                 Ok(plan) => format!("rank-dependent SrvDo008 fan {} -> {}", plan.missile, plan.program),
@@ -1693,7 +1732,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             out.push((id, plan));
             continue;
         }
-        if id == ELDRITCH_BLAST && class == "war" {
+        if hard && id == ELDRITCH_BLAST && class == "war" {
             let plan = EldritchBlast::read(r, row, &states, &overlays).map(|blast| {
                 let top = plan_of_buff(&blast.assets);
                 register_state(id, ClassStatePlan::EldritchBlast(blast));
@@ -1707,7 +1746,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             out.push((id, plan));
             continue;
         }
-        if id == crate::classes::BIND_DEMON && class == "war" {
+        if hard && id == crate::classes::BIND_DEMON && class == "war" {
             let plan = bind_demon_plan(r, row, &overlays);
             let status = match &plan {
                 Ok(_) => format!("original opening prgoverlay {BIND_DEMON_OVERLAY}"),
@@ -1717,7 +1756,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             out.push((id, plan));
             continue;
         }
-        if id == shock_wave::ID && class == "dru" {
+        if hard && id == shock_wave::ID && class == "dru" {
             let plan = shock_wave::load(r, row, print);
             lines.push((id, format!("{name} ({id}, {class}): {}", match &plan {
                 Ok(plan) => format!("SrvDo008 missile fan {} -> {}", plan.missile, plan.program),
@@ -1726,7 +1765,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             out.push((id, plan));
             continue;
         }
-        if class == "dru" {
+        if hard && class == "dru" {
             if let Some(skill) = transformed_melee::Skill::from_id(id) {
                 let plan = transformed_melee::load(skill, r, row, &skills, &states, print);
                 if id == rabies_visual::ID && plan.is_ok() {
@@ -1767,11 +1806,11 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
         }
         if aura::is_aura_row(row) {
             #[cfg(feature = "map-viewer")]
-            if print && id == prayer::ID && class == "pal" {
+            if print && hard && id == prayer::ID && class == "pal" {
                 prayer::install(r, row);
             }
             #[cfg(feature = "map-viewer")]
-            if id == sanctuary::ID && class == "pal" {
+            if hard && id == sanctuary::ID && class == "pal" {
                 let part = sanctuary::plan(r, row, &states, print);
                 if print {
                     println!("906 Sanctuary client area: {:?}", part.as_ref().map(|p| (&p.missile, &p.program, p.range_frames)));
@@ -1779,11 +1818,11 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
                 out.push((sanctuary::PACK_KEY, part));
             }
             #[cfg(feature = "map-viewer")]
-            if id == 98 && class == "pal" {
+            if hard && id == 98 && class == "pal" {
                 paladin_might::install(r, row, &skills, print);
             }
             #[cfg(feature = "map-viewer")]
-            if print && damage_aura::handles(id) && class == "pal" {
+            if print && hard && damage_aura::handles(id) && class == "pal" {
                 damage_aura::install(r, row);
             }
             let plan = AuraPlan::read(r, id, &name, row, &states, &overlays).map(|aura| {
@@ -1799,7 +1838,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             continue;
         }
         let caster = class_caster(r, row, &overlays);
-        if class == "war" && crate::host_kind::cast_catalogue()
+        if hard && class == "war" && crate::host_kind::cast_catalogue()
             && matches!(id, bind_oath::ENGORGE | bind_oath::CONSUME)
         {
             // Engorge has no drawable pet layer. Consume waits for the owner's
@@ -1822,7 +1861,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             out.push((id, plan));
             continue;
         }
-        if let Some(hex) = Hex::from_skill(id)
+        if let Some(hex) = Hex::from_skill(id).filter(|_| hard)
             && class == "war" && crate::host_kind::cast_catalogue()
         {
             let plan = buff_assets(r, id, row, &states, &overlays, &caster, (0, String::new()))
@@ -1840,7 +1879,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             out.push((id, plan));
             continue;
         }
-        if id == psychic_ward::ID && class == "war" && crate::host_kind::cast_catalogue() {
+        if hard && id == psychic_ward::ID && class == "war" && crate::host_kind::cast_catalogue() {
             let plan = psychic_ward::assets(r, row, &states, &overlays, &caster).map(|buff| {
                 let top = plan_of_buff(&buff);
                 register_state(id, ClassStatePlan::PsychicWard(buff));
@@ -1854,7 +1893,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             out.push((id, plan));
             continue;
         }
-        let holy_bolt_status = if id == holy_bolt::ID && class == "pal" {
+        let holy_bolt_status = if hard && id == holy_bolt::ID && class == "pal" {
             match holy_bolt::install(r, row, print) {
                 Ok(()) => "; installed SC action and piercing magic contacts on undead and demons".to_string(),
                 Err(error) => format!("; Holy Bolt action and unit contacts WITHHELD ({error})"),
@@ -1862,7 +1901,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
         } else {
             String::new()
         };
-        if id == fist_of_heavens::ID && class == "pal" {
+        if hard && id == fist_of_heavens::ID && class == "pal" {
             let plan = fist_of_heavens::load(r, row, print);
             let status = match &plan {
                 Ok(plan) => format!("SrvDo080 target strike handofgod and SrvHit22 burst {} -> {}", plan.missile, plan.program),
@@ -1872,7 +1911,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             out.push((id, plan));
             continue;
         }
-        if id == blessed_hammer::ID && class == "pal" {
+        if hard && id == blessed_hammer::ID && class == "pal" {
             let plan = blessed_hammer::load(r, row, print);
             let status = match &plan {
                 Ok(plan) => format!("installed SC action, type-14 spiral and magic contacts for {}", plan.program),
@@ -1882,7 +1921,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             out.push((id, plan));
             continue;
         }
-        if id == molten_boulder::ID && class == "dru" {
+        if hard && id == molten_boulder::ID && class == "dru" {
             match molten_boulder::load(r, row, print) {
                 Ok(mut plan) => {
                     match &caster {
@@ -1897,7 +1936,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
                 Err(_) => {}
             }
         }
-        if id == volcano::ID && class == "dru" {
+        if hard && id == volcano::ID && class == "dru" {
             match volcano::Volcano::read(r, row) {
                 Ok(mut volcano) => {
                     match &caster {
@@ -1913,7 +1952,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
                 Err(_) => {}
             }
         }
-        if id == poison_dagger::ID && class == "nec" {
+        if hard && id == poison_dagger::ID && class == "nec" {
             let plan = poison_dagger::load(r, row, &states, &overlays, print).map(|plan| {
                 lines.push((id, format!("{name} ({id}, {class}): installed mounted dagger, original attack and poison contact")));
                 plan
@@ -1924,10 +1963,10 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             out.push((id, plan));
             continue;
         }
-        if id == basic_shout::WAR_CRY {
+        if hard && id == basic_shout::WAR_CRY {
             war_cry_travel = Some(war_cry_presentation::load(r, row, print));
         }
-        if class == "bar" && war_cry_presentation::rings_on() && war_cry_presentation::RING_SKILLS.iter()
+        if hard && class == "bar" && war_cry_presentation::rings_on() && war_cry_presentation::RING_SKILLS.iter()
             .chain(war_cry_presentation::LANDING_RINGS.iter()).any(|&(ring, _, _)| ring == id) {
             let plan = war_cry_presentation::load_ring(r, row, id, print);
             lines.push((id, format!("{name} ({id}, {class}): barb local warcry ring {}", match &plan {
@@ -1936,7 +1975,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             })));
             warcry_rings.push((0x1262_c000 + id, plan));
         }
-        if class == "bar" && id == war_cry_presentation::LEAP && war_cry_presentation::leap_dust_on() {
+        if hard && class == "bar" && id == war_cry_presentation::LEAP && war_cry_presentation::leap_dust_on() {
             let plan = war_cry_presentation::load_leap_dust(r, &overlays, print);
             lines.push((id, format!("{name} ({id}, {class}): barb landing overlay dust {}", match &plan {
                 Ok(plan) => format!("-> {} for {:.3} s (classic overlay clock; BAJumpLandPuff01)", plan.program, plan.range_s()),
@@ -1944,7 +1983,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             })));
             warcry_rings.push((0x1262_c000 + id, plan));
         }
-        if id == poison_nova::ID {
+        if hard && id == poison_nova::ID {
             let plan = poison_nova::load(r, row, print);
             lines.push((id, format!("{name} ({id}, {class}): {}", match &plan {
                 Ok(plan) => format!("SrvDo22 live poison ring, travel {}", plan.program),
@@ -1953,7 +1992,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             out.push((id, plan));
             continue;
         }
-        if id == battle_cry::ID {
+        if hard && id == battle_cry::ID {
             let plan = states.iter().find(|state| battle_cry::text(state, "state") == battle_cry::MISSILE)
                 .ok_or_else(|| "Battle Cry state row missing".to_string())
                 .and_then(|state| {
@@ -1969,8 +2008,8 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             out.push((id, plan));
             continue;
         }
-        let shout = (print && id == basic_shout::WAR_CRY).then(|| basic_shout::load(r, row));
-        if class == "nec" && necro_curse::IDS.contains(&id) {
+        let shout = (print && hard && id == basic_shout::WAR_CRY).then(|| basic_shout::load(r, row));
+        if hard && class == "nec" && necro_curse::IDS.contains(&id) {
             let client = necro_curse::CurseFx::read(r, id, &name, row);
             let target = TargetStatePlan::read(r, id, row, &states, &overlays, caster);
             let plan = if weaken::contains(id) {
@@ -2116,14 +2155,16 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
     out.extend(warcry_rings);
     // melee: Throw (2) has no charclass, so the class loop above never plans it: its potion flights and
     // their range-end hit programs (classfx::throw).
-    let throw = throw::SKILL.plan(r);
-    if print {
-        println!("906 classes class cast Throw (2): {}", match &throw {
-            Ok(p) => format!("potion flight {} -> {} (+ {} potion / hit programs)", p.missile, p.program, p.subs.len()),
-            Err(error) => format!("WITHHELD ({error})"),
-        });
+    if retail(throw::ID) {
+        let throw = throw::SKILL.plan(r);
+        if print {
+            println!("906 classes class cast Throw (2): {}", match &throw {
+                Ok(p) => format!("potion flight {} -> {} (+ {} potion / hit programs)", p.missile, p.program, p.subs.len()),
+                Err(error) => format!("WITHHELD ({error})"),
+            });
+        }
+        out.push((throw::ID, throw));
     }
-    out.push((throw::ID, throw));
     out.extend(barbarian_warcries::pack_plans(r, &skills, &states, &overlays));
     out.extend(crate::map_particles::castapi::trap::pack_plans(r));
     out.extend(crate::map_particles::castapi::andariel::pack_plans(r)); // Andariel death control programs

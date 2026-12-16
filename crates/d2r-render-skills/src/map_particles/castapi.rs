@@ -379,6 +379,9 @@ pub static REGISTRY: &[&dyn CastSkill] = &[
 
 /// The registry entry of `skill`.
 pub fn lookup_skill(skill: u32) -> Option<&'static dyn CastSkill> {
+    if !d2r_assets::skill_identity::retail(skill) {
+        return None; // A repurposed or mod-added id keeps no hardcoded presentation
+    }
     REGISTRY.iter().copied().find(|k| k.id() == skill).or_else(|| crate::classfx::class_skill(skill)) // Class state skills in the skill-test mode
 }
 

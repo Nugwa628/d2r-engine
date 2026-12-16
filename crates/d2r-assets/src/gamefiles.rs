@@ -17,6 +17,7 @@
 use crate::casc::{CascEntry, CascSource};
 use crate::gamefiles_index;
 use crate::gamefiles_index::{OverlayFile, OverlayIndex};
+use crate::skill_identity::SkillIdentity;
 use crate::{Error, Result};
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -166,6 +167,8 @@ impl MemCache {
 
 pub struct GameFiles {
     overlays: OnceLock<OverlayIndex>,
+    /// Retail-row identity of the skills, computed on first use once overlays are mounted.
+    skill_identity: OnceLock<SkillIdentity>,
     mirror: PathBuf,
     /// `None` offline (`D2R_GAME_FILES_OFFLINE=1`): the mirror alone serves every file.
     casc: Mutex<Option<CascSource>>,
@@ -271,7 +274,7 @@ pub fn init(cache: &Path) -> Result<&'static GameFiles> {
             }
         }
         eprintln!("gamefiles: OFFLINE mirror {} ({} files; the D2R install is not used)", mirror.display(), index.len());
-        let g = GameFiles { overlays: OnceLock::new(), mirror, casc: Mutex::new(None), lazy: Mutex::new(None), index, manifest: Mutex::new(manifest), manifest_log: Mutex::new(None), mem: Mutex::new(MemCache::new(0, 0)), media: Mutex::new(None), stats: Mutex::new(Stats::default()) };
+        let g = GameFiles { overlays: OnceLock::new(), skill_identity: OnceLock::new(), mirror, casc: Mutex::new(None), lazy: Mutex::new(None), index, manifest: Mutex::new(manifest), manifest_log: Mutex::new(None), mem: Mutex::new(MemCache::new(0, 0)), media: Mutex::new(None), stats: Mutex::new(Stats::default()) };
         let _ = ACTIVE.set(g);
         return Ok(ACTIVE.get().unwrap());
     }
@@ -335,7 +338,7 @@ pub fn init(cache: &Path) -> Result<&'static GameFiles> {
     let lazy = if casc.is_none() { Some(Ok(game)) } else { None };
     let warm = lazy.is_some() && warm_open();
     let g = GameFiles {
-        overlays: OnceLock::new(),
+        overlays: OnceLock::new(), skill_identity: OnceLock::new(),
         mirror,
         casc: Mutex::new(casc),
         lazy: Mutex::new(lazy),
@@ -428,7 +431,8 @@ impl GameFiles {
         self.mount_overlays(&roots)
     }
 
-    pub(crate) fn has_overlays(&self) -> bool {
+    /// Whether any asset overlay is mounted.
+    pub fn has_overlays(&self) -> bool {
         self.overlays.get().is_some()
     }
 
@@ -477,6 +481,19 @@ impl GameFiles {
             *ckey != [0; 16] && bytes.len() as u64 == *size && <[u8; 16]>::from(Md5::digest(bytes)) == *ckey
         })
     }
+    /// Which skill ids still carry their retail rows under the mounted overlays (all of them without overlays).
+    pub fn skill_identity(&self) -> &SkillIdentity {
+        if !self.has_overlays() {
+            return SkillIdentity::vanilla_ref();
+        }
+        self.skill_identity.get_or_init(|| {
+            SkillIdentity::from_game_files(self).unwrap_or_else(|e| {
+                eprintln!("gamefiles: skill identity unavailable, no skill is treated as retail: {e}");
+                SkillIdentity::none_retail()
+            })
+        })
+    }
+
     /// Every visible normalized path once, including paths added by overlays.
     pub fn paths(&self) -> impl Iterator<Item = &str> {
         let added = self.overlays.get().into_iter().flat_map(|files| files.keys())
@@ -757,11 +774,20 @@ impl GameFiles {
         self.read_io(rel).map_err(|e| Error(e.to_string()))
     }
 
+    /// Whole installed file `rel`, ignoring mounted overlays and hooks (the retail bytes).
+    pub fn read_base(&self, rel: &str) -> Result<Vec<u8>> {
+        self.read_base_io(rel).map_err(|e| Error(e.to_string()))
+    }
+
     /// Read raw bytes from overlays, CASC or the mirror before running any hooks.
     pub fn read_io_unhooked(&self, rel: &str) -> io::Result<Vec<u8>> {
         if let Some((_, file)) = self.overlay(rel) {
             return file.read();
         }
+        self.read_base_io(rel)
+    }
+
+    fn read_base_io(&self, rel: &str) -> io::Result<Vec<u8>> {
         if !mirror_enabled() {
             return self.read_casc_memory(rel);
         }
@@ -1098,7 +1124,7 @@ mod overlay_tests {
         let mut mem = MemCache::new(100, 100);
         mem.insert("data/ui/base.bin".into(), Arc::from(&b"base"[..]));
         GameFiles {
-            overlays: OnceLock::new(),
+            overlays: OnceLock::new(), skill_identity: OnceLock::new(),
             mirror: PathBuf::new(),
             casc: Mutex::new(None),
             lazy: Mutex::new(None),
@@ -1146,6 +1172,45 @@ mod overlay_tests {
         assert_eq!(paths, ["data/ui/base.bin", "data/ui/new.bin"]);
         assert_eq!(g.stats().absent, 0);
         assert!(g.mount_overlays(&roots).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_base_ignores_mounted_overlays() {
+        let g = session();
+        let dir = std::env::temp_dir().join(format!("asset-base-{}", std::process::id()));
+        let r = root(dir.join("files"), 0, 0, 0);
+        fs::create_dir_all(&r.dir).unwrap();
+        fs::write(r.dir.join("base.bin"), b"overlaid").unwrap();
+        assert_eq!(g.read_base("data/ui/base.bin").unwrap(), b"base");
+        g.mount_overlays(&[r]).unwrap();
+        assert_eq!(g.read("data/ui/base.bin").unwrap(), b"overlaid");
+        assert_eq!(g.read_base("data/ui/base.bin").unwrap(), b"base");
+        assert_eq!(g.read_base(r"DATA\UI\Base.bin").unwrap(), b"base", "the same path normalisation as read");
+        assert!(g.read_base("data/ui/absent.bin").is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn skill_identity_follows_the_mounted_skill_tables() {
+        const SKILLS: &str = "skill\t*Id\tsrvdofunc\nAttack\t0\t1\nFire Bolt\t36\t3\n";
+        const MISSILES: &str = "Missile\tpSrvDoFunc\nfirebolt\t1\n";
+        let mut g = session();
+        for (name, text) in [("skills", SKILLS), ("missiles", MISSILES)] {
+            let rel = format!("data/global/excel/{name}.txt");
+            g.mem.get_mut().unwrap().insert(rel.clone(), Arc::from(text.as_bytes()));
+            g.index.insert(rel, ([2; 16], text.len() as u64));
+        }
+        assert!(g.skill_identity().is_retail(12345), "no overlay: every id is retail");
+        let dir = std::env::temp_dir().join(format!("asset-skill-identity-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("skills.txt"), SKILLS.replace("Fire Bolt\t36\t3", "Fire Bolt\t36\t9")).unwrap();
+        g.mount_overlays(&[ResolvedAssetOverlay { dir: dir.clone(), virtual_prefix: "Data/Global/Excel".into(), priority: 0, mod_order: 0, declaration_order: 0 }]).unwrap();
+        let id = g.skill_identity();
+        assert!(id.is_retail(0));
+        assert!(!id.is_retail(36), "the overlaid skills.txt changed srvdofunc of 36");
+        assert!(!id.is_retail(400));
         fs::remove_dir_all(dir).unwrap();
     }
 
