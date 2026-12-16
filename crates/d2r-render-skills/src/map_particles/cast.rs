@@ -263,7 +263,7 @@ pub fn caster_plan(read: Read, s: &BTreeMap<String, String>) -> std::result::Res
     Ok(caster_programs(read, s)?.map(|(caster, _)| caster))
 }
 
-fn caster_programs(read: Read, s: &BTreeMap<String, String>) -> std::result::Result<Option<(CasterPlan, Vec<EntityVfx>)>, String> {
+pub(crate) fn caster_programs(read: Read, s: &BTreeMap<String, String>) -> std::result::Result<Option<(CasterPlan, Vec<EntityVfx>)>, String> {
     let Some(overlay) = s.get("castoverlay").filter(|v| !v.is_empty()).cloned() else { return Ok(None) };
     let class = s.get("charclass").map(String::as_str).unwrap_or("");
     let dir = overlay_class(class).ok_or(format!("castoverlay {overlay}: charclass {class:?} overlay folder not ported"))?;
@@ -283,11 +283,11 @@ fn caster_programs(read: Read, s: &BTreeMap<String, String>) -> std::result::Res
     }, programs)))
 }
 
-struct TableMotion {
-    dir: [f32; 3],
-    ticks: Vec<OrbTick>,
-    dist: Vec<f32>,
-    speed: f32,
+pub(crate) struct TableMotion {
+    pub(crate) dir: [f32; 3],
+    pub(crate) ticks: Vec<OrbTick>,
+    pub(crate) dist: Vec<f32>,
+    pub(crate) speed: f32,
 }
 
 impl EffectMotion for TableMotion {
@@ -337,7 +337,7 @@ pub(crate) fn entity_units(entries: &[EntityVfx], unit: EffectUnit, release_rel:
 }
 
 impl MissilePlan {
-    fn add_caster_layers(&mut self, programs: Vec<EntityVfx>) {
+    pub(crate) fn add_caster_layers(&mut self, programs: Vec<EntityVfx>) {
         let Some(caster) = &self.caster else { return };
         if programs.len() == 1 && programs[0].scale == 1.0 { return; }
         let mut layers = super::castapi::diabclip::clip_plan(self.skill, &self.skill_name, &caster.program, 1.0);
@@ -347,7 +347,7 @@ impl MissilePlan {
         self.subs.push(SubPlan { role: SubRole::Caster, plan: layers });
     }
 
-    fn table_units(&self, anchor: [f32; 3], dir: [f32; 3], ticks: Vec<OrbTick>, delay_s: f32, life_s: f32, track: Option<(f32, [f32; 3])>) -> Vec<EffectUnit> {
+    pub(crate) fn table_units(&self, anchor: [f32; 3], dir: [f32; 3], ticks: Vec<OrbTick>, delay_s: f32, life_s: f32, track: Option<(f32, [f32; 3])>) -> Vec<EffectUnit> {
         let hide_at_end = !ticks.is_empty();
         let dist = if hide_at_end { Vec::new() } else { tick_distances(self) };
         let motion = TableMotion { dir, ticks, dist, speed: self.speed_world_per_s };
@@ -370,14 +370,14 @@ impl MissilePlan {
         entity_units(entries, unit, release_rel)
     }
 
-    fn units_for_program(&self, unit: EffectUnit, release_rel: Option<[f32; 3]>) -> Vec<EffectUnit> {
+    pub(crate) fn units_for_program(&self, unit: EffectUnit, release_rel: Option<[f32; 3]>) -> Vec<EffectUnit> {
         match self.all().into_iter().find(|p| p.program == unit.program) {
             Some(plan) => plan.effect_units(unit, release_rel),
             None => vec![unit],
         }
     }
 
-    fn entries(&self) -> &[EntityVfx] {
+    pub(crate) fn entries(&self) -> &[EntityVfx] {
         self.programs.first().filter(|p| p.program == self.program).map_or(&[], |_| &self.programs)
     }
 
@@ -545,178 +545,14 @@ fn catalogue_plan(read: Read, skill: u32) -> std::result::Result<MissilePlan, St
 
 /// The chain of `skill` from the installed tables; `Err` names the first missing link.
 pub fn plan(read: Read, skill: u32) -> std::result::Result<MissilePlan, String> {
-    let skills = tsv_rows(&read(SKILLS_TXT)?);
-    let s = skills.iter().find(|r| int(r, "*Id") == Some(skill as i32)).ok_or(format!("skills.txt has no row {skill}"))?;
-    let name = s.get("skill").cloned().unwrap_or_default();
-    let (creation, column, extra_vel) = match int(s, "srvdofunc").unwrap_or(0) {
-        0 => {
-            if int(s, "lob") == Some(1) {
-                return Err("lob missile creation (SKILLS_CreateMissileFromOrigin) not ported".into());
-            }
-            (Creation::Single, "srvmissile", 0)
-        }
-        22 => {
-            // SKILLS_GetProgressiveSkillMissileId (SkillAss.cpp:527): srvmissilea unless progressive.
-            if int(s, "progressive") == Some(1) {
-                return Err("srvdofunc 22 on a progressive skill (charge-dependent missile) not ported".into());
-            }
-            let c = s.get("calc1").map(String::as_str).unwrap_or("");
-            let params = std::array::from_fn(|index| int(s, &format!("Param{}", index + 1)).unwrap_or(0));
-            let calc = d2r_game::missile_unit_hit::eval_skill_calc(c, &params, SKILL_LEVEL, &|_| None)
-                .map_err(|error| format!("srvdofunc 22 calc1: {error}"))?;
-            // DATATBLS_GetMissileVelocityFromMissilesTxt is outside the local D2MOO subset; taken as Missiles.cpp:127
-            // (Vel + lvl * VelLev / 8). nova and frostnova have no VelLev, so the value is Vel either way.
-            (Creation::Ring, "srvmissilea", calc)
-        }
-        f => return Err(format!("srvdofunc {f} not ported (only the classic default creation and the ring 22 are)")),
-    };
-    let missile = s.get(column).filter(|v| !v.is_empty()).cloned().ok_or(format!("no {column}"))?;
-    let missiles = tsv_rows(&read(MISSILES_TXT)?);
-    let map = json_of(read, MISSILES_JSON)?;
-    let row = |name: &str| missiles.iter().find(|r| r.get("Missile").map(String::as_str) == Some(name)).ok_or(format!("missiles.txt has no row {name}"));
-    let m = row(&missile)?;
-    // The area-damage radius of hit functions 1 (Fire Ball: sHitPar1, else skills.txt calc1) and
-    // 13 (Glacial Spike: sHitPar1, else aurarangecalc) for the unit flights.
-    if let Some(column) = match int(m, "pSrvHitFunc") {
-        Some(1) => Some("calc1"),
-        Some(13) => Some("aurarangecalc"),
-        _ => None,
-    } {
-        let params: [i32; 8] = std::array::from_fn(|k| int(s, &format!("Param{}", k + 1)).unwrap_or(0));
-        let formula = s.get(column).map(String::as_str).unwrap_or("");
-        super::hitend::note_area_radius(skill, d2r_game::missile_unit_hit::srv_hit_area_radius(int(m, "sHitPar1").unwrap_or(0), formula, &params, SKILL_LEVEL));
-        // SrvHit13 also puts a freeze (EType frze) or cold length into the damage: sHitPar2, else auralencalc.
-        // HYPOTHESIS: a `skill('X'.blvl)` term reads the viewer's level of every skill (SKILL_LEVEL, AUTHORED).
-        let etype = m.get("EType").map(String::as_str).unwrap_or("");
-        if int(m, "pSrvHitFunc") == Some(13) && (etype == "frze" || etype == "cold") {
-            let lencalc = s.get("auralencalc").map(String::as_str).unwrap_or("");
-            let length = d2r_game::missile_unit_hit::srv_hit13_length(
-                int(m, "sHitPar2").unwrap_or(0),
-                d2r_game::missile_unit_hit::eval_skill_calc(lencalc, &params, SKILL_LEVEL, &|_| Some(SKILL_LEVEL)),
-            );
-            super::hitend::note_area_length(skill, super::hitend::AreaLength { freeze: etype == "frze", length });
-            let tables = read("data/global/excel/monstats.txt").and_then(|ms| Ok((ms, read("data/global/excel/difficultylevels.txt")?)));
-            super::hitend::note_cold_tables(tables.and_then(|(ms, dl)| super::hitend::ColdTables::parse(&ms, &dl)));
-        }
-    }
-    // The cold / freeze length of every missile hit (skills.txt ELen / ELevLen / ELenSymPerCalc at
-    // the viewer's skill level; HYPOTHESIS: a `skill('X'.blvl)` synergy term reads SKILL_LEVEL) and the monster
-    // cold columns, noted once per load.
-    if !super::hitend::cold_noted() {
-        let table = d2r_game::missile_unit_hit::skill_cold_table(&d2r_game::skills::Tsv::parse(&read(SKILLS_TXT)?), SKILL_LEVEL, &|_| Some(SKILL_LEVEL));
-        super::hitend::note_skill_cold(Ok(table), read(MISSILES_TXT).ok().map(|b| d2r_game::skills::Tsv::parse(&b)));
-        let tables = read("data/global/excel/monstats.txt").and_then(|ms| Ok((ms, read("data/global/excel/difficultylevels.txt")?)));
-        super::hitend::note_cold_tables(tables.and_then(|(ms, dl)| super::hitend::ColdTables::parse(&ms, &dl)));
-    }
-    let mut plan = missile_unit_plan(read, &map, m, skill, &name, creation, extra_vel)?;
-    match int(m, "pSrvDoFunc") {
-        Some(1) => {}
-        Some(15) => {
-            // MISSMODE_SrvDo15_FrozenOrb: SubMissile1 every max(Param1, 1) frames, table index step Param2.
-            let sub = m.get("SubMissile1").filter(|v| !v.is_empty()).ok_or(format!("missile {missile} pSrvDoFunc 15 without SubMissile1"))?;
-            let sm = row(sub)?;
-            if int(sm, "pSrvDoFunc") != Some(1) {
-                return Err(format!("sub-missile {sub} pSrvDoFunc {:?} not ported (only 1)", int(sm, "pSrvDoFunc")));
-            }
-            let role = SubRole::Spiral { every: int(m, "Param1").unwrap_or(0).max(1), step: int(m, "Param2").unwrap_or(0) };
-            plan.subs.push(SubPlan { role, plan: missile_unit_plan(read, &map, sm, skill, &name, Creation::Single, 0)? });
-            // The end: pSrvHitFunc 29 with AlwaysExplode (MissMode.cpp:5227 calls the hit function at the Range).
-            if let Some(hit) = m.get("HitSubMissile1").filter(|v| !v.is_empty()) {
-                if int(m, "pSrvHitFunc") != Some(29) || !plan.always_explode {
-                    return Err(format!("missile {missile} HitSubMissile1 with pSrvHitFunc {:?} / AlwaysExplode {} not ported (only 29 + 1)", int(m, "pSrvHitFunc"), plan.always_explode));
-                }
-                let hm = row(hit)?;
-                let turn = match int(hm, "pSrvDoFunc") {
-                    Some(1) => None,
-                    Some(16) => Some((int(hm, "Param1").unwrap_or(0), int(hm, "Param2").unwrap_or(0).max(1))),
-                    f => return Err(format!("hit sub-missile {hit} pSrvDoFunc {f:?} not ported (only 1 and 16)")),
-                };
-                // The installed column is sHitPar1 (cHitPar1 for the client); 4 -> 16 terminal shards (Frozen Orb fixture).
-                let role = SubRole::EndRing { every: int(m, "sHitPar1").unwrap_or(0).max(1), turn };
-                plan.subs.push(SubPlan { role, plan: missile_unit_plan(read, &map, hm, skill, &name, Creation::Single, 0)? });
-            }
-        }
-        f => return Err(format!("missile {missile} pSrvDoFunc {f:?} not ported (only 1 = basic missile and 15 = frozen orb)")),
-    }
-    // collide wall hit: the programs of a basic missile's ExplosionMissile and CltHitSubMissile1 (client hit
-    // functions 1, 9, 14 and 25 = Lightning Fury), plus Immolation Arrow's ground fire (`immolationfire`,
-    // pSrvHitFunc 9 -> ground_fire_big.json via firewall source predicate), packed and bound at start.
-    if int(m, "pSrvDoFunc") == Some(1) {
-        for x in wall_hit_missiles(m) {
-            if plan.subs.iter().any(|sp| sp.plan.missile == x) {
-                continue;
-            }
-            let sub_plan = if x == "furylightning" {
-                missiles.iter().find(|r| r.get("Missile").map(String::as_str) == Some(x.as_str()))
-                    .ok_or_else(|| format!("missiles.txt has no row {x}"))
-                    .and_then(|hm| missile_unit_plan(read, &map, hm, skill, &name, Creation::Single, 0))
-            } else {
-                explosion_plan(read, &map, &missiles, &x, skill, &name)
-            };
-            if let Ok(xp) = sub_plan {
-                plan.subs.push(SubPlan { role: SubRole::WallHit, plan: xp });
-            }
-        }
-        if retail(skill) && matches!(skill, 20 | 35) && !plan.subs.iter().any(|sp| sp.plan.missile == "lightning") {
-            if let Ok((hp, _, _)) = crate::classfx::amazon::lightning_hit_plan(read, skill, &name) {
-                plan.subs.push(SubPlan { role: SubRole::WallHit, plan: hp });
-            }
-        }
-        if retail(skill) && matches!(skill, 44 | 48 | 49) {
-            if let Some(hp) = sorceress_hit_overlay_plan(read, &missiles, m, skill, &name) {
-                if !plan.subs.iter().any(|sp| sp.plan.missile == hp.missile) {
-                    plan.subs.push(SubPlan { role: SubRole::WallHit, plan: hp });
-                }
-            }
-        }
-        if retail(skill) && skill == 27 && !plan.subs.iter().any(|sp| sp.plan.missile == "immolationfire") {
-            if let Ok((entity, program, offset)) = super::castapi::firewall::source_program(read, &map, "immolationfire", &name) {
-                let range_frames = missiles.iter().find(|r| r.get("Missile").map(String::as_str) == Some("immolationfire"))
-                    .and_then(|r| int(r, "Range")).unwrap_or(100).max(1) as f32;
-                plan.subs.push(SubPlan {
-                    role: SubRole::WallHit,
-                    plan: MissilePlan {
-                        skill,
-                        skill_name: name.clone(),
-                        creation: Creation::Single,
-                        missile: "immolationfire".into(),
-                        vel: 0,
-                        subtiles_per_frame: 0.0,
-                        speed_world_per_s: 0.0,
-                        range_frames,
-                        accel: 0,
-                        light: Some(6),
-                        explosion: None,
-                        always_explode: false,
-                        entity,
-                        programs: Vec::new(),
-                        program,
-                        offset,
-                        track_transition: None,
-                        subs: Vec::new(),
-                        caster: None,
-                        caster_withheld: None,
-                    },
-                });
-            }
-        }
-    }
-    match caster_programs(read, s) {
-        Ok(Some((caster, programs))) => {
-            plan.caster = Some(caster);
-            plan.add_caster_layers(programs);
-        }
-        Ok(None) => {}
-        Err(e) => plan.caster_withheld = Some(e),
-    }
-    Ok(plan)
+    super::generic::create::table_plan(read, skill, SKILL_LEVEL)
 }
 
 /// Target `ProgOverlay` sub-plan for Sorceress client hit function 10 skills whose missile row
 /// (Frost Nova `frostnova` -> `ice_explode`, Nova `nova` -> `lightning`) or hit sub-missile
 /// (Lightning `lightningbolt` -> `CltSubMissile1 = lightninghit` -> `lightning`) starts a unit
 /// overlay on contact.
-fn sorceress_hit_overlay_plan(
+pub(crate) fn sorceress_hit_overlay_plan(
     read: Read,
     missiles: &[BTreeMap<String, String>],
     m: &BTreeMap<String, String>,
@@ -742,24 +578,29 @@ fn sorceress_hit_overlay_plan(
     if overlay.is_empty() {
         return None;
     }
+    overlay_unit_plan(read, overlay, skill, name).ok()
+}
+
+/// The standing unit plan of an overlays.txt overlay (hit or target overlay); `Err` names the first missing link.
+pub(crate) fn overlay_unit_plan(read: Read, overlay: &str, skill: u32, name: &str) -> std::result::Result<MissilePlan, String> {
     if overlay.eq_ignore_ascii_case(super::castapi::units::TARGET_OVERLAY) {
-        let program = super::castapi::units::overlay_program(read, overlay).ok()?;
+        let program = super::castapi::units::overlay_program(read, overlay)?;
         let mut hp = super::castapi::units::impact_plan(skill, name, &program);
         hp.missile = overlay.to_ascii_lowercase();
-        return Some(hp);
+        return Ok(hp);
     }
-    let overlays = tsv_rows(&read(super::castapi::castoverlay::OVERLAY_TXT).ok()?);
-    let orow = overlays.iter().find(|r| r.get("overlay").is_some_and(|v| v.eq_ignore_ascii_case(overlay)))?;
+    let overlays = tsv_rows(&read(super::castapi::castoverlay::OVERLAY_TXT)?);
+    let orow = overlays.iter().find(|r| r.get("overlay").is_some_and(|v| v.eq_ignore_ascii_case(overlay))).ok_or(format!("overlay.txt has no row {overlay}"))?;
     let folder = orow.get("Character").map(String::as_str).unwrap_or("").trim().to_ascii_lowercase();
     if folder.is_empty() {
-        return None;
+        return Err(format!("overlay {overlay}: no Character folder"));
     }
     let path = format!("data/hd/overlays/{folder}/{}.json", overlay.to_ascii_lowercase());
-    let def = json_of(read, &path).ok()?;
-    let programs = super::castapi::castoverlay::overlay_programs(&def, &path, Some(name)).ok()?;
+    let def = json_of(read, &path)?;
+    let programs = super::castapi::castoverlay::overlay_programs(&def, &path, Some(name))?;
     let vfx = &programs[0];
-    let life_s = super::castapi::overlay_clock::overlay_clock(read, overlay).ok()?.owner_seconds();
-    Some(MissilePlan {
+    let life_s = super::castapi::overlay_clock::overlay_clock(read, overlay)?.owner_seconds();
+    Ok(MissilePlan {
         skill,
         skill_name: name.to_string(),
         creation: Creation::Single,
@@ -909,9 +750,15 @@ pub fn explosion_plan(read: Read, map: &Value, missiles: &[BTreeMap<String, Stri
 
 /// The missile unit of one missiles.txt row: motion from the row, program from its HD entity.
 pub fn missile_unit_plan(read: Read, map: &Value, m: &BTreeMap<String, String>, skill: u32, name: &str, creation: Creation, extra_vel: i32) -> std::result::Result<MissilePlan, String> {
+    missile_unit_plan_at(read, map, m, skill, name, creation, extra_vel, SKILL_LEVEL)
+}
+
+/// [`missile_unit_plan`] at skill level `lvl`.
+#[allow(clippy::too_many_arguments)]
+pub fn missile_unit_plan_at(read: Read, map: &Value, m: &BTreeMap<String, String>, skill: u32, name: &str, creation: Creation, extra_vel: i32, lvl: i32) -> std::result::Result<MissilePlan, String> {
     let missile = m.get("Missile").cloned().unwrap_or_default();
     let name = name.to_string();
-    let vel = int(m, "Vel").unwrap_or(0) + SKILL_LEVEL * int(m, "VelLev").unwrap_or(0) / 8 + extra_vel;
+    let vel = int(m, "Vel").unwrap_or(0) + lvl * int(m, "VelLev").unwrap_or(0) / 8 + extra_vel;
     if vel <= 0 {
         return Err(format!("missile {missile} has no velocity"));
     }
@@ -4866,7 +4713,7 @@ pub struct OrbTrack {
 pub const ORB_ROOT_Q16: i64 = 128 * 65536 + 32768;
 
 /// Stored velocity ((Vel << 8) * 75 / 100, Missiles.cpp:127): 1920 / 3456 / 4608 for the three rows (Frozen Orb fixture).
-fn stored_vel(vel: i32) -> i64 {
+pub(crate) fn stored_vel(vel: i32) -> i64 {
     ((vel as i64) << 8) * 75 / 100
 }
 
@@ -4904,18 +4751,18 @@ pub fn tick_distances_at(plan: &MissilePlan, vel: i32) -> Vec<f32> {
 
 /// Original path aim (Frozen Orb flight and terminal traces): toward the Q16 centre of (current integer cell + vector) from
 /// the fractional position, unit vector x 4096 truncated (all 78 fixture aims).
-fn aim_q12(pos: [i64; 2], v: [i32; 2]) -> [i64; 2] {
+pub(crate) fn aim_q12(pos: [i64; 2], v: [i32; 2]) -> [i64; 2] {
     let c: [f64; 2] = std::array::from_fn(|k| (((pos[k] >> 16) + v[k] as i64) * 65536 + 32768 - pos[k]) as f64);
     let l = (c[0] * c[0] + c[1] * c[1]).sqrt();
     std::array::from_fn(|k| (c[k] / l * 4096.0).trunc() as i64)
 }
 
 /// Native normal step per 25 Hz tick: floor(direction Q12 x stored velocity / 256) in Q16 (all 1180 fixture steps).
-fn step_q16(d: [i64; 2], vel: i64) -> [i64; 2] {
+pub(crate) fn step_q16(d: [i64; 2], vel: i64) -> [i64; 2] {
     std::array::from_fn(|k| (d[k] * vel).div_euclid(256))
 }
 
-fn straight(origin: [i64; 2], d: [i64; 2], vel: i64, n: usize) -> Vec<OrbTick> {
+pub(crate) fn straight(origin: [i64; 2], d: [i64; 2], vel: i64, n: usize) -> Vec<OrbTick> {
     let mut pos = origin;
     (0..n)
         .map(|_| {

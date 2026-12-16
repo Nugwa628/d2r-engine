@@ -1,0 +1,390 @@
+//! Data-driven skill and missile presenter: skills.txt / missiles.txt function ids resolve to registered handlers.
+//! Each family (create, lob, cltdo_a, cltdo_b, missdo, missdo_tail, misshit) lives in its own file and registers through `register()`.
+use super::castapi::{CastInput, EffectUnit};
+use super::cast::{explosion_plan, int, json_of, missile_unit_plan_at, overlay_unit_plan, tsv_rows, MissilePlan, Read, SubRole, MISSILES_JSON, MISSILES_TXT, SKILLS_TXT};
+use super::shared_tsv::Rows;
+use serde_json::Value;
+use std::any::Any;
+use std::sync::Arc;
+
+pub(crate) mod cltdo_a;
+pub(crate) mod cltdo_b;
+pub(crate) mod create;
+pub(crate) mod lob;
+pub(crate) mod misshit;
+pub(crate) mod missdo;
+pub(crate) mod missdo_tail;
+#[cfg(test)]
+mod coverage_tests;
+
+pub(crate) use super::shared_tsv::Row;
+
+/// A static slice of one family's handlers, returned by each family file's `register()`.
+pub(crate) type Registry<T> = &'static [&'static T];
+
+/// The four function columns the presenter dispatches on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FuncKind {
+    /// skills.txt `srvdofunc` (missile creation).
+    SrvDo,
+    /// skills.txt `cltdofunc` (client cast effects).
+    CltDo,
+    /// missiles.txt `pCltDoFunc` (missile motion and trail).
+    MissDo,
+    /// missiles.txt `pCltHitFunc` (hit spawns and overlays).
+    MissHit,
+}
+
+impl FuncKind {
+    pub(crate) const fn column(self) -> &'static str {
+        match self {
+            Self::SrvDo => "srvdofunc",
+            Self::CltDo => "cltdofunc",
+            Self::MissDo => "pCltDoFunc",
+            Self::MissHit => "pCltHitFunc",
+        }
+    }
+}
+
+/// The installed rows of one read: skills.txt, missiles.txt and the missiles.json entity map.
+pub(crate) struct Tables {
+    pub(crate) skills: Rows,
+    pub(crate) missiles: Rows,
+    pub(crate) map: Value,
+}
+
+impl Tables {
+    pub(crate) fn read(read: Read) -> Result<Self, String> {
+        Ok(Self { skills: tsv_rows(&read(SKILLS_TXT)?), missiles: tsv_rows(&read(MISSILES_TXT)?), map: json_of(read, MISSILES_JSON)? })
+    }
+    pub(crate) fn skill(&self, id: u32) -> Result<&Row, String> {
+        self.skills.iter().find(|r| int(r, "*Id") == Some(id as i32)).ok_or(format!("skills.txt has no row {id}"))
+    }
+    pub(crate) fn missile(&self, name: &str) -> Result<&Row, String> {
+        self.missiles.iter().find(|r| r.get("Missile").is_some_and(|m| m.eq_ignore_ascii_case(name))).ok_or(format!("missiles.txt has no row {name}"))
+    }
+}
+
+/// What a handler's `plan` sees: the tables and the skill row being resolved.
+pub(crate) struct Ctx<'a> {
+    pub(crate) read: Read<'a>,
+    pub(crate) tables: &'a Tables,
+    pub(crate) skill: &'a Row,
+    pub(crate) id: u32,
+    pub(crate) name: &'a str,
+    pub(crate) lvl: u32,
+}
+
+impl Ctx<'_> {
+    /// The missiles.txt row a column of `row` names (`CltHitSubMissile1`, `HitSubMissile1`, ...); `None` when the column is empty.
+    pub(crate) fn named(&self, row: &Row, column: &str) -> Result<Option<&Row>, String> {
+        row.get(column).filter(|v| !v.is_empty()).map(|n| self.tables.missile(n)).transpose()
+    }
+    /// A moving missile of `row` (velocity from the row, program from its HD entity).
+    pub(crate) fn flight_plan(&self, row: &Row, extra_vel: i32) -> Result<MissilePlan, String> {
+        missile_unit_plan_at(self.read, &self.tables.map, row, self.id, self.name, super::cast::Creation::Single, extra_vel, self.lvl as i32)
+    }
+    /// A standing unit of the missile row `missile` (explosion, hit sub-missile): no motion, its Range is its clock.
+    pub(crate) fn unit_plan(&self, missile: &str) -> Result<MissilePlan, String> {
+        explosion_plan(self.read, &self.tables.map, &self.tables.missiles, missile, self.id, self.name)
+    }
+    /// A standing unit of the overlays.txt overlay `overlay` (target or hit overlay).
+    pub(crate) fn overlay_plan(&self, overlay: &str) -> Result<MissilePlan, String> {
+        overlay_unit_plan(self.read, overlay, self.id, self.name)
+    }
+}
+
+/// One handler's planned numbers and programs for a skill or missile row.
+#[derive(Debug, Default)]
+pub(crate) struct Layer {
+    pub(crate) func: u32,
+    /// missiles.txt `Missile` the layer belongs to (empty for a skill-level layer).
+    pub(crate) missile: String,
+    /// Programs the layer plays, packed and bound at start with the plan.
+    pub(crate) plans: Vec<MissilePlan>,
+    pub(crate) nums: Vec<i64>,
+    /// Handler-private payload read back in `spawn`.
+    pub(crate) data: Option<Arc<dyn Any + Send + Sync>>,
+    pub(crate) children: Vec<Bound>,
+}
+
+impl Layer {
+    pub(crate) fn new(func: u32, missile: &str) -> Self {
+        Self { func, missile: missile.to_string(), ..Self::default() }
+    }
+}
+
+/// A planned layer with the handler that spawns it.
+pub(crate) enum Bound {
+    CltDo(&'static dyn CltDo, Layer),
+    MissDo(&'static dyn MissDo, Layer),
+    MissHit(&'static dyn MissHit, Layer),
+}
+
+impl std::fmt::Debug for Bound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (kind, layer) = self.parts();
+        write!(f, "{}:{} {}", kind.column(), layer.func, layer.missile)
+    }
+}
+
+impl Bound {
+    pub(crate) fn parts(&self) -> (FuncKind, &Layer) {
+        match self {
+            Self::CltDo(_, l) => (FuncKind::CltDo, l),
+            Self::MissDo(_, l) => (FuncKind::MissDo, l),
+            Self::MissHit(_, l) => (FuncKind::MissHit, l),
+        }
+    }
+}
+
+/// One created missile: where it starts and which way it flies, before the release delay.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Launch {
+    pub(crate) index: usize,
+    pub(crate) anchor: [f32; 3],
+    pub(crate) dir: [f32; 3],
+    pub(crate) delay_s: f32,
+}
+
+/// One missile contact handed to the hit handlers; `delay_s` counts from the cast start.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Hit<'a> {
+    pub(crate) cast: &'a CastInput,
+    pub(crate) missile: &'a str,
+    pub(crate) pos: [f32; 3],
+    pub(crate) dir: [f32; 3],
+    pub(crate) delay_s: f32,
+}
+
+/// srvdofunc: creates the skill's first missile plan and its launches.
+pub(crate) trait Create: Sync {
+    fn ids(&self) -> &'static [u32];
+    /// `true` claims skills.txt rows with `srvdofunc` 0 and `lob` 1 instead of listing ids.
+    fn lob(&self) -> bool {
+        false
+    }
+    fn refused(&self) -> &'static [(u32, &'static str)] {
+        &[]
+    }
+    fn plan(&self, cx: &Ctx) -> Result<MissilePlan, String>;
+    /// Default: the table launches (one missile toward the target, or the 64-missile ring).
+    fn launches(&self, plan: &MissilePlan, cast: &CastInput) -> Result<Vec<Launch>, String> {
+        create::table_launches(plan, cast)
+    }
+}
+
+/// cltdofunc: client effects of the cast itself (extra overlays, ground effects, child missiles).
+pub(crate) trait CltDo: Sync {
+    fn ids(&self) -> &'static [u32];
+    fn refused(&self) -> &'static [(u32, &'static str)] {
+        &[]
+    }
+    fn plan(&self, cx: &Ctx, func: u32) -> Result<Layer, String>;
+    fn spawn(&self, layer: &Layer, plan: &GenericPlan, cast: &CastInput) -> Result<Vec<EffectUnit>, String>;
+}
+
+/// pCltDoFunc: motion and trail of one missile row, called once per launch.
+pub(crate) trait MissDo: Sync {
+    fn ids(&self) -> &'static [u32];
+    fn refused(&self) -> &'static [(u32, &'static str)] {
+        &[]
+    }
+    fn plan(&self, cx: &Ctx, func: u32, missile: &Row) -> Result<Layer, String>;
+    fn spawn(&self, layer: &Layer, plan: &GenericPlan, cast: &CastInput, launch: &Launch) -> Result<Vec<EffectUnit>, String>;
+}
+
+/// pCltHitFunc: hit spawns and overlays of one missile row, called per contact.
+pub(crate) trait MissHit: Sync {
+    fn ids(&self) -> &'static [u32];
+    fn refused(&self) -> &'static [(u32, &'static str)] {
+        &[]
+    }
+    fn plan(&self, cx: &Ctx, func: u32, missile: &Row) -> Result<Layer, String>;
+    fn spawn(&self, layer: &Layer, plan: &GenericPlan, hit: &Hit) -> Result<Vec<EffectUnit>, String>;
+}
+
+fn creates() -> impl Iterator<Item = &'static dyn Create> {
+    create::register().iter().chain(lob::register()).copied()
+}
+fn cltdos() -> impl Iterator<Item = &'static dyn CltDo> {
+    cltdo_a::register().iter().chain(cltdo_b::register()).copied()
+}
+fn missdos() -> impl Iterator<Item = &'static dyn MissDo> {
+    missdo::register().iter().chain(missdo_tail::register()).copied()
+}
+fn misshits() -> impl Iterator<Item = &'static dyn MissHit> {
+    misshit::register().iter().copied()
+}
+
+/// The handler of `func`, or `Err` naming the column and id: explicitly refused ids carry their reason.
+fn lookup<T: ?Sized>(
+    kind: FuncKind,
+    func: u32,
+    all: impl Iterator<Item = &'static T>,
+    ids: fn(&T) -> &'static [u32],
+    refused: fn(&T) -> &'static [(u32, &'static str)],
+) -> Result<&'static T, String> {
+    let all: Vec<&'static T> = all.collect();
+    if let Some((_, reason)) = all.iter().flat_map(|h| refused(h)).find(|(id, _)| *id == func) {
+        return Err(format!("{} {func} refused: {reason}", kind.column()));
+    }
+    all.into_iter().find(|h| ids(h).contains(&func)).ok_or_else(|| format!("{} {func} not ported: no generic handler registered", kind.column()))
+}
+
+/// The function id of a row column; empty and 0 mean no function.
+fn func_of(row: &Row, kind: FuncKind) -> Result<Option<u32>, String> {
+    match int(row, kind.column()) {
+        None | Some(0) => Ok(None),
+        Some(n) if n > 0 => Ok(Some(n as u32)),
+        Some(n) => Err(format!("{} {n}: negative function id", kind.column())),
+    }
+}
+
+pub(crate) fn creator_of(skill: &Row) -> Result<&'static dyn Create, String> {
+    let func = func_of(skill, FuncKind::SrvDo)?.unwrap_or(0);
+    if func == 0 && int(skill, "lob") == Some(1) {
+        return creates().find(|h| h.lob()).ok_or_else(|| "lob missile creation (SKILLS_CreateMissileFromOrigin) not ported".to_string());
+    }
+    lookup(FuncKind::SrvDo, func, creates().filter(|h| !h.lob()), |h| h.ids(), |h| h.refused())
+}
+
+/// Registered and explicitly refused ids of one function column, ascending.
+pub(crate) fn coverage(kind: FuncKind) -> (Vec<u32>, Vec<(u32, &'static str)>) {
+    let (mut ids, mut refused): (Vec<u32>, Vec<(u32, &'static str)>) = match kind {
+        FuncKind::SrvDo => (creates().flat_map(|h| h.ids()).copied().collect(), creates().flat_map(|h| h.refused()).copied().collect()),
+        FuncKind::CltDo => (cltdos().flat_map(|h| h.ids()).copied().collect(), cltdos().flat_map(|h| h.refused()).copied().collect()),
+        FuncKind::MissDo => (missdos().flat_map(|h| h.ids()).copied().collect(), missdos().flat_map(|h| h.refused()).copied().collect()),
+        FuncKind::MissHit => (misshits().flat_map(|h| h.ids()).copied().collect(), misshits().flat_map(|h| h.refused()).copied().collect()),
+    };
+    ids.sort_unstable();
+    refused.sort_unstable();
+    (ids, refused)
+}
+
+/// Every id registered twice, or both registered and refused, as one message per problem.
+pub(crate) fn audit() -> Vec<String> {
+    let mut out = Vec::new();
+    for kind in [FuncKind::SrvDo, FuncKind::CltDo, FuncKind::MissDo, FuncKind::MissHit] {
+        let (ids, refused) = coverage(kind);
+        out.extend(ids.windows(2).filter(|w| w[0] == w[1]).map(|w| format!("{} {} registered twice", kind.column(), w[0])));
+        out.extend(refused.iter().filter(|(id, _)| ids.contains(id)).map(|(id, _)| format!("{} {id} both registered and refused", kind.column())));
+    }
+    out
+}
+
+/// A skill resolved through the registries: its creation plan and every handler layer.
+pub(crate) struct GenericPlan {
+    pub(crate) skill: u32,
+    pub(crate) name: String,
+    pub(crate) lvl: u32,
+    pub(crate) base: MissilePlan,
+    pub(crate) create: &'static dyn Create,
+    pub(crate) layers: Vec<Bound>,
+}
+
+impl std::fmt::Debug for GenericPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GenericPlan").field("skill", &self.skill).field("name", &self.name).field("layers", &self.layers).finish()
+    }
+}
+
+impl GenericPlan {
+    /// Every program plan to pack and bind: the creation chain plus the plans of every layer.
+    pub(crate) fn plans(&self) -> Vec<&MissilePlan> {
+        fn walk<'a>(layers: &'a [Bound], out: &mut Vec<&'a MissilePlan>) {
+            for b in layers {
+                let layer = b.parts().1;
+                out.extend(layer.plans.iter());
+                walk(&layer.children, out);
+            }
+        }
+        let mut out = self.base.all();
+        walk(&self.layers, &mut out);
+        out
+    }
+
+    /// Units of one cast: the skill-level `cltdofunc` units, then each launch through its missile's `pCltDoFunc`.
+    pub(crate) fn spawn(&self, cast: &CastInput) -> Result<Vec<EffectUnit>, String> {
+        let mut out = Vec::new();
+        for b in &self.layers {
+            if let Bound::CltDo(h, l) = b {
+                out.extend(h.spawn(l, self, cast)?);
+            }
+        }
+        for launch in self.create.launches(&self.base, cast)? {
+            match self.motion_of(&self.base.missile) {
+                Some((h, l)) => out.extend(h.spawn(l, self, cast, &launch)?),
+                None => out.extend(straight_units(&self.base, cast, &launch)),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Units of one contact of `hit.missile`: every `pCltHitFunc` layer of that missile.
+    pub(crate) fn spawn_hit(&self, hit: &Hit) -> Result<Vec<EffectUnit>, String> {
+        let mut out = Vec::new();
+        for b in &self.layers {
+            if let Bound::MissHit(h, l) = b && l.missile.eq_ignore_ascii_case(hit.missile) {
+                out.extend(h.spawn(l, self, hit)?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn motion_of(&self, missile: &str) -> Option<(&'static dyn MissDo, &Layer)> {
+        self.layers.iter().find_map(|b| match b {
+            Bound::MissDo(h, l) if l.missile.eq_ignore_ascii_case(missile) => Some((*h, l)),
+            _ => None,
+        })
+    }
+}
+
+/// The default straight table flight of `plan` from one launch (also the layers of a multi-program entity).
+pub(crate) fn straight_units(plan: &MissilePlan, cast: &CastInput, launch: &Launch) -> Vec<EffectUnit> {
+    plan.effect_units(EffectUnit::missile(plan, cast, launch.anchor, launch.dir, launch.delay_s), cast.release_rel)
+}
+
+/// Resolve the `pCltDoFunc` and `pCltHitFunc` layers of the missile row `name`; `Err` names the first unknown id.
+pub(crate) fn missile_layers(cx: &Ctx, name: &str) -> Result<Vec<Bound>, String> {
+    let row = cx.tables.missile(name)?;
+    let mut out = Vec::new();
+    if let Some(f) = func_of(row, FuncKind::MissDo)? {
+        let h = lookup(FuncKind::MissDo, f, missdos(), |h| h.ids(), |h| h.refused()).map_err(|e| format!("missile {name}: {e}"))?;
+        out.push(Bound::MissDo(h, h.plan(cx, f, row)?));
+    }
+    if let Some(f) = func_of(row, FuncKind::MissHit)? {
+        let h = lookup(FuncKind::MissHit, f, misshits(), |h| h.ids(), |h| h.refused()).map_err(|e| format!("missile {name}: {e}"))?;
+        out.push(Bound::MissHit(h, h.plan(cx, f, row)?));
+    }
+    Ok(out)
+}
+
+/// The plan and its sub-plans that are missiles.txt rows (the caster overlay layers are not).
+fn row_plans(plan: &MissilePlan) -> Vec<&MissilePlan> {
+    let mut out = vec![plan];
+    for s in plan.subs.iter().filter(|s| s.role != SubRole::Caster) {
+        out.extend(row_plans(&s.plan));
+    }
+    out
+}
+
+/// Resolve skill `skill` at level `lvl`: creation (`srvdofunc`), cast (`cltdofunc`) and every missile's client functions.
+pub(crate) fn plan(read: Read, skill: u32, lvl: u32) -> Result<GenericPlan, String> {
+    let tables = Tables::read(read)?;
+    let row = tables.skill(skill)?;
+    let name = row.get("skill").map(String::as_str).unwrap_or("");
+    let cx = Ctx { read, tables: &tables, skill: row, id: skill, name, lvl };
+    let create = creator_of(row)?;
+    let mut layers = Vec::new();
+    if let Some(f) = func_of(row, FuncKind::CltDo)? {
+        let h = lookup(FuncKind::CltDo, f, cltdos(), |h| h.ids(), |h| h.refused())?;
+        layers.push(Bound::CltDo(h, h.plan(&cx, f)?));
+    }
+    let base = create.plan(&cx)?;
+    let mut seen = std::collections::BTreeSet::new();
+    for p in row_plans(&base).into_iter().filter(|p| seen.insert(p.missile.to_ascii_lowercase())) {
+        layers.extend(missile_layers(&cx, &p.missile)?);
+    }
+    Ok(GenericPlan { skill, name: name.to_string(), lvl, base, create, layers })
+}

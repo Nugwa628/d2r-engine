@@ -1,0 +1,209 @@
+//! srvdofunc creation stage: the classic default missile (0) and the nova ring (22).
+use super::{Create, Ctx, Launch, Registry, Tables};
+use crate::map_particles::castapi::CastInput;
+use crate::map_particles::cast::{
+    caster_programs, explosion_plan, int, missile_unit_plan_at, sorceress_hit_overlay_plan, wall_hit_missiles, Creation, MissilePlan, Read, SubPlan, SubRole, MISSILES_TXT, SKILLS_TXT,
+};
+use crate::skill_identity::retail;
+
+pub(crate) struct TableCreate;
+pub(crate) static TABLE_CREATE: TableCreate = TableCreate;
+
+impl Create for TableCreate {
+    fn ids(&self) -> &'static [u32] {
+        &[0, 22]
+    }
+    fn plan(&self, cx: &Ctx) -> Result<MissilePlan, String> {
+        let s = cx.skill;
+        let lvl = cx.lvl as i32;
+        let (creation, column, extra_vel) = match int(s, "srvdofunc").unwrap_or(0) {
+            0 => {
+                if int(s, "lob") == Some(1) {
+                    return Err("lob missile creation (SKILLS_CreateMissileFromOrigin) not ported".into());
+                }
+                (Creation::Single, "srvmissile", 0)
+            }
+            22 => {
+                if int(s, "progressive") == Some(1) {
+                    return Err("srvdofunc 22 on a progressive skill (charge-dependent missile) not ported".into());
+                }
+                let c = s.get("calc1").map(String::as_str).unwrap_or("");
+                let params = std::array::from_fn(|index| int(s, &format!("Param{}", index + 1)).unwrap_or(0));
+                let calc = d2r_game::missile_unit_hit::eval_skill_calc(c, &params, lvl, &|_| None).map_err(|error| format!("srvdofunc 22 calc1: {error}"))?;
+                (Creation::Ring, "srvmissilea", calc)
+            }
+            f => return Err(format!("srvdofunc {f} not ported (only the classic default creation and the ring 22 are)")),
+        };
+        table_chain(cx, creation, column, extra_vel)
+    }
+}
+
+static ENTRIES: Registry<dyn Create> = &[&TABLE_CREATE];
+
+pub(crate) fn register() -> Registry<dyn Create> {
+    ENTRIES
+}
+
+/// The launches of the table creation: one missile along the facing, or the 64-missile nova ring.
+pub(crate) fn table_launches(plan: &MissilePlan, cast: &CastInput) -> Result<Vec<Launch>, String> {
+    let dirs: Vec<[f32; 3]> = match plan.creation {
+        Creation::Single => vec![cast.facing],
+        Creation::Ring => (0..crate::map_particles::diablo::RING_X.len()).map(crate::map_particles::diablo::ring_dir).collect(),
+    };
+    Ok(dirs.into_iter().enumerate().map(|(index, dir)| Launch { index, anchor: cast.origin, dir, delay_s: 0.0 }).collect())
+}
+
+/// The chain of `skill` from the installed tables (the old `cast::plan`); `Err` names the first missing link.
+pub(crate) fn table_plan(read: Read, skill: u32, lvl: i32) -> Result<MissilePlan, String> {
+    let t = Tables::read(read)?;
+    let s = t.skill(skill)?;
+    let cx = Ctx { read, tables: &t, skill: s, id: skill, name: s.get("skill").map(String::as_str).unwrap_or(""), lvl: lvl as u32 };
+    TABLE_CREATE.plan(&cx)
+}
+
+/// Missile chain of the creation row `column`: hit radii, sub-missiles, wall hits, caster overlay.
+pub(crate) fn table_chain(cx: &Ctx, creation: Creation, column: &str, extra_vel: i32) -> Result<MissilePlan, String> {
+    let (read, s, skill, lvl) = (cx.read, cx.skill, cx.id, cx.lvl as i32);
+    let name = cx.name.to_string();
+    let missiles = &cx.tables.missiles;
+    let map = &cx.tables.map;
+    let unit_plan = |m: &super::Row, creation, extra| missile_unit_plan_at(read, map, m, skill, &name, creation, extra, lvl);
+    let missile = s.get(column).filter(|v| !v.is_empty()).cloned().ok_or(format!("no {column}"))?;
+    let row = |name: &str| missiles.iter().find(|r| r.get("Missile").map(String::as_str) == Some(name)).ok_or(format!("missiles.txt has no row {name}"));
+    let m = row(&missile)?;
+    // The area-damage radius of hit functions 1 (Fire Ball: sHitPar1, else skills.txt calc1) and
+    // 13 (Glacial Spike: sHitPar1, else aurarangecalc) for the unit flights.
+    if let Some(column) = match int(m, "pSrvHitFunc") {
+        Some(1) => Some("calc1"),
+        Some(13) => Some("aurarangecalc"),
+        _ => None,
+    } {
+        let params: [i32; 8] = std::array::from_fn(|k| int(s, &format!("Param{}", k + 1)).unwrap_or(0));
+        let formula = s.get(column).map(String::as_str).unwrap_or("");
+        super::super::hitend::note_area_radius(skill, d2r_game::missile_unit_hit::srv_hit_area_radius(int(m, "sHitPar1").unwrap_or(0), formula, &params, lvl));
+        // SrvHit13 also puts a freeze (EType frze) or cold length into the damage: sHitPar2, else auralencalc.
+        // HYPOTHESIS: a `skill('X'.blvl)` term reads the viewer's level of every skill (lvl, AUTHORED).
+        let etype = m.get("EType").map(String::as_str).unwrap_or("");
+        if int(m, "pSrvHitFunc") == Some(13) && (etype == "frze" || etype == "cold") {
+            let lencalc = s.get("auralencalc").map(String::as_str).unwrap_or("");
+            let length = d2r_game::missile_unit_hit::srv_hit13_length(
+                int(m, "sHitPar2").unwrap_or(0),
+                d2r_game::missile_unit_hit::eval_skill_calc(lencalc, &params, lvl, &|_| Some(lvl)),
+            );
+            super::super::hitend::note_area_length(skill, super::super::hitend::AreaLength { freeze: etype == "frze", length });
+            let tables = read("data/global/excel/monstats.txt").and_then(|ms| Ok((ms, read("data/global/excel/difficultylevels.txt")?)));
+            super::super::hitend::note_cold_tables(tables.and_then(|(ms, dl)| super::super::hitend::ColdTables::parse(&ms, &dl)));
+        }
+    }
+    // The cold / freeze length of every missile hit (skills.txt ELen / ELevLen / ELenSymPerCalc at
+    // the viewer's skill level; HYPOTHESIS: a `skill('X'.blvl)` synergy term reads lvl) and the monster
+    // cold columns, noted once per load.
+    if !super::super::hitend::cold_noted() {
+        let table = d2r_game::missile_unit_hit::skill_cold_table(&d2r_game::skills::Tsv::parse(&read(SKILLS_TXT)?), lvl, &|_| Some(lvl));
+        super::super::hitend::note_skill_cold(Ok(table), read(MISSILES_TXT).ok().map(|b| d2r_game::skills::Tsv::parse(&b)));
+        let tables = read("data/global/excel/monstats.txt").and_then(|ms| Ok((ms, read("data/global/excel/difficultylevels.txt")?)));
+        super::super::hitend::note_cold_tables(tables.and_then(|(ms, dl)| super::super::hitend::ColdTables::parse(&ms, &dl)));
+    }
+    let mut plan = unit_plan(m, creation, extra_vel)?;
+    match int(m, "pSrvDoFunc") {
+        Some(1) => {}
+        Some(15) => {
+            // MISSMODE_SrvDo15_FrozenOrb: SubMissile1 every max(Param1, 1) frames, table index step Param2.
+            let sub = m.get("SubMissile1").filter(|v| !v.is_empty()).ok_or(format!("missile {missile} pSrvDoFunc 15 without SubMissile1"))?;
+            let sm = row(sub)?;
+            if int(sm, "pSrvDoFunc") != Some(1) {
+                return Err(format!("sub-missile {sub} pSrvDoFunc {:?} not ported (only 1)", int(sm, "pSrvDoFunc")));
+            }
+            let role = SubRole::Spiral { every: int(m, "Param1").unwrap_or(0).max(1), step: int(m, "Param2").unwrap_or(0) };
+            plan.subs.push(SubPlan { role, plan: unit_plan(sm, Creation::Single, 0)? });
+            // The end: pSrvHitFunc 29 with AlwaysExplode (MissMode.cpp:5227 calls the hit function at the Range).
+            if let Some(hit) = m.get("HitSubMissile1").filter(|v| !v.is_empty()) {
+                if int(m, "pSrvHitFunc") != Some(29) || !plan.always_explode {
+                    return Err(format!("missile {missile} HitSubMissile1 with pSrvHitFunc {:?} / AlwaysExplode {} not ported (only 29 + 1)", int(m, "pSrvHitFunc"), plan.always_explode));
+                }
+                let hm = row(hit)?;
+                let turn = match int(hm, "pSrvDoFunc") {
+                    Some(1) => None,
+                    Some(16) => Some((int(hm, "Param1").unwrap_or(0), int(hm, "Param2").unwrap_or(0).max(1))),
+                    f => return Err(format!("hit sub-missile {hit} pSrvDoFunc {f:?} not ported (only 1 and 16)")),
+                };
+                // The installed column is sHitPar1 (cHitPar1 for the client); 4 -> 16 terminal shards (Frozen Orb fixture).
+                let role = SubRole::EndRing { every: int(m, "sHitPar1").unwrap_or(0).max(1), turn };
+                plan.subs.push(SubPlan { role, plan: unit_plan(hm, Creation::Single, 0)? });
+            }
+        }
+        f => return Err(format!("missile {missile} pSrvDoFunc {f:?} not ported (only 1 = basic missile and 15 = frozen orb)")),
+    }
+    // collide wall hit: the programs of a basic missile's ExplosionMissile and CltHitSubMissile1 (client hit
+    // functions 1, 9, 14 and 25 = Lightning Fury), plus Immolation Arrow's ground fire (`immolationfire`,
+    // pSrvHitFunc 9 -> ground_fire_big.json via firewall source predicate), packed and bound at start.
+    if int(m, "pSrvDoFunc") == Some(1) {
+        for x in wall_hit_missiles(m) {
+            if plan.subs.iter().any(|sp| sp.plan.missile == x) {
+                continue;
+            }
+            let sub_plan = if x == "furylightning" {
+                missiles.iter().find(|r| r.get("Missile").map(String::as_str) == Some(x.as_str()))
+                    .ok_or_else(|| format!("missiles.txt has no row {x}"))
+                    .and_then(|hm| unit_plan(hm, Creation::Single, 0))
+            } else {
+                explosion_plan(read, &map, &missiles, &x, skill, &name)
+            };
+            if let Ok(xp) = sub_plan {
+                plan.subs.push(SubPlan { role: SubRole::WallHit, plan: xp });
+            }
+        }
+        if retail(skill) && matches!(skill, 20 | 35) && !plan.subs.iter().any(|sp| sp.plan.missile == "lightning") {
+            if let Ok((hp, _, _)) = crate::classfx::amazon::lightning_hit_plan(read, skill, &name) {
+                plan.subs.push(SubPlan { role: SubRole::WallHit, plan: hp });
+            }
+        }
+        if retail(skill) && matches!(skill, 44 | 48 | 49) {
+            if let Some(hp) = sorceress_hit_overlay_plan(read, &missiles, m, skill, &name) {
+                if !plan.subs.iter().any(|sp| sp.plan.missile == hp.missile) {
+                    plan.subs.push(SubPlan { role: SubRole::WallHit, plan: hp });
+                }
+            }
+        }
+        if retail(skill) && skill == 27 && !plan.subs.iter().any(|sp| sp.plan.missile == "immolationfire") {
+            if let Ok((entity, program, offset)) = super::super::castapi::firewall::source_program(read, &map, "immolationfire", &name) {
+                let range_frames = missiles.iter().find(|r| r.get("Missile").map(String::as_str) == Some("immolationfire"))
+                    .and_then(|r| int(r, "Range")).unwrap_or(100).max(1) as f32;
+                plan.subs.push(SubPlan {
+                    role: SubRole::WallHit,
+                    plan: MissilePlan {
+                        skill,
+                        skill_name: name.clone(),
+                        creation: Creation::Single,
+                        missile: "immolationfire".into(),
+                        vel: 0,
+                        subtiles_per_frame: 0.0,
+                        speed_world_per_s: 0.0,
+                        range_frames,
+                        accel: 0,
+                        light: Some(6),
+                        explosion: None,
+                        always_explode: false,
+                        entity,
+                        programs: Vec::new(),
+                        program,
+                        offset,
+                        track_transition: None,
+                        subs: Vec::new(),
+                        caster: None,
+                        caster_withheld: None,
+                    },
+                });
+            }
+        }
+    }
+    match caster_programs(read, s) {
+        Ok(Some((caster, programs))) => {
+            plan.caster = Some(caster);
+            plan.add_caster_layers(programs);
+        }
+        Ok(None) => {}
+        Err(e) => plan.caster_withheld = Some(e),
+    }
+    Ok(plan)
+}

@@ -190,11 +190,11 @@ impl BlizzardPlan {
 }
 
 /// `missiles.json` key of a missiles.txt name: the name, else `_` before its trailing digits (cast rule).
-fn hd_key(map: &Value, name: &str) -> Option<String> {
+pub(crate) fn hd_key(map: &Value, name: &str) -> Option<String> {
     super::super::cast::hd_missile(map, name)
 }
 
-fn unit_of(read: Read, map: &Value, rows: &[BTreeMap<String, String>], name: &str) -> std::result::Result<BlizzardMissile, String> {
+pub(crate) fn unit_of(read: Read, map: &Value, rows: &[BTreeMap<String, String>], name: &str) -> std::result::Result<BlizzardMissile, String> {
     let row = rows.iter().find(|r| r.get("Missile").is_some_and(|m| m.eq_ignore_ascii_case(name))).ok_or(format!("missiles.txt has no row {name}"))?;
     let id = int_of(row, "*ID").ok_or(format!("missiles.txt {name}: no *ID"))?;
     let range = int_of(row, "Range").filter(|r| *r > 0).ok_or(format!("missiles.txt {name}: no Range"))?;
@@ -234,7 +234,7 @@ fn unit_of(read: Read, map: &Value, rows: &[BTreeMap<String, String>], name: &st
 }
 
 /// skills.txt calc column of the literal form `parN` -> ParamN (other formulas not ported).
-fn calc_par(s: &BTreeMap<String, String>, calc: &str) -> std::result::Result<i32, String> {
+pub(crate) fn calc_par(s: &BTreeMap<String, String>, calc: &str) -> std::result::Result<i32, String> {
     let f = s.get(calc).map(|v| v.trim().to_ascii_lowercase()).unwrap_or_default();
     let n = f.strip_prefix("par").and_then(|d| d.parse::<u32>().ok()).ok_or(format!("skills.txt Blizzard {calc} {f:?}: only the parN form is ported"))?;
     int_of(s, &format!("Param{n}")).ok_or(format!("skills.txt Blizzard Param{n} empty"))
@@ -555,7 +555,7 @@ impl EffectMotion for Override {
 
 /// One fixed Blizzard unit (always running, no missile clock: the reference player); identity heading unless the
 /// entity selects its rotationOverride.
-fn unit(u: &BlizzardMissile, anchor: [f32; 3], delay_s: f32, life_s: f32, label: &str) -> EffectUnit {
+pub(crate) fn unit(u: &BlizzardMissile, anchor: [f32; 3], delay_s: f32, life_s: f32, label: &str) -> EffectUnit {
     let program = &u.program;
     let motion: Arc<dyn EffectMotion> = match u.selected_rotation() {
         Some(q) => Arc::new(Override { q }),

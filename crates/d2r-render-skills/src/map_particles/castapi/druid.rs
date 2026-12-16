@@ -29,13 +29,13 @@
 //!
 //! Off switches: `D2R_FIRESTORM=0`, `D2R_TWISTER=0`, `D2R_TORNADO=0`, `D2R_ERUPTION=0`,
 //! `D2R_ARMAGEDDON=0`, `D2R_HURRICANE=0` (Cyclone Armor: `D2R_BUFF=0` with the other state skills).
-use super::super::cast::{caster_plan, int, json_of, tsv_rows, Creation, MissilePlan, Read, SubPlan, SubRole, MISSILES_JSON, MISSILES_TXT, SKILLS_TXT, SKILL_LEVEL};
+use super::super::cast::{caster_plan, int, tsv_rows, Creation, MissilePlan, Read, SubPlan, SubRole, SKILLS_TXT, SKILL_LEVEL};
 use super::super::diablo::{classic_subtiles_per_frame, CLASSIC_HZ};
+use super::super::generic::Tables;
 use super::chargedbolt::{cell_centre_world, charged_bolt_velocity, world_cell, ChargedLane, ChargedPlan, Seed, LIFETIME_CAP, PATH_HIGH_SEED};
 use super::firewall::{maker, source_program, firewall_velocity};
 use super::meteor::MeteorFall;
 use super::{collision, CastInput, CastSkill, CastTicker, Fixed, EffectMotion, TickCtx, TickOut, EffectUnit};
-use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -69,30 +69,12 @@ fn roll(s: &mut Seed) -> u32 {
     s.roll()
 }
 
-/// The installed rows of one read.
-struct Tables {
-    skills: crate::map_particles::shared_tsv::Rows,
-    missiles: crate::map_particles::shared_tsv::Rows,
-    map: Value,
-}
-impl Tables {
-    fn read(read: Read) -> std::result::Result<Self, String> {
-        Ok(Self { skills: tsv_rows(&read(SKILLS_TXT)?), missiles: tsv_rows(&read(MISSILES_TXT)?), map: json_of(read, MISSILES_JSON)? })
-    }
-    fn skill(&self, id: u32) -> std::result::Result<&BTreeMap<String, String>, String> {
-        self.skills.iter().find(|r| int(r, "*Id") == Some(id as i32)).ok_or(format!("skills.txt has no row {id}"))
-    }
-    fn missile(&self, name: &str) -> std::result::Result<&BTreeMap<String, String>, String> {
-        self.missiles.iter().find(|r| r.get("Missile").is_some_and(|m| m.eq_ignore_ascii_case(name))).ok_or(format!("missiles.txt has no row {name}"))
-    }
-}
-
-fn col<'a>(r: &'a BTreeMap<String, String>, k: &str) -> Option<&'a str> {
+pub(crate) fn col<'a>(r: &'a BTreeMap<String, String>, k: &str) -> Option<&'a str> {
     r.get(k).map(|v| v.trim_matches('"').trim()).filter(|v| !v.is_empty())
 }
 
 /// A plain integer skill calc (`3`, `par1`..`par8`); other formulas are refused (not ported).
-fn calc_int(s: &BTreeMap<String, String>, k: &str) -> std::result::Result<i32, String> {
+pub(crate) fn calc_int(s: &BTreeMap<String, String>, k: &str) -> std::result::Result<i32, String> {
     let v = col(s, k).ok_or(format!("skills.txt {k} empty"))?.replace(' ', "").to_ascii_lowercase();
     if let Ok(n) = v.parse::<i32>() {
         return Ok(n);
@@ -107,7 +89,7 @@ fn calc_int(s: &BTreeMap<String, String>, k: &str) -> std::result::Result<i32, S
 }
 
 /// The plan of a missiles.txt row for `skill_name` (program by the source-skill filter predicate), Vel 0 allowed.
-fn row_plan(read: Read, t: &Tables, missile: &str, skill: u32, skill_name: &str) -> std::result::Result<MissilePlan, String> {
+pub(crate) fn row_plan(read: Read, t: &Tables, missile: &str, skill: u32, skill_name: &str) -> std::result::Result<MissilePlan, String> {
     let m = t.missile(missile)?;
     let (entity, program, offset) = source_program(read, &t.map, missile, skill_name)?;
     let vel = int(m, "Vel").unwrap_or(0) + SKILL_LEVEL * int(m, "VelLev").unwrap_or(0) / 8;
@@ -136,11 +118,11 @@ fn row_plan(read: Read, t: &Tables, missile: &str, skill: u32, skill_name: &str)
     })
 }
 
-fn sub_unit(plan: MissilePlan) -> SubPlan {
+pub(crate) fn sub_unit(plan: MissilePlan) -> SubPlan {
     SubPlan { role: SubRole::Unit, plan }
 }
 
-fn with_caster(read: Read, s: &BTreeMap<String, String>, plan: &mut MissilePlan) {
+pub(crate) fn with_caster(read: Read, s: &BTreeMap<String, String>, plan: &mut MissilePlan) {
     match caster_plan(read, s) {
         Ok(c) => plan.caster = c,
         Err(e) => plan.caster_withheld = Some(e),
@@ -238,7 +220,7 @@ pub fn spread_plan(read: Read, id: u32, lead: bool, cltdo: i32) -> std::result::
 }
 
 /// Q16 positions -> maker children (update after a cell change, the pre-move position): (update, Q16 position).
-fn cell_children(positions: &[[i64; 2]], updates: usize) -> Vec<(i32, [i64; 2])> {
+pub(crate) fn cell_children(positions: &[[i64; 2]], updates: usize) -> Vec<(i32, [i64; 2])> {
     let cell = |p: [i64; 2]| p.map(|c| c.div_euclid(65536));
     let mut out = Vec::new();
     let mut changed = false;
@@ -415,7 +397,7 @@ pub fn eruption_plan(read: Read) -> std::result::Result<MissilePlan, String> {
 }
 
 /// Free for a created missile: the static grid has none of `mask` at the cell (unknown = blocked); no grid = free.
-fn cell_free(c: [i32; 2], mask: u16) -> bool {
+pub(crate) fn cell_free(c: [i32; 2], mask: u16) -> bool {
     match collision() {
         Some(g) => g.bits(c[0] as i64, c[1] as i64).is_some_and(|b| b & mask == 0),
         None => true,
@@ -491,7 +473,7 @@ pub struct Armageddon;
 pub static ARMAGEDDON_SKILL: Armageddon = Armageddon;
 
 /// The state duration of a 124 skill: auralencalc `ln12 + skill('X'.blvl) * par7` at level 1, other skill levels 0.
-fn aura_frames(s: &BTreeMap<String, String>) -> std::result::Result<i32, String> {
+pub(crate) fn aura_frames(s: &BTreeMap<String, String>) -> std::result::Result<i32, String> {
     super::state::duration_frames(s).map(|(f, _)| f)
 }
 

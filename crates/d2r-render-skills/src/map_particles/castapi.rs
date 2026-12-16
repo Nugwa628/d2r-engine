@@ -399,11 +399,12 @@ pub fn admitted_ids() -> Vec<u32> {
     v
 }
 
-/// The plan of `skill`: its registry entry's [`CastSkill::plan`], else the table chain.
+/// The plan of `skill`: its registry entry's [`CastSkill::plan`], the table chain for other retail rows, else the generic presenter (`Err` names an unknown function id).
 pub fn plan_of(read: Read, skill: u32) -> std::result::Result<MissilePlan, String> {
     match lookup_skill(skill) {
         Some(k) => k.plan(read),
-        None => plan(read, skill),
+        None if d2r_assets::skill_identity::retail(skill) => plan(read, skill),
+        None => super::generic::plan(read, skill, super::cast::SKILL_LEVEL as u32).map(|g| g.base),
     }
 }
 

@@ -1806,6 +1806,8 @@ pub mod diablo;
 pub(crate) mod entity_vfx;
 pub mod cast;
 pub mod castapi; // castapi: one file per castable skill (registry)
+#[allow(dead_code)] // seam API consumed by the family lanes and the cast host
+pub(crate) mod generic; // generic: data-driven skill / missile presenter registries
 pub mod aura_turn; // aura-turn 1212: the classic aura turn for every tagged aura overlay (D2R_AURA_TURN_ALL=0 off)
 pub mod hitend; // hitend: missile end at a hit, hit-effect host profiles
 pub mod enchant; // enchant: Enchant spiral, pvm update context on vfx_enchant (cast hook)
