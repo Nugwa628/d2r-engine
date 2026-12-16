@@ -172,6 +172,10 @@ pub(crate) trait Create: Sync {
     fn launches(&self, plan: &MissilePlan, cast: &CastInput) -> Result<Vec<Launch>, String> {
         create::table_launches(plan, cast)
     }
+    /// Default: straight table flight for one launch; lob overrides range frames from cast distance.
+    fn units(&self, plan: &MissilePlan, cast: &CastInput, launch: &Launch) -> Result<Vec<EffectUnit>, String> {
+        Ok(straight_units(plan, cast, launch))
+    }
 }
 
 /// cltdofunc: client effects of the cast itself (extra overlays, ground effects, child missiles).
@@ -314,29 +318,42 @@ impl GenericPlan {
         }
         for launch in self.create.launches(&self.base, cast)? {
             match self.motion_of(&self.base.missile) {
-                Some((h, l)) => out.extend(h.spawn(l, self, cast, &launch)?),
-                None => out.extend(straight_units(&self.base, cast, &launch)),
+                Some((h, l)) if !(self.create.lob() && l.func == 1) => out.extend(h.spawn(l, self, cast, &launch)?),
+                _ => out.extend(self.create.units(&self.base, cast, &launch)?),
             }
         }
         Ok(out)
     }
 
-    /// Units of one contact of `hit.missile`: every `pCltHitFunc` layer of that missile.
+    /// Units of one contact of `hit.missile`: every `pCltHitFunc` layer of that missile (including child layers).
     pub(crate) fn spawn_hit(&self, hit: &Hit) -> Result<Vec<EffectUnit>, String> {
-        let mut out = Vec::new();
-        for b in &self.layers {
-            if let Bound::MissHit(h, l) = b && l.missile.eq_ignore_ascii_case(hit.missile) {
-                out.extend(h.spawn(l, self, hit)?);
+        fn walk(layers: &[Bound], plan: &GenericPlan, hit: &Hit, out: &mut Vec<EffectUnit>) -> Result<(), String> {
+            for b in layers {
+                if let Bound::MissHit(h, l) = b && l.missile.eq_ignore_ascii_case(hit.missile) {
+                    out.extend(h.spawn(l, plan, hit)?);
+                }
+                walk(&b.parts().1.children, plan, hit, out)?;
             }
+            Ok(())
         }
+        let mut out = Vec::new();
+        walk(&self.layers, self, hit, &mut out)?;
         Ok(out)
     }
 
     pub(crate) fn motion_of(&self, missile: &str) -> Option<(&'static dyn MissDo, &Layer)> {
-        self.layers.iter().find_map(|b| match b {
-            Bound::MissDo(h, l) if l.missile.eq_ignore_ascii_case(missile) => Some((*h, l)),
-            _ => None,
-        })
+        fn walk<'a>(layers: &'a [Bound], missile: &str) -> Option<(&'static dyn MissDo, &'a Layer)> {
+            for b in layers {
+                if let Bound::MissDo(h, l) = b && l.missile.eq_ignore_ascii_case(missile) {
+                    return Some((*h, l));
+                }
+                if let Some(found) = walk(&b.parts().1.children, missile) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        walk(&self.layers, missile)
     }
 }
 

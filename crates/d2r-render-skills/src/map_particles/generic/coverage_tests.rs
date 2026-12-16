@@ -49,8 +49,9 @@ fn unknown_srvdofunc_names_kind_and_id() {
 }
 
 #[test]
-fn unclaimed_lob_row_is_refused() {
-    assert!(resolve(902).unwrap_err().contains("lob"));
+fn lob_row_is_claimed_by_lob_creator() {
+    let err = resolve(902).unwrap_err();
+    assert!(err.contains("genbolt"), "expected LobCreate to claim row 902 and look up genbolt, got: {err}");
 }
 
 #[test]

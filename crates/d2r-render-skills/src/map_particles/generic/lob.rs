@@ -63,8 +63,6 @@ pub(crate) fn lob_frames(plan: &MissilePlan, cast: &CastInput) -> Result<f32, St
 }
 
 /// Units of one lob launch: the straight table flight with its range set to the distance frames (entity scales ride in `effect_units`).
-// Not called yet: the generic spawn seam uses the table range for every creation.
-#[allow(dead_code)]
 pub(crate) fn lob_units(plan: &MissilePlan, cast: &CastInput, launch: &Launch) -> Result<Vec<EffectUnit>, String> {
     let mut lob = plan.clone();
     lob.range_frames = lob_frames(plan, cast)?;
@@ -83,6 +81,9 @@ impl Create for LobCreate {
     }
     fn plan(&self, cx: &Ctx) -> Result<MissilePlan, String> {
         super::create::single_plan(cx)
+    }
+    fn units(&self, plan: &MissilePlan, cast: &CastInput, launch: &Launch) -> Result<Vec<EffectUnit>, String> {
+        lob_units(plan, cast, launch)
     }
 }
 
