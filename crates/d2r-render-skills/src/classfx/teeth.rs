@@ -227,6 +227,7 @@ impl CastSkill for Teeth {
                 [0., 0., 1.]
             };
             units.push(EffectUnit {
+                missile: None,
                 program: source.cast_flash.program.clone(),
                 anchor: cast.origin,
                 delay_s: 0.,

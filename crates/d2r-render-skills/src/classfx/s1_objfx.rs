@@ -315,6 +315,7 @@ fn units(def: &S1Def, clip: &str, set: &ActorSet, world: [f32; 16], t0: f32, lab
             (Arc::new(m), bone, d)
         };
         units.push(EffectUnit {
+            missile: None,
             program: f.program.clone(),
             anchor,
             delay_s: start - t0,

@@ -427,6 +427,7 @@ fn still(
     delay_s: f32,
 ) -> EffectUnit {
     EffectUnit {
+        missile: None,
         program: plan.program.clone(),
         anchor,
         delay_s,

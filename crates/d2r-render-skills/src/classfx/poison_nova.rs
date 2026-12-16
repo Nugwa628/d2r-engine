@@ -140,6 +140,7 @@ pub(super) fn connected_units(
     for (dir, contact) in dirs.into_iter().zip(contacts) {
         let life_s = cast::wall_range_s(contact.as_ref(), range_s);
         units.push(crate::map_particles::castapi::EffectUnit {
+            missile: None,
             program: layer.plan.program.clone(),
             anchor: origin,
             delay_s: delay,

@@ -475,6 +475,7 @@ pub fn units_of_buff(b: &BuffPlan, cast: &CastInput, root: Option<AvatarRoot>) -
         _ => (cast.origin, Arc::new(Follow::new(cast.origin, yaw, root))),
     };
     let unit = |o: &CasterPlan, life_s: f32, hide: bool| EffectUnit {
+        missile: None,
         program: o.program.clone(),
         anchor,
         delay_s: release,
@@ -1025,6 +1026,7 @@ impl HitTicker {
     }
     fn unit(&self, o: &CasterPlan, anchor: [f32; 3], motion: Arc<dyn EffectMotion>, label: String) -> EffectUnit {
         EffectUnit {
+            missile: None,
             program: o.program.clone(),
             anchor,
             delay_s: 0.0,

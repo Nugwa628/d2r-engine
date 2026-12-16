@@ -338,6 +338,7 @@ pub fn spawn_spread(plan: &MissilePlan, cast: &CastInput) -> std::result::Result
             }
         }
         units.push(EffectUnit {
+            missile: None,
             program: plan.program.clone(),
             anchor,
             delay_s: release,
@@ -1181,6 +1182,7 @@ impl CastSkill for Morph {
         };
         let yaw = cast.facing[0].atan2(cast.facing[2]);
         let u = EffectUnit {
+            missile: None,
             program,
             anchor: cast.origin,
             delay_s: 0.0,

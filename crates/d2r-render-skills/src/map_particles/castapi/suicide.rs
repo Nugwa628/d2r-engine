@@ -190,6 +190,7 @@ fn units(plans: &Plans, origin: [f32; 3], d: &Death) -> (Vec<(f32, EffectUnit)>,
         Ok(o) => out.push((
             0.0,
             EffectUnit {
+                missile: None,
                 program: o.program.clone(),
                 anchor: origin,
                 delay_s: 0.0,

@@ -466,6 +466,7 @@ impl CastSkill for ChargedBolt {
                 let motion = crate::classfx::charged_bolt_path::motion(lane, anchor, cast.target, c.stored_vel);
                 let motion: Arc<dyn EffectMotion> = if scale == 1.0 { motion } else { Arc::new(Scaled { inner: motion, scale }) };
                 EffectUnit {
+                    missile: None,
                     program: plan.program.clone(),
                     anchor,
                     delay_s: cast.release.time.max(0.0),

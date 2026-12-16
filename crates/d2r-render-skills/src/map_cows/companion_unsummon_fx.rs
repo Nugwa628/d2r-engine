@@ -99,6 +99,7 @@ pub(crate) fn frame(s: &mut crate::map_particles::ParticleStreamer, root: &Path)
         let mut offset = effect.offset;
         offset[1] += crate::classfx::barbarian_warcries::monster_lift(&effect.program, &monstats);
         let unit = EffectUnit {
+            missile: None,
             program: effect.program.clone(), anchor: pos, delay_s: 0.0, life_s: IMPACT_LIFE_S,
             offset, track: None, missile_frames: None,
             motion: Arc::new(Fixed { dir: [facing.cos(), 0.0, facing.sin()] }),

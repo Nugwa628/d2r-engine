@@ -274,6 +274,7 @@ pub fn item_fx_frame(s: &mut crate::map_particles::ParticleStreamer, root: &std:
         }
         let motion = Arc::new(mc::ItemFxFollow::new(unit, &program, &pose));
         let u = crate::map_particles::castapi::EffectUnit {
+            missile: None,
             program: program.clone(),
             anchor: motion.anchor,
             delay_s: 0.0,
@@ -596,6 +597,7 @@ pub fn actor_ambient_fx_frame(s: &mut crate::map_particles::ParticleStreamer, ro
         };
         let motion = Arc::new(mc::ActorAmbientFxFollow::new(unit, &program, &pose, mesh_records));
         let u = crate::map_particles::castapi::EffectUnit {
+            missile: None,
             program: program.clone(),
             anchor: motion.anchor,
             delay_s: 0.0,

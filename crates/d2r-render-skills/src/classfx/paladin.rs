@@ -121,6 +121,7 @@ impl CastSkill for SacrificeFx {
             return Some(Err("invalid Sacrifice target".into()));
         }
         let unit = EffectUnit {
+            missile: None,
             program: plan.program.clone(),
             anchor: cast.target,
             delay_s: cast.release.time.max(0.),
@@ -254,6 +255,7 @@ impl CastSkill for ChargeFx {
             Arc::new(Fixed { dir })
         };
         let mut units = vec![EffectUnit {
+            missile: None,
             program: plan.program.clone(),
             anchor: cast.origin,
             delay_s: 0.0,
@@ -274,6 +276,7 @@ impl CastSkill for ChargeFx {
             let impact_anchor = if dist > CHARGE_MELEE_THRESHOLD_HD { cast.target } else { cast.origin };
             let impact_delay = if dist > CHARGE_MELEE_THRESHOLD_HD { travel_s } else { 0.0 };
             units.push(EffectUnit {
+                missile: None,
                 program: sub.plan.program.clone(),
                 anchor: impact_anchor,
                 delay_s: impact_delay,
@@ -338,6 +341,7 @@ impl CastSkill for VengeanceFx {
         }
         let release_s = cast.release.time.max(0.0);
         let mut units = vec![EffectUnit {
+            missile: None,
             program: plan.program.clone(),
             anchor: cast.target,
             delay_s: release_s,
@@ -356,6 +360,7 @@ impl CastSkill for VengeanceFx {
         }];
         for (idx, sub) in plan.subs.iter().enumerate() {
             units.push(EffectUnit {
+                missile: None,
                 program: sub.plan.program.clone(),
                 anchor: cast.target,
                 delay_s: release_s,
@@ -447,6 +452,7 @@ impl CastSkill for FistOfTheHeavensFx {
 
         // 1. Primary sky bolt strike (`handofgod` -> HandofGodMissile.particles) at the target.
         units.push(EffectUnit {
+            missile: None,
             program: plan.program.clone(),
             anchor: cast.target,
             delay_s: release_s,

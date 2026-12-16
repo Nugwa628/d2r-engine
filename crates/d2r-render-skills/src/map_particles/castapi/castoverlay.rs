@@ -73,6 +73,7 @@ pub struct MonOverlay {
 impl MonOverlay {
     fn units(&self, anchor: [f32; 3], life_s: f32, motion: Arc<dyn EffectMotion>, label: String, policies: Vec<String>) -> Vec<EffectUnit> {
         let base = EffectUnit {
+            missile: None,
             program: self.programs[0].program.clone(), anchor, delay_s: 0.0, life_s,
             offset: self.programs[0].offset, track: None, missile_frames: None, motion,
             running_for_life: true, hide_at_end: false, light: false, label, host_ints: Vec::new(),

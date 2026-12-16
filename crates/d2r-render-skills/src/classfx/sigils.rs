@@ -214,6 +214,7 @@ impl Hit {
             return Err("invalid Sigil target root".into());
         }
         Ok(EffectUnit {
+            missile: None,
             program: self.program.clone(),
             anchor,
             delay_s: 0.,

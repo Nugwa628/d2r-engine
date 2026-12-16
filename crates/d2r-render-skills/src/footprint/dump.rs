@@ -172,6 +172,7 @@ fn footprint_records_lit_check() {
 
     // Same stationary foot and native seed as the cast-path dump, independent of other tests' cast serials.
     let unit = castapi::EffectUnit {
+        missile: None,
         program: key.into(),
         anchor: [0.0; 3],
         delay_s: 0.0,

@@ -185,6 +185,7 @@ impl CastSkill for Fist {
             let strike = plan.subs.iter().find(|s| s.role == SubRole::Unit && s.plan.program == source.overlay_program)
                 .ok_or("Fist of the Heavens strike program not packed")?;
             units.push(EffectUnit {
+                missile: None,
                 program: strike.plan.program.clone(), anchor: target.pos, delay_s: cast.release.time.max(0.), life_s: source.overlay_s,
                 offset: source.overlay_offset, track: None, missile_frames: None,
                 motion: Arc::new(FollowUnit::new(target.id, target.pos, target.facing)), running_for_life: true,

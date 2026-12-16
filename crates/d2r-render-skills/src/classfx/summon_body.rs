@@ -100,6 +100,7 @@ pub fn publish(summons: Vec<Summon>) {
             println!("906 druid summon body {} on unit {:#x} ({}) bone {} at {:?}", s.skill, s.unit, s.monstats, b.bone, s.pos);
         }
         let unit = EffectUnit {
+            missile: None,
             program: b.program.clone(),
             anchor: s.pos,
             delay_s: 0.0,

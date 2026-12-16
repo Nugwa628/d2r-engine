@@ -129,6 +129,7 @@ pub(crate) fn unit(
         .ok_or_else(|| format!("invalid revealed missile {missile} countdown"))?;
     let dir = [0., 0., 1.];
     Ok(EffectUnit {
+        missile: None,
         program: plan.program.clone(), anchor, delay_s: 0.0, life_s, offset: plan.offset,
         track: None, missile_frames: Some((frames, CLASSIC_HZ)),
         motion: match sigils::rotation(plan.skill) {

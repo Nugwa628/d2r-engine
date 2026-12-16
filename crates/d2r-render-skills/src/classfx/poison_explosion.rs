@@ -186,6 +186,7 @@ pub(super) fn connected_units(center: [f32; 3], delay_s: f32) -> Result<Vec<Effe
     let (center, _) = corpse_explosion::snap_dead_corpse(center);
     let delay = delay_s.max(0.);
     let make = |layer: &Layer, name: &'static str, at: [f32; 3], delay_s: f32, life_s: f32, light: bool, motion: Arc<dyn EffectMotion>| EffectUnit {
+        missile: None,
         program: layer.plan.program.clone(),
         anchor: at,
         delay_s,
@@ -420,6 +421,7 @@ fn show(
         });
     }
     let unit = EffectUnit {
+        missile: None,
         program: plan.program.clone(),
         anchor: at,
         delay_s: 0.,

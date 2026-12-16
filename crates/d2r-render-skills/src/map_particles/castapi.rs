@@ -494,8 +494,10 @@ impl GenericCast {
     /// contact is traced here), and its `pCltHitFunc` units follow. A unit contact calls [`Self::spawn_hit`] at the struck unit's point.
     pub fn ground_hits(&self, cast: &CastInput, units: &[EffectUnit]) -> std::result::Result<Vec<EffectUnit>, String> {
         let mut out = Vec::new();
+        let plans = self.plan.plans();
         for u in units.iter().filter(|u| u.missile_frames.is_some() && u.motion.speed_at(0.0) > 0.0) {
-            let Some(missile) = self.plan.plans().into_iter().find(|p| p.program == u.program).map(|p| p.missile.as_str()) else { continue };
+            // Only the primary program of a logical missile draws its contact: its other program layers share the identity.
+            let Some(missile) = u.missile.as_deref().filter(|m| plans.iter().any(|p| p.missile.eq_ignore_ascii_case(m) && p.program == u.program)) else { continue };
             let (shift, dir) = u.motion.path(u.life_s);
             let pos = [0, 1, 2].map(|i| u.anchor[i] + shift[i]);
             out.extend(self.spawn_hit(cast, missile, pos, dir, u.delay_s + u.life_s)?);
@@ -504,12 +506,18 @@ impl GenericCast {
     }
 }
 
-/// The units of `units` in order, each distinct start once: same program, anchor, delay, life, offset and path.
+/// The units of `units` in order, each distinct start once: same missile row, program, anchor, delay, life, offset, path, scale, tracking and end behavior.
 fn drop_repeats(units: Vec<EffectUnit>) -> Vec<EffectUnit> {
     let key = |u: &EffectUnit| {
         let (end, dir) = u.motion.path(u.life_s);
-        let bits = |v: &[f32]| v.iter().map(|c| c.to_bits()).collect::<Vec<u32>>();
-        (u.program.clone(), bits(&u.anchor), bits(&[u.delay_s, u.life_s]), bits(&u.offset), bits(&end), bits(&dir), bits(&u.motion.path(0.0).1))
+        // `+ 0.0` folds -0.0 into 0.0 so equal values share their bits.
+        let bits = |v: &[f32]| v.iter().map(|c| (c + 0.0).to_bits()).collect::<Vec<u32>>();
+        let track = u.track.map(|(transition, rel)| bits(&[transition, rel[0], rel[1], rel[2]]));
+        let scale = bits(&[u.motion.scale_at(0.0), u.motion.scale_at(u.life_s)]);
+        (
+            (u.program.clone(), u.missile.clone(), bits(&u.anchor), bits(&[u.delay_s, u.life_s]), bits(&u.offset), bits(&end), bits(&dir), bits(&u.motion.path(0.0).1)),
+            (scale, track, u.hide_at_end, u.running_for_life),
+        )
     };
     let mut seen = Vec::new();
     units.into_iter().filter(|u| {
@@ -1070,6 +1078,8 @@ pub struct EffectUnit {
     pub seed: Option<u32>,
     /// Host policies printed with the first cast of this program (SOURCE / PORT / HYPOTHESIS / AUTHORED labels).
     pub policies: Vec<String>,
+    /// The missiles.txt row this unit was placed for (set by the plan that placed it); None for units that are no missile row.
+    pub missile: Option<String>,
 }
 
 impl EffectUnit {
@@ -1091,6 +1101,7 @@ impl EffectUnit {
             host_ints: Vec::new(),
             seed: None,
             policies: Vec::new(),
+            missile: Some(plan.missile.clone()),
         }
     }
     /// A stationary program of `plan` at `anchor` (ground effect), emitting for `life_s`.
@@ -1111,6 +1122,7 @@ impl EffectUnit {
             host_ints: Vec::new(),
             seed: None,
             policies: Vec::new(),
+            missile: Some(plan.missile.clone()),
         }
     }
 }
@@ -1339,6 +1351,88 @@ mod generic_host_tests {
         reset_generic();
         assert!(withhold_once(skill, "again").is_some());
         reset_generic();
+    }
+
+    const SHARED_MISSILES: &str = "Missile\t*ID\tVel\tRange\tpCltHitFunc\tcHitPar1\tcHitPar2\tcHitPar3\tCltHitSubMissile1\n\
+        bolta\t310\t12\t30\t1\t3\t1\t0\tsubone\n\
+        boltb\t311\t12\t30\t1\t1\t1\t0\tsubtwo\n\
+        multi\t312\t12\t30\t1\t3\t1\t0\tsubone\n\
+        subone\t301\t\t20\t\t\t\t\t\n\
+        subtwo\t302\t\t20\t\t\t\t\t\n";
+
+    /// `bolta` and `boltb` share one primary program; `multi` has two program layers.
+    fn shared_program_cast() -> GenericCast {
+        let program = |name: &str| format!("data/hd/vfx/particles/test/{name}.particles");
+        let entity = |names: &[&str]| {
+            let entities: Vec<_> = names.iter().enumerate().map(|(i, n)| json!({"name": format!("e{i}"), "components": [{"type": "VfxDefinitionComponent", "filename": program(n)}]})).collect();
+            json!({"entities": entities}).to_string().into_bytes()
+        };
+        let files = BTreeMap::from([
+            (SKILLS_TXT.to_string(), SKILLS.as_bytes().to_vec()),
+            (MISSILES_TXT.to_string(), SHARED_MISSILES.as_bytes().to_vec()),
+            (MISSILES_JSON.to_string(), json!({"bolta": "ent_shared", "boltb": "ent_shared", "multi": "ent_multi", "subone": "ent_subone", "subtwo": "ent_subtwo"}).to_string().into_bytes()),
+            ("data/hd/missiles/ent_shared.json".to_string(), entity(&["shared"])),
+            ("data/hd/missiles/ent_multi.json".to_string(), entity(&["multi_a", "multi_b"])),
+            ("data/hd/missiles/ent_subone.json".to_string(), entity(&["subone"])),
+            ("data/hd/missiles/ent_subtwo.json".to_string(), entity(&["subtwo"])),
+        ]);
+        let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
+        let tables = generic::Tables::read(&read).unwrap();
+        let cx = generic::Ctx { read: &read, tables: &tables, skill: tables.skill(902).unwrap(), id: 902, name: "mod_bolt", lvl: GENERIC_LEVEL };
+        let flight = |name: &str| cx.flight_plan(tables.missile(name).unwrap(), 0).unwrap();
+        let mut base = flight("bolta");
+        for name in ["boltb", "multi"] {
+            base.subs.push(super::super::cast::SubPlan { role: SubRole::Unit, plan: flight(name) });
+        }
+        let layers = ["bolta", "boltb", "multi"].into_iter().flat_map(|n| generic::missile_layers(&cx, n).unwrap()).collect();
+        GenericCast { plan: Arc::new(generic::GenericPlan { skill: 902, name: "mod_bolt".into(), lvl: GENERIC_LEVEL, base, create: &generic::create::TABLE_CREATE, layers }) }
+    }
+
+    fn placed(cast_fx: &GenericCast, missile: &str, anchor: [f32; 3]) -> Vec<EffectUnit> {
+        let plans = cast_fx.plan.plans();
+        let plan = plans.into_iter().find(|p| p.missile == missile).unwrap();
+        plan.effect_units(EffectUnit::missile(plan, &cast(), anchor, [1.0, 0.0, 0.0], 0.0), None)
+    }
+
+    #[test]
+    fn ground_contacts_follow_each_missile_rows_own_hit_effect() {
+        let cast_fx = shared_program_cast();
+        let input = cast();
+        let (a, b) = (placed(&cast_fx, "bolta", [0.0; 3]), placed(&cast_fx, "boltb", [0.0, 0.0, 50.0]));
+        assert_eq!((a.len(), b.len()), (1, 1));
+        assert_eq!(a[0].program, b[0].program, "the two rows share their primary program");
+        let programs = |units: &[EffectUnit]| units.iter().map(|u| u.program.rsplit('/').next().unwrap().to_string()).collect::<BTreeSet<_>>();
+        let hits_a = cast_fx.ground_hits(&input, &a).unwrap();
+        let hits_b = cast_fx.ground_hits(&input, &b).unwrap();
+        assert_eq!(programs(&hits_a), BTreeSet::from(["subone.particles".to_string()]));
+        assert_eq!(programs(&hits_b), BTreeSet::from(["subtwo.particles".to_string()]));
+        let both = cast_fx.ground_hits(&input, &[a, b].concat()).unwrap();
+        assert_eq!(both.len(), hits_a.len() + hits_b.len());
+    }
+
+    #[test]
+    fn a_multi_program_missile_has_one_ground_contact() {
+        let cast_fx = shared_program_cast();
+        let units = placed(&cast_fx, "multi", [0.0; 3]);
+        assert_eq!(units.len(), 2, "two program layers");
+        assert!(units.iter().all(|u| u.missile.as_deref() == Some("multi")));
+        let once = cast_fx.ground_hits(&cast(), &units[..1]).unwrap();
+        assert!(!once.is_empty());
+        assert_eq!(cast_fx.ground_hits(&cast(), &units).unwrap().len(), once.len());
+    }
+
+    #[test]
+    fn layers_that_differ_in_scale_tracking_or_end_behavior_are_all_kept() {
+        let plan = presented(902, false).1.unwrap().plan.base.clone();
+        let input = cast();
+        let base = EffectUnit::missile(&plan, &input, [1.0, 0.0, 2.0], [1.0, 0.0, 0.0], 0.0);
+        let scaled = |scale: f32| EffectUnit { motion: Arc::new(Scaled { inner: base.motion.clone(), scale }), ..base.clone() };
+        let tracked = EffectUnit { track: Some((0.1, [0.0, 1.0, 0.0])), ..base.clone() };
+        let hidden = EffectUnit { hide_at_end: true, ..base.clone() };
+        let kept = drop_repeats(vec![base.clone(), scaled(2.0), scaled(0.5), tracked.clone(), hidden.clone()]);
+        assert_eq!(kept.len(), 5);
+        let again = drop_repeats(vec![base.clone(), scaled(2.0), scaled(2.0), tracked.clone(), tracked, hidden.clone(), hidden, base]);
+        assert_eq!(again.len(), 4, "only the true repeats collapse");
     }
 
     #[test]

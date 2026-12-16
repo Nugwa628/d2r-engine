@@ -153,6 +153,7 @@ impl Pillars {
             }
         };
         let unit = EffectUnit {
+            missile: None,
             program: PROGRAM.into(),
             anchor,
             motion: Arc::new(GleamOwner),

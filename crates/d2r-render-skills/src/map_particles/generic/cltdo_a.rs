@@ -321,6 +321,7 @@ fn spray_units(layer: &Layer, gp: &GenericPlan, cast: &CastInput, count: usize, 
     for lane in lanes {
         let n = lane.lane;
         let unit = EffectUnit {
+            missile: None,
             program: mp.program.clone(),
             anchor,
             delay_s: cast.release.time.max(0.0),

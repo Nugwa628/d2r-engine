@@ -187,6 +187,7 @@ pub(super) fn take_units() -> Vec<EffectUnit> {
             owner.pending = false;
             owner.motion = Arc::downgrade(&motion);
             units.push(EffectUnit {
+                missile: None,
                 program: visual.program.clone(),
                 anchor: u.pos,
                 offset,

@@ -127,6 +127,7 @@ pub(in super::super) fn pending(roster: &super::super::Roster) -> Option<(Weak<M
     let (program, offset, hard_kill) =
         SOURCES.lock().unwrap_or_else(|e| e.into_inner())[aura.slot()].clone()?;
     let unit = EffectUnit {
+        missile: None,
         program,
         anchor,
         offset,

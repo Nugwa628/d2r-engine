@@ -170,6 +170,7 @@ impl CurseFx {
 
 fn unit(plan: &MissilePlan, at: [f32; 3], delay: f32) -> EffectUnit {
     EffectUnit {
+        missile: None,
         program: plan.program.clone(),
         anchor: at,
         delay_s: delay,

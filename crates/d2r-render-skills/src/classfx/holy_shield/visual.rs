@@ -293,6 +293,7 @@ impl ShieldPart {
             pose: Mutex::new(pose),
         });
         let unit = EffectUnit {
+            missile: None,
             program: binding.program.clone(),
             anchor: pose.position,
             offset: [0.; 3],

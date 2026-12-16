@@ -1125,6 +1125,7 @@ pub fn stage_object_effects(
             clip.to_string(),
             unit,
             super::EffectUnit {
+                missile: None,
                 program: e.program.clone(),
                 anchor: cap.at,
                 delay_s: 0.0,
@@ -1280,6 +1281,7 @@ pub fn clip_fx_frame(s: &mut super::super::ParticleStreamer, root: &std::path::P
             let (at, offset, motion) = clip_placement_with_stop(uc.id, e, &bw, dir, attach_stop.clone());
             let first = CLIP_PRINTED.lock().map(|mut v| if v.contains(&e.program) { false } else { v.push(e.program.clone()); true }).unwrap_or(false);
             let u = super::EffectUnit {
+                missile: None,
                 program: e.program.clone(),
                 anchor: at,
                 delay_s: 0.0,

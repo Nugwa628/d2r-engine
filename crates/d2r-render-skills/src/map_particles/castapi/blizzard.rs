@@ -567,6 +567,7 @@ pub(crate) fn unit(u: &BlizzardMissile, anchor: [f32; 3], delay_s: f32, life_s: 
         Arc::new(Scaled { inner: motion, scale: u.scale })
     };
     EffectUnit {
+        missile: None,
         program: program.to_string(),
         anchor,
         delay_s,

@@ -302,6 +302,7 @@ impl MissDo for Tail {
 
     fn plan(&self, cx: &Ctx, func: u32, row: &Row) -> Result<Layer, String> {
         let name = name_of(row);
+        let _guard = super::PlanGuard::enter(&name)?;
         let range = range_of(cx, row)?;
         let par = |k: usize| int(row, &format!("CltParam{k}")).unwrap_or(0);
         let mut layer = Layer::new(func, &name);
@@ -943,6 +944,19 @@ mod tests {
         let vines = "vines\t2\t49\t\t7\t20\t\t9\t\t\t\t\t\t";
         let e = run(&[BASE, vines], &[], "vines").err().unwrap();
         assert!(e.contains("no CltSubMissile1"), "{e}");
+    }
+
+    #[test]
+    fn mutually_referencing_trail_rows_are_a_clean_cycle_error() {
+        let rows = [BASE, "loopa\t2\t3\t\t\t10\t\t\t\t\t\tloopb\t\t", "loopb\t3\t3\t\t\t10\t\t\t\t\t\tloopa\t\t"];
+        let e = run(&rows, &[], "loopa").err().unwrap();
+        assert!(e.contains("cycle"), "{e}");
+        let files = fixture(&rows, &[]);
+        let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
+        let tables = Tables::read(&read).unwrap();
+        let cx = Ctx { read: &read, tables: &tables, skill: tables.skill(900).unwrap(), id: 900, name: "testskill", lvl: 1 };
+        assert!(missile_layers(&cx, "loopb").unwrap_err().contains("cycle"));
+        assert!(missile_layers(&cx, "loopa").is_err(), "the guard is released, so planning again fails the same way");
     }
 
     #[test]

@@ -207,6 +207,7 @@ fn sigil_spawn(
         .max(1) as f32;
     let life_s = frames / CLASSIC_HZ;
     let unit = EffectUnit {
+        missile: None,
         program: plan.program.clone(),
         anchor: cast.target,
         delay_s: cast.release.time.max(0.0),
@@ -330,6 +331,7 @@ impl CastSkill for EngorgeFx {
 
         let mut units = Vec::with_capacity(1 + demon_positions.len());
         units.push(EffectUnit {
+            missile: None,
             program: cfg.corpse.program.clone(),
             anchor: cast.target,
             delay_s: release_s,
@@ -369,6 +371,7 @@ impl CastSkill for EngorgeFx {
                 max_life_s
             };
             units.push(EffectUnit {
+                missile: None,
                 program: plan.program.clone(),
                 anchor: cast.target,
                 delay_s: release_s,
@@ -764,6 +767,7 @@ impl CastSkill for MiasmaChainsFx {
         });
 
         let link_unit = EffectUnit {
+            missile: None,
             program: plan.program.clone(),
             anchor: cast.origin,
             delay_s: release_s,
@@ -783,6 +787,7 @@ impl CastSkill for MiasmaChainsFx {
             ],
         };
         let cloud_unit = EffectUnit {
+            missile: None,
             program: cfg.cloud.program.clone(),
             anchor: cast.origin,
             delay_s: release_s + flight_s,
@@ -905,6 +910,7 @@ impl CastSkill for AbyssFx {
         let release_s = cast.release.time.max(0.0);
         let vortex_s = plan.range_s();
         let vortex = EffectUnit {
+            missile: None,
             program: plan.program.clone(),
             anchor: cast.target,
             delay_s: release_s,
@@ -927,6 +933,7 @@ impl CastSkill for AbyssFx {
             ],
         };
         let explode = EffectUnit {
+            missile: None,
             program: cfg.explode.program.clone(),
             anchor: cast.target,
             delay_s: release_s + vortex_s,

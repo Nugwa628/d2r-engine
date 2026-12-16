@@ -702,6 +702,7 @@ fn server_pose(id: u32) -> Option<([f32; 3], Option<f32>)> {
 fn monster_straight_unit(plan: &MissilePlan, origin: [f32; 3], dir: [f32; 3], delay_s: f32, label: String) -> EffectUnit {
     let range_s = (plan.range_frames / CLASSIC_HZ).max(0.12);
     EffectUnit {
+        missile: None,
         program: plan.program.clone(),
         anchor: origin,
         delay_s,
@@ -901,6 +902,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                         let d = [a.cos(), 0.0, a.sin()];
                                         let anchor = [origin[0] + d[0] * radius, origin[1], origin[2] + d[2] * radius];
                                         units.push(EffectUnit {
+                                            missile: None,
                                             program: plan.program.clone(),
                                             anchor,
                                             delay_s: release_s + delay_s,
@@ -942,6 +944,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 let step = (idx as f32) * 2.0;
                                 let anchor = [aim[0] + perp[0] * step, aim[1], aim[2] + perp[2] * step];
                                 units.push(EffectUnit {
+                                    missile: None,
                                     program: plan.program.clone(),
                                     anchor,
                                     delay_s: release_s + (idx.abs() as f32) * 0.04,
@@ -1124,6 +1127,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 if let Some(mp) = &maker_plan {
                                     let anchor = cell_centre_world(caster_cell, origin[1]);
                                     units.push(EffectUnit {
+                                        missile: None,
                                         program: mp.program.clone(),
                                         anchor,
                                         delay_s: release_s,
@@ -1148,6 +1152,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                         (pos_q16[1] as f64 / 65536.0 * 2.0) as f32,
                                     ];
                                     units.push(EffectUnit {
+                                        missile: None,
                                         program: plan.program.clone(),
                                         anchor,
                                         delay_s: release_s + (k + 1) as f32 / CLASSIC_HZ,
@@ -1187,6 +1192,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 let anchor = [origin[0] + ox, origin[1], origin[2] + oz];
                                 let drop_s = release_s + (idx as f32) * 0.45;
                                 units.push(EffectUnit {
+                                    missile: None,
                                     program: plan.program.clone(),
                                     anchor,
                                     delay_s: drop_s,
@@ -1205,6 +1211,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 });
                                 if let Some(ep) = &exp_plan {
                                     units.push(EffectUnit {
+                                        missile: None,
                                         program: ep.program.clone(),
                                         anchor,
                                         delay_s: drop_s + rock_s,
@@ -1224,6 +1231,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 }
                                 if let Some(fp) = &fire_plan {
                                     units.push(EffectUnit {
+                                        missile: None,
                                         program: fp.program.clone(),
                                         anchor,
                                         delay_s: drop_s + rock_s,
@@ -1248,6 +1256,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         30 | 55 | 98 | 112 | 140 | 141 | 143 | 151 if !(retail && matches!(skill, 138 | 146 | 330)) => {
                             let anchor = if matches!(sk.srvdofunc, 98 | 151) { origin } else { aim };
                             units.push(EffectUnit {
+                                missile: None,
                                 program: plan.program.clone(),
                                 anchor,
                                 delay_s: 0.0,
@@ -1271,6 +1280,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                     && let Some(MonsterMissileSpec::Particle(bp)) = resolve_monster_missile(read, &tables, b_name, "Corpse Explosion", 1.0)
                                 {
                                     units.push(EffectUnit {
+                                        missile: None,
                                         program: bp.program.clone(),
                                         anchor: aim,
                                         delay_s: 0.0,
@@ -1295,6 +1305,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                     && let Some(MonsterMissileSpec::Particle(cp)) = resolve_monster_missile(read, &tables, c_name, &sk.name, 1.0)
                                 {
                                     units.push(EffectUnit {
+                                        missile: None,
                                         program: cp.program.clone(),
                                         anchor: origin,
                                         delay_s: 0.0,
@@ -1317,6 +1328,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         // Baal Taunt (284, srvdofunc 28): poison + lightning taunt burst at aim.
                         28 if retail && skill == 284 => {
                             units.push(EffectUnit {
+                                missile: None,
                                 program: plan.program.clone(),
                                 anchor: aim,
                                 delay_s: 0.0,
@@ -1335,6 +1347,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                             });
                             if let Some(MonsterMissileSpec::Particle(lp)) = resolve_monster_missile(read, &tables, "baal taunt lightning trail", "Baal Taunt", 1.0) {
                                 units.push(EffectUnit {
+                                    missile: None,
                                     program: lp.program.clone(),
                                     anchor: aim,
                                     delay_s: 0.16,
@@ -1374,6 +1387,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 let delay_s = release_s + (idx as f32) * 0.16;
                                 let anchor = [aim[0] + ox, aim[1], aim[2] + oz];
                                 units.push(EffectUnit {
+                                    missile: None,
                                     program: plan.program.clone(),
                                     anchor,
                                     delay_s,
@@ -1392,6 +1406,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 });
                                 if let Some(ep) = &exp_plan {
                                     units.push(EffectUnit {
+                                        missile: None,
                                         program: ep.program.clone(),
                                         anchor,
                                         delay_s: delay_s + shard_s * 0.7,
@@ -1415,6 +1430,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         28 => {
                             let ind_s = (plan.range_frames / CLASSIC_HZ).max(0.5);
                             units.push(EffectUnit {
+                                missile: None,
                                 program: plan.program.clone(),
                                 anchor: aim,
                                 delay_s: 0.0,
@@ -1433,6 +1449,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                             });
                             if let Some(MonsterMissileSpec::Particle(drop_plan)) = resolve_monster_missile(read, &tables, "vampiremeteor", &sk.name, 1.0) {
                                 units.push(EffectUnit {
+                                    missile: None,
                                     program: drop_plan.program.clone(),
                                     anchor: aim,
                                     delay_s: ind_s,
@@ -1455,6 +1472,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         // Act V Barbarian Hireling Battle Cry (146) stationary bursts at origin.
                         _ if retail && matches!(skill, 138 | 146 | 330) => {
                             units.push(EffectUnit {
+                                missile: None,
                                 program: plan.program.clone(),
                                 anchor: origin,
                                 delay_s: 0.0,
@@ -1503,6 +1521,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                     let travel_s = travel_dist / plan.speed_world_per_s;
                                     let hit_pos = [origin[0] + dir[0] * travel_dist, origin[1], origin[2] + dir[2] * travel_dist];
                                     units.push(EffectUnit {
+                                        missile: None,
                                         program: ep.program.clone(),
                                         anchor: hit_pos,
                                         delay_s: delay_s + travel_s,
@@ -1700,6 +1719,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
                 .map(|lane| {
                     let n = lane.lane;
                     EffectUnit {
+                        missile: None,
                         program: plan.program.clone(),
                         anchor,
                         delay_s: 0.0,
@@ -1725,6 +1745,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
             let dir = if n > 1e-6 { [dx / n, 0.0, dz / n] } else { [0.0, 0.0, 1.0] };
             let range_s = plan.range_frames / CLASSIC_HZ;
             vec![EffectUnit {
+                missile: None,
                 program: plan.program.clone(),
                 anchor: origin,
                 delay_s: 0.0,
@@ -1750,6 +1771,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
             let maker_s = maker.range_frames / CLASSIC_HZ;
             let wave_s = wave.range_frames / CLASSIC_HZ;
             let mut units = vec![EffectUnit {
+                missile: None,
                 program: maker.program.clone(),
                 anchor: origin,
                 delay_s: 0.0,
@@ -1778,6 +1800,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
                     let delay_s = tick as f32 / CLASSIC_HZ;
                     for (side, dir) in [("L", perp), ("R", [-perp[0], 0.0, -perp[2]])] {
                         units.push(EffectUnit {
+                            missile: None,
                             program: wave.program.clone(),
                             anchor: pos,
                             delay_s,
@@ -1812,6 +1835,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
             let mut tick = 0;
             while tick < duration_ticks {
                 units.push(EffectUnit {
+                    missile: None,
                     program: flame.program.clone(),
                     anchor: origin,
                     delay_s: tick as f32 / CLASSIC_HZ,
@@ -1835,6 +1859,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
         TrapPlan::CorpseExplosion(burst) => {
             let range_s = burst.range_frames / CLASSIC_HZ;
             vec![EffectUnit {
+                missile: None,
                 program: burst.program.clone(),
                 anchor: aim,
                 delay_s: 0.0,
@@ -1861,6 +1886,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
             };
             let range_s = b.range_frames / CLASSIC_HZ;
             vec![EffectUnit {
+                missile: None,
                 program: b.program.clone(),
                 anchor: origin,
                 delay_s: 0.0,
@@ -1984,6 +2010,7 @@ pub fn trap_frame(s: &mut super::super::ParticleStreamer, root_path: &std::path:
                     live_end: false,
                 });
                 vec![EffectUnit {
+                    missile: None,
                     program: b.program.clone(),
                     anchor: origin,
                     delay_s: 0.0,

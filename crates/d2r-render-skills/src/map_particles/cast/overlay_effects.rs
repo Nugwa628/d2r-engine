@@ -138,6 +138,7 @@ impl CastFx {
         // fading the shrine/hero icon out and restarting it.
         let live_life = if held { f32::INFINITY } else { plan.range_s() };
         let unit = EffectUnit {
+            missile: None,
             program: plan.program.clone(), anchor: origin, delay_s: 0., life_s: live_life, offset,
             track: None, missile_frames: None, motion, running_for_life: true, hide_at_end: false,
             light: true, label: asset.name.into(), host_ints: Vec::new(), seed: None, policies: Vec::new(),

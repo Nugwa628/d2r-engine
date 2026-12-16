@@ -471,6 +471,7 @@ fn spawn(s: &mut crate::map_particles::ParticleStreamer, root: &std::path::Path,
         for program in programs {
             let first = with_state(|st| if st.printed.contains(&program) { false } else { st.printed.push(program.clone()); true });
             let u = crate::map_particles::castapi::EffectUnit {
+                missile: None,
                 program: program.clone(),
                 anchor: p,
                 delay_s: 0.0,

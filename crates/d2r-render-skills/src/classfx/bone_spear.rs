@@ -87,6 +87,7 @@ pub(crate) fn cast_unit(plan: &MissilePlan, origin: [f32; 3], dir: [f32; 3]) -> 
         [0., 0., 1.]
     };
     Some(EffectUnit {
+        missile: None,
         program: sub.program.clone(),
         anchor: origin,
         delay_s: 0.,

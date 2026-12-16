@@ -94,6 +94,7 @@ pub(crate) fn consume_unit(plan: &MissilePlan, cast: &CastInput) -> Result<Effec
         return Err("expected the connected Consume plan and a finite player root".into());
     }
     Ok(EffectUnit {
+        missile: None,
         program: plan.program.clone(),
         anchor: cast.origin,
         delay_s: 0.0,

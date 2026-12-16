@@ -312,6 +312,7 @@ impl Guided {
         let plan = &self.source.impact;
         let clock = crate::map_particles::cast::clock(0.);
         let unit = EffectUnit {
+            missile: None,
             program: plan.program.clone(),
             anchor: floor,
             delay_s: 0.,

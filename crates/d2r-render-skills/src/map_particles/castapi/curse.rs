@@ -151,6 +151,7 @@ pub fn curse_plans(c: &Curse) -> Vec<(u32, MissilePlan)> {
 /// curse_hit only) and curse_hit once.
 pub fn curse_units(c: &Curse, root: super::super::buff::AvatarRoot, life_s: Option<f32>, label: &str) -> Vec<EffectUnit> {
     let unit = |o: &CurseOverlay, life: f32, hide: bool, name: String| EffectUnit {
+        missile: None,
         program: o.program.clone(),
         anchor: root.at,
         delay_s: 0.0,

@@ -428,6 +428,7 @@ pub(crate) fn release_local(skill: u32, born: u64, anchor: [f32; 3], trace_cast:
             rotation: heading_root(dir, visual.root),
         };
         EffectUnit {
+            missile: None,
             program: plan.program.clone(), anchor, delay_s: 0., life_s,
             offset: plan.offset, track: None, missile_frames: Some((plan.range_frames, CLASSIC_HZ)),
             motion: Arc::new(motion), running_for_life: true, hide_at_end: visual.hide_at_end, light: false,
@@ -473,6 +474,7 @@ fn release_leap_dust(born: u64, anchor: [f32; 3], trace_cast: u64) -> Option<Loc
         return Some(release);
     }
     let unit = EffectUnit {
+        missile: None,
         program: layer.program.clone(), anchor, delay_s: 0., life_s, offset: layer.offset, track: None, missile_frames: None,
         motion: Arc::new(Still), running_for_life: true, hide_at_end: layer.hard_kill_on_destroy, light: false,
         label: format!("Leap dust {born}"), host_ints: Vec::new(), seed: None, policies: Vec::new(),
@@ -501,6 +503,7 @@ pub fn release_other(skill: u32, born: u64, anchor: [f32; 3]) -> bool {
             return false;
         }
         let unit = EffectUnit {
+            missile: None,
             program: layer.program.clone(), anchor, delay_s: 0., life_s, offset: layer.offset, track: None, missile_frames: None,
             motion: Arc::new(Still), running_for_life: true, hide_at_end: layer.hard_kill_on_destroy, light: false,
             label: format!("Other Leap dust {born}"), host_ints: Vec::new(), seed: None, policies: Vec::new(),
@@ -534,6 +537,7 @@ pub fn release_other(skill: u32, born: u64, anchor: [f32; 3]) -> bool {
             rotation: heading_root(dir, visual.root),
         };
         EffectUnit {
+            missile: None,
             program: plan.program.clone(), anchor, delay_s: 0., life_s,
             offset: plan.offset, track: None, missile_frames: Some((plan.range_frames, CLASSIC_HZ)),
             motion: Arc::new(motion), running_for_life: true, hide_at_end: visual.hide_at_end, light: false,
@@ -702,6 +706,7 @@ pub(super) fn release(born: u64, anchor: [f32; 3], dirs: &[[f32; 3]], range: i32
     for &dir in dirs {
         let ray = Arc::new(Ray::new(dir, visual.root, anchor, true, false));
         units.push(EffectUnit {
+            missile: None,
             program: visual.plan.program.clone(), anchor, delay_s: 0., life_s,
             offset: visual.plan.offset, track: None, missile_frames: Some((range as f32, CLASSIC_HZ)),
             motion: ray.clone(), running_for_life: true, hide_at_end: true, light: false,

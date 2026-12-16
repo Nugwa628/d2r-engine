@@ -909,6 +909,7 @@ static PENDING_LIVE: Mutex<Option<PendingLive>> = Mutex::new(None);
 pub fn shot_unit(plan: &MissilePlan, from: [f32; 3], dir: [f32; 3], rel: [f32; 3], delay_s: f32) -> EffectUnit {
     let range_s = plan.range_s();
     EffectUnit {
+        missile: None,
         program: plan.program.clone(),
         anchor: from,
         delay_s,
@@ -1151,6 +1152,7 @@ fn spawn(plan: &MissilePlan, cast: &CastInput) -> std::result::Result<Vec<Effect
         });
         tracks.push(track.clone());
         let base = |program: &str, delay: f32, life: f32, motion: Arc<dyn EffectMotion>, label: &str| EffectUnit {
+            missile: None,
             program: program.to_string(),
             anchor: h.position,
             delay_s: delay,
@@ -1207,6 +1209,7 @@ fn spawn(plan: &MissilePlan, cast: &CastInput) -> std::result::Result<Vec<Effect
         let travel = s.hit - s.start;
         let rel = sp.release.1.map(|c| c * sp.root_scale);
         units.push(EffectUnit {
+            missile: None,
             program: plan.program.clone(),
             anchor: s.from,
             delay_s: s.start,
@@ -1239,6 +1242,7 @@ fn spawn(plan: &MissilePlan, cast: &CastInput) -> std::result::Result<Vec<Effect
             // ExplosionMissile at the owner stop (the missile end), at the hit time, as collide's wall-hit units.
             let x = &t.impact;
             units.push(EffectUnit {
+                missile: None,
                 program: x.program.clone(),
                 anchor: [s.from[0] + dx / l * d, s.from[1], s.from[2] + dz / l * d],
                 delay_s: s.hit,

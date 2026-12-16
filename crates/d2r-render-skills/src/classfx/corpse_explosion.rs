@@ -488,6 +488,7 @@ impl Layer {
             heading[3] * w - heading[1] * y,
         ];
         EffectUnit {
+            missile: None,
             program: self.plan.program.clone(),
             anchor,
             delay_s: 0.,

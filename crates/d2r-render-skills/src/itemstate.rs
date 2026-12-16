@@ -488,6 +488,7 @@ pub fn frame(s: &mut crate::map_particles::ParticleStreamer, root: &std::path::P
                     }
                     let follow = Arc::new(Follow { anchor: at, pose: Mutex::new((at, yaw)) });
                     let unit = crate::map_particles::castapi::EffectUnit {
+                        missile: None,
                         program: overlay.program.clone(),
                         anchor: at,
                         delay_s: 0.0,

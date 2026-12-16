@@ -453,6 +453,7 @@ fn present(source: &Source, id: UnitId, at: [f32; 3], facing: f32, state: Monste
     }
     let motion = Arc::new(CurseMotion::new(id, at, facing, state));
     let build = |layer: &CasterPlan, life_s, running: bool, label: &str| EffectUnit {
+        missile: None,
         program: layer.program.clone(), anchor: at, delay_s: 0., life_s, offset: layer.offset,
         track: None, missile_frames: None,
         motion: if running { motion.clone() } else { Arc::new(crate::map_particles::castapi::state::FollowUnit::new(id, at, facing)) },

@@ -89,6 +89,7 @@ impl EffectMotion for FollowRecipient {
 pub(super) fn present(owner: HeroCurseRecipient, at: [f32; 3]) {
     let Some((overlay, frames)) = SOURCE.lock().ok().and_then(|source| source.clone()) else { return };
     let unit = EffectUnit {
+        missile: None,
         program: overlay.program,
         anchor: at,
         delay_s: 0.,

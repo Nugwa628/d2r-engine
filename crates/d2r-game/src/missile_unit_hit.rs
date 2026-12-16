@@ -643,7 +643,7 @@ pub fn eval_skill_calc(formula: &str, params: &[i32; 8], level: i32, other: &dyn
     if c.is_empty() {
         return Ok(0);
     }
-    let mut p = Calc { s: c.as_bytes(), i: 0, params, level, other };
+    let mut p = Calc { s: c.as_bytes(), i: 0, depth: 0, params, level, other };
     let v = p.ternary()?;
     p.ws();
     if p.i != p.s.len() {
@@ -652,9 +652,13 @@ pub fn eval_skill_calc(formula: &str, params: &[i32; 8], level: i32, other: &dyn
     Ok(v)
 }
 
+/// Deepest nesting of ternaries, parentheses, unary minus and min/max arguments one formula may use.
+const MAX_EXPR_DEPTH: usize = 64;
+
 struct Calc<'a> {
     s: &'a [u8],
     i: usize,
+    depth: usize,
     params: &'a [i32; 8],
     level: i32,
     other: &'a dyn Fn(&str) -> Option<i32>,
@@ -674,7 +678,19 @@ impl Calc<'_> {
         }
         false
     }
+    fn nested(&mut self, parse: fn(&mut Self) -> Result<i32, String>) -> Result<i32, String> {
+        if self.depth >= MAX_EXPR_DEPTH {
+            return Err(format!("formula: nested deeper than {MAX_EXPR_DEPTH}"));
+        }
+        self.depth += 1;
+        let v = parse(self);
+        self.depth -= 1;
+        v
+    }
     fn ternary(&mut self) -> Result<i32, String> {
+        self.nested(Self::ternary_body)
+    }
+    fn ternary_body(&mut self) -> Result<i32, String> {
         let cond = self.compare()?;
         if !self.eat(b'?') {
             return Ok(cond);
@@ -724,6 +740,9 @@ impl Calc<'_> {
         }
     }
     fn unary(&mut self) -> Result<i32, String> {
+        self.nested(Self::unary_body)
+    }
+    fn unary_body(&mut self) -> Result<i32, String> {
         if self.eat(b'-') {
             return Ok(self.unary()?.wrapping_neg());
         }
@@ -1053,6 +1072,19 @@ mod tests {
         assert!(srv_hit_area_radius(0, "dm12", &p, 1).is_err());
         assert!(srv_hit_area_radius(0, "par9", &p, 1).is_err());
         assert!(is_area_hit_func(1) && is_area_hit_func(13) && !is_area_hit_func(29));
+    }
+
+    #[test]
+    fn deeply_nested_formulas_fail_bounded_instead_of_overflowing_the_stack() {
+        let p = [0; 8];
+        let ternaries = format!("{}0{}", "0?".repeat(200), ":0".repeat(200));
+        assert!(eval_skill_calc(&ternaries, &p, 1, &|_| None).unwrap_err().contains("nested deeper"));
+        let unaries = format!("{}1", "-".repeat(200));
+        assert!(eval_skill_calc(&unaries, &p, 1, &|_| None).unwrap_err().contains("nested deeper"));
+        let parens = format!("{}1{}", "(".repeat(200), ")".repeat(200));
+        assert!(eval_skill_calc(&parens, &p, 1, &|_| None).unwrap_err().contains("nested deeper"));
+        assert_eq!(eval_skill_calc(&format!("{}1", "-".repeat(20)), &p, 1, &|_| None), Ok(1));
+        assert_eq!(eval_skill_calc("1?2?3:4:5", &p, 1, &|_| None), Ok(3));
     }
 
     /// Glacial Spike 55 at level 1 (installed skills.txt: auralencalc `ln34 * (100 + skill('Blizzard'.blvl) *

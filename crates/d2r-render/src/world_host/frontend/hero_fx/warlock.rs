@@ -358,6 +358,7 @@ impl Attachments {
             effect_value: effect_value.clone(),
         });
         let unit = EffectUnit {
+            missile: None,
             program: b.program.clone(),
             anchor,
             motion,

@@ -59,6 +59,7 @@ pub(super) fn on_hit(target: &Unit, clock: u64) {
     }
     let Some((overlay, life_s)) = HIT.lock().ok().and_then(|g| g.clone()) else { return };
     let unit = EffectUnit {
+        missile: None,
         program: overlay.program.clone(),
         anchor: target.pos,
         delay_s: 0.,

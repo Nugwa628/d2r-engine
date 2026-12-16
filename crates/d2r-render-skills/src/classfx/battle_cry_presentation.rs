@@ -120,6 +120,7 @@ pub(super) fn state(id: UnitId, at: [f32; 3], facing: f32, state: MonsterCurse) 
     let Some(layer) = &source.overlay else { return };
     ring_presentation::enqueue(Presentation {
         skill: ID, name: SKILL, missile: None, event: IDENTITY.event, clock: 0, target: Some(id), units: vec![EffectUnit {
+        missile: None,
         program: layer.program.clone(), anchor: at, delay_s: 0., life_s: (state.expire - state.began) as f32 / CLASSIC_HZ,
         offset: layer.offset, track: None, missile_frames: None,
         motion: Arc::new(CurseMotion::new(id, at, facing, state)),

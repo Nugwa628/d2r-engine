@@ -694,6 +694,7 @@ pub fn clip_units_for_actor(plan: &MissilePlan, cast: &CastInput,
                     let end = if f.duration < 0.0 { p0 + step.clip_s } else { te + f.duration }.min(end_of_step);
                     objfx += 1;
                     units.push(EffectUnit {
+                        missile: None,
                         program: f.program.clone(),
                         anchor: c.at,
                         delay_s: te,
@@ -734,6 +735,7 @@ pub fn clip_units_for_actor(plan: &MissilePlan, cast: &CastInput,
                     vfx += 1;
                 }
                 units.push(EffectUnit {
+                    missile: None,
                     program: f.program.clone(),
                     anchor,
                     delay_s: te,

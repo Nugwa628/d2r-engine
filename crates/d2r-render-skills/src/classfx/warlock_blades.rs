@@ -391,6 +391,7 @@ impl CastSkill for EchoingStrikeFx {
             let angle = (i as f32 - center) * ECHO_FAN_STEP_RAD;
             let dir = if angle.abs() < 1e-6 { base_dir } else { rotate_y(base_dir, angle) };
             units.push(EffectUnit {
+                missile: None,
                 program: plan.program.clone(),
                 anchor: cast.origin,
                 delay_s: release_s,
@@ -513,6 +514,7 @@ impl CastSkill for BladeWarpFx {
         }
 
         let flight = EffectUnit {
+            missile: None,
             program: plan.program.clone(),
             anchor: cast.origin,
             delay_s: release_s,
@@ -533,6 +535,7 @@ impl CastSkill for BladeWarpFx {
         };
 
         let explode = EffectUnit {
+            missile: None,
             program: cfg.explode.program.clone(),
             anchor: end_anchor,
             delay_s: release_s + travel_s,
@@ -678,6 +681,7 @@ impl CastSkill for CleaveFx {
         let delay_s = cast.release.time.max(0.0);
 
         let unit = EffectUnit {
+            missile: None,
             program: sweep.program.clone(),
             anchor: cast.origin,
             delay_s,
@@ -854,6 +858,7 @@ impl CastSkill for MirroredBladesFx {
         let mut units = Vec::with_capacity(count);
         for (i, &program) in MIRRORED_OVERLAY_PROGRAMS.iter().take(count).enumerate() {
             units.push(EffectUnit {
+                missile: None,
                 program: program.to_owned(),
                 anchor,
                 delay_s: release_s + (i as f32) * MIRRORED_STRIKE_STAGGER_S,

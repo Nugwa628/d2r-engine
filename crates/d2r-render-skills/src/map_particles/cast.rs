@@ -352,6 +352,7 @@ impl MissilePlan {
         let dist = if hide_at_end { Vec::new() } else { tick_distances(self) };
         let motion = TableMotion { dir, ticks, dist, speed: self.speed_world_per_s };
         self.effect_units(EffectUnit {
+            missile: None,
             program: self.program.clone(), anchor, delay_s, life_s, offset: self.offset, track,
             missile_frames: Some((self.range_frames, CLASSIC_HZ)), motion: Arc::new(motion),
             running_for_life: false, hide_at_end, light: true, label: self.skill_name.clone(),
@@ -359,7 +360,10 @@ impl MissilePlan {
         }, None)
     }
 
-    pub(crate) fn effect_units(&self, unit: EffectUnit, release_rel: Option<[f32; 3]>) -> Vec<EffectUnit> {
+    pub(crate) fn effect_units(&self, mut unit: EffectUnit, release_rel: Option<[f32; 3]>) -> Vec<EffectUnit> {
+        if unit.program == self.program {
+            unit.missile.get_or_insert_with(|| self.missile.clone());
+        }
         let entries = self.entries();
         if entries.is_empty() || unit.program != self.program {
             return vec![unit];
@@ -652,6 +656,7 @@ fn sorceress_unit_hit_overlay(
     });
     let dir = if is_lightning { [0.0, 0.0, 1.0] } else { e.dir };
     Some(super::castapi::EffectUnit {
+        missile: None,
         program: xp.program.clone(),
         anchor: [at[0], e.strike.world[1], at[2]],
         delay_s: 0.0,
@@ -3305,6 +3310,7 @@ impl CastFx {
                             if norm <= 1e-4 { continue; }
                             let dir = [dx / norm, 0.0, dz / norm];
                             let u = super::castapi::EffectUnit {
+                                missile: None,
                                 program: xp.program.clone(),
                                 anchor: at,
                                 delay_s,
@@ -3352,6 +3358,7 @@ impl CastFx {
             let n_places = places.len();
             for (pi, anchor) in places.into_iter().enumerate() {
                 let u = super::castapi::EffectUnit {
+                    missile: None,
                     program: xp.program.clone(),
                     anchor,
                     delay_s,
@@ -3425,6 +3432,7 @@ impl CastFx {
             None => return Err(bad(format!("no plan {:#x} (missile not in the packed list)", l.plan_key))),
         };
         let u = super::castapi::EffectUnit {
+            missile: None,
             program: plan.program.clone(),
             anchor: l.origin,
             delay_s: 0.0,
@@ -3610,6 +3618,7 @@ impl CastFx {
             return Err(bad("Meditation program or hardKillOnDestroy differs from the verified installed definition"));
         }
         let mut fx = Self::equipment_fx(repo, catalogue, super::castapi::EffectUnit {
+            missile: None,
             program,
             anchor,
             delay_s: 0.0,
@@ -3658,6 +3667,7 @@ impl CastFx {
             offset[1] += lift(&program);
             let hide_at_end = super::castapi::state::hard_kill_of(&program).unwrap_or(true);
             let mut fx = Self::equipment_fx(repo, catalogue, super::castapi::EffectUnit {
+                missile: None,
                 program,
                 anchor,
                 delay_s: 0.0,
@@ -6793,6 +6803,7 @@ mod tests {
         assert!(!missile_hard_kill_end("t1211/mixed.particles"), "a disagreement stays None");
         assert!(!missile_hard_kill_end("t1211/unknown.particles"));
         let unit = |program: &str, frames: bool, life_s: f32| EffectUnit {
+            missile: None,
             program: program.into(), anchor: [0.0; 3], delay_s: 0.0, life_s, offset: [0.0; 3], track: None,
             missile_frames: frames.then_some((20.0, CLASSIC_HZ)), motion: Arc::new(Fixed { dir: [0.0, 0.0, 1.0] }),
             running_for_life: false, hide_at_end: false, light: false, label: String::new(), host_ints: Vec::new(),

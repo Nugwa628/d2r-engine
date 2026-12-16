@@ -280,6 +280,7 @@ pub fn spawn_diab_wall(plan: &MissilePlan, cast: &CastInput, t: &DiabWallTables)
         summary.push(format!("maker {i}: roll {} -> {} path, {} flames", m.roll, if m.charged { "Charged Bolt" } else { "straight" }, kids.len()));
         let mp = &t.maker_plan;
         units.push(EffectUnit {
+            missile: None,
             program: mp.program.clone(),
             anchor,
             delay_s: release,

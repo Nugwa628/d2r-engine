@@ -125,6 +125,7 @@ impl CastTicker for CarrierTicker {
                 moved: AtomicBool::new(false),
             };
             units.push(EffectUnit {
+                missile: None,
                 program: ctx.plan.program.clone(),
                 anchor: target.pos,
                 delay_s: 0.,

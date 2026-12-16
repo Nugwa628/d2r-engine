@@ -65,6 +65,7 @@ pub(crate) fn unit(plan: &MissilePlan, cast: &CastInput) -> Result<EffectUnit, S
         return Err("Psychic Ward holder has no finite root".into());
     }
     Ok(EffectUnit {
+        missile: None,
         program: plan.program.clone(),
         anchor: cast.origin,
         delay_s: 0.0,

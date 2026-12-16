@@ -254,6 +254,7 @@ pub(crate) fn units(plan: &MissilePlan, t: &ThrowLaunch, now: f64) -> Result<Vec
         println!("906 throw: flight {} model missile {} ({frames} frames, {life_s:.3} s); {flight_policy}", t.missile, if launched { "launched" } else { "NOT drawn (model missiles off or row not registered)" });
     } else if let Some(p) = flight_plan {
         let mut u = EffectUnit {
+            missile: None,
             program: p.program.clone(),
             anchor: t.origin,
             delay_s: t.delay_s,
@@ -298,6 +299,7 @@ pub(crate) fn units(plan: &MissilePlan, t: &ThrowLaunch, now: f64) -> Result<Vec
         };
         placed.push(name.clone());
         units.push(EffectUnit {
+            missile: None,
             program: xp.program.clone(),
             anchor: end,
             delay_s: at_s,

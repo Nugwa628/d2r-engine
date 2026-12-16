@@ -137,6 +137,7 @@ impl AuraPlan {
         let root = crate::map_particles::buff::avatar_root();
         let yaw = root.map_or_else(|| cast.facing[0].atan2(cast.facing[2]), |r| r.yaw);
         self.overlays.iter().map(|o| EffectUnit {
+            missile: None,
             program: o.program.clone(),
             anchor: cast.origin,
             delay_s: 0.0,

@@ -383,6 +383,7 @@ pub(super) fn server_pose(id: u32) -> Option<[f32; 3]> {
 pub(super) fn fixed_unit(plan: &MissilePlan, anchor: [f32; 3], label: String) -> EffectUnit {
     let range_s = (plan.range_frames / CLASSIC_HZ).max(0.04);
     EffectUnit {
+        missile: None,
         program: plan.program.clone(),
         anchor,
         delay_s: 0.0,

@@ -193,6 +193,7 @@ pub(super) fn frame(streamer: &mut crate::map_particles::ParticleStreamer, root:
             continue;
         };
         let unit = EffectUnit {
+            missile: None,
             program: fx.program.clone(),
             anchor: [initial[12], initial[13], initial[14]],
             delay_s: 0.,

@@ -295,6 +295,7 @@ fn mount_body(
     let born = cast::clock(0.0);
     let generation = GEN[slot].load(Ordering::Acquire);
     Some(EffectUnit {
+        missile: None,
         program: b.program.clone(),
         anchor: pos,
         delay_s: 0.0,
@@ -364,6 +365,7 @@ impl CastTicker for Carrier {
                     Arc::new(Pet { key: r.key, slot: self.slot, generation, born, anchor: r.pos, last: Mutex::new((r.pos, r.facing)) })
                 };
                 units.push(EffectUnit {
+                    missile: None,
                     program: o.program.clone(),
                     anchor: if r.key == 0 { ctx.caster_pos } else { r.pos },
                     delay_s: 0.0,

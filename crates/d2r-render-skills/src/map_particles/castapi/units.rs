@@ -884,6 +884,7 @@ impl crate::prepared::packaging::EffectSimulation for HitStill {
 /// One target overlay instance on the floor under `pos`, `after_release_s` after the release.
 pub fn impact_unit(program: &str, cast: &CastInput, pos: [f32; 3], after_release_s: f32, index: usize, label: &str) -> EffectUnit {
     EffectUnit {
+        missile: None,
         program: program.to_string(),
         anchor: [pos[0], cast.origin[1], pos[2]],
         delay_s: cast.release.time.max(0.0) + after_release_s,

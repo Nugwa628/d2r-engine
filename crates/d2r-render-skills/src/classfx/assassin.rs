@@ -284,6 +284,7 @@ pub fn sync_blade_sentinels(store: &crate::map_external_units::ExternalUnits) {
         crate::map_monfx_bones::add_wanted_bone("bladecreeper", &body.bone);
         let born = cast::clock(0.0);
         let unit = EffectUnit {
+            missile: None,
             program: body.program.clone(),
             anchor: pos,
             delay_s: 0.0,
@@ -1145,6 +1146,7 @@ impl CastSkill for RoyalStrike {
 
 fn static_unit_opts(program: &str, at: [f32; 3], offset: [f32; 3], delay_s: f32, life_s: f32, light: bool, label: &str) -> EffectUnit {
     EffectUnit {
+        missile: None,
         program: program.into(),
         anchor: at,
         delay_s,
@@ -1174,6 +1176,7 @@ fn bolt_unit_opts(
     label: &str,
 ) -> EffectUnit {
     EffectUnit {
+        missile: None,
         program: program.into(),
         anchor: at,
         delay_s: 0.0,
@@ -1239,6 +1242,7 @@ fn spiral_bolt_unit(
     label: &str,
 ) -> EffectUnit {
     EffectUnit {
+        missile: None,
         program: program.into(),
         anchor: at,
         delay_s: 0.0,
@@ -1414,6 +1418,7 @@ pub fn ma_release_units(skill: u32, param: u8, at: [f32; 3]) -> Option<Vec<Effec
                     );
                     indicator.motion = Arc::new(Root { dir: [0.0, 0.0, 1.0], q: meta.meteor_indicator_rot });
                     let meteor_fall = EffectUnit {
+                        missile: None,
                         program: METEOR_PROGRAM.into(),
                         anchor: fall_anchor,
                         delay_s: 0.0,

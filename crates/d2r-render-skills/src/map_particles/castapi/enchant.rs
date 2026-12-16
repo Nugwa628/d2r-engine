@@ -359,6 +359,7 @@ fn mode_of(m: crate::map_units::UnitMode) -> Mode {
 /// The program units of one cast at `at` (ground), facing `dir`.
 pub fn cast_units(p: &EnchantPlans, cast: Cast, at: [f32; 3], dir: [f32; 3], label: &str) -> Vec<EffectUnit> {
     let base = |plan: &MissilePlan, motion: Arc<dyn EffectMotion>, life: f32, running: bool, seed: Option<u32>, name: String| EffectUnit {
+        missile: None,
         program: plan.program.clone(),
         anchor: at,
         delay_s: 0.0,

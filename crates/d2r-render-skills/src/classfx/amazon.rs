@@ -400,6 +400,7 @@ impl crate::map_particles::castapi::EffectMotion for GuidedArrowMotion {
                     if let Some(impact) = &self.source.impact {
                         let clock = cast::clock(0.0);
                         let unit = EffectUnit {
+                            missile: None,
                             program: impact.program.clone(),
                             anchor: floor,
                             delay_s: 0.0,
@@ -890,6 +891,7 @@ impl CastSkill for ChargedStrike {
                 .map(|lane| {
                     let n = lane.lane;
                     EffectUnit {
+                        missile: None,
                         program: plan.program.clone(),
                         anchor,
                         delay_s: delay,

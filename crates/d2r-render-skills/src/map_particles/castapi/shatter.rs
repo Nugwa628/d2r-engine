@@ -276,6 +276,7 @@ fn shatter_of(t: &Tables, d: &Death) -> (Vec<Shatter>, Vec<String>) {
 /// HD entity offset applies, heading +Z (HOST POLICY: the client create's direction is not read).
 pub fn shatter_unit(plan: &MissilePlan, s: &Shatter) -> EffectUnit {
     EffectUnit {
+        missile: None,
         program: plan.program.clone(),
         anchor: s.origin,
         delay_s: 0.0,

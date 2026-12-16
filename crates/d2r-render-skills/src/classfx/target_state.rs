@@ -145,6 +145,7 @@ impl TargetStatePlan {
             let motion = Arc::new(FollowUnit::new(target.id, target.pos, target.facing));
             let mut unit = |o: &CasterPlan, life_s: f32, hide_at_end: bool| {
                 units.push(EffectUnit {
+                    missile: None,
                     program: o.program.clone(), anchor: target.pos, delay_s: cast.release.time.max(0.0), life_s,
                     offset: o.offset, track: None, missile_frames: None, motion: motion.clone(), running_for_life: true,
                     hide_at_end, light: false, label: self.name.clone(), host_ints: Vec::new(), seed: None,

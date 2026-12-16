@@ -5,6 +5,7 @@ use super::cast::{explosion_plan, int, json_of, missile_unit_plan_at, overlay_un
 use super::shared_tsv::Rows;
 use serde_json::Value;
 use std::any::Any;
+use std::cell::RefCell;
 use std::sync::Arc;
 
 pub(crate) mod cltdo_a;
@@ -18,6 +19,40 @@ pub(crate) mod missdo_tail;
 mod coverage_tests;
 
 pub(crate) use super::shared_tsv::Row;
+
+/// Deepest chain of sub-missiles one plan follows before it is a cycle.
+const MAX_PLAN_DEPTH: usize = 8;
+
+thread_local! {
+    static PLANNING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Marks one missile row as being planned; any missile planned again below it, or a chain past `MAX_PLAN_DEPTH`, is an `Err`.
+pub(crate) struct PlanGuard;
+
+impl PlanGuard {
+    pub(crate) fn enter(missile: &str) -> Result<Self, String> {
+        PLANNING.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if stack.iter().any(|m| m.eq_ignore_ascii_case(missile)) {
+                return Err(format!("missile {missile}: sub-missile chain returns to {missile} (cycle: {})", stack.join(" -> ")));
+            }
+            if stack.len() >= MAX_PLAN_DEPTH {
+                return Err(format!("missile {missile}: sub-missile chain deeper than {MAX_PLAN_DEPTH}"));
+            }
+            stack.push(missile.to_string());
+            Ok(Self)
+        })
+    }
+}
+
+impl Drop for PlanGuard {
+    fn drop(&mut self) {
+        PLANNING.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
 
 /// A static slice of one family's handlers, returned by each family file's `register()`.
 pub(crate) type Registry<T> = &'static [&'static T];

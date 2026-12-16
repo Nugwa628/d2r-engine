@@ -212,6 +212,7 @@ impl CastTicker for Carrier {
                 let backs = tiers.back.get(t);
                 for (k, tier) in tiers.front.get(t).into_iter().chain(backs).filter(|x| !x.1.is_empty()).enumerate() {
                     units.push(EffectUnit {
+                        missile: None,
                         program: tier.1.clone(),
                         anchor: ctx.caster_pos,
                         delay_s: 0.0,

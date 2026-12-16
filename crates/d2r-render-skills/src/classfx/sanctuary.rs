@@ -187,6 +187,7 @@ impl Area {
                 |[x, y, z], heading| {
                     let (sin, cos) = (heading as f32 * std::f32::consts::TAU / 64.).sin_cos();
                     let unit = EffectUnit {
+                        missile: None,
                         program: plan.program.clone(),
                         anchor: [x, y, z],
                         delay_s: 0.,

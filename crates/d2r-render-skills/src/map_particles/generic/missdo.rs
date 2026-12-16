@@ -1,19 +1,16 @@
 //! pCltDoFunc 1, 19, 5, 8, 20, 50, 6, 9, 4, 11, 52: the client missile do functions that fly, scatter or trail child missiles.
-use super::{missile_layers, straight_units, Bound, Ctx, GenericPlan, Launch, Layer, MissDo, Registry, Row};
+use super::{missile_layers, straight_units, Bound, Ctx, GenericPlan, Launch, Layer, MissDo, PlanGuard, Registry, Row};
 use crate::map_particles::cast::{aim_q12, explosion_plan, hd_missile, int, q16_world, step_q16, stored_vel, MissilePlan, OrbTick, SPIRAL_FIRST_INDEX};
 use crate::map_particles::castapi::chargedbolt::{world_cell, Seed, PATH_HIGH_SEED};
 use crate::map_particles::castapi::druid::cell_children;
 use crate::map_particles::castapi::meteor::MeteorFall;
 use crate::map_particles::castapi::{CastInput, EffectMotion, EffectUnit, Fixed};
 use crate::map_particles::diablo::{ring_dir, CLASSIC_HZ, RING_X, RING_Y};
-use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// The ids this file owns, in the order of the plan node.
 const IDS: &[u32] = &[1, 19, 5, 8, 20, 50, 6, 9, 4, 11, 52];
-/// Deepest chain of sub-missiles one plan follows before it is a cycle.
-const MAX_DEPTH: u32 = 8;
 /// World units per classic subtile (x -> world x, y -> world z).
 const SUBTILE: f32 = 2.0;
 
@@ -35,30 +32,6 @@ struct Params {
     sub: [Option<String>; 3],
     /// pCltDoFunc 50: (spawn interval frames, aura range subtiles) after the skills.txt fallbacks.
     aura: (i32, i32),
-}
-
-thread_local! {
-    static DEPTH: Cell<u32> = const { Cell::new(0) };
-}
-
-struct Depth;
-
-impl Depth {
-    fn enter(missile: &str) -> Result<Self, String> {
-        DEPTH.with(|d| {
-            if d.get() >= MAX_DEPTH {
-                return Err(format!("missile {missile}: sub-missile chain deeper than {MAX_DEPTH} (cycle)"));
-            }
-            d.set(d.get() + 1);
-            Ok(Self)
-        })
-    }
-}
-
-impl Drop for Depth {
-    fn drop(&mut self) {
-        DEPTH.with(|d| d.set(d.get() - 1));
-    }
 }
 
 impl MissDo for Motion {
@@ -121,7 +94,7 @@ fn aura_of(cx: &Ctx, clt: &[i32; 5]) -> Result<(i32, i32), String> {
 
 fn plan_layer(cx: &Ctx, func: u32, missile: &Row) -> Result<Layer, String> {
     let name = missile.get("Missile").cloned().unwrap_or_default();
-    let _depth = Depth::enter(&name)?;
+    let _guard = PlanGuard::enter(&name)?;
     let row = resolved(cx, missile)?;
     let clt: [i32; 5] = std::array::from_fn(|i| int(&row, &format!("CltParam{}", i + 1)).unwrap_or(0));
     let sub: [Option<String>; 3] = std::array::from_fn(|i| row.get(&format!("CltSubMissile{}", i + 1)).filter(|v| !v.is_empty()).cloned());

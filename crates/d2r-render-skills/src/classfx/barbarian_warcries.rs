@@ -461,7 +461,7 @@ fn valid_duration(seconds: f32) -> bool { seconds.is_finite() && seconds > 0. }
 fn unit(program: &str, name: &str, world: [f32; 3], offset: [f32; 3], life_s: f32, hide_at_end: bool,
     missile_frames: Option<(f32, f32)>, motion: Arc<dyn EffectMotion>) -> EffectUnit
 {
-    EffectUnit { program: program.into(), anchor: world, delay_s: 0., life_s, offset, track: None,
+    EffectUnit { missile: None, program: program.into(), anchor: world, delay_s: 0., life_s, offset, track: None,
         missile_frames, motion, running_for_life: true, hide_at_end, light: false, label: name.into(),
         host_ints: Vec::new(), seed: None, policies: Vec::new() }
 }

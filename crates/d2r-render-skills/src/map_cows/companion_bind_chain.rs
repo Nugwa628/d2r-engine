@@ -210,6 +210,7 @@ impl Live {
         }
         p.issued = true;
         Some(EffectUnit {
+            missile: None,
             program: self.source.program.clone(),
             anchor: self.anchor,
             delay_s: 0.,

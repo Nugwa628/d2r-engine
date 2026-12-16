@@ -105,6 +105,7 @@ impl Enchantment {
             return Err("unavailable Hex owner or mismatched enchantment plan".into());
         }
         Ok(EffectUnit {
+            missile: None,
             program: self.overlay.program.clone(),
             anchor: origin,
             delay_s: 0.,

@@ -629,6 +629,7 @@ fn unit_of(plan: &MissilePlan, p: &Placed, hit: &Hit, func: u32, seed: &mut D2Se
     if p.overlay {
         let target = plan.missile.eq_ignore_ascii_case(TARGET_OVERLAY);
         return EffectUnit {
+            missile: None,
             program: plan.program.clone(),
             anchor: p.at,
             delay_s: hit.delay_s,
@@ -654,6 +655,7 @@ fn unit_of(plan: &MissilePlan, p: &Placed, hit: &Hit, func: u32, seed: &mut D2Se
     };
     let motion: Arc<dyn EffectMotion> = if speed > 0.0 { Arc::new(Straight { dir: p.dir, speed, range_s: life_s }) } else { Arc::new(Fixed { dir: p.dir }) };
     EffectUnit {
+        missile: None,
         program: plan.program.clone(),
         anchor: p.at,
         delay_s: hit.delay_s,

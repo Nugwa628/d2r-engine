@@ -201,6 +201,7 @@ impl CastSkill for CorpseBlood {
             return Some(Err(format!("invalid {} target", self.name)));
         }
         let unit = EffectUnit {
+            missile: None,
             program: plan.program.clone(),
             anchor: cast.target,
             delay_s: cast.release.time.max(0.0),

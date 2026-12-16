@@ -480,6 +480,7 @@ impl HeroFx {
             };
             let first = self.printed.insert(e.program.clone());
             let u = EffectUnit {
+                missile: None,
                 program: e.program.clone(),
                 anchor: at,
                 delay_s: 0.0,

@@ -789,6 +789,7 @@ pub(super) fn frame(streamer: &mut crate::map_particles::ParticleStreamer, root:
         let fx = &pair.effects[hand];
         let initial = pair.worlds.lock().unwrap_or_else(|e| e.into_inner())[hand];
         let unit = EffectUnit {
+            missile: None,
             program: fx.program.clone(),
             anchor: [initial[12], initial[13], initial[14]],
             delay_s: 0.,

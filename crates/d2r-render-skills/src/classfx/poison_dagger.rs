@@ -451,6 +451,7 @@ impl Strike {
             return Ok((outcome, None));
         };
         let unit = crate::map_particles::castapi::EffectUnit {
+            missile: None,
             program: overlay.program.clone(),
             anchor: victim.pos,
             delay_s: 0.,

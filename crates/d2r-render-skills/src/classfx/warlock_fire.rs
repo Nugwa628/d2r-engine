@@ -262,6 +262,7 @@ impl CastSkill for RingOfFireFx {
                 range_s,
             });
             units.push(EffectUnit {
+                missile: None,
                 program: plan.program.clone(),
                 anchor: cast.origin,
                 delay_s: release_s,
@@ -286,6 +287,7 @@ impl CastSkill for RingOfFireFx {
                 cast.origin[2] + dir[2] * end_dist,
             ];
             units.push(EffectUnit {
+                missile: None,
                 program: cfg.explode.program.clone(),
                 anchor: end_anchor,
                 delay_s: release_s + range_s,
@@ -421,6 +423,7 @@ impl CastSkill for FlameWaveFx {
             let start_s = release_s + unveil_frame as f32 / CLASSIC_HZ;
             let life_s = hold_s + travel_s;
             units.push(EffectUnit {
+                missile: None,
                 program: plan.program.clone(),
                 anchor,
                 delay_s: start_s,
@@ -453,6 +456,7 @@ impl CastSkill for FlameWaveFx {
                     let dist = speed * t;
                     let trail_anchor = [anchor[0] + dir[0] * dist, anchor[1], anchor[2] + dir[2] * dist];
                     units.push(EffectUnit {
+                        missile: None,
                         program: cfg.trail.program.clone(),
                         anchor: trail_anchor,
                         delay_s: move_start_s + t,
@@ -523,6 +527,7 @@ impl CastSkill for ApocalypseFx {
         }
         let release_s = cast.release.time.max(0.0);
         let unit = EffectUnit {
+            missile: None,
             program: plan.program.clone(),
             anchor: cast.target,
             delay_s: release_s,
@@ -611,6 +616,7 @@ impl CastSkill for SigilRancorFx {
             .max(1) as f32;
         let life_s = frames / CLASSIC_HZ;
         let unit = EffectUnit {
+            missile: None,
             program: plan.program.clone(),
             anchor: cast.target,
             delay_s: cast.release.time.max(0.0),
@@ -693,6 +699,7 @@ impl CastSkill for BloodBoilFx {
         let mut units = Vec::with_capacity(demon_positions.len());
         for pos in demon_positions {
             units.push(EffectUnit {
+                missile: None,
                 program: plan.program.clone(),
                 anchor: pos,
                 delay_s: release_s,

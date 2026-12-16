@@ -410,6 +410,7 @@ pub fn prison_at_target(plan: &MissilePlan, cast: &CastInput, kinds: &[PrisonKin
             };
             let end = if fx.duration < 0.0 { k.skill1_s } else { (fx.time + fx.duration).min(k.skill1_s) };
             units.push(EffectUnit {
+                missile: None,
                 program: fx.program.clone(),
                 anchor: motion.anchor(),
                 delay_s: born + fx.time,

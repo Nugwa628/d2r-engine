@@ -77,6 +77,7 @@ pub(super) fn on_hit(caster: [f32; 3], life_leech: i32, mana_leech: i32, clock: 
     })?;
     let (overlay, life_s) = OVERLAYS.lock().ok().and_then(|g| g[slot].clone())?;
     let unit = EffectUnit {
+        missile: None,
         program: overlay.program.clone(),
         anchor: caster,
         delay_s: 0.,

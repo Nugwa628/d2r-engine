@@ -71,6 +71,7 @@ impl CastSkill for CorpseSummonFx {
         }
         let (anchor, _) = corpse_explosion::snap_dead_corpse(cast.target);
         let unit = EffectUnit {
+            missile: None,
             program: plan.program.clone(),
             anchor,
             delay_s: cast.release.time.max(0.),

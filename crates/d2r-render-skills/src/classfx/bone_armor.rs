@@ -186,6 +186,7 @@ fn present(overlay: &CasterPlan, generation: u64, at: [f32; 3], now: f64) {
     let root = avatar_root().filter(|root| root.avatar == AvatarId::Sorceress);
     let motion = FollowArmor { follow: Follow::new(at, 0., root), generation, lifetime: Mutex::new((0., false)) };
     let unit = EffectUnit {
+        missile: None,
         program: overlay.program.clone(), anchor: at, delay_s: 0., life_s: f32::INFINITY,
         offset: overlay.offset, track: None, missile_frames: None, motion: Arc::new(motion),
         running_for_life: true, hide_at_end: overlay.hard_kill_on_destroy, light: false,

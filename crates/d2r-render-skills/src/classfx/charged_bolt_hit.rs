@@ -120,6 +120,7 @@ pub(crate) fn target_overlay(e: &UnitHitEvent) -> Option<EffectUnit> {
 pub(crate) fn overlay_unit(hit: &HitOverlay, e: &UnitHitEvent, unit: Option<[f32; 3]>, index: usize) -> EffectUnit {
     let at = unit.unwrap_or(e.strike.world);
     EffectUnit {
+        missile: None,
         program: hit.program.clone(),
         anchor: [at[0], e.strike.world[1], at[2]],
         delay_s: 0.0,
