@@ -1,7 +1,7 @@
 use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
-pub(crate) struct EntityVfx {
+pub struct EntityVfx {
     pub entity: String,
     pub program: String,
     pub offset: [f32; 3],

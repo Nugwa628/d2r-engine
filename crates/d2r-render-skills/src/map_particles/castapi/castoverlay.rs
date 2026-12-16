@@ -63,6 +63,10 @@ pub struct MonOverlay {
     pub overlay: String,
     pub overlay_id: u32,
     pub definition: String,
+    /// Primary program path (`programs[0]` mirror for external consumers).
+    pub program: String,
+    pub offset: [f32; 3],
+    pub hard_kill_on_destroy: bool,
     pub(crate) programs: Vec<EntityVfx>,
 }
 
@@ -168,7 +172,10 @@ pub fn load_overlays(read: Read) -> Result<(Vec<MonOverlay>, Vec<String>), Strin
         }
         let definition = format!("data/hd/overlays/{}/{}.json", ch.to_ascii_lowercase(), overlay.to_ascii_lowercase());
         match json_of(read, &definition).and_then(|d| overlay_programs(&d, &definition, Some(&skill))) {
-            Ok(programs) => good.push(MonOverlay { skill_id, skill, overlay: overlay.to_ascii_lowercase(), overlay_id, definition, programs }),
+            Ok(programs) => {
+                let (program, offset, hard_kill_on_destroy) = (programs[0].program.clone(), programs[0].offset, programs[0].hard_kill);
+                good.push(MonOverlay { skill_id, skill, overlay: overlay.to_ascii_lowercase(), overlay_id, definition, program, offset, hard_kill_on_destroy, programs });
+            }
             Err(e) => bad.push(format!("{skill} ({skill_id}): {e}")),
         }
     }
@@ -205,7 +212,8 @@ fn load_shared_server_overlays(read: Read) -> Vec<MonOverlay> {
         let definition = format!("data/hd/overlays/{}/{}.json", ch.to_ascii_lowercase(), overlay.to_ascii_lowercase());
         let skill = s.get("skill").cloned().unwrap_or_default();
         if let Ok(programs) = json_of(read, &definition).and_then(|d| overlay_programs(&d, &definition, Some(&skill))) {
-            out.push(MonOverlay { skill_id, skill, overlay: overlay.to_ascii_lowercase(), overlay_id, definition, programs });
+            let (program, offset, hard_kill_on_destroy) = (programs[0].program.clone(), programs[0].offset, programs[0].hard_kill);
+            out.push(MonOverlay { skill_id, skill, overlay: overlay.to_ascii_lowercase(), overlay_id, definition, program, offset, hard_kill_on_destroy, programs });
         }
     }
     out

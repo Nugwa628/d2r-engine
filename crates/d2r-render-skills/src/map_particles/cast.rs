@@ -197,7 +197,7 @@ pub struct MissilePlan {
     /// Original program path (catalogue key).
     pub program: String,
     /// Resolved HD entity VFX entries (`programs[0]` mirrors `program`/`offset` when populated).
-    pub(crate) programs: Vec<super::entity_vfx::EntityVfx>,
+    pub programs: Vec<super::entity_vfx::EntityVfx>,
     /// Entity TransformDefinition position (unit root space).
     pub offset: [f32; 3],
     /// TrackReleasePoint `transitionTime`, if the entity declares one.

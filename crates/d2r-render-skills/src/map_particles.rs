@@ -1804,6 +1804,7 @@ pub use d2r_render_scene::map_particles::*;
 pub mod live_particles;
 pub mod diablo;
 pub(crate) mod entity_vfx;
+pub use entity_vfx::EntityVfx;
 pub mod cast;
 pub mod castapi; // castapi: one file per castable skill (registry)
 #[allow(dead_code)] // seam API consumed by the family lanes and the cast host
