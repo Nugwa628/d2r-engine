@@ -95,3 +95,126 @@ fn lookup_reports_refusals_with_their_reason() {
     assert_eq!(find(2).unwrap_err(), "cltdofunc 2 refused: needs the server");
     assert!(find(3).unwrap_err().starts_with("cltdofunc 3 not ported"));
 }
+
+const KINDS: [FuncKind; 4] = [FuncKind::SrvDo, FuncKind::CltDo, FuncKind::MissDo, FuncKind::MissHit];
+
+#[test]
+fn every_function_column_has_ported_ids_and_disjoint_sets() {
+    for kind in KINDS {
+        let (ported, refused) = coverage(kind);
+        let column = kind.column();
+        assert!(!ported.is_empty(), "{column}: no ported ids");
+        assert!(ported.windows(2).all(|w| w[0] != w[1]), "{column}: duplicate ported id in {ported:?}");
+        let ids: Vec<u32> = refused.iter().map(|(id, _)| *id).collect();
+        assert!(ids.windows(2).all(|w| w[0] != w[1]), "{column}: duplicate refused id in {ids:?}");
+        assert!(ids.iter().all(|id| !ported.contains(id)), "{column}: ported and refused overlap in {ids:?}");
+        assert!(refused.iter().all(|(_, why)| !why.trim().is_empty()), "{column}: a refusal without a reason");
+    }
+}
+
+/// How one failed resolution is accounted for.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Outcome {
+    Refused(FuncKind, u32, String),
+    NotPorted(FuncKind, u32),
+    Diagnostic(String),
+    Unexpected(String),
+}
+
+fn kind_of(column: &str) -> Option<FuncKind> {
+    KINDS.into_iter().find(|k| k.column() == column)
+}
+
+/// `<column> <id> refused: <why>` and `<column> <id> not ported...` as the registry lookup words them.
+fn classify(err: &str) -> Outcome {
+    let words: Vec<&str> = err.split_whitespace().collect();
+    let found = words.windows(2).enumerate().find_map(|(i, w)| Some((i, kind_of(w[0].trim_end_matches(':'))?, w[1].parse::<u32>().ok()?)));
+    if let Some((i, kind, id)) = found {
+        let rest = words[i + 2..].join(" ");
+        if let Some(why) = rest.strip_prefix("refused: ") {
+            return Outcome::Refused(kind, id, why.to_string());
+        }
+        if rest.starts_with("not ported") {
+            return Outcome::NotPorted(kind, id);
+        }
+    }
+    const MISSING: [&str; 6] = ["has no row", "has no entry", "missing", "No such file", "not found", "names no"];
+    if MISSING.iter().any(|m| err.contains(m)) {
+        return Outcome::Diagnostic(err.to_string());
+    }
+    Outcome::Unexpected(err.to_string())
+}
+
+#[test]
+fn classify_reads_the_registry_wordings() {
+    assert_eq!(classify("srvdofunc 9 refused: needs the server"), Outcome::Refused(FuncKind::SrvDo, 9, "needs the server".into()));
+    assert_eq!(classify("missile foo: pCltHitFunc 7 not ported: no generic handler registered"), Outcome::NotPorted(FuncKind::MissHit, 7));
+    assert!(matches!(classify("data/hd/missiles/missiles.json has no entry for foo"), Outcome::Diagnostic(_)));
+    assert!(matches!(classify("something else broke"), Outcome::Unexpected(_)));
+}
+
+fn mod_read() -> impl Fn(&str) -> Result<Vec<u8>, String> {
+    let dir = std::env::var_os("D2R_MOD_DIR").map(std::path::PathBuf::from).filter(|d| !d.as_os_str().is_empty()).expect("D2R_MOD_DIR is not set");
+    let game = d2r_assets::gamefiles::active().or_else(|| d2r_assets::gamefiles::init_from_env().ok().flatten());
+    move |rel: &str| {
+        let file = dir.join(rel.to_ascii_lowercase());
+        if file.is_file() {
+            return std::fs::read(&file).map_err(|e| format!("{rel}: {e}"));
+        }
+        match game {
+            Some(g) => g.read_io(rel).map_err(|e| format!("{rel}: {e}")),
+            None => Err(format!("{rel}: missing from the mod dir and no installed game files")),
+        }
+    }
+}
+
+fn names_missile(row: &Row) -> bool {
+    row.iter().any(|(col, v)| (col.starts_with("srvmissile") || col.starts_with("cltmissile")) && !v.trim().is_empty())
+}
+
+#[test]
+#[ignore = "needs D2R_MOD_DIR (mod package dir); installed game files via D2R_GAME_FILES are the fallback"]
+fn every_mod_missile_skill_is_ported_or_accounted_for() {
+    let read = mod_read();
+    let tables = Tables::read(&read).expect("mod skills.txt, missiles.txt and missiles.json");
+    let (mut retail, mut ported, mut total) = (0usize, 0usize, 0usize);
+    let mut table: BTreeMap<Outcome, usize> = BTreeMap::new();
+    for row in tables.skills.iter().filter(|r| names_missile(r)) {
+        let Some(id) = int(row, "*Id").filter(|id| *id >= 0).map(|id| id as u32) else { continue };
+        total += 1;
+        if d2r_assets::skill_identity::retail(id) {
+            retail += 1;
+            continue;
+        }
+        match plan(&read, id, 1) {
+            Ok(p) if !p.base.program.is_empty() && !p.plans().is_empty() => ported += 1,
+            Ok(p) => *table.entry(Outcome::Diagnostic(format!("skill {id} {}: plan has no program", p.name))).or_default() += 1,
+            Err(e) => *table.entry(classify(&e)).or_default() += 1,
+        }
+    }
+    let first = tables.skills.first().expect("skills.txt has rows");
+    let cx = Ctx { read: &read, tables: &tables, skill: first, id: 0, name: "", lvl: 1 };
+    let entities: Vec<&String> = tables.map.as_object().into_iter().flatten().filter(|(_, v)| v.is_string()).map(|(k, _)| k).collect();
+    let mut entity_rows = 0usize;
+    for name in entities.into_iter().filter(|n| tables.missile(n).is_ok()) {
+        entity_rows += 1;
+        if let Err(e) = missile_layers(&cx, name) {
+            *table.entry(classify(&e)).or_default() += 1;
+        }
+    }
+    println!("skills naming a missile: {total} (retail {retail}, generic ok {ported}); overlay missile entities resolved to rows: {entity_rows}");
+    println!("{:<8} {:<11} {:>5}  reason", "kind", "func id", "rows");
+    for (outcome, rows) in &table {
+        match outcome {
+            Outcome::Refused(k, id, why) => println!("refused  {:<11} {id:>5}  {rows} rows: {why}", k.column()),
+            Outcome::NotPorted(k, id) => println!("unmapped {:<11} {id:>5}  {rows} rows: not ported", k.column()),
+            Outcome::Diagnostic(d) => println!("missing  {:<11} {:>5}  {rows} rows: {d}", "-", "-"),
+            Outcome::Unexpected(d) => println!("UNEXPECTED {rows} rows: {d}"),
+        }
+    }
+    let unexpected: Vec<&Outcome> = table.keys().filter(|o| matches!(o, Outcome::Unexpected(_))).collect();
+    assert!(unexpected.is_empty(), "unexpected failures on ported or unclassified ids: {unexpected:#?}");
+    let overlap: Vec<&Outcome> = table.keys().filter(|o| matches!(o, Outcome::Refused(k, id, _) if coverage(*k).0.contains(id))).collect();
+    assert!(overlap.is_empty(), "refusal of a family-ported id: {overlap:#?}");
+    assert_eq!(audit(), Vec::<String>::new());
+}
