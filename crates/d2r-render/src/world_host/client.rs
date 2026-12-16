@@ -1753,6 +1753,9 @@ impl WorldFrameHost for WorldScene {
                             "druidbear" => 247,
                             _ => return None,
                         };
+                        if !d2r_assets::skill_identity::retail(skill) {
+                            return None;
+                        }
                         let unit = key | crate::map_external_units::EXTERNAL_BIT;
                         Some(Summon { skill, unit, monstats: u.monstats.clone(), pos: u.pos, facing: u.facing.unwrap_or(0.0) })
                     }).collect()
@@ -1782,21 +1785,29 @@ impl WorldFrameHost for WorldScene {
                 } else {
                     anchor
                 };
-                let druid_hurricane_owners: Vec<u32> = crate::map_particles::castapi::druid_state::owners()
-                    .into_iter()
-                    .filter_map(|(id, skill, _)| (skill == SKILL_HURRICANE).then_some(id))
-                    .collect();
+                let hurricane_retail = d2r_assets::skill_identity::retail(SKILL_HURRICANE);
+                let whirlwind_retail = d2r_assets::skill_identity::retail(SKILL_WHIRLWIND);
+                let druid_hurricane_owners: Vec<u32> = if hurricane_retail {
+                    crate::map_particles::castapi::druid_state::owners()
+                        .into_iter()
+                        .filter_map(|(id, skill, _)| (skill == SKILL_HURRICANE).then_some(id))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let mut sustained_vortices: Vec<(u32, u32, [f32; 3])> = Vec::new();
                 if let Some(h) = *local_hero {
                     let states = players.get(&h.player);
-                    let has_hurricane = states.is_some_and(|s| s.contains(&STATE_HURRICANE))
-                        || druid_hurricane_owners.contains(&h.player);
+                    let has_hurricane = hurricane_retail
+                        && (states.is_some_and(|s| s.contains(&STATE_HURRICANE))
+                            || druid_hurricane_owners.contains(&h.player));
                     if has_hurricane {
                         sustained_vortices.push((h.player, SKILL_HURRICANE, hero_pos));
                     }
-                    let has_whirlwind = states.is_some_and(|s| s.contains(&STATE_WHIRLWIND))
-                        || *local_whirlwind_active == Some(h.player)
-                        || *local_held_whirlwind;
+                    let has_whirlwind = whirlwind_retail
+                        && (states.is_some_and(|s| s.contains(&STATE_WHIRLWIND))
+                            || *local_whirlwind_active == Some(h.player)
+                            || *local_held_whirlwind);
                     if has_whirlwind {
                         sustained_vortices.push((h.player, SKILL_WHIRLWIND, hero_pos));
                     }
@@ -1820,19 +1831,20 @@ impl WorldFrameHost for WorldScene {
                             );
                         if alive_peer && local_hero.is_none_or(|h| h.player != p.id) {
                             let states = players.get(&p.id);
-                            if states.is_some_and(|s| s.contains(&STATE_HURRICANE))
-                                || druid_hurricane_owners.contains(&p.id)
+                            if hurricane_retail
+                                && (states.is_some_and(|s| s.contains(&STATE_HURRICANE))
+                                    || druid_hurricane_owners.contains(&p.id))
                             {
                                 sustained_vortices.push((p.id, SKILL_HURRICANE, ppos));
                             }
-                            if states.is_some_and(|s| s.contains(&STATE_WHIRLWIND)) {
+                            if whirlwind_retail && states.is_some_and(|s| s.contains(&STATE_WHIRLWIND)) {
                                 sustained_vortices.push((p.id, SKILL_WHIRLWIND, ppos));
                             }
                         }
                         if let crate::world_frame::OtherPlayerPose::Cast { skill, serial, target_hd, .. } = p.pose {
                             // Tornado (245) & Twister (240) vortices track their real live `CastFx`
                             // missile trajectories via `sync_active_missile_vortices`.
-                            if !matches!(skill, 240 | 245) {
+                            if !(d2r_assets::skill_identity::retail(skill) && matches!(skill, 240 | 245)) {
                                 let tgt_xz = target_hd.unwrap_or(p.ground_hd);
                                 let ty = floor.unit_height(tgt_xz[0], tgt_xz[1]).unwrap_or(py);
                                 let tpos = crate::unit_ray::feet(tgt_xz, ty);
@@ -2443,8 +2455,9 @@ impl WorldFrameHost for WorldScene {
         spin: Option<(crate::world_frame::whirlwind::Write, crate::world_frame::whirlwind::Resident)>,
     ) -> Result<(), String> {
         use crate::classfx::war_cry_trace;
-        let ring_skill = crate::classfx::war_cry_presentation::local_ring_skill(cast.skill); // Every warcry ring
-        let landing_ring = crate::classfx::war_cry_presentation::landing_ring_skill(cast.skill); // Leap rings
+        let skill_retail = d2r_assets::skill_identity::retail(cast.skill);
+        let ring_skill = skill_retail && crate::classfx::war_cry_presentation::local_ring_skill(cast.skill); // Every warcry ring
+        let landing_ring = skill_retail && crate::classfx::war_cry_presentation::landing_ring_skill(cast.skill); // Leap rings
         let trace_cast = if ring_skill || landing_ring { war_cry_trace::start() } else { 0 };
         if trace_cast != 0 {
             war_cry_trace::event(trace_cast, format_args!(
@@ -2476,9 +2489,9 @@ impl WorldFrameHost for WorldScene {
         // stomp for touchdown; Tornado (245) & Twister (240) vortices are driven frame-for-frame
         // by their live `CastFx` missile world positions via `sync_active_missile_vortices`.
         if let Some((caster_pos, target_pos)) = ragdoll_positions
-            && !matches!(cast.skill, 132 | 143 | 240 | 245)
+            && !(skill_retail && matches!(cast.skill, 132 | 143 | 240 | 245))
         {
-            let delay = matches!(cast.skill, 74 | 154)
+            let delay = (skill_retail && matches!(cast.skill, 74 | 154))
                 .then(|| other_timing.as_ref().map(|t| t.action_s))
                 .flatten()
                 .filter(|s| s.is_finite() && *s > 0.0);
@@ -2533,7 +2546,7 @@ impl WorldFrameHost for WorldScene {
             // The cast effects of a hero of any class drawn by the
             // other player path, through the other players' entry (`other_casts::OtherCasts::local`).
             if let (Ok(()), Some(h)) = (&r, self.local_hero) {
-                if let Some((write, resident)) = spin.filter(|(w, _)| cast.skill == 151
+                if let Some((write, resident)) = spin.filter(|(w, _)| skill_retail && cast.skill == 151
                     && w.owner.player == h.player && Some(w.owner) == self.whirlwind_owner)
                     && let Some(actors) = self.scene.others.as_mut()
                 {
@@ -2557,6 +2570,7 @@ impl WorldFrameHost for WorldScene {
                     }
                 }
                 if let Some((caster_pos, target_pos)) = ragdoll_positions
+                    && skill_retail
                     && matches!(cast.skill, 132 | 143)
                 {
                     let base_land = crate::ragdoll::leap_flight_land_delay_s(caster_pos, target_pos);
@@ -2584,6 +2598,7 @@ impl WorldFrameHost for WorldScene {
             return r;
         }
         if let Some((caster_pos, target_pos)) = ragdoll_positions
+            && skill_retail
             && matches!(cast.skill, 132 | 143)
         {
             crate::ragdoll::emit_global_skill_cast_with_delay(
@@ -2804,6 +2819,7 @@ impl WorldFrameHost for WorldScene {
     /// `cast::end_state`.
     fn player_state_end(&mut self, skill: u32) -> Option<String> {
         if crate::ragdoll::is_enabled()
+            && d2r_assets::skill_identity::retail(skill)
             && matches!(skill, 151 | 250)
             && let Some(h) = self.local_hero
         {
@@ -2814,7 +2830,7 @@ impl WorldFrameHost for WorldScene {
 
     /// The held cast, reported to the viewer's held channel by `cast::Player::frame`.
     fn player_held(&mut self, held: Option<crate::world_frame::PlayerHeld>) {
-        self.local_held_whirlwind = held.is_some_and(|h| h.skill == 151);
+        self.local_held_whirlwind = held.is_some_and(|h| d2r_assets::skill_identity::retail(h.skill) && h.skill == 151);
         let origin = self.plan_origin_tiles;
         self.player.held(held.map(|h| crate::world_frame::PlayerHeld { aim_xz: act_to_plan_hd(h.aim_xz, origin), ..h }));
     }
@@ -2838,7 +2854,8 @@ impl WorldFrameHost for WorldScene {
     /// `castapi::storm_server` + move Assassin Martial Arts `0xA3` charge releases.
     fn skill_event(&mut self, event: crate::world_frame::SkillEvent) -> Option<String> {
         use crate::map_particles::castapi::storm_server as storm;
-        if let Some(xz) = event.at_xz {
+        let skill_retail = d2r_assets::skill_identity::retail(event.skill);
+        if skill_retail && let Some(xz) = event.at_xz {
             let p = act_to_plan_hd(xz, self.plan_origin_tiles);
             let y = self.src.as_ref().and_then(|s| s.floor.unit_height(p[0], p[1])).unwrap_or(0.0);
             let world_at = crate::unit_ray::feet(p, y);
@@ -2864,7 +2881,7 @@ impl WorldFrameHost for WorldScene {
                 ));
             }
         }
-        if event.skill != storm::STORM_SKILL {
+        if !skill_retail || event.skill != storm::STORM_SKILL {
             return Some(format!("server skill event of skill {} not drawn (only Thunder Storm {} and Assassin MA releases are)", event.skill, storm::STORM_SKILL));
         }
         if !storm::on() {

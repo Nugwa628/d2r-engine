@@ -12,13 +12,14 @@ pub fn decide(p: &Press) -> std::result::Result<(), String> {
     if !p.running {
         return Err("not running".into());
     }
-    if p.skill == DIABFIRE {
+    let retail = crate::skill_identity::retail(p.skill);
+    if retail && p.skill == DIABFIRE {
         return Err("DiabFire is always cast from standing".into());
     }
     if p.source == CastSource::Unsupported {
         return Err("no run + cast form for this actor and action".into());
     }
-    if p.skill == TELEPORT {
+    if retail && p.skill == TELEPORT {
         return Err("Teleport moves the caster at the release (AUTHORED exclusion)".into());
     }
     let Some(clip) = p.plain_clip else {

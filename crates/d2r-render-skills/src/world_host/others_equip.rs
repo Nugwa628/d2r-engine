@@ -244,7 +244,7 @@ fn leap_sequence(actions: &crate::equip::Actions, actor: &mut crate::map_actor::
     use crate::map_actor::{ActionStep, StepLength};
     const LEAP_HD_PER_SECOND: f32 = LEAP_PATH_VELOCITY / 4096. * 25. * crate::map_units::HD_PER_SUBTILE;
     const MIN_AIR_S: f32 = 8. / 25.;
-    if !matches!(skill, 132 | 143) || std::env::var("D2R_LEAP").is_ok_and(|v| v.trim() == "0") {
+    if !crate::skill_identity::retail(skill) || !matches!(skill, 132 | 143) || std::env::var("D2R_LEAP").is_ok_and(|v| v.trim() == "0") {
         return Ok(None);
     }
     let Some(steps) = actions.steps.get(&skill).filter(|s| s.len() >= 3) else { return Ok(None) };
@@ -275,7 +275,8 @@ fn dragon_flight_sequence(
     family: &str,
 ) -> Result<Option<String>, String> {
     use crate::map_actor::{ActionStep, StepLength};
-    if skill != crate::classfx::assassin::DRAGON_FLIGHT
+    if !crate::skill_identity::retail(skill)
+        || skill != crate::classfx::assassin::DRAGON_FLIGHT
         || std::env::var("D2R_DRAGON_FLIGHT_SEQ").is_ok_and(|v| v.trim() == "0")
     {
         return Ok(None);

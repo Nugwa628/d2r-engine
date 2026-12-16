@@ -2427,6 +2427,9 @@ pub enum SkillPhysicsSpec {
 
 /// Maps classic Diablo II and Warlock skill IDs to presentation blast and vortex specs.
 pub fn skill_physics_spec(skill_id: u32) -> Option<SkillPhysicsSpec> {
+    if !d2r_assets::skill_identity::retail(skill_id) {
+        return None;
+    }
     use SkillPhysicsSpec::*;
     match skill_id {
         // Amazon: Exploding Arrow, Immolation Arrow, Lightning Fury, Plague Javelin
@@ -2565,6 +2568,9 @@ const SUSTAINED_VORTEX_KEEPALIVE_S: f32 = 0.5;
 /// - Leap (`132`) & Leap Attack (`143`): fallback touchdown delay (`0.52 s` = `0.20 s` takeoff
 ///   windup + `0.32 s` minimum air time) when live distance or landing callback is absent.
 pub fn default_skill_impact_delay_s(skill_id: u32) -> f32 {
+    if !d2r_assets::skill_identity::retail(skill_id) {
+        return 0.0;
+    }
     match skill_id {
         74 => 0.32,
         132 | 143 => 0.52,
@@ -2899,7 +2905,7 @@ impl PhysicsWorld {
         landing_pos: [f32; 3],
         caster_unit: Option<u32>,
     ) {
-        if !matches!(skill_id, 132 | 143) {
+        if !d2r_assets::skill_identity::retail(skill_id) || !matches!(skill_id, 132 | 143) {
             return;
         }
         if let Some(uid) = caster_unit {
@@ -2920,7 +2926,7 @@ impl PhysicsWorld {
 
     /// Refreshes or spawns a sustained caster-anchored vortex for `(owner_unit, skill_id)` at `origin`.
     fn refresh_sustained_vortex(&mut self, owner_unit: u32, skill_id: u32, origin: [f32; 3]) {
-        if !origin.iter().all(|v| v.is_finite()) {
+        if !d2r_assets::skill_identity::retail(skill_id) || !origin.iter().all(|v| v.is_finite()) {
             return;
         }
         if let Some(existing) = self

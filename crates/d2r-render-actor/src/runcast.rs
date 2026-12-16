@@ -486,7 +486,7 @@ pub fn delay(delay_s: f32, part: &Part) -> f32 {
 /// `own_unit_ids_match_the_owners`).
 pub const UNITS_AT_RELEASE: [(u32, &str); 7] = [(38, "Charged Bolt"), (46, "Blaze"), (51, "Fire Wall"), (53, "Chain Lightning"), (56, "Meteor"), (59, "Blizzard"), (62, "Hydra")];
 pub fn units_at_release(skill: u32) -> bool {
-    UNITS_AT_RELEASE.iter().any(|(id, _)| *id == skill)
+    d2r_assets::skill_identity::retail(skill) && UNITS_AT_RELEASE.iter().any(|(id, _)| *id == skill)
 }
 /// When cast starts a skill's castapi ticker for this build: at the press (`All`, and a deferred table
 /// chain, today's rule), at the release tick for a deferred [`UNITS_AT_RELEASE`] skill.
@@ -643,7 +643,7 @@ impl NovaFollow {
     /// The follow state of a new missile of `skill` anchored at `anchor`, with the caster root `root` of this frame;
     /// None for other skills, with the switch off, or without a root.
     pub fn start(skill: u32, anchor: [f32; 3], root: Option<[f32; 3]>, on: bool) -> Option<Self> {
-        (on && NOVA_FOLLOW_SKILLS.contains(&skill)).then_some(())?;
+        (on && d2r_assets::skill_identity::retail(skill) && NOVA_FOLLOW_SKILLS.contains(&skill)).then_some(())?;
         Some(Self { root0: root?, anchor0: anchor, applied: [0; 2], moved: false, traced: None })
     }
     /// The log line of the ring centre (missile 0 of a cast that moved), once per 10 viewer ticks.

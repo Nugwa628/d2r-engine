@@ -390,7 +390,7 @@ pub fn other_rates_on() -> bool {
 /// (`D2R_ATTACK_SCALE`, `D2R_ATTACK_SKILLS`). None: no timing (the clip plays at its own rate).
 pub fn other_timing(tables: &ModeTables, class: u8, skill: u32, family: &str, rates: crate::world_frame::CastRates) -> Option<SpellTiming> {
     tables.spell_timing_with_fallback(class, skill, family, Some(rates.fcr)).or_else(|| {
-        (attack_scale_on() && (skill == ATTACK || attack_skills_on()))
+        (attack_scale_on() && ((crate::skill_identity::retail(skill) && skill == ATTACK) || attack_skills_on()))
             .then(|| tables.skill_attack_timing_at(class, skill, family, rates.attack_rate_pct))
             .flatten()
     })
@@ -406,7 +406,7 @@ impl ModeTables {
     /// ([`Self::spell_timing`]). The action tick is the first AnimData event (tag 1 attack, 2 missile, 4 skill).
     /// A family without its own `<token>A1<family>` record gives None (no HTH fallback: the clip stays unscaled).
     pub fn attack_timing(&self, class: u8, skill: u32, family: &str, rate_pct: u32) -> Option<SpellTiming> {
-        if skill != ATTACK {
+        if !crate::skill_identity::retail(skill) || skill != ATTACK {
             return None;
         }
         let mode = self.anim.get(&skill).map_or(ATTACK_MODE, String::as_str);
@@ -426,7 +426,7 @@ impl ModeTables {
     /// outside those four (SC casts keep FCR, SQ sequences their own rows), or no own AnimData record.
     /// `D2R_ATTACK_SKILLS=0`: only Attack (skill 0) scales, as before.
     pub fn skill_attack_timing(&self, class: u8, skill: u32, family: &str) -> Option<SpellTiming> {
-        if !attack_scale_on() || (skill != ATTACK && !attack_skills_on()) {
+        if !attack_scale_on() || (!(crate::skill_identity::retail(skill) && skill == ATTACK) && !attack_skills_on()) {
             return None;
         }
         self.skill_attack_timing_at(class, skill, family, local_attack_rate()?)
@@ -434,7 +434,7 @@ impl ModeTables {
 
     /// [`Self::skill_attack_timing`] at a given attack rate percent (no switch, no noted rate).
     pub fn skill_attack_timing_at(&self, class: u8, skill: u32, family: &str, rate_pct: u32) -> Option<SpellTiming> {
-        let mode = if skill == ATTACK { ATTACK_MODE } else { self.anim.get(&skill)?.trim() };
+        let mode = if crate::skill_identity::retail(skill) && skill == ATTACK { ATTACK_MODE } else { self.anim.get(&skill)?.trim() };
         if mode == "SQ" {
             return self.sequence_timing(class, skill, family, rate_pct);
         }
