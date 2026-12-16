@@ -205,13 +205,9 @@ fn load_modes_with_fallback(
     if state_path.is_empty() {
         return Err("actor entity has no state machine".into());
     }
-    let state: Value = serde_json::from_slice(&read(state_path)?)
-        .map_err(|error| format!("{state_path}: {error}"))?;
+    let state = read_state(read, state_path)?;
     let fallback_state: Option<(Value, &str)> = match fallback {
-        Some((path, stance)) => Some((
-            serde_json::from_slice(&read(path)?).map_err(|error| format!("{path}: {error}"))?,
-            stance,
-        )),
+        Some((path, stance)) => Some((read_state(read, path)?, stance)),
         None => None,
     };
     let mut loaded = Vec::new();
@@ -221,26 +217,11 @@ fn load_modes_with_fallback(
             modes.push(mode);
         }
     }
-    let mut raw_archives: BTreeMap<String, Result<Vec<u8>, String>> = BTreeMap::new();
+    let mut archives = ClipArchives::default();
     for mode in modes {
         let mut try_load = |st: &Value, stance: Option<&str>| -> Result<Animation, String> {
             let (archive, key) = source_clip(st, mode, stance)?;
-            let bytes = raw_archives.entry(archive.clone()).or_insert_with(|| read(&archive));
-            let bytes = bytes.as_ref().map_err(Clone::clone)?;
-            let mut reader = Reader::new(bytes).map_err(|error| format!("{archive}: {error}"))?;
-            if mode == "sequence" {
-                let names = d2r_animation::decode::animation_names(&mut reader)
-                    .map_err(|error| format!("{archive}: {error}"))?;
-                if names.iter().filter(|name| name.as_str() == key).count() != 1 {
-                    return Err(format!("{archive}: expected one Jab clip named {key}"));
-                }
-            }
-            let animation = d2r_animation::decode::read_animation(&mut reader, key)
-                .map_err(|error| format!("{archive} [{key}]: {error}"))?;
-            if !animation.duration.is_finite() || animation.duration <= 0. {
-                return Err(format!("{archive} [{key}]: invalid duration"));
-            }
-            Ok(animation)
+            archives.decode(read, &archive, key, mode == "sequence")
         };
         let clip = try_load(&state, hireling_stance).or_else(|primary_err| {
             if let Some((fb_state, fb_stance)) = &fallback_state {
@@ -279,43 +260,104 @@ fn source_clip<'a>(state: &'a Value, mode: &str, hireling_stance: Option<&str>) 
         });
         let bindings = row.and_then(|row| row["animationBindings"].as_object())
             .ok_or("no state animation bindings")?;
-        if let Some(stance) = hireling_stance {
-            let stance = match (stance, mode) {
-                ("1hs" | "2hs", "death" | "dead") => "hth",
-                _ => stance,
-            };
-            bindings.get(stance).and_then(first_clip).or_else(|| {
-                bindings.get("hth").and_then(first_clip).or_else(|| {
-                    let mut names = bindings.values().filter_map(first_clip);
-                    let first = names.next()?;
-                    names.all(|name| name == first).then_some(first)
-                })
-            })
-        } else {
-            bindings.get("hth").and_then(first_clip).or_else(|| {
-                let mut names = bindings.values().filter_map(first_clip);
-                let first = names.next()?;
-                names.all(|name| name == first).then_some(first)
-            })
-        }.ok_or("no unambiguous clip binding")?
+        let stance = match (hireling_stance, mode) {
+            (Some("1hs" | "2hs"), "death" | "dead") => Some("hth"),
+            _ => hireling_stance,
+        };
+        choose_binding(bindings, stance).ok_or("no unambiguous clip binding")?
     };
+    let file = animation_file(state, bind)?;
+    if mode == "sequence" && file != JAB_FILE {
+        return Err(format!("expected installed Jab animation {JAB_FILE}, got {file}"));
+    }
+    archive_key(file)
+}
+
+/// The state machine json at `path`.
+pub(super) fn read_state(read: &dyn Fn(&str) -> Result<Vec<u8>, String>, path: &str) -> Result<Value, String> {
+    serde_json::from_slice(&read(path)?).map_err(|error| format!("{path}: {error}"))
+}
+
+/// The first clip of a state's binding for `stance`, else its `hth` binding, else the one clip every binding agrees on.
+pub(super) fn choose_binding<'a>(bindings: &'a serde_json::Map<String, Value>, stance: Option<&str>) -> Option<&'a str> {
+    stance.and_then(|st| bindings.get(st)).and_then(first_clip).or_else(|| {
+        bindings.get("hth").and_then(first_clip).or_else(|| {
+            let mut names = bindings.values().filter_map(first_clip);
+            let first = names.next()?;
+            names.all(|name| name == first).then_some(first)
+        })
+    })
+}
+
+/// The `.animation` file of the declared `AnimationItem` named `bind` (one declaration only).
+pub(super) fn animation_file<'a>(state: &'a Value, bind: &str) -> Result<&'a str, String> {
     let mut items = state["animations"].as_array().into_iter().flatten()
         .filter(|item| item["name"].as_str() == Some(bind));
     let file = items.next().and_then(|item| item["filename"].as_str()).ok_or("clip is not declared")?;
     if items.next().is_some() {
         return Err("ambiguous clip declaration".into());
     }
-    if mode == "sequence" && file != JAB_FILE {
-        return Err(format!("expected installed Jab animation {JAB_FILE}, got {file}"));
-    }
+    Ok(file)
+}
+
+/// (`<dir>/combined.animations`, clip key) of an `<dir>/<key>.animation` file.
+pub(super) fn archive_key(file: &str) -> Result<(String, &str), String> {
     let (parent, name) = file.rsplit_once('/').ok_or("clip filename has no directory")?;
     let key = name.strip_suffix(".animation").ok_or("invalid clip filename")?;
     Ok((format!("{parent}/combined.animations"), key))
 }
 
+/// The clip bound to engine mode row `mode_id` (monmode order, state `modeId`) as (bound clip name, archive, key).
+/// The state is the mode's base state (`skillIndex` < 0, step 0); a mode with no state, no binding or no declared clip is an Err.
+pub(super) fn mode_clip<'a>(state: &'a Value, mode_id: u8, stance: Option<&str>) -> Result<(&'a str, String, &'a str), String> {
+    let row = state["states"].as_array().into_iter().flatten().find(|row| {
+        row["modeId"].as_u64() == Some(u64::from(mode_id))
+            && row["skillIndex"].as_i64().is_none_or(|skill| skill < 0)
+            && row["stepIndex"].as_i64().is_none_or(|step| step == 0)
+    }).ok_or("no state for the mode")?;
+    let bindings = row["animationBindings"].as_object().ok_or("no state animation bindings")?;
+    let bind = choose_binding(bindings, stance).ok_or("no unambiguous clip binding")?;
+    let (archive, key) = archive_key(animation_file(state, bind)?)?;
+    Ok((bind, archive, key))
+}
+
+/// Raw `combined.animations` bytes read once per archive and clips decoded from them.
+#[derive(Default)]
+pub(super) struct ClipArchives {
+    raw: BTreeMap<String, Result<Vec<u8>, String>>,
+}
+
+impl ClipArchives {
+    /// The clip `key` of `archive` (`unique`: the archive must declare it exactly once); a finite, positive duration is required.
+    pub(super) fn decode(
+        &mut self,
+        read: &dyn Fn(&str) -> Result<Vec<u8>, String>,
+        archive: &str,
+        key: &str,
+        unique: bool,
+    ) -> Result<Animation, String> {
+        let bytes = self.raw.entry(archive.to_owned()).or_insert_with(|| read(archive));
+        let bytes = bytes.as_ref().map_err(Clone::clone)?;
+        let mut reader = Reader::new(bytes).map_err(|error| format!("{archive}: {error}"))?;
+        if unique {
+            let names = d2r_animation::decode::animation_names(&mut reader)
+                .map_err(|error| format!("{archive}: {error}"))?;
+            if names.iter().filter(|name| name.as_str() == key).count() != 1 {
+                return Err(format!("{archive}: expected one Jab clip named {key}"));
+            }
+        }
+        let animation = d2r_animation::decode::read_animation(&mut reader, key)
+            .map_err(|error| format!("{archive} [{key}]: {error}"))?;
+        if !animation.duration.is_finite() || animation.duration <= 0. {
+            return Err(format!("{archive} [{key}]: invalid duration"));
+        }
+        Ok(animation)
+    }
+}
+
 /// The (skill, step 0) states of an installed state machine (`sq_state`) as (skill, bound clip name,
 /// archive path, archive key). The binding is chosen as for a mode: `stance`, then `hth`, then one unambiguous
-/// binding (`source_clip`). States without a usable binding or declaration are left out. A skill with two step-0
+/// binding (`choose_binding`). States without a usable binding or declaration are left out. A skill with two step-0
 /// states keeps the first one (which one D2R keys is UNRESOLVED; none is installed, census 2026-12-10).
 pub(super) fn skill_clips(state: &Value, stance: Option<&str>) -> Vec<(u16, String, String, String)> {
     let mut out: Vec<(u16, String, String, String)> = Vec::new();
@@ -326,22 +368,9 @@ pub(super) fn skill_clips(state: &Value, stance: Option<&str>) -> Vec<(u16, Stri
             continue;
         }
         let Some(bindings) = row["animationBindings"].as_object() else { continue };
-        let bind = stance.and_then(|st| bindings.get(st)).and_then(first_clip).or_else(|| {
-            bindings.get("hth").and_then(first_clip).or_else(|| {
-                let mut names = bindings.values().filter_map(first_clip);
-                let first = names.next()?;
-                names.all(|name| name == first).then_some(first)
-            })
-        });
-        let Some(bind) = bind else { continue };
-        let mut items = state["animations"].as_array().into_iter().flatten().filter(|item| item["name"].as_str() == Some(bind));
-        let Some(file) = items.next().and_then(|item| item["filename"].as_str()) else { continue };
-        if items.next().is_some() {
-            continue;
-        }
-        let Some((parent, name)) = file.rsplit_once('/') else { continue };
-        let Some(key) = name.strip_suffix(".animation") else { continue };
-        out.push((skill, bind.to_owned(), format!("{parent}/combined.animations"), key.to_owned()));
+        let Some(bind) = choose_binding(bindings, stance) else { continue };
+        let Ok((archive, key)) = animation_file(state, bind).and_then(archive_key) else { continue };
+        out.push((skill, bind.to_owned(), archive, key.to_owned()));
     }
     out
 }

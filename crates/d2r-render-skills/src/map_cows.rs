@@ -92,6 +92,7 @@ pub mod appearance;
 mod on_demand;
 mod kind_ahead; // The stage starters at the install
 mod npc_animation;
+mod state_bindings;
 pub use on_demand::{KindState, ON_DEMAND_ENV, ON_DEMAND_JOBS};
 
 pub const HELL_BOVINE_ENTITY: &str = "data/hd/character/enemy/hellbovine.json";
@@ -1216,66 +1217,56 @@ fn custom_shifts_of(entity: &[u8], read: &dyn Fn(&str) -> std::result::Result<Ve
     }
 }
 
-/// kinds / drharro (Batch 14/15): the clip names of a kind's `combined.animations` bundle, matching
+/// kinds / drharro (Batch 14/15): the bundle of a kind's name convention and its clip names, matching
 /// `ActorSet::animation_bundle_path` (`state_machine` dir with `neutral` -> own dir with `neutral` ->
-/// `SkeletonDefinitionComponent` parent dir -> own dir).
+/// `SkeletonDefinitionComponent` parent dir -> own dir). The state machine is the entity's
+/// `UnitRootComponent.state_machine_filename`, else its `StateMachineDefinitionComponent`.
 fn clip_names_for_entity(
     read: &dyn Fn(&str) -> std::result::Result<Vec<u8>, String>,
     entity: &[u8],
+    variant: &str,
     hd_dir: &str,
-) -> std::result::Result<Vec<String>, String> {
+) -> std::result::Result<state_bindings::Convention, String> {
     let parse_names = |path: &str, b: &[u8]| -> std::result::Result<Vec<String>, String> {
         let mut r = d2r_assets::gr2::Reader::new(b).map_err(|e| format!("{path}: {e:?}"))?;
         d2r_animation::decode::animation_names(&mut r).map_err(|e| format!("{path}: {e:?}"))
     };
     let def = serde_json::from_slice::<Value>(entity).ok();
-    let sm_bundle = def.as_ref().and_then(|d| {
-        d["entities"]
-            .as_array()?
-            .iter()
-            .flat_map(|e| e["components"].as_array().into_iter().flatten())
-            .find(|c| c["type"] == "StateMachineDefinitionComponent")
-            .and_then(|c| c["filename"].as_str())
-            .and_then(|sm| sm.rsplit_once('/').map(|(dir, _)| format!("{dir}/animation/combined.animations")))
-    });
+    let sm_bundle = state_bindings::state_machine_path(entity, variant)
+        .and_then(|sm| sm.rsplit_once('/').map(|(dir, _)| format!("{dir}/animation/combined.animations")));
     let skel_bundle = def.as_ref().and_then(|d| {
-        d["entities"]
-            .as_array()?
-            .iter()
-            .flat_map(|e| e["components"].as_array().into_iter().flatten())
-            .find(|c| c["type"] == "SkeletonDefinitionComponent")
-            .and_then(|c| c["filename"].as_str())
-            .and_then(|skel| {
-                skel.rsplit_once("/skeleton/")
-                    .map(|(parent, _)| format!("{parent}/animation/combined.animations"))
-            })
+        state_bindings::component_filename(d, "SkeletonDefinitionComponent").and_then(|skel| {
+            skel.rsplit_once("/skeleton/")
+                .map(|(parent, _)| format!("{parent}/animation/combined.animations"))
+        })
     });
     let own = format!("data/hd/character/enemy/{hd_dir}/animation/combined.animations");
+    let convention = |bundle: String, names| Ok(state_bindings::Convention { bundle, names });
     // 1. State-machine bundle (when distinct and contains `neutral`: fixes `baboon6` -> `baboon1`, `turret1` -> `firetower`).
-    if let Some(ref sm) = sm_bundle
+    if let Some(sm) = sm_bundle
         && Some(sm.as_str()) != skel_bundle.as_deref()
-        && let Ok(b) = read(sm)
-        && let Ok(names) = parse_names(sm, &b)
+        && let Ok(b) = read(&sm)
+        && let Ok(names) = parse_names(&sm, &b)
         && names.iter().any(|n| n == "neutral")
     {
-        return Ok(names);
+        return convention(sm, names);
     }
     // 2. Entity's own bundle when it contains `neutral` (fixes `skmage_*`, rejects tiny partial overrides like `wargoatman`).
     let own_res = read(&own).and_then(|b| parse_names(&own, &b));
     if let Ok(ref names) = own_res
         && names.iter().any(|n| n == "neutral")
     {
-        return Ok(names.clone());
+        return convention(own, names.clone());
     }
     // 3. Skeleton parent bundle (`trappedsoul2` -> `trappedsoul1`, `warputriddefiler` -> `putriddefiler1`, `wargoatman` -> `goatman1`).
-    if let Some(ref fb) = skel_bundle
-        && fb != &own
-        && let Ok(b) = read(fb)
-        && let Ok(names) = parse_names(fb, &b)
+    if let Some(fb) = skel_bundle
+        && fb != own
+        && let Ok(b) = read(&fb)
+        && let Ok(names) = parse_names(&fb, &b)
     {
-        return Ok(names);
+        return convention(fb, names);
     }
-    own_res
+    own_res.and_then(|names| convention(own, names))
 }
 
 #[cfg(test)]
@@ -1971,24 +1962,38 @@ impl KindActors {
         } else {
             None
         };
+        // Clips chosen by mode name (the convention bundle, or the modes the state machine binds): not a fixed state-clip set.
+        let mut bound_by_state = false;
         let mut names = if let Some(clips) = &state_clips {
             clips.iter().map(|(name, _)| name.clone()).collect()
         } else if let Some((_, names)) = &companion_set {
             names.clone()
         } else {
-            match clip_names_for_entity(read, &entity, &kind.hd_dir)
-                .or_else(|_| clip_names_at(read, &kind_bundle(&entity, &body_variant, &kind.hd_dir)))
-            {
-                Ok(names) => names,
+            let bundle = kind_bundle(&entity, &body_variant, &kind.hd_dir);
+            let convention = clip_names_for_entity(read, &entity, &body_variant, &kind.hd_dir).or_else(|_| {
+                clip_names_at(read, &bundle).map(|names| state_bindings::Convention { bundle, names })
+            });
+            // A state machine that binds a mode to another clip than the convention's wins (stand-in fill machines).
+            let stance = installed_kind_mode_info(read, &kind.monstats).and_then(|(_, base_w)| base_w);
+            let sm_path = state_bindings::state_machine_path(&entity, &body_variant);
+            let bound = sm_path
+                .as_deref()
+                .map(|sm| state_bindings::load(read, sm, stance.as_deref(), convention.as_ref().ok()))
+                .transpose()
+                .map(Option::flatten);
+            match (bound, convention) {
+                (Ok(Some(bound)), _) => {
+                    println!("state bindings {}: modes {:?} bound through {}", kind.monstats, bound.remapped, sm_path.as_deref().unwrap_or_default());
+                    let loaded_names = bound.clips.iter().map(|(n, _)| n.clone()).collect();
+                    state_clips = Some(bound.clips);
+                    bound_by_state = true;
+                    loaded_names
+                }
+                (_, Ok(convention)) => convention.names,
                 // enemy actors without a local `combined.animations` whose state machine binds clips from
                 // another archive (e.g. `baalcrabstairs` -> `baalcrab/animation/combined.animations`).
-                Err(bundle_err) if selectable => {
-                    let stance = installed_kind_mode_info(read, &kind.monstats).and_then(|(_, b)| b);
-                    let sm = d2r_assets::actor::read_actor_definition(&entity, &body_variant)
-                        .ok()
-                        .map(|d| d.state_machine)
-                        .unwrap_or_default();
-                    if let Ok(clips) = npc_animation::load_enemy_state_machine(read, &sm, stance.as_deref()) {
+                (_, Err(bundle_err)) if selectable => {
+                    if let Ok(clips) = npc_animation::load_enemy_state_machine(read, sm_path.as_deref().unwrap_or_default(), stance.as_deref()) {
                         let loaded_names = clips.iter().map(|(n, _)| n.clone()).collect();
                         state_clips = Some(clips);
                         loaded_names
@@ -1996,7 +2001,8 @@ impl KindActors {
                         return Err(bundle_err.into());
                     }
                 }
-                Err(bundle_err) => return Err(bundle_err.into()),
+                (Err(bound_err), Err(bundle_err)) => return Err(format!("{bundle_err}; state bindings: {bound_err}").into()),
+                (Ok(None), Err(bundle_err)) => return Err(bundle_err.into()),
             }
         };
         // Combat/summon actors whose `combined.animations` uses player-skeleton stance
@@ -2011,10 +2017,10 @@ impl KindActors {
                 }
             }
         }
-        let mode_flags = (state_clips.is_none() && (!companion || selectable))
+        let mode_flags = ((state_clips.is_none() || bound_by_state) && (!companion || selectable))
             .then(|| kind_mode_flags(read, &kind.monstats))
             .flatten(); // The kind's monstats2 mode flags; a non-attack clip is needed only when its mode flag is set (module fn notes)
-        if state_clips.is_none() && !companion {
+        if (state_clips.is_none() || bound_by_state) && !companion {
             // A missile attack (monstats MissA1 / MissA2, path Seam B) counts too. Blood Raven's and
             // Coldcrow's (cr_archer1) only attack is A1 with a missile (raven1 / cr_arrow1, INSTALLED), so without it their
             // kinds fail the load check below.
@@ -2095,7 +2101,7 @@ impl KindActors {
             clips.push(jab);
         }
         let block = UnitMode::Block.clip();
-        let selectable_block = selectable_wants_mode(selectable && state_clips.is_none(), mode_flags, 6)
+        let selectable_block = selectable_wants_mode(selectable && (state_clips.is_none() || bound_by_state), mode_flags, 6)
             && !matches!(kind.monstats.as_str(), "diablo" | "diabloclone" | "uberdiablo");
         if (kind.block_mode || selectable_block) && names.iter().any(|name| name == block) {
             clips.push(block);
@@ -2103,7 +2109,7 @@ impl KindActors {
         // fallens21160 (M1) + (ZIP 33 Fallen bump-fall): load the approved Fallen `skill2` clip for a kind
         // with monstats2 mS2, including connected `selectable` kinds that start from `UnitKind::blank`.
         let skill2 = UnitMode::Skill2.clip();
-        if (kind.skill2_mode || selectable_wants_mode(selectable && state_clips.is_none(), mode_flags, 9))
+        if (kind.skill2_mode || selectable_wants_mode(selectable && (state_clips.is_none() || bound_by_state), mode_flags, 9))
             && names.iter().any(|name| name == skill2)
         {
             clips.push(skill2);
@@ -2116,7 +2122,7 @@ impl KindActors {
         }
         // Load `skill2`/`skill3`/`sequence` clips for caster/suicide kinds (e.g. `doomknight3`
         // Oblivion Knights) that have no `attack1`/`attack2` clip and act through skill modes.
-        if state_clips.is_none() && !companion && !names.iter().any(|n| n == "attack1" || n == "attack2") {
+        if (state_clips.is_none() || bound_by_state) && !companion && !names.iter().any(|n| n == "attack1" || n == "attack2") {
             for extra in ["skill2", "skill3", "skill4", "sequence"] {
                 if !clips.contains(&extra) && names.iter().any(|n| n == extra) {
                     clips.push(extra);
