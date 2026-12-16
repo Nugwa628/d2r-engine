@@ -992,6 +992,15 @@ impl crate::map_particles::castapi::EffectMotion for ActorAmbientFxFollow {
         self.object_context
     }
     fn frames(&self, _t: f32, frames: &mut [crate::map_particles::ParticleFrame]) {
+        self.attach_meshes(frames.iter_mut().enumerate());
+    }
+    fn frames_indexed(&self, _t: f32, frames: &mut [(usize, crate::map_particles::ParticleFrame)]) {
+        self.attach_meshes(frames.iter_mut().map(|(record, frame)| (*record, frame)));
+    }
+}
+
+impl ActorAmbientFxFollow {
+    fn attach_meshes<'a>(&self, frames: impl Iterator<Item = (usize, &'a mut crate::map_particles::ParticleFrame)>) {
         if !self.object_context || !self.mesh_records.iter().any(|&b| b) {
             return;
         }
@@ -999,7 +1008,7 @@ impl crate::map_particles::castapi::EffectMotion for ActorAmbientFxFollow {
         if posed.is_empty() {
             return;
         }
-        for (idx, fr) in frames.iter_mut().enumerate() {
+        for (idx, fr) in frames {
             if self.mesh_records.get(idx).copied().unwrap_or(false) && fr.sample[304..308] != [0; 4] {
                 fr.side.insert(
                     crate::map_particles::castapi::diabclip::OBJFX_SIDE,
@@ -4557,6 +4566,43 @@ mod variant_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambient_indexed_draws_reconstruct_posed_world_vertices() {
+        use crate::map_particles::{ParticleFrame, castapi::{EffectMotion, diabclip::objfx_vb}};
+        use glam::{Mat4, Quat, Vec3};
+
+        let anchor = Vec3::new(281., 2., 559.);
+        let root = Mat4::from_scale_rotation_translation(Vec3::splat(0.9), Quat::from_rotation_y(std::f32::consts::FRAC_PI_4), anchor);
+        let vertex = root.transform_point3(Vec3::new(1., 4., -2.));
+        let pose = ActorAmbientFxPose {
+            world: root.to_cols_array(),
+            object_context: true,
+            posed: Some(Arc::new(vec![vec![(vertex.to_array(), Vec3::Y.to_array()); 5]])),
+            frame: 1,
+        };
+        let follow = ActorAmbientFxFollow::new(1, "test-shell", &pose, vec![false, false, true]);
+        let offset = Vec3::new(0.2, -0.4, 1.);
+        let scale = Vec3::new(2., 0.75, 1.5);
+        let rotation = Quat::from_rotation_y(-0.6);
+        let frame = || {
+            let mut sample = [0; 308];
+            sample[..12].copy_from_slice(bytemuck::bytes_of(&offset.to_array()));
+            sample[16..28].copy_from_slice(bytemuck::bytes_of(&scale.to_array()));
+            sample[32..48].copy_from_slice(bytemuck::bytes_of(&rotation.to_array()));
+            sample[304] = 1;
+            ParticleFrame { sample, side: BTreeMap::new() }
+        };
+        let mut draws = [(2, frame()), (0, frame()), (2, frame())];
+        follow.frames_indexed(0., &mut draws);
+        assert!(draws[1].1.side.is_empty());
+        for i in [0, 2] {
+            let vb = objfx_vb(&draws[i].1, &[0; 5 * 76]).unwrap();
+            let local = Vec3::from_array(bytemuck::pod_read_unaligned(&vb[..12]));
+            let drawn = Vec3::from_array(follow.anchor) + offset + rotation * (scale * local);
+            assert!(drawn.abs_diff_eq(vertex, 1e-4), "{drawn:?} != {vertex:?}");
+        }
+    }
 
     #[test]
     fn installed_dagger_block_poses_move_both_shields() {

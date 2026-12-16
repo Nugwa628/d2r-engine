@@ -69,11 +69,7 @@ pub fn s1_objfx_on() -> bool {
 /// meshes are also kept as object-effect context meshes.
 pub const S1_DRAWN_CONTEXT: [&str; 3] =
     ["data/hd/character/enemy/druidbear.json", "data/hd/character/enemy/spiritwolf.json", "data/hd/character/enemy/druidhawk.json"];
-/// druid-skills3 (CL1.skill-226/236/246): every actor entity with an `ObjectEffectDefinitionComponent` keeps its hidden
-/// model meshes as the object effect's posed context mesh in the connected client too (before: Bestiary preview and
-/// effects-only actors, or entities with a unit part). SOURCE: the object effect of an entity draws that entity's model
-/// (`ModelInstanceTracking`, empty `General.Mesh`; e.g. spiritofbarbs.json `vfx_entity_objectFX` VFXshell.model).
-/// A rigid mesh follows its one bound bone (as `skinned_ground` / `object_anim`). `D2R_OBJFX_CONTEXT=0` off.
+/// Keep object-effect context meshes for connected actors, including meshes also drawn by the actor.
 pub fn objfx_context_on() -> bool {
     !std::env::var("D2R_OBJFX_CONTEXT").is_ok_and(|v| v.trim() == "0")
 }
@@ -1142,14 +1138,7 @@ impl ActorSet {
             && definition.models.iter().all(|model| model.visible_layers == 0x4000_0000)
             && std::env::var("D2R_EFFECTS_ONLY_ACTORS").map_or(true, |v| v.trim() != "0");
         let effects_preview = preview && definition.models.iter().all(|model| model.visible_layers == 0x4000_0000);
-        let effect_entities: std::collections::BTreeSet<_> = root["entities"].as_array().into_iter().flatten()
-            .filter(|entity| (preview || effects_only) && entity["components"].as_array().into_iter().flatten().any(|component| {
-                component["type"] == "ObjectEffectDefinitionComponent"
-                    && component["filename"].as_str().is_some_and(|file| !file.is_empty())
-            }))
-            .filter_map(|entity| entity["name"].as_str()).collect();
-        // The object-effect entities of a connected actor (hidden meshes kept as context meshes).
-        let objfx_entities: std::collections::BTreeSet<&str> = if objfx_context_on() {
+        let objfx_entities: std::collections::BTreeSet<&str> = if preview || effects_only || objfx_context_on() {
             root["entities"].as_array().into_iter().flatten()
                 .filter(|entity| entity["components"].as_array().into_iter().flatten().any(|component| {
                     component["type"] == "ObjectEffectDefinitionComponent"
@@ -1236,9 +1225,8 @@ impl ActorSet {
                 mesh_receipts.push(json!({"component":component.name,"model":path,"mesh":m.name,"render_layer":m.render_layer,
                     "visible_layers":component.visible_layers,"drawn":visible,"skinned":m.skinned,"vertices":m.vertices.len(),
                     "indices":m.indices.len(),"vertex_scale":m.vertex_scale,"stride":m.raw_vertices.stride(),"fields":fields,"group_maps":maps}));
-                let objfx_hidden = !visible && objfx_entities.contains(component.entity.as_str());
-                // A rigid hidden object-effect mesh follows its one bound bone (full weight).
-                let rigid = if objfx_hidden && !m.skinned {
+                let objfx_context = objfx_entities.contains(component.entity.as_str());
+                let rigid = if objfx_context && !m.skinned {
                     m.rigid_bone.as_deref().and_then(|b| skeleton.bones.iter().position(|s| s.name == b))
                 } else {
                     None
@@ -1248,8 +1236,7 @@ impl ActorSet {
                     parts.push(PartMesh { entity: component.entity.clone(), part: component.part.clone(), model: component.logical_filename.clone(), mesh: m.name.clone(), vertices });
                 }
                 if ((!visible && (!component.part.is_empty() || effects_preview || effects_only))
-                    || effect_entities.contains(component.entity.as_str())
-                    || objfx_hidden
+                    || objfx_context
                     || (!component.part.is_empty() && s1_parts.contains(&component.part))) && m.skinned {
                     if let Ok(palette) = bone_palette(m, &skeleton) {
                         let mut vertices = Vec::with_capacity(m.vertices.len());
