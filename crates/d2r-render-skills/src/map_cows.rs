@@ -40,12 +40,7 @@
 //! not applied: the two-hand orientation toward `orientTowardBoneName` (L_weapon_attach) and the
 //! item unit's own root rotation (the approved still did not apply them either).
 //!
-//! kinds palette: the viewer draws the identity colourisation (map_skin). A kind whose HD variant entry
-//! (`VariantDefinitionComponent` table, entry TransLvl + 2, SOURCE wiki/Monsters/Carver and Rakanishu
-//! animation.md) is not the identity transform is WITHHELD (no unit variant palette in the viewer yet). The root
-//! scale of the unit entity is applied per axis (Fallen 1.2, 1.1, 1.1: "Original actor scale remains (1.2,1.1,1.1)",
-//! the same page). HOST POLICY: every body part draws its `lit` variant (the unit's HD / TR / LG .. components do
-//! not choose part variants yet: UNRESOLVED).
+//! Non-identity TransLvl + 2 palettes apply to the body only, with state colours taking priority.
 //!
 //! Open, labelled in the receipt: StandardHair groups without a MaskTexture (head and tail fur) are
 //! withheld by map_actor; the same Standard program substitutions as every map_actor actor.
@@ -1178,42 +1173,74 @@ pub fn item_models(item: &[u8]) -> std::result::Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// kinds: whether the unit's HD variant entry TransLvl + 2 is the identity colour transform. None = the entity
-/// names no `VariantDefinitionComponent` table (nothing to apply). Identity = every transform of the entry has
-/// colorAdjustment (0, 0, 0, 1) and zero hue / saturation adjustments and tint.
-pub fn variant_identity(entity: &[u8], read: &dyn Fn(&str) -> std::result::Result<Vec<u8>, String>, trans_lvl: i32) -> std::result::Result<Option<(String, usize, bool)>, String> {
-    let def: Value = serde_json::from_slice(entity).map_err(|e| e.to_string())?;
-    let Some(path) = def["entities"].as_array().into_iter().flatten().flat_map(|e| e["components"].as_array().into_iter().flatten()).find(|c| c["type"] == "VariantDefinitionComponent").and_then(|c| c["filename"].as_str()) else {
-        return Ok(None);
-    };
-    let table: Value = serde_json::from_slice(&read(path)?).map_err(|e| format!("{path}: {e}"))?;
-    let entry = (trans_lvl + 2).max(0) as usize;
-    // `variant_identity` is diagnostic metadata (connected kinds draw the identity
-    // fixture); out-of-range `TransLvl + 2` (e.g. `demonspawner` -> `minionspawner1_variant.json` entry 9) must
-    // not withhold the monster.
-    let Some(e) = table["entries"].as_array().and_then(|a| a.get(entry)) else {
-        return Ok(None);
-    };
-    let v4 = |t: &Value, k: &str| -> Option<[f64; 4]> { Some([t[k]["x"].as_f64()?, t[k]["y"].as_f64()?, t[k]["z"].as_f64()?, t[k]["w"].as_f64()?]) };
-    let identity = e["transforms"].as_array().ok_or(format!("{path}: entry {entry} transforms"))?.iter().all(|t| {
-        v4(t, "colorAdjustment") == Some([0., 0., 0., 1.]) && ["hueAdjustment0", "hueAdjustment1", "satAdjustment0", "satAdjustment1", "colorTint"].iter().all(|k| v4(t, k) == Some([0.; 4]))
-    });
-    Ok(Some((path.to_string(), entry, identity)))
+struct KindPalette {
+    rows: Option<Box<crate::map_cold::VariantRows>>,
+    custom: BTreeMap<u32, Vec<u8>>,
+    receipt: Value,
 }
 
-/// The kind's `customColorShiftEntries` rows (`map_cold::custom_shifts`) from the variant table its
-/// entity's `VariantDefinitionComponent` names; empty when there is none or it does not read (one console line).
-fn custom_shifts_of(entity: &[u8], read: &dyn Fn(&str) -> std::result::Result<Vec<u8>, String>) -> BTreeMap<u32, Vec<u8>> {
-    let Ok(def) = serde_json::from_slice::<Value>(entity) else { return BTreeMap::new() };
-    let Some(path) = def["entities"].as_array().into_iter().flatten().flat_map(|e| e["components"].as_array().into_iter().flatten()).find(|c| c["type"] == "VariantDefinitionComponent").and_then(|c| c["filename"].as_str()) else {
-        return BTreeMap::new();
-    };
-    match read(path).and_then(|b| crate::map_cold::custom_shifts(&b)) {
-        Ok(m) => m,
-        Err(e) => {
+fn variant_table(entity: &[u8], read: &dyn Fn(&str) -> std::result::Result<Vec<u8>, String>)
+    -> std::result::Result<Option<(String, Value)>, String>
+{
+    let def: Value = serde_json::from_slice(entity).map_err(|e| e.to_string())?;
+    let Some(path) = def["entities"].as_array().into_iter().flatten()
+        .flat_map(|e| e["components"].as_array().into_iter().flatten())
+        .find(|c| c["type"] == "VariantDefinitionComponent")
+        .and_then(|c| c["filename"].as_str()) else { return Ok(None) };
+    let table = serde_json::from_slice(&read(path)?).map_err(|e| format!("{path}: {e}"))?;
+    Ok(Some((path.to_owned(), table)))
+}
+
+pub fn variant_identity(entity: &[u8], read: &dyn Fn(&str) -> std::result::Result<Vec<u8>, String>, trans_lvl: i32)
+    -> std::result::Result<Option<(String, usize, bool)>, String>
+{
+    let Some((path, table)) = variant_table(entity, read)? else { return Ok(None) };
+    let entry = crate::map_cold::variant_entry(trans_lvl);
+    if table["entries"].get(entry).is_none() {
+        return Ok(None);
+    }
+    let rows = crate::map_cold::variant_rows(&table, trans_lvl, true).map_err(|e| format!("{path}: {e}"))?;
+    Ok(Some((path, entry, rows.is_none())))
+}
+
+impl KindPalette {
+    fn load(entity: &[u8], read: &dyn Fn(&str) -> std::result::Result<Vec<u8>, String>, trans_lvl: i32, enabled: bool)
+        -> std::result::Result<Self, String>
+    {
+        let Some((path, table)) = variant_table(entity, read)? else {
+            return Ok(Self { rows: None, custom: BTreeMap::new(), receipt: json!({"table": null}) });
+        };
+        let entry = crate::map_cold::variant_entry(trans_lvl);
+        let custom = crate::map_cold::custom_rows(&table).unwrap_or_else(|e| {
             println!("906 monster custom colour shifts {path}: WITHHELD ({e})");
             BTreeMap::new()
+        });
+        let rows = crate::map_cold::variant_rows(&table, trans_lvl, enabled)
+            .map_err(|e| format!("{path}: {e}"))?.map(Box::new);
+        let present = table["entries"].get(entry).is_some();
+        let receipt = json!({
+            "table": path, "entry": entry, "present": present,
+            "identity": (enabled && present).then_some(rows.is_none()),
+            "enabled": enabled, "applied": rows.is_some(), "rule": "TransLvl + 2, body only"
+        });
+        Ok(Self { rows, custom, receipt })
+    }
+
+    fn state_rows<'a>(&'a self, cold: &'a crate::map_cold::ColdBodies, shift: u32) -> Option<&'a [u8]> {
+        if shift > 128 {
+            self.custom.get(&shift).filter(|_| crate::map_cold::custom_shift_on()).map(Vec::as_slice)
+        } else {
+            cold.state_rows(shift)
         }
+    }
+}
+
+fn body_colours<'a>(variant: Option<&'a crate::map_cold::VariantRows>, look: Option<u32>, state: impl FnOnce(u32) -> Option<&'a [u8]>)
+    -> (Option<&'a [u8]>, Option<u32>)
+{
+    match variant {
+        Some(rows) => (Some(look.and_then(state).unwrap_or(rows)), None),
+        None => (None, look),
     }
 }
 
@@ -1403,6 +1430,7 @@ struct Cow {
     /// Bound through the CPU skin path while the key-4 pipeline was still made
     /// on the worker; bound again through key 4 once it is ready.
     awaits_skin4: bool,
+    variant_bound: bool,
     /// mesh_layers: the unit's mesh layer state from its clips' timeline events.
     layers: crate::mesh_layers::UnitLayers,
     /// True when the last uploaded GPU pose came from the presentation ragdoll/recoil physics solver.
@@ -1439,9 +1467,6 @@ struct KindActors {
     /// Uniform nonzero material scalar block (PS b4 / root 18, EmissiveIntensity) for this kind, when
     /// every visible non-hair material group shares the same block (e.g. chargeboltsentry EmissiveIntensity 100).
     emissive_block: Option<[u32; 4]>,
-    /// The composed rows of the kind's own `customColorShiftEntries` by colour shift (above 128; empty: none
-    /// or unreadable). `map_cold::custom_shifts`.
-    custom_shifts: BTreeMap<u32, Vec<u8>>,
     /// mesh_layers: the kind's timeline layer events and mesh layers (selectable sets with events only).
     layers: Option<Arc<crate::mesh_layers::KindLayers>>,
     /// Loaded attachments (every variant of the slots when seeded, else the forced cow weapon).
@@ -1461,7 +1486,7 @@ struct KindActors {
     /// The part variant of the body ([`body_variant`]).
     body_variant: String,
     /// The palette check ([`variant_identity`]).
-    palette: Value,
+    palette: KindPalette,
     /// Fur programs, prepared once from the installed hair containers (shared by every unit of the kind).
     #[cfg(feature = "map-shadow")]
     hair_programs: Option<crate::map_hair::ActorHairPrograms>,
@@ -1896,17 +1921,8 @@ impl KindActors {
     fn load_tier_body_at(read: &dyn Fn(&str) -> std::result::Result<Vec<u8>, String>, mut kind: UnitKind, body_tier: u8, selectable: bool, entity_path: String) -> std::result::Result<(Self, UnitKind), KindPrepareError> {
         let entity = strip_valkyrie_vfx_shell(&kind.monstats, read(&entity_path)?);
         let scale = root_scale(&entity)?;
-        // kinds batch 2: every kind draws the identity colourisation. A non-identity entry is noted, not withheld:
-        // the approved chapters (dark-monsters, Gargantuan Beast entry 6 and Dark Hunter entry 2 are not the
-        // identity) were rendered with the identity colourisation fixture ("Identity colorization is explicit
-        // unresolved-default fixture", inherited by 172 "global lighting/colorization
-        // fixture qualifications"), so the identity draw is the approved look; the native variant selection is UNRESOLVED.
-        let custom_shifts = custom_shifts_of(&entity, read);
-        let palette = match variant_identity(&entity, read, kind.trans_lvl)? {
-            None => json!({"table": null, "rule": "no VariantDefinitionComponent: no palette"}),
-            Some((path, entry, true)) => json!({"table": path, "entry": entry, "identity": true, "rule": "SOURCE entry = TransLvl + 2 (wiki Carver and Rakanishu animation); the identity entry draws the identity colourisation"}),
-            Some((path, entry, false)) => json!({"table": path, "entry": entry, "identity": false, "applied": false, "rule": "SOURCE entry = TransLvl + 2; NOT APPLIED: drawn with the identity colourisation of the approved chapter renders (dark-monsters identity fixture); the native variant colourisation of this entry is UNRESOLVED"}),
-        };
+        let enabled = crate::map_cold::variant_enabled(std::env::var("D2R_VARIANT_COLOR").ok().as_deref());
+        let palette = KindPalette::load(&entity, read, kind.trans_lvl, enabled)?;
         // kinds: every clip of the non-attack modes must exist (a kind without one is WITHHELD); at least one
         // attack clip must exist. An attack without its HD clip is not used (UnitKind::attack_modes after load).
         #[cfg(feature = "map-viewer")]
@@ -2302,7 +2318,6 @@ impl KindActors {
                 hover,
                 name_lift,
                 emissive_block,
-                custom_shifts,
                 layers,
                 weapons,
                 default_attachments,
@@ -2678,7 +2693,8 @@ impl KindActors {
                     cow.awaits_skin4 = false;
                     cow.gpu = None;
                 }
-                let binding = cow.gpu.is_none() || cow.donor.as_deref() != Some(key.as_str());
+                let variant = self.palette.rows.as_deref().and_then(|rows| cold.variant_pipeline().map(|pipe| (rows, pipe)));
+                let binding = cow.gpu.is_none() || cow.donor.as_deref() != Some(key.as_str()) || cow.variant_bound != variant.is_some();
                 if binding {
                     #[cfg(feature = "map-viewer")]
                     { cow.ghost = Default::default(); }
@@ -2716,13 +2732,21 @@ impl KindActors {
                     let views = self.views.as_ref().ok_or_else(|| crate::Error::Invalid("unit textures".into()))?;
                     let hitch_span = d2r_assets::hitch::span(format!("monster {} unit bind", self.monstats));
                     // The original key-4 GPU skin (map_gpuskin) when it binds; else the CPU skin + raw20 path.
-                    let pending = crate::map_actor::gpuskin::pending(); // Never wait for the worker
+                    let pending = variant.is_none() && crate::map_actor::gpuskin::pending();
+                    let body_pipeline = variant.map_or(pipeline, |(_, pipe)| pipe);
                     cow.awaits_skin4 = pending;
                     let skin4 = if crate::map_actor::gpuskin::on() && !pending {
                         let pm = match pre.remove(&id).filter(|p| p.0 == clip && p.1 == t.to_bits()) { Some((.., pose)) => pose, None => self.set.pose_matrices(clip, t)? };
-                        match crate::map_actor::gpuskin::bind_unit(device, pipeline, ring, &self.set, &pm.skin, sb.clone(), &first, &images, views) {
+                        let bound = if variant.is_some() {
+                            let skin = cold.variant_skin(device, &self.set)?;
+                            crate::map_actor::gpuskin::bind_unit_with_pipeline(device, body_pipeline, skin, ring, &self.set, &pm.skin, sb.clone(), &first, &images, views)
+                        } else {
+                            crate::map_actor::gpuskin::bind_unit(device, pipeline, ring, &self.set, &pm.skin, sb.clone(), &first, &images, views)
+                        };
+                        match bound {
                             Ok(g) => Some((g, pm)),
-                            Err(_) => None, // the session line names the reason (skin_pipeline)
+                            Err(e) if variant.is_some() => return Err(e),
+                            Err(_) => None,
                         }
                     } else { None };
                     match skin4 {
@@ -2732,10 +2756,11 @@ impl KindActors {
                         }
                         None => {
                             let pose = { let _h = d2r_assets::hitch::span(format!("monster {} first pose", self.monstats)); self.set.pose(clip, t)? }; // Span
-                            cow.gpu = Some(ActorGpu::bind_views(device, pipeline, ring, &pose, sb, &first, &images, views)?);
+                            cow.gpu = Some(ActorGpu::bind_views(device, body_pipeline, ring, &pose, sb, &first, &images, views)?);
                         }
                     }
                     drop(hitch_span);
+                    cow.variant_bound = variant.is_some();
                     cow.donor = Some(key);
                     cow.skinned = Some((clip, t.to_bits()));
                     cow.pose_world = None;
@@ -2978,7 +3003,9 @@ impl KindActors {
                 if !(cross_fast && shared_hit) {
                     crate::map_standard::standard_guards(&b)?;
                 }
-                g.write_root16_via(up, &b)?;
+                if variant.is_none() {
+                    g.write_root16_via(up, &b)?;
+                }
                 tc = crate::crowd::add(crate::crowd::Part::BankWrite, tc); // Crowd split (timing only)
                 let trace_start = { crate::frame_trace::add_since(crate::frame_trace::Slot::CowBankNs, trace_start); std::time::Instant::now() };
                 // A chilled living unit, a frozen unit, and a unit that died frozen (states.txt freeze
@@ -2993,8 +3020,21 @@ impl KindActors {
                     let look = companion_revive_material::select(look, revived.contains(&id));
                     look
                 };
-                #[cfg(feature = "map-shadow")]
-                { cow.tint = look; }
+                let mut applied_shift = None;
+                let (body, held) = body_colours(variant.map(|(rows, _)| rows), look, |shift| {
+                    let rows = self.palette.state_rows(cold, shift)?;
+                    applied_shift = Some(shift);
+                    Some(rows)
+                });
+                cow.tint = held;
+                if let Some(rows) = body {
+                    // Both bank paths bind a private PS CB2, leaving the donor and attachments untouched.
+                    let root = crate::map_cold::body_root16(&b, rows).map_err(crate::Error::Invalid)?;
+                    g.write_root16_slice_via(up, &root)?;
+                    if let Some(shift) = applied_shift {
+                        cold.note_tint(shift);
+                    }
+                }
                 let hitch_span = d2r_assets::hitch::span("monster cold stage");
                 // A shift above 128 draws the kind's own custom entry (none: no tint); the global
                 // transforms.json selector is 0 there (SOURCE STATIC).
@@ -3002,11 +3042,11 @@ impl KindActors {
                 // un-ragdolled key-8 chilled/poisoned static clip body.
                 let suppress_cold_for_ragdoll =
                     cow.physics_driven && matches!(requested_mode, UnitMode::Death | UnitMode::Dead);
-                cow.cold_on = if suppress_cold_for_ragdoll {
+                cow.cold_on = if cow.variant_bound || suppress_cold_for_ragdoll {
                     false
                 } else {
                     match look {
-                        Some(shift) if shift > 128 => match self.custom_shifts.get(&shift).filter(|_| crate::map_cold::custom_shift_on()) {
+                        Some(shift) if shift > 128 => match self.palette.custom.get(&shift).filter(|_| crate::map_cold::custom_shift_on()) {
                             Some(rows) => cold.stage_cow_rows(device, queue, ring, &self.set, self.views.as_ref(), shift, Some(rows), &mut cow.cold, cow.donor.as_deref(), windows, terrain, (clip, t), &world, bank, &b),
                             None => false,
                         },
@@ -3458,7 +3498,7 @@ impl KindActors {
     fn receipt(&self) -> Value {
         let cow = self.monstats == "hellbovine";
         // Two objects (the json! macro recursion limit), merged below.
-        let mut body = json!({"monstats": self.monstats, "entity": self.entity, "variant": self.body_variant, "lod": 0, "rootScale": self.scale, "meshes": self.set.mesh_count(), "palette": self.palette,
+        let mut body = json!({"monstats": self.monstats, "entity": self.entity, "variant": self.body_variant, "lod": 0, "rootScale": self.scale, "meshes": self.set.mesh_count(), "palette": self.palette.receipt,
             "clipSeconds": COW_CLIPS.iter().map(|c| (c.to_string(), self.set.duration(c).ok())).collect::<BTreeMap<_, _>>(),
             "hairMeshes": self.set.hair.len(),
             "hairDefaultMaps": self.set.hair.iter().flat_map(|m| m.groups.iter().map(move |g| (m, g))).flat_map(|(m, g)| g.maps.iter().filter(|(_, p)| p.as_str() == d2r_map::generation::model_import::MISSING_MAP_TEXTURE).map(move |(u, p)| json!({"mesh": m.name, "first": g.first_index, "usage": u, "bound": p}))).collect::<Vec<_>>(),
@@ -4511,6 +4551,9 @@ pub(crate) fn test_load_summon_clips(read: &dyn Fn(&str) -> std::result::Result<
 mod mod_kind_census_tests;
 
 #[cfg(test)]
+mod variant_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -5280,7 +5323,7 @@ mod tests {
         assert_eq!(root_scale(entity).unwrap(), [1.2, 1.1, 1.1]);
         let id = r#"{"colorAdjustment":{"x":0,"y":0,"z":0,"w":1},"hueAdjustment0":{"x":0,"y":0,"z":0,"w":0},"hueAdjustment1":{"x":0,"y":0,"z":0,"w":0},"satAdjustment0":{"x":0,"y":0,"z":0,"w":0},"satAdjustment1":{"x":0,"y":0,"z":0,"w":0},"colorTint":{"x":0,"y":0,"z":0,"w":0}}"#;
         let tint = id.replace(r#""colorTint":{"x":0"#, r#""colorTint":{"x":0.5"#);
-        let table = format!(r#"{{"entries":[{{"transforms":[{tint}]}},{{"transforms":[{tint}]}},{{"transforms":[{id}]}},{{"transforms":[{tint}]}}]}}"#);
+        let table = format!(r#"{{"entries":[{{"transforms":[{tint},{tint},{tint}]}},{{"transforms":[{tint},{tint},{tint}]}},{{"transforms":[{id},{id},{id}]}},{{"transforms":[{tint},{tint},{tint}]}}]}}"#);
         let read = |p: &str| if p == "v.json" { Ok(table.clone().into_bytes()) } else { Err(p.to_string()) };
         assert_eq!(variant_identity(entity, &read, 0).unwrap(), Some(("v.json".to_string(), 2, true)));
         assert_eq!(variant_identity(entity, &read, 1).unwrap(), Some(("v.json".to_string(), 3, false)));
@@ -5373,7 +5416,8 @@ mod tests {
         println!("corruptrogue1 attachments {hunter_parts:?} notes {}", hunter.weapon_note);
         assert!(hunter_parts.contains(&("rhand", "clb")) && !hunter_parts.contains(&("rhand", "fla")), "{hunter_parts:?}");
         let beast = c.kinds.iter().find(|k| k.monstats == "brute1").unwrap();
-        assert_eq!(beast.palette["applied"], json!(false), "{}", beast.palette);
+        let enabled = crate::map_cold::variant_enabled(std::env::var("D2R_VARIANT_COLOR").ok().as_deref());
+        assert_eq!(beast.palette.receipt["applied"], json!(enabled), "{}", beast.palette.receipt);
         for k in &loaded {
             for m in k.attack_modes() {
                 assert!(k.clip_seconds(m.clip()) > 0.0, "{} {:?}", k.monstats, k.clip_seconds);

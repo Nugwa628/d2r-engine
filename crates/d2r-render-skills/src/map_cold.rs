@@ -158,22 +158,62 @@ pub fn custom_shift_on() -> bool {
 /// entry: no tint. Held items are never tinted above 128. An entry without exactly three transforms is skipped.
 pub fn custom_shifts(variant_table: &[u8]) -> Result<std::collections::BTreeMap<u32, Vec<u8>>, String> {
     let v: Value = serde_json::from_slice(variant_table).map_err(|e| format!("variant table: {e}"))?;
-    let mut out = std::collections::BTreeMap::new();
-    for e in v["customColorShiftEntries"].as_array().into_iter().flatten() {
-        let Some(index) = e["colorShiftIndex"].as_u64().and_then(|i| u32::try_from(i).ok()) else { continue };
-        let Some(list) = e["entry"]["transforms"].as_array().filter(|l| l.len() == 3) else { continue };
-        let mut rows = Vec::with_capacity(TRANSFORMS_BYTES);
-        for t in list {
-            for f in TRANSFORM_FIELDS {
-                for c in ["x", "y", "z", "w"] {
-                    let x = t[f][c].as_f64().ok_or(format!("customColorShiftEntries {index}: {f}.{c}"))? as f32;
-                    rows.extend_from_slice(&x.to_le_bytes());
-                }
+    custom_rows(&v)
+}
+
+pub(crate) type VariantRows = [u8; TRANSFORMS_BYTES];
+
+fn pack_channels(list: &[Value]) -> Result<VariantRows, String> {
+    if list.len() != 3 {
+        return Err(format!("expected three transforms, got {}", list.len()));
+    }
+    let mut rows = [0; TRANSFORMS_BYTES];
+    for (channel, transform) in list.iter().enumerate() {
+        for (field, name) in TRANSFORM_FIELDS.iter().enumerate() {
+            for (lane, component) in ["x", "y", "z", "w"].iter().enumerate() {
+                let value = transform[*name][*component].as_f64()
+                    .ok_or_else(|| format!("channel {channel}: {name}.{component}"))? as f32;
+                let at = channel * BLOCK_BYTES + field * 16 + lane * 4;
+                rows[at..at + 4].copy_from_slice(&value.to_le_bytes());
             }
         }
-        out.insert(index, rows);
+    }
+    Ok(rows)
+}
+
+pub(crate) fn custom_rows(table: &Value) -> Result<std::collections::BTreeMap<u32, Vec<u8>>, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for e in table["customColorShiftEntries"].as_array().into_iter().flatten() {
+        let Some(index) = e["colorShiftIndex"].as_u64().and_then(|i| u32::try_from(i).ok()) else { continue };
+        let Some(list) = e["entry"]["transforms"].as_array().filter(|l| l.len() == 3) else { continue };
+        let rows = pack_channels(list).map_err(|e| format!("customColorShiftEntries {index}: {e}"))?;
+        out.insert(index, rows.to_vec());
     }
     Ok(out)
+}
+
+pub(crate) fn variant_enabled(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+pub(crate) fn variant_entry(trans_lvl: i32) -> usize {
+    trans_lvl.saturating_add(2).max(0) as usize
+}
+
+pub(crate) fn variant_rows(table: &Value, trans_lvl: i32, enabled: bool) -> Result<Option<VariantRows>, String> {
+    if !enabled {
+        return Ok(None);
+    }
+    let index = variant_entry(trans_lvl);
+    let Some(entry) = table["entries"].get(index) else { return Ok(None) };
+    let list = entry["transforms"].as_array().ok_or_else(|| format!("entry {index}: missing transforms"))?;
+    let rows = pack_channels(list).map_err(|e| format!("entry {index}: {e}"))?;
+    let identity = rows.chunks_exact(BLOCK_BYTES).all(|block| {
+        block.chunks_exact(4).enumerate().all(|(lane, bytes)| {
+            f32::from_le_bytes(bytes.try_into().unwrap()) == if lane == 3 { 1.0 } else { 0.0 }
+        })
+    });
+    Ok((!identity).then_some(rows))
 }
 
 /// Whether a colour-shifted monster's held items take its colour shift. Off: `D2R_HELD_TINT=0`.
@@ -196,9 +236,24 @@ pub fn apply_root16(bank: &mut [u8], transforms: &[u8]) -> Result<(), String> {
     if bank.len() < r16 + 1536 || transforms.len() != TRANSFORMS_BYTES {
         return Err("whole28 bank / composed transforms".into());
     }
-    bank[r16..r16 + TRANSFORMS_BYTES].copy_from_slice(transforms);
-    bank[r16 + MASK_FLOOR_AT..r16 + MASK_FLOOR_AT + 4].copy_from_slice(&1f32.to_le_bytes());
+    apply_rows(&mut bank[r16..r16 + 1536], transforms);
     Ok(())
+}
+
+fn apply_rows(root: &mut [u8], transforms: &[u8]) {
+    root[..TRANSFORMS_BYTES].copy_from_slice(transforms);
+    root[MASK_FLOOR_AT..MASK_FLOOR_AT + 4].copy_from_slice(&1f32.to_le_bytes());
+}
+
+pub(crate) fn body_root16(bank: &[u8], rows: &[u8]) -> Result<[u8; 1536], String> {
+    let mut root = [0; 1536];
+    let source = bank.get(16 * 1536..17 * 1536).ok_or("missing body root16")?;
+    if rows.len() != TRANSFORMS_BYTES {
+        return Err("body transform size".into());
+    }
+    root.copy_from_slice(source);
+    apply_rows(&mut root, rows);
+    Ok(root)
 }
 
 // Report counters (play report `monsters.coldTint`).
@@ -330,6 +385,7 @@ mod gpu {
         program: Option<std::sync::mpsc::Receiver<Result<(StandardProgram, Value), String>>>,
         compile: Option<std::sync::mpsc::Receiver<Result<(StandardPipeline, Value), String>>>,
         pipeline: Option<StandardPipeline>,
+        variant_skin: std::sync::OnceLock<Result<crate::map_actor::gpuskin::SkinPipeline, String>>,
         /// Composed transforms by colorshift (cold / freeze 108; order3: poison 104).
         transforms: BTreeMap<u32, Vec<u8>>,
         /// The states' colour rows (order3); the cold row is cleared with `D2R_COLD_TINT=0`.
@@ -347,10 +403,10 @@ mod gpu {
     impl ColdBodies {
         /// Reads the state rows and the transforms (original data), and starts the translation.
         pub fn new(read: &dyn Fn(&str) -> std::result::Result<Vec<u8>, String>) -> Self {
-            let mut s = Self { program: None, compile: None, pipeline: None, transforms: BTreeMap::new(), states: ColourStates::default(), poison_shift: None, note: String::new(), errors: 0, tinted_last_frame: 0,
+            let mut s = Self { program: None, compile: None, pipeline: None, variant_skin: Default::default(), transforms: BTreeMap::new(), states: ColourStates::default(), poison_shift: None, note: String::new(), errors: 0, tinted_last_frame: 0,
                 item_program: None, item_compile: None, item_pipeline: None, item_note: String::new() };
             let (cold_on, poison_on) = (cold_tint_on(), poison_look_on());
-            if !cold_on && !poison_on && !cfg!(feature = "map-viewer") {
+            if !cold_on && !poison_on && !cfg!(feature = "map-viewer") && !variant_enabled(std::env::var("D2R_VARIANT_COLOR").ok().as_deref()) {
                 s.note = format!("{COLD_TINT_ENV}=0 and {POISON_LOOK_ENV}=0: colour shifts off");
                 set_status(json!({"note": s.note}));
                 return s;
@@ -426,47 +482,47 @@ mod gpu {
                 }
                 Ok((out, st, facts))
             })();
-            match r {
+            let facts = match r {
                 Ok((t, st, facts)) => {
                     s.poison_shift = st.poison.map(|p| p.1);
                     s.states = st;
                     s.transforms = t.into_iter().collect();
-                    let (vs, ps) = (read(VS_BIN), read(PS_BIN));
-                    match (vs, ps) {
-                        (Ok(vs), Ok(ps)) => {
-                            // The held-item colour program, translated beside the key-8 body.
-                            if held_tint_on() {
-                                let (tx, rx) = std::sync::mpsc::channel();
-                                let (vs, ps) = (vs.clone(), ps.clone());
-                                match std::thread::Builder::new().name("cold key112".into()).spawn(move || {
-                                    let _ = tx.send(crate::equip::tint::tint_program(&vs, &ps, crate::equip::tint::ITEM_KEY));
-                                }) {
-                                    Ok(_) => s.item_program = Some(rx),
-                                    Err(e) => s.item_note = format!("WITHHELD (translation thread: {e})"),
-                                }
-                            } else {
-                                s.item_note = "D2R_HELD_TINT=0: held items untinted".into();
-                            }
-                            let (tx, rx) = std::sync::mpsc::channel();
-                            let spawned = std::thread::Builder::new().name("cold key8".into()).spawn(move || {
-                                let _ = tx.send(variant_body_program(&vs, &ps));
-                            });
-                            match spawned {
-                                Ok(_) => s.program = Some(rx),
-                                Err(e) => s.note = format!("WITHHELD (translation thread: {e})"),
-                            }
-                        }
-                        (Err(e), _) | (_, Err(e)) => s.note = format!("WITHHELD (shader container: {e})"),
-                    }
-                    println!("906 sorccold cold tint: {facts} {}", if s.note.is_empty() { "(key-8 program translating)".to_string() } else { s.note.clone() });
-                    set_status(json!({"source": facts, "note": s.note}));
+                    facts
                 }
                 Err(e) => {
-                    s.note = format!("WITHHELD ({e})");
-                    println!("906 sorccold cold tint {}", s.note);
-                    set_status(json!({"note": s.note}));
+                    println!("906 monster state colours unavailable: {e}");
+                    json!({"stateError": e})
                 }
+            };
+            let (vs, ps) = (read(VS_BIN), read(PS_BIN));
+            match (vs, ps) {
+                (Ok(vs), Ok(ps)) => {
+                    // The held-item colour program, translated beside the key-8 body.
+                    if held_tint_on() {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let (vs, ps) = (vs.clone(), ps.clone());
+                        match std::thread::Builder::new().name("cold key112".into()).spawn(move || {
+                            let _ = tx.send(crate::equip::tint::tint_program(&vs, &ps, crate::equip::tint::ITEM_KEY));
+                        }) {
+                            Ok(_) => s.item_program = Some(rx),
+                            Err(e) => s.item_note = format!("WITHHELD (translation thread: {e})"),
+                        }
+                    } else {
+                        s.item_note = "D2R_HELD_TINT=0: held items untinted".into();
+                    }
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let spawned = std::thread::Builder::new().name("cold key8".into()).spawn(move || {
+                        let _ = tx.send(variant_body_program(&vs, &ps));
+                    });
+                    match spawned {
+                        Ok(_) => s.program = Some(rx),
+                        Err(e) => s.note = format!("WITHHELD (translation thread: {e})"),
+                    }
+                }
+                (Err(e), _) | (_, Err(e)) => s.note = format!("WITHHELD (shader container: {e})"),
             }
+            println!("906 sorccold cold tint: {facts} {}", if s.note.is_empty() { "(key-8 program translating)".to_string() } else { s.note.clone() });
+            set_status(json!({"source": facts, "note": s.note}));
             s
         }
         /// Builds the pipeline once the translation finished (lights/samplers of `main`).
@@ -537,6 +593,35 @@ mod gpu {
                 }
             }
         }
+        pub(crate) fn variant_pipeline(&self) -> Option<&StandardPipeline> {
+            self.pipeline.as_ref()
+        }
+
+        pub(crate) fn variant_skin(&self, device: &wgpu::Device, set: &ActorSet) -> crate::Result<&crate::map_actor::gpuskin::SkinPipeline> {
+            use crate::map_actor::gpuskin::{key4_stage, SkinPipeline};
+            let body = self.pipeline.as_ref().ok_or_else(|| crate::Error::Invalid("variant pipeline pending".into()))?;
+            let shaders = set.shaders.as_ref().ok_or_else(|| crate::Error::Invalid("missing actor shaders".into()))?;
+            let result = self.variant_skin.get_or_init(|| {
+                let stage = key4_stage(shaders, &device.limits()).map_err(|e| format!("variant vertex stage: {e:?}"))?;
+                SkinPipeline::new(device, &body.actor_layouts().0[1], &body.ps, &stage)
+                    .map_err(|e| format!("variant skin pipeline: {e:?}"))
+            });
+            result.as_ref().map_err(|e| crate::Error::Invalid(e.clone()))
+        }
+
+        pub(crate) fn state_rows(&self, shift: u32) -> Option<&[u8]> {
+            self.transforms.get(&shift).map(Vec::as_slice)
+        }
+
+        pub(crate) fn note_tint(&mut self, shift: u32) {
+            self.tinted_last_frame += 1;
+            if Some(shift) == self.poison_shift {
+                POISON_TINTED_COW_FRAMES.fetch_add(1, Ordering::Relaxed);
+            } else if self.states.cold.is_some_and(|(_, s)| s == shift) || self.states.freeze.is_some_and(|(_, s)| s == shift) {
+                TINTED_COW_FRAMES.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
         pub fn begin_frame(&mut self) {
             self.tinted_last_frame = 0;
         }
@@ -627,12 +712,7 @@ mod gpu {
             })();
             match r {
                 Ok(()) => {
-                    self.tinted_last_frame += 1;
-                    if Some(shift) == self.poison_shift {
-                        POISON_TINTED_COW_FRAMES.fetch_add(1, Ordering::Relaxed);
-                    } else if self.states.cold.is_some_and(|(_,s)| s==shift) || self.states.freeze.is_some_and(|(_,s)| s==shift) {
-                        TINTED_COW_FRAMES.fetch_add(1, Ordering::Relaxed);
-                    }
+                    self.note_tint(shift);
                     true
                 }
                 Err(x) => {

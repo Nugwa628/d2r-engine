@@ -549,10 +549,29 @@ pub fn bind_unit(
     donor_images: &[(u32, wgpu::TextureView)],
     views: &[(String, wgpu::TextureView)],
 ) -> Result<ActorGpu> {
+    need(on(), "gpuskin off (D2R_GPUSKIN=0)")?;
+    let pipe = skin_pipeline(device, pipeline, set).map_err(bad)?;
+    bind_unit_with_pipeline(device, pipeline, &pipe, ring, set, skin, source_bank, first_bank, donor_images, views)
+}
+
+/// Bind a key-4 skin with a material-specific fragment pipeline outside the Standard session cache.
+#[cfg(feature = "map-shadow")]
+#[allow(clippy::too_many_arguments)]
+pub fn bind_unit_with_pipeline(
+    device: &wgpu::Device,
+    pipeline: &StandardPipeline,
+    pipe: &SkinPipeline,
+    ring: &BankRing,
+    set: &ActorSet,
+    skin: &[[f32; 16]],
+    source_bank: Vec<u8>,
+    first_bank: &[u8],
+    donor_images: &[(u32, wgpu::TextureView)],
+    views: &[(String, wgpu::TextureView)],
+) -> Result<ActorGpu> {
     use wgpu::util::DeviceExt;
     need(on(), "gpuskin off (D2R_GPUSKIN=0)")?;
     need(first_bank.len() == BANK_BYTES && source_bank.len() == BANK_BYTES, "whole28 banks")?;
-    let pipe = skin_pipeline(device, pipeline, set).map_err(bad)?;
     let kind = set_skin(device, set)?;
     let meshes: Vec<(&str, &[ActorGroup])> = set.meshes.iter().map(|m| (m.name.as_str(), m.groups.as_slice())).collect();
     let BoundDraws { source_buffer, root16, draws, bound } = bind_draws(device, pipeline, ring, &meshes, &source_bank, first_bank, donor_images, views, &pipeline.lights, None)?;
