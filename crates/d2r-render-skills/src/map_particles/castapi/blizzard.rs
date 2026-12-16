@@ -37,7 +37,7 @@
 //! - no damage, no collision, no chill; seeds: native rule, root word FNV-1a32(program#cast) (cast HOST
 //!   POLICY); lights: the programs' own Light layers through cast `light_input` (light1124).
 use super::super::cast::{caster_plan, tsv_rows, CasterPlan, Creation, MissilePlan, Read, MISSILES_TXT, SKILLS_TXT};
-use super::{unit_sub, CastInput, CastSkill, Fixed, EffectMotion, EffectUnit};
+use super::{unit_sub, CastInput, CastSkill, EffectMotion, EffectUnit, Fixed, Scaled};
 use d2r_particles::pvm::EffectInstance;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -141,6 +141,8 @@ pub struct BlizzardMissile {
     pub range: i32,
     pub entity: String,
     pub program: String,
+    pub offset: [f32; 3],
+    pub scale: f32,
     /// UnitRoot rotationOverride (stored; selected only with `do_not_inherit_rotation`).
     pub rotation_override: Option<[f32; 4]>,
     /// UnitRoot doNotInheritRotation: true selects the override branch, false the unit heading.
@@ -199,7 +201,6 @@ fn unit_of(read: Read, map: &Value, rows: &[BTreeMap<String, String>], name: &st
     let entity = hd_key(map, name).ok_or(format!("{MISSILES_JSON} has no entry for {name}"))?;
     let path = format!("data/hd/missiles/{entity}.json");
     let def = json_of(read, &path)?;
-    let mut picks = Vec::new();
     let mut rotation_override = None;
     let mut do_not_inherit_rotation = false;
     for e in def["entities"].as_array().into_iter().flatten() {
@@ -214,32 +215,22 @@ fn unit_of(read: Read, map: &Value, rows: &[BTreeMap<String, String>], name: &st
                 rotation_override = Some(q);
             }
         }
-        let Some(file) = of("VfxDefinitionComponent").and_then(|c| c["filename"].as_str()).filter(|f| !f.is_empty()) else { continue };
-        if let Some(t) = of("TransformDefinitionComponent") {
-            let v3 = |k: &str| ["x", "y", "z"].map(|c| t[k][c].as_f64().unwrap_or(0.) as f32);
-            let q = ["x", "y", "z", "w"].map(|c| t["orientation"][c].as_f64().unwrap_or(0.) as f32);
-            if v3("position") != [0.; 3] || q != [0., 0., 0., 1.] || v3("scale") != [1.; 3] {
-                return Err(format!("{path}: entity transform not identity (not ported)"));
-            }
-        }
-        picks.push(file.to_string());
     }
-    match picks.len() {
-        1 => Ok(BlizzardMissile {
-            missile: name.to_string(),
-            id,
-            range,
-            entity,
-            program: picks.remove(0),
-            rotation_override,
-            do_not_inherit_rotation,
-            size: int_of(row, "Size").unwrap_or(0),
-            get_hit: int_of(row, "GetHit") == Some(1),
-            last_collide: int_of(row, "LastCollide") == Some(1),
-        }),
-        0 => Err(format!("{path}: no program")),
-        n => Err(format!("{path}: {n} programs, selection UNRESOLVED")),
-    }
+    let vfx = super::super::entity_vfx::resolve_one(&def, &path, None)?;
+    Ok(BlizzardMissile {
+        missile: name.to_string(),
+        id,
+        range,
+        entity,
+        program: vfx.program,
+        offset: vfx.offset,
+        scale: vfx.scale,
+        rotation_override,
+        do_not_inherit_rotation,
+        size: int_of(row, "Size").unwrap_or(0),
+        get_hit: int_of(row, "GetHit") == Some(1),
+        last_collide: int_of(row, "LastCollide") == Some(1),
+    })
 }
 
 /// skills.txt calc column of the literal form `parN` -> ParamN (other formulas not ported).
@@ -341,8 +332,15 @@ pub fn row_plan(u: &BlizzardMissile) -> MissilePlan {
         always_explode: false,
         entity: u.entity.clone(),
         program: u.program.clone(),
-        offset: [0.0; 3],
-        programs: Vec::new(),
+        offset: u.offset,
+        programs: vec![super::super::entity_vfx::EntityVfx {
+            entity: u.entity.clone(),
+            program: u.program.clone(),
+            offset: u.offset,
+            scale: u.scale,
+            track: None,
+            hard_kill: false,
+        }],
         track_transition: None,
         subs: Vec::new(),
         caster: None,
@@ -563,12 +561,17 @@ fn unit(u: &BlizzardMissile, anchor: [f32; 3], delay_s: f32, life_s: f32, label:
         Some(q) => Arc::new(Override { q }),
         None => Arc::new(Fixed { dir: [0.0, 0.0, 1.0] }),
     };
+    let motion: Arc<dyn EffectMotion> = if u.scale == 1.0 {
+        motion
+    } else {
+        Arc::new(Scaled { inner: motion, scale: u.scale })
+    };
     EffectUnit {
         program: program.to_string(),
         anchor,
         delay_s,
         life_s,
-        offset: [0.0; 3],
+        offset: u.offset,
         track: None,
         missile_frames: None,
         motion,
@@ -696,7 +699,7 @@ mod tests {
         assert!(c.iter().all(|x| x.dx.abs() <= 6 && x.dy.abs() <= 6));
     }
     fn fixture_plan() -> BlizzardPlan {
-        let u = |id: i32, missile: &str, range: i32, program: &str| BlizzardMissile { missile: missile.into(), id, range, entity: missile.into(), program: program.into(), rotation_override: None, do_not_inherit_rotation: false, size: 2, get_hit: true, last_collide: true };
+        let u = |id: i32, missile: &str, range: i32, program: &str| BlizzardMissile { missile: missile.into(), id, range, entity: missile.into(), program: program.into(), offset: [0.0; 3], scale: 1.0, rotation_override: None, do_not_inherit_rotation: false, size: 2, get_hit: true, last_collide: true };
         BlizzardPlan {
             field: fixture_field(),
             children: vec![u(159, "blizzard1", 9, "sharp"), u(160, "blizzard2", 9, "sharp"), u(161, "blizzard3", 9, "round"), u(162, "blizzard4", 9, "round")],
@@ -777,5 +780,18 @@ mod tests {
         let units = [u(1, 21.0, 23.0, 1), u(2, 25.0, 21.0, 1), u(3, 25.0, 21.0, 3), u(4, 21.0, 21.0, 2)];
         assert_eq!(units.iter().map(|t| t.cell()).collect::<Vec<_>>(), vec![[10, 11], [12, 10], [12, 10], [10, 10]]);
         assert_eq!(shard_targets(&shard, &units), vec![1, 3, 4], "plus vs point: dx + dy <= 1; plus vs box: the 5x3 cross");
+    }
+    #[test]
+    fn unit_propagates_entity_scale_and_offset() {
+        let mut p = fixture_plan();
+        p.children[0].scale = 2.25;
+        p.children[0].offset = [0.5, 1.0, -0.5];
+        let release = super::super::super::cast::Release { time: 0.0, bone: "x".into(), offset: [0.0; 3] };
+        let cast = CastInput { origin: [0.0; 3], target: [0.0; 3], facing: [0.0, 0.0, 1.0], release, release_rel: None, clip: "hth_cast".into(), clip_s: 1.0, caster: None, grid: None };
+        let out = units(&p, &cast).unwrap();
+        let scaled = out.iter().find(|u| u.offset == [0.5, 1.0, -0.5]).unwrap();
+        assert_eq!(scaled.motion.scale_at(0.5), 2.25);
+        let unscaled = out.iter().find(|u| u.program == "impact").unwrap();
+        assert_eq!(unscaled.motion.scale_at(0.5), 1.0);
     }
 }

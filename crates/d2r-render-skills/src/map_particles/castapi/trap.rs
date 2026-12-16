@@ -42,7 +42,7 @@
 //! Off: `D2R_TRAP_MISSILES=0`.
 
 use super::chargedbolt::{cell_centre_world, lanes, policies, charged_bolt_velocity, world_cell, ChargedPlan, LIFETIME_CAP};
-use super::{Fixed, Straight, EffectUnit};
+use super::{EffectMotion, EffectUnit, Fixed, Scaled, Straight};
 use crate::map_particles::cast::{hd_missile, int, json_of, tsv_rows, missile_unit_plan, Creation, MissilePlan, Read, MISSILES_JSON, MISSILES_TXT, SKILLS_TXT};
 use crate::map_particles::diablo::{classic_subtiles_per_frame, CLASSIC_HZ};
 use serde_json::Value;
@@ -300,10 +300,15 @@ pub enum TrapPlan {
     MageBolts(Box<[MissilePlan; 4]>),
 }
 
+fn scaled_motion(motion: Arc<dyn EffectMotion>, plan: &MissilePlan) -> Arc<dyn EffectMotion> {
+    let scale = plan.programs.first().map_or(1.0, |v| v.scale);
+    if scale == 1.0 { motion } else { Arc::new(Scaled { inner: motion, scale }) }
+}
+
 /// Case-insensitive `UnitSourceSkillFilterComponent` selection (matches `firewall::source_program`
 /// so `"Wake Of Destruction Sentry"` in skills.txt selects `"Wake of Destruction Sentry"` in `ground_fire_small.json`,
 /// and `"mon inferno sentry"` selects its dedicated entity in `flamethrower.json`).
-fn source_program_icase(read: Read, map: &Value, missile: &str, skill_name: &str) -> Result<(String, String, [f32; 3]), String> {
+fn source_vfx_icase(read: Read, map: &Value, missile: &str, skill_name: &str) -> Result<(String, crate::map_particles::entity_vfx::EntityVfx), String> {
     let entity = hd_missile(map, missile).ok_or(format!("{MISSILES_JSON} has no entry for {missile}"))?;
     let path = format!("data/hd/missiles/{entity}.json");
     let def = json_of(read, &path)?;
@@ -312,42 +317,39 @@ fn source_program_icase(read: Read, map: &Value, missile: &str, skill_name: &str
     let mut matching = Vec::new();
     for e in def["entities"].as_array().into_iter().flatten() {
         let comps: Vec<&Value> = e["components"].as_array().into_iter().flatten().collect();
-        let of = |t: &str| comps.iter().find(|c| c["type"] == t).copied();
-        let Some(file) = of("VfxDefinitionComponent").and_then(|c| c["filename"].as_str()).filter(|f| !f.is_empty()) else { continue };
-        let t = of("TransformDefinitionComponent");
-        let v3 = |k: &str, d: [f32; 3]| t.map_or(d, |t| ["x", "y", "z"].map(|c| t[k][c].as_f64().unwrap_or(0.) as f32));
-        let q = t.map_or([0., 0., 0., 1.], |t| ["x", "y", "z", "w"].map(|c| t["orientation"][c].as_f64().unwrap_or(0.) as f32));
-        let pick = (file.to_string(), v3("position", [0.; 3]), q == [0., 0., 0., 1.] && v3("scale", [1.; 3]) == [1.; 3]);
-        match of("UnitSourceSkillFilterComponent").map(|c| c["sourceSkill"].as_str().unwrap_or("")) {
-            None => unfiltered.push(pick),
-            Some("") => defaults.push(pick),
-            Some(s) if s.eq_ignore_ascii_case(skill_name) => matching.push(pick),
+        let has_vfx = comps.iter().any(|c| c["type"] == "VfxDefinitionComponent" && c["filename"].as_str().is_some_and(|f| !f.is_empty()));
+        if !has_vfx {
+            continue;
+        }
+        match comps.iter().find(|c| c["type"] == "UnitSourceSkillFilterComponent").map(|c| c["sourceSkill"].as_str().unwrap_or("")) {
+            None => unfiltered.push(e.clone()),
+            Some("") => defaults.push(e.clone()),
+            Some(s) if s.eq_ignore_ascii_case(skill_name) => matching.push((e.clone(), s.to_string())),
             Some(_) => {}
         }
     }
-    let mut picks = unfiltered;
-    match matching.into_iter().next() {
-        Some(m) => picks.push(m),
-        None => picks.extend(defaults),
-    }
-    match picks.len() {
-        1 => {
-            let (program, offset, identity) = picks.remove(0);
-            if !identity {
-                return Err(format!("{path}: entity rotation/scale not ported"));
-            }
-            Ok((entity, program, offset))
+    let mut selected = unfiltered;
+    let exact_skill = match matching.into_iter().next() {
+        Some((m, exact)) => {
+            selected.push(m);
+            Some(exact)
         }
-        0 => Err(format!("{path}: no program for {skill_name}")),
-        n => Err(format!("{path}: {n} programs for {skill_name}, selection UNRESOLVED")),
-    }
+        None => {
+            selected.extend(defaults);
+            (!skill_name.is_empty()).then(|| skill_name.to_string())
+        }
+    };
+    let filtered = serde_json::json!({ "entities": selected });
+    let vfx = crate::map_particles::entity_vfx::resolve_one(&filtered, &path, exact_skill.as_deref())
+        .map_err(|e| if e == format!("{path}: no program") { format!("{path}: no program for {skill_name}") } else { e })?;
+    Ok((entity, vfx))
 }
 
 fn plan_row_icase(read: Read, map: &Value, m: &BTreeMap<String, String>, skill: u32, name: &str, range_frames: f32) -> Result<MissilePlan, String> {
     let missile = m.get("Missile").cloned().unwrap_or_default();
     let vel = int(m, "Vel").unwrap_or(0);
     let sub = if vel > 0 { classic_subtiles_per_frame(vel) } else { 0.0 };
-    let (entity, program, offset) = source_program_icase(read, map, &missile, name)?;
+    let (entity, vfx) = source_vfx_icase(read, map, &missile, name)?;
     Ok(MissilePlan {
         skill,
         skill_name: name.to_string(),
@@ -362,9 +364,9 @@ fn plan_row_icase(read: Read, map: &Value, m: &BTreeMap<String, String>, skill: 
         explosion: m.get("ExplosionMissile").filter(|v| !v.is_empty()).cloned(),
         always_explode: int(m, "AlwaysExplode") == Some(1),
         entity,
-        program,
-        offset,
-        programs: Vec::new(),
+        program: vfx.program.clone(),
+        offset: vfx.offset,
+        programs: vec![vfx],
         track_transition: None,
         subs: Vec::new(),
         caster: None,
@@ -426,7 +428,7 @@ pub fn pack_plans(read: Read) -> Vec<(u32, Result<MissilePlan, String>)> {
     out
 }
 
-/// Like [`source_program_icase`], but for multi-entity monster missiles picks the first matching/unfiltered/default
+/// Like [`source_vfx_icase`], but for multi-entity monster missiles picks the first matching/unfiltered/default
 /// `.particles` entity rather than refusing, and returns `Err` for model-only entities so they route to `modelmissile`.
 fn monster_source_program(read: Read, map: &Value, missile: &str, skill_name: &str) -> Result<(String, String, [f32; 3]), String> {
     let entity = hd_missile(map, missile).ok_or_else(|| format!("{MISSILES_JSON} has no entry for {missile}"))?;
@@ -704,7 +706,7 @@ fn monster_straight_unit(plan: &MissilePlan, origin: [f32; 3], dir: [f32; 3], de
         offset: plan.offset,
         track: None,
         missile_frames: Some((plan.range_frames, CLASSIC_HZ)),
-        motion: Arc::new(Straight { dir, speed: plan.speed_world_per_s, range_s }),
+        motion: scaled_motion(Arc::new(Straight { dir, speed: plan.speed_world_per_s, range_s }), plan),
         running_for_life: false,
         hide_at_end: crate::map_particles::cast::missile_hard_kill_end(&plan.program),
         light: plan.light.is_some(),
@@ -1698,7 +1700,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
                         offset: plan.offset,
                         track: None,
                         missile_frames: Some(chain.missile_frames()),
-                        motion: crate::classfx::charged_bolt_path::motion(lane, anchor, aim, chain.stored_vel),
+                        motion: scaled_motion(crate::classfx::charged_bolt_path::motion(lane, anchor, aim, chain.stored_vel), plan),
                         running_for_life: false,
                         hide_at_end: false,
                         light: true,
@@ -1723,7 +1725,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
                 offset: plan.offset,
                 track: None,
                 missile_frames: Some((plan.range_frames, CLASSIC_HZ)),
-                motion: Arc::new(Straight { dir, speed: plan.speed_world_per_s, range_s }),
+                motion: scaled_motion(Arc::new(Straight { dir, speed: plan.speed_world_per_s, range_s }), plan),
                 running_for_life: false,
                 hide_at_end: false,
                 light: plan.light.is_some(),
@@ -1748,7 +1750,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
                 offset: maker.offset,
                 track: None,
                 missile_frames: Some((maker.range_frames, CLASSIC_HZ)),
-                motion: Arc::new(Straight { dir: fwd, speed: maker.speed_world_per_s, range_s: maker_s }),
+                motion: scaled_motion(Arc::new(Straight { dir: fwd, speed: maker.speed_world_per_s, range_s: maker_s }), maker),
                 running_for_life: false,
                 hide_at_end: false,
                 light: maker.light.is_some(),
@@ -1776,7 +1778,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
                             offset: wave.offset,
                             track: None,
                             missile_frames: Some((wave.range_frames, CLASSIC_HZ)),
-                            motion: Arc::new(Straight { dir, speed: wave.speed_world_per_s, range_s: wave_s }),
+                            motion: scaled_motion(Arc::new(Straight { dir, speed: wave.speed_world_per_s, range_s: wave_s }), wave),
                             running_for_life: false,
                             hide_at_end: false,
                             light: wave.light.is_some(),
@@ -1810,7 +1812,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
                     offset: flame.offset,
                     track: None,
                     missile_frames: Some((range_frames, CLASSIC_HZ)),
-                    motion: Arc::new(Straight { dir, speed: flame.speed_world_per_s, range_s }),
+                    motion: scaled_motion(Arc::new(Straight { dir, speed: flame.speed_world_per_s, range_s }), flame),
                     running_for_life: false,
                     hide_at_end: false,
                     light: flame.light.is_some(),
@@ -1833,7 +1835,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
                 offset: burst.offset,
                 track: None,
                 missile_frames: Some((burst.range_frames, CLASSIC_HZ)),
-                motion: Arc::new(Fixed { dir: [0.0, 0.0, 1.0] }),
+                motion: scaled_motion(Arc::new(Fixed { dir: [0.0, 0.0, 1.0] }), burst),
                 running_for_life: false,
                 hide_at_end: false,
                 light: burst.light.is_some(),
@@ -1859,7 +1861,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
                 offset: b.offset,
                 track: None,
                 missile_frames: Some((b.range_frames, CLASSIC_HZ)),
-                motion: Arc::new(Straight { dir, speed: b.speed_world_per_s, range_s }),
+                motion: scaled_motion(Arc::new(Straight { dir, speed: b.speed_world_per_s, range_s }), b),
                 running_for_life: false,
                 hide_at_end: false,
                 light: b.light.is_some(),
@@ -1982,7 +1984,7 @@ pub fn trap_frame(s: &mut super::super::ParticleStreamer, root_path: &std::path:
                     offset: b.offset,
                     track: None,
                     missile_frames: Some((b.range_frames, CLASSIC_HZ)),
-                    motion: Arc::new(Straight { dir, speed: b.speed_world_per_s, range_s }),
+                    motion: scaled_motion(Arc::new(Straight { dir, speed: b.speed_world_per_s, range_s }), b),
                     running_for_life: false,
                     hide_at_end: false,
                     light: b.light.is_some(),
@@ -2399,5 +2401,43 @@ mod tests {
                 Some(MonsterMissileSpec::Particle(ref p)) if p.program.ends_with("vfx_spikefiend_missile.particles")
             ));
         }
+    }
+
+    #[test]
+    fn source_vfx_icase_and_trap_units_propagate_scale() {
+        let map = serde_json::json!({ "wake of destruction": "ground_fire_small" });
+        let entity_json = serde_json::json!({
+            "entities": [
+                {
+                    "name": "default_fire",
+                    "components": [
+                        { "type": "VfxDefinitionComponent", "filename": "data/hd/vfx/default.particles" },
+                        { "type": "UnitSourceSkillFilterComponent", "sourceSkill": "" }
+                    ]
+                },
+                {
+                    "name": "wake_fire",
+                    "components": [
+                        { "type": "VfxDefinitionComponent", "filename": "data/hd/vfx/wake.particles" },
+                        { "type": "UnitSourceSkillFilterComponent", "sourceSkill": "Wake of Destruction Sentry" },
+                        { "type": "TransformDefinitionComponent", "scale": { "x": 1.5, "y": 1.5, "z": 1.5 } }
+                    ]
+                }
+            ]
+        });
+        let bytes = serde_json::to_vec(&entity_json).unwrap();
+        let read = |rel: &str| {
+            if rel == "data/hd/missiles/ground_fire_small.json" { Ok(bytes.clone()) } else { Err(format!("missing {rel}")) }
+        };
+        let mut row = BTreeMap::new();
+        row.insert("Missile".into(), "wake of destruction".into());
+        row.insert("Vel".into(), "8".into());
+        let plan = plan_row_icase(&read, &map, &row, WAKE_OF_DESTRUCTION_SENTRY, "Wake Of Destruction Sentry", 20.0).unwrap();
+        assert_eq!(plan.program, "data/hd/vfx/wake.particles");
+        assert_eq!(plan.programs.len(), 1);
+        assert_eq!(plan.programs[0].scale, 1.5);
+        let units = trap_units(&TrapPlan::Bolt(plan), [0.0; 3], [10.0, 0.0, 0.0], "t");
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].motion.scale_at(0.25), 1.5);
     }
 }

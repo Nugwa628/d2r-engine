@@ -28,11 +28,11 @@
 //!   layers; child streams follow the native 887r rule, not the reference capture host's rule (open difference).
 //! - heading: the common aim (caster -> target), as in the reference cast (actor aim); per-segment unit heading UNRESOLVED.
 //! - skill level 1 (AUTHORED, as cast).
-use super::{CastInput, CastSkill, EffectMotion, EffectUnit};
+use super::{CastInput, CastSkill, EffectMotion, EffectUnit, Scaled};
 use crate::map_particles::cast::{self, int, json_of, tsv_rows, Creation, MissilePlan, Read, MISSILES_JSON, MISSILES_TXT, SKILLS_TXT};
 use crate::map_particles::diablo::CLASSIC_HZ;
 use serde_json::Value;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub const SKILL: u32 = 38;
 /// Lifetime cap of the Charged Bolt initializer (classic ticks; also the path builder's distance input).
@@ -210,24 +210,14 @@ pub fn plan(read: Read, level: i32) -> Result<ChargedPlan, String> {
     let entity = map.get(missile.to_ascii_lowercase()).and_then(Value::as_str).ok_or(format!("{MISSILES_JSON} has no entry for {missile}"))?.to_string();
     let entity_path = format!("data/hd/missiles/{entity}.json");
     let def = json_of(read, &entity_path)?;
-    let mut picks = Vec::new();
-    for e in def["entities"].as_array().into_iter().flatten() {
-        let comps: Vec<&Value> = e["components"].as_array().into_iter().flatten().collect();
-        let of = |t: &str| comps.iter().find(|c| c["type"] == t).copied();
-        let Some(file) = of("VfxDefinitionComponent").and_then(|c| c["filename"].as_str()).filter(|f| !f.is_empty()) else { continue };
-        let filter = of("UnitSourceSkillFilterComponent").and_then(|c| c["sourceSkill"].as_str()).unwrap_or("");
-        if !filter.is_empty() && !filter.eq_ignore_ascii_case(s.get("skill").map(String::as_str).unwrap_or("")) {
-            continue;
-        }
-        let p = of("TransformDefinitionComponent").map_or([0.0; 3], |t| ["x", "y", "z"].map(|c| t["position"][c].as_f64().unwrap_or(0.0) as f32));
-        picks.push((file.to_string(), p));
-    }
-    let (program, offset) = match picks.len() {
-        1 => picks.remove(0),
-        n => return Err(format!("{entity_path}: {n} programs, selection UNRESOLVED")),
-    };
+    let skill_name = s.get("skill").cloned().unwrap_or_default();
+    let vfx = crate::map_particles::entity_vfx::resolve_one(
+        &def,
+        &entity_path,
+        (!skill_name.is_empty()).then_some(skill_name.as_str()),
+    )?;
     Ok(ChargedPlan {
-        skill_name: s.get("skill").cloned().unwrap_or_default(),
+        skill_name,
         level,
         count,
         missile,
@@ -237,8 +227,8 @@ pub fn plan(read: Read, level: i32) -> Result<ChargedPlan, String> {
         lifetime_ticks: (range_frames.max(0) as u32).min(LIFETIME_CAP),
         light: int(m, "Light"),
         entity,
-        program,
-        offset,
+        program: vfx.program,
+        offset: vfx.offset,
     })
 }
 
@@ -462,6 +452,7 @@ impl CastSkill for ChargedBolt {
                 super::units::schedule_damage(release + life_s(*k as u32), targets[*ui].id, &plan.skill_name, Some(&plan.missile));
             }
         }
+        let scale = plan.programs.first().map_or(1.0, |v| v.scale);
         let units = lanes
             .into_iter()
             .zip(hits)
@@ -471,16 +462,19 @@ impl CastSkill for ChargedBolt {
                     lane.lifetime_ticks = k as u32;
                 }
                 let n = lane.lane;
+                let life_s = lane.life_s();
+                let motion = crate::classfx::charged_bolt_path::motion(lane, anchor, cast.target, c.stored_vel);
+                let motion: Arc<dyn EffectMotion> = if scale == 1.0 { motion } else { Arc::new(Scaled { inner: motion, scale }) };
                 EffectUnit {
                     program: plan.program.clone(),
                     anchor,
                     delay_s: cast.release.time.max(0.0),
-                    life_s: lane.life_s(),
+                    life_s,
                     offset: plan.offset,
                     track: None,
                     missile_frames: Some(c.missile_frames()),
                     // Per-segment unit heading (D2R_CHARGED_BOLT_HEADING38=0: common aim).
-                    motion: crate::classfx::charged_bolt_path::motion(lane, anchor, cast.target, c.stored_vel),
+                    motion,
                     running_for_life: false,
                     hide_at_end: false,
                     light: true,
@@ -710,5 +704,33 @@ mod tests {
         assert_eq!(p.speed_world_per_s, axis_speed(PLAN.get().unwrap()));
         assert!(p.caster.as_ref().is_some_and(|c| c.overlay == "light_cast_1"), "{:?}", p.caster);
         assert!(super::super::lookup_skill(38).is_some_and(|k| k.id() == 38));
+    }
+
+    #[test]
+    fn plan_resolves_uniform_scale_entity_via_entity_vfx() {
+        let skills = b"skill\t*Id\tsrvdofunc\tcalc1\tParam1\tParam2\tsrvmissilea\nCharged Bolt\t38\t17\tmin(24,ln12)\t3\t1\tchargedbolt\n".to_vec();
+        let calcs = b"code\t*Description\nln12\tpar1 + (lvl - 1) * par2\n".to_vec();
+        let missiles = b"Missile\tVel\tVelLev\tRange\tLight\nchargedbolt\t12\t0\t98\t3\n".to_vec();
+        let map = serde_json::to_vec(&serde_json::json!({ "chargedbolt": "charged_bolt" })).unwrap();
+        let entity = serde_json::to_vec(&serde_json::json!({
+            "entities": [{
+                "name": "bolt",
+                "components": [
+                    { "type": "VfxDefinitionComponent", "filename": PROGRAM },
+                    { "type": "TransformDefinitionComponent", "position": { "x": 0.0, "y": -0.25, "z": 0.0 }, "scale": { "x": 1.25, "y": 1.25, "z": 1.25 } }
+                ]
+            }]
+        })).unwrap();
+        let read = |rel: &str| match rel {
+            SKILLS_TXT => Ok(skills.clone()),
+            "data/global/excel/skillcalc.txt" => Ok(calcs.clone()),
+            MISSILES_TXT => Ok(missiles.clone()),
+            MISSILES_JSON => Ok(map.clone()),
+            "data/hd/missiles/charged_bolt.json" => Ok(entity.clone()),
+            _ => Err(format!("missing {rel}")),
+        };
+        let p = plan(&read, 1).unwrap();
+        assert_eq!(p.program, PROGRAM);
+        assert_eq!(p.offset, [0.0, -0.25, 0.0]);
     }
 }

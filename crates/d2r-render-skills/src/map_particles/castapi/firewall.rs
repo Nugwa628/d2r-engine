@@ -34,7 +34,7 @@
 //! - skill level 1 (cast SKILL_LEVEL, AUTHORED); no damage, no burning.
 use super::super::cast::{caster_plan, hd_missile, int, json_of, tsv_rows, Creation, MissilePlan, Read, MISSILES_JSON, MISSILES_TXT, SKILLS_TXT, SKILL_LEVEL};
 use super::super::diablo::CLASSIC_HZ;
-use super::{CastInput, CastSkill, Fixed, EffectUnit};
+use super::{CastInput, CastSkill, EffectMotion, EffectUnit, Fixed, Scaled};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -119,8 +119,7 @@ pub fn range_expr(expr: &str, lvl: i32) -> std::result::Result<i32, String> {
     Ok(a.parse::<i32>().map_err(|_| format!("Range {expr:?}"))? + lvl * b.parse::<i32>().map_err(|_| format!("Range {expr:?}"))?)
 }
 
-/// HD program of a missile for source skill `skill_name` (source-filter predicate port): (entity, program, offset).
-pub fn source_program(read: Read, map: &Value, missile: &str, skill_name: &str) -> std::result::Result<(String, String, [f32; 3]), String> {
+pub(crate) fn source_vfx(read: Read, map: &Value, missile: &str, skill_name: &str) -> std::result::Result<(String, super::super::entity_vfx::EntityVfx), String> {
     let entity = hd_missile(map, missile).ok_or(format!("{MISSILES_JSON} has no entry for {missile}"))?;
     let path = format!("data/hd/missiles/{entity}.json");
     let def = json_of(read, &path)?;
@@ -129,36 +128,34 @@ pub fn source_program(read: Read, map: &Value, missile: &str, skill_name: &str) 
     let mut matching = Vec::new();
     for e in def["entities"].as_array().into_iter().flatten() {
         let comps: Vec<&Value> = e["components"].as_array().into_iter().flatten().collect();
-        let of = |t: &str| comps.iter().find(|c| c["type"] == t).copied();
-        let Some(file) = of("VfxDefinitionComponent").and_then(|c| c["filename"].as_str()).filter(|f| !f.is_empty()) else { continue };
-        let t = of("TransformDefinitionComponent");
-        let v3 = |k: &str, d: [f32; 3]| t.map_or(d, |t| ["x", "y", "z"].map(|c| t[k][c].as_f64().unwrap_or(0.) as f32));
-        let q = t.map_or([0., 0., 0., 1.], |t| ["x", "y", "z", "w"].map(|c| t["orientation"][c].as_f64().unwrap_or(0.) as f32));
-        let pick = (file.to_string(), v3("position", [0.; 3]), q == [0., 0., 0., 1.] && v3("scale", [1.; 3]) == [1.; 3]);
-        match of("UnitSourceSkillFilterComponent").map(|c| c["sourceSkill"].as_str().unwrap_or("")) {
-            None => unfiltered.push(pick),
-            Some("") => defaults.push(pick),
-            Some(s) if s == skill_name => matching.push(pick),
+        let has_vfx = comps.iter().any(|c| c["type"] == "VfxDefinitionComponent" && c["filename"].as_str().is_some_and(|f| !f.is_empty()));
+        if !has_vfx {
+            continue;
+        }
+        match comps.iter().find(|c| c["type"] == "UnitSourceSkillFilterComponent").map(|c| c["sourceSkill"].as_str().unwrap_or("")) {
+            None => unfiltered.push(e.clone()),
+            Some("") => defaults.push(e.clone()),
+            Some(s) if s == skill_name => matching.push(e.clone()),
             Some(_) => {}
         }
     }
     // A matching filter selects its (earliest) entity; default-filter entities pass only without a match.
-    let mut picks = unfiltered;
+    let mut selected = unfiltered;
     match matching.into_iter().next() {
-        Some(m) => picks.push(m),
-        None => picks.extend(defaults),
+        Some(m) => selected.push(m),
+        None => selected.extend(defaults),
     }
-    match picks.len() {
-        1 => {
-            let (program, offset, identity) = picks.remove(0);
-            if !identity {
-                return Err(format!("{path}: entity rotation/scale not ported"));
-            }
-            Ok((entity, program, offset))
-        }
-        0 => Err(format!("{path}: no program for {skill_name}")),
-        n => Err(format!("{path}: {n} programs for {skill_name}, selection UNRESOLVED")),
-    }
+    let filtered = serde_json::json!({ "entities": selected });
+    let source_skill = (!skill_name.is_empty()).then_some(skill_name);
+    let vfx = super::super::entity_vfx::resolve_one(&filtered, &path, source_skill)
+        .map_err(|e| if e == format!("{path}: no program") { format!("{path}: no program for {skill_name}") } else { e })?;
+    Ok((entity, vfx))
+}
+
+/// HD program of a missile for source skill `skill_name` (source-filter predicate port): (entity, program, offset).
+pub fn source_program(read: Read, map: &Value, missile: &str, skill_name: &str) -> std::result::Result<(String, String, [f32; 3]), String> {
+    let (entity, vfx) = source_vfx(read, map, missile, skill_name)?;
+    Ok((entity, vfx.program, vfx.offset))
 }
 
 /// The Fire Wall chain from the installed tables.
@@ -173,6 +170,7 @@ pub struct FireWallTables {
     pub entity: String,
     pub program: String,
     pub offset: [f32; 3],
+    pub scale: f32,
 }
 
 pub fn tables(read: Read, skill: u32, name: &str) -> std::result::Result<(FireWallTables, BTreeMap<String, String>), String> {
@@ -192,8 +190,8 @@ pub fn tables(read: Read, skill: u32, name: &str) -> std::result::Result<(FireWa
     let maker_range = range_expr(m.get("Range").map(String::as_str).unwrap_or(""), SKILL_LEVEL)?;
     let flame_range = range_expr(f.get("Range").map(String::as_str).unwrap_or(""), SKILL_LEVEL)?;
     let map = json_of(read, MISSILES_JSON)?;
-    let (entity, program, offset) = source_program(read, &map, &flame, name)?;
-    let t = FireWallTables { maker_vel: int(m, "Vel").unwrap_or(0), flame_light: int(f, "Light"), maker, flame, maker_range, flame_range, entity, program, offset };
+    let (entity, vfx) = source_vfx(read, &map, &flame, name)?;
+    let t = FireWallTables { maker_vel: int(m, "Vel").unwrap_or(0), flame_light: int(f, "Light"), maker, flame, maker_range, flame_range, entity, program: vfx.program, offset: vfx.offset, scale: vfx.scale };
     Ok((t, s))
 }
 
@@ -214,7 +212,14 @@ pub fn flame_plan(skill: u32, name: &str, t: &FireWallTables) -> MissilePlan {
         entity: t.entity.clone(),
         program: t.program.clone(),
         offset: t.offset,
-        programs: Vec::new(),
+        programs: vec![super::super::entity_vfx::EntityVfx {
+            entity: t.entity.clone(),
+            program: t.program.clone(),
+            offset: t.offset,
+            scale: t.scale,
+            track: None,
+            hard_kill: false,
+        }],
         track_transition: None,
         subs: Vec::new(),
         caster: None,
@@ -293,10 +298,12 @@ pub fn spawn_wall(plan: &MissilePlan, cast: &CastInput, name: &str) -> std::resu
     let (flames, stops) = walled.unwrap_or_else(|| (flames(caster, target, maker_range, maker_vel), Vec::new()));
     let y = cast.target[1];
     let life = plan.range_s();
+    let scale = plan.programs.first().map_or(1.0, |v| v.scale);
     let mut units = Vec::new();
     for (i, (p, delay)) in flames.iter().enumerate() {
         let mut u = EffectUnit::ground(plan, cast, [p[0], y, p[1]], *delay, life);
-        u.motion = Arc::new(Fixed { dir: [0.0, 0.0, 1.0] });
+        let motion: Arc<dyn EffectMotion> = Arc::new(Fixed { dir: [0.0, 0.0, 1.0] });
+        u.motion = if scale == 1.0 { motion } else { Arc::new(Scaled { inner: motion, scale }) };
         u.label = if i == 0 { format!("{name} centre flame") } else { format!("{name} flame") };
         if i == 0 {
             u.policies = vec![
@@ -427,5 +434,68 @@ mod tests {
         let plan = FIRE_WALL_SKILL.plan(&read).unwrap();
         assert_eq!(plan.range_s(), 3.6);
         assert!(plan.caster.is_some() || plan.caster_withheld.is_some());
+    }
+
+    #[test]
+    fn source_vfx_and_spawn_wall_carry_uniform_scale() {
+        let map = serde_json::json!({ "firewall": "ground_fire_big" });
+        let entity_json = serde_json::json!({
+            "entities": [
+                {
+                    "name": "default_fire",
+                    "components": [
+                        { "type": "VfxDefinitionComponent", "filename": "data/hd/vfx/default.particles" },
+                        { "type": "UnitSourceSkillFilterComponent", "sourceSkill": "" }
+                    ]
+                },
+                {
+                    "name": "fw_fire",
+                    "components": [
+                        { "type": "VfxDefinitionComponent", "filename": "data/hd/vfx/fw.particles" },
+                        { "type": "UnitSourceSkillFilterComponent", "sourceSkill": "Fire Wall" },
+                        { "type": "TransformDefinitionComponent", "position": { "x": 0.0, "y": 1.5, "z": 0.0 }, "scale": { "x": 1.75, "y": 1.75, "z": 1.75 } }
+                    ]
+                }
+            ]
+        });
+        let bytes = serde_json::to_vec(&entity_json).unwrap();
+        let read = |rel: &str| {
+            if rel == "data/hd/missiles/ground_fire_big.json" { Ok(bytes.clone()) } else { Err(format!("missing {rel}")) }
+        };
+        let (entity, vfx) = source_vfx(&read, &map, "firewall", "Fire Wall").unwrap();
+        assert_eq!(entity, "ground_fire_big");
+        assert_eq!(vfx.program, "data/hd/vfx/fw.particles");
+        assert_eq!(vfx.offset, [0.0, 1.5, 0.0]);
+        assert_eq!(vfx.scale, 1.75);
+        let (_, default_vfx) = source_vfx(&read, &map, "firewall", "Other Skill").unwrap();
+        assert_eq!(default_vfx.program, "data/hd/vfx/default.particles");
+        assert_eq!(default_vfx.scale, 1.0);
+        let t = FireWallTables {
+            maker: "firewallmaker".into(),
+            flame: "firewall".into(),
+            maker_vel: 12,
+            maker_range: 9,
+            flame_range: 90,
+            flame_light: Some(6),
+            entity,
+            program: vfx.program,
+            offset: vfx.offset,
+            scale: vfx.scale,
+        };
+        let plan = flame_plan(FIRE_WALL, "Fire Wall", &t);
+        let cast = CastInput {
+            origin: [0.0; 3],
+            target: [10.0, 0.0, 0.0],
+            facing: [1.0, 0.0, 0.0],
+            release: super::super::super::cast::Release { time: 0.0, bone: "x".into(), offset: [0.0; 3] },
+            release_rel: None,
+            clip: "c".into(),
+            clip_s: 1.0,
+            caster: None,
+            grid: None,
+        };
+        let units = spawn_wall(&plan, &cast, "Fire Wall").unwrap();
+        assert!(!units.is_empty());
+        assert!(units.iter().all(|u| u.motion.scale_at(0.5) == 1.75));
     }
 }

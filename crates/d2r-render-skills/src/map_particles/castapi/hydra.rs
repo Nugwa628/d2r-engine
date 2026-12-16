@@ -35,7 +35,7 @@
 //!   fixture beyond the heads along the cast direction (AUTHORED placement, reference distance).
 use super::super::cast::{caster_plan, hd_missile, int, json_of, tsv_rows, missile_unit_plan, Creation, MissilePlan, Read, MISSILES_JSON, MISSILES_TXT, SKILLS_TXT};
 use super::super::diablo::CLASSIC_HZ;
-use super::{unit_sub, CastInput, CastSkill, CastTicker, Fixed, EffectMotion, Straight, TickCtx, TickOut, EffectUnit};
+use super::{unit_sub, CastInput, CastSkill, CastTicker, EffectMotion, EffectUnit, Fixed, Scaled, Straight, TickCtx, TickOut};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
@@ -186,31 +186,9 @@ impl d2r_assets::source::AssetSource for ReadSource<'_> {
     }
 }
 
-fn entity_vfx(def: &Value, path: &str, filter_name: &str) -> std::result::Result<(String, [f32; 3]), String> {
-    // Port of the cast `missile_unit_plan` entity rule: entities with a program, a UnitSourceSkillFilter naming another
-    // skill skipped, identity rotation/scale required, exactly one pick.
-    let mut picks = Vec::new();
-    for e in def["entities"].as_array().into_iter().flatten() {
-        let comps: Vec<&Value> = e["components"].as_array().into_iter().flatten().collect();
-        let of = |t: &str| comps.iter().find(|c| c["type"] == t).copied();
-        let Some(file) = of("VfxDefinitionComponent").and_then(|c| c["filename"].as_str()).filter(|f| !f.is_empty()) else { continue };
-        let filter = of("UnitSourceSkillFilterComponent").and_then(|c| c["sourceSkill"].as_str()).unwrap_or("");
-        if !filter.is_empty() && filter != filter_name {
-            continue;
-        }
-        let t = of("TransformDefinitionComponent");
-        let v3 = |k: &str, d: [f32; 3]| t.map_or(d, |t| [t[k]["x"].as_f64().unwrap_or(0.) as f32, t[k]["y"].as_f64().unwrap_or(0.) as f32, t[k]["z"].as_f64().unwrap_or(0.) as f32]);
-        let q = t.map_or([0., 0., 0., 1.], |t| ["x", "y", "z", "w"].map(|c| t["orientation"][c].as_f64().unwrap_or(0.) as f32));
-        if q != [0., 0., 0., 1.] || v3("scale", [1.; 3]) != [1.; 3] {
-            return Err(format!("{path}: entity transform rotation/scale not ported"));
-        }
-        picks.push((file.to_string(), v3("position", [0.; 3])));
-    }
-    match picks.len() {
-        1 => Ok(picks.remove(0)),
-        0 => Err(format!("{path}: no program")),
-        n => Err(format!("{path}: {n} programs, selection UNRESOLVED")),
-    }
+fn scaled_motion(motion: Arc<dyn EffectMotion>, plan: &MissilePlan) -> Arc<dyn EffectMotion> {
+    let scale = plan.programs.first().map_or(1.0, |v| v.scale);
+    if scale == 1.0 { motion } else { Arc::new(Scaled { inner: motion, scale }) }
 }
 
 fn event_params<'v>(e: &'v Value) -> impl Fn(&str) -> Option<&'v Value> + 'v {
@@ -353,9 +331,10 @@ pub fn tables(read: Read) -> std::result::Result<Tables, String> {
     let x = row(&xname)?;
     let xentity = hd_missile(&map, &xname).ok_or(format!("{MISSILES_JSON} has no entry for {xname}"))?;
     let xpath = format!("data/hd/missiles/{xentity}.json");
-    let (xprog, xoff) = entity_vfx(&json_of(read, &xpath)?, &xpath, sum_skill)?;
-    let mut impact = program_plan(&xname, &xprog, xoff, int(x, "Range").filter(|r| *r > 0).ok_or(format!("{xname} Range"))? as f32, int(x, "Light"));
+    let xvfx = super::super::entity_vfx::resolve_one(&json_of(read, &xpath)?, &xpath, Some(sum_skill))?;
+    let mut impact = program_plan(&xname, &xvfx.program, xvfx.offset, int(x, "Range").filter(|r| *r > 0).ok_or(format!("{xname} Range"))? as f32, int(x, "Light"));
     impact.entity = xentity;
+    impact.programs = vec![xvfx];
     let hit_sound = m.get("HitSound").filter(|v| !v.is_empty()).cloned();
     Ok(Tables { life_frames, pet_max, species, missile, impact, hit_sound })
 }
@@ -937,7 +916,7 @@ pub fn shot_unit(plan: &MissilePlan, from: [f32; 3], dir: [f32; 3], rel: [f32; 3
         offset: plan.offset,
         track: plan.track_transition.map(|tt| (tt, rel)),
         missile_frames: Some((plan.range_frames, CLASSIC_HZ)),
-        motion: Arc::new(Straight { dir, speed: plan.speed_world_per_s, range_s }),
+        motion: scaled_motion(Arc::new(Straight { dir, speed: plan.speed_world_per_s, range_s }), plan),
         running_for_life: false,
         hide_at_end: false,
         light: true,
@@ -1235,7 +1214,7 @@ fn spawn(plan: &MissilePlan, cast: &CastInput) -> std::result::Result<Vec<Effect
             offset: plan.offset,
             track: plan.track_transition.map(|tt| (tt, rel)),
             missile_frames: Some((travel * CLASSIC_HZ, CLASSIC_HZ)),
-            motion: Arc::new(Straight { dir: [dx / l, 0.0, dz / l], speed: plan.speed_world_per_s, range_s: travel }),
+            motion: scaled_motion(Arc::new(Straight { dir: [dx / l, 0.0, dz / l], speed: plan.speed_world_per_s, range_s: travel }), plan),
             running_for_life: false,
             hide_at_end: false,
             light: true,
@@ -1267,7 +1246,7 @@ fn spawn(plan: &MissilePlan, cast: &CastInput) -> std::result::Result<Vec<Effect
                 offset: x.offset,
                 track: None,
                 missile_frames: Some((x.range_frames, CLASSIC_HZ)),
-                motion: Arc::new(Fixed { dir: [dx / l, 0.0, dz / l] }),
+                motion: scaled_motion(Arc::new(Fixed { dir: [dx / l, 0.0, dz / l] }), x),
                 running_for_life: false,
                 hide_at_end: false,
                 light: true,
@@ -1542,5 +1521,23 @@ mod tests {
         // Reference scene bones 7..10 = spine_05..08, 12 = the jaw (hydra1).
         assert_eq!(bone_of(&a.sets[0], "spine_05SHJnt"), Some(7));
         assert_eq!(bone_of(&a.sets[0], "Head_JawSHJnt"), Some(12));
+    }
+
+    #[test]
+    fn shot_unit_propagates_entity_scale() {
+        let mut plan = program_plan("hydra", "data/hd/vfx/hydra.particles", [0.0, 4.0, 0.0], 30.0, None);
+        plan.speed_world_per_s = 37.5;
+        let unscaled = shot_unit(&plan, [0.0; 3], [0.0, 0.0, 1.0], [0.0; 3], 0.0);
+        assert_eq!(unscaled.motion.scale_at(0.2), 1.0);
+        plan.programs.push(super::super::super::entity_vfx::EntityVfx {
+            entity: "hydra".into(),
+            program: plan.program.clone(),
+            offset: plan.offset,
+            scale: 1.5,
+            track: None,
+            hard_kill: false,
+        });
+        let scaled = shot_unit(&plan, [0.0; 3], [0.0, 0.0, 1.0], [0.0; 3], 0.0);
+        assert_eq!(scaled.motion.scale_at(0.2), 1.5);
     }
 }
