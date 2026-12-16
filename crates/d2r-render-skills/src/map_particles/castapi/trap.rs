@@ -382,6 +382,9 @@ pub fn pack_plans(read: Read) -> Vec<(u32, Result<MissilePlan, String>)> {
     }
     let mut out = Vec::new();
     for skill in [WAKE_OF_DESTRUCTION_SENTRY, BOLT_SENTRY, MON_INFERNO_SENTRY, MON_DEATH_SENTRY, SENTRY_LIGHTNING, DEATH_SENTRY_LIGHTNING, NECROMAGE_MISSILE] {
+        if !crate::skill_identity::retail(skill) {
+            continue;
+        }
         match trap_plan(read, skill, 1) {
             Ok(TrapPlan::MageBolts(bolts)) => {
                 for (i, bolt) in bolts.into_iter().enumerate() {
@@ -798,9 +801,10 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                 }
             }
             MonsterProjectileKind::SkillCast { skill, level } => {
+                let retail = crate::skill_identity::retail(skill);
                 // self/ally armor & enchant buffs (Frozen/Shiver/Chilling Armor, Enchant) do not fire
                 // their retaliation/secondary missile on cast (e.g. Chilling Armor 60 `srvmissile = icebolt`).
-                if matches!(skill, 40 | 50 | 52 | 60) {
+                if retail && matches!(skill, 40 | 50 | 52 | 60) {
                     continue;
                 }
                 let Some(sk) = tables.skills.get(&skill) else { continue };
@@ -825,18 +829,18 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                     }
                     // Baal Teleport (329) & Baal Clone Teleport (331, CASC srvdofunc 98): teleport burst at origin.
                     if matches!(sk.srvdofunc, 98 | 151) {
-                        return Some(if skill == 331 { "baalclonedeath" } else { "baalteleport" }.to_string());
+                        return Some(if retail && skill == 331 { "baalclonedeath" } else { "baalteleport" }.to_string());
                     }
                     // Baal Taunt (284) names invisible `baal taunt control`; emit `baal taunt poison` burst.
-                    if skill == 284 {
+                    if retail && skill == 284 {
                         return Some("baal taunt poison".to_string());
                     }
                     // Baal Corpse Explode (285, srvdofunc 141) has empty missile columns; emit `baalcorpseexplodeexpl`.
-                    if skill == 285 {
+                    if retail && skill == 285 {
                         return Some("baalcorpseexplodeexpl".to_string());
                     }
                     // Diablogeddon (349, Diablo Clone / Uber Diablo): `diablogeddoncontrol` is null; use `diablogeddonrock`.
-                    if skill == 349 {
+                    if retail && skill == 349 {
                         return Some("diablogeddonrock".to_string());
                     }
                     // Fire Wall skills (`VampireFirewall` 170, `PrimeFirewall` 188, `CountessFirewall` 321,
@@ -846,7 +850,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                     }
                     // Mephisto Blizzard (59) & Hierophant MonBlizzard (205, CASC srvdofunc 28):
                     // `blizzardcenter` / `monblizcenter` are null in missiles.json; use `blizzard1`.
-                    if matches!(skill, 59 | 205) {
+                    if retail && matches!(skill, 59 | 205) {
                         return Some("blizzard1".to_string());
                     }
                     sk.srvmissile
@@ -856,7 +860,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         .or_else(|| sk.cltmissilea.clone())
                 };
                 let Some(mname) = pick_missile() else { continue };
-                let filter_name = if skill == 188 { "VampireFirewall" } else { sk.name.as_str() };
+                let filter_name = if retail && skill == 188 { "VampireFirewall" } else { sk.name.as_str() };
                 let spec = resolve_monster_missile(read, &tables, &mname, filter_name, 1.0).or_else(|| {
                     // When the server missile is a logic-only invisible carrier (e.g. Druid Vine skills 294/307/325:
                     // `plague vines` / `recycler delay` / `vine recycler delay` -> null), fall back to `cltmissile`/`cltmissilea`
@@ -870,7 +874,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                 let Some(spec) = spec else { continue };
                 match spec {
                     MonsterMissileSpec::Model { missile, speed_world_per_s, range_s } => {
-                        let delay_s = if mon_lower == "bloodraven" && skill == 168 {
+                        let delay_s = if mon_lower == "bloodraven" && retail && skill == 168 {
                             6.0 / CLASSIC_HZ
                         } else {
                             0.0
@@ -883,10 +887,10 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         // clouds into 2 concentric rings around Mephisto instead of stacking 32 clouds at `[0,0]`).
                         22 | 99 => {
                             let release_s = match skill {
-                                195 => tables.action_ticks(&mon_lower, "S1").unwrap_or(8) as f32 / CLASSIC_HZ,
-                                192 | 346 => tables.action_ticks(&mon_lower, "A2").unwrap_or(0) as f32 / CLASSIC_HZ,
-                                44 if mon_lower.contains("izual") => tables.action_ticks(&mon_lower, "SC").unwrap_or(0) as f32 / CLASSIC_HZ,
-                                316 => tables.action_ticks(&mon_lower, "S3").unwrap_or(0) as f32 / CLASSIC_HZ,
+                                195 if retail => tables.action_ticks(&mon_lower, "S1").unwrap_or(8) as f32 / CLASSIC_HZ,
+                                192 | 346 if retail => tables.action_ticks(&mon_lower, "A2").unwrap_or(0) as f32 / CLASSIC_HZ,
+                                44 if retail && mon_lower.contains("izual") => tables.action_ticks(&mon_lower, "SC").unwrap_or(0) as f32 / CLASSIC_HZ,
+                                316 if retail => tables.action_ticks(&mon_lower, "S3").unwrap_or(0) as f32 / CLASSIC_HZ,
                                 _ => 0.0,
                             };
                             if sk.srvdofunc == 99 && plan.speed_world_per_s <= 0.0 {
@@ -927,7 +931,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         // Fire Wall line (`VampireFirewall` 170, `PrimeFirewall` 188, `CountessFirewall` 321,
                         // `Fire Wall` 51, srvdofunc 24): 9 burning pillars perpendicular to caster->aim.
                         24 => {
-                            let release_s = if skill == 188 {
+                            let release_s = if retail && skill == 188 {
                                 tables.action_ticks(&mon_lower, "S3").unwrap_or(12) as f32 / CLASSIC_HZ
                             } else {
                                 0.0
@@ -970,12 +974,12 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         }
                         // Charged Bolt fan (PrimeBolt 186 `calc1 = lvl+2`, ImpBolt 322, Charged Bolt 38).
                         17 => {
-                            let count = if skill == 186 {
+                            let count = if retail && skill == 186 {
                                 (i32::from(level.max(1)) + 2).clamp(3, 16) as usize
                             } else {
                                 (sk.param1 + (i32::from(level.max(1)) - 1) * sk.param2).clamp(3, 16) as usize
                             };
-                            let release_s = if skill == 186 {
+                            let release_s = if retail && skill == 186 {
                                 tables.action_ticks(&mon_lower, "A2").unwrap_or(0) as f32 / CLASSIC_HZ
                             } else {
                                 0.0
@@ -1031,7 +1035,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         19 | 95 | 126 => {
                             let mut flame_plan = plan;
                             let cadence_ticks = sk.calc3.filter(|&c| c > 0).map_or(super::inferno::REPEAT_FRAMES, |c| c as u32);
-                            let (count, base_delay_s) = if skill == super::inferno::INFERNO {
+                            let (count, base_delay_s) = if retail && skill == super::inferno::INFERNO {
                                 flame_plan.range_frames = super::inferno::inferno_range(i32::from(level.max(1)), sk.param1, sk.param2) as f32;
                                 let dur_ticks = sk.calc2.filter(|&d| d > 0).map_or(16u32, |d| d as u32);
                                 let flames = (dur_ticks / cadence_ticks).clamp(1, 16);
@@ -1049,8 +1053,8 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 let dur_ticks = sk.param1.max(1) as u32;
                                 let flames = dur_ticks.div_ceil(cadence_ticks).clamp(1, 16);
                                 let release = match skill {
-                                    317 => 11.0 / CLASSIC_HZ, // seq_baalinferno event frame 11
-                                    323 => 7.0 / CLASSIC_HZ,  // seq_nihlathakarctic event frame 7
+                                    317 if retail => 11.0 / CLASSIC_HZ, // seq_baalinferno event frame 11
+                                    323 if retail => 7.0 / CLASSIC_HZ,  // seq_nihlathakarctic event frame 7
                                     _ => 0.0,
                                 };
                                 (flames, release)
@@ -1164,7 +1168,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                             }
                         }
                         // Diablogeddon (349, srvdofunc 124): Diablo Clone / Uber Diablo Armageddon rocks around caster.
-                        124 if skill == 349 => {
+                        124 if retail && skill == 349 => {
                             let release_s = tables.action_ticks(&mon_lower, "S3").unwrap_or(12) as f32 / CLASSIC_HZ;
                             let exp_plan = match resolve_monster_missile(read, &tables, "diablogeddonexplosion", &sk.name, 1.0) {
                                 Some(MonsterMissileSpec::Particle(ep)) => Some(ep),
@@ -1241,7 +1245,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         }
                         // Stationary ground bursts at target (Curse AoE 30/112, Nihlathak Corpse Explosion 55, Baal Taunt 284, Baal CE/Spawn 140/141/143)
                         // or origin (Baal Teleport 329 / Imp Teleport 330 / Baal Clone Teleport 331 / Shout 138 / Battle Cry 146).
-                        30 | 55 | 98 | 112 | 140 | 141 | 143 | 151 if !matches!(skill, 138 | 146 | 330) => {
+                        30 | 55 | 98 | 112 | 140 | 141 | 143 | 151 if !(retail && matches!(skill, 138 | 146 | 330)) => {
                             let anchor = if matches!(sk.srvdofunc, 98 | 151) { origin } else { aim };
                             units.push(EffectUnit {
                                 program: plan.program.clone(),
@@ -1262,7 +1266,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                             });
                             // Nihlathak Corpse Explosion (351, srvdofunc 55): also emit `cltmissileb` (`explodingarrowexp`
                             // with `"Corpse Explosion"` skill filter) alongside `corpseexplosion` guts.
-                            if skill == 351 {
+                            if retail && skill == 351 {
                                 if let Some(b_name) = sk.cltmissileb.as_deref()
                                     && let Some(MonsterMissileSpec::Particle(bp)) = resolve_monster_missile(read, &tables, b_name, "Corpse Explosion", 1.0)
                                 {
@@ -1286,7 +1290,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 }
                             }
                             // Baal Defense Curse (309) & Blood Mana (310): also emit `cltmissilec` (`cursecast`) on caster.
-                            if matches!(skill, 309 | 310) {
+                            if retail && matches!(skill, 309 | 310) {
                                 if let Some(c_name) = sk.cltmissilec.as_deref()
                                     && let Some(MonsterMissileSpec::Particle(cp)) = resolve_monster_missile(read, &tables, c_name, &sk.name, 1.0)
                                 {
@@ -1311,7 +1315,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                             }
                         }
                         // Baal Taunt (284, srvdofunc 28): poison + lightning taunt burst at aim.
-                        28 if skill == 284 => {
+                        28 if retail && skill == 284 => {
                             units.push(EffectUnit {
                                 program: plan.program.clone(),
                                 anchor: aim,
@@ -1351,7 +1355,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         }
                         // Mephisto Blizzard (59) & Hierophant MonBlizzard (205, srvdofunc 28): falling `blizzard1` shards
                         // + `blizzardexplode1` impact bursts around target aim.
-                        28 if matches!(skill, 59 | 205) => {
+                        28 if retail && matches!(skill, 59 | 205) => {
                             let release_s = if mon_lower.contains("mephisto") {
                                 tables.action_ticks(&mon_lower, "A2").unwrap_or(0) as f32 / CLASSIC_HZ
                             } else {
@@ -1449,7 +1453,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         }
                         // Imp Teleport (330, Nihlathak), Ancient Barbarian Shout (138), and
                         // Act V Barbarian Hireling Battle Cry (146) stationary bursts at origin.
-                        _ if matches!(skill, 138 | 146 | 330) => {
+                        _ if retail && matches!(skill, 138 | 146 | 330) => {
                             units.push(EffectUnit {
                                 program: plan.program.clone(),
                                 anchor: origin,
@@ -1473,11 +1477,11 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         // PrimeSpike 189, PrimePoisonball 191, FingerMageSpider 196, MonBoneSpirit 211, MephistoMissile 334,
                         // DoomKnightMissile 335, MonFire/Cold/Exploding/FreezingArrow 340..343, SuccubusBolt 345, ShamanIce 348, etc.).
                         _ => {
-                            let delay_s = if mon_lower.starts_with("fallenshaman") && matches!(skill, 160 | 348 | 355) {
+                            let delay_s = if retail && mon_lower.starts_with("fallenshaman") && matches!(skill, 160 | 348 | 355) {
                                 tables.action_ticks(&mon_lower, "A2").map_or(0.0, |t| t as f32 / CLASSIC_HZ)
-                            } else if skill == 201 {
+                            } else if retail && skill == 201 {
                                 tables.action_ticks(&mon_lower, "A1").unwrap_or(9) as f32 / CLASSIC_HZ
-                            } else if matches!(skill, 185 | 334) {
+                            } else if retail && matches!(skill, 185 | 334) {
                                 tables.action_ticks(&mon_lower, "A2").unwrap_or(0) as f32 / CLASSIC_HZ
                             } else {
                                 0.0
@@ -1485,7 +1489,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                             units.push(monster_straight_unit(&plan, origin, dir, delay_s, format!("mon {} {}", c.monster, sk.name)));
                             // Mephisto Skull Missile (334) and Baal Monster Spawn (286): emit their landing impact burst
                             // (`mephistoexplosion` / `baal spawn monsters exp`) on arrival.
-                            if matches!(skill, 286 | 334) && plan.speed_world_per_s > 0.0 {
+                            if retail && matches!(skill, 286 | 334) && plan.speed_world_per_s > 0.0 {
                                 let exp_row = if skill == 286 {
                                     Some("baal spawn monsters exp")
                                 } else {
@@ -1575,6 +1579,9 @@ pub fn trap_plan(read: Read, skill: u32, level: u8) -> Result<TrapPlan, String> 
         let m = s.get(col).filter(|v| !v.is_empty()).ok_or(format!("skills.txt {skill} {name} has no {col}"))?;
         missiles.iter().find(|r| r.get("Missile") == Some(m)).ok_or(format!("missiles.txt has no row {m}"))
     };
+    if !crate::skill_identity::retail(skill) {
+        return Err(format!("skills.txt {skill} {name} is not a retail trap skill"));
+    }
     match skill {
         BOLT_SENTRY => {
             if int(s, "srvdofunc") != Some(17) {

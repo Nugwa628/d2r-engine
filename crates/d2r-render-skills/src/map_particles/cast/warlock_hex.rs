@@ -22,11 +22,11 @@ impl Hex {
     ];
 
     pub fn from_state(state: u8) -> Option<Self> {
-        Self::ALL.into_iter().find(|h| h.state == state)
+        Self::ALL.into_iter().find(|h| h.state == state && crate::skill_identity::retail(h.skill))
     }
 
     pub fn from_skill(skill: u32) -> Option<Self> {
-        Self::ALL.into_iter().find(|h| h.skill == skill)
+        Self::ALL.into_iter().find(|h| h.skill == skill && crate::skill_identity::retail(h.skill))
     }
 
     pub fn state(self) -> u8 {

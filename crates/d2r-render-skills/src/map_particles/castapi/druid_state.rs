@@ -35,7 +35,9 @@ pub const SERVER_ENV: &str = "D2R_CLIENT_SERVER_DRUID";
 /// Whether a recast of `skill` refreshes the caster's one state (249 / 250; default on, `=0` off).
 pub fn refresh_on(skill: u32) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    matches!(skill, ARMAGEDDON | HURRICANE) && *ON.get_or_init(|| refresh_switch(std::env::var(REFRESH_ENV).ok().as_deref()))
+    crate::skill_identity::retail(skill)
+        && matches!(skill, ARMAGEDDON | HURRICANE)
+        && *ON.get_or_init(|| refresh_switch(std::env::var(REFRESH_ENV).ok().as_deref()))
 }
 
 /// The refresh switch value: on unless `0`.
@@ -95,7 +97,7 @@ pub fn local() -> Option<u32> {
 }
 
 pub fn state_skill(skill: u32) -> bool {
-    matches!(skill, ARMAGEDDON | HURRICANE)
+    crate::skill_identity::retail(skill) && matches!(skill, ARMAGEDDON | HURRICANE)
 }
 
 /// The connected feed is authoritative even when empty, before the first cast.
@@ -115,6 +117,7 @@ pub fn replace(mut next: Vec<DruidState>) -> Vec<(u32, u32)> {
         return Vec::new();
     }
     CONNECTED.store(true, Ordering::Relaxed);
+    next.retain(|a| crate::skill_identity::retail(a.skill));
     let mut held = lock(&HELD);
     let mut ended = Vec::new();
     for mut old in held.drain(..) {
@@ -139,6 +142,9 @@ pub fn owners() -> Vec<(u32, u32, Option<u32>)> {
 }
 
 pub fn take_meteors(player: u32) -> Vec<[f32; 2]> {
+    if !crate::skill_identity::retail(ARMAGEDDON) {
+        return Vec::new();
+    }
     lock(&HELD).iter_mut().find(|a| a.player == player && a.skill == ARMAGEDDON).map(|a| std::mem::take(&mut a.meteors_xz)).unwrap_or_default()
 }
 

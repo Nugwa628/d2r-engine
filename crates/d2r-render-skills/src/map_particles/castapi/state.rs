@@ -250,7 +250,7 @@ impl CastSkill for State {
     fn spawn(&self, _plan: &MissilePlan, cast: &CastInput) -> Option<std::result::Result<Vec<EffectUnit>, String>> {
         let plan = PLANS.lock().ok().and_then(|g| g.get(&self.id).cloned());
         // CL1.skill-52: the Enchant state's stats start at the cast release (map_units::enchant).
-        if self.id == crate::map_units::enchant::SKILL_ID && plan.is_some() {
+        if crate::skill_identity::retail(self.id) && self.id == crate::map_units::enchant::SKILL_ID && plan.is_some() {
             crate::map_units::enchant::note_cast(cast.release.time);
         }
         // Frozen Armor's state units at the skill rank (None: this path).
@@ -465,7 +465,7 @@ impl EffectMotion for FollowExternal {
 pub fn units_of_buff(b: &BuffPlan, cast: &CastInput, root: Option<AvatarRoot>) -> Vec<EffectUnit> {
     let release = cast.release.time.max(0.0);
     let yaw = cast.facing[0].atan2(cast.facing[2]);
-    let enchant_target = (b.skill == 52).then(take_enchant_target).flatten();
+    let enchant_target = (crate::skill_identity::retail(b.skill) && b.skill == 52).then(take_enchant_target).flatten();
     let (anchor, motion): ([f32; 3], Arc<dyn EffectMotion>) = match enchant_target {
         Some((1, unit_id)) => {
             let (at, facing) = external_unit_pose(unit_id).unwrap_or((cast.target, yaw));
@@ -500,7 +500,7 @@ pub fn units_of_buff(b: &BuffPlan, cast: &CastInput, root: Option<AvatarRoot>) -
         out.push(unit(o, cast.clip_s, false));
     }
     let hook = if root.is_some() { "follows the avatar root (buff set_avatar_root scene hook)" } else { "avatar root hook not installed: stays at the cast origin" };
-    let (start, duration) = if b.skill == ELDRITCH_BLAST {
+    let (start, duration) = if crate::skill_identity::retail(b.skill) && b.skill == ELDRITCH_BLAST {
         (
             format!("PORT start: the cast release {release} s ({})", cast.clip),
             format!("PORT duration: auralencalc {} = {} frames = {} s", b.formula, b.frames, b.duration_s()),
@@ -549,7 +549,7 @@ pub fn duration_frames_with_ward(
     s: &BTreeMap<String, String>,
     psychic_ward_blvl: Option<u8>,
 ) -> std::result::Result<(i32, String), String> {
-    if int_of(s, "*Id") == Some(ELDRITCH_BLAST as i32) {
+    if int_of(s, "*Id") == Some(ELDRITCH_BLAST as i32) && crate::skill_identity::retail(ELDRITCH_BLAST) {
         let formula = s.get("auralencalc").map_or("", String::as_str);
         if !s.get("skill").is_some_and(|name| name.eq_ignore_ascii_case("Eldritch Blast"))
             || !formula.trim().eq_ignore_ascii_case(ELDRITCH_BLAST_CALC)

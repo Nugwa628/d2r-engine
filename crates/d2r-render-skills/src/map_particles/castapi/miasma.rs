@@ -31,7 +31,9 @@ impl Policy {
     fn new(skill: u32, negotiated: Option<fn() -> bool>) -> Self {
         Self {
             skill,
-            native: matches!(skill, 395 | 399) && negotiated.is_some_and(|check| check()),
+            native: crate::skill_identity::retail(skill)
+                && matches!(skill, 395 | 399)
+                && negotiated.is_some_and(|check| check()),
         }
     }
 
@@ -83,6 +85,7 @@ type Row = BTreeMap<String, String>;
 /// Keep the original plan, release timing, missile clock and travel sound.
 pub fn server_owns_contacts(native_warlock: bool, skill: u32, missile: &str) -> bool {
     native_warlock
+        && crate::skill_identity::retail(skill)
         && matches!(
             (skill, missile),
             (395, "miasmabolt") | (399, "miasmachains" | "miasmachainscloud")
@@ -131,6 +134,9 @@ pub struct ChainPrograms {
 
 impl ChainPrograms {
     pub fn load(read: Read) -> Result<Self, String> {
+        if !crate::skill_identity::retail(399) {
+            return Err("skill 399 is not retail Miasma Chains".into());
+        }
         let skills = tsv_rows(&read(SKILLS_TXT)?);
         let rows = tsv_rows(&read(MISSILES_TXT)?);
         let map = json_of(read, MISSILES_JSON)?;

@@ -45,6 +45,9 @@ fn projectile(read: Read, map: &Value, rows: &[Row], skill: u32, s: &Row) -> Res
     {
         return Err(format!("{name}: unsupported release"));
     }
+    if !crate::skill_identity::retail(skill) {
+        return Err(format!("non-retail strike {skill}"));
+    }
     let (parent, child) = match skill {
         ECHO => (706, 720),
         WARP => (707, 692),
@@ -108,6 +111,9 @@ impl Strikes {
         let missiles = tsv_rows(&read(cast::MISSILES_TXT)?);
         let map = json_of(read, cast::MISSILES_JSON)?;
         let skill = |id: u32| {
+            if !crate::skill_identity::retail(id) {
+                return Err(format!("non-retail Warlock skill {id}"));
+            }
             skills
                 .iter()
                 .find(|s| int(s, "*Id") == Some(id as i32) && s.get("charclass").is_some_and(|v| v == "war"))
@@ -181,6 +187,9 @@ impl Strikes {
     }
 
     fn cue(&self, skill: u32, clip: &str) -> Option<Cue<'_>> {
+        if !crate::skill_identity::retail(skill) {
+            return None;
+        }
         match skill {
             ECHO | WARP => Some(Cue::Release {
                 point: self.casts.get(clip)?,

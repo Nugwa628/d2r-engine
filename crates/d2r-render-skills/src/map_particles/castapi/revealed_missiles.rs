@@ -21,10 +21,11 @@ pub(crate) fn fire_params() -> &'static str {
 // Both the prepared and direct jobs reserve joined ribbon pairs for the
 // installed stationary Abyss host under the pack's normal variant seeds.
 pub(crate) fn fire_options(plan: &MissilePlan, mut opt: PackOptions) -> PackOptions {
-    let abyss = (plan.skill == plan_key(709) || plan.skill == 402)
+    let abyss = (plan.skill == plan_key(709) || (crate::skill_identity::retail(402) && plan.skill == 402))
         && plan.missile == "abysscenter"
         && plan.program.ends_with("/vfx_chaos_abyss_hole.particles");
-    let miasma_chain = plan.skill == 399
+    let miasma_chain = crate::skill_identity::retail(399)
+        && plan.skill == 399
         && plan.missile == "miasmachains"
         && plan.program.ends_with("/vfx_chaos_miasma_bolt_chain.particles");
     if (abyss || miasma_chain) && let Some(host) = opt.host.as_ref() {
