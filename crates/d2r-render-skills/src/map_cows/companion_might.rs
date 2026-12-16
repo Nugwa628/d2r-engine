@@ -20,6 +20,9 @@ pub(super) struct Rules {
 
 impl Rules {
     fn read(skills: &Tsv) -> Option<Self> {
+        if !crate::skill_identity::retail(98) {
+            return None;
+        }
         let row = skills.rows.iter().find(|r| skills.get(r, "*Id") == "98")?;
         let value = |key| skills.get(row, key);
         if ![
@@ -108,11 +111,14 @@ impl Roster {
     #[cfg(feature = "map-viewer")]
     pub(super) fn tick_paladin_auras(&mut self, reg: &mut UnitRegistry, owner: [f32; 3]) {
         let id = crate::classfx::selected_aura();
+        let retail = crate::skill_identity::retail(id);
         let source = &mut self.might;
-        let resistance = crate::classfx::paladin_resistance::rule(id);
+        let resistance = retail
+            .then(|| crate::classfx::paladin_resistance::rule(id))
+            .flatten();
         // CL1.skill-103: Thorns has the same recipient rules (aurafilter 73731, `ln12` range, perdelay).
-        let thorns = id == crate::classfx::paladin_thorns::ID;
-        let settings = if id == 98 {
+        let thorns = retail && id == crate::classfx::paladin_thorns::ID;
+        let settings = if retail && id == 98 {
             source.rules.as_ref().map(|r| (r.radius, r.period))
         } else if thorns {
             crate::classfx::paladin_thorns::area()

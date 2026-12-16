@@ -84,6 +84,9 @@ pub fn warmth_rank() -> WarmthRank {
     return TEST_WARMTH.with(|w| w.get());
     #[cfg(all(not(test), feature = "map-particles"))]
     {
+        if !crate::skill_identity::retail(crate::classfx::warmth::ID) {
+            return WarmthRank::ZERO;
+        }
         let (blvl, source) = crate::classfx::warmth::rank();
         return WarmthRank { blvl: blvl.max(0), source };
     }
@@ -204,6 +207,9 @@ impl UnitRegistry {
     /// rank `warmth`, then the caster's Fire Mastery, with the synergy percent. Also the skill hover's value.
     /// None: no installed fire row or no level.
     pub(crate) fn enchant_range256(&self, warmth: WarmthRank) -> Option<([i32; 2], i32)> {
+        if !crate::skill_identity::retail(SKILL_ID) {
+            return None;
+        }
         let tables = self.damage_tables()?;
         let row = tables.skill(SKILL).filter(|r| r.etype.eq_ignore_ascii_case("fire"))?;
         if tables.level <= 0 {
@@ -222,6 +228,9 @@ impl UnitRegistry {
 
     /// [`Self::apply_enchant`] at the hard Warmth rank `warmth`.
     pub fn apply_enchant_with(&mut self, release_frames: u64, warmth: WarmthRank) -> Option<EnchantBuff> {
+        if !crate::skill_identity::retail(SKILL_ID) {
+            return None;
+        }
         let tables = self.damage_tables()?;
         let row = tables.skill(SKILL).filter(|r| r.etype.eq_ignore_ascii_case("fire"))?;
         let level = tables.level;

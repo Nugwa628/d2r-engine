@@ -58,7 +58,25 @@ use crate::map_units::{D2Seed, UnitEventKind, UnitId, UnitRegistry};
 /// build) each hook is its own off path: defence unchanged, base mana rate, no sweep line (perf feature-gate repair).
 mod class {
     #[cfg(feature = "map-particles")]
-    pub(super) use crate::classfx::{frozen_armor::defense, sweep_on, warmth::regen_per_frame256};
+    pub(super) use crate::classfx::sweep_on;
+    #[cfg(feature = "map-particles")]
+    pub(super) fn defense(flat: i32) -> i32 {
+        if crate::skill_identity::retail(crate::classfx::frozen_armor::ID)
+            || crate::skill_identity::retail(crate::classfx::shiver_armor::ID)
+        {
+            crate::classfx::frozen_armor::defense(flat)
+        } else {
+            flat
+        }
+    }
+    #[cfg(feature = "map-particles")]
+    pub(super) fn regen_per_frame256(class: &str, multiplier: i32) -> i32 {
+        if crate::skill_identity::retail(crate::classfx::warmth::ID) {
+            crate::classfx::warmth::regen_per_frame256(class, multiplier)
+        } else {
+            multiplier
+        }
+    }
     #[cfg(not(feature = "map-particles"))]
     pub(super) fn defense(flat: i32) -> i32 {
         flat
@@ -822,7 +840,9 @@ impl PlayerHits {
             phys = apply_damage_resist(phys, resist);
         }
         #[cfg(feature = "map-viewer")]
-        crate::classfx::paladin_resistance::player_stats().apply(&mut parts);
+        if crate::skill_identity::retail(105) || crate::skill_identity::retail(110) {
+            crate::classfx::paladin_resistance::player_stats().apply(&mut parts);
+        }
         let dmg = phys + direct_sum(&parts);
         if direct_sum(&parts) > 0 {
             self.stats.elem_hits += 1;
@@ -1038,7 +1058,9 @@ impl PlayerHits {
             }
             // Thorns after the blow's own events (Iron Maiden), on a hit and on a miss.
             #[cfg(feature = "map-viewer")]
-            crate::classfx::paladin_thorns::melee_attack(r, *attacker, thorns_physical);
+            if crate::skill_identity::retail(crate::classfx::paladin_thorns::ID) {
+                crate::classfx::paladin_thorns::melee_attack(r, *attacker, thorns_physical);
+            }
         }
         out
     }
@@ -1362,7 +1384,8 @@ pub(crate) fn restore_player_mana(amount256: i32) -> Option<(PlayerMana, PlayerM
 /// Session report part.
 pub fn report() -> serde_json::Value {
     #[cfg(feature = "map-viewer")]
-    let paladin_resistance = Some(crate::classfx::paladin_resistance::player_stats());
+    let paladin_resistance = (crate::skill_identity::retail(105) || crate::skill_identity::retail(110))
+        .then(crate::classfx::paladin_resistance::player_stats);
     #[cfg(not(feature = "map-viewer"))]
     let paladin_resistance = None::<()>;
     let g = PLAYER.lock().ok();

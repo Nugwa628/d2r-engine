@@ -268,7 +268,13 @@ pub fn local_held_unit() -> Option<u32> {
 /// The last report of [`set_cast_held`]; None when the input side never reported.
 pub fn cast_held() -> Option<CastHeld> {
     // A held Inferno whose channel ended early (mana, interrupt) reads as released.
-    HELD.lock().ok().and_then(|h| *h).map(crate::classfx::inferno::held)
+    HELD.lock().ok().and_then(|h| *h).map(|h| {
+        if crate::skill_identity::retail(crate::classfx::inferno::ID) {
+            crate::classfx::inferno::held(h)
+        } else {
+            h
+        }
+    })
 }
 
 /// What one ticker frame returns.

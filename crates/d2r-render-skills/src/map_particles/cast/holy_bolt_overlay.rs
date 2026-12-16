@@ -136,7 +136,9 @@ pub(super) fn start_for<T>(
     life_s: f32,
     create: impl FnOnce(f32) -> Result<Option<T>>,
 ) -> Result<Option<T>> {
-    let holy_bolt_tracked = plan_skill == crate::classfx::holy_bolt::ID && matches(caster);
+    let holy_bolt_tracked = crate::skill_identity::retail(plan_skill)
+        && plan_skill == crate::classfx::holy_bolt::ID
+        && matches(caster);
     let now = clock(f64::NAN);
     if now.is_finite() && let Ok(mut admission) = ADMISSION.lock() {
         let tick = (now.max(0.0) * f64::from(CLASSIC_HZ) + 1e-6).floor() as u64;

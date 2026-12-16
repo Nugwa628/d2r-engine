@@ -269,15 +269,21 @@ pub(crate) fn physical_stun_unit_hit(registry: &mut crate::map_units::UnitRegist
         return None;
     }
     // CL1.skill-41: a player Inferno flame takes the table range with the installed Warmth synergy.
-    if let Some(dealt) = inferno::unit_hit(registry, unit, skill, missile) {
+    if retail(inferno::ID)
+        && let Some(dealt) = inferno::unit_hit(registry, unit, skill, missile)
+    {
         return Some(dealt);
     }
     // CL1.skill-6: a Magic Arrow hit rolls its to-hit, the bow + skill physical and the dl12 magic part.
-    if let Some(dealt) = magic_arrow::unit_hit(registry, unit, skill, missile) {
+    if retail(magic_arrow::ID)
+        && let Some(dealt) = magic_arrow::unit_hit(registry, unit, skill, missile)
+    {
         return Some(dealt);
     }
     // CL1.skill-7: a Fire Arrow hit rolls its to-hit, the bow physical, the skill fire and the dl12 fire part.
-    if let Some(dealt) = fire_arrow::unit_hit(registry, unit, skill, missile) {
+    if retail(fire_arrow::ID)
+        && let Some(dealt) = fire_arrow::unit_hit(registry, unit, skill, missile)
+    {
         return Some(dealt);
     }
     let (id, missile_id, event) = match (skill, missile) {
@@ -285,6 +291,9 @@ pub(crate) fn physical_stun_unit_hit(registry: &mut crate::map_units::UnitRegist
         (basic_shout::SKILL, basic_shout::MISSILE) => (basic_shout::WAR_CRY, basic_shout::MISSILE_ID, "war cry"),
         _ => return None,
     };
+    if !retail(id) {
+        return None;
+    }
     let Some(level) = registry.damage_tables().map(|tables| tables.level) else { return Some(false) };
     let payload = if id == shock_wave::ID { shock_wave::hit(level, skill, missile) } else { basic_shout::hit(level) };
     let Some((range256, stun_frames)) = payload else { return Some(false) };
@@ -692,22 +701,25 @@ pub(crate) fn connected_server_only(skill: u32) -> bool {
 }
 
 pub fn class_ring_travel_from_release(skill: u32, missile: &str) -> bool {
-    on() && retail(skill) && matches!((skill, missile),
+    if !on() || !retail(skill) {
+        return false;
+    }
+    matches!((skill, missile),
         (basic_shout::WAR_CRY, basic_shout::MISSILE) | (battle_cry::ID, battle_cry::MISSILE)
             | (poison_nova::ID, poison_nova::MISSILE) | (poison_explosion::ID, poison_explosion::CLOUD)
             | (molten_boulder::ID, molten_boulder::EMERGE) | (blessed_hammer::ID, blessed_hammer::MISSILE))
         // A Fire Bolt release refused for mana creates no firebolt; its TravelSound comes from the released unit only.
-        || (on() && fire_bolt::on() && skill == fire_bolt::ID && missile == fire_bolt::MISSILE)
-        || (on() && fire_ball::on() && skill == fire_ball::ID && missile == fire_ball::MISSILE)
-        || (on() && ice_bolt::on() && skill == ice_bolt::ID && missile == ice_bolt::MISSILE)
-        || (on() && frost_nova::on() && skill == frost_nova::ID && missile == frost_nova::MISSILE)
-        || (on() && ice_blast::on() && skill == ice_blast::ID && missile == ice_blast::MISSILE)
-        || (on() && glacial_spike::on() && skill == glacial_spike::ID && missile == glacial_spike::MISSILE)
-        || (on() && nova::on() && skill == nova::ID && missile == nova::MISSILE)
-        || (on() && lightning::on() && skill == lightning::ID && missile == lightning::MISSILE)
-        || (on() && charged_bolt::on() && skill == charged_bolt::ID && missile == charged_bolt::MISSILE)
-        || (on() && magic_arrow::on() && skill == magic_arrow::ID && missile == magic_arrow::MISSILE)
-        || (on() && fire_arrow::on() && skill == fire_arrow::ID && missile == fire_arrow::MISSILE)
+        || (fire_bolt::on() && skill == fire_bolt::ID && missile == fire_bolt::MISSILE)
+        || (fire_ball::on() && skill == fire_ball::ID && missile == fire_ball::MISSILE)
+        || (ice_bolt::on() && skill == ice_bolt::ID && missile == ice_bolt::MISSILE)
+        || (frost_nova::on() && skill == frost_nova::ID && missile == frost_nova::MISSILE)
+        || (ice_blast::on() && skill == ice_blast::ID && missile == ice_blast::MISSILE)
+        || (glacial_spike::on() && skill == glacial_spike::ID && missile == glacial_spike::MISSILE)
+        || (nova::on() && skill == nova::ID && missile == nova::MISSILE)
+        || (lightning::on() && skill == lightning::ID && missile == lightning::MISSILE)
+        || (charged_bolt::on() && skill == charged_bolt::ID && missile == charged_bolt::MISSILE)
+        || (magic_arrow::on() && skill == magic_arrow::ID && missile == magic_arrow::MISSILE)
+        || (fire_arrow::on() && skill == fire_arrow::ID && missile == fire_arrow::MISSILE)
 }
 
 pub(crate) fn action_projectile_class(skill: u32) -> Option<&'static str> {
@@ -819,9 +831,9 @@ pub(crate) fn table_release_cost(skill: u32) -> Result<Option<i32>, &'static str
 /// A class skill's own (cold, freeze) lengths at its damage rank; None =
 /// the shared level-1 table.
 pub(crate) fn cold_lengths(skill: &str, row: &d2r_game::missile_collision::MissileRow) -> Option<(i32, i32)> {
-    ice_bolt::cold_lengths(skill, row)
-        .or_else(|| frost_nova::cold_lengths(skill, row))
-        .or_else(|| ice_blast::cold_lengths(skill, row))
+    retail(ice_bolt::ID).then(|| ice_bolt::cold_lengths(skill, row)).flatten()
+        .or_else(|| retail(frost_nova::ID).then(|| frost_nova::cold_lengths(skill, row)).flatten())
+        .or_else(|| retail(ice_blast::ID).then(|| ice_blast::cold_lengths(skill, row)).flatten())
 }
 
 /// A class skill's own SrvHit13 area radius at its cast rank; None = the shared note.
@@ -848,7 +860,9 @@ pub(crate) fn table_release_affordable(skill: u32, cost256: i32) -> bool {
 /// Charge a table-chain release once after its missiles were built (receipted in sweeps).
 pub(crate) fn table_release_pay(skill: u32, cost256: i32) -> bool {
     // CL1.skill-54: a Teleport release holds its cost for the jump (LEGACY: no charge when SrvDo027 returned 0).
-    if let Some(held) = teleport::hold(skill, cost256).filter(|_| retail(skill)) {
+    if retail(skill)
+        && let Some(held) = teleport::hold(skill, cost256)
+    {
         return held;
     }
     let Some((before, after, paid)) = crate::map_player_hit::spend_player_mana(cost256) else { return false };
@@ -1089,7 +1103,7 @@ pub fn is_aura(id: u32) -> bool {
 pub fn select_aura(id: Option<u32>) -> Option<u32> {
     let entry = aura::select(id);
     #[cfg(feature = "map-viewer")]
-    if matches!(entry, Some(paladin_might::MIGHT | 105 | 110)) {
+    if let Some(id) = entry && retail(id) && matches!(id, paladin_might::MIGHT | 105 | 110) {
         crate::map_cows::companions::might::selected();
     }
     entry
@@ -1182,7 +1196,7 @@ impl CastSkill for ClassState {
             }
             ClassStatePlan::Aura(a) => Ok(a.units(cast)),
             // CL1.skill-8: the paid release puts Inner Sight's state (armorclass -edmn) and overlay at the cast rank.
-            ClassStatePlan::TargetState(target) if self.id == inner_sight::ID && inner_sight::on() => inner_sight::units(target, cast),
+            ClassStatePlan::TargetState(target) if retail(self.id) && self.id == inner_sight::ID && inner_sight::on() => inner_sight::units(target, cast),
             ClassStatePlan::TargetState(target) => Ok(target.units(cast)),
             ClassStatePlan::Volcano(volcano) => volcano.units(cast),
             ClassStatePlan::ClientCurse(client, target) => {
@@ -1266,8 +1280,21 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
     };
     #[cfg(feature = "map-viewer")]
     if print {
-        paladin_resistance::install(&skills);
-        paladin_thorns::install(&skills); // CL1.skill-103
+        if retail(105) || retail(110) {
+            let resistance_rows: Vec<_> = skills
+                .iter()
+                .filter(|row| {
+                    int(row, "*Id")
+                        .and_then(|id| u32::try_from(id).ok())
+                        .is_some_and(|id| matches!(id, 105 | 110) && retail(id))
+                })
+                .cloned()
+                .collect();
+            paladin_resistance::install(&resistance_rows);
+        }
+        if retail(paladin_thorns::ID) {
+            paladin_thorns::install(&skills); // CL1.skill-103
+        }
     }
     let overlays = r(OVERLAY_TXT).map(|b| tsv_rows(&b)).unwrap_or_default();
     let states = r(STATES_TXT).map(|b| tsv_rows(&b)).unwrap_or_default();

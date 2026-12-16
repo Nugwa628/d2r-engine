@@ -151,7 +151,7 @@ impl Units for crate::map_units::UnitRegistry {
     }
     fn damage(&mut self, id: u32, skill: &str, missile: &str) -> bool {
         let Some(full) = self.units().iter().find(|u| u.id as u32 == id && u.live()).map(|u| u.id) else { return false };
-        if (skill, missile) == ("Holy Bolt", "holybolt") {
+        if (skill, missile) == ("Holy Bolt", "holybolt") && crate::skill_identity::retail(crate::classfx::holy_bolt::ID) {
             return crate::classfx::holy_bolt::damage(self, full);
         }
         if let Some(dealt) = crate::classfx::physical_stun_unit_hit(self, full, skill, missile) { return dealt; }
@@ -683,7 +683,8 @@ pub fn cold_on() -> bool {
 
 /// Missile vs unit for skill `skill_id`: ON unless `D2R_CAST_UNITS=0` or the skill's hits are owned elsewhere.
 pub fn units_on(skill_id: u32) -> bool {
-    !OWNED_ELSEWHERE.contains(&skill_id) && std::env::var("D2R_CAST_UNITS").map_or(true, |v| v != "0")
+    !(crate::skill_identity::retail(skill_id) && OWNED_ELSEWHERE.contains(&skill_id))
+        && std::env::var("D2R_CAST_UNITS").map_or(true, |v| v != "0")
 }
 
 impl UnitFlight {
@@ -835,7 +836,8 @@ impl UnitFlight {
         let frame0 = *self.frame0.get_or_insert(spawn_frame);
         let due = (age_s.max(0.0) * FRAMES_PER_SECOND as f32 + 1e-4).floor() as u32;
         let mut out = Vec::new();
-        let holy_bolt = crate::classfx::holy_bolt::bolt_flight(self.skill_id, &self.row);
+        let holy_bolt = crate::skill_identity::retail(self.skill_id)
+            && crate::classfx::holy_bolt::bolt_flight(self.skill_id, &self.row);
         while !self.done && self.ticks < due {
             let mut list = if holy_bolt { units.holy_bolt_targets() } else { units.targets() };
             if let Ok(j) = JUST_HIT.lock() {
@@ -979,6 +981,7 @@ impl UnitFlight {
             if range_end
                 && !self.done
                 && self.row.always_explode
+                && crate::skill_identity::retail(self.skill_id)
                 && matches!(self.skill_id, 16 | 27 | 31)
             {
                 let hit = hit_result(&self.row, EndKind::RangeEnd);

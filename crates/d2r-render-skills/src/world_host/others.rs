@@ -1142,7 +1142,10 @@ impl Others {
             let Some((look, actor)) = unit.actor.as_ref() else { continue };
             let is_paladin = actor.set().entity == crate::classfx::holy_shield::visual::ENTITY;
             let has_shield = look.items.iter().any(|item| item.slot == 7 || item.socket == "shield_attach");
-            let confirmed = is_paladin && has_shield && crate::classfx::holy_shield::is_confirmed(id);
+            let confirmed = is_paladin
+                && has_shield
+                && crate::skill_identity::retail(crate::classfx::holy_shield::ID)
+                && crate::classfx::holy_shield::is_confirmed(id);
             if confirmed {
                 active_ids.insert(id);
                 let part = self.holy_shields.entry(id).or_default();

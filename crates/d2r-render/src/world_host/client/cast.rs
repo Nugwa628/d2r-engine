@@ -251,7 +251,8 @@ impl Player {
     /// when a class/weapon family has no dedicated SC record.
     pub(super) fn spell_cycle_s(&self, class: u8, skill: u32, family: &str, fcr: Option<u32>) -> Option<f32> {
         let all_casters = all_caster_fcr_cadence_on();
-        if !all_casters && (skill != crate::classfx::teleport::ID || !teleport_timing_on()) {
+        let retail_teleport = d2r_assets::skill_identity::retail(skill) && skill == crate::classfx::teleport::ID;
+        if !all_casters && (!retail_teleport || !teleport_timing_on()) {
             return None;
         }
         let modes = self.modes.as_ref()?;
@@ -300,14 +301,15 @@ impl Player {
 
     /// ord26 addendum + Round 53 addendum: classic AnimData SC timing for any class/skill/weapon family at live FCR.
     pub(super) fn spell_timing(&self, class: u8, skill: u32, family: &str, fcr: Option<u32>) -> Option<crate::attack::SpellTiming> {
+        let retail = d2r_assets::skill_identity::retail(skill);
         let timed = all_caster_fcr_cadence_on()
-            || (skill == crate::classfx::fire_bolt::ID && crate::classfx::fire_bolt::on())
-            || (skill == crate::classfx::fire_ball::ID && fcr.is_some() && crate::classfx::fire_ball::on())
-            || (skill == crate::classfx::teleport::ID && teleport_timing_on());
+            || (retail && skill == crate::classfx::fire_bolt::ID && crate::classfx::fire_bolt::on())
+            || (retail && skill == crate::classfx::fire_ball::ID && fcr.is_some() && crate::classfx::fire_ball::on())
+            || (retail && skill == crate::classfx::teleport::ID && teleport_timing_on());
         if !timed
-            || (skill == crate::classfx::fire_bolt::ID && !crate::classfx::fire_bolt::on())
-            || (skill == crate::classfx::fire_ball::ID && !crate::classfx::fire_ball::on())
-            || (skill == crate::classfx::teleport::ID && !teleport_timing_on())
+            || (retail && skill == crate::classfx::fire_bolt::ID && !crate::classfx::fire_bolt::on())
+            || (retail && skill == crate::classfx::fire_ball::ID && !crate::classfx::fire_ball::on())
+            || (retail && skill == crate::classfx::teleport::ID && !teleport_timing_on())
         {
             return None;
         }
@@ -443,9 +445,10 @@ impl Player {
             // A thrown Fulminating Potion needs both sound and clip. Throw (skill 2, plrmode TH,
             // empty skills.txt charclass) is no Sorceress row either; it plays the TH clip of her weapon family, timed by
             // the attack rate as A1 (D2MOO `gaPlayerModesAnimModulators`). Off: `D2R_AVATAR_THROW=0`.
+            let retail_skill = d2r_assets::skill_identity::retail(c.skill);
             let generic_mode = match c.skill {
-                crate::attack::ATTACK => Some(crate::attack::ATTACK_MODE),
-                crate::attack::THROW if avatar_throw_on() => Some(crate::attack::THROW_MODE),
+                crate::attack::ATTACK if retail_skill => Some(crate::attack::ATTACK_MODE),
+                crate::attack::THROW if retail_skill && avatar_throw_on() => Some(crate::attack::THROW_MODE),
                 _ => None,
             };
             if let Some(mode) = generic_mode
@@ -462,7 +465,7 @@ impl Player {
                 }
                 match result {
                     Ok(line) => {
-                        if c.skill == crate::attack::THROW {
+                        if retail_skill && c.skill == crate::attack::THROW {
                             // The held throwing potion's
                             // flight and range-end hit (classfx::throw), created at the TH mode's classic action
                             // time (SrvDo003 runs at the mode's action frame), else the clip's HD release point.
