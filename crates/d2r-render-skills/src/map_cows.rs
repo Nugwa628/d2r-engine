@@ -4502,6 +4502,9 @@ pub(crate) fn test_load_summon_clips(read: &dyn Fn(&str) -> std::result::Result<
 }
 
 #[cfg(test)]
+mod mod_kind_census_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
