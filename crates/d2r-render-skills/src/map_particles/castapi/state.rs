@@ -311,6 +311,7 @@ pub fn plan_of_buff(b: &BuffPlan) -> MissilePlan {
         entity: o.definition.clone(),
         program: o.program.clone(),
         offset: o.offset,
+        programs: Vec::new(),
         track_transition: None,
         subs: Vec::new(),
         caster: None,

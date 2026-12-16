@@ -193,6 +193,7 @@ fn catalogue(read: Read, native: bool) -> impl Iterator<Item = (u32, Result<Miss
                 entity,
                 program,
                 offset,
+                programs: Vec::new(),
                 track_transition: None,
                 subs: Vec::new(),
                 caster: None,

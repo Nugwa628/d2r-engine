@@ -1803,6 +1803,7 @@ pub mod stencil_mesh; // Original Diablo_Stencil_Mesh receiver and PopcornStenci
 pub use d2r_render_scene::map_particles::*;
 pub mod live_particles;
 pub mod diablo;
+pub(crate) mod entity_vfx;
 pub mod cast;
 pub mod castapi; // castapi: one file per castable skill (registry)
 pub mod aura_turn; // aura-turn 1212: the classic aura turn for every tagged aura overlay (D2R_AURA_TURN_ALL=0 off)

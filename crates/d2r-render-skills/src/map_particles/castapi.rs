@@ -644,6 +644,10 @@ pub fn take_summon_events() -> Vec<SummonEvent> {
 pub trait EffectMotion: Send + Sync {
     fn path(&self, t: f32) -> ([f32; 3], [f32; 3]);
     fn speed_at(&self, t: f32) -> f32;
+    /// Uniform spatial scale applied to the effect owner at unit age `t` (s). Default: `1.0`.
+    fn scale_at(&self, _t: f32) -> f32 {
+        1.0
+    }
     /// Advance a live path before the renderer and any generic collision consumer sample it.
     fn advance_to(&self, _age: f32) {}
     /// Full owner rotation (quaternion x, y, z, w) at age `t` for bone-attached units; None = the heading of `path`.
@@ -752,6 +756,73 @@ impl EffectMotion for Fixed {
     }
 }
 
+/// Motion wrapper that multiplies an inner `EffectMotion`'s `scale_at` by a uniform scale factor.
+#[derive(Clone)]
+pub struct Scaled {
+    pub inner: Arc<dyn EffectMotion>,
+    pub scale: f32,
+}
+
+impl EffectMotion for Scaled {
+    fn scale_at(&self, t: f32) -> f32 {
+        self.inner.scale_at(t) * self.scale
+    }
+    fn path(&self, t: f32) -> ([f32; 3], [f32; 3]) {
+        self.inner.path(t)
+    }
+    fn speed_at(&self, t: f32) -> f32 {
+        self.inner.speed_at(t)
+    }
+    fn advance_to(&self, age: f32) {
+        self.inner.advance_to(age)
+    }
+    fn rotation_at(&self, t: f32) -> Option<[f32; 4]> {
+        self.inner.rotation_at(t)
+    }
+    fn warps_with_player(&self) -> bool {
+        self.inner.warps_with_player()
+    }
+    fn host_float3_at(&self, t: f32) -> Option<(&'static str, [f32; 3], u32)> {
+        self.inner.host_float3_at(t)
+    }
+    fn live_range_s(&self) -> Option<f32> {
+        self.inner.live_range_s()
+    }
+    fn aura_turn(&self) -> Option<super::aura_turn::AuraTag> {
+        self.inner.aura_turn()
+    }
+    fn object_context(&self) -> bool {
+        self.inner.object_context()
+    }
+    fn frames(&self, t: f32, frames: &mut [super::ParticleFrame]) {
+        self.inner.frames(t, frames)
+    }
+    fn frames_indexed(&self, t: f32, frames: &mut [(usize, super::ParticleFrame)]) {
+        self.inner.frames_indexed(t, frames)
+    }
+    fn end_s(&self) -> Option<f32> {
+        self.inner.end_s()
+    }
+    fn range_end(&self) -> Option<f32> {
+        self.inner.range_end()
+    }
+    fn host_int_at(&self, t: f32) -> Option<(&'static str, i32)> {
+        self.inner.host_int_at(t)
+    }
+    fn host_float_at(&self, t: f32) -> Option<(&'static str, f32)> {
+        self.inner.host_float_at(t)
+    }
+    fn unit_steps(&self) -> Option<super::hitend::UnitSteps> {
+        self.inner.unit_steps()
+    }
+    fn residence_s(&self) -> Option<f32> {
+        self.inner.residence_s()
+    }
+    fn ground_y(&self) -> Option<f32> {
+        self.inner.ground_y()
+    }
+}
+
 /// One program instance created by a cast.
 #[derive(Clone)]
 pub struct EffectUnit {
@@ -841,6 +912,53 @@ pub fn unit_sub(plan: MissilePlan) -> super::cast::SubPlan {
 mod tests {
     use super::*;
     use super::super::cast::ADMITTED;
+
+    #[test]
+    fn basic_motion_has_unit_scale() {
+        let dir = [1.0, 0.0, 0.0];
+        assert_eq!(Straight { dir, speed: 2.0, range_s: 3.0 }.scale_at(0.5), 1.0);
+        assert_eq!(Fixed { dir }.scale_at(0.5), 1.0);
+    }
+
+    #[test]
+    fn nested_scales_preserve_motion_and_owner_properties() {
+        struct Motion;
+        impl EffectMotion for Motion {
+            fn path(&self, t: f32) -> ([f32; 3], [f32; 3]) {
+                ([t, 0.0, 0.0], [1.0, 0.0, 0.0])
+            }
+            fn speed_at(&self, _t: f32) -> f32 {
+                1.0
+            }
+            fn scale_at(&self, t: f32) -> f32 {
+                1.0 + t
+            }
+            fn rotation_at(&self, _t: f32) -> Option<[f32; 4]> {
+                Some([0.0, 1.0, 0.0, 0.0])
+            }
+            fn warps_with_player(&self) -> bool {
+                true
+            }
+            fn ground_y(&self) -> Option<f32> {
+                Some(-3.0)
+            }
+            fn host_float_at(&self, t: f32) -> Option<(&'static str, f32)> {
+                Some(("age", t))
+            }
+        }
+        let t = 0.5;
+        let scaled = Scaled { inner: Arc::new(Motion), scale: 2.0 };
+        assert_eq!(scaled.scale_at(t), 3.0);
+        let nested = Scaled { inner: Arc::new(scaled), scale: 2.5 };
+        assert_eq!(nested.scale_at(t), 7.5);
+        assert_eq!(nested.path(t), Motion.path(t));
+        assert_eq!(nested.speed_at(t), Motion.speed_at(t));
+        assert_eq!(nested.rotation_at(t), Motion.rotation_at(t));
+        assert!(nested.warps_with_player());
+        assert_eq!(nested.ground_y(), Motion.ground_y());
+        assert_eq!(nested.host_float_at(t), Motion.host_float_at(t));
+    }
+
     #[test]
     fn registry_lists_the_built_in_skills_once() {
         let mut ids: Vec<u32> = REGISTRY.iter().map(|k| k.id()).collect();

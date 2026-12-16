@@ -105,6 +105,7 @@ fn ground_plan(read: Read, map: &serde_json::Value, rows: &[BTreeMap<String, Str
         entity,
         program,
         offset,
+        programs: Vec::new(),
         track_transition: None,
         subs: Vec::new(),
         caster: None,

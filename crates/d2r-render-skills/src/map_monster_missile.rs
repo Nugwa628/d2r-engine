@@ -1761,7 +1761,7 @@ mod draw {
                         let (entity,program,offset,track_transition)=crate::map_particles::cast::entity_program(read,map,&name.replace(' ', "_"),name)?;
                         let range_frames=if *name=="plague vines trail" {100+25*level}else{int(m,"Range").ok_or("stationary missile range unavailable")?};
                         MissilePlan {skill:key,skill_name:name.to_string(),creation:Creation::Single,missile:name.to_string(),vel:0,subtiles_per_frame:0.,speed_world_per_s:0.,
-                            range_frames:range_frames as f32,accel:0,light:int(m,"Light"),explosion:None,always_explode:int(m,"AlwaysExplode")==Some(1),entity,program,offset,track_transition,subs:vec![],caster:None,caster_withheld:None}
+                            range_frames:range_frames as f32,accel:0,light:int(m,"Light"),explosion:None,always_explode:int(m,"AlwaysExplode")==Some(1),entity,program,offset,programs:Vec::new(),track_transition,subs:vec![],caster:None,caster_withheld:None}
                     }else{missile_unit_plan(read, map, m, key, name, Creation::Single, 0)?};
                     let d = MissileDamage { name: name.to_string(), vel: int(m, "Vel").unwrap_or(0), vel_lev: int(m, "VelLev").unwrap_or(0), range: int(m, "Range").unwrap_or(0), lev_range: int(m, "LevRange").unwrap_or(0), ..Default::default() };
                     p.vel = missile_vel(&d, level);

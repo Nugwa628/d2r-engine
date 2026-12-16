@@ -191,6 +191,8 @@ pub struct MissilePlan {
     pub entity: String,
     /// Original program path (catalogue key).
     pub program: String,
+    /// Resolved HD entity VFX entries (`programs[0]` mirrors `program`/`offset` when populated).
+    pub(crate) programs: Vec<super::entity_vfx::EntityVfx>,
     /// Entity TransformDefinition position (unit root space).
     pub offset: [f32; 3],
     /// TrackReleasePoint `transitionTime`, if the entity declares one.
@@ -262,29 +264,15 @@ pub fn caster_plan(read: Read, s: &BTreeMap<String, String>) -> std::result::Res
         Err(e) => e,
         Ok(_) => format!("{}: unreadable", candidates[0]),
     })?;
-    let mut picks = Vec::new();
-    for e in def["entities"].as_array().into_iter().flatten() {
-        let comps: Vec<&Value> = e["components"].as_array().into_iter().flatten().collect();
-        let of = |t: &str| comps.iter().find(|c| c["type"] == t).copied();
-        let Some(vfx) = of("VfxDefinitionComponent") else { continue };
-        let Some(file) = vfx["filename"].as_str().filter(|f| !f.is_empty()) else { continue };
-        let t = of("TransformDefinitionComponent");
-        let v3 = |k: &str, d: [f32; 3]| t.map_or(d, |t| [t[k]["x"].as_f64().unwrap_or(0.) as f32, t[k]["y"].as_f64().unwrap_or(0.) as f32, t[k]["z"].as_f64().unwrap_or(0.) as f32]);
-        let q = t.map_or([0., 0., 0., 1.], |t| ["x", "y", "z", "w"].map(|c| t["orientation"][c].as_f64().unwrap_or(0.) as f32));
-        if q != [0., 0., 0., 1.] || v3("scale", [1.; 3]) != [1.; 3] {
-            return Err(format!("{definition}: entity transform rotation/scale not ported"));
-        }
-        picks.push(CasterPlan { overlay: overlay.clone(), definition: definition.clone(), program: file.to_string(), offset: v3("position", [0.; 3]), hard_kill_on_destroy: vfx["hardKillOnDestroy"].as_bool().unwrap_or(false) });
-    }
-    // The definition's hardKillOnDestroy for the end rule of a running overlay.
-    for p in &picks {
-        super::castapi::state::note_hard_kill(&p.program, p.hard_kill_on_destroy);
-    }
-    match picks.len() {
-        1 => Ok(Some(picks.remove(0))),
-        0 => Err(format!("{definition}: no program")),
-        n => Err(format!("{definition}: {n} programs, selection UNRESOLVED")),
-    }
+    let vfx = super::entity_vfx::resolve_one(&def, &definition, None)?;
+    super::castapi::state::note_hard_kill(&vfx.program, vfx.hard_kill);
+    Ok(Some(CasterPlan {
+        overlay,
+        definition,
+        program: vfx.program,
+        offset: vfx.offset,
+        hard_kill_on_destroy: vfx.hard_kill,
+    }))
 }
 impl MissilePlan {
     pub fn range_s(&self) -> f32 {
@@ -554,6 +542,7 @@ pub fn plan(read: Read, skill: u32) -> std::result::Result<MissilePlan, String> 
                         explosion: None,
                         always_explode: false,
                         entity,
+                        programs: Vec::new(),
                         program,
                         offset,
                         track_transition: None,
@@ -634,6 +623,7 @@ fn sorceress_hit_overlay_plan(
         explosion: None,
         always_explode: false,
         entity: path,
+        programs: Vec::new(),
         program,
         offset,
         track_transition: None,
@@ -691,37 +681,17 @@ fn sorceress_unit_hit_overlay(
 /// The HD entity program of a missiles.txt missile: (entity, program, entity offset, TrackReleasePoint transition).
 /// Entities whose `UnitSourceSkillFilterComponent` names another skill than `name` are skipped.
 pub fn entity_program(read: Read, map: &Value, missile: &str, name: &str) -> std::result::Result<(String, String, [f32; 3], Option<f32>), String> {
+    let (entity, vfx) = entity_vfx_one(read, map, missile, name)?;
+    Ok((entity, vfx.program, vfx.offset, vfx.track))
+}
+
+fn entity_vfx_one(read: Read, map: &Value, missile: &str, name: &str) -> std::result::Result<(String, super::entity_vfx::EntityVfx), String> {
     let entity = hd_missile(map, missile).ok_or(format!("{MISSILES_JSON} has no entry for {missile}"))?;
     let entity_path = format!("data/hd/missiles/{entity}.json");
     let def = json_of(read, &entity_path)?;
-    let mut picks = Vec::new();
-    for e in def["entities"].as_array().into_iter().flatten() {
-        let comps: Vec<&Value> = e["components"].as_array().into_iter().flatten().collect();
-        let of = |t: &str| comps.iter().find(|c| c["type"] == t).copied();
-        let Some(file) = of("VfxDefinitionComponent").and_then(|c| c["filename"].as_str()).filter(|f| !f.is_empty()) else { continue };
-        let filter = of("UnitSourceSkillFilterComponent").and_then(|c| c["sourceSkill"].as_str()).unwrap_or("");
-        if !filter.is_empty() && filter != name {
-            continue;
-        }
-        let t = of("TransformDefinitionComponent");
-        let v3 = |k: &str, d: [f32; 3]| t.map_or(d, |t| [t[k]["x"].as_f64().unwrap_or(0.) as f32, t[k]["y"].as_f64().unwrap_or(0.) as f32, t[k]["z"].as_f64().unwrap_or(0.) as f32]);
-        let q = t.map_or([0., 0., 0., 1.], |t| ["x", "y", "z", "w"].map(|c| t["orientation"][c].as_f64().unwrap_or(0.) as f32));
-        if q != [0., 0., 0., 1.] || v3("scale", [1.; 3]) != [1.; 3] {
-            return Err(format!("{entity_path}: entity transform rotation/scale not ported"));
-        }
-        let track = of("TrackReleasePointDefinitionComponent").and_then(|c| c["transitionTime"].as_f64()).map(|v| v as f32);
-        // ancients-fx 1211: the missile unit's end rule (removed with the unit when true).
-        note_missile_hard_kill(file, of("VfxDefinitionComponent").and_then(|c| c["hardKillOnDestroy"].as_bool()).unwrap_or(false));
-        picks.push((file.to_string(), v3("position", [0.; 3]), track));
-    }
-    match picks.len() {
-        1 => {
-            let (program, offset, track) = picks.remove(0);
-            Ok((entity, program, offset, track))
-        }
-        0 => Err(format!("{entity_path}: no program")),
-        n => Err(format!("{entity_path}: {n} programs for {name}, selection UNRESOLVED")),
-    }
+    let vfx = super::entity_vfx::resolve_one(&def, &entity_path, (!name.is_empty()).then_some(name))?;
+    note_missile_hard_kill(&vfx.program, vfx.hard_kill);
+    Ok((entity, vfx))
 }
 
 /// The missiles a basic missile's wall hit places: `ExplosionMissile`, and `CltHitSubMissile1` of the
@@ -754,7 +724,7 @@ pub fn hit_disc(r: i64) -> Vec<[i64; 2]> {
 /// the Range of its row is its missile clock). Listed as a [`SubRole::Unit`] so it is packed and bound at start.
 pub fn explosion_plan(read: Read, map: &Value, missiles: &[BTreeMap<String, String>], explosion: &str, skill: u32, name: &str) -> std::result::Result<MissilePlan, String> {
     let m = missiles.iter().find(|r| r.get("Missile").map(String::as_str) == Some(explosion)).ok_or(format!("missiles.txt has no row {explosion}"))?;
-    let (entity, program, offset, _) = entity_program(read, map, explosion, name)?;
+    let (entity, vfx) = entity_vfx_one(read, map, explosion, name)?;
     Ok(MissilePlan {
         skill,
         skill_name: name.to_string(),
@@ -769,9 +739,10 @@ pub fn explosion_plan(read: Read, map: &Value, missiles: &[BTreeMap<String, Stri
         explosion: None,
         always_explode: false,
         entity,
-        program,
-        offset,
+        program: vfx.program.clone(),
+        offset: vfx.offset,
         track_transition: None,
+        programs: vec![vfx],
         subs: Vec::new(),
         caster: None,
         caster_withheld: None,
@@ -787,7 +758,7 @@ pub fn missile_unit_plan(read: Read, map: &Value, m: &BTreeMap<String, String>, 
         return Err(format!("missile {missile} has no velocity"));
     }
     let range = int(m, "Range").filter(|r| *r > 0).ok_or(format!("missile {missile} has no Range"))?;
-    let (entity, program, offset, track_transition) = entity_program(read, map, &missile, &name)?;
+    let (entity, vfx) = entity_vfx_one(read, map, &missile, &name)?;
     let sub = classic_subtiles_per_frame(vel);
     Ok(MissilePlan {
         skill,
@@ -803,9 +774,10 @@ pub fn missile_unit_plan(read: Read, map: &Value, m: &BTreeMap<String, String>, 
         explosion: m.get("ExplosionMissile").filter(|v| !v.is_empty()).cloned(),
         always_explode: int(m, "AlwaysExplode") == Some(1),
         entity,
-        program,
-        offset,
-        track_transition,
+        program: vfx.program.clone(),
+        offset: vfx.offset,
+        track_transition: vfx.track,
+        programs: vec![vfx],
         subs: Vec::new(),
         caster: None,
         caster_withheld: None,
@@ -6570,7 +6542,7 @@ mod tests {
                 TickOut { units, done: frame >= 12 }
             }
         }
-        let plan = MissilePlan { skill: 57, skill_name: "Thunder Storm".into(), creation: Creation::Single, missile: "m".into(), vel: 0, subtiles_per_frame: 0.0, speed_world_per_s: 0.0, range_frames: 25.0, accel: 0, light: None, explosion: None, always_explode: false, entity: String::new(), program: "p".into(), offset: [0.0; 3], track_transition: None, subs: Vec::new(), caster: None, caster_withheld: None };
+        let plan = MissilePlan { skill: 57, skill_name: "Thunder Storm".into(), creation: Creation::Single, missile: "m".into(), vel: 0, subtiles_per_frame: 0.0, speed_world_per_s: 0.0, range_frames: 25.0, accel: 0, light: None, explosion: None, always_explode: false, entity: String::new(), programs: Vec::new(), program: "p".into(), offset: [0.0; 3], track_transition: None, subs: Vec::new(), caster: None, caster_withheld: None };
         let cast = CastInput { origin: [1.0, 0.0, 2.0], target: [1.0, 0.0, 9.0], facing: [0.0, 0.0, 1.0], release: Release { time: 0.25, bone: "x".into(), offset: [0.0; 3] }, release_rel: None, clip: "c".into(), clip_s: 1.0, caster: None, grid: None };
         let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
         let mut t = Ticking { skill: 57, pending: PendingCast { avatar: AvatarId::Sorceress, skill: 57, origin: cast.origin, target: cast.target, release_delay_s: 0.25 }, name: "Thunder Storm".into(), avatar: AvatarId::Sorceress, other: None, caster_pos: cast.origin, plan, cast, ticker: Box::new(Every5 { seen: seen.clone() }), start: None, done: 0, units: 0, caster_active: false, held_since: None, clipped: false };
@@ -6605,7 +6577,7 @@ mod tests {
                 TickOut::default()
             }
         }
-        let plan = MissilePlan { skill: 41, skill_name: "Inferno".into(), creation: Creation::Single, missile: "m".into(), vel: 0, subtiles_per_frame: 0.0, speed_world_per_s: 0.0, range_frames: 25.0, accel: 0, light: None, explosion: None, always_explode: false, entity: String::new(), program: "p".into(), offset: [0.0; 3], track_transition: None, subs: Vec::new(), caster: None, caster_withheld: None };
+        let plan = MissilePlan { skill: 41, skill_name: "Inferno".into(), creation: Creation::Single, missile: "m".into(), vel: 0, subtiles_per_frame: 0.0, speed_world_per_s: 0.0, range_frames: 25.0, accel: 0, light: None, explosion: None, always_explode: false, entity: String::new(), programs: Vec::new(), program: "p".into(), offset: [0.0; 3], track_transition: None, subs: Vec::new(), caster: None, caster_withheld: None };
         let cast = CastInput { origin: [0.0; 3], target: [0.0, 0.0, 5.0], facing: [0.0, 0.0, 1.0], release: Release { time: 0.0, bone: "x".into(), offset: [0.0; 3] }, release_rel: None, clip: "c".into(), clip_s: 1.0, caster: None, grid: None };
         let rec = std::sync::Arc::new(Mutex::new(Vec::new()));
         let pending = PendingCast { avatar: AvatarId::Sorceress, skill: 41, origin: cast.origin, target: cast.target, release_delay_s: 0.0 };
@@ -6997,7 +6969,7 @@ mod tests {
     /// (e < Param1 6, e % Param2 2 == 0), the first before the first step; no change after (terminal trace43).
     #[test]
     fn frozen_orb_nova_turns() {
-        let unit = |m: &str| MissilePlan { skill: 64, skill_name: "x".into(), creation: Creation::Single, missile: m.into(), vel: 24, subtiles_per_frame: 1.125, speed_world_per_s: 56.25, range_frames: 25.0, accel: 0, light: None, explosion: None, always_explode: true, entity: String::new(), program: m.into(), offset: [0.0; 3], track_transition: None, subs: Vec::new(), caster: None, caster_withheld: None };
+        let unit = |m: &str| MissilePlan { skill: 64, skill_name: "x".into(), creation: Creation::Single, missile: m.into(), vel: 24, subtiles_per_frame: 1.125, speed_world_per_s: 56.25, range_frames: 25.0, accel: 0, light: None, explosion: None, always_explode: true, entity: String::new(), programs: Vec::new(), program: m.into(), offset: [0.0; 3], track_transition: None, subs: Vec::new(), caster: None, caster_withheld: None };
         let mut p = unit("orb");
         p.subs.push(SubPlan { role: SubRole::EndRing { every: 16, turn: Some((6, 2)) }, plan: unit("nova") });
         let t = orb_tracks(&p, [0.0, 0.0, 1.0]);

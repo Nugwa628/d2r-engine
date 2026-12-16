@@ -123,6 +123,7 @@ pub(crate) fn plans(
                     entity,
                     program,
                     offset,
+                    programs: Vec::new(),
                     track_transition: None,
                     subs: Vec::new(),
                     caster: None,

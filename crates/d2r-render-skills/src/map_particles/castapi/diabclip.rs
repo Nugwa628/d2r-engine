@@ -223,6 +223,7 @@ pub fn clip_plan(skill: u32, name: &str, program: &str, clip_s: f32) -> MissileP
         entity: String::new(),
         program: program.into(),
         offset: [0.0; 3],
+        programs: Vec::new(),
         track_transition: None,
         subs: Vec::new(),
         caster: None,

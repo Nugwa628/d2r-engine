@@ -606,6 +606,7 @@ pub fn caster_only_plan(read: Read, k: &CasterOnly) -> Result<MissilePlan, Strin
         entity: String::new(),
         program: String::new(),
         offset: [0.0; 3],
+        programs: Vec::new(),
         track_transition: None,
         subs: Vec::new(),
         caster: Some(caster),

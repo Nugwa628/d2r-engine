@@ -253,6 +253,7 @@ pub(super) fn row_plan(read: Read, map: &Value, m: &BTreeMap<String, String>, ke
         entity,
         program,
         offset,
+        programs: Vec::new(),
         track_transition: None,
         subs: Vec::new(),
         caster: None,

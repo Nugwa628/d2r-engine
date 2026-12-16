@@ -128,6 +128,7 @@ fn row_plan(read: Read, t: &Tables, missile: &str, skill: u32, skill_name: &str)
         entity,
         program,
         offset,
+        programs: Vec::new(),
         track_transition: None,
         subs: Vec::new(),
         caster: None,

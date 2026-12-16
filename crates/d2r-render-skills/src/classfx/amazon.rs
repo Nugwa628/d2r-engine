@@ -760,6 +760,7 @@ fn empty_plan(skill: u32, name: &str, missile: &str) -> MissilePlan {
         entity: String::new(),
         program: String::new(),
         offset: [0.0; 3],
+        programs: Vec::new(),
         track_transition: None,
         subs: Vec::new(),
         caster: None,

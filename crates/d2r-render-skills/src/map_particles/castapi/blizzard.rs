@@ -342,6 +342,7 @@ pub fn row_plan(u: &BlizzardMissile) -> MissilePlan {
         entity: u.entity.clone(),
         program: u.program.clone(),
         offset: [0.0; 3],
+        programs: Vec::new(),
         track_transition: None,
         subs: Vec::new(),
         caster: None,

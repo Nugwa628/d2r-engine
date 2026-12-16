@@ -293,6 +293,7 @@ mod tests {
             range_frames: 40.,
             accel: 0,
             offset: [0., 4., -3.],
+            programs: Vec::new(),
             light: None,
             always_explode: false,
             explosion: Some("bonespearexplode".into()),

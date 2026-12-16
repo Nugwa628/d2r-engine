@@ -107,6 +107,7 @@ pub fn blaze_plan(read: Read, skill: u32, name: &str) -> std::result::Result<(Mi
         entity,
         program,
         offset,
+        programs: Vec::new(),
         track_transition: None,
         subs: Vec::new(),
         caster: None,

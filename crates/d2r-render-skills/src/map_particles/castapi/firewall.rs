@@ -214,6 +214,7 @@ pub fn flame_plan(skill: u32, name: &str, t: &FireWallTables) -> MissilePlan {
         entity: t.entity.clone(),
         program: t.program.clone(),
         offset: t.offset,
+        programs: Vec::new(),
         track_transition: None,
         subs: Vec::new(),
         caster: None,

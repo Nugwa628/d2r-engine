@@ -790,6 +790,7 @@ pub fn impact_plan(skill: u32, skill_name: &str, program: &str) -> MissilePlan {
         entity: TARGET_OVERLAY.to_string(),
         program: program.to_string(),
         offset: [0.0; 3],
+        programs: Vec::new(),
         track_transition: None,
         subs: Vec::new(),
         caster: None,
