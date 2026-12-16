@@ -343,10 +343,10 @@ pub enum WireNames {
     FileIndex { quality: u8, index: u8 },
     /// Magic: the 11-bit prefix (counted from the first magicprefix record) and suffix; 0 = none.
     Magic { prefix: u16, suffix: u16 },
-    /// Rare and crafted: the two 8-bit rare name ids (1-based into raresuffix, then rareprefix).
-    Rare { prefix: u8, suffix: u8 },
-    /// Tempered: the two 8-bit name ids (their table is not identified).
-    Tempered { prefix: u8, suffix: u8 },
+    /// Rare and crafted: the two rare name ids (1-based into raresuffix, then rareprefix).
+    Rare { prefix: u16, suffix: u16 },
+    /// Tempered: the two name ids (their table is not identified).
+    Tempered { prefix: u16, suffix: u16 },
 }
 
 /// The runeword field of one item instance.
@@ -1320,7 +1320,7 @@ impl ItemCatalog {
 
     /// A rare name record by its 1-based id into the raresuffix, then rareprefix records
     /// (`DATATBLS_GetRareAffixTxtRecord`); `None` for 0, past the end, or when one of the two was not read.
-    pub fn rare_affix(&self, id: u8) -> Option<&AffixEntry> {
+    pub fn rare_affix(&self, id: u16) -> Option<&AffixEntry> {
         usize::from(id).checked_sub(1).and_then(|i| self.rare.get(i))
     }
 
@@ -1404,8 +1404,8 @@ impl ItemCatalog {
                 done(r, None, format!("magic: prefix {prefix} / suffix {suffix} ({format})"))
             }
             WireNames::Rare { prefix, suffix } => {
-                let p = affix_part("rare prefix", prefix.into(), self.rare_affix(prefix), AffixTable::RarePrefix);
-                let s = affix_part("rare suffix", suffix.into(), self.rare_affix(suffix), AffixTable::RareSuffix);
+                let p = affix_part("rare prefix", prefix, self.rare_affix(prefix), AffixTable::RarePrefix);
+                let s = affix_part("rare suffix", suffix, self.rare_affix(suffix), AffixTable::RareSuffix);
                 let r = p.and_then(|p| s.and_then(|s| self.compose(RARE_FORMAT, &[p, s])));
                 done(r, base_line(), format!("rare / crafted: rare names {prefix} + {suffix} ({RARE_FORMAT})"))
             }
