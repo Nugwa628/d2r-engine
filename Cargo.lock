@@ -515,6 +515,7 @@ name = "d2r-map"
 version = "0.1.0"
 dependencies = [
  "byteorder",
+ "d2-mod",
  "d2r-animation",
  "d2r-assets",
  "d2r-quality",

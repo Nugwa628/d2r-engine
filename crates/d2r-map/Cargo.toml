@@ -21,3 +21,4 @@ d2r-animation = { path = "../d2r-animation" }
 
 [dev-dependencies]
 png.workspace = true
+d2-mod.workspace = true
