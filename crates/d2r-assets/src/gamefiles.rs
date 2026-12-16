@@ -1169,26 +1169,92 @@ mod overlay_tests {
     }
 
     #[cfg(unix)]
+    fn tree(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("asset-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("files")).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn symlink_escapes_are_excluded_and_rechecked_on_read() {
+    fn contained_symlinks_are_followed_and_rechecked_on_read() {
         use std::os::unix::fs::symlink;
         let g = session();
-        let dir = std::env::temp_dir().join(format!("asset-links-{}", std::process::id()));
+        let dir = tree("contained");
         let files = dir.join("files");
-        fs::create_dir_all(&files).unwrap();
+        fs::create_dir_all(files.join("real")).unwrap();
+        fs::write(files.join("real/data.bin"), b"inside").unwrap();
+        symlink(files.join("real"), files.join("dir-link")).unwrap();
+        symlink("real/data.bin", files.join("file-link")).unwrap();
+        g.mount_overlays(&[root(files.clone(), 0, 0, 0)]).unwrap();
+        for name in ["data/ui/real/data.bin", "data/ui/dir-link/data.bin", "data/ui/file-link"] {
+            assert_eq!(g.read(name).unwrap(), b"inside", "{name}");
+        }
         let outside = dir.join("outside");
         fs::write(&outside, b"private").unwrap();
-        symlink(&outside, files.join("link")).unwrap();
-        symlink(&dir, files.join("back")).unwrap();
-        let original = files.join("original");
-        fs::write(&original, b"safe").unwrap();
+        fs::remove_file(files.join("file-link")).unwrap();
+        symlink(&outside, files.join("file-link")).unwrap();
+        assert_eq!(g.read_io("data/ui/file-link").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(g.content_key("data/ui/file-link").is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escaping_symlinks_and_cycles_are_rejected_without_a_partial_mount() {
+        use std::os::unix::fs::symlink;
+        let dir = tree("rejected");
+        let files = dir.join("files");
+        fs::write(files.join("ok.bin"), b"ok").unwrap();
+        fs::write(dir.join("outside"), b"private").unwrap();
+        fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        let cases: [(&str, &str, &str); 4] = [
+            ("file-escape", "../outside", "outside overlay root"),
+            ("dir-escape", "../elsewhere", "outside overlay root"),
+            ("self-cycle", ".", "cycle"),
+            ("parent-cycle", "sub/..", "cycle"),
+        ];
+        for (name, target, expected) in cases {
+            let g = session();
+            fs::create_dir_all(files.join("sub")).unwrap();
+            let link = files.join(name);
+            symlink(target, &link).unwrap();
+            let err = g.mount_overlays(&[root(files.clone(), 0, 0, 0)]).unwrap_err();
+            assert!(err.0.contains(expected), "{name}: {}", err.0);
+            assert!(!g.contains("data/ui/ok.bin"), "{name}: nothing mounted");
+            fs::remove_file(link).unwrap();
+        }
+        let g = session();
         g.mount_overlays(&[root(files, 0, 0, 0)]).unwrap();
-        assert!(!g.contains("data/ui/link"));
-        assert!(!g.contains("data/ui/back/outside"));
-        fs::rename(&original, dir.join("saved")).unwrap();
-        symlink(outside, original).unwrap();
-        assert_eq!(g.read_io("data/ui/original").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        assert!(g.content_key("data/ui/original").is_none());
+        assert_eq!(g.read("data/ui/ok.bin").unwrap(), b"ok");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn case_folded_duplicates_within_one_root_are_rejected_but_roots_still_override() {
+        use std::os::unix::fs::symlink;
+        let dir = tree("duplicates");
+        let files = dir.join("files");
+        fs::write(files.join("Dup.bin"), b"one").unwrap();
+        fs::write(files.join("dup.BIN"), b"two").unwrap();
+        let g = session();
+        let err = g.mount_overlays(&[root(files.clone(), 0, 0, 0)]).unwrap_err();
+        assert!(err.0.contains("ambiguous") && err.0.contains("data/ui/dup.bin"), "{}", err.0);
+        assert!(!g.contains("data/ui/dup.bin"));
+
+        fs::remove_file(files.join("dup.BIN")).unwrap();
+        symlink("Dup.bin", files.join("DUP.bin")).unwrap();
+        assert!(session().mount_overlays(&[root(files.clone(), 0, 0, 0)]).is_err(), "a link repeating a name is ambiguous too");
+        fs::remove_file(files.join("DUP.bin")).unwrap();
+
+        let other = dir.join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("DUP.BIN"), b"two").unwrap();
+        let g = session();
+        g.mount_overlays(&[root(files, 0, 0, 0), root(other, 1, 1, 0)]).unwrap();
+        assert_eq!(g.read("data/ui/dup.bin").unwrap(), b"two");
         fs::remove_dir_all(dir).unwrap();
     }
 }

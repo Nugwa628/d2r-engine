@@ -283,33 +283,60 @@ pub(crate) fn overlay_index(roots: &[d2_mod::ResolvedAssetOverlay]) -> crate::Re
         } else {
             d2_mod::normalize_virtual_asset_path(&overlay.virtual_prefix).map_err(|e| crate::Error(e.to_string()))?
         };
-        let io_error = |e| crate::Error(format!("asset overlay {}: {e}", overlay.dir.display()));
-        let root: std::sync::Arc<Path> = overlay.dir.canonicalize().map_err(io_error)?.into();
-        let mut dirs = vec![root.to_path_buf()];
-        while let Some(dir) = dirs.pop() {
-            let mut entries = std::fs::read_dir(dir).map_err(io_error)?
-                .collect::<std::io::Result<Vec<_>>>().map_err(io_error)?;
-            entries.sort_by_key(|e| e.file_name());
-            for entry in entries {
-                let kind = entry.file_type().map_err(io_error)?;
-                if kind.is_symlink() {
-                    continue;
-                }
-                let path = entry.path();
-                if !path.canonicalize().map_err(io_error)?.starts_with(&root) {
-                    return Err(crate::Error(format!("{} outside overlay root", path.display())));
-                }
-                if kind.is_dir() {
-                    dirs.push(path);
-                } else if kind.is_file() {
-                    let relative = path.strip_prefix(&root).unwrap().to_str()
-                        .ok_or_else(|| crate::Error(format!("invalid UTF-8 asset path {}", path.display())))?;
-                    let name = d2_mod::normalize_virtual_asset_path(&format!("{prefix}/{relative}"))
-                        .map_err(|e| crate::Error(e.to_string()))?;
-                    files.insert(name, OverlayFile { root: root.clone(), path });
+        let error = |e: &dyn std::fmt::Display| crate::Error(format!("asset overlay {}: {e}", overlay.dir.display()));
+        let root: std::sync::Arc<Path> = overlay.dir.canonicalize().map_err(|e| error(&e))?.into();
+        let start = root.to_path_buf();
+        let mut walk = OverlayWalk { root, prefix, ancestors: Vec::new(), found: OverlayIndex::new() };
+        walk.dir(&start, "").map_err(|e| error(&e.0))?;
+        // Later roots override earlier ones; only names inside one root must be unique.
+        files.extend(walk.found);
+    }
+    Ok(files)
+}
+
+struct OverlayWalk {
+    root: std::sync::Arc<Path>,
+    prefix: String,
+    ancestors: Vec<PathBuf>,
+    found: OverlayIndex,
+}
+
+impl OverlayWalk {
+    /// Follows symlinks that stay inside the root; an escaping link, a link cycle or a repeated normalized name is an error.
+    fn dir(&mut self, dir: &Path, relative: &str) -> crate::Result<()> {
+        let canonical = self.contained(dir)?;
+        if self.ancestors.contains(&canonical) {
+            return Err(crate::Error(format!("{} is a directory symlink cycle", dir.display())));
+        }
+        self.ancestors.push(canonical);
+        let io_error = |e: std::io::Error| crate::Error(format!("{}: {e}", dir.display()));
+        let mut entries = std::fs::read_dir(dir).map_err(io_error)?.collect::<std::io::Result<Vec<_>>>().map_err(io_error)?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let name = entry.file_name().into_string().map_err(|_| crate::Error(format!("invalid UTF-8 asset path {}", path.display())))?;
+            let relative = if relative.is_empty() { name } else { format!("{relative}/{name}") };
+            let kind = std::fs::metadata(&path).map_err(|e| crate::Error(format!("{}: {e}", path.display())))?;
+            if kind.is_dir() {
+                self.dir(&path, &relative)?;
+            } else if kind.is_file() {
+                self.contained(&path)?;
+                let name = d2_mod::normalize_virtual_asset_path(&format!("{}/{relative}", self.prefix)).map_err(|e| crate::Error(e.to_string()))?;
+                let file = OverlayFile { root: self.root.clone(), path };
+                if let Some(first) = self.found.insert(name.clone(), file) {
+                    return Err(crate::Error(format!("{name} is ambiguous: {} and {}", first.path.display(), self.found[&name].path.display())));
                 }
             }
         }
+        self.ancestors.pop();
+        Ok(())
     }
-    Ok(files)
+
+    fn contained(&self, path: &Path) -> crate::Result<PathBuf> {
+        let canonical = path.canonicalize().map_err(|e| crate::Error(format!("{}: {e}", path.display())))?;
+        if !canonical.starts_with(&self.root) {
+            return Err(crate::Error(format!("{} outside overlay root", path.display())));
+        }
+        Ok(canonical)
+    }
 }

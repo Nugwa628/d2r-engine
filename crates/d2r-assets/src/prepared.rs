@@ -627,6 +627,9 @@ fn write_keys(dir: &Path, keys: &BTreeMap<String, Option<String>>) {
     }
 }
 
+/// Per search: (dependency kind, output digest) -> whether live (`None` while being checked).
+type LiveMemo = HashMap<(String, String), Option<bool>>;
+
 enum ValidLoc {
     Disk(PathBuf),
     Bundle(String, BTreeMap<String, Vec<u8>>),
@@ -865,22 +868,96 @@ impl Cache {
         Ok(None)
     }
 
-    fn dependency_changed_value(&self, v: &Value) -> Result<Option<String>> {
+    fn dependency_changed_value(&self, v: &Value, source: &dyn GameSource, live: &mut LiveMemo) -> Result<Option<String>> {
         for i in v["inputs"].as_array().into_iter().flatten() {
             let (Some(k), Some(d)) = (i[0].as_str(), i[2].as_str()) else { continue };
             if let Some(dep) = k.strip_prefix("prep:") {
-                match self.ready.lock().unwrap().get(dep) {
-                    Some(e) if self.entry_digest(e) == d => {}
-                    Some(_) => return Ok(Some(format!("prepared input changed: {dep}"))),
-                    None => {
-                        if !self.dependency_on_disk(dep, d) {
-                            return Ok(Some(format!("prepared input changed: {dep}")));
-                        }
-                    }
+                if let Some(why) = self.dependency_stale(dep, d, source, live)? {
+                    return Ok(Some(why));
                 }
             }
         }
         Ok(None)
+    }
+
+    /// Why the recorded digest `d` of dependency `dep` is unusable: no such entry, or (live sources) none whose inputs still match.
+    fn dependency_stale(&self, dep: &str, d: &str, source: &dyn GameSource, live: &mut LiveMemo) -> Result<Option<String>> {
+        let changed = || Some(format!("prepared input changed: {dep}"));
+        match self.ready.lock().unwrap().get(dep) {
+            Some(e) if self.entry_digest(e) == d => {}
+            Some(_) => return Ok(changed()),
+            // Not ensured yet in this process: let the conversion ensure it (cheap when cached).
+            None if !self.dependency_on_disk(dep, d) => return Ok(changed()),
+            None => {}
+        }
+        if source.is_live() && !self.dependency_live(dep, d, source, live)? {
+            return Ok(changed());
+        }
+        Ok(None)
+    }
+
+    /// Some entry of kind `dep` with output digest `digest` has all inputs, transitively, matching `source` now (a cycle is not live).
+    fn dependency_live(&self, dep: &str, digest: &str, source: &dyn GameSource, live: &mut LiveMemo) -> Result<bool> {
+        let memo_key = (dep.to_owned(), digest.to_owned());
+        match live.get(&memo_key) {
+            Some(Some(known)) => return Ok(*known),
+            Some(None) => return Ok(false),
+            None => {}
+        }
+        live.insert(memo_key.clone(), None);
+        let mut usable = false;
+        'entries: for (v, recorded) in self.dependency_entries(dep, digest) {
+            for i in v["inputs"].as_array().into_iter().flatten() {
+                let (Some(k), Some(s), Some(d)) = (i[0].as_str(), i[1].as_u64(), i[2].as_str()) else { continue 'entries };
+                let current = if let Some(rel) = k.strip_prefix("game:") {
+                    let cur = source.content_key(rel);
+                    if cur.is_some() && recorded.get(k) == cur.as_ref() {
+                        true
+                    } else {
+                        match source.read(rel)? {
+                            Some(b) => b.len() as u64 == s && sha256_hex(&b) == d,
+                            None => s == u64::MAX,
+                        }
+                    }
+                } else if let Some(inner) = k.strip_prefix("prep:") {
+                    self.dependency_live(inner, d, source, live)?
+                } else {
+                    false
+                };
+                if !current {
+                    continue 'entries;
+                }
+            }
+            usable = true;
+            break;
+        }
+        live.insert(memo_key, Some(usable));
+        Ok(usable)
+    }
+
+    /// ENTRY.json values and recorded content keys of the bundled and loose entries of kind `dep` with output digest `digest`.
+    fn dependency_entries(&self, dep: &str, digest: &str) -> Vec<(Value, BTreeMap<String, Option<String>>)> {
+        let prefix = format!("{dep}@");
+        let keys_of = |raw: Option<&Vec<u8>>| if self.mode == Mode::Full { BTreeMap::new() } else { raw.map(|r| parse_keys_bytes(r)).unwrap_or_default() };
+        let mut found = Vec::new();
+        if crate::prepared_bundle::enabled() {
+            for (key, _) in crate::prepared_bundle::list_prefix(&self.dir, &prefix) {
+                let Some(files) = crate::prepared_bundle::get_files(&self.dir, &key) else { continue };
+                let Some(v) = files.get(ENTRY).and_then(|t| serde_json::from_slice::<Value>(t).ok()) else { continue };
+                if value_digest(&v) == digest {
+                    found.push((v, keys_of(files.get(KEYS))));
+                }
+            }
+        }
+        let ids = std::fs::read_dir(&self.dir).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&prefix));
+        for entry in ids.flat_map(|id| std::fs::read_dir(id.path()).into_iter().flatten().flatten()) {
+            let path = entry.path();
+            let Some(v) = std::fs::read(path.join(ENTRY)).ok().and_then(|t| serde_json::from_slice::<Value>(&t).ok()) else { continue };
+            if value_digest(&v) == digest {
+                found.push((v, keys_of(std::fs::read(path.join(KEYS)).ok().as_ref())));
+            }
+        }
+        found
     }
 
     fn load_valid(&self, p: &dyn Preparer, loc: ValidLoc, t: Instant) -> Result<Entry> {
@@ -928,13 +1005,14 @@ impl Cache {
     /// The newest usable entry of `p` (bundled in `entries1204.bin` or loose on disk), or none with the first reason why not.
     fn find_valid(&self, p: &dyn Preparer, source: &dyn GameSource, n: &mut [usize; 2]) -> Result<(Option<ValidLoc>, Option<String>)> {
         let mut reason = None;
+        let mut live = LiveMemo::new();
         if crate::prepared_bundle::enabled() {
             let prefix = format!("{}/", self.identity_name(p));
             for (key, _) in crate::prepared_bundle::list_prefix(&self.dir, &prefix) {
                 let Some(files) = crate::prepared_bundle::get_files(&self.dir, &key) else { continue };
                 let r = match self.stale_bundle(p, source, &key, &files, n)? {
                     None => match files.get(ENTRY).and_then(|t| serde_json::from_slice::<Value>(t).ok()) {
-                        Some(v) => self.dependency_changed_value(&v)?,
+                        Some(v) => self.dependency_changed_value(&v, source, &mut live)?,
                         None => Some("unreadable entry".into()),
                     },
                     r => r,
@@ -947,7 +1025,7 @@ impl Cache {
         }
         for dir in self.candidates(p) {
             let r = match self.stale(p, source, &dir, n)? {
-                None => self.dependency_changed(p, source, &dir)?,
+                None => self.dependency_changed(source, &dir, &mut live)?,
                 r => r,
             };
             match r {
@@ -1047,28 +1125,12 @@ impl Cache {
         Ok(e)
     }
 
-    fn dependency_changed(&self, p: &dyn Preparer, _source: &dyn GameSource, dir: &Path) -> Result<Option<String>> {
+    fn dependency_changed(&self, source: &dyn GameSource, dir: &Path, live: &mut LiveMemo) -> Result<Option<String>> {
         let v: Value = match std::fs::read(dir.join(ENTRY)).ok().and_then(|t| serde_json::from_slice(&t).ok()) {
             Some(v) => v,
             None => return Ok(Some("unreadable entry".into())),
         };
-        for i in v["inputs"].as_array().into_iter().flatten() {
-            let (Some(k), Some(d)) = (i[0].as_str(), i[2].as_str()) else { continue };
-            if let Some(dep) = k.strip_prefix("prep:") {
-                match self.ready.lock().unwrap().get(dep) {
-                    Some(e) if self.entry_digest(e) == d => {}
-                    Some(_) => return Ok(Some(format!("prepared input changed: {dep}"))),
-                    // Not ensured yet in this process: let the conversion ensure it (cheap when cached).
-                    None => {
-                        if !self.dependency_on_disk(dep, d) {
-                            return Ok(Some(format!("prepared input changed: {dep}")));
-                        }
-                    }
-                }
-            }
-        }
-        let _ = p;
-        Ok(None)
+        self.dependency_changed_value(&v, source, live)
     }
 
     /// Some published entry of kind `dep` (any identity) has output digest `digest`. loadhash: the digest an
@@ -2443,5 +2505,63 @@ mod tests {
         assert!(!c.dependency_on_disk("test-upper", &"0".repeat(64)));
         assert!(!c.ensure(&Twice, &src).unwrap().converted, "bundled dependant cached");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A source that is live (overlays can change under it) and has no content keys.
+    struct LiveRoots(ExtractedRoots);
+    impl GameSource for LiveRoots {
+        fn read(&self, rel: &str) -> Result<Option<Arc<[u8]>>> {
+            self.0.read(rel)
+        }
+        fn label(&self) -> String {
+            "live roots".into()
+        }
+        fn is_live(&self) -> bool {
+            true
+        }
+    }
+
+    fn live_dependency_chain_follows_edited_inputs(tag: &str, bundled: bool) {
+        crate::prepared_bundle::set_thread_override_for_test(Some(bundled));
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::prepared_bundle::set_thread_override_for_test(None);
+            }
+        }
+        let _g = Guard;
+        let (root, dir, base) = fixture(tag);
+        let input = root.join("game/data/a.txt");
+        let src = LiveRoots(base);
+        let open = || Cache::open(&dir, Mode::On).unwrap();
+        let same = open();
+        assert!(same.ensure(&Twice, &src).unwrap().converted);
+        assert!(!open().ensure(&Twice, &src).unwrap().converted, "unchanged inputs stay cached");
+        assert!(!same.ensure(&Twice, &src).unwrap().converted);
+
+        std::fs::write(&input, b"def").unwrap();
+        let rebuilt = same.ensure(&Twice, &src).unwrap();
+        assert!(rebuilt.converted, "a dependant of an ensured dependency follows the edited input");
+        assert_eq!(rebuilt.read("aa").unwrap(), b"DEFDEF");
+
+        std::fs::write(&input, b"xyz").unwrap();
+        let rebuilt = open().ensure(&Twice, &src).unwrap();
+        assert!(rebuilt.converted, "a new process ensuring the dependant first follows the edited input");
+        assert_eq!(rebuilt.read("aa").unwrap(), b"XYZXYZ");
+        assert!(!open().ensure(&Twice, &src).unwrap().converted);
+
+        std::fs::write(&input, b"abc").unwrap();
+        assert_eq!(open().ensure(&Twice, &src).unwrap().read("aa").unwrap(), b"ABCABC", "an older entry of the restored input is usable again");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_disk_dependency_chain_follows_edited_inputs() {
+        live_dependency_chain_follows_edited_inputs("live-chain-disk", false);
+    }
+
+    #[test]
+    fn live_bundled_dependency_chain_follows_edited_inputs() {
+        live_dependency_chain_follows_edited_inputs("live-chain-bundle", true);
     }
 }
