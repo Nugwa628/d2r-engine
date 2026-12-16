@@ -324,8 +324,12 @@ fn apply_scale(unit: &mut EffectUnit, scale: f32) {
 pub(crate) fn entity_units(entries: &[EntityVfx], unit: EffectUnit, release_rel: Option<[f32; 3]>) -> Vec<EffectUnit> {
     let release = release_rel.or_else(|| unit.track.map(|(_, rel)| rel));
     let track = std::env::var("D2R_CAST_TRACK").map_or(true, |v| v != "0");
-    entries.iter().map(|vfx| {
+    entries.iter().enumerate().map(|(index, vfx)| {
         let mut layer = unit.clone();
+        // Only the primary layer (index 0) carries the logical missile identity for ground-contact dispatch.
+        if index > 0 {
+            layer.missile = None;
+        }
         layer.program = vfx.program.clone();
         layer.offset = vfx.offset;
         layer.track = vfx.track.filter(|&t| track && t > 0.0).zip(release);

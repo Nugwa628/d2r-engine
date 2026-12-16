@@ -494,10 +494,9 @@ impl GenericCast {
     /// contact is traced here), and its `pCltHitFunc` units follow. A unit contact calls [`Self::spawn_hit`] at the struck unit's point.
     pub fn ground_hits(&self, cast: &CastInput, units: &[EffectUnit]) -> std::result::Result<Vec<EffectUnit>, String> {
         let mut out = Vec::new();
-        let plans = self.plan.plans();
         for u in units.iter().filter(|u| u.missile_frames.is_some() && u.motion.speed_at(0.0) > 0.0) {
-            // Only the primary program of a logical missile draws its contact: its other program layers share the identity.
-            let Some(missile) = u.missile.as_deref().filter(|m| plans.iter().any(|p| p.missile.eq_ignore_ascii_case(m) && p.program == u.program)) else { continue };
+            // Only the primary layer expanded from a logical missile retains `missile: Some(..)`.
+            let Some(missile) = u.missile.as_deref() else { continue };
             let (shift, dir) = u.motion.path(u.life_s);
             let pos = [0, 1, 2].map(|i| u.anchor[i] + shift[i]);
             out.extend(self.spawn_hit(cast, missile, pos, dir, u.delay_s + u.life_s)?);
@@ -1357,34 +1356,44 @@ mod generic_host_tests {
         bolta\t310\t12\t30\t1\t3\t1\t0\tsubone\n\
         boltb\t311\t12\t30\t1\t1\t1\t0\tsubtwo\n\
         multi\t312\t12\t30\t1\t3\t1\t0\tsubone\n\
+        scaleddup\t313\t12\t30\t1\t3\t1\t0\tsubone\n\
         subone\t301\t\t20\t\t\t\t\t\n\
         subtwo\t302\t\t20\t\t\t\t\t\n";
 
-    /// `bolta` and `boltb` share one primary program; `multi` has two program layers.
+    /// `bolta` and `boltb` share one primary program; `multi` has two distinct programs; `scaleddup` reuses one program at two scales.
     fn shared_program_cast() -> GenericCast {
         let program = |name: &str| format!("data/hd/vfx/particles/test/{name}.particles");
-        let entity = |names: &[&str]| {
-            let entities: Vec<_> = names.iter().enumerate().map(|(i, n)| json!({"name": format!("e{i}"), "components": [{"type": "VfxDefinitionComponent", "filename": program(n)}]})).collect();
+        let entity = |specs: &[(&str, f32)]| {
+            let entities: Vec<_> = specs.iter().enumerate().map(|(i, (n, scale))| {
+                json!({
+                    "name": format!("e{i}"),
+                    "components": [
+                        {"type": "TransformDefinitionComponent", "scale": {"x": scale, "y": scale, "z": scale}},
+                        {"type": "VfxDefinitionComponent", "filename": program(n)}
+                    ]
+                })
+            }).collect();
             json!({"entities": entities}).to_string().into_bytes()
         };
         let files = BTreeMap::from([
             (SKILLS_TXT.to_string(), SKILLS.as_bytes().to_vec()),
             (MISSILES_TXT.to_string(), SHARED_MISSILES.as_bytes().to_vec()),
-            (MISSILES_JSON.to_string(), json!({"bolta": "ent_shared", "boltb": "ent_shared", "multi": "ent_multi", "subone": "ent_subone", "subtwo": "ent_subtwo"}).to_string().into_bytes()),
-            ("data/hd/missiles/ent_shared.json".to_string(), entity(&["shared"])),
-            ("data/hd/missiles/ent_multi.json".to_string(), entity(&["multi_a", "multi_b"])),
-            ("data/hd/missiles/ent_subone.json".to_string(), entity(&["subone"])),
-            ("data/hd/missiles/ent_subtwo.json".to_string(), entity(&["subtwo"])),
+            (MISSILES_JSON.to_string(), json!({"bolta": "ent_shared", "boltb": "ent_shared", "multi": "ent_multi", "scaleddup": "ent_scaleddup", "subone": "ent_subone", "subtwo": "ent_subtwo"}).to_string().into_bytes()),
+            ("data/hd/missiles/ent_shared.json".to_string(), entity(&[("shared", 1.0)])),
+            ("data/hd/missiles/ent_multi.json".to_string(), entity(&[("multi_a", 1.0), ("multi_b", 1.0)])),
+            ("data/hd/missiles/ent_scaleddup.json".to_string(), entity(&[("multi_a", 1.0), ("multi_a", 2.5)])),
+            ("data/hd/missiles/ent_subone.json".to_string(), entity(&[("subone", 1.0)])),
+            ("data/hd/missiles/ent_subtwo.json".to_string(), entity(&[("subtwo", 1.0)])),
         ]);
         let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
         let tables = generic::Tables::read(&read).unwrap();
         let cx = generic::Ctx { read: &read, tables: &tables, skill: tables.skill(902).unwrap(), id: 902, name: "mod_bolt", lvl: GENERIC_LEVEL };
         let flight = |name: &str| cx.flight_plan(tables.missile(name).unwrap(), 0).unwrap();
         let mut base = flight("bolta");
-        for name in ["boltb", "multi"] {
+        for name in ["boltb", "multi", "scaleddup"] {
             base.subs.push(super::super::cast::SubPlan { role: SubRole::Unit, plan: flight(name) });
         }
-        let layers = ["bolta", "boltb", "multi"].into_iter().flat_map(|n| generic::missile_layers(&cx, n).unwrap()).collect();
+        let layers = ["bolta", "boltb", "multi", "scaleddup"].into_iter().flat_map(|n| generic::missile_layers(&cx, n).unwrap()).collect();
         GenericCast { plan: Arc::new(generic::GenericPlan { skill: 902, name: "mod_bolt".into(), lvl: GENERIC_LEVEL, base, create: &generic::create::TABLE_CREATE, layers }) }
     }
 
@@ -1415,7 +1424,22 @@ mod generic_host_tests {
         let cast_fx = shared_program_cast();
         let units = placed(&cast_fx, "multi", [0.0; 3]);
         assert_eq!(units.len(), 2, "two program layers");
-        assert!(units.iter().all(|u| u.missile.as_deref() == Some("multi")));
+        assert_eq!(units[0].missile.as_deref(), Some("multi"));
+        assert_eq!(units[1].missile, None);
+        let once = cast_fx.ground_hits(&cast(), &units[..1]).unwrap();
+        assert!(!once.is_empty());
+        assert_eq!(cast_fx.ground_hits(&cast(), &units).unwrap().len(), once.len());
+    }
+
+    #[test]
+    fn differently_scaled_layers_sharing_primary_program_dispatch_one_ground_contact() {
+        let cast_fx = shared_program_cast();
+        let units = drop_repeats(placed(&cast_fx, "scaleddup", [0.0; 3]));
+        assert_eq!(units.len(), 2, "both differently scaled layers survive deduplication");
+        assert_eq!(units[0].program, units[1].program, "both layers reuse the primary program");
+        assert_ne!(units[0].motion.scale_at(0.0), units[1].motion.scale_at(0.0));
+        assert_eq!(units[0].missile.as_deref(), Some("scaleddup"));
+        assert_eq!(units[1].missile, None);
         let once = cast_fx.ground_hits(&cast(), &units[..1]).unwrap();
         assert!(!once.is_empty());
         assert_eq!(cast_fx.ground_hits(&cast(), &units).unwrap().len(), once.len());
