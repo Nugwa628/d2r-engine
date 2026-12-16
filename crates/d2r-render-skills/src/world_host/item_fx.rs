@@ -336,6 +336,51 @@ pub fn needs_context_override(program: &str) -> bool {
     crate::map_cows::ACTOR_AMBIENT_FX
         .iter()
         .any(|s| s.context_override && s.program.eq_ignore_ascii_case(program))
+        || crate::map_cows::ambient_fx::registered_for_program(program).is_some_and(|s| s.context_override)
+}
+
+fn ambient_effect_spec(spec_row: &crate::map_cows::ActorAmbientFxSpec, frames: usize) -> crate::prepared::packaging::EffectSpec {
+    crate::prepared::packaging::EffectSpec {
+        key: spec_row.key.into(),
+        source: spec_row.program.into(),
+        frames,
+        sim: d2r_particles::pvm::InstanceConfig {
+            native_axes: true,
+            allow_reference_stubs: true,
+            ..d2r_particles::pvm::InstanceConfig::default()
+        },
+        soft_ps: true,
+        atlas_screen_aligned: false,
+        lit: true,
+        withhold_capsule_quads: false,
+    }
+}
+
+fn ambient_pack_options(spec_row: &crate::map_cows::ActorAmbientFxSpec) -> crate::prepared::packaging::PackOptions {
+    crate::prepared::packaging::PackOptions {
+        axial_quads: true,
+        painted_meshes: true,
+        soft_all_records: true,
+        default_mesh_adapter: true,
+        ribbon_slots_power_of_two: true,
+        variant_seeds: 1,
+        context_mesh_override: spec_row.context_override,
+        ..Default::default()
+    }
+}
+
+/// Bind one ambient program in memory; a lit bind that is refused is retried unlit.
+fn bind_ambient_direct(
+    session: &crate::prepared::packaging::direct::DirectSession,
+    spec_row: &crate::map_cows::ActorAmbientFxSpec,
+) -> Result<Arc<crate::map_particles::ParticleEffect>, d2r_assets::Error> {
+    use crate::prepared::packaging::{self, direct::bind_direct_effect_in};
+    let spec = ambient_effect_spec(spec_row, 1);
+    let opt = ambient_pack_options(spec_row);
+    bind_direct_effect_in(session, &spec, &opt, spec_row.context_model, ACTOR_AMBIENT_ENTRY).or_else(|_| {
+        let unlit = packaging::EffectSpec { key: format!("{}-unlit", spec_row.key), lit: false, ..spec };
+        bind_direct_effect_in(session, &unlit, &opt, spec_row.context_model, ACTOR_AMBIENT_ENTRY)
+    })
 }
 
 pub struct ActorAmbientFx;
@@ -360,34 +405,11 @@ impl d2r_assets::prepared::Preparer for ActorAmbientFx {
     }
     fn prepare(&self, input: &d2r_assets::prepared::Inputs, out: &mut d2r_assets::prepared::Outputs) -> d2r_assets::Result<()> {
         use crate::prepared::packaging;
-        use d2r_particles::pvm::InstanceConfig;
         let s = packaging::Session::new(input, "actorfx")?;
         let mut rows = Vec::new();
         for spec_row in crate::map_cows::ACTOR_AMBIENT_FX {
-            let spec = packaging::EffectSpec {
-                key: spec_row.key.into(),
-                source: spec_row.program.into(),
-                frames: 180,
-                sim: InstanceConfig {
-                    native_axes: true,
-                    allow_reference_stubs: true,
-                    ..InstanceConfig::default()
-                },
-                soft_ps: true,
-                atlas_screen_aligned: false,
-                lit: true,
-                withhold_capsule_quads: false,
-            };
-            let opt = packaging::PackOptions {
-                axial_quads: true,
-                painted_meshes: true,
-                soft_all_records: true,
-                default_mesh_adapter: true,
-                ribbon_slots_power_of_two: true,
-                variant_seeds: 1,
-                context_mesh_override: spec_row.context_override,
-                ..Default::default()
-            };
+            let spec = ambient_effect_spec(&spec_row, 180);
+            let opt = ambient_pack_options(&spec_row);
             let pack_one = |sp: &packaging::EffectSpec, out: &mut d2r_assets::prepared::Outputs| -> d2r_assets::Result<usize> {
                 let mut one = d2r_assets::prepared::Outputs::default();
                 let n = packaging::pack_with_context(&s, sp, &opt, spec_row.context_model, &mut one)?;
@@ -423,8 +445,7 @@ pub fn actor_ambient_direct_pvm_on() -> bool {
 }
 
 fn extend_catalogue_actor_ambient_direct(cat: &mut crate::map_particles::Catalogue, root: &std::path::Path) {
-    use crate::prepared::packaging::{self, direct::{DirectSession, bind_direct_effect_in}};
-    use d2r_particles::pvm::InstanceConfig;
+    use crate::prepared::packaging::direct::DirectSession;
     let t0 = std::time::Instant::now();
     let legacy = root.join(".local/extracted");
     let session = match DirectSession::shared(&legacy) {
@@ -433,40 +454,13 @@ fn extend_catalogue_actor_ambient_direct(cat: &mut crate::map_particles::Catalog
     };
     let mut loaded = 0usize;
     let mut templates = 0usize;
-    let total = crate::map_cows::ACTOR_AMBIENT_FX.len();
-    for spec_row in crate::map_cows::ACTOR_AMBIENT_FX {
-        let spec = packaging::EffectSpec {
-            key: spec_row.key.into(),
-            source: spec_row.program.into(),
-            frames: 1,
-            sim: InstanceConfig {
-                native_axes: true,
-                allow_reference_stubs: true,
-                ..InstanceConfig::default()
-            },
-            soft_ps: true,
-            atlas_screen_aligned: false,
-            lit: true,
-            withhold_capsule_quads: false,
-        };
-        let opt = packaging::PackOptions {
-            axial_quads: true,
-            painted_meshes: true,
-            soft_all_records: true,
-            default_mesh_adapter: true,
-            ribbon_slots_power_of_two: true,
-            variant_seeds: 1,
-            context_mesh_override: spec_row.context_override,
-            ..Default::default()
-        };
-        let bound = match bind_direct_effect_in(&session, &spec, &opt, spec_row.context_model, ACTOR_AMBIENT_ENTRY) {
-            Ok(e) => Ok(e),
-            Err(_) => {
-                let unlit = packaging::EffectSpec { key: format!("{}-unlit", spec_row.key), lit: false, ..spec };
-                bind_direct_effect_in(&session, &unlit, &opt, spec_row.context_model, ACTOR_AMBIENT_ENTRY)
-            }
-        };
-        match bound {
+    // Retail rows, then the data-derived effects of the kinds already loaded (later kinds bind on first use).
+    let retail: &'static [crate::map_cows::ActorAmbientFxSpec] = &crate::map_cows::ACTOR_AMBIENT_FX;
+    let rows: Vec<&'static crate::map_cows::ActorAmbientFxSpec> =
+        retail.iter().chain(crate::map_cows::ambient_fx::all_registered()).collect();
+    let total = rows.len();
+    for spec_row in rows {
+        match bind_ambient_direct(&session, spec_row) {
             Ok(e) => {
                 templates += e.records.len();
                 cat.effects.entry(spec_row.program.to_string()).or_insert(e);
@@ -479,6 +473,31 @@ fn extend_catalogue_actor_ambient_direct(cat: &mut crate::map_particles::Catalog
         "906 monster actor ambient fx direct: {loaded} of {total} programs bound ({templates} template records, 0 .pack files) in {:.0} ms ({ACTOR_AMBIENT_DIRECT_ENV}=0: prepared .pack; D2R_ACTOR_AMBIENT_FX=0 off)",
         t0.elapsed().as_secs_f64() * 1000.0
     );
+}
+
+/// Programs of data-derived effects whose late bind was started (bound or refused, never retried).
+static ACTOR_AMBIENT_LATE: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// Bind a data-derived ambient program that is not in the catalogue yet on a worker; the streamer absorbs it
+/// (`absorb_lazy_catalogue`) on a later frame, so the unit's effect starts then.
+fn bind_actor_ambient_late(spec_row: &'static crate::map_cows::ActorAmbientFxSpec, root: &std::path::Path) {
+    let key = spec_row.program.to_ascii_lowercase();
+    if !ACTOR_AMBIENT_LATE.lock().unwrap_or_else(|e| e.into_inner()).insert(key) {
+        return;
+    }
+    let legacy = root.join(".local/extracted");
+    std::thread::spawn(move || {
+        let bound = crate::prepared::packaging::direct::DirectSession::shared(&legacy)
+            .map_err(|e| e.0)
+            .and_then(|session| bind_ambient_direct(&session, spec_row).map_err(|e| e.0));
+        match bound {
+            Ok(effect) => {
+                println!("906 monster actor ambient fx {} bound on first use ({} template records)", spec_row.key, effect.records.len());
+                crate::map_particles::cast::enqueue_lazy_effect(spec_row.program.to_string(), effect);
+            }
+            Err(e) => println!("906 monster actor ambient fx {} WITHHELD (direct: {e})", spec_row.key),
+        }
+    });
 }
 
 pub fn extend_catalogue_actor_ambient(cat: &mut crate::map_particles::Catalogue, root: &std::path::Path) {
@@ -556,7 +575,12 @@ pub fn actor_ambient_fx_frame(s: &mut crate::map_particles::ParticleStreamer, ro
         if live.iter().any(|(k, _)| k.0 == unit && k.1 == program) {
             continue;
         }
-        let Some(eff) = s.catalogue.effects.get(&program) else { continue };
+        let Some(eff) = s.catalogue.effects.get(&program) else {
+            if let Some(spec_row) = mc::ambient_fx::registered_for_program(&program) {
+                bind_actor_ambient_late(spec_row, root);
+            }
+            continue;
+        };
         let mesh_records: Vec<bool> = match &pose.posed {
             Some(posed) => {
                 let vcounts: Vec<usize> = posed.iter().map(|m| m.len()).collect();

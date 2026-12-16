@@ -88,6 +88,7 @@ mod on_demand;
 mod kind_ahead; // The stage starters at the install
 mod npc_animation;
 mod state_bindings;
+pub mod ambient_fx; // Actor ambient effects derived from the loaded entity definition
 pub use on_demand::{KindState, ON_DEMAND_ENV, ON_DEMAND_JOBS};
 
 pub const HELL_BOVINE_ENTITY: &str = "data/hd/character/enemy/hellbovine.json";
@@ -766,7 +767,8 @@ impl crate::map_particles::castapi::EffectMotion for ItemFxFollow {
 }
 
 /// Ambient actor effects (`ObjectEffectDefinitionComponent` and `VfxDefinitionComponent`)
-/// driven by drawn units (`tyrael1/2/3`, `malachai`/Hadriel, `willowisp1..7`).
+/// driven by drawn units. `ACTOR_AMBIENT_FX` holds the retail rows (`tyrael1/2/3`, `malachai`/Hadriel,
+/// `willowisp1..7`, Izual, Druid spirits); every other loaded kind derives its rows ([`ambient_fx`]).
 /// `D2R_ACTOR_AMBIENT_FX=0` disables them.
 #[derive(Clone, Copy, Debug)]
 pub struct ActorAmbientFxSpec {
@@ -897,7 +899,7 @@ pub const ACTOR_AMBIENT_FX: [ActorAmbientFxSpec; 13] = [
 pub fn objfx_entities(definition: &serde_json::Value) -> Vec<(String, String, Option<String>)> {
     definition["entities"].as_array().into_iter().flatten().filter_map(|e| {
         let comps = e["components"].as_array()?;
-        let file = |t: &str| comps.iter().find(|c| c["type"] == t).and_then(|c| c["filename"].as_str()).filter(|f| !f.is_empty()).map(str::to_owned);
+        let file = |t: &str| ambient_fx::component_file(comps, t);
         Some((e["name"].as_str()?.to_owned(), file("ObjectEffectDefinitionComponent")?, file("ModelDefinitionComponent")))
     }).collect()
 }
@@ -906,14 +908,12 @@ pub fn actor_ambient_fx_on() -> bool {
     std::env::var("D2R_ACTOR_AMBIENT_FX").map_or(true, |v| v.trim() != "0")
 }
 
-/// Matching ambient actor effects for a loaded entity definition path.
+/// Matching ambient actor effects for a loaded entity definition path: the retail rows of `ACTOR_AMBIENT_FX`, else
+/// the effects derived from the entity's own definition when it was registered at load ([`ambient_fx::register_entity`]).
 pub fn actor_ambient_specs(entity_path: &str) -> Vec<&'static ActorAmbientFxSpec> {
-    let norm = entity_path.replace('\\', "/").to_ascii_lowercase();
-    let canonical = match norm.as_str() {
-        "data/hd/character/npc/tyrael1.json" | "data/hd/character/npc/tyrael3.json" => "data/hd/character/npc/tyrael2.json",
-        other => other,
-    };
-    ACTOR_AMBIENT_FX.iter().filter(|s| s.entity_path == canonical).collect()
+    let canonical = ambient_fx::canonical_entity_path(entity_path);
+    let retail: Vec<_> = ACTOR_AMBIENT_FX.iter().filter(|s| s.entity_path == canonical).collect();
+    if retail.is_empty() { ambient_fx::registered_specs(&canonical) } else { retail }
 }
 
 /// Live per-frame world & posed context meshes of an ambient actor effect.
@@ -1920,6 +1920,7 @@ impl KindActors {
 
     fn load_tier_body_at(read: &dyn Fn(&str) -> std::result::Result<Vec<u8>, String>, mut kind: UnitKind, body_tier: u8, selectable: bool, entity_path: String) -> std::result::Result<(Self, UnitKind), KindPrepareError> {
         let entity = strip_valkyrie_vfx_shell(&kind.monstats, read(&entity_path)?);
+        ambient_fx::register_entity(&entity_path, &entity);
         let scale = root_scale(&entity)?;
         let enabled = crate::map_cold::variant_enabled(std::env::var("D2R_VARIANT_COLOR").ok().as_deref());
         let palette = KindPalette::load(&entity, read, kind.trans_lvl, enabled)?;
