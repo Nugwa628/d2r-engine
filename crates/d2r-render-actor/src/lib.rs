@@ -39,6 +39,7 @@ pub mod xr; // VR hand, finger and arm layer
 pub mod spot_shadow; // Receivers of the front-end spot shadow pass
 #[cfg(feature = "map-shadow")]
 pub mod fur_shared; // The heroes' shared hair state created off the frame thread
+#[cfg(feature = "map-shadow")]
 pub mod caster_shared; // The player casters' shared part once per device, off the frame thread
 // The player hair weighted pass 0x2 + transparent resolve (uses the particle resolve type).
 #[cfg(feature = "map-shadow")]

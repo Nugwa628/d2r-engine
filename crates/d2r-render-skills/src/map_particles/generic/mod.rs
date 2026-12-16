@@ -82,7 +82,8 @@ impl Ctx<'_> {
     }
     /// A moving missile of `row` (velocity from the row, program from its HD entity).
     pub(crate) fn flight_plan(&self, row: &Row, extra_vel: i32) -> Result<MissilePlan, String> {
-        missile_unit_plan_at(self.read, &self.tables.map, row, self.id, self.name, super::cast::Creation::Single, extra_vel, self.lvl as i32)
+        let row = missdo::resolved(self, row)?;
+        missile_unit_plan_at(self.read, &self.tables.map, &row, self.id, self.name, super::cast::Creation::Single, extra_vel, self.lvl as i32)
     }
     /// A standing unit of the missile row `missile` (explosion, hit sub-missile): no motion, its Range is its clock.
     pub(crate) fn unit_plan(&self, missile: &str) -> Result<MissilePlan, String> {

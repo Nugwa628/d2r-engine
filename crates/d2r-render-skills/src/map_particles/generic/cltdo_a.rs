@@ -97,7 +97,7 @@ fn params(row: &Row) -> [i32; 8] {
 
 /// A skills.txt formula column at the skill's level and parameters; empty is 0, an unported term is `Err`.
 fn calc(cx: &Ctx, column: &str) -> Result<i32, String> {
-    eval_skill_calc(text(cx.skill, column), &params(cx.skill), cx.lvl as i32, &|_| None).map_err(|e| format!("{} {column}: {e}", cx.name))
+    eval_skill_calc(text(cx.skill, column), &params(cx.skill), cx.lvl as i32, &|_| Some(cx.lvl as i32)).map_err(|e| format!("{} {column}: {e}", cx.name))
 }
 
 fn count_of(cx: &Ctx) -> Result<usize, String> {
@@ -113,7 +113,7 @@ fn missile_row(cx: &Ctx, name: &str) -> Result<Row, String> {
     let mut row = cx.tables.missile(name)?.clone();
     let range = text(&row, "Range").to_string();
     if !range.is_empty() && range.parse::<i32>().is_err() {
-        let frames = eval_skill_calc(&range, &params(cx.skill), cx.lvl as i32, &|_| None).map_err(|e| format!("missile {name} Range {range:?}: {e}"))?;
+        let frames = eval_skill_calc(&range, &params(cx.skill), cx.lvl as i32, &|_| Some(cx.lvl as i32)).map_err(|e| format!("missile {name} Range {range:?}: {e}"))?;
         if frames <= 0 {
             return Err(format!("missile {name} Range {range:?} evaluates to {frames}"));
         }

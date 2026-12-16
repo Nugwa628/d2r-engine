@@ -634,6 +634,8 @@ pub fn srv_hit_area_radius(hit_par1: i32, formula: &str, params: &[i32; 8], leve
 /// * `parN` = skills.txt `ParamN` (N 1-8); `lnXY` = `parX + (level - 1) x parY`; `lvl` = the skill level;
 /// * `skill('Name'.blvl)` / `skill('Name'.lvl)` = `other("Name")`; `Err` when the caller knows no level for it.
 /// * `min(a, b)` / `max(a, b)` (Fury 248 calc1 `min((par5 + lvl -1), par6)`).
+/// * comparisons `> < >= <= == !=` (1 or 0) and the ternary `c ? a : b` (extension skill calcs such as `(skill('X'.lvl)>0)?par5:0`).
+/// * `blvl` = the skill level and `ulvl` = 1: a viewer knows one skill level and no unit level (preview defaults, UNVERIFIED).
 ///
 /// An empty formula is 0. Every other keyword or function is `Err` (not ported).
 pub fn eval_skill_calc(formula: &str, params: &[i32; 8], level: i32, other: &dyn Fn(&str) -> Option<i32>) -> Result<i32, String> {
@@ -642,7 +644,7 @@ pub fn eval_skill_calc(formula: &str, params: &[i32; 8], level: i32, other: &dyn
         return Ok(0);
     }
     let mut p = Calc { s: c.as_bytes(), i: 0, params, level, other };
-    let v = p.sum()?;
+    let v = p.ternary()?;
     p.ws();
     if p.i != p.s.len() {
         return Err(format!("formula {c:?}: not ported from {:?}", &c[p.i..]));
@@ -671,6 +673,30 @@ impl Calc<'_> {
             return true;
         }
         false
+    }
+    fn ternary(&mut self) -> Result<i32, String> {
+        let cond = self.compare()?;
+        if !self.eat(b'?') {
+            return Ok(cond);
+        }
+        let (yes, no) = (self.ternary()?, if self.eat(b':') { self.ternary()? } else { return Err("formula: '?' without ':'".into()) });
+        Ok(if cond != 0 { yes } else { no })
+    }
+    fn compare(&mut self) -> Result<i32, String> {
+        let left = self.sum()?;
+        self.ws();
+        let (a, b) = (self.s.get(self.i).copied(), self.s.get(self.i + 1).copied());
+        let (op, len): (fn(i32, i32) -> bool, usize) = match (a, b) {
+            (Some(b'>'), Some(b'=')) => (|x, y| x >= y, 2),
+            (Some(b'<'), Some(b'=')) => (|x, y| x <= y, 2),
+            (Some(b'='), Some(b'=')) => (|x, y| x == y, 2),
+            (Some(b'!'), Some(b'=')) => (|x, y| x != y, 2),
+            (Some(b'>'), _) => (|x, y| x > y, 1),
+            (Some(b'<'), _) => (|x, y| x < y, 1),
+            _ => return Ok(left),
+        };
+        self.i += len;
+        Ok(i32::from(op(left, self.sum()?)))
     }
     fn sum(&mut self) -> Result<i32, String> {
         let mut v = self.product()?;
@@ -702,7 +728,7 @@ impl Calc<'_> {
             return Ok(self.unary()?.wrapping_neg());
         }
         if self.eat(b'(') {
-            let v = self.sum()?;
+            let v = self.ternary()?;
             return if self.eat(b')') { Ok(v) } else { Err("formula: missing ')'".into()) };
         }
         self.ws();
@@ -724,15 +750,18 @@ impl Calc<'_> {
         if let Some((x, y)) = word.strip_prefix("ln").filter(|d| d.len() == 2).and_then(|d| Some((par(&d[..1])?, par(&d[1..])?))) {
             return Ok(x + (self.level - 1) * y);
         }
-        if word == "lvl" {
+        if word == "lvl" || word == "blvl" {
             return Ok(self.level);
         }
+        if word == "ulvl" {
+            return Ok(1);
+        }
         if (word == "min" || word == "max") && self.eat(b'(') {
-            let x = self.sum()?;
+            let x = self.ternary()?;
             if !self.eat(b',') {
                 return Err(format!("formula: {word}( without ','"));
             }
-            let y = self.sum()?;
+            let y = self.ternary()?;
             if !self.eat(b')') {
                 return Err(format!("formula: {word}( missing ')'"));
             }
@@ -1045,6 +1074,19 @@ mod tests {
         assert!(eval_skill_calc("par1 +", &p, 1, &|_| None).is_err());
         assert_eq!(srv_hit13_length(0, Ok(51)), Ok(51));
         assert_eq!(srv_hit13_length(40, Ok(51)), Ok(40));
+    }
+
+    #[test]
+    fn skill_calc_comparisons_ternary_and_level_keywords() {
+        let p = [4, 0, 50, 3, 0, 0, 3, 5];
+        let miasma = "par4+min(((skill('Enhanced Entropy'.lvl)>0)?(skill('Enhanced Entropy'.lvl)*par5):0),100)";
+        assert_eq!(eval_skill_calc(miasma, &p, 1, &|_| Some(0)), Ok(3));
+        assert_eq!(eval_skill_calc(miasma, &p, 1, &|_| Some(2)), Ok(3));
+        assert_eq!(eval_skill_calc("(lvl>=2)?10:20", &p, 2, &|_| None), Ok(10));
+        assert_eq!(eval_skill_calc("(lvl>=2)?10:20", &p, 1, &|_| None), Ok(20));
+        assert_eq!(eval_skill_calc("(lvl==1)+(lvl!=1)*5+(lvl<9)", &p, 1, &|_| None), Ok(2));
+        assert_eq!(eval_skill_calc("blvl*2+ulvl", &p, 4, &|_| None), Ok(9));
+        assert!(eval_skill_calc("lvl?1", &p, 1, &|_| None).is_err());
     }
 
     #[test]

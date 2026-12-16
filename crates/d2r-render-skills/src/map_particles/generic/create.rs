@@ -38,7 +38,7 @@ impl TableCreate {
                 }
                 let c = s.get("calc1").map(String::as_str).unwrap_or("");
                 let params = std::array::from_fn(|index| int(s, &format!("Param{}", index + 1)).unwrap_or(0));
-                let calc = d2r_game::missile_unit_hit::eval_skill_calc(c, &params, lvl, &|_| None).map_err(|error| format!("srvdofunc 22 calc1: {error}"))?;
+                let calc = d2r_game::missile_unit_hit::eval_skill_calc(c, &params, lvl, &|_| Some(lvl)).map_err(|error| format!("srvdofunc 22 calc1: {error}"))?;
                 Ok((Creation::Ring, "srvmissilea", calc))
             }
             f => Err(format!("srvdofunc {f} not ported (only the classic default creation and the ring 22 are)")),
@@ -111,13 +111,24 @@ pub(crate) fn table_plan(read: Read, skill: u32, lvl: i32) -> Result<MissilePlan
     TableCreate::resolve(&cx, Columns::Server)
 }
 
+/// The plan of one missile row at the skill level: a flight with a velocity (or any ring), else a standing unit; `Range` / `Vel` formulas are evaluated first.
+fn row_plan(cx: &Ctx, m: &super::Row, creation: Creation, extra_vel: i32) -> Result<MissilePlan, String> {
+    let row = super::missdo::resolved(cx, m)?;
+    let vel = int(&row, "Vel").unwrap_or(0) + cx.lvl as i32 * int(&row, "VelLev").unwrap_or(0) / 8 + extra_vel;
+    if vel > 0 || creation == Creation::Ring {
+        return missile_unit_plan_at(cx.read, &cx.tables.map, &row, cx.id, cx.name, creation, extra_vel, cx.lvl as i32);
+    }
+    let own = row.get("Missile").cloned().unwrap_or_default();
+    explosion_plan(cx.read, &cx.tables.map, std::slice::from_ref(&row), &own, cx.id, cx.name)
+}
+
 /// Missile chain of the creation row `column`: hit radii, sub-missiles, wall hits, caster overlay.
 pub(crate) fn table_chain(cx: &Ctx, creation: Creation, column: &str, extra_vel: i32) -> Result<MissilePlan, String> {
     let (read, s, skill, lvl) = (cx.read, cx.skill, cx.id, cx.lvl as i32);
     let name = cx.name.to_string();
     let missiles = &cx.tables.missiles;
     let map = &cx.tables.map;
-    let unit_plan = |m: &super::Row, creation, extra| missile_unit_plan_at(read, map, m, skill, &name, creation, extra, lvl);
+    let unit_plan = |m: &super::Row, creation, extra| row_plan(cx, m, creation, extra);
     let missile = s.get(column).filter(|v| !v.is_empty()).cloned().ok_or(format!("no {column}"))?;
     let row = |name: &str| missiles.iter().find(|r| r.get("Missile").map(String::as_str) == Some(name)).ok_or(format!("missiles.txt has no row {name}"));
     let m = row(&missile)?;
@@ -155,39 +166,37 @@ pub(crate) fn table_chain(cx: &Ctx, creation: Creation, column: &str, extra_vel:
         super::super::hitend::note_cold_tables(tables.and_then(|(ms, dl)| super::super::hitend::ColdTables::parse(&ms, &dl)));
     }
     let mut plan = unit_plan(m, creation, extra_vel)?;
-    match int(m, "pSrvDoFunc") {
-        Some(1) => {}
-        Some(15) => {
-            // MISSMODE_SrvDo15_FrozenOrb: SubMissile1 every max(Param1, 1) frames, table index step Param2.
-            let sub = m.get("SubMissile1").filter(|v| !v.is_empty()).ok_or(format!("missile {missile} pSrvDoFunc 15 without SubMissile1"))?;
-            let sm = row(sub)?;
-            if int(sm, "pSrvDoFunc") != Some(1) {
-                return Err(format!("sub-missile {sub} pSrvDoFunc {:?} not ported (only 1)", int(sm, "pSrvDoFunc")));
-            }
-            let role = SubRole::Spiral { every: int(m, "Param1").unwrap_or(0).max(1), step: int(m, "Param2").unwrap_or(0) };
-            plan.subs.push(SubPlan { role, plan: unit_plan(sm, Creation::Single, 0)? });
-            // The end: pSrvHitFunc 29 with AlwaysExplode (MissMode.cpp:5227 calls the hit function at the Range).
-            if let Some(hit) = m.get("HitSubMissile1").filter(|v| !v.is_empty()) {
-                if int(m, "pSrvHitFunc") != Some(29) || !plan.always_explode {
-                    return Err(format!("missile {missile} HitSubMissile1 with pSrvHitFunc {:?} / AlwaysExplode {} not ported (only 29 + 1)", int(m, "pSrvHitFunc"), plan.always_explode));
-                }
-                let hm = row(hit)?;
-                let turn = match int(hm, "pSrvDoFunc") {
-                    Some(1) => None,
-                    Some(16) => Some((int(hm, "Param1").unwrap_or(0), int(hm, "Param2").unwrap_or(0).max(1))),
-                    f => return Err(format!("hit sub-missile {hit} pSrvDoFunc {f:?} not ported (only 1 and 16)")),
-                };
-                // The installed column is sHitPar1 (cHitPar1 for the client); 4 -> 16 terminal shards (Frozen Orb fixture).
-                let role = SubRole::EndRing { every: int(m, "sHitPar1").unwrap_or(0).max(1), turn };
-                plan.subs.push(SubPlan { role, plan: unit_plan(hm, Creation::Single, 0)? });
-            }
+    let frozen_orb = int(m, "pSrvDoFunc") == Some(15);
+    // Every other server function: the client flight (pCltDoFunc / pCltHitFunc / Vel / Range) drives the presentation, so the plan is the basic one.
+    if frozen_orb {
+        // MISSMODE_SrvDo15_FrozenOrb: SubMissile1 every max(Param1, 1) frames, table index step Param2.
+        let sub = m.get("SubMissile1").filter(|v| !v.is_empty()).ok_or(format!("missile {missile} pSrvDoFunc 15 without SubMissile1"))?;
+        let sm = row(sub)?;
+        if int(sm, "pSrvDoFunc") != Some(1) {
+            return Err(format!("sub-missile {sub} pSrvDoFunc {:?} not ported (only 1)", int(sm, "pSrvDoFunc")));
         }
-        f => return Err(format!("missile {missile} pSrvDoFunc {f:?} not ported (only 1 = basic missile and 15 = frozen orb)")),
+        let role = SubRole::Spiral { every: int(m, "Param1").unwrap_or(0).max(1), step: int(m, "Param2").unwrap_or(0) };
+        plan.subs.push(SubPlan { role, plan: unit_plan(sm, Creation::Single, 0)? });
+        // The end: pSrvHitFunc 29 with AlwaysExplode (MissMode.cpp:5227 calls the hit function at the Range).
+        if let Some(hit) = m.get("HitSubMissile1").filter(|v| !v.is_empty()) {
+            if int(m, "pSrvHitFunc") != Some(29) || !plan.always_explode {
+                return Err(format!("missile {missile} HitSubMissile1 with pSrvHitFunc {:?} / AlwaysExplode {} not ported (only 29 + 1)", int(m, "pSrvHitFunc"), plan.always_explode));
+            }
+            let hm = row(hit)?;
+            let turn = match int(hm, "pSrvDoFunc") {
+                Some(1) => None,
+                Some(16) => Some((int(hm, "Param1").unwrap_or(0), int(hm, "Param2").unwrap_or(0).max(1))),
+                f => return Err(format!("hit sub-missile {hit} pSrvDoFunc {f:?} not ported (only 1 and 16)")),
+            };
+            // The installed column is sHitPar1 (cHitPar1 for the client); 4 -> 16 terminal shards (Frozen Orb fixture).
+            let role = SubRole::EndRing { every: int(m, "sHitPar1").unwrap_or(0).max(1), turn };
+            plan.subs.push(SubPlan { role, plan: unit_plan(hm, Creation::Single, 0)? });
+        }
     }
     // collide wall hit: the programs of a basic missile's ExplosionMissile and CltHitSubMissile1 (client hit
     // functions 1, 9, 14 and 25 = Lightning Fury), plus Immolation Arrow's ground fire (`immolationfire`,
     // pSrvHitFunc 9 -> ground_fire_big.json via firewall source predicate), packed and bound at start.
-    if int(m, "pSrvDoFunc") == Some(1) {
+    if !frozen_orb {
         for x in wall_hit_missiles(m) {
             if plan.subs.iter().any(|sp| sp.plan.missile == x) {
                 continue;

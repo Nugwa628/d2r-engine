@@ -157,10 +157,10 @@ fn skill_params(cx: &Ctx) -> [i32; 8] {
 
 fn skill_calc(cx: &Ctx, column: &str) -> Result<i32, String> {
     let formula = cx.skill.get(column).map(String::as_str).unwrap_or("");
-    eval_skill_calc(formula, &skill_params(cx), cx.lvl as i32, &|_| None).map_err(|e| format!("skills.txt {column}: {e}"))
+    eval_skill_calc(formula, &skill_params(cx), cx.lvl as i32, &|_| Some(cx.lvl as i32)).map_err(|e| format!("skills.txt {column}: {e}"))
 }
 
-/// The missile `Range`: an integer, or a skill formula (`par1+2`, `25+15*lvl`) at the cast level.
+/// The missile `Range`: an integer, or a skill formula (`par1+2`, `25+15*lvl`) at the cast level; a `skill('X'.lvl)` term reads that level too.
 fn range_of(cx: &Ctx, row: &Row) -> Result<i32, String> {
     let raw = row.get("Range").map(|v| v.trim()).unwrap_or("");
     if raw.is_empty() {
@@ -168,7 +168,7 @@ fn range_of(cx: &Ctx, row: &Row) -> Result<i32, String> {
     }
     match raw.parse::<i32>() {
         Ok(n) => Ok(n.max(1)),
-        Err(_) => eval_skill_calc(raw, &skill_params(cx), cx.lvl as i32, &|_| None).map(|n| n.max(1)).map_err(|e| format!("missile {} Range: {e}", name_of(row))),
+        Err(_) => eval_skill_calc(raw, &skill_params(cx), cx.lvl as i32, &|_| Some(cx.lvl as i32)).map(|n| n.max(1)).map_err(|e| format!("missile {} Range: {e}", name_of(row))),
     }
 }
 
