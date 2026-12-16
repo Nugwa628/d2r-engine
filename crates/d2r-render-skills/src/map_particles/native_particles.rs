@@ -47,6 +47,7 @@ impl NativeConfig {
             slot_rule: self.slot_rule,
             effect_id: (instance.serial as u32 & 0x7fff_ffff) as i32,
             owner_q: instance.owner.as_ref().map(|o| o.q),
+            owner_scale: 1.0,
             owner_velocity: [0.0; 3],
             object_state: instance.owner.as_ref().map(|o| o.state as i32),
             camera_position: self.camera,

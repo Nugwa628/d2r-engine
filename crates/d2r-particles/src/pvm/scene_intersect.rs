@@ -211,6 +211,7 @@ mod tests {
         let mut decals = Default::default();
         let mut models = Default::default();
         let owner = OwnerHost {
+            scale: 1.0,
             has_owner: false,
             q: [0.0, 0.0, 0.0, 1.0],
             velocity: [0.0; 3],

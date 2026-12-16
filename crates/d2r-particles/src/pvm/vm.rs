@@ -431,6 +431,7 @@ pub struct TickHost {
 /// Owner (object) inputs of the 887b host functions.
 #[derive(Clone, Copy, Debug)]
 pub struct OwnerHost {
+    pub scale: f32,
     pub has_owner: bool,
     pub q: [f32; 4],
     pub velocity: [f32; 3],

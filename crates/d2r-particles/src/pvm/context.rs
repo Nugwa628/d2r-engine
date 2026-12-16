@@ -11,6 +11,7 @@ use super::{
 };
 use std::sync::Arc;
 mod math;
+pub(super) use math::{scale_local, unscale_local};
 pub mod provider;
 pub mod time;
 mod interpolation;
@@ -88,6 +89,10 @@ impl ActualAppInstanceConfig {
         source: SourceEpoch,
         owner: Option<u64>,
     ) -> ContextResult<Arc<Self>> {
+        need(
+            config.owner_scale.is_finite() && config.owner_scale > 0.,
+            "owner scale must be finite and positive",
+        )?;
         need(
             matches!(config.seed, SeedPolicy::Native { .. }),
             "actual app must supply explicit native root random word",
@@ -423,6 +428,16 @@ impl SourceTransformContext {
             source_payload_zero: self.counts[2].load(Relaxed),
         }
     }
+    fn owner_scale(&self) -> f32 {
+        self.frame.parent().config().owner_scale
+    }
+    fn inverse_scale(&self, value: [f32; 3]) -> ContextResult<[f32; 3]> {
+        let scale = self.owner_scale();
+        if scale == 1.0 {
+            return Ok(value);
+        }
+        math::finite(unscale_local(value, scale), "inverse scaled owner vector")
+    }
     fn owner_lane(&self) -> ContextResult<Option<OwnerFrame>> {
         let Some(handles) = &self.inputs.owner_handles else {
             return Ok(None);
@@ -468,11 +483,21 @@ impl SourceTransformContext {
         math::finite(input, "point input")?;
         self.validate_point_inputs()?;
         let out = match self.owner_lane()? {
-            Some(o) => if let Some(phase)=&self.phase {
-                let (layer,index)=lane.unwrap_or_else(||phase.first_lane());let(b,c)=phase.lane(layer,index)?;
-                if self.inputs.time_b8.stride_bytes()==0&&b==self.inputs.interval_seconds {math::point(o.previous.pose,input)?}
-                else {interpolation::point(o.previous.pose,o.current.pose,input,self.inputs.interval_seconds,b,c,phase.guard())?}
-            } else {math::point(o.previous.pose, input)?},
+            Some(o) => {
+                let local = if let Some(phase) = &self.phase {
+                    let (layer, index) = lane.unwrap_or_else(|| phase.first_lane());
+                    let (b, c) = phase.lane(layer, index)?;
+                    let interval = self.inputs.interval_seconds;
+                    if self.inputs.time_b8.stride_bytes() == 0 && b == interval {
+                        math::point(o.previous.pose, input)?
+                    } else {
+                        interpolation::point(o.previous.pose, o.current.pose, input, interval, b, c, phase.guard())?
+                    }
+                } else {
+                    math::point(o.previous.pose, input)?
+                };
+                self.inverse_scale(local)?
+            }
             None => input,
         };
         self.counts[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -511,6 +536,7 @@ impl SourceTransformContext {
                 "NeedInput: point67 requires ordinary broadcast C8 zero or actual TimeVarying tail timing".into(),
             )),
         };
+        let out = self.inverse_scale(out)?;
         self.counts[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(out)
     }
@@ -546,7 +572,7 @@ impl SourceTransformContext {
                         o.velocity,
                         self.inputs.interval_seconds,
                     )?;
-                    math::apply(matrix, input)?
+                    self.inverse_scale(math::apply(matrix, input)?)?
                 }
             }
         };
@@ -558,3 +584,6 @@ impl SourceTransformContext {
 #[cfg(test)]
 #[path = "context_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod owner_scale_tests;

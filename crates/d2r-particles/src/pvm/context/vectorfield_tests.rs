@@ -163,6 +163,7 @@ fn invoke(
     let mut scratch = Scratch::default();
     let mut lights = LightPool::default();
     let owner = OwnerHost {
+        scale: 1.0,
         has_owner: true,
         q: [0., 0., 0., 2.],
         velocity: [1., 2., 3.],

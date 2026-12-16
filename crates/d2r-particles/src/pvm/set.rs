@@ -116,6 +116,7 @@ impl InstanceSet {
             slot_rule: SlotRule::Native,
             effect_id: (handle as u32 & 0x7fff_ffff) as i32,
             owner_q: None,
+            owner_scale: 1.0,
             owner_velocity: p.velocity,
             object_state: None,
             camera_position: [3.0, 2.0, -8.0],

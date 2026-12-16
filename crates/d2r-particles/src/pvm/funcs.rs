@@ -596,6 +596,7 @@ fn call_inner(ins: &Ins, r: &mut Run) -> VmResult<()> {
                 } else if mask == 19 {
                     let pose = super::native_host::Pose { t: [0.0; 3], q: r.owner.q };
                     let (cur, prev) = if r.owner.posed { (&r.owner.cur, &r.owner.prev) } else { (&pose, &pose) };
+                    let pin = super::context::scale_local(pin, r.owner.scale);
                     super::native_host::dxformdt_l2w_19(r.owner.has_owner || r.owner.posed, payload, cur, prev, r.owner.step_dt, pin, r.owner.velocity)
                 } else {
                     super::native_host::dxformdt_l2w(mask, r.owner.has_owner || r.owner.posed, payload, r.owner.velocity).ok_or_else(|| super::vm::VmError(if r.context.is_some() {format!("887b dxformdt_l2w mask {mask} layer {} UID {} without original evidence (refused)",r.layer.id,r.layer.source_uid)} else {"887b dxformdt_l2w mask without original evidence (refused)".into()}))?
@@ -1874,6 +1875,7 @@ fn probe_xform_w2l(r: &mut Run, ins: &Ins, h: &super::probe_host::ProbeFrame, po
         }
     }
     let o = o.unwrap_or_else(|| super::probe_host::w2l_generic(&r.host.scene_l2w, point, pin));
+    let o = super::context::unscale_local(o, r.owner.scale);
     *out = Rv::typed(bank::FLOAT3, 3);
     for i in 0..3 {
         out.setf(i, o[i]);
@@ -1943,6 +1945,7 @@ fn xform_l2w(r: &mut Run, ins: &Ins, point: bool, out: &mut Rv) -> VmResult<()> 
         } else {
             let m = &r.host.scene_l2w;
             if want_q {
+                let inv = super::context::scale_local(inv, r.owner.scale);
                 for i in 0..3 {
                     o[i] = m[i][0] * inv[0] + m[i][1] * inv[1] + m[i][2] * inv[2];
                 }

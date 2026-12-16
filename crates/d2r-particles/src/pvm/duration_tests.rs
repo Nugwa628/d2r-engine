@@ -458,6 +458,7 @@ fn duration_one_authenticated_original_selected_receiver_call() {
         camera_basis,
     };
     let owner = vm::OwnerHost {
+        scale: 1.0,
         has_owner: true,
         q: [0., 0., 0.6, 0.8],
         velocity: [2., 3., 4.],

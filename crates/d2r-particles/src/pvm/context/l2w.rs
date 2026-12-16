@@ -22,7 +22,7 @@ impl SourceTransformContext {
             std::array::from_fn(|j| (current[i][j] - previous[i][j]) * reciprocal));
         matrix[3] = [owner.velocity[0], owner.velocity[1], owner.velocity[2], 0.];
         for row in matrix { math::finite(row, "source derivative matrix")?; }
-        math::apply(matrix, input)
+        math::apply(matrix, scale_local(input, self.owner_scale()))
     }
 
     pub(crate) fn point19_at(
@@ -48,6 +48,7 @@ impl SourceTransformContext {
             return math::finite(out, "source payload point");
         }
         let Some(owner) = self.owner_lane()? else { return Ok(input); };
+        let input = scale_local(input, self.owner_scale());
         // Check both time views for broadcast eligibility. Mask 19 selects `time_c8`.
         self.inputs.time_b8.checked_extent()?;
         self.inputs.time_c8.checked_extent()?;

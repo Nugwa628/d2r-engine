@@ -3,6 +3,14 @@
 use super::ContextError;
 use super::{ContextResult, need};
 
+pub(crate) fn scale_local(v: [f32; 3], scale: f32) -> [f32; 3] {
+    if scale == 1.0 { v } else { v.map(|x| x * scale) }
+}
+
+pub(crate) fn unscale_local(v: [f32; 3], scale: f32) -> [f32; 3] {
+    if scale == 1.0 { v } else { v.map(|x| x / scale) }
+}
+
 pub(super) fn controls() -> ContextResult<u32> {
     #[cfg(target_arch = "x86_64")]
     {

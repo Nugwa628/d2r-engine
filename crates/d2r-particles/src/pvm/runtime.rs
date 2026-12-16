@@ -176,6 +176,8 @@ pub struct InstanceConfig {
     pub effect_id: i32,
     /// Object owner rotation (emitter rotation; translation applied by the renderer).
     pub owner_q: Option<[f32; 4]>,
+    /// Positive finite uniform scale of local offsets and velocities, independent of particle size.
+    pub owner_scale: f32,
     /// Owner velocity (producer UNRESOLVED, default 0).
     pub owner_velocity: [f32; 3],
     /// `__a_ObjectState` (object mode mapping UNRESOLVED).
@@ -221,6 +223,7 @@ impl Default for InstanceConfig {
             slot_rule: SlotRule::Native,
             effect_id: 1,
             owner_q: None,
+            owner_scale: 1.0,
             owner_velocity: [0.0; 3],
             object_state: None,
             camera_position: [3.0, 2.0, -8.0],
@@ -339,6 +342,7 @@ impl std::ops::Deref for SpawnOwner {
 fn same_config(a:&InstanceConfig,b:&InstanceConfig)->bool {
     a.seed==b.seed && a.slot_rule==b.slot_rule && a.effect_id==b.effect_id
         && a.owner_q.map(|v|v.map(f32::to_bits))==b.owner_q.map(|v|v.map(f32::to_bits))
+        && a.owner_scale == b.owner_scale
         && a.owner_velocity.map(f32::to_bits)==b.owner_velocity.map(f32::to_bits)
         && a.camera_position.map(f32::to_bits)==b.camera_position.map(f32::to_bits)
         && a.object_state==b.object_state && a.color_variant==b.color_variant && a.allow_reference_stubs==b.allow_reference_stubs
@@ -443,6 +447,9 @@ impl EffectInstance {
         source_scene_view: bool,
         actual: Option<ActualRuntime>,
     ) -> Result<EffectInstance, RuntimeError> {
+        if !cfg.owner_scale.is_finite() || cfg.owner_scale <= 0.0 {
+            return Err(RuntimeError("owner scale must be finite and positive".into()));
+        }
         if !program.unresolved_functions.is_empty() {
             return Err(RuntimeError(format!("unported/stubbed functions (UNRESOLVED): {:?}", program.unresolved_functions)));
         }
@@ -465,6 +472,7 @@ impl EffectInstance {
         let n = program.layers.len();
         let defaults = program.layers.iter().map(|l| l.attribute_defaults.clone()).collect();
         let owner = OwnerHost {
+            scale: cfg.owner_scale,
             has_owner: cfg.owner_q.is_some(),
             q: cfg.owner_q.unwrap_or([0.0, 0.0, 0.0, 1.0]),
             velocity: cfg.owner_velocity,

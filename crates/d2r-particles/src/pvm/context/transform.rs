@@ -23,6 +23,19 @@ impl SourceStep {
         current: [[f32; 4]; 4],
     ) -> ContextResult<()> {
         self.validate()?;
+        let frame = self.transform().frame();
+        let scale = frame.parent().config().owner_scale;
+        let scaled = |mut matrix: [[f32; 4]; 4]| {
+            if scale != 1.0 {
+                for row in &mut matrix[..3] {
+                    for component in &mut row[..3] {
+                        *component *= scale;
+                    }
+                }
+            }
+            matrix
+        };
+        let (previous, current) = (scaled(previous), scaled(current));
         need(
             previous
                 .iter()
@@ -31,7 +44,6 @@ impl SourceStep {
                 .all(|v| v.is_finite()),
             "source full owner matrices finite supported domain",
         )?;
-        let frame = self.transform().frame();
         let owner = frame.owner().ok_or_else(|| {
             ContextError("source owner matrices require actual pose samples".into())
         })?;
@@ -208,7 +220,7 @@ impl SourceTransformContext {
             let inverse = math::inverse_point(enter)?;
             interpolation::product(inverse, normalized_leave)
         };
-        math::rotate_point(q, input)
+        math::rotate_point(q, scale_local(input, self.owner_scale()))
     }
 }
 #[cfg(test)]
