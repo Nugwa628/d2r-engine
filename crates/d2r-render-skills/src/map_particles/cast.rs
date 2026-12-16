@@ -4669,19 +4669,9 @@ pub fn missile_instance_config(root_word: u32, sequence: u64, range_frames: f32)
 /// those functions read (mask 107 history rows built live from the owner poses, equal birth); the skull_capture
 /// orientation / identity / scene-hit flags stay off (the skull_capture source-orientation rule refuses the fire
 /// caster's input). The reference casters were played from captures, so this live profile is HYPOTHESIS.
-/// The others run under the default host. Programs that call the verified reference stub
-/// `view.axisSide_int_SceneCtx` (ice_cast_1) get it as the zero write of the reference probe, which is what the
-/// reference caster captures were made with (in-game value UNRESOLVED).
-pub fn new_instance(program: Arc<d2r_particles::pvm::EffectProgram>, mut cfg: InstanceConfig) -> std::result::Result<EffectInstance, d2r_particles::pvm::runtime::RuntimeError> {
-    if !program.reference_stubs.is_empty() {
-        cfg.allow_reference_stubs = true;
-    }
-    if program.probe_host_functions.is_empty() && !crate::world_host::object_state::program_uses_dxformdt_l2w(&program) {
-        EffectInstance::new(program, cfg)
-    } else {
-        let host = d2r_particles::pvm::probe_host::ProbeHost { mask107_history: true, equal_birth: true, source_orientation: false, no_scene_hit: false, native_axis_selector0: false, source_identities: false, rows: None };
-        EffectInstance::new_probe_host(program, cfg, host)
-    }
+pub fn new_instance(program: Arc<d2r_particles::pvm::EffectProgram>, cfg: InstanceConfig) -> std::result::Result<EffectInstance, d2r_particles::pvm::runtime::RuntimeError> {
+    let probe = !program.probe_host_functions.is_empty() || crate::world_host::object_state::program_uses_dxformdt_l2w(&program);
+    crate::prepared::packaging::render_instance(program, cfg, probe)
 }
 
 /// Classic table offset (x, y) as a world direction: x -> world x, y -> world z (diablo `ring_dir`).

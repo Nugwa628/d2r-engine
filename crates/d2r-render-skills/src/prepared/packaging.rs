@@ -172,15 +172,24 @@ pub fn flight_host_tag() -> &'static str {
 fn flight_host_tag_of(on: bool) -> &'static str {
     if on { "" } else { " flight-host-off" }
 }
-/// Instance of `program` under `sim`: the cast probe_host profile ([`cast_probe_host`]) when the program binds probe_host
-/// functions, otherwise `EffectInstance::new` (unchanged; it refuses probe_host programs).
-pub fn flight_instance(program: Arc<EffectProgram>, sim: InstanceConfig) -> std::result::Result<EffectInstance, String> {
-    if program.probe_host_functions.is_empty() || !flight_host_on() {
-        EffectInstance::new(program, sim)
-    } else {
+pub(crate) fn render_instance(program: Arc<EffectProgram>, sim: InstanceConfig, probe: bool) -> std::result::Result<EffectInstance, pvm::runtime::RuntimeError> {
+    if program.reference_stubs.as_slice() == ["view.axisSide_int_SceneCtx"] && program.probe_host_functions.is_empty() {
+        EffectInstance::new_with_render_view(program, sim)
+    } else if probe {
         EffectInstance::new_probe_host(program, sim, cast_probe_host())
+    } else {
+        EffectInstance::new(program, sim)
     }
-    .map_err(|e| format!("{e:?}"))
+}
+
+fn capture_instance(program: Arc<EffectProgram>, sim: InstanceConfig) -> std::result::Result<EffectInstance, pvm::runtime::RuntimeError> {
+    let probe = !program.probe_host_functions.is_empty();
+    render_instance(program, sim, probe)
+}
+
+pub fn flight_instance(program: Arc<EffectProgram>, sim: InstanceConfig) -> std::result::Result<EffectInstance, String> {
+    let probe = !program.probe_host_functions.is_empty() && flight_host_on();
+    render_instance(program, sim, probe).map_err(|e| format!("{e:?}"))
 }
 impl EffectSimulation for EffectFlight {
     fn instance(&self, program: Arc<EffectProgram>) -> std::result::Result<EffectInstance, String> {
@@ -620,7 +629,7 @@ impl PackSwitches {
         let stencil = if self.omit_stencil { " omit-stencil" } else { "" };
         let liqrib = if self.omit_liquid_ribbon { " omit-liqrib" } else { "" };
         let color0 = if self.dmesh_color0 { " dmesh-color0" } else { "" };
-        format!("{turb}{soft}{necro}{liq}{mips}{stencil}{liqrib}{color0}")
+        format!("{turb}{soft}{necro}{liq}{mips}{stencil}{liqrib}{color0} render-host-v1")
     }
     /// [`pack_params`] of these values.
     pub fn pack_params(&self) -> String {
@@ -1628,9 +1637,23 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
     }
     // ---- capture simulation: every live particle of every packaged renderer, frame by frame.
     let _lod = d2r_particles::pvm::lod::fixed_scope();
+    // Distance-based ribbons need a moving owner to emit any segments during a hostless capture.
+    let flight_options;
+    let opt = if opt.host.is_none() && !program.probe_host_functions.is_empty() && renderers.iter().any(|r| r.ribbon.is_some()) {
+        let flight = EffectFlight {
+            sim: spec.sim.clone(),
+            velocity: [0.0, 0.0, pvm::probe_host::SKULL_CAPTURE_SPEED_Z],
+            q: [0.0, 0.0, 0.0, 1.0],
+            range_s: None,
+        };
+        flight_options = PackOptions { host: Some(SimulationHost(Arc::new(flight))), ..opt.clone() };
+        &flight_options
+    } else {
+        opt
+    };
     let mut inst = match &opt.host {
         Some(h) => h.0.instance(program.clone()).map_err(|e| bad(format!("{}: {e}", spec.key)))?,
-        None => EffectInstance::new(program.clone(), spec.sim.clone()).map_err(|e| bad(format!("{e:?}")))?,
+        None => capture_instance(program.clone(), spec.sim.clone()).map_err(|e| bad(format!("{e:?}")))?,
     };
     if context.is_some() {
         inst.set_object_context(true); // The effect's context model
@@ -2360,7 +2383,7 @@ fn variant_slots(program: &Arc<EffectProgram>, spec: &EffectSpec, opt: &PackOpti
         let host = opt.host.as_ref().and_then(|h| h.0.reseeded(root_word));
         let mut inst = match &host {
             Some(h) => h.0.instance(program.clone()).map_err(|e| bad(format!("{}: seed variant {n}: {e}", spec.key)))?,
-            None => EffectInstance::new(program.clone(), InstanceConfig { seed: pvm::SeedPolicy::Native { root_word }, ..spec.sim.clone() }).map_err(|e| bad(format!("{e:?}")))?,
+            None => capture_instance(program.clone(), InstanceConfig { seed: pvm::SeedPolicy::Native { root_word }, ..spec.sim.clone() }).map_err(|e| bad(format!("{e:?}")))?,
         };
         if object_context {
             inst.set_object_context(true); // The effect's context model
@@ -2630,7 +2653,7 @@ mod packkey_tests {
     #[test]
     fn pack_switch_tokens_are_empty_by_default() {
         use super::PackSwitches as S;
-        const DEFAULT_REV: &str = " turb-native soft-ribbon lit-mesh-maggot omit-liq nat-mips omit-stencil omit-liqrib dmesh-color0";
+        const DEFAULT_REV: &str = " turb-native soft-ribbon lit-mesh-maggot omit-liq nat-mips omit-stencil omit-liqrib dmesh-color0 render-host-v1";
         let d = S::defaults();
         assert_eq!(d.pvm_params(), "");
         assert_eq!(d.flight_tag(), "");
@@ -2655,7 +2678,7 @@ mod packkey_tests {
         for (name, value, rest, pvm) in cases {
             // pvm tokens sit between the off-switch tokens and the pack revision tokens.
             let want = if pvm.is_empty() { rest.to_string() } else { format!("{pvm}{rest}") };
-            assert_eq!(set(name, value), want, "{name}={value}");
+            assert_eq!(set(name, value), format!("{want} render-host-v1"), "{name}={value}");
         }
         // The cast entry names the tokens of the switches in effect and no pvm token the process did not switch on.
         let live = S::from_env();

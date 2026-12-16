@@ -824,7 +824,10 @@ impl NativeSet {
         let made = if source_scene_view {
             EffectInstance::new_with_source_scene_view(effect.program.clone(), cfg.clone())
         } else {
-            EffectInstance::new(effect.program.clone(), cfg.clone())
+            let probe = !effect.program.probe_host_functions.is_empty();
+            #[cfg(feature = "map-viewer")]
+            let probe = probe && instance.entity_id & crate::world_host::object_state::DYN_ID != crate::world_host::object_state::DYN_ID;
+            crate::prepared::packaging::render_instance(effect.program.clone(), cfg.clone(), probe)
         };
         #[cfg(feature = "map-viewer")]
         let made = if source_scene_view {

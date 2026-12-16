@@ -61,6 +61,9 @@ impl Preparer for Census {
     fn version(&self) -> u32 {
         1
     }
+    fn params(&self) -> Vec<u8> {
+        serde_json::to_vec(&(packaging::pack_params(), &self.sources)).unwrap()
+    }
     fn prepare(&self, input: &Inputs, out: &mut Outputs) -> d2r_assets::Result<()> {
         let session = packaging::Session::new(input, "census")?;
         let opt = pack_options();
@@ -136,5 +139,43 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("particle-pack-census: {e}");
         std::process::exit(1);
+    }
+}
+
+#[test]
+#[ignore = "reads the installed game (D2R_GAME_FILES)"]
+fn capture_and_cast_use_transform_and_scene_hosts() {
+    use d2r_particles::pvm::{EffectInstance, EffectProgram};
+    use d2r_render_skills::map_particles::cast;
+    use std::sync::Arc;
+
+    let game = d2r_assets::gamefiles::require();
+    let sources = vec![
+        "data/hd/vfx/particles/missiles/lightning_strike/lightningstrike.particles".to_string(),
+        "data/hd/vfx/particles/missiles/poison_nova/fx_poison_nova.particles".to_string(),
+    ];
+    for (i, path) in sources.iter().enumerate() {
+        let program = Arc::new(EffectProgram::bind(&game.read(path).unwrap()).unwrap());
+        assert!(EffectInstance::new(program.clone(), InstanceConfig::default()).is_err());
+        if i == 0 {
+            for symbol in ["xform_w2l_f_masked_float3_int_pCtxS", "dxformdt_w2l_f_masked_float3_int_pCtxS"] {
+                assert!(program.probe_host_functions.iter().any(|s| s == symbol));
+            }
+        } else {
+            assert_eq!(program.reference_stubs, ["view.axisSide_int_SceneCtx"]);
+        }
+        let mut live = cast::new_instance(program, InstanceConfig::default()).unwrap();
+        assert!(!live.cfg.allow_reference_stubs);
+        for _ in 0..60 {
+            live.tick_frame(1.0 / 60.0).unwrap();
+        }
+    }
+    let census = Census { sources, results: Mutex::default() };
+    let dir = std::env::temp_dir().join("particle-pack-host-test");
+    Cache::open(&dir, Mode::Verify).unwrap().ensure(&census, &InstalledGame).unwrap();
+    let rows = census.results.into_inner().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (path, result) in rows {
+        assert!(matches!(result, Ok(n) if n > 0), "{path}: {result:?}");
     }
 }

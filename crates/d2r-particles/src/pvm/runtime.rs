@@ -272,6 +272,13 @@ impl From<VmError> for RuntimeError {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum SceneView {
+    Disabled,
+    Explicit,
+    Renderer,
+}
+
 /// One running original effect instance (all mutable state; the program is shared).
 pub struct EffectInstance {
     lifecycle: Option<life::LifecycleRuntime>,
@@ -320,7 +327,7 @@ pub struct EffectInstance {
     last_pose: Option<super::native_host::Pose>,
     /// Explicit view (`set_view`); `None` = probe camera at `cfg.camera_position` (read every tick).
     view: Option<ViewInput>,
-    source_scene_view: bool,
+    scene_view: SceneView,
     /// Probe host profile (`new_probe_host`) and its view for the current tick.
     probe_state: Option<super::probe_host::ProbeHost>,
     probe_frame: Option<super::probe_host::ProbeFrame>,
@@ -410,12 +417,12 @@ impl EffectInstance {
         if !program.probe_host_functions.is_empty() {
             return Err(RuntimeError(format!("functions of the probe host profile need new_host (UNRESOLVED otherwise): {:?}", program.probe_host_functions)));
         }
-        Self::create(program, cfg, None, false, None)
+        Self::create(program, cfg, None, SceneView::Disabled, None)
     }
     /// An instance under the probe host profile (`probe_host`), the host of the recorded
     /// Oblivion Knight skull captures. Explicit history rows must cover every frame that is ticked.
     pub fn new_probe_host(program: Arc<EffectProgram>, cfg: InstanceConfig, host: super::probe_host::ProbeHost) -> Result<EffectInstance, RuntimeError> {
-        Self::create(program, cfg, Some(host), false, None)
+        Self::create(program, cfg, Some(host), SceneView::Disabled, None)
     }
     /// Use the original single-active-camera SceneCtx callback with an explicit
     /// View on every tick. The other viewer host callbacks retain their domains.
@@ -429,14 +436,22 @@ impl EffectInstance {
         {
             return Err(RuntimeError("source SceneCtx requires the selected side-axis dependency and reference stubs disabled".into()));
         }
-        Self::create(program, cfg, None, true, None)
+        Self::create(program, cfg, None, SceneView::Explicit, None)
+    }
+
+    /// Resolve SceneCtx from set_view each frame, using the configured probe camera during capture.
+    pub fn new_with_render_view(program: Arc<EffectProgram>, mut cfg: InstanceConfig) -> Result<Self, RuntimeError> {
+        cfg.allow_reference_stubs = false;
+        let mut instance = Self::new_with_source_scene_view(program, cfg)?;
+        instance.scene_view = SceneView::Renderer;
+        Ok(instance)
     }
 
     /// Install real context before the deferred first initialization, with no
     /// change to the legacy InstanceConfig or constructor signature.
     pub fn new_with_context(parent:Arc<super::context::ActualAppInstanceConfig>,context:Arc<super::context::SourceTransformContext>)->Result<Self,RuntimeError> {
         context.frame().require_parent(&parent).map_err(|e|RuntimeError(e.0))?;
-        Self::create(parent.program().clone(), parent.config().clone(), None, false,
+        Self::create(parent.program().clone(), parent.config().clone(), None, SceneView::Disabled,
             Some(ActualRuntime { parent, context, committed: None, poisoned: false }))
     }
 
@@ -444,7 +459,7 @@ impl EffectInstance {
         program: Arc<EffectProgram>,
         cfg: InstanceConfig,
         probe_state: Option<super::probe_host::ProbeHost>,
-        source_scene_view: bool,
+        scene_view: SceneView,
         actual: Option<ActualRuntime>,
     ) -> Result<EffectInstance, RuntimeError> {
         if !cfg.owner_scale.is_finite() || cfg.owner_scale <= 0.0 {
@@ -453,7 +468,7 @@ impl EffectInstance {
         if !program.unresolved_functions.is_empty() {
             return Err(RuntimeError(format!("unported/stubbed functions (UNRESOLVED): {:?}", program.unresolved_functions)));
         }
-        if !program.reference_stubs.is_empty() && !cfg.allow_reference_stubs && !source_scene_view {
+        if !program.reference_stubs.is_empty() && !cfg.allow_reference_stubs && scene_view == SceneView::Disabled {
             return Err(RuntimeError(format!("reference warn-and-zero stubs need allow_reference_stubs (UNRESOLVED): {:?}", program.reference_stubs)));
         }
         if actual.is_none() && probe_state.is_none() && super::funcs::requires_context(&program) {
@@ -519,7 +534,7 @@ impl EffectInstance {
             pose: None,
             last_pose: None,
             view: None,
-            source_scene_view,
+            scene_view,
             probe_state,
             probe_frame: None,
             source_reservations: vec![0; n],
@@ -688,10 +703,16 @@ impl EffectInstance {
     pub fn tick_frame(&mut self, dt: f32) -> Result<(), RuntimeError> {
         if self.pending {return Err(RuntimeError("source cohort host frame pending".into()));}
         if self.actual.is_some() {return self.tick_context(dt);}
-        if self.source_scene_view {
-            return Err(RuntimeError("NeedInput: actual active SceneCtx View for this tick".into()));
+        let side = self.render_side()?;
+        self.tick_frame_impl(dt, side, None)
+    }
+
+    fn render_side(&self) -> Result<Option<[f32; 3]>, RuntimeError> {
+        match self.scene_view {
+            SceneView::Disabled => Ok(None),
+            SceneView::Explicit => Err(RuntimeError("NeedInput: actual active SceneCtx View for this tick".into())),
+            SceneView::Renderer => super::scene_view::side(self.view.unwrap_or_else(|| ViewInput::probe(self.cfg.camera_position))).map(Some),
         }
-        self.tick_frame_impl(dt, None, None)
     }
 
     /// True when this instance has at least one layer with `>= 64` live particles
@@ -701,7 +722,7 @@ impl EffectInstance {
         if !pvm_evolve_par_on()
             || self.pending
             || self.actual.is_some()
-            || self.source_scene_view
+            || self.scene_view != SceneView::Disabled
             || self.scope_plan.is_some()
             || self.lifecycle.is_some()
         {
@@ -724,8 +745,8 @@ impl EffectInstance {
     ) -> Result<(), RuntimeError> {
         if self.pending {return Err(RuntimeError("source cohort host frame pending".into()));}
         if self.actual.is_some() {return self.tick_context(dt);}
-        if self.source_scene_view {
-            return Err(RuntimeError("NeedInput: actual active SceneCtx View for this tick".into()));
+        if self.scene_view != SceneView::Disabled {
+            return self.tick_frame(dt);
         }
         let pool = pvm_evolve_par_on().then_some(pool_run);
         self.tick_frame_impl(dt, None, pool)
@@ -738,7 +759,7 @@ impl EffectInstance {
         dt: f32,
         view: ViewInput,
     ) -> Result<(), RuntimeError> {
-        if !self.source_scene_view || !(dt.is_finite() && dt > 0.0) {
+        if self.scene_view != SceneView::Explicit || !(dt.is_finite() && dt > 0.0) {
             return Err(RuntimeError("source SceneCtx tick requires an admitted instance and finite positive dt".into()));
         }
         let axis = super::scene_view::side(view)?;
@@ -1438,6 +1459,31 @@ pub fn pvm_evolve_par_on() -> bool {
 #[cfg(test)]
 mod update_context {
     use super::*;
+    #[test]
+    fn render_view_reads_camera_side_without_weakening_explicit_ticks() {
+        let program = Arc::new(EffectProgram {
+            layers: vec![], routes: vec![], child_rsm: None,
+            max_tick_delta: Ok(None), max_tick_count: Ok(None),
+            unresolved_functions: vec![], reference_stubs: vec![super::super::scene_view::SIDE_SYMBOL.into()],
+            probe_host_functions: vec![],
+            model: super::super::asset::Model { version: (2, 9, 5), revision: 0, objects: vec![] },
+        });
+        let mut strict = EffectInstance::new_with_source_scene_view(program.clone(), InstanceConfig::default()).unwrap();
+        assert!(strict.tick_frame(1.0 / 60.0).is_err());
+        let cfg = InstanceConfig { allow_reference_stubs: true, ..Default::default() };
+        let mut inst = EffectInstance::new_with_render_view(program, cfg).unwrap();
+        assert!(!inst.cfg.allow_reference_stubs);
+        assert_eq!(inst.render_side().unwrap(), Some([1.0, 0.0, 0.0]));
+        inst.tick_frame(1.0 / 60.0).unwrap();
+        let mut camera = ViewInput::probe([3.0, 2.0, 1.0]);
+        camera.view[..6].copy_from_slice(&[0.0, -1.0, 0.0, 0.0, 1.0, 0.0]);
+        inst.set_view(camera);
+        assert_eq!(inst.render_side().unwrap(), Some([0.0, 1.0, 0.0]));
+        inst.tick_frame(1.0 / 60.0).unwrap();
+        inst.set_view(ViewInput { view: [0.0; 16] });
+        assert!(inst.tick_frame(1.0 / 60.0).is_err());
+    }
+
     /// Default `Off` = the former path for every program; `Update` only outside init.
     #[test]
     fn update_context_predicates() {
