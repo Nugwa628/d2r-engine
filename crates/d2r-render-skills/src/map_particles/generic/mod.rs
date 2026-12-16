@@ -178,6 +178,25 @@ pub(crate) trait Create: Sync {
     }
 }
 
+/// Stand-in creator of a skill whose `cltdofunc` owns the client presentation and whose `srvdofunc` is server-side only: launches nothing.
+struct ClientOnly;
+static CLIENT_ONLY: ClientOnly = ClientOnly;
+
+impl Create for ClientOnly {
+    fn ids(&self) -> &'static [u32] {
+        &[]
+    }
+    fn plan(&self, _: &Ctx) -> Result<MissilePlan, String> {
+        Err("client-only skill has no creation plan".to_string())
+    }
+    fn launches(&self, _: &MissilePlan, _: &CastInput) -> Result<Vec<Launch>, String> {
+        Ok(Vec::new())
+    }
+    fn units(&self, _: &MissilePlan, _: &CastInput, _: &Launch) -> Result<Vec<EffectUnit>, String> {
+        Ok(Vec::new())
+    }
+}
+
 /// cltdofunc: client effects of the cast itself (extra overlays, ground effects, child missiles).
 pub(crate) trait CltDo: Sync {
     fn ids(&self) -> &'static [u32];
@@ -386,19 +405,25 @@ fn row_plans(plan: &MissilePlan) -> Vec<&MissilePlan> {
     out
 }
 
-/// Resolve skill `skill` at level `lvl`: creation (`srvdofunc`), cast (`cltdofunc`) and every missile's client functions.
+/// Resolve skill `skill` at level `lvl`: cast (`cltdofunc`), creation (`srvdofunc`, optional when a `cltdofunc` layer plans a program) and every missile's client functions.
 pub(crate) fn plan(read: Read, skill: u32, lvl: u32) -> Result<GenericPlan, String> {
     let tables = Tables::read(read)?;
     let row = tables.skill(skill)?;
     let name = row.get("skill").map(String::as_str).unwrap_or("");
     let cx = Ctx { read, tables: &tables, skill: row, id: skill, name, lvl };
-    let create = creator_of(row)?;
     let mut layers = Vec::new();
     if let Some(f) = func_of(row, FuncKind::CltDo)? {
         let h = lookup(FuncKind::CltDo, f, cltdos(), |h| h.ids(), |h| h.refused())?;
         layers.push(Bound::CltDo(h, h.plan(&cx, f)?));
     }
-    let base = create.plan(&cx)?;
+    let (create, base) = match creator_of(row) {
+        Ok(create) => (create, create.plan(&cx)?),
+        Err(e) if layers.is_empty() => return Err(e),
+        Err(e) => {
+            let base = layers.iter().flat_map(|b| b.parts().1.plans.first()).next().cloned().ok_or(e)?;
+            (&CLIENT_ONLY as &'static dyn Create, base)
+        }
+    };
     let mut seen = std::collections::BTreeSet::new();
     for p in row_plans(&base).into_iter().filter(|p| seen.insert(p.missile.to_ascii_lowercase())) {
         layers.extend(missile_layers(&cx, &p.missile)?);

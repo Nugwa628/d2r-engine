@@ -48,6 +48,51 @@ fn unknown_srvdofunc_names_kind_and_id() {
     assert!(resolve(901).unwrap_err().contains("srvdofunc 17"));
 }
 
+const CLT_SKILLS: &str = "skill\t*Id\tsrvdofunc\tsrvmissile\tcltdofunc\tcltmissilea\tcltcalc1\tcalc1\tParam1\tParam2\n\
+    server_only\t911\t8\t\t17\tfanarrow\t\t4\t3\t1\n\
+    server_only_bare\t912\t17\t\t\tfanarrow\t\t4\t3\t1\n";
+const CLT_MISSILES: &str = "Missile\t*ID\tVel\tRange\n\
+    fanarrow\t2\t24\t50\n";
+
+fn clt_files() -> BTreeMap<String, Vec<u8>> {
+    let entity = json!({"entities": [{"name": "fanarrow0", "components": [{"type": "VfxDefinitionComponent", "filename": "data/hd/vfx/particles/test/fanarrow_0.particles"}]}]});
+    BTreeMap::from([
+        (SKILLS_TXT.to_string(), CLT_SKILLS.as_bytes().to_vec()),
+        (MISSILES_TXT.to_string(), CLT_MISSILES.as_bytes().to_vec()),
+        (MISSILES_JSON.to_string(), json!({"fanarrow": "fanarrow"}).to_string().into_bytes()),
+        ("data/hd/missiles/fanarrow.json".to_string(), entity.to_string().into_bytes()),
+    ])
+}
+
+#[test]
+fn ported_cltdofunc_drives_a_skill_whose_srvdofunc_is_server_only() {
+    let files = clt_files();
+    let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
+    let gp = plan(&read, 911, 1).unwrap();
+    assert!(gp.base.program.ends_with("fanarrow_0.particles"), "{}", gp.base.program);
+    assert!(!gp.plans().is_empty());
+    let cast = CastInput {
+        origin: [0.0; 3],
+        target: [20.0, 0.0, 0.0],
+        facing: [1.0, 0.0, 0.0],
+        release: crate::map_particles::cast::Release { time: 0.5, bone: String::new(), offset: [0.0; 3] },
+        release_rel: None,
+        clip: "bow_sc".into(),
+        clip_s: 1.0,
+        caster: None,
+        grid: None,
+    };
+    let units = gp.spawn(&cast).unwrap();
+    assert!(!units.is_empty() && units.iter().all(|u| u.program.ends_with("fanarrow_0.particles")));
+}
+
+#[test]
+fn unported_srvdofunc_without_a_cltdofunc_still_names_the_id() {
+    let files = clt_files();
+    let err = plan(&|rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing")), 912, 1).err().expect("refused");
+    assert!(err.contains("srvdofunc 17"), "{err}");
+}
+
 #[test]
 fn lob_row_is_claimed_by_lob_creator() {
     let err = resolve(902).unwrap_err();
