@@ -68,7 +68,7 @@
 use crate::assets::Assets;
 use crate::draw::Rect;
 use crate::inventory::{self, FeedbackStyle, Inventory, Item, Location, ServerCursor, Verdict};
-use crate::inventory_layout::{PanelTransform, ScreenGrid};
+use crate::inventory_layout::{GridDims, PanelTransform, ScreenGrid};
 use crate::inventory_layout::{self, ButtonLayout, GridLayout, ImageLayout, InventoryLayout, TextLayout};
 use crate::jsonc::{self, LRect};
 use crate::stash_panel::{fits, swap_target};
@@ -84,8 +84,8 @@ pub fn cube_belt_polish_on() -> bool {
 
 /// The installed HD mouse layout.
 pub const LAYOUT_FILE: &str = "horadriccubelayouthd.json";
-/// Installed `inventory.txt` "Transmogrify Box Page 1": gridX 3, gridY 4 (module note).
-pub const SERVER_GRID: [u8; 2] = [3, 4];
+/// Vanilla `inventory.txt` cube grid (3 x 4); a server with a larger cube publishes its own in [`Inventory::size`].
+pub const SERVER_GRID: [u8; 2] = GridDims::CUBE.cells();
 
 /// The `flourish` animated image (recorded, not drawn: module UNRESOLVED).
 #[derive(Clone, Debug, PartialEq)]
@@ -118,6 +118,18 @@ pub struct CubeLayout {
 impl CubeLayout {
     pub fn transform(&self, extent: [f32; 2]) -> PanelTransform {
         PanelTransform::new(extent, self.anchor, self.rect, self.panel_scale)
+    }
+
+    /// The panel rect grown to cover a served cube of `dims` beyond the installed art grid.
+    pub fn rect_for(&self, dims: GridDims) -> LRect {
+        let [dx, dy] = self.grid.growth(dims);
+        LRect { w: self.rect.w + dx, h: self.rect.h + dy, ..self.rect }
+    }
+
+    /// The click catcher grown to cover a served cube of `dims` beyond the installed art grid.
+    pub fn catcher_for(&self, dims: GridDims) -> LRect {
+        let [dx, dy] = self.grid.growth(dims);
+        LRect { w: self.click_catcher.w + dx, h: self.click_catcher.h + dy, ..self.click_catcher }
     }
 
     /// Reads the installed layout through the HD profile.
@@ -265,9 +277,9 @@ fn item_at<'a>(grid: &'a Inventory<'a>, cell: (u8, u8)) -> Option<&'a Item<'a>> 
     })
 }
 
-/// The usable cube grid: the published server grid capped at the layout's art grid.
-pub fn usable_cells(layout: &CubeLayout, cube: &Inventory<'_>) -> [u8; 2] {
-    [layout.grid.cells[0].min(cube.size[0]), layout.grid.cells[1].min(cube.size[1])]
+/// The usable cube grid: the published server grid, authoritative over the art grid.
+pub fn usable_cells(_layout: &CubeLayout, cube: &Inventory<'_>) -> [u8; 2] {
+    cube.size
 }
 
 #[derive(Default)]
@@ -304,6 +316,11 @@ impl CubePanel {
     /// The panel's screen rect (for the host's covered areas).
     pub fn bounds(ui: &Ui<'_>, layout: &CubeLayout) -> Rect {
         layout.transform([ui.w, ui.h]).bounds(layout.rect, layout.click_catcher)
+    }
+
+    /// [`Self::bounds`] for a served cube of `dims`: the rect also covers the cells beyond the installed art grid.
+    pub fn bounds_for(ui: &Ui<'_>, layout: &CubeLayout, dims: GridDims) -> Rect {
+        layout.transform([ui.w, ui.h]).bounds(layout.rect_for(dims), layout.catcher_for(dims))
     }
 
     /// Opens or closes the panel locally (the product opens it on the server's 0x77 21). Closing disarms Transmute.
@@ -580,7 +597,7 @@ impl CubePanel {
         self.hovered = None;
         self.feedback = None;
 
-        let catcher = transform.rect(layout.click_catcher);
+        let catcher = transform.rect(layout.catcher_for(cube.dims()));
         ui.interact(id(&["cube", "click_catcher"]), catcher, true);
         for image in [&layout.background, &layout.hinge].into_iter().flatten() {
             let p = transform.point(image.at);
@@ -690,7 +707,7 @@ impl CubePanel {
         if let (Some(item), Some((inv_layout, inv))) = (self.selection(cube).copied(), frame.inventory) {
             let inv_transform = inv_layout.transform([ui.w, ui.h]);
             let bag = &inv_layout.grid;
-            let bag_count = [bag.cells[0].min(inv.size[0]), bag.cells[1].min(inv.size[1])];
+            let bag_count = inv.size;
             let bag = ScreenGrid::new(bag, inv_transform, bag_count);
             if !ui.blocked {
                 let c = ui.input.cursor;

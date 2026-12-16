@@ -374,3 +374,82 @@ fn clear_local_selection_and_transmute_guards_when_carrying() {
     panel.clear_local_selection();
     assert_eq!(panel.take_cursor_place(), None);
 }
+
+#[test]
+fn the_vanilla_cube_default_is_3_by_4_and_extended_is_published_by_the_server() {
+    assert_eq!((SERVER_GRID, GridDims::CUBE.cells()), ([3, 4], [3, 4]));
+    let l = layout();
+    let vanilla = Inventory { size: SERVER_GRID, equipment: &[], items: &[] };
+    let extended = Inventory { size: GridDims::new(10, 8).cells(), equipment: &[], items: &[] };
+    assert_eq!((vanilla.dims(), extended.dims()), (GridDims::CUBE, GridDims::new(10, 8)));
+    assert_eq!(usable_cells(&l, &vanilla), [3, 4]);
+    assert_eq!(usable_cells(&l, &extended), [10, 8], "the served grid is not capped at the 3 x 4 art grid");
+}
+
+#[test]
+fn the_cube_panel_and_click_catcher_grow_with_the_served_grid() {
+    let l = layout();
+    assert_eq!(l.rect_for(GridDims::CUBE), l.rect);
+    assert_eq!(l.catcher_for(GridDims::CUBE), l.click_catcher);
+    // art 3 x 4 at cell 10: 7 more columns and 4 more rows
+    assert_eq!(l.catcher_for(GridDims::new(10, 8)), LRect { x: 1., y: 2., w: 30. + 70., h: 40. + 40. });
+    assert_eq!(l.rect_for(GridDims::new(10, 8)), LRect { x: 10., y: -20., w: 300. + 70., h: 400. + 40. });
+    assert_eq!(l.catcher_for(GridDims::new(2, 2)), l.click_catcher, "a smaller grid never shrinks it");
+}
+
+#[test]
+fn extended_cube_places_and_rejects_by_the_served_10_by_8_grid() {
+    // PLACEHOLDER state for this fixture only: items spread over the 10 x 8 cube.
+    let cube_items = [
+        item(10, [1, 2], Location::Bag { column: 0, row: 0 }),
+        item(11, [2, 2], Location::Bag { column: 8, row: 6 }),
+        item(12, [1, 1], Location::Bag { column: 5, row: 4 }),
+    ];
+    let cube = Inventory { size: [10, 8], equipment: &[], items: &cube_items };
+    let mut panel = CubePanel::default();
+    panel.set_open(true);
+    // a click on a cell beyond the vanilla 3 x 4 picks the item there
+    assert_eq!(panel.activate_cube(&cube, None, (9, 7)), None);
+    assert_eq!((panel.selected_item(&cube), panel.carrying(&cube)), (Some(11), true));
+    assert_eq!(panel.placement_cube(&cube, None, (6, 4)), Some(Verdict::Accepted), "free cells right of the old grid");
+    assert_eq!(panel.placement_cube(&cube, None, (5, 3)), Some(Verdict::Rejected), "2 x 2 over item 12");
+    assert_eq!(panel.placement_cube(&cube, None, (9, 6)), Some(Verdict::Rejected), "2 x 2 leaves column 10");
+    assert_eq!(panel.placement_cube(&cube, None, (8, 7)), Some(Verdict::Rejected), "2 x 2 leaves row 8");
+    assert_eq!(panel.activate_cube(&cube, None, (10, 0)), None, "outside the served grid");
+    assert_eq!(panel.activate_cube(&cube, None, (0, 8)), None, "outside the served grid");
+    assert_eq!(
+        panel.activate_cube(&cube, None, (7, 2)),
+        Some(CubeMove { item_id: 11, from: CubePlace::Cube { column: 8, row: 6 }, to: CubePlace::Cube { column: 7, row: 2 } })
+    );
+}
+
+#[test]
+fn vanilla_cube_keeps_rejecting_cells_outside_3_by_4() {
+    let cube_items = [item(10, [1, 1], Location::Bag { column: 2, row: 3 })];
+    let cube = Inventory { size: SERVER_GRID, equipment: &[], items: &cube_items };
+    let mut panel = CubePanel::default();
+    panel.set_open(true);
+    assert_eq!(panel.activate_cube(&cube, None, (2, 3)), None);
+    assert_eq!(panel.placement_cube(&cube, None, (2, 3)), Some(Verdict::Accepted), "its own cell");
+    assert_eq!(panel.placement_cube(&cube, None, (3, 0)), None, "column 3 is outside 3 x 4");
+    assert_eq!(panel.placement_cube(&cube, None, (0, 4)), None, "row 4 is outside 3 x 4");
+    assert_eq!(panel.placement_cube(&cube, None, (2, 3)), Some(Verdict::Accepted));
+    assert_eq!(panel.placement_cube(&cube, None, (0, 0)), Some(Verdict::Accepted));
+}
+
+#[test]
+fn a_carried_cube_item_lands_in_the_extended_backpack_rows() {
+    // PLACEHOLDER state for this fixture only.
+    let cube_items = [item(10, [1, 1], Location::Bag { column: 9, row: 7 })];
+    let cube = Inventory { size: [10, 8], equipment: &[], items: &cube_items };
+    let bag_items = [item(20, [2, 2], Location::Bag { column: 0, row: 4 })];
+    let bag = Inventory { size: [10, 6], equipment: &SLOTS, items: &bag_items };
+    let mut panel = CubePanel::default();
+    panel.set_open(true);
+    panel.activate_cube(&cube, None, (9, 7));
+    assert_eq!(panel.activate_inventory(&cube, &bag, Location::Bag { column: 1, row: 5 }), None, "overlaps item 20");
+    assert_eq!(
+        panel.activate_inventory(&cube, &bag, Location::Bag { column: 9, row: 5 }),
+        Some(CubeMove { item_id: 10, from: CubePlace::Cube { column: 9, row: 7 }, to: CubePlace::Inventory(Location::Bag { column: 9, row: 5 }) })
+    );
+}

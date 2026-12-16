@@ -122,6 +122,45 @@ pub struct ImageLayout {
     pub frame: u32,
 }
 
+/// Columns and rows of an item grid, as the server's `inventory.txt` (`gridX`, `gridY`) publishes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GridDims {
+    pub cols: u8,
+    pub rows: u8,
+}
+
+impl GridDims {
+    /// Vanilla player backpack.
+    pub const BACKPACK: Self = Self::new(10, 4);
+    /// Vanilla Horadric Cube page.
+    pub const CUBE: Self = Self::new(3, 4);
+
+    pub const fn new(cols: u8, rows: u8) -> Self {
+        Self { cols, rows }
+    }
+
+    /// Columns and rows in the `[columns, rows]` form the panels' APIs take.
+    pub const fn cells(self) -> [u8; 2] {
+        [self.cols, self.rows]
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.cols == 0 || self.rows == 0
+    }
+}
+
+impl From<[u8; 2]> for GridDims {
+    fn from([cols, rows]: [u8; 2]) -> Self {
+        Self { cols, rows }
+    }
+}
+
+impl From<GridDims> for [u8; 2] {
+    fn from(dims: GridDims) -> Self {
+        dims.cells()
+    }
+}
+
 /// The `InventoryGridWidget`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GridLayout {
@@ -132,6 +171,23 @@ pub struct GridLayout {
 }
 
 impl GridLayout {
+    pub fn dims(&self) -> GridDims {
+        self.cells.into()
+    }
+
+    /// Layout width and height (panel space) that `dims` adds beyond the installed art grid; never negative.
+    pub fn growth(&self, dims: GridDims) -> [f32; 2] {
+        let extra = |want: u8, have: u8, cell: f32| (f32::from(want) - f32::from(have)).max(0.) * cell;
+        [extra(dims.cols, self.cells[0], self.cell[0]), extra(dims.rows, self.cells[1], self.cell[1])]
+    }
+
+    /// The same grid with `dims` cells at the installed cell size, growing right and down from `origin`.
+    #[must_use]
+    pub fn with_dims(mut self, dims: GridDims) -> Self {
+        self.cells = dims.cells();
+        self
+    }
+
     /// Layout rect (panel space) of the footprint of `size` cells at `column`, `row`.
     pub fn footprint(&self, column: u8, row: u8, size: [u8; 2]) -> LRect {
         LRect {
@@ -286,11 +342,24 @@ impl InventoryLayout {
         PanelTransform::new(extent, self.anchor, self.rect, self.panel_scale)
     }
 
+    /// The click catcher grown to cover a served bag of `dims`.
+    pub fn catcher_for(&self, dims: GridDims) -> LRect {
+        let [dx, dy] = self.grid.growth(dims);
+        LRect { w: self.click_catcher.w + dx, h: self.click_catcher.h + dy, ..self.click_catcher }
+    }
+
+    /// Screen rect of the panel for a served bag of `dims` (world click routing; [`Self::catcher_for`]).
+    pub fn bounds_for(&self, extent: [f32; 2], dims: GridDims) -> crate::draw::Rect {
+        let [dx, dy] = self.grid.growth(dims);
+        let root = LRect { w: self.rect.w + dx, h: self.rect.h + dy, ..self.rect };
+        self.transform(extent).bounds(root, self.catcher_for(dims))
+    }
+
     /// Bag cell for a carried footprint at an independent pointer sample, in frame pixels (the connected client's
-    /// physical button-up position; the same grid transform and footprint rule as the panel's own hover).
+    /// physical button-up position; the same grid transform and footprint rule as the panel's own hover). `bag` is
+    /// the served grid and is authoritative: it can be larger than the installed art grid.
     pub fn bag_target_at(&self, extent: [f32; 2], bag: [u8; 2], cursor: [f32; 2], size: [u8; 2]) -> Option<(u8, u8)> {
-        let cells = [bag[0].min(self.grid.cells[0]), bag[1].min(self.grid.cells[1])];
-        let grid = ScreenGrid::new(&self.grid, self.transform(extent), cells);
+        let grid = ScreenGrid::new(&self.grid, self.transform(extent), bag);
         if !grid.fits(0, 0, size) {
             return None;
         }
@@ -602,6 +671,95 @@ mod tests {
         // Base-only unnamed children follow the derived ones in base order; a derived file without children keeps them.
         assert_eq!(kids(&merge_widget(&tree(&[other, cover]), &tree(&[named, cover]))), ["N", "Cover", "Other"]);
         assert_eq!(kids(&merge_widget(&tree(&[other, cover]), &parse(r#"{ "type": "Widget", "name": "Tab3" }"#).unwrap())), ["Other", "Cover"]);
+    }
+
+    fn bag_layout(cells: [u8; 2]) -> InventoryLayout {
+        InventoryLayout {
+            variant: Variant::Expansion,
+            anchor: [0., 0.],
+            rect: LRect { x: 0., y: 0., w: 400., h: 500. },
+            panel_scale: 1.,
+            click_catcher: LRect { x: 0., y: 0., w: 400., h: 500. },
+            background: None,
+            hinge: None,
+            title: None,
+            gold_amount: None,
+            gold_button: None,
+            close: None,
+            grid: GridLayout { origin: [100., 100.], cells, cell: [10., 10.], gem_socket: None },
+            slots: Vec::new(),
+            swap: None,
+        }
+    }
+
+    #[test]
+    fn grid_dims_keep_the_vanilla_defaults_and_convert_both_ways() {
+        assert_eq!((GridDims::BACKPACK, GridDims::CUBE), (GridDims::new(10, 4), GridDims::new(3, 4)));
+        assert_eq!(GridDims::from([10, 6]), GridDims { cols: 10, rows: 6 });
+        assert_eq!(<[u8; 2]>::from(GridDims::new(10, 8)), [10, 8]);
+        assert_eq!(GridDims::new(3, 4).cells(), [3, 4]);
+        assert!(GridDims::new(0, 4).is_empty() && GridDims::new(10, 0).is_empty() && !GridDims::BACKPACK.is_empty());
+        assert_eq!(bag_layout([10, 4]).grid.dims(), GridDims::BACKPACK);
+    }
+
+    #[test]
+    fn grid_growth_counts_only_the_cells_beyond_the_art() {
+        let art = bag_layout([10, 4]).grid;
+        assert_eq!(art.growth(GridDims::BACKPACK), [0., 0.]);
+        assert_eq!(art.growth(GridDims::new(10, 6)), [0., 20.]);
+        assert_eq!(art.growth(GridDims::new(12, 6)), [20., 20.]);
+        assert_eq!(art.growth(GridDims::new(6, 2)), [0., 0.], "a smaller served grid never shrinks the panel");
+        let cube = bag_layout([3, 4]).grid;
+        assert_eq!(cube.growth(GridDims::new(10, 8)), [70., 40.]);
+        assert_eq!(art.clone().with_dims(GridDims::new(10, 6)).cells, [10, 6]);
+        assert_eq!(art.footprint(0, 5, [1, 1]), LRect { x: 100., y: 150., w: 10., h: 10. }, "row 5 continues the art pitch");
+    }
+
+    #[test]
+    fn the_panel_rect_covers_a_taller_served_backpack() {
+        let layout = bag_layout([10, 4]);
+        let extent = [1920., 2160.];
+        let vanilla = layout.bounds_for(extent, GridDims::BACKPACK);
+        assert_eq!(vanilla, layout.transform(extent).bounds(layout.rect, layout.click_catcher));
+        assert_eq!(layout.catcher_for(GridDims::BACKPACK), layout.click_catcher);
+        let tall = layout.bounds_for(extent, GridDims::new(10, 6));
+        assert_eq!((tall.x, tall.y, tall.w, tall.h), (vanilla.x, vanilla.y, vanilla.w, vanilla.h + 20.));
+        assert_eq!(layout.catcher_for(GridDims::new(10, 6)), LRect { x: 0., y: 0., w: 400., h: 520. });
+    }
+
+    #[test]
+    fn bag_target_at_hit_tests_vanilla_and_extended_backpacks() {
+        let layout = bag_layout([10, 4]);
+        let extent = [1920., 2160.];
+        let one = [1, 1];
+        // Row 3 is the last vanilla row; row 5 exists only in the served 10 x 6 grid.
+        assert_eq!(layout.bag_target_at(extent, [10, 4], [105., 135.], one), Some((0, 3)));
+        assert_eq!(layout.bag_target_at(extent, [10, 4], [105., 155.], one), None, "row 5 is outside a 10 x 4 bag");
+        assert_eq!(layout.bag_target_at(extent, [10, 6], [105., 155.], one), Some((0, 5)));
+        assert_eq!(layout.bag_target_at(extent, [10, 6], [195., 155.], one), Some((9, 5)));
+        assert_eq!(layout.bag_target_at(extent, [10, 6], [205., 155.], one), None, "right of column 9");
+        // A 2 x 2 item over the bottom-right cell is pulled back inside the served grid.
+        assert_eq!(layout.bag_target_at(extent, [10, 6], [195., 155.], [2, 2]), Some((8, 4)));
+        assert_eq!(layout.bag_target_at(extent, [10, 4], [195., 135.], [2, 2]), Some((8, 2)));
+        // A footprint taller than the grid never fits.
+        assert_eq!(layout.bag_target_at(extent, [10, 4], [105., 135.], [1, 5]), None);
+        assert_eq!(layout.bag_target_at(extent, [10, 6], [105., 135.], [1, 5]), Some((0, 1)));
+    }
+
+    #[test]
+    fn screen_grid_places_footprints_row_by_row_in_the_extended_backpack() {
+        let layout = bag_layout([10, 4]);
+        let transform = layout.transform([1920., 2160.]);
+        let grid = ScreenGrid::new(&layout.grid, transform, [10, 6]);
+        assert!(grid.fits(0, 4, [10, 2]) && grid.fits(9, 5, [1, 1]));
+        assert!(!grid.fits(0, 5, [1, 2]) && !grid.fits(9, 0, [2, 1]) && !grid.fits(0, 0, [0, 1]));
+        assert_eq!((grid.bounds().w, grid.bounds().h), (100., 60.));
+        assert_eq!(grid.hit([105., 105.]), Some((0, 0)));
+        assert_eq!(grid.hit([199., 159.]), Some((9, 5)));
+        assert_eq!(grid.hit([100., 160.]), None);
+        let vanilla = ScreenGrid::new(&layout.grid, transform, [10, 4]);
+        assert_eq!(vanilla.hit([199., 159.]), None);
+        assert_eq!(vanilla.hit([199., 139.]), Some((9, 3)));
     }
 
     #[test]

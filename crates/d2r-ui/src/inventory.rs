@@ -92,6 +92,7 @@ pub mod cursor_item;
 pub mod gold_drop;
 
 use crate::draw::Rect;
+pub use crate::inventory_layout::GridDims;
 use crate::inventory_layout::{ButtonLayout, ImageLayout, TextLayout};
 use crate::jsonc::LRect;
 use crate::ui::{Frames, Ui, id};
@@ -140,13 +141,18 @@ pub const BODY_SLOTS: [EquipmentSlot<'static>; 10] = [
 ];
 
 pub struct Inventory<'a> {
-    /// Number of columns and rows in the bag (the character's `inventory.txt` grid; 10 x 4 for every class).
+    /// Columns and rows of the served bag (10 x 4 vanilla, 10 x 6 extended); authoritative over the art grid.
     pub size: [u8; 2],
     pub equipment: &'a [EquipmentSlot<'a>],
     pub items: &'a [Item<'a>],
 }
 
 impl Inventory<'_> {
+    /// [`Self::size`] as [`GridDims`].
+    pub fn dims(&self) -> GridDims {
+        self.size.into()
+    }
+
     fn item_at(&self, target: Location) -> Option<&Item<'_>> {
         self.items
             .iter()
@@ -451,6 +457,11 @@ pub fn panel_rect(ui: &Ui<'_>, layout: &InventoryLayout) -> Rect {
     layout.transform([ui.w, ui.h]).bounds(layout.rect, layout.click_catcher)
 }
 
+/// [`panel_rect`] for a served bag of `dims`: the rect also covers the rows and columns beyond the installed art.
+pub fn panel_rect_for(ui: &Ui<'_>, layout: &InventoryLayout, dims: GridDims) -> Rect {
+    layout.bounds_for([ui.w, ui.h], dims)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ItemPressCarry {
     Empty,
@@ -742,7 +753,7 @@ impl InventoryPanel {
             return None;
         }
         let grid = &layout.grid;
-        let cells = [grid.cells[0].min(inventory.size[0]), grid.cells[1].min(inventory.size[1])];
+        let cells = inventory.size;
         let bag = ScreenGrid::new(grid, layout.transform([ui.w, ui.h]), cells);
         bag.fits(column, row, item.size).then(|| bag.area(column, row, item.size))
     }
@@ -823,7 +834,7 @@ impl InventoryPanel {
         self.feedback = None;
 
         // The click catcher first: the widgets after it take the press over it.
-        let catcher = transform.rect(layout.click_catcher);
+        let catcher = transform.rect(layout.catcher_for(inventory.dims()));
         ui.interact(id(&["inventory", "click_catcher"]), catcher, true);
 
         for image in [&layout.background, &layout.hinge].into_iter().flatten() {
@@ -871,7 +882,7 @@ impl InventoryPanel {
 
         // Bag grid: one hit cell per grid cell; items over them by footprint.
         let grid = &layout.grid;
-        let cells = [grid.cells[0].min(inventory.size[0]), grid.cells[1].min(inventory.size[1])];
+        let cells = inventory.size;
         let bag = ScreenGrid::new(grid, transform, cells);
         let bag_id = id(&["inventory", "bag"]);
         let mut hovered_cell = None;
@@ -1601,6 +1612,62 @@ mod tests {
         panel.set_server_cursor(None);
         assert_eq!(panel.placement(&inventory, bag(5, 0)), None);
         assert_eq!((panel.placement_feedback(), panel.feedback_style), (None, None), "no frame drawn, no style by default");
+    }
+
+    #[test]
+    fn the_served_bag_is_10_by_4_vanilla_or_10_by_6_extended() {
+        let item = |id: u32, size: [u8; 2], column: u8, row: u8| Item { id, label: "item", size, location: Location::Bag { column, row }, icon: None };
+        let items = [item(1, [2, 2], 0, 0), item(2, [1, 3], 9, 3)];
+        let vanilla = Inventory { size: GridDims::BACKPACK.cells(), equipment: &BODY_SLOTS, items: &items[..1] };
+        let extended = Inventory { size: [10, 6], equipment: &BODY_SLOTS, items: &items };
+        assert_eq!((vanilla.dims(), extended.dims()), (GridDims::new(10, 4), GridDims::new(10, 6)));
+        let bag = |column, row| Location::Bag { column, row };
+        for (inventory, edge, below) in [(&vanilla, bag(9, 3), bag(0, 4)), (&extended, bag(9, 5), bag(0, 6))] {
+            assert!(inventory.has_location(edge), "last cell");
+            assert!(!inventory.has_location(below), "first cell below the grid");
+            assert!(!inventory.has_location(bag(10, 0)), "first cell right of the grid");
+        }
+        assert!(inventory_has_room(&vanilla, [1, 3], bag(5, 1)) && !inventory_has_room(&vanilla, [1, 3], bag(5, 2)), "a 1 x 3 item needs rows 1..4 of 4");
+        assert!(inventory_has_room(&extended, [1, 3], bag(5, 3)), "rows 3..6 exist only in 10 x 6");
+        assert!(inventory_has_room(&extended, [2, 2], bag(7, 4)) && !inventory_has_room(&extended, [2, 2], bag(7, 5)));
+        assert!(!inventory_has_room(&extended, [1, 1], bag(9, 3)), "item 2 occupies (9, 3)..(9, 5)");
+        assert!(!inventory_has_room(&extended, [1, 1], bag(9, 5)), "item 2's last cell");
+        assert!(inventory_has_room(&extended, [1, 1], bag(8, 5)));
+        assert!(!inventory_has_room(&extended, [0, 1], bag(0, 5)), "an empty footprint never fits");
+    }
+
+    fn inventory_has_room(inventory: &Inventory<'_>, size: [u8; 2], at: Location) -> bool {
+        inventory.fits(&Item { id: 99, label: "probe", size, location: at, icon: None }, at)
+    }
+
+    #[test]
+    fn a_taller_served_bag_extends_the_panel_rect_and_hover_rows() {
+        use crate::inventory_layout::GridLayout;
+        let layout = InventoryLayout {
+            variant: Variant::Expansion,
+            anchor: [0., 0.],
+            panel_scale: 1.,
+            rect: LRect { x: 0., y: 0., w: 1162., h: 1507. },
+            click_catcher: LRect { x: 0., y: 0., w: 1162., h: 1507. },
+            background: None,
+            hinge: None,
+            title: None,
+            gold_amount: None,
+            gold_button: None,
+            close: None,
+            grid: GridLayout { origin: [93., 897.], cells: [10, 4], cell: [98., 98.], gem_socket: None },
+            slots: Vec::new(),
+            swap: None,
+        };
+        let extent = [3840., 2160.];
+        let vanilla = layout.bounds_for(extent, GridDims::BACKPACK);
+        let extended = layout.bounds_for(extent, GridDims::new(10, 6));
+        assert_eq!((vanilla.w, vanilla.h), (1162., 1507.));
+        assert_eq!((extended.w, extended.h), (1162., 1507. + 196.), "two more 98 unit rows");
+        assert_eq!((extended.x, extended.y), (vanilla.x, vanilla.y));
+        let (x, y) = (93. + 98. * 9.5, 897. + 98. * 5.5);
+        assert_eq!(layout.bag_target_at(extent, [10, 6], [x, y], [1, 1]), Some((9, 5)), "row 5 of the extended bag");
+        assert_eq!(layout.bag_target_at(extent, [10, 4], [x, y], [1, 1]), None, "the same point misses a 10 x 4 bag");
     }
 
     #[test]
