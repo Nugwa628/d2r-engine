@@ -22,8 +22,10 @@
 //! and list their known differences. Withhold only skills that cannot run.
 use super::cast::{plan, CasterPlan, MissilePlan, Read, Release, SubRole, ORB_OFF};
 use super::diablo::CLASSIC_HZ;
+use super::generic;
 use d2r_game::walkability::CollisionGrid;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 pub mod blizzard;
 pub mod state;
@@ -411,9 +413,209 @@ pub fn plan_of(read: Read, skill: u32) -> std::result::Result<MissilePlan, Strin
 /// "Can this skill cast at all" (skill bar query, bar): `Ok()` when `skill` is admitted and its chain and
 /// programs loaded at viewer start; `Err(reason)` otherwise (the greyed slot's text). Valid after
 /// `extend_catalogue` (before it: Err "cast effects not loaded"). Skills another module casts (Diablo's
-/// Flame Circle 195, diablo) are not covered here.
+/// Flame Circle 195, diablo) are not covered here. Follows [`presenter`]: a retail skill answers as before, a
+/// repurposed or mod-added one answers from the generic presenter's resolution.
 pub fn castable(skill: u32) -> std::result::Result<(), String> {
-    super::cast::status(skill)
+    castable_from(presenter(skill), skill)
+}
+
+fn castable_from(presenter: Presenter, skill: u32) -> std::result::Result<(), String> {
+    match presenter {
+        Presenter::Retail => super::cast::status(skill),
+        Presenter::Generic => Ok(()),
+        Presenter::Withheld(reason) => Err(reason),
+    }
+}
+
+/// skills.txt level the generic presenter resolves at (the table chain's own level).
+const GENERIC_LEVEL: u32 = super::cast::SKILL_LEVEL as u32;
+
+/// Which presenter draws a skill id: the retail hand-coded one, the data-driven [`GenericCast`], or none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Presenter {
+    /// The id still names the installed game's skill: `lookup_skill`, `classfx` and the cast table, unchanged.
+    Retail,
+    /// A repurposed or mod-added id whose function ids all resolve: [`generic_cast`] draws it.
+    Generic,
+    /// Neither draws it; the reason names the skill row and the unported or refused function ids, or the missing overlay row.
+    Withheld(String),
+}
+
+/// A repurposed or mod-added skill resolved through the generic presenter (skills.txt / missiles.txt function ids).
+#[derive(Clone)]
+pub struct GenericCast {
+    plan: Arc<generic::GenericPlan>,
+}
+
+impl GenericCast {
+    /// Resolve `skill`: creation, `cltdofunc` and every missile's client functions; `Err` names the first unported or refused id.
+    pub fn resolve(read: Read, skill: u32) -> std::result::Result<Self, String> {
+        generic::plan(read, skill, GENERIC_LEVEL).map(|plan| Self { plan: Arc::new(plan) })
+    }
+
+    pub fn skill(&self) -> u32 {
+        self.plan.skill
+    }
+
+    pub fn name(&self) -> &str {
+        &self.plan.name
+    }
+
+    /// Every program plan to pack and bind at start: the creation chain plus the plans of every handler layer.
+    pub fn plans(&self) -> Vec<&MissilePlan> {
+        self.plan.plans()
+    }
+
+    /// The creation plan with the layer plans whose program it does not already name added as [`SubRole::Unit`] programs,
+    /// so one plan per skill id packs and binds everything [`Self::spawn`] and [`Self::spawn_hit`] can place.
+    pub fn pack_plan(&self) -> MissilePlan {
+        let mut top = self.plan.base.clone();
+        let mut seen: BTreeSet<String> = top.all().iter().map(|p| p.program.clone()).collect();
+        for p in self.plan.plans() {
+            if !p.program.is_empty() && seen.insert(p.program.clone()) {
+                top.subs.push(unit_sub(p.clone()));
+            }
+        }
+        top
+    }
+
+    /// Units of one cast: the `cltdofunc` units and the launches through their missiles' `pCltDoFunc`. A unit that two layers
+    /// both place (a `cltdofunc` that spawns the `srvmissile` the creation also launches) is drawn once.
+    pub fn spawn(&self, cast: &CastInput) -> std::result::Result<Vec<EffectUnit>, String> {
+        self.plan.spawn(cast).map(drop_repeats)
+    }
+
+    /// Units of one contact of `missile` at `pos` flying along `dir`, `delay_s` after the cast start (the `pCltHitFunc` layers).
+    pub fn spawn_hit(&self, cast: &CastInput, missile: &str, pos: [f32; 3], dir: [f32; 3], delay_s: f32) -> std::result::Result<Vec<EffectUnit>, String> {
+        self.plan.spawn_hit(&generic::Hit { cast, missile, pos, dir, delay_s }).map(drop_repeats)
+    }
+
+    /// The ground contacts of the moving missiles of `units`: each reaches the end of its Range (no wall or unit
+    /// contact is traced here), and its `pCltHitFunc` units follow. A unit contact calls [`Self::spawn_hit`] at the struck unit's point.
+    pub fn ground_hits(&self, cast: &CastInput, units: &[EffectUnit]) -> std::result::Result<Vec<EffectUnit>, String> {
+        let mut out = Vec::new();
+        for u in units.iter().filter(|u| u.missile_frames.is_some() && u.motion.speed_at(0.0) > 0.0) {
+            let Some(missile) = self.plan.plans().into_iter().find(|p| p.program == u.program).map(|p| p.missile.as_str()) else { continue };
+            let (shift, dir) = u.motion.path(u.life_s);
+            let pos = [0, 1, 2].map(|i| u.anchor[i] + shift[i]);
+            out.extend(self.spawn_hit(cast, missile, pos, dir, u.delay_s + u.life_s)?);
+        }
+        Ok(out)
+    }
+}
+
+/// The units of `units` in order, each distinct start once: same program, anchor, delay, life, offset and path.
+fn drop_repeats(units: Vec<EffectUnit>) -> Vec<EffectUnit> {
+    let key = |u: &EffectUnit| {
+        let (end, dir) = u.motion.path(u.life_s);
+        let bits = |v: &[f32]| v.iter().map(|c| c.to_bits()).collect::<Vec<u32>>();
+        (u.program.clone(), bits(&u.anchor), bits(&[u.delay_s, u.life_s]), bits(&u.offset), bits(&end), bits(&dir), bits(&u.motion.path(0.0).1))
+    };
+    let mut seen = Vec::new();
+    units.into_iter().filter(|u| {
+        let k = key(u);
+        let fresh = !seen.contains(&k);
+        if fresh {
+            seen.push(k);
+        }
+        fresh
+    }).collect()
+}
+
+/// Dispatch order of one skill id: retail hand-coded presenter, else the generic presenter, else the WITHHELD reason.
+/// `retail` is the skill-identity verdict; `read` reads the active tables.
+fn presenter_with(read: Read, skill: u32, retail: bool) -> (Presenter, Option<GenericCast>) {
+    if retail {
+        return (Presenter::Retail, None);
+    }
+    match GenericCast::resolve(read, skill) {
+        Ok(cast) => (Presenter::Generic, Some(cast)),
+        Err(e) => (Presenter::Withheld(withheld_reason(read, skill, &e)), None),
+    }
+}
+
+/// The WITHHELD reason of a refused skill: its skills.txt row name and the error that names the function id, or the missing row.
+fn withheld_reason(read: Read, skill: u32, err: &str) -> String {
+    let name = generic::Tables::read(read).ok().and_then(|t| t.skill(skill).ok().map(|r| r.get("skill").cloned().unwrap_or_default()));
+    match name {
+        Some(name) => format!("skill {skill} {name}: {err}"),
+        None if err.starts_with("skills.txt has no row") => format!("skill {skill} has no skills.txt row (its overlay is not mounted)"),
+        None => format!("skill {skill}: {err}"),
+    }
+}
+
+/// The presenters of the active game, resolved once per skill id until [`reset_generic`].
+static GENERIC: Mutex<BTreeMap<u32, (Presenter, Option<GenericCast>)>> = Mutex::new(BTreeMap::new());
+
+fn resolved(skill: u32) -> (Presenter, Option<GenericCast>) {
+    let retail = d2r_assets::skill_identity::retail(skill);
+    if retail {
+        return (Presenter::Retail, None);
+    }
+    if let Some(found) = GENERIC.lock().ok().and_then(|g| g.get(&skill).cloned()) {
+        return found;
+    }
+    let found = match d2r_assets::gamefiles::active() {
+        Some(game) => presenter_with(&|rel: &str| game.read(rel).map_err(|e| format!("{rel}: {e}")), skill, false),
+        None => (Presenter::Withheld(format!("skill {skill}: no game files are active")), None),
+    };
+    if let Ok(mut g) = GENERIC.lock() {
+        g.insert(skill, found.clone());
+    }
+    found
+}
+
+/// Which presenter draws `skill` now (the live path of the casts and of [`castable`]).
+pub fn presenter(skill: u32) -> Presenter {
+    resolved(skill).0
+}
+
+/// The generic presenter of `skill`: `Some` exactly when [`presenter`] is [`Presenter::Generic`].
+pub fn generic_cast(skill: u32) -> Option<GenericCast> {
+    resolved(skill).1
+}
+
+/// Forget the resolved presenters and the WITHHELD lines already said (world reset, overlay change).
+pub fn reset_generic() {
+    if let Ok(mut g) = GENERIC.lock() {
+        g.clear();
+    }
+    WITHHELD.clear();
+}
+
+/// The skill ids whose WITHHELD line was already said: one line per skill id, however often it is cast.
+#[derive(Default)]
+struct SaidOnce(Mutex<BTreeSet<u32>>);
+
+impl SaidOnce {
+    /// `true` the first time for `skill`.
+    fn first(&self, skill: u32) -> bool {
+        self.0.lock().is_ok_and(|mut s| s.insert(skill))
+    }
+    fn clear(&self) {
+        if let Ok(mut s) = self.0.lock() {
+            s.clear();
+        }
+    }
+}
+
+static WITHHELD: SaidOnce = SaidOnce(Mutex::new(BTreeSet::new()));
+
+fn withheld_text(reason: &str) -> String {
+    format!("906 cast WITHHELD ({reason})")
+}
+
+/// The one console line of a withheld skill: `Some` the first time a cast of `skill` is withheld, `None` after (and for a skill a presenter draws).
+pub fn withheld_line(skill: u32) -> Option<String> {
+    match presenter(skill) {
+        Presenter::Withheld(reason) => withhold_once(skill, &reason),
+        _ => None,
+    }
+}
+
+/// [`withheld_line`] for a reason found at the start of a cast of a [`Presenter::Generic`] skill (a program the catalogue does not hold).
+pub fn withhold_once(skill: u32, reason: &str) -> Option<String> {
+    WITHHELD.first(skill).then(|| withheld_text(reason))
 }
 
 /// What a [`CastSkill::spawn`] sees of one cast (the framework resolves the release point first).
@@ -1037,5 +1239,116 @@ mod tests {
         assert_eq!(local_held_unit(), Some(77));
         set_local_held_unit(None);
         assert_eq!(local_held_unit(), None);
+    }
+}
+
+#[cfg(test)]
+mod generic_host_tests {
+    use super::*;
+    use super::super::cast::{MISSILES_JSON, MISSILES_TXT, SKILLS_TXT};
+    use serde_json::json;
+
+    const SKILLS: &str = "skill\t*Id\tsrvdofunc\tsrvmissile\tcltdofunc\n\
+        retail_bolt\t901\t\tgenbolt\t\n\
+        mod_bolt\t902\t\tgenbolt\t\n\
+        mod_unported\t903\t17\tgenbolt\t\n\
+        mod_unknown_cast\t904\t\tgenbolt\t4242\n";
+    const MISSILES: &str = "Missile\t*ID\tVel\tRange\tpCltHitFunc\tcHitPar1\tcHitPar2\tcHitPar3\tCltHitSubMissile1\n\
+        genbolt\t300\t12\t30\t1\t3\t1\t0\tsubone\n\
+        subone\t301\t\t20\t\t\t\t\t\n";
+
+    fn files() -> BTreeMap<String, Vec<u8>> {
+        let entity = |name: &str| {
+            let fx = format!("data/hd/vfx/particles/test/{name}.particles");
+            json!({"entities": [{"name": "root", "components": [{"type": "VfxDefinitionComponent", "filename": fx}]}]}).to_string().into_bytes()
+        };
+        BTreeMap::from([
+            (SKILLS_TXT.to_string(), SKILLS.as_bytes().to_vec()),
+            (MISSILES_TXT.to_string(), MISSILES.as_bytes().to_vec()),
+            (MISSILES_JSON.to_string(), json!({"genbolt": "ent_genbolt", "subone": "ent_subone"}).to_string().into_bytes()),
+            ("data/hd/missiles/ent_genbolt.json".to_string(), entity("genbolt")),
+            ("data/hd/missiles/ent_subone.json".to_string(), entity("subone")),
+        ])
+    }
+
+    fn presented(skill: u32, retail: bool) -> (Presenter, Option<GenericCast>) {
+        let files = files();
+        presenter_with(&|rel| files.get(rel).cloned().ok_or(format!("{rel}: missing")), skill, retail)
+    }
+
+    fn cast() -> CastInput {
+        let release = super::super::cast::Release { time: 0.2, bone: String::new(), offset: [0.0; 3] };
+        CastInput { origin: [0.0; 3], target: [20.0, 0.0, 0.0], facing: [1.0, 0.0, 0.0], release, release_rel: None, clip: "cast".into(), clip_s: 0.5, caster: None, grid: None }
+    }
+
+    fn reason(skill: u32) -> String {
+        match presented(skill, false).0 {
+            Presenter::Withheld(reason) => reason,
+            other => panic!("skill {skill} must be withheld, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn retail_id_keeps_the_hand_coded_presenter_even_when_the_tables_resolve() {
+        assert_eq!(presented(901, true).0, Presenter::Retail);
+        assert!(presented(901, true).1.is_none());
+        assert_eq!(castable_from(Presenter::Retail, 99_999).unwrap_err(), super::super::cast::status(99_999).unwrap_err());
+    }
+
+    #[test]
+    fn overlaid_id_resolves_and_spawns_through_the_generic_presenter() {
+        let (presenter, cast_fx) = presented(902, false);
+        assert_eq!(presenter, Presenter::Generic);
+        assert_eq!(castable_from(presenter, 902), Ok(()));
+        let generic = cast_fx.expect("a generic cast");
+        let input = cast();
+        let units = generic.spawn(&input).unwrap();
+        assert_eq!(units.len(), 1);
+        assert!(units[0].program.ends_with("test/genbolt.particles"), "{}", units[0].program);
+        let hits = generic.ground_hits(&input, &units).unwrap();
+        assert_eq!(hits.len(), 29, "the Fire Ball disc of pCltHitFunc 1 at the end of the flight");
+        assert!(hits.iter().all(|u| u.program.ends_with("test/subone.particles") && (u.delay_s - (units[0].delay_s + units[0].life_s)).abs() < 1e-4));
+        let packed: Vec<String> = generic.pack_plan().all().iter().map(|p| p.program.clone()).collect();
+        assert!(packed.iter().any(|p| p.ends_with("genbolt.particles")) && packed.iter().any(|p| p.ends_with("subone.particles")), "{packed:?}");
+    }
+
+    #[test]
+    fn unported_function_ids_are_withheld_naming_the_skill_and_the_id() {
+        let unported = reason(903);
+        assert!(unported.contains("skill 903 mod_unported") && unported.contains("srvdofunc 17"), "{unported}");
+        let cast = reason(904);
+        assert!(cast.contains("skill 904 mod_unknown_cast") && cast.contains("cltdofunc 4242"), "{cast}");
+        assert_eq!(castable_from(Presenter::Withheld(cast.clone()), 904), Err(cast));
+    }
+
+    #[test]
+    fn a_skill_without_a_row_names_the_missing_overlay() {
+        let missing = reason(999);
+        assert!(missing.contains("skill 999") && missing.contains("overlay"), "{missing}");
+    }
+
+    #[test]
+    fn a_withheld_skill_says_its_line_once() {
+        let said = SaidOnce::default();
+        let line = withheld_text(&reason(903));
+        assert!(line.contains("WITHHELD") && line.contains("skill 903") && line.contains("srvdofunc 17"), "{line}");
+        assert!(said.first(903) && !said.first(903) && said.first(904));
+        let skill = 4_000_001;
+        assert_eq!(withhold_once(skill, "skill x: srvdofunc 17 not ported"), Some(withheld_text("skill x: srvdofunc 17 not ported")));
+        assert_eq!(withhold_once(skill, "skill x: srvdofunc 17 not ported"), None);
+        reset_generic();
+        assert!(withhold_once(skill, "again").is_some());
+        reset_generic();
+    }
+
+    #[test]
+    fn a_unit_placed_twice_is_drawn_once_and_a_ring_keeps_its_directions() {
+        let plan = presented(902, false).1.unwrap().plan.base.clone();
+        let input = cast();
+        let unit = |dir: [f32; 3]| EffectUnit::missile(&plan, &input, [1.0, 0.0, 2.0], dir, 0.0);
+        let once = drop_repeats(vec![unit([1.0, 0.0, 0.0]), unit([1.0, 0.0, 0.0])]);
+        assert_eq!(once.len(), 1);
+        let ring = drop_repeats(vec![unit([1.0, 0.0, 0.0]), unit([0.0, 0.0, 1.0]), unit([1.0, 0.0, 0.0])]);
+        assert_eq!(ring.len(), 2);
     }
 }

@@ -533,6 +533,7 @@ impl WorldScene {
         crate::map_particles::cast::reset_druid();
         crate::map_particles::castapi::druid_state::set_server(server_druid);
         crate::map_particles::castapi::set_collision(None);
+        crate::map_particles::castapi::reset_generic();
         if let Some(class) = confirmed_class { cast::ahead(&o.root, class); }
         let mut acquired = app.map(|a|a.retirement_device());
         let mut world = Self::open_inner(o, &mut acquired, app).map_err(|error| {
@@ -1126,6 +1127,7 @@ fn release_world_caches() -> Result<(), String> {
     crate::map_particles::castapi::storm_server::reset();
     crate::map_particles::cast::reset_druid();
     crate::map_particles::castapi::set_collision(None);
+    crate::map_particles::castapi::reset_generic();
     let _ = d2r_map::generation::window_producer::release_idle_caches();
     WorldScene::release_cold_caches();
     hair
@@ -2610,6 +2612,17 @@ impl WorldFrameHost for WorldScene {
             );
         }
         war_cry_trace::event(trace_cast, format_args!("equipped_route_unavailable"));
+        // The avatar path of a repurposed or mod-added skill: the generic presenter draws it (or one WITHHELD line); the clip still plays.
+        if let Some(h) = self.local_hero.filter(|_| !skill_retail) {
+            let ground = floor(h.ground_hd[0], h.ground_hd[1]).unwrap_or(0.0);
+            let origin = crate::unit_ray::feet(h.ground_hd, ground);
+            let target = crate::unit_ray::feet(target_xz, floor(target_xz[0], target_xz[1]).unwrap_or(ground));
+            let release_s = other_timing.as_ref().map_or(0.0, |t| t.action_s);
+            let root = self.scene.args.root.clone();
+            if let other_casts::Handled::Done(Some(line)) = other_casts::dispatch(&mut self.scene.p_streamer, &root, cast.skill, || other_casts::cast_input(origin, target, "", 0.0, release_s)) {
+                println!("world player cast (generic) {line}");
+            }
+        }
         self.player.cast(crate::world_frame::PlayerCast { target_xz, ..cast }, fcr, held_fire_bolt, &self.scene)
     }
 

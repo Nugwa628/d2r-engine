@@ -16,9 +16,16 @@
 //! a sent cast starts its skill clip on the drawn unit (`Others::action`), then the caster overlay now and the
 //! missiles, rings and plans of `cast` (`STATE.plans` by skill id) at the clip's release time. The server still
 //! owns hits and damage. Off switch: `D2R_LOCAL_CASTS=0` (the clip only, as before).
+//!
+//! Dispatch of every cast here ([`dispatch`], one order for the local hero and other players): a retail skill id takes the
+//! hand-coded presenter above unchanged; a repurposed or mod-added id goes to the generic presenter
+//! (`castapi::GenericCast`, plans from skills.txt / missiles.txt function ids); an id neither draws gets one `WITHHELD`
+//! line naming its row and the unported or refused function ids (once per skill id).
 
 use crate::map_avatar::{AvatarId, PendingCast};
-use crate::map_particles::cast::{attach_other, release_due_other, set_other_roots, Caster};
+use crate::map_particles::cast::{attach_other, release_due_other, set_other_roots, Caster, CastFx, Release};
+use crate::map_particles::castapi::{self, CastInput, GenericCast, Presenter};
+use crate::map_particles::ParticleStreamer;
 use crate::world_frame::{OtherPlayer, OtherPlayerPose};
 use std::collections::BTreeMap;
 
@@ -30,6 +37,59 @@ pub fn on() -> bool {
 /// Whether the local hero drawn by the other player path presents its casts' effects (`D2R_LOCAL_CASTS=0` off).
 pub fn local_on() -> bool {
     std::env::var("D2R_LOCAL_CASTS").map_or(true, |v| v.trim() != "0")
+}
+
+/// What [`dispatch`] did with a cast.
+#[derive(Debug, PartialEq)]
+pub enum Handled {
+    /// The id is retail: the caller runs the hand-coded presenter.
+    Retail,
+    /// The generic presenter or the refusal answered; the line to print (`None`: that skill's WITHHELD line was already said).
+    Done(Option<String>),
+}
+
+/// The generic presenter's input for a cast from `origin` at `target` (world), released `release_s` after the cast start.
+pub fn cast_input(origin: [f32; 3], target: [f32; 3], clip: &str, clip_s: f32, release_s: f32) -> CastInput {
+    let (dx, dz) = (target[0] - origin[0], target[2] - origin[2]);
+    let len = (dx * dx + dz * dz).sqrt();
+    let facing = if len > 1e-6 { [dx / len, 0.0, dz / len] } else { [0.0, 0.0, 1.0] };
+    let release = Release { time: release_s.max(0.0), bone: String::new(), offset: [0.0; 3] };
+    CastInput { origin, target, facing, release, release_rel: None, clip: clip.into(), clip_s, caster: None, grid: castapi::collision() }
+}
+
+/// Every unit of one generic cast (the cast's units and their range-end contacts) as a live instance of its catalogue program;
+/// all of them start or none do. Returns the unit count.
+pub fn start_generic(streamer: &mut ParticleStreamer, root: &std::path::Path, cast: &GenericCast, input: &CastInput) -> Result<usize, String> {
+    let mut units = cast.spawn(input)?;
+    let contacts = cast.ground_hits(input, &units)?;
+    units.extend(contacts);
+    if units.is_empty() {
+        return Err("the presenter spawned no unit".into());
+    }
+    let total = units.len();
+    let mut started = Vec::with_capacity(total);
+    for unit in units {
+        let program = unit.program.clone();
+        started.push(CastFx::equipment_fx(root, &streamer.catalogue, unit).map_err(|e| format!("{program}: {e}"))?);
+    }
+    streamer.casts.extend(started);
+    Ok(total)
+}
+
+/// The one dispatch order of a cast of `skill`: retail presenter, generic presenter, WITHHELD. `input` builds the cast only
+/// when the generic presenter runs.
+pub fn dispatch(streamer: &mut ParticleStreamer, root: &std::path::Path, skill: u32, input: impl FnOnce() -> CastInput) -> Handled {
+    match castapi::presenter(skill) {
+        Presenter::Retail => Handled::Retail,
+        Presenter::Withheld(_) => Handled::Done(castapi::withheld_line(skill)),
+        Presenter::Generic => {
+            let Some(cast) = castapi::generic_cast(skill) else { return Handled::Done(castapi::withheld_line(skill)) };
+            match start_generic(streamer, root, &cast, &input()) {
+                Ok(units) => Handled::Done(Some(format!("generic presenter: skill {skill} {} {units} units", cast.name()))),
+                Err(e) => Handled::Done(castapi::withhold_once(skill, &format!("skill {skill} {}: {e}", cast.name()))),
+            }
+        }
+    }
 }
 
 /// How long a new cast waits for its unit's pose clip before its effect is withheld (s, AUTHORED).
@@ -181,6 +241,12 @@ impl OtherCasts {
                     c_cos, 0.0, s, 0.0,
                     origin[0], origin[1], origin[2], 1.0,
                 ];
+                if let Handled::Done(line) = dispatch(streamer, &root, skill, || cast_input(origin, target, &clip, clip_s, 0.)) {
+                    if let Some(line) = line {
+                        println!("world other shaped player {} cast serial {serial_n}: {line}", p.id);
+                    }
+                    continue;
+                }
                 let c = PendingCast { avatar: AvatarId::Sorceress, skill, origin, target, release_delay_s: 0. };
                 println!("world other shaped player {} cast serial {serial_n}: skill {skill} effect from {origin:?} to {target:?} (clip {clip} {clip_s:.3} s)", p.id);
                 attach_other(streamer, &root, &Caster::shaped(p.id, world, &clip, clip_s, facing, skill), &c);
@@ -204,6 +270,12 @@ impl OtherCasts {
                 println!("world other player {} cast serial {serial_n}: leap landing ring skill {skill} at {:?} (queued={queued})", p.id, target);
             }
             if confirmed_state {
+                continue;
+            }
+            if let Handled::Done(line) = dispatch(streamer, &root, skill, || cast_input(a.at, target, &play.clip, play.duration, 0.)) {
+                if let Some(line) = line {
+                    println!("world other player {} cast serial {serial_n}: {line}", p.id);
+                }
                 continue;
             }
             let Some(actor) = others.actor(p.id) else { continue };
@@ -248,9 +320,13 @@ impl OtherCasts {
         let a = others.cast_anchor(id)?;
         let actor = others.actor(id)?;
         let clip = actor.action()?.to_string();
-        self.strikes.local(id, skill, actor.action_stamp());
         let t = actor.action_time().unwrap_or(0.);
         let target = crate::unit_ray::feet(target_xz, y.unwrap_or(a.at[1]));
+        if let Handled::Done(line) = dispatch(&mut scene.p_streamer, &root, skill, || cast_input(a.at, target, &clip, 0., release_delay_s)) {
+            self.local = Some(id);
+            return line.map(|line| format!("local hero {id}: {line}"));
+        }
+        self.strikes.local(id, skill, actor.action_stamp());
         let c = PendingCast { avatar: AvatarId::Sorceress, skill, origin: a.at, target, release_delay_s };
         crate::classfx::double_throw::set_local(id); // The local hero's own thrown weapons and their TravelSound
         attach_other(&mut scene.p_streamer, &root, &Caster::other(id, actor, a.world, &clip, skill).joined_at(t), &c);
@@ -288,6 +364,10 @@ impl OtherCasts {
             c_cos, 0.0, s, 0.0,
             origin[0], origin[1], origin[2], 1.0,
         ];
+        if let Handled::Done(line) = dispatch(&mut scene.p_streamer, &root, skill, || cast_input(origin, target, clip, clip_s, 0.)) {
+            self.local = Some(id);
+            return line.map(|line| format!("local shaped hero {id}: {line}"));
+        }
         let c = PendingCast { avatar: AvatarId::Sorceress, skill, origin, target, release_delay_s: 0. };
         attach_other(&mut scene.p_streamer, &root, &Caster::shaped(id, world, clip, clip_s, facing, skill), &c);
         self.local = Some(id);
