@@ -55,6 +55,9 @@ fn sounds(read: Read, skill: &Row, missile: &Row, state: &Row) -> Result<[bool; 
 }
 
 pub(super) fn load(read: Read, skill: &Row, state: &Row, overlays: &[Row], install: bool) -> Result<MissilePlan, String> {
+    if !crate::skill_identity::retail(ID) {
+        return Err("Battle Cry skill id is not retail".into());
+    }
     let rows = tsv_rows(&read(cast::MISSILES_TXT)?);
     let row = rows.iter().find(|row| text(row, "Missile") == MISSILE).ok_or("Battle Cry missile row missing")?;
     let visual = travel(read, skill, row);
@@ -90,7 +93,7 @@ pub(super) fn load(read: Read, skill: &Row, state: &Row, overlays: &[Row], insta
 }
 
 pub(super) fn vocal_ready(class: &str, skill: u32, sound: &str, delay: i64) -> bool {
-    class == "bar" && skill == ID && sound == START_SOUND && delay == 0
+    crate::skill_identity::retail(skill) && class == "bar" && skill == ID && sound == START_SOUND && delay == 0
         && SOURCE.lock().is_ok_and(|source| source.as_ref().is_some_and(|source| source.vocal))
 }
 
@@ -99,11 +102,17 @@ fn source() -> Option<Arc<Source>> {
 }
 
 pub(super) fn release(born: u64, anchor: [f32; 3], dirs: &[[f32; 3]], range: i32) -> Vec<Arc<Ray>> {
+    if !crate::skill_identity::retail(ID) {
+        return Vec::new();
+    }
     let Some(source) = source() else { return Vec::new() };
     ring_presentation::release(IDENTITY, source.visual.as_ref(), source.travel_sound, born, anchor, dirs, range)
 }
 
 pub(super) fn state(id: UnitId, at: [f32; 3], facing: f32, state: MonsterCurse) {
+    if !crate::skill_identity::retail(ID) {
+        return;
+    }
     let Some(source) = source() else { return };
     if source.state_sound {
         ring_presentation::queue_state_sound((ID, id, at, STATE_SOUND));

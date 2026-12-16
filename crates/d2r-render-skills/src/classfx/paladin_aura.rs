@@ -49,6 +49,9 @@ const CONVICTION: &str =
 /// translation. Meditation's blue stream and the separate Sanctuary gleams remain
 /// in their authored simulation space.
 pub(crate) fn owner_attached_layers(skill: u32, program: &str) -> &'static [usize] {
+    if !crate::skill_identity::retail(skill) {
+        return &[];
+    }
     let (source, layers): (&str, &[usize]) = match skill {
         98 => (MIGHT_OVERLAY, &[5]),
         99 => ("data/hd/vfx/particles/overlays/paladin/aura_prayer_back/FX_Prayer.particles", &[2]),
@@ -172,6 +175,7 @@ pub(crate) fn lights_follow_owner(skill: u32, program: &str, light_layers: &[usi
 /// These installed renderers set EnableAuraStencil. Sanctuary's alternate
 /// star renderers and Salvation's moving lights leave it off.
 pub(crate) fn behind_caster(skill: Option<u32>, program: &str, layer: usize) -> bool {
+    let skill = skill.filter(|&id| crate::skill_identity::retail(id));
     match (skill, layer) {
         // Might (5, 9), Holy Freeze (1, 3, 5)
         // and Redemption (2) set EnableAuraStencil on their installed renderers.
@@ -257,8 +261,10 @@ pub(crate) fn ground_program(program: &str) -> bool {
 }
 
 pub fn uses_caster_depth(skill: u32) -> bool {
-    matches!(skill, 100 | 102 | 103 | 105 | 108 | 110 | 113 | 115 | 119 | 122 | 123 | 125) || (skill == 124 && redemption_stencil())
-        || (matches!(skill, 98 | 114) && stencil_all())
+    crate::skill_identity::retail(skill)
+        && (matches!(skill, 100 | 102 | 103 | 105 | 108 | 110 | 113 | 115 | 119 | 122 | 123 | 125)
+            || (skill == 124 && redemption_stencil())
+            || (matches!(skill, 98 | 114) && stencil_all()))
 }
 
 /// The aura shown on the connected local hero
@@ -273,7 +279,8 @@ pub fn connected_depth_on() -> bool {
 
 /// Publish the aura shown on the connected local hero this frame (0 = none).
 pub fn set_connected_aura(skill: u32) {
-    CONNECTED_AURA.store(if connected_depth_on() { skill } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+    let gated = if connected_depth_on() && skill != 0 && crate::skill_identity::retail(skill) { skill } else { 0 };
+    CONNECTED_AURA.store(gated, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The aura whose stencilled ground layers draw through the caster-depth path ([`uses_caster_depth`],
@@ -298,7 +305,7 @@ const HOLY_SHOCK: &str =
 /// The map looks along +Z in view space. The particle camera reads forward from -Z.
 /// Reflect the optical depth column including the translated anchor so the eye stays put.
 pub fn particle_view(skill: Option<u32>, program: &str, mut view: M4) -> ViewInput {
-    let uses_optical_forward = match skill {
+    let uses_optical_forward = match skill.filter(|&id| crate::skill_identity::retail(id)) {
         Some(98) => program.eq_ignore_ascii_case(MIGHT_OVERLAY),
         Some(100) => program.eq_ignore_ascii_case(RESIST_FIRE),
         Some(102) => program.eq_ignore_ascii_case(HOLY_FIRE),
@@ -334,7 +341,7 @@ pub fn refresh_idle_ground(
     player: &mut [f32; 3],
     floor: &dyn Fn(f32, f32) -> Option<f32>,
 ) {
-    if matches!(skill, 100 | 105 | 110 | 114 | 115) {
+    if crate::skill_identity::retail(skill) && matches!(skill, 100 | 105 | 110 | 114 | 115) {
         let [x, _, z] = *player;
         if let Some(y) = floor(x, z).filter(|height| height.is_finite()) {
             player[1] = y;

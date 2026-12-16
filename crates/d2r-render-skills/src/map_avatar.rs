@@ -623,7 +623,11 @@ impl Avatars {
             let id = number(s, "*Id")? as u32;
             let mode = m.get(&format!("Sk{k}mode")).cloned().unwrap_or_default();
             let mut note = Vec::new();
-            let icon = match DIABLO_ICON_FROM.iter().find(|(s, _)| *s == id) {
+            let icon = match DIABLO_ICON_FROM
+                .iter()
+                .find(|(s, _)| *s == id)
+                .filter(|(s, from)| crate::skill_identity::retail(*s) && crate::skill_identity::retail(*from))
+            {
                 Some((_, from)) => icon_of(&skills, &desc, *from).map_err(|e| note.push(e)).ok(),
                 None => {
                     note.push("menu icon unresolved (no source logo assigned)".into());
@@ -645,10 +649,10 @@ impl Avatars {
             if mode.starts_with("seq") && sequence.is_none() {
                 note.push("sequence: step 0 clip only; later steps UNRESOLVED".into());
             }
-            let cast = if id == 195 {
+            let cast = if crate::skill_identity::retail(id) && id == 195 {
                 note.push("Flame Circle: original 64 ring missiles of vfx_DiabloFire_Skill3 simulated live; ring motion and missile capsules UNVERIFIED in play; release from the stock S1 movement-rate counter".into());
                 CastState::Partial
-            } else if id == DIAB_RUN {
+            } else if crate::skill_identity::retail(id) && id == DIAB_RUN {
                 // diabskills: the charge is played here (host walk), not by cast.
                 match diablo_run_velocity(s) {
                     Ok(v) if diab_run_on() => {
@@ -700,23 +704,29 @@ impl Avatars {
             }
         }
         // diabskills: the charge needs the held run step of the DiabRun sequence.
-        if let Some(s) = list.iter_mut().find(|s| s.id == DIAB_RUN && s.cast == CastState::Partial) {
+        if crate::skill_identity::retail(DIAB_RUN)
+            && let Some(s) = list.iter_mut().find(|s| s.id == DIAB_RUN && s.cast == CastState::Partial)
+        {
             if actor.held_step(&sequence_name(s.id)).is_none() {
                 s.cast = CastState::NotStarted;
                 diab_run_velocity = None;
                 withheld.insert((AvatarId::Diablo, s.id), "DiabRun sequence has no looping run step (UNRESOLVED)".into());
             }
         }
-        let flame_circle_release_s = list.iter_mut().find(|s| s.id == 195).and_then(|entry| {
-            match flame_circle_release(source, &actor, entry) {
-                Ok(time) => Some(time),
-                Err(reason) => {
-                    entry.cast = CastState::NotStarted;
-                    withheld.insert((AvatarId::Diablo, entry.id), reason);
-                    None
-                }
-            }
-        });
+        let flame_circle_release_s = crate::skill_identity::retail(195)
+            .then(|| {
+                list.iter_mut().find(|s| s.id == 195).and_then(|entry| {
+                    match flame_circle_release(source, &actor, entry) {
+                        Ok(time) => Some(time),
+                        Err(reason) => {
+                            entry.cast = CastState::NotStarted;
+                            withheld.insert((AvatarId::Diablo, entry.id), reason);
+                            None
+                        }
+                    }
+                })
+            })
+            .flatten();
         avatars.insert(AvatarId::Diablo, Avatar { chest_height: bone_height(&actor, "chest")?, actor, skills: list, walk_velocity: number(m, "Velocity")?, run_velocity: number(m, "Run")? });
 
         Ok(Self { avatars, flame_circle_release_s, active: AvatarId::Sorceress, pending: Vec::new(), log: Vec::new(), withheld, diablo_run_velocity: diab_run_velocity, charge: None, diablo_run_strike: diab_run_strike, recast: None })
@@ -727,6 +737,10 @@ impl Avatars {
     /// releases the run step (classic: the path end -> skill flag 2 -> the run stop, `runattack1`).
     /// Returns true when the charge walked this frame (the host skips its own walk and its cast stop).
     pub fn charge_walk(&mut self, walk: impl FnOnce(Option<[f32; 2]>, f32) -> bool) -> bool {
+        if !crate::skill_identity::retail(DIAB_RUN) {
+            self.charge = None;
+            return false;
+        }
         let name = sequence_name(DIAB_RUN);
         let actor = self.active_actor();
         if actor.action() != Some(name.as_str()) {
@@ -757,7 +771,7 @@ impl Avatars {
     /// diablo's. `false` = not an active skill of `id`.
     pub fn set_cast(&mut self, id: AvatarId, skill: u32, state: CastState, withheld: Option<String>) -> bool {
         // diabskills: DiabRun 198 is the host walk's (its own state and withheld line).
-        if skill == 195 || (id == AvatarId::Diablo && skill == DIAB_RUN) {
+        if crate::skill_identity::retail(skill) && (skill == 195 || (id == AvatarId::Diablo && skill == DIAB_RUN)) {
             return false;
         }
         let Some(e) = self.avatars.get_mut(&id).and_then(|a| a.skills.iter_mut().find(|s| s.id == skill && !s.passive)) else { return false };
@@ -856,7 +870,14 @@ impl Avatars {
         }
         let base = if running { a.run_velocity } else { a.walk_velocity };
         // The hero's Blaze state adds its velocitypercent of the walk velocity.
-        let blaze = if self.active == AvatarId::Sorceress && a.skills.iter().any(|s| s.id == crate::classfx::blaze::ID) { crate::classfx::blaze::velocity_percent() } else { 0 };
+        let blaze = if self.active == AvatarId::Sorceress
+            && crate::skill_identity::retail(crate::classfx::blaze::ID)
+            && a.skills.iter().any(|s| s.id == crate::classfx::blaze::ID)
+        {
+            crate::classfx::blaze::velocity_percent()
+        } else {
+            0
+        };
         crate::classfx::blaze::with_velocity_percent(base, a.walk_velocity, blaze) * HD_PER_S_PER_VELOCITY
     }
     /// Chest height of the active avatar (HD above its floor) from its skeleton bone `chest`
@@ -887,7 +908,7 @@ impl Avatars {
     }
     #[cfg(feature = "map-particles")]
     fn recast_cycle(avatar: AvatarId, skill: u32, clip: Option<&str>, plain: bool) -> Option<Recast> {
-        let clip = clip.filter(|_| plain && skill == crate::classfx::holy_bolt::ID)?;
+        let clip = clip.filter(|_| plain && crate::skill_identity::retail(skill) && skill == crate::classfx::holy_bolt::ID)?;
         let (cycle_s, source) = crate::classfx::holy_bolt::recast_cycle(clip)?;
         Some(Recast { avatar, skill, clip: clip.to_string(), cycle_s, source })
     }
@@ -907,7 +928,7 @@ impl Avatars {
     /// The DiabRun charge step never takes a leg.
     pub fn set_player_with_ground(&mut self, at: [f32; 3], running: bool, dt: f32,
         ground: Option<(crate::locomotion::Locomotion, crate::map_actor::AcceptedGroundLeg)>) {
-        let charge = self.active_actor().action() == Some(sequence_name(DIAB_RUN).as_str());
+        let charge = crate::skill_identity::retail(DIAB_RUN) && self.active_actor().action() == Some(sequence_name(DIAB_RUN).as_str());
         if ground.is_none() || charge {
             return self.set_player(at, running, dt);
         }
@@ -919,7 +940,7 @@ impl Avatars {
     /// Player state of this frame for the active avatar.
     pub fn set_player(&mut self, at: [f32; 3], running: bool, dt: f32) {
         // diabskills: the DiabRun run step is held by its charge, never by the cast button.
-        let charge = self.active_actor().action() == Some(sequence_name(DIAB_RUN).as_str());
+        let charge = crate::skill_identity::retail(DIAB_RUN) && self.active_actor().action() == Some(sequence_name(DIAB_RUN).as_str());
         let held = if charge { self.charge_holds() } else { self.held_now() };
         let actor = self.active_actor_mut();
         actor.set_held(held);
@@ -1084,7 +1105,7 @@ impl Avatars {
                 CastOutcome::Withheld { reason, clip }
             }
             _ => {
-                let release_delay_s = if avatar == AvatarId::Diablo && skill == 195 {
+                let release_delay_s = if avatar == AvatarId::Diablo && crate::skill_identity::retail(skill) && skill == 195 {
                     self.flame_circle_release_s.expect("castable DiabFire has a resolved release")
                 } else {
                     timing.map_or(0.0, |timing| timing.action_s)
@@ -1092,7 +1113,7 @@ impl Avatars {
                 self.pending.push((PendingCast { avatar, skill, origin, target, release_delay_s }, action_stamp));
                 self.say(format!("906 skill {} cast ({}); clip {}", entry.name, entry.cast.name(), clip.as_deref().unwrap_or("UNRESOLVED")));
                 // diabskills: DiabRun starts its charge to the cast point (the host walk moves the player).
-                if let Some(v) = self.diablo_run_velocity.filter(|_| avatar == AvatarId::Diablo && skill == DIAB_RUN) {
+                if let Some(v) = self.diablo_run_velocity.filter(|_| avatar == AvatarId::Diablo && crate::skill_identity::retail(skill) && skill == DIAB_RUN) {
                     // The target unit under the cast point (SrvSt54); the path goal is its position now.
                     let live: Vec<(u64, [f32; 3], f32)> = crate::map_units::live_units().into_iter().map(|u| (u.id, u.pos, u.radius_hd)).collect();
                     let unit = diab_run_target(target, &live);

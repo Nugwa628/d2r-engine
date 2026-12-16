@@ -91,7 +91,7 @@ pub fn resolve(id: ItemHandle) -> Option<GroundItem> {
 }
 
 pub fn aim(skill: u32, id: ItemHandle) -> Option<[f32; 3]> {
-    if skill != 90 {
+    if !crate::skill_identity::retail(skill) || skill != 90 {
         return None;
     }
     let world = WORLD.lock().unwrap_or_else(|e| e.into_inner());
@@ -112,7 +112,7 @@ pub fn consume_if(id: ItemHandle, admit: impl FnOnce(&GroundItem) -> bool) -> bo
 
 thread_local! { static PRESS: Cell<Option<ItemHandle>> = const { Cell::new(None) }; }
 pub fn pressed(skill: u32) -> Option<ItemHandle> {
-    (skill == 90).then(|| PRESS.get()).flatten()
+    (crate::skill_identity::retail(skill) && skill == 90).then(|| PRESS.get()).flatten()
 }
 
 pub fn with_press<T>(id: Option<ItemHandle>, cast: impl FnOnce() -> T) -> T {

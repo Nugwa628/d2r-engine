@@ -114,6 +114,9 @@ static DUST: Mutex<Option<(super::cast::CasterPlan, f32)>> = Mutex::new(None);
 
 /// Load the Leap landing dust overlay from overlay.txt and its HD definition.
 pub(super) fn load_leap_dust(read: Read, overlays: &[Row], install: bool) -> Result<MissilePlan, String> {
+    if !crate::skill_identity::retail(LEAP) {
+        return Err("Leap skill id is not retail".into());
+    }
     let layer = super::named_overlay(read, LEAP_DUST, overlays)?;
     let seconds = crate::map_particles::castapi::overlay_clock::overlay_clock(read, LEAP_DUST)?.owner_seconds();
     let mut plan = crate::map_particles::castapi::diabclip::clip_plan(0x1262_c000 + LEAP, "Leap", &layer.program, seconds);
@@ -139,13 +142,18 @@ impl EffectMotion for Still {
 }
 
 fn ring_row(skill: u32) -> Option<(&'static str, &'static str, bool)> {
+    if !crate::skill_identity::retail(skill) {
+        return None;
+    }
     RING_SKILLS.iter().map(|&row| (row, false)).chain(LANDING_RINGS.iter().map(|&row| (row, true)))
         .find(|&((id, _, _), _)| id == skill).map(|((_, name, missile), landing)| (name, missile, landing))
 }
 
 /// A local Leap / Leap Attack releases its landing ring when the land step begins.
 pub fn landing_ring_skill(skill: u32) -> bool {
-    (rings_on() && LANDING_RINGS.iter().any(|&(id, _, _)| id == skill)) || (skill == LEAP && (leap_dust_on() || leap_land_sound_on()))
+    crate::skill_identity::retail(skill)
+        && ((rings_on() && LANDING_RINGS.iter().any(|&(id, _, _)| id == skill))
+            || (skill == LEAP && (leap_dust_on() || leap_land_sound_on())))
 }
 
 /// Per warcry, the installed ring visual and its admitted missile TravelSound.
@@ -159,7 +167,8 @@ pub(crate) fn rings_on() -> bool {
 
 /// A local cast of `skill` arms the class cast marker and releases the client ring.
 pub fn local_ring_skill(skill: u32) -> bool {
-    skill == WAR_CRY || (rings_on() && RING_SKILLS.iter().any(|&(id, _, _)| id == skill))
+    crate::skill_identity::retail(skill)
+        && (skill == WAR_CRY || (rings_on() && RING_SKILLS.iter().any(|&(id, _, _)| id == skill)))
 }
 
 /// Load one warcry ring from its installed rows; the plan joins the class particle catalogue.
@@ -285,6 +294,9 @@ fn sounds(read: Read, skill: &Row, missile: &Row) -> Result<(bool, bool), String
 }
 
 pub(super) fn load(read: Read, skill: &Row, install: bool) -> Result<MissilePlan, String> {
+    if !crate::skill_identity::retail(WAR_CRY) {
+        return Err("War Cry skill id is not retail".into());
+    }
     let bytes = read(MISSILES_TXT)?;
     let rows = tsv_rows(&bytes);
     let row = rows.iter().find(|row| text(row, "Missile") == MISSILE).ok_or("War Cry missile row missing")?;
@@ -305,7 +317,7 @@ pub(super) fn load(read: Read, skill: &Row, install: bool) -> Result<MissilePlan
 }
 
 fn vocal_matches(class: &str, skill: u32, sound: &str, delay: i64) -> bool {
-    class == "bar" && skill == WAR_CRY && sound == START_SOUND && delay == 0
+    crate::skill_identity::retail(skill) && class == "bar" && skill == WAR_CRY && sound == START_SOUND && delay == 0
 }
 
 pub(super) fn vocal_ready(class: &str, skill: u32, sound: &str, delay: i64) -> bool {
@@ -369,6 +381,10 @@ impl EffectMotion for LocalTravel {
 
 pub(crate) fn release_local(skill: u32, born: u64, anchor: [f32; 3], trace_cast: u64) -> Option<LocalRelease> {
     let refused = |reason| super::war_cry_trace::event(trace_cast, format_args!("release_refused reason={reason}"));
+    if !crate::skill_identity::retail(skill) {
+        refused("non_retail");
+        return None;
+    }
     if skill == LEAP {
         return release_leap_dust(born, anchor, trace_cast);
     }
@@ -473,7 +489,7 @@ fn release_leap_dust(born: u64, anchor: [f32; 3], trace_cast: u64) -> Option<Loc
 /// `Battle Cry 146`, `Battle Orders 149`, `War Cry 154`, `Battle Command 155`) or `Leap 132` / `Leap Attack 143`
 /// landing effect with `local: None` so it is not cancelled on drop before the renderer binds it.
 pub fn release_other(skill: u32, born: u64, anchor: [f32; 3]) -> bool {
-    if !anchor.iter().all(|v| v.is_finite()) {
+    if !crate::skill_identity::retail(skill) || !anchor.iter().all(|v| v.is_finite()) {
         return false;
     }
     if skill == LEAP {
@@ -665,6 +681,9 @@ impl EffectMotion for Ray {
 }
 
 pub(super) fn release(born: u64, anchor: [f32; 3], dirs: &[[f32; 3]], range: i32) -> Vec<Arc<Ray>> {
+    if !crate::skill_identity::retail(WAR_CRY) {
+        return Vec::new();
+    }
     let (visual, travel_sound) = match SOURCE.lock() {
         Ok(source) => (source.visual.clone(), source.travel_sound),
         Err(_) => return Vec::new(),

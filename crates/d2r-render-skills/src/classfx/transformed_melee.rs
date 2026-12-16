@@ -39,7 +39,9 @@ impl Skill {
     const ALL: [Self; 6] = [Self::FeralRage, Self::Maul, Self::FireClaws, Self::Hunger, Self::Fury, Self::Rabies];
 
     pub(super) fn from_id(id: u32) -> Option<Self> {
-        Self::ALL.into_iter().find(|skill| skill.id() == id)
+        crate::skill_identity::retail(id)
+            .then(|| Self::ALL.into_iter().find(|skill| skill.id() == id))
+            .flatten()
     }
 
     fn id(self) -> u32 {
@@ -381,6 +383,9 @@ fn classic_release(tick: u32) -> Release {
 
 pub(super) fn rabies_release(clip: &str, clip_s: f32) -> Option<(Release, String)> {
     let skill = Skill::Rabies;
+    if !crate::skill_identity::retail(skill.id()) {
+        return None;
+    }
     let slots = SOURCES.lock().ok()?;
     let source = slots[skill.source_index(Form::Wolf)].as_ref()?;
     (clip == skill.mode_and_clip().1 && source.release.0.time <= clip_s).then(|| source.release.clone())
@@ -466,6 +471,9 @@ pub(super) fn load(
         for &form in skill.forms() {
             sources[skill.source_index(form)] = None;
         }
+    }
+    if !crate::skill_identity::retail(skill.id()) {
+        return Err("Transformed melee skill id is not retail".into());
     }
     let sources = skill
         .forms()
@@ -1197,6 +1205,9 @@ impl Strike {
 }
 
 pub(super) fn begin(skill: Skill, form: &str, clip: &str, clip_s: f32, caster: [f32; 3], point: [f32; 3]) {
+    if !crate::skill_identity::retail(skill.id()) {
+        return;
+    }
     let Some(shape) = skill
         .forms()
         .iter()

@@ -63,6 +63,9 @@ pub(crate) fn in_town(reg: &UnitRegistry, pos: [f32; 3]) -> bool {
 }
 
 pub fn handle_for(reg: &UnitRegistry, skill: u32, id: UnitId) -> Option<CorpseHandle> {
+    if !crate::skill_identity::retail(skill) {
+        return None;
+    }
     let unit = reg.unit(id)?;
     let kind = reg.kind(unit.kind);
     if unit.mode != UnitMode::Dead || unit.corpse_death == 0 || !kind.corpse.selectable {
@@ -105,7 +108,8 @@ pub fn consume_if(
     handle: CorpseHandle,
     commit: impl FnOnce(&Unit) -> bool,
 ) -> bool {
-    if !matches!(skill, 70 | 74 | 80 | 83 | 95 | 150 | 307 | 314 | 325 | 379)
+    if !crate::skill_identity::retail(skill)
+        || !matches!(skill, 70 | 74 | 80 | 83 | 95 | 150 | 307 | 314 | 325 | 379)
         || !resolve(reg, skill, handle).is_some_and(commit)
     {
         return false;
@@ -150,7 +154,7 @@ pub(crate) fn drawn_handle(skill: u32, id: UnitId) -> Option<CorpseHandle> {
     with_units(|reg| {
         let handle = drawn_death(reg, skill, id)?;
         #[cfg(feature = "map-viewer")]
-        if skill == 95 {
+        if crate::skill_identity::retail(skill) && skill == 95 {
             let roster = crate::map_cows::companions::ROSTER.lock().unwrap_or_else(|e| e.into_inner());
             if !roster.supports_revive(reg.kind(reg.unit(id)?.kind)) {
                 return None;
@@ -193,7 +197,7 @@ pub fn with_living_press<T>(skill: u32, target: Option<LivingHandle>, cast: impl
 }
 
 pub fn with_attract_press<T>(target: Option<LivingHandle>, cast: impl FnOnce() -> T) -> T {
-    with_living_press(86, target, cast)
+    with_living_press(86, target.filter(|_| crate::skill_identity::retail(86)), cast)
 }
 
 fn with_monster_press<T>(target: Option<MonsterPress>, cast: impl FnOnce() -> T) -> T {

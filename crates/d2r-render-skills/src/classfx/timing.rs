@@ -140,7 +140,7 @@ pub(super) fn for_state(skill: u32, clip: &str, clip_s: f32) -> Option<(Release,
 /// as [`for_state`]); a wereform `cast` clip falls back to `<token>SCHTH`; the Werewolf / Werebear toggles
 /// (cltstfunc 45, overlay at the skill start, SOURCE) start at the cast start.
 pub(super) fn druid_action(skill: u32, clip: &str, clip_s: f32) -> Option<(Release, String)> {
-    if matches!(skill, 223 | 228) {
+    if crate::skill_identity::retail(skill) && matches!(skill, 223 | 228) {
         return Some((Release { time: 0.0, bone: String::new(), offset: [0.; 3] }, format!("{clip}: cltstfunc 45 toggle overlay at the skill start (redivivus SkillsDru.cpp, legacy code reconstruction); no release tag needed")));
     }
     let (stance, suffix) = match clip.split_once('_') {

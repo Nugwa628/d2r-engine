@@ -43,7 +43,7 @@ fn all_states() -> impl Iterator<Item = &'static (u32, &'static str, State)> {
 
 /// An other player's cast whose effect the confirmed state draws (the cast-start copy is skipped).
 pub fn other_state_cast(skill: u32) -> bool {
-    barb_states_on() && OTHER_STATES.iter().any(|&(id, _, _)| id == skill)
+    crate::skill_identity::retail(skill) && barb_states_on() && OTHER_STATES.iter().any(|&(id, _, _)| id == skill)
 }
 
 /// `D2R_BARB_STATES=0` turns the Frenzy, Berserk and other players' Whirlwind confirmed-state overlays off.
@@ -63,7 +63,7 @@ const OVERLAYS_TXT: &str = "data/global/excel/overlay.txt";
 const PACK_BASE: u32 = 0x1262_b000;
 
 pub fn confirmed_cast(skill: u32) -> bool {
-    SKILLS.iter().any(|&(id, _, state)| id == skill && listed(state))
+    crate::skill_identity::retail(skill) && SKILLS.iter().any(|&(id, _, state)| id == skill && listed(state))
 }
 
 type Row = BTreeMap<String, String>;
@@ -199,7 +199,7 @@ impl Emission {
             skill: self.skill,
             name: self.name,
             missile: None,
-            event: if self.skill == 277 { "Blade Shield" } else { "barbarian warcry" },
+            event: if crate::skill_identity::retail(self.skill) && self.skill == 277 { "Blade Shield" } else { "barbarian warcry" },
             clock: tick,
             target: Some(self.target),
             units: self.units,
@@ -253,7 +253,9 @@ impl Assets {
     }
 
     fn from_rows(read: Read, skills: &[Row], states: &[Row], overlays: &[Row]) -> Self {
-        let profiles = all_states().filter(|&&(_, _, state)| listed(state)).map(|&(id, name, state)| {
+        let profiles = all_states()
+            .filter(|&&(id, _, state)| listed(state) && crate::skill_identity::retail(id))
+            .map(|&(id, name, state)| {
             let profile = (|| {
                 let class = if state == State::BladeShield { "ass" } else { "bar" };
                 let skill = skills.iter().find(|row| int(row, "*Id") == Some(id as i32)
@@ -276,6 +278,9 @@ impl Assets {
     }
 
     fn profile(&self, skill: u32) -> Result<&Profile, String> {
+        if !crate::skill_identity::retail(skill) {
+            return Err(format!("skill {skill} is not retail"));
+        }
         self.profiles.get(&skill).ok_or_else(|| format!("skill {skill} is outside the Barbarian warcries"))?
             .as_ref().map_err(Clone::clone)
     }

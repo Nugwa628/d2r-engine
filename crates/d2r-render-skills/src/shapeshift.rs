@@ -275,7 +275,7 @@ impl Tables {
                 }
                 // Fury's strike formula can be a quoted TSV field. Decode one
                 // matching pair here so the evaluator sees the expression.
-                let calc = if id == 248 {
+                let calc = if crate::skill_identity::retail(id) && id == 248 {
                     calc.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(calc)
                 } else {
                     calc
@@ -562,7 +562,7 @@ pub fn local_cast(
             st.levels.insert((id, skill), l);
         }
         // Resolve the monster clip that `unit` will play for this skill.
-        let player_mode = if skill == 0 {
+        let player_mode = if crate::skill_identity::retail(skill) && skill == 0 {
             7 // A1 (Attack)
         } else {
             tables.skill_anim.get(&skill).copied().unwrap_or(10) // SC fallback
@@ -600,7 +600,7 @@ pub fn other_shaped_cast_anchor(
     with(|st| {
         let s = st.shaped.iter().find(|s| s.id == id)?;
         let tables = st.tables.as_ref()?.as_ref().ok()?;
-        let player_mode = if skill == 0 {
+        let player_mode = if crate::skill_identity::retail(skill) && skill == 0 {
             7 // A1 (Attack)
         } else {
             tables.skill_anim.get(&skill).copied().unwrap_or(10) // SC fallback
@@ -802,7 +802,7 @@ fn unit(st: &mut State, s: &Shaped, skill_anim: &BTreeMap<u32, u8>, rewinds: &BT
             }
         }
         if t.casting {
-            let anim = if skill == 0 { Some(7u8) } else { skill_anim.get(&skill).copied() };
+            let anim = if crate::skill_identity::retail(skill) && skill == 0 { Some(7u8) } else { skill_anim.get(&skill).copied() };
             match anim {
                 Some(m) => player_mode = m,
                 None => {

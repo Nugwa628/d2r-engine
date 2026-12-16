@@ -47,6 +47,9 @@ static COMBAT: Mutex<Option<Combat>> = Mutex::new(None);
 
 impl Combat {
     fn read(read: Read, might: &Row, skills: &[Row]) -> Result<Self, String> {
+        if !crate::skill_identity::retail(MIGHT) || !crate::skill_identity::retail(0) {
+            return Err("Might or Attack skill id is not retail".into());
+        }
         let matches = |row: &Row, fields: &[(&str, &str)]| {
             fields
                 .iter()
@@ -100,23 +103,33 @@ impl Combat {
         let weapons = read("data/global/excel/weapons.txt").map(|b| tsv_rows(&b));
         Ok(Self {
             strength: stat(pal, "str")?,
-            conversion: skills.iter().find(|r| matches(r, &[("*Id", "116")])).and_then(conversion::Rules::read),
+            conversion: crate::skill_identity::retail(116)
+                .then(|| skills.iter().find(|r| matches(r, &[("*Id", "116")])).and_then(conversion::Rules::read))
+                .flatten(),
             dexterity,
             attack_rating: 5 * dexterity - 35 + stat(pal, "ToHitFactor")?,
             might: [stat(might, "Param3")?, stat(might, "Param4")?],
-            sacrifice: skills
-                .iter()
-                .find(|r| matches(r, &[("*Id", "96")]))
-                .and_then(|row| sacrifice::Rules::read(row, weapons.as_deref().unwrap_or_default())),
+            sacrifice: crate::skill_identity::retail(96)
+                .then(|| {
+                    skills
+                        .iter()
+                        .find(|r| matches(r, &[("*Id", "96")]))
+                        .and_then(|row| sacrifice::Rules::read(row, weapons.as_deref().unwrap_or_default()))
+                })
+                .flatten(),
             contact_s: ticks as f32 / CLASSIC_HZ,
-            smite: skills
-                .iter()
-                .find(|r| matches(r, &[("*Id", "97")]))
-                .and_then(|row| {
-                    smite::Rules::read(read, row, weapons.as_ref().ok()?)
-                        .inspect_err(|e| eprintln!("Smite unavailable: {e}"))
-                        .ok()
-                }),
+            smite: crate::skill_identity::retail(97)
+                .then(|| {
+                    skills
+                        .iter()
+                        .find(|r| matches(r, &[("*Id", "97")]))
+                        .and_then(|row| {
+                            smite::Rules::read(read, row, weapons.as_ref().ok()?)
+                                .inspect_err(|e| eprintln!("Smite unavailable: {e}"))
+                                .ok()
+                        })
+                })
+                .flatten(),
             defenses: DefenseRolls::read(
                 &table("monstats")?,
                 &table("monlvl")?,
@@ -128,7 +141,7 @@ impl Combat {
     }
 
     fn aura_percent(&self, aura: u32, rank: i32) -> i32 {
-        if aura == MIGHT && rank > 0 {
+        if crate::skill_identity::retail(aura) && aura == MIGHT && rank > 0 {
             self.might[0] + (rank - 1) * self.might[1]
         } else {
             super::concentration_damage(aura, rank)
@@ -200,6 +213,15 @@ enum StrikeSkill {
 }
 
 impl StrikeSkill {
+    fn id(self) -> u32 {
+        match self {
+            Self::Attack => 0,
+            Self::Sacrifice => 96,
+            Self::Smite => 97,
+            Self::Conversion => 116,
+        }
+    }
+
     fn animation(self) -> (&'static str, &'static str) {
         match self {
             Self::Smite => ("1hs_skill1", "Skill1"),
@@ -309,7 +331,8 @@ impl NormalAttack {
         weapon: MountedWeaponStats,
         mut skill: StrikeSkill,
     ) -> bool {
-        if actor.action().is_some()
+        if !crate::skill_identity::retail(skill.id())
+            || actor.action().is_some()
             || weapon.code != "ssd"
             || weapon.family != "1hs"
             || weapon.range_adder < 0
@@ -389,11 +412,11 @@ impl NormalAttack {
     }
 
     pub fn take_smite_start_sound(&mut self) -> Option<SmiteStartSound> {
-        self.start_sound.take_if(|cue| cue.skill == 97)
+        crate::skill_identity::retail(97).then(|| self.start_sound.take_if(|cue| cue.skill == 97)).flatten()
     }
 
     pub fn take_sacrifice_start_sound(&mut self) -> Option<MeleeStartSound> {
-        self.start_sound.take_if(|cue| cue.skill == 96)
+        crate::skill_identity::retail(96).then(|| self.start_sound.take_if(|cue| cue.skill == 96)).flatten()
     }
 
     pub fn cancel_deselected_skill(&mut self, selected: Option<(String, u32)>) {
@@ -403,7 +426,7 @@ impl NormalAttack {
             Some(StrikeSkill::Conversion) if self.pending.as_ref().is_some_and(|s| !s.left_slot) => 116,
             _ => return,
         };
-        if !selected.is_some_and(|(class, skill)| class == "pal" && skill == id) {
+        if !selected.is_some_and(|(class, skill)| crate::skill_identity::retail(skill) && class == "pal" && skill == id) {
             self.pending = None;
         }
     }
