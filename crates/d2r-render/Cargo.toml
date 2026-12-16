@@ -256,3 +256,4 @@ required-features = ["map-viewer"]
 # to test builds), so the CPU tests and the VR GPU harness reach it without changing normal builds.
 [dev-dependencies]
 d2r-xr = { path = "../d2r-xr", features = ["openxr"] }
+d2-mod.workspace = true
