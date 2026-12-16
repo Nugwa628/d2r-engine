@@ -260,28 +260,6 @@ pub(super) struct PresetDs1 {
     sha256: String,
 }
 
-/// DS1 tile file names, header walk as `inventory_ds1.py`.
-fn ds1_tile_files(b: &[u8]) -> Result<Vec<String>> {
-    let u = |at: usize| -> Result<u32> {
-        b.get(at..at + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]])).ok_or_else(|| cerr("ds1 truncated"))
-    };
-    let v = u(0)?;
-    let mut at = 12 + if v >= 8 { 4 } else { 0 } + if v >= 10 { 4 } else { 0 };
-    let n = if v >= 3 {
-        at += 4;
-        u(at - 4)?
-    } else {
-        0
-    };
-    let mut out = Vec::new();
-    for _ in 0..n {
-        let rel = b[at..].iter().position(|&x| x == 0).ok_or_else(|| cerr("ds1 name unterminated"))?;
-        out.push(String::from_utf8_lossy(&b[at..at + rel]).into_owned());
-        at += rel + 1;
-    }
-    Ok(out)
-}
-
 /// Per-thread reader caching parsed original DT1/DS1 files (Arc, immutable).
 pub struct CollisionReader<'a> {
     pub source: &'a mut dyn AssetSource,
@@ -315,7 +293,7 @@ impl<'a> CollisionReader<'a> {
         let a = read(self.source, path)?;
         let d = Ds1::parse(a.bytes()).map_err(|e| cerr(format!("{path}: {e}")))?;
         let mut libs = Vec::new();
-        for name in ds1_tile_files(a.bytes())? {
+        for name in super::ds1::tile_files(a.bytes()).map_err(cerr)? {
             let n = norm(&name);
             let i = n.find("data/").ok_or_else(|| cerr(format!("tile file {name}")))?;
             libs.push(n[i..].replace(".tg1", ".dt1"));
@@ -786,6 +764,40 @@ mod source_identity_tests {
         b[4..8].copy_from_slice(&6u32.to_le_bytes());
         b[272..276].copy_from_slice(&276u32.to_le_bytes());
         b
+    }
+
+    /// A v18 DS1 with one 1x1 floor layer whose header lists `files` as tile file names.
+    fn ds1_with_files(files: &[&str]) -> Vec<u8> {
+        let mut b = Vec::new();
+        for w in [18u32, 0, 0, 0, 0, files.len() as u32] {
+            b.extend_from_slice(&w.to_le_bytes());
+        }
+        for f in files {
+            b.extend_from_slice(f.as_bytes());
+            b.push(0);
+        }
+        // walls 0, floors 1, then one floor cell and one shadow cell, no objects
+        for w in [0u32, 1, 0, 0, 0] {
+            b.extend_from_slice(&w.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn ds1_editor_markers_are_not_tile_files() {
+        let held = AssetBytes::new(
+            "data/global/tiles/p.ds1",
+            ds1_with_files(&[
+                "c:\\d2\\data\\global\\tiles\\act1\\cave\\floor.tg1",
+                "DS1EDIT_WRKSPC_TILE_X=57",
+                "ds1edit_wrkspc_zoom=2",
+                "DS1EDIT_WRKSPC_ALL_FLOOR=1",
+                "DS1EDIT_VERSION=Build YYYY/MM/DD 2006/03/05, Allegro 4.2.1",
+            ]),
+        );
+        let mut src = One(held);
+        let ds1 = CollisionReader::new(&mut src).ds1("data/global/tiles/p.ds1").unwrap();
+        assert_eq!(ds1.libs, ["data/global/tiles/act1/cave/floor.dt1"]);
     }
 
     /// deps 1209 lh-srcid (CPU test): a DT1 served by the game storage (with its CKey) is identified by

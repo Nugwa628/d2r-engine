@@ -145,6 +145,8 @@ pub struct PrestRow {
     pub sy: i32,
     pub scan: i32,
     pub pops: i32,
+    pub populate: i32,
+    pub outdoors: i32,
     pub dt1_mask: u32,
     /// `File1..File6` (empty or "0" = none).
     pub file: Vec<String>,
@@ -296,6 +298,8 @@ impl Tables {
                     sy: i("SizeY")?,
                     scan: i("Scan")?,
                     pops: i("Pops")?,
+                    populate: i("Populate")?,
+                    outdoors: i("Outdoors")?,
                     dt1_mask: i("Dt1Mask")? as u32,
                     file: (1..=6).map(|k| field(r, &format!("File{k}")).trim().to_owned()).collect(),
                 },

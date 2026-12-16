@@ -21,6 +21,8 @@ const TILES_PREFIX: &str = "data/global/tiles/";
 const WALK_BLOCK_MASK: u8 = 0x09;
 const NO_ROOM: u8 = 2;
 const WAYPOINT_BITS: u32 = 0x30000;
+const OUTDOORS_FLAG: u32 = 0x80000;
+const UNPOPULATED_FLAG: u32 = 0x800000;
 const CHILD_ENV: &str = "DRLG_SNAPSHOT_CHILD";
 const PROFILES: [&str; 2] = ["d2r34-vanilla", "d2r34-extended"];
 
@@ -220,6 +222,11 @@ fn warp_dest(flags: u32, vis: &[i32; 8]) -> i32 {
     (0..8).find(|&k| flags & (0x10 << k) != 0 && vis[k] > 0).map_or(-1, |k| vis[k])
 }
 
+/// Room flags a preset row (`lvlprest.txt` `Outdoors`, `Populate`) puts on every room it spawns.
+fn preset_flags(outdoors: i32, populate: i32) -> u32 {
+    (if outdoors != 0 { OUTDOORS_FLAG } else { 0 }) | (if populate == 0 { UNPOPULATED_FLAG } else { 0 })
+}
+
 /// Level-local subtile coverage of the rooms (`rect` is the level rect, rooms are act tiles).
 fn room_coverage(rect: [i32; 4], rooms: &[RoomOut]) -> Vec<bool> {
     let (width, height) = ((rect[2] * 5).max(0) as usize, (rect[3] * 5).max(0) as usize);
@@ -322,7 +329,7 @@ fn snapshot(p: &mut Producer, level: i32, seed: u32, diff: u8, drlg_type: i32, g
             def: preset.map(|piece| piece.def),
             ds1: preset.map(|piece| ds1_path(&piece.ds1)),
             variant: preset.map(|piece| piece.file as usize),
-            flags: room.flags | warp_room.flags,
+            flags: room.flags | warp_room.flags | preset.and_then(|piece| p.generator.tables().prest.get(&piece.def)).map_or(0, |row| preset_flags(row.outdoors, row.populate)),
         });
     }
     let mut warp_list: Vec<(i32, i32, i32)> = warps
@@ -580,6 +587,14 @@ mod tests {
         let mut warps = vec![(5, 2, 1), (5, 1, 9), (0, 9, 3), (5, 1, -1), (5, 1, -1)];
         warps.sort();
         assert_eq!(warps, [(0, 9, 3), (5, 1, -1), (5, 1, -1), (5, 1, 9), (5, 2, 1)]);
+    }
+
+    #[test]
+    fn preset_rows_flag_outdoor_and_unpopulated_rooms() {
+        assert_eq!(preset_flags(0, 1), 0);
+        assert_eq!(preset_flags(1, 1), 0x80000);
+        assert_eq!(preset_flags(0, 0), 0x800000);
+        assert_eq!(preset_flags(2, 0), 0x880000);
     }
 
     #[test]

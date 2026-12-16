@@ -59,6 +59,45 @@ impl Cursor<'_> {
     }
 }
 
+impl Cursor<'_> {
+    /// `count` NUL-terminated tile file names, skipping the workspace markers a DS1 editor appends.
+    fn tile_files(&mut self, count: u32) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        for _ in 0..count {
+            let rel = self.b[self.at..]
+                .iter()
+                .position(|&x| x == 0)
+                .ok_or("ds1 tile file name unterminated")?;
+            let name = String::from_utf8_lossy(&self.b[self.at..self.at + rel]).into_owned();
+            self.at += rel + 1;
+            if !is_editor_marker(&name) {
+                out.push(name);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// DS1 editor metadata (`DS1EDIT_WRKSPC_*`, `DS1EDIT_VERSION`, `DS1EDIT_SAVE_COUNT`, `=value`) stored as tile file entries; the game ignores them.
+fn is_editor_marker(name: &str) -> bool {
+    name.as_bytes().get(..8).is_some_and(|head| head.eq_ignore_ascii_case(b"DS1EDIT_"))
+}
+
+/// Tile file names of a DS1 header (version 3 and later), without editor workspace markers.
+pub(crate) fn tile_files(b: &[u8]) -> Result<Vec<String>, String> {
+    let mut c = Cursor { b, at: 0 };
+    let v = c.u32()?;
+    c.at += 8;
+    if v >= 8 {
+        c.u32()?;
+    }
+    if v >= 10 {
+        c.u32()?;
+    }
+    let count = if v >= 3 { c.u32()? } else { 0 };
+    c.tile_files(count)
+}
+
 pub(crate) fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     b.get(at..at + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
@@ -77,13 +116,7 @@ impl Ds1 {
         }
         let tag = if v >= 10 { c.u32()? } else { 0 };
         let files = c.u32()?;
-        for _ in 0..files {
-            let rel = b[c.at..]
-                .iter()
-                .position(|&x| x == 0)
-                .ok_or("ds1 tile file name unterminated")?;
-            c.at += rel + 1;
-        }
+        c.tile_files(files)?;
         if (9..14).contains(&v) {
             c.at += 8;
         }
@@ -125,5 +158,48 @@ impl Ds1 {
 
     pub fn layer(&self, kind: LayerKind, index: usize) -> Option<&Layer> {
         self.layers.iter().find(|l| l.kind == kind && l.index == index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(files: &[&str]) -> Vec<u8> {
+        let mut b = Vec::new();
+        for w in [18u32, 3, 3, 1, 0, files.len() as u32] {
+            b.extend_from_slice(&w.to_le_bytes());
+        }
+        for f in files {
+            b.extend_from_slice(f.as_bytes());
+            b.push(0);
+        }
+        b
+    }
+
+    #[test]
+    fn tile_files_skip_editor_markers_in_any_case() {
+        let b = header(&[
+            "DS1EDIT_WRKSPC_TILE_X=8",
+            "data\\global\\tiles\\a.tg1",
+            "ds1edit_wrkspc_tile_y=9",
+            "Ds1Edit_Version=Build YYYY/MM/DD 2006/03/05, Allegro 4.2.1",
+            "DS1EDIT_SAVE_COUNT=12",
+            "data\\global\\tiles\\b.tg1",
+        ]);
+        assert_eq!(tile_files(&b).unwrap(), ["data\\global\\tiles\\a.tg1", "data\\global\\tiles\\b.tg1"]);
+    }
+
+    #[test]
+    fn tile_files_keep_names_that_only_resemble_a_marker() {
+        let b = header(&["DS1EDIT.tg1", "DS1EDIT", "x/DS1EDIT_WRKSPC"]);
+        assert_eq!(tile_files(&b).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn tile_files_report_an_unterminated_name() {
+        let mut b = header(&["a.tg1"]);
+        b.pop();
+        assert!(tile_files(&b).is_err());
     }
 }

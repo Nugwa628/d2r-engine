@@ -240,8 +240,8 @@ pub fn level_warps(src: &mut dyn AssetSource, act: &Act, lay: &LevelLayout) -> R
                 let p = &lay.pieces[k];
                 let rect = r.rect.unwrap_or_default();
                 let [ox, oy] = p.origin.unwrap_or([p.cell[0] * 8, p.cell[1] * 8]);
-                let cell = if p.single_room { (0, 0) } else { ((rect[0] - lx - ox) / 8, (rect[1] - ly - oy) / 8) };
-                let scanned = scans[k].as_ref().and_then(|s| s.grid.get(&cell).copied()).unwrap_or(0);
+                let cell = ((rect[0] - lx - ox) / 8, (rect[1] - ly - oy) / 8);
+                let scanned = scanned_bits(scans[k].as_ref(), p.single_room, cell);
                 (rect, (p.flags | seam | scanned) & FLAG_MASK)
             }
             Some(k) => {
@@ -259,6 +259,17 @@ pub fn level_warps(src: &mut dyn AssetSource, act: &Act, lay: &LevelLayout) -> R
     }
     out.points = warp_points(&out.rooms, &warp);
     Ok(out)
+}
+
+/// The scanned flag bits of the room at instance cell `cell`; a single-room instance (one DRLG room over the
+/// whole DS1) carries the bits of every cell of the scan.
+fn scanned_bits(scan: Option<&Ds1Scan>, single_room: bool, cell: (i32, i32)) -> u32 {
+    let Some(scan) = scan else { return 0 };
+    if single_room {
+        scan.grid.values().fold(0, |a, b| a | b)
+    } else {
+        scan.grid.get(&cell).copied().unwrap_or(0)
+    }
 }
 
 /// `LevelWarpPointsBuild` (§ E1) over rooms in creation order: rooms newest first; a room
@@ -375,6 +386,17 @@ mod tests {
 
     fn level(level: i32, vis: [i32; 8], warp: [i32; 8], rooms: Vec<WarpRoom>) -> LevelWarps {
         LevelWarps { level, vis, warp, rooms, cells: Vec::new(), level_points: Vec::new(), points: Vec::new(), pop_cells: 0 }
+    }
+
+    #[test]
+    fn a_single_room_instance_takes_the_scanned_bits_of_every_cell() {
+        let mut scan = Ds1Scan::default();
+        scan.grid.insert((0, 0), 0x10);
+        scan.grid.insert((1, 0), 0x20);
+        assert_eq!(scanned_bits(Some(&scan), true, (0, 0)), 0x30);
+        assert_eq!(scanned_bits(Some(&scan), false, (1, 0)), 0x20);
+        assert_eq!(scanned_bits(Some(&scan), false, (0, 1)), 0);
+        assert_eq!(scanned_bits(None, true, (0, 0)), 0);
     }
 
     /// warps.md worked example 2 (seed 2027, normal): level 3 slot 6 <-> level 9 slot 0.

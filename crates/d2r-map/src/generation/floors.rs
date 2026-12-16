@@ -231,35 +231,6 @@ pub fn parse_dt1_identities(b: &[u8]) -> Result<Vec<[i32; 4]>> {
         .collect()
 }
 
-/// DS1 tile file names (`tileFiles`), header walk as `inventory_ds1.py`.
-fn ds1_tile_files(b: &[u8]) -> Result<Vec<String>> {
-    let u = |at: usize| -> Result<u32> {
-        b.get(at..at + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]])).ok_or_else(|| ferr("ds1 truncated"))
-    };
-    let v = u(0)?;
-    let mut at = 12;
-    if v >= 8 {
-        at += 4;
-    }
-    if v >= 10 {
-        at += 4;
-    }
-    let n = if v >= 3 {
-        let n = u(at)?;
-        at += 4;
-        n
-    } else {
-        0
-    };
-    let mut out = Vec::new();
-    for _ in 0..n {
-        let rel = b[at..].iter().position(|&x| x == 0).ok_or_else(|| ferr("ds1 name unterminated"))?;
-        out.push(String::from_utf8_lossy(&b[at..at + rel]).into_owned());
-        at += rel + 1;
-    }
-    Ok(out)
-}
-
 /// loadperf Report 80: process-wide immutable cache of parsed floor biomes, tile mask rules,
 /// preset metadata (shared with `DefinitionReader` and `PickReader::hd` so 113–126 HD preset JSONs
 /// are parsed once instead of 3× serially), DS1 floor layers, and DT1 floor indices keyed by active
@@ -544,7 +515,7 @@ impl<'a> FloorReader<'a> {
         let v = Arc::new(PresetDs1 {
             width: d.width as i64,
             height: d.height as i64,
-            tile_files: ds1_tile_files(a.bytes())?,
+            tile_files: super::ds1::tile_files(a.bytes()).map_err(ferr)?,
             floor_layers,
             sha256: a.sha256_hex(),
         });
