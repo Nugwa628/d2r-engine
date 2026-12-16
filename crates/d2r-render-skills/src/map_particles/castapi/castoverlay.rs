@@ -16,7 +16,7 @@
 //!
 //! # Host policies and open items
 //! - Trigger: monster `SkillStarted { skill_id, .. }` events, read with an own cursor ([`skill_starts`]); one
-//!   instance per cast.
+//!   instance per matching program.
 //! - PORT of the approved player caster overlay rule (cast `CasterPlan`: one program instance on the
 //!   caster from the cast start, actor world, identity transform, isRunning to the cast clip end,
 //!   hardKillOnDestroy false lets born particles finish). The cast clip = the unit's drawn clip on the first frame
@@ -36,6 +36,8 @@ use serde_json::Value;
 
 use super::super::cast::{json_of, tsv_rows, MissilePlan, Read, SKILLS_TXT};
 use super::{EffectMotion, EffectUnit};
+use super::super::entity_vfx::{self, EntityVfx};
+use super::super::cast::entity_units;
 
 /// Off switch of the monster cast overlays.
 pub const OFF_ENV_CASTOVERLAY: &str = "D2R_MONFX_CASTOVERLAY";
@@ -61,10 +63,19 @@ pub struct MonOverlay {
     pub overlay: String,
     pub overlay_id: u32,
     pub definition: String,
-    pub program: String,
-    /// Entity TransformDefinition position (unit root space; identity when the entity has none).
-    pub offset: [f32; 3],
-    pub hard_kill_on_destroy: bool,
+    pub(crate) programs: Vec<EntityVfx>,
+}
+
+impl MonOverlay {
+    fn units(&self, anchor: [f32; 3], life_s: f32, motion: Arc<dyn EffectMotion>, label: String, policies: Vec<String>) -> Vec<EffectUnit> {
+        let base = EffectUnit {
+            program: self.programs[0].program.clone(), anchor, delay_s: 0.0, life_s,
+            offset: self.programs[0].offset, track: None, missile_frames: None, motion,
+            running_for_life: true, hide_at_end: false, light: false, label, host_ints: Vec::new(),
+            seed: None, policies,
+        };
+        entity_units(&self.programs, base, None)
+    }
 }
 
 /// The monster skill rows that name a castoverlay: (skill id, skill name, overlay name). Rows with a `charclass`
@@ -103,49 +114,39 @@ pub(crate) fn overlay_program_for_skill(
     definition: &str,
     source_skill: Option<&str>,
 ) -> Result<OverlayProgram, String> {
-    let mut picks = Vec::new();
-    for (index, e) in def["entities"].as_array().into_iter().flatten().enumerate() {
-        let comps: Vec<&Value> = e["components"].as_array().into_iter().flatten().collect();
-        let of = |t: &str| comps.iter().find(|c| c["type"] == t).copied();
-        let mut effects = comps.iter().filter(|c| c["type"] == "VfxDefinitionComponent");
-        let Some(vfx) = effects.next() else { continue };
-        let mut filters = comps.iter().filter(|c| c["type"] == "UnitSourceSkillFilterComponent");
-        let filtered_entity = if let Some(filter) = filters.next() {
-            let Some(name) = filter["sourceSkill"].as_str().filter(|s| !s.trim().is_empty()) else {
-                return Err(format!("{definition}: entity {index} has invalid sourceSkill"));
-            };
-            if filters.next().is_some() {
-                return Err(format!("{definition}: entity {index} has multiple source skill filters"));
-            }
-            if source_skill != Some(name) {
-                continue;
-            }
+    let mut filtered_entity = None;
+    for (index, entity) in def["entities"].as_array().into_iter().flatten().enumerate() {
+        let components = || entity["components"].as_array().into_iter().flatten();
+        let mut effects = components().filter(|c| c["type"] == "VfxDefinitionComponent");
+        let Some(effect) = effects.next() else { continue };
+        let mut filters = components().filter(|c| c["type"] == "UnitSourceSkillFilterComponent");
+        let Some(filter) = filters.next() else { continue };
+        let Some(name) = filter["sourceSkill"].as_str().filter(|s| !s.trim().is_empty()) else {
+            return Err(format!("{definition}: entity {index} has invalid sourceSkill"));
+        };
+        if filters.next().is_some() {
+            return Err(format!("{definition}: entity {index} has multiple source skill filters"));
+        }
+        if source_skill == Some(name) {
             if effects.next().is_some() {
                 return Err(format!("{definition}: entity {index} has multiple VFX components"));
             }
-            Some(index)
-        } else {
-            None
-        };
-        let Some(file) = vfx["filename"].as_str().filter(|f| !f.is_empty()) else { continue };
-        let t = of("TransformDefinitionComponent");
-        let v3 = |k: &str, d: [f32; 3]| t.map_or(d, |t| [t[k]["x"].as_f64().unwrap_or(0.) as f32, t[k]["y"].as_f64().unwrap_or(0.) as f32, t[k]["z"].as_f64().unwrap_or(0.) as f32]);
-        let q = t.map_or([0., 0., 0., 1.], |t| ["x", "y", "z", "w"].map(|c| t["orientation"][c].as_f64().unwrap_or(0.) as f32));
-        if q != [0., 0., 0., 1.] || v3("scale", [1.; 3]) != [1.; 3] {
-            return Err(format!("{definition}: entity transform rotation/scale not ported"));
+            if effect["filename"].as_str().is_some_and(|s| !s.is_empty()) { filtered_entity = Some(index); }
         }
-        picks.push(OverlayProgram {
-            program: file.to_string(),
-            offset: v3("position", [0.; 3]),
-            hard_kill_on_destroy: vfx["hardKillOnDestroy"].as_bool().unwrap_or(false),
-            filtered_entity,
-        });
     }
-    match picks.len() {
-        1 => Ok(picks.remove(0)),
-        0 => Err(format!("{definition}: no program")),
-        n => Err(format!("{definition}: {n} programs, selection UNRESOLVED")),
+    let selected = entity_vfx::resolve_one(def, definition, source_skill)?;
+    Ok(OverlayProgram {
+        program: selected.program, offset: selected.offset,
+        hard_kill_on_destroy: selected.hard_kill, filtered_entity,
+    })
+}
+
+pub(crate) fn overlay_programs(def: &Value, definition: &str, source_skill: Option<&str>) -> Result<Vec<EntityVfx>, String> {
+    let programs = entity_vfx::resolve(def, definition, source_skill)?;
+    if programs.is_empty() {
+        return Err(format!("{definition}: no program"));
     }
+    Ok(programs)
 }
 
 /// All monster cast overlays of the installed tables; per-row errors are returned beside the good rows.
@@ -166,15 +167,15 @@ pub fn load_overlays(read: Read) -> Result<(Vec<MonOverlay>, Vec<String>), Strin
             continue;
         }
         let definition = format!("data/hd/overlays/{}/{}.json", ch.to_ascii_lowercase(), overlay.to_ascii_lowercase());
-        match json_of(read, &definition).and_then(|d| overlay_program(&d, &definition)) {
-            Ok((program, offset, hard_kill_on_destroy)) => good.push(MonOverlay { skill_id, skill, overlay: overlay.to_ascii_lowercase(), overlay_id, definition, program, offset, hard_kill_on_destroy }),
+        match json_of(read, &definition).and_then(|d| overlay_programs(&d, &definition, Some(&skill))) {
+            Ok(programs) => good.push(MonOverlay { skill_id, skill, overlay: overlay.to_ascii_lowercase(), overlay_id, definition, programs }),
             Err(e) => bad.push(format!("{skill} ({skill_id}): {e}")),
         }
     }
     Ok((good, bad))
 }
 
-pub const CASTOVERLAY_POLICY: &str = "monfx cast overlay: skills.txt castoverlay of a monster skill -> overlay.txt Character folder -> data/hd/overlays OverlayDefinition program (SOURCE tables, folder = Character HYPOTHESIS); one instance on the caster from SkillStarted to the drawn cast clip end, hardKillOnDestroy from the definition (PORT of the approved player caster overlay rule); place = unit root + entity offset following the unit, unit facing (HOST POLICY); classic overlay timing / light / sound NOT ported (UNRESOLVED); new work, human approval none; D2R_MONFX_CASTOVERLAY=0 off";
+pub const CASTOVERLAY_POLICY: &str = "monfx cast overlay: skills.txt castoverlay of a monster skill -> overlay.txt Character folder -> data/hd/overlays OverlayDefinition program (SOURCE tables, folder = Character HYPOTHESIS); one instance per program on the caster from SkillStarted to the drawn cast clip end, hardKillOnDestroy from the definition (PORT of the approved player caster overlay rule); place = unit root + entity offset following the unit, unit facing (HOST POLICY); classic overlay timing / light / sound NOT ported (UNRESOLVED); new work, human approval none; D2R_MONFX_CASTOVERLAY=0 off";
 
 static OVERLAYS: Mutex<BTreeMap<i32, Arc<MonOverlay>>> = Mutex::new(BTreeMap::new());
 
@@ -191,7 +192,7 @@ fn load_shared_server_overlays(read: Read) -> Vec<MonOverlay> {
     let mut out = Vec::new();
     for s in skills.iter() {
         let Some(skill_id) = s.get("*Id").and_then(|v| v.parse::<i32>().ok()) else { continue };
-        if !SHARED_SERVER_OVERLAY_SKILLS.contains(&skill_id) {
+        if !SHARED_SERVER_OVERLAY_SKILLS.contains(&skill_id) || !crate::skill_identity::retail(skill_id as u32) {
             continue;
         }
         let Some(overlay) = s.get("castoverlay").filter(|v| !v.is_empty()) else { continue };
@@ -202,17 +203,9 @@ fn load_shared_server_overlays(read: Read) -> Vec<MonOverlay> {
             continue;
         }
         let definition = format!("data/hd/overlays/{}/{}.json", ch.to_ascii_lowercase(), overlay.to_ascii_lowercase());
-        if let Ok((program, offset, hard_kill_on_destroy)) = json_of(read, &definition).and_then(|d| overlay_program(&d, &definition)) {
-            out.push(MonOverlay {
-                skill_id,
-                skill: s.get("skill").cloned().unwrap_or_default(),
-                overlay: overlay.to_ascii_lowercase(),
-                overlay_id,
-                definition,
-                program,
-                offset,
-                hard_kill_on_destroy,
-            });
+        let skill = s.get("skill").cloned().unwrap_or_default();
+        if let Ok(programs) = json_of(read, &definition).and_then(|d| overlay_programs(&d, &definition, Some(&skill))) {
+            out.push(MonOverlay { skill_id, skill, overlay: overlay.to_ascii_lowercase(), overlay_id, definition, programs });
         }
     }
     out
@@ -235,19 +228,27 @@ pub fn castoverlay_plans(read: Read, print: bool) -> Vec<(u32, std::result::Resu
             return vec![(CASTOVERLAY_KEY_BASE, Err(format!("castoverlay: {e}")))];
         }
     };
-    let mut plans = Vec::new();
-    let mut keys: Vec<u32> = Vec::new();
+    let mut plans: Vec<(u32, Result<MissilePlan, String>)> = Vec::new();
     for o in &good {
         let key = CASTOVERLAY_KEY_BASE + o.overlay_id;
-        if !keys.contains(&key) {
-            keys.push(key);
-            // Range: the plan is program-only; the running time comes from the unit's cast clip.
-            plans.push((key, Ok(super::diabclip::clip_plan(key, &format!("monfx cast overlay {}", o.overlay), &o.program, 1.0))));
+        if let Some((_, Ok(plan))) = plans.iter_mut().find(|(id, _)| *id == key) {
+            for entry in &o.programs {
+                if !plan.programs.iter().any(|p| p.program == entry.program) {
+                    plan.programs.push(entry.clone());
+                }
+            }
+        } else {
+            let mut plan = super::diabclip::clip_plan(key, &format!("monfx cast overlay {}", o.overlay), &o.programs[0].program, 1.0);
+            plan.programs.clone_from(&o.programs);
+            plan.offset = o.programs[0].offset;
+            plans.push((key, Ok(plan)));
         }
     }
     if print {
         for o in &good {
-            println!("906 monfx cast overlay {} ({}) -> {} -> {} (SOURCE)", o.skill, o.skill_id, o.definition, o.program);
+            for vfx in &o.programs {
+                println!("906 monfx cast overlay {} ({}) -> {} -> {} (SOURCE)", o.skill, o.skill_id, o.definition, vfx.program);
+            }
         }
         for b in &bad {
             println!("906 monfx cast overlay WITHHELD {b}");
@@ -272,7 +273,16 @@ pub fn castoverlay_plans(read: Read, print: bool) -> Vec<(u32, std::result::Resu
 /// runtime plan list (build_cast_state, `print`) takes the same filter, so it names the bundles the pack wrote.
 pub fn pack_plans(read: Read, plans: &[MissilePlan], print: bool) -> Vec<(u32, std::result::Result<MissilePlan, String>)> {
     let casters: std::collections::BTreeSet<String> = plans.iter().filter_map(|p| p.caster.as_ref()).map(|c| c.program.to_ascii_lowercase()).collect();
-    castoverlay_plans(read, print).into_iter().filter(|(_, p)| !p.as_ref().is_ok_and(|p| casters.contains(&p.program.to_ascii_lowercase()))).collect()
+    let mut overlays = castoverlay_plans(read, print);
+    overlays.retain_mut(|(_, result)| {
+        let Ok(plan) = result else { return true };
+        plan.programs.retain(|p| !casters.contains(&p.program.to_ascii_lowercase()));
+        let Some(first) = plan.programs.first() else { return false };
+        plan.program.clone_from(&first.program);
+        plan.offset = first.offset;
+        true
+    });
+    overlays
 }
 
 /// The casts in monster events read with `cursor`: one (unit, skill id) per `SkillStarted` (item 5 of root 09:02:
@@ -358,37 +368,29 @@ pub fn castoverlay_frame(s: &mut super::super::ParticleStreamer, root: &std::pat
         let dir = [u.facing.cos(), 0.0, u.facing.sin()];
         let life = (uc.dur - uc.t).max(0.0);
         let first = !st.printed.contains(&o.overlay);
-        let unit = EffectUnit {
-            program: o.program.clone(),
-            anchor: u.pos,
-            delay_s: 0.0,
-            life_s: life,
-            offset: o.offset,
-            track: None,
-            missile_frames: None,
-            motion: Arc::new(UnitFollow::new(id, u.pos, dir)),
-            running_for_life: true,
-            hide_at_end: o.hard_kill_on_destroy,
-            light: false,
-            label: format!("{} {} cast overlay {} (monfx, unit {id})", u.monstats, o.skill, o.overlay),
-            host_ints: Vec::new(),
-            seed: None,
-            policies: if first { vec![CASTOVERLAY_POLICY.into()] } else { Vec::new() },
-        };
-        match super::super::cast::CastFx::equipment_fx(root, &s.catalogue, unit) {
-            Ok(fx) => {
-                s.casts.push(fx);
-                *st.counts.entry(o.overlay.clone()).or_default() += 1;
-                if first {
-                    st.printed.push(o.overlay.clone());
-                    println!("906 monfx cast overlay {} of {} ({}) at {:?} clip {} life {life:.3} s (unit {id}); {CASTOVERLAY_POLICY}", o.overlay, o.skill, o.skill_id, u.pos, uc.clip);
+        let mut started_any = false;
+        let layers = o.units(u.pos, life,
+            Arc::new(UnitFollow::new(id, u.pos, dir)),
+            format!("{} {} cast overlay {} (monfx, unit {id})", u.monstats, o.skill, o.overlay),
+            if first { vec![CASTOVERLAY_POLICY.into()] } else { Vec::new() },
+        );
+        for unit in layers {
+            match super::super::cast::CastFx::equipment_fx(root, &s.catalogue, unit) {
+                Ok(fx) => {
+                    s.casts.push(fx);
+                    if !started_any { *st.counts.entry(o.overlay.clone()).or_default() += 1; }
+                    if first && !started_any {
+                        st.printed.push(o.overlay.clone());
+                        println!("906 monfx cast overlay {} of {} ({}) at {:?} clip {} life {life:.3} s (unit {id}); {CASTOVERLAY_POLICY}", o.overlay, o.skill, o.skill_id, u.pos, uc.clip);
+                    }
+                    started_any = true;
                 }
-            }
-            Err(err) => {
-                if st.failures == 0 {
-                    println!("906 monfx cast overlay {} not started ({err})", o.overlay);
+                Err(err) => {
+                    if st.failures == 0 {
+                        println!("906 monfx cast overlay {} not started ({err})", o.overlay);
+                    }
+                    st.failures += 1;
                 }
-                st.failures += 1;
             }
         }
     }
@@ -400,7 +402,7 @@ pub fn castoverlay_frame(s: &mut super::super::ParticleStreamer, root: &std::pat
 // plays the cast clip. The offline `SkillStarted` path above never sees these units.
 // ---------------------------------------------------------------------------------------------------------------
 
-pub const CASTOVERLAY_SERVER_POLICY: &str = "monfx cast overlay of a server monster: every non-queued 0x4C / 0x4D cast of a monster skill with a castoverlay starts one instance on the caster (SOURCE tables as above), not again while the same overlay still runs on that unit; it starts when the unit plays the cast clip (the server's mode, or the sq state clip) and runs to that clip's end (HOST POLICY, as the offline path); a cast whose unit plays no fresh cast clip within 0.25 s is withheld (HOST POLICY); place = unit root + entity offset following the unit, unit facing (HOST POLICY)";
+pub const CASTOVERLAY_SERVER_POLICY: &str = "monfx cast overlay of a server monster: every non-queued 0x4C / 0x4D cast of a monster skill with a castoverlay starts each program on the caster (SOURCE tables as above), not again while the same overlay still runs on that unit; it starts when the unit plays the cast clip (the server's mode, or the sq state clip) and runs to that clip's end (HOST POLICY, as the offline path); a cast whose unit plays no fresh cast clip within 0.25 s is withheld (HOST POLICY); place = unit root + entity offset following the unit, unit facing (HOST POLICY)";
 
 /// How long a pushed cast waits for its unit to play the cast clip (s, HOST POLICY).
 pub const SERVER_WAIT_S: f32 = 0.25;
@@ -562,38 +564,30 @@ pub fn castoverlay_server_frame(s: &mut super::super::ParticleStreamer, root: &s
         let facing = u.facing.unwrap_or(0.0);
         let dir = [facing.cos(), 0.0, facing.sin()];
         let first = !st.printed.contains(&o.overlay);
-        let unit = EffectUnit {
-            program: o.program.clone(),
-            anchor: u.pos,
-            delay_s: 0.0,
-            life_s: life,
-            offset: o.offset,
-            track: None,
-            missile_frames: None,
-            motion: Arc::new(ExternalFollow::new(key, u.pos, dir)),
-            running_for_life: true,
-            hide_at_end: o.hard_kill_on_destroy,
-            light: false,
-            label: format!("{} {} cast overlay {} (monfx, server unit {})", u.monstats, o.skill, o.overlay, cast.server_id),
-            host_ints: Vec::new(),
-            seed: None,
-            policies: if first { vec![CASTOVERLAY_POLICY.into(), CASTOVERLAY_SERVER_POLICY.into()] } else { Vec::new() },
-        };
-        match super::super::cast::CastFx::equipment_fx(root, &s.catalogue, unit) {
-            Ok(fx) => {
-                s.casts.push(fx);
-                st.running.insert((key, o.overlay.clone()), life.max(1e-3));
-                *st.counts.entry(o.overlay.clone()).or_default() += 1;
-                if first {
-                    st.printed.push(o.overlay.clone());
-                    println!("906 monfx cast overlay {} of {} ({}) at {:?} clip {clip} life {life:.3} s (server unit {}); {CASTOVERLAY_SERVER_POLICY}", o.overlay, o.skill, o.skill_id, u.pos, cast.server_id);
+        let mut started_any = false;
+        let layers = o.units(u.pos, life,
+            Arc::new(ExternalFollow::new(key, u.pos, dir)),
+            format!("{} {} cast overlay {} (monfx, server unit {})", u.monstats, o.skill, o.overlay, cast.server_id),
+            if first { vec![CASTOVERLAY_POLICY.into(), CASTOVERLAY_SERVER_POLICY.into()] } else { Vec::new() },
+        );
+        for unit in layers {
+            match super::super::cast::CastFx::equipment_fx(root, &s.catalogue, unit) {
+                Ok(fx) => {
+                    s.casts.push(fx);
+                    st.running.insert((key, o.overlay.clone()), life.max(1e-3));
+                    if !started_any { *st.counts.entry(o.overlay.clone()).or_default() += 1; }
+                    if first && !started_any {
+                        st.printed.push(o.overlay.clone());
+                        println!("906 monfx cast overlay {} of {} ({}) at {:?} clip {clip} life {life:.3} s (server unit {}); {CASTOVERLAY_SERVER_POLICY}", o.overlay, o.skill, o.skill_id, u.pos, cast.server_id);
+                    }
+                    started_any = true;
                 }
-            }
-            Err(err) => {
-                if st.failures == 0 {
-                    println!("906 monfx cast overlay {} not started on server unit {} ({err})", o.overlay, cast.server_id);
+                Err(err) => {
+                    if st.failures == 0 {
+                        println!("906 monfx cast overlay {} not started on server unit {} ({err})", o.overlay, cast.server_id);
+                    }
+                    st.failures += 1;
                 }
-                st.failures += 1;
             }
         }
     }
@@ -657,7 +651,7 @@ mod tests {
         assert_eq!(p.program, "chosen");
         assert_eq!(p.offset, [3., -2., 1.]);
         assert!(p.hard_kill_on_destroy);
-        assert!(pick(&def, "Other").unwrap_err().contains("rotation/scale"));
+        assert!(pick(&def, "Other").unwrap_err().contains("scale"));
         for name in ["", "Unknown", "exact name", "Exact", "Exact Name "] {
             assert!(pick(&def, name).unwrap_err().contains("no program"), "{name:?}");
         }
@@ -692,6 +686,37 @@ mod tests {
             let def = json!({"entities": [{"components": components}]});
             assert!(overlay_program_for_skill(&def, "test", Some("A")).is_err());
         }
+    }
+
+    #[test]
+    fn layered_overlay_filters_and_scales_each_program() {
+        let def = serde_json::json!({"entities": [
+            {"components":[{"type":"VfxDefinitionComponent","filename":"base"}]},
+            {"components":[
+                {"type":"VfxDefinitionComponent","filename":"glow","hardKillOnDestroy":true},
+                {"type":"TransformDefinitionComponent","position":{"y":4},"scale":{"x":1.5,"y":1.5,"z":1.5}},
+                {"type":"UnitSourceSkillFilterComponent","sourceSkill":"Alpha"}
+            ]}
+        ]});
+        let read = |path: &str| match path {
+            SKILLS_TXT => Ok(b"*Id\tskill\tcastoverlay\n1\tAlpha\tcast\n2\tBeta\tcast".to_vec()),
+            OVERLAY_TXT => Ok(b"*ID\toverlay\tCharacter\n8\tcast\tcommon".to_vec()),
+            "data/hd/overlays/common/cast.json" => Ok(def.to_string().into_bytes()),
+            _ => Err(path.to_string()),
+        };
+        let (rows, bad) = load_overlays(&read).unwrap();
+        assert!(bad.is_empty(), "{bad:?}");
+        assert_eq!(rows[1].programs.len(), 1);
+        let motion: Arc<dyn EffectMotion> = Arc::new(super::super::Fixed { dir: [1., 0., 0.] });
+        let units = rows[0].units([0.; 3], 1., motion.clone(), String::new(), Vec::new());
+        assert_eq!(units.len(), 2);
+        assert!(Arc::ptr_eq(&motion, &units[0].motion));
+        assert_eq!(units[0].motion.scale_at(0.), 1.);
+        assert_eq!(units[1].motion.scale_at(0.), 1.5);
+        assert_eq!(units[1].program, "glow");
+        assert_eq!(units[1].offset, [0., 4., 0.]);
+        assert!(units[1].hide_at_end);
+        assert_eq!(units[1].motion.path(0.5), motion.path(0.5));
     }
 
     #[test]
@@ -760,7 +785,7 @@ mod tests {
         assert!(!rows.iter().any(|r| r.0 == 160), "ShamanFire names no castoverlay");
         let (good, bad) = load_overlays(&read).unwrap();
         for o in &good {
-            println!("{} {} {} {} {:?} {}", o.skill_id, o.skill, o.definition, o.program, o.offset, o.hard_kill_on_destroy);
+            println!("{} {} {} {:?}", o.skill_id, o.skill, o.definition, o.programs);
         }
         // death_sentry.json (mon death sentry 312, Sigil Death Explosion 403) is an empty OverlayDefinition (SOURCE):
         // nothing to draw, withheld with a console line.
@@ -768,7 +793,7 @@ mod tests {
         assert!(bad.iter().all(|b| b.contains("death_sentry.json: no program")), "{bad:?}");
         assert_eq!(good.len() + bad.len(), rows.len());
         let r = good.iter().find(|o| o.skill_id == 181).unwrap();
-        assert_eq!((r.definition.as_str(), r.program.as_str()), ("data/hd/overlays/common/healing.json", "data/hd/vfx/particles/overlays/common/healing/fx_healing.particles"));
+        assert_eq!((r.definition.as_str(), r.programs[0].program.as_str()), ("data/hd/overlays/common/healing.json", "data/hd/vfx/particles/overlays/common/healing/fx_healing.particles"));
     }
 
     fn read_flare(rel: &str) -> std::result::Result<Vec<u8>, String> {

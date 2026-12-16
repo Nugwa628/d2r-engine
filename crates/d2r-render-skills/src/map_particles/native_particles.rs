@@ -187,6 +187,20 @@ pub fn native_records(program: &EffectProgram, effect: &ParticleEffect) -> Resul
     }
     Ok((out, ribbons))
 }
+pub(super) fn cast_instance_config(unit: &super::castapi::EffectUnit, sequence: u64) -> InstanceConfig {
+    InstanceConfig {
+        seed: SeedPolicy::Native {
+            root_word: unit.seed.unwrap_or_else(|| pvm::set::root_word_policy(&unit.program, sequence)),
+        },
+        slot_rule: SlotRule::Native,
+        effect_id: 1 + (sequence % 1_000_000) as i32,
+        missile_frames: unit.missile_frames,
+        owner_scale: unit.motion.scale_at(0.0),
+        native_axes: true,
+        ..Default::default()
+    }
+}
+
 impl NativeEffect {
     /// True when any packed record is a view-aligned (BillboardingMode 0) ribbon whose vertex
     /// side vectors depend on the live camera eye position.
