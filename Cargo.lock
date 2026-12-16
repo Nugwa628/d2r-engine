@@ -437,6 +437,7 @@ dependencies = [
  "byteorder",
  "cpal",
  "crossbeam-queue",
+ "d2-mod",
  "d2r-assets",
  "libloading 0.8.9",
  "serde",
