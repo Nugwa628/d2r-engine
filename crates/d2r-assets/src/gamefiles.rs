@@ -16,6 +16,7 @@
 //! storage is located by [`CascSource::locate`] (`D2R_GAME`).
 use crate::casc::{CascEntry, CascSource};
 use crate::gamefiles_index;
+use crate::gamefiles_index::{OverlayFile, OverlayIndex};
 use crate::{Error, Result};
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -164,6 +165,7 @@ impl MemCache {
 }
 
 pub struct GameFiles {
+    overlays: OnceLock<OverlayIndex>,
     mirror: PathBuf,
     /// `None` offline (`D2R_GAME_FILES_OFFLINE=1`): the mirror alone serves every file.
     casc: Mutex<Option<CascSource>>,
@@ -269,7 +271,7 @@ pub fn init(cache: &Path) -> Result<&'static GameFiles> {
             }
         }
         eprintln!("gamefiles: OFFLINE mirror {} ({} files; the D2R install is not used)", mirror.display(), index.len());
-        let g = GameFiles { mirror, casc: Mutex::new(None), lazy: Mutex::new(None), index, manifest: Mutex::new(manifest), manifest_log: Mutex::new(None), mem: Mutex::new(MemCache::new(0, 0)), media: Mutex::new(None), stats: Mutex::new(Stats::default()) };
+        let g = GameFiles { overlays: OnceLock::new(), mirror, casc: Mutex::new(None), lazy: Mutex::new(None), index, manifest: Mutex::new(manifest), manifest_log: Mutex::new(None), mem: Mutex::new(MemCache::new(0, 0)), media: Mutex::new(None), stats: Mutex::new(Stats::default()) };
         let _ = ACTIVE.set(g);
         return Ok(ACTIVE.get().unwrap());
     }
@@ -333,6 +335,7 @@ pub fn init(cache: &Path) -> Result<&'static GameFiles> {
     let lazy = if casc.is_none() { Some(Ok(game)) } else { None };
     let warm = lazy.is_some() && warm_open();
     let g = GameFiles {
+        overlays: OnceLock::new(),
         mirror,
         casc: Mutex::new(casc),
         lazy: Mutex::new(lazy),
@@ -387,6 +390,55 @@ pub fn require() -> &'static GameFiles {
 }
 
 impl GameFiles {
+    /// Mount all roots once before loading assets. Names are fixed at mount, bytes are read live.
+    pub fn mount_overlays(&self, roots: &[d2_mod::ResolvedAssetOverlay]) -> Result<()> {
+        if roots.is_empty() {
+            return Ok(());
+        }
+        let files = gamefiles_index::overlay_index(roots)?;
+        self.overlays.set(files).map_err(|_| Error("asset overlays already mounted".into()))
+    }
+
+    /// Resolve enabled directory mods in load order from their mod.toml files and mount them once.
+    pub fn mount_mod_overlays(&self, manager: &d2_mod::ModManager) -> Result<()> {
+        let dirs: HashMap<_, _> = manager.statuses().into_iter().filter_map(|status| {
+            match status.source {
+                d2_mod::ModSource::Directory(dir) => Some((status.id, dir)),
+                _ => None,
+            }
+        }).collect();
+        let mut mods = Vec::new();
+        for id in manager.enabled_mods() {
+            let Some(dir) = dirs.get(id) else { continue };
+            let manifest = d2_mod::ModManifest::load_from_file(&dir.join("mod.toml"))
+                .map_err(|e| Error(format!("{}: {e}", dir.display())))?;
+            if manifest.id != id.as_str() {
+                return Err(Error(format!("mod identity changed at {}", dir.display())));
+            }
+            mods.push((dir.as_path(), manifest));
+        }
+        let roots = d2_mod::resolve_asset_overlays(mods.iter().map(|(dir, m)| (*dir, m)))
+            .map_err(|e| Error(e.to_string()))?;
+        for root in &roots {
+            let base = mods[root.mod_order].0.canonicalize().map_err(|e| Error(e.to_string()))?;
+            if !root.dir.canonicalize().map_err(|e| Error(e.to_string()))?.starts_with(base) {
+                return Err(Error(format!("overlay outside mod directory: {}", root.dir.display())));
+            }
+        }
+        self.mount_overlays(&roots)
+    }
+
+    pub(crate) fn has_overlays(&self) -> bool {
+        self.overlays.get().is_some()
+    }
+
+    pub(crate) fn overlay(&self, rel: &str) -> Option<(&str, &OverlayFile)> {
+        let files = self.overlays.get()?;
+        let rel = rel.get(..5).filter(|p| p.eq_ignore_ascii_case("data:")).map_or(rel, |_| &rel[5..]);
+        let name = d2_mod::normalize_virtual_asset_path(rel).ok()?;
+        files.get_key_value(&name).map(|(k, v)| (k.as_str(), v))
+    }
+
     /// Folder whose `data/` subtree mirrors the storage (use as an extraction root).
     pub fn mirror(&self) -> &Path {
         &self.mirror
@@ -394,34 +446,44 @@ impl GameFiles {
     pub fn stats(&self) -> Stats {
         *self.stats.lock().unwrap()
     }
-    /// Whether the storage holds `rel` (membership of the installed catalogue).
+    /// Membership in the mounted overlay or installed catalogue.
     pub fn contains(&self, rel: &str) -> bool {
-        normal(rel).is_some_and(|r| self.index.contains_key(&r))
+        self.overlay(rel).is_some() || normal(rel).is_some_and(|r| self.index.contains_key(&r))
     }
-    /// CASC content key (32 hex) of `rel`; `None` when the storage has no such file. The key is the
-    /// one [`Self::ensure`] serves the mirror copy by, so it names the bytes [`Self::read`] returns.
+    /// Raw content key in hex, synthesized from the virtual name and bytes for loose files.
     pub fn content_key(&self, rel: &str) -> Option<String> {
-        normal(rel).and_then(|r| self.index.get(&r).map(|(k, _)| hex(k)))
+        self.raw_key(rel, None).map(|k| hex(&k))
     }
-    /// parts B1.1: CASC content key (16 bytes) of `rel` from the storage index (no read, no hash).
-    /// `None` for an all-zero key (arrow: the offline manifest parser turns bad hex into
-    /// zero digits, so damaged rows could share a key); the caller then keys by path.
+    /// Raw content key, excluding damaged all-zero offline keys.
     pub fn content_key_bytes(&self, rel: &str) -> Option<[u8; 16]> {
-        normal(rel).and_then(|r| self.index.get(&r).map(|(k, _)| *k)).filter(|k| *k != [0; 16])
+        self.raw_key(rel, None).filter(|k| *k != [0; 16])
     }
-    /// perfb PF3: whether `bytes` are exactly the storage's `rel` (the indexed size, then the CASC content key,
-    /// which is the MD5 of the content: the same proof [`Self::ensure`] applies to an extraction). No storage read.
+    pub(crate) fn raw_key(&self, rel: &str, bytes: Option<&[u8]>) -> Option<[u8; 16]> {
+        if let Some((name, file)) = self.overlay(rel) {
+            return Some(match bytes {
+                Some(b) => OverlayFile::key(name, b),
+                None => OverlayFile::key(name, &file.read().ok()?),
+            });
+        }
+        normal(rel).and_then(|r| self.index.get(&r).map(|(k, _)| *k))
+    }
+    /// Compare with current loose bytes or with the indexed CASC size and MD5.
     pub fn holds_bytes(&self, rel: &str, bytes: &[u8]) -> bool {
         use md5::{Digest, Md5};
+        if let Some((_, file)) = self.overlay(rel) {
+            return file.read().is_ok_and(|current| current == bytes);
+        }
         normal(rel).and_then(|r| self.index.get(&r)).is_some_and(|(ckey, size)| {
             *ckey != [0; 16] && bytes.len() as u64 == *size && <[u8; 16]>::from(Md5::digest(bytes)) == *ckey
         })
     }
-    /// Every storage path (lower case, `data/...`).
+    /// Every visible normalized path once, including paths added by overlays.
     pub fn paths(&self) -> impl Iterator<Item = &str> {
-        self.index.keys().map(String::as_str)
+        let added = self.overlays.get().into_iter().flat_map(|files| files.keys())
+            .filter(|name| !self.index.contains_key(*name));
+        self.index.keys().chain(added).map(String::as_str)
     }
-    /// Mirror path of `rel`, extracted from the storage when missing or stale.
+    /// Loose overlay path or mirror path, extracting the storage file when needed.
     pub fn ensure(&self, rel: &str) -> Option<PathBuf> {
         match self.ensure_path(rel) {
             Ok(path) => Some(path),
@@ -435,6 +497,9 @@ impl GameFiles {
     }
 
     fn ensure_path(&self, rel: &str) -> io::Result<PathBuf> {
+        if let Some((_, file)) = self.overlay(rel) {
+            return file.checked_path();
+        }
         if !mirror_enabled() {
             eprintln!("gamefiles: WARN legacy path-based ensure({rel}) extracted to disk mirror while {MIRROR_ENV} is off");
         }
@@ -692,8 +757,11 @@ impl GameFiles {
         self.read_io(rel).map_err(|e| Error(e.to_string()))
     }
 
-    /// Reads the raw unhooked bytes of `rel` from CASC / mirror without invoking mod hooks.
+    /// Read raw bytes from overlays, CASC or the mirror before running any hooks.
     pub fn read_io_unhooked(&self, rel: &str) -> io::Result<Vec<u8>> {
+        if let Some((_, file)) = self.overlay(rel) {
+            return file.read();
+        }
         if !mirror_enabled() {
             return self.read_casc_memory(rel);
         }
@@ -1017,5 +1085,110 @@ mod mem_cache_tests {
         assert_eq!(bytes, b"hello-casc");
         assert_eq!(read_from_roots(&[dir.clone()], "data/test/missing.txt").unwrap_err().kind(), io::ErrorKind::NotFound);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+    use d2_mod::ResolvedAssetOverlay;
+    use std::fs;
+
+    fn session() -> GameFiles {
+        let mut mem = MemCache::new(100, 100);
+        mem.insert("data/ui/base.bin".into(), Arc::from(&b"base"[..]));
+        GameFiles {
+            overlays: OnceLock::new(),
+            mirror: PathBuf::new(),
+            casc: Mutex::new(None),
+            lazy: Mutex::new(None),
+            index: HashMap::from([("data/ui/base.bin".into(), ([1; 16], 4))]),
+            manifest: Mutex::default(),
+            manifest_log: Mutex::default(),
+            mem: Mutex::new(mem),
+            media: Mutex::new(None),
+            stats: Mutex::default(),
+        }
+    }
+
+    fn root(dir: PathBuf, priority: i32, mod_order: usize, declaration_order: usize) -> ResolvedAssetOverlay {
+        ResolvedAssetOverlay { dir, virtual_prefix: "Data/UI".into(), priority, mod_order, declaration_order }
+    }
+
+    #[test]
+    fn overlays_merge_by_priority_mod_and_declaration_before_cached_storage() {
+        let g = session();
+        assert_eq!(g.read_casc_memory("data/ui/base.bin").unwrap(), b"base");
+        assert!(!g.contains("data/ui/new.bin"));
+        let dir = std::env::temp_dir().join(format!("asset-order-{}", std::process::id()));
+        let roots = [
+            root(dir.join("winner"), 2, 1, 1),
+            root(dir.join("first"), 2, 1, 0),
+            root(dir.join("earlier"), 2, 0, 2),
+            root(dir.join("lower"), 1, 2, 0),
+        ];
+        for r in &roots {
+            fs::create_dir_all(&r.dir).unwrap();
+            fs::write(r.dir.join("BASE.bin"), r.dir.file_name().unwrap().as_encoded_bytes()).unwrap();
+        }
+        fs::write(roots[2].dir.join("New.BIN"), b"new").unwrap();
+        g.mount_overlays(&roots).unwrap();
+        assert_eq!(g.read("data/ui/base.bin").unwrap(), b"winner");
+        assert!(g.holds_bytes("data/ui/base.bin", b"winner"));
+        assert!(!g.holds_bytes("data/ui/base.bin", b"base"));
+        let name = r"DATA\Ui\NEW.bin";
+        assert!(g.contains(name));
+        assert_eq!(g.read(name).unwrap(), b"new");
+        assert_eq!(g.read("data:/data/ui/new.bin").unwrap(), b"new");
+        assert_eq!(fs::read(g.ensure(name).unwrap()).unwrap(), b"new");
+        let mut paths: Vec<_> = g.paths().filter(|p| p.starts_with("data/ui/")).collect();
+        paths.sort();
+        assert_eq!(paths, ["data/ui/base.bin", "data/ui/new.bin"]);
+        assert_eq!(g.stats().absent, 0);
+        assert!(g.mount_overlays(&roots).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_paths_never_publish_partial_overlays() {
+        let g = session();
+        let dir = std::env::temp_dir().join(format!("asset-invalid-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("test.bin"), b"test").unwrap();
+        let valid = root(dir.clone(), 0, 0, 0);
+        let invalid = ResolvedAssetOverlay { virtual_prefix: "data/../outside".into(), priority: 1, ..valid.clone() };
+        assert!(g.mount_overlays(&[valid.clone(), invalid]).is_err());
+        assert!(!g.contains("data/ui/test.bin"));
+        g.mount_overlays(&[valid]).unwrap();
+        for name in ["data/ui/../ui/test.bin", r"data\..\ui\test.bin", "C:/data/ui/test.bin"] {
+            assert!(!g.contains(name));
+            assert!(g.content_key(name).is_none());
+            assert_eq!(g.read_io(name).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escapes_are_excluded_and_rechecked_on_read() {
+        use std::os::unix::fs::symlink;
+        let g = session();
+        let dir = std::env::temp_dir().join(format!("asset-links-{}", std::process::id()));
+        let files = dir.join("files");
+        fs::create_dir_all(&files).unwrap();
+        let outside = dir.join("outside");
+        fs::write(&outside, b"private").unwrap();
+        symlink(&outside, files.join("link")).unwrap();
+        symlink(&dir, files.join("back")).unwrap();
+        let original = files.join("original");
+        fs::write(&original, b"safe").unwrap();
+        g.mount_overlays(&[root(files, 0, 0, 0)]).unwrap();
+        assert!(!g.contains("data/ui/link"));
+        assert!(!g.contains("data/ui/back/outside"));
+        fs::rename(&original, dir.join("saved")).unwrap();
+        symlink(outside, original).unwrap();
+        assert_eq!(g.read_io("data/ui/original").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(g.content_key("data/ui/original").is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -242,3 +242,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(&g);
     }
 }
+
+pub(crate) struct OverlayFile {
+    root: std::sync::Arc<Path>,
+    path: PathBuf,
+}
+
+impl OverlayFile {
+    pub(crate) fn checked_path(&self) -> std::io::Result<PathBuf> {
+        let path = self.path.canonicalize()?;
+        if !path.starts_with(&self.root) {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "asset outside overlay root"));
+        }
+        Ok(path)
+    }
+
+    pub(crate) fn read(&self) -> std::io::Result<Vec<u8>> {
+        std::fs::read(self.checked_path()?)
+    }
+
+    pub(crate) fn key(name: &str, bytes: &[u8]) -> [u8; 16] {
+        let mut hash = Sha256::new();
+        hash.update(b"d2r-assets/overlay/v1\0");
+        hash.update(name.as_bytes());
+        hash.update([0]);
+        hash.update(bytes);
+        hash.finalize()[..16].try_into().unwrap()
+    }
+}
+
+pub(crate) type OverlayIndex = std::collections::BTreeMap<String, OverlayFile>;
+
+pub(crate) fn overlay_index(roots: &[d2_mod::ResolvedAssetOverlay]) -> crate::Result<OverlayIndex> {
+    let mut files = OverlayIndex::new();
+    let mut ordered: Vec<_> = roots.iter().collect();
+    ordered.sort_by_key(|r| (r.priority, r.mod_order, r.declaration_order));
+    for overlay in ordered {
+        let prefix = if overlay.virtual_prefix.is_empty() {
+            String::new()
+        } else {
+            d2_mod::normalize_virtual_asset_path(&overlay.virtual_prefix).map_err(|e| crate::Error(e.to_string()))?
+        };
+        let io_error = |e| crate::Error(format!("asset overlay {}: {e}", overlay.dir.display()));
+        let root: std::sync::Arc<Path> = overlay.dir.canonicalize().map_err(io_error)?.into();
+        let mut dirs = vec![root.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            let mut entries = std::fs::read_dir(dir).map_err(io_error)?
+                .collect::<std::io::Result<Vec<_>>>().map_err(io_error)?;
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let kind = entry.file_type().map_err(io_error)?;
+                if kind.is_symlink() {
+                    continue;
+                }
+                let path = entry.path();
+                if !path.canonicalize().map_err(io_error)?.starts_with(&root) {
+                    return Err(crate::Error(format!("{} outside overlay root", path.display())));
+                }
+                if kind.is_dir() {
+                    dirs.push(path);
+                } else if kind.is_file() {
+                    let relative = path.strip_prefix(&root).unwrap().to_str()
+                        .ok_or_else(|| crate::Error(format!("invalid UTF-8 asset path {}", path.display())))?;
+                    let name = d2_mod::normalize_virtual_asset_path(&format!("{prefix}/{relative}"))
+                        .map_err(|e| crate::Error(e.to_string()))?;
+                    files.insert(name, OverlayFile { root: root.clone(), path });
+                }
+            }
+        }
+    }
+    Ok(files)
+}

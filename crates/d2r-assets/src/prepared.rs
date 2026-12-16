@@ -181,7 +181,11 @@ pub trait GameSource: Send + Sync {
     /// Whole original file `rel` (`data/...`); `Ok(None)` when the install has no such file.
     fn read(&self, rel: &str) -> Result<Option<Arc<[u8]>>>;
     fn label(&self) -> String;
-    /// The content key of `rel` without reading it. `None` = this source has no keys
+    /// Whether already prepared entries must be checked again within this session.
+    fn is_live(&self) -> bool {
+        false
+    }
+    /// The content key of `rel`. `None` = this source has no keys
     /// (the start check then reads and hashes); `Some(None)` = no such file; `Some(Some(key))`.
     fn content_key(&self, _rel: &str) -> Option<Option<String>> {
         None
@@ -201,8 +205,19 @@ impl GameSource for InstalledGame {
     fn label(&self) -> String {
         crate::gamefiles::active().map_or("installed game (inactive)".into(), |g| format!("installed game via {}", g.mirror().display()))
     }
+    fn is_live(&self) -> bool {
+        crate::gamefiles::active().is_some_and(|g| g.has_overlays())
+    }
     fn content_key(&self, rel: &str) -> Option<Option<String>> {
-        crate::gamefiles::active().map(|g| g.content_key(rel))
+        let g = crate::gamefiles::active()?;
+        if g.has_overlays() && crate::mod_hooks::has_asset_hooks(rel) {
+            return None;
+        }
+        let key = g.content_key(rel);
+        if key.is_none() && g.has_overlays() && g.contains(rel) {
+            return None;
+        }
+        Some(key)
     }
 }
 
@@ -775,7 +790,7 @@ impl Cache {
         if !valid_kind(&kind) {
             return Err(Error(format!("prepared: bad kind {kind:?}")));
         }
-        if let Some(e) = self.ready.lock().unwrap().get(&kind) {
+        if !source.is_live() && let Some(e) = self.ready.lock().unwrap().get(&kind) {
             // Already ensured in this process: a cache hit for the caller.
             return Ok(Entry { converted: false, ..e.clone() });
         }
@@ -893,7 +908,7 @@ impl Cache {
     /// converts; a usable entry counts as ensured for the rest of the process.
     pub fn cached(&self, p: &dyn Preparer, source: &dyn GameSource) -> Result<Option<Entry>> {
         let kind = p.kind();
-        if let Some(e) = self.ready.lock().unwrap().get(&kind) {
+        if !source.is_live() && let Some(e) = self.ready.lock().unwrap().get(&kind) {
             return Ok(Some(Entry { converted: false, ..e.clone() }));
         }
         let t = Instant::now();
@@ -1562,6 +1577,79 @@ pub fn get(kind: &str) -> Option<&'static Entry> {
 mod tests {
     use super::*;
     struct Upper(u32);
+
+    #[test]
+    fn loose_overlay_cache_and_hooks() {
+        use crate::source::{AssetSource, ExtractedFolder};
+        use d2_mod::{AssetReadRaw, HookFlow, ModManager, Phase};
+        use std::fs;
+
+        const CHILD: &str = "D2R_OVERLAY_TEST_ROOT";
+        let Some(root) = std::env::var_os(CHILD) else {
+            let (root, _, _) = fixture("overlay");
+            let test = format!("{}::loose_overlay_cache_and_hooks", module_path!().split_once("::").unwrap().1);
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"])
+                .env(CHILD, &root)
+                .env("D2R_GAME_FILES_OFFLINE", "1")
+                .output().unwrap();
+            fs::remove_dir_all(root).unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success() && stdout.contains("overlay verified"), "{stdout}\n{stderr}");
+            return;
+        };
+        let root = PathBuf::from(root);
+        let retail = "900150983cd24fb0d6963f7d28e17f72";
+        fs::write(root.join("game/manifest.tsv"), format!("data/a.txt\t{retail}\n")).unwrap();
+        let g = crate::gamefiles::init(&root).unwrap();
+        let open = || Cache::open(&root.join("cache"), Mode::On).unwrap();
+        let cache = open();
+        let prepare = || cache.ensure(&Upper(1), &InstalledGame).unwrap();
+        assert_eq!(g.content_key("data/a.txt").as_deref(), Some(retail));
+        assert_eq!(g.read("data/a.txt").unwrap(), b"abc");
+        assert_eq!(g.read_io("data/missing.txt").unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(prepare().read("missing").unwrap(), [0]);
+
+        let package = root.join("mods/example");
+        let files = package.join("files");
+        fs::create_dir_all(&files).unwrap();
+        fs::write(package.join("mod.toml"),
+            "id='example'\nname='Example'\n[[asset_overlays]]\ndir='files'\nvirtual_prefix='DATA'").unwrap();
+        fs::write(files.join("A.txt"), b"abc").unwrap();
+        fs::write(files.join("Missing.TXT"), b"abc").unwrap();
+        let mut manager = ModManager::new(d2_mod::global_hooks().clone());
+        manager.discover_dir(&root.join("mods")).unwrap();
+        manager.enable_all().unwrap();
+        g.mount_mod_overlays(&manager).unwrap();
+        let key = g.content_key("data/a.txt").unwrap();
+        assert_ne!(key, retail);
+        assert_eq!(key, g.content_key(r"DATA\A.TXT").unwrap());
+        assert_ne!(key, g.content_key("data/missing.txt").unwrap());
+        assert!(cache.cached(&Upper(1), &InstalledGame).unwrap().is_none());
+        assert_eq!(prepare().read("missing").unwrap(), [1]);
+        assert!(!prepare().converted);
+        fs::write(files.join("A.txt"), b"def").unwrap();
+        assert_ne!(key, g.content_key("data/a.txt").unwrap());
+        assert_eq!(prepare().read("sub/a.up").unwrap(), b"DEF");
+        assert!(!open().ensure(&Upper(1), &InstalledGame).unwrap().converted);
+        fs::write(files.join("Missing.TXT"), b"xyz").unwrap();
+        assert!(prepare().converted);
+        let mut source = ExtractedFolder::new(&root).unwrap();
+        let asset = source.read(r"DATA\A.txt").unwrap();
+        assert_eq!(asset.content_key(), g.content_key_bytes("data/a.txt"));
+        d2_mod::global_hooks().register::<AssetReadRaw, _>("example", Phase::After, 0, |payload| {
+            payload.bytes.push(b'!');
+            HookFlow::Continue
+        });
+        assert_eq!(g.read_io_unhooked("data/missing.txt").unwrap(), b"xyz");
+        assert_eq!(g.read("data/missing.txt").unwrap(), b"xyz!");
+        assert_eq!(source.read("data/a.txt").unwrap().content_key(), None);
+        assert_eq!(prepare().read("sub/a.up").unwrap(), b"DEF!");
+        assert_eq!(fs::read(root.join("game/data/a.txt")).unwrap(), b"abc");
+        println!("overlay verified");
+    }
+
     /// resume: a failed conversion with a journal keeps its folder; the next one lists it, links its finished
     /// output and publishes an entry without the journal.
     #[test]

@@ -373,14 +373,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "d2-bits"
+version = "0.1.0"
+
+[[package]]
 name = "d2-mod"
 version = "0.1.0"
 dependencies = [
+ "d2-tables",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "toml",
  "wasmi",
+]
+
+[[package]]
+name = "d2-mpq"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+]
+
+[[package]]
+name = "d2-tables"
+version = "0.1.0"
+dependencies = [
+ "d2-bits",
+ "d2-mpq",
 ]
 
 [[package]]

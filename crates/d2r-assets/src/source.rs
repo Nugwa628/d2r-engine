@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-/// Prefix of an [`AssetBytes::identity_hex`] that is a CASC content key.
+/// Prefix of an [`AssetBytes::identity_hex`] that is a game file content key.
 pub const IDENTITY_CKEY_PREFIX: &str = "ckey:";
 
 #[derive(Clone, Debug)]
@@ -18,9 +18,7 @@ pub struct AssetBytes {
     /// [`Self::sha256`] or [`Self::sha256_hex`], once for this handle and its clones; a read whose
     /// identity nobody asks for is never hashed.
     sha256: Arc<OnceLock<[u8; 32]>>,
-    /// deps 1209 lh-srcid: the CASC content key (MD5 of the content) of these bytes when they
-    /// were served by the installed game storage, from its index (no read, no hash). The storage
-    /// checks every read against this key, so it names exactly these bytes.
+    /// Raw CASC or loose overlay identity, omitted after hook processing.
     content_key: Option<[u8; 16]>,
 }
 impl AssetBytes {
@@ -32,13 +30,12 @@ impl AssetBytes {
             content_key: None,
         }
     }
-    /// deps 1209 lh-srcid: these bytes with the game storage's CASC content key `key` (only for
-    /// bytes the storage served under that key; see [`crate::gamefiles::GameFiles::content_key_bytes`]).
+    /// Attach the raw key from [`crate::gamefiles::GameFiles::content_key_bytes`].
     pub fn with_content_key(mut self, key: [u8; 16]) -> Self {
         self.content_key = Some(key);
         self
     }
-    /// CASC content key of the bytes when they came from the installed game storage.
+    /// Content key of the original bytes when available.
     pub fn content_key(&self) -> Option<[u8; 16]> {
         self.content_key
     }
@@ -129,8 +126,11 @@ impl AssetSource for ExtractedFolder {
             self.max_bytes <= 512 * 1024 * 1024,
             "Original resource configured limit exceeds 512MiB",
         )?;
-        let relative = resource_path(name)?;
         if let Some(g) = crate::gamefiles::active() {
+            let relative = match g.overlay(name) {
+                Some((path, _)) => PathBuf::from(path),
+                None => resource_path(name)?,
+            };
             let rel = relative.to_string_lossy();
             let raw = g.read_io_unhooked(&rel).map_err(|e| Error(e.to_string()))?;
             let (data, modified) = crate::mod_hooks::apply_global_asset_hooks(&rel, raw);
@@ -139,12 +139,13 @@ impl AssetSource for ExtractedFolder {
             return Ok(if modified {
                 a
             } else {
-                match g.content_key_bytes(&rel) {
+                match g.raw_key(&rel, Some(a.bytes())).filter(|k| *k != [0; 16]) {
                     Some(k) => a.with_content_key(k),
                     None => a,
                 }
             });
         }
+        let relative = resource_path(name)?;
         let path = self
             .root
             .join(&relative)

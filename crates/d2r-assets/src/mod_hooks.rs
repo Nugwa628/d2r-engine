@@ -40,6 +40,17 @@ impl Drop for ReentrancyGuard {
     }
 }
 
+pub(crate) fn has_asset_hooks(path: &str) -> bool {
+    if !d2_mod::has_global_hooks() {
+        return false;
+    }
+    let hooks = d2_mod::global_hooks();
+    let lower = path.to_ascii_lowercase();
+    hooks.has_hooks(AssetReadRaw::ID)
+        || ((lower.ends_with(".txt") || lower.ends_with(".tsv")) && hooks.has_hooks(TableParseTsv::ID))
+        || (lower.ends_with(".json") && hooks.has_hooks(AssetParseJson::ID))
+}
+
 /// Applies active process-wide asset/table/JSON hooks to raw bytes loaded for `path`.
 ///
 /// Returns `(bytes, modified)` where `modified` is `true` if any callback ran on the payload.
