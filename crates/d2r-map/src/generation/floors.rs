@@ -1220,7 +1220,7 @@ fn tables_pick(t: &FloorTables) -> Option<&super::special_tiles::PickTables> {
 
 /// tile_control24 consistency checks (writer vs source-side rule matching).
 /// The layout's `levelType` (absent = [`DEFAULT_LEVEL_TYPE`]).
-fn layout_level_type(layout: &Value) -> Result<i32> {
+pub(super) fn layout_level_type(layout: &Value) -> Result<i32> {
     match layout.get("levelType") {
         None | Some(Value::Null) => Ok(DEFAULT_LEVEL_TYPE),
         Some(v) => v.as_i64().and_then(|x| i32::try_from(x).ok()).ok_or_else(|| ferr(format!("layout levelType {v}"))),
