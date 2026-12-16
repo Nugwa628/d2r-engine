@@ -6,22 +6,31 @@ use crate::map_particles::cast::{
 };
 use crate::skill_identity::retail;
 
+/// skills.txt client missile columns, in the order the generic creation falls back to them.
+const CLIENT_COLUMNS: [&str; 5] = ["cltmissile", "cltmissilea", "cltmissileb", "cltmissilec", "cltmissiled"];
+
 pub(crate) struct TableCreate;
 pub(crate) static TABLE_CREATE: TableCreate = TableCreate;
 
-impl Create for TableCreate {
-    fn ids(&self) -> &'static [u32] {
-        &[0, 22]
-    }
-    fn plan(&self, cx: &Ctx) -> Result<MissilePlan, String> {
+/// Which missile columns a creation reads: the server column only (the retail chain), or with the client columns as fallback and extra programs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Columns {
+    Server,
+    WithClient,
+}
+
+impl TableCreate {
+    /// srvdofunc 0 (`SKILLS_CreateMissileAtOffset`, D2MOO Skills.cpp:2557, `srvmissile`) or 22 (`SKILLS_SrvDo022_NovaAttack`, SkillSor.cpp:595:
+    /// `SKILLS_CreateMissileRing`, `srvmissilea`, velocity `calc1 + Vel`); the `Err` strings are the retail ones.
+    fn creation(cx: &Ctx) -> Result<(Creation, &'static str, i32), String> {
         let s = cx.skill;
         let lvl = cx.lvl as i32;
-        let (creation, column, extra_vel) = match int(s, "srvdofunc").unwrap_or(0) {
+        match int(s, "srvdofunc").unwrap_or(0) {
             0 => {
                 if int(s, "lob") == Some(1) {
                     return Err("lob missile creation (SKILLS_CreateMissileFromOrigin) not ported".into());
                 }
-                (Creation::Single, "srvmissile", 0)
+                Ok((Creation::Single, "srvmissile", 0))
             }
             22 => {
                 if int(s, "progressive") == Some(1) {
@@ -30,18 +39,59 @@ impl Create for TableCreate {
                 let c = s.get("calc1").map(String::as_str).unwrap_or("");
                 let params = std::array::from_fn(|index| int(s, &format!("Param{}", index + 1)).unwrap_or(0));
                 let calc = d2r_game::missile_unit_hit::eval_skill_calc(c, &params, lvl, &|_| None).map_err(|error| format!("srvdofunc 22 calc1: {error}"))?;
-                (Creation::Ring, "srvmissilea", calc)
+                Ok((Creation::Ring, "srvmissilea", calc))
             }
-            f => return Err(format!("srvdofunc {f} not ported (only the classic default creation and the ring 22 are)")),
-        };
-        table_chain(cx, creation, column, extra_vel)
+            f => Err(format!("srvdofunc {f} not ported (only the classic default creation and the ring 22 are)")),
+        }
     }
+
+    fn resolve(cx: &Ctx, columns: Columns) -> Result<MissilePlan, String> {
+        let (creation, column, extra_vel) = Self::creation(cx)?;
+        chain(cx, creation, column, extra_vel, columns)
+    }
+}
+
+impl Create for TableCreate {
+    fn ids(&self) -> &'static [u32] {
+        &[0, 22]
+    }
+    fn plan(&self, cx: &Ctx) -> Result<MissilePlan, String> {
+        Self::resolve(cx, Columns::WithClient)
+    }
+}
+
+/// The default creation (srvdofunc 0) of a skill whose creation the caller has already classified: shared with the lob handler.
+pub(crate) fn single_plan(cx: &Ctx) -> Result<MissilePlan, String> {
+    chain(cx, Creation::Single, "srvmissile", 0, Columns::WithClient)
 }
 
 static ENTRIES: Registry<dyn Create> = &[&TABLE_CREATE];
 
 pub(crate) fn register() -> Registry<dyn Create> {
     ENTRIES
+}
+
+/// The chain of `column`, and with [`Columns::WithClient`] the client missiles of the row: an empty server column falls back to the first
+/// client column, every other distinct client missile joins as a [`SubRole::Unit`] program the skill's client functions place.
+fn chain(cx: &Ctx, creation: Creation, column: &'static str, extra_vel: i32, columns: Columns) -> Result<MissilePlan, String> {
+    if columns == Columns::Server {
+        return table_chain(cx, creation, column, extra_vel);
+    }
+    let s = cx.skill;
+    let named = |c: &str| s.get(c).map(String::as_str).filter(|v| !v.is_empty());
+    let primary = std::iter::once(column).chain(CLIENT_COLUMNS).find(|c| named(c).is_some()).unwrap_or(column);
+    let mut plan = table_chain(cx, creation, primary, extra_vel)?;
+    let mut seen = vec![named(primary).unwrap_or("").to_ascii_lowercase()];
+    for c in CLIENT_COLUMNS {
+        let Some(name) = named(c) else { continue };
+        if seen.contains(&name.to_ascii_lowercase()) {
+            continue;
+        }
+        seen.push(name.to_ascii_lowercase());
+        let unit = cx.tables.missile(name).and_then(|row| cx.unit_plan(row.get("Missile").map_or(name, String::as_str))).map_err(|e| format!("{c} {name}: {e}"))?;
+        plan.subs.push(SubPlan { role: SubRole::Unit, plan: unit });
+    }
+    Ok(plan)
 }
 
 /// The launches of the table creation: one missile along the facing, or the 64-missile nova ring.
@@ -58,7 +108,7 @@ pub(crate) fn table_plan(read: Read, skill: u32, lvl: i32) -> Result<MissilePlan
     let t = Tables::read(read)?;
     let s = t.skill(skill)?;
     let cx = Ctx { read, tables: &t, skill: s, id: skill, name: s.get("skill").map(String::as_str).unwrap_or(""), lvl: lvl as u32 };
-    TABLE_CREATE.plan(&cx)
+    TableCreate::resolve(&cx, Columns::Server)
 }
 
 /// Missile chain of the creation row `column`: hit radii, sub-missiles, wall hits, caster overlay.
@@ -206,4 +256,116 @@ pub(crate) fn table_chain(cx: &Ctx, creation: Creation, column: &str, extra_vel:
         Err(e) => plan.caster_withheld = Some(e),
     }
     Ok(plan)
+}
+
+#[cfg(test)]
+pub(super) mod fixture {
+    use crate::map_particles::cast::{Release, MISSILES_JSON, MISSILES_TXT, SKILLS_TXT};
+    use crate::map_particles::castapi::CastInput;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    const SKILLS: &str = "skill\t*Id\tsrvdofunc\tlob\tprogressive\tcalc1\tsrvmissile\tsrvmissilea\tcltmissile\tcltmissilea\tcltmissileb\n\
+        gen_single\t901\t\t\t\t\tgenbolt\t\tgenbolt\t\t\n\
+        gen_lob\t902\t\t1\t\t\tgenbolt\t\t\t\t\n\
+        gen_client\t903\t\t\t\t\t\t\tgenbolt\tgenspark\tGENGLOW\n\
+        gen_ring\t904\t22\t\t\t5\t\tgenbolt\t\t\t\n\
+        gen_bare\t905\t\t\t\t\t\t\t\t\t\n\
+        gen_other\t906\t17\t\t\t\tgenbolt\t\t\t\t\n\
+        gen_charge\t907\t22\t\t1\t5\t\tgenbolt\t\t\t\n\
+        gen_missing\t908\t\t\t\t\tgenbolt\t\t\tnomissile\t\n";
+    const MISSILES: &str = "Missile\tVel\tVelLev\tRange\tpSrvDoFunc\n\
+        genbolt\t16\t8\t30\t1\n\
+        genspark\t0\t0\t20\t1\n\
+        genglow\t0\t0\t10\t1\n";
+
+    pub(in crate::map_particles::generic) fn files() -> BTreeMap<String, Vec<u8>> {
+        let entity = |program: &str| json!({"entities": [{"name": "root", "components": [{"type": "VfxDefinitionComponent", "filename": program}]}]}).to_string().into_bytes();
+        BTreeMap::from([
+            (SKILLS_TXT.to_string(), SKILLS.as_bytes().to_vec()),
+            (MISSILES_TXT.to_string(), MISSILES.as_bytes().to_vec()),
+            (MISSILES_JSON.to_string(), json!({"genbolt": "gen_bolt", "genspark": "gen_spark", "genglow": "gen_glow"}).to_string().into_bytes()),
+            ("data/hd/missiles/gen_bolt.json".to_string(), entity("fx/bolt.particles")),
+            ("data/hd/missiles/gen_spark.json".to_string(), entity("fx/spark.particles")),
+            ("data/hd/missiles/gen_glow.json".to_string(), entity("fx/glow.particles")),
+        ])
+    }
+
+    /// A cast from `origin` at the world point `target` facing along +Z.
+    pub(in crate::map_particles::generic) fn cast(origin: [f32; 3], target: [f32; 3]) -> CastInput {
+        let release = Release { time: 0.2, bone: String::new(), offset: [0.0; 3] };
+        CastInput { origin, target, facing: [0.0, 0.0, 1.0], release, release_rel: None, clip: "cast".into(), clip_s: 0.5, caster: None, grid: None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixture::{cast, files};
+    use super::*;
+
+    fn plan_of(skill: u32) -> Result<MissilePlan, String> {
+        let files = files();
+        let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
+        let tables = Tables::read(&read)?;
+        let row = tables.skill(skill)?;
+        TABLE_CREATE.plan(&Ctx { read: &read, tables: &tables, skill: row, id: skill, name: "gen", lvl: 8 })
+    }
+
+    fn retail_plan(skill: u32) -> Result<MissilePlan, String> {
+        let files = files();
+        table_plan(&|rel| files.get(rel).cloned().ok_or(format!("{rel}: missing")), skill, 8)
+    }
+
+    #[test]
+    fn single_creation_is_the_server_missile_with_one_program() {
+        let plan = plan_of(901).unwrap();
+        assert_eq!((plan.creation, plan.missile.as_str(), plan.vel, plan.range_frames), (Creation::Single, "genbolt", 16 + 8 * 8 / 8, 30.0));
+        assert!(plan.subs.is_empty(), "cltmissile naming the same missile adds nothing");
+        assert_eq!(plan.program, "fx/bolt.particles");
+    }
+
+    #[test]
+    fn ring_creation_adds_calc1_to_the_velocity() {
+        let plan = plan_of(904).unwrap();
+        assert_eq!((plan.creation, plan.missile.as_str(), plan.vel), (Creation::Ring, "genbolt", 16 + 8 + 5));
+    }
+
+    #[test]
+    fn client_columns_are_the_fallback_and_the_extra_programs() {
+        let plan = plan_of(903).unwrap();
+        assert_eq!(plan.missile, "genbolt");
+        let subs: Vec<_> = plan.subs.iter().map(|s| (s.role, s.plan.missile.as_str())).collect();
+        assert_eq!(subs, [(SubRole::Unit, "genspark"), (SubRole::Unit, "genglow")]);
+    }
+
+    #[test]
+    fn retail_chain_stays_server_only_with_its_error_strings() {
+        assert_eq!(retail_plan(903).unwrap_err(), "no srvmissile");
+        assert_eq!(retail_plan(905).unwrap_err(), "no srvmissile");
+        assert_eq!(retail_plan(906).unwrap_err(), "srvdofunc 17 not ported (only the classic default creation and the ring 22 are)");
+        assert_eq!(retail_plan(902).unwrap_err(), "lob missile creation (SKILLS_CreateMissileFromOrigin) not ported");
+        assert!(retail_plan(907).unwrap_err().starts_with("srvdofunc 22 on a progressive skill"));
+        let ring = retail_plan(904).unwrap();
+        assert_eq!((ring.creation, ring.vel, ring.subs.len()), (Creation::Ring, 29, 0));
+    }
+
+    #[test]
+    fn generic_chain_refuses_what_the_table_refuses() {
+        assert_eq!(plan_of(905).unwrap_err(), "no srvmissile");
+        assert!(plan_of(902).unwrap_err().contains("lob"));
+        assert!(plan_of(906).unwrap_err().starts_with("srvdofunc 17 not ported"));
+        assert!(plan_of(908).unwrap_err().starts_with("cltmissilea nomissile: "));
+    }
+
+    #[test]
+    fn launches_are_one_missile_or_the_64_ring() {
+        let c = cast([4.0, 0.0, 6.0], [4.0, 0.0, 30.0]);
+        let one = table_launches(&plan_of(901).unwrap(), &c).unwrap();
+        assert_eq!(one, [Launch { index: 0, anchor: [4.0, 0.0, 6.0], dir: [0.0, 0.0, 1.0], delay_s: 0.0 }]);
+        let ring = table_launches(&plan_of(904).unwrap(), &c).unwrap();
+        assert_eq!(ring.len(), 64);
+        assert_eq!(ring[0].dir, crate::map_particles::diablo::ring_dir(0));
+        assert_eq!(ring[16].dir, crate::map_particles::diablo::ring_dir(16));
+        assert!(ring.iter().all(|l| l.anchor == c.origin));
+    }
 }
