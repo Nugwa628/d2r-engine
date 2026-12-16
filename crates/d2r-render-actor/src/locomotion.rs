@@ -630,7 +630,7 @@ pub fn present_clips(source: &mut dyn d2r_assets::source::AssetSource, entity_pa
 /// [`present_clips`] for a definition's skeleton path (`<dir>/skeleton/<file>`).
 pub fn bundle_clips(source: &mut dyn d2r_assets::source::AssetSource, skeleton: &str, wanted: Vec<String>) -> Vec<String> {
     let names = (|| -> Option<Vec<String>> {
-        let (parent, _) = skeleton.rsplit_once("/skeleton/")?;
+        let parent = d2r_assets::actor::skeleton_parent_dir(skeleton)?;
         let bundle = source.read(&format!("{parent}/animation/combined.animations")).ok()?;
         d2r_animation::decode::animation_names(&mut d2r_assets::gr2::Reader::new(bundle.bytes()).ok()?).ok()
     })()

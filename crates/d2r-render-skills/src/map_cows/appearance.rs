@@ -332,7 +332,7 @@ fn timelines_candidates(entity_path: &str, definition: &d2r_assets::actor::Actor
     if let Some(stem) = entity_path.strip_suffix(".json") {
         dirs.push(stem.to_owned());
     }
-    if let Some((dir, _)) = definition.skeleton.rsplit_once("/skeleton/") {
+    if let Some(dir) = d2r_assets::actor::skeleton_parent_dir(&definition.skeleton) {
         dirs.push(dir.to_owned());
     }
     let mut out: Vec<String> = vec![];

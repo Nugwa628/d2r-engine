@@ -921,7 +921,7 @@ impl ActorSet {
     /// 3. Fall back to `{skeleton_parent}/animation/combined.animations` (`trappedsoul2` -> `trappedsoul1`,
     ///    `warputriddefiler` -> `putriddefiler1`, `wargoatman` -> `goatman1`, `deathsentry` -> `chargeboltsentry`).
     fn animation_bundle_path(source: &mut dyn AssetSource, entity_path: &str, definition: &ActorDefinition) -> Result<String> {
-        let (parent, _) = definition.skeleton.rsplit_once("/skeleton/").ok_or_else(|| bad("skeleton directory"))?;
+        let parent = d2r_assets::actor::skeleton_parent_dir(&definition.skeleton).ok_or_else(|| bad("skeleton directory"))?;
         let skel_bundle = format!("{parent}/animation/combined.animations");
         let has_neutral = |source: &mut dyn AssetSource, path: &str| -> bool {
             let Ok(b) = source.read(path) else { return false };
@@ -1161,8 +1161,8 @@ impl ActorSet {
         };
         // The unit parts a skill1 SpawnObjectEffect of the summon targets.
         let s1_parts: std::collections::BTreeSet<String> = if s1_objfx_on() && S1_DRAWN_CONTEXT.iter().any(|e| e.eq_ignore_ascii_case(entity_path)) {
-            definition.skeleton.rsplit_once("/skeleton/")
-                .and_then(|(dir, _)| source.read(&format!("{dir}/animation/combined.timelines")).ok())
+            d2r_assets::actor::skeleton_parent_dir(&definition.skeleton)
+                .and_then(|dir| source.read(&format!("{dir}/animation/combined.timelines")).ok())
                 .and_then(|a| serde_json::from_slice::<Value>(a.bytes()).ok())
                 .map(|tl| tl["timelines"]["skill1"]["animationEvents"].as_array().into_iter().flatten()
                     .filter(|e| e["type"] == "SpawnObjectEffect")
@@ -1517,7 +1517,7 @@ impl ActorSet {
             }
         }
         if hair.iter().any(|m| m.sets.is_some()) {
-            let (dir, _) = definition.skeleton.rsplit_once("/skeleton/").ok_or_else(|| bad("hair timeline directory"))?;
+            let dir = d2r_assets::actor::skeleton_parent_dir(&definition.skeleton).ok_or_else(|| bad("hair timeline directory"))?;
             let asset = source.read(&format!("{dir}/animation/combined.timelines"))?;
             let timelines: Value = serde_json::from_slice(asset.bytes()).map_err(bad)?;
             for mesh in &mut hair {
@@ -1534,7 +1534,7 @@ impl ActorSet {
                 println!("906 Zombie: joined original neck surfaces ({count} primary head vertices, variant={variant})");
             }
         }
-        let emissive = if preview && let Some((dir, _)) = definition.skeleton.rsplit_once("/skeleton/")
+        let emissive = if preview && let Some(dir) = d2r_assets::actor::skeleton_parent_dir(&definition.skeleton)
             && let Ok(asset) = source.read(&format!("{dir}/animation/combined.timelines"))
             && let Ok(timelines) = serde_json::from_slice(asset.bytes()) {
             emissive::Animation::read(&timelines, &material_groups)

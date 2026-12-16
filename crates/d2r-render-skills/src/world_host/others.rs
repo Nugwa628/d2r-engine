@@ -177,7 +177,7 @@ impl Loader {
 
     /// The clip names of the animation bundle beside `skeleton` (`<dir>/animation/combined.animations`), cached.
     fn bundle_names(&mut self, skeleton: &str) -> Option<BTreeSet<String>> {
-        let (parent, _) = skeleton.rsplit_once("/skeleton/")?;
+        let parent = d2r_assets::actor::skeleton_parent_dir(skeleton)?;
         let path = format!("{parent}/animation/combined.animations");
         if !self.bundles.contains_key(&path) {
             let names = self.source.read(&path).ok().and_then(|b| {

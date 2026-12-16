@@ -101,7 +101,7 @@ pub(super) fn load_enemy_with_stance_fallback(
     }
     // Player-clone summons (`valkyrie` -> Amazon `2ht_*`, `shadowwarrior`/`shadowmaster` -> Assassin `hth_*`):
     // their enemy archive ships only `death`/`dead`; combat/locomotion clips live in the class archive.
-    let player_bundle = if let Some((parent, _)) = skeleton_path.rsplit_once("/skeleton/")
+    let player_bundle = if let Some(parent) = d2r_assets::actor::skeleton_parent_dir(skeleton_path)
         && parent.starts_with("data/hd/character/player/")
     {
         Some((format!("{parent}/animation/combined.animations"), if monstats == "valkyrie" { "2ht" } else { "hth" }))

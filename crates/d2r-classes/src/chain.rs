@@ -426,7 +426,7 @@ struct ClassHd {
 
 impl ClassHd {
     fn bundle_of(skeleton: Option<&str>, read: Read) -> Option<(String, Result<BTreeSet<String>, String>)> {
-        let parent = skeleton?.rsplit_once("/skeleton/")?.0;
+        let parent = d2r_assets::actor::skeleton_parent_dir(skeleton?)?;
         let path = format!("{parent}/animation/combined.animations");
         let names = read(&path).and_then(|b| {
             let mut r = d2r_assets::gr2::Reader::new(&b).map_err(|e| e.to_string())?;

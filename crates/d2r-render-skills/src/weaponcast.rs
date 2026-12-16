@@ -2161,7 +2161,7 @@ mod tests {
             match d2r_assets::actor::read_actor_definition(unit.bytes(), "") {
                 Ok(d) => {
                     println!("  definition skeleton {} state_machine {} models {:?}", d.skeleton, d.state_machine, d.models.iter().map(|m| (&m.logical_filename, m.visible_layers)).collect::<Vec<_>>());
-                    let parent = d.skeleton.rsplit_once("/skeleton/").map(|(p, _)| p.to_string()).unwrap_or_default();
+                    let parent = d2r_assets::actor::skeleton_parent_dir(&d.skeleton).unwrap_or_default().to_string();
                     for b in [format!("{parent}/animation/combined.animations"), SORCERESS_ANIMATIONS.to_string(), "data/hd/character/player/sorceress/animation/weapon/combined.animations".to_string()] {
                         match src.read(&b) {
                             Ok(bytes) => {

@@ -65,9 +65,10 @@ pub fn read_curve(r: &mut Reader, c: Node, dimension: usize) -> Result<Curve> {
         controls: Vec::new(),
     };
     if format == 2 {
+        // An identity curve stores no data: some exporters write a 4 for the 9-wide scale/shear channel.
         need(
-            number(r, d, "Dimension")? as usize == dimension,
-            "Identity curve dimension mismatch",
+            matches!(number(r, d, "Dimension")? as usize, 0 | 3 | 4 | 9),
+            "Identity curve dimension invalid",
         )?;
         out.identity = true;
         return Ok(out);
@@ -344,6 +345,57 @@ pub fn animation_names(r: &mut Reader) -> Result<Vec<String>> {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    fn bundles_under(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                bundles_under(&path, out);
+            } else if path.file_name().is_some_and(|n| n == "combined.animations") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Decodes and samples every clip of every enemy bundle under `D2R_MOD_DIR` (skipped when unset).
+    #[test]
+    fn mod_enemy_bundles_decode_and_sample() {
+        let Ok(root) = std::env::var("D2R_MOD_DIR") else {
+            println!("D2R_MOD_DIR unset; skipped");
+            return;
+        };
+        let mut bundles = Vec::new();
+        bundles_under(&std::path::Path::new(&root).join("data/hd/character/enemy"), &mut bundles);
+        let (mut clips, mut curves, mut degrees) = (0, 0, BTreeSet::new());
+        let mut failures = Vec::new();
+        for path in &bundles {
+            let bytes = std::fs::read(path).unwrap();
+            for name in animation_names(&mut Reader::new(&bytes).unwrap()).unwrap() {
+                let clip = match read_animation(&mut Reader::new(&bytes).unwrap(), &name) {
+                    Ok(clip) => clip,
+                    Err(e) => {
+                        failures.push(format!("{}: {name}: decode: {e}", path.display()));
+                        continue;
+                    }
+                };
+                clips += 1;
+                for t in &clip.tracks {
+                    for c in [&t.orientation, &t.position, &t.scale] {
+                        curves += 1;
+                        degrees.insert((c.format, c.degree, c.identity));
+                        for time in [0., clip.duration * 0.5, clip.duration] {
+                            match crate::sample_original(c, time) {
+                                Ok(v) => assert_eq!(v.len(), c.dimension),
+                                Err(e) => failures.push(format!("{}: {name} {} at {time}: {e}", path.display(), t.name)),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("{} bundles, {clips} clips, {curves} curves, (format, degree, identity) = {degrees:?}", bundles.len());
+        assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.iter().take(20).cloned().collect::<Vec<_>>().join("\n"));
+    }
 
     #[test]
     fn installed_diablo_animations_and_float_position_tracks() {

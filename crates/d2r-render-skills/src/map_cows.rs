@@ -1263,8 +1263,8 @@ fn clip_names_for_entity(
         .and_then(|sm| sm.rsplit_once('/').map(|(dir, _)| format!("{dir}/animation/combined.animations")));
     let skel_bundle = def.as_ref().and_then(|d| {
         state_bindings::component_filename(d, "SkeletonDefinitionComponent").and_then(|skel| {
-            skel.rsplit_once("/skeleton/")
-                .map(|(parent, _)| format!("{parent}/animation/combined.animations"))
+            d2r_assets::actor::skeleton_parent_dir(&skel)
+                .map(|parent| format!("{parent}/animation/combined.animations"))
         })
     });
     let own = format!("data/hd/character/enemy/{hd_dir}/animation/combined.animations");
@@ -1309,7 +1309,7 @@ fn clip_names(read: &dyn Fn(&str) -> std::result::Result<Vec<u8>, String>, hd_di
 fn kind_bundle(entity: &[u8], variant: &str, hd_dir: &str) -> String {
     d2r_assets::actor::read_actor_definition(entity, variant)
         .ok()
-        .and_then(|d| d.skeleton.rsplit_once("/skeleton/").map(|(parent, _)| format!("{parent}/animation/combined.animations")))
+        .and_then(|d| d2r_assets::actor::skeleton_parent_dir(&d.skeleton).map(|parent| format!("{parent}/animation/combined.animations")))
         .unwrap_or_else(|| format!("data/hd/character/enemy/{hd_dir}/animation/combined.animations"))
 }
 

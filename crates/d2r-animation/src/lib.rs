@@ -96,33 +96,39 @@ pub fn sample_original(curve: &Curve, time: f32) -> Result<Vec<f32>> {
         )?;
         return Ok(curve.controls[0].clone());
     }
-    need(
-        curve.degree == 2,
-        "Original sampler supports observed quadratic curves only",
-    )?;
+    need(curve.degree <= 3, "Unsupported source curve degree")?;
+    let degree = curve.degree as isize;
     let count = curve.times.len();
-    need(count >= 3, "Too few quadratic controls")?;
-    let k = curve
-        .times
-        .partition_point(|knot| *knot <= time)
-        .min(count - 1) as isize;
-    let index = |i: isize| i.clamp(0, count as isize - 1) as usize;
-    for i in [k - 2, k - 1, k] {
+    need(
+        count > degree as usize,
+        "Too few controls for the curve degree",
+    )?;
+    let last = count as isize - 1;
+    let index = |i: isize| i.clamp(0, last) as usize;
+    let knot = |i| curve.times[index(i)];
+    let ratio = |a: f32, b: f32| if b > 0. { a / b } else { 0. };
+    // Quadratic keeps the source's end extrapolation; the other degrees hold the end controls.
+    let time = if degree == 2 { time } else { time.clamp(knot(0), knot(last)) };
+    let passed = curve.times.partition_point(|knot| *knot <= time) as isize;
+    let k = if degree == 0 { passed.saturating_sub(1).min(last) } else { passed.min(last) };
+    let first = if degree == 0 { k } else { k - degree };
+    for i in first..=k {
         need(
             curve.controls[index(i)].len() == curve.dimension,
             "Malformed curve control dimension",
         )?;
     }
-    let knot = |i| curve.times[index(i)];
-    let ratio = |a: f32, b: f32| if b > 0. { a / b } else { 0. };
-    let a = ratio(time - knot(k - 2), knot(k) - knot(k - 2));
-    let b = ratio(time - knot(k - 1), knot(k + 1) - knot(k - 1));
-    let mix = ratio(time - knot(k - 1), knot(k) - knot(k - 1));
     let mut out = vec![0.; curve.dimension];
     for (j, value) in out.iter_mut().enumerate() {
-        let lo = curve.controls[index(k - 2)][j] * (1. - a) + curve.controls[index(k - 1)][j] * a;
-        let hi = curve.controls[index(k - 1)][j] * (1. - b) + curve.controls[index(k)][j] * b;
-        *value = lo * (1. - mix) + hi * mix;
+        let mut work: Vec<f32> = (first..=k).map(|i| curve.controls[index(i)][j]).collect();
+        for r in 1..=degree {
+            for i in (r..=degree).rev() {
+                let at = k - degree + i;
+                let alpha = ratio(time - knot(at - 1), knot(at + degree - r) - knot(at - 1));
+                work[i as usize] = work[i as usize - 1] * (1. - alpha) + work[i as usize] * alpha;
+            }
+        }
+        *value = work[degree as usize];
     }
     if curve.dimension == 4 {
         let mut n = 0.;
@@ -311,7 +317,7 @@ mod tests {
     fn rejects_unsupported_and_invalid_pose_contracts() {
         let c = Curve {
             format: 1,
-            degree: 1,
+            degree: 4,
             dimension: 3,
             identity: false,
             times: vec![0., 1., 2.],
@@ -325,5 +331,97 @@ mod tests {
         let mut bad = identity();
         bad[0] = f32::INFINITY;
         assert!(build_pose(&[-1], &[identity()], &[bad]).is_err());
+    }
+
+    fn spline(degree: u32, dimension: usize, times: &[f32], controls: Vec<Vec<f32>>) -> Curve {
+        Curve { format: 1, degree, dimension, identity: false, times: times.to_vec(), controls }
+    }
+
+    #[test]
+    fn degree_zero_is_piecewise_constant() {
+        let c = spline(0, 3, &[0., 1., 2.], vec![vec![1., 0., 0.], vec![2., 0., 0.], vec![3., 0., 0.]]);
+        for (t, want) in [(-1., 1.), (0., 1.), (0.99, 1.), (1., 2.), (1.5, 2.), (2., 3.), (9., 3.)] {
+            assert_eq!(sample_original(&c, t).unwrap()[0], want, "t={t}");
+        }
+    }
+
+    #[test]
+    fn degree_one_interpolates_linearly_and_holds_the_ends() {
+        let c = spline(1, 3, &[0., 1., 3.], vec![vec![0., 0., 0.], vec![2., 4., 0.], vec![2., 8., 0.]]);
+        assert_eq!(sample_original(&c, 0.5).unwrap(), vec![1., 2., 0.]);
+        assert_eq!(sample_original(&c, 2.).unwrap(), vec![2., 6., 0.]);
+        assert_eq!(sample_original(&c, -4.).unwrap(), vec![0., 0., 0.]);
+        assert_eq!(sample_original(&c, 7.).unwrap(), vec![2., 8., 0.]);
+        let two = spline(1, 3, &[0., 2.], vec![vec![0.; 3], vec![4., 0., 0.]]);
+        assert_eq!(sample_original(&two, 1.).unwrap(), vec![2., 0., 0.]);
+    }
+
+    #[test]
+    fn degree_two_matches_the_source_blend_bit_for_bit() {
+        let times = [0., 0.5, 1.25, 2., 3.5];
+        let controls: Vec<Vec<f32>> = (0..5).map(|i| vec![(i * i) as f32 * 0.37, 1. - i as f32 * 0.21, 0.3]).collect();
+        let c = spline(2, 3, &times, controls.clone());
+        for t in [0., 0.2, 0.5, 0.9, 1.25, 1.7, 2., 2.9, 3.5] {
+            let count = times.len();
+            let k = times.partition_point(|x| *x <= t).min(count - 1) as isize;
+            let idx = |i: isize| i.clamp(0, count as isize - 1) as usize;
+            let knot = |i| times[idx(i)];
+            let ratio = |a: f32, b: f32| if b > 0. { a / b } else { 0. };
+            let a = ratio(t - knot(k - 2), knot(k) - knot(k - 2));
+            let b = ratio(t - knot(k - 1), knot(k + 1) - knot(k - 1));
+            let mix = ratio(t - knot(k - 1), knot(k) - knot(k - 1));
+            let want: Vec<f32> = (0..3)
+                .map(|j| {
+                    let lo = controls[idx(k - 2)][j] * (1. - a) + controls[idx(k - 1)][j] * a;
+                    let hi = controls[idx(k - 1)][j] * (1. - b) + controls[idx(k)][j] * b;
+                    lo * (1. - mix) + hi * mix
+                })
+                .collect();
+            assert_eq!(sample_original(&c, t).unwrap(), want, "t={t}");
+        }
+        assert!(sample_original(&spline(2, 3, &[0., 1.], vec![vec![0.; 3]; 2]), 0.5).is_err());
+    }
+
+    #[test]
+    fn degree_three_is_a_clamped_cubic_blend() {
+        let times = [0., 1., 2., 3., 4., 5.];
+        let constant = spline(3, 3, &times, vec![vec![0.25, -1., 7.]; 6]);
+        for t in [0., 0.4, 1., 2.5, 4.9, 5.] {
+            let v = sample_original(&constant, t).unwrap();
+            assert!((v[0] - 0.25).abs() < 1e-6 && (v[1] + 1.).abs() < 1e-6 && (v[2] - 7.).abs() < 1e-5, "t={t}: {v:?}");
+        }
+        let ramp = spline(3, 3, &times, (0..6).map(|i| vec![i as f32, 0., 0.]).collect());
+        assert_eq!(sample_original(&ramp, 0.).unwrap()[0], 0.);
+        assert_eq!(sample_original(&ramp, 5.).unwrap()[0], 5.);
+        assert_eq!(sample_original(&ramp, 9.).unwrap()[0], 5.);
+        let mut last = -1.;
+        for step in 0..=50 {
+            let x = sample_original(&ramp, step as f32 * 0.1).unwrap()[0];
+            assert!(x >= last - 1e-6 && (0. ..=5.).contains(&(x as f64 as f32)), "monotonic ramp at step {step}: {x}");
+            last = x;
+        }
+        assert!(sample_original(&spline(3, 3, &[0., 1., 2.], vec![vec![0.; 3]; 3]), 0.5).is_err());
+        assert!(sample_original(&spline(4, 3, &times, vec![vec![0.; 3]; 6]), 0.5).is_err());
+    }
+
+    #[test]
+    fn higher_degree_quaternions_are_normalised() {
+        let times = [0., 1., 2., 3.];
+        let q = vec![vec![0., 0., 0., 1.], vec![0., 0.7, 0., 0.7], vec![0., 1., 0., 0.], vec![0., 0.7, 0.7, 0.]];
+        for degree in [0, 1, 3] {
+            let c = spline(degree, 4, &times, q.clone());
+            for t in [0., 0.5, 1.5, 3.] {
+                let v = sample_original(&c, t).unwrap();
+                assert!((v.iter().map(|x| x * x).sum::<f32>() - 1.).abs() < 1e-5, "degree {degree} t={t}: {v:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn identity_curves_sample_the_channel_identity() {
+        let curve = |dimension| Curve { format: 2, degree: 0, dimension, identity: true, times: vec![], controls: vec![] };
+        assert_eq!(sample_original(&curve(3), 0.3).unwrap(), vec![0., 0., 0.]);
+        assert_eq!(sample_original(&curve(4), 0.3).unwrap(), vec![0., 0., 0., 1.]);
+        assert_eq!(sample_original(&curve(9), 0.3).unwrap(), vec![1., 0., 0., 0., 1., 0., 0., 0., 1.]);
     }
 }

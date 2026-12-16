@@ -18,6 +18,10 @@ pub struct ActorDefinition {
     pub state_machine: String,
     pub models: Vec<ModelDefinition>,
 }
+/// The actor directory of a skeleton path: `foo/skeleton/bar.skeleton` and the adjacent `foo/bar.skeleton` both give `foo`.
+pub fn skeleton_parent_dir(skeleton: &str) -> Option<&str> {
+    skeleton.rsplit_once("/skeleton/").or_else(|| skeleton.rsplit_once('/')).map(|(parent, _)| parent)
+}
 fn text(v: &Value, key: &str) -> Result<String> {
     match v.get(key) {
         None => Ok(String::new()),
@@ -249,6 +253,14 @@ mod part_selection_tests {
             {"type":"ModelDefinitionComponent","name":"torso","filename":"data/hd/x/torso_lit.model","visibleLayers":1}]},
         {"type":"Entity","name":"cape","components":[
             {"type":"ModelDefinitionComponent","name":"cape","filename":"data/hd/x/cape.model","visibleLayers":1}]}]}"#;
+
+    #[test]
+    fn skeleton_parent_dir_handles_subdirectory_and_adjacent_skeletons() {
+        assert_eq!(skeleton_parent_dir("data/hd/character/enemy/foo/skeleton/foo.skeleton"), Some("data/hd/character/enemy/foo"));
+        assert_eq!(skeleton_parent_dir("data/hd/character/enemy/foo/foo.skeleton"), Some("data/hd/character/enemy/foo"));
+        assert_eq!(skeleton_parent_dir("data/hd/a/b/skeleton/c/skeleton/d.skeleton"), Some("data/hd/a/b/skeleton/c"));
+        assert_eq!(skeleton_parent_dir("foo.skeleton"), None);
+    }
 
     #[test]
     fn hidden_selection_keeps_unkeyed_models_and_skeleton() {

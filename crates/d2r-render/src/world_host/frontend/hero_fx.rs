@@ -147,7 +147,7 @@ pub fn clip_events(tl: &Value, clip: &str) -> Result<(Vec<HeroEvent>, f32, Vec<S
 
 /// The timelines of an entity's skeleton directory.
 fn timelines_of(skeleton: &str) -> Option<String> {
-    skeleton.rsplit_once("/skeleton/").map(|(dir, _)| format!("{dir}/animation/combined.timelines"))
+    d2r_assets::actor::skeleton_parent_dir(skeleton).map(|dir| format!("{dir}/animation/combined.timelines"))
 }
 
 /// One `AnimateWarlockEffect` timeline event driving arm Fresnel, weapon outline, or hand VFX intensity.
