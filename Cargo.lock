@@ -191,7 +191,6 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 [[package]]
 name = "casc-reader"
 version = "0.1.0"
-source = "git+https://github.com/5andr0/casc-reader-rs?rev=a8a694f8b15a308418768e1fab620c038dc3fa04#a8a694f8b15a308418768e1fab620c038dc3fa04"
 dependencies = [
  "flate2",
  "md-5 0.10.6",
@@ -376,7 +375,6 @@ dependencies = [
 [[package]]
 name = "d2-mod"
 version = "0.1.0"
-source = "git+https://github.com/5andr0/d2-proto?rev=7dbefddda9def047cd8961cf660ab73b82fbe02c#7dbefddda9def047cd8961cf660ab73b82fbe02c"
 dependencies = [
  "serde",
  "serde_json",
