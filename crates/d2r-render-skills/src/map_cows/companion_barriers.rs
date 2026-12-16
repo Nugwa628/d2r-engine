@@ -21,7 +21,7 @@ const PRISON_OFFSETS: [[i32; 2]; 12] = [
 const FOOTPRINT: u16 = nav::mask::NO_PATH;
 
 pub fn handles(skill: u32) -> bool {
-    matches!(skill, WALL | PRISON)
+    crate::skill_identity::retail(skill) && matches!(skill, WALL | PRISON)
 }
 
 #[derive(Clone, Copy)]
@@ -32,6 +32,9 @@ pub enum Aim {
 
 impl Aim {
     fn resolve(self, skill: u32, units: &UnitRegistry) -> Result<[f32; 3], &'static str> {
+        if !crate::skill_identity::retail(skill) {
+            return Err("invalid Bone barrier aim");
+        }
         match (skill, self) {
             (WALL, Self::Ground(at)) => Ok(at),
             (PRISON, Self::Hostile(handle)) => corpse::resolve_living(units, handle).map(|unit| unit.pos)
@@ -60,8 +63,13 @@ struct Source {
 impl Source {
     fn read(read: Read) -> Result<Self, String> {
         let skills = tsv_rows(&read(SKILLS_TXT)?);
-        let row = |id| skills.iter().find(|row| row.get("*Id").and_then(|v| v.parse().ok()) == Some(id))
-            .ok_or_else(|| format!("Bone barrier skill {id} unavailable"));
+        let row = |id| {
+            if !crate::skill_identity::retail(id) {
+                return Err(format!("Bone barrier skill {id} unavailable"));
+            }
+            skills.iter().find(|row| row.get("*Id").and_then(|v| v.parse().ok()) == Some(id))
+                .ok_or_else(|| format!("Bone barrier skill {id} unavailable"))
+        };
         let wall = row(WALL)?;
         let prison = row(PRISON)?;
         let exact = |row: &BTreeMap<String, String>, fields: &[(&str, &str)]| {

@@ -37,6 +37,9 @@ pub fn support_attack(
     missiles: &Tsv,
     lvl: i32,
 ) -> Option<Attack> {
+    if !crate::skill_identity::retail(id) {
+        return None;
+    }
     let s = |key: &str| skills.get(skill, key);
     let n = |key: &str| monsters.get(mon, key).parse::<i32>().ok();
     let vine = matches!(id, 231 | 241);
@@ -62,6 +65,9 @@ pub fn support_attack(
             .find(|r| missiles.get(r, "Missile") == a("srvmissilea"))?;
         let frames = |k: &str| missiles.get(delay, k).parse::<i32>().ok();
         let skill = a("*Id").parse().ok()?;
+        if !crate::skill_identity::retail(skill) {
+            return None;
+        }
         return Some(Attack::Recycle(Recycler {
             skill,
             percent: calc(if skill == 307 { "calc1" } else { "calc2" })?,

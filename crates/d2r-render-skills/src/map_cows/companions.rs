@@ -194,31 +194,32 @@ pub fn rank() -> i32 {
 }
 
 pub fn is_summon(skill: u32) -> bool {
-    matches!(
-        skill,
-        3 | 32
-            | 70
-            | 75
-            | 80
-            | 85
-            | 90
-            | 94
-            | 95
-            | 221
-            | 222
-            | 226
-            | 227
-            | 231
-            | 236
-            | 237
-            | 241
-            | 246
-            | 247
-            | 373
-            | 376
-            | 377
-            | 382
-    )
+    crate::skill_identity::retail(skill)
+        && matches!(
+            skill,
+            3 | 32
+                | 70
+                | 75
+                | 80
+                | 85
+                | 90
+                | 94
+                | 95
+                | 221
+                | 222
+                | 226
+                | 227
+                | 231
+                | 236
+                | 237
+                | 241
+                | 246
+                | 247
+                | 373
+                | 376
+                | 377
+                | 382
+        )
 }
 
 pub fn specs(
@@ -463,9 +464,13 @@ pub fn specs(
                 {
                     return None;
                 }
+                let rage_skill = r("*Id").parse().ok()?;
+                if !crate::skill_identity::retail(rage_skill) {
+                    return None;
+                }
                 Some((
                     support::Recycler {
-                        skill: r("*Id").parse().ok()?,
+                        skill: rage_skill,
                         percent: r("Param2").parse().ok()?,
                         radius: 10.min((acquire_cells - 1) / 2),
                         delay: r("Param1").parse::<f32>().ok()? / 25.,
@@ -620,6 +625,9 @@ impl Roster {
         self.actors.add_kind(kind);
     }
     pub fn ready(&self, skill: u32) -> Result<(&Spec, &UnitKind), String> {
+        if !crate::skill_identity::retail(skill) {
+            return Err("companion ability or source actor unresolved".into());
+        }
         let spec = self
             .specs
             .iter()
@@ -673,7 +681,7 @@ impl Roster {
         at: [f32; 3],
         grid: &impl PathGrid,
     ) -> Result<[f32; 3], String> {
-        if skill == 90 {
+        if skill == 90 && crate::skill_identity::retail(90) {
             return Err("Iron Golem requires an eligible metal ground item".into());
         }
         let (spec, k) = self.ready(skill)?;
@@ -782,12 +790,12 @@ impl Roster {
         }
         let hp = units::roll_hp(&mut seed, k.hp_range, 0);
         // Monster initialization sets HPREGEN before the summon skill modifies maximum life.
-        let golem_regen256 = if matches!(skill, 85 | 90) { units::regen_per_frame256(hp, k.damage_regen) } else { 0 };
+        let golem_regen256 = if crate::skill_identity::retail(skill) && matches!(skill, 85 | 90) { units::regen_per_frame256(hp, k.damage_regen) } else { 0 };
         let golem = self.golem_mastery_book.as_ref().and_then(|b| b.summon(skill, self.golem_mastery_rank, hp));
         let skeleton = self.skeleton_mastery.as_ref().and_then(|book| book.train(&mut spec, self.skeleton_mastery_rank, hp));
         let max256 = skeleton.map(|s| s.max_life256).or_else(|| golem.map(|g| g.max_life256)).unwrap_or(hp << 8);
         let max256 = spirit_aura::spawn_life256(&spec.attack, max256);
-        let grizzly = self.bear.as_ref().filter(|_| skill == 247).map(|b| *b.spawn_stats()); // CL1.skill-247
+        let grizzly = self.bear.as_ref().filter(|_| skill == 247 && crate::skill_identity::retail(247)).map(|b| *b.spawn_stats()); // CL1.skill-247
         let u = self.actors.unit_mut(id).unwrap();
         let max256 = spirit_wolf::apply_spawn(&spec.attack, grizzly.as_ref(), u, max256);
         u.components = components;
@@ -885,7 +893,7 @@ impl Roster {
             self.actors.remove(id);
         }
         for pet in self.pets.drain(..) {
-            if pet.spec.skill == 377 {
+            if pet.spec.skill == 377 && crate::skill_identity::retail(377) {
                 self.revoked_links.push(pet.id | FRIENDLY_BIT);
             }
             self.actors.remove(pet.id);
@@ -977,7 +985,7 @@ impl Roster {
             }
             let u = self.actors.unit(p.id).unwrap();
             if !u.live() {
-                if p.spec.skill == 377 {
+                if p.spec.skill == 377 && crate::skill_identity::retail(377) {
                     enemies.revoke_health_links(p.id | FRIENDLY_BIT);
                 }
                 continue;
@@ -987,7 +995,7 @@ impl Roster {
             let might = p.might.percent(enemies.frame);
             let mut recipient_aura = aura_at(u.pos);
             recipient_aura.damage_percent += might;
-            if u.cast.is_some() && p.spec.skill == 95 && p.spec.monster == "fallenshaman1" {
+            if u.cast.is_some() && p.spec.skill == 95 && crate::skill_identity::retail(95) && p.spec.monster == "fallenshaman1" {
                 self.flights.extend(p.shaman_action(&mut self.actors, enemies, dt, town, &mut self.next_shot));
                 continue;
             }
@@ -1013,10 +1021,12 @@ impl Roster {
             if let Some((r, remaining)) = &mut p.recovery {
                 *remaining -= dt;
                 if *remaining <= 0. {
-                    if r.skill == 307 {
-                        support.heal_life_percent = r.percent;
-                    } else {
-                        support.heal_mana_percent = r.percent;
+                    if crate::skill_identity::retail(r.skill) {
+                        if r.skill == 307 {
+                            support.heal_life_percent = r.percent;
+                        } else {
+                            support.heal_mana_percent = r.percent;
+                        }
                     }
                     p.recovery = None;
                 }
@@ -1059,11 +1069,12 @@ impl Roster {
                 {
                     if u.clip_t + dt >= at {
                         p.eat = None;
-                        let needed = if r.skill == 307 {
-                            support.needs_life
-                        } else {
-                            support.needs_mana
-                        };
+                        let needed = crate::skill_identity::retail(r.skill)
+                            && if r.skill == 307 {
+                                support.needs_life
+                            } else {
+                                support.needs_mana
+                            };
                         let mut body = None;
                         if needed
                             && crate::corpse::consume_if(enemies, r.skill, h, |b| {
@@ -1100,11 +1111,15 @@ impl Roster {
                 if let (Some(id), Some(at)) = (p.target, kind.hit_seconds(u.mode.clip())) {
                     if u.clip_t + dt >= at {
                         p.target = None;
-                        let shoot = match p.spec.skill {
-                            80 => p.spec.shots.get(u.components[11] as usize),
-                            95 if u.mode == Mode::Attack2 && p.spec.monster == "quillrat1" => p.spec.shots.first(),
-                            376 if u.mode == Mode::Attack2 => p.spec.shots.first(),
-                            _ => None,
+                        let shoot = if crate::skill_identity::retail(p.spec.skill) {
+                            match p.spec.skill {
+                                80 => p.spec.shots.get(u.components[11] as usize),
+                                95 if u.mode == Mode::Attack2 && p.spec.monster == "quillrat1" => p.spec.shots.first(),
+                                376 if u.mode == Mode::Attack2 => p.spec.shots.first(),
+                                _ => None,
+                            }
+                        } else {
+                            None
                         };
                         if let Some(shot) = shoot {
                             if let Some(t) = enemies
@@ -1257,6 +1272,7 @@ impl Roster {
             let corpse = match p.spec.attack {
                 Attack::Recycle(r)
                     if !far
+                        && crate::skill_identity::retail(r.skill)
                         && (if r.skill == 307 {
                             support.needs_life
                         } else {
@@ -1285,11 +1301,11 @@ impl Roster {
             if let Some((r, h, pos)) = corpse {
                 let target_size = enemies.unit(h.id).unwrap().size[0];
                 if in_melee_range_on(grid, kind, own, xz(pos), target_size) {
-                    if r.skill == 314 {
+                    if r.skill == 314 && crate::skill_identity::retail(314) {
                         p.eat = Some(h);
                         p.target = None;
                         self.actors.set_mode(p.id, Mode::Attack1);
-                    } else {
+                    } else if crate::skill_identity::retail(r.skill) {
                         p.eat = Some(h);
                         self.actors.set_mode(p.id, Mode::Skill1);
                     }
@@ -1347,7 +1363,7 @@ impl Roster {
                     continue;
                 }
                 let melee = in_melee_range_on(grid, kind, own, goal, t.size[0]);
-                if melee && p.spec.skill == 373 {
+                if melee && p.spec.skill == 373 && crate::skill_identity::retail(373) {
                     if self.goat.as_mut().is_some_and(|goat|
                         goat.start(&mut p.goat, &mut p.seed, kind, u, t, enemies, recipient_aura)) {
                         self.actors.unit_mut(p.id).unwrap().facing =
@@ -1356,7 +1372,7 @@ impl Roster {
                     }
                     continue;
                 }
-                if melee && p.spec.skill == 247 {
+                if melee && p.spec.skill == 247 && crate::skill_identity::retail(247) {
                     if let Some((mode, delay, strike)) = self.bear.as_mut().and_then(|bear|
                         bear.start(&mut p.seed, kind, u, t, enemies, recipient_aura)) {
                         p.bear_strike = Some(strike);
@@ -1399,7 +1415,8 @@ impl Roster {
                         continue;
                     }
                 }
-                let shoot = matches!(p.spec.skill, 80) || (p.spec.skill == 376 && !melee);
+                let retail = crate::skill_identity::retail(p.spec.skill);
+                let shoot = retail && (matches!(p.spec.skill, 80) || (p.spec.skill == 376 && !melee));
                 let mode = if shoot && p.spec.skill == 376 {
                     Mode::Attack2
                 } else {
@@ -1416,7 +1433,8 @@ impl Roster {
                 if (melee || (shoot && sight))
                     && kind.hit_seconds(mode.clip()).is_some_and(|s| s > 0.)
                 {
-                    if matches!(p.spec.skill, 32 | 70 | 75 | 85 | 90 | 94)
+                    if retail
+                        && matches!(p.spec.skill, 32 | 70 | 75 | 85 | 90 | 94)
                         && p.seed.roll_limited(100) >= 80
                     {
                         self.actors.set_mode(p.id, Mode::Neutral);
@@ -1458,7 +1476,7 @@ impl Roster {
         // Incoming hits and reflected melee can have entered DT before this frame advance.
         if self.fire_death.is_some()
             && let Some(index) = self.pets.iter().position(|p| {
-                p.spec.skill == 94 && self.actors.unit(p.id).is_some_and(|u| u.mode == Mode::Death)
+                p.spec.skill == 94 && crate::skill_identity::retail(94) && self.actors.unit(p.id).is_some_and(|u| u.mode == Mode::Death)
             })
         {
             self.retire(index, "Pet lifetime");
@@ -1487,7 +1505,7 @@ impl Roster {
             blast.advance(&self.actors, enemies, &mut self.next_shot);
         }
         self.apply_life_tap(enemies, owner, support);
-        let goat = self.pets.iter().find(|p| p.spec.skill == 373);
+        let goat = self.pets.iter().find(|p| p.spec.skill == 373 && crate::skill_identity::retail(373));
         let golem = self.pets.iter().find(|p| p.golem.is_some());
         self.actors.advance_rated(dt, &|u| {
             if matches!(u.mode, Mode::Walk | Mode::Run) && let Some(pet) = golem.filter(|p| p.id == u.id) {

@@ -15,7 +15,7 @@ impl Roster {
         };
         let skills = Tsv::parse(&skills);
         let types = Tsv::parse(&types);
-        if skills.rows.iter().any(|r| {
+        if crate::skill_identity::retail(3) && skills.rows.iter().any(|r| {
             [
                 ("*Id", "3"),
                 ("skill", "Unsummon"),
@@ -49,6 +49,9 @@ impl Roster {
     }
 
     pub fn revived_ids(&self) -> BTreeSet<u64> {
+        if !crate::skill_identity::retail(95) {
+            return BTreeSet::new();
+        }
         self.pets
             .iter()
             .filter(|p| p.spec.skill == 95)
@@ -97,13 +100,13 @@ impl Roster {
 
     pub(super) fn retire(&mut self, index: usize, cause: &str) {
         let p = self.pets.remove(index);
-        if p.spec.skill == 377 {
+        if p.spec.skill == 377 && crate::skill_identity::retail(377) {
             self.revoked_links.push(p.id | FRIENDLY_BIT);
         }
         self.actors.kill(p.id, cause, None);
         let frame = self.actors.frame;
         if let Some(u) = self.actors.unit_mut(p.id) {
-            if p.spec.skill == 94 && let Some(blast) = &mut self.fire_death {
+            if p.spec.skill == 94 && crate::skill_identity::retail(94) && let Some(blast) = &mut self.fire_death {
                 blast.schedule(u, frame);
             }
             // Each actor leaves the live pet list exactly once, including a hostile's terminal hit.
@@ -126,7 +129,7 @@ impl Roster {
             };
             let far =
                 (u.pos[0] - owner[0]).hypot(u.pos[2] - owner[2]) > self.corpse_rules.despawn_hd;
-            if far || (*skill != 95 && u.mode == Mode::Dead) {
+            if far || (!(*skill == 95 && crate::skill_identity::retail(95)) && u.mode == Mode::Dead) {
                 self.actors.remove(id);
                 return false;
             }

@@ -29,6 +29,9 @@ impl Aura {
         let rank = (g("Param5").parse::<i32>().ok()?
             + (level - 1) * g("Param6").parse::<i32>().ok()?)
         .min(30);
+        if !crate::skill_identity::retail(102) {
+            return None;
+        }
         let row = skills
             .rows
             .iter()

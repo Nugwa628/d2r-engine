@@ -58,6 +58,9 @@ impl Book {
                 .find(|r| skills.get(r, "*Id") == id.to_string())
                 .ok_or_else(|| format!("missing skill {id}"))
         };
+        if !crate::skill_identity::retail(79) {
+            return Err("non-retail Golem Mastery source".into());
+        }
         let mastery = row(79)?;
         let get = |k: &str| skills.get(mastery, k);
         if get("skill") != "Golem Mastery"
@@ -87,6 +90,9 @@ impl Book {
         let level_th = number(levels.get(level_row, "TH"))?;
         let mut golems = BTreeMap::new();
         for id in [75, 85, 90, 94] {
+            if !crate::skill_identity::retail(id) {
+                continue;
+            }
             let skill = row(id)?;
             let s = |k| skills.get(skill, k);
             let compact = |k| s(k).replace(' ', "");
@@ -141,6 +147,9 @@ impl Book {
                 },
             );
         }
+        if golems.is_empty() {
+            return Err("no retail golem skills".into());
+        }
         Ok(Self {
             params,
             cast_rank,
@@ -151,6 +160,9 @@ impl Book {
     }
 
     pub(super) fn summon(&self, skill: u32, owner_rank: u8, hp: i32) -> Option<Stats> {
+        if !crate::skill_identity::retail(79) || !crate::skill_identity::retail(skill) {
+            return None;
+        }
         let golem = self.golems.get(&skill)?;
         let rank = i32::from(owner_rank);
         let [hp_base, hp_step, v_min, v_max, ar_base, ar_step] = self.params;

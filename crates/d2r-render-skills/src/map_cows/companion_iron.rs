@@ -7,6 +7,9 @@ impl Roster {
         if !item.eligible() || item.base.body_locations[0].is_empty() {
             return Err("Iron Golem requires an identified equippable metal ground item".into());
         }
+        if !crate::skill_identity::retail(90) {
+            return Err("Iron Golem unavailable".into());
+        }
         let (source, kind) = self.ready(90)?;
         Self::place(source, kind, item.pos, grid)?;
         let mut spec = source.clone();

@@ -48,6 +48,11 @@ impl SummonStats {
     /// The summon row at `level`, or None when its formulas differ from the ported ones.
     pub(super) fn read(skills: &Tsv, row: &[String], level: i32) -> Option<Self> {
         let s = |key: &str| skills.get(row, key);
+        if let Ok(id) = s("*Id").parse::<u32>()
+            && !crate::skill_identity::retail(id)
+        {
+            return None;
+        }
         let compact = |key: &str| s(key).trim_matches('"').replace(' ', "");
         let value = |key: &str| s(key).parse::<i32>().unwrap_or(0);
         let sight = match s("LineOfSight") {
@@ -95,6 +100,9 @@ pub struct SpiritWolf {
 impl SpiritWolf {
     /// The installed 227 row at `level`, or None when its formulas differ from the ported ones.
     pub(super) fn read(skills: &Tsv, row: &[String], level: i32, cold256: [i32; 2]) -> Option<Self> {
+        if !crate::skill_identity::retail(227) {
+            return None;
+        }
         let value = |key: &str| skills.get(row, key).parse::<i32>().unwrap_or(0);
         let stats = SummonStats::read(skills, row, level).filter(|s| s.sight)?;
         if skills.get(row, "EType") != "cold" {
@@ -135,7 +143,9 @@ impl Roster {
                     _ => false,
                 }
         });
-        let grizzly = skill == 247 && self.bear.as_ref().is_some_and(|b| b.spawn_stats().sight);
+        let grizzly = skill == 247
+            && crate::skill_identity::retail(247)
+            && self.bear.as_ref().is_some_and(|b| b.spawn_stats().sight);
         if (wolf || grizzly) && !bound_actor::visible(owner, at, grid) {
             return Err("summon destination is out of sight".into());
         }

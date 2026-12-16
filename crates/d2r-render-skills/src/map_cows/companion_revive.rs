@@ -44,6 +44,9 @@ impl Revives {
         let extended = excel("monstats2")?;
         let skill_bytes = excel("skills")?;
         let skills = Tsv::parse(&skill_bytes);
+        if !crate::skill_identity::retail(95) {
+            return Err("Revive row missing".into());
+        }
         let row = skills
             .rows
             .iter()
@@ -107,6 +110,7 @@ impl Revives {
             .ai
             .row(&k.monstats)
             .ok_or("Revive requires an available original AI")?;
+        let revive = skill == 95 && crate::skill_identity::retail(95);
         // Spellcasters and missile monsters need their own friendly skill dispatch.
         let melee_ai = matches!(
             row.fun,
@@ -119,11 +123,11 @@ impl Revives {
                     | AiFn::BloodHawk
                     | AiFn::CorruptRogue
             )
-        ) || (skill == 95 && row.fun == Some(AiFn::CorruptLancer) && row.skills.iter().all(String::is_empty));
-        let quill = skill == 95 && k.monstats == "quillrat1" && row.fun == Some(AiFn::QuillRat)
+        ) || (revive && row.fun == Some(AiFn::CorruptLancer) && row.skills.iter().all(String::is_empty));
+        let quill = revive && k.monstats == "quillrat1" && row.fun == Some(AiFn::QuillRat)
             && row.miss_a == ["", "spike1"] && k.missiles == row.miss_a && row.param(2) == 0
             && k.hit_seconds("attack2").is_some_and(|t| t > 0.);
-        let shaman = skill == 95 && k.monstats == "fallenshaman1" && row.fun == Some(AiFn::FallenShaman)
+        let shaman = revive && k.monstats == "fallenshaman1" && row.fun == Some(AiFn::FallenShaman)
             && row.skills == ["Resurrect", "ShamanFire", ""] && row.miss_a.iter().all(String::is_empty);
         if !shaman && (!(quill || melee_ai && row.miss_a.iter().all(String::is_empty))
             || k.skills.iter().any(|s| s.mode.is_some())) {
@@ -155,7 +159,7 @@ impl Revives {
             // Revive clears the old minion ownership. The friendly shaman has no
             // owned Fallen for the original AI's Resurrect scan.
             let fire = k.skills.iter().find(|s| s.slot == 2 && s.skill == "ShamanFire"
-                && s.skill_id == 160 && s.srvdofunc == 85 && s.mode == Some(Mode::Attack2)
+                && s.skill_id == 160 && crate::skill_identity::retail(160) && s.srvdofunc == 85 && s.mode == Some(Mode::Attack2)
                 && s.mode_cell == "seq_shamanresurrect")
                 .ok_or("ShamanFire sequence unavailable")?;
             if !k.clip_seconds.iter().any(|(clip, seconds)| clip == "attack2" && *seconds > 0.)
@@ -246,6 +250,9 @@ impl Roster {
         }
     }
     fn revive_spec(&self, k: &UnitKind) -> Result<(&Revives, Spec), String> {
+        if !crate::skill_identity::retail(95) {
+            return Err("Revive tables unavailable".into());
+        }
         let book = self.revives.as_ref().ok_or("Revive tables unavailable")?;
         let spec = book.spec(k, 95)?;
         Self::check_actor(&spec, k)?;
@@ -323,6 +330,9 @@ impl Roster {
         floor: &dyn Fn(f32, f32) -> Option<f32>,
         pay: impl FnOnce(i32) -> bool,
     ) -> Result<u64, String> {
+        if !crate::skill_identity::retail(95) {
+            return Err("Revive tables unavailable".into());
+        }
         let body = crate::corpse::resolve(enemies, 95, handle).ok_or("corpse is no longer eligible")?;
         let [x, _, z] = body.pos;
         let y = floor(x, z).filter(|y| y.is_finite()).ok_or("Revive floor unavailable")?;

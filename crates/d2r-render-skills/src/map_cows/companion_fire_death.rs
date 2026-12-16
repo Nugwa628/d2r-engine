@@ -37,6 +37,9 @@ impl DeathBlast {
         }) {
             return None;
         }
+        if !crate::skill_identity::retail(94) {
+            return None;
+        }
         let skills = table("skills")?;
         let row = skills
             .rows

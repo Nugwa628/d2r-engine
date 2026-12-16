@@ -62,6 +62,9 @@ impl BindingBook {
     pub fn read(read: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<Self, String> {
         let table =
             |name: &str| read(&format!("data/global/excel/{name}.txt")).map(|b| Tsv::parse(&b));
+        if !crate::skill_identity::retail(382) {
+            return Err("Bind Demon row missing".into());
+        }
         let skills = table("skills")?;
         let row = skills
             .rows
