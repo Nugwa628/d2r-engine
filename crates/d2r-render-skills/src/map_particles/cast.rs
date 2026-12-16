@@ -2053,6 +2053,13 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
     };
     let mut plans: BTreeMap<u32, std::result::Result<MissilePlan, String>> = admitted().into_iter().map(|s| (s, plan_for_class(s))).collect();
     lap("skill plans", &mut build_timings);
+    if d2r_assets::gamefiles::active().is_some_and(|game| game.has_overlays()) {
+        for id in read(SKILLS_TXT).map(|b| tsv_rows(&b)).unwrap_or_default().iter().filter_map(|r| int(r, "*Id").and_then(|i| u32::try_from(i).ok())) {
+            if retail(id) || plans.contains_key(&id) { continue; }
+            if let Some(gc) = super::castapi::generic_cast(id) { plans.insert(id, Ok(gc.pack_plan())); }
+        }
+    }
+    lap("generic plans", &mut build_timings);
     #[cfg(all(windows, feature = "map-viewer"))]
     if crate::host_kind::cast_catalogue() {
         plans.extend(super::castapi::revealed_missiles::plans(&read));
@@ -2928,6 +2935,7 @@ impl CastFx {
         let plan = match state.plans.get(&c.skill) {
             Some(Ok(p)) => p.clone(),
             Some(Err(e)) => return Err(bad(e)),
+            None if !retail(c.skill) => return Ok(Vec::new()), // other_casts::dispatch already started the generic FX or said WITHHELD
             None => return Err(bad(pending_reason(c.skill).unwrap_or("cast not implemented"))),
         };
         if retail(c.skill) && crate::classfx::uses_delayed_release(c.skill)
