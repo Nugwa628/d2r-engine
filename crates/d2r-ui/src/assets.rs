@@ -106,6 +106,10 @@ pub trait Files {
     fn reads_game_files(&self) -> bool {
         false
     }
+    /// The namespaced mod string files ([`d2r_assets::item_catalog::namespaced_string_files`]), lowest priority first.
+    fn namespaced_strings(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// GameFiles when active, else CASC (`CascSource::locate`).
@@ -130,6 +134,9 @@ impl Files for GameReader {
     fn reads_game_files(&self) -> bool {
         d2r_assets::gamefiles::active().is_some()
     }
+    fn namespaced_strings(&self) -> Vec<String> {
+        d2r_assets::gamefiles::active().map(d2r_assets::item_catalog::overlay_string_files).unwrap_or_default()
+    }
     fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
         if let Some(g) = d2r_assets::gamefiles::active() {
             return g.read(rel).map_err(|e| e.0);
@@ -147,6 +154,20 @@ pub struct DirReader(pub std::path::PathBuf);
 impl Files for DirReader {
     fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
         std::fs::read(self.0.join(rel)).map_err(|e| format!("{rel}: {e}"))
+    }
+    fn namespaced_strings(&self) -> Vec<String> {
+        let folder = d2r_assets::item_catalog::NAMESPACED_STRINGS;
+        let listed = |dir: std::path::PathBuf| -> Vec<(String, bool)> {
+            let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+            entries.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path().is_dir())).collect()
+        };
+        let mut paths = Vec::new();
+        for (namespace, is_dir) in listed(self.0.join(folder)) {
+            if is_dir {
+                paths.extend(listed(self.0.join(folder).join(&namespace)).into_iter().map(|(file, _)| format!("{folder}{namespace}/{file}")));
+            }
+        }
+        d2r_assets::item_catalog::namespaced_string_files(paths.iter().map(String::as_str))
     }
 }
 
@@ -358,6 +379,46 @@ fn parse_faces(bytes: Vec<Result<Vec<u8>, String>>, names: &[String; Face::COUNT
     Some(out)
 }
 
+/// The strings of the namespaced mod files (last file first), then [`STRING_TABLES`]; the first hit of a key wins.
+pub(crate) fn load_strings(files: &dyn Files) -> HashMap<String, String> {
+    let mut strings = HashMap::new();
+    let namespaced = files.namespaced_strings();
+    for t in namespaced.iter().rev().map(String::as_str).chain(STRING_TABLES) {
+        match files.read(t) {
+            Ok(b) => add_strings(&mut strings, &b),
+            Err(e) => eprintln!("906 ui WARNING string table {t}: {e}"),
+        }
+    }
+    for (t, key) in STRING_KEYS {
+        if strings.contains_key(key) {
+            continue;
+        }
+        match files.read(t) {
+            Ok(b) => {
+                if let Ok(Value::Array(rows)) = serde_json::from_slice::<Value>(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b)) {
+                    let row = rows.iter().find(|r| r.get("Key").and_then(Value::as_str) == Some(key));
+                    if let Some(v) = row.and_then(|r| r.get("enUS")).and_then(Value::as_str) {
+                        strings.insert(key.to_string(), v.to_string());
+                    }
+                }
+            }
+            Err(e) => eprintln!("906 ui WARNING string table {t}: {e}"),
+        }
+    }
+    strings
+}
+
+/// The `Key` -> `enUS` pairs of a string table. A key already in `strings` stays, as does the first entry of a key.
+fn add_strings(strings: &mut HashMap<String, String>, bytes: &[u8]) {
+    if let Ok(Value::Array(rows)) = serde_json::from_slice::<Value>(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)) {
+        for r in rows {
+            if let (Some(k), Some(v)) = (r.get("Key").and_then(Value::as_str), r.get("enUS").and_then(Value::as_str)) {
+                strings.entry(k.to_string()).or_insert_with(|| v.to_string());
+            }
+        }
+    }
+}
+
 impl Assets {
     pub(crate) fn read_game_file(&self, path: &str) -> Result<Vec<u8>, String> {
         self.files.read(path)
@@ -365,37 +426,7 @@ impl Assets {
 
     pub fn load(files: Box<dyn Files>) -> Result<Self, String> {
         let profile = Profile::from_value(jsonc::parse(&String::from_utf8_lossy(&files.read(PROFILE_HD)?))?);
-        let mut strings = HashMap::new();
-        for t in STRING_TABLES {
-            match files.read(t) {
-                Ok(b) => {
-                    if let Ok(Value::Array(rows)) = serde_json::from_slice::<Value>(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b)) {
-                        for r in rows {
-                            if let (Some(k), Some(v)) = (r.get("Key").and_then(Value::as_str), r.get("enUS").and_then(Value::as_str)) {
-                                strings.entry(k.to_string()).or_insert_with(|| v.to_string());
-                            }
-                        }
-                    }
-                }
-                Err(e) => eprintln!("906 ui WARNING string table {t}: {e}"),
-            }
-        }
-        for (t, key) in STRING_KEYS {
-            if strings.contains_key(key) {
-                continue;
-            }
-            match files.read(t) {
-                Ok(b) => {
-                    if let Ok(Value::Array(rows)) = serde_json::from_slice::<Value>(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b)) {
-                        let row = rows.iter().find(|r| r.get("Key").and_then(Value::as_str) == Some(key));
-                        if let Some(v) = row.and_then(|r| r.get("enUS")).and_then(Value::as_str) {
-                            strings.insert(key.to_string(), v.to_string());
-                        }
-                    }
-                }
-                Err(e) => eprintln!("906 ui WARNING string table {t}: {e}"),
-            }
-        }
+        let strings = load_strings(files.as_ref());
         let global = files.read(GLOBAL_DATA).and_then(|b| jsonc::parse(&String::from_utf8_lossy(&b)));
         if let Err(e) = &global {
             eprintln!("906 ui WARNING {GLOBAL_DATA}: {e}; every face draws with its own font");
@@ -754,6 +785,97 @@ mod overlay_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct MapFiles(HashMap<&'static str, Vec<u8>>);
+    impl Files for MapFiles {
+        fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+            self.0.get(rel).cloned().ok_or_else(|| format!("{rel}: not in the map"))
+        }
+        fn namespaced_strings(&self) -> Vec<String> {
+            d2r_assets::item_catalog::namespaced_string_files(self.0.keys().copied())
+        }
+    }
+
+    fn table(rows: &[(&str, &str)]) -> Vec<u8> {
+        let rows: Vec<_> = rows.iter().map(|(k, v)| serde_json::json!({"Key": k, "enUS": v})).collect();
+        let mut bytes = b"\xef\xbb\xbf".to_vec();
+        bytes.extend(serde_json::to_vec(&rows).unwrap());
+        bytes
+    }
+
+    fn retail() -> MapFiles {
+        let mut files = HashMap::new();
+        files.insert(STRING_TABLES[0], table(&[("AdvancedUI", "User Interface"), ("shared", "ui"), ("shared", "second")]));
+        files.insert(STRING_TABLES[3], table(&[("shared", "item-names"), ("hax", "Hand Axe")]));
+        MapFiles(files)
+    }
+
+    #[test]
+    fn strings_without_namespaced_files_keep_the_table_order() {
+        let mut files = retail();
+        files.0.insert("data/local/lng/strings/top_level.json", table(&[("AdvancedUI", "no")]));
+        let strings = load_strings(&files);
+        assert!(files.namespaced_strings().is_empty());
+        let get = |k: &str| strings.get(k).map(String::as_str);
+        assert_eq!((get("AdvancedUI"), get("shared"), get("hax")), (Some("User Interface"), Some("ui"), Some("Hand Axe")));
+    }
+
+    #[test]
+    fn namespaced_files_replace_retail_strings_last_sorted_file_first() {
+        let mut files = retail();
+        let ns = "data/local/lng/strings/sample_mod";
+        files.0.insert("data/local/lng/strings/sample_mod/a.json", table(&[("AdvancedUI", "UI A"), ("only_a", "A"), ("shared", "A"), ("shared", "A2")]));
+        files.0.insert("data/local/lng/strings/sample_mod/z_overrides.json", table(&[("AdvancedUI", "UI Z"), ("ItemStats1j", "and")]));
+        files.0.insert("data/local/lng/strings/sample_mod/notes.txt", table(&[("hax", "no")]));
+        files.0.insert("data/local/lng/strings/sample_mod/broken.json", b"[{".to_vec());
+        let strings = load_strings(&files);
+        let get = |k: &str| strings.get(k).map(String::as_str);
+        assert_eq!(files.namespaced_strings().len(), 3, "{ns}");
+        assert_eq!(get("AdvancedUI"), Some("UI Z"), "the later file wins");
+        assert_eq!((get("only_a"), get("shared")), (Some("A"), Some("A")), "first entry of a key in a file");
+        assert_eq!(get("hax"), Some("Hand Axe"), "a non-JSON file adds nothing");
+        assert_eq!(get("ItemStats1j"), Some("and"), "a namespaced key stands in for the selected-key table");
+    }
+
+    /// Live parity with the sorted-path rule; needs `D2R_GAME_FILES` and `D2R_MOD_DIR`.
+    #[test]
+    #[ignore = "needs an installed game and an exported package"]
+    fn live_package_strings_resolve_like_the_sorted_path_rule() {
+        let package = std::path::PathBuf::from(std::env::var_os("D2R_MOD_DIR").expect("D2R_MOD_DIR"));
+        let game = d2r_assets::gamefiles::require();
+        let manifest = d2_mod::ModManifest::load_from_file(&package.join("mod.toml")).unwrap();
+        let roots = d2_mod::resolve_asset_overlays([(package.as_path(), &manifest)]).unwrap();
+        game.mount_overlays(&roots).unwrap();
+        let base = package.join(d2r_assets::item_catalog::NAMESPACED_STRINGS);
+        let mut expected = Vec::new();
+        for namespace in std::fs::read_dir(&base).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()) {
+            for file in std::fs::read_dir(&namespace).unwrap().map(|e| e.unwrap().path()) {
+                let name = file.file_name().unwrap().to_string_lossy().to_ascii_lowercase();
+                if name.ends_with(".json") {
+                    let ns = namespace.file_name().unwrap().to_string_lossy().to_ascii_lowercase();
+                    expected.push((format!("{}{ns}/{name}", d2r_assets::item_catalog::NAMESPACED_STRINGS), file));
+                }
+            }
+        }
+        expected.sort();
+        let listed = d2r_assets::item_catalog::overlay_string_files(game);
+        assert_eq!(listed, expected.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>());
+        eprintln!("live namespaced files: {listed:?}");
+        let mut winners = HashMap::new();
+        for (_, file) in &expected {
+            let mut file_strings = HashMap::new();
+            add_strings(&mut file_strings, &std::fs::read(file).unwrap());
+            winners.extend(file_strings);
+        }
+        assert!(!winners.is_empty());
+        let reader = GameReader::new().unwrap();
+        let strings = load_strings(&reader);
+        for (key, text) in &winners {
+            assert_eq!(strings.get(key), Some(text), "{key}");
+        }
+        eprintln!("live keys checked: {}", winners.len());
+    }
+
     #[test]
     fn overlay_imports_only_selected_fields_in_the_correct_branch() {
         let source = jsonc::parse(r#"{

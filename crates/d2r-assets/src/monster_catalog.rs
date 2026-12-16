@@ -22,7 +22,8 @@
 //!   d2r-es viewer bestiary_view `source_parts_for` fallback. Kept only when the storage index holds it.
 //!   Installed build: of 271 tokens with a row, 214 are enemy files and 57 npc-only, with none in both folders,
 //!   so the order of the two folders decides nothing there. All 720 rows with a token have an entity.
-//! - Names: `data/local/lng/strings/*.json`, arrays of `{ "Key", "<language>" }`; the first entry of a key in a
+//! - Names: `data/local/lng/strings/*.json`, arrays of `{ "Key", "<language>" }`; mod files from
+//!   [`crate::item_catalog::namespaced_string_files`] are searched first; the first entry of a key in a
 //!   file wins (d2r-bestiary `Strings`). The `NameStr` key is looked up in [`STRING_FILES`] order. The first
 //!   three files are the Bestiary order (`monsters`, `npcs`, then `skills`: `catalog.rs` `monster_name`).
 //!   The rest extend it because the installed build keeps some monster names elsewhere (`Ancient Statue 1` ->
@@ -206,8 +207,8 @@ pub struct MonsterEntry {
     pub name_key: String,
     /// Localized class name; `None` when no string file holds `name_key` (UNRESOLVED).
     pub name: Option<String>,
-    /// String file the name came from (one of [`STRING_FILES`]).
-    pub name_file: Option<&'static str>,
+    /// String file the name came from: one of [`STRING_FILES`], or a namespaced mod file.
+    pub name_file: Option<String>,
     /// HD token from monsters.json (lower case); `None` when the row has no key (UNRESOLVED).
     pub hd_token: Option<String>,
     /// Monstats `Velocity` (the base walk speed, D2Common `UNITS_GetBaseVelocity`); `None` when
@@ -311,8 +312,8 @@ pub struct SuperUniqueEntry {
     pub name_key: String,
     /// Localized title; `None` when no string file holds `name_key` (UNRESOLVED).
     pub name: Option<String>,
-    /// String file the name came from (one of [`STRING_FILES`]).
-    pub name_file: Option<&'static str>,
+    /// String file the name came from: one of [`STRING_FILES`], or a namespaced mod file.
+    pub name_file: Option<String>,
     /// The `Class` cell: monstats `Id` of the encounter's monster.
     pub class_id: String,
     /// The class whose `Id` is `class_id` (case-insensitive); `None` when no monstats row has it.
@@ -323,6 +324,10 @@ pub struct SuperUniqueEntry {
 pub trait MonsterFiles {
     fn read(&self, rel: &str) -> Result<Vec<u8>, String>;
     fn contains(&self, rel: &str) -> bool;
+    /// The namespaced string files ([`crate::item_catalog::namespaced_string_files`]), lowest priority first.
+    fn namespaced_strings(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 impl MonsterFiles for crate::gamefiles::GameFiles {
@@ -331,6 +336,9 @@ impl MonsterFiles for crate::gamefiles::GameFiles {
     }
     fn contains(&self, rel: &str) -> bool {
         crate::gamefiles::GameFiles::contains(self, rel)
+    }
+    fn namespaced_strings(&self) -> Vec<String> {
+        crate::item_catalog::overlay_string_files(self)
     }
 }
 
@@ -376,17 +384,21 @@ impl MonsterCatalog {
         let stat_table = read(ITEM_STAT_COST).map(|b| Tsv::parse(&b)).unwrap_or_default();
         let wanted: HashSet<u32> = titles::WANTED_IDS.into_iter().collect();
         let mut title_strings = HashMap::new();
-        let mut parse = |p: &'static str, b: Vec<u8>| {
+        let mut parse = |p: &str, b: Vec<u8>| {
             let (keys, ids) = parse_strings(&b, language, &wanted);
             for (id, s) in ids {
                 title_strings.entry(id).or_insert(s);
             }
-            (p, keys)
+            (p.to_string(), keys)
         };
-        let strings: Vec<(&'static str, HashMap<String, String>)> =
-            STRING_FILES.iter().filter_map(|p| read(p).map(|b| parse(*p, b))).collect();
-        let title_files: Vec<(&'static str, HashMap<String, String>)> =
-            titles::TITLE_STRING_FILES.iter().filter_map(|p| read(p).map(|b| parse(*p, b))).collect();
+        // The namespaced files come first, last file first: a key's first hit is then the file that wins.
+        let namespaced = files.namespaced_strings();
+        let overlay: Vec<(String, HashMap<String, String>)> =
+            namespaced.iter().rev().filter_map(|p| read(p).map(|b| parse(p, b))).collect();
+        let strings: Vec<(String, HashMap<String, String>)> =
+            overlay.into_iter().chain(STRING_FILES.iter().filter_map(|p| read(p).map(|b| parse(p, b)))).collect();
+        let title_files: Vec<(String, HashMap<String, String>)> =
+            titles::TITLE_STRING_FILES.iter().filter_map(|p| read(p).map(|b| parse(p, b))).collect();
         let affixes = [titles::UNIQUE_PREFIX, titles::UNIQUE_SUFFIX, titles::UNIQUE_APPELLATION].map(|p| read(p).map(|b| Tsv::parse(&b)));
 
         let ms2: HashMap<String, usize> = monstats2
@@ -641,9 +653,9 @@ fn choice_count(cell: &str) -> u8 {
     choice_codes(cell).len() as u8
 }
 
-/// A string key in [`STRING_FILES`] order: (file, localized text).
-fn lookup(strings: &[(&'static str, HashMap<String, String>)], key: &str) -> (Option<&'static str>, Option<String>) {
-    match strings.iter().find_map(|(p, s)| s.get(key).map(|v| (*p, v.clone()))) {
+/// A string key in search order, namespaced mod files first: (file, localized text).
+fn lookup(strings: &[(String, HashMap<String, String>)], key: &str) -> (Option<String>, Option<String>) {
+    match strings.iter().find_map(|(p, s)| s.get(key).map(|v| (p.clone(), v.clone()))) {
         Some((p, v)) => (Some(p), Some(v)),
         None => (None, None),
     }
@@ -682,6 +694,9 @@ mod tests {
         }
         fn contains(&self, rel: &str) -> bool {
             self.exists.contains(rel)
+        }
+        fn namespaced_strings(&self) -> Vec<String> {
+            crate::item_catalog::namespaced_string_files(self.files.keys().copied())
         }
     }
 
@@ -774,12 +789,12 @@ mod tests {
         let c = MonsterCatalog::load(&fake(), DEFAULT_LANGUAGE);
         let name = |id| {
             let e = c.resolve_wire(id).unwrap();
-            (e.name.clone(), e.name_file)
+            (e.name.clone(), e.name_file.clone())
         };
-        assert_eq!(name(0), (Some("Skeleton".into()), Some(STRING_FILES[0])), "first entry of a key wins");
-        assert_eq!(name(2), (Some("Deckard Cain".into()), Some(STRING_FILES[1])));
-        assert_eq!(name(3), (Some("Hydra".into()), Some(STRING_FILES[2])));
-        assert_eq!(name(4), (Some("an evil force".into()), Some(STRING_FILES[4])));
+        assert_eq!(name(0), (Some("Skeleton".into()), Some(STRING_FILES[0].into())), "first entry of a key wins");
+        assert_eq!(name(2), (Some("Deckard Cain".into()), Some(STRING_FILES[1].into())));
+        assert_eq!(name(3), (Some("Hydra".into()), Some(STRING_FILES[2].into())));
+        assert_eq!(name(4), (Some("an evil force".into()), Some(STRING_FILES[4].into())));
         let trap = c.resolve_wire(8).unwrap();
         assert_eq!((trap.name.as_deref(), trap.name_key.as_str(), trap.label()), (None, "a trap", "a trap"));
         let de = MonsterCatalog::load(&fake(), "deDE");
@@ -800,15 +815,43 @@ mod tests {
     }
 
     #[test]
+    fn namespaced_string_files_replace_the_retail_names_and_report_their_file() {
+        let retail = MonsterCatalog::load(&fake(), DEFAULT_LANGUAGE);
+        let mut f = fake();
+        let (a, z) = ("data/local/lng/strings/sample_mod/a.json", "data/local/lng/strings/sample_mod/z_overrides.json");
+        let strs = |pairs: &[(&str, &str)]| {
+            let v: Vec<_> = pairs.iter().map(|(k, s)| serde_json::json!({"Key": k, "enUS": s})).collect();
+            let mut b = b"\xEF\xBB\xBF".to_vec();
+            b.extend(serde_json::to_vec(&v).unwrap());
+            b
+        };
+        f.files.insert(a, strs(&[("Skeleton", "Bone A"), ("Hydra", "Hydra A"), ("Bonebreak", "Breaker A"), ("Skeleton", "second wins not")]));
+        f.files.insert(z, strs(&[("Skeleton", "Bone Z"), ("Bonebreak", "Breaker Z")]));
+        f.files.insert("data/local/lng/strings/sample_mod/notes.txt", strs(&[("Hydra", "no")]));
+        f.files.insert("data/local/lng/strings/top.json", strs(&[("Hydra", "no")]));
+        let c = MonsterCatalog::load(&f, DEFAULT_LANGUAGE);
+        let name = |c: &MonsterCatalog, class| {
+            let e = c.resolve_wire(class).unwrap();
+            (e.name.clone(), e.name_file.clone())
+        };
+        assert_eq!(name(&retail, 3).0.as_deref(), Some("Hydra"));
+        assert_eq!(name(&c, 0), (Some("Bone Z".into()), Some(z.into())), "the later file wins over the earlier and the retail files");
+        assert_eq!(name(&c, 3), (Some("Hydra A".into()), Some(a.into())), "only the namespaced file has the key");
+        assert_eq!(name(&c, 2), (Some("Deckard Cain".into()), Some(STRING_FILES[1].into())), "keys they lack stay retail");
+        let bone = c.superunique(0).unwrap();
+        assert_eq!((bone.name.as_deref(), bone.name_file.as_deref()), (Some("Breaker Z"), Some(z)));
+    }
+
+    #[test]
     fn superunique_ids_are_hcidx_with_localized_names() {
         let c = MonsterCatalog::load(&fake(), DEFAULT_LANGUAGE);
         assert_eq!(c.superuniques().len(), 4, "the separator line has no id");
         let bone = c.superunique(0).unwrap();
         assert_eq!((bone.key.as_str(), bone.name_key.as_str(), bone.name.as_deref()), ("Bonebreak", "Bonebreak", Some("Bonebreaker")));
-        assert_eq!((bone.class, bone.name_file), (Some(MonsterClassId(0)), Some(STRING_FILES[0])));
+        assert_eq!((bone.class, bone.name_file.as_deref()), (Some(MonsterClassId(0)), Some(STRING_FILES[0])));
         assert_eq!(c.superunique(1).unwrap().class, Some(MonsterClassId(6)), "Class matches the monstats Id case-insensitively");
         let nihl = c.superunique(2).unwrap();
-        assert_eq!((nihl.row, nihl.name.as_deref(), nihl.name_file), (3, Some("Nihlathak"), Some(STRING_FILES[1])));
+        assert_eq!((nihl.row, nihl.name.as_deref(), nihl.name_file.as_deref()), (3, Some("Nihlathak"), Some(STRING_FILES[1])));
         let ghost = c.superunique(3).unwrap();
         assert_eq!((ghost.name.as_deref(), ghost.name_key.as_str(), ghost.class), (None, "No Such Key", None));
         assert_eq!(c.superunique(4), None);
@@ -936,7 +979,7 @@ mod tests {
             let e = c.resolve_wire(class).unwrap();
             assert_eq!(e.id, id, "class {class}");
             assert_eq!(e.name.as_deref(), name, "{id}");
-            assert_eq!(e.name_file, file.map(|i| STRING_FILES[i]), "{id}");
+            assert_eq!(e.name_file.as_deref(), file.map(|i| STRING_FILES[i]), "{id}");
             assert_eq!(e.hd_token.as_deref(), token, "{id}");
             assert_eq!(c.entity(e.class).ok().map(|x| x.folder), folder, "{id}");
         }
@@ -990,7 +1033,7 @@ mod tests {
         ];
         for &(id, row, key, name, file, class) in su {
             let s = c.superunique(id).unwrap();
-            assert_eq!((s.row, s.name_key.as_str(), s.name.as_deref(), s.name_file, s.class), (row, key, Some(name), Some(STRING_FILES[file]), Some(MonsterClassId(class))), "{id}");
+            assert_eq!((s.row, s.name_key.as_str(), s.name.as_deref(), s.name_file.as_deref(), s.class), (row, key, Some(name), Some(STRING_FILES[file]), Some(MonsterClassId(class))), "{id}");
         }
         // 0xAC widths (bestiaryreuse assign1/assign2 probes).
         assert!(c.entries().iter().all(|e| e.component_choices.is_some()), "every MonStatsEx names a row");

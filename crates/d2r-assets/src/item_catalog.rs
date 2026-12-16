@@ -15,7 +15,7 @@
 //!   (installed `uniqueitems.bin` holds 438 records for 439 text rows, `setitems.bin` 140 for 141, one `Expansion`
 //!   row each). Without `*ID` the record index is counted the same way.
 //! - `data/local/lng/strings/item-*.json`: arrays of `{ "Key", "<language>" }`; the first entry of a key wins
-//!   (the same rule as d2r-bestiary `Strings`). Unique and set names use the row `index` as key.
+//!   (the same rule as d2r-bestiary `Strings`). Unique and set names use the row `index` as key. Mod files from [`namespaced_string_files`] are read first.
 //! - `data/hd/items/items.json`: an array of `{ "<code>": { "asset": "<dir>/<stem>" } }`
 //!   (the d2r-render weaponcast reader).
 //! - `data/hd/items/uniques.json` and `sets.json`: arrays of `{ "<key>": { "normal", "uber", "ultra": "<dir>/<stem>" } }`.
@@ -828,6 +828,10 @@ pub struct ItemCatalog {
 pub trait CatalogFiles {
     fn read(&self, rel: &str) -> Result<Vec<u8>, String>;
     fn contains(&self, rel: &str) -> bool;
+    /// The namespaced string files ([`namespaced_string_files`]), lowest priority first; none without overlays.
+    fn namespaced_strings(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 impl CatalogFiles for crate::gamefiles::GameFiles {
@@ -837,6 +841,37 @@ impl CatalogFiles for crate::gamefiles::GameFiles {
     fn contains(&self, rel: &str) -> bool {
         crate::gamefiles::GameFiles::contains(self, rel)
     }
+    fn namespaced_strings(&self) -> Vec<String> {
+        overlay_string_files(self)
+    }
+}
+
+/// The folder whose subfolders hold a mod's own string files.
+pub const NAMESPACED_STRINGS: &str = "data/local/lng/strings/";
+
+/// The `data/local/lng/strings/<namespace>/<file>.json` paths among `paths`, sorted by lower-case path; a later file wins, as on the server.
+pub fn namespaced_string_files<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut files: Vec<String> = paths
+        .into_iter()
+        .map(|p| p.replace('\\', "/").to_ascii_lowercase())
+        .filter(|p| {
+            let Some(rest) = p.strip_prefix(NAMESPACED_STRINGS) else { return false };
+            let mut parts = rest.split('/');
+            matches!((parts.next(), parts.next(), parts.next()), (Some(ns), Some(file), None)
+                if !ns.is_empty() && file.len() > 5 && file.ends_with(".json"))
+        })
+        .collect();
+    files.sort_unstable();
+    files.dedup();
+    files
+}
+
+/// The namespaced string files the mounted overlays hold (storage keeps metadata folders there); overlays are already merged by priority.
+pub fn overlay_string_files(files: &crate::gamefiles::GameFiles) -> Vec<String> {
+    if !files.has_overlays() {
+        return Vec::new();
+    }
+    namespaced_string_files(files.paths().filter(|p| files.overlay(p).is_some()))
 }
 
 impl ItemCatalog {
@@ -896,8 +931,15 @@ impl ItemCatalog {
         let assets = read(ITEMS_JSON).map(|b| parse_items_json(&b)).unwrap_or_default();
         let unique_assets = read(UNIQUES_JSON).map(|b| parse_tier_json(&b)).unwrap_or_default();
         let set_assets = read(SETS_JSON).map(|b| parse_tier_json(&b)).unwrap_or_default();
-        let (strings, string_ids): (Vec<HashMap<String, String>>, Vec<HashMap<String, u32>>) =
-            STRING_FILES.iter().filter_map(|p| read(p).map(|b| parse_strings(&b, language))).unzip();
+        // The namespaced files come first, last file first: a key's first hit is then the file that wins.
+        let (strings, string_ids): (Vec<HashMap<String, String>>, Vec<HashMap<String, u32>>) = files
+            .namespaced_strings()
+            .iter()
+            .rev()
+            .map(String::as_str)
+            .chain(STRING_FILES)
+            .filter_map(|p| read(p).map(|b| parse_strings(&b, language)))
+            .unzip();
         let lookup = |key: &str| strings.iter().find_map(|s| s.get(key).cloned());
         let gem_letters: HashMap<ItemCode, String> = read(GEMS)
             .map(|bytes| {
@@ -1964,6 +2006,9 @@ mod tests {
         fn contains(&self, rel: &str) -> bool {
             self.stored.contains(rel) || self.files.contains_key(rel)
         }
+        fn namespaced_strings(&self) -> Vec<String> {
+            namespaced_string_files(self.files.keys().copied())
+        }
     }
 
     fn fixture() -> Fixture {
@@ -2533,6 +2578,93 @@ mod tests {
                 .to_string(),
         );
         f
+    }
+
+    #[test]
+    fn namespaced_string_files_are_one_folder_deep_json_in_sorted_order() {
+        let paths = [
+            "data/local/lng/strings/z_ns/b.json",
+            r"Data\Local\Lng\Strings\Custom_Pack\Zed.JSON",
+            "data/local/lng/strings/z_ns/a.json",
+            "data/local/lng/strings/custom_pack/zed.json",
+            "data/local/lng/strings/ui.json",
+            "data/local/lng/strings/z_ns/notes.txt",
+            "data/local/lng/strings/z_ns/deeper/c.json",
+            "data/local/lng/strings/z_ns/.json",
+            "data/local/lng/strings//d.json",
+            "data/global/excel/z_ns/a.json",
+        ];
+        assert_eq!(
+            namespaced_string_files(paths),
+            [
+                "data/local/lng/strings/custom_pack/zed.json",
+                "data/local/lng/strings/z_ns/a.json",
+                "data/local/lng/strings/z_ns/b.json",
+            ]
+        );
+        assert!(namespaced_string_files(["data/local/lng/strings/ui.json"]).is_empty());
+    }
+
+    #[test]
+    fn namespaced_string_files_replace_retail_names_last_sorted_file_first() {
+        let retail = ItemCatalog::load(&names_fixture(), DEFAULT_LANGUAGE);
+        let mut f = names_fixture();
+        let ns = "data/local/lng/strings/sample_mod";
+        f.files.insert(
+            "data/local/lng/strings/sample_mod/a.json",
+            "\u{feff}[{\"Key\":\"Beast\",\"enUS\":\"Beastly A\"},{\"Key\":\"Beast\",\"enUS\":\"second in file\"},\
+             {\"Key\":\"strap\",\"enUS\":\"Strap A\"},{\"Key\":\"of Health\",\"deDE\":\"nur deutsch\"}]"
+                .to_string(),
+        );
+        f.files.insert(
+            "data/local/lng/strings/sample_mod/z_overrides.json",
+            r#"[{"Key":"Beast","enUS":"Beastly Z"},{"id":20507,"Key":"Runeword1","enUS":"Pledge Z"}]"#.to_string(),
+        );
+        f.files.insert("data/local/lng/strings/sample_mod/broken.json", "[{".to_string());
+        f.files.insert("data/local/lng/strings/sample_mod/readme.txt", r#"[{"Key":"bite","enUS":"no"}]"#.to_string());
+        f.files.insert("data/local/lng/strings/loose.json", r#"[{"Key":"bite","enUS":"no"}]"#.to_string());
+        assert_eq!(f.namespaced_strings().len(), 3, "{ns}");
+        let cat = ItemCatalog::load(&f, DEFAULT_LANGUAGE);
+        let name = |cat: &ItemCatalog, n: u16| cat.rare_affix(n).and_then(|e| e.display_name.clone());
+        assert_eq!(name(&retail, 3).as_deref(), Some("Beast"));
+        assert_eq!(name(&cat, 3).as_deref(), Some("Beastly Z"), "the later file wins, then the retail files");
+        assert_eq!(name(&cat, 2).as_deref(), Some("Strap A"), "a key kept only in ui.json is replaced too");
+        assert_eq!(name(&cat, 1).as_deref(), Some("Bite"), "a top-level file and a non-JSON file are not namespaced");
+        assert_eq!(cat.magic_affix(1).and_then(|e| e.display_name.clone()).as_deref(), Some("of Health"), "no enUS fallback needed");
+        assert_eq!(cat.runeword(20507).and_then(|r| r.display_name.as_deref()), Some("Pledge Z"));
+        assert_eq!(retail.runeword(20507).and_then(|r| r.display_name.as_deref()), Some("Ancients' Pledge"));
+        let german = ItemCatalog::load(&f, "deDE");
+        assert_eq!(german.magic_affix(1).and_then(|e| e.display_name.clone()).as_deref(), Some("nur deutsch"));
+    }
+
+    /// Live parity with the server order; needs `D2R_GAME_FILES` and `D2R_MOD_DIR`.
+    #[test]
+    #[ignore = "needs an installed game and an exported package"]
+    fn live_package_namespaced_files_are_listed_in_the_server_order() {
+        let package = std::path::PathBuf::from(std::env::var_os("D2R_MOD_DIR").expect("D2R_MOD_DIR"));
+        let game = crate::gamefiles::require();
+        let manifest = d2_mod::ModManifest::load_from_file(&package.join("mod.toml")).unwrap();
+        let roots = d2_mod::resolve_asset_overlays([(package.as_path(), &manifest)]).unwrap();
+        game.mount_overlays(&roots).unwrap();
+        let mut expected = Vec::new();
+        for namespace in std::fs::read_dir(package.join("data/local/lng/strings")).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()) {
+            for file in std::fs::read_dir(&namespace).unwrap().map(|e| e.unwrap().path()) {
+                let name = file.file_name().unwrap().to_string_lossy().to_ascii_lowercase();
+                if name.ends_with(".json") {
+                    expected.push(format!("{NAMESPACED_STRINGS}{}/{name}", namespace.file_name().unwrap().to_string_lossy().to_ascii_lowercase()));
+                }
+            }
+        }
+        expected.sort();
+        assert!(!expected.is_empty());
+        assert_eq!(overlay_string_files(game), expected);
+        eprintln!("live namespaced files: {expected:?}");
+        let items = ItemCatalog::load(game, DEFAULT_LANGUAGE);
+        let monsters = crate::monster_catalog::MonsterCatalog::load(game, DEFAULT_LANGUAGE);
+        for file in &expected {
+            assert!(!items.missing().iter().any(|(p, _)| p == file), "{file}");
+            assert!(!monsters.missing().iter().any(|(p, _)| p == file), "{file}");
+        }
     }
 
     #[test]
