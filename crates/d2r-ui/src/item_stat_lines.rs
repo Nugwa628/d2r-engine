@@ -110,6 +110,7 @@ pub struct StatTextRow {
     /// `descpriority` (blank = 0)
     pub priority: i32,
     pub func: Option<u8>,
+    pub desc_val: Option<u8>,
     pub op: Option<u8>,
     /// items: `op param` (`None`: no such column or a blank cell)
     pub op_param: Option<u8>,
@@ -124,6 +125,7 @@ pub struct StatTextRow {
     pub str2: Option<String>,
     pub group: Option<u16>,
     pub group_func: Option<u8>,
+    pub group_val: Option<u8>,
     pub group_pos_key: String,
     pub group_neg_key: String,
     pub group_str2_key: String,
@@ -190,6 +192,7 @@ impl StatText {
         let star = pos("*ID");
         // items: optional, a table without them words no by-level row
         let (op_param, op_base) = (pos("op param"), pos("op base"));
+        let (desc_val, group_val) = (pos("descval"), pos("dgrpval"));
         let text = |k: &str| (!k.is_empty()).then(|| strings.get(k).cloned()).flatten();
         let mut rows = BTreeMap::new();
         for (i, r) in lines.enumerate() {
@@ -208,6 +211,7 @@ impl StatText {
                     op_base: op_base.map(|col| cell(&r, col)).filter(|s| !s.is_empty()).map(str::to_string),
                     priority: c(3).parse().unwrap_or(0),
                     func: c(4).parse().ok(),
+                    desc_val: desc_val.and_then(|col| cell(&r, col).parse().ok()),
                     pos_key: c(5).to_string(),
                     neg_key: c(6).to_string(),
                     str2_key: c(7).to_string(),
@@ -216,6 +220,7 @@ impl StatText {
                     str2: text(c(7)),
                     group: c(8).parse().ok().filter(|g| *g != 0),
                     group_func: c(9).parse().ok(),
+                    group_val: group_val.and_then(|col| cell(&r, col).parse().ok()),
                     group_pos_key: c(10).to_string(),
                     group_neg_key: c(11).to_string(),
                     group_str2_key: c(12).to_string(),
@@ -673,25 +678,65 @@ fn pick<'a>(
     t.map(String::as_str).ok_or(Why::Template)
 }
 
+fn classic_value(func: u8, value: i32) -> Option<(String, bool)> {
+    match func {
+        1 => Some((format!("{value:+}"), false)),
+        2 => Some((format!("{value}%"), false)),
+        3 => Some((value.to_string(), false)),
+        4 => Some((format!("{value:+}%"), false)),
+        6 => Some((format!("{value:+}"), true)),
+        7 => Some((format!("{value}%"), true)),
+        8 => Some((format!("{value:+}%"), true)),
+        9 => Some((value.to_string(), true)),
+        20 => Some((format!("{}%", value.saturating_neg()), false)),
+        21 => Some((value.saturating_neg().to_string(), false)),
+        _ => None,
+    }
+}
+
+fn format_classic(
+    func: u8, desc_val: Option<u8>, template: &str, value: i32, str2_key: &str, str2: Option<&String>,
+) -> Result<String, Why> {
+    if template.is_empty() {
+        return Err(Why::Template);
+    }
+    let (num, append_str2) = classic_value(func, value).ok_or(Why::Func(func))?;
+    let body = match desc_val.unwrap_or(1) {
+        0 => template.to_owned(),
+        2 => format!("{template} {num}"),
+        _ => format!("{num} {template}"),
+    };
+    if append_str2 { with_str2(str2_key, str2, body) } else { Ok(body) }
+}
+
 fn group_line(text: &StatText, members: &[u16], value: i64) -> Result<String, Why> {
     let rows: Vec<&StatTextRow> = members.iter().filter_map(|m| text.get(*m)).collect();
     let first = rows.first().ok_or(Why::NoRow)?;
     let same = |r: &&StatTextRow| {
-        (r.group_func, &r.group_pos_key, &r.group_neg_key, &r.group_str2_key) == (first.group_func, &first.group_pos_key, &first.group_neg_key, &first.group_str2_key)
+        (r.group_func, r.group_val, &r.group_pos_key, &r.group_neg_key, &r.group_str2_key)
+            == (first.group_func, first.group_val, &first.group_pos_key, &first.group_neg_key, &first.group_str2_key)
     };
     if !rows.iter().all(same) {
         return Err(Why::Template);
     }
-    let abs = match first.group_func {
-        Some(19) => false,
-        Some(29) => true,
-        Some(f) => return Err(Why::Func(f)),
-        None => return Err(Why::Template),
-    };
-    let t = pick(&first.group_pos_key, &first.group_neg_key, first.group_pos.as_ref(), first.group_neg.as_ref(), value, abs)?;
-    let shown = if abs { value.saturating_abs() } else { value };
-    let line = format_value(t, int(shown)?).ok_or(Why::Template)?;
-    with_str2(&first.group_str2_key, first.group_str2.as_ref(), line)
+    match first.group_func {
+        Some(f @ (1..=4 | 6..=9 | 20 | 21)) => {
+            let t = pick(&first.group_pos_key, &first.group_neg_key, first.group_pos.as_ref(), first.group_neg.as_ref(), value, true)?;
+            format_classic(f, first.group_val, t, int(value)?, &first.group_str2_key, first.group_str2.as_ref())
+        }
+        Some(19) => {
+            let t = pick(&first.group_pos_key, &first.group_neg_key, first.group_pos.as_ref(), first.group_neg.as_ref(), value, false)?;
+            let line = format_value(t, int(value)?).ok_or(Why::Template)?;
+            with_str2(&first.group_str2_key, first.group_str2.as_ref(), line)
+        }
+        Some(29) => {
+            let t = pick(&first.group_pos_key, &first.group_neg_key, first.group_pos.as_ref(), first.group_neg.as_ref(), value, true)?;
+            let line = format_value(t, int(value.saturating_abs())?).ok_or(Why::Template)?;
+            with_str2(&first.group_str2_key, first.group_str2.as_ref(), line)
+        }
+        Some(f) => Err(Why::Func(f)),
+        None => Err(Why::Template),
+    }
 }
 
 /// items + Round 37: the shown value of an `op` 2..=5 row (module note).
@@ -732,6 +777,9 @@ fn line(text: &StatText, row: &StatTextRow, names: &SkillNames, param: u32, valu
         format_value(t.ok_or(Why::NoName)?, int(value)?).ok_or(Why::Template)
     };
     match row.func {
+        Some(f @ (1..=4 | 6..=9 | 20 | 21)) => {
+            format_classic(f, row.desc_val, template(true)?, int(value)?, &row.str2_key, row.str2.as_ref())
+        }
         Some(5) if extended => {
             // D2MOO D2Client: descfunc 5 scales value by 100 / 128 (e.g. `item_howl` "Hit Causes Monster to Flee %d%%").
             let pct = (value * 100) / 128;
@@ -1545,5 +1593,56 @@ other_base\t301\t\t2\t3\tvitality\t4\t19\tStr\tStr\tPerLvl\t\t\t\t\t
         // a proc whose skill name is missing never prints the raw `%s`
         let lines = snapshot(Some(&text()), &stat_lines(&text(), &names(), &[s(198, (99 << 6) | 7, 10)], true));
         assert!(lines.iter().all(|l| l.starts_with('?') && !l.contains("%s")));
+    }
+
+    #[test]
+    fn classic_descfuncs_format_with_descval_and_groups() {
+        const CLASSIC: &str = "Stat\t*ID\tSave Param Bits\top\top param\top base\tdescpriority\tdescfunc\tdescval\tdescstrpos\tdescstrneg\tdescstr2\tdgrp\tdgrpfunc\tdgrpval\tdgrpstrpos\tdgrpstrneg\tdgrpstr2
+item_lightradius\t89\t\t\t\t\t6\t1\t1\tLight\tLight\t\t\t\t\t\t\t
+game_craftpoints\t368\t\t\t\t\t175\t1\t1\tCraft\tCraft\t\t\t\t\t\t\t
+item_addexperience\t85\t\t\t\t\t11\t4\t1\tExp\tExp\t\t\t\t\t\t\t
+fireresist\t39\t\t\t\t\t36\t4\t2\tFire\tFire\t\t2\t4\t2\tAllRes\tAllRes\t
+poisonresist\t45\t\t\t\t\t34\t4\t2\tPois\tPois\t\t2\t4\t2\tAllRes\tAllRes\t
+item_indesctructible\t152\t\t\t\t\t1\t3\t0\tIndest\tIndest\t\t\t\t\t\t\t
+enemy_res\t333\t\t\t\t\t20\t20\t1\tEnemyFire\tEnemyFire\t\t\t\t\t\t\t
+pois_perlevel\t233\t\t2\t3\tlevel\t33\t7\t2\tPois\tPois\tPerLvl\t\t\t\t\t\t
+";
+        let strs: HashMap<String, String> = [
+            ("Light", "to Light Radius"),
+            ("Craft", "Crafting Points"),
+            ("Exp", "to Experience Gained"),
+            ("Fire", "Fire Resist"),
+            ("Pois", "Poison Resist"),
+            ("AllRes", "All Resists"),
+            ("Indest", "Indestructible"),
+            ("EnemyFire", "to Enemy Fire Resistance"),
+            ("PerLvl", "(Based on Character Level)"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+        let t = StatText::parse(CLASSIC, &strs).unwrap();
+        let src = StatSource::Lists {
+            stats: vec![s(368, 0, 200), s(89, 0, 2), s(85, 0, 5), s(45, 0, 50), s(152, 0, 1), s(333, 0, 15), s(233, 0, 4)],
+            complete: true,
+        };
+        let got = snapshot(Some(&t), &property_lines_with_level(Some(&t), &SkillNames::default(), &src, Some(60)));
+        assert_eq!(
+            got,
+            [
+                "+200 Crafting Points",
+                "Poison Resist +50%",
+                "Poison Resist 30% (Based on Character Level)",
+                "-15% to Enemy Fire Resistance",
+                "+5% to Experience Gained",
+                "+2 to Light Radius",
+                "Indestructible",
+            ]
+        );
+        let group_src = StatSource::Lists { stats: vec![s(39, 0, 25), s(45, 0, 25)], complete: true };
+        assert_eq!(
+            snapshot(Some(&t), &property_lines_with_level(Some(&t), &SkillNames::default(), &group_src, Some(60))),
+            ["All Resists +25%"]
+        );
     }
 }

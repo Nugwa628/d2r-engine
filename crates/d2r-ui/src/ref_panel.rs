@@ -5,7 +5,7 @@
 //! - **State.** [`RefPanelState`] holds the category, query, ranked results (a [`VirtualSearchList`], so a 90 000 entry table draws only the rows in view), the selected entry's wrapped detail lines, its scroll and the Back trail.
 //! - **Draw.** [`RefPanelState::draw`] lays out, takes pointer input and paints; [`RefPanelState::snapshot`] gives the same view as plain data for another renderer.
 use crate::draw::Rect;
-use crate::mod_panel::{paint_button_chrome, paint_close_chrome, paint_window_chrome, PanelScale, PanelTheme};
+use crate::mod_panel::{ellipsized, paint_button_chrome, paint_close_chrome, paint_window_chrome, PanelScale, PanelTheme};
 use crate::search_list::{Key, ListGeometry, RowCtx, SearchBox, VirtualSearchList};
 use crate::text::{HAlign, Style, VAlign};
 use crate::ui::{Input, Ui};
@@ -1252,12 +1252,22 @@ impl RefPanelState {
         let (results, table) = (&self.results, &*self.table);
         let sub = style.color([style.color[0], style.color[1], style.color[2], 0.55]).align(HAlign::Right, VAlign::Center);
         let name_style = style.align(HAlign::Left, VAlign::Center);
+        let col_gap = pad.max(6.);
         self.list.draw(ui, &layout.list, &theme.list, "", style, |ui, ctx: &RowCtx| {
             let Some(e) = results.get(ctx.index as usize).and_then(|&i| table.entry(i)) else { return };
             let r = ctx.rect;
             let inner = Rect::new(r.x + pad * 0.5, r.y, (r.w - pad).max(0.), r.h);
-            ui.text(&e.name, &name_style, Rect::new(inner.x, inner.y, inner.w * 0.64, inner.h));
-            ui.text(&e.subtitle, &sub, Rect::new(inner.x + inner.w * 0.64, inner.y, inner.w * 0.36, inner.h));
+            let cols = fit_list_row(&e.name, &e.subtitle, inner.w, col_gap, &|s| ui.text_width(s, &name_style));
+            let name_rect = Rect::new(inner.x, inner.y, cols.name_w, inner.h);
+            ui.push_clip(name_rect);
+            ui.text(&cols.name, &name_style, name_rect);
+            ui.pop_clip();
+            if !cols.subtitle.is_empty() && cols.sub_w > 0. {
+                let sub_rect = Rect::new(inner.x + cols.sub_x, inner.y, cols.sub_w, inner.h);
+                ui.push_clip(sub_rect);
+                ui.text(&cols.subtitle, &sub, sub_rect);
+                ui.pop_clip();
+            }
         });
         self.paint_detail(ui, layout, style, cur, input.down);
     }
@@ -1343,6 +1353,47 @@ impl RefPanelState {
         let entry = *self.results.get(row as usize)?;
         let e = self.table.entry(entry)?;
         Some(RowView { entry, name: &e.name, subtitle: &e.subtitle, category: self.table.categories.get(e.category as usize).map_or("", |c| c.label.as_str()) })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ListRowCols {
+    name: String,
+    name_w: f32,
+    subtitle: String,
+    sub_x: f32,
+    sub_w: f32,
+}
+
+fn fit_list_row(name: &str, subtitle: &str, inner_w: f32, gap: f32, width: &dyn Fn(&str) -> f32) -> ListRowCols {
+    let inner_w = inner_w.max(0.);
+    if subtitle.is_empty() {
+        return ListRowCols {
+            name: ellipsized(name, inner_w, width),
+            name_w: inner_w,
+            subtitle: String::new(),
+            sub_x: inner_w,
+            sub_w: 0.,
+        };
+    }
+    let gap = gap.max(0.).min(inner_w);
+    let usable = (inner_w - gap).max(0.);
+    let want_name = width(name);
+    let want_sub = width(subtitle);
+    let (name_w, sub_w) = if want_name + want_sub <= usable || want_name <= usable * 0.58 {
+        (want_name, (usable - want_name).max(0.))
+    } else if want_sub <= usable * 0.42 {
+        ((usable - want_sub).max(0.), want_sub)
+    } else {
+        let nw = (usable * 0.58).floor();
+        (nw, (usable - nw).max(0.))
+    };
+    ListRowCols {
+        name: ellipsized(name, name_w, width),
+        name_w,
+        subtitle: ellipsized(subtitle, sub_w, width),
+        sub_x: name_w + gap,
+        sub_w,
     }
 }
 
@@ -2125,5 +2176,33 @@ mod tests {
         assert_eq!(words.len(), 1);
         assert_eq!(t.find_entry("item 00007"), Some(7));
         eprintln!("ref_panel 90k entries ({} bytes): parse {parsed:?}, three searches {searched:?}", text.len());
+    }
+
+    #[test]
+    fn list_row_columns_fit_long_titles_and_subtitles_without_overlap() {
+        let w = |s: &str| s.chars().count() as f32 * 8.;
+        let row_w = 360.;
+        let gap = 10.;
+        for (name, subtitle) in [
+            ("Albrecht's Revenge", "Unique Chain Mail, level 4"),
+            ("Aerin Nexus", "Unique Gnarled Staff, level 100"),
+            ("An Extremely Long Unique Item Name That Exceeds Half The Row", "Unique Ceremonial Two-Handed Battle Axe, level 120"),
+            ("Short", "Unique Very Long Base Item Class Description, level 99"),
+            ("Very Long Entry Title With Tiny Subtitle", "Tier 1"),
+            ("Short", "Brief"),
+        ] {
+            let cols = fit_list_row(name, subtitle, row_w, gap, &w);
+            let name_px = w(&cols.name);
+            let sub_px = w(&cols.subtitle);
+            assert!(name_px <= cols.name_w, "{name:?}: {name_px} > {}", cols.name_w);
+            assert!(sub_px <= cols.sub_w, "{subtitle:?}: {sub_px} > {}", cols.sub_w);
+            assert!(cols.name_w + gap <= cols.sub_x + 0.01, "gap preserved");
+            assert!(cols.sub_x + cols.sub_w <= row_w + 0.01, "row width respected");
+            let sub_left = cols.sub_x + (cols.sub_w - sub_px);
+            assert!(name_px + gap <= sub_left + 0.01, "{name:?} / {subtitle:?}: {name_px} + {gap} > {sub_left}");
+        }
+        let no_sub = fit_list_row("Only A Very Long Title Without Any Subtitle At All", "", row_w, gap, &w);
+        assert!(no_sub.subtitle.is_empty());
+        assert!(w(&no_sub.name) <= row_w);
     }
 }

@@ -896,7 +896,7 @@ fn paint_row(ui: &mut Ui, ctx: &RowCtx, row: Option<&PanelRow>, style: &Style, t
 }
 
 /// `text` cut to the longest prefix that, with "...", fits `room`; text that fits is returned whole.
-fn ellipsized(text: &str, room: f32, width: &dyn Fn(&str) -> f32) -> String {
+pub(crate) fn ellipsized(text: &str, room: f32, width: &dyn Fn(&str) -> f32) -> String {
     if width(text) <= room {
         return text.to_string();
     }
