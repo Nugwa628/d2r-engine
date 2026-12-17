@@ -1062,6 +1062,8 @@ pub struct StatBookLayout {
     pub line_h: f32,
     /// the All Stats search field, rows and scroll bar
     pub list: ListGeometry,
+    /// The tabs and the body are the host's own themed art: it draws the tab labels and the page stone, the book only the rows.
+    pub themed: bool,
 }
 
 impl StatBookLayout {
@@ -1078,6 +1080,27 @@ impl StatBookLayout {
             body,
             line_h: line_h.max(1.),
             list: ListGeometry::new(body, line_h, true),
+            themed: false,
+        }
+    }
+
+    /// The layout over a themed panel's own folder `tabs` and page `stone`: rows lie inside the stone, one frame margin in.
+    pub fn themed(panel: Rect, tabs: Vec<Rect>, stone: Rect, line_h: f32) -> Self {
+        let line_h = line_h.max(1.);
+        let margin = (line_h * 0.6).min(stone.w * 0.25).min(stone.h * 0.25);
+        let body = Rect::new(stone.x + margin, stone.y + margin, stone.w - 2. * margin, stone.h - 2. * margin);
+        let tab_strip = tabs.iter().copied().reduce(|a, b| {
+            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+            Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
+        });
+        StatBookLayout {
+            panel,
+            tab_strip: tab_strip.unwrap_or(Rect::new(panel.x, panel.y, 0., 0.)),
+            tabs,
+            body,
+            line_h,
+            list: ListGeometry::new(body, line_h, true),
+            themed: true,
         }
     }
 
@@ -1303,6 +1326,10 @@ impl StatBookState {
     pub fn view(&self) -> BookView {
         self.tabs.view()
     }
+    /// The selected tab and page body the themed character panel shows (see [`crate::character_panel::CharacterPanel::set_book_chrome`]).
+    pub fn chrome(&self) -> crate::character_panel::BookChrome {
+        crate::character_panel::BookChrome { selected_tab: self.tabs.current.max(0) as usize, page_body: self.view() != BookView::Sheet }
+    }
     pub fn is_open(&self) -> bool {
         self.open
     }
@@ -1360,6 +1387,11 @@ impl StatBookState {
     /// The layout of the panel in `panel` for this book's tab count.
     pub fn layout(&self, panel: Rect, tab_h: f32, line_h: f32) -> StatBookLayout {
         StatBookLayout::new(panel, self.tabs.count() as usize, tab_h, line_h)
+    }
+
+    /// The layout over a themed panel's folder `tabs` and page `stone`; `None` when the panel's tab count is not this book's.
+    pub fn layout_themed(&self, panel: Rect, tabs: Vec<Rect>, stone: Rect, line_h: f32) -> Option<StatBookLayout> {
+        (tabs.len() == self.tabs.count() as usize).then(|| StatBookLayout::themed(panel, tabs, stone, line_h))
     }
 
     // ---- tabs
@@ -2299,5 +2331,35 @@ mod tests {
         s.set(7, 120).set_text("g", "Lebenskraft");
         st.refresh(&s);
         assert_eq!(texts(&st), ["Lebenskraft", "120 HP"]);
+    }
+
+    #[test]
+    fn a_themed_layout_takes_the_panels_own_tabs_and_keeps_the_rows_inside_the_stone() {
+        let state = StatBookState::new(Book::parse(SAMPLE));
+        let count = state.tabs().count() as usize;
+        let tabs: Vec<Rect> = (0..count).map(|i| Rect::new(60. + 110. * i as f32, 20., 100., 40.)).collect();
+        let stone = Rect::new(50., 300., 600., 400.);
+        let panel = Rect::new(40., 0., 640., 720.);
+        let layout = state.layout_themed(panel, tabs.clone(), stone, 20.).expect("one art tab per book tab");
+        assert!(layout.themed && layout.tabs == tabs);
+        assert_eq!(layout.tab_at([65., 30.]), Some(0));
+        assert_eq!(layout.tab_at([60. + 110. * (count - 1) as f32 + 5., 30.]), Some(count as i32 - 1));
+        assert_eq!(layout.tab_at([60. + 105., 30.]), None, "the gap between two tabs is no tab");
+        assert!(layout.tab_strip.contains([65., 30.]) && layout.tab_strip.bottom() == 60.);
+        let inner = layout.body;
+        assert!(inner.x > stone.x && inner.y > stone.y && inner.right() < stone.right() && inner.bottom() < stone.bottom(), "{inner:?}");
+        assert!(layout.line_capacity() >= 10 && layout.line_rect(0).y >= stone.y);
+        assert!(state.layout_themed(panel, tabs[1..].to_vec(), stone, 20.).is_none(), "a tab count the book does not have falls back to its own strip");
+        assert!(!state.layout(panel, 24., 20.).themed);
+    }
+
+    #[test]
+    fn the_chrome_follows_the_tab_and_covers_the_sheet_only_off_the_sheet_tab() {
+        let mut state = StatBookState::new(Book::parse(SAMPLE));
+        assert_eq!((state.chrome().selected_tab, state.chrome().page_body), (0, false));
+        state.select_tab(1);
+        assert_eq!((state.chrome().selected_tab, state.chrome().page_body), (1, true));
+        state.select_tab(state.tabs().all_stats());
+        assert_eq!((state.chrome().selected_tab, state.chrome().page_body), (state.tabs().all_stats() as usize, true));
     }
 }

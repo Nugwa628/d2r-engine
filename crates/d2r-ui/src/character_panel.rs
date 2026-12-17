@@ -292,6 +292,8 @@ pub struct PanelWidget {
     pub alt_style: Option<Style>,
     /// `spacing.leading` of `style` / `altStyle` (default 1)
     pub leading: [f32; 2],
+    /// The layout's start state: the widget's own `visible` flag (default true) and those of the groups above it.
+    pub visible: bool,
 }
 
 impl PanelWidget {
@@ -368,11 +370,11 @@ impl CharacterPanelLayout {
             errors: Vec::new(),
         };
         let mut seen = BTreeMap::new();
-        out.collect(root, "", LRect { x: 0., y: 0., w: rect.w, h: rect.h }, profile, &mut seen);
+        out.collect(root, "", LRect { x: 0., y: 0., w: rect.w, h: rect.h }, true, profile, &mut seen);
         Ok(out)
     }
 
-    fn collect(&mut self, node: WidgetNode<'_>, prefix: &str, parent: LRect, profile: &Profile, seen: &mut BTreeMap<String, usize>) {
+    fn collect(&mut self, node: WidgetNode<'_>, prefix: &str, parent: LRect, parent_visible: bool, profile: &Profile, seen: &mut BTreeMap<String, usize>) {
         for child in node.children() {
             let child = match child {
                 Ok(c) => c,
@@ -403,6 +405,7 @@ impl CharacterPanelLayout {
             };
             let leading = |v: Option<&Value>| jsonc::num(v.and_then(|s| s.get("spacing")).and_then(|s| s.get("leading"))).unwrap_or(1.);
             let alt = (fields.get("useAltStyleIfDoesntFit").and_then(Value::as_bool) == Some(true)).then(|| style_value("altStyle")).flatten();
+            let visible = parent_visible && fields.get("visible").and_then(Value::as_bool) != Some(false);
             let widget = PanelWidget {
                 path: path.clone(),
                 kind: child.kind().to_string(),
@@ -411,9 +414,10 @@ impl CharacterPanelLayout {
                 alt_style: alt.map(styled),
                 leading: [leading(style_value("style")), leading(alt)],
                 fields,
+                visible,
             };
             self.widgets.push(widget);
-            self.collect(child, &path, rect, profile, seen);
+            self.collect(child, &path, rect, visible, profile, seen);
         }
     }
 
@@ -627,11 +631,40 @@ impl PanelPointer {
     }
 }
 
+/// What the stat book changes in the installed layout's widgets while its tabs are shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BookChrome {
+    /// The folder tab whose selected-tab gem and label show (0 = the sheet).
+    pub selected_tab: usize,
+    /// Whether the page body (`SbPageBody`) covers the sheet: a themed page or All Stats is showing.
+    pub page_body: bool,
+}
+
+/// The stat book's places in the installed layout, in output pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BookArt {
+    /// One rectangle per `SbTab<i>` folder tab.
+    pub tabs: Vec<Rect>,
+    /// The stone page body under the header.
+    pub body: Rect,
+}
+
+const PAGE_BODY: &str = "SbPageBody";
+
+/// The tab index of a selected-tab overlay (`SbTab<i>Selected`, `SbTab<i>SelectedLabel`), by widget name.
+fn selected_tab_overlay(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("SbTab")?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let (index, tail) = rest.split_at(digits);
+    matches!(tail, "Selected" | "SelectedLabel").then(|| index.parse().ok()).flatten()
+}
+
 /// Open state of the panel (the product decides when it opens: the game's character panel key).
 #[derive(Default)]
 pub struct CharacterPanel {
     open: bool,
     pointer: PanelPointer,
+    chrome: Option<BookChrome>,
 }
 
 impl CharacterPanel {
@@ -646,6 +679,37 @@ impl CharacterPanel {
     }
     pub fn toggle(&mut self) {
         self.set_open(!self.open);
+    }
+
+    /// Sets which stat book widgets show (`None`: the layout's own start state, the sheet).
+    pub fn set_book_chrome(&mut self, chrome: Option<BookChrome>) {
+        self.chrome = chrome;
+    }
+
+    /// Whether `w` is drawn: the layout's `visible` flags (groups included), with the stat book's selected tab and page body on top.
+    fn shows(&self, w: &PanelWidget) -> bool {
+        let Some(chrome) = self.chrome else { return w.visible };
+        let name = w.base_path().rsplit('/').next().unwrap_or_default();
+        if name == PAGE_BODY {
+            return chrome.page_body;
+        }
+        selected_tab_overlay(name).map_or(w.visible, |tab| tab == chrome.selected_tab)
+    }
+
+    /// The folder tabs and page body the installed layout draws for the stat book; `None` when the layout has no
+    /// `SbTab0` or its page body sprite is missing (the plain game sheet).
+    pub fn book_art(ui: &Ui<'_>, layout: &CharacterPanelLayout) -> Option<BookArt> {
+        let o = Self::origin(ui, layout);
+        let s = ui.scale * layout.panel_scale;
+        let px = |r: LRect| Rect::new(o[0] + r.x * s, o[1] + r.y * s, r.w * s, r.h * s);
+        let mut tabs = Vec::new();
+        while let Some(label) = layout.widget(&format!("StatBookTabs/SbTab{}SelectedLabel", tabs.len())) {
+            tabs.push(px(label.rect));
+        }
+        let body = layout.widget(&format!("StatBookTabs/{PAGE_BODY}")).or_else(|| layout.widget(PAGE_BODY))?;
+        let sheet = ui.sheet(body.str("filename")?)?;
+        let at = px(body.rect);
+        (!tabs.is_empty()).then(|| BookArt { tabs, body: Rect::new(at.x, at.y, sheet.frame_w as f32 * s, sheet.h as f32 * s) })
     }
 
     /// Disarm the previous gesture and hover before the next draw, while keeping the panel open.
@@ -701,6 +765,9 @@ impl CharacterPanel {
         let value_tips_on = charsheet_value_tips_on();
         let level_up = sheet.stat_points.is_some_and(|p| p > 0);
         for w in &layout.widgets {
+            if !self.shows(w) {
+                continue;
+            }
             let r = px(w.rect);
             let wid = id(&["character_panel", &w.path]);
             match w.kind.as_str() {
@@ -946,6 +1013,61 @@ mod tests {
         assert_eq!(paths, ["separator", "separator#1"]);
         let missing = l.missing_value_boxes();
         assert!(missing.contains(&"FireText") && !missing.contains(&"StrengthStat") && !missing.contains(&"CurrentHP"));
+    }
+
+    fn book_layout_tree() -> CharacterPanelLayout {
+        let rect = |x, y, w, h| json!({"x": x, "y": y, "width": w, "height": h});
+        let node = |kind: &str, name: &str, fields: Value, children: Vec<Value>| json!({"type": kind, "name": name, "fields": fields, "children": children});
+        let tab = |i: usize, selected: bool| vec![
+            node("ImageWidget", &format!("SbTab{i}Selected"), json!({"rect": rect(60 * i, 10, 0, 0), "filename": "gem", "visible": selected}), vec![]),
+            node("TextBoxWidget", &format!("SbTab{i}SelectedLabel"), json!({"rect": rect(60 * i, 10, 50, 20), "text": "T", "visible": selected}), vec![]),
+        ];
+        let tabs: Vec<Value> = [tab(0, true), tab(1, false)].concat();
+        let tree = json!({
+            "type": "CharacterStatsPanel",
+            "fields": {"anchor": {"x": 0, "y": 0}, "rect": rect(0, 0, 400, 400)},
+            "children": [
+                node("TextBoxWidget", "CharacterName", json!({}), vec![]),
+                node("Widget", "StatBookTabs", json!({"rect": rect(0, 0, 0, 0)}), tabs),
+                node("ImageWidget", "SbPageBody", json!({"rect": rect(5, 100, 0, 0), "filename": "stone", "visible": false}), vec![]),
+                node("Widget", "StatBookAll", json!({"visible": false}), vec![node("TextBoxWidget", "SbSearchLabel", json!({"visible": true}), vec![])]),
+            ]
+        });
+        CharacterPanelLayout::from_tree(&tree, &Profile::from_value(json!({}))).unwrap()
+    }
+
+    #[test]
+    fn a_widget_is_visible_unless_it_or_a_group_above_it_says_otherwise() {
+        let l = book_layout_tree();
+        let visible = |path: &str| l.widget(path).unwrap().visible;
+        assert!(visible("CharacterName") && visible("StatBookTabs") && visible("StatBookTabs/SbTab0Selected"));
+        assert!(!visible("StatBookTabs/SbTab1Selected") && !visible("SbPageBody") && !visible("StatBookAll"));
+        assert!(!visible("StatBookAll/SbSearchLabel"), "a child of a hidden group stays hidden whatever its own flag says");
+    }
+
+    #[test]
+    fn the_stat_book_chrome_picks_the_selected_tab_and_the_page_body() {
+        let l = book_layout_tree();
+        let mut panel = CharacterPanel::default();
+        let shown = |panel: &CharacterPanel| -> Vec<&str> { l.widgets.iter().filter(|w| panel.shows(w)).map(|w| w.path.as_str()).collect() };
+        let start = shown(&panel);
+        assert!(start.contains(&"StatBookTabs/SbTab0Selected") && !start.contains(&"StatBookTabs/SbTab1SelectedLabel") && !start.contains(&"SbPageBody"), "{start:?}");
+        panel.set_book_chrome(Some(BookChrome { selected_tab: 1, page_body: true }));
+        let page = shown(&panel);
+        assert!(page.contains(&"StatBookTabs/SbTab1Selected") && page.contains(&"StatBookTabs/SbTab1SelectedLabel"), "{page:?}");
+        assert!(!page.contains(&"StatBookTabs/SbTab0Selected") && !page.contains(&"StatBookTabs/SbTab0SelectedLabel"), "{page:?}");
+        assert!(page.contains(&"SbPageBody") && !page.contains(&"StatBookAll/SbSearchLabel"), "{page:?}");
+        panel.set_book_chrome(Some(BookChrome { selected_tab: 0, page_body: false }));
+        assert!(!shown(&panel).contains(&"SbPageBody"));
+    }
+
+    #[test]
+    fn selected_tab_overlays_are_found_by_name() {
+        assert_eq!(selected_tab_overlay("SbTab0Selected"), Some(0));
+        assert_eq!(selected_tab_overlay("SbTab12SelectedLabel"), Some(12));
+        assert_eq!(selected_tab_overlay("SbTab3"), None);
+        assert_eq!(selected_tab_overlay("SbTabSelected"), None);
+        assert_eq!(selected_tab_overlay("SbPageBody"), None);
     }
 
     #[test]

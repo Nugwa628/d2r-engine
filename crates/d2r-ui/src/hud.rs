@@ -121,6 +121,14 @@ pub fn top_right_line(ui: &mut Ui, line_index: usize, text: &str) {
     ui.text(text, &style, Rect::new(0., o[1], o[0].max(0.), h));
 }
 
+/// The place of top-right info line `line_index` for HUD layers anchored to the automap info block: the top-left corner is
+/// the right end of the lines (right-aligned text ends there) and the height one line pitch.
+pub fn top_right_line_rect(ui: &Ui, line_index: usize) -> Rect {
+    let stack = info_stack(ui);
+    let o = ui.anchored(stack.anchor, [stack.right, stack.top + (line_index as f32) * stack.pitch]);
+    Rect::new(o[0], o[1], 0., ui.px(stack.pitch))
+}
+
 /// Draws the clock text at the game's place (see the module notes).
 pub fn clock(ui: &mut Ui, text: &str) {
     top_right_line(ui, 0, text);
@@ -355,6 +363,22 @@ mod tests {
         }
         let near = |got: u32, want: f32, tol: f32| (got as f32 - want).abs() <= tol;
         assert!(near(x1, 1891., 2.) && near(y0, 40., 2.) && near(y1, 51., 2.) && near(x0, 1820., 3.), "clock glyphs {:?}", (x0, y0, x1, y1));
+    }
+
+    #[test]
+    fn the_info_line_place_sits_at_the_right_end_of_the_clock_line_and_steps_by_the_pitch() {
+        use crate::{assets::{Assets, GameReader}, text::Fonts, ui::{Input, UiState}};
+        let reader = GameReader::new().expect("installed game files (D2R_GAME_FILES)");
+        let assets = Assets::load(Box::new(reader)).unwrap();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut st = UiState::default();
+        let input = Input { cursor: [-1., -1.], ..Default::default() };
+        let ui = Ui::new(&assets, &mut fonts, &input, &mut st, 1920, 1080);
+        let (clock_line, next) = (top_right_line_rect(&ui, 0), top_right_line_rect(&ui, 2));
+        assert_eq!(clock_line.w, 0., "the corner is a point: right-aligned text ends at it");
+        assert!((1840.0..1920.).contains(&clock_line.x), "the clock text ends inside the info text's right margin: {clock_line:?}");
+        assert!(clock_line.y > 0. && clock_line.h > 0.);
+        assert_eq!((next.x, next.y - clock_line.y), (clock_line.x, 2. * clock_line.h), "later lines step down by one pitch");
     }
 
     #[test]
