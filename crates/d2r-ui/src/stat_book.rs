@@ -454,6 +454,16 @@ impl Book {
         book
     }
 
+    /// The book of a mod's `statbook.txt` (a pure parse a host can run off the UI thread); a missing, unparsable or page-less text gives the plain book and the reason.
+    pub fn from_mod_text(text: Option<&str>) -> (Book, Option<ParseError>) {
+        let Some(text) = text else { return (Book::plain(), None) };
+        match Book::parse_strict(text) {
+            Ok(book) if !book.pages.is_empty() => (book, None),
+            Ok(_) => (Book::plain(), Some(ParseError { line: 1, what: "the book has no page" })),
+            Err(e) => (Book::plain(), Some(e)),
+        }
+    }
+
     /// The embedded plain game book.
     pub fn plain() -> Book {
         Book::parse(DEFAULT_BOOK)
@@ -1252,12 +1262,8 @@ impl StatBookState {
 
     /// The panel over a mod's `statbook.txt`; a missing, unparsable or page-less book gives the plain book and the reason.
     pub fn from_mod_text(text: Option<&str>) -> (Self, Option<ParseError>) {
-        let Some(text) = text else { return (Self::plain(), None) };
-        match Book::parse_strict(text) {
-            Ok(book) if !book.pages.is_empty() => (Self::new(book), None),
-            Ok(_) => (Self::plain(), Some(ParseError { line: 1, what: "the book has no page" })),
-            Err(e) => (Self::plain(), Some(e)),
-        }
+        let (book, err) = Book::from_mod_text(text);
+        (Self::new(book), err)
     }
 
     /// Replaces the book with a parsed text; on an error the current book stays.

@@ -23,6 +23,14 @@ pub const WHEEL_LINES: i32 = 3;
 pub const QUERY_MAX_CHARS: usize = 64;
 /// Label of the "every category" choice until [`RefPanelState::set_all_label`] changes it.
 pub const DEFAULT_ALL_LABEL: &str = "All";
+/// Most wrapped lines one entry shows; a longer entry ends in a truncation notice.
+pub const MAX_DETAIL_LINES: usize = 1024;
+/// The line that ends a truncated entry.
+pub const TRUNCATION_NOTICE: &str = "[Entry truncated: display limit reached]";
+/// Wrapped entries the panel keeps by (entry, wrap width).
+const WRAP_CACHE_ENTRIES: usize = 16;
+/// Bytes counted for an entry, a line or a link beyond its text.
+const ITEM_OVERHEAD: usize = 64;
 /// First characters of a colour code in text: `ÿc` (as in the game's strings) or `§c`, then the code character.
 const COLOUR_LEADS: [char; 2] = ['\u{ff}', '\u{a7}'];
 
@@ -130,31 +138,37 @@ pub struct RefSpan {
     pub colour: RefColour,
 }
 
+/// `text` cut at its colour codes (`ÿc4`, `§c4`) into borrowed runs; `base` colours the text before the first code. A lead without a known code stays literal text.
+fn colour_runs(text: &str, base: RefColour) -> Vec<(&str, RefColour)> {
+    let mut runs = Vec::new();
+    let (mut start, mut colour) = (0usize, base);
+    let mut it = text.char_indices();
+    while let Some((i, ch)) = it.next() {
+        if !COLOUR_LEADS.contains(&ch) {
+            continue;
+        }
+        let mut ahead = it.clone();
+        if ahead.next().map(|(_, c)| c) != Some('c') {
+            continue;
+        }
+        let Some((ci, code)) = ahead.next() else { continue };
+        let Some(next) = RefColour::from_code(code) else { continue };
+        if start < i {
+            runs.push((&text[start..i], colour));
+        }
+        colour = next;
+        start = ci + code.len_utf8();
+        it = ahead;
+    }
+    if start < text.len() || runs.is_empty() {
+        runs.push((&text[start..], colour));
+    }
+    runs
+}
+
 /// Splits `text` at its colour codes (`ÿc4`, `§c4`); `base` colours the text before the first code. A lead without a known code stays literal text.
 pub fn colour_spans(text: &str, base: RefColour) -> Vec<RefSpan> {
-    let mut spans = Vec::new();
-    let (mut cur, mut colour) = (String::new(), base);
-    let mut it = text.chars().peekable();
-    while let Some(ch) = it.next() {
-        if COLOUR_LEADS.contains(&ch) {
-            let mut ahead = it.clone();
-            if ahead.next() == Some('c') {
-                if let Some(next) = ahead.next().and_then(RefColour::from_code) {
-                    if !cur.is_empty() {
-                        spans.push(RefSpan { text: std::mem::take(&mut cur), colour });
-                    }
-                    colour = next;
-                    it = ahead;
-                    continue;
-                }
-            }
-        }
-        cur.push(ch);
-    }
-    if !cur.is_empty() || spans.is_empty() {
-        spans.push(RefSpan { text: cur, colour });
-    }
-    spans
+    colour_runs(text, base).into_iter().map(|(t, colour)| RefSpan { text: t.to_owned(), colour }).collect()
 }
 
 // Table
@@ -200,6 +214,10 @@ pub struct TableDiagnostics {
     pub bad_lines: u32,
     /// `L` lines whose colour was unknown (kept as white).
     pub unknown_colours: u32,
+    /// `L` and `K` lines dropped for passing a per-entry limit ([`ParseLimits`]).
+    pub limited_lines: u32,
+    /// Why parsing stopped early at a table-wide limit ([`ParseLimits`]); the table holds what was read before.
+    pub truncated: Option<String>,
     /// The first skipped line or unknown colour, as `line n: reason`.
     pub problem: Option<String>,
 }
@@ -213,6 +231,40 @@ impl TableDiagnostics {
     fn bad(&mut self, line_no: u32, reason: &str) {
         self.bad_lines += 1;
         self.note(line_no, reason);
+    }
+    fn limited(&mut self, line_no: u32, reason: &str) {
+        self.limited_lines += 1;
+        self.note(line_no, reason);
+    }
+    fn stop(&mut self, line_no: u32, reason: &str) {
+        self.truncated = Some(format!("line {line_no}: {reason}"));
+        self.note(line_no, reason);
+    }
+}
+
+/// The caps [`RefTable::parse_with`] keeps a table inside, so no input makes the parse allocate without bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParseLimits {
+    pub max_categories: usize,
+    pub max_entries: usize,
+    /// Bytes of one entry's name, subtitle, search text, lines and links together.
+    pub max_entry_bytes: usize,
+    pub max_entry_lines: usize,
+    pub max_entry_links: usize,
+    /// Bytes the whole parsed table may hold (every retained string, with copies the lookups keep).
+    pub max_total_bytes: usize,
+}
+
+impl Default for ParseLimits {
+    fn default() -> Self {
+        ParseLimits {
+            max_categories: 512,
+            max_entries: 200_000,
+            max_entry_bytes: 32 * 1024,
+            max_entry_lines: 512,
+            max_entry_links: 128,
+            max_total_bytes: 48 * 1024 * 1024,
+        }
     }
 }
 
@@ -267,6 +319,8 @@ pub struct RefTable {
     pub categories: Vec<RefCategory>,
     pub entries: Vec<RefEntry>,
     pub diagnostics: TableDiagnostics,
+    /// Bytes the parse counted against [`ParseLimits::max_total_bytes`]: what the table retains, for a host budgeting several tables.
+    pub retained_bytes: usize,
     category_entries: Vec<Vec<u32>>,
     by_name: HashMap<String, u32>,
     by_folded: HashMap<String, u32>,
@@ -297,12 +351,19 @@ impl RefTable {
     /// ```
     ///
     /// A bad line is skipped and counted in [`RefTable::diagnostics`]; the table is unusable without the format line, a category or an entry.
+    /// Keeps to [`ParseLimits::default`] (past-cap lines dropped or the parse stopped, reported in the diagnostics).
     pub fn parse(text: &str) -> Result<Self, TableError> {
+        Self::parse_with(text, &ParseLimits::default())
+    }
+
+    /// [`RefTable::parse`] with explicit [`ParseLimits`].
+    pub fn parse_with(text: &str, limits: &ParseLimits) -> Result<Self, TableError> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut t = RefTable::default();
         let mut cat_ids: HashMap<String, u32> = HashMap::new();
         let mut header = false;
         let mut current: Option<usize> = None;
+        let (mut total_bytes, mut entry_bytes) = (0usize, 0usize);
         let mut line_no = 0u32;
         for raw in text.split('\n') {
             line_no += 1;
@@ -328,7 +389,13 @@ impl RefTable {
                         t.diagnostics.bad(line_no, "C needs an id and a label");
                     } else if cat_ids.contains_key(f[1]) {
                         t.diagnostics.bad(line_no, "category declared twice");
+                    } else if t.categories.len() >= limits.max_categories {
+                        t.diagnostics.limited(line_no, "too many categories");
+                    } else if total_bytes + f[1].len() + f[2].len() + ITEM_OVERHEAD > limits.max_total_bytes {
+                        t.diagnostics.stop(line_no, "table size limit reached");
+                        break;
                     } else {
+                        total_bytes += f[1].len() + f[2].len() + ITEM_OVERHEAD;
                         cat_ids.insert(f[1].to_owned(), t.categories.len() as u32);
                         t.categories.push(RefCategory { id: f[1].to_owned(), label: f[2].to_owned() });
                         t.category_entries.push(Vec::new());
@@ -344,6 +411,22 @@ impl RefTable {
                         t.diagnostics.bad(line_no, "E with an undeclared category");
                         continue;
                     };
+                    if t.entries.len() >= limits.max_entries {
+                        t.diagnostics.stop(line_no, "entry count limit reached");
+                        break;
+                    }
+                    let fixed = f[2].len() + f[3].len() + f[4].len();
+                    if fixed > limits.max_entry_bytes {
+                        t.diagnostics.limited(line_no, "E is larger than the entry size limit");
+                        continue;
+                    }
+                    let cost = 4 * f[2].len() + f[3].len() + f[4].len() + ITEM_OVERHEAD;
+                    if total_bytes + cost > limits.max_total_bytes {
+                        t.diagnostics.stop(line_no, "table size limit reached");
+                        break;
+                    }
+                    total_bytes += cost;
+                    entry_bytes = fixed;
                     let id = t.entries.len() as u32;
                     let folded = f[2].to_lowercase();
                     t.by_name.entry(f[2].to_owned()).or_insert(id);
@@ -361,7 +444,16 @@ impl RefTable {
                     current = Some(id as usize);
                 }
                 "L" => match (n, current) {
+                    (3, Some(e)) if t.entries[e].lines.len() >= limits.max_entry_lines || entry_bytes + f[2].len() > limits.max_entry_bytes => {
+                        t.diagnostics.limited(line_no, "entry line limit reached");
+                    }
+                    (3, Some(_)) if total_bytes + f[2].len() + ITEM_OVERHEAD > limits.max_total_bytes => {
+                        t.diagnostics.stop(line_no, "table size limit reached");
+                        break;
+                    }
                     (3, Some(e)) => {
+                        total_bytes += f[2].len() + ITEM_OVERHEAD;
+                        entry_bytes += f[2].len();
                         let colour = RefColour::from_name(f[1]).unwrap_or_else(|| {
                             t.diagnostics.unknown_colours += 1;
                             t.diagnostics.note(line_no, "unknown colour");
@@ -373,7 +465,18 @@ impl RefTable {
                     _ => t.diagnostics.bad(line_no, "L needs a colour and a text"),
                 },
                 "K" => match (n, current) {
-                    (2, Some(e)) if !f[1].is_empty() => t.entries[e].links.push(f[1].to_owned()),
+                    (2, Some(e)) if !f[1].is_empty() && (t.entries[e].links.len() >= limits.max_entry_links || entry_bytes + f[1].len() > limits.max_entry_bytes) => {
+                        t.diagnostics.limited(line_no, "entry link limit reached");
+                    }
+                    (2, Some(_)) if !f[1].is_empty() && total_bytes + f[1].len() + ITEM_OVERHEAD > limits.max_total_bytes => {
+                        t.diagnostics.stop(line_no, "table size limit reached");
+                        break;
+                    }
+                    (2, Some(e)) if !f[1].is_empty() => {
+                        total_bytes += f[1].len() + ITEM_OVERHEAD;
+                        entry_bytes += f[1].len();
+                        t.entries[e].links.push(f[1].to_owned());
+                    }
                     (2, None) => t.diagnostics.bad(line_no, "K without an entry"),
                     _ => t.diagnostics.bad(line_no, "K needs a target name"),
                 },
@@ -384,6 +487,7 @@ impl RefTable {
                 }
             }
         }
+        t.retained_bytes = total_bytes;
         if !header {
             Err(TableError::NoFormatLine)
         } else if t.categories.is_empty() {
@@ -462,79 +566,168 @@ impl DetailLine {
     }
 }
 
+/// One space-free piece of a word, borrowed from the text; `glued` pieces continue the word before them (a colour code sat inside it).
+struct Piece<'a> {
+    text: &'a str,
+    colour: RefColour,
+    chars: usize,
+    glued: bool,
+}
+
+/// The wrapped line being built: spans of equal colour merge, `chars` counts its characters.
+#[derive(Default)]
+struct LineBuf {
+    spans: Vec<RefSpan>,
+    chars: usize,
+}
+
+impl LineBuf {
+    fn push(&mut self, text: &str, colour: RefColour, chars: usize) {
+        match self.spans.last_mut() {
+            Some(last) if last.colour == colour => last.text.push_str(text),
+            _ => self.spans.push(RefSpan { text: text.to_owned(), colour }),
+        }
+        self.chars += chars;
+    }
+
+    fn finish(self) -> Vec<RefSpan> {
+        if self.spans.is_empty() {
+            vec![RefSpan { text: String::new(), colour: RefColour::White }]
+        } else {
+            self.spans
+        }
+    }
+}
+
+fn word_pieces(text: &str, base: RefColour) -> Vec<Piece<'_>> {
+    let mut pieces = Vec::new();
+    let mut in_word = false;
+    for (run, colour) in colour_runs(text, base) {
+        for (n, part) in run.split(' ').enumerate() {
+            if n > 0 {
+                in_word = false;
+            }
+            if !part.is_empty() {
+                pieces.push(Piece { text: part, colour, chars: part.chars().count(), glued: in_word });
+                in_word = true;
+            }
+        }
+    }
+    pieces
+}
+
+/// Moves `n` characters off the front of `word` (from piece `*pi`, byte `*off` into it) onto `line`.
+fn take_chars(word: &[Piece<'_>], pi: &mut usize, off: &mut usize, mut n: usize, line: &mut LineBuf) {
+    while n > 0 && *pi < word.len() {
+        let piece = &word[*pi];
+        let rest = &piece.text[*off..];
+        match rest.char_indices().nth(n) {
+            Some((cut, _)) => {
+                line.push(&rest[..cut], piece.colour, n);
+                *off += cut;
+                return;
+            }
+            None => {
+                let have = rest.chars().count();
+                line.push(rest, piece.colour, have);
+                n -= have;
+                *pi += 1;
+                *off = 0;
+            }
+        }
+    }
+}
+
 /// Wraps `text` to lines of at most `width` characters (0 reads as 1), keeping colour codes across the breaks. Breaks at spaces (runs fold into one); a word longer than a
 /// line is split; an empty text stays one empty line.
 pub fn wrap_line(text: &str, base: RefColour, width: usize) -> Vec<Vec<RefSpan>> {
+    wrap_line_limited(text, base, width, usize::MAX).0
+}
+
+/// [`wrap_line`] stopping at `max_lines` lines; the flag says whether text was left out.
+fn wrap_line_limited(text: &str, base: RefColour, width: usize, max_lines: usize) -> (Vec<Vec<RefSpan>>, bool) {
     let width = width.max(1);
-    let chars: Vec<(char, RefColour)> = colour_spans(text, base).into_iter().flat_map(|s| {
-            let colour = s.colour;
-            s.text.chars().map(|c| (c, colour)).collect::<Vec<_>>()
-        }).collect();
-    let mut out: Vec<Vec<(char, RefColour)>> = Vec::new();
-    let mut cur: Vec<(char, RefColour)> = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        while i < chars.len() && chars[i].0 == ' ' {
-            i += 1;
+    let pieces = word_pieces(text, base);
+    let mut out: Vec<Vec<RefSpan>> = Vec::new();
+    let mut cur = LineBuf::default();
+    let mut a = 0;
+    while a < pieces.len() {
+        let mut b = a + 1;
+        while b < pieces.len() && pieces[b].glued {
+            b += 1;
         }
-        let start = i;
-        while i < chars.len() && chars[i].0 != ' ' {
-            i += 1;
-        }
-        if start == i {
-            break;
-        }
-        let mut word = &chars[start..i];
-        if !cur.is_empty() && cur.len() + 1 + word.len() <= width {
-            cur.push((' ', word[0].1));
-            cur.extend_from_slice(word);
+        let word = &pieces[a..b];
+        a = b;
+        let word_chars: usize = word.iter().map(|p| p.chars).sum();
+        if cur.chars > 0 && cur.chars + 1 + word_chars <= width {
+            cur.push(" ", word[0].colour, 1);
+            for p in word {
+                cur.push(p.text, p.colour, p.chars);
+            }
             continue;
         }
-        if !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
+        if cur.chars > 0 {
+            if out.len() >= max_lines {
+                return (out, true);
+            }
+            out.push(std::mem::take(&mut cur).finish());
         }
-        while word.len() > width {
-            out.push(word[..width].to_vec());
-            word = &word[width..];
+        let (mut pi, mut off, mut left) = (0, 0, word_chars);
+        while left > width {
+            if out.len() >= max_lines {
+                return (out, true);
+            }
+            let mut chunk = LineBuf::default();
+            take_chars(word, &mut pi, &mut off, width, &mut chunk);
+            out.push(chunk.finish());
+            left -= width;
         }
-        cur.extend_from_slice(word);
+        take_chars(word, &mut pi, &mut off, left, &mut cur);
     }
-    if !cur.is_empty() || out.is_empty() {
-        out.push(cur);
+    if cur.chars > 0 || out.is_empty() {
+        if out.len() >= max_lines {
+            return (out, true);
+        }
+        out.push(cur.finish());
     }
-    out.into_iter().map(group_spans).collect()
+    (out, false)
 }
 
-fn group_spans(chars: Vec<(char, RefColour)>) -> Vec<RefSpan> {
-    let mut spans: Vec<RefSpan> = Vec::new();
-    for (c, colour) in chars {
-        match spans.last_mut() {
-            Some(last) if last.colour == colour => last.text.push(c),
-            _ => spans.push(RefSpan { text: c.to_string(), colour }),
-        }
-    }
-    if spans.is_empty() {
-        spans.push(RefSpan { text: String::new(), colour: RefColour::White });
-    }
-    spans
+fn blank_line() -> DetailLine {
+    DetailLine { spans: vec![RefSpan { text: String::new(), colour: RefColour::White }], link: None }
 }
 
-/// An entry's lines wrapped to `width` characters, then a blank line and one link line per "see also" link.
+/// An entry's lines wrapped to `width`, then a blank and one link line per "see also" link; capped at [`MAX_DETAIL_LINES`] with [`TRUNCATION_NOTICE`] after.
 pub fn wrap_entry(e: &RefEntry, width: usize) -> Vec<DetailLine> {
-    let mut out = Vec::new();
+    let mut out: Vec<DetailLine> = Vec::new();
+    let mut truncated = false;
     for l in &e.lines {
-        out.extend(wrap_line(&l.text, l.colour, width).into_iter().map(|spans| DetailLine { spans, link: None }));
-    }
-    if !e.links.is_empty() {
-        if !out.is_empty() {
-            out.push(DetailLine { spans: vec![RefSpan { text: String::new(), colour: RefColour::White }], link: None });
+        let (lines, cut) = wrap_line_limited(&l.text, l.colour, width, MAX_DETAIL_LINES - out.len());
+        out.extend(lines.into_iter().map(|spans| DetailLine { spans, link: None }));
+        if cut {
+            truncated = true;
+            break;
         }
-        for (i, name) in e.links.iter().enumerate() {
-            let text = format!("> {name}");
-            for spans in wrap_line(&text, RefColour::Blue, width) {
-                out.push(DetailLine { spans, link: Some(i.min(u16::MAX as usize) as u16) });
+    }
+    if !truncated && !e.links.is_empty() {
+        if !out.is_empty() {
+            if out.len() < MAX_DETAIL_LINES {
+                out.push(blank_line());
+            } else {
+                truncated = true;
             }
         }
+        for (i, name) in e.links.iter().enumerate() {
+            if truncated {
+                break;
+            }
+            let (lines, cut) = wrap_line_limited(&format!("> {name}"), RefColour::Blue, width, MAX_DETAIL_LINES - out.len());
+            out.extend(lines.into_iter().map(|spans| DetailLine { spans, link: Some(i.min(u16::MAX as usize) as u16) }));
+            truncated = cut;
+        }
+    }
+    if truncated {
+        out.push(DetailLine { spans: vec![RefSpan { text: TRUNCATION_NOTICE.to_owned(), colour: RefColour::Grey }], link: None });
     }
     out
 }
@@ -600,7 +793,8 @@ pub struct RefPanelState {
     results: Vec<u32>,
     list: VirtualSearchList,
     selected: Option<u32>,
-    detail: Vec<DetailLine>,
+    detail: Arc<Vec<DetailLine>>,
+    wrapped: Vec<((u32, usize), Arc<Vec<DetailLine>>)>,
     scroll: usize,
     history: Vec<Visit>,
     wrap_width: usize,
@@ -636,7 +830,8 @@ impl RefPanelState {
             results,
             table,
             selected: None,
-            detail: Vec::new(),
+            detail: Arc::default(),
+            wrapped: Vec::new(),
             scroll: 0,
             history: Vec::new(),
             wrap_width: 60,
@@ -781,15 +976,32 @@ impl RefPanelState {
         let rewrap = wrap_width != self.wrap_width;
         (self.wrap_width, self.visible_lines) = (wrap_width, visible_lines);
         if rewrap {
-            self.detail = self.selected.and_then(|e| self.table.entry(e)).map(|e| wrap_entry(e, wrap_width)).unwrap_or_default();
+            self.detail = self.selected.map(|e| self.wrapped_detail(e)).unwrap_or_default();
         }
         self.scroll = clamp_scroll(self.scroll as i64, self.detail.len(), self.visible_lines);
+    }
+
+    /// The entry's lines wrapped to the current width, from the small cache keyed by (entry, width) so selection, Back and width changes do not wrap again.
+    fn wrapped_detail(&mut self, entry: u32) -> Arc<Vec<DetailLine>> {
+        let key = (entry, self.wrap_width);
+        if let Some(pos) = self.wrapped.iter().position(|(k, _)| *k == key) {
+            let hit = self.wrapped.remove(pos);
+            let lines = Arc::clone(&hit.1);
+            self.wrapped.push(hit);
+            return lines;
+        }
+        let lines = Arc::new(self.table.entry(entry).map(|e| wrap_entry(e, key.1)).unwrap_or_default());
+        if self.wrapped.len() >= WRAP_CACHE_ENTRIES {
+            self.wrapped.remove(0);
+        }
+        self.wrapped.push((key, Arc::clone(&lines)));
+        lines
     }
 
     fn show(&mut self, entry: u32, scroll: usize) {
         if self.selected != Some(entry) {
             self.selected = Some(entry);
-            self.detail = self.table.entry(entry).map(|e| wrap_entry(e, self.wrap_width)).unwrap_or_default();
+            self.detail = self.wrapped_detail(entry);
         }
         self.scroll = clamp_scroll(scroll as i64, self.detail.len(), self.visible_lines);
     }
@@ -1370,6 +1582,7 @@ mod tests {
         assert_eq!(t.entries[0].links, ["Pear", "missing thing"]);
         assert_eq!(t.category_entries(1), &[2, 3]);
         assert_eq!(t.diagnostics, TableDiagnostics::default());
+        assert!(t.retained_bytes > 0 && t.retained_bytes < 2048, "the parse reports what it retains");
     }
 
     #[test]
@@ -1777,6 +1990,110 @@ mod tests {
             })
         };
         assert!(closed.quads.is_empty());
+    }
+
+    fn limited(extra: &str, limits: ParseLimits) -> RefTable {
+        RefTable::parse_with(&format!("V\t1\nC\tc\tCat\n{extra}"), &limits).expect("parses")
+    }
+
+    #[test]
+    fn entry_count_limit_stops_the_parse_cleanly() {
+        let text: String = (0..10).map(|i| format!("E\tc\tn{i}\ts\tn{i}\nL\twhite\tx\n")).collect();
+        let t = limited(&text, ParseLimits { max_entries: 4, ..ParseLimits::default() });
+        assert_eq!(t.entries.len(), 4);
+        assert!(t.diagnostics.truncated.as_deref().is_some_and(|m| m.contains("entry count limit")));
+    }
+
+    #[test]
+    fn per_entry_limits_drop_lines_and_links() {
+        let mut text = String::from("E\tc\tBig\ts\tbig\n");
+        for i in 0..10 {
+            text.push_str(&format!("L\twhite\tline {i}\nK\ttarget {i}\n"));
+        }
+        text.push_str("E\tc\tNext\ts\tnext\nL\twhite\tfine\n");
+        let t = limited(&text, ParseLimits { max_entry_lines: 3, max_entry_links: 2, ..ParseLimits::default() });
+        assert_eq!((t.entries[0].lines.len(), t.entries[0].links.len()), (3, 2));
+        assert_eq!(t.diagnostics.limited_lines, 7 + 8);
+        assert_eq!(t.entries[1].lines.len(), 1, "the next entry starts with fresh caps");
+        assert!(t.diagnostics.truncated.is_none());
+    }
+
+    #[test]
+    fn entry_byte_limit_drops_oversized_text() {
+        let big = "x".repeat(200);
+        let text = format!("E\tc\tHuge\ts\t{big}\nE\tc\tOk\ts\tok\nL\twhite\t{big}\nL\twhite\tshort\n");
+        let t = limited(&text, ParseLimits { max_entry_bytes: 100, ..ParseLimits::default() });
+        assert_eq!(t.entries.len(), 1, "an entry whose own fields pass the cap is skipped");
+        assert_eq!(t.entries[0].name, "Ok");
+        assert_eq!(t.entries[0].lines.len(), 1);
+        assert_eq!(t.entries[0].lines[0].text, "short");
+        assert_eq!(t.diagnostics.limited_lines, 2);
+    }
+
+    #[test]
+    fn total_byte_limit_stops_the_parse() {
+        let text: String = (0..100).map(|i| format!("E\tc\tn{i}\ts\tn{i}\nL\twhite\t{}\n", "y".repeat(50))).collect();
+        let t = limited(&text, ParseLimits { max_total_bytes: 2000, ..ParseLimits::default() });
+        assert!(!t.entries.is_empty() && t.entries.len() < 100);
+        assert!(t.diagnostics.truncated.as_deref().is_some_and(|m| m.contains("size limit")));
+    }
+
+    #[test]
+    fn category_limit_skips_extra_categories() {
+        let t = RefTable::parse_with("V\t1\nC\ta\tA\nC\tb\tB\nE\ta\tX\ts\tx\nE\tb\tY\ts\ty\n", &ParseLimits { max_categories: 1, ..ParseLimits::default() }).unwrap();
+        assert_eq!((t.categories.len(), t.entries.len()), (1, 1));
+        assert_eq!(t.diagnostics.limited_lines, 1);
+        assert_eq!(t.diagnostics.bad_lines, 1);
+    }
+
+    #[test]
+    fn long_entries_end_in_a_truncation_notice() {
+        let mut text = String::from("E\tc\tLong\ts\tlong\n");
+        for i in 0..(MAX_DETAIL_LINES + 50) {
+            text.push_str(&format!("L\twhite\tl{i}\n"));
+        }
+        text.push_str("K\tLong\n");
+        let t = limited(&text, ParseLimits { max_entry_lines: usize::MAX, max_entry_bytes: usize::MAX, ..ParseLimits::default() });
+        let lines = wrap_entry(&t.entries[0], 40);
+        assert_eq!(lines.len(), MAX_DETAIL_LINES + 1);
+        assert_eq!(lines.last().unwrap().plain(), TRUNCATION_NOTICE);
+        assert!(lines.iter().all(|l| l.link.is_none()), "the links were cut off with the lines");
+        let exact = wrap_line("a b c d", RefColour::White, 1);
+        assert_eq!(exact.len(), 4);
+        let (cut, flag) = wrap_line_limited("a b c d", RefColour::White, 1, 2);
+        assert_eq!((cut.len(), flag), (2, true));
+        let (whole, flag) = wrap_line_limited("a b", RefColour::White, 1, 2);
+        assert_eq!((whole.len(), flag), (2, false));
+    }
+
+    #[test]
+    fn wrapping_splits_multibyte_words_and_colours_inside_a_word() {
+        let plain = |t: &str, w| wrap_line(t, RefColour::White, w).into_iter().map(|l| l.into_iter().map(|s| s.text).collect::<String>()).collect::<Vec<_>>();
+        assert_eq!(plain("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}", 2), ["\u{e9}\u{e9}", "\u{e9}\u{e9}", "\u{e9}"]);
+        let l = wrap_line("ab\u{ff}c1cd ef", RefColour::White, 3);
+        assert_eq!(l.len(), 3);
+        assert_eq!(l[0], [RefSpan { text: "ab".into(), colour: RefColour::White }, RefSpan { text: "c".into(), colour: RefColour::Red }]);
+        assert_eq!(l[1], [RefSpan { text: "d".into(), colour: RefColour::Red }]);
+        assert_eq!(l[2], [RefSpan { text: "ef".into(), colour: RefColour::Red }]);
+    }
+
+    #[test]
+    fn wrapped_entries_are_cached_by_entry_and_width() {
+        let mut p = panel();
+        p.set_layout(20, 3);
+        p.select_row(0);
+        let first = Arc::clone(&p.detail);
+        p.follow_link(0);
+        assert!(p.back());
+        assert!(Arc::ptr_eq(&first, &p.detail), "going back reuses the wrapped lines");
+        p.set_layout(30, 3);
+        assert!(!Arc::ptr_eq(&first, &p.detail));
+        p.set_layout(20, 3);
+        assert!(Arc::ptr_eq(&first, &p.detail), "a width seen before is not wrapped again");
+        for w in 5..40 {
+            p.set_layout(w, 3);
+        }
+        assert!(p.wrapped.len() <= WRAP_CACHE_ENTRIES);
     }
 
     #[test]
