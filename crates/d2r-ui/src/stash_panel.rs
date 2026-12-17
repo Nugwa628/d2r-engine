@@ -109,11 +109,12 @@
 
 use crate::assets::Assets;
 use crate::draw::Rect;
+use crate::horadric_cube_panel::{CubeCursorPlace, CubeEvent, CubeMove, CubePlace};
 use crate::inventory::{self, FeedbackStyle, Inventory, Item, Location, ServerCursor, Verdict};
 use crate::inventory_layout::{PanelTransform, ScreenGrid};
 use crate::inventory_layout::{self, ButtonLayout, GridLayout, ImageLayout, InventoryLayout, TextLayout, Variant};
 use crate::jsonc::{self, LRect};
-use crate::stash_tabs::{AdvancedClick, TabsEvent, NAMED_TAB_VIEW, PERSONAL, SHARED};
+use crate::stash_tabs::{AdvancedClick, EmbeddedCubeDrawCtx, EmbeddedCubeState, TabsEvent, NAMED_TAB_VIEW, PERSONAL, SHARED};
 use crate::style::style_of;
 use crate::text::{HAlign, Style, VAlign};
 use crate::ui::{id, Ui};
@@ -387,6 +388,15 @@ pub struct StashFrame<'a> {
     pub inventory: Option<(&'a InventoryLayout, &'a Inventory<'a>)>,
 }
 
+/// Published Horadric Cube state for the embedded cube on advanced stash tabs.
+pub struct EmbeddedCubeFrame<'a> {
+    pub cube: &'a Inventory<'a>,
+    pub carried: Option<Item<'a>>,
+    pub transmute_ready: bool,
+    pub red_items: &'a [u32],
+    pub item_visuals: &'a inventory::ItemVisuals,
+}
+
 /// The direction of a gold dialog opened from the stash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GoldTransfer {
@@ -610,6 +620,7 @@ pub struct StashPanel {
     red_items: Vec<u32>,
     /// Per-item ethereal translucency and quantity badges for drawn and carried stash items.
     item_visuals: inventory::ItemVisuals,
+    embedded_cube: EmbeddedCubeState,
     /// The Shared / Gems / Materials / Runes tabs behind a server capability (`stash_tabs`).
     pub tabs: crate::stash_tabs::StashTabs,
 }
@@ -629,6 +640,7 @@ impl StashPanel {
         if self.open != open {
             self.open = open;
             self.selected = None;
+            self.embedded_cube.clear_all();
             self.clear_grid_input();
         }
     }
@@ -638,6 +650,7 @@ impl StashPanel {
         if self.opened != opened {
             self.opened = opened;
             self.selected = None;
+            self.embedded_cube.clear_all();
             self.clear_grid_input();
         }
         if self.incomplete_footprints != incomplete_footprints {
@@ -656,6 +669,7 @@ impl StashPanel {
         self.item_press = None;
         self.cursor_place = None;
         self.feedback = None;
+        self.embedded_cube.clear_input();
     }
 
     /// The server's confirmed cursor item for the next drawn frames (`None` = an empty server cursor). While it is
@@ -670,12 +684,17 @@ impl StashPanel {
                 }
                 _ => None,
             };
+            let keep_cube_press = self.embedded_cube.grid_pressed && item.is_some();
             self.clear_grid_input();
             self.item_press = upgraded_press;
+            self.embedded_cube.grid_pressed = keep_cube_press;
             self.server_cursor = item;
         }
         if item.is_some() {
             self.selected = None;
+            self.embedded_cube.selected = None;
+        } else {
+            self.embedded_cube.cursor_place = None;
         }
     }
 
@@ -786,12 +805,44 @@ impl StashPanel {
     /// Drop any locally carried stash item and pending grid press (e.g. when a host shortcut claims the press).
     pub fn clear_local_selection(&mut self) {
         self.selected = None;
+        self.embedded_cube.clear_all();
         self.clear_grid_input();
     }
 
     /// The item under the cursor in the last drawn frame (for the product's item description box).
     pub fn hovered_item(&self) -> Option<u32> {
         self.hovered.map(|(id, _)| id)
+    }
+
+    /// Embedded Horadric Cube item under the cursor in the last drawn frame.
+    pub fn hovered_cube_item(&self) -> Option<u32> {
+        self.embedded_cube.hovered.map(|(id, _)| id)
+    }
+
+    /// Screen footprint of the hovered embedded cube item from the last drawn frame.
+    pub fn hovered_cube_tooltip_anchor(&self, item_id: u32) -> Option<Rect> {
+        let (id, area) = self.embedded_cube.hovered?;
+        (id == item_id).then_some(area)
+    }
+
+    /// Selected embedded cube item while it still matches the published cube.
+    pub fn selected_cube_item(&self, cube: &Inventory<'_>) -> Option<u32> {
+        self.embedded_cube.selection(cube).map(|item| item.id)
+    }
+
+    /// True while an embedded cube item is carried on the cursor.
+    pub fn carrying_cube(&self, cube: &Inventory<'_>) -> bool {
+        self.open && self.embedded_cube.selection(cube).is_some()
+    }
+
+    /// Embedded cube move or transmute emitted in the last drawn frame, once.
+    pub fn take_cube_event(&mut self) -> Option<CubeEvent> {
+        self.embedded_cube.event.take()
+    }
+
+    /// Embedded cube cell click that asked to place the server cursor item on page 3, once.
+    pub fn take_cube_cursor_place(&mut self) -> Option<CubeCursorPlace> {
+        self.embedded_cube.cursor_place.take()
     }
 
     /// Advanced stash slot code and screen rect hovered in the last drawn frame.
@@ -895,7 +946,14 @@ impl StashPanel {
 
     /// Draws the open panel of `layout` with this frame's published state and handles its clicks.
     pub fn draw(&mut self, ui: &mut Ui<'_>, layout: &StashLayout, frame: &StashFrame<'_>) -> Option<StashEvent> {
-        self.draw_view(ui, layout, frame, View::Legacy, (false, false))
+        self.draw_view(ui, layout, frame, None, View::Legacy, (false, false))
+    }
+
+    /// Like [`Self::draw`], also rendering and handling the embedded Horadric Cube on advanced tabs.
+    pub fn draw_with_cube(
+        &mut self, ui: &mut Ui<'_>, layout: &StashLayout, frame: &StashFrame<'_>, cube: Option<&EmbeddedCubeFrame<'_>>,
+    ) -> Option<StashEvent> {
+        self.draw_view(ui, layout, frame, cube, View::Legacy, (false, false))
     }
 
     /// Supply the inventory and gold for exactly the confirmed (tab, zero-based page).
@@ -904,7 +962,15 @@ impl StashPanel {
         &mut self, ui: &mut Ui<'_>, layout: &StashLayout, frame: &StashFrame<'_>,
         confirmed: Option<(usize, u8)>, ctrl: bool, shift: bool,
     ) -> Option<StashEvent> {
-        self.draw_view(ui, layout, frame, View::Confirmed(confirmed), (ctrl, shift))
+        self.draw_view(ui, layout, frame, None, View::Confirmed(confirmed), (ctrl, shift))
+    }
+
+    /// Like [`Self::draw_confirmed`], also rendering and handling the embedded Horadric Cube on advanced tabs.
+    pub fn draw_confirmed_with_cube(
+        &mut self, ui: &mut Ui<'_>, layout: &StashLayout, frame: &StashFrame<'_>, cube: Option<&EmbeddedCubeFrame<'_>>,
+        confirmed: Option<(usize, u8)>, ctrl: bool, shift: bool,
+    ) -> Option<StashEvent> {
+        self.draw_view(ui, layout, frame, cube, View::Confirmed(confirmed), (ctrl, shift))
     }
 
     pub fn take_navigation(&mut self) -> Option<TabsEvent> {
@@ -921,15 +987,24 @@ impl StashPanel {
     }
 
     fn draw_view(
-        &mut self, ui: &mut Ui<'_>, layout: &StashLayout, frame: &StashFrame<'_>, view: View, modifiers: (bool, bool),
+        &mut self,
+        ui: &mut Ui<'_>,
+        layout: &StashLayout,
+        frame: &StashFrame<'_>,
+        embedded_cube: Option<&EmbeddedCubeFrame<'_>>,
+        view: View,
+        modifiers: (bool, bool),
     ) -> Option<StashEvent> {
         self.navigation = None;
         self.advanced_click = None;
         self.advanced_drop_click = false;
+        self.embedded_cube.event = None;
+        self.embedded_cube.cursor_place = None;
         if self.view != view || self.target != self.tabs.target() {
             self.view = view;
             self.target = self.tabs.target();
             self.selected = None;
+            self.embedded_cube.clear_all();
             self.clear_grid_input();
             if ui.st.active == self.active_widget {
                 ui.st.active = None;
@@ -939,7 +1014,7 @@ impl StashPanel {
         let was = ui.blocked;
         ui.blocked |= self.blocked;
         let transform = layout.transform([ui.w, ui.h]);
-        let event = transform.paint(ui, |ui| self.draw_panel(ui, layout, frame, transform, modifiers));
+        let event = transform.paint(ui, |ui| self.draw_panel(ui, layout, frame, embedded_cube, transform, modifiers));
         if ui.st.active != previous {
             self.active_widget = ui.st.active;
         }
@@ -947,6 +1022,7 @@ impl StashPanel {
         if self.blocked {
             self.hovered = None;
             self.tabs.clear_hovered_slot();
+            self.embedded_cube.hovered = None;
         }
         event
     }
@@ -968,6 +1044,7 @@ impl StashPanel {
 
     fn navigate(&mut self, ui: &mut Ui<'_>, event: TabsEvent) {
         self.selected = None;
+        self.embedded_cube.clear_all();
         self.clear_grid_input();
         self.target = self.tabs.target();
         self.navigation = Some(event);
@@ -976,9 +1053,18 @@ impl StashPanel {
         ui.st.active = None;
     }
 
-    fn draw_panel(&mut self, ui: &mut Ui<'_>, layout: &StashLayout, frame: &StashFrame<'_>, transform: PanelTransform, modifiers: (bool, bool)) -> Option<StashEvent> {
+    fn draw_panel(
+        &mut self,
+        ui: &mut Ui<'_>,
+        layout: &StashLayout,
+        frame: &StashFrame<'_>,
+        embedded_cube: Option<&EmbeddedCubeFrame<'_>>,
+        transform: PanelTransform,
+        modifiers: (bool, bool),
+    ) -> Option<StashEvent> {
         if !self.open {
             self.tabs.clear_hovered_slot();
+            self.embedded_cube.hovered = None;
             return None;
         }
         let stash = frame.stash;
@@ -1039,7 +1125,14 @@ impl StashPanel {
             }
         }
         let modifiers = self.view.matches(self.target).then_some(modifiers);
-        let slots_out = self.tabs.draw_slots(ui, transform, modifiers);
+        let cube_ctx = embedded_cube.map(|cube_frame| EmbeddedCubeDrawCtx {
+            frame: cube_frame,
+            state: &mut self.embedded_cube,
+            server_cursor: self.server_cursor,
+            fills: self.palette_fills,
+            feedback_style: self.feedback_style.or(self.palette_style),
+        });
+        let slots_out = self.tabs.draw_slots(ui, transform, modifiers, cube_ctx);
         self.advanced_click = slots_out.click;
         if let Some(request) = slots_out.event {
             self.navigate(ui, request);
@@ -1068,6 +1161,76 @@ impl StashPanel {
             }
         }
         if !self.grid_active() {
+            if let (Some(cube_frame), Some((inv_layout, inv))) = (embedded_cube, frame.inventory)
+                && let Some(item) = self.embedded_cube.selection(cube_frame.cube).copied()
+            {
+                let inv_transform = inv_layout.transform([ui.w, ui.h]);
+                let bag = &inv_layout.grid;
+                let bag_count = [bag.cells[0].min(inv.size[0]), bag.cells[1].min(inv.size[1])];
+                let bag = ScreenGrid::new(bag, inv_transform, bag_count);
+                if !ui.blocked {
+                    let c = ui.input.cursor;
+                    let hover = match bag.hit(c) {
+                        Some(hit) => {
+                            let (column, row) = bag.centered(c, hit, item.size);
+                            Some((Location::Bag { column, row }, bag.area(column, row, item.size)))
+                        }
+                        None => inv_layout.slots.iter().map(|slot| (Location::Equipment(slot.body_loc), inv_transform.rect(slot.rect))).find(|(_, a)| a.contains(c)),
+                    };
+                    if let (Some((to, area)), Some(style)) = (hover, self.feedback_style.or(self.palette_style)) {
+                        let free = match to {
+                            Location::Bag { column, row } => fits(inv, item.id, item.size, column, row),
+                            Location::Equipment(slot) => {
+                                inv.equipment.iter().any(|s| s.id == slot)
+                                    && !inv.items.iter().any(|other| other.location == Location::Equipment(slot))
+                            }
+                        };
+                        let verdict = if free { Verdict::Accepted } else { Verdict::Rejected };
+                        ui.top.rect(area, style.color(verdict));
+                    }
+                }
+                let mut target = None;
+                if ui.interact(id(&["stash", "cube", "to_inventory", "bag"]), bag.bounds(), true).clicked
+                    && let Some(hit) = bag.hit(ui.input.cursor)
+                {
+                    let (c, r) = bag.centered(ui.input.cursor, hit, item.size);
+                    target = Some(Location::Bag { column: c, row: r });
+                }
+                for slot in &inv_layout.slots {
+                    if ui.interact(id(&["stash", "cube", "to_inventory", "slot"]) ^ u64::from(slot.body_loc), inv_transform.rect(slot.rect), true).clicked {
+                        target = Some(Location::Equipment(slot.body_loc));
+                    }
+                }
+                if let Some(to) = target
+                    && let Location::Bag { column, row } = item.location
+                {
+                    let free = match to {
+                        Location::Bag { column: c, row: r } => fits(inv, item.id, item.size, c, r),
+                        Location::Equipment(slot) => {
+                            inv.equipment.iter().any(|s| s.id == slot)
+                                && !inv.items.iter().any(|other| other.location == Location::Equipment(slot))
+                        }
+                    };
+                    if free {
+                        self.embedded_cube.event = Some(CubeEvent::Move(CubeMove {
+                            item_id: item.id,
+                            from: CubePlace::Cube { column, row },
+                            to: CubePlace::Inventory(to),
+                        }));
+                    }
+                }
+            }
+            if let Some(cube_frame) = embedded_cube
+                && let Some(item) = self.embedded_cube.selection(cube_frame.cube)
+            {
+                let area = inventory::cursor_item::area(ui, ui.input.cursor, item.size, layout.grid.cell);
+                let visual = cube_frame.item_visuals.get(&item.id).copied().unwrap_or_default();
+                let start = ui.mark();
+                inventory::draw_item_styled(ui, item, area, true, visual);
+                if !ui.blocked {
+                    ui.top.quads.extend(ui.list.quads.drain(start..));
+                }
+            }
             if self.view.matches(self.target)
                 && self.tabs.is_advanced(self.tabs.tab())
                 && self.tabs.selected_named().is_none()
@@ -1077,6 +1240,10 @@ impl StashPanel {
                 && !over_tab
                 && !slots_out.over_selector
                 && !over_close
+                && !slots_out.over_cube
+                && !slots_out.cube_clicked
+                && self.embedded_cube.event.is_none()
+                && self.embedded_cube.cursor_place.is_none()
             {
                 self.advanced_drop_click = true;
             }
@@ -1271,6 +1438,28 @@ impl StashPanel {
         let Some(at) = self.socket_area(layout, frame, item_id) else { return 0 };
         let transform = layout.transform([ui.w, ui.h]);
         transform.paint(ui, |ui| inventory::draw_socket_area(ui, transform.origin, at, layout.grid.scale, pictures))
+    }
+
+    /// Draws the socket pictures of a hovered item inside the embedded Stash Cube.
+    pub fn draw_cube_sockets(
+        &self,
+        ui: &mut Ui<'_>,
+        layout: &StashLayout,
+        cube: &Inventory<'_>,
+        item_id: u32,
+        pictures: &[inventory::SocketPicture<'_>],
+    ) -> usize {
+        if !self.open || self.blocked || self.hovered_cube_item() != Some(item_id) || self.carrying_cube(cube) || self.server_cursor.is_some() {
+            return 0;
+        }
+        let Some(grid) = self.tabs.active_cube_grid() else { return 0 };
+        let Some(sheet) = grid.gem_socket.as_deref() else { return 0 };
+        let Some(item) = cube.items.iter().find(|item| item.id == item_id) else { return 0 };
+        let Location::Bag { column, row } = item.location else { return 0 };
+        let area = grid.footprint(column, row, item.size);
+        let sockets = inventory::SocketArea { sheet, area, size: item.size };
+        let transform = layout.transform([ui.w, ui.h]);
+        transform.paint(ui, |ui| inventory::draw_socket_area(ui, transform.origin, sockets, grid.scale, pictures))
     }
 }
 

@@ -43,8 +43,11 @@ use serde_json::Value;
 
 use crate::assets::Assets;
 use crate::draw::Rect;
-use crate::inventory_layout::{ImageLayout, PanelTransform};
+use crate::horadric_cube_panel::{self, CubeCursorPlace, CubeEvent, CubeMove, CubePlace};
+use crate::inventory::{self, CellFills, FeedbackStyle, Inventory, Item, Location, ServerCursor, Verdict};
+use crate::inventory_layout::{ButtonLayout, GridLayout, ImageLayout, PanelTransform, ScreenGrid};
 use crate::jsonc::{self, LRect, Profile};
+use crate::stash_panel::{fits, swap_target, EmbeddedCubeFrame};
 use crate::style::style_of;
 use crate::text::{HAlign, Style, VAlign};
 use crate::ui::{id, Frames, Ui};
@@ -123,9 +126,10 @@ pub struct StashTabsLayout {
     pub advanced: Vec<(usize, String)>,
     /// slots of the advanced tabs, parallel to `advanced`
     pub slots: Vec<Vec<Slot>>,
-    pub cube_grid: Option<([f32; 2], [u8; 2])>,
+    pub cube_cells: Option<ImageLayout>,
+    pub cube_grid: Option<GridLayout>,
     pub cube_cover: Option<ImageLayout>,
-    pub convert: Option<ImageLayout>,
+    pub convert: Option<ButtonLayout>,
 }
 
 fn arrow(f: &Value) -> Option<Arrow> {
@@ -140,6 +144,20 @@ fn arrow(f: &Value) -> Option<Arrow> {
 fn image(f: Option<Value>) -> Option<ImageLayout> {
     let f = f?;
     Some(ImageLayout { at: jsonc::xy_of(f.get("rect")), sheet: f.get("filename")?.as_str()?.to_string(), frame: jsonc::num(f.get("frame")).unwrap_or(0.) as u32 })
+}
+
+fn button(f: Option<Value>) -> Option<ButtonLayout> {
+    let f = f?;
+    let string = |k: &str| f.get(k).and_then(Value::as_str).map(str::to_string);
+    Some(ButtonLayout {
+        at: jsonc::xy_of(f.get("rect")),
+        sheet: string("filename")?,
+        hovered_frame: jsonc::num(f.get("hoveredFrame")).unwrap_or(3.) as u32,
+        tooltip: string("tooltipString").unwrap_or_default(),
+        sound: string("sound"),
+        message: string("onClickMessage").unwrap_or_default(),
+        fields: f,
+    })
 }
 
 impl StashTabsLayout {
@@ -241,8 +259,11 @@ impl StashTabsLayout {
         let slots: Vec<Vec<Slot>> = advanced_tabs.iter().map(|t| t.pages.iter().flat_map(|p| p.slots.iter().cloned()).collect()).collect();
 
         let cube_grid = cube_grid_fields.map(|g| {
-            let c = jsonc::xy_of(g.get("cellCount"));
-            (jsonc::xy_of(g.get("rect")), [c[0] as u8, c[1] as u8])
+            let mut grid = GridLayout::from_widget(jsonc::xy_of(g.get("rect")), &g);
+            if grid.cell[0] <= 0. || grid.cell[1] <= 0. {
+                grid.cell = [98. * grid.scale, 98. * grid.scale];
+            }
+            grid
         });
         Ok(StashTabsLayout {
             backgrounds,
@@ -253,9 +274,10 @@ impl StashTabsLayout {
             advanced_tabs,
             advanced,
             slots,
+            cube_cells: image(cube_cells_fields),
             cube_grid,
             cube_cover: image(cube_cover_fields),
-            convert: image(f("convert")),
+            convert: button(f("convert")),
         })
     }
 
@@ -781,12 +803,85 @@ fn contains(r: LRect, p: [f32; 2]) -> bool {
 }
 
 #[derive(Default)]
+pub(crate) struct EmbeddedCubeState {
+    pub selected: Option<(u32, (u8, u8))>,
+    pub hovered: Option<(u32, Rect)>,
+    pub grid_pressed: bool,
+    pub event: Option<CubeEvent>,
+    pub cursor_place: Option<CubeCursorPlace>,
+}
+
+impl EmbeddedCubeState {
+    pub(crate) fn clear_input(&mut self) {
+        self.hovered = None;
+        self.grid_pressed = false;
+        self.event = None;
+        self.cursor_place = None;
+    }
+
+    pub(crate) fn clear_all(&mut self) {
+        self.selected = None;
+        self.clear_input();
+    }
+
+    pub(crate) fn selection<'a>(&self, cube: &'a Inventory<'a>) -> Option<&'a Item<'a>> {
+        let (id, (column, row)) = self.selected?;
+        cube.items.iter().find(|item| item.id == id && item.location == Location::Bag { column, row })
+    }
+}
+
+pub(crate) struct EmbeddedCubeDrawCtx<'a, 'b> {
+    pub frame: &'a EmbeddedCubeFrame<'a>,
+    pub state: &'b mut EmbeddedCubeState,
+    pub server_cursor: Option<ServerCursor>,
+    pub fills: Option<CellFills>,
+    pub feedback_style: Option<FeedbackStyle>,
+}
+
+fn cube_item_at<'a>(cube: &'a Inventory<'a>, cell: (u8, u8)) -> Option<&'a Item<'a>> {
+    cube.items.iter().find(|item| match item.location {
+        Location::Bag { column, row } => {
+            Rect::new(column.into(), row.into(), item.size[0].into(), item.size[1].into()).contains([f32::from(cell.0), f32::from(cell.1)])
+        }
+        Location::Equipment(_) => false,
+    })
+}
+
+fn embedded_cube_placement(
+    cube: &Inventory<'_>,
+    server_cursor: Option<ServerCursor>,
+    carried: Option<&Item<'_>>,
+    selected: Option<&Item<'_>>,
+    cell: (u8, u8),
+) -> Option<Verdict> {
+    if cell.0 >= cube.size[0] || cell.1 >= cube.size[1] {
+        return None;
+    }
+    if let Some(cursor) = server_cursor {
+        return Some(match cursor.size {
+            Some(size) if fits(cube, cursor.id, size, cell.0, cell.1) => Verdict::Accepted,
+            Some(size) if swap_target(cube, cursor.id, size, cell.0, cell.1).is_some() => Verdict::Swap,
+            _ => Verdict::Rejected,
+        });
+    }
+    let (id, size) = match (carried, selected) {
+        (Some(_), Some(_)) => return Some(Verdict::Rejected),
+        (Some(item), None) => (item.id, item.size),
+        (None, Some(item)) => (item.id, item.size),
+        (None, None) => return None,
+    };
+    Some(if fits(cube, id, size, cell.0, cell.1) { Verdict::Accepted } else { Verdict::Rejected })
+}
+
+#[derive(Default)]
 pub(crate) struct DrawSlotsResult {
     pub event: Option<TabsEvent>,
     pub click: Option<AdvancedClick>,
     pub slot_clicked: bool,
     pub selector_clicked: bool,
     pub over_selector: bool,
+    pub over_cube: bool,
+    pub cube_clicked: bool,
 }
 
 /// The stash panel's tab state (kept by `StashPanel`).
@@ -1205,15 +1300,34 @@ impl StashTabs {
         }
     }
 
+    /// Active embedded cube grid on the current advanced tab/sub-page when the player owns a Horadric Cube.
+    pub(crate) fn active_cube_grid(&self) -> Option<GridLayout> {
+        if !self.caps.cube || self.tab == PERSONAL || self.tab == SHARED || self.named_selected.is_some() {
+            return None;
+        }
+        let layout = self.installed_layout()?;
+        let tab = layout.advanced_tab(self.tab)?;
+        let sub_page = self.sub_page(self.tab).min(tab.pages.len().saturating_sub(1));
+        tab.pages.get(sub_page).filter(|p| p.show_cube)?;
+        layout.cube_grid.clone()
+    }
+
     /// Draws the chosen extra tab (nothing on Personal). Returns true when the Personal grid must not be drawn.
     pub fn draw(&mut self, ui: &mut Ui<'_>, transform: PanelTransform) -> (bool, Option<TabsEvent>) {
-        (self.tab != PERSONAL || self.named_selected.is_some(), self.draw_slots(ui, transform, None).event)
+        (self.tab != PERSONAL || self.named_selected.is_some(), self.draw_slots(ui, transform, None, None).event)
     }
 
     pub(crate) fn draw_slots(
-        &mut self, ui: &mut Ui<'_>, transform: PanelTransform, modifiers: Option<(bool, bool)>,
+        &mut self,
+        ui: &mut Ui<'_>,
+        transform: PanelTransform,
+        modifiers: Option<(bool, bool)>,
+        mut cube_ctx: Option<EmbeddedCubeDrawCtx<'_, '_>>,
     ) -> DrawSlotsResult {
         self.hovered_slot = None;
+        if let Some(ctx) = cube_ctx.as_mut() {
+            ctx.state.hovered = None;
+        }
         let mut out = DrawSlotsResult::default();
         if self.tab == PERSONAL || self.named_selected.is_some() {
             return out;
@@ -1280,14 +1394,172 @@ impl StashTabs {
             }
         }
         if page.show_cube {
-            if let Some(c) = l.cube_cover.as_ref().filter(|_| !self.caps.cube) {
-                let p = transform.point(c.at);
-                ui.image(&c.sheet, c.frame, p, [1.; 4]);
+            if self.caps.cube {
+                if let Some(cells) = &l.cube_cells {
+                    let p = transform.point(cells.at);
+                    if let Some(sheet) = ui.sheet(&cells.sheet) {
+                        let r = Rect::new(p[0], p[1], ui.px(sheet.frame_w as f32), ui.px(sheet.h as f32));
+                        out.over_cube |= r.contains(ui.input.cursor);
+                    }
+                    ui.image(&cells.sheet, cells.frame, p, [1.; 4]);
+                }
+                if let (Some(grid), Some(ctx)) = (&l.cube_grid, cube_ctx.as_mut()) {
+                    let cube = ctx.frame.cube;
+                    let count = [grid.cells[0].min(cube.size[0]), grid.cells[1].min(cube.size[1])];
+                    let screen_grid = ScreenGrid::new(grid, transform, count);
+                    out.over_cube |= screen_grid.bounds().contains(ui.input.cursor);
+                    if ctx.state.selected.is_some() && ctx.state.selection(cube).is_none() {
+                        ctx.state.selected = None;
+                    }
+                    let selected = ctx.state.selection(cube).map(|item| item.id);
+                    if ui.blocked || ui.input.pressed {
+                        ctx.state.grid_pressed = false;
+                    }
+                    let mut clicked = None;
+                    let cell_id = id(&["stash", "cube", "grid"]);
+                    for row in 0..count[1] {
+                        for column in 0..count[0] {
+                            let cell = screen_grid.area(column, row, [1, 1]);
+                            let hit = ui.interact(cell_id ^ u64::from(u16::from_le_bytes([column, row])), cell, true);
+                            if ui.input.pressed && hit.hovered {
+                                ctx.state.grid_pressed = true;
+                            }
+                            if hit.clicked && ctx.state.grid_pressed {
+                                clicked = Some((column, row));
+                            }
+                        }
+                    }
+                    if ui.input.released {
+                        ctx.state.grid_pressed = false;
+                    }
+                    let carrying_any = selected.is_some() || ctx.server_cursor.is_some() || ctx.frame.carried.is_some();
+                    for item in cube.items {
+                        let Location::Bag { column, row } = item.location else { continue };
+                        if Some(item.id) == selected || !screen_grid.fits(column, row, item.size) || !fits(cube, item.id, item.size, column, row) {
+                            continue;
+                        }
+                        let area = screen_grid.area(column, row, item.size);
+                        let pointed = area.contains(ui.input.cursor);
+                        if let Some(fills) = ctx.fills {
+                            let fill = if pointed && !carrying_any && !ui.blocked {
+                                fills.hover
+                            } else if ctx.frame.red_items.contains(&item.id) {
+                                fills.unusable
+                            } else {
+                                fills.stored
+                            };
+                            ui.fill(area, fill);
+                        }
+                        let visual = ctx.frame.item_visuals.get(&item.id).copied().unwrap_or_default();
+                        inventory::draw_item_fitted(ui, item, area, visual, grid.scale);
+                        if pointed && !carrying_any && !ui.blocked {
+                            ctx.state.hovered = Some((item.id, area));
+                        }
+                    }
+                    let local = ctx.frame.carried.as_ref().or(ctx.state.selection(cube));
+                    let carried_size = match ctx.server_cursor {
+                        Some(cursor) => cursor.size,
+                        None => local.map(|item| item.size),
+                    };
+                    let carried_id = ctx.server_cursor.map(|c| c.id).or(local.map(|item| item.id));
+                    if carried_id.is_some()
+                        && !ui.blocked
+                        && let Some(under) = screen_grid.hit(ui.input.cursor)
+                    {
+                        let (cell, size) = match carried_size {
+                            Some(size) => (screen_grid.centered(ui.input.cursor, under, size), size),
+                            None => (under, [1, 1]),
+                        };
+                        let inside = size[0] <= count[0] && size[1] <= count[1];
+                        let verdict = if !inside {
+                            Some(Verdict::Rejected)
+                        } else {
+                            embedded_cube_placement(cube, ctx.server_cursor, ctx.frame.carried.as_ref(), ctx.state.selection(cube), cell)
+                        };
+                        if let (Some(verdict), Some(style)) = (verdict, ctx.feedback_style) {
+                            let draw_size = [size[0].min(count[0]), size[1].min(count[1])];
+                            let area = screen_grid.area(cell.0, cell.1, draw_size);
+                            ui.fill(area, style.color(verdict));
+                        }
+                    }
+                    if let Some(cell) = clicked {
+                        out.cube_clicked = true;
+                        let target = match carried_size {
+                            Some(size) => screen_grid.centered(ui.input.cursor, cell, size),
+                            None => cell,
+                        };
+                        if let Some(cursor) = ctx.server_cursor {
+                            ctx.state.cursor_place = Some(CubeCursorPlace { item_id: cursor.id, column: target.0, row: target.1 });
+                        } else if let Some(item) = ctx.frame.carried {
+                            if ctx.state.selection(cube).is_none() && fits(cube, item.id, item.size, target.0, target.1) {
+                                ctx.state.event = Some(CubeEvent::Move(CubeMove {
+                                    item_id: item.id,
+                                    from: CubePlace::Inventory(item.location),
+                                    to: CubePlace::Cube { column: target.0, row: target.1 },
+                                }));
+                            }
+                        } else if let Some(item) = ctx.state.selection(cube).copied() {
+                            if let Location::Bag { column, row } = item.location {
+                                if (column, row) == target {
+                                    ctx.state.selected = None;
+                                } else if fits(cube, item.id, item.size, target.0, target.1) {
+                                    ctx.state.event = Some(CubeEvent::Move(CubeMove {
+                                        item_id: item.id,
+                                        from: CubePlace::Cube { column, row },
+                                        to: CubePlace::Cube { column: target.0, row: target.1 },
+                                    }));
+                                }
+                            }
+                        } else if let Some(item) = cube_item_at(cube, cell)
+                            && let Location::Bag { column, row } = item.location
+                        {
+                            ctx.state.selected = Some((item.id, (column, row)));
+                        }
+                    }
+                }
+            } else {
+                if let Some(ctx) = cube_ctx.as_mut() {
+                    ctx.state.selected = None;
+                    ctx.state.hovered = None;
+                }
+                if let Some(c) = &l.cube_cover {
+                    let p = transform.point(c.at);
+                    if let Some(sheet) = ui.sheet(&c.sheet) {
+                        let r = Rect::new(p[0], p[1], ui.px(sheet.frame_w as f32), ui.px(sheet.h as f32));
+                        out.over_cube |= r.contains(ui.input.cursor);
+                    }
+                    ui.image(&c.sheet, c.frame, p, [1.; 4]);
+                }
             }
-            if let Some(c) = &l.convert {
-                let p = transform.point(c.at);
-                ui.image(&c.sheet, c.frame, p, [1.; 4]);
+            if let Some(b) = &l.convert {
+                let p = transform.point(b.at);
+                if let Some(sheet) = ui.sheet(&b.sheet) {
+                    let r = Rect::new(p[0], p[1], ui.px(sheet.frame_w as f32), ui.px(sheet.h as f32));
+                    out.over_cube |= r.contains(ui.input.cursor);
+                }
+                let (transmute_ready, carrying_any) = match cube_ctx.as_ref() {
+                    Some(ctx) => (
+                        ctx.frame.transmute_ready,
+                        ctx.server_cursor.is_some() || ctx.frame.carried.is_some() || ctx.state.selection(ctx.frame.cube).is_some(),
+                    ),
+                    None => (false, false),
+                };
+                let enabled = self.caps.cube
+                    && cube_ctx.is_some()
+                    && (!horadric_cube_panel::cube_belt_polish_on() || transmute_ready)
+                    && !carrying_any;
+                if inventory::button_enabled(ui, "stash.cube.convert", b, p, enabled) {
+                    out.cube_clicked = true;
+                    if let Some(ctx) = cube_ctx.as_mut()
+                        && transmute_ready
+                    {
+                        ctx.state.event = Some(CubeEvent::Transmute);
+                    }
+                }
             }
+        } else if let Some(ctx) = cube_ctx.as_mut() {
+            ctx.state.selected = None;
+            ctx.state.hovered = None;
         }
         if tab_layout.pages.len() > 1
             && let Some(sel) = tab_layout.selectors.get(sub_page)

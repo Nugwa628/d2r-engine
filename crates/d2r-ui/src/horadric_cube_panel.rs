@@ -662,7 +662,7 @@ impl CubePanel {
                 };
                 ui.fill(area, fill);
             }
-            inventory::draw_item_scaled(ui, item, area, false, self.item_visual(item.id), grid.scale);
+            inventory::draw_item_fitted(ui, item, area, self.item_visual(item.id), grid.scale);
             if pointed {
                 self.hovered = Some((item.id, area));
             }

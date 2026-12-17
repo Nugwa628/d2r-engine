@@ -453,3 +453,80 @@ fn a_carried_cube_item_lands_in_the_extended_backpack_rows() {
         Some(CubeMove { item_id: 10, from: CubePlace::Cube { column: 9, row: 7 }, to: CubePlace::Inventory(Location::Bag { column: 9, row: 5 }) })
     );
 }
+
+#[test]
+fn scaled_10x8_standalone_cube_aligns_buttons_fits_items_and_uses_normal_disabled_frame() {
+    use crate::assets::{Assets, Files, Sheet, FONT_EXOCET, LAYOUTS, PROFILE_HD};
+    use crate::draw::Tex;
+    use crate::text::Fonts;
+    use crate::ui::{Input, UiState};
+    use std::collections::HashMap;
+
+    struct MemFiles(HashMap<String, Vec<u8>>);
+    impl Files for MemFiles {
+        fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+            self.0.get(rel).cloned().ok_or_else(|| format!("missing {rel}"))
+        }
+    }
+
+    let layout_json = r#"{
+        "type": "HoradricCubePanel",
+        "name": "HoradricCubeLayout",
+        "fields": {
+            "rect": { "x": 236, "y": -651, "width": 1162, "height": 1507 },
+            "anchor": { "x": 0.0, "y": 0.397 }
+        },
+        "children": [
+            { "type": "ClickCatcherWidget", "name": "click_catcher", "fields": { "rect": { "x": 0, "y": 0, "width": 1162, "height": 1507 } } },
+            { "type": "ImageWidget", "name": "background", "fields": { "filename": "cube_bg" } },
+            { "type": "ButtonWidget", "name": "convert", "fields": { "rect": { "x": 526, "y": 904 }, "filename": "cube_convert", "tooltipString": "Transmute", "hoveredFrame": 2, "onClickMessage": "HoradricCubePanelMessage:Convert" } },
+            { "type": "ButtonWidget", "name": "close", "fields": { "rect": { "x": 1015, "y": 1350 }, "filename": "cube_close", "hoveredFrame": 3, "tooltipString": "Close", "onClickMessage": "HoradricCubePanelMessage:Close" } },
+            { "type": "InventoryGridWidget", "name": "grid", "fields": { "rect": { "x": 58, "y": 52, "scale": 1.0746 }, "cellCount": { "x": 10, "y": 8 }, "cellSize": { "x": 98, "y": 94 }, "gemSocketFilename": "cube_socket" } }
+        ]
+    }"#;
+
+    let mut files = HashMap::new();
+    files.insert(PROFILE_HD.into(), b"{}".to_vec());
+    files.insert(FONT_EXOCET.into(), crate::search_list::test_support::box_font());
+    files.insert(format!("{LAYOUTS}{LAYOUT_FILE}"), layout_json.as_bytes().to_vec());
+    let assets = Assets::load(Box::new(MemFiles(files))).unwrap();
+    for (name, w, h, frames) in [
+        ("cube_bg", 1162, 1507, 1),
+        ("cube_convert", 116, 116, 3),
+        ("cube_close", 64, 64, 4),
+        ("tall_weapon", 196, 392, 1),
+    ] {
+        assets.insert_sheet(name, Sheet::solid(name, w, h, frames, [255, 255, 255, 255]));
+    }
+
+    let l = CubeLayout::load(&assets).unwrap();
+    assert_eq!((l.grid.origin, l.grid.cells), ([58., 52.], [10, 8]));
+    assert!((l.grid.scale - 1.0746).abs() < 1e-6);
+    assert!((l.grid.cell[0] - 98. * 1.0746).abs() < 1e-4);
+    assert!((l.grid.cell[1] - 94. * 1.0746).abs() < 1e-4);
+    assert_eq!(l.transmute.as_ref().unwrap().at, [526., 904.]);
+    assert_eq!(l.close.as_ref().unwrap().at, [1015., 1350.]);
+
+    let items = [Item { id: 1, label: "Polearm", size: [2, 4], location: Location::Bag { column: 8, row: 4 }, icon: Some("tall_weapon") }];
+    let cube = Inventory { size: [10, 8], equipment: &[], items: &items };
+    let frame = CubeFrame { cube: &cube, carried: None, inventory: None };
+    let mut panel = CubePanel::default();
+    panel.set_open(true);
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let mut state = UiState::default();
+    let idle = Input::default();
+    let mut ui = Ui::new(&assets, &mut fonts, &idle, &mut state, 1920, 1080);
+    let _ = panel.draw(&mut ui, &l, &frame);
+    let quads = ui.finish().0.quads;
+
+    let same_sheet = |q: &crate::draw::Quad, name: &str| {
+        let target = assets.sheet(name).unwrap();
+        matches!(&q.tex, Tex::Sheet(s) if std::sync::Arc::ptr_eq(s, &target))
+    };
+    let transform = l.transform([1920., 1080.]);
+    let item_area = transform.rect(l.grid.footprint(8, 4, [2, 4]));
+    let item_quad = quads.iter().find(|q| same_sheet(q, "tall_weapon")).expect("item drawn");
+    assert!(item_quad.dst[2] <= item_area.w + 0.01 && item_quad.dst[3] <= item_area.h + 0.01);
+    let conv_quad = quads.iter().find(|q| same_sheet(q, "cube_convert")).expect("convert drawn");
+    assert!(conv_quad.src[0].abs() < 1e-4, "disabled convert uses normal frame 0, src={:?}", conv_quad.src);
+}

@@ -49,7 +49,10 @@ fn installed_extra_tabs() {
     assert_eq!([l.slots[0].len(), l.slots[1].len(), l.slots[2].len()], [35, 23, 33]);
     assert_eq!(l.slots(2)[0], Slot { code: "gcw".into(), rect: LRect { x: 164., y: 232., w: 98., h: 98. } });
     assert_eq!(l.slots(4).last().map(|s| s.code.as_str()), Some("r33"));
-    assert_eq!(l.cube_grid, Some(([431., 784.], [3, 4])));
+    let cube_grid = l.cube_grid.as_ref().unwrap();
+    assert_eq!((cube_grid.origin, cube_grid.cells, cube_grid.cell, cube_grid.scale), ([431., 784.], [3, 4], [98., 98.], 1.));
+    let convert = l.convert.as_ref().unwrap();
+    assert_eq!((convert.at, convert.hovered_frame, convert.message.as_str()), ([520., 1239.], 2, "BankPanelMessage:Convert"));
 
     // Automatic deposits from Personal must work even before the first confirmed count.
     let mut deposits = StashTabs::default();
@@ -703,13 +706,14 @@ fn seven_tab_multipage_tree() -> Value {
                 "type": "Widget",
                 "name": "advancedstash_horadriccube",
                 "children": [
+                    { "type": "ImageWidget", "name": "horadriccube_cells", "fields": { "rect": { "x": 432, "y": 786 }, "filename": "cube_cells" } },
                     {
                         "type": "InventoryGridWidget",
                         "name": "horadriccube_grid",
-                        "fields": { "rect": { "x": 438, "y": 869, "scale": 0.2869 }, "cellCount": { "x": 10, "y": 8 }, "cellSize": { "x": 98, "y": 98 } }
+                        "fields": { "rect": { "x": 438, "y": 869, "scale": 0.2869 }, "cellCount": { "x": 10, "y": 8 }, "cellSize": { "x": 98, "y": 98 }, "gemSocketFilename": "cube_socket" }
                     },
                     { "type": "ImageWidget", "name": "horadriccube_cover", "fields": { "rect": { "x": 432, "y": 786 }, "filename": "cube_cover" } },
-                    { "type": "ButtonWidget", "name": "convert", "fields": { "rect": { "x": 520, "y": 1239 }, "filename": "cube_convert" } }
+                    { "type": "ButtonWidget", "name": "convert", "fields": { "rect": { "x": 520, "y": 1239 }, "filename": "cube_convert", "hoveredFrame": 2, "tooltipString": "Transmute", "onClickMessage": "BankPanelMessage:Convert" } }
                 ]
             }
         ]
@@ -956,4 +960,194 @@ fn multipage_subpage_arrows_hover_scaling_cube_hiding_and_drop_clicks() {
     }
     assert!(!panel.is_open());
     assert!(!panel.take_advanced_drop_click());
+}
+
+#[test]
+fn embedded_stash_cube_cells_scaled_grid_items_and_transmute_button() {
+    use crate::assets::{Assets, Files, Sheet, FONT_EXOCET, LAYOUTS, PROFILE_HD};
+    use crate::draw::Tex;
+    use crate::horadric_cube_panel::{CubeCursorPlace, CubeEvent, CubeMove, CubePlace};
+    use crate::inventory::{Inventory, Item, ItemVisuals, Location, ServerCursor};
+    use crate::inventory_layout::Variant;
+    use crate::stash_panel::{EmbeddedCubeFrame, StashFrame, StashPanel, EXPANSION_FILE};
+    use crate::text::Fonts;
+    use crate::ui::{Input, UiState};
+
+    struct MemFiles(HashMap<String, Vec<u8>>);
+    impl Files for MemFiles {
+        fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+            self.0.get(rel).cloned().ok_or_else(|| format!("missing {rel}"))
+        }
+    }
+
+    let tree = seven_tab_multipage_tree();
+    let parsed = StashTabsLayout::from_tree(&tree, &Profile::default()).unwrap();
+    let cells_img = parsed.cube_cells.as_ref().expect("horadriccube_cells parsed");
+    assert_eq!((cells_img.at, cells_img.sheet.as_str(), cells_img.frame), ([432., 786.], "cube_cells", 0));
+    let cube_grid = parsed.cube_grid.as_ref().expect("horadriccube_grid parsed");
+    assert_eq!((cube_grid.origin, cube_grid.cells), ([438., 869.], [10, 8]));
+    assert!((cube_grid.scale - 0.2869).abs() < 1e-6);
+    assert!((cube_grid.cell[0] - 98. * 0.2869).abs() < 1e-4);
+    assert!((cube_grid.cell[1] - 98. * 0.2869).abs() < 1e-4);
+    assert_eq!(cube_grid.gem_socket.as_deref(), Some("cube_socket"));
+    let convert_btn = parsed.convert.as_ref().expect("convert button parsed");
+    assert_eq!(
+        (convert_btn.at, convert_btn.sheet.as_str(), convert_btn.hovered_frame, convert_btn.tooltip.as_str(), convert_btn.message.as_str()),
+        ([520., 1239.], "cube_convert", 2, "Transmute", "BankPanelMessage:Convert")
+    );
+
+    let mut files = HashMap::new();
+    files.insert(PROFILE_HD.into(), b"{}".to_vec());
+    files.insert(FONT_EXOCET.into(), crate::search_list::test_support::box_font());
+    files.insert(format!("{LAYOUTS}{EXPANSION_FILE}"), serde_json::to_vec(&tree).unwrap());
+    let assets = Assets::load(Box::new(MemFiles(files))).unwrap();
+    for (name, w, h, frames) in [
+        ("bg_personal", 1162, 1507, 1),
+        ("bg_gems", 1162, 1507, 1),
+        ("bg_materials", 1162, 1507, 1),
+        ("bg_runes", 1162, 1507, 1),
+        ("ov_mat", 900, 900, 1),
+        ("ov_relics", 900, 900, 1),
+        ("ov_orbs", 900, 900, 1),
+        ("extra_sel", 250, 150, 1),
+        ("arrow_left", 64, 64, 4),
+        ("arrow_right", 64, 64, 4),
+        ("tabs_sheet", 139, 72, 2),
+        ("close_btn", 64, 64, 4),
+        ("cube_cells", 293, 391, 1),
+        ("cube_cover", 293, 391, 1),
+        ("cube_convert", 116, 116, 3),
+        ("gem_item", 98, 98, 1),
+        ("tall_item", 98, 196, 1),
+    ] {
+        assets.insert_sheet(name, Sheet::solid(name, w, h, frames, [255, 255, 255, 255]));
+    }
+
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let mut state = UiState::default();
+    let stash_layout = StashLayout::load(&assets, Variant::Expansion).unwrap();
+    let transform = stash_layout.transform([1920., 1080.]);
+    let inv = Inventory { size: [10, 10], equipment: &[], items: &[] };
+    let frame = StashFrame { stash: &inv, gold_bank: None, carried: None, inventory: None };
+    let cube_items = [
+        Item { id: 101, label: "Gem", size: [1, 1], location: Location::Bag { column: 0, row: 0 }, icon: Some("gem_item") },
+        Item { id: 102, label: "Staff", size: [1, 1], location: Location::Bag { column: 9, row: 7 }, icon: Some("tall_item") },
+    ];
+    let cube_inv = Inventory { size: [10, 8], equipment: &[], items: &cube_items };
+    let visuals = ItemVisuals::default();
+
+    let mut panel = StashPanel::default();
+    panel.set_open(true);
+    panel.tabs.set_caps(StashCaps { shared_pages: 2, advanced: Some(vec![]), shared_gold: None, cube: true });
+    assert!(panel.tabs.select(2));
+
+    let same_sheet = |q: &crate::draw::Quad, name: &str| {
+        let target = assets.sheet(name).unwrap();
+        matches!(&q.tex, Tex::Sheet(s) if std::sync::Arc::ptr_eq(s, &target))
+    };
+
+    let cell_center = |col: u8, row: u8| {
+        let r = transform.rect(cube_grid.footprint(col, row, [1, 1]));
+        r.center()
+    };
+    let convert_center = {
+        let p = transform.point(convert_btn.at);
+        let scale = 1080. / crate::ui::LAYOUT_HEIGHT;
+        [p[0] + 58. * scale, p[1] + 58. * scale]
+    };
+
+    // With caps.cube = true, cube_cells draws BEFORE cube items, cover is hidden, and items fit their scaled cells.
+    let cube_frame = EmbeddedCubeFrame { cube: &cube_inv, carried: None, transmute_ready: false, red_items: &[], item_visuals: &visuals };
+    let hover_input = Input { cursor: cell_center(9, 7), ..Default::default() };
+    let mut ui = Ui::new(&assets, &mut fonts, &hover_input, &mut state, 1920, 1080);
+    let _ = panel.draw_confirmed_with_cube(&mut ui, &stash_layout, &frame, Some(&cube_frame), Some((2, 0)), false, false);
+    let quads = ui.finish().0.quads;
+    let cells_pos = quads.iter().position(|q| same_sheet(q, "cube_cells")).expect("cube_cells drawn");
+    let gem_pos = quads.iter().position(|q| same_sheet(q, "gem_item")).expect("gem_item drawn");
+    let tall_pos = quads.iter().position(|q| same_sheet(q, "tall_item")).expect("tall_item drawn");
+    assert!(cells_pos < gem_pos && cells_pos < tall_pos, "cube_cells must draw before cube items");
+    assert!(!quads.iter().any(|q| same_sheet(q, "cube_cover")), "cover hidden when player owns cube");
+    let tall_cell = transform.rect(cube_grid.footprint(9, 7, [1, 1]));
+    let tall_quad = &quads[tall_pos];
+    assert!(tall_quad.dst[2] <= tall_cell.w + 0.01 && tall_quad.dst[3] <= tall_cell.h + 0.01);
+    assert!((tall_quad.dst[3] - tall_cell.h).abs() < 0.01 && (tall_quad.dst[2] - tall_cell.w * 0.5).abs() < 0.01);
+    assert_eq!(panel.hovered_cube_item(), Some(102));
+    assert_eq!(panel.hovered_cube_tooltip_anchor(102), Some(tall_cell));
+    // Disabled 3-frame Transmute button draws frame 0 (normal), not frame 2 (hovered).
+    let conv_quad = quads.iter().find(|q| same_sheet(q, "cube_convert")).expect("convert drawn");
+    assert!(conv_quad.src[0].abs() < 1e-4, "disabled convert uses normal frame 0, src={:?}", conv_quad.src);
+
+    // Clicking convert when transmute_ready = true emits CubeEvent::Transmute and does not trigger advanced_drop_click.
+    let armed_cube = EmbeddedCubeFrame { cube: &cube_inv, carried: None, transmute_ready: true, red_items: &[], item_visuals: &visuals };
+    for pressed in [true, false] {
+        let input = Input { cursor: convert_center, pressed, down: pressed, released: !pressed, ..Default::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+        let _ = panel.draw_confirmed_with_cube(&mut ui, &stash_layout, &frame, Some(&armed_cube), Some((2, 0)), false, false);
+    }
+    assert_eq!(panel.take_cube_event(), Some(CubeEvent::Transmute));
+    assert!(!panel.take_advanced_drop_click());
+
+    // Picking item 101 at (0, 0) and placing it at (4, 3) emits CubeEvent::Move.
+    for pressed in [true, false] {
+        let input = Input { cursor: cell_center(0, 0), pressed, down: pressed, released: !pressed, ..Default::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+        let _ = panel.draw_confirmed_with_cube(&mut ui, &stash_layout, &frame, Some(&armed_cube), Some((2, 0)), false, false);
+    }
+    assert!(panel.carrying_cube(&cube_inv) && panel.selected_cube_item(&cube_inv) == Some(101));
+    assert!(!panel.take_advanced_drop_click());
+
+    for pressed in [true, false] {
+        let input = Input { cursor: cell_center(4, 3), pressed, down: pressed, released: !pressed, ..Default::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+        let _ = panel.draw_confirmed_with_cube(&mut ui, &stash_layout, &frame, Some(&armed_cube), Some((2, 0)), false, false);
+    }
+    assert_eq!(
+        panel.take_cube_event(),
+        Some(CubeEvent::Move(CubeMove {
+            item_id: 101,
+            from: CubePlace::Cube { column: 0, row: 0 },
+            to: CubePlace::Cube { column: 4, row: 3 },
+        }))
+    );
+    assert!(!panel.take_advanced_drop_click());
+
+    // Placing an Inventory-carried item into embedded cube emits Inventory -> Cube move without drop click.
+    panel.clear_local_selection();
+    let carried = Item { id: 205, label: "Rune", size: [1, 1], location: Location::Bag { column: 2, row: 1 }, icon: Some("gem_item") };
+    let carry_cube = EmbeddedCubeFrame { cube: &cube_inv, carried: Some(carried), transmute_ready: true, red_items: &[], item_visuals: &visuals };
+    for pressed in [true, false] {
+        let input = Input { cursor: cell_center(5, 2), pressed, down: pressed, released: !pressed, ..Default::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+        let _ = panel.draw_confirmed_with_cube(&mut ui, &stash_layout, &frame, Some(&carry_cube), Some((2, 0)), false, false);
+    }
+    assert_eq!(
+        panel.take_cube_event(),
+        Some(CubeEvent::Move(CubeMove {
+            item_id: 205,
+            from: CubePlace::Inventory(Location::Bag { column: 2, row: 1 }),
+            to: CubePlace::Cube { column: 5, row: 2 },
+        }))
+    );
+    assert!(!panel.take_advanced_drop_click());
+
+    // Placing a server-cursor item into embedded cube records CubeCursorPlace without drop click.
+    panel.set_server_cursor(Some(ServerCursor { id: 309, size: Some([1, 1]) }));
+    for pressed in [true, false] {
+        let input = Input { cursor: cell_center(6, 5), pressed, down: pressed, released: !pressed, ..Default::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+        let _ = panel.draw_confirmed_with_cube(&mut ui, &stash_layout, &frame, Some(&armed_cube), Some((2, 0)), false, false);
+    }
+    assert_eq!(panel.take_cube_cursor_place(), Some(CubeCursorPlace { item_id: 309, column: 6, row: 5 }));
+    assert!(!panel.take_advanced_drop_click());
+
+    // Without caps.cube, cube_cover is drawn and cube_cells + cube items are hidden.
+    panel.set_server_cursor(None);
+    panel.tabs.set_caps(StashCaps { shared_pages: 2, advanced: Some(vec![]), shared_gold: None, cube: false });
+    let idle = Input::default();
+    let mut ui = Ui::new(&assets, &mut fonts, &idle, &mut state, 1920, 1080);
+    let _ = panel.draw_confirmed_with_cube(&mut ui, &stash_layout, &frame, Some(&armed_cube), Some((2, 0)), false, false);
+    let quads = ui.finish().0.quads;
+    assert!(quads.iter().any(|q| same_sheet(q, "cube_cover")));
+    assert!(!quads.iter().any(|q| same_sheet(q, "cube_cells")));
+    assert!(!quads.iter().any(|q| same_sheet(q, "gem_item")));
 }

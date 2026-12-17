@@ -1396,7 +1396,10 @@ pub(crate) fn button(ui: &mut Ui<'_>, wid: &str, b: &ButtonLayout, at: [f32; 2])
 
 /// Panel button with explicit `enabled` state while preserving hover tooltips.
 pub(crate) fn button_enabled(ui: &mut Ui<'_>, wid: &str, b: &ButtonLayout, at: [f32; 2], enabled: bool) -> bool {
-    let frames = Frames { hovered: b.hovered_frame, ..Frames::default() };
+    let mut frames = b.frames();
+    if frames.disabled == frames.hovered && b.fields.get("disabledFrame").is_none() {
+        frames.disabled = frames.normal;
+    }
     let style = crate::text::Style::new(crate::assets::Face::Exocet, 26., crate::style::WHITE);
     let resp = ui.button(wid, &b.sheet, frames, at, "", &style, enabled, false, b.sound.as_deref());
     if !b.tooltip.is_empty() {
@@ -1437,6 +1440,32 @@ pub(crate) fn draw_quantity_badge(ui: &mut Ui<'_>, area: Rect, quantity: u32) {
 /// [`draw_item_styled`] at a widget's `rect.scale` (sprite, label and quantity badge scale with it).
 pub(crate) fn draw_item_scaled(ui: &mut Ui<'_>, item: &Item<'_>, area: Rect, centred: bool, visual: ItemVisual, widget_scale: f32) {
     ui.scaled(widget_scale, |ui| draw_item_styled(ui, item, area, centred, visual));
+}
+
+pub(crate) fn draw_item_fitted(ui: &mut Ui<'_>, item: &Item<'_>, area: Rect, visual: ItemVisual, widget_scale: f32) {
+    ui.scaled(widget_scale, |ui| {
+        let tint = item_icon_tint(ui.assets, visual);
+        if let Some(sheet) = item.icon.and_then(|name| ui.sheet(name)) {
+            let mut size = [ui.px(sheet.frame_w as f32), ui.px(sheet.h as f32)];
+            if size[0] > 0. && size[1] > 0. {
+                let fit = (area.w / size[0]).min(area.h / size[1]).min(1.0);
+                size = [size[0] * fit, size[1] * fit];
+            }
+            let at = [area.x + (area.w - size[0]) * 0.5, area.y + (area.h - size[1]) * 0.5];
+            ui.image_in(&sheet, 0, Rect::new(at[0], at[1], size[0], size[1]), tint);
+        } else {
+            let mut color = crate::style::WHITE;
+            color[3] *= tint[3];
+            let style = crate::text::Style::new(crate::assets::Face::Formal, 20., color)
+                .align(crate::text::HAlign::Center, crate::text::VAlign::Center);
+            ui.push_clip(area);
+            ui.text(item.label, &style, area);
+            ui.pop_clip();
+        }
+        if let Some(quantity) = visual.quantity {
+            draw_quantity_badge(ui, area, quantity);
+        }
+    });
 }
 
 /// An item picture at its native size: centred in `area` (`centred`) or from its top-left corner, applying
