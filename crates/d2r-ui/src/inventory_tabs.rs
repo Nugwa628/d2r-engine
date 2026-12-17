@@ -1,16 +1,186 @@
-//! Extra inventory pages: a tab strip (backpack plus one tab per caller-provided page) and a grid view for the chosen page.
-use crate::assets::Face;
+//! Extra inventory pages: toggle button, separate left-side auxiliary panel with summary band and grid, plus legacy inline tab strip.
+use crate::assets::{Assets, Face, SheetRef};
 use crate::draw::Rect;
-use crate::inventory::{draw_item_styled, Item, ItemVisual, ItemVisuals, Location};
+use crate::inventory::{draw_item_scaled, draw_item_styled, Item, ItemVisual, ItemVisuals, Location};
 use crate::inventory_layout::{GridDims, GridLayout, InventoryLayout, PanelTransform, ScreenGrid};
-use crate::jsonc::LRect;
+use crate::jsonc::{self, LRect};
+use crate::style::style_of;
 use crate::text::{HAlign, Style, VAlign};
-use crate::ui::{id, Ui};
+use crate::ui::{id, Frames, Ui};
 
 /// Label of the base backpack tab until the caller sets [`InventoryTabs::backpack_label`].
 pub const BACKPACK_LABEL: &str = "Backpack";
 /// Straight-alpha tint over the cells of an extra page covered by its [`ExtraPageLayout::charm_rects`].
 pub const CHARM_TINT: [f32; 4] = [0.25, 0.55, 0.95, 0.30];
+
+/// Default inventory-panel coordinates of the single auxiliary-page toggle button (between Send-to-Stash and Gold).
+pub const DEFAULT_TOGGLE_AT: [f32; 2] = [214., 1375.];
+pub const DEFAULT_TOGGLE_SIZE: [f32; 2] = [56., 56.];
+pub const DEFAULT_TOGGLE_SHEET: &str = "PANEL\\invtabs\\button";
+pub const DEFAULT_GRID_BACKDROP_SHEET: &str = "PANEL\\invtabs\\stockgrid";
+pub const DEFAULT_LIST_MODE_SHEET: &str = "PANEL\\invtabs\\listmode";
+pub const SIDE_PANEL_BG_SHEET: &str = "PANEL\\panel_bg";
+pub const SIDE_PANEL_CLOSE_SHEET: &str = "PANEL\\closebtn_4x";
+pub const SIDE_PANEL_TABS_SHEET: &str = "PANEL\\stash\\MKB_Tabs_195_TGA";
+
+const DEFAULT_LEFT_PANEL_RECT: LRect = LRect { x: 236., y: -651., w: 1162., h: 1507. };
+const DEFAULT_LEFT_PANEL_ANCHOR: [f32; 2] = [0., 0.397];
+const DEFAULT_TITLE_RECT: LRect = LRect { x: 0., y: 44., w: 1162., h: 72. };
+const SIDE_INNER_X: f32 = 89.;
+const SIDE_INNER_W: f32 = 980.;
+const SIDE_TAB_Y: f32 = 146.;
+const SIDE_TAB_W: f32 = 195.;
+const SIDE_TAB_H: f32 = 72.;
+const SIDE_TABS_PER_ROW: usize = 5;
+const SIDE_CONTENT_TOP: f32 = 160.;
+const SIDE_GRID_BOTTOM: f32 = 1418.;
+const SIDE_BAND_GAP: f32 = 26.;
+const SIDE_SUMMARY_MIN: f32 = 240.;
+const SIDE_STOCK_CELL: f32 = 98.;
+const SIDE_STOCK_FRAME: f32 = 8.;
+const SIDE_STOCK_CELLS: usize = 10;
+const SIDE_TOGGLE_SIZE: f32 = 56.;
+const SIDE_CLOSE_AT: [f32; 2] = [1075., 9.];
+const SUMMARY_PAD: f32 = 16.;
+const SUMMARY_LINE_H: f32 = 34.;
+const SUMMARY_POINTS: f32 = 22.;
+const SUMMARY_SCROLLBAR_W: f32 = 12.;
+
+const SUMMARY_BG: [f32; 4] = [0.04, 0.04, 0.05, 0.84];
+const SUMMARY_BORDER: [f32; 4] = [0.48, 0.40, 0.25, 0.90];
+const SUMMARY_HEADER_COLOR: [f32; 4] = [0.78, 0.70, 0.46, 1.];
+const SUMMARY_STAT_COLOR: [f32; 4] = [0.43, 0.43, 1.0, 1.];
+const SUMMARY_MUTED_COLOR: [f32; 4] = [0.64, 0.62, 0.58, 1.];
+const SUMMARY_TRACK_COLOR: [f32; 4] = [0.12, 0.11, 0.09, 0.85];
+const SUMMARY_THUMB_COLOR: [f32; 4] = [0.58, 0.48, 0.30, 0.95];
+
+/// Configurable sprite paths and coordinates for the inventory toggle button and auxiliary side panel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExtraPageUiConfig {
+    pub toggle_at: [f32; 2],
+    pub toggle_size: [f32; 2],
+    pub toggle_sheet: Option<String>,
+    pub toggle_frames: Frames,
+    pub grid_backdrop_sheet: Option<String>,
+    pub list_mode_sheet: Option<String>,
+    pub empty_summary: String,
+}
+
+impl Default for ExtraPageUiConfig {
+    fn default() -> Self {
+        Self {
+            toggle_at: DEFAULT_TOGGLE_AT,
+            toggle_size: DEFAULT_TOGGLE_SIZE,
+            toggle_sheet: Some(DEFAULT_TOGGLE_SHEET.to_owned()),
+            toggle_frames: Frames::default(),
+            grid_backdrop_sheet: Some(DEFAULT_GRID_BACKDROP_SHEET.to_owned()),
+            list_mode_sheet: Some(DEFAULT_LIST_MODE_SHEET.to_owned()),
+            empty_summary: "No active charms".to_owned(),
+        }
+    }
+}
+
+/// Grouping mode for the side panel's top stat summary band.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SummaryMode {
+    #[default]
+    All,
+    ByItem,
+}
+
+impl SummaryMode {
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::All => Self::ByItem,
+            Self::ByItem => Self::All,
+        }
+    }
+}
+
+/// Visual role of one line in the side panel's summary band.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SummaryLineKind {
+    Header,
+    Stat,
+    Muted,
+}
+
+/// One display line in the side panel's summary band.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SummaryLine {
+    pub text: String,
+    pub kind: SummaryLineKind,
+}
+
+/// Events reported by [`InventoryTabs::draw_side_panel`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidePanelEvent {
+    Close,
+    PageSelected(u8),
+    SummaryMode(SummaryMode),
+    Cell(PageClick),
+}
+
+/// Layout-space geometry of the auxiliary left-side panel for one active extra page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SidePanelLayout {
+    pub root: LRect,
+    pub anchor: [f32; 2],
+    pub panel_scale: f32,
+    pub cell: f32,
+    pub frame: f32,
+    pub grid: LRect,
+    pub summary_band: LRect,
+    pub list_mode: LRect,
+    pub tab_rows: usize,
+}
+
+impl SidePanelLayout {
+    pub fn compute(assets: &Assets, cols: u8, rows: u8, page_count: usize) -> Self {
+        let root_val = assets.var("LeftPanelRect");
+        let root_raw = jsonc::rect_of(Some(&root_val));
+        let root = if root_raw.w > 0. && root_raw.h > 0. { root_raw } else { DEFAULT_LEFT_PANEL_RECT };
+        let anchor_val = assets.var("LeftPanelAnchor");
+        let anchor = if anchor_val.is_object() { jsonc::xy_of(Some(&anchor_val)) } else { DEFAULT_LEFT_PANEL_ANCHOR };
+        let panel_scale = jsonc::rect_scale(Some(&root_val));
+        let tab_rows = if page_count > 1 { page_count.div_ceil(SIDE_TABS_PER_ROW) } else { 0 };
+        let top = if tab_rows > 0 { SIDE_TAB_Y + tab_rows as f32 * SIDE_TAB_H + 14. } else { SIDE_CONTENT_TOP };
+        let max_h = (SIDE_GRID_BOTTOM - top - (SIDE_SUMMARY_MIN + SIDE_BAND_GAP)).max(20.);
+        let cols_f = f32::from(cols.max(1));
+        let rows_f = f32::from(rows.max(1));
+        let cell = SIDE_STOCK_CELL.min((SIDE_INNER_W / cols_f).floor()).min((max_h / rows_f).floor()).max(20.);
+        let frame = if (cell - SIDE_STOCK_CELL).abs() < 0.01 { SIDE_STOCK_FRAME } else { (SIDE_STOCK_FRAME * cell / SIDE_STOCK_CELL).floor().max(1.) };
+        let grid_w = cols_f * cell;
+        let grid_h = rows_f * cell;
+        let grid = LRect {
+            x: SIDE_INNER_X + ((SIDE_INNER_W - grid_w) * 0.5).floor(),
+            y: SIDE_GRID_BOTTOM - grid_h,
+            w: grid_w,
+            h: grid_h,
+        };
+        let summary_band = LRect {
+            x: SIDE_INNER_X,
+            y: top,
+            w: SIDE_INNER_W,
+            h: (grid.y - frame - SIDE_BAND_GAP - top).max(0.),
+        };
+        let list_mode = LRect {
+            x: summary_band.x + summary_band.w - SIDE_TOGGLE_SIZE,
+            y: summary_band.y,
+            w: SIDE_TOGGLE_SIZE,
+            h: SIDE_TOGGLE_SIZE,
+        };
+        Self { root, anchor, panel_scale, cell, frame, grid, summary_band, list_mode, tab_rows }
+    }
+
+    pub fn transform(&self, extent: [f32; 2]) -> PanelTransform {
+        PanelTransform::new(extent, self.anchor, self.root, self.panel_scale)
+    }
+
+    pub fn panel_bounds(&self, extent: [f32; 2]) -> Rect {
+        self.transform(extent).rect(LRect { x: 0., y: 0., w: self.root.w, h: self.root.h })
+    }
+}
 
 const PAGE_BACKDROP: [f32; 4] = [0., 0., 0., 0.72];
 const GRID_LINE: [f32; 4] = [0.55, 0.50, 0.40, 0.55];
@@ -211,13 +381,18 @@ impl PageGrid {
     }
 }
 
-/// The tab strip and the active tab of an inventory panel with extra pages.
+/// The extra-page controller: single inventory toggle button, separate left-side panel with summary band and grid, plus legacy strip.
 #[derive(Clone, Debug)]
 pub struct InventoryTabs {
     pages: Vec<ExtraPageLayout>,
     active: Tab,
+    side_open: bool,
+    summary_mode: SummaryMode,
+    summary_scroll: f32,
+    hovered_side_item: Option<(u8, u32, Rect)>,
     pub metrics: TabStripMetrics,
     pub backpack_label: String,
+    pub ui_config: ExtraPageUiConfig,
 }
 
 impl Default for InventoryTabs {
@@ -229,7 +404,17 @@ impl Default for InventoryTabs {
 impl InventoryTabs {
     /// A strip with the backpack tab and one tab per page, in order; a later page with an id already taken is dropped.
     pub fn new(pages: Vec<ExtraPageLayout>) -> Self {
-        let mut tabs = Self { pages: Vec::new(), active: Tab::Backpack, metrics: TabStripMetrics::default(), backpack_label: BACKPACK_LABEL.to_string() };
+        let mut tabs = Self {
+            pages: Vec::new(),
+            active: Tab::Backpack,
+            side_open: false,
+            summary_mode: SummaryMode::All,
+            summary_scroll: 0.,
+            hovered_side_item: None,
+            metrics: TabStripMetrics::default(),
+            backpack_label: BACKPACK_LABEL.to_string(),
+            ui_config: ExtraPageUiConfig::default(),
+        };
         tabs.set_pages(pages);
         tabs
     }
@@ -245,6 +430,370 @@ impl InventoryTabs {
         if !self.has_tab(self.active) {
             self.active = Tab::Backpack;
         }
+        if self.pages.is_empty() {
+            self.side_open = false;
+            self.hovered_side_item = None;
+        } else if self.side_open && self.active == Tab::Backpack {
+            self.active = Tab::Page(self.pages[0].page);
+        }
+    }
+
+    /// Whether the separate left-side extra-page panel is currently open.
+    pub fn is_side_panel_open(&self) -> bool {
+        self.side_open && self.active_page().is_some()
+    }
+
+    /// Opens or closes the separate left-side extra-page panel; opening selects the first page if none is active.
+    pub fn set_side_panel_open(&mut self, open: bool) {
+        if open {
+            if let Some(first) = self.pages.first() {
+                self.side_open = true;
+                if self.active == Tab::Backpack {
+                    self.active = Tab::Page(first.page);
+                }
+            }
+        } else {
+            self.side_open = false;
+            self.active = Tab::Backpack;
+            self.hovered_side_item = None;
+        }
+    }
+
+    /// Toggles the separate left-side extra-page panel and returns the new open state.
+    pub fn toggle_side_panel(&mut self) -> bool {
+        let next = !self.is_side_panel_open();
+        self.set_side_panel_open(next);
+        self.is_side_panel_open()
+    }
+
+    pub fn summary_mode(&self) -> SummaryMode {
+        self.summary_mode
+    }
+
+    pub fn set_summary_mode(&mut self, mode: SummaryMode) {
+        if self.summary_mode != mode {
+            self.summary_mode = mode;
+            self.summary_scroll = 0.;
+        }
+    }
+
+    /// Item hovered in the side panel on the last drawn frame: `(page_id, item_id, screen_rect)`.
+    pub fn hovered_side_item(&self) -> Option<(u8, u32, Rect)> {
+        self.hovered_side_item
+    }
+
+    /// Screen rect of the single toggle button on the right-side Inventory panel (`None` when no extra pages exist).
+    pub fn toggle_button_rect(&self, layout: &InventoryLayout, extent: [f32; 2]) -> Option<Rect> {
+        if self.pages.is_empty() {
+            return None;
+        }
+        let [x, y] = self.ui_config.toggle_at;
+        let [w, h] = self.ui_config.toggle_size;
+        Some(layout.transform(extent).rect(LRect { x, y, w, h }))
+    }
+
+    /// Draws the single auxiliary-page toggle button on the Inventory panel; returns true when clicked.
+    pub fn draw_toggle_button(&mut self, ui: &mut Ui<'_>, layout: &InventoryLayout) -> bool {
+        let Some(first) = self.pages.first() else { return false };
+        let extent = [ui.w, ui.h];
+        let transform = layout.transform(extent);
+        let tip_label = if first.name.is_empty() { "Extra Page".to_owned() } else { first.name.clone() };
+        let active = self.is_side_panel_open();
+        let cfg = &self.ui_config;
+        transform.paint(ui, |ui| {
+            let at = transform.point(cfg.toggle_at);
+            let rect = transform.rect(LRect { x: cfg.toggle_at[0], y: cfg.toggle_at[1], w: cfg.toggle_size[0], h: cfg.toggle_size[1] });
+            let clicked = if let Some(sheet) = cfg.toggle_sheet.as_deref().filter(|s| ui.sheet(s).is_some()) {
+                let style = Style::new(Face::Exocet, 22., LABEL_ACTIVE);
+                ui.button("inventory_tabs.toggle", sheet, cfg.toggle_frames, at, "", &style, true, active, Some("cursor_menu_select_hd")).clicked
+            } else {
+                let resp = ui.interact(id(&["inventory_tabs", "toggle"]), rect, true);
+                let fill = if active { TAB_ACTIVE } else if resp.hovered { TAB_HOVER } else { TAB_IDLE };
+                ui.fill(rect, fill);
+                draw_border(ui, rect, TAB_BORDER);
+                let glyph: String = tip_label.chars().take(1).collect();
+                let style = Style::new(Face::Exocet, 24., if active { LABEL_ACTIVE } else { LABEL_IDLE }).align(HAlign::Center, VAlign::Center);
+                ui.text(&glyph, &style, rect);
+                resp.clicked
+            };
+            let tip = crate::options::tip_style(ui, &serde_json::Value::Null);
+            let scale = ui.h / crate::ui::LAYOUT_HEIGHT;
+            let panel_scale = std::mem::replace(&mut ui.scale, scale);
+            ui.tooltip(id(&["inventory_tabs", "toggle", "tooltip"]), rect, &tip_label, &tip);
+            ui.scale = panel_scale;
+            clicked
+        })
+    }
+
+    /// Layout-space geometry of the left-side panel for the currently open page.
+    pub fn side_panel_layout(&self, assets: &Assets) -> Option<SidePanelLayout> {
+        if !self.side_open {
+            return None;
+        }
+        let page = self.active_page()?;
+        let vis = page.visible();
+        if vis.cols == 0 || vis.rows == 0 {
+            return None;
+        }
+        Some(SidePanelLayout::compute(assets, vis.cols, vis.rows, self.pages.len()))
+    }
+
+    /// Screen bounds of the open left-side extra-page panel.
+    pub fn side_panel_bounds(&self, assets: &Assets, extent: [f32; 2]) -> Option<Rect> {
+        Some(self.side_panel_layout(assets)?.panel_bounds(extent))
+    }
+
+    /// Screen bounds of the active grid inside the open left-side panel.
+    pub fn side_panel_grid_bounds(&self, assets: &Assets, extent: [f32; 2]) -> Option<Rect> {
+        let lay = self.side_panel_layout(assets)?;
+        Some(lay.transform(extent).rect(lay.grid))
+    }
+
+    /// Draws the separate left-side extra-page panel (frame, title, close button, summary band, grid and items).
+    pub fn draw_side_panel(
+        &mut self,
+        ui: &mut Ui<'_>,
+        contents: &[PageContents<'_>],
+        summary: &[SummaryLine],
+    ) -> Option<SidePanelEvent> {
+        self.hovered_side_item = None;
+        if !self.side_open {
+            return None;
+        }
+        let Some(page) = self.active_page().cloned() else {
+            self.side_open = false;
+            return None;
+        };
+        let vis = page.visible();
+        if vis.cols == 0 || vis.rows == 0 {
+            return None;
+        }
+        let extent = [ui.w, ui.h];
+        let lay = SidePanelLayout::compute(ui.assets, vis.cols, vis.rows, self.pages.len());
+        let transform = lay.transform(extent);
+        transform.paint(ui, |ui| self.draw_side_panel_local(ui, &page, vis, &lay, transform, contents, summary))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_side_panel_local(
+        &mut self,
+        ui: &mut Ui<'_>,
+        page: &ExtraPageLayout,
+        vis: CellRect,
+        lay: &SidePanelLayout,
+        transform: PanelTransform,
+        contents: &[PageContents<'_>],
+        summary: &[SummaryLine],
+    ) -> Option<SidePanelEvent> {
+        let mut event = None;
+        let catcher = transform.rect(LRect { x: 0., y: 0., w: lay.root.w, h: lay.root.h });
+        ui.interact(id(&["inventory_tabs", "side_catcher"]), catcher, true);
+
+        if let Some(bg) = ui.sheet(SIDE_PANEL_BG_SHEET) {
+            let p = transform.point([0., 0.]);
+            ui.image_in(&bg, 0, Rect::new(p[0], p[1], ui.px(bg.frame_w as f32), ui.px(bg.h as f32)), [1.; 4]);
+        } else {
+            ui.fill(catcher, [0.06, 0.05, 0.04, 0.96]);
+            draw_border(ui, catcher, TAB_BORDER);
+        }
+        let hinge_sheet_val = ui.assets.var("LeftHingeSprite");
+        if let Some(hinge_sheet) = hinge_sheet_val.as_str() {
+            let hinge_rect = jsonc::rect_of(Some(&ui.assets.var("LeftHingeRect")));
+            let p = transform.point([hinge_rect.x, hinge_rect.y]);
+            ui.image(hinge_sheet, 0, p, [1.; 4]);
+        }
+        let title_raw = jsonc::rect_of(Some(&ui.assets.var("InGamePanelTitleRect")));
+        let title_lrect = if title_raw.w > 0. && title_raw.h > 0. { title_raw } else { DEFAULT_TITLE_RECT };
+        let title_style_val = ui.assets.var("StyleTitleBlock");
+        let title_style = if title_style_val.is_object() {
+            style_of(&title_style_val)
+        } else {
+            Style::new(Face::Exocet, 36., SUMMARY_HEADER_COLOR).align(HAlign::Center, VAlign::Center)
+        };
+        ui.text(&page.name, &title_style, transform.rect(title_lrect));
+
+        let close_at = transform.point(SIDE_CLOSE_AT);
+        let close_clicked = if ui.sheet(SIDE_PANEL_CLOSE_SHEET).is_some() {
+            let style = Style::new(Face::Exocet, 22., LABEL_ACTIVE);
+            ui.button("inventory_tabs.side_close", SIDE_PANEL_CLOSE_SHEET, Frames::default(), close_at, "", &style, true, false, Some("cursor_close_window_hd")).clicked
+        } else {
+            let r = transform.rect(LRect { x: SIDE_CLOSE_AT[0], y: SIDE_CLOSE_AT[1], w: 64., h: 64. });
+            let resp = ui.interact(id(&["inventory_tabs", "side_close"]), r, true);
+            ui.fill(r, if resp.hovered { TAB_HOVER } else { TAB_IDLE });
+            draw_border(ui, r, TAB_BORDER);
+            ui.text("X", &Style::new(Face::Exocet, 24., LABEL_ACTIVE).align(HAlign::Center, VAlign::Center), r);
+            resp.clicked
+        };
+        if close_clicked {
+            self.set_side_panel_open(false);
+            return Some(SidePanelEvent::Close);
+        }
+
+        // Multi-page tab bar only when more than one extra page is registered.
+        if lay.tab_rows > 0 {
+            let pages_snapshot: Vec<(u8, String)> = self.pages.iter().map(|p| (p.page, p.name.clone())).collect();
+            for (i, (page_id, name)) in pages_snapshot.iter().enumerate() {
+                let x = SIDE_INNER_X - 7. + (i % SIDE_TABS_PER_ROW) as f32 * SIDE_TAB_W;
+                let y = SIDE_TAB_Y + (i / SIDE_TABS_PER_ROW) as f32 * SIDE_TAB_H;
+                let r = transform.rect(LRect { x, y, w: SIDE_TAB_W, h: SIDE_TAB_H });
+                let on = *page_id == page.page;
+                let resp = ui.interact(id(&["inventory_tabs", "side_tab", &page_id.to_string()]), r, true);
+                if let Some(sheet) = ui.sheet(SIDE_PANEL_TABS_SHEET) {
+                    ui.image_in(&sheet, if on { 1 } else { 0 }, r, [1.; 4]);
+                } else {
+                    ui.fill(r, if on { TAB_ACTIVE } else if resp.hovered { TAB_HOVER } else { TAB_IDLE });
+                    draw_border(ui, r, TAB_BORDER);
+                }
+                let style = Style::new(Face::Exocet, LABEL_POINTS, if on { LABEL_ACTIVE } else { LABEL_IDLE }).align(HAlign::Center, VAlign::Center);
+                ui.push_clip(r);
+                ui.text(name, &style, r);
+                ui.pop_clip();
+                if resp.clicked && !on && self.select_page(*page_id) {
+                    self.summary_scroll = 0.;
+                    event = Some(SidePanelEvent::PageSelected(*page_id));
+                }
+            }
+        }
+
+        // Top band: scrollable summary well + All / By Item toggle button.
+        if lay.summary_band.h > 0. {
+            let band = transform.rect(lay.summary_band);
+            ui.fill(band, SUMMARY_BG);
+            draw_border(ui, band, SUMMARY_BORDER);
+
+            let mode_rect = transform.rect(lay.list_mode);
+            let mode_tip = match self.summary_mode {
+                SummaryMode::All => "Show bonuses by item",
+                SummaryMode::ByItem => "Show all summed bonuses",
+            };
+            let mode_clicked = if let Some(sheet) = self.ui_config.list_mode_sheet.as_deref().filter(|s| ui.sheet(s).is_some()) {
+                let f0 = match self.summary_mode {
+                    SummaryMode::All => 0,
+                    SummaryMode::ByItem => 4,
+                };
+                let frames = Frames { normal: f0, hovered: f0 + 1, pressed: f0 + 2, disabled: f0 + 3 };
+                let style = Style::new(Face::Exocet, 18., LABEL_ACTIVE);
+                ui.button("inventory_tabs.list_mode", sheet, frames, [mode_rect.x, mode_rect.y], "", &style, true, false, Some("cursor_menu_select_hd")).clicked
+            } else {
+                let resp = ui.interact(id(&["inventory_tabs", "list_mode"]), mode_rect, true);
+                ui.fill(mode_rect, if resp.hovered { TAB_HOVER } else { TAB_IDLE });
+                draw_border(ui, mode_rect, TAB_BORDER);
+                let label = match self.summary_mode {
+                    SummaryMode::All => "All",
+                    SummaryMode::ByItem => "Item",
+                };
+                ui.text(label, &Style::new(Face::Exocet, 16., LABEL_ACTIVE).align(HAlign::Center, VAlign::Center), mode_rect);
+                resp.clicked
+            };
+            let tip = crate::options::tip_style(ui, &serde_json::Value::Null);
+            let scale = ui.h / crate::ui::LAYOUT_HEIGHT;
+            let panel_scale = std::mem::replace(&mut ui.scale, scale);
+            ui.tooltip(id(&["inventory_tabs", "list_mode", "tooltip"]), mode_rect, mode_tip, &tip);
+            ui.scale = panel_scale;
+            if mode_clicked {
+                self.summary_mode = self.summary_mode.toggled();
+                self.summary_scroll = 0.;
+                event = Some(SidePanelEvent::SummaryMode(self.summary_mode));
+            }
+
+            let pad = ui.px(SUMMARY_PAD);
+            let line_h = ui.px(SUMMARY_LINE_H).max(1.);
+            let bar_w = ui.px(SUMMARY_SCROLLBAR_W).max(4.);
+            let toggle_reserve = (mode_rect.w + pad * 0.5).max(bar_w + pad);
+            let text_area = Rect::new(band.x + pad, band.y + pad, (band.w - pad - toggle_reserve).max(1.), (band.h - 2. * pad).max(1.));
+            let fallback_empty = [SummaryLine { text: self.ui_config.empty_summary.clone(), kind: SummaryLineKind::Muted }];
+            let lines: &[SummaryLine] = if summary.is_empty() { &fallback_empty } else { summary };
+            let visible_rows = (text_area.h / line_h).floor().max(1.);
+            let max_scroll = (lines.len() as f32 - visible_rows).max(0.);
+            if !ui.pointer_blocked() && band.contains(ui.input.cursor) && ui.input.wheel != 0 && max_scroll > 0. {
+                self.summary_scroll = (self.summary_scroll - ui.input.wheel as f32 * 2.).clamp(0., max_scroll);
+                ui.consumed = true;
+            } else {
+                self.summary_scroll = self.summary_scroll.clamp(0., max_scroll);
+            }
+            let first_line = self.summary_scroll.floor() as usize;
+            let show_count = (visible_rows.ceil() as usize + 1).min(lines.len().saturating_sub(first_line));
+            ui.push_clip(text_area);
+            for (slot, line) in lines[first_line..first_line + show_count].iter().enumerate() {
+                let y = text_area.y + slot as f32 * line_h;
+                let color = match line.kind {
+                    SummaryLineKind::Header => SUMMARY_HEADER_COLOR,
+                    SummaryLineKind::Stat => SUMMARY_STAT_COLOR,
+                    SummaryLineKind::Muted => SUMMARY_MUTED_COLOR,
+                };
+                let style = Style::new(Face::Formal, SUMMARY_POINTS, color).align(HAlign::Left, VAlign::Center);
+                ui.text(&line.text, &style, Rect::new(text_area.x, y, text_area.w, line_h));
+            }
+            ui.pop_clip();
+            if max_scroll > 0. {
+                let track_top = mode_rect.bottom() + ui.px(8.);
+                let track_h = (band.bottom() - pad - track_top).max(1.);
+                let track = Rect::new(band.right() - pad * 0.5 - bar_w, track_top, bar_w, track_h);
+                ui.fill(track, SUMMARY_TRACK_COLOR);
+                let thumb_h = (track.h * (visible_rows / lines.len() as f32)).clamp(ui.px(20.), track.h);
+                let thumb_y = track.y + (track.h - thumb_h) * (self.summary_scroll / max_scroll);
+                ui.fill(Rect::new(track.x, thumb_y, track.w, thumb_h), SUMMARY_THUMB_COLOR);
+            }
+        }
+
+        // Bottom band: extra-page grid (stockgrid backdrop if mounted, else dark cells + lines).
+        let grid_layout = GridLayout {
+            origin: [lay.grid.x, lay.grid.y],
+            cells: [vis.cols, vis.rows],
+            cell: [lay.cell, lay.cell],
+            scale: lay.cell / SIDE_STOCK_CELL,
+            gem_socket: None,
+        };
+        let screen = ScreenGrid::new(&grid_layout, transform, [vis.cols, vis.rows]);
+        let bounds = screen.bounds();
+        let frame_rect = transform.rect(LRect {
+            x: lay.grid.x - lay.frame,
+            y: lay.grid.y - lay.frame,
+            w: lay.grid.w + 2. * lay.frame,
+            h: lay.grid.h + 2. * lay.frame,
+        });
+        if let Some(sheet) = self.ui_config.grid_backdrop_sheet.as_deref().and_then(|s| ui.sheet(s)) {
+            draw_stock_grid_backdrop(ui, &sheet, frame_rect, bounds, vis.cols, vis.rows);
+        } else {
+            ui.fill(frame_rect, PAGE_BACKDROP);
+            draw_border(ui, frame_rect, TAB_BORDER);
+            draw_grid_lines(ui, &screen, bounds, [vis.cols, vis.rows]);
+        }
+
+        let grid_id = id(&["inventory_tabs", "side_grid", &page.page.to_string()]);
+        let resp = ui.interact(grid_id, bounds, true);
+        let hovered_cell = if resp.hovered { screen.hit(ui.input.cursor) } else { None };
+        ui.push_clip(bounds);
+        if let Some((x, y)) = hovered_cell {
+            ui.fill(screen.area(x, y, [1, 1]), CELL_HOVER);
+        }
+        if let Some(page_contents) = contents.iter().find(|c| c.page == page.page) {
+            for item in page_contents.items {
+                let Location::Bag { column, row } = item.location else { continue };
+                if column < vis.col || row < vis.row {
+                    continue;
+                }
+                let (lx, ly) = (column - vis.col, row - vis.row);
+                if !screen.fits(lx, ly, item.size) {
+                    continue;
+                }
+                let area = screen.area(lx, ly, item.size);
+                if let Some(fill) = page_contents.stored_fill {
+                    ui.fill(area, fill);
+                }
+                draw_item_scaled(ui, item, area, false, page_contents.visual(item.id), grid_layout.scale);
+                if !ui.pointer_blocked() && area.contains(ui.input.cursor) {
+                    self.hovered_side_item = Some((page.page, item.id, area));
+                }
+            }
+        }
+        ui.pop_clip();
+        if resp.clicked
+            && let Some((lx, ly)) = screen.hit(ui.input.cursor)
+        {
+            event = Some(SidePanelEvent::Cell(PageClick { page: page.page, x: lx + vis.col, y: ly + vis.row }));
+        }
+        event
     }
 
     pub fn pages(&self) -> &[ExtraPageLayout] {
@@ -454,6 +1003,71 @@ fn draw_border(ui: &mut Ui<'_>, rect: Rect, color: [f32; 4]) {
     ui.fill(Rect::new(rect.right() - t, rect.y + t, t, rect.h - 2. * t), color);
 }
 
+fn draw_stock_grid_backdrop(ui: &mut Ui<'_>, sheet: &SheetRef, frame_rect: Rect, grid_rect: Rect, cols: u8, rows: u8) {
+    let stock_full = SIDE_STOCK_CELLS as u32 * SIDE_STOCK_CELL as u32 + 2 * SIDE_STOCK_FRAME as u32;
+    if sheet.frame_w != stock_full || sheet.h != stock_full || cols == 0 || rows == 0 {
+        ui.image_in(sheet, 0, frame_rect, [1.; 4]);
+        return;
+    }
+    let f = SIDE_STOCK_FRAME;
+    let c = SIDE_STOCK_CELL;
+    let full = stock_full as f32;
+    // Fast path for the common 10 x N grid (e.g. 10 x 6): preserves top and bottom stock borders in 1-2 quads.
+    if usize::from(cols) == SIDE_STOCK_CELLS && usize::from(rows) <= SIDE_STOCK_CELLS {
+        if usize::from(rows) == SIDE_STOCK_CELLS {
+            ui.image_in(sheet, 0, frame_rect, [1.; 4]);
+            return;
+        }
+        let split_y = grid_rect.y + grid_rect.h * (f32::from(rows - 1) / f32::from(rows));
+        let top_src_h = f + f32::from(rows - 1) * c;
+        ui.image_part(sheet, 0, [0., 0., full, top_src_h], Rect::new(frame_rect.x, frame_rect.y, frame_rect.w, split_y - frame_rect.y), [1.; 4]);
+        let bot_src_y = f + (SIDE_STOCK_CELLS - 1) as f32 * c;
+        ui.image_part(sheet, 0, [0., bot_src_y, full, c + f], Rect::new(frame_rect.x, split_y, frame_rect.w, frame_rect.bottom() - split_y), [1.; 4]);
+        return;
+    }
+    // General re-tiling: map edges from stock edges and cells from matching first / inner / last stock cells.
+    let cell_src = |index: u8, count: u8| -> f32 {
+        let s = if index == 0 {
+            0
+        } else if index + 1 == count {
+            SIDE_STOCK_CELLS - 1
+        } else {
+            1 + (usize::from(index) - 1) % (SIDE_STOCK_CELLS - 2)
+        };
+        f + s as f32 * c
+    };
+    let cw = grid_rect.w / f32::from(cols);
+    let ch = grid_rect.h / f32::from(rows);
+    let lf = grid_rect.x - frame_rect.x;
+    let rf = frame_rect.right() - grid_rect.right();
+    let tf = grid_rect.y - frame_rect.y;
+    let bf = frame_rect.bottom() - grid_rect.bottom();
+    // Corners
+    ui.image_part(sheet, 0, [0., 0., f, f], Rect::new(frame_rect.x, frame_rect.y, lf, tf), [1.; 4]);
+    ui.image_part(sheet, 0, [full - f, 0., f, f], Rect::new(grid_rect.right(), frame_rect.y, rf, tf), [1.; 4]);
+    ui.image_part(sheet, 0, [0., full - f, f, f], Rect::new(frame_rect.x, grid_rect.bottom(), lf, bf), [1.; 4]);
+    ui.image_part(sheet, 0, [full - f, full - f, f, f], Rect::new(grid_rect.right(), grid_rect.bottom(), rf, bf), [1.; 4]);
+    // Top / bottom borders
+    for col in 0..cols {
+        let sx = cell_src(col, cols);
+        let dx = grid_rect.x + f32::from(col) * cw;
+        ui.image_part(sheet, 0, [sx, 0., c, f], Rect::new(dx, frame_rect.y, cw, tf), [1.; 4]);
+        ui.image_part(sheet, 0, [sx, full - f, c, f], Rect::new(dx, grid_rect.bottom(), cw, bf), [1.; 4]);
+    }
+    // Left / right borders and interior cells
+    for row in 0..rows {
+        let sy = cell_src(row, rows);
+        let dy = grid_rect.y + f32::from(row) * ch;
+        ui.image_part(sheet, 0, [0., sy, f, c], Rect::new(frame_rect.x, dy, lf, ch), [1.; 4]);
+        ui.image_part(sheet, 0, [full - f, sy, f, c], Rect::new(grid_rect.right(), dy, rf, ch), [1.; 4]);
+        for col in 0..cols {
+            let sx = cell_src(col, cols);
+            let dx = grid_rect.x + f32::from(col) * cw;
+            ui.image_part(sheet, 0, [sx, sy, c, c], Rect::new(dx, dy, cw, ch), [1.; 4]);
+        }
+    }
+}
+
 fn draw_grid_lines(ui: &mut Ui<'_>, screen: &ScreenGrid<'_>, bounds: Rect, cells: [u8; 2]) {
     let t = ui.px(1.).max(1.);
     for column in 0..cells[0] {
@@ -609,6 +1223,7 @@ mod tests {
             title: None,
             gold_amount: None,
             gold_button: None,
+            send_stash_button: None,
             close: None,
             grid: GridLayout { origin: [93., 897.], cells: [10, 4], cell: [98., 98.], scale: 1., gem_socket: None },
             slots: Vec::new(),
@@ -1107,5 +1722,72 @@ mod tests {
             h.frame(&mut state, &input(cursor, false, false, true), size, &mut by_draw, &lay, &[]);
             assert_eq!(by_api.active(), by_draw.active());
         }
+    }
+
+    #[test]
+    fn toggle_button_and_left_side_panel_open_close_scroll_and_report_clicks() {
+        let mut h = Harness::new();
+        h.assets.insert_sheet(DEFAULT_TOGGLE_SHEET, Sheet::solid("toggle", 56, 56, 4, [180, 140, 60, 255]));
+        h.assets.insert_sheet(DEFAULT_GRID_BACKDROP_SHEET, Sheet::solid("stockgrid", 996, 996, 1, [40, 36, 32, 255]));
+        h.assets.insert_sheet(DEFAULT_LIST_MODE_SHEET, Sheet::solid("listmode", 56, 56, 8, [110, 140, 200, 255]));
+        let size = [1920u32, 1080];
+        let extent = [1920., 1080.];
+        let lay = layout(Variant::Expansion, 1.);
+        let mut tabs = InventoryTabs::new(vec![page(6, 16, 16, "Charms", vec![CellRect::new(0, 0, 10, 6)])]);
+        assert!(!tabs.is_side_panel_open());
+
+        // Toggle button sits at default (214, 1375) and opens the side panel on click.
+        let btn = tabs.toggle_button_rect(&lay, extent).expect("toggle button");
+        let mut st = UiState::default();
+        {
+            let inp = input(btn.center(), true, true, false);
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, size[0], size[1]);
+            assert!(!tabs.draw_toggle_button(&mut ui, &lay));
+        }
+        {
+            let inp = input(btn.center(), false, false, true);
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, size[0], size[1]);
+            assert!(tabs.draw_toggle_button(&mut ui, &lay));
+        }
+        assert!(tabs.toggle_side_panel());
+        assert_eq!(tabs.active(), Tab::Page(6));
+
+        // Side panel geometry matches 10 x 6 layout: cell 98, grid at (89, 830), summary band at (89, 160..796).
+        let side = tabs.side_panel_layout(&h.assets).expect("side layout");
+        assert_eq!((side.cell, side.frame, side.tab_rows), (98., 8., 0));
+        assert_eq!(side.grid, LRect { x: 89., y: 830., w: 980., h: 588. });
+        assert_eq!(side.summary_band, LRect { x: 89., y: 160., w: 980., h: 636. });
+
+        // Clicking a cell in the side panel reports SidePanelEvent::Cell in storage coordinates.
+        let grid_screen = tabs.side_panel_grid_bounds(&h.assets, extent).unwrap();
+        let cell_2_1 = [grid_screen.x + grid_screen.w * 2.5 / 10., grid_screen.y + grid_screen.h * 1.5 / 6.];
+        let summary = [SummaryLine { text: "+10 to Strength".into(), kind: SummaryLineKind::Stat }];
+        let items = [Item { id: 42, label: "Charm", size: [1, 1], location: Location::Bag { column: 2, row: 1 }, icon: Some(ICON) }];
+        let contents = [PageContents::new(6, &items)];
+        {
+            let inp = input(cell_2_1, true, true, false);
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, size[0], size[1]);
+            assert_eq!(tabs.draw_side_panel(&mut ui, &contents, &summary), None);
+        }
+        {
+            let inp = input(cell_2_1, false, false, true);
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, size[0], size[1]);
+            assert_eq!(tabs.draw_side_panel(&mut ui, &contents, &summary), Some(SidePanelEvent::Cell(PageClick { page: 6, x: 2, y: 1 })));
+            assert_eq!(tabs.hovered_side_item().map(|(p, id, _)| (p, id)), Some((6, 42)));
+        }
+
+        // Clicking the list mode button toggles All <-> ByItem.
+        let mode_center = side.transform(extent).rect(side.list_mode).center();
+        {
+            let inp = input(mode_center, true, true, false);
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, size[0], size[1]);
+            tabs.draw_side_panel(&mut ui, &contents, &summary);
+        }
+        {
+            let inp = input(mode_center, false, false, true);
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, size[0], size[1]);
+            assert_eq!(tabs.draw_side_panel(&mut ui, &contents, &summary), Some(SidePanelEvent::SummaryMode(SummaryMode::ByItem)));
+        }
+        assert_eq!(tabs.summary_mode(), SummaryMode::ByItem);
     }
 }

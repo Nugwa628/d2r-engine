@@ -105,6 +105,18 @@ pub struct ButtonLayout {
     pub fields: Value,
 }
 
+impl ButtonLayout {
+    /// Four button frames from `fields` (`normalFrame` / `pressedFrame` / `disabledFrame` / `hoveredFrame`).
+    pub fn frames(&self) -> crate::ui::Frames {
+        let num = |k: &str| jsonc::num(self.fields.get(k)).map(|v| v as u32);
+        let normal = num("normalFrame").unwrap_or(0);
+        let hovered = num("hoveredFrame").unwrap_or(self.hovered_frame);
+        let pressed = num("pressedFrame").unwrap_or(if hovered == 1 { 2 } else { 1 });
+        let disabled = num("disabledFrame").unwrap_or(if hovered == 1 && pressed == 2 { 3 } else { 2 });
+        crate::ui::Frames { normal, pressed, disabled, hovered }
+    }
+}
+
 /// A `TextBoxWidget`.
 #[derive(Clone, Debug)]
 pub struct TextLayout {
@@ -353,6 +365,7 @@ pub struct InventoryLayout {
     pub title: Option<TextLayout>,
     pub gold_amount: Option<TextLayout>,
     pub gold_button: Option<ButtonLayout>,
+    pub send_stash_button: Option<ButtonLayout>,
     pub close: Option<ButtonLayout>,
     pub grid: GridLayout,
     pub slots: Vec<SlotLayout>,
@@ -416,8 +429,7 @@ impl InventoryLayout {
                 text: f.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
             })
         };
-        let button = |name: &str| -> Option<ButtonLayout> {
-            let f = fields(name)?;
+        let button_from = |f: Value| -> Option<ButtonLayout> {
             Some(ButtonLayout {
                 at: xy(&f),
                 sheet: f.get("filename")?.as_str()?.to_string(),
@@ -425,9 +437,24 @@ impl InventoryLayout {
                 tooltip: f.get("tooltipString").and_then(Value::as_str).unwrap_or("").to_string(),
                 sound: f.get("sound").and_then(Value::as_str).map(str::to_string),
                 message: f.get("onClickMessage").and_then(Value::as_str).unwrap_or("").to_string(),
-                fields: f.clone(),
+                fields: f,
             })
         };
+        let button = |name: &str| -> Option<ButtonLayout> { button_from(fields(name)?) };
+        let send_stash_button = widgets(tree).into_iter().find_map(|c| {
+            if c.get("type").and_then(Value::as_str) != Some("ButtonWidget") {
+                return None;
+            }
+            let f = profile.resolve(c.get("fields").unwrap_or(&Value::Null));
+            if f.get("visible").and_then(Value::as_bool) == Some(false) {
+                return None;
+            }
+            let msg = f.get("onClickMessage").and_then(Value::as_str)?;
+            let tail = msg.rsplit('/').next()?;
+            (tail.eq_ignore_ascii_case("SendStash") || tail.eq_ignore_ascii_case("SendToStash"))
+                .then(|| button_from(f))
+                .flatten()
+        });
         let string = |f: &Value, k: &str| f.get(k).and_then(Value::as_str).map(str::to_string);
 
         let g = fields("grid").ok_or("no grid widget")?;
@@ -478,6 +505,7 @@ impl InventoryLayout {
             title: text("title"),
             gold_amount: text("gold_amount"),
             gold_button: button("gold_button"),
+            send_stash_button,
             close: button("close"),
             grid,
             slots,
@@ -653,6 +681,25 @@ mod tests {
         assert_eq!(classic.slot(body_loc::RIGHT_RING).unwrap().rect, LRect { x: 344., y: 770., w: 98., h: 98. });
         assert_eq!(classic.slot(body_loc::HEAD).unwrap().background.as_deref(), Some("PANEL\\Inventory\\Inventory_Paperdoll_HeadArmor"));
         assert!(classic.swap.is_none(), "no weapon swap in Classic");
+        assert!(classic.send_stash_button.is_none());
+
+        // Layout-authored Send-to-Stash button prefers the visible variant over hidden disabled ones.
+        let mut with_send = classic_tree.clone();
+        with_send["children"].as_array_mut().unwrap().extend([
+            json!({
+                "type": "ButtonWidget", "name": "SendHidden",
+                "fields": {"rect": {"x": 70, "y": 1350}, "filename": "PANEL\\custom\\send", "normalFrame": 3, "pressedFrame": 3, "hoveredFrame": 3, "onClickMessage": "PanelManager:OpenPanel:pkg/SendStash", "visible": false}
+            }),
+            json!({
+                "type": "ButtonWidget", "name": "SendActive",
+                "fields": {"rect": {"x": 70, "y": 1350}, "filename": "PANEL\\custom\\send", "normalFrame": 0, "hoveredFrame": 1, "pressedFrame": 2, "tooltipString": "Send items", "onClickMessage": "PanelManager:OpenPanel:pkg/SendStash"}
+            }),
+        ]);
+        let parsed_send = InventoryLayout::from_tree(&with_send, &p, Variant::Classic).unwrap();
+        let btn = parsed_send.send_stash_button.expect("visible send button");
+        assert_eq!((btn.at, btn.sheet.as_str(), btn.tooltip.as_str()), ([70., 1350.], "PANEL\\custom\\send", "Send items"));
+        let frames = btn.frames();
+        assert_eq!((frames.normal, frames.hovered, frames.pressed, frames.disabled), (0, 1, 2, 3));
 
         // Expansion = the Classic file with the derived widgets merged over it by name.
         let expansion_tree = merge_widget(&classic_tree, &expansion_input());
@@ -750,6 +797,7 @@ mod tests {
             title: None,
             gold_amount: None,
             gold_button: None,
+            send_stash_button: None,
             close: None,
             grid: GridLayout { origin: [100., 100.], cells, cell: [10., 10.], scale: 1., gem_socket: None },
             slots: Vec::new(),

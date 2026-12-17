@@ -96,7 +96,7 @@ pub enum Look {
 }
 
 /// Frame numbers of a 4-frame button sheet (SOURCE layout fields; defaults 0/1/2/3).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Frames {
     pub normal: u32,
     pub pressed: u32,

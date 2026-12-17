@@ -3,9 +3,102 @@ use crate::assets::Face;
 use crate::draw::Rect;
 use crate::search_list::{Key, ListEvent, ListGeometry, ListTheme, RowCtx, VirtualSearchList};
 use crate::text::{HAlign, Style, VAlign};
-use crate::ui::{Input, Ui};
+use crate::ui::{Frames, Input, Look, Ui, WINDOW_SHEET};
 use d2_mod::ui_abi::{PanelEvent, PanelEventKind, PanelNode, PanelRow};
 use std::collections::{BTreeMap, HashMap};
+
+pub const CHROME_WINDOW_SHEET: &str = WINDOW_SHEET;
+pub const CHROME_CLOSE_SHEET: &str = "PANEL\\closebtn_4x";
+pub const CHROME_BUTTON_SHEET: &str = "PANEL\\Modals\\ModalButton";
+
+pub(crate) fn paint_window_chrome(ui: &mut Ui, window: Rect, title_bar: Rect, theme: &PanelTheme, k: f32) -> bool {
+    let edge = (k * 3.).round().max(1.);
+    if let Some(sheet) = ui.sheet(CHROME_WINDOW_SHEET) {
+        if sheet.frame_w >= 160 && sheet.h >= 160 {
+            let (sw, sh) = (sheet.frame_w as f32, sheet.h as f32);
+            let sb = 64.;
+            let db = (k * 36.).round().clamp(6., (window.w * 0.25).min(window.h * 0.25));
+            let sx = [0., sb, sw - sb, sw];
+            let sy = [0., sb, sh - sb, sh];
+            let dx = [window.x, window.x + db, window.right() - db, window.right()];
+            let dy = [window.y, window.y + db, window.bottom() - db, window.bottom()];
+            for j in 0..3 {
+                for i in 0..3 {
+                    let dst = Rect::new(dx[i], dy[j], (dx[i + 1] - dx[i]).max(0.), (dy[j + 1] - dy[j]).max(0.));
+                    ui.image_part(&sheet, 0, [sx[i], sy[j], sx[i + 1] - sx[i], sy[j + 1] - sy[j]], dst, [1.; 4]);
+                }
+            }
+        } else {
+            ui.image_in(&sheet, 0, window, [1.; 4]);
+        }
+        ui.fill(title_bar, [0.04, 0.03, 0.02, 0.55]);
+        ui.fill(Rect::new(window.x + edge, title_bar.bottom() - edge.min(2.), (window.w - 2. * edge).max(0.), edge.min(2.)), theme.border);
+        return true;
+    }
+    ui.fill(window, theme.window);
+    ui.fill(title_bar, theme.title_bar);
+    for b in [
+        Rect::new(window.x, window.y, window.w, edge),
+        Rect::new(window.x, window.bottom() - edge, window.w, edge),
+        Rect::new(window.x, window.y, edge, window.h),
+        Rect::new(window.right() - edge, window.y, edge, window.h),
+    ] {
+        ui.fill(b, theme.border);
+    }
+    false
+}
+
+pub(crate) fn paint_close_chrome(ui: &mut Ui, rect: Rect, hovered: bool, pressed: bool, theme: &PanelTheme, style: &Style) -> bool {
+    if let Some(sheet) = ui.sheet(CHROME_CLOSE_SHEET) {
+        let look = if pressed { Look::Pressed } else if hovered { Look::Hovered } else { Look::Normal };
+        ui.image_in(&sheet, Frames::default().of(look), rect, [1.; 4]);
+        return true;
+    }
+    let fill = if pressed { theme.button_pressed } else if hovered { theme.button_hover } else { theme.title_bar };
+    ui.fill(rect, fill);
+    ui.text("X", &style.align(HAlign::Center, VAlign::Center), rect);
+    false
+}
+
+pub(crate) fn paint_button_chrome(
+    ui: &mut Ui, rect: Rect, enabled: bool, hovered: bool, pressed: bool, selected: bool, fallback_fill: [f32; 4],
+) -> bool {
+    let Some(sheet) = ui.sheet(CHROME_BUTTON_SHEET) else {
+        ui.fill(rect, fallback_fill);
+        return false;
+    };
+    let look = if !enabled {
+        Look::Disabled
+    } else if pressed {
+        Look::Pressed
+    } else if hovered || selected {
+        Look::Hovered
+    } else {
+        Look::Normal
+    };
+    let frame = Frames::default().of(look);
+    let tint = if !enabled {
+        [0.72, 0.72, 0.72, 0.9]
+    } else if selected {
+        [1.12, 1.04, 0.88, 1.]
+    } else {
+        [1.; 4]
+    };
+    if sheet.frame_w >= 96 {
+        let (sw, sh) = (sheet.frame_w as f32, sheet.h as f32);
+        let cap = (sw * 0.14).min(36.);
+        let dcap = (cap * (rect.h / sh.max(1.))).min(rect.w * 0.3);
+        let sx = [0.5, cap, sw - cap, sw - 0.5];
+        let dx = [rect.x, rect.x + dcap, rect.right() - dcap, rect.right()];
+        for i in 0..3 {
+            let dst = Rect::new(dx[i], rect.y, (dx[i + 1] - dx[i]).max(0.), rect.h);
+            ui.image_part(&sheet, frame, [sx[i], 0., (sx[i + 1] - sx[i]).max(1.), sh], dst, tint);
+        }
+    } else {
+        ui.image_in(&sheet, frame, rect, tint);
+    }
+    true
+}
 
 /// Panel units of a window, a tab bar, a button and a text line (the tree's `w`, `h` and `row_height` use the same units).
 mod units {
@@ -717,24 +810,13 @@ impl ModPanelState {
     fn paint(&mut self, ui: &mut Ui, layout: &PanelLayout, style: &Style, input: &Input) {
         let theme = self.theme;
         let cur = input.cursor;
-        let edge = (layout.k * 3.).round().max(1.);
-        let w = layout.window;
-        ui.fill(w, theme.window);
-        ui.fill(layout.title_bar, theme.title_bar);
+        paint_window_chrome(ui, layout.window, layout.title_bar, &theme, layout.k);
         let title_style = Style { size: style.size * units::TITLE_PT / units::TEXT_PT, ..*style }.align(HAlign::Left, VAlign::Center);
         let pad = layout.k * units::PAD;
         ui.text(&layout.title, &title_style, Rect::new(layout.title_bar.x + pad, layout.title_bar.y, layout.title_bar.w - layout.close.w - pad, layout.title_bar.h));
         let close_hot = layout.close.contains(cur);
-        let close_fill = match (&self.press, close_hot) {
-            (Some(Press::Close), true) if input.down => theme.button_pressed,
-            (_, true) => theme.button_hover,
-            _ => theme.title_bar,
-        };
-        ui.fill(layout.close, close_fill);
-        ui.text("X", &style.align(HAlign::Center, VAlign::Center), layout.close);
-        for b in [Rect::new(w.x, w.y, w.w, edge), Rect::new(w.x, w.bottom() - edge, w.w, edge), Rect::new(w.x, w.y, edge, w.h), Rect::new(w.right() - edge, w.y, edge, w.h)] {
-            ui.fill(b, theme.border);
-        }
+        let close_pressed = self.press == Some(Press::Close) && close_hot && input.down;
+        paint_close_chrome(ui, layout.close, close_hot, close_pressed, &theme, style);
         for item in &layout.items {
             match item {
                 Placed::Text { rect, lines, rgba, .. } => {
@@ -747,14 +829,17 @@ impl ModPanelState {
                 Placed::Tabs { id, labels, rects, .. } => {
                     let selected = self.tabs.get(id).map_or(0, |t| t.selected);
                     for (i, (label, r)) in labels.iter().zip(rects).enumerate() {
-                        let fill = if i as u16 == selected {
+                        let is_selected = i as u16 == selected;
+                        let hovered = r.contains(cur);
+                        let pressed = self.press == Some(Press::Tab(id.clone(), i as u16)) && hovered && input.down;
+                        let fill = if is_selected {
                             theme.tab_selected
-                        } else if r.contains(cur) {
+                        } else if hovered {
                             theme.button_hover
                         } else {
                             theme.tab
                         };
-                        ui.fill(*r, fill);
+                        paint_button_chrome(ui, *r, true, hovered, pressed, is_selected, fill);
                         let room = (r.w - 2. * layout.k * units::TAB_PAD).max(1.);
                         let width = ui.text_width(label, style);
                         let fitted = if width > room { Style { size: style.size * (room / width).max(0.5), ..*style } } else { *style };
@@ -764,17 +849,18 @@ impl ModPanelState {
                     }
                 }
                 Placed::Button { id, rect, label, enabled } => {
-                    let pressed = self.press == Some(Press::Button(id.clone())) && rect.contains(cur) && input.down;
+                    let hovered = rect.contains(cur);
+                    let pressed = self.press == Some(Press::Button(id.clone())) && hovered && input.down;
                     let fill = if !enabled {
                         theme.button_disabled
                     } else if pressed {
                         theme.button_pressed
-                    } else if rect.contains(cur) {
+                    } else if hovered {
                         theme.button_hover
                     } else {
                         theme.button
                     };
-                    ui.fill(*rect, fill);
+                    paint_button_chrome(ui, *rect, *enabled, hovered, pressed, false, fill);
                     let color = if *enabled { theme.text } else { [theme.text[0], theme.text[1], theme.text[2], 0.4] };
                     ui.text(label, &style.color(color).align(HAlign::Center, VAlign::Center), *rect);
                 }
@@ -1645,5 +1731,30 @@ mod tests {
         let last = 90_000 - p.list("items").unwrap().page_rows();
         assert_eq!(p.list("items").unwrap().first_visible(), last);
         assert_eq!(p.take_events().last().map(|e| e.kind.clone()), Some(PanelEventKind::ListScroll { node_id: "items".into(), first_visible: last }));
+    }
+
+    #[test]
+    fn stone_chrome_sprites_draw_when_mounted_and_fall_back_when_absent() {
+        let (w, hh) = (1280u32, 720u32);
+        let sheet_quads = |list: &DrawList, needle: &str| {
+            list.quads.iter().filter(|q| matches!(&q.tex, crate::draw::Tex::Sheet(s) if s.name.eq_ignore_ascii_case(needle))).count()
+        };
+        let mut h = Harness::new();
+        let mut p = panel();
+        let (fallback_list, _, _, _) = frame(&mut h, &mut p, &idle(), w, hh);
+        assert_eq!(sheet_quads(&fallback_list, "chrome_window"), 0);
+        assert_eq!(sheet_quads(&fallback_list, "chrome_close"), 0);
+        assert_eq!(sheet_quads(&fallback_list, "chrome_button"), 0);
+
+        h.assets.insert_sheet(CHROME_WINDOW_SHEET, Sheet::solid("chrome_window", 256, 256, 1, [60, 52, 44, 255]));
+        h.assets.insert_sheet(CHROME_CLOSE_SHEET, Sheet::solid("chrome_close", 64, 64, 4, [180, 40, 40, 255]));
+        h.assets.insert_sheet(CHROME_BUTTON_SHEET, Sheet::solid("chrome_button", 256, 64, 4, [120, 96, 64, 255]));
+        let (skinned_list, _, l, _) = frame(&mut h, &mut p, &idle(), w, hh);
+        assert_eq!(sheet_quads(&skinned_list, "chrome_window"), 9, "9-sliced stone window");
+        assert_eq!(sheet_quads(&skinned_list, "chrome_close"), 1, "sprite close button");
+        assert!(sheet_quads(&skinned_list, "chrome_button") >= 15, "3-sliced tabs and buttons");
+        let px = h.render(&skinned_list, w, hh);
+        let close_c = l.close.center();
+        assert_eq!(rgb(pixel(&px, w, close_c[0], close_c[1])), [180, 40, 40]);
     }
 }

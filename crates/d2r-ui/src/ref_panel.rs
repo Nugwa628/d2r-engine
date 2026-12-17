@@ -5,7 +5,7 @@
 //! - **State.** [`RefPanelState`] holds the category, query, ranked results (a [`VirtualSearchList`], so a 90 000 entry table draws only the rows in view), the selected entry's wrapped detail lines, its scroll and the Back trail.
 //! - **Draw.** [`RefPanelState::draw`] lays out, takes pointer input and paints; [`RefPanelState::snapshot`] gives the same view as plain data for another renderer.
 use crate::draw::Rect;
-use crate::mod_panel::{PanelScale, PanelTheme};
+use crate::mod_panel::{paint_button_chrome, paint_close_chrome, paint_window_chrome, PanelScale, PanelTheme};
 use crate::search_list::{Key, ListGeometry, RowCtx, SearchBox, VirtualSearchList};
 use crate::text::{HAlign, Style, VAlign};
 use crate::ui::{Input, Ui};
@@ -1227,24 +1227,26 @@ impl RefPanelState {
         let theme = self.theme;
         let cur = input.cursor;
         let k = layout.k;
-        let w = layout.window;
-        let edge = (k * 3.).round().max(1.);
-        ui.fill(w, theme.window);
-        ui.fill(layout.title_bar, theme.title_bar);
+        paint_window_chrome(ui, layout.window, layout.title_bar, &theme, k);
         let pad = layout.pad;
         let title_style = Style { size: style.size * units::TITLE_PT / units::TEXT_PT, ..*style }.align(HAlign::Left, VAlign::Center);
         ui.text(&self.title, &title_style, Rect::new(layout.title_bar.x + pad, layout.title_bar.y, layout.title_bar.w - layout.close.w - pad, layout.title_bar.h));
-        ui.fill(layout.close, if layout.close.contains(cur) { theme.button_hover } else { theme.title_bar });
-        ui.text("X", &style.align(HAlign::Center, VAlign::Center), layout.close);
-        for b in [Rect::new(w.x, w.y, w.w, edge), Rect::new(w.x, w.bottom() - edge, w.w, edge), Rect::new(w.x, w.y, edge, w.h), Rect::new(w.right() - edge, w.y, edge, w.h)] {
-            ui.fill(b, theme.border);
-        }
+        let close_hot = layout.close.contains(cur);
+        let close_pressed = self.press == Some(Press::Close) && close_hot && input.down;
+        paint_close_chrome(ui, layout.close, close_hot, close_pressed, &theme, style);
         let center = style.align(HAlign::Center, VAlign::Center);
-        for (r, label) in [(layout.category_prev, "<"), (layout.category_next, ">")] {
-            ui.fill(r, if r.contains(cur) { theme.button_hover } else { theme.button });
+        for (r, label, press_kind) in [
+            (layout.category_prev, "<", Press::CategoryPrev),
+            (layout.category_next, ">", Press::CategoryNext),
+        ] {
+            let hot = r.contains(cur);
+            let down = self.press == Some(press_kind) && hot && input.down;
+            paint_button_chrome(ui, r, true, hot, down, false, if hot { theme.button_hover } else { theme.button });
             ui.text(label, &center, r);
         }
-        ui.fill(layout.category_label, if layout.category_label.contains(cur) { theme.button_hover } else { theme.tab });
+        let cat_hot = layout.category_label.contains(cur);
+        let cat_down = self.press == Some(Press::CategoryLabel) && cat_hot && input.down;
+        paint_button_chrome(ui, layout.category_label, true, cat_hot, cat_down, false, if cat_hot { theme.button_hover } else { theme.tab });
         ui.text(self.category_label(), &center, layout.category_label);
         self.search.draw(ui, layout.search, style, "Search", &theme.list.search);
         let (results, table) = (&self.results, &*self.table);
@@ -1257,10 +1259,10 @@ impl RefPanelState {
             ui.text(&e.name, &name_style, Rect::new(inner.x, inner.y, inner.w * 0.64, inner.h));
             ui.text(&e.subtitle, &sub, Rect::new(inner.x + inner.w * 0.64, inner.y, inner.w * 0.36, inner.h));
         });
-        self.paint_detail(ui, layout, style, cur);
+        self.paint_detail(ui, layout, style, cur, input.down);
     }
 
-    fn paint_detail(&self, ui: &mut Ui, layout: &RefPanelLayout, style: &Style, cur: [f32; 2]) {
+    fn paint_detail(&self, ui: &mut Ui, layout: &RefPanelLayout, style: &Style, cur: [f32; 2], down: bool) {
         let theme = self.theme;
         let left = style.align(HAlign::Left, VAlign::Center);
         if let Some(e) = self.selected.and_then(|i| self.table.entry(i)) {
@@ -1290,15 +1292,18 @@ impl RefPanelState {
             ui.fill(thumb, theme.list.bar_thumb);
         }
         let center = style.align(HAlign::Center, VAlign::Center);
+        let back_hot = layout.back.contains(cur);
+        let back_pressed = self.press == Some(Press::Back) && back_hot && down;
         let back_fill = if !self.can_back() {
             theme.button_disabled
-        } else if layout.back.contains(cur) {
+        } else if back_hot {
             theme.button_hover
         } else {
             theme.button
         };
-        ui.fill(layout.back, back_fill);
-        ui.text("Back", &center, layout.back);
+        paint_button_chrome(ui, layout.back, self.can_back(), back_hot, back_pressed, false, back_fill);
+        let back_color = if self.can_back() { theme.text } else { [theme.text[0], theme.text[1], theme.text[2], 0.4] };
+        ui.text("Back", &center.color(back_color), layout.back);
         let status = match &self.notice {
             Some(name) => format!("Not found: {name}"),
             None => lines_text(self.scroll, self.detail.len(), self.visible_lines),
