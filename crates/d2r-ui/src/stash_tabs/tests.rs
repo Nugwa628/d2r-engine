@@ -561,3 +561,399 @@ fn advanced_slots_exclude_overlaid_subpage_widgets_and_keep_layout_queryable_whe
     // Closed stash has caps.advanced = None: has_material_slot stays false while layout_has_material_slot stays true.
     assert!(!tabs.has_material_slot("r01"));
 }
+
+fn seven_tab_multipage_tree() -> Value {
+    let slot = |code: &str, x: i32, y: i32, w: i32, h: i32| {
+        serde_json::json!({
+            "type": "AdvancedStashSlotWidget",
+            "name": code,
+            "fields": { "itemCode": code, "rect": { "x": x, "y": y, "width": w, "height": h } }
+        })
+    };
+    let overlay = |name: &str, sheet: &str, x: i32, y: i32| {
+        serde_json::json!({
+            "type": "ImageWidget",
+            "name": name,
+            "fields": { "rect": { "x": x, "y": y }, "filename": sheet, "visible": false }
+        })
+    };
+    let selector = |name: &str, label: &str| {
+        serde_json::json!({
+            "type": "ImageWidget",
+            "name": name,
+            "fields": { "rect": { "x": 98, "y": 1236, "width": 250, "height": 150 }, "filename": "extra_sel", "visible": false },
+            "children": [
+                {
+                    "type": "TextBoxWidget",
+                    "name": format!("{name}_text"),
+                    "fields": {
+                        "text": label,
+                        "rect": { "x": 0, "y": 10, "width": 250, "height": 56 },
+                        "style": { "alignment": { "h": "center", "v": "center" } }
+                    }
+                },
+                {
+                    "type": "ButtonWidget",
+                    "name": format!("{name}_l"),
+                    "fields": {
+                        "rect": { "x": 45, "y": 74, "width": 64, "height": 64 },
+                        "filename": "arrow_left",
+                        "normalFrame": 0, "hoveredFrame": 1, "pressedFrame": 2, "disabledFrame": 3,
+                        "onClickMessage": "PanelManager:OpenPanel:test/MaterialsSubPages"
+                    }
+                },
+                {
+                    "type": "ButtonWidget",
+                    "name": format!("{name}_r"),
+                    "fields": {
+                        "rect": { "x": 141, "y": 74, "width": 64, "height": 64 },
+                        "filename": "arrow_right",
+                        "normalFrame": 0, "hoveredFrame": 1, "pressedFrame": 2, "disabledFrame": 3,
+                        "onClickMessage": "PanelManager:OpenPanel:test/MaterialsSubPages"
+                    }
+                }
+            ]
+        })
+    };
+    serde_json::json!({
+        "type": "BankPanel",
+        "name": "BankExpansionLayout",
+        "fields": {
+            "rect": { "x": 0, "y": 0, "width": 1162, "height": 1507 },
+            "anchor": { "x": 0.0, "y": 0.0 },
+            "backgroundFile": ["bg_personal", "bg_shared", "bg_gems", "bg_materials", "bg_runes"]
+        },
+        "children": [
+            { "type": "ClickCatcherWidget", "name": "click_catcher", "fields": { "rect": { "x": 0, "y": 0, "width": 1162, "height": 1507 } } },
+            { "type": "ImageWidget", "name": "background", "fields": { "rect": { "x": 0, "y": 0 }, "filename": "bg_personal" } },
+            { "type": "ButtonWidget", "name": "close", "fields": { "rect": { "x": 1075, "y": 9 }, "filename": "close_btn", "hoveredFrame": 3 } },
+            {
+                "type": "TabBarWidget",
+                "name": "BankTabs",
+                "fields": {
+                    "rect": { "x": 82, "y": 146 },
+                    "filename": "tabs_sheet",
+                    "inactiveFrames": [0, 0, 0, 0, 0, 0, 0],
+                    "activeFrames": [1, 1, 1, 1, 1, 1, 1],
+                    "disabledFrames": [-1, 0, 0, 0, 0, 0, 0],
+                    "textStrings": ["Personal", "Shared", "Gems", "Materials", "Runes", "Relics", "Orbs"],
+                    "tabSize": { "x": 139, "y": 72 },
+                    "tabPadding": { "x": 0, "y": 0 }
+                }
+            },
+            {
+                "type": "Widget",
+                "name": "basicstash_container",
+                "children": [
+                    {
+                        "type": "InventoryGridWidget",
+                        "name": "grid",
+                        "fields": { "rect": { "x": 89, "y": 219 }, "cellCount": { "x": 10, "y": 10 }, "cellSize": { "x": 98, "y": 98 } }
+                    }
+                ]
+            },
+            {
+                "type": "Widget",
+                "name": "advancedstash_gems",
+                "children": [
+                    slot("gcv", 164, 232, 98, 98),
+                    slot("gcr", 262, 232, 98, 98),
+                    slot("gcb", 360, 232, 98, 98),
+                    slot("gcg", 458, 232, 98, 98)
+                ]
+            },
+            overlay("mat_overlay", "ov_mat", 86, 216),
+            {
+                "type": "Widget",
+                "name": "advancedstash_materials",
+                "children": [
+                    slot("rvs", 102, 596, 98, 98),
+                    slot("rvl", 200, 596, 98, 98),
+                    slot("tbk", 298, 596, 98, 98),
+                    slot("m01", 114, 218, 98, 98),
+                    slot("m02", 212, 218, 98, 98),
+                    slot("m03", 310, 218, 98, 98),
+                    slot("a_b", 408, 218, 98, 98),
+                    slot("q_q", 114, 512, 98, 98)
+                ]
+            },
+            overlay("relics_overlay", "ov_relics", 86, 212),
+            overlay("orbs_overlay", "ov_orbs", 86, 212),
+            {
+                "type": "Widget",
+                "name": "advancedstash_runes",
+                "children": [
+                    slot("r01", 114, 218, 98, 98),
+                    slot("r02", 212, 218, 98, 98),
+                    slot("r03", 310, 218, 98, 98),
+                    slot("r04", 408, 218, 98, 98),
+                    slot("A0+", 114, 218, 98, 98),
+                    slot("!_b", 212, 218, 98, 196),
+                    slot("rc1", 440, 880, 98, 98),
+                    slot("rc2", 538, 880, 98, 196),
+                    slot("o01", 114, 218, 98, 98),
+                    slot("x_y", 212, 218, 98, 98),
+                    slot("o03", 450, 900, 98, 98),
+                    slot("o04", 548, 900, 98, 98)
+                ]
+            },
+            selector("sel_standard", "Standard"),
+            selector("sel_extended", "Extended"),
+            {
+                "type": "Widget",
+                "name": "advancedstash_horadriccube",
+                "children": [
+                    {
+                        "type": "InventoryGridWidget",
+                        "name": "horadriccube_grid",
+                        "fields": { "rect": { "x": 438, "y": 869, "scale": 0.2869 }, "cellCount": { "x": 10, "y": 8 }, "cellSize": { "x": 98, "y": 98 } }
+                    },
+                    { "type": "ImageWidget", "name": "horadriccube_cover", "fields": { "rect": { "x": 432, "y": 786 }, "filename": "cube_cover" } },
+                    { "type": "ButtonWidget", "name": "convert", "fields": { "rect": { "x": 520, "y": 1239 }, "filename": "cube_convert" } }
+                ]
+            }
+        ]
+    })
+}
+
+#[test]
+fn seven_tab_multipage_discovery_cube_visibility_and_normalization() {
+    use crate::inventory_layout::Variant;
+    let tree = seven_tab_multipage_tree();
+    let mut layout = StashTabsLayout::from_tree(&tree, &Profile::default()).unwrap();
+
+    assert_eq!(layout.advanced.iter().map(|&(t, _)| t).collect::<Vec<_>>(), [2, 3, 4, 5, 6]);
+    assert_eq!(layout.sub_page_count(2), 1);
+    assert_eq!(layout.sub_page_count(3), 2);
+    assert_eq!(layout.sub_page_count(4), 1);
+    assert_eq!(layout.sub_page_count(5), 1);
+    assert_eq!(layout.sub_page_count(6), 1);
+    assert_eq!(layout.sub_page_count(7), 0);
+
+    assert_eq!(layout.page_slots(2, 0).len(), 4);
+    assert_eq!(layout.page_slots(3, 0).len(), 3);
+    assert_eq!(layout.page_slots(3, 1).len(), 5);
+    assert_eq!(layout.slots(3).len(), 8);
+    assert_eq!(layout.page_slots(4, 0).len(), 4);
+    assert_eq!(layout.page_slots(5, 0).len(), 4);
+    assert_eq!(layout.page_slots(6, 0).len(), 4);
+    assert_eq!(layout.all_slots().count(), 24);
+
+    assert!(layout.advanced_tab(2).unwrap().pages[0].overlay.is_none());
+    assert!(layout.advanced_tab(3).unwrap().pages[0].overlay.is_none());
+    assert_eq!(layout.advanced_tab(3).unwrap().pages[1].overlay.as_ref().map(|o| o.sheet.as_str()), Some("ov_mat"));
+    assert_eq!(layout.advanced_tab(3).unwrap().selectors.len(), 2);
+    assert_eq!(layout.advanced_tab(3).unwrap().selectors[0].label.as_ref().map(|(_, t, _)| t.as_str()), Some("Standard"));
+    assert_eq!(layout.advanced_tab(3).unwrap().selectors[1].label.as_ref().map(|(_, t, _)| t.as_str()), Some("Extended"));
+    assert!(layout.advanced_tab(4).unwrap().pages[0].overlay.is_none());
+    assert_eq!(layout.advanced_tab(5).unwrap().pages[0].overlay.as_ref().map(|o| o.sheet.as_str()), Some("ov_relics"));
+    assert_eq!(layout.advanced_tab(6).unwrap().pages[0].overlay.as_ref().map(|o| o.sheet.as_str()), Some("ov_orbs"));
+
+    assert!(layout.advanced_tab(2).unwrap().pages[0].show_cube);
+    assert!(layout.advanced_tab(3).unwrap().pages[0].show_cube);
+    assert!(layout.advanced_tab(3).unwrap().pages[1].show_cube);
+    assert!(layout.advanced_tab(4).unwrap().pages[0].show_cube);
+    assert!(!layout.advanced_tab(5).unwrap().pages[0].show_cube);
+    assert!(!layout.advanced_tab(6).unwrap().pages[0].show_cube);
+
+    let table: HashSet<&str> = ["gcv", "a_b", "q@q", "!@b", "a0+", "r01", "o01"].into_iter().collect();
+    layout.normalize_codes(|c| table.contains(c.to_ascii_lowercase().as_str()));
+    assert_eq!(layout.page_slots(3, 1)[3].code, "a_b");
+    assert_eq!(layout.page_slots(3, 1)[4].code, "q@q");
+    assert_eq!(layout.page_slots(5, 0)[1].code, "!@b");
+    assert_eq!(layout.page_slots(6, 0)[1].code, "x_y");
+    assert!(layout.slots(3).iter().any(|s| s.code == "q@q"));
+    assert!(layout.slots(5).iter().any(|s| s.code == "!@b"));
+
+    assert_eq!(layout.tab_for_code("gcv"), Some(2));
+    assert_eq!(layout.tab_for_code("RVS"), Some(3));
+    assert_eq!(layout.tab_for_code("Q@Q"), Some(3));
+    assert_eq!(layout.tab_for_code("r04"), Some(4));
+    assert_eq!(layout.tab_for_code("a0+"), Some(5));
+    assert_eq!(layout.tab_for_code(" !@B "), Some(5));
+    assert_eq!(layout.tab_for_code("o04"), Some(6));
+    assert_eq!(layout.tab_for_code("missing"), None);
+
+    let stash_layout = StashLayout::from_tree(&tree, &Profile::default(), Variant::Expansion).unwrap();
+    let bar = stash_layout.tabs.as_ref().unwrap();
+    let mut tabs = StashTabs::default();
+    tabs.load(|| tree.clone(), &Profile::default());
+    tabs.normalize_codes(|c| table.contains(c.to_ascii_lowercase().as_str()));
+    tabs.set_caps(StashCaps { shared_pages: 3, advanced: Some(vec![]), ..Default::default() });
+    tabs.set_named_tabs(vec![named("Relics", &[], &[]), named("Orbs", &[], &[])]);
+    for t in 2..=6 {
+        assert!(tabs.tab_enabled(t), "tab {t} should be enabled");
+        assert!(tabs.select(t), "tab {t} should be selectable");
+    }
+    assert!(!tabs.tab_enabled(7) && !tabs.select(7));
+    assert_eq!(tabs.slot_named(bar, 5, "Relics"), None);
+    assert_eq!(tabs.slot_named(bar, 6, "Orbs"), None);
+
+    let base_bg = stash_layout.background.as_ref();
+    tabs.select(PERSONAL);
+    assert_eq!(tabs.background(base_bg).unwrap().sheet, "bg_personal");
+    tabs.select(4);
+    assert_eq!(tabs.background(base_bg).unwrap().sheet, "bg_runes");
+    tabs.select(5);
+    assert_eq!(tabs.background(base_bg).unwrap().sheet, "bg_runes");
+    tabs.select(6);
+    assert_eq!(tabs.background(base_bg).unwrap().sheet, "bg_runes");
+}
+
+#[test]
+fn multipage_subpage_arrows_hover_scaling_cube_hiding_and_drop_clicks() {
+    use crate::assets::{Assets, Files, Sheet, FONT_EXOCET, LAYOUTS, PROFILE_HD};
+    use crate::draw::Tex;
+    use crate::inventory::Inventory;
+    use crate::inventory_layout::Variant;
+    use crate::stash_panel::{StashFrame, StashPanel, EXPANSION_FILE};
+    use crate::text::Fonts;
+    use crate::ui::{Input, UiState};
+
+    struct MemFiles(HashMap<String, Vec<u8>>);
+    impl Files for MemFiles {
+        fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+            self.0.get(rel).cloned().ok_or_else(|| format!("missing {rel}"))
+        }
+    }
+
+    let tree = seven_tab_multipage_tree();
+    let misc_tsv = "name\tcode\nAlpha\ta_b\nBeta\tq@q\nGamma\t!@b\nDelta\tA0+\n";
+    let mut files = HashMap::new();
+    files.insert(PROFILE_HD.into(), b"{}".to_vec());
+    files.insert(FONT_EXOCET.into(), crate::search_list::test_support::box_font());
+    files.insert(format!("{LAYOUTS}{EXPANSION_FILE}"), serde_json::to_vec(&tree).unwrap());
+    files.insert(crate::merchant_prices::MISC.into(), misc_tsv.as_bytes().to_vec());
+
+    let assets = Assets::load(Box::new(MemFiles(files))).unwrap();
+    for (name, w, h, frames) in [
+        ("bg_personal", 1162, 1507, 1),
+        ("bg_gems", 1162, 1507, 1),
+        ("bg_materials", 1162, 1507, 1),
+        ("bg_runes", 1162, 1507, 1),
+        ("ov_mat", 900, 900, 1),
+        ("ov_relics", 900, 900, 1),
+        ("ov_orbs", 900, 900, 1),
+        ("extra_sel", 250, 150, 1),
+        ("arrow_left", 64, 64, 4),
+        ("arrow_right", 64, 64, 4),
+        ("tabs_sheet", 139, 72, 2),
+        ("close_btn", 64, 64, 4),
+        ("cube_cover", 280, 220, 1),
+        ("cube_convert", 64, 64, 4),
+        ("tall_icon", 98, 196, 1),
+    ] {
+        assets.insert_sheet(name, Sheet::solid(name, w, h, frames, [255, 255, 255, 255]));
+    }
+
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let mut state = UiState::default();
+    let stash_layout = StashLayout::load(&assets, Variant::Expansion).unwrap();
+    let transform = stash_layout.transform([1920., 1080.]);
+    let pt = |r: LRect| transform.point([r.x + r.w * 0.5, r.y + r.h * 0.5]);
+    let inv = Inventory { size: [10, 10], equipment: &[], items: &[] };
+    let frame = StashFrame { stash: &inv, gold_bank: Some(100), carried: None, inventory: None };
+
+    let mut panel = StashPanel::default();
+    panel.ensure_expansion_tabs_loaded(&assets);
+    assert!(panel.tabs.layout_has_material_slot("q@q"));
+    assert!(panel.tabs.layout_has_material_slot("!@b"));
+    assert!(panel.tabs.layout_has_material_slot("a_b"));
+
+    panel.set_open(true);
+    panel.tabs.set_caps(StashCaps {
+        shared_pages: 2,
+        advanced: Some(vec![
+            AdvancedCount { code: "A0+".into(), count: 3, icon: Some("tall_icon".into()) },
+            AdvancedCount { code: "rvs".into(), count: 2, icon: None },
+            AdvancedCount { code: "m01".into(), count: 5, icon: None },
+        ]),
+        shared_gold: None,
+        cube: false,
+    });
+
+    let mut step = |panel: &mut StashPanel, confirmed, cursor, press: Option<bool>| -> Vec<crate::draw::Quad> {
+        let input = match press {
+            Some(pressed) => Input { cursor, pressed, down: pressed, released: !pressed, ..Default::default() },
+            None => Input { cursor, ..Default::default() },
+        };
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+        let _ = panel.draw_confirmed(&mut ui, &stash_layout, &frame, confirmed, false, false);
+        ui.finish().0.quads
+    };
+    let has_sheet = |quads: &[crate::draw::Quad], name: &str| {
+        let target = assets.sheet(name).unwrap();
+        quads.iter().any(|q| matches!(&q.tex, Tex::Sheet(s) if std::sync::Arc::ptr_eq(s, &target)))
+    };
+
+    // Tab 3 sub-page 0: cube shown, no page-1 overlay, hovering page-0 slot works even when pending.
+    assert!(panel.tabs.select(3));
+    let p0_slot = LRect { x: 102., y: 596., w: 98., h: 98. };
+    let p1_slot = LRect { x: 114., y: 218., w: 98., h: 98. };
+    let quads = step(&mut panel, None, pt(p0_slot), None);
+    assert!(has_sheet(&quads, "cube_cover") && has_sheet(&quads, "cube_convert"));
+    assert!(!has_sheet(&quads, "ov_mat"));
+    assert_eq!(panel.hovered_slot().map(|(c, _)| c), Some("rvs"));
+    assert_eq!(panel.tabs.hovered_slot().map(|(c, _)| c), Some("rvs"));
+
+    // Clicking selector right arrow switches sub-page 0 -> 1 without firing drop click.
+    let right_arrow = LRect { x: 98. + 141., y: 1236. + 74., w: 64., h: 64. };
+    let left_arrow = LRect { x: 98. + 45., y: 1236. + 74., w: 64., h: 64. };
+    for pressed in [true, false] {
+        step(&mut panel, Some((3, 0)), pt(right_arrow), Some(pressed));
+    }
+    assert_eq!(panel.tabs.sub_page(3), 1);
+    assert!(!panel.take_advanced_drop_click());
+
+    // Sub-page 1 renders its overlay and page-1 slots instead of page-0 slots.
+    let quads = step(&mut panel, Some((3, 0)), pt(p1_slot), None);
+    assert!(has_sheet(&quads, "ov_mat"));
+    assert!(has_sheet(&quads, "cube_cover"));
+    assert_eq!(panel.hovered_slot().map(|(c, _)| c), Some("m01"));
+
+    // Clicking selector left arrow wraps sub-page 1 -> 0 cleanly.
+    for pressed in [true, false] {
+        step(&mut panel, Some((3, 0)), pt(left_arrow), Some(pressed));
+    }
+    assert_eq!(panel.tabs.sub_page(3), 0);
+    assert!(!panel.take_advanced_drop_click());
+
+    // Clicking a slot or empty advanced background sets advanced_drop_click; clicking tab or close does not.
+    for pressed in [true, false] {
+        step(&mut panel, Some((3, 0)), pt(p0_slot), Some(pressed));
+    }
+    assert!(panel.take_advanced_drop_click());
+    assert!(!panel.take_advanced_drop_click());
+
+    let empty_bg = transform.point([800., 500.]);
+    for pressed in [true, false] {
+        step(&mut panel, Some((3, 0)), empty_bg, Some(pressed));
+    }
+    assert!(panel.take_advanced_drop_click());
+
+    let bar = stash_layout.tabs.as_ref().unwrap();
+    for pressed in [true, false] {
+        step(&mut panel, Some((3, 0)), pt(bar.tab_rect(5)), Some(pressed));
+    }
+    assert_eq!(panel.tabs.tab(), 5);
+    assert!(!panel.take_advanced_drop_click());
+
+    // Tab 5 hides cube cover & convert and aspect-fits a 1x2 tall icon inside a 1x1 slot.
+    let a0_slot = LRect { x: 114., y: 218., w: 98., h: 98. };
+    let quads = step(&mut panel, Some((5, 0)), pt(a0_slot), None);
+    assert!(has_sheet(&quads, "ov_relics"));
+    assert!(!has_sheet(&quads, "cube_cover") && !has_sheet(&quads, "cube_convert"));
+    let tall = assets.sheet("tall_icon").unwrap();
+    let icon_quad = quads.iter().find(|q| matches!(&q.tex, Tex::Sheet(s) if std::sync::Arc::ptr_eq(s, &tall))).unwrap();
+    let slot_area = transform.rect(a0_slot);
+    assert!(icon_quad.dst[2] <= slot_area.w + 0.01 && icon_quad.dst[3] <= slot_area.h + 0.01);
+    assert!((icon_quad.dst[3] - slot_area.h).abs() < 0.01 && (icon_quad.dst[2] - slot_area.w * 0.5).abs() < 0.01);
+
+    // Clicking close button closes the panel without firing advanced_drop_click.
+    let close_rect = LRect { x: 1075., y: 9., w: 64., h: 64. };
+    for pressed in [true, false] {
+        step(&mut panel, Some((5, 0)), pt(close_rect), Some(pressed));
+    }
+    assert!(!panel.is_open());
+    assert!(!panel.take_advanced_drop_click());
+}

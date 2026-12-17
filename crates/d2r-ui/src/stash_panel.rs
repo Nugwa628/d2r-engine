@@ -581,6 +581,7 @@ pub struct StashPanel {
     target: (usize, u8),
     navigation: Option<TabsEvent>,
     advanced_click: Option<AdvancedClick>,
+    advanced_drop_click: bool,
     /// The server's open identity for the visible Personal page.
     opened: Option<u32>,
     /// Some published own items could not be represented by the footprint view.
@@ -648,8 +649,10 @@ impl StashPanel {
     fn clear_grid_input(&mut self) {
         self.navigation = None;
         self.advanced_click = None;
+        self.advanced_drop_click = false;
         self.pickup = None;
         self.hovered = None;
+        self.tabs.clear_hovered_slot();
         self.item_press = None;
         self.cursor_place = None;
         self.feedback = None;
@@ -791,6 +794,11 @@ impl StashPanel {
         self.hovered.map(|(id, _)| id)
     }
 
+    /// Advanced stash slot code and screen rect hovered in the last drawn frame.
+    pub fn hovered_slot(&self) -> Option<(&str, Rect)> {
+        self.tabs.hovered_slot()
+    }
+
     /// The same footprint whichever cell of the item is under the pointer.
     pub fn hovered_tooltip_anchor(&self, item_id: u32) -> Option<Rect> {
         let (id, area) = self.hovered?;
@@ -907,11 +915,17 @@ impl StashPanel {
         self.advanced_click.take().filter(|_| self.target == self.tabs.target())
     }
 
+    /// True once when an active advanced stash tab received a click outside tab, close and selector controls.
+    pub fn take_advanced_drop_click(&mut self) -> bool {
+        std::mem::take(&mut self.advanced_drop_click) && self.target == self.tabs.target()
+    }
+
     fn draw_view(
         &mut self, ui: &mut Ui<'_>, layout: &StashLayout, frame: &StashFrame<'_>, view: View, modifiers: (bool, bool),
     ) -> Option<StashEvent> {
         self.navigation = None;
         self.advanced_click = None;
+        self.advanced_drop_click = false;
         if self.view != view || self.target != self.tabs.target() {
             self.view = view;
             self.target = self.tabs.target();
@@ -932,6 +946,7 @@ impl StashPanel {
         ui.blocked = was;
         if self.blocked {
             self.hovered = None;
+            self.tabs.clear_hovered_slot();
         }
         event
     }
@@ -948,7 +963,7 @@ impl StashPanel {
 
     /// Ensures the Expansion stash tab layout (including advanced material slots) is loaded even while closed.
     pub fn ensure_expansion_tabs_loaded(&mut self, assets: &Assets) {
-        self.tabs.load(|| inventory_layout::merged(assets, layout_file(Variant::Expansion), 0), &assets.profile);
+        self.tabs.load_from_assets(assets, layout_file(Variant::Expansion));
     }
 
     fn navigate(&mut self, ui: &mut Ui<'_>, event: TabsEvent) {
@@ -963,6 +978,7 @@ impl StashPanel {
 
     fn draw_panel(&mut self, ui: &mut Ui<'_>, layout: &StashLayout, frame: &StashFrame<'_>, transform: PanelTransform, modifiers: (bool, bool)) -> Option<StashEvent> {
         if !self.open {
+            self.tabs.clear_hovered_slot();
             return None;
         }
         let stash = frame.stash;
@@ -971,12 +987,11 @@ impl StashPanel {
         self.feedback = None;
 
         let catcher = transform.rect(layout.click_catcher);
-        ui.interact(id(&["stash", "click_catcher"]), catcher, true);
+        let catcher_clicked = ui.interact(id(&["stash", "click_catcher"]), catcher, true).clicked;
 
         // The extra tabs' widgets (Expansion) and the chosen tab's background.
         if layout.tabs.is_some() {
-            let assets = ui.assets;
-            self.tabs.load(|| inventory_layout::merged(assets, layout_file(layout.variant), 0), &assets.profile);
+            self.tabs.load_from_assets(ui.assets, layout_file(layout.variant));
         }
         let background = self.tabs.background(layout.background.as_ref());
         for image in [&background, &layout.hinge].into_iter().flatten() {
@@ -987,12 +1002,16 @@ impl StashPanel {
             let (text, area) = (ui.assets.text(&title.text), transform.rect(title.rect));
             inventory::draw_text(ui, title, &text, area);
         }
+        let mut tab_clicked = false;
+        let mut over_tab = false;
         if let Some(tabs) = &layout.tabs {
             let polish = std::env::var("D2R_STASH_TAB_POLISH").map_or(true, |v| v.trim() != "0");
             for (index, label) in tabs.labels.iter().enumerate() {
                 let area = transform.rect(tabs.tab_rect(index));
+                over_tab |= area.contains(ui.input.cursor);
                 let text = ui.assets.text(label);
                 if let Some(event) = self.tabs.click_slot(ui, tabs, index, &text, area) {
+                    tab_clicked = true;
                     self.navigate(ui, event);
                 }
                 let state = self.tabs.slot_state(tabs, index, &text);
@@ -1020,9 +1039,9 @@ impl StashPanel {
             }
         }
         let modifiers = self.view.matches(self.target).then_some(modifiers);
-        let (navigation, click) = self.tabs.draw_slots(ui, transform, modifiers);
-        self.advanced_click = click;
-        if let Some(request) = navigation {
+        let slots_out = self.tabs.draw_slots(ui, transform, modifiers);
+        self.advanced_click = slots_out.click;
+        if let Some(request) = slots_out.event {
             self.navigate(ui, request);
         }
         let shown_gold = self.shown_gold(frame);
@@ -1036,14 +1055,31 @@ impl StashPanel {
                 event = Some(StashEvent::Withdraw);
             }
         }
+        let mut over_close = false;
         if let Some(b) = &layout.close {
             let p = transform.point(b.at);
+            if let Some(sheet) = ui.sheet(&b.sheet) {
+                let close_rect = Rect::new(p[0], p[1], ui.px(sheet.frame_w as f32), ui.px(sheet.h as f32));
+                over_close = close_rect.contains(ui.input.cursor);
+            }
             if inventory::button(ui, "stash.close", b, p) {
                 self.set_open(false);
                 return Some(StashEvent::Close);
             }
         }
         if !self.grid_active() {
+            if self.view.matches(self.target)
+                && self.tabs.is_advanced(self.tabs.tab())
+                && self.tabs.selected_named().is_none()
+                && (slots_out.slot_clicked || catcher_clicked)
+                && !tab_clicked
+                && !slots_out.selector_clicked
+                && !over_tab
+                && !slots_out.over_selector
+                && !over_close
+            {
+                self.advanced_drop_click = true;
+            }
             return event;
         }
 

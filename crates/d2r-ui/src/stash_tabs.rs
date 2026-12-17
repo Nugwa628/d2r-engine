@@ -37,8 +37,11 @@
 //! UNRESOLVED (not drawn): `PreviousSeasonToggleDisplay`, the
 //! tab notification (`tabNotificationDurationSeconds`), slot tooltips.
 
+use std::collections::{HashMap, HashSet};
+
 use serde_json::Value;
 
+use crate::assets::Assets;
 use crate::draw::Rect;
 use crate::inventory_layout::{ImageLayout, PanelTransform};
 use crate::jsonc::{self, LRect, Profile};
@@ -61,6 +64,7 @@ pub const NAMED_TAB_VIEW: usize = usize::MAX;
 pub const ADVANCED: [(usize, &str); 3] = [(2, "advancedstash_gems"), (3, "advancedstash_materials"), (4, "advancedstash_runes")];
 
 const ADVANCED_PREFIX: &str = "advancedstash_";
+const OPEN_PANEL_PREFIX: &str = "PanelManager:OpenPanel:";
 
 /// A `ButtonWidget` with its four frames.
 #[derive(Clone, Debug)]
@@ -77,6 +81,32 @@ pub struct Slot {
     pub rect: LRect,
 }
 
+/// One page of advanced stash slots with its optional overlay and cube plinth visibility.
+#[derive(Clone, Debug)]
+pub struct SlotPage {
+    pub slots: Vec<Slot>,
+    pub overlay: Option<ImageLayout>,
+    pub show_cube: bool,
+}
+
+/// A sub-page selector widget attached to a multi-page advanced stash tab.
+#[derive(Clone, Debug)]
+pub struct SubPageSelector {
+    pub rect: LRect,
+    pub sheet: String,
+    pub label: Option<(LRect, String, Style)>,
+    pub buttons: Vec<Arrow>,
+}
+
+/// Layout of one advanced stash tab, including any in-tab sub-pages and selectors.
+#[derive(Clone, Debug)]
+pub struct AdvancedTabLayout {
+    pub tab: usize,
+    pub widget: String,
+    pub pages: Vec<SlotPage>,
+    pub selectors: Vec<SubPageSelector>,
+}
+
 /// The installed extra tab widgets (module note), in the stash panel's layout units.
 #[derive(Clone, Debug)]
 pub struct StashTabsLayout {
@@ -87,6 +117,8 @@ pub struct StashTabsLayout {
     pub left: Option<Arrow>,
     pub right: Option<Arrow>,
     pub page_text: Option<(LRect, String, Style)>,
+    /// All advanced tabs in `BankTabs` order with their pages, overlays and sub-page selectors.
+    pub advanced_tabs: Vec<AdvancedTabLayout>,
     /// The advanced tabs in `BankTabs` order and their widget names ([`ADVANCED`] when the layout names none).
     pub advanced: Vec<(usize, String)>,
     /// slots of the advanced tabs, parallel to `advanced`
@@ -125,30 +157,90 @@ impl StashTabsLayout {
             let style = style_of(t.get("style").unwrap_or(&Value::Null)).align(HAlign::Center, VAlign::Center);
             (jsonc::rect_of(t.get("rect")), t.get("text").and_then(Value::as_str).unwrap_or("").to_string(), style)
         });
-        let advanced = discover_advanced(tree, f("BankTabs").as_ref());
-        let slots = advanced
-            .iter()
-            .map(|(_, name)| {
-                let mut accepted: Vec<Slot> = Vec::new();
-                if let Some(kids) = jsonc::find(tree, name).and_then(|w| w.get("children")).and_then(Value::as_array) {
-                    for k in kids {
-                        if k.get("type").and_then(Value::as_str) != Some("AdvancedStashSlotWidget") {
-                            continue;
-                        }
-                        let Some(kf) = k.get("fields").map(|f| profile.resolve(f)) else { continue };
-                        let Some(code) = kf.get("itemCode").and_then(Value::as_str) else { continue };
-                        let rect = jsonc::rect_of(kf.get("rect"));
-                        // Stop at overlaid secondary sub-pages that reuse the same slot area.
-                        if accepted.iter().any(|prev| overlaps_majority(prev.rect, rect)) {
-                            break;
-                        }
-                        accepted.push(Slot { code: code.to_string(), rect });
-                    }
-                }
-                accepted
+        let (direct_tabs, trailing_tabs) = discover_advanced(tree, f("BankTabs").as_ref());
+        let (overlays_by_widget, selector_groups) = scan_root_children(tree, profile);
+        let cube_grid_fields = f("horadriccube_grid");
+        let cube_cover_fields = f("horadriccube_cover");
+        let cube_cells_fields = f("horadriccube_cells");
+        let cube_plinth = cube_plinth_rect(cube_grid_fields.as_ref(), cube_cover_fields.as_ref(), cube_cells_fields.as_ref());
+
+        struct DiscoveredContainer {
+            tab: usize,
+            widget: String,
+            groups: Vec<Vec<Slot>>,
+            overlays: Vec<ImageLayout>,
+        }
+
+        let containers: Vec<DiscoveredContainer> = direct_tabs
+            .into_iter()
+            .map(|(tab, name)| {
+                let overlays = overlays_by_widget.get(&name).cloned().unwrap_or_default();
+                let raw_slots = read_container_slots(tree, profile, &name);
+                let groups = partition_slots(&raw_slots, overlays.len());
+                DiscoveredContainer { tab, widget: name, groups, overlays }
             })
             .collect();
-        let cube_grid = f("horadriccube_grid").map(|g| {
+
+        let mut remaining_extra: usize = containers.iter().map(|c| c.groups.len().saturating_sub(1)).sum();
+        let mut in_tab_selectors: HashMap<usize, Vec<SubPageSelector>> = HashMap::new();
+        for group in selector_groups {
+            let s = group.len();
+            if s < 2 {
+                continue;
+            }
+            if let Some(idx) = containers.iter().enumerate().position(|(i, c)| {
+                !in_tab_selectors.contains_key(&i) && c.groups.len() == s && remaining_extra.saturating_sub(s - 1) >= trailing_tabs.len()
+            }) {
+                remaining_extra -= s - 1;
+                in_tab_selectors.insert(idx, group);
+            }
+        }
+
+        let make_page = |slots: Vec<Slot>, overlay: Option<ImageLayout>| -> SlotPage {
+            let show_cube = cube_plinth.is_none_or(|plinth| !slots.iter().any(|s| overlaps_positive(s.rect, plinth)));
+            SlotPage { slots, overlay, show_cube }
+        };
+
+        let mut advanced_tabs: Vec<AdvancedTabLayout> = Vec::new();
+        let mut trailing_iter = trailing_tabs.into_iter();
+        for (i, container) in containers.into_iter().enumerate() {
+            if let Some(selectors) = in_tab_selectors.remove(&i) {
+                let pages = container
+                    .groups
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, group)| {
+                        let overlay = if k == 0 { None } else { container.overlays.get(k - 1).cloned() };
+                        make_page(group, overlay)
+                    })
+                    .collect();
+                advanced_tabs.push(AdvancedTabLayout { tab: container.tab, widget: container.widget, pages, selectors });
+            } else {
+                let mut groups_iter = container.groups.into_iter();
+                let first = groups_iter.next().unwrap_or_default();
+                advanced_tabs.push(AdvancedTabLayout {
+                    tab: container.tab,
+                    widget: container.widget.clone(),
+                    pages: vec![make_page(first, None)],
+                    selectors: Vec::new(),
+                });
+                for (k, group) in groups_iter.enumerate() {
+                    let Some(extra_tab) = trailing_iter.next() else { break };
+                    let overlay = container.overlays.get(k).cloned();
+                    advanced_tabs.push(AdvancedTabLayout {
+                        tab: extra_tab,
+                        widget: container.widget.clone(),
+                        pages: vec![make_page(group, overlay)],
+                        selectors: Vec::new(),
+                    });
+                }
+            }
+        }
+        advanced_tabs.sort_by_key(|t| t.tab);
+        let advanced: Vec<(usize, String)> = advanced_tabs.iter().map(|t| (t.tab, t.widget.clone())).collect();
+        let slots: Vec<Vec<Slot>> = advanced_tabs.iter().map(|t| t.pages.iter().flat_map(|p| p.slots.iter().cloned()).collect()).collect();
+
+        let cube_grid = cube_grid_fields.map(|g| {
             let c = jsonc::xy_of(g.get("cellCount"));
             (jsonc::xy_of(g.get("rect")), [c[0] as u8, c[1] as u8])
         });
@@ -158,10 +250,11 @@ impl StashTabsLayout {
             left: f("StashLeftArrow").as_ref().and_then(arrow),
             right: f("StashRightArrow").as_ref().and_then(arrow),
             page_text,
+            advanced_tabs,
             advanced,
             slots,
             cube_grid,
-            cube_cover: image(f("horadriccube_cover")),
+            cube_cover: image(cube_cover_fields),
             convert: image(f("convert")),
         })
     }
@@ -170,40 +263,305 @@ impl StashTabsLayout {
         self.advanced.iter().position(|(t, _)| *t == tab).map_or(&[], |i| &self.slots[i])
     }
 
+    /// Slots on a specific `sub_page` of `tab`.
+    pub fn page_slots(&self, tab: usize, sub_page: usize) -> &[Slot] {
+        self.advanced_tab(tab).and_then(|t| t.pages.get(sub_page)).map_or(&[], |p| p.slots.as_slice())
+    }
+
+    /// Iterates every slot across all advanced tabs and their sub-pages.
+    pub fn all_slots(&self) -> impl Iterator<Item = &Slot> {
+        self.advanced_tabs.iter().flat_map(|t| t.pages.iter().flat_map(|p| p.slots.iter()))
+    }
+
+    /// Number of sub-pages owned by `tab` (0 when `tab` is not an advanced tab).
+    pub fn sub_page_count(&self, tab: usize) -> usize {
+        self.advanced_tab(tab).map_or(0, |t| t.pages.len())
+    }
+
+    /// Full multi-page layout metadata for `tab`, if it is an advanced tab.
+    pub fn advanced_tab(&self, tab: usize) -> Option<&AdvancedTabLayout> {
+        self.advanced_tabs.iter().find(|t| t.tab == tab)
+    }
+
+    /// Replaces `_` with `@` in slot codes when the table holds the `@` code and not the `_` code.
+    pub fn normalize_codes(&mut self, mut code_exists: impl FnMut(&str) -> bool) {
+        let mut fix = |code: &mut String| {
+            if !code_exists(code) && code.contains('_') {
+                let alt = code.replace('_', "@");
+                if code_exists(&alt) {
+                    *code = alt;
+                }
+            }
+        };
+        for tab in &mut self.advanced_tabs {
+            for page in &mut tab.pages {
+                for slot in &mut page.slots {
+                    fix(&mut slot.code);
+                }
+            }
+        }
+        for group in &mut self.slots {
+            for slot in group {
+                fix(&mut slot.code);
+            }
+        }
+    }
+
     /// True when the layout installs `tab` as an advanced (stackable) tab.
     pub fn has_advanced_tab(&self, tab: usize) -> bool {
         self.advanced.iter().any(|(t, _)| *t == tab)
     }
 
-    /// Returns the advanced tab index (Gems 2, Materials 3, Runes 4) owning `code`, ignoring ASCII case and padding.
+    /// Returns the advanced tab index owning `code`, ignoring ASCII case and padding.
     pub fn tab_for_code(&self, code: &str) -> Option<usize> {
         let code = code.trim();
         if code.is_empty() {
             return None;
         }
-        self.advanced.iter().enumerate().find_map(|(i, &(tab, _))| {
-            self.slots[i].iter().any(|slot| slot.code.trim().eq_ignore_ascii_case(code)).then_some(tab)
+        self.advanced_tabs.iter().find_map(|t| {
+            t.pages
+                .iter()
+                .flat_map(|p| p.slots.iter())
+                .any(|slot| slot.code.trim().eq_ignore_ascii_case(code))
+                .then_some(t.tab)
         })
     }
 }
 
-/// The advanced tabs named by `BankTabs` (`@name` -> widget `advancedstash_name`, from tab 2 on) that the tree
-/// holds, in `BankTabs` order; [`ADVANCED`] when the tree names no such tab.
-fn discover_advanced(tree: &Value, bank_tabs: Option<&Value>) -> Vec<(usize, String)> {
+enum HiddenImage {
+    Overlay(ImageLayout),
+    Selector(String, SubPageSelector),
+}
+
+fn parse_hidden_image(widget: &Value, profile: &Profile) -> Option<HiddenImage> {
+    if widget.get("type").and_then(Value::as_str) != Some("ImageWidget") {
+        return None;
+    }
+    let fields = profile.resolve(widget.get("fields").unwrap_or(&Value::Null));
+    if fields.get("visible").and_then(Value::as_bool) != Some(false) {
+        return None;
+    }
+    let sheet = fields.get("filename").and_then(Value::as_str)?.to_string();
+    let kids = widget.get("children").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let has_button = kids.iter().any(|k| k.get("type").and_then(Value::as_str) == Some("ButtonWidget"));
+    if !has_button {
+        return Some(HiddenImage::Overlay(ImageLayout {
+            at: jsonc::xy_of(fields.get("rect")),
+            sheet,
+            frame: jsonc::num(fields.get("frame")).unwrap_or(0.) as u32,
+        }));
+    }
+    if fields.get("rect").is_none() {
+        return None;
+    }
+    let mut message: Option<String> = None;
+    let mut label: Option<(LRect, String, Style)> = None;
+    let mut buttons: Vec<Arrow> = Vec::new();
+    for k in kids {
+        let Some(kf) = k.get("fields").map(|f| profile.resolve(f)) else { continue };
+        match k.get("type").and_then(Value::as_str) {
+            Some("TextBoxWidget") if label.is_none() => {
+                let style = style_of(kf.get("style").unwrap_or(&Value::Null));
+                let text = kf.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                label = Some((jsonc::rect_of(kf.get("rect")), text, style));
+            }
+            Some("ButtonWidget") => {
+                if message.is_none()
+                    && let Some(msg) = kf.get("onClickMessage").and_then(Value::as_str)
+                    && msg.starts_with(OPEN_PANEL_PREFIX)
+                {
+                    message = Some(msg.to_string());
+                }
+                if let Some(btn) = arrow(&kf) {
+                    buttons.push(btn);
+                }
+            }
+            _ => {}
+        }
+    }
+    let message = message?;
+    Some(HiddenImage::Selector(message, SubPageSelector { rect: jsonc::rect_of(fields.get("rect")), sheet, label, buttons }))
+}
+
+fn scan_root_children(tree: &Value, profile: &Profile) -> (HashMap<String, Vec<ImageLayout>>, Vec<Vec<SubPageSelector>>) {
+    let mut overlays_by_widget: HashMap<String, Vec<ImageLayout>> = HashMap::new();
+    let mut pending_overlays: Vec<ImageLayout> = Vec::new();
+    let mut selector_keys: Vec<String> = Vec::new();
+    let mut selector_groups: Vec<Vec<SubPageSelector>> = Vec::new();
+    let children = tree.get("children").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    for child in children {
+        if let Some(hidden) = parse_hidden_image(child, profile) {
+            match hidden {
+                HiddenImage::Overlay(ov) => {
+                    pending_overlays.push(ov);
+                    continue;
+                }
+                HiddenImage::Selector(msg, sel) => {
+                    pending_overlays.clear();
+                    if let Some(pos) = selector_keys.iter().position(|k| k == &msg) {
+                        selector_groups[pos].push(sel);
+                    } else {
+                        selector_keys.push(msg);
+                        selector_groups.push(vec![sel]);
+                    }
+                    continue;
+                }
+            }
+        }
+        if let Some(name) = child.get("name").and_then(Value::as_str)
+            && name.starts_with(ADVANCED_PREFIX)
+        {
+            if !pending_overlays.is_empty() {
+                overlays_by_widget.insert(name.to_string(), std::mem::take(&mut pending_overlays));
+            }
+        } else {
+            pending_overlays.clear();
+        }
+    }
+    (overlays_by_widget, selector_groups)
+}
+
+fn read_container_slots(tree: &Value, profile: &Profile, name: &str) -> Vec<Slot> {
+    let mut out = Vec::new();
+    if let Some(kids) = jsonc::find(tree, name).and_then(|w| w.get("children")).and_then(Value::as_array) {
+        for k in kids {
+            if k.get("type").and_then(Value::as_str) != Some("AdvancedStashSlotWidget") {
+                continue;
+            }
+            let Some(kf) = k.get("fields").map(|f| profile.resolve(f)) else { continue };
+            let Some(code) = kf.get("itemCode").and_then(Value::as_str) else { continue };
+            out.push(Slot { code: code.to_string(), rect: jsonc::rect_of(kf.get("rect")) });
+        }
+    }
+    out
+}
+
+fn partition_by_overlap(slots: &[Slot]) -> Vec<Vec<Slot>> {
+    let mut groups: Vec<Vec<Slot>> = Vec::new();
+    let mut current: Vec<Slot> = Vec::new();
+    for slot in slots {
+        if current.iter().any(|prev| overlaps_majority(prev.rect, slot.rect)) {
+            groups.push(std::mem::take(&mut current));
+        }
+        current.push(slot.clone());
+    }
+    if !current.is_empty() || groups.is_empty() {
+        groups.push(current);
+    }
+    groups
+}
+
+fn partition_by_origin_jump(slots: &[Slot]) -> Vec<Vec<Slot>> {
+    let mut groups: Vec<Vec<Slot>> = Vec::new();
+    let mut current: Vec<Slot> = Vec::new();
+    for slot in slots {
+        if current.last().is_some_and(|prev| slot.rect.y < prev.rect.y && slot.rect.x < prev.rect.x) {
+            groups.push(std::mem::take(&mut current));
+        }
+        current.push(slot.clone());
+    }
+    if !current.is_empty() || groups.is_empty() {
+        groups.push(current);
+    }
+    groups
+}
+
+fn partition_slots(slots: &[Slot], expected_extra: usize) -> Vec<Vec<Slot>> {
+    let mut groups = partition_by_overlap(slots);
+    if expected_extra == 0 {
+        groups.truncate(1);
+        return groups;
+    }
+    if groups.len() < expected_extra + 1 {
+        return partition_by_origin_jump(slots);
+    }
+    groups
+}
+
+fn union_lrect(a: LRect, b: LRect) -> LRect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    let right = (a.x + a.w).max(b.x + b.w);
+    let bottom = (a.y + a.h).max(b.y + b.h);
+    LRect { x, y, w: right - x, h: bottom - y }
+}
+
+fn cube_plinth_rect(grid: Option<&Value>, cover: Option<&Value>, cells: Option<&Value>) -> Option<LRect> {
+    let mut plinth = grid.and_then(|g| {
+        let origin = jsonc::xy_of(g.get("rect"));
+        let scale = jsonc::rect_scale(g.get("rect"));
+        let count = jsonc::xy_of(g.get("cellCount"));
+        let raw_cell = jsonc::xy_of(g.get("cellSize"));
+        let cell_w = if raw_cell[0] > 0. { raw_cell[0] } else { 98. };
+        let cell_h = if raw_cell[1] > 0. { raw_cell[1] } else { 98. };
+        let w = count[0] * cell_w * scale;
+        let h = count[1] * cell_h * scale;
+        (w > 0. && h > 0.).then_some(LRect { x: origin[0], y: origin[1], w, h })
+    });
+    for extra in [cover, cells].into_iter().flatten() {
+        let r = jsonc::rect_of(extra.get("rect"));
+        if r.w > 0. && r.h > 0. {
+            plinth = Some(match plinth {
+                Some(a) => union_lrect(a, r),
+                None => r,
+            });
+        }
+    }
+    plinth
+}
+
+fn overlaps_positive(a: LRect, b: LRect) -> bool {
+    if a.w <= 0. || a.h <= 0. || b.w <= 0. || b.h <= 0. {
+        return false;
+    }
+    let ox = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+    let oy = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+    ox > 0. && oy > 0.
+}
+
+fn load_misc_codes(assets: &Assets) -> HashSet<String> {
+    let Ok(bytes) = assets.read_game_file(crate::merchant_prices::MISC) else {
+        return HashSet::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines = text.lines();
+    let Some(header) = lines.next() else {
+        return HashSet::new();
+    };
+    let Some(code_col) = header.split('\t').position(|c| c.trim().eq_ignore_ascii_case("code")) else {
+        return HashSet::new();
+    };
+    let mut codes = HashSet::new();
+    for line in lines {
+        if let Some(code) = line.split('\t').nth(code_col) {
+            let trimmed = code.trim();
+            if !trimmed.is_empty() {
+                codes.insert(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+    codes
+}
+
+/// Discovers direct `advancedstash_*` matches and unmapped trailing `BankTabs` indices (`> SHARED`).
+fn discover_advanced(tree: &Value, bank_tabs: Option<&Value>) -> (Vec<(usize, String)>, Vec<usize>) {
     let labels = bank_tabs.and_then(|b| b.get("textStrings")).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-    let found: Vec<(usize, String)> = labels
-        .iter()
-        .enumerate()
-        .skip(SHARED + 1)
-        .filter_map(|(tab, label)| {
-            let name = format!("{ADVANCED_PREFIX}{}", label.as_str()?.trim().trim_start_matches('@').to_ascii_lowercase());
-            jsonc::find(tree, &name).map(|_| (tab, name))
-        })
-        .collect();
+    let mut found = Vec::new();
+    let mut unmapped = Vec::new();
+    for (tab, label) in labels.iter().enumerate().skip(SHARED + 1) {
+        let matched = label
+            .as_str()
+            .map(|s| format!("{ADVANCED_PREFIX}{}", s.trim().trim_start_matches('@').to_ascii_lowercase()))
+            .filter(|name| jsonc::find(tree, name).is_some());
+        match matched {
+            Some(name) => found.push((tab, name)),
+            None => unmapped.push(tab),
+        }
+    }
     if found.is_empty() {
-        ADVANCED.iter().map(|&(tab, name)| (tab, name.to_string())).collect()
+        (ADVANCED.iter().map(|&(tab, name)| (tab, name.to_string())).collect(), Vec::new())
     } else {
-        found
+        (found, unmapped)
     }
 }
 
@@ -263,8 +621,7 @@ impl StashCaps {
         match tab {
             PERSONAL => true,
             SHARED => self.shared_pages > 0,
-            2..=4 => self.advanced.is_some(),
-            _ => false,
+            _ => self.advanced.is_some(),
         }
     }
 }
@@ -423,12 +780,23 @@ fn contains(r: LRect, p: [f32; 2]) -> bool {
     p[0] >= r.x && p[0] < r.x + r.w && p[1] >= r.y && p[1] < r.y + r.h
 }
 
+#[derive(Default)]
+pub(crate) struct DrawSlotsResult {
+    pub event: Option<TabsEvent>,
+    pub click: Option<AdvancedClick>,
+    pub slot_clicked: bool,
+    pub selector_clicked: bool,
+    pub over_selector: bool,
+}
+
 /// The stash panel's tab state (kept by `StashPanel`).
 #[derive(Clone, Debug, Default)]
 pub struct StashTabs {
     caps: StashCaps,
     tab: usize,
     page: u8,
+    sub_pages: Vec<(usize, usize)>,
+    hovered_slot: Option<(String, Rect)>,
     layout: Option<Result<StashTabsLayout, String>>,
     named: Vec<NamedTab>,
     named_selected: Option<usize>,
@@ -443,7 +811,8 @@ impl StashTabs {
             self.page = 0;
         }
         self.caps = caps;
-        if !self.tab_enabled(self.tab) {
+        let keep = if self.layout.is_none() { self.caps.tab_enabled(self.tab) } else { self.tab_enabled(self.tab) };
+        if !keep {
             self.tab = PERSONAL;
         }
     }
@@ -461,8 +830,39 @@ impl StashTabs {
     pub fn tab_enabled(&self, tab: usize) -> bool {
         match tab {
             PERSONAL | SHARED => self.caps.tab_enabled(tab),
-            _ => self.caps.advanced.is_some() && self.is_advanced(tab),
+            _ => self.caps.tab_enabled(tab) && self.is_advanced(tab),
         }
+    }
+
+    /// Active sub-page index for `tab` (0 by default, clamped to the loaded page count).
+    pub fn sub_page(&self, tab: usize) -> usize {
+        let raw = self.sub_pages.iter().find_map(|&(t, p)| (t == tab).then_some(p)).unwrap_or(0);
+        match self.installed_layout().and_then(|l| l.advanced_tab(tab)) {
+            Some(t) if !t.pages.is_empty() => raw.min(t.pages.len() - 1),
+            _ => raw,
+        }
+    }
+
+    /// Sets the active sub-page index for `tab` (clamped to the loaded page count).
+    pub fn set_sub_page(&mut self, tab: usize, page: usize) {
+        let clamped = match self.installed_layout().and_then(|l| l.advanced_tab(tab)) {
+            Some(t) if !t.pages.is_empty() => page.min(t.pages.len() - 1),
+            _ => page,
+        };
+        if let Some(entry) = self.sub_pages.iter_mut().find(|(t, _)| *t == tab) {
+            entry.1 = clamped;
+        } else {
+            self.sub_pages.push((tab, clamped));
+        }
+    }
+
+    /// Advanced slot code and screen rect hovered in the last drawn frame.
+    pub fn hovered_slot(&self) -> Option<(&str, Rect)> {
+        self.hovered_slot.as_ref().map(|(code, rect)| (code.as_str(), *rect))
+    }
+
+    pub(crate) fn clear_hovered_slot(&mut self) {
+        self.hovered_slot = None;
     }
 
     /// Installed advanced slots include materials the player has never deposited.
@@ -489,7 +889,7 @@ impl StashTabs {
             .map_or(0, |entry| entry.count)
     }
 
-    /// Filters slots of an advanced tab (`2..=4`) by optional substring `query` and `non_empty_only`.
+    /// Filters slots of an advanced tab by optional substring `query` and `non_empty_only`.
     /// Returns `(item_code, count)` pairs in layout order; empty outside enabled advanced tabs.
     pub fn filter_slots(&self, tab: usize, query: &str, non_empty_only: bool) -> Vec<(String, u32)> {
         if !self.tab_enabled(tab) || !self.is_advanced(tab) {
@@ -498,10 +898,14 @@ impl StashTabs {
         let Some(layout) = self.installed_layout() else {
             return Vec::new();
         };
+        let Some(tab_layout) = layout.advanced_tab(tab) else {
+            return Vec::new();
+        };
         let needle = query.trim().to_ascii_lowercase();
-        layout
-            .slots(tab)
+        tab_layout
+            .pages
             .iter()
+            .flat_map(|page| page.slots.iter())
             .filter_map(|slot| {
                 let count = self.slot_count(&slot.code);
                 if non_empty_only && count == 0 {
@@ -741,10 +1145,17 @@ impl StashTabs {
     /// The background of the chosen tab, at the panel background's place.
     pub fn background(&self, base: Option<&ImageLayout>) -> Option<ImageLayout> {
         let base = base?;
-        let file = self.installed_layout().and_then(|l| l.backgrounds.get(self.tab));
-        Some(match (self.tab, file) {
-            (PERSONAL, _) | (_, None) => base.clone(),
-            (_, Some(f)) => ImageLayout { sheet: f.clone(), ..base.clone() },
+        if self.tab == PERSONAL {
+            return Some(base.clone());
+        }
+        let file = self.installed_layout().and_then(|l| {
+            l.backgrounds
+                .get(self.tab)
+                .or_else(|| self.is_advanced(self.tab).then(|| l.backgrounds.last()).flatten())
+        });
+        Some(match file {
+            Some(f) => ImageLayout { sheet: f.clone(), ..base.clone() },
+            None => base.clone(),
         })
     }
 
@@ -761,23 +1172,54 @@ impl StashTabs {
                 eprintln!("stash tabs: {e}; the extra tabs stay disabled");
             }
             self.layout = Some(l);
+            if !self.tab_enabled(self.tab) {
+                self.tab = PERSONAL;
+            }
+        }
+    }
+
+    /// Read the extra widgets once from `assets` and normalize slot codes against `misc.txt` when present.
+    pub fn load_from_assets(&mut self, assets: &Assets, file: &str) {
+        if self.layout.is_none() {
+            let tree = crate::inventory_layout::merged(assets, file, 0);
+            let mut l = StashTabsLayout::from_tree(&tree, &assets.profile);
+            if let Ok(layout) = &mut l {
+                let codes = load_misc_codes(assets);
+                if !codes.is_empty() {
+                    layout.normalize_codes(|c| codes.contains(&c.to_ascii_lowercase()));
+                }
+            } else if let Err(e) = &l {
+                eprintln!("stash tabs: {e}; the extra tabs stay disabled");
+            }
+            self.layout = Some(l);
+            if !self.tab_enabled(self.tab) {
+                self.tab = PERSONAL;
+            }
+        }
+    }
+
+    /// Normalizes slot codes in the loaded layout (replacing `_` with `@` when the table holds the `@` code).
+    pub fn normalize_codes(&mut self, code_exists: impl FnMut(&str) -> bool) {
+        if let Some(Ok(layout)) = &mut self.layout {
+            layout.normalize_codes(code_exists);
         }
     }
 
     /// Draws the chosen extra tab (nothing on Personal). Returns true when the Personal grid must not be drawn.
     pub fn draw(&mut self, ui: &mut Ui<'_>, transform: PanelTransform) -> (bool, Option<TabsEvent>) {
-        (self.tab != PERSONAL || self.named_selected.is_some(), self.draw_slots(ui, transform, None).0)
+        (self.tab != PERSONAL || self.named_selected.is_some(), self.draw_slots(ui, transform, None).event)
     }
 
     pub(crate) fn draw_slots(
         &mut self, ui: &mut Ui<'_>, transform: PanelTransform, modifiers: Option<(bool, bool)>,
-    ) -> (Option<TabsEvent>, Option<AdvancedClick>) {
+    ) -> DrawSlotsResult {
+        self.hovered_slot = None;
+        let mut out = DrawSlotsResult::default();
         if self.tab == PERSONAL || self.named_selected.is_some() {
-            return (None, None);
+            return out;
         }
-        let Some(Ok(l)) = self.layout.as_ref() else { return (None, None) };
+        let Some(Ok(l)) = self.layout.as_ref() else { return out };
         let l = l.clone();
-        let mut event = None;
         if self.tab == SHARED {
             let n = self.caps.shared_pages;
             let at = |r: LRect| transform.rect(LRect { x: l.nav_at[0] + r.x, y: l.nav_at[1] + r.y, ..r });
@@ -789,30 +1231,45 @@ impl StashTabs {
                 let label_style = Style::new(crate::assets::Face::Exocet, 1., [0.; 4]);
                 if ui.button(&format!("stash/shared/{dir}"), &a.sheet, a.frames, [r.x, r.y], "", &label_style, enabled, false, None).clicked && enabled {
                     self.page = next as u8;
-                    event = Some(TabsEvent::SharedPage(self.page));
+                    out.event = Some(TabsEvent::SharedPage(self.page));
                 }
             }
             if let Some((r, key, style)) = &l.page_text {
                 let shown = format_pages(&ui.assets.text(key), u32::from(self.page) + 1, u32::from(n));
                 ui.text(&shown, style, at(*r));
             }
-            return (event, None);
+            return out;
+        }
+        let Some(tab_layout) = l.advanced_tab(self.tab) else { return out };
+        let sub_page = self.sub_page(self.tab).min(tab_layout.pages.len().saturating_sub(1));
+        let Some(page) = tab_layout.pages.get(sub_page) else { return out };
+        if let Some(ov) = &page.overlay {
+            let p = transform.point(ov.at);
+            ui.image(&ov.sheet, ov.frame, p, [1.; 4]);
         }
         let counts = self.caps.advanced.clone().unwrap_or_default();
         let count_style = Style::new(crate::assets::Face::Exocet, COUNT_POINTS, crate::style::WHITE).align(HAlign::Right, VAlign::Bottom);
-        let mut click = None;
-        for slot in l.slots(self.tab) {
+        for slot in &page.slots {
             let area = transform.rect(slot.rect);
-            if let Some((ctrl, shift)) = modifiers {
-                let widget = id(&["stash", "advanced", &self.tab.to_string(), &slot.code]);
-                if ui.interact(widget, area, true).clicked {
-                    click = Some(AdvancedClick { tab: self.tab, code: slot.code.clone(), ctrl, shift });
+            let widget = id(&["stash", "advanced", &self.tab.to_string(), &sub_page.to_string(), &slot.code]);
+            let hit = ui.interact(widget, area, true);
+            if hit.hovered {
+                self.hovered_slot = Some((slot.code.clone(), area));
+            }
+            if hit.clicked {
+                out.slot_clicked = true;
+                if let Some((ctrl, shift)) = modifiers {
+                    out.click = Some(AdvancedClick { tab: self.tab, code: slot.code.clone(), ctrl, shift });
                 }
             }
             let entry = counts.iter().find(|c| c.code.trim().eq_ignore_ascii_case(slot.code.trim()));
             let count = entry.map_or(0, |e| e.count);
             if let Some(sheet) = entry.and_then(|e| e.icon.as_deref()).and_then(|name| ui.sheet(name)) {
-                let size = [ui.px(sheet.frame_w as f32), ui.px(sheet.h as f32)];
+                let mut size = [ui.px(sheet.frame_w as f32), ui.px(sheet.h as f32)];
+                if size[0] > 0. && size[1] > 0. {
+                    let fit = (area.w / size[0]).min(area.h / size[1]).min(1.0);
+                    size = [size[0] * fit, size[1] * fit];
+                }
                 let at = [area.x + (area.w - size[0]) * 0.5, area.y + (area.h - size[1]) * 0.5];
                 let tint = if count == 0 { [0.35, 0.35, 0.35, 0.6] } else { [1.; 4] };
                 ui.image_in(&sheet, 0, Rect::new(at[0], at[1], size[0], size[1]), tint);
@@ -822,16 +1279,46 @@ impl StashTabs {
                 ui.text(&label, &count_style, Rect::new(area.x, area.y, area.w - inset[0], area.h - inset[1]));
             }
         }
-        // The cube area on every advanced tab (captures 21 and 22).
-        if let Some(c) = l.cube_cover.as_ref().filter(|_| !self.caps.cube) {
-            let p = transform.point(c.at);
-            ui.image(&c.sheet, c.frame, p, [1.; 4]);
+        if page.show_cube {
+            if let Some(c) = l.cube_cover.as_ref().filter(|_| !self.caps.cube) {
+                let p = transform.point(c.at);
+                ui.image(&c.sheet, c.frame, p, [1.; 4]);
+            }
+            if let Some(c) = &l.convert {
+                let p = transform.point(c.at);
+                ui.image(&c.sheet, c.frame, p, [1.; 4]);
+            }
         }
-        if let Some(c) = &l.convert {
-            let p = transform.point(c.at);
-            ui.image(&c.sheet, c.frame, p, [1.; 4]);
+        if tab_layout.pages.len() > 1
+            && let Some(sel) = tab_layout.selectors.get(sub_page)
+        {
+            let sel_area = transform.rect(sel.rect);
+            out.over_selector = sel_area.contains(ui.input.cursor);
+            ui.image(&sel.sheet, 0, [sel_area.x, sel_area.y], [1.; 4]);
+            if let Some((r, text, style)) = &sel.label {
+                let label_area = transform.rect(LRect { x: sel.rect.x + r.x, y: sel.rect.y + r.y, ..*r });
+                let shown = ui.assets.text(text);
+                ui.text(&shown, style, label_area);
+            }
+            let page_count = tab_layout.pages.len();
+            let label_style = Style::new(crate::assets::Face::Exocet, 1., [0.; 4]);
+            for (idx, btn) in sel.buttons.iter().enumerate() {
+                let btn_area = transform.rect(LRect { x: sel.rect.x + btn.rect.x, y: sel.rect.y + btn.rect.y, ..btn.rect });
+                out.over_selector |= btn_area.contains(ui.input.cursor);
+                let wid = format!("stash/subpage/{}/{idx}", self.tab);
+                let resp = if ui.sheet(&btn.sheet).is_some() {
+                    ui.button(&wid, &btn.sheet, btn.frames, [btn_area.x, btn_area.y], "", &label_style, true, false, None)
+                } else {
+                    ui.interact(id(&[&wid]), btn_area, true)
+                };
+                if resp.clicked {
+                    let next = if idx == 0 { (sub_page + page_count - 1) % page_count } else { (sub_page + 1) % page_count };
+                    self.set_sub_page(self.tab, next);
+                    out.selector_clicked = true;
+                }
+            }
         }
-        (event, click)
+        out
     }
 }
 
