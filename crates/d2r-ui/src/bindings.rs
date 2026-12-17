@@ -316,6 +316,10 @@ pub enum KeyRow {
     Spacer,
     /// the start of the viewer's own commands (AUTHORED heading)
     Viewer,
+    /// the heading of the mod keybinds category ([`MODS_HEADING`])
+    ModsHeading,
+    /// one mod keybind (index into [`ModBindings::specs`]), with two key cells
+    Mod(usize),
 }
 
 /// The Controls tab filters [`all_key_rows`] to omit [`KeyRow::Missing`].
@@ -340,6 +344,18 @@ pub fn key_rows_for(host: bool) -> Vec<KeyRow> {
     }
     while rows.last() == Some(&KeyRow::Spacer) {
         rows.pop();
+    }
+    rows
+}
+
+/// [`key_rows_for`] followed by the Mods category: a spacer, [`KeyRow::ModsHeading`] and one [`KeyRow::Mod`] per
+/// registered mod keybind (`mods` of them; no category when there are none).
+pub fn key_rows_with_mods(host: bool, mods: usize) -> Vec<KeyRow> {
+    let mut rows = key_rows_for(host);
+    if mods > 0 {
+        rows.push(KeyRow::Spacer);
+        rows.push(KeyRow::ModsHeading);
+        rows.extend((0..mods).map(KeyRow::Mod));
     }
     rows
 }
@@ -764,6 +780,332 @@ pub struct Remapped {
     pub mouse_pressed: Vec<u8>,
 }
 
+/// Heading of the mod keybinds category in the Controls list (AUTHORED).
+pub const MODS_HEADING: &str = "Mods";
+
+/// Document key of the saved mod keybinds.
+const MOD_DOC_KEY: &str = "mod_bindings";
+
+/// Named keys of [`Input::from_key_name`]: lower-case name, virtual-key code.
+const KEY_NAMES: &[(&str, u16)] = &[
+    ("backspace", 0x08), ("back", 0x08), ("tab", 0x09), ("enter", 0x0D), ("return", 0x0D), ("pause", 0x13),
+    ("capslock", 0x14), ("capital", 0x14), ("escape", 0x1B), ("esc", 0x1B), ("space", 0x20),
+    ("pageup", 0x21), ("prior", 0x21), ("pagedown", 0x22), ("next", 0x22), ("end", 0x23), ("home", 0x24),
+    ("left", 0x25), ("up", 0x26), ("right", 0x27), ("down", 0x28), ("printscreen", 0x2C), ("snapshot", 0x2C),
+    ("insert", 0x2D), ("ins", 0x2D), ("delete", 0x2E), ("del", 0x2E),
+    ("multiply", 0x6A), ("numpadmultiply", 0x6A), ("add", 0x6B), ("numpadadd", 0x6B),
+    ("subtract", 0x6D), ("numpadsubtract", 0x6D), ("decimal", 0x6E), ("numpaddecimal", 0x6E),
+    ("divide", 0x6F), ("numpaddivide", 0x6F), ("numlock", 0x90), ("scrolllock", 0x91), ("scroll", 0x91),
+    ("semicolon", 0xBA), ("equal", 0xBB), ("equals", 0xBB), ("plus", 0xBB), ("comma", 0xBC),
+    ("minus", 0xBD), ("period", 0xBE), ("slash", 0xBF), ("tilde", 0xC0), ("grave", 0xC0), ("backquote", 0xC0),
+    ("lbracket", 0xDB), ("backslash", 0xDC), ("rbracket", 0xDD), ("apostrophe", 0xDE), ("quote", 0xDE),
+    ("ctrl", 0x11), ("control", 0x11), ("alt", 0x12), ("menu", 0x12),
+];
+
+impl Input {
+    /// A key from its manifest name (`F5`, `M`, `Space`, `Numpad3`, `Mouse 4`, `WheelUp`, `Shift+P`; case and spaces ignored), or a stored token.
+    pub fn from_key_name(name: &str) -> Option<Input> {
+        let compact: String = name.chars().filter(|c| !c.is_whitespace() && *c != '-' && *c != '_').collect::<String>().to_ascii_lowercase();
+        if compact.is_empty() {
+            return None;
+        }
+        if let Some(rest) = compact.strip_prefix("shift+") {
+            return match Input::from_key_name(rest)? {
+                Input::Key(vk) if !VK_SHIFTS.contains(&vk) => Some(Input::ShiftKey(vk)),
+                _ => None,
+            };
+        }
+        if let Some(n) = compact.strip_prefix("mouse").or_else(|| compact.strip_prefix("button")) {
+            return match n {
+                "wheelup" => Some(Input::WheelUp),
+                "wheeldown" => Some(Input::WheelDown),
+                n => n.parse().ok().filter(|b| (1..=5).contains(b)).map(Input::Mouse),
+            };
+        }
+        match compact.as_str() {
+            "wheelup" => return Some(Input::WheelUp),
+            "wheeldown" => return Some(Input::WheelDown),
+            _ => {}
+        }
+        if let [c] = compact.as_bytes() {
+            if c.is_ascii_alphanumeric() {
+                return Some(Input::Key(u16::from(c.to_ascii_uppercase())));
+            }
+        }
+        if let Some(n) = compact.strip_prefix('f').and_then(|n| n.parse::<u16>().ok()).filter(|n| (1..=24).contains(n)) {
+            return Some(Input::Key(0x6F + n));
+        }
+        if let Some(n) = compact.strip_prefix("numpad").and_then(|n| n.parse::<u16>().ok()).filter(|n| *n <= 9) {
+            return Some(Input::Key(0x60 + n));
+        }
+        if let Some((_, vk)) = KEY_NAMES.iter().find(|(n, _)| *n == compact) {
+            return Some(Input::Key(*vk));
+        }
+        Input::from_token(&compact)
+    }
+}
+
+/// One mod keybind a host registers (mod-agnostic: filled from a manifest keybind declaration).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModKeybindSpec {
+    pub mod_id: String,
+    /// the action id reported back as the logical input action
+    pub action_id: String,
+    pub label: String,
+    /// the default Key 1 (Key 2 starts clear); None: unbound until the user binds it
+    pub default_key: Option<Input>,
+}
+
+/// The registered Mods rows plus the user's saved bindings per mod and action (kept while a mod is unregistered).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModBindings {
+    specs: Vec<ModKeybindSpec>,
+    /// mod id -> action id -> [Key 1, Key 2], only rows that differ from their default
+    overrides: std::collections::BTreeMap<String, std::collections::BTreeMap<String, [Option<Input>; 2]>>,
+}
+
+impl ModBindings {
+    pub fn len(&self) -> usize {
+        self.specs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.specs.is_empty()
+    }
+
+    pub fn specs(&self) -> &[ModKeybindSpec] {
+        &self.specs
+    }
+
+    pub fn index_of(&self, mod_id: &str, action_id: &str) -> Option<usize> {
+        self.specs.iter().position(|s| s.mod_id == mod_id && s.action_id == action_id)
+    }
+
+    /// Replaces the rows of `mod_id` with `specs` (other mods' and repeated actions are ignored); returns the rows registered.
+    pub fn register_mod(&mut self, mod_id: &str, specs: impl IntoIterator<Item = ModKeybindSpec>) -> usize {
+        self.unregister_mod(mod_id);
+        let mut n = 0;
+        for s in specs {
+            if s.mod_id == mod_id && self.index_of(mod_id, &s.action_id).is_none() {
+                self.specs.push(s);
+                n += 1;
+            }
+        }
+        self.normalize();
+        n
+    }
+
+    /// Removes a mod's rows (its saved bindings stay); returns the number removed.
+    pub fn unregister_mod(&mut self, mod_id: &str) -> usize {
+        let before = self.specs.len();
+        self.specs.retain(|s| s.mod_id != mod_id);
+        before - self.specs.len()
+    }
+
+    /// Drops saved bindings that equal their registered default.
+    fn normalize(&mut self) {
+        for s in &self.specs {
+            let default = [s.default_key, None];
+            if let Some(m) = self.overrides.get_mut(&s.mod_id) {
+                if m.get(&s.action_id) == Some(&default) {
+                    m.remove(&s.action_id);
+                }
+            }
+        }
+        self.overrides.retain(|_, m| !m.is_empty());
+    }
+
+    fn slots_of(&self, s: &ModKeybindSpec) -> [Option<Input>; 2] {
+        self.overrides.get(&s.mod_id).and_then(|m| m.get(&s.action_id)).copied().unwrap_or([s.default_key, None])
+    }
+
+    /// The two bindings of row `idx`.
+    pub fn slots(&self, idx: usize) -> Option<[Option<Input>; 2]> {
+        self.specs.get(idx).map(|s| self.slots_of(s))
+    }
+
+    pub fn get(&self, idx: usize, slot: usize) -> Option<Input> {
+        self.slots(idx).and_then(|s| s[slot.min(1)])
+    }
+
+    /// Sets one binding of row `idx` with no conflict handling ([`assign_row`] does that).
+    pub fn set(&mut self, idx: usize, slot: usize, input: Option<Input>) {
+        let Some(s) = self.specs.get(idx) else { return };
+        let mut slots = self.slots_of(s);
+        slots[slot.min(1)] = input;
+        let (m, a) = (s.mod_id.clone(), s.action_id.clone());
+        self.overrides.entry(m).or_default().insert(a, slots);
+        self.normalize();
+    }
+
+    pub fn unbound(&self, idx: usize) -> bool {
+        self.slots(idx).is_some_and(|s| s[0].is_none() && s[1].is_none())
+    }
+
+    /// Row `idx` back to its manifest default.
+    pub fn reset_row(&mut self, idx: usize) {
+        if let Some(s) = self.specs.get(idx) {
+            if let Some(m) = self.overrides.get_mut(&s.mod_id) {
+                m.remove(&s.action_id);
+            }
+            self.overrides.retain(|_, m| !m.is_empty());
+        }
+    }
+
+    /// Every row back to its default, saved bindings of unregistered mods too.
+    pub fn reset_all(&mut self) {
+        self.overrides.clear();
+    }
+
+    /// The (mod id, action id) pairs bound to `input`, in row order.
+    pub fn actions_for(&self, input: Input) -> Vec<(&str, &str)> {
+        self.specs
+            .iter()
+            .filter(|s| self.slots_of(s).contains(&Some(input)))
+            .map(|s| (s.mod_id.as_str(), s.action_id.as_str()))
+            .collect()
+    }
+
+    /// Takes the saved bindings of `other` (read from the document), keeping the registered rows.
+    pub fn replace_overrides(&mut self, other: &ModBindings) {
+        self.overrides = other.overrides.clone();
+        self.normalize();
+    }
+
+    /// The saved bindings as the document's `mod_bindings` value (None when all are defaults).
+    pub fn overrides_json(&self) -> Option<Value> {
+        if self.overrides.is_empty() {
+            return None;
+        }
+        let mut mods = serde_json::Map::new();
+        for (m, actions) in &self.overrides {
+            let mut a = serde_json::Map::new();
+            for (id, s) in actions {
+                a.insert(id.clone(), json!([s[0].map(|i| i.token()), s[1].map(|i| i.token())]));
+            }
+            mods.insert(m.clone(), Value::Object(a));
+        }
+        Some(Value::Object(mods))
+    }
+
+    /// The saved bindings of a bindings document, no rows registered.
+    pub fn from_json(v: &Value) -> Self {
+        let mut out = ModBindings::default();
+        let Some(mods) = v.get(MOD_DOC_KEY).and_then(Value::as_object) else { return out };
+        for (m, actions) in mods {
+            let Some(actions) = actions.as_object() else { continue };
+            for (id, slots) in actions {
+                let Some(a) = slots.as_array() else { continue };
+                let token = |i: usize| a.get(i).and_then(Value::as_str).and_then(Input::from_token);
+                out.overrides.entry(m.clone()).or_default().insert(id.clone(), [token(0), token(1)]);
+            }
+        }
+        out
+    }
+
+    /// [`Self::from_json`] of the document text (unreadable text: none).
+    pub fn from_text(text: &str) -> Self {
+        serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(text)).map(|v| Self::from_json(&v)).unwrap_or_default()
+    }
+}
+
+/// The Controls row address of mod row `idx` (after every [`COMMANDS`] index).
+pub const fn mod_row(idx: usize) -> usize {
+    COMMANDS.len() + idx
+}
+
+/// The mod row index of a Controls row address, None for a stock command.
+pub const fn as_mod_row(row: usize) -> Option<usize> {
+    row.checked_sub(COMMANDS.len())
+}
+
+/// The bindings document: the stock bindings plus a `mod_bindings` key when a mod key was changed.
+pub fn document_json(stock: &Bindings, mods: &ModBindings) -> Value {
+    let mut v = stock.to_json();
+    if let (Some(m), Some(o)) = (v.as_object_mut(), mods.overrides_json()) {
+        m.insert(MOD_DOC_KEY.into(), o);
+    }
+    v
+}
+
+/// [`document_json`] as the file text.
+pub fn document_text(stock: &Bindings, mods: &ModBindings) -> String {
+    let mut s = serde_json::to_string_pretty(&document_json(stock, mods)).unwrap_or_default();
+    s.push('\n');
+    s
+}
+
+/// One of the two bindings of a Controls row (stock command or mod row, [`mod_row`]).
+pub fn row_input(stock: &Bindings, mods: &ModBindings, row: usize, slot: usize) -> Option<Input> {
+    match as_mod_row(row) {
+        Some(k) => mods.get(k, slot),
+        None => stock.get(row, slot),
+    }
+}
+
+/// Whether both bindings of a Controls row are clear.
+pub fn row_unbound(stock: &Bindings, mods: &ModBindings, row: usize) -> bool {
+    match as_mod_row(row) {
+        Some(k) => mods.unbound(k),
+        None => stock.unbound(row),
+    }
+}
+
+/// [`Bindings::assign`] across stock commands and mod rows; returns the cleared (row, slot) pairs.
+pub fn assign_row(stock: &mut Bindings, mods: &mut ModBindings, row: usize, slot: usize, input: Input) -> Vec<(usize, usize)> {
+    let slot = slot.min(1);
+    let target = match as_mod_row(row) {
+        Some(k) if k >= mods.len() => return Vec::new(),
+        Some(_) => None,
+        None if row >= stock.slots.len() => return Vec::new(),
+        None => Some((row, slot)),
+    };
+    let mut cleared = Vec::new();
+    for (c, s) in stock.slots.iter_mut().enumerate() {
+        for (i, x) in s.iter_mut().enumerate() {
+            if *x == Some(input) && target != Some((c, i)) {
+                *x = None;
+                cleared.push((c, i));
+            }
+        }
+    }
+    for k in 0..mods.len() {
+        for i in 0..2 {
+            if mods.get(k, i) == Some(input) && !(as_mod_row(row) == Some(k) && i == slot) {
+                mods.set(k, i, None);
+                cleared.push((mod_row(k), i));
+            }
+        }
+    }
+    match target {
+        Some((c, _)) => stock.slots[c][slot] = Some(input),
+        None => mods.set(as_mod_row(row).unwrap_or(0), slot, Some(input)),
+    }
+    cleared
+}
+
+/// Clears one binding of a Controls row.
+pub fn clear_row(stock: &mut Bindings, mods: &mut ModBindings, row: usize, slot: usize) {
+    match as_mod_row(row) {
+        Some(k) => mods.set(k, slot, None),
+        None => stock.clear(row, slot),
+    }
+}
+
+/// The other (row, slot) pairs holding the same input as (row, slot), when a mod row is on either side (only registered defaults can collide).
+pub fn row_conflicts(stock: &Bindings, mods: &ModBindings, row: usize, slot: usize) -> Vec<(usize, usize)> {
+    let Some(input) = row_input(stock, mods, row, slot) else { return Vec::new() };
+    let mut out = Vec::new();
+    for (c, s) in stock.slots.iter().enumerate() {
+        out.extend((0..2).filter(|&i| s[i] == Some(input) && (c, i) != (row, slot)).map(|i| (c, i)));
+    }
+    for k in 0..mods.len() {
+        out.extend((0..2).filter(|&i| mods.get(k, i) == Some(input) && (mod_row(k), i) != (row, slot)).map(|i| (mod_row(k), i)));
+    }
+    out.retain(|&(r, _)| as_mod_row(r).is_some() || as_mod_row(row).is_some());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1122,5 +1464,182 @@ mod tests {
         assert_eq!(Input::Key(0x67).name_key().resolve(&none), "Num Pad 7");
         assert_eq!(Input::Mouse(4).name_key().resolve(&|k| (k == "Key4Button").then(|| "Mouse 4".into())), "Mouse 4");
         assert_eq!(Input::Mouse(5).name_key().resolve(&|k| (k == "Key5Button").then(|| "Mouse 5".into())), "Mouse 5");
+    }
+
+    fn spec(mod_id: &str, action: &str, default: Option<&str>) -> ModKeybindSpec {
+        ModKeybindSpec { mod_id: mod_id.into(), action_id: action.into(), label: format!("{action} label"), default_key: default.and_then(Input::from_key_name) }
+    }
+
+    fn sample_mods() -> ModBindings {
+        let mut m = ModBindings::default();
+        m.register_mod("alpha", [spec("alpha", "toggle", Some("F5")), spec("alpha", "reload", None)]);
+        m.register_mod("beta", [spec("beta", "open", Some("Shift+K"))]);
+        m
+    }
+
+    #[test]
+    fn key_names_parse_to_inputs() {
+        let k = |n: &str| Input::from_key_name(n);
+        assert_eq!(k("F5"), Some(Input::Key(0x74)));
+        assert_eq!(k(" f12 "), Some(Input::Key(0x7B)));
+        assert_eq!(k("m"), Some(Input::Key(0x4D)));
+        assert_eq!(k("7"), Some(Input::Key(0x37)));
+        assert_eq!(k("Space"), Some(Input::Key(0x20)));
+        assert_eq!(k("Page Up"), Some(Input::Key(0x21)));
+        assert_eq!(k("Numpad3"), Some(Input::Key(0x63)));
+        assert_eq!(k("Mouse 4"), Some(Input::Mouse(4)));
+        assert_eq!(k("WheelUp"), Some(Input::WheelUp));
+        assert_eq!(k("Shift + P"), Some(Input::ShiftKey(0x50)));
+        assert_eq!(k("key:0x41"), Some(Input::Key(0x41)));
+        for bad in ["", "F25", "Mouse 6", "Shift", "Shift+Shift", "Hyper", "Numpad10"] {
+            assert_eq!(k(bad), None, "{bad:?}");
+        }
+        for c in COMMANDS {
+            for i in c.defaults.iter().flatten() {
+                assert_eq!(k(&i.token()), Some(*i), "token {}", i.token());
+            }
+        }
+    }
+
+    #[test]
+    fn mod_rows_follow_the_stock_rows_under_a_mods_heading() {
+        assert_eq!(key_rows_with_mods(false, 0), key_rows_for(false));
+        let stock = key_rows_for(true);
+        let rows = key_rows_with_mods(true, 3);
+        assert_eq!(&rows[..stock.len()], &stock[..]);
+        assert_eq!(&rows[stock.len()..], &[KeyRow::Spacer, KeyRow::ModsHeading, KeyRow::Mod(0), KeyRow::Mod(1), KeyRow::Mod(2)]);
+        assert_eq!(as_mod_row(mod_row(2)), Some(2));
+        assert_eq!(as_mod_row(COMMANDS.len() - 1), None);
+    }
+
+    #[test]
+    fn registering_a_mod_replaces_its_rows_and_keeps_the_user_keys() {
+        let mut m = sample_mods();
+        assert_eq!(m.len(), 3);
+        assert_eq!(m.get(0, 0), Some(Input::Key(0x74)));
+        assert_eq!(m.get(0, 1), None);
+        assert_eq!(m.get(2, 0), Some(Input::ShiftKey(0x4B)));
+        assert!(m.unbound(1));
+        m.set(1, 0, Some(Input::Key(0x75)));
+        assert_eq!(m.unregister_mod("alpha"), 2);
+        assert_eq!((m.len(), m.get(0, 0)), (1, Some(Input::ShiftKey(0x4B))));
+        // its saved key returns with the mod; a wrong-mod or repeated spec is ignored
+        let n = m.register_mod("alpha", [spec("alpha", "toggle", Some("F5")), spec("alpha", "reload", None), spec("alpha", "reload", Some("G")), spec("beta", "x", None)]);
+        assert_eq!(n, 2);
+        assert_eq!(m.index_of("alpha", "reload"), Some(2));
+        assert_eq!(m.get(2, 0), Some(Input::Key(0x75)));
+        assert_eq!(m.index_of("beta", "x"), None);
+    }
+
+    #[test]
+    fn mod_keys_round_trip_in_the_document_and_old_files_stay_valid() {
+        let stock = Bindings::default();
+        let mut m = sample_mods();
+        // nothing changed: the document is exactly the stock one
+        assert_eq!(document_json(&stock, &m), stock.to_json());
+        assert_eq!(document_text(&stock, &m), stock.to_text());
+        m.set(0, 0, Some(Input::Mouse(4)));
+        m.set(0, 1, Some(Input::Key(0x70)));
+        m.set(1, 0, Some(Input::Key(0x47)));
+        m.set(2, 0, None);
+        let text = document_text(&stock, &m);
+        assert_eq!(Bindings::from_text(&text), stock, "stock reader ignores the mod keys");
+        let mut back = ModBindings::default();
+        back.register_mod("alpha", [spec("alpha", "toggle", Some("F5")), spec("alpha", "reload", None)]);
+        back.register_mod("beta", [spec("beta", "open", Some("Shift+K"))]);
+        back.replace_overrides(&ModBindings::from_text(&text));
+        assert_eq!(back, m);
+        assert_eq!(back.slots(0), Some([Some(Input::Mouse(4)), Some(Input::Key(0x70))]));
+        assert!(back.unbound(2), "a cleared default stays cleared");
+        // an older file has no mod keys: every row takes its default
+        let mut old = sample_mods();
+        old.replace_overrides(&ModBindings::from_text(&stock.to_text()));
+        assert_eq!(old, sample_mods());
+        assert_eq!(ModBindings::from_text("not json"), ModBindings::default());
+        let mut parsed = ModBindings::from_text(r#"{"mod_bindings":{"a":{"x":["key:0x41","bogus"]},"b":7}}"#);
+        parsed.register_mod("a", [spec("a", "x", None)]);
+        assert_eq!(parsed.slots(0), Some([Some(Input::Key(0x41)), None]));
+    }
+
+    #[test]
+    fn a_key_set_back_to_its_default_is_not_saved() {
+        let mut m = sample_mods();
+        m.set(0, 0, Some(Input::Key(0x41)));
+        assert!(m.overrides_json().is_some());
+        m.set(0, 0, Some(Input::Key(0x74)));
+        assert_eq!(m.overrides_json(), None);
+        m.set(1, 0, Some(Input::Key(0x41)));
+        m.reset_row(1);
+        assert_eq!(m, sample_mods());
+        m.set(2, 1, Some(Input::Key(0x42)));
+        m.reset_all();
+        assert_eq!(m, sample_mods());
+    }
+
+    #[test]
+    fn a_mod_key_takes_the_input_from_a_stock_command() {
+        let mut stock = Bindings::default();
+        let mut m = sample_mods();
+        let automap = ci("automap");
+        let cleared = assign_row(&mut stock, &mut m, mod_row(1), 0, Input::Key(0x4D));
+        assert_eq!(cleared, vec![(automap, 0)]);
+        assert_eq!(stock.get(automap, 0), None);
+        assert_eq!(m.get(1, 0), Some(Input::Key(0x4D)));
+        assert!(row_conflicts(&stock, &m, mod_row(1), 0).is_empty());
+    }
+
+    #[test]
+    fn a_stock_command_takes_the_input_from_a_mod_key() {
+        let mut stock = Bindings::default();
+        let mut m = sample_mods();
+        let automap = ci("automap");
+        // F5 is the default of alpha toggle; the stock row takes it
+        assert_eq!(assign_row(&mut stock, &mut m, automap, 1, Input::Key(0x74)), vec![(mod_row(0), 0)]);
+        assert!(m.unbound(0));
+        assert_eq!(stock.get(automap, 1), Some(Input::Key(0x74)));
+    }
+
+    #[test]
+    fn mod_keys_conflict_with_each_other() {
+        let mut stock = Bindings::default();
+        let mut m = sample_mods();
+        assert_eq!(assign_row(&mut stock, &mut m, mod_row(1), 1, Input::Key(0x74)), vec![(mod_row(0), 0)]);
+        assert_eq!((m.get(0, 0), m.get(1, 1)), (None, Some(Input::Key(0x74))));
+        // rebinding the same slot to the same input clears nothing
+        assert!(assign_row(&mut stock, &mut m, mod_row(1), 1, Input::Key(0x74)).is_empty());
+        // out-of-range rows change nothing
+        let before = (stock.clone(), m.clone());
+        assert!(assign_row(&mut stock, &mut m, mod_row(9), 0, Input::Key(0x41)).is_empty());
+        assert_eq!((stock, m), before);
+    }
+
+    #[test]
+    fn colliding_defaults_show_as_conflicts_until_one_is_rebound() {
+        let stock = Bindings::default();
+        let mut m = ModBindings::default();
+        m.register_mod("alpha", [spec("alpha", "a", Some("H")), spec("alpha", "b", Some("G")), spec("alpha", "c", Some("G"))]);
+        // H is the stock Text Overlay default, G the stock Swap Weapons default; b and c share G
+        assert_eq!(row_conflicts(&stock, &m, mod_row(0), 0), vec![(ci("hud"), 0)]);
+        assert_eq!(row_conflicts(&stock, &m, ci("hud"), 0), vec![(mod_row(0), 0)]);
+        let mut got = row_conflicts(&stock, &m, mod_row(1), 0);
+        got.sort();
+        assert_eq!(got, vec![(ci("weapons"), 0), (mod_row(2), 0)]);
+        assert!(row_conflicts(&stock, &m, ci("skill1"), 0).is_empty(), "stock-only keys are not flagged here");
+        let (mut stock, mut m) = (stock, m);
+        clear_row(&mut stock, &mut m, mod_row(2), 0);
+        assert!(m.unbound(2));
+        assert_eq!(row_conflicts(&stock, &m, mod_row(1), 0), vec![(ci("weapons"), 0)]);
+        assert_eq!(row_input(&stock, &m, mod_row(1), 0), Some(Input::Key(0x47)));
+        assert!(row_unbound(&stock, &m, mod_row(2)) && !row_unbound(&stock, &m, mod_row(1)));
+    }
+
+    #[test]
+    fn actions_for_lists_every_row_bound_to_an_input() {
+        let mut m = sample_mods();
+        assert_eq!(m.actions_for(Input::Key(0x74)), vec![("alpha", "toggle")]);
+        m.set(1, 1, Some(Input::Key(0x74)));
+        assert_eq!(m.actions_for(Input::Key(0x74)), vec![("alpha", "toggle"), ("alpha", "reload")]);
+        assert_eq!(m.actions_for(Input::ShiftKey(0x4B)), vec![("beta", "open")]);
+        assert!(m.actions_for(Input::Key(0x4B)).is_empty());
     }
 }

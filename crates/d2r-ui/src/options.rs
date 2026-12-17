@@ -31,7 +31,7 @@
 //!   fixed by the environment or the command line for this run are disabled with the reason.
 //! - Gameplay: the game's automap rows (size, Automap Opacity mode, Custom Opacity, Center When Cleared), live through
 //!   automap (`d2r_options::gameplay`); Auto Open applies at the next start.
-use crate::bindings::{self, Bindings, Input, KeyRow, COMMANDS};
+use crate::bindings::{self, Bindings, Input, KeyRow, ModBindings, ModKeybindSpec, COMMANDS};
 use crate::draw::Rect;
 use crate::jsonc::{self, num, rect_of, xy_of};
 use crate::style;
@@ -187,6 +187,10 @@ pub struct Options {
     pub edit: Bindings,
     /// applied bindings (used by the viewer)
     saved: Bindings,
+    /// edited mod keybinds (the Mods rows of the list)
+    pub edit_mods: ModBindings,
+    /// applied mod keybinds
+    saved_mods: ModBindings,
     /// (command, slot) selected in the list
     pub selected: Option<(usize, usize)>,
     /// waiting for the next input for `selected`
@@ -226,12 +230,12 @@ pub const SEE_HOLD_S: f64 = 1.5;
 impl Options {
     /// Options over `store`; the key bindings are the store's held document ([`store::Store::held_doc`]).
     pub fn new(store: Shared) -> Self {
-        let (saved, applied, err) = {
+        let (saved, saved_mods, applied, err) = {
             let mut s = store.write().unwrap_or_else(|e| e.into_inner());
-            let (b, e) = read_bindings(&mut s);
-            (b, s.snapshot(), e.or_else(|| s.last_error.clone()))
+            let (b, m, e) = read_bindings(&mut s);
+            (b, m, s.snapshot(), e.or_else(|| s.last_error.clone()))
         };
-        let mut o = Options { store, npc_speech_only: false, panel: SETTINGS, host: None, tab: 0, applied, edit: saved.clone(), saved, selected: None, capture: false, sound_keys: Vec::new(), capture_shift: false, blink: 0., last_error: err, build: crate::credits::Build { ngx: false, ffmpeg: false, steam: false }, preview: false, see: None, keep: Vec::new(), bg_quad: None, vram: None, listed: Vec::new() };
+        let mut o = Options { store, npc_speech_only: false, panel: SETTINGS, host: None, tab: 0, applied, edit: saved.clone(), saved, edit_mods: saved_mods.clone(), saved_mods, selected: None, capture: false, sound_keys: Vec::new(), capture_shift: false, blink: 0., last_error: err, build: crate::credits::Build { ngx: false, ffmpeg: false, steam: false }, preview: false, see: None, keep: Vec::new(), bg_quad: None, vram: None, listed: Vec::new() };
         o.tab = o.first_tab();
         o
     }
@@ -268,11 +272,13 @@ impl Options {
         if own_keys {
             let keys = self.host_keys();
             if let Ok(mut s) = self.store.write() {
-                let (b, e) = read_bindings_of(&mut s, keys);
+                let (b, m, e) = read_bindings_of(&mut s, keys);
                 self.saved = b;
+                self.saved_mods.replace_overrides(&m);
                 self.last_error = self.last_error.take().or(e);
             }
             self.edit = self.saved.clone();
+            self.edit_mods = self.saved_mods.clone();
         }
     }
 
@@ -284,9 +290,12 @@ impl Options {
         }
         let keys = self.host_keys();
         if let Ok(mut s) = self.store.write() {
-            let (b, e) = read_bindings_of(&mut s, keys);
+            let (b, m, e) = read_bindings_of(&mut s, keys);
             match e {
-                None => self.saved = b,
+                None => {
+                    self.saved = b;
+                    self.saved_mods.replace_overrides(&m);
+                }
                 Some(e) => self.last_error = Some(e),
             }
         }
@@ -322,6 +331,35 @@ impl Options {
         &self.saved
     }
 
+    /// The applied mod keybinds (the registered rows with the user's saved keys).
+    pub fn mod_bindings(&self) -> &ModBindings {
+        &self.saved_mods
+    }
+
+    /// Registers the Mods rows of `mod_id` (replacing its earlier rows) in the edited and the applied bindings;
+    /// returns the number registered. The saved keys of the mod apply at once.
+    pub fn register_mod_keybinds(&mut self, mod_id: &str, specs: Vec<ModKeybindSpec>) -> usize {
+        self.edit_mods.unregister_mod(mod_id);
+        self.edit_mods.register_mod(mod_id, specs.iter().cloned());
+        self.drop_mod_selection();
+        self.saved_mods.register_mod(mod_id, specs)
+    }
+
+    /// Removes the Mods rows of `mod_id` (its saved keys stay for when it is enabled again); returns the number removed.
+    pub fn unregister_mod_keybinds(&mut self, mod_id: &str) -> usize {
+        self.edit_mods.unregister_mod(mod_id);
+        self.drop_mod_selection();
+        self.saved_mods.unregister_mod(mod_id)
+    }
+
+    /// Row addresses of the mod rows shift when a mod registers or leaves: the selection and a capture end.
+    fn drop_mod_selection(&mut self) {
+        if self.selected.is_some_and(|(c, _)| bindings::as_mod_row(c).is_some()) {
+            self.selected = None;
+            self.cancel_capture();
+        }
+    }
+
     /// Effective volume (0-100) of `id` from the store.
     pub fn volume(&self, id: &str) -> i32 {
         self.store.read().map(|s| s.get_i64(id) as i32).unwrap_or(100)
@@ -336,6 +374,7 @@ impl Options {
         self.tab = self.first_tab();
         self.sync_bindings();
         self.edit = self.saved.clone();
+        self.edit_mods = self.saved_mods.clone();
         if let Ok(s) = self.store.read() {
             self.applied = s.snapshot();
         }
@@ -351,6 +390,7 @@ impl Options {
         }
         self.sync_bindings();
         self.edit = self.saved.clone();
+        self.edit_mods = self.saved_mods.clone();
         self.selected = None;
         self.capture = false;
         self.capture_shift = false;
@@ -359,7 +399,7 @@ impl Options {
     }
 
     pub fn dirty(&self) -> bool {
-        self.edit != self.saved || self.store.read().is_ok_and(|s| s.snapshot() != self.applied)
+        self.edit != self.saved || self.edit_mods != self.saved_mods || self.store.read().is_ok_and(|s| s.snapshot() != self.applied)
     }
 
     /// Apply: writes the options document and the key bindings document. A failed write keeps the
@@ -379,6 +419,7 @@ impl Options {
             return;
         }
         self.saved = self.edit.clone();
+        self.saved_mods = self.edit_mods.clone();
         self.cancel_capture();
         let r = match self.store.write() {
             Ok(mut s) => {
@@ -386,7 +427,7 @@ impl Options {
                 // The bindings reach the store's RAM copy even when the options document is not written, so
                 // every window over the store keeps applying what this window shows
                 let options = s.save();
-                let keys = s.write_doc(self.host_keys().map_or(bindings::DOC, |k| k.doc), &self.saved.to_text());
+                let keys = s.write_doc(self.host_keys().map_or(bindings::DOC, |k| k.doc), &bindings::document_text(&self.saved, &self.saved_mods));
                 options.and(keys)
             }
             Err(_) => Err("options store unavailable".into()),
@@ -411,8 +452,9 @@ impl Options {
         let r = match self.store.write() {
             Ok(mut s) => {
                 let r = s.reload();
-                let (b, e) = reload_bindings_of(&mut s, self.host_keys());
+                let (b, m, e) = reload_bindings_of(&mut s, self.host_keys());
                 self.saved = b;
+                self.saved_mods.replace_overrides(&m);
                 self.applied = s.snapshot();
                 let d = s.describe();
                 r.and(e.map_or(Ok(()), Err)).map(|_| d)
@@ -420,6 +462,7 @@ impl Options {
             Err(_) => Err("options store unavailable".into()),
         };
         self.edit = self.saved.clone();
+        self.edit_mods = self.saved_mods.clone();
         self.selected = None;
         self.cancel_capture();
         match r {
@@ -455,7 +498,10 @@ impl Options {
                     }
                 }
             }
-            Page::KeyBindings => self.edit = self.host_keys().map_or_else(Bindings::default, |k| (k.defaults)()),
+            Page::KeyBindings => {
+                self.edit = self.host_keys().map_or_else(Bindings::default, |k| (k.defaults)());
+                self.edit_mods.reset_all();
+            }
             Page::OnlineGame => {
                 if let Ok(mut s) = self.store.write() {
                     for d in store::online::defs() {
@@ -526,7 +572,7 @@ impl Options {
             other => other,
         };
         if let Some((c, s)) = self.selected {
-            self.edit.assign(c, s, i);
+            bindings::assign_row(&mut self.edit, &mut self.edit_mods, c, s, i);
         }
     }
 
@@ -538,7 +584,7 @@ impl Options {
             self.capture = false;
             self.sound_keys.push("changeBindingSound");
             if let Some((c, s)) = self.selected {
-                self.edit.assign(c, s, Input::Key(0x10));
+                bindings::assign_row(&mut self.edit, &mut self.edit_mods, c, s, Input::Key(0x10));
             }
         }
     }
@@ -553,27 +599,27 @@ impl Options {
 }
 
 /// The key bindings document the store holds (missing = defaults; [`store::Store::held_doc`]).
-fn read_bindings(s: &mut store::Store) -> (Bindings, Option<String>) {
+fn read_bindings(s: &mut store::Store) -> (Bindings, ModBindings, Option<String>) {
     read_bindings_of(s, None)
 }
 
 /// [`read_bindings`] of a host's own document over its defaults ([`Host::keys`]).
-fn read_bindings_of(s: &mut store::Store, keys: Option<HostKeys>) -> (Bindings, Option<String>) {
+fn read_bindings_of(s: &mut store::Store, keys: Option<HostKeys>) -> (Bindings, ModBindings, Option<String>) {
     let (doc, base) = keys.map_or((bindings::DOC, Bindings::default()), |k| (k.doc, (k.defaults)()));
     bindings_of(s.held_doc(doc), base)
 }
 
 /// Reload Config: [`read_bindings_of`] from the storage again ([`store::Store::reload_doc`]).
-fn reload_bindings_of(s: &mut store::Store, keys: Option<HostKeys>) -> (Bindings, Option<String>) {
+fn reload_bindings_of(s: &mut store::Store, keys: Option<HostKeys>) -> (Bindings, ModBindings, Option<String>) {
     let (doc, base) = keys.map_or((bindings::DOC, Bindings::default()), |k| (k.doc, (k.defaults)()));
     bindings_of(s.reload_doc(doc), base)
 }
 
-fn bindings_of(text: Result<Option<String>, String>, base: Bindings) -> (Bindings, Option<String>) {
+fn bindings_of(text: Result<Option<String>, String>, base: Bindings) -> (Bindings, ModBindings, Option<String>) {
     match text {
-        Ok(Some(t)) => (Bindings::from_text_over(&t, base), None),
-        Ok(None) => (base, None),
-        Err(e) => (base, Some(e)),
+        Ok(Some(t)) => (Bindings::from_text_over(&t, base), ModBindings::from_text(&t), None),
+        Ok(None) => (base, ModBindings::default(), None),
+        Err(e) => (base, ModBindings::default(), Some(e)),
     }
 }
 
@@ -1852,7 +1898,7 @@ fn controls(ui: &mut Ui, o: &mut Options) {
     let cells = [rect_of(ui.assets.fields(KEYS, "PrimaryKeyButton").get("rect")), rect_of(ui.assets.fields(KEYS, "SecondaryKeyButton").get("rect"))];
     let key_text_x = [rect_of(ui.assets.fields(KEYS, "PrimaryKeyName").get("rect")).x, rect_of(ui.assets.fields(KEYS, "SecondaryKeyName").get("rect")).x];
     let (bar, sp) = scroll_bar(ui, KEYS, panel, "ScrollBarBackground", "ScrollBar");
-    let rows = bindings::key_rows_for(o.host.is_some());
+    let rows = bindings::key_rows_with_mods(o.host.is_some(), o.edit_mods.len());
     let content_h = item_h * rows.len() as f32;
     // while capturing, the overlay hands the wheel to the capture (its `Input.wheel` is 0 here)
     let off = ui.scroll("options/keys/scroll", &sp, view, content_h, bar);
@@ -1869,12 +1915,14 @@ fn controls(ui: &mut Ui, o: &mut Options) {
         let wr = Rect::new(view.x + ui.px(wrap_r.x), y, ui.px(wrap_r.w), item_hh);
         let ci = match *row {
             KeyRow::Cmd(ci) => ci,
+            KeyRow::Mod(k) => bindings::mod_row(k),
             // STATIC: the game's spacer id advances one row height and draws nothing.
             KeyRow::Spacer => continue,
-            KeyRow::Viewer => {
-                // AUTHORED heading: the viewer's own commands, which the game's menu does not have
+            KeyRow::Viewer | KeyRow::ModsHeading => {
+                // AUTHORED headings: the viewer's own commands, and the mods' keybinds
                 let nr = Rect::new(wr.x + ui.px(name_r.x), y, ui.px(name_r.w), item_hh);
-                ui.text("Viewer", &title_st.align(HAlign::Left, VAlign::Center), nr);
+                let heading = if *row == KeyRow::Viewer { "Viewer" } else { bindings::MODS_HEADING };
+                ui.text(heading, &title_st.align(HAlign::Left, VAlign::Center), nr);
                 continue;
             }
             KeyRow::Missing(g) => {
@@ -1889,7 +1937,11 @@ fn controls(ui: &mut Ui, o: &mut Options) {
                 continue;
             }
         };
-        let resp = ui.interact(crate::ui::id(&["options/keys/name", COMMANDS[ci].id]), wr, true);
+        let (row_id, row_key) = match bindings::as_mod_row(ci).and_then(|k| o.edit_mods.specs().get(k)) {
+            Some(m) => (format!("{}:{}", m.mod_id, m.action_id), Some(m.label.clone())),
+            None => (COMMANDS[ci].id.to_string(), None),
+        };
+        let resp = ui.interact(crate::ui::id(&["options/keys/name", &row_id]), wr, true);
         if resp.clicked {
             if o.selected != Some((ci, 0)) {
                 if let Some(s) = lf.get("selectionChangedSound").and_then(Value::as_str) {
@@ -1900,9 +1952,10 @@ fn controls(ui: &mut Ui, o: &mut Options) {
             o.cancel_capture();
         }
         let nr = Rect::new(wr.x + ui.px(name_r.x), y, ui.px(name_r.w), item_hh);
-        let name = command_name(ui, ci);
+        let name = row_key.clone().unwrap_or_else(|| command_name(ui, ci));
         // A command the host does not use keeps its key cells (shared table) and says so
-        match o.host.and_then(|h| h.note((h.command)(COMMANDS[ci].id)).map(|n| (h, n))) {
+        let support = row_key.is_none().then(|| o.host.and_then(|h| h.note((h.command)(COMMANDS[ci].id)).map(|n| (h, n)))).flatten();
+        match support {
             Some((h, n)) => {
                 let tag = match (h.command)(COMMANDS[ci].id) {
                     Support::NotApplicable(_) => "n/a",
@@ -1910,16 +1963,16 @@ fn controls(ui: &mut Ui, o: &mut Options) {
                 };
                 ui.text(&format!("{name} ({tag})"), &name_st.color(unbound_c).align(HAlign::Left, VAlign::Center), nr);
                 let ts = tip_style(ui, &Value::Null);
-                let _ = ui.tooltip(crate::ui::id(&["options/keys/tip", COMMANDS[ci].id]), wr, &n, &ts);
+                let _ = ui.tooltip(crate::ui::id(&["options/keys/tip", &row_id]), wr, &n, &ts);
             }
             None => {
                 ui.text(&name, &name_st.align(HAlign::Left, VAlign::Center), nr);
             }
         }
-        let all_unbound = o.edit.unbound(ci);
+        let all_unbound = bindings::row_unbound(&o.edit, &o.edit_mods, ci);
         for slot in 0..2 {
             let cr = Rect::new(view.x + ui.px(cells[slot].x), y, ui.px(cells[slot].w), item_hh);
-            let kid = crate::ui::id(&["options/keys/cell", COMMANDS[ci].id, if slot == 0 { "1" } else { "2" }]);
+            let kid = crate::ui::id(&["options/keys/cell", &row_id, if slot == 0 { "1" } else { "2" }]);
             let resp = ui.interact(kid, cr, !o.capture);
             if resp.clicked {
                 o.start_capture(ci, slot);
@@ -1927,10 +1980,10 @@ fn controls(ui: &mut Ui, o: &mut Options) {
             }
             // right click (not capturing): clear, see [`right_click`]
             let is_sel = o.selected == Some((ci, slot));
-            let b = o.edit.get(ci, slot);
+            let b = bindings::row_input(&o.edit, &o.edit_mods, ci, slot);
             let c = if is_sel {
                 selected_c
-            } else if all_unbound {
+            } else if all_unbound || !bindings::row_conflicts(&o.edit, &o.edit_mods, ci, slot).is_empty() {
                 allunbound_c
             } else if b.is_some() {
                 bound_c
@@ -1963,16 +2016,20 @@ pub fn right_click(ui_scale: f32, w: f32, o: &mut Options, cursor: [f32; 2], off
     }
     let item_h = rect_of(assets.fields(KEYS, "Template").get("rect")).h.max(1.) * ui_scale;
     let ri = ((cursor[1] - view.y + off) / item_h).floor();
-    let rows = bindings::key_rows_for(o.host.is_some());
+    let rows = bindings::key_rows_with_mods(o.host.is_some(), o.edit_mods.len());
     if ri < 0. || ri as usize >= rows.len() {
         return false;
     }
-    let KeyRow::Cmd(ci) = rows[ri as usize] else { return false };
+    let ci = match rows[ri as usize] {
+        KeyRow::Cmd(ci) => ci,
+        KeyRow::Mod(k) => bindings::mod_row(k),
+        _ => return false,
+    };
     for slot in 0..2 {
         let c = rect_of(assets.fields(KEYS, if slot == 0 { "PrimaryKeyButton" } else { "SecondaryKeyButton" }).get("rect"));
         let x0 = view.x + c.x * ui_scale;
         if cursor[0] >= x0 && cursor[0] < x0 + c.w * ui_scale {
-            o.edit.clear(ci, slot);
+            bindings::clear_row(&mut o.edit, &mut o.edit_mods, ci, slot);
             o.sound_keys.push("clearBindingSound");
             o.selected = Some((ci, slot));
             return true;
@@ -2847,6 +2904,141 @@ mod tests {
         assert!(!options.capturing());
         options.capture_shift_held(false);
         assert_eq!(options.edit.get(skill1, 0), Bindings::default().get(skill1, 0));
+    }
+
+    fn mod_spec(mod_id: &str, action: &str, default: Option<&str>) -> ModKeybindSpec {
+        ModKeybindSpec { mod_id: mod_id.into(), action_id: action.into(), label: format!("{action} label"), default_key: default.and_then(Input::from_key_name) }
+    }
+
+    fn options_with_mods() -> (Options, store::Shared) {
+        let (mut o, shared) = mem_options();
+        assert_eq!(o.register_mod_keybinds("alpha", vec![mod_spec("alpha", "toggle", Some("F5")), mod_spec("alpha", "reload", None)]), 2);
+        assert_eq!(o.register_mod_keybinds("beta", vec![mod_spec("beta", "open", Some("Shift+K"))]), 1);
+        (o, shared)
+    }
+
+    #[test]
+    fn the_mods_category_lists_one_row_per_registered_keybind() {
+        let (mut o, _) = options_with_mods();
+        let rows = bindings::key_rows_with_mods(false, o.edit_mods.len());
+        let n = rows.len();
+        assert_eq!(&rows[n - 5..], &[KeyRow::Spacer, KeyRow::ModsHeading, KeyRow::Mod(0), KeyRow::Mod(1), KeyRow::Mod(2)]);
+        assert_eq!(o.mod_bindings().len(), 3);
+        assert_eq!(o.mod_bindings().get(0, 0), Some(Input::Key(0x74)));
+        assert_eq!(o.unregister_mod_keybinds("alpha"), 2);
+        assert_eq!(bindings::key_rows_with_mods(false, o.edit_mods.len()).len(), n - 2);
+        assert_eq!((o.mod_bindings().len(), o.edit_mods.len()), (1, 1));
+        assert_eq!(o.unregister_mod_keybinds("beta"), 1);
+        assert_eq!(bindings::key_rows_with_mods(false, o.edit_mods.len()), bindings::key_rows());
+    }
+
+    #[test]
+    fn a_mod_key_is_rebound_in_controls_and_applies_with_the_stock_keys() {
+        let (mut o, shared) = options_with_mods();
+        assert!(!o.dirty());
+        let reload = bindings::mod_row(1);
+        o.start_capture(reload, 0);
+        o.capture_key(Input::Key(0x47));
+        assert_eq!(o.edit_mods.get(1, 0), Some(Input::Key(0x47)));
+        let weapons = COMMANDS.iter().position(|c| c.id == "weapons").unwrap();
+        assert_eq!(o.edit.get(weapons, 0), None, "the stock command lost the key");
+        assert!(o.dirty());
+        assert_eq!(o.mod_bindings().get(1, 0), None, "not applied yet");
+        o.apply();
+        assert!(o.last_error.is_none() && !o.dirty());
+        assert_eq!(o.mod_bindings().get(1, 0), Some(Input::Key(0x47)));
+        let text = shared.read().unwrap().read_doc(bindings::DOC).unwrap().unwrap();
+        assert!(text.contains("mod_bindings"));
+        assert_eq!(Bindings::from_text(&text), *o.bindings());
+        // a new window over the same store gets the keys once its mods register
+        let mut again = Options::new(shared.clone());
+        again.register_mod_keybinds("alpha", vec![mod_spec("alpha", "toggle", Some("F5")), mod_spec("alpha", "reload", None)]);
+        assert_eq!(again.mod_bindings().get(1, 0), Some(Input::Key(0x47)));
+        assert_eq!(again.edit_mods.get(1, 0), Some(Input::Key(0x47)));
+        assert_eq!(again.mod_bindings().get(0, 0), Some(Input::Key(0x74)), "untouched rows keep their default");
+    }
+
+    #[test]
+    fn mod_keys_conflict_with_stock_and_other_mod_keys_in_controls() {
+        let (mut o, _) = options_with_mods();
+        let automap = COMMANDS.iter().position(|c| c.id == "automap").unwrap();
+        o.start_capture(bindings::mod_row(0), 1);
+        o.capture_key(Input::Key(0x4D));
+        assert_eq!(o.edit.get(automap, 0), None);
+        assert_eq!(o.edit_mods.get(0, 1), Some(Input::Key(0x4D)));
+        o.start_capture(bindings::mod_row(1), 0);
+        o.capture_key(Input::Key(0x4D));
+        assert_eq!(o.edit_mods.get(0, 1), None, "the other mod row lost it");
+        o.start_capture(automap, 1);
+        o.capture_key(Input::Key(0x74));
+        assert_eq!(o.edit_mods.get(0, 0), None, "a stock rebind takes the mod default");
+        assert!(bindings::row_unbound(&o.edit, &o.edit_mods, bindings::mod_row(0)));
+        // Shift then a key binds the chord to a mod row
+        o.start_capture(bindings::mod_row(1), 1);
+        o.capture_key(Input::Key(0x10));
+        o.capture_key(Input::Key(0x4A));
+        assert_eq!(o.edit_mods.get(1, 1), Some(Input::ShiftKey(0x4A)));
+    }
+
+    #[test]
+    fn discard_default_and_reload_cover_the_mod_rows() {
+        let (mut o, _) = options_with_mods();
+        o.start_capture(bindings::mod_row(0), 0);
+        o.capture_key(Input::Key(0x41));
+        o.apply();
+        assert_eq!(o.mod_bindings().get(0, 0), Some(Input::Key(0x41)));
+        o.start_capture(bindings::mod_row(0), 1);
+        o.capture_key(Input::Key(0x42));
+        o.discard();
+        assert_eq!(o.edit_mods, *o.mod_bindings());
+        assert_eq!(o.edit_mods.get(0, 1), None);
+        o.defaults(Page::KeyBindings);
+        assert_eq!(o.edit_mods.get(0, 0), Some(Input::Key(0x74)), "Default restores the manifest key");
+        assert!(o.dirty());
+        o.reload();
+        assert!(o.last_error.is_none());
+        assert_eq!(o.edit_mods.get(0, 0), Some(Input::Key(0x41)), "Reload Config reads the saved key");
+        assert_eq!(o.mod_bindings().get(0, 0), Some(Input::Key(0x41)));
+        assert!(!o.dirty());
+        // clearing a row is saved too
+        bindings::clear_row(&mut o.edit, &mut o.edit_mods, bindings::mod_row(2), 0);
+        o.apply();
+        assert!(o.mod_bindings().unbound(2));
+        o.reload();
+        assert!(o.mod_bindings().unbound(2));
+    }
+
+    #[test]
+    fn a_document_without_mod_keys_loads_and_saves_unchanged() {
+        let (mut o, shared) = mem_options();
+        let old = Bindings::default().to_text();
+        shared.write().unwrap().write_doc(bindings::DOC, &old).unwrap();
+        o.reload();
+        assert!(o.mod_bindings().is_empty());
+        o.register_mod_keybinds("alpha", vec![mod_spec("alpha", "toggle", Some("F5"))]);
+        assert_eq!(o.mod_bindings().get(0, 0), Some(Input::Key(0x74)));
+        assert!(!o.dirty());
+        o.apply();
+        assert_eq!(shared.read().unwrap().read_doc(bindings::DOC).unwrap().unwrap(), old);
+    }
+
+    #[test]
+    fn a_mod_leaving_ends_a_capture_on_its_row_and_keeps_its_saved_keys() {
+        let (mut o, _) = options_with_mods();
+        o.start_capture(bindings::mod_row(1), 0);
+        o.capture_key(Input::Key(0x41));
+        o.apply();
+        o.start_capture(bindings::mod_row(1), 1);
+        assert!(o.capturing());
+        o.unregister_mod_keybinds("alpha");
+        assert!(!o.capturing() && o.selected.is_none());
+        o.register_mod_keybinds("alpha", vec![mod_spec("alpha", "toggle", Some("F5")), mod_spec("alpha", "reload", None)]);
+        let idx = o.mod_bindings().index_of("alpha", "reload").unwrap();
+        assert_eq!(o.mod_bindings().get(idx, 0), Some(Input::Key(0x41)));
+        // a stock row selection survives
+        o.start_capture(0, 0);
+        o.unregister_mod_keybinds("beta");
+        assert!(o.capturing() && o.selected == Some((0, 0)));
     }
 }
 
