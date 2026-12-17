@@ -1,1 +1,1807 @@
-//! Reference and lookup panel: a read-only panel for browsing reference tables and looking up entries by name.
+//! Data-driven reference panel: a read-only browser over a tab-separated reference table (categories, entries with coloured detail lines, "see also" links).
+//!
+//! - **Table.** [`RefTable::parse`] reads the text table (`V`, `C`, `E`, `L`, `K` lines, see [`TABLE_FORMAT`]); it is built once, off the UI thread by the host, and shared as an `Arc`.
+//! - **Search.** [`RefTable::search`] is a case-insensitive word search over the entries' search text, ranked name-prefix, then name, then the rest, optionally inside one category.
+//! - **State.** [`RefPanelState`] holds the category, query, ranked results (a [`VirtualSearchList`], so a 90 000 entry table draws only the rows in view), the selected entry's wrapped detail lines, its scroll and the Back trail.
+//! - **Draw.** [`RefPanelState::draw`] lays out, takes pointer input and paints; [`RefPanelState::snapshot`] gives the same view as plain data for another renderer.
+use crate::draw::Rect;
+use crate::mod_panel::{PanelScale, PanelTheme};
+use crate::search_list::{Key, ListGeometry, RowCtx, SearchBox, VirtualSearchList};
+use crate::text::{HAlign, Style, VAlign};
+use crate::ui::{Input, Ui};
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+
+/// The table format number of the `V` line.
+pub const TABLE_FORMAT: u32 = 1;
+/// Longest Back trail; the oldest visit is dropped when full.
+pub const HISTORY_DEPTH: usize = 16;
+/// Detail lines one wheel notch scrolls.
+pub const WHEEL_LINES: i32 = 3;
+/// Characters of the search box.
+pub const QUERY_MAX_CHARS: usize = 64;
+/// Label of the "every category" choice until [`RefPanelState::set_all_label`] changes it.
+pub const DEFAULT_ALL_LABEL: &str = "All";
+/// First characters of a colour code in text: `ÿc` (as in the game's strings) or `§c`, then the code character.
+const COLOUR_LEADS: [char; 2] = ['\u{ff}', '\u{a7}'];
+
+// Colours
+
+/// A text colour, by the game's colour code characters `0`..`9`, `:` and `;`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RefColour {
+    #[default]
+    White,
+    Red,
+    Green,
+    Blue,
+    Gold,
+    Grey,
+    Black,
+    Tan,
+    Orange,
+    Yellow,
+    DarkGreen,
+    Purple,
+}
+
+impl RefColour {
+    const NAMES: [(&'static str, RefColour); 13] = [
+        ("white", RefColour::White),
+        ("red", RefColour::Red),
+        ("green", RefColour::Green),
+        ("blue", RefColour::Blue),
+        ("gold", RefColour::Gold),
+        ("grey", RefColour::Grey),
+        ("gray", RefColour::Grey),
+        ("black", RefColour::Black),
+        ("tan", RefColour::Tan),
+        ("orange", RefColour::Orange),
+        ("yellow", RefColour::Yellow),
+        ("darkgreen", RefColour::DarkGreen),
+        ("purple", RefColour::Purple),
+    ];
+
+    /// A colour by its table name (ASCII case-insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::NAMES.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|&(_, c)| c)
+    }
+
+    /// A colour by its code character: `0` white, `1` red, `2` green, `3` blue, `4` gold, `5` grey, `6` black, `7` tan, `8` orange, `9` yellow, `:` dark green, `;` purple.
+    pub fn from_code(c: char) -> Option<Self> {
+        Some(match c {
+            '0' => Self::White,
+            '1' => Self::Red,
+            '2' => Self::Green,
+            '3' => Self::Blue,
+            '4' => Self::Gold,
+            '5' => Self::Grey,
+            '6' => Self::Black,
+            '7' => Self::Tan,
+            '8' => Self::Orange,
+            '9' => Self::Yellow,
+            ':' => Self::DarkGreen,
+            ';' => Self::Purple,
+            _ => return None,
+        })
+    }
+
+    pub fn code(self) -> char {
+        match self {
+            Self::White => '0',
+            Self::Red => '1',
+            Self::Green => '2',
+            Self::Blue => '3',
+            Self::Gold => '4',
+            Self::Grey => '5',
+            Self::Black => '6',
+            Self::Tan => '7',
+            Self::Orange => '8',
+            Self::Yellow => '9',
+            Self::DarkGreen => ':',
+            Self::Purple => ';',
+        }
+    }
+
+    pub fn rgba(self) -> [f32; 4] {
+        let [r, g, b] = match self {
+            Self::White => [0xf0, 0xf0, 0xf0],
+            Self::Red => [0xff, 0x4d, 0x4d],
+            Self::Green => [0x40, 0xe0, 0x40],
+            Self::Blue => [0x69, 0x69, 0xff],
+            Self::Gold => [0xc7, 0xb3, 0x77],
+            Self::Grey => [0x99, 0x99, 0x99],
+            Self::Black => [0x30, 0x30, 0x30],
+            Self::Tan => [0xc6, 0x9c, 0x6d],
+            Self::Orange => [0xff, 0xa8, 0x00],
+            Self::Yellow => [0xff, 0xff, 0x64],
+            Self::DarkGreen => [0x00, 0x90, 0x00],
+            Self::Purple => [0xc0, 0x60, 0xff],
+        };
+        [r as f32 / 255., g as f32 / 255., b as f32 / 255., 1.]
+    }
+}
+
+/// A run of text in one colour.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefSpan {
+    pub text: String,
+    pub colour: RefColour,
+}
+
+/// Splits `text` at its colour codes (`ÿc4`, `§c4`); `base` colours the text before the first code. A lead without a known code stays literal text.
+pub fn colour_spans(text: &str, base: RefColour) -> Vec<RefSpan> {
+    let mut spans = Vec::new();
+    let (mut cur, mut colour) = (String::new(), base);
+    let mut it = text.chars().peekable();
+    while let Some(ch) = it.next() {
+        if COLOUR_LEADS.contains(&ch) {
+            let mut ahead = it.clone();
+            if ahead.next() == Some('c') {
+                if let Some(next) = ahead.next().and_then(RefColour::from_code) {
+                    if !cur.is_empty() {
+                        spans.push(RefSpan { text: std::mem::take(&mut cur), colour });
+                    }
+                    colour = next;
+                    it = ahead;
+                    continue;
+                }
+            }
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() || spans.is_empty() {
+        spans.push(RefSpan { text: cur, colour });
+    }
+    spans
+}
+
+// Table
+
+/// One display line of an entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefLine {
+    pub colour: RefColour,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefCategory {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefEntry {
+    /// Index into [`RefTable::categories`].
+    pub category: u32,
+    pub name: String,
+    pub subtitle: String,
+    search: String,
+    folded: String,
+    pub lines: Vec<RefLine>,
+    /// Names of the entries the "see also" links point to, in table order.
+    pub links: Vec<String>,
+}
+
+impl RefEntry {
+    /// The lower-case text the search looks in.
+    pub fn search_text(&self) -> &str {
+        &self.search
+    }
+}
+
+/// What the parser skipped; the table is still usable.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableDiagnostics {
+    pub unknown_kinds: u32,
+    /// Lines skipped for a wrong field count, a `L` or `K` without an entry, an undeclared category and the like.
+    pub bad_lines: u32,
+    /// `L` lines whose colour was unknown (kept as white).
+    pub unknown_colours: u32,
+    /// The first skipped line or unknown colour, as `line n: reason`.
+    pub problem: Option<String>,
+}
+
+impl TableDiagnostics {
+    fn note(&mut self, line_no: u32, reason: &str) {
+        if self.problem.is_none() {
+            self.problem = Some(format!("line {line_no}: {reason}"));
+        }
+    }
+    fn bad(&mut self, line_no: u32, reason: &str) {
+        self.bad_lines += 1;
+        self.note(line_no, reason);
+    }
+}
+
+/// Why a table is unusable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TableError {
+    NoFormatLine,
+    UnknownFormat(String),
+    NoCategories,
+    NoEntries,
+}
+
+impl fmt::Display for TableError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoFormatLine => write!(f, "no format line"),
+            Self::UnknownFormat(v) => write!(f, "unknown table format {v}"),
+            Self::NoCategories => write!(f, "no categories"),
+            Self::NoEntries => write!(f, "no entries"),
+        }
+    }
+}
+
+impl std::error::Error for TableError {}
+
+/// A typed query: its lower-case words and the words joined by one space (for "name starts with").
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RefQuery {
+    pub words: Vec<String>,
+    pub joined: String,
+}
+
+impl RefQuery {
+    pub fn parse(q: &str) -> Self {
+        let words: Vec<String> = q.split([' ', '\t']).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+        let joined = words.join(" ");
+        RefQuery { words, joined }
+    }
+    /// Every word occurs in `text` (an empty query matches everything).
+    pub fn has_all(&self, text: &str) -> bool {
+        self.words.iter().all(|w| text.contains(w.as_str()))
+    }
+    /// Some word occurs in `text` (false for an empty query).
+    pub fn has_any(&self, text: &str) -> bool {
+        self.words.iter().any(|w| text.contains(w.as_str()))
+    }
+}
+
+/// A parsed reference table with its lookups.
+#[derive(Clone, Debug, Default)]
+pub struct RefTable {
+    pub categories: Vec<RefCategory>,
+    pub entries: Vec<RefEntry>,
+    pub diagnostics: TableDiagnostics,
+    category_entries: Vec<Vec<u32>>,
+    by_name: HashMap<String, u32>,
+    by_folded: HashMap<String, u32>,
+}
+
+/// Up to six tab-separated fields of a line and the true field count.
+fn fields(line: &str) -> ([&str; 6], usize) {
+    let mut out = [""; 6];
+    let mut n = 0;
+    for part in line.split('\t') {
+        if n < out.len() {
+            out[n] = part;
+        }
+        n += 1;
+    }
+    (out, n)
+}
+
+impl RefTable {
+    /// Parses the table text (UTF-8, LF; CRLF and a byte order mark are tolerated, blank lines ignored):
+    ///
+    /// ```text
+    /// V <format>                                   first line
+    /// C <category id> <label>                      one per category, before its entries
+    /// E <category id> <name> <subtitle> <search>   starts an entry (search text lower case)
+    /// L <colour> <text>                            a display line of the entry above; empty text is a blank line
+    /// K <target name>                              a "see also" link of the entry above
+    /// ```
+    ///
+    /// A bad line is skipped and counted in [`RefTable::diagnostics`]; the table is unusable without the format line, a category or an entry.
+    pub fn parse(text: &str) -> Result<Self, TableError> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let mut t = RefTable::default();
+        let mut cat_ids: HashMap<String, u32> = HashMap::new();
+        let mut header = false;
+        let mut current: Option<usize> = None;
+        let mut line_no = 0u32;
+        for raw in text.split('\n') {
+            line_no += 1;
+            let line = raw.strip_suffix('\r').unwrap_or(raw);
+            if line.is_empty() {
+                continue;
+            }
+            let (f, n) = fields(line);
+            let kind = f[0];
+            if !header {
+                if kind != "V" || n != 2 {
+                    return Err(TableError::NoFormatLine);
+                }
+                if f[1].parse::<u32>().ok() != Some(TABLE_FORMAT) {
+                    return Err(TableError::UnknownFormat(f[1].to_owned()));
+                }
+                header = true;
+                continue;
+            }
+            match kind {
+                "C" => {
+                    if n != 3 || f[1].is_empty() {
+                        t.diagnostics.bad(line_no, "C needs an id and a label");
+                    } else if cat_ids.contains_key(f[1]) {
+                        t.diagnostics.bad(line_no, "category declared twice");
+                    } else {
+                        cat_ids.insert(f[1].to_owned(), t.categories.len() as u32);
+                        t.categories.push(RefCategory { id: f[1].to_owned(), label: f[2].to_owned() });
+                        t.category_entries.push(Vec::new());
+                    }
+                }
+                "E" => {
+                    current = None;
+                    if n != 5 || f[2].is_empty() {
+                        t.diagnostics.bad(line_no, "E needs a category, a name, a subtitle and a search text");
+                        continue;
+                    }
+                    let Some(&category) = cat_ids.get(f[1]) else {
+                        t.diagnostics.bad(line_no, "E with an undeclared category");
+                        continue;
+                    };
+                    let id = t.entries.len() as u32;
+                    let folded = f[2].to_lowercase();
+                    t.by_name.entry(f[2].to_owned()).or_insert(id);
+                    t.by_folded.entry(folded.clone()).or_insert(id);
+                    t.category_entries[category as usize].push(id);
+                    t.entries.push(RefEntry {
+                        category,
+                        name: f[2].to_owned(),
+                        subtitle: f[3].to_owned(),
+                        search: f[4].to_lowercase(),
+                        folded,
+                        lines: Vec::new(),
+                        links: Vec::new(),
+                    });
+                    current = Some(id as usize);
+                }
+                "L" => match (n, current) {
+                    (3, Some(e)) => {
+                        let colour = RefColour::from_name(f[1]).unwrap_or_else(|| {
+                            t.diagnostics.unknown_colours += 1;
+                            t.diagnostics.note(line_no, "unknown colour");
+                            RefColour::White
+                        });
+                        t.entries[e].lines.push(RefLine { colour, text: f[2].to_owned() });
+                    }
+                    (3, None) => t.diagnostics.bad(line_no, "L without an entry"),
+                    _ => t.diagnostics.bad(line_no, "L needs a colour and a text"),
+                },
+                "K" => match (n, current) {
+                    (2, Some(e)) if !f[1].is_empty() => t.entries[e].links.push(f[1].to_owned()),
+                    (2, None) => t.diagnostics.bad(line_no, "K without an entry"),
+                    _ => t.diagnostics.bad(line_no, "K needs a target name"),
+                },
+                "V" => t.diagnostics.bad(line_no, "a second V line"),
+                _ => {
+                    t.diagnostics.unknown_kinds += 1;
+                    t.diagnostics.note(line_no, "unknown line kind");
+                }
+            }
+        }
+        if !header {
+            Err(TableError::NoFormatLine)
+        } else if t.categories.is_empty() {
+            Err(TableError::NoCategories)
+        } else if t.entries.is_empty() {
+            Err(TableError::NoEntries)
+        } else {
+            Ok(t)
+        }
+    }
+
+    pub fn entry(&self, index: u32) -> Option<&RefEntry> {
+        self.entries.get(index as usize)
+    }
+
+    pub fn category_index(&self, id: &str) -> Option<usize> {
+        self.categories.iter().position(|c| c.id == id)
+    }
+
+    /// Entries of one category, in table order.
+    pub fn category_entries(&self, category: usize) -> &[u32] {
+        self.category_entries.get(category).map_or(&[], Vec::as_slice)
+    }
+
+    /// The entry a link target names: the first exact name match, else the first case-insensitive one.
+    pub fn find_entry(&self, name: &str) -> Option<u32> {
+        self.by_name.get(name).or_else(|| self.by_folded.get(&name.to_lowercase())).copied()
+    }
+
+    /// The entries matching `query` (every word in the entry's search text), inside `category` or everywhere, ranked: names starting with the
+    /// query, then names holding every word, then the rest, each in table order. An empty query lists the whole category in table order.
+    pub fn search(&self, query: &str, category: Option<usize>) -> Vec<u32> {
+        let q = RefQuery::parse(query);
+        match category {
+            Some(c) => self.rank(self.category_entries(c).iter().copied(), &q),
+            None => self.rank(0..self.entries.len() as u32, &q),
+        }
+    }
+
+    fn rank(&self, ids: impl Iterator<Item = u32>, q: &RefQuery) -> Vec<u32> {
+        if q.words.is_empty() {
+            return ids.collect();
+        }
+        let (mut starts, mut in_name, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+        for id in ids {
+            let e = &self.entries[id as usize];
+            if !q.has_all(&e.search) {
+                continue;
+            }
+            if e.folded.starts_with(&q.joined) {
+                starts.push(id);
+            } else if q.has_all(&e.folded) {
+                in_name.push(id);
+            } else {
+                rest.push(id);
+            }
+        }
+        starts.extend(in_name);
+        starts.extend(rest);
+        starts
+    }
+}
+
+// Detail lines
+
+/// One wrapped display line of the detail pane; a link line carries the index of its entry link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetailLine {
+    pub spans: Vec<RefSpan>,
+    pub link: Option<u16>,
+}
+
+impl DetailLine {
+    pub fn plain(&self) -> String {
+        self.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+}
+
+/// Wraps `text` to lines of at most `width` characters (0 reads as 1), keeping colour codes across the breaks. Breaks at spaces (runs fold into one); a word longer than a
+/// line is split; an empty text stays one empty line.
+pub fn wrap_line(text: &str, base: RefColour, width: usize) -> Vec<Vec<RefSpan>> {
+    let width = width.max(1);
+    let chars: Vec<(char, RefColour)> = colour_spans(text, base).into_iter().flat_map(|s| {
+            let colour = s.colour;
+            s.text.chars().map(|c| (c, colour)).collect::<Vec<_>>()
+        }).collect();
+    let mut out: Vec<Vec<(char, RefColour)>> = Vec::new();
+    let mut cur: Vec<(char, RefColour)> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        while i < chars.len() && chars[i].0 == ' ' {
+            i += 1;
+        }
+        let start = i;
+        while i < chars.len() && chars[i].0 != ' ' {
+            i += 1;
+        }
+        if start == i {
+            break;
+        }
+        let mut word = &chars[start..i];
+        if !cur.is_empty() && cur.len() + 1 + word.len() <= width {
+            cur.push((' ', word[0].1));
+            cur.extend_from_slice(word);
+            continue;
+        }
+        if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+        while word.len() > width {
+            out.push(word[..width].to_vec());
+            word = &word[width..];
+        }
+        cur.extend_from_slice(word);
+    }
+    if !cur.is_empty() || out.is_empty() {
+        out.push(cur);
+    }
+    out.into_iter().map(group_spans).collect()
+}
+
+fn group_spans(chars: Vec<(char, RefColour)>) -> Vec<RefSpan> {
+    let mut spans: Vec<RefSpan> = Vec::new();
+    for (c, colour) in chars {
+        match spans.last_mut() {
+            Some(last) if last.colour == colour => last.text.push(c),
+            _ => spans.push(RefSpan { text: c.to_string(), colour }),
+        }
+    }
+    if spans.is_empty() {
+        spans.push(RefSpan { text: String::new(), colour: RefColour::White });
+    }
+    spans
+}
+
+/// An entry's lines wrapped to `width` characters, then a blank line and one link line per "see also" link.
+pub fn wrap_entry(e: &RefEntry, width: usize) -> Vec<DetailLine> {
+    let mut out = Vec::new();
+    for l in &e.lines {
+        out.extend(wrap_line(&l.text, l.colour, width).into_iter().map(|spans| DetailLine { spans, link: None }));
+    }
+    if !e.links.is_empty() {
+        if !out.is_empty() {
+            out.push(DetailLine { spans: vec![RefSpan { text: String::new(), colour: RefColour::White }], link: None });
+        }
+        for (i, name) in e.links.iter().enumerate() {
+            let text = format!("> {name}");
+            for spans in wrap_line(&text, RefColour::Blue, width) {
+                out.push(DetailLine { spans, link: Some(i.min(u16::MAX as usize) as u16) });
+            }
+        }
+    }
+    out
+}
+
+/// The first line holding every word of `q`, else the first holding any; None for an empty query or no hit.
+pub fn first_matching_line(lines: &[DetailLine], q: &RefQuery) -> Option<usize> {
+    if q.words.is_empty() {
+        return None;
+    }
+    let mut any = None;
+    for (i, l) in lines.iter().enumerate() {
+        let text = l.plain().to_lowercase();
+        if q.has_all(&text) {
+            return Some(i);
+        }
+        if any.is_none() && q.has_any(&text) {
+            any = Some(i);
+        }
+    }
+    any
+}
+
+fn clamp_scroll(first: i64, total: usize, visible: usize) -> usize {
+    first.clamp(0, total.saturating_sub(visible.max(1)) as i64) as usize
+}
+
+/// "Lines a-b of n" (one-based, inclusive); "Lines 0-0 of 0" for an entry without lines.
+pub fn lines_text(first: usize, total: usize, visible: usize) -> String {
+    if total == 0 {
+        return "Lines 0-0 of 0".to_owned();
+    }
+    let first = clamp_scroll(first as i64, total, visible);
+    format!("Lines {}-{} of {total}", first + 1, total.min(first + visible.max(1)))
+}
+
+// State
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Visit {
+    entry: u32,
+    scroll: usize,
+}
+
+/// What a followed link did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkOutcome {
+    Followed,
+    /// The link names no entry; the panel's [`RefPanelState::notice`] says so.
+    NotFound,
+    /// No selected entry, no such link, or the link points at the entry shown.
+    Nothing,
+}
+
+/// The retained state of one reference panel.
+#[derive(Clone, Debug)]
+pub struct RefPanelState {
+    title: String,
+    all_label: String,
+    table: Arc<RefTable>,
+    open: bool,
+    category: Option<usize>,
+    search: SearchBox,
+    results: Vec<u32>,
+    list: VirtualSearchList,
+    selected: Option<u32>,
+    detail: Vec<DetailLine>,
+    scroll: usize,
+    history: Vec<Visit>,
+    wrap_width: usize,
+    visible_lines: usize,
+    notice: Option<String>,
+    scale: PanelScale,
+    theme: PanelTheme,
+    press: Option<Press>,
+    bar_grab: Option<f32>,
+    captured: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Press {
+    Close,
+    CategoryPrev,
+    CategoryNext,
+    CategoryLabel,
+    Back,
+    Link(usize),
+}
+
+impl RefPanelState {
+    pub fn new(title: impl Into<String>, table: Arc<RefTable>) -> Self {
+        let results = table.search("", None);
+        RefPanelState {
+            title: title.into(),
+            all_label: DEFAULT_ALL_LABEL.to_owned(),
+            open: false,
+            category: None,
+            search: SearchBox::new(QUERY_MAX_CHARS),
+            list: VirtualSearchList::new(results.len() as u32, false),
+            results,
+            table,
+            selected: None,
+            detail: Vec::new(),
+            scroll: 0,
+            history: Vec::new(),
+            wrap_width: 60,
+            visible_lines: 20,
+            notice: None,
+            scale: PanelScale::Hd,
+            theme: PanelTheme::default(),
+            press: None,
+            bar_grab: None,
+            captured: false,
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+    pub fn table(&self) -> &Arc<RefTable> {
+        &self.table
+    }
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+    pub fn open(&mut self) {
+        self.open = true;
+    }
+    pub fn close(&mut self) {
+        self.open = false;
+        self.search.blur();
+        self.press = None;
+        self.bar_grab = None;
+        self.captured = false;
+    }
+    /// Opens a closed panel, closes an open one; returns whether it is open now.
+    pub fn toggle(&mut self) -> bool {
+        if self.open {
+            self.close();
+        } else {
+            self.open();
+        }
+        self.open
+    }
+    pub fn set_all_label(&mut self, label: impl Into<String>) {
+        self.all_label = label.into();
+    }
+    pub fn set_scale(&mut self, scale: PanelScale) {
+        self.scale = scale;
+    }
+    pub fn set_theme(&mut self, theme: PanelTheme) {
+        self.theme = theme;
+    }
+    /// Whether the keyboard belongs to the panel: it is open and the search box has focus.
+    pub fn captures_keyboard(&self) -> bool {
+        self.open && self.search.is_focused()
+    }
+    pub fn category(&self) -> Option<usize> {
+        self.category
+    }
+    pub fn query(&self) -> &str {
+        self.search.text()
+    }
+    pub fn results(&self) -> &[u32] {
+        &self.results
+    }
+    pub fn list(&self) -> &VirtualSearchList {
+        &self.list
+    }
+    pub fn search_box(&self) -> &SearchBox {
+        &self.search
+    }
+    /// The entry shown in the detail pane.
+    pub fn selected_entry(&self) -> Option<u32> {
+        self.selected
+    }
+    pub fn detail(&self) -> &[DetailLine] {
+        &self.detail
+    }
+    pub fn scroll(&self) -> usize {
+        self.scroll
+    }
+    pub fn can_back(&self) -> bool {
+        !self.history.is_empty()
+    }
+    /// The last followed link that named no entry, until the next action.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+    pub fn category_label(&self) -> &str {
+        match self.category {
+            Some(c) => self.table.categories.get(c).map_or("", |c| c.label.as_str()),
+            None => &self.all_label,
+        }
+    }
+
+    fn row_of(&self, entry: u32) -> Option<u32> {
+        self.results.iter().position(|&e| e == entry).map(|r| r as u32)
+    }
+
+    /// Re-runs the search for the current query and category; the list goes back to its top, the shown entry stays highlighted when it still matches.
+    fn refresh(&mut self) {
+        self.results = self.table.search(self.search.text(), self.category);
+        self.list.clear_selection();
+        self.list.set_count(self.results.len() as u32);
+        self.list.set_first(0);
+        if let Some(row) = self.selected.and_then(|e| self.row_of(e)) {
+            self.list.select(row, false);
+        }
+        self.list.take_events();
+    }
+
+    /// A category (None = all); the query stays. Returns whether it changed.
+    pub fn set_category(&mut self, category: Option<usize>) -> bool {
+        if category.is_some_and(|c| c >= self.table.categories.len()) || category == self.category {
+            return false;
+        }
+        self.category = category;
+        self.notice = None;
+        self.refresh();
+        true
+    }
+
+    /// The next (or, with a negative `delta`, previous) category, wrapping through "all".
+    pub fn step_category(&mut self, delta: i32) {
+        let n = self.table.categories.len() as i64 + 1;
+        let cur = self.category.map_or(0, |c| c as i64 + 1);
+        let next = (cur + delta as i64).rem_euclid(n);
+        self.set_category((next > 0).then(|| next as usize - 1));
+    }
+
+    /// Replaces the query text. Returns whether it changed.
+    pub fn set_query(&mut self, query: &str) -> bool {
+        let changed = self.search.set_text(query);
+        if changed {
+            self.notice = None;
+            self.refresh();
+        }
+        changed
+    }
+
+    /// The detail pane's size: wrapped characters per line and visible lines. The shown entry is wrapped again when the width changed.
+    pub fn set_layout(&mut self, wrap_width: usize, visible_lines: usize) {
+        let (wrap_width, visible_lines) = (wrap_width.max(1), visible_lines.max(1));
+        let rewrap = wrap_width != self.wrap_width;
+        (self.wrap_width, self.visible_lines) = (wrap_width, visible_lines);
+        if rewrap {
+            self.detail = self.selected.and_then(|e| self.table.entry(e)).map(|e| wrap_entry(e, wrap_width)).unwrap_or_default();
+        }
+        self.scroll = clamp_scroll(self.scroll as i64, self.detail.len(), self.visible_lines);
+    }
+
+    fn show(&mut self, entry: u32, scroll: usize) {
+        if self.selected != Some(entry) {
+            self.selected = Some(entry);
+            self.detail = self.table.entry(entry).map(|e| wrap_entry(e, self.wrap_width)).unwrap_or_default();
+        }
+        self.scroll = clamp_scroll(scroll as i64, self.detail.len(), self.visible_lines);
+    }
+
+    /// Selects the result at `row`: the entry fills the detail pane (scrolled to the first line matching the query) and the Back trail starts over.
+    pub fn select_row(&mut self, row: u32) {
+        self.list.select(row, false);
+        self.list.ensure_visible(row);
+        self.sync_list();
+    }
+
+    fn sync_list(&mut self) {
+        for ev in self.list.take_events() {
+            let crate::search_list::ListEvent::Select { index } = ev else { continue };
+            let Some(&entry) = self.results.get(index as usize) else { continue };
+            if self.selected == Some(entry) {
+                continue;
+            }
+            self.notice = None;
+            self.history.clear();
+            self.show(entry, 0);
+            let q = RefQuery::parse(self.search.text());
+            if let Some(line) = first_matching_line(&self.detail, &q) {
+                self.scroll = clamp_scroll(line as i64, self.detail.len(), self.visible_lines);
+            }
+        }
+    }
+
+    /// Scrolls the detail pane by `lines` (negative = up), clamped.
+    pub fn scroll_detail(&mut self, lines: i32) {
+        self.scroll = clamp_scroll(self.scroll as i64 + lines as i64, self.detail.len(), self.visible_lines);
+    }
+
+    /// Scrolls the detail pane by `pages` visible pages, clamped.
+    pub fn scroll_detail_pages(&mut self, pages: i32) {
+        self.scroll_detail(pages.saturating_mul(self.visible_lines as i32));
+    }
+
+    /// Follows the selected entry's link `n`: the entry and scroll go on the Back trail and the target shows from its top.
+    pub fn follow_link(&mut self, n: usize) -> LinkOutcome {
+        let Some(sel) = self.selected else { return LinkOutcome::Nothing };
+        let Some(name) = self.table.entry(sel).and_then(|e| e.links.get(n)).cloned() else { return LinkOutcome::Nothing };
+        let Some(target) = self.table.find_entry(&name) else {
+            self.notice = Some(name);
+            return LinkOutcome::NotFound;
+        };
+        if target == sel {
+            return LinkOutcome::Nothing;
+        }
+        self.notice = None;
+        if self.history.len() == HISTORY_DEPTH {
+            self.history.remove(0);
+        }
+        self.history.push(Visit { entry: sel, scroll: self.scroll });
+        self.show(target, 0);
+        self.highlight(target);
+        LinkOutcome::Followed
+    }
+
+    /// Back: the entry before the last followed link, at its old scroll position.
+    pub fn back(&mut self) -> bool {
+        let Some(prev) = self.history.pop() else { return false };
+        self.notice = None;
+        self.show(prev.entry, prev.scroll);
+        self.highlight(prev.entry);
+        true
+    }
+
+    fn highlight(&mut self, entry: u32) {
+        match self.row_of(entry) {
+            Some(row) => {
+                self.list.select(row, false);
+                self.list.ensure_visible(row);
+            }
+            None => self.list.clear_selection(),
+        }
+        self.list.take_events();
+    }
+
+    /// Routes a key; returns whether the panel took it. Focused search box: it takes every key, Up / Down / Page keys move the result selection.
+    /// Otherwise Escape closes; Up, Down, Home, End move the selection; Page Up / Page Down scroll the detail; Left / Right change the category;
+    /// Backspace goes Back; a typed character or paste starts the query.
+    pub fn key(&mut self, key: &Key) -> bool {
+        if !self.open {
+            return false;
+        }
+        if self.search.is_focused() {
+            let out = self.search.key(key);
+            if out.changed {
+                self.notice = None;
+                self.refresh();
+            }
+            if !out.consumed {
+                self.list.key(key);
+                self.sync_list();
+            }
+            return true;
+        }
+        match key {
+            Key::Escape => self.close(),
+            Key::Char(_) | Key::Paste(_) => {
+                self.search.focus();
+                return self.key(key);
+            }
+            Key::Up | Key::Down | Key::Home | Key::End => {
+                self.list.key(key);
+                self.sync_list();
+            }
+            Key::PageUp => self.scroll_detail_pages(-1),
+            Key::PageDown => self.scroll_detail_pages(1),
+            Key::Left => self.step_category(-1),
+            Key::Right => self.step_category(1),
+            Key::Backspace => {
+                self.back();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// One frame of pointer input over `layout`; returns whether the open panel took it (cursor over the window, a press that began there, a bar drag).
+    pub fn pointer(&mut self, layout: &RefPanelLayout, input: &Input, now: f64, width_of: &dyn Fn(&str) -> f32) -> bool {
+        if !self.open {
+            return false;
+        }
+        self.set_layout(layout.wrap_chars(width_of("0")), layout.visible_lines());
+        let cur = input.cursor;
+        let inside = layout.window.contains(cur);
+        let hit = layout.hit(cur, self.scroll);
+        if input.pressed {
+            self.captured = inside;
+            self.press = match hit {
+                RefHit::Close => Some(Press::Close),
+                RefHit::CategoryPrev => Some(Press::CategoryPrev),
+                RefHit::CategoryNext => Some(Press::CategoryNext),
+                RefHit::CategoryLabel => Some(Press::CategoryLabel),
+                RefHit::Back => Some(Press::Back),
+                RefHit::DetailLine(i) => self.detail.get(i).and_then(|l| l.link).map(|n| Press::Link(n as usize)),
+                _ => None,
+            };
+            let inner = SearchBox::inner(layout.search);
+            self.search.press(layout.search.contains(cur), now, cur[0] - inner.x + self.search.scroll_px(), width_of);
+            if hit == RefHit::DetailBar {
+                if let Some(thumb) = self.detail_thumb(layout) {
+                    let grab = if thumb.contains(cur) { cur[1] - thumb.y } else { thumb.h * 0.5 };
+                    self.bar_grab = Some(grab);
+                    self.drag_detail(layout, cur[1], grab);
+                }
+            }
+        }
+        if let Some(grab) = self.bar_grab {
+            if input.down {
+                self.drag_detail(layout, cur[1], grab);
+            } else {
+                self.bar_grab = None;
+            }
+        }
+        let list_taken = self.list.update(&layout.list, input, now, width_of);
+        self.sync_list();
+        if inside && input.wheel != 0 && matches!(hit, RefHit::Detail | RefHit::DetailLine(_) | RefHit::DetailBar) {
+            self.scroll_detail(-input.wheel * WHEEL_LINES);
+        }
+        if input.released {
+            let press = self.press.take();
+            match (press, hit) {
+                (Some(Press::Close), RefHit::Close) => self.close(),
+                (Some(Press::CategoryPrev), RefHit::CategoryPrev) => self.step_category(-1),
+                (Some(Press::CategoryNext), RefHit::CategoryNext) | (Some(Press::CategoryLabel), RefHit::CategoryLabel) => self.step_category(1),
+                (Some(Press::Back), RefHit::Back) => {
+                    self.back();
+                }
+                (Some(Press::Link(n)), RefHit::DetailLine(i)) if self.detail.get(i).and_then(|l| l.link).is_some_and(|l| l as usize == n) => {
+                    self.follow_link(n);
+                }
+                _ => {}
+            }
+        }
+        let taken = inside || self.captured || list_taken || self.bar_grab.is_some();
+        if input.released || !(input.down || input.pressed) {
+            self.captured = false;
+        }
+        taken
+    }
+
+    /// The scroll thumb of the detail pane inside `layout.detail_bar`; None when everything fits.
+    pub fn detail_thumb(&self, layout: &RefPanelLayout) -> Option<Rect> {
+        let (total, page) = (self.detail.len(), self.visible_lines);
+        let bar = layout.detail_bar;
+        if total <= page || bar.h <= 0. {
+            return None;
+        }
+        let h = (bar.h * page as f32 / total as f32).max(bar.w.min(bar.h));
+        let t = self.scroll as f64 / (total - page) as f64;
+        Some(Rect::new(bar.x, bar.y + ((bar.h - h) as f64 * t) as f32, bar.w, h))
+    }
+
+    fn drag_detail(&mut self, layout: &RefPanelLayout, y: f32, grab: f32) {
+        let Some(thumb) = self.detail_thumb(layout) else { return };
+        let travel = (layout.detail_bar.h - thumb.h).max(1.);
+        let t = ((y - grab - layout.detail_bar.y) / travel).clamp(0., 1.) as f64;
+        let max = self.detail.len().saturating_sub(self.visible_lines);
+        self.scroll = clamp_scroll((t * max as f64).round() as i64, self.detail.len(), self.visible_lines);
+    }
+
+    /// Lays out, takes pointer input and draws the panel; sets `ui.consumed` when it took the pointer.
+    pub fn draw(&mut self, ui: &mut Ui) -> RefFrame {
+        if !self.open {
+            return RefFrame::default();
+        }
+        let theme = self.theme;
+        let k = self.scale.px_per_unit(ui.h);
+        let style = Style::new(theme.face, units::TEXT_PT * k / ui.scale.max(f32::EPSILON), theme.text);
+        let layout = RefPanelLayout::new([ui.w, ui.h], self.scale);
+        let input = ui.input;
+        let now = ui.st.time;
+        let consumed = self.pointer(&layout, input, now, &|s| ui.text_width(s, &style));
+        self.paint(ui, &layout, &style, input);
+        ui.consumed |= consumed;
+        RefFrame { consumed, window: Some(layout.window) }
+    }
+
+    fn paint(&mut self, ui: &mut Ui, layout: &RefPanelLayout, style: &Style, input: &Input) {
+        let theme = self.theme;
+        let cur = input.cursor;
+        let k = layout.k;
+        let w = layout.window;
+        let edge = (k * 3.).round().max(1.);
+        ui.fill(w, theme.window);
+        ui.fill(layout.title_bar, theme.title_bar);
+        let pad = layout.pad;
+        let title_style = Style { size: style.size * units::TITLE_PT / units::TEXT_PT, ..*style }.align(HAlign::Left, VAlign::Center);
+        ui.text(&self.title, &title_style, Rect::new(layout.title_bar.x + pad, layout.title_bar.y, layout.title_bar.w - layout.close.w - pad, layout.title_bar.h));
+        ui.fill(layout.close, if layout.close.contains(cur) { theme.button_hover } else { theme.title_bar });
+        ui.text("X", &style.align(HAlign::Center, VAlign::Center), layout.close);
+        for b in [Rect::new(w.x, w.y, w.w, edge), Rect::new(w.x, w.bottom() - edge, w.w, edge), Rect::new(w.x, w.y, edge, w.h), Rect::new(w.right() - edge, w.y, edge, w.h)] {
+            ui.fill(b, theme.border);
+        }
+        let center = style.align(HAlign::Center, VAlign::Center);
+        for (r, label) in [(layout.category_prev, "<"), (layout.category_next, ">")] {
+            ui.fill(r, if r.contains(cur) { theme.button_hover } else { theme.button });
+            ui.text(label, &center, r);
+        }
+        ui.fill(layout.category_label, if layout.category_label.contains(cur) { theme.button_hover } else { theme.tab });
+        ui.text(self.category_label(), &center, layout.category_label);
+        self.search.draw(ui, layout.search, style, "Search", &theme.list.search);
+        let (results, table) = (&self.results, &*self.table);
+        let sub = style.color([style.color[0], style.color[1], style.color[2], 0.55]).align(HAlign::Right, VAlign::Center);
+        let name_style = style.align(HAlign::Left, VAlign::Center);
+        self.list.draw(ui, &layout.list, &theme.list, "", style, |ui, ctx: &RowCtx| {
+            let Some(e) = results.get(ctx.index as usize).and_then(|&i| table.entry(i)) else { return };
+            let r = ctx.rect;
+            let inner = Rect::new(r.x + pad * 0.5, r.y, (r.w - pad).max(0.), r.h);
+            ui.text(&e.name, &name_style, Rect::new(inner.x, inner.y, inner.w * 0.64, inner.h));
+            ui.text(&e.subtitle, &sub, Rect::new(inner.x + inner.w * 0.64, inner.y, inner.w * 0.36, inner.h));
+        });
+        self.paint_detail(ui, layout, style, cur);
+    }
+
+    fn paint_detail(&self, ui: &mut Ui, layout: &RefPanelLayout, style: &Style, cur: [f32; 2]) {
+        let theme = self.theme;
+        let left = style.align(HAlign::Left, VAlign::Center);
+        if let Some(e) = self.selected.and_then(|i| self.table.entry(i)) {
+            let head = Style { size: style.size * 1.15, ..left }.color(RefColour::Gold.rgba());
+            let name_h = layout.head.h * 0.55;
+            ui.text(&e.name, &head, Rect::new(layout.head.x, layout.head.y, layout.head.w, name_h));
+            ui.text(&e.subtitle, &left.color(RefColour::Grey.rgba()), Rect::new(layout.head.x, layout.head.y + name_h, layout.head.w, layout.head.h - name_h));
+        }
+        ui.fill(layout.detail_area, theme.list.bg);
+        ui.push_clip(layout.detail);
+        let first = self.scroll.min(self.detail.len());
+        for (slot, line) in self.detail[first..].iter().take(layout.visible_lines()).enumerate() {
+            let y = layout.detail.y + layout.line_h * slot as f32;
+            let row = Rect::new(layout.detail.x, y, layout.detail.w, layout.line_h);
+            if line.link.is_some() && row.contains(cur) {
+                ui.fill(row, theme.list.row_hover);
+            }
+            let mut x = row.x + layout.pad * 0.5;
+            for span in &line.spans {
+                ui.text(&span.text, &left.color(span.colour.rgba()), Rect::new(x, y, (row.right() - x).max(0.), layout.line_h));
+                x += ui.text_width(&span.text, &left);
+            }
+        }
+        ui.pop_clip();
+        if let Some(thumb) = self.detail_thumb(layout) {
+            ui.fill(layout.detail_bar, theme.list.bar_track);
+            ui.fill(thumb, theme.list.bar_thumb);
+        }
+        let center = style.align(HAlign::Center, VAlign::Center);
+        let back_fill = if !self.can_back() {
+            theme.button_disabled
+        } else if layout.back.contains(cur) {
+            theme.button_hover
+        } else {
+            theme.button
+        };
+        ui.fill(layout.back, back_fill);
+        ui.text("Back", &center, layout.back);
+        let status = match &self.notice {
+            Some(name) => format!("Not found: {name}"),
+            None => lines_text(self.scroll, self.detail.len(), self.visible_lines),
+        };
+        ui.text(&status, &style.align(HAlign::Right, VAlign::Center), layout.status);
+    }
+
+    /// The current view as plain data for another renderer.
+    pub fn snapshot(&self) -> RefSnapshot {
+        let visible = self.detail.iter().skip(self.scroll).take(self.visible_lines).cloned().collect();
+        RefSnapshot {
+            title: self.title.clone(),
+            open: self.open,
+            category: self.category,
+            category_label: self.category_label().to_owned(),
+            category_count: self.table.categories.len(),
+            query: self.search.text().to_owned(),
+            search_focused: self.search.is_focused(),
+            result_count: self.results.len() as u32,
+            first_row: self.list.first_visible(),
+            selected_row: self.list.selected(),
+            detail: self.selected.and_then(|i| self.table.entry(i)).map(|e| DetailSnapshot {
+                name: e.name.clone(),
+                subtitle: e.subtitle.clone(),
+                lines: visible,
+                first_line: self.scroll,
+                total_lines: self.detail.len(),
+                lines_text: lines_text(self.scroll, self.detail.len(), self.visible_lines),
+            }),
+            can_back: self.can_back(),
+            notice: self.notice.clone(),
+        }
+    }
+
+    /// The result at `row`, for a renderer drawing the rows in view.
+    pub fn row(&self, row: u32) -> Option<RowView<'_>> {
+        let entry = *self.results.get(row as usize)?;
+        let e = self.table.entry(entry)?;
+        Some(RowView { entry, name: &e.name, subtitle: &e.subtitle, category: self.table.categories.get(e.category as usize).map_or("", |c| c.label.as_str()) })
+    }
+}
+
+/// One result row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowView<'a> {
+    pub entry: u32,
+    pub name: &'a str,
+    pub subtitle: &'a str,
+    pub category: &'a str,
+}
+
+/// The detail pane's visible part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetailSnapshot {
+    pub name: String,
+    pub subtitle: String,
+    pub lines: Vec<DetailLine>,
+    pub first_line: usize,
+    pub total_lines: usize,
+    pub lines_text: String,
+}
+
+/// A panel's view as plain data ([`RefPanelState::snapshot`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefSnapshot {
+    pub title: String,
+    pub open: bool,
+    pub category: Option<usize>,
+    pub category_label: String,
+    pub category_count: usize,
+    pub query: String,
+    pub search_focused: bool,
+    pub result_count: u32,
+    pub first_row: u32,
+    pub selected_row: Option<u32>,
+    pub detail: Option<DetailSnapshot>,
+    pub can_back: bool,
+    pub notice: Option<String>,
+}
+
+/// What one drawn frame of a panel did.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RefFrame {
+    /// The open panel took this frame's pointer input (the host must not act on it).
+    pub consumed: bool,
+    pub window: Option<Rect>,
+}
+
+// Layout
+
+mod units {
+    pub const TITLE_H: f32 = 64.;
+    pub const PAD: f32 = 20.;
+    pub const GAP: f32 = 14.;
+    pub const BUTTON_H: f32 = 56.;
+    pub const BACK_W: f32 = 180.;
+    pub const LINE_H: f32 = 40.;
+    pub const ROW_H: f32 = 48.;
+    pub const TEXT_PT: f32 = 26.;
+    pub const TITLE_PT: f32 = 30.;
+    pub const BAR_W: f32 = 20.;
+    pub const WIDTH: f32 = 2000.;
+    pub const HEIGHT: f32 = 1400.;
+    pub const LIST_FRACTION: f32 = 0.42;
+}
+
+/// What is under a point of the panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefHit {
+    Close,
+    CategoryPrev,
+    CategoryNext,
+    CategoryLabel,
+    Back,
+    Search,
+    /// A result row's view slot (0 = top).
+    Row(u32),
+    ListBar,
+    /// The wrapped detail line index.
+    DetailLine(usize),
+    Detail,
+    DetailBar,
+    Window,
+    None,
+}
+
+/// Output-pixel rectangles of one panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RefPanelLayout {
+    pub k: f32,
+    pub pad: f32,
+    pub window: Rect,
+    pub title_bar: Rect,
+    pub close: Rect,
+    pub category_prev: Rect,
+    pub category_label: Rect,
+    pub category_next: Rect,
+    pub search: Rect,
+    pub list: ListGeometry,
+    pub head: Rect,
+    pub detail_area: Rect,
+    pub detail: Rect,
+    pub detail_bar: Rect,
+    pub back: Rect,
+    pub status: Rect,
+    pub line_h: f32,
+}
+
+impl RefPanelLayout {
+    pub fn new(screen: [f32; 2], scale: PanelScale) -> Self {
+        let k = scale.px_per_unit(screen[1]);
+        let u = |v: f32| (v * k).round().max(1.);
+        let (w, h) = ((units::WIDTH * k).min(screen[0] * 0.94).round(), (units::HEIGHT * k).min(screen[1] * 0.94).round());
+        let window = Rect::new(((screen[0] - w) / 2.).round(), ((screen[1] - h) / 2.).round(), w, h);
+        let title_h = u(units::TITLE_H);
+        let title_bar = Rect::new(window.x, window.y, w, title_h);
+        let close = Rect::new(title_bar.right() - title_h, title_bar.y, title_h, title_h);
+        let (pad, gap, btn) = (u(units::PAD), u(units::GAP), u(units::BUTTON_H));
+        let body = Rect::new(window.x + pad, window.y + title_h + pad, (w - 2. * pad).max(0.), (h - title_h - 2. * pad).max(0.));
+        let left_w = (body.w * units::LIST_FRACTION).round();
+        let left = Rect::new(body.x, body.y, left_w, body.h);
+        let right = Rect::new(body.x + left_w + gap, body.y, (body.w - left_w - gap).max(0.), body.h);
+        let category_prev = Rect::new(left.x, left.y, btn, btn);
+        let category_next = Rect::new(left.right() - btn, left.y, btn, btn);
+        let category_label = Rect::new(left.x + btn, left.y, (left.w - 2. * btn).max(0.), btn);
+        let search = Rect::new(left.x, left.y + btn + gap / 2., left.w, btn);
+        let list_top = search.bottom() + gap / 2.;
+        let list = ListGeometry::new(Rect::new(left.x, list_top, left.w, (left.bottom() - list_top).max(0.)), u(units::ROW_H), false);
+        let line_h = u(units::LINE_H);
+        let head = Rect::new(right.x, right.y, right.w, (line_h * 2.2).round());
+        let footer_y = right.bottom() - btn;
+        let back = Rect::new(right.x, footer_y, u(units::BACK_W), btn);
+        let status = Rect::new(back.right() + gap, footer_y, (right.w - back.w - gap).max(0.), btn);
+        let top = head.bottom() + gap / 2.;
+        let detail_area = Rect::new(right.x, top, right.w, (footer_y - gap / 2. - top).max(0.));
+        let bar_w = u(units::BAR_W).max(6.);
+        let detail = Rect::new(detail_area.x, detail_area.y, (detail_area.w - bar_w).max(0.), detail_area.h);
+        let detail_bar = Rect::new(detail_area.right() - bar_w, detail_area.y, bar_w, detail_area.h);
+        RefPanelLayout { k, pad, window, title_bar, close, category_prev, category_label, category_next, search, list, head, detail_area, detail, detail_bar, back, status, line_h }
+    }
+
+    /// Detail lines that fit the pane (at least one).
+    pub fn visible_lines(&self) -> usize {
+        ((self.detail.h / self.line_h).floor() as usize).max(1)
+    }
+
+    /// Characters per detail line for a glyph `char_w` pixels wide.
+    pub fn wrap_chars(&self, char_w: f32) -> usize {
+        (((self.detail.w - self.pad) / char_w.max(1.)).floor() as usize).max(1)
+    }
+
+    /// What is at `p`, the detail pane scrolled to line `first`.
+    pub fn hit(&self, p: [f32; 2], first: usize) -> RefHit {
+        if !self.window.contains(p) {
+            return RefHit::None;
+        }
+        for (r, hit) in [
+            (self.close, RefHit::Close),
+            (self.category_prev, RefHit::CategoryPrev),
+            (self.category_next, RefHit::CategoryNext),
+            (self.category_label, RefHit::CategoryLabel),
+            (self.back, RefHit::Back),
+            (self.search, RefHit::Search),
+            (self.list.bar, RefHit::ListBar),
+            (self.detail_bar, RefHit::DetailBar),
+        ] {
+            if r.contains(p) {
+                return hit;
+            }
+        }
+        if let Some(slot) = self.list.slot_at(p) {
+            return RefHit::Row(slot);
+        }
+        if self.detail.contains(p) {
+            return RefHit::DetailLine(first + ((p[1] - self.detail.y) / self.line_h) as usize);
+        }
+        if self.detail_area.contains(p) {
+            return RefHit::Detail;
+        }
+        RefHit::Window
+    }
+}
+
+impl Default for RefPanelLayout {
+    fn default() -> Self {
+        Self::new([1920., 1080.], PanelScale::Hd)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search_list::test_support::*;
+    use std::time::Instant;
+
+    fn sample() -> String {
+        [
+            "V\t1",
+            "C\tfoods\tFoods",
+            "C\ttools\tTools",
+            "E\tfoods\tApple\tfruit\tapple fruit red sweet",
+            "L\tgold\tAn apple a day",
+            "L\twhite\t",
+            "L\tgrey\tgrows on trees and is rather red and sweet and crisp and so on and so on",
+            "K\tPear",
+            "K\tmissing thing",
+            "E\tfoods\tPear\tfruit\tpear fruit green",
+            "L\tgreen\tA pear",
+            "K\tApple",
+            "E\ttools\tHammer\tblunt\thammer tool apple",
+            "L\tred\tHits things",
+            "E\ttools\tPineapple Slicer\tkitchen\tpineapple slicer tool",
+            "L\twhite\tSlices",
+        ]
+        .join("\n")
+            + "\n"
+    }
+
+    fn table() -> Arc<RefTable> {
+        Arc::new(RefTable::parse(&sample()).expect("sample parses"))
+    }
+
+    fn names(t: &RefTable, ids: &[u32]) -> Vec<String> {
+        ids.iter().map(|&i| t.entries[i as usize].name.clone()).collect()
+    }
+
+    fn panel() -> RefPanelState {
+        let mut p = RefPanelState::new("Reference", table());
+        p.open();
+        p
+    }
+
+    #[test]
+    fn parses_categories_entries_lines_and_links() {
+        let t = RefTable::parse(&sample()).unwrap();
+        assert_eq!(t.categories.len(), 2);
+        assert_eq!(t.entries.len(), 4);
+        assert_eq!(t.entries[0].lines.len(), 3);
+        assert_eq!(t.entries[0].lines[0], RefLine { colour: RefColour::Gold, text: "An apple a day".into() });
+        assert_eq!(t.entries[0].lines[1].text, "");
+        assert_eq!(t.entries[0].links, ["Pear", "missing thing"]);
+        assert_eq!(t.category_entries(1), &[2, 3]);
+        assert_eq!(t.diagnostics, TableDiagnostics::default());
+    }
+
+    #[test]
+    fn unusable_tables_say_why() {
+        assert_eq!(RefTable::parse("").unwrap_err(), TableError::NoFormatLine);
+        assert_eq!(RefTable::parse("C\ta\tb\n").unwrap_err(), TableError::NoFormatLine);
+        assert_eq!(RefTable::parse("V\t2\n").unwrap_err(), TableError::UnknownFormat("2".into()));
+        assert_eq!(RefTable::parse("V\t1\n").unwrap_err(), TableError::NoCategories);
+        assert_eq!(RefTable::parse("V\t1\nC\ta\tA\n").unwrap_err(), TableError::NoEntries);
+        assert_eq!(TableError::UnknownFormat("2".into()).to_string(), "unknown table format 2");
+    }
+
+    #[test]
+    fn crlf_bom_and_blank_lines_are_tolerated() {
+        let text = format!("\u{feff}{}", sample().replace('\n', "\r\n\r\n"));
+        let t = RefTable::parse(&text).unwrap();
+        assert_eq!(t.entries.len(), 4);
+        assert_eq!(t.entries[0].name, "Apple");
+        assert_eq!(t.diagnostics.bad_lines, 0);
+    }
+
+    #[test]
+    fn bad_lines_are_skipped_and_counted_with_the_first_problem() {
+        let text = "V\t1\nC\ta\tA\nC\ta\tAgain\nL\twhite\torphan\nE\tnope\tX\ts\tx\nE\ta\tOne\ts\tone\nL\tchartreuse\ttext\nK\t\nQ\twhat\nV\t1\nE\ta\tshort\n";
+        let t = RefTable::parse(text).unwrap();
+        assert_eq!(t.entries.len(), 1);
+        assert_eq!(t.entries[0].lines[0].colour, RefColour::White);
+        assert_eq!(t.diagnostics.unknown_colours, 1);
+        assert_eq!(t.diagnostics.unknown_kinds, 1);
+        assert_eq!(t.diagnostics.bad_lines, 6);
+        assert_eq!(t.diagnostics.problem.as_deref(), Some("line 3: category declared twice"));
+    }
+
+    #[test]
+    fn colour_names_and_codes() {
+        assert_eq!(RefColour::from_name("Gold"), Some(RefColour::Gold));
+        assert_eq!(RefColour::from_name("gray"), Some(RefColour::Grey));
+        assert_eq!(RefColour::from_name("nope"), None);
+        for c in "0123456789:;".chars() {
+            assert_eq!(RefColour::from_code(c).unwrap().code(), c);
+        }
+        assert_eq!(RefColour::from_code('z'), None);
+        assert_ne!(RefColour::Red.rgba(), RefColour::Blue.rgba());
+    }
+
+    #[test]
+    fn colour_spans_split_at_codes() {
+        let spans = colour_spans("plain \u{ff}c1red \u{a7}c4gold\u{ff}c0 end", RefColour::Grey);
+        let got: Vec<(&str, RefColour)> = spans.iter().map(|s| (s.text.as_str(), s.colour)).collect();
+        assert_eq!(got, [("plain ", RefColour::Grey), ("red ", RefColour::Red), ("gold", RefColour::Gold), (" end", RefColour::White)]);
+        let literal = colour_spans("a \u{ff}cz b \u{ff}", RefColour::White);
+        assert_eq!(literal.len(), 1);
+        assert_eq!(literal[0].text, "a \u{ff}cz b \u{ff}");
+        assert_eq!(colour_spans("", RefColour::Red), [RefSpan { text: String::new(), colour: RefColour::Red }]);
+    }
+
+    #[test]
+    fn search_ranks_prefix_then_name_then_rest() {
+        let t = table();
+        assert_eq!(names(&t, &t.search("apple", None)), ["Apple", "Pineapple Slicer", "Hammer"]);
+        assert_eq!(names(&t, &t.search("", None)), ["Apple", "Pear", "Hammer", "Pineapple Slicer"]);
+        assert_eq!(names(&t, &t.search("", Some(1))), ["Hammer", "Pineapple Slicer"]);
+        assert_eq!(names(&t, &t.search("APPLE", Some(1))), ["Pineapple Slicer", "Hammer"]);
+        assert_eq!(names(&t, &t.search("fruit  RED", None)), ["Apple"]);
+        assert!(t.search("zzz", None).is_empty());
+        assert!(t.search("apple", Some(9)).is_empty());
+    }
+
+    #[test]
+    fn find_entry_prefers_exact_then_folded() {
+        let t = table();
+        assert_eq!(t.find_entry("Pear"), Some(1));
+        assert_eq!(t.find_entry("pEaR"), Some(1));
+        assert_eq!(t.find_entry("nothing"), None);
+    }
+
+    #[test]
+    fn wrapping_folds_spaces_splits_long_words_and_keeps_colour() {
+        let plain = |t: &str, w| wrap_line(t, RefColour::White, w).into_iter().map(|l| l.into_iter().map(|s| s.text).collect::<String>()).collect::<Vec<_>>();
+        assert_eq!(plain("aaa bbb  ccc", 7), ["aaa bbb", "ccc"]);
+        assert_eq!(plain("abcdefghij", 4), ["abcd", "efgh", "ij"]);
+        assert_eq!(plain("", 5), [""]);
+        assert_eq!(plain("   ", 5), [""]);
+        assert_eq!(plain("a b", 0), ["a", "b"]);
+        let coloured = wrap_line("\u{ff}c1red words \u{ff}c2green words", RefColour::White, 9);
+        assert_eq!(coloured.len(), 3);
+        assert_eq!(coloured[0][0].colour, RefColour::Red);
+        assert_eq!(coloured[1][0].colour, RefColour::Green);
+        assert_eq!(coloured[2][0].colour, RefColour::Green);
+    }
+
+    #[test]
+    fn entry_detail_ends_with_link_lines() {
+        let t = table();
+        let lines = wrap_entry(&t.entries[0], 20);
+        let links: Vec<_> = lines.iter().filter_map(|l| l.link.map(|n| (n, l.plain()))).collect();
+        assert_eq!(links, [(0, "> Pear".to_owned()), (1, "> missing thing".to_owned())]);
+        assert_eq!(lines[lines.len() - 3].plain(), "");
+    }
+
+    #[test]
+    fn first_matching_line_prefers_all_words() {
+        let t = table();
+        let lines = wrap_entry(&t.entries[0], 24);
+        let q = RefQuery::parse("red sweet");
+        let hit = first_matching_line(&lines, &q).unwrap();
+        assert!(lines[hit].plain().contains("sweet"));
+        let any = first_matching_line(&lines, &RefQuery::parse("day zzz")).unwrap();
+        assert_eq!(lines[any].plain(), "An apple a day");
+        assert!(first_matching_line(&lines, &RefQuery::parse("")).is_none());
+        assert!(first_matching_line(&lines, &RefQuery::parse("zzz")).is_none());
+    }
+
+    #[test]
+    fn lines_text_matches_the_scroll() {
+        assert_eq!(lines_text(0, 0, 10), "Lines 0-0 of 0");
+        assert_eq!(lines_text(0, 25, 10), "Lines 1-10 of 25");
+        assert_eq!(lines_text(99, 25, 10), "Lines 16-25 of 25");
+    }
+
+    #[test]
+    fn category_and_query_filter_the_results() {
+        let mut p = panel();
+        assert_eq!(p.results().len(), 4);
+        assert!(p.set_category(Some(1)));
+        assert!(!p.set_category(Some(1)));
+        assert!(!p.set_category(Some(7)));
+        assert_eq!(p.results(), &[2, 3]);
+        assert_eq!(p.category_label(), "Tools");
+        assert!(p.set_query("slicer"));
+        assert_eq!(p.results(), &[3]);
+        assert!(!p.set_query("slicer"));
+        assert_eq!(p.list().count(), 1);
+        p.set_category(None);
+        assert_eq!(p.category_label(), "All");
+        p.set_query("");
+        assert_eq!(p.results().len(), 4);
+    }
+
+    #[test]
+    fn step_category_wraps_through_all() {
+        let mut p = panel();
+        p.step_category(1);
+        assert_eq!(p.category(), Some(0));
+        p.step_category(1);
+        p.step_category(1);
+        assert_eq!(p.category(), None);
+        p.step_category(-1);
+        assert_eq!(p.category(), Some(1));
+    }
+
+    #[test]
+    fn selecting_a_row_shows_the_entry_and_starts_a_new_trail() {
+        let mut p = panel();
+        p.set_layout(30, 4);
+        p.select_row(0);
+        assert_eq!(p.selected_entry(), Some(0));
+        assert!(p.detail().len() > 4);
+        assert_eq!(p.follow_link(0), LinkOutcome::Followed);
+        assert_eq!(p.selected_entry(), Some(1));
+        assert!(p.can_back());
+        p.select_row(2);
+        assert_eq!(p.selected_entry(), Some(2));
+        assert!(!p.can_back(), "a row click starts a new trail");
+    }
+
+    #[test]
+    fn links_back_and_missing_targets() {
+        let mut p = panel();
+        p.set_layout(20, 3);
+        p.select_row(0);
+        p.scroll_detail(2);
+        let scroll = p.scroll();
+        assert_eq!(p.follow_link(1), LinkOutcome::NotFound);
+        assert_eq!(p.notice(), Some("missing thing"));
+        assert_eq!(p.selected_entry(), Some(0));
+        assert_eq!(p.follow_link(5), LinkOutcome::Nothing);
+        assert_eq!(p.follow_link(0), LinkOutcome::Followed);
+        assert_eq!(p.notice(), None);
+        assert_eq!(p.scroll(), 0);
+        assert_eq!(p.list().selected(), Some(1), "the linked entry's row is highlighted");
+        assert!(p.back());
+        assert_eq!((p.selected_entry(), p.scroll()), (Some(0), scroll));
+        assert!(!p.back());
+    }
+
+    #[test]
+    fn history_is_bounded() {
+        let mut text = String::from("V\t1\nC\tc\tC\n");
+        for i in 0..30 {
+            text.push_str(&format!("E\tc\tn{i}\ts\tn{i}\nL\twhite\tx\nK\tn{}\n", (i + 1) % 30));
+        }
+        let mut p = RefPanelState::new("t", Arc::new(RefTable::parse(&text).unwrap()));
+        p.select_row(0);
+        for _ in 0..25 {
+            assert_eq!(p.follow_link(0), LinkOutcome::Followed);
+        }
+        let mut depth = 0;
+        while p.back() {
+            depth += 1;
+        }
+        assert_eq!(depth, HISTORY_DEPTH);
+    }
+
+    #[test]
+    fn detail_scroll_clamps_and_pages() {
+        let mut p = panel();
+        p.set_layout(20, 3);
+        p.select_row(0);
+        let total = p.detail().len();
+        p.scroll_detail(-5);
+        assert_eq!(p.scroll(), 0);
+        p.scroll_detail_pages(1);
+        assert_eq!(p.scroll(), 3);
+        p.scroll_detail(1000);
+        assert_eq!(p.scroll(), total - 3);
+        p.scroll_detail_pages(-1);
+        assert_eq!(p.scroll(), total - 6);
+    }
+
+    #[test]
+    fn layout_change_rewraps_and_clamps() {
+        let mut p = panel();
+        p.set_layout(12, 3);
+        p.select_row(0);
+        let narrow = p.detail().len();
+        p.scroll_detail(1000);
+        p.set_layout(80, 3);
+        assert!(p.detail().len() < narrow);
+        assert!(p.scroll() <= p.detail().len().saturating_sub(3));
+    }
+
+    #[test]
+    fn opening_an_entry_from_a_query_scrolls_to_the_match() {
+        let mut p = panel();
+        p.set_layout(24, 2);
+        p.set_query("sweet");
+        p.select_row(0);
+        assert!(p.scroll() > 0);
+        assert!(p.detail()[p.scroll()].plain().contains("sweet"));
+    }
+
+    #[test]
+    fn keys_type_navigate_and_close() {
+        let mut p = panel();
+        p.set_layout(30, 5);
+        assert!(!p.captures_keyboard());
+        assert!(p.key(&Key::Char('p')));
+        assert!(p.captures_keyboard(), "a typed character starts the query");
+        assert!(p.key(&Key::Char('e')));
+        assert_eq!(p.query(), "pe");
+        assert_eq!(p.results(), &[1]);
+        assert!(p.key(&Key::Down), "arrows move the selection from the focused box");
+        assert_eq!(p.selected_entry(), Some(1));
+        assert!(p.key(&Key::Escape));
+        assert_eq!(p.query(), "");
+        assert!(!p.captures_keyboard());
+        assert_eq!(p.results().len(), 4);
+        assert!(p.key(&Key::Right));
+        assert_eq!(p.category(), Some(0));
+        assert!(p.key(&Key::Escape));
+        assert!(!p.is_open());
+        assert!(!p.key(&Key::Char('a')), "a closed panel takes nothing");
+    }
+
+    #[test]
+    fn backspace_goes_back_and_page_keys_scroll() {
+        let mut p = panel();
+        p.set_layout(20, 3);
+        p.select_row(0);
+        p.follow_link(0);
+        assert!(p.key(&Key::Backspace));
+        assert_eq!(p.selected_entry(), Some(0));
+        assert!(p.key(&Key::PageDown));
+        assert_eq!(p.scroll(), 3);
+        assert!(p.key(&Key::PageUp));
+        assert_eq!(p.scroll(), 0);
+        assert!(!p.key(&Key::Enter));
+    }
+
+    #[test]
+    fn pointer_clicks_rows_buttons_links_and_the_wheel() {
+        let mut p = panel();
+        let screen = [1920., 1080.];
+        let layout = RefPanelLayout::new(screen, PanelScale::Hd);
+        let width_of: &dyn Fn(&str) -> f32 = &|s| s.chars().count() as f32 * 6.;
+        let click = |p: &mut RefPanelState, at: [f32; 2], t: f64| {
+            p.pointer(&layout, &press_at(at), t, width_of);
+            p.pointer(&layout, &release_at(at), t + 0.01, width_of)
+        };
+        let row1 = layout.list.slot_rect(1).center();
+        assert!(click(&mut p, row1, 0.));
+        assert_eq!(p.selected_entry(), Some(1));
+        let next = layout.category_next.center();
+        click(&mut p, next, 1.);
+        assert_eq!(p.category(), Some(0));
+        click(&mut p, layout.category_label.center(), 2.);
+        assert_eq!(p.category(), Some(1));
+        click(&mut p, layout.category_prev.center(), 3.);
+        assert_eq!(p.category(), Some(0));
+        let row0 = layout.list.slot_rect(0).center();
+        click(&mut p, row0, 4.);
+        assert_eq!(p.selected_entry(), Some(0));
+        let link_line = p.detail().iter().position(|l| l.link == Some(0)).unwrap();
+        assert_eq!(p.scroll(), 0);
+        let at = [layout.detail.x + 10., layout.detail.y + layout.line_h * (link_line as f32 + 0.5)];
+        click(&mut p, at, 5.);
+        assert_eq!(p.selected_entry(), Some(1));
+        click(&mut p, layout.back.center(), 6.);
+        assert_eq!(p.selected_entry(), Some(0));
+        let wheel = Input { cursor: layout.detail.center(), wheel: -1, dt: 0.016, ..Default::default() };
+        let before = p.scroll();
+        p.pointer(&layout, &wheel, 7., width_of);
+        assert!(p.scroll() >= before);
+        click(&mut p, layout.close.center(), 8.);
+        assert!(!p.is_open());
+    }
+
+    #[test]
+    fn pointer_focuses_the_search_box_and_taking_is_reported() {
+        let mut p = panel();
+        let layout = RefPanelLayout::default();
+        let width_of: &dyn Fn(&str) -> f32 = &|s| s.chars().count() as f32 * 6.;
+        let outside = Input { cursor: [1., 1.], ..Default::default() };
+        assert!(!p.pointer(&layout, &outside, 0., width_of));
+        p.pointer(&layout, &press_at(layout.search.center()), 1., width_of);
+        assert!(p.captures_keyboard());
+        p.pointer(&layout, &press_at(layout.window.center()), 2., width_of);
+        assert!(!p.captures_keyboard(), "a press elsewhere blurs the box");
+        let hover = Input { cursor: layout.window.center(), ..Default::default() };
+        assert!(p.pointer(&layout, &hover, 3., width_of));
+    }
+
+    #[test]
+    fn detail_bar_drag_scrolls() {
+        let mut text = String::from("V\t1\nC\tc\tCat\nE\tc\tLong\tsub\tlong\n");
+        for i in 0..100 {
+            text.push_str(&format!("L\twhite\tline {i}\n"));
+        }
+        let mut p = RefPanelState::new("t", Arc::new(RefTable::parse(&text).unwrap()));
+        p.open();
+        let layout = RefPanelLayout::default();
+        let width_of: &dyn Fn(&str) -> f32 = &|s| s.chars().count() as f32 * 6.;
+        p.pointer(&layout, &Input::default(), 0., width_of);
+        p.select_row(0);
+        assert!(p.detail().len() > layout.visible_lines());
+        let thumb = p.detail_thumb(&layout).expect("long entry has a thumb");
+        let bottom = [thumb.center()[0], layout.detail_bar.bottom() - 1.];
+        p.pointer(&layout, &press_at(thumb.center()), 1., width_of);
+        p.pointer(&layout, &Input { cursor: bottom, down: true, dt: 0.016, ..Default::default() }, 1.1, width_of);
+        assert!(p.scroll() > 0);
+    }
+
+    #[test]
+    fn snapshot_and_rows_describe_the_view() {
+        let mut p = panel();
+        p.set_layout(30, 4);
+        let s = p.snapshot();
+        assert_eq!((s.result_count, s.category_label.as_str(), s.detail.is_none()), (4, "All", true));
+        p.select_row(1);
+        let s = p.snapshot();
+        let d = s.detail.unwrap();
+        assert_eq!((d.name.as_str(), d.subtitle.as_str()), ("Pear", "fruit"));
+        assert_eq!(s.selected_row, Some(1));
+        assert_eq!(d.lines_text, lines_text(0, d.total_lines, 4));
+        let row = p.row(3).unwrap();
+        assert_eq!((row.name, row.category), ("Pineapple Slicer", "Tools"));
+        assert!(p.row(4).is_none());
+    }
+
+    #[test]
+    fn toggle_closes_and_blurs() {
+        let mut p = RefPanelState::new("t", table());
+        assert!(p.toggle());
+        p.key(&Key::Char('a'));
+        assert!(p.captures_keyboard());
+        assert!(!p.toggle());
+        assert!(!p.captures_keyboard());
+    }
+
+    #[test]
+    fn draws_only_the_rows_in_view_and_paints_the_detail() {
+        let mut text = String::from("V\t1\nC\tc\tCat\n");
+        for i in 0..90_000 {
+            text.push_str(&format!("E\tc\tentry {i}\tsub {i}\tentry {i} common\nL\twhite\tline of entry {i}\n"));
+        }
+        let mut p = RefPanelState::new("Big", Arc::new(RefTable::parse(&text).unwrap()));
+        p.open();
+        let mut h = Harness::new();
+        let list = h.frame(&idle(), 1920, 1080, |ui| {
+            let f = p.draw(ui);
+            assert!(f.window.is_some());
+        });
+        assert!(!list.quads.is_empty());
+        assert!(p.list().window(&RefPanelLayout::default().list).len() < 60);
+        p.select_row(5);
+        let list = h.frame(&idle(), 1920, 1080, |ui| {
+            p.draw(ui);
+        });
+        assert!(!list.quads.is_empty());
+        let closed = {
+            p.close();
+            h.frame(&idle(), 1920, 1080, |ui| {
+                assert_eq!(p.draw(ui), RefFrame::default());
+            })
+        };
+        assert!(closed.quads.is_empty());
+    }
+
+    #[test]
+    fn ninety_thousand_entries_parse_and_search() {
+        let mut text = String::with_capacity(14_000_000);
+        text.push_str("V\t1\nC\ta\tAlpha\nC\tb\tBeta\n");
+        for i in 0..90_000u32 {
+            let cat = if i % 3 == 0 { "a" } else { "b" };
+            text.push_str(&format!("E\t{cat}\tItem {i:05}\tgeneric subtitle {i}\titem {i:05} generic subtitle {i} token{}\n", i % 1000));
+            text.push_str("L\tgrey\tA description line that is long enough to need wrapping when the detail pane is narrow\n");
+            text.push_str("L\tgold\tA second line\nK\tItem 00000\n");
+        }
+        let start = Instant::now();
+        let t = RefTable::parse(&text).unwrap();
+        let parsed = start.elapsed();
+        assert_eq!(t.entries.len(), 90_000);
+        let start = Instant::now();
+        let all = t.search("", None);
+        let hits = t.search("token999", None);
+        let words = t.search("generic 04242", Some(0));
+        let searched = start.elapsed();
+        assert_eq!(all.len(), 90_000);
+        assert_eq!(hits.len(), 90);
+        assert_eq!(words.len(), 1);
+        assert_eq!(t.find_entry("item 00007"), Some(7));
+        eprintln!("ref_panel 90k entries ({} bytes): parse {parsed:?}, three searches {searched:?}", text.len());
+    }
+}
