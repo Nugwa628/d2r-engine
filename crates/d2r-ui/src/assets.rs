@@ -262,7 +262,7 @@ pub fn dc6_path(name: &str) -> String {
 pub fn classic_item_icon_path(path: &str) -> Option<String> {
     let n = path.replace('\\', "/").to_ascii_lowercase();
     let n = n.trim_start_matches('/');
-    if n.is_empty() || n.starts_with("data/hd/") {
+    if n.is_empty() || n.starts_with("data/hd/") || n.ends_with(".sprite") {
         return None;
     }
     let n = n.strip_suffix(".dc6").unwrap_or(n);
@@ -271,9 +271,9 @@ pub fn classic_item_icon_path(path: &str) -> Option<String> {
     } else if n.starts_with("data/global/") {
         None
     } else if let Some(rest) = n.strip_prefix("items/") {
-        (!rest.is_empty()).then(|| format!("data/global/items/{rest}.dc6"))
+        (!rest.is_empty() && !rest.contains('/')).then(|| format!("data/global/items/{rest}.dc6"))
     } else {
-        Some(format!("data/global/items/{n}.dc6"))
+        (!n.contains('/')).then(|| format!("data/global/items/{n}.dc6"))
     }
 }
 
@@ -732,21 +732,22 @@ impl Assets {
         }
     }
 
+    fn hd_item_icon(&self, path: &str) -> Option<SheetRef> {
+        if let Some(sheet_name) = crate::inventory::icon_sheet(path) {
+            self.sheet(sheet_name)
+        } else if path.starts_with("items/") {
+            self.sheet(path)
+        } else {
+            None
+        }
+    }
+
     pub fn item_icon_for(&self, mode: UiMode, path: &str) -> Option<SheetRef> {
         match mode {
-            UiMode::Hd => {
-                if let Some(sheet_name) = crate::inventory::icon_sheet(path) {
-                    self.sheet(sheet_name)
-                } else if path.starts_with("items/") {
-                    self.sheet(path)
-                } else {
-                    None
-                }
-            }
-            UiMode::Classic { .. } => {
-                let key = classic_item_icon_path(path)?;
-                self.dc6_sheet(&key)
-            }
+            UiMode::Hd => self.hd_item_icon(path),
+            UiMode::Classic { .. } => classic_item_icon_path(path)
+                .and_then(|key| self.dc6_sheet(&key))
+                .or_else(|| self.hd_item_icon(path)),
         }
     }
 
@@ -1233,7 +1234,33 @@ mod tests {
         assert_eq!(classic_item_icon_path("items/invhax").as_deref(), Some("data/global/items/invhax.dc6"));
         assert_eq!(classic_item_icon_path("invaxe").as_deref(), Some("data/global/items/invaxe.dc6"));
         assert_eq!(classic_item_icon_path("data/hd/global/ui/items/weapon/axe/hand_axe.sprite"), None);
+        assert_eq!(classic_item_icon_path("items/weapon/axe/hand_axe"), None);
+        assert_eq!(classic_item_icon_path("items/weapon/axe/hand_axe.sprite"), None);
         assert_eq!(classic_item_icon_path("data/global/ui/panel/invchar6.dc6"), None);
+    }
+
+    #[test]
+    fn classic_item_icon_prefers_dc6_and_falls_back_cleanly_to_hd() {
+        let assets = Assets::synthetic(Profile::default(), Vec::new(), HashMap::new());
+        let classic = UiMode::classic(Rect::new(240., 0., 1440., 1080.), UiMode::CLASSIC_REF_SIZE);
+
+        assets.insert_sheet_for(classic, "data/global/items/invhax", Sheet::solid("classic-axe", 28, 56, 1, [255, 0, 0, 255]));
+        assets.insert_sheet("items/invhax", Sheet::solid("hd-axe-flat", 98, 196, 1, [0, 255, 0, 255]));
+        assets.insert_sheet("items/weapon/axe/hand_axe", Sheet::solid("hd-axe", 98, 196, 1, [0, 0, 255, 255]));
+        assets.insert_sheet("items/invcustom", Sheet::solid("hd-custom", 98, 98, 1, [255, 255, 0, 255]));
+
+        assert_eq!(assets.item_icon_for(classic, "items/invhax").unwrap().name, "classic-axe");
+        assert_eq!(assets.item_icon_for(classic, "data/global/items/invhax.dc6").unwrap().name, "classic-axe");
+        assert_eq!(assets.item_icon_for(UiMode::Hd, "items/invhax").unwrap().name, "hd-axe-flat");
+
+        assert_eq!(
+            assets.item_icon_for(classic, "data/hd/global/ui/items/weapon/axe/hand_axe.sprite").unwrap().name,
+            "hd-axe"
+        );
+        assert_eq!(assets.item_icon_for(classic, "items/weapon/axe/hand_axe").unwrap().name, "hd-axe");
+        assert!(assets.missing.borrow().is_empty(), "HD fallback paths must not record missing DC6 noise: {:?}", assets.missing.borrow());
+
+        assert_eq!(assets.item_icon_for(classic, "items/invcustom").unwrap().name, "hd-custom");
     }
 
     #[test]

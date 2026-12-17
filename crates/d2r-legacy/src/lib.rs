@@ -6,6 +6,7 @@
 //! Diablo II file format documentation and operate exclusively on original
 //! installed CASC classic 2D assets read via [`d2r_assets::gamefiles::GameFiles`].
 
+pub mod animdata;
 pub mod blit;
 pub mod cache;
 pub mod cof;
@@ -14,6 +15,8 @@ pub mod dcc;
 pub mod dt1;
 pub mod palette;
 pub mod renderer;
+
+pub use animdata::{AnimData, AnimDataRecord};
 
 use thiserror::Error;
 

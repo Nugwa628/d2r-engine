@@ -4,10 +4,10 @@
 //! directly from decoded DT1 tiles, COF+DCC composite actors, DC6/DCC sprites/missiles,
 //! and `pal.pl2` 32-level lightmaps & blend tables.
 
-use crate::blit::{compute_present_uv, LegacyAspectMode};
+use crate::blit::{compute_present_rect, compute_present_uv, LegacyAspectMode};
 use crate::cof::{CofDrawEffect, CompositeActor, LayerPalShift};
-use crate::dc6::Dc6;
-use crate::dcc::Dcc;
+use crate::dc6::{Dc6, Dc6Frame};
+use crate::dcc::{Dcc, DccFrame};
 use crate::dt1::{Ds1Room, Dt1Library, Dt1Tile, Dt1TileRef};
 use crate::palette::{gamma_contrast_lut, Pl2, PL2_LIGHT_LEVELS};
 pub use d2r_options::display::LegacyVideoOptions;
@@ -38,6 +38,17 @@ impl LegacyResolution {
             Self::Res640x480 => (640, 480),
             Self::Res800x600 => (800, 600),
         }
+    }
+
+    /// Returns the effective classic framebuffer size for `dst_size` and `aspect`.
+    pub fn effective_size(self, dst_size: (u32, u32), aspect: LegacyAspectMode) -> (u32, u32) {
+        let (base_w, base_h) = self.dimensions();
+        if aspect == LegacyAspectMode::Pillarbox4x3 || dst_size.0 == 0 || dst_size.1 == 0 {
+            return (base_w, base_h);
+        }
+        let dst_aspect = (dst_size.0 as f32) / (dst_size.1 as f32);
+        let even_w = ((base_h as f32 * dst_aspect * 0.5).round() as u32).saturating_mul(2);
+        (even_w.clamp(base_w, 1920), base_h)
     }
 }
 
@@ -123,6 +134,60 @@ pub struct PlacedDt1Tile {
     pub tile: Dt1Tile,
 }
 
+/// Borrowed classic sprite frame unifying `.dcc` and `.dc6` draw metrics and pixel buffers.
+#[derive(Clone, Copy, Debug)]
+pub enum LegacySpriteFrame<'a> {
+    Dcc(&'a DccFrame),
+    Dc6(&'a Dc6Frame),
+}
+
+impl<'a> From<&'a DccFrame> for LegacySpriteFrame<'a> {
+    fn from(frame: &'a DccFrame) -> Self {
+        Self::Dcc(frame)
+    }
+}
+
+impl<'a> From<&'a Dc6Frame> for LegacySpriteFrame<'a> {
+    fn from(frame: &'a Dc6Frame) -> Self {
+        Self::Dc6(frame)
+    }
+}
+
+impl<'a> LegacySpriteFrame<'a> {
+    #[inline]
+    pub fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Dcc(f) => (f.width, f.height),
+            Self::Dc6(f) => (f.width, f.height),
+        }
+    }
+
+    #[inline]
+    pub fn draw_origin(self) -> (i32, i32) {
+        match self {
+            Self::Dcc(f) => (f.offset_x, f.offset_y),
+            Self::Dc6(f) => f.draw_origin(),
+        }
+    }
+
+    #[inline]
+    pub fn pixels(self) -> &'a [u8] {
+        match self {
+            Self::Dcc(f) => &f.pixels,
+            Self::Dc6(f) => &f.pixels,
+        }
+    }
+
+    pub fn bounds(self) -> Option<[i32; 4]> {
+        let (w, h) = self.dimensions();
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let (ox, oy) = self.draw_origin();
+        Some([ox, oy, ox + w as i32, oy + h as i32])
+    }
+}
+
 /// Sprite source attached to an actor in a [`LegacyScene`].
 #[derive(Clone, Debug)]
 pub enum LegacyActorSprite {
@@ -162,31 +227,17 @@ impl LegacyActorSprite {
                 direction,
                 frame,
                 ..
-            } => {
-                let f = sprite.frame(*direction, *frame)?;
-                if f.width == 0 || f.height == 0 {
-                    return None;
-                }
-                let (ox, oy) = f.draw_origin();
-                Some([ox, oy, ox + f.width as i32, oy + f.height as i32])
-            }
+            } => sprite
+                .frame(*direction, *frame)
+                .and_then(|f| LegacySpriteFrame::Dc6(f).bounds()),
             Self::Dcc {
                 sprite,
                 direction,
                 frame,
                 ..
-            } => {
-                let f = sprite.frame(*direction, *frame)?;
-                if f.width == 0 || f.height == 0 {
-                    return None;
-                }
-                Some([
-                    f.offset_x,
-                    f.offset_y,
-                    f.offset_x + f.width as i32,
-                    f.offset_y + f.height as i32,
-                ])
-            }
+            } => sprite
+                .frame(*direction, *frame)
+                .and_then(|f| LegacySpriteFrame::Dcc(f).bounds()),
         }
     }
 }
@@ -200,6 +251,89 @@ pub struct LegacyActor {
     pub sprite: LegacyActorSprite,
     pub cast_shadow: bool,
     pub selected: bool,
+    /// When `true`, draws beneath normal actors and walls at the same isometric depth.
+    pub draw_under: bool,
+    /// Optional 256-entry palette remap applied after `palshift` (e.g. `Pl2` tints or item colors).
+    pub color_map: Option<[u8; 256]>,
+}
+
+impl LegacyActor {
+    /// Creates an actor with default shadow, selection, draw-order, and colormap settings.
+    pub fn new(world_x: f32, world_y: f32, sprite: LegacyActorSprite) -> Self {
+        Self {
+            world_x,
+            world_y,
+            sprite,
+            cast_shadow: true,
+            selected: false,
+            draw_under: false,
+            color_map: None,
+        }
+    }
+}
+
+/// Sprite source for a classic unit overlay (aura, curse, buff, ground effect).
+#[derive(Clone, Debug)]
+pub enum LegacyOverlaySprite {
+    Dc6 {
+        sprite: Arc<Dc6>,
+        direction: usize,
+        frame: usize,
+    },
+    Dcc {
+        sprite: Arc<Dcc>,
+        direction: usize,
+        frame: usize,
+    },
+}
+
+impl LegacyOverlaySprite {
+    #[inline]
+    pub fn frame(&self) -> Option<LegacySpriteFrame<'_>> {
+        match self {
+            Self::Dc6 {
+                sprite,
+                direction,
+                frame,
+            } => sprite.frame(*direction, *frame).map(LegacySpriteFrame::Dc6),
+            Self::Dcc {
+                sprite,
+                direction,
+                frame,
+            } => sprite.frame(*direction, *frame).map(LegacySpriteFrame::Dcc),
+        }
+    }
+}
+
+/// A unit overlay drawn immediately behind (`pre_draw = true`) or over (`pre_draw = false`) actors.
+#[derive(Clone, Debug)]
+pub struct LegacyOverlay {
+    pub world_x: f32,
+    pub world_y: f32,
+    pub sprite: LegacyOverlaySprite,
+    pub pre_draw: bool,
+    pub x_offset: i32,
+    pub y_offset: i32,
+    pub blend: LegacyBlendMode,
+    pub full_bright: bool,
+    pub color_map: Option<[u8; 256]>,
+}
+
+impl LegacyOverlay {
+    /// Creates a full-bright additive overlay anchored at `(world_x, world_y)`.
+    pub fn new(world_x: f32, world_y: f32, sprite: LegacyOverlaySprite, pre_draw: bool) -> Self {
+        Self {
+            world_x,
+            world_y,
+            sprite,
+            pre_draw,
+            x_offset: 0,
+            y_offset: 0,
+            blend: LegacyBlendMode::Additive,
+            full_bright: true,
+            color_map: None,
+        }
+    }
 }
 
 /// Sprite source for a classic 2D missile or spell effect.
@@ -267,10 +401,13 @@ pub struct LegacyScene {
     pub upper_walls: Vec<PlacedDt1Tile>,
     pub roofs: Vec<PlacedDt1Tile>,
     pub actors: Vec<LegacyActor>,
+    pub overlays: Vec<LegacyOverlay>,
     pub missiles: Vec<LegacyMissile>,
     pub lights: Vec<LegacyLight>,
     /// Base ambient light level (`0..=31`, where `31` is full daylight).
     pub ambient_light: u8,
+    /// Level ambient RGB tint multiplier applied in [`LegacyLightingQuality::High`].
+    pub ambient_tint: [f32; 3],
     /// Optional hero subtile position used for indoor roof cutaway.
     pub hero_pos: Option<(f32, f32)>,
     /// Cutaway radius in full tiles when `hero_pos` stands beneath a roof.
@@ -286,9 +423,11 @@ impl Default for LegacyScene {
             upper_walls: Vec::new(),
             roofs: Vec::new(),
             actors: Vec::new(),
+            overlays: Vec::new(),
             missiles: Vec::new(),
             lights: Vec::new(),
             ambient_light: 24,
+            ambient_tint: [1.0, 1.0, 1.0],
             hero_pos: None,
             roof_cutaway_radius_tiles: 3,
         }
@@ -434,22 +573,26 @@ impl LegacyRenderConfig {
     }
 }
 
-/// Sortable item for the Y-sorted walls + actors + missiles pass.
+/// Sortable item for the Y-sorted walls + overlays + actors + missiles pass.
 #[derive(Clone, Copy, Debug)]
 enum SortItem {
+    DrawUnderActor { idx: usize, depth_y: i32 },
     UpperWall { idx: usize, depth_y: i32 },
+    PreOverlay { idx: usize, depth_y: i32 },
     Actor { idx: usize, depth_y: i32 },
+    PostOverlay { idx: usize, depth_y: i32 },
     Missile { idx: usize, depth_y: i32 },
 }
 
 impl SortItem {
     fn sort_key(self) -> (i32, u8) {
         match self {
-            // Tie-breaker: walls behind entities at the exact same scanline draw first,
-            // then actors, then missiles on top.
-            Self::UpperWall { depth_y, .. } => (depth_y, 0),
-            Self::Actor { depth_y, .. } => (depth_y, 1),
-            Self::Missile { depth_y, .. } => (depth_y, 2),
+            Self::DrawUnderActor { depth_y, .. } => (depth_y, 0),
+            Self::UpperWall { depth_y, .. } => (depth_y, 1),
+            Self::PreOverlay { depth_y, .. } => (depth_y, 2),
+            Self::Actor { depth_y, .. } => (depth_y, 3),
+            Self::PostOverlay { depth_y, .. } => (depth_y, 4),
+            Self::Missile { depth_y, .. } => (depth_y, 5),
         }
     }
 }
@@ -667,6 +810,38 @@ impl LegacyViewport {
         }
     }
 
+    /// Returns the exact presented swapchain rectangle `[x, y, w, h]` matching [`compute_present_uv`].
+    pub fn present_rect(&self) -> [f32; 4] {
+        compute_present_rect(
+            self.src_size.0,
+            self.src_size.1,
+            self.dst_size.0,
+            self.dst_size.1,
+            self.aspect,
+        )
+    }
+
+    /// Returns the logical classic UI reference dimensions `[w, h]` for this viewport.
+    pub fn logical_ref_size(&self) -> [f32; 2] {
+        let src_w = self.src_size.0 as f32;
+        let src_h = self.src_size.1 as f32;
+        if self.aspect == LegacyAspectMode::Pillarbox4x3
+            || self.src_size.0 == 0
+            || self.src_size.1 == 0
+            || self.dst_size.0 == 0
+            || self.dst_size.1 == 0
+        {
+            return [src_w, src_h];
+        }
+        let src_aspect = src_w / src_h;
+        let dst_aspect = (self.dst_size.0 as f32) / (self.dst_size.1 as f32);
+        if (src_aspect - dst_aspect).abs() <= 0.02 {
+            [src_w, src_h]
+        } else {
+            [(src_h * dst_aspect).max(src_w), src_h]
+        }
+    }
+
     /// Maps an output swapchain pixel `(dst_x, dst_y)` to classic framebuffer pixels `(src_x, src_y)`.
     /// Returns `None` if the point lies inside the black pillarbox/letterbox bars.
     pub fn screen_to_legacy_px(&self, dst_x: f32, dst_y: f32) -> Option<(f32, f32)> {
@@ -831,10 +1006,20 @@ impl LegacyRenderer {
         }
     }
 
-    /// Updates renderer configuration, reallocating internal buffers if resolution changed.
+    /// Updates renderer configuration, resetting buffer dimensions only when `resolution` changes.
     pub fn set_config(&mut self, config: LegacyRenderConfig) {
+        let res_changed = self.config.resolution != config.resolution;
         self.config = config;
-        let (width, height) = config.resolution.dimensions();
+        if res_changed {
+            let (width, height) = config.resolution.dimensions();
+            self.set_dimensions(width, height);
+        }
+    }
+
+    /// Resizes internal CPU framebuffer and lighting buffers, reusing allocations when unchanged.
+    pub fn set_dimensions(&mut self, width: u32, height: u32) {
+        let width = width.max(1);
+        let height = height.max(1);
         if self.frame.width != width || self.frame.height != height {
             let pixels = (width as usize) * (height as usize);
             self.frame.width = width;
@@ -846,6 +1031,22 @@ impl LegacyRenderer {
             self.light_acc.resize(pixels, 0.0);
             self.tint_weights.resize(pixels, 0.0);
         }
+    }
+
+    /// Resizes the framebuffer to the effective classic resolution for `dst_size` and `aspect`.
+    pub fn set_effective_resolution(
+        &mut self,
+        dst_size: (u32, u32),
+        aspect: LegacyAspectMode,
+    ) -> (u32, u32) {
+        let (width, height) = self.config.resolution.effective_size(dst_size, aspect);
+        self.set_dimensions(width, height);
+        (width, height)
+    }
+
+    /// Returns the active framebuffer dimensions `(width, height)`.
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.frame.width, self.frame.height)
     }
 
     /// Returns the active renderer configuration.
@@ -889,6 +1090,7 @@ impl LegacyRenderer {
         self.build_lightmap_from_slice(
             &scene.lights,
             scene.ambient_light,
+            scene.ambient_tint,
             camera_world_x,
             camera_world_y,
         );
@@ -1012,7 +1214,23 @@ impl LegacyRenderer {
         for (idx, actor) in scene.actors.iter().enumerate() {
             let (ax, ay) = world_to_screen(actor.world_x, actor.world_y);
             if ax >= -256 && ax <= w + 256 && ay >= -256 && ay <= h + 256 {
-                self.sort_scratch.push(SortItem::Actor { idx, depth_y: ay });
+                let item = if actor.draw_under {
+                    SortItem::DrawUnderActor { idx, depth_y: ay }
+                } else {
+                    SortItem::Actor { idx, depth_y: ay }
+                };
+                self.sort_scratch.push(item);
+            }
+        }
+        for (idx, overlay) in scene.overlays.iter().enumerate() {
+            let (ox, oy) = world_to_screen(overlay.world_x, overlay.world_y);
+            if ox >= -256 && ox <= w + 256 && oy >= -256 && oy <= h + 256 {
+                let item = if overlay.pre_draw {
+                    SortItem::PreOverlay { idx, depth_y: oy }
+                } else {
+                    SortItem::PostOverlay { idx, depth_y: oy }
+                };
+                self.sort_scratch.push(item);
             }
         }
         for (idx, missile) in scene.missiles.iter().enumerate() {
@@ -1043,7 +1261,7 @@ impl LegacyRenderer {
                         false,
                     );
                 }
-                SortItem::Actor { idx, .. } => {
+                SortItem::DrawUnderActor { idx, .. } | SortItem::Actor { idx, .. } => {
                     let actor = &scene.actors[idx];
                     let (ax, ay) = world_to_screen(actor.world_x, actor.world_y);
                     draw_actor(
@@ -1054,6 +1272,20 @@ impl LegacyRenderer {
                         actor,
                         ax,
                         ay,
+                        pl2,
+                    );
+                }
+                SortItem::PreOverlay { idx, .. } | SortItem::PostOverlay { idx, .. } => {
+                    let overlay = &scene.overlays[idx];
+                    let (ox, oy) = world_to_screen(overlay.world_x, overlay.world_y);
+                    draw_overlay(
+                        &mut self.frame.indexed,
+                        &self.frame.lightmap,
+                        w,
+                        h,
+                        overlay,
+                        ox,
+                        oy,
                         pl2,
                     );
                 }
@@ -1126,12 +1358,14 @@ impl LegacyRenderer {
             );
         }
 
-        self.resolve_palette_to_rgba(pl2, !scene.lights.is_empty());
+        self.resolve_palette_to_rgba(
+            pl2,
+            !scene.lights.is_empty() || is_non_neutral_tint(scene.ambient_tint),
+        );
         &self.frame
     }
 
-    /// High-throughput zero-copy render path over a spatially-chunked [`LegacyTileMap`],
-    /// visiting only the 8×8-tile chunks visible in the active `640x480`/`800x600` viewport.
+    /// High-throughput zero-copy render path over a spatially-chunked [`LegacyTileMap`].
     #[allow(clippy::too_many_arguments)]
     pub fn render_with_tile_map(
         &mut self,
@@ -1140,6 +1374,39 @@ impl LegacyRenderer {
         missiles: &[LegacyMissile],
         lights: &[LegacyLight],
         ambient_light: u8,
+        hero_pos: Option<(f32, f32)>,
+        roof_cutaway_radius_tiles: i32,
+        pl2: &Pl2,
+        camera_world_x: f32,
+        camera_world_y: f32,
+    ) -> &LegacyFrame {
+        self.render_with_tile_map_ext(
+            tile_map,
+            actors,
+            &[],
+            missiles,
+            lights,
+            ambient_light,
+            [1.0, 1.0, 1.0],
+            hero_pos,
+            roof_cutaway_radius_tiles,
+            pl2,
+            camera_world_x,
+            camera_world_y,
+        )
+    }
+
+    /// Extended tile-map render path supporting unit overlays and level ambient RGB tint.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_tile_map_ext(
+        &mut self,
+        tile_map: &LegacyTileMap,
+        actors: &[LegacyActor],
+        overlays: &[LegacyOverlay],
+        missiles: &[LegacyMissile],
+        lights: &[LegacyLight],
+        ambient_light: u8,
+        ambient_tint: [f32; 3],
         hero_pos: Option<(f32, f32)>,
         roof_cutaway_radius_tiles: i32,
         pl2: &Pl2,
@@ -1208,7 +1475,13 @@ impl LegacyRenderer {
         }
 
         self.frame.indexed.fill(0);
-        self.build_lightmap_from_slice(lights, ambient_light, camera_world_x, camera_world_y);
+        self.build_lightmap_from_slice(
+            lights,
+            ambient_light,
+            ambient_tint,
+            camera_world_x,
+            camera_world_y,
+        );
 
         let world_to_screen = |wx: f32, wy: f32| -> (i32, i32) {
             let (ix, iy) = iso_project(wx, wy);
@@ -1308,7 +1581,23 @@ impl LegacyRenderer {
         for (idx, actor) in actors.iter().enumerate() {
             let (ax, ay) = world_to_screen(actor.world_x, actor.world_y);
             if ax >= -256 && ax <= w + 256 && ay >= -256 && ay <= h + 256 {
-                self.sort_scratch.push(SortItem::Actor { idx, depth_y: ay });
+                let item = if actor.draw_under {
+                    SortItem::DrawUnderActor { idx, depth_y: ay }
+                } else {
+                    SortItem::Actor { idx, depth_y: ay }
+                };
+                self.sort_scratch.push(item);
+            }
+        }
+        for (idx, overlay) in overlays.iter().enumerate() {
+            let (ox, oy) = world_to_screen(overlay.world_x, overlay.world_y);
+            if ox >= -256 && ox <= w + 256 && oy >= -256 && oy <= h + 256 {
+                let item = if overlay.pre_draw {
+                    SortItem::PreOverlay { idx, depth_y: oy }
+                } else {
+                    SortItem::PostOverlay { idx, depth_y: oy }
+                };
+                self.sort_scratch.push(item);
             }
         }
         for (idx, missile) in missiles.iter().enumerate() {
@@ -1340,7 +1629,7 @@ impl LegacyRenderer {
                         false,
                     );
                 }
-                SortItem::Actor { idx, .. } => {
+                SortItem::DrawUnderActor { idx, .. } | SortItem::Actor { idx, .. } => {
                     let actor = &actors[idx];
                     let (ax, ay) = world_to_screen(actor.world_x, actor.world_y);
                     draw_actor(
@@ -1351,6 +1640,20 @@ impl LegacyRenderer {
                         actor,
                         ax,
                         ay,
+                        pl2,
+                    );
+                }
+                SortItem::PreOverlay { idx, .. } | SortItem::PostOverlay { idx, .. } => {
+                    let overlay = &overlays[idx];
+                    let (ox, oy) = world_to_screen(overlay.world_x, overlay.world_y);
+                    draw_overlay(
+                        &mut self.frame.indexed,
+                        &self.frame.lightmap,
+                        w,
+                        h,
+                        overlay,
+                        ox,
+                        oy,
                         pl2,
                     );
                 }
@@ -1412,15 +1715,18 @@ impl LegacyRenderer {
             );
         }
 
-        self.resolve_palette_to_rgba(pl2, !lights.is_empty());
+        self.resolve_palette_to_rgba(
+            pl2,
+            !lights.is_empty() || is_non_neutral_tint(ambient_tint),
+        );
         &self.frame
     }
 
-    fn resolve_palette_to_rgba(&mut self, pl2: &Pl2, has_lights: bool) {
+    fn resolve_palette_to_rgba(&mut self, pl2: &Pl2, has_tint: bool) {
         let lut = gamma_contrast_lut(self.config.gamma, self.config.contrast);
         let rgba_table = pl2.base_palette.to_rgba_table(&lut);
         let apply_tint =
-            self.config.lighting_quality == LegacyLightingQuality::High && has_lights;
+            self.config.lighting_quality == LegacyLightingQuality::High && has_tint;
 
         for (i, &color_idx) in self.frame.indexed.iter().enumerate() {
             let [mut r, mut g, mut b, a] = rgba_table[color_idx as usize];
@@ -1442,6 +1748,7 @@ impl LegacyRenderer {
         &mut self,
         lights: &[LegacyLight],
         ambient_light: u8,
+        ambient_tint: [f32; 3],
         cam_x: f32,
         cam_y: f32,
     ) {
@@ -1452,10 +1759,26 @@ impl LegacyRenderer {
         let ambient_u8 = ambient_light.min(max_lvl_u8);
         let ambient = f32::from(ambient_u8);
 
+        let compute_tint = self.config.lighting_quality == LegacyLightingQuality::High;
+        let has_ambient_tint = compute_tint && is_non_neutral_tint(ambient_tint);
+
         self.frame.lightmap.fill(ambient_u8);
-        self.tint_weights.fill(0.0);
+        if has_ambient_tint {
+            let clamped = [
+                ambient_tint[0].clamp(0.0, 1.5),
+                ambient_tint[1].clamp(0.0, 1.5),
+                ambient_tint[2].clamp(0.0, 1.5),
+            ];
+            let ambient_weight = (ambient / max_lvl).max(0.05);
+            self.tint_buf.fill(clamped);
+            self.tint_weights.fill(ambient_weight);
+        } else {
+            self.tint_weights.fill(0.0);
+            if compute_tint {
+                self.tint_buf.fill([1.0, 1.0, 1.0]);
+            }
+        }
         if lights.is_empty() {
-            self.tint_buf.fill([1.0, 1.0, 1.0]);
             return;
         }
 
@@ -1464,7 +1787,6 @@ impl LegacyRenderer {
             LegacyLightingQuality::Medium => 4usize,
             LegacyLightingQuality::High => 1usize,
         };
-        let compute_tint = self.config.lighting_quality == LegacyLightingQuality::High;
 
         let half_w = (w as f32) * 0.5;
         let half_h = (h as f32) * 0.5;
@@ -1487,16 +1809,10 @@ impl LegacyRenderer {
             visible_lights.push((sx, sy, rx, l.intensity.clamp(0.0, 1.0), l.tint_rgb));
         }
         if visible_lights.is_empty() {
-            if compute_tint {
-                self.tint_buf.fill([1.0, 1.0, 1.0]);
-            }
             return;
         }
 
         self.light_acc.fill(ambient);
-        if compute_tint {
-            self.tint_buf.fill([1.0, 1.0, 1.0]);
-        }
 
         // Rasterize each light only over its tight screen-space bounding box.
         for &(lx, ly, radius, intensity, tint) in &visible_lights {
@@ -1508,10 +1824,7 @@ impl LegacyRenderer {
             let min_y = (((ly - ry).floor() as isize).max(0) as usize / step) * step;
             let max_y = (((ly + ry).ceil() as isize).min(h as isize).max(0) as usize).min(h);
 
-            let has_color_tint = compute_tint
-                && ((tint[0] - 1.0).abs() > 1e-4
-                    || (tint[1] - 1.0).abs() > 1e-4
-                    || (tint[2] - 1.0).abs() > 1e-4);
+            let has_color_tint = compute_tint && (has_ambient_tint || is_non_neutral_tint(tint));
 
             let mut y = min_y;
             while y < max_y {
@@ -1530,7 +1843,11 @@ impl LegacyRenderer {
                             let falloff = t * t * (3.0 - 2.0 * t);
                             let contrib = falloff * intensity * max_lvl;
                             let w_t = if has_color_tint {
-                                falloff * intensity * 0.35
+                                if has_ambient_tint {
+                                    falloff * intensity
+                                } else {
+                                    falloff * intensity * 0.35
+                                }
                             } else {
                                 0.0
                             };
@@ -1545,10 +1862,26 @@ impl LegacyRenderer {
                                         next.round().clamp(0.0, max_lvl) as u8;
                                     if w_t > 0.0 {
                                         let dst_t = &mut self.tint_buf[idx];
-                                        dst_t[0] = (dst_t[0] + (tint[0] - 1.0) * w_t).clamp(0.75, 1.30);
-                                        dst_t[1] = (dst_t[1] + (tint[1] - 1.0) * w_t).clamp(0.75, 1.30);
-                                        dst_t[2] = (dst_t[2] + (tint[2] - 1.0) * w_t).clamp(0.75, 1.30);
-                                        self.tint_weights[idx] += w_t;
+                                        if has_ambient_tint {
+                                            let prev_w = self.tint_weights[idx];
+                                            let next_w = prev_w + w_t;
+                                            let inv = 1.0 / next_w;
+                                            dst_t[0] = ((dst_t[0] * prev_w + tint[0] * w_t) * inv)
+                                                .clamp(0.0, 1.5);
+                                            dst_t[1] = ((dst_t[1] * prev_w + tint[1] * w_t) * inv)
+                                                .clamp(0.0, 1.5);
+                                            dst_t[2] = ((dst_t[2] * prev_w + tint[2] * w_t) * inv)
+                                                .clamp(0.0, 1.5);
+                                            self.tint_weights[idx] = next_w;
+                                        } else {
+                                            dst_t[0] = (dst_t[0] + (tint[0] - 1.0) * w_t)
+                                                .clamp(0.75, 1.30);
+                                            dst_t[1] = (dst_t[1] + (tint[1] - 1.0) * w_t)
+                                                .clamp(0.75, 1.30);
+                                            dst_t[2] = (dst_t[2] + (tint[2] - 1.0) * w_t)
+                                                .clamp(0.75, 1.30);
+                                            self.tint_weights[idx] += w_t;
+                                        }
                                     }
                                 }
                             }
@@ -1560,6 +1893,13 @@ impl LegacyRenderer {
             }
         }
     }
+}
+
+#[inline]
+fn is_non_neutral_tint(tint: [f32; 3]) -> bool {
+    (tint[0] - 1.0).abs() > 1e-4
+        || (tint[1] - 1.0).abs() > 1e-4
+        || (tint[2] - 1.0).abs() > 1e-4
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1804,6 +2144,7 @@ fn draw_actor(
     anchor_y: i32,
     pl2: &Pl2,
 ) {
+    let color_map = actor.color_map.as_ref();
     match &actor.sprite {
         LegacyActorSprite::Composite {
             actor: comp,
@@ -1824,6 +2165,7 @@ fn draw_actor(
                     anchor_y + layer.frame.offset_y,
                     pl2,
                     layer.palshift,
+                    color_map,
                     blend,
                     actor.selected,
                     false,
@@ -1838,19 +2180,17 @@ fn draw_actor(
             blend,
         } => {
             if let Some(f) = sprite.frame(*direction, *frame) {
-                let (ox, oy) = f.draw_origin();
-                blit_indexed_sprite(
+                blit_sprite_frame(
                     dst,
                     lightmap,
                     fb_w,
                     fb_h,
-                    &f.pixels,
-                    f.width as i32,
-                    f.height as i32,
-                    anchor_x + ox,
-                    anchor_y + oy,
+                    LegacySpriteFrame::Dc6(f),
+                    anchor_x,
+                    anchor_y,
                     pl2,
                     palshift.as_ref(),
+                    color_map,
                     *blend,
                     actor.selected,
                     false,
@@ -1865,24 +2205,53 @@ fn draw_actor(
             blend,
         } => {
             if let Some(f) = sprite.frame(*direction, *frame) {
-                blit_indexed_sprite(
+                blit_sprite_frame(
                     dst,
                     lightmap,
                     fb_w,
                     fb_h,
-                    &f.pixels,
-                    f.width as i32,
-                    f.height as i32,
-                    anchor_x + f.offset_x,
-                    anchor_y + f.offset_y,
+                    LegacySpriteFrame::Dcc(f),
+                    anchor_x,
+                    anchor_y,
                     pl2,
                     palshift.as_ref(),
+                    color_map,
                     *blend,
                     actor.selected,
                     false,
                 );
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_overlay(
+    dst: &mut [u8],
+    lightmap: &[u8],
+    fb_w: i32,
+    fb_h: i32,
+    overlay: &LegacyOverlay,
+    anchor_x: i32,
+    anchor_y: i32,
+    pl2: &Pl2,
+) {
+    if let Some(frame) = overlay.sprite.frame() {
+        blit_sprite_frame(
+            dst,
+            lightmap,
+            fb_w,
+            fb_h,
+            frame,
+            anchor_x + overlay.x_offset,
+            anchor_y + overlay.y_offset,
+            pl2,
+            None,
+            overlay.color_map.as_ref(),
+            overlay.blend,
+            false,
+            overlay.full_bright,
+        );
     }
 }
 
@@ -1897,57 +2266,72 @@ fn draw_missile(
     anchor_y: i32,
     pl2: &Pl2,
 ) {
-    match &missile.sprite {
+    let frame = match &missile.sprite {
         LegacyMissileSprite::Dc6 {
             sprite,
             direction,
             frame,
-        } => {
-            if let Some(f) = sprite.frame(*direction, *frame) {
-                let (ox, oy) = f.draw_origin();
-                blit_indexed_sprite(
-                    dst,
-                    lightmap,
-                    fb_w,
-                    fb_h,
-                    &f.pixels,
-                    f.width as i32,
-                    f.height as i32,
-                    anchor_x + ox,
-                    anchor_y + oy,
-                    pl2,
-                    None,
-                    missile.blend,
-                    false,
-                    missile.full_bright,
-                );
-            }
-        }
+        } => sprite.frame(*direction, *frame).map(LegacySpriteFrame::Dc6),
         LegacyMissileSprite::Dcc {
             sprite,
             direction,
             frame,
-        } => {
-            if let Some(f) = sprite.frame(*direction, *frame) {
-                blit_indexed_sprite(
-                    dst,
-                    lightmap,
-                    fb_w,
-                    fb_h,
-                    &f.pixels,
-                    f.width as i32,
-                    f.height as i32,
-                    anchor_x + f.offset_x,
-                    anchor_y + f.offset_y,
-                    pl2,
-                    None,
-                    missile.blend,
-                    false,
-                    missile.full_bright,
-                );
-            }
-        }
+        } => sprite.frame(*direction, *frame).map(LegacySpriteFrame::Dcc),
+    };
+    if let Some(frame) = frame {
+        blit_sprite_frame(
+            dst,
+            lightmap,
+            fb_w,
+            fb_h,
+            frame,
+            anchor_x,
+            anchor_y,
+            pl2,
+            None,
+            None,
+            missile.blend,
+            false,
+            missile.full_bright,
+        );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_sprite_frame(
+    dst: &mut [u8],
+    lightmap: &[u8],
+    fb_w: i32,
+    fb_h: i32,
+    frame: LegacySpriteFrame<'_>,
+    anchor_x: i32,
+    anchor_y: i32,
+    pl2: &Pl2,
+    palshift: Option<&LayerPalShift>,
+    color_map: Option<&[u8; 256]>,
+    blend: LegacyBlendMode,
+    selected: bool,
+    full_bright: bool,
+) {
+    let (w, h) = frame.dimensions();
+    let (ox, oy) = frame.draw_origin();
+    blit_indexed_sprite(
+        dst,
+        lightmap,
+        fb_w,
+        fb_h,
+        frame.pixels(),
+        w as i32,
+        h as i32,
+        anchor_x + ox,
+        anchor_y + oy,
+        pl2,
+        palshift,
+        color_map,
+        blend,
+        selected,
+        full_bright,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1963,6 +2347,7 @@ fn blit_indexed_sprite(
     dst_y: i32,
     pl2: &Pl2,
     palshift: Option<&LayerPalShift>,
+    color_map: Option<&[u8; 256]>,
     blend: LegacyBlendMode,
     selected: bool,
     full_bright: bool,
@@ -1990,9 +2375,9 @@ fn blit_indexed_sprite(
             }
             if let Some(ps) = palshift {
                 color = ps.palshift.remap(ps.table_index, color);
-                if color == 0 {
-                    continue;
-                }
+            }
+            if let Some(cmap) = color_map {
+                color = cmap[color as usize];
             }
             let d_idx = dst_row + (dst_x + sx) as usize;
             if selected {
@@ -2016,5 +2401,397 @@ fn blend_pixel(pl2: &Pl2, mode: LegacyBlendMode, src: u8, dst: u8) -> u8 {
         LegacyBlendMode::Multiplicative => pl2.blend_multiplicative(src, dst),
         LegacyBlendMode::MaxComponent => pl2.blend_max(src, dst),
         LegacyBlendMode::Darken => pl2.darken(dst),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dcc::DccDirection;
+    use crate::palette::Palette;
+
+    fn solid_dc6(w: u32, h: u32, ox: i32, oy: i32, flip: bool, color: u8) -> Arc<Dc6> {
+        Arc::new(Dc6 {
+            version: 6,
+            flags: 1,
+            encoding: 0,
+            termination: [0xEE; 4],
+            directions: 1,
+            frames_per_direction: 1,
+            frames: vec![Dc6Frame {
+                flip,
+                width: w,
+                height: h,
+                offset_x: ox,
+                offset_y: oy,
+                pixels: vec![color; (w * h) as usize],
+            }],
+        })
+    }
+
+    fn solid_dcc(w: u32, h: u32, ox: i32, oy: i32, color: u8) -> Arc<Dcc> {
+        Arc::new(Dcc {
+            version: 6,
+            frames_per_direction: 1,
+            directions: vec![DccDirection {
+                compression_flag: 0,
+                box_min_x: ox,
+                box_min_y: oy,
+                box_width: w,
+                box_height: h,
+                frames: vec![DccFrame {
+                    width: w,
+                    height: h,
+                    offset_x: ox,
+                    offset_y: oy,
+                    bottom_up: false,
+                    pixels: vec![color; (w * h) as usize],
+                }],
+            }],
+        })
+    }
+
+    #[test]
+    fn effective_size_preserves_4x3_pillarbox_and_widens_widescreen() {
+        assert_eq!(
+            LegacyResolution::Res800x600.effective_size((1920, 1080), LegacyAspectMode::Pillarbox4x3),
+            (800, 600)
+        );
+        assert_eq!(
+            LegacyResolution::Res640x480.effective_size((1920, 1080), LegacyAspectMode::Pillarbox4x3),
+            (640, 480)
+        );
+        let wide_800 =
+            LegacyResolution::Res800x600.effective_size((1920, 1080), LegacyAspectMode::WidescreenFit);
+        assert_eq!(wide_800, (1066, 600));
+        assert_eq!(wide_800.0 % 2, 0);
+
+        let wide_640 =
+            LegacyResolution::Res640x480.effective_size((1920, 1080), LegacyAspectMode::WidescreenFit);
+        assert_eq!(wide_640, (854, 480));
+        assert_eq!(wide_640.0 % 2, 0);
+
+        assert_eq!(
+            LegacyResolution::Res800x600.effective_size((1080, 1920), LegacyAspectMode::WidescreenFit),
+            (800, 600)
+        );
+        assert_eq!(
+            LegacyResolution::Res800x600.effective_size((1920, 0), LegacyAspectMode::WidescreenFit),
+            (800, 600)
+        );
+        assert_eq!(
+            LegacyResolution::Res800x600.effective_size((3840, 1080), LegacyAspectMode::WidescreenFit),
+            (1920, 600)
+        );
+
+        let mut renderer = LegacyRenderer::new(LegacyRenderConfig::default());
+        assert_eq!(renderer.dimensions(), (800, 600));
+        assert_eq!(
+            renderer.set_effective_resolution((1920, 1080), LegacyAspectMode::WidescreenFit),
+            (1066, 600)
+        );
+        assert_eq!(renderer.dimensions(), (1066, 600));
+        assert_eq!(renderer.frame().rgba.len(), 1066 * 600 * 4);
+        // Updating non-resolution config preserves widened widescreen dimensions.
+        let mut cfg = renderer.config();
+        cfg.gamma = 140;
+        renderer.set_config(cfg);
+        assert_eq!(renderer.dimensions(), (1066, 600));
+    }
+
+    #[test]
+    fn viewport_present_rect_logical_ref_and_world_roundtrip() {
+        let vp_4x3 = LegacyViewport::new(
+            (800, 600),
+            (1920, 1080),
+            LegacyAspectMode::Pillarbox4x3,
+            (100.0, 50.0),
+        );
+        let rect_4x3 = vp_4x3.present_rect();
+        assert!((rect_4x3[0] - 240.0).abs() < 1e-3);
+        assert!(rect_4x3[1].abs() < 1e-3);
+        assert!((rect_4x3[2] - 1440.0).abs() < 1e-3);
+        assert!((rect_4x3[3] - 1080.0).abs() < 1e-3);
+        assert_eq!(vp_4x3.logical_ref_size(), [800.0, 600.0]);
+        assert!(vp_4x3.screen_to_legacy_px(100.0, 540.0).is_none());
+
+        let wide_src = LegacyResolution::Res800x600
+            .effective_size((1920, 1080), LegacyAspectMode::WidescreenFit);
+        let vp_wide = LegacyViewport::new(
+            wide_src,
+            (1920, 1080),
+            LegacyAspectMode::WidescreenFit,
+            (100.0, 50.0),
+        );
+        assert_eq!(vp_wide.present_rect(), [0.0, 0.0, 1920.0, 1080.0]);
+        assert_eq!(vp_wide.logical_ref_size(), [1066.0, 600.0]);
+
+        let vp_unwidened = LegacyViewport::new(
+            (800, 600),
+            (1920, 1080),
+            LegacyAspectMode::WidescreenFit,
+            (100.0, 50.0),
+        );
+        let lref = vp_unwidened.logical_ref_size();
+        assert!((lref[0] - (600.0 * 16.0 / 9.0)).abs() < 1e-2);
+        assert_eq!(lref[1], 600.0);
+
+        for vp in [vp_4x3, vp_wide] {
+            let (cx, cy) = vp.world_to_screen(100.0, 50.0);
+            assert!((cx - 960.0).abs() < 1e-3 && (cy - 540.0).abs() < 1e-3);
+            for (wx, wy) in [(100.0, 50.0), (108.5, 46.25), (92.0, 55.5)] {
+                let (sx, sy) = vp.world_to_screen(wx, wy);
+                let (rwx, rwy) = vp.screen_to_world(sx, sy).expect("in viewport");
+                assert!((rwx - wx).abs() < 1e-3 && (rwy - wy).abs() < 1e-3);
+                let (lx, ly) = vp.screen_to_legacy_px(sx, sy).expect("in legacy px");
+                let (rsx, rsy) = vp.legacy_px_to_screen(lx, ly);
+                assert!((rsx - sx).abs() < 1e-3 && (rsy - sy).abs() < 1e-3);
+            }
+            let box_rect = vp.world_box_to_screen(100.0, 50.0, [-10, -20, 10, 0]);
+            assert!((box_rect[2] - box_rect[3]).abs() < 0.25);
+        }
+    }
+
+    #[test]
+    fn pre_draw_post_draw_overlays_and_draw_under_sort_order() {
+        let pl2 = Pl2::synthetic_from_palette(Palette::grayscale());
+        let mut renderer = LegacyRenderer::new(LegacyRenderConfig {
+            resolution: LegacyResolution::Res640x480,
+            lighting_quality: LegacyLightingQuality::Low,
+            gamma: 100,
+            contrast: 100,
+            ..LegacyRenderConfig::default()
+        });
+        let cx = 320usize;
+        let cy = 240usize;
+
+        let mut scene = LegacyScene::default();
+        scene.ambient_light = 31;
+
+        let mut under = LegacyActor::new(
+            0.0,
+            0.0,
+            LegacyActorSprite::Dcc {
+                sprite: solid_dcc(12, 12, -6, -6, 40),
+                direction: 0,
+                frame: 0,
+                palshift: None,
+                blend: LegacyBlendMode::Opaque,
+            },
+        );
+        under.cast_shadow = false;
+        under.draw_under = true;
+
+        let mut actor = LegacyActor::new(
+            0.0,
+            0.0,
+            LegacyActorSprite::Dcc {
+                sprite: solid_dcc(4, 4, -2, -2, 120),
+                direction: 0,
+                frame: 0,
+                palshift: None,
+                blend: LegacyBlendMode::Opaque,
+            },
+        );
+        actor.cast_shadow = false;
+
+        scene.actors.push(actor);
+        scene.actors.push(under);
+
+        let mut pre_ov = LegacyOverlay::new(
+            0.0,
+            0.0,
+            LegacyOverlaySprite::Dcc {
+                sprite: solid_dcc(8, 8, -4, -4, 80),
+                direction: 0,
+                frame: 0,
+            },
+            true,
+        );
+        pre_ov.blend = LegacyBlendMode::Opaque;
+
+        let mut post_ov = LegacyOverlay::new(
+            0.0,
+            0.0,
+            LegacyOverlaySprite::Dcc {
+                sprite: solid_dcc(2, 2, -1, -1, 60),
+                direction: 0,
+                frame: 0,
+            },
+            false,
+        );
+        post_ov.blend = LegacyBlendMode::Additive;
+
+        let mut offset_ov = LegacyOverlay::new(
+            0.0,
+            0.0,
+            LegacyOverlaySprite::Dcc {
+                sprite: solid_dcc(2, 2, 0, 0, 200),
+                direction: 0,
+                frame: 0,
+            },
+            false,
+        );
+        offset_ov.x_offset = 20;
+        offset_ov.y_offset = -10;
+        offset_ov.blend = LegacyBlendMode::Alpha50;
+        offset_ov.full_bright = false;
+
+        scene.overlays.push(post_ov);
+        scene.overlays.push(pre_ov);
+        scene.overlays.push(offset_ov);
+
+        let frame = renderer.render(&scene, &pl2, 0.0, 0.0);
+        // Outer ring: DrawUnder visible (40).
+        assert_eq!(frame.indexed[(cy - 5) * 640 + (cx - 5)], 40);
+        // Mid ring: PreOverlay over DrawUnder (80).
+        assert_eq!(frame.indexed[(cy - 3) * 640 + (cx - 3)], 80);
+        // Actor edge: Actor over PreOverlay (120).
+        assert_eq!(frame.indexed[(cy - 2) * 640 + (cx - 2)], 120);
+        // Center: PostOverlay additive over Actor (120 + 60 = 180).
+        assert_eq!(frame.indexed[cy * 640 + cx], pl2.blend_additive(60, 120));
+        // Offset alpha50 overlay over black background (200 * 0.5 = 100).
+        assert_eq!(
+            frame.indexed[(cy - 10) * 640 + (cx + 20)],
+            pl2.blend_alpha(1, 200, 0)
+        );
+    }
+
+    #[test]
+    fn dc6_frame_origins_and_colormap_remapping() {
+        let pl2 = Pl2::synthetic_from_palette(Palette::grayscale());
+        let mut renderer = LegacyRenderer::new(LegacyRenderConfig {
+            resolution: LegacyResolution::Res640x480,
+            lighting_quality: LegacyLightingQuality::Low,
+            gamma: 100,
+            contrast: 100,
+            ..LegacyRenderConfig::default()
+        });
+
+        let mut remap = [0u8; 256];
+        for (i, v) in remap.iter_mut().enumerate() {
+            *v = i as u8;
+        }
+        remap[50] = 210;
+        remap[70] = 175;
+
+        // Bottom-up DC6 (`flip == false`): draw_origin.y = offset_y - height = 0 - 4 = -4.
+        let dc6_bottom_up = solid_dc6(4, 4, -2, 0, false, 50);
+        let dc6_flipped = solid_dc6(4, 4, 10, 6, true, 70);
+
+        let mut scene = LegacyScene::default();
+        scene.ambient_light = 31;
+
+        let mut actor = LegacyActor::new(
+            0.0,
+            0.0,
+            LegacyActorSprite::Dc6 {
+                sprite: dc6_bottom_up,
+                direction: 0,
+                frame: 0,
+                palshift: None,
+                blend: LegacyBlendMode::Opaque,
+            },
+        );
+        actor.cast_shadow = false;
+        actor.color_map = Some(remap);
+        scene.actors.push(actor);
+
+        let mut overlay = LegacyOverlay::new(
+            0.0,
+            0.0,
+            LegacyOverlaySprite::Dc6 {
+                sprite: dc6_flipped,
+                direction: 0,
+                frame: 0,
+            },
+            false,
+        );
+        overlay.blend = LegacyBlendMode::Opaque;
+        overlay.color_map = Some(remap);
+        scene.overlays.push(overlay);
+
+        let frame = renderer.render(&scene, &pl2, 0.0, 0.0);
+        // Bottom-up DC6 spans y in [236..240), x in [318..322), remapped 50 -> 210.
+        assert_eq!(frame.indexed[237 * 640 + 319], 210);
+        assert_eq!(frame.indexed[241 * 640 + 319], 0);
+        // Flipped DC6 spans y in [246..250), x in [330..334), remapped 70 -> 175.
+        assert_eq!(frame.indexed[247 * 640 + 331], 175);
+    }
+
+    #[test]
+    fn ambient_tint_modulates_high_quality_rgb_and_preserves_neutral() {
+        let pl2 = Pl2::synthetic_from_palette(Palette::grayscale());
+        let mut renderer = LegacyRenderer::new(LegacyRenderConfig {
+            resolution: LegacyResolution::Res640x480,
+            lighting_quality: LegacyLightingQuality::High,
+            gamma: 100,
+            contrast: 100,
+            ..LegacyRenderConfig::default()
+        });
+
+        let mut scene = LegacyScene::default();
+        scene.ambient_light = 31;
+        let mut actor = LegacyActor::new(
+            0.0,
+            0.0,
+            LegacyActorSprite::Dcc {
+                sprite: solid_dcc(8, 8, -4, -4, 200),
+                direction: 0,
+                frame: 0,
+                palshift: None,
+                blend: LegacyBlendMode::Opaque,
+            },
+        );
+        actor.cast_shadow = false;
+        scene.actors.push(actor);
+
+        let base = gamma_contrast_lut(100, 100)[200];
+        let neutral = renderer.render(&scene, &pl2, 0.0, 0.0).rgba.clone();
+        let px = (240 * 640 + 320) * 4;
+        assert_eq!([neutral[px], neutral[px + 1], neutral[px + 2]], [base, base, base]);
+
+        scene.ambient_tint = [1.0, 0.5, 0.4];
+        let tinted = renderer.render(&scene, &pl2, 0.0, 0.0).rgba.clone();
+        assert_eq!(tinted[px], base);
+        assert_eq!(tinted[px + 1], (base as f32 * 0.5).round() as u8);
+        assert_eq!(tinted[px + 2], (base as f32 * 0.4).round() as u8);
+
+        // Adding a neutral dynamic light at center lifts the green/blue channels smoothly.
+        scene.lights.push(LegacyLight::neutral(0.0, 0.0, 6.0, 1.0));
+        let lit = renderer.render(&scene, &pl2, 0.0, 0.0).rgba.clone();
+        assert!(lit[px + 1] > tinted[px + 1]);
+        assert!(lit[px + 2] > tinted[px + 2]);
+
+        // Extended tile-map render path applies ambient_tint identically.
+        let empty_map = LegacyTileMap::new();
+        let map_lit = renderer
+            .render_with_tile_map_ext(
+                &empty_map,
+                &scene.actors,
+                &scene.overlays,
+                &scene.missiles,
+                &scene.lights,
+                scene.ambient_light,
+                scene.ambient_tint,
+                scene.hero_pos,
+                scene.roof_cutaway_radius_tiles,
+                &pl2,
+                0.0,
+                0.0,
+            )
+            .rgba
+            .clone();
+        assert_eq!(map_lit[px..px + 4], lit[px..px + 4]);
+
+        // Low lighting quality skips RGB tint cleanly.
+        let mut low_cfg = renderer.config();
+        low_cfg.lighting_quality = LegacyLightingQuality::Low;
+        renderer.set_config(low_cfg);
+        let low_rgba = renderer.render(&scene, &pl2, 0.0, 0.0).rgba.clone();
+        assert_eq!(
+            [low_rgba[px], low_rgba[px + 1], low_rgba[px + 2]],
+            [base, base, base]
+        );
     }
 }

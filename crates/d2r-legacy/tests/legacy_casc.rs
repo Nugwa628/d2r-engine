@@ -281,6 +281,8 @@ fn casc_render_rogue_camp_legacy_800x600_png() {
         },
         cast_shadow: true,
         selected: false,
+        draw_under: false,
+        color_map: None,
     });
 
     // Composite Fallen (classic red) + a palshift-tinted Fallen Shaman/Champion variant nearby.
@@ -310,6 +312,8 @@ fn casc_render_rogue_camp_legacy_800x600_png() {
         },
         cast_shadow: true,
         selected: false,
+        draw_under: false,
+        color_map: None,
     });
 
     let fallen_tinted = CompositeActor::load_from_gamefiles(
@@ -338,6 +342,8 @@ fn casc_render_rogue_camp_legacy_800x600_png() {
         },
         cast_shadow: true,
         selected: false,
+        draw_under: false,
+        color_map: None,
     });
 
     // Additive-blended Rogue Campfire flame + a glowing Fireball spell!
@@ -469,4 +475,55 @@ fn casc_hero_classes_npcs_and_all_act_palettes_resolve() {
         );
         assert!(hero.sprite_bounds(0, 0).is_some(), "hero {tok} had empty bounds");
     }
+}
+
+#[test]
+#[ignore = "requires installed D2R game files"]
+fn casc_decode_animdata_and_pl2_item_transforms() {
+    let gf = gamefiles::require();
+
+    let animdata = d2r_legacy::AnimData::load(gf).expect("load data/global/animdata.d2");
+    assert!(!animdata.is_empty(), "animdata.d2 must contain records");
+    assert!(
+        animdata.len() > 100,
+        "expected >100 animdata records, got {}",
+        animdata.len()
+    );
+
+    for cof in ["sotnstf", "fanuhth", "ama1hth"] {
+        let rec = animdata
+            .get(cof)
+            .unwrap_or_else(|| panic!("expected classic COF record {cof} in animdata.d2"));
+        assert_eq!(animdata.get(&format!("{cof}.cof")), Some(rec));
+        assert!(
+            rec.frames_per_dir > 0 && rec.frames_per_dir <= 144,
+            "{cof} had unexpected frames_per_dir={}",
+            rec.frames_per_dir
+        );
+        let fps = rec.fps();
+        assert!(
+            fps > 0.0 && fps <= 100.0,
+            "{cof} had unexpected fps={fps}"
+        );
+    }
+
+    let cache = LegacyAssetCache::new();
+    let pl2 = cache
+        .load_pl2(gf, "data/global/palette/act1/pal.pl2")
+        .expect("load act1 pal.pl2");
+    let identity: [u8; 256] = std::array::from_fn(|i| i as u8);
+    let mut non_identity_count = 0usize;
+    for color_idx in 0..=20 {
+        let map = pl2
+            .item_transform_map(color_idx)
+            .unwrap_or_else(|| panic!("colors.txt index {color_idx} must resolve on act1 pal.pl2"));
+        if map != &identity {
+            non_identity_count += 1;
+        }
+    }
+    assert!(
+        non_identity_count >= 10,
+        "expected most item transform colormaps to remap colors, got {non_identity_count}/21"
+    );
+    assert!(pl2.item_transform_map(21).is_none());
 }

@@ -422,34 +422,36 @@ fn resolve_vertical_down(mut r: Rect, accepted: &[Rect], y_max: f32) -> Option<R
     None
 }
 
-/// The label rectangles for `labels` (from [`shown`]) with a text measure: each centred over the top edge of its
-/// drawn box, inside the output (`item_tooltip::place`). When multiple labels are shown, overlapping boxes stack
-/// vertically above their anchor (then below / sideways if needed) and excess labels that cannot fit inside the
-/// viewport above the bottom HUD are culled (`Rect::new(0., 0., 0., 0.)`).
-pub fn layout_with<K: Copy>(
+fn place_in_viewport(anchor: Rect, text_w: f32, rows: usize, line_h: f32, pad_px: [f32; 4], viewport: Rect) -> Rect {
+    let local = Rect::new(anchor.x - viewport.x, anchor.y - viewport.y, anchor.w, anchor.h);
+    let r = item_tooltip::place(local, text_w, rows, line_h, pad_px, viewport.w, viewport.h);
+    Rect::new(r.x + viewport.x, r.y + viewport.y, r.w, r.h)
+}
+
+/// Like [`layout_with`], clamping all placed labels strictly inside `viewport`.
+pub fn layout_in_viewport<K: Copy>(
     labels: &[&GroundLabel<K>],
     measure: impl Fn(&str) -> f32,
     line_h: f32,
     pad_px: [f32; 4],
-    out: [f32; 2],
+    viewport: Rect,
 ) -> Vec<Placed<K>> {
     let mut placed: Vec<Placed<K>> = labels
         .iter()
         .map(|l| {
             let rows: Vec<&str> = l.text.split('\n').collect();
             let w = rows.iter().map(|r| measure(&strip_codes(r))).fold(0f32, f32::max);
-            Placed { key: l.key, rect: item_tooltip::place(l.bounds, w, rows.len(), line_h, pad_px, out[0], out[1]) }
+            Placed { key: l.key, rect: place_in_viewport(l.bounds, w, rows.len(), line_h, pad_px, viewport) }
         })
         .collect();
     if placed.len() <= 1 || !label_stack_on() {
         return placed;
     }
-    let y_min = 6.0f32.min(out[1]);
-    let y_max = (out[1] * 0.87).max(y_min + line_h + pad_px[1] + pad_px[3]).min(out[1]);
-    let x_min = 4.0f32.min(out[0]);
+    let y_min = viewport.y + 6.0f32.min(viewport.h);
+    let y_max = (viewport.y + viewport.h * 0.87).max(y_min + line_h + pad_px[1] + pad_px[3]).min(viewport.bottom());
+    let x_margin = 4.0f32.min(viewport.w);
     let mut accepted: Vec<Rect> = Vec::with_capacity(placed.len().min(MAX_VISIBLE_LABELS));
-    // Process front-to-back (highest depth first, since `shown` sorts back-to-front) so the closest items
-    // keep their primary anchor positions and overlapping / excess labels stack above or cull cleanly.
+    // Process front-to-back so closest items keep their anchor and excess labels stack or cull cleanly.
     for i in (0..placed.len()).rev() {
         if accepted.len() >= MAX_VISIBLE_LABELS {
             placed[i].rect = Rect::new(0., 0., 0., 0.);
@@ -465,10 +467,11 @@ pub fn layout_with<K: Copy>(
         let chosen = resolve_vertical_up(base, &accepted, y_min)
             .or_else(|| resolve_vertical_down(base, &accepted, y_max))
             .or_else(|| {
-                // Fallback: step left or right around the blocking column when vertical space is exhausted.
                 let step = (base.w + 6.0).max(40.0);
+                let x_lo = (viewport.x + x_margin).min((viewport.right() - base.w).max(viewport.x));
+                let x_hi = (viewport.right() - base.w - x_margin).max(x_lo);
                 for sign in [-1.0f32, 1.0, -2.0, 2.0] {
-                    let nx = (base.x + sign * step).clamp(x_min, (out[0] - base.w - x_min).max(x_min));
+                    let nx = (base.x + sign * step).clamp(x_lo, x_hi);
                     let cand = Rect::new(nx, base.y, base.w, base.h);
                     if let Some(r) = resolve_vertical_up(cand, &accepted, y_min)
                         .or_else(|| resolve_vertical_down(cand, &accepted, y_max))
@@ -491,11 +494,22 @@ pub fn layout_with<K: Copy>(
     placed
 }
 
-/// [`layout_with`] with the installed font of `look` on `ui`.
+/// The label rectangles for `labels` (from [`shown`]) with a text measure inside `[0..out[0], 0..out[1]]`.
+pub fn layout_with<K: Copy>(
+    labels: &[&GroundLabel<K>],
+    measure: impl Fn(&str) -> f32,
+    line_h: f32,
+    pad_px: [f32; 4],
+    out: [f32; 2],
+) -> Vec<Placed<K>> {
+    layout_in_viewport(labels, measure, line_h, pad_px, Rect::new(0., 0., out[0], out[1]))
+}
+
+/// [`layout_in_viewport`] with the installed font of `look` on `ui`.
 pub fn layout<K: Copy>(ui: &Ui<'_>, look: &LabelLook, labels: &[&GroundLabel<K>]) -> Vec<Placed<K>> {
-    let style = font(look);
-    let line_h = ui.line_h(&look.tip.font);
-    layout_with(labels, |s| ui.text_width(s, &style), line_h, look.padding.map(|p| ui.px(p)), [ui.w, ui.h])
+    let style = font_for(ui, look);
+    let line_h = ui.line_h(&style);
+    layout_in_viewport(labels, |s| ui.text_width(s, &style), line_h, pad_px(ui, look), ui.viewport())
 }
 
 /// The label under the pointer: the last placed (front) one containing it. `None` cursor (over a panel, the HUD or
@@ -517,9 +531,9 @@ pub fn paint<K: Copy + PartialEq>(
     under: usize,
 ) {
     let start = ui.list.quads.len();
-    let style = font(look);
-    let line_h = ui.line_h(&look.tip.font);
-    let pad = look.padding.map(|p| ui.px(p));
+    let style = font_for(ui, look);
+    let line_h = ui.line_h(&style);
+    let pad = pad_px(ui, look);
     let s = ui.scale;
     let mut unresolved = Vec::new();
     for (l, p) in labels.iter().zip(placed) {
@@ -552,8 +566,23 @@ pub fn paint<K: Copy + PartialEq>(
     }
 }
 
-fn font(look: &LabelLook) -> Style {
-    look.tip.font.align(HAlign::Left, VAlign::Center)
+fn hd_ratio(ui: &Ui<'_>) -> f32 {
+    ui.mode.layout_height() / crate::ui::LAYOUT_HEIGHT
+}
+
+fn font_for(ui: &Ui<'_>, look: &LabelLook) -> Style {
+    let ratio = hd_ratio(ui);
+    let mut style = look.tip.font.align(HAlign::Left, VAlign::Center);
+    style.size *= ratio;
+    if let Some((c, off)) = style.shadow {
+        style.shadow = Some((c, [off[0] * ratio, off[1] * ratio]));
+    }
+    style
+}
+
+fn pad_px(ui: &Ui<'_>, look: &LabelLook) -> [f32; 4] {
+    let ratio = hd_ratio(ui);
+    look.padding.map(|p| ui.px(p * ratio))
 }
 
 /// The text of a row without its inline colour codes (`ÿc` and `|cAARRGGBB` / `|r`, matching `item_tooltip::chat_runs`).
@@ -898,5 +927,102 @@ mod tests {
         keys.mouse(4, true);
         keys.clear();
         assert_eq!(keys.take_for_mode(bound, LabelMode::Hold), (false, false));
+    }
+
+    #[test]
+    fn classic_and_hd_viewports_clamp_and_scale_ground_labels() {
+        use crate::assets::UiMode;
+        use crate::search_list::test_support::box_font;
+        use crate::text::Fonts;
+        use crate::ui::{Input as UiInput, UiState};
+
+        let profile = Profile::from_value(
+            parse(
+                r#"{ "FontColorWhite": { "r": 240, "g": 240, "b": 240, "a": 255 },
+                "TooltipFontSize": 36,
+                "TooltipStyle": { "fontStyle": { "fontColor": "$FontColorWhite", "pointSize": "$TooltipFontSize", "alignment": { "h": "center", "v": "center" } },
+                    "padding": [ 7, 1, 7, 1 ], "inGameTargetPadding": [ 7, 1, 7, 1 ], "backgroundColor": [ 0, 0, 0, 0.75 ],
+                    "inGameBackgroundColor": [ 0, 0, 0, 0.6 ], "inGameShowItemsSelectedBackgroundColor": [ 0, 0.25, 0.5, 1.0 ],
+                    "DefaultColor": "$FontColorWhite" } }"#,
+            )
+            .unwrap(),
+        );
+        let assets = Assets::synthetic(profile, vec![box_font()], HashMap::new());
+        let look = LabelLook::from_assets(&assets);
+        let mut fonts = Fonts::new(&assets).expect("synthetic font");
+        let input = UiInput::default();
+        let mut state = UiState::default();
+
+        let assert_in_vp = |placed: &[Placed<u32>], vp: Rect, tag: &str| {
+            for p in placed {
+                if p.rect.w <= 0. || p.rect.h <= 0. {
+                    continue;
+                }
+                assert!(p.rect.x >= vp.x - 0.01, "{tag}: key {} x={} < vp.x={}", p.key, p.rect.x, vp.x);
+                assert!(p.rect.right() <= vp.right() + 0.01, "{tag}: key {} right={} > vp.right={}", p.key, p.rect.right(), vp.right());
+                assert!(p.rect.y >= vp.y - 0.01, "{tag}: key {} y={} < vp.y={}", p.key, p.rect.y, vp.y);
+                assert!(p.rect.bottom() <= vp.bottom() + 0.01, "{tag}: key {} bottom={} > vp.bottom={}", p.key, p.rect.bottom(), vp.bottom());
+            }
+        };
+
+        let hd_items = [
+            label(1, "Hand Axe", 5., 1.),
+            label(2, "Short Sword", 940., 2.),
+            label(3, "Great Maul", 1900., 3.),
+        ];
+        let hd_shown = shown(&hd_items, true, None);
+        let hd_vp = Rect::new(0., 0., 1920., 1080.);
+        let hd_placed = {
+            let ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+            layout(&ui, &look, &hd_shown)
+        };
+        assert_in_vp(&hd_placed, hd_vp, "hd");
+        let hd_center = hd_placed.iter().find(|p| p.key == 2).unwrap().rect;
+        assert!(hd_center.w > 0. && hd_center.h > 0.);
+
+        let pillar_vp = Rect::new(240., 0., 1440., 1080.);
+        let pillar_mode = UiMode::classic(pillar_vp, [800., 600.]);
+        let pillar_items = [
+            label(1, "Hand Axe", 245., 1.),
+            label(2, "Short Sword", 940., 2.),
+            label(3, "Great Maul", 1650., 3.),
+        ];
+        let pillar_shown = shown(&pillar_items, true, None);
+        let pillar_placed = {
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080).with_mode(pillar_mode);
+            let placed = layout(&ui, &look, &pillar_shown);
+            paint(&mut ui, &look, &pillar_shown, &placed, None, 0);
+            for q in &ui.list.quads {
+                assert!(q.dst[0] >= pillar_vp.x - 1. && q.dst[0] + q.dst[2] <= pillar_vp.right() + 1., "quad outside 4:3 vp: {:?}", q.dst);
+            }
+            placed
+        };
+        assert_in_vp(&pillar_placed, pillar_vp, "classic 4:3");
+        let pillar_left = pillar_placed.iter().find(|p| p.key == 1).unwrap().rect;
+        let pillar_center = pillar_placed.iter().find(|p| p.key == 2).unwrap().rect;
+        let pillar_right = pillar_placed.iter().find(|p| p.key == 3).unwrap().rect;
+        assert!((pillar_left.x - pillar_vp.x).abs() < 0.01, "left label clamps to pillarbox left edge: {pillar_left:?}");
+        assert!(pillar_right.x > 1440. && (pillar_right.right() - pillar_vp.right()).abs() < 0.01, "right label stays inside 1440..1680: {pillar_right:?}");
+        assert!((pillar_center.h - hd_center.h).abs() <= 1.0 && (pillar_center.w - hd_center.w).abs() <= 1.0, "classic 4:3 size {pillar_center:?} matches HD {hd_center:?}");
+
+        let crowded: Vec<_> = (1..=40u32).map(|i| label(i, &format!("Super Healing Potion {i}"), 1650., i as f32)).collect();
+        let crowded_shown = shown(&crowded, true, None);
+        let crowded_placed = {
+            let ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080).with_mode(pillar_mode);
+            layout(&ui, &look, &crowded_shown)
+        };
+        assert_in_vp(&crowded_placed, pillar_vp, "classic 4:3 crowded");
+
+        let wide_vp = Rect::new(0., 0., 1920., 1080.);
+        let wide_mode = UiMode::classic(wide_vp, [1066., 600.]);
+        let wide_placed = {
+            let ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080).with_mode(wide_mode);
+            layout(&ui, &look, &hd_shown)
+        };
+        assert_in_vp(&wide_placed, wide_vp, "classic 16:9");
+        let wide_center = wide_placed.iter().find(|p| p.key == 2).unwrap().rect;
+        let wide_right = wide_placed.iter().find(|p| p.key == 3).unwrap().rect;
+        assert!((wide_right.right() - wide_vp.right()).abs() < 0.01, "widescreen right label clamps to 1920: {wide_right:?}");
+        assert!((wide_center.h - hd_center.h).abs() <= 1.0 && (wide_center.w - hd_center.w).abs() <= 1.0, "classic 16:9 size {wide_center:?} matches HD {hd_center:?}");
     }
 }

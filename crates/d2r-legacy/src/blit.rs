@@ -102,6 +102,43 @@ pub fn compute_present_uv(
     }
 }
 
+/// Returns the presented swapchain rectangle `[x, y, w, h]` matching [`compute_present_uv`].
+pub fn compute_present_rect(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    aspect: LegacyAspectMode,
+) -> [f32; 4] {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return [0.0; 4];
+    }
+    let (uv_scale, uv_offset) = compute_present_uv(src_w, src_h, dst_w, dst_h, aspect);
+    let dw = dst_w as f32;
+    let dh = dst_h as f32;
+    let x0 = if uv_scale[0].abs() > 1e-6 {
+        (-uv_offset[0] / uv_scale[0]) * dw
+    } else {
+        0.0
+    };
+    let x1 = if uv_scale[0].abs() > 1e-6 {
+        ((1.0 - uv_offset[0]) / uv_scale[0]) * dw
+    } else {
+        dw
+    };
+    let y0 = if uv_scale[1].abs() > 1e-6 {
+        (-uv_offset[1] / uv_scale[1]) * dh
+    } else {
+        0.0
+    };
+    let y1 = if uv_scale[1].abs() > 1e-6 {
+        ((1.0 - uv_offset[1]) / uv_scale[1]) * dh
+    } else {
+        dh
+    };
+    [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
+}
+
 /// WGSL fullscreen presentation shader supporting crisp nearest, warm 3dfx Glide bilinear,
 /// sharp-bilinear Glide Resurrected, and GDI modes with exact black pillarbox clipping.
 pub const LEGACY_BLIT_WGSL: &str = r#"
@@ -200,7 +237,16 @@ impl LegacyBlitPass {
         target_format: wgpu::TextureFormat,
         initial_resolution: LegacyResolution,
     ) -> Self {
-        let (tex_width, tex_height) = initial_resolution.dimensions();
+        Self::new_with_size(device, target_format, initial_resolution.dimensions())
+    }
+
+    /// Creates the `wgpu` pipeline and initial dynamic RGBA8 texture for an explicit `(width, height)`.
+    pub fn new_with_size(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        initial_size: (u32, u32),
+    ) -> Self {
+        let (tex_width, tex_height) = (initial_size.0.max(1), initial_size.1.max(1));
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("d2r-legacy-blit-shader"),
@@ -466,5 +512,33 @@ impl LegacyBlitPass {
     /// Current GPU texture dimensions `(width, height)`.
     pub fn texture_dimensions(&self) -> (u32, u32) {
         (self.tex_width, self.tex_height)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_present_rect_matches_pillarbox_letterbox_and_widescreen() {
+        let r_pillar = compute_present_rect(800, 600, 1920, 1080, LegacyAspectMode::Pillarbox4x3);
+        assert!((r_pillar[0] - 240.0).abs() < 1e-3);
+        assert!(r_pillar[1].abs() < 1e-3);
+        assert!((r_pillar[2] - 1440.0).abs() < 1e-3);
+        assert!((r_pillar[3] - 1080.0).abs() < 1e-3);
+
+        let r_letter = compute_present_rect(800, 600, 800, 900, LegacyAspectMode::Pillarbox4x3);
+        assert!(r_letter[0].abs() < 1e-3);
+        assert!((r_letter[1] - 150.0).abs() < 1e-3);
+        assert!((r_letter[2] - 800.0).abs() < 1e-3);
+        assert!((r_letter[3] - 600.0).abs() < 1e-3);
+
+        let r_wide = compute_present_rect(1066, 600, 1920, 1080, LegacyAspectMode::WidescreenFit);
+        assert_eq!(r_wide, [0.0, 0.0, 1920.0, 1080.0]);
+
+        assert_eq!(
+            compute_present_rect(0, 600, 1920, 1080, LegacyAspectMode::Pillarbox4x3),
+            [0.0; 4]
+        );
     }
 }

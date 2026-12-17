@@ -12,6 +12,8 @@ use d2r_legacy::renderer::{
     LegacyLightingQuality, LegacyMissile, LegacyMissileSprite, LegacyRenderConfig, LegacyRenderer,
     LegacyResolution, LegacyScene, PlacedDt1Tile,
 };
+use d2r_legacy::animdata::{ANIMDATA_BUCKETS, ANIMDATA_RECORD_BYTES};
+use d2r_legacy::AnimData;
 use d2r_options::display::LegacyVideoOptions;
 use std::sync::Arc;
 
@@ -586,6 +588,8 @@ fn legacy_renderer_depth_sort_shadows_roof_cutaway_lighting_and_blends() {
         },
         cast_shadow: true,
         selected: false,
+        draw_under: false,
+        color_map: None,
     });
     scene.actors.push(LegacyActor {
         world_x: -0.2,
@@ -599,6 +603,8 @@ fn legacy_renderer_depth_sort_shadows_roof_cutaway_lighting_and_blends() {
         },
         cast_shadow: true,
         selected: false,
+        draw_under: false,
+        color_map: None,
     });
     scene.missiles.push(LegacyMissile {
         world_x: 2.0,
@@ -794,4 +800,157 @@ fn classic_direction_mapping_compass_to_dcc() {
     assert_eq!(ne, 40);
     assert_eq!(classic_dir_to_dcc(ne, 8), 2);
     assert_eq!(classic_dir_to_dcc(ne, 16), 2);
+}
+
+#[test]
+fn pl2_item_transform_map_and_animdata_parse() {
+    let mut pl2 = Pl2::synthetic_from_palette(build_test_palette());
+    for (i, row) in pl2.inv_color_variations.iter_mut().enumerate() {
+        row[10] = (16 + i) as u8;
+    }
+    for (i, row) in pl2.hue_variations.iter_mut().enumerate() {
+        row[10] = (64 + i) as u8;
+    }
+    for (i, row) in pl2.extra_color_variations.iter_mut().enumerate() {
+        row[10] = (200 + i) as u8;
+    }
+
+    for color_idx in 0..=20 {
+        assert!(
+            pl2.item_transform_map(color_idx).is_some(),
+            "colors.txt index {color_idx} should map to a Pl2 colormap"
+        );
+    }
+    assert_eq!(pl2.item_transform_map(0), pl2.inv_color_map(6));
+    assert_eq!(pl2.item_transform_map(3), pl2.light_level_variations.get(6));
+    assert_eq!(pl2.item_transform_map(4), pl2.extra_color_map(0));
+    assert_eq!(pl2.item_transform_map(9), pl2.hue_map(99));
+    assert_eq!(pl2.item_transform_map(20), pl2.inv_color_map(15));
+    assert!(pl2.item_transform_map(21).is_none());
+
+    let mut buckets: Vec<Vec<[u8; ANIMDATA_RECORD_BYTES]>> = vec![Vec::new(); ANIMDATA_BUCKETS];
+    for &(name, frames, speed, trigger_frame, trigger_val) in &[
+        ("SOTNSTF", 16u32, 256i32, 7usize, 1u8),
+        ("ama1hth", 12u32, 192i32, 5usize, 2u8),
+    ] {
+        let mut rec = [0u8; ANIMDATA_RECORD_BYTES];
+        rec[..name.len()].copy_from_slice(name.as_bytes());
+        rec[8..12].copy_from_slice(&frames.to_le_bytes());
+        rec[12..16].copy_from_slice(&speed.to_le_bytes());
+        rec[16 + trigger_frame] = trigger_val;
+        buckets[AnimData::hash_name(name) as usize].push(rec);
+    }
+    let mut raw = Vec::new();
+    for bucket in buckets {
+        raw.extend_from_slice(&(bucket.len() as u32).to_le_bytes());
+        for rec in bucket {
+            raw.extend_from_slice(&rec);
+        }
+    }
+
+    let anim = AnimData::parse(&raw).expect("parse synthetic animdata.d2");
+    assert_eq!(anim.len(), 2);
+    let sorc = anim.get("sotnstf.cof").expect("lookup with .cof suffix");
+    assert_eq!(sorc.frames_per_dir, 16);
+    assert!((sorc.fps() - 25.0).abs() < 1e-5);
+    assert_eq!(sorc.trigger_at(7), 1);
+    assert_eq!(sorc.first_trigger_frame(), Some(7));
+
+    let amazon = anim.get("AMA1HTH").expect("case-insensitive lookup");
+    assert_eq!(amazon.frames_per_dir, 12);
+    assert!((amazon.fps() - 18.75).abs() < 1e-5);
+    assert_eq!(amazon.first_trigger_frame(), Some(5));
+}
+
+#[test]
+fn legacy_resolution_effective_size_widescreen_and_pillarbox() {
+    let wide_800 = LegacyResolution::Res800x600
+        .effective_size((1920, 1080), LegacyAspectMode::WidescreenFit);
+    assert_eq!(wide_800, (1066, 600));
+    assert_eq!(wide_800.0 % 2, 0);
+
+    let pillar_800 = LegacyResolution::Res800x600
+        .effective_size((1920, 1080), LegacyAspectMode::Pillarbox4x3);
+    assert_eq!(pillar_800, (800, 600));
+
+    let wide_640 = LegacyResolution::Res640x480
+        .effective_size((1920, 1080), LegacyAspectMode::WidescreenFit);
+    assert_eq!(wide_640, (854, 480));
+    assert_eq!(wide_640.0 % 2, 0);
+
+    let pillar_640 = LegacyResolution::Res640x480
+        .effective_size((1920, 1080), LegacyAspectMode::Pillarbox4x3);
+    assert_eq!(pillar_640, (640, 480));
+
+    assert_eq!(
+        LegacyResolution::Res800x600.effective_size((0, 0), LegacyAspectMode::WidescreenFit),
+        (800, 600)
+    );
+
+    let pl2 = Pl2::synthetic_from_palette(build_test_palette());
+    let mut renderer = LegacyRenderer::new(LegacyRenderConfig::default());
+    assert_eq!(
+        renderer.set_effective_resolution((1920, 1080), LegacyAspectMode::WidescreenFit),
+        (1066, 600)
+    );
+    let frame = renderer.render(&LegacyScene::default(), &pl2, 0.0, 0.0);
+    assert_eq!((frame.width, frame.height), (1066, 600));
+}
+
+#[test]
+fn legacy_viewport_ground_item_projection_pillarbox_and_widescreen() {
+    use d2r_legacy::renderer::LegacyViewport;
+
+    let camera = (120.0f32, 80.0f32);
+    let vp_4x3 = LegacyViewport::new(
+        LegacyResolution::Res800x600.effective_size((1920, 1080), LegacyAspectMode::Pillarbox4x3),
+        (1920, 1080),
+        LegacyAspectMode::Pillarbox4x3,
+        camera,
+    );
+    let rect_4x3 = vp_4x3.present_rect();
+    assert!((rect_4x3[0] - 240.0).abs() < 1e-3);
+    assert!(rect_4x3[1].abs() < 1e-3);
+    assert!((rect_4x3[2] - 1440.0).abs() < 1e-3);
+    assert!((rect_4x3[3] - 1080.0).abs() < 1e-3);
+    assert_eq!(vp_4x3.logical_ref_size(), [800.0, 600.0]);
+
+    let wide_src =
+        LegacyResolution::Res800x600.effective_size((1920, 1080), LegacyAspectMode::WidescreenFit);
+    let vp_wide = LegacyViewport::new(
+        wide_src,
+        (1920, 1080),
+        LegacyAspectMode::WidescreenFit,
+        camera,
+    );
+    assert_eq!(vp_wide.present_rect(), [0.0, 0.0, 1920.0, 1080.0]);
+    assert_eq!(vp_wide.logical_ref_size(), [1066.0, 600.0]);
+
+    for vp in [vp_4x3, vp_wide] {
+        let present = vp.present_rect();
+        for (wx, wy) in [(120.0, 80.0), (124.25, 77.5), (115.5, 83.25)] {
+            let (sx, sy) = vp.world_to_screen(wx, wy);
+            let (rwx, rwy) = vp.screen_to_world(sx, sy).expect("projected world point in bounds");
+            assert!((rwx - wx).abs() < 1e-3 && (rwy - wy).abs() < 1e-3);
+
+            let item_box = vp.world_box_to_screen(wx, wy, [-14, -28, 14, 0]);
+            assert!(item_box[0] >= present[0] && item_box[0] + item_box[2] <= present[0] + present[2]);
+            assert!(item_box[1] >= present[1] && item_box[1] + item_box[3] <= present[1] + present[3]);
+            assert!(item_box[2] > 28.0 && item_box[3] > 28.0);
+            assert!((item_box[2] - item_box[3]).abs() < 0.5);
+
+            let anchor_x = item_box[0] + item_box[2] * 0.5;
+            let anchor_y = item_box[1] + item_box[3];
+            assert!((anchor_x - sx).abs() < 1e-2 && (anchor_y - sy).abs() < 1e-2);
+            let (bwx, bwy) = vp.screen_to_world(anchor_x, anchor_y).expect("item anchor in bounds");
+            assert!((bwx - wx).abs() < 1e-3 && (bwy - wy).abs() < 1e-3);
+        }
+    }
+
+    assert!(vp_4x3.screen_to_world(120.0, 540.0).is_none());
+    let (wing_wx, wing_wy) = vp_wide
+        .screen_to_world(120.0, 540.0)
+        .expect("widened wing maps to world coordinates");
+    let (wing_sx, wing_sy) = vp_wide.world_to_screen(wing_wx, wing_wy);
+    assert!((wing_sx - 120.0).abs() < 1e-2 && (wing_sy - 540.0).abs() < 1e-2);
 }

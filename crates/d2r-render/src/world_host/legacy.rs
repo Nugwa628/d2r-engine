@@ -1,10 +1,7 @@
 //! Live classic Diablo II 2D legacy world view for `d2r-render`.
-//!
-//! Bridges the active `d2r-map` placement plan (`MapPlan`), installed classic CASC
-//! assets (`pal.pl2`, `.dt1`, `.ds1`, `.cof`, `.dcc`, `.dc6`, `palshift.dat`, Excel
-//! tables), `d2r-legacy`'s spatially-chunked software compositor, and `LegacyBlitPass`
-//! GPU presentation so switching between 3D HD and classic 2D happens instantaneously
-//! without dropping the warm 3D `WorldScene`.
+
+mod overlays;
+mod tables;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -12,24 +9,28 @@ use std::sync::Arc;
 use d2r_assets::gamefiles::{self, GameFiles};
 use d2r_legacy::blit::{LegacyAspectMode, LegacyBlitPass, LegacyEmulation};
 use d2r_legacy::cache::LegacyAssetCache;
-use d2r_legacy::cof::{classic_dir_to_dcc, Component, CompositeActor};
+use d2r_legacy::cof::{classic_dir_to_dcc, Cof, Component, CompositeActor};
 use d2r_legacy::dc6::Dc6;
 use d2r_legacy::dcc::Dcc;
-use d2r_legacy::dt1::{
-    parse_lvlprest_table, parse_lvltypes_table, select_lvltype_dt1s, Dt1Library, LvlPrestEntry,
-};
-use d2r_legacy::palette::Pl2;
+use d2r_legacy::dt1::{select_lvltype_dt1s, Dt1Library};
+use d2r_legacy::palette::{PalShift, Pl2};
 use d2r_legacy::renderer::{
-    LegacyActor, LegacyActorSprite, LegacyBlendMode, LegacyLight, LegacyMissile,
-    LegacyMissileSprite, LegacyRenderConfig, LegacyRenderer, LegacyTileMap, LegacyVideoOptions,
-    LegacyViewport,
+    iso_unproject, LegacyActor, LegacyActorSprite, LegacyBlendMode, LegacyLight, LegacyMissile,
+    LegacyMissileSprite, LegacyOverlay, LegacyOverlaySprite, LegacyRenderConfig, LegacyRenderer,
+    LegacyTileMap, LegacyVideoOptions, LegacyViewport,
 };
 use d2r_map::generation::outdoor_official::out_room_dt1_mask;
 use d2r_map::placement::MapPlan;
 
+pub use overlays::{LegacyOverlayInput, LegacyOverlayTracker};
+pub use tables::object_mode_code;
+
+use tables::{ClassicObjectMode, ClassicTables};
+
 /// Classic hero animation mode mapped from client locomotion / cast / life state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LegacyHeroMode {
+    #[default]
     TownNeutral,
     Neutral,
     Walk,
@@ -56,20 +57,15 @@ impl LegacyHeroMode {
 }
 
 /// Live local hero state supplied per frame by the client.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct LegacyHeroInput {
-    /// Character class index (`0=am, 1=so, 2=ne, 3=pa, 4=ba, 5=dz, 6=ai, 7+=fallback`).
     pub class: u8,
-    /// Hero world position in act subtiles.
     pub subtile: [f32; 2],
-    /// Classic 64-step facing direction (`0 = South`, clockwise).
     pub dir64: u8,
     pub mode: LegacyHeroMode,
-    /// Classic 3-char weapon class (`"hth"`, `"1hs"`, `"stf"`, `"bow"`, etc.).
     pub weapon_class: String,
-    /// Optional explicit component armor/weapon overrides (`(Component, code)`).
     pub equipment: Vec<(Component, String)>,
-    /// Elapsed animation time in seconds.
+    pub component_colors: Vec<(Component, u8)>,
     pub anim_time_s: f32,
 }
 
@@ -77,19 +73,12 @@ pub struct LegacyHeroInput {
 #[derive(Clone, Debug)]
 pub struct LegacyMonsterInput {
     pub supplier_key: u64,
-    /// `monstats.txt` `*hcIdx`.
     pub class_id: u32,
-    /// World position in act subtiles.
     pub subtile: [f32; 2],
-    /// Classic 64-step facing direction (`0 = South`, clockwise).
     pub dir64: u8,
-    /// `monmode.txt` row (`0..=15`).
     pub mode: u8,
-    /// Elapsed animation time in seconds for the current mode.
     pub anim_time_s: f32,
-    /// Optional `palshift.dat` table index (champion/unique/elemental tint).
     pub palshift: Option<usize>,
-    /// True when hovered/targeted so classic `selected_unit_shift` highlights the sprite.
     pub selected: bool,
     pub is_npc: bool,
 }
@@ -98,34 +87,36 @@ pub struct LegacyMonsterInput {
 #[derive(Clone, Debug)]
 pub struct LegacyObjectInput {
     pub supplier_key: u64,
-    /// `objects.txt` record index.
     pub objects_record: i32,
-    /// World position in act subtiles.
     pub subtile: [f32; 2],
-    /// Object mode (`0 = NU`, `1 = OP`, `2 = ON`).
     pub mode: u8,
     pub anim_time_s: f32,
     pub selected: bool,
 }
 
 /// Live ground item supplied per frame.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct LegacyGroundItemInput {
     pub supplier_key: u64,
-    /// 3-character item type code (`weapons.txt` / `armor.txt` / `misc.txt`).
     pub code: String,
     pub subtile: [f32; 2],
     pub is_gold: bool,
+    pub quality: Option<u8>,
+    pub quality_row: Option<u32>,
+    pub transform_color: Option<u8>,
 }
 
 /// Live other-player unit supplied per frame.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct LegacyOtherPlayerInput {
     pub player_id: u32,
     pub class: u8,
     pub subtile: [f32; 2],
     pub dir64: u8,
     pub mode: LegacyHeroMode,
+    pub weapon_class: String,
+    pub equipment: Vec<(Component, String)>,
+    pub component_colors: Vec<(Component, u8)>,
     pub anim_time_s: f32,
 }
 
@@ -140,15 +131,11 @@ pub struct LegacyMissileInput {
 }
 
 /// Complete per-frame live input to [`LegacyWorldView::render_and_present`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct LegacyFrameInput {
-    /// Active act index (`0..=4` for Acts I–V).
     pub act: u8,
-    /// Confirmed current `levels.txt` Id (used for indoor/outdoor ambient darkness).
     pub level_id: Option<u16>,
-    /// Camera center in act subtiles (includes any side-panel viewport shift).
     pub camera_subtile: [f32; 2],
-    /// Global animation clock in seconds (drives campfires, torches, shrines).
     pub time_s: f32,
     pub hero: Option<LegacyHeroInput>,
     pub monsters: Vec<LegacyMonsterInput>,
@@ -156,12 +143,32 @@ pub struct LegacyFrameInput {
     pub ground_items: Vec<LegacyGroundItemInput>,
     pub other_players: Vec<LegacyOtherPlayerInput>,
     pub missiles: Vec<LegacyMissileInput>,
+    pub overlays: Vec<LegacyOverlayInput>,
+}
+
+/// Presented classic viewport bounds and logical reference dimensions for UI alignment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LegacyUiViewport {
+    pub rect: [f32; 4],
+    pub ref_size: [f32; 2],
+    pub aspect: LegacyAspectMode,
+}
+
+impl LegacyUiViewport {
+    pub fn from_viewport(viewport: &LegacyViewport) -> Self {
+        Self {
+            rect: viewport.present_rect(),
+            ref_size: viewport.logical_ref_size(),
+            aspect: viewport.aspect,
+        }
+    }
 }
 
 /// Screen-space interactive picking bounds and anchors produced by one Legacy frame.
 #[derive(Clone, Debug)]
 pub struct LegacyFrameOutput {
     pub viewport: LegacyViewport,
+    pub ui_viewport: LegacyUiViewport,
     pub unit_bounds: Vec<(u64, [f32; 4])>,
     pub unit_name_anchors: Vec<(u64, [f32; 2])>,
     pub object_bounds: Vec<(u64, [f32; 4])>,
@@ -169,38 +176,6 @@ pub struct LegacyFrameOutput {
     pub stash_root: Option<(u64, [f32; 2])>,
     pub item_bounds: Vec<(u64, [f32; 4])>,
     pub player_bounds: Vec<(u32, [f32; 4])>,
-}
-
-#[derive(Clone, Debug)]
-struct ClassicLevelInfo {
-    level_type: u32,
-    act: u8,
-    is_indoor: bool,
-    ambient_light: u8,
-}
-
-#[derive(Clone, Debug)]
-struct ClassicMonsterDef {
-    code: String,
-    base_w: String,
-    equipment: Vec<(Component, String)>,
-}
-
-#[derive(Clone, Debug)]
-struct ClassicObjectDef {
-    token: String,
-    light_diameter: f32,
-    light_rgb: [f32; 3],
-    additive: bool,
-}
-
-#[derive(Clone, Debug)]
-struct ClassicMissileDef {
-    cel_file: String,
-    light_diameter: f32,
-    light_rgb: [f32; 3],
-    blend: LegacyBlendMode,
-    full_bright: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -217,6 +192,7 @@ struct CompositeCacheKey {
     weapon_class: String,
     equip_sig: String,
     palshift: Option<usize>,
+    exact_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -225,439 +201,13 @@ struct PresetAmbientObject {
     objects_record: i32,
     token: String,
     additive: bool,
-}
-
-struct ClassicTables {
-    levels: HashMap<u16, ClassicLevelInfo>,
-    levels_by_name: HashMap<String, u16>,
-    lvltypes: HashMap<u32, [Option<String>; 32]>,
-    lvlprest: HashMap<u32, LvlPrestEntry>,
-    monsters: HashMap<u32, ClassicMonsterDef>,
-    objects: HashMap<i32, ClassicObjectDef>,
-    missiles: HashMap<u16, ClassicMissileDef>,
-    skills_missile: HashMap<u16, u16>,
-    item_flippies: HashMap<String, String>,
-}
-
-impl ClassicTables {
-    fn load(gf: &GameFiles) -> Self {
-        let mut levels = HashMap::new();
-        let mut levels_by_name = HashMap::new();
-        if let Ok(bytes) = gf.read("data/global/excel/levels.txt") {
-            let text = String::from_utf8_lossy(&bytes);
-            let mut lines = text.lines();
-            if let Some(hdr) = lines.next() {
-                let cols: Vec<&str> = hdr.split('\t').collect();
-                let find = |name: &str| cols.iter().position(|h| h.eq_ignore_ascii_case(name));
-                let id_c = find("Id");
-                let name_c = find("LevelName");
-                let ltype_c = find("LevelType");
-                let act_c = find("Act");
-                let drlg_c = find("DrlgType");
-                let rain_c = find("Rain");
-                let intensity_c = find("Intensity");
-                for line in lines {
-                    let row: Vec<&str> = line.split('\t').collect();
-                    let Some(id) = id_c.and_then(|c| row.get(c)).and_then(|s| s.trim().parse::<u16>().ok()) else {
-                        continue;
-                    };
-                    let level_type = ltype_c
-                        .and_then(|c| row.get(c))
-                        .and_then(|s| s.trim().parse::<u32>().ok())
-                        .unwrap_or(1);
-                    let act = act_c
-                        .and_then(|c| row.get(c))
-                        .and_then(|s| s.trim().parse::<u8>().ok())
-                        .unwrap_or(0);
-                    let drlg_type = drlg_c
-                        .and_then(|c| row.get(c))
-                        .and_then(|s| s.trim().parse::<u8>().ok())
-                        .unwrap_or(1);
-                    let rain = rain_c
-                        .and_then(|c| row.get(c))
-                        .and_then(|s| s.trim().parse::<u8>().ok())
-                        .unwrap_or(0);
-                    let intensity = intensity_c
-                        .and_then(|c| row.get(c))
-                        .and_then(|s| s.trim().parse::<u8>().ok())
-                        .unwrap_or(0);
-                    // Maze dungeons (DrlgType == 1) and dark indoor presets without outdoor rain use low ambient.
-                    let is_town = matches!(id, 1 | 40 | 75 | 103 | 109);
-                    let is_indoor = !is_town && (drlg_type == 1 || (rain == 0 && intensity < 120));
-                    let ambient_light = if is_town {
-                        27
-                    } else if is_indoor {
-                        12
-                    } else {
-                        28
-                    };
-                    if let Some(name) = name_c.and_then(|c| row.get(c)).map(|s| s.trim()) {
-                        if !name.is_empty() {
-                            levels_by_name.insert(name.to_owned(), id);
-                        }
-                    }
-                    levels.insert(
-                        id,
-                        ClassicLevelInfo {
-                            level_type,
-                            act,
-                            is_indoor,
-                            ambient_light,
-                        },
-                    );
-                }
-            }
-        }
-
-        let lvltypes = gf
-            .read("data/global/excel/lvltypes.txt")
-            .map(|b| parse_lvltypes_table(&b))
-            .unwrap_or_default();
-        let lvlprest = gf
-            .read("data/global/excel/lvlprest.txt")
-            .map(|b| parse_lvlprest_table(&b))
-            .unwrap_or_default();
-
-        // Parse monstats2.txt (Id -> base_w + component default equipment codes).
-        let mut monstats2: HashMap<String, (String, Vec<(Component, String)>)> = HashMap::new();
-        if let Ok(bytes) = gf.read("data/global/excel/monstats2.txt") {
-            let text = String::from_utf8_lossy(&bytes);
-            let mut lines = text.lines();
-            if let Some(hdr) = lines.next() {
-                let cols: Vec<&str> = hdr.split('\t').collect();
-                let find = |name: &str| cols.iter().position(|h| h.eq_ignore_ascii_case(name));
-                let id_c = find("Id");
-                let basew_c = find("BaseW");
-                const COMP_COLS: [(Component, &str); 16] = [
-                    (Component::Hd, "HDv"),
-                    (Component::Tr, "TRv"),
-                    (Component::Lg, "LGv"),
-                    (Component::Ra, "Rav"),
-                    (Component::La, "Lav"),
-                    (Component::Rh, "RHv"),
-                    (Component::Lh, "LHv"),
-                    (Component::Sh, "SHv"),
-                    (Component::S1, "S1v"),
-                    (Component::S2, "S2v"),
-                    (Component::S3, "S3v"),
-                    (Component::S4, "S4v"),
-                    (Component::S5, "S5v"),
-                    (Component::S6, "S6v"),
-                    (Component::S7, "S7v"),
-                    (Component::S8, "S8v"),
-                ];
-                let comp_idx: Vec<(Component, Option<usize>)> =
-                    COMP_COLS.iter().map(|&(c, name)| (c, find(name))).collect();
-                for line in lines {
-                    let row: Vec<&str> = line.split('\t').collect();
-                    let Some(id) = id_c.and_then(|c| row.get(c)).map(|s| s.trim().to_ascii_lowercase()) else {
-                        continue;
-                    };
-                    if id.is_empty() {
-                        continue;
-                    }
-                    let base_w = basew_c
-                        .and_then(|c| row.get(c))
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .filter(|s| !s.is_empty() && s != "0")
-                        .unwrap_or_else(|| "hth".into());
-                    let mut equip = Vec::new();
-                    for &(comp, col_opt) in &comp_idx {
-                        let Some(col) = col_opt else { continue };
-                        let raw = row.get(col).copied().unwrap_or("").trim();
-                        if raw.is_empty() || raw == "0" {
-                            continue;
-                        }
-                        // Take first non-"nil" variant from comma-separated list (e.g. "axe,swd,clb").
-                        let chosen = raw
-                            .split(',')
-                            .map(|s| s.trim().trim_matches('"').to_ascii_lowercase())
-                            .find(|s| !s.is_empty() && s != "nil" && s != "0");
-                        if let Some(code) = chosen {
-                            equip.push((comp, code));
-                        }
-                    }
-                    monstats2.insert(id, (base_w, equip));
-                }
-            }
-        }
-
-        // Parse monstats.txt (*hcIdx -> Code + monstats2 linkage).
-        let mut monsters = HashMap::new();
-        if let Ok(bytes) = gf.read("data/global/excel/monstats.txt") {
-            let text = String::from_utf8_lossy(&bytes);
-            let mut lines = text.lines();
-            if let Some(hdr) = lines.next() {
-                let cols: Vec<&str> = hdr.split('\t').collect();
-                let find = |name: &str| cols.iter().position(|h| h.eq_ignore_ascii_case(name));
-                let idx_c = find("*hcIdx").or_else(|| find("hcIdx"));
-                let code_c = find("Code");
-                let ex_c = find("MonStatsEx");
-                for line in lines {
-                    let row: Vec<&str> = line.split('\t').collect();
-                    let Some(hc_idx) = idx_c.and_then(|c| row.get(c)).and_then(|s| s.trim().parse::<u32>().ok()) else {
-                        continue;
-                    };
-                    let code = code_c
-                        .and_then(|c| row.get(c))
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .unwrap_or_default();
-                    if code.is_empty() {
-                        continue;
-                    }
-                    let ex = ex_c
-                        .and_then(|c| row.get(c))
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .unwrap_or_default();
-                    let (base_w, equipment) = monstats2
-                        .get(&ex)
-                        .cloned()
-                        .unwrap_or_else(|| ("hth".into(), Vec::new()));
-                    monsters.insert(
-                        hc_idx,
-                        ClassicMonsterDef {
-                            code,
-                            base_w,
-                            equipment,
-                        },
-                    );
-                }
-            }
-        }
-
-        // Parse objects.txt (compiled record index -> Token + light properties).
-        let mut objects = HashMap::new();
-        if let Ok(bytes) = gf.read("data/global/excel/objects.txt") {
-            let text = String::from_utf8_lossy(&bytes);
-            let mut lines = text.lines();
-            if let Some(hdr) = lines.next() {
-                let cols: Vec<&str> = hdr.split('\t').collect();
-                let find = |name: &str| cols.iter().position(|h| h.eq_ignore_ascii_case(name));
-                let class_c = find("Class");
-                let token_c = find("Token");
-                let light_d_c = find("LightDiameter");
-                let light_r_c = find("LightR");
-                let light_g_c = find("LightG");
-                let light_b_c = find("LightB");
-                let trans_c = find("Trans");
-                let mut record_idx = 0i32;
-                for line in lines {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let row: Vec<&str> = line.split('\t').collect();
-                    if class_c
-                        .and_then(|c| row.get(c))
-                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("Expansion"))
-                    {
-                        continue;
-                    }
-                    let token = token_c
-                        .and_then(|c| row.get(c))
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .unwrap_or_default();
-                    let light_diameter = light_d_c
-                        .and_then(|c| row.get(c))
-                        .and_then(|s| s.trim().parse::<f32>().ok())
-                        .unwrap_or(0.0);
-                    let lr = light_r_c
-                        .and_then(|c| row.get(c))
-                        .and_then(|s| s.trim().parse::<f32>().ok())
-                        .unwrap_or(255.0);
-                    let lg = light_g_c
-                        .and_then(|c| row.get(c))
-                        .and_then(|s| s.trim().parse::<f32>().ok())
-                        .unwrap_or(220.0);
-                    let lb = light_b_c
-                        .and_then(|c| row.get(c))
-                        .and_then(|s| s.trim().parse::<f32>().ok())
-                        .unwrap_or(180.0);
-                    let max_c = lr.max(lg).max(lb).max(1.0);
-                    let light_rgb = [
-                        0.85 + 0.35 * (lr / max_c),
-                        0.85 + 0.35 * (lg / max_c),
-                        0.85 + 0.35 * (lb / max_c),
-                    ];
-                    let trans = trans_c
-                        .and_then(|c| row.get(c))
-                        .and_then(|s| s.trim().parse::<u8>().ok())
-                        .unwrap_or(0);
-                    let additive = trans == 1 || matches!(token.as_str(), "fl" | "fc" | "bf" | "tp");
-                    objects.insert(
-                        record_idx,
-                        ClassicObjectDef {
-                            token,
-                            light_diameter,
-                            light_rgb,
-                            additive,
-                        },
-                    );
-                    record_idx += 1;
-                }
-            }
-        }
-
-        // Parse missiles.txt (*ID -> CelFile, light, blend) + name -> id for skills.txt lookup.
-        let mut missiles = HashMap::new();
-        let mut missile_by_name: HashMap<String, u16> = HashMap::new();
-        if let Ok(bytes) = gf.read("data/global/excel/missiles.txt") {
-            let text = String::from_utf8_lossy(&bytes);
-            let mut lines = text.lines();
-            if let Some(hdr) = lines.next() {
-                let cols: Vec<&str> = hdr.split('\t').collect();
-                let find = |name: &str| cols.iter().position(|h| h.eq_ignore_ascii_case(name));
-                let id_c = find("*ID").or_else(|| find("Id"));
-                let name_c = find("Missile");
-                let cel_c = find("CelFile");
-                let light_c = find("Light");
-                let lr_c = find("Red");
-                let lg_c = find("Green");
-                let lb_c = find("Blue");
-                let trans_c = find("Trans");
-                for line in lines {
-                    let row: Vec<&str> = line.split('\t').collect();
-                    let Some(id) = id_c.and_then(|c| row.get(c)).and_then(|s| s.trim().parse::<u16>().ok()) else {
-                        continue;
-                    };
-                    if let Some(name) = name_c.and_then(|c| row.get(c)).map(|s| s.trim().to_ascii_lowercase()) {
-                        if !name.is_empty() {
-                            missile_by_name.insert(name, id);
-                        }
-                    }
-                    let cel_file = cel_c
-                        .and_then(|c| row.get(c))
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .filter(|s| !s.is_empty() && s != "null" && s != "0")
-                        .unwrap_or_default();
-                    let light_diameter = light_c
-                        .and_then(|c| row.get(c))
-                        .and_then(|s| s.trim().parse::<f32>().ok())
-                        .unwrap_or(0.0);
-                    let lr = lr_c
-                        .and_then(|c| row.get(c))
-                        .and_then(|s| s.trim().parse::<f32>().ok())
-                        .unwrap_or(255.0);
-                    let lg = lg_c
-                        .and_then(|c| row.get(c))
-                        .and_then(|s| s.trim().parse::<f32>().ok())
-                        .unwrap_or(200.0);
-                    let lb = lb_c
-                        .and_then(|c| row.get(c))
-                        .and_then(|s| s.trim().parse::<f32>().ok())
-                        .unwrap_or(140.0);
-                    let max_c = lr.max(lg).max(lb).max(1.0);
-                    let light_rgb = [
-                        0.85 + 0.35 * (lr / max_c),
-                        0.85 + 0.35 * (lg / max_c),
-                        0.85 + 0.35 * (lb / max_c),
-                    ];
-                    let trans = trans_c
-                        .and_then(|c| row.get(c))
-                        .and_then(|s| s.trim().parse::<u8>().ok())
-                        .unwrap_or(0);
-                    let (blend, full_bright) = match trans {
-                        1 => (LegacyBlendMode::Additive, true),
-                        2 => (LegacyBlendMode::Alpha50, true),
-                        3 => (LegacyBlendMode::Alpha75, true),
-                        _ if light_diameter > 0.0 => (LegacyBlendMode::Additive, true),
-                        _ => (LegacyBlendMode::Opaque, false),
-                    };
-                    missiles.insert(
-                        id,
-                        ClassicMissileDef {
-                            cel_file,
-                            light_diameter,
-                            light_rgb,
-                            blend,
-                            full_bright,
-                        },
-                    );
-                }
-            }
-        }
-
-        // Parse skills.txt (*Id -> cltmissile / srvmissile -> missile id) for live cast projectiles.
-        let mut skills_missile = HashMap::new();
-        if let Ok(bytes) = gf.read("data/global/excel/skills.txt") {
-            let text = String::from_utf8_lossy(&bytes);
-            let mut lines = text.lines();
-            if let Some(hdr) = lines.next() {
-                let cols: Vec<&str> = hdr.split('\t').collect();
-                let find = |name: &str| cols.iter().position(|h| h.eq_ignore_ascii_case(name));
-                let id_c = find("*Id").or_else(|| find("Id"));
-                let clt_c = find("cltmissile").or_else(|| find("cltmissilea"));
-                let srv_c = find("srvmissile").or_else(|| find("srvmissilea"));
-                for line in lines {
-                    let row: Vec<&str> = line.split('\t').collect();
-                    let Some(id) = id_c.and_then(|c| row.get(c)).and_then(|s| s.trim().parse::<u16>().ok()) else {
-                        continue;
-                    };
-                    let mname = clt_c
-                        .and_then(|c| row.get(c))
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            srv_c
-                                .and_then(|c| row.get(c))
-                                .map(|s| s.trim().to_ascii_lowercase())
-                                .filter(|s| !s.is_empty())
-                        });
-                    if let Some(name) = mname {
-                        if let Some(&mid) = missile_by_name.get(&name) {
-                            skills_missile.insert(id, mid);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Parse weapons.txt, armor.txt, misc.txt (code -> flippyfile) for ground item DC6 sprites.
-        let mut item_flippies = HashMap::new();
-        for table_path in [
-            "data/global/excel/weapons.txt",
-            "data/global/excel/armor.txt",
-            "data/global/excel/misc.txt",
-        ] {
-            if let Ok(bytes) = gf.read(table_path) {
-                let text = String::from_utf8_lossy(&bytes);
-                let mut lines = text.lines();
-                if let Some(hdr) = lines.next() {
-                    let cols: Vec<&str> = hdr.split('\t').collect();
-                    let find = |name: &str| cols.iter().position(|h| h.eq_ignore_ascii_case(name));
-                    let code_c = find("code");
-                    let flip_c = find("flippyfile");
-                    for line in lines {
-                        let row: Vec<&str> = line.split('\t').collect();
-                        let Some(code) = code_c.and_then(|c| row.get(c)).map(|s| s.trim().to_ascii_lowercase()) else {
-                            continue;
-                        };
-                        let Some(flip) = flip_c.and_then(|c| row.get(c)).map(|s| s.trim().to_ascii_lowercase()) else {
-                            continue;
-                        };
-                        if !code.is_empty() && !flip.is_empty() && flip != "0" {
-                            item_flippies.insert(code, flip);
-                        }
-                    }
-                }
-            }
-        }
-
-        Self {
-            levels,
-            levels_by_name,
-            lvltypes,
-            lvlprest,
-            monsters,
-            objects,
-            missiles,
-            skills_missile,
-            item_flippies,
-        }
-    }
+    draw_under: bool,
+    x_offset: i32,
+    y_offset: i32,
+    mode_def: ClassicObjectMode,
 }
 
 /// Resolves the classic 2-character hero class token (`am`, `so`, `ne`, `pa`, `ba`, `dz`, `ai`).
-/// Classes without classic COF assets (such as Warlock) gracefully map to `ne`.
 pub fn hero_class_token(class: u8) -> &'static str {
     match class {
         0 => "am",
@@ -704,14 +254,76 @@ pub fn monmode_code(mode: u8) -> &'static str {
     }
 }
 
+fn advance_hero_frame(mode: LegacyHeroMode, anim_time_s: f32, fps: f32, fpd: usize) -> usize {
+    let fpd = fpd.max(1);
+    match mode {
+        LegacyHeroMode::Dead => fpd.saturating_sub(1),
+        LegacyHeroMode::Death => ((anim_time_s.max(0.0) * fps) as usize).min(fpd - 1),
+        _ => ((anim_time_s.max(0.0) * fps) as usize) % fpd,
+    }
+}
+
+fn advance_object_frame(
+    mode_def: ClassicObjectMode,
+    anim_time_s: f32,
+    fallback_fps: f32,
+    fpd: usize,
+) -> usize {
+    let fpd = fpd.max(1);
+    let start = mode_def.start.min(fpd - 1);
+    let fps = match mode_def.frame_delta {
+        Some(0) => 0.0,
+        Some(delta) => 25.0 * (delta as f32) / 256.0,
+        None => fallback_fps,
+    };
+    if fps <= 0.0 {
+        return start;
+    }
+    let step = (anim_time_s.max(0.0) * fps) as usize;
+    if mode_def.cycle_anim {
+        (start + step) % fpd
+    } else {
+        (start + step).min(fpd - 1)
+    }
+}
+
+fn apply_pixel_offset(subtile: [f32; 2], x_offset: i32, y_offset: i32) -> (f32, f32) {
+    if x_offset == 0 && y_offset == 0 {
+        return (subtile[0], subtile[1]);
+    }
+    let (dx, dy) = iso_unproject(x_offset as f32, y_offset as f32);
+    (subtile[0] + dx, subtile[1] + dy)
+}
+
+fn resolve_anim_timing_from(animdata: &d2r_legacy::animdata::AnimData, cof_key: &str, cof: &Cof) -> (f32, usize) {
+    let cof_fpd = cof.frames_per_direction.max(1);
+    if let Some(rec) = animdata.get(cof_key) {
+        let fps = rec.fps();
+        if fps > 0.0 {
+            let fpd = if rec.frames_per_dir > 0 {
+                (rec.frames_per_dir as usize).min(cof_fpd)
+            } else {
+                cof_fpd
+            };
+            return (fps, fpd);
+        }
+    }
+    (cof.fps(), cof_fpd)
+}
+
+fn effective_monster_palshift(rank_palshift: Option<usize>, trans_lvl: u8) -> Option<usize> {
+    rank_palshift.or_else(|| (trans_lvl > 0).then_some(usize::from(trans_lvl)))
+}
+
 /// Live classic Diablo II 2D world renderer and GPU presentation owner.
 pub struct LegacyWorldView {
     gamefiles: &'static GameFiles,
     cache: Arc<LegacyAssetCache>,
     tables: ClassicTables,
     dt1_libraries: HashMap<(u32, u32), Arc<Dt1Library>>,
-    composites: HashMap<CompositeCacheKey, Option<CompositeActor>>,
+    composites: HashMap<CompositeCacheKey, Option<(CompositeActor, String)>>,
     sprites: HashMap<String, Option<CachedSprite>>,
+    item_palshifts: HashMap<(u8, u8), Arc<PalShift>>,
     tile_map: LegacyTileMap,
     preset_lights: Vec<LegacyLight>,
     preset_ambient_objects: Vec<PresetAmbientObject>,
@@ -721,8 +333,10 @@ pub struct LegacyWorldView {
     renderer: LegacyRenderer,
     emulation: LegacyEmulation,
     aspect: LegacyAspectMode,
+    aspect_override: Option<LegacyAspectMode>,
     blit: Option<(wgpu::TextureFormat, LegacyBlitPass)>,
     last_viewport: Option<LegacyViewport>,
+    last_ui_viewport: Option<LegacyUiViewport>,
 }
 
 impl LegacyWorldView {
@@ -743,6 +357,7 @@ impl LegacyWorldView {
             dt1_libraries: HashMap::new(),
             composites: HashMap::new(),
             sprites: HashMap::new(),
+            item_palshifts: HashMap::new(),
             tile_map: LegacyTileMap::new(),
             preset_lights: Vec::new(),
             preset_ambient_objects: Vec::new(),
@@ -752,8 +367,10 @@ impl LegacyWorldView {
             renderer: LegacyRenderer::new(config),
             emulation,
             aspect,
+            aspect_override: None,
             blit: None,
             last_viewport: None,
+            last_ui_viewport: None,
         })
     }
 
@@ -763,7 +380,18 @@ impl LegacyWorldView {
         let cfg = LegacyRenderConfig::from_options(&clamped);
         self.renderer.set_config(cfg);
         self.emulation = LegacyEmulation::from_option_str(&clamped.emulation);
-        self.aspect = aspect_from_env();
+        self.aspect = self.aspect_override.unwrap_or_else(aspect_from_env);
+    }
+
+    /// Overrides the active presentation aspect mode (`Pillarbox4x3` or `WidescreenFit`).
+    pub fn set_aspect(&mut self, aspect: LegacyAspectMode) {
+        self.aspect = aspect;
+        self.aspect_override = Some(aspect);
+    }
+
+    /// Returns the active presentation aspect mode.
+    pub fn aspect(&self) -> LegacyAspectMode {
+        self.aspect
     }
 
     /// Returns the most recently presented [`LegacyViewport`] for interactive 2D cursor picking.
@@ -771,9 +399,18 @@ impl LegacyWorldView {
         self.last_viewport
     }
 
+    /// Returns the most recently presented [`LegacyUiViewport`] for UI alignment.
+    pub fn last_ui_viewport(&self) -> Option<LegacyUiViewport> {
+        self.last_ui_viewport
+    }
+
     /// Computes a [`LegacyViewport`] for the active classic resolution and given swapchain extent.
     pub fn viewport_for(&self, dst_size: (u32, u32), camera_subtile: [f32; 2]) -> LegacyViewport {
-        let src_size = self.renderer.config().resolution.dimensions();
+        let src_size = self
+            .renderer
+            .config()
+            .resolution
+            .effective_size(dst_size, self.aspect);
         LegacyViewport::new(
             src_size,
             dst_size,
@@ -787,12 +424,76 @@ impl LegacyWorldView {
         self.tables.skills_missile.get(&skill_id).copied()
     }
 
+    /// Resolves equipped `(body_loc, item_code)` pairs into classic `(weapon_class, component_codes)`.
+    pub fn resolve_classic_worn_equipment(
+        &self,
+        class_id: u8,
+        items: &[(u8, String)],
+    ) -> (String, Vec<(Component, String)>) {
+        self.tables.resolve_classic_worn_equipment(class_id, items)
+    }
+
+    /// Resolves a `colors.txt` code (e.g. `"cred"`, `"dpur"`) to its classic `0..=20` index.
+    pub fn color_index(&self, code: &str) -> Option<u8> {
+        self.tables.color_index(code)
+    }
+
+    /// Computes the playback duration in seconds for a classic `overlay.txt` id, if its sprite exists.
+    pub fn overlay_duration_s(&mut self, overlay_id: u32) -> Option<f32> {
+        let def = self.tables.overlays.get(&overlay_id)?.clone();
+        let sprite = self.resolve_overlay_sprite(&def.filename)?;
+        let fpd = match sprite {
+            CachedSprite::Dcc(dcc) => dcc.frames_per_direction as usize,
+            CachedSprite::Dc6(dc6) => dc6.frames_per_direction as usize,
+        }
+        .max(1);
+        (def.fps > 0.0).then_some(fpd as f32 / def.fps)
+    }
+
     /// Number of tiles currently indexed in the spatially-chunked tile map.
     pub fn loaded_tile_count(&self) -> usize {
         self.tile_map.tile_count()
     }
 
-    /// Ensures the active act palette (`act1..act5/pal.pl2`) is loaded and cached.
+    fn resolve_anim_timing(&self, cof_key: &str, cof: &Cof) -> (f32, usize) {
+        resolve_anim_timing_from(&self.tables.animdata, cof_key, cof)
+    }
+
+    fn resolve_item_color_map(&self, pl2: &Pl2, color_idx: u8) -> Option<[u8; 256]> {
+        let idx = usize::from(color_idx);
+        self.tables
+            .item_colormaps
+            .as_ref()
+            .and_then(|table| table.get(idx))
+            .or_else(|| pl2.item_transform_map(idx))
+            .copied()
+    }
+
+    fn apply_component_colors(
+        &mut self,
+        comp: &mut CompositeActor,
+        act: u8,
+        pl2: &Pl2,
+        colors: &[(Component, u8)],
+    ) {
+        let act_clamped = act.min(4);
+        for &(slot, color_idx) in colors {
+            let key = (act_clamped, color_idx);
+            let ps = if let Some(existing) = self.item_palshifts.get(&key) {
+                Arc::clone(existing)
+            } else if let Some(table) = self.resolve_item_color_map(pl2, color_idx) {
+                let arc = Arc::new(PalShift {
+                    tables: vec![table],
+                });
+                self.item_palshifts.insert(key, Arc::clone(&arc));
+                arc
+            } else {
+                continue;
+            };
+            comp.set_layer_palshift(slot, ps, 0);
+        }
+    }
+
     fn ensure_act_palette(&mut self, act: u8) -> Result<Arc<Pl2>, String> {
         let act_clamped = act.min(4);
         if self.loaded_act == Some(act_clamped) {
@@ -851,8 +552,7 @@ impl LegacyWorldView {
         }
     }
 
-    /// Loads every preset DS1 room and wilderness outdoor room of `plan` into the spatial chunk
-    /// store at exact act tile coordinates.
+    /// Loads every preset DS1 room and wilderness outdoor room of `plan` into the spatial chunk store.
     pub fn load_map_plan(&mut self, plan: &MapPlan, plan_levels: &[(String, [i64; 4])]) {
         let t0 = std::time::Instant::now();
         self.tile_map.clear();
@@ -888,7 +588,6 @@ impl LegacyWorldView {
             default_ltype
         };
 
-        // 1. Preset DS1 pieces (towns, shrines, waypoints, quest areas, mazes).
         for (piece_idx, piece) in plan.pieces.iter().enumerate() {
             let def = u32::from(piece.def);
             let Some(entry) = self.tables.lvlprest.get(&def).cloned() else {
@@ -924,7 +623,6 @@ impl LegacyWorldView {
                 .add_ds1_room(&room, &lib, origin[0] + px, origin[1] + py, seed);
         }
 
-        // 2. Wilderness / outdoor rooms (8x8 owned tiles inside 9x9 grids).
         for (ri, room) in plan.wild.rooms.iter().enumerate() {
             if room.floor.len() != 81 || room.wall.len() != 81 || room.tile_type.len() != 81 {
                 continue;
@@ -962,7 +660,6 @@ impl LegacyWorldView {
             }
         }
 
-        // 3. Static preset lights & ambient town flames/braziers from DS1 preset units.
         for unit in &plan.preset_units {
             if unit.unit_type != 2 {
                 continue;
@@ -975,11 +672,12 @@ impl LegacyWorldView {
             };
             let act_sx = (origin[0] * 5 + unit.subtile[0]) as f32;
             let act_sy = (origin[1] * 5 + unit.subtile[1]) as f32;
-            if obj_def.light_diameter > 0.0 {
+            let light_d = obj_def.light_diameter_for_mode(0);
+            if light_d > 0.0 {
                 self.preset_lights.push(LegacyLight {
                     world_x: act_sx,
                     world_y: act_sy,
-                    radius_subtiles: (obj_def.light_diameter * 0.9).clamp(6.0, 24.0),
+                    radius_subtiles: (light_d * 0.9).clamp(6.0, 24.0),
                     intensity: 0.95,
                     tint_rgb: obj_def.light_rgb,
                 });
@@ -990,6 +688,10 @@ impl LegacyWorldView {
                     objects_record: rec,
                     token: obj_def.token.clone(),
                     additive: obj_def.additive,
+                    draw_under: obj_def.draw_under_for_mode(0),
+                    x_offset: obj_def.x_offset,
+                    y_offset: obj_def.y_offset,
+                    mode_def: obj_def.mode_def(0),
                 });
             }
         }
@@ -1015,7 +717,8 @@ impl LegacyWorldView {
         weapon_class: &str,
         equipment: &[(Component, String)],
         palshift: Option<usize>,
-    ) -> Option<CompositeActor> {
+        exact_only: bool,
+    ) -> Option<(CompositeActor, String)> {
         let mut equip_sig = String::new();
         for (c, code) in equipment {
             equip_sig.push_str(c.code());
@@ -1030,6 +733,7 @@ impl LegacyWorldView {
             weapon_class: weapon_class.to_ascii_lowercase(),
             equip_sig,
             palshift,
+            exact_only,
         };
         if let Some(cached) = self.composites.get(&key) {
             return cached.clone();
@@ -1041,11 +745,13 @@ impl LegacyWorldView {
             &key.weapon_class,
             equipment,
             palshift,
+            exact_only,
         );
         self.composites.insert(key, loaded.clone());
         loaded
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_composite_uncached(
         &self,
         category: &str,
@@ -1054,17 +760,22 @@ impl LegacyWorldView {
         weapon_class: &str,
         equipment: &[(Component, String)],
         palshift: Option<usize>,
-    ) -> Option<CompositeActor> {
-        // Fallback chain of (mode, weapon_class) pairs so missing animation variants still render cleanly.
-        let candidates: [(&str, &str); 5] = [
+        exact_only: bool,
+    ) -> Option<(CompositeActor, String)> {
+        let all_candidates: [(&str, &str); 5] = [
             (mode, weapon_class),
             (mode, "hth"),
             ("nu", weapon_class),
             ("nu", "hth"),
             ("tn", "hth"),
         ];
+        let candidates = if exact_only {
+            &all_candidates[..1]
+        } else {
+            &all_candidates[..]
+        };
         let mut resolved = None;
-        for &(md, wc) in &candidates {
+        for &(md, wc) in candidates {
             let cof_path = format!("data/global/{category}/{token}/cof/{token}{md}{wc}.cof");
             if self.cache.is_known_missing(&cof_path) {
                 continue;
@@ -1079,6 +790,7 @@ impl LegacyWorldView {
             }
         }
         let (cof, md, wc) = resolved?;
+        let cof_key = format!("{token}{md}{wc}");
         let mut actor = CompositeActor::new(Arc::clone(&cof));
 
         for layer in &cof.layers {
@@ -1135,7 +847,7 @@ impl LegacyWorldView {
                 }
             }
         }
-        Some(actor)
+        Some((actor, cof_key))
     }
 
     fn load_sprite_cached(&mut self, path: &str) -> Option<CachedSprite> {
@@ -1157,41 +869,105 @@ impl LegacyWorldView {
         result
     }
 
-    fn resolve_object_sprite(&mut self, token: &str, mode: u8, additive: bool) -> Option<LegacyActorSprite> {
-        if token.is_empty() {
-            return None;
-        }
-        let md = match mode {
-            1 => "op",
-            2 => "on",
-            _ => "nu",
+    fn try_object_single_layer(
+        &mut self,
+        token: &str,
+        md: &str,
+        additive: bool,
+    ) -> Option<LegacyActorSprite> {
+        let blend = if additive {
+            LegacyBlendMode::Additive
+        } else {
+            LegacyBlendMode::Opaque
         };
-        // First try full COF composite under data/global/objects/<tok>/.
-        if let Some(comp) = self.load_composite_cached("objects", token, md, "hth", &[], None) {
-            return Some(LegacyActorSprite::Composite {
-                actor: comp,
-                direction: 0,
-                frame: 0,
-            });
-        }
-        // Fallback: single-layer TR DCC (e.g. campfire flame fltrlitnuhth.dcc).
-        for try_md in [md, "nu", "on"] {
-            let dcc_path = format!("data/global/objects/{token}/tr/{token}trlit{try_md}hth.dcc");
+        for comp in ["tr", "s1", "s2", "s3", "s4", "s5"] {
+            let dcc_path = format!("data/global/objects/{token}/{comp}/{token}{comp}lit{md}hth.dcc");
             if let Some(CachedSprite::Dcc(dcc)) = self.load_sprite_cached(&dcc_path) {
                 return Some(LegacyActorSprite::Dcc {
                     sprite: dcc,
                     direction: 0,
                     frame: 0,
                     palshift: None,
-                    blend: if additive {
-                        LegacyBlendMode::Additive
-                    } else {
-                        LegacyBlendMode::Opaque
-                    },
+                    blend,
+                });
+            }
+            let dc6_path = format!("data/global/objects/{token}/{comp}/{token}{comp}lit{md}hth.dc6");
+            if let Some(CachedSprite::Dc6(dc6)) = self.load_sprite_cached(&dc6_path) {
+                return Some(LegacyActorSprite::Dc6 {
+                    sprite: dc6,
+                    direction: 0,
+                    frame: 0,
+                    palshift: None,
+                    blend,
                 });
             }
         }
         None
+    }
+
+    fn resolve_object_sprite(
+        &mut self,
+        token: &str,
+        mode: u8,
+        additive: bool,
+    ) -> Option<(LegacyActorSprite, Option<String>)> {
+        if token.is_empty() {
+            return None;
+        }
+        let md = object_mode_code(mode);
+        if let Some((comp, cof_key)) =
+            self.load_composite_cached("objects", token, md, "hth", &[], None, true)
+        {
+            return Some((
+                LegacyActorSprite::Composite {
+                    actor: comp,
+                    direction: 0,
+                    frame: 0,
+                },
+                Some(cof_key),
+            ));
+        }
+        if let Some(sprite) = self.try_object_single_layer(token, md, additive) {
+            return Some((sprite, None));
+        }
+        for fallback_md in ["nu", "on"] {
+            if fallback_md == md {
+                continue;
+            }
+            if let Some((comp, cof_key)) =
+                self.load_composite_cached("objects", token, fallback_md, "hth", &[], None, true)
+            {
+                return Some((
+                    LegacyActorSprite::Composite {
+                        actor: comp,
+                        direction: 0,
+                        frame: 0,
+                    },
+                    Some(cof_key),
+                ));
+            }
+        }
+        for fallback_md in ["nu", "on"] {
+            if fallback_md == md {
+                continue;
+            }
+            if let Some(sprite) = self.try_object_single_layer(token, fallback_md, additive) {
+                return Some((sprite, None));
+            }
+        }
+        None
+    }
+
+    fn resolve_overlay_sprite(&mut self, filename: &str) -> Option<CachedSprite> {
+        if filename.is_empty() {
+            return None;
+        }
+        let dcc_path = format!("data/global/overlays/{filename}.dcc");
+        if let Some(s) = self.load_sprite_cached(&dcc_path) {
+            return Some(s);
+        }
+        let dc6_path = format!("data/global/overlays/{filename}.dc6");
+        self.load_sprite_cached(&dc6_path)
     }
 
     fn resolve_missile_sprite(&mut self, cel_file: &str) -> Option<CachedSprite> {
@@ -1206,27 +982,55 @@ impl LegacyWorldView {
         self.load_sprite_cached(&dc6_path)
     }
 
-    fn resolve_ground_item_sprite(&mut self, code: &str, is_gold: bool) -> Option<Arc<Dc6>> {
-        let code_lc = code.to_ascii_lowercase();
+    fn resolve_ground_item_sprite(
+        &mut self,
+        item: &LegacyGroundItemInput,
+    ) -> (Option<Arc<Dc6>>, Option<u8>) {
+        let quality_def = match (item.quality, item.quality_row) {
+            (Some(5), Some(row)) => self.tables.set_items.get(&row).cloned(),
+            (Some(7), Some(row)) => self.tables.unique_items.get(&row).cloned(),
+            _ => None,
+        };
+        let color_idx = item.transform_color.or_else(|| {
+            quality_def
+                .as_ref()
+                .and_then(|d| d.inv_transform.or(d.chr_transform))
+        });
+
+        if let Some(flip) = quality_def.as_ref().and_then(|d| d.flippyfile.as_deref()) {
+            let path = format!("data/global/items/{flip}.dc6");
+            if let Some(CachedSprite::Dc6(dc6)) = self.load_sprite_cached(&path) {
+                return (Some(dc6), color_idx);
+            }
+        }
+
+        let code_lc = item.code.to_ascii_lowercase();
         let flip = self
             .tables
             .item_flippies
             .get(&code_lc)
             .cloned()
-            .unwrap_or_else(|| if is_gold { "flpgld".into() } else { "flpbox".into() });
+            .unwrap_or_else(|| {
+                if item.is_gold {
+                    "flpgld".into()
+                } else {
+                    "flpbox".into()
+                }
+            });
         let path = format!("data/global/items/{flip}.dc6");
         if let Some(CachedSprite::Dc6(dc6)) = self.load_sprite_cached(&path) {
-            return Some(dc6);
+            return (Some(dc6), color_idx);
         }
-        let fallback = if is_gold {
+        let fallback = if item.is_gold {
             "data/global/items/flpgld.dc6"
         } else {
             "data/global/items/flpbox.dc6"
         };
-        match self.load_sprite_cached(fallback) {
+        let dc6 = match self.load_sprite_cached(fallback) {
             Some(CachedSprite::Dc6(dc6)) => Some(dc6),
             _ => None,
-        }
+        };
+        (dc6, color_idx)
     }
 
     /// Renders one complete classic 2D frame on CPU and presents it onto `swap` via [`LegacyBlitPass`].
@@ -1241,19 +1045,34 @@ impl LegacyWorldView {
         let pl2 = self.ensure_act_palette(input.act)?;
 
         let swap_size = (swap.width(), swap.height());
-        let viewport = self.viewport_for(swap_size, input.camera_subtile);
+        let src_size = self.renderer.set_effective_resolution(swap_size, self.aspect);
+        let viewport = LegacyViewport::new(
+            src_size,
+            swap_size,
+            self.aspect,
+            (input.camera_subtile[0], input.camera_subtile[1]),
+        );
+        let ui_viewport = LegacyUiViewport::from_viewport(&viewport);
         self.last_viewport = Some(viewport);
+        self.last_ui_viewport = Some(ui_viewport);
 
-        let ambient_light = input
+        let (ambient_light, ambient_tint) = input
             .level_id
             .and_then(|id| self.tables.levels.get(&id))
-            .map_or(22, |info| info.ambient_light);
+            .map_or((22, [1.0, 1.0, 1.0]), |info| {
+                (info.ambient_light, info.ambient_tint)
+            });
 
         let mut actors: Vec<LegacyActor> = Vec::with_capacity(
-            1 + input.monsters.len() + input.objects.len() + input.ground_items.len() + input.other_players.len(),
+            1 + input.monsters.len()
+                + input.objects.len()
+                + input.ground_items.len()
+                + input.other_players.len(),
         );
+        let mut overlays: Vec<LegacyOverlay> = Vec::with_capacity(input.overlays.len());
         let mut missiles: Vec<LegacyMissile> = Vec::with_capacity(input.missiles.len() + 8);
-        let mut lights: Vec<LegacyLight> = Vec::with_capacity(self.preset_lights.len() + 8);
+        let mut lights: Vec<LegacyLight> =
+            Vec::with_capacity(self.preset_lights.len() + input.overlays.len() + 8);
         lights.extend_from_slice(&self.preset_lights);
 
         let mut unit_bounds = Vec::with_capacity(input.monsters.len());
@@ -1264,7 +1083,6 @@ impl LegacyWorldView {
         let mut item_bounds = Vec::with_capacity(input.ground_items.len());
         let mut player_bounds = Vec::with_capacity(input.other_players.len());
 
-        // 1. Local hero + player light radius.
         let mut hero_pos = None;
         if let Some(hero) = &input.hero {
             hero_pos = Some((hero.subtile[0], hero.subtile[1]));
@@ -1277,43 +1095,67 @@ impl LegacyWorldView {
             });
             let tok = hero_class_token(hero.class);
             let (def_wc, def_eq) = hero_default_weapon(hero.class);
+            let use_defaults = hero.weapon_class.is_empty() && hero.equipment.is_empty();
             let wc = if hero.weapon_class.is_empty() {
                 def_wc
             } else {
                 hero.weapon_class.as_str()
             };
-            let equip: Vec<(Component, String)> = if hero.equipment.is_empty() {
-                def_eq.iter().map(|&(c, s)| (c, s.to_owned())).collect()
+            let equip_owned: Vec<(Component, String)>;
+            let equip: &[(Component, String)] = if use_defaults {
+                equip_owned = def_eq.iter().map(|&(c, s)| (c, s.to_owned())).collect();
+                &equip_owned
             } else {
-                hero.equipment.clone()
+                &hero.equipment
             };
-            if let Some(comp) = self.load_composite_cached("chars", tok, hero.mode.code(), wc, &equip, None) {
+            if let Some((mut comp, cof_key)) =
+                self.load_composite_cached("chars", tok, hero.mode.code(), wc, equip, None, false)
+            {
+                if !hero.component_colors.is_empty() {
+                    self.apply_component_colors(&mut comp, input.act, &pl2, &hero.component_colors);
+                }
                 let dir = classic_dir_to_dcc(hero.dir64, comp.cof.directions);
-                let fpd = comp.cof.frames_per_direction.max(1);
-                let frame = ((hero.anim_time_s.max(0.0) * comp.cof.fps()) as usize) % fpd;
-                actors.push(LegacyActor {
-                    world_x: hero.subtile[0],
-                    world_y: hero.subtile[1],
-                    sprite: LegacyActorSprite::Composite {
+                let (fps, fpd) = self.resolve_anim_timing(&cof_key, &comp.cof);
+                let frame = advance_hero_frame(hero.mode, hero.anim_time_s, fps, fpd);
+                let mut actor = LegacyActor::new(
+                    hero.subtile[0],
+                    hero.subtile[1],
+                    LegacyActorSprite::Composite {
                         actor: comp,
                         direction: dir,
                         frame,
                     },
-                    cast_shadow: !matches!(hero.mode, LegacyHeroMode::Dead),
-                    selected: false,
-                });
+                );
+                actor.cast_shadow = !matches!(hero.mode, LegacyHeroMode::Dead);
+                actors.push(actor);
             }
         }
 
-        // 2. Other players.
         for peer in &input.other_players {
             let tok = hero_class_token(peer.class);
             let (def_wc, def_eq) = hero_default_weapon(peer.class);
-            let equip: Vec<(Component, String)> = def_eq.iter().map(|&(c, s)| (c, s.to_owned())).collect();
-            if let Some(comp) = self.load_composite_cached("chars", tok, peer.mode.code(), def_wc, &equip, None) {
+            let use_defaults = peer.weapon_class.is_empty() && peer.equipment.is_empty();
+            let wc = if peer.weapon_class.is_empty() {
+                def_wc
+            } else {
+                peer.weapon_class.as_str()
+            };
+            let equip_owned: Vec<(Component, String)>;
+            let equip: &[(Component, String)] = if use_defaults {
+                equip_owned = def_eq.iter().map(|&(c, s)| (c, s.to_owned())).collect();
+                &equip_owned
+            } else {
+                &peer.equipment
+            };
+            if let Some((mut comp, cof_key)) =
+                self.load_composite_cached("chars", tok, peer.mode.code(), wc, equip, None, false)
+            {
+                if !peer.component_colors.is_empty() {
+                    self.apply_component_colors(&mut comp, input.act, &pl2, &peer.component_colors);
+                }
                 let dir = classic_dir_to_dcc(peer.dir64, comp.cof.directions);
-                let fpd = comp.cof.frames_per_direction.max(1);
-                let frame = ((peer.anim_time_s.max(0.0) * comp.cof.fps()) as usize) % fpd;
+                let (fps, fpd) = self.resolve_anim_timing(&cof_key, &comp.cof);
+                let frame = advance_hero_frame(peer.mode, peer.anim_time_s, fps, fpd);
                 let sprite = LegacyActorSprite::Composite {
                     actor: comp,
                     direction: dir,
@@ -1325,38 +1167,35 @@ impl LegacyWorldView {
                         viewport.world_box_to_screen(peer.subtile[0], peer.subtile[1], rel),
                     ));
                 }
-                actors.push(LegacyActor {
-                    world_x: peer.subtile[0],
-                    world_y: peer.subtile[1],
-                    sprite,
-                    cast_shadow: !matches!(peer.mode, LegacyHeroMode::Dead),
-                    selected: false,
-                });
+                let mut actor = LegacyActor::new(peer.subtile[0], peer.subtile[1], sprite);
+                actor.cast_shadow = !matches!(peer.mode, LegacyHeroMode::Dead);
+                actors.push(actor);
             }
         }
 
-        // 3. Monsters & Town NPCs.
         for mob in &input.monsters {
             let Some(def) = self.tables.monsters.get(&mob.class_id).cloned() else {
                 continue;
             };
             let md = monmode_code(mob.mode);
-            if let Some(comp) = self.load_composite_cached(
+            let palshift = effective_monster_palshift(mob.palshift, def.trans_lvl);
+            if let Some((comp, cof_key)) = self.load_composite_cached(
                 "monsters",
                 &def.code,
                 md,
                 &def.base_w,
                 &def.equipment,
-                mob.palshift,
+                palshift,
+                false,
             ) {
                 let dir = classic_dir_to_dcc(mob.dir64, comp.cof.directions);
-                let fpd = comp.cof.frames_per_direction.max(1);
+                let (fps, fpd) = self.resolve_anim_timing(&cof_key, &comp.cof);
                 let frame = if mob.mode == 12 {
                     fpd.saturating_sub(1)
                 } else if mob.mode == 0 {
-                    ((mob.anim_time_s.max(0.0) * comp.cof.fps()) as usize).min(fpd - 1)
+                    ((mob.anim_time_s.max(0.0) * fps) as usize).min(fpd - 1)
                 } else {
-                    ((mob.anim_time_s.max(0.0) * comp.cof.fps()) as usize) % fpd
+                    ((mob.anim_time_s.max(0.0) * fps) as usize) % fpd
                 };
                 let sprite = LegacyActorSprite::Composite {
                     actor: comp,
@@ -1366,30 +1205,24 @@ impl LegacyWorldView {
                 let rel = sprite.sprite_bounds().unwrap_or([-18, -56, 18, 4]);
                 let rect = viewport.world_box_to_screen(mob.subtile[0], mob.subtile[1], rel);
                 unit_bounds.push((mob.supplier_key, rect));
-                unit_name_anchors.push((
-                    mob.supplier_key,
-                    [rect[0] + rect[2] * 0.5, rect[1]],
-                ));
-                actors.push(LegacyActor {
-                    world_x: mob.subtile[0],
-                    world_y: mob.subtile[1],
-                    sprite,
-                    cast_shadow: mob.mode != 12,
-                    selected: mob.selected,
-                });
+                unit_name_anchors.push((mob.supplier_key, [rect[0] + rect[2] * 0.5, rect[1]]));
+                let mut actor = LegacyActor::new(mob.subtile[0], mob.subtile[1], sprite);
+                actor.cast_shadow = mob.mode != 12;
+                actor.selected = mob.selected;
+                actors.push(actor);
             }
         }
 
-        // 4. Server Objects (stash, waypoint, chests, shrines, doors, portals, campfires).
         for obj in &input.objects {
             let Some(def) = self.tables.objects.get(&obj.objects_record).cloned() else {
                 continue;
             };
-            if def.light_diameter > 0.0 {
+            let light_d = def.light_diameter_for_mode(obj.mode);
+            if light_d > 0.0 {
                 lights.push(LegacyLight {
                     world_x: obj.subtile[0],
                     world_y: obj.subtile[1],
-                    radius_subtiles: (def.light_diameter * 0.9).clamp(6.0, 24.0),
+                    radius_subtiles: (light_d * 0.9).clamp(6.0, 24.0),
                     intensity: 0.95,
                     tint_rgb: def.light_rgb,
                 });
@@ -1399,52 +1232,91 @@ impl LegacyWorldView {
             if obj.objects_record == 267 {
                 stash_root = Some((obj.supplier_key, [root_x, root_y]));
             }
-            if let Some(mut sprite) = self.resolve_object_sprite(&def.token, obj.mode, def.additive) {
+            let mode_def = def.mode_def(obj.mode);
+            let draw_under = def.draw_under_for_mode(obj.mode);
+            let (wx, wy) = apply_pixel_offset(obj.subtile, def.x_offset, def.y_offset);
+
+            if let Some((mut sprite, cof_key)) =
+                self.resolve_object_sprite(&def.token, obj.mode, def.additive)
+            {
                 match &mut sprite {
                     LegacyActorSprite::Composite { actor, frame, .. } => {
-                        let fpd = actor.cof.frames_per_direction.max(1);
-                        *frame = ((obj.anim_time_s.max(0.0) * actor.cof.fps()) as usize) % fpd;
+                        let (fallback_fps, fpd) = cof_key
+                            .as_deref()
+                            .map_or_else(|| (actor.cof.fps(), actor.cof.frames_per_direction.max(1)), |k| {
+                                self.resolve_anim_timing(k, &actor.cof)
+                            });
+                        *frame = advance_object_frame(mode_def, obj.anim_time_s, fallback_fps, fpd);
                     }
-                    LegacyActorSprite::Dcc { sprite: dcc, frame, .. } => {
+                    LegacyActorSprite::Dcc {
+                        sprite: dcc, frame, ..
+                    } => {
                         let fpd = (dcc.frames_per_direction as usize).max(1);
-                        *frame = ((obj.anim_time_s.max(0.0) * 16.0) as usize) % fpd;
+                        *frame = advance_object_frame(mode_def, obj.anim_time_s, 16.0, fpd);
                     }
-                    LegacyActorSprite::Dc6 { sprite: dc6, frame, .. } => {
+                    LegacyActorSprite::Dc6 {
+                        sprite: dc6, frame, ..
+                    } => {
                         let fpd = (dc6.frames_per_direction as usize).max(1);
-                        *frame = ((obj.anim_time_s.max(0.0) * 16.0) as usize) % fpd;
+                        *frame = advance_object_frame(mode_def, obj.anim_time_s, 16.0, fpd);
                     }
                 }
                 let rel = sprite.sprite_bounds().unwrap_or([-24, -48, 24, 12]);
                 object_bounds.push((
                     obj.supplier_key,
-                    viewport.world_box_to_screen(obj.subtile[0], obj.subtile[1], rel),
+                    viewport.world_box_to_screen(wx, wy, rel),
                 ));
                 if def.additive {
-                    if let LegacyActorSprite::Dcc { sprite: dcc, direction, frame, .. } = sprite {
-                        missiles.push(LegacyMissile {
-                            world_x: obj.subtile[0],
-                            world_y: obj.subtile[1],
-                            z_px: 0,
-                            sprite: LegacyMissileSprite::Dcc {
-                                sprite: dcc,
-                                direction,
-                                frame,
-                            },
-                            blend: LegacyBlendMode::Additive,
-                            full_bright: true,
-                        });
-                        continue;
+                    match sprite {
+                        LegacyActorSprite::Dcc {
+                            sprite: dcc,
+                            direction,
+                            frame,
+                            ..
+                        } => {
+                            missiles.push(LegacyMissile {
+                                world_x: wx,
+                                world_y: wy,
+                                z_px: 0,
+                                sprite: LegacyMissileSprite::Dcc {
+                                    sprite: dcc,
+                                    direction,
+                                    frame,
+                                },
+                                blend: LegacyBlendMode::Additive,
+                                full_bright: true,
+                            });
+                            continue;
+                        }
+                        LegacyActorSprite::Dc6 {
+                            sprite: dc6,
+                            direction,
+                            frame,
+                            ..
+                        } => {
+                            missiles.push(LegacyMissile {
+                                world_x: wx,
+                                world_y: wy,
+                                z_px: 0,
+                                sprite: LegacyMissileSprite::Dc6 {
+                                    sprite: dc6,
+                                    direction,
+                                    frame,
+                                },
+                                blend: LegacyBlendMode::Additive,
+                                full_bright: true,
+                            });
+                            continue;
+                        }
+                        LegacyActorSprite::Composite { .. } => {}
                     }
                 }
-                actors.push(LegacyActor {
-                    world_x: obj.subtile[0],
-                    world_y: obj.subtile[1],
-                    sprite,
-                    cast_shadow: !def.additive,
-                    selected: obj.selected,
-                });
+                let mut actor = LegacyActor::new(wx, wy, sprite);
+                actor.cast_shadow = !def.additive && !draw_under;
+                actor.selected = obj.selected;
+                actor.draw_under = draw_under;
+                actors.push(actor);
             } else {
-                // Still publish pickable object bounds even for light-only / tile-baked objects (e.g. town waypoint pad).
                 object_bounds.push((
                     obj.supplier_key,
                     viewport.world_box_to_screen(obj.subtile[0], obj.subtile[1], [-24, -36, 24, 12]),
@@ -1452,7 +1324,6 @@ impl LegacyWorldView {
             }
         }
 
-        // 4b. Static ambient preset flames (campfires/braziers) not already provided as live server objects.
         let preset_ambients = self.preset_ambient_objects.clone();
         for amb in &preset_ambients {
             let duplicated = input.objects.iter().any(|o| {
@@ -1463,15 +1334,20 @@ impl LegacyWorldView {
             if duplicated {
                 continue;
             }
-            if let Some(mut sprite) = self.resolve_object_sprite(&amb.token, 0, amb.additive) {
+            let (wx, wy) = apply_pixel_offset(amb.subtile, amb.x_offset, amb.y_offset);
+            if let Some((mut sprite, cof_key)) =
+                self.resolve_object_sprite(&amb.token, 0, amb.additive)
+            {
                 match &mut sprite {
-                    LegacyActorSprite::Dcc { sprite: dcc, frame, .. } => {
+                    LegacyActorSprite::Dcc {
+                        sprite: dcc, frame, ..
+                    } => {
                         let fpd = (dcc.frames_per_direction as usize).max(1);
-                        *frame = ((input.time_s.max(0.0) * 16.0) as usize) % fpd;
+                        *frame = advance_object_frame(amb.mode_def, input.time_s, 16.0, fpd);
                         if amb.additive {
                             missiles.push(LegacyMissile {
-                                world_x: amb.subtile[0],
-                                world_y: amb.subtile[1],
+                                world_x: wx,
+                                world_y: wy,
                                 z_px: 0,
                                 sprite: LegacyMissileSprite::Dcc {
                                     sprite: Arc::clone(dcc),
@@ -1484,25 +1360,46 @@ impl LegacyWorldView {
                             continue;
                         }
                     }
-                    LegacyActorSprite::Composite { actor, frame, .. } => {
-                        let fpd = actor.cof.frames_per_direction.max(1);
-                        *frame = ((input.time_s.max(0.0) * actor.cof.fps()) as usize) % fpd;
+                    LegacyActorSprite::Dc6 {
+                        sprite: dc6, frame, ..
+                    } => {
+                        let fpd = (dc6.frames_per_direction as usize).max(1);
+                        *frame = advance_object_frame(amb.mode_def, input.time_s, 16.0, fpd);
+                        if amb.additive {
+                            missiles.push(LegacyMissile {
+                                world_x: wx,
+                                world_y: wy,
+                                z_px: 0,
+                                sprite: LegacyMissileSprite::Dc6 {
+                                    sprite: Arc::clone(dc6),
+                                    direction: 0,
+                                    frame: *frame,
+                                },
+                                blend: LegacyBlendMode::Additive,
+                                full_bright: true,
+                            });
+                            continue;
+                        }
                     }
-                    _ => {}
+                    LegacyActorSprite::Composite { actor, frame, .. } => {
+                        let (fallback_fps, fpd) = cof_key
+                            .as_deref()
+                            .map_or_else(|| (actor.cof.fps(), actor.cof.frames_per_direction.max(1)), |k| {
+                                self.resolve_anim_timing(k, &actor.cof)
+                            });
+                        *frame = advance_object_frame(amb.mode_def, input.time_s, fallback_fps, fpd);
+                    }
                 }
-                actors.push(LegacyActor {
-                    world_x: amb.subtile[0],
-                    world_y: amb.subtile[1],
-                    sprite,
-                    cast_shadow: false,
-                    selected: false,
-                });
+                let mut actor = LegacyActor::new(wx, wy, sprite);
+                actor.cast_shadow = false;
+                actor.draw_under = amb.draw_under;
+                actors.push(actor);
             }
         }
 
-        // 5. Ground items.
         for item in &input.ground_items {
-            if let Some(dc6) = self.resolve_ground_item_sprite(&item.code, item.is_gold) {
+            let (dc6_opt, color_idx) = self.resolve_ground_item_sprite(item);
+            if let Some(dc6) = dc6_opt {
                 let frame = (dc6.frames_per_direction as usize).saturating_sub(1);
                 let sprite = LegacyActorSprite::Dc6 {
                     sprite: dc6,
@@ -1516,13 +1413,10 @@ impl LegacyWorldView {
                     item.supplier_key,
                     viewport.world_box_to_screen(item.subtile[0], item.subtile[1], rel),
                 ));
-                actors.push(LegacyActor {
-                    world_x: item.subtile[0],
-                    world_y: item.subtile[1],
-                    sprite,
-                    cast_shadow: false,
-                    selected: false,
-                });
+                let mut actor = LegacyActor::new(item.subtile[0], item.subtile[1], sprite);
+                actor.cast_shadow = false;
+                actor.color_map = color_idx.and_then(|idx| self.resolve_item_color_map(&pl2, idx));
+                actors.push(actor);
             } else {
                 item_bounds.push((
                     item.supplier_key,
@@ -1531,7 +1425,74 @@ impl LegacyWorldView {
             }
         }
 
-        // 6. Active missiles & spells.
+        for ov in &input.overlays {
+            let Some(def) = self.tables.overlays.get(&ov.overlay_id).cloned() else {
+                continue;
+            };
+            let Some(cached) = self.resolve_overlay_sprite(&def.filename) else {
+                continue;
+            };
+            let raw_frame = (ov.elapsed_secs.max(0.0) * def.fps) as usize;
+            let sprite = match cached {
+                CachedSprite::Dcc(dcc) => {
+                    let fpd = (dcc.frames_per_direction as usize).max(1);
+                    if !ov.looping && raw_frame >= fpd {
+                        continue;
+                    }
+                    let dir = if def.num_directions > 1 && dcc.direction_count() > 1 {
+                        classic_dir_to_dcc(ov.dir64, dcc.direction_count())
+                    } else {
+                        0
+                    };
+                    LegacyOverlaySprite::Dcc {
+                        sprite: dcc,
+                        direction: dir,
+                        frame: raw_frame % fpd,
+                    }
+                }
+                CachedSprite::Dc6(dc6) => {
+                    let fpd = (dc6.frames_per_direction as usize).max(1);
+                    if !ov.looping && raw_frame >= fpd {
+                        continue;
+                    }
+                    let dir = if def.num_directions > 1 && dc6.directions > 1 {
+                        classic_dir_to_dcc(ov.dir64, dc6.directions as usize)
+                    } else {
+                        0
+                    };
+                    LegacyOverlaySprite::Dc6 {
+                        sprite: dc6,
+                        direction: dir,
+                        frame: raw_frame % fpd,
+                    }
+                }
+            };
+            if def.init_radius > 0.0 {
+                lights.push(LegacyLight {
+                    world_x: ov.world_x,
+                    world_y: ov.world_y,
+                    radius_subtiles: (def.init_radius * 0.85).clamp(4.0, 20.0),
+                    intensity: 0.85,
+                    tint_rgb: def.light_rgb,
+                });
+            }
+            let full_bright = matches!(
+                def.blend,
+                LegacyBlendMode::Additive | LegacyBlendMode::MaxComponent
+            ) || def.init_radius > 0.0;
+            overlays.push(LegacyOverlay {
+                world_x: ov.world_x,
+                world_y: ov.world_y,
+                sprite,
+                pre_draw: def.pre_draw,
+                x_offset: def.x_offset,
+                y_offset: def.y_offset,
+                blend: def.blend,
+                full_bright,
+                color_map: None,
+            });
+        }
+
         for mis in &input.missiles {
             let Some(def) = self.tables.missiles.get(&mis.missile_id).cloned() else {
                 continue;
@@ -1579,14 +1540,14 @@ impl LegacyWorldView {
             }
         }
 
-        // 7. Software render classic 2D frame.
-        let resolution = self.renderer.config().resolution;
-        let frame = self.renderer.render_with_tile_map(
+        let frame = self.renderer.render_with_tile_map_ext(
             &self.tile_map,
             &actors,
+            &overlays,
             &missiles,
             &lights,
             ambient_light,
+            ambient_tint,
             hero_pos,
             3,
             &pl2,
@@ -1594,10 +1555,10 @@ impl LegacyWorldView {
             input.camera_subtile[1],
         );
 
-        // 8. Upload RGBA8 framebuffer and draw fullscreen pillarboxed/widescreen blit onto `swap`.
         let swap_format = swap.format();
         if self.blit.as_ref().is_none_or(|(fmt, _)| *fmt != swap_format) {
-            let pass = LegacyBlitPass::new(device, swap_format, resolution);
+            let pass =
+                LegacyBlitPass::new_with_size(device, swap_format, (frame.width, frame.height));
             self.blit = Some((swap_format, pass));
         }
         let (_, blit) = self.blit.as_mut().expect("blit initialized");
@@ -1630,6 +1591,7 @@ impl LegacyWorldView {
 
         Ok(LegacyFrameOutput {
             viewport,
+            ui_viewport,
             unit_bounds,
             unit_name_anchors,
             object_bounds,
@@ -1651,9 +1613,19 @@ fn aspect_from_env() -> LegacyAspectMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    use crate::world_frame::unit_overlay::{StagedOverlayOwner, StagedOverlays};
+    use d2r_legacy::animdata::{AnimData, ANIMDATA_BUCKETS, ANIMDATA_RECORD_BYTES};
     use d2r_legacy::cof::{classic_dir_to_dcc, delta_to_dir64};
     use d2r_legacy::dt1::Dt1;
     use d2r_legacy::palette::{Palette, Pl2};
+    use d2r_legacy::renderer::LegacyResolution;
+    use tables::{
+        overlay_blend_from_trans, parse_base_items_table, parse_colors_table,
+        parse_itemtypes_table, parse_levels_table, parse_monstats2_table, parse_monstats_table,
+        parse_objects_table, parse_overlay_table, parse_quality_items_table,
+    };
 
     #[test]
     fn hero_tokens_and_monmode_codes_cover_all_classes() {
@@ -1664,7 +1636,6 @@ mod tests {
         assert_eq!(hero_class_token(4), "ba");
         assert_eq!(hero_class_token(5), "dz");
         assert_eq!(hero_class_token(6), "ai");
-        // Warlock falls back cleanly to classic Necromancer token.
         assert_eq!(hero_class_token(7), "ne");
 
         assert_eq!(monmode_code(0), "dt");
@@ -1673,6 +1644,16 @@ mod tests {
         assert_eq!(monmode_code(4), "a1");
         assert_eq!(monmode_code(12), "dd");
         assert_eq!(monmode_code(15), "rn");
+
+        assert_eq!(object_mode_code(0), "nu");
+        assert_eq!(object_mode_code(1), "op");
+        assert_eq!(object_mode_code(2), "on");
+        assert_eq!(object_mode_code(3), "s1");
+        assert_eq!(object_mode_code(4), "s2");
+        assert_eq!(object_mode_code(5), "s3");
+        assert_eq!(object_mode_code(6), "s4");
+        assert_eq!(object_mode_code(7), "s5");
+        assert_eq!(object_mode_code(99), "nu");
     }
 
     #[test]
@@ -1704,6 +1685,408 @@ mod tests {
     }
 
     #[test]
+    fn overlay_table_parses_columns_blends_and_row_indices() {
+        let tsv = "\
+overlay\tFilename\tTrans\tXoffset\tYoffset\tPreDraw\tInitRadius\tRadius\tAnimRate\tRed\tGreen\tBlue\tNumDirections
+poison\tpoison01\t2\t0\t-12\t0\t0\t0\t16\t0\t255\t0\t1
+
+lightning\tcommon\\Light01.DCC\t3\t4\t-8\t1\t1\t10\t8\t120\t180\t255\t8
+energy_shield\tESOrb\t5\t-3\t5\t1\t0\t0\t0\t0\t0\t0\t1
+Expansion\t\t\t\t\t\t\t\t\t\t\t\t
+aura_might\tPalAuraMight\t6\t0\t0\t1\t6\t4\t20\t255\t200\t100\t1
+";
+        let map = parse_overlay_table(tsv);
+        assert_eq!(map.len(), 4);
+
+        let p = &map[&0];
+        assert_eq!(p.key, "poison");
+        assert_eq!(p.filename, "poison01");
+        assert_eq!(p.blend, LegacyBlendMode::Alpha75);
+        assert_eq!((p.x_offset, p.y_offset), (0, -12));
+        assert!(!p.pre_draw);
+        assert_eq!(p.init_radius, 0.0);
+        assert!((p.fps - 25.0).abs() < 1e-4);
+
+        let l = &map[&1];
+        assert_eq!(l.filename, "common/light01");
+        assert_eq!(l.blend, LegacyBlendMode::Additive);
+        assert_eq!((l.x_offset, l.y_offset), (4, -8));
+        assert!(l.pre_draw);
+        assert_eq!(l.init_radius, 10.0);
+        assert!((l.fps - 12.5).abs() < 1e-4);
+        assert_eq!(l.num_directions, 8);
+        assert!(l.light_rgb[2] > l.light_rgb[0]);
+
+        let es = &map[&2];
+        assert_eq!(es.blend, LegacyBlendMode::Opaque);
+        assert!((es.fps - 16.0).abs() < 1e-4);
+        assert_eq!(es.light_rgb, [1.0, 1.0, 1.0]);
+
+        let m = &map[&3];
+        assert_eq!(m.key, "aura_might");
+        assert_eq!(m.blend, LegacyBlendMode::Alpha75);
+        assert_eq!(m.init_radius, 6.0);
+        assert!((m.fps - 31.25).abs() < 1e-4);
+
+        assert_eq!(overlay_blend_from_trans(0), LegacyBlendMode::Alpha25);
+        assert_eq!(overlay_blend_from_trans(1), LegacyBlendMode::Alpha50);
+        assert_eq!(overlay_blend_from_trans(2), LegacyBlendMode::Alpha75);
+        assert_eq!(overlay_blend_from_trans(3), LegacyBlendMode::Additive);
+        assert_eq!(overlay_blend_from_trans(4), LegacyBlendMode::Additive);
+        assert_eq!(overlay_blend_from_trans(5), LegacyBlendMode::Opaque);
+        assert_eq!(overlay_blend_from_trans(6), LegacyBlendMode::Alpha75);
+        assert_eq!(overlay_blend_from_trans(8), LegacyBlendMode::Opaque);
+    }
+
+    #[test]
+    fn monstats_trans_lvl_applies_only_when_rank_palshift_absent() {
+        let ms2 = parse_monstats2_table("Id\tBaseW\tRHv\nfallen1\t1hs\tclb,axe\n");
+        let ms = parse_monstats_table(
+            "Id\t*hcIdx\tCode\tMonStatsEx\tTransLvl\n\
+             fallen1\t19\tFA\tfallen1\t0\n\
+             carver1\t20\tFA\tfallen1\t3\n",
+            &ms2,
+        );
+        let fallen = &ms[&19];
+        assert_eq!(fallen.code, "fa");
+        assert_eq!(fallen.base_w, "1hs");
+        assert_eq!(fallen.trans_lvl, 0);
+        assert_eq!(effective_monster_palshift(None, fallen.trans_lvl), None);
+        assert_eq!(effective_monster_palshift(Some(4), fallen.trans_lvl), Some(4));
+
+        let carver = &ms[&20];
+        assert_eq!(carver.trans_lvl, 3);
+        assert_eq!(effective_monster_palshift(None, carver.trans_lvl), Some(3));
+        assert_eq!(effective_monster_palshift(Some(2), carver.trans_lvl), Some(2));
+    }
+
+    #[test]
+    fn unique_set_flippy_and_colors_transform_resolve_cleanly() {
+        let colors = parse_colors_table("Transform Color\tCode\nWhite\twhit\nLight Grey\tlgry\nCrystal Red\tcred\nDark Purple\tdpur\n");
+        assert_eq!(colors["whit"], 0);
+        assert_eq!(colors["lgry"], 1);
+        assert_eq!(colors["cred"], 2);
+        assert_eq!(colors["dpur"], 3);
+
+        let uniques = parse_quality_items_table(
+            "index\t*ID\tflippyfile\tinvtransform\tchrtransform\n\
+             The Gnasher\t0\tflphax\tcred\tcred\n\
+             Expansion\t\t\t\t\n\
+             Harlequin Crest\t250\tflpcap\t\tdpur\n",
+            &colors,
+        );
+        assert_eq!(uniques[&0].flippyfile.as_deref(), Some("flphax"));
+        assert_eq!(uniques[&0].inv_transform, Some(2));
+        assert_eq!(uniques[&250].flippyfile.as_deref(), Some("flpcap"));
+        assert_eq!(uniques[&250].inv_transform, None);
+        assert_eq!(uniques[&250].chr_transform, Some(3));
+
+        let sets = parse_quality_items_table(
+            "index\t*ID\tflippyfile\tinvtransform\tchrtransform\n\
+             Set Armor\t79\tflpplt\tdpur\tdpur\n\
+             White Gem Item\t80\tflprng\t0\t0\n",
+            &colors,
+        );
+        assert_eq!(sets[&79].flippyfile.as_deref(), Some("flpplt"));
+        assert_eq!(sets[&79].inv_transform, Some(3));
+        assert_eq!(sets[&80].inv_transform, Some(0));
+        assert_eq!(sets[&80].chr_transform, Some(0));
+
+        let mut ct = ClassicTables::default();
+        ct.colors = colors;
+        assert_eq!(ct.color_index("0"), Some(0));
+        assert_eq!(ct.color_index("whit"), Some(0));
+        assert_eq!(ct.color_index("cred"), Some(2));
+        assert_eq!(ct.color_index(""), None);
+
+        let pl2 = Pl2::synthetic_from_palette(Palette::grayscale());
+        assert!(pl2.item_transform_map(usize::from(sets[&79].inv_transform.unwrap())).is_some());
+    }
+
+    #[test]
+    fn objects_table_parses_all_modes_and_dual_schema_lighting() {
+        let classic_tsv = "\
+Name\tToken\tFrameDelta0\tFrameDelta1\tFrameDelta2\tFrameDelta3\tCycleAnim0\tCycleAnim1\tCycleAnim2\tStart0\tStart1\tOrderFlag0\tOrderFlag1\tLit0\tLit1\tLit2\tRed\tGreen\tBlue\tDrawUnder\tXoffset\tYoffset\tTrans
+Campfire\tFL\t128\t256\t0\t192\t1\t0\t1\t0\t2\t0\t1\t18\t12\t0\t255\t160\t60\t0\t-4\t6\t1
+Expansion\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t
+Barrel\tBR\t0\t256\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t255\t255\t255\t1\t0\t0\t0
+GroundPad\tWP\t0\t256\t128\t0\t0\t0\t1\t0\t0\t0\t0\t0\t0\t14\t100\t180\t255\t2\t0\t0\t0
+";
+        let objs = parse_objects_table(classic_tsv);
+        let fire = &objs[&0];
+        assert_eq!(fire.token, "fl");
+        assert!(fire.additive);
+        assert_eq!((fire.x_offset, fire.y_offset), (-4, 6));
+        assert_eq!(fire.light_diameter_for_mode(0), 18.0);
+        assert_eq!(fire.light_diameter_for_mode(1), 12.0);
+        assert_eq!(fire.light_diameter_for_mode(2), 0.0);
+        assert!(!fire.draw_under_for_mode(0));
+        assert!(fire.draw_under_for_mode(1));
+        assert_eq!(advance_object_frame(fire.mode_def(0), 1.0, 16.0, 10), 2);
+        assert_eq!(advance_object_frame(fire.mode_def(1), 5.0, 16.0, 8), 7);
+        assert_eq!(advance_object_frame(fire.mode_def(2), 5.0, 16.0, 8), 0);
+
+        let barrel = &objs[&1];
+        assert!(!barrel.draw_under_for_mode(0));
+        assert!(!barrel.draw_under_for_mode(1));
+        assert!(barrel.draw_under_for_mode(2));
+
+        let wp = &objs[&2];
+        assert!(wp.draw_under_for_mode(0));
+        assert!(wp.draw_under_for_mode(1));
+        assert!(wp.draw_under_for_mode(2));
+        assert_eq!(wp.light_diameter_for_mode(0), 0.0);
+        assert_eq!(wp.light_diameter_for_mode(2), 14.0);
+
+        let modern_tsv = "\
+Class\tToken\tLightDiameter\tLightR\tLightG\tLightB\tTrans
+Torch\tTO\t16\t255\t200\t100\t0
+";
+        let modern = parse_objects_table(modern_tsv);
+        assert!(!modern[&0].draw_under_for_mode(0));
+        assert_eq!(modern[&0].light_diameter_for_mode(0), 16.0);
+        assert!(modern[&0].light_rgb[0] > modern[&0].light_rgb[2]);
+    }
+
+    #[test]
+    fn levels_table_computes_ambient_light_and_rgb_tint() {
+        let tsv = "\
+Id\tLevelName\tLevelType\tAct\tDrlgType\tRain\tIsInside\tIntensity\tRed\tGreen\tBlue
+1\tRogue Encampment\t1\t0\t3\t1\t0\t0\t180\t140\t120
+2\tBlood Moor\t2\t0\t2\t1\t0\t0\t200\t160\t120
+8\tDen of Evil\t3\t0\t1\t0\t1\t24\t180\t120\t90
+74\tArcane Sanctuary\t15\t1\t1\t0\t1\t96\t0\t0\t255
+131\tThrone of Destruction\t31\t4\t1\t0\t1\t160\t255\t0\t0
+";
+        let (levels, by_name) = parse_levels_table(tsv);
+        assert_eq!(by_name["Den of Evil"], 8);
+
+        let town = &levels[&1];
+        assert!(!town.is_indoor);
+        assert_eq!(town.ambient_light, 27);
+        assert_eq!(town.ambient_tint, [1.0, 1.0, 1.0]);
+
+        let moor = &levels[&2];
+        assert!(!moor.is_indoor);
+        assert_eq!(moor.ambient_light, 28);
+        assert_eq!(moor.ambient_tint, [1.0, 1.0, 1.0]);
+
+        let den = &levels[&8];
+        assert!(den.is_indoor);
+        assert_eq!(den.ambient_light, 8);
+        assert!((den.ambient_tint[0] - 1.0).abs() < 1e-4);
+        assert!((den.ambient_tint[1] - (0.75 + 0.25 * (120.0 / 180.0))).abs() < 1e-4);
+        assert!((den.ambient_tint[2] - (0.75 + 0.25 * (90.0 / 180.0))).abs() < 1e-4);
+
+        let arcane = &levels[&74];
+        assert!(arcane.is_indoor);
+        assert_eq!(arcane.ambient_tint, [0.75, 0.75, 1.0]);
+
+        let throne = &levels[&131];
+        assert!(throne.is_indoor);
+        assert!(throne.ambient_light >= 18 && throne.ambient_light <= 21);
+        assert_eq!(throne.ambient_tint, [1.0, 0.75, 0.75]);
+    }
+
+    #[test]
+    fn overlay_tracker_handles_oneshots_holds_following_and_cutting() {
+        let t0 = Instant::now();
+        let mut tracker = LegacyOverlayTracker::new();
+        tracker.set_now(t0);
+        tracker.set_overlay_duration(26, 0.5);
+
+        let hero = StagedOverlayOwner::Local(42);
+        tracker.set_owner_pose(hero, [120.5, 84.25], 16);
+        let pose = tracker.overlay_pose(hero).expect("registered hero pose");
+        assert!(tracker.overlay_ready(26));
+
+        let oneshot = tracker.start_overlay(26, pose).expect("start healing oneshot");
+        let hold = tracker
+            .start_aura_overlay(3, pose, Some((hero, 100)))
+            .expect("start aura hold");
+        assert!(tracker.overlay_playing(oneshot));
+        assert!(tracker.overlay_playing(hold));
+
+        let moved = {
+            tracker.set_owner_pose(hero, [125.0, 90.0], 48);
+            tracker.overlay_pose(hero).unwrap()
+        };
+        tracker.follow_overlay(hold, moved);
+
+        let t1 = t0 + Duration::from_millis(250);
+        let active_mid = tracker.collect_inputs(t1);
+        assert_eq!(active_mid.len(), 2);
+        assert!(!active_mid[0].looping);
+        assert_eq!(active_mid[0].overlay_id, 26);
+        assert_eq!(active_mid[0].dir64, 16);
+        assert!(active_mid[1].looping);
+        assert_eq!(active_mid[1].overlay_id, 3);
+        assert_eq!((active_mid[1].world_x, active_mid[1].world_y), (125.0, 90.0));
+        assert_eq!(active_mid[1].dir64, 48);
+
+        let t2 = t0 + Duration::from_millis(600);
+        let active_late = tracker.collect_inputs(t2);
+        assert_eq!(active_late.len(), 1);
+        assert_eq!(active_late[0].overlay_id, 3);
+        assert!(!tracker.overlay_playing(oneshot));
+        assert!(tracker.overlay_playing(hold));
+
+        tracker.cut_overlay(hold);
+        assert!(!tracker.overlay_playing(hold));
+        assert!(tracker.collect_inputs(t2).is_empty());
+    }
+
+    #[test]
+    fn resolve_classic_worn_equipment_covers_armor_weapons_dual_wield_and_swap() {
+        let mut tables = ClassicTables::default();
+        tables.item_types = parse_itemtypes_table(
+            "Code\tEquiv1\tEquiv2\n\
+             weap\t\t\n\
+             swor\tweap\t\n\
+             axe\tweap\t\n\
+             staf\tweap\t\n\
+             bow\tweap\t\n\
+             h2h\tweap\t\n\
+             shld\t\t\n\
+             shie\tshld\t\n\
+             helm\t\t\n\
+             circ\thelm\t\n\
+             tors\t\t\n",
+        );
+        parse_base_items_table(
+            "code\ttype\talternategfx\t1or2handed\t2handed\twclass\t2handedwclass\tcomponent\tflippyfile\n\
+             sst\tstaf\tbst\t0\t1\tstf\tstf\t5\tflpstf\n\
+             crs\tswor\tcrs\t0\t0\t1hs\t\t5\tflpcrs\n\
+             gsd\tswor\tgsd\t1\t1\t1hs\t2hs\t5\tflpgsd\n\
+             sbw\tbow\tsbw\t0\t1\tbow\tbow\t6\tflpsbw\n\
+             ktr\th2h\tktr\t0\t0\tht1\t\t5\tflpktr\n",
+            true,
+            &mut tables.item_flippies,
+            &mut tables.items,
+        );
+        parse_base_items_table(
+            "code\ttype\talternategfx\trArm\tlArm\tTorso\tLegs\trSPad\tlSPad\tflippyfile\n\
+             ful\ttors\tful\t2\t2\t2\t1\t2\t0\tflpplt\n\
+             hlm\thelm\thlm\t0\t0\t0\t0\t0\t0\tflphlm\n\
+             ci0\tcirc\tci0\t0\t0\t0\t0\t0\t0\tflpci0\n\
+             kit\tshie\tkit\t0\t0\t0\t0\t0\t0\tflpkit\n",
+            false,
+            &mut tables.item_flippies,
+            &mut tables.items,
+        );
+
+        let (wc, eq) = tables.resolve_classic_worn_equipment(
+            1,
+            &[(3, "ful".into()), (1, "hlm".into()), (4, "sst".into())],
+        );
+        assert_eq!(wc, "stf");
+        assert!(eq.contains(&(Component::Tr, "hvy".into())));
+        assert!(eq.contains(&(Component::Lg, "med".into())));
+        assert!(eq.contains(&(Component::S2, "lit".into())));
+        assert!(eq.contains(&(Component::Hd, "hlm".into())));
+        assert!(eq.contains(&(Component::Rh, "bst".into())));
+
+        let (wc_circ, eq_circ) =
+            tables.resolve_classic_worn_equipment(0, &[(1, "ci0".into()), (4, "sbw".into())]);
+        assert_eq!(wc_circ, "bow");
+        assert!(!eq_circ.iter().any(|(c, _)| *c == Component::Hd));
+        assert!(eq_circ.contains(&(Component::Lh, "sbw".into())));
+
+        let (wc_barb_dual, eq_barb_dual) =
+            tables.resolve_classic_worn_equipment(4, &[(4, "crs".into()), (5, "crs".into())]);
+        assert_eq!(wc_barb_dual, "1ss");
+        assert!(eq_barb_dual.contains(&(Component::Rh, "crs".into())));
+        assert!(eq_barb_dual.contains(&(Component::Lh, "crs".into())));
+
+        let (wc_barb_2h, _) = tables.resolve_classic_worn_equipment(4, &[(4, "gsd".into())]);
+        assert_eq!(wc_barb_2h, "2hs");
+        let (wc_barb_1h_sh, eq_barb_sh) =
+            tables.resolve_classic_worn_equipment(4, &[(4, "gsd".into()), (5, "kit".into())]);
+        assert_eq!(wc_barb_1h_sh, "1hs");
+        assert!(eq_barb_sh.contains(&(Component::Sh, "kit".into())));
+
+        let (wc_sin, _) =
+            tables.resolve_classic_worn_equipment(6, &[(4, "ktr".into()), (5, "ktr".into())]);
+        assert_eq!(wc_sin, "ht2");
+
+        let (wc_swap, eq_swap) =
+            tables.resolve_classic_worn_equipment(3, &[(11, "crs".into()), (12, "kit".into())]);
+        assert_eq!(wc_swap, "1hs");
+        assert!(eq_swap.contains(&(Component::Rh, "crs".into())));
+        assert!(eq_swap.contains(&(Component::Sh, "kit".into())));
+
+        let (wc_empty, eq_empty) = tables.resolve_classic_worn_equipment(1, &[]);
+        assert_eq!(wc_empty, "hth");
+        assert!(eq_empty.is_empty());
+    }
+
+    #[test]
+    fn widescreen_effective_resolution_and_ui_viewport_match_aspect() {
+        let wide_size =
+            LegacyResolution::Res800x600.effective_size((1920, 1080), LegacyAspectMode::WidescreenFit);
+        assert_eq!(wide_size, (1066, 600));
+        let wide_vp = LegacyViewport::new(wide_size, (1920, 1080), LegacyAspectMode::WidescreenFit, (0.0, 0.0));
+        let wide_ui = LegacyUiViewport::from_viewport(&wide_vp);
+        assert_eq!(wide_ui.aspect, LegacyAspectMode::WidescreenFit);
+        assert_eq!(wide_ui.rect, [0.0, 0.0, 1920.0, 1080.0]);
+        assert_eq!(wide_ui.ref_size, [1066.0, 600.0]);
+
+        let box_size =
+            LegacyResolution::Res800x600.effective_size((1920, 1080), LegacyAspectMode::Pillarbox4x3);
+        assert_eq!(box_size, (800, 600));
+        let box_vp = LegacyViewport::new(box_size, (1920, 1080), LegacyAspectMode::Pillarbox4x3, (0.0, 0.0));
+        let box_ui = LegacyUiViewport::from_viewport(&box_vp);
+        assert_eq!(box_ui.aspect, LegacyAspectMode::Pillarbox4x3);
+        assert!((box_ui.rect[0] - 240.0).abs() < 1e-2);
+        assert!((box_ui.rect[2] - 1440.0).abs() < 1e-2);
+        assert_eq!(box_ui.ref_size, [800.0, 600.0]);
+    }
+
+    #[test]
+    fn animdata_lookup_overrides_cof_speed_and_falls_back_when_absent() {
+        let mut buckets: Vec<Vec<[u8; ANIMDATA_RECORD_BYTES]>> =
+            vec![Vec::new(); ANIMDATA_BUCKETS];
+        let mut rec = [0u8; ANIMDATA_RECORD_BYTES];
+        rec[..7].copy_from_slice(b"SORNHTH");
+        rec[8..12].copy_from_slice(&12u32.to_le_bytes());
+        rec[12..16].copy_from_slice(&192i32.to_le_bytes());
+        buckets[AnimData::hash_name("SORNHTH") as usize].push(rec);
+
+        let mut raw = Vec::new();
+        for b in buckets {
+            raw.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            for entry in b {
+                raw.extend_from_slice(&entry);
+            }
+        }
+        let animdata = AnimData::parse(&raw).expect("valid animdata");
+        let rec = animdata.get("sornhth").expect("case-insensitive lookup");
+        assert!((rec.fps() - 18.75).abs() < 1e-4);
+        assert_eq!(rec.frames_per_dir, 12);
+        assert!(animdata.get("MISSING").is_none());
+
+        let short_cof = Cof {
+            layer_count: 0,
+            frames_per_direction: 8,
+            directions: 8,
+            box_min_x: 0,
+            box_max_x: 0,
+            box_min_y: 0,
+            box_max_y: 0,
+            speed: 256,
+            layers: Vec::new(),
+            frame_triggers: Vec::new(),
+            priority: Vec::new(),
+        };
+        let (fps, fpd) = resolve_anim_timing_from(&animdata, "sornhth", &short_cof);
+        assert!((fps - 18.75).abs() < 1e-4);
+        assert_eq!(fpd, 8);
+        let (fb_fps, fb_fpd) = resolve_anim_timing_from(&animdata, "MISSING", &short_cof);
+        assert!((fb_fps - 25.0).abs() < 1e-4);
+        assert_eq!(fb_fpd, 8);
+    }
+
+    #[test]
     #[ignore = "requires installed D2R game files"]
     fn casc_legacy_world_view_tables_and_palettes_load() {
         let _ = gamefiles::require();
@@ -1714,15 +2097,16 @@ mod tests {
             assert_eq!(pl2.apply_light(128, 31), 128);
         }
         for tok in ["am", "so", "ne", "pa", "ba", "dz", "ai"] {
-            let comp = view
-                .load_composite_cached("chars", tok, "tn", "hth", &[], None)
+            let (comp, _) = view
+                .load_composite_cached("chars", tok, "tn", "hth", &[], None, false)
                 .unwrap_or_else(|| panic!("expected hero {tok} composite"));
             assert!(comp.attached_layer_count() >= 4);
         }
-        // Verify Act 1 Fallen & Akara / Charsi / Campfire resolve via tables.
         assert!(view.tables.monsters.contains_key(&19), "Fallen row 19");
         assert!(view.tables.monsters.contains_key(&148), "Akara row 148");
         assert!(view.resolve_object_sprite("fl", 0, true).is_some(), "campfire flame");
         assert!(view.missile_for_skill(36).is_some(), "Fire Bolt missile");
+        assert!(!view.tables.overlays.is_empty(), "overlay.txt loaded");
+        assert!(!view.tables.animdata.is_empty(), "animdata.d2 loaded");
     }
 }
