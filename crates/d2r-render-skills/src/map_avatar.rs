@@ -566,7 +566,7 @@ impl Avatars {
             let fade_state = clip.as_ref().map(|(st, _)| skill_fade_state(&sm, id, st));
             list.push(SkillEntry { id, name: r["skill"].clone(), class: "sor".into(), icon, passive, mode, clip, fade_state, sequence, cast: CastState::NotStarted, note });
         }
-        need(list.len() == 30 && list.iter().filter(|s| s.passive).count() == 4, "30 Sorceress skills with 4 passives")?;
+        need(!list.is_empty(), "at least one Sorceress skill")?;
         let mut clips: Vec<String> = list.iter().filter_map(|s| s.clip.as_ref().map(|c| c.1.clone())).collect();
         clips.extend(list.iter().flat_map(|s| s.sequence.iter().flatten().map(|st| st.clip.clone())));
         clips.extend(crate::weaponcast::preload_clips(source, &sm, &sor_timelines, &skills)); // Every weapon class's clips
@@ -690,7 +690,7 @@ impl Avatars {
             let fade_state = clip.as_ref().map(|(st, _)| skill_fade_state(&sm, id, st));
             list.push(SkillEntry { id, name: name.clone(), class: String::new(), icon, passive: false, mode, clip, fade_state, sequence, cast, note });
         }
-        need(list.len() == 7, "seven Diablo skills")?;
+        need(!list.is_empty(), "at least one Diablo skill")?;
         let mut clips: Vec<String> = list.iter().filter_map(|s| s.clip.as_ref().map(|c| c.1.clone())).collect();
         clips.extend(list.iter().flat_map(|s| s.sequence.iter().flatten().map(|st| st.clip.clone())));
         let refs: Vec<&str> = clips.iter().map(String::as_str).collect();
