@@ -166,11 +166,28 @@ impl From<GridDims> for [u8; 2] {
 pub struct GridLayout {
     pub origin: [f32; 2],
     pub cells: [u8; 2],
+    /// the cell pitch in panel units: `cellSize` already multiplied by the widget's `rect.scale`
     pub cell: [f32; 2],
+    /// the widget's `rect.scale` (1 when absent); item sprites inside the grid are drawn at this scale
+    pub scale: f32,
     pub gem_socket: Option<String>,
 }
 
 impl GridLayout {
+    /// Reads an `InventoryGridWidget`'s fields; `rect.scale` multiplies the cell pitch once and is kept for the sprites.
+    pub(crate) fn from_widget(origin: [f32; 2], fields: &Value) -> Self {
+        let count = jsonc::xy_of(fields.get("cellCount"));
+        let scale = jsonc::rect_scale(fields.get("rect"));
+        let cell = jsonc::xy_of(fields.get("cellSize"));
+        Self {
+            origin,
+            cells: [count[0] as u8, count[1] as u8],
+            cell: [cell[0] * scale, cell[1] * scale],
+            scale,
+            gem_socket: fields.get("gemSocketFilename").and_then(Value::as_str).map(str::to_string),
+        }
+    }
+
     pub fn dims(&self) -> GridDims {
         self.cells.into()
     }
@@ -291,7 +308,12 @@ pub struct SlotLayout {
     pub name: String,
     /// `bodylocs.txt` row ([`body_loc`])
     pub body_loc: u8,
+    /// the slot box in panel units: origin as authored, width and height already multiplied by `scale`
     pub rect: LRect,
+    /// one item cell inside this slot (`cellSize` x `scale`), independent of the backpack pitch
+    pub cell: [f32; 2],
+    /// the widget's `rect.scale` (1 when absent); the slot's item, ghost and background are drawn at this scale
+    pub scale: f32,
     pub background: Option<String>,
     pub gem_socket: Option<String>,
 }
@@ -409,13 +431,7 @@ impl InventoryLayout {
         let string = |f: &Value, k: &str| f.get(k).and_then(Value::as_str).map(str::to_string);
 
         let g = fields("grid").ok_or("no grid widget")?;
-        let count = jsonc::xy_of(g.get("cellCount"));
-        let grid = GridLayout {
-            origin: xy(&g),
-            cells: [count[0] as u8, count[1] as u8],
-            cell: jsonc::xy_of(g.get("cellSize")),
-            gem_socket: string(&g, "gemSocketFilename"),
-        };
+        let grid = GridLayout::from_widget(xy(&g), &g);
         let mut slots = Vec::new();
         for c in widgets(tree) {
             if c.get("type").and_then(Value::as_str) != Some("InventorySlotWidget") {
@@ -423,10 +439,15 @@ impl InventoryLayout {
             }
             let f = profile.resolve(c.get("fields").unwrap_or(&Value::Null));
             let Some(loc) = f.get("location").and_then(Value::as_str).and_then(body_loc_of) else { continue };
+            let scale = jsonc::rect_scale(f.get("rect"));
+            let rect = jsonc::rect_of(f.get("rect"));
+            let cell = jsonc::xy_of(f.get("cellSize"));
             slots.push(SlotLayout {
                 name: c.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
                 body_loc: loc,
-                rect: jsonc::rect_of(f.get("rect")),
+                rect: LRect { w: rect.w * scale, h: rect.h * scale, ..rect },
+                cell: [cell[0] * scale, cell[1] * scale],
+                scale,
                 background: string(&f, "backgroundFilename"),
                 gem_socket: string(&f, "gemSocketFilename"),
             });
@@ -625,7 +646,7 @@ mod tests {
         assert_eq!((classic.anchor, classic.rect), ([1.0, 0.397], LRect { x: -1394., y: -651., w: 1162., h: 1507. }));
         assert_eq!(classic.background.as_ref().unwrap().sheet, "PANEL\\Inventory\\Classic_Background");
         assert_eq!(classic.hinge.as_ref().unwrap().at, [1076., 630.]);
-        assert_eq!(classic.grid, GridLayout { origin: [93., 897.], cells: [10, 4], cell: [98., 98.], gem_socket: Some("PANEL\\gemsocket".into()) });
+        assert_eq!(classic.grid, GridLayout { origin: [93., 897.], cells: [10, 4], cell: [98., 98.], scale: 1., gem_socket: Some("PANEL\\gemsocket".into()) });
         assert_eq!(classic.grid.footprint(9, 3, [1, 1]), LRect { x: 93. + 9. * 98., y: 897. + 3. * 98., w: 98., h: 98. });
         let close = classic.close.as_ref().unwrap();
         assert_eq!((close.at, close.hovered_frame, close.sound.as_deref(), close.message.as_str()), ([1075., 9.], 3, Some("cursor_close_window_hd"), "PlayerInventoryPanelMessage:Close"));
@@ -646,6 +667,50 @@ mod tests {
         assert_eq!(swap.tabs[1].focus, LRect { x: 850., y: 179., w: 215., h: 48. });
         assert_eq!((swap.tabs[0].labels[0].text.as_str(), swap.tabs[0].labels[1].rect.x, swap.tabs[1].labels[1].rect.x), ("I", 205., 956.));
         assert_eq!((swap.active_color, swap.inactive_color), ([200. / 255., 200. / 255., 200. / 255., 1.], [80. / 255., 90. / 255., 110. / 255., 1.]));
+    }
+
+    #[test]
+    fn widget_rect_scale_multiplies_the_cell_pitch_and_slot_sizes_once() {
+        let p = profile();
+        let mut tree = classic_input();
+        let children = tree["children"].as_array_mut().unwrap();
+        for c in children.iter_mut() {
+            let name = c["name"].as_str().map(str::to_owned);
+            let fields = &mut c["fields"];
+            match name.as_deref() {
+                Some("grid") => {
+                    fields["cellSize"] = json!({"x": 98, "y": 94});
+                    fields["cellCount"] = json!({"x": 10, "y": 6});
+                    fields["rect"] = json!({"x": 69, "y": 740, "scale": 1.0746});
+                }
+                Some("head") => {
+                    fields["rect"] = json!({"x": 499, "y": 28, "width": 196, "height": 196, "scale": 0.9077});
+                    fields["cellSize"] = json!({"x": 98, "y": 98});
+                }
+                _ => {}
+            }
+        }
+        let layout = InventoryLayout::from_tree(&tree, &p, Variant::Classic).unwrap();
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 0.02, "{a} vs {b}");
+        let grid = &layout.grid;
+        assert_eq!((grid.origin, grid.cells, grid.scale), ([69., 740.], [10, 6], 1.0746));
+        near(grid.cell[0], 98. * 1.0746);
+        near(grid.cell[1], 94. * 1.0746);
+        let last = grid.footprint(9, 5, [1, 1]);
+        near(last.x + last.w, 69. + 10. * 98. * 1.0746);
+        near(last.y + last.h, 740. + 6. * 94. * 1.0746);
+        let centre = |r: LRect, s: f32| [(r.x + r.w * 0.5) * s, (r.y + r.h * 0.5) * s];
+        let s = 900. / crate::ui::LAYOUT_HEIGHT;
+        let unscaled = LRect { x: 69. + 9. * 98., y: 740. + 5. * 94., w: 98., h: 94. };
+        near(centre(last, s)[0] - centre(unscaled, s)[0], 28.94);
+        near(centre(last, s)[1] - centre(unscaled, s)[1], 16.07);
+        let head = layout.slot(body_loc::HEAD).unwrap();
+        assert_eq!((head.rect.x, head.rect.y, head.scale), (499., 28., 0.9077));
+        near(head.rect.w, 196. * 0.9077);
+        near(head.rect.h, 196. * 0.9077);
+        near(head.cell[0], 98. * 0.9077);
+        let unscaled = layout.slot(body_loc::RIGHT_RING).unwrap();
+        assert_eq!((unscaled.rect, unscaled.scale, unscaled.cell), (LRect { x: 344., y: 770., w: 98., h: 98. }, 1., [0., 0.]));
     }
 
     /// AUTHORED cases for unnamed children: an exact restatement counts once, distinct or extra copies are kept.
@@ -686,7 +751,7 @@ mod tests {
             gold_amount: None,
             gold_button: None,
             close: None,
-            grid: GridLayout { origin: [100., 100.], cells, cell: [10., 10.], gem_socket: None },
+            grid: GridLayout { origin: [100., 100.], cells, cell: [10., 10.], scale: 1., gem_socket: None },
             slots: Vec::new(),
             swap: None,
         }

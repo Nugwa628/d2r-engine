@@ -282,13 +282,7 @@ impl StashLayout {
         };
 
         let g = in_basic("grid").ok_or("no grid widget")?;
-        let count = jsonc::xy_of(g.get("cellCount"));
-        let grid = GridLayout {
-            origin: xy(&g),
-            cells: [count[0] as u8, count[1] as u8],
-            cell: jsonc::xy_of(g.get("cellSize")),
-            gem_socket: string(&g, "gemSocketFilename"),
-        };
+        let grid = GridLayout::from_widget(xy(&g), &g);
         let tabs = at_root("BankTabs").map(|f| {
             let frames = |k: &str| -> Vec<i32> {
                 f.get(k).and_then(Value::as_array).map(|a| a.iter().map(|v| v.as_i64().unwrap_or(-1) as i32).collect()).unwrap_or_default()
@@ -1099,7 +1093,7 @@ impl StashPanel {
             } else if let Some(fills) = self.palette_fills {
                 ui.fill(area, if self.red_items.contains(&item.id) { fills.unusable } else { fills.stored });
             }
-            inventory::draw_item_styled(ui, item, area, false, self.item_visual(item.id));
+            inventory::draw_item_scaled(ui, item, area, false, self.item_visual(item.id), grid.scale);
         }
         if let Some((hit, area)) = hovered_cell {
             let (column, row) = carried_size.map_or(hit, |size| inventory::footprint_from_hit(ui.input.cursor, hit, area, size, count));
@@ -1227,7 +1221,7 @@ impl StashPanel {
     ) -> usize {
         let Some(at) = self.socket_area(layout, frame, item_id) else { return 0 };
         let transform = layout.transform([ui.w, ui.h]);
-        transform.paint(ui, |ui| inventory::draw_socket_area(ui, transform.origin, at, pictures))
+        transform.paint(ui, |ui| inventory::draw_socket_area(ui, transform.origin, at, layout.grid.scale, pictures))
     }
 }
 

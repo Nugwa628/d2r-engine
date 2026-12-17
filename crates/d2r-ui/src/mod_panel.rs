@@ -755,7 +755,12 @@ impl ModPanelState {
                             theme.tab
                         };
                         ui.fill(*r, fill);
-                        ui.text(label, &style.align(HAlign::Center, VAlign::Center), *r);
+                        let room = (r.w - 2. * layout.k * units::TAB_PAD).max(1.);
+                        let width = ui.text_width(label, style);
+                        let fitted = if width > room { Style { size: style.size * (room / width).max(0.5), ..*style } } else { *style };
+                        ui.push_clip(*r);
+                        ui.text(label, &fitted.align(HAlign::Center, VAlign::Center), *r);
+                        ui.pop_clip();
                     }
                 }
                 Placed::Button { id, rect, label, enabled } => {
@@ -796,7 +801,29 @@ fn paint_row(ui: &mut Ui, ctx: &RowCtx, row: Option<&PanelRow>, style: &Style, t
         x += side + pad * 0.5;
     }
     let color = if row.rgba == 0 { theme.text } else { rgba_color(row.rgba) };
-    ui.text(&row.text, &style.color(color).align(HAlign::Left, VAlign::Center), Rect::new(x, r.y, (r.right() - x).max(0.), r.h));
+    let style = style.color(color).align(HAlign::Left, VAlign::Center);
+    let area = Rect::new(x, r.y, (r.right() - x).max(0.), r.h);
+    let text = ellipsized(&row.text, area.w, &|s| ui.text_width(s, &style));
+    ui.push_clip(area);
+    ui.text(&text, &style, area);
+    ui.pop_clip();
+}
+
+/// `text` cut to the longest prefix that, with "...", fits `room`; text that fits is returned whole.
+fn ellipsized(text: &str, room: f32, width: &dyn Fn(&str) -> f32) -> String {
+    if width(text) <= room {
+        return text.to_string();
+    }
+    let ends: Vec<usize> = text.char_indices().map(|(at, c)| at + c.len_utf8()).collect();
+    let (mut fit, mut over) = (0, ends.len());
+    while fit < over {
+        let mid = (fit + over).div_ceil(2);
+        if width(&format!("{}...", &text[..ends[mid - 1]])) <= room { fit = mid } else { over = mid - 1 }
+    }
+    match fit {
+        0 => String::new(),
+        n => format!("{}...", &text[..ends[n - 1]]),
+    }
 }
 
 #[cfg(test)]
@@ -1436,6 +1463,53 @@ mod tests {
         assert!(red_text, "the text block is drawn in its own colour");
         let thumb = (g.bar.y as u32..g.bar.bottom() as u32).any(|y| at(g.bar.x + 1., y as f32) == [204, 204, 204]);
         assert!(thumb, "the scroll thumb");
+    }
+
+    #[test]
+    fn a_tab_label_wider_than_its_squeezed_tab_is_fitted_and_never_reaches_the_next_tab() {
+        let mut h = Harness::new();
+        let mut p = ModPanelState::new("p");
+        p.set_tree(PanelNode::Window {
+            id: "w".into(),
+            title: String::new(),
+            w: 420.,
+            h: 600.,
+            children: vec![PanelNode::TabBar { id: "tabs".into(), tabs: vec!["Runewords".into(), "Gems and Jewels".into(), "Sockets".into()], selected: 0 }],
+        });
+        p.open();
+        let mut theme = flat_theme();
+        theme.text = [1., 0., 0., 1.];
+        p.set_theme(theme);
+        let (w, hh) = (1920u32, 1080u32);
+        let (list, _, l, _) = frame(&mut h, &mut p, &idle(), w, hh);
+        let px = h.render(&list, w, hh);
+        let rects: Vec<Rect> = (0..3).map(|i| tab_rect(&l, i)).collect();
+        let red = |x: u32, y: u32| {
+            let p = pixel(&px, w, x as f32, y as f32);
+            p[0] > 200 && p[1] < 60 && p[2] < 60
+        };
+        let ink_in = |r: Rect| (r.x as u32..r.right() as u32).any(|x| (r.y as u32..r.bottom() as u32).any(|y| red(x, y)));
+        for r in &rects {
+            assert!(ink_in(*r), "each tab writes its label inside its own rect: {r:?}");
+        }
+        for pair in rects.windows(2) {
+            let gap = Rect::new(pair[0].right(), pair[0].y, pair[1].x - pair[0].right(), pair[0].h);
+            assert!(gap.w >= 1. && !ink_in(gap), "no label ink between {:?} and {:?}", pair[0], pair[1]);
+        }
+        let (first, last) = (rects[0], rects[2]);
+        assert!(!ink_in(Rect::new(first.x - 20., first.y, 19., first.h)) && !ink_in(Rect::new(last.right() + 1., last.y, 20., last.h)), "nor outside the strip");
+    }
+
+    #[test]
+    fn a_row_text_wider_than_its_room_is_cut_with_dots_to_fit() {
+        let ten = &|s: &str| s.chars().count() as f32 * 10.;
+        assert_eq!(ellipsized("Short", 100., ten), "Short");
+        assert_eq!(ellipsized("exactly ten", 110., ten), "exactly ten");
+        assert_eq!(ellipsized("A very long item name", 100., ten), "A very ...");
+        assert_eq!(ellipsized("A very long item name", 40., ten), "A...");
+        assert_eq!(ellipsized("A very long item name", 30., ten), "", "no room for one letter and the dots");
+        assert_eq!(ellipsized("Ünïcode name", 80., ten), "Ünïco...");
+        assert_eq!(ellipsized("", 0., ten), "");
     }
 
     #[test]

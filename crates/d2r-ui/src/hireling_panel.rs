@@ -650,7 +650,7 @@ impl HirelingPanel {
         let origin = Self::origin(ui, layout);
         let output_scale = ui.scale;
         ui.scale *= layout.panel_scale;
-        let drawn = crate::inventory::draw_socket_area(ui, origin, at, pictures);
+        let drawn = crate::inventory::draw_socket_area(ui, origin, at, 1., pictures);
         ui.scale = output_scale;
         drawn
     }

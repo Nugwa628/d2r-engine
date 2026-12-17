@@ -59,8 +59,11 @@ use crate::text::{Style, VAlign};
 use crate::ui::{Frames, Id, Ui, id};
 
 pub mod attack;
+pub mod book;
 pub mod resistance;
 pub mod resistance_sources;
+
+use resistance::DamageRow;
 
 pub const LAYOUT: &str = "characterstatspanelhd.json";
 /// Click message of the close button (SOURCE); the panel also closes itself.
@@ -241,6 +244,8 @@ pub struct CharacterSheet<'a> {
     pub resistances: [Option<i32>; 4],
     /// Effective resistance cap per element (`min(75 + max_bonus, 95)`), used for gold color coding.
     pub resistance_caps: [Option<i32>; 4],
+    /// Totals of stats 36, 37 and 38 (physical, magic, maximum magic resistance); `None` = unknown ([`resistance::DamageRow`]).
+    pub damage_resists: [Option<i32>; 3],
     pub left: SkillStats<'a>,
     pub right: SkillStats<'a>,
 }
@@ -480,6 +485,15 @@ pub fn format_string(format: &str, args: &[String]) -> String {
     out
 }
 
+/// A Physical or Magic Resistance value box, `<prefix>PhysicalText` or `<prefix>MagicText` plus `Capped` or `Negative`:
+/// whether it is the physical one and its tone suffix.
+fn damage_box(name: &str) -> Option<(bool, &str)> {
+    [(true, "PhysicalText"), (false, "MagicText")].into_iter().find_map(|(physical, kind)| {
+        let tail = &name[name.find(kind)? + kind.len()..];
+        matches!(tail, "" | "Capped" | "Negative").then_some((physical, tail))
+    })
+}
+
 fn content(path: &str, sheet: &CharacterSheet<'_>, layout: &CharacterPanelLayout, text: &dyn Fn(&str) -> String) -> Content {
     let blank = || text(BLANK);
     let show = |v: Option<String>| Content::Text(v.unwrap_or_else(blank), None);
@@ -529,6 +543,20 @@ fn content(path: &str, sheet: &CharacterSheet<'_>, layout: &CharacterPanelLayout
         }
         None => show(None),
     };
+    if let Some((physical, box_tone)) = damage_box(rest) {
+        let [physical_total, magic, max_magic] = sheet.damage_resists;
+        let row = if physical { DamageRow::physical(physical_total) } else { DamageRow::magic(magic, max_magic) };
+        let wanted = match row.map(DamageRow::tone) {
+            None | Some(resistance::Tone::Normal) => "",
+            Some(resistance::Tone::Capped) => "Capped",
+            Some(resistance::Tone::Negative) => "Negative",
+        };
+        return match row {
+            _ if box_tone != wanted => Content::Hidden,
+            Some(r) => Content::Text(format_string(&text("@CharacterSheetResistanceStat"), &[r.value.to_string()]), None),
+            None => show(None),
+        };
+    }
     match rest {
         "CharacterName" => show(sheet.name.map(str::to_string)),
         "FullClassInfo" => Content::Text(
@@ -647,9 +675,17 @@ pub struct BookArt {
     pub tabs: Vec<Rect>,
     /// The stone page body under the header.
     pub body: Rect,
+    /// The authored page line and All Stats row slots; `None` when the layout has none.
+    pub slots: Option<book::BookSlots>,
 }
 
 const PAGE_BODY: &str = "SbPageBody";
+
+/// The top-level widgets kept under a stat book folder tab; every other widget is the sheet's and neither draws nor takes the pointer.
+const BOOK_CHROME: &[&str] = &[
+    "ClickCatcherWidget", "Background", "LeftHinge", "StatsPanelTitle", "CharacterName", "FullClassInfo", "XpProgress", "CombinedXP",
+    "StatBookMarker", "StatBookTabs", PAGE_BODY, "SbTabsToggle", "CloseButton",
+];
 
 /// The tab index of a selected-tab overlay (`SbTab<i>Selected`, `SbTab<i>SelectedLabel`), by widget name.
 fn selected_tab_overlay(name: &str) -> Option<usize> {
@@ -689,6 +725,9 @@ impl CharacterPanel {
     /// Whether `w` is drawn: the layout's `visible` flags (groups included), with the stat book's selected tab and page body on top.
     fn shows(&self, w: &PanelWidget) -> bool {
         let Some(chrome) = self.chrome else { return w.visible };
+        if chrome.selected_tab != 0 && !BOOK_CHROME.contains(&w.base_path().split('/').next().unwrap_or_default()) {
+            return false;
+        }
         let name = w.base_path().rsplit('/').next().unwrap_or_default();
         if name == PAGE_BODY {
             return chrome.page_body;
@@ -709,7 +748,8 @@ impl CharacterPanel {
         let body = layout.widget(&format!("StatBookTabs/{PAGE_BODY}")).or_else(|| layout.widget(PAGE_BODY))?;
         let sheet = ui.sheet(body.str("filename")?)?;
         let at = px(body.rect);
-        (!tabs.is_empty()).then(|| BookArt { tabs, body: Rect::new(at.x, at.y, sheet.frame_w as f32 * s, sheet.h as f32 * s) })
+        let slots = book::BookSlots::read(ui, layout, o, s);
+        (!tabs.is_empty()).then(|| BookArt { tabs, body: Rect::new(at.x, at.y, sheet.frame_w as f32 * s, sheet.h as f32 * s), slots })
     }
 
     /// Disarm the previous gesture and hover before the next draw, while keeping the panel open.
@@ -790,10 +830,17 @@ impl CharacterPanel {
                 }
                 "TextBoxWidget" => {
                     if let Some(style) = w.style {
+                        let mut style = style;
                         let (shown, color) = match content(w.base_path(), sheet, layout, &text) {
                             Content::Layout => {
                                 let shown = w.str("text").map(|source| layout_text(ui, source, &w.fields, &style, r.w));
-                                (shown.unwrap_or_default(), None)
+                                let literal = w.str("text").is_some_and(|source| !source.trim_start().starts_with('@'));
+                                let (shown, fitted) = match shown {
+                                    Some(shown) if literal && shown.contains('\n') => fit_literal(ui, &shown, style, w.leading[0], r),
+                                    shown => (shown.unwrap_or_default(), style),
+                                };
+                                style = fitted;
+                                (shown, None)
                             }
                             Content::Text(t, c) => (t, c),
                             Content::Hidden => continue,
@@ -843,6 +890,15 @@ impl CharacterPanel {
                     let frames = w.frames();
                     let frame = if !enabled { frames.disabled } else if resp.held { frames.pressed } else if resp.hovered { frames.hovered } else { frames.normal };
                     ui.image_in(&sh, frame, r, [1.; 4]);
+                    // An inactive stat book folder tab writes its own `textString`; the selected one has its overlay label.
+                    if let Some(label) = w.str("textString").filter(|t| !t.is_empty())
+                        && let Some(slot) = layout.widget(&format!("{}SelectedLabel", w.path))
+                        && let Some(style) = slot.style
+                        && !layout.widget(&format!("{}Selected", w.path)).is_some_and(|gem| self.shows(gem))
+                    {
+                        let style = jsonc::color_of(w.fields.get("textColor")).map_or(style, |c| style.color(c));
+                        ui.text(&assets.text(label), &style, px(slot.rect));
+                    }
                     if enabled && let Some(t) = w.str("tooltipString") {
                         tips.push((w.path.clone(), r, assets.text(t), w.fields.clone()));
                     }
@@ -889,6 +945,24 @@ impl CharacterPanel {
         }
         action
     }
+}
+
+/// A literal multiline label in `area`: one line when it fits, else the largest size that fits the width and height.
+fn fit_literal(ui: &Ui<'_>, text: &str, style: Style, leading: f32, area: Rect) -> (String, Style) {
+    if area.w <= 0. || area.h <= 0. {
+        return (text.to_string(), style);
+    }
+    let single = text.replace('\n', " ");
+    if ui.text_width(&single, &style) <= area.w && ui.line_h(&style) <= area.h {
+        return (single, style);
+    }
+    let lines = text.split('\n').count() as f32;
+    let fits = |st: &Style| text.split('\n').map(|l| ui.text_width(l, st)).fold(0f32, f32::max) <= area.w && ui.line_h(st) * leading * lines <= area.h;
+    let mut fitted = style;
+    while !fits(&fitted) && fitted.size > style.size * 0.4 {
+        fitted.size *= 0.94;
+    }
+    (text.to_string(), fitted)
 }
 
 /// Lines of `text` (`\n`, standard order) stacked in `area`; the alternative style when a line does not fit. Shared
@@ -1028,6 +1102,9 @@ mod tests {
             "fields": {"anchor": {"x": 0, "y": 0}, "rect": rect(0, 0, 400, 400)},
             "children": [
                 node("TextBoxWidget", "CharacterName", json!({}), vec![]),
+                node("TextBoxWidget", "StrengthStat", json!({}), vec![]),
+                node("ButtonWidget", "AdvancedStats", json!({}), vec![]),
+                node("ButtonWidget", "CloseButton", json!({}), vec![]),
                 node("Widget", "StatBookTabs", json!({"rect": rect(0, 0, 0, 0)}), tabs),
                 node("ImageWidget", "SbPageBody", json!({"rect": rect(5, 100, 0, 0), "filename": "stone", "visible": false}), vec![]),
                 node("Widget", "StatBookAll", json!({"visible": false}), vec![node("TextBoxWidget", "SbSearchLabel", json!({"visible": true}), vec![])]),
@@ -1057,8 +1134,11 @@ mod tests {
         assert!(page.contains(&"StatBookTabs/SbTab1Selected") && page.contains(&"StatBookTabs/SbTab1SelectedLabel"), "{page:?}");
         assert!(!page.contains(&"StatBookTabs/SbTab0Selected") && !page.contains(&"StatBookTabs/SbTab0SelectedLabel"), "{page:?}");
         assert!(page.contains(&"SbPageBody") && !page.contains(&"StatBookAll/SbSearchLabel"), "{page:?}");
+        assert!(!page.contains(&"StrengthStat") && !page.contains(&"AdvancedStats"), "sheet widgets neither draw nor take the pointer under a book tab: {page:?}");
+        assert!(page.contains(&"CharacterName") && page.contains(&"CloseButton"), "the frame, header and close button stay on every tab: {page:?}");
         panel.set_book_chrome(Some(BookChrome { selected_tab: 0, page_body: false }));
-        assert!(!shown(&panel).contains(&"SbPageBody"));
+        let sheet = shown(&panel);
+        assert!(!sheet.contains(&"SbPageBody") && sheet.contains(&"StrengthStat") && sheet.contains(&"AdvancedStats"), "{sheet:?}");
     }
 
     #[test]
@@ -1300,6 +1380,7 @@ mod tests {
             mana: [Some(283), Some(283)],
             resistances: [Some(26), Some(75), Some(75), Some(74)],
             resistance_caps: [Some(75), Some(75), Some(75), Some(75)],
+            damage_resists: [None; 3],
             left: SkillStats { skill: Some("B. Hammer"), damage: Measured::One([826, 837]), rating_row: Some(false), ..Default::default() },
             right: SkillStats { skill: Some("Attack"), damage: Measured::Two([4, 8], [2, 3]), rating: Measured::Two(30, 60), ..Default::default() },
         };
@@ -1605,6 +1686,52 @@ mod tests {
         assert_eq!(content("ColdText", &sheet, &l, &t), Content::Text("75%".into(), None), "75% below 80% cap stays white");
         assert_eq!(content("LightningText", &sheet, &l, &t), Content::Text("80%".into(), Some(gold)), "80% at 80% cap turns gold");
         assert_eq!(content("PoisonText", &sheet, &l, &t), Content::Text("95%".into(), Some(gold)), "95% at 95% cap turns gold");
+    }
+
+    #[test]
+    fn physical_and_magic_rows_fill_only_the_box_of_their_colour() {
+        let l = layout();
+        let boxes = |name: &str, sheet: &CharacterSheet<'_>| {
+            ["", "Capped", "Negative"].map(|tone| content(&format!("Ext{name}Text{tone}"), sheet, &l, &sample_text))
+        };
+        let text = |t: &str| Content::Text(t.into(), None);
+        assert_eq!([damage_box("PhysicalTextCapped"), damage_box("xMagicText"), damage_box("FireText"), damage_box("MagicTextX")], [Some((true, "Capped")), Some((false, "")), None, None]);
+        // Physical: stat 36 held to 50; Magic: stat 37 held to min(95, 75 + stat 38).
+        let sheet = |damage_resists| CharacterSheet { damage_resists, ..Default::default() };
+        assert_eq!(boxes("Physical", &sheet([Some(20), Some(0), Some(0)])), [text("20%"), Content::Hidden, Content::Hidden]);
+        assert_eq!(boxes("Physical", &sheet([Some(80), Some(0), Some(0)])), [Content::Hidden, text("50%"), Content::Hidden]);
+        assert_eq!(boxes("Physical", &sheet([Some(-30), Some(0), Some(0)])), [Content::Hidden, Content::Hidden, text("-30%")]);
+        assert_eq!(boxes("Magic", &sheet([Some(0), Some(60), Some(10)])), [text("60%"), Content::Hidden, Content::Hidden]);
+        assert_eq!(boxes("Magic", &sheet([Some(0), Some(90), Some(10)])), [Content::Hidden, text("85%"), Content::Hidden]);
+        assert_eq!(boxes("Magic", &sheet([Some(0), Some(-250), Some(0)])), [Content::Hidden, Content::Hidden, text("-100%")]);
+        // An incomplete total keeps the blank value in the neutral box only.
+        assert_eq!(boxes("Magic", &sheet([Some(0), Some(60), None])), [text("?"), Content::Hidden, Content::Hidden]);
+        assert_eq!(boxes("Physical", &CharacterSheet::default()), [text("?"), Content::Hidden, Content::Hidden]);
+    }
+
+    #[test]
+    fn a_literal_multiline_label_fits_one_line_or_shrinks_into_its_box() {
+        use crate::{assets::GameReader, text::Fonts, ui::{Input, UiState}};
+        let reader = GameReader::new().expect("the installed game files");
+        let assets = Assets::load(Box::new(reader)).unwrap();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut state = UiState::default();
+        let input = Input::default();
+        let ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1600, 900);
+        let style = Style::new(crate::assets::Face::Formal, 20., crate::style::WHITE);
+        let one_line = ui.text_width("Fire Resist", &style);
+        let roomy = Rect::new(0., 0., one_line + 4., ui.line_h(&style) + 2.);
+        let (shown, kept) = fit_literal(&ui, "Fire\nResist", style, 1., roomy);
+        assert_eq!((shown.as_str(), kept.size), ("Fire Resist", style.size), "a label that fits on one line becomes one line");
+        let narrow = Rect::new(0., 0., ui.text_width("Resist", &style) * 0.7, ui.line_h(&style) * 1.3);
+        let (shown, fitted) = fit_literal(&ui, "Fire\nResist", style, 1., narrow);
+        assert_eq!(shown, "Fire\nResist");
+        assert!(fitted.size < style.size, "the stack shrinks until both lines fit");
+        let widest = ui.text_width("Resist", &fitted);
+        assert!(widest <= narrow.w + 0.01, "width {widest} fits {}", narrow.w);
+        assert!(ui.line_h(&fitted) * 2. <= narrow.h + 0.01, "height fits {}", narrow.h);
+        let (_, same) = fit_literal(&ui, "Fire\nResist", style, 1., Rect::new(0., 0., 0., 0.));
+        assert_eq!(same.size, style.size, "an empty box is left alone");
     }
 
     #[test]

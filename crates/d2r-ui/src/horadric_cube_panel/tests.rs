@@ -49,7 +49,7 @@ fn synthetic_layout_reads_the_cube_widgets() {
     let l = layout();
     assert_eq!((l.anchor, l.rect), ([0.0, 0.5], LRect { x: 10., y: -20., w: 300., h: 400. }));
     assert_eq!(l.click_catcher, LRect { x: 1., y: 2., w: 30., h: 40. });
-    assert_eq!(l.grid, GridLayout { origin: [43., 53.], cells: [3, 4], cell: [10., 10.], gem_socket: Some("Socket".into()) });
+    assert_eq!(l.grid, GridLayout { origin: [43., 53.], cells: [3, 4], cell: [10., 10.], scale: 1., gem_socket: Some("Socket".into()) });
     assert_eq!((l.background.as_ref().unwrap().sheet.as_str(), l.hinge.as_ref().unwrap().at), ("CubeArt", [-5., 7.]));
     assert_eq!(l.title.as_ref().unwrap().text, "@box");
     let t = l.transmute.as_ref().unwrap();

@@ -210,13 +210,7 @@ impl VendorLayout {
         };
 
         let g = field("grid").ok_or("no grid widget")?;
-        let count = jsonc::xy_of(g.get("cellCount"));
-        let grid = GridLayout {
-            origin: xy(&g),
-            cells: [count[0] as u8, count[1] as u8],
-            cell: jsonc::xy_of(g.get("cellSize")),
-            gem_socket: string(&g, "gemSocketFilename"),
-        };
+        let grid = GridLayout::from_widget(xy(&g), &g);
         let t = field("tabs").ok_or("no tabs widget")?;
         let frames = |k: &str| -> Vec<i32> {
             t.get(k).and_then(Value::as_array).map(|a| a.iter().map(|v| v.as_i64().unwrap_or(-1) as i32).collect()).unwrap_or_default()
@@ -697,7 +691,7 @@ impl VendorPanel {
                     };
                     ui.fill(area, fill);
                 }
-                inventory::draw_item_styled(ui, &s.item, area, false, self.item_visual(s.item.id));
+                inventory::draw_item_scaled(ui, &s.item, area, false, self.item_visual(s.item.id), grid.scale);
                 if pointed {
                     self.hovered = Some(VendorHover::Store { item_id: s.item.id, tab: s.tab });
                     self.hovered_anchor = Some((s.item.id, area));
@@ -789,7 +783,7 @@ impl VendorPanel {
     ) -> usize {
         let Some(at) = self.socket_area(layout, store, grid, item_id) else { return 0 };
         let transform = layout.transform([ui.w, ui.h]);
-        transform.paint(ui, |ui| inventory::draw_socket_area(ui, transform.origin, at, pictures))
+        transform.paint(ui, |ui| inventory::draw_socket_area(ui, transform.origin, at, layout.grid.scale, pictures))
     }
 }
 

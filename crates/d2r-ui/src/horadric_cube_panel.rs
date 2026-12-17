@@ -172,13 +172,7 @@ impl CubeLayout {
             })
         };
         let g = widget("grid").ok_or("no grid widget")?;
-        let count = jsonc::xy_of(g.get("cellCount"));
-        let grid = GridLayout {
-            origin: xy(&g),
-            cells: [count[0] as u8, count[1] as u8],
-            cell: jsonc::xy_of(g.get("cellSize")),
-            gem_socket: string(&g, "gemSocketFilename"),
-        };
+        let grid = GridLayout::from_widget(xy(&g), &g);
         let flourish = widget("flourish").and_then(|f| {
             Some(FlourishLayout {
                 at: xy(&f),
@@ -458,7 +452,7 @@ impl CubePanel {
         let area = layout.grid.footprint(column, row, item.size);
         let sockets = inventory::SocketArea { sheet, area, size: item.size };
         let transform = layout.transform([ui.w, ui.h]);
-        transform.paint(ui, |ui| inventory::draw_socket_area(ui, transform.origin, sockets, pictures))
+        transform.paint(ui, |ui| inventory::draw_socket_area(ui, transform.origin, sockets, layout.grid.scale, pictures))
     }
 
     /// The cube item on the cursor, while it still matches the published cube.
@@ -668,7 +662,7 @@ impl CubePanel {
                 };
                 ui.fill(area, fill);
             }
-            inventory::draw_item_styled(ui, item, area, false, self.item_visual(item.id));
+            inventory::draw_item_scaled(ui, item, area, false, self.item_visual(item.id), grid.scale);
             if pointed {
                 self.hovered = Some((item.id, area));
             }

@@ -56,6 +56,54 @@ impl Element {
     }
 }
 
+/// Ceiling of Physical Resistance (stat 36 has no maximum stat).
+pub const PHYSICAL_MAX: i32 = 50;
+/// Floor of every sheet resistance.
+pub const FLOOR: i32 = -100;
+
+/// The colour class of a Physical or Magic Resistance row; the layout has one value box per class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Normal,
+    Capped,
+    Negative,
+}
+
+/// One Physical or Magic Resistance row: the value the game applies and the ceiling it is held to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DamageRow {
+    pub value: i32,
+    pub cap: i32,
+}
+
+impl DamageRow {
+    fn clamp(raw: i32, cap: i32) -> Self {
+        Self { value: raw.clamp(FLOOR, cap), cap }
+    }
+
+    /// Gold at the cap, red below zero, otherwise white (the elemental rows' rule).
+    pub fn tone(self) -> Tone {
+        if self.value >= self.cap {
+            Tone::Capped
+        } else if self.value < 0 {
+            Tone::Negative
+        } else {
+            Tone::Normal
+        }
+    }
+
+    /// Physical Resistance from the total of stat 36; no difficulty penalty. `None` while that total is unknown.
+    pub fn physical(damage_resist: Option<i32>) -> Option<Self> {
+        Some(Self::clamp(damage_resist?, PHYSICAL_MAX))
+    }
+
+    /// Magic Resistance from stats 37 and 38 (ceiling `min(95, 75 + stat 38)`), no difficulty penalty; `None` if either is unknown.
+    pub fn magic(magic_resist: Option<i32>, max_magic_resist: Option<i32>) -> Option<Self> {
+        let cap = BASE_MAX.saturating_add(max_magic_resist?).min(ABSOLUTE_MAX);
+        Some(Self::clamp(magic_resist?, cap))
+    }
+}
+
 /// Explicit totals of one element (module note); `None` = unknown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ResistanceTotal {
@@ -185,6 +233,23 @@ mod tests {
         // a negative maximum bonus lowers the cap of a positive value only
         assert_eq!(r.displayed(0, true, total(50, -40)), Some(35));
         assert_eq!(r.displayed(1, true, total(50, -100)), Some(-10));
+    }
+
+    #[test]
+    fn physical_and_magic_rows_follow_the_sheet_rules() {
+        let row = |value, cap| Some(DamageRow { value, cap });
+        assert_eq!(DamageRow::physical(Some(20)), row(20, 50));
+        assert_eq!(DamageRow::physical(Some(80)), row(50, 50), "no max stat: the ceiling is 50");
+        assert_eq!(DamageRow::physical(Some(-250)), row(-100, 50));
+        assert_eq!(DamageRow::physical(None), None);
+        assert_eq!(DamageRow::magic(Some(30), Some(0)), row(30, 75));
+        assert_eq!(DamageRow::magic(Some(90), Some(10)), row(85, 85));
+        assert_eq!(DamageRow::magic(Some(99), Some(40)), row(95, 95), "held to 95");
+        assert_eq!(DamageRow::magic(Some(10), Some(i32::MAX)), row(10, 95), "no wrap");
+        assert_eq!(DamageRow::magic(Some(-300), Some(0)), row(-100, 75));
+        assert_eq!(DamageRow::magic(Some(30), None), None);
+        assert_eq!(DamageRow::magic(None, Some(0)), None);
+        assert_eq!([DamageRow::physical(Some(50)), DamageRow::physical(Some(-1)), DamageRow::physical(Some(0))].map(|r| r.unwrap().tone()), [Tone::Capped, Tone::Negative, Tone::Normal]);
     }
 
     #[test]

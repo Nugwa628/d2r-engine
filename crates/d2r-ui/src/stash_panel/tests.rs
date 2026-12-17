@@ -65,7 +65,7 @@ fn synthetic_layouts_read_the_widgets_and_scope_the_basic_stash() {
     let (base, derived) = layouts();
     assert_eq!((base.anchor, base.rect), ([0.0, 0.5], LRect { x: 10., y: -20., w: 300., h: 400. }));
     assert_eq!(base.click_catcher, LRect { x: 0., y: 0., w: 300., h: 400. }, "no catcher widget: the whole panel");
-    assert_eq!(base.grid, GridLayout { origin: [20., 30.], cells: [4, 2], cell: [10., 10.], gem_socket: None });
+    assert_eq!(base.grid, GridLayout { origin: [20., 30.], cells: [4, 2], cell: [10., 10.], scale: 1., gem_socket: None });
     assert_eq!((base.withdraw.as_ref().unwrap().at, base.close.as_ref().unwrap().message.as_str()), ([5., 6.], "C"));
     assert!(base.tabs.is_none() && base.title.is_none());
     // derived: the container's grid, gold and withdraw win over the base's root widgets the merge keeps

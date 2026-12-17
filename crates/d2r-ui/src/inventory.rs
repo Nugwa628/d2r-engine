@@ -1033,7 +1033,7 @@ impl InventoryPanel {
                 };
                 ui.fill(area, fill);
             }
-            draw_item_styled(ui, item, area, false, self.item_visual(item.id));
+            draw_item_scaled(ui, item, area, false, self.item_visual(item.id), grid.scale);
             if pointed {
                 self.hovered = Some(item.id);
             }
@@ -1115,7 +1115,7 @@ impl InventoryPanel {
             }
             match visible {
                 Some(item) => {
-                    draw_item_styled(ui, item, area, true, self.item_visual(item.id));
+                    draw_item_scaled(ui, item, area, true, self.item_visual(item.id), slot.scale);
                     if hit.hovered {
                         self.hovered = Some(item.id);
                     }
@@ -1126,13 +1126,13 @@ impl InventoryPanel {
                         && ghost_loc == slot.body_loc
                         && let Some(sheet) = ui.sheet(ghost_icon)
                     {
-                        let size = [ui.px(sheet.frame_w as f32), ui.px(sheet.h as f32)];
+                        let size = [ui.px(sheet.frame_w as f32 * slot.scale), ui.px(sheet.h as f32 * slot.scale)];
                         let at = [area.x + (area.w - size[0]) * 0.5, area.y + (area.h - size[1]) * 0.5];
                         ui.image_in(&sheet, 0, Rect::new(at[0], at[1], size[0], size[1]), [1.0, 0.65, 0.65, 0.42]);
                         drew_ghost = true;
                     }
                     if !drew_ghost && let Some(bg) = &slot.background {
-                        ui.image(bg, 0, [area.x, area.y], [1.; 4]);
+                        ui.scaled(slot.scale, |ui| ui.image(bg, 0, [area.x, area.y], [1.; 4]));
                     }
                 }
             }
@@ -1286,9 +1286,10 @@ pub struct SocketArea<'l> {
 
 /// The one socket drawer of the panels (module note), `origin` = the panel origin in pixels. Returns the pictures
 /// drawn (socket and filler pictures); none without the socket picture's sheet or an arrangement.
-pub fn draw_socket_area(ui: &mut Ui<'_>, origin: [f32; 2], at: SocketArea<'_>, pictures: &[SocketPicture<'_>]) -> usize {
+pub fn draw_socket_area(ui: &mut Ui<'_>, origin: [f32; 2], at: SocketArea<'_>, widget_scale: f32, pictures: &[SocketPicture<'_>]) -> usize {
     let Some(socket) = ui.sheet(at.sheet) else { return 0 };
-    let Some(rects) = socket_rects(at.area, at.size, pictures.len(), [socket.frame_w as f32, socket.h as f32]) else { return 0 };
+    let native = [socket.frame_w as f32 * widget_scale, socket.h as f32 * widget_scale];
+    let Some(rects) = socket_rects(at.area, at.size, pictures.len(), native) else { return 0 };
     let mut drawn = 0;
     for (spot, icon) in socket_layers(&rects, pictures) {
         let filler = match icon {
@@ -1303,7 +1304,7 @@ pub fn draw_socket_area(ui: &mut Ui<'_>, origin: [f32; 2], at: SocketArea<'_>, p
         ui.image_in(&socket, 0, area, [1., 1., 1., 0.25]);
         drawn += 1;
         if let Some(filler) = filler {
-            let s = [ui.px(filler.frame_w as f32), ui.px(filler.h as f32)];
+            let s = [ui.px(filler.frame_w as f32 * widget_scale), ui.px(filler.h as f32 * widget_scale)];
             ui.image_in(&filler, 0, Rect::new(area.x + (area.w - s[0]) * 0.5, area.y + (area.h - s[1]) * 0.5, s[0], s[1]), [1.; 4]);
             drawn += 1;
         }
@@ -1316,22 +1317,27 @@ impl InventoryPanel {
     /// fits, an equipped item in a slot with `gemSocketFilename` (its cells centred in the slot). `None` with a closed
     /// panel, an item carried (HYPOTHESIS, module note), or an item or widget without a socket picture.
     pub fn socket_area<'l>(&self, layout: &'l InventoryLayout, inventory: &Inventory<'_>, item_id: u32) -> Option<SocketArea<'l>> {
+        self.socket_target(layout, inventory, item_id).map(|(area, _)| area)
+    }
+
+    /// [`Self::socket_area`] with the `rect.scale` of the grid or slot that holds the item.
+    fn socket_target<'l>(&self, layout: &'l InventoryLayout, inventory: &Inventory<'_>, item_id: u32) -> Option<(SocketArea<'l>, f32)> {
         if !self.open || self.selection(inventory).is_some() || self.server_cursor.is_some() {
             return None;
         }
         let item = inventory.items.iter().find(|item| item.id == item_id)?;
-        let (sheet, area) = match item.location {
+        let (sheet, area, scale) = match item.location {
             // The bag draws an item only where its footprint fits (`draw_panel`).
             Location::Bag { column, row } if inventory.fits(item, item.location) => {
-                (layout.grid.gem_socket.as_deref()?, layout.grid.footprint(column, row, item.size))
+                (layout.grid.gem_socket.as_deref()?, layout.grid.footprint(column, row, item.size), layout.grid.scale)
             }
             Location::Bag { .. } => return None,
             Location::Equipment(body) => {
                 let slot = layout.slots.iter().find(|slot| slot.body_loc == body)?;
-                (slot.gem_socket.as_deref()?, slot_footprint(slot.rect, item.size, layout.grid.cell)?)
+                (slot.gem_socket.as_deref()?, slot_footprint(slot.rect, item.size, slot.cell)?, slot.scale)
             }
         };
-        Some(SocketArea { sheet, area, size: item.size })
+        Some((SocketArea { sheet, area, size: item.size }, scale))
     }
 
     /// Draws the socket pictures of `item_id` (module note), one [`SocketPicture`] per socket by socket number, over
@@ -1345,9 +1351,9 @@ impl InventoryPanel {
         item_id: u32,
         pictures: &[SocketPicture<'_>],
     ) -> usize {
-        let Some(at) = self.socket_area(layout, inventory, item_id) else { return 0 };
+        let Some((at, scale)) = self.socket_target(layout, inventory, item_id) else { return 0 };
         let transform = layout.transform([ui.w, ui.h]);
-        transform.paint(ui, |ui| draw_socket_area(ui, transform.origin, at, pictures))
+        transform.paint(ui, |ui| draw_socket_area(ui, transform.origin, at, scale, pictures))
     }
 }
 
@@ -1405,6 +1411,11 @@ pub(crate) fn draw_quantity_badge(ui: &mut Ui<'_>, area: Rect, quantity: u32) {
     ui.push_clip(area);
     ui.text(&quantity.to_string(), &style, rect);
     ui.pop_clip();
+}
+
+/// [`draw_item_styled`] at a widget's `rect.scale` (sprite, label and quantity badge scale with it).
+pub(crate) fn draw_item_scaled(ui: &mut Ui<'_>, item: &Item<'_>, area: Rect, centred: bool, visual: ItemVisual, widget_scale: f32) {
+    ui.scaled(widget_scale, |ui| draw_item_styled(ui, item, area, centred, visual));
 }
 
 /// An item picture at its native size: centred in `area` (`centred`) or from its top-left corner, applying
@@ -1780,7 +1791,7 @@ mod tests {
             gold_amount: None,
             gold_button: None,
             close: None,
-            grid: GridLayout { origin: [93., 897.], cells: [10, 4], cell: [98., 98.], gem_socket: None },
+            grid: GridLayout { origin: [93., 897.], cells: [10, 4], cell: [98., 98.], scale: 1., gem_socket: None },
             slots: Vec::new(),
             swap: None,
         };
@@ -1846,6 +1857,8 @@ mod tests {
             name: name.to_owned(),
             body_loc,
             rect,
+            cell: [98., 98.],
+            scale: 1.,
             background: None,
             gem_socket,
         };
@@ -1861,7 +1874,7 @@ mod tests {
             gold_amount: None,
             gold_button: None,
             close: None,
-            grid: GridLayout { origin: [93., 897.], cells: [10, 4], cell: [98., 98.], gem_socket: socket.clone() },
+            grid: GridLayout { origin: [93., 897.], cells: [10, 4], cell: [98., 98.], scale: 1., gem_socket: socket.clone() },
             slots: vec![
                 slot("slot_head", body_loc::HEAD, LRect { x: 600., y: 40., w: 216., h: 216. }, socket.clone()),
                 slot("slot_neck", body_loc::NECK, LRect { x: 840., y: 80., w: 98., h: 98. }, None),
@@ -1960,8 +1973,8 @@ mod tests {
         let item = Item { id: 1, label: "Ring", size: [1, 1], location, icon: Some(ring) };
         draw_item_styled(&mut ui, &item, Rect::new(50., 50., 49., 49.), false, ItemVisual::default());
         let spot = SocketArea { sheet: socket, area: LRect { x: 100., y: 100., w: 98., h: 98. }, size: [1, 1] };
-        assert_eq!(draw_socket_area(&mut ui, [0., 0.], spot, &[SocketPicture::Filled(Some(jewel))]), 2);
-        assert_eq!(draw_socket_area(&mut ui, [0., 0.], spot, &[SocketPicture::Filled(Some("missing-filler"))]), 0);
+        assert_eq!(draw_socket_area(&mut ui, [0., 0.], spot, 1., &[SocketPicture::Filled(Some(jewel))]), 2);
+        assert_eq!(draw_socket_area(&mut ui, [0., 0.], spot, 1., &[SocketPicture::Filled(Some("missing-filler"))]), 0);
         let draw = ui.finish().0;
         assert_eq!(draw.quads.len(), 3);
         for (quad, name) in draw.quads.iter().zip([ring, socket, jewel]) {
@@ -2733,7 +2746,7 @@ mod send_to_stash_tests {
                 fields: serde_json::Value::Null,
             }),
             close: None,
-            grid: GridLayout { origin: [93., 897.], cells: [10, 4], cell: [98., 98.], gem_socket: None },
+            grid: GridLayout { origin: [93., 897.], cells: [10, 4], cell: [98., 98.], scale: 1., gem_socket: None },
             slots: Vec::new(),
             swap: None,
         }

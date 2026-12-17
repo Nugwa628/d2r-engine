@@ -1064,6 +1064,8 @@ pub struct StatBookLayout {
     pub list: ListGeometry,
     /// The tabs and the body are the host's own themed art: it draws the tab labels and the page stone, the book only the rows.
     pub themed: bool,
+    /// The themed panel's authored line and row slots ([`StatBookLayout::authored`]); `None` for the generated grid.
+    pub slots: Option<crate::character_panel::book::BookSlots>,
 }
 
 impl StatBookLayout {
@@ -1081,6 +1083,7 @@ impl StatBookLayout {
             line_h: line_h.max(1.),
             list: ListGeometry::new(body, line_h, true),
             themed: false,
+            slots: None,
         }
     }
 
@@ -1101,6 +1104,7 @@ impl StatBookLayout {
             line_h,
             list: ListGeometry::new(body, line_h, true),
             themed: true,
+            slots: None,
         }
     }
 
@@ -1111,11 +1115,17 @@ impl StatBookLayout {
 
     /// Page lines that fit the body whole (at least one).
     pub fn line_capacity(&self) -> usize {
-        ((self.body.h / self.line_h).floor() as usize).max(1)
+        match &self.slots {
+            Some(slots) => slots.lines.len().max(1),
+            None => ((self.body.h / self.line_h).floor() as usize).max(1),
+        }
     }
 
     /// The rectangle of page line `slot` (0 = top).
     pub fn line_rect(&self, slot: usize) -> Rect {
+        if let Some(line) = self.slots.as_ref().and_then(|s| s.lines.get(slot)) {
+            return line.rect;
+        }
         Rect::new(self.body.x, self.body.y + self.line_h * slot as f32, self.body.w, self.line_h)
     }
 
@@ -1159,6 +1169,8 @@ pub struct PageSnapshot {
 pub struct AllRowSnapshot {
     /// index into the shown list ([`StatBookState::shown`]) and into the [`VirtualSearchList`] rows
     pub index: u32,
+    /// the visible slot the row is in (0 = top)
+    pub slot: u32,
     pub rect: Rect,
     pub heading: bool,
     pub text: String,
@@ -1389,6 +1401,11 @@ impl StatBookState {
         StatBookLayout::new(panel, self.tabs.count() as usize, tab_h, line_h)
     }
 
+    /// The layout over a themed panel's `tabs`, `stone` and authored `slots`; `None` when its tab count is not this book's.
+    pub fn layout_authored(&self, panel: Rect, tabs: Vec<Rect>, stone: Rect, line_h: f32, slots: crate::character_panel::book::BookSlots) -> Option<StatBookLayout> {
+        (tabs.len() == self.tabs.count() as usize).then(|| StatBookLayout::authored(panel, tabs, stone, line_h, slots))
+    }
+
     /// The layout over a themed panel's folder `tabs` and page `stone`; `None` when the panel's tab count is not this book's.
     pub fn layout_themed(&self, panel: Rect, tabs: Vec<Rect>, stone: Rect, line_h: f32) -> Option<StatBookLayout> {
         (tabs.len() == self.tabs.count() as usize).then(|| StatBookLayout::themed(panel, tabs, stone, line_h))
@@ -1608,6 +1625,7 @@ impl StatBookState {
                 let line = &self.all.lines[shown.index];
                 Some(AllRowSnapshot {
                     index,
+                    slot: index - self.list.first_visible(),
                     rect: layout.list.slot_rect(index - self.list.first_visible()),
                     heading: line.heading,
                     text: line.text.clone(),

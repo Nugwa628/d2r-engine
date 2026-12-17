@@ -187,6 +187,15 @@ impl<'a> Ui<'a> {
         v * self.scale
     }
 
+    /// Runs `f` with the layout scale multiplied by a widget's `rect.scale`, then restores it.
+    pub fn scaled<T>(&mut self, widget_scale: f32, f: impl FnOnce(&mut Self) -> T) -> T {
+        let panel_scale = self.scale;
+        self.scale *= widget_scale;
+        let result = f(self);
+        self.scale = panel_scale;
+        result
+    }
+
     /// Origin (pixels) of an anchor (0..1 of the output) plus a layout offset.
     pub fn anchored(&self, anchor: [f32; 2], off: [f32; 2]) -> [f32; 2] {
         [anchor[0] * self.w + off[0] * self.scale, anchor[1] * self.h + off[1] * self.scale]

@@ -64,6 +64,18 @@ impl ExtraPageLayout {
         GridDims::new(self.cols, self.rows)
     }
 
+    /// The lease the tab shows: the bounding box of the charm rects clamped to the page, else the whole page.
+    pub fn visible(&self) -> CellRect {
+        let whole = CellRect::new(0, 0, self.cols, self.rows);
+        let clamped = self.charm_rects.iter().filter_map(|r| {
+            let (col, row) = (r.col.min(self.cols), r.row.min(self.rows));
+            let (cols, rows) = (r.cols.min(self.cols - col), r.rows.min(self.rows - row));
+            (cols > 0 && rows > 0).then_some((col, row, col + cols, row + rows))
+        });
+        let Some(bounds) = clamped.reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))) else { return whole };
+        CellRect::new(bounds.0, bounds.1, bounds.2 - bounds.0, bounds.3 - bounds.1)
+    }
+
     /// Whether the cell `x`, `y` of the page is inside a charm rect.
     pub fn is_charm_cell(&self, x: u8, y: u8) -> bool {
         x < self.cols && y < self.rows && self.charm_rects.iter().any(|r| r.contains(x, y))
@@ -149,11 +161,11 @@ impl<'a> PageContents<'a> {
     }
 }
 
-/// The page grid of the panel at one output size.
+/// A page's lease at one output size, drawn at the backpack grid origin with storage cells offset by the lease origin.
 struct PageGrid {
     grid: GridLayout,
     transform: PanelTransform,
-    cells: [u8; 2],
+    visible: CellRect,
 }
 
 impl PageGrid {
@@ -162,11 +174,40 @@ impl PageGrid {
         if page.dims().is_empty() {
             return None;
         }
-        Some(Self { grid: layout.grid.clone().with_dims(page.dims()), transform: layout.transform(extent), cells: page.dims().cells() })
+        let visible = page.visible();
+        let dims = GridDims::new(visible.cols, visible.rows);
+        Some(Self { grid: layout.grid.clone().with_dims(dims), transform: layout.transform(extent), visible })
     }
 
     fn screen(&self) -> ScreenGrid<'_> {
-        ScreenGrid::new(&self.grid, self.transform, self.cells)
+        ScreenGrid::new(&self.grid, self.transform, [self.visible.cols, self.visible.rows])
+    }
+
+    /// Whether the storage footprint of `size` at `x`, `y` lies inside the lease.
+    fn fits(&self, x: u8, y: u8, size: [u8; 2]) -> bool {
+        let v = self.visible;
+        size[0] > 0
+            && size[1] > 0
+            && x >= v.col
+            && y >= v.row
+            && u16::from(x) + u16::from(size[0]) <= u16::from(v.col) + u16::from(v.cols)
+            && u16::from(y) + u16::from(size[1]) <= u16::from(v.row) + u16::from(v.rows)
+    }
+
+    /// Screen rect of a storage footprint that [`Self::fits`].
+    fn area(&self, x: u8, y: u8, size: [u8; 2]) -> Rect {
+        self.screen().area(x - self.visible.col, y - self.visible.row, size)
+    }
+
+    /// The storage cell under `cursor`.
+    fn hit(&self, cursor: [f32; 2]) -> Option<(u8, u8)> {
+        let (x, y) = self.screen().hit(cursor)?;
+        Some((x + self.visible.col, y + self.visible.row))
+    }
+
+    /// Whether the painted backpack art already covers every visible cell, so no procedural cells are drawn.
+    fn painted(&self, layout: &InventoryLayout) -> bool {
+        self.visible.cols <= layout.grid.cells[0] && self.visible.rows <= layout.grid.cells[1]
     }
 }
 
@@ -264,21 +305,29 @@ impl InventoryTabs {
     }
 
     /// Screen rect of every tab in strip order for an output of `extent` pixels (empty when the strip has no width).
+    /// The strip sits in the gold row right-aligned to the grid, else below the grid or the tallest lease; the equipment frames stay uncovered.
     pub fn tab_rects(&self, layout: &InventoryLayout, extent: [f32; 2]) -> Vec<(Tab, Rect)> {
         let grid = &layout.grid;
         let count = self.pages.len() + 1;
         let m = &self.metrics;
-        let strip_w = f32::from(grid.cells[0]) * grid.cell[0];
-        let width = ((strip_w - m.spacing * (count - 1) as f32) / count as f32).min(m.max_width);
+        let right = grid.origin[0] + f32::from(grid.cells[0]) * grid.cell[0];
+        let (left, y) = match &layout.gold_amount {
+            Some(gold) => (gold.rect.x + gold.rect.w + m.spacing, gold.rect.y + (gold.rect.h - m.height) * 0.5),
+            None => {
+                let rows = self.pages.iter().map(|p| p.visible().rows).fold(grid.cells[1], u8::max);
+                (grid.origin[0], grid.origin[1] + f32::from(rows) * grid.cell[1] + m.gap)
+            }
+        };
+        let width = (((right - left) - m.spacing * (count - 1) as f32) / count as f32).min(m.max_width);
         if !(width > 0. && m.height > 0.) {
             return Vec::new();
         }
+        let start = if layout.gold_amount.is_some() { right - (width * count as f32 + m.spacing * (count - 1) as f32) } else { left };
         let transform = layout.transform(extent);
-        let y = grid.origin[1] - m.gap - m.height;
         self.tabs()
             .enumerate()
             .map(|(i, tab)| {
-                let x = grid.origin[0] + i as f32 * (width + m.spacing);
+                let x = start + i as f32 * (width + m.spacing);
                 (tab, transform.rect(LRect { x, y, w: width, h: m.height }))
             })
             .collect()
@@ -303,15 +352,14 @@ impl InventoryTabs {
     /// Screen rect of cell `x`, `y` of the active page; none outside the page.
     pub fn cell_rect(&self, layout: &InventoryLayout, extent: [f32; 2], x: u8, y: u8) -> Option<Rect> {
         let grid = PageGrid::new(layout, extent, self.active_page()?)?;
-        let screen = grid.screen();
-        screen.fits(x, y, [1, 1]).then(|| screen.area(x, y, [1, 1]))
+        grid.fits(x, y, [1, 1]).then(|| grid.area(x, y, [1, 1]))
     }
 
     /// The cell of the active page under `cursor`; none outside its grid and while the backpack is active.
     pub fn click_at(&self, layout: &InventoryLayout, extent: [f32; 2], cursor: [f32; 2]) -> Option<PageClick> {
         let page = self.active_page()?;
         let grid = PageGrid::new(layout, extent, page)?;
-        let (x, y) = grid.screen().hit(cursor)?;
+        let (x, y) = grid.hit(cursor)?;
         Some(PageClick { page: page.page, x, y })
     }
 
@@ -347,36 +395,41 @@ impl InventoryTabs {
         };
         let screen = grid.screen();
         let bounds = screen.bounds();
-        ui.fill(bounds, PAGE_BACKDROP);
-        for charm in &page.charm_rects {
-            let (col, row) = (charm.col.min(page.cols), charm.row.min(page.rows));
-            let size = [charm.cols.min(page.cols - col), charm.rows.min(page.rows - row)];
-            if size[0] > 0 && size[1] > 0 {
-                ui.fill(screen.area(col, row, size), CHARM_TINT);
+        let cells = [grid.visible.cols, grid.visible.rows];
+        if !grid.painted(layout) {
+            ui.fill(bounds, PAGE_BACKDROP);
+            for charm in &page.charm_rects {
+                let (col, row) = (charm.col.min(page.cols), charm.row.min(page.rows));
+                let size = [charm.cols.min(page.cols - col), charm.rows.min(page.rows - row)];
+                if size[0] > 0 && size[1] > 0 && grid.fits(col, row, size) {
+                    ui.fill(grid.area(col, row, size), CHARM_TINT);
+                }
             }
+            draw_grid_lines(ui, &screen, bounds, cells);
         }
-        draw_grid_lines(ui, &screen, bounds, grid.cells);
+        ui.push_clip(bounds);
         let resp = ui.interact(id(&["inventory_tabs", "grid", &page.page.to_string()]), bounds, true);
         if resp.hovered {
-            if let Some((x, y)) = screen.hit(ui.input.cursor) {
-                ui.fill(screen.area(x, y, [1, 1]), CELL_HOVER);
+            if let Some((x, y)) = grid.hit(ui.input.cursor) {
+                ui.fill(grid.area(x, y, [1, 1]), CELL_HOVER);
             }
         }
         if let Some(page_contents) = contents.iter().find(|c| c.page == page.page) {
             for item in page_contents.items {
                 let Location::Bag { column, row } = item.location else { continue };
-                if !screen.fits(column, row, item.size) {
+                if !grid.fits(column, row, item.size) {
                     continue;
                 }
-                let area = screen.area(column, row, item.size);
+                let area = grid.area(column, row, item.size);
                 if let Some(fill) = page_contents.stored_fill {
                     ui.fill(area, fill);
                 }
-                draw_item_styled(ui, item, area, false, page_contents.visual(item.id));
+                ui.scaled(layout.grid.scale, |ui| draw_item_styled(ui, item, area, false, page_contents.visual(item.id)));
             }
         }
+        ui.pop_clip();
         if resp.clicked {
-            if let Some((x, y)) = screen.hit(ui.input.cursor) {
+            if let Some((x, y)) = grid.hit(ui.input.cursor) {
                 event = Some(TabsEvent::Cell(PageClick { page: page.page, x, y }));
             }
         }
@@ -557,7 +610,7 @@ mod tests {
             gold_amount: None,
             gold_button: None,
             close: None,
-            grid: GridLayout { origin: [93., 897.], cells: [10, 4], cell: [98., 98.], gem_socket: None },
+            grid: GridLayout { origin: [93., 897.], cells: [10, 4], cell: [98., 98.], scale: 1., gem_socket: None },
             slots: Vec::new(),
             swap: None,
         }
@@ -632,17 +685,17 @@ mod tests {
     // ---- tab strip geometry and clicks ----
 
     #[test]
-    fn tab_strip_sits_above_the_grid_and_is_laid_out_left_to_right_at_hd_scale() {
+    fn tab_strip_sits_below_the_grid_and_is_laid_out_left_to_right_at_hd_scale() {
         let tabs = InventoryTabs::new(pages());
         let lay = layout(Variant::Expansion, 1.);
         let rects = tabs.tab_rects(&lay, [3840., 2160.]);
-        // grid at (1433, 1227); strip 2 + 32 units above it, 196 wide with 4 between
+        // grid at (1433, 1227), six rows tall (the tallest page); strip 2 units below it, 196 wide with 4 between
         assert_eq!(
             rects,
             [
-                (Tab::Backpack, Rect::new(1433., 1193., 196., 32.)),
-                (Tab::Page(7), Rect::new(1633., 1193., 196., 32.)),
-                (Tab::Page(9), Rect::new(1833., 1193., 196., 32.)),
+                (Tab::Backpack, Rect::new(1433., 1817., 196., 32.)),
+                (Tab::Page(7), Rect::new(1633., 1817., 196., 32.)),
+                (Tab::Page(9), Rect::new(1833., 1817., 196., 32.)),
             ]
         );
         let (origin, _) = grid_origin([3840., 2160.], 1.);
@@ -674,24 +727,24 @@ mod tests {
         let mut tabs = InventoryTabs::new(pages());
         let lay = layout(Variant::Expansion, 1.);
         let hd = [3840., 2160.];
-        assert_eq!(tabs.tab_at(&lay, hd, [1433., 1193.]), Some(Tab::Backpack), "top-left corner is inside");
-        assert_eq!(tabs.tab_at(&lay, hd, [1628.9, 1224.9]), Some(Tab::Backpack));
-        assert_eq!(tabs.tab_at(&lay, hd, [1629., 1200.]), None, "the right edge and the gap are outside");
-        assert_eq!(tabs.tab_at(&lay, hd, [1632.9, 1200.]), None);
-        assert_eq!(tabs.tab_at(&lay, hd, [1700., 1225.]), None, "below the strip");
-        assert_eq!(tabs.tab_at(&lay, hd, [1700., 1192.9]), None, "above the strip");
-        assert_eq!(tabs.tab_at(&lay, hd, [f32::NAN, 1200.]), None);
-        assert_eq!(tabs.click_tab(&lay, hd, [1700., 1200.]), Some(Tab::Page(7)));
+        assert_eq!(tabs.tab_at(&lay, hd, [1433., 1817.]), Some(Tab::Backpack), "top-left corner is inside");
+        assert_eq!(tabs.tab_at(&lay, hd, [1628.9, 1848.9]), Some(Tab::Backpack));
+        assert_eq!(tabs.tab_at(&lay, hd, [1629., 1830.]), None, "the right edge and the gap are outside");
+        assert_eq!(tabs.tab_at(&lay, hd, [1632.9, 1830.]), None);
+        assert_eq!(tabs.tab_at(&lay, hd, [1700., 1849.]), None, "below the strip");
+        assert_eq!(tabs.tab_at(&lay, hd, [1700., 1816.9]), None, "above the strip");
+        assert_eq!(tabs.tab_at(&lay, hd, [f32::NAN, 1830.]), None);
+        assert_eq!(tabs.click_tab(&lay, hd, [1700., 1830.]), Some(Tab::Page(7)));
         assert_eq!(tabs.active(), Tab::Page(7));
-        assert_eq!(tabs.click_tab(&lay, hd, [1900., 1200.]), Some(Tab::Page(9)));
+        assert_eq!(tabs.click_tab(&lay, hd, [1900., 1830.]), Some(Tab::Page(9)));
         assert_eq!(tabs.click_tab(&lay, hd, [10., 10.]), None);
         assert_eq!(tabs.active(), Tab::Page(9), "a miss keeps the tab");
-        assert_eq!(tabs.click_tab(&lay, hd, [1500., 1200.]), Some(Tab::Backpack));
+        assert_eq!(tabs.click_tab(&lay, hd, [1500., 1830.]), Some(Tab::Backpack));
         assert_eq!(tabs.active_page(), None);
         // half the output: the same tabs at half the pixels
         let half = [1920., 1080.];
         let (origin, _) = grid_origin(half, 1.);
-        assert_eq!(tabs.click_tab(&lay, half, [origin[0] + 150., origin[1] - 10.]), Some(Tab::Page(7)));
+        assert_eq!(tabs.click_tab(&lay, half, [origin[0] + 150., origin[1] + 6. * 49. + 8.]), Some(Tab::Page(7)));
     }
 
     // ---- grid hit-testing ----
@@ -843,6 +896,79 @@ mod tests {
         ethereal.insert(1, ItemVisual { ethereal: true, quantity: None });
         let faded = h.render(size, &mut tabs, &lay, &[PageContents::new(7, &one).visuals(&ethereal)]);
         assert!(pixel(&faded, size[0], cx, cy)[0] < pixel(&drawn, size[0], cx, cy)[0], "ethereal items are translucent");
+    }
+
+    /// A 16 x 16 backing page whose charm lease is `lease`, on a layout whose painted backpack is 10 x 6.
+    fn lease_fixture(lease: CellRect) -> (InventoryLayout, InventoryTabs) {
+        let mut lay = layout(Variant::Expansion, 1.);
+        lay.grid = lay.grid.with_dims(GridDims::new(10, 6));
+        let mut tabs = InventoryTabs::new(vec![page(5, 16, 16, "Charms", vec![lease])]);
+        tabs.select_page(5);
+        (lay, tabs)
+    }
+
+    #[test]
+    fn the_visible_part_of_a_page_is_its_charm_lease_inside_the_backing_storage() {
+        assert_eq!(page(5, 16, 16, "", vec![CellRect::new(0, 0, 10, 6)]).visible(), CellRect::new(0, 0, 10, 6));
+        let several = page(5, 16, 16, "", vec![CellRect::new(2, 1, 2, 2), CellRect::new(6, 4, 3, 1)]);
+        assert_eq!(several.visible(), CellRect::new(2, 1, 7, 4), "the bounding box of the rects");
+        assert_eq!(page(5, 8, 8, "", vec![CellRect::new(6, 6, 9, 9)]).visible(), CellRect::new(6, 6, 2, 2), "clamped to the page");
+        assert_eq!(page(5, 8, 8, "", vec![CellRect::new(9, 9, 2, 2)]).visible(), CellRect::new(0, 0, 8, 8), "no usable rect shows the whole page");
+        assert_eq!(page(5, 8, 8, "", Vec::new()).visible(), CellRect::new(0, 0, 8, 8));
+    }
+
+    #[test]
+    fn a_lease_page_shows_only_its_lease_at_the_backpack_origin_and_maps_clicks_back_to_storage() {
+        let extent = [3840., 2160.];
+        let (lay, tabs) = lease_fixture(CellRect::new(0, 0, 10, 6));
+        let bounds = tabs.page_bounds(&lay, extent).unwrap();
+        assert_eq!((bounds.x, bounds.y, bounds.w, bounds.h), (1433., 1227., 980., 588.), "10 x 6 cells, not the 16 x 16 backing page");
+        assert_eq!(tabs.click_at(&lay, extent, [1433. + 980. - 0.1, 1227. + 588. - 0.1]), Some(PageClick { page: 5, x: 9, y: 5 }));
+        assert_eq!(tabs.click_at(&lay, extent, [1433. + 980., 1300.]), None, "column 10 of the backing page is not visible");
+        assert_eq!(tabs.click_at(&lay, extent, [1500., 1227. + 588.]), None, "row 6 of the backing page is not visible");
+        // a lease that does not start at the page origin: the first visible cell is storage cell (3, 2)
+        let (lay, tabs) = lease_fixture(CellRect::new(3, 2, 4, 3));
+        let bounds = tabs.page_bounds(&lay, extent).unwrap();
+        assert_eq!((bounds.x, bounds.y, bounds.w, bounds.h), (1433., 1227., 392., 294.));
+        assert_eq!(tabs.click_at(&lay, extent, [1434., 1228.]), Some(PageClick { page: 5, x: 3, y: 2 }));
+        assert_eq!(tabs.click_at(&lay, extent, [1433. + 391., 1227. + 293.]), Some(PageClick { page: 5, x: 6, y: 4 }));
+        assert_eq!(tabs.cell_rect(&lay, extent, 3, 2), Some(Rect::new(1433., 1227., 98., 98.)));
+        assert_eq!(tabs.cell_rect(&lay, extent, 2, 2), None, "outside the lease");
+        assert_eq!(tabs.cell_rect(&lay, extent, 7, 2), None);
+    }
+
+    #[test]
+    fn a_lease_page_draws_no_procedural_cells_over_the_painted_art_and_clips_items_to_the_lease() {
+        let mut h = Harness::new();
+        let size = [1920u32, 1080];
+        let extent = [1920., 1080.];
+        let (lay, mut tabs) = lease_fixture(CellRect::new(3, 2, 4, 3));
+        let at = |column, row| Location::Bag { column, row };
+        let items = [
+            Item { id: 1, label: "Inside", size: [1, 1], location: at(4, 3), icon: Some(ICON) },
+            Item { id: 2, label: "Left of lease", size: [1, 1], location: at(2, 2), icon: Some(ICON) },
+            Item { id: 3, label: "Straddles", size: [2, 1], location: at(6, 2), icon: Some(SOCKET) },
+        ];
+        let blank = h.render(size, &mut tabs, &lay, &[]);
+        let backpack = {
+            tabs.select_backpack();
+            let px = h.render(size, &mut tabs, &lay, &[]);
+            tabs.select_page(5);
+            px
+        };
+        let cells = |px: &[u8]| (0..4u8).flat_map(|c| (0..3u8).map(move |r| (c, r))).map(|(c, r)| {
+            let [cx, cy] = cell_center(extent, 1., c, r);
+            pixel(px, size[0], cx + 5., cy + 5.)
+        }).collect::<Vec<_>>();
+        assert_eq!(cells(&blank), cells(&backpack), "the painted backpack cells show through: no backdrop, wash or lines");
+        let drawn = h.render(size, &mut tabs, &lay, &[PageContents::new(5, &items)]);
+        let red = |p: [u8; 4]| p[0] > 200 && p[1] < 60 && p[2] < 60;
+        let [cx, cy] = cell_center(extent, 1., 1, 1);
+        assert!(red(pixel(&drawn, size[0], cx, cy)), "storage (4, 3) is screen cell (1, 1)");
+        let [cx, cy] = cell_center(extent, 1., 0, 0);
+        assert!(!red(pixel(&drawn, size[0], cx, cy)), "storage (2, 2) is left of the lease and not drawn");
+        let [cx, cy] = cell_center(extent, 1., 3, 0);
+        assert_eq!(pixel(&drawn, size[0], cx, cy), pixel(&blank, size[0], cx, cy), "a footprint leaving the lease is skipped");
     }
 
     #[test]
