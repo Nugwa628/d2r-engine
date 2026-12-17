@@ -71,7 +71,7 @@ fn synthetic_layouts_read_the_widgets_and_scope_the_basic_stash() {
     // derived: the container's grid, gold and withdraw win over the base's root widgets the merge keeps
     assert_eq!((derived.grid.origin, derived.grid.cells), ([40., 50.], [8, 9]));
     assert_eq!((derived.gold_amount.as_ref().unwrap().rect.x, derived.withdraw.as_ref().unwrap().at), (11., [15., 16.]));
-    assert_eq!(derived.background.as_ref().unwrap().sheet, "DerivedArt");
+    assert_eq!(derived.background.as_ref().unwrap().sheet(), "DerivedArt");
     assert_eq!(derived.hinge.as_ref().unwrap().at, [-5., 7.], "unlisted widgets come from the base");
     assert_eq!((derived.anchor, derived.rect), (base.anchor, base.rect), "fields come from the base");
     let tabs = derived.tabs.as_ref().unwrap();
@@ -93,7 +93,7 @@ fn installed_classic_and_expansion_layouts() {
     let classic = StashLayout::load(&assets, Variant::Classic).unwrap();
     let expansion = StashLayout::load(&assets, Variant::Expansion).unwrap();
     assert_eq!((classic.anchor, classic.rect), ([0.0, 0.397], LRect { x: 236., y: -651., w: 1162., h: 1507. }));
-    assert_eq!(classic.background.as_ref().unwrap().sheet, "PANEL\\Stash\\Classic_Stash_Panel");
+    assert_eq!(classic.background.as_ref().unwrap().sheet(), "PANEL\\Stash\\Classic_Stash_Panel");
     assert_eq!(classic.title.as_ref().unwrap().text, "@stash");
     assert_eq!((classic.grid.origin, classic.grid.cells, classic.grid.cell), ([288., 749.], [6, 4], [98., 98.]));
     assert_eq!(classic.gold_amount.as_ref().unwrap().rect, LRect { x: 487., y: 1306., w: 249., h: 48. });
@@ -103,7 +103,7 @@ fn installed_classic_and_expansion_layouts() {
     assert_eq!((close.at, close.message.as_str()), ([1075., 9.], "BankPanelMessage:Close"));
     assert!(classic.tabs.is_none());
     // Expansion: the basic stash widgets of `basicstash_container`
-    assert_eq!(expansion.background.as_ref().unwrap().sheet, "PANEL\\Stash\\StashPanel_BG_Personal");
+    assert_eq!(expansion.background.as_ref().unwrap().sheet(), "PANEL\\Stash\\StashPanel_BG_Personal");
     assert_eq!((expansion.grid.origin, expansion.grid.cells), ([89., 219.], [10, 10]));
     assert_eq!((expansion.gold_amount.as_ref().unwrap().rect.y, expansion.withdraw.as_ref().unwrap().at), (1356., [424., 1356.]));
     let tabs = expansion.tabs.as_ref().expect("Expansion tab bar");
@@ -114,7 +114,11 @@ fn installed_classic_and_expansion_layouts() {
     // the art grids are D2R's; the 1.14d server grids are smaller or equal
     assert_eq!(usable_cells(&classic, &Inventory { size: server_grid(Variant::Classic), equipment: &[], items: &[] }), [6, 4]);
     assert_eq!(usable_cells(&expansion, &Inventory { size: server_grid(Variant::Expansion), equipment: &[], items: &[] }), [6, 8]);
-    let images = [&classic.background, &classic.hinge, &expansion.background].into_iter().flatten().map(|i| i.sheet.as_str());
+    let images = [&classic.background, &expansion.background]
+        .into_iter()
+        .flatten()
+        .map(PanelBackground::sheet)
+        .chain(classic.hinge.as_ref().map(|i| i.sheet.as_str()));
     let buttons = [&classic.withdraw, &classic.close].into_iter().flatten().map(|b| b.sheet.as_str());
     for s in images.chain(buttons).chain([tabs.sheet.as_str()]) {
         assert!(assets.sheet(s).is_some(), "installed sprite {s}");
@@ -917,4 +921,283 @@ fn custom_server_named_tabs_activate_cleanly_in_authored_tab_bar() {
     assert_eq!(panel.take_navigation(), Some(TabsEvent::NamedTab(1)));
     assert_eq!(panel.tabs.slot_state(tabs, 6, "Orbs"), TabState::Active);
     assert_eq!(panel.tabs.slot_state(tabs, 5, "Relics"), TabState::Inactive);
+}
+
+#[test]
+fn classic_seven_tab_bar_suppresses_empty_and_zero_alpha_labels() {
+    use crate::assets::{Assets, Sheet, UiMode};
+    use crate::draw::{Rect, Tex};
+    use crate::inventory_layout::{GridImageLayout, PanelBackground};
+    use crate::stash_tabs::{StashCaps, TabsEvent};
+    use crate::text::Fonts;
+    use crate::ui::{Input, UiState};
+
+    let sd_profile = Profile::from_value(parse(r#"{
+        "LeftPanelAnchor": { "x": 0.5, "y": 0.5 },
+        "ItemCellSize": { "x": 29, "y": 29 }
+    }"#).unwrap());
+    let base = parse(r#"{
+        "type": "BankPanel",
+        "name": "BankOriginalLayout",
+        "fields": { "rect": { "x": -320, "y": -240, "width": 320, "height": 432 }, "anchor": "$LeftPanelAnchor" },
+        "children": [
+            { "type": "ClickCatcherWidget", "name": "click_catcher", "fields": { "rect": { "width": 320, "height": 432 } } },
+            { "type": "GridImageWidget", "name": "background", "fields": { "filename": "PANEL\\bank", "frames": 4, "rows": 2 } },
+            { "type": "ButtonWidget", "name": "gold_withdraw", "fields": { "rect": { "x": 75, "y": 218 }, "filename": "PANEL\\goldcoinbtn", "onClickMessage": "BankPanelMessage:Withdraw" } },
+            { "type": "ButtonWidget", "name": "close", "fields": { "rect": { "x": 275, "y": 383 }, "filename": "PANEL\\buysellbtn", "normalFrame": 10, "pressedFrame": 11, "onClickMessage": "BankPanelMessage:Close" } },
+            { "type": "InventoryGridWidget", "name": "grid", "fields": { "rect": { "x": 74, "y": 273 }, "cellCount": { "x": 6, "y": 4 }, "cellSize": "$ItemCellSize" } }
+        ]
+    }"#).unwrap();
+    let exp = parse(r#"{
+        "basedOn": "BankOriginalLayout.json",
+        "type": "BankPanel",
+        "name": "BankExpansionLayout",
+        "fields": {
+            "backgroundFile": ["PANEL\\expandedstash", "PANEL\\additionalstash", "PANEL\\stash_gems", "PANEL\\stash_materials", "PANEL\\stash_runes"]
+        },
+        "children": [
+            { "type": "ClickCatcherWidget", "name": "click_catcher" },
+            { "type": "GridImageWidget", "name": "background", "fields": { "filename": "PANEL\\expandedstash" } },
+            { "type": "ButtonWidget", "name": "close", "fields": { "rect": { "x": 272, "y": 384 } } },
+            {
+                "type": "TabBarWidget",
+                "name": "BankTabs",
+                "fields": {
+                    "tabCount": 7,
+                    "filename": "PANEL\\stash_tabs",
+                    "inactiveFrames": [0, 1, 2, 3, 4, 5, 6],
+                    "activeFrames": [7, 8, 9, 10, 11, 12, 13],
+                    "disabledFrames": [-1, 1, 2, 3, 4, 5, 6],
+                    "textStrings": ["", "", "", "", "", "", ""],
+                    "activeTextColor": { "r": 0, "g": 0, "b": 0, "a": 0 },
+                    "inactiveTextColor": { "r": 0, "g": 0, "b": 0, "a": 0 },
+                    "tabSize": { "x": 44, "y": 24 },
+                    "tabPadding": { "x": 1, "y": 0 },
+                    "onSwitchTabMessage": "BankPanelMessage:SelectTab"
+                }
+            },
+            {
+                "type": "Widget",
+                "name": "basicstash_container",
+                "children": [
+                    { "type": "TextBoxWidget", "name": "gold_amount", "fields": { "rect": { "x": 40, "y": 358 } } },
+                    { "type": "ButtonWidget", "name": "gold_withdraw", "fields": { "rect": { "x": 15, "y": 357 }, "filename": "PANEL\\goldcoinbtn", "onClickMessage": "BankPanelMessage:Withdraw" } },
+                    { "type": "InventoryGridWidget", "name": "grid", "fields": { "rect": { "x": 15, "y": 63 }, "cellCount": { "x": 10, "y": 10 }, "cellSize": "$ItemCellSize" } }
+                ]
+            }
+        ]
+    }"#).unwrap();
+
+    let mut assets = Assets::synthetic(Profile::default(), vec![crate::search_list::test_support::box_font()], Default::default());
+    assets.profile_sd = sd_profile;
+    assets.insert_layout(CLASSIC_SD_FILE, base);
+    assets.insert_layout(EXPANSION_SD_FILE, exp.clone());
+
+    let pillarbox = Rect::new(240., 0., 1440., 1080.);
+    let mode = UiMode::classic(pillarbox, UiMode::CLASSIC_REF_SIZE);
+    let classic = StashLayout::load_for(&assets, Variant::Classic, mode).unwrap();
+    assert_eq!(classic.rect, LRect { x: -320., y: -240., w: 320., h: 432. });
+    assert_eq!(
+        classic.background,
+        Some(PanelBackground::Grid(GridImageLayout { at: [0., 0.], sheet: "PANEL\\bank".into(), start_frame: 0, frames: 4, rows: 2 }))
+    );
+
+    let layout = StashLayout::load_for(&assets, Variant::Expansion, mode).unwrap();
+    assert_eq!(
+        layout.background,
+        Some(PanelBackground::Grid(GridImageLayout { at: [0., 0.], sheet: "PANEL\\expandedstash".into(), start_frame: 0, frames: 4, rows: 2 }))
+    );
+    let bar = layout.tabs.as_ref().expect("classic 7-tab bar");
+    assert_eq!(bar.labels.len(), 7);
+    assert_eq!(bar.tab_rect(6), LRect { x: 6. * 45., y: 0., w: 44., h: 24. });
+    assert!(!bar.draws_label(TabState::Active, ""));
+    assert!(!bar.draws_label(TabState::Active, "Personal"), "alpha 0 suppresses non-empty labels too");
+    assert!(!bar.draws_label(TabState::Inactive, "Shared"));
+
+    let mut bg_sheet = Sheet::solid("expandedstash", 256, 256, 4, [255, 255, 255, 255]);
+    bg_sheet.frame_rects = vec![[0, 0, 256, 256], [256, 0, 64, 256], [0, 0, 256, 176], [256, 0, 64, 176]];
+    assets.insert_sheet_for(mode, "PANEL\\expandedstash", bg_sheet);
+    assets.insert_sheet_for(mode, "PANEL\\additionalstash", Sheet::solid("additionalstash", 160, 216, 4, [255, 255, 255, 255]));
+    assets.insert_sheet_for(mode, "PANEL\\stash_tabs", Sheet::solid("stash_tabs", 44, 24, 14, [255, 255, 255, 255]));
+    assets.insert_sheet_for(mode, "PANEL\\goldcoinbtn", Sheet::solid("goldcoinbtn", 20, 18, 2, [255, 255, 255, 255]));
+    assets.insert_sheet_for(mode, "PANEL\\buysellbtn", Sheet::solid("buysellbtn", 32, 32, 25, [255, 255, 255, 255]));
+
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let mut state = UiState::default();
+    let stash = Inventory { size: [10, 10], equipment: &[], items: &[] };
+    let frame = StashFrame { stash: &stash, gold_bank: None, carried: None, inventory: None };
+    let mut panel = StashPanel::default();
+    panel.set_open(true);
+    panel.tabs.set_caps(StashCaps { shared_pages: 3, advanced: Some(vec![]), shared_gold: None, cube: false });
+
+    let transform = layout.transform_in_mode(mode, [1920., 1080.]);
+    let gold_center = transform.point([25., 366.]);
+    let input = Input { cursor: gold_center, ..Default::default() };
+    let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080).with_mode(mode);
+    let bounds = StashPanel::bounds(&ui, &layout);
+    assert!((bounds.x - (240. + 80. * 1.8)).abs() < 0.05 && (bounds.w - 320. * 1.8).abs() < 0.05);
+    assert_eq!(panel.draw_confirmed(&mut ui, &layout, &frame, Some((PERSONAL, 0)), false, false), None);
+    let quads = ui.finish().0.quads;
+
+    let bg_ref = assets.sheet_for(mode, "PANEL\\expandedstash").unwrap();
+    let bg_quads: Vec<_> = quads.iter().filter(|q| matches!(&q.tex, Tex::Sheet(s) if std::sync::Arc::ptr_eq(s, &bg_ref))).collect();
+    assert_eq!(bg_quads.len(), 4, "4-tile GridImageWidget draws all 4 tiles");
+
+    let tabs_ref = assets.sheet_for(mode, "PANEL\\stash_tabs").unwrap();
+    let tab_quads: Vec<_> = quads.iter().filter(|q| matches!(&q.tex, Tex::Sheet(s) if std::sync::Arc::ptr_eq(s, &tabs_ref))).collect();
+    assert_eq!(tab_quads.len(), 7, "all 7 classic tabs draw");
+    assert_eq!(tab_quads[0].src, tabs_ref.frame_uv(7), "tab 0 draws active frame 7");
+    assert_eq!(tab_quads[1].src, tabs_ref.frame_uv(1), "tab 1 draws inactive frame 1");
+
+    let glyph_count = quads.iter().filter(|q| matches!(q.tex, Tex::Glyphs)).count();
+    assert_eq!(glyph_count, 0, "empty/alpha-0 tab bar emits zero glyph quads");
+
+    // Hovering the 2-frame classic gold button keeps frame 0 rather than clamping to pressed frame 1.
+    let gold_ref = assets.sheet_for(mode, "PANEL\\goldcoinbtn").unwrap();
+    let gold_quad = quads.iter().find(|q| matches!(&q.tex, Tex::Sheet(s) if std::sync::Arc::ptr_eq(s, &gold_ref))).unwrap();
+    assert_eq!(gold_quad.src, gold_ref.frame_uv(0));
+
+    // Clicking tab 1 in classic viewport coordinates navigates to Shared.
+    let tab1_center = transform.rect(bar.tab_rect(1)).center();
+    for pressed in [true, false] {
+        let input = Input { cursor: tab1_center, pressed, down: pressed, released: !pressed, ..Default::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080).with_mode(mode);
+        let _ = panel.draw_confirmed(&mut ui, &layout, &frame, Some((PERSONAL, 0)), false, false);
+    }
+    assert_eq!(panel.take_navigation(), Some(TabsEvent::SelectTab(SHARED)));
+}
+
+#[test]
+fn installed_classic_sd_bank_layouts_and_dc6_sheets() {
+    use crate::assets::{GameReader, UiMode};
+    use crate::draw::{Rect, Tex};
+    use crate::inventory_layout::{GridImageLayout, PanelBackground};
+    use crate::stash_tabs::StashTabsLayout;
+    use crate::text::Fonts;
+    use crate::ui::{Input, UiState};
+
+    let reader = GameReader::new().expect("the installed game files");
+    let assets = Assets::load(Box::new(reader)).unwrap();
+    let mode = UiMode::classic(Rect::new(240., 0., 1440., 1080.), UiMode::CLASSIC_REF_SIZE);
+
+    let classic = StashLayout::load_for(&assets, Variant::Classic, mode).expect("classic bankoriginallayout.json");
+    assert_eq!((classic.anchor, classic.rect), ([0.5, 0.5], LRect { x: -320., y: -240., w: 320., h: 432. }));
+    assert_eq!(
+        classic.background,
+        Some(PanelBackground::Grid(GridImageLayout { at: [0., 0.], sheet: "PANEL\\bank".into(), start_frame: 0, frames: 4, rows: 2 }))
+    );
+    assert_eq!((classic.grid.origin, classic.grid.cells, classic.grid.cell), ([74., 273.], [6, 4], [29., 29.]));
+    assert_eq!(classic.grid.gem_socket.as_deref(), Some("PANEL\\gemsocket"));
+    assert_eq!(classic.close.as_ref().unwrap().frames(), crate::ui::Frames { normal: 10, pressed: 11, disabled: 10, hovered: 10 });
+    assert!(classic.tabs.is_none());
+
+    let exp = StashLayout::load_for(&assets, Variant::Expansion, mode).expect("classic bankexpansionlayout.json");
+    assert_eq!((exp.anchor, exp.rect), ([0.5, 0.5], LRect { x: -320., y: -240., w: 320., h: 432. }));
+    assert_eq!(
+        exp.background,
+        Some(PanelBackground::Grid(GridImageLayout { at: [0., 0.], sheet: "PANEL\\expandedstash".into(), start_frame: 0, frames: 4, rows: 2 }))
+    );
+    assert_eq!((exp.grid.origin, exp.grid.cells, exp.grid.cell), ([15., 63.], [10, 10], [29., 29.]));
+    let bar = exp.tabs.as_ref().expect("classic expansion tab bar");
+    assert_eq!((bar.sheet.as_str(), bar.tab_size, bar.padding), ("PANEL\\buyselltabs", [79., 24.], [1., 0.]));
+    assert_eq!((bar.inactive_frames.as_slice(), bar.active_frames.as_slice()), ([4, 5].as_slice(), [0, 1].as_slice()));
+
+    let tree = inventory_layout::merged(&assets, layout_file_for(Variant::Expansion, mode), 0);
+    let extra = StashTabsLayout::from_tree(&tree, assets.profile_for(mode)).expect("classic extra tabs");
+    assert_eq!(extra.backgrounds, ["PANEL\\expandedstash", "PANEL\\additionalstash"]);
+    assert_eq!(extra.nav_at, [15., 385.]);
+    let left = extra.left.as_ref().expect("classic left arrow");
+    let right = extra.right.as_ref().expect("classic right arrow");
+    assert_eq!(left.frames, crate::ui::Frames { normal: 12, hovered: 12, pressed: 13, disabled: 12 });
+    assert_eq!(right.frames, crate::ui::Frames { normal: 14, hovered: 14, pressed: 15, disabled: 14 });
+    assert!(extra.advanced_tabs.is_empty(), "retail classic bankexpansionlayout has only Personal & Shared");
+
+    for name in ["PANEL\\bank", "PANEL\\expandedstash", "PANEL\\additionalstash", "PANEL\\goldcoinbtn", "PANEL\\buysellbtn", "PANEL\\buyselltabs"] {
+        assert!(assets.sheet_for(mode, name).is_some(), "installed classic DC6 {name}");
+    }
+
+    // Draw & hit-test an item using a real classic DC6 item icon in pillarbox Classic mode.
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let mut state = UiState::default();
+    let axe_icon = "data/global/items/invhax.dc6";
+    let axe_sheet = assets.item_icon_for(mode, axe_icon).expect("installed classic invhax.dc6");
+    let items = [Item { id: 77, label: "Hand Axe", size: [1, 3], location: Location::Bag { column: 2, row: 1 }, icon: Some(axe_icon) }];
+    let stash = Inventory { size: [10, 10], equipment: &[], items: &items };
+    let frame = StashFrame { stash: &stash, gold_bank: Some(12345), carried: None, inventory: None };
+    let mut panel = StashPanel::default();
+    panel.set_open(true);
+    let transform = exp.transform_in_mode(mode, [1920., 1080.]);
+    let item_center = transform.rect(exp.grid.footprint(2, 1, [1, 3])).center();
+    let input = Input { cursor: item_center, ..Default::default() };
+    let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080).with_mode(mode);
+    assert_eq!(panel.draw(&mut ui, &exp, &frame), None);
+    let quads = ui.finish().0.quads;
+    assert_eq!(panel.hovered_item(), Some(77));
+    assert!(quads.iter().any(|q| matches!(&q.tex, Tex::Sheet(s) if std::sync::Arc::ptr_eq(s, &axe_sheet))));
+    let bg_sheet = assets.sheet_for(mode, "PANEL\\expandedstash").unwrap();
+    assert_eq!(quads.iter().filter(|q| matches!(&q.tex, Tex::Sheet(s) if std::sync::Arc::ptr_eq(s, &bg_sheet))).count(), 4);
+}
+
+#[test]
+fn classic_grid_icon_centering_4frame_button_hover_and_tab_tooltip_scale() {
+    use crate::assets::{GameReader, Sheet, UiMode};
+    use crate::draw::{Rect, Tex};
+    use crate::stash_tabs::StashCaps;
+    use crate::text::Fonts;
+    use crate::ui::{Input, UiState};
+
+    d2r_assets::gamefiles::require();
+    let assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+    let mode = UiMode::classic(Rect::new(240., 0., 1440., 1080.), UiMode::CLASSIC_REF_SIZE);
+    let exp = StashLayout::load_for(&assets, Variant::Expansion, mode).expect("classic bankexpansionlayout.json");
+    let transform = exp.transform_in_mode(mode, [1920., 1080.]);
+    let s = transform.scale();
+
+    assets.insert_sheet_for(mode, "PANEL\\goldcoinbtn", Sheet::solid("goldcoinbtn4", 20, 18, 4, [255, 255, 255, 255]));
+    assets.insert_sheet_for(mode, "test_28x28", Sheet::solid("test_28x28", 28, 28, 1, [255, 255, 255, 255]));
+    assets.insert_sheet_for(mode, "test_28x56", Sheet::solid("test_28x56", 28, 56, 1, [255, 255, 255, 255]));
+
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let mut state = UiState::default();
+    let items = [
+        Item { id: 1, label: "Gem", size: [1, 1], location: Location::Bag { column: 0, row: 0 }, icon: Some("test_28x28") },
+        Item { id: 2, label: "Tall", size: [1, 1], location: Location::Bag { column: 1, row: 0 }, icon: Some("test_28x56") },
+    ];
+    let stash = Inventory { size: [10, 10], equipment: &[], items: &items };
+    let frame = StashFrame { stash: &stash, gold_bank: Some(100), carried: None, inventory: None };
+    let mut panel = StashPanel::default();
+    panel.set_open(true);
+    panel.tabs.set_caps(StashCaps::default());
+
+    let withdraw = exp.withdraw.as_ref().expect("classic withdraw button");
+    let gold_center = transform.point([withdraw.at[0] + 10., withdraw.at[1] + 9.]);
+    let hover_gold = Input { cursor: gold_center, ..Default::default() };
+    let mut ui = Ui::new(&assets, &mut fonts, &hover_gold, &mut state, 1920, 1080).with_mode(mode);
+    assert_eq!(panel.draw(&mut ui, &exp, &frame), None);
+    let quads = ui.finish().0.quads;
+
+    let gold_sheet = assets.sheet_for(mode, "PANEL\\goldcoinbtn").unwrap();
+    let gold_quad = quads.iter().find(|q| matches!(&q.tex, Tex::Sheet(sh) if std::sync::Arc::ptr_eq(sh, &gold_sheet))).unwrap();
+    assert_eq!(gold_quad.src, gold_sheet.frame_uv(0), "4-frame classic button without hoveredFrame stays on normalFrame");
+
+    let cell0 = transform.rect(exp.grid.footprint(0, 0, [1, 1]));
+    let gem_sheet = assets.sheet_for(mode, "test_28x28").unwrap();
+    let gem_quad = quads.iter().find(|q| matches!(&q.tex, Tex::Sheet(sh) if std::sync::Arc::ptr_eq(sh, &gem_sheet))).unwrap();
+    assert!((gem_quad.dst[0] - (cell0.x + 0.5 * s)).abs() < 0.05 && (gem_quad.dst[1] - (cell0.y + 0.5 * s)).abs() < 0.05);
+    assert!((gem_quad.dst[2] - 28. * s).abs() < 0.05 && (gem_quad.dst[3] - 28. * s).abs() < 0.05);
+
+    let cell1 = transform.rect(exp.grid.footprint(1, 0, [1, 1]));
+    let tall_sheet = assets.sheet_for(mode, "test_28x56").unwrap();
+    let tall_quad = quads.iter().find(|q| matches!(&q.tex, Tex::Sheet(sh) if std::sync::Arc::ptr_eq(sh, &tall_sheet))).unwrap();
+    assert!((tall_quad.dst[3] - cell1.h).abs() < 0.05 && (tall_quad.dst[2] - cell1.h * 0.5).abs() < 0.05);
+    assert!((tall_quad.dst[0] - (cell1.x + (cell1.w - tall_quad.dst[2]) * 0.5)).abs() < 0.05);
+
+    let bar = exp.tabs.as_ref().expect("classic tab bar");
+    let tab1_center = transform.rect(bar.tab_rect(1)).center();
+    let hover_tab = Input { cursor: tab1_center, ..Default::default() };
+    let mut tip_state = UiState::default();
+    let mut tip_ui = Ui::new(&assets, &mut fonts, &hover_tab, &mut tip_state, 1920, 1080).with_mode(mode);
+    assert_eq!(panel.draw(&mut tip_ui, &exp, &frame), None);
+    let tip_box = tip_ui.top.quads.iter().find(|q| matches!(q.tex, Tex::White)).expect("classic disabled-tab tooltip");
+    assert!(tip_box.dst[3] > 10. && tip_box.dst[3] < 60., "classic tab tooltip height {} stays scaled to classic proportions", tip_box.dst[3]);
 }

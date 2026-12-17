@@ -1107,6 +1107,22 @@ impl Tabs {
 
 // ---- layout -----------------------------------------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabsPlacement {
+    #[default]
+    Top,
+    Side,
+}
+
+impl TabsPlacement {
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Top => Self::Side,
+            Self::Side => Self::Top,
+        }
+    }
+}
+
 /// Output-pixel rectangles of the folder tabs and the body below them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StatBookLayout {
@@ -1122,6 +1138,8 @@ pub struct StatBookLayout {
     pub themed: bool,
     /// The themed panel's authored line and row slots ([`StatBookLayout::authored`]); `None` for the generated grid.
     pub slots: Option<crate::character_panel::book::BookSlots>,
+    pub advanced: Option<Rect>,
+    pub tabs_toggle: Option<Rect>,
 }
 
 impl StatBookLayout {
@@ -1140,6 +1158,8 @@ impl StatBookLayout {
             list: ListGeometry::new(body, line_h, true),
             themed: false,
             slots: None,
+            advanced: None,
+            tabs_toggle: None,
         }
     }
 
@@ -1161,7 +1181,15 @@ impl StatBookLayout {
             list: ListGeometry::new(body, line_h, true),
             themed: true,
             slots: None,
+            advanced: None,
+            tabs_toggle: None,
         }
+    }
+
+    pub fn with_controls(mut self, advanced: Option<Rect>, tabs_toggle: Option<Rect>) -> Self {
+        self.advanced = advanced;
+        self.tabs_toggle = tabs_toggle;
+        self
     }
 
     /// The tab under `p`.
@@ -1290,6 +1318,7 @@ pub enum StatBookEvent {
     TabChanged { tab: i32 },
     /// the All Stats search text changed (normalized)
     QueryChanged { query: String },
+    TabsPlacementToggled { placement: TabsPlacement },
 }
 
 /// What one frame of pointer input did.
@@ -1300,6 +1329,9 @@ pub struct PointerOutcome {
     pub tab_clicked: Option<i32>,
     /// an All Stats list row went down: the index into the shown list; [`StatBookState::go_to_row`] follows its stat
     pub row_pressed: Option<u32>,
+    pub go_clicked: Option<u32>,
+    pub advanced_clicked: bool,
+    pub tabs_toggle_clicked: bool,
 }
 
 /// The stat book panel's state: the book, the tabs, the page scroll and the All Stats list with its search.
@@ -1307,6 +1339,7 @@ pub struct PointerOutcome {
 pub struct StatBookState {
     book: Book,
     tabs: Tabs,
+    tabs_placement: TabsPlacement,
     open: bool,
     sheet_label: String,
     all_label: String,
@@ -1332,6 +1365,7 @@ impl StatBookState {
         StatBookState {
             book,
             tabs: Tabs { current: 0, pages },
+            tabs_placement: TabsPlacement::Top,
             open: false,
             sheet_label: SHEET_TAB_LABEL.to_string(),
             all_label: ALL_STATS_TAB_LABEL.to_string(),
@@ -1390,6 +1424,14 @@ impl StatBookState {
     }
     pub fn tabs(&self) -> Tabs {
         self.tabs
+    }
+    pub fn tabs_placement(&self) -> TabsPlacement {
+        self.tabs_placement
+    }
+    pub fn toggle_tabs_placement(&mut self) -> TabsPlacement {
+        self.tabs_placement = self.tabs_placement.toggled();
+        self.events.push(StatBookEvent::TabsPlacementToggled { placement: self.tabs_placement });
+        self.tabs_placement
     }
     pub fn view(&self) -> BookView {
         self.tabs.view()
@@ -1605,9 +1647,43 @@ impl StatBookState {
                 out.tab_clicked = Some(tab);
                 return out;
             }
+            if self.tabs.view() == BookView::Sheet && layout.advanced.is_some_and(|r| r.contains(cursor)) {
+                let all = self.tabs.all_stats();
+                self.select_tab(all);
+                out.taken = true;
+                out.advanced_clicked = true;
+                out.tab_clicked = Some(all);
+                return out;
+            }
+            if self.tabs.view() != BookView::Sheet && layout.tabs_toggle.is_some_and(|r| r.contains(cursor)) {
+                self.toggle_tabs_placement();
+                out.taken = true;
+                out.tabs_toggle_clicked = true;
+                return out;
+            }
         }
         match self.tabs.view() {
             BookView::AllStats => {
+                if input.pressed
+                    && let Some(slot) = layout.list.slot_at(cursor)
+                {
+                    let row = self.list.first_visible().saturating_add(slot);
+                    let hit_go = row < self.list.count()
+                        && layout
+                            .slots
+                            .as_ref()
+                            .and_then(|s| s.all.as_ref())
+                            .and_then(|a| a.rows.get(slot as usize))
+                            .and_then(|r| r.go.as_ref())
+                            .is_some_and(|g| g.rect.contains(cursor));
+                    if hit_go && let Some(tab) = self.go_to_row(row) {
+                        out.taken = true;
+                        out.row_pressed = Some(row);
+                        out.go_clicked = Some(row);
+                        out.tab_clicked = Some(tab);
+                        return out;
+                    }
+                }
                 out.taken |= self.list.update(&layout.list, input, now, width_of);
                 if input.pressed {
                     out.row_pressed = layout
@@ -2472,5 +2548,106 @@ mod tests {
         assert!(texts.contains(&"+12% Fire Absorb"), "{texts:?}");
         assert!(texts.contains(&"+8 Fire Absorb"), "{texts:?}");
         assert!(texts.iter().all(|t| !t.starts_with("stat ")), "{texts:?}");
+    }
+
+    #[test]
+    fn classic_controls_handle_advanced_tabs_toggle_search_and_go_arrow() {
+        use crate::character_panel::book::{BookAll, BookAllRow, BookCell, BookImage, BookLine, BookSlots};
+
+        let mut st = StatBookState::new(sample());
+        let s = 1.8f32;
+        let ox = 240. + 80. * s;
+        let oy = 60. * s;
+        let panel = Rect::new(ox, oy, 320. * s, 432. * s);
+        let stone = Rect::new(ox, oy + 69. * s, 320. * s, 363. * s);
+        let tabs: Vec<Rect> = [45., 37., 45., 37.]
+            .iter()
+            .scan(ox, |x, &w| {
+                let r = Rect::new(*x, oy, w * s, 18. * s);
+                *x += w * s;
+                Some(r)
+            })
+            .collect();
+        let make_cell = |y: f32| BookCell {
+            art: None,
+            label: Rect::new(ox + 9. * s, y, 186. * s, 13. * s),
+            value: Rect::new(ox + 200. * s, y, 110. * s, 13. * s),
+        };
+        let lines: Vec<BookLine> = (0..4)
+            .map(|i| {
+                let y = oy + (77. + 14. * i as f32) * s;
+                BookLine {
+                    rect: Rect::new(ox + 6. * s, y, 308. * s, 13. * s),
+                    rule: None,
+                    heading: Rect::new(ox + 6. * s, y, 308. * s, 13. * s),
+                    full: make_cell(y),
+                    left: make_cell(y),
+                    right: make_cell(y),
+                }
+            })
+            .collect();
+        let all_rows: Vec<BookAllRow> = (0..5)
+            .map(|i| {
+                let y = oy + (93. + 14. * i as f32) * s;
+                BookAllRow {
+                    rule: None,
+                    heading: Rect::new(ox + 6. * s, y, 308. * s, 13. * s),
+                    art: None,
+                    text: Rect::new(ox + 10. * s, y, 285. * s, 13. * s),
+                    go: Some(BookImage {
+                        sheet: "PANEL\\StatBook\\Go".into(),
+                        frame: 0,
+                        rect: Rect::new(ox + 299. * s, y, 13. * s, 13. * s),
+                    }),
+                }
+            })
+            .collect();
+        let search_slot = Rect::new(ox + 150. * s, oy + 77. * s, 164. * s, 13. * s);
+        let slots = BookSlots {
+            scale: s,
+            lines,
+            all: Some(BookAll {
+                label: None,
+                slot: Some(BookImage { sheet: "PANEL\\StatBook\\Cells".into(), frame: 6, rect: search_slot }),
+                input: Rect::new(ox + 153. * s, oy + 78. * s, 158. * s, 11. * s),
+                count: Rect::new(ox + 8. * s, oy + 77. * s, 92. * s, 13. * s),
+                rows: all_rows.clone(),
+                track: None,
+                thumb: None,
+            }),
+        };
+        let adv = Rect::new(ox + 142. * s, oy + 340. * s, 23. * s, 26. * s);
+        let toggle = Rect::new(ox + 296. * s, oy + 19. * s, 14. * s, 14. * s);
+        let layout = st.layout_authored(panel, tabs, stone, 14. * s, slots).unwrap().with_controls(Some(adv), Some(toggle));
+        let values = rich_values();
+        st.open();
+        st.refresh(&values);
+
+        assert_eq!(st.view(), BookView::Sheet);
+        assert_eq!(st.tabs_placement(), TabsPlacement::Top);
+        let ignored_toggle = st.pointer(&layout, &press(center(toggle)), 0., &no_text);
+        assert!(!ignored_toggle.tabs_toggle_clicked && st.tabs_placement() == TabsPlacement::Top);
+
+        let open_all = st.pointer(&layout, &press(center(adv)), 0., &no_text);
+        assert!(open_all.taken && open_all.advanced_clicked && st.view() == BookView::AllStats);
+
+        let flip = st.pointer(&layout, &press(center(toggle)), 0., &no_text);
+        assert!(flip.taken && flip.tabs_toggle_clicked && st.tabs_placement() == TabsPlacement::Side);
+        assert_eq!(st.take_events().last(), Some(&StatBookEvent::TabsPlacementToggled { placement: TabsPlacement::Side }));
+        let ignored_adv = st.pointer(&layout, &press(center(adv)), 0., &no_text);
+        assert!(!ignored_adv.advanced_clicked);
+
+        type_into_search(&mut st, &layout, "fire");
+        assert_eq!(texts(&st), ["Offense", "Adds 1-5 Fire Damage"]);
+        let text_click = st.pointer(&layout, &press(center(all_rows[1].text)), 0.5, &no_text);
+        assert_eq!((text_click.row_pressed, text_click.go_clicked, st.view()), (Some(1), None, BookView::AllStats));
+        let go_rect = all_rows[1].go.as_ref().unwrap().rect;
+        let go_click = st.pointer(&layout, &press(center(go_rect)), 0.6, &no_text);
+        assert_eq!((go_click.go_clicked, go_click.tab_clicked, st.view()), (Some(1), Some(1), BookView::Page(0)));
+
+        st.pointer(&layout, &wheel(center(stone), -1), 0.7, &no_text);
+        assert!(st.page_scroll() > 0, "classic themed page scrolls with mouse wheel");
+        st.pointer(&layout, &wheel(center(stone), 1), 0.8, &no_text);
+        assert_eq!(st.page_scroll(), 0);
     }
 }

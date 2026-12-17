@@ -4,8 +4,9 @@
 //! - **Search.** [`RefTable::search`] is a case-insensitive word search over the entries' search text, ranked name-prefix, then name, then the rest, optionally inside one category.
 //! - **State.** [`RefPanelState`] holds the category, query, ranked results (a [`VirtualSearchList`], so a 90 000 entry table draws only the rows in view), the selected entry's wrapped detail lines, its scroll and the Back trail.
 //! - **Draw.** [`RefPanelState::draw`] lays out, takes pointer input and paints; [`RefPanelState::snapshot`] gives the same view as plain data for another renderer.
+use crate::assets::{Face, UiMode};
 use crate::draw::Rect;
-use crate::mod_panel::{ellipsized, paint_button_chrome, paint_close_chrome, paint_window_chrome, PanelScale, PanelTheme};
+use crate::mod_panel::{classic_px_per_unit, ellipsized, paint_button_chrome, paint_close_chrome, paint_window_chrome, PanelScale, PanelTheme, CLASSIC_MAX_H, CLASSIC_MAX_W};
 use crate::search_list::{Key, ListGeometry, RowCtx, SearchBox, VirtualSearchList};
 use crate::text::{HAlign, Style, VAlign};
 use crate::ui::{Input, Ui};
@@ -1212,9 +1213,10 @@ impl RefPanelState {
             return RefFrame::default();
         }
         let theme = self.theme;
-        let k = self.scale.px_per_unit(ui.h);
-        let style = Style::new(theme.face, units::TEXT_PT * k / ui.scale.max(f32::EPSILON), theme.text);
-        let layout = RefPanelLayout::new([ui.w, ui.h], self.scale);
+        let layout = RefPanelLayout::new_in_mode(ui.mode, [ui.w, ui.h], self.scale);
+        let k = layout.k;
+        let face = if ui.mode.is_classic() { Face::Formal } else { theme.face };
+        let style = Style::new(face, units::TEXT_PT * k / ui.scale.max(f32::EPSILON), theme.text);
         let input = ui.input;
         let now = ui.st.time;
         let consumed = self.pointer(&layout, input, now, &|s| ui.text_width(s, &style));
@@ -1230,7 +1232,10 @@ impl RefPanelState {
         paint_window_chrome(ui, layout.window, layout.title_bar, &theme, k);
         let pad = layout.pad;
         let title_style = Style { size: style.size * units::TITLE_PT / units::TEXT_PT, ..*style }.align(HAlign::Left, VAlign::Center);
-        ui.text(&self.title, &title_style, Rect::new(layout.title_bar.x + pad, layout.title_bar.y, layout.title_bar.w - layout.close.w - pad, layout.title_bar.h));
+        let title_rect = Rect::new(layout.title_bar.x + pad, layout.title_bar.y, (layout.title_bar.w - layout.close.w - pad).max(0.), layout.title_bar.h);
+        ui.push_clip(title_rect);
+        ui.text(&self.title, &title_style, title_rect);
+        ui.pop_clip();
         let close_hot = layout.close.contains(cur);
         let close_pressed = self.press == Some(Press::Close) && close_hot && input.down;
         paint_close_chrome(ui, layout.close, close_hot, close_pressed, &theme, style);
@@ -1247,7 +1252,9 @@ impl RefPanelState {
         let cat_hot = layout.category_label.contains(cur);
         let cat_down = self.press == Some(Press::CategoryLabel) && cat_hot && input.down;
         paint_button_chrome(ui, layout.category_label, true, cat_hot, cat_down, false, if cat_hot { theme.button_hover } else { theme.tab });
+        ui.push_clip(layout.category_label);
         ui.text(self.category_label(), &center, layout.category_label);
+        ui.pop_clip();
         self.search.draw(ui, layout.search, style, "Search", &theme.list.search);
         let (results, table) = (&self.results, &*self.table);
         let sub = style.color([style.color[0], style.color[1], style.color[2], 0.55]).align(HAlign::Right, VAlign::Center);
@@ -1278,8 +1285,10 @@ impl RefPanelState {
         if let Some(e) = self.selected.and_then(|i| self.table.entry(i)) {
             let head = Style { size: style.size * 1.15, ..left }.color(RefColour::Gold.rgba());
             let name_h = layout.head.h * 0.55;
+            ui.push_clip(layout.head);
             ui.text(&e.name, &head, Rect::new(layout.head.x, layout.head.y, layout.head.w, name_h));
             ui.text(&e.subtitle, &left.color(RefColour::Grey.rgba()), Rect::new(layout.head.x, layout.head.y + name_h, layout.head.w, layout.head.h - name_h));
+            ui.pop_clip();
         }
         ui.fill(layout.detail_area, theme.list.bg);
         ui.push_clip(layout.detail);
@@ -1506,9 +1515,37 @@ pub struct RefPanelLayout {
 impl RefPanelLayout {
     pub fn new(screen: [f32; 2], scale: PanelScale) -> Self {
         let k = scale.px_per_unit(screen[1]);
-        let u = |v: f32| (v * k).round().max(1.);
         let (w, h) = ((units::WIDTH * k).min(screen[0] * 0.94).round(), (units::HEIGHT * k).min(screen[1] * 0.94).round());
         let window = Rect::new(((screen[0] - w) / 2.).round(), ((screen[1] - h) / 2.).round(), w, h);
+        Self::from_window(window, k)
+    }
+
+    /// Mode-aware layout: in [`UiMode::Classic`], scales for classic proportions and clamps cleanly inside the classic viewport.
+    pub fn new_in_mode(mode: UiMode, screen: [f32; 2], scale: PanelScale) -> Self {
+        let UiMode::Classic { viewport, .. } = mode else {
+            return Self::new(screen, scale);
+        };
+        let k = classic_px_per_unit(mode);
+        let vp_scale = mode.scale();
+        let margin = (units::PAD * k).round().min((viewport.w * 0.04).round()).max(4.);
+        let max_w = (CLASSIC_MAX_W * vp_scale).min((viewport.w - 2. * margin).max(1.));
+        let max_h = (CLASSIC_MAX_H * vp_scale).min((viewport.h - 2. * margin).max(1.));
+        let w = (units::WIDTH * k).min(max_w).round().max(1.);
+        let h = (units::HEIGHT * k).min(max_h).round().max(1.);
+        let x = (viewport.x + (viewport.w - w) * 0.5).round().clamp(viewport.x, (viewport.right() - w).max(viewport.x));
+        let play_h = (CLASSIC_MAX_H * vp_scale).min(viewport.h);
+        let y = (viewport.y + ((play_h - h) * 0.5).max(margin * 0.5)).round().clamp(viewport.y, (viewport.bottom() - h).max(viewport.y));
+        Self::from_window(Rect::new(x, y, w, h), k)
+    }
+
+    /// Mode-aware layout for the active [`Ui`].
+    pub fn for_ui(ui: &Ui, scale: PanelScale) -> Self {
+        Self::new_in_mode(ui.mode, [ui.w, ui.h], scale)
+    }
+
+    fn from_window(window: Rect, k: f32) -> Self {
+        let (w, h) = (window.w, window.h);
+        let u = |v: f32| (v * k).round().max(1.);
         let title_h = u(units::TITLE_H);
         let title_bar = Rect::new(window.x, window.y, w, title_h);
         let close = Rect::new(title_bar.right() - title_h, title_bar.y, title_h, title_h);
@@ -2204,5 +2241,79 @@ mod tests {
         let no_sub = fit_list_row("Only A Very Long Title Without Any Subtitle At All", "", row_w, gap, &w);
         assert!(no_sub.subtitle.is_empty());
         assert!(w(&no_sub.name) <= row_w);
+    }
+
+    #[test]
+    fn classic_ui_mode_clamps_ref_panel_inside_800x600_and_pillarboxed_1600x900() {
+        for (output, vp, expect_size) in [
+            ([800., 600.], Rect::new(0., 0., 800., 600.), [CLASSIC_MAX_W, CLASSIC_MAX_H]),
+            ([1600., 900.], Rect::new(200., 0., 1200., 900.), [CLASSIC_MAX_W * 1.5, CLASSIC_MAX_H * 1.5]),
+        ] {
+            let mode = UiMode::classic(vp, UiMode::CLASSIC_REF_SIZE);
+            let l = RefPanelLayout::new_in_mode(mode, output, PanelScale::Hd);
+            assert!(l.window.x >= vp.x && l.window.right() <= vp.right(), "{output:?}: {:?} outside {vp:?}", l.window);
+            assert!(l.window.y >= vp.y && l.window.bottom() <= vp.bottom(), "{output:?}: {:?} outside {vp:?}", l.window);
+            assert_eq!((l.window.w, l.window.h), (expect_size[0], expect_size[1]));
+            let em = crate::text::em_px(units::TEXT_PT * l.k / mode.scale(), mode.scale());
+            assert!(em >= 12., "legible classic em {em} at {output:?}");
+            for r in [
+                l.title_bar, l.close, l.category_prev, l.category_label, l.category_next,
+                l.search, l.list.rect, l.head, l.detail_area, l.detail, l.detail_bar, l.back, l.status,
+            ] {
+                assert!(r.x >= l.window.x && r.right() <= l.window.right() + 0.01 && r.y >= l.window.y && r.bottom() <= l.window.bottom() + 0.01, "{r:?} outside {:?}", l.window);
+            }
+            assert!(l.visible_lines() >= 15, "enough visible detail lines in classic: {}", l.visible_lines());
+        }
+    }
+
+    #[test]
+    fn classic_ui_mode_draws_vector_chrome_and_handles_clicks_inside_pillarboxed_viewport() {
+        let mut h = Harness::new();
+        h.assets.insert_sheet(crate::mod_panel::CHROME_WINDOW_SHEET, crate::assets::Sheet::solid("hd_window", 256, 256, 1, [90, 80, 70, 255]));
+        let vp = Rect::new(200., 0., 1200., 900.);
+        let classic = UiMode::classic(vp, UiMode::CLASSIC_REF_SIZE);
+        let l = RefPanelLayout::new_in_mode(classic, [1200., 900.], PanelScale::Hd);
+        let mut p = panel();
+
+        let mut draw_classic = |p: &mut RefPanelState, inp: &Input| -> (crate::draw::DrawList, RefFrame, bool) {
+            let mut f = RefFrame::default();
+            let mut consumed = false;
+            let list = h.frame(inp, 1600, 900, |ui| {
+                ui.set_mode(classic);
+                f = p.draw(ui);
+                consumed = ui.consumed;
+            });
+            (list, f, consumed)
+        };
+
+        let (list, f, _) = draw_classic(&mut p, &idle());
+        assert_eq!(f.window, Some(l.window));
+        assert!(
+            list.quads.iter().all(|q| !matches!(&q.tex, crate::draw::Tex::Sheet(s) if s.name == "hd_window")),
+            "classic ref panel uses vector chrome fallback when HD sprite is absent in classic mode"
+        );
+        assert!(list.quads.iter().any(|q| q.tint == p.theme.border), "gold border drawn");
+
+        // Click result row 0 inside pillarboxed classic viewport -> selects Apple and renders detail.
+        let row0 = l.list.slot_rect(0).center();
+        let (_, f1, c1) = draw_classic(&mut p, &press_at(row0));
+        let (_, f2, c2) = draw_classic(&mut p, &release_at(row0));
+        assert!(f1.consumed && f2.consumed && c1 && c2);
+        assert_eq!(p.selected_entry(), Some(0));
+
+        // Click category next arrow -> switches category inside classic viewport.
+        let next = l.category_next.center();
+        draw_classic(&mut p, &press_at(next));
+        draw_classic(&mut p, &release_at(next));
+        assert_eq!(p.category(), Some(0));
+
+        // Pointer in the left pillarbox area outside the classic viewport is not consumed.
+        let (_, f_out, c_out) = draw_classic(&mut p, &Input { cursor: [40., 450.], ..Default::default() });
+        assert!(!f_out.consumed && !c_out);
+
+        // Close button inside classic viewport closes the panel.
+        draw_classic(&mut p, &press_at(l.close.center()));
+        draw_classic(&mut p, &release_at(l.close.center()));
+        assert!(!p.is_open());
     }
 }

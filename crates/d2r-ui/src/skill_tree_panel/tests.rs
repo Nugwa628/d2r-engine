@@ -320,3 +320,183 @@ fn installed_all_eight_classes_and_warlock_trees_match_layout() {
     assert!(table.page("war", 2).any(|n| n.skill_id == 383 && n.name == "Levitate"));
     assert!(table.page("war", 1).any(|n| n.skill_id == 373 && n.name == "Summon Goatman"));
 }
+
+#[test]
+fn classic_skill_tree_loads_retail_layout_4tile_grids_and_all_8_cancel_codes() {
+    use crate::assets::{Assets, GameReader, UiMode};
+    use crate::character_panel::attack::{SKILLDESC, SKILLS};
+    use crate::draw::Tex;
+    use crate::text::Fonts;
+    use crate::ui::{Input, UiState};
+
+    let files = d2r_assets::gamefiles::require();
+    let read = |path: &str| String::from_utf8_lossy(&files.read(path).unwrap()).into_owned();
+    let table = SkillTreeTable::parse(&read(SKILLS), &read(SKILLDESC)).unwrap();
+    let assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+    let mode = UiMode::classic(Rect::new(240., 0., 1440., 1080.), UiMode::CLASSIC_REF_SIZE);
+
+    assert_eq!(layout_file_for(UiMode::Hd), LAYOUT);
+    assert_eq!(layout_file_for(mode), LAYOUT_CLASSIC);
+
+    let layout = SkillTreeLayout::load_for(&assets, mode).unwrap();
+    assert_eq!(layout.anchor, [0.5, 0.5]);
+    assert_eq!(layout.skill_rows, [-226., -158., -90., -22., 47., 115.]);
+    assert_eq!(layout.skill_columns, [15., 84., 153.]);
+    assert_eq!(layout.button_files.len(), 8);
+    assert_eq!(layout.background_files.len(), 8);
+    assert_eq!(layout.cancel_position_x, [15., 100., 171.]);
+    assert_eq!(layout.cancel_position_code, [321, 113, 131, 121, 313, 333, 231]);
+    let base = layout.base_background.as_ref().expect("classic 4-tile base GridImageWidget");
+    assert_eq!((base.at, base.start_frame, base.frames, base.rows), ([0., -240.], 0, 4, 2));
+    assert_eq!(
+        layout.tabs.iter().map(|t| (t.frame, t.background_grid)).collect::<Vec<_>>(),
+        [(12, Some((4, 2))), (8, Some((4, 2))), (4, Some((4, 2)))]
+    );
+    let cancel = layout.cancel.as_ref().expect("classic Cancel button");
+    assert_eq!(cancel.frames, Frames { normal: 10, pressed: 11, disabled: 10, hovered: 10 });
+
+    // Every classic class's cancel button stays clear of row-6 skills across all 3 tabs.
+    let mut eight_class = layout.clone();
+    eight_class.cancel_position_code.push(212);
+    for (class_idx, code) in ["ama", "sor", "nec", "pal", "bar", "dru", "ass", "war"].into_iter().enumerate() {
+        for tab in 0..TABS {
+            let cx = eight_class.cancel_at(class_idx, tab).unwrap()[0];
+            let page = page_of_tab(tab).unwrap();
+            for node in table.page(code, page).filter(|n| n.row == 6) {
+                let nx = eight_class.node_at(node).unwrap()[0];
+                assert!(cx + 32. <= nx || nx + 48. <= cx, "{code} tab {tab}: cancel x={cx} overlaps skill x={nx}");
+            }
+        }
+    }
+    // Check exact expected x per tab for Amazon (321), Sorceress (113), Warlock (212), and retail 7-entry fallback.
+    assert_eq!((0..3).map(|t| eight_class.cancel_at(0, t).unwrap()[0]).collect::<Vec<_>>(), [15., 100., 171.]);
+    assert_eq!((0..3).map(|t| eight_class.cancel_at(1, t).unwrap()[0]).collect::<Vec<_>>(), [171., 15., 15.]);
+    assert_eq!((0..3).map(|t| eight_class.cancel_at(7, t).unwrap()[0]).collect::<Vec<_>>(), [100., 15., 100.]);
+    assert_eq!(layout.cancel_at(7, 0).unwrap()[0], 15., "7-entry retail array falls back to Cancel rect.x");
+
+    // Draw classic panel for each tab and verify 8 heterogeneous DC6 background tiles (4 base + 4 active tab).
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let input = Input { cursor: [-1., -1.], ..Default::default() };
+    let mut st = UiState::default();
+    let bg_sheet = assets.sheet_for(mode, &layout.background_files[0]).expect("skltree_a_back.dc6");
+    let state = SkillTreeState {
+        class_code: "ama",
+        class_index: 0,
+        ranks: &[(10, 1)],
+        effective: &[],
+        remaining: Some(3),
+        requests: true,
+        level: Some(12),
+        ranks_complete: true,
+    };
+    let scale = 1.8f32;
+    for (tab, expected_start) in [(0u8, 12u32), (1, 8), (2, 4)] {
+        let mut panel = SkillTreePanel { open: true, tab, ..Default::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, 1920, 1080).with_mode(mode);
+        let b = SkillTreePanel::bounds(&ui, &layout);
+        assert!((b.x - 960.).abs() < 1e-2 && (b.w - 400. * scale).abs() < 1e-2 && (b.h - 550. * scale).abs() < 1e-2, "{b:?}");
+        let _ = panel.draw(&mut ui, &layout, &table, &state);
+        let (list, _, _) = ui.finish();
+
+        let bg_quads: Vec<_> = list
+            .quads
+            .iter()
+            .filter(|q| matches!(&q.tex, Tex::Sheet(s) if s.name.ends_with("/skltree_a_back.dc6")))
+            .collect();
+        assert_eq!(bg_quads.len(), 8, "tab {tab}: 4 base tiles + 4 tab tiles");
+        for i in 0..4u32 {
+            assert_eq!(bg_quads[i as usize].src, bg_sheet.frame_uv(i));
+            assert_eq!(bg_quads[(4 + i) as usize].src, bg_sheet.frame_uv(expected_start + i));
+        }
+        // Skill icons draw at native 48x48 classic size.
+        let icon_quad = list
+            .quads
+            .iter()
+            .find(|q| matches!(&q.tex, Tex::Sheet(s) if s.name.ends_with("/amskillicon.dc6")))
+            .expect("classic 48x48 skill icon");
+        assert!((icon_quad.dst[2] - 48. * scale).abs() < 1e-2 && (icon_quad.dst[3] - 48. * scale).abs() < 1e-2);
+        // Cancel button draws frame 10 of buysellbtn.dc6 at the class/tab cancelPositionX.
+        let cancel_quad = list
+            .quads
+            .iter()
+            .find(|q| matches!(&q.tex, Tex::Sheet(s) if s.name.ends_with("/buysellbtn.dc6")))
+            .expect("classic buysellbtn cancel");
+        let buysell = assets.sheet_for(mode, "PANEL\\buysellbtn").unwrap();
+        assert_eq!(cancel_quad.src, buysell.frame_uv(10));
+        let want_cx = 960. + layout.cancel_at(0, tab).unwrap()[0] * scale;
+        assert!((cancel_quad.dst[0] - want_cx).abs() < 1e-2, "tab {tab}: cancel x {} vs {want_cx}", cancel_quad.dst[0]);
+    }
+
+    // Empty textTab0..2 strings suppress all tab title text draws.
+    let mut no_tab_text = layout.clone();
+    no_tab_text.tab_labels = vec![vec!["".into(); 8]; 3];
+    no_tab_text.remaining_label = None;
+    no_tab_text.counter = None;
+    no_tab_text.rank_template = None;
+    let mut panel = SkillTreePanel { open: true, tab: 0, ..Default::default() };
+    let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, 1920, 1080).with_mode(mode);
+    let _ = panel.draw(&mut ui, &no_tab_text, &table, &state);
+    let (list, _, _) = ui.finish();
+    assert!(!list.quads.iter().any(|q| matches!(q.tex, Tex::Glyphs)), "empty textTab0..2 must draw zero glyphs");
+
+    // Clicking the classic Cancel button at its dynamic cancelPositionX closes the panel.
+    let cx = 960. + (layout.cancel_at(0, 1).unwrap()[0] + 16.) * scale;
+    let cy = 540. + (145. + 16.) * scale;
+    let mut panel = SkillTreePanel { open: true, tab: 1, ..Default::default() };
+    let mut click_st = UiState::default();
+    let press = Input { cursor: [cx, cy], down: true, pressed: true, ..Default::default() };
+    let mut ui = Ui::new(&assets, &mut fonts, &press, &mut click_st, 1920, 1080).with_mode(mode);
+    assert_eq!(panel.draw(&mut ui, &layout, &table, &state), None);
+    let release = Input { cursor: [cx, cy], released: true, ..Default::default() };
+    let mut ui = Ui::new(&assets, &mut fonts, &release, &mut click_st, 1920, 1080).with_mode(mode);
+    assert_eq!(panel.draw(&mut ui, &layout, &table, &state), Some(SkillTreeEvent::Close));
+    assert!(!panel.open);
+}
+
+#[test]
+fn classic_skill_counter_and_tooltips_scale_to_classic_units() {
+    use crate::assets::{Assets, GameReader, UiMode};
+    use crate::character_panel::attack::{SKILLDESC, SKILLS};
+    use crate::draw::Tex;
+    use crate::text::Fonts;
+    use crate::ui::{Input, UiState};
+
+    let files = d2r_assets::gamefiles::require();
+    let read = |path: &str| String::from_utf8_lossy(&files.read(path).unwrap()).into_owned();
+    let table = SkillTreeTable::parse(&read(SKILLS), &read(SKILLDESC)).unwrap();
+    let assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+    let mode = UiMode::classic(Rect::new(240., 0., 1440., 1080.), UiMode::CLASSIC_REF_SIZE);
+    let scale = 1.8f32;
+
+    let layout = SkillTreeLayout::load_for(&assets, mode).unwrap();
+    let counter = layout.counter.as_ref().expect("classic SkillCounter");
+    let hd_style = text_box_style(counter, UiMode::Hd);
+    let classic_style = text_box_style(counter, mode);
+    let expected = hd_style.size * (mode.layout_height() / crate::ui::LAYOUT_HEIGHT);
+    assert_eq!(hd_style.size, 28.0);
+    assert!((classic_style.size - expected).abs() < 1e-3, "got {} expected {expected}", classic_style.size);
+    assert!(classic_style.size < 14.0, "scaled SkillCounter font {} must fit inside 28-unit box", classic_style.size);
+
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let state = SkillTreeState {
+        class_code: "ama",
+        class_index: 0,
+        ranks: &[(10, 1)],
+        effective: &[],
+        remaining: Some(3),
+        requests: true,
+        level: Some(12),
+        ranks_complete: true,
+    };
+    let cx = 960. + (layout.cancel_at(0, 0).unwrap()[0] + 16.) * scale;
+    let cy = 540. + (145. + 16.) * scale;
+    let mut panel = SkillTreePanel { open: true, tab: 0, ..Default::default() };
+    let mut st = UiState::default();
+    let hover = Input { cursor: [cx, cy], ..Default::default() };
+    let mut ui = Ui::new(&assets, &mut fonts, &hover, &mut st, 1920, 1080).with_mode(mode);
+    let _ = panel.draw(&mut ui, &layout, &table, &state);
+    let (list, _, _) = ui.finish();
+    let tip_bg = list.quads.iter().rev().find(|q| matches!(q.tex, Tex::White)).expect("classic cancel tooltip background");
+    let tip_h_layout = tip_bg.dst[3] / scale;
+    assert!(tip_h_layout > 8. && tip_h_layout < 32., "classic tooltip height should be compact in layout units, got {tip_h_layout}");
+}

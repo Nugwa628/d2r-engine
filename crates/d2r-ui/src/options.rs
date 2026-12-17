@@ -1317,12 +1317,18 @@ fn tip_text(ui: &Ui, f: &Value) -> String {
 
 pub fn tip_style(ui: &Ui, f: &Value) -> crate::ui::TipStyle {
     let base = ui.assets.var("TooltipStyle");
-    let font = style::style_of(base.get("fontStyle").unwrap_or(&Value::Null));
+    let mut font = style::style_of(base.get("fontStyle").unwrap_or(&Value::Null));
     let pad = |i: usize| base.get("padding").and_then(|p| p.get(i)).and_then(|v| num(Some(v))).unwrap_or(if i % 2 == 0 { 20. } else { 12. });
+    let mut padding = [pad(0), pad(1), pad(2), pad(3)];
+    if ui.mode.is_classic() {
+        let ratio = ui.mode.layout_height() / crate::ui::LAYOUT_HEIGHT;
+        font.size *= ratio;
+        padding = padding.map(|p| p * ratio);
+    }
     let delayed = f.get("tooltipStyle").and_then(|s| s.get("showAfterDelay")).and_then(Value::as_bool).unwrap_or(false);
     crate::ui::TipStyle {
         font,
-        padding: [pad(0), pad(1), pad(2), pad(3)],
+        padding,
         background: jsonc::color_of(base.get("backgroundColor")).unwrap_or([0., 0., 0., 0.75]),
         delay_s: if delayed { TIP_DELAY_S } else { 0. },
     }

@@ -107,11 +107,11 @@
 //! - how the original presents a grid smaller than the art (the 1.14d 6 x 8 on the 10 x 10 picture): the top-left
 //!   placement and the plain art outside it are this module's choice, not a source value.
 
-use crate::assets::Assets;
+use crate::assets::{Assets, UiMode};
 use crate::draw::Rect;
 use crate::horadric_cube_panel::{CubeCursorPlace, CubeEvent, CubeMove, CubePlace};
 use crate::inventory::{self, FeedbackStyle, Inventory, Item, Location, ServerCursor, Verdict};
-use crate::inventory_layout::{PanelTransform, ScreenGrid};
+use crate::inventory_layout::{PanelBackground, PanelTransform, ScreenGrid};
 use crate::inventory_layout::{self, ButtonLayout, GridLayout, ImageLayout, InventoryLayout, TextLayout, Variant};
 use crate::jsonc::{self, LRect};
 use crate::stash_tabs::{AdvancedClick, EmbeddedCubeDrawCtx, EmbeddedCubeState, TabsEvent, NAMED_TAB_VIEW, PERSONAL, SHARED};
@@ -122,6 +122,8 @@ use serde_json::Value;
 
 pub const CLASSIC_FILE: &str = "bankoriginallayouthd.json";
 pub const EXPANSION_FILE: &str = "bankexpansionlayouthd.json";
+pub const CLASSIC_SD_FILE: &str = "bankoriginallayout.json";
+pub const EXPANSION_SD_FILE: &str = "bankexpansionlayout.json";
 
 /// 1.14d "Bank Page 1": the server's stash in a Classic game (module SOURCE).
 pub const SERVER_GRID_CLASSIC: [u8; 2] = [6, 4];
@@ -150,9 +152,15 @@ pub fn edition_server_grid(variant: Variant, extended_stash: bool) -> [u8; 2] {
 
 /// The installed layout file of a variant.
 pub fn layout_file(variant: Variant) -> &'static str {
-    match variant {
-        Variant::Classic => CLASSIC_FILE,
-        Variant::Expansion => EXPANSION_FILE,
+    layout_file_for(variant, UiMode::Hd)
+}
+
+pub fn layout_file_for(variant: Variant, mode: UiMode) -> &'static str {
+    match (variant, mode) {
+        (Variant::Classic, UiMode::Hd) => CLASSIC_FILE,
+        (Variant::Expansion, UiMode::Hd) => EXPANSION_FILE,
+        (Variant::Classic, UiMode::Classic { .. }) => CLASSIC_SD_FILE,
+        (Variant::Expansion, UiMode::Classic { .. }) => EXPANSION_SD_FILE,
     }
 }
 
@@ -192,6 +200,14 @@ impl TabBarLayout {
         };
         frames.get(index).and_then(|&f| u32::try_from(f).ok())
     }
+
+    pub fn draws_label(&self, state: TabState, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let color = if state == TabState::Active { self.active_color } else { self.inactive_color };
+        color[3] > 0.
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,7 +239,7 @@ pub struct StashLayout {
     pub rect: LRect,
     pub panel_scale: f32,
     pub click_catcher: LRect,
-    pub background: Option<ImageLayout>,
+    pub background: Option<PanelBackground>,
     pub hinge: Option<ImageLayout>,
     pub title: Option<TextLayout>,
     pub gold_amount: Option<TextLayout>,
@@ -239,10 +255,22 @@ impl StashLayout {
         PanelTransform::new(extent, self.anchor, self.rect, self.panel_scale)
     }
 
+    pub fn transform_in_mode(&self, mode: UiMode, extent: [f32; 2]) -> PanelTransform {
+        PanelTransform::new_in_mode(mode, extent, self.anchor, self.rect, self.panel_scale)
+    }
+
+    pub fn transform_for_ui(&self, ui: &Ui<'_>) -> PanelTransform {
+        PanelTransform::for_ui(ui, self.anchor, self.rect, self.panel_scale)
+    }
+
     /// Reads the installed layout of `variant` (with its `basedOn` base) through the HD profile.
     pub fn load(assets: &Assets, variant: Variant) -> Result<Self, String> {
-        let tree = inventory_layout::merged(assets, layout_file(variant), 0);
-        Self::from_tree(&tree, &assets.profile, variant)
+        Self::load_for(assets, variant, UiMode::Hd)
+    }
+
+    pub fn load_for(assets: &Assets, variant: Variant, mode: UiMode) -> Result<Self, String> {
+        let tree = inventory_layout::merged(assets, layout_file_for(variant, mode), 0);
+        Self::from_tree(&tree, assets.profile_for(mode), variant)
     }
 
     /// Reads an already merged widget tree.
@@ -288,14 +316,30 @@ impl StashLayout {
             let frames = |k: &str| -> Vec<i32> {
                 f.get(k).and_then(Value::as_array).map(|a| a.iter().map(|v| v.as_i64().unwrap_or(-1) as i32).collect()).unwrap_or_default()
             };
+            let inactive_frames = frames("inactiveFrames");
+            let active_frames = frames("activeFrames");
+            let disabled_frames = frames("disabledFrames");
+            let mut labels: Vec<String> = f
+                .get("textStrings")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let count = jsonc::num(f.get("tabCount"))
+                .map(|n| n.max(0.) as usize)
+                .unwrap_or(0)
+                .max(inactive_frames.len())
+                .max(active_frames.len());
+            if labels.len() < count {
+                labels.resize(count, String::new());
+            }
             let text_style = style_of(f.get("textStyle").unwrap_or(&Value::Null)).align(HAlign::Center, VAlign::Center);
             TabBarLayout {
                 at: xy(&f),
                 sheet: string(&f, "filename").unwrap_or_default(),
-                inactive_frames: frames("inactiveFrames"),
-                active_frames: frames("activeFrames"),
-                disabled_frames: frames("disabledFrames"),
-                labels: f.get("textStrings").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
+                inactive_frames,
+                active_frames,
+                disabled_frames,
+                labels,
                 text_style,
                 active_color: jsonc::color_of(f.get("activeTextColor")).unwrap_or(crate::style::WHITE),
                 inactive_color: jsonc::color_of(f.get("inactiveTextColor")).unwrap_or(crate::style::WHITE),
@@ -311,7 +355,7 @@ impl StashLayout {
             rect,
             panel_scale: jsonc::rect_scale(root.get("rect")),
             click_catcher: at_root("click_catcher").map(|f| jsonc::rect_of(f.get("rect"))).unwrap_or(LRect { x: 0., y: 0., w: rect.w, h: rect.h }),
-            background: image(at_root("background")),
+            background: PanelBackground::find(tree, profile, "background"),
             hinge: image(at_root("LeftHinge")),
             title: text(at_root("title")),
             gold_amount: text(in_basic("gold_amount")),
@@ -632,7 +676,7 @@ impl StashPanel {
 
     /// The panel's screen rect (for the host's covered areas, like `inventory::panel_rect`).
     pub fn bounds(ui: &Ui<'_>, layout: &StashLayout) -> Rect {
-        layout.transform([ui.w, ui.h]).bounds(layout.rect, layout.click_catcher)
+        layout.transform_for_ui(ui).bounds(layout.rect, layout.click_catcher)
     }
 
     /// Opens or closes the panel locally (the product opens it on the server's stash answer, module note).
@@ -1013,7 +1057,7 @@ impl StashPanel {
         let previous = ui.st.active;
         let was = ui.blocked;
         ui.blocked |= self.blocked;
-        let transform = layout.transform([ui.w, ui.h]);
+        let transform = layout.transform_for_ui(ui);
         let event = transform.paint(ui, |ui| self.draw_panel(ui, layout, frame, embedded_cube, transform, modifiers));
         if ui.st.active != previous {
             self.active_widget = ui.st.active;
@@ -1039,7 +1083,11 @@ impl StashPanel {
 
     /// Ensures the Expansion stash tab layout (including advanced material slots) is loaded even while closed.
     pub fn ensure_expansion_tabs_loaded(&mut self, assets: &Assets) {
-        self.tabs.load_from_assets(assets, layout_file(Variant::Expansion));
+        self.ensure_expansion_tabs_loaded_for(assets, UiMode::Hd);
+    }
+
+    pub fn ensure_expansion_tabs_loaded_for(&mut self, assets: &Assets, mode: UiMode) {
+        self.tabs.load_from_assets_for(assets, layout_file_for(Variant::Expansion, mode), mode);
     }
 
     fn navigate(&mut self, ui: &mut Ui<'_>, event: TabsEvent) {
@@ -1077,16 +1125,21 @@ impl StashPanel {
 
         // The extra tabs' widgets (Expansion) and the chosen tab's background.
         if layout.tabs.is_some() {
-            self.tabs.load_from_assets(ui.assets, layout_file(layout.variant));
+            self.tabs.load_from_assets_for(ui.assets, layout_file_for(layout.variant, ui.mode), ui.mode);
         }
-        let background = self.tabs.background(layout.background.as_ref());
-        for image in [&background, &layout.hinge].into_iter().flatten() {
-            let p = transform.point(image.at);
-            inventory::draw_image(ui, image, p);
+        if let Some(bg) = self.tabs.background(layout.background.as_ref()) {
+            bg.draw(ui, transform, [1.; 4]);
+        }
+        if let Some(hinge) = &layout.hinge {
+            let p = transform.point(hinge.at);
+            inventory::draw_image(ui, hinge, p);
         }
         if let Some(title) = &layout.title {
             let (text, area) = (ui.assets.text(&title.text), transform.rect(title.rect));
-            inventory::draw_text(ui, title, &text, area);
+            if !text.is_empty() {
+                let style = mode_text_style(ui, title.style);
+                ui.text(&text, &style, area);
+            }
         }
         let mut tab_clicked = false;
         let mut over_tab = false;
@@ -1104,9 +1157,11 @@ impl StashPanel {
                 if let Some(f) = tabs.frame(index, state) {
                     ui.image(&tabs.sheet, f, [area.x, area.y], [1.; 4]);
                 }
-                let mut style = tabs.text_style;
-                style.color = if state == TabState::Active { tabs.active_color } else { tabs.inactive_color };
-                ui.text(&text, &style, area);
+                if tabs.draws_label(state, &text) {
+                    let mut style = mode_text_style(ui, tabs.text_style);
+                    style.color = if state == TabState::Active { tabs.active_color } else { tabs.inactive_color };
+                    ui.text(&text, &style, area);
+                }
                 if polish {
                     let tip_text = if state == TabState::Disabled {
                         let unavailable = ui.assets.text("@stashTabUnavailable");
@@ -1116,7 +1171,7 @@ impl StashPanel {
                     };
                     if let Some(tip_text) = tip_text {
                         let tip = crate::options::tip_style(ui, &serde_json::Value::Null);
-                        let scale = ui.h / crate::ui::LAYOUT_HEIGHT;
+                        let scale = ui.mode.scale_for(ui.h);
                         let panel_scale = std::mem::replace(&mut ui.scale, scale);
                         ui.tooltip(id(&["stash", "tab_tip", &index.to_string()]), area, &tip_text, &tip);
                         ui.scale = panel_scale;
@@ -1140,11 +1195,15 @@ impl StashPanel {
         let shown_gold = self.shown_gold(frame);
         if let (Some(gold), Some(amount)) = (shown_gold, &layout.gold_amount) {
             let area = transform.rect(amount.rect);
-            inventory::draw_text(ui, amount, &gold.to_string(), area);
+            let mut style = mode_text_style(ui, amount.style);
+            if ui.mode.is_classic() && amount.rect.h <= 0. {
+                style.v = VAlign::Top;
+            }
+            ui.text(&gold.to_string(), &style, area);
         }
         if let (Some(b), true) = (&layout.withdraw, self.grid_active() && self.target.0 <= SHARED) {
             let p = transform.point(b.at);
-            if inventory::button(ui, "stash.gold_withdraw", b, p) {
+            if inventory::button_enabled(ui, "stash.gold_withdraw", b, p, true) {
                 event = Some(StashEvent::Withdraw);
             }
         }
@@ -1152,10 +1211,11 @@ impl StashPanel {
         if let Some(b) = &layout.close {
             let p = transform.point(b.at);
             if let Some(sheet) = ui.sheet(&b.sheet) {
-                let close_rect = Rect::new(p[0], p[1], ui.px(sheet.frame_w as f32), ui.px(sheet.h as f32));
+                let (fw, fh) = sheet.frame_size(b.frames().normal);
+                let close_rect = Rect::new(p[0], p[1], ui.px(fw as f32), ui.px(fh as f32));
                 over_close = close_rect.contains(ui.input.cursor);
             }
-            if inventory::button(ui, "stash.close", b, p) {
+            if inventory::button_enabled(ui, "stash.close", b, p, true) {
                 self.set_open(false);
                 return Some(StashEvent::Close);
             }
@@ -1164,7 +1224,7 @@ impl StashPanel {
             if let (Some(cube_frame), Some((inv_layout, inv))) = (embedded_cube, frame.inventory)
                 && let Some(item) = self.embedded_cube.selection(cube_frame.cube).copied()
             {
-                let inv_transform = inv_layout.transform([ui.w, ui.h]);
+                let inv_transform = inv_layout.transform_for_ui(ui);
                 let bag = &inv_layout.grid;
                 let bag_count = [bag.cells[0].min(inv.size[0]), bag.cells[1].min(inv.size[1])];
                 let bag = ScreenGrid::new(bag, inv_transform, bag_count);
@@ -1226,7 +1286,7 @@ impl StashPanel {
                 let area = inventory::cursor_item::area(ui, ui.input.cursor, item.size, layout.grid.cell);
                 let visual = cube_frame.item_visuals.get(&item.id).copied().unwrap_or_default();
                 let start = ui.mark();
-                inventory::draw_item_styled(ui, item, area, true, visual);
+                inventory::draw_item_scaled(ui, item, area, true, visual, 1.0);
                 if !ui.blocked {
                     ui.top.quads.extend(ui.list.quads.drain(start..));
                 }
@@ -1344,7 +1404,7 @@ impl StashPanel {
 
         // A carried stash item over the open inventory panel (its input is blocked by the host meanwhile).
         if let (Some(item), Some((inv_layout, inv))) = (self.selection(stash).copied(), frame.inventory) {
-            let inv_transform = inv_layout.transform([ui.w, ui.h]);
+            let inv_transform = inv_layout.transform_for_ui(ui);
             let bag = &inv_layout.grid;
             let bag_count = [bag.cells[0].min(inv.size[0]), bag.cells[1].min(inv.size[1])];
             let bag = ScreenGrid::new(bag, inv_transform, bag_count);
@@ -1394,7 +1454,7 @@ impl StashPanel {
             let area = inventory::cursor_item::area(ui, ui.input.cursor, item.size, grid.cell);
             // Inventory draws after Stash. Keep the held sprite above its art unless a modal blocks input.
             let start = ui.mark();
-            inventory::draw_item_styled(ui, item, area, true, self.item_visual(item.id));
+            inventory::draw_item_scaled(ui, item, area, true, self.item_visual(item.id), 1.0);
             if !ui.blocked {
                 ui.top.quads.extend(ui.list.quads.drain(start..));
             }
@@ -1436,7 +1496,7 @@ impl StashPanel {
         pictures: &[inventory::SocketPicture<'_>],
     ) -> usize {
         let Some(at) = self.socket_area(layout, frame, item_id) else { return 0 };
-        let transform = layout.transform([ui.w, ui.h]);
+        let transform = layout.transform_for_ui(ui);
         transform.paint(ui, |ui| inventory::draw_socket_area(ui, transform.origin, at, layout.grid.scale, pictures))
     }
 
@@ -1458,9 +1518,20 @@ impl StashPanel {
         let Location::Bag { column, row } = item.location else { return 0 };
         let area = grid.footprint(column, row, item.size);
         let sockets = inventory::SocketArea { sheet, area, size: item.size };
-        let transform = layout.transform([ui.w, ui.h]);
+        let transform = layout.transform_for_ui(ui);
         transform.paint(ui, |ui| inventory::draw_socket_area(ui, transform.origin, sockets, grid.scale, pictures))
     }
+}
+
+pub(crate) fn mode_text_style(ui: &Ui<'_>, mut style: Style) -> Style {
+    if ui.mode.is_classic() {
+        let ratio = ui.mode.layout_height() / crate::ui::LAYOUT_HEIGHT;
+        style.size *= ratio;
+        if let Some((color, off)) = style.shadow {
+            style.shadow = Some((color, [off[0] * ratio, off[1] * ratio]));
+        }
+    }
+    style
 }
 
 #[cfg(test)]

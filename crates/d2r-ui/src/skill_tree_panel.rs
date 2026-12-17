@@ -58,8 +58,9 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::assets::Assets;
+use crate::assets::{Assets, UiMode};
 use crate::draw::Rect;
+use crate::inventory_layout::{GridImageLayout, PanelTransform};
 use crate::jsonc::{self, LRect, Profile};
 use crate::style::style_of;
 use crate::text::Style;
@@ -67,6 +68,14 @@ use crate::ui::{Frames, Ui, id};
 
 /// Installed layout name.
 pub const LAYOUT: &str = "skillstreepanelhd.json";
+pub const LAYOUT_CLASSIC: &str = "skillstreepanel.json";
+
+pub fn layout_file_for(mode: UiMode) -> &'static str {
+    match mode {
+        UiMode::Hd => LAYOUT,
+        UiMode::Classic { .. } => LAYOUT_CLASSIC,
+    }
+}
 /// `disabledButtonTint` when the layout omits it: the colour of an icon that cannot take a point
 /// ([`SkillTreeState::unavailable`]). STATIC (3.3.93847):
 /// the `SkillsTreePanel` constructor writes (0.5, 0.5, 0.5, 1) and the installed layouts do not set it. Each update sets
@@ -240,6 +249,16 @@ pub struct TextBox {
     pub rect: LRect,
     pub style: Value,
     pub text: String,
+    pub font_type: Option<String>,
+}
+
+/// Multi-tile DC6 grid background (classic `GridImageWidget` without filename).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreeGridBackground {
+    pub at: [f32; 2],
+    pub start_frame: u32,
+    pub frames: u32,
+    pub rows: u32,
 }
 
 /// One tab: click area and the place of its background image.
@@ -248,6 +267,7 @@ pub struct TabLayout {
     pub activation: LRect,
     pub background_at: [f32; 2],
     pub frame: u32,
+    pub background_grid: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -255,6 +275,7 @@ pub struct CancelButton {
     pub file: String,
     pub at: [f32; 2],
     pub hovered_frame: u32,
+    pub frames: Frames,
     pub tooltip: String,
     pub sound: Option<String>,
 }
@@ -280,8 +301,11 @@ pub struct SkillTreeLayout {
     pub tab_labels: Vec<Vec<String>>,
     /// `MainBackground`, `TreeBackground`, `RightHinge` (those with a file)
     pub images: Vec<Image>,
+    /// Direct child `Background` (`GridImageWidget`) drawn with `skillBackgroundFile[class]` before the active tab.
+    pub base_background: Option<TreeGridBackground>,
     pub tabs: Vec<TabLayout>,
     pub title: Option<TextBox>,
+    pub remaining_label: Option<TextBox>,
     pub counter: Option<TextBox>,
     pub counter_tooltip: Option<Value>,
     pub rank_template: Option<TextBox>,
@@ -295,6 +319,8 @@ pub struct SkillTreeLayout {
     pub granted_tint: [f32; 4],
     pub tab_texts: Vec<TextBox>,
     pub cancel: Option<CancelButton>,
+    pub cancel_position_x: Vec<f32>,
+    pub cancel_position_code: Vec<u32>,
 }
 
 /// A `Color` field (`{r, g, b, a}` floats as written, a missing channel 1); None when absent.
@@ -312,33 +338,80 @@ fn numbers(v: Option<&Value>) -> Vec<f32> {
     v.and_then(Value::as_array).map_or_else(Vec::new, |a| a.iter().filter_map(|x| jsonc::num(Some(x))).collect())
 }
 
+fn u32s(v: Option<&Value>) -> Vec<u32> {
+    v.and_then(Value::as_array)
+        .map_or_else(Vec::new, |a| a.iter().filter_map(|x| jsonc::num(Some(x)).map(|n| n.max(0.) as u32)).collect())
+}
+
 fn rect_xy(f: &Value) -> [f32; 2] {
     let r = jsonc::rect_of(f.get("rect"));
     [r.x, r.y]
 }
 
+fn text_box_style(tb: &TextBox, mode: UiMode) -> Style {
+    crate::hud::text_style_in_mode(&tb.style, tb.font_type.as_deref(), mode)
+}
+
+fn resolve_text_tokens(assets: &Assets, raw: &str) -> String {
+    if raw.contains(" @") {
+        raw.split_whitespace().map(|tok| assets.text(tok)).collect::<Vec<_>>().join(" ")
+    } else {
+        assets.text(raw)
+    }
+}
+
 impl SkillTreeLayout {
+    pub fn layout_file_for(mode: UiMode) -> &'static str {
+        layout_file_for(mode)
+    }
+
     pub fn load(assets: &Assets) -> Result<Self, String> {
-        Self::from_tree(&assets.layout(LAYOUT), &assets.profile)
+        Self::load_for(assets, UiMode::Hd)
+    }
+
+    pub fn load_for(assets: &Assets, mode: UiMode) -> Result<Self, String> {
+        Self::from_tree(&assets.layout(Self::layout_file_for(mode)), assets.profile_for(mode))
     }
 
     pub fn from_tree(tree: &Value, profile: &Profile) -> Result<Self, String> {
-        let root = jsonc::fields(tree, profile, "SkillsTreePanel").ok_or("no SkillsTreePanel")?;
+        let root_node = jsonc::find(tree, "SkillsTreePanel").ok_or("no SkillsTreePanel")?;
+        let root = root_node.get("fields").map(|f| profile.resolve(f)).unwrap_or(Value::Null);
+        let child_node = |path: &[&str]| -> Option<&Value> {
+            path.iter().try_fold(root_node, |node, name| jsonc::find(node, name))
+        };
         let child = |path: &[&str]| -> Option<Value> {
-            let node = path.iter().try_fold(tree, |node, name| jsonc::find(node, name))?;
-            node.get("fields").map(|f| profile.resolve(f))
+            child_node(path)?.get("fields").map(|f| profile.resolve(f))
+        };
+        let direct_child = |name: &str| -> Option<&Value> {
+            root_node
+                .get("children")?
+                .as_array()?
+                .iter()
+                .find(|c| c.get("name").and_then(Value::as_str) == Some(name))
         };
         let image = |name: &str| {
             let f = child(&[name])?;
             let file = f.get("filename")?.as_str()?.to_string();
             Some(Image { file, at: rect_xy(&f), frame: f.get("frame").and_then(Value::as_u64).unwrap_or(0) as u32 })
         };
+        let base_background = direct_child("Background").and_then(|node| {
+            (node.get("type").and_then(Value::as_str) == Some("GridImageWidget")).then(|| {
+                let f = profile.resolve(node.get("fields").unwrap_or(&Value::Null));
+                TreeGridBackground {
+                    at: rect_xy(&f),
+                    start_frame: f.get("frame").and_then(Value::as_u64).unwrap_or(0) as u32,
+                    frames: f.get("frames").and_then(Value::as_u64).unwrap_or(1).max(1) as u32,
+                    rows: f.get("rows").and_then(Value::as_u64).unwrap_or(1).max(1) as u32,
+                }
+            })
+        });
         let text_box = |path: &[&str]| {
             let f = child(path)?;
             Some(TextBox {
                 rect: jsonc::rect_of(f.get("rect")),
                 style: f.get("style").cloned().unwrap_or(Value::Null),
                 text: f.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
+                font_type: f.get("fontType").and_then(Value::as_str).map(str::to_string),
             })
         };
         let tint = root.get("hoverButtonTint");
@@ -346,20 +419,48 @@ impl SkillTreeLayout {
         let tabs = (0..TABS)
             .filter_map(|i| {
                 let name = format!("Tab{i}");
-                let tab = child(&[name.as_str()])?;
-                let bg = child(&[name.as_str(), "Background"]).unwrap_or(Value::Null);
+                let tab_node = child_node(&[name.as_str()])?;
+                let tab = tab_node.get("fields").map(|f| profile.resolve(f)).unwrap_or(Value::Null);
+                let bg_node = jsonc::find(tab_node, "Background");
+                let bg = bg_node.and_then(|n| n.get("fields")).map(|f| profile.resolve(f)).unwrap_or(Value::Null);
+                let background_grid = bg_node
+                    .filter(|n| n.get("type").and_then(Value::as_str) == Some("GridImageWidget"))
+                    .map(|_| {
+                        (
+                            bg.get("frames").and_then(Value::as_u64).unwrap_or(1).max(1) as u32,
+                            bg.get("rows").and_then(Value::as_u64).unwrap_or(1).max(1) as u32,
+                        )
+                    });
                 Some(TabLayout {
                     activation: jsonc::rect_of(tab.get("activationRect")),
                     background_at: rect_xy(&bg),
                     frame: bg.get("frame").and_then(Value::as_u64).unwrap_or(u64::from(i)) as u32,
+                    background_grid,
                 })
             })
             .collect();
         let cancel = child(&["Cancel"]).and_then(|f| {
+            let u32_f = |k: &str| f.get(k).and_then(Value::as_u64).map(|n| n as u32);
+            let explicit_normal = u32_f("normalFrame");
+            let normal = explicit_normal.unwrap_or(0);
+            let hovered = u32_f("hoveredFrame").unwrap_or_else(|| {
+                if explicit_normal.is_some() && normal > 0 { normal } else { 3 }
+            });
+            let pressed = u32_f("pressedFrame").unwrap_or(if hovered == 1 { 2 } else { normal + 1 });
+            let disabled = u32_f("disabledFrame").unwrap_or_else(|| {
+                if explicit_normal.is_some() && normal > 0 {
+                    normal
+                } else if hovered == 1 && pressed == 2 {
+                    3
+                } else {
+                    2
+                }
+            });
             Some(CancelButton {
                 file: f.get("filename")?.as_str()?.to_string(),
                 at: rect_xy(&f),
-                hovered_frame: f.get("hoveredFrame").and_then(Value::as_u64).unwrap_or(3) as u32,
+                hovered_frame: hovered,
+                frames: Frames { normal, pressed, disabled, hovered },
                 tooltip: f.get("tooltipString").and_then(Value::as_str).unwrap_or("").to_string(),
                 sound: f.get("sound").and_then(Value::as_str).map(str::to_string),
             })
@@ -380,8 +481,10 @@ impl SkillTreeLayout {
             background_files: strings(root.get("skillBackgroundFile")),
             tab_labels: (0..TABS).map(|i| strings(root.get(format!("textTab{i}").as_str()))).collect(),
             images: ["MainBackground", "TreeBackground", "RightHinge"].into_iter().filter_map(image).collect(),
+            base_background,
             tabs,
             title: text_box(&["Title"]),
+            remaining_label: text_box(&["SkillChoicesRemaining"]),
             counter: text_box(&["SkillCounter"]),
             counter_tooltip: child(&["SkillCounter", "Tooltip"]),
             rank_template: text_box(&["CounterTemplate"]),
@@ -391,6 +494,8 @@ impl SkillTreeLayout {
             granted_tint: tint_of(root.get("grantedButtonTint")).unwrap_or(GRANTED_BUTTON_TINT),
             tab_texts: (0..TABS).filter_map(|i| text_box(&[format!("TextTab{i}").as_str()])).collect(),
             cancel,
+            cancel_position_x: numbers(root.get("cancelPositionX")),
+            cancel_position_code: u32s(root.get("cancelPositionCode")),
         })
     }
 
@@ -404,6 +509,24 @@ impl SkillTreeLayout {
     /// Tab label string key of `class` (layout class index) on `tab`.
     pub fn tab_label(&self, class: usize, tab: u8) -> Option<&str> {
         self.tab_labels.get(usize::from(tab))?.get(class).map(String::as_str)
+    }
+
+    /// Cancel button position (layout units, panel relative), honoring `cancelPositionX` + `cancelPositionCode` (ones=tab0/page3, tens=tab1/page2, hundreds=tab2/page1).
+    pub fn cancel_at(&self, class: usize, tab: u8) -> Option<[f32; 2]> {
+        let cancel = self.cancel.as_ref()?;
+        let mut pos = cancel.at;
+        if tab < TABS
+            && let Some(&code) = self.cancel_position_code.get(class)
+        {
+            let divisor = 10u32.pow(u32::from(tab));
+            let digit = (code / divisor) % 10;
+            if let Some(slot) = digit.checked_sub(1)
+                && let Some(&x) = self.cancel_position_x.get(slot as usize)
+            {
+                pos[0] = x;
+            }
+        }
+        Some(pos)
     }
 }
 
@@ -534,14 +657,12 @@ impl SkillTreePanel {
 
     /// The panel origin in pixels.
     pub fn origin(ui: &Ui<'_>, layout: &SkillTreeLayout) -> [f32; 2] {
-        ui.anchored(layout.anchor, [layout.rect.x, layout.rect.y])
+        PanelTransform::for_ui(ui, layout.anchor, layout.rect, layout.panel_scale).origin
     }
 
     /// The panel's screen rect (world click routing).
     pub fn bounds(ui: &Ui<'_>, layout: &SkillTreeLayout) -> Rect {
-        let o = Self::origin(ui, layout);
-        let scale = ui.scale * layout.panel_scale;
-        Rect::new(o[0], o[1], layout.rect.w * scale, layout.rect.h * scale)
+        PanelTransform::for_ui(ui, layout.anchor, layout.rect, layout.panel_scale).bounds(layout.rect, layout.click_catcher)
     }
 
     pub fn draw(&mut self, ui: &mut Ui<'_>, layout: &SkillTreeLayout, table: &SkillTreeTable, state: &SkillTreeState<'_>) -> Option<SkillTreeEvent> {
@@ -560,24 +681,32 @@ impl SkillTreePanel {
         if !self.open {
             return (None, None);
         }
-        let o = Self::origin(ui, layout);
+        let transform = PanelTransform::for_ui(ui, layout.anchor, layout.rect, layout.panel_scale);
         let output_scale = ui.scale;
-        let scale = output_scale * layout.panel_scale;
+        let scale = transform.scale();
         ui.scale = scale;
-        let at = |p: [f32; 2]| [o[0] + p[0] * scale, o[1] + p[1] * scale];
-        let rect = |r: LRect| {
-            let p = at([r.x, r.y]);
-            Rect::new(p[0], p[1], r.w * scale, r.h * scale)
-        };
+        let at = |p: [f32; 2]| transform.point(p);
+        let rect = |r: LRect| transform.rect(r);
         let mut event = None;
         let mut hover = None;
-        let viewport = Rect::new(0., 0., ui.w, ui.h);
+        let viewport = ui.viewport();
         let _ = ui.interact(id(&["skill_tree", "click_catcher"]), rect(layout.click_catcher), true);
         for img in &layout.images {
             if let Some(s) = ui.sheet(&img.file) {
                 let p = at(img.at);
-                ui.image_in(&s, img.frame, Rect::new(p[0], p[1], ui.px(s.frame_w as f32), ui.px(s.h as f32)), [1.; 4]);
+                let (fw, fh) = s.frame_size(img.frame);
+                ui.image_in(&s, img.frame, Rect::new(p[0], p[1], ui.px(fw as f32), ui.px(fh as f32)), [1.; 4]);
             }
+        }
+        if let (Some(base), Some(file)) = (&layout.base_background, layout.background_files.get(state.class_index)) {
+            let grid = GridImageLayout {
+                at: base.at,
+                sheet: file.clone(),
+                start_frame: base.start_frame,
+                frames: base.frames,
+                rows: base.rows,
+            };
+            ui.grid_image(&grid, transform, [1.; 4]);
         }
         // tabs: click areas, then the active tab's background (class tree art, frame = tab)
         for (i, tab) in layout.tabs.iter().enumerate() {
@@ -586,25 +715,48 @@ impl SkillTreePanel {
                 self.tab = i as u8;
             }
         }
-        if let (Some(tab), Some(file)) = (layout.tabs.get(usize::from(self.tab)), layout.background_files.get(state.class_index))
-            && let Some(s) = ui.sheet(file)
-        {
-            let p = at(tab.background_at);
-            ui.image_in(&s, tab.frame, Rect::new(p[0], p[1], ui.px(s.frame_w as f32), ui.px(s.h as f32)), [1.; 4]);
+        if let (Some(tab), Some(file)) = (layout.tabs.get(usize::from(self.tab)), layout.background_files.get(state.class_index)) {
+            if let Some((frames, rows)) = tab.background_grid {
+                let grid = GridImageLayout {
+                    at: tab.background_at,
+                    sheet: file.clone(),
+                    start_frame: tab.frame,
+                    frames,
+                    rows,
+                };
+                ui.grid_image(&grid, transform, [1.; 4]);
+            } else if let Some(s) = ui.sheet(file) {
+                let p = at(tab.background_at);
+                let (fw, fh) = s.frame_size(tab.frame);
+                ui.image_in(&s, tab.frame, Rect::new(p[0], p[1], ui.px(fw as f32), ui.px(fh as f32)), [1.; 4]);
+            }
         }
         if let Some(t) = &layout.title {
             let text = ui.assets.text(&t.text);
-            ui.text(&text, &style_of(&t.style), rect(t.rect));
+            ui.text(&text, &text_box_style(t, ui.mode), rect(t.rect));
+        }
+        if let Some(label) = &layout.remaining_label {
+            let text = resolve_text_tokens(ui.assets, &label.text);
+            if !text.trim().is_empty() {
+                ui.text(&text, &text_box_style(label, ui.mode), rect(label.rect));
+            }
         }
         let mut counter_tip = None;
         if let Some(c) = &layout.counter {
-            let r = rect(c.rect);
+            let mut r = rect(c.rect);
             if let Some(n) = state.remaining {
-                let key = if n == 1 { "@SkillTreeSkillChoicesRemainingSingular" } else { "@SkillTreeSkillChoicesRemainingPlural" };
-                let text = ui.assets.text(key).replacen("%d", &n.to_string(), 1);
-                let mut style = style_of(&c.style);
+                let text = if layout.remaining_label.is_some() {
+                    n.to_string()
+                } else {
+                    let key = if n == 1 { "@SkillTreeSkillChoicesRemainingSingular" } else { "@SkillTreeSkillChoicesRemainingPlural" };
+                    ui.assets.text(key).replacen("%d", &n.to_string(), 1)
+                };
+                let mut style = text_box_style(c, ui.mode);
                 if let Some(color) = if n > 0 { layout.remaining_active_color } else { layout.remaining_inactive_color } {
                     style.color = color;
+                }
+                if r.h <= 0. {
+                    r.h = ui.line_h(&style);
                 }
                 ui.text(&text, &style, r);
             }
@@ -620,7 +772,8 @@ impl SkillTreePanel {
             for node in table.page(state.class_code, page) {
                 let Some(p) = layout.node_at(node) else { continue };
                 let p = at(p);
-                let r = Rect::new(p[0], p[1], ui.px(icons.frame_w as f32), ui.px(icons.h as f32));
+                let (fw, fh) = icons.frame_size(node.icon_cel);
+                let r = Rect::new(p[0], p[1], ui.px(fw as f32), ui.px(fh as f32));
                 let key = node.skill_id.to_string();
                 let resp = ui.interact(id(&["skill_tree", "node", key.as_str()]), r.intersect(&viewport), true);
                 if resp.hovered {
@@ -645,8 +798,7 @@ impl SkillTreePanel {
                 };
                 ui.image_in(&icons, node.icon_cel, r, tint);
                 if let (Some((rank, bonus)), Some(t)) = (state.counter(node.skill_id), &layout.rank_template) {
-                    let cr = Rect::new(r.x + t.rect.x * scale, r.y + t.rect.y * scale, t.rect.w * scale, t.rect.h * scale);
-                    let mut style = style_of(&t.style);
+                    let mut style = text_box_style(t, ui.mode);
                     match bonus {
                         std::cmp::Ordering::Greater => {
                             if let Some(color) = layout.granted_color {
@@ -656,14 +808,22 @@ impl SkillTreePanel {
                         std::cmp::Ordering::Less => style.color = layout.locked_color,
                         std::cmp::Ordering::Equal => {}
                     }
+                    let ch = if t.rect.h > 0. { t.rect.h * scale } else { ui.line_h(&style) };
+                    let cr = Rect::new(r.x + t.rect.x * scale, r.y + t.rect.y * scale, t.rect.w * scale, ch);
                     ui.text(&rank.to_string(), &style, cr);
                 }
             }
         }
         for (i, t) in layout.tab_texts.iter().enumerate() {
             let Some(key) = layout.tab_label(state.class_index, i as u8) else { continue };
+            if key.trim().is_empty() {
+                continue;
+            }
             let text = ui.assets.text(key);
-            let mut style: Style = style_of(&t.style);
+            if text.trim().is_empty() {
+                continue;
+            }
+            let mut style: Style = text_box_style(t, ui.mode);
             if let Some(color) = if i == usize::from(self.tab) { layout.active_tab_color } else { layout.inactive_tab_color } {
                 style.color = color;
             }
@@ -681,13 +841,14 @@ impl SkillTreePanel {
         }
         let mut cancel_tip = None;
         if let Some(c) = &layout.cancel
+            && let Some(pos) = layout.cancel_at(state.class_index, self.tab)
             && let Some(s) = ui.sheet(&c.file)
         {
-            let p = at(c.at);
-            let frames = Frames { hovered: c.hovered_frame, ..Frames::default() };
-            let resp = ui.button("skill_tree_cancel", &c.file, frames, p, "", &style_of(&Value::Null), true, false, c.sound.as_deref());
+            let p = at(pos);
+            let resp = ui.button("skill_tree_cancel", &c.file, c.frames, p, "", &style_of(&Value::Null), true, false, c.sound.as_deref());
             if !c.tooltip.is_empty() {
-                let area = Rect::new(p[0], p[1], ui.px(s.frame_w as f32), ui.px(s.h as f32));
+                let (cw, ch) = s.frame_size(c.frames.normal);
+                let area = Rect::new(p[0], p[1], ui.px(cw as f32), ui.px(ch as f32));
                 cancel_tip = Some((area, &c.tooltip));
             }
             if resp.clicked {

@@ -50,8 +50,9 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::assets::Assets;
+use crate::assets::{Assets, UiMode};
 use crate::draw::Rect;
+use crate::inventory_layout::{GridImageLayout, PanelBackground, PanelTransform};
 use crate::jsonc::{self, LRect, Profile};
 use crate::layout::WidgetNode;
 use crate::style::{layout_text, style_of};
@@ -66,10 +67,18 @@ pub mod resistance_sources;
 use resistance::DamageRow;
 
 pub const LAYOUT: &str = "characterstatspanelhd.json";
+pub const LAYOUT_CLASSIC: &str = "characterstatspanel.json";
 /// Click message of the close button (SOURCE); the panel also closes itself.
 pub const CLOSE_MESSAGE: &str = "CharacterStatsPanelMessage:Close";
 pub const ADVANCED_MESSAGE: &str = "CharacterStatsPanelMessage:ToggleAdvancedStats";
 const BLANK: &str = "@CharacterSheetBlankValue";
+
+pub fn layout_file_for(mode: UiMode) -> &'static str {
+    match mode {
+        UiMode::Hd => LAYOUT,
+        UiMode::Classic { .. } => LAYOUT_CLASSIC,
+    }
+}
 
 /// Attach each stat value box's sibling title tooltip from the installed layout so hovering
 /// the numeric value boxes (Strength, Dexterity, Vitality, Energy, Defense, Life, Mana, Stamina, Resistances,
@@ -128,6 +137,42 @@ fn value_box_tooltip_target(path: &str) -> Option<(&'static str, &'static str)> 
             Some(("RightSkillStats/Rating/AttackRatingTitle/Tooltip", "@CharacterStatsTooltipAttackRating"))
         }
         _ => None,
+    }
+}
+
+fn classic_title_tooltip_key(path: &str) -> Option<&'static str> {
+    match path {
+        "StrengthTitle" => Some("@CharacterStatsTooltipStrength"),
+        "DexTitle" => Some("@CharacterStatsTooltipDexterity"),
+        "VitalityTitle" => Some("@CharacterStatsTooltipVitality"),
+        "EnergyTitle" => Some("@CharacterStatsTooltipEnergy"),
+        "ArmorClassTitle" => Some("@CharacterStatsTooltipDefense"),
+        "StaminaTitle" => Some("@CharacterStatsTooltipStamina"),
+        "HPTitle" => Some("@CharacterStatsTooltipLife"),
+        "ManaTitle" => Some("@CharacterStatsTooltipMana"),
+        "FireResistanceTitle" => Some("@CharacterStatsTooltipFireResistance"),
+        "ColdResistanceTitle" => Some("@CharacterStatsTooltipColdResistance"),
+        "LightningResistanceTitle" => Some("@CharacterStatsTooltipLightningResistance"),
+        "PoisonResistanceTitle" => Some("@CharacterStatsTooltipPoisonResistance"),
+        "LeftSkillStats/Damage/AttackDamageTitle" | "RightSkillStats/Damage/AttackDamageTitle" => {
+            Some("@CharacterStatsTooltipAttackDamage")
+        }
+        "LeftSkillStats/Rating/AttackRatingTitle" | "RightSkillStats/Rating/AttackRatingTitle" => {
+            Some("@CharacterStatsTooltipAttackRating")
+        }
+        _ => None,
+    }
+}
+
+fn classic_font_point_size(font_type: Option<&str>) -> f32 {
+    match font_type.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("6pt") => 6.0,
+        Some("8pt" | "8pte") => 7.5,
+        Some("16pt") => 8.5,
+        Some("24pt") => 12.0,
+        Some("30pt") => 15.0,
+        Some("42pt") => 21.0,
+        _ => 8.5,
     }
 }
 
@@ -312,19 +357,38 @@ impl PanelWidget {
     pub fn base_path(&self) -> &str {
         self.path.split('#').next().unwrap_or(&self.path)
     }
-    fn frames(&self) -> Frames {
+    fn frames_for(&self, frame_count: u32) -> Frames {
         let d = Frames::default();
-        let frame = |k: &str, v: u32| self.num(k).map_or(v, |f| f as u32);
-        Frames { normal: frame("frame", d.normal), pressed: frame("pressedFrame", d.pressed), disabled: frame("disabledFrame", d.disabled), hovered: frame("hoveredFrame", d.hovered) }
+        let num = |k: &str| self.num(k).map(|f| f.max(0.) as u32);
+        let explicit_normal = num("normalFrame").or_else(|| num("frame"));
+        let normal = explicit_normal.unwrap_or(d.normal);
+        let hovered = num("hoveredFrame").unwrap_or_else(|| {
+            if (explicit_normal.is_some() && normal > 0) || frame_count <= 3 { normal } else { d.hovered }
+        });
+        let pressed = num("pressedFrame").unwrap_or_else(|| {
+            if explicit_normal.is_some() {
+                if normal + 1 < frame_count { normal + 1 } else { normal }
+            } else if frame_count <= 1 {
+                normal
+            } else {
+                d.pressed
+            }
+        });
+        let disabled = num("disabledFrame").unwrap_or_else(|| {
+            if (explicit_normal.is_some() && normal > 0) || frame_count <= 2 { normal } else { d.disabled }
+        });
+        Frames { normal, pressed, disabled, hovered }
     }
 }
 
 /// The installed panel, flattened in file (drawing) order.
 #[derive(Clone, Debug)]
 pub struct CharacterPanelLayout {
+    pub classic: bool,
     pub anchor: [f32; 2],
     pub rect: LRect,
     pub panel_scale: f32,
+    pub background: Option<PanelBackground>,
     pub default_color: [f32; 4],
     attribute_boost_color: Option<[f32; 4]>,
     defense_running_color: Option<[f32; 4]>,
@@ -346,29 +410,56 @@ pub const VALUE_BOXES: &[&str] = &[
     "RightSkillStats/Damage/AttackDamageStat", "RightSkillStats/Rating/AttackRatingStat",
 ];
 
+pub const VALUE_BOXES_CLASSIC: &[&str] = &[
+    "CharacterName", "ClassInfo", "Level", "CurrentXP", "NextLevelXP", "StrengthStat", "DexStat", "VitalityStat",
+    "EnergyStat", "ArmorClass", "CurrentStamina", "MaxStamina", "CurrentHP", "MaxHP", "CurrentMana", "MaxMana",
+    "FireText", "ColdText", "LightningText", "PoisonText", "LevelUpInfo/UnusedPoints",
+    "LeftSkillStats/Damage/AttackDamageStat", "LeftSkillStats/Rating/AttackRatingStat",
+    "RightSkillStats/Damage/AttackDamageStat", "RightSkillStats/Rating/AttackRatingStat",
+];
+
 impl CharacterPanelLayout {
     pub fn load(assets: &Assets) -> Result<Self, String> {
-        Self::from_tree(&assets.layout(LAYOUT), &assets.profile)
+        Self::load_for(assets, UiMode::Hd)
+    }
+
+    pub fn load_for(assets: &Assets, mode: UiMode) -> Result<Self, String> {
+        let file = layout_file_for(mode);
+        Self::from_tree_for(&assets.layout(file), assets.profile_for(mode), mode)
     }
 
     pub fn from_tree(tree: &Value, profile: &Profile) -> Result<Self, String> {
-        let root = WidgetNode::from_value(tree).map_err(|e| format!("{LAYOUT}: {e}"))?;
+        Self::from_tree_for(tree, profile, UiMode::Hd)
+    }
+
+    pub fn from_tree_for(tree: &Value, profile: &Profile, mode: UiMode) -> Result<Self, String> {
+        let file = layout_file_for(mode);
+        let root = WidgetNode::from_value(tree).map_err(|e| format!("{file}: {e}"))?;
         if root.kind() != "CharacterStatsPanel" {
-            return Err(format!("{LAYOUT}: no CharacterStatsPanel"));
+            return Err(format!("{file}: no CharacterStatsPanel"));
         }
+        let classic = mode.is_classic();
         let f = root.resolved_fields(profile).unwrap_or(Value::Null);
         let rect = jsonc::rect_of(f.get("rect"));
         let default_color = jsonc::color_of(f.get("defaultTextColor")).unwrap_or(crate::style::WHITE);
+        let background = PanelBackground::find(tree, profile, "background")
+            .or_else(|| PanelBackground::find(tree, profile, "Background"));
         let mut out = CharacterPanelLayout {
+            classic,
             anchor: jsonc::xy_of(f.get("anchor")),
             rect,
             panel_scale: jsonc::rect_scale(f.get("rect")),
+            background,
             default_color,
-            attribute_boost_color: jsonc::color_of(Some(&profile.resolve(&Value::String("$FontColorBlue".into())))),
-            defense_running_color: jsonc::color_of(Some(&profile.resolve(&Value::String("$FontColorRed".into())))),
+            attribute_boost_color: jsonc::color_of(Some(&profile.resolve(&Value::String("$FontColorBlue".into()))))
+                .or_else(|| classic.then_some([110. / 255., 110. / 255., 1., 1.])),
+            defense_running_color: jsonc::color_of(Some(&profile.resolve(&Value::String("$FontColorRed".into()))))
+                .or_else(|| classic.then_some([1., 77. / 255., 77. / 255., 1.])),
             resistance_gold_color: jsonc::color_of(Some(&profile.resolve(&Value::String("$FontColorGoldYellow".into()))))
-                .or_else(|| jsonc::color_of(Some(&profile.resolve(&Value::String("$FontColorGold".into()))))),
-            resistance_red_color: jsonc::color_of(Some(&profile.resolve(&Value::String("$FontColorRed".into())))),
+                .or_else(|| jsonc::color_of(Some(&profile.resolve(&Value::String("$FontColorGold".into())))))
+                .or_else(|| classic.then_some([199. / 255., 179. / 255., 119. / 255., 1.])),
+            resistance_red_color: jsonc::color_of(Some(&profile.resolve(&Value::String("$FontColorRed".into()))))
+                .or_else(|| classic.then_some([1., 77. / 255., 77. / 255., 1.])),
             points_active: jsonc::color_of(f.get("statPointsRemainingActiveFontColor")),
             points_inactive: jsonc::color_of(f.get("statPointsRemainingInactiveFontColor")),
             widgets: Vec::new(),
@@ -401,21 +492,30 @@ impl CharacterPanelLayout {
             let path = if *n == 0 { base.clone() } else { format!("{base}#{n}") };
             *n += 1;
             let style_value = |k: &str| fields.get(k).filter(|v| v.is_object());
+            let font_type = fields.get("fontType").and_then(Value::as_str);
+            let classic = self.classic;
             let styled = |v: &Value| {
                 let mut s = style_of(v);
                 if v.get("fontColor").is_none() {
                     s.color = self.default_color;
+                }
+                if classic {
+                    s.size = classic_font_point_size(font_type);
+                    if v.get("alignment").and_then(|a| a.get("v")).is_none() {
+                        s.v = VAlign::Top;
+                    }
                 }
                 s
             };
             let leading = |v: Option<&Value>| jsonc::num(v.and_then(|s| s.get("spacing")).and_then(|s| s.get("leading"))).unwrap_or(1.);
             let alt = (fields.get("useAltStyleIfDoesntFit").and_then(Value::as_bool) == Some(true)).then(|| style_value("altStyle")).flatten();
             let visible = parent_visible && fields.get("visible").and_then(Value::as_bool) != Some(false);
+            let text_like = matches!(child.kind(), "TextBoxWidget" | "InputTextBoxWidget");
             let widget = PanelWidget {
                 path: path.clone(),
                 kind: child.kind().to_string(),
                 rect,
-                style: style_value("style").map(styled).or_else(|| (child.kind() == "TextBoxWidget").then(|| styled(&Value::Null))),
+                style: style_value("style").map(styled).or_else(|| text_like.then(|| styled(&Value::Null))),
                 alt_style: alt.map(styled),
                 leading: [leading(style_value("style")), leading(alt)],
                 fields,
@@ -432,7 +532,8 @@ impl CharacterPanelLayout {
 
     /// Value boxes this module fills that the installed layout does not have (a changed layout).
     pub fn missing_value_boxes(&self) -> Vec<&'static str> {
-        VALUE_BOXES.iter().copied().filter(|p| self.widget(p).is_none()).collect()
+        let boxes = if self.classic { VALUE_BOXES_CLASSIC } else { VALUE_BOXES };
+        boxes.iter().copied().filter(|p| self.widget(p).is_none()).collect()
     }
 }
 
@@ -559,6 +660,11 @@ fn content(path: &str, sheet: &CharacterSheet<'_>, layout: &CharacterPanelLayout
     }
     match rest {
         "CharacterName" => show(sheet.name.map(str::to_string)),
+        "ClassInfo" => show(sheet.class_name.map(str::to_string)),
+        "Level" => n(sheet.level),
+        "CurrentXP" => show(sheet.experience.map(grouped_thousands)),
+        "NextLevelXP" if sheet.max_level && max_level_exp_on() => Content::Text("0".into(), None),
+        "NextLevelXP" => show(sheet.level_bounds.map(|b| grouped_thousands(b[1]))),
         "FullClassInfo" => Content::Text(
             format_string(&text("@LevelAndClassDescription"), &[sheet.level.map_or_else(blank, |l| l.to_string()), sheet.class_name.map_or_else(blank, str::to_string)]),
             None,
@@ -591,6 +697,7 @@ fn content(path: &str, sheet: &CharacterSheet<'_>, layout: &CharacterPanelLayout
         "ColdText" => resistance(1),
         "LightningText" => resistance(2),
         "PoisonText" => resistance(3),
+        "LevelUpInfo/UnusedPoints" | "UnusedPoints" => n(sheet.stat_points),
         "CombinedPointsInfo" => match sheet.stat_points {
             Some(p) => {
                 let key = if p == 1 { "@CharacterSheetStatPointsRemainingSingular" } else { "@CharacterSheetStatPointsRemainingPlural" };
@@ -683,8 +790,10 @@ const PAGE_BODY: &str = "SbPageBody";
 
 /// The top-level widgets kept under a stat book folder tab; every other widget is the sheet's and neither draws nor takes the pointer.
 const BOOK_CHROME: &[&str] = &[
-    "ClickCatcherWidget", "Background", "LeftHinge", "StatsPanelTitle", "CharacterName", "FullClassInfo", "XpProgress", "CombinedXP",
-    "StatBookMarker", "StatBookTabs", PAGE_BODY, "SbTabsToggle", "CloseButton",
+    "ClickCatcherWidget", "Background", "background", "LeftHinge", "SbHead", "StatsPanelTitle", "CharacterName",
+    "FullClassInfo", "ClassInfo", "LevelTitle", "Level", "XpProgress", "CombinedXP", "CurrentXPTitle", "CurrentXP",
+    "NextLevelXPText", "NextLevelXP", "StatBookMarker", "SbLegacyMarker", "StatBookTabs", PAGE_BODY, "SbTabsToggle",
+    "CloseButton",
 ];
 
 /// The tab index of a selected-tab overlay (`SbTab<i>Selected`, `SbTab<i>SelectedLabel`), by widget name.
@@ -725,31 +834,129 @@ impl CharacterPanel {
     /// Whether `w` is drawn: the layout's `visible` flags (groups included), with the stat book's selected tab and page body on top.
     fn shows(&self, w: &PanelWidget) -> bool {
         let Some(chrome) = self.chrome else { return w.visible };
-        if chrome.selected_tab != 0 && !BOOK_CHROME.contains(&w.base_path().split('/').next().unwrap_or_default()) {
+        let base = w.base_path();
+        if chrome.selected_tab != 0 && !BOOK_CHROME.contains(&base.split('/').next().unwrap_or_default()) {
             return false;
         }
-        let name = w.base_path().rsplit('/').next().unwrap_or_default();
-        if name == PAGE_BODY {
+        let name = base.rsplit('/').next().unwrap_or_default();
+        if name == PAGE_BODY || base.starts_with("SbPageBody/") || base.contains("/SbPageBody/") {
+            return chrome.page_body;
+        }
+        if name == "SbTabsToggle" {
             return chrome.page_body;
         }
         selected_tab_overlay(name).map_or(w.visible, |tab| tab == chrome.selected_tab)
     }
 
+    pub fn transform(ui: &Ui<'_>, layout: &CharacterPanelLayout) -> PanelTransform {
+        PanelTransform::for_ui(ui, layout.anchor, layout.rect, layout.panel_scale)
+    }
+
+    fn widget_button_rect(ui: &Ui<'_>, layout: &CharacterPanelLayout, path: &str) -> Option<Rect> {
+        let w = layout.widget(path)?;
+        let transform = Self::transform(ui, layout);
+        let at = transform.point([w.rect.x, w.rect.y]);
+        let s = transform.scale();
+        if let Some(sh) = w.str("filename").and_then(|f| ui.sheet(f)) {
+            let frames = w.frames_for(sh.frames);
+            let (fw, fh) = sh.frame_size(frames.normal);
+            return Some(Rect::new(at[0], at[1], fw as f32 * s, fh as f32 * s));
+        }
+        (w.rect.w > 0. && w.rect.h > 0.).then(|| transform.rect(w.rect))
+    }
+
+    pub fn advanced_button_rect(ui: &Ui<'_>, layout: &CharacterPanelLayout) -> Option<Rect> {
+        Self::widget_button_rect(ui, layout, "SbAdvanced")
+            .or_else(|| Self::widget_button_rect(ui, layout, "AdvancedStats"))
+    }
+
+    pub fn tabs_toggle_rect(ui: &Ui<'_>, layout: &CharacterPanelLayout) -> Option<Rect> {
+        Self::widget_button_rect(ui, layout, "SbTabsToggle")
+    }
+
+    pub fn stat_book_layout(
+        ui: &Ui<'_>,
+        layout: &CharacterPanelLayout,
+        book: &crate::stat_book::StatBookState,
+        line_h: f32,
+    ) -> Option<crate::stat_book::StatBookLayout> {
+        let BookArt { tabs, body, slots } = Self::book_art(ui, layout)?;
+        let panel = Self::bounds(ui, layout);
+        let authored = slots.and_then(|slots| book.layout_authored(panel, tabs.clone(), body, line_h, slots));
+        let mut book_layout = authored.or_else(|| book.layout_themed(panel, tabs, body, line_h))?;
+        book_layout = book_layout.with_controls(
+            Self::advanced_button_rect(ui, layout),
+            Self::tabs_toggle_rect(ui, layout),
+        );
+        Some(book_layout)
+    }
+
     /// The folder tabs and page body the installed layout draws for the stat book; `None` when the layout has no
     /// `SbTab0` or its page body sprite is missing (the plain game sheet).
     pub fn book_art(ui: &Ui<'_>, layout: &CharacterPanelLayout) -> Option<BookArt> {
-        let o = Self::origin(ui, layout);
-        let s = ui.scale * layout.panel_scale;
-        let px = |r: LRect| Rect::new(o[0] + r.x * s, o[1] + r.y * s, r.w * s, r.h * s);
+        let transform = Self::transform(ui, layout);
+        let o = transform.origin;
+        let s = transform.scale();
+        let px = |r: LRect| transform.rect(r);
         let mut tabs = Vec::new();
-        while let Some(label) = layout.widget(&format!("StatBookTabs/SbTab{}SelectedLabel", tabs.len())) {
-            tabs.push(px(label.rect));
+        loop {
+            let i = tabs.len();
+            let label = layout.widget(&format!("StatBookTabs/SbTab{i}SelectedLabel"));
+            let selected = layout.widget(&format!("StatBookTabs/SbTab{i}Selected"));
+            let button = layout.widget(&format!("StatBookTabs/SbTab{i}"));
+            if label.is_none() && selected.is_none() && button.is_none() {
+                break;
+            }
+            let rect = if let Some(l) = label.filter(|w| w.rect.w > 0. && w.rect.h > 0.) {
+                px(l.rect)
+            } else if let Some(sel) = selected
+                && let Some(sh) = sel.str("filename").and_then(|f| ui.sheet(f))
+            {
+                let frame = sel.num("frame").unwrap_or(0.).max(0.) as u32;
+                let (fw, fh) = sh.frame_size(frame);
+                let at = transform.point([sel.rect.x, sel.rect.y]);
+                Rect::new(at[0], at[1], fw as f32 * s, fh as f32 * s)
+            } else if let Some(btn) = button
+                && let Some(sh) = btn.str("filename").and_then(|f| ui.sheet(f))
+            {
+                let frames = btn.frames_for(sh.frames);
+                let (fw, fh) = sh.frame_size(frames.normal);
+                let at = transform.point([btn.rect.x, btn.rect.y]);
+                Rect::new(at[0], at[1], fw as f32 * s, fh as f32 * s)
+            } else if let Some(b) = button.filter(|w| w.rect.w > 0. && w.rect.h > 0.) {
+                px(b.rect)
+            } else {
+                break;
+            };
+            tabs.push(rect);
         }
-        let body = layout.widget(&format!("StatBookTabs/{PAGE_BODY}")).or_else(|| layout.widget(PAGE_BODY))?;
-        let sheet = ui.sheet(body.str("filename")?)?;
-        let at = px(body.rect);
+        let body_widget = layout.widget(&format!("StatBookTabs/{PAGE_BODY}")).or_else(|| layout.widget(PAGE_BODY))?;
+        let body = if let Some(name) = body_widget.str("filename") {
+            let sheet = ui.sheet(name)?;
+            let frame = body_widget.num("frame").unwrap_or(0.).max(0.) as u32;
+            let (fw, fh) = sheet.frame_size(frame);
+            let at = transform.point([body_widget.rect.x, body_widget.rect.y]);
+            Rect::new(at[0], at[1], fw as f32 * s, fh as f32 * s)
+        } else {
+            let prefix = format!("{}/", body_widget.path);
+            layout
+                .widgets
+                .iter()
+                .filter(|w| w.kind == "ImageWidget" && w.path.starts_with(&prefix))
+                .filter_map(|tile| {
+                    let sheet = ui.sheet(tile.str("filename")?)?;
+                    let frame = tile.num("frame").unwrap_or(0.).max(0.) as u32;
+                    let (fw, fh) = sheet.frame_size(frame);
+                    let at = transform.point([tile.rect.x, tile.rect.y]);
+                    Some(Rect::new(at[0], at[1], fw as f32 * s, fh as f32 * s))
+                })
+                .reduce(|a, b| {
+                    let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
+                    Rect::new(x0, y0, a.right().max(b.right()) - x0, a.bottom().max(b.bottom()) - y0)
+                })?
+        };
         let slots = book::BookSlots::read(ui, layout, o, s);
-        (!tabs.is_empty()).then(|| BookArt { tabs, body: Rect::new(at.x, at.y, sheet.frame_w as f32 * s, sheet.h as f32 * s), slots })
+        (!tabs.is_empty()).then(|| BookArt { tabs, body, slots })
     }
 
     /// Disarm the previous gesture and hover before the next draw, while keeping the panel open.
@@ -759,18 +966,17 @@ impl CharacterPanel {
 
     /// Panel origin in output pixels: the layout anchor (fraction of the output) plus the rect offset.
     pub fn origin(ui: &Ui<'_>, layout: &CharacterPanelLayout) -> [f32; 2] {
-        ui.anchored(layout.anchor, [layout.rect.x, layout.rect.y])
+        Self::transform(ui, layout).origin
     }
 
     /// The installed click catcher in output pixels for world-pointer routing.
     pub fn bounds(ui: &Ui<'_>, layout: &CharacterPanelLayout) -> Rect {
-        let o = Self::origin(ui, layout);
-        let scale = ui.scale * layout.panel_scale;
+        let transform = Self::transform(ui, layout);
         let c = layout.widgets.iter().find(|w| w.kind == "ClickCatcherWidget").map_or(
             LRect { x: 0., y: 0., w: layout.rect.w, h: layout.rect.h },
             |w| w.rect,
         );
-        Rect::new(o[0] + c.x * scale, o[1] + c.y * scale, c.w * scale, c.h * scale)
+        transform.rect(c)
     }
 
     /// Draws the open panel at its installed place and returns the clicked request.
@@ -792,11 +998,10 @@ impl CharacterPanel {
         if !self.open {
             return None;
         }
-        let o = Self::origin(ui, layout);
+        let transform = Self::transform(ui, layout);
         let output_scale = ui.scale;
-        let s = output_scale * layout.panel_scale;
-        ui.scale = s;
-        let px = |r: LRect| Rect::new(o[0] + r.x * s, o[1] + r.y * s, r.w * s, r.h * s);
+        ui.scale = transform.scale();
+        let px = |r: LRect| transform.rect(r);
         let assets = ui.assets;
         let text = |k: &str| assets.text(k);
         let mut action = None;
@@ -808,11 +1013,20 @@ impl CharacterPanel {
             if !self.shows(w) {
                 continue;
             }
+            if !level_up && w.base_path().starts_with("LevelUpInfo/") {
+                continue;
+            }
             let r = px(w.rect);
             let wid = id(&["character_panel", &w.path]);
             match w.kind.as_str() {
                 "ClickCatcherWidget" => {
                     ui.interact(wid, r, true);
+                }
+                "GridImageWidget" => {
+                    if let Some(mut grid) = GridImageLayout::from_fields(&w.fields) {
+                        grid.at = [w.rect.x, w.rect.y];
+                        ui.grid_image(&grid, transform, [1.; 4]);
+                    }
                 }
                 "ImageWidget" => {
                     if let Some(sheet_name) = w.str("filename") {
@@ -820,12 +1034,14 @@ impl CharacterPanel {
                     }
                 }
                 "ProgressBarWidget" => {
+                    let frame = w.num("frame").unwrap_or(0.) as u32;
                     if let (Some(name), Some(fraction)) = (w.str("filename"), sheet.level_progress())
                         && let Some(sh) = ui.sheet(name)
                     {
-                        let [fw, fh] = [sh.frame_w as f32, sh.h as f32];
+                        let (fw, fh) = sh.frame_size(frame);
+                        let [fw, fh] = [fw as f32, fh as f32];
                         let dst = Rect::new(r.x, r.y, ui.px(fw) * fraction, ui.px(fh));
-                        ui.image_part(&sh, w.num("frame").unwrap_or(0.) as u32, [0., 0., fw * fraction, fh], dst, [1.; 4]);
+                        ui.image_part(&sh, frame, [0., 0., fw * fraction, fh], dst, [1.; 4]);
                     }
                 }
                 "TextBoxWidget" => {
@@ -836,7 +1052,7 @@ impl CharacterPanel {
                                 let shown = w.str("text").map(|source| layout_text(ui, source, &w.fields, &style, r.w));
                                 let literal = w.str("text").is_some_and(|source| !source.trim_start().starts_with('@'));
                                 let (shown, fitted) = match shown {
-                                    Some(shown) if literal && shown.contains('\n') => fit_literal(ui, &shown, style, w.leading[0], r),
+                                    Some(shown) if literal && shown.contains('\n') && !layout.classic => fit_literal(ui, &shown, style, w.leading[0], r),
                                     shown => (shown.unwrap_or_default(), style),
                                 };
                                 style = fitted;
@@ -847,7 +1063,11 @@ impl CharacterPanel {
                         };
                         let style = color.map_or(style, |c| style.color(c));
                         let alt = w.alt_style.map(|a| color.map_or(a, |c| a.color(c)));
-                        draw_text(ui, &shown, style, w.leading[0], alt.map(|a| (a, w.leading[1])), r);
+                        if layout.classic {
+                            draw_text_classic(ui, &shown, style, w.leading[0], r);
+                        } else {
+                            draw_text(ui, &shown, style, w.leading[0], alt.map(|a| (a, w.leading[1])), r);
+                        }
                         // In retail, an attribute raised by items (drawn blue) shows
                         // "Base Value: %d" (`TooltipBaseValue`, ui.json 11191) with the published base on its value.
                         let boosted_base = Attribute::ALL.iter().find(|a| a.value_box() == w.base_path()).and_then(|&a| {
@@ -875,6 +1095,13 @@ impl CharacterPanel {
                                 let fields = sibling.map_or(Value::Null, |s| s.fields.clone());
                                 value_tips.push((format!("{}/ValueTip", w.path), r, resolved, fields));
                             }
+                        } else if layout.classic && value_tips_on && r.w > 0. && r.h > 0.
+                            && let Some(key) = classic_title_tooltip_key(w.base_path())
+                        {
+                            let resolved = assets.text(key);
+                            if !resolved.is_empty() && resolved != key && !resolved.starts_with('@') {
+                                value_tips.push((format!("{}/TitleTip", w.path), r, resolved, Value::Null));
+                            }
                         }
                     }
                 }
@@ -884,10 +1111,11 @@ impl CharacterPanel {
                         continue;
                     }
                     let Some(sh) = w.str("filename").and_then(|f| ui.sheet(f)) else { continue };
-                    let r = Rect::new(r.x, r.y, ui.px(sh.frame_w as f32), ui.px(sh.h as f32));
+                    let frames = w.frames_for(sh.frames);
+                    let (fw, fh) = sh.frame_size(frames.normal);
+                    let r = Rect::new(r.x, r.y, ui.px(fw as f32), ui.px(fh as f32));
                     let enabled = stat.is_none_or(&can_spend);
                     let resp = ui.interact(wid, r, enabled);
-                    let frames = w.frames();
                     let frame = if !enabled { frames.disabled } else if resp.held { frames.pressed } else if resp.hovered { frames.hovered } else { frames.normal };
                     ui.image_in(&sh, frame, r, [1.; 4]);
                     // An inactive stat book folder tab writes its own `textString`; the selected one has its overlay label.
@@ -906,10 +1134,12 @@ impl CharacterPanel {
                         if let Some(snd) = w.str("sound").filter(|s| *s != "none") {
                             ui.sounds.push(snd.to_string());
                         }
-                        action = match (stat, w.str("onClickMessage")) {
-                            (Some(a), _) => Some(PanelAction::SpendStatPoint(a)),
-                            (None, Some(CLOSE_MESSAGE)) => Some(PanelAction::Close),
-                            (None, Some(ADVANCED_MESSAGE)) => Some(PanelAction::ToggleAdvancedStats),
+                        action = match (stat, w.str("onClickMessage"), w.base_path()) {
+                            (Some(a), _, _) => Some(PanelAction::SpendStatPoint(a)),
+                            (None, Some(CLOSE_MESSAGE), _) => Some(PanelAction::Close),
+                            (None, Some(ADVANCED_MESSAGE), _) | (None, _, "SbAdvanced") => {
+                                Some(PanelAction::ToggleAdvancedStats)
+                            }
                             _ => action,
                         };
                     }
@@ -945,6 +1175,29 @@ impl CharacterPanel {
         }
         action
     }
+}
+
+fn draw_text_classic(ui: &mut Ui<'_>, text: &str, mut style: Style, leading: f32, area: Rect) {
+    if text.is_empty() || area.w <= 0. || area.h <= 0. {
+        return;
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    let max_w = lines.iter().map(|l| ui.text_width(l, &style)).fold(0f32, f32::max);
+    let mut shrink = if max_w > area.w { area.w / max_w } else { 1.0 };
+    let total_h = if lines.len() == 1 {
+        ui.line_h(&style)
+    } else {
+        ((ui.line_h(&style) * leading * 64.).trunc() / 64.) * lines.len() as f32
+    };
+    if total_h > area.h {
+        shrink = shrink.min(area.h / total_h);
+    }
+    if shrink < 1.0 {
+        style.size *= shrink.max(0.5);
+    }
+    ui.push_clip(area);
+    draw_text(ui, text, style, leading, None, area);
+    ui.pop_clip();
 }
 
 /// A literal multiline label in `area`: one line when it fits, else the largest size that fits the width and height.
@@ -1071,8 +1324,8 @@ mod tests {
         assert_eq!((title.leading, title.alt_style.unwrap().kerning), ([1., 0.75], 0.87));
         assert_eq!(l.widget("CurrentHP").unwrap().style.unwrap().color, l.default_color);
         let dex = l.widget("LevelUpInfo/DexPointButton").unwrap();
-        assert_eq!((dex.frames().hovered, dex.frames().pressed, dex.num("statsIndex")), (1, 2, Some(1.)));
-        assert_eq!(l.widget("CloseButton").unwrap().frames().hovered, 3);
+        assert_eq!((dex.frames_for(4).hovered, dex.frames_for(4).pressed, dex.num("statsIndex")), (1, 2, Some(1.)));
+        assert_eq!(l.widget("CloseButton").unwrap().frames_for(4).hovered, 3);
     }
 
     #[test]
@@ -1770,5 +2023,234 @@ mod tests {
             assert_eq!(widget.kind, "FocusableWidget", "{sibling_path}");
             assert_eq!(widget.str("tooltipString"), Some(fallback_key), "{sibling_path}");
         }
+    }
+
+    #[test]
+    fn installed_classic_character_sheet_loads_grid_background_hit_tests_and_tooltips() {
+        use crate::assets::GameReader;
+        use crate::draw::Tex;
+        use crate::text::Fonts;
+        use crate::ui::{Input, UiState};
+
+        d2r_assets::gamefiles::require();
+        let assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+        let pillarbox = Rect::new(240., 0., 1440., 1080.);
+        let classic = UiMode::classic(pillarbox, UiMode::CLASSIC_REF_SIZE);
+        let layout = CharacterPanelLayout::load_for(&assets, classic).expect("classic characterstatspanel.json");
+        assert!(layout.classic);
+        assert_eq!(layout.anchor, [0.5, 0.5]);
+        assert_eq!(layout.rect, LRect { x: -320., y: -240., w: 320., h: 432. });
+        assert!(layout.missing_value_boxes().is_empty(), "missing: {:?}", layout.missing_value_boxes());
+        match layout.background.as_ref() {
+            Some(PanelBackground::Grid(grid)) => {
+                assert_eq!(grid.at, [0., 0.]);
+                assert_eq!((grid.start_frame, grid.frames, grid.rows), (0, 4, 2));
+                assert_eq!(crate::assets::dc6_path(&grid.sheet), "data/global/ui/panel/invchar6.dc6");
+            }
+            other => panic!("expected 4-tile GridImageWidget background, got {other:?}"),
+        }
+        assert_eq!(layout.widget("StrengthTitle").unwrap().style.unwrap().size, 6.0);
+        assert_eq!(layout.widget("StrengthStat").unwrap().style.unwrap().size, 8.5);
+        assert_eq!(layout.widget("LevelTitle").unwrap().style.unwrap().v, VAlign::Top);
+        assert_eq!(
+            layout.widget("CloseButton").unwrap().frames_for(4),
+            Frames { normal: 10, pressed: 11, disabled: 10, hovered: 10 }
+        );
+
+        let sheet = CharacterSheet {
+            name: Some("Paladin"),
+            class_name: Some("Paladin"),
+            level: Some(42),
+            experience: Some(1_234_567),
+            level_bounds: Some([1_000_000, 1_500_000]),
+            attributes: [Some(75), Some(50), Some(110), Some(20)],
+            attribute_totals: [Some(75), Some(65), Some(110), Some(20)],
+            stat_points: Some(5),
+            defense: Some(412),
+            stamina: [Some(280), Some(280)],
+            life: [Some(510), Some(510)],
+            mana: [Some(195), Some(195)],
+            resistances: [Some(75), Some(40), Some(-10), Some(0)],
+            resistance_caps: [Some(75); 4],
+            left: SkillStats { skill: Some("Zeal"), damage: Measured::One([45, 92]), rating: Measured::One(1250), ..Default::default() },
+            right: SkillStats { skill: Some("Smite"), damage: Measured::One([30, 50]), rating_row: Some(false), ..Default::default() },
+            ..Default::default()
+        };
+        let t = |key: &str| assets.text(key);
+        assert_eq!(content("ClassInfo", &sheet, &layout, &t), Content::Text("Paladin".into(), None));
+        assert_eq!(content("Level", &sheet, &layout, &t), Content::Text("42".into(), None));
+        assert_eq!(content("CurrentXP", &sheet, &layout, &t), Content::Text("1,234,567".into(), None));
+        assert_eq!(content("NextLevelXP", &sheet, &layout, &t), Content::Text("1,500,000".into(), None));
+        assert_eq!(content("LevelUpInfo/UnusedPoints", &sheet, &layout, &t), Content::Text("5".into(), None));
+
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut state = UiState::default();
+        let mut panel = CharacterPanel { open: true, ..Default::default() };
+        let idle = Input::default();
+        let mut ui = Ui::new(&assets, &mut fonts, &idle, &mut state, 1920, 1080).with_mode(classic);
+        assert_eq!(panel.draw(&mut ui, &layout, &sheet), None);
+        let bounds = CharacterPanel::bounds(&ui, &layout);
+        assert!((bounds.x - (240. + 80. * 1.8)).abs() < 0.01 && (bounds.w - 320. * 1.8).abs() < 0.01 && (bounds.h - 432. * 1.8).abs() < 0.01);
+        let bg_quads = ui
+            .list
+            .quads
+            .iter()
+            .filter(|q| matches!(&q.tex, Tex::Sheet(s) if s.name.ends_with("invchar6.dc6")))
+            .count();
+        assert_eq!(bg_quads, 4, "classic background draws all 4 DC6 tiles");
+
+        let transform = CharacterPanel::transform(&ui, &layout);
+        let str_btn = layout.widget("LevelUpInfo/StrengthPointButton").unwrap();
+        let btn_pt = transform.point([str_btn.rect.x + 4., str_btn.rect.y + 4.]);
+        let click = |cursor: [f32; 2], allow: bool, sheet_ref: &CharacterSheet<'_>, p: &mut CharacterPanel, f: &mut Fonts| {
+            let mut st = UiState::default();
+            let press = Input { cursor, pressed: true, down: true, ..Default::default() };
+            let mut u = Ui::new(&assets, f, &press, &mut st, 1920, 1080).with_mode(classic);
+            assert_eq!(p.draw_with_stat_spending(&mut u, &layout, sheet_ref, |_| allow), None);
+            let release = Input { cursor, released: true, ..Default::default() };
+            let mut u = Ui::new(&assets, f, &release, &mut st, 1920, 1080).with_mode(classic);
+            p.draw_with_stat_spending(&mut u, &layout, sheet_ref, |_| allow)
+        };
+        assert_eq!(click(btn_pt, false, &sheet, &mut panel, &mut fonts), None);
+        assert_eq!(click(btn_pt, true, &sheet, &mut panel, &mut fonts), Some(PanelAction::SpendStatPoint(Attribute::Strength)));
+        let spent = CharacterSheet { stat_points: Some(0), ..sheet };
+        assert_eq!(click(btn_pt, true, &spent, &mut panel, &mut fonts), None, "stat spend hidden at zero unspent points");
+
+        let dex_box = transform.rect(layout.widget("DexStat").unwrap().rect);
+        let hover = Input { cursor: dex_box.center(), ..Default::default() };
+        let mut tip_state = UiState::default();
+        let mut tip_ui = Ui::new(&assets, &mut fonts, &hover, &mut tip_state, 1920, 1080).with_mode(classic);
+        assert_eq!(panel.draw(&mut tip_ui, &layout, &sheet), None);
+        let tip_box = tip_ui.top.quads.iter().find(|q| matches!(q.tex, Tex::White)).expect("classic raised-attribute tooltip");
+        assert!(tip_box.dst[3] < 60., "classic tooltip height {} stays scaled to classic proportions", tip_box.dst[3]);
+
+        let close = layout.widget("CloseButton").unwrap();
+        let close_pt = transform.point([close.rect.x + 8., close.rect.y + 8.]);
+        assert_eq!(click(close_pt, true, &sheet, &mut panel, &mut fonts), Some(PanelAction::Close));
+        assert!(!panel.is_open());
+    }
+
+    #[test]
+    fn classic_synthetic_stat_book_layout_renders_head_4tile_body_variable_tabs_six_resists_and_controls() {
+        use crate::assets::{GameReader, Sheet};
+        use crate::dc6_sheet::{BgrPalette, decode_dc6_sheet, encode_dc6_for_test};
+        use crate::draw::Tex;
+        use crate::text::Fonts;
+        use crate::ui::{Input, UiState};
+
+        d2r_assets::gamefiles::require();
+        let assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+        let classic = UiMode::classic(Rect::new(240., 0., 1440., 1080.), UiMode::CLASSIC_REF_SIZE);
+        let mut pal_bytes = vec![0u8; 768];
+        pal_bytes[3..6].copy_from_slice(&[200, 180, 160]);
+        let pal = BgrPalette::parse(&pal_bytes).unwrap();
+        let make_dc6 = |name: &str, specs: &[(u32, u32)]| -> Sheet {
+            let bufs: Vec<Vec<u8>> = specs.iter().map(|&(w, h)| vec![1u8; (w * h) as usize]).collect();
+            let frames: Vec<(u32, u32, &[u8])> = specs.iter().zip(&bufs).map(|(&(w, h), b)| (w, h, b.as_slice())).collect();
+            decode_dc6_sheet(name, &encode_dc6_for_test(&frames), &pal).unwrap()
+        };
+
+        let tab_widths: [u32; 8] = [45, 37, 45, 37, 36, 44, 40, 36];
+        let tabs_frames: Vec<(u32, u32)> = tab_widths.iter().flat_map(|&w| [(w, 18), (w, 18)]).collect();
+        let sel_frames: Vec<(u32, u32)> = tab_widths.iter().map(|&w| (w, 18)).collect();
+        assets.insert_sheet_for(classic, "PANEL\\StatBook\\Head", make_dc6("head", &[(256, 33), (64, 33)]));
+        assets.insert_sheet_for(classic, "PANEL\\StatBook\\Body", make_dc6("body", &[(256, 256), (64, 256)]));
+        assets.insert_sheet_for(classic, "PANEL\\StatBook\\BodyLow", make_dc6("bodylow", &[(256, 107), (64, 107)]));
+        assets.insert_sheet_for(classic, "PANEL\\StatBook\\Tabs", make_dc6("tabs", &tabs_frames));
+        assets.insert_sheet_for(classic, "PANEL\\StatBook\\TabsSelected", make_dc6("tabssel", &sel_frames));
+        assets.insert_sheet_for(classic, "PANEL\\StatBook\\TabsToggle", make_dc6("toggle", &[(14, 14), (14, 14)]));
+        assets.insert_sheet_for(classic, "PANEL\\StatBook\\Advanced", make_dc6("adv", &[(23, 26), (23, 26)]));
+
+        let mut tab_children = Vec::new();
+        let mut x = 0i32;
+        for (i, &w) in tab_widths.iter().enumerate() {
+            tab_children.push(json!({
+                "type": "ButtonWidget", "name": format!("SbTab{i}"),
+                "fields": {"rect": {"x": x, "y": 0}, "filename": "PANEL\\StatBook\\Tabs", "normalFrame": 2 * i, "hoveredFrame": 2 * i, "pressedFrame": 2 * i + 1, "disabledFrame": 2 * i, "tooltipString": format!("Tab {i}"), "visible": true}
+            }));
+            tab_children.push(json!({
+                "type": "ImageWidget", "name": format!("SbTab{i}Selected"),
+                "fields": {"rect": {"x": x, "y": 0}, "filename": "PANEL\\StatBook\\TabsSelected", "frame": i, "visible": i == 0}
+            }));
+            tab_children.push(json!({
+                "type": "Widget", "name": format!("SbTab{i}SelectedLabel"),
+                "fields": {"rect": {"x": x, "y": 0}, "visible": i == 0}
+            }));
+            x += w as i32;
+        }
+        let tree = json!({
+            "type": "CharacterStatsPanel",
+            "fields": {"rect": {"x": -320, "y": -240, "width": 320, "height": 432}, "anchor": "$LeftPanelAnchor"},
+            "children": [
+                {"type": "ClickCatcherWidget", "fields": {"rect": {"width": 320, "height": 432}}},
+                {"type": "GridImageWidget", "name": "background", "fields": {"filename": "$CharacterStatsBackground", "frames": 4, "rows": 2}},
+                {"type": "Widget", "name": "SbHead", "fields": {"rect": {"x": 0, "y": 0}}, "children": [
+                    {"type": "ImageWidget", "name": "SbHead0", "fields": {"rect": {"x": 0, "y": 0}, "filename": "PANEL\\StatBook\\Head", "frame": 0}},
+                    {"type": "ImageWidget", "name": "SbHead1", "fields": {"rect": {"x": 256, "y": 0}, "filename": "PANEL\\StatBook\\Head", "frame": 1}}
+                ]},
+                {"type": "TextBoxWidget", "name": "CharacterName", "fields": {"rect": {"x": 10, "y": 16, "width": 171, "height": 14}, "fontType": "8pt"}},
+                {"type": "TextBoxWidget", "name": "ClassInfo", "fields": {"rect": {"x": 194, "y": 16, "width": 98, "height": 14}, "fontType": "8pt"}},
+                {"type": "TextBoxWidget", "name": "StrengthStat", "fields": {"rect": {"x": 75, "y": 83, "width": 40, "height": 19}, "fontType": "16pt"}},
+                {"type": "TextBoxWidget", "name": "ExtMagicText", "fields": {"rect": {"x": 81, "y": 378, "width": 42, "height": 19}, "fontType": "16pt"}},
+                {"type": "TextBoxWidget", "name": "ExtMagicTextCapped", "fields": {"rect": {"x": 81, "y": 378, "width": 42, "height": 19}, "fontType": "16pt"}},
+                {"type": "TextBoxWidget", "name": "ExtPhysicalText", "fields": {"rect": {"x": 81, "y": 402, "width": 42, "height": 19}, "fontType": "16pt"}},
+                {"type": "TextBoxWidget", "name": "ExtPhysicalTextCapped", "fields": {"rect": {"x": 81, "y": 402, "width": 42, "height": 19}, "fontType": "16pt"}},
+                {"type": "Widget", "name": "StatBookTabs", "fields": {"rect": {"x": 0, "y": 0}}, "children": tab_children},
+                {"type": "Widget", "name": "SbPageBody", "fields": {"rect": {"x": 0, "y": 69}, "visible": false}, "children": [
+                    {"type": "ImageWidget", "name": "SbPageBody0", "fields": {"rect": {"x": 0, "y": 0}, "filename": "PANEL\\StatBook\\Body", "frame": 0, "visible": false}},
+                    {"type": "ImageWidget", "name": "SbPageBody1", "fields": {"rect": {"x": 256, "y": 0}, "filename": "PANEL\\StatBook\\Body", "frame": 1, "visible": false}},
+                    {"type": "ImageWidget", "name": "SbPageBody2", "fields": {"rect": {"x": 0, "y": 256}, "filename": "PANEL\\StatBook\\BodyLow", "frame": 0, "visible": false}},
+                    {"type": "ImageWidget", "name": "SbPageBody3", "fields": {"rect": {"x": 256, "y": 256}, "filename": "PANEL\\StatBook\\BodyLow", "frame": 1, "visible": false}}
+                ]},
+                {"type": "ButtonWidget", "name": "SbTabsToggle", "fields": {"rect": {"x": 296, "y": 19}, "filename": "PANEL\\StatBook\\TabsToggle", "normalFrame": 0, "hoveredFrame": 0, "pressedFrame": 1, "disabledFrame": 0, "tooltipString": "Tabs: Top / Side", "visible": false}},
+                {"type": "ButtonWidget", "name": "SbAdvanced", "fields": {"rect": {"x": 142, "y": 340}, "filename": "PANEL\\StatBook\\Advanced", "normalFrame": 0, "hoveredFrame": 0, "pressedFrame": 1, "disabledFrame": 0, "tooltipString": "Advanced Stats"}},
+                {"type": "ButtonWidget", "name": "CloseButton", "fields": {"rect": {"x": 128, "y": 388}, "filename": "PANEL\\buysellbtn", "normalFrame": 10, "pressedFrame": 11, "onClickMessage": "CharacterStatsPanelMessage:Close"}}
+            ]
+        });
+
+        let layout = CharacterPanelLayout::from_tree_for(&tree, assets.profile_for(classic), classic).unwrap();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut state = UiState::default();
+        let idle = Input::default();
+        let ui = Ui::new(&assets, &mut fonts, &idle, &mut state, 1920, 1080).with_mode(classic);
+        let art = CharacterPanel::book_art(&ui, &layout).expect("classic book art");
+        let s = classic.scale();
+        assert_eq!(art.tabs.len(), 8);
+        for (i, &w) in tab_widths.iter().enumerate() {
+            assert!((art.tabs[i].w - w as f32 * s).abs() < 0.01, "tab {i} width");
+            assert!((art.tabs[i].h - 18. * s).abs() < 0.01, "tab {i} height");
+        }
+        assert!((art.body.w - 320. * s).abs() < 0.01 && (art.body.h - 363. * s).abs() < 0.01, "4-tile body: {:?}", art.body);
+        let adv_rect = CharacterPanel::advanced_button_rect(&ui, &layout).expect("SbAdvanced rect");
+        let toggle_rect = CharacterPanel::tabs_toggle_rect(&ui, &layout).expect("SbTabsToggle rect");
+        assert!((adv_rect.w - 23. * s).abs() < 0.01 && (adv_rect.h - 26. * s).abs() < 0.01);
+        assert!((toggle_rect.w - 14. * s).abs() < 0.01 && (toggle_rect.h - 14. * s).abs() < 0.01);
+
+        let sheet = CharacterSheet { damage_resists: [Some(60), Some(35), Some(0)], ..Default::default() };
+        let t = |key: &str| assets.text(key);
+        assert_eq!(content("ExtPhysicalTextCapped", &sheet, &layout, &t), Content::Text("50%".into(), None));
+        assert_eq!(content("ExtMagicText", &sheet, &layout, &t), Content::Text("35%".into(), None));
+
+        let mut panel = CharacterPanel { open: true, ..Default::default() };
+        panel.set_book_chrome(Some(BookChrome { selected_tab: 0, page_body: false }));
+        let press = Input { cursor: adv_rect.center(), pressed: true, down: true, ..Default::default() };
+        let mut u = Ui::new(&assets, &mut fonts, &press, &mut state, 1920, 1080).with_mode(classic);
+        assert_eq!(panel.draw(&mut u, &layout, &sheet), None);
+        let release = Input { cursor: adv_rect.center(), released: true, ..Default::default() };
+        let mut u = Ui::new(&assets, &mut fonts, &release, &mut state, 1920, 1080).with_mode(classic);
+        assert_eq!(panel.draw(&mut u, &layout, &sheet), Some(PanelAction::ToggleAdvancedStats));
+
+        panel.set_book_chrome(Some(BookChrome { selected_tab: 1, page_body: true }));
+        let mut u = Ui::new(&assets, &mut fonts, &idle, &mut state, 1920, 1080).with_mode(classic);
+        assert_eq!(panel.draw(&mut u, &layout, &sheet), None);
+        let count_sheet = |suffix: &str| {
+            u.list.quads.iter().filter(|q| matches!(&q.tex, Tex::Sheet(sh) if sh.name == suffix)).count()
+        };
+        assert_eq!(count_sheet("head"), 2, "2-tile SbHead drawn");
+        assert_eq!(count_sheet("body"), 2, "upper 2 stone body tiles drawn");
+        assert_eq!(count_sheet("bodylow"), 2, "lower 2 stone body tiles drawn");
+        assert_eq!(count_sheet("tabssel"), 1, "only selected tab overlay drawn");
+        assert_eq!(count_sheet("toggle"), 1, "SbTabsToggle shown on book page");
+        assert_eq!(count_sheet("adv"), 0, "SbAdvanced hidden on book page");
     }
 }

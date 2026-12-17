@@ -1,12 +1,13 @@
 //! Extra inventory pages: toggle button, separate left-side auxiliary panel with summary band and grid, plus legacy inline tab strip.
-use crate::assets::{Assets, Face, SheetRef};
+use crate::assets::{Assets, Face, SheetRef, UiMode};
 use crate::draw::Rect;
-use crate::inventory::{draw_item_scaled, draw_item_styled, Item, ItemVisual, ItemVisuals, Location};
-use crate::inventory_layout::{GridDims, GridLayout, InventoryLayout, PanelTransform, ScreenGrid};
+use crate::inventory::{draw_item_scaled, draw_item_styled, ethereal_icon_alpha, Item, ItemVisual, ItemVisuals, Location};
+use crate::inventory_layout::{GridDims, GridImageLayout, GridLayout, InventoryLayout, PanelTransform, ScreenGrid};
 use crate::jsonc::{self, LRect};
 use crate::style::style_of;
 use crate::text::{HAlign, Style, VAlign};
 use crate::ui::{id, Frames, Ui};
+use std::borrow::Cow;
 
 /// Label of the base backpack tab until the caller sets [`InventoryTabs::backpack_label`].
 pub const BACKPACK_LABEL: &str = "Backpack";
@@ -22,6 +23,41 @@ pub const DEFAULT_LIST_MODE_SHEET: &str = "PANEL\\invtabs\\listmode";
 pub const SIDE_PANEL_BG_SHEET: &str = "PANEL\\panel_bg";
 pub const SIDE_PANEL_CLOSE_SHEET: &str = "PANEL\\closebtn_4x";
 pub const SIDE_PANEL_TABS_SHEET: &str = "PANEL\\stash\\MKB_Tabs_195_TGA";
+
+pub const CLASSIC_TOGGLE_AT: [f32; 2] = [272., 386.];
+pub const CLASSIC_TOGGLE_SIZE: [f32; 2] = [32., 32.];
+pub const CLASSIC_TOGGLE_SHEET: &str = "PANEL\\invtabs_button";
+pub const CLASSIC_GRID_BG_SHEET: &str = "PANEL\\invtabs_charms_grid";
+pub const CLASSIC_STATS_BG_SHEET: &str = "PANEL\\invtabs_charms_stats";
+pub const CLASSIC_PAGE_SHEET: &str = "PANEL\\invtabs_page";
+pub const CLASSIC_LIST_MODE_SHEET: &str = "PANEL\\invtabs_listmode";
+pub const CLASSIC_CLOSE_SHEET: &str = "PANEL\\buysellbtn";
+pub const CLASSIC_CLOSE_NORMAL_FRAME: u32 = 10;
+pub const CLASSIC_CLOSE_PRESSED_FRAME: u32 = 11;
+
+const CLASSIC_LEFT_PANEL_RECT: LRect = LRect { x: -320., y: -240., w: 320., h: 432. };
+const CLASSIC_LEFT_PANEL_ANCHOR: [f32; 2] = [0.5, 0.5];
+const CLASSIC_TITLE_RECT: LRect = LRect { x: 75., y: 49., w: 172., h: 18. };
+const CLASSIC_CELL: f32 = 29.;
+const CLASSIC_MAX_COLS: usize = 10;
+const CLASSIC_INNER_X0: f32 = 16.;
+const CLASSIC_INNER_X1: f32 = 306.;
+const CLASSIC_BODY_TOP: f32 = 83.;
+const CLASSIC_GRID_BOTTOM: f32 = 372.;
+const CLASSIC_LINE: f32 = 3.;
+const CLASSIC_TAB_W: f32 = 24.;
+const CLASSIC_TAB_H: f32 = 24.;
+const CLASSIC_TAB_GAP: f32 = 4.;
+const CLASSIC_SUMMARY_MARGIN: f32 = 4.;
+const CLASSIC_SUMMARY_INSET: f32 = 5.;
+const CLASSIC_LINE_H: f32 = 12.;
+const CLASSIC_SUMMARY_POINTS: f32 = 8.;
+const CLASSIC_PAGE_ROW_Y: f32 = CLASSIC_BODY_TOP + CLASSIC_SUMMARY_MARGIN;
+const CLASSIC_LIST_MODE_X: f32 = CLASSIC_INNER_X1 - CLASSIC_TAB_W;
+const CLASSIC_PAGE_GRID_X: f32 = CLASSIC_LIST_MODE_X - CLASSIC_TAB_GAP - 2. * CLASSIC_TAB_W;
+const CLASSIC_PAGE_STATS_X: f32 = CLASSIC_PAGE_GRID_X + CLASSIC_TAB_W;
+const CLASSIC_CLOSE_AT: [f32; 2] = [275., 383.];
+const CLASSIC_CLOSE_SIZE: [f32; 2] = [32., 32.];
 
 const DEFAULT_LEFT_PANEL_RECT: LRect = LRect { x: 236., y: -651., w: 1162., h: 1507. };
 const DEFAULT_LEFT_PANEL_ANCHOR: [f32; 2] = [0., 0.397];
@@ -77,6 +113,139 @@ impl Default for ExtraPageUiConfig {
             list_mode_sheet: Some(DEFAULT_LIST_MODE_SHEET.to_owned()),
             empty_summary: "No active charms".to_owned(),
         }
+    }
+}
+
+/// Configurable classic DC6 sprite paths and fallback coordinates for the auxiliary toggle button and two-page side panel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClassicExtraPageUiConfig {
+    pub toggle_at: [f32; 2],
+    pub toggle_size: [f32; 2],
+    pub toggle_sheet: Option<String>,
+    pub toggle_frames: Frames,
+    pub grid_bg_sheet: Option<String>,
+    pub stats_bg_sheet: Option<String>,
+    pub page_sheet: Option<String>,
+    pub list_mode_sheet: Option<String>,
+    pub close_sheet: Option<String>,
+}
+
+impl Default for ClassicExtraPageUiConfig {
+    fn default() -> Self {
+        Self {
+            toggle_at: CLASSIC_TOGGLE_AT,
+            toggle_size: CLASSIC_TOGGLE_SIZE,
+            toggle_sheet: Some(CLASSIC_TOGGLE_SHEET.to_owned()),
+            toggle_frames: Frames { normal: 0, pressed: 1, disabled: 0, hovered: 0 },
+            grid_bg_sheet: Some(CLASSIC_GRID_BG_SHEET.to_owned()),
+            stats_bg_sheet: Some(CLASSIC_STATS_BG_SHEET.to_owned()),
+            page_sheet: Some(CLASSIC_PAGE_SHEET.to_owned()),
+            list_mode_sheet: Some(CLASSIC_LIST_MODE_SHEET.to_owned()),
+            close_sheet: Some(CLASSIC_CLOSE_SHEET.to_owned()),
+        }
+    }
+}
+
+/// Active sub-page of the classic two-page left-side auxiliary panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClassicSidePage {
+    #[default]
+    Grid,
+    Stats,
+}
+
+/// Layout-space geometry of the classic 320 x 432 two-page auxiliary panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClassicSidePanelLayout {
+    pub root: LRect,
+    pub visible_root: LRect,
+    pub anchor: [f32; 2],
+    pub panel_scale: f32,
+    pub page: ClassicSidePage,
+    pub shift: f32,
+    pub cell: f32,
+    pub grid: LRect,
+    pub page_grid_btn: LRect,
+    pub page_stats_btn: LRect,
+    pub list_mode_btn: LRect,
+    pub close_btn: LRect,
+    pub stats_box: LRect,
+    pub stats_text: LRect,
+    pub stats_lines: usize,
+    pub tab_row_y: f32,
+}
+
+impl ClassicSidePanelLayout {
+    pub fn compute(assets: &Assets, mode: UiMode, cols: u8, rows: u8, page: ClassicSidePage) -> Self {
+        let anchor_val = assets.var_for(mode, "LeftPanelAnchor");
+        let anchor = if anchor_val.is_object() { jsonc::xy_of(Some(&anchor_val)) } else { CLASSIC_LEFT_PANEL_ANCHOR };
+        let root = CLASSIC_LEFT_PANEL_RECT;
+        let cols_f = f32::from(cols.max(1));
+        let rows_f = f32::from(rows.max(1));
+        let inner_w = CLASSIC_INNER_X1 - CLASSIC_INNER_X0;
+        let grid_top_limit = CLASSIC_PAGE_ROW_Y + CLASSIC_TAB_H + CLASSIC_TAB_GAP + CLASSIC_LINE - 1.;
+        let max_grid_h = (CLASSIC_GRID_BOTTOM - grid_top_limit).max(CLASSIC_CELL);
+        let cell = CLASSIC_CELL.min((inner_w / cols_f).floor()).min((max_grid_h / rows_f).floor()).max(8.);
+        let grid_w = cols_f * cell;
+        let grid_h = rows_f * cell;
+        let base_grid_y = CLASSIC_GRID_BOTTOM - grid_h;
+        // Shift the grid page up so no empty summary band sits above the cells and transparent bottom art stays click-through.
+        let shift = match page {
+            ClassicSidePage::Grid => (base_grid_y - grid_top_limit).max(0.),
+            ClassicSidePage::Stats => 0.,
+        };
+        let grid_x = CLASSIC_INNER_X0 + ((CLASSIC_MAX_COLS as f32 * CLASSIC_CELL - grid_w) * 0.5).floor().max(0.);
+        let grid = LRect { x: grid_x, y: base_grid_y - shift, w: grid_w, h: grid_h };
+        let visible_root = LRect { x: 0., y: 0., w: root.w, h: (root.h - shift).max(1.) };
+        let page_grid_btn = LRect { x: CLASSIC_PAGE_GRID_X, y: CLASSIC_PAGE_ROW_Y, w: CLASSIC_TAB_W, h: CLASSIC_TAB_H };
+        let page_stats_btn = LRect { x: CLASSIC_PAGE_STATS_X, y: CLASSIC_PAGE_ROW_Y, w: CLASSIC_TAB_W, h: CLASSIC_TAB_H };
+        let list_mode_btn = LRect { x: CLASSIC_LIST_MODE_X, y: CLASSIC_PAGE_ROW_Y, w: CLASSIC_TAB_W, h: CLASSIC_TAB_H };
+        let close_btn = LRect { x: CLASSIC_CLOSE_AT[0], y: CLASSIC_CLOSE_AT[1] - shift, w: CLASSIC_CLOSE_SIZE[0], h: CLASSIC_CLOSE_SIZE[1] };
+        let stats_y0 = CLASSIC_PAGE_ROW_Y + CLASSIC_TAB_H + CLASSIC_SUMMARY_MARGIN;
+        let stats_y1 = CLASSIC_GRID_BOTTOM - CLASSIC_LINE + 1. - CLASSIC_SUMMARY_MARGIN;
+        let stats_box = LRect {
+            x: CLASSIC_INNER_X0 + CLASSIC_SUMMARY_MARGIN,
+            y: stats_y0,
+            w: (CLASSIC_INNER_X1 - CLASSIC_SUMMARY_MARGIN) - (CLASSIC_INNER_X0 + CLASSIC_SUMMARY_MARGIN),
+            h: (stats_y1 - stats_y0).max(0.),
+        };
+        let stats_lines = ((stats_box.h - 2. * CLASSIC_SUMMARY_INSET) / CLASSIC_LINE_H).floor().max(1.) as usize;
+        let stats_text = LRect {
+            x: stats_box.x + CLASSIC_SUMMARY_INSET,
+            y: stats_box.y + CLASSIC_SUMMARY_INSET,
+            w: (stats_box.w - 2. * CLASSIC_SUMMARY_INSET).max(1.),
+            h: stats_lines as f32 * CLASSIC_LINE_H,
+        };
+        Self {
+            root,
+            visible_root,
+            anchor,
+            panel_scale: 1.,
+            page,
+            shift,
+            cell,
+            grid,
+            page_grid_btn,
+            page_stats_btn,
+            list_mode_btn,
+            close_btn,
+            stats_box,
+            stats_text,
+            stats_lines,
+            tab_row_y: CLASSIC_PAGE_ROW_Y,
+        }
+    }
+
+    pub fn transform(&self, mode: UiMode, extent: [f32; 2]) -> PanelTransform {
+        PanelTransform::new_in_mode(mode, extent, self.anchor, self.root, self.panel_scale)
+    }
+
+    pub fn panel_bounds(&self, mode: UiMode, extent: [f32; 2]) -> Rect {
+        self.transform(mode, extent).rect(self.visible_root)
+    }
+
+    pub fn grid_bounds(&self, mode: UiMode, extent: [f32; 2]) -> Option<Rect> {
+        (self.page == ClassicSidePage::Grid).then(|| self.transform(mode, extent).rect(self.grid))
     }
 }
 
@@ -387,12 +556,14 @@ pub struct InventoryTabs {
     pages: Vec<ExtraPageLayout>,
     active: Tab,
     side_open: bool,
+    classic_page: ClassicSidePage,
     summary_mode: SummaryMode,
     summary_scroll: f32,
     hovered_side_item: Option<(u8, u32, Rect)>,
     pub metrics: TabStripMetrics,
     pub backpack_label: String,
     pub ui_config: ExtraPageUiConfig,
+    pub classic_ui_config: ClassicExtraPageUiConfig,
 }
 
 impl Default for InventoryTabs {
@@ -408,12 +579,14 @@ impl InventoryTabs {
             pages: Vec::new(),
             active: Tab::Backpack,
             side_open: false,
+            classic_page: ClassicSidePage::Grid,
             summary_mode: SummaryMode::All,
             summary_scroll: 0.,
             hovered_side_item: None,
             metrics: TabStripMetrics::default(),
             backpack_label: BACKPACK_LABEL.to_string(),
             ui_config: ExtraPageUiConfig::default(),
+            classic_ui_config: ClassicExtraPageUiConfig::default(),
         };
         tabs.set_pages(pages);
         tabs
@@ -455,8 +628,17 @@ impl InventoryTabs {
         } else {
             self.side_open = false;
             self.active = Tab::Backpack;
+            self.classic_page = ClassicSidePage::Grid;
             self.hovered_side_item = None;
         }
+    }
+
+    pub fn classic_page(&self) -> ClassicSidePage {
+        self.classic_page
+    }
+
+    pub fn set_classic_page(&mut self, page: ClassicSidePage) {
+        self.classic_page = page;
     }
 
     /// Toggles the separate left-side extra-page panel and returns the new open state.
@@ -492,35 +674,79 @@ impl InventoryTabs {
         Some(layout.transform(extent).rect(LRect { x, y, w, h }))
     }
 
+    /// Mode-aware screen rect of the single toggle button on the right-side Inventory panel.
+    pub fn toggle_button_rect_in_mode(&self, assets: &Assets, layout: &InventoryLayout, mode: UiMode, extent: [f32; 2]) -> Option<Rect> {
+        if self.pages.is_empty() {
+            return None;
+        }
+        if mode.is_hd() {
+            return self.toggle_button_rect(layout, extent);
+        }
+        let toggle = self.resolve_classic_toggle(assets, layout);
+        let transform = layout.transform_in_mode(mode, extent);
+        Some(transform.rect(LRect { x: toggle.at[0], y: toggle.at[1], w: toggle.size[0], h: toggle.size[1] }))
+    }
+
+    /// Screen rect of the single toggle button for the current UI mode and viewport.
+    pub fn toggle_button_rect_for_ui(&self, ui: &Ui<'_>, layout: &InventoryLayout) -> Option<Rect> {
+        self.toggle_button_rect_in_mode(ui.assets, layout, ui.mode, [ui.w, ui.h])
+    }
+
+    fn resolve_classic_toggle(&self, assets: &Assets, layout: &InventoryLayout) -> ResolvedToggle {
+        if let Some(authored) = layout_classic_toggle(assets, layout) {
+            return authored;
+        }
+        let cfg = &self.classic_ui_config;
+        ResolvedToggle {
+            at: cfg.toggle_at,
+            size: cfg.toggle_size,
+            sheet: cfg.toggle_sheet.clone(),
+            frames: cfg.toggle_frames,
+            tooltip: None,
+            tooltip_offset: [0., -3.],
+        }
+    }
+
     /// Draws the single auxiliary-page toggle button on the Inventory panel; returns true when clicked.
     pub fn draw_toggle_button(&mut self, ui: &mut Ui<'_>, layout: &InventoryLayout) -> bool {
         let Some(first) = self.pages.first() else { return false };
-        let extent = [ui.w, ui.h];
-        let transform = layout.transform(extent);
-        let tip_label = if first.name.is_empty() { "Extra Page".to_owned() } else { first.name.clone() };
+        let transform = layout.transform_for_ui(ui);
+        let default_tip = if first.name.is_empty() { "Extra Page".to_owned() } else { first.name.clone() };
         let active = self.is_side_panel_open();
-        let cfg = &self.ui_config;
+        let classic = ui.mode.is_classic();
+        let toggle = if classic {
+            self.resolve_classic_toggle(ui.assets, layout)
+        } else {
+            let cfg = &self.ui_config;
+            ResolvedToggle {
+                at: cfg.toggle_at,
+                size: cfg.toggle_size,
+                sheet: cfg.toggle_sheet.clone(),
+                frames: cfg.toggle_frames,
+                tooltip: None,
+                tooltip_offset: [0., 0.],
+            }
+        };
+        let tip_label = toggle.tooltip.unwrap_or(default_tip);
         transform.paint(ui, |ui| {
-            let at = transform.point(cfg.toggle_at);
-            let rect = transform.rect(LRect { x: cfg.toggle_at[0], y: cfg.toggle_at[1], w: cfg.toggle_size[0], h: cfg.toggle_size[1] });
-            let clicked = if let Some(sheet) = cfg.toggle_sheet.as_deref().filter(|s| ui.sheet(s).is_some()) {
-                let style = Style::new(Face::Exocet, 22., LABEL_ACTIVE);
-                ui.button("inventory_tabs.toggle", sheet, cfg.toggle_frames, at, "", &style, true, active, Some("cursor_menu_select_hd")).clicked
+            let at = transform.point(toggle.at);
+            let rect = transform.rect(LRect { x: toggle.at[0], y: toggle.at[1], w: toggle.size[0], h: toggle.size[1] });
+            let clicked = if let Some(sheet) = toggle.sheet.as_deref().filter(|s| ui.sheet(s).is_some()) {
+                let style = Style::new(Face::Exocet, if classic { 10. } else { 22. }, LABEL_ACTIVE);
+                ui.button("inventory_tabs.toggle", sheet, toggle.frames, at, "", &style, true, active, Some("cursor_menu_select_hd")).clicked
             } else {
                 let resp = ui.interact(id(&["inventory_tabs", "toggle"]), rect, true);
                 let fill = if active { TAB_ACTIVE } else if resp.hovered { TAB_HOVER } else { TAB_IDLE };
                 ui.fill(rect, fill);
                 draw_border(ui, rect, TAB_BORDER);
                 let glyph: String = tip_label.chars().take(1).collect();
-                let style = Style::new(Face::Exocet, 24., if active { LABEL_ACTIVE } else { LABEL_IDLE }).align(HAlign::Center, VAlign::Center);
+                let pt = if classic { 12. } else { 24. };
+                let style = Style::new(Face::Exocet, pt, if active { LABEL_ACTIVE } else { LABEL_IDLE }).align(HAlign::Center, VAlign::Center);
                 ui.text(&glyph, &style, rect);
                 resp.clicked
             };
-            let tip = crate::options::tip_style(ui, &serde_json::Value::Null);
-            let scale = ui.h / crate::ui::LAYOUT_HEIGHT;
-            let panel_scale = std::mem::replace(&mut ui.scale, scale);
-            ui.tooltip(id(&["inventory_tabs", "toggle", "tooltip"]), rect, &tip_label, &tip);
-            ui.scale = panel_scale;
+            let tip_off = [toggle.tooltip_offset[0] * transform.scale(), toggle.tooltip_offset[1] * transform.scale()];
+            draw_side_tooltip(ui, id(&["inventory_tabs", "toggle", "tooltip"]), rect, &tip_label, tip_off);
             clicked
         })
     }
@@ -538,15 +764,54 @@ impl InventoryTabs {
         Some(SidePanelLayout::compute(assets, vis.cols, vis.rows, self.pages.len()))
     }
 
+    /// Classic two-page layout-space geometry for the currently open page.
+    pub fn classic_side_panel_layout(&self, assets: &Assets, mode: UiMode) -> Option<ClassicSidePanelLayout> {
+        if !self.side_open {
+            return None;
+        }
+        let page = self.active_page()?;
+        let vis = page.visible();
+        if vis.cols == 0 || vis.rows == 0 {
+            return None;
+        }
+        Some(ClassicSidePanelLayout::compute(assets, mode, vis.cols, vis.rows, self.classic_page))
+    }
+
     /// Screen bounds of the open left-side extra-page panel.
     pub fn side_panel_bounds(&self, assets: &Assets, extent: [f32; 2]) -> Option<Rect> {
         Some(self.side_panel_layout(assets)?.panel_bounds(extent))
+    }
+
+    /// Mode-aware screen bounds of the open left-side extra-page panel.
+    pub fn side_panel_bounds_in_mode(&self, assets: &Assets, mode: UiMode, extent: [f32; 2]) -> Option<Rect> {
+        if mode.is_hd() {
+            return self.side_panel_bounds(assets, extent);
+        }
+        Some(self.classic_side_panel_layout(assets, mode)?.panel_bounds(mode, extent))
+    }
+
+    /// Screen bounds of the open left-side extra-page panel for the current UI mode and viewport.
+    pub fn side_panel_bounds_for_ui(&self, ui: &Ui<'_>) -> Option<Rect> {
+        self.side_panel_bounds_in_mode(ui.assets, ui.mode, [ui.w, ui.h])
     }
 
     /// Screen bounds of the active grid inside the open left-side panel.
     pub fn side_panel_grid_bounds(&self, assets: &Assets, extent: [f32; 2]) -> Option<Rect> {
         let lay = self.side_panel_layout(assets)?;
         Some(lay.transform(extent).rect(lay.grid))
+    }
+
+    /// Mode-aware screen bounds of the active grid (`None` on the classic Stats page where the grid is hidden).
+    pub fn side_panel_grid_bounds_in_mode(&self, assets: &Assets, mode: UiMode, extent: [f32; 2]) -> Option<Rect> {
+        if mode.is_hd() {
+            return self.side_panel_grid_bounds(assets, extent);
+        }
+        self.classic_side_panel_layout(assets, mode)?.grid_bounds(mode, extent)
+    }
+
+    /// Screen bounds of the active grid for the current UI mode and viewport.
+    pub fn side_panel_grid_bounds_for_ui(&self, ui: &Ui<'_>) -> Option<Rect> {
+        self.side_panel_grid_bounds_in_mode(ui.assets, ui.mode, [ui.w, ui.h])
     }
 
     /// Draws the separate left-side extra-page panel (frame, title, close button, summary band, grid and items).
@@ -569,9 +834,297 @@ impl InventoryTabs {
             return None;
         }
         let extent = [ui.w, ui.h];
+        if ui.mode.is_classic() {
+            let lay = ClassicSidePanelLayout::compute(ui.assets, ui.mode, vis.cols, vis.rows, self.classic_page);
+            let transform = lay.transform(ui.mode, extent);
+            return transform.paint(ui, |ui| self.draw_classic_side_panel_local(ui, &page, vis, &lay, transform, contents, summary));
+        }
         let lay = SidePanelLayout::compute(ui.assets, vis.cols, vis.rows, self.pages.len());
         let transform = lay.transform(extent);
         transform.paint(ui, |ui| self.draw_side_panel_local(ui, &page, vis, &lay, transform, contents, summary))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_classic_side_panel_local(
+        &mut self,
+        ui: &mut Ui<'_>,
+        page: &ExtraPageLayout,
+        vis: CellRect,
+        lay: &ClassicSidePanelLayout,
+        transform: PanelTransform,
+        contents: &[PageContents<'_>],
+        summary: &[SummaryLine],
+    ) -> Option<SidePanelEvent> {
+        let mut event = None;
+        let catcher = transform.rect(lay.visible_root);
+        ui.interact(id(&["inventory_tabs", "side_catcher"]), catcher, true);
+
+        let bg_sheet = match lay.page {
+            ClassicSidePage::Grid => self.classic_ui_config.grid_bg_sheet.as_deref(),
+            ClassicSidePage::Stats => self.classic_ui_config.stats_bg_sheet.as_deref(),
+        };
+        let has_bg = if let Some(sheet_name) = bg_sheet.filter(|s| ui.sheet(s).is_some()) {
+            let bg = GridImageLayout { at: [0., 0.], sheet: sheet_name.to_owned(), start_frame: 0, frames: 4, rows: 2 };
+            ui.grid_image(&bg, transform, [1.; 4]);
+            true
+        } else {
+            ui.fill(catcher, [0.06, 0.05, 0.04, 0.96]);
+            draw_border(ui, catcher, TAB_BORDER);
+            let title_rect = transform.rect(CLASSIC_TITLE_RECT);
+            ui.fill(title_rect, [0.10, 0.08, 0.06, 0.92]);
+            draw_border(ui, title_rect, SUMMARY_BORDER);
+            let title_style = Style::new(Face::Exocet, 10., SUMMARY_HEADER_COLOR).align(HAlign::Center, VAlign::Center);
+            ui.push_clip(title_rect);
+            ui.text(&page.name, &title_style, title_rect);
+            ui.pop_clip();
+            false
+        };
+
+        let tip_off = [0., -3. * transform.scale()];
+        let pages_snapshot: Vec<(u8, String)> = self.pages.iter().map(|p| (p.page, p.name.clone())).collect();
+        let multi_page = pages_snapshot.len() > 1;
+        for (i, (page_id, name)) in pages_snapshot.iter().enumerate() {
+            let x = CLASSIC_INNER_X0 + 1. + i as f32 * CLASSIC_TAB_W;
+            if x + CLASSIC_TAB_W + CLASSIC_TAB_GAP > CLASSIC_PAGE_GRID_X {
+                break;
+            }
+            let r = transform.rect(LRect { x, y: lay.tab_row_y, w: CLASSIC_TAB_W, h: CLASSIC_TAB_H });
+            let on = *page_id == page.page;
+            let tab_sheet = classic_tab_icon_sheet(name).filter(|s| ui.sheet(s).is_some());
+            if let Some(sheet) = tab_sheet.as_deref() {
+                let frames = if on {
+                    Frames { normal: 2, pressed: 2, disabled: 2, hovered: 2 }
+                } else {
+                    Frames { normal: 0, pressed: 1, disabled: 0, hovered: 0 }
+                };
+                let style = Style::new(Face::Exocet, 9., LABEL_ACTIVE);
+                let wid = format!("inventory_tabs.classic_tab.{page_id}");
+                let clicked = ui.button(&wid, sheet, frames, [r.x, r.y], "", &style, !on, false, Some("cursor_menu_select_hd")).clicked;
+                draw_side_tooltip(ui, id(&["inventory_tabs", "classic_tab_tip", &page_id.to_string()]), r, name, tip_off);
+                if clicked && !on && self.select_page(*page_id) {
+                    self.summary_scroll = 0.;
+                    event = Some(SidePanelEvent::PageSelected(*page_id));
+                }
+            } else if multi_page {
+                let resp = ui.interact(id(&["inventory_tabs", "classic_tab", &page_id.to_string()]), r, true);
+                ui.fill(r, if on { TAB_ACTIVE } else if resp.hovered { TAB_HOVER } else { TAB_IDLE });
+                draw_border(ui, r, TAB_BORDER);
+                let glyph: String = name.chars().take(1).collect();
+                let style = Style::new(Face::Exocet, 9., if on { LABEL_ACTIVE } else { LABEL_IDLE }).align(HAlign::Center, VAlign::Center);
+                ui.push_clip(r);
+                ui.text(&glyph, &style, r);
+                ui.pop_clip();
+                draw_side_tooltip(ui, id(&["inventory_tabs", "classic_tab_tip", &page_id.to_string()]), r, name, tip_off);
+                if resp.clicked && !on && self.select_page(*page_id) {
+                    self.summary_scroll = 0.;
+                    event = Some(SidePanelEvent::PageSelected(*page_id));
+                }
+            }
+        }
+
+        let page_sheet = self.classic_ui_config.page_sheet.as_deref().filter(|s| ui.sheet(s).is_some());
+        let grid_shown = lay.page == ClassicSidePage::Grid;
+        let grid_btn_rect = transform.rect(lay.page_grid_btn);
+        let grid_clicked = if let Some(sheet) = page_sheet {
+            let frames = if grid_shown {
+                Frames { normal: 2, pressed: 2, disabled: 2, hovered: 2 }
+            } else {
+                Frames { normal: 0, pressed: 1, disabled: 0, hovered: 0 }
+            };
+            let style = Style::new(Face::Exocet, 9., LABEL_ACTIVE);
+            ui.button("inventory_tabs.classic_page_grid", sheet, frames, [grid_btn_rect.x, grid_btn_rect.y], "", &style, !grid_shown, false, Some("cursor_menu_select_hd")).clicked
+        } else {
+            let resp = ui.interact(id(&["inventory_tabs", "classic_page_grid"]), grid_btn_rect, !grid_shown);
+            ui.fill(grid_btn_rect, if grid_shown { TAB_ACTIVE } else if resp.hovered { TAB_HOVER } else { TAB_IDLE });
+            draw_border(ui, grid_btn_rect, TAB_BORDER);
+            let style = Style::new(Face::Exocet, 9., if grid_shown { LABEL_ACTIVE } else { LABEL_IDLE }).align(HAlign::Center, VAlign::Center);
+            ui.text("G", &style, grid_btn_rect);
+            resp.clicked
+        };
+        draw_side_tooltip(ui, id(&["inventory_tabs", "classic_page_grid", "tip"]), grid_btn_rect, "Charm grid", tip_off);
+
+        let stats_shown = lay.page == ClassicSidePage::Stats;
+        let stats_btn_rect = transform.rect(lay.page_stats_btn);
+        let stats_clicked = if let Some(sheet) = page_sheet {
+            let frames = if stats_shown {
+                Frames { normal: 5, pressed: 5, disabled: 5, hovered: 5 }
+            } else {
+                Frames { normal: 3, pressed: 4, disabled: 3, hovered: 3 }
+            };
+            let style = Style::new(Face::Exocet, 9., LABEL_ACTIVE);
+            ui.button("inventory_tabs.classic_page_stats", sheet, frames, [stats_btn_rect.x, stats_btn_rect.y], "", &style, !stats_shown, false, Some("cursor_menu_select_hd")).clicked
+        } else {
+            let resp = ui.interact(id(&["inventory_tabs", "classic_page_stats"]), stats_btn_rect, !stats_shown);
+            ui.fill(stats_btn_rect, if stats_shown { TAB_ACTIVE } else if resp.hovered { TAB_HOVER } else { TAB_IDLE });
+            draw_border(ui, stats_btn_rect, TAB_BORDER);
+            let style = Style::new(Face::Exocet, 9., if stats_shown { LABEL_ACTIVE } else { LABEL_IDLE }).align(HAlign::Center, VAlign::Center);
+            ui.text("S", &style, stats_btn_rect);
+            resp.clicked
+        };
+        draw_side_tooltip(ui, id(&["inventory_tabs", "classic_page_stats", "tip"]), stats_btn_rect, "Charm stats", tip_off);
+
+        if grid_clicked && !grid_shown {
+            self.classic_page = ClassicSidePage::Grid;
+        } else if stats_clicked && !stats_shown {
+            self.classic_page = ClassicSidePage::Stats;
+        }
+
+        if stats_shown {
+            let mode_rect = transform.rect(lay.list_mode_btn);
+            let mode_tip = match self.summary_mode {
+                SummaryMode::All => "Show bonuses by item",
+                SummaryMode::ByItem => "Show all summed bonuses",
+            };
+            let mode_clicked = if let Some(sheet) = self.classic_ui_config.list_mode_sheet.as_deref().filter(|s| ui.sheet(s).is_some()) {
+                let f0 = match self.summary_mode {
+                    SummaryMode::All => 0,
+                    SummaryMode::ByItem => 2,
+                };
+                let frames = Frames { normal: f0, pressed: f0 + 1, disabled: f0, hovered: f0 };
+                let style = Style::new(Face::Exocet, 9., LABEL_ACTIVE);
+                ui.button("inventory_tabs.classic_list_mode", sheet, frames, [mode_rect.x, mode_rect.y], "", &style, true, false, Some("cursor_menu_select_hd")).clicked
+            } else {
+                let resp = ui.interact(id(&["inventory_tabs", "classic_list_mode"]), mode_rect, true);
+                ui.fill(mode_rect, if resp.hovered { TAB_HOVER } else { TAB_IDLE });
+                draw_border(ui, mode_rect, TAB_BORDER);
+                let label = match self.summary_mode {
+                    SummaryMode::All => "A",
+                    SummaryMode::ByItem => "I",
+                };
+                ui.text(label, &Style::new(Face::Exocet, 9., LABEL_ACTIVE).align(HAlign::Center, VAlign::Center), mode_rect);
+                resp.clicked
+            };
+            draw_side_tooltip(ui, id(&["inventory_tabs", "classic_list_mode", "tip"]), mode_rect, mode_tip, tip_off);
+            if mode_clicked {
+                self.summary_mode = self.summary_mode.toggled();
+                self.summary_scroll = 0.;
+                event = Some(SidePanelEvent::SummaryMode(self.summary_mode));
+            }
+        }
+
+        let close_rect = transform.rect(lay.close_btn);
+        let close_clicked = if let Some(sheet) = self.classic_ui_config.close_sheet.as_deref().filter(|s| ui.sheet(s).is_some()) {
+            let frames = Frames {
+                normal: CLASSIC_CLOSE_NORMAL_FRAME,
+                pressed: CLASSIC_CLOSE_PRESSED_FRAME,
+                disabled: CLASSIC_CLOSE_NORMAL_FRAME,
+                hovered: CLASSIC_CLOSE_NORMAL_FRAME,
+            };
+            let style = Style::new(Face::Exocet, 10., LABEL_ACTIVE);
+            ui.button("inventory_tabs.side_close", sheet, frames, [close_rect.x, close_rect.y], "", &style, true, false, Some("cursor_close_window_hd")).clicked
+        } else {
+            let resp = ui.interact(id(&["inventory_tabs", "side_close"]), close_rect, true);
+            ui.fill(close_rect, if resp.hovered { TAB_HOVER } else { TAB_IDLE });
+            draw_border(ui, close_rect, TAB_BORDER);
+            ui.text("X", &Style::new(Face::Exocet, 11., LABEL_ACTIVE).align(HAlign::Center, VAlign::Center), close_rect);
+            resp.clicked
+        };
+        draw_side_tooltip(ui, id(&["inventory_tabs", "side_close", "tip"]), close_rect, "Close", tip_off);
+        if close_clicked {
+            self.set_side_panel_open(false);
+            return Some(SidePanelEvent::Close);
+        }
+
+        match lay.page {
+            ClassicSidePage::Grid => {
+                let grid_layout = GridLayout {
+                    origin: [lay.grid.x, lay.grid.y],
+                    cells: [vis.cols, vis.rows],
+                    cell: [lay.cell, lay.cell],
+                    scale: lay.cell / CLASSIC_CELL,
+                    gem_socket: None,
+                };
+                let screen = ScreenGrid::new(&grid_layout, transform, [vis.cols, vis.rows]);
+                let bounds = screen.bounds();
+                if !has_bg {
+                    ui.fill(bounds, PAGE_BACKDROP);
+                    draw_grid_lines(ui, &screen, bounds, [vis.cols, vis.rows]);
+                }
+                let grid_id = id(&["inventory_tabs", "side_grid", &page.page.to_string()]);
+                let resp = ui.interact(grid_id, bounds, true);
+                let hovered_cell = if resp.hovered { screen.hit(ui.input.cursor) } else { None };
+                ui.push_clip(bounds);
+                if let Some((x, y)) = hovered_cell {
+                    ui.fill(screen.area(x, y, [1, 1]), CELL_HOVER);
+                }
+                if let Some(page_contents) = contents.iter().find(|c| c.page == page.page) {
+                    for item in page_contents.items {
+                        let Location::Bag { column, row } = item.location else { continue };
+                        if column < vis.col || row < vis.row {
+                            continue;
+                        }
+                        let (lx, ly) = (column - vis.col, row - vis.row);
+                        if !screen.fits(lx, ly, item.size) {
+                            continue;
+                        }
+                        let area = screen.area(lx, ly, item.size);
+                        if let Some(fill) = page_contents.stored_fill {
+                            ui.fill(area, fill);
+                        }
+                        draw_classic_side_item(ui, item, area, page_contents.visual(item.id));
+                        if !ui.pointer_blocked() && area.contains(ui.input.cursor) {
+                            self.hovered_side_item = Some((page.page, item.id, area));
+                        }
+                    }
+                }
+                ui.pop_clip();
+                if resp.clicked
+                    && let Some((lx, ly)) = screen.hit(ui.input.cursor)
+                {
+                    event = Some(SidePanelEvent::Cell(PageClick { page: page.page, x: lx + vis.col, y: ly + vis.row }));
+                }
+            }
+            ClassicSidePage::Stats => {
+                let box_rect = transform.rect(lay.stats_box);
+                let mut text_area = transform.rect(lay.stats_text);
+                if !has_bg {
+                    ui.fill(box_rect, SUMMARY_BG);
+                    draw_border(ui, box_rect, SUMMARY_BORDER);
+                }
+                let fallback_empty = [SummaryLine { text: self.ui_config.empty_summary.clone(), kind: SummaryLineKind::Muted }];
+                let lines: &[SummaryLine] = if summary.is_empty() { &fallback_empty } else { summary };
+                let line_h = ui.px(CLASSIC_LINE_H).max(1.);
+                let visible_rows = lay.stats_lines as f32;
+                let max_scroll = (lines.len() as f32 - visible_rows).max(0.);
+                if !ui.pointer_blocked() && box_rect.contains(ui.input.cursor) && ui.input.wheel != 0 && max_scroll > 0. {
+                    self.summary_scroll = (self.summary_scroll - ui.input.wheel as f32 * 2.).clamp(0., max_scroll);
+                    ui.consumed = true;
+                } else {
+                    self.summary_scroll = self.summary_scroll.clamp(0., max_scroll);
+                }
+                let bar_w = ui.px(6.).max(4.);
+                if max_scroll > 0. {
+                    text_area.w = (text_area.w - bar_w - ui.px(3.)).max(1.);
+                }
+                let first_line = self.summary_scroll.floor() as usize;
+                let show_count = lay.stats_lines.min(lines.len().saturating_sub(first_line));
+                ui.push_clip(text_area);
+                for (slot, line) in lines[first_line..first_line + show_count].iter().enumerate() {
+                    let y = text_area.y + slot as f32 * line_h;
+                    let color = match line.kind {
+                        SummaryLineKind::Header => SUMMARY_HEADER_COLOR,
+                        SummaryLineKind::Stat => SUMMARY_STAT_COLOR,
+                        SummaryLineKind::Muted => SUMMARY_MUTED_COLOR,
+                    };
+                    let text: Cow<'_, str> = if line.text.starts_with('@') {
+                        Cow::Owned(ui.assets.text(&line.text))
+                    } else {
+                        Cow::Borrowed(line.text.as_str())
+                    };
+                    let style = Style::new(Face::Formal, CLASSIC_SUMMARY_POINTS, color).align(HAlign::Left, VAlign::Center);
+                    ui.text(&text, &style, Rect::new(text_area.x, y, text_area.w, line_h));
+                }
+                ui.pop_clip();
+                if max_scroll > 0. {
+                    let track = Rect::new(text_area.right() + ui.px(2.), text_area.y, bar_w, text_area.h);
+                    ui.fill(track, SUMMARY_TRACK_COLOR);
+                    let thumb_h = (track.h * (visible_rows / lines.len() as f32)).clamp(ui.px(12.), track.h);
+                    let thumb_y = track.y + (track.h - thumb_h) * (self.summary_scroll / max_scroll);
+                    ui.fill(Rect::new(track.x, thumb_y, track.w, thumb_h), SUMMARY_THUMB_COLOR);
+                }
+            }
+        }
+        event
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -686,7 +1239,7 @@ impl InventoryTabs {
                 resp.clicked
             };
             let tip = crate::options::tip_style(ui, &serde_json::Value::Null);
-            let scale = ui.h / crate::ui::LAYOUT_HEIGHT;
+            let scale = ui.mode.scale_for(ui.h);
             let panel_scale = std::mem::replace(&mut ui.scale, scale);
             ui.tooltip(id(&["inventory_tabs", "list_mode", "tooltip"]), mode_rect, mode_tip, &tip);
             ui.scale = panel_scale;
@@ -986,6 +1539,84 @@ impl InventoryTabs {
     }
 }
 
+struct ResolvedToggle {
+    at: [f32; 2],
+    size: [f32; 2],
+    sheet: Option<String>,
+    frames: Frames,
+    tooltip: Option<String>,
+    tooltip_offset: [f32; 2],
+}
+
+fn classic_tab_icon_sheet(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    (!trimmed.is_empty()).then(|| format!("PANEL\\invtabs_tab_{}", trimmed.to_ascii_lowercase()))
+}
+
+fn layout_classic_toggle(assets: &Assets, layout: &InventoryLayout) -> Option<ResolvedToggle> {
+    let btn = layout.inv_tabs_button.as_ref()?;
+    let f = &btn.fields;
+    let r = jsonc::rect_of(f.get("rect"));
+    let at = if f.get("rect").is_some() { btn.at } else { CLASSIC_TOGGLE_AT };
+    let size = if r.w > 0. && r.h > 0. { [r.w, r.h] } else { CLASSIC_TOGGLE_SIZE };
+    let sheet = (!btn.sheet.is_empty()).then(|| btn.sheet.clone());
+    let normal = jsonc::num(f.get("normalFrame")).unwrap_or(0.).max(0.) as u32;
+    let pressed = jsonc::num(f.get("pressedFrame")).unwrap_or((normal + 1) as f32).max(0.) as u32;
+    let hovered = jsonc::num(f.get("hoveredFrame")).map(|v| v.max(0.) as u32).unwrap_or(normal);
+    let disabled = jsonc::num(f.get("disabledFrame")).map(|v| v.max(0.) as u32).unwrap_or(normal);
+    let tooltip = (!btn.tooltip.is_empty()).then(|| assets.text(&btn.tooltip)).filter(|s| !s.is_empty());
+    let tooltip_offset = f.get("tooltipOffset").map(|v| jsonc::xy_of(Some(v))).unwrap_or([0., -3.]);
+    Some(ResolvedToggle {
+        at,
+        size,
+        sheet,
+        frames: Frames { normal, pressed, disabled, hovered },
+        tooltip,
+        tooltip_offset,
+    })
+}
+
+fn draw_side_tooltip(ui: &mut Ui<'_>, wid: crate::ui::Id, rect: Rect, text: &str, offset_px: [f32; 2]) {
+    let tip = crate::options::tip_style(ui, &serde_json::Value::Null);
+    let scale = ui.mode.scale_for(ui.h);
+    let panel_scale = std::mem::replace(&mut ui.scale, scale);
+    ui.tooltip_offset(wid, rect, text, &tip, offset_px);
+    ui.scale = panel_scale;
+}
+
+fn draw_classic_side_item(ui: &mut Ui<'_>, item: &Item<'_>, area: Rect, visual: ItemVisual) {
+    let alpha = if visual.ethereal { ethereal_icon_alpha(ui.assets) } else { 1.0 };
+    let tint = [1., 1., 1., alpha];
+    if let Some(sheet) = item.icon.and_then(|path| crate::inventory::resolve_item_icon(ui, path)) {
+        let (fw, fh) = sheet.frame_size(0);
+        let (mut w, mut h) = (ui.px(fw as f32), ui.px(fh as f32));
+        if w > 0. && h > 0. {
+            let fit = (area.w / w).min(area.h / h).min(1.0);
+            w *= fit;
+            h *= fit;
+        }
+        let dst = Rect::new(area.x + (area.w - w) * 0.5, area.y + (area.h - h) * 0.5, w, h);
+        ui.image_in(&sheet, 0, dst, tint);
+    } else {
+        let mut color = crate::style::WHITE;
+        color[3] *= alpha;
+        let style = Style::new(Face::Formal, 8., color).align(HAlign::Center, VAlign::Center);
+        ui.push_clip(area);
+        ui.text(item.label, &style, area);
+        ui.pop_clip();
+    }
+    if let Some(quantity) = visual.quantity {
+        let label = quantity.to_string();
+        let mut style = Style::new(Face::Formal, 8., [1., 1., 1., 1.]).align(HAlign::Right, VAlign::Bottom);
+        style.shadow = Some(([0., 0., 0., 220. / 255.], [1., 1.]));
+        let inset = ui.px(1.);
+        let badge = Rect::new(area.x, area.y, (area.w - inset).max(0.), (area.h - inset).max(0.));
+        ui.push_clip(area);
+        ui.text(&label, &style, badge);
+        ui.pop_clip();
+    }
+}
+
 fn draw_tab(ui: &mut Ui<'_>, rect: Rect, label: &str, active: bool, hovered: bool) {
     ui.fill(rect, if active { TAB_ACTIVE } else if hovered { TAB_HOVER } else { TAB_IDLE });
     draw_border(ui, rect, TAB_BORDER);
@@ -996,7 +1627,7 @@ fn draw_tab(ui: &mut Ui<'_>, rect: Rect, label: &str, active: bool, hovered: boo
 }
 
 fn draw_border(ui: &mut Ui<'_>, rect: Rect, color: [f32; 4]) {
-    let t = ui.px(2.).max(1.).min(rect.w * 0.5).min(rect.h * 0.5);
+    let t = ui.px(if ui.mode.is_classic() { 1. } else { 2. }).max(1.).min(rect.w * 0.5).min(rect.h * 0.5);
     ui.fill(Rect::new(rect.x, rect.y, rect.w, t), color);
     ui.fill(Rect::new(rect.x, rect.bottom() - t, rect.w, t), color);
     ui.fill(Rect::new(rect.x, rect.y + t, t, rect.h - 2. * t), color);
@@ -1224,6 +1855,7 @@ mod tests {
             gold_amount: None,
             gold_button: None,
             send_stash_button: None,
+            inv_tabs_button: None,
             close: None,
             grid: GridLayout { origin: [93., 897.], cells: [10, 4], cell: [98., 98.], scale: 1., gem_socket: None },
             slots: Vec::new(),
@@ -1789,5 +2421,360 @@ mod tests {
             assert_eq!(tabs.draw_side_panel(&mut ui, &contents, &summary), Some(SidePanelEvent::SummaryMode(SummaryMode::ByItem)));
         }
         assert_eq!(tabs.summary_mode(), SummaryMode::ByItem);
+    }
+
+    fn classic_inv_layout() -> InventoryLayout {
+        let panel = LRect { x: 0., y: -240., w: 320., h: 432. };
+        InventoryLayout {
+            variant: Variant::Expansion,
+            anchor: [0.5, 0.5],
+            rect: panel,
+            panel_scale: 1.,
+            click_catcher: LRect { x: 0., y: 0., w: 320., h: 432. },
+            background: None,
+            hinge: None,
+            title: None,
+            gold_amount: None,
+            gold_button: None,
+            send_stash_button: None,
+            inv_tabs_button: None,
+            close: None,
+            grid: GridLayout { origin: [19., 212.], cells: [10, 6], cell: [29., 29.], scale: 1., gem_socket: None },
+            slots: Vec::new(),
+            swap: None,
+        }
+    }
+
+    fn four_tile_sheet(name: &str, rgba: [u8; 4]) -> Sheet {
+        let rects = [[0, 0, 256, 256], [256, 0, 64, 256], [0, 256, 256, 176], [256, 256, 64, 176]];
+        Sheet {
+            name: name.into(),
+            frame_w: 256,
+            h: 432,
+            frames: 4,
+            stride: 256,
+            strip_w: 320,
+            rgba: rgba.repeat(320 * 432),
+            frame_rects: rects.to_vec(),
+        }
+    }
+
+    #[test]
+    fn classic_toggle_button_uses_layout_authored_widget_or_classic_fallback() {
+        let mut h = Harness::new();
+        let classic = UiMode::classic(Rect::new(200., 0., 1200., 900.), UiMode::CLASSIC_REF_SIZE);
+        let lay = classic_inv_layout();
+        let mut tabs = InventoryTabs::new(vec![page(6, 16, 16, "Charms", vec![CellRect::new(0, 0, 10, 6)])]);
+
+        // Fallback at (272, 386, 32x32) when InvTabsButton is not authored in layout JSON.
+        let fallback_rect = tabs.toggle_button_rect_in_mode(&h.assets, &lay, classic, [1200., 900.]).unwrap();
+        let tr = lay.transform_in_mode(classic, [1200., 900.]);
+        assert_eq!(fallback_rect, tr.rect(LRect { x: 272., y: 386., w: 32., h: 32. }));
+        assert!(fallback_rect.x >= 200. && fallback_rect.right() <= 1400.);
+
+        // Absent sheet still draws fallback chrome and registers clicks.
+        let mut st = UiState::default();
+        {
+            let inp = input(fallback_rect.center(), true, true, false);
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, 1600, 900).with_mode(classic);
+            assert!(!tabs.draw_toggle_button(&mut ui, &lay));
+        }
+        {
+            let inp = input(fallback_rect.center(), false, false, true);
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, 1600, 900).with_mode(classic);
+            assert!(tabs.draw_toggle_button(&mut ui, &lay));
+        }
+
+        // Layout-authored InvTabsButton parsed once into InventoryLayout overrides position, size, and sheet.
+        h.assets.insert_layout(
+            "playerinventoryexpansionlayout.json",
+            serde_json::json!({
+                "type": "PlayerInventoryPanel",
+                "name": "PlayerInventoryExpansionLayout",
+                "fields": { "anchor": { "x": 0.5, "y": 0.5 }, "rect": { "x": 0, "y": -240, "width": 320, "height": 432 } },
+                "children": [
+                    { "type": "InventoryGridWidget", "name": "grid", "fields": { "rect": { "x": 19, "y": 212 }, "cellCount": { "x": 10, "y": 6 }, "cellSize": { "x": 29, "y": 29 } } },
+                    {
+                        "type": "ButtonWidget",
+                        "name": "InvTabsButton",
+                        "fields": {
+                            "rect": { "x": 260, "y": 384, "width": 32, "height": 32 },
+                            "filename": "PANEL\\invtabs_button",
+                            "normalFrame": 0,
+                            "pressedFrame": 1,
+                            "tooltipString": "Inventory Tabs"
+                        }
+                    }
+                ]
+            }),
+        );
+        let authored_lay = InventoryLayout::load_for(&h.assets, Variant::Expansion, classic).unwrap();
+        assert!(authored_lay.inv_tabs_button.is_some());
+        h.assets.insert_sheet_for(classic, CLASSIC_TOGGLE_SHEET, Sheet::solid("classic_toggle", 32, 32, 2, [200, 170, 90, 255]));
+        let authored_rect = tabs.toggle_button_rect_in_mode(&h.assets, &authored_lay, classic, [1200., 900.]).unwrap();
+        assert_eq!(authored_rect, tr.rect(LRect { x: 260., y: 384., w: 32., h: 32. }));
+        let mut st = UiState::default();
+        {
+            let inp = input(authored_rect.center(), true, true, false);
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, 1600, 900).with_mode(classic);
+            assert!(!tabs.draw_toggle_button(&mut ui, &authored_lay));
+        }
+        {
+            let inp = input(authored_rect.center(), false, false, true);
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, 1600, 900).with_mode(classic);
+            assert!(tabs.draw_toggle_button(&mut ui, &authored_lay));
+            let (list, _, _) = ui.finish();
+            assert!(list.quads.iter().any(|q| matches!(&q.tex, crate::draw::Tex::Sheet(s) if s.name == "classic_toggle")));
+        }
+    }
+
+    #[test]
+    fn classic_two_page_side_panel_switches_pages_toggles_list_mode_and_closes() {
+        let mut h = Harness::new();
+        let classic = UiMode::classic(Rect::new(200., 0., 1200., 900.), UiMode::CLASSIC_REF_SIZE);
+        h.assets.insert_sheet_for(classic, CLASSIC_GRID_BG_SHEET, four_tile_sheet("classic_grid_bg", [50, 45, 40, 255]));
+        h.assets.insert_sheet_for(classic, CLASSIC_STATS_BG_SHEET, four_tile_sheet("classic_stats_bg", [40, 45, 55, 255]));
+        h.assets.insert_sheet_for(classic, CLASSIC_PAGE_SHEET, Sheet::solid("classic_page", 24, 24, 6, [180, 150, 80, 255]));
+        h.assets.insert_sheet_for(classic, CLASSIC_LIST_MODE_SHEET, Sheet::solid("classic_listmode", 24, 24, 4, [100, 160, 210, 255]));
+        h.assets.insert_sheet_for(classic, CLASSIC_CLOSE_SHEET, Sheet::solid("classic_close", 32, 32, 12, [190, 50, 50, 255]));
+        h.assets.insert_sheet_for(classic, "data/global/items/invchm", Sheet::solid("classic_charm", 40, 20, 1, [220, 60, 60, 255]));
+
+        let mut tabs = InventoryTabs::new(vec![page(6, 16, 16, "Charms", vec![CellRect::new(0, 0, 10, 6)])]);
+        tabs.set_side_panel_open(true);
+        assert_eq!(tabs.classic_page(), ClassicSidePage::Grid);
+
+        let lay_grid = tabs.classic_side_panel_layout(&h.assets, classic).unwrap();
+        assert_eq!(lay_grid.shift, 81.);
+        assert_eq!(lay_grid.grid, LRect { x: 16., y: 117., w: 290., h: 174. });
+        assert_eq!(lay_grid.page_grid_btn, LRect { x: 230., y: 87., w: 24., h: 24. });
+        assert_eq!(lay_grid.page_stats_btn, LRect { x: 254., y: 87., w: 24., h: 24. });
+        assert_eq!(lay_grid.list_mode_btn, LRect { x: 282., y: 87., w: 24., h: 24. });
+        assert_eq!(lay_grid.close_btn, LRect { x: 275., y: 302., w: 32., h: 32. });
+        assert_eq!(lay_grid.stats_lines, 20);
+        let tr = lay_grid.transform(classic, [1200., 900.]);
+
+        // Grid page draws 4-tile background, aspect-fits classic item .dc6 icon, and reports cell clicks.
+        let items = [Item { id: 77, label: "Charm", size: [1, 1], location: Location::Bag { column: 3, row: 2 }, icon: Some("invchm") }];
+        let contents = [PageContents::new(6, &items)];
+        let grid_bounds = tabs.side_panel_grid_bounds_in_mode(&h.assets, classic, [1200., 900.]).unwrap();
+        let cell_3_2 = [grid_bounds.x + grid_bounds.w * 3.5 / 10., grid_bounds.y + grid_bounds.h * 2.5 / 6.];
+        let mut st = UiState::default();
+        {
+            let inp = input(cell_3_2, true, true, false);
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, 1600, 900).with_mode(classic);
+            assert_eq!(tabs.draw_side_panel(&mut ui, &contents, &[]), None);
+        }
+        {
+            let inp = input(cell_3_2, false, false, true);
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, 1600, 900).with_mode(classic);
+            assert_eq!(tabs.draw_side_panel(&mut ui, &contents, &[]), Some(SidePanelEvent::Cell(PageClick { page: 6, x: 3, y: 2 })));
+            let hovered = tabs.hovered_side_item().expect("hovered classic item");
+            assert_eq!((hovered.0, hovered.1), (6, 77));
+            let (list, _, _) = ui.finish();
+            let bg_quads = list.quads.iter().filter(|q| matches!(&q.tex, crate::draw::Tex::Sheet(s) if s.name == "classic_grid_bg")).count();
+            assert_eq!(bg_quads, 4, "4-tile classic grid background");
+            let item_quad = list.quads.iter().find(|q| matches!(&q.tex, crate::draw::Tex::Sheet(s) if s.name == "classic_charm")).expect("classic item quad");
+            let cell_area = hovered.2;
+            assert!(item_quad.dst[2] <= cell_area.w + 0.01 && item_quad.dst[3] <= cell_area.h + 0.01, "aspect-fitted inside cell");
+            assert!(((item_quad.dst[2] / item_quad.dst[3]) - 2.0).abs() < 0.05, "2:1 aspect preserved");
+        }
+
+        // Click PageStats -> switches to Stats page with shift=0, hidden grid, ListMode visible, Close at (275, 383).
+        let stats_btn = tr.rect(lay_grid.page_stats_btn).center();
+        {
+            let inp = input(stats_btn, true, true, false);
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, 1600, 900).with_mode(classic);
+            tabs.draw_side_panel(&mut ui, &contents, &[]);
+        }
+        {
+            let inp = input(stats_btn, false, false, true);
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, 1600, 900).with_mode(classic);
+            tabs.draw_side_panel(&mut ui, &contents, &[]);
+        }
+        assert_eq!(tabs.classic_page(), ClassicSidePage::Stats);
+        assert!(tabs.side_panel_grid_bounds_in_mode(&h.assets, classic, [1200., 900.]).is_none());
+        let lay_stats = tabs.classic_side_panel_layout(&h.assets, classic).unwrap();
+        assert_eq!(lay_stats.shift, 0.);
+        assert_eq!(lay_stats.close_btn, LRect { x: 275., y: 383., w: 32., h: 32. });
+
+        // Click ListMode at x=282 on Stats page -> toggles SummaryMode::ByItem and draws 4-tile stats bg.
+        let list_mode_c = tr.rect(lay_stats.list_mode_btn).center();
+        {
+            let inp = input(list_mode_c, true, true, false);
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, 1600, 900).with_mode(classic);
+            tabs.draw_side_panel(&mut ui, &contents, &[]);
+        }
+        {
+            let inp = input(list_mode_c, false, false, true);
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, 1600, 900).with_mode(classic);
+            assert_eq!(tabs.draw_side_panel(&mut ui, &contents, &[]), Some(SidePanelEvent::SummaryMode(SummaryMode::ByItem)));
+            let (list, _, _) = ui.finish();
+            let bg_quads = list.quads.iter().filter(|q| matches!(&q.tex, crate::draw::Tex::Sheet(s) if s.name == "classic_stats_bg")).count();
+            assert_eq!(bg_quads, 4, "4-tile classic stats background");
+        }
+        assert_eq!(tabs.summary_mode(), SummaryMode::ByItem);
+
+        // Click PageGrid -> switches back to Grid page.
+        let grid_btn = tr.rect(lay_stats.page_grid_btn).center();
+        {
+            let inp = input(grid_btn, true, true, false);
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, 1600, 900).with_mode(classic);
+            tabs.draw_side_panel(&mut ui, &contents, &[]);
+        }
+        {
+            let inp = input(grid_btn, false, false, true);
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, 1600, 900).with_mode(classic);
+            tabs.draw_side_panel(&mut ui, &contents, &[]);
+        }
+        assert_eq!(tabs.classic_page(), ClassicSidePage::Grid);
+
+        // Click Close on Grid page at (275, 302) -> closes panel and emits SidePanelEvent::Close.
+        let close_c = tr.rect(lay_grid.close_btn).center();
+        {
+            let inp = input(close_c, true, true, false);
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, 1600, 900).with_mode(classic);
+            tabs.draw_side_panel(&mut ui, &contents, &[]);
+        }
+        {
+            let inp = input(close_c, false, false, true);
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, 1600, 900).with_mode(classic);
+            assert_eq!(tabs.draw_side_panel(&mut ui, &contents, &[]), Some(SidePanelEvent::Close));
+        }
+        assert!(!tabs.is_side_panel_open());
+    }
+
+    #[test]
+    fn classic_stats_page_scrolls_20_line_localized_summary_and_draws_fallback_chrome() {
+        let mut strings = HashMap::new();
+        strings.insert("StatLine0".into(), "+25 to Vitality".into());
+        let assets = Assets::synthetic(Default::default(), vec![box_font()], strings);
+        let mut fonts = Fonts::new(&assets).expect("synthetic font");
+        let classic = UiMode::classic(Rect::new(0., 0., 800., 600.), UiMode::CLASSIC_REF_SIZE);
+
+        let mut tabs = InventoryTabs::new(vec![page(6, 16, 16, "Charms", vec![CellRect::new(0, 0, 10, 6)])]);
+        tabs.set_side_panel_open(true);
+        tabs.set_classic_page(ClassicSidePage::Stats);
+
+        let mut summary = vec![SummaryLine { text: "@StatLine0".into(), kind: SummaryLineKind::Stat }];
+        for i in 1..28 {
+            summary.push(SummaryLine { text: format!("+{i} to All Attributes"), kind: SummaryLineKind::Stat });
+        }
+
+        let lay = tabs.classic_side_panel_layout(&assets, classic).unwrap();
+        assert_eq!(lay.stats_lines, 20);
+        let tr = lay.transform(classic, [800., 600.]);
+        let box_center = tr.rect(lay.stats_box).center();
+
+        // Draw without any DC6 sheets mounted -> clean fallback chrome + scrollbar for 28 > 20 lines.
+        let mut st = UiState::default();
+        let top_list = {
+            let inp = Input { cursor: box_center, ..Default::default() };
+            let mut ui = Ui::new(&assets, &mut fonts, &inp, &mut st, 800, 600).with_mode(classic);
+            tabs.draw_side_panel(&mut ui, &[], &summary);
+            ui.finish().0
+        };
+        assert!(top_list.quads.iter().any(|q| q.tint == SUMMARY_TRACK_COLOR), "scrollbar track drawn");
+        assert!(top_list.quads.iter().any(|q| q.tint == SUMMARY_THUMB_COLOR), "scrollbar thumb drawn");
+
+        // Scroll down with mouse wheel over stats box and verify scroll clamps at 8 (28 - 20).
+        for _ in 0..10 {
+            let inp = Input { cursor: box_center, wheel: -1, ..Default::default() };
+            let mut ui = Ui::new(&assets, &mut fonts, &inp, &mut st, 800, 600).with_mode(classic);
+            tabs.draw_side_panel(&mut ui, &[], &summary);
+            assert!(ui.consumed);
+        }
+        assert!((tabs.summary_scroll - 8.).abs() < 0.01, "clamped at 28 - 20 = 8, got {}", tabs.summary_scroll);
+
+        // Close button at (275, 383) on Stats page works in fallback chrome mode too.
+        let close_c = tr.rect(lay.close_btn).center();
+        {
+            let inp = input(close_c, true, true, false);
+            let mut ui = Ui::new(&assets, &mut fonts, &inp, &mut st, 800, 600).with_mode(classic);
+            tabs.draw_side_panel(&mut ui, &[], &summary);
+        }
+        {
+            let inp = input(close_c, false, false, true);
+            let mut ui = Ui::new(&assets, &mut fonts, &inp, &mut st, 800, 600).with_mode(classic);
+            assert_eq!(tabs.draw_side_panel(&mut ui, &[], &summary), Some(SidePanelEvent::Close));
+        }
+        assert!(!tabs.is_side_panel_open());
+    }
+
+    #[test]
+    fn classic_single_page_tab_icon_dc6_item_sheet_fallback_and_tooltip_height() {
+        let mut h = Harness::new();
+        let classic = UiMode::classic(Rect::new(0., 0., 800., 600.), UiMode::CLASSIC_REF_SIZE);
+        let tab_sheet = Sheet::solid("tab_charms", 24, 24, 3, [210, 180, 95, 255]);
+        h.assets.insert_sheet_for(classic, "PANEL\\invtabs_tab_charms", tab_sheet);
+        h.assets.insert_sheet_for(classic, "PANEL\\custom_charm_icon", Sheet::solid("custom_charm_icon", 28, 28, 1, [90, 200, 240, 255]));
+
+        let mut tabs = InventoryTabs::new(vec![page(6, 16, 16, "Charms", vec![CellRect::new(0, 0, 10, 6)])]);
+        tabs.set_side_panel_open(true);
+        let lay = tabs.classic_side_panel_layout(&h.assets, classic).unwrap();
+        let tr = lay.transform(classic, [800., 600.]);
+        let tab_rect = tr.rect(LRect { x: CLASSIC_INNER_X0 + 1., y: lay.tab_row_y, w: CLASSIC_TAB_W, h: CLASSIC_TAB_H });
+
+        // Single-page PANEL\invtabs_tab_charms renders at (17, 87) in frame 2 (selected); item falls back to ui.sheet().
+        let items = [Item { id: 91, label: "Custom", size: [1, 1], location: Location::Bag { column: 0, row: 0 }, icon: Some("PANEL\\custom_charm_icon") }];
+        let contents = [PageContents::new(6, &items)];
+        let mut st = UiState::default();
+        let inp = Input { cursor: tab_rect.center(), ..Default::default() };
+        let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, 800, 600).with_mode(classic);
+        assert_eq!(tabs.draw_side_panel(&mut ui, &contents, &[]), None);
+        let (list, _, _) = ui.finish();
+
+        let loaded_tab = h.assets.sheet_for(classic, "PANEL\\invtabs_tab_charms").unwrap();
+        let tab_quad = list
+            .quads
+            .iter()
+            .find(|q| matches!(&q.tex, crate::draw::Tex::Sheet(s) if s.name == "tab_charms"))
+            .expect("single-page invtabs_tab_charms DC6 drawn");
+        assert!((tab_quad.dst[0] - tab_rect.x).abs() < 0.01 && (tab_quad.dst[1] - tab_rect.y).abs() < 0.01);
+        assert_eq!(tab_quad.src, loaded_tab.frame_uv(2), "active single-page tab uses selected frame 2");
+        assert!(
+            list.quads.iter().any(|q| matches!(&q.tex, crate::draw::Tex::Sheet(s) if s.name == "custom_charm_icon")),
+            "draw_classic_side_item resolves UI-rooted sheet via resolve_item_icon fallback"
+        );
+
+        // Tooltip drawn by draw_side_tooltip is not double-scaled in Classic mode.
+        let tip_quad = list
+            .quads
+            .iter()
+            .rev()
+            .find(|q| matches!(q.tex, crate::draw::Tex::White) && q.tint == [0., 0., 0., 0.75])
+            .expect("classic tab tooltip backdrop");
+        assert!(tip_quad.dst[3] > 10. && tip_quad.dst[3] < 40., "classic tooltip height={} should not double-scale", tip_quad.dst[3]);
+
+        // Second tab with DC6 sheet stays on frame 0 when idle or hovered, and uses frame 1 when pressed.
+        h.assets.insert_sheet_for(classic, "PANEL\\invtabs_tab_bag2", Sheet::solid("tab_bag2", 24, 24, 3, [120, 180, 120, 255]));
+        let mut multi = InventoryTabs::new(vec![
+            page(6, 16, 16, "Charms", vec![CellRect::new(0, 0, 10, 6)]),
+            page(7, 10, 6, "Bag2", Vec::new()),
+        ]);
+        multi.set_side_panel_open(true);
+        let tab2_rect = tr.rect(LRect { x: CLASSIC_INNER_X0 + 1. + CLASSIC_TAB_W, y: lay.tab_row_y, w: CLASSIC_TAB_W, h: CLASSIC_TAB_H });
+        let loaded_tab2 = h.assets.sheet_for(classic, "PANEL\\invtabs_tab_bag2").unwrap();
+        let mut st = UiState::default();
+        {
+            let inp = Input { cursor: [-1., -1.], ..Default::default() };
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, 800, 600).with_mode(classic);
+            multi.draw_side_panel(&mut ui, &[], &[]);
+            let q = ui.finish().0.quads.into_iter().find(|q| matches!(&q.tex, crate::draw::Tex::Sheet(s) if s.name == "tab_bag2")).unwrap();
+            assert_eq!(q.src, loaded_tab2.frame_uv(0), "unselected idle tab uses frame 0");
+        }
+        {
+            let inp = Input { cursor: tab2_rect.center(), ..Default::default() };
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, 800, 600).with_mode(classic);
+            multi.draw_side_panel(&mut ui, &[], &[]);
+            let q = ui.finish().0.quads.into_iter().find(|q| matches!(&q.tex, crate::draw::Tex::Sheet(s) if s.name == "tab_bag2")).unwrap();
+            assert_eq!(q.src, loaded_tab2.frame_uv(0), "unselected hovered tab stays on frame 0");
+        }
+        {
+            let inp = Input { cursor: tab2_rect.center(), pressed: true, down: true, ..Default::default() };
+            let mut ui = Ui::new(&h.assets, &mut h.fonts, &inp, &mut st, 800, 600).with_mode(classic);
+            multi.draw_side_panel(&mut ui, &[], &[]);
+            let q = ui.finish().0.quads.into_iter().find(|q| matches!(&q.tex, crate::draw::Tex::Sheet(s) if s.name == "tab_bag2")).unwrap();
+            assert_eq!(q.src, loaded_tab2.frame_uv(1), "unselected pressed tab uses frame 1");
+        }
     }
 }

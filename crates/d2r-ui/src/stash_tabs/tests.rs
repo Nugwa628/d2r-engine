@@ -745,13 +745,13 @@ fn seven_tab_multipage_discovery_cube_visibility_and_normalization() {
 
     assert!(layout.advanced_tab(2).unwrap().pages[0].overlay.is_none());
     assert!(layout.advanced_tab(3).unwrap().pages[0].overlay.is_none());
-    assert_eq!(layout.advanced_tab(3).unwrap().pages[1].overlay.as_ref().map(|o| o.sheet.as_str()), Some("ov_mat"));
+    assert_eq!(layout.advanced_tab(3).unwrap().pages[1].overlay.as_ref().map(|o| o.tiles[0].sheet.as_str()), Some("ov_mat"));
     assert_eq!(layout.advanced_tab(3).unwrap().selectors.len(), 2);
     assert_eq!(layout.advanced_tab(3).unwrap().selectors[0].label.as_ref().map(|(_, t, _)| t.as_str()), Some("Standard"));
     assert_eq!(layout.advanced_tab(3).unwrap().selectors[1].label.as_ref().map(|(_, t, _)| t.as_str()), Some("Extended"));
     assert!(layout.advanced_tab(4).unwrap().pages[0].overlay.is_none());
-    assert_eq!(layout.advanced_tab(5).unwrap().pages[0].overlay.as_ref().map(|o| o.sheet.as_str()), Some("ov_relics"));
-    assert_eq!(layout.advanced_tab(6).unwrap().pages[0].overlay.as_ref().map(|o| o.sheet.as_str()), Some("ov_orbs"));
+    assert_eq!(layout.advanced_tab(5).unwrap().pages[0].overlay.as_ref().map(|o| o.tiles[0].sheet.as_str()), Some("ov_relics"));
+    assert_eq!(layout.advanced_tab(6).unwrap().pages[0].overlay.as_ref().map(|o| o.tiles[0].sheet.as_str()), Some("ov_orbs"));
 
     assert!(layout.advanced_tab(2).unwrap().pages[0].show_cube);
     assert!(layout.advanced_tab(3).unwrap().pages[0].show_cube);
@@ -795,13 +795,13 @@ fn seven_tab_multipage_discovery_cube_visibility_and_normalization() {
 
     let base_bg = stash_layout.background.as_ref();
     tabs.select(PERSONAL);
-    assert_eq!(tabs.background(base_bg).unwrap().sheet, "bg_personal");
+    assert_eq!(tabs.background(base_bg).unwrap().sheet(), "bg_personal");
     tabs.select(4);
-    assert_eq!(tabs.background(base_bg).unwrap().sheet, "bg_runes");
+    assert_eq!(tabs.background(base_bg).unwrap().sheet(), "bg_runes");
     tabs.select(5);
-    assert_eq!(tabs.background(base_bg).unwrap().sheet, "bg_runes");
+    assert_eq!(tabs.background(base_bg).unwrap().sheet(), "bg_runes");
     tabs.select(6);
-    assert_eq!(tabs.background(base_bg).unwrap().sheet, "bg_runes");
+    assert_eq!(tabs.background(base_bg).unwrap().sheet(), "bg_runes");
 }
 
 #[test]
@@ -1150,4 +1150,614 @@ fn embedded_stash_cube_cells_scaled_grid_items_and_transmute_button() {
     assert!(quads.iter().any(|q| same_sheet(q, "cube_cover")));
     assert!(!quads.iter().any(|q| same_sheet(q, "cube_cells")));
     assert!(!quads.iter().any(|q| same_sheet(q, "gem_item")));
+}
+
+fn classic_sd_profile() -> Profile {
+    Profile::from_value(serde_json::json!({
+        "LeftPanelAnchor": { "x": 0.5, "y": 0.5 },
+        "ItemCellSize": { "x": 29, "y": 29 }
+    }))
+}
+
+fn classic_base_tree() -> Value {
+    serde_json::json!({
+        "type": "BankPanel",
+        "name": "BankOriginalLayout",
+        "fields": { "rect": { "x": -320, "y": -240, "width": 320, "height": 432 }, "anchor": "$LeftPanelAnchor" },
+        "children": [
+            { "type": "ClickCatcherWidget", "name": "click_catcher", "fields": { "rect": { "width": 320, "height": 432 } } },
+            { "type": "GridImageWidget", "name": "background", "fields": { "filename": "PANEL\\bank", "frames": 4, "rows": 2 } },
+            { "type": "TextBoxWidget", "name": "gold_amount", "fields": { "rect": { "x": 165, "y": 220 } } },
+            { "type": "ButtonWidget", "name": "gold_withdraw", "fields": { "rect": { "x": 75, "y": 218 }, "filename": "PANEL\\goldcoinbtn", "onClickMessage": "BankPanelMessage:Withdraw" } },
+            { "type": "ButtonWidget", "name": "close", "fields": { "rect": { "x": 275, "y": 383 }, "filename": "PANEL\\buysellbtn", "normalFrame": 10, "pressedFrame": 11, "onClickMessage": "BankPanelMessage:Close" } },
+            { "type": "InventoryGridWidget", "name": "grid", "fields": { "rect": { "x": 74, "y": 273 }, "cellCount": { "x": 6, "y": 4 }, "cellSize": "$ItemCellSize", "gemSocketFilename": "PANEL\\gemsocket" } }
+        ]
+    })
+}
+
+fn classic_seven_tab_tree() -> Value {
+    let slot = |code: &str, x: i32, y: i32, w: i32, h: i32| {
+        serde_json::json!({
+            "type": "AdvancedStashSlotWidget",
+            "name": code,
+            "fields": { "itemCode": code, "rect": { "x": x, "y": y, "width": w, "height": h } }
+        })
+    };
+    let tile = |name: &str, sheet: &str, x: i32, y: i32| {
+        serde_json::json!({
+            "type": "ImageWidget",
+            "name": name,
+            "fields": { "rect": { "x": x, "y": y }, "filename": sheet, "visible": false }
+        })
+    };
+    let selector = |name: &str, label: &str| {
+        serde_json::json!({
+            "type": "ImageWidget",
+            "name": name,
+            "fields": { "rect": { "x": 25, "y": 350, "width": 72, "height": 56 }, "filename": "PANEL\\extra_sel", "visible": false },
+            "children": [
+                {
+                    "type": "TextBoxWidget",
+                    "name": format!("{name}_text"),
+                    "fields": {
+                        "text": label,
+                        "rect": { "x": 0, "y": 2, "width": 72, "height": 18 },
+                        "style": { "fontColor": "$PanelTitleColor", "pointSize": "$MediumFontSize", "alignment": { "h": "center", "v": "center" }, "dropShadow": "$DefaultDropShadow" }
+                    }
+                },
+                {
+                    "type": "ButtonWidget",
+                    "name": format!("{name}_l"),
+                    "fields": {
+                        "rect": { "x": 4, "y": 22, "width": 32, "height": 32 },
+                        "filename": "PANEL\\buysellbtn",
+                        "normalFrame": 12,
+                        "pressedFrame": 13,
+                        "onClickMessage": "PanelManager:OpenPanel:test/MaterialsSubPages"
+                    }
+                },
+                {
+                    "type": "ButtonWidget",
+                    "name": format!("{name}_r"),
+                    "fields": {
+                        "rect": { "x": 36, "y": 22, "width": 32, "height": 32 },
+                        "filename": "PANEL\\buysellbtn",
+                        "normalFrame": 14,
+                        "pressedFrame": 15,
+                        "onClickMessage": "PanelManager:OpenPanel:test/MaterialsSubPages"
+                    }
+                }
+            ]
+        })
+    };
+    let basic = serde_json::json!({
+        "type": "Widget",
+        "name": "basicstash_container",
+        "children": [
+            { "type": "TextBoxWidget", "name": "gold_amount", "fields": { "rect": { "x": 40, "y": 358 } } },
+            { "type": "ButtonWidget", "name": "gold_withdraw", "fields": { "rect": { "x": 15, "y": 357 }, "filename": "PANEL\\goldcoinbtn", "onClickMessage": "BankPanelMessage:Withdraw" } },
+            { "type": "InventoryGridWidget", "name": "grid", "fields": { "rect": { "x": 15, "y": 63 }, "cellCount": { "x": 10, "y": 10 }, "cellSize": "$ItemCellSize", "gemSocketFilename": "PANEL\\gemsocket" } },
+            {
+                "type": "Widget",
+                "name": "SharedStashTabContainer",
+                "children": [
+                    {
+                        "type": "Widget",
+                        "name": "StashNavigation",
+                        "fields": { "rect": { "x": 15, "y": 385, "width": 164, "height": 32 } },
+                        "children": [
+                            { "type": "ButtonWidget", "name": "StashLeftArrow", "fields": { "rect": { "x": 0, "y": 0, "width": 32, "height": 32 }, "filename": "PANEL\\buysellbtn", "normalFrame": 12, "pressedFrame": 13, "onClickMessage": "BankPanelMessage:SharedStashLeft" } },
+                            { "type": "TextBoxWidget", "name": "CurrentSharedStashText", "fields": { "text": "Page %u / %u", "rect": { "x": 42, "y": 5, "width": 105, "height": 23 }, "style": { "alignment": { "h": "center", "v": "center" } } } },
+                            { "type": "ButtonWidget", "name": "StashRightArrow", "fields": { "rect": { "x": 153, "y": 0, "width": 32, "height": 32 }, "filename": "PANEL\\buysellbtn", "normalFrame": 14, "pressedFrame": 15, "onClickMessage": "BankPanelMessage:SharedStashRight" } }
+                        ]
+                    }
+                ]
+            }
+        ]
+    });
+    let cube = serde_json::json!({
+        "type": "Widget",
+        "name": "advancedstash_horadriccube",
+        "children": [
+            { "type": "ImageWidget", "name": "horadriccube_cells", "fields": { "rect": { "x": 116, "y": 223 }, "filename": "PANEL\\stash_cubecells" } },
+            { "type": "InventoryGridWidget", "name": "horadriccube_grid", "fields": { "rect": { "x": 119, "y": 249, "scale": 0.2759 }, "cellCount": { "x": 10, "y": 8 }, "cellSize": "$ItemCellSize", "gemSocketFilename": "PANEL\\gemsocket" } },
+            { "type": "ButtonWidget", "name": "convert", "fields": { "rect": { "x": 143, "y": 355 }, "filename": "PANEL\\miniconvert", "tooltipString": "Transmute", "onClickMessage": "BankPanelMessage:Convert" } },
+            { "type": "ImageWidget", "name": "horadriccube_cover", "fields": { "rect": { "x": 116, "y": 223 }, "filename": "PANEL\\stash_cubecover" } }
+        ]
+    });
+    let bank_tabs = serde_json::json!({
+        "type": "TabBarWidget",
+        "name": "BankTabs",
+        "fields": {
+            "tabCount": 7,
+            "filename": "PANEL\\stash_tabs",
+            "inactiveFrames": [0, 1, 2, 3, 4, 5, 6],
+            "activeFrames": [7, 8, 9, 10, 11, 12, 13],
+            "disabledFrames": [-1, 1, 2, 3, 4, 5, 6],
+            "textStrings": ["", "", "", "", "", "", ""],
+            "activeTextColor": { "r": 0, "g": 0, "b": 0, "a": 0 },
+            "inactiveTextColor": { "r": 0, "g": 0, "b": 0, "a": 0 },
+            "tabSize": { "x": 44, "y": 24 },
+            "tabPadding": { "x": 1, "y": 0 },
+            "onSwitchTabMessage": "BankPanelMessage:SelectTab"
+        }
+    });
+    let children = vec![
+        serde_json::json!({ "type": "ClickCatcherWidget", "name": "click_catcher" }),
+        serde_json::json!({ "type": "GridImageWidget", "name": "background", "fields": { "filename": "PANEL\\expandedstash" } }),
+        serde_json::json!({ "type": "ButtonWidget", "name": "close", "fields": { "rect": { "x": 272, "y": 384 } } }),
+        bank_tabs,
+        basic,
+        serde_json::json!({
+            "type": "Widget",
+            "name": "advancedstash_gems",
+            "children": [slot("gcw", 31, 63, 28, 28), slot("gfw", 31, 91, 28, 28), slot("gcr", 89, 63, 28, 28)]
+        }),
+        tile("extra_mat_bg_0", "PANEL\\extra_mat_bg_0", 24, 62),
+        tile("extra_mat_bg_1", "PANEL\\extra_mat_bg_1", 280, 62),
+        serde_json::json!({
+            "type": "Widget",
+            "name": "advancedstash_materials",
+            "children": [
+                slot("rvs", 28, 171, 28, 28),
+                slot("rvl", 56, 171, 28, 28),
+                slot("toa", 148, 171, 28, 28),
+                slot("o01", 31, 63, 28, 28),
+                slot("q_q", 60, 63, 28, 28)
+            ]
+        }),
+        tile("extra_tab5_bg_0", "PANEL\\extra_tab5_bg_0", 24, 61),
+        tile("extra_tab5_bg_1", "PANEL\\extra_tab5_bg_1", 280, 61),
+        tile("extra_tab5_bg_2", "PANEL\\extra_tab5_bg_2", 24, 317),
+        tile("extra_tab5_bg_3", "PANEL\\extra_tab5_bg_3", 280, 317),
+        tile("extra_tab6_bg_0", "PANEL\\extra_tab6_bg_0", 24, 61),
+        tile("extra_tab6_bg_1", "PANEL\\extra_tab6_bg_1", 280, 61),
+        tile("extra_tab6_bg_2", "PANEL\\extra_tab6_bg_2", 24, 317),
+        tile("extra_tab6_bg_3", "PANEL\\extra_tab6_bg_3", 280, 317),
+        serde_json::json!({
+            "type": "Widget",
+            "name": "advancedstash_runes",
+            "children": [
+                slot("r01", 31, 63, 28, 28),
+                slot("r02", 60, 63, 28, 28),
+                slot("e01", 24, 63, 28, 28),
+                slot("!_b", 51, 63, 28, 57),
+                slot("s01", 125, 255, 28, 57),
+                slot("c01", 24, 63, 28, 28),
+                slot("x_y", 51, 63, 28, 28),
+                slot("c02", 125, 255, 28, 28)
+            ]
+        }),
+        selector("extra_sel_primary", "STANDARD"),
+        selector("extra_sel_secondary", "EXTENDED"),
+        cube,
+    ];
+    serde_json::json!({
+        "basedOn": "BankOriginalLayout.json",
+        "type": "BankPanel",
+        "name": "BankExpansionLayout",
+        "fields": {
+            "backgroundFile": [
+                "PANEL\\expandedstash",
+                "PANEL\\additionalstash",
+                "PANEL\\stash_gems",
+                "PANEL\\stash_materials",
+                "PANEL\\stash_runes"
+            ]
+        },
+        "children": children
+    })
+}
+
+fn classic_test_assets(mode: UiMode, misc_tsv: Option<&str>) -> Assets {
+    use crate::assets::{Files, Sheet, FONT_EXOCET, LAYOUTS, PROFILE_HD, PROFILE_SD};
+    use crate::stash_panel::{CLASSIC_SD_FILE, EXPANSION_SD_FILE};
+
+    struct MemFiles(HashMap<String, Vec<u8>>);
+    impl Files for MemFiles {
+        fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+            self.0.get(rel).cloned().ok_or_else(|| format!("missing {rel}"))
+        }
+    }
+
+    let mut files = HashMap::new();
+    files.insert(PROFILE_HD.into(), b"{}".to_vec());
+    files.insert(
+        PROFILE_SD.into(),
+        serde_json::to_vec(&serde_json::json!({
+            "LeftPanelAnchor": { "x": 0.5, "y": 0.5 },
+            "ItemCellSize": { "x": 29, "y": 29 }
+        }))
+        .unwrap(),
+    );
+    files.insert(FONT_EXOCET.into(), crate::search_list::test_support::box_font());
+    files.insert(format!("{LAYOUTS}{CLASSIC_SD_FILE}"), serde_json::to_vec(&classic_base_tree()).unwrap());
+    files.insert(format!("{LAYOUTS}{EXPANSION_SD_FILE}"), serde_json::to_vec(&classic_seven_tab_tree()).unwrap());
+    if let Some(tsv) = misc_tsv {
+        files.insert(crate::merchant_prices::MISC.into(), tsv.as_bytes().to_vec());
+    }
+    let assets = Assets::load(Box::new(MemFiles(files))).unwrap();
+    let grid_bg = |name: &str| {
+        let mut s = Sheet::solid(name, 256, 256, 4, [255, 255, 255, 255]);
+        s.frame_rects = vec![[0, 0, 256, 256], [256, 0, 64, 256], [0, 0, 256, 176], [256, 0, 64, 176]];
+        s
+    };
+    for name in ["PANEL\\expandedstash", "PANEL\\additionalstash", "PANEL\\stash_gems", "PANEL\\stash_materials", "PANEL\\stash_runes"] {
+        assets.insert_sheet_for(mode, name, grid_bg(name));
+    }
+    for (name, w, h, frames) in [
+        ("PANEL\\stash_tabs", 44, 24, 14),
+        ("PANEL\\goldcoinbtn", 20, 18, 2),
+        ("PANEL\\buysellbtn", 32, 32, 25),
+        ("PANEL\\extra_sel", 72, 56, 1),
+        ("PANEL\\extra_mat_bg_0", 256, 143, 1),
+        ("PANEL\\extra_mat_bg_1", 17, 143, 1),
+        ("PANEL\\extra_tab5_bg_0", 256, 256, 1),
+        ("PANEL\\extra_tab5_bg_1", 17, 256, 1),
+        ("PANEL\\extra_tab5_bg_2", 256, 93, 1),
+        ("PANEL\\extra_tab5_bg_3", 17, 93, 1),
+        ("PANEL\\extra_tab6_bg_0", 256, 256, 1),
+        ("PANEL\\extra_tab6_bg_1", 17, 256, 1),
+        ("PANEL\\extra_tab6_bg_2", 256, 93, 1),
+        ("PANEL\\extra_tab6_bg_3", 17, 93, 1),
+        ("PANEL\\stash_cubecells", 87, 116, 1),
+        ("PANEL\\stash_cubecover", 87, 116, 1),
+        ("PANEL\\miniconvert", 32, 32, 2),
+        ("data/global/items/invgem.dc6", 28, 28, 1),
+        ("data/global/items/invshrine.dc6", 28, 56, 1),
+    ] {
+        assets.insert_sheet_for(mode, name, Sheet::solid(name, w, h, frames, [255, 255, 255, 255]));
+    }
+    assets
+}
+
+#[test]
+fn overlay_backdrop_groups_single_hd_and_multi_tile_classic_siblings() {
+    use crate::inventory_layout::{merge_widget, PanelBackground, Variant};
+
+    let hd_layout = StashTabsLayout::from_tree(&seven_tab_multipage_tree(), &Profile::default()).unwrap();
+    let hd_mat_ov = hd_layout.advanced_tab(3).unwrap().pages[1].overlay.as_ref().unwrap();
+    assert_eq!(hd_mat_ov.tiles.len(), 1);
+    assert_eq!(hd_mat_ov.tiles[0].sheet, "ov_mat");
+
+    let merged = merge_widget(&classic_base_tree(), &classic_seven_tab_tree());
+    let profile = classic_sd_profile();
+    let mut layout = StashTabsLayout::from_tree(&merged, &profile).unwrap();
+
+    // All 5 advanced tabs (2..=6) + Personal (0) + Shared (1) + Materials sub-page 1 = 8 classic views.
+    assert_eq!(layout.advanced.iter().map(|&(t, _)| t).collect::<Vec<_>>(), [2, 3, 4, 5, 6]);
+    assert_eq!(layout.sub_page_count(2), 1);
+    assert_eq!(layout.sub_page_count(3), 2);
+    assert_eq!(layout.sub_page_count(4), 1);
+    assert_eq!(layout.sub_page_count(5), 1);
+    assert_eq!(layout.sub_page_count(6), 1);
+
+    let mat_ov = layout.advanced_tab(3).unwrap().pages[1].overlay.as_ref().expect("2-tile materials overlay");
+    assert_eq!(mat_ov.tiles.len(), 2);
+    assert_eq!((mat_ov.tiles[0].at, mat_ov.tiles[0].sheet.as_str()), ([24., 62.], "PANEL\\extra_mat_bg_0"));
+    assert_eq!((mat_ov.tiles[1].at, mat_ov.tiles[1].sheet.as_str()), ([280., 62.], "PANEL\\extra_mat_bg_1"));
+
+    let tab5_ov = layout.advanced_tab(5).unwrap().pages[0].overlay.as_ref().expect("4-tile tab 5 overlay");
+    assert_eq!(tab5_ov.tiles.len(), 4);
+    assert_eq!(
+        tab5_ov.tiles.iter().map(|t| (t.at, t.sheet.as_str())).collect::<Vec<_>>(),
+        vec![
+            ([24., 61.], "PANEL\\extra_tab5_bg_0"),
+            ([280., 61.], "PANEL\\extra_tab5_bg_1"),
+            ([24., 317.], "PANEL\\extra_tab5_bg_2"),
+            ([280., 317.], "PANEL\\extra_tab5_bg_3"),
+        ]
+    );
+    let tab6_ov = layout.advanced_tab(6).unwrap().pages[0].overlay.as_ref().expect("4-tile tab 6 overlay");
+    assert_eq!(tab6_ov.tiles.len(), 4);
+    assert_eq!(tab6_ov.tiles[3].sheet, "PANEL\\extra_tab6_bg_3");
+
+    // 1x2 vertical slot dimensions preserved and `_` -> `@` code normalization works on classic slots.
+    let tall_slot = layout.page_slots(5, 0).iter().find(|s| s.code == "!_b").expect("1x2 slot");
+    assert_eq!((tall_slot.rect.w, tall_slot.rect.h), (28., 57.));
+    let table: HashSet<&str> = ["q@q", "!@b", "x_y"].into_iter().collect();
+    layout.normalize_codes(|c| table.contains(c.to_ascii_lowercase().as_str()));
+    assert_eq!(layout.tab_for_code("q@q"), Some(3));
+    assert_eq!(layout.tab_for_code("!@B"), Some(5));
+    assert_eq!(layout.tab_for_code("x_y"), Some(6));
+
+    // Cube plinth visibility on classic 10x8 cube at scale 0.2759.
+    assert!(layout.advanced_tab(2).unwrap().pages[0].show_cube);
+    assert!(layout.advanced_tab(3).unwrap().pages[0].show_cube);
+    assert!(layout.advanced_tab(3).unwrap().pages[1].show_cube);
+    assert!(layout.advanced_tab(4).unwrap().pages[0].show_cube);
+    assert!(!layout.advanced_tab(5).unwrap().pages[0].show_cube);
+    assert!(!layout.advanced_tab(6).unwrap().pages[0].show_cube);
+
+    // Classic sub-page selector arrows keep their buysellbtn frames 12/13 & 14/15.
+    let sels = &layout.advanced_tab(3).unwrap().selectors;
+    assert_eq!(sels.len(), 2);
+    assert_eq!(sels[0].rect, LRect { x: 25., y: 350., w: 72., h: 56. });
+    assert_eq!(sels[0].buttons[0].frames, Frames { normal: 12, hovered: 12, pressed: 13, disabled: 12 });
+    assert_eq!(sels[0].buttons[1].frames, Frames { normal: 14, hovered: 14, pressed: 15, disabled: 14 });
+
+    // Classic GridImageWidget background swaps sheets across tabs while preserving 4-tile grid metadata.
+    let stash_layout = StashLayout::from_tree(&merged, &profile, Variant::Expansion).unwrap();
+    let mut tabs = StashTabs::default();
+    tabs.load(|| merged.clone(), &profile);
+    tabs.set_caps(StashCaps { shared_pages: 3, advanced: Some(vec![]), shared_gold: None, cube: true });
+    for (tab, want) in [
+        (PERSONAL, "PANEL\\expandedstash"),
+        (SHARED, "PANEL\\additionalstash"),
+        (2, "PANEL\\stash_gems"),
+        (3, "PANEL\\stash_materials"),
+        (4, "PANEL\\stash_runes"),
+        (5, "PANEL\\stash_runes"),
+        (6, "PANEL\\stash_runes"),
+    ] {
+        assert!(tabs.select(tab));
+        assert!(matches!(
+            tabs.background(stash_layout.background.as_ref()),
+            Some(PanelBackground::Grid(ref g)) if g.sheet == want && g.frames == 4 && g.rows == 2
+        ));
+    }
+}
+
+#[test]
+fn classic_slotted_tabs_icons_counts_subpage_selector_and_hit_testing() {
+    use crate::draw::{Rect, Tex};
+    use crate::inventory::Inventory;
+    use crate::inventory_layout::Variant;
+    use crate::stash_panel::{StashFrame, StashPanel};
+    use crate::text::Fonts;
+    use crate::ui::{Input, UiState};
+
+    let mode = UiMode::classic(Rect::new(240., 0., 1440., 1080.), UiMode::CLASSIC_REF_SIZE);
+    let misc_tsv = "name\tcode\nSigil\tq@q\nSignet\t!@b\n";
+    let assets = classic_test_assets(mode, Some(misc_tsv));
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let mut state = UiState::default();
+    let stash_layout = StashLayout::load_for(&assets, Variant::Expansion, mode).unwrap();
+    let transform = stash_layout.transform_in_mode(mode, [1920., 1080.]);
+    let pt = |r: LRect| transform.rect(r).center();
+    let inv = Inventory { size: [10, 10], equipment: &[], items: &[] };
+    let frame = StashFrame { stash: &inv, gold_bank: None, carried: None, inventory: None };
+
+    let mut panel = StashPanel::default();
+    panel.ensure_expansion_tabs_loaded_for(&assets, mode);
+    assert!(panel.tabs.layout_has_material_slot("q@q"));
+    assert!(panel.tabs.layout_has_material_slot("!@b"));
+
+    panel.set_open(true);
+    panel.tabs.set_caps(StashCaps {
+        shared_pages: 3,
+        advanced: Some(vec![
+            AdvancedCount { code: "rvs".into(), count: 0, icon: Some("invgem".into()) },
+            AdvancedCount { code: "rvl".into(), count: 14, icon: Some("invgem".into()) },
+            AdvancedCount { code: "q@q".into(), count: 7, icon: Some("items/invgem".into()) },
+            AdvancedCount { code: "e01".into(), count: 3, icon: Some("invshrine".into()) },
+            AdvancedCount { code: "!@b".into(), count: 5, icon: Some("data/global/items/invshrine.dc6".into()) },
+        ]),
+        shared_gold: None,
+        cube: false,
+    });
+
+    let mut step = |panel: &mut StashPanel, confirmed, cursor, press: Option<bool>, ctrl: bool| -> Vec<crate::draw::Quad> {
+        let input = match press {
+            Some(pressed) => Input { cursor, pressed, down: pressed, released: !pressed, ..Default::default() },
+            None => Input { cursor, ..Default::default() },
+        };
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080).with_mode(mode);
+        let _ = panel.draw_confirmed(&mut ui, &stash_layout, &frame, confirmed, ctrl, false);
+        ui.finish().0.quads
+    };
+    let has_dc6 = |quads: &[crate::draw::Quad], name: &str| {
+        let target = assets.sheet_for(mode, name).unwrap();
+        quads.iter().any(|q| matches!(&q.tex, Tex::Sheet(s) if std::sync::Arc::ptr_eq(s, &target)))
+    };
+
+    // Materials sub-page 0: count 0 dimmed, count 14 bright + glyphs, hover + Ctrl+click works in Classic coordinates.
+    assert!(panel.tabs.select(3));
+    let rvs_rect = LRect { x: 28., y: 171., w: 28., h: 28. };
+    let rvl_rect = LRect { x: 56., y: 171., w: 28., h: 28. };
+    let quads = step(&mut panel, Some((3, 0)), pt(rvl_rect), None, false);
+    assert_eq!(panel.hovered_slot(), Some(("rvl", transform.rect(rvl_rect))));
+    let gem_sheet = assets.item_icon_for(mode, "invgem").unwrap();
+    let gem_quads: Vec<_> = quads.iter().filter(|q| matches!(&q.tex, Tex::Sheet(s) if std::sync::Arc::ptr_eq(s, &gem_sheet))).collect();
+    assert_eq!(gem_quads.len(), 2);
+    assert_eq!(gem_quads[0].tint, [0.35, 0.35, 0.35, 0.6], "count 0 draws dimmed");
+    assert_eq!(gem_quads[1].tint, [1., 1., 1., 1.], "count >= 1 draws bright");
+    assert!(quads.iter().any(|q| matches!(q.tex, Tex::Glyphs)), "classic stack count + selector label emit glyphs");
+    assert!(!has_dc6(&quads, "PANEL\\extra_mat_bg_0") && !has_dc6(&quads, "PANEL\\extra_mat_bg_1"));
+    assert!(has_dc6(&quads, "PANEL\\extra_sel"));
+
+    for pressed in [true, false] {
+        step(&mut panel, Some((3, 0)), pt(rvs_rect), Some(pressed), true);
+    }
+    assert_eq!(panel.take_advanced_click(), Some(AdvancedClick { tab: 3, code: "rvs".into(), ctrl: true, shift: false }));
+    assert!(panel.take_advanced_drop_click());
+
+    // Selector right arrow at (25+36, 350+22) switches Materials sub-page 0 -> 1 without firing drop click.
+    let right_arrow = LRect { x: 25. + 36., y: 350. + 22., w: 32., h: 32. };
+    let left_arrow = LRect { x: 25. + 4., y: 350. + 22., w: 32., h: 32. };
+    for pressed in [true, false] {
+        step(&mut panel, Some((3, 0)), pt(right_arrow), Some(pressed), false);
+    }
+    assert_eq!(panel.tabs.sub_page(3), 1);
+    assert!(!panel.take_advanced_drop_click());
+
+    // Sub-page 1 draws both tiles of the 2-tile overlay and hit-tests normalized `q@q` slot.
+    let qq_rect = LRect { x: 60., y: 63., w: 28., h: 28. };
+    let quads = step(&mut panel, Some((3, 0)), pt(qq_rect), None, false);
+    assert!(has_dc6(&quads, "PANEL\\extra_mat_bg_0") && has_dc6(&quads, "PANEL\\extra_mat_bg_1"));
+    assert_eq!(panel.hovered_slot(), Some(("q@q", transform.rect(qq_rect))));
+
+    // Selector left arrow wraps sub-page 1 -> 0.
+    for pressed in [true, false] {
+        step(&mut panel, Some((3, 0)), pt(left_arrow), Some(pressed), false);
+    }
+    assert_eq!(panel.tabs.sub_page(3), 0);
+
+    // Tab 5 draws all 4 tiles of its 2x2 overlay, hides cube, and fits 1x2 classic DC6 into both 1x1 and 1x2 slots.
+    assert!(panel.tabs.select(5));
+    let tall_slot = LRect { x: 51., y: 63., w: 28., h: 57. };
+    let sq_slot = LRect { x: 24., y: 63., w: 28., h: 28. };
+    let quads = step(&mut panel, Some((5, 0)), pt(tall_slot), None, false);
+    for tile_name in ["PANEL\\extra_tab5_bg_0", "PANEL\\extra_tab5_bg_1", "PANEL\\extra_tab5_bg_2", "PANEL\\extra_tab5_bg_3"] {
+        assert!(has_dc6(&quads, tile_name), "missing 4-tile overlay piece {tile_name}");
+    }
+    assert!(!has_dc6(&quads, "PANEL\\stash_cubecover") && !has_dc6(&quads, "PANEL\\miniconvert"));
+    assert_eq!(panel.hovered_slot(), Some(("!@b", transform.rect(tall_slot))));
+
+    let shrine_sheet = assets.item_icon_for(mode, "invshrine").unwrap();
+    let shrine_quads: Vec<_> = quads.iter().filter(|q| matches!(&q.tex, Tex::Sheet(s) if std::sync::Arc::ptr_eq(s, &shrine_sheet))).collect();
+    assert_eq!(shrine_quads.len(), 2);
+    let sq_screen = transform.rect(sq_slot);
+    let tall_screen = transform.rect(tall_slot);
+    assert!((shrine_quads[0].dst[3] - sq_screen.h).abs() < 0.05 && (shrine_quads[0].dst[2] - sq_screen.w * 0.5).abs() < 0.05);
+    assert!(shrine_quads[1].dst[2] <= tall_screen.w + 0.05 && shrine_quads[1].dst[3] <= tall_screen.h + 0.05);
+}
+
+#[test]
+fn classic_embedded_10x8_horadric_cube_scaled_grid_icons_and_convert() {
+    use crate::draw::{Rect, Tex};
+    use crate::horadric_cube_panel::{CubeCursorPlace, CubeEvent, CubeMove, CubePlace};
+    use crate::inventory::{Inventory, Item, ItemVisuals, Location, ServerCursor};
+    use crate::inventory_layout::Variant;
+    use crate::stash_panel::{EmbeddedCubeFrame, StashFrame, StashPanel};
+    use crate::text::Fonts;
+    use crate::ui::{Input, UiState};
+
+    let mode = UiMode::classic(Rect::new(240., 0., 1440., 1080.), UiMode::CLASSIC_REF_SIZE);
+    let assets = classic_test_assets(mode, None);
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let mut state = UiState::default();
+    let stash_layout = StashLayout::load_for(&assets, Variant::Expansion, mode).unwrap();
+    let transform = stash_layout.transform_in_mode(mode, [1920., 1080.]);
+
+    let mut panel = StashPanel::default();
+    panel.ensure_expansion_tabs_loaded_for(&assets, mode);
+    panel.set_open(true);
+    panel.tabs.set_caps(StashCaps { shared_pages: 3, advanced: Some(vec![]), shared_gold: None, cube: true });
+    assert!(panel.tabs.select(2));
+
+    let cube_grid = panel.tabs.active_cube_grid().expect("classic 10x8 embedded cube grid");
+    assert_eq!((cube_grid.origin, cube_grid.cells), ([119., 249.], [10, 8]));
+    assert!((cube_grid.scale - 0.2759).abs() < 1e-6);
+    assert!((cube_grid.cell[0] - 29. * 0.2759).abs() < 1e-4 && (cube_grid.cell[1] - 29. * 0.2759).abs() < 1e-4);
+
+    let inv = Inventory { size: [10, 10], equipment: &[], items: &[] };
+    let frame = StashFrame { stash: &inv, gold_bank: None, carried: None, inventory: None };
+    let cube_items = [
+        Item { id: 401, label: "Gem", size: [1, 1], location: Location::Bag { column: 0, row: 0 }, icon: Some("invgem") },
+        Item { id: 402, label: "Shrine", size: [1, 1], location: Location::Bag { column: 9, row: 7 }, icon: Some("invshrine") },
+    ];
+    let cube_inv = Inventory { size: [10, 8], equipment: &[], items: &cube_items };
+    let visuals = ItemVisuals::default();
+
+    let cell_center = |col: u8, row: u8| transform.rect(cube_grid.footprint(col, row, [1, 1])).center();
+    let convert_center = transform.rect(LRect { x: 143., y: 355., w: 32., h: 32. }).center();
+    let same_dc6 = |q: &crate::draw::Quad, name: &str| {
+        let target = assets.sheet_for(mode, name).unwrap();
+        matches!(&q.tex, Tex::Sheet(s) if std::sync::Arc::ptr_eq(s, &target))
+    };
+
+    // Hovering (9, 7) draws cube_cells before aspect-fitted classic DC6 icons, hides cover, and keeps disabled 2-frame miniconvert on frame 0.
+    let cube_frame = EmbeddedCubeFrame { cube: &cube_inv, carried: None, transmute_ready: false, red_items: &[], item_visuals: &visuals };
+    let hover_input = Input { cursor: cell_center(9, 7), ..Default::default() };
+    let mut ui = Ui::new(&assets, &mut fonts, &hover_input, &mut state, 1920, 1080).with_mode(mode);
+    let _ = panel.draw_confirmed_with_cube(&mut ui, &stash_layout, &frame, Some(&cube_frame), Some((2, 0)), false, false);
+    let quads = ui.finish().0.quads;
+
+    let cells_pos = quads.iter().position(|q| same_dc6(q, "PANEL\\stash_cubecells")).expect("classic cube_cells drawn");
+    let gem_sheet = assets.item_icon_for(mode, "invgem").unwrap();
+    let shrine_sheet = assets.item_icon_for(mode, "invshrine").unwrap();
+    let gem_pos = quads.iter().position(|q| matches!(&q.tex, Tex::Sheet(s) if std::sync::Arc::ptr_eq(s, &gem_sheet))).expect("classic gem drawn");
+    let shrine_pos = quads.iter().position(|q| matches!(&q.tex, Tex::Sheet(s) if std::sync::Arc::ptr_eq(s, &shrine_sheet))).expect("classic tall item drawn");
+    assert!(cells_pos < gem_pos && cells_pos < shrine_pos);
+    assert!(!quads.iter().any(|q| same_dc6(q, "PANEL\\stash_cubecover")));
+
+    let cell_9_7 = transform.rect(cube_grid.footprint(9, 7, [1, 1]));
+    let shrine_quad = &quads[shrine_pos];
+    assert!(shrine_quad.dst[2] <= cell_9_7.w + 0.05 && shrine_quad.dst[3] <= cell_9_7.h + 0.05);
+    assert!((shrine_quad.dst[3] - cell_9_7.h).abs() < 0.05 && (shrine_quad.dst[2] - cell_9_7.w * 0.5).abs() < 0.05);
+    assert_eq!(panel.hovered_cube_item(), Some(402));
+    assert_eq!(panel.hovered_cube_tooltip_anchor(402), Some(cell_9_7));
+
+    let convert_sheet = assets.sheet_for(mode, "PANEL\\miniconvert").unwrap();
+    let conv_quad = quads.iter().find(|q| matches!(&q.tex, Tex::Sheet(s) if std::sync::Arc::ptr_eq(s, &convert_sheet))).expect("miniconvert drawn");
+    assert_eq!(conv_quad.src, convert_sheet.frame_uv(0), "disabled 2-frame miniconvert draws frame 0");
+
+    // Hovering enabled miniconvert also stays on frame 0; clicking emits CubeEvent::Transmute without advanced_drop_click.
+    let armed = EmbeddedCubeFrame { cube: &cube_inv, carried: None, transmute_ready: true, red_items: &[], item_visuals: &visuals };
+    let hover_conv = Input { cursor: convert_center, ..Default::default() };
+    let mut ui = Ui::new(&assets, &mut fonts, &hover_conv, &mut state, 1920, 1080).with_mode(mode);
+    let _ = panel.draw_confirmed_with_cube(&mut ui, &stash_layout, &frame, Some(&armed), Some((2, 0)), false, false);
+    let quads = ui.finish().0.quads;
+    let conv_quad = quads.iter().find(|q| matches!(&q.tex, Tex::Sheet(s) if std::sync::Arc::ptr_eq(s, &convert_sheet))).unwrap();
+    assert_eq!(conv_quad.src, convert_sheet.frame_uv(0), "hovered 2-frame miniconvert draws frame 0");
+
+    for pressed in [true, false] {
+        let input = Input { cursor: convert_center, pressed, down: pressed, released: !pressed, ..Default::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080).with_mode(mode);
+        let _ = panel.draw_confirmed_with_cube(&mut ui, &stash_layout, &frame, Some(&armed), Some((2, 0)), false, false);
+    }
+    assert_eq!(panel.take_cube_event(), Some(CubeEvent::Transmute));
+    assert!(!panel.take_advanced_drop_click());
+
+    // Pick item 401 at (0, 0) and move to (5, 4); then test server-cursor placement at (7, 6).
+    for pressed in [true, false] {
+        let input = Input { cursor: cell_center(0, 0), pressed, down: pressed, released: !pressed, ..Default::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080).with_mode(mode);
+        let _ = panel.draw_confirmed_with_cube(&mut ui, &stash_layout, &frame, Some(&armed), Some((2, 0)), false, false);
+    }
+    assert_eq!(panel.selected_cube_item(&cube_inv), Some(401));
+    for pressed in [true, false] {
+        let input = Input { cursor: cell_center(5, 4), pressed, down: pressed, released: !pressed, ..Default::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080).with_mode(mode);
+        let _ = panel.draw_confirmed_with_cube(&mut ui, &stash_layout, &frame, Some(&armed), Some((2, 0)), false, false);
+    }
+    assert_eq!(
+        panel.take_cube_event(),
+        Some(CubeEvent::Move(CubeMove { item_id: 401, from: CubePlace::Cube { column: 0, row: 0 }, to: CubePlace::Cube { column: 5, row: 4 } }))
+    );
+
+    panel.set_server_cursor(Some(ServerCursor { id: 505, size: Some([1, 1]) }));
+    for pressed in [true, false] {
+        let input = Input { cursor: cell_center(7, 6), pressed, down: pressed, released: !pressed, ..Default::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080).with_mode(mode);
+        let _ = panel.draw_confirmed_with_cube(&mut ui, &stash_layout, &frame, Some(&armed), Some((2, 0)), false, false);
+    }
+    assert_eq!(panel.take_cube_cursor_place(), Some(CubeCursorPlace { item_id: 505, column: 7, row: 6 }));
+    assert!(!panel.take_advanced_drop_click());
+
+    // Without caps.cube, classic cover draws and cube_cells + items stay hidden.
+    panel.set_server_cursor(None);
+    panel.tabs.set_caps(StashCaps { shared_pages: 3, advanced: Some(vec![]), shared_gold: None, cube: false });
+    let idle = Input::default();
+    let mut ui = Ui::new(&assets, &mut fonts, &idle, &mut state, 1920, 1080).with_mode(mode);
+    let _ = panel.draw_confirmed_with_cube(&mut ui, &stash_layout, &frame, Some(&armed), Some((2, 0)), false, false);
+    let quads = ui.finish().0.quads;
+    assert!(quads.iter().any(|q| same_dc6(q, "PANEL\\stash_cubecover")));
+    assert!(!quads.iter().any(|q| same_dc6(q, "PANEL\\stash_cubecells")));
+}
+
+#[test]
+fn tab_count_three_without_advanced_containers_does_not_fabricate_default_tabs() {
+    let tree = serde_json::json!({
+        "type": "BankPanel",
+        "name": "BankExpansionLayout",
+        "fields": { "backgroundFile": ["bg_personal", "bg_shared", "bg_extra"] },
+        "children": [
+            {
+                "type": "TabBarWidget",
+                "name": "BankTabs",
+                "fields": {
+                    "tabCount": 3,
+                    "filename": "tabs",
+                    "inactiveFrames": [0, 1, 2],
+                    "activeFrames": [3, 4, 5],
+                    "textStrings": ["Personal", "Shared", "Custom"]
+                }
+            }
+        ]
+    });
+    let layout = StashTabsLayout::from_tree(&tree, &Profile::default()).unwrap();
+    assert!(layout.advanced_tabs.is_empty(), "expected no fabricated advanced tabs, got {:?}", layout.advanced);
+    assert!(layout.advanced.is_empty());
 }

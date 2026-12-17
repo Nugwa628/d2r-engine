@@ -65,10 +65,10 @@
 //! - the hover / placement highlight imagery, socket pictures beyond the stash panel's helper;
 //! - what closes the cube when the cube item leaves the inventory (the host closes it).
 
-use crate::assets::Assets;
+use crate::assets::{Assets, UiMode};
 use crate::draw::Rect;
 use crate::inventory::{self, FeedbackStyle, Inventory, Item, Location, ServerCursor, Verdict};
-use crate::inventory_layout::{GridDims, PanelTransform, ScreenGrid};
+use crate::inventory_layout::{GridDims, PanelBackground, PanelTransform, ScreenGrid};
 use crate::inventory_layout::{self, ButtonLayout, GridLayout, ImageLayout, InventoryLayout, TextLayout};
 use crate::jsonc::{self, LRect};
 use crate::stash_panel::{fits, swap_target};
@@ -84,8 +84,17 @@ pub fn cube_belt_polish_on() -> bool {
 
 /// The installed HD mouse layout.
 pub const LAYOUT_FILE: &str = "horadriccubelayouthd.json";
+/// The installed Classic mouse layout.
+pub const CLASSIC_LAYOUT_FILE: &str = "horadriccubelayout.json";
 /// Vanilla `inventory.txt` cube grid (3 x 4); a server with a larger cube publishes its own in [`Inventory::size`].
 pub const SERVER_GRID: [u8; 2] = GridDims::CUBE.cells();
+
+pub fn layout_file_for(mode: UiMode) -> &'static str {
+    match mode {
+        UiMode::Hd => LAYOUT_FILE,
+        UiMode::Classic { .. } => CLASSIC_LAYOUT_FILE,
+    }
+}
 
 /// The `flourish` animated image (recorded, not drawn: module UNRESOLVED).
 #[derive(Clone, Debug, PartialEq)]
@@ -105,7 +114,7 @@ pub struct CubeLayout {
     pub rect: LRect,
     pub panel_scale: f32,
     pub click_catcher: LRect,
-    pub background: Option<ImageLayout>,
+    pub background: Option<PanelBackground>,
     pub hinge: Option<ImageLayout>,
     pub title: Option<TextLayout>,
     /// `convert`: the Transmute button
@@ -120,6 +129,14 @@ impl CubeLayout {
         PanelTransform::new(extent, self.anchor, self.rect, self.panel_scale)
     }
 
+    pub fn transform_in_mode(&self, mode: UiMode, extent: [f32; 2]) -> PanelTransform {
+        PanelTransform::new_in_mode(mode, extent, self.anchor, self.rect, self.panel_scale)
+    }
+
+    pub fn transform_for_ui(&self, ui: &Ui<'_>) -> PanelTransform {
+        PanelTransform::for_ui(ui, self.anchor, self.rect, self.panel_scale)
+    }
+
     /// The panel rect grown to cover a served cube of `dims` beyond the installed art grid.
     pub fn rect_for(&self, dims: GridDims) -> LRect {
         let [dx, dy] = self.grid.growth(dims);
@@ -132,16 +149,28 @@ impl CubeLayout {
         LRect { w: self.click_catcher.w + dx, h: self.click_catcher.h + dy, ..self.click_catcher }
     }
 
+    pub fn bounds_for_in_mode(&self, mode: UiMode, extent: [f32; 2], dims: GridDims) -> Rect {
+        self.transform_in_mode(mode, extent).bounds(self.rect_for(dims), self.catcher_for(dims))
+    }
+
     /// Reads the installed layout through the HD profile.
     pub fn load(assets: &Assets) -> Result<Self, String> {
-        let tree = inventory_layout::merged(assets, LAYOUT_FILE, 0);
-        Self::from_tree(&tree, &assets.profile)
+        Self::load_for(assets, UiMode::Hd)
+    }
+
+    pub fn load_for(assets: &Assets, mode: UiMode) -> Result<Self, String> {
+        let tree = inventory_layout::merged(assets, layout_file_for(mode), 0);
+        Self::from_tree_for(&tree, assets.profile_for(mode), mode)
     }
 
     /// Reads an already merged widget tree.
     pub fn from_tree(tree: &Value, profile: &jsonc::Profile) -> Result<Self, String> {
+        Self::from_tree_for(tree, profile, UiMode::Hd)
+    }
+
+    pub fn from_tree_for(tree: &Value, profile: &jsonc::Profile, mode: UiMode) -> Result<Self, String> {
         if tree.get("type").and_then(Value::as_str) != Some("HoradricCubePanel") {
-            return Err(format!("{LAYOUT_FILE}: no HoradricCubePanel"));
+            return Err(format!("{}: no HoradricCubePanel", layout_file_for(mode)));
         }
         let root = profile.resolve(tree.get("fields").unwrap_or(&Value::Null));
         let widget = |name: &str| jsonc::fields(tree, profile, name);
@@ -189,7 +218,7 @@ impl CubeLayout {
             rect,
             panel_scale: jsonc::rect_scale(root.get("rect")),
             click_catcher: widget("click_catcher").map(|f| jsonc::rect_of(f.get("rect"))).unwrap_or(LRect { x: 0., y: 0., w: rect.w, h: rect.h }),
-            background: image(widget("background")),
+            background: PanelBackground::find(tree, profile, "background"),
             hinge: image(widget("LeftHinge")),
             title: text(widget("title")),
             transmute: button(widget("convert")),
@@ -309,12 +338,12 @@ impl CubePanel {
 
     /// The panel's screen rect (for the host's covered areas).
     pub fn bounds(ui: &Ui<'_>, layout: &CubeLayout) -> Rect {
-        layout.transform([ui.w, ui.h]).bounds(layout.rect, layout.click_catcher)
+        layout.transform_for_ui(ui).bounds(layout.rect, layout.click_catcher)
     }
 
     /// [`Self::bounds`] for a served cube of `dims`: the rect also covers the cells beyond the installed art grid.
     pub fn bounds_for(ui: &Ui<'_>, layout: &CubeLayout, dims: GridDims) -> Rect {
-        layout.transform([ui.w, ui.h]).bounds(layout.rect_for(dims), layout.catcher_for(dims))
+        layout.transform_for_ui(ui).bounds(layout.rect_for(dims), layout.catcher_for(dims))
     }
 
     /// Opens or closes the panel locally (the product opens it on the server's 0x77 21). Closing disarms Transmute.
@@ -451,7 +480,7 @@ impl CubePanel {
         let Some(sheet) = layout.grid.gem_socket.as_deref() else { return 0 };
         let area = layout.grid.footprint(column, row, item.size);
         let sockets = inventory::SocketArea { sheet, area, size: item.size };
-        let transform = layout.transform([ui.w, ui.h]);
+        let transform = layout.transform_for_ui(ui);
         transform.paint(ui, |ui| inventory::draw_socket_area(ui, transform.origin, sockets, layout.grid.scale, pictures))
     }
 
@@ -573,7 +602,7 @@ impl CubePanel {
     pub fn draw(&mut self, ui: &mut Ui<'_>, layout: &CubeLayout, frame: &CubeFrame<'_>) -> Option<CubeEvent> {
         let was = ui.blocked;
         ui.blocked |= self.blocked;
-        let transform = layout.transform([ui.w, ui.h]);
+        let transform = layout.transform_for_ui(ui);
         let event = transform.paint(ui, |ui| self.draw_panel(ui, layout, frame, transform));
         ui.blocked = was;
         if self.blocked {
@@ -593,9 +622,12 @@ impl CubePanel {
 
         let catcher = transform.rect(layout.catcher_for(cube.dims()));
         ui.interact(id(&["cube", "click_catcher"]), catcher, true);
-        for image in [&layout.background, &layout.hinge].into_iter().flatten() {
-            let p = transform.point(image.at);
-            inventory::draw_image(ui, image, p);
+        if let Some(bg) = &layout.background {
+            bg.draw(ui, transform, [1.; 4]);
+        }
+        if let Some(hinge) = &layout.hinge {
+            let p = transform.point(hinge.at);
+            inventory::draw_image(ui, hinge, p);
         }
         if let Some(title) = &layout.title {
             let (text, area) = (ui.assets.text(&title.text), transform.rect(title.rect));
@@ -699,7 +731,7 @@ impl CubePanel {
 
         // A carried cube item over the open inventory panel (its input is blocked by the host meanwhile).
         if let (Some(item), Some((inv_layout, inv))) = (self.selection(cube).copied(), frame.inventory) {
-            let inv_transform = inv_layout.transform([ui.w, ui.h]);
+            let inv_transform = inv_layout.transform_for_ui(ui);
             let bag = &inv_layout.grid;
             let bag_count = inv.size;
             let bag = ScreenGrid::new(bag, inv_transform, bag_count);
@@ -758,3 +790,19 @@ impl CubePanel {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod layout_error_tests {
+    use super::*;
+
+    #[test]
+    fn from_tree_for_reports_mode_specific_layout_filename() {
+        let profile = jsonc::Profile::default();
+        let classic = UiMode::classic(Rect::new(0., 0., 800., 600.), UiMode::CLASSIC_REF_SIZE);
+        let hd_err = CubeLayout::from_tree(&Value::Null, &profile).unwrap_err();
+        let cl_err = CubeLayout::from_tree_for(&Value::Null, &profile, classic).unwrap_err();
+        assert!(hd_err.contains(LAYOUT_FILE), "unexpected HD error: {hd_err}");
+        assert!(cl_err.contains(CLASSIC_LAYOUT_FILE), "unexpected classic error: {cl_err}");
+        assert!(!cl_err.contains(LAYOUT_FILE), "classic error must not name HD file: {cl_err}");
+    }
+}

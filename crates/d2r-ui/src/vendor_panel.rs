@@ -89,10 +89,10 @@
 //! - every price: the classic client computes it from `npc.txt` and the item tables, so the product must supply
 //!   it, or it is not shown.
 
-use crate::assets::Assets;
+use crate::assets::{Assets, UiMode};
 use crate::draw::Rect;
 use crate::inventory::{self, Inventory, Item, Location};
-use crate::inventory_layout::{PanelTransform, ScreenGrid};
+use crate::inventory_layout::{PanelBackground, PanelTransform, ScreenGrid};
 use crate::inventory_layout::{self, ButtonLayout, GridLayout, ImageLayout, InventoryLayout, TextLayout};
 use crate::jsonc::{self, LRect};
 use crate::stash_panel::TabBarLayout;
@@ -102,7 +102,15 @@ use crate::ui::{id, Ui};
 use serde_json::Value;
 
 pub const LAYOUT_FILE: &str = "vendorpanellayouthd.json";
+pub const CLASSIC_LAYOUT_FILE: &str = "vendorpanellayout.json";
 pub const STORE_PAGE_TABLE: &str = "data/global/excel/storepage.txt";
+
+pub fn layout_file_for(mode: UiMode) -> &'static str {
+    match mode {
+        UiMode::Hd => LAYOUT_FILE,
+        UiMode::Classic { .. } => CLASSIC_LAYOUT_FILE,
+    }
+}
 /// The four store pages (`storepage.txt` rows) = the four tabs.
 pub const TAB_COUNT: usize = 4;
 /// The store page of the Misc tab: installed `storepage.txt` row 3 `misc`, tab label `@strBSMisc` (installed tests).
@@ -111,6 +119,8 @@ pub const MISC_TAB: usize = 3;
 pub const SERVER_GRID: [u8; 2] = [10, 10];
 
 pub const CLOSE_MESSAGE: &str = "VendorPanelMessage:Close";
+pub const BUY_MESSAGE: &str = "VendorPanelMessage:Buy";
+pub const SELL_MESSAGE: &str = "VendorPanelMessage:Sell";
 pub const REPAIR_MESSAGE: &str = "VendorPanelMessage:Repair";
 pub const REPAIR_ALL_MESSAGE: &str = "VendorPanelMessage:RepairAll";
 pub const REFRESH_MESSAGE: &str = "VendorPanelMessage:RefreshAll";
@@ -151,18 +161,32 @@ pub struct VendorLayout {
     pub panel_scale: f32,
     pub priority: Option<i64>,
     pub click_catcher: LRect,
-    pub background: Option<ImageLayout>,
-    pub background_repair: Option<ImageLayout>,
+    pub background: Option<PanelBackground>,
+    pub background_repair: Option<PanelBackground>,
     pub hinge: Option<ImageLayout>,
     pub title: Option<TextLayout>,
     pub tabs: TabBarLayout,
+    pub buy: Option<ButtonLayout>,
+    pub sell: Option<ButtonLayout>,
+    pub blank_button: Option<ImageLayout>,
     pub repair: Option<ButtonLayout>,
     pub repair_all: Option<ButtonLayout>,
     pub refresh: Option<ButtonLayout>,
+    pub refresh_slot: Option<LRect>,
     pub close: Option<ButtonLayout>,
     pub grid: GridLayout,
     pub gold_icon: Option<ImageLayout>,
+    pub gold_label: Option<TextLayout>,
     pub gold_amount: Option<TextLayout>,
+}
+
+fn widgets(node: &Value) -> Vec<&Value> {
+    let mut out = Vec::new();
+    for c in node.get("children").and_then(Value::as_array).into_iter().flatten() {
+        out.push(c);
+        out.extend(widgets(c));
+    }
+    out
 }
 
 impl VendorLayout {
@@ -170,15 +194,35 @@ impl VendorLayout {
         PanelTransform::new(extent, self.anchor, self.rect, self.panel_scale)
     }
 
+    pub fn transform_in_mode(&self, mode: UiMode, extent: [f32; 2]) -> PanelTransform {
+        PanelTransform::new_in_mode(mode, extent, self.anchor, self.rect, self.panel_scale)
+    }
+
+    pub fn transform_for_ui(&self, ui: &Ui<'_>) -> PanelTransform {
+        PanelTransform::for_ui(ui, self.anchor, self.rect, self.panel_scale)
+    }
+
+    pub fn bounds_in_mode(&self, mode: UiMode, extent: [f32; 2]) -> Rect {
+        self.transform_in_mode(mode, extent).bounds(self.rect, self.click_catcher)
+    }
+
     /// Reads the installed layout through the HD profile.
     pub fn load(assets: &Assets) -> Result<Self, String> {
-        let tree = inventory_layout::merged(assets, LAYOUT_FILE, 0);
-        Self::from_tree(&tree, &assets.profile)
+        Self::load_for(assets, UiMode::Hd)
+    }
+
+    pub fn load_for(assets: &Assets, mode: UiMode) -> Result<Self, String> {
+        let tree = inventory_layout::merged(assets, layout_file_for(mode), 0);
+        Self::from_tree_for(&tree, assets.profile_for(mode), mode)
     }
 
     pub fn from_tree(tree: &Value, profile: &jsonc::Profile) -> Result<Self, String> {
+        Self::from_tree_for(tree, profile, UiMode::Hd)
+    }
+
+    pub fn from_tree_for(tree: &Value, profile: &jsonc::Profile, mode: UiMode) -> Result<Self, String> {
         if tree.get("type").and_then(Value::as_str) != Some("VendorPanel") {
-            return Err(format!("{LAYOUT_FILE}: no VendorPanel"));
+            return Err(format!("{}: no VendorPanel", layout_file_for(mode)));
         }
         let root = profile.resolve(tree.get("fields").unwrap_or(&Value::Null));
         let field = |name: &str| jsonc::fields(tree, profile, name);
@@ -190,14 +234,28 @@ impl VendorLayout {
         };
         let text = |f: Option<Value>| -> Option<TextLayout> {
             let f = f?;
+            let rect = jsonc::rect_of(f.get("rect"));
+            let raw_style = f.get("style").unwrap_or(&Value::Null);
+            let mut style = style_of(raw_style);
+            if mode.is_classic() {
+                if raw_style.get("pointSize").is_none() {
+                    style.size = 9.;
+                }
+                if rect.h == 0. && raw_style.pointer("/alignment/v").is_none() {
+                    style.v = VAlign::Top;
+                }
+            }
             Some(TextLayout {
-                rect: jsonc::rect_of(f.get("rect")),
-                style: style_of(f.get("style").unwrap_or(&Value::Null)),
+                rect,
+                style,
                 text: string(&f, "text").unwrap_or_default(),
             })
         };
         let button = |f: Option<Value>| -> Option<ButtonLayout> {
             let f = f?;
+            if f.get("visible").and_then(Value::as_bool) == Some(false) {
+                return None;
+            }
             Some(ButtonLayout {
                 at: xy(&f),
                 sheet: string(&f, "filename")?,
@@ -208,6 +266,16 @@ impl VendorLayout {
                 fields: f.clone(),
             })
         };
+        let find_button_by_message = |msg: &str| -> Option<ButtonLayout> {
+            widgets(tree).into_iter().find_map(|c| {
+                if c.get("type").and_then(Value::as_str) != Some("ButtonWidget") {
+                    return None;
+                }
+                let f = profile.resolve(c.get("fields").unwrap_or(&Value::Null));
+                let m = f.get("onClickMessage").and_then(Value::as_str)?;
+                m.eq_ignore_ascii_case(msg).then(|| button(Some(f))).flatten()
+            })
+        };
 
         let g = field("grid").ok_or("no grid widget")?;
         let grid = GridLayout::from_widget(xy(&g), &g);
@@ -215,6 +283,11 @@ impl VendorLayout {
         let frames = |k: &str| -> Vec<i32> {
             t.get(k).and_then(Value::as_array).map(|a| a.iter().map(|v| v.as_i64().unwrap_or(-1) as i32).collect()).unwrap_or_default()
         };
+        let raw_tab_style = t.get("textStyle").unwrap_or(&Value::Null);
+        let mut tab_style = style_of(raw_tab_style).align(HAlign::Center, VAlign::Center);
+        if mode.is_classic() && raw_tab_style.get("pointSize").is_none() {
+            tab_style.size = 9.;
+        }
         let tabs = TabBarLayout {
             at: xy(&t),
             sheet: string(&t, "filename").unwrap_or_default(),
@@ -222,7 +295,7 @@ impl VendorLayout {
             active_frames: frames("activeFrames"),
             disabled_frames: frames("disabledFrames"),
             labels: t.get("textStrings").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
-            text_style: style_of(t.get("textStyle").unwrap_or(&Value::Null)).align(HAlign::Center, VAlign::Center),
+            text_style: tab_style,
             active_color: jsonc::color_of(t.get("activeTextColor")).unwrap_or(crate::style::WHITE),
             inactive_color: jsonc::color_of(t.get("inactiveTextColor")).unwrap_or(crate::style::WHITE),
             tab_size: jsonc::xy_of(t.get("tabSize")),
@@ -230,29 +303,42 @@ impl VendorLayout {
             message: string(&t, "onSwitchTabMessage").unwrap_or_default(),
         };
         let rect = jsonc::rect_of(root.get("rect"));
+        let refresh = button(field("button_refresh")).or_else(|| find_button_by_message(REFRESH_MESSAGE));
+        let close = button(field("close"))
+            .or_else(|| button(field("button_close")))
+            .or_else(|| find_button_by_message(CLOSE_MESSAGE));
+        let refresh_slot = field("vendor_refresh_slot")
+            .or_else(|| field("vendor_refresh_frame"))
+            .map(|f| jsonc::rect_of(f.get("rect")))
+            .filter(|r| r.w > 0. && r.h > 0.);
         Ok(VendorLayout {
             anchor: jsonc::xy_of(root.get("anchor")),
             rect,
             panel_scale: jsonc::rect_scale(root.get("rect")),
             priority: root.get("priority").and_then(Value::as_i64),
             click_catcher: field("click_catcher").map(|f| jsonc::rect_of(f.get("rect"))).unwrap_or(LRect { x: 0., y: 0., w: rect.w, h: rect.h }),
-            background: image(field("background")),
-            background_repair: image(field("background_repair")),
+            background: PanelBackground::find(tree, profile, "background"),
+            background_repair: PanelBackground::find(tree, profile, "background_repair"),
             hinge: image(field("LeftHinge")),
             title: text(field("title")),
             tabs,
-            repair: button(field("button_repair")),
-            repair_all: button(field("button_repair_all")),
-            refresh: button(field("button_refresh")),
-            close: button(field("close")),
+            buy: button(field("button_buy")).or_else(|| find_button_by_message(BUY_MESSAGE)),
+            sell: button(field("button_sell")).or_else(|| find_button_by_message(SELL_MESSAGE)),
+            blank_button: image(field("button_blank")),
+            repair: button(field("button_repair")).or_else(|| find_button_by_message(REPAIR_MESSAGE)),
+            repair_all: button(field("button_repair_all")).or_else(|| find_button_by_message(REPAIR_ALL_MESSAGE)),
+            refresh,
+            refresh_slot,
+            close,
             grid,
             gold_icon: image(field("gold_icon")),
+            gold_label: text(field("gold_label")),
             gold_amount: text(field("gold_amount")),
         })
     }
 
     /// The art of a mode (module HYPOTHESIS).
-    pub fn background(&self, mode: VendorMode) -> Option<&ImageLayout> {
+    pub fn background(&self, mode: VendorMode) -> Option<&PanelBackground> {
         match mode {
             VendorMode::Repair => self.background_repair.as_ref().or(self.background.as_ref()),
             VendorMode::Trade | VendorMode::Gamble => self.background.as_ref(),
@@ -267,6 +353,20 @@ impl VendorLayout {
             VendorMode::Gamble => [(self.refresh.as_ref(), VendorAction::Refresh), (None, VendorAction::Refresh)],
         };
         list.into_iter().filter_map(|(b, a)| Some((b?, a))).collect()
+    }
+
+    /// Refresh button placement for `mode`: Gamble uses `refresh.at`; Trade/Repair reuse `refresh` in `refresh_slot` when authored.
+    pub fn footer_refresh_button(&self, mode: VendorMode) -> Option<ButtonLayout> {
+        let refresh = self.refresh.as_ref()?;
+        match mode {
+            VendorMode::Gamble => Some(refresh.clone()),
+            VendorMode::Trade | VendorMode::Repair => {
+                let slot = self.refresh_slot?;
+                let mut placed = refresh.clone();
+                placed.at = [slot.x, slot.y];
+                Some(placed)
+            }
+        }
     }
 }
 
@@ -567,14 +667,14 @@ impl VendorPanel {
 
     /// The panel's screen rect.
     pub fn bounds(ui: &Ui<'_>, layout: &VendorLayout) -> Rect {
-        layout.transform([ui.w, ui.h]).bounds(layout.rect, layout.click_catcher)
+        layout.transform_for_ui(ui).bounds(layout.rect, layout.click_catcher)
     }
 
     /// Draws the open panel of `layout` with this frame's published state and handles its clicks.
     pub fn draw(&mut self, ui: &mut Ui<'_>, layout: &VendorLayout, frame: &VendorFrame<'_>, input: VendorInput) -> Option<VendorAction> {
         let was = ui.blocked;
         ui.blocked |= self.blocked;
-        let transform = layout.transform([ui.w, ui.h]);
+        let transform = layout.transform_for_ui(ui);
         let action = transform.paint(ui, |ui| self.draw_panel(ui, layout, frame, input, transform));
         ui.blocked = was;
         if self.blocked {
@@ -594,9 +694,12 @@ impl VendorPanel {
         let live = !self.blocked;
 
         ui.interact(id(&["vendor", "click_catcher"]), transform.rect(layout.click_catcher), true);
-        for image in [layout.background(frame.mode), layout.hinge.as_ref()].into_iter().flatten() {
-            let p = transform.point(image.at);
-            inventory::draw_image(ui, image, p);
+        if let Some(bg) = layout.background(frame.mode) {
+            bg.draw(ui, transform, [1.; 4]);
+        }
+        if let Some(hinge) = &layout.hinge {
+            let p = transform.point(hinge.at);
+            inventory::draw_image(ui, hinge, p);
         }
         if let (Some(title), Some(text)) = (&layout.title, frame.title) {
             let area = transform.rect(title.rect);
@@ -631,14 +734,44 @@ impl VendorPanel {
             let p = transform.point(icon.at);
             inventory::draw_image(ui, icon, p);
         }
+        if let Some(label) = &layout.gold_label {
+            let text = ui.assets.text(&label.text);
+            let area = transform.rect(label.rect);
+            inventory::draw_text(ui, label, &text, area);
+        }
         if let (Some(gold), Some(amount)) = (frame.gold_bank, &layout.gold_amount) {
             let area = transform.rect(amount.rect);
             inventory::draw_text(ui, amount, &gold.to_string(), area);
         }
 
+        let can_sell = frame.mode != VendorMode::Gamble || std::env::var("D2R_GAMBLE_UX").is_ok_and(|v| v.trim() == "0");
+        // classic footer buttons (buy/sell icons and blank placeholder in trade mode)
+        if let Some(b) = &layout.buy {
+            let p = transform.point(b.at);
+            let _ = inventory::button(ui, "vendor.buy", b, p);
+        }
+        if let Some(b) = &layout.sell {
+            let p = transform.point(b.at);
+            let _ = inventory::button_enabled(ui, "vendor.sell", b, p, can_sell);
+        }
+        let footer_refresh = layout.footer_refresh_button(frame.mode);
+        if frame.mode == VendorMode::Trade
+            && let Some(blank) = &layout.blank_button
+            && !footer_refresh
+                .as_ref()
+                .is_some_and(|r| (r.at[0] - blank.at[0]).abs() < 4. && (r.at[1] - blank.at[1]).abs() < 4.)
+        {
+            let p = transform.point(blank.at);
+            inventory::draw_image(ui, blank, p);
+        }
+
         // mode buttons and close
         let repair_polish = std::env::var("D2R_VENDOR_REPAIR_POLISH").map_or(true, |v| v.trim() != "0");
+        let mut drew_repair_all_at: Option<[f32; 2]> = None;
         for (b, kind) in layout.buttons(frame.mode) {
+            if kind == VendorAction::Refresh {
+                continue;
+            }
             let mut shown = b.clone();
             let mut enabled = true;
             if kind == VendorAction::RepairAll {
@@ -647,9 +780,7 @@ impl VendorPanel {
                 if repair_polish && frame.repair_all_cost == Some(0) {
                     enabled = false;
                 }
-            }
-            if kind == VendorAction::Refresh && self.refresh_pending {
-                enabled = false;
+                drew_repair_all_at = Some(b.at);
             }
             let p = transform.point(b.at);
             let wid = match kind {
@@ -661,7 +792,17 @@ impl VendorPanel {
                 action = Some(kind);
             }
         }
-        if let Some(b) = &layout.close {
+        if let Some(b) = &footer_refresh {
+            let enabled = !self.refresh_pending;
+            let p = transform.point(b.at);
+            if inventory::button_enabled(ui, "vendor.refresh", b, p, enabled) && live && enabled {
+                action = Some(VendorAction::Refresh);
+            }
+        }
+        let close_overlaps_repair_all = layout.close.as_ref().zip(drew_repair_all_at).is_some_and(|(c, ra)| {
+            (c.at[0] - ra[0]).abs() < 1. && (c.at[1] - ra[1]).abs() < 1.
+        });
+        if !close_overlaps_repair_all && let Some(b) = &layout.close {
             let p = transform.point(b.at);
             if inventory::button(ui, "vendor.close", b, p) && live {
                 self.set_open(false);
@@ -716,11 +857,8 @@ impl VendorPanel {
         }
 
         // the open inventory: hover for the sell lines; Ctrl + left click sells (its own input is blocked meanwhile).
-        // In Gamble mode the server refuses sells (`TradeRefused::GambleStore`), so do not
-        // intercept Ctrl + left click as a doomed sell or emit bag sell hover lines.
-        let can_sell = frame.mode != VendorMode::Gamble || std::env::var("D2R_GAMBLE_UX").is_ok_and(|v| v.trim() == "0");
         if can_sell && let Some((inv_layout, inv)) = frame.inventory {
-            let inv_transform = inv_layout.transform([ui.w, ui.h]);
+            let inv_transform = inv_layout.transform_for_ui(ui);
             let bag = &inv_layout.grid;
             let bag_count = [bag.cells[0].min(inv.size[0]), bag.cells[1].min(inv.size[1])];
             let bag = ScreenGrid::new(bag, inv_transform, bag_count);
@@ -782,7 +920,7 @@ impl VendorPanel {
         pictures: &[inventory::SocketPicture<'_>],
     ) -> usize {
         let Some(at) = self.socket_area(layout, store, grid, item_id) else { return 0 };
-        let transform = layout.transform([ui.w, ui.h]);
+        let transform = layout.transform_for_ui(ui);
         transform.paint(ui, |ui| inventory::draw_socket_area(ui, transform.origin, at, layout.grid.scale, pictures))
     }
 }

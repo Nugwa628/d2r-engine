@@ -935,28 +935,36 @@ impl InventoryPanel {
         let authored = layout.send_stash_button.as_ref().filter(|b| ui.sheet(&b.sheet).is_some());
         let (sheet_name, at, frames, tooltip, tip_fields, sound): (&str, [f32; 2], Frames, String, &serde_json::Value, Option<&str>) =
             if let Some(b) = authored {
+                let Some(sheet) = ui.sheet(&b.sheet) else { return };
                 let text = if b.tooltip.is_empty() { "Send to Stash".to_owned() } else { ui.assets.text(&b.tooltip) };
-                (&b.sheet, transform.point(b.at), b.frames(), text, &b.fields, b.sound.as_deref())
+                (&b.sheet, transform.point(b.at), resolve_button_frames(ui, b, &sheet), text, &b.fields, b.sound.as_deref())
             } else {
                 let Some(sheet) = ui.sheet(SEND_BUTTON_SHEET) else { return };
                 let Some(amount) = layout.gold_amount.as_ref().map(|a| a.rect).or_else(|| {
-                    layout.gold_button.as_ref().and_then(|b| ui.sheet(&b.sheet).map(|s| LRect { x: b.at[0], y: b.at[1], w: s.frame_w as f32, h: s.h as f32 }))
+                    layout.gold_button.as_ref().and_then(|b| {
+                        ui.sheet(&b.sheet).map(|s| {
+                            let (fw, fh) = s.frame_size(b.frames().normal);
+                            LRect { x: b.at[0], y: b.at[1], w: fw as f32, h: fh as f32 }
+                        })
+                    })
                 }) else {
                     return;
                 };
-                let h = sheet.h as f32;
+                let (_, sh) = sheet.frame_size(0);
+                let h = sh as f32;
                 let at = transform.point([amount.x + amount.w + SEND_BUTTON_GAP, amount.y + (amount.h - h) / 2.]);
                 let frames = Frames { normal: 0, hovered: 1, pressed: 2, disabled: 3 };
                 (SEND_BUTTON_SHEET, at, frames, "Send to Stash".to_owned(), &serde_json::Value::Null, None)
             };
         let Some(sheet) = ui.sheet(sheet_name) else { return };
-        let (w, h) = (sheet.frame_w as f32, sheet.h as f32);
+        let (fw, fh) = sheet.frame_size(frames.normal);
+        let (w, h) = (fw as f32, fh as f32);
         let carried = self.selection(inventory).map(|item| item.id).or(self.server_cursor.map(|cursor| cursor.id));
         let style = crate::text::Style::new(crate::assets::Face::Exocet, 26., crate::style::WHITE);
         let resp = ui.button("inventory.send_to_stash", sheet_name, frames, at, "", &style, true, false, sound);
         let area = Rect::new(at[0], at[1], ui.px(w), ui.px(h));
         let tip = crate::options::tip_style(ui, tip_fields);
-        let scale = ui.h / crate::ui::LAYOUT_HEIGHT;
+        let scale = ui.mode.scale_for(ui.h);
         let panel_scale = std::mem::replace(&mut ui.scale, scale);
         ui.tooltip(id(&["inventory.send_to_stash", "tooltip"]), area, &tooltip, &tip);
         ui.scale = panel_scale;
@@ -1148,7 +1156,13 @@ impl InventoryPanel {
             }
             match visible {
                 Some(item) => {
-                    draw_item_scaled(ui, item, area, true, self.item_visual(item.id), slot.scale);
+                    let item_area = Rect::new(
+                        area.x + ui.px(slot.item_offset[0] * slot.scale),
+                        area.y + ui.px(slot.item_offset[1] * slot.scale),
+                        area.w,
+                        area.h,
+                    );
+                    draw_item_scaled(ui, item, item_area, true, self.item_visual(item.id), slot.scale);
                     if hit.hovered {
                         self.hovered = Some(item.id);
                     }
@@ -1157,15 +1171,24 @@ impl InventoryPanel {
                     let mut drew_ghost = false;
                     if let Some((ghost_loc, ref ghost_icon)) = self.ghost_slot
                         && ghost_loc == slot.body_loc
-                        && let Some(sheet) = ui.sheet(ghost_icon)
+                        && let Some(sheet) = resolve_item_icon(ui, ghost_icon)
                     {
-                        let size = [ui.px(sheet.frame_w as f32 * slot.scale), ui.px(sheet.h as f32 * slot.scale)];
+                        let (fw, fh) = sheet.frame_size(0);
+                        let mut size = [ui.px(fw as f32 * slot.scale), ui.px(fh as f32 * slot.scale)];
+                        if ui.mode.is_classic() && size[0] > 0. && size[1] > 0. {
+                            let fit = (area.w / size[0]).min(area.h / size[1]).min(1.0);
+                            size = [size[0] * fit, size[1] * fit];
+                        }
                         let at = [area.x + (area.w - size[0]) * 0.5, area.y + (area.h - size[1]) * 0.5];
                         ui.image_in(&sheet, 0, Rect::new(at[0], at[1], size[0], size[1]), [1.0, 0.65, 0.65, 0.42]);
                         drew_ghost = true;
                     }
                     if !drew_ghost && let Some(bg) = &slot.background {
-                        ui.scaled(slot.scale, |ui| ui.image(bg, 0, [area.x, area.y], [1.; 4]));
+                        let bg_at = [
+                            area.x + ui.px(slot.background_offset[0] * slot.scale),
+                            area.y + ui.px(slot.background_offset[1] * slot.scale),
+                        ];
+                        ui.scaled(slot.scale, |ui| ui.image(bg, slot.background_frame, bg_at, [1.; 4]));
                     }
                 }
             }
@@ -1194,7 +1217,7 @@ impl InventoryPanel {
         if let Some(swap) = &layout.swap {
             for (side, tab) in swap.tabs.iter().enumerate() {
                 let image = match frame.weapon_set {
-                    Some(WeaponSet::One) => Some(&tab.set_one),
+                    Some(WeaponSet::One) => tab.set_one.as_ref(),
                     Some(WeaponSet::Two) => Some(&tab.set_two),
                     None => None,
                 };
@@ -1202,11 +1225,13 @@ impl InventoryPanel {
                     let p = transform.point(image.at);
                     draw_image(ui, image, p);
                 }
-                for (set, label) in [WeaponSet::One, WeaponSet::Two].into_iter().zip(&tab.labels) {
-                    let mut l = label.clone();
-                    l.style.color = if frame.weapon_set == Some(set) { swap.active_color } else { swap.inactive_color };
-                    let area = transform.rect(l.rect);
-                    draw_text(ui, &l, &l.text, area);
+                if let Some(labels) = &tab.labels {
+                    for (set, label) in [WeaponSet::One, WeaponSet::Two].into_iter().zip(labels) {
+                        let mut l = label.clone();
+                        l.style.color = if frame.weapon_set == Some(set) { swap.active_color } else { swap.inactive_color };
+                        let area = transform.rect(l.rect);
+                        draw_text(ui, &l, &l.text, area);
+                    }
                 }
                 let focus = transform.rect(tab.focus);
                 let resp = ui.interact(id(&["inventory", "weaponswap", if side == 0 { "right_arm" } else { "left_arm" }]), focus, true);
@@ -1214,9 +1239,12 @@ impl InventoryPanel {
                     self.swap_hover = Some(focus);
                 }
                 if resp.clicked {
-                    // The label rects split the focus rect into its I and II halves.
                     let x = ui.input.cursor[0];
-                    let set = if x < transform.rect(tab.labels[1].rect).x { WeaponSet::One } else { WeaponSet::Two };
+                    let split = match &tab.labels {
+                        Some(labels) => transform.rect(labels[1].rect).x,
+                        None => focus.x + focus.w * 0.5,
+                    };
+                    let set = if x < split { WeaponSet::One } else { WeaponSet::Two };
                     event = Some(PanelEvent::SelectWeaponSet(set));
                 }
             }
@@ -1321,13 +1349,14 @@ pub struct SocketArea<'l> {
 /// drawn (socket and filler pictures); none without the socket picture's sheet or an arrangement.
 pub fn draw_socket_area(ui: &mut Ui<'_>, origin: [f32; 2], at: SocketArea<'_>, widget_scale: f32, pictures: &[SocketPicture<'_>]) -> usize {
     let Some(socket) = ui.sheet(at.sheet) else { return 0 };
-    let native = [socket.frame_w as f32 * widget_scale, socket.h as f32 * widget_scale];
+    let (sw, sh) = socket.frame_size(0);
+    let native = [sw as f32 * widget_scale, sh as f32 * widget_scale];
     let Some(rects) = socket_rects(at.area, at.size, pictures.len(), native) else { return 0 };
     let mut drawn = 0;
     for (spot, icon) in socket_layers(&rects, pictures) {
         let filler = match icon {
             Some(name) => {
-                let Some(sheet) = ui.sheet(name) else { continue };
+                let Some(sheet) = resolve_item_icon(ui, name) else { continue };
                 Some(sheet)
             }
             None => None,
@@ -1337,7 +1366,12 @@ pub fn draw_socket_area(ui: &mut Ui<'_>, origin: [f32; 2], at: SocketArea<'_>, w
         ui.image_in(&socket, 0, area, [1., 1., 1., 0.25]);
         drawn += 1;
         if let Some(filler) = filler {
-            let s = [ui.px(filler.frame_w as f32 * widget_scale), ui.px(filler.h as f32 * widget_scale)];
+            let (fw, fh) = filler.frame_size(0);
+            let mut s = [ui.px(fw as f32 * widget_scale), ui.px(fh as f32 * widget_scale)];
+            if ui.mode.is_classic() && s[0] > 0. && s[1] > 0. {
+                let fit = (area.w / s[0]).min(area.h / s[1]).min(1.0);
+                s = [s[0] * fit, s[1] * fit];
+            }
             ui.image_in(&filler, 0, Rect::new(area.x + (area.w - s[0]) * 0.5, area.y + (area.h - s[1]) * 0.5, s[0], s[1]), [1.; 4]);
             drawn += 1;
         }
@@ -1400,6 +1434,28 @@ pub(crate) fn draw_text(ui: &mut Ui<'_>, layout: &TextLayout, text: &str, area: 
     }
 }
 
+pub(crate) fn resolve_item_icon(ui: &Ui<'_>, name: &str) -> Option<crate::assets::SheetRef> {
+    ui.item_icon(name).or_else(|| ui.sheet(name))
+}
+
+/// Resolves button frames against the loaded sheet so 2/3-frame classic DC6 sheets never clamp hover onto disabled/pressed frames.
+pub(crate) fn resolve_button_frames(ui: &Ui<'_>, b: &ButtonLayout, sheet: &crate::assets::Sheet) -> Frames {
+    let mut frames = b.frames();
+    let count = sheet.frames.max(1);
+    let has_hovered = b.fields.get("hoveredFrame").is_some();
+    let has_disabled = b.fields.get("disabledFrame").is_some();
+    if !has_hovered && (ui.mode.is_classic() || frames.hovered >= count) {
+        frames.hovered = frames.normal;
+    }
+    if !has_disabled && (frames.disabled >= count || frames.disabled == frames.hovered) {
+        frames.disabled = frames.normal;
+    }
+    if count > 1 && frames.pressed >= count {
+        frames.pressed = frames.normal.min(count - 1);
+    }
+    frames
+}
+
 /// A layout `ButtonWidget`: normal / pressed / disabled frames 0 / 1 / 2 (ui default), the layout's
 /// `hoveredFrame`, its click sound and its tooltip. True on a click.
 pub(crate) fn button(ui: &mut Ui<'_>, wid: &str, b: &ButtonLayout, at: [f32; 2]) -> bool {
@@ -1408,17 +1464,23 @@ pub(crate) fn button(ui: &mut Ui<'_>, wid: &str, b: &ButtonLayout, at: [f32; 2])
 
 /// Panel button with explicit `enabled` state while preserving hover tooltips.
 pub(crate) fn button_enabled(ui: &mut Ui<'_>, wid: &str, b: &ButtonLayout, at: [f32; 2], enabled: bool) -> bool {
-    let mut frames = b.frames();
-    if frames.disabled == frames.hovered && b.fields.get("disabledFrame").is_none() {
-        frames.disabled = frames.normal;
-    }
+    let frames = ui
+        .sheet(&b.sheet)
+        .map(|sheet| resolve_button_frames(ui, b, &sheet))
+        .unwrap_or_else(|| {
+            let mut frames = b.frames();
+            if frames.disabled == frames.hovered && b.fields.get("disabledFrame").is_none() {
+                frames.disabled = frames.normal;
+            }
+            frames
+        });
     let style = crate::text::Style::new(crate::assets::Face::Exocet, 26., crate::style::WHITE);
     let resp = ui.button(wid, &b.sheet, frames, at, "", &style, enabled, false, b.sound.as_deref());
     if !b.tooltip.is_empty() {
-        let size = ui.sheet_px(&b.sheet);
+        let size = ui.sheet_frame_px(&b.sheet, frames.normal);
         let tip = crate::options::tip_style(ui, &b.fields);
         let text = ui.assets.text(&b.tooltip);
-        let scale = ui.h / crate::ui::LAYOUT_HEIGHT;
+        let scale = ui.mode.scale_for(ui.h);
         let panel_scale = std::mem::replace(&mut ui.scale, scale);
         ui.tooltip(id(&[wid, "tooltip"]), Rect::new(at[0], at[1], size[0], size[1]), &text, &tip);
         ui.scale = panel_scale;
@@ -1440,10 +1502,11 @@ pub fn quantity_badge_rect(area: Rect, scale: f32) -> Rect {
 
 /// Draws an item's stack/tome/key quantity badge at the bottom-right corner of `area`.
 pub(crate) fn draw_quantity_badge(ui: &mut Ui<'_>, area: Rect, quantity: u32) {
-    let mut style = crate::text::Style::new(crate::assets::Face::Exocet, QUANTITY_POINTS, crate::style::WHITE)
+    let mode_ratio = ui.mode.layout_height() / crate::ui::LAYOUT_HEIGHT;
+    let mut style = crate::text::Style::new(crate::assets::Face::Exocet, QUANTITY_POINTS * mode_ratio, crate::style::WHITE)
         .align(crate::text::HAlign::Right, crate::text::VAlign::Bottom);
-    style.shadow = Some(([0., 0., 0., 220. / 255.], [2., 2.]));
-    let rect = quantity_badge_rect(area, ui.scale);
+    style.shadow = Some(([0., 0., 0., 220. / 255.], [2. * mode_ratio, 2. * mode_ratio]));
+    let rect = quantity_badge_rect(area, ui.scale * mode_ratio);
     ui.push_clip(area);
     ui.text(&quantity.to_string(), &style, rect);
     ui.pop_clip();
@@ -1457,8 +1520,9 @@ pub(crate) fn draw_item_scaled(ui: &mut Ui<'_>, item: &Item<'_>, area: Rect, cen
 pub(crate) fn draw_item_fitted(ui: &mut Ui<'_>, item: &Item<'_>, area: Rect, visual: ItemVisual, widget_scale: f32) {
     ui.scaled(widget_scale, |ui| {
         let tint = item_icon_tint(ui.assets, visual);
-        if let Some(sheet) = item.icon.and_then(|name| ui.sheet(name)) {
-            let mut size = [ui.px(sheet.frame_w as f32), ui.px(sheet.h as f32)];
+        if let Some(sheet) = item.icon.and_then(|name| resolve_item_icon(ui, name)) {
+            let (fw, fh) = sheet.frame_size(0);
+            let mut size = [ui.px(fw as f32), ui.px(fh as f32)];
             if size[0] > 0. && size[1] > 0. {
                 let fit = (area.w / size[0]).min(area.h / size[1]).min(1.0);
                 size = [size[0] * fit, size[1] * fit];
@@ -1466,9 +1530,10 @@ pub(crate) fn draw_item_fitted(ui: &mut Ui<'_>, item: &Item<'_>, area: Rect, vis
             let at = [area.x + (area.w - size[0]) * 0.5, area.y + (area.h - size[1]) * 0.5];
             ui.image_in(&sheet, 0, Rect::new(at[0], at[1], size[0], size[1]), tint);
         } else {
+            let mode_ratio = ui.mode.layout_height() / crate::ui::LAYOUT_HEIGHT;
             let mut color = crate::style::WHITE;
             color[3] *= tint[3];
-            let style = crate::text::Style::new(crate::assets::Face::Formal, 20., color)
+            let style = crate::text::Style::new(crate::assets::Face::Formal, 20. * mode_ratio, color)
                 .align(crate::text::HAlign::Center, crate::text::VAlign::Center);
             ui.push_clip(area);
             ui.text(item.label, &style, area);
@@ -1480,19 +1545,29 @@ pub(crate) fn draw_item_fitted(ui: &mut Ui<'_>, item: &Item<'_>, area: Rect, vis
     });
 }
 
-/// An item picture at its native size: centred in `area` (`centred`) or from its top-left corner, applying
-/// ethereal alpha translucency and a bottom-right quantity badge when present. Without a picture the label
-/// is written in the area, so the gap stays visible.
+/// An item picture at its native size (aspect-fitted and centred in Classic mode): centred in `area` (`centred`)
+/// or from its top-left corner, applying ethereal alpha translucency and a bottom-right quantity badge when present.
 pub(crate) fn draw_item_styled(ui: &mut Ui<'_>, item: &Item<'_>, area: Rect, centred: bool, visual: ItemVisual) {
     let tint = item_icon_tint(ui.assets, visual);
-    if let Some(sheet) = item.icon.and_then(|name| ui.sheet(name)) {
-        let size = [ui.px(sheet.frame_w as f32), ui.px(sheet.h as f32)];
-        let at = if centred { [area.x + (area.w - size[0]) * 0.5, area.y + (area.h - size[1]) * 0.5] } else { [area.x, area.y] };
+    if let Some(sheet) = item.icon.and_then(|name| resolve_item_icon(ui, name)) {
+        let (fw, fh) = sheet.frame_size(0);
+        let mut size = [ui.px(fw as f32), ui.px(fh as f32)];
+        let center_in_area = centred || ui.mode.is_classic();
+        if ui.mode.is_classic() && size[0] > 0. && size[1] > 0. {
+            let fit = (area.w / size[0]).min(area.h / size[1]).min(1.0);
+            size = [size[0] * fit, size[1] * fit];
+        }
+        let at = if center_in_area {
+            [area.x + (area.w - size[0]) * 0.5, area.y + (area.h - size[1]) * 0.5]
+        } else {
+            [area.x, area.y]
+        };
         ui.image_in(&sheet, 0, Rect::new(at[0], at[1], size[0], size[1]), tint);
     } else {
+        let mode_ratio = ui.mode.layout_height() / crate::ui::LAYOUT_HEIGHT;
         let mut color = crate::style::WHITE;
         color[3] *= tint[3];
-        let style = crate::text::Style::new(crate::assets::Face::Formal, 20., color)
+        let style = crate::text::Style::new(crate::assets::Face::Formal, 20. * mode_ratio, color)
             .align(crate::text::HAlign::Center, crate::text::VAlign::Center);
         ui.push_clip(area);
         ui.text(item.label, &style, area);
@@ -1853,6 +1928,7 @@ mod tests {
             gold_amount: None,
             gold_button: None,
             send_stash_button: None,
+            inv_tabs_button: None,
             close: None,
             grid: GridLayout { origin: [93., 897.], cells: [10, 4], cell: [98., 98.], scale: 1., gem_socket: None },
             slots: Vec::new(),
@@ -1923,6 +1999,9 @@ mod tests {
             cell: [98., 98.],
             scale: 1.,
             background: None,
+            background_frame: 0,
+            background_offset: [0., 0.],
+            item_offset: [0., 0.],
             gem_socket,
         };
         let layout = InventoryLayout {
@@ -1937,6 +2016,7 @@ mod tests {
             gold_amount: None,
             gold_button: None,
             send_stash_button: None,
+            inv_tabs_button: None,
             close: None,
             grid: GridLayout { origin: [93., 897.], cells: [10, 4], cell: [98., 98.], scale: 1., gem_socket: socket.clone() },
             slots: vec![
@@ -2541,7 +2621,9 @@ mod tests {
             sheets.extend([&l.gold_button, &l.close].into_iter().flatten().map(|b| b.sheet.as_str()));
             sheets.extend(l.slots.iter().filter_map(|s| s.background.as_deref()));
         }
-        sheets.extend(expansion.swap.iter().flat_map(|s| s.tabs.iter().flat_map(|t| [t.set_one.sheet.as_str(), t.set_two.sheet.as_str()])));
+        sheets.extend(expansion.swap.iter().flat_map(|s| {
+            s.tabs.iter().flat_map(|t| t.set_one.iter().map(|i| i.sheet.as_str()).chain([t.set_two.sheet.as_str()]))
+        }));
         for s in &sheets {
             assert!(assets.sheet(s).is_some(), "installed sprite {s}");
         }
@@ -2656,12 +2738,13 @@ mod tests {
         assert_eq!(run(&mut panel, &expansion, centre(expansion.grid.footprint(5, 1, [1, 1])), Some(WeaponSet::One), false).0, Some(PanelEvent::Move(MoveRequest { item_id: 11, from: items[0].location, to })));
         // The II half of the right arm tab.
         let tab = &expansion.swap.as_ref().unwrap().tabs[0];
-        assert_eq!(run(&mut panel, &expansion, centre(tab.labels[1].rect), Some(WeaponSet::One), false).0, Some(PanelEvent::SelectWeaponSet(WeaponSet::Two)));
+        let labels = tab.labels.as_ref().unwrap();
+        assert_eq!(run(&mut panel, &expansion, centre(labels[1].rect), Some(WeaponSet::One), false).0, Some(PanelEvent::SelectWeaponSet(WeaponSet::Two)));
         // While the drop gold dialog is open the panel takes nothing (block_input).
         panel.block_input(true);
         assert_eq!(run(&mut panel, &expansion, potion_cell, None, true), (None, false), "no right-click under the dialog");
         assert_eq!(panel.placement_feedback(), None, "a blocked frame clears its placement feedback");
-        assert_eq!(run(&mut panel, &expansion, centre(tab.labels[1].rect), Some(WeaponSet::One), false), (None, false), "no click under the dialog");
+        assert_eq!(run(&mut panel, &expansion, centre(labels[1].rect), Some(WeaponSet::One), false), (None, false), "no click under the dialog");
         assert_eq!(panel.hovered_item(), None);
         panel.block_input(false);
         // Classic: the close button closes the panel.
@@ -2811,6 +2894,7 @@ mod send_to_stash_tests {
                 fields: serde_json::Value::Null,
             }),
             send_stash_button: None,
+            inv_tabs_button: None,
             close: None,
             grid: GridLayout { origin: [93., 897.], cells: [10, 4], cell: [98., 98.], scale: 1., gem_socket: None },
             slots: Vec::new(),
@@ -3041,5 +3125,234 @@ mod send_to_stash_tests {
         panel.set_open(false);
         assert_eq!(panel.take_send_to_stash(), None, "panel closed");
         assert!(!panel.take_send_all_to_stash());
+    }
+
+    #[test]
+    fn classic_inventory_renders_10x6_grid_swap_overlays_silhouettes_icons_and_3frame_vs_4frame_send_button() {
+        use crate::assets::{Assets, Sheet, UiMode};
+        use crate::draw::{Rect, Tex};
+        use crate::jsonc::parse;
+
+        let mut assets = Assets::synthetic(Profile::default(), vec![blank_font()], Default::default());
+        assets.profile_sd = Profile::from_value(parse(r#"{
+            "RightPanelAnchor": { "x": 0.5, "y": 0.5 },
+            "ItemCellSize": { "x": 29, "y": 29 }
+        }"#).unwrap());
+        let orig_json = r#"{
+            "type": "PlayerInventoryPanel", "name": "PlayerInventoryOriginalLayout",
+            "fields": { "rect": { "x": 0, "y": -240, "width": 320, "height": 432 }, "anchor": "$RightPanelAnchor" },
+            "children": [
+                { "type": "ClickCatcherWidget", "name": "click_catcher", "fields": { "rect": { "width": 320, "height": 432 } } },
+                { "type": "GridImageWidget", "name": "background", "fields": { "filename": "PANEL\\invchar6", "frame": 4, "frames": 4, "rows": 2 } },
+                { "type": "TextBoxWidget", "name": "gold_amount", "fields": { "rect": { "x": 108, "y": 392 } } },
+                { "type": "ButtonWidget", "name": "gold_button", "fields": { "rect": { "x": 84, "y": 391 }, "filename": "PANEL\\goldcoinbtn", "tooltipString": "Drop Gold", "onClickMessage": "PlayerInventoryPanelMessage:DropGold" } },
+                { "type": "ButtonWidget", "name": "close", "fields": { "rect": { "x": 18, "y": 384 }, "filename": "PANEL\\buysellbtn", "normalFrame": 10, "pressedFrame": 11, "tooltipString": "Close", "onClickMessage": "PlayerInventoryPanelMessage:Close" } },
+                { "type": "ButtonWidget", "name": "SendStashHidden", "fields": { "rect": { "x": 53, "y": 388, "width": 24, "height": 24 }, "filename": "PANEL\\custom_sendstash", "normalFrame": 2, "pressedFrame": 2, "onClickMessage": "PanelManager:OpenPanel:pkg/SendStash", "visible": false } },
+                { "type": "ButtonWidget", "name": "SendStashActive", "fields": { "rect": { "x": 53, "y": 388, "width": 24, "height": 24 }, "filename": "PANEL\\custom_sendstash", "tooltipString": "Send to stash", "normalFrame": 0, "pressedFrame": 1, "onClickMessage": "PanelManager:OpenPanel:pkg/SendStash" } },
+                { "type": "InventoryGridWidget", "name": "grid", "fields": { "rect": { "x": 19, "y": 212 }, "cellCount": { "x": 10, "y": 6 }, "cellSize": "$ItemCellSize", "gemSocketFilename": "PANEL\\gemsocket" } },
+                { "type": "InventorySlotWidget", "name": "slot_head", "fields": { "rect": { "x": 135, "y": 8, "width": 54, "height": 51 }, "cellSize": "$ItemCellSize", "location": "head", "backgroundFilename": "PANEL\\inv_helm_glove", "backgroundFrame": 1, "backgroundOffset": { "x": 0, "y": -3 } } },
+                { "type": "InventorySlotWidget", "name": "slot_gloves", "fields": { "rect": { "x": 21, "y": 153, "width": 54, "height": 53 }, "cellSize": "$ItemCellSize", "location": "gloves", "backgroundFilename": "PANEL\\inv_helm_glove", "backgroundOffset": { "x": -1, "y": -2 } } }
+            ]
+        }"#;
+        let exp_json = r#"{
+            "basedOn": "PlayerInventoryOriginalLayout.json",
+            "type": "PlayerInventoryPanel", "name": "PlayerInventoryExpansionLayout",
+            "children": [
+                { "type": "ImageWidget", "name": "background_right_arm", "fields": { "rect": { "x": 15, "y": 6 }, "filename": "PANEL\\invchar6Tab", "frame": 1 } },
+                { "type": "ImageWidget", "name": "background_left_arm", "fields": { "rect": { "x": 246, "y": 6 }, "filename": "PANEL\\invchar6Tab", "frame": 0 } },
+                { "type": "FocusableWidget", "name": "weaponswap_right_arm", "fields": { "rect": { "x": 20, "y": 7, "width": 56, "height": 24 } } },
+                { "type": "FocusableWidget", "name": "weaponswap_left_arm", "fields": { "rect": { "x": 251, "y": 7, "width": 56, "height": 24 } } }
+            ]
+        }"#;
+        assets.insert_layout("playerinventoryoriginallayout.json", parse(orig_json).unwrap());
+        assets.insert_layout("playerinventoryexpansionlayout.json", parse(exp_json).unwrap());
+
+        let viewport = Rect::new(240., 0., 1440., 1080.);
+        let mode = UiMode::classic(viewport, UiMode::CLASSIC_REF_SIZE);
+        let scale = mode.scale();
+
+        let mut bg = Sheet::solid("invchar6", 256, 256, 8, [180, 170, 160, 255]);
+        bg.frame_rects = vec![
+            [0, 0, 256, 256], [256, 0, 64, 256], [0, 256, 256, 176], [256, 256, 64, 176],
+            [512, 0, 256, 256], [768, 0, 64, 256], [512, 256, 256, 176], [768, 256, 64, 176],
+        ];
+        assets.insert_sheet_for(mode, "PANEL\\invchar6", bg);
+        assets.insert_sheet_for(mode, "PANEL\\invchar6Tab", Sheet::solid("invchar6Tab", 64, 28, 2, [210, 190, 120, 255]));
+        assets.insert_sheet_for(mode, "PANEL\\inv_helm_glove", Sheet::solid("inv_helm_glove", 54, 51, 2, [130, 130, 130, 255]));
+        assets.insert_sheet_for(mode, "PANEL\\goldcoinbtn", Sheet::solid("goldcoinbtn", 18, 18, 2, [240, 210, 80, 255]));
+        assets.insert_sheet_for(mode, "PANEL\\buysellbtn", Sheet::solid("buysellbtn", 32, 32, 20, [190, 90, 90, 255]));
+        assets.insert_sheet_for(mode, "PANEL\\custom_sendstash", Sheet::solid("custom_sendstash", 24, 24, 3, [100, 210, 140, 255]));
+        assets.insert_sheet_for(mode, "data/global/items/invhax", Sheet::solid("invhax", 28, 84, 1, [140, 180, 255, 255]));
+        assets.insert_sheet_for(mode, "data/global/items/invwide", Sheet::solid("invwide", 64, 32, 1, [255, 160, 120, 255]));
+
+        let layout = InventoryLayout::load_for(&assets, Variant::Expansion, mode).unwrap();
+        assert_eq!((layout.grid.origin, layout.grid.cells, layout.grid.cell), ([19., 212.], [10, 6], [29., 29.]));
+        let send_btn = layout.send_stash_button.as_ref().expect("visible classic send button");
+        assert_eq!(send_btn.at, [53., 388.]);
+
+        let items = [
+            Item { id: 1, label: "Axe", size: [1, 3], location: Location::Bag { column: 0, row: 3 }, icon: Some("data/global/items/invhax.dc6") },
+            Item { id: 2, label: "Wide", size: [1, 1], location: Location::Bag { column: 9, row: 5 }, icon: Some("data/global/items/invwide") },
+        ];
+        let inv = Inventory { size: [10, 6], equipment: &BODY_SLOTS, items: &items };
+        let mut panel = InventoryPanel::default();
+        panel.set_open(true);
+        panel.set_send_to_stash_available(true);
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut state = UiState::default();
+        let transform = layout.transform_in_mode(mode, [1920., 1080.]);
+
+        let same_sheet = |q: &crate::draw::Quad, sheet: &crate::assets::SheetRef| {
+            matches!(&q.tex, Tex::Sheet(s) if std::sync::Arc::ptr_eq(s, sheet))
+        };
+
+        // 1) Hover 3-frame Send-to-Stash button under Set One: must draw frame 0 (not disabled frame 2), no swap overlay.
+        let send_pt = transform.point([53. + 12., 388. + 12.]);
+        let hover = Input { cursor: send_pt, ..Default::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &hover, &mut state, 1920, 1080).with_mode(mode);
+        let frame_one = PanelFrame { inventory: &inv, gold: Some(500), weapon_set: Some(WeaponSet::One) };
+        assert_eq!(panel.draw(&mut ui, &layout, &frame_one), None);
+        let quads_one = ui.finish().0.quads;
+
+        let bg_sheet = assets.sheet_for(mode, "PANEL\\invchar6").unwrap();
+        assert_eq!(quads_one.iter().filter(|q| same_sheet(q, &bg_sheet)).count(), 4);
+        let tab_sheet = assets.sheet_for(mode, "PANEL\\invchar6Tab").unwrap();
+        assert_eq!(quads_one.iter().filter(|q| same_sheet(q, &tab_sheet)).count(), 0, "Set One uses baked-in tab art");
+        let send_sheet = assets.sheet_for(mode, "PANEL\\custom_sendstash").unwrap();
+        let send_quad = quads_one.iter().find(|q| same_sheet(q, &send_sheet)).expect("3-frame send button drawn");
+        assert!(send_quad.src[0].abs() < 1e-4, "3-frame classic send hover must stay on normal frame 0, src={:?}", send_quad.src);
+
+        // Equipment silhouettes: head draws frame 1, gloves draws frame 0.
+        let sil_sheet = assets.sheet_for(mode, "PANEL\\inv_helm_glove").unwrap();
+        let sil_quads: Vec<_> = quads_one.iter().filter(|q| same_sheet(q, &sil_sheet)).collect();
+        assert_eq!(sil_quads.len(), 2);
+        assert!((sil_quads[0].src[0] - 54.).abs() < 1e-4, "head silhouette uses backgroundFrame 1");
+        assert!(sil_quads[1].src[0].abs() < 1e-4, "gloves silhouette uses backgroundFrame 0");
+
+        // Oversized 64x32 classic icon inside a 1x1 29px cell preserves 2:1 aspect ratio and stays inside the cell.
+        let wide_sheet = assets.item_icon_for(mode, "data/global/items/invwide").unwrap();
+        let wide_quad = quads_one.iter().find(|q| same_sheet(q, &wide_sheet)).expect("classic wide icon drawn");
+        let wide_cell = transform.rect(layout.grid.footprint(9, 5, [1, 1]));
+        assert!(wide_quad.dst[2] <= wide_cell.w + 0.01 && wide_quad.dst[3] <= wide_cell.h + 0.01);
+        assert!((wide_quad.dst[2] / wide_quad.dst[3] - 2.0).abs() < 1e-3, "aspect ratio preserved");
+
+        // 2) Set Two draws both PANEL\invchar6Tab overlays, and pressing 3-frame send button uses frame 1.
+        let press_send = Input { cursor: send_pt, down: true, pressed: true, ..Default::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &press_send, &mut state, 1920, 1080).with_mode(mode);
+        let frame_two = PanelFrame { inventory: &inv, gold: Some(500), weapon_set: Some(WeaponSet::Two) };
+        assert_eq!(panel.draw(&mut ui, &layout, &frame_two), None);
+        let quads_two = ui.finish().0.quads;
+        assert_eq!(quads_two.iter().filter(|q| same_sheet(q, &tab_sheet)).count(), 2, "Set Two draws both swap overlays");
+        let send_pressed = quads_two.iter().find(|q| same_sheet(q, &send_sheet)).expect("pressed send button");
+        assert!((send_pressed.src[0] - 24.).abs() < 1e-4, "pressed 3-frame classic send uses frame 1");
+
+        // Release send button -> queues bulk send.
+        let release_send = Input { cursor: send_pt, released: true, ..Default::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &release_send, &mut state, 1920, 1080).with_mode(mode);
+        assert_eq!(panel.draw(&mut ui, &layout, &frame_two), None);
+        assert!(panel.take_send_all_to_stash());
+
+        // 3) 4-frame HD Send-to-Stash button still resolves explicit hover=1, pressed=2, disabled=3.
+        let hd_sheet = Sheet::solid("hd_send", 64, 64, 4, [200; 4]);
+        let hd_btn = ButtonLayout {
+            at: [70., 1350.],
+            sheet: "hd_send".into(),
+            hovered_frame: 1,
+            tooltip: String::new(),
+            sound: None,
+            message: "PanelManager:OpenPanel:pkg/SendStash".into(),
+            fields: serde_json::json!({"normalFrame": 0, "hoveredFrame": 1, "pressedFrame": 2}),
+        };
+        let hd_ui = Ui::new(&assets, &mut fonts, &hover, &mut state, 1920, 1080);
+        assert_eq!(resolve_button_frames(&hd_ui, &hd_btn, &hd_sheet), Frames { normal: 0, pressed: 2, disabled: 3, hovered: 1 });
+        drop(hd_ui);
+
+        // 4) Clicking weapon swap focus rect, gold drop, close, and bag_target_at_in_mode in classic viewport.
+        let mut click = |cursor: [f32; 2]| {
+            let mut out = None;
+            for input in [Input { cursor, down: true, pressed: true, ..Default::default() }, Input { cursor, released: true, ..Default::default() }] {
+                let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080).with_mode(mode);
+                out = out.or(panel.draw(&mut ui, &layout, &frame_one));
+            }
+            out
+        };
+        let swap_ii = transform.point([20. + 42., 7. + 12.]);
+        assert_eq!(click(swap_ii), Some(PanelEvent::SelectWeaponSet(WeaponSet::Two)));
+        let gold_pt = transform.point([84. + 9., 391. + 9.]);
+        assert_eq!(click(gold_pt), Some(PanelEvent::DropGold));
+        let bag_cell_9_5 = transform.rect(layout.grid.footprint(9, 5, [1, 1])).center();
+        assert_eq!(layout.bag_target_at_in_mode(mode, [1920., 1080.], [10, 6], bag_cell_9_5, [1, 1]), Some((9, 5)));
+        let _ = scale;
+        let close_pt = transform.point([18. + 16., 384. + 16.]);
+        assert_eq!(click(close_pt), Some(PanelEvent::Close));
+        assert!(!panel.is_open());
+    }
+
+    #[test]
+    fn installed_classic_inventory_draws_and_clicks_in_classic_mode() {
+        use crate::assets::{GameReader, UiMode};
+        use crate::draw::Rect;
+
+        let reader = GameReader::new().expect("the installed game files");
+        let assets = Assets::load(Box::new(reader)).unwrap();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut state = UiState::default();
+        let mode = UiMode::classic(Rect::new(240., 0., 1440., 1080.), UiMode::CLASSIC_REF_SIZE);
+        let exp = InventoryLayout::load_for(&assets, Variant::Expansion, mode).unwrap();
+        let items = [Item { id: 1, label: "Axe", size: [1, 3], location: Location::Bag { column: 0, row: 0 }, icon: Some("data/global/items/invhax.dc6") }];
+        let inv = Inventory { size: exp.grid.cells, equipment: &BODY_SLOTS, items: &items };
+        let frame = PanelFrame { inventory: &inv, gold: Some(777), weapon_set: Some(WeaponSet::Two) };
+        let mut panel = InventoryPanel::default();
+        panel.set_open(true);
+        let input = Input::default();
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080).with_mode(mode);
+        assert_eq!(panel.draw(&mut ui, &exp, &frame), None);
+        assert!(ui.mark() > 10, "classic expansion panel draws tiles, silhouettes, swap overlays, and DC6 icon");
+    }
+
+    #[test]
+    fn classic_button_tooltip_height_matches_hd_without_double_scaling() {
+        use crate::assets::UiMode;
+        use crate::draw::{Rect, Tex};
+
+        let profile = Profile::from_value(serde_json::json!({
+            "TooltipStyle": {
+                "fontStyle": { "pointSize": 36 },
+                "padding": [20, 12, 20, 12],
+                "backgroundColor": { "r": 0, "g": 0, "b": 0, "a": 192 }
+            }
+        }));
+        let assets = Assets::synthetic(profile, vec![blank_font()], Default::default());
+        assets.insert_sheet("btn", Sheet::solid("btn", 32, 32, 4, [200; 4]));
+        let classic_800 = UiMode::classic(Rect::new(0., 0., 800., 600.), UiMode::CLASSIC_REF_SIZE);
+        let classic_pb = UiMode::classic(Rect::new(200., 0., 1200., 900.), UiMode::CLASSIC_REF_SIZE);
+        assets.insert_sheet_for(classic_800, "btn", Sheet::solid("btn_c", 32, 32, 2, [200; 4]));
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let btn = ButtonLayout {
+            at: [100., 200.],
+            sheet: "btn".into(),
+            hovered_frame: 0,
+            tooltip: "Close".into(),
+            sound: None,
+            message: String::new(),
+            fields: serde_json::Value::Null,
+        };
+
+        let measure_tip_h = |fonts: &mut Fonts, mode: UiMode, w: u32, h: u32| -> f32 {
+            let mut st = UiState::default();
+            let pos = [300., 300.];
+            let inp = Input { cursor: [pos[0] + 4., pos[1] + 4.], ..Default::default() };
+            let mut ui = Ui::new(&assets, fonts, &inp, &mut st, w, h).with_mode(mode);
+            let _ = button_enabled(&mut ui, "test.tip", &btn, pos, true);
+            let quads = ui.finish().0.quads;
+            quads.iter().find(|q| matches!(q.tex, Tex::White) && q.tint[0] == 0. && q.tint[3] > 0.5).expect("tooltip backdrop").dst[3]
+        };
+
+        for (mode, w, h) in [(classic_800, 800, 600), (classic_pb, 1600, 900)] {
+            let hd_h = measure_tip_h(&mut fonts, UiMode::Hd, w, h);
+            let cl_h = measure_tip_h(&mut fonts, mode, w, h);
+            assert!((cl_h - hd_h).abs() < 0.5, "{w}x{h}: classic tooltip height {cl_h} should match HD {hd_h}");
+            assert!(cl_h > 10. && cl_h < 60., "{w}x{h}: unexpected classic tooltip height {cl_h}");
+        }
     }
 }

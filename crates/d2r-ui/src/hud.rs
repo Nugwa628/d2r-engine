@@ -14,7 +14,7 @@
 //!   not traced.
 //! - Lines below the clock (the automap info) step by the wrapper's minHeight (HYPOTHESIS, no retail capture).
 //! - The text follows the active profile, so Large Font Mode changes its size like the game's `$MediumFontSize`.
-use crate::assets::Face;
+use crate::assets::{Assets, Face, UiMode};
 use crate::draw::Rect;
 use crate::jsonc;
 use crate::style::{self, style_of};
@@ -23,7 +23,60 @@ use crate::ui::Ui;
 use serde_json::Value;
 
 pub const HUD_WARNINGS: &str = "hudwarningshd.json";
+pub const HUD_WARNINGS_CLASSIC: &str = "hudwarnings.json";
+pub const HUD_PANEL_CLASSIC: &str = "hudpanel.json";
 pub const CLOCK_FORMAT_KEY: &str = "HUDWarningsShowClockFormat";
+
+pub fn warnings_layout_for(mode: UiMode) -> &'static str {
+    match mode {
+        UiMode::Hd => HUD_WARNINGS,
+        UiMode::Classic { .. } => HUD_WARNINGS_CLASSIC,
+    }
+}
+
+pub fn hud_panel_for(mode: UiMode) -> &'static str {
+    match mode {
+        UiMode::Hd => crate::playtest_hud::HUD_PANEL,
+        UiMode::Classic { .. } => HUD_PANEL_CLASSIC,
+    }
+}
+
+pub fn classic_skill_icon_sheet(assets: &Assets, mode: UiMode, class_index: usize) -> Option<String> {
+    let list = assets.var_for(mode, "SkillIconFilenames");
+    list.as_array()?.get(class_index)?.as_str().map(str::to_string)
+}
+
+pub(crate) fn classic_font_points(font_type: Option<&str>) -> f32 {
+    match font_type.map(str::trim) {
+        Some("6pt") => 5.0,
+        Some("8pt") => 6.0,
+        Some("10pt") | Some("10ptF") => 7.5,
+        Some("12pt") | Some("12ptF") => 9.0,
+        Some("16pt") | Some("16ptF") => 11.5,
+        Some("24pt") => 17.0,
+        Some("30pt") => 21.0,
+        Some("42pt") => 29.0,
+        _ => 8.5,
+    }
+}
+
+pub(crate) fn text_style_in_mode(style_val: &Value, font_type: Option<&str>, mode: UiMode) -> Style {
+    let mut style = style_of(style_val);
+    if mode.is_classic() {
+        let font_type = font_type.map(str::trim).filter(|s| !s.is_empty());
+        if style_val.get("pointSize").is_none() {
+            style.size = classic_font_points(font_type);
+        } else if font_type.is_none() {
+            style.size *= mode.layout_height() / crate::ui::LAYOUT_HEIGHT;
+        }
+    }
+    style
+}
+
+pub(crate) fn widget_text_style(fields: &Value, mode: UiMode) -> Style {
+    let style_val = fields.get("style").unwrap_or(&Value::Null);
+    text_style_in_mode(style_val, fields.get("fontType").and_then(Value::as_str), mode)
+}
 
 /// Local wall-clock time (hour 0-23, minute).
 pub fn local_hm() -> (u32, u32) {
@@ -94,18 +147,24 @@ pub struct InfoStack {
 }
 
 pub fn info_stack(ui: &Ui) -> InfoStack {
-    let lay = ui.assets.layout(HUD_WARNINGS);
-    let field = |name: &str| jsonc::fields(&lay, &ui.assets.profile, name).unwrap_or(Value::Null);
+    let lay = ui.assets.layout(warnings_layout_for(ui.mode));
+    let profile = ui.assets.profile_for(ui.mode);
+    let field = |name: &str| jsonc::fields(&lay, profile, name).unwrap_or(Value::Null);
     let (panel, battery, info) = (field("HUDWarnings"), field("BatteryInfoTextWrapper"), field("InfoTextWrapper"));
     let n = |v: &Value, k: &str| jsonc::num(v.get(k)).unwrap_or(0.);
     let anchor = panel.get("anchor").map_or([1., 0.], |a| [n(a, "x"), n(a, "y")]);
     let rect = panel.get("rect").map_or([0., 0.], |r| [n(r, "x"), n(r, "y")]);
     let battery_height = n(&battery, "marginTop") + n(&battery, "minHeight") + n(&battery, "marginBottom");
+    let pitch = if ui.mode.is_classic() {
+        n(&battery, "minHeight").max(14.)
+    } else {
+        n(&info, "minHeight").max(40.)
+    };
     InfoStack {
         anchor,
         right: rect[0] - n(&info, "marginRight"),
         top: rect[1] + battery_height + n(&info, "marginTop"),
-        pitch: n(&info, "minHeight").max(40.),
+        pitch,
     }
 }
 
@@ -113,12 +172,13 @@ pub fn info_stack(ui: &Ui) -> InfoStack {
 /// below the clock, etc.) in the installed `InfoText` place and style (module notes).
 pub fn top_right_line(ui: &mut Ui, line_index: usize, text: &str) {
     let stack = info_stack(ui);
-    let lay = ui.assets.layout(HUD_WARNINGS);
-    let boxf = jsonc::fields(&lay, &ui.assets.profile, "InfoText").unwrap_or(Value::Null);
+    let lay = ui.assets.layout(warnings_layout_for(ui.mode));
+    let boxf = jsonc::fields(&lay, ui.assets.profile_for(ui.mode), "InfoText").unwrap_or(Value::Null);
     let o = ui.anchored(stack.anchor, [stack.right, stack.top + (line_index as f32) * stack.pitch]);
-    let style = style_of(boxf.get("style").unwrap_or(&Value::Null));
+    let style = widget_text_style(&boxf, ui.mode);
     let h = ui.px(stack.pitch);
-    ui.text(text, &style, Rect::new(0., o[1], o[0].max(0.), h));
+    let vp = ui.viewport();
+    ui.text(text, &style, Rect::new(vp.x, o[1], (o[0] - vp.x).max(0.), h));
 }
 
 /// The place of top-right info line `line_index` for HUD layers anchored to the automap info block: the top-left corner is
@@ -146,14 +206,20 @@ pub fn fps_ping_lines(fps: f32, ping_ms: Option<u32>) -> [String; 2] {
 
 /// Draws the `/fps` clean top-left corner overlay (`FPS: <N>` over `Ping: <N>`).
 pub fn fps_ping_overlay(ui: &mut Ui<'_>, fps: f32, ping_ms: Option<u32>) {
-    let mut style = Style::new(Face::BlizzardGlobal, 26., style::WHITE);
+    let (pt, pad, pitch_u, shadow_off) = if ui.mode.is_classic() {
+        (9.0, 8.0, 14.0, [1., 1.])
+    } else {
+        (26.0, 24.0, 44.0, [2., 2.])
+    };
+    let mut style = Style::new(Face::BlizzardGlobal, pt, style::WHITE);
     style.h = HAlign::Left;
     style.v = VAlign::Top;
-    style.shadow = Some(([0., 0., 0., 200. / 255.], [2., 2.]));
-    let x = ui.px(24.);
-    let y0 = ui.px(24.);
-    let pitch = ui.px(44.);
-    let w = (ui.w - x).max(0.);
+    style.shadow = Some(([0., 0., 0., 200. / 255.], shadow_off));
+    let vp = ui.viewport();
+    let x = vp.x + ui.px(pad);
+    let y0 = vp.y + ui.px(pad);
+    let pitch = ui.px(pitch_u);
+    let w = (vp.right() - x).max(0.);
     let h = pitch;
     for (idx, line) in fps_ping_lines(fps, ping_ms).iter().enumerate() {
         ui.text(line, &style, Rect::new(x, y0 + (idx as f32) * pitch, w, h));
@@ -180,6 +246,15 @@ pub fn durability_top_offset_with_minimap(top_right_lines: usize, right_minimap_
         base.max(820.0)
     } else {
         base
+    }
+}
+
+pub fn durability_top_offset_in_mode(mode: UiMode, top_right_lines: usize, right_minimap_open: bool) -> f32 {
+    let hd = durability_top_offset_with_minimap(top_right_lines, right_minimap_open);
+    if mode.is_classic() {
+        hd * (mode.layout_height() / crate::ui::LAYOUT_HEIGHT)
+    } else {
+        hd
     }
 }
 
@@ -270,8 +345,8 @@ pub fn durability_part_x_clip(part: DurabilityPart, frame_w: f32) -> [f32; 2] {
 
 /// Reads `(mediumDamageFraction, highDamageFraction)` from `hudwarningshd.json` `DurabilityWarning` (defaults `0.75`, `1.0`).
 pub fn durability_thresholds(ui: &Ui<'_>) -> (f32, f32) {
-    let lay = ui.assets.layout(HUD_WARNINGS);
-    let warn = jsonc::fields(&lay, &ui.assets.profile, "DurabilityWarning").unwrap_or(Value::Null);
+    let lay = ui.assets.layout(warnings_layout_for(ui.mode));
+    let warn = jsonc::fields(&lay, ui.assets.profile_for(ui.mode), "DurabilityWarning").unwrap_or(Value::Null);
     let med = jsonc::num(warn.get("mediumDamageFraction")).unwrap_or(0.75);
     let high = jsonc::num(warn.get("highDamageFraction")).unwrap_or(1.0);
     (med, high)
@@ -284,20 +359,29 @@ pub fn durability_warning(ui: &mut Ui<'_>, parts: &[(DurabilityPart, DurabilityB
         return None;
     }
     let sheet = ui.sheet(DURABILITY_SPRITE)?;
-    let lay = ui.assets.layout(HUD_WARNINGS);
-    let panel = jsonc::fields(&lay, &ui.assets.profile, "HUDWarnings").unwrap_or(Value::Null);
-    let warn = jsonc::fields(&lay, &ui.assets.profile, "DurabilityWarning").unwrap_or(Value::Null);
+    let lay = ui.assets.layout(warnings_layout_for(ui.mode));
+    let profile = ui.assets.profile_for(ui.mode);
+    let panel = jsonc::fields(&lay, profile, "HUDWarnings").unwrap_or(Value::Null);
+    let warn = jsonc::fields(&lay, profile, "DurabilityWarning").unwrap_or(Value::Null);
     let n = |v: &Value, k: &str| jsonc::num(v.get(k)).unwrap_or(0.);
     let anchor = panel.get("anchor").map_or([1., 0.], |a| [n(a, "x"), n(a, "y")]);
-    let rect = panel.get("rect").map_or([-40., 12.], |r| [n(r, "x"), n(r, "y")]);
+    let default_rect = if ui.mode.is_classic() { [-12., 4.] } else { [-40., 12.] };
+    let rect = panel.get("rect").map_or(default_rect, |r| [n(r, "x"), n(r, "y")]);
     let alpha_undamaged = jsonc::num(warn.get("undamagedAlpha")).unwrap_or(1.0);
     let alpha_damaged = jsonc::num(warn.get("damagedAlpha")).unwrap_or(1.0);
-    let fw = sheet.frame_w as f32;
-    let fh = sheet.h as f32;
+    let (fw_u, fh_u) = sheet.frame_size(0);
+    let fw = fw_u as f32;
+    let fh = fh_u as f32;
     let w_px = ui.px(fw);
     let h_px = ui.px(fh);
+    let vp = ui.viewport();
     let o = ui.anchored(anchor, [rect[0] - fw, rect[1] + top_offset_layout]);
-    let dst = Rect::new(o[0].clamp(0., (ui.w - w_px).max(0.)), o[1].clamp(0., (ui.h - h_px).max(0.)), w_px, h_px);
+    let dst = Rect::new(
+        o[0].clamp(vp.x, (vp.right() - w_px).max(vp.x)),
+        o[1].clamp(vp.y, (vp.bottom() - h_px).max(vp.y)),
+        w_px,
+        h_px,
+    );
     for &(part, band) in parts {
         let frame = durability_frame(part, band);
         if frame < sheet.frames {
@@ -305,12 +389,17 @@ pub fn durability_warning(ui: &mut Ui<'_>, parts: &[(DurabilityPart, DurabilityB
                 DurabilityBand::Undamaged => alpha_undamaged,
                 DurabilityBand::Damaged | DurabilityBand::Broken => alpha_damaged,
             };
-            let [x0, x1] = durability_part_x_clip(part, fw);
+            let (pfw, pfh) = sheet.frame_size(frame);
+            let [x0, x1] = if ui.mode.is_classic() {
+                [0.0, pfw as f32]
+            } else {
+                durability_part_x_clip(part, pfw as f32)
+            };
             let sw = (x1 - x0).max(0.0);
             if sw > 0.0 {
-                let scale_x = if fw > 0.0 { dst.w / fw } else { 1.0 };
+                let scale_x = if pfw > 0 { dst.w / pfw as f32 } else { 1.0 };
                 let sub_dst = Rect::new(dst.x + x0 * scale_x, dst.y, sw * scale_x, dst.h);
-                ui.image_part(&sheet, frame, [x0, 0.0, sw, fh], sub_dst, [1., 1., 1., alpha]);
+                ui.image_part(&sheet, frame, [x0, 0.0, sw, pfh as f32], sub_dst, [1., 1., 1., alpha]);
             }
         }
     }
@@ -483,5 +572,85 @@ mod tests {
             assert!(c0 > 1000, "{part:?} frame must be non-empty (got {c0})");
             assert_eq!((c0, c1, c2), (c0, c0, c0), "{part:?} pixel footprint must match across all 3 color bands");
         }
+    }
+
+    #[test]
+    fn classic_hud_warnings_and_skill_icons_resolve_in_classic_viewport() {
+        use crate::{
+            assets::{Assets, GameReader, UiMode},
+            text::Fonts,
+            ui::{Input, UiState},
+        };
+        let reader = GameReader::new().expect("installed game files");
+        let assets = Assets::load(Box::new(reader)).unwrap();
+        let classic = UiMode::classic(Rect::new(240., 0., 1440., 1080.), UiMode::CLASSIC_REF_SIZE);
+
+        assert_eq!(hud_panel_for(UiMode::Hd), crate::playtest_hud::HUD_PANEL);
+        assert_eq!(hud_panel_for(classic), HUD_PANEL_CLASSIC);
+        assert_eq!(warnings_layout_for(UiMode::Hd), HUD_WARNINGS);
+        assert_eq!(warnings_layout_for(classic), HUD_WARNINGS_CLASSIC);
+        assert_eq!(classic_skill_icon_sheet(&assets, classic, 0).as_deref(), Some("SPELLS/AmSkillicon"));
+        assert_eq!(classic_skill_icon_sheet(&assets, classic, 7).as_deref(), Some("SPELLS/WaSkillicon"));
+        assert_eq!(classic_skill_icon_sheet(&assets, classic, 8).as_deref(), Some("SPELLS/Skillicon"));
+
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut st = UiState::default();
+        let input = Input { cursor: [-1., -1.], ..Default::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, 1920, 1080).with_mode(classic);
+        let stack = info_stack(&ui);
+        assert_eq!(stack, InfoStack { anchor: [1., 0.], right: -16., top: 24., pitch: 16. });
+
+        let line0 = top_right_line_rect(&ui, 0);
+        let scale = 1.8f32;
+        assert!((line0.x - (240. + 1440. - 16. * scale)).abs() < 1e-3, "{line0:?}");
+        assert!((line0.y - 24. * scale).abs() < 1e-3, "{line0:?}");
+
+        clock(&mut ui, "10:37 PM");
+        let duro = durability_warning(
+            &mut ui,
+            &[(DurabilityPart::Head, DurabilityBand::Damaged), (DurabilityPart::Torso, DurabilityBand::Broken)],
+            24.,
+        )
+        .expect("classic durability paperdoll");
+        assert!((duro.w - 48. * scale).abs() < 1e-3 && (duro.h - 64. * scale).abs() < 1e-3, "{duro:?}");
+        assert!(duro.x >= 240. && duro.right() <= 1680., "{duro:?}");
+        let (list, _, _) = ui.finish();
+        assert!(list.quads.iter().any(|q| matches!(q.tex, crate::draw::Tex::Glyphs)));
+        let duro_quads: Vec<_> = list
+            .quads
+            .iter()
+            .filter(|q| matches!(&q.tex, crate::draw::Tex::Sheet(s) if s.name.ends_with("/duroicon.dc6")))
+            .collect();
+        assert_eq!(duro_quads.len(), 2);
+        assert_eq!((duro_quads[0].src[2], duro_quads[0].src[3]), (48., 64.));
+    }
+
+    #[test]
+    fn durability_top_offset_in_mode_scales_classic_and_preserves_hd() {
+        let mode_800 = UiMode::classic(Rect::new(240., 0., 1440., 1080.), [800., 600.]);
+        let mode_640 = UiMode::classic(Rect::new(0., 0., 640., 480.), [640., 480.]);
+        let r800 = 600.0 / crate::ui::LAYOUT_HEIGHT;
+        let r640 = 480.0 / crate::ui::LAYOUT_HEIGHT;
+        for (lines, minimap) in [(0, false), (1, false), (2, false), (0, true), (2, true)] {
+            let hd = durability_top_offset_with_minimap(lines, minimap);
+            assert_eq!(durability_top_offset_in_mode(UiMode::Hd, lines, minimap), hd);
+            assert!((durability_top_offset_in_mode(mode_800, lines, minimap) - hd * r800).abs() < 1e-3);
+            assert!((durability_top_offset_in_mode(mode_640, lines, minimap) - hd * r640).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn widget_text_style_scales_classic_point_size_without_font_type() {
+        use serde_json::json;
+        let mode_800 = UiMode::classic(Rect::new(0., 0., 800., 600.), [800., 600.]);
+        let mode_640 = UiMode::classic(Rect::new(0., 0., 640., 480.), [640., 480.]);
+        let hd_counter = json!({ "style": { "pointSize": 28 } });
+        assert_eq!(widget_text_style(&hd_counter, UiMode::Hd).size, 28.0);
+        assert!((widget_text_style(&hd_counter, mode_800).size - 28.0 * 600.0 / crate::ui::LAYOUT_HEIGHT).abs() < 1e-3);
+        assert!((widget_text_style(&hd_counter, mode_640).size - 28.0 * 480.0 / crate::ui::LAYOUT_HEIGHT).abs() < 1e-3);
+        let typed = json!({ "fontType": "16pt" });
+        assert_eq!(widget_text_style(&typed, mode_800).size, 11.5);
+        let typed_explicit = json!({ "fontType": "16pt", "style": { "pointSize": 12 } });
+        assert_eq!(widget_text_style(&typed_explicit, mode_800).size, 12.0);
     }
 }

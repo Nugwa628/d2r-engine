@@ -33,7 +33,7 @@
 use crate::assets::{Assets, UiMode};
 use crate::jsonc::{self, LRect};
 use crate::style::style_of;
-use crate::text::Style;
+use crate::text::{Style, VAlign};
 use serde_json::{Map, Value};
 
 /// Classic (original game) or Expansion (Lord of Destruction) inventory panel.
@@ -438,18 +438,21 @@ pub struct SlotLayout {
     /// the widget's `rect.scale` (1 when absent); the slot's item, ghost and background are drawn at this scale
     pub scale: f32,
     pub background: Option<String>,
+    pub background_frame: u32,
+    pub background_offset: [f32; 2],
+    pub item_offset: [f32; 2],
     pub gem_socket: Option<String>,
 }
 
 /// One arm's weapon swap tab (Expansion).
 #[derive(Clone, Debug)]
 pub struct SwapTabLayout {
-    /// `background_*_arm_selected`: shown while set I is active (tab frame 0, see the module note)
-    pub set_one: ImageLayout,
-    /// `background_*_arm`: shown while set II is active (tab frame 1)
+    /// `background_*_arm_selected`: shown while set I is active (absent in Classic where set I is baked into the panel)
+    pub set_one: Option<ImageLayout>,
+    /// `background_*_arm`: shown while set II is active
     pub set_two: ImageLayout,
-    /// `text_i_*`, `text_ii_*`
-    pub labels: [TextLayout; 2],
+    /// `text_i_*`, `text_ii_*` (absent in Classic)
+    pub labels: Option<[TextLayout; 2]>,
     /// `weaponswap_*_arm`
     pub focus: LRect,
 }
@@ -477,6 +480,7 @@ pub struct InventoryLayout {
     pub gold_amount: Option<TextLayout>,
     pub gold_button: Option<ButtonLayout>,
     pub send_stash_button: Option<ButtonLayout>,
+    pub inv_tabs_button: Option<ButtonLayout>,
     pub close: Option<ButtonLayout>,
     pub grid: GridLayout,
     pub slots: Vec<SlotLayout>,
@@ -517,7 +521,11 @@ impl InventoryLayout {
     /// physical button-up position; the same grid transform and footprint rule as the panel's own hover). `bag` is
     /// the served grid and is authoritative: it can be larger than the installed art grid.
     pub fn bag_target_at(&self, extent: [f32; 2], bag: [u8; 2], cursor: [f32; 2], size: [u8; 2]) -> Option<(u8, u8)> {
-        let grid = ScreenGrid::new(&self.grid, self.transform(extent), bag);
+        self.bag_target_at_in_mode(UiMode::Hd, extent, bag, cursor, size)
+    }
+
+    pub fn bag_target_at_in_mode(&self, mode: UiMode, extent: [f32; 2], bag: [u8; 2], cursor: [f32; 2], size: [u8; 2]) -> Option<(u8, u8)> {
+        let grid = ScreenGrid::new(&self.grid, self.transform_in_mode(mode, extent), bag);
         if !grid.fits(0, 0, size) {
             return None;
         }
@@ -531,13 +539,17 @@ impl InventoryLayout {
 
     pub fn load_for(assets: &Assets, variant: Variant, mode: UiMode) -> Result<Self, String> {
         let tree = merged(assets, variant.layout_file_for(mode), 0);
-        Self::from_tree(&tree, assets.profile_for(mode), variant)
+        Self::from_tree_for(&tree, assets.profile_for(mode), variant, mode)
     }
 
     /// Reads an already merged widget tree (tests use the installed text).
     pub fn from_tree(tree: &Value, profile: &jsonc::Profile, variant: Variant) -> Result<Self, String> {
+        Self::from_tree_for(tree, profile, variant, UiMode::Hd)
+    }
+
+    pub fn from_tree_for(tree: &Value, profile: &jsonc::Profile, variant: Variant, mode: UiMode) -> Result<Self, String> {
         if tree.get("type").and_then(Value::as_str) != Some("PlayerInventoryPanel") {
-            return Err(format!("{}: no PlayerInventoryPanel", variant.layout_file()));
+            return Err(format!("{}: no PlayerInventoryPanel", variant.layout_file_for(mode)));
         }
         let fields = |name: &str| -> Option<Value> { jsonc::fields(tree, profile, name) };
         let root = profile.resolve(tree.get("fields").unwrap_or(&Value::Null));
@@ -550,9 +562,20 @@ impl InventoryLayout {
         };
         let text = |name: &str| -> Option<TextLayout> {
             let f = fields(name)?;
+            let rect = jsonc::rect_of(f.get("rect"));
+            let raw_style = f.get("style").unwrap_or(&Value::Null);
+            let mut style = style_of(raw_style);
+            if mode.is_classic() {
+                if raw_style.get("pointSize").is_none() {
+                    style.size = 9.;
+                }
+                if rect.h == 0. && raw_style.pointer("/alignment/v").is_none() {
+                    style.v = VAlign::Top;
+                }
+            }
             Some(TextLayout {
-                rect: jsonc::rect_of(f.get("rect")),
-                style: style_of(f.get("style").unwrap_or(&Value::Null)),
+                rect,
+                style,
                 text: f.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
             })
         };
@@ -577,11 +600,22 @@ impl InventoryLayout {
                 return None;
             }
             let msg = f.get("onClickMessage").and_then(Value::as_str)?;
-            let tail = msg.rsplit('/').next()?;
+            let tail = msg.rsplit(['/', ':']).next()?;
             (tail.eq_ignore_ascii_case("SendStash") || tail.eq_ignore_ascii_case("SendToStash"))
                 .then(|| button_from(f))
                 .flatten()
         });
+        let inv_tabs_button = fields("InvTabsButton")
+            .filter(|f| f.get("visible").and_then(Value::as_bool) != Some(false))
+            .map(|f| ButtonLayout {
+                at: xy(&f),
+                sheet: f.get("filename").and_then(Value::as_str).unwrap_or("").to_string(),
+                hovered_frame: jsonc::num(f.get("hoveredFrame")).unwrap_or(0.) as u32,
+                tooltip: f.get("tooltipString").and_then(Value::as_str).unwrap_or("").to_string(),
+                sound: f.get("sound").and_then(Value::as_str).map(str::to_string),
+                message: f.get("onClickMessage").and_then(Value::as_str).unwrap_or("").to_string(),
+                fields: f,
+            });
         let string = |f: &Value, k: &str| f.get(k).and_then(Value::as_str).map(str::to_string);
 
         let g = fields("grid").ok_or("no grid widget")?;
@@ -603,23 +637,38 @@ impl InventoryLayout {
                 cell: [cell[0] * scale, cell[1] * scale],
                 scale,
                 background: string(&f, "backgroundFilename"),
+                background_frame: jsonc::num(f.get("backgroundFrame")).unwrap_or(0.).max(0.) as u32,
+                background_offset: jsonc::xy_of(f.get("backgroundOffset")),
+                item_offset: jsonc::xy_of(f.get("itemOffset")),
                 gem_socket: string(&f, "gemSocketFilename"),
             });
         }
         let swap = (|| {
             let arm = |side: &str| -> Option<SwapTabLayout> {
-                Some(SwapTabLayout {
-                    set_one: image(&format!("background_{side}_arm_selected"))?,
-                    set_two: image(&format!("background_{side}_arm"))?,
-                    labels: [text(&format!("text_i_{}", screen_side(side)))?, text(&format!("text_ii_{}", screen_side(side)))?],
-                    focus: jsonc::rect_of(fields(&format!("weaponswap_{side}_arm"))?.get("rect")),
-                })
+                let set_one = image(&format!("background_{side}_arm_selected"));
+                let set_two = image(&format!("background_{side}_arm"))?;
+                let labels = (|| {
+                    Some([
+                        text(&format!("text_i_{}", screen_side(side)))?,
+                        text(&format!("text_ii_{}", screen_side(side)))?,
+                    ])
+                })();
+                let focus = jsonc::rect_of(fields(&format!("weaponswap_{side}_arm"))?.get("rect"));
+                Some(SwapTabLayout { set_one, set_two, labels, focus })
             };
-            Some(SwapLayout {
-                tabs: [arm("right")?, arm("left")?],
-                active_color: jsonc::color_of(root.get("activeWeaponSwapFontColor"))?,
-                inactive_color: jsonc::color_of(root.get("inactiveWeaponSwapFontColor"))?,
-            })
+            let tabs = [arm("right")?, arm("left")?];
+            let has_labels = tabs.iter().all(|t| t.labels.is_some());
+            let active_color = match jsonc::color_of(root.get("activeWeaponSwapFontColor")) {
+                Some(c) => c,
+                None if has_labels => return None,
+                None => crate::style::WHITE,
+            };
+            let inactive_color = match jsonc::color_of(root.get("inactiveWeaponSwapFontColor")) {
+                Some(c) => c,
+                None if has_labels => return None,
+                None => crate::style::WHITE,
+            };
+            Some(SwapLayout { tabs, active_color, inactive_color })
         })();
         Ok(InventoryLayout {
             variant,
@@ -633,6 +682,7 @@ impl InventoryLayout {
             gold_amount: text("gold_amount"),
             gold_button: button("gold_button"),
             send_stash_button,
+            inv_tabs_button,
             close: button("close"),
             grid,
             slots,
@@ -809,8 +859,9 @@ mod tests {
         assert_eq!(classic.slot(body_loc::HEAD).unwrap().background.as_deref(), Some("PANEL\\Inventory\\Inventory_Paperdoll_HeadArmor"));
         assert!(classic.swap.is_none(), "no weapon swap in Classic");
         assert!(classic.send_stash_button.is_none());
+        assert!(classic.inv_tabs_button.is_none());
 
-        // Layout-authored Send-to-Stash button prefers the visible variant over hidden disabled ones.
+        // Layout-authored Send-to-Stash and InvTabsButton parse once and skip visible=false variants.
         let mut with_send = classic_tree.clone();
         with_send["children"].as_array_mut().unwrap().extend([
             json!({
@@ -821,12 +872,18 @@ mod tests {
                 "type": "ButtonWidget", "name": "SendActive",
                 "fields": {"rect": {"x": 70, "y": 1350}, "filename": "PANEL\\custom\\send", "normalFrame": 0, "hoveredFrame": 1, "pressedFrame": 2, "tooltipString": "Send items", "onClickMessage": "PanelManager:OpenPanel:pkg/SendStash"}
             }),
+            json!({
+                "type": "ButtonWidget", "name": "InvTabsButton",
+                "fields": {"rect": {"x": 260, "y": 384, "width": 32, "height": 32}, "filename": "PANEL\\invtabs_button", "normalFrame": 0, "pressedFrame": 1, "tooltipString": "Inventory Tabs"}
+            }),
         ]);
         let parsed_send = InventoryLayout::from_tree(&with_send, &p, Variant::Classic).unwrap();
         let btn = parsed_send.send_stash_button.expect("visible send button");
         assert_eq!((btn.at, btn.sheet.as_str(), btn.tooltip.as_str()), ([70., 1350.], "PANEL\\custom\\send", "Send items"));
         let frames = btn.frames();
         assert_eq!((frames.normal, frames.hovered, frames.pressed, frames.disabled), (0, 1, 2, 3));
+        let tabs_btn = parsed_send.inv_tabs_button.expect("visible InvTabsButton");
+        assert_eq!((tabs_btn.at, tabs_btn.sheet.as_str(), tabs_btn.tooltip.as_str()), ([260., 384.], "PANEL\\invtabs_button", "Inventory Tabs"));
 
         // Expansion = the Classic file with the derived widgets merged over it by name.
         let expansion_tree = merge_widget(&classic_tree, &expansion_input());
@@ -837,9 +894,12 @@ mod tests {
         assert_eq!(expansion.click_catcher, classic.click_catcher);
         assert_eq!(expansion.slots.len(), classic.slots.len());
         let swap = expansion.swap.expect("Expansion weapon swap tabs");
-        assert_eq!((swap.tabs[0].set_one.frame, swap.tabs[0].set_two.frame, swap.tabs[0].set_one.at), (0, 1, [99., 179.]));
+        let set_one = swap.tabs[0].set_one.as_ref().expect("HD set_one overlay");
+        let labels0 = swap.tabs[0].labels.as_ref().expect("HD labels");
+        let labels1 = swap.tabs[1].labels.as_ref().expect("HD labels");
+        assert_eq!((set_one.frame, swap.tabs[0].set_two.frame, set_one.at), (0, 1, [99., 179.]));
         assert_eq!(swap.tabs[1].focus, LRect { x: 850., y: 179., w: 215., h: 48. });
-        assert_eq!((swap.tabs[0].labels[0].text.as_str(), swap.tabs[0].labels[1].rect.x, swap.tabs[1].labels[1].rect.x), ("I", 205., 956.));
+        assert_eq!((labels0[0].text.as_str(), labels0[1].rect.x, labels1[1].rect.x), ("I", 205., 956.));
         assert_eq!((swap.active_color, swap.inactive_color), ([200. / 255., 200. / 255., 200. / 255., 1.], [80. / 255., 90. / 255., 110. / 255., 1.]));
     }
 
@@ -925,6 +985,7 @@ mod tests {
             gold_amount: None,
             gold_button: None,
             send_stash_button: None,
+            inv_tabs_button: None,
             close: None,
             grid: GridLayout { origin: [100., 100.], cells, cell: [10., 10.], scale: 1., gem_socket: None },
             slots: Vec::new(),
@@ -1082,5 +1143,17 @@ mod tests {
         );
         let close = exp.close.as_ref().expect("classic close button");
         assert_eq!(close.frames(), crate::ui::Frames { normal: 10, pressed: 11, disabled: 10, hovered: 10 });
+        let swap = exp.swap.as_ref().expect("classic expansion weapon swap overlays");
+        assert!(swap.tabs[0].set_one.is_none() && swap.tabs[0].labels.is_none());
+        assert_eq!((swap.tabs[0].set_two.sheet.as_str(), swap.tabs[0].set_two.frame), ("PANEL\\invchar6Tab", 1));
+        assert_eq!((swap.tabs[1].set_two.sheet.as_str(), swap.tabs[1].set_two.frame), ("PANEL\\invchar6Tab", 0));
+        assert!(swap.tabs[0].focus.w > 0. && swap.tabs[1].focus.w > 0.);
+        assert_eq!(exp.slots.len(), 10);
+        let head = exp.slot(body_loc::HEAD).expect("head slot");
+        assert_eq!((head.background.as_deref(), head.background_frame), (Some("PANEL\\inv_helm_glove"), 1));
+        let gloves = exp.slot(body_loc::GLOVES).expect("gloves slot");
+        assert_eq!((gloves.background.as_deref(), gloves.background_frame), (Some("PANEL\\inv_helm_glove"), 0));
+        let orig = InventoryLayout::load_for(&assets, Variant::Classic, mode).expect("classic original inventory layout");
+        assert!(orig.swap.is_none(), "original layout has no weapon swap overlays");
     }
 }

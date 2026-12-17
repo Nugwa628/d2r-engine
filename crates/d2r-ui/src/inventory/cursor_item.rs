@@ -26,7 +26,7 @@
 //!   opaque pixel of each column down, so the globe interiors and the bar count as HUD. STATIC alpha of the installed
 //!   sprite; that a click on the control panel never reaches the world is the classic rule (HYPOTHESIS for D2R).
 
-use crate::assets::Assets;
+use crate::assets::{Assets, UiMode};
 use crate::draw::Rect;
 use crate::jsonc;
 use crate::ui::Ui;
@@ -51,7 +51,11 @@ pub struct CursorItem<'a> {
 
 /// One item cell in layout units from the installed profile; `None` when the profile has no positive value.
 pub fn cell_size(assets: &Assets) -> Option<[f32; 2]> {
-    let cell = jsonc::xy_of(Some(&assets.profile.resolve(&Value::String(CELL_KEY.into()))));
+    cell_size_for(assets, UiMode::Hd)
+}
+
+pub fn cell_size_for(assets: &Assets, mode: UiMode) -> Option<[f32; 2]> {
+    let cell = jsonc::xy_of(Some(&assets.profile_for(mode).resolve(&Value::String(CELL_KEY.into()))));
     (cell[0] > 0. && cell[1] > 0.).then_some(cell)
 }
 
@@ -72,9 +76,9 @@ pub fn area(ui: &Ui<'_>, pointer: [f32; 2], size: [u8; 2], cell: [f32; 2]) -> Re
 pub fn draw_styled(ui: &mut Ui<'_>, item: Option<&CursorItem<'_>>, visual: ItemVisual) -> Option<Rect> {
     let item = item?;
     let size = item.size.filter(|s| s[0] > 0 && s[1] > 0)?;
-    let cell = cell_size(ui.assets)?;
+    let cell = cell_size_for(ui.assets, ui.mode)?;
     let p = ui.input.cursor;
-    if p[0] < 0. || p[1] < 0. || p[0] >= ui.w || p[1] >= ui.h {
+    if !ui.viewport().contains(p) {
         return None;
     }
     let r = area(ui, p, size, cell);
@@ -100,8 +104,20 @@ pub fn ui_fast_frame_on() -> bool {
 /// note): inside the installed `HUDPanel` `Overlay` sprite, at or below the first opaque pixel of its column. `false`
 /// without the layout or the sprite.
 pub fn hud_covers(assets: &Assets, size: [f32; 2], scale: f32, point: [f32; 2]) -> bool {
+    hud_covers_with_scale(assets, UiMode::Hd, size, scale, point)
+}
+
+/// Mode-aware lower HUD coverage check in HD (`hudpanelhd.json`) and Classic (`hudpanel.json`).
+pub fn hud_covers_in_mode(assets: &Assets, mode: UiMode, size: [f32; 2], point: [f32; 2]) -> bool {
+    hud_covers_with_scale(assets, mode, size, mode.scale_for(size[1]), point)
+}
+
+fn hud_covers_with_scale(assets: &Assets, mode: UiMode, size: [f32; 2], scale: f32, point: [f32; 2]) -> bool {
     if scale <= 0. {
         return false;
+    }
+    if mode.is_classic() {
+        return hud_covers_classic(assets, mode, size, point);
     }
     if crate::playtest_hud::ui_hud_cache_on() {
         let cache = crate::playtest_hud::LowerHudCache::get(assets);
@@ -132,6 +148,55 @@ pub fn hud_covers(assets: &Assets, size: [f32; 2], scale: f32, point: [f32; 2]) 
     }
     let (x, y) = (x as u32, y as u32);
     (0..=y).any(|row| sheet.rgba[((row * sheet.strip_w + x) * 4 + 3) as usize] > 0)
+}
+
+fn hud_covers_classic(assets: &Assets, mode: UiMode, size: [f32; 2], point: [f32; 2]) -> bool {
+    use crate::inventory_layout::PanelTransform;
+    use crate::jsonc::LRect;
+    use crate::playtest_hud::Panel;
+
+    let hud = assets.layout(Panel::HUD_PANEL_CLASSIC);
+    let Some(panel) = Panel::from_layout_for_mode(&hud, mode) else { return false };
+    let profile = assets.profile_for(mode);
+    let transform = PanelTransform::new_in_mode(mode, size, panel.anchor, panel.rect, 1.0);
+
+    if let Some(catcher) = jsonc::fields(&hud, profile, "BGClickCatcher") {
+        let cr = jsonc::rect_of(catcher.get("rect"));
+        let clamped = LRect { x: 0., y: cr.y, w: panel.rect.w, h: (panel.rect.h - cr.y).max(0.) };
+        if transform.rect(clamped).contains(point) {
+            return true;
+        }
+    }
+
+    let left_node = jsonc::find(&hud, "Left");
+    let right_node = jsonc::find(&hud, "Right");
+    let right_w = right_node
+        .and_then(|n| n.get("fields"))
+        .map(|f| jsonc::rect_of(profile.resolve(f).get("rect")).w)
+        .filter(|w| *w > 0.)
+        .unwrap_or(165.);
+    let right_x = if right_node.is_some() { panel.rect.w - right_w } else { 0. };
+    let health_node = left_node.and_then(|c| jsonc::find(c, "HealthBall")).or_else(|| jsonc::find(&hud, "HealthBall"));
+    let mana_node = right_node.and_then(|c| jsonc::find(c, "ManaBall")).or_else(|| jsonc::find(&hud, "ManaBall"));
+
+    for (node, container_x, is_health) in [(health_node, 0.0f32, true), (mana_node, right_x, false)] {
+        let Some(ball_f) = node.and_then(|n| n.get("fields")).map(|f| profile.resolve(f)) else { continue };
+        let raw_r = jsonc::rect_of(ball_f.get("rect"));
+        let (bw, bh) = if raw_r.w > 0. && raw_r.h > 0. {
+            (raw_r.w, raw_r.h)
+        } else if let Some(s) = ball_f.get("filename").and_then(Value::as_str).and_then(|f| assets.sheet_for(mode, f)) {
+            let frame = if is_health { 0 } else if s.frames > 1 { 1 } else { 0 };
+            let (fw, fh) = s.frame_size(frame);
+            (fw as f32, fh as f32)
+        } else {
+            (80., 80.)
+        };
+        let br = transform.rect(LRect { x: container_x + raw_r.x, y: raw_r.y, w: bw, h: bh });
+        if br.contains(point) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -247,5 +312,82 @@ mod tests {
         assert_eq!(drawn, Rect::new(600. - 49., 400. - 73.5, 98., 147.));
         let tint = super::super::item_icon_tint(&assets, ItemVisual { ethereal: true, quantity: Some(10) });
         assert!((tint[3] - 0.5).abs() < 1e-4, "ethereal cursor item uses 0.5 alpha");
+    }
+
+    #[test]
+    fn classic_cursor_item_uses_sd_cell_size_pillarbox_viewport_and_dc6_icon() {
+        use crate::assets::Sheet;
+        use crate::jsonc::Profile;
+        use crate::text::Fonts;
+        use crate::ui::{Input, UiState};
+
+        let mut assets = Assets::synthetic(Profile::default(), vec![crate::search_list::test_support::box_font()], Default::default());
+        assets.profile_sd = Profile::from_value(serde_json::json!({ "ItemCellSize": { "x": 29, "y": 29 } }));
+        let viewport = Rect::new(240., 0., 1440., 1080.);
+        let classic = UiMode::classic(viewport, UiMode::CLASSIC_REF_SIZE);
+        assert_eq!(cell_size_for(&assets, classic), Some([29., 29.]));
+        assets.insert_sheet_for(classic, "data/global/items/invhax", Sheet::solid("invhax", 28, 84, 1, [255; 4]));
+
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut st = UiState::default();
+        let item = CursorItem { id: 9, label: "Axe", size: Some([1, 3]), icon: Some("data/global/items/invhax.dc6") };
+
+        // Pointer in the right side of the 4:3 pillarbox (x=1520 >= viewport.w=1440, but inside [240..1680]).
+        let inside = Input { cursor: [1520., 540.], ..Default::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &inside, &mut st, 1920, 1080).with_mode(classic);
+        let drawn = draw(&mut ui, Some(&item)).expect("drawn inside classic pillarbox");
+        let scale = classic.scale();
+        assert!((drawn.w - 29. * scale).abs() < 1e-3 && (drawn.h - 87. * scale).abs() < 1e-3);
+        assert_eq!(ui.list.quads.len(), 1);
+        drop(ui);
+
+        let outside_left = Input { cursor: [100., 540.], ..Default::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &outside_left, &mut st, 1920, 1080).with_mode(classic);
+        assert_eq!(draw(&mut ui, Some(&item)), None, "left pillarbox margin draws nothing");
+    }
+
+    #[test]
+    fn hud_covers_in_mode_covers_classic_bar_and_orbs_in_native_and_pillarbox() {
+        use crate::jsonc::Profile;
+        use crate::playtest_hud::Panel;
+
+        let assets = Assets::synthetic(Profile::default(), vec![], Default::default());
+        let native = UiMode::classic(Rect::new(0., 0., 800., 600.), UiMode::CLASSIC_REF_SIZE);
+        let pillarbox = UiMode::classic(Rect::new(200., 0., 1200., 900.), UiMode::CLASSIC_REF_SIZE);
+
+        assert!(!hud_covers_in_mode(&assets, native, [800., 600.], [400., 580.]), "missing hudpanel.json");
+
+        assets.insert_layout(
+            Panel::HUD_PANEL_CLASSIC,
+            serde_json::json!({
+                "type": "SDHeadsUpPanel",
+                "name": "HUDPanel",
+                "fields": { "anchor": { "x": 0.5, "y": 1 }, "rect": { "y": -104, "height": 104 } },
+                "children": [
+                    { "type": "ClickCatcherWidget", "name": "BGClickCatcher", "fields": { "rect": { "y": 56 } } },
+                    {
+                        "type": "Widget", "name": "Left", "fields": { "rect": { "width": 165, "height": 104 } },
+                        "children": [{ "type": "AttributeBallWidget", "name": "HealthBall", "fields": { "rect": { "x": 30, "y": 11 } } }]
+                    },
+                    {
+                        "type": "Widget", "name": "Right", "fields": { "rect": { "width": 165, "height": 104 } },
+                        "children": [{ "type": "AttributeBallWidget", "name": "ManaBall", "fields": { "rect": { "x": 55, "y": 11 } } }]
+                    }
+                ]
+            }),
+        );
+
+        for (mode, size, vp_x, scale) in [(native, [800., 600.], 0., 1.0f32), (pillarbox, [1600., 900.], 200., 1.5f32)] {
+            let bar_top = size[1] - 104. * scale;
+            let pt = |lx: f32, ly: f32| [vp_x + lx * scale, bar_top + ly * scale];
+            assert!(hud_covers_in_mode(&assets, mode, size, pt(400., 76.)), "lower bar covered");
+            assert!(hud_covers_in_mode(&assets, mode, size, pt(70., 30.)), "health globe upper half covered");
+            assert!(hud_covers_in_mode(&assets, mode, size, pt(730., 30.)), "mana globe upper half covered");
+            assert!(!hud_covers_in_mode(&assets, mode, size, pt(400., 30.)), "world gap between orbs uncovered");
+            assert!(!hud_covers_in_mode(&assets, mode, size, pt(70., -10.)), "world above health orb uncovered");
+            assert!(!hud_covers_in_mode(&assets, mode, size, pt(730., -10.)), "world above mana orb uncovered");
+        }
+        assert!(!hud_covers_in_mode(&assets, pillarbox, [1600., 900.], [100., 870.]), "left pillarbox margin uncovered");
+        assert!(!hud_covers_in_mode(&assets, pillarbox, [1600., 900.], [1500., 870.]), "right pillarbox margin uncovered");
     }
 }

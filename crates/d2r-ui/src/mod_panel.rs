@@ -1,5 +1,5 @@
 //! Renderer and input handler for the declarative `d2_mod::ui_abi` panel trees, emitting `PanelEvent`s.
-use crate::assets::Face;
+use crate::assets::{Face, UiMode};
 use crate::draw::Rect;
 use crate::search_list::{Key, ListEvent, ListGeometry, ListTheme, RowCtx, VirtualSearchList};
 use crate::text::{HAlign, Style, VAlign};
@@ -10,9 +10,33 @@ use std::collections::{BTreeMap, HashMap};
 pub const CHROME_WINDOW_SHEET: &str = WINDOW_SHEET;
 pub const CHROME_CLOSE_SHEET: &str = "PANEL\\closebtn_4x";
 pub const CHROME_BUTTON_SHEET: &str = "PANEL\\Modals\\ModalButton";
+pub const CLASSIC_CLOSE_SHEET: &str = "PANEL\\buysellbtn";
+pub const CLASSIC_MAX_W: f32 = 760.;
+pub const CLASSIC_MAX_H: f32 = 502.;
+pub(crate) const CLASSIC_UNIT_SCALE: f32 = 0.40;
+
+pub(crate) fn classic_px_per_unit(mode: UiMode) -> f32 {
+    CLASSIC_UNIT_SCALE * mode.scale()
+}
+
+fn fill_border(ui: &mut Ui, rect: Rect, edge: f32, color: [f32; 4]) {
+    let e = edge.max(1.).min(rect.w * 0.5).min(rect.h * 0.5);
+    for b in [
+        Rect::new(rect.x, rect.y, rect.w, e),
+        Rect::new(rect.x, rect.bottom() - e, rect.w, e),
+        Rect::new(rect.x, rect.y, e, rect.h),
+        Rect::new(rect.right() - e, rect.y, e, rect.h),
+    ] {
+        ui.fill(b, color);
+    }
+}
 
 pub(crate) fn paint_window_chrome(ui: &mut Ui, window: Rect, title_bar: Rect, theme: &PanelTheme, k: f32) -> bool {
-    let edge = (k * 3.).round().max(1.);
+    let edge = if ui.mode.is_classic() {
+        (ui.mode.scale() * 2.).round().clamp(1., 3.)
+    } else {
+        (k * 3.).round().max(1.)
+    };
     if let Some(sheet) = ui.sheet(CHROME_WINDOW_SHEET) {
         if sheet.frame_w >= 160 && sheet.h >= 160 {
             let (sw, sh) = (sheet.frame_w as f32, sheet.h as f32);
@@ -37,13 +61,14 @@ pub(crate) fn paint_window_chrome(ui: &mut Ui, window: Rect, title_bar: Rect, th
     }
     ui.fill(window, theme.window);
     ui.fill(title_bar, theme.title_bar);
-    for b in [
-        Rect::new(window.x, window.y, window.w, edge),
-        Rect::new(window.x, window.bottom() - edge, window.w, edge),
-        Rect::new(window.x, window.y, edge, window.h),
-        Rect::new(window.right() - edge, window.y, edge, window.h),
-    ] {
-        ui.fill(b, theme.border);
+    fill_border(ui, window, edge, theme.border);
+    if ui.mode.is_classic() {
+        let sep = ui.mode.scale().round().max(1.);
+        ui.fill(Rect::new(window.x + edge, title_bar.bottom() - sep, (window.w - 2. * edge).max(0.), sep), theme.border);
+        let inner = Rect::new(window.x + edge, window.y + edge, (window.w - 2. * edge).max(0.), (window.h - 2. * edge).max(0.));
+        if inner.w > 4. && inner.h > 4. {
+            fill_border(ui, inner, sep, [theme.border[0] * 0.55, theme.border[1] * 0.55, theme.border[2] * 0.55, 0.85]);
+        }
     }
     false
 }
@@ -54,8 +79,18 @@ pub(crate) fn paint_close_chrome(ui: &mut Ui, rect: Rect, hovered: bool, pressed
         ui.image_in(&sheet, Frames::default().of(look), rect, [1.; 4]);
         return true;
     }
+    if ui.mode.is_classic()
+        && let Some(sheet) = ui.sheet(CLASSIC_CLOSE_SHEET)
+    {
+        let frame = if pressed { 11 } else { 10 };
+        ui.image_in(&sheet, frame, rect, [1.; 4]);
+        return true;
+    }
     let fill = if pressed { theme.button_pressed } else if hovered { theme.button_hover } else { theme.title_bar };
     ui.fill(rect, fill);
+    if ui.mode.is_classic() {
+        fill_border(ui, rect, ui.mode.scale().round().max(1.), theme.border);
+    }
     ui.text("X", &style.align(HAlign::Center, VAlign::Center), rect);
     false
 }
@@ -65,6 +100,16 @@ pub(crate) fn paint_button_chrome(
 ) -> bool {
     let Some(sheet) = ui.sheet(CHROME_BUTTON_SHEET) else {
         ui.fill(rect, fallback_fill);
+        if ui.mode.is_classic() {
+            let border = if !enabled {
+                [0.25, 0.23, 0.20, 0.85]
+            } else if selected || hovered {
+                [0.72, 0.60, 0.36, 1.]
+            } else {
+                [0.45, 0.37, 0.22, 1.]
+            };
+            fill_border(ui, rect, ui.mode.scale().round().max(1.), border);
+        }
         return false;
     };
     let look = if !enabled {
@@ -453,6 +498,35 @@ pub fn layout_tree(root: &PanelNode, screen: [f32; 2], scale: PanelScale, measur
     let ww = lay.u(finite(w, units::DEFAULT_W)).min((screen[0] - 2. * margin).max(1.));
     let wh = lay.u(finite(h, units::DEFAULT_H)).min((screen[1] - 2. * margin).max(1.));
     let window = lay.sn(Rect::new((screen[0] - ww) * 0.5, (screen[1] - wh) * 0.5, ww, wh));
+    finish_layout(title, window, children, &lay)
+}
+
+/// Mode-aware tree layout: in [`UiMode::Classic`], scales for classic proportions and clamps cleanly inside the classic viewport.
+pub fn layout_tree_in_mode(root: &PanelNode, mode: UiMode, screen: [f32; 2], scale: PanelScale, measure: &dyn Fn(&str) -> f32) -> PanelLayout {
+    let UiMode::Classic { viewport, .. } = mode else {
+        return layout_tree(root, screen, scale, measure);
+    };
+    let k = classic_px_per_unit(mode);
+    let lay = Lay { k, snap: true, measure };
+    let (title, w, h, children): (&str, f32, f32, &[PanelNode]) = match root {
+        PanelNode::Window { title, w, h, children, .. } => (title, *w, *h, children),
+        other => ("", units::DEFAULT_W, units::DEFAULT_H, std::slice::from_ref(other)),
+    };
+    let finite = |v: f32, d: f32| if v.is_finite() && v > 0. { v } else { d };
+    let vp_scale = mode.scale();
+    let margin = lay.u(units::MARGIN).round().max(4.);
+    let max_w = (CLASSIC_MAX_W * vp_scale).min((viewport.w - 2. * margin).max(1.));
+    let max_h = (CLASSIC_MAX_H * vp_scale).min((viewport.h - 2. * margin).max(1.));
+    let ww = lay.u(finite(w, units::DEFAULT_W)).min(max_w).round().max(1.);
+    let wh = lay.u(finite(h, units::DEFAULT_H)).min(max_h).round().max(1.);
+    let x = (viewport.x + (viewport.w - ww) * 0.5).round().clamp(viewport.x, (viewport.right() - ww).max(viewport.x));
+    let play_h = (CLASSIC_MAX_H * vp_scale).min(viewport.h);
+    let y = (viewport.y + ((play_h - wh) * 0.5).max(margin * 0.5)).round().clamp(viewport.y, (viewport.bottom() - wh).max(viewport.y));
+    let window = lay.sn(Rect::new(x, y, ww, wh));
+    finish_layout(title, window, children, &lay)
+}
+
+fn finish_layout(title: &str, window: Rect, children: &[PanelNode], lay: &Lay<'_>) -> PanelLayout {
     let title_h = lay.u(units::TITLE_H);
     let pad = lay.u(units::PAD);
     let title_bar = lay.sn(Rect::new(window.x, window.y, window.w, title_h));
@@ -460,7 +534,7 @@ pub fn layout_tree(root: &PanelNode, screen: [f32; 2], scale: PanelScale, measur
     let body = lay.sn(Rect::new(window.x + pad, window.y + title_h + pad, (window.w - 2. * pad).max(0.), (window.h - title_h - 2. * pad).max(0.)));
     let mut items = Vec::new();
     lay.place_column(children, body, &mut items);
-    PanelLayout { title: title.to_string(), window, title_bar, close, body, items, k }
+    PanelLayout { title: title.to_string(), window, title_bar, close, body, items, k: lay.k }
 }
 
 // Row storage
@@ -709,6 +783,11 @@ impl ModPanelState {
         self.tree.as_ref().map(|t| layout_tree(t, screen, self.scale, measure))
     }
 
+    /// Mode-aware layout of the current tree (clamps inside the classic viewport in [`UiMode::Classic`]).
+    pub fn layout_in_mode(&self, mode: UiMode, screen: [f32; 2], measure: &dyn Fn(&str) -> f32) -> Option<PanelLayout> {
+        self.tree.as_ref().map(|t| layout_tree_in_mode(t, mode, screen, self.scale, measure))
+    }
+
     /// Whether the keyboard belongs to the panel: it is open and a search box has focus.
     pub fn captures_keyboard(&self) -> bool {
         self.open && self.lists.values().any(|s| s.list.search_focused())
@@ -795,10 +874,11 @@ impl ModPanelState {
             return PanelFrame::default();
         }
         let theme = self.theme;
-        let k = self.scale.px_per_unit(ui.h);
-        let style = Style::new(theme.face, units::TEXT_PT * k / ui.scale.max(f32::EPSILON), theme.text);
+        let k = if ui.mode.is_classic() { classic_px_per_unit(ui.mode) } else { self.scale.px_per_unit(ui.h) };
+        let face = if ui.mode.is_classic() { Face::Formal } else { theme.face };
+        let style = Style::new(face, units::TEXT_PT * k / ui.scale.max(f32::EPSILON), theme.text);
         let measure = |s: &str| ui.text_width(s, &style);
-        let Some(layout) = self.layout([ui.w, ui.h], &measure) else { return PanelFrame::default() };
+        let Some(layout) = self.layout_in_mode(ui.mode, [ui.w, ui.h], &measure) else { return PanelFrame::default() };
         let input = ui.input;
         let now = ui.st.time;
         let consumed = self.pointer(&layout, input, now, &|s| ui.text_width(s, &style));
@@ -813,7 +893,10 @@ impl ModPanelState {
         paint_window_chrome(ui, layout.window, layout.title_bar, &theme, layout.k);
         let title_style = Style { size: style.size * units::TITLE_PT / units::TEXT_PT, ..*style }.align(HAlign::Left, VAlign::Center);
         let pad = layout.k * units::PAD;
-        ui.text(&layout.title, &title_style, Rect::new(layout.title_bar.x + pad, layout.title_bar.y, layout.title_bar.w - layout.close.w - pad, layout.title_bar.h));
+        let title_rect = Rect::new(layout.title_bar.x + pad, layout.title_bar.y, (layout.title_bar.w - layout.close.w - pad).max(0.), layout.title_bar.h);
+        ui.push_clip(title_rect);
+        ui.text(&layout.title, &title_style, title_rect);
+        ui.pop_clip();
         let close_hot = layout.close.contains(cur);
         let close_pressed = self.press == Some(Press::Close) && close_hot && input.down;
         paint_close_chrome(ui, layout.close, close_hot, close_pressed, &theme, style);
@@ -881,7 +964,7 @@ fn paint_row(ui: &mut Ui, ctx: &RowCtx, row: Option<&PanelRow>, style: &Style, t
         return;
     };
     let mut x = r.x + pad;
-    if let Some(sheet) = row.sprite.as_deref().and_then(|n| ui.sheet(n)) {
+    if let Some(sheet) = row.sprite.as_deref().and_then(|n| ui.sheet(n).or_else(|| ui.item_icon(n))) {
         let side = (r.h - 2. * (r.h * 0.1).max(1.)).max(1.);
         ui.image_in(&sheet, 0, Rect::new(x, r.y + (r.h - side) * 0.5, side, side), [1.; 4]);
         x += side + pad * 0.5;
@@ -1756,5 +1839,93 @@ mod tests {
         let px = h.render(&skinned_list, w, hh);
         let close_c = l.close.center();
         assert_eq!(rgb(pixel(&px, w, close_c[0], close_c[1])), [180, 40, 40]);
+    }
+
+    #[test]
+    fn classic_ui_mode_clamps_inside_viewport_for_800x600_and_pillarboxed_1600x900() {
+        let mut oversized = tree_with(50, 0);
+        if let PanelNode::Window { w, h, .. } = &mut oversized {
+            (*w, *h) = (2400., 1800.);
+        }
+        for (output, vp, expect_max) in [
+            ([800., 600.], Rect::new(0., 0., 800., 600.), [CLASSIC_MAX_W, CLASSIC_MAX_H]),
+            ([1600., 900.], Rect::new(200., 0., 1200., 900.), [CLASSIC_MAX_W * 1.5, CLASSIC_MAX_H * 1.5]),
+        ] {
+            let mode = UiMode::classic(vp, UiMode::CLASSIC_REF_SIZE);
+            let l = layout_tree_in_mode(&oversized, mode, output, PanelScale::Hd, M);
+            assert!(l.window.x >= vp.x && l.window.right() <= vp.right(), "{output:?}: {:?} outside {vp:?}", l.window);
+            assert!(l.window.y >= vp.y && l.window.bottom() <= vp.bottom(), "{output:?}: {:?} outside {vp:?}", l.window);
+            assert_eq!((l.window.w, l.window.h), (expect_max[0], expect_max[1]));
+            assert_whole(l.window, "classic mode window");
+            let em = crate::text::em_px(units::TEXT_PT * l.k / mode.scale(), mode.scale());
+            assert!(em >= 12., "legible classic em {em} at {output:?}");
+            for item in &l.items {
+                let r = match item {
+                    Placed::Text { rect, .. } | Placed::Tabs { rect, .. } | Placed::Button { rect, .. } => *rect,
+                    Placed::List { geom, .. } => geom.rect,
+                };
+                assert!(r.x >= l.window.x && r.right() <= l.window.right() + 0.01 && r.y >= l.window.y && r.bottom() <= l.window.bottom() + 0.01, "{r:?} outside {:?}", l.window);
+            }
+        }
+    }
+
+    #[test]
+    fn classic_ui_mode_draws_vector_chrome_and_handles_clicks_inside_pillarboxed_viewport() {
+        let mut h = Harness::new();
+        // Mount HD sprites only; UiMode::Classic looks up DC6 sheets so HD FrontEndOptionsBG stays absent and vector chrome draws.
+        h.assets.insert_sheet(CHROME_WINDOW_SHEET, Sheet::solid("hd_window", 256, 256, 1, [90, 80, 70, 255]));
+        h.assets.insert_sheet(CHROME_BUTTON_SHEET, Sheet::solid("hd_button", 256, 64, 4, [120, 100, 70, 255]));
+        let vp = Rect::new(200., 0., 1200., 900.);
+        let classic = UiMode::classic(vp, UiMode::CLASSIC_REF_SIZE);
+        let mut p = panel();
+        p.set_rows("items", rows(0..40));
+
+        let draw_classic = |h: &mut Harness, p: &mut ModPanelState, inp: &Input| -> (DrawList, PanelFrame, PanelLayout, bool) {
+            let mut out = None;
+            let mut consumed = false;
+            let list = h.frame(inp, 1600, 900, |ui| {
+                ui.set_mode(classic);
+                let k = classic_px_per_unit(ui.mode);
+                let style = Style::new(Face::Formal, units::TEXT_PT * k / ui.scale, p.theme.text);
+                let layout = p.layout_in_mode(ui.mode, [ui.w, ui.h], &|s| ui.text_width(s, &style)).unwrap();
+                let f = p.draw(ui);
+                consumed = ui.consumed;
+                out = Some((f, layout));
+            });
+            let (f, layout) = out.unwrap();
+            (list, f, layout, consumed)
+        };
+
+        let (list, f, l, _) = draw_classic(&mut h, &mut p, &idle());
+        let win = f.window.expect("classic window");
+        assert!(win.x >= vp.x && win.right() <= vp.right() && win.y >= vp.y && win.bottom() <= vp.bottom());
+        assert!(
+            list.quads.iter().all(|q| !matches!(&q.tex, crate::draw::Tex::Sheet(s) if s.name == "hd_window" || s.name == "hd_button")),
+            "HD sprites are not used in classic mode"
+        );
+        // Clickable button and list row inside the pillarboxed classic viewport.
+        let ok = rect_of(&l, "ok").center();
+        let (_, f1, _, c1) = draw_classic(&mut h, &mut p, &press_at(ok));
+        let (_, f2, _, c2) = draw_classic(&mut h, &mut p, &release_at(ok));
+        assert!(f1.consumed && f2.consumed && c1 && c2);
+        assert_eq!(kinds(&mut p), [PanelEventKind::ButtonClick { node_id: "ok".into() }]);
+
+        let row0 = geom_of(&l).slot_rect(0).center();
+        draw_classic(&mut h, &mut p, &press_at(row0));
+        draw_classic(&mut h, &mut p, &release_at(row0));
+        assert_eq!(kinds(&mut p), [select("items", 0)]);
+
+        // Click outside the classic viewport in the left pillarbox bar is not consumed.
+        let (_, f_out, _, c_out) = draw_classic(&mut h, &mut p, &hover([50., 450.]));
+        assert!(!f_out.consumed && !c_out);
+
+        // Classic buysellbtn close sprite renders when mounted in classic mode.
+        h.assets.insert_sheet_for(classic, CLASSIC_CLOSE_SHEET, Sheet::solid("classic_buysell", 32, 32, 12, [210, 60, 60, 255]));
+        let (list_close, _, l, _) = draw_classic(&mut h, &mut p, &idle());
+        assert!(list_close.quads.iter().any(|q| matches!(&q.tex, crate::draw::Tex::Sheet(s) if s.name == "classic_buysell")));
+        draw_classic(&mut h, &mut p, &press_at(l.close.center()));
+        draw_classic(&mut h, &mut p, &release_at(l.close.center()));
+        assert!(!p.is_open());
+        assert_eq!(kinds(&mut p), [PanelEventKind::Close]);
     }
 }

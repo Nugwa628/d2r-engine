@@ -228,6 +228,72 @@ fn potion_preview_draws_upper_band_before_solid_and_rim_with_retail_transparency
     assert!((zero.quads[1].src[3] - 210.).abs() < 1e-3, "60% of 350 rows from bottom");
 }
 
+#[test]
+fn classic_orbs_clip_hlthmana_vertically_use_poison_frame_and_draw_overlap_on_top() {
+    use crate::assets::UiMode;
+    let assets = Assets::load(Box::new(GameReader::new().expect("installed game files"))).unwrap();
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let mode = UiMode::classic(Rect::new(0., 0., 800., 600.), UiMode::CLASSIC_REF_SIZE);
+    let hlthmana = assets.sheet_for(mode, "PANEL/hlthmana").expect("hlthmana.dc6");
+    let overlap = assets.sheet_for(mode, "PANEL/overlap").expect("overlap.dc6");
+    let input = Input { cursor: [-1., -1.], ..Default::default() };
+
+    let mut render = |poisoned: bool| -> DrawList {
+        let mut st = UiState::default();
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, 800, 600).with_mode(mode);
+        let hud = LowerHud {
+            life: resource(50),
+            mana: resource(25),
+            life_preview: Some(0.75),
+            poisoned,
+            ..Default::default()
+        };
+        let _ = draw_lower(&mut ui, &hud);
+        ui.finish().0
+    };
+
+    let normal = render(false);
+    let f0 = hlthmana.frame_rect(0);
+    let f1 = hlthmana.frame_rect(1);
+    let f2 = hlthmana.frame_rect(2);
+    let ov0 = overlap.frame_uv(0);
+    let ov1 = overlap.frame_uv(1);
+
+    let orb_quads: Vec<_> = normal
+        .quads
+        .iter()
+        .enumerate()
+        .filter(|(_, q)| named(q, "hlthmana"))
+        .collect();
+    let ov_quads: Vec<_> = normal
+        .quads
+        .iter()
+        .enumerate()
+        .filter(|(_, q)| named(q, "overlap"))
+        .collect();
+    // Health preview + Health solid + Mana solid = 3 hlthmana quads; Left + Right = 2 overlap quads.
+    assert_eq!((orb_quads.len(), ov_quads.len()), (3, 2));
+    // Preview band: 50%..75% = 20 rows of 80 at frame 0.
+    assert_eq!(orb_quads[0].1.src[0], f0[0] as f32);
+    assert!((orb_quads[0].1.src[3] - 20.).abs() < 1e-3);
+    assert!((orb_quads[0].1.tint[3] - 0.35).abs() < 1e-6);
+    // Health solid: 50% = 40 rows of 80 at frame 0, drawn before overlap frame 0.
+    assert_eq!(orb_quads[1].1.src, [f0[0] as f32, (f0[1] + 40) as f32, 80., 40.]);
+    assert!(orb_quads[1].0 < ov_quads[0].0);
+    assert_eq!(ov_quads[0].1.src, ov0);
+    // Mana solid: 25% = 20 rows of 80 at frame 1, drawn before overlap frame 1.
+    assert_eq!(orb_quads[2].1.src, [f1[0] as f32, (f1[1] + 60) as f32, 80., 20.]);
+    assert!(orb_quads[2].0 < ov_quads[1].0);
+    assert_eq!(ov_quads[1].1.src, ov1);
+
+    // Poisoned health uses frame 2 (green) of PANEL/hlthmana while mana stays frame 1.
+    let poisoned = render(true);
+    let p_orbs: Vec<_> = poisoned.quads.iter().filter(|q| named(q, "hlthmana")).collect();
+    assert_eq!(p_orbs[0].src[0], f2[0] as f32);
+    assert_eq!(p_orbs[1].src[0], f2[0] as f32);
+    assert_eq!(p_orbs[2].src[0], f1[0] as f32);
+}
+
 fn resource(current: u32) -> Resource {
     Resource { current: Some(current), maximum: NonZeroU32::new(100) }
 }

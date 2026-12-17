@@ -50,7 +50,7 @@ fn synthetic_layout_reads_the_cube_widgets() {
     assert_eq!((l.anchor, l.rect), ([0.0, 0.5], LRect { x: 10., y: -20., w: 300., h: 400. }));
     assert_eq!(l.click_catcher, LRect { x: 1., y: 2., w: 30., h: 40. });
     assert_eq!(l.grid, GridLayout { origin: [43., 53.], cells: [3, 4], cell: [10., 10.], scale: 1., gem_socket: Some("Socket".into()) });
-    assert_eq!((l.background.as_ref().unwrap().sheet.as_str(), l.hinge.as_ref().unwrap().at), ("CubeArt", [-5., 7.]));
+    assert_eq!((l.background.as_ref().unwrap().sheet(), l.hinge.as_ref().unwrap().at), ("CubeArt", [-5., 7.]));
     assert_eq!(l.title.as_ref().unwrap().text, "@box");
     let t = l.transmute.as_ref().unwrap();
     assert_eq!((t.at, t.hovered_frame, t.tooltip.as_str(), t.message.as_str()), ([52., 96.], 2, "@strUiMenu2", "HoradricCubePanelMessage:Convert"));
@@ -75,7 +75,7 @@ fn installed_cube_layout() {
     let assets = Assets::load(Box::new(reader)).unwrap();
     let l = CubeLayout::load(&assets).unwrap();
     assert_eq!((l.anchor, l.rect), ([0.0, 0.397], LRect { x: 236., y: -651., w: 1162., h: 1507. }));
-    assert_eq!(l.background.as_ref().unwrap().sheet, "PANEL\\Horadric_Cube\\HoradricCube_BG");
+    assert_eq!(l.background.as_ref().unwrap().sheet(), "PANEL\\Horadric_Cube\\HoradricCube_BG");
     assert_eq!(l.title.as_ref().unwrap().text, "@box");
     assert_eq!((l.grid.origin, l.grid.cells, l.grid.cell), ([431., 534.], [3, 4], [98., 98.]));
     assert_eq!(l.grid.gem_socket.as_deref(), Some("PANEL\\gemsocket"));
@@ -87,7 +87,7 @@ fn installed_cube_layout() {
     let f = l.flourish.as_ref().unwrap();
     assert_eq!((f.at, f.scale, f.sheet.as_str(), f.fps, f.looped, f.playing), ([180., 204.], 2., "PANEL\\Horadric_Cube\\Flourish", 14., false, false));
     assert_eq!(usable_cells(&l, &Inventory { size: SERVER_GRID, equipment: &[], items: &[] }), SERVER_GRID);
-    let images = [&l.background, &l.hinge].into_iter().flatten().map(|i| i.sheet.as_str());
+    let images = l.background.iter().map(|b| b.sheet()).chain(l.hinge.iter().map(|i| i.sheet.as_str()));
     let buttons = [&l.transmute, &l.close].into_iter().flatten().map(|b| b.sheet.as_str());
     for s in images.chain(buttons).chain([f.sheet.as_str()]) {
         assert!(assets.sheet(s).is_some(), "installed sprite {s}");
@@ -529,4 +529,152 @@ fn scaled_10x8_standalone_cube_aligns_buttons_fits_items_and_uses_normal_disable
     assert!(item_quad.dst[2] <= item_area.w + 0.01 && item_quad.dst[3] <= item_area.h + 0.01);
     let conv_quad = quads.iter().find(|q| same_sheet(q, "cube_convert")).expect("convert drawn");
     assert!(conv_quad.src[0].abs() < 1e-4, "disabled convert uses normal frame 0, src={:?}", conv_quad.src);
+}
+
+#[test]
+fn classic_standalone_10x8_cube_renders_grid_bg_buttons_and_dc6_icons() {
+    use crate::assets::{Assets, Sheet, UiMode};
+    use crate::draw::{Rect, Tex};
+    use crate::inventory_layout::{GridImageLayout, PanelBackground};
+    use crate::text::Fonts;
+    use crate::ui::{Input, UiState};
+
+    let mut assets = Assets::synthetic(Profile::default(), vec![crate::search_list::test_support::box_font()], Default::default());
+    assets.profile_sd = Profile::from_value(parse(r#"{
+        "LeftPanelAnchor": { "x": 0.5, "y": 0.5 },
+        "ItemCellSize": { "x": 29, "y": 29 }
+    }"#).unwrap());
+    let classic_json = r#"{
+        "type": "HoradricCubePanel",
+        "name": "HoradricCubeLayout",
+        "fields": {
+            "priority": 10,
+            "rect": { "x": -320, "y": -240, "width": 320, "height": 432 },
+            "anchor": "$LeftPanelAnchor"
+        },
+        "children": [
+            { "type": "ClickCatcherWidget", "name": "click_catcher", "fields": { "rect": { "width": 320, "height": 432 } } },
+            { "type": "GridImageWidget", "name": "background", "fields": { "filename": "PANEL\\supertransmogrifier", "frames": 4, "rows": 2 } },
+            { "type": "ButtonWidget", "name": "convert", "fields": { "rect": { "x": 144, "y": 260 }, "filename": "PANEL\\miniconvert", "tooltipString": "Transmute", "onClickMessage": "HoradricCubePanelMessage:Convert" } },
+            { "type": "ButtonWidget", "name": "close", "fields": { "rect": { "x": 275, "y": 383 }, "filename": "PANEL\\buysellbtn", "normalFrame": 10, "pressedFrame": 11, "tooltipString": "Close", "onClickMessage": "HoradricCubePanelMessage:Close" } },
+            { "type": "InventoryGridWidget", "name": "grid", "fields": { "rect": { "x": 16, "y": 15 }, "cellCount": { "x": 10, "y": 8 }, "cellSize": "$ItemCellSize", "gemSocketFilename": "PANEL\\gemsocket" } }
+        ]
+    }"#;
+    assets.insert_layout(CLASSIC_LAYOUT_FILE, parse(classic_json).unwrap());
+
+    let viewport = Rect::new(240., 0., 1440., 1080.);
+    let mode = UiMode::classic(viewport, UiMode::CLASSIC_REF_SIZE);
+    let scale = mode.scale();
+
+    let mut bg = Sheet::solid("supertransmogrifier", 256, 256, 4, [200, 180, 160, 255]);
+    bg.frame_rects = vec![[0, 0, 256, 256], [256, 0, 64, 256], [0, 256, 256, 176], [256, 256, 64, 176]];
+    assets.insert_sheet_for(mode, "PANEL\\supertransmogrifier", bg);
+    assets.insert_sheet_for(mode, "PANEL\\miniconvert", Sheet::solid("miniconvert", 32, 32, 2, [220, 200, 120, 255]));
+    assets.insert_sheet_for(mode, "PANEL\\buysellbtn", Sheet::solid("buysellbtn", 32, 32, 20, [180, 90, 90, 255]));
+    assets.insert_sheet_for(mode, "data/global/items/invswd", Sheet::solid("invswd", 28, 84, 1, [120, 180, 255, 255]));
+
+    let layout = CubeLayout::load_for(&assets, mode).unwrap();
+    assert_eq!(layout.anchor, [0.5, 0.5]);
+    assert_eq!(layout.rect, LRect { x: -320., y: -240., w: 320., h: 432. });
+    assert_eq!(layout.grid.origin, [16., 15.]);
+    assert_eq!(layout.grid.cells, [10, 8]);
+    assert_eq!(layout.grid.cell, [29., 29.]);
+    assert_eq!(
+        layout.background,
+        Some(PanelBackground::Grid(GridImageLayout {
+            at: [0., 0.],
+            sheet: "PANEL\\supertransmogrifier".into(),
+            start_frame: 0,
+            frames: 4,
+            rows: 2,
+        }))
+    );
+
+    let items = [Item { id: 7, label: "Sword", size: [1, 3], location: Location::Bag { column: 9, row: 5 }, icon: Some("data/global/items/invswd.dc6") }];
+    let cube = Inventory { size: [10, 8], equipment: &[], items: &items };
+    let frame = CubeFrame { cube: &cube, carried: None, inventory: None };
+    let mut panel = CubePanel::default();
+    panel.set_open(true);
+    panel.set_transmute_ready(true);
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let mut state = UiState::default();
+
+    let transform = layout.transform_in_mode(mode, [1920., 1080.]);
+    let convert_center = transform.point([144. + 16., 260. + 16.]);
+    let close_center = transform.point([275. + 16., 383. + 16.]);
+
+    // Hover convert: 2-frame DC6 must stay on normal frame 0 instead of clamping hover onto pressed frame 1.
+    let hover = Input { cursor: convert_center, ..Default::default() };
+    let mut ui = Ui::new(&assets, &mut fonts, &hover, &mut state, 1920, 1080).with_mode(mode);
+    let bounds = CubePanel::bounds(&ui, &layout);
+    assert!((bounds.x - (viewport.x + 80. * scale)).abs() < 1e-2 && (bounds.w - 320. * scale).abs() < 1e-2);
+    assert_eq!(panel.draw(&mut ui, &layout, &frame), None);
+    let quads = ui.finish().0.quads;
+
+    let same_sheet = |q: &crate::draw::Quad, sheet: &crate::assets::SheetRef| {
+        matches!(&q.tex, Tex::Sheet(s) if std::sync::Arc::ptr_eq(s, sheet))
+    };
+    let bg_sheet = assets.sheet_for(mode, "PANEL\\supertransmogrifier").unwrap();
+    let bg_quads: Vec<_> = quads.iter().filter(|q| same_sheet(q, &bg_sheet)).collect();
+    assert_eq!(bg_quads.len(), 4, "4 GridImageWidget tiles");
+    let total_w = bg_quads[0].dst[2] + bg_quads[1].dst[2];
+    let total_h = bg_quads[0].dst[3] + bg_quads[2].dst[3];
+    assert!((total_w - 320. * scale).abs() < 0.05 && (total_h - 432. * scale).abs() < 0.05);
+
+    let conv_sheet = assets.sheet_for(mode, "PANEL\\miniconvert").unwrap();
+    let conv_quad = quads.iter().find(|q| same_sheet(q, &conv_sheet)).expect("convert drawn");
+    assert!(conv_quad.src[0].abs() < 1e-4, "2-frame classic convert hover uses normal frame 0, src={:?}", conv_quad.src);
+
+    let item_sheet = assets.item_icon_for(mode, "data/global/items/invswd.dc6").unwrap();
+    let item_quad = quads.iter().find(|q| same_sheet(q, &item_sheet)).expect("classic DC6 item icon drawn");
+    let item_area = transform.rect(layout.grid.footprint(9, 5, [1, 3]));
+    assert!(item_quad.dst[0] >= item_area.x - 0.01 && item_quad.dst[0] + item_quad.dst[2] <= item_area.right() + 0.01);
+    assert!(item_quad.dst[1] >= item_area.y - 0.01 && item_quad.dst[1] + item_quad.dst[3] <= item_area.bottom() + 0.01);
+
+    // Click convert then close.
+    let mut click = |cursor: [f32; 2]| {
+        let mut out = None;
+        for input in [Input { cursor, down: true, pressed: true, ..Default::default() }, Input { cursor, released: true, ..Default::default() }] {
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080).with_mode(mode);
+            out = out.or(panel.draw(&mut ui, &layout, &frame));
+        }
+        out
+    };
+    assert_eq!(click(convert_center), Some(CubeEvent::Transmute));
+    assert_eq!(click(close_center), Some(CubeEvent::Close));
+    assert!(!panel.is_open());
+}
+
+#[test]
+fn installed_classic_cube_layout_loads_grid_background_and_dc6_sheets() {
+    use crate::assets::{GameReader, UiMode};
+    use crate::draw::Rect;
+    use crate::inventory_layout::{GridImageLayout, PanelBackground};
+
+    let reader = GameReader::new().expect("the installed game files");
+    let assets = Assets::load(Box::new(reader)).unwrap();
+    let mode = UiMode::classic(Rect::new(0., 0., 800., 600.), UiMode::CLASSIC_REF_SIZE);
+    let l = CubeLayout::load_for(&assets, mode).unwrap();
+    assert_eq!(l.anchor, [0.5, 0.5]);
+    assert_eq!(l.rect, LRect { x: -320., y: -240., w: 320., h: 432. });
+    assert_eq!(l.grid.cell, [29., 29.]);
+    assert_eq!(
+        l.background,
+        Some(PanelBackground::Grid(GridImageLayout {
+            at: [0., 0.],
+            sheet: "PANEL\\supertransmogrifier".into(),
+            start_frame: 0,
+            frames: 4,
+            rows: 2,
+        }))
+    );
+    let close = l.close.as_ref().expect("classic close button");
+    assert_eq!(close.frames(), crate::ui::Frames { normal: 10, pressed: 11, disabled: 10, hovered: 10 });
+    for s in [
+        l.background.as_ref().unwrap().sheet(),
+        l.transmute.as_ref().unwrap().sheet.as_str(),
+        close.sheet.as_str(),
+    ] {
+        assert!(assets.sheet_for(mode, s).is_some(), "installed classic DC6 {s}");
+    }
 }
