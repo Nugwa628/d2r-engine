@@ -30,6 +30,10 @@
 //!   shows the open grid with a cube in the inventory, capture 18);
 //! - the Shared tab's gold box shows the shared stash's own gold (capture 20, [`StashCaps::shared_gold`]).
 //!
+//! NAMED SERVER TABS: a caller-provided list ([`NamedTab`], mirroring the server's tab list) follows the fixed tabs in
+//! the tab strip. The strip pages with two arrows once it holds more tabs than fit ([`StripGeometry`],
+//! [`StashTabs::strip_hit`]); a named tab's allow / deny lists form its hover hint ([`NamedTab::hover_hint`]).
+//!
 //! UNRESOLVED (not drawn): `PreviousSeasonToggleDisplay`, the
 //! tab notification (`tabNotificationDurationSeconds`), slot tooltips.
 
@@ -53,6 +57,8 @@ pub const PERSONAL: usize = 0;
 pub const SHARED: usize = 1;
 /// The advanced tabs in `BankTabs` order and their widget names.
 pub const ADVANCED: [(usize, &str); 3] = [(2, "advancedstash_gems"), (3, "advancedstash_materials"), (4, "advancedstash_runes")];
+
+const ADVANCED_PREFIX: &str = "advancedstash_";
 
 /// A `ButtonWidget` with its four frames.
 #[derive(Clone, Debug)]
@@ -79,8 +85,10 @@ pub struct StashTabsLayout {
     pub left: Option<Arrow>,
     pub right: Option<Arrow>,
     pub page_text: Option<(LRect, String, Style)>,
-    /// slots of tabs 2, 3, 4
-    pub slots: [Vec<Slot>; 3],
+    /// The advanced tabs in `BankTabs` order and their widget names ([`ADVANCED`] when the layout names none).
+    pub advanced: Vec<(usize, String)>,
+    /// slots of the advanced tabs, parallel to `advanced`
+    pub slots: Vec<Vec<Slot>>,
     pub cube_grid: Option<([f32; 2], [u8; 2])>,
     pub cube_cover: Option<ImageLayout>,
     pub convert: Option<ImageLayout>,
@@ -115,21 +123,25 @@ impl StashTabsLayout {
             let style = style_of(t.get("style").unwrap_or(&Value::Null)).align(HAlign::Center, VAlign::Center);
             (jsonc::rect_of(t.get("rect")), t.get("text").and_then(Value::as_str).unwrap_or("").to_string(), style)
         });
-        let slots = ADVANCED.map(|(_, name)| {
-            jsonc::find(tree, name)
-                .and_then(|w| w.get("children"))
-                .and_then(Value::as_array)
-                .map(|kids| {
-                    kids.iter()
-                        .filter(|k| k.get("type").and_then(Value::as_str) == Some("AdvancedStashSlotWidget"))
-                        .filter_map(|k| {
-                            let kf = profile.resolve(k.get("fields")?);
-                            Some(Slot { code: kf.get("itemCode")?.as_str()?.to_string(), rect: jsonc::rect_of(kf.get("rect")) })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        });
+        let advanced = discover_advanced(tree, f("BankTabs").as_ref());
+        let slots = advanced
+            .iter()
+            .map(|(_, name)| {
+                jsonc::find(tree, name)
+                    .and_then(|w| w.get("children"))
+                    .and_then(Value::as_array)
+                    .map(|kids| {
+                        kids.iter()
+                            .filter(|k| k.get("type").and_then(Value::as_str) == Some("AdvancedStashSlotWidget"))
+                            .filter_map(|k| {
+                                let kf = profile.resolve(k.get("fields")?);
+                                Some(Slot { code: kf.get("itemCode")?.as_str()?.to_string(), rect: jsonc::rect_of(kf.get("rect")) })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
         let cube_grid = f("horadriccube_grid").map(|g| {
             let c = jsonc::xy_of(g.get("cellCount"));
             (jsonc::xy_of(g.get("rect")), [c[0] as u8, c[1] as u8])
@@ -140,6 +152,7 @@ impl StashTabsLayout {
             left: f("StashLeftArrow").as_ref().and_then(arrow),
             right: f("StashRightArrow").as_ref().and_then(arrow),
             page_text,
+            advanced,
             slots,
             cube_grid,
             cube_cover: image(f("horadriccube_cover")),
@@ -148,7 +161,12 @@ impl StashTabsLayout {
     }
 
     pub fn slots(&self, tab: usize) -> &[Slot] {
-        ADVANCED.iter().position(|(t, _)| *t == tab).map_or(&[], |i| &self.slots[i])
+        self.advanced.iter().position(|(t, _)| *t == tab).map_or(&[], |i| &self.slots[i])
+    }
+
+    /// True when the layout installs `tab` as an advanced (stackable) tab.
+    pub fn has_advanced_tab(&self, tab: usize) -> bool {
+        self.advanced.iter().any(|(t, _)| *t == tab)
     }
 
     /// Returns the advanced tab index (Gems 2, Materials 3, Runes 4) owning `code`, ignoring ASCII case and padding.
@@ -157,9 +175,29 @@ impl StashTabsLayout {
         if code.is_empty() {
             return None;
         }
-        ADVANCED.iter().enumerate().find_map(|(i, &(tab, _))| {
+        self.advanced.iter().enumerate().find_map(|(i, &(tab, _))| {
             self.slots[i].iter().any(|slot| slot.code.trim().eq_ignore_ascii_case(code)).then_some(tab)
         })
+    }
+}
+
+/// The advanced tabs named by `BankTabs` (`@name` -> widget `advancedstash_name`, from tab 2 on) that the tree
+/// holds, in `BankTabs` order; [`ADVANCED`] when the tree names no such tab.
+fn discover_advanced(tree: &Value, bank_tabs: Option<&Value>) -> Vec<(usize, String)> {
+    let labels = bank_tabs.and_then(|b| b.get("textStrings")).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let found: Vec<(usize, String)> = labels
+        .iter()
+        .enumerate()
+        .skip(SHARED + 1)
+        .filter_map(|(tab, label)| {
+            let name = format!("{ADVANCED_PREFIX}{}", label.as_str()?.trim().trim_start_matches('@').to_ascii_lowercase());
+            jsonc::find(tree, &name).map(|_| (tab, name))
+        })
+        .collect();
+    if found.is_empty() {
+        ADVANCED.iter().map(|&(tab, name)| (tab, name.to_string())).collect()
+    } else {
+        found
     }
 }
 
@@ -227,6 +265,143 @@ pub enum TabsEvent {
     SelectTab(usize),
     /// Shared page (0-based) chosen with the arrows.
     SharedPage(u8),
+    /// A named server tab (index into [`StashTabs::named_tabs`]) chosen in the strip.
+    NamedTab(usize),
+}
+
+/// A caller-provided named server tab, mirroring the server's tab list entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NamedTab {
+    /// Server tab number.
+    pub tab: u16,
+    /// Server page of that tab.
+    pub page: u16,
+    /// Grid size in cells.
+    pub w: u8,
+    pub h: u8,
+    pub name: String,
+    /// Item classes the tab accepts; empty: no restriction.
+    pub allow: Vec<String>,
+    /// Item classes the tab refuses.
+    pub deny: Vec<String>,
+}
+
+impl NamedTab {
+    /// The hover hint with the default "Allow" / "Deny" labels; None when the tab has no restriction.
+    pub fn hover_hint(&self) -> Option<String> {
+        self.hover_hint_with("Allow", "Deny")
+    }
+
+    /// The hover hint: one `label: a, b` line for the allow list and one for the deny list (blank entries dropped).
+    pub fn hover_hint_with(&self, allow_label: &str, deny_label: &str) -> Option<String> {
+        let line = |label: &str, list: &[String]| {
+            let items: Vec<&str> = list.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+            (!items.is_empty()).then(|| format!("{label}: {}", items.join(", ")))
+        };
+        let lines: Vec<String> = [line(allow_label, &self.allow), line(deny_label, &self.deny)].into_iter().flatten().collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+}
+
+/// One entry of the tab strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StripTab {
+    /// Personal, Shared or an advanced tab (its `BankTabs` index).
+    Fixed(usize),
+    /// A named server tab (index into [`StashTabs::named_tabs`]).
+    Named(usize),
+}
+
+/// What a point on the strip hits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StripHit {
+    Prev,
+    Next,
+    Tab(StripTab),
+}
+
+/// What a click on the strip did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StripResponse {
+    /// A tab was chosen.
+    Event(TabsEvent),
+    /// An arrow moved the visible window.
+    Paged,
+}
+
+/// The strip tabs shown: `len` entries from `first` of `total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StripWindow {
+    pub first: usize,
+    pub len: usize,
+    pub total: usize,
+}
+
+impl StripWindow {
+    /// More tabs than fit: the paging arrows are shown.
+    pub fn overflow(&self) -> bool {
+        self.len < self.total
+    }
+
+    pub fn can_prev(&self) -> bool {
+        self.first > 0
+    }
+
+    pub fn can_next(&self) -> bool {
+        self.first + self.len < self.total
+    }
+}
+
+/// The strip's one-row geometry in layout units: tabs left to right, with an arrow at each end on overflow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StripGeometry {
+    pub at: [f32; 2],
+    pub tab: [f32; 2],
+    pub padding: f32,
+    pub arrow: [f32; 2],
+}
+
+impl StripGeometry {
+    /// The strip of a `BankTabs` bar with arrows of `arrow` size.
+    pub fn from_bar(bar: &crate::stash_panel::TabBarLayout, arrow: [f32; 2]) -> Self {
+        StripGeometry { at: bar.at, tab: bar.tab_size, padding: bar.padding[0], arrow }
+    }
+
+    fn step(&self) -> f32 {
+        self.tab[0] + self.padding
+    }
+
+    fn arrow_step(&self) -> f32 {
+        self.arrow[0] + self.padding
+    }
+
+    /// How many of `total` tabs fit in `width`; all of them unless the arrows are needed (never fewer than one).
+    pub fn capacity(&self, width: f32, total: usize) -> usize {
+        if total == 0 || self.step() <= 0. || total as f32 * self.step() - self.padding <= width {
+            return total;
+        }
+        let usable = width - 2. * self.arrow_step() + self.padding;
+        ((usable / self.step()).floor().max(1.) as usize).min(total)
+    }
+
+    /// Layout rect of the tab shown at window position `slot`.
+    pub fn tab_rect(&self, slot: usize, overflow: bool) -> LRect {
+        let lead = if overflow { self.arrow_step() } else { 0. };
+        LRect { x: self.at[0] + lead + self.step() * slot as f32, y: self.at[1], w: self.tab[0], h: self.tab[1] }
+    }
+
+    pub fn prev_rect(&self) -> LRect {
+        LRect { x: self.at[0], y: self.at[1], w: self.arrow[0], h: self.arrow[1] }
+    }
+
+    /// The next arrow after `len` visible tabs.
+    pub fn next_rect(&self, len: usize) -> LRect {
+        LRect { x: self.at[0] + self.arrow_step() + self.step() * len as f32, y: self.at[1], w: self.arrow[0], h: self.arrow[1] }
+    }
+}
+
+fn contains(r: LRect, p: [f32; 2]) -> bool {
+    p[0] >= r.x && p[0] < r.x + r.w && p[1] >= r.y && p[1] < r.y + r.h
 }
 
 /// The stash panel's tab state (kept by `StashPanel`).
@@ -236,18 +411,39 @@ pub struct StashTabs {
     tab: usize,
     page: u8,
     layout: Option<Result<StashTabsLayout, String>>,
+    named: Vec<NamedTab>,
+    named_selected: Option<usize>,
+    strip_first: usize,
+    reveal_active: bool,
 }
 
 impl StashTabs {
     /// The host's capabilities for this frame (a tab that lost its capability falls back to Personal).
     pub fn set_caps(&mut self, caps: StashCaps) {
-        if !caps.tab_enabled(self.tab) {
-            self.tab = PERSONAL;
-        }
         if caps.shared_pages == 0 || self.page >= caps.shared_pages {
             self.page = 0;
         }
         self.caps = caps;
+        if !self.tab_enabled(self.tab) {
+            self.tab = PERSONAL;
+        }
+    }
+
+    fn installed_layout(&self) -> Option<&StashTabsLayout> {
+        self.layout.as_ref().and_then(|l| l.as_ref().ok())
+    }
+
+    /// True when `tab` is an advanced tab of the installed layout ([`ADVANCED`] until the layout is read).
+    pub fn is_advanced(&self, tab: usize) -> bool {
+        self.installed_layout().map_or_else(|| is_advanced_tab(tab), |l| l.has_advanced_tab(tab))
+    }
+
+    /// Whether `tab` can be chosen: Personal always, Shared and the advanced tabs behind their capability.
+    pub fn tab_enabled(&self, tab: usize) -> bool {
+        match tab {
+            PERSONAL | SHARED => self.caps.tab_enabled(tab),
+            _ => self.caps.advanced.is_some() && self.is_advanced(tab),
+        }
     }
 
     /// Installed advanced slots include materials the player has never deposited.
@@ -274,10 +470,10 @@ impl StashTabs {
     /// Filters slots of an advanced tab (`2..=4`) by optional substring `query` and `non_empty_only`.
     /// Returns `(item_code, count)` pairs in layout order; empty outside enabled advanced tabs.
     pub fn filter_slots(&self, tab: usize, query: &str, non_empty_only: bool) -> Vec<(String, u32)> {
-        if !self.caps.tab_enabled(tab) || !is_advanced_tab(tab) {
+        if !self.tab_enabled(tab) || !self.is_advanced(tab) {
             return Vec::new();
         }
-        let Some(Ok(layout)) = self.layout.as_ref() else {
+        let Some(layout) = self.installed_layout() else {
             return Vec::new();
         };
         let needle = query.trim().to_ascii_lowercase();
@@ -315,13 +511,129 @@ impl StashTabs {
         (self.tab == SHARED).then_some(self.caps.shared_gold).flatten()
     }
 
-    /// Choose a tab (refused without its capability).
+    /// Choose a tab (refused without its capability); leaves any named tab.
     pub fn select(&mut self, tab: usize) -> bool {
-        let ok = self.caps.tab_enabled(tab);
+        let ok = self.tab_enabled(tab);
         if ok {
             self.tab = tab;
+            self.named_selected = None;
+            self.reveal_active = true;
         }
         ok
+    }
+
+    /// The named server tabs, in strip order after the fixed tabs.
+    pub fn named_tabs(&self) -> &[NamedTab] {
+        &self.named
+    }
+
+    /// Replaces the named server tabs; a chosen tab that no longer exists is left.
+    pub fn set_named_tabs(&mut self, named: Vec<NamedTab>) {
+        self.named = named;
+        if self.named_selected.is_some_and(|i| i >= self.named.len()) {
+            self.named_selected = None;
+        }
+    }
+
+    /// The chosen named tab. While one is chosen [`StashTabs::tab`] reads Personal and the Personal grid is not drawn.
+    pub fn selected_named(&self) -> Option<&NamedTab> {
+        self.named_selected.and_then(|i| self.named.get(i))
+    }
+
+    /// Choose the named tab `index` (refused past the list).
+    pub fn select_named(&mut self, index: usize) -> bool {
+        let ok = index < self.named.len();
+        if ok {
+            self.tab = PERSONAL;
+            self.named_selected = Some(index);
+            self.reveal_active = true;
+        }
+        ok
+    }
+
+    /// The hover hint of the named tab `index` (module NAMED SERVER TABS).
+    pub fn named_hint(&self, index: usize) -> Option<String> {
+        self.named.get(index).and_then(NamedTab::hover_hint)
+    }
+
+    /// The strip entries: Personal, Shared, the advanced tabs, then the named server tabs.
+    pub fn strip_tabs(&self) -> Vec<StripTab> {
+        let advanced: Vec<usize> = match self.installed_layout() {
+            Some(l) => l.advanced.iter().map(|&(t, _)| t).collect(),
+            None => ADVANCED.iter().map(|&(t, _)| t).collect(),
+        };
+        [PERSONAL, SHARED]
+            .into_iter()
+            .chain(advanced)
+            .map(StripTab::Fixed)
+            .chain((0..self.named.len()).map(StripTab::Named))
+            .collect()
+    }
+
+    /// The chosen strip entry.
+    pub fn strip_active(&self) -> StripTab {
+        self.named_selected.map_or(StripTab::Fixed(self.tab), StripTab::Named)
+    }
+
+    /// The visible window of a strip showing `capacity` tabs at most (a chosen tab is revealed until paged away).
+    pub fn strip_window(&self, capacity: usize) -> StripWindow {
+        let tabs = self.strip_tabs();
+        let total = tabs.len();
+        let len = capacity.clamp(1, total);
+        let mut first = self.strip_first.min(total - len);
+        if self.reveal_active {
+            if let Some(at) = tabs.iter().position(|t| *t == self.strip_active()) {
+                first = first.clamp((at + 1).saturating_sub(len), at);
+            }
+        }
+        StripWindow { first, len, total }
+    }
+
+    /// Pages the strip by one window; false when already at that end or nothing overflows.
+    pub fn page_strip(&mut self, forward: bool, capacity: usize) -> bool {
+        let window = self.strip_window(capacity);
+        let first = if forward { (window.first + window.len).min(window.total - window.len) } else { window.first.saturating_sub(window.len) };
+        let moved = first != window.first;
+        self.strip_first = first;
+        self.reveal_active = false;
+        moved
+    }
+
+    /// What the point (layout units) hits on a strip `width` wide; an arrow that cannot page does not hit.
+    pub fn strip_hit(&self, geo: &StripGeometry, width: f32, point: [f32; 2]) -> Option<StripHit> {
+        let tabs = self.strip_tabs();
+        let window = self.strip_window(geo.capacity(width, tabs.len()));
+        if window.overflow() {
+            if window.can_prev() && contains(geo.prev_rect(), point) {
+                return Some(StripHit::Prev);
+            }
+            if window.can_next() && contains(geo.next_rect(window.len), point) {
+                return Some(StripHit::Next);
+            }
+        }
+        (0..window.len)
+            .find(|&slot| contains(geo.tab_rect(slot, window.overflow()), point))
+            .map(|slot| StripHit::Tab(tabs[window.first + slot]))
+    }
+
+    /// A click at `point` on the strip: arrows page, tabs are chosen (a disabled or already chosen tab does nothing).
+    pub fn strip_click(&mut self, geo: &StripGeometry, width: f32, point: [f32; 2]) -> Option<StripResponse> {
+        let capacity = geo.capacity(width, self.strip_tabs().len());
+        match self.strip_hit(geo, width, point)? {
+            StripHit::Prev => self.page_strip(false, capacity).then_some(StripResponse::Paged),
+            StripHit::Next => self.page_strip(true, capacity).then_some(StripResponse::Paged),
+            StripHit::Tab(tab) if tab == self.strip_active() => None,
+            StripHit::Tab(StripTab::Fixed(t)) => self.select(t).then_some(StripResponse::Event(TabsEvent::SelectTab(t))),
+            StripHit::Tab(StripTab::Named(i)) => self.select_named(i).then_some(StripResponse::Event(TabsEvent::NamedTab(i))),
+        }
+    }
+
+    /// The hover hint of the named tab under `point`, if any.
+    pub fn strip_hover_hint(&self, geo: &StripGeometry, width: f32, point: [f32; 2]) -> Option<String> {
+        match self.strip_hit(geo, width, point)? {
+            StripHit::Tab(StripTab::Named(i)) => self.named_hint(i),
+            _ => None,
+        }
     }
 
     pub fn set_page(&mut self, page: u8) {
@@ -333,9 +645,9 @@ impl StashTabs {
     /// The tab's state: the chosen tab active; a tab without its capability disabled where the layout allows it.
     pub fn state(&self, tabs: &crate::stash_panel::TabBarLayout, index: usize) -> crate::stash_panel::TabState {
         use crate::stash_panel::TabState;
-        if index == self.tab {
+        if index == self.tab && self.named_selected.is_none() {
             TabState::Active
-        } else if !self.caps.tab_enabled(index) && tabs.disabled_frames.get(index).is_some_and(|&f| f >= 0) {
+        } else if !self.tab_enabled(index) && tabs.disabled_frames.get(index).is_some_and(|&f| f >= 0) {
             TabState::Disabled
         } else {
             TabState::Inactive
@@ -344,15 +656,16 @@ impl StashTabs {
 
     /// A tab click (`area` in output pixels).
     pub fn click(&mut self, ui: &mut Ui<'_>, index: usize, area: Rect) -> Option<TabsEvent> {
-        let enabled = self.caps.tab_enabled(index);
+        let enabled = self.tab_enabled(index);
         let hit = ui.interact(id(&["stash", "tab", &index.to_string()]), area, enabled);
-        (hit.clicked && enabled && index != self.tab && self.select(index)).then_some(TabsEvent::SelectTab(index))
+        let changes = index != self.tab || self.named_selected.is_some();
+        (hit.clicked && enabled && changes && self.select(index)).then_some(TabsEvent::SelectTab(index))
     }
 
     /// The background of the chosen tab, at the panel background's place.
     pub fn background(&self, base: Option<&ImageLayout>) -> Option<ImageLayout> {
         let base = base?;
-        let file = self.layout.as_ref().and_then(|l| l.as_ref().ok()).and_then(|l| l.backgrounds.get(self.tab));
+        let file = self.installed_layout().and_then(|l| l.backgrounds.get(self.tab));
         Some(match (self.tab, file) {
             (PERSONAL, _) | (_, None) => base.clone(),
             (_, Some(f)) => ImageLayout { sheet: f.clone(), ..base.clone() },
@@ -377,13 +690,13 @@ impl StashTabs {
 
     /// Draws the chosen extra tab (nothing on Personal). Returns true when the Personal grid must not be drawn.
     pub fn draw(&mut self, ui: &mut Ui<'_>, transform: PanelTransform) -> (bool, Option<TabsEvent>) {
-        (self.tab != PERSONAL, self.draw_slots(ui, transform, None).0)
+        (self.tab != PERSONAL || self.named_selected.is_some(), self.draw_slots(ui, transform, None).0)
     }
 
     pub(crate) fn draw_slots(
         &mut self, ui: &mut Ui<'_>, transform: PanelTransform, modifiers: Option<(bool, bool)>,
     ) -> (Option<TabsEvent>, Option<AdvancedClick>) {
-        if self.tab == PERSONAL {
+        if self.tab == PERSONAL || self.named_selected.is_some() {
             return (None, None);
         }
         let Some(Ok(l)) = self.layout.as_ref() else { return (None, None) };

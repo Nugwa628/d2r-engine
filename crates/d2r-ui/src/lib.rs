@@ -53,3 +53,9 @@ pub mod text;
 pub mod text_hud; // The AUTHORED text HUD shared by the viewer and d2r-client
 pub mod ui;
 pub mod vendor_panel; // ui: NPC merchant shop panel (vendorpanellayouthd.json), typed buy / sell / repair requests
+pub mod mod_hud;
+pub mod mod_panel;
+pub mod search_list;
+pub mod inventory_tabs;
+pub mod stat_book;
+pub mod ref_panel;

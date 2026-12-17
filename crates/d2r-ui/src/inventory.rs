@@ -78,6 +78,7 @@
 //!   nothing carried; the product's belt guard checks beltable, 1 x 1, the page and the cursor. It is reported apart
 //!   from [`PanelEvent`] so the hosts' exhaustive event matches keep compiling. UNRESOLVED: whether the original
 //!   picks a non-beltable item up normally on Shift + click (here nothing is picked; the guard refuses the request).
+//! - Send to stash ([`InventoryPanel::take_send_to_stash`], reported apart from [`PanelEvent`]): Ctrl + right-click or the button, only while available and the stash is open.
 //! - Server cursor item ([`InventoryPanel::set_server_cursor`], drawn by [`cursor_item`]): the server keeps one cursor
 //!   item, so while it holds one the panel drops its local carry and picks nothing (no second picture at the pointer;
 //!   sources in [`cursor_item`]). A click on a bag cell or a body location then asks the host to place that item
@@ -392,6 +393,24 @@ pub struct UseRequest {
     pub from: Location,
 }
 
+/// A request to move one stored bag item into the stash (the host builds the command; the server validates).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SendToStash {
+    /// the server's unit id
+    pub item: u32,
+    /// the stash tab (index of the stash tabs bar) the host set with [`InventoryPanel::set_send_to_stash_tab`]
+    pub tab: usize,
+}
+
+/// The tab of a [`SendToStash`] while the host has set none: the first stash tab.
+pub const DEFAULT_SEND_TAB: usize = 0;
+
+/// Picture of the send button (the stash page arrow: frames normal 0 / hovered 1 / pressed 2 / disabled 3).
+pub const SEND_BUTTON_SHEET: &str = "PANEL\\Stash\\Stash_RightArrow";
+
+/// Gap (layout units) between the gold amount and the send button.
+const SEND_BUTTON_GAP: f32 = 12.;
+
 /// This frame's native input that the shared ui [`crate::ui::Input`] does not carry.
 #[derive(Clone, Copy)]
 pub struct PanelInput<'a> {
@@ -493,6 +512,16 @@ pub struct InventoryPanel {
     shift: bool,
     /// the Shift + left click request of the last drawn frame, until the host takes it
     to_belt: Option<u32>,
+    /// Ctrl is held (host modifier state): a right-click on a bag item asks for its move into the stash
+    ctrl: bool,
+    /// the host's stash-send feature is available
+    send_available: bool,
+    /// the stash panel is open
+    stash_open: bool,
+    /// the stash tab a [`SendToStash`] names; `None` = [`DEFAULT_SEND_TAB`]
+    send_tab: Option<usize>,
+    /// the send request of the last drawn frame, until the host takes it
+    send_to_stash: Option<SendToStash>,
     /// the server's confirmed cursor item (module note): no local carry while it exists
     server_cursor: Option<ServerCursor>,
     /// the click that asked to place the server cursor item, until the host takes it
@@ -550,6 +579,7 @@ impl InventoryPanel {
             self.selected = None;
             self.hovered = None;
             self.to_belt = None;
+            self.send_to_stash = None;
             self.cursor_place = None;
             self.carry = None;
             self.item_press = None;
@@ -561,6 +591,61 @@ impl InventoryPanel {
     /// belt).
     pub fn set_shift(&mut self, held: bool) {
         self.shift = held;
+    }
+
+    /// The host's Ctrl state for the next drawn frames (module note: Ctrl + right-click sends a bag item to the stash).
+    pub fn set_ctrl(&mut self, held: bool) {
+        self.ctrl = held;
+    }
+
+    /// Whether the host's stash-send feature is available (module note).
+    pub fn set_send_to_stash_available(&mut self, available: bool) {
+        self.send_available = available;
+        self.drop_inactive_send();
+    }
+
+    /// Whether the stash panel is open (module note).
+    pub fn set_stash_open(&mut self, open: bool) {
+        self.stash_open = open;
+        self.drop_inactive_send();
+    }
+
+    /// The stash tab later requests name; `None` = [`DEFAULT_SEND_TAB`].
+    pub fn set_send_to_stash_tab(&mut self, tab: Option<usize>) {
+        self.send_tab = tab;
+    }
+
+    /// The send button and the Ctrl + right-click take effect: the feature is available and the stash is open.
+    pub fn send_to_stash_active(&self) -> bool {
+        self.send_available && self.stash_open
+    }
+
+    fn drop_inactive_send(&mut self) {
+        if !self.send_to_stash_active() {
+            self.send_to_stash = None;
+        }
+    }
+
+    /// The send request of the last drawn frame, once.
+    pub fn take_send_to_stash(&mut self) -> Option<SendToStash> {
+        self.send_to_stash.take()
+    }
+
+    /// The request a Ctrl + right-click on `target` makes: an active send, an open panel that takes input, a bag cell
+    /// covered by a drawable item and nothing carried. Changes nothing; the host's guard checks the item.
+    pub fn send_to_stash(&self, inventory: &Inventory<'_>, target: Location) -> Option<SendToStash> {
+        let carrying = self.selection(inventory).is_some() || self.server_cursor.is_some();
+        if !self.send_to_stash_active() || !self.open || self.blocked || carrying
+            || !matches!(target, Location::Bag { .. }) || !inventory.has_location(target)
+        {
+            return None;
+        }
+        let item = inventory.item_at(target)?;
+        inventory.fits(item, item.location).then(|| self.send_request(item.id))
+    }
+
+    fn send_request(&self, item: u32) -> SendToStash {
+        SendToStash { item, tab: self.send_tab.unwrap_or(DEFAULT_SEND_TAB) }
     }
 
     /// Bitmask of `body_loc` equipment slots to paint with the retail
@@ -824,6 +909,36 @@ impl InventoryPanel {
         event
     }
 
+    /// The send button beside the gold amount while sending is active; a click with an item carried queues it.
+    fn draw_send_button(&mut self, ui: &mut Ui<'_>, layout: &InventoryLayout, inventory: &Inventory<'_>, transform: PanelTransform) {
+        if !self.send_to_stash_active() {
+            return;
+        }
+        let Some(sheet) = ui.sheet(SEND_BUTTON_SHEET) else { return };
+        let Some(amount) = layout.gold_amount.as_ref().map(|a| a.rect).or_else(|| {
+            layout.gold_button.as_ref().and_then(|b| ui.sheet(&b.sheet).map(|s| LRect { x: b.at[0], y: b.at[1], w: s.frame_w as f32, h: s.h as f32 }))
+        }) else {
+            return;
+        };
+        let (w, h) = (sheet.frame_w as f32, sheet.h as f32);
+        let at = transform.point([amount.x + amount.w + SEND_BUTTON_GAP, amount.y + (amount.h - h) / 2.]);
+        let carried = self.selection(inventory).map(|item| item.id).or(self.server_cursor.map(|cursor| cursor.id));
+        let frames = Frames { normal: 0, hovered: 1, pressed: 2, disabled: 3 };
+        let style = crate::text::Style::new(crate::assets::Face::Exocet, 26., crate::style::WHITE);
+        let resp = ui.button("inventory.send_to_stash", SEND_BUTTON_SHEET, frames, at, "", &style, carried.is_some(), false, None);
+        let area = Rect::new(at[0], at[1], ui.px(w), ui.px(h));
+        let tip = crate::options::tip_style(ui, &serde_json::Value::Null);
+        let scale = ui.h / crate::ui::LAYOUT_HEIGHT;
+        let panel_scale = std::mem::replace(&mut ui.scale, scale);
+        ui.tooltip(id(&["inventory.send_to_stash", "tooltip"]), area, "Send to Stash", &tip);
+        ui.scale = panel_scale;
+        if resp.clicked
+            && let Some(item) = carried
+        {
+            self.send_to_stash = Some(self.send_request(item));
+        }
+    }
+
     fn draw_panel(&mut self, ui: &mut Ui<'_>, layout: &InventoryLayout, frame: &PanelFrame<'_>, input: PanelInput<'_>, transform: PanelTransform) -> Option<PanelEvent> {
         if !self.open {
             return None;
@@ -855,6 +970,7 @@ impl InventoryPanel {
                 event = Some(PanelEvent::DropGold);
             }
         }
+        self.draw_send_button(ui, layout, inventory, transform);
         if let Some(b) = &layout.close {
             let p = transform.point(b.at);
             if button(ui, "inventory.close", b, p) {
@@ -963,10 +1079,19 @@ impl InventoryPanel {
             ui.consumed = true;
             if let Some(((column, row), _)) = hovered_cell
                 && let Some(hovered) = self.hovered
-                && let Some(request) = self.use_item(inventory, Location::Bag { column, row }, input.usable)
-                && request.item_id == hovered
             {
-                event = Some(PanelEvent::Use(request));
+                let target = Location::Bag { column, row };
+                if self.ctrl && self.send_to_stash_active() {
+                    if let Some(request) = self.send_to_stash(inventory, target)
+                        && request.item == hovered
+                    {
+                        self.send_to_stash = Some(request);
+                    }
+                } else if let Some(request) = self.use_item(inventory, target, input.usable)
+                    && request.item_id == hovered
+                {
+                    event = Some(PanelEvent::Use(request));
+                }
             }
         }
 
@@ -2543,5 +2668,268 @@ mod tests {
         assert!((fills.unusable[0] - 128. / 255.).abs() < 1e-4 && fills.unusable[1] == 0.);
         assert!((fills.stored[2] - 128. / 255.).abs() < 1e-4 && fills.stored[0] == 0.);
         assert!((fills.unusable[3] - 63. / 255.).abs() < 1e-4);
+    }
+}
+
+#[cfg(test)]
+mod send_to_stash_tests {
+    use super::*;
+    use crate::{assets::{Assets, Sheet}, jsonc::Profile, text::Fonts, ui::{Input, LAYOUT_HEIGHT, UiState}};
+    use crate::inventory_layout::GridLayout;
+
+    /// A glyphless sfnt font: enough for [`Fonts::new`] without installed game files.
+    fn blank_font() -> Vec<u8> {
+        let be16 = |v: u16| v.to_be_bytes().to_vec();
+        let be32 = |v: u32| v.to_be_bytes().to_vec();
+        let mut head = [be32(0x0001_0000), be32(0), be32(0), be32(0x5F0F_3CF5), be16(0), be16(1000)].concat();
+        head.extend([0u8; 16]);
+        head.extend([0u8; 8]);
+        head.extend([be16(0), be16(8), be16(2), be16(0), be16(0)].concat());
+        let mut hhea = [be32(0x0001_0000), be16(800), be16(0xFF38), be16(0)].concat();
+        hhea.extend([0u8; 24]);
+        hhea.extend(be16(1));
+        let maxp = [be32(0x0000_5000), be16(1)].concat();
+        let hmtx = [be16(500), be16(0)].concat();
+        let tables = [(*b"head", head), (*b"hhea", hhea), (*b"hmtx", hmtx), (*b"maxp", maxp)];
+        let mut out = [be32(0x0001_0000), be16(4), be16(64), be16(2), be16(0)].concat();
+        let mut offset = 12 + 16 * tables.len() as u32;
+        for (tag, data) in &tables {
+            out.extend(tag);
+            out.extend(be32(0));
+            out.extend(be32(offset));
+            out.extend(be32(data.len() as u32));
+            offset += (data.len() as u32).div_ceil(4) * 4;
+        }
+        for (_, data) in &tables {
+            out.extend(data);
+            out.resize(out.len().next_multiple_of(4), 0);
+        }
+        out
+    }
+
+    const SIZE: (u32, u32) = (1920, 1080);
+    const GOLD_AMOUNT: LRect = LRect { x: 487., y: 1346., w: 249., h: 48. };
+    const BUTTON_SIZE: f32 = 64.;
+
+    fn layout() -> InventoryLayout {
+        let style = crate::text::Style::new(crate::assets::Face::Exocet, 26., crate::style::WHITE);
+        InventoryLayout {
+            variant: Variant::Expansion,
+            anchor: [0., 0.],
+            panel_scale: 1.,
+            rect: LRect { x: 0., y: 0., w: 1162., h: 1507. },
+            click_catcher: LRect { x: 0., y: 0., w: 1162., h: 1507. },
+            background: None,
+            hinge: None,
+            title: None,
+            gold_amount: Some(TextLayout { rect: GOLD_AMOUNT, style, text: String::new() }),
+            gold_button: Some(ButtonLayout {
+                at: [429., 1347.],
+                sheet: "GoldSheet".into(),
+                hovered_frame: 3,
+                tooltip: String::new(),
+                sound: None,
+                message: String::new(),
+                fields: serde_json::Value::Null,
+            }),
+            close: None,
+            grid: GridLayout { origin: [93., 897.], cells: [10, 4], cell: [98., 98.], gem_socket: None },
+            slots: Vec::new(),
+            swap: None,
+        }
+    }
+
+    fn assets() -> Assets {
+        let assets = Assets::synthetic(Profile::default(), vec![blank_font()], Default::default());
+        assets.insert_sheet(SEND_BUTTON_SHEET, Sheet::solid("arrow", 64, 64, 4, [255; 4]));
+        assets.insert_sheet("GoldSheet", Sheet::solid("gold", 40, 40, 4, [255; 4]));
+        assets
+    }
+
+    fn bag(column: u8, row: u8) -> Location {
+        Location::Bag { column, row }
+    }
+
+    const ITEMS: [Item<'static>; 2] = [
+        Item { id: 21, label: "Ruby", size: [1, 1], location: Location::Bag { column: 2, row: 1 }, icon: None },
+        Item { id: 22, label: "Rune", size: [1, 1], location: Location::Bag { column: 4, row: 1 }, icon: None },
+    ];
+
+    fn inventory() -> Inventory<'static> {
+        Inventory { size: [10, 4], equipment: &BODY_SLOTS, items: &ITEMS }
+    }
+
+    fn cell_centre(layout: &InventoryLayout, column: u8, row: u8) -> [f32; 2] {
+        let scale = SIZE.1 as f32 / LAYOUT_HEIGHT;
+        grid_screen_rect([0., 0.], scale, layout.grid.footprint(column, row, [1, 1])).center()
+    }
+
+    fn button_centre(layout: &InventoryLayout) -> [f32; 2] {
+        let at = layout.transform([SIZE.0 as f32, SIZE.1 as f32]).point([GOLD_AMOUNT.x + GOLD_AMOUNT.w + SEND_BUTTON_GAP, GOLD_AMOUNT.y + (GOLD_AMOUNT.h - BUTTON_SIZE) / 2.]);
+        let half = BUTTON_SIZE * SIZE.1 as f32 / LAYOUT_HEIGHT / 2.;
+        [at[0] + half, at[1] + half]
+    }
+
+    /// One frame; `Frame::click` runs a press frame then a release frame.
+    struct Rig {
+        assets: Assets,
+        fonts: Fonts,
+        state: UiState,
+        layout: InventoryLayout,
+    }
+
+    struct Seen {
+        event: Option<PanelEvent>,
+        consumed: bool,
+        quads: usize,
+        over_button: bool,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let assets = assets();
+            let fonts = Fonts::new(&assets).expect("the blank font loads");
+            Rig { assets, fonts, state: UiState::default(), layout: layout() }
+        }
+
+        fn frame(&mut self, panel: &mut InventoryPanel, input: Input, right: bool) -> Seen {
+            let inventory = inventory();
+            let frame = PanelFrame { inventory: &inventory, gold: None, weapon_set: None };
+            let usable = |_: u32| true;
+            let mut ui = Ui::new(&self.assets, &mut self.fonts, &input, &mut self.state, SIZE.0, SIZE.1);
+            let event = panel.draw_with_input(&mut ui, &self.layout, &frame, PanelInput { secondary_pressed: right, usable: &usable });
+            Seen { event, consumed: ui.consumed, quads: ui.mark(), over_button: ui.st.hovered == Some(id(&["inventory.send_to_stash"])) }
+        }
+
+        fn hover(&mut self, panel: &mut InventoryPanel, cursor: [f32; 2]) -> Seen {
+            self.frame(panel, Input { cursor, ..Default::default() }, false)
+        }
+
+        fn right_click(&mut self, panel: &mut InventoryPanel, cursor: [f32; 2]) -> Seen {
+            self.frame(panel, Input { cursor, ..Default::default() }, true)
+        }
+
+        fn click(&mut self, panel: &mut InventoryPanel, cursor: [f32; 2]) -> Option<PanelEvent> {
+            self.frame(panel, Input { cursor, down: true, pressed: true, ..Default::default() }, false);
+            self.frame(panel, Input { cursor, released: true, ..Default::default() }, false).event
+        }
+    }
+
+    fn active_panel() -> InventoryPanel {
+        let mut panel = InventoryPanel::default();
+        panel.set_open(true);
+        panel.set_send_to_stash_available(true);
+        panel.set_stash_open(true);
+        panel
+    }
+
+    #[test]
+    fn the_send_is_active_only_with_the_feature_available_and_the_stash_open() {
+        let mut panel = InventoryPanel::default();
+        assert!(!panel.send_to_stash_active());
+        panel.set_send_to_stash_available(true);
+        assert!(!panel.send_to_stash_active(), "stash closed");
+        panel.set_stash_open(true);
+        assert!(panel.send_to_stash_active());
+        panel.set_send_to_stash_available(false);
+        assert!(!panel.send_to_stash_active(), "feature unavailable");
+    }
+
+    #[test]
+    fn a_send_request_names_a_stored_bag_item_and_the_set_tab() {
+        let inventory = inventory();
+        let mut panel = active_panel();
+        assert_eq!(panel.send_to_stash(&inventory, bag(2, 1)), Some(SendToStash { item: 21, tab: DEFAULT_SEND_TAB }));
+        panel.set_send_to_stash_tab(Some(3));
+        assert_eq!(panel.send_to_stash(&inventory, bag(4, 1)), Some(SendToStash { item: 22, tab: 3 }));
+        panel.set_send_to_stash_tab(None);
+        assert_eq!(panel.send_to_stash(&inventory, bag(4, 1)).map(|r| r.tab), Some(DEFAULT_SEND_TAB));
+        assert_eq!(panel.send_to_stash(&inventory, bag(0, 0)), None, "empty cell");
+        assert_eq!(panel.send_to_stash(&inventory, Location::Equipment(body_loc::HEAD)), None, "stored bag items only");
+        panel.set_server_cursor(Some(ServerCursor { id: 30, size: None }));
+        assert_eq!(panel.send_to_stash(&inventory, bag(2, 1)), None, "an item on the server cursor");
+        panel.set_server_cursor(None);
+        panel.block_input(true);
+        assert_eq!(panel.send_to_stash(&inventory, bag(2, 1)), None, "modal over the panel");
+    }
+
+    #[test]
+    fn the_button_hit_queues_the_carried_item_once() {
+        let mut rig = Rig::new();
+        let mut panel = active_panel();
+        let at = button_centre(&rig.layout);
+        assert!(!rig.hover(&mut panel, at).over_button, "nothing carried: the button is disabled");
+        assert_eq!(rig.click(&mut panel, at), None, "a click is never a panel event");
+        assert_eq!(panel.take_send_to_stash(), None);
+        panel.activate(&inventory(), bag(2, 1));
+        assert!(rig.hover(&mut panel, at).over_button, "the button sits right of the gold amount");
+        panel.set_send_to_stash_tab(Some(2));
+        assert_eq!(rig.click(&mut panel, at), None);
+        assert_eq!(panel.take_send_to_stash(), Some(SendToStash { item: 21, tab: 2 }));
+        assert_eq!(panel.take_send_to_stash(), None, "drained once");
+        panel.clear_local_selection();
+        panel.set_server_cursor(Some(ServerCursor { id: 30, size: None }));
+        rig.click(&mut panel, at);
+        assert_eq!(panel.take_send_to_stash(), Some(SendToStash { item: 30, tab: 2 }), "the server cursor item");
+        assert_eq!(panel.take_send_to_stash(), None);
+    }
+
+    #[test]
+    fn ctrl_right_click_on_a_bag_item_queues_it_instead_of_a_use() {
+        let mut rig = Rig::new();
+        let mut panel = active_panel();
+        let ruby = cell_centre(&rig.layout, 2, 1);
+        let rune = cell_centre(&rig.layout, 4, 1);
+        let seen = rig.right_click(&mut panel, ruby);
+        assert_eq!((seen.event, seen.consumed), (Some(PanelEvent::Use(UseRequest { item_id: 21, from: bag(2, 1) })), true), "no Ctrl: the use");
+        assert_eq!(panel.take_send_to_stash(), None);
+        panel.set_ctrl(true);
+        panel.set_send_to_stash_tab(Some(4));
+        let seen = rig.right_click(&mut panel, rune);
+        assert_eq!((seen.event, seen.consumed), (None, true), "Ctrl: no use, the press is taken");
+        assert_eq!(panel.take_send_to_stash(), Some(SendToStash { item: 22, tab: 4 }));
+        assert_eq!(panel.take_send_to_stash(), None, "drained once");
+        rig.right_click(&mut panel, cell_centre(&rig.layout, 0, 0));
+        assert_eq!(panel.take_send_to_stash(), None, "empty cell");
+    }
+
+    #[test]
+    fn nothing_is_drawn_hit_or_queued_while_unavailable_or_the_stash_is_closed() {
+        let mut rig = Rig::new();
+        let mut shown = active_panel();
+        shown.activate(&inventory(), bag(2, 1));
+        let at = button_centre(&rig.layout);
+        let with_button = rig.hover(&mut shown, at);
+        assert!(with_button.over_button);
+        let ruby = cell_centre(&rig.layout, 2, 1);
+        for (available, stash_open) in [(false, true), (true, false), (false, false)] {
+            let mut panel = InventoryPanel::default();
+            panel.set_open(true);
+            panel.set_send_to_stash_available(available);
+            panel.set_stash_open(stash_open);
+            panel.activate(&inventory(), bag(2, 1));
+            let seen = rig.hover(&mut panel, at);
+            assert!(!seen.over_button, "no hit ({available}, {stash_open})");
+            assert_eq!(seen.quads + 1, with_button.quads, "no button drawn ({available}, {stash_open})");
+            rig.click(&mut panel, at);
+            assert_eq!(panel.take_send_to_stash(), None, "no button click ({available}, {stash_open})");
+            panel.clear_local_selection();
+            panel.set_ctrl(true);
+            let seen = rig.right_click(&mut panel, ruby);
+            assert_eq!(seen.event, Some(PanelEvent::Use(UseRequest { item_id: 21, from: bag(2, 1) })), "Ctrl is the normal use ({available}, {stash_open})");
+            assert_eq!(panel.take_send_to_stash(), None, "no Ctrl + right-click send ({available}, {stash_open})");
+        }
+    }
+
+    #[test]
+    fn a_request_does_not_outlive_the_panel_or_the_gate() {
+        let mut panel = active_panel();
+        panel.send_to_stash = Some(SendToStash { item: 21, tab: 0 });
+        panel.set_stash_open(false);
+        assert_eq!(panel.take_send_to_stash(), None, "stash closed");
+        panel.set_stash_open(true);
+        panel.send_to_stash = Some(SendToStash { item: 21, tab: 0 });
+        panel.set_open(false);
+        assert_eq!(panel.take_send_to_stash(), None, "panel closed");
     }
 }

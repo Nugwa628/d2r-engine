@@ -939,12 +939,16 @@ item_hp_bytime\t270\t\t6\t\t59\t17\t\tLife\tLife\t\t\t\t\t\t\t
     }
 
     fn names() -> SkillNames {
+        names_with(&strings())
+    }
+
+    fn names_with(strings: &HashMap<String, String>) -> SkillNames {
         SkillNames::parse(
             "skill\t*Id\tcharclass\tskilldesc\nFire Bolt\t36\tsor\tfire bolt\nTeleport\t54\tsor\tteleport\nMight\t98\tpal\tmight\nNo Name\t99\tsor\tmissing\n",
             "skilldesc\tstr name\nfire bolt\tSkFireBolt\nteleport\tSkTeleport\nmight\tSkMight\n",
             "Player Class\tCode\nAmazon\tama\nSorceress\tsor\nExpansion\t\nDruid\tdru\n",
             "class\tStrAllSkills\tStrSkillTab1\tStrSkillTab2\tStrSkillTab3\tStrClassOnly\nAmazon\tAmaAll\t\t\t\tAmaOnly\nSorceress\tSorAll\tSorT1\tSorT2\t\tSorOnly\nExpansion\t\t\t\t\t\nDruid\t\t\t\t\t\n",
-            &strings(),
+            strings,
         )
         .unwrap()
     }
@@ -1300,5 +1304,246 @@ other_base\t301\t\t2\t3\tvitality\t4\t19\tStr\tStr\tPerLvl\t\t\t\t\t
         // Also verify Sandstorm Trek repair_in_seconds text explicitly
         let trek = snapshot(Some(&text), &property_lines_with_level(Some(&text), &names, &StatSource::Lists { stats: vec![s(252, 0, 5)], complete: true }, Some(99)));
         assert_eq!(trek, ["Repairs 1 durability in 20 seconds"]);
+    }
+
+    /// Authored rows for the descfuncs the native Ctrl range line has no case for (5, 10, 11, 17, 18, 22, 23).
+    fn ranged_fixture() -> StatText {
+        let row = |stat: &str, id: u16, op: &str, func: u8, key: &str| format!("{stat}\t{id}\t\t{op}\t\t10\t{func}\t\t{key}\t{key}\t\t\t\t\t\t\t\n");
+        let mut isc = format!("{}\n", ISC.lines().next().unwrap());
+        for r in [
+            row("item_howl", 112, "", 5, "FxFlee"),
+            row("item_replenish_durability", 252, "", 11, "FxRepair"),
+            row("fx_ten", 300, "", 10, "FxTen"),
+            row("fx_time17", 301, "6", 17, "FxTime"),
+            row("fx_time18", 302, "7", 18, "FxTime"),
+            row("fx_plain17", 303, "", 17, "FxTime"),
+            row("fx_plain18", 304, "", 18, "FxTime"),
+            row("fx_montype", 305, "", 22, "FxType"),
+            row("item_reanimate", 306, "", 23, "FxReanimate"),
+        ] {
+            isc.push_str(&r);
+        }
+        let mut strs = strings();
+        for (k, v) in [
+            ("FxFlee", "Hit Causes Monster to Flee %d%%"),
+            ("FxRepair", "Repairs %d durability per second"),
+            ("ModStre9u", "Repairs %d durability in %d seconds"),
+            ("FxTen", "%d%% Fixture Ten"),
+            ("FxTime", "%+d Fixture Time"),
+            ("FxType", "%d%% Fixture Type %s"),
+            ("FxReanimate", "%d%% Reanimate as: %s"),
+        ] {
+            strs.insert(k.into(), v.into());
+        }
+        StatText::parse(&isc, &strs).unwrap()
+    }
+
+    /// Hover lines of single stats at level 99: `extended` = the confirmed-level path, else the plain path.
+    fn ranged_line(t: &StatText, stat: StatValue, extended: bool) -> Vec<String> {
+        let src = StatSource::Lists { stats: vec![stat], complete: true };
+        let lines = if extended { property_lines_with_level(Some(t), &names(), &src, Some(99)) } else { property_lines(Some(t), &names(), &src) };
+        snapshot(Some(t), &lines)
+    }
+
+    /// The text with every digit run replaced by `#`: what a min / max line pair must share for a range merge.
+    fn skeleton(line: &str) -> String {
+        let mut out = String::new();
+        for c in line.chars() {
+            if !c.is_ascii_digit() || !out.ends_with('#') {
+                out.push(if c.is_ascii_digit() { '#' } else { c });
+            }
+        }
+        out
+    }
+
+    /// descfunc 5 (value * 100 / 128): the min and the max line are both worded and differ only in numbers, so a range
+    /// merge of the pair is possible; min == max gives identical lines (no range).
+    #[test]
+    fn descfunc_5_scales_by_100_over_128_and_pairs_merge_by_digits() {
+        let t = ranged_fixture();
+        for (value, expected) in [
+            (64, "Hit Causes Monster to Flee 50%"),
+            (128, "Hit Causes Monster to Flee 100%"),
+            (1, "Hit Causes Monster to Flee 0%"),
+            (127, "Hit Causes Monster to Flee 99%"),
+            (255, "Hit Causes Monster to Flee 199%"),
+            (-64, "Hit Causes Monster to Flee -50%"),
+        ] {
+            assert_eq!(ranged_line(&t, s(112, 0, value), true), [expected], "value {value}");
+        }
+        assert_eq!(ranged_line(&t, s(112, 0, 64), false), ["?item_howl 64 (Func(5))"], "not scaled without the confirmed-level path");
+        let (lo, hi) = (ranged_line(&t, s(112, 0, 64), true).remove(0), ranged_line(&t, s(112, 0, 128), true).remove(0));
+        assert_eq!(skeleton(&lo), skeleton(&hi));
+        assert_ne!(lo, hi);
+        assert_eq!(ranged_line(&t, s(112, 0, 90), true), ranged_line(&t, s(112, 0, 90), true), "min == max: one line");
+    }
+
+    /// descfunc 11 (repair): below 100 "1 durability in 100 / value seconds", from 100 "value / 100 per second"; a
+    /// non-positive value and the plain path stay unknown.
+    #[test]
+    fn descfunc_11_switches_between_seconds_and_per_second_at_100() {
+        let t = ranged_fixture();
+        for (value, expected) in [
+            (1, "Repairs 1 durability in 100 seconds"),
+            (3, "Repairs 1 durability in 33 seconds"),
+            (50, "Repairs 1 durability in 2 seconds"),
+            (99, "Repairs 1 durability in 1 seconds"),
+            (100, "Repairs 1 durability per second"),
+            (199, "Repairs 1 durability per second"),
+            (250, "Repairs 2 durability per second"),
+        ] {
+            assert_eq!(ranged_line(&t, s(252, 0, value), true), [expected], "value {value}");
+        }
+        assert_eq!(ranged_line(&t, s(252, 0, -5), true), ["?item_replenish_durability -5 (Func(11))"]);
+        assert_eq!(ranged_line(&t, s(252, 0, 5), false), ["?item_replenish_durability 5 (Func(11))"]);
+        let line = |v| ranged_line(&t, s(252, 0, v), true).remove(0);
+        assert_eq!(skeleton(&line(3)), skeleton(&line(50)), "both below 100: mergeable pair");
+        assert_ne!(skeleton(&line(50)), skeleton(&line(250)), "across 100 the texts differ: no merge");
+        assert_eq!(line(50), line(50), "min == max: one line");
+    }
+
+    /// descfuncs 10, 22 and 23 are not worded (module note): never a blank or half-formatted line, the raw stat is kept.
+    #[test]
+    fn descfuncs_10_22_23_stay_unknown_never_blank() {
+        let t = ranged_fixture();
+        for (id, param, value, expected) in [
+            (300, 0, 7, "?fx_ten 7 (Func(10))"),
+            (300, 0, -7, "?fx_ten -7 (Func(10))"),
+            (305, 0, 20, "?fx_montype 20 (Func(22))"),
+            (305, 5, 20, "?fx_montype[5] 20 (Func(22))"),
+            (306, 0, 5, "?item_reanimate 5 (Func(23))"),
+            (306, 12, 5, "?item_reanimate[12] 5 (Func(23))"),
+            (306, 12, 3, "?item_reanimate[12] 3 (Func(23))"),
+        ] {
+            for extended in [false, true] {
+                let out = ranged_line(&t, s(id, param, value), extended);
+                assert_eq!(out, [expected], "stat {id} param {param} value {value} extended {extended}");
+                assert!(!out[0].trim().is_empty() && !out[0].contains("%d") && !out[0].contains("%s"));
+            }
+        }
+        let src = StatSource::Lists { stats: vec![s(306, 12, 5), s(306, 12, 3)], complete: true };
+        assert_eq!(snapshot(Some(&t), &property_lines(Some(&t), &names(), &src)), ["?item_reanimate[12] 8 (Func(23))"], "equal (id, param) summed");
+    }
+
+    /// descfuncs 17 and 18: the by-time ops (6, 7) are untraced; without such an op the descfunc itself is not worded.
+    #[test]
+    fn descfuncs_17_18_stay_unknown_by_time_or_by_func() {
+        let t = ranged_fixture();
+        for extended in [false, true] {
+            for (id, value, expected) in [
+                (301, 4, "?fx_time17 4 (ByTime)"),
+                (301, -4, "?fx_time17 -4 (ByTime)"),
+                (302, 9, "?fx_time18 9 (ByTime)"),
+                (303, 4, "?fx_plain17 4 (Func(17))"),
+                (303, -4, "?fx_plain17 -4 (Func(17))"),
+                (304, 9, "?fx_plain18 9 (Func(18))"),
+            ] {
+                assert_eq!(ranged_line(&t, s(id, 0, value), extended), [expected], "stat {id} value {value} extended {extended}");
+            }
+        }
+    }
+
+    /// All seven descfuncs together, the order follows `descpriority` then id; none produces an empty line.
+    #[test]
+    fn all_ranged_descfuncs_in_one_list_keep_one_line_each() {
+        let t = ranged_fixture();
+        let stats = vec![s(306, 1, 5), s(305, 1, 5), s(304, 0, 5), s(303, 0, 5), s(302, 0, 5), s(301, 0, 5), s(300, 0, 5), s(252, 0, 5), s(112, 0, 64)];
+        let src = StatSource::Lists { stats, complete: true };
+        let out = snapshot(Some(&t), &property_lines_with_level(Some(&t), &names(), &src, Some(99)));
+        assert_eq!(
+            out,
+            [
+                "Hit Causes Monster to Flee 50%",
+                "Repairs 1 durability in 20 seconds",
+                "?fx_ten 5 (Func(10))",
+                "?fx_time17 5 (ByTime)",
+                "?fx_time18 5 (ByTime)",
+                "?fx_plain17 5 (Func(17))",
+                "?fx_plain18 5 (Func(18))",
+                "?fx_montype[1] 5 (Func(22))",
+                "?item_reanimate[1] 5 (Func(23))",
+            ]
+        );
+        assert!(out.iter().all(|l| !l.trim().is_empty()));
+    }
+
+    /// Class skills, skill tabs, single and non-class skills, auras, charges and procs: the wording takes the value,
+    /// the packed param, the skill name and the class-only text in the traced argument order.
+    #[test]
+    fn skill_labels_take_value_param_name_and_class_text() {
+        let t = text();
+        let line = |stat: StatValue, extended: bool| {
+            let src = StatSource::Lists { stats: vec![stat], complete: true };
+            let lines = if extended { property_lines_with_level(Some(&t), &names(), &src, Some(99)) } else { property_lines(Some(&t), &names(), &src) };
+            snapshot(Some(&t), &lines)
+        };
+        // class skills (13): param = class, value signed
+        assert_eq!(line(s(83, 1, 2), false), ["+2 to Sorceress Skill Levels"]);
+        assert_eq!(line(s(83, 1, -1), false), ["-1 to Sorceress Skill Levels"]);
+        assert_eq!(line(s(83, 2, 1), false), ["?item_addclassskills[2] 1 (NoName)"], "class without an all-skills string");
+        assert_eq!(line(s(83, 9, 1), false), ["?item_addclassskills[9] 1 (NoName)"], "class not installed");
+        // skill tabs (14): class = param / 8, tab = param % 8; the class-only text is added on the confirmed path only
+        assert_eq!(line(s(188, 8, 3), false), ["+3 to Fire Skills"]);
+        assert_eq!(line(s(188, 8, 3), true), ["+3 to Fire Skills (Sorceress Only)"]);
+        assert_eq!(line(s(188, 9, 1), true), ["+1 to Lightning Skills (Sorceress Only)"]);
+        assert_eq!(line(s(188, 10, 1), true), ["?item_addskill_tab[10] 1 (NoName)"], "tab 3 has no string");
+        assert_eq!(line(s(188, 0, 1), true), ["?item_addskill_tab 1 (NoName)"], "class without tab strings");
+        let mut own = strings();
+        own.insert("SorT1".into(), "%+d to Fire Skills (Sorceress Only)".into());
+        let named = names_with(&own);
+        let src = StatSource::Lists { stats: vec![s(188, 8, 1)], complete: true };
+        assert_eq!(
+            snapshot(Some(&t), &property_lines_with_level(Some(&t), &named, &src, Some(99))),
+            ["+1 to Fire Skills (Sorceress Only)"],
+            "a tab string that already names the class is not doubled"
+        );
+        // single skill (27): the skill's class text; non-class skill (28): the name alone; both signed
+        assert_eq!(line(s(107, 54, 2), false), ["+2 to Teleport (Sorceress Only)"]);
+        assert_eq!(line(s(107, 54, -1), false), ["-1 to Teleport (Sorceress Only)"]);
+        assert_eq!(line(s(107, 98, 1), false), ["?item_singleskill[98] 1 (NoName)"], "skill without an installed class");
+        assert_eq!(line(s(107, 99, 1), false), ["?item_singleskill[99] 1 (NoName)"], "skill without a name");
+        assert_eq!(line(s(97, 36, 3), false), ["+3 to Fire Bolt"]);
+        assert_eq!(line(s(97, 99, 1), false), ["?item_nonclassskill[99] 1 (NoName)"]);
+        assert_eq!(line(s(97, 70_000, 1), false), ["?item_nonclassskill[70000] 1 (NoName)"], "skill id beyond u16");
+        // aura (16): the value is the level, the name needs no class
+        assert_eq!(line(s(151, 98, 8), false), ["Level 8 Might Aura When Equipped"]);
+    }
+
+    #[test]
+    fn aura_charge_and_proc_labels_use_the_traced_argument_order() {
+        let t = text();
+        let line = |stat: StatValue| snapshot(Some(&t), &stat_lines(&t, &names(), &[stat], true));
+        assert_eq!(line(s(151, 36, 8)), ["Level 8 Fire Bolt Aura When Equipped"], "value = level, param = skill");
+        assert_eq!(line(s(151, 99, 8)), ["?item_aura[99] 8 (NoName)"]);
+        // charged (24): param = (skill << 6) + level, value = (max << 8) + current
+        assert_eq!(line(s(204, (36 << 6) | 3, (20 << 8) | 17)), ["Level 3 Fire Bolt (17/20 Charges)"]);
+        assert_eq!(line(s(204, (54 << 6) | 63, (30 << 8) | 7)), ["Level 63 Teleport (7/30 Charges)"], "level uses the low 6 bits");
+        assert_eq!(line(s(204, (54 << 6) | 1, (255 << 8) | 255)), ["Level 1 Teleport (255/255 Charges)"]);
+        assert_eq!(line(s(204, (99 << 6) | 1, (5 << 8) | 5)), ["?item_charged_skill[6337] 1285 (NoName)"]);
+        // procs (15): param = (skill << 6) + level, value = chance
+        assert_eq!(line(s(198, (54 << 6) | 7, 10)), ["10% Chance to cast level 7 Teleport on striking"]);
+        assert_eq!(line(s(198, (36 << 6) | 63, 100)), ["100% Chance to cast level 63 Fire Bolt on striking"]);
+        assert_eq!(line(s(198, (99 << 6) | 7, 10)), ["?item_skillonhit[6343] 10 (NoName)"]);
+    }
+
+    /// The legacy skill tooltip bug (raw printf labels shown next to their numbers) cannot happen here: a template that
+    /// the values do not fill exactly is not worded, never printed raw.
+    #[test]
+    fn raw_printf_labels_never_reach_a_line() {
+        assert_eq!(sprintf("Fire Damage: %d-%d", &[Arg::Int(12), Arg::Int(15)]).as_deref(), Some("Fire Damage: 12-15"));
+        assert_eq!(sprintf("Fire Damage: %d-%d", &[Arg::Int(12)]), None);
+        assert_eq!(sprintf("Mana Cost: %d per second", &[Arg::Int(2)]).as_deref(), Some("Mana Cost: 2 per second"));
+        assert_eq!(sprintf("Radius: %d yards", &[]), None);
+        assert_eq!(sprintf("100%% Done", &[]).as_deref(), Some("100% Done"));
+        assert_eq!(format_value("Fire Damage: %d-%d", 12), None);
+        let mut isc = format!("{}\n", ISC.lines().next().unwrap());
+        isc.push_str("fx_label\t310\t\t\t\t10\t19\t\tFxLabel\tFxLabel\t\t\t\t\t\t\t\n");
+        let mut strs = strings();
+        strs.insert("FxLabel".into(), "Fire Damage: %d-%d".into());
+        let t = StatText::parse(&isc, &strs).unwrap();
+        assert_eq!(snapshot(Some(&t), &stat_lines(&t, &names(), &[s(310, 0, 12)], true)), ["?fx_label 12 (Template)"]);
+        // a proc whose skill name is missing never prints the raw `%s`
+        let lines = snapshot(Some(&text()), &stat_lines(&text(), &names(), &[s(198, (99 << 6) | 7, 10)], true));
+        assert!(lines.iter().all(|l| l.starts_with('?') && !l.contains("%s")));
     }
 }

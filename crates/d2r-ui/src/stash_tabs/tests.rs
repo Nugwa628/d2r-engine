@@ -188,3 +188,347 @@ fn stack_count_formatting_and_advanced_tab_filtering() {
     assert!(tabs.filter_slots(PERSONAL, "", false).is_empty());
     assert!(tabs.filter_slots(SHARED, "", false).is_empty());
 }
+
+fn named(name: &str, allow: &[&str], deny: &[&str]) -> NamedTab {
+    let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+    NamedTab { tab: 7, page: 1, w: 10, h: 10, name: name.into(), allow: list(allow), deny: list(deny) }
+}
+
+fn three_named() -> Vec<NamedTab> {
+    vec![named("Gems", &["gem", "rune"], &[]), named("Craft", &[], &["charm"]), named("Tab 1", &[], &[])]
+}
+
+/// One row: tabs 100 x 40 with 10 padding (step 110), arrows 30 x 40 (arrow step 40).
+fn geometry() -> StripGeometry {
+    StripGeometry { at: [0., 0.], tab: [100., 40.], padding: 10., arrow: [30., 40.] }
+}
+
+fn strip_tabs_with_named() -> StashTabs {
+    let mut tabs = StashTabs::default();
+    tabs.set_caps(StashCaps { shared_pages: 2, advanced: Some(vec![]), ..Default::default() });
+    tabs.set_named_tabs(three_named());
+    tabs
+}
+
+fn discovery_tree() -> Value {
+    let slot = |code: &str| serde_json::json!({ "type": "AdvancedStashSlotWidget", "fields": { "itemCode": code, "rect": { "x": 0, "y": 0, "width": 98, "height": 98 } } });
+    serde_json::json!({
+        "fields": { "backgroundFile": ["p", "s", "a", "b", "c", "d"] },
+        "children": [
+            { "name": "BankTabs", "fields": { "textStrings": ["@personal", "@shared", "@gems", "@potions", "@missing", "@runes"] } },
+            { "name": "advancedstash_runes", "children": [slot("r01")] },
+            { "name": "advancedstash_horadriccube", "children": [] },
+            { "name": "advancedstash_potions", "children": [slot("hp1"), slot("hp2")] },
+            { "name": "advancedstash_gems", "children": [slot("gcv")] }
+        ]
+    })
+}
+
+#[test]
+fn named_tab_hover_hint_lists_allow_and_deny() {
+    let tab = named("Gems", &["gem", " rune ", ""], &["charm"]);
+    assert_eq!(tab.hover_hint().as_deref(), Some("Allow: gem, rune\nDeny: charm"));
+    assert_eq!(named("Gems", &["gem"], &[]).hover_hint().as_deref(), Some("Allow: gem"));
+    assert_eq!(named("Craft", &[], &["charm", "ring"]).hover_hint().as_deref(), Some("Deny: charm, ring"));
+    assert_eq!(named("Tab 1", &[], &[]).hover_hint(), None);
+    assert_eq!(named("Tab 1", &[" "], &[""]).hover_hint(), None, "blank entries are no restriction");
+    assert_eq!(tab.hover_hint_with("Accepts", "Refuses").as_deref(), Some("Accepts: gem, rune\nRefuses: charm"));
+}
+
+#[test]
+fn named_tabs_follow_the_shared_and_advanced_tabs() {
+    let tabs = strip_tabs_with_named();
+    assert_eq!(tabs.named_tabs().len(), 3);
+    let order = tabs.strip_tabs();
+    assert_eq!(
+        order,
+        [
+            StripTab::Fixed(PERSONAL),
+            StripTab::Fixed(SHARED),
+            StripTab::Fixed(2),
+            StripTab::Fixed(3),
+            StripTab::Fixed(4),
+            StripTab::Named(0),
+            StripTab::Named(1),
+            StripTab::Named(2),
+        ]
+    );
+    assert_eq!(tabs.named_tabs()[1].name, "Craft");
+    assert_eq!(StashTabs::default().strip_tabs().len(), 5, "no named tabs: only the fixed tabs");
+}
+
+#[test]
+fn choosing_a_named_tab_replaces_the_fixed_selection() {
+    let mut tabs = strip_tabs_with_named();
+    assert!(tabs.select(SHARED));
+    assert_eq!(tabs.strip_active(), StripTab::Fixed(SHARED));
+    assert!(!tabs.select_named(3), "past the list is refused");
+    assert!(tabs.select_named(1));
+    assert_eq!(tabs.strip_active(), StripTab::Named(1));
+    assert_eq!(tabs.selected_named().map(|t| t.name.as_str()), Some("Craft"));
+    assert_eq!(tabs.tab(), PERSONAL, "the fixed selection reads Personal while a named tab is chosen");
+    assert!(tabs.select(PERSONAL), "Personal can be chosen again from a named tab");
+    assert!(tabs.selected_named().is_none());
+    assert_eq!(tabs.strip_active(), StripTab::Fixed(PERSONAL));
+
+    assert!(tabs.select_named(2));
+    tabs.set_named_tabs(vec![named("Gems", &[], &[])]);
+    assert!(tabs.selected_named().is_none(), "a vanished named tab is left");
+    assert_eq!(tabs.strip_active(), StripTab::Fixed(PERSONAL));
+}
+
+#[test]
+fn strip_capacity_and_window_without_overflow() {
+    let geo = geometry();
+    // 8 tabs need 8 * 110 - 10 = 870 units
+    assert_eq!(geo.capacity(870., 8), 8);
+    assert_eq!(geo.capacity(2000., 8), 8);
+    assert_eq!(geo.capacity(100., 0), 0);
+    let tabs = strip_tabs_with_named();
+    let window = tabs.strip_window(8);
+    assert_eq!(window, StripWindow { first: 0, len: 8, total: 8 });
+    assert!(!window.overflow() && !window.can_prev() && !window.can_next());
+    assert_eq!(geo.tab_rect(0, false), LRect { x: 0., y: 0., w: 100., h: 40. });
+    assert_eq!(geo.tab_rect(2, false).x, 220.);
+    // without overflow no arrow can be hit and a tab sits at its plain slot
+    assert_eq!(tabs.strip_hit(&geo, 870., [5., 5.]), Some(StripHit::Tab(StripTab::Fixed(PERSONAL))));
+    assert_eq!(tabs.strip_hit(&geo, 870., [5. + 7. * 110., 5.]), Some(StripHit::Tab(StripTab::Named(2))));
+}
+
+#[test]
+fn strip_capacity_shrinks_with_the_arrows() {
+    let geo = geometry();
+    // arrows take 2 * 40; (500 - 80 + 10) / 110 = 3.9
+    assert_eq!(geo.capacity(500., 8), 3);
+    assert_eq!(geo.capacity(869., 8), 7, "just too narrow for all 8");
+    assert_eq!(geo.capacity(100., 8), 1, "never fewer than one tab");
+    assert_eq!(geo.capacity(0., 8), 1);
+    assert_eq!(geo.prev_rect(), LRect { x: 0., y: 0., w: 30., h: 40. });
+    assert_eq!(geo.tab_rect(0, true).x, 40.);
+    assert_eq!(geo.tab_rect(2, true).x, 260.);
+    assert_eq!(geo.next_rect(3), LRect { x: 370., y: 0., w: 30., h: 40. });
+}
+
+#[test]
+fn strip_geometry_follows_the_tab_bar() {
+    let bar = crate::stash_panel::TabBarLayout {
+        at: [10., 20.],
+        sheet: String::new(),
+        inactive_frames: vec![],
+        active_frames: vec![],
+        disabled_frames: vec![],
+        labels: vec![],
+        text_style: Style::new(crate::assets::Face::Exocet, 1., [0.; 4]),
+        active_color: [1.; 4],
+        inactive_color: [1.; 4],
+        tab_size: [100., 40.],
+        padding: [10., 0.],
+        message: String::new(),
+    };
+    let geo = StripGeometry::from_bar(&bar, [30., 40.]);
+    assert_eq!(geo, StripGeometry { at: [10., 20.], tab: [100., 40.], padding: 10., arrow: [30., 40.] });
+    assert_eq!(geo.tab_rect(1, false), bar.tab_rect(1), "the plain strip is the bar's own row");
+}
+
+#[test]
+fn overflow_strip_hit_testing_and_bounds() {
+    let geo = geometry();
+    let tabs = strip_tabs_with_named();
+    let width = 500.; // 3 of 8 tabs, arrows at both ends
+    let window = tabs.strip_window(geo.capacity(width, 8));
+    assert_eq!(window, StripWindow { first: 0, len: 3, total: 8 });
+    assert!(window.overflow() && !window.can_prev() && window.can_next());
+
+    let hit = |x: f32, y: f32| tabs.strip_hit(&geo, width, [x, y]);
+    assert_eq!(hit(10., 10.), None, "the previous arrow cannot page at the first window");
+    assert_eq!(hit(380., 10.), Some(StripHit::Next));
+    assert_eq!(hit(370., 0.), Some(StripHit::Next), "the arrow rect's top left is inside");
+    assert_eq!(hit(400., 10.), None, "right edge is outside");
+    assert_eq!(hit(380., 40.), None, "bottom edge is outside");
+    assert_eq!(hit(380., -1.), None);
+    assert_eq!(hit(40., 0.), Some(StripHit::Tab(StripTab::Fixed(PERSONAL))));
+    assert_eq!(hit(139.9, 39.9), Some(StripHit::Tab(StripTab::Fixed(PERSONAL))));
+    assert_eq!(hit(140., 10.), None, "padding between tabs hits nothing");
+    assert_eq!(hit(150., 10.), Some(StripHit::Tab(StripTab::Fixed(SHARED))));
+    assert_eq!(hit(300., 10.), Some(StripHit::Tab(StripTab::Fixed(2))));
+    assert_eq!(hit(450., 10.), None, "past the strip");
+    assert_eq!(hit(-5., 10.), None);
+}
+
+#[test]
+fn overflow_strip_pages_by_a_window_and_stops_at_the_ends() {
+    let geo = geometry();
+    let mut tabs = strip_tabs_with_named();
+    let (width, capacity) = (500., 3);
+    let first = |tabs: &StashTabs| tabs.strip_window(capacity).first;
+    assert_eq!(first(&tabs), 0);
+    assert!(!tabs.page_strip(false, capacity), "already at the start");
+    assert!(tabs.page_strip(true, capacity));
+    assert_eq!(first(&tabs), 3);
+    assert!(tabs.page_strip(true, capacity));
+    assert_eq!(first(&tabs), 5, "the last window is full, not padded");
+    let window = tabs.strip_window(capacity);
+    assert!(window.can_prev() && !window.can_next());
+    assert!(!tabs.page_strip(true, capacity), "already at the end");
+    assert_eq!(first(&tabs), 5);
+
+    // at the end the next arrow stops hitting and the previous one starts
+    assert_eq!(tabs.strip_hit(&geo, width, [380., 10.]), None);
+    assert_eq!(tabs.strip_hit(&geo, width, [10., 10.]), Some(StripHit::Prev));
+    assert_eq!(tabs.strip_hit(&geo, width, [50., 10.]), Some(StripHit::Tab(StripTab::Named(0))), "the window now starts at the sixth tab");
+    assert_eq!(tabs.strip_hit(&geo, width, [270., 10.]), Some(StripHit::Tab(StripTab::Named(2))));
+
+    assert!(tabs.page_strip(false, capacity));
+    assert_eq!(first(&tabs), 2);
+    assert!(tabs.page_strip(false, capacity));
+    assert_eq!(first(&tabs), 0);
+    assert!(!tabs.page_strip(false, capacity));
+}
+
+#[test]
+fn strip_clicks_page_and_choose_tabs() {
+    let geo = geometry();
+    let mut tabs = strip_tabs_with_named();
+    let width = 500.;
+    assert_eq!(tabs.strip_click(&geo, width, [10., 10.]), None, "disabled previous arrow");
+    assert_eq!(tabs.strip_click(&geo, width, [380., 10.]), Some(StripResponse::Paged));
+    assert_eq!(tabs.strip_window(3).first, 3);
+    assert_eq!(tabs.strip_click(&geo, width, [380., 10.]), Some(StripResponse::Paged));
+    assert_eq!(tabs.strip_click(&geo, width, [380., 10.]), None, "end of the strip");
+
+    // window 5..8: the three named tabs
+    assert_eq!(tabs.strip_click(&geo, width, [160., 10.]), Some(StripResponse::Event(TabsEvent::NamedTab(1))));
+    assert_eq!(tabs.strip_active(), StripTab::Named(1));
+    assert_eq!(tabs.strip_click(&geo, width, [160., 10.]), None, "the chosen tab is not chosen again");
+    assert_eq!(tabs.strip_window(3).first, 5, "choosing keeps the window");
+
+    // back to the first window: Shared is enabled, a named tab leaves for it
+    assert!(tabs.page_strip(false, 3) && tabs.page_strip(false, 3));
+    assert_eq!(tabs.strip_click(&geo, width, [150., 10.]), Some(StripResponse::Event(TabsEvent::SelectTab(SHARED))));
+    assert_eq!((tabs.tab(), tabs.selected_named()), (SHARED, None));
+    assert_eq!(tabs.strip_click(&geo, width, [50., 10.]), Some(StripResponse::Event(TabsEvent::SelectTab(PERSONAL))));
+
+    // a tab without its capability cannot be chosen from the strip
+    let mut off = StashTabs::default();
+    off.set_named_tabs(three_named());
+    assert_eq!(off.strip_click(&geo, 2000., [150., 10.]), None, "Shared without capability");
+    assert_eq!(off.strip_click(&geo, 2000., [5. + 5. * 110., 10.]), Some(StripResponse::Event(TabsEvent::NamedTab(0))), "named tabs need no capability");
+}
+
+#[test]
+fn choosing_a_tab_reveals_it_until_paged_away() {
+    let geo = geometry();
+    let mut tabs = strip_tabs_with_named();
+    let capacity = 3;
+    assert_eq!(tabs.strip_window(capacity).first, 0);
+    assert!(tabs.select_named(2));
+    assert_eq!(tabs.strip_window(capacity).first, 5, "the chosen named tab is the last visible tab");
+    assert_eq!(tabs.strip_hit(&geo, 500., [270., 10.]), Some(StripHit::Tab(StripTab::Named(2))));
+    assert!(tabs.page_strip(false, capacity));
+    assert_eq!(tabs.strip_window(capacity).first, 2, "paging away is not undone");
+    assert!(tabs.select(PERSONAL));
+    assert_eq!(tabs.strip_window(capacity).first, 0, "choosing Personal reveals the start");
+    assert!(tabs.select_named(0));
+    assert_eq!(tabs.strip_window(capacity).first, 3, "the window scrolls only as far as the chosen tab needs");
+    // a window as wide as the strip never scrolls
+    assert_eq!(tabs.strip_window(8).first, 0);
+    assert_eq!(tabs.strip_window(100), StripWindow { first: 0, len: 8, total: 8 }, "capacity clamps to the strip");
+    assert_eq!(tabs.strip_window(0).len, 1, "capacity clamps to one tab");
+}
+
+#[test]
+fn named_tab_hover_hint_follows_the_pointer() {
+    let geo = geometry();
+    let tabs = strip_tabs_with_named();
+    let hint = |x: f32| tabs.strip_hover_hint(&geo, 2000., [x, 10.]);
+    assert_eq!(hint(5. + 5. * 110.).as_deref(), Some("Allow: gem, rune"));
+    assert_eq!(hint(5. + 6. * 110.).as_deref(), Some("Deny: charm"));
+    assert_eq!(hint(5. + 7. * 110.), None, "no restriction, no hint");
+    assert_eq!(hint(5.), None, "fixed tabs have no hint");
+    assert_eq!(hint(105.), None, "the padding has no hint");
+    assert_eq!(tabs.named_hint(0).as_deref(), Some("Allow: gem, rune"));
+    assert_eq!(tabs.named_hint(9), None);
+
+    // on an overflowing strip the hint belongs to the tab at the pointer, not the tab's overall position
+    let mut paged = strip_tabs_with_named();
+    assert!(paged.page_strip(true, 3) && paged.page_strip(true, 3));
+    assert_eq!(paged.strip_hover_hint(&geo, 500., [50., 10.]).as_deref(), Some("Allow: gem, rune"));
+    assert_eq!(paged.strip_hover_hint(&geo, 500., [160., 10.]).as_deref(), Some("Deny: charm"));
+}
+
+#[test]
+fn advanced_widgets_are_discovered_in_bank_tabs_order() {
+    let tree = discovery_tree();
+    let layout = StashTabsLayout::from_tree(&tree, &Profile::default()).unwrap();
+    assert_eq!(
+        layout.advanced,
+        [(2, "advancedstash_gems".to_string()), (3, "advancedstash_potions".to_string()), (5, "advancedstash_runes".to_string())],
+        "BankTabs order and indices, not tree order; a tab without a widget and the cube widget are skipped"
+    );
+    assert_eq!(layout.slots.len(), 3);
+    assert_eq!(layout.slots(3).iter().map(|s| s.code.as_str()).collect::<Vec<_>>(), ["hp1", "hp2"]);
+    assert_eq!(layout.slots(5)[0].code, "r01");
+    assert!(layout.slots(4).is_empty(), "the tab without a widget has no slots");
+    assert!(layout.has_advanced_tab(5) && !layout.has_advanced_tab(4) && !layout.has_advanced_tab(SHARED));
+    assert_eq!(layout.tab_for_code("HP2"), Some(3));
+    assert_eq!(layout.tab_for_code("r01"), Some(5));
+}
+
+#[test]
+fn discovered_advanced_tabs_are_selectable_and_filterable() {
+    let tree = discovery_tree();
+    let mut tabs = StashTabs::default();
+    tabs.set_caps(StashCaps { advanced: Some(vec![AdvancedCount { code: "hp2".into(), count: 4, icon: None }]), ..Default::default() });
+    assert!(tabs.is_advanced(3), "before the layout the installed set applies");
+    assert!(!tabs.is_advanced(5), "tab 5 is unknown until the layout names it");
+    assert!(!tabs.select(5));
+    tabs.load(|| tree.clone(), &Profile::default());
+    assert!(tabs.is_advanced(5) && !tabs.is_advanced(4));
+    assert!(tabs.tab_enabled(5) && !tabs.tab_enabled(4) && !tabs.tab_enabled(6));
+    assert_eq!(
+        tabs.strip_tabs(),
+        [StripTab::Fixed(PERSONAL), StripTab::Fixed(SHARED), StripTab::Fixed(2), StripTab::Fixed(3), StripTab::Fixed(5)]
+    );
+    assert_eq!(tabs.filter_slots(3, "", false), vec![("hp1".into(), 0), ("hp2".into(), 4)]);
+    assert_eq!(tabs.filter_slots(3, "", true), vec![("hp2".into(), 4)]);
+    assert_eq!(tabs.filter_slots(5, "r0", false), vec![("r01".into(), 0)]);
+    assert!(tabs.filter_slots(4, "", false).is_empty());
+    assert!(tabs.has_material_slot("hp1") && tabs.has_material_slot("R01"));
+    assert!(tabs.select(5));
+    assert_eq!(tabs.tab(), 5);
+    // the capability goes away: back to Personal
+    tabs.set_caps(StashCaps::default());
+    assert_eq!(tabs.tab(), PERSONAL);
+}
+
+#[test]
+fn advanced_discovery_falls_back_to_the_installed_set() {
+    let expected: Vec<(usize, String)> = ADVANCED.iter().map(|&(t, n)| (t, n.to_string())).collect();
+    let widget = |name: &str| serde_json::json!({ "name": name, "children": [
+        { "type": "AdvancedStashSlotWidget", "fields": { "itemCode": "gcv", "rect": { "x": 0, "y": 0, "width": 98, "height": 98 } } }
+    ] });
+
+    // no BankTabs widget
+    let no_bar = serde_json::json!({ "fields": { "backgroundFile": ["p"] }, "children": [widget("advancedstash_gems")] });
+    let layout = StashTabsLayout::from_tree(&no_bar, &Profile::default()).unwrap();
+    assert_eq!(layout.advanced, expected);
+    assert_eq!(layout.slots.len(), 3);
+    assert_eq!(layout.slots(2).len(), 1, "an installed widget is still read");
+    assert!(layout.slots(3).is_empty() && layout.slots(4).is_empty(), "absent widgets have no slots");
+
+    // BankTabs names no tab that has a widget
+    let unmatched = serde_json::json!({ "fields": { "backgroundFile": ["p"] }, "children": [
+        { "name": "BankTabs", "fields": { "textStrings": ["@personal", "@shared", "@nothing"] } },
+        widget("advancedstash_gems")
+    ] });
+    assert_eq!(StashTabsLayout::from_tree(&unmatched, &Profile::default()).unwrap().advanced, expected);
+
+    // BankTabs without textStrings
+    let bare = serde_json::json!({ "fields": { "backgroundFile": ["p"] }, "children": [{ "name": "BankTabs", "fields": {} }] });
+    assert_eq!(StashTabsLayout::from_tree(&bare, &Profile::default()).unwrap().advanced, expected);
+
+    // the compatibility constant keeps its shape
+    assert_eq!(ADVANCED, [(2, "advancedstash_gems"), (3, "advancedstash_materials"), (4, "advancedstash_runes")]);
+    // before any layout is read the strip uses it, too
+    assert_eq!(StashTabs::default().strip_tabs().len(), 2 + ADVANCED.len());
+}
