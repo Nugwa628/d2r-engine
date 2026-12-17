@@ -360,7 +360,6 @@ pub(super) fn start_collision_job() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
 pub(super) fn try_plan_collision() -> Option<Result<CollisionLoad, String>> {
     let mut slot = GATE_JOB.lock().unwrap_or_else(|p| p.into_inner());
     if !slot.as_ref().is_some_and(|(job, _)| job.is_finished()) {
@@ -1428,6 +1427,7 @@ impl Generated {
 }
 
 // world: the crate's established HANDLE type (map_binder, map_streaming_gpu; clashing_extern_declarations).
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentThread() -> *mut std::ffi::c_void;
@@ -1436,6 +1436,7 @@ unsafe extern "system" {
 fn producer_thread(s: Arc<Shared>, world: GeneratedWorld, producer: Producer, tx: mpsc::Sender<Produced>) {
     // Background production below the frame thread (pacing); scheduling only.
     // SAFETY: documented Win32 calls on the current thread's pseudo handle.
+    #[cfg(windows)]
     unsafe { SetThreadPriority(GetCurrentThread(), -1) };
     let mut my_epoch = d2r_assets::mem_hooks::collect_epoch();
     loop {
@@ -1602,12 +1603,10 @@ fn hex(b: &[u8]) -> String {
 
 /// Runtime producer: one shared [`WindowEngine`] (immutable inputs and bounded
 /// piece/neighbourhood caches shared by every producer thread) with the original
-/// terrain cache CS on a dedicated D3D12 device. The compute device is separate
-/// from the viewer's because the only byte-equal compiler route (SDK DXC `-Od`)
-/// is selected per wgpu instance (`InstanceFlags::DEBUG` + `DynamicDxc`); sharing
-/// it would recompile every viewer shader unoptimised. The pipeline is compiled
-/// once here. Returns the window callback, the piece source of the same engine
-/// (scene per-piece inputs) and facts for the receipt.
+/// terrain cache CS on a dedicated device. Both startup paths use the platform
+/// default from `GpuTerrainCompute::new`, Vulkan Naga IR on Linux and SDK DXC
+/// on Windows. A separate DX12 instance keeps -Od local to terrain compute.
+///
 /// arrow tile loader input of the runtime producer.
 #[derive(Clone, Debug)]
 pub enum PlanArg {

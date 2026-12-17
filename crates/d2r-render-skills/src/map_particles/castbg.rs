@@ -778,7 +778,7 @@ mod preload_tests {
     use super::*;
     use crate::host_kind::{cast_catalogue, world_active};
 
-    #[cfg(all(windows, feature = "map-viewer"))]
+    #[cfg(feature = "map-viewer")]
     mod refusal_cache;
 
     #[test]
@@ -804,7 +804,7 @@ mod preload_tests {
         assert_eq!(classic.run(cast_catalogue), before.1);
     }
 
-    #[cfg(all(windows, feature = "map-viewer"))]
+    #[cfg(feature = "map-viewer")]
     #[test]
     fn native_preload_probe_and_worker_share_the_connected_key() {
         use d2r_assets::prepared::Preparer;
@@ -826,7 +826,7 @@ mod preload_tests {
 
     // Run alone in a fresh process. Both startup registrations live for the process,
     // while the callbacks below keep live playback disabled throughout this check.
-    #[cfg(all(windows, feature = "map-viewer"))]
+    #[cfg(feature = "map-viewer")]
     #[test]
     #[ignore = "isolated CPU process with D2R_ROOT, D2R_GAME_FILES and default skill switches"]
     fn installed_registered_warlock_catalogue_before_handshake() {
@@ -917,7 +917,7 @@ mod preload_tests {
         assert!(warlock_demon::confirmed_ground(214, "wargoatman").is_none());
     }
 
-    #[cfg(all(windows, feature = "map-viewer"))]
+    #[cfg(feature = "map-viewer")]
     #[test]
     #[ignore = "CPU catalogue bind with D2R_ROOT, D2R_GAME_FILES and default skill switches"]
     fn installed_native_preload_binds_connected_plans_before_negotiation() {

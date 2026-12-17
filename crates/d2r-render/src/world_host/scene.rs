@@ -116,8 +116,10 @@ impl Health {
         let health = Arc::new(Health::default());
         {
             let h = health.clone();
+            #[cfg(windows)]
             crate::loss::prepare(&dev.device, dev.info.vendor, dev.info.device);
             dev.device.on_uncaptured_error(Arc::new(move |e| {
+                #[cfg(windows)]
                 crate::loss::note(&e.to_string());
                 h.mark(format!("uncaptured: {e}"))
             }));
@@ -125,6 +127,7 @@ impl Health {
             dev.device.set_device_lost_callback(move |r, m| {
                 let _ = DEVICE_LOST.set(format!("{r:?}: {m}"));
                 h.mark(format!("device lost {r:?}: {m}"));
+                #[cfg(windows)]
                 if !matches!(r, wgpu::DeviceLostReason::Destroyed) { crate::loss::block(&format!("{r:?}: {m}")) }
             });
         }
@@ -546,10 +549,7 @@ fn catalogue_with_preload(root: &Path, live_orbs: bool, player_actor: bool, lit:
     // on a second thread while the base catalogue loads; merged afterwards in the old order (base, camp,
     // casts, buffs; the first key wins as before). D2R_CATALOGUE_PARALLEL=0: one after the other.
     // The connected client loads a cached cast entry after the first frame too.
-    #[cfg(windows)]
     let late = !player_actor && super::client::cast_catalogue() && mp::castbg::late_on();
-    #[cfg(not(windows))]
-    let late = false;
     let extensions = |cat: &mut mp::Catalogue| {
         // An entry that needs a conversion is prepared after the first frame.
         if !mp::castbg::start_late(root, late) {
@@ -557,10 +557,7 @@ fn catalogue_with_preload(root: &Path, live_orbs: bool, player_actor: bool, lit:
         }
     };
     // The connected client host loads the cast and buff programs without the viewer's player path.
-    #[cfg(windows)]
     let casts = player_actor || super::client::cast_catalogue();
-    #[cfg(not(windows))]
-    let casts = player_actor;
     let parallel = casts && std::env::var("D2R_CATALOGUE_PARALLEL").map_or(true, |v| v != "0");
     let t0 = std::time::Instant::now();
     let (base, ext) = std::thread::scope(|s| {

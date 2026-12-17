@@ -28,9 +28,9 @@ debug = 0
 # without these lines its Cargo.lock names the crates.io packages. Bump the revs together with the engine's
 # block (Cargo.toml, BEGIN patched-crates).
 [patch.crates-io]
-naga = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
-naga-types = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
-wgpu = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
-wgpu-core = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
-wgpu-hal = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
-wgpu-types = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
+naga = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
+naga-types = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
+wgpu = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
+wgpu-core = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
+wgpu-hal = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
+wgpu-types = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }

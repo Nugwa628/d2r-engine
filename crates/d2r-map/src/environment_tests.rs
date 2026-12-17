@@ -479,3 +479,80 @@ fn unrecorded_preset_leaves_the_preset_map_instead_of_refusing_the_piece() {
     unrecorded_presets(&mut full, &mut rects, &mut biomes, 0, 2, |_| None).unwrap();
     assert_eq!(full, cells);
 }
+
+/// Blending an outdoor biome profile (`act4_lava` `global_key_light` mask 9) with a visual-event
+/// profile (`diabloappears_vis.json` `global_key_light` mask 1) must succeed across every fade
+/// weight so player directional lighting (CB1 set 1) is never refused when Diablo appears.
+#[test]
+fn runtime_directionals_accepts_vis_event_light_mask_override() {
+    let make_profile = |key_mask: u32, key_caster: bool, key_power: f32| -> VisualProfile {
+        let json = serde_json::json!({
+            "type": "VisualDataDefinition",
+            "entities": [
+                {
+                    "name": "visual",
+                    "components": [{
+                        "type": "VisualDataComponent",
+                        "exposureValue": 4.0,
+                        "iblIntensity": 0.4,
+                        "keyLightShadowPitchDeg": 45.0,
+                        "characterShadowDarkness": 0.5,
+                        "characterBrightnessFactor": 0.4,
+                        "characterContrastPoints": { "x": 0.25, "y": 0.25, "z": 0.75, "w": 0.99 },
+                        "bloomCutoff": 1.0,
+                        "bloomIntensity": 0.5,
+                        "bloomSoftness": 0.5,
+                        "bloomSoftnessMultiplier": 1.0
+                    }]
+                },
+                {
+                    "name": "global_key_light",
+                    "components": [
+                        { "type": "TransformDefinitionComponent", "orientation": { "x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0 } },
+                        { "type": "DirectionalLightDefinitionComponent", "color": { "x": 1.0, "y": 0.8, "z": 0.6 }, "power": key_power, "diffuseContribution": 1.0, "specularContribution": 1.0, "lightMask": key_mask, "shadowCaster": key_caster }
+                    ]
+                },
+                {
+                    "name": "player_key_light",
+                    "components": [
+                        { "type": "TransformDefinitionComponent", "orientation": { "x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0 } },
+                        { "type": "DirectionalLightDefinitionComponent", "color": { "x": 1.0, "y": 1.0, "z": 1.0 }, "power": 30.0, "diffuseContribution": 1.0, "specularContribution": 1.0, "lightMask": 68, "shadowCaster": false }
+                    ]
+                },
+                {
+                    "name": "player_fill_light",
+                    "components": [
+                        { "type": "TransformDefinitionComponent", "orientation": { "x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0 } },
+                        { "type": "DirectionalLightDefinitionComponent", "color": { "x": 0.8, "y": 0.8, "z": 1.0 }, "power": 4.0, "diffuseContribution": 1.0, "specularContribution": 1.0, "lightMask": 4, "shadowCaster": false }
+                    ]
+                }
+            ]
+        });
+        VisualProfile::parse("test.json", &serde_json::to_vec(&json).unwrap()).unwrap()
+    };
+
+    let mut profiles = BTreeMap::new();
+    profiles.insert("act4_lava_day".into(), make_profile(9, false, 2.0));
+    profiles.insert("diabloappears_vis".into(), make_profile(1, true, 10.0));
+    profiles.insert("indoor_box".into(), make_profile(8, false, 1.0));
+
+    for (w_event, expected_mask, expected_shadow_select) in [
+        (0.0, 9u32, -1.0f32),
+        (0.25, 9u32, 0.0f32),
+        (0.5, 1u32, 0.0f32),
+        (1.0, 1u32, 0.0f32),
+    ] {
+        let mut ctx = vec![Context { profile: "act4_lava_day".into(), is_box: false, w_a: 1.0, w_b: 1.0 }];
+        push_context(&mut ctx, "diabloappears_vis", w_event, false);
+        // Also verify an indoor visual box pushed on top does not hijack the outdoor light mask.
+        push_context(&mut ctx, "indoor_box", 1.0, true);
+        let records = runtime_directionals(&profiles, &ctx, BoxFlags::default(), None).unwrap();
+        assert_eq!(records[0].entity, "global_key_light");
+        assert_eq!(records[0].light_mask, expected_mask, "w_event={w_event}");
+        assert_eq!(records[0].shadow_select, expected_shadow_select, "w_event={w_event}");
+        let sets = light_sets(&records);
+        assert_eq!(sets[1].len(), 2, "player directional set 1 must keep player_key_light and player_fill_light");
+        assert!(sets[1].iter().any(|l| l.entity == "player_key_light"));
+        assert!(sets[1].iter().any(|l| l.entity == "player_fill_light"));
+    }
+}

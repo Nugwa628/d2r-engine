@@ -14,7 +14,7 @@ primase-naga asks crates.io for it, and the pin keeps one copy (its source equal
 
 | Fork | Base | `d2r` rev |
 | --- | --- | --- |
-| `5andr0/wgpu` | `v30.0.1` (`40f4a34eb`) | `0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6` |
+| `5andr0/wgpu` | `v30.0.1` (`40f4a34eb`) | `3860a3c309e1bf0d5e2750df2e00018d006470e8` |
 | `5andr0/iridia` | `v0.5.0` (`14aeb7dbf`) | `703d49f9da1f276868b06e67c7e7ffc4c1ecaabd` |
 | `5andr0/primase-naga` | `325c9c539` (30.0.1 release commit) | `daf648d48c185bffee2b619637166009022630a2` |
 | `5andr0/rusty_alloc` | `rusty_alloc-v2.7.0` (`155e3c0f7`) | `91567967d349808ababad4165b46fd09dfe8b673` |

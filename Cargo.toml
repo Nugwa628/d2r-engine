@@ -30,6 +30,7 @@ members = [
     "crates/d2r-modules", # Module framework and init graph (pure std)
     "crates/d2r-xr-rig", # VR hand, finger and arm retargeting (pure CPU)
     "crates/d2r-xr", # VR session layer (stereo math, pacing, replay; OpenXR behind openxr)
+    "crates/d2r-legacy", # Classic Diablo II 2D asset decoders, compositor and GPU blit pass
 ]
 
 # Default build of the shared CPU libraries. Viewer builds select their rendering features explicitly.
@@ -98,7 +99,7 @@ glam = { version = "=0.33.12", features = ["bytemuck"] }
 libloading = "=0.8.9"
 naga = { version = "=30.0.1", features = ["spv-in", "spv-out", "wgsl-in", "wgsl-out", "msl-out", "hlsl-out"] }
 # Windows defaults to DX12. The renderer, UI and XR add their other backends per target.
-wgpu = { version = "=30.0.1", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl", "counters"] }
+wgpu = { version = "=30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "counters"] }
 ash = { version = "=0.38.0", default-features = false, features = ["std"] }
 bytemuck = { version = "=1.25.2", features = ["derive"] }
 png = "=0.18.1"
@@ -157,14 +158,14 @@ codegen-units = 16
 iridia = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
 iridia-dxbc = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
 iridia-ir = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
-naga = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
+naga = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
 # Unmodified naga sibling: primase-naga asks crates.io for it, naga takes it from
 # the wgpu fork; pinning it here keeps one copy (same source as crates.io 30.0.1).
-naga-types = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
+naga-types = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
 primase-naga = { git = "https://github.com/5andr0/primase-naga", rev = "daf648d48c185bffee2b619637166009022630a2" }
 rusty_alloc = { git = "https://github.com/5andr0/rusty_alloc", rev = "91567967d349808ababad4165b46fd09dfe8b673" }
-wgpu = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
-wgpu-core = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
-wgpu-hal = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
-wgpu-types = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
+wgpu = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
+wgpu-core = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
+wgpu-hal = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
+wgpu-types = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
 # END patched-crates

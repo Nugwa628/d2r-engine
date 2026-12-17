@@ -12,11 +12,6 @@ autobenches = false
 
 [dependencies]
 d2r-render-actor = { path = "../d2r-render-actor" }
-# terrain ring B2: the pinned SDK dxcompiler.dll called directly (DXIL of the terrain cache CS with
-# -Od, compiled once on the CPU). Same versions and features wgpu-hal already uses.
-windows = { version = "0.62", default-features = false, features = ["Win32_Graphics_Direct3D_Dxc", "Win32_Graphics_Direct3D12"], optional = true }
-windows-core = { version = "0.62", default-features = false, optional = true }
-libloading = { version = "0.8", optional = true }
 wgpu = { workspace = true, optional = true }
 # bundles D1: the patched wgpu-hal's per-thread hal call timing (timeline, timing only).
 wgpu-hal = { version = "=30.0.1", default-features = false, optional = true }
@@ -101,3 +96,14 @@ map-audio = ["map-viewer", "dep:d2r-audio", "d2r-audio/device", "d2r-audio/steam
 # viewer's retail tables). OFF by default: ES builds and the connected client must not enable it (guard test
 # d2r-es/tests/retail_boundary.rs). Opt-in only for the retained retail reference viewer.
 retail-display = ["d2r-render-actor/retail-display"]
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["dx12"] }
+# terrain ring B2: the pinned SDK dxcompiler.dll called directly (DXIL of the terrain cache CS with
+# -Od, compiled once on the CPU). Same versions and features wgpu-hal already uses.
+windows = { version = "0.62", default-features = false, features = ["Win32_Graphics_Direct3D_Dxc", "Win32_Graphics_Direct3D12"], optional = true }
+windows-core = { version = "0.62", default-features = false, optional = true }
+libloading = { version = "0.8", optional = true }
+
+[target.'cfg(not(windows))'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["vulkan"] }

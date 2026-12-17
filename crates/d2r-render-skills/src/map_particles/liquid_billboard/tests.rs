@@ -6,7 +6,7 @@ mod vine_pod;
 
 /// Separate from the CPU vine_pod filter. Validate the installed shader pair, texture
 /// uploads and VS bind groups on the world device. Scene lighting and pixels need a cast.
-#[cfg(all(windows, feature = "map-viewer"))]
+#[cfg(feature = "map-viewer")]
 #[test]
 #[ignore = "requires gpu_run, installed game assets and the product shader translator"]
 fn installed_liquid_dissolve_gpu() {

@@ -32,7 +32,7 @@
 //! create the pipeline turns it off for the session with one console line.
 //!
 //! Status: CPU tests only (no GPU result, no human approval).
-use super::{bad, bind_draws, ActorGpu, ActorGroup, ActorSet, BoundDraws, BANK_BYTES};
+use super::{bad, ActorGpu, ActorGroup, ActorSet, BoundDraws, BANK_BYTES};
 use crate::map_standard::{BindingKind, Reflected, StandardPipeline, StandardStage};
 use crate::map_terrain::BankRing;
 use crate::{need, Result};
@@ -114,43 +114,40 @@ const RAW28_FORMATS: [wgpu::VertexFormat; 6] = [
     wgpu::VertexFormat::Float16x2,
 ];
 impl SkinPipeline {
-    /// `layout1` and `ps` are the Standard pipeline's group-1 layout and PS module + entry
-    /// ([`StandardPipeline::actor_layouts`], `ps`), cloned so the pipeline can be made on a worker.
-    pub fn new(device: &wgpu::Device, layout1: &wgpu::BindGroupLayout, ps: &(wgpu::ShaderModule, String), vs4: &StandardStage) -> Result<Self> {
-        let t0 = std::time::Instant::now();
-        // The hair caller contract of ActorVertex4: CB0 / CB3 1536-byte roots, CB2 the 24576-byte palette, the draw word.
-        for r in &vs4.bindings {
-            let ok = r.group == 0
-                && match (r.binding, &r.kind) {
-                    (0 | 3, BindingKind::Uniform { size }) => *size <= 1536,
-                    (2, BindingKind::Uniform { size }) => *size <= crate::map_hair::PALETTE_BYTES as u64,
-                    (127, BindingKind::Uniform { .. }) => true,
-                    _ => false,
-                };
-            need(ok, &format!("gpuskin: key-4 VS binding {r:?} outside the ActorVertex4 caller (CB0, CB2, CB3, draw word)"))?;
-        }
-        need(vs4.bindings.iter().any(|r| r.binding == 2), "gpuskin: key-4 VS reads the CB2 palette")?;
+    /// Creates a key-4 render pipeline reusing an existing `layout0` (so per-mesh bone-palette
+    /// bind groups built for the standard key-4 pipeline bind directly without extra group-0 copies).
+    pub(crate) fn new_pipeline_with_layout0(
+        device: &wgpu::Device,
+        layout0: &wgpu::BindGroupLayout,
+        layout1: &wgpu::BindGroupLayout,
+        ps: &(wgpu::ShaderModule, String),
+        vs4: &StandardStage,
+        label: &str,
+    ) -> Result<wgpu::RenderPipeline> {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let e0: Vec<_> = vs4.bindings.iter().map(|r| crate::map_standard::layout_entry(r, wgpu::ShaderStages::VERTEX)).collect();
-        let layout0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("1142 key-4 actor group 0 (roots 0/3, palette, draw word)"), entries: &e0 });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("1142 key-4 actor pipeline layout (Standard group 1)"),
-            bind_group_layouts: &[Some(&layout0), Some(layout1)],
+            label: Some(label),
+            bind_group_layouts: &[Some(layout0), Some(layout1)],
             immediate_size: 0,
         });
-        let vs = crate::shader_checks::module(&device, wgpu::ShaderModuleDescriptor { label: Some("1142 original vs_models_v key 4 (ActorVertex4)"), source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(vs4.module.clone())) });
+        let vs = crate::shader_checks::module(
+            device,
+            wgpu::ShaderModuleDescriptor {
+                label: Some("original vs_models_v key 4 (ActorVertex4)"),
+                source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(vs4.module.clone())),
+            },
+        );
         let attrs: Vec<wgpu::VertexAttribute> = crate::map_hair::RAW28
             .iter()
             .zip(RAW28_FORMATS)
             .enumerate()
             .map(|(i, ((off, ..), format))| wgpu::VertexAttribute { format, offset: *off as u64, shader_location: i as u32 })
             .collect();
-        // Pass state and targets: those of the Standard pipeline (`StandardPipeline::new_on`, not mirrored).
         let targets = crate::formats::opaque_formats()
             .map(|format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL }));
         let (ps, ps_entry) = ps;
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("1142 actor key 4 (original vs_models_v-4 + qualified Standard ps_models_p)"),
+            label: Some(label),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: &vs,
@@ -174,6 +171,35 @@ impl SkinPipeline {
         if let Some(e) = crate::map_terrain::pollster_block(scope.pop()) {
             return Err(bad(format!("gpuskin pipeline validation: {e}")));
         }
+        Ok(pipeline)
+    }
+
+    /// `layout1` and `ps` are the Standard pipeline's group-1 layout and PS module + entry
+    /// ([`StandardPipeline::actor_layouts`], `ps`), cloned so the pipeline can be made on a worker.
+    pub fn new(device: &wgpu::Device, layout1: &wgpu::BindGroupLayout, ps: &(wgpu::ShaderModule, String), vs4: &StandardStage) -> Result<Self> {
+        let t0 = std::time::Instant::now();
+        // The hair caller contract of ActorVertex4: CB0 / CB3 1536-byte roots, CB2 the 24576-byte palette, the draw word.
+        for r in &vs4.bindings {
+            let ok = r.group == 0
+                && match (r.binding, &r.kind) {
+                    (0 | 3, BindingKind::Uniform { size }) => *size <= 1536,
+                    (2, BindingKind::Uniform { size }) => *size <= crate::map_hair::PALETTE_BYTES as u64,
+                    (127, BindingKind::Uniform { .. }) => true,
+                    _ => false,
+                };
+            need(ok, &format!("gpuskin: key-4 VS binding {r:?} outside the ActorVertex4 caller (CB0, CB2, CB3, draw word)"))?;
+        }
+        need(vs4.bindings.iter().any(|r| r.binding == 2), "gpuskin: key-4 VS reads the CB2 palette")?;
+        let e0: Vec<_> = vs4.bindings.iter().map(|r| crate::map_standard::layout_entry(r, wgpu::ShaderStages::VERTEX)).collect();
+        let layout0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("key-4 actor group 0 (roots 0/3, palette, draw word)"), entries: &e0 });
+        let pipeline = Self::new_pipeline_with_layout0(
+            device,
+            &layout0,
+            layout1,
+            ps,
+            vs4,
+            "actor key 4 (original vs_models_v-4 + qualified Standard ps_models_p)",
+        )?;
         let receipt = json!({
             "vs": "original vs_models_v key 4 (ActorVertex4, the player hair's prepared stage)", "vs_payload_sha256": vs4.payload_sha256,
             "ps": "qualified Standard ps_models_p of the raw20 actor path (module unchanged)",
@@ -189,6 +215,11 @@ impl SkinPipeline {
 // ([`release`], `WorldScene::close`) forgets it, and the reopened world's device makes its own (a new
 // wgpu instance's device compares equal to the closed one, so a kept pipeline would bind across devices).
 static PIPELINE: std::sync::Mutex<Option<std::result::Result<Arc<SkinPipeline>, String>>> = std::sync::Mutex::new(None);
+/// Cached key-4 primary alpha-threshold pipeline (`vs_models_v-4` + `ps_models_p` `ALPHA_THRESHOLD=1`),
+/// sharing `PIPELINE`'s group-0 layout so per-mesh bone-palette bind groups bind directly.
+#[cfg(all(feature = "map-shadow", feature = "iridia-adapter"))]
+static ALPHA_THRESHOLD_PIPELINE: std::sync::Mutex<Option<(u64, crate::standard_translate::StandardVariant, Arc<StandardPipeline>, Arc<wgpu::RenderPipeline>)>> =
+    std::sync::Mutex::new(None);
 /// Set once the worker of [`start_ahead`] is spawned (per device life).
 static AHEAD: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 /// Device lives ended by [`release`]: a pipeline made for an earlier life is not kept.
@@ -207,6 +238,44 @@ pub fn release() {
     LIFE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     *PIPELINE.lock().unwrap_or_else(|p| p.into_inner()) = None;
     *AHEAD.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    #[cfg(all(feature = "map-shadow", feature = "iridia-adapter"))]
+    {
+        *ALPHA_THRESHOLD_PIPELINE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+#[cfg(all(feature = "map-shadow", feature = "iridia-adapter"))]
+fn alpha_threshold_pipeline(
+    device: &wgpu::Device,
+    standard: &StandardPipeline,
+    pipe: &SkinPipeline,
+    set: &ActorSet,
+) -> Result<(Arc<StandardPipeline>, Arc<wgpu::RenderPipeline>)> {
+    let life = LIFE.load(std::sync::atomic::Ordering::SeqCst);
+    let variant = standard.variant();
+    if let Some((cached_life, cached_variant, at_std, at_pipe)) =
+        ALPHA_THRESHOLD_PIPELINE.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
+        && *cached_life == life
+        && *cached_variant == variant
+    {
+        return Ok((Arc::clone(at_std), Arc::clone(at_pipe)));
+    }
+    let shaders = set.shaders.as_ref().ok_or_else(|| bad("gpuskin alpha-threshold: installed shader containers absent"))?;
+    let at_std = crate::map_standard::primary_threshold_pipeline(device, standard)?;
+    let vs4 = key4_stage(shaders, &device.limits())?;
+    let at_pipe = Arc::new(SkinPipeline::new_pipeline_with_layout0(
+        device,
+        &pipe.layout0,
+        &at_std.actor_layouts().0[1],
+        &at_std.ps,
+        &vs4,
+        "actor key 4 alpha-threshold (original vs_models_v-4 + ps_models_p ALPHA_THRESHOLD=1)",
+    )?);
+    if LIFE.load(std::sync::atomic::Ordering::SeqCst) == life {
+        *ALPHA_THRESHOLD_PIPELINE.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((life, variant, Arc::clone(&at_std), Arc::clone(&at_pipe)));
+    }
+    Ok((at_std, at_pipe))
 }
 
 /// Makes the session pipeline from the inputs (one console line: on, or WITHHELD for the session).
@@ -574,7 +643,41 @@ pub fn bind_unit_with_pipeline(
     need(first_bank.len() == BANK_BYTES && source_bank.len() == BANK_BYTES, "whole28 banks")?;
     let kind = set_skin(device, set)?;
     let meshes: Vec<(&str, &[ActorGroup])> = set.meshes.iter().map(|m| (m.name.as_str(), m.groups.as_slice())).collect();
-    let BoundDraws { source_buffer, root16, draws, bound } = bind_draws(device, pipeline, ring, &meshes, &source_bank, first_bank, donor_images, views, &pipeline.lights, None)?;
+    #[cfg(feature = "iridia-adapter")]
+    let primary_at = if set
+        .meshes
+        .iter()
+        .any(|m| m.groups.iter().any(|g| g.threshold.as_ref().is_some_and(|t| t.alpha_threshold == 1)))
+    {
+        match alpha_threshold_pipeline(device, pipeline, &pipe, set) {
+            Ok(pair) => Some(pair),
+            Err(e) => {
+                eprintln!("gpuskin primary alpha-threshold fallback for {}: {e}", set.entity);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(feature = "iridia-adapter"))]
+    let primary_at: Option<(Arc<StandardPipeline>, Arc<wgpu::RenderPipeline>)> = None;
+    let primary_at_ref = primary_at.as_ref().map(|(s, p)| (s.as_ref(), p.as_ref(), None));
+    let BoundDraws { source_buffer, root16, draws, bound } = super::bind_material_draws(
+        device,
+        pipeline,
+        ring,
+        &meshes,
+        &source_bank,
+        first_bank,
+        donor_images,
+        views,
+        &pipeline.lights,
+        None,
+        &[],
+        None,
+        None,
+        primary_at_ref,
+    )?;
     let ring_root = |r: u64| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &ring.buffer, offset: r * 1536, size: wgpu::BufferSize::new(1536) });
     let mut palettes = vec![];
     let mut rows = Vec::new();

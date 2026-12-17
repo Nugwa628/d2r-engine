@@ -33,6 +33,59 @@ pub struct ThresholdSpec {
     pub source_group: u32,
 }
 
+/// Default `AlphaThresholdMaterial` cutoff when `ExtendedData.AlphaThreshold` is absent.
+pub const DEFAULT_ALPHA_THRESHOLD: f32 = 0.5;
+
+/// Reads an `AlphaThresholdMaterial` group's `AlphaThreshold` float (default `0.5` when absent)
+/// and returns `(cutoff, ThresholdSpec { alpha_threshold: 1, .. })`. Returns `Ok(None)` for other
+/// techniques.
+pub(super) fn read_primary_alpha_threshold(
+    reader: &mut Reader,
+    mesh: usize,
+    material_index: u32,
+    source_group: u32,
+) -> Result<Option<(f32, ThresholdSpec)>> {
+    let root = reader.root();
+    let field = reader.find(root, "Meshes")?;
+    let Some(&node) = reader.array(field)?.get(mesh) else {
+        return Ok(None);
+    };
+    let field = reader.find(node, "MaterialBindings")?;
+    let Some(&binding) = reader.array(field)?.get(material_index as usize) else {
+        return Ok(None);
+    };
+    let field = reader.find(binding, "Material")?;
+    let material = reader.object(field)?;
+    if !material.data.valid() || !material.type_ref.valid() || !reader.has(material, "ExtendedData")? {
+        return Ok(None);
+    }
+    let field = reader.find(material, "ExtendedData")?;
+    let ext = reader.object(field)?;
+    if !ext.data.valid() || !ext.type_ref.valid() || !reader.has(ext, "technique")? {
+        return Ok(None);
+    }
+    let field = reader.find(ext, "technique")?;
+    if reader.string(field)?.as_str() != "AlphaThresholdMaterial" {
+        return Ok(None);
+    }
+    let cutoff = if reader.has(ext, "AlphaThreshold")? {
+        let field = reader.find(ext, "AlphaThreshold")?;
+        let raw = reader.bytes(field.data, 4)?;
+        let value = f32::from_le_bytes(raw.try_into().unwrap());
+        if value.is_finite() { value } else { DEFAULT_ALPHA_THRESHOLD }
+    } else {
+        DEFAULT_ALPHA_THRESHOLD
+    };
+    Ok(Some((
+        cutoff,
+        ThresholdSpec {
+            alpha_threshold: 1,
+            threshold_map: String::new(),
+            source_group,
+        },
+    )))
+}
+
 /// Reads the original scalar block (`PrimaryAlphaThreshold`, `SecondaryAlphaThreshold`,
 /// `MaterialThreshold`, `EmissiveIntensity`) and optional secondary-threshold spec for one
 /// GR2 mesh group. Returns `([0; 4], None)` when secondary alpha threshold is disabled.
@@ -224,7 +277,9 @@ impl ThresholdGpu {
         if !crate::object_pick::object_material_fade_on() {
             return None;
         }
-        let has_threshold = meshes.iter().any(|m| m.groups.iter().any(|g| g.threshold.is_some()));
+        let has_threshold = meshes
+            .iter()
+            .any(|m| m.groups.iter().any(|g| g.threshold.as_ref().is_some_and(|t| t.alpha_threshold >= 2)));
         if !has_threshold {
             return None;
         }
@@ -264,7 +319,7 @@ impl ThresholdGpu {
         let mut any_bound = false;
         for m in meshes {
             for g in &m.groups {
-                let Some(spec) = g.threshold.as_ref() else {
+                let Some(spec) = g.threshold.as_ref().filter(|t| t.alpha_threshold >= 2) else {
                     draws.push(None);
                     continue;
                 };

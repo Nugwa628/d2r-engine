@@ -1413,7 +1413,17 @@ impl ActorSet {
                         }
                     }
                     // Groups whose original material is not the Standard set (e.g. the
-                    // hair material: Albedo/Flow/HRT/Mask) have no admitted shader here.
+                    // hair material: Albedo/Flow/HRT/Mask, or Grunge/Terrain/Water/Glass decal passes)
+                    // have no opaque Standard pass here.
+                    let withhold_non_std = std::env::var("D2R_ACTOR_WITHHOLD_GRUNGE").map_or(true, |v| v != "0");
+                    if withhold_non_std
+                        && let Some(tech) = g.technique.as_deref()
+                        && matches!(tech, "GrungeMaterial" | "TerrainMaterial" | "WaterMaterial" | "GlassMaterial")
+                    {
+                        withheld.push(json!({"mesh": m.name, "first": g.first_index, "count": g.index_count, "technique": tech, "maps": g.texture_maps,
+                            "status": format!("unresolved: original {tech} pass (not drawn on opaque actor path)")}));
+                        continue;
+                    }
                     let missing: Vec<&str> = ACTOR_MAPS.iter().map(|(_, n)| *n).filter(|n| !g.texture_maps.contains_key(*n)).collect();
                     if !missing.is_empty() {
                         withheld.push(json!({"mesh": m.name, "first": g.first_index, "count": g.index_count, "maps": g.texture_maps, "missing_standard_maps": missing,
@@ -1437,7 +1447,18 @@ impl ActorSet {
                         }
                         cutouts.push((cutoff,crate::map_skin::SkinGroup {first_index:g.first_index,index_count:g.index_count,material_name:g.material_name.clone(),maps:g.texture_maps.clone(),material}));
                     }
-                    caster_groups.push((g.first_index, g.index_count, crate::map_actor_shadow::material_double_sided(asset.bytes(), &m.name, Some(mesh_index), g.material)?));
+                    // `AlphaThresholdMaterial` meshes (such as Storm Caster `ashCarpet_lowShape` /
+                    // `bits_lowShape`) require primary alpha-cutout discard (`CB4[0].x = AlphaThreshold`)
+                    // and must not cast unmasked solid shadows onto the ground.
+                    let primary_at = threshold::read_primary_alpha_threshold(
+                        &mut reader,
+                        mesh_index,
+                        g.material,
+                        source_group as u32,
+                    )?;
+                    if primary_at.is_none() {
+                        caster_groups.push((g.first_index, g.index_count, crate::map_actor_shadow::material_double_sided(asset.bytes(), &m.name, Some(mesh_index), g.material)?));
+                    }
                     let block = material_blocks.get(&(mesh_index, g.material, g.first_index, g.index_count))
                         .copied().unwrap_or_default();
                     if preview && let Some(material) = crate::map_ghostly::material(&mut reader, mesh_index, g.material, block)? {
@@ -1452,8 +1473,14 @@ impl ActorSet {
                             Err(error) => eprintln!("Ghostly {} group {}: {error}", m.name, g.first_index),
                         }
                     }
-                    let block = if preview { block } else { [0; 4] };
-                    groups.push(ActorGroup { first_index: g.first_index, index_count: g.index_count, material_name: g.material_name.clone(), maps: g.texture_maps.clone(), block, threshold: None });
+                    let mut block = if preview { block } else { [0; 4] };
+                    let threshold_spec = if let Some((cutoff, spec)) = primary_at {
+                        block[0] = cutoff.to_bits();
+                        Some(spec)
+                    } else {
+                        None
+                    };
+                    groups.push(ActorGroup { first_index: g.first_index, index_count: g.index_count, material_name: g.material_name.clone(), maps: g.texture_maps.clone(), block, threshold: threshold_spec });
                     if preview {
                         material_groups.push((m.name.clone(), source_group));
                     }
@@ -2112,6 +2139,8 @@ pub type Posed = std::collections::BTreeMap<(String, usize), Vec<u8>>;
 
 struct ActorDraw {
     group1: wgpu::BindGroup,
+    pipeline: Option<wgpu::RenderPipeline>,
+    group0: Option<wgpu::BindGroup>,
     first: u32,
     count: u32,
     mesh: usize,
@@ -2332,9 +2361,54 @@ impl ActorGpu {
             }).collect()
         };
         let meshes: Vec<(&str, &[ActorGroup])> = pose.meshes.iter().map(|m| (m.name.as_str(), m.groups.as_slice())).collect();
-        let BoundDraws { source_buffer, root16, draws, bound } = bind_material_draws(
-            device, pipeline, ring, &meshes, &source_bank, first_bank, donor_images, views, lights, t13, emissive, shadows, warlock)?;
         let ring_root = |r: u64| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &ring.buffer, offset: r * 1536, size: wgpu::BufferSize::new(1536) });
+        #[cfg(feature = "iridia-adapter")]
+        let primary_at = if pose
+            .meshes
+            .iter()
+            .any(|m| m.groups.iter().any(|g| g.threshold.as_ref().is_some_and(|t| t.alpha_threshold == 1)))
+        {
+            match crate::map_standard::primary_threshold_pipeline(device, pipeline) {
+                Ok(at_std) => {
+                    let (at_layouts, at_vs_bindings, _) = at_std.actor_layouts();
+                    let mut at_e0 = Vec::new();
+                    let mut ok = true;
+                    for r in at_vs_bindings {
+                        let resource = match r.binding {
+                            0 => ring_root(0),
+                            3 => ring_root(3),
+                            127 => at_std.draw_word().as_entire_binding(),
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        };
+                        at_e0.push(wgpu::BindGroupEntry { binding: r.binding, resource });
+                    }
+                    if ok {
+                        let at_g0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("actor raw20 primary alpha-threshold group 0"),
+                            layout: &at_layouts[0],
+                            entries: &at_e0,
+                        });
+                        Some((at_std, at_g0))
+                    } else {
+                        None
+                    }
+                }
+                Err(e) => {
+                    eprintln!("actor raw20 primary alpha-threshold fallback: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "iridia-adapter"))]
+        let primary_at: Option<(std::sync::Arc<StandardPipeline>, wgpu::BindGroup)> = None;
+        let primary_at_ref = primary_at.as_ref().map(|(s, g0)| (s.as_ref(), &s.pipeline, Some(g0)));
+        let BoundDraws { source_buffer, root16, draws, bound } = bind_material_draws(
+            device, pipeline, ring, &meshes, &source_bank, first_bank, donor_images, views, lights, t13, emissive, shadows, warlock, primary_at_ref)?;
         let (layouts, vertex_bindings, _) = pipeline.actor_layouts();
         let mut e0 = vec![];
         for r in vertex_bindings {
@@ -2411,13 +2485,26 @@ impl ActorGpu {
     }
 
     fn record_body(&self, pass: &mut wgpu::RenderPass<'_>, root0: u32, offset: u32, skip: &[(usize, u32)], part: &'static str, trace: &mut impl bench_draw::Draws) {
+        let mut custom_pipe = false;
         pass.set_pipeline(&self.pipeline);
         for d in &self.draws {
             if skip.contains(&(d.mesh, d.first)) {
                 continue;
             }
+            match &d.pipeline {
+                Some(p) => {
+                    pass.set_pipeline(p);
+                    custom_pipe = true;
+                }
+                None if custom_pipe => {
+                    pass.set_pipeline(&self.pipeline);
+                    custom_pipe = false;
+                }
+                None => {}
+            }
             let (vb, ib) = &self.vbs[d.mesh];
-            pass.set_bind_group(0, self.palettes.get(d.mesh).map_or(&self.group0, |p| &p.1), &[root0, offset]); // The mesh's palette group; hitch HOOK: bindings 0 (root 0) and 3 (root 3)
+            let g0 = d.group0.as_ref().unwrap_or_else(|| self.palettes.get(d.mesh).map_or(&self.group0, |p| &p.1));
+            pass.set_bind_group(0, g0, &[root0, offset]);
             pass.set_bind_group(1, &d.group1, &[offset; 4]);
             pass.set_vertex_buffer(0, vb.slice(..));
             pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
@@ -2431,13 +2518,26 @@ impl ActorGpu {
         if layer_mask == 0 {
             return;
         }
+        let mut custom_pipe = false;
         pass.set_pipeline(&self.pipeline);
         for d in &self.draws {
             if mesh_layers.get(d.mesh).copied().unwrap_or(u32::MAX) & layer_mask == 0 {
                 continue;
             }
+            match &d.pipeline {
+                Some(p) => {
+                    pass.set_pipeline(p);
+                    custom_pipe = true;
+                }
+                None if custom_pipe => {
+                    pass.set_pipeline(&self.pipeline);
+                    custom_pipe = false;
+                }
+                None => {}
+            }
             let (vb, ib) = &self.vbs[d.mesh];
-            pass.set_bind_group(0, self.palettes.get(d.mesh).map_or(&self.group0, |p| &p.1), &[root0, offset]);
+            let g0 = d.group0.as_ref().unwrap_or_else(|| self.palettes.get(d.mesh).map_or(&self.group0, |p| &p.1));
+            pass.set_bind_group(0, g0, &[root0, offset]);
             pass.set_bind_group(1, &d.group1, &[offset; 4]);
             pass.set_vertex_buffer(0, vb.slice(..));
             pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
@@ -2486,11 +2586,15 @@ impl ActorGpu {
                 std_active = false;
                 continue;
             }
-            if !std_active {
+            if let Some(p) = &d.pipeline {
+                pass.set_pipeline(p);
+                std_active = false;
+            } else if !std_active {
                 pass.set_pipeline(&self.pipeline);
                 std_active = true;
             }
-            pass.set_bind_group(0, self.palettes.get(d.mesh).map_or(&self.group0, |p| &p.1), &[root0, offset]);
+            let g0 = d.group0.as_ref().unwrap_or_else(|| self.palettes.get(d.mesh).map_or(&self.group0, |p| &p.1));
+            pass.set_bind_group(0, g0, &[root0, offset]);
             pass.set_bind_group(1, &d.group1, &[offset; 4]);
             pass.set_vertex_buffer(0, vb.slice(..));
             pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
@@ -2513,6 +2617,9 @@ impl ActorGpu {
         pass.set_pipeline(hl_pipe);
         pass.set_blend_constant(wgpu::Color { r: s, g: s, b: s, a: 0.0 });
         for d in &self.draws {
+            if d.pipeline.is_some() {
+                continue;
+            }
             if layer_mask != u32::MAX && mesh_layers.get(d.mesh).copied().unwrap_or(u32::MAX) & layer_mask == 0 {
                 continue;
             }
@@ -2541,7 +2648,7 @@ fn bind_draws(
     t13: Option<&str>,
 ) -> Result<BoundDraws> {
     bind_material_draws(device, pipeline, ring, meshes, source_bank, first_bank,
-        donor_images, views, lights, t13, &[], None, None)
+        donor_images, views, lights, t13, &[], None, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2559,6 +2666,7 @@ fn bind_material_draws(
     emissive: &[usize],
     shadows: Option<crate::map_standard::StandardShadows<'_>>,
     warlock: Option<(&crate::warlock_gpu::WarlockEffectTextures, u32)>,
+    primary_at: Option<(&StandardPipeline, &wgpu::RenderPipeline, Option<&wgpu::BindGroup>)>,
 ) -> Result<BoundDraws> {
     use wgpu::util::DeviceExt;
         let source_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -2572,11 +2680,21 @@ fn bind_material_draws(
         let view = |path: &str| -> Result<&wgpu::TextureView> { views.iter().find(|(p, _)| p == path).map(|(_, v)| v).ok_or_else(|| bad(format!("uploaded {path}"))) };
         let ring_root = |r: u64| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &ring.buffer, offset: r * 1536, size: wgpu::BufferSize::new(1536) });
         let bank_root = |r: u64| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &source_buffer, offset: r * 1536, size: wgpu::BufferSize::new(1536) });
-        let (layouts, _, fragment_bindings) = pipeline.actor_layouts();
+        let (std_layouts, _, std_fragment_bindings) = pipeline.actor_layouts();
         let mut draws = vec![];
         let mut bound = vec![];
         for (mi, &(mesh_name, groups)) in meshes.iter().enumerate() {
             for g in groups {
+                let use_primary_at = g.threshold.as_ref().is_some_and(|t| t.alpha_threshold == 1)
+                    .then_some(primary_at)
+                    .flatten();
+                let (draw_layout1, fragment_bindings, draw_pipeline, draw_group0) = match use_primary_at {
+                    Some((at_std, at_pipe, at_g0)) => {
+                        let (at_layouts, _, at_fb) = at_std.actor_layouts();
+                        (&at_layouts[1], at_fb, Some(at_pipe.clone()), at_g0.cloned())
+                    }
+                    None => (&std_layouts[1], std_fragment_bindings, None, None),
+                };
                 // camp ember: a nonzero group material block replaces bytes 0..16 of root 18 (PS b4).
                 // The bind group keeps the buffer alive.
                 let animated = emissive.binary_search(&draws.len()).is_ok();
@@ -2589,7 +2707,7 @@ fn bind_material_draws(
                     if animated {
                         usage |= wgpu::BufferUsages::COPY_DST;
                     }
-                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("1137 group material block (PS b4)"), contents: &root, usage })
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("group material block (PS b4)"), contents: &root, usage })
                 });
                 let mut e1 = vec![];
                 for r in fragment_bindings {
@@ -2601,6 +2719,10 @@ fn bind_material_draws(
                         (71 | 72, BindingKind::DepthArray) => {
                             let shadow = shadows.ok_or_else(|| bad("actor shadow array"))?;
                             wgpu::BindingResource::TextureView(if r.binding == 71 { shadow.directional } else { shadow.spots })
+                        }
+                        (62..=64, BindingKind::TextureArray) => {
+                            let arrays = pipeline.decal_arrays.as_ref().ok_or_else(|| bad("actor decal array"))?;
+                            wgpu::BindingResource::TextureView(&arrays[(r.binding - 62) as usize])
                         }
                         (99, BindingKind::Sampler) => wgpu::BindingResource::Sampler(shadows.ok_or_else(|| bad("actor shadow sampler"))?.point_clamp),
                         (102, BindingKind::ComparisonSampler) => wgpu::BindingResource::Sampler(shadows.ok_or_else(|| bad("actor shadow comparison"))?.comparison),
@@ -2646,11 +2768,11 @@ fn bind_material_draws(
                     };
                     e1.push(wgpu::BindGroupEntry { binding: r.binding, resource });
                 }
-                let group1 = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("1121 actor draw"), layout: &layouts[1], entries: &e1 });
+                let group1 = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("actor draw"), layout: draw_layout1, entries: &e1 });
                 bound.push(json!({"mesh":mesh_name,"first":g.first_index,"count":g.index_count,"maps":g.maps,"block":g.block}));
                 let emissive = block.filter(|_| animated)
                     .map(|buffer| EmissiveDraw { buffer, initial: g.block[3], current: g.block[3] });
-                draws.push(ActorDraw { group1, first: g.first_index, count: g.index_count, mesh: mi, emissive });
+                draws.push(ActorDraw { group1, pipeline: draw_pipeline, group0: draw_group0, first: g.first_index, count: g.index_count, mesh: mi, emissive });
             }
         }
     Ok(BoundDraws { source_buffer, root16, draws, bound })
@@ -7357,6 +7479,62 @@ mod tests {
         ] {
             assert!(!warlock_clip_is_unarmed(armed), "{armed} must be detected as armed");
         }
+    }
+
+    /// Storm Caster (`fingermage1`) corpse ash carpet (`ashCarpet_lowShape`) and skull debris
+    /// (`bits_lowShape`) author `AlphaThresholdMaterial` (`AlphaThreshold = 0.33`). Actor loading
+    /// must preserve their primary alpha-threshold cutoff in `CB4[0].x` and omit them from opaque
+    /// shadow casters so corpses do not render as solid hard-edged circular discs on the floor.
+    #[test]
+    fn fingermage_ash_carpet_uses_alpha_threshold_and_skips_opaque_caster() {
+        let files = d2r_assets::gamefiles::require();
+        let mut src = d2r_assets::source::ExtractedFolder::new(files.mirror()).unwrap();
+        let entity_path = "data/hd/character/enemy/fingermage1.json";
+        let entity = src.read(entity_path).unwrap();
+        let mut definition = read_actor_definition(entity.bytes(), "lit").unwrap();
+        for model in &mut definition.models {
+            model.admitted_layers |= 16;
+        }
+        let set = ActorSet::load_selected(
+            &mut src,
+            entity_path,
+            entity.bytes(),
+            "lit",
+            &definition,
+            &["neutral", "death", "dead"],
+            0,
+        )
+        .unwrap();
+        let ash = set
+            .meshes
+            .iter()
+            .find(|m| m.name == "ashCarpet_lowShape")
+            .expect("fingermage1 ashCarpet_lowShape loaded on layer 16");
+        assert_eq!(ash.groups.len(), 1);
+        let spec = ash.groups[0]
+            .threshold
+            .as_ref()
+            .expect("ashCarpet_lowShape must carry primary alpha threshold");
+        assert_eq!(spec.alpha_threshold, 1);
+        assert!(
+            (f32::from_bits(ash.groups[0].block[0]) - 0.33).abs() < 1e-3,
+            "expected AlphaThreshold 0.33, got {}",
+            f32::from_bits(ash.groups[0].block[0])
+        );
+        assert!(
+            !set.casters.iter().any(|c| c.name == "ashCarpet_lowShape"),
+            "alpha-thresholded ashCarpet_lowShape must not cast an unmasked opaque disc shadow"
+        );
+        let body = set
+            .meshes
+            .iter()
+            .find(|m| m.name == "materialset_body_mesh_dead_burnedShape")
+            .expect("fingermage1 body mesh loaded");
+        assert!(body.groups.iter().all(|g| g.threshold.is_none()));
+        assert!(
+            set.casters.iter().any(|c| c.name == "materialset_body_mesh_dead_burnedShape"),
+            "opaque body mesh keeps its shadow caster"
+        );
     }
 }
 

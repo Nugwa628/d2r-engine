@@ -32,7 +32,7 @@ pub mod state;
 pub mod curse_area;
 pub mod overlay_clock;
 pub mod miasma;
-#[cfg(all(windows, feature = "map-viewer"))]
+#[cfg(feature = "map-viewer")]
 pub mod warlock_fire;
 #[cfg(feature = "map-viewer")]
 pub mod warlock_strikes;
@@ -86,7 +86,7 @@ pub mod firebolt;
 pub mod fireball47; // CL1.skill-47: trail Default_Billboard sparks (default pair + Diffuse.Color)
 pub mod hydra;
 pub mod firewall;
-#[cfg(all(windows, feature = "map-viewer"))]
+#[cfg(feature = "map-viewer")]
 pub(crate) mod revealed_missiles;
 pub mod blaze;
 pub mod inferno;

@@ -22,8 +22,9 @@
 //! DXC optimiser (`-Od`; in wgpu-hal the only DX12 effect of `InstanceFlags::DEBUG`, with `-Zi`) keeps
 //! the original operation sequence. On the same D3D12 driver, all four outputs for windows 288-16
 //! and 224-16 matched the original DXBC byte for byte. `-Gis` (no fast flags) and the optimising
-//! DXC/FXC builds did not match. [`GpuTerrainCompute`] therefore admits
-//! only the SDK DXC `-Od` compiler and refuses anything else; there is no fallback.
+//! DXC/FXC builds did not match. Windows therefore uses SDK DXC `-Od`.
+//! Vulkan submits the lifted Naga module directly to wgpu. Its output has a
+//! distinct cache identity and has not been qualified against DXBC captures.
 pub use d2r_map::generation::window_packets::RingFormat;
 use d2r_map::generation::window_packets::RingOutputs;
 use d2r_map::generation::window_producer::{ProducerError, TerrainCompute};
@@ -183,7 +184,7 @@ pub fn contract_for(f: RingFormat) -> CallerContract {
 pub fn target(l: &wgpu::Limits) -> TargetContract {
     TargetContract {
         revision: "d2r-iridia50-target-v1".into(),
-        backend: "dx12".into(),
+        backend: if cfg!(windows) { "dx12" } else { "vulkan" }.into(),
         max_bind_groups: l.max_bind_groups,
         max_bindings_per_bind_group: l.max_bindings_per_bind_group,
         max_uniform_buffer_binding_size: l.max_uniform_buffer_binding_size as u64,
@@ -250,6 +251,7 @@ pub fn payload_sha256(p: &PreparedShader) -> Result<String> {
         _ => return Err("unexpected compute payload".into()),
     })
 }
+#[cfg(windows)]
 fn shader_source(p: &PreparedShader) -> Result<wgpu::ShaderSource<'_>> {
     Ok(match p.payload() {
         ShaderPayload::ControlledSpirv { words, .. } => wgpu::ShaderSource::SpirV(Cow::Borrowed(words)),
@@ -259,10 +261,12 @@ fn shader_source(p: &PreparedShader) -> Result<wgpu::ShaderSource<'_>> {
     })
 }
 
-/// D3D12 shader compiler routes. Only [`Compiler::SdkDxcUnoptimized`] is byte-equal to the
+/// Terrain compute routes. On D3D12 only [`Compiler::SdkDxcUnoptimized`] is byte-equal to the
 /// original program; the others are kept for the diagnostic runner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Compiler {
+    #[cfg(not(windows))]
+    VulkanNagaIr,
     /// wgpu `Dx12Compiler::Auto` (resolved to FXC on the qualification machine).
     Auto,
     /// SDK DXC with optimisation (fast-math reassociation; not equal).
@@ -277,6 +281,8 @@ pub enum Compiler {
 impl Compiler {
     pub fn parse(variant: &str) -> Result<Self> {
         match variant {
+            #[cfg(not(windows))]
+            "vulkan-naga-ir" => Ok(Self::VulkanNagaIr),
             "default" => Ok(Self::Auto),
             "sdk-dxc" => Ok(Self::SdkDxc),
             "sdk-dxc-od" => Ok(Self::SdkDxcUnoptimized),
@@ -286,13 +292,28 @@ impl Compiler {
     }
     pub fn variant(self) -> &'static str {
         match self {
+            #[cfg(not(windows))]
+            Self::VulkanNagaIr => "vulkan-naga-ir",
             Self::Auto => "default",
             Self::SdkDxc => "sdk-dxc",
             Self::SdkDxcUnoptimized => "sdk-dxc-od",
             Self::SdkDxcOdPassthrough => "sdk-dxc-od-passthrough",
         }
     }
-    /// Instance descriptor for this route (DX12 only). Fails if the SDK DXC is absent.
+    #[cfg(not(windows))]
+    pub fn instance_descriptor(self) -> Result<wgpu::InstanceDescriptor> {
+        if self != Self::VulkanNagaIr {
+            return Err("DX12 terrain compute requires Windows".into());
+        }
+        Ok(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            flags: self.instance_flags(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        })
+    }
+
+    /// Instance descriptor for DX12. Fails if the SDK DXC is absent.
+    #[cfg(windows)]
     ///
     /// terrain_packet: the instance flags come only from [`Self::instance_flags`], never from wgpu's
     /// build-config default (which in a release build is `VALIDATION_INDIRECT_CALL`: wgpu-core
@@ -306,6 +327,7 @@ impl Compiler {
         Ok(self.descriptor_for(compiler))
     }
 
+    #[cfg(windows)]
     fn descriptor_for(self, compiler: Option<&Path>) -> wgpu::InstanceDescriptor {
         let mut desc = wgpu::InstanceDescriptor { backends: wgpu::Backends::DX12, ..wgpu::InstanceDescriptor::new_without_display_handle() };
         desc.flags = self.instance_flags();
@@ -667,8 +689,17 @@ impl TerrainCacheGpu {
     /// Device whose UAVs and outputs have ring format `format`.
     pub fn new_for(repo: &Path, compiler: Compiler, format: RingFormat) -> Result<Self> {
         let desc = compiler.instance_descriptor()?;
+        #[cfg(not(windows))]
+        let compiler_desc = compiler.variant();
+        #[cfg(windows)]
         let compiler_desc = format!("{:?} flags {:?}", desc.backend_options.dx12.shader_compiler, desc.flags);
         let instance = wgpu::Instance::new(desc);
+        #[cfg(not(windows))]
+        let adapter = crate::block(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        })).map_err(|e| format!("Vulkan terrain adapter: {e}"))?;
+        #[cfg(windows)]
         let adapter = crate::block(instance.enumerate_adapters(wgpu::Backends::DX12))
             .into_iter()
             .find(|a| a.get_info().device_type == wgpu::DeviceType::DiscreteGpu)
@@ -708,6 +739,7 @@ impl TerrainCacheGpu {
     /// entry, dxil)` creates it. The device must offer [`cache_limits`]. Errors are captured in
     /// error scopes per call (the scene keeps its own uncaptured-error handler). Any failure is
     /// an `Err`; the caller then stays on the own-device route.
+    #[cfg(windows)]
     pub fn on_device(repo: &Path, device: wgpu::Device, queue: wgpu::Queue, adapter: wgpu::AdapterInfo, format: RingFormat, shader_model: (u32, u32), module: ModuleFn<'_>) -> Result<Self> {
         let limits = cache_limits();
         if !limits.check_limits(&device.limits()) {
@@ -1839,7 +1871,11 @@ fn shader_module(d: &wgpu::Device, p: Option<&PreparedShader>, pass: Option<Pass
     if compiler != Compiler::SdkDxcOdPassthrough {
         let p = p.ok_or("hal route without its lift")?;
         let entry = p.entry_point().map_err(|e| format!("{e:?}"))?;
-        return Ok((d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: shader_source(p)? }), entry.to_owned(), Value::Null));
+        #[cfg(not(windows))]
+        let source = wgpu::ShaderSource::Naga(Cow::Owned(p.payload().module().map_err(|e| format!("terrain Naga IR: {e:?}"))?));
+        #[cfg(windows)]
+        let source = shader_source(p)?;
+        return Ok((d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source }), entry.to_owned(), Value::Null));
     }
     let c = pass.ok_or("passthrough route without its DXIL")?;
     if let Some(module) = owner {
@@ -1932,9 +1968,8 @@ struct Samples {
     recent: std::collections::VecDeque<[f64; 5]>,
 }
 
-/// Producer [`TerrainCompute`] on the GPU: the original terrain cache CS through the qualified
-/// route only (pinned payload SHA, SDK DXC `-Od`). Any other compiler is refused; a prepared DXIL
-/// entry whose payload is not the pin is refused, and none is built from such a lift ([`program`]).
+/// GPU producer for the original terrain cache CS. Vulkan uses Naga IR.
+/// On Windows, [`program`] checks prepared DXIL against the pinned payload.
 /// With several devices ([`device_count`]) a call goes to the least busy device.
 pub struct GpuTerrainCompute {
     gpus: Vec<TerrainCacheGpu>,
@@ -1949,12 +1984,19 @@ impl GpuTerrainCompute {
     pub fn with_devices(repo: &Path, devices: usize) -> Result<Self> {
         Self::with_format(repo, devices, selected_ring_format())
     }
+    /// Submit the lifted terrain module to Vulkan for the requested ring format.
+    #[cfg(not(windows))]
+    pub fn with_format(repo: &Path, devices: usize, format: RingFormat) -> Result<Self> {
+        Self::with_compiler(repo, devices, format, Compiler::VulkanNagaIr)
+    }
+
     /// Producer whose ring outputs have format `format` ([`RING_FORMAT`] for the viewer;
     /// RGBA32F for comparisons with the from_window_sources captures).
     /// R1: the passthrough route (B2, byte-equal on the GPU) by default, so a stored DXIL
     /// (prep `dxil`) replaces the lift and the DXC compile at start; the loaded DXIL is
     /// the hal's own compile (gpu15: SHA-256 equal to the hal trace). `D2R_TC_PASSTHROUGH=0`
     /// restores the hal route.
+    #[cfg(windows)]
     pub fn with_format(repo: &Path, devices: usize, format: RingFormat) -> Result<Self> {
         if std::env::var("D2R_TC_PASSTHROUGH").as_deref() == Ok("0") {
             return Self::with_compiler(repo, devices, format, Compiler::SdkDxcUnoptimized);
@@ -1966,9 +2008,9 @@ impl GpuTerrainCompute {
             Self::with_compiler(repo, devices, format, Compiler::SdkDxcUnoptimized)
         })
     }
-    /// [`Self::with_format`] on compiler route `compiler`: the hal `-Od` compile or (B2) the same
-    /// compile as passthrough DXIL. Other routes are not byte-equal and are refused.
+    /// Select an explicit platform-supported terrain compiler.
     pub fn with_compiler(repo: &Path, devices: usize, format: RingFormat, compiler: Compiler) -> Result<Self> {
+        #[cfg(windows)]
         if !matches!(compiler, Compiler::SdkDxcUnoptimized | Compiler::SdkDxcOdPassthrough) {
             return Err(format!("terrain compute route {} is not byte-equal", compiler.variant()));
         }
@@ -1978,8 +2020,13 @@ impl GpuTerrainCompute {
         })?;
         // The payload pin is checked in `program` against the prepared entry (stored SHA-256) and
         // while one is built; the lift itself is not hashed here.
-        let dxc = sdk_dxc_identity()?;
         let gpu = &gpus[0];
+        #[cfg(not(windows))]
+        let label = format!("gpu-original-terrain-cache-cs (dxbc {}, ring {format:?}, {}, {} {})",
+            &DXBC_SHA[..16], compiler.variant(), gpu.info["adapter"], gpu.info["driver"]);
+        #[cfg(windows)]
+        let dxc = sdk_dxc_identity()?;
+        #[cfg(windows)]
         let label = format!(
             "gpu-original-terrain-cache-cs (dxbc {}, payload {}, ring {format:?}, {} {}, {} {})",
             &DXBC_SHA[..16],
@@ -2003,6 +2050,7 @@ impl GpuTerrainCompute {
     }
     /// The producer on the scene device ([`TerrainCacheGpu::on_device`]; one device).
     /// The payload pin is checked as on the compute device ([`program`]).
+    #[cfg(windows)]
     pub fn on_device(repo: &Path, device: wgpu::Device, queue: wgpu::Queue, adapter: wgpu::AdapterInfo, format: RingFormat, shader_model: (u32, u32), module: ModuleFn<'_>) -> Result<Self> {
         let gpu = TerrainCacheGpu::on_device(repo, device, queue, adapter, format, shader_model, module)?;
         let pin = payload_pin(format);
@@ -2246,7 +2294,7 @@ impl TerrainCompute for GpuTerrainCompute {
             "revision": TERRAIN_COMPUTE_REVISION,
             "shader_fingerprint": format!("{TERRAIN_SHADER_FINGERPRINT:016x}"),
             "lifter": [d2r_shader_iridia::ADAPTER_REVISION, d2r_shader_iridia::COMPUTE_REVISION],
-            "dxc_identity": sdk_dxc_identity().ok(),
+            "dxc_identity": if cfg!(windows) { sdk_dxc_identity().ok() } else { None },
         }))
         .unwrap_or_default()
     }

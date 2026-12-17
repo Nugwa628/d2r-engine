@@ -28,6 +28,7 @@ wgpu = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true, features = ["metal", "vulkan"] }
 
 [target.'cfg(windows)'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["dx12"] }
 windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"], optional = true }
 
 [features]

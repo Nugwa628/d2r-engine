@@ -159,7 +159,7 @@ impl SceneTicket {
         build: impl FnOnce(&Borrowed) -> Result<T, String>,
     ) -> Result<(T, Borrowed), String> {
         let gpu = &self.retained.gpu;
-        if self.host != host || backend != "dx12" {
+        if self.host != host || backend != APP_BACKEND {
             return Err("app scene ticket role or backend differs".into());
         }
         gpu.check_health()?;
@@ -298,13 +298,14 @@ impl Drop for Borrowed {
     }
 }
 
+const APP_BACKEND: &str = if cfg!(windows) { "dx12" } else { "vulkan" };
+
 fn next_generation() -> Result<u64, String> {
     // Standalone scenes use 1. Never recycle the physical app generation, including after device loss.
     static NEXT: AtomicU64 = AtomicU64::new(2);
     NEXT.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
         .map_err(|_| "app device generation exhausted".into())
 }
-#[cfg(windows)]
 pub fn try_negotiate(
     target: impl Into<wgpu::SurfaceTarget<'static>>,
 ) -> Result<
@@ -316,16 +317,13 @@ pub fn try_negotiate(
     String,
 > {
     let d = crate::world_device::open_world_device(
-        "dx12",
+        APP_BACKEND,
         false,
         "realm shared device",
         &crate::world_device::plain_vulkan_owner,
     )?;
-    let crate::precise_stage::PreciseOwner::Dx12(dx) = d.owner.as_ref() else {
-        return Ok(None);
-    };
-    let adapter = dx.adapter.clone();
-    if d.info.device_type != wgpu::DeviceType::DiscreteGpu {
+    let adapter = d.adapter;
+    if cfg!(windows) && d.info.device_type != wgpu::DeviceType::DiscreteGpu {
         return Ok(None);
     }
     let surface = d
@@ -349,20 +347,16 @@ pub fn try_negotiate(
 }
 
 /// The shared app device without a window surface, for a headless
-/// run of the realm window's order (stage, then world, on one device). `None`: no discrete DX12 adapter.
-#[cfg(windows)]
+/// run of the realm window's order (stage, then world, on one device). `None`: no suitable adapter.
 pub fn negotiate_headless() -> Result<Option<(Arc<AppGpu>, Arc<ImmutableRetention>)>, String> {
     let d = crate::world_device::open_world_device(
-        "dx12",
+        APP_BACKEND,
         false,
         "join-bench shared device",
         &crate::world_device::plain_vulkan_owner,
     )?;
-    let crate::precise_stage::PreciseOwner::Dx12(dx) = d.owner.as_ref() else {
-        return Ok(None);
-    };
-    let adapter = dx.adapter.clone();
-    if d.info.device_type != wgpu::DeviceType::DiscreteGpu {
+    let adapter = d.adapter;
+    if cfg!(windows) && d.info.device_type != wgpu::DeviceType::DiscreteGpu {
         return Ok(None);
     }
     let dev = Device {
@@ -375,7 +369,6 @@ pub fn negotiate_headless() -> Result<Option<(Arc<AppGpu>, Arc<ImmutableRetentio
     custody(dev, adapter).map(Some)
 }
 
-#[cfg(windows)]
 fn custody(dev: Device, adapter: wgpu::Adapter) -> Result<(Arc<AppGpu>, Arc<ImmutableRetention>), String> {
     let health = Health::install(&dev);
     health.checked_events()?;

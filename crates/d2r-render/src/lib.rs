@@ -6,6 +6,7 @@ extern crate d2r_shader_client as d2r_shader_iridia;
 #[cfg(feature = "shader-client")]
 extern crate d2r_shader_client as d2r_iridia_terrain;
 
+pub use d2r_legacy;
 pub use d2r_render_skills::*;
 
 #[cfg(feature = "map-scene")]
@@ -61,56 +62,56 @@ pub mod ground_actors {
 pub mod footprint {
     pub use d2r_render_skills::footprint::*;
     /// The footprint-only mini scene (root 2026-11-29): `bin/client-footprint --mini`.
-    #[cfg(all(windows, feature = "map-viewer"))]
+    #[cfg(feature = "map-viewer")]
     pub mod mini;
 }
 
 // The client-monster-sq GPU harness, also run from the lib test binary (the VPS builder ships test binaries, not
 // engine bins): `D2R_SQ_GPU=<installed root>|<out dir> <test exe> sq_gpu_harness --ignored --exact --nocapture`.
-#[cfg(all(test, windows, feature = "map-viewer"))]
+#[cfg(all(test, feature = "map-viewer"))]
 extern crate self as d2r_render;
-#[cfg(all(test, windows, feature = "map-viewer"))]
+#[cfg(all(test, feature = "map-viewer"))]
 #[allow(dead_code)]
 #[path = "bin/client-monster-sq.rs"]
 mod sq_gpu_harness;
 // The client-stomp GPU harness (Siege Beast Stomp, rider, death), from the lib test binary:
 // `D2R_STOMP_GPU=<installed root>|<out dir> <test exe> stomp_gpu_harness --ignored --exact --nocapture`.
-#[cfg(all(test, windows, feature = "map-viewer"))]
+#[cfg(all(test, feature = "map-viewer"))]
 #[allow(dead_code)]
 #[path = "bin/client-stomp.rs"]
 mod stomp_gpu_harness;
 
 // mesh_layers: the client-mesh-layers GPU harness, also run from the lib test binary:
 // `D2R_LAYERS_GPU=<installed root>|<out dir> D2R_MESH_LAYERS_TRACE=1 <test exe> layers_gpu_harness --ignored --exact --nocapture`.
-#[cfg(all(test, windows, feature = "map-viewer"))]
+#[cfg(all(test, feature = "map-viewer"))]
 #[allow(dead_code)]
 #[path = "bin/client-mesh-layers.rs"]
 mod layers_gpu_harness;
 
 // The client-cast-overlay GPU harness, also run from the lib test binary:
 // `D2R_CO_GPU=<installed root>|<out dir> <test exe> castoverlay_gpu_harness --ignored --exact --nocapture`.
-#[cfg(all(test, windows, feature = "map-viewer"))]
+#[cfg(all(test, feature = "map-viewer"))]
 #[allow(dead_code)]
 #[path = "bin/client-cast-overlay.rs"]
 mod castoverlay_gpu_harness;
 
 // The client-doors GPU harness (doors, shrines, portals, town portal ages), also run from the lib test binary:
 // `D2R_DOORS_GPU=<installed root>|<out dir>|<part> <test exe> doors_gpu_harness --ignored --exact --nocapture`.
-#[cfg(all(test, windows, feature = "map-viewer"))]
+#[cfg(all(test, feature = "map-viewer"))]
 #[allow(dead_code)]
 #[path = "bin/client-doors.rs"]
 mod doors_gpu_harness;
 
 // The client-vr-hands GPU harness (VR hand, finger and arm layer videos per class), from the lib test
 // binary: `D2R_VRHANDS_GPU=<installed root>|<out dir>|<class>[|<parts>] <test exe> vrhands_gpu_harness --ignored --exact --nocapture`.
-#[cfg(all(test, windows, feature = "map-viewer"))]
+#[cfg(all(test, feature = "map-viewer"))]
 #[allow(dead_code)]
 #[path = "bin/client-vr-hands.rs"]
 mod vrhands_gpu_harness;
 
 // vrphase3 1212: the client-vr GPU harness (first-person stereo from replayed VR input), from the lib test binary:
 // `D2R_VR_GPU=<installed root>|<out dir>|<classes>[|<held classes>[|openxr]] <test exe> vr_gpu_harness --ignored --exact --nocapture`.
-#[cfg(all(test, windows, feature = "map-viewer"))]
+#[cfg(all(test, feature = "map-viewer"))]
 #[allow(dead_code)]
 #[path = "bin/client-vr.rs"]
 mod vr_gpu_harness;

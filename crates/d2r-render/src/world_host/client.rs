@@ -559,6 +559,7 @@ impl WorldScene {
     pub unsafe fn process_caches() {
         use std::path::PathBuf;
         let prepared = || std::env::var_os(d2r_assets::prepared::ENV_DIR).filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(d2r_assets::prepared::default_dir);
+        #[cfg(windows)]
         let dir = match std::env::var_os("D2R_DXIL_CACHE_DIR") {
             Some(d) => PathBuf::from(d),
             None => {
@@ -568,6 +569,7 @@ impl WorldScene {
                 dir
             }
         };
+        #[cfg(windows)]
         if dir.as_os_str().is_empty() {
             println!("world DXIL cache off (D2R_DXIL_CACHE_DIR empty)");
         } else {
@@ -874,6 +876,7 @@ impl WorldScene {
             platform.add_to_source(&mut src.floor);
         }
         println!("world scene ready {}: {}", clock(), scene.receipt);
+        #[cfg(windows)]
         wgpu_hal::dx12::flush_dxil_bundle1204();
         if let Some(s) = crate::pretrans::summary() {
             println!("world {s} (at scene ready)"); // clientload (log only)
@@ -1004,6 +1007,7 @@ impl WorldScene {
     /// and ground items, and forgets the process plan (`generated::close_plan`), so the next confirmed level opens
     /// with [`Self::open`] in the same process.
     pub fn close(mut self) -> Result<(), String> {
+        #[cfg(windows)]
         wgpu_hal::dx12::flush_dxil_bundle1204();
         crate::map_particles::pair_cache::flush_bundle();
         self.reset_warcry_recipients();
@@ -1814,9 +1818,15 @@ impl WorldFrameHost for WorldScene {
                         sustained_vortices.push((h.player, SKILL_WHIRLWIND, hero_pos));
                     }
                 }
+                let local_caster_id = local_hero.map_or(0, |h| h.player);
                 let live_missile_vortices =
-                    crate::map_particles::cast::active_vortex_missiles(&scene.p_streamer);
+                    crate::map_particles::cast::active_vortex_missiles_with_caster(
+                        &scene.p_streamer,
+                        local_caster_id,
+                    );
+                let [neg_ox, neg_oz] = act_to_plan_hd([0.0, 0.0], *plan_origin_tiles);
                 crate::ragdoll::with_global_world_mut(|pw| {
+                    pw.set_plan_origin_hd([-neg_ox, -neg_oz]);
                     pw.update_hero_motion(hero_pos, dt);
                     if let Some(h) = *local_hero {
                         pw.update_caster_position_with_dt(h.player, hero_pos, dt);
@@ -1845,7 +1855,7 @@ impl WorldFrameHost for WorldScene {
                         }
                         if let crate::world_frame::OtherPlayerPose::Cast { skill, serial, target_hd, .. } = p.pose {
                             // Tornado (245) & Twister (240) vortices track their real live `CastFx`
-                            // missile trajectories via `sync_active_missile_vortices`.
+                            // missile trajectories via `sync_active_missile_vortices_with_caster`.
                             if !(d2r_assets::skill_identity::retail(skill) && matches!(skill, 240 | 245)) {
                                 let tgt_xz = target_hd.unwrap_or(p.ground_hd);
                                 let ty = floor.unit_height(tgt_xz[0], tgt_xz[1]).unwrap_or(py);
@@ -1855,7 +1865,7 @@ impl WorldFrameHost for WorldScene {
                         }
                     }
                     pw.sync_active_sustained_vortices(&sustained_vortices);
-                    pw.sync_active_missile_vortices(&live_missile_vortices, dt);
+                    pw.sync_active_missile_vortices_with_caster(&live_missile_vortices, dt);
                     let terrain = crate::ragdoll::ClosureTerrain {
                         height_fn: |x, z| floor.unit_height(x, z).unwrap_or(hero_pos[1]),
                         walkable_fn: |x, z| critter_walkable(x, z),
@@ -1871,6 +1881,12 @@ impl WorldFrameHost for WorldScene {
             aura_turns.frame(&scene.p_streamer.casts, dt); // move / aura-turn 1212: the classic aura turn of every unit before the aura draws
             meditation.frame(&mut scene.p_streamer, &scene.args.root, &owners);
             auras.frame(&mut scene.p_streamer, &scene.args.root, &owners);
+            crate::map_particles::castapi::boss_deaths::frame_with_floor(
+                &mut scene.p_streamer,
+                &scene.args.root,
+                &|x, z| floor.unit_height(x, z),
+                &critter_walkable,
+            );
         }
         // With a fixed frame time (`set_fixed_dt`) the frame clock (grass CB10[2].w,
         // foliage and Clutter wind time) follows the scene world clock, so a batch that saves every frame sees the

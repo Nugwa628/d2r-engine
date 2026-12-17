@@ -342,7 +342,6 @@ impl HeroFx {
         Self { plan, warlock: Default::default(), effects: BTreeMap::new(), chosen: None, seen: None, bones: Arc::new(Mutex::new(BTreeMap::new())), serials: Vec::new(), printed: BTreeSet::new(), counts: [0; 3] }
     }
 
-    #[cfg(windows)]
     pub(super) fn prepare_attachments(&mut self, scene: &mut super::Scene, projection: &[f32; 16]) {
         self.warlock.prepare_gpu(scene, projection);
     }

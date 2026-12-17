@@ -13,6 +13,17 @@ fn repo() -> PathBuf {
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
 }
 
+#[cfg(not(windows))]
+#[test]
+fn vulkan_terrain_uses_a_separate_target_and_no_dxc() {
+    let compiler = Compiler::VulkanNagaIr;
+    assert_eq!(Compiler::parse(compiler.variant()).unwrap(), compiler);
+    assert_eq!(compiler.instance_descriptor().unwrap().backends, wgpu::Backends::VULKAN);
+    assert_eq!(target(&cache_limits()).backend, "vulkan");
+    assert!(Compiler::SdkDxcOdPassthrough.instance_descriptor().is_err());
+}
+
+#[cfg(windows)]
 #[test]
 fn qualified_route_is_sdk_dxc_unoptimized_only() {
     assert_eq!(Compiler::parse("sdk-dxc-od").unwrap(), Compiler::SdkDxcUnoptimized);
@@ -197,6 +208,7 @@ fn gpu_rgba8_ring_equals_quantised_original() {
 
 /// The hal trace (`D2R_QUALIFICATION104_TRACE` = `dir`) of the terrain CS compile: arguments,
 /// HLSL, DXIL. The entry is removed so the next device's compile is found next.
+#[cfg(windows)]
 fn take_terrain_trace(dir: &Path) -> (Vec<String>, String, Vec<u8>) {
     for e in std::fs::read_dir(dir).unwrap() {
         let path = e.unwrap().path();
@@ -214,6 +226,7 @@ fn take_terrain_trace(dir: &Path) -> (Vec<String>, String, Vec<u8>) {
 
 /// Ring formats of one B2 GPU gate run: `D2R_TC_RING_FORMATS` = `rgba8`, `rgba32f` or both (default),
 /// so each hold stays under the 5-minute GPU lock limit.
+#[cfg(windows)]
 fn b2_formats() -> Vec<RingFormat> {
     match std::env::var("D2R_TC_RING_FORMATS").as_deref() {
         Ok("rgba8") => vec![RingFormat::Rgba8Unorm],
@@ -227,6 +240,7 @@ fn b2_formats() -> Vec<RingFormat> {
 /// of `terrain_dxil` at the profile the device chose. Prints that profile.
 #[test]
 #[ignore = "GPU: run alone with --ignored --exact under gpu_lock.py (sets a process env var)"]
+#[cfg(windows)]
 fn gpu_hal_compile_equals_cpu_dxil() {
     use crate::terrain_dxil as t;
     let r = repo();
@@ -257,6 +271,7 @@ fn gpu_hal_compile_equals_cpu_dxil() {
 /// one the hal chose on this device (its trace), never a guess.
 #[test]
 #[ignore = "GPU: run alone with --ignored --exact under gpu_lock.py (sets process env vars)"]
+#[cfg(windows)]
 fn gpu_passthrough_ring_equals_hal_route() {
     let r = repo();
     let dir = std::env::temp_dir().join(format!("ringdev-pt-trace-{}", std::process::id()));
@@ -293,6 +308,7 @@ fn gpu_passthrough_ring_equals_hal_route() {
 }
 
 /// Test-only readback of a resident ring: u4, u5, u6, u7 texels (t35/t36 mips 0 and 1).
+#[cfg(windows)]
 fn read_resident(device: &wgpu::Device, queue: &wgpu::Queue, ring: &ResidentRing, f: RingFormat) -> Vec<Vec<u8>> {
     let texel = f.texel_bytes() as u32;
     let mut enc = device.create_command_encoder(&Default::default());
@@ -328,6 +344,7 @@ const ALLOWED_TERRAIN_DXIL_HASHES: [&str; 2] = [
 /// trace. The scene handler sees no error. Prints per-call timings (submit to readback = GPU part).
 #[test]
 #[ignore = "GPU: run alone with --ignored --exact under gpu_lock.py (sets a process env var)"]
+#[cfg(windows)]
 fn gpu_scene_device_ring_equals_hal_route() {
     let r = repo();
     let dir = std::env::temp_dir().join(format!("b3ring-trace-{}", std::process::id()));
@@ -405,6 +422,7 @@ fn gpu_scene_device_ring_equals_hal_route() {
 
 // ---- 908 integration: live producer with the GPU terrain compute ----------------------------
 
+#[cfg(windows)]
 mod live_terrain_tests {
     use super::*;
     use d2r_map::authority::{Authority, Domain, SnapshotStore, parse_sha};

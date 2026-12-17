@@ -57,10 +57,10 @@ impl HostScope {
     pub(crate) fn finish_jobs(&self) -> Result<(), String> {
         let Some(g) = &self.1 else { return Ok(()) };
         g.seal();
-        #[cfg(all(windows, feature = "map-viewer"))]
+        #[cfg(feature = "map-viewer")]
         if self.0 == Host::World { crate::world_host::client::discard_ahead(); }
         let joined = g.finish();
-        #[cfg(all(windows, feature = "map-viewer"))]
+        #[cfg(feature = "map-viewer")]
         if self.0 == Host::World {
             crate::shapeshift::discard_pending();
             crate::itemstate::discard_pending();

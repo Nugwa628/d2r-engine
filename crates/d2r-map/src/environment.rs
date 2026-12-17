@@ -1557,11 +1557,12 @@ pub struct RuntimeDirectional {
     /// weights like the key light (directions never use box weights).
     pub world_direction: [f64; 3],
 }
-/// Blend of every directional light slot (886 slot model: slot = entity name in
-/// authored order, identical across the blended profiles; HYPOTHESIS). Primary
-/// values take wA when `flags.global_lights`, else wB (as the key light);
-/// lightMask comes from the outdoor (non-box) contexts and must agree across
-/// them (which definition supplies lightMask is HYPOTHESIS; disagreement refuses).
+/// Blend of every directional light slot (slot = entity name in authored order,
+/// identical across the blended profiles; HYPOTHESIS). Primary values take wA when
+/// `flags.global_lights`, else wB (as the key light); `light_mask` comes from the
+/// dominant outdoor (non-box) context (highest `w_b`, breaking ties in favour of the
+/// later-pushed context such as an active `VisEvent` like `diabloappears_vis.json` or
+/// `denofevil_vis.json` whose `global_key_light` mask differs from the base biome).
 /// `inside_lighting` = the active box profile when it enables inside lighting:
 /// secondary = raw snapshot of that profile's same-slot light when
 /// its lightMask has 8 and not 1, else white / power 0. Without it the secondary
@@ -1578,7 +1579,7 @@ pub fn runtime_directionals(profiles: &BTreeMap<String, VisualProfile>, ctx: &[C
     let mut out = Vec::with_capacity(slots.len());
     for (i, name) in slots.iter().enumerate() {
         let (mut col, mut pow, mut dif, mut spe, mut q) = ([0f64; 3], 0f64, 0f64, 0f64, [0f64; 4]);
-        let mut mask: Option<u32> = None;
+        let mut mask: Option<(f64, u32)> = None;
         let mut caster = false;
         for c in ctx {
             let l = &get(&c.profile)?.lights[i];
@@ -1593,9 +1594,12 @@ pub fn runtime_directionals(profiles: &BTreeMap<String, VisualProfile>, ctx: &[C
                 q[k] += c.w_b * l.orientation[k];
             }
             if !c.is_box {
-                need(mask.is_none_or(|m| m == l.light_mask), "lightMask differs between outdoor profiles (+0x34 source unresolved)")?;
-                mask = Some(l.light_mask);
-                caster |= l.shadow_caster;
+                if mask.is_none_or(|(best_w, _)| c.w_b >= best_w) {
+                    mask = Some((c.w_b, l.light_mask));
+                }
+                if c.w_b > 0.0 {
+                    caster |= l.shadow_caster;
+                }
             }
         }
         let n = q.iter().map(|v| v * v).sum::<f64>().sqrt();
@@ -1616,7 +1620,7 @@ pub fn runtime_directionals(profiles: &BTreeMap<String, VisualProfile>, ctx: &[C
             power,
             diffuse: dif as f32,
             specular: spe as f32,
-            light_mask: mask.ok_or_else(|| bad("no outdoor context for the light mask"))?,
+            light_mask: mask.map(|(_, m)| m).ok_or_else(|| bad("no outdoor context for the light mask"))?,
             shadow_select: if caster { 0. } else { -1. },
             secondary_color,
             secondary_power,

@@ -425,6 +425,29 @@ struct TrackedFade {
     clip: Option<&'static str>,
 }
 
+/// Authentic vertical descent of Act V Worldstone Tyrael (`tyrael3`, class 521) after Baal's death:
+/// starts 300 classic vertical units (`300 * sqrt(6) / 24` HD units) above the chamber floor and descends
+/// at 2 classic vertical units per 25 Hz frame (`50 * sqrt(6) / 24` HD units/s) over 6.00 seconds.
+pub const TYRAEL_DESCENT_START_HEIGHT_HD: f32 = 30.618_622;
+pub const TYRAEL_DESCENT_SPEED_HD: f32 = 5.103_103_6;
+/// Maximum elapsed window after a confirmed live Baal death during which a freshly spawned `tyrael3`
+/// performs his sky-to-floor entrance descent.
+pub const TYRAEL_BAAL_DEATH_WINDOW_S: f64 = 60.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct UnitDescent {
+    started_at: f64,
+    start_height: f32,
+    speed: f32,
+}
+
+impl UnitDescent {
+    fn height_at(&self, now_s: f64) -> f32 {
+        let elapsed = (now_s - self.started_at).max(0.0) as f32;
+        (self.start_height - self.speed * elapsed).max(0.0)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Tracked {
     unit: WorldUnit,
@@ -463,6 +486,8 @@ struct Tracked {
     mount: Option<u64>,
     /// The last [`WorldUnitCommand::HitRefresh`] revision of this spawn.
     hit_refresh: Option<u64>,
+    /// Optional client-side vertical arrival descent (e.g. `tyrael3` flying down into Worldstone Chamber).
+    descent: Option<UnitDescent>,
 }
 
 /// A monster's drawn facing turns by the classic law, as the hero's (`heading64::Turn`).
@@ -680,6 +705,10 @@ impl Tracked {
         [u.ground_xz[0] + dx * travelled / distance, u.ground_xz[1] + dz * travelled / distance]
     }
 
+    fn descent_height(&self, now_s: f64) -> f32 {
+        self.descent.map_or(0.0, |d| d.height_at(now_s))
+    }
+
     fn facing_of(unit: &WorldUnit, kept: Option<f32>) -> Option<f32> {
         if unit.facing.is_some() {
             return unit.facing;
@@ -702,6 +731,8 @@ impl Tracked {
 #[derive(Clone, Debug, Default)]
 pub struct WorldUnits {
     units: std::collections::BTreeMap<u64, Tracked>,
+    /// Host timestamp of the most recent live Baal (`baalcrab` / `uberbaal`) DEATH transition in this world.
+    baal_death_at: Option<f64>,
 }
 
 impl WorldUnits {
@@ -712,6 +743,7 @@ impl WorldUnits {
             match c {
                 WorldUnitCommand::Reset => {
                     self.units.clear();
+                    self.baal_death_at = None;
                     out.resets += 1;
                 }
                 WorldUnitCommand::Spawn(unit) => {
@@ -730,6 +762,20 @@ impl WorldUnits {
                     }
                     let was_frozen = unit.frozen;
                     let frozen_clip_t = unit.frozen.then_some(0.0);
+                    let prev_descent = self.units.get(&key).and_then(|t| t.descent);
+                    let descent = prev_descent.or_else(|| {
+                        let is_tyrael3 = unit.monstats.eq_ignore_ascii_case("tyrael3");
+                        let after_baal = self.baal_death_at.is_some_and(|t| {
+                            let dt = now_s - t;
+                            (0.0..=TYRAEL_BAAL_DEATH_WINDOW_S).contains(&dt)
+                        });
+                        let live = !matches!(unit.monmode, 0 | 12);
+                        (is_tyrael3 && after_baal && live).then_some(UnitDescent {
+                            started_at: now_s,
+                            start_height: TYRAEL_DESCENT_START_HEIGHT_HD,
+                            speed: TYRAEL_DESCENT_SPEED_HD,
+                        })
+                    });
                     self.units.insert(key, Tracked {
                         unit,
                         facing,
@@ -750,6 +796,7 @@ impl WorldUnits {
                         state_frozen_clip_t: None,
                         mount: None,
                         hit_refresh: None,
+                        descent,
                     });
                     out.spawned += 1;
                 }
@@ -763,6 +810,10 @@ impl WorldUnits {
                         continue;
                     }
                     let restarted = (t.unit.monmode, t.unit.mode_token) != (unit.monmode, unit.mode_token);
+                    let baal_just_died = restarted
+                        && unit.monmode == 0
+                        && (unit.monstats.eq_ignore_ascii_case("baalcrab")
+                            || unit.monstats.eq_ignore_ascii_case("uberbaal"));
                     if let (true, false, Some(skill)) = (restarted, unit.frozen, unit.skill) {
                         crate::cast_shake::cast(&unit.monstats, skill);
                     }
@@ -800,6 +851,9 @@ impl WorldUnits {
                     t.moved_since = now_s;
                     if t.facing != old_facing {
                         t.turn_to(old_facing, now_s);
+                    }
+                    if baal_just_died {
+                        self.baal_death_at = Some(now_s);
                     }
                     out.updated += 1;
                 }
@@ -1029,7 +1083,14 @@ impl WorldUnits {
                     };
                     let unit = external_units::ExternalUnit {
                         monstats: u.monstats.clone(),
-                        pos: seat.unwrap_or_else(|| crate::unit_ray::feet(at, y)), // Drawn where the unit ray meets the floor
+                        pos: seat.unwrap_or_else(|| {
+                            // Compute the floor contact along the camera ray first, then apply arrival
+                            // flight altitude purely in world Y so Tyrael visibly descends from above
+                            // instead of shifting along the camera ray at a fixed screen pixel.
+                            let mut p = crate::unit_ray::feet(at, y);
+                            p[1] += t.descent_height(now_s);
+                            p
+                        }),
                         facing: match mount {
                             Some((_, m)) => m.drawn_facing(now_s).or(Some(facing)),
                             None => t.drawn_facing(now_s).or(Some(facing)), // The classic turn
@@ -1079,8 +1140,10 @@ impl WorldUnits {
         let t = self.units.get(&key)?;
         let at = t.ground_at(now_s);
         let y = ground(at[0], at[1])?;
+        let mut pos = crate::unit_ray::feet(at, y);
+        pos[1] += t.descent_height(now_s);
         let facing = t.drawn_facing(now_s).or(t.facing).unwrap_or(0.);
-        unit_overlay::OverlayPose::new(crate::unit_ray::feet(at, y), facing, true)
+        unit_overlay::OverlayPose::new(pos, facing, true)
     }
 }
 
@@ -1175,7 +1238,7 @@ pub struct LocalGroundLeg {
 
 // crates/world-host: moved from world_host::client::equip (both types live below the world host;
 // the orphan rule keeps the impl in this crate). Same gate as client.
-#[cfg(all(windows, feature = "map-viewer"))]
+#[cfg(feature = "map-viewer")]
 impl From<LocalGroundLeg> for crate::map_actor::GroundLegId {
     fn from(leg: LocalGroundLeg) -> Self {
         Self { player: leg.owner.player, placement_epoch: leg.owner.placement_epoch,
@@ -1514,7 +1577,7 @@ mod tests {
         };
         let key = jab.key().unwrap();
         let revision = |revision| HirelingJab { server_id: 1, generation: 2, revision };
-        let tracked = |unit: WorldUnit, jab| Tracked { unit, facing: None, mode_since: 0., mode_clip_base: 0., mode_rate_since: 0., attack_rate_pct: None, cast_rate_pct: None, moved_since: 0., jab, fade: None, held: Vec::new(), turn: None, frozen_clip_t: None, was_frozen: false, shattered_emitted: std::cell::Cell::new(false), state_flags: 0, state_frozen_clip_t: None, mount: None, hit_refresh: None };
+        let tracked = |unit: WorldUnit, jab| Tracked { unit, facing: None, mode_since: 0., mode_clip_base: 0., mode_rate_since: 0., attack_rate_pct: None, cast_rate_pct: None, moved_since: 0., jab, fade: None, held: Vec::new(), turn: None, frozen_clip_t: None, was_frozen: false, shattered_emitted: std::cell::Cell::new(false), state_flags: 0, state_frozen_clip_t: None, mount: None, hit_refresh: None, descent: None };
         assert_eq!(external_units::mode_from_monmode(11), None);
         assert_eq!(tracked(WorldUnit { monmode: 11, ..jab.clone() }, None).render_mode(), None);
         assert_eq!(tracked(unit(1, 2), Some(1)).render_mode(), Some(Mode::Neutral));
@@ -2061,5 +2124,78 @@ mod tests {
         w.stage(5.2, &ready, &flat, &mut store);
         let u = store.get(next_key).unwrap();
         assert!((u.clip_t - 0.2).abs() < 1e-5, "new spawn resets to 1x, got {}", u.clip_t);
+    }
+
+    #[test]
+    fn tyrael3_descends_from_above_only_after_live_baal_death() {
+        use WorldUnitCommand::{Reset, Spawn, Update};
+        let mut w = WorldUnits::default();
+        let mut store = external_units::ExternalUnits::default();
+        let ready = |_: &str, _: &str| KindReady::Ready;
+
+        let baal = WorldUnit {
+            server_id: 50,
+            generation: 1,
+            monstats: "baalcrab".into(),
+            entity_path: "data/hd/character/enemy/baalcrab.json".into(),
+            facing: Some(0.0),
+            monmode: 1,
+            mode_token: 0,
+            ..unit(50, 1)
+        };
+        let tyrael = WorldUnit {
+            server_id: 51,
+            generation: 1,
+            monstats: "tyrael3".into(),
+            entity_path: "data/hd/character/npc/tyrael3.json".into(),
+            facing: Some(0.0),
+            monmode: 1,
+            mode_token: 0,
+            ..unit(51, 1)
+        };
+        let tkey = tyrael.key().unwrap();
+        let floor_y = flat(tyrael.ground_xz[0], tyrael.ground_xz[1]).unwrap();
+
+        // 1. Live Baal spawns, dies at t=10.0, then Tyrael spawns at t=32.0 (22s later, as d2-server sends).
+        w.apply(vec![Spawn(baal.clone())], 1.0);
+        w.apply(vec![Update(WorldUnit { monmode: 0, mode_token: 1, ..baal.clone() })], 10.0);
+        w.apply(vec![Spawn(tyrael.clone())], 32.0);
+
+        w.stage(32.0, &ready, &flat, &mut store);
+        let p0 = store.get(tkey).unwrap().pos;
+        let expected_floor = crate::unit_ray::feet(tyrael.ground_xz, floor_y);
+        assert!(
+            (p0[0] - expected_floor[0]).abs() < 1e-4 && (p0[2] - expected_floor[2]).abs() < 1e-4,
+            "arrival descent must lift purely in world Y without camera-ray XZ shear: got {p0:?}, floor {expected_floor:?}"
+        );
+        let y0 = p0[1];
+        assert!(
+            (y0 - (floor_y + TYRAEL_DESCENT_START_HEIGHT_HD)).abs() < 1e-3,
+            "tyrael3 should spawn aloft at +{TYRAEL_DESCENT_START_HEIGHT_HD}, got {y0}"
+        );
+
+        w.stage(35.0, &ready, &flat, &mut store);
+        let y_mid = store.get(tkey).unwrap().pos[1];
+        assert!(
+            (y_mid - (floor_y + TYRAEL_DESCENT_START_HEIGHT_HD * 0.5)).abs() < 0.05,
+            "tyrael3 should be halfway down at +3.0s, got {y_mid}"
+        );
+        let overlay_mid = w.pose_any(tkey, 35.0, &flat).unwrap();
+        assert!((overlay_mid.at[1] - y_mid).abs() < 1e-3, "overlay pose tracks descending Tyrael");
+
+        // Duplicate Spawn packet mid-descent must NOT reset Tyrael back up into the sky.
+        w.apply(vec![Spawn(tyrael.clone())], 35.0);
+        w.stage(35.0, &ready, &flat, &mut store);
+        assert!((store.get(tkey).unwrap().pos[1] - y_mid).abs() < 1e-3);
+
+        w.stage(38.5, &ready, &flat, &mut store);
+        let y_landed = store.get(tkey).unwrap().pos[1];
+        assert!((y_landed - floor_y).abs() < 1e-3, "tyrael3 should rest on floor after 6s, got {y_landed}");
+
+        // 2. After Reset (or when entering a chamber with Baal already dead on Spawn), tyrael3 starts on the floor.
+        w.apply(vec![Reset, Spawn(WorldUnit { monmode: 12, ..baal }), Spawn(tyrael)], 100.0);
+        w.stage(100.0, &ready, &flat, &mut store);
+        let y_reenter = store.get(tkey).unwrap().pos[1];
+        assert!((y_reenter - floor_y).abs() < 1e-3, "re-entering already-cleared chamber spawns Tyrael on floor, got {y_reenter}");
     }
 }

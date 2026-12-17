@@ -25,3 +25,9 @@ default = []
 gpu = ["dep:wgpu", "d2r-ui/gpu"]
 # the movie sound on the default audio device
 device = ["d2r-audio/device"]
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["dx12"] }
+
+[target.'cfg(not(windows))'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["vulkan"] }

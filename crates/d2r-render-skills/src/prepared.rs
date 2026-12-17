@@ -106,7 +106,7 @@ pub fn start(repo: &std::path::Path) -> d2r_assets::Result<usize> {
 }
 
 /// Realm and connected hosts share one immutable installation for the process's mounted source.
-#[cfg(all(windows, feature = "map-viewer"))]
+#[cfg(feature = "map-viewer")]
 pub fn start_host(root: &std::path::Path) -> Result<usize, String> {
     use std::{path::PathBuf, sync::Mutex};
     static INSTALLED: Mutex<Option<(PathBuf, usize)>> = Mutex::new(None);

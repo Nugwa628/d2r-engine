@@ -29,3 +29,6 @@ d2r-audio = { path = "../d2r-audio" }
 [features]
 default = []
 gpu = ["dep:wgpu"]
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["dx12"] }

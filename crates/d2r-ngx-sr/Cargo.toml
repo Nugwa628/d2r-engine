@@ -20,6 +20,7 @@ serde_json.workspace = true
 d2r-ngx-nr = { path = "../d2r-ngx-nr" }
 
 [target.'cfg(windows)'.dependencies]
+wgpu = { workspace = true, features = ["dx12"] }
 windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_LibraryLoader", "Win32_Storage_FileSystem"] }
 
 [build-dependencies]
@@ -28,3 +29,6 @@ sha2.workspace = true
 [[bin]]
 name = "ngx-sr-probe"
 path = "src/bin/ngx-sr-probe.rs"
+
+[target.'cfg(not(windows))'.dependencies]
+wgpu = { workspace = true, features = ["vulkan"] }

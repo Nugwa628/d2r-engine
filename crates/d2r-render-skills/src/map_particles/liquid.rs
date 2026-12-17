@@ -830,7 +830,7 @@ impl Receiver {
             let mut totals = vine_trace::Totals::default();
             for d in draws {
                 let counts = r.pipeline.encode(pass, bindings, d);
-                #[cfg(all(test, windows, feature = "map-viewer"))]
+                #[cfg(all(test, feature = "map-viewer"))]
                 tests::ENCODED_DRAWS.with(|probe| {
                     if let Some(draws) = probe.borrow_mut().as_mut() {
                         draws.push((r.sources.at, counts.quads, counts.indices));
@@ -870,14 +870,14 @@ mod tests {
     use super::*;
 
     // Observe the actual draw_indexed return values only on the fixture thread.
-    #[cfg(all(windows, feature = "map-viewer"))]
+    #[cfg(feature = "map-viewer")]
     thread_local! {
         pub(super) static ENCODED_DRAWS: std::cell::RefCell<Option<Vec<((usize, usize), u32, u32)>>> =
             const { std::cell::RefCell::new(None) };
     }
 
     /// One isolated weighted pass. Zero light inputs exercise binding and submission only.
-    #[cfg(all(windows, feature = "map-viewer"))]
+    #[cfg(feature = "map-viewer")]
     #[test]
     #[ignore = "requires gpu_run, installed vine program, and the product shader translator"]
     fn installed_vine_liquid_submission() {

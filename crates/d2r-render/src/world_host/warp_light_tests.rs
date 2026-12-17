@@ -305,7 +305,7 @@ fn live_hover_survives_slow_frame_and_clears_immediately_on_leave() {
     reset_global_state();
 }
 
-#[cfg(all(windows, feature = "map-viewer"))]
+#[cfg(feature = "map-viewer")]
 #[test]
 #[ignore = "GPU: run under gpu_run with D2R_WARP_LIGHT_GPU=<installed root>|<out dir> and D2R_START_FROM=8"]
 fn den_hover_gpu_verify() {

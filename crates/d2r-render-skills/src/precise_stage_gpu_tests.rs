@@ -478,6 +478,7 @@ fn gpu_vulkan_carrier_separators() {
 /// HLSL text is independent of the HLSL shader model for this program.
 #[test]
 #[ignore = "requires D2R_PRECISE_VS under D2R_MAP_FIXTURE_ROOT"]
+#[cfg(windows)]
 fn cpu_dx12_plan_foliage_vs() {
     let (payload, _) = foliage_payload();
     let layout = PreciseLayout::from_payloads(&[&payload]).unwrap();
@@ -529,6 +530,7 @@ fn limits() -> wgpu::Limits {
 /// CPU dry run of the DX12 route on WARP (never a hardware result).
 #[test]
 #[ignore = "requires D2R_PRECISE_VS under D2R_MAP_FIXTURE_ROOT, D2R_PRECISE_FIXTURE and D2R_PRECISE_OUT"]
+#[cfg(windows)]
 fn warp_dx12_foliage_vs() {
     let owner = PreciseOwner::Dx12(dx12::Dx12PreciseOwner::open_with(wgpu::Features::empty(), limits(), wgpu::InstanceFlags::empty(), true, PreciseMode::Passthrough).unwrap());
     finish(run_backend(&owner, "warp-dx12"), "warp-dx12");
@@ -536,6 +538,7 @@ fn warp_dx12_foliage_vs() {
 
 #[test]
 #[ignore = "requires D2R_PRECISE_VS under D2R_MAP_FIXTURE_ROOT, D2R_PRECISE_FIXTURE and D2R_PRECISE_OUT"]
+#[cfg(windows)]
 fn gpu_dx12_foliage_vs() {
     let owner = PreciseOwner::Dx12(dx12::Dx12PreciseOwner::open(wgpu::Features::empty(), limits(), wgpu::InstanceFlags::empty(), PreciseMode::Passthrough).unwrap());
     finish(run_backend(&owner, "dx12"), "dx12");
@@ -625,6 +628,7 @@ fn gpu_vulkan_route_separators() {
 /// carries) reaches the DX12 DXIL route through `StagePayload` with its controls intact.
 #[test]
 #[ignore = "requires D2R_PRECISE_VS under D2R_MAP_FIXTURE_ROOT"]
+#[cfg(windows)]
 fn cpu_stage_payload_dx12_route() {
     let (payload, prepared) = foliage_payload();
     let controlled = shader::shader_payload::ShaderPayload::controlled(&prepared).unwrap();
@@ -1550,6 +1554,7 @@ fn naga_capture(owner: &PreciseOwner, case: &RawRouteCase) -> Vec<std::result::R
 
 /// DX12 against Vulkan for capture readbacks: depth and user outputs word by word; the SV_Position
 /// target (t0) separately for xyz and w (DX12 SV_Position.w = clip w, Vulkan FragCoord.w = 1/w).
+#[cfg(windows)]
 fn cross_backend(dx: &[std::result::Result<Readback, String>], vk: &[std::result::Result<Readback, String>]) -> Value {
     let rows: Vec<Value> = dx
         .iter()
@@ -1645,6 +1650,7 @@ fn vulkan_owners() -> (PreciseOwner, PreciseOwner) {
     let nir = VulkanPreciseOwner::open(&adapter, d("919 Vulkan naga-IR owner"), PreciseMode::NagaIr).unwrap();
     (PreciseOwner::Vulkan(pt), PreciseOwner::Vulkan(nir))
 }
+#[cfg(windows)]
 fn dx12_owners(warp: bool) -> (PreciseOwner, PreciseOwner) {
     let o = |mode| dx12::Dx12PreciseOwner::open_with(wgpu::Features::empty(), route_limits(), wgpu::InstanceFlags::empty(), warp, mode).unwrap();
     (PreciseOwner::Dx12(o(PreciseMode::Passthrough)), PreciseOwner::Dx12(o(PreciseMode::NagaIr)))
@@ -1709,6 +1715,7 @@ fn cpu_cases() {
 /// CPU dry run of the 919 comparison on the D3D12 WARP adapter (never a hardware result).
 #[test]
 #[ignore = "requires D2R_PRECISE_VS under D2R_MAP_FIXTURE_ROOT, D2R_PRECISE_FIXTURE and D2R_PRECISE_OUT"]
+#[cfg(windows)]
 fn warp_routes() {
     let (pt, nir) = dx12_owners(true);
     let r = run_backend_routes(pt, nir, "warp-dx12");
@@ -1718,6 +1725,7 @@ fn warp_routes() {
 /// GPU (one process, both backends): naga-IR route vs passthrough route.
 #[test]
 #[ignore = "requires D2R_PRECISE_VS under D2R_MAP_FIXTURE_ROOT, D2R_PRECISE_FIXTURE and D2R_PRECISE_OUT"]
+#[cfg(windows)]
 fn gpu_routes() {
     // DX12 first: a Vulkan device loss must not cost the DX12 half.
     let (pt, nir) = dx12_owners(false);
@@ -1739,4 +1747,13 @@ fn gpu_routes() {
     let cross = cross_backend(&load("dx12"), &load("vulkan"));
     println!("919 standard668 cross-backend {cross}");
     std::fs::write(out.join("GPU-standard668-cross.private.json"), serde_json::to_string_pretty(&json!({"visibility": "private", "publish": false, "draft": true, "standard668_vs_naga_ir_dx12_vs_vulkan": cross})).unwrap()).unwrap();
+}
+
+#[cfg(not(windows))]
+#[test]
+#[ignore = "requires D2R precise shader fixtures and Vulkan"]
+fn gpu_routes() {
+    let (pt, nir) = vulkan_owners();
+    let vk = run_backend_routes(pt, nir, "vulkan");
+    println!("919 all_identical vulkan={}", vk["all_identical"]);
 }

@@ -122,7 +122,7 @@ pub(crate) mod teeth;
 pub(crate) mod necro_curse;
 pub(crate) mod bind_oath;
 pub(crate) mod psychic_ward;
-#[cfg(all(windows, feature = "map-viewer"))]
+#[cfg(feature = "map-viewer")]
 pub(crate) mod sigils;
 mod life_tap;
 use aura::AuraPlan;

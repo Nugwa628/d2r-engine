@@ -213,7 +213,6 @@ impl Attachments {
     // These programs arrive after the initial catalogue was translated. The
     // streamer alone can simulate them and emit lights, but the GPU also needs
     // their records. Submit both attachments together, once per cached program.
-    #[cfg(windows)]
     pub(super) fn prepare_gpu(&mut self, scene: &mut super::super::Scene, projection: &[f32; 16]) {
         let gpu = &mut scene.p_gpu;
         if self.awaiting_batch {

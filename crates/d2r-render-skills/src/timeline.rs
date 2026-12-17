@@ -220,6 +220,7 @@ fn validation_ab(frame: u64) {
         return;
     };
     let on = (frame / n) % 2 == 0;
+    #[cfg(windows)]
     wgpu_hal::timing1253::set_validation_cuts_off1253(!on);
     push(frame, "validation_ab", on as i64, None);
 }
@@ -480,6 +481,7 @@ mod tests {
         assert!(super::particle_overlap());
     }
 
+    #[cfg(windows)]
     fn block<F: std::future::Future>(f: F) -> F::Output {
         use std::sync::Arc;
         use std::task::{Context, Poll, Wake, Waker};
@@ -622,6 +624,7 @@ struct Out { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> }
     /// the second pass. D3D12 WARP device (CPU).
     #[test]
     #[ignore = "D3D12 WARP device (CPU)"]
+    #[cfg(windows)]
     fn pass_tail_pixels_equal_two_lists_on_warp() {
         use wgpu::util::DeviceExt as _;
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -726,6 +729,7 @@ struct Out { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> }
     /// CBV addresses recorded per draw. D3D12 WARP device (CPU).
     #[test]
     #[ignore = "D3D12 WARP device (CPU)"]
+    #[cfg(windows)]
     fn native_dynamic_offsets_equal_replay_on_warp() {
         use wgpu::util::DeviceExt as _;
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -805,6 +809,7 @@ struct Out { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> }
     /// queue; the last encoder draws over it and copies it out. D3D12 WARP device (CPU).
     #[test]
     #[ignore = "D3D12 WARP device (CPU)"]
+    #[cfg(windows)]
     fn final_first_finish_order_pixels_on_warp() {
         use wgpu::util::DeviceExt as _;
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -881,6 +886,7 @@ struct Out { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> }
     /// snatch lock, which advances the snatch epoch). D3D12 WARP device (CPU).
     #[test]
     #[ignore = "D3D12 WARP device (CPU)"]
+    #[cfg(windows)]
     fn native_destroyed_buffer_still_fails_on_warp() {
         use wgpu::util::DeviceExt as _;
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();

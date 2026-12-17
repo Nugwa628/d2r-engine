@@ -61,7 +61,6 @@ pub mod isolate; // Sky and tower isolation cases (frontend-stage --isolate)
 pub mod capture; // The lobby captures (hero alone, with alpha)
 mod capture_schedule;
 mod members; // The lobby figurines' member looks, loaded after the open
-#[cfg(windows)]
 pub mod xr; // Harness-only VR hand layer, camera and fixed step
 
 /// `D2R_FE_PLAYER_LIGHT=1`: the front-end heroes take the player light set (mask 5) as in GPU runs 21 to 23.
@@ -1478,13 +1477,11 @@ pub struct Frame {
     pub drawn: [usize; 2],
 }
 
-#[cfg(windows)]
 struct StageScope {
     preload: fx::StagePreload,
     _host: crate::stage_policy::HostScope,
 }
 
-#[cfg(windows)]
 impl Drop for StageScope {
     fn drop(&mut self) {
         if let Err(e) = self.preload.finish() { eprintln!("stage FX retirement: {e}"); }
@@ -1512,7 +1509,6 @@ pub struct LobbyFrame {
 }
 
 /// The world host of the front-end stages: one scene, one source, every stage.
-#[cfg(windows)]
 pub struct FrontendScene {
     scene: Scene,
     src: Option<Source>,
@@ -1600,7 +1596,6 @@ fn prime_on() -> bool {
     std::env::var("D2R_FE_PRIME").map_or(true, |v| v != "0")
 }
 
-#[cfg(windows)]
 impl FrontendScene {
     /// Opens the device, the stage source and the scene (the client host's start steps, without a level plan).
     pub fn open(root: PathBuf, backend: &str, extent: [u32; 2], specs: &[StageSpec]) -> Result<Self, String> {

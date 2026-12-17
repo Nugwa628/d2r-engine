@@ -45,10 +45,10 @@ pub fn memory_hints_from(env: Option<&str>) -> wgpu::MemoryHints {
 /// unavailable on a device without it (moved from the viewer's `open_device`).
 pub const GHOSTLY_BLEND: wgpu::Features = wgpu::Features::FLOAT32_BLENDABLE;
 
-#[cfg(all(windows, feature = "map-scene", feature = "map-shadow", feature = "map-reflections", feature = "map-display"))]
+#[cfg(all(feature = "map-scene", feature = "map-shadow", feature = "map-reflections", feature = "map-display"))]
 pub use open::*;
 
-#[cfg(all(windows, feature = "map-scene", feature = "map-shadow", feature = "map-reflections", feature = "map-display"))]
+#[cfg(all(feature = "map-scene", feature = "map-shadow", feature = "map-reflections", feature = "map-display"))]
 mod open {
     use super::{limits, memory_hints, GHOSTLY_BLEND};
     use crate::map_display as md;
@@ -61,6 +61,7 @@ mod open {
     /// The opened world device. The client creates its window surface from `instance` and records its UI with
     /// `device` / `queue`: one device for the world and the UI.
     pub struct WorldDevice {
+        pub adapter: wgpu::Adapter,
         pub instance: wgpu::Instance,
         pub device: wgpu::Device,
         pub queue: wgpu::Queue,
@@ -92,20 +93,28 @@ mod open {
     ) -> Result<WorldDevice, String> {
         let features = required_features();
         let limits = limits();
-        let (instance, owner) = if backend == "vulkan" {
+        let (instance, adapter, owner) = if backend == "vulkan" {
             ps::VulkanPreciseOwner::require_support().map_err(|e| e.to_string())?;
             let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
             desc.backends = wgpu::Backends::VULKAN;
             let instance = wgpu::Instance::new(desc);
             let adapter = t::pollster_block(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None, apply_limit_buckets: false })).map_err(|e| e.to_string())?;
             let o = vulkan_owner(&adapter, wgpu::DeviceDescriptor { label: Some(vulkan_label), required_features: features | (adapter.features() & GHOSTLY_BLEND), required_limits: limits, memory_hints: memory_hints(), ..Default::default() })?;
-            (instance, ps::PreciseOwner::Vulkan(o))
+            (instance, adapter, ps::PreciseOwner::Vulkan(o))
         } else {
-            let o = ps::dx12::Dx12PreciseOwner::open_with_memory(features | GHOSTLY_BLEND, limits, crate::timeline::instance_flags(), warp, /* bundles HOOK cut 5 */ ps::PreciseMode::NagaIr, memory_hints()).map_err(|e| e.to_string())?;
-            (o.instance.clone(), ps::PreciseOwner::Dx12(o))
+            #[cfg(not(windows))]
+            {
+                let _ = warp;
+                return Err(format!("unsupported world backend {backend:?}, expected vulkan"));
+            }
+            #[cfg(windows)]
+            {
+                let o = ps::dx12::Dx12PreciseOwner::open_with_memory(features | GHOSTLY_BLEND, limits, crate::timeline::instance_flags(), warp, /* bundles HOOK cut 5 */ ps::PreciseMode::NagaIr, memory_hints()).map_err(|e| e.to_string())?;
+                (o.instance.clone(), o.adapter.clone(), ps::PreciseOwner::Dx12(o))
+            }
         };
         let (device, queue, info) = (owner.device().clone(), owner.queue().clone(), owner.adapter_info().clone());
-        Ok(WorldDevice { instance, device, queue, info, owner: Arc::new(owner) })
+        Ok(WorldDevice { instance, adapter, device, queue, info, owner: Arc::new(owner) })
     }
 }
 

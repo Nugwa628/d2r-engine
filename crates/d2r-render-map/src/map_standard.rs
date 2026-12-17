@@ -1013,6 +1013,15 @@ struct ThresholdPipelineCache {
 #[cfg(feature = "iridia-adapter")]
 static THRESHOLD_PIPELINE_CACHE: std::sync::Mutex<Option<ThresholdPipelineCache>> = std::sync::Mutex::new(None);
 
+#[cfg(feature = "iridia-adapter")]
+struct PrimaryThresholdPipelineCache {
+    device: wgpu::Device,
+    entries: Vec<(crate::standard_translate::StandardVariant, Arc<StandardPipeline>)>,
+}
+
+#[cfg(feature = "iridia-adapter")]
+static PRIMARY_THRESHOLD_PIPELINE_CACHE: std::sync::Mutex<Option<PrimaryThresholdPipelineCache>> = std::sync::Mutex::new(None);
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct StandardPipelineKey {
     vertex_sha256: String,
@@ -1070,6 +1079,10 @@ pub fn release_pipeline_cache() -> usize {
     if let Ok(mut slot) = THRESHOLD_PIPELINE_CACHE.lock() {
         released += slot.take().map_or(0, |c| c.entries.len());
     }
+    #[cfg(feature = "iridia-adapter")]
+    if let Ok(mut slot) = PRIMARY_THRESHOLD_PIPELINE_CACHE.lock() {
+        released += slot.take().map_or(0, |c| c.entries.len());
+    }
     released
 }
 
@@ -1121,6 +1134,40 @@ pub fn threshold_pipeline(
             return Ok(Arc::clone(hit));
         }
         cache.entries.push((variant, alpha_threshold, Arc::clone(&built)));
+    }
+    Ok(built)
+}
+
+/// Device-cached opaque primary alpha-threshold `StandardPipeline` (`ALPHA_THRESHOLD = 1`,
+/// discarding `albedo.a < cb4[0].x` with static per-draw `CB4`) matching `pipeline`'s shadow/decal variant.
+#[cfg(feature = "iridia-adapter")]
+pub fn primary_threshold_pipeline(
+    device: &wgpu::Device,
+    pipeline: &StandardPipeline,
+) -> Result<Arc<StandardPipeline>> {
+    let variant = pipeline.variant();
+    {
+        let guard = PRIMARY_THRESHOLD_PIPELINE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, hit)) = guard
+            .as_ref()
+            .filter(|c| c.device == *device)
+            .and_then(|c| c.entries.iter().find(|(v, _)| *v == variant))
+        {
+            return Ok(Arc::clone(hit));
+        }
+    }
+    let built = crate::standard_translate::threshold_program(1, variant)
+        .and_then(|(prog, _)| StandardPipeline::new_on(device, &prog, false).map(Arc::new).map_err(|e| e.to_string()))
+        .map_err(bad)?;
+    let mut guard = PRIMARY_THRESHOLD_PIPELINE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_none_or(|c| c.device != *device) {
+        *guard = Some(PrimaryThresholdPipelineCache { device: device.clone(), entries: Vec::new() });
+    }
+    if let Some(cache) = guard.as_mut() {
+        if let Some((_, hit)) = cache.entries.iter().find(|(v, _)| *v == variant) {
+            return Ok(Arc::clone(hit));
+        }
+        cache.entries.push((variant, Arc::clone(&built)));
     }
     Ok(built)
 }

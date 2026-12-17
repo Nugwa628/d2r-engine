@@ -156,6 +156,30 @@ pub fn sync_global_missile_vortices(active: &[(u64, u32, [f32; 3])], dt: f32) {
     with_global_world_mut(|w| w.sync_active_missile_vortices(active, dt));
 }
 
+/// Synchronizes all active live travelling missile vortices keyed by
+/// `(missile_serial, caster_id, skill_id, live_world_pos)` so each Tornado/Twister missile
+/// holds an exclusive [`GrabOwner::MissileVortex`] identity.
+pub fn sync_global_missile_vortices_with_caster(
+    active: &[(u64, u32, u32, [f32; 3])],
+    dt: f32,
+) {
+    if !is_enabled() {
+        return;
+    }
+    with_global_world_mut(|w| w.sync_active_missile_vortices_with_caster(active, dt));
+}
+
+/// Updates the active generated-plan origin offset in HD coordinates (`plan_origin_tiles * hd_per_tile`)
+/// so authoritative act-space server coordinates convert cleanly into plan-HD world coordinates.
+pub fn set_global_plan_origin_hd(origin_hd: [f32; 2]) {
+    with_global_world_mut(|w| w.set_plan_origin_hd(origin_hd));
+}
+
+/// Converts act-space HD ground coordinates `[x, z]` into the active plan-HD frame.
+pub fn act_hd_to_plan_hd(act_hd: [f32; 2]) -> [f32; 2] {
+    with_global_world(|w| w.act_hd_to_plan_hd(act_hd))
+}
+
 /// Immediately clears a sustained caster-anchored vortex `(owner_unit, skill_id)` on the global bus.
 pub fn clear_global_sustained_vortex(owner_unit: u32, skill_id: u32) {
     if !is_enabled() {
@@ -225,6 +249,36 @@ pub fn apply_server_corpse_landing(unit_id: u64, world_x: f32, world_y: f32) -> 
         return false;
     }
     with_global_world_mut(|w| w.apply_server_corpse_landing(unit_id, world_x, world_y))
+}
+
+/// Locks exclusive [`GrabOwner`] attachment on a ragdoll corpse in response to an authoritative
+/// S2C `0xEC` `CorpseGrab` (`0x01`) broadcast and marks it airborne (unclickable while carried).
+pub fn apply_server_corpse_grab(
+    corpse_id: u64,
+    caster_id: u32,
+    skill_id: u16,
+    missile_id: u32,
+) -> bool {
+    if !is_enabled() {
+        return false;
+    }
+    with_global_world_mut(|w| {
+        w.apply_server_corpse_grab(corpse_id, caster_id, skill_id, missile_id)
+    })
+}
+
+/// Triggers a synchronized blast launch on a ragdoll corpse in response to an authoritative
+/// S2C `0xEC` `CorpseLaunch` (`0x02`) broadcast and marks it airborne.
+pub fn apply_server_corpse_launch(
+    corpse_id: u64,
+    origin_x: f32,
+    origin_y: f32,
+    skill_id: u16,
+) -> bool {
+    if !is_enabled() {
+        return false;
+    }
+    with_global_world_mut(|w| w.apply_server_corpse_launch(corpse_id, origin_x, origin_y, skill_id))
 }
 
 /// Alias for [`PhysicsWorld`] for callers referring to the presentation ragdoll world.
@@ -411,6 +465,30 @@ impl ImpulseEvent {
     }
 }
 
+/// Exclusive vortex grab owner attached to a ragdoll corpse while carried by a skill effect.
+///
+/// While a corpse holds `Some(GrabOwner)`, only that exact caster skill or specific missile
+/// applies orbital/carry forces to it; no other Tornado, Whirlwind, or Hurricane may steal it
+/// until the owning skill/missile ends or the server releases/lands the corpse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GrabOwner {
+    /// Caster-centered sustained vortex (Hurricane `250`, Whirlwind `151`).
+    CasterVortex { caster_id: u32, skill_id: u32 },
+    /// Specific travelling missile vortex (Tornado `245`, Twister `240`).
+    MissileVortex {
+        caster_id: u32,
+        skill_id: u32,
+        missile_id: u32,
+    },
+}
+
+/// Hurricane (`250`) visual wind/debris ring angular speed in radians/s.
+///
+/// Matches `d2r-render-skills` Hurricane `CltDoFn60` orbit (`Vel = 18`, stored velocity
+/// `(18 << 8) * 75 / 100 = 3456`, `0.84375` subtiles per 25 Hz tick = `21.09375` subtiles/s
+/// around the 7–8 subtile debris ring -> `~2.85 rad/s` in the `(d.z, 0, -d.x)` direction).
+pub const HURRICANE_ORBIT_OMEGA_RAD_S: f32 = 2.85;
+
 /// Continuous tangential swirl + inward pull + upward lift vortex field
 /// (Whirlwind, Hurricane, Tornado, Twister, Abyss, Blessed Hammer).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -441,6 +519,12 @@ pub struct VortexField {
     /// Optional originating D2 skill ID (`151` Whirlwind, `250` Hurricane, etc.) for sustained refresh.
     #[serde(default)]
     pub skill_id: Option<u32>,
+    /// Optional unique missile ID for travelling missile vortices (`245` Tornado, `240` Twister).
+    #[serde(default)]
+    pub missile_id: Option<u32>,
+    /// Optional authoritative server missile GUID bridged onto a live client-tracked missile vortex.
+    #[serde(default)]
+    pub server_missile_id: Option<u32>,
 }
 
 impl VortexField {
@@ -454,6 +538,64 @@ impl VortexField {
             && self.upward_lift.is_finite()
             && self.remaining_s.is_finite()
             && self.remaining_s > 0.0
+    }
+
+    /// Returns the exclusive [`GrabOwner`] identity for this vortex if it grabs and carries corpses.
+    ///
+    /// Outward-push fields (e.g. Blessed Hammer with `inward_pull < 0.0`) nudge corpses without
+    /// grabbing exclusive ownership.
+    pub fn grab_owner(&self) -> Option<GrabOwner> {
+        if self.inward_pull < 0.0 {
+            return None;
+        }
+        if let Some(missile_id) = self.missile_id {
+            return Some(GrabOwner::MissileVortex {
+                caster_id: self.owner_unit.unwrap_or(0),
+                skill_id: self.skill_id.unwrap_or(0),
+                missile_id,
+            });
+        }
+        if let (Some(caster_id), Some(skill_id)) = (self.owner_unit, self.skill_id) {
+            return Some(GrabOwner::CasterVortex {
+                caster_id,
+                skill_id,
+            });
+        }
+        self.skill_id.map(|skill_id| GrabOwner::MissileVortex {
+            caster_id: 0,
+            skill_id,
+            missile_id: (self.id as u32).max(1),
+        })
+    }
+
+    /// Returns `true` when this vortex matches an active [`GrabOwner`] attachment.
+    pub fn matches_grab_owner(&self, owner: GrabOwner) -> bool {
+        if self.remaining_s <= 0.0 || self.inward_pull < 0.0 {
+            return false;
+        }
+        if self.grab_owner() == Some(owner) {
+            return true;
+        }
+        match owner {
+            GrabOwner::CasterVortex {
+                caster_id,
+                skill_id,
+            } => {
+                self.missile_id.is_none()
+                    && self.owner_unit == Some(caster_id)
+                    && self.skill_id == Some(skill_id)
+            }
+            GrabOwner::MissileVortex {
+                caster_id,
+                skill_id,
+                missile_id,
+            } => {
+                self.skill_id == Some(skill_id)
+                    && (self.missile_id == Some(missile_id)
+                        || self.server_missile_id == Some(missile_id))
+                    && (caster_id == 0 || self.owner_unit.unwrap_or(0) == 0 || self.owner_unit == Some(caster_id))
+            }
+        }
     }
 }
 
@@ -710,6 +852,10 @@ pub struct SkeletonRagdoll {
     vortex_phase: f32,
     local_spine_axis: Vec3,
     just_launched: bool,
+    grab_owner: Option<GrabOwner>,
+    grab_locked_by_server: bool,
+    was_vortex_carried: bool,
+    post_land_cooldown_s: f32,
 }
 
 impl SkeletonRagdoll {
@@ -985,6 +1131,10 @@ impl SkeletonRagdoll {
             vortex_phase,
             local_spine_axis,
             just_launched: lift > 1.0,
+            grab_owner: None,
+            grab_locked_by_server: false,
+            was_vortex_carried: false,
+            post_land_cooldown_s: 0.0,
         };
         ragdoll.update_fk();
         ragdoll
@@ -1041,6 +1191,47 @@ impl SkeletonRagdoll {
         self.airborne
     }
 
+    /// Returns the exclusive [`GrabOwner`] currently carrying this corpse, if any.
+    pub fn grab_owner(&self) -> Option<GrabOwner> {
+        self.grab_owner
+    }
+
+    /// Locks exclusive [`GrabOwner`] attachment on this corpse from an authoritative server
+    /// `0xEC` `CorpseGrab` (`0x01`) notice and marks it airborne (unclickable while carried).
+    pub fn apply_server_grab(&mut self, owner: GrabOwner) {
+        self.grab_owner = Some(owner);
+        self.grab_locked_by_server = true;
+        self.was_vortex_carried = true;
+        self.post_land_cooldown_s = 0.0;
+        self.airborne = true;
+        self.airborne_hold_s = 0.0;
+        self.landing_target = None;
+        self.sleeping = false;
+        self.low_energy_time = 0.0;
+        self.just_launched = true;
+        self.com.y += 0.16;
+        self.vel.y = self.vel.y.max(5.0);
+    }
+
+    /// Releases any active [`GrabOwner`] attachment cleanly, clamping extreme orbital speed
+    /// so the corpse inherits natural tangential fling velocity and arcs smoothly to the ground.
+    fn release_grab(&mut self) {
+        if self.grab_owner.is_none() {
+            return;
+        }
+        self.grab_owner = None;
+        self.grab_locked_by_server = false;
+        let horiz = Vec3::new(self.vel.x, 0.0, self.vel.z);
+        let hlen = horiz.length();
+        const MAX_RELEASE_HORIZ: f32 = 22.0;
+        if hlen > MAX_RELEASE_HORIZ && hlen.is_finite() {
+            let s = MAX_RELEASE_HORIZ / hlen;
+            self.vel.x *= s;
+            self.vel.z *= s;
+        }
+        self.vel.y = self.vel.y.clamp(-14.0, 11.0);
+    }
+
     /// Marks the corpse airborne in response to an authoritative server transport event
     /// (`impulse_kind`: `1 = Whirlwind`, `2 = Tornado`, `3 = Blast`; `flight_ticks` in 25 Hz ticks).
     pub fn mark_airborne(&mut self, impulse_kind: u8, flight_ticks: u16) {
@@ -1063,12 +1254,16 @@ impl SkeletonRagdoll {
     }
 
     /// Updates the authoritative corpse landing coordinates `(world_x, world_y)` (XZ ground plane),
-    /// initiates smooth bone-preserving convergence onto the landing tile, and marks the corpse
-    /// grounded and targetable immediately.
+    /// releases any exclusive grab ownership, initiates smooth bone-preserving convergence onto
+    /// the landing tile, and marks the corpse grounded and targetable immediately.
     pub fn apply_server_landing(&mut self, world_x: f32, world_y: f32) {
         if !world_x.is_finite() || !world_y.is_finite() {
             return;
         }
+        self.grab_owner = None;
+        self.grab_locked_by_server = false;
+        self.was_vortex_carried = false;
+        self.post_land_cooldown_s = 0.75;
         self.server_anchor.x = world_x;
         self.server_anchor.z = world_y;
         self.landing_target = Some([world_x, world_y]);
@@ -1146,7 +1341,7 @@ impl SkeletonRagdoll {
 
     /// Wakes the ragdoll immediately and applies an instant strictly radial (or directional) launch.
     pub fn apply_impulse(&mut self, event: &ImpulseEvent, impulse_scale: f32, _nominal_dt: f32) {
-        if !event.is_valid() || impulse_scale <= 0.0 {
+        if !event.is_valid() || impulse_scale <= 0.0 || self.grab_owner.is_some() {
             return;
         }
         let origin = Vec3::from(event.origin);
@@ -1239,26 +1434,85 @@ impl SkeletonRagdoll {
         }
         let dt = dt.min(0.05);
         self.age_s += dt;
+        if self.post_land_cooldown_s > 0.0 {
+            self.post_land_cooldown_s = (self.post_land_cooldown_s - dt).max(0.0);
+        }
+
+        // Reconcile exclusive GrabOwner against currently active vortices:
+        // - If already grabbed, ONLY the owning vortex may act on this corpse (never stolen!).
+        // - If the owning vortex has expired/ended locally, release cleanly with tangential fling.
+        // - If ungrabbed (and not converging to a server landing), acquire the nearest overlapping
+        //   grabbing vortex exclusively.
+        let mut active_grab_vortex_idx: Option<usize> = None;
+        if let Some(owner) = self.grab_owner {
+            if let Some(idx) = vortices.iter().position(|v| v.matches_grab_owner(owner)) {
+                active_grab_vortex_idx = Some(idx);
+                if self.sleeping {
+                    self.sleeping = false;
+                    self.low_energy_time = 0.0;
+                    self.com.y += 0.16;
+                    self.vel.y = self.vel.y.max(4.5);
+                    self.airborne = true;
+                    self.just_launched = true;
+                }
+            } else if !self.grab_locked_by_server {
+                self.release_grab();
+            }
+        }
+        if self.grab_owner.is_none()
+            && self.landing_target.is_none()
+            && self.post_land_cooldown_s <= 0.0
+        {
+            let com = self.com;
+            let mut best: Option<(usize, f32, GrabOwner)> = None;
+            for (idx, v) in vortices.iter().enumerate() {
+                let Some(owner) = v.grab_owner() else {
+                    continue;
+                };
+                if v.remaining_s <= 0.0 {
+                    continue;
+                }
+                let d_xz = (com.x - v.origin[0]).hypot(com.z - v.origin[2]);
+                let capture_r = v.radius + self.bound_radius * 0.65;
+                if d_xz.is_finite() && d_xz <= capture_r && best.is_none_or(|b| d_xz < b.1) {
+                    best = Some((idx, d_xz, owner));
+                }
+            }
+            if let Some((idx, _, owner)) = best {
+                self.grab_owner = Some(owner);
+                self.was_vortex_carried = true;
+                active_grab_vortex_idx = Some(idx);
+                self.airborne = true;
+                if self.sleeping {
+                    self.sleeping = false;
+                    self.low_energy_time = 0.0;
+                    self.com.y += 0.16;
+                    self.vel.y = self.vel.y.max(4.5);
+                    self.just_launched = true;
+                }
+            }
+        }
 
         // Check wake triggers for sleeping ragdolls so idle corpses stay zero-cost.
         if self.sleeping {
             let com = self.com;
-            let vortex_hits = vortices.iter().any(|v| {
-                let d_xz = (com.x - v.origin[0]).hypot(com.z - v.origin[2]);
-                v.remaining_s > 0.0 && d_xz <= v.radius + self.bound_radius * 0.75
+            let non_grab_vortex_hits = vortices.iter().any(|v| {
+                v.grab_owner().is_none()
+                    && v.remaining_s > 0.0
+                    && (com.x - v.origin[0]).hypot(com.z - v.origin[2])
+                        <= v.radius + self.bound_radius * 0.75
             });
             let hero_hits = hero_push.is_some_and(|(hpos, hvel)| {
                 hvel.length_squared() > 1.0
                     && Vec3::new(com.x - hpos.x, 0.0, com.z - hpos.z).length()
                         <= 2.2 + self.bound_radius * 0.6
             });
-            if !vortex_hits && !hero_hits {
+            if !non_grab_vortex_hits && !hero_hits && self.grab_owner.is_none() {
                 return;
             }
             self.sleeping = false;
             self.low_energy_time = 0.0;
-            if vortex_hits {
-                // Immediate unstick nudge when a Tornado / Whirlwind / Hurricane sweeps over a sleeping corpse.
+            if non_grab_vortex_hits {
                 self.com.y += 0.16;
                 self.vel.y = self.vel.y.max(4.5);
                 self.airborne = true;
@@ -1270,7 +1524,14 @@ impl SkeletonRagdoll {
         let sub_dt = dt / (substeps as f32);
 
         for _ in 0..substeps {
-            self.step_substep(sub_dt, terrain, vortices, hero_push, config);
+            self.step_substep(
+                sub_dt,
+                terrain,
+                vortices,
+                active_grab_vortex_idx,
+                hero_push,
+                config,
+            );
         }
 
         self.update_fk();
@@ -1296,6 +1557,7 @@ impl SkeletonRagdoll {
         dt: f32,
         terrain: &dyn TerrainQuery,
         vortices: &[VortexField],
+        active_grab_vortex_idx: Option<usize>,
         hero_push: Option<(Vec3, Vec3)>,
         config: &PhysicsConfig,
     ) {
@@ -1305,7 +1567,10 @@ impl SkeletonRagdoll {
         let mut in_vortex = false;
         let mut vortex_lifting = false;
 
-        for v in vortices {
+        if let Some(idx) = active_grab_vortex_idx
+            && let Some(v) = vortices.get(idx)
+        {
+            // Exclusive GrabOwner: ONLY the owning vortex drives this corpse!
             let (va, vt, captured) = eval_vortex_body_forces(
                 self.com,
                 self.vel,
@@ -1314,6 +1579,7 @@ impl SkeletonRagdoll {
                 self.age_s,
                 self.vortex_phase,
                 self.bound_radius,
+                true,
             );
             if captured {
                 in_vortex = true;
@@ -1323,8 +1589,35 @@ impl SkeletonRagdoll {
                 accel += va;
                 torque += vt;
             }
+        } else if self.grab_owner.is_none() {
+            // Only non-grabbing fields (e.g. Blessed Hammer outward swirl) act on ungrabbed corpses.
+            for v in vortices {
+                if v.grab_owner().is_some() {
+                    continue;
+                }
+                let (va, vt, captured) = eval_vortex_body_forces(
+                    self.com,
+                    self.vel,
+                    v,
+                    config.impulse_scale,
+                    self.age_s,
+                    self.vortex_phase,
+                    self.bound_radius,
+                    false,
+                );
+                if captured {
+                    in_vortex = true;
+                    if v.upward_lift > 1.0 {
+                        vortex_lifting = true;
+                    }
+                    accel += va;
+                    torque += vt;
+                }
+            }
         }
-        if let Some((hpos, hvel)) = hero_push {
+        if self.grab_owner.is_none()
+            && let Some((hpos, hvel)) = hero_push
+        {
             accel += eval_hero_push_accel(self.com, hpos, hvel) * config.impulse_scale;
         }
 
@@ -1468,20 +1761,30 @@ impl SkeletonRagdoll {
         self.just_launched = false;
 
         // Clamp maximum horizontal drift from the server-authoritative corpse tile cleanly.
-        let delta_xz = Vec3::new(
-            self.com.x - self.server_anchor.x,
-            0.0,
-            self.com.z - self.server_anchor.z,
-        );
-        let dist_xz = delta_xz.length();
-        if dist_xz > config.max_corpse_drift_hd && dist_xz.is_finite() {
-            let clamped = delta_xz * (config.max_corpse_drift_hd / dist_xz);
-            self.com.x = self.server_anchor.x + clamped.x;
-            self.com.z = self.server_anchor.z + clamped.z;
-            let out_n = delta_xz / dist_xz;
-            let v_out = self.vel.dot(out_n);
-            if v_out > 0.0 {
-                self.vel -= out_n * v_out;
+        // While actively carried by an exclusive GrabOwner vortex, allow free travel with the
+        // owning Tornado/Hurricane/Whirlwind; after release, allow generous landing distance so
+        // carried corpses settle naturally where they land instead of snapping back.
+        if self.grab_owner.is_none() {
+            let max_drift = if self.was_vortex_carried {
+                config.max_corpse_drift_hd.max(64.0)
+            } else {
+                config.max_corpse_drift_hd
+            };
+            let delta_xz = Vec3::new(
+                self.com.x - self.server_anchor.x,
+                0.0,
+                self.com.z - self.server_anchor.z,
+            );
+            let dist_xz = delta_xz.length();
+            if dist_xz > max_drift && dist_xz.is_finite() {
+                let clamped = delta_xz * (max_drift / dist_xz);
+                self.com.x = self.server_anchor.x + clamped.x;
+                self.com.z = self.server_anchor.z + clamped.z;
+                let out_n = delta_xz / dist_xz;
+                let v_out = self.vel.dot(out_n);
+                if v_out > 0.0 {
+                    self.vel -= out_n * v_out;
+                }
             }
         }
 
@@ -1495,6 +1798,7 @@ impl SkeletonRagdoll {
             0.5 * self.vel.length_squared() + 0.25 * self.ang_vel.length_squared() + 0.02 * limb_energy;
         let grounded_near_floor = max_pen > 0.0 || self.min_body_clearance(terrain) < 0.35;
         if !in_vortex
+            && self.grab_owner.is_none()
             && grounded_near_floor
             && self.landing_target.is_none()
             && energy < config.sleep_energy_threshold
@@ -1601,6 +1905,10 @@ impl SkeletonRagdoll {
             return;
         }
 
+        if self.grab_owner.is_some() {
+            self.airborne = true;
+            return;
+        }
         if self.airborne_hold_s > 0.0 {
             self.airborne_hold_s = (self.airborne_hold_s - dt).max(0.0);
             self.airborne = true;
@@ -1743,7 +2051,8 @@ fn estimate_wall_normal(prev: Vec3, cur: Vec3, terrain: &dyn TerrainQuery) -> Ve
 }
 
 /// Evaluates orbital swirl, centripetal funnel confinement, funnel travel entrainment,
-/// vertical suction (`y = 2.0..9.5 HD`), and tumble torque for a 6-DOF ragdoll corpse inside `v`.
+/// vertical suction, and tumble torque for a 6-DOF ragdoll corpse inside `v`.
+#[allow(clippy::too_many_arguments)]
 fn eval_vortex_body_forces(
     com: Vec3,
     vel: Vec3,
@@ -1752,18 +2061,26 @@ fn eval_vortex_body_forces(
     age_s: f32,
     vortex_phase: f32,
     bound_radius: f32,
+    already_grabbed: bool,
 ) -> (Vec3, Vec3, bool) {
     let origin = Vec3::from(v.origin);
     let offset = com - origin;
     let horiz = Vec3::new(offset.x, 0.0, offset.z);
     let dist = horiz.length();
     let capture_radius = v.radius + bound_radius * 0.65;
-    if dist > capture_radius || !dist.is_finite() || impulse_scale <= 0.0 {
+    if !dist.is_finite() || impulse_scale <= 0.0 {
+        return (Vec3::ZERO, Vec3::ZERO, false);
+    }
+    if !already_grabbed && dist > capture_radius {
         return (Vec3::ZERO, Vec3::ZERO, false);
     }
 
-    let t = (dist / capture_radius).clamp(0.0, 1.0);
-    let core_factor = (1.0 - t).powf(0.5);
+    let t = (dist / capture_radius.max(0.5)).clamp(0.0, 1.0);
+    let core_factor = if already_grabbed {
+        1.0
+    } else {
+        (1.0 - t).powf(0.5)
+    };
     let radial = if dist > 1e-3 {
         horiz / dist
     } else {
@@ -1791,51 +2108,77 @@ fn eval_vortex_body_forces(
         return (swirl + push + lift, torque, true);
     }
 
-    // Orbit ring radius: Tornado/Twister tight core funnel vs Hurricane/Whirlwind wider ring.
-    let r_orbit = if v.owner_unit.is_some() {
-        (v.radius * 0.30).clamp(2.0, 3.8)
-    } else {
-        (v.radius * 0.22).clamp(1.3, 2.5)
+    let phase_frac = (vortex_phase / std::f32::consts::TAU).clamp(0.0, 1.0);
+    let (r_orbit, v_tan_target, target_y, k_tan, k_spring, k_damp, spin_scale) = match v.skill_id {
+        // Druid Hurricane (250): circle smoothly at Hurricane's exact visual wind/debris ring
+        // angular speed (~2.85 rad/s in the (d.z, 0, -d.x) = -tangent direction) at 6.4..8.6 HD
+        // radius and clear airborne height y = 2.5..5.5 HD.
+        Some(250) => {
+            let r = 6.4 + phase_frac * 2.2;
+            let v_t = -HURRICANE_ORBIT_OMEGA_RAD_S * r;
+            let wave = (age_s * 2.4 + vortex_phase).sin() * 0.5;
+            let ty = origin.y + (3.0 + phase_frac * 1.7 + wave).clamp(2.5, 5.5);
+            (r, v_t, ty, 12.0, 28.0, 9.0, 0.12)
+        }
+        // Druid Tornado (245) / Twister (240): tight, energetic funnel swirl tracking the
+        // specific travelling missile wherever it curves.
+        Some(245) | Some(240) => {
+            let r = 1.8 + phase_frac * 1.6;
+            let omega = if v.skill_id == Some(245) { 7.0 } else { 6.2 };
+            let v_t = (omega * r * scale_gain.clamp(0.85, 1.35)).clamp(12.0, 26.0);
+            let wave = (age_s * 3.4 + vortex_phase).sin() * 0.9;
+            let ty = origin.y + (3.4 + phase_frac * 3.0 + wave).clamp(2.6, 8.2);
+            (r, v_t, ty, 13.0, 44.0, 10.0, 0.18)
+        }
+        // Barbarian Whirlwind (151): tight swirl around the spinning Barbarian throughout the pass.
+        Some(151) => {
+            let r = 2.4 + phase_frac * 1.6;
+            let v_t = (7.4 * r * scale_gain.clamp(0.85, 1.3)).clamp(15.0, 26.0);
+            let wave = (age_s * 3.2 + vortex_phase).sin() * 0.55;
+            let ty = origin.y + (2.3 + phase_frac * 1.6 + wave).clamp(2.0, 4.8);
+            (r, v_t, ty, 12.0, 40.0, 9.5, 0.16)
+        }
+        // Generic inward vortices (Abyss 402, custom mod fields).
+        _ => {
+            let r = (v.radius * 0.28).clamp(2.0, 4.0);
+            let v_t = (v.swirl_strength * 0.42 * scale_gain).clamp(-26.0, 26.0);
+            let wave = (age_s * 3.4 + vortex_phase).sin() * 0.85;
+            let base_alt = (v.upward_lift * 0.145 * scale_gain).clamp(2.4, 6.2);
+            let ty = origin.y + (base_alt + wave).clamp(2.2, 8.2);
+            (r, v_t, ty, 10.0, 32.0, 8.5, 0.15)
+        }
     };
 
-    // 1. Tangential swirl velocity tracking (visible high-speed orbiting around the funnel!).
-    let v_tan_target =
-        (v.swirl_strength * 0.42 * scale_gain).clamp(-28.0, 28.0) * (0.55 + 0.45 * core_factor);
-    let a_tan = tangent * ((v_tan_target - v_tan) * 9.0 * (0.45 + 0.55 * core_factor));
+    // 1. Tangential orbital velocity tracking + gentle air-drag feedforward so steady-state
+    //    angular velocity matches the target orbit speed accurately.
+    let a_tan = tangent * ((v_tan_target - v_tan) * k_tan + v_tan_target * 0.92);
 
-    // 2. Centripetal + radial spring confinement so swirling corpses stay captured inside the
-    //    funnel instead of immediately flying out due to centrifugal acceleration (`v_tan^2 / r`).
+    // 2. Exact centripetal compensation + radial spring confinement onto `r_orbit` so carried
+    //    corpses circle cleanly without drifting outward or getting left behind on turns.
     let centripetal = (v_tan * v_tan) / dist.max(1.2);
-    let spring_in = (dist - r_orbit) * (v.inward_pull.max(14.0) * 1.25 * scale_gain);
-    let a_rad = -radial * ((centripetal * 0.95 + spring_in) * (0.5 + 0.5 * core_factor))
-        - radial * (v_rad * 7.0 * (0.45 + 0.55 * core_factor));
+    let spring_in = (dist - r_orbit) * k_spring;
+    let a_rad = -radial * (centripetal + spring_in) - radial * (v_rad * k_damp);
 
-    // 3. Funnel travel entrainment so corpses visibly travel along with a moving Tornado or Whirlwind.
-    let a_carry = if funnel_vel.length_squared() > 0.25 {
-        (funnel_vel - Vec3::new(vel.x, 0.0, vel.z)) * (2.6 * core_factor)
-    } else {
-        Vec3::ZERO
-    };
+    // 3. Funnel/caster travel feedforward so air damping never creates steady-state trail lag.
+    let a_carry = funnel_vel * 0.92;
 
-    // 4. Vertical updraft overcoming gravity across the full funnel radius (`y = 2.5..9.2 HD`).
+    // 4. Vertical updraft holding grabbed corpses cleanly aloft inside the target band.
     let a_up = if v.upward_lift > 0.0 {
-        let wave = (age_s * 3.4 + vortex_phase).sin() * 1.15;
-        let base_alt = (v.upward_lift * 0.145 * scale_gain).clamp(2.4, 6.8);
-        let target_y = origin.y + (base_alt * (0.55 + 0.45 * core_factor) + wave).clamp(2.2, 9.2);
         let height_err = target_y - com.y;
-        let raw_y = (34.0 + height_err * 18.0 - vel.y * 4.5) * (0.60 + 0.40 * core_factor);
-        Vec3::Y * raw_y.clamp(-18.0, 115.0)
+        let raw_y = 34.0 + height_err * 20.0 - vel.y * 5.0;
+        Vec3::Y * raw_y.clamp(-24.0, 125.0)
     } else {
         Vec3::ZERO
     };
 
-    // 5. Lively multi-axis aerodynamic tumble spin inside the funnel.
+    // 5. Lively multi-axis aerodynamic tumble spin inside the vortex.
+    let spin_sign = if v_tan_target < 0.0 { -1.0 } else { 1.0 };
     let spin_tilt = Vec3::new(
-        (age_s * 4.5 + vortex_phase).cos(),
-        1.6,
-        (age_s * 4.5 + vortex_phase).sin(),
+        (age_s * 4.2 + vortex_phase).cos(),
+        1.5 * spin_sign,
+        (age_s * 4.2 + vortex_phase).sin(),
     );
-    let torque = spin_tilt * (v.swirl_strength * 0.16 * core_factor * scale_gain);
+    let torque = spin_tilt * (v.swirl_strength.abs().max(24.0) * spin_scale * scale_gain);
 
     (a_tan + a_rad + a_carry + a_up, torque, true)
 }
@@ -2640,6 +2983,7 @@ pub struct PhysicsWorld {
     hero_pos: Option<Vec3>,
     hero_vel: Vec3,
     last_cast_origin: Option<(Vec3, f32)>,
+    plan_origin_hd: [f32; 2],
 }
 
 impl Default for PhysicsWorld {
@@ -2672,7 +3016,24 @@ impl PhysicsWorld {
             hero_pos: None,
             hero_vel: Vec3::ZERO,
             last_cast_origin: None,
+            plan_origin_hd: [0.0, 0.0],
         }
+    }
+
+    /// Sets the active generated-plan origin offset in HD coordinates (`plan_origin_tiles * hd_per_tile`)
+    /// so authoritative act-space server coordinates convert cleanly into plan-HD world coordinates.
+    pub fn set_plan_origin_hd(&mut self, origin_hd: [f32; 2]) {
+        if origin_hd.iter().all(|v| v.is_finite()) {
+            self.plan_origin_hd = origin_hd;
+        }
+    }
+
+    /// Converts act-space HD ground coordinates `[x, z]` into the active plan-HD frame.
+    pub fn act_hd_to_plan_hd(&self, act_hd: [f32; 2]) -> [f32; 2] {
+        [
+            act_hd[0] - self.plan_origin_hd[0],
+            act_hd[1] - self.plan_origin_hd[1],
+        ]
     }
 
     pub fn config(&self) -> &PhysicsConfig {
@@ -2748,13 +3109,15 @@ impl PhysicsWorld {
             return 0;
         }
         if field.id == 0 {
-            if let Some(owner) = field.owner_unit {
-                // Refresh an existing vortex owned by the same caster and skill if one is active.
-                if let Some(existing) = self
-                    .vortices
-                    .iter_mut()
-                    .find(|v| v.owner_unit == Some(owner) && v.skill_id == field.skill_id)
-                {
+            if let Some(owner) = field.owner_unit
+                && field.missile_id.is_none()
+            {
+                // Refresh an existing caster-anchored vortex owned by the same caster and skill.
+                if let Some(existing) = self.vortices.iter_mut().find(|v| {
+                    v.missile_id.is_none()
+                        && v.owner_unit == Some(owner)
+                        && v.skill_id == field.skill_id
+                }) {
                     existing.origin = field.origin;
                     existing.velocity = field.velocity;
                     existing.radius = field.radius;
@@ -2892,6 +3255,8 @@ impl PhysicsWorld {
                     remaining_s: duration_s,
                     owner_unit: if travel_speed == 0.0 { caster_unit } else { None },
                     skill_id: Some(skill_id),
+                    missile_id: None,
+                    server_missile_id: None,
                 });
             }
         }
@@ -2929,11 +3294,11 @@ impl PhysicsWorld {
         if !d2r_assets::skill_identity::retail(skill_id) || !origin.iter().all(|v| v.is_finite()) {
             return;
         }
-        if let Some(existing) = self
-            .vortices
-            .iter_mut()
-            .find(|v| v.owner_unit == Some(owner_unit) && v.skill_id == Some(skill_id))
-        {
+        if let Some(existing) = self.vortices.iter_mut().find(|v| {
+            v.missile_id.is_none()
+                && v.owner_unit == Some(owner_unit)
+                && v.skill_id == Some(skill_id)
+        }) {
             existing.origin = origin;
             if let Some(&vel) = self.caster_velocities.get(&owner_unit) {
                 existing.velocity = vel.to_array();
@@ -2972,6 +3337,8 @@ impl PhysicsWorld {
             remaining_s: SUSTAINED_VORTEX_KEEPALIVE_S,
             owner_unit: Some(owner_unit),
             skill_id: Some(skill_id),
+            missile_id: None,
+            server_missile_id: None,
         });
     }
 
@@ -2991,8 +3358,11 @@ impl PhysicsWorld {
         }
         for &(owner_unit, skill_id) in &self.active_sustained_vortices {
             if !next_active.contains(&(owner_unit, skill_id)) {
-                self.vortices
-                    .retain(|v| !(v.owner_unit == Some(owner_unit) && v.skill_id == Some(skill_id)));
+                self.vortices.retain(|v| {
+                    !(v.missile_id.is_none()
+                        && v.owner_unit == Some(owner_unit)
+                        && v.skill_id == Some(skill_id))
+                });
             }
         }
         self.active_sustained_vortices = next_active;
@@ -3010,8 +3380,11 @@ impl PhysicsWorld {
             self.active_sustained_vortices.insert((owner_unit, skill_id));
             self.refresh_sustained_vortex(owner_unit, skill_id, origin);
         } else if self.active_sustained_vortices.remove(&(owner_unit, skill_id)) {
-            self.vortices
-                .retain(|v| !(v.owner_unit == Some(owner_unit) && v.skill_id == Some(skill_id)));
+            self.vortices.retain(|v| {
+                !(v.missile_id.is_none()
+                    && v.owner_unit == Some(owner_unit)
+                    && v.skill_id == Some(skill_id))
+            });
         }
     }
 
@@ -3019,6 +3392,21 @@ impl PhysicsWorld {
     /// directly from rendered skill missiles (e.g. Tornado `245`, Twister `240`) so corpses are
     /// captured, orbited, and carried along each Tornado's exact curving trajectory.
     pub fn sync_active_missile_vortices(&mut self, active: &[(u64, u32, [f32; 3])], dt: f32) {
+        let with_caster: Vec<(u64, u32, u32, [f32; 3])> = active
+            .iter()
+            .map(|&(serial, skill_id, pos)| (serial, 0, skill_id, pos))
+            .collect();
+        self.sync_active_missile_vortices_with_caster(&with_caster, dt);
+    }
+
+    /// Synchronizes all live travelling missile vortices keyed by
+    /// `(missile_serial, caster_id, skill_id, world_pos)` so each Tornado/Twister missile
+    /// maintains an exclusive [`GrabOwner::MissileVortex`] identity.
+    pub fn sync_active_missile_vortices_with_caster(
+        &mut self,
+        active: &[(u64, u32, u32, [f32; 3])],
+        dt: f32,
+    ) {
         let mut seen_serials = HashSet::with_capacity(active.len());
         let dt_safe = if dt.is_finite() && dt > 1e-4 {
             dt.min(0.1)
@@ -3026,7 +3414,7 @@ impl PhysicsWorld {
             1.0 / 60.0
         };
 
-        for &(serial, skill_id, pos) in active {
+        for &(serial, caster_id, skill_id, pos) in active {
             if !pos.iter().all(|v| v.is_finite()) {
                 continue;
             }
@@ -3040,6 +3428,8 @@ impl PhysicsWorld {
             else {
                 continue;
             };
+            let missile_id = ((serial & 0xFFFF_FFFF) as u32).max(1);
+            let owner_unit = (caster_id != 0).then_some(caster_id);
             seen_serials.insert(serial);
             if let Some(&vortex_id) = self.missile_vortices.get(&serial)
                 && let Some(existing) = self.vortices.iter_mut().find(|v| v.id == vortex_id)
@@ -3064,6 +3454,10 @@ impl PhysicsWorld {
                 existing.inward_pull = inward_pull;
                 existing.upward_lift = upward_lift;
                 existing.remaining_s = SUSTAINED_VORTEX_KEEPALIVE_S;
+                if owner_unit.is_some() {
+                    existing.owner_unit = owner_unit;
+                }
+                existing.missile_id = Some(missile_id);
                 continue;
             }
 
@@ -3076,8 +3470,10 @@ impl PhysicsWorld {
                 inward_pull,
                 upward_lift,
                 remaining_s: SUSTAINED_VORTEX_KEEPALIVE_S,
-                owner_unit: None,
+                owner_unit,
                 skill_id: Some(skill_id),
+                missile_id: Some(missile_id),
+                server_missile_id: None,
             });
             if id != 0 {
                 self.missile_vortices.insert(serial, id);
@@ -3102,15 +3498,21 @@ impl PhysicsWorld {
     /// Immediately removes any caster-anchored vortex matching `(owner_unit, skill_id)`.
     pub fn clear_sustained_vortex(&mut self, owner_unit: u32, skill_id: u32) {
         self.active_sustained_vortices.remove(&(owner_unit, skill_id));
-        self.vortices
-            .retain(|v| !(v.owner_unit == Some(owner_unit) && v.skill_id == Some(skill_id)));
+        self.vortices.retain(|v| {
+            !(v.missile_id.is_none()
+                && v.owner_unit == Some(owner_unit)
+                && v.skill_id == Some(skill_id))
+        });
     }
 
-    /// Returns `true` when an active vortex owned by `owner_unit` for `skill_id` is present.
+    /// Returns `true` when an active caster-anchored vortex owned by `owner_unit` for `skill_id` is present.
     pub fn has_active_vortex(&self, owner_unit: u32, skill_id: u32) -> bool {
-        self.vortices
-            .iter()
-            .any(|v| v.owner_unit == Some(owner_unit) && v.skill_id == Some(skill_id) && v.remaining_s > 0.0)
+        self.vortices.iter().any(|v| {
+            v.missile_id.is_none()
+                && v.owner_unit == Some(owner_unit)
+                && v.skill_id == Some(skill_id)
+                && v.remaining_s > 0.0
+        })
     }
 
     /// Deduplicated peer cast emitter (fires once per `(caster_unit, serial)`).
@@ -3164,7 +3566,7 @@ impl PhysicsWorld {
         self.caster_positions.insert(caster_unit, p);
         self.caster_velocities.insert(caster_unit, vel);
         for v in &mut self.vortices {
-            if v.owner_unit == Some(caster_unit) {
+            if v.missile_id.is_none() && v.owner_unit == Some(caster_unit) {
                 v.origin = pos;
                 v.velocity = vel.to_array();
             }
@@ -3296,7 +3698,8 @@ impl PhysicsWorld {
         // Advance travelling vortices and retire expired ones (live missile-tracked vortices
         // receive their exact positions directly from `sync_active_missile_vortices`).
         for v in &mut self.vortices {
-            if v.owner_unit.is_none() && !self.missile_vortex_ids.contains(&v.id) {
+            let caster_anchored = v.owner_unit.is_some() && v.missile_id.is_none();
+            if !caster_anchored && !self.missile_vortex_ids.contains(&v.id) {
                 v.origin[0] += v.velocity[0] * dt;
                 v.origin[1] += v.velocity[1] * dt;
                 v.origin[2] += v.velocity[2] * dt;
@@ -3350,6 +3753,33 @@ impl PhysicsWorld {
         unit_pos: [f32; 3],
         unit_facing: f32,
     ) -> Pose {
+        self.sample_corpse_ragdoll(
+            unit_id,
+            skeleton,
+            base_pose,
+            actor_world,
+            unit_pos,
+            unit_facing,
+            false,
+        )
+    }
+
+    /// Starts or queries the [`SkeletonRagdoll`] for `unit_id` and returns its actor-local [`Pose`].
+    ///
+    /// When `already_dead` is `true` and no recent hit was recorded (e.g. a pre-existing ground
+    /// corpse or `spawn-corpse`), the ragdoll initializes calmly resting on the ground so it
+    /// transitions smoothly from `corpse on ground -> thrown/grabbed -> land again as corpse`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_corpse_ragdoll(
+        &mut self,
+        unit_id: u64,
+        skeleton: &Skeleton,
+        base_pose: &Pose,
+        actor_world: &Matrix,
+        unit_pos: [f32; 3],
+        unit_facing: f32,
+        already_dead: bool,
+    ) -> Pose {
         let frame = self.frame_index;
         if let Some(existing) = self.ragdolls.get_mut(&unit_id) {
             existing.last_seen_frame = frame;
@@ -3373,14 +3803,24 @@ impl PhysicsWorld {
         }
 
         let upos = Vec3::from(unit_pos);
-        let (launch_dir, hit_strength) = match self.recent_hits.remove(&unit_id) {
-            Some(hit) => (hit.direction, hit.strength),
-            None => (self.resolve_hit_direction(upos, unit_facing, None), 1.0),
+        let recent_hit = self.recent_hits.remove(&unit_id);
+        let (launch_dir, speed, lift, spin, start_sleeping) = if already_dead && recent_hit.is_none()
+        {
+            (Vec3::X, 0.0, 0.0, 0.0, true)
+        } else {
+            let (dir, hit_strength) = match recent_hit {
+                Some(hit) => (hit.direction, hit.strength),
+                None => (self.resolve_hit_direction(upos, unit_facing, None), 1.0),
+            };
+            let scale = self.config.impulse_scale;
+            (
+                dir,
+                (10.5 * hit_strength * scale).clamp(3.0, 32.0),
+                (5.8 * hit_strength * scale).clamp(1.5, 16.0),
+                (5.5 * hit_strength * scale).clamp(1.0, 12.0),
+                false,
+            )
         };
-        let scale = self.config.impulse_scale;
-        let speed = (10.5 * hit_strength * scale).clamp(3.0, 32.0);
-        let lift = (5.8 * hit_strength * scale).clamp(1.5, 16.0);
-        let spin = (5.5 * hit_strength * scale).clamp(1.0, 12.0);
 
         let mut ragdoll = SkeletonRagdoll::from_death_pose(
             skeleton,
@@ -3392,11 +3832,33 @@ impl PhysicsWorld {
             spin,
             unit_pos[1],
         );
+        if start_sleeping {
+            ragdoll.sleeping = true;
+            ragdoll.airborne = false;
+            ragdoll.just_launched = false;
+        }
         ragdoll.last_seen_frame = frame;
         let pose = ragdoll.build_pose(skeleton, actor_world);
         self.ragdolls.insert(unit_id, ragdoll);
         self.recoils.remove(&unit_id);
         pose
+    }
+
+    /// Marks `unit_id` seen on the current frame and returns `true` when its ragdoll exists and
+    /// is currently sleeping, preventing long-settled corpses from ever being pruned by GC.
+    pub fn touch_and_is_sleeping(&mut self, unit_id: u64) -> bool {
+        let frame = self.frame_index;
+        if let Some(r) = self.ragdolls.get_mut(&unit_id) {
+            r.last_seen_frame = frame;
+            r.is_sleeping()
+        } else {
+            false
+        }
+    }
+
+    /// Returns the simulated world-space visual position (`com`) of a ragdoll corpse if present.
+    pub fn ragdoll_visual_pos(&self, unit_id: u64) -> Option<[f32; 3]> {
+        self.ragdolls.get(&unit_id).map(|r| r.com.to_array())
     }
 
     /// Returns a read-only reference to a simulated ragdoll by unit ID (useful for tests/tooling).
@@ -3458,6 +3920,184 @@ impl PhysicsWorld {
                 if (k & 0xFFFF_FFFF) == unit_id {
                     r.apply_server_landing(world_x, world_y);
                     r.last_seen_frame = frame;
+                    matched = true;
+                }
+            }
+            return matched;
+        }
+        false
+    }
+
+    /// Locks exclusive [`GrabOwner`] attachment on `corpse_id` from an authoritative S2C `0xEC`
+    /// `CorpseGrab` (`0x01`) broadcast and marks it airborne (unclickable while carried).
+    ///
+    /// If no matching vortex is active yet on this client, spawns a matching fallback vortex at
+    /// the caster's known position (or the corpse's position) so peers immediately orbit smoothly.
+    pub fn apply_server_corpse_grab(
+        &mut self,
+        corpse_id: u64,
+        caster_id: u32,
+        skill_id: u16,
+        missile_id: u32,
+    ) -> bool {
+        let frame = self.frame_index;
+        let skill_u32 = u32::from(skill_id);
+        let owner = if missile_id != 0 {
+            GrabOwner::MissileVortex {
+                caster_id,
+                skill_id: skill_u32,
+                missile_id,
+            }
+        } else {
+            GrabOwner::CasterVortex {
+                caster_id,
+                skill_id: skill_u32,
+            }
+        };
+
+        let mut matched_com = None;
+        if let Some(r) = self.ragdolls.get_mut(&corpse_id) {
+            r.apply_server_grab(owner);
+            r.last_seen_frame = frame;
+            matched_com = Some(r.com);
+        } else if corpse_id <= u32::MAX as u64 {
+            for (&k, r) in self.ragdolls.iter_mut() {
+                if (k & 0xFFFF_FFFF) == corpse_id {
+                    r.apply_server_grab(owner);
+                    r.last_seen_frame = frame;
+                    matched_com.get_or_insert(r.com);
+                }
+            }
+        }
+        let Some(corpse_com) = matched_com else {
+            return false;
+        };
+
+        // Ensure a matching vortex exists on this client so server-grabbed corpses orbit immediately.
+        // For server Tornado/Twister missile grabs (`missile_id != 0`), first bridge onto the
+        // closest unbound live client missile vortex of the same `(caster_id, skill_id)` so the
+        // corpse rides the exact curving visual funnel rather than a stationary fallback.
+        if !self.vortices.iter().any(|v| v.matches_grab_owner(owner)) {
+            let mut bridged = false;
+            if missile_id != 0 {
+                let best_idx = self
+                    .vortices
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| {
+                        v.remaining_s > 0.0
+                            && v.missile_id.is_some()
+                            && v.server_missile_id.is_none()
+                            && v.skill_id == Some(skill_u32)
+                            && (caster_id == 0
+                                || v.owner_unit.unwrap_or(0) == 0
+                                || v.owner_unit == Some(caster_id))
+                    })
+                    .min_by(|(_, a), (_, b)| {
+                        let da = (a.origin[0] - corpse_com.x).hypot(a.origin[2] - corpse_com.z);
+                        let db = (b.origin[0] - corpse_com.x).hypot(b.origin[2] - corpse_com.z);
+                        da.total_cmp(&db)
+                    })
+                    .map(|(i, _)| i);
+                if let Some(idx) = best_idx {
+                    self.vortices[idx].server_missile_id = Some(missile_id);
+                    bridged = true;
+                }
+            }
+            if !bridged
+                && let Some(SkillPhysicsSpec::Vortex {
+                    radius,
+                    swirl_strength,
+                    inward_pull,
+                    upward_lift,
+                    duration_s,
+                    ..
+                }) = skill_physics_spec(skill_u32)
+            {
+                let origin = self
+                    .caster_positions
+                    .get(&caster_id)
+                    .copied()
+                    .unwrap_or(corpse_com)
+                    .to_array();
+                let velocity = self
+                    .caster_velocities
+                    .get(&caster_id)
+                    .copied()
+                    .unwrap_or(Vec3::ZERO)
+                    .to_array();
+                self.push_vortex(VortexField {
+                    id: 0,
+                    origin,
+                    velocity,
+                    radius,
+                    swirl_strength,
+                    inward_pull,
+                    upward_lift,
+                    remaining_s: duration_s.max(SUSTAINED_VORTEX_KEEPALIVE_S),
+                    owner_unit: (caster_id != 0).then_some(caster_id),
+                    skill_id: Some(skill_u32),
+                    missile_id: (missile_id != 0).then_some(missile_id),
+                    server_missile_id: (missile_id != 0).then_some(missile_id),
+                });
+            }
+        }
+        true
+    }
+
+    /// Triggers a synchronized directional/radial blast launch on `corpse_id` from an
+    /// authoritative S2C `0xEC` `CorpseLaunch` (`0x02`) broadcast and marks it airborne.
+    pub fn apply_server_corpse_launch(
+        &mut self,
+        corpse_id: u64,
+        origin_x: f32,
+        origin_y: f32,
+        skill_id: u16,
+    ) -> bool {
+        if !origin_x.is_finite() || !origin_y.is_finite() {
+            return false;
+        }
+        let frame = self.frame_index;
+        let scale = self.config.impulse_scale;
+        let (base_radius, strength, upward_lift) = match skill_physics_spec(u32::from(skill_id)) {
+            Some(SkillPhysicsSpec::RadialBlast {
+                radius,
+                strength,
+                upward_lift,
+                ..
+            })
+            | Some(SkillPhysicsSpec::DirectionalBlast {
+                radius,
+                strength,
+                upward_lift,
+            }) => (radius, strength, upward_lift),
+            _ => (16.0, 28.0, 14.0),
+        };
+
+        let mut apply_to = |r: &mut SkeletonRagdoll| {
+            r.grab_owner = None;
+            r.grab_locked_by_server = false;
+            let dist = (r.com.x - origin_x).hypot(r.com.z - origin_y);
+            let event = ImpulseEvent::radial(
+                [origin_x, r.com.y, origin_y],
+                base_radius.max(dist + 4.0),
+                strength,
+                upward_lift,
+            );
+            r.apply_impulse(&event, scale, 1.0 / 60.0);
+            r.airborne = true;
+            r.last_seen_frame = frame;
+        };
+
+        if let Some(r) = self.ragdolls.get_mut(&corpse_id) {
+            apply_to(r);
+            return true;
+        }
+        if corpse_id <= u32::MAX as u64 {
+            let mut matched = false;
+            for (&k, r) in self.ragdolls.iter_mut() {
+                if (k & 0xFFFF_FFFF) == corpse_id {
+                    apply_to(r);
                     matched = true;
                 }
             }
@@ -4549,5 +5189,253 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn exclusive_grab_owner_prevents_tornado_from_stealing_whirlwind_hurricane_or_other_tornado() {
+        let (skel, rest_pose) = make_articulated_rogue_skeleton();
+        let terrain = FlatTerrain { floor_y: 0.0 };
+        let dt = 1.0 / 60.0;
+        let mut world = PhysicsWorld::default();
+
+        // Spawn three already-dead ground corpses cleanly at distinct positions.
+        let p_ww = [10.0, 0.0, 10.0];
+        let p_hurr = [40.0, 0.0, 10.0];
+        let p_t1 = [70.0, 0.0, 10.0];
+        let _ = world.sample_corpse_ragdoll(101, &skel, &rest_pose, &translated_world(p_ww), p_ww, 0.0, true);
+        let _ = world.sample_corpse_ragdoll(102, &skel, &rest_pose, &translated_world(p_hurr), p_hurr, 0.0, true);
+        let _ = world.sample_corpse_ragdoll(103, &skel, &rest_pose, &translated_world(p_t1), p_t1, 0.0, true);
+        assert!(world.ragdoll(101).unwrap().is_sleeping());
+        assert!(!world.is_corpse_airborne(101));
+
+        // 1. Barbarian (caster 1) Whirlwind grabs corpse 101; Druid (caster 2) Hurricane grabs corpse 102;
+        //    Tornado #1 (serial 501, caster 2) grabs corpse 103.
+        world.sync_active_sustained_vortices(&[
+            (1, 151, [12.0, 0.0, 10.0]),
+            (2, 250, [46.0, 0.0, 10.0]),
+        ]);
+        world.sync_active_missile_vortices_with_caster(&[(501, 2, 245, [71.5, 0.0, 10.0])], dt);
+        for _ in 0..10 {
+            world.step(dt, &terrain);
+        }
+
+        let ww_owner = GrabOwner::CasterVortex { caster_id: 1, skill_id: 151 };
+        let hurr_owner = GrabOwner::CasterVortex { caster_id: 2, skill_id: 250 };
+        let t1_owner = GrabOwner::MissileVortex { caster_id: 2, skill_id: 245, missile_id: 501 };
+        assert_eq!(world.ragdoll(101).unwrap().grab_owner(), Some(ww_owner));
+        assert_eq!(world.ragdoll(102).unwrap().grab_owner(), Some(hurr_owner));
+        assert_eq!(world.ragdoll(103).unwrap().grab_owner(), Some(t1_owner));
+
+        // 2. Drive rival Tornadoes right on top of ALL THREE grabbed corpses: NONE may be stolen!
+        for step in 0..45 {
+            let c1 = world.ragdoll(101).unwrap().center_of_mass();
+            let c2 = world.ragdoll(102).unwrap().center_of_mass();
+            let c3 = world.ragdoll(103).unwrap().center_of_mass();
+            let t = step as f32 * dt;
+            // Tornado #1 moves along +X carrying corpse 103; rival Tornado #2 sweeps right over
+            // corpse 103 while rival Tornado #3/#4 sweep directly over Whirlwind & Hurricane corpses!
+            world.sync_active_sustained_vortices(&[
+                (1, 151, [12.0 + t * 5.0, 0.0, 10.0]),
+                (2, 250, [46.0, 0.0, 10.0]),
+            ]);
+            world.sync_active_missile_vortices_with_caster(
+                &[
+                    (501, 2, 245, [71.5 + t * 10.0, 0.0, 10.0]),
+                    (502, 3, 245, [c3.x, 0.0, c3.z]), // Rival Tornado #2 directly on Tornado #1's corpse
+                    (503, 3, 245, [c1.x, 0.0, c1.z]), // Rival Tornado directly on Whirlwind's corpse
+                    (504, 3, 245, [c2.x, 0.0, c2.z]), // Rival Tornado directly on Hurricane's corpse
+                ],
+                dt,
+            );
+            world.step(dt, &terrain);
+            assert_eq!(
+                world.ragdoll(101).unwrap().grab_owner(),
+                Some(ww_owner),
+                "Tornado must NEVER steal corpse from Whirlwind (step {step})"
+            );
+            assert_eq!(
+                world.ragdoll(102).unwrap().grab_owner(),
+                Some(hurr_owner),
+                "Tornado must NEVER steal corpse from Hurricane (step {step})"
+            );
+            assert_eq!(
+                world.ragdoll(103).unwrap().grab_owner(),
+                Some(t1_owner),
+                "Tornado #2 must NEVER steal corpse from Tornado #1 (step {step})"
+            );
+        }
+
+        // 3. End all vortices -> grab_owner clears immediately and all corpses land & settle cleanly.
+        world.sync_active_sustained_vortices(&[]);
+        world.sync_active_missile_vortices_with_caster(&[], dt);
+        world.step(dt, &terrain);
+        assert_eq!(world.ragdoll(101).unwrap().grab_owner(), None);
+        assert_eq!(world.ragdoll(102).unwrap().grab_owner(), None);
+        assert_eq!(world.ragdoll(103).unwrap().grab_owner(), None);
+
+        for _ in 0..300 {
+            world.step(dt, &terrain);
+        }
+        for id in [101u64, 102, 103] {
+            let r = world.ragdoll(id).expect("landed corpse must remain retained");
+            assert!(r.is_sleeping(), "corpse {id} should settle to rest on ground");
+            assert!(!world.is_corpse_airborne(id), "landed corpse {id} must be grounded/clickable");
+        }
+    }
+
+    #[test]
+    fn hurricane_orbits_corpses_at_wind_ring_angular_speed_and_radius() {
+        let (skel, rest_pose) = make_articulated_rogue_skeleton();
+        let terrain = FlatTerrain { floor_y: 0.0 };
+        let dt = 1.0 / 60.0;
+        let mut world = PhysicsWorld::default();
+
+        let druid_pos = [30.0f32, 0.0, 30.0];
+        let corpse_pos = [37.5f32, 0.0, 30.0];
+        let _ = world.sample_corpse_ragdoll(
+            201,
+            &skel,
+            &rest_pose,
+            &translated_world(corpse_pos),
+            corpse_pos,
+            0.0,
+            true,
+        );
+
+        // Activate Druid Hurricane (250) and let the corpse spin up into steady orbit (~1.0s).
+        for _ in 0..60 {
+            world.sync_active_sustained_vortices(&[(10, 250, druid_pos)]);
+            world.step(dt, &terrain);
+        }
+        assert_eq!(
+            world.ragdoll(201).unwrap().grab_owner(),
+            Some(GrabOwner::CasterVortex { caster_id: 10, skill_id: 250 })
+        );
+
+        // Measure steady-state angular velocity, orbit radius, and airborne height over 1.0s.
+        let mut prev_angle: Option<f32> = None;
+        let mut signed_delta_sum = 0.0f32;
+        let mut radius_sum = 0.0f32;
+        let mut y_min = f32::MAX;
+        let mut y_max = f32::MIN;
+        let samples = 60;
+        for _ in 0..samples {
+            world.sync_active_sustained_vortices(&[(10, 250, druid_pos)]);
+            world.step(dt, &terrain);
+            let com = world.ragdoll(201).unwrap().center_of_mass();
+            let dx = com.x - druid_pos[0];
+            let dz = com.z - druid_pos[2];
+            let r = dx.hypot(dz);
+            radius_sum += r;
+            y_min = y_min.min(com.y);
+            y_max = y_max.max(com.y);
+            let ang = dz.atan2(dx);
+            if let Some(pa) = prev_angle {
+                let mut da = ang - pa;
+                while da > std::f32::consts::PI {
+                    da -= std::f32::consts::TAU;
+                }
+                while da < -std::f32::consts::PI {
+                    da += std::f32::consts::TAU;
+                }
+                signed_delta_sum += da;
+            }
+            prev_angle = Some(ang);
+        }
+
+        let measured_omega = signed_delta_sum.abs() / ((samples - 1) as f32 * dt);
+        let mean_radius = radius_sum / samples as f32;
+        assert!(
+            signed_delta_sum < 0.0,
+            "Hurricane corpse must orbit in Hurricane's (d.z, 0, -d.x) direction (signed_delta={signed_delta_sum:.3})"
+        );
+        assert!(
+            (measured_omega - HURRICANE_ORBIT_OMEGA_RAD_S).abs() < 0.45,
+            "Hurricane orbit omega must match wind ring ({HURRICANE_ORBIT_OMEGA_RAD_S:.2} rad/s), got {measured_omega:.2} rad/s"
+        );
+        assert!(
+            (6.0..=9.2).contains(&mean_radius),
+            "Hurricane corpse must orbit at Hurricane's 6..9 HD ring radius, got {mean_radius:.2} HD"
+        );
+        assert!(
+            y_min >= 2.2 && y_max <= 5.8,
+            "Hurricane corpse must hover in clear airborne band 2.5..5.5 HD, got [{y_min:.2}, {y_max:.2}]"
+        );
+    }
+
+    #[test]
+    fn corpse_grab_launch_and_land_round_trip_retains_visible_grounded_corpse() {
+        let (skel, rest_pose) = make_articulated_rogue_skeleton();
+        let terrain = FlatTerrain { floor_y: 0.0 };
+        let dt = 1.0 / 60.0;
+        let mut world = PhysicsWorld::default();
+
+        let anchor = [20.0, 0.0, 20.0];
+        let _ = world.sample_corpse_ragdoll(
+            301,
+            &skel,
+            &rest_pose,
+            &translated_world(anchor),
+            anchor,
+            0.0,
+            true,
+        );
+        assert!(!world.is_corpse_airborne(301));
+
+        // 1. Server 0xEC CorpseGrab locks GrabOwner and marks corpse airborne (unclickable).
+        assert!(world.apply_server_corpse_grab(301, 7, 151, 0));
+        assert_eq!(
+            world.ragdoll(301).unwrap().grab_owner(),
+            Some(GrabOwner::CasterVortex { caster_id: 7, skill_id: 151 })
+        );
+        assert!(world.is_corpse_airborne(301));
+
+        // Rival Tornado passes directly over corpse 301 -> CANNOT steal server-locked grab!
+        world.sync_active_missile_vortices_with_caster(&[(888, 9, 245, [20.0, 0.0, 20.0])], dt);
+        for _ in 0..20 {
+            world.step(dt, &terrain);
+            assert_eq!(
+                world.ragdoll(301).unwrap().grab_owner(),
+                Some(GrabOwner::CasterVortex { caster_id: 7, skill_id: 151 })
+            );
+            assert!(world.is_corpse_airborne(301));
+        }
+
+        // 2. Server 0xEC CorpseLand releases GrabOwner, settles smoothly onto (target_x, target_y),
+        //    and clears airborne so corpse remains visible & clickable on the ground!
+        assert!(world.apply_server_corpse_landing(301, 28.5, 24.0));
+        assert_eq!(world.ragdoll(301).unwrap().grab_owner(), None);
+        assert!(!world.is_corpse_airborne(301));
+
+        world.sync_active_missile_vortices_with_caster(&[], dt);
+        for _ in 0..90 {
+            world.step(dt, &terrain);
+            assert!(world.ragdoll(301).unwrap().max_bone_strain_ratio() < 0.005);
+        }
+        let landed = world.ragdoll(301).expect("corpse must remain visible after CorpseLand");
+        assert!((landed.center_of_mass().x - 28.5).abs() < 0.25);
+        assert!((landed.center_of_mass().z - 24.0).abs() < 0.25);
+        assert!(!world.is_corpse_airborne(301));
+
+        // 3. Server 0xEC CorpseLaunch triggers radial blast launch and marks airborne, then
+        //    touch_and_is_sleeping retains the settled corpse even past 30 seconds!
+        assert!(world.apply_server_corpse_launch(301, 26.5, 24.0, 74));
+        assert!(world.is_corpse_airborne(301));
+        for _ in 0..260 {
+            world.step(dt, &terrain);
+        }
+        assert!(!world.is_corpse_airborne(301));
+        assert!(world.touch_and_is_sleeping(301));
+
+        // Simulate 35 seconds of sleeping frames while touching every frame: corpse is NEVER pruned!
+        for _ in 0..2100 {
+            assert!(world.touch_and_is_sleeping(301));
+            world.step(dt, &terrain);
+        }
+        assert!(
+            world.ragdoll(301).is_some(),
+            "settled corpse rendered every frame must never be pruned by GC"
+        );
+        assert!(world.ragdoll_visual_pos(301).is_some());
     }
 }

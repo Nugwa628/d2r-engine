@@ -138,6 +138,8 @@ pub fn is_necro_lit_program(source: &str) -> bool {
         // `guts04.model`), all lit Default_Mesh rock/organic meshes with original Lit.NormalMap + Lit.RoughMetalMap.
         || source.eq_ignore_ascii_case(BAAL_CEILING_CHUNK_BREAK)
         || source.eq_ignore_ascii_case(BAAL_DEATH_GUTS)
+        // Catapult meteor flying lava rock fragments (`act4_lava_stone01` lit Default_Mesh lobes).
+        || source.eq_ignore_ascii_case(CATAPULT_MOLTEN_FRAGMENT)
 }
 
 /// The Sand Maggot burrow program (lit dirt-pile meshes, pack token `lit-mesh-maggot`).
@@ -149,6 +151,9 @@ pub const BAAL_CEILING_CHUNK_BREAK: &str =
     "data/hd/vfx/particles/missiles/expansion_b_ceiling_chunk_break/b_ceiling_chunk_break.particles";
 /// Baal death meat/guts debris program (`Baal_meatbits.model` + `guts04.model` lit Default_Mesh).
 pub const BAAL_DEATH_GUTS: &str = "data/hd/vfx/particles/character/enemy/baalcrab/death_guts.particles";
+/// Catapult meteor / molten boulder flying rock fragments (`act4_lava_stone01` lit Default_Mesh).
+pub const CATAPULT_MOLTEN_FRAGMENT: &str =
+    "data/hd/vfx/particles/missiles/expansion_molten_fragment_d/vfx_expansion_molten_fragment_d.particles";
 
 pub fn bind_lit_surface(
     binding: &mut Bound, lit: u32, normal: String, rough_metal: String,

@@ -348,11 +348,13 @@ pub fn dither_pair() -> Result<(crate::map_standard::StandardStage, crate::map_s
     Ok((vertex, fragment, receipt))
 }
 
-/// The `ps_models_p` request for an opaque `ALPHA_THRESHOLD` permutation (`2` = secondary
-/// cloud threshold in `cb4[0].y` via `t14`, `3` = primary `cb4[0].x` via `t10.a` plus secondary
-/// `cb4[0].y` via `t14`), resolved from the installed container's symbol table.
+/// The `ps_models_p` request for an opaque `ALPHA_THRESHOLD` permutation (`1` = primary
+/// `cb4[0].x` via `t10.a`, `2` = secondary cloud threshold in `cb4[0].y` via `t14`, `3` =
+/// primary `cb4[0].x` via `t10.a` plus secondary `cb4[0].y` via `t14`), resolved from the
+/// installed container's symbol table.
 pub fn threshold_key(ps_container: &[u8], alpha_threshold: u8) -> Result<u32> {
     let val = match alpha_threshold {
+        1 => "1",
         2 => "2",
         3 => "3",
         other => return Err(format!("unsupported opaque alpha threshold mode {other}")),
@@ -362,7 +364,7 @@ pub fn threshold_key(ps_container: &[u8], alpha_threshold: u8) -> Result<u32> {
 }
 
 /// Translates the opaque threshold pair `vs_models_v#0 + ps_models_p#<key>` for `alpha_threshold`
-/// (`2` or `3`) under the host `variant`'s typed-NULL set, keeping `t14` live.
+/// (`1`, `2`, or `3`) under the host `variant`'s typed-NULL set, keeping `t14` live when `>= 2`.
 #[cfg(feature = "map-traversal")]
 pub fn threshold_program(alpha_threshold: u8, variant: StandardVariant) -> Result<(std::sync::Arc<crate::map_standard::StandardProgram>, u32)> {
     let game = d2r_assets::gamefiles::active().ok_or("Standard threshold program needs the installed game")?;
@@ -376,7 +378,7 @@ pub fn threshold_program(alpha_threshold: u8, variant: StandardVariant) -> Resul
         &f,
         &format!("installed Standard threshold ps_models_p#{key} ({variant:?})"),
         variant,
-        true,
+        alpha_threshold >= 2,
     )?;
     Ok((p, key))
 }

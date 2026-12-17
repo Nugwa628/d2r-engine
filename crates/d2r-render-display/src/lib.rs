@@ -13,6 +13,15 @@ pub mod display;
 pub mod dump_png;
 #[cfg(all(feature = "map-display", windows))]
 pub mod loss; // Part O device loss block (removed reason, VRAM segments, commit)
+/// DXGI device-loss diagnostics are unavailable on other platforms.
+#[cfg(all(feature = "map-display", not(windows)))]
+pub mod loss {
+    pub fn prepare(_: &wgpu::Device, _: u32, _: u32) {}
+    pub fn note(_: &str) {}
+    pub fn removed_name(_: u32) -> &'static str { "unknown" }
+    pub fn process_commit() -> Option<(f64, f64)> { None }
+    pub fn block(_: &str) {}
+}
 #[cfg(feature = "map-display")]
 pub mod map_display;
 /// perf OP4: Brightness (GammaHD) and Color Blind rows of the LUT_COMBINE1 constant block, live.

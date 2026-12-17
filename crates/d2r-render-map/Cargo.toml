@@ -16,11 +16,6 @@ sha2.workspace = true
 
 [dependencies]
 d2r-render-core = { path = "../d2r-render-core" }
-# terrain ring B2: the pinned SDK dxcompiler.dll called directly (DXIL of the terrain cache CS with
-# -Od, compiled once on the CPU). Same versions and features wgpu-hal already uses.
-windows = { version = "0.62", default-features = false, features = ["Win32_Graphics_Direct3D_Dxc", "Win32_Graphics_Direct3D12"], optional = true }
-windows-core = { version = "0.62", default-features = false, optional = true }
-libloading = { version = "0.8", optional = true }
 wgpu = { workspace = true, optional = true }
 # bundles D1: the patched wgpu-hal's per-thread hal call timing (timeline, timing only).
 wgpu-hal = { version = "=30.0.1", default-features = false, optional = true }
@@ -58,6 +53,12 @@ d2r-ngx-nr = { path = "../d2r-ngx-nr", optional = true }
 d2r-ngx-sr = { path = "../d2r-ngx-sr", optional = true }
 
 [target.'cfg(windows)'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["dx12"] }
+# terrain ring B2: the pinned SDK dxcompiler.dll called directly (DXIL of the terrain cache CS with
+# -Od, compiled once on the CPU). Same versions and features wgpu-hal already uses.
+windows = { version = "0.62", default-features = false, features = ["Win32_Graphics_Direct3D_Dxc", "Win32_Graphics_Direct3D12"], optional = true }
+windows-core = { version = "0.62", default-features = false, optional = true }
+libloading = { version = "0.8", optional = true }
 ash = { workspace = true, optional = true }
 
 # The precise-stage Vulkan owner is native on non-Apple Unix.
@@ -93,7 +94,7 @@ map-foliage-precise = ["map-foliage", "d2r-render-core/map-foliage-precise"]
 map-scene = ["map-foliage-precise", "map-traversal", "d2r-render-core/map-scene"]
 # Original display/post chain for streamed-map frames: Iridia controlled
 # lift of the original display DXBC on raw wgpu.
-map-display = ["gpu", "shader-client", "wgpu/spirv", "dep:windows", "dep:windows-core", "dep:libloading", "d2r-render-core/map-display"]
+map-display = ["gpu", "wgpu/naga-ir", "shader-client", "wgpu/spirv", "dep:windows", "dep:windows-core", "dep:libloading", "d2r-render-core/map-display"]
 # Original atmosphere apply pass: original atmosphere_apply pairs after bloom.
 map-atmosphere = ["map-display", "map-traversal", "d2r-render-core/map-atmosphere"]
 # DLSS Neural Rendering on the final display frame (D2R_DLSS_NR=188a|188b|165 at run time).
@@ -112,3 +113,6 @@ map-audio = ["map-viewer", "dep:d2r-audio", "d2r-audio/device", "d2r-audio/steam
 # viewer's retail tables). OFF by default: ES builds and the connected client must not enable it (guard test
 # d2r-es/tests/retail_boundary.rs). Opt-in only for the retained retail reference viewer.
 retail-display = ["d2r-render-core/retail-display"]
+
+[target.'cfg(not(windows))'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["vulkan"] }

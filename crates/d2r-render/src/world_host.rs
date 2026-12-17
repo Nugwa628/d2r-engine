@@ -44,7 +44,7 @@ pub mod rof;
 pub mod generated;
 #[cfg(feature = "map-viewer")]
 mod walk_grid_observation;
-#[cfg(all(windows, feature = "map-viewer"))]
+#[cfg(feature = "map-viewer")]
 pub mod walk_pick_context;
 /// height_layers (step 4c): the host's height-layer hooks of the world source (viewer + connected client: audio footsteps).
 #[cfg(feature = "map-viewer")]
@@ -120,16 +120,16 @@ pub mod flycam;
 #[cfg(feature = "map-viewer")]
 pub mod rig;
 // step 6: the world host of the parity client (WorldFrameHost over the Scene core, the source and the rig).
-#[cfg(all(feature = "map-viewer", any(windows, test)))]
+#[cfg(feature = "map-viewer")]
 mod terrain;
 /// walk_target: the ground subtile under a Walk click (client only).
-#[cfg(all(windows, feature = "map-viewer"))]
+#[cfg(feature = "map-viewer")]
 mod walk_target;
 /// The cast script's walk-out route over the plan collision (client only).
-#[cfg(all(windows, feature = "map-viewer"))]
+#[cfg(feature = "map-viewer")]
 pub mod walk_route;
 /// client (step 6): `WorldScene`, the viewer's normal start and frame driver for a server-driven client.
-#[cfg(all(windows, feature = "map-viewer"))]
+#[cfg(feature = "map-viewer")]
 pub mod client;
 /// HD particle effects of server-spawned objects (the town portal).
 #[cfg(feature = "map-viewer")]
@@ -154,3 +154,6 @@ pub mod world_extra_materials;
 /// Client-side ambient map critters from installed levels.txt `cmon1..4`/`cpct1..4`.
 #[cfg(feature = "map-viewer")]
 pub mod ambient_critters;
+/// Live classic Diablo II 2D legacy world renderer and GPU presentation host (`G` toggle).
+#[cfg(feature = "map-viewer")]
+pub mod legacy;

@@ -512,6 +512,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "d2r-legacy"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "d2r-assets",
+ "d2r-options",
+ "glam",
+ "png",
+ "thiserror 2.0.21",
+ "wgpu",
+]
+
+[[package]]
 name = "d2r-map"
 version = "0.1.0"
 dependencies = [
@@ -610,6 +623,7 @@ dependencies = [
  "d2r-audio",
  "d2r-bestiary",
  "d2r-game",
+ "d2r-legacy",
  "d2r-map",
  "d2r-motion",
  "d2r-ngx-nr",
@@ -1507,7 +1521,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 [[package]]
 name = "naga"
 version = "30.0.1"
-source = "git+https://github.com/5andr0/wgpu?rev=0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6#0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6"
+source = "git+https://github.com/5andr0/wgpu?rev=3860a3c309e1bf0d5e2750df2e00018d006470e8#3860a3c309e1bf0d5e2750df2e00018d006470e8"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -1533,7 +1547,7 @@ dependencies = [
 [[package]]
 name = "naga-types"
 version = "30.0.1"
-source = "git+https://github.com/5andr0/wgpu?rev=0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6#0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6"
+source = "git+https://github.com/5andr0/wgpu?rev=3860a3c309e1bf0d5e2750df2e00018d006470e8#3860a3c309e1bf0d5e2750df2e00018d006470e8"
 dependencies = [
  "hashbrown 0.17.1",
  "indexmap",
@@ -2719,7 +2733,7 @@ dependencies = [
 [[package]]
 name = "wgpu"
 version = "30.0.1"
-source = "git+https://github.com/5andr0/wgpu?rev=0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6#0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6"
+source = "git+https://github.com/5andr0/wgpu?rev=3860a3c309e1bf0d5e2750df2e00018d006470e8#3860a3c309e1bf0d5e2750df2e00018d006470e8"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.2",
@@ -2748,7 +2762,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core"
 version = "30.0.1"
-source = "git+https://github.com/5andr0/wgpu?rev=0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6#0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6"
+source = "git+https://github.com/5andr0/wgpu?rev=3860a3c309e1bf0d5e2750df2e00018d006470e8#3860a3c309e1bf0d5e2750df2e00018d006470e8"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -2780,7 +2794,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-apple"
 version = "30.0.1"
-source = "git+https://github.com/5andr0/wgpu?rev=0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6#0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6"
+source = "git+https://github.com/5andr0/wgpu?rev=3860a3c309e1bf0d5e2750df2e00018d006470e8#3860a3c309e1bf0d5e2750df2e00018d006470e8"
 dependencies = [
  "wgpu-hal",
 ]
@@ -2788,7 +2802,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-windows-linux-android"
 version = "30.0.1"
-source = "git+https://github.com/5andr0/wgpu?rev=0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6#0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6"
+source = "git+https://github.com/5andr0/wgpu?rev=3860a3c309e1bf0d5e2750df2e00018d006470e8#3860a3c309e1bf0d5e2750df2e00018d006470e8"
 dependencies = [
  "wgpu-hal",
 ]
@@ -2796,7 +2810,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "30.0.1"
-source = "git+https://github.com/5andr0/wgpu?rev=0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6#0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6"
+source = "git+https://github.com/5andr0/wgpu?rev=3860a3c309e1bf0d5e2750df2e00018d006470e8#3860a3c309e1bf0d5e2750df2e00018d006470e8"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -2844,7 +2858,7 @@ dependencies = [
 [[package]]
 name = "wgpu-naga-bridge"
 version = "30.0.1"
-source = "git+https://github.com/5andr0/wgpu?rev=0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6#0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6"
+source = "git+https://github.com/5andr0/wgpu?rev=3860a3c309e1bf0d5e2750df2e00018d006470e8#3860a3c309e1bf0d5e2750df2e00018d006470e8"
 dependencies = [
  "naga",
  "wgpu-types",
@@ -2853,7 +2867,7 @@ dependencies = [
 [[package]]
 name = "wgpu-types"
 version = "30.0.1"
-source = "git+https://github.com/5andr0/wgpu?rev=0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6#0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6"
+source = "git+https://github.com/5andr0/wgpu?rev=3860a3c309e1bf0d5e2750df2e00018d006470e8#3860a3c309e1bf0d5e2750df2e00018d006470e8"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
