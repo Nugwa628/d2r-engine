@@ -820,3 +820,101 @@ fn edition_grid_bounds_and_gold_transfer_refusals() {
         None
     );
 }
+
+#[test]
+fn custom_server_named_tabs_activate_cleanly_in_authored_tab_bar() {
+    use crate::assets::Assets;
+    use crate::stash_tabs::{NamedTab, StashCaps, NAMED_TAB_VIEW};
+    use crate::text::Fonts;
+    use crate::ui::{Input, UiState};
+
+    let assets = Assets::synthetic(Profile::default(), vec![crate::search_list::test_support::box_font()], Default::default());
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let mut state = UiState::default();
+    let tree = serde_json::json!({
+        "type": "BankPanel",
+        "name": "BankExpansionLayout",
+        "fields": {
+            "rect": { "x": 0, "y": 0, "width": 1162, "height": 1507 },
+            "anchor": { "x": 0.0, "y": 0.0 },
+            "backgroundFile": ["bg_personal", "bg_shared", "bg_gems", "bg_mat", "bg_runes"]
+        },
+        "children": [
+            { "type": "ClickCatcherWidget", "name": "click_catcher", "fields": { "rect": { "x": 0, "y": 0, "width": 1162, "height": 1507 } } },
+            { "type": "ImageWidget", "name": "background", "fields": { "rect": { "x": 0, "y": 0 }, "filename": "bg_personal" } },
+            {
+                "type": "TabBarWidget",
+                "name": "BankTabs",
+                "fields": {
+                    "rect": { "x": 82, "y": 146 },
+                    "filename": "tabs",
+                    "inactiveFrames": [0, 0, 0, 0, 0, 0, 0],
+                    "activeFrames": [1, 1, 1, 1, 1, 1, 1],
+                    "disabledFrames": [-1, 0, 0, 0, 0, 0, 0],
+                    "textStrings": ["Personal", "Shared", "Gems", "Materials", "Runes", "Relics", "Orbs"],
+                    "tabSize": { "x": 139, "y": 72 },
+                    "tabPadding": { "x": 0, "y": 0 }
+                }
+            },
+            {
+                "type": "Widget",
+                "name": "basicstash_container",
+                "children": [
+                    {
+                        "type": "InventoryGridWidget",
+                        "name": "grid",
+                        "fields": { "rect": { "x": 89, "y": 219 }, "cellCount": { "x": 10, "y": 10 }, "cellSize": { "x": 98, "y": 98 } }
+                    }
+                ]
+            }
+        ]
+    });
+    assets.insert_layout(EXPANSION_FILE, tree.clone());
+    let layout = StashLayout::from_tree(&tree, &assets.profile, Variant::Expansion).unwrap();
+    let tabs = layout.tabs.as_ref().unwrap();
+    let transform = layout.transform([1920., 1080.]);
+    let center = |r: LRect| transform.point([r.x + r.w * 0.5, r.y + r.h * 0.5]);
+    let items = [item(91, [1, 1], Location::Bag { column: 2, row: 3 })];
+    let stash = Inventory { size: [10, 10], equipment: &[], items: &items };
+    let frame = StashFrame { stash: &stash, gold_bank: Some(999), carried: None, inventory: None };
+    let mut panel = StashPanel::default();
+    panel.set_open(true);
+    panel.tabs.set_caps(StashCaps { shared_pages: 5, advanced: Some(vec![]), ..Default::default() });
+    assert_eq!(panel.tabs.slot_state(tabs, 5, "Relics"), TabState::Disabled);
+    assert_eq!(panel.tabs.slot_state(tabs, 6, "Orbs"), TabState::Disabled);
+
+    panel.tabs.set_named_tabs(vec![
+        NamedTab { tab: 0, page: 3, w: 10, h: 10, name: "Relics".into(), allow: vec!["thng".into()], deny: vec![] },
+        NamedTab { tab: 1, page: 4, w: 10, h: 10, name: "Orbs".into(), allow: vec!["asaa".into()], deny: vec![] },
+    ]);
+    assert_eq!(panel.tabs.slot_state(tabs, 5, "Relics"), TabState::Inactive);
+    assert_eq!(panel.tabs.slot_state(tabs, 6, "Orbs"), TabState::Inactive);
+
+    let mut step = |panel: &mut StashPanel, confirmed, cursor, press: Option<bool>| {
+        let input = match press {
+            Some(pressed) => Input { cursor, pressed, down: pressed, released: !pressed, ..Default::default() },
+            None => Input { cursor, ..Default::default() },
+        };
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+        panel.draw_confirmed(&mut ui, &layout, &frame, confirmed, false, false)
+    };
+    for pressed in [true, false] {
+        assert!(step(&mut panel, Some((PERSONAL, 0)), center(tabs.tab_rect(5)), Some(pressed)).is_none());
+    }
+    assert_eq!(panel.take_navigation(), Some(TabsEvent::NamedTab(0)));
+    assert_eq!(panel.tabs.named_selected_index(), Some(0));
+    assert_eq!(panel.tabs.slot_state(tabs, 5, "Relics"), TabState::Active);
+    assert_eq!(panel.tabs.slot_state(tabs, 0, "Personal"), TabState::Inactive);
+
+    let cell = center(layout.grid.footprint(2, 3, [1, 1]));
+    assert!(step(&mut panel, Some((NAMED_TAB_VIEW, 0)), cell, None).is_none());
+    assert_eq!(panel.hovered_item(), Some(91));
+    assert_eq!(panel.shown_gold(&frame), None);
+
+    for pressed in [true, false] {
+        assert!(step(&mut panel, Some((NAMED_TAB_VIEW, 0)), center(tabs.tab_rect(6)), Some(pressed)).is_none());
+    }
+    assert_eq!(panel.take_navigation(), Some(TabsEvent::NamedTab(1)));
+    assert_eq!(panel.tabs.slot_state(tabs, 6, "Orbs"), TabState::Active);
+    assert_eq!(panel.tabs.slot_state(tabs, 5, "Relics"), TabState::Inactive);
+}

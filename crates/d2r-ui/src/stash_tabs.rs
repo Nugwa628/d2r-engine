@@ -55,6 +55,8 @@ pub const COUNT_INSET: [f32; 2] = [0., -1.];
 
 pub const PERSONAL: usize = 0;
 pub const SHARED: usize = 1;
+/// Confirmed-view tab marker for an active named server tab.
+pub const NAMED_TAB_VIEW: usize = usize::MAX;
 /// The advanced tabs in `BankTabs` order and their widget names.
 pub const ADVANCED: [(usize, &str); 3] = [(2, "advancedstash_gems"), (3, "advancedstash_materials"), (4, "advancedstash_runes")];
 
@@ -499,7 +501,11 @@ impl StashTabs {
 
     /// The remembered Shared page only belongs to the Shared tab.
     pub(crate) fn target(&self) -> (usize, u8) {
-        (self.tab, if self.tab == SHARED { self.page } else { 0 })
+        if let Some(named) = self.named_selected {
+            (NAMED_TAB_VIEW, u8::try_from(named).unwrap_or(u8::MAX))
+        } else {
+            (self.tab, if self.tab == SHARED { self.page } else { 0 })
+        }
     }
 
     pub fn page(&self) -> u8 {
@@ -538,6 +544,11 @@ impl StashTabs {
     /// The chosen named tab. While one is chosen [`StashTabs::tab`] reads Personal and the Personal grid is not drawn.
     pub fn selected_named(&self) -> Option<&NamedTab> {
         self.named_selected.and_then(|i| self.named.get(i))
+    }
+
+    /// The chosen named tab's index into [`StashTabs::named_tabs`].
+    pub fn named_selected_index(&self) -> Option<usize> {
+        self.named_selected
     }
 
     /// Choose the named tab `index` (refused past the list).
@@ -639,6 +650,51 @@ impl StashTabs {
     pub fn set_page(&mut self, page: u8) {
         if page < self.caps.shared_pages {
             self.page = page;
+        }
+    }
+
+    /// Resolves an extra authored `BankTabs` slot beyond the fixed tabs to its server-provided [`NamedTab`] index.
+    pub fn slot_named(&self, tabs: &crate::stash_panel::TabBarLayout, index: usize, label_text: &str) -> Option<usize> {
+        if index == PERSONAL || index == SHARED || self.is_advanced(index) || self.named.is_empty() {
+            return None;
+        }
+        let wanted = label_text.trim();
+        if !wanted.is_empty()
+            && let Some(pos) = self.named.iter().position(|t| t.name.trim().eq_ignore_ascii_case(wanted))
+        {
+            return Some(pos);
+        }
+        let ordinal = (0..index.min(tabs.labels.len()))
+            .filter(|&i| i != PERSONAL && i != SHARED && !self.is_advanced(i))
+            .count();
+        (ordinal < self.named.len()).then_some(ordinal)
+    }
+
+    /// Slot state including custom server-backed named tabs authored in `BankTabs`.
+    pub fn slot_state(&self, tabs: &crate::stash_panel::TabBarLayout, index: usize, label_text: &str) -> crate::stash_panel::TabState {
+        use crate::stash_panel::TabState;
+        if let Some(named) = self.slot_named(tabs, index, label_text) {
+            if self.named_selected == Some(named) { TabState::Active } else { TabState::Inactive }
+        } else {
+            self.state(tabs, index)
+        }
+    }
+
+    /// Click handling for a `BankTabs` slot including custom server-backed named tabs.
+    pub fn click_slot(
+        &mut self,
+        ui: &mut Ui<'_>,
+        tabs: &crate::stash_panel::TabBarLayout,
+        index: usize,
+        label_text: &str,
+        area: Rect,
+    ) -> Option<TabsEvent> {
+        if let Some(named) = self.slot_named(tabs, index, label_text) {
+            let hit = ui.interact(id(&["stash", "tab", &index.to_string()]), area, true);
+            let changes = self.named_selected != Some(named);
+            (hit.clicked && changes && self.select_named(named)).then_some(TabsEvent::NamedTab(named))
+        } else {
+            self.click(ui, index, area)
         }
     }
 

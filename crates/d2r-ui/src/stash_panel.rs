@@ -113,7 +113,7 @@ use crate::inventory::{self, FeedbackStyle, Inventory, Item, Location, ServerCur
 use crate::inventory_layout::{PanelTransform, ScreenGrid};
 use crate::inventory_layout::{self, ButtonLayout, GridLayout, ImageLayout, InventoryLayout, TextLayout, Variant};
 use crate::jsonc::{self, LRect};
-use crate::stash_tabs::{AdvancedClick, TabsEvent, PERSONAL, SHARED};
+use crate::stash_tabs::{AdvancedClick, TabsEvent, NAMED_TAB_VIEW, PERSONAL, SHARED};
 use crate::style::style_of;
 use crate::text::{HAlign, Style, VAlign};
 use crate::ui::{id, Ui};
@@ -719,7 +719,10 @@ impl StashPanel {
     }
 
     fn grid_active(&self) -> bool {
-        self.open && self.target == self.tabs.target() && self.target.0 <= SHARED && self.view.matches(self.target)
+        self.open
+            && self.target == self.tabs.target()
+            && (self.target.0 <= SHARED || self.target.0 == NAMED_TAB_VIEW)
+            && self.view.matches(self.target)
     }
 
     /// Preview placement at a stash footprint's top-left cell. For a server cursor item, exactly one visible
@@ -934,7 +937,7 @@ impl StashPanel {
     }
 
     fn shown_gold(&self, frame: &StashFrame<'_>) -> Option<u32> {
-        if self.grid_active() {
+        if self.grid_active() && self.target.0 <= SHARED {
             frame.gold_bank
         } else if self.view == View::Legacy {
             self.tabs.gold()
@@ -983,24 +986,29 @@ impl StashPanel {
             let polish = std::env::var("D2R_STASH_TAB_POLISH").map_or(true, |v| v.trim() != "0");
             for (index, label) in tabs.labels.iter().enumerate() {
                 let area = transform.rect(tabs.tab_rect(index));
-                if let Some(event) = self.tabs.click(ui, index, area) {
+                let text = ui.assets.text(label);
+                if let Some(event) = self.tabs.click_slot(ui, tabs, index, &text, area) {
                     self.navigate(ui, event);
                 }
-                let state = self.tabs.state(tabs, index); // Was `tab_state(tabs, index)`
+                let state = self.tabs.slot_state(tabs, index, &text);
                 if let Some(f) = tabs.frame(index, state) {
                     ui.image(&tabs.sheet, f, [area.x, area.y], [1.; 4]);
                 }
                 let mut style = tabs.text_style;
                 style.color = if state == TabState::Active { tabs.active_color } else { tabs.inactive_color };
-                let text = ui.assets.text(label);
                 ui.text(&text, &style, area);
-                if state == TabState::Disabled && polish {
-                    let tip_text = ui.assets.text("@stashTabUnavailable");
-                    if !tip_text.is_empty() && tip_text != "@stashTabUnavailable" {
+                if polish {
+                    let tip_text = if state == TabState::Disabled {
+                        let unavailable = ui.assets.text("@stashTabUnavailable");
+                        (!unavailable.is_empty() && unavailable != "@stashTabUnavailable").then_some(unavailable)
+                    } else {
+                        self.tabs.slot_named(tabs, index, &text).and_then(|named| self.tabs.named_hint(named))
+                    };
+                    if let Some(tip_text) = tip_text {
                         let tip = crate::options::tip_style(ui, &serde_json::Value::Null);
                         let scale = ui.h / crate::ui::LAYOUT_HEIGHT;
                         let panel_scale = std::mem::replace(&mut ui.scale, scale);
-                        ui.tooltip(id(&["stash", "tab_disabled", &index.to_string()]), area, &tip_text, &tip);
+                        ui.tooltip(id(&["stash", "tab_tip", &index.to_string()]), area, &tip_text, &tip);
                         ui.scale = panel_scale;
                     }
                 }
@@ -1017,7 +1025,7 @@ impl StashPanel {
             let area = transform.rect(amount.rect);
             inventory::draw_text(ui, amount, &gold.to_string(), area);
         }
-        if let (Some(b), true) = (&layout.withdraw, self.grid_active()) {
+        if let (Some(b), true) = (&layout.withdraw, self.grid_active() && self.target.0 <= SHARED) {
             let p = transform.point(b.at);
             if inventory::button(ui, "stash.gold_withdraw", b, p) {
                 event = Some(StashEvent::Withdraw);

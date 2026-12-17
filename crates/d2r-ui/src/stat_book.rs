@@ -938,6 +938,28 @@ pub fn all_lines<P: StatProvider + ?Sized>(book: &Book, values: &P) -> AllList {
     out
 }
 
+/// Full searchable catalog built from the book's themed pages when no non-zero All Stats bonus rows exist yet.
+pub fn all_catalog_lines<P: StatProvider + ?Sized>(book: &Book, values: &P) -> AllList {
+    let mut out = AllList::default();
+    for page in &book.pages {
+        let head = out.lines.len();
+        out.lines.push(ListLine { heading: true, text: page.title.clone() });
+        out.stats.push(0);
+        for section in &page.sections {
+            for row in &section.rows {
+                let cell = fill_row(row, values);
+                out.lines.push(ListLine { heading: false, text: format!("{}: {}", cell.label, cell.value) });
+                out.stats.push(row.stat[0].id);
+            }
+        }
+        if out.lines.len() == head + 1 {
+            out.lines.pop();
+            out.stats.pop();
+        }
+    }
+    out
+}
+
 /// Where `query` is in `text`, ignoring ASCII case; an empty query is at 0.
 pub fn find(text: &str, query: &str) -> Option<usize> {
     let (t, q) = (text.as_bytes(), query.as_bytes());
@@ -1475,7 +1497,8 @@ impl StatBookState {
     /// Rebuilds the All Stats lines from the current values and re-applies the search. Cheap enough for every frame while
     /// the tab shows; [`StatBookState::snapshot`] does it by itself.
     pub fn refresh<P: StatProvider + ?Sized>(&mut self, values: &P) {
-        self.all = all_lines(&self.book, values);
+        let active = all_lines(&self.book, values);
+        self.all = if active.lines.is_empty() { all_catalog_lines(&self.book, values) } else { active };
         self.apply_filter();
     }
 
@@ -2379,5 +2402,21 @@ mod tests {
         assert_eq!((state.chrome().selected_tab, state.chrome().page_body), (1, true));
         state.select_tab(state.tabs().all_stats());
         assert_eq!((state.chrome().selected_tab, state.chrome().page_body), (state.tabs().all_stats() as usize, true));
+    }
+
+    #[test]
+    fn all_stats_populates_from_book_catalog_when_every_bonus_stat_is_zero() {
+        let mut st = StatBookState::plain();
+        st.select_tab(st.tabs().all_stats());
+        let layout = st.layout(Rect::new(0., 0., 400., 300.), 20., 20.);
+        let zero = StatMap::new();
+        let BodySnapshot::AllStats(snap) = st.snapshot(&layout, &zero).body else { panic!() };
+        assert!(snap.total_rows > 0 && snap.shown_rows == snap.total_rows, "expected catalog rows, got {}", snap.count_text());
+        assert!(!snap.rows.is_empty());
+        assert!(st.set_query("fire"));
+        let BodySnapshot::AllStats(filtered) = st.snapshot(&layout, &zero).body else { panic!() };
+        assert!(filtered.shown_rows > 0 && filtered.shown_rows < filtered.total_rows, "search filters catalog: {}", filtered.count_text());
+        let first_stat = filtered.rows.iter().find(|r| !r.heading).expect("filtered stat row").index;
+        assert!(st.go_to_row(first_stat).is_some(), "catalog rows navigate to their themed page");
     }
 }
