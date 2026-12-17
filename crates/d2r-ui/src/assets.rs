@@ -385,7 +385,12 @@ pub(crate) fn load_strings(files: &dyn Files) -> HashMap<String, String> {
     let namespaced = files.namespaced_strings();
     for t in namespaced.iter().rev().map(String::as_str).chain(STRING_TABLES) {
         match files.read(t) {
-            Ok(b) => add_strings(&mut strings, &b),
+            Ok(b) => {
+                add_strings(&mut strings, &b);
+                if let Some(ns) = namespace_of(t) {
+                    add_namespaced_strings(&mut strings, ns, &b);
+                }
+            }
             Err(e) => eprintln!("906 ui WARNING string table {t}: {e}"),
         }
     }
@@ -406,6 +411,24 @@ pub(crate) fn load_strings(files: &dyn Files) -> HashMap<String, String> {
         }
     }
     strings
+}
+
+/// The lower-case `<namespace>` of a `data/local/lng/strings/<namespace>/<file>.json` path.
+fn namespace_of(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix(d2r_assets::item_catalog::NAMESPACED_STRINGS)?;
+    let (ns, file) = rest.split_once('/')?;
+    (!ns.is_empty() && !file.contains('/')).then_some(ns)
+}
+
+/// Adds the `<namespace>:<Key>` form of every pair of a namespaced table; a form already in `strings` stays, as does the first entry of a key.
+fn add_namespaced_strings(strings: &mut HashMap<String, String>, namespace: &str, bytes: &[u8]) {
+    if let Ok(Value::Array(rows)) = serde_json::from_slice::<Value>(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)) {
+        for r in rows {
+            if let (Some(k), Some(v)) = (r.get("Key").and_then(Value::as_str), r.get("enUS").and_then(Value::as_str)) {
+                strings.entry(format!("{namespace}:{k}")).or_insert_with(|| v.to_string());
+            }
+        }
+    }
 }
 
 /// The `Key` -> `enUS` pairs of a string table. A key already in `strings` stays, as does the first entry of a key.
@@ -624,11 +647,20 @@ impl Assets {
         self.text_with_hooks(d2_mod::global_hooks(), s)
     }
 
+    /// A layout string key: as written, else `d2r:<Key>` as `<Key>`, else `<namespace>:<Key>` (namespace lower-cased) or `<Key>`.
+    fn string_for(&self, key: &str) -> Option<&str> {
+        if let Some(v) = self.strings.get(key) {
+            return Some(v);
+        }
+        let (ns, plain) = key.split_once(':')?;
+        self.strings.get(&format!("{}:{plain}", ns.to_ascii_lowercase())).or_else(|| self.strings.get(plain)).map(String::as_str)
+    }
+
     fn text_unhooked(&self, s: &str) -> String {
         let body = s.trim_start_matches(' ');
         let lead = &s[..s.len() - body.len()];
         match body.strip_prefix('@') {
-            Some(k) => format!("{lead}{}", self.strings.get(k).cloned().unwrap_or_else(|| k.to_string())),
+            Some(k) => format!("{lead}{}", self.string_for(k).unwrap_or(k)),
             None => s.to_string(),
         }
     }
@@ -639,7 +671,7 @@ impl Assets {
         let lead = &s[..s.len() - body.len()];
         match body.strip_prefix('@') {
             Some(k) => {
-                let base = self.strings.get(k).map(String::as_str);
+                let base = self.string_for(k);
                 let resolved = resolve_localized_with(hooks, k, "enUS", base)
                     .unwrap_or_else(|| k.to_string());
                 format!("{lead}{resolved}")
@@ -1053,6 +1085,48 @@ mod tests {
         assert_eq!(a.text("@AdvancedUI"), "User Interface");
         assert_eq!(a.text("  plain"), "  plain");
         assert_eq!(a.text("@Missing"), "Missing");
+    }
+
+    #[test]
+    fn namespaced_references_resolve_with_and_without_hooks() {
+        let strings = HashMap::from([
+            ("OptionsHD".to_string(), "Options".to_string()),
+            ("customns:MenuCredit".to_string(), "Credits".to_string()),
+            ("MenuCredit".to_string(), "Plain Credits".to_string()),
+            ("OnlyNs".to_string(), "Only".to_string()),
+        ]);
+        let assets = Assets::synthetic(Profile::default(), Vec::new(), strings);
+        let hooks = HookRegistry::new();
+        for (text, want) in [
+            ("@d2r:OptionsHD", "Options"),
+            ("  @D2R:OptionsHD", "  Options"),
+            ("@customns:MenuCredit", "Credits"),
+            ("@CustomNS:MenuCredit", "Credits"),
+            ("@othermod:MenuCredit", "Plain Credits"),
+            ("@othermod:OnlyNs", "Only"),
+            ("@OptionsHD", "Options"),
+            ("@d2r:Unknown", "d2r:Unknown"),
+            ("@customns:Unknown", "customns:Unknown"),
+        ] {
+            assert_eq!(assets.text_unhooked(text), want, "{text}");
+            assert_eq!(assets.text_with_hooks(&hooks, text), want, "{text} (hooks)");
+        }
+    }
+
+    #[test]
+    fn namespaced_files_also_register_the_prefixed_keys() {
+        let mut files = retail();
+        files.0.insert("data/local/lng/strings/custom_ns/a.json", table(&[("MenuCredit", "Credits A"), ("MenuCredit", "dup"), ("OptionsHD", "Options")]));
+        files.0.insert("data/local/lng/strings/custom_ns/z.json", table(&[("MenuCredit", "Credits Z")]));
+        let strings = load_strings(&files);
+        let get = |k: &str| strings.get(k).map(String::as_str);
+        assert_eq!(get("custom_ns:MenuCredit"), Some("Credits Z"), "the later file wins");
+        assert_eq!((get("custom_ns:OptionsHD"), get("OptionsHD")), (Some("Options"), Some("Options")));
+        assert_eq!(get("MenuCredit"), Some("Credits Z"));
+        assert_eq!(get("custom_ns:AdvancedUI"), None, "retail tables get no prefix");
+        let assets = Assets::synthetic(Profile::default(), Vec::new(), strings);
+        assert_eq!(assets.text_unhooked("@custom_ns:MenuCredit"), "Credits Z");
+        assert_eq!(assets.text_unhooked("@d2r:OptionsHD"), "Options");
     }
 
     #[test]
