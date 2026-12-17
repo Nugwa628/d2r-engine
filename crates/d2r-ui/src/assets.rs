@@ -11,6 +11,8 @@
 //!   with Philosopher). English has no remapping, so each face draws with its own font. Font name -> installed file
 //!   ([`FONT_FILES`]): HYPOTHESIS by the files' own `name` table family names (wiki Technical/UI fonts per face).
 //! - strings: `data/local/lng/strings/*.json`, `Key` -> `enUS` (SOURCE; `@Key` in a layout).
+use crate::dc6_sheet::{self, BgrPalette};
+use crate::draw::Rect;
 use crate::jsonc::{self, Profile};
 use ab_glyph::FontArc;
 use d2_mod::{HookPoint, HookRegistry, LocalizationResolve, LocalizationResolvePayload};
@@ -20,6 +22,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 pub const PROFILE_HD: &str = "data/global/ui/layouts/_profilehd.json";
+pub const PROFILE_SD: &str = "data/global/ui/layouts/_profilesd.json";
 /// Large Font Mode profile (`"basedOn": "HD"`; Settings.json "Low Vision Mode").
 pub const PROFILE_LV: &str = "data/global/ui/layouts/_profilelv.json";
 pub const LAYOUTS: &str = "data/global/ui/layouts/";
@@ -171,6 +174,73 @@ impl Files for DirReader {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum UiMode {
+    #[default]
+    Hd,
+    Classic {
+        viewport: Rect,
+        ref_size: [f32; 2],
+    },
+}
+
+impl UiMode {
+    pub const CLASSIC_REF_SIZE: [f32; 2] = [800., 600.];
+
+    pub const fn classic(viewport: Rect, ref_size: [f32; 2]) -> Self {
+        Self::Classic { viewport, ref_size }
+    }
+
+    pub const fn is_classic(self) -> bool {
+        matches!(self, Self::Classic { .. })
+    }
+
+    pub const fn is_hd(self) -> bool {
+        matches!(self, Self::Hd)
+    }
+
+    pub const fn layout_height(self) -> f32 {
+        match self {
+            Self::Hd => crate::ui::LAYOUT_HEIGHT,
+            Self::Classic { ref_size, .. } => ref_size[1],
+        }
+    }
+
+    pub fn scale(self) -> f32 {
+        match self {
+            Self::Hd => 1.0,
+            Self::Classic { viewport, ref_size } => {
+                if ref_size[0] > 0. && ref_size[1] > 0. {
+                    (viewport.h / ref_size[1]).min(viewport.w / ref_size[0])
+                } else {
+                    1.0
+                }
+            }
+        }
+    }
+
+    pub fn scale_for(self, output_h: f32) -> f32 {
+        match self {
+            Self::Hd => output_h / crate::ui::LAYOUT_HEIGHT,
+            Self::Classic { .. } => self.scale(),
+        }
+    }
+
+    pub const fn origin(self) -> [f32; 2] {
+        match self {
+            Self::Hd => [0., 0.],
+            Self::Classic { viewport, .. } => [viewport.x, viewport.y],
+        }
+    }
+
+    pub const fn extent(self, output: [f32; 2]) -> [f32; 2] {
+        match self {
+            Self::Hd => output,
+            Self::Classic { viewport, .. } => [viewport.w, viewport.h],
+        }
+    }
+}
+
 /// Layout sprite name -> installed file.
 pub fn sprite_path(name: &str) -> String {
     let n = name.replace('\\', "/").to_ascii_lowercase();
@@ -178,7 +248,36 @@ pub fn sprite_path(name: &str) -> String {
     format!("data/hd/global/ui/{n}.sprite")
 }
 
-/// One decoded `SpA1` strip (RGBA8 straight alpha), frames side by side at `stride`.
+pub fn dc6_path(name: &str) -> String {
+    let n = name.replace('\\', "/").to_ascii_lowercase();
+    let n = n.trim_start_matches('/');
+    let n = n.strip_suffix(".dc6").or_else(|| n.strip_suffix(".sprite")).unwrap_or(n);
+    if n.starts_with("data/global/") {
+        format!("{n}.dc6")
+    } else {
+        format!("data/global/ui/{n}.dc6")
+    }
+}
+
+pub fn classic_item_icon_path(path: &str) -> Option<String> {
+    let n = path.replace('\\', "/").to_ascii_lowercase();
+    let n = n.trim_start_matches('/');
+    if n.is_empty() || n.starts_with("data/hd/") {
+        return None;
+    }
+    let n = n.strip_suffix(".dc6").unwrap_or(n);
+    if let Some(rest) = n.strip_prefix("data/global/items/") {
+        (!rest.is_empty()).then(|| format!("data/global/items/{rest}.dc6"))
+    } else if n.starts_with("data/global/") {
+        None
+    } else if let Some(rest) = n.strip_prefix("items/") {
+        (!rest.is_empty()).then(|| format!("data/global/items/{rest}.dc6"))
+    } else {
+        Some(format!("data/global/items/{n}.dc6"))
+    }
+}
+
+/// One decoded `SpA1` strip or shelf-packed DC6 atlas (RGBA8 straight alpha).
 #[derive(Debug)]
 pub struct Sheet {
     pub name: String,
@@ -188,6 +287,7 @@ pub struct Sheet {
     pub stride: u32,
     pub strip_w: u32,
     pub rgba: Vec<u8>,
+    pub frame_rects: Vec<[u32; 4]>,
 }
 
 impl Sheet {
@@ -205,20 +305,44 @@ impl Sheet {
             { h.frame_width + 1 } else { h.stride() },
             strip_w: h.strip_width,
             rgba,
+            frame_rects: Vec::new(),
         })
     }
-    /// Source rect (x, y, w, h) of frame `f` in the strip (clamped to the last frame).
+    /// Source rect (x, y, w, h) of frame `f` in the strip or atlas (clamped to the last frame).
     pub fn frame_rect(&self, f: u32) -> [u32; 4] {
+        if !self.frame_rects.is_empty() {
+            let idx = (f as usize).min(self.frame_rects.len() - 1);
+            return self.frame_rects[idx];
+        }
         let f = f.min(self.frames.saturating_sub(1));
         [f * self.stride, 0, self.frame_w, self.h]
     }
+    pub fn frame_size(&self, frame: u32) -> (u32, u32) {
+        let [_, _, w, h] = self.frame_rect(frame);
+        (w, h)
+    }
+    /// Pixel-space source rect `[x, y, w, h]` for `DrawList::quad`.
+    pub fn frame_uv(&self, frame: u32) -> [f32; 4] {
+        let [x, y, w, h] = self.frame_rect(frame);
+        [x as f32, y as f32, w as f32, h as f32]
+    }
     pub fn size(&self) -> [f32; 2] {
-        [self.frame_w as f32, self.h as f32]
+        let (w, h) = self.frame_size(0);
+        [w as f32, h as f32]
     }
     /// Synthetic sheet for tests.
     pub fn solid(name: &str, w: u32, h: u32, frames: u32, rgba: [u8; 4]) -> Self {
         let strip_w = w * frames;
-        Sheet { name: name.into(), frame_w: w, h, frames, stride: w, strip_w, rgba: rgba.repeat((strip_w * h) as usize) }
+        Sheet {
+            name: name.into(),
+            frame_w: w,
+            h,
+            frames,
+            stride: w,
+            strip_w,
+            rgba: rgba.repeat((strip_w * h) as usize),
+            frame_rects: Vec::new(),
+        }
     }
 }
 
@@ -292,6 +416,8 @@ fn import_widget_fields(widget: &mut Value, source: Option<&Value>, calibration:
 pub struct Assets {
     files: Box<dyn Files>,
     pub profile: Profile,
+    pub profile_sd: Profile,
+    units_palette: OnceCell<BgrPalette>,
     pub(crate) bestiary_title: Option<SheetRef>,
     pub(crate) bestiary_crystal: Option<SheetRef>,
     pub(crate) bestiary_rail: OnceCell<Option<crate::cinematic_chrome::RailArt>>,
@@ -449,6 +575,14 @@ impl Assets {
 
     pub fn load(files: Box<dyn Files>) -> Result<Self, String> {
         let profile = Profile::from_value(jsonc::parse(&String::from_utf8_lossy(&files.read(PROFILE_HD)?))?);
+        let mut missing = Vec::new();
+        let profile_sd = match files.read(PROFILE_SD).and_then(|b| jsonc::parse(&String::from_utf8_lossy(&b))) {
+            Ok(v) => Profile::from_value(v),
+            Err(e) => {
+                missing.push(format!("profile {PROFILE_SD}: {e}"));
+                Profile::default()
+            }
+        };
         let strings = load_strings(files.as_ref());
         let global = files.read(GLOBAL_DATA).and_then(|b| jsonc::parse(&String::from_utf8_lossy(&b)));
         if let Err(e) = &global {
@@ -459,7 +593,6 @@ impl Assets {
             .iter()
             .map(|n| font_file(n).ok_or_else(|| format!("no installed file for font {n:?}")).and_then(|path| files.read(path)))
             .collect();
-        let mut missing = Vec::new();
         let fonts = parse_faces(bytes, &font_names, &mut missing).ok_or_else(|| format!("font Exocet ({}): unreadable", font_names[0]))?;
         for m in &missing {
             eprintln!("906 ui WARNING {m}");
@@ -467,6 +600,8 @@ impl Assets {
         let mut assets = Assets {
             files,
             profile,
+            profile_sd,
+            units_palette: OnceCell::new(),
             hd_saved: None,
             bestiary_title: None,
             bestiary_crystal: None,
@@ -558,9 +693,77 @@ impl Assets {
         jsonc::fields(&self.layout(file), &self.profile, widget).unwrap_or(Value::Null)
     }
 
+    pub fn profile_for(&self, mode: UiMode) -> &Profile {
+        match mode {
+            UiMode::Hd => &self.profile,
+            UiMode::Classic { .. } => &self.profile_sd,
+        }
+    }
+
+    pub fn fields_for(&self, mode: UiMode, file: &str, widget: &str) -> Value {
+        jsonc::fields(&self.layout(file), self.profile_for(mode), widget).unwrap_or(Value::Null)
+    }
+
     /// Resolved profile value `$name`.
     pub fn var(&self, name: &str) -> Value {
         self.profile.resolve(&Value::String(format!("${name}")))
+    }
+
+    pub fn var_for(&self, mode: UiMode, name: &str) -> Value {
+        self.profile_for(mode).resolve(&Value::String(format!("${name}")))
+    }
+
+    pub fn units_palette(&self) -> &BgrPalette {
+        self.units_palette.get_or_init(|| {
+            match self.files.read(dc6_sheet::UNITS_PALETTE).and_then(|b| BgrPalette::parse(&b)) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.missing.borrow_mut().push(format!("palette {}: {e}", dc6_sheet::UNITS_PALETTE));
+                    BgrPalette::fallback()
+                }
+            }
+        })
+    }
+
+    pub fn sheet_for(&self, mode: UiMode, name: &str) -> Option<SheetRef> {
+        match mode {
+            UiMode::Hd => self.sheet(name),
+            UiMode::Classic { .. } => self.dc6_sheet(&dc6_path(name)),
+        }
+    }
+
+    pub fn item_icon_for(&self, mode: UiMode, path: &str) -> Option<SheetRef> {
+        match mode {
+            UiMode::Hd => {
+                if let Some(sheet_name) = crate::inventory::icon_sheet(path) {
+                    self.sheet(sheet_name)
+                } else if path.starts_with("items/") {
+                    self.sheet(path)
+                } else {
+                    None
+                }
+            }
+            UiMode::Classic { .. } => {
+                let key = classic_item_icon_path(path)?;
+                self.dc6_sheet(&key)
+            }
+        }
+    }
+
+    fn dc6_sheet(&self, key: &str) -> Option<SheetRef> {
+        if let Some(s) = self.sheets.borrow().get(key) {
+            return s.clone();
+        }
+        let pal = self.units_palette();
+        let s = match self.files.read(key).and_then(|b| dc6_sheet::decode_dc6_sheet(key, &b, pal)) {
+            Ok(s) => Some(Arc::new(s)),
+            Err(e) => {
+                self.missing.borrow_mut().push(format!("dc6 {key}: {e}"));
+                None
+            }
+        };
+        self.sheets.borrow_mut().insert(key.to_string(), s.clone());
+        s
     }
 
     /// Sprite sheet of a layout name (shared; `None` when the file is missing or unreadable).
@@ -632,6 +835,15 @@ impl Assets {
         self.raw_sheets.borrow_mut().clear();
         *self.lower_hud.borrow_mut() = None;
         self.sheets.borrow_mut().insert(sprite_path(name), Some(Arc::new(s)));
+    }
+
+    pub fn insert_sheet_for(&self, mode: UiMode, name: &str, s: Sheet) {
+        match mode {
+            UiMode::Hd => self.insert_sheet(name, s),
+            UiMode::Classic { .. } => {
+                self.sheets.borrow_mut().insert(dc6_path(name), Some(Arc::new(s)));
+            }
+        }
     }
 
     /// `@Key` -> enUS text; other text unchanged; unknown keys keep the key (visible, never invented).
@@ -713,6 +925,8 @@ impl Assets {
         Assets {
             files: Box::new(NoFiles),
             profile,
+            profile_sd: Profile::default(),
+            units_palette: OnceCell::new(),
             hd_saved: None,
             bestiary_title: None,
             bestiary_crystal: None,
@@ -1004,6 +1218,52 @@ mod tests {
         assert_eq!(sprite_path("PauseMenu\\PauseButton"), "data/hd/global/ui/pausemenu/pausebutton.sprite");
         assert_eq!(sprite_path("\\PANEL\\Options\\FrontEndOptionsBG"), "data/hd/global/ui/panel/options/frontendoptionsbg.sprite");
         assert_eq!(sprite_path("FrontEnd/HD/Final/FrontEnd_ButtonSmall"), "data/hd/global/ui/frontend/hd/final/frontend_buttonsmall.sprite");
+    }
+
+    #[test]
+    fn classic_dc6_and_item_icon_paths() {
+        assert_eq!(dc6_path("PANEL\\invchar6"), "data/global/ui/panel/invchar6.dc6");
+        assert_eq!(dc6_path("\\PANEL\\invchar6.dc6"), "data/global/ui/panel/invchar6.dc6");
+        assert_eq!(dc6_path("PANEL\\gemsocket.sprite"), "data/global/ui/panel/gemsocket.dc6");
+        assert_eq!(dc6_path("data/global/items/invhax"), "data/global/items/invhax.dc6");
+        assert_eq!(dc6_path("data/global/items/invhax.dc6"), "data/global/items/invhax.dc6");
+
+        assert_eq!(classic_item_icon_path("data/global/items/invhax.dc6").as_deref(), Some("data/global/items/invhax.dc6"));
+        assert_eq!(classic_item_icon_path("data/global/items/invhax").as_deref(), Some("data/global/items/invhax.dc6"));
+        assert_eq!(classic_item_icon_path("items/invhax").as_deref(), Some("data/global/items/invhax.dc6"));
+        assert_eq!(classic_item_icon_path("invaxe").as_deref(), Some("data/global/items/invaxe.dc6"));
+        assert_eq!(classic_item_icon_path("data/hd/global/ui/items/weapon/axe/hand_axe.sprite"), None);
+        assert_eq!(classic_item_icon_path("data/global/ui/panel/invchar6.dc6"), None);
+    }
+
+    #[test]
+    fn installed_profilesd_and_classic_dc6_assets_load() {
+        let reader = GameReader::new().expect("installed game files");
+        let assets = Assets::load(Box::new(reader)).expect("load UI assets");
+        let classic = UiMode::classic(Rect::new(240., 0., 1440., 1080.), UiMode::CLASSIC_REF_SIZE);
+
+        let cell = assets.var_for(classic, "ItemCellSize");
+        assert_eq!(jsonc::xy_of(Some(&cell)), [29., 29.], "raw ItemCellSize={cell:?}");
+        let left_anchor = assets.var_for(classic, "LeftPanelAnchor");
+        assert_eq!(jsonc::xy_of(Some(&left_anchor)), [0.5, 0.5], "raw LeftPanelAnchor={left_anchor:?}");
+        let right_anchor = assets.var_for(classic, "RightPanelAnchor");
+        assert_eq!(jsonc::xy_of(Some(&right_anchor)), [0.5, 0.5], "raw RightPanelAnchor={right_anchor:?}");
+
+        let inv = assets.sheet_for(classic, "PANEL\\invchar6").expect("installed invchar6.dc6");
+        assert!(inv.frames >= 8, "invchar6 frames={}", inv.frames);
+        assert_eq!(inv.frame_size(4), (256, 256));
+        assert_eq!(inv.frame_size(5), (64, 256));
+        assert_eq!(inv.frame_size(6), (256, 176));
+        assert_eq!(inv.frame_size(7), (64, 176));
+
+        let axe = assets.item_icon_for(classic, "data/global/items/invhax.dc6").expect("installed invhax.dc6");
+        assert!(axe.frames >= 1 && axe.frame_size(0).0 > 0 && axe.frame_size(0).1 > 0);
+        assert_eq!(crate::inventory::icon_sheet_for(classic, "data/global/items/invhax.dc6"), Some("data/global/items/invhax"));
+        assert_eq!(crate::inventory::icon_sheet_for(UiMode::Hd, "data/global/items/invhax.dc6"), None);
+        assert_eq!(
+            crate::inventory::icon_sheet_for(UiMode::Hd, "data/hd/global/ui/items/weapon/axe/hand_axe.sprite"),
+            Some("items/weapon/axe/hand_axe")
+        );
     }
     #[test]
     fn frame_rects() {

@@ -30,7 +30,7 @@
 //!   premultiplied RGB 151 left / 61 right), frame 1 over its right half (`II`, 60 / 151). So the `*_selected` images
 //!   (frame 0) show set I active and the plain ones (frame 1) set II active.
 //! - The controller layouts (`controller/playerinventory*layouthd.json`) are not read (mouse panel only).
-use crate::assets::Assets;
+use crate::assets::{Assets, UiMode};
 use crate::jsonc::{self, LRect};
 use crate::style::style_of;
 use crate::text::Style;
@@ -49,9 +49,14 @@ impl Variant {
         if expansion { Self::Expansion } else { Self::Classic }
     }
     pub fn layout_file(self) -> &'static str {
-        match self {
-            Self::Classic => "playerinventoryoriginallayouthd.json",
-            Self::Expansion => "playerinventoryexpansionlayouthd.json",
+        self.layout_file_for(UiMode::Hd)
+    }
+    pub fn layout_file_for(self, mode: UiMode) -> &'static str {
+        match (self, mode) {
+            (Self::Classic, UiMode::Hd) => "playerinventoryoriginallayouthd.json",
+            (Self::Expansion, UiMode::Hd) => "playerinventoryexpansionlayouthd.json",
+            (Self::Classic, UiMode::Classic { .. }) => "playerinventoryoriginallayout.json",
+            (Self::Expansion, UiMode::Classic { .. }) => "playerinventoryexpansionlayout.json",
         }
     }
 }
@@ -109,10 +114,21 @@ impl ButtonLayout {
     /// Four button frames from `fields` (`normalFrame` / `pressedFrame` / `disabledFrame` / `hoveredFrame`).
     pub fn frames(&self) -> crate::ui::Frames {
         let num = |k: &str| jsonc::num(self.fields.get(k)).map(|v| v as u32);
-        let normal = num("normalFrame").unwrap_or(0);
-        let hovered = num("hoveredFrame").unwrap_or(self.hovered_frame);
-        let pressed = num("pressedFrame").unwrap_or(if hovered == 1 { 2 } else { 1 });
-        let disabled = num("disabledFrame").unwrap_or(if hovered == 1 && pressed == 2 { 3 } else { 2 });
+        let explicit_normal = num("normalFrame");
+        let normal = explicit_normal.unwrap_or(0);
+        let hovered = num("hoveredFrame").unwrap_or_else(|| {
+            if explicit_normal.is_some() && normal > 0 { normal } else { self.hovered_frame }
+        });
+        let pressed = num("pressedFrame").unwrap_or(if hovered == 1 { 2 } else { normal + 1 });
+        let disabled = num("disabledFrame").unwrap_or_else(|| {
+            if explicit_normal.is_some() && normal > 0 {
+                normal
+            } else if hovered == 1 && pressed == 2 {
+                3
+            } else {
+                2
+            }
+        });
         crate::ui::Frames { normal, pressed, disabled, hovered }
     }
 }
@@ -132,6 +148,77 @@ pub struct ImageLayout {
     pub at: [f32; 2],
     pub sheet: String,
     pub frame: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridImageLayout {
+    pub at: [f32; 2],
+    pub sheet: String,
+    pub start_frame: u32,
+    pub frames: u32,
+    pub rows: u32,
+}
+
+impl GridImageLayout {
+    pub fn from_fields(fields: &Value) -> Option<Self> {
+        Some(Self {
+            at: jsonc::xy_of(fields.get("rect")),
+            sheet: fields.get("filename")?.as_str()?.to_string(),
+            start_frame: jsonc::num(fields.get("frame")).unwrap_or(0.).max(0.) as u32,
+            frames: jsonc::num(fields.get("frames")).unwrap_or(1.).max(1.) as u32,
+            rows: jsonc::num(fields.get("rows")).unwrap_or(1.).max(1.) as u32,
+        })
+    }
+
+    pub fn from_widget(node: &Value, profile: &jsonc::Profile) -> Option<Self> {
+        let fields = profile.resolve(node.get("fields").unwrap_or(&Value::Null));
+        Self::from_fields(&fields)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PanelBackground {
+    Image(ImageLayout),
+    Grid(GridImageLayout),
+}
+
+impl PanelBackground {
+    pub fn from_widget(node: &Value, profile: &jsonc::Profile) -> Option<Self> {
+        let fields = profile.resolve(node.get("fields").unwrap_or(&Value::Null));
+        if node.get("type").and_then(Value::as_str) == Some("GridImageWidget") {
+            return Some(Self::Grid(GridImageLayout::from_fields(&fields)?));
+        }
+        Some(Self::Image(ImageLayout {
+            at: jsonc::xy_of(fields.get("rect")),
+            sheet: fields.get("filename")?.as_str()?.to_string(),
+            frame: jsonc::num(fields.get("frame")).unwrap_or(0.).max(0.) as u32,
+        }))
+    }
+
+    pub fn find(tree: &Value, profile: &jsonc::Profile, name: &str) -> Option<Self> {
+        Self::from_widget(jsonc::find(tree, name)?, profile)
+    }
+
+    pub fn sheet(&self) -> &str {
+        match self {
+            Self::Image(img) => &img.sheet,
+            Self::Grid(grid) => &grid.sheet,
+        }
+    }
+
+    pub fn at(&self) -> [f32; 2] {
+        match self {
+            Self::Image(img) => img.at,
+            Self::Grid(grid) => grid.at,
+        }
+    }
+
+    pub fn draw(&self, ui: &mut crate::ui::Ui<'_>, transform: PanelTransform, tint: [f32; 4]) -> crate::draw::Rect {
+        match self {
+            Self::Image(img) => ui.image(&img.sheet, img.frame, transform.point(img.at), tint),
+            Self::Grid(grid) => ui.grid_image(grid, transform, tint),
+        }
+    }
 }
 
 /// Columns and rows of an item grid, as the server's `inventory.txt` (`gridX`, `gridY`) publishes them.
@@ -245,6 +332,30 @@ impl PanelTransform {
         }
     }
 
+    pub fn new_in_mode(mode: UiMode, extent: [f32; 2], anchor: [f32; 2], root: LRect, panel_scale: f32) -> Self {
+        match mode {
+            UiMode::Hd => Self::new(extent, anchor, root, panel_scale),
+            UiMode::Classic { viewport, .. } => {
+                let scale = mode.scale();
+                Self {
+                    origin: [
+                        viewport.x + anchor[0] * viewport.w + root.x * scale,
+                        viewport.y + anchor[1] * viewport.h + root.y * scale,
+                    ],
+                    scale: scale * panel_scale,
+                }
+            }
+        }
+    }
+
+    pub fn for_ui(ui: &crate::ui::Ui<'_>, anchor: [f32; 2], root: LRect, panel_scale: f32) -> Self {
+        Self::new_in_mode(ui.mode, [ui.w, ui.h], anchor, root, panel_scale)
+    }
+
+    pub fn scale(self) -> f32 {
+        self.scale
+    }
+
     pub fn point(self, [x, y]: [f32; 2]) -> [f32; 2] {
         [self.origin[0] + x * self.scale, self.origin[1] + y * self.scale]
     }
@@ -267,7 +378,7 @@ impl PanelTransform {
 
     /// Sprite sizes and text inside the panel use its local scale. Restore the
     /// output transform even when the panel renderer returns a close event.
-    pub(crate) fn paint<T>(self, ui: &mut crate::ui::Ui<'_>, f: impl FnOnce(&mut crate::ui::Ui<'_>) -> T) -> T {
+    pub fn paint<T>(self, ui: &mut crate::ui::Ui<'_>, f: impl FnOnce(&mut crate::ui::Ui<'_>) -> T) -> T {
         let output_scale = std::mem::replace(&mut ui.scale, self.scale);
         let result = f(ui);
         ui.scale = output_scale;
@@ -360,7 +471,7 @@ pub struct InventoryLayout {
     pub rect: LRect,
     pub panel_scale: f32,
     pub click_catcher: LRect,
-    pub background: Option<ImageLayout>,
+    pub background: Option<PanelBackground>,
     pub hinge: Option<ImageLayout>,
     pub title: Option<TextLayout>,
     pub gold_amount: Option<TextLayout>,
@@ -377,6 +488,14 @@ impl InventoryLayout {
         PanelTransform::new(extent, self.anchor, self.rect, self.panel_scale)
     }
 
+    pub fn transform_in_mode(&self, mode: UiMode, extent: [f32; 2]) -> PanelTransform {
+        PanelTransform::new_in_mode(mode, extent, self.anchor, self.rect, self.panel_scale)
+    }
+
+    pub fn transform_for_ui(&self, ui: &crate::ui::Ui<'_>) -> PanelTransform {
+        PanelTransform::for_ui(ui, self.anchor, self.rect, self.panel_scale)
+    }
+
     /// The click catcher grown to cover a served bag of `dims`.
     pub fn catcher_for(&self, dims: GridDims) -> LRect {
         let [dx, dy] = self.grid.growth(dims);
@@ -385,9 +504,13 @@ impl InventoryLayout {
 
     /// Screen rect of the panel for a served bag of `dims` (world click routing; [`Self::catcher_for`]).
     pub fn bounds_for(&self, extent: [f32; 2], dims: GridDims) -> crate::draw::Rect {
+        self.bounds_for_in_mode(UiMode::Hd, extent, dims)
+    }
+
+    pub fn bounds_for_in_mode(&self, mode: UiMode, extent: [f32; 2], dims: GridDims) -> crate::draw::Rect {
         let [dx, dy] = self.grid.growth(dims);
         let root = LRect { w: self.rect.w + dx, h: self.rect.h + dy, ..self.rect };
-        self.transform(extent).bounds(root, self.catcher_for(dims))
+        self.transform_in_mode(mode, extent).bounds(root, self.catcher_for(dims))
     }
 
     /// Bag cell for a carried footprint at an independent pointer sample, in frame pixels (the connected client's
@@ -403,8 +526,12 @@ impl InventoryLayout {
 
     /// Reads the installed layout of `variant` (with its `basedOn` base) through the HD profile.
     pub fn load(assets: &Assets, variant: Variant) -> Result<Self, String> {
-        let tree = merged(assets, variant.layout_file(), 0);
-        Self::from_tree(&tree, &assets.profile, variant)
+        Self::load_for(assets, variant, UiMode::Hd)
+    }
+
+    pub fn load_for(assets: &Assets, variant: Variant, mode: UiMode) -> Result<Self, String> {
+        let tree = merged(assets, variant.layout_file_for(mode), 0);
+        Self::from_tree(&tree, assets.profile_for(mode), variant)
     }
 
     /// Reads an already merged widget tree (tests use the installed text).
@@ -500,7 +627,7 @@ impl InventoryLayout {
             rect,
             panel_scale: jsonc::rect_scale(root.get("rect")),
             click_catcher: fields("click_catcher").map(|f| jsonc::rect_of(f.get("rect"))).unwrap_or(LRect { x: 0., y: 0., w: rect.w, h: rect.h }),
-            background: image("background"),
+            background: PanelBackground::find(tree, profile, "background"),
             hinge: image("RightHinge"),
             title: text("title"),
             gold_amount: text("gold_amount"),
@@ -672,7 +799,7 @@ mod tests {
         let classic_tree = classic_input();
         let classic = InventoryLayout::from_tree(&classic_tree, &p, Variant::Classic).unwrap();
         assert_eq!((classic.anchor, classic.rect), ([1.0, 0.397], LRect { x: -1394., y: -651., w: 1162., h: 1507. }));
-        assert_eq!(classic.background.as_ref().unwrap().sheet, "PANEL\\Inventory\\Classic_Background");
+        assert_eq!(classic.background.as_ref().unwrap().sheet(), "PANEL\\Inventory\\Classic_Background");
         assert_eq!(classic.hinge.as_ref().unwrap().at, [1076., 630.]);
         assert_eq!(classic.grid, GridLayout { origin: [93., 897.], cells: [10, 4], cell: [98., 98.], scale: 1., gem_socket: Some("PANEL\\gemsocket".into()) });
         assert_eq!(classic.grid.footprint(9, 3, [1, 1]), LRect { x: 93. + 9. * 98., y: 897. + 3. * 98., w: 98., h: 98. });
@@ -705,7 +832,7 @@ mod tests {
         let expansion_tree = merge_widget(&classic_tree, &expansion_input());
         assert!(expansion_tree.get("basedOn").is_none());
         let expansion = InventoryLayout::from_tree(&expansion_tree, &p, Variant::Expansion).unwrap();
-        assert_eq!(expansion.background.as_ref().unwrap().sheet, "PANEL\\Inventory\\Background");
+        assert_eq!(expansion.background.as_ref().unwrap().sheet(), "PANEL\\Inventory\\Background");
         assert_eq!((expansion.rect, expansion.grid.clone(), expansion.close.clone()), (classic.rect, classic.grid.clone(), classic.close.clone()), "unlisted fields come from the base");
         assert_eq!(expansion.click_catcher, classic.click_catcher);
         assert_eq!(expansion.slots.len(), classic.slots.len());
@@ -881,5 +1008,79 @@ mod tests {
         let ids: Vec<u8> = all.iter().map(|n| body_loc_of(n).unwrap()).collect();
         assert_eq!(ids, (1..=10).collect::<Vec<u8>>());
         assert_eq!(body_loc_of("rrin"), None);
+    }
+
+    #[test]
+    fn classic_panel_transform_anchors_inside_4x3_pillarbox_and_16x9_viewports() {
+        use crate::draw::Rect;
+
+        let left_rect = LRect { x: -320., y: -240., w: 320., h: 432. };
+        let right_rect = LRect { x: 0., y: -240., w: 320., h: 432. };
+        let anchor = [0.5, 0.5];
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-3, "{a} vs {b}");
+
+        let native = UiMode::classic(Rect::new(0., 0., 800., 600.), UiMode::CLASSIC_REF_SIZE);
+        let l0 = PanelTransform::new_in_mode(native, [800., 600.], anchor, left_rect, 1.);
+        let r0 = PanelTransform::new_in_mode(native, [800., 600.], anchor, right_rect, 1.);
+        assert_eq!(l0.origin, [80., 60.]);
+        assert_eq!(r0.origin, [400., 60.]);
+        assert_eq!(l0.rect(LRect { x: 0., y: 0., w: 320., h: 432. }), Rect::new(80., 60., 320., 432.));
+        assert_eq!(r0.rect(LRect { x: 0., y: 0., w: 320., h: 432. }), Rect::new(400., 60., 320., 432.));
+
+        let pillarbox = Rect::new(240., 0., 1440., 1080.);
+        let pb_mode = UiMode::classic(pillarbox, UiMode::CLASSIC_REF_SIZE);
+        assert!(pb_mode.is_classic() && !pb_mode.is_hd());
+        assert_eq!(pb_mode.layout_height(), 600.);
+        assert_eq!(pb_mode.origin(), [240., 0.]);
+        near(pb_mode.scale(), 1.8);
+
+        let lp = PanelTransform::new_in_mode(pb_mode, [1920., 1080.], anchor, left_rect, 1.);
+        let rp = PanelTransform::new_in_mode(pb_mode, [1920., 1080.], anchor, right_rect, 1.);
+        let lb = lp.rect(LRect { x: 0., y: 0., w: 320., h: 432. });
+        let rb = rp.rect(LRect { x: 0., y: 0., w: 320., h: 432. });
+        assert!(lb.x >= pillarbox.x && lb.right() <= pillarbox.right(), "left panel spilled: {lb:?}");
+        assert!(rb.x >= pillarbox.x && rb.right() <= pillarbox.right(), "right panel spilled: {rb:?}");
+        near(lb.right(), rb.x);
+        near(lb.x, 240. + 80. * 1.8);
+        near(rb.x, 240. + 400. * 1.8);
+
+        let wide = Rect::new(0., 0., 1920., 1080.);
+        let wide_mode = UiMode::classic(wide, UiMode::CLASSIC_REF_SIZE);
+        near(wide_mode.scale(), 1.8);
+        let lw = PanelTransform::new_in_mode(wide_mode, [1920., 1080.], anchor, left_rect, 1.)
+            .rect(LRect { x: 0., y: 0., w: 320., h: 432. });
+        let rw = PanelTransform::new_in_mode(wide_mode, [1920., 1080.], anchor, right_rect, 1.)
+            .rect(LRect { x: 0., y: 0., w: 320., h: 432. });
+        assert!(lw.x >= wide.x && rw.right() <= wide.right());
+        near(lw.right(), 960.);
+        near(rw.x, 960.);
+    }
+
+    #[test]
+    fn installed_classic_inventory_layout_parses_grid_background_and_sd_profile() {
+        use crate::assets::GameReader;
+        use crate::draw::Rect;
+
+        let reader = GameReader::new().expect("installed game files");
+        let assets = Assets::load(Box::new(reader)).expect("load UI assets");
+        let mode = UiMode::classic(Rect::new(0., 0., 800., 600.), UiMode::CLASSIC_REF_SIZE);
+
+        let exp = InventoryLayout::load_for(&assets, Variant::Expansion, mode).expect("classic expansion inventory layout");
+        assert_eq!(exp.anchor, [0.5, 0.5]);
+        assert_eq!(exp.rect, LRect { x: 0., y: -240., w: 320., h: 432. });
+        assert_eq!(exp.grid.cells, [10, 4]);
+        assert_eq!(exp.grid.cell, [29., 29.]);
+        assert_eq!(
+            exp.background,
+            Some(PanelBackground::Grid(GridImageLayout {
+                at: [0., 0.],
+                sheet: "PANEL\\invchar6".into(),
+                start_frame: 4,
+                frames: 4,
+                rows: 2,
+            }))
+        );
+        let close = exp.close.as_ref().expect("classic close button");
+        assert_eq!(close.frames(), crate::ui::Frames { normal: 10, pressed: 11, disabled: 10, hovered: 10 });
     }
 }

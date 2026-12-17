@@ -444,6 +444,15 @@ pub fn icon_sheet(path: &str) -> Option<&str> {
     path.strip_prefix("data/hd/global/ui/")?.strip_suffix(".sprite").filter(|s| s.starts_with("items/"))
 }
 
+pub fn icon_sheet_for(mode: crate::assets::UiMode, path: &str) -> Option<&str> {
+    match mode {
+        crate::assets::UiMode::Hd => icon_sheet(path),
+        crate::assets::UiMode::Classic { .. } => {
+            path.starts_with("data/global/items/").then(|| path.strip_suffix(".dc6")).flatten()
+        }
+    }
+}
+
 /// Default ethereal item icon alpha matching `globaldatahd.json` `etherealIconTransparency`.
 pub const DEFAULT_ETHEREAL_ICON_ALPHA: f32 = 0.5;
 
@@ -473,12 +482,12 @@ pub type ItemVisuals = std::collections::HashMap<u32, ItemVisual>;
 
 /// The panel's screen rect for `layout` (for world click routing; the panel's click catcher covers it).
 pub fn panel_rect(ui: &Ui<'_>, layout: &InventoryLayout) -> Rect {
-    layout.transform([ui.w, ui.h]).bounds(layout.rect, layout.click_catcher)
+    layout.transform_for_ui(ui).bounds(layout.rect, layout.click_catcher)
 }
 
 /// [`panel_rect`] for a served bag of `dims`: the rect also covers the rows and columns beyond the installed art.
 pub fn panel_rect_for(ui: &Ui<'_>, layout: &InventoryLayout, dims: GridDims) -> Rect {
-    layout.bounds_for([ui.w, ui.h], dims)
+    layout.bounds_for_in_mode(ui.mode, [ui.w, ui.h], dims)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -833,7 +842,7 @@ impl InventoryPanel {
         &self, ui: &Ui<'_>, layout: &InventoryLayout, inventory: &Inventory<'_>, item_id: u32,
     ) -> Option<Rect> {
         let Location::Equipment(loc) = self.tooltip_item(inventory, item_id)?.location else { return None };
-        Some(layout.transform([ui.w, ui.h]).rect(layout.slot(loc)?.rect))
+        Some(layout.transform_for_ui(ui).rect(layout.slot(loc)?.rect))
     }
 
     /// Anchor the bag item's description to the same footprint used by the item draw and socket markers.
@@ -848,7 +857,7 @@ impl InventoryPanel {
         }
         let grid = &layout.grid;
         let cells = inventory.size;
-        let bag = ScreenGrid::new(grid, layout.transform([ui.w, ui.h]), cells);
+        let bag = ScreenGrid::new(grid, layout.transform_for_ui(ui), cells);
         bag.fits(column, row, item.size).then(|| bag.area(column, row, item.size))
     }
 
@@ -909,7 +918,7 @@ impl InventoryPanel {
         let was = ui.blocked;
         ui.blocked |= self.blocked;
         self.swap_hover = None;
-        let transform = layout.transform([ui.w, ui.h]);
+        let transform = layout.transform_for_ui(ui);
         let event = transform.paint(ui, |ui| self.draw_panel(ui, layout, frame, input, transform));
         ui.blocked = was;
         if self.blocked {
@@ -973,9 +982,12 @@ impl InventoryPanel {
         let catcher = transform.rect(layout.catcher_for(inventory.dims()));
         ui.interact(id(&["inventory", "click_catcher"]), catcher, true);
 
-        for image in [&layout.background, &layout.hinge].into_iter().flatten() {
-            let p = transform.point(image.at);
-            draw_image(ui, image, p);
+        if let Some(bg) = &layout.background {
+            bg.draw(ui, transform, [1.; 4]);
+        }
+        if let Some(hinge) = &layout.hinge {
+            let p = transform.point(hinge.at);
+            draw_image(ui, hinge, p);
         }
         if let Some(title) = &layout.title {
             let (text, area) = (ui.assets.text(&title.text), transform.rect(title.rect));
@@ -1373,7 +1385,7 @@ impl InventoryPanel {
         pictures: &[SocketPicture<'_>],
     ) -> usize {
         let Some((at, scale)) = self.socket_target(layout, inventory, item_id) else { return 0 };
-        let transform = layout.transform([ui.w, ui.h]);
+        let transform = layout.transform_for_ui(ui);
         transform.paint(ui, |ui| draw_socket_area(ui, transform.origin, at, scale, pictures))
     }
 }
@@ -2524,7 +2536,8 @@ mod tests {
         }
         let mut sheets: Vec<&str> = Vec::new();
         for l in [&classic, &expansion] {
-            sheets.extend([&l.background, &l.hinge].into_iter().flatten().map(|i| i.sheet.as_str()));
+            sheets.extend(l.background.as_ref().map(|b| b.sheet()));
+            sheets.extend(l.hinge.as_ref().map(|i| i.sheet.as_str()));
             sheets.extend([&l.gold_button, &l.close].into_iter().flatten().map(|b| b.sheet.as_str()));
             sheets.extend(l.slots.iter().filter_map(|s| s.background.as_deref()));
         }

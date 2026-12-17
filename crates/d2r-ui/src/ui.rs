@@ -5,9 +5,11 @@
 //! Frame conventions (SOURCE, layout fields): buttons `hoveredFrame` 3, `disabledFrame` 2, pressed 1
 //! (`DropdownListWidget` `pressedFrame: 1`), normal 0; check box frames from `ToggleButtonWidget`.
 //! Interaction rules not in data are HYPOTHESIS and named at each widget.
+pub use crate::assets::UiMode;
 use crate::assets::{Assets, SheetRef};
 use crate::draw::{DrawList, Rect, Tex};
-use crate::jsonc::rect_of;
+use crate::inventory_layout::{GridImageLayout, PanelTransform};
+use crate::jsonc::{LRect, rect_of};
 use crate::text::{Fonts, HAlign, Style, VAlign};
 use std::collections::HashMap;
 
@@ -138,10 +140,12 @@ pub struct Ui<'a> {
     pub top: DrawList,
     pub input: &'a Input,
     pub st: &'a mut UiState,
-    /// output pixels per layout unit (output height / 2160; HYPOTHESIS as skills / load)
+    pub mode: UiMode,
+    /// output pixels per layout unit (output height / 2160 in HD, or viewport / ref_size in Classic)
     pub scale: f32,
     pub w: f32,
     pub h: f32,
+    output_size: [f32; 2],
     /// UI sound names to play (SOURCE names from the layouts; played by the audio side later)
     pub sounds: Vec<String>,
     /// a click was taken by a widget this frame
@@ -168,13 +172,45 @@ impl<'a> Ui<'a> {
             top: DrawList::new(),
             input,
             st,
+            mode: UiMode::Hd,
             scale: h as f32 / LAYOUT_HEIGHT,
             w: w as f32,
             h: h as f32,
+            output_size: [w as f32, h as f32],
             sounds: Vec::new(),
             consumed: false,
             blocked: false,
         }
+    }
+
+    pub fn set_mode(&mut self, mode: UiMode) {
+        self.mode = mode;
+        match mode {
+            UiMode::Hd => {
+                self.w = self.output_size[0];
+                self.h = self.output_size[1];
+                self.scale = self.output_size[1] / LAYOUT_HEIGHT;
+            }
+            UiMode::Classic { viewport, .. } => {
+                self.w = viewport.w;
+                self.h = viewport.h;
+                self.scale = mode.scale();
+            }
+        }
+    }
+
+    pub fn with_mode(mut self, mode: UiMode) -> Self {
+        self.set_mode(mode);
+        self
+    }
+
+    pub fn viewport(&self) -> Rect {
+        let [ox, oy] = self.mode.origin();
+        Rect::new(ox, oy, self.w, self.h)
+    }
+
+    pub fn profile(&self) -> &crate::jsonc::Profile {
+        self.assets.profile_for(self.mode)
     }
 
     /// The number of quads drawn so far (start / end index of a part, [`crate::draw::see_through`]).
@@ -196,38 +232,88 @@ impl<'a> Ui<'a> {
         result
     }
 
-    /// Origin (pixels) of an anchor (0..1 of the output) plus a layout offset.
+    /// Origin (pixels) of an anchor (0..1 of the active viewport) plus a layout offset.
     pub fn anchored(&self, anchor: [f32; 2], off: [f32; 2]) -> [f32; 2] {
-        [anchor[0] * self.w + off[0] * self.scale, anchor[1] * self.h + off[1] * self.scale]
+        let [ox, oy] = self.mode.origin();
+        [ox + anchor[0] * self.w + off[0] * self.scale, oy + anchor[1] * self.h + off[1] * self.scale]
     }
 
     pub fn sheet(&self, name: &str) -> Option<SheetRef> {
+        self.assets.sheet_for(self.mode, name)
+    }
+
+    pub fn hd_sheet(&self, name: &str) -> Option<SheetRef> {
         self.assets.sheet(name)
     }
 
-    /// Sheet frame size in pixels.
+    pub fn item_icon(&self, path: &str) -> Option<SheetRef> {
+        self.assets.item_icon_for(self.mode, path)
+    }
+
+    /// Sheet frame 0 size in pixels.
     pub fn sheet_px(&self, name: &str) -> [f32; 2] {
-        self.sheet(name).map(|s| [self.px(s.frame_w as f32), self.px(s.h as f32)]).unwrap_or([0., 0.])
+        self.sheet_frame_px(name, 0)
+    }
+
+    pub fn sheet_frame_px(&self, name: &str, frame: u32) -> [f32; 2] {
+        self.sheet(name)
+            .map(|s| {
+                let (w, h) = s.frame_size(frame);
+                [self.px(w as f32), self.px(h as f32)]
+            })
+            .unwrap_or([0., 0.])
     }
 
     // ------------------------------------------------------------ drawing primitives
 
     pub fn image(&mut self, name: &str, frame: u32, at: [f32; 2], tint: [f32; 4]) -> Rect {
         let Some(s) = self.sheet(name) else { return Rect::new(at[0], at[1], 0., 0.) };
-        let r = Rect::new(at[0], at[1], self.px(s.frame_w as f32), self.px(s.h as f32));
+        let (fw, fh) = s.frame_size(frame);
+        let r = Rect::new(at[0], at[1], self.px(fw as f32), self.px(fh as f32));
         self.image_in(&s, frame, r, tint);
         r
     }
 
     pub fn image_in(&mut self, s: &SheetRef, frame: u32, r: Rect, tint: [f32; 4]) {
-        let f = s.frame_rect(frame);
-        self.list.quad(Tex::Sheet(s.clone()), [f[0] as f32, f[1] as f32, f[2] as f32, f[3] as f32], r.arr(), tint);
+        self.list.quad(Tex::Sheet(s.clone()), s.frame_uv(frame), r.arr(), tint);
     }
 
     /// Part of a frame (source rect relative to the frame, in sprite pixels) into `dst`.
     pub fn image_part(&mut self, s: &SheetRef, frame: u32, part: [f32; 4], dst: Rect, tint: [f32; 4]) {
-        let f = s.frame_rect(frame);
-        self.list.quad(Tex::Sheet(s.clone()), [f[0] as f32 + part[0], f[1] as f32 + part[1], part[2], part[3]], dst.arr(), tint);
+        let f = s.frame_uv(frame);
+        self.list.quad(Tex::Sheet(s.clone()), [f[0] + part[0], f[1] + part[1], part[2], part[3]], dst.arr(), tint);
+    }
+
+    pub fn grid_image(&mut self, layout: &GridImageLayout, transform: PanelTransform, tint: [f32; 4]) -> Rect {
+        let origin = transform.point(layout.at);
+        let Some(s) = self.sheet(&layout.sheet) else {
+            return Rect::new(origin[0], origin[1], 0., 0.);
+        };
+        let rows = layout.rows.max(1);
+        let frames = layout.frames.max(1);
+        let cols = frames.div_ceil(rows).max(1);
+        let mut cur_y = layout.at[1];
+        let mut total_w = 0.0f32;
+        for row in 0..rows {
+            let mut cur_x = layout.at[0];
+            let mut row_h = 0.0f32;
+            for col in 0..cols {
+                let idx = row * cols + col;
+                if idx >= frames {
+                    break;
+                }
+                let frame = layout.start_frame + idx;
+                let (fw, fh) = s.frame_size(frame);
+                let tile = LRect { x: cur_x, y: cur_y, w: fw as f32, h: fh as f32 };
+                self.image_in(&s, frame, transform.rect(tile), tint);
+                cur_x += fw as f32;
+                row_h = row_h.max(fh as f32);
+            }
+            total_w = total_w.max(cur_x - layout.at[0]);
+            cur_y += row_h;
+        }
+        let total_h = cur_y - layout.at[1];
+        transform.rect(LRect { x: layout.at[0], y: layout.at[1], w: total_w, h: total_h })
     }
 
     /// `part` repeated along x (or y) to fill `dst`, the last copy cut (HYPOTHESIS for tiling).
@@ -414,7 +500,8 @@ impl<'a> Ui<'a> {
     /// Sprite button with a centred label. `highlight` draws the hovered frame (keyboard focus).
     pub fn button(&mut self, wid: &str, sheet: &str, frames: Frames, at: [f32; 2], label: &str, style: &Style, enabled: bool, highlight: bool, sound: Option<&str>) -> Resp {
         let Some(s) = self.sheet(sheet) else { return Resp::default() };
-        let r = Rect::new(at[0], at[1], self.px(s.frame_w as f32), self.px(s.h as f32));
+        let (fw, fh) = s.frame_size(frames.normal);
+        let r = Rect::new(at[0], at[1], self.px(fw as f32), self.px(fh as f32));
         let resp = self.interact(id(&[wid]), r, enabled);
         let mut look = Self::look(enabled, resp);
         if look == Look::Normal && highlight {
@@ -459,8 +546,8 @@ impl<'a> Ui<'a> {
             (true, Look::Pressed) => 5,
             (true, Look::Hovered) => 6,
         };
-        // sprite centred in the 70 x 70 toggle rect
-        let sz = [self.px(s.frame_w as f32 * scale), self.px(s.h as f32 * scale)];
+        let (fw, fh) = s.frame_size(f);
+        let sz = [self.px(fw as f32 * scale), self.px(fh as f32 * scale)];
         let c = r.center();
         self.image_in(&s, f, Rect::new(c[0] - sz[0] * 0.5, c[1] - sz[1] * 0.5, sz[0], sz[1]), [1.; 4]);
         resp.clicked
@@ -491,7 +578,8 @@ impl<'a> Ui<'a> {
         let track = Rect::new(r.x, c[1] - r.h * p.height_scale * 0.5, r.w, r.h * p.height_scale);
         if let Some(bg) = self.sheet(&p.background) {
             let at = [c[0] + self.px(p.background_off[0]), c[1] + self.px(p.background_off[1]) * p.height_scale];
-            self.image_in(&bg, 0, Rect::new(at[0], at[1], self.px(bg.frame_w as f32), self.px(bg.h as f32) * p.height_scale), [1.; 4]);
+            let (bw, bh) = bg.frame_size(0);
+            self.image_in(&bg, 0, Rect::new(at[0], at[1], self.px(bw as f32), self.px(bh as f32) * p.height_scale), [1.; 4]);
         }
         // arrows
         let la = [r.x + self.px(p.left_off[0]), track.y + self.px(p.left_off[1]) * p.height_scale];
@@ -506,16 +594,16 @@ impl<'a> Ui<'a> {
     pub(crate) fn slider_in_row(&mut self, wid: &str, p: &SliderParts, row: Rect, value: &mut i32, range: [i32; 2], enabled: bool, highlight_thumb: bool) -> bool {
         let Some(bg) = self.sheet(&p.background) else { return false };
         let Some([left, track, right]) = self.slider_row_parts(p, row) else { return false };
-        // The bevel, arrow sockets and track ends each keep their authored proportions.
-        let width = bg.frame_w as f32;
+        let (bw, bh) = bg.frame_size(0);
+        let width = bw as f32;
         let cap = (width / 5.).round();
-        let cap_px = track.h * cap / bg.h as f32;
+        let cap_px = track.h * cap / bh as f32;
         let src = [0., cap, width - cap, width];
         // A shared edge inside a pixel blends its two partially covered quads separately.
         // Snap only the two interior edges so every track column is covered once.
         let dst = [row.x, (row.x + cap_px).round(), (row.right() - cap_px).round(), row.right()];
         for i in 0..3 {
-            self.image_part(&bg, 0, [src[i], 0., src[i + 1] - src[i], bg.h as f32],
+            self.image_part(&bg, 0, [src[i], 0., src[i + 1] - src[i], bh as f32],
                 Rect::new(dst[i], track.y, dst[i + 1] - dst[i], track.h), [1.; 4]);
         }
         self.slider_inputs(wid, p, track, [[left.x, left.y], [right.x, right.y]], value, range, 1, enabled, highlight_thumb)
@@ -527,12 +615,13 @@ impl<'a> Ui<'a> {
         let authored = rect_of(Some(&self.assets.var("OptionsSliderRect")));
         let origin = [authored.w * 0.5 + p.background_off[0], authored.h * 0.5 + p.background_off[1]];
         let px = |n| self.px(n) * p.height_scale;
+        let (bw, bh) = bg.frame_size(0);
         let left_cap = px(-origin[0]);
-        let right_cap = px(bg.frame_w as f32 + origin[0] - authored.w);
-        let h = px(bg.h as f32);
+        let right_cap = px(bw as f32 + origin[0] - authored.w);
+        let h = px(bh as f32);
         let y = row.center()[1] - h * 0.5;
         let track = Rect::new(row.x + left_cap, y, row.w - left_cap - right_cap, h);
-        let fixed_ends = 2. * px((bg.frame_w as f32 / 5.).round());
+        let fixed_ends = 2. * px((bw as f32 / 5.).round());
         if left_cap <= 0. || right_cap <= 0. || row.w <= fixed_ends ||
             track.w <= self.sheet_px(&p.thumb)[0] * p.height_scale {
             return None;
@@ -553,7 +642,8 @@ impl<'a> Ui<'a> {
         for (k, at, sheet, dir) in [("l", la, &p.left, -1), ("r", ra, &p.right, 1)] {
             let wid_k = format!("{wid}/{k}");
             let Some(sprite) = self.sheet(sheet) else { continue };
-            let rect = Rect::new(at[0], at[1], self.px(sprite.frame_w as f32) * p.height_scale, self.px(sprite.h as f32) * p.height_scale);
+            let (sw, sh) = sprite.frame_size(0);
+            let rect = Rect::new(at[0], at[1], self.px(sw as f32) * p.height_scale, self.px(sh as f32) * p.height_scale);
             let resp = self.interact(id(&[&wid_k]), rect, enabled);
             self.image_in(&sprite, Frames::default().of(Self::look(enabled, resp)), rect, [1.; 4]);
             if resp.held && self.input.pressed {
@@ -580,8 +670,9 @@ impl<'a> Ui<'a> {
     fn slider_thumb(&mut self, wid: &str, p: &SliderParts, r: Rect, value: &mut i32, range: [i32; 2],
         step: i32, enabled: bool, highlight: bool) -> bool {
         let Some(th) = self.sheet(&p.thumb) else { return false };
-        let tw = (self.px(th.frame_w as f32) * p.height_scale).min(r.w);
-        let thh = self.px(th.h as f32) * p.height_scale;
+        let (thw, th_h) = th.frame_size(0);
+        let tw = (self.px(thw as f32) * p.height_scale).min(r.w);
+        let thh = self.px(th_h as f32) * p.height_scale;
         let span = (r.w - tw).max(1.);
         let tid = id(&[wid, "track"]);
         let captured = self.st.active == Some(tid);
@@ -613,7 +704,8 @@ impl<'a> Ui<'a> {
         let old = *value;
         if let Some(bg) = self.sheet(&p.background) {
             let at = [r.x + self.px(p.background_off[0]), r.y + self.px(p.background_off[1])];
-            self.image_in(&bg, 0, Rect::new(at[0], at[1], self.px(bg.frame_w as f32), self.px(bg.h as f32)), [1.; 4]);
+            let (bw, bh) = bg.frame_size(0);
+            self.image_in(&bg, 0, Rect::new(at[0], at[1], self.px(bw as f32), self.px(bh as f32)), [1.; 4]);
         }
         let ns = p.style.align(HAlign::Center, VAlign::Center);
         self.text(&value.to_string(), &ns, r);
@@ -747,9 +839,11 @@ impl<'a> Ui<'a> {
     /// Three-piece field with proportional caps and a horizontally stretched centre.
     pub fn growable(&mut self, left: &str, center: &str, right: &str, frame: u32, r: Rect, _tile: bool) {
         let (Some(l), Some(c), Some(rt)) = (self.sheet(left), self.sheet(center), self.sheet(right)) else { return };
-        let k = r.h / l.h as f32;
-        let lw = l.frame_w as f32 * k;
-        let rw = rt.frame_w as f32 * k;
+        let (lw0, lh0) = l.frame_size(frame);
+        let (rw0, _) = rt.frame_size(frame);
+        let k = r.h / lh0 as f32;
+        let lw = lw0 as f32 * k;
+        let rw = rw0 as f32 * k;
         let left_join = r.x + lw;
         let right_join = r.right() - rw;
         for (sheet, dst) in [
@@ -757,9 +851,8 @@ impl<'a> Ui<'a> {
             (rt, Rect::new(right_join, r.y, rw, r.h)),
             (c, Rect::new(left_join, r.y, right_join - left_join, r.h)),
         ] {
-            // Widget states sit side by side without gutters. Keep the linear filter
-            // inside this frame even when a cap ends at a fractional screen pixel.
-            let part = [0.5, 0., sheet.frame_w.saturating_sub(1) as f32, sheet.h as f32];
+            let (sw, sh) = sheet.frame_size(frame);
+            let part = [0.5, 0., sw.saturating_sub(1) as f32, sh as f32];
             self.image_part(&sheet, frame, part, dst, [1.; 4]);
         }
     }
@@ -771,8 +864,9 @@ impl<'a> Ui<'a> {
         if s.frames < 9 {
             return;
         }
-        let t = self.px(s.frame_w as f32) * tile_scale;
-        let th = self.px(s.h as f32) * tile_scale;
+        let (fw, fh) = s.frame_size(0);
+        let t = self.px(fw as f32) * tile_scale;
+        let th = self.px(fh as f32) * tile_scale;
         let xs = [r.x, r.x + t, r.right() - t, r.right()];
         let ys = [r.y, r.y + th, r.bottom() - th, r.bottom()];
         for j in 0..3 {
@@ -788,7 +882,8 @@ impl<'a> Ui<'a> {
     /// Returns the frame rect in pixels.
     pub fn window(&mut self, at: [f32; 2]) -> Rect {
         let Some(s) = self.sheet(WINDOW_SHEET) else { return Rect::new(at[0], at[1], 0., 0.) };
-        let r = Rect::new(at[0], at[1], self.px(s.frame_w as f32), self.px(s.h as f32));
+        let (fw, fh) = s.frame_size(0);
+        let r = Rect::new(at[0], at[1], self.px(fw as f32), self.px(fh as f32));
         self.image_in(&s, 0, r, [1.; 4]);
         r
     }
@@ -829,8 +924,9 @@ impl<'a> Ui<'a> {
         // thumb between the arrows
         let track = Rect::new(bar.x, bar.y + up[1], bar.w, (bar.h - up[1] - down[1]).max(0.));
         if let Some(th) = self.sheet(&p.thumb) {
-            let tw = self.px(th.frame_w as f32);
-            let thh = self.px(th.h as f32);
+            let (thw, th_h) = th.frame_size(0);
+            let tw = self.px(thw as f32);
+            let thh = self.px(th_h as f32);
             let span = (track.h - thh).max(1.);
             let tid = id(&[wid, "thumb"]);
             let resp = self.interact(tid, track, max > 0.);
@@ -881,8 +977,9 @@ impl<'a> Ui<'a> {
         let lines: Vec<&str> = text.split('\n').collect();
         let tw = lines.iter().map(|l| self.text_width(l, &style.font)).fold(0f32, f32::max);
         let (bw, bh) = (tw + pl + pr, line_h * lines.len() as f32 + pt + pb);
-        let x = (area.x + offset[0] + area.w * 0.5 - bw * 0.5).clamp(0., (self.w - bw).max(0.));
-        let y = (area.y + offset[1] - bh).clamp(0., (self.h - bh).max(0.));
+        let vp = self.viewport();
+        let x = (area.x + offset[0] + area.w * 0.5 - bw * 0.5).clamp(vp.x, (vp.right() - bw).max(vp.x));
+        let y = (area.y + offset[1] - bh).clamp(vp.y, (vp.bottom() - bh).max(vp.y));
         let b = Rect::new(x, y, bw, bh);
         self.top.rect(b, style.background);
         let st = style.font.align(crate::text::HAlign::Center, crate::text::VAlign::Center);
@@ -1019,5 +1116,105 @@ mod carousel_tests {
         // nothing else allowed
         assert_eq!(step_allowed(0, 1, &[true, false, false], true), None);
         assert_eq!(step_allowed(0, 1, &[], true), None);
+    }
+
+    #[test]
+    fn grid_image_tiles_heterogeneous_frames_with_start_frame_offset() {
+        use crate::assets::{Assets, UiMode};
+        use crate::dc6_sheet::{BgrPalette, decode_dc6_sheet, encode_dc6_for_test};
+        use crate::draw::Rect;
+        use crate::inventory_layout::{GridImageLayout, PanelTransform};
+        use crate::jsonc::{LRect, Profile};
+        use crate::text::Fonts;
+        use crate::ui::{Input, Ui, UiState};
+        use std::collections::HashMap;
+
+        let pal = BgrPalette::fallback();
+        let pad = vec![1u8; 8 * 8];
+        let f4 = vec![10u8; 256 * 256];
+        let f5 = vec![20u8; 64 * 256];
+        let f6 = vec![30u8; 256 * 176];
+        let f7 = vec![40u8; 64 * 176];
+        let dc6 = encode_dc6_for_test(&[
+            (8, 8, &pad),
+            (8, 8, &pad),
+            (8, 8, &pad),
+            (8, 8, &pad),
+            (256, 256, &f4),
+            (64, 256, &f5),
+            (256, 176, &f6),
+            (64, 176, &f7),
+        ]);
+        let sheet = decode_dc6_sheet("panel/invchar6.dc6", &dc6, &pal).unwrap();
+        let expected_uvs = [4u32, 5, 6, 7].map(|f| sheet.frame_uv(f));
+
+        let assets = Assets::synthetic(Profile::default(), Vec::new(), HashMap::new());
+        let mode = UiMode::classic(Rect::new(240., 0., 1440., 1080.), UiMode::CLASSIC_REF_SIZE);
+        assets.insert_sheet_for(mode, "PANEL\\invchar6", sheet);
+
+        let mut fonts = Fonts::empty_for_test();
+        let input = Input::default();
+        let mut st = UiState::default();
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, 1920, 1080).with_mode(mode);
+
+        let transform = PanelTransform::for_ui(
+            &ui,
+            [0.5, 0.5],
+            LRect { x: 0., y: -240., w: 320., h: 432. },
+            1.0,
+        );
+        let grid = GridImageLayout {
+            at: [0., 0.],
+            sheet: "PANEL\\invchar6".into(),
+            start_frame: 4,
+            frames: 4,
+            rows: 2,
+        };
+        let bounds = ui.grid_image(&grid, transform, [1.; 4]);
+        let scale = 1.8f32;
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-3, "{a} vs {b}");
+        near(bounds.x, 960.);
+        near(bounds.y, 108.);
+        near(bounds.w, 320. * scale);
+        near(bounds.h, 432. * scale);
+
+        assert_eq!(ui.list.quads.len(), 4);
+        let expected_dsts = [
+            [960., 108., 256. * scale, 256. * scale],
+            [960. + 256. * scale, 108., 64. * scale, 256. * scale],
+            [960., 108. + 256. * scale, 256. * scale, 176. * scale],
+            [960. + 256. * scale, 108. + 256. * scale, 64. * scale, 176. * scale],
+        ];
+        for (i, q) in ui.list.quads.iter().enumerate() {
+            assert_eq!(q.src, expected_uvs[i], "quad {i} uv");
+            for k in 0..4 {
+                near(q.dst[k], expected_dsts[i][k]);
+            }
+        }
+
+        // Verify CPU rasterization samples each tile's exact palette color at 1:1 native 800x600.
+        let native_mode = UiMode::classic(Rect::new(0., 0., 800., 600.), UiMode::CLASSIC_REF_SIZE);
+        let mut ui_native = Ui::new(&assets, &mut fonts, &input, &mut st, 800, 600).with_mode(native_mode);
+        let t_native = PanelTransform::for_ui(
+            &ui_native,
+            [0.5, 0.5],
+            LRect { x: 0., y: -240., w: 320., h: 432. },
+            1.0,
+        );
+        let b_native = ui_native.grid_image(&grid, t_native, [1.; 4]);
+        assert_eq!(b_native, Rect::new(400., 60., 320., 432.));
+        let (list, _, _) = ui_native.finish();
+        let mut fb = vec![0u8; 800 * 600 * 4];
+        crate::draw::raster(&list, &fonts.atlas, &mut fb, 800, 600);
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let o = (y * 800 + x) * 4;
+            [fb[o], fb[o + 1], fb[o + 2], fb[o + 3]]
+        };
+        assert_eq!(px(410, 70), [10, 10, 10, 255]);
+        assert_eq!(px(670, 70), [20, 20, 20, 255]);
+        assert_eq!(px(410, 330), [30, 30, 30, 255]);
+        assert_eq!(px(670, 330), [40, 40, 40, 255]);
+        assert_eq!(px(399, 70), [0, 0, 0, 0]);
+        assert_eq!(px(720, 70), [0, 0, 0, 0]);
     }
 }

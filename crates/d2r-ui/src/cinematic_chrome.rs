@@ -81,7 +81,7 @@ fn build_frame(source: &Sheet) -> Option<SheetRef> {
     Some(std::sync::Arc::new(Sheet {
         name: "bestiary/character-selection-cutout".into(),
         frame_w: width as u32, h: FRAME_HEIGHT as u32, frames: 1,
-        stride: width as u32, strip_w: width as u32, rgba,
+        stride: width as u32, strip_w: width as u32, rgba, frame_rects: Vec::new(),
     }))
 }
 
@@ -220,7 +220,7 @@ fn build_socket(background: &Sheet, arrow: &Sheet) -> Option<SheetRef> {
     Some(std::sync::Arc::new(Sheet {
         name: "bestiary/advanced-stats-socket".into(),
         frame_w: cw as u32, h: ch as u32, frames: frames as u32,
-        stride: cw as u32, strip_w: (cw * frames) as u32, rgba,
+        stride: cw as u32, strip_w: (cw * frames) as u32, rgba, frame_rects: Vec::new(),
     }))
 }
 

@@ -159,7 +159,7 @@ mod tests {
                 rgba[(top * 4 + x) * 4 + 3] = 255; // only the column's top pixel; below it may be clear (globe)
             }
         }
-        assets.insert_sheet("PANEL/HUD_02/front_panel", Sheet { name: "front_panel".into(), frame_w: 4, h: 3, frames: 1, stride: 4, strip_w: 4, rgba });
+        assets.insert_sheet("PANEL/HUD_02/front_panel", Sheet { name: "front_panel".into(), frame_w: 4, h: 3, frames: 1, stride: 4, strip_w: 4, rgba, frame_rects: Vec::new() });
         // Origin: (0.5 x 100 - 10, 50 - 6) = (40, 44); the overlay 2 units right.
         let at = |scale: f32, x: u32, y: u32| {
             let o = [50. - 10. * scale, 50. - 6. * scale];
@@ -185,7 +185,7 @@ mod tests {
         for (x, y) in [(1usize, 2usize), (2, 0), (2, 3), (3, 3), (4, 1)] {
             rgba[(y * 5 + x) * 4 + 3] = 200;
         }
-        let sheet = Sheet { name: "test".into(), frame_w: 5, h: 4, frames: 1, stride: 5, strip_w: 5, rgba };
+        let sheet = Sheet { name: "test".into(), frame_w: 5, h: 4, frames: 1, stride: 5, strip_w: 5, rgba, frame_rects: Vec::new() };
         let top = crate::playtest_hud::overlay_top_opaque_rows(&sheet);
         assert_eq!(top, vec![u16::MAX, 2, 0, 3, 1]);
         for x in 0..5u32 {

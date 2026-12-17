@@ -154,6 +154,11 @@ impl Fonts {
         Ok(Fonts { faces, atlas: Atlas::new() })
     }
 
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
+        Fonts { faces: Vec::new(), atlas: Atlas::new() }
+    }
+
     fn scale(&self, face: Face, em_px: f32) -> PxScale {
         let f = &self.faces[face as usize];
         let upem = f.units_per_em().unwrap_or(1000.);

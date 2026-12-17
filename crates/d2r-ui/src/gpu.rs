@@ -521,7 +521,7 @@ fn grid_cells(s: &crate::assets::Sheet, cols: u32) -> impl Iterator<Item = (std:
 
 /// Columns of a grid that holds every frame of `s` within `max_dim` (None: it cannot fit).
 fn grid_of(s: &crate::assets::Sheet, max_dim: u32) -> Option<u32> {
-    if s.frame_w == 0 || s.frame_w > max_dim || s.h == 0 || s.h > max_dim || s.frames == 0 {
+    if !s.frame_rects.is_empty() || s.frame_w == 0 || s.frame_w > max_dim || s.h == 0 || s.h > max_dim || s.frames == 0 {
         return None;
     }
     let cols = (max_dim / s.frame_w).min(s.frames);
@@ -559,7 +559,7 @@ mod tests {
         let (frame_w, h, frames, stride) = (7u32, 5u32, 11u32, 9u32);
         let strip_w = stride * frames;
         let rgba: Vec<u8> = (0..strip_w * h * 4).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect();
-        let s = Sheet { name: "gappy".into(), frame_w, h, frames, stride, strip_w, rgba };
+        let s = Sheet { name: "gappy".into(), frame_w, h, frames, stride, strip_w, rgba, frame_rects: Vec::new() };
         let cols = 4; // 3 rows, one unused cell
         let (gw, gh) = (cols * frame_w, frames.div_ceil(cols) * h);
         // the former repack (verbatim)

@@ -192,7 +192,7 @@ pub(crate) fn centered_title(tabs: &Sheet) -> Option<Sheet> {
     }
     let w = output_width as u32;
     Some(Sheet { name: format!("{}#centered-title", tabs.name), frame_w: w, h: HEIGHT as u32,
-        frames: 1, stride: w, strip_w: w, rgba })
+        frames: 1, stride: w, strip_w: w, rgba, frame_rects: Vec::new() })
 }
 
 /// A2209 face rectangles on their drawing sheets. Frame zero uses the cached centered strip. The last row of the

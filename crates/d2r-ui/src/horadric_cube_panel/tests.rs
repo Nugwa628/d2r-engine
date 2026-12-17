@@ -291,7 +291,7 @@ fn installed_cube_carry_and_feedback_stay_above_both_inventory_variants() {
     let style = FeedbackStyle { accepted: [0., 1., 0., 0.35], swap: [0., 0., 1., 0.35], rejected: [1., 0., 0., 0.35] };
     for variant in [Variant::Classic, Variant::Expansion] {
         let bag_layout = InventoryLayout::load(&assets, variant).unwrap();
-        let backdrop = assets.sheet(&bag_layout.background.as_ref().unwrap().sheet).unwrap();
+        let backdrop = assets.sheet(bag_layout.background.as_ref().unwrap().sheet()).unwrap();
         let bag = Inventory { size: bag_layout.grid.cells, equipment: &[], items: &[] };
         let cube_frame = CubeFrame { cube: &cube, carried: None, inventory: Some((&bag_layout, &bag)) };
         let bag_frame = PanelFrame { inventory: &bag, gold: None, weapon_set: None };

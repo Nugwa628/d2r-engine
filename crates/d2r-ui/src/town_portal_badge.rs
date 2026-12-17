@@ -37,6 +37,7 @@ pub(crate) fn load(files: &dyn Files) -> Result<Sheet, String> {
     Ok(Sheet {
         name: NAME.into(),
         frame_w: width, strip_w: width, stride: width, h: height, frames: 1, rgba,
+        frame_rects: Vec::new(),
     })
 }
 

@@ -1,6 +1,7 @@
 //! ui: in-game overlay UI built from the game's own 2D UI assets, fonts and layouts
 //! (pause menu, options window, widget framework). See `wiki/Technical/Overlay UI.md`.
 pub mod assets;
+pub mod dc6_sheet;
 mod town_portal_badge;
 mod title_crystal;
 pub mod bestiary; // The Bestiary page
