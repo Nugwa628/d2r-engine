@@ -129,19 +129,23 @@ impl StashTabsLayout {
         let slots = advanced
             .iter()
             .map(|(_, name)| {
-                jsonc::find(tree, name)
-                    .and_then(|w| w.get("children"))
-                    .and_then(Value::as_array)
-                    .map(|kids| {
-                        kids.iter()
-                            .filter(|k| k.get("type").and_then(Value::as_str) == Some("AdvancedStashSlotWidget"))
-                            .filter_map(|k| {
-                                let kf = profile.resolve(k.get("fields")?);
-                                Some(Slot { code: kf.get("itemCode")?.as_str()?.to_string(), rect: jsonc::rect_of(kf.get("rect")) })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default()
+                let mut accepted: Vec<Slot> = Vec::new();
+                if let Some(kids) = jsonc::find(tree, name).and_then(|w| w.get("children")).and_then(Value::as_array) {
+                    for k in kids {
+                        if k.get("type").and_then(Value::as_str) != Some("AdvancedStashSlotWidget") {
+                            continue;
+                        }
+                        let Some(kf) = k.get("fields").map(|f| profile.resolve(f)) else { continue };
+                        let Some(code) = kf.get("itemCode").and_then(Value::as_str) else { continue };
+                        let rect = jsonc::rect_of(kf.get("rect"));
+                        // Stop at overlaid secondary sub-pages that reuse the same slot area.
+                        if accepted.iter().any(|prev| overlaps_majority(prev.rect, rect)) {
+                            break;
+                        }
+                        accepted.push(Slot { code: code.to_string(), rect });
+                    }
+                }
+                accepted
             })
             .collect();
         let cube_grid = f("horadriccube_grid").map(|g| {
@@ -201,6 +205,19 @@ fn discover_advanced(tree: &Value, bank_tabs: Option<&Value>) -> Vec<(usize, Str
     } else {
         found
     }
+}
+
+fn overlaps_majority(a: LRect, b: LRect) -> bool {
+    if (a.x == 0. && a.y == 0.) || (b.x == 0. && b.y == 0.) {
+        return false;
+    }
+    let min_area = (a.w * a.h).min(b.w * b.h);
+    if min_area <= 0. {
+        return false;
+    }
+    let ox = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+    let oy = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+    ox > 0. && oy > 0. && ox * oy * 2. >= min_area
 }
 
 /// True when `tab` is one of the stackable Gems / Materials / Runes tabs.
@@ -450,10 +467,13 @@ impl StashTabs {
 
     /// Installed advanced slots include materials the player has never deposited.
     pub fn has_material_slot(&self, code: &str) -> bool {
+        self.caps.advanced.is_some() && self.layout_has_material_slot(code)
+    }
+
+    /// True when `code` owns a primary slot in the loaded advanced stash layout, regardless of open-stash caps.
+    pub fn layout_has_material_slot(&self, code: &str) -> bool {
         let code = code.trim();
-        self.caps.advanced.is_some()
-            && !code.is_empty()
-            && matches!(&self.layout, Some(Ok(layout)) if layout.tab_for_code(code).is_some())
+        !code.is_empty() && matches!(&self.layout, Some(Ok(layout)) if layout.tab_for_code(code).is_some())
     }
 
     /// Confirmed count stored in an advanced stash slot for `code` (case-insensitive, trimmed).

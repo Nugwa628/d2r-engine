@@ -602,6 +602,22 @@ impl Book {
             .flat_map(|s| s.rows.iter())
             .find(|r| r.stats == 1 && r.stat[0].id == stat && !r.stat[0].class_param)
     }
+
+    /// The first multi-stat row referencing `stat` along with its slot index (`0` primary, `1` secondary).
+    fn paired_row_of_stat(&self, stat: u16) -> Option<(&Row, usize)> {
+        self.pages
+            .iter()
+            .flat_map(|p| p.sections.iter())
+            .flat_map(|s| s.rows.iter())
+            .find_map(|r| {
+                (r.stats >= 2).then(|| {
+                    r.stat_refs()
+                        .iter()
+                        .position(|s| s.id == stat && !s.class_param)
+                        .map(|idx| (r, idx))
+                })?
+            })
+    }
 }
 
 // ---- values -----------------------------------------------------------------------------------------------------------
@@ -888,7 +904,25 @@ fn stat_line<P: StatProvider + ?Sized>(book: &Book, stat: u16, value: i32, value
                 pattern => format!("{} {}", fill(pattern, &[shown]), row.label),
             }
         }
-        None => format!("stat {stat}: {value}"),
+        None => match book.paired_row_of_stat(stat) {
+            Some((row, 0)) => {
+                let shown = value + row.base[0];
+                let pct = row.format.starts_with("%d%%") || row.format.starts_with("%+d%%");
+                if pct {
+                    format!("{shown:+}% {}", row.label)
+                } else {
+                    format!("{shown:+} {}", row.label)
+                }
+            }
+            Some((row, 1)) => {
+                if row.cap.is_some() || row.format.contains("max") {
+                    format!("{value:+}% Maximum {}", row.label)
+                } else {
+                    format!("{value:+} {}", row.label)
+                }
+            }
+            _ => format!("stat {stat}: {value}"),
+        },
     }
 }
 
@@ -2418,5 +2452,25 @@ mod tests {
         assert!(filtered.shown_rows > 0 && filtered.shown_rows < filtered.total_rows, "search filters catalog: {}", filtered.count_text());
         let first_stat = filtered.rows.iter().find(|r| !r.heading).expect("filtered stat row").index;
         assert!(st.go_to_row(first_stat).is_some(), "catalog rows navigate to their themed page");
+    }
+
+    #[test]
+    fn all_stats_paired_resistance_and_absorb_rows_format_labels_without_stat_id_fallback() {
+        let book = Book::parse(DEFAULT_BOOK);
+        let mut p = StatMap::new();
+        for (stat, value) in [(45, 50), (46, 5), (39, 30), (41, -10), (43, 25), (37, 15), (142, 12), (143, 8)] {
+            p.values.insert((stat, false), value);
+        }
+        let list = all_lines(&book, &p);
+        let texts: Vec<&str> = list.lines.iter().map(|l| l.text.as_str()).collect();
+        assert!(texts.contains(&"+50% Poison Resistance"), "{texts:?}");
+        assert!(texts.contains(&"+5% Maximum Poison Resistance"), "{texts:?}");
+        assert!(texts.contains(&"+30% Fire Resistance"), "{texts:?}");
+        assert!(texts.contains(&"-10% Lightning Resistance"), "{texts:?}");
+        assert!(texts.contains(&"+25% Cold Resistance"), "{texts:?}");
+        assert!(texts.contains(&"+15% Magic Resistance"), "{texts:?}");
+        assert!(texts.contains(&"+12% Fire Absorb"), "{texts:?}");
+        assert!(texts.contains(&"+8 Fire Absorb"), "{texts:?}");
+        assert!(texts.iter().all(|t| !t.starts_with("stat ")), "{texts:?}");
     }
 }

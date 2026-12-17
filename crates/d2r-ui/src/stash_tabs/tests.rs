@@ -532,3 +532,32 @@ fn advanced_discovery_falls_back_to_the_installed_set() {
     // before any layout is read the strip uses it, too
     assert_eq!(StashTabs::default().strip_tabs().len(), 2 + ADVANCED.len());
 }
+
+#[test]
+fn advanced_slots_exclude_overlaid_subpage_widgets_and_keep_layout_queryable_when_closed() {
+    let slot = |code: &str, x: i32, y: i32| {
+        serde_json::json!({
+            "type": "AdvancedStashSlotWidget",
+            "name": code,
+            "fields": { "itemCode": code, "rect": { "x": x, "y": y, "width": 98, "height": 98 } }
+        })
+    };
+    let tree = serde_json::json!({
+        "fields": { "backgroundFile": ["p", "s", "g", "m", "r"] },
+        "children": [
+            { "name": "advancedstash_materials", "children": [slot("rvs", 102, 596), slot("q_q", 114, 512)] },
+            { "name": "advancedstash_runes", "children": [slot("r01", 114, 218), slot("r02", 218, 218), slot("o01", 89, 219), slot("o02", 187, 219)] }
+        ]
+    });
+    let mut tabs = StashTabs::default();
+    tabs.load(|| tree.clone(), &Profile::default());
+    // Slight 14% vertical graze keeps both material slots; >=50% sub-page overlap stops collection.
+    assert!(tabs.layout_has_material_slot("rvs"));
+    assert!(tabs.layout_has_material_slot("q_q"));
+    assert!(tabs.layout_has_material_slot("r01"));
+    assert!(tabs.layout_has_material_slot("r02"));
+    assert!(!tabs.layout_has_material_slot("o01"));
+    assert!(!tabs.layout_has_material_slot("o02"));
+    // Closed stash has caps.advanced = None: has_material_slot stays false while layout_has_material_slot stays true.
+    assert!(!tabs.has_material_slot("r01"));
+}

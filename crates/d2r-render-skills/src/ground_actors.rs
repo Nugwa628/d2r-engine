@@ -456,6 +456,29 @@ pub fn item_asset<'a>(items: &'a Value, code: &str) -> Option<&'a str> {
     items.as_array()?.iter().find_map(|e| e.get(code))?["asset"].as_str()
 }
 
+/// Safe retail HD ground entities per item table used when a custom item's HD asset is absent.
+fn fallback_entity(dirs: &[&str], installed: &mut dyn FnMut(&str) -> bool) -> Option<String> {
+    let candidates: &[&str] = match dirs {
+        ["weapon"] => &[
+            "data/hd/items/weapon/sword/short_sword.json",
+            "data/hd/items/weapon/axe/hand_axe.json",
+            "data/hd/items/weapon/mace/flail.json",
+            "data/hd/items/weapon/bow/short_bow.json",
+        ],
+        ["armor"] => &[
+            "data/hd/items/armor/helmet/cap_hat.json",
+            "data/hd/items/armor/armor/quilted_armor.json",
+            "data/hd/items/armor/helmet/bone_helm.json",
+        ],
+        _ => &[
+            "data/hd/items/misc/charm/charm_small.json",
+            "data/hd/items/misc/gem/chipped_ruby.json",
+            "data/hd/items/misc/potion/lesser_healing_potion.json",
+        ],
+    };
+    candidates.iter().find(|&&p| installed(p)).map(|&p| p.to_owned())
+}
+
 /// The entity path of `asset` under the given folders: exactly one installed entity, else the reason.
 pub fn entity_path(asset: &str, dirs: &[&str], installed: &mut dyn FnMut(&str) -> bool) -> Result<String, String> {
     let relative = !asset.is_empty() && !asset.contains('\\') && asset.split('/').all(|s| !s.is_empty() && s != "." && s != "..");
@@ -797,8 +820,6 @@ impl GroundItemActors {
             serde_json::from_slice(bytes.bytes()).map_err(|e| format!("{ITEMS_JSON}: {e}"))
         });
         let items = items.as_ref().map_err(Clone::clone)?;
-        let asset = item_asset(items, code).ok_or_else(|| format!("{code}: not in {ITEMS_JSON}"))?;
-        let asset = pile.unwrap_or(asset); // A gold pile's size asset
         let one;
         let dirs: &[&str] = match table {
             Some(d) => {
@@ -807,7 +828,29 @@ impl GroundItemActors {
             }
             None => &ITEM_DIRS,
         };
-        entity_path(asset, dirs, &mut |p| source.read(p).is_ok()).map_err(|e| format!("{code}: {e}"))
+        let asset = match item_asset(items, code) {
+            Some(asset) => pile.unwrap_or(asset),
+            None => {
+                if code != "gld"
+                    && let Some(fallback) = fallback_entity(dirs, &mut |p| source.read(p).is_ok())
+                {
+                    return Ok(fallback);
+                }
+                return Err(format!("{code}: not in {ITEMS_JSON}"));
+            }
+        };
+        match entity_path(asset, dirs, &mut |p| source.read(p).is_ok()) {
+            Ok(path) => Ok(path),
+            Err(why) => {
+                if code != "gld"
+                    && why.starts_with("no installed HD entity for asset ")
+                    && let Some(fallback) = fallback_entity(dirs, &mut |p| source.read(p).is_ok())
+                {
+                    return Ok(fallback);
+                }
+                Err(format!("{code}: {why}"))
+            }
+        }
     }
 
     /// The loaded kind (or its refusal) into the set; `Some(why)` for a refused kind.
@@ -1338,6 +1381,36 @@ mod tests {
         assert_eq!(drop_start(kept(true, 0.), true, [0., 0.], 1, s(1.)), Some(s(1.)), "same place, new arrival");
         assert_eq!(drop_start(kept(true, 0.), false, [0., 0.], 1, s(1.)), None, "an at-rest item ignores arrival");
         assert_eq!(item_local(Some(t0), s(0.5), None, &ID4, &settled), settled, "no sampled clip: settled");
+    }
+
+    #[test]
+    fn custom_missing_hd_asset_falls_back_to_installed_category_entity() {
+        let mut src = fixture();
+        src.files.insert(
+            ITEMS_JSON.into(),
+            br#"[{"c01":{"asset":"custom/orb_01"}},{"w01":{"asset":"custom/blade_01"}},{"a01":{"asset":"custom/helm_01"}},{"gld":{"asset":"gold/gold"}}]"#.to_vec(),
+        );
+        src.files.insert("data/hd/items/misc/charm/charm_small.json".into(), b"{}".to_vec());
+        src.files.insert("data/hd/items/weapon/sword/short_sword.json".into(), b"{}".to_vec());
+        src.files.insert("data/hd/items/armor/helmet/cap_hat.json".into(), b"{}".to_vec());
+        let mut set = GroundItemActors::new(RING_WINDOWS);
+        assert_eq!(
+            set.resolve("c01", Some("misc"), None, &mut src).as_deref(),
+            Ok("data/hd/items/misc/charm/charm_small.json")
+        );
+        assert_eq!(
+            set.resolve("unlisted", Some("misc"), None, &mut src).as_deref(),
+            Ok("data/hd/items/misc/charm/charm_small.json")
+        );
+        assert_eq!(
+            set.resolve("w01", Some("weapon"), None, &mut src).as_deref(),
+            Ok("data/hd/items/weapon/sword/short_sword.json")
+        );
+        assert_eq!(
+            set.resolve("a01", Some("armor"), None, &mut src).as_deref(),
+            Ok("data/hd/items/armor/helmet/cap_hat.json")
+        );
+        assert!(set.resolve("gld", Some("misc"), None, &mut src).is_err(), "gold without amount stays withheld");
     }
 
     /// The same-place re-drop between two host frames (module notes, "Arrival revision"): GroundToCursor and

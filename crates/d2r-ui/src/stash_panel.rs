@@ -946,6 +946,11 @@ impl StashPanel {
         }
     }
 
+    /// Ensures the Expansion stash tab layout (including advanced material slots) is loaded even while closed.
+    pub fn ensure_expansion_tabs_loaded(&mut self, assets: &Assets) {
+        self.tabs.load(|| inventory_layout::merged(assets, layout_file(Variant::Expansion), 0), &assets.profile);
+    }
+
     fn navigate(&mut self, ui: &mut Ui<'_>, event: TabsEvent) {
         self.selected = None;
         self.clear_grid_input();
