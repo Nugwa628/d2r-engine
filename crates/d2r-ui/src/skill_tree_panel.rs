@@ -352,6 +352,48 @@ fn text_box_style(tb: &TextBox, mode: UiMode) -> Style {
     crate::hud::text_style_in_mode(&tb.style, tb.font_type.as_deref(), mode)
 }
 
+// Inset the classic remaining label from the stone bevel borders so text clears both edges.
+fn classic_remaining_label_rect(area: Rect, scale: f32) -> Rect {
+    if area.w <= 0. {
+        return area;
+    }
+    let left = (4.0 * scale).min(area.w * 0.2);
+    let right = (8.0 * scale).min(area.w * 0.2);
+    Rect::new(area.x + left, area.y, (area.w - left - right).max(1.0), area.h)
+}
+
+// Shrink a classic text style until every wrapped line fits inside `area` without overhanging.
+fn fit_classic_text_style(ui: &Ui<'_>, text: &str, style: Style, area: Rect) -> Style {
+    if area.w <= 0. || text.trim().is_empty() {
+        return style;
+    }
+    let min_size = (style.size * 0.4).max(4.0);
+    let mut fitted = style;
+    let fits = |st: &Style| {
+        let lines = ui
+            .wrap_lines(text, st, area.w)
+            .unwrap_or_else(|| text.split('\n').map(str::to_string).collect());
+        if lines.iter().any(|l| ui.text_width(l, st) > area.w) {
+            return false;
+        }
+        if area.h > 0. {
+            let total_h = if lines.len() == 1 {
+                ui.line_h(st)
+            } else {
+                ((ui.line_h(st) * st.leading * 64.).trunc() / 64.) * lines.len() as f32
+            };
+            if total_h > area.h {
+                return false;
+            }
+        }
+        true
+    };
+    while !fits(&fitted) && fitted.size > min_size {
+        fitted.size = (fitted.size - 0.25).max(min_size);
+    }
+    fitted
+}
+
 fn resolve_text_tokens(assets: &Assets, raw: &str) -> String {
     if raw.contains(" @") {
         raw.split_whitespace().map(|tok| assets.text(tok)).collect::<Vec<_>>().join(" ")
@@ -738,7 +780,13 @@ impl SkillTreePanel {
         if let Some(label) = &layout.remaining_label {
             let text = resolve_text_tokens(ui.assets, &label.text);
             if !text.trim().is_empty() {
-                ui.text(&text, &text_box_style(label, ui.mode), rect(label.rect));
+                let mut area = rect(label.rect);
+                let mut style = text_box_style(label, ui.mode);
+                if ui.mode.is_classic() {
+                    area = classic_remaining_label_rect(area, scale);
+                    style = fit_classic_text_style(ui, &text, style, area);
+                }
+                ui.text(&text, &style, area);
             }
         }
         let mut counter_tip = None;
@@ -752,6 +800,9 @@ impl SkillTreePanel {
                     ui.assets.text(key).replacen("%d", &n.to_string(), 1)
                 };
                 let mut style = text_box_style(c, ui.mode);
+                if ui.mode.is_classic() && layout.remaining_label.is_none() && r.w > 0. {
+                    style = fit_classic_text_style(ui, &text, style, r);
+                }
                 if let Some(color) = if n > 0 { layout.remaining_active_color } else { layout.remaining_inactive_color } {
                     style.color = color;
                 }
@@ -1009,5 +1060,82 @@ mod spend_guard_tests {
         };
         assert!(!maxed.can_spend(&fire_bolt));
         assert!(maxed.can_spend(&fire_ball));
+    }
+
+    #[test]
+    fn classic_remaining_label_fits_inside_stone_box_for_singular_and_plural() {
+        use crate::assets::{Assets, GameReader, UiMode};
+        use crate::draw::Tex;
+        use crate::text::Fonts;
+        use crate::ui::{Input, UiState};
+
+        let table = SkillTreeTable::default();
+        let assets = Assets::load(Box::new(GameReader::new().expect("installed game files"))).unwrap();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let input = Input { cursor: [-1., -1.], ..Default::default() };
+
+        let mode = UiMode::classic(Rect::new(200., 0., 1200., 900.), UiMode::CLASSIC_REF_SIZE);
+        let scale = mode.scale();
+        let layout = SkillTreeLayout::load_for(&assets, mode).unwrap();
+        let label = layout.remaining_label.as_ref().expect("classic SkillChoicesRemaining");
+
+        let mut st = UiState::default();
+        let ui = Ui::new(&assets, &mut fonts, &input, &mut st, 1600, 900).with_mode(mode);
+        let transform = PanelTransform::for_ui(&ui, layout.anchor, layout.rect, layout.panel_scale);
+        let raw_area = transform.rect(label.rect);
+        let inner = classic_remaining_label_rect(raw_area, scale);
+        let base_style = text_box_style(label, mode);
+        assert!(ui.text_width("Remaining", &base_style) > inner.w, "unfitted classic 16pt overflows stone box");
+
+        for text in [
+            "Skill Choices Remaining",
+            "Skill Choice Remaining",
+            "1 Skill Choice Remaining",
+            "5 Skill Choices Remaining",
+        ] {
+            let fitted = fit_classic_text_style(&ui, text, base_style, inner);
+            assert!(fitted.size < base_style.size, "{text:?} should shrink below {}", base_style.size);
+            let lines = ui.wrap_lines(text, &fitted, inner.w).unwrap_or_else(|| vec![text.to_string()]);
+            for line in &lines {
+                let w = ui.text_width(line, &fitted);
+                assert!(w <= inner.w + 0.01, "{text:?} line {line:?} width {w:.2} exceeds inner {:.2}", inner.w);
+            }
+        }
+
+        // Verify actual rendered glyphs in the stone box stay comfortably inside both left and right edges.
+        let mut clean_layout = layout.clone();
+        clean_layout.tab_labels = vec![vec!["".into(); 8]; 3];
+        clean_layout.counter = None;
+        clean_layout.rank_template = None;
+        let state = SkillTreeState {
+            class_code: "sor",
+            class_index: 1,
+            ranks: &[],
+            effective: &[],
+            remaining: Some(0),
+            requests: false,
+            level: Some(1),
+            ranks_complete: true,
+        };
+        let mut panel = SkillTreePanel { open: true, tab: 0, ..Default::default() };
+        let mut st = UiState::default();
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, 1600, 900).with_mode(mode);
+        let _ = panel.draw(&mut ui, &clean_layout, &table, &state);
+        let (list, _, _) = ui.finish();
+        let glyphs: Vec<[f32; 4]> = list
+            .quads
+            .iter()
+            .filter(|q| matches!(q.tex, Tex::Glyphs))
+            .map(|q| q.dst)
+            .collect();
+        assert!(!glyphs.is_empty(), "remaining label must draw glyphs");
+        let min_x = glyphs.iter().map(|d| d[0]).fold(f32::INFINITY, f32::min);
+        let max_x = glyphs.iter().map(|d| d[0] + d[2]).fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            min_x >= raw_area.x + 3.0 * scale && max_x <= raw_area.right() - 6.0 * scale,
+            "glyph span [{min_x:.1}..{max_x:.1}] must stay inside stone box [{:.1}..{:.1}] with margin",
+            raw_area.x,
+            raw_area.right()
+        );
     }
 }

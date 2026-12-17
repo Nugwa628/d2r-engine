@@ -46,7 +46,7 @@ use std::borrow::Cow;
 
 use serde_json::Value;
 
-use crate::assets::Assets;
+use crate::assets::{Assets, UiMode};
 use crate::draw::Rect;
 use crate::jsonc::{color_of, num};
 use crate::style::style_of;
@@ -377,6 +377,32 @@ impl Laid {
     }
 }
 
+fn mode_ratio(mode: UiMode) -> f32 {
+    if mode.is_classic() {
+        mode.layout_height() / crate::ui::LAYOUT_HEIGHT
+    } else {
+        1.0
+    }
+}
+
+fn scaled_font(mut font: Style, ratio: f32) -> Style {
+    if ratio != 1.0 {
+        font.size *= ratio;
+        if let Some((c, off)) = font.shadow {
+            font.shadow = Some((c, [off[0] * ratio, off[1] * ratio]));
+        }
+    }
+    font
+}
+
+fn to_local(r: Rect, vp: Rect) -> Rect {
+    Rect::new(r.x - vp.x, r.y - vp.y, r.w, r.h)
+}
+
+fn from_local(r: Rect, vp: Rect) -> Rect {
+    Rect::new(r.x + vp.x, r.y + vp.y, r.w, r.h)
+}
+
 /// Measures the rows of `body` and `hints`, shrinking the font when the card is wider than `avail_w` (
 /// Round 58 fit, `D2R_TOOLTIP_FIT`). `None` when every row is blank.
 fn lay_out(ui: &mut Ui<'_>, look: &Look, body: &[Line<'_>], hints: &[Line<'_>], avail_w: f32) -> Option<Laid> {
@@ -393,7 +419,9 @@ fn lay_out(ui: &mut Ui<'_>, look: &Look, body: &[Line<'_>], hints: &[Line<'_>], 
         unresolved.dedup();
         ui.assets.missing.borrow_mut().push(format!("item tooltip: colour codes {unresolved:?} unresolved, colour kept"));
     }
-    let mut font = look.font;
+    let ratio = mode_ratio(ui.mode);
+    let vp = ui.viewport();
+    let mut font = scaled_font(look.font, ratio);
     let mut left = font.align(HAlign::Left, VAlign::Center);
     let measure = |ui: &mut Ui<'_>, left: &Style| -> (Vec<Vec<f32>>, f32) {
         let widths: Vec<Vec<f32>> = runs.iter().map(|r| r.iter().map(|(s, _)| ui.text_width(s, left)).collect()).collect();
@@ -402,11 +430,11 @@ fn lay_out(ui: &mut Ui<'_>, look: &Look, body: &[Line<'_>], hints: &[Line<'_>], 
     };
     let (mut widths, mut text_w) = measure(ui, &left);
     let mut line_h = ui.line_h(&font);
-    let mut pad = look.padding.map(|p| ui.px(p));
+    let mut pad = look.padding.map(|p| ui.px(p * ratio));
     if tooltip_fit_on() {
-        let fit = fit_scale(text_w + pad[0] + pad[2], 0.0, avail_w, ui.h);
+        let fit = fit_scale(text_w + pad[0] + pad[2], 0.0, avail_w, vp.h);
         if fit < 0.999 {
-            font.size = (font.size * fit).max(8.0);
+            font.size = (font.size * fit).max(8.0 * ratio);
             left = font.align(HAlign::Left, VAlign::Center);
             (widths, text_w) = measure(ui, &left);
             line_h = ui.line_h(&font);
@@ -420,6 +448,7 @@ fn lay_out(ui: &mut Ui<'_>, look: &Look, body: &[Line<'_>], hints: &[Line<'_>], 
 fn paint(ui: &mut Ui<'_>, look: &Look, laid: &Laid, b: Rect, border: bool) {
     ui.top.rect(b, look.background);
     let s = ui.scale;
+    let ratio = mode_ratio(ui.mode);
     let body_h = block_h(laid.body, laid.line_h, laid.pad);
     for (i, (row, w)) in laid.runs.iter().zip(&laid.widths).enumerate() {
         let total: f32 = w.iter().sum();
@@ -437,7 +466,7 @@ fn paint(ui: &mut Ui<'_>, look: &Look, laid: &Laid, b: Rect, border: bool) {
     }
     if let (true, Some(c)) = (border, look.border) {
         // 1 px at 1080 lines (2 layout units), whole pixels.
-        let t = ui.px(2.).round().max(1.);
+        let t = ui.px(2. * ratio).round().max(1.);
         ui.top.rect(Rect::new(b.x, b.y, b.w, t), c);
         ui.top.rect(Rect::new(b.x, b.bottom() - t, b.w, t), c);
         ui.top.rect(Rect::new(b.x, b.y + t, t, (b.h - 2. * t).max(0.)), c);
@@ -544,6 +573,27 @@ pub struct CompareDrawn {
     pub cycle: Option<usize>,
 }
 
+fn place_box_in(anchor: Rect, size: [f32; 2], vp: Rect) -> Rect {
+    from_local(place_box(to_local(anchor, vp), size, vp.w, vp.h), vp)
+}
+
+fn place_box_avoiding_in(anchor: Rect, size: [f32; 2], vp: Rect) -> Rect {
+    from_local(place_box_avoiding(to_local(anchor, vp), size, vp.w, vp.h), vp)
+}
+
+fn place_box_below_in(anchor: Rect, size: [f32; 2], vp: Rect) -> Rect {
+    from_local(place_box_below(to_local(anchor, vp), size, vp.w, vp.h), vp)
+}
+
+fn place_compare_row_in(primary: Rect, sizes: &[[f32; 2]], gap: f32, vp: Rect) -> Option<Vec<Rect>> {
+    place_compare_row(to_local(primary, vp), sizes, gap, vp.w, vp.h)
+        .map(|rects| rects.into_iter().map(|r| from_local(r, vp)).collect())
+}
+
+fn place_cycle_in(primary: Rect, size: [f32; 2], gap: f32, vp: Rect) -> Rect {
+    from_local(place_cycle(to_local(primary, vp), size, gap, vp.w, vp.h), vp)
+}
+
 /// Draws the Shift compare cards of the equipped items next to the hovered card `primary`: side by side when the row
 /// fits ([`place_compare_row`]), else cycle mode with card `cycle % n` and the hint rows of `cycle_hints(i, n)`
 /// appended (retail 10: "Currently Equipped", "Viewing 2/2", "Right Click to Cycle").
@@ -555,24 +605,26 @@ pub fn draw_compare(
     cycle: usize,
     cycle_hints: &dyn Fn(usize, usize) -> Vec<Line<'static>>,
 ) -> CompareDrawn {
+    let vp = ui.viewport();
+    let ratio = mode_ratio(ui.mode);
     let (cards, laid): (Vec<&Card<'_>>, Vec<Laid>) =
-        cards.iter().filter_map(|c| Some((c, lay_out(ui, look, &c.body, &c.hints, ui.w)?))).unzip();
+        cards.iter().filter_map(|c| Some((c, lay_out(ui, look, &c.body, &c.hints, vp.w)?))).unzip();
     if laid.is_empty() {
         return CompareDrawn::default();
     }
-    let gap = ui.px(COMPARE_GAP);
+    let gap = ui.px(COMPARE_GAP * ratio);
     let sizes: Vec<[f32; 2]> = laid.iter().map(Laid::size).collect();
-    if let Some(rects) = place_compare_row(primary, &sizes, gap, ui.w, ui.h) {
+    if let Some(rects) = place_compare_row_in(primary, &sizes, gap, vp) {
         for (l, r) in laid.iter().zip(&rects) {
             paint(ui, look, l, *r, true);
         }
         return CompareDrawn { rects, cycle: None };
     }
-    let side_avail = (primary.x - gap).max(ui.w - primary.right() - gap);
+    let side_avail = (primary.x - vp.x - gap).max(vp.right() - primary.right() - gap);
     let fit_side = |ui: &mut Ui<'_>, card: &Card<'_>, hints: &[Line<'_>], fallback: Laid| -> Laid {
         if tooltip_fit_on()
             && fallback.size()[0] > side_avail
-            && side_avail >= ui.px(320.)
+            && side_avail >= ui.px(320. * ratio)
             && let Some(shrunk) = lay_out(ui, look, &card.body, hints, side_avail)
         {
             return shrunk;
@@ -581,7 +633,7 @@ pub fn draw_compare(
     };
     if laid.len() == 1 {
         let one = fit_side(ui, cards[0], &cards[0].hints, laid.into_iter().next().unwrap());
-        let r = place_cycle(primary, one.size(), gap, ui.w, ui.h);
+        let r = place_cycle_in(primary, one.size(), gap, vp);
         paint(ui, look, &one, r, true);
         return CompareDrawn { rects: vec![r], cycle: None };
     }
@@ -589,9 +641,9 @@ pub fn draw_compare(
     let i = cycle % n;
     let mut hints = cards[i].hints.clone();
     hints.extend(cycle_hints(i, n));
-    let Some(one) = lay_out(ui, look, &cards[i].body, &hints, ui.w) else { return CompareDrawn::default() };
+    let Some(one) = lay_out(ui, look, &cards[i].body, &hints, vp.w) else { return CompareDrawn::default() };
     let one = fit_side(ui, cards[i], &hints, one);
-    let r = place_cycle(primary, one.size(), gap, ui.w, ui.h);
+    let r = place_cycle_in(primary, one.size(), gap, vp);
     paint(ui, look, &one, r, true);
     CompareDrawn { rects: vec![r], cycle: Some(i) }
 }
@@ -600,16 +652,18 @@ pub fn draw_compare(
 /// when the card does not fit above and there is more room below. Returns the card rect, or `None` when there
 /// is nothing to draw.
 pub fn draw_card(ui: &mut Ui<'_>, look: &Look, anchor: Rect, card: &Card<'_>) -> Option<Rect> {
-    let laid = lay_out(ui, look, &card.body, &card.hints, ui.w)?;
-    let b = place_box_avoiding(anchor, laid.size(), ui.w, ui.h);
+    let vp = ui.viewport();
+    let laid = lay_out(ui, look, &card.body, &card.hints, vp.w)?;
+    let b = place_box_avoiding_in(anchor, laid.size(), vp);
     paint(ui, look, &laid, b, true);
     Some(b)
 }
 
 /// Like [`draw_card`], preferring the space below the item after measuring both blocks at the drawn font size.
 pub fn draw_card_below(ui: &mut Ui<'_>, look: &Look, anchor: Rect, card: &Card<'_>) -> Option<Rect> {
-    let laid = lay_out(ui, look, &card.body, &card.hints, ui.w)?;
-    let b = place_box_below(anchor, laid.size(), ui.w, ui.h);
+    let vp = ui.viewport();
+    let laid = lay_out(ui, look, &card.body, &card.hints, vp.w)?;
+    let b = place_box_below_in(anchor, laid.size(), vp);
     paint(ui, look, &laid, b, true);
     Some(b)
 }
@@ -618,8 +672,9 @@ pub fn draw_card_below(ui: &mut Ui<'_>, look: &Look, anchor: Rect, card: &Card<'
 /// block (skill tooltips and other hosts of the shared style). Returns the box rect, or `None` when there is
 /// nothing to draw.
 pub fn draw(ui: &mut Ui<'_>, look: &Look, anchor: Rect, lines: &[Line<'_>]) -> Option<Rect> {
-    let laid = lay_out(ui, look, lines, &[], ui.w)?;
-    let b = place_box(anchor, laid.size(), ui.w, ui.h);
+    let vp = ui.viewport();
+    let laid = lay_out(ui, look, lines, &[], vp.w)?;
+    let b = place_box_in(anchor, laid.size(), vp);
     paint(ui, look, &laid, b, false);
     Some(b)
 }
@@ -1380,5 +1435,116 @@ mod tests {
 
         // Over-height card always starts at y = 0.
         assert_eq!(place_box_avoiding(helm, [420., 1200.], 1920., 1080.).y, 0.);
+    }
+
+    fn synthetic_font_assets() -> (Assets, Look) {
+        let profile = Profile::from_value(
+            parse(
+                r#"{ "FontColorWhite": { "r": 240, "g": 240, "b": 240, "a": 255 }, "FontColorRed": { "r": 252, "g": 70, "b": 70, "a": 255 },
+                "FontColorBlue": { "r": 110, "g": 110, "b": 255, "a": 255 }, "FontColorYellow": { "r": 255, "g": 255, "b": 100, "a": 255 },
+                "TooltipFontSize": 36,
+                "TooltipStyle": { "fontStyle": { "fontColor": "$FontColorWhite", "pointSize": "$TooltipFontSize", "alignment": { "h": "center", "v": "center" } },
+                    "padding": [ 20, 12, 20, 12 ], "backgroundColor": [ 0, 0, 0, 0.75 ],
+                    "borderColor": [ 0.266, 0.266, 0.266, 1.0 ],
+                    "DefaultColor": "$FontColorWhite", "MagicColor": "$FontColorBlue", "RareColor": "$FontColorYellow",
+                    "substringColor": [ 0.58, 0.58, 0.58, 1.0 ] } }"#,
+            )
+            .unwrap(),
+        );
+        let a = Assets::synthetic(profile, vec![crate::search_list::test_support::box_font()], HashMap::new());
+        let look = Look::from_assets(&a);
+        (a, look)
+    }
+
+    #[test]
+    fn classic_mode_scales_tooltips_and_borders_by_layout_height_ratio() {
+        use crate::{text::Fonts, ui::{Input, UiState}};
+        let (assets, look) = synthetic_font_assets();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut st = UiState::default();
+        let input = Input::default();
+        let card = Card::new(
+            vec![Line::new("Ancient Statue", Tint::Default), Line::new("Item Level: 1", Tint::Default)],
+            vec![Line::new("Ctrl + Left Click to Drop", Tint::Substring)],
+        );
+        let skill_lines = [
+            Line::new("Attack", Tint::Default),
+            Line::new("Normal Attack", Tint::Default),
+            Line::new("Current Skill Level: 1", Tint::Default),
+        ];
+
+        // At 1080p height, Classic (600/2160 ratio * 1.8 scale) matches HD (1.0 ratio * 0.5 scale).
+        let mut hd_ui = Ui::new(&assets, &mut fonts, &input, &mut st, 1920, 1080);
+        let hd_card = draw_card(&mut hd_ui, &look, Rect::new(900., 700., 60., 60.), &card).unwrap();
+        let hd_skill = draw(&mut hd_ui, &look, Rect::new(900., 700., 60., 60.), &skill_lines).unwrap();
+        let vp_1080 = Rect::new(240., 0., 1440., 1080.);
+        let mut classic_ui = Ui::new(&assets, &mut fonts, &input, &mut st, 1920, 1080)
+            .with_mode(UiMode::classic(vp_1080, UiMode::CLASSIC_REF_SIZE));
+        let classic_card = draw_card(&mut classic_ui, &look, Rect::new(900., 700., 60., 60.), &card).unwrap();
+        let classic_skill = draw(&mut classic_ui, &look, Rect::new(900., 700., 60., 60.), &skill_lines).unwrap();
+        assert!((classic_card.w - hd_card.w).abs() < 1.0 && (classic_card.h - hd_card.h).abs() < 1.0, "{classic_card:?} vs {hd_card:?}");
+        assert!((classic_skill.w - hd_skill.w).abs() < 1.0 && (classic_skill.h - hd_skill.h).abs() < 1.0, "{classic_skill:?} vs {hd_skill:?}");
+
+        // Border thickness scales with layout ratio (1 px at 1080p, not 4 px).
+        let list = classic_ui.finish().0;
+        let borders: Vec<_> = list.quads.iter().filter(|q| matches!(q.tex, crate::draw::Tex::White) && q.tint == [0.266, 0.266, 0.266, 1.0]).collect();
+        assert_eq!(borders.len(), 5);
+        assert_eq!(borders[0].dst[3], 1.0, "top border must be 1 px in 1080p Classic");
+
+        // At unit scale (scale = 1.0), Classic 800x600 is ~600/2160 of HD 3840x2160 height.
+        let mut hd_4k = Ui::new(&assets, &mut fonts, &input, &mut st, 3840, 2160);
+        let hd_4k_box = draw(&mut hd_4k, &look, Rect::new(1800., 1200., 60., 60.), &skill_lines).unwrap();
+        let mut classic_800 = Ui::new(&assets, &mut fonts, &input, &mut st, 800, 600)
+            .with_mode(UiMode::classic(Rect::new(0., 0., 800., 600.), UiMode::CLASSIC_REF_SIZE));
+        let classic_800_box = draw(&mut classic_800, &look, Rect::new(400., 400., 40., 40.), &skill_lines).unwrap();
+        let ratio = classic_800_box.h / hd_4k_box.h;
+        let expected = 600. / 2160.;
+        assert!((ratio - expected).abs() < 0.04, "expected height ratio ~{expected:.3}, got {ratio:.3}");
+    }
+
+    #[test]
+    fn classic_mode_clamps_cards_compare_and_draw_lines_inside_viewport() {
+        use crate::{text::Fonts, ui::{Input, UiState}};
+        let (assets, look) = synthetic_font_assets();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut st = UiState::default();
+        let input = Input::default();
+        let vp = Rect::new(100., 0., 600., 450.);
+        let mode = UiMode::classic(vp, UiMode::CLASSIC_REF_SIZE);
+        let card = Card::new(
+            vec![Line::new("Ancient Ceremonial Relic", Tint::Unique), Line::new("Item Level: 1", Tint::Default)],
+            vec![Line::new("Ctrl + Left Click to Drop", Tint::Substring)],
+        );
+        let skill_lines = [
+            Line::new("Attack", Tint::Default),
+            Line::new("Normal Attack Description", Tint::Default),
+            Line::new("Current Skill Level: 1", Tint::Default),
+        ];
+
+        for anchor in [
+            Rect::new(vp.x + 4., 300., 28., 28.),
+            Rect::new(vp.right() - 32., 300., 28., 28.),
+            Rect::new(vp.x + 4., 8., 28., 28.),
+            Rect::new(vp.right() - 32., vp.bottom() - 32., 28., 28.),
+        ] {
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, 800, 450).with_mode(mode);
+            let c = draw_card(&mut ui, &look, anchor, &card).unwrap();
+            assert!(c.x >= vp.x - 0.01 && c.right() <= vp.right() + 0.01, "card x leaked outside viewport: {c:?} vs {vp:?}");
+            assert!(c.y >= vp.y - 0.01 && c.bottom() <= vp.bottom() + 0.01, "card y leaked outside viewport: {c:?} vs {vp:?}");
+
+            let below = draw_card_below(&mut ui, &look, anchor, &card).unwrap();
+            assert!(below.x >= vp.x - 0.01 && below.right() <= vp.right() + 0.01, "below card leaked x: {below:?}");
+            assert!(below.y >= vp.y - 0.01 && below.bottom() <= vp.bottom() + 0.01, "below card leaked y: {below:?}");
+
+            let tip = draw(&mut ui, &look, anchor, &skill_lines).unwrap();
+            assert!(tip.x >= vp.x - 0.01 && tip.right() <= vp.right() + 0.01, "draw_lines leaked x: {tip:?} vs {vp:?}");
+            assert!(tip.y >= vp.y - 0.01 && tip.bottom() <= vp.bottom() + 0.01, "draw_lines leaked y: {tip:?} vs {vp:?}");
+
+            let compared = draw_compare(&mut ui, &look, c, std::slice::from_ref(&card), 0, &|_, _| Vec::new());
+            for cr in compared.rects {
+                assert!(cr.x >= vp.x - 0.01 && cr.right() <= vp.right() + 0.01, "compare card leaked x: {cr:?} vs {vp:?}");
+                assert!(cr.y >= vp.y - 0.01 && cr.bottom() <= vp.bottom() + 0.01, "compare card leaked y: {cr:?} vs {vp:?}");
+            }
+        }
     }
 }

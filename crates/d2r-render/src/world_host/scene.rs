@@ -2704,6 +2704,14 @@ impl Scene {
         self.args.gpu_windows.min(self.vram_cap)
     }
 
+    pub fn has_pending_uploads(&self) -> bool {
+        self.uploads.pending_count() > 0
+    }
+
+    pub fn pause_for_legacy_2d(&mut self) -> usize {
+        pause_uploads_for_legacy_2d(&mut self.uploads, &mut self.upload_started, &mut self.upload_progress_at)
+    }
+
     pub fn hybrid_gpu_load(&self) -> usize {
         self.bound.len() + self.uploads.pending_count()
     }
@@ -7633,8 +7641,51 @@ fn stall_age_from(progress_at: Instant, first_begun: Option<Instant>, now: Insta
     now.saturating_duration_since(first_begun.map_or(progress_at, |b| b.max(progress_at)))
 }
 
+trait LegacyUploadQueue {
+    fn set_eager(&self, on: bool);
+    fn set_loading(&self, on: bool);
+    fn withdraw_all_pending(&mut self) -> usize;
+    fn is_resident(&self, key: &str) -> bool;
+    fn reap_retired(&mut self);
+}
+
+impl LegacyUploadQueue for Uploads<gpu::UploadQueue> {
+    fn set_eager(&self, on: bool) {
+        self.queue().set_eager(on);
+    }
+    fn set_loading(&self, on: bool) {
+        self.queue().set_loading(on);
+    }
+    fn withdraw_all_pending(&mut self) -> usize {
+        self.withdraw_pending(&[]).unwrap_or(0)
+    }
+    fn is_resident(&self, key: &str) -> bool {
+        Uploads::is_resident(self, key)
+    }
+    fn reap_retired(&mut self) {
+        let _ = Uploads::reap_retired(self);
+    }
+}
+
+// Withdraw in-flight 3D uploads while Legacy 2D owns the swapchain so background workers never spin on full stage batches.
+fn pause_uploads_for_legacy_2d<Q: LegacyUploadQueue>(
+    uploads: &mut Q,
+    upload_started: &mut BTreeMap<String, Instant>,
+    upload_progress_at: &mut Option<Instant>,
+) -> usize {
+    uploads.set_eager(false);
+    uploads.set_loading(false);
+    let withdrawn = uploads.withdraw_all_pending();
+    upload_started.retain(|k, _| uploads.is_resident(k));
+    *upload_progress_at = None;
+    uploads.reap_retired();
+    withdrawn
+}
+
 #[cfg(test)]
 mod stall_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
     /// The druid case: the clock ran 50 s with nothing pending, the uploads began now: no stall.
     #[test]
@@ -7653,6 +7704,53 @@ mod stall_tests {
         assert!(age > Duration::from_secs(super::UPLOAD_STALL_S));
         let age = super::stall_age_from(now - Duration::from_secs(60), Some(now - Duration::from_secs(31)), now);
         assert_eq!(age, Duration::from_secs(31), "the oldest pending begin bounds the age");
+    }
+
+    #[test]
+    fn legacy_2d_pause_withdraws_pending_uploads_and_resets_stall_clock() {
+        struct MockUploads {
+            eager: AtomicBool,
+            loading: AtomicBool,
+            pending: BTreeSet<String>,
+            resident: BTreeSet<String>,
+            reaped: usize,
+        }
+        impl super::LegacyUploadQueue for MockUploads {
+            fn set_eager(&self, on: bool) { self.eager.store(on, Ordering::Release); }
+            fn set_loading(&self, on: bool) { self.loading.store(on, Ordering::Release); }
+            fn withdraw_all_pending(&mut self) -> usize {
+                let n = self.pending.len();
+                self.pending.clear();
+                n
+            }
+            fn is_resident(&self, key: &str) -> bool { self.resident.contains(key) }
+            fn reap_retired(&mut self) { self.reaped += 1; }
+        }
+
+        let mut uploads = MockUploads {
+            eager: AtomicBool::new(true),
+            loading: AtomicBool::new(true),
+            pending: ["96-192".into(), "112-80".into()].into_iter().collect(),
+            resident: ["16-32".into()].into_iter().collect(),
+            reaped: 0,
+        };
+        let t0 = Instant::now();
+        let mut started = BTreeMap::from([
+            ("96-192".into(), t0),
+            ("112-80".into(), t0),
+            ("16-32".into(), t0),
+        ]);
+        let mut progress_at = Some(t0);
+
+        let withdrawn = super::pause_uploads_for_legacy_2d(&mut uploads, &mut started, &mut progress_at);
+        assert_eq!(withdrawn, 2);
+        assert!(!uploads.eager.load(Ordering::Acquire));
+        assert!(!uploads.loading.load(Ordering::Acquire));
+        assert!(uploads.pending.is_empty());
+        assert!(uploads.resident.contains("16-32"), "already-resident 3D windows stay warm");
+        assert_eq!(started.keys().cloned().collect::<Vec<_>>(), vec!["16-32".to_string()]);
+        assert!(progress_at.is_none());
+        assert_eq!(uploads.reaped, 1);
     }
 }
 

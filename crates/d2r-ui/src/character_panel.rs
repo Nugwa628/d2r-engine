@@ -1064,7 +1064,8 @@ impl CharacterPanel {
                         let style = color.map_or(style, |c| style.color(c));
                         let alt = w.alt_style.map(|a| color.map_or(a, |c| a.color(c)));
                         if layout.classic {
-                            draw_text_classic(ui, &shown, style, w.leading[0], r);
+                            let classic_r = px(classic_text_rect(layout, w.base_path(), w.rect));
+                            draw_text_classic(ui, &shown, style, w.leading[0], classic_r);
                         } else {
                             draw_text(ui, &shown, style, w.leading[0], alt.map(|a| (a, w.leading[1])), r);
                         }
@@ -1174,6 +1175,19 @@ impl CharacterPanel {
             self.set_open(false);
         }
         action
+    }
+}
+
+// Shift classic header name/class boxes below their top gold frame border into the box interior.
+fn classic_text_rect(layout: &CharacterPanelLayout, path: &str, rect: LRect) -> LRect {
+    if !layout.classic || !matches!(path, "CharacterName" | "ClassInfo") {
+        return rect;
+    }
+    let min_y = if layout.widget("SbHead").is_some() { 19.0 } else { 10.0 };
+    if rect.y < min_y {
+        LRect { y: min_y, ..rect }
+    } else {
+        rect
     }
 }
 
@@ -2252,5 +2266,77 @@ mod tests {
         assert_eq!(count_sheet("tabssel"), 1, "only selected tab overlay drawn");
         assert_eq!(count_sheet("toggle"), 1, "SbTabsToggle shown on book page");
         assert_eq!(count_sheet("adv"), 0, "SbAdvanced hidden on book page");
+    }
+
+    #[test]
+    fn classic_header_name_and_class_clear_top_gold_border_with_and_without_stat_book_head() {
+        use crate::assets::GameReader;
+        use crate::draw::Tex;
+        use crate::text::Fonts;
+        use crate::ui::{Input, UiState};
+
+        let assets = Assets::load(Box::new(GameReader::new().expect("installed game files"))).unwrap();
+        let classic = UiMode::classic(Rect::new(200., 0., 1200., 900.), UiMode::CLASSIC_REF_SIZE);
+        let scale = classic.scale();
+
+        let vanilla = CharacterPanelLayout::load_for(&assets, classic).unwrap();
+        let v_name = vanilla.widget("CharacterName").unwrap().rect;
+        assert_eq!(classic_text_rect(&vanilla, "CharacterName", v_name).y, 10.0);
+        assert_eq!(classic_text_rect(&vanilla, "StrengthStat", LRect { x: 75., y: 83., w: 40., h: 19. }).y, 83.0);
+
+        let hd = CharacterPanelLayout::load(&assets).unwrap();
+        let hd_name = hd.widget("CharacterName").unwrap().rect;
+        assert_eq!(classic_text_rect(&hd, "CharacterName", hd_name), hd_name);
+
+        let tree = json!({
+            "type": "CharacterStatsPanel",
+            "fields": {"rect": {"x": -320, "y": -240, "width": 320, "height": 432}, "anchor": "$LeftPanelAnchor"},
+            "children": [
+                {"type": "Widget", "name": "SbHead", "fields": {"rect": {"x": 0, "y": 0}}},
+                {"type": "TextBoxWidget", "name": "CharacterName", "fields": {
+                    "rect": {"x": 10, "y": 16, "width": 171, "height": 14},
+                    "style": {"alignment": {"h": "center", "v": "center"}},
+                    "fontType": "8pt"
+                }},
+                {"type": "TextBoxWidget", "name": "ClassInfo", "fields": {
+                    "rect": {"x": 194, "y": 16, "width": 98, "height": 14},
+                    "style": {"alignment": {"h": "center", "v": "center"}},
+                    "fontType": "8pt"
+                }}
+            ]
+        });
+        let sb = CharacterPanelLayout::from_tree_for(&tree, assets.profile_for(classic), classic).unwrap();
+        let sb_name = sb.widget("CharacterName").unwrap().rect;
+        let sb_class = sb.widget("ClassInfo").unwrap().rect;
+        assert_eq!(classic_text_rect(&sb, "CharacterName", sb_name).y, 19.0);
+        assert_eq!(classic_text_rect(&sb, "ClassInfo", sb_class).y, 19.0);
+        assert_eq!(classic_text_rect(&sb, "CharacterName", LRect { y: 21.0, ..sb_name }).y, 21.0);
+
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut state = UiState::default();
+        let idle = Input::default();
+        let mut panel = CharacterPanel { open: true, ..Default::default() };
+        let sheet = CharacterSheet { name: Some("Hero"), class_name: Some("Sorceress"), ..Default::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &idle, &mut state, 1600, 900).with_mode(classic);
+        assert_eq!(panel.draw(&mut ui, &sb, &sheet), None);
+        let origin = CharacterPanel::origin(&ui, &sb);
+        for (path, rect) in [("CharacterName", sb_name), ("ClassInfo", sb_class)] {
+            let x0 = origin[0] + rect.x * scale;
+            let x1 = x0 + rect.w * scale;
+            let glyphs: Vec<[f32; 4]> = ui
+                .list
+                .quads
+                .iter()
+                .filter(|q| matches!(q.tex, Tex::Glyphs) && q.dst[0] >= x0 - 1. && q.dst[0] + q.dst[2] <= x1 + 1.)
+                .map(|q| q.dst)
+                .collect();
+            assert!(!glyphs.is_empty(), "{path} must draw glyphs");
+            let min_y_classic = glyphs.iter().map(|d| (d[1] - origin[1]) / scale).fold(f32::INFINITY, f32::min);
+            let max_y_classic = glyphs.iter().map(|d| (d[1] + d[3] - origin[1]) / scale).fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                min_y_classic >= 21.5 && max_y_classic <= 31.0,
+                "{path} glyphs [{min_y_classic:.2}..{max_y_classic:.2}] must sit inside header interior [21..31] below y=20 gold border"
+            );
+        }
     }
 }

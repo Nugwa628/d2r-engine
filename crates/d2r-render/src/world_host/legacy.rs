@@ -19,13 +19,15 @@ use d2r_legacy::renderer::{
     LegacyMissileSprite, LegacyOverlay, LegacyOverlaySprite, LegacyRenderConfig, LegacyRenderer,
     LegacyTileMap, LegacyVideoOptions, LegacyViewport,
 };
+use d2r_map::environment::{GameClock, TimeOfDay};
 use d2r_map::generation::outdoor_official::out_room_dt1_mask;
 use d2r_map::placement::MapPlan;
 
 pub use overlays::{LegacyOverlayInput, LegacyOverlayTracker};
 pub use tables::object_mode_code;
 
-use tables::{ClassicObjectMode, ClassicTables};
+use crate::world_host::campfire::{self, EnvObjects};
+use tables::{ClassicObjectDef, ClassicObjectMode, ClassicTables};
 
 /// Classic hero animation mode mapped from client locomotion / cast / life state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -199,12 +201,12 @@ struct CompositeCacheKey {
 struct PresetAmbientObject {
     subtile: [f32; 2],
     objects_record: i32,
+    env_class: Option<&'static str>,
+    base_mode: u8,
     token: String,
     additive: bool,
-    draw_under: bool,
     x_offset: i32,
     y_offset: i32,
-    mode_def: ClassicObjectMode,
 }
 
 /// Resolves the classic 2-character hero class token (`am`, `so`, `ne`, `pa`, `ba`, `dz`, `ai`).
@@ -315,6 +317,79 @@ fn effective_monster_palshift(rank_palshift: Option<usize>, trans_lvl: u8) -> Op
     rank_palshift.or_else(|| (trans_lvl > 0).then_some(usize::from(trans_lvl)))
 }
 
+fn parse_clock_start(raw: Option<&str>) -> Option<(TimeOfDay, f64)> {
+    let v = raw?;
+    let (t, f) = v.trim().split_once(',')?;
+    Some((
+        TimeOfDay::parse(t.trim()).ok()?,
+        f.trim().parse::<f64>().ok().filter(|x| x.is_finite())?,
+    ))
+}
+
+fn clock_start_from_env() -> Option<(TimeOfDay, f64)> {
+    parse_clock_start(std::env::var("D2R_CLOCK_START").ok().as_deref())
+}
+
+fn env_effect_class(class: Option<&str>, token: &str) -> Option<&'static str> {
+    if let Some(c) = class {
+        if let Some(&(env_cls, _, _)) = campfire::ENV_EFFECT_OBJECTS
+            .iter()
+            .find(|&&(env_cls, _, _)| env_cls.eq_ignore_ascii_case(c))
+        {
+            return Some(env_cls);
+        }
+    }
+    if token == "rb" {
+        return Some("RogueBonfire");
+    }
+    None
+}
+
+fn is_preset_ambient_token(token: &str) -> bool {
+    matches!(
+        token,
+        "rb" | "fl" | "fc" | "bf" | "br" | "to" | "t1" | "t2" | "fx" | "fy" | "fz" | "fb" | "jt"
+    )
+}
+
+fn preset_ambient_base_mode(token: &str, obj_def: &ClassicObjectDef) -> u8 {
+    // InitFn 8 torches/braziers and InitFn 22 fires spawn Opened (mode 2) when Lit0 is zero.
+    if matches!(token, "to" | "br" | "fb" | "jt" | "fx" | "fy" | "fz")
+        && obj_def.light_diameter_for_mode(0) <= 0.0
+        && obj_def.light_diameter_for_mode(2) > 0.0
+    {
+        2
+    } else {
+        0
+    }
+}
+
+fn resolve_ambient_object_mode(
+    env_class: Option<&str>,
+    base_mode: u8,
+    env_objects: &EnvObjects,
+) -> u8 {
+    if let Some(cls) = env_class {
+        if let Some(m) = env_objects.mode(cls) {
+            return m as u8;
+        }
+    }
+    base_mode
+}
+
+fn advance_env_clock(clock: &mut GameClock, env_objects: &mut EnvObjects, dt: f64) {
+    if !dt.is_finite() || dt <= 0.0 {
+        return;
+    }
+    let mut rem = dt.min(86_400.0);
+    while rem > 0.0 {
+        let step = rem.min(1.0);
+        clock.advance(step);
+        let _ = env_objects.step(clock, step);
+        rem -= step;
+    }
+}
+
 /// Live classic Diablo II 2D world renderer and GPU presentation owner.
 pub struct LegacyWorldView {
     gamefiles: &'static GameFiles,
@@ -327,6 +402,9 @@ pub struct LegacyWorldView {
     tile_map: LegacyTileMap,
     preset_lights: Vec<LegacyLight>,
     preset_ambient_objects: Vec<PresetAmbientObject>,
+    env_clock: GameClock,
+    env_objects: EnvObjects,
+    last_env_time_s: f64,
     loaded_plan_id: usize,
     loaded_act: Option<u8>,
     pl2: Option<Arc<Pl2>>,
@@ -350,6 +428,9 @@ impl LegacyWorldView {
         let clamped = options.clone().clamped();
         let emulation = LegacyEmulation::from_option_str(&clamped.emulation);
         let aspect = aspect_from_env();
+        let clock_start = clock_start_from_env();
+        let env_clock = campfire::start_clock(clock_start);
+        let env_objects = EnvObjects::new(clock_start);
         Ok(Self {
             gamefiles: gf,
             cache: Arc::new(LegacyAssetCache::new()),
@@ -361,6 +442,9 @@ impl LegacyWorldView {
             tile_map: LegacyTileMap::new(),
             preset_lights: Vec::new(),
             preset_ambient_objects: Vec::new(),
+            env_clock,
+            env_objects,
+            last_env_time_s: 0.0,
             loaded_plan_id: 0,
             loaded_act: None,
             pl2: None,
@@ -672,6 +756,21 @@ impl LegacyWorldView {
             };
             let act_sx = (origin[0] * 5 + unit.subtile[0]) as f32;
             let act_sy = (origin[1] * 5 + unit.subtile[1]) as f32;
+            let env_class = env_effect_class(unit.class.as_deref(), &obj_def.token);
+            if env_class.is_some() || is_preset_ambient_token(&obj_def.token) {
+                let base_mode = preset_ambient_base_mode(&obj_def.token, obj_def);
+                self.preset_ambient_objects.push(PresetAmbientObject {
+                    subtile: [act_sx, act_sy],
+                    objects_record: rec,
+                    env_class,
+                    base_mode,
+                    token: obj_def.token.clone(),
+                    additive: obj_def.additive,
+                    x_offset: obj_def.x_offset,
+                    y_offset: obj_def.y_offset,
+                });
+                continue;
+            }
             let light_d = obj_def.light_diameter_for_mode(0);
             if light_d > 0.0 {
                 self.preset_lights.push(LegacyLight {
@@ -680,18 +779,6 @@ impl LegacyWorldView {
                     radius_subtiles: (light_d * 0.9).clamp(6.0, 24.0),
                     intensity: 0.95,
                     tint_rgb: obj_def.light_rgb,
-                });
-            }
-            if matches!(obj_def.token.as_str(), "fl" | "fc" | "bf" | "br" | "to") {
-                self.preset_ambient_objects.push(PresetAmbientObject {
-                    subtile: [act_sx, act_sy],
-                    objects_record: rec,
-                    token: obj_def.token.clone(),
-                    additive: obj_def.additive,
-                    draw_under: obj_def.draw_under_for_mode(0),
-                    x_offset: obj_def.x_offset,
-                    y_offset: obj_def.y_offset,
-                    mode_def: obj_def.mode_def(0),
                 });
             }
         }
@@ -1042,6 +1129,12 @@ impl LegacyWorldView {
         input: &LegacyFrameInput,
     ) -> Result<LegacyFrameOutput, String> {
         self.sync_active_plan();
+        let now_s = f64::from(input.time_s);
+        if now_s.is_finite() && now_s > self.last_env_time_s {
+            let dt = now_s - self.last_env_time_s;
+            self.last_env_time_s = now_s;
+            advance_env_clock(&mut self.env_clock, &mut self.env_objects, dt);
+        }
         let pl2 = self.ensure_act_palette(input.act)?;
 
         let swap_size = (swap.width(), swap.height());
@@ -1071,8 +1164,9 @@ impl LegacyWorldView {
         );
         let mut overlays: Vec<LegacyOverlay> = Vec::with_capacity(input.overlays.len());
         let mut missiles: Vec<LegacyMissile> = Vec::with_capacity(input.missiles.len() + 8);
-        let mut lights: Vec<LegacyLight> =
-            Vec::with_capacity(self.preset_lights.len() + input.overlays.len() + 8);
+        let mut lights: Vec<LegacyLight> = Vec::with_capacity(
+            self.preset_lights.len() + self.preset_ambient_objects.len() + input.overlays.len() + 8,
+        );
         lights.extend_from_slice(&self.preset_lights);
 
         let mut unit_bounds = Vec::with_capacity(input.monsters.len());
@@ -1217,7 +1311,12 @@ impl LegacyWorldView {
             let Some(def) = self.tables.objects.get(&obj.objects_record).cloned() else {
                 continue;
             };
-            let light_d = def.light_diameter_for_mode(obj.mode);
+            let mode = resolve_ambient_object_mode(
+                env_effect_class(None, &def.token),
+                obj.mode,
+                &self.env_objects,
+            );
+            let light_d = def.light_diameter_for_mode(mode);
             if light_d > 0.0 {
                 lights.push(LegacyLight {
                     world_x: obj.subtile[0],
@@ -1232,12 +1331,12 @@ impl LegacyWorldView {
             if obj.objects_record == 267 {
                 stash_root = Some((obj.supplier_key, [root_x, root_y]));
             }
-            let mode_def = def.mode_def(obj.mode);
-            let draw_under = def.draw_under_for_mode(obj.mode);
+            let mode_def = def.mode_def(mode);
+            let draw_under = def.draw_under_for_mode(mode);
             let (wx, wy) = apply_pixel_offset(obj.subtile, def.x_offset, def.y_offset);
 
             if let Some((mut sprite, cof_key)) =
-                self.resolve_object_sprite(&def.token, obj.mode, def.additive)
+                self.resolve_object_sprite(&def.token, mode, def.additive)
             {
                 match &mut sprite {
                     LegacyActorSprite::Composite { actor, frame, .. } => {
@@ -1334,16 +1433,34 @@ impl LegacyWorldView {
             if duplicated {
                 continue;
             }
+            let mode =
+                resolve_ambient_object_mode(amb.env_class, amb.base_mode, &self.env_objects);
+            let (mode_def, draw_under) =
+                if let Some(def) = self.tables.objects.get(&amb.objects_record) {
+                    let light_d = def.light_diameter_for_mode(mode);
+                    if light_d > 0.0 {
+                        lights.push(LegacyLight {
+                            world_x: amb.subtile[0],
+                            world_y: amb.subtile[1],
+                            radius_subtiles: (light_d * 0.9).clamp(6.0, 24.0),
+                            intensity: 0.95,
+                            tint_rgb: def.light_rgb,
+                        });
+                    }
+                    (def.mode_def(mode), def.draw_under_for_mode(mode))
+                } else {
+                    (ClassicObjectMode::default(), false)
+                };
             let (wx, wy) = apply_pixel_offset(amb.subtile, amb.x_offset, amb.y_offset);
             if let Some((mut sprite, cof_key)) =
-                self.resolve_object_sprite(&amb.token, 0, amb.additive)
+                self.resolve_object_sprite(&amb.token, mode, amb.additive)
             {
                 match &mut sprite {
                     LegacyActorSprite::Dcc {
                         sprite: dcc, frame, ..
                     } => {
                         let fpd = (dcc.frames_per_direction as usize).max(1);
-                        *frame = advance_object_frame(amb.mode_def, input.time_s, 16.0, fpd);
+                        *frame = advance_object_frame(mode_def, input.time_s, 16.0, fpd);
                         if amb.additive {
                             missiles.push(LegacyMissile {
                                 world_x: wx,
@@ -1364,7 +1481,7 @@ impl LegacyWorldView {
                         sprite: dc6, frame, ..
                     } => {
                         let fpd = (dc6.frames_per_direction as usize).max(1);
-                        *frame = advance_object_frame(amb.mode_def, input.time_s, 16.0, fpd);
+                        *frame = advance_object_frame(mode_def, input.time_s, 16.0, fpd);
                         if amb.additive {
                             missiles.push(LegacyMissile {
                                 world_x: wx,
@@ -1387,12 +1504,12 @@ impl LegacyWorldView {
                             .map_or_else(|| (actor.cof.fps(), actor.cof.frames_per_direction.max(1)), |k| {
                                 self.resolve_anim_timing(k, &actor.cof)
                             });
-                        *frame = advance_object_frame(amb.mode_def, input.time_s, fallback_fps, fpd);
+                        *frame = advance_object_frame(mode_def, input.time_s, fallback_fps, fpd);
                     }
                 }
                 let mut actor = LegacyActor::new(wx, wy, sprite);
                 actor.cast_shadow = false;
-                actor.draw_under = amb.draw_under;
+                actor.draw_under = draw_under;
                 actors.push(actor);
             }
         }
@@ -2087,6 +2204,85 @@ Id\tLevelName\tLevelType\tAct\tDrlgType\tRain\tIsInside\tIntensity\tRed\tGreen\t
     }
 
     #[test]
+    fn rogue_bonfire_and_ambient_fires_follow_campfire_and_init_modes() {
+        let tsv = "\
+*ID\tClass\tToken\tFrameDelta0\tFrameDelta1\tFrameDelta2\tCycleAnim0\tCycleAnim1\tCycleAnim2\tStart0\tStart1\tStart2\tLit0\tLit1\tLit2\tRed\tGreen\tBlue\tTrans
+29\tBrazier\tBR\t200\t200\t200\t0\t0\t1\t0\t0\t0\t0\t19\t18\t255\t236\t176\t0
+37\tTikiTorch1\tTO\t200\t200\t200\t0\t0\t1\t0\t0\t0\t0\t19\t19\t255\t236\t176\t0
+39\tRogueBonfire\tRB\t128\t256\t256\t1\t1\t1\t0\t0\t0\t0\t19\t19\t255\t236\t176\t0
+48\tRogueTorch1\tT1\t256\t256\t256\t1\t1\t1\t0\t0\t0\t19\t19\t19\t255\t236\t176\t0
+162\tFireLarge\tFZ\t0\t256\t256\t0\t0\t1\t0\t0\t10\t0\t18\t19\t255\t255\t255\t0
+";
+        let objs = parse_objects_table(tsv);
+        let bonfire = &objs[&39];
+        assert_eq!(bonfire.token, "rb");
+        assert!(is_preset_ambient_token(&bonfire.token));
+        assert_eq!(env_effect_class(Some("RogueBonfire"), "rb"), Some("RogueBonfire"));
+        assert_eq!(env_effect_class(None, "rb"), Some("RogueBonfire"));
+        assert_eq!(env_effect_class(Some("TikiTorch1"), "to"), None);
+
+        assert_eq!(preset_ambient_base_mode("to", &objs[&37]), 2);
+        assert_eq!(preset_ambient_base_mode("br", &objs[&29]), 2);
+        assert_eq!(preset_ambient_base_mode("fz", &objs[&162]), 2);
+        assert_eq!(preset_ambient_base_mode("t1", &objs[&48]), 0);
+        assert_eq!(objs[&37].light_diameter_for_mode(2), 19.0);
+        assert_eq!(objs[&29].light_diameter_for_mode(2), 18.0);
+
+        assert_eq!(parse_clock_start(Some("night,0.5")), Some((TimeOfDay::Night, 0.5)));
+        assert_eq!(parse_clock_start(Some("dusk1,0.25")), Some((TimeOfDay::Dusk1, 0.25)));
+        assert_eq!(parse_clock_start(None), None);
+
+        let force = campfire::Force::from_env();
+        for (slot, expected_rule_mode) in [
+            (TimeOfDay::Dawn1, 1u8),
+            (TimeOfDay::Dawn2, 1),
+            (TimeOfDay::Day, 0),
+            (TimeOfDay::Dusk1, 1),
+            (TimeOfDay::Dusk2, 1),
+            (TimeOfDay::Night, 1),
+        ] {
+            let clock = GameClock::at(slot, 0.5);
+            assert_eq!(campfire::mode(campfire::Force::Rule, &clock) as u8, expected_rule_mode);
+            assert_eq!(campfire::mode(campfire::Force::On, &clock), 1);
+            assert_eq!(campfire::mode(campfire::Force::Off, &clock), 0);
+
+            let env = EnvObjects::new(Some((slot, 0.5)));
+            let expected = campfire::mode(force, &clock) as u8;
+            let resolved = resolve_ambient_object_mode(Some("RogueBonfire"), 0, &env);
+            assert_eq!(resolved, expected);
+            assert_eq!(
+                bonfire.light_diameter_for_mode(resolved),
+                if resolved == 1 { 19.0 } else { 0.0 }
+            );
+        }
+
+        assert_eq!(parse_clock_start(Some("day,NaN")), None);
+        assert_eq!(parse_clock_start(Some("day,inf")), None);
+        assert_eq!(parse_clock_start(Some("day,-inf")), None);
+        assert_eq!(parse_clock_start(Some("day,0.25")), Some((TimeOfDay::Day, 0.25)));
+
+        assert_eq!(object_mode_code(1), "op");
+        assert_eq!(advance_object_frame(bonfire.mode_def(1), 0.0, 16.0, 20), 0);
+        assert_eq!(advance_object_frame(bonfire.mode_def(1), 0.4, 16.0, 20), 10);
+        assert_eq!(advance_object_frame(bonfire.mode_def(1), 1.0, 16.0, 20), 5);
+
+        if force == campfire::Force::Rule {
+            let mut clock = GameClock::at(TimeOfDay::Day, 0.99);
+            let mut env = EnvObjects::new(Some((TimeOfDay::Day, 0.99)));
+            assert_eq!(resolve_ambient_object_mode(Some("RogueBonfire"), 0, &env), 0);
+            advance_env_clock(&mut clock, &mut env, 20.0);
+            assert_eq!(resolve_ambient_object_mode(Some("RogueBonfire"), 0, &env), 1);
+            assert_eq!(bonfire.light_diameter_for_mode(1), 19.0);
+
+            let mut dawn_clock = GameClock::at(TimeOfDay::Dawn2, 0.99);
+            let mut dawn_env = EnvObjects::new(Some((TimeOfDay::Dawn2, 0.99)));
+            assert_eq!(resolve_ambient_object_mode(Some("RogueBonfire"), 0, &dawn_env), 1);
+            advance_env_clock(&mut dawn_clock, &mut dawn_env, 20.0);
+            assert_eq!(resolve_ambient_object_mode(Some("RogueBonfire"), 0, &dawn_env), 0);
+        }
+    }
+
+    #[test]
     #[ignore = "requires installed D2R game files"]
     fn casc_legacy_world_view_tables_and_palettes_load() {
         let _ = gamefiles::require();
@@ -2104,7 +2300,10 @@ Id\tLevelName\tLevelType\tAct\tDrlgType\tRain\tIsInside\tIntensity\tRed\tGreen\t
         }
         assert!(view.tables.monsters.contains_key(&19), "Fallen row 19");
         assert!(view.tables.monsters.contains_key(&148), "Akara row 148");
-        assert!(view.resolve_object_sprite("fl", 0, true).is_some(), "campfire flame");
+        assert!(view.resolve_object_sprite("rb", 0, false).is_some(), "bonfire neutral");
+        assert!(view.resolve_object_sprite("rb", 1, false).is_some(), "bonfire burning");
+        assert!(view.resolve_object_sprite("to", 2, false).is_some(), "torch burning");
+        assert!(view.resolve_object_sprite("br", 2, false).is_some(), "brazier burning");
         assert!(view.missile_for_skill(36).is_some(), "Fire Bolt missile");
         assert!(!view.tables.overlays.is_empty(), "overlay.txt loaded");
         assert!(!view.tables.animdata.is_empty(), "animdata.d2 loaded");

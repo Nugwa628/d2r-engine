@@ -397,6 +397,140 @@ fn classic_vendor_renders_grid_bg_tabs_dc6_icons_and_refresh_all_button() {
 }
 
 #[test]
+fn classic_vendor_three_modes_button_rects_and_actions_match_authored_layout() {
+    use crate::assets::{Assets, Sheet, UiMode};
+    use crate::draw::{Rect, Tex};
+    use crate::text::Fonts;
+    use crate::ui::{Input, UiState};
+
+    let mut assets = Assets::synthetic(Profile::default(), vec![crate::search_list::test_support::box_font()], Default::default());
+    assets.profile_sd = Profile::from_value(parse(r#"{
+        "LeftPanelAnchor": { "x": 0.5, "y": 0.5 },
+        "ItemCellSize": { "x": 29, "y": 29 }
+    }"#).unwrap());
+    let classic_json = r#"{
+        "type": "VendorPanel",
+        "name": "VendorPanelLayout",
+        "fields": {
+            "priority": 5,
+            "rect": { "x": -320, "y": -240, "width": 320, "height": 432 },
+            "anchor": "$LeftPanelAnchor"
+        },
+        "children": [
+            { "type": "ClickCatcherWidget", "name": "click_catcher", "fields": { "rect": { "width": 320, "height": 432 } } },
+            { "type": "GridImageWidget", "name": "background", "fields": { "filename": "PANEL\\buysell", "frames": 4, "rows": 2 } },
+            { "type": "TabBarWidget", "name": "tabs", "fields": {
+                "tabCount": 4, "filename": "PANEL\\buyselltabs",
+                "inactiveFrames": [4, 5, 6, 7], "activeFrames": [0, 1, 2, 3],
+                "textStrings": ["Armor", "Weapons", "Weapons", "Misc"],
+                "tabSize": { "x": 79, "y": 24 }, "tabPadding": { "x": 1, "y": 0 }
+            } },
+            { "type": "ButtonWidget", "name": "button_buy", "fields": { "rect": { "x": 116, "y": 385 }, "filename": "PANEL\\buysellbtn", "normalFrame": 2, "pressedFrame": 3, "tooltipString": "Buy", "onClickMessage": "VendorPanelMessage:Buy" } },
+            { "type": "ButtonWidget", "name": "button_sell", "fields": { "rect": { "x": 168, "y": 385 }, "filename": "PANEL\\buysellbtn", "normalFrame": 4, "pressedFrame": 5, "tooltipString": "Sell", "onClickMessage": "VendorPanelMessage:Sell" } },
+            { "type": "ButtonWidget", "name": "button_repair", "fields": { "rect": { "x": 220, "y": 385 }, "filename": "PANEL\\buysellbtn", "normalFrame": 6, "pressedFrame": 7, "tooltipString": "Repair", "onClickMessage": "VendorPanelMessage:Repair" } },
+            { "type": "ImageWidget", "name": "button_blank", "fields": { "rect": { "x": 220, "y": 385 }, "filename": "PANEL\\buysellbtn", "frame": 0 } },
+            { "type": "ButtonWidget", "name": "button_refresh", "fields": { "rect": { "x": 218, "y": 383, "width": 36, "height": 36 }, "filename": "PANEL\\custom_refresh_btn", "sound": "pass", "normalFrame": 0, "pressedFrame": 1, "tooltipString": "Refresh", "onClickMessage": "VendorPanelMessage:RefreshAll" } },
+            { "type": "ButtonWidget", "name": "button_repair_all", "fields": { "rect": { "x": 272, "y": 385 }, "filename": "PANEL\\buysellbtn", "normalFrame": 18, "pressedFrame": 19, "tooltipString": "Repair all equipment: %d", "onClickMessage": "VendorPanelMessage:RepairAll" } },
+            { "type": "ButtonWidget", "name": "button_close", "fields": { "rect": { "x": 272, "y": 385 }, "filename": "PANEL\\buysellbtn", "normalFrame": 10, "pressedFrame": 11, "tooltipString": "Close", "onClickMessage": "VendorPanelMessage:Close" } },
+            { "type": "InventoryGridWidget", "name": "grid", "fields": { "rect": { "x": 16, "y": 63 }, "cellCount": { "x": 10, "y": 10 }, "cellSize": "$ItemCellSize" } },
+            { "type": "Widget", "name": "vendor_refresh_slot", "fields": { "rect": { "x": 62, "y": 383, "width": 36, "height": 36 } } }
+        ]
+    }"#;
+    assets.insert_layout(CLASSIC_LAYOUT_FILE, parse(classic_json).unwrap());
+
+    let viewport = Rect::new(240., 0., 1440., 1080.);
+    let mode = UiMode::classic(viewport, UiMode::CLASSIC_REF_SIZE);
+    let scale = mode.scale();
+    let mut bg = Sheet::solid("buysell", 256, 256, 4, [180, 170, 150, 255]);
+    bg.frame_rects = vec![[0, 0, 256, 256], [256, 0, 64, 256], [0, 256, 256, 176], [256, 256, 64, 176]];
+    assets.insert_sheet_for(mode, "PANEL\\buysell", bg);
+    assets.insert_sheet_for(mode, "PANEL\\buyselltabs", Sheet::solid("buyselltabs", 79, 24, 8, [160, 150, 130, 255]));
+    assets.insert_sheet_for(mode, "PANEL\\buysellbtn", Sheet::solid("buysellbtn", 32, 32, 20, [190, 140, 110, 255]));
+    assets.insert_sheet_for(mode, "PANEL\\custom_refresh_btn", Sheet::solid("custom_refresh_btn", 36, 36, 2, [220, 210, 90, 255]));
+
+    let layout = VendorLayout::load_for(&assets, mode).unwrap();
+    let transform = layout.transform_in_mode(mode, [1920., 1080.]);
+    let btn_sheet = assets.sheet_for(mode, "PANEL\\buysellbtn").unwrap();
+    let refresh_sheet = assets.sheet_for(mode, "PANEL\\custom_refresh_btn").unwrap();
+    let has_quad = |quads: &[crate::draw::Quad], sheet: &crate::assets::SheetRef, frame: u32, at: [f32; 2], sz: f32| {
+        let p = transform.point(at);
+        let uv = sheet.frame_uv(frame);
+        quads.iter().any(|q| {
+            matches!(&q.tex, Tex::Sheet(s) if std::sync::Arc::ptr_eq(s, sheet))
+                && q.src == uv
+                && (q.dst[0] - p[0]).abs() < 0.5
+                && (q.dst[1] - p[1]).abs() < 0.5
+                && (q.dst[2] - sz * scale).abs() < 0.5
+                && (q.dst[3] - sz * scale).abs() < 0.5
+        })
+    };
+
+    assert_eq!(layout.footer_refresh_button(VendorMode::Repair).map(|b| b.at), Some([62., 383.]));
+    assert_eq!(layout.footer_refresh_button(VendorMode::Trade).map(|b| b.at), Some([62., 383.]));
+    assert_eq!(layout.footer_refresh_button(VendorMode::Gamble).map(|b| b.at), Some([218., 383.]));
+
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let mut state = UiState::default();
+    let store = [];
+    let draw_mode = |vendor_mode: VendorMode, fonts: &mut Fonts, state: &mut UiState| {
+        let mut panel = VendorPanel::default();
+        panel.set_open(true);
+        let frame = VendorFrame { mode: vendor_mode, title: None, store: &store, grid: SERVER_GRID, gold_bank: Some(100), available: None, repair_all_cost: Some(250), inventory: None };
+        let idle = Input::default();
+        let mut ui = Ui::new(&assets, fonts, &idle, state, 1920, 1080).with_mode(mode);
+        let _ = panel.draw(&mut ui, &layout, &frame, VendorInput::default());
+        ui.finish().0.quads
+    };
+
+    let repair_quads = draw_mode(VendorMode::Repair, &mut fonts, &mut state);
+    assert!(has_quad(&repair_quads, &refresh_sheet, 0, [62., 383.], 36.));
+    assert!(has_quad(&repair_quads, &btn_sheet, 2, [116., 385.], 32.));
+    assert!(has_quad(&repair_quads, &btn_sheet, 4, [168., 385.], 32.));
+    assert!(has_quad(&repair_quads, &btn_sheet, 6, [220., 385.], 32.));
+    assert!(has_quad(&repair_quads, &btn_sheet, 18, [272., 385.], 32.));
+    assert!(!has_quad(&repair_quads, &btn_sheet, 10, [272., 385.], 32.));
+    assert!(!has_quad(&repair_quads, &refresh_sheet, 0, [218., 383.], 36.));
+
+    let trade_quads = draw_mode(VendorMode::Trade, &mut fonts, &mut state);
+    assert!(has_quad(&trade_quads, &refresh_sheet, 0, [62., 383.], 36.));
+    assert!(has_quad(&trade_quads, &btn_sheet, 0, [220., 385.], 32.));
+    assert!(has_quad(&trade_quads, &btn_sheet, 10, [272., 385.], 32.));
+    assert!(!has_quad(&trade_quads, &btn_sheet, 18, [272., 385.], 32.));
+
+    let gamble_quads = draw_mode(VendorMode::Gamble, &mut fonts, &mut state);
+    assert!(has_quad(&gamble_quads, &refresh_sheet, 0, [218., 383.], 36.));
+    assert!(has_quad(&gamble_quads, &btn_sheet, 10, [272., 385.], 32.));
+    assert!(!has_quad(&gamble_quads, &refresh_sheet, 0, [62., 383.], 36.));
+
+    for quads in [&repair_quads, &trade_quads, &gamble_quads] {
+        for q in quads {
+            assert!(q.dst[0] >= viewport.x - 0.5 && q.dst[0] + q.dst[2] <= viewport.right() + 0.5);
+            assert!(q.dst[1] >= viewport.y - 0.5 && q.dst[1] + q.dst[3] <= viewport.bottom() + 0.5);
+        }
+    }
+
+    let mut click = |vendor_mode: VendorMode, at: [f32; 2]| {
+        let mut panel = VendorPanel::default();
+        panel.set_open(true);
+        let frame = VendorFrame { mode: vendor_mode, title: None, store: &store, grid: SERVER_GRID, gold_bank: Some(100), available: None, repair_all_cost: Some(250), inventory: None };
+        let cursor = transform.point(at);
+        let mut out = None;
+        for input in [Input { cursor, down: true, pressed: true, ..Default::default() }, Input { cursor, released: true, ..Default::default() }] {
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080).with_mode(mode);
+            out = out.or(panel.draw(&mut ui, &layout, &frame, VendorInput::default()));
+        }
+        (out, panel.is_open())
+    };
+    assert_eq!(click(VendorMode::Repair, [62. + 18., 383. + 18.]), (Some(VendorAction::Refresh), true));
+    assert_eq!(click(VendorMode::Repair, [220. + 16., 385. + 16.]), (Some(VendorAction::Repair), true));
+    assert_eq!(click(VendorMode::Repair, [272. + 16., 385. + 16.]), (Some(VendorAction::RepairAll), true));
+    assert_eq!(click(VendorMode::Trade, [62. + 18., 383. + 18.]), (Some(VendorAction::Refresh), true));
+    assert_eq!(click(VendorMode::Trade, [272. + 16., 385. + 16.]), (Some(VendorAction::Close), false));
+    assert_eq!(click(VendorMode::Gamble, [218. + 18., 383. + 18.]), (Some(VendorAction::Refresh), true));
+    assert_eq!(click(VendorMode::Gamble, [272. + 16., 385. + 16.]), (Some(VendorAction::Close), false));
+}
+
+#[test]
 fn installed_classic_vendor_layout_loads_grid_bg_tabs_buttons_and_dc6_sheets() {
     use crate::assets::UiMode;
     use crate::draw::Rect;

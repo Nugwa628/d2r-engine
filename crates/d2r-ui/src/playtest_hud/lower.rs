@@ -2879,4 +2879,93 @@ mod tests {
         let tip_bg = list.quads.iter().rev().find(|q| matches!(q.tex, Tex::White) && q.dst[3] > 4.).expect("classic exp tooltip box");
         assert!(tip_bg.dst[3] > 8. && tip_bg.dst[3] < 32., "classic tooltip height should be compact, got {:?}", tip_bg.dst);
     }
+
+    #[test]
+    fn classic_orbs_emit_only_expected_dc6_sheets_and_no_white_quads_at_full_or_zero_hp() {
+        use crate::{
+            assets::{Assets, GameReader, UiMode},
+            draw::Tex,
+            text::Fonts,
+            ui::{Input, UiState},
+        };
+        let reader = GameReader::new().expect("installed game files");
+        let assets = Assets::load(Box::new(reader)).unwrap();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mode = UiMode::classic(Rect::new(240., 0., 1440., 1080.), UiMode::CLASSIC_REF_SIZE);
+        let scale = mode.scale();
+        let input = Input { cursor: [-1., -1.], ..Default::default() };
+
+        let overlap = assets.sheet_for(mode, "PANEL/overlap").expect("overlap.dc6");
+        for frame in 0..overlap.frames {
+            let [fx, fy, fw, fh] = overlap.frame_rect(frame);
+            for y in 0..fh {
+                for x in 0..fw {
+                    let o = (((fy + y) * overlap.strip_w + (fx + x)) * 4) as usize;
+                    let [r, g, b, a] = [overlap.rgba[o], overlap.rgba[o + 1], overlap.rgba[o + 2], overlap.rgba[o + 3]];
+                    assert!(!(a > 0 && r > 180 && g > 180 && b > 180), "overlap frame {frame} pixel ({x},{y}) unexpectedly bright");
+                }
+            }
+        }
+
+        let bar_y = 1080. - 104. * scale;
+        let life_globe = Rect::new(240. + 29. * scale, bar_y + 11. * scale, 80. * scale, 80. * scale);
+        let mana_globe = Rect::new(240. + (800. - 165. + 54.) * scale, bar_y + 11. * scale, 80. * scale, 80. * scale);
+        let life_center = Rect::new(life_globe.x + 20. * scale, life_globe.y + 15. * scale, 40. * scale, 25. * scale);
+        let mana_center = Rect::new(mana_globe.x + 20. * scale, mana_globe.y + 15. * scale, 40. * scale, 25. * scale);
+        let overlaps = |dst: [f32; 4], area: Rect| {
+            let i = Rect::new(dst[0], dst[1], dst[2], dst[3]).intersect(&area);
+            i.w > 0. && i.h > 0.
+        };
+
+        for (life_cur, mana_cur, expect_life_liquid) in [(85, 80, true), (0, 40, false)] {
+            let mut st = UiState::default();
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, 1920, 1080).with_mode(mode);
+            let hud = LowerHud {
+                life: Resource { current: Some(life_cur), maximum: std::num::NonZeroU32::new(85) },
+                mana: Resource { current: Some(mana_cur), maximum: std::num::NonZeroU32::new(80) },
+                always_show_life_value: true,
+                ..Default::default()
+            };
+            let _ = draw_lower(&mut ui, &hud);
+            let (list, _, _) = ui.finish();
+
+            let mut life_liquid = 0usize;
+            let mut life_overlap = 0usize;
+            let mut mana_overlap = 0usize;
+            for q in &list.quads {
+                if matches!(q.tex, Tex::White) && (overlaps(q.dst, life_globe) || overlaps(q.dst, mana_globe)) {
+                    assert_eq!(q.tint, [0., 0., 0., 1.], "only solid black bar backing may intersect classic globes: {:?}", q);
+                }
+                if overlaps(q.dst, life_center) || overlaps(q.dst, mana_center) {
+                    assert!(
+                        !matches!(q.tex, Tex::White),
+                        "stray untextured white quad {:?} over classic orb center (hp={life_cur})",
+                        q.dst
+                    );
+                    match &q.tex {
+                        Tex::Sheet(s) => {
+                            let ok = s.name.ends_with("/800ctrlpnl7.dc6")
+                                || s.name.ends_with("/hlthmana.dc6")
+                                || s.name.ends_with("/overlap.dc6");
+                            assert!(ok, "unexpected sheet {} over classic orb center", s.name);
+                            if overlaps(q.dst, life_center) && s.name.ends_with("/hlthmana.dc6") {
+                                life_liquid += 1;
+                            }
+                            if overlaps(q.dst, life_center) && s.name.ends_with("/overlap.dc6") {
+                                life_overlap += 1;
+                            }
+                            if overlaps(q.dst, mana_center) && s.name.ends_with("/overlap.dc6") {
+                                mana_overlap += 1;
+                            }
+                        }
+                        Tex::White | Tex::Glyphs => {
+                            panic!("unexpected non-sheet quad {:?} over classic orb center", q.dst);
+                        }
+                    }
+                }
+            }
+            assert_eq!(life_liquid > 0, expect_life_liquid, "hp={life_cur}");
+            assert_eq!((life_overlap, mana_overlap), (1, 1), "hp={life_cur}");
+        }
+    }
 }

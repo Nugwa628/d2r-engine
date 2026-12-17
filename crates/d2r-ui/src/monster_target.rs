@@ -316,9 +316,9 @@ fn draw_pip(list: &mut DrawList, cx: f32, cy: f32, size: f32, fill: [f32; 4]) {
     list.rect(Rect::new(cx - size * 0.5, cy - size * 0.5, size, size), fill);
 }
 
-fn draw_colored_centered_line(list: &mut DrawList, fonts: &mut Fonts, text: &str, style: &Style, y: f32, w: f32, scale: f32) {
+fn draw_colored_centered_line(list: &mut DrawList, fonts: &mut Fonts, text: &str, style: &Style, vp_x: f32, y: f32, vp_w: f32, scale: f32) {
     if !text.contains("ÿc") {
-        fonts.draw(list, text, style, Rect::new(0., y, w, 0.), scale);
+        fonts.draw(list, text, style, Rect::new(vp_x, y, vp_w, 0.), scale);
         return;
     }
     let mut runs: Vec<(String, [f32; 4], Option<[f32; 4]>)> = Vec::new();
@@ -354,7 +354,7 @@ fn draw_colored_centered_line(list: &mut DrawList, fonts: &mut Fonts, text: &str
         widths.push(rw);
     }
     let total: f32 = widths.iter().sum();
-    let mut x = ((w - total) * 0.5).max(4.0);
+    let mut x = vp_x + ((vp_w - total) * 0.5).max(4.0_f32.min(vp_w * 0.5));
     let left_style = style.align(crate::text::HAlign::Left, style.v);
     for ((s, col, p), rw) in runs.iter().zip(widths) {
         let mut draw_x = x;
@@ -459,12 +459,17 @@ impl TargetLayout {
     }
 
     /// Box and fill for a name `text_width` pixels wide in a `w` x `h` output.
-    /// Any living target with positive `life` keeps a minimal visible sliver (`>= 1 px`) so 1 HP
-    /// never appears 0% empty; corpses and zero/non-finite life produce an empty fill.
     pub fn geometry(&self, text_width: f32, life: f32, corpse: bool, w: u32, h: u32) -> TargetGeometry {
         let scale = h as f32 / LAYOUT_HEIGHT;
-        let width = (text_width + 2. * self.padding * scale).min(w as f32);
-        let bar = Rect::new(w as f32 * self.anchor_x - width * 0.5, self.bar_y * scale, width, self.bar_height * scale);
+        self.geometry_in_viewport(text_width, life, corpse, Rect::new(0., 0., w as f32, h as f32), scale)
+    }
+
+    /// Box and fill centered and clamped inside `viewport` using HD-normalized `scale`.
+    pub fn geometry_in_viewport(&self, text_width: f32, life: f32, corpse: bool, viewport: Rect, scale: f32) -> TargetGeometry {
+        let width = (text_width + 2. * self.padding * scale).min(viewport.w);
+        let bar_x = (viewport.x + viewport.w * self.anchor_x - width * 0.5)
+            .clamp(viewport.x, (viewport.right() - width).max(viewport.x));
+        let bar = Rect::new(bar_x, viewport.y + self.bar_y * scale, width, self.bar_height * scale);
         let fill_w = if corpse || !life.is_finite() || life <= 0. {
             0.
         } else {
@@ -477,14 +482,27 @@ impl TargetLayout {
 
     /// Draws the title of `target`; `None` draws nothing. Returns the bar rectangle.
     pub fn draw(&self, list: &mut DrawList, fonts: &mut Fonts, strings: &TargetStrings, target: Option<&MonsterTarget>, w: u32, h: u32) -> Option<Rect> {
+        self.draw_in_viewport(list, fonts, strings, target, Rect::new(0., 0., w as f32, h as f32), h as f32 / LAYOUT_HEIGHT)
+    }
+
+    /// Draws the title of `target` centered and clamped strictly inside `viewport` at HD-normalized `scale`.
+    pub fn draw_in_viewport(
+        &self,
+        list: &mut DrawList,
+        fonts: &mut Fonts,
+        strings: &TargetStrings,
+        target: Option<&MonsterTarget>,
+        viewport: Rect,
+        scale: f32,
+    ) -> Option<Rect> {
         let target = target?;
         let title = strings.title(target);
         let style = self.title_style(target);
-        let scale = h as f32 / LAYOUT_HEIGHT;
         let text_width = fonts.measure(style.face, em_px(style.size, scale), style.kerning, &title);
         let terrorized = target.terrorized && !target.corpse;
         let badge_extra = if terrorized { 56.0 * scale } else { 0.0 };
-        let g = self.geometry(text_width + badge_extra, target.life, target.corpse, w, h);
+        let g = self.geometry_in_viewport(text_width + badge_extra, target.life, target.corpse, viewport, scale);
+        list.push_clip(viewport);
         if g.fill.w > 0. || self.draw_when_empty {
             list.rect(g.bar, self.background);
             list.rect(g.fill, self.fill_color(target));
@@ -508,8 +526,7 @@ impl TargetLayout {
         } else {
             self.unique_y
         };
-        // Keep centered affix lines clear of top-left /fps readout and top-right HUD info.
-        let safe_line_w = ((w as f32) - 2.0 * (240.0 * scale)).max((w as f32) * 0.65).max(200.0);
+        let safe_line_w = (viewport.w - 2.0 * (240.0 * scale)).max(viewport.w * 0.65).max(200.0_f32.min(viewport.w)).min(viewport.w);
         let unique_em = em_px(self.unique.size, scale);
         let unique_lines = target
             .unique_line
@@ -520,7 +537,7 @@ impl TargetLayout {
         let line_step = self.unique.size * 1.25;
         for (idx, line) in unique_lines.iter().enumerate() {
             let y = unique_y + (idx as f32) * line_step;
-            fonts.draw(list, line, &self.unique, Rect::new(0., y * scale, w as f32, 0.), scale);
+            fonts.draw(list, line, &self.unique, Rect::new(viewport.x, viewport.y + y * scale, viewport.w, 0.), scale);
         }
         let additional_y = if monster_immunities_on() {
             let after_unique = unique_y + (unique_lines.len().max(1) as f32) * line_step;
@@ -530,15 +547,17 @@ impl TargetLayout {
         };
         if let Some(text) = target.additional.filter(|t| !t.is_empty()) {
             let y = if has_unique { additional_y } else { unique_y };
-            draw_colored_centered_line(list, fonts, text, &self.additional, y * scale, w as f32, scale);
+            draw_colored_centered_line(list, fonts, text, &self.additional, viewport.x, viewport.y + y * scale, viewport.w, scale);
         }
+        list.pop_clip();
         Some(g.bar)
     }
 
-    /// [`Self::draw`] inside a ui frame (the client's `Overlay::custom` callback).
+    /// [`Self::draw_in_viewport`] inside a ui frame using `ui.viewport()` and mode-normalized scale.
     pub fn draw_ui(&self, ui: &mut Ui, strings: &TargetStrings, target: Option<&MonsterTarget>) -> Option<Rect> {
-        let (w, h) = (ui.w as u32, ui.h as u32);
-        self.draw(&mut ui.list, ui.fonts, strings, target, w, h)
+        let viewport = ui.viewport();
+        let scale = ui.scale * (ui.mode.layout_height() / LAYOUT_HEIGHT);
+        self.draw_in_viewport(&mut ui.list, ui.fonts, strings, target, viewport, scale)
     }
 }
 
@@ -915,5 +934,76 @@ mod tests {
         assert!(additional_y + l.additional.size < 540.0, "stays well above Terror Zone entry banner");
         let long_bar = l.geometry(460.0, 0.8, false, 1920, 1080);
         assert!(long_bar.bar.x > 112.0, "stays clear of top-left /fps readout at 1080p");
+    }
+
+    #[test]
+    fn classic_mode_centers_and_clamps_enemy_bar_and_text_inside_viewport() {
+        use crate::assets::{Assets, UiMode};
+        use crate::jsonc::Profile;
+        use crate::ui::{Input, UiState};
+
+        let assets = Assets::synthetic(Profile::default(), vec![crate::search_list::test_support::box_font()], Default::default());
+        let mut l = layout();
+        l.unique.h = crate::text::HAlign::Center;
+        l.additional.h = crate::text::HAlign::Center;
+        let strings = TargetStrings { language: "enUS".into(), corpse_format: Some("%s Corpse".into()) };
+        let target = MonsterTarget {
+            name: "Foul Crow",
+            life: 0.6,
+            rank: Rank::Unique,
+            corpse: false,
+            unique_line: Some("Extra Strong Lightning Enchanted"),
+            additional: Some("ÿc1Immune to Fire  ÿc3Immune to Cold"),
+            bar_tint: HealthTint::Normal,
+            terrorized: true,
+        };
+
+        let vp = Rect::new(240., 0., 1440., 1080.);
+        let mode = UiMode::classic(vp, UiMode::CLASSIC_REF_SIZE);
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let input = Input::default();
+        let mut state = UiState::default();
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080).with_mode(mode);
+        let bar = l.draw_ui(&mut ui, &strings, Some(&target)).expect("classic bar drawn");
+        let (list, _, _) = ui.finish();
+
+        let expected_scale = mode.scale() * (UiMode::CLASSIC_REF_SIZE[1] / LAYOUT_HEIGHT);
+        assert!((bar.x + bar.w * 0.5 - (vp.x + vp.w * 0.5)).abs() < 1e-2, "bar centered in 4:3 viewport, got {bar:?}");
+        assert!((bar.y - l.bar_y * expected_scale).abs() < 1e-2 && (bar.h - l.bar_height * expected_scale).abs() < 1e-2);
+        assert!(bar.x >= vp.x && bar.right() <= vp.right() && bar.y >= vp.y && bar.bottom() <= vp.bottom());
+        assert!(!list.quads.is_empty());
+        for q in &list.quads {
+            assert!(q.dst[0] >= vp.x - 1e-2 && q.dst[0] + q.dst[2] <= vp.right() + 1e-2, "quad x outside viewport: {:?}", q.dst);
+            assert!(q.dst[1] >= vp.y - 1e-2 && q.dst[1] + q.dst[3] <= vp.bottom() + 1e-2, "quad y outside viewport: {:?}", q.dst);
+        }
+
+        // Verify unique_line and additional immunity text center around viewport center (960), not 720.
+        let lower_quads: Vec<&crate::draw::Quad> = list.quads.iter().filter(|q| q.dst[1] > bar.bottom()).collect();
+        assert!(!lower_quads.is_empty(), "affix/immunity quads drawn below bar");
+        let min_x = lower_quads.iter().map(|q| q.dst[0]).fold(f32::INFINITY, f32::min);
+        let max_x = lower_quads.iter().map(|q| q.dst[0] + q.dst[2]).fold(f32::NEG_INFINITY, f32::max);
+        assert!(((min_x + max_x) * 0.5 - (vp.x + vp.w * 0.5)).abs() < 24.0, "lower text centered around viewport center: {min_x}..{max_x}");
+
+        // Narrow/offset Classic viewport with an oversized name still clamps bar and quads inside viewport.
+        let small_vp = Rect::new(100., 20., 600., 450.);
+        let small_mode = UiMode::classic(small_vp, UiMode::CLASSIC_REF_SIZE);
+        let long_name = "W".repeat(120);
+        let wide_target = MonsterTarget { name: &long_name, unique_line: Some(&long_name), additional: Some(&long_name), ..target };
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 800, 490).with_mode(small_mode);
+        let wide_bar = l.draw_ui(&mut ui, &strings, Some(&wide_target)).expect("wide classic bar drawn");
+        let (wide_list, _, _) = ui.finish();
+        assert!(wide_bar.x >= small_vp.x - 1e-2 && wide_bar.right() <= small_vp.right() + 1e-2 && wide_bar.w <= small_vp.w + 1e-2);
+        assert!((wide_bar.y - (small_vp.y + l.bar_y * (small_mode.scale() * (600. / LAYOUT_HEIGHT)))).abs() < 1e-2);
+        for q in &wide_list.quads {
+            assert!(q.dst[0] >= small_vp.x - 1e-2 && q.dst[0] + q.dst[2] <= small_vp.right() + 1e-2);
+            assert!(q.dst[1] >= small_vp.y - 1e-2 && q.dst[1] + q.dst[3] <= small_vp.bottom() + 1e-2);
+        }
+
+        // HD mode remains unchanged vs direct TargetLayout::draw.
+        let mut ui_hd = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+        let hd_ui_bar = l.draw_ui(&mut ui_hd, &strings, Some(&target)).unwrap();
+        let mut direct_list = DrawList::new();
+        let hd_direct_bar = l.draw(&mut direct_list, &mut fonts, &strings, Some(&target), 1920, 1080).unwrap();
+        assert_eq!(hd_ui_bar, hd_direct_bar);
     }
 }

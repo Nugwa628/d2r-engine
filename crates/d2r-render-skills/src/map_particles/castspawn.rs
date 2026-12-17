@@ -125,8 +125,25 @@ pub const TRAVEL_LIMIT_S: f64 = 60.0;
 struct Travel {
     last: Option<[f32; 2]>,
     since: Option<std::time::Instant>,
+    suspended: bool,
 }
-static TRAVEL: Mutex<Travel> = Mutex::new(Travel { last: None, since: None });
+static TRAVEL: Mutex<Travel> = Mutex::new(Travel { last: None, since: None, suspended: false });
+static LEGACY_2D: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn legacy_2d() -> bool {
+    LEGACY_2D.load(Ordering::Acquire)
+}
+// Legacy 2D renders its own map directly without waiting on 3D terrain residency or effect streams.
+pub fn set_legacy_2d(active: bool) {
+    let was = LEGACY_2D.swap(active, Ordering::AcqRel);
+    if active && !was {
+        let mut t = TRAVEL.lock().unwrap_or_else(|p| p.into_inner());
+        if t.since.take().is_some() {
+            t.suspended = true;
+        }
+        drop(t);
+        SETTLE.lock().unwrap_or_else(|p| p.into_inner()).pending = false;
+    }
+}
 fn travel_on() -> bool {
     on() && std::env::var(TRAVEL_ENV).map_or(true, |v| v.trim() != "0")
 }
@@ -136,14 +153,18 @@ pub fn terrain(focus: [f32; 2], resident: bool) {
     settle_frame(resident); // After the travel state of this frame
 }
 fn travel_frame(focus: [f32; 2], resident: bool) {
-    if !travel_on() {
+    if !travel_on() || legacy_2d() {
         return;
     }
     let mut t = TRAVEL.lock().unwrap_or_else(|p| p.into_inner());
+    if legacy_2d() {
+        return;
+    }
     let jumped = t.last.is_some_and(|l| (focus[0] - l[0]).hypot(focus[1] - l[1]) > TRAVEL_JUMP_HD);
+    let resume_suspended = std::mem::take(&mut t.suspended);
     t.last = Some(focus);
     match t.since {
-        None if jumped && !resident => {
+        None if (jumped || resume_suspended) && !resident => {
             t.since = Some(std::time::Instant::now());
             println!("906 castspawn travel: the hero moved to [{:.0}, {:.0}] over ground that is not resident; the loading screen stays up until it is ({TRAVEL_ENV}=0: no travel screen)", focus[0], focus[1]);
         }
@@ -164,11 +185,12 @@ fn travel_frame(focus: [f32; 2], resident: bool) {
 }
 /// A travel's loading screen is up (the ground at the destination is not resident yet).
 pub fn travelling() -> bool {
-    travel_on() && TRAVEL.lock().unwrap_or_else(|p| p.into_inner()).since.is_some()
+    !legacy_2d() && travel_on() && TRAVEL.lock().unwrap_or_else(|p| p.into_inner()).since.is_some()
 }
 /// A new world: the next frame's focus is no travel.
 pub(super) fn retire_wait() {
     // The old publisher threads have joined. No readiness milestone is emitted for a retired world.
+    LEGACY_2D.store(false, Ordering::Release);
     STATE.store(OPEN, Ordering::Release);
     FIRST_PART.store(0, Ordering::Release);
     FIRST_RUN.store(0, Ordering::Release);
@@ -182,12 +204,15 @@ pub(super) fn retire_wait() {
 
 fn travel_reset() {
     let mut t = TRAVEL.lock().unwrap_or_else(|p| p.into_inner());
-    (t.last, t.since) = (None, None);
+    (t.last, t.since, t.suspended) = (None, None, false);
 }
 
 /// Why the client keeps its loading screen up (the hero's own and the shared effects are not built yet, the hero's
 /// avatar is not placed yet, or the ground at a travel's destination is not resident), or `None`.
 pub fn wait() -> Option<String> {
+    if legacy_2d() {
+        return None;
+    }
     let other = wait_other();
     if !settle_on() {
         return other;
@@ -325,11 +350,14 @@ impl Settle {
 
 /// The world host, every frame (from [`terrain`]): counts the frame toward the settle wait.
 fn settle_frame(resident: bool) {
-    if !settle_on() {
+    if !settle_on() || legacy_2d() {
         return;
     }
     let other = wait_other().is_some();
     let mut settle = SETTLE.lock().unwrap_or_else(|e| e.into_inner());
+    if legacy_2d() {
+        return;
+    }
     settle.limit_s = settle_limit().unwrap_or(SETTLE_LIMIT_S);
     if other {
         settle.arm();
@@ -358,6 +386,9 @@ fn wait_other() -> Option<String> {
 /// Check whether the loading screen still covers the world without changing `Settle::free`
 /// or writing to the log.
 pub fn waiting_now() -> bool {
+    if legacy_2d() {
+        return false;
+    }
     if wait_other().is_some() {
         return true;
     }
@@ -618,6 +649,9 @@ pub fn gate_generation() -> u64 {
 /// castbg's percent (the own class's first part: 0.5), building the own and shared set 0.5..1 by effects built,
 /// the gate open 1 (0.95 while the hero's avatar is still placed); entering an area by travel 0.5.
 pub fn progress() -> f32 {
+    if legacy_2d() {
+        return 1.0;
+    }
     if travelling() {
         return 0.5;
     }
@@ -941,5 +975,57 @@ mod tests {
         let (clamped_max, clamped_clipped) = run(true);
         assert!(clamped_max <= 1, "clamped steps at most 1 tick per 120 FPS frame, got {clamped_max}");
         assert_eq!(clamped_clipped, 0, "clamped never clips visible frames");
+    }
+
+    #[test]
+    fn legacy_2d_bypasses_3d_residency_and_resumes_cleanly_in_hd() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_legacy_2d(false);
+        STATE.store(OPEN, Ordering::Release);
+        travel_reset();
+
+        terrain([1246.0, 926.0], true);
+        terrain([306.0, 536.0], false);
+        assert!(travelling());
+        assert_eq!(wait().as_deref(), Some("entering the area"));
+
+        set_legacy_2d(true);
+        assert!(!travelling());
+        assert!(wait().is_none());
+        assert!(!waiting_now());
+        assert_eq!(progress(), 1.0);
+
+        terrain([1500.0, 900.0], false);
+        assert!(!travelling());
+        assert!(wait().is_none());
+
+        // Background arm() must not clobber active Legacy 2D mode; synchronous retire_wait() resets it on teardown.
+        arm();
+        assert!(legacy_2d(), "background arm() preserves active legacy_2d bypass");
+        assert!(wait().is_none());
+        retire_wait();
+        assert!(!legacy_2d(), "world retirement clears legacy_2d bypass until new world renders");
+        arm();
+        assert!(wait().is_some(), "new world arm() after retirement holds loading screen until first frame");
+        set_legacy_2d(true);
+        assert!(wait().is_none());
+        open("test");
+
+        // Returning from Legacy 2D to HD at an unresident destination that was mid-travel must re-arm travel wait.
+        set_legacy_2d(false);
+        assert!(!travelling());
+        terrain([306.0, 536.0], true);
+        terrain([1500.0, 900.0], false);
+        assert!(travelling(), "jumping onto unresident ground arms HD travel wait");
+        set_legacy_2d(true);
+        assert!(!travelling() && wait().is_none(), "entering Legacy 2D suspends HD travel wait");
+        set_legacy_2d(false);
+        terrain([1500.0, 900.0], false);
+        assert!(travelling(), "returning to HD over the same unresident destination resumes suspended travel wait");
+        terrain([1500.0, 900.0], true);
+        assert!(!travelling() && wait().is_none());
+
+        set_legacy_2d(false);
+        travel_reset();
     }
 }

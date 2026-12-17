@@ -27,6 +27,7 @@ use serde_json::Value;
 
 use super::lower::Icon;
 use crate::{
+    assets::UiMode,
     draw::Rect,
     inventory::WeaponSet,
     jsonc,
@@ -34,6 +35,45 @@ use crate::{
     text::Style,
     ui::{Ui, id},
 };
+
+fn mode_ratio(mode: UiMode) -> f32 {
+    if mode.is_classic() {
+        mode.layout_height() / crate::ui::LAYOUT_HEIGHT
+    } else {
+        1.0
+    }
+}
+
+fn tile_size(ui: &Ui<'_>, choices: &[Choice<'_>], ratio: f32) -> f32 {
+    choices
+        .iter()
+        .find_map(|c| ui.sheet(super::lower::layout_name(c.icon.sheet)))
+        .map_or(130. * ratio, |s| s.frame_w as f32)
+}
+
+fn scale_template_fields(f: &Value, rect_ratio: f32, font_ratio: f32) -> Value {
+    let mut out = f.clone();
+    if let Some(rect) = out.get_mut("rect").and_then(Value::as_object_mut) {
+        for k in ["x", "y", "width", "height"] {
+            if let Some(v) = rect.get(k).and_then(Value::as_f64) {
+                rect.insert(k.into(), Value::from(v * f64::from(rect_ratio)));
+            }
+        }
+    }
+    if let Some(style) = out.get_mut("style").and_then(Value::as_object_mut) {
+        if let Some(v) = style.get("pointSize").and_then(Value::as_f64) {
+            style.insert("pointSize".into(), Value::from(v * f64::from(font_ratio)));
+        }
+        if let Some(shadow) = style.get_mut("dropShadowOffset").and_then(Value::as_object_mut) {
+            for k in ["x", "y"] {
+                if let Some(v) = shadow.get(k).and_then(Value::as_f64) {
+                    shadow.insert(k.into(), Value::from(v * f64::from(font_ratio)));
+                }
+            }
+        }
+    }
+    out
+}
 
 pub const SKILL_SELECT: &str = "skillselecthd.json";
 
@@ -133,6 +173,7 @@ impl Layout {
     }
 
     /// Tile rectangles (output px, square of `tile` layout units) for `rows` on the `side` of a `w x h` output.
+    #[cfg(test)]
     pub fn place(&self, side: Side, rows: &[Vec<usize>], w: f32, h: f32, scale: f32, tile: f32) -> Vec<(usize, Rect)> {
         let (size, px, py) = (tile * scale, (tile + self.pad[0]) * scale, (tile + self.pad[1]) * scale);
         let centre = self.anchor[0] * w;
@@ -148,6 +189,67 @@ impl Layout {
                     Side::Left => centre - half_gap - size - c as f32 * px,
                 };
                 out.push((i, Rect::new(x, y, size, size)));
+            }
+        }
+        out
+    }
+
+    /// Mode-aware tile placement clamped strictly inside `vp` (prevents pillarbox overflow in Classic mode).
+    pub fn place_in_viewport(&self, side: Side, rows: &[Vec<usize>], vp: Rect, scale: f32, tile: f32, hd_ratio: f32) -> Vec<(usize, Rect)> {
+        let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+        let n = rows.len();
+        if max_cols == 0 || n == 0 || vp.w <= 0. || vp.h <= 0. {
+            return Vec::new();
+        }
+        let mut size = tile * scale;
+        let mut px = (tile + self.pad[0] * hd_ratio) * scale;
+        let mut py = (tile + self.pad[1] * hd_ratio) * scale;
+        let grid_w = size + (max_cols - 1) as f32 * px;
+        let grid_h = size + (n - 1) as f32 * py;
+        if grid_w > vp.w || grid_h > vp.h {
+            let sx = if grid_w > vp.w && grid_w > 0. { vp.w / grid_w } else { 1. };
+            let sy = if grid_h > vp.h && grid_h > 0. { vp.h / grid_h } else { 1. };
+            let shrink = sx.min(sy);
+            size *= shrink;
+            px *= shrink;
+            py *= shrink;
+        }
+        let centre = vp.x + self.anchor[0] * vp.w;
+        let half_gap = if self.mirror { self.gap * hd_ratio * 0.5 * scale } else { 0. };
+        let bottom = vp.y + self.anchor[1] * vp.h + self.rect_y * hd_ratio * scale;
+        let mut out = Vec::new();
+        for (r, row) in rows.iter().enumerate() {
+            let y = bottom - size - (n - 1 - r) as f32 * py;
+            for (c, &i) in row.iter().enumerate() {
+                let x = match side {
+                    Side::Right => centre + half_gap + c as f32 * px,
+                    Side::Left => centre - half_gap - size - c as f32 * px,
+                };
+                out.push((i, Rect::new(x, y, size, size)));
+            }
+        }
+        let (min_x, max_x, min_y, max_y) = out.iter().fold(
+            (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY),
+            |(lx, rx, ty, by), (_, r)| (lx.min(r.x), rx.max(r.right()), ty.min(r.y), by.max(r.bottom())),
+        );
+        let dx = if max_x > vp.right() {
+            vp.right() - max_x
+        } else if min_x < vp.x {
+            vp.x - min_x
+        } else {
+            0.
+        };
+        let dy = if min_y < vp.y {
+            vp.y - min_y
+        } else if max_y > vp.bottom() {
+            vp.bottom() - max_y
+        } else {
+            0.
+        };
+        if dx != 0. || dy != 0. {
+            for (_, r) in &mut out {
+                r.x += dx;
+                r.y += dy;
             }
         }
         out
@@ -193,8 +295,13 @@ impl SkillSelect {
         let lay = ui.assets.layout(SKILL_SELECT);
         let Some(layout) = Layout::from_layout(&lay) else { return Vec::new() };
         let rows = layout.rows(choices);
-        let tile = choices.iter().find_map(|c| ui.sheet(super::lower::layout_name(c.icon.sheet))).map_or(130., |s| s.frame_w as f32);
-        layout.place(side, &rows, ui.w, ui.h, ui.scale, tile).into_iter().map(|(i, r)| (choices[i].key(), r)).collect()
+        let ratio = mode_ratio(ui.mode);
+        let tile = tile_size(ui, choices, ratio);
+        layout
+            .place_in_viewport(side, &rows, ui.viewport(), ui.scale, tile, ratio)
+            .into_iter()
+            .map(|(i, r)| (choices[i].key(), r))
+            .collect()
     }
 
     /// Draw the open panel. `choices` are the open side's skills, `selected` its current skill, `bind_keys` the first
@@ -209,12 +316,20 @@ impl SkillSelect {
         let lay = ui.assets.layout(SKILL_SELECT);
         let Some(layout) = Layout::from_layout(&lay) else { return out };
         let rows = layout.rows(choices);
-        let tile = choices.iter().find_map(|c| ui.sheet(super::lower::layout_name(c.icon.sheet))).map_or(130., |s| s.frame_w as f32);
-        let tiles = layout.place(side, &rows, ui.w, ui.h, ui.scale, tile);
+        let ratio = mode_ratio(ui.mode);
+        let vp = ui.viewport();
+        let tile = tile_size(ui, choices, ratio);
+        let tiles = layout.place_in_viewport(side, &rows, vp, ui.scale, tile, ratio);
         let profile = &ui.assets.profile;
         let template = |name: &str| jsonc::find(&lay, "ButtonTemplate").and_then(|b| jsonc::find(b, name))
             .and_then(|t| t.get("fields")).map_or(Value::Null, |f| profile.resolve(f));
-        let (hotkey_f, quantity_f) = (template("HotkeyText"), template("QuantityText"));
+        let (raw_hotkey_f, raw_quantity_f) = (template("HotkeyText"), template("QuantityText"));
+        let (hotkey_f, quantity_f) = if ui.mode.is_classic() {
+            let rect_ratio = tiles.first().map_or(ratio, |(_, r)| (r.w / ui.scale) / 130.);
+            (scale_template_fields(&raw_hotkey_f, rect_ratio, ratio), scale_template_fields(&raw_quantity_f, rect_ratio, ratio))
+        } else {
+            (raw_hotkey_f, raw_quantity_f)
+        };
         for &(i, r) in &tiles {
             let c = &choices[i];
             if let Some(s) = ui.sheet(super::lower::layout_name(c.icon.sheet)) {
@@ -242,33 +357,97 @@ impl SkillSelect {
             && let Some(&(_, r)) = tiles.iter().find(|(i, _)| choices[*i].key() == on)
             && let Some(s) = ui.sheet(file)
         {
-            let br = Rect::new(r.x + ui.px(off[0]), r.y + ui.px(off[1]), ui.px(s.frame_w as f32), ui.px(s.h as f32));
+            let tile_px = (tile * ui.scale).max(1.);
+            let shrink = (r.w / tile_px).clamp(0.1, 1.);
+            let br = Rect::new(
+                r.x + ui.px(off[0] * ratio) * shrink,
+                r.y + ui.px(off[1] * ratio) * shrink,
+                ui.px(s.frame_w as f32) * shrink,
+                ui.px(s.h as f32) * shrink,
+            );
+            ui.push_clip(vp);
             ui.image_in(&s, *frame, br, [1.; 4]);
+            ui.pop_clip();
         }
         if let (Some((first, last)), Some(off)) = (bind_keys, layout.bind_text)
             && let Some(fmt) = ui.assets.strings.get("SkillSelectSkillBindingHelpText").cloned()
         {
             let raw = super::lower::printf(&fmt, &[first.to_owned(), last.to_owned()]);
-            let text = strip_color_codes(&raw);
             let f = jsonc::find(&lay, "SkillBindText").and_then(|t| t.get("fields")).map_or(Value::Null, |f| profile.resolve(f));
-            let style = style_of(f.get("style").unwrap_or(&Value::Null));
-            let x = layout.anchor[0] * ui.w + ui.px(off[0]);
-            let y = layout.anchor[1] * ui.h + ui.px(layout.rect_y + off[1]);
-            let tw = ui.text_width(&text, &style);
-            let th = crate::text::em_px(style.size, ui.scale);
+            let mut style = style_of(f.get("style").unwrap_or(&Value::Null));
             let bg = jsonc::color_of(f.get("style").and_then(|s| s.get("highlight")).and_then(|h| h.get("backgroundColor")))
                 .unwrap_or([0., 0., 0., 175. / 255.]);
-            ui.fill(Rect::new(x - tw * 0.5, y, tw, th), bg);
-            // The `ÿc` runs in their item text colours (retail 2026-12-10: "F1-F8" gold in the white line).
             let look = crate::item_tooltip::Look::from_assets(ui.assets);
-            let mut style = style;
-            style.h = crate::text::HAlign::Left;
-            style.v = crate::text::VAlign::Top;
-            let mut at = x - tw * 0.5;
-            for (part, color) in bind_runs(&raw, style.color, &look) {
-                let w = ui.text_width(&part, &style);
-                ui.text(&part, &Style { color, ..style }, Rect::new(at, y, w + ui.px(4.), th));
-                at += w;
+            if !ui.mode.is_classic() {
+                let text = strip_color_codes(&raw);
+                let x = layout.anchor[0] * ui.w + ui.px(off[0]);
+                let y = layout.anchor[1] * ui.h + ui.px(layout.rect_y + off[1]);
+                let tw = ui.text_width(&text, &style);
+                let th = crate::text::em_px(style.size, ui.scale);
+                ui.fill(Rect::new(x - tw * 0.5, y, tw, th), bg);
+                // The `ÿc` runs in their item text colours (retail 2026-12-10: "F1-F8" gold in the white line).
+                style.h = crate::text::HAlign::Left;
+                style.v = crate::text::VAlign::Top;
+                let mut at = x - tw * 0.5;
+                for (part, color) in bind_runs(&raw, style.color, &look) {
+                    let w = ui.text_width(&part, &style);
+                    ui.text(&part, &Style { color, ..style }, Rect::new(at, y, w + ui.px(4.), th));
+                    at += w;
+                }
+            } else {
+                style.size *= ratio;
+                if let Some((c, sh)) = style.shadow {
+                    style.shadow = Some((c, [sh[0] * ratio, sh[1] * ratio]));
+                }
+                style.h = crate::text::HAlign::Left;
+                style.v = crate::text::VAlign::Center;
+                let raw_runs = bind_runs(&raw, style.color, &look);
+                let measure = |ui: &Ui<'_>, style: &Style| -> (Vec<(String, [f32; 4], f32)>, f32) {
+                    let mut total = 0f32;
+                    let measured = raw_runs
+                        .iter()
+                        .map(|(part, color)| {
+                            let w = ui.text_width(part, style);
+                            total += w;
+                            (part.clone(), *color, w)
+                        })
+                        .collect();
+                    (measured, total)
+                };
+                let mut pad_x = ui.px(8. * ratio).max(4.);
+                let mut pad_y = ui.px(4. * ratio).max(2.);
+                let (mut runs, mut text_w) = measure(ui, &style);
+                let mut line_h = ui.line_h(&style).max(crate::text::em_px(style.size, ui.scale));
+                let mut bw = text_w + pad_x * 2.;
+                if bw > vp.w && bw > 0. {
+                    let shrink = ((vp.w - 2.).max(1.) / bw).clamp(0.25, 1.);
+                    style.size = (style.size * shrink).max(8. * ratio);
+                    pad_x *= shrink;
+                    pad_y *= shrink;
+                    (runs, text_w) = measure(ui, &style);
+                    line_h = ui.line_h(&style).max(crate::text::em_px(style.size, ui.scale));
+                    bw = (text_w + pad_x * 2.).min(vp.w);
+                }
+                let bh = (line_h + pad_y * 2.).min(vp.h);
+                let cx = vp.x + layout.anchor[0] * vp.w + ui.px(off[0] * ratio);
+                let tiles_bottom = tiles.iter().map(|(_, r)| r.bottom()).fold(f32::NEG_INFINITY, f32::max);
+                let base_y = if tiles_bottom.is_finite() {
+                    tiles_bottom + ui.px(off[1] * ratio)
+                } else {
+                    vp.y + layout.anchor[1] * vp.h + ui.px((layout.rect_y + off[1]) * ratio)
+                };
+                let bx = (cx - bw * 0.5).clamp(vp.x, (vp.right() - bw).max(vp.x));
+                let by = base_y.clamp(vp.y, (vp.bottom() - bh).max(vp.y));
+                let bg_rect = Rect::new(bx, by, bw, bh);
+                ui.fill(bg_rect, bg);
+                ui.push_clip(bg_rect);
+                let mut at = bg_rect.x + pad_x;
+                let text_y = bg_rect.y + (bg_rect.h - line_h) * 0.5;
+                for (part, color, w) in runs {
+                    ui.text(&part, &Style { color, ..style }, Rect::new(at, text_y, w + ui.px(4. * ratio), line_h));
+                    at += w;
+                }
+                ui.pop_clip();
             }
         }
         if out.selected.is_some() {
@@ -434,6 +613,118 @@ mod tests {
             enc.set_color(png::ColorType::Rgba);
             enc.set_depth(png::BitDepth::Eight);
             enc.write_header().unwrap().write_image_data(&px).unwrap();
+        }
+    }
+
+    fn classic_test_assets() -> crate::assets::Assets {
+        use std::collections::HashMap;
+        let profile = jsonc::Profile::from_value(
+            jsonc::parse(
+                r#"{ "FontColorWhite": { "r": 240, "g": 240, "b": 240, "a": 255 },
+                "FontColorGold": { "r": 199, "g": 179, "b": 119, "a": 255 },
+                "TooltipStyle": { "fontStyle": { "fontColor": "$FontColorWhite", "pointSize": 36 },
+                    "padding": [ 20, 12, 20, 12 ], "backgroundColor": [ 0, 0, 0, 0.75 ],
+                    "DefaultColor": "$FontColorWhite", "UniqueColor": "$FontColorGold" } }"#,
+            )
+            .unwrap(),
+        );
+        let mut strings = HashMap::new();
+        strings.insert("SkillSelectSkillBindingHelpText".into(), "Press ÿc4%s-%sÿc0 to bind a skill".into());
+        let assets = crate::assets::Assets::synthetic(profile, vec![crate::search_list::test_support::box_font()], strings);
+        let layout = jsonc::parse(
+            r#"{
+                "type": "SkillSelectPanel", "name": "SkillSelect",
+                "fields": { "anchor": { "x": 0.5, "y": 1 }, "rect": { "y": -320 },
+                    "displayGroups": [ { "skillCategories": [ "otherClass", "charged", "scroll" ] }, { "skillCategories": "class1" },
+                        { "skillCategories": "class2" }, { "skillCategories": "class3" }, { "skillCategories": "common" } ],
+                    "centerMirrorSkills": true, "centerMirrorGapWidth": 146, "skillPadding": { "x": 4, "y": 4 } },
+                "children": [
+                    { "type": "TextBoxWidget", "name": "SkillBindText", "fields": {
+                        "rect": { "x": 0, "y": 35 },
+                        "style": { "fontColor": "$FontColorWhite", "pointSize": 36,
+                            "highlight": { "backgroundColor": [ 0, 0, 0, 0.686 ] } } } }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assets.put_layout(SKILL_SELECT, layout);
+        assets
+    }
+
+    #[test]
+    fn classic_mode_clamps_tiles_and_bind_hint_inside_viewport() {
+        use crate::{text::Fonts, ui::{Input, UiState}};
+        let assets = classic_test_assets();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut st = UiState::default();
+        let input = Input::default();
+        let vp = Rect::new(100., 0., 600., 450.);
+        let mode = UiMode::classic(vp, UiMode::CLASSIC_REF_SIZE);
+        let choices: Vec<Choice<'static>> = (0..8).map(|i| choice(i, "common")).chain([choice(20, "class1")]).collect();
+
+        for side in [Side::Left, Side::Right] {
+            let mut sel = SkillSelect { open: Some(side) };
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, 800, 450).with_mode(mode);
+            let rects = sel.tile_rects(&mut ui, &choices);
+            assert_eq!(rects.len(), choices.len());
+            for (_, r) in &rects {
+                assert!(r.x >= vp.x - 0.01 && r.right() <= vp.right() + 0.01, "{side:?} tile leaked x: {r:?} vs {vp:?}");
+                assert!(r.y >= vp.y - 0.01 && r.bottom() <= vp.bottom() + 0.01, "{side:?} tile leaked y: {r:?} vs {vp:?}");
+            }
+            // Scaled rect_y keeps tiles in the lower half above the HUD bar instead of floating mid-screen.
+            let max_bottom = rects.iter().map(|(_, r)| r.bottom()).fold(0f32, f32::max);
+            assert!(max_bottom > 340. && max_bottom < 410., "{side:?} tiles bottom unexpected: {max_bottom}");
+
+            sel.draw(&mut ui, &choices, Some((0, None)), WeaponSet::One, Some(("D", "6")));
+            let list = ui.finish().0;
+            for q in &list.quads {
+                let r = Rect::new(q.dst[0], q.dst[1], q.dst[2], q.dst[3]);
+                assert!(r.x >= vp.x - 0.01 && r.right() <= vp.right() + 0.01, "{side:?} quad leaked x: {r:?} vs {vp:?}");
+                assert!(r.y >= vp.y - 0.01 && r.bottom() <= vp.bottom() + 0.01, "{side:?} quad leaked y: {r:?} vs {vp:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn classic_bind_hint_backdrop_encloses_text_without_overlap() {
+        use crate::{draw::Tex, text::Fonts, ui::{Input, UiState}};
+        let assets = classic_test_assets();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut st = UiState::default();
+        let input = Input::default();
+        let vp = Rect::new(100., 0., 600., 450.);
+        let mode = UiMode::classic(vp, UiMode::CLASSIC_REF_SIZE);
+        let choices = [choice(0, "common"), choice(1, "common"), choice(20, "class1")];
+        let mut sel = SkillSelect { open: Some(Side::Right) };
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, 800, 450).with_mode(mode);
+        let tile_rects = sel.tile_rects(&mut ui, &choices);
+        let max_tile_bottom = tile_rects.iter().map(|(_, r)| r.bottom()).fold(0f32, f32::max);
+        sel.draw(&mut ui, &choices, Some((0, None)), WeaponSet::One, Some(("D", "6")));
+        let list = ui.finish().0;
+
+        let (bg_idx, bg_quad) = list
+            .quads
+            .iter()
+            .enumerate()
+            .find(|(_, q)| matches!(q.tex, Tex::White) && (q.tint[3] - 0.686).abs() < 0.01)
+            .expect("bind-hint highlight backdrop quad");
+        let bg = Rect::new(bg_quad.dst[0], bg_quad.dst[1], bg_quad.dst[2], bg_quad.dst[3]);
+        assert!(bg.x >= vp.x - 0.01 && bg.right() <= vp.right() + 0.01, "backdrop leaked x: {bg:?}");
+        assert!(bg.y >= vp.y - 0.01 && bg.bottom() <= vp.bottom() + 0.01, "backdrop leaked y: {bg:?}");
+        assert!(bg.y >= max_tile_bottom - 0.01, "backdrop must sit below skill tiles: {bg:?} vs {max_tile_bottom}");
+
+        let glyph_quads: Vec<(usize, Rect)> = list
+            .quads
+            .iter()
+            .enumerate()
+            .filter(|(_, q)| matches!(q.tex, Tex::Glyphs))
+            .map(|(i, q)| (i, Rect::new(q.dst[0], q.dst[1], q.dst[2], q.dst[3])))
+            .collect();
+        assert!(!glyph_quads.is_empty(), "bind-hint glyphs must be drawn");
+        for &(idx, gr) in &glyph_quads {
+            assert!(idx > bg_idx, "backdrop drawn at {bg_idx} must precede glyph at {idx}");
+            assert!(gr.x >= bg.x - 0.01 && gr.right() <= bg.right() + 0.01, "glyph {gr:?} exceeded backdrop x {bg:?}");
+            assert!(gr.y >= bg.y - 0.01 && gr.bottom() <= bg.bottom() + 0.01, "glyph {gr:?} exceeded backdrop y {bg:?}");
         }
     }
 }
