@@ -182,6 +182,8 @@ fn take_ahead(root: &Path, class: u8) -> Option<(Load, std::time::Instant)> {
 pub(super) struct Player {
     class: Option<u8>,
     loading: Option<JoinHandle<Result<Avatars, String>>>,
+    /// The avatar load failed (thread spawn failure, asset error, or thread panic).
+    withheld: bool,
     /// Casts sent before the avatar was resident: dropped with one line each (a late cast would not match the
     /// server's timing).
     pending: Vec<(PlayerCast, Option<u32>, bool)>,
@@ -214,6 +216,11 @@ impl Player {
         self.loading.is_some()
     }
 
+    /// The avatar load failed terminally on this world (spawn, load, or join error).
+    pub(super) fn withheld(&self) -> bool {
+        self.withheld
+    }
+
     /// The confirmed class: the Sorceress avatar starts loading on its own thread (once per world).
     pub(super) fn class(&mut self, class: u8, root: &Path) {
         if self.class.is_some() {
@@ -242,7 +249,10 @@ impl Player {
         let root: PathBuf = root.to_path_buf();
         match crate::host_jobs::Builder::new().name("world player avatar (clientsorc)".into()).spawn(move || load(&root)) {
             Ok(job) => self.loading = Some(job),
-            Err(e) => println!("world player avatar WITHHELD (thread: {e})"),
+            Err(e) => {
+                self.withheld = true;
+                println!("world player avatar WITHHELD (thread: {e})");
+            }
         }
     }
 
@@ -411,8 +421,14 @@ impl Player {
                     println!("world player avatar (clientsorc): {}", a.active_actor().receipt());
                     scene.player_actor = Some(a);
                 }
-                Ok(Err(e)) => println!("world player avatar WITHHELD ({e})"),
-                Err(_) => println!("world player avatar WITHHELD (the load thread panicked)"),
+                Ok(Err(e)) => {
+                    self.withheld = true;
+                    println!("world player avatar WITHHELD ({e})");
+                }
+                Err(_) => {
+                    self.withheld = true;
+                    println!("world player avatar WITHHELD (the load thread panicked)");
+                }
             }
         }
         if scene.player_actor.is_none() {

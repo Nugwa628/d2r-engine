@@ -2680,7 +2680,8 @@ impl WorldFrameHost for WorldScene {
             self.local_hero == Some(hero)
                 && crate::host_jobs::entry::same_ground(hero.ground_hd, self.focus, self.rig.focus())
                 && ((hero.class == cast::SORCERESS && self.scene.player_actor.is_some())
-                    || self.equip.drawn_as_other(&self.scene, Some(hero)))
+                    || self.equip.drawn_as_other(&self.scene, Some(hero))
+                    || self.connected_hero_fallback_ready(hero))
         }) && self.terrain_frame.resident()
             && !self.player.loading() && !self.equip.settling(&self.scene, self.local_hero);
         (era, era != 0 && ready)
@@ -2688,7 +2689,9 @@ impl WorldFrameHost for WorldScene {
 
     /// The avatar was adopted by `cast::Player::frame`.
     fn player_ready(&self) -> bool {
-        self.scene.player_actor.is_some() || self.equip.drawn_as_other(&self.scene, self.local_hero)
+        self.scene.player_actor.is_some()
+            || self.equip.drawn_as_other(&self.scene, self.local_hero)
+            || self.local_hero.is_some_and(|h| self.connected_hero_fallback_ready(h))
     }
 
     /// `walk_route::route_cells` over the Walk click's plan collision
@@ -3087,6 +3090,17 @@ impl WorldScene {
     pub fn kind_states(&self, monstats: &[String]) -> Option<Vec<crate::map_cows::KindState>> {
         let c = self.scene.cows.as_ref().or(self.cows_waiting.as_ref())?;
         Some(monstats.iter().map(|m| c.kind_state(m)).collect())
+    }
+
+    fn connected_hero_fallback_ready(&self, hero: crate::world_frame::LocalHero) -> bool {
+        if !self.scene.connected_hero_ready(hero.player) {
+            return false;
+        }
+        if hero.class == cast::SORCERESS && cast::on() {
+            self.player.withheld()
+        } else {
+            self.equip.other_fallback_terminal(&self.scene, hero)
+        }
     }
 
     /// Units actually staged and drawn by the monster renderer on the last frame, and new-unit

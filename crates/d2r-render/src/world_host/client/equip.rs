@@ -335,6 +335,14 @@ impl Equip {
         hero.is_some_and(|h| self.as_other(Some(h), None).is_some() && scene.others.as_ref().is_some_and(|o| o.actor(h.player).is_some()))
     }
 
+    pub(in super::super) fn other_fallback_terminal(&self, scene: &Scene, hero: LocalHero) -> bool {
+        !crate::equip::on()
+            || !super::super::others::on()
+            || self.worn.as_ref().is_some_and(|w| {
+                scene.others.as_ref().is_some_and(|o| o.look_withheld(hero.class, w))
+            })
+    }
+
     /// The resident avatar's equipment or dressed set is still on its way (a load or
     /// dressing thread runs, or the worn list has no set yet). False when the avatar path does not draw the hero.
     pub(in super::super) fn settling(&self, scene: &Scene, hero: Option<LocalHero>) -> bool {

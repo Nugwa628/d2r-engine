@@ -234,30 +234,42 @@ impl Loader {
         let started = std::time::Instant::now();
         let look = (|| -> Result<Arc<Look>, String> {
             let row = self.classes.get(usize::from(class)).ok_or_else(|| format!("installed class row {class} unavailable"))?.clone();
-            // Unknown codes (a classic item the install does not draw) are dropped from the look with a note.
-            let mut known = Vec::new();
-            for (code, loc) in worn {
-                match self.items.row(code) {
-                    Ok(_) => known.push((code.clone(), loc.clone())),
-                    Err(e) => eprintln!("world other player item {code} at {loc} not drawn ({e})"),
+            let mut a = decode_worn_resilient(&self.items, &row.name, worn)?;
+            let base_wclass = self.items.base_wclass
+                .get(&row.name.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_else(|| "hth".to_string());
+            let keys_for = |a: &crate::frontend_hero::gfx::Appearance| {
+                let head_key = a.head.as_ref().filter(|_| crate::equip::helm_on());
+                let body_key = format!("{} {:?} {:?}", row.name, a.variants, head_key);
+                let trophy = world_trophy::confirmed(class, &self.items, worn, &a.held);
+                let mut key = format!("{} {:?} {:?} {} {:?}", row.name, a.variants, a.held, a.family, head_key);
+                // A confirmed attachment must not share a cached look or rig with a graphic alias.
+                if trophy {
+                    key.push_str(" trophy@6");
                 }
-            }
-            let comps = self.items.worn_components(&known)?;
-            let mut a = decode_appearance(&self.items, &row.name, &comps)?;
-            crate::equip::own_units(&self.items, &known, &mut a); // The worn items' own HD units
-            let head_key = a.head.as_ref().filter(|_| crate::equip::helm_on());
-            let body_key = format!("{} {:?} {:?}", row.name, a.variants, head_key);
-            let trophy = world_trophy::confirmed(class, &self.items, worn, &a.held);
-            let mut key = format!("{} {:?} {:?} {} {:?}", row.name, a.variants, a.held, a.family, head_key); // The helm
-            // A confirmed attachment must not share a cached look or rig with a graphic alias.
-            if trophy {
-                key.push_str(" trophy@6");
-            }
+                (body_key, trophy, key)
+            };
+            let (mut body_key, mut trophy, mut key) = keys_for(&a);
             if let Some(l) = self.looks.get(&key) {
                 return Ok(l.clone());
             }
             let spec = spec_from_appearance(&row.name, &a);
-            let mut hero = resolve_hero(&mut self.source, &self.classes, &spec)?;
+            let mut hero = match resolve_hero(&mut self.source, &self.classes, &spec) {
+                Ok(h) => h,
+                Err(e) if !a.held.is_empty() || a.family != base_wclass => {
+                    eprintln!("world other player look {key}: resolve_hero fallback to unarmed ({e})");
+                    a.held.clear();
+                    a.head = None;
+                    a.family = base_wclass;
+                    (body_key, trophy, key) = keys_for(&a);
+                    if let Some(l) = self.looks.get(&key) {
+                        return Ok(l.clone());
+                    }
+                    resolve_hero(&mut self.source, &self.classes, &spec_from_appearance(&row.name, &a))?
+                }
+                Err(e) => return Err(e),
+            };
             let dress = if crate::equip::helm_on() { crate::equip::dress(&mut self.source, &mut hero, a.head.as_deref()) } else { vec![] };
             let machine = self.source.read(&hero.definition.state_machine).map_err(|e| format!("{}: {e}", hero.definition.state_machine))?;
             let states: Value = serde_json::from_slice(machine.bytes()).map_err(|e| e.to_string())?;
@@ -596,6 +608,10 @@ impl Others {
     /// Whether every given player's look finished loading (drawn or withheld).
     pub fn settled(&self) -> bool {
         self.units.values().all(|u| !matches!(self.looks.get(&u.request), Some(LookState::Loading) | None))
+    }
+
+    pub fn look_withheld(&self, class: u8, worn: &[(String, String)]) -> bool {
+        matches!(self.looks.get(&request_key(class, worn)), Some(LookState::Withheld))
     }
 
     /// Sends the look of (class, worn) to the loader once; its request key.
@@ -1426,6 +1442,43 @@ fn hth_replace(clips: &mut FamilyClips, hth: &FamilyClips, missing: &str) -> boo
     done
 }
 
+fn decode_worn_resilient(
+    items: &Items,
+    class_name: &str,
+    worn: &[(String, String)],
+) -> Result<crate::frontend_hero::gfx::Appearance, String> {
+    let mut known = Vec::new();
+    for (code, loc) in worn {
+        match items.row(code) {
+            Ok(_) => known.push((code.clone(), loc.clone())),
+            Err(e) => eprintln!("world other player item {code} at {loc} not drawn ({e})"),
+        }
+    }
+    let try_decode = |list: &[(String, String)]| -> Result<crate::frontend_hero::gfx::Appearance, String> {
+        let comps = items.worn_components(list)?;
+        let mut a = decode_appearance(items, class_name, &comps)?;
+        crate::equip::own_units(items, list, &mut a);
+        Ok(a)
+    };
+    if let Ok(a) = try_decode(&known) {
+        return Ok(a);
+    }
+    let mut kept = Vec::with_capacity(known.len());
+    for pair in &known {
+        match try_decode(std::slice::from_ref(pair)) {
+            Ok(_) => kept.push(pair.clone()),
+            Err(e) => eprintln!("world other player item {} at {} not drawn ({e})", pair.0, pair.1),
+        }
+    }
+    match try_decode(&kept) {
+        Ok(a) => Ok(a),
+        Err(e) => {
+            eprintln!("world other player {class_name} appearance fallback to unarmed ({e})");
+            decode_appearance(items, class_name, &[0xFF; crate::frontend_hero::gfx::COMPONENTS])
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1519,6 +1572,36 @@ mod tests {
         assert!(!solo_fast_path_for(true, false, true), "tint not yet ready -> must poll tint.ready");
         assert!(!solo_fast_path_for(false, false, true), "remote peer + tint not ready -> full path");
         assert!(!solo_fast_path_for(true, true, false), "rollback D2R_ACTOR_FAST_STAGE=0 -> full path");
+    }
+
+    #[test]
+    fn decode_worn_resilient_drops_broken_item_and_falls_back_bare() {
+        let types = "ItemType\tCode\tEquiv1\tEquiv2\n\
+            Weapon\tweap\t\t\nSword\tswor\tweap\t\nArmor\tarmo\t\t\n\
+            Body\ttors\tarmo\t\nShield\tshld\tarmo\t\nShieldItem\tshie\tshld\t\n\
+            Helm\thelm\tarmo\t\nCirclet\tcirc\thelm\t\n";
+        let weapons = "name\ttype\tcode\talternategfx\t1or2handed\t2handed\twclass\t2handedwclass\n\
+            Unmapped\tswor\tbad\t\t0\t0\t1hs\t1hs\n\
+            OneHand\tswor\tssd\t\t0\t0\t1hs\t\n";
+        let armor = "name\tcode\talternategfx\ttype\trArm\tlArm\tTorso\tLegs\trSPad\tlSPad\t2handed\n\
+            Plate\tplt\t\ttors\t2\t2\t2\t2\t2\t2\t0\n\
+            OddShield\tbuc\t\tshie\t0\t0\t0\t0\t0\t0\t1\n";
+        let misc = "name\tcode\talternategfx\ttype\n";
+        let charstats = "class\tbaseWClass\nPaladin\thth\n";
+        let json = br#"[{"ssd":{"asset":"sword/short_sword"}},{"buc":{"asset":"shield/buckler"}}]"#;
+        let items = Items::from_texts(types, [weapons, armor, misc], charstats, json).unwrap();
+
+        let worn = vec![("bad".into(), "rarm".into()), ("plt".into(), "tors".into())];
+        let a = decode_worn_resilient(&items, "Paladin", &worn).unwrap();
+        assert_eq!(a.variants, ["hvy"; 6].map(String::from));
+        assert!(a.held.is_empty());
+        assert_eq!(a.family, "hth");
+
+        let combo = vec![("ssd".into(), "rarm".into()), ("buc".into(), "larm".into()), ("plt".into(), "tors".into())];
+        let bare = decode_worn_resilient(&items, "Paladin", &combo).unwrap();
+        assert_eq!(bare.variants, ["lit"; 6].map(String::from));
+        assert!(bare.held.is_empty());
+        assert_eq!(bare.family, "hth");
     }
 }
 

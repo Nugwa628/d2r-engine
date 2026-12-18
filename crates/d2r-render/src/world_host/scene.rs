@@ -2987,6 +2987,10 @@ impl Scene {
         }
     }
 
+    pub(super) fn connected_hero_ready(&self, player: u32) -> bool {
+        self.connected_hero.unit_overlay_actor(player).is_some()
+    }
+
     pub(super) fn unit_overlay_local_pose(&self, id: u32) -> Option<crate::world_frame::unit_overlay::OverlayPose> {
         let actor = self.player_actor.as_ref().map(|a| a.active_actor())
             .or_else(|| self.connected_hero.unit_overlay_actor(id))?;

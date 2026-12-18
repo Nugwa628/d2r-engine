@@ -273,3 +273,54 @@ fn installed_flail_and_bow_skinned_items_and_color_blocks_load() {
     assert!(!rigs.is_empty(), "long_battle_bow Amazon must produce item rigs");
     assert!(m.worn_masks_ready, "long_battle_bow Amazon must load worn mask textures");
 }
+
+#[test]
+fn alternategfx_without_matching_code_row_encodes_and_decodes() {
+    let weapons = "name\ttype\tcode\talternategfx\t1or2handed\t2handed\twclass\t2handedwclass\n\
+        Blade A\tswor\tw01\tg01\t0\t0\t1hs\t1hs\n\
+        Blade B\tswor\tw02\tg01\t0\t0\t1hs\t1hs\n\
+        Unmapped\tswor\tw03\tg02\t0\t0\t1hs\t1hs\n";
+    let armor = "name\tcode\talternategfx\ttype\nCrown\th01\thg1\thelm\n";
+    let json = br#"[{"w02":{"asset":"sword/short_sword"}},{"h01":{"asset":"helmet/cap_hat"}}]"#;
+    let it = Items::from_texts(TYPES, [weapons, armor, MISC], CHARSTATS, json).unwrap();
+    assert!(it.row("g01").is_err());
+    assert_eq!(it.component_row("g01").unwrap().code, "w02");
+    assert_eq!(it.component_row("g02").unwrap().code, "w03");
+    assert!(it.component_unit_path("g02").unwrap_err().contains("items.json has no w03"));
+
+    let worn = vec![("w01".to_string(), "rarm".to_string()), ("h01".to_string(), "head".to_string())];
+    let comps = it.worn_components(&worn).unwrap();
+    let decoded = decode_appearance(&it, "Amazon", &comps).unwrap();
+    assert_eq!(decoded.family, "1hs");
+    assert_eq!(decoded.held, vec![(5, "data/hd/items/weapon/sword/short_sword.json".to_string())]);
+    assert_eq!(decoded.head.as_deref(), Some("data/hd/items/armor/helmet/cap_hat.json"));
+}
+
+#[test]
+fn alternategfx_colliding_with_misc_row_resolves_wearable_weapon() {
+    let types = format!("{TYPES}Amulet\tamul\tmisc\t\n");
+    let weapons = "name\ttype\tcode\talternategfx\t1or2handed\t2handed\twclass\t2handedwclass\n\
+        Claw\th2h\tc01\tktr\t0\t0\tht1\tht1\n";
+    let misc = "name\tcode\talternategfx\ttype\twclass\nCharm\tktr\t\tamul\t\n";
+    let json = br#"[{"c01":{"asset":"h2h/katar"}}]"#;
+    let it = Items::from_texts(&types, [weapons, ARMOR, misc], CHARSTATS, json).unwrap();
+    assert_eq!(it.row("ktr").unwrap().table, Table::Misc);
+    assert_eq!(it.component_row("ktr").unwrap().code, "c01");
+    assert_eq!(it.component_row("ktr").unwrap().table, Table::Weapons);
+
+    let one = it.worn_components(&[("c01".into(), "rarm".into())]).unwrap();
+    let d1 = decode_appearance(&it, "Assassin", &one).unwrap();
+    assert_eq!(d1.family, "ht1");
+    assert_eq!(d1.held, vec![(5, "data/hd/items/weapon/h2h/katar.json".to_string())]);
+
+    let two = it.worn_components(&[("c01".into(), "rarm".into()), ("c01".into(), "larm".into())]).unwrap();
+    let d2 = decode_appearance(&it, "Assassin", &two).unwrap();
+    assert_eq!(d2.family, "ht2");
+    assert_eq!(
+        d2.held,
+        vec![
+            (5, "data/hd/items/weapon/h2h/katar.json".to_string()),
+            (6, "data/hd/items/weapon/h2h/katar.json".to_string()),
+        ]
+    );
+}

@@ -616,3 +616,30 @@ fn flail_amazon_loads_and_chain_attaches_to_handle_tip() {
         "dopplezonexplode (328) missing from revealed_missiles::plans"
     );
 }
+
+#[test]
+fn own_units_swaps_when_alternategfx_absent_from_items_json() {
+    let types = "ItemType\tCode\tEquiv1\tEquiv2\nWeapon\tweap\t\t\nSword\tswor\tweap\t\nArmor\tarmo\t\t\nHelm\thelm\tarmo\t\nCirclet\tcirc\thelm\t\nBody\ttors\tarmo\t\nShield\tshld\tarmo\t\n";
+    let weapons = "name\ttype\tcode\talternategfx\t1or2handed\t2handed\twclass\t2handedwclass\n\
+        Blade One\tswor\tc01\tg01\t0\t0\t1hs\t1hs\n\
+        Blade Two\tswor\tc02\tg01\t0\t0\t1hs\t1hs\n\
+        Unmapped\tswor\tbad\tbad\t0\t0\t1hs\t1hs\n";
+    let armor = "name\tcode\talternategfx\ttype\nHelm One\th01\thg1\thelm\nHelm Two\th02\thg1\thelm\n";
+    let misc = "name\tcode\talternategfx\ttype\n";
+    let charstats = "class\tbaseWClass\nSorceress\thth\n";
+    let json = br#"[{"c01":{"asset":"sword/short_sword"}},{"c02":{"asset":"sword/crystal_sword"}},{"h01":{"asset":"helmet/cap_hat"}},{"h02":{"asset":"helmet/skull_cap"}}]"#;
+    let items = Items::from_texts(types, [weapons, armor, misc], charstats, json).unwrap();
+
+    let worn = vec![("c02".to_string(), "rarm".to_string()), ("h02".to_string(), "head".to_string())];
+    let comps = items.worn_components(&worn).unwrap();
+    let mut appearance = crate::frontend_hero::gfx::decode_appearance(&items, "Sorceress", &comps).unwrap();
+    assert_eq!(appearance.held, vec![(5, "data/hd/items/weapon/sword/short_sword.json".to_string())]);
+    assert_eq!(appearance.head.as_deref(), Some("data/hd/items/armor/helmet/cap_hat.json"));
+
+    let notes = own_units(&items, &worn, &mut appearance);
+    assert_eq!(notes.len(), 2);
+    assert_eq!(appearance.held, vec![(5, "data/hd/items/weapon/sword/crystal_sword.json".to_string())]);
+    assert_eq!(appearance.head.as_deref(), Some("data/hd/items/armor/helmet/skull_cap.json"));
+
+    assert!(resident_avatar_key(&items, &[("bad".into(), "rarm".into())]).is_some());
+}

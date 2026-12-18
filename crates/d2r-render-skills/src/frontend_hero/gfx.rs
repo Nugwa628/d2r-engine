@@ -216,6 +216,10 @@ pub fn statstring_decode_fix_on() -> bool {
     std::env::var("D2R_STATSTRING_DECODE_FIX").map_or(true, |v| v.trim() != "0")
 }
 
+fn is_component_type(types: &ItemTypes, t: &str) -> bool {
+    types.is(t, "weap") || types.is(t, "tors") || types.is(t, "shld") || (types.is(t, "helm") && !types.is(t, "circ"))
+}
+
 /// `INVENTORY_InitializeComponentArray`: the 255 component codes ("" for a free slot).
 /// IMPORTANT: must preserve 1.14d `D2Common` `slots[..current]` dedup (NOT `txt[..255]`) so every
 /// statstring component index matches `d2r-server/src/character/appearance.rs:625` verbatim!
@@ -228,7 +232,7 @@ pub fn component_table(types: &ItemTypes, rows: &[ItemRow]) -> Vec<String> {
     let stat = |i: usize| STATIC_TYPES.get(i).copied().unwrap_or("none");
     for r in rows {
         let t = r.type_code.as_str();
-        let needed = types.is(t, "weap") || types.is(t, "tors") || types.is(t, "shld") || (types.is(t, "helm") && !types.is(t, "circ"));
+        let needed = is_component_type(types, t);
         if !needed || txt[..current].iter().any(|c| *c == r.gfx) {
             continue;
         }
@@ -398,9 +402,26 @@ impl Items {
         Ok(a)
     }
 
+    pub fn is_component_row(&self, row: &ItemRow) -> bool {
+        is_component_type(&self.types, &row.type_code)
+    }
+
     /// The record whose own code is the gfx code.
     pub fn row(&self, code: &str) -> Result<&ItemRow, String> {
         self.rows.iter().find(|r| r.code == code).ok_or_else(|| format!("no items.txt record {code}"))
+    }
+
+    pub fn component_row(&self, gfx_code: &str) -> Result<&ItemRow, String> {
+        self.rows
+            .iter()
+            .find(|r| r.code == gfx_code && self.is_component_row(r))
+            .or_else(|| {
+                self.rows
+                    .iter()
+                    .find(|r| r.gfx == gfx_code && self.is_component_row(r) && self.assets.contains_key(&r.code))
+            })
+            .or_else(|| self.rows.iter().find(|r| r.gfx == gfx_code && self.is_component_row(r)))
+            .ok_or_else(|| format!("no items.txt record {gfx_code}"))
     }
 
     /// The HD item unit of a gfx code.
@@ -408,6 +429,11 @@ impl Items {
         let row = self.row(code)?;
         let asset = self.assets.get(code).ok_or_else(|| format!("items.json has no {code}"))?;
         Ok(format!("data/hd/items/{}/{asset}.json", row.table.dir()))
+    }
+
+    pub fn component_unit_path(&self, gfx_code: &str) -> Result<String, String> {
+        let row = self.component_row(gfx_code)?;
+        self.unit_path(&row.code)
     }
 }
 
@@ -437,13 +463,13 @@ pub fn decode_appearance(items: &Items, class: &str, appearance: &[u8; COMPONENT
     let head = items
         .component_code(appearance[HEAD])?
         .filter(|c| !(fix && tier(c)))
-        .map(|c| items.unit_path(c))
+        .map(|c| items.component_unit_path(c))
         .transpose()?;
     let hand = |c: usize| -> Result<Option<&ItemRow>, String> {
         items
             .component_code(appearance[c])?
             .filter(|code| !(fix && tier(code)))
-            .map(|code| items.row(code))
+            .map(|code| items.component_row(code))
             .transpose()
     };
     let (rh, mut lh, sh) = (hand(RIGHT_HAND)?, hand(LEFT_HAND)?, hand(SHIELD)?);

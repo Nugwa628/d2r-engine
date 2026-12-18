@@ -68,7 +68,7 @@ pub fn own_units(items: &Items, worn: &[(String, String)], a: &mut crate::fronte
     if !own_unit_on() {
         return notes;
     }
-    let gfx_unit = |code: &str| items.row(code).ok().and_then(|r| items.unit_path(&r.gfx).ok());
+    let gfx_unit = |code: &str| items.row(code).ok().and_then(|r| items.component_unit_path(&r.gfx).ok());
     let own = |unit: &str, locs: &[&str]| -> Option<String> {
         let mut c: Vec<&(String, String)> = worn.iter().filter(|(k, l)| locs.contains(&l.as_str()) && gfx_unit(k).as_deref() == Some(unit)).collect();
         c.sort_by_key(|(_, l)| locs.iter().position(|x| x == l));
@@ -431,7 +431,11 @@ pub fn dress_avatar(
 ) -> Result<(String, Option<crate::map_actor::ActorSet>, Option<String>, Vec<String>), String> {
     use crate::frontend_hero::gfx::{decode_appearance, spec_from_appearance};
     let row = classes.get(usize::from(crate::weaponcast::SORCERESS_CLASS as u8)).ok_or("installed Sorceress row unavailable")?;
-    let known: Vec<(String, String)> = worn.iter().filter(|(c, _)| items.row(c).is_ok()).cloned().collect();
+    let known: Vec<(String, String)> = worn
+        .iter()
+        .filter(|(c, l)| matches!(l.as_str(), "tors" | "head") && items.row(c).is_ok())
+        .cloned()
+        .collect();
     let comps = items.worn_components(&known)?;
     let mut a = decode_appearance(items, &row.name, &comps)?;
     own_units(items, &known, &mut a); // the worn items' own units
@@ -457,7 +461,11 @@ fn dress_key(variants: &[String; 6], head: Option<&str>) -> String {
 
 pub fn resident_avatar_key(items: &Items, worn: &[(String, String)]) -> Option<String> {
     use crate::frontend_hero::gfx::decode_appearance;
-    let known = worn.iter().filter(|(code, _)| items.row(code).is_ok()).cloned().collect::<Vec<_>>();
+    let known = worn
+        .iter()
+        .filter(|(code, loc)| matches!(loc.as_str(), "tors" | "head") && items.row(code).is_ok())
+        .cloned()
+        .collect::<Vec<_>>();
     let components = items.worn_components(&known).ok()?;
     let appearance = decode_appearance(items, "Sorceress", &components).ok()?;
     let bare = appearance.variants.iter().all(|v| v == "lit") && (!helm_on() || appearance.head.is_none());

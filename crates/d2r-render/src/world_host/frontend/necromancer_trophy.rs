@@ -56,11 +56,11 @@ fn grimoire_unit(items: &Items, gfx: &[u8; 11], worn: &[(String, String)]) -> Op
         return None;
     }
     let code = items.component_code(gfx[10]).ok()??;
-    let base = items.row(code).ok()?;
+    let base = items.component_row(code).ok()?;
     if base.type_code != "grim" || base.component != Some(10) {
         return None;
     }
-    items.unit_path(code).ok()
+    items.unit_path(&base.code).ok()
 }
 
 // The save component and the item's player animation attachment have
@@ -282,6 +282,27 @@ mod tests {
         let mut occupied = gfx;
         occupied[7] = 5;
         assert!(grimoire_unit(&items, &occupied, &[("waf".into(), "larm".into())]).is_none());
+    }
+
+    #[test]
+    fn warlock_grimoire_remote_fallback_resolves_recoded_alternategfx() {
+        let items = Items::from_texts(
+            "Code\tEquiv1\tEquiv2\ngrim\tshld\twarl\nshld\tarmo\t\n",
+            [
+                "code\ttype\n",
+                "code\ttype\tcomponent\talternategfx\ng01\tgrim\t10\twa2\n",
+                "code\ttype\n",
+            ],
+            "class\tbaseWClass\nWarlock\thth\n",
+            br#"[{"g01":{"asset":"grimoires/tome_book"}}]"#,
+        )
+        .unwrap();
+        let mut gfx = [0xff; 11];
+        gfx[10] = items.component_index("g01").unwrap();
+        assert_eq!(
+            grimoire_unit(&items, &gfx, &[]),
+            Some("data/hd/items/armor/grimoires/tome_book.json".into())
+        );
     }
 
     #[test]
