@@ -472,6 +472,80 @@
                             ]
                         },
                         {
+                            "type": "TableRowWidget", "name": "Row LegacyVideoOptions",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "LegacyVideoOptions",
+                                    "fields": { "text": "Legacy Video Options", "style": "$StyleSettingsTitle" },
+                                    "children": [
+                                        { "type": "ImageWidget", "name": "Divider", "fields": { "rect": "$OptionsDividerRect", "filename": "PauseMenu\\Divider" } }
+                                    ]
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row LegacyActive",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "LegacyActiveText", "fields": { "text": "Legacy Graphics Mode", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "LegacyActive",
+                                    "fields": {
+                                        "rect": "$OptionsToggleRect",
+                                        "sound": "cursor_menu_select_hd",
+                                        "focusIndicatorPadding": "$OptionsToggleFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsToggleFocusIndicatorFilename",
+                                        "filename": "Lobby\\CreateGame\\CreateGame_AdvancedCheckbox",
+                                        "optionId": "display.legacy_active",
+                                        "tooltipString": "Switch between HD and classic 2D Legacy graphics (also toggled in-game with G).",
+                                        "tooltipStyle": { "showAfterDelay": true }
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row LegacyWidescreen",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "LegacyWidescreenText", "fields": { "text": "Legacy Widescreen (16:9)", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "LegacyWidescreen",
+                                    "fields": {
+                                        "rect": "$OptionsToggleRect",
+                                        "sound": "cursor_menu_select_hd",
+                                        "focusIndicatorPadding": "$OptionsToggleFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsToggleFocusIndicatorFilename",
+                                        "filename": "Lobby\\CreateGame\\CreateGame_AdvancedCheckbox",
+                                        "optionId": "display.legacy_widescreen",
+                                        "tooltipString": "Expand classic 2D Legacy rendering to 16:9 widescreen instead of 4:3 pillarbox.",
+                                        "tooltipStyle": { "showAfterDelay": true }
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row LegacyResolution",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "LegacyResolutionText", "fields": { "text": "Legacy Resolution", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "CarouselWidget", "name": "LegacyResolution",
+                                    "fields": {
+                                        "rect": "$OptionsCarouselRect",
+                                        "focusIndicatorPadding": "$OptionsCarouselFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsCarouselFocusIndicatorFilename",
+                                        "states": ["640x480", "800x600"],
+                                        "values": ["640x480", "800x600"],
+                                        "optionId": "display.legacy_resolution",
+                                        "wrapAround": false,
+                                        "fontType": "8ptE",
+                                        "style": "$StyleSettingsCarousel",
+                                        "enabledColor": "$CarouselEnabledColor",
+                                        "disabledColor": "$CarouselDisabledColor",
+                                        "tooltipString": "Base classic 2D Legacy resolution height (expanded horizontally in 16:9 widescreen mode).",
+                                        "tooltipStyle": { "showAfterDelay": true }
+                                    }
+                                }
+                            ]
+                        },
+                        {
                             "type": "TableRowWidget", "name": "Row Recording",
                             "children": [
                                 {

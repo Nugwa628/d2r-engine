@@ -639,6 +639,7 @@ fn parse_env(id: &str, kind: Kind, raw: &str) -> Option<Value> {
         // OP8: D2R_PLAYERS is clamped to 1..8 like the game's /players (contract); other numbers out of range are refused
         Kind::Int { min, max } if id == gameplay::ids::OFFLINE_DIFFICULTY_SCALING => t.parse::<i64>().ok().map(|i| Value::from(i.clamp(min, max))),
         Kind::Int { .. } => t.parse::<i64>().ok().map(Value::from),
+        Kind::Bool if id == display::ids::LEGACY_WIDESCREEN => display::parse_legacy_aspect_env(t).map(Value::Bool),
         Kind::Bool if video::bool_alias(id, t).or(viewer::bool_alias(id, t)).is_some() => video::bool_alias(id, t).or(viewer::bool_alias(id, t)).map(Value::Bool),
         Kind::Bool | Kind::OptionalBool => match t.to_ascii_lowercase().as_str() {
             "1" | "true" | "on" | "yes" => Some(Value::Bool(true)),

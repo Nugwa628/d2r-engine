@@ -41,13 +41,43 @@ impl LegacyEmulation {
     }
 }
 
-/// Swapchain aspect presentation mode for the classic 4:3 framebuffer.
+/// Swapchain aspect presentation mode for the classic framebuffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LegacyAspectMode {
     /// Classic centered 4:3 image with black pillarbox/letterbox bars.
     Pillarbox4x3,
-    /// Stretch/fit directly across the full swapchain viewport.
+    /// Aspect-clamped (4:3..=16:9) widened viewport presented without stretching.
     WidescreenFit,
+}
+
+impl LegacyAspectMode {
+    /// Parses a case-insensitive `D2R_LEGACY_ASPECT` string into an aspect mode.
+    pub fn parse_env_value(s: &str) -> Option<Self> {
+        d2r_options::display::parse_legacy_aspect_env(s).map(|widescreen| {
+            if widescreen {
+                Self::WidescreenFit
+            } else {
+                Self::Pillarbox4x3
+            }
+        })
+    }
+
+    /// Reads `D2R_LEGACY_ASPECT` from the process environment if set and valid.
+    pub fn from_env() -> Option<Self> {
+        std::env::var(d2r_options::display::LEGACY_ASPECT_ENV)
+            .ok()
+            .as_deref()
+            .and_then(Self::parse_env_value)
+    }
+
+    /// Resolves the active aspect mode, preferring `D2R_LEGACY_ASPECT` over `widescreen`.
+    pub fn resolve(widescreen: bool) -> Self {
+        Self::from_env().unwrap_or(if widescreen {
+            Self::WidescreenFit
+        } else {
+            Self::Pillarbox4x3
+        })
+    }
 }
 
 /// Uniform block uploaded to the legacy presentation shader.
@@ -74,14 +104,9 @@ pub fn compute_present_uv(
     src_h: u32,
     dst_w: u32,
     dst_h: u32,
-    aspect: LegacyAspectMode,
+    _aspect: LegacyAspectMode,
 ) -> ([f32; 2], [f32; 2]) {
-    if aspect == LegacyAspectMode::WidescreenFit
-        || src_w == 0
-        || src_h == 0
-        || dst_w == 0
-        || dst_h == 0
-    {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return ([1.0, 1.0], [0.0, 0.0]);
     }
     let src_aspect = (src_w as f32) / (src_h as f32);
@@ -443,6 +468,9 @@ impl LegacyBlitPass {
             (width as usize) * (height as usize) * 4,
             "legacy RGBA buffer length mismatch"
         );
+        if width == 0 || height == 0 {
+            return;
+        }
         if self.tex_width != width || self.tex_height != height {
             let (texture, bind_group) = Self::create_texture_and_bg(
                 device,
@@ -520,12 +548,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compute_present_rect_matches_pillarbox_letterbox_and_widescreen() {
+    fn legacy_aspect_mode_parse_env_value() {
+        for s in [
+            "4x3",
+            "4:3",
+            "pillarbox",
+            "pillarbox4x3",
+            "off",
+            "false",
+            "0",
+            " 4X3 ",
+            " PILLARBOX4X3\t",
+            "False",
+        ] {
+            assert_eq!(
+                LegacyAspectMode::parse_env_value(s),
+                Some(LegacyAspectMode::Pillarbox4x3),
+                "expected Pillarbox4x3 for {s:?}"
+            );
+        }
+        for s in [
+            "widescreen",
+            "fit",
+            "16x9",
+            "16:9",
+            "stretch",
+            "on",
+            "true",
+            "1",
+            " 16:9 ",
+            "WideScreen",
+            "TRUE",
+        ] {
+            assert_eq!(
+                LegacyAspectMode::parse_env_value(s),
+                Some(LegacyAspectMode::WidescreenFit),
+                "expected WidescreenFit for {s:?}"
+            );
+        }
+        for s in ["", "   ", "auto", "21:9", "4:4", "2", "yes", "no"] {
+            assert_eq!(
+                LegacyAspectMode::parse_env_value(s),
+                None,
+                "expected None for {s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compute_present_rect_preserves_aspect_across_modes_and_ratios() {
         let r_pillar = compute_present_rect(800, 600, 1920, 1080, LegacyAspectMode::Pillarbox4x3);
         assert!((r_pillar[0] - 240.0).abs() < 1e-3);
         assert!(r_pillar[1].abs() < 1e-3);
         assert!((r_pillar[2] - 1440.0).abs() < 1e-3);
         assert!((r_pillar[3] - 1080.0).abs() < 1e-3);
+
+        let r_4x3_wide_mode =
+            compute_present_rect(800, 600, 1920, 1080, LegacyAspectMode::WidescreenFit);
+        assert_eq!(r_4x3_wide_mode, r_pillar);
 
         let r_letter = compute_present_rect(800, 600, 800, 900, LegacyAspectMode::Pillarbox4x3);
         assert!(r_letter[0].abs() < 1e-3);
@@ -533,8 +613,34 @@ mod tests {
         assert!((r_letter[2] - 800.0).abs() < 1e-3);
         assert!((r_letter[3] - 600.0).abs() < 1e-3);
 
-        let r_wide = compute_present_rect(1066, 600, 1920, 1080, LegacyAspectMode::WidescreenFit);
-        assert_eq!(r_wide, [0.0, 0.0, 1920.0, 1080.0]);
+        let cases = [
+            ((1066, 600), (1920, 1080), LegacyAspectMode::WidescreenFit),
+            ((853, 480), (1920, 1080), LegacyAspectMode::WidescreenFit),
+            ((960, 600), (1920, 1200), LegacyAspectMode::WidescreenFit),
+            ((1066, 600), (2560, 1080), LegacyAspectMode::WidescreenFit),
+            ((1066, 600), (3840, 1080), LegacyAspectMode::WidescreenFit),
+            ((1066, 600), (800, 900), LegacyAspectMode::WidescreenFit),
+            ((800, 600), (2560, 1080), LegacyAspectMode::Pillarbox4x3),
+        ];
+        for ((sw, sh), (dw, dh), mode) in cases {
+            let r = compute_present_rect(sw, sh, dw, dh, mode);
+            let src_aspect = sw as f32 / sh as f32;
+            let rect_aspect = r[2] / r[3];
+            assert!(
+                (rect_aspect - src_aspect).abs() < 1e-4,
+                "aspect mismatch for {sw}x{sh} -> {dw}x{dh} ({mode:?}): rect={r:?}"
+            );
+            assert!((r[0] + r[2] * 0.5 - dw as f32 * 0.5).abs() < 1e-3);
+            assert!((r[1] + r[3] * 0.5 - dh as f32 * 0.5).abs() < 1e-3);
+        }
+
+        let r_ultra = compute_present_rect(1066, 600, 2560, 1080, LegacyAspectMode::WidescreenFit);
+        assert!(r_ultra[0] > 300.0 && r_ultra[1].abs() < 1e-3);
+        assert!((r_ultra[2] - 1080.0 * (1066.0 / 600.0)).abs() < 1e-2);
+        assert!((r_ultra[3] - 1080.0).abs() < 1e-3);
+
+        let r_16x10 = compute_present_rect(960, 600, 1920, 1200, LegacyAspectMode::WidescreenFit);
+        assert_eq!(r_16x10, [0.0, 0.0, 1920.0, 1200.0]);
 
         assert_eq!(
             compute_present_rect(0, 600, 1920, 1080, LegacyAspectMode::Pillarbox4x3),

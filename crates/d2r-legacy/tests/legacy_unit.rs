@@ -633,6 +633,7 @@ fn legacy_renderer_depth_sort_shadows_roof_cutaway_lighting_and_blends() {
         lighting_quality: "high".into(),
         gamma: 155,
         contrast: 100,
+        ..LegacyVideoOptions::default()
     };
     let mut renderer = LegacyRenderer::new(LegacyRenderConfig::from_options(&opts));
     let frame_roof = renderer.render(&scene, &pl2, 0.0, 0.0);
@@ -680,10 +681,15 @@ fn legacy_blit_pillarbox_uv_and_emulation_modes() {
     assert!(0.0 * scale[0] + offset[0] < 0.0);
     assert!(1.0 * scale[0] + offset[0] > 1.0);
 
-    // WidescreenFit maps [0, 1] -> [0, 1] identically.
+    // WidescreenFit preserves exact src aspect without stretching.
     let (wscale, woff) = compute_present_uv(800, 600, 1920, 1080, LegacyAspectMode::WidescreenFit);
-    assert_eq!(wscale, [1.0, 1.0]);
-    assert_eq!(woff, [0.0, 0.0]);
+    assert_eq!(wscale, scale);
+    assert_eq!(woff, offset);
+
+    let (fit_scale, fit_off) =
+        compute_present_uv(960, 600, 1920, 1200, LegacyAspectMode::WidescreenFit);
+    assert_eq!(fit_scale, [1.0, 1.0]);
+    assert_eq!(fit_off, [0.0, 0.0]);
 }
 
 #[test]
@@ -701,8 +707,9 @@ fn legacy_cache_shares_immutable_arcs() {
 fn legacy_viewport_screen_world_roundtrip_both_aspects_and_resolutions() {
     use d2r_legacy::renderer::LegacyViewport;
 
-    for src in [(640, 480), (800, 600)] {
+    for res in [LegacyResolution::Res640x480, LegacyResolution::Res800x600] {
         for aspect in [LegacyAspectMode::Pillarbox4x3, LegacyAspectMode::WidescreenFit] {
+            let src = res.effective_size((1920, 1080), aspect);
             let vp = LegacyViewport::new(src, (1920, 1080), aspect, (120.0, 80.0));
             // Camera center always projects to swapchain center (960, 540).
             let (cx, cy) = vp.world_to_screen(120.0, 80.0);
@@ -875,12 +882,28 @@ fn legacy_resolution_effective_size_widescreen_and_pillarbox() {
 
     let wide_640 = LegacyResolution::Res640x480
         .effective_size((1920, 1080), LegacyAspectMode::WidescreenFit);
-    assert_eq!(wide_640, (854, 480));
-    assert_eq!(wide_640.0 % 2, 0);
+    assert_eq!(wide_640, (853, 480));
 
     let pillar_640 = LegacyResolution::Res640x480
         .effective_size((1920, 1080), LegacyAspectMode::Pillarbox4x3);
     assert_eq!(pillar_640, (640, 480));
+
+    assert_eq!(
+        LegacyResolution::Res800x600.effective_size((2560, 1080), LegacyAspectMode::WidescreenFit),
+        (1066, 600)
+    );
+    assert_eq!(
+        LegacyResolution::Res640x480.effective_size((2560, 1080), LegacyAspectMode::WidescreenFit),
+        (853, 480)
+    );
+    assert_eq!(
+        LegacyResolution::Res800x600.effective_size((1920, 1200), LegacyAspectMode::WidescreenFit),
+        (960, 600)
+    );
+    assert_eq!(
+        LegacyResolution::Res640x480.effective_size((1920, 1200), LegacyAspectMode::WidescreenFit),
+        (768, 480)
+    );
 
     assert_eq!(
         LegacyResolution::Res800x600.effective_size((0, 0), LegacyAspectMode::WidescreenFit),
@@ -923,7 +946,11 @@ fn legacy_viewport_ground_item_projection_pillarbox_and_widescreen() {
         LegacyAspectMode::WidescreenFit,
         camera,
     );
-    assert_eq!(vp_wide.present_rect(), [0.0, 0.0, 1920.0, 1080.0]);
+    let rect_wide = vp_wide.present_rect();
+    assert!(rect_wide[1].abs() < 1e-3);
+    assert!((rect_wide[3] - 1080.0).abs() < 1e-3);
+    assert!(((rect_wide[2] / rect_wide[3]) - (1066.0 / 600.0)).abs() < 1e-4);
+    assert!((rect_wide[0] + rect_wide[2] * 0.5 - 960.0).abs() < 1e-3);
     assert_eq!(vp_wide.logical_ref_size(), [1066.0, 600.0]);
 
     for vp in [vp_4x3, vp_wide] {

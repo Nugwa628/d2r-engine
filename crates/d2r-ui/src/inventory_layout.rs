@@ -337,9 +337,21 @@ impl PanelTransform {
             UiMode::Hd => Self::new(extent, anchor, root, panel_scale),
             UiMode::Classic { viewport, .. } => {
                 let scale = mode.scale();
+                // Re-anchor centered classic side panels to outer edges on widescreen viewports without moving bottom HUD or centered modals.
+                let anchor_x = if (anchor[0] - 0.5).abs() < 1e-3 && (anchor[1] - 0.5).abs() < 1e-3 {
+                    if root.x < 0.0 && root.x + root.w <= 1e-3 {
+                        mode.classic_left_panel_anchor_x()
+                    } else if root.x >= 0.0 && root.w <= 360.0 {
+                        mode.classic_right_panel_anchor_x()
+                    } else {
+                        anchor[0]
+                    }
+                } else {
+                    anchor[0]
+                };
                 Self {
                     origin: [
-                        viewport.x + anchor[0] * viewport.w + root.x * scale,
+                        viewport.x + anchor_x * viewport.w + root.x * scale,
                         viewport.y + anchor[1] * viewport.h + root.y * scale,
                     ],
                     scale: scale * panel_scale,
@@ -1155,5 +1167,51 @@ mod tests {
         assert_eq!((gloves.background.as_deref(), gloves.background_frame), (Some("PANEL\\inv_helm_glove"), 0));
         let orig = InventoryLayout::load_for(&assets, Variant::Classic, mode).expect("classic original inventory layout");
         assert!(orig.swap.is_none(), "original layout has no weapon swap overlays");
+    }
+
+    #[test]
+    fn classic_widescreen_anchors_side_panels_to_edges_and_keeps_hud_and_modals_centered() {
+        use crate::draw::Rect;
+
+        let left_rect = LRect { x: -320., y: -240., w: 320., h: 432. };
+        let right_rect = LRect { x: 0., y: -240., w: 320., h: 432. };
+        let skill_tree_rect = LRect { x: 0., y: 0., w: 0., h: 0. };
+        let hud_rect = LRect { x: -400., y: -104., w: 800., h: 104. };
+        let modal_rect = LRect { x: -200., y: -150., w: 400., h: 300. };
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-2, "{a} vs {b}");
+
+        let cases = [
+            ([800., 600.], 80., 400., 0.),
+            ([1066., 600.], 80., 666., 266.),
+            ([960., 600.], 80., 560., 160.),
+            ([640., 480.], 0., 320., 0.),
+            ([853., 480.], 0., 533., 213.),
+        ];
+        for (ref_size, want_left_x, want_right_x, want_gap) in cases {
+            let vp = Rect::new(0., 0., ref_size[0], ref_size[1]);
+            let mode = UiMode::classic(vp, ref_size);
+
+            let left = PanelTransform::new_in_mode(mode, ref_size, [0.5, 0.5], left_rect, 1.)
+                .rect(LRect { x: 0., y: 0., w: 320., h: 432. });
+            let right = PanelTransform::new_in_mode(mode, ref_size, [0.5, 0.5], right_rect, 1.)
+                .rect(LRect { x: 0., y: 0., w: 320., h: 432. });
+            let skill = PanelTransform::new_in_mode(mode, ref_size, [0.5, 0.5], skill_tree_rect, 1.)
+                .rect(LRect { x: 0., y: -240., w: 320., h: 432. });
+            near(left.x, want_left_x);
+            near(left.right(), want_left_x + 320.);
+            near(right.x, want_right_x);
+            near(right.right(), want_right_x + 320.);
+            near(skill.x, want_right_x);
+            near(skill.y, right.y);
+            near(right.x - left.right(), want_gap);
+
+            let hud = PanelTransform::new_in_mode(mode, ref_size, [0.5, 1.0], hud_rect, 1.)
+                .rect(LRect { x: 0., y: 0., w: 800., h: 104. });
+            near(hud.x, ref_size[0] * 0.5 - 400.);
+
+            let modal = PanelTransform::new_in_mode(mode, ref_size, [0.5, 0.5], modal_rect, 1.)
+                .rect(LRect { x: 0., y: 0., w: 400., h: 300. });
+            near(modal.x, ref_size[0] * 0.5 - 200.);
+        }
     }
 }

@@ -67,7 +67,7 @@
 
 use serde_json::Value;
 
-use crate::assets::Sheet;
+use crate::assets::{Sheet, UiMode};
 use crate::draw::Rect;
 use crate::jsonc::{self, Profile};
 use crate::ui::{Ui, id};
@@ -231,6 +231,54 @@ impl BeltLayout {
         })
     }
 
+    pub fn from_layout_for_mode(hud: &Value, profile: &Profile, mode: UiMode) -> Option<Self> {
+        match mode {
+            UiMode::Hd => Self::from_layout(hud, profile),
+            UiMode::Classic { .. } => {
+                let panel = crate::playtest_hud::Panel::from_layout_for_mode(hud, mode)?;
+                let middle_node = jsonc::find(hud, "Middle");
+                let middle_w = middle_node
+                    .and_then(|n| n.get("fields"))
+                    .map(|f| jsonc::rect_of(profile.resolve(f).get("rect")).w)
+                    .filter(|w| *w > 0.)
+                    .unwrap_or(310.);
+                let middle_x = if middle_node.is_some() { (panel.rect.w - middle_w) * 0.5 } else { 0. };
+                let belt_node = middle_node
+                    .and_then(|m| jsonc::find(m, "Belt"))
+                    .or_else(|| jsonc::find(hud, "Belt"))?;
+                let belt = belt_node.get("fields").map(|f| profile.resolve(f))?;
+                let cell_size = xy(&belt, "cellSize");
+                if cell_size[0] <= 0. || cell_size[1] <= 0. {
+                    return None;
+                }
+                let belt_local = rect_xy(&belt);
+                let belt_pos = [middle_x + belt_local[0], belt_local[1]];
+                let arrow = jsonc::fields(hud, profile, "BeltPopupArrow").unwrap_or(Value::Null);
+                let arrow_pos = if arrow.is_null() { belt_pos } else { rect_xy(&arrow) };
+                Some(BeltLayout {
+                    anchor: panel.anchor,
+                    panel: [panel.rect.x, panel.rect.y],
+                    arrow: arrow_pos,
+                    belt: belt_pos,
+                    cell_offset: xy(&belt, "cellOffsetInRow"),
+                    item_offset: xy(&belt, "itemOffsetInCell"),
+                    cell_padding: xy(&belt, "cellPadding"),
+                    cell_size,
+                })
+            }
+        }
+    }
+
+    pub fn for_ui(ui: &Ui<'_>) -> Option<Self> {
+        match ui.mode {
+            UiMode::Hd => Self::cached_from_assets(ui.assets),
+            UiMode::Classic { .. } => {
+                let hud = ui.assets.layout(crate::playtest_hud::Panel::HUD_PANEL_CLASSIC);
+                Self::from_layout_for_mode(&hud, ui.assets.profile_for(ui.mode), ui.mode)
+            }
+        }
+    }
+
     /// Height of one popped row: `cellSize.y + cellPadding.y`.
     pub fn row_pitch(&self) -> f32 {
         self.cell_size[1] + self.cell_padding[1]
@@ -249,19 +297,35 @@ impl BeltLayout {
         [x, o[1] + self.cell_offset[1], self.cell_size[0], self.cell_size[1]]
     }
 
-    /// Screen rectangle used for drawing and hitting both the HUD row and popped rows.
-    pub fn cell_rect(&self, ui: &Ui<'_>, slot: u8) -> Rect {
+    pub(crate) fn cell_rect_raw(&self, ui: &Ui<'_>, slot: u8) -> Rect {
         let o = origin(ui, self);
         let [x, y, w, h] = self.cell(slot);
         Rect::new(o[0] + ui.px(x), o[1] + ui.px(y), ui.px(w), ui.px(h))
     }
 
+    /// Screen rectangle used for drawing and hitting both the HUD row and popped rows.
+    pub fn cell_rect(&self, ui: &Ui<'_>, slot: u8) -> Rect {
+        // Callers with a cached HD layout still get classic HUD geometry when rendering in Classic mode.
+        if ui.mode.is_classic()
+            && let Some(classic) = Self::for_ui(ui)
+        {
+            return classic.cell_rect_raw(ui, slot);
+        }
+        self.cell_rect_raw(ui, slot)
+    }
+
     /// The installed in-cell offset, with the original sprite frame's native extent.
     pub(crate) fn item_rect(&self, ui: &Ui<'_>, cell: Rect, sheet: &Sheet) -> Rect {
-        Rect::new(
-            cell.x + ui.px(self.item_offset[0]), cell.y + ui.px(self.item_offset[1]),
-            ui.px(sheet.frame_w as f32), ui.px(sheet.h as f32),
-        )
+        let (fw, fh) = sheet.frame_size(0);
+        let (mut w, mut h) = (ui.px(fw as f32), ui.px(fh as f32));
+        if ui.mode.is_classic() && w > 0. && h > 0. {
+            let max_w = (cell.w - ui.px(self.item_offset[0])).max(1.);
+            let max_h = (cell.h - ui.px(self.item_offset[1])).max(1.);
+            let fit = (max_w / w).min(max_h / h).min(1.0);
+            w *= fit;
+            h *= fit;
+        }
+        Rect::new(cell.x + ui.px(self.item_offset[0]), cell.y + ui.px(self.item_offset[1]), w, h)
     }
 
     /// HYPOTHESIS (module note): top-left of the cap above `rows` belt rows. The cap rests on the top row as the
@@ -298,12 +362,26 @@ impl BeltPanel {
         if !self.open || rows < 2 {
             return None;
         }
-        let hud = ui.assets.layout(HUD_PANEL);
-        let l = BeltLayout::from_layout(&hud, &ui.assets.profile)?;
-        let row = ui.sheet_px(&popped_file(&hud, &ui.assets.profile, "poppedRowFilename")?);
-        let cap = ui.sheet_px(&popped_file(&hud, &ui.assets.profile, "poppedCapFilename")?);
-        let arrow = ui.sheet_px(&arrow_file(&hud, &ui.assets.profile)?);
+        let hud = ui.assets.layout(crate::playtest_hud::Panel::layout_file_for(ui.mode));
+        let profile = ui.assets.profile_for(ui.mode);
+        let l = BeltLayout::from_layout_for_mode(&hud, profile, ui.mode)?;
         let o = origin(ui, &l);
+        if ui.mode.is_classic() {
+            let row_px = popped_file(&hud, profile, "poppedRowFilename")
+                .map(|f| ui.sheet_px(&f))
+                .filter(|s| s[0] > 0. && s[1] > 0.);
+            let row_w = row_px.map_or_else(
+                || ui.px(l.cell_offset[0] * 2. + f32::from(COLUMNS) * l.cell_size[0] + f32::from(COLUMNS - 1) * l.cell_padding[0]),
+                |s| s[0],
+            );
+            let row_h = row_px.map_or_else(|| l.row_pitch(), |s| (s[1] / ui.scale).max(l.row_pitch()));
+            let top_y = l.row_origin(rows - 1)[1];
+            let bottom_y = l.row_origin(1)[1] + row_h;
+            return Some(Rect::new(o[0] + ui.px(l.belt[0]), o[1] + ui.px(top_y), row_w, ui.px(bottom_y - top_y)));
+        }
+        let row = ui.sheet_px(&popped_file(&hud, profile, "poppedRowFilename")?);
+        let cap = ui.sheet_px(&popped_file(&hud, profile, "poppedCapFilename")?);
+        let arrow = ui.sheet_px(&arrow_file(&hud, profile)?);
         let top = l.cap_origin(rows, arrow[1] / ui.scale, cap[1] / ui.scale);
         let bottom = l.row_origin(1)[1] + row[1] / ui.scale;
         let w = row[0].max(cap[0]);
@@ -318,9 +396,9 @@ impl BeltPanel {
             return None;
         }
         let assets = ui.assets;
-        let hud = assets.layout(HUD_PANEL);
-        let profile = &assets.profile;
-        let l = BeltLayout::from_layout(&hud, profile)?;
+        let hud = assets.layout(crate::playtest_hud::Panel::layout_file_for(ui.mode));
+        let profile = assets.profile_for(ui.mode);
+        let l = BeltLayout::from_layout_for_mode(&hud, profile, ui.mode)?;
         let row_sheet = popped_file(&hud, profile, "poppedRowFilename").and_then(|f| ui.sheet(&f));
         let cap_sheet = popped_file(&hud, profile, "poppedCapFilename").and_then(|f| ui.sheet(&f));
         let arrow_sheet = arrow_file(&hud, profile).and_then(|f| ui.sheet(&f));
@@ -331,17 +409,24 @@ impl BeltPanel {
         for row in 1..rows {
             if let Some(s) = &row_sheet {
                 let p = at(l.row_origin(row));
-                ui.image_in(s, 0, Rect::new(p[0], p[1], ui.px(s.frame_w as f32), ui.px(s.h as f32)), [1.; 4]);
+                let (fw, fh) = s.frame_size(0);
+                ui.image_in(s, 0, Rect::new(p[0], p[1], ui.px(fw as f32), ui.px(fh as f32)), [1.; 4]);
             }
             for column in 0..COLUMNS {
                 let slot = column + row * COLUMNS;
-                let cell = l.cell_rect(ui, slot);
+                let cell = l.cell_rect_raw(ui, slot);
                 let item = state.item(slot);
                 let key = slot.to_string();
                 if ui.interact(id(&["belt_panel", key.as_str()]), cell, true).clicked {
                     event = Some(BeltEvent::Cell { slot, item_id: item.map(|i| i.id) });
                 }
-                if let Some(s) = item.and_then(|i| i.icon).and_then(|n| ui.sheet(n)) {
+                if let Some(s) = item.and_then(|i| i.icon).and_then(|n| {
+                    if ui.mode.is_classic() {
+                        ui.item_icon(n).or_else(|| ui.sheet(n))
+                    } else {
+                        ui.sheet(n)
+                    }
+                }) {
                     ui.image_in(&s, 0, l.item_rect(ui, cell, &s), [1.; 4]);
                 }
             }
@@ -349,7 +434,8 @@ impl BeltPanel {
         // The cap's place follows the arrow sprite's height (module note); without the arrow there is no cap.
         if let (Some(s), Some(a)) = (&cap_sheet, &arrow_sheet) {
             let p = at(l.cap_origin(rows, a.h as f32, s.h as f32));
-            ui.image_in(s, 0, Rect::new(p[0], p[1], ui.px(s.frame_w as f32), ui.px(s.h as f32)), [1.; 4]);
+            let (fw, fh) = s.frame_size(0);
+            ui.image_in(s, 0, Rect::new(p[0], p[1], ui.px(fw as f32), ui.px(fh as f32)), [1.; 4]);
         }
         event
     }
@@ -371,3 +457,172 @@ fn arrow_file(hud: &Value, profile: &Profile) -> Option<String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod classic_tests {
+    use super::*;
+    use crate::assets::{Assets, Sheet};
+    use crate::draw::Tex;
+    use crate::playtest_hud::{Icon, LowerHud, Panel, draw_lower};
+    use crate::text::Fonts;
+    use crate::ui::{Input, UiState};
+    use serde_json::json;
+
+    fn classic_belt_assets() -> Assets {
+        let hd_profile = Profile::from_value(json!({ "ItemCellSize": { "x": 98, "y": 98 } }));
+        let mut assets = Assets::synthetic(hd_profile, vec![crate::search_list::test_support::box_font()], Default::default());
+        assets.profile_sd = Profile::from_value(json!({ "ItemCellSize": { "x": 29, "y": 29 } }));
+        assets.insert_layout(
+            HUD_PANEL,
+            json!({
+                "name": "HUDPanel",
+                "fields": { "anchor": { "x": 0.5, "y": 1 }, "rect": { "x": -1454, "y": -412 } },
+                "children": [
+                    {
+                        "name": "Belt",
+                        "fields": {
+                            "rect": { "x": 1704, "y": 278 },
+                            "cellOffsetInRow": { "x": 12, "y": 6 },
+                            "itemOffsetInCell": { "x": 1, "y": 1 },
+                            "cellPadding": { "x": 27, "y": 15 },
+                            "cellSize": "$ItemCellSize"
+                        }
+                    },
+                    { "name": "BeltPopupArrow", "fields": { "rect": { "x": 1695, "y": 253 } } }
+                ]
+            }),
+        );
+        assets.insert_layout(
+            Panel::HUD_PANEL_CLASSIC,
+            json!({
+                "type": "SDHeadsUpPanel",
+                "name": "HUDPanel",
+                "fields": { "anchor": { "x": 0.5, "y": 1 }, "rect": { "y": -104, "height": 104 } },
+                "children": [{
+                    "type": "Widget",
+                    "name": "Middle",
+                    "fields": { "rect": { "width": 310, "height": 104 } },
+                    "children": [{
+                        "type": "BeltWidget",
+                        "name": "Belt",
+                        "fields": {
+                            "rect": { "x": 176, "y": 63 },
+                            "poppedRowFilename": "PANEL/ctrlpnl_popbelt",
+                            "cellOffsetInRow": { "x": 1, "y": 2 },
+                            "itemOffsetInCell": { "x": 1, "y": 1 },
+                            "cellPadding": { "x": 2, "y": 3 },
+                            "cellSize": "$ItemCellSize"
+                        }
+                    }]
+                }]
+            }),
+        );
+        let classic = UiMode::classic(Rect::new(0., 0., 800., 600.), [800., 600.]);
+        assets.insert_sheet_for(classic, "PANEL/ctrlpnl_popbelt", Sheet::solid("ctrlpnl_popbelt", 124, 32, 1, [90, 90, 90, 255]));
+        assets.insert_sheet_for(classic, "data/global/items/invhp1", Sheet::solid("invhp1", 28, 28, 1, [220, 40, 40, 255]));
+        assets
+    }
+
+    #[test]
+    fn classic_belt_cell_rects_match_lower_hud_across_4x3_and_16x9_modes() {
+        let assets = classic_belt_assets();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let hd_layout = BeltLayout::cached_from_assets(&assets).expect("cached HD belt layout");
+        let input = Input { cursor: [-1., -1.], ..Default::default() };
+
+        let cases = [
+            ([800u32, 600], [800.0f32, 600.], 800.0f32, 0.0f32, 496.0f32),
+            ([1066, 600], [1066., 600.], 800., 133., 496.),
+            ([640, 480], [640., 480.], 640., 0., 376.),
+            ([853, 480], [853., 480.], 640., 106.5, 376.),
+        ];
+
+        for ([w, h], ref_size, bar_w, bar_x, bar_y) in cases {
+            let mode = UiMode::classic(Rect::new(0., 0., w as f32, h as f32), ref_size);
+            let middle_x = (bar_w - 310.) * 0.5;
+            let mut st = UiState::default();
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, w, h).with_mode(mode);
+
+            let classic_layout = BeltLayout::for_ui(&ui).expect("classic belt layout");
+            assert_eq!(classic_layout.row_pitch(), 32.);
+
+            for col in 0..COLUMNS {
+                let want = Rect::new(bar_x + middle_x + 177. + f32::from(col) * 31., bar_y + 65., 29., 29.);
+                assert_eq!(classic_layout.cell_rect(&ui, col), want, "{w}x{h} col {col}");
+                // HD-cached BeltLayout::cell_rect resolves classic geometry in Classic mode.
+                assert_eq!(hd_layout.cell_rect(&ui, col), want, "{w}x{h} HD->classic col {col}");
+            }
+
+            // Popped rows 1..3 stack cleanly upward by row_pitch = 32 classic px.
+            for row in 1..4u8 {
+                let slot = row * COLUMNS;
+                let cell = hd_layout.cell_rect(&ui, slot);
+                let base = hd_layout.cell_rect(&ui, 0);
+                assert_eq!(cell, Rect::new(base.x, base.y - f32::from(row) * 32., 29., 29.), "{w}x{h} row {row}");
+            }
+
+            // Rendered bottom-row belt items in draw_lower match BeltLayout::cell_rect exactly.
+            let icon = Some(Icon { sheet: "data/global/items/invhp1.dc6", frame: 0 });
+            let lower = LowerHud { belt: [icon; 4], ..Default::default() };
+            let _ = draw_lower(&mut ui, &lower);
+            let (list, _, _) = ui.finish();
+            let item_quads: Vec<_> = list
+                .quads
+                .iter()
+                .filter(|q| matches!(&q.tex, Tex::Sheet(s) if s.name == "invhp1"))
+                .collect();
+            assert_eq!(item_quads.len(), 4, "{w}x{h}");
+            let mut st2 = UiState::default();
+            let ui2 = Ui::new(&assets, &mut fonts, &input, &mut st2, w, h).with_mode(mode);
+            for col in 0..COLUMNS {
+                let cell = hd_layout.cell_rect(&ui2, col);
+                let dst = item_quads[usize::from(col)].dst;
+                assert_eq!(dst, [cell.x + 1., cell.y + 1., 28., 28.], "{w}x{h} lower HUD item col {col}");
+            }
+        }
+    }
+
+    #[test]
+    fn classic_popped_belt_draws_bounds_and_hit_tests_in_1066x600_and_853x480() {
+        let assets = classic_belt_assets();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let items = [
+            BeltItem { id: 10, slot: 4, icon: Some("data/global/items/invhp1.dc6"), label: "Potion" },
+            BeltItem { id: 11, slot: 15, icon: Some("data/global/items/invhp1.dc6"), label: "Potion" },
+        ];
+        let state = BeltState { boxes: Some(16), items: &items };
+
+        for ([w, h], ref_size) in [([1066u32, 600], [1066.0f32, 600.]), ([853, 480], [853., 480.])] {
+            let mode = UiMode::classic(Rect::new(0., 0., w as f32, h as f32), ref_size);
+            let mut panel = BeltPanel { open: true };
+            let idle = Input { cursor: [-1., -1.], ..Default::default() };
+            let mut st = UiState::default();
+            let mut ui = Ui::new(&assets, &mut fonts, &idle, &mut st, w, h).with_mode(mode);
+
+            let layout = BeltLayout::for_ui(&ui).expect("classic belt layout");
+            let bounds = panel.bounds(&ui, &state).expect("classic popped belt bounds");
+            let slot4 = layout.cell_rect(&ui, 4);
+            let slot15 = layout.cell_rect(&ui, 15);
+            assert!(bounds.contains(slot4.center()), "{w}x{h}: bounds {bounds:?} must contain slot 4 {slot4:?}");
+            assert!(bounds.contains(slot15.center()), "{w}x{h}: bounds {bounds:?} must contain slot 15 {slot15:?}");
+            assert!(!bounds.contains([20., h as f32 - 30.]), "left wing must stay outside popped belt bounds");
+            assert!(!bounds.contains([w as f32 - 20., h as f32 - 30.]), "right wing must stay outside popped belt bounds");
+
+            assert_eq!(panel.draw(&mut ui, &state), None);
+            let (list, _, _) = ui.finish();
+            assert_eq!(list.quads.iter().filter(|q| matches!(&q.tex, Tex::Sheet(s) if s.name == "ctrlpnl_popbelt")).count(), 3);
+            assert_eq!(list.quads.iter().filter(|q| matches!(&q.tex, Tex::Sheet(s) if s.name == "invhp1")).count(), 2);
+
+            let click_at = slot15.center();
+            let mut cs = UiState::default();
+            let press = Input { cursor: click_at, down: true, pressed: true, ..Default::default() };
+            let mut ui_p = Ui::new(&assets, &mut fonts, &press, &mut cs, w, h).with_mode(mode);
+            assert_eq!(panel.draw(&mut ui_p, &state), None);
+            drop(ui_p);
+            let release = Input { cursor: click_at, released: true, ..Default::default() };
+            let mut ui_r = Ui::new(&assets, &mut fonts, &release, &mut cs, w, h).with_mode(mode);
+            assert_eq!(panel.draw(&mut ui_r, &state), Some(BeltEvent::Cell { slot: 15, item_id: Some(11) }));
+            drop(ui_r);
+        }
+    }
+}

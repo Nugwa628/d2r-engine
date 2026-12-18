@@ -43,12 +43,21 @@ impl LegacyResolution {
     /// Returns the effective classic framebuffer size for `dst_size` and `aspect`.
     pub fn effective_size(self, dst_size: (u32, u32), aspect: LegacyAspectMode) -> (u32, u32) {
         let (base_w, base_h) = self.dimensions();
-        if aspect == LegacyAspectMode::Pillarbox4x3 || dst_size.0 == 0 || dst_size.1 == 0 {
+        let (dst_w, dst_h) = dst_size;
+        if aspect == LegacyAspectMode::Pillarbox4x3 || dst_w == 0 || dst_h == 0 {
             return (base_w, base_h);
         }
-        let dst_aspect = (dst_size.0 as f32) / (dst_size.1 as f32);
-        let even_w = ((base_h as f32 * dst_aspect * 0.5).round() as u32).saturating_mul(2);
-        (even_w.clamp(base_w, 1920), base_h)
+        let max_w = (base_h * 16) / 9;
+        let dw = u64::from(dst_w);
+        let dh = u64::from(dst_h);
+        let width = if dw * 9 >= dh * 16 {
+            max_w
+        } else if dw * 3 <= dh * 4 {
+            base_w
+        } else {
+            ((u64::from(base_h) * dw) / dh) as u32
+        };
+        (width.clamp(base_w, max_w), base_h)
     }
 }
 
@@ -665,11 +674,13 @@ impl LegacyTileMap {
         let half_w = (width as f32) * 0.5;
         let half_h = (height as f32) * 0.5;
         let (cam_ix, cam_iy) = iso_project(cam_x, cam_y);
+        // Extend bottom probe past ScreenSizeY so tall/offset bottom-edge tiles never clip beside the 800px panel.
+        const BOTTOM_CULL_PAD_PX: f32 = 40.0;
         let corners = [
             (cam_ix - half_w, cam_iy - half_h),
             (cam_ix + half_w, cam_iy - half_h),
-            (cam_ix - half_w, cam_iy + half_h),
-            (cam_ix + half_w, cam_iy + half_h),
+            (cam_ix - half_w, cam_iy + half_h + BOTTOM_CULL_PAD_PX),
+            (cam_ix + half_w, cam_iy + half_h + BOTTOM_CULL_PAD_PX),
         ];
         let mut min_sx = f32::INFINITY;
         let mut max_sx = f32::NEG_INFINITY;
@@ -823,23 +834,7 @@ impl LegacyViewport {
 
     /// Returns the logical classic UI reference dimensions `[w, h]` for this viewport.
     pub fn logical_ref_size(&self) -> [f32; 2] {
-        let src_w = self.src_size.0 as f32;
-        let src_h = self.src_size.1 as f32;
-        if self.aspect == LegacyAspectMode::Pillarbox4x3
-            || self.src_size.0 == 0
-            || self.src_size.1 == 0
-            || self.dst_size.0 == 0
-            || self.dst_size.1 == 0
-        {
-            return [src_w, src_h];
-        }
-        let src_aspect = src_w / src_h;
-        let dst_aspect = (self.dst_size.0 as f32) / (self.dst_size.1 as f32);
-        if (src_aspect - dst_aspect).abs() <= 0.02 {
-            [src_w, src_h]
-        } else {
-            [(src_h * dst_aspect).max(src_w), src_h]
-        }
+        [self.src_size.0 as f32, self.src_size.1 as f32]
     }
 
     /// Maps an output swapchain pixel `(dst_x, dst_y)` to classic framebuffer pixels `(src_x, src_y)`.
@@ -2453,36 +2448,52 @@ mod tests {
 
     #[test]
     fn effective_size_preserves_4x3_pillarbox_and_widens_widescreen() {
-        assert_eq!(
-            LegacyResolution::Res800x600.effective_size((1920, 1080), LegacyAspectMode::Pillarbox4x3),
-            (800, 600)
-        );
-        assert_eq!(
-            LegacyResolution::Res640x480.effective_size((1920, 1080), LegacyAspectMode::Pillarbox4x3),
-            (640, 480)
-        );
-        let wide_800 =
-            LegacyResolution::Res800x600.effective_size((1920, 1080), LegacyAspectMode::WidescreenFit);
-        assert_eq!(wide_800, (1066, 600));
-        assert_eq!(wide_800.0 % 2, 0);
+        for dst in [(1920, 1080), (1280, 720), (800, 450), (2560, 1080), (3840, 1080)] {
+            assert_eq!(
+                LegacyResolution::Res800x600.effective_size(dst, LegacyAspectMode::Pillarbox4x3),
+                (800, 600)
+            );
+            assert_eq!(
+                LegacyResolution::Res640x480.effective_size(dst, LegacyAspectMode::Pillarbox4x3),
+                (640, 480)
+            );
+            assert_eq!(
+                LegacyResolution::Res800x600.effective_size(dst, LegacyAspectMode::WidescreenFit),
+                (1066, 600),
+                "800x600 at {dst:?}"
+            );
+            assert_eq!(
+                LegacyResolution::Res640x480.effective_size(dst, LegacyAspectMode::WidescreenFit),
+                (853, 480),
+                "640x480 at {dst:?}"
+            );
+        }
 
-        let wide_640 =
-            LegacyResolution::Res640x480.effective_size((1920, 1080), LegacyAspectMode::WidescreenFit);
-        assert_eq!(wide_640, (854, 480));
-        assert_eq!(wide_640.0 % 2, 0);
+        for dst in [(1920, 1200), (1600, 1000)] {
+            assert_eq!(
+                LegacyResolution::Res800x600.effective_size(dst, LegacyAspectMode::WidescreenFit),
+                (960, 600),
+                "800x600 16:10 at {dst:?}"
+            );
+            assert_eq!(
+                LegacyResolution::Res640x480.effective_size(dst, LegacyAspectMode::WidescreenFit),
+                (768, 480),
+                "640x480 16:10 at {dst:?}"
+            );
+        }
 
-        assert_eq!(
-            LegacyResolution::Res800x600.effective_size((1080, 1920), LegacyAspectMode::WidescreenFit),
-            (800, 600)
-        );
-        assert_eq!(
-            LegacyResolution::Res800x600.effective_size((1920, 0), LegacyAspectMode::WidescreenFit),
-            (800, 600)
-        );
-        assert_eq!(
-            LegacyResolution::Res800x600.effective_size((3840, 1080), LegacyAspectMode::WidescreenFit),
-            (1920, 600)
-        );
+        for dst in [(1024, 768), (800, 600), (1080, 1920), (1920, 0), (0, 1080)] {
+            assert_eq!(
+                LegacyResolution::Res800x600.effective_size(dst, LegacyAspectMode::WidescreenFit),
+                (800, 600),
+                "800x600 narrow/zero at {dst:?}"
+            );
+            assert_eq!(
+                LegacyResolution::Res640x480.effective_size(dst, LegacyAspectMode::WidescreenFit),
+                (640, 480),
+                "640x480 narrow/zero at {dst:?}"
+            );
+        }
 
         let mut renderer = LegacyRenderer::new(LegacyRenderConfig::default());
         assert_eq!(renderer.dimensions(), (800, 600));
@@ -2497,6 +2508,15 @@ mod tests {
         cfg.gamma = 140;
         renderer.set_config(cfg);
         assert_eq!(renderer.dimensions(), (1066, 600));
+
+        cfg.resolution = LegacyResolution::Res640x480;
+        renderer.set_config(cfg);
+        assert_eq!(
+            renderer.set_effective_resolution((1920, 1080), LegacyAspectMode::WidescreenFit),
+            (853, 480)
+        );
+        assert_eq!(renderer.dimensions(), (853, 480));
+        assert_eq!(renderer.frame().rgba.len(), 853 * 480 * 4);
     }
 
     #[test]
@@ -2515,30 +2535,44 @@ mod tests {
         assert_eq!(vp_4x3.logical_ref_size(), [800.0, 600.0]);
         assert!(vp_4x3.screen_to_legacy_px(100.0, 540.0).is_none());
 
-        let wide_src = LegacyResolution::Res800x600
-            .effective_size((1920, 1080), LegacyAspectMode::WidescreenFit);
-        let vp_wide = LegacyViewport::new(
-            wide_src,
+        let vp_1066 = LegacyViewport::new(
+            LegacyResolution::Res800x600.effective_size((1920, 1080), LegacyAspectMode::WidescreenFit),
             (1920, 1080),
             LegacyAspectMode::WidescreenFit,
             (100.0, 50.0),
         );
-        assert_eq!(vp_wide.present_rect(), [0.0, 0.0, 1920.0, 1080.0]);
-        assert_eq!(vp_wide.logical_ref_size(), [1066.0, 600.0]);
-
-        let vp_unwidened = LegacyViewport::new(
-            (800, 600),
+        let vp_853 = LegacyViewport::new(
+            LegacyResolution::Res640x480.effective_size((1920, 1080), LegacyAspectMode::WidescreenFit),
             (1920, 1080),
             LegacyAspectMode::WidescreenFit,
             (100.0, 50.0),
         );
-        let lref = vp_unwidened.logical_ref_size();
-        assert!((lref[0] - (600.0 * 16.0 / 9.0)).abs() < 1e-2);
-        assert_eq!(lref[1], 600.0);
+        let vp_960 = LegacyViewport::new(
+            LegacyResolution::Res800x600.effective_size((1920, 1200), LegacyAspectMode::WidescreenFit),
+            (1920, 1200),
+            LegacyAspectMode::WidescreenFit,
+            (100.0, 50.0),
+        );
+        let vp_ultrawide = LegacyViewport::new(
+            LegacyResolution::Res800x600.effective_size((2560, 1080), LegacyAspectMode::WidescreenFit),
+            (2560, 1080),
+            LegacyAspectMode::WidescreenFit,
+            (100.0, 50.0),
+        );
+        let rect_ultra = vp_ultrawide.present_rect();
+        assert!(rect_ultra[0] > 300.0 && rect_ultra[1].abs() < 1e-3);
+        assert!(vp_ultrawide.screen_to_legacy_px(100.0, 540.0).is_none());
+        assert_eq!(vp_960.present_rect(), [0.0, 0.0, 1920.0, 1200.0]);
 
-        for vp in [vp_4x3, vp_wide] {
+        for vp in [vp_4x3, vp_1066, vp_853, vp_960, vp_ultrawide] {
+            let rect = vp.present_rect();
+            let src_aspect = vp.src_size.0 as f32 / vp.src_size.1 as f32;
+            assert!(((rect[2] / rect[3]) - src_aspect).abs() < 1e-4);
+            assert_eq!(vp.logical_ref_size(), [vp.src_size.0 as f32, vp.src_size.1 as f32]);
+
             let (cx, cy) = vp.world_to_screen(100.0, 50.0);
-            assert!((cx - 960.0).abs() < 1e-3 && (cy - 540.0).abs() < 1e-3);
+            assert!((cx - vp.dst_size.0 as f32 * 0.5).abs() < 1e-3);
+            assert!((cy - vp.dst_size.1 as f32 * 0.5).abs() < 1e-3);
             for (wx, wy) in [(100.0, 50.0), (108.5, 46.25), (92.0, 55.5)] {
                 let (sx, sy) = vp.world_to_screen(wx, wy);
                 let (rwx, rwy) = vp.screen_to_world(sx, sy).expect("in viewport");
@@ -2548,8 +2582,145 @@ mod tests {
                 assert!((rsx - sx).abs() < 1e-3 && (rsy - sy).abs() < 1e-3);
             }
             let box_rect = vp.world_box_to_screen(100.0, 50.0, [-10, -20, 10, 0]);
-            assert!((box_rect[2] - box_rect[3]).abs() < 0.25);
+            assert!((box_rect[2] - box_rect[3]).abs() < 1e-2);
         }
+    }
+
+    #[test]
+    fn widescreen_1066x600_renders_bottom_left_and_bottom_right_corner_tiles() {
+        use crate::dt1::Dt1;
+
+        let mut floor_pixels = vec![0u8; 160 * 80];
+        let mut floor_mask = vec![0u8; 160 * 80];
+        for y in 0..80i32 {
+            for x in 0..160i32 {
+                if (2 * x - 159).abs() + 2 * (2 * y - 79).abs() <= 160 {
+                    let idx = (y as usize) * 160 + (x as usize);
+                    floor_pixels[idx] = 96;
+                    floor_mask[idx] = 1;
+                }
+            }
+        }
+        let floor_tile = Dt1Tile {
+            direction: 0,
+            roof_height: 0,
+            sound: 0,
+            animated: false,
+            height: 80,
+            width: 160,
+            orientation: 0,
+            main_index: 1,
+            sub_index: 1,
+            rarity: 1,
+            subtile_flags: [0; 25],
+            blocks: Vec::new(),
+            origin_x: 0,
+            origin_y: 0,
+            pixel_width: 160,
+            pixel_height: 80,
+            pixels: floor_pixels,
+            opaque_mask: floor_mask,
+        };
+        let wall_tile = Dt1Tile {
+            direction: 0,
+            roof_height: 0,
+            sound: 0,
+            animated: false,
+            height: 120,
+            width: 160,
+            orientation: 1,
+            main_index: 1,
+            sub_index: 1,
+            rarity: 1,
+            subtile_flags: [0; 25],
+            blocks: Vec::new(),
+            origin_x: 0,
+            origin_y: -120,
+            pixel_width: 160,
+            pixel_height: 120,
+            pixels: vec![180; 160 * 120],
+            opaque_mask: vec![1; 160 * 120],
+        };
+
+        let mut lib = Dt1Library::new();
+        lib.add_dt1(Arc::new(Dt1 {
+            version: (7, 6),
+            tiles: vec![floor_tile, wall_tile],
+        }));
+
+        let cam_x = 200.0f32;
+        let cam_y = 200.0f32;
+        let (min_tx, max_tx, min_ty, max_ty) =
+            LegacyTileMap::visible_tile_bounds(cam_x, cam_y, 1066, 600, 0);
+        let mut tile_map = LegacyTileMap::new();
+        let packed = (1u32 << 20) | (1u32 << 8) | 0x01;
+        for ty in (min_ty - 2)..=(max_ty + 2) {
+            for tx in (min_tx - 2)..=(max_tx + 2) {
+                tile_map.add_packed_tile(tx, ty, 0, packed, &lib, 0);
+            }
+        }
+
+        // Verify a tile anchored below ScreenSizeY (y = 635) stays inside zero-margin visible_tile_bounds.
+        let (cam_ix, cam_iy) = iso_project(cam_x, cam_y);
+        for probe_x in [-533.0f32, 533.0f32] {
+            let (sx, sy) = iso_unproject(cam_ix + probe_x, cam_iy + 335.0);
+            let tx = (sx / 5.0).floor() as i32;
+            let ty = (sy / 5.0).floor() as i32;
+            assert!(
+                tx >= min_tx && tx <= max_tx && ty >= min_ty && ty <= max_ty,
+                "bottom corner tile ({tx}, {ty}) at x={probe_x} clipped by visible_tile_bounds"
+            );
+            tile_map.add_packed_tile(tx, ty, 1, packed, &lib, 0);
+        }
+
+        let pl2 = Pl2::synthetic_from_palette(Palette::grayscale());
+        let mut renderer = LegacyRenderer::new(LegacyRenderConfig {
+            resolution: LegacyResolution::Res800x600,
+            lighting_quality: LegacyLightingQuality::Low,
+            gamma: 100,
+            contrast: 100,
+            ..LegacyRenderConfig::default()
+        });
+        assert_eq!(
+            renderer.set_effective_resolution((1920, 1080), LegacyAspectMode::WidescreenFit),
+            (1066, 600)
+        );
+        let frame = renderer.render_with_tile_map_ext(
+            &tile_map,
+            &[],
+            &[],
+            &[],
+            &[],
+            31,
+            [1.0, 1.0, 1.0],
+            None,
+            3,
+            &pl2,
+            cam_x,
+            cam_y,
+        );
+        assert_eq!((frame.width, frame.height), (1066, 600));
+
+        let mut left_wall_hits = 0usize;
+        let mut right_wall_hits = 0usize;
+        for y in 553..600usize {
+            for x in 0..133usize {
+                let px = frame.indexed[y * 1066 + x];
+                assert_ne!(px, 0, "unrendered bottom-left pixel at ({x}, {y})");
+                if px == 180 {
+                    left_wall_hits += 1;
+                }
+            }
+            for x in 933..1066usize {
+                let px = frame.indexed[y * 1066 + x];
+                assert_ne!(px, 0, "unrendered bottom-right pixel at ({x}, {y})");
+                if px == 180 {
+                    right_wall_hits += 1;
+                }
+            }
+        }
+        assert!(left_wall_hits > 0, "expected below-edge wall to render into bottom-left corner");
+        assert!(right_wall_hits > 0, "expected below-edge wall to render into bottom-right corner");
     }
 
     #[test]

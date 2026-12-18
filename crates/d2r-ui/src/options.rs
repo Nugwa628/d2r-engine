@@ -515,7 +515,11 @@ impl Options {
             }
             Page::Video | Page::Gameplay | Page::Viewer => {
                 let defs = match page {
-                    Page::Video => store::record::defs().into_iter().chain(store::video::defs()).collect(),
+                    Page::Video => store::record::defs()
+                        .into_iter()
+                        .chain(store::video::defs())
+                        .chain(store::display::defs())
+                        .collect(),
                     Page::Gameplay => store::gameplay::defs(),
                     _ => store::viewer::defs(),
                 };
@@ -977,9 +981,17 @@ fn all_rows(ui: &Ui, o: &Options, file: &str) -> Rows {
             let (nr_rows, other): (Rows, Rows) = table_rows(ui, VIDEO).into_iter().partition(|(name, _)| {
                 matches!(name.as_str(), "Row DLSS 5.0" | "Row DLSS 5.0 stabilization")
             });
+            let (legacy_rows, other): (Rows, Rows) = other.into_iter().partition(|(name, _)| {
+                matches!(
+                    name.as_str(),
+                    "Row LegacyVideoOptions" | "Row LegacyActive" | "Row LegacyWidescreen" | "Row LegacyResolution"
+                )
+            });
             let mut rows = merge_rows(table_rows(ui, GAME_VIDEO), other);
             let after_dlss = rows.iter().position(|(name, _)| name == "Row DLSS").map_or(rows.len(), |i| i + 1);
             rows.splice(after_dlss..after_dlss, nr_rows);
+            let before_recording = rows.iter().position(|(name, _)| name == "Row Recording").unwrap_or(rows.len());
+            rows.splice(before_recording..before_recording, legacy_rows);
             // the game's VRAM Usage row is drawn (vram_bar): its FocusableWidget is no "not yet" row
             for (_, ws) in &mut rows {
                 for (ty, name, f) in ws.iter_mut() {
@@ -1564,7 +1576,8 @@ fn recording_page(ui: &mut Ui, o: &mut Options, file: &str) {
             let oid = f.get("optionId").and_then(Value::as_str);
             let locked = oid.is_some_and(|id| {
                 let s = o.store.read().unwrap_or_else(|e| e.into_inner());
-                store::record::locked(&s, &st, id).is_some() || store::video::dlss_nr_locked(&s, id)
+                store::record::locked(&s, &st, id).is_some()
+                    || store::video::dlss_nr_locked(&s, id)
             });
             let wid = format!("options/{name}");
             match ty.as_str() {
@@ -2391,7 +2404,16 @@ mod tests {
 
     #[test]
     fn own_video_layout_rows_match_the_store_options() {
-        let defs: Vec<store::Def> = store::record::defs().into_iter().chain(store::video::defs()).collect();
+        const VIDEO_DISPLAY_IDS: &[&str] = &[
+            store::display::ids::LEGACY_ACTIVE,
+            store::display::ids::LEGACY_WIDESCREEN,
+            store::display::ids::LEGACY_RESOLUTION,
+        ];
+        let defs: Vec<store::Def> = store::record::defs()
+            .into_iter()
+            .chain(store::video::defs())
+            .chain(store::display::defs().into_iter().filter(|d| VIDEO_DISPLAY_IDS.contains(&d.id)))
+            .collect();
         let seen = own_layout_rows(VIDEO, &defs);
         for of in ["binding:record", "record:next", "record:status"] {
             assert!(seen.iter().any(|s| s == of), "{of}");
@@ -2800,6 +2822,83 @@ mod tests {
         assert_eq!(s.get(store::record::ids::PRESET), Value::from("medium"));
         assert_eq!(s.get_i64(store::record::ids::QUALITY), 30);
         assert_eq!(s.source(store::record::ids::QUALITY), store::Source::Env);
+    }
+
+    #[test]
+    fn legacy_video_options_rows_and_video_defaults_lifecycle() {
+        use store::display::ids as did;
+
+        let (_, text) = crate::assets::OWN_LAYOUTS.iter().find(|(n, _)| *n == VIDEO).expect("video layout");
+        let layout = jsonc::parse(text).expect("parses");
+        let header = jsonc::find(&layout, "Row LegacyVideoOptions").expect("Row LegacyVideoOptions");
+        assert!(jsonc::find(header, "Divider").is_some());
+
+        let active_row = jsonc::find(&layout, "Row LegacyActive").expect("Row LegacyActive");
+        let active_toggle = jsonc::find(active_row, "LegacyActive").expect("LegacyActive toggle");
+        assert_eq!(active_toggle["type"], "ToggleButtonWidget");
+        assert_eq!(active_toggle["fields"]["optionId"], did::LEGACY_ACTIVE);
+
+        let wide_row = jsonc::find(&layout, "Row LegacyWidescreen").expect("Row LegacyWidescreen");
+        let wide_toggle = jsonc::find(wide_row, "LegacyWidescreen").expect("LegacyWidescreen toggle");
+        assert_eq!(wide_toggle["type"], "ToggleButtonWidget");
+        assert_eq!(wide_toggle["fields"]["optionId"], did::LEGACY_WIDESCREEN);
+
+        let res_row = jsonc::find(&layout, "Row LegacyResolution").expect("Row LegacyResolution");
+        let res_carousel = jsonc::find(res_row, "LegacyResolution").expect("LegacyResolution carousel");
+        assert_eq!(res_carousel["type"], "CarouselWidget");
+        assert_eq!(res_carousel["fields"]["optionId"], did::LEGACY_RESOLUTION);
+        assert_eq!(res_carousel["fields"]["states"], serde_json::json!(["640x480", "800x600"]));
+        assert_eq!(res_carousel["fields"]["values"], serde_json::json!(["640x480", "800x600"]));
+
+        let kept = listed(vec![
+            ("Row LegacyVideoOptions".into(), vec![("TextBoxWidget".into(), "LegacyVideoOptions".into(), serde_json::json!({ "$divider": {} }))]),
+            ("Row LegacyActive".into(), vec![("ToggleButtonWidget".into(), "LegacyActive".into(), active_toggle["fields"].clone())]),
+            ("Row LegacyWidescreen".into(), vec![("ToggleButtonWidget".into(), "LegacyWidescreen".into(), wide_toggle["fields"].clone())]),
+            ("Row LegacyResolution".into(), vec![("CarouselWidget".into(), "LegacyResolution".into(), res_carousel["fields"].clone())]),
+        ]);
+        let names: Vec<&str> = kept.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["Row LegacyVideoOptions", "Row LegacyActive", "Row LegacyWidescreen", "Row LegacyResolution"]);
+
+        let (mut options, shared) = mem_options();
+        options.begin_edit();
+        assert!(shared.read().unwrap().get_bool(did::LEGACY_WIDESCREEN));
+        assert!(!shared.read().unwrap().get_bool(did::LEGACY_ACTIVE));
+        assert_eq!(shared.read().unwrap().get(did::LEGACY_RESOLUTION), Value::from("800x600"));
+
+        {
+            let mut s = shared.write().unwrap();
+            s.set(did::LEGACY_ACTIVE, Value::Bool(true));
+            s.set(did::LEGACY_WIDESCREEN, Value::Bool(false));
+            s.set(did::LEGACY_RESOLUTION, Value::from("640x480"));
+        }
+        assert!(options.dirty());
+        options.apply();
+        assert!(!options.dirty());
+
+        options.defaults(Page::Video);
+        {
+            let s = shared.read().unwrap();
+            assert!(!s.get_bool(did::LEGACY_ACTIVE));
+            assert!(s.get_bool(did::LEGACY_WIDESCREEN));
+            assert_eq!(s.get(did::LEGACY_RESOLUTION), Value::from("800x600"));
+        }
+        options.discard();
+        {
+            let s = shared.read().unwrap();
+            assert!(s.get_bool(did::LEGACY_ACTIVE));
+            assert!(!s.get_bool(did::LEGACY_WIDESCREEN));
+            assert_eq!(s.get(did::LEGACY_RESOLUTION), Value::from("640x480"));
+        }
+
+        let env_store = store::Store::load(Box::new(store::MemBackend::default()), |k| (k == "D2R_LEGACY_MODE").then(|| "1".into()));
+        let env_shared = std::sync::Arc::new(std::sync::RwLock::new(env_store));
+        let mut env_options = Options::new(env_shared.clone());
+        env_shared.write().unwrap().set(did::LEGACY_WIDESCREEN, Value::Bool(false));
+        env_options.defaults(Page::Video);
+        let s = env_shared.read().unwrap();
+        assert!(s.get_bool(did::LEGACY_ACTIVE));
+        assert_eq!(s.source(did::LEGACY_ACTIVE), store::Source::Env);
+        assert!(s.get_bool(did::LEGACY_WIDESCREEN));
     }
 
     #[test]

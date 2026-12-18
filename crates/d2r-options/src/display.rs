@@ -21,6 +21,8 @@ pub mod ids {
     pub const LEGACY_ACTIVE: &str = "display.legacy_active";
     /// Legacy Video Options: classic resolution (`"640x480"` or `"800x600"`).
     pub const LEGACY_RESOLUTION: &str = "display.legacy_resolution";
+    /// Legacy Video Options: widescreen 16:9 toggle (`true` = 16:9, `false` = 4:3 pillarbox).
+    pub const LEGACY_WIDESCREEN: &str = "display.legacy_widescreen";
     /// Legacy Video Options: emulation mode (`"none"`, `"glide"`, `"glide-resurrected"`, `"gdi"`).
     pub const LEGACY_EMULATION: &str = "display.legacy_emulation";
     /// Legacy Video Options: blended shadows toggle (`true` / `false`).
@@ -56,6 +58,17 @@ pub const LEGACY_GAMMA_DEFAULT: i64 = 155;
 pub const LEGACY_CONTRAST_MIN: i64 = 0;
 pub const LEGACY_CONTRAST_MAX: i64 = 100;
 pub const LEGACY_CONTRAST_DEFAULT: i64 = 100;
+/// Environment variable overriding legacy aspect mode for the current run.
+pub const LEGACY_ASPECT_ENV: &str = "D2R_LEGACY_ASPECT";
+
+/// Parses a case-insensitive `D2R_LEGACY_ASPECT` value into whether widescreen mode is enabled.
+pub fn parse_legacy_aspect_env(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "4x3" | "4:3" | "pillarbox" | "pillarbox4x3" | "off" | "false" | "0" => Some(false),
+        "widescreen" | "fit" | "16x9" | "16:9" | "stretch" | "on" | "true" | "1" => Some(true),
+        _ => None,
+    }
+}
 
 /// Window mode combining `video.window_mode` and `display.fullscreen_style`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +162,7 @@ pub fn legacy_palette_channel(x: f32, gamma_raw: i32, contrast_raw: i32) -> f32 
 pub struct LegacyVideoOptions {
     pub active: bool,
     pub resolution: String,
+    pub widescreen: bool,
     pub emulation: String,
     pub blended_shadows: bool,
     pub lighting_quality: String,
@@ -161,6 +175,7 @@ impl Default for LegacyVideoOptions {
         Self {
             active: false,
             resolution: "800x600".into(),
+            widescreen: true,
             emulation: "glide".into(),
             blended_shadows: true,
             lighting_quality: "high".into(),
@@ -194,6 +209,7 @@ impl LegacyVideoOptions {
         Self {
             active: self.active,
             resolution,
+            widescreen: self.widescreen,
             emulation,
             blended_shadows: self.blended_shadows,
             lighting_quality,
@@ -207,6 +223,7 @@ impl LegacyVideoOptions {
         Self {
             active: s.get_bool(ids::LEGACY_ACTIVE),
             resolution: s.get(ids::LEGACY_RESOLUTION).as_str().unwrap_or("800x600").to_owned(),
+            widescreen: s.get(ids::LEGACY_WIDESCREEN).as_bool().unwrap_or(true),
             emulation: s.get(ids::LEGACY_EMULATION).as_str().unwrap_or("glide").to_owned(),
             blended_shadows: s.get_bool(ids::LEGACY_BLENDED_SHADOWS),
             lighting_quality: s.get(ids::LEGACY_LIGHTING_QUALITY).as_str().unwrap_or("high").to_owned(),
@@ -221,6 +238,7 @@ impl LegacyVideoOptions {
         let c = self.clone().clamped();
         s.set(ids::LEGACY_ACTIVE, Value::Bool(c.active));
         s.set(ids::LEGACY_RESOLUTION, Value::from(c.resolution));
+        s.set(ids::LEGACY_WIDESCREEN, Value::Bool(c.widescreen));
         s.set(ids::LEGACY_EMULATION, Value::from(c.emulation));
         s.set(ids::LEGACY_BLENDED_SHADOWS, Value::Bool(c.blended_shadows));
         s.set(ids::LEGACY_LIGHTING_QUALITY, Value::from(c.lighting_quality));
@@ -247,6 +265,7 @@ pub fn defs() -> Vec<Def> {
         },
         Def { id: ids::LEGACY_ACTIVE, kind: Kind::Bool, default: json!(false), env: Some("D2R_LEGACY_MODE") },
         Def { id: ids::LEGACY_RESOLUTION, kind: Kind::Word(LEGACY_RESOLUTION), default: json!("800x600"), env: None },
+        Def { id: ids::LEGACY_WIDESCREEN, kind: Kind::Bool, default: json!(true), env: Some(LEGACY_ASPECT_ENV) },
         Def { id: ids::LEGACY_EMULATION, kind: Kind::Word(LEGACY_EMULATION), default: json!("glide"), env: None },
         Def { id: ids::LEGACY_BLENDED_SHADOWS, kind: Kind::Bool, default: json!(true), env: None },
         Def { id: ids::LEGACY_LIGHTING_QUALITY, kind: Kind::Word(LEGACY_LIGHTING_QUALITY), default: json!("high"), env: None },
@@ -339,6 +358,7 @@ mod tests {
         let legacy = LegacyVideoOptions {
             active: true,
             resolution: "640x480".into(),
+            widescreen: false,
             emulation: "glide-resurrected".into(),
             blended_shadows: false,
             lighting_quality: "medium".into(),
@@ -352,6 +372,7 @@ mod tests {
         let loaded = LegacyVideoOptions::from_store(&s);
         assert_eq!(loaded.active, true);
         assert_eq!(loaded.resolution, "640x480");
+        assert_eq!(loaded.widescreen, false);
         assert_eq!(loaded.emulation, "glide-resurrected");
         assert_eq!(loaded.blended_shadows, false);
         assert_eq!(loaded.lighting_quality, "medium");
@@ -389,5 +410,50 @@ mod tests {
         assert_eq!(legacy_palette_channel(1.0, 155, 100), 1.0);
         let mid = legacy_palette_channel(0.5, 155, 100);
         assert!(mid.is_finite() && (0.0..=1.0).contains(&mid));
+    }
+
+    #[test]
+    fn legacy_widescreen_defaults_true_persists_roundtrip_and_reports_env_lock() {
+        let mut s = store(None, &[]);
+        assert!(s.get_bool(ids::LEGACY_WIDESCREEN));
+        assert!(LegacyVideoOptions::default().widescreen);
+        assert!(LegacyVideoOptions::from_store(&s).widescreen);
+
+        assert!(s.set(ids::LEGACY_WIDESCREEN, Value::Bool(false)));
+        assert!(!LegacyVideoOptions::from_store(&s).widescreen);
+        s.save().unwrap();
+        let raw = s.read_doc(DOC).unwrap().unwrap();
+        assert!(raw.contains("\"display.legacy_widescreen\": false"), "{raw}");
+
+        let reopened = store(Some(&raw), &[]);
+        assert!(!reopened.get_bool(ids::LEGACY_WIDESCREEN));
+        assert!(!LegacyVideoOptions::from_store(&reopened).widescreen);
+
+        let restored = LegacyVideoOptions { widescreen: true, ..LegacyVideoOptions::from_store(&reopened) };
+        restored.apply_to_store(&mut s);
+        s.save().unwrap();
+        s.reload().unwrap();
+        assert!(s.get_bool(ids::LEGACY_WIDESCREEN));
+        assert!(LegacyVideoOptions::from_store(&s).widescreen);
+        let raw_default = s.read_doc(DOC).unwrap().unwrap();
+        assert!(!raw_default.contains("display.legacy_widescreen"), "{raw_default}");
+
+        let env_4x3 = store(None, &[(LEGACY_ASPECT_ENV, "pillarbox")]);
+        assert!(!env_4x3.get_bool(ids::LEGACY_WIDESCREEN));
+        assert!(!LegacyVideoOptions::from_store(&env_4x3).widescreen);
+        assert_eq!(env_4x3.source(ids::LEGACY_WIDESCREEN), crate::Source::Env);
+
+        let env_16x9 = store(Some(&raw), &[(LEGACY_ASPECT_ENV, "16:9")]);
+        assert!(env_16x9.get_bool(ids::LEGACY_WIDESCREEN));
+        assert!(LegacyVideoOptions::from_store(&env_16x9).widescreen);
+        assert_eq!(env_16x9.source(ids::LEGACY_WIDESCREEN), crate::Source::Env);
+
+        let env_invalid = store(Some(&raw), &[(LEGACY_ASPECT_ENV, "invalid")]);
+        assert!(!env_invalid.get_bool(ids::LEGACY_WIDESCREEN));
+        assert_eq!(env_invalid.source(ids::LEGACY_WIDESCREEN), crate::Source::Stored);
+
+        let env_blank = store(None, &[(LEGACY_ASPECT_ENV, "   ")]);
+        assert!(env_blank.get_bool(ids::LEGACY_WIDESCREEN));
+        assert_eq!(env_blank.source(ids::LEGACY_WIDESCREEN), crate::Source::Default);
     }
 }

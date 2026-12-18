@@ -44,11 +44,54 @@ fn mode_ratio(mode: UiMode) -> f32 {
     }
 }
 
+fn resolve_choice_sheet(ui: &Ui<'_>, sheet_name: &str) -> Option<crate::assets::SheetRef> {
+    if ui.mode.is_classic() {
+        super::lower::resolve_classic_skill_sheet(ui, sheet_name, &Value::Null)
+    } else {
+        ui.sheet(super::lower::layout_name(sheet_name))
+    }
+}
+
 fn tile_size(ui: &Ui<'_>, choices: &[Choice<'_>], ratio: f32) -> f32 {
     choices
         .iter()
-        .find_map(|c| ui.sheet(super::lower::layout_name(c.icon.sheet)))
-        .map_or(130. * ratio, |s| s.frame_w as f32)
+        .find_map(|c| resolve_choice_sheet(ui, c.icon.sheet).map(|s| s.frame_size(c.icon.frame).0 as f32))
+        .unwrap_or(130. * ratio)
+}
+
+fn classic_skill_button_edges(ui: &Ui<'_>) -> (f32, f32) {
+    const CLASSIC_SKILL_BUTTON_W: f32 = 48.0;
+    let vp = ui.viewport();
+    let scale = ui.scale;
+    let default_bar_w = if super::lower::classic_is_wide(ui.mode) { 800.0 } else { 640.0 };
+    let hud = ui.assets.layout(super::lower::Panel::HUD_PANEL_CLASSIC);
+    let profile = ui.assets.profile_for(ui.mode);
+    let (bar_left, bar_w) = if let Some(panel) = super::lower::Panel::from_layout_for_mode(&hud, ui.mode) {
+        (panel.origin_for_ui(ui)[0], panel.rect.w)
+    } else {
+        (vp.x + vp.w * 0.5 - default_bar_w * 0.5 * scale, default_bar_w)
+    };
+    let left_node = jsonc::find(&hud, "Left");
+    let right_node = jsonc::find(&hud, "Right");
+    let right_w = right_node
+        .and_then(|n| n.get("fields"))
+        .map(|f| jsonc::rect_of(profile.resolve(f).get("rect")).w)
+        .filter(|w| *w > 0.)
+        .unwrap_or(165.0);
+    let left_btn_x = left_node
+        .and_then(|c| jsonc::find(c, "LeftSkillButton"))
+        .or_else(|| jsonc::find(&hud, "LeftSkillButton"))
+        .and_then(|n| n.get("fields"))
+        .map(|f| jsonc::rect_of(profile.resolve(f).get("rect")).x)
+        .unwrap_or(117.0);
+    let right_btn_off = right_node
+        .and_then(|c| jsonc::find(c, "RightSkillButton"))
+        .or_else(|| jsonc::find(&hud, "RightSkillButton"))
+        .and_then(|n| n.get("fields"))
+        .map(|f| jsonc::rect_of(profile.resolve(f).get("rect")).x)
+        .unwrap_or(0.0);
+    let right_btn_x = (bar_w - right_w) + right_btn_off;
+    (bar_left + left_btn_x * scale, bar_left + (right_btn_x + CLASSIC_SKILL_BUTTON_W) * scale)
 }
 
 fn scale_template_fields(f: &Value, rect_ratio: f32, font_ratio: f32) -> Value {
@@ -254,6 +297,84 @@ impl Layout {
         }
         out
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_in_classic(
+        &self,
+        side: Side,
+        rows: &[Vec<usize>],
+        vp: Rect,
+        scale: f32,
+        tile: f32,
+        hd_ratio: f32,
+        button_edges: [f32; 2],
+    ) -> Vec<(usize, Rect)> {
+        let [left_btn_left, right_btn_right] = button_edges;
+        let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+        let n = rows.len();
+        if max_cols == 0 || n == 0 || vp.w <= 0. || vp.h <= 0. {
+            return Vec::new();
+        }
+        let mut size = tile * scale;
+        let mut px = (tile + self.pad[0] * hd_ratio) * scale;
+        let mut py = (tile + self.pad[1] * hd_ratio) * scale;
+        let grid_w = size + (max_cols - 1) as f32 * px;
+        let grid_h = size + (n - 1) as f32 * py;
+        if grid_w > vp.w || grid_h > vp.h {
+            let sx = if grid_w > vp.w && grid_w > 0. { vp.w / grid_w } else { 1. };
+            let sy = if grid_h > vp.h && grid_h > 0. { vp.h / grid_h } else { 1. };
+            let shrink = sx.min(sy);
+            size *= shrink;
+            px *= shrink;
+            py *= shrink;
+        }
+        let bottom = vp.y + self.anchor[1] * vp.h + self.rect_y * hd_ratio * scale;
+        let mut out = Vec::new();
+        for (r, row) in rows.iter().enumerate() {
+            let y = bottom - size - (n - 1 - r) as f32 * py;
+            for (c, &i) in row.iter().enumerate() {
+                let x = match side {
+                    Side::Left => left_btn_left + c as f32 * px,
+                    Side::Right => right_btn_right - size - c as f32 * px,
+                };
+                out.push((i, Rect::new(x, y, size, size)));
+            }
+        }
+        let (min_x, max_x, min_y, max_y) = out.iter().fold(
+            (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY),
+            |(lx, rx, ty, by), (_, r)| (lx.min(r.x), rx.max(r.right()), ty.min(r.y), by.max(r.bottom())),
+        );
+        let dx = if max_x > vp.right() {
+            vp.right() - max_x
+        } else if min_x < vp.x {
+            vp.x - min_x
+        } else {
+            0.
+        };
+        let dy = if min_y < vp.y {
+            vp.y - min_y
+        } else if max_y > vp.bottom() {
+            vp.bottom() - max_y
+        } else {
+            0.
+        };
+        if dx != 0. || dy != 0. {
+            for (_, r) in &mut out {
+                r.x += dx;
+                r.y += dy;
+            }
+        }
+        out
+    }
+
+    fn place_for_ui(&self, ui: &Ui<'_>, side: Side, rows: &[Vec<usize>], tile: f32, ratio: f32) -> Vec<(usize, Rect)> {
+        if ui.mode.is_classic() {
+            let (left_btn_left, right_btn_right) = classic_skill_button_edges(ui);
+            self.place_in_classic(side, rows, ui.viewport(), ui.scale, tile, ratio, [left_btn_left, right_btn_right])
+        } else {
+            self.place_in_viewport(side, rows, ui.viewport(), ui.scale, tile, ratio)
+        }
+    }
 }
 
 /// What the panel did this frame.
@@ -298,7 +419,7 @@ impl SkillSelect {
         let ratio = mode_ratio(ui.mode);
         let tile = tile_size(ui, choices, ratio);
         layout
-            .place_in_viewport(side, &rows, ui.viewport(), ui.scale, tile, ratio)
+            .place_for_ui(ui, side, &rows, tile, ratio)
             .into_iter()
             .map(|(i, r)| (choices[i].key(), r))
             .collect()
@@ -319,7 +440,7 @@ impl SkillSelect {
         let ratio = mode_ratio(ui.mode);
         let vp = ui.viewport();
         let tile = tile_size(ui, choices, ratio);
-        let tiles = layout.place_in_viewport(side, &rows, vp, ui.scale, tile, ratio);
+        let tiles = layout.place_for_ui(ui, side, &rows, tile, ratio);
         let profile = &ui.assets.profile;
         let template = |name: &str| jsonc::find(&lay, "ButtonTemplate").and_then(|b| jsonc::find(b, name))
             .and_then(|t| t.get("fields")).map_or(Value::Null, |f| profile.resolve(f));
@@ -332,7 +453,7 @@ impl SkillSelect {
         };
         for &(i, r) in &tiles {
             let c = &choices[i];
-            if let Some(s) = ui.sheet(super::lower::layout_name(c.icon.sheet)) {
+            if let Some(s) = resolve_choice_sheet(ui, c.icon.sheet) {
                 let tint = if c.unusable { super::lower::UNUSABLE_TINT } else { [1.; 4] };
                 ui.image_in(&s, c.icon.frame, r, tint);
             }
@@ -725,6 +846,94 @@ mod tests {
             assert!(idx > bg_idx, "backdrop drawn at {bg_idx} must precede glyph at {idx}");
             assert!(gr.x >= bg.x - 0.01 && gr.right() <= bg.right() + 0.01, "glyph {gr:?} exceeded backdrop x {bg:?}");
             assert!(gr.y >= bg.y - 0.01 && gr.bottom() <= bg.bottom() + 0.01, "glyph {gr:?} exceeded backdrop y {bg:?}");
+        }
+    }
+
+    #[test]
+    fn classic_skill_select_anchors_above_centered_hud_buttons_in_800_1066_and_853() {
+        use crate::{
+            assets::Sheet,
+            playtest_hud::Panel,
+            text::Fonts,
+            ui::{Input, UiState},
+        };
+
+        let assets = classic_test_assets();
+        assets.insert_layout(
+            Panel::HUD_PANEL_CLASSIC,
+            serde_json::json!({
+                "type": "SDHeadsUpPanel",
+                "name": "HUDPanel",
+                "fields": { "anchor": { "x": 0.5, "y": 1 }, "rect": { "y": -104, "height": 104 } },
+                "children": [
+                    {
+                        "type": "Widget", "name": "Left", "fields": { "rect": { "width": 165, "height": 104 } },
+                        "children": [{ "type": "SkillSelectButtonWidget", "name": "LeftSkillButton", "fields": { "rect": { "x": 117, "y": 56 } } }]
+                    },
+                    {
+                        "type": "Widget", "name": "Right", "fields": { "rect": { "width": 165, "height": 104 } },
+                        "children": [{ "type": "SkillSelectButtonWidget", "name": "RightSkillButton", "fields": { "rect": { "x": 0, "y": 56 } } }]
+                    }
+                ]
+            }),
+        );
+        let mode_800 = UiMode::classic(Rect::new(0., 0., 800., 600.), [800., 600.]);
+        let mode_1066 = UiMode::classic(Rect::new(0., 0., 1066., 600.), [1066., 600.]);
+        let mode_853 = UiMode::classic(Rect::new(0., 0., 853., 480.), [853., 480.]);
+        assets.insert_sheet_for(mode_800, "Spells/Sorceress/SoSkillicon", Sheet::solid("soskillicon", 48, 48, 1, [80, 140, 220, 255]));
+
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let choices = [choice(10, "common"), choice(5, "common"), choice(20, "class1")];
+        let input = Input::default();
+
+        for (mode, w, h, left_btn_x, right_btn_x) in [
+            (mode_800, 800u32, 600u32, 117.0f32, 635.0f32),
+            (mode_1066, 1066, 600, 133. + 117., 133. + 635.),
+            (mode_853, 853, 480, 106.5 + 117., 106.5 + 475.),
+        ] {
+            let vp = Rect::new(0., 0., w as f32, h as f32);
+            let mut st = UiState::default();
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, w, h).with_mode(mode);
+
+            let sel_left = SkillSelect { open: Some(Side::Left) };
+            let left_rects = sel_left.tile_rects(&mut ui, &choices);
+            let left_first = left_rects.iter().find(|((id, _), _)| *id == 10).unwrap().1;
+            let left_second = left_rects.iter().find(|((id, _), _)| *id == 5).unwrap().1;
+            assert!((left_first.x - left_btn_x).abs() < 0.01, "{w}x{h} left col 0: {:?} vs {left_btn_x}", left_first);
+            assert!(left_second.x > left_first.x, "{w}x{h} left popup extends right from LeftSkillButton");
+            assert!(left_first.bottom() < h as f32 - 48., "{w}x{h} left popup sits above skill button");
+
+            let sel_right = SkillSelect { open: Some(Side::Right) };
+            let right_rects = sel_right.tile_rects(&mut ui, &choices);
+            let right_first = right_rects.iter().find(|((id, _), _)| *id == 10).unwrap().1;
+            let right_second = right_rects.iter().find(|((id, _), _)| *id == 5).unwrap().1;
+            assert!((right_first.x - right_btn_x).abs() < 0.01, "{w}x{h} right col 0: {:?} vs {right_btn_x}", right_first);
+            assert!(right_second.x < right_first.x, "{w}x{h} right popup extends left from RightSkillButton");
+            assert!(((left_first.x + right_first.right()) - w as f32).abs() < 0.01, "{w}x{h} mirrored about center");
+
+            // Wide row clamps cleanly within the viewport.
+            let wide_choices: Vec<Choice<'static>> = (0..18).map(|i| choice(i, "common")).collect();
+            let wide_rects = SkillSelect { open: Some(Side::Right) }.tile_rects(&mut ui, &wide_choices);
+            for (_, r) in &wide_rects {
+                assert!(r.x >= vp.x - 0.01 && r.right() <= vp.right() + 0.01, "{w}x{h} wide clamp x: {r:?}");
+                assert!(r.y >= vp.y - 0.01 && r.bottom() <= vp.bottom() + 0.01, "{w}x{h} wide clamp y: {r:?}");
+            }
+            drop(ui);
+
+            // Clicking a placed tile selects it and closes the popup.
+            let target = right_first.center();
+            let mut sel = SkillSelect { open: Some(Side::Right) };
+            let mut cs = UiState::default();
+            let press = Input { cursor: target, down: true, pressed: true, ..Default::default() };
+            let mut ui_p = Ui::new(&assets, &mut fonts, &press, &mut cs, w, h).with_mode(mode);
+            let _ = sel.draw(&mut ui_p, &choices, None, WeaponSet::One, None);
+            drop(ui_p);
+            let release = Input { cursor: target, released: true, ..Default::default() };
+            let mut ui_r = Ui::new(&assets, &mut fonts, &release, &mut cs, w, h).with_mode(mode);
+            let res = sel.draw(&mut ui_r, &choices, None, WeaponSet::One, None);
+            drop(ui_r);
+            assert_eq!(res.selected, Some((Side::Right, 10, None)), "{w}x{h}");
+            assert_eq!(sel.open, None);
         }
     }
 }

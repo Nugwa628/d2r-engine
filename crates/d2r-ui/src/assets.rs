@@ -199,6 +199,30 @@ impl UiMode {
         matches!(self, Self::Hd)
     }
 
+    pub fn is_classic_600p(self) -> bool {
+        matches!(self, Self::Classic { ref_size, .. } if ref_size[1] >= 540.0)
+    }
+
+    pub fn classic_left_panel_anchor_x(self) -> f32 {
+        match self {
+            Self::Hd => 0.5,
+            Self::Classic { ref_size, .. } => {
+                let half_base = if ref_size[1] >= 540.0 { 400.0 } else { 320.0 };
+                if ref_size[0] > half_base * 2.0 { half_base / ref_size[0] } else { 0.5 }
+            }
+        }
+    }
+
+    pub fn classic_right_panel_anchor_x(self) -> f32 {
+        match self {
+            Self::Hd => 0.5,
+            Self::Classic { ref_size, .. } => {
+                let half_base = if ref_size[1] >= 540.0 { 400.0 } else { 320.0 };
+                if ref_size[0] > half_base * 2.0 { (ref_size[0] - half_base) / ref_size[0] } else { 0.5 }
+            }
+        }
+    }
+
     pub const fn layout_height(self) -> f32 {
         match self {
             Self::Hd => crate::ui::LAYOUT_HEIGHT,
@@ -1480,5 +1504,30 @@ text = "Injected Label"
         assert!(!hooks.has_any_hooks());
         assert_eq!(assets.text_with_hooks(&hooks, "  @AdvancedUI"), "  User Interface");
         assert_eq!(assets.text_with_hooks(&hooks, "@Missing"), "Missing");
+    }
+
+    #[test]
+    fn classic_ui_mode_panel_anchor_helpers_cover_4x3_and_widescreen_resolutions() {
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+
+        assert!(!UiMode::Hd.is_classic_600p());
+        near(UiMode::Hd.classic_left_panel_anchor_x(), 0.5);
+        near(UiMode::Hd.classic_right_panel_anchor_x(), 0.5);
+
+        let cases = [
+            ([800., 600.], true, 0.5, 0.5, 80., 400.),
+            ([1066., 600.], true, 400. / 1066., 666. / 1066., 80., 666.),
+            ([960., 600.], true, 400. / 960., 560. / 960., 80., 560.),
+            ([640., 480.], false, 0.5, 0.5, 0., 320.),
+            ([853., 480.], false, 320. / 853., 533. / 853., 0., 533.),
+        ];
+        for (ref_size, is_600p, want_l, want_r, want_left_x, want_right_x) in cases {
+            let mode = UiMode::classic(Rect::new(0., 0., ref_size[0], ref_size[1]), ref_size);
+            assert_eq!(mode.is_classic_600p(), is_600p, "{ref_size:?}");
+            near(mode.classic_left_panel_anchor_x(), want_l);
+            near(mode.classic_right_panel_anchor_x(), want_r);
+            near(mode.classic_left_panel_anchor_x() * ref_size[0] - 320., want_left_x);
+            near(mode.classic_right_panel_anchor_x() * ref_size[0], want_right_x);
+        }
     }
 }

@@ -696,6 +696,10 @@ pub struct HudEvents {
     pub mana_globe_toggle: bool,
 }
 
+pub(crate) fn classic_is_wide(mode: UiMode) -> bool {
+    mode.is_classic_600p()
+}
+
 /// `HUDPanel` placement.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Panel {
@@ -725,7 +729,7 @@ impl Panel {
     pub fn from_layout_for_mode(hud: &Value, mode: UiMode) -> Option<Self> {
         match mode {
             UiMode::Hd => Self::from_layout(hud),
-            UiMode::Classic { ref_size, .. } => {
+            UiMode::Classic { .. } => {
                 let f = jsonc::find(hud, "HUDPanel")?.get("fields")?;
                 let a = f.get("anchor");
                 let anchor = [
@@ -734,7 +738,7 @@ impl Panel {
                 ];
                 let r_val = f.get("rect");
                 let mut rect = jsonc::rect_of(r_val);
-                let wide = ref_size[0] >= 800.0;
+                let wide = classic_is_wide(mode);
                 if rect.w <= 0. {
                     rect.w = if wide { 800. } else { 640. };
                 }
@@ -1692,7 +1696,7 @@ fn path_stem_lower(path: &str) -> &str {
         .unwrap_or(tail)
 }
 
-fn resolve_classic_skill_sheet(ui: &Ui<'_>, icon_sheet: &str, btn_f: &Value) -> Option<SheetRef> {
+pub(super) fn resolve_classic_skill_sheet(ui: &Ui<'_>, icon_sheet: &str, btn_f: &Value) -> Option<SheetRef> {
     if let Some(s) = ui.sheet(layout_name(icon_sheet)) {
         return Some(s);
     }
@@ -1845,7 +1849,7 @@ fn draw_classic_orbs(ui: &mut Ui<'_>, life: Resource, mana: Resource, poisoned: 
     let profile = ui.assets.profile_for(ui.mode);
     let root_f = fields_with(profile, widget(&hud, &["HUDPanel"]));
     let transform = panel.transform_for_ui(ui);
-    let wide = matches!(ui.mode, UiMode::Classic { ref_size, .. } if ref_size[0] >= 800.0);
+    let wide = classic_is_wide(ui.mode);
     let (bg_name, offsets) = classic_bar_spec(&root_f, wide);
     if let Some(sheet) = bg_name.and_then(|n| ui.sheet(n)) {
         for idx in [0usize, offsets.len().saturating_sub(1)] {
@@ -1915,7 +1919,7 @@ fn draw_lower_classic(ui: &mut Ui<'_>, hud_state: &LowerHud<'_>) -> HudEvents {
     let profile = ui.assets.profile_for(ui.mode);
     let root_f = fields_with(profile, widget(&hud, &["HUDPanel"]));
     let transform = panel.transform_for_ui(ui);
-    let wide = matches!(ui.mode, UiMode::Classic { ref_size, .. } if ref_size[0] >= 800.0);
+    let wide = classic_is_wide(ui.mode);
     let bar_w = panel.rect.w;
     let bar_h = panel.rect.h;
     let mut late_texts: Vec<(String, TextSpec, Rect)> = Vec::new();
@@ -2087,38 +2091,33 @@ fn draw_lower_classic(ui: &mut Ui<'_>, hud_state: &LowerHud<'_>) -> HudEvents {
     }
 
     let belt_node = mid_child("Belt");
-    let belt_f = fields_with(profile, belt_node);
-    let cell_size = xy(&belt_f, "cellSize");
-    if cell_size[0] > 0. && cell_size[1] > 0. {
-        let belt_off = offset(&belt_f);
-        let cell_off = xy(&belt_f, "cellOffsetInRow");
-        let item_off = xy(&belt_f, "itemOffsetInCell");
-        let cell_pad = xy(&belt_f, "cellPadding");
+    if let Some(belt) = BeltLayout::from_layout_for_mode(&hud, profile, ui.mode) {
         let label_f = fields_with(profile, belt_node.and_then(|b| widget(b, &["HotkeyLabelTemplate"])));
         let label_spec = TextSpec::from_hotkey_in_mode(&label_f, 1., ui.mode);
         for slot in 0..COLUMNS {
             let i = usize::from(slot);
-            let local_x = belt_off[0] + cell_off[0] + f32::from(slot) * (cell_size[0] + cell_pad[0]);
-            let local_y = belt_off[1] + cell_off[1];
-            let cell = transform.rect(LRect { x: middle_x + local_x, y: local_y, w: cell_size[0], h: cell_size[1] });
+            let cell_local = belt.cell(slot);
+            let cell = belt.cell_rect_raw(ui, slot);
             if let Some(icon) = hud_state.belt[i]
                 && let Some(s) = ui.item_icon(icon.sheet).or_else(|| ui.sheet(layout_name(icon.sheet)))
             {
                 let (fw, fh) = s.frame_size(icon.frame);
                 let dst = Rect::new(
-                    cell.x + ui.px(item_off[0]),
-                    cell.y + ui.px(item_off[1]),
+                    cell.x + ui.px(belt.item_offset[0]),
+                    cell.y + ui.px(belt.item_offset[1]),
                     ui.px(fw as f32),
                     ui.px(fh as f32),
                 );
                 ui.image_in(&s, icon.frame, dst, [1.; 4]);
             }
             if let Some(key) = hud_state.belt_hotkeys[i].filter(|k| !k.trim().is_empty()) {
-                ui.push_clip(Rect::new(cell.x, cell.y, cell.w + ui.px(cell_pad[0]), cell.h + ui.px(cell_pad[1])));
+                ui.push_clip(Rect::new(cell.x, cell.y, cell.w + ui.px(belt.cell_padding[0]), cell.h + ui.px(belt.cell_padding[1])));
                 label_spec.draw(ui, key, cell);
                 ui.pop_clip();
             }
             if let Some(count) = hud_state.belt_counts[i].filter(|&n| n > 1) {
+                let local_x = cell_local[0] - middle_x;
+                let local_y = cell_local[1];
                 if let Some((ov_lr, ov_style)) = classic_belt_counter_overlay(middle_node, profile, local_x, local_y, ui.mode) {
                     let ov_r = transform.rect(LRect { x: middle_x + ov_lr.x, y: ov_lr.y, w: ov_lr.w, h: ov_lr.h });
                     ui.push_clip(ov_r);
@@ -2966,6 +2965,188 @@ mod tests {
             }
             assert_eq!(life_liquid > 0, expect_life_liquid, "hp={life_cur}");
             assert_eq!((life_overlap, mana_overlap), (1, 1), "hp={life_cur}");
+        }
+    }
+
+    #[test]
+    fn classic_widescreen_hud_bar_uses_height_class_centers_globes_and_leaves_wings_open() {
+        use crate::{
+            assets::{Assets, Sheet, UiMode},
+            draw::Tex,
+            jsonc::Profile,
+            text::Fonts,
+            ui::{Input, UiState},
+        };
+        use serde_json::json;
+        use std::collections::HashMap;
+
+        let mut strings = HashMap::new();
+        strings.insert("panelhealth".into(), "Life: %d / %d".into());
+        strings.insert("panelmana".into(), "Mana: %d / %d".into());
+        let mut assets = Assets::synthetic(
+            Profile::default(),
+            vec![crate::search_list::test_support::box_font()],
+            strings,
+        );
+        assets.profile_sd = Profile::from_value(json!({ "ItemCellSize": { "x": 29, "y": 29 } }));
+        assets.insert_layout(
+            Panel::HUD_PANEL_CLASSIC,
+            json!({
+                "type": "SDHeadsUpPanel",
+                "name": "HUDPanel",
+                "fields": {
+                    "anchor": { "x": 0.5, "y": 1 },
+                    "rect": { "y": -104, "height": 104 },
+                    "background640": "PANEL/ctrlpnl7",
+                    "background640Offsets": [0, 165, 293, 421, 523],
+                    "background800": "PANEL/800ctrlpnl7",
+                    "background800Offsets": [0, 165, 293, 421, 549, 683],
+                    "solidFillHeight": 48,
+                    "statUpFloatingPos": { "x": 43, "y": -40 },
+                    "skillUpFloatingPos": { "x": 570, "y": -40 }
+                },
+                "children": [
+                    { "type": "ClickCatcherWidget", "name": "BGClickCatcher", "fields": { "rect": { "y": 55, "width": 10000, "height": 100 } } },
+                    {
+                        "type": "Widget", "name": "Left", "fields": { "rect": { "width": 165, "height": 104 } },
+                        "children": [
+                            {
+                                "type": "AttributeBallWidget", "name": "HealthBall",
+                                "fields": { "rect": { "x": 29, "y": 11 }, "filename": "PANEL/hlthmana" },
+                                "children": [
+                                    { "type": "TextBoxWidget", "name": "ValueDisplay", "fields": { "rect": { "x": 36, "y": -2 }, "fontType": "16pt", "style": { "alignment": { "v": "bottom", "h": "center" } } } }
+                                ]
+                            },
+                            { "type": "SkillSelectButtonWidget", "name": "LeftSkillButton", "fields": { "rect": { "x": 117, "y": 56 } } }
+                        ]
+                    },
+                    {
+                        "type": "Widget", "name": "Middle", "fields": { "rect": { "width": 310, "height": 104 } },
+                        "children": [
+                            {
+                                "type": "BeltWidget", "name": "Belt",
+                                "fields": {
+                                    "rect": { "x": 176, "y": 63 },
+                                    "cellOffsetInRow": { "x": 1, "y": 2 },
+                                    "itemOffsetInCell": { "x": 1, "y": 1 },
+                                    "cellPadding": { "x": 2, "y": 3 },
+                                    "cellSize": "$ItemCellSize"
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        "type": "Widget", "name": "Right", "fields": { "rect": { "width": 165, "height": 104 } },
+                        "children": [
+                            {
+                                "type": "AttributeBallWidget", "name": "ManaBall",
+                                "fields": { "rect": { "x": 54, "y": 11 }, "filename": "PANEL/hlthmana" },
+                                "children": [
+                                    { "type": "TextBoxWidget", "name": "ValueDisplay", "fields": { "rect": { "x": 31, "y": -2 }, "fontType": "16pt", "style": { "alignment": { "v": "bottom", "h": "center" } } } }
+                                ]
+                            },
+                            { "type": "SkillSelectButtonWidget", "name": "RightSkillButton", "fields": { "rect": { "x": 0, "y": 56 } } }
+                        ]
+                    },
+                    { "type": "LevelUpButtonWidget", "name": "StatUp", "fields": { "rect": { "x": 206, "y": 66 }, "filename": "PANEL/level" } }
+                ]
+            }),
+        );
+
+        let mode_800 = UiMode::classic(Rect::new(0., 0., 800., 600.), [800., 600.]);
+        let mode_1066 = UiMode::classic(Rect::new(0., 0., 1066., 600.), [1066., 600.]);
+        let mode_853 = UiMode::classic(Rect::new(0., 0., 853., 480.), [853., 480.]);
+        assets.insert_sheet_for(mode_1066, "PANEL/800ctrlpnl7", Sheet::solid("800ctrlpnl7", 117, 48, 6, [120, 120, 120, 255]));
+        assets.insert_sheet_for(mode_853, "PANEL/ctrlpnl7", Sheet::solid("ctrlpnl7", 117, 48, 5, [100, 100, 100, 255]));
+        assets.insert_sheet_for(mode_1066, "PANEL/hlthmana", Sheet::solid("hlthmana", 80, 80, 3, [200, 20, 20, 255]));
+        assets.insert_sheet_for(mode_1066, "PANEL/level", Sheet::solid("level", 30, 30, 2, [220, 200, 80, 255]));
+        assets.insert_sheet_for(mode_1066, "SPELLS/TestSkill", Sheet::solid("testskill", 48, 48, 1, [80, 160, 220, 255]));
+
+        let hud_layout = assets.layout(Panel::HUD_PANEL_CLASSIC);
+        let p_1066 = Panel::from_layout_for_mode(&hud_layout, mode_1066).unwrap();
+        assert_eq!((p_1066.rect.x, p_1066.rect.w), (-400., 800.));
+        let p_853 = Panel::from_layout_for_mode(&hud_layout, mode_853).unwrap();
+        assert_eq!((p_853.rect.x, p_853.rect.w), (-320., 640.), "853x480 must use 640px bar");
+        let p_800 = Panel::from_layout_for_mode(&hud_layout, mode_800).unwrap();
+        assert_eq!((p_800.rect.x, p_800.rect.w), (-400., 800.));
+
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let hud_state = LowerHud {
+            life: Resource { current: Some(45), maximum: std::num::NonZeroU32::new(60) },
+            mana: Resource { current: Some(20), maximum: std::num::NonZeroU32::new(40) },
+            left_skill: SkillSlot { icon: Some(Icon { sheet: "SPELLS/TestSkill", frame: 0 }), ..Default::default() },
+            right_skill: SkillSlot { icon: Some(Icon { sheet: "SPELLS/TestSkill", frame: 0 }), ..Default::default() },
+            stat_points: true,
+            always_show_values: true,
+            ..Default::default()
+        };
+        let input_idle = Input { cursor: [-1., -1.], ..Default::default() };
+
+        let render = |mode: UiMode, w: u32, h: u32, fonts: &mut Fonts| {
+            let mut st = UiState::default();
+            let mut ui = Ui::new(&assets, fonts, &input_idle, &mut st, w, h).with_mode(mode);
+            let bounds = panel_bounds(&ui).unwrap();
+            let _ = draw_lower(&mut ui, &hud_state);
+            let (list, _, _) = ui.finish();
+            (bounds, list)
+        };
+
+        let (bounds_800, list_800) = render(mode_800, 800, 600, &mut fonts);
+        let (bounds_1066, list_1066) = render(mode_1066, 1066, 600, &mut fonts);
+        let (bounds_853, list_853) = render(mode_853, 853, 480, &mut fonts);
+
+        assert_eq!(bounds_800, Rect::new(0., 496., 800., 104.));
+        assert_eq!(bounds_1066, Rect::new(133., 496., 800., 104.));
+        assert_eq!(bounds_853, Rect::new(106.5, 376., 640., 104.));
+
+        // 1066x600 uses 800ctrlpnl7 (6 pieces), 853x480 uses ctrlpnl7 (5 pieces) and floating StatUp.
+        assert_eq!(list_1066.quads.iter().filter(|q| matches!(&q.tex, Tex::Sheet(s) if s.name == "800ctrlpnl7")).count(), 6);
+        assert_eq!(list_1066.quads.iter().filter(|q| matches!(&q.tex, Tex::Sheet(s) if s.name == "ctrlpnl7")).count(), 0);
+        assert_eq!(list_853.quads.iter().filter(|q| matches!(&q.tex, Tex::Sheet(s) if s.name == "ctrlpnl7")).count(), 5);
+        assert_eq!(list_853.quads.iter().filter(|q| matches!(&q.tex, Tex::Sheet(s) if s.name == "800ctrlpnl7")).count(), 0);
+        let stat_853 = list_853.quads.iter().find(|q| matches!(&q.tex, Tex::Sheet(s) if s.name == "level")).unwrap();
+        assert!((stat_853.dst[0] - (106.5 + 43.)).abs() < 0.01 && (stat_853.dst[1] - (376. - 40.)).abs() < 0.01);
+
+        // Non-glyph quads stay strictly inside the centered 800px / 640px bar (widescreen wings clear).
+        for q in list_1066.quads.iter().filter(|q| !matches!(q.tex, Tex::Glyphs)) {
+            assert!(q.dst[0] >= 132.9 && q.dst[0] + q.dst[2] <= 933.1, "1066 quad leaked into wings: {:?}", q.dst);
+        }
+        for q in list_853.quads.iter().filter(|q| !matches!(q.tex, Tex::Glyphs)) {
+            assert!(q.dst[0] >= 106.4 && q.dst[0] + q.dst[2] <= 746.6, "853 quad leaked into wings: {:?}", q.dst);
+        }
+
+        // ValueDisplay life/mana labels shift by +133 from 800x600 to 1066x600 and sit above globes.
+        let glyph_centers = |list: &crate::draw::DrawList, split_x: f32| {
+            let mut left = (f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+            let mut right = (f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for q in list.quads.iter().filter(|q| matches!(q.tex, Tex::Glyphs)) {
+                let target = if q.dst[0] < split_x { &mut left } else { &mut right };
+                target.0 = target.0.min(q.dst[0]);
+                target.1 = target.1.max(q.dst[0] + q.dst[2]);
+                target.2 = target.2.max(q.dst[1] + q.dst[3]);
+            }
+            ((left.0 + left.1) * 0.5, left.2, (right.0 + right.1) * 0.5, right.2)
+        };
+        let (life_x_800, life_bot_800, mana_x_800, mana_bot_800) = glyph_centers(&list_800, 400.);
+        let (life_x_1066, life_bot_1066, mana_x_1066, mana_bot_1066) = glyph_centers(&list_1066, 533.);
+        assert!((life_x_1066 - (life_x_800 + 133.)).abs() < 0.5, "life label shift: {life_x_800} -> {life_x_1066}");
+        assert!((mana_x_1066 - (mana_x_800 + 133.)).abs() < 0.5, "mana label shift: {mana_x_800} -> {mana_x_1066}");
+        assert!(life_bot_800 <= 507. && life_bot_1066 <= 507., "life label above globe top");
+        assert!(mana_bot_800 <= 507. && mana_bot_1066 <= 507., "mana label above globe top");
+
+        // Clicks in the bottom widescreen wings are not consumed by BGClickCatcher.
+        for (mode, w, h, wing_pt) in [
+            (mode_1066, 1066, 600, [50., 575.]),
+            (mode_1066, 1066, 600, [1000., 575.]),
+            (mode_853, 853, 480, [50., 460.]),
+            (mode_853, 853, 480, [800., 460.]),
+        ] {
+            let mut st = UiState::default();
+            let press = Input { cursor: wing_pt, down: true, pressed: true, ..Default::default() };
+            let mut ui = Ui::new(&assets, &mut fonts, &press, &mut st, w, h).with_mode(mode);
+            let _ = draw_lower(&mut ui, &hud_state);
+            let (_, _, consumed) = ui.finish();
+            assert!(!consumed, "wing click {wing_pt:?} must reach the world");
         }
     }
 }

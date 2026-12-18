@@ -390,4 +390,62 @@ mod tests {
         assert!(!hud_covers_in_mode(&assets, pillarbox, [1600., 900.], [100., 870.]), "left pillarbox margin uncovered");
         assert!(!hud_covers_in_mode(&assets, pillarbox, [1600., 900.], [1500., 870.]), "right pillarbox margin uncovered");
     }
+
+    #[test]
+    fn hud_covers_classic_widescreen_covers_centered_bar_only_and_leaves_wings_uncovered() {
+        use crate::jsonc::Profile;
+        use crate::playtest_hud::Panel;
+
+        let assets = Assets::synthetic(Profile::default(), vec![], Default::default());
+        assets.insert_layout(
+            Panel::HUD_PANEL_CLASSIC,
+            serde_json::json!({
+                "type": "SDHeadsUpPanel",
+                "name": "HUDPanel",
+                "fields": { "anchor": { "x": 0.5, "y": 1 }, "rect": { "y": -104, "height": 104 } },
+                "children": [
+                    { "type": "ClickCatcherWidget", "name": "BGClickCatcher", "fields": { "rect": { "y": 55, "width": 10000, "height": 100 } } },
+                    {
+                        "type": "Widget", "name": "Left", "fields": { "rect": { "width": 165, "height": 104 } },
+                        "children": [{ "type": "AttributeBallWidget", "name": "HealthBall", "fields": { "rect": { "x": 29, "y": 11 } } }]
+                    },
+                    {
+                        "type": "Widget", "name": "Right", "fields": { "rect": { "width": 165, "height": 104 } },
+                        "children": [{ "type": "AttributeBallWidget", "name": "ManaBall", "fields": { "rect": { "x": 54, "y": 11 } } }]
+                    }
+                ]
+            }),
+        );
+
+        // 1066x600 (16:9 600p): centered 800px bar spans x=[133..933], wings [0..133] and [933..1066] uncovered.
+        let mode_1066 = UiMode::classic(Rect::new(0., 0., 1066., 600.), [1066., 600.]);
+        assert!(!hud_covers_in_mode(&assets, mode_1066, [1066., 600.], [10., 580.]), "1066 left wing far");
+        assert!(!hud_covers_in_mode(&assets, mode_1066, [1066., 600.], [132., 580.]), "1066 left wing edge");
+        assert!(!hud_covers_in_mode(&assets, mode_1066, [1066., 600.], [934., 580.]), "1066 right wing edge");
+        assert!(!hud_covers_in_mode(&assets, mode_1066, [1066., 600.], [1055., 580.]), "1066 right wing far");
+        assert!(hud_covers_in_mode(&assets, mode_1066, [1066., 600.], [134., 580.]), "1066 bar left edge");
+        assert!(hud_covers_in_mode(&assets, mode_1066, [1066., 600.], [533., 580.]), "1066 bar center");
+        assert!(hud_covers_in_mode(&assets, mode_1066, [1066., 600.], [932., 580.]), "1066 bar right edge");
+        assert!(hud_covers_in_mode(&assets, mode_1066, [1066., 600.], [200., 530.]), "1066 health globe");
+        assert!(hud_covers_in_mode(&assets, mode_1066, [1066., 600.], [860., 530.]), "1066 mana globe");
+        assert!(!hud_covers_in_mode(&assets, mode_1066, [1066., 600.], [533., 530.]), "1066 gap above middle bar");
+
+        // 853x480 (16:9 480p): must use 640px bar at x=[106.5..746.5], NOT 800px bar!
+        let mode_853 = UiMode::classic(Rect::new(0., 0., 853., 480.), [853., 480.]);
+        assert!(!hud_covers_in_mode(&assets, mode_853, [853., 480.], [50., 460.]), "853 left wing");
+        assert!(!hud_covers_in_mode(&assets, mode_853, [853., 480.], [105., 460.]), "853 left wing edge");
+        assert!(!hud_covers_in_mode(&assets, mode_853, [853., 480.], [748., 460.]), "853 right wing edge");
+        assert!(!hud_covers_in_mode(&assets, mode_853, [853., 480.], [800., 460.]), "853 right wing");
+        assert!(hud_covers_in_mode(&assets, mode_853, [853., 480.], [108., 460.]), "853 bar left edge");
+        assert!(hud_covers_in_mode(&assets, mode_853, [853., 480.], [426.5, 460.]), "853 bar center");
+        assert!(hud_covers_in_mode(&assets, mode_853, [853., 480.], [745., 460.]), "853 bar right edge");
+        assert!(hud_covers_in_mode(&assets, mode_853, [853., 480.], [175., 410.]), "853 health globe");
+        assert!(hud_covers_in_mode(&assets, mode_853, [853., 480.], [675., 410.]), "853 mana globe");
+
+        // 800x600 (4:3 600p): full-width 800px bar spans x=[0..800].
+        let mode_800 = UiMode::classic(Rect::new(0., 0., 800., 600.), [800., 600.]);
+        assert!(hud_covers_in_mode(&assets, mode_800, [800., 600.], [5., 580.]));
+        assert!(hud_covers_in_mode(&assets, mode_800, [800., 600.], [795., 580.]));
+        assert!(!hud_covers_in_mode(&assets, mode_800, [800., 600.], [400., 530.]));
+    }
 }

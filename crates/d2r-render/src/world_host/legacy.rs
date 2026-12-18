@@ -390,6 +390,62 @@ fn advance_env_clock(clock: &mut GameClock, env_objects: &mut EnvObjects, dt: f6
     }
 }
 
+struct LegacyPresentationState {
+    renderer: LegacyRenderer,
+    emulation: LegacyEmulation,
+    widescreen: bool,
+    aspect: LegacyAspectMode,
+    aspect_override: Option<LegacyAspectMode>,
+}
+
+impl LegacyPresentationState {
+    fn from_options(options: &LegacyVideoOptions) -> Self {
+        let clamped = options.clone().clamped();
+        Self {
+            renderer: LegacyRenderer::new(LegacyRenderConfig::from_options(&clamped)),
+            emulation: LegacyEmulation::from_option_str(&clamped.emulation),
+            widescreen: clamped.widescreen,
+            aspect: LegacyAspectMode::resolve(clamped.widescreen),
+            aspect_override: None,
+        }
+    }
+
+    fn apply_options(&mut self, options: &LegacyVideoOptions) {
+        let clamped = options.clone().clamped();
+        self.renderer
+            .set_config(LegacyRenderConfig::from_options(&clamped));
+        self.emulation = LegacyEmulation::from_option_str(&clamped.emulation);
+        self.widescreen = clamped.widescreen;
+        self.aspect = self
+            .aspect_override
+            .unwrap_or_else(|| LegacyAspectMode::resolve(clamped.widescreen));
+    }
+
+    fn set_aspect(&mut self, aspect: LegacyAspectMode) {
+        self.aspect = aspect;
+        self.aspect_override = Some(aspect);
+    }
+
+    fn clear_aspect_override(&mut self) {
+        self.aspect_override = None;
+        self.aspect = LegacyAspectMode::resolve(self.widescreen);
+    }
+
+    fn viewport_for(&self, dst_size: (u32, u32), camera_subtile: [f32; 2]) -> LegacyViewport {
+        let src_size = self
+            .renderer
+            .config()
+            .resolution
+            .effective_size(dst_size, self.aspect);
+        LegacyViewport::new(
+            src_size,
+            dst_size,
+            self.aspect,
+            (camera_subtile[0], camera_subtile[1]),
+        )
+    }
+}
+
 /// Live classic Diablo II 2D world renderer and GPU presentation owner.
 pub struct LegacyWorldView {
     gamefiles: &'static GameFiles,
@@ -408,10 +464,7 @@ pub struct LegacyWorldView {
     loaded_plan_id: usize,
     loaded_act: Option<u8>,
     pl2: Option<Arc<Pl2>>,
-    renderer: LegacyRenderer,
-    emulation: LegacyEmulation,
-    aspect: LegacyAspectMode,
-    aspect_override: Option<LegacyAspectMode>,
+    presentation: LegacyPresentationState,
     blit: Option<(wgpu::TextureFormat, LegacyBlitPass)>,
     last_viewport: Option<LegacyViewport>,
     last_ui_viewport: Option<LegacyUiViewport>,
@@ -424,10 +477,7 @@ impl LegacyWorldView {
             .or_else(|| gamefiles::init_from_env().ok().flatten())
             .ok_or_else(|| "D2R game files are not initialized for legacy 2D rendering".to_owned())?;
         let tables = ClassicTables::load(gf);
-        let config = LegacyRenderConfig::from_options(options);
-        let clamped = options.clone().clamped();
-        let emulation = LegacyEmulation::from_option_str(&clamped.emulation);
-        let aspect = aspect_from_env();
+        let presentation = LegacyPresentationState::from_options(options);
         let clock_start = clock_start_from_env();
         let env_clock = campfire::start_clock(clock_start);
         let env_objects = EnvObjects::new(clock_start);
@@ -448,10 +498,7 @@ impl LegacyWorldView {
             loaded_plan_id: 0,
             loaded_act: None,
             pl2: None,
-            renderer: LegacyRenderer::new(config),
-            emulation,
-            aspect,
-            aspect_override: None,
+            presentation,
             blit: None,
             last_viewport: None,
             last_ui_viewport: None,
@@ -460,22 +507,22 @@ impl LegacyWorldView {
 
     /// Applies updated `LegacyVideoOptions` live on the next frame with zero reload.
     pub fn apply_options(&mut self, options: &LegacyVideoOptions) {
-        let clamped = options.clone().clamped();
-        let cfg = LegacyRenderConfig::from_options(&clamped);
-        self.renderer.set_config(cfg);
-        self.emulation = LegacyEmulation::from_option_str(&clamped.emulation);
-        self.aspect = self.aspect_override.unwrap_or_else(aspect_from_env);
+        self.presentation.apply_options(options);
     }
 
     /// Overrides the active presentation aspect mode (`Pillarbox4x3` or `WidescreenFit`).
     pub fn set_aspect(&mut self, aspect: LegacyAspectMode) {
-        self.aspect = aspect;
-        self.aspect_override = Some(aspect);
+        self.presentation.set_aspect(aspect);
+    }
+
+    /// Clears any explicit aspect override and re-resolves from the active video options.
+    pub fn clear_aspect_override(&mut self) {
+        self.presentation.clear_aspect_override();
     }
 
     /// Returns the active presentation aspect mode.
     pub fn aspect(&self) -> LegacyAspectMode {
-        self.aspect
+        self.presentation.aspect
     }
 
     /// Returns the most recently presented [`LegacyViewport`] for interactive 2D cursor picking.
@@ -490,17 +537,7 @@ impl LegacyWorldView {
 
     /// Computes a [`LegacyViewport`] for the active classic resolution and given swapchain extent.
     pub fn viewport_for(&self, dst_size: (u32, u32), camera_subtile: [f32; 2]) -> LegacyViewport {
-        let src_size = self
-            .renderer
-            .config()
-            .resolution
-            .effective_size(dst_size, self.aspect);
-        LegacyViewport::new(
-            src_size,
-            dst_size,
-            self.aspect,
-            (camera_subtile[0], camera_subtile[1]),
-        )
+        self.presentation.viewport_for(dst_size, camera_subtile)
     }
 
     /// Resolves a skill id to its primary classic missile id from `skills.txt` / `missiles.txt`.
@@ -1138,11 +1175,15 @@ impl LegacyWorldView {
         let pl2 = self.ensure_act_palette(input.act)?;
 
         let swap_size = (swap.width(), swap.height());
-        let src_size = self.renderer.set_effective_resolution(swap_size, self.aspect);
+        let aspect = self.presentation.aspect;
+        let src_size = self
+            .presentation
+            .renderer
+            .set_effective_resolution(swap_size, aspect);
         let viewport = LegacyViewport::new(
             src_size,
             swap_size,
-            self.aspect,
+            aspect,
             (input.camera_subtile[0], input.camera_subtile[1]),
         );
         let ui_viewport = LegacyUiViewport::from_viewport(&viewport);
@@ -1657,7 +1698,7 @@ impl LegacyWorldView {
             }
         }
 
-        let frame = self.renderer.render_with_tile_map_ext(
+        let frame = self.presentation.renderer.render_with_tile_map_ext(
             &self.tile_map,
             &actors,
             &overlays,
@@ -1702,7 +1743,13 @@ impl LegacyWorldView {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            blit.draw(queue, &mut rpass, swap_size, self.emulation, self.aspect);
+            blit.draw(
+                queue,
+                &mut rpass,
+                swap_size,
+                self.presentation.emulation,
+                aspect,
+            );
         }
         queue.submit(Some(encoder.finish()));
 
@@ -1717,13 +1764,6 @@ impl LegacyWorldView {
             item_bounds,
             player_bounds,
         })
-    }
-}
-
-fn aspect_from_env() -> LegacyAspectMode {
-    match std::env::var("D2R_LEGACY_ASPECT").ok().as_deref() {
-        Some("widescreen" | "stretch" | "fit") => LegacyAspectMode::WidescreenFit,
-        _ => LegacyAspectMode::Pillarbox4x3,
     }
 }
 
@@ -2137,6 +2177,70 @@ Id\tLevelName\tLevelType\tAct\tDrlgType\tRain\tIsInside\tIntensity\tRed\tGreen\t
         assert!(eq_empty.is_empty());
     }
 
+    static LEGACY_ASPECT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct UnsetLegacyAspectEnv {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl UnsetLegacyAspectEnv {
+        fn new() -> Self {
+            let lock = LEGACY_ASPECT_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var_os("D2R_LEGACY_ASPECT");
+            // SAFETY: serialized via LEGACY_ASPECT_ENV_LOCK; no other test in this crate reads D2R_LEGACY_ASPECT.
+            unsafe {
+                std::env::remove_var("D2R_LEGACY_ASPECT");
+            }
+            Self { _lock: lock, prev }
+        }
+    }
+
+    impl Drop for UnsetLegacyAspectEnv {
+        fn drop(&mut self) {
+            if let Some(v) = &self.prev {
+                unsafe {
+                    std::env::set_var("D2R_LEGACY_ASPECT", v);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn presentation_options_resolve_and_switch_aspect_mode() {
+        let _env = UnsetLegacyAspectEnv::new();
+
+        let default_opts = LegacyVideoOptions::default();
+        assert!(default_opts.widescreen);
+        let mut state = LegacyPresentationState::from_options(&default_opts);
+        assert_eq!(state.aspect, LegacyAspectMode::WidescreenFit);
+        let wide_vp = state.viewport_for((1920, 1080), [0.0, 0.0]);
+        assert_eq!(wide_vp.src_size, (1066, 600));
+        assert_eq!(wide_vp.aspect, LegacyAspectMode::WidescreenFit);
+
+        let mut pillar_opts = LegacyVideoOptions::default();
+        pillar_opts.widescreen = false;
+        let pillar_state = LegacyPresentationState::from_options(&pillar_opts);
+        assert_eq!(pillar_state.aspect, LegacyAspectMode::Pillarbox4x3);
+        let pillar_vp = pillar_state.viewport_for((1920, 1080), [0.0, 0.0]);
+        assert_eq!(pillar_vp.src_size, (800, 600));
+        assert_eq!(pillar_vp.aspect, LegacyAspectMode::Pillarbox4x3);
+
+        state.apply_options(&pillar_opts);
+        assert_eq!(state.aspect, LegacyAspectMode::Pillarbox4x3);
+        state.apply_options(&default_opts);
+        assert_eq!(state.aspect, LegacyAspectMode::WidescreenFit);
+
+        state.set_aspect(LegacyAspectMode::Pillarbox4x3);
+        state.apply_options(&default_opts);
+        assert_eq!(state.aspect, LegacyAspectMode::Pillarbox4x3);
+
+        state.clear_aspect_override();
+        assert_eq!(state.aspect, LegacyAspectMode::WidescreenFit);
+    }
+
     #[test]
     fn widescreen_effective_resolution_and_ui_viewport_match_aspect() {
         let wide_size =
@@ -2145,8 +2249,44 @@ Id\tLevelName\tLevelType\tAct\tDrlgType\tRain\tIsInside\tIntensity\tRed\tGreen\t
         let wide_vp = LegacyViewport::new(wide_size, (1920, 1080), LegacyAspectMode::WidescreenFit, (0.0, 0.0));
         let wide_ui = LegacyUiViewport::from_viewport(&wide_vp);
         assert_eq!(wide_ui.aspect, LegacyAspectMode::WidescreenFit);
-        assert_eq!(wide_ui.rect, [0.0, 0.0, 1920.0, 1080.0]);
+        assert_eq!(wide_ui.rect, wide_vp.present_rect());
+        assert!(wide_ui.rect[0] >= 0.0 && wide_ui.rect[0] <= 1.0);
+        assert!(wide_ui.rect[1].abs() < 1e-2);
+        assert!((wide_ui.rect[2] - 1920.0).abs() <= 2.0);
+        assert!((wide_ui.rect[3] - 1080.0).abs() < 1e-2);
         assert_eq!(wide_ui.ref_size, [1066.0, 600.0]);
+
+        let wide1610_size =
+            LegacyResolution::Res800x600.effective_size((1920, 1200), LegacyAspectMode::WidescreenFit);
+        assert_eq!(wide1610_size, (960, 600));
+        let wide1610_vp =
+            LegacyViewport::new(wide1610_size, (1920, 1200), LegacyAspectMode::WidescreenFit, (0.0, 0.0));
+        let wide1610_ui = LegacyUiViewport::from_viewport(&wide1610_vp);
+        assert_eq!(wide1610_ui.rect, [0.0, 0.0, 1920.0, 1200.0]);
+        assert_eq!(wide1610_ui.ref_size, [960.0, 600.0]);
+
+        let uw_size =
+            LegacyResolution::Res800x600.effective_size((2560, 1080), LegacyAspectMode::WidescreenFit);
+        assert_eq!(uw_size, (1066, 600));
+        let uw_vp = LegacyViewport::new(uw_size, (2560, 1080), LegacyAspectMode::WidescreenFit, (0.0, 0.0));
+        let uw_ui = LegacyUiViewport::from_viewport(&uw_vp);
+        assert_eq!(uw_ui.aspect, LegacyAspectMode::WidescreenFit);
+        assert_eq!(uw_ui.rect, uw_vp.present_rect());
+        assert!(uw_ui.rect[0] > 300.0);
+        assert!(uw_ui.rect[1].abs() < 1e-2);
+        assert!((uw_ui.rect[2] - 1920.0).abs() <= 2.0);
+        assert!((uw_ui.rect[3] - 1080.0).abs() < 1e-2);
+        assert_eq!(uw_ui.ref_size, [1066.0, 600.0]);
+
+        let wide480_size =
+            LegacyResolution::Res640x480.effective_size((1920, 1080), LegacyAspectMode::WidescreenFit);
+        assert_eq!(wide480_size.1, 480);
+        assert!(wide480_size.0 == 853 || wide480_size.0 == 854);
+        let wide480_vp =
+            LegacyViewport::new(wide480_size, (1920, 1080), LegacyAspectMode::WidescreenFit, (0.0, 0.0));
+        let wide480_ui = LegacyUiViewport::from_viewport(&wide480_vp);
+        assert_eq!(wide480_ui.rect, wide480_vp.present_rect());
+        assert_eq!(wide480_ui.ref_size, [wide480_size.0 as f32, 480.0]);
 
         let box_size =
             LegacyResolution::Res800x600.effective_size((1920, 1080), LegacyAspectMode::Pillarbox4x3);

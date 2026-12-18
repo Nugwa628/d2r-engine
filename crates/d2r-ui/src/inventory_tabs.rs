@@ -178,7 +178,10 @@ pub struct ClassicSidePanelLayout {
 impl ClassicSidePanelLayout {
     pub fn compute(assets: &Assets, mode: UiMode, cols: u8, rows: u8, page: ClassicSidePage) -> Self {
         let anchor_val = assets.var_for(mode, "LeftPanelAnchor");
-        let anchor = if anchor_val.is_object() { jsonc::xy_of(Some(&anchor_val)) } else { CLASSIC_LEFT_PANEL_ANCHOR };
+        let mut anchor = if anchor_val.is_object() { jsonc::xy_of(Some(&anchor_val)) } else { CLASSIC_LEFT_PANEL_ANCHOR };
+        if (anchor[0] - 0.5).abs() < 1e-3 {
+            anchor[0] = mode.classic_left_panel_anchor_x();
+        }
         let root = CLASSIC_LEFT_PANEL_RECT;
         let cols_f = f32::from(cols.max(1));
         let rows_f = f32::from(rows.max(1));
@@ -2775,6 +2778,36 @@ mod tests {
             multi.draw_side_panel(&mut ui, &[], &[]);
             let q = ui.finish().0.quads.into_iter().find(|q| matches!(&q.tex, crate::draw::Tex::Sheet(s) if s.name == "tab_bag2")).unwrap();
             assert_eq!(q.src, loaded_tab2.frame_uv(1), "unselected pressed tab uses frame 1");
+        }
+    }
+
+    #[test]
+    fn classic_widescreen_anchors_charm_side_panel_left_and_toggle_button_right() {
+        let h = Harness::new();
+        let inv = classic_inv_layout();
+        let mut tabs = InventoryTabs::new(vec![page(6, 16, 16, "Charms", vec![CellRect::new(0, 0, 10, 6)])]);
+        tabs.set_side_panel_open(true);
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-2, "{a} vs {b}");
+
+        let cases = [
+            ([800., 600.], 80., 400.),
+            ([1066., 600.], 80., 666.),
+            ([960., 600.], 80., 560.),
+            ([640., 480.], 0., 320.),
+            ([853., 480.], 0., 533.),
+        ];
+        for (ref_size, want_left_x, want_right_x) in cases {
+            let mode = UiMode::classic(Rect::new(0., 0., ref_size[0], ref_size[1]), ref_size);
+            let side_lay = tabs.classic_side_panel_layout(&h.assets, mode).expect("classic side panel");
+            near(side_lay.anchor[0], mode.classic_left_panel_anchor_x());
+            let side_bounds = tabs.side_panel_bounds_in_mode(&h.assets, mode, ref_size).expect("side bounds");
+            near(side_bounds.x, want_left_x);
+            near(side_bounds.right(), want_left_x + 320.);
+
+            let toggle = tabs.toggle_button_rect_in_mode(&h.assets, &inv, mode, ref_size).expect("toggle rect");
+            near(toggle.x, want_right_x + CLASSIC_TOGGLE_AT[0]);
+            near(toggle.w, CLASSIC_TOGGLE_SIZE[0]);
+            assert!(toggle.x >= want_right_x && toggle.right() <= want_right_x + 320.);
         }
     }
 }
