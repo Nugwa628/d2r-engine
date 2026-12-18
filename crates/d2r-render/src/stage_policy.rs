@@ -86,7 +86,7 @@ impl Drop for HostScope {
     }
 }
 
-fn stage_active() -> bool {
+pub(crate) fn stage_active() -> bool {
     HOST.load(Ordering::Acquire) == Host::Stage as u8
 }
 static SAID: AtomicBool = AtomicBool::new(false);

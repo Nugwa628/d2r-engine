@@ -191,3 +191,56 @@ impl AssetReader for GameFilesAssetReader {
             .map_err(|e| e.to_string())
     }
 }
+
+/// Returns whether any process-wide asset/table/JSON mod hooks (`asset.read_raw`,
+/// `asset.parse_json`, or `table.parse_tsv`) are currently registered.
+///
+/// Non-asset hooks (such as UI, input, lifecycle, or tooltip mods) do not alter
+/// asset payloads and return `false`, allowing read-only asset caches to stay active.
+#[inline]
+pub fn has_global_asset_hooks() -> bool {
+    d2_mod::has_global_hooks() && registry_has_asset_hooks(d2_mod::global_hooks())
+}
+
+#[inline]
+fn registry_has_asset_hooks(hooks: &HookRegistry) -> bool {
+    hooks.has_hooks(AssetReadRaw::ID)
+        || hooks.has_hooks(AssetParseJson::ID)
+        || hooks.has_hooks(TableParseTsv::ID)
+}
+
+#[cfg(test)]
+mod tests {
+    use d2_mod::{HookFlow, LifecycleWorldEnter, Phase};
+
+    use super::*;
+
+    #[test]
+    fn has_global_asset_hooks_distinguishes_asset_from_non_asset_hooks() {
+        let empty = HookRegistry::new();
+        assert!(!registry_has_asset_hooks(&empty));
+
+        let non_asset = HookRegistry::new();
+        non_asset.register::<LifecycleWorldEnter, _>("ui-mod", Phase::After, 0, |_| {
+            HookFlow::Continue
+        });
+        assert!(!registry_has_asset_hooks(&non_asset));
+
+        let raw = HookRegistry::new();
+        raw.register::<AssetReadRaw, _>("raw-mod", Phase::After, 0, |_| HookFlow::Continue);
+        assert!(registry_has_asset_hooks(&raw));
+
+        let json = HookRegistry::new();
+        json.register::<AssetParseJson, _>("json-mod", Phase::After, 0, |_| HookFlow::Continue);
+        assert!(registry_has_asset_hooks(&json));
+
+        let tsv = HookRegistry::new();
+        tsv.register::<TableParseTsv, _>("tsv-mod", Phase::After, 0, |_| HookFlow::Continue);
+        assert!(registry_has_asset_hooks(&tsv));
+
+        assert_eq!(
+            has_global_asset_hooks(),
+            d2_mod::has_global_hooks() && registry_has_asset_hooks(d2_mod::global_hooks())
+        );
+    }
+}

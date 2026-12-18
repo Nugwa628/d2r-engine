@@ -1012,6 +1012,15 @@ fn extend_catalogue_direct(cat: &mut Catalogue, root: &Path, lit: bool, lazy_act
     lines
 }
 
+pub(crate) fn on_catalogue_cache_hit(root: &Path, lit: bool) {
+    if !enabled() {
+        return;
+    }
+    set_root(root);
+    LAZY_LIT.store(lit, std::sync::atomic::Ordering::Relaxed);
+    LAZY_FAILED.lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
+
 /// Adds [`PROGRAMS`] to the start catalogue (scene HOOK, beside the camp programs). Returns the console lines.
 ///
 /// the base entry `objfx[-lit]` is ensured here (converted when missing). The shrine entry
@@ -1083,7 +1092,10 @@ fn convert_in_background(root: &Path, lit: bool) -> String {
             c.ensure(&prep, source.as_ref()).map(|_| ()).map_err(|e| e.0)
         });
         match done {
-            Ok(()) => println!("clientportal shrine effects: prepared entry {} converted in the background in {:.1} s; they load from the next start", prep.kind(), t.elapsed().as_secs_f32()),
+            Ok(()) => {
+                super::scene::clear_particle_catalogue_cache();
+                println!("clientportal shrine effects: prepared entry {} converted in the background in {:.1} s; they load from the next start", prep.kind(), t.elapsed().as_secs_f32());
+            }
             Err(e) => println!("clientportal shrine effects: background conversion of {} FAILED: {e}", prep.kind()),
         }
     });

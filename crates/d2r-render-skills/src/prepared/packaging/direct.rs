@@ -270,11 +270,30 @@ pub mod texmeta {
 pub struct DirectSession {
     legacy: PathBuf,
     uber: Mutex<Option<Arc<Uber>>>,
+    uber_init: Mutex<()>,
     files: Mutex<HashMap<String, Arc<[u8]>>>,
     models: Mutex<HashMap<String, Arc<Vec<mesh::Part>>>>,
     tangents: Mutex<HashMap<String, Arc<Vec<Vec<u8>>>>>,
     /// mem-footprint 1212: what the binding reads of a texture file (see [`texmeta`]), per path.
     tex_meta: Mutex<HashMap<String, texmeta::TexMeta>>,
+}
+
+/// Double-checked single-flight initializer so concurrent callers after `release_idle` load once.
+fn get_or_init_single_flight<T, E>(
+    slot: &Mutex<Option<Arc<T>>>,
+    init_guard: &Mutex<()>,
+    load: impl FnOnce() -> std::result::Result<Arc<T>, E>,
+) -> std::result::Result<Arc<T>, E> {
+    if let Some(v) = lock(slot).as_ref() {
+        return Ok(Arc::clone(v));
+    }
+    let _init = lock(init_guard);
+    if let Some(v) = lock(slot).as_ref() {
+        return Ok(Arc::clone(v));
+    }
+    let built = load()?;
+    let mut g = lock(slot);
+    Ok(Arc::clone(g.get_or_insert(built)))
 }
 
 /// Env kill-switch for sharing one process-wide `DirectSession` (avoids re-reading ~160 MB
@@ -304,6 +323,7 @@ impl DirectSession {
         Ok(Self {
             legacy: legacy.to_path_buf(),
             uber: Mutex::new(Some(uber)),
+            uber_init: Mutex::new(()),
             files: Mutex::new(HashMap::new()),
             models: Mutex::new(HashMap::new()),
             tangents: Mutex::new(HashMap::new()),
@@ -312,12 +332,7 @@ impl DirectSession {
     }
 
     fn uber(&self) -> Result<Arc<Uber>> {
-        if let Some(u) = lock(&self.uber).as_ref() {
-            return Ok(Arc::clone(u));
-        }
-        let built = Self::load_uber(&self.legacy)?;
-        let mut g = lock(&self.uber);
-        Ok(Arc::clone(g.get_or_insert(built)))
+        get_or_init_single_flight(&self.uber, &self.uber_init, || Self::load_uber(&self.legacy))
     }
 
     /// Release the PopcornFX uber shader containers (~115 MiB) and cached model/file/tangent
@@ -1622,6 +1637,48 @@ mod tests {
         let p_tiny = parse_particle_texture(&tex_tiny, DirectTexMode::ParticleUnorm1024).unwrap();
         assert_eq!((p_tiny.width, p_tiny.height, p_tiny.mips, p_tiny.format_tag), (2, 2, 1, 31));
         assert_eq!(p_tiny.data.len(), 16);
+    }
+
+    #[test]
+    fn uber_single_flight_loads_once_across_concurrent_workers_and_after_idle_release() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+        use std::time::Duration;
+
+        let slot: Arc<Mutex<Option<Arc<usize>>>> = Arc::new(Mutex::new(None));
+        let init_guard: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+        let loads = Arc::new(AtomicUsize::new(0));
+
+        let run_wave = |expected_loads: usize| {
+            let barrier = Arc::new(Barrier::new(8));
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let slot = Arc::clone(&slot);
+                    let init_guard = Arc::clone(&init_guard);
+                    let loads = Arc::clone(&loads);
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        get_or_init_single_flight(&slot, &init_guard, || -> Result<Arc<usize>> {
+                            let n = loads.fetch_add(1, Ordering::SeqCst) + 1;
+                            std::thread::sleep(Duration::from_millis(15));
+                            Ok(Arc::new(n))
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect();
+            let results: Vec<Arc<usize>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            assert_eq!(loads.load(Ordering::SeqCst), expected_loads);
+            for r in &results[1..] {
+                assert!(Arc::ptr_eq(&results[0], r));
+            }
+            assert_eq!(*results[0], expected_loads);
+        };
+
+        run_wave(1);
+        assert!(lock(&slot).take().is_some());
+        run_wave(2);
     }
 }
 

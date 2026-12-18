@@ -515,6 +515,155 @@ pub fn take<T>(slot: &mut JobSlot<T>, log: &mut Vec<(&'static str, f64, f64, f64
     }
 }
 
+const COMMON_CATALOGUE_ENVS: &[&str] = &[
+    "D2R_CAST_DIRECT_PVM",
+    "D2R_PREPARED",
+    "D2R_PREPARED_DIR",
+    "D2R_PARTICLE_RELEASE",
+    "D2R_WATER_MESH_TINT",
+    "D2R_DMESH_COLORS",
+    "D2R_DMESH_SRGB",
+    "D2R_SHAPE_FRAME",
+    "D2R_PVM_BOOL_DEFAULTS",
+    "D2R_PVM_DECL_DEFAULTS",
+    "D2R_PVM_DECL_FIRST",
+    "D2R_PVM_DECL_FIRST_SCOPE",
+];
+
+const BASE_CATALOGUE_ENVS: &[&str] = &[
+    "D2R_CAMP",
+    "D2R_CAMP_LIT",
+    "D2R_CAMP_FASTLIT",
+    "D2R_CAMP_DIRECT_PVM",
+    "D2R_PLACED",
+    "D2R_CAMP_LIGHTONLY",
+    "D2R_MAP_NATIVE_AXES",
+    "D2R_OBJECT_FX",
+    "D2R_OBJECT_DIRECT_PVM",
+    "D2R_OBJECT_LAZY_BIND",
+    "D2R_OBJECT_FX_ONLY",
+    "D2R_OBJECT_HOST",
+    "D2R_RED_PORTAL_FX",
+    "D2R_SHRINE_FX",
+    "D2R_FOREST_ALTAR_FX",
+    "D2R_OBJFX_OMIT_UNPORTED",
+    "D2R_OBJECT_PACKED",
+    "D2R_OBJECT_STATES",
+    "D2R_OBJECT_STATE_TRANSITION",
+    "D2R_STANDARD_MESH_ALBEDO",
+    "D2R_SOFT_BILLBOARD",
+    "D2R_VIS_SCREEN",
+    "D2R_VIS_DIRECT_PVM",
+    "D2R_RAIN",
+    "D2R_SNOW",
+    "D2R_RAIN_DIRECT_PVM",
+    "D2R_CORE_DIRECT_PVM",
+    "D2R_MONSTERS",
+    "D2R_MONSTER_KINDFALLEN1",
+    "D2R_MONSTER_TORCH",
+    "D2R_TORCH_DIRECT_PVM",
+    "D2R_ACTOR_AMBIENT_FX",
+    "D2R_ACTOR_AMBIENT_DIRECT_PVM",
+    "D2R_ORB_SKULL_RECOLOUR",
+];
+
+const LAVA_CATALOGUE_ENVS: &[&str] = &[
+    "D2R_LAVA_FX",
+    "D2R_LAVA_BURST_SLOTS",
+    "D2R_FORTRESS_OBJECTS",
+    "D2R_RIVER_BRAZIERS",
+    "D2R_LAVA_DIRECT_PVM",
+];
+
+fn snapshot_envs(slices: &[&[&str]]) -> Vec<Option<String>> {
+    slices.iter().flat_map(|s| s.iter()).map(|k| std::env::var(k).ok()).collect()
+}
+
+fn catalogue_source_identity(root: &Path) -> (bool, Option<PathBuf>, PathBuf) {
+    match d2r_assets::gamefiles::active() {
+        Some(gf) => (true, Some(gf.mirror().to_path_buf()), root.to_path_buf()),
+        None => (false, None, root.to_path_buf()),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BaseCacheKey {
+    gamefiles_active: bool,
+    gamefiles_mirror: Option<PathBuf>,
+    root: PathBuf,
+    p_keys: BTreeSet<String>,
+    live_orbs: bool,
+    player_actor: bool,
+    lit: bool,
+    camp: bool,
+    object_fx_wanted: bool,
+    engine_item_fx: bool,
+    env: Vec<Option<String>>,
+}
+
+impl BaseCacheKey {
+    fn capture(
+        root: &Path,
+        p_keys: &BTreeSet<String>,
+        live_orbs: bool,
+        player_actor: bool,
+        lit: bool,
+        camp: bool,
+        object_fx_wanted: bool,
+        engine_item_fx: bool,
+    ) -> Self {
+        let (gamefiles_active, gamefiles_mirror, root) = catalogue_source_identity(root);
+        Self {
+            gamefiles_active,
+            gamefiles_mirror,
+            root,
+            p_keys: p_keys.clone(),
+            live_orbs,
+            player_actor,
+            lit,
+            camp,
+            object_fx_wanted,
+            engine_item_fx,
+            env: snapshot_envs(&[COMMON_CATALOGUE_ENVS, BASE_CATALOGUE_ENVS]),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LavaCacheKey {
+    gamefiles_active: bool,
+    gamefiles_mirror: Option<PathBuf>,
+    root: PathBuf,
+    lit: bool,
+    lava_bucket: super::lava_fx::LavaBucket,
+    env: Vec<Option<String>>,
+}
+
+impl LavaCacheKey {
+    fn capture(root: &Path, lit: bool, lava_bucket: super::lava_fx::LavaBucket) -> Self {
+        let (gamefiles_active, gamefiles_mirror, root) = catalogue_source_identity(root);
+        Self {
+            gamefiles_active,
+            gamefiles_mirror,
+            root,
+            lit,
+            lava_bucket,
+            env: snapshot_envs(&[COMMON_CATALOGUE_ENVS, LAVA_CATALOGUE_ENVS]),
+        }
+    }
+}
+
+static BASE_CATALOGUE_CACHE: super::particles::SingleSlotCache<BaseCacheKey, Arc<mp::Catalogue>> =
+    super::particles::SingleSlotCache::new();
+static LAVA_CATALOGUE_CACHE: super::particles::SingleSlotCache<LavaCacheKey, Arc<mp::Catalogue>> =
+    super::particles::SingleSlotCache::new();
+
+/// Clears cached world particle catalogues so the next world open rebuilds from scratch.
+pub fn clear_particle_catalogue_cache() {
+    BASE_CATALOGUE_CACHE.clear();
+    LAVA_CATALOGUE_CACHE.clear();
+}
+
 /// 908 generated: the particle catalogue (every qualified original recording, orbs, skull flights,
 /// Diablo casts, camp extension). Moved here unchanged from `Scene::new` (prep P2).
 pub fn generated_particle_catalogue(root: &Path, live_orbs: bool, player_actor: bool, lit: bool, lava_fx: Option<u32>) -> Result<Arc<mp::Catalogue>, String> {
@@ -558,6 +707,70 @@ fn catalogue_with_preload(root: &Path, live_orbs: bool, player_actor: bool, lit:
     };
     // The connected client host loads the cast and buff programs without the viewer's player path.
     let casts = player_actor || super::client::cast_catalogue();
+    let keep_on = super::particles::catalogue_keep_on();
+    if !keep_on {
+        clear_particle_catalogue_cache();
+    }
+    let object_fx_wanted = crate::stage_policy::object_fx_wanted();
+    let engine_item_fx = super::item_fx::engine_item_fx_on();
+    let lava_bucket = lava_fx.and_then(super::lava_fx::bucket_for);
+    let can_cache = keep_on
+        && preload.is_none()
+        && !crate::stage_policy::stage_active()
+        && !super::frontend::fx::enabled()
+        && camp
+        && !d2r_assets::mod_hooks::has_global_asset_hooks()
+        && (lava_fx.is_none() || lava_bucket.is_some());
+    let base_key = can_cache.then(|| BaseCacheKey::capture(root, &p_keys, live_orbs, player_actor, lit, camp, object_fx_wanted, engine_item_fx));
+    let lava_key = can_cache.then(|| lava_bucket.map(|b| LavaCacheKey::capture(root, lit, b))).flatten();
+    if let Some(ref bkey) = base_key {
+        if let Some(cached_base) = BASE_CATALOGUE_CACHE.get(bkey) {
+            let t_hit = Instant::now();
+            if camp && object_fx_wanted {
+                super::object_fx::on_catalogue_cache_hit(root, lit);
+            }
+            stopped()?;
+            let cached_lava = match (lava_bucket, lava_key) {
+                (Some(bucket), Some(lkey)) => {
+                    if let Some(hit) = LAVA_CATALOGUE_CACHE.get(&lkey) {
+                        Some(hit)
+                    } else {
+                        let mut part = mp::Catalogue { effects: BTreeMap::new() };
+                        super::lava_fx::extend_catalogue_bucket(&mut part, root, lit, bucket);
+                        stopped()?;
+                        let part = Arc::new(part);
+                        LAVA_CATALOGUE_CACHE.put(lkey, Arc::clone(&part));
+                        Some(part)
+                    }
+                }
+                _ => None,
+            };
+            stopped()?;
+            let need_cast_lazy = casts && !mp::castbg::start_late(root, late);
+            stopped()?;
+            let out = if cached_lava.is_none() && !need_cast_lazy {
+                cached_base
+            } else {
+                let mut effects = cached_base.effects.clone();
+                if let Some(lava) = cached_lava {
+                    super::particles::merge_first_wins(&mut effects, lava.effects.iter().map(|(k, v)| (k.clone(), Arc::clone(v))));
+                }
+                let mut cat = mp::Catalogue { effects };
+                if need_cast_lazy {
+                    mp::cast::extend_catalogue_lazy(&mut cat, root);
+                }
+                stopped()?;
+                Arc::new(cat)
+            };
+            println!(
+                "906 particle catalogue (loadperf): kept base reused ({} effects) in {:.1} ms ({}=0: rebuild)",
+                out.effects.len(),
+                t_hit.elapsed().as_secs_f64() * 1e3,
+                super::particles::CATALOGUE_KEEP_ENV
+            );
+            return Ok(out);
+        }
+    }
     let parallel = casts && std::env::var("D2R_CATALOGUE_PARALLEL").map_or(true, |v| v != "0");
     let t0 = std::time::Instant::now();
     let (base, ext) = std::thread::scope(|s| {
@@ -571,7 +784,7 @@ fn catalogue_with_preload(root: &Path, live_orbs: bool, player_actor: bool, lit:
                 })
                 .expect("cast/buff catalogue thread")
         });
-        let base = (|| -> Result<mp::Catalogue, String> {
+        let base = (|| -> Result<(mp::Catalogue, Option<mp::Catalogue>), String> {
             // The camp, lava, server object, vis and weather extensions only add their
             // own programs (`or_insert`), so each loads on its own thread into its own catalogue beside the placed
             // bundles and is merged in the old order (the first key wins as before). They were one serial lap of the
@@ -586,7 +799,7 @@ fn catalogue_with_preload(root: &Path, live_orbs: bool, player_actor: bool, lit:
             if let Some(level) = lava_fx {
                 before.push(("lava", Box::new(move |c| { super::lava_fx::extend_catalogue(c, root, lit, level); vec![] })));
             }
-            if camp && crate::stage_policy::object_fx_wanted() {
+            if camp && object_fx_wanted {
                 before.push(("server objects", Box::new(move |c| super::object_fx::extend_catalogue(c, root, lit)))); // Server object effects (town portal)
             } else if camp {
                 println!("realm front-end catalogue: server object effects not loaded (no server units on the stage; D2R_FE_OBJECT_FX=1 loads them)");
@@ -598,7 +811,7 @@ fn catalogue_with_preload(root: &Path, live_orbs: bool, player_actor: bool, lit:
             let beside = std::env::var("D2R_CATALOGUE_PARTS").map_or(true, |v| v.trim() != "0");
             let n_before = before.len();
             let mut laps: Vec<String> = Vec::new();
-            let (c, placed_s) = std::thread::scope(|scope| -> Result<_, String> {
+            let (c, lava_part, placed_s) = std::thread::scope(|scope| -> Result<_, String> {
                 let mut jobs = Vec::new();
                 let mut serial = Vec::new();
                 for (name, f) in before.into_iter().chain(after) {
@@ -629,58 +842,113 @@ fn catalogue_with_preload(root: &Path, live_orbs: bool, player_actor: bool, lit:
                 if let Some(e) = failed {
                     return Err(e);
                 }
-                let merge = |c: &mut mp::Catalogue, laps: &mut Vec<String>, (name, (part, lines, s)): (&'static str, (mp::Catalogue, Vec<String>, f64))| {
-                    for (k, e) in part.effects {
-                        c.effects.entry(k).or_insert(e);
+                let mut lava_part: Option<mp::Catalogue> = None;
+                let merge = |c: &mut mp::Catalogue, lava_out: &mut Option<mp::Catalogue>, laps: &mut Vec<String>, (name, (part, lines, s)): (&'static str, (mp::Catalogue, Vec<String>, f64))| {
+                    if name == "lava" {
+                        *lava_out = Some(part);
+                    } else {
+                        super::particles::merge_first_wins(&mut c.effects, part.effects);
                     }
                     for l in lines { println!("{l}"); }
                     laps.push(format!("{name} {s:.1} s"));
                 };
                 let mut parts = parts.into_iter();
                 let mut serial = serial.into_iter();
-                let run = |c: &mut mp::Catalogue, laps: &mut Vec<String>, (name, f): Part| {
+                let run = |c: &mut mp::Catalogue, lava_out: &mut Option<mp::Catalogue>, laps: &mut Vec<String>, (name, f): Part| {
                     let t = std::time::Instant::now();
-                    for l in f(c) { println!("{l}"); }
+                    if name == "lava" {
+                        let mut part = mp::Catalogue { effects: BTreeMap::new() };
+                        for l in f(&mut part) { println!("{l}"); }
+                        *lava_out = Some(part);
+                    } else {
+                        for l in f(c) { println!("{l}"); }
+                    }
                     laps.push(format!("{name} {:.1} s", t.elapsed().as_secs_f64()));
                 };
                 for _ in 0..n_before {
-                    if let Some(p) = parts.next() { merge(&mut c, &mut laps, p) } else if let Some(p) = serial.next() { run(&mut c, &mut laps, p) }
+                    if let Some(p) = parts.next() {
+                        merge(&mut c, &mut lava_part, &mut laps, p);
+                    } else if let Some(p) = serial.next() {
+                        run(&mut c, &mut lava_part, &mut laps, p);
+                    }
                 }
                 super::frontend::fx::extend_with_preload(&mut c, root, lit, preload);
                 // D2r-client sets player_actor=false and opts in via
                 // classfx::use_engine_item_fx(), so gate actor item FX catalogue extension on engine_item_fx_on too.
-                if player_actor || super::item_fx::engine_item_fx_on() {
+                if player_actor || engine_item_fx {
                     crate::world_host::scene_hooks::extend_catalogue_actors(&mut c, root); // world step 5c HOOK (viewer: monsters::extend_catalogue_torch); monster HOOK (torch: the Fallen torch flame program)
                 }
-                for p in parts { merge(&mut c, &mut laps, p) }
-                for p in serial { run(&mut c, &mut laps, p) }
-                Ok((c, placed_s))
+                for p in parts { merge(&mut c, &mut lava_part, &mut laps, p) }
+                for p in serial { run(&mut c, &mut lava_part, &mut laps, p) }
+                Ok((c, lava_part, placed_s))
             })?;
             println!("906 particle catalogue base (start): placed/orb/skull/Diablo bundles {placed_s:.1} s ({} effects), camp effects {:.1} s", c.effects.len(), t0.elapsed().as_secs_f64() - placed_s);
             println!("906 particle catalogue parts (loadperf): {} ({}; D2R_CATALOGUE_PARTS=0: one after the other)", laps.join(", "), if beside { "each on its own thread beside the placed bundles" } else { "one after the other" });
-            Ok(c)
+            Ok((c, lava_part))
         })();
         let base_s = t0.elapsed().as_secs_f64();
         (base.map(|c| (c, base_s)), ext.map(|h| h.join().map_err(|_| "cast/buff catalogue thread panicked".to_string())))
     });
-    let (mut p_catalogue, base_s) = base?;
+    let ((base_without_lava, lava_part), base_s) = base?;
     stopped()?;
-    if let Some(ext) = ext {
-        let (ext, ext_s) = ext?;
-        stopped()?;
-        for (k, e) in ext.effects {
-            p_catalogue.effects.entry(k).or_insert(e);
+    let (base_arc, mut p_catalogue) = if let Some(bkey) = base_key {
+        let arc = Arc::new(base_without_lava);
+        BASE_CATALOGUE_CACHE.put(bkey, Arc::clone(&arc));
+        (Some(arc), None)
+    } else {
+        (None, Some(base_without_lava))
+    };
+    let lava_arc = match (lava_part, lava_key) {
+        (Some(lava), Some(lkey)) => {
+            let arc = Arc::new(lava);
+            LAVA_CATALOGUE_CACHE.put(lkey, Arc::clone(&arc));
+            Some(arc)
         }
-        println!("906 particle catalogue (start): base {base_s:.1} s, casts/buffs {ext_s:.1} s in parallel, both {:.1} s (D2R_CATALOGUE_PARALLEL=0: one after the other)", t0.elapsed().as_secs_f64());
-    } else if casts {
-        extensions(&mut p_catalogue);
-    }
+        (Some(lava), None) => Some(Arc::new(lava)),
+        (None, _) => None,
+    };
+    let ext_result = match ext {
+        Some(ext) => {
+            let (ext, ext_s) = ext?;
+            stopped()?;
+            Some((ext, ext_s))
+        }
+        None => None,
+    };
+    let need_sync_ext = ext_result.is_none() && casts && !mp::castbg::start_late(root, late);
+    let has_ext_effects = ext_result.as_ref().is_some_and(|(e, _)| !e.effects.is_empty());
+    let out = if lava_arc.is_none() && !has_ext_effects && !need_sync_ext {
+        if let Some((_, ext_s)) = ext_result {
+            println!("906 particle catalogue (start): base {base_s:.1} s, casts/buffs {ext_s:.1} s in parallel, both {:.1} s (D2R_CATALOGUE_PARALLEL=0: one after the other)", t0.elapsed().as_secs_f64());
+        }
+        match (base_arc, p_catalogue) {
+            (Some(arc), _) => arc,
+            (None, Some(cat)) => Arc::new(cat),
+            (None, None) => unreachable!(),
+        }
+    } else {
+        let mut cat = match p_catalogue.take() {
+            Some(cat) => cat,
+            None => mp::Catalogue { effects: base_arc.as_ref().expect("cached base").effects.clone() },
+        };
+        if let Some(lava) = lava_arc {
+            super::particles::merge_first_wins(&mut cat.effects, lava.effects.iter().map(|(k, v)| (k.clone(), Arc::clone(v))));
+        }
+        if let Some((ext, ext_s)) = ext_result {
+            super::particles::merge_first_wins(&mut cat.effects, ext.effects);
+            println!("906 particle catalogue (start): base {base_s:.1} s, casts/buffs {ext_s:.1} s in parallel, both {:.1} s (D2R_CATALOGUE_PARALLEL=0: one after the other)", t0.elapsed().as_secs_f64());
+        } else if need_sync_ext {
+            mp::cast::extend_catalogue_lazy(&mut cat, root);
+        }
+        stopped()?;
+        Arc::new(cat)
+    };
     stopped()?;
     let (read, written, files) = mp::pack::stats();
     println!("906 particle catalogue bundle packs (start): {read} read, {written} written, {files} single files read ({}=0: files only)", mp::pack::ENV);
     let released = mp::RELEASED.load(std::sync::atomic::Ordering::Relaxed);
     println!("906 particle catalogue cast/buff recorded sample bodies released (start): {:.1} MiB (read back on first use; {}=0: kept)", released as f64 / 1048576.0, mp::RELEASE_ENV);
-    Ok(Arc::new(p_catalogue))
+    Ok(out)
 }
 
 /// 908 generated mode: per-piece scene effects and the box keys of the
@@ -7812,6 +8080,76 @@ pub mod pairthread_tests {
         assert_eq!(super::OTHER_FLIPS.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(super::HAIR_DID_FLIP.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(!super::super::generated::NEAR_SET_DONE.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    #[ignore = "installed game files (D2R_GAME_FILES)"]
+    fn generated_particle_catalogue_cache_hit_matches_uncached_across_acts() {
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<String>,
+        }
+        impl EnvGuard {
+            fn set(key: &'static str, val: Option<&str>) -> Self {
+                let prev = std::env::var(key).ok();
+                unsafe {
+                    match val {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+                Self { key, prev }
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.prev {
+                        Some(v) => std::env::set_var(self.key, v),
+                        None => std::env::remove_var(self.key),
+                    }
+                }
+            }
+        }
+
+        let _gf = d2r_assets::gamefiles::require();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let shape = |c: &crate::map_particles::Catalogue| -> std::collections::BTreeMap<String, usize> {
+            c.effects.iter().map(|(k, v)| (k.clone(), v.records.len())).collect()
+        };
+
+        super::clear_particle_catalogue_cache();
+        let _keep_on = EnvGuard::set(super::super::particles::CATALOGUE_KEEP_ENV, Some("1"));
+        let cold_base = super::generated_particle_catalogue(&root, false, false, true, None).unwrap();
+        let t_hit_base = std::time::Instant::now();
+        let warm_base = super::generated_particle_catalogue(&root, false, false, true, None).unwrap();
+        let hit_base_ms = t_hit_base.elapsed().as_secs_f64() * 1e3;
+        assert!(hit_base_ms < 50.0, "base cache hit took {hit_base_ms:.2} ms (expected < 50 ms)");
+        assert!(std::sync::Arc::ptr_eq(&cold_base, &warm_base));
+
+        let fortress_first = super::generated_particle_catalogue(&root, false, false, true, Some(103)).unwrap();
+        let t_hit_fort = std::time::Instant::now();
+        let fortress_second = super::generated_particle_catalogue(&root, false, false, true, Some(103)).unwrap();
+        let hit_fort_ms = t_hit_fort.elapsed().as_secs_f64() * 1e3;
+        assert!(hit_fort_ms < 50.0, "Act IV Fortress cache hit took {hit_fort_ms:.2} ms (expected < 50 ms)");
+        assert_eq!(shape(&fortress_first), shape(&fortress_second));
+
+        let lava_first = super::generated_particle_catalogue(&root, false, false, true, Some(107)).unwrap();
+        let t_hit_lava = std::time::Instant::now();
+        let lava_second = super::generated_particle_catalogue(&root, false, false, true, Some(107)).unwrap();
+        let hit_lava_ms = t_hit_lava.elapsed().as_secs_f64() * 1e3;
+        assert!(hit_lava_ms < 50.0, "Act IV Lava cache hit took {hit_lava_ms:.2} ms (expected < 50 ms)");
+        assert_eq!(shape(&lava_first), shape(&lava_second));
+
+        drop(_keep_on);
+        let _keep_off = EnvGuard::set(super::super::particles::CATALOGUE_KEEP_ENV, Some("0"));
+        let uncached_base = super::generated_particle_catalogue(&root, false, false, true, None).unwrap();
+        let uncached_fort = super::generated_particle_catalogue(&root, false, false, true, Some(103)).unwrap();
+        let uncached_lava = super::generated_particle_catalogue(&root, false, false, true, Some(107)).unwrap();
+
+        assert_eq!(shape(&warm_base), shape(&uncached_base));
+        assert_eq!(shape(&fortress_second), shape(&uncached_fort));
+        assert_eq!(shape(&lava_second), shape(&uncached_lava));
     }
 }
 

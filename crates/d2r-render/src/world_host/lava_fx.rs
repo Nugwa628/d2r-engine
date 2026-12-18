@@ -40,14 +40,27 @@ pub fn prewarm_for(plan: Option<&crate::world_host::generated::PlanArg>) -> Opti
     level_with_fx(first.try_into().ok()?)
 }
 
-/// The Act IV level (103..=108) or Act V Hell portal (125..=127, `LvlType 35: Act 5 - Lava`, Batch 27)
-/// if it loads families of this module.
-pub fn level_with_fx(level: u32) -> Option<u32> {
-    if (103..=108).contains(&level) || (super::lava::act5_lava_on() && (125..=127).contains(&level)) {
-        Some(level)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum LavaBucket {
+    Fortress,
+    Lava,
+}
+
+/// Classifies Act IV (103..=108) and Act V Hell portal (125..=127) levels into their catalogue bucket.
+pub(crate) fn bucket_for(level: u32) -> Option<LavaBucket> {
+    if (103..=106).contains(&level) {
+        Some(LavaBucket::Fortress)
+    } else if matches!(level, 107 | 108) || (super::lava::act5_lava_on() && (125..=127).contains(&level)) {
+        Some(LavaBucket::Lava)
     } else {
         None
     }
+}
+
+/// The Act IV level (103..=108) or Act V Hell portal (125..=127, `LvlType 35: Act 5 - Lava`, Batch 27)
+/// if it loads families of this module.
+pub fn level_with_fx(level: u32) -> Option<u32> {
+    bucket_for(level).map(|_| level)
 }
 
 #[derive(Clone, Copy)]
@@ -124,15 +137,11 @@ impl Preparer for RiverFx {
     }
 }
 
-/// `level`: the Act IV level ([`level_with_fx`]); 107/108 load the lava and brazier families, 103..=106 the fortress
-/// objects and the braziers.
-pub fn extend_catalogue(catalogue: &mut Catalogue, root: &Path, lit: bool, level: u32) {
+pub(crate) fn extend_catalogue_bucket(catalogue: &mut Catalogue, root: &Path, lit: bool, bucket: LavaBucket) {
     let expanded_splash = std::env::var("D2R_LAVA_BURST_SLOTS").as_deref() != Ok("0");
-    // The town group (103..=106) places the fortress objects and the hell braziers 1/2 (Outer Steppes).
-    let families: &[(&str, Family)] = if level < 107 {
-        &[("D2R_FORTRESS_OBJECTS", Family::Fortress), ("D2R_RIVER_BRAZIERS", Family::Braziers)]
-    } else {
-        &[("D2R_LAVA_FX", Family::Lava { expanded_splash }), ("D2R_RIVER_BRAZIERS", Family::Braziers)]
+    let families: &[(&str, Family)] = match bucket {
+        LavaBucket::Fortress => &[("D2R_FORTRESS_OBJECTS", Family::Fortress), ("D2R_RIVER_BRAZIERS", Family::Braziers)],
+        LavaBucket::Lava => &[("D2R_LAVA_FX", Family::Lava { expanded_splash }), ("D2R_RIVER_BRAZIERS", Family::Braziers)],
     };
     for &(switch, family) in families {
         if std::env::var(switch).as_deref() != Ok("0") {
@@ -142,6 +151,13 @@ pub fn extend_catalogue(catalogue: &mut Catalogue, root: &Path, lit: bool, level
             }
         }
     }
+}
+
+/// `level`: the Act IV level ([`level_with_fx`]); 107/108 load the lava and brazier families, 103..=106 the fortress
+/// objects and the braziers.
+pub fn extend_catalogue(catalogue: &mut Catalogue, root: &Path, lit: bool, level: u32) {
+    let bucket = if level < 107 { LavaBucket::Fortress } else { LavaBucket::Lava };
+    extend_catalogue_bucket(catalogue, root, lit, bucket);
 }
 
 /// Bind Act IV lava and river brazier particle programs directly in memory via `direct`
