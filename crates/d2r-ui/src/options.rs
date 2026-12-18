@@ -197,8 +197,8 @@ pub struct Options {
     capture: bool,
     /// KeyBindingPanel sound keys raised outside the draw (capture end, clear), played by the next [`draw`]
     sound_keys: Vec<&'static str>,
-    /// Shift went down while waiting: the next key binds as Shift + key, Shift let go alone binds Shift
-    capture_shift: bool,
+    /// Pending chord modifier held during capture: next key binds as chord, releasing alone binds the modifier.
+    capture_mod: Option<CaptureMod>,
     blink: f32,
     /// one line under the buttons: the last save / reload problem or result
     pub last_error: Option<String>,
@@ -218,6 +218,12 @@ pub struct Options {
     pub listed: Vec<(String, Option<String>)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureMod {
+    Shift,
+    Ctrl,
+}
+
 /// The viewer's Preview checkbox removes the dark backdrop and draws the window at [`SEE_ALPHA`]
 /// except for the checkbox and the active row (label, control and value). The former shortcut P and
 /// changes to sliders, selectors or checkboxes cannot activate preview. A recent change on another
@@ -235,7 +241,7 @@ impl Options {
             let (b, m, e) = read_bindings(&mut s);
             (b, m, s.snapshot(), e.or_else(|| s.last_error.clone()))
         };
-        let mut o = Options { store, npc_speech_only: false, panel: SETTINGS, host: None, tab: 0, applied, edit: saved.clone(), saved, edit_mods: saved_mods.clone(), saved_mods, selected: None, capture: false, sound_keys: Vec::new(), capture_shift: false, blink: 0., last_error: err, build: crate::credits::Build { ngx: false, ffmpeg: false, steam: false }, preview: false, see: None, keep: Vec::new(), bg_quad: None, vram: None, listed: Vec::new() };
+        let mut o = Options { store, npc_speech_only: false, panel: SETTINGS, host: None, tab: 0, applied, edit: saved.clone(), saved, edit_mods: saved_mods.clone(), saved_mods, selected: None, capture: false, sound_keys: Vec::new(), capture_mod: None, blink: 0., last_error: err, build: crate::credits::Build { ngx: false, ffmpeg: false, steam: false }, preview: false, see: None, keep: Vec::new(), bg_quad: None, vram: None, listed: Vec::new() };
         o.tab = o.first_tab();
         o
     }
@@ -380,7 +386,7 @@ impl Options {
         }
         self.selected = None;
         self.capture = false;
-        self.capture_shift = false;
+        self.capture_mod = None;
         self.see = None;
     }
 
@@ -393,7 +399,7 @@ impl Options {
         self.edit_mods = self.saved_mods.clone();
         self.selected = None;
         self.capture = false;
-        self.capture_shift = false;
+        self.capture_mod = None;
         self.see = None;
         self.preview = false;
     }
@@ -545,59 +551,75 @@ impl Options {
     /// (used on focus loss, tab switches, Apply/Reload/Default).
     pub fn cancel_capture(&mut self) {
         self.capture = false;
-        self.capture_shift = false;
+        self.capture_mod = None;
     }
 
-    /// Next input while waiting: Esc cancels (HYPOTHESIS), anything else binds (conflict rule in
-    /// `Bindings::assign`).
-    ///
-    /// Shift (host policy) waits for another key. The next keyboard key binds as Shift + key
-    /// ([`Input::ShiftKey`]); Shift let go without another key binds Shift itself ([`Options::capture_shift_held`]).
-    /// A mouse button or the wheel after Shift binds plainly.
+    /// Next input while waiting: Esc cancels, Shift/Ctrl wait for a chorded key, mouse/wheel bind plainly.
     pub fn capture_key(&mut self, i: Input) {
         if !self.capture {
             return;
         }
         if let Input::Key(vk) = i {
             if bindings::VK_SHIFTS.contains(&vk) {
-                self.capture_shift = true;
+                self.capture_mod = Some(CaptureMod::Shift);
+                return;
+            }
+            if bindings::VK_CTRLS.contains(&vk) {
+                self.capture_mod = Some(CaptureMod::Ctrl);
                 return;
             }
         }
         self.capture = false;
-        let shift = std::mem::take(&mut self.capture_shift);
+        let modifier = self.capture_mod.take();
         if i == Input::Key(0x1B) {
             self.sound_keys.push("cancelBindingSound");
             return;
         }
         self.sound_keys.push("changeBindingSound");
-        let i = match i {
-            Input::Key(vk) if shift => Input::ShiftKey(vk),
-            other => other,
+        let i = match (i, modifier) {
+            (Input::Key(vk), Some(CaptureMod::Shift)) => Input::ShiftKey(vk),
+            (Input::Key(vk), Some(CaptureMod::Ctrl)) => Input::CtrlKey(vk),
+            (other, _) => other,
         };
         if let Some((c, s)) = self.selected {
             bindings::assign_row(&mut self.edit, &mut self.edit_mods, c, s, i);
         }
     }
 
-    /// Every frame while the window is open: whether Shift is held. Shift let go while waiting with no other key
-    /// binds Shift (the Run / Fly Fast default).
-    pub fn capture_shift_held(&mut self, held: bool) {
-        if self.capture && self.capture_shift && !held {
-            self.capture_shift = false;
-            self.capture = false;
-            self.sound_keys.push("changeBindingSound");
-            if let Some((c, s)) = self.selected {
-                bindings::assign_row(&mut self.edit, &mut self.edit_mods, c, s, Input::Key(0x10));
-            }
+    fn finish_bare_modifier(&mut self, vk: u16) {
+        self.capture_mod = None;
+        self.capture = false;
+        self.sound_keys.push("changeBindingSound");
+        if let Some((c, s)) = self.selected {
+            bindings::assign_row(&mut self.edit, &mut self.edit_mods, c, s, Input::Key(vk));
         }
+    }
+
+    /// Every frame while the window is open: releasing Shift alone while capturing binds Shift itself.
+    pub fn capture_shift_held(&mut self, held: bool) {
+        if self.capture && self.capture_mod == Some(CaptureMod::Shift) && !held {
+            self.finish_bare_modifier(0x10);
+        }
+    }
+
+    /// Every frame while the window is open: releasing Ctrl alone while capturing binds Ctrl itself.
+    pub fn capture_ctrl_held(&mut self, held: bool) {
+        if self.capture && self.capture_mod == Some(CaptureMod::Ctrl) && !held {
+            self.finish_bare_modifier(0x11);
+        }
+    }
+
+    /// Convenience per-frame modifier hold update for both Shift and Ctrl chord capture.
+    pub fn capture_modifiers_held(&mut self, shift: bool, ctrl: bool) {
+        self.capture_shift_held(shift);
+        self.capture_ctrl_held(ctrl);
     }
 
     /// Starts waiting for an input for (command, slot).
     pub fn start_capture(&mut self, cmd: usize, slot: usize) {
         self.selected = Some((cmd, slot));
         self.capture = true;
-        self.capture_shift = false;
+        self.capture_mod = None;
         self.blink = 0.;
     }
 }
@@ -2288,6 +2310,37 @@ mod tests {
         assert_eq!(o.edit.get(ci("hud"), 1), None);
     }
 
+    #[test]
+    fn capture_takes_ctrl_chords_and_bare_ctrl_release() {
+        let ci = |id: &str| COMMANDS.iter().position(|c| c.id == id).unwrap();
+        let (mut o, _) = options_with_mods();
+        // Ctrl+F12 captured on a mod keybind row.
+        o.start_capture(bindings::mod_row(0), 0);
+        o.capture_key(Input::Key(0x11));
+        assert!(o.capturing(), "Ctrl waits for the next key");
+        o.capture_modifiers_held(false, true);
+        o.capture_key(Input::Key(0x7B));
+        assert!(!o.capturing());
+        assert_eq!(o.edit_mods.get(0, 0), Some(Input::CtrlKey(0x7B)));
+        // Left Ctrl tapped alone binds plain Ctrl (0x11).
+        o.start_capture(ci("fly_down"), 1);
+        o.capture_key(Input::Key(0xA2));
+        o.capture_ctrl_held(true);
+        assert!(o.capturing());
+        o.capture_ctrl_held(false);
+        assert!(!o.capturing());
+        assert_eq!(o.edit.get(ci("fly_down"), 1), Some(Input::Key(0x11)));
+        // Mouse button after Ctrl binds plainly; Esc after Ctrl cancels cleanly.
+        o.start_capture(ci("record"), 1);
+        o.capture_key(Input::Key(0xA3));
+        o.capture_key(Input::Mouse(5));
+        assert_eq!(o.edit.get(ci("record"), 1), Some(Input::Mouse(5)));
+        o.start_capture(ci("hud"), 1);
+        o.capture_key(Input::Key(0x11));
+        o.capture_key(Input::Key(0x1B));
+        assert_eq!(o.edit.get(ci("hud"), 1), None);
+    }
+
     /// Two windows over one store (the realm lobby's, which lives across games, and a game's). A binding
     /// applied in the game shows in the lobby window when it opens again, and the lobby's Apply of another option
     /// keeps it in the bindings document instead of writing back the copy the lobby read at its start. Audio, video
@@ -3012,7 +3065,7 @@ mod tests {
     }
 
     fn mod_spec(mod_id: &str, action: &str, default: Option<&str>) -> ModKeybindSpec {
-        ModKeybindSpec { mod_id: mod_id.into(), action_id: action.into(), label: format!("{action} label"), default_key: default.and_then(Input::from_key_name) }
+        ModKeybindSpec { mod_id: mod_id.into(), action_id: action.into(), label: format!("{action} label"), default_key: default.and_then(Input::from_key_name), default_secondary: None }
     }
 
     fn options_with_mods() -> (Options, store::Shared) {

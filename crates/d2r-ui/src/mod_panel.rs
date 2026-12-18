@@ -1,16 +1,19 @@
 //! Renderer and input handler for the declarative `d2_mod::ui_abi` panel trees, emitting `PanelEvent`s.
 use crate::assets::{Face, UiMode};
 use crate::draw::Rect;
-use crate::search_list::{Key, ListEvent, ListGeometry, ListTheme, RowCtx, VirtualSearchList};
+use crate::search_list::{Key, ListEvent, ListGeometry, ListTheme, RowCtx, SearchBox, SearchTheme, VirtualSearchList};
 use crate::text::{HAlign, Style, VAlign};
 use crate::ui::{Frames, Input, Look, Ui, WINDOW_SHEET};
 use d2_mod::ui_abi::{PanelEvent, PanelEventKind, PanelNode, PanelRow};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 pub const CHROME_WINDOW_SHEET: &str = WINDOW_SHEET;
 pub const CHROME_CLOSE_SHEET: &str = "PANEL\\closebtn_4x";
 pub const CHROME_BUTTON_SHEET: &str = "PANEL\\Modals\\ModalButton";
 pub const CLASSIC_CLOSE_SHEET: &str = "PANEL\\buysellbtn";
+pub const CLASSIC_BUTTON_NARROW_SHEET: &str = "FrontEnd\\OkCancelButtonBlank";
+pub const CLASSIC_BUTTON_MEDIUM_SHEET: &str = "FrontEnd\\MediumButtonBlank";
+pub const CLASSIC_BUTTON_WIDE_SHEET: &str = "FrontEnd\\WideButtonBlank";
 pub const CLASSIC_MAX_W: f32 = 760.;
 pub const CLASSIC_MAX_H: f32 = 502.;
 pub(crate) const CLASSIC_UNIT_SCALE: f32 = 0.40;
@@ -95,21 +98,70 @@ pub(crate) fn paint_close_chrome(ui: &mut Ui, rect: Rect, hovered: bool, pressed
     false
 }
 
+fn classic_button_candidates(w_ref: f32) -> [&'static str; 3] {
+    if w_ref <= 112. {
+        [CLASSIC_BUTTON_NARROW_SHEET, CLASSIC_BUTTON_MEDIUM_SHEET, CLASSIC_BUTTON_WIDE_SHEET]
+    } else if w_ref <= 200. {
+        [CLASSIC_BUTTON_MEDIUM_SHEET, CLASSIC_BUTTON_NARROW_SHEET, CLASSIC_BUTTON_WIDE_SHEET]
+    } else {
+        [CLASSIC_BUTTON_WIDE_SHEET, CLASSIC_BUTTON_MEDIUM_SHEET, CLASSIC_BUTTON_NARROW_SHEET]
+    }
+}
+
 pub(crate) fn paint_button_chrome(
     ui: &mut Ui, rect: Rect, enabled: bool, hovered: bool, pressed: bool, selected: bool, fallback_fill: [f32; 4],
 ) -> bool {
+    if ui.mode.is_classic() {
+        if rect.w <= 0. || rect.h <= 0. {
+            return false;
+        }
+        let w_ref = rect.w / ui.mode.scale().max(f32::EPSILON);
+        for name in classic_button_candidates(w_ref) {
+            let Some(sheet) = ui.sheet(name) else { continue };
+            let tint = if !enabled {
+                [0.65, 0.65, 0.65, 0.9]
+            } else if selected {
+                [1.15, 1.06, 0.85, 1.]
+            } else if hovered {
+                [1.08, 1.04, 0.96, 1.]
+            } else {
+                [1.; 4]
+            };
+            // WideButtonBlank DC6 stores left (256px) + right (16px) pieces in consecutive frame pairs.
+            let two_piece = name == CLASSIC_BUTTON_WIDE_SHEET
+                && sheet.frames >= 4
+                && sheet.frame_size(1).0 < sheet.frame_size(0).0;
+            if two_piece {
+                let base = if pressed && enabled { 2 } else { 0 };
+                if rect.w < 2. {
+                    ui.image_in(&sheet, base, rect, tint);
+                } else {
+                    let (w0, _) = sheet.frame_size(base);
+                    let (w1, _) = sheet.frame_size(base + 1);
+                    let total = (w0 + w1).max(1) as f32;
+                    let split = (rect.w * w0 as f32 / total).round().clamp(1., rect.w - 1.);
+                    ui.image_in(&sheet, base, Rect::new(rect.x, rect.y, split, rect.h), tint);
+                    ui.image_in(&sheet, base + 1, Rect::new(rect.x + split, rect.y, rect.w - split, rect.h), tint);
+                }
+            } else {
+                let frame = if pressed && enabled && sheet.frames >= 2 { 1 } else { 0 };
+                ui.image_in(&sheet, frame, rect, tint);
+            }
+            return true;
+        }
+        ui.fill(rect, fallback_fill);
+        let border = if !enabled {
+            [0.25, 0.23, 0.20, 0.85]
+        } else if selected || hovered {
+            [1., 215. / 255., 80. / 255., 1.]
+        } else {
+            [150. / 255., 130. / 255., 80. / 255., 1.]
+        };
+        fill_border(ui, rect, ui.mode.scale().round().max(1.), border);
+        return false;
+    }
     let Some(sheet) = ui.sheet(CHROME_BUTTON_SHEET) else {
         ui.fill(rect, fallback_fill);
-        if ui.mode.is_classic() {
-            let border = if !enabled {
-                [0.25, 0.23, 0.20, 0.85]
-            } else if selected || hovered {
-                [0.72, 0.60, 0.36, 1.]
-            } else {
-                [0.45, 0.37, 0.22, 1.]
-            };
-            fill_border(ui, rect, ui.mode.scale().round().max(1.), border);
-        }
         return false;
     };
     let look = if !enabled {
@@ -155,6 +207,8 @@ mod units {
     pub const TAB_GAP: f32 = 6.;
     pub const BUTTON_H: f32 = 60.;
     pub const BUTTON_PAD: f32 = 32.;
+    pub const INPUT_H: f32 = 60.;
+    pub const INPUT_MIN_W: f32 = 240.;
     pub const LINE_H: f32 = 40.;
     pub const TEXT_PT: f32 = 26.;
     pub const TITLE_PT: f32 = 30.;
@@ -228,9 +282,23 @@ impl Default for PanelTheme {
 }
 
 impl PanelTheme {
-    /// The classic overlay draws with the Formal face.
+    /// The classic overlay draws with the Formal face and dark/gold chrome.
     pub fn classic() -> Self {
-        PanelTheme { face: Face::Formal, ..Default::default() }
+        let border = [150. / 255., 130. / 255., 80. / 255., 1.];
+        let mut list = ListTheme::default();
+        list.search = SearchTheme {
+            fill: [0., 0., 0., 0.85],
+            border,
+            border_focused: [1., 215. / 255., 80. / 255., 1.],
+            ..SearchTheme::default()
+        };
+        PanelTheme {
+            face: Face::Formal,
+            window: [0.03, 0.03, 0.04, 0.97],
+            border,
+            list,
+            ..Default::default()
+        }
     }
 }
 
@@ -248,6 +316,7 @@ pub enum Placed {
     Tabs { id: String, rect: Rect, labels: Vec<String>, rects: Vec<Rect> },
     List { id: String, geom: ListGeometry },
     Button { id: String, rect: Rect, label: String, enabled: bool },
+    TextInput { id: String, rect: Rect, placeholder: String },
 }
 
 /// Which part of a list a point is on.
@@ -269,6 +338,7 @@ pub enum Hit {
     Tab { id: String, index: u16 },
     Button { id: String, enabled: bool },
     List { id: String, part: ListPart },
+    TextInput { id: String },
 }
 
 /// A panel laid out for one screen size, in output pixels.
@@ -287,7 +357,11 @@ pub struct PanelLayout {
 impl PanelLayout {
     pub fn item(&self, id: &str) -> Option<&Placed> {
         self.items.iter().find(|p| match p {
-            Placed::Text { id: i, .. } | Placed::Tabs { id: i, .. } | Placed::List { id: i, .. } | Placed::Button { id: i, .. } => i == id,
+            Placed::Text { id: i, .. }
+            | Placed::Tabs { id: i, .. }
+            | Placed::List { id: i, .. }
+            | Placed::Button { id: i, .. }
+            | Placed::TextInput { id: i, .. } => i == id,
         })
     }
 
@@ -306,6 +380,7 @@ impl PanelLayout {
                     }
                 }
                 Placed::Button { id, rect, enabled, .. } if rect.contains(p) => return Hit::Button { id: id.clone(), enabled: *enabled },
+                Placed::TextInput { id, rect, .. } if rect.contains(p) => return Hit::TextInput { id: id.clone() },
                 Placed::List { id, geom } if geom.rect.contains(p) => {
                     let part = if geom.search.is_some_and(|s| s.contains(p)) {
                         ListPart::Search
@@ -327,8 +402,8 @@ impl PanelLayout {
 struct Size {
     w: f32,
     h: f32,
-    /// takes the space left over by its siblings (contains a list)
-    flex: bool,
+    flex_w: bool,
+    flex_h: bool,
 }
 
 struct Lay<'a> {
@@ -386,21 +461,31 @@ impl Lay<'_> {
             PanelNode::Row { children, .. } => {
                 let sizes: Vec<Size> = children.iter().map(|c| self.size(c, avail_w)).collect();
                 let w = sizes.iter().map(|s| s.w).sum::<f32>() + gap * sizes.len().saturating_sub(1) as f32;
-                Size { w, h: sizes.iter().map(|s| s.h).fold(0., f32::max), flex: sizes.iter().any(|s| s.flex) }
+                Size {
+                    w,
+                    h: sizes.iter().map(|s| s.h).fold(0., f32::max),
+                    flex_w: sizes.iter().any(|s| s.flex_w),
+                    flex_h: sizes.iter().any(|s| s.flex_h),
+                }
             }
             PanelNode::TextBlock { text, .. } => {
                 let lines = self.wrap(text, avail_w);
                 let w = lines.iter().map(|l| (self.measure)(l)).fold(0., f32::max).min(avail_w);
-                Size { w, h: self.u(units::LINE_H) * lines.len() as f32, flex: false }
+                Size { w, h: self.u(units::LINE_H) * lines.len() as f32, flex_w: false, flex_h: false }
             }
             PanelNode::Button { label, .. } => {
-                Size { w: (self.measure)(label) + 2. * self.u(units::BUTTON_PAD), h: self.u(units::BUTTON_H), flex: false }
+                Size { w: (self.measure)(label) + 2. * self.u(units::BUTTON_PAD), h: self.u(units::BUTTON_H), flex_w: false, flex_h: false }
             }
             PanelNode::TabBar { tabs, .. } => {
                 let w = self.tab_widths(tabs, avail_w).iter().sum::<f32>();
-                Size { w, h: self.u(units::TAB_H), flex: false }
+                Size { w, h: self.u(units::TAB_H), flex_w: false, flex_h: false }
             }
-            PanelNode::List { row_height, search, .. } => Size { w: avail_w, h: self.list_min_h(*row_height, *search), flex: true },
+            PanelNode::List { row_height, search, .. } => {
+                Size { w: avail_w, h: self.list_min_h(*row_height, *search), flex_w: true, flex_h: true }
+            }
+            PanelNode::TextInput { .. } => {
+                Size { w: self.u(units::INPUT_MIN_W).min(avail_w), h: self.u(units::INPUT_H), flex_w: true, flex_h: false }
+            }
         }
     }
 
@@ -410,7 +495,8 @@ impl Lay<'_> {
         Size {
             w: sizes.iter().map(|s| s.w).fold(0., f32::max),
             h: sizes.iter().map(|s| s.h).sum::<f32>() + gap,
-            flex: sizes.iter().any(|s| s.flex),
+            flex_w: sizes.iter().any(|s| s.flex_w),
+            flex_h: sizes.iter().any(|s| s.flex_h),
         }
     }
 
@@ -428,12 +514,12 @@ impl Lay<'_> {
     fn place_column(&self, children: &[PanelNode], rect: Rect, out: &mut Vec<Placed>) {
         let gap = self.u(units::GAP);
         let sizes: Vec<Size> = children.iter().map(|c| self.size(c, rect.w)).collect();
-        let fixed = sizes.iter().filter(|s| !s.flex).map(|s| s.h).sum::<f32>() + gap * sizes.len().saturating_sub(1) as f32;
-        let flex_n = sizes.iter().filter(|s| s.flex).count().max(1) as f32;
+        let fixed = sizes.iter().filter(|s| !s.flex_h).map(|s| s.h).sum::<f32>() + gap * sizes.len().saturating_sub(1) as f32;
+        let flex_n = sizes.iter().filter(|s| s.flex_h).count().max(1) as f32;
         let share = ((rect.h - fixed) / flex_n).max(0.);
         let mut y = rect.y;
         for (child, s) in children.iter().zip(&sizes) {
-            let h = if s.flex { share.max(s.h) } else { s.h };
+            let h = if s.flex_h { share } else { s.h };
             self.place(child, Rect::new(rect.x, y, rect.w, h), out);
             y += h + gap;
         }
@@ -442,13 +528,33 @@ impl Lay<'_> {
     fn place_row(&self, children: &[PanelNode], rect: Rect, out: &mut Vec<Placed>) {
         let gap = self.u(units::GAP);
         let sizes: Vec<Size> = children.iter().map(|c| self.size(c, rect.w)).collect();
-        let fixed = sizes.iter().filter(|s| !s.flex).map(|s| s.w).sum::<f32>() + gap * sizes.len().saturating_sub(1) as f32;
-        let flex_n = sizes.iter().filter(|s| s.flex).count().max(1) as f32;
-        let share = ((rect.w - fixed) / flex_n).max(0.);
+        let gaps = gap * sizes.len().saturating_sub(1) as f32;
+        let fixed_w: f32 = sizes.iter().filter(|s| !s.flex_w).map(|s| s.w).sum();
+        let flex_w_n = sizes.iter().filter(|s| s.flex_w).count();
+        let shrink = if fixed_w + gaps > rect.w && fixed_w > 0. {
+            ((rect.w - gaps) / fixed_w).max(0.)
+        } else {
+            1.
+        };
+        let share = if flex_w_n > 0 { ((rect.w - fixed_w * shrink - gaps) / flex_w_n as f32).max(0.) } else { 0. };
+        let any_flex_h = sizes.iter().any(|s| s.flex_h);
         let mut x = rect.x;
         for (child, s) in children.iter().zip(&sizes) {
-            let (w, h) = if s.flex { (share, rect.h) } else { (s.w, s.h) };
-            self.place(child, Rect::new(x, rect.y, w, h), out);
+            let x0 = x.min(rect.right());
+            let max_w = (rect.right() - x0).max(0.);
+            let w = (if s.flex_w { share } else { s.w * shrink }).min(max_w);
+            let h = (if s.flex_h { rect.h } else { s.h }).min(rect.h);
+            let y = if any_flex_h { rect.y } else { rect.y + ((rect.h - h) * 0.5).max(0.) };
+            let child_rect = if self.snap {
+                let sx = x0.round().min(rect.right().round());
+                let sy = y.round().min(rect.bottom().round());
+                let sr = (x0 + w).round().min(rect.right().round());
+                let sb = (y + h).round().min(rect.bottom().round());
+                Rect::new(sx, sy, (sr - sx).max(0.), (sb - sy).max(0.))
+            } else {
+                Rect::new(x0, y, w, h)
+            };
+            self.place(child, child_rect, out);
             x += w + gap;
         }
     }
@@ -459,27 +565,32 @@ impl Lay<'_> {
             PanelNode::Row { children, .. } => self.place_row(children, rect, out),
             PanelNode::TextBlock { id, text, rgba } => {
                 let lines = self.wrap(text, rect.w);
-                let h = self.u(units::LINE_H) * lines.len() as f32;
+                let h = (self.u(units::LINE_H) * lines.len() as f32).min(rect.h);
                 out.push(Placed::Text { id: id.clone(), rect: self.sn(Rect::new(rect.x, rect.y, rect.w, h)), lines, rgba: *rgba });
             }
             PanelNode::Button { id, label, enabled } => {
                 let w = ((self.measure)(label) + 2. * self.u(units::BUTTON_PAD)).min(rect.w);
-                let r = self.sn(Rect::new(rect.x, rect.y, w, self.u(units::BUTTON_H)));
+                let r = self.sn(Rect::new(rect.x, rect.y, w, self.u(units::BUTTON_H).min(rect.h)));
                 out.push(Placed::Button { id: id.clone(), rect: r, label: label.clone(), enabled: *enabled });
             }
             PanelNode::TabBar { id, tabs, .. } => {
                 let mut x = rect.x;
                 let mut rects = Vec::with_capacity(tabs.len());
+                let tab_h = self.u(units::TAB_H).min(rect.h);
                 for w in self.tab_widths(tabs, rect.w) {
-                    rects.push(self.sn(Rect::new(x, rect.y, w, self.u(units::TAB_H))));
+                    rects.push(self.sn(Rect::new(x, rect.y, w, tab_h)));
                     x += w + self.u(units::TAB_GAP);
                 }
-                let r = self.sn(Rect::new(rect.x, rect.y, (x - rect.x - self.u(units::TAB_GAP)).max(0.), self.u(units::TAB_H)));
+                let r = self.sn(Rect::new(rect.x, rect.y, (x - rect.x - self.u(units::TAB_GAP)).max(0.), tab_h));
                 out.push(Placed::Tabs { id: id.clone(), rect: r, labels: tabs.clone(), rects });
             }
             PanelNode::List { id, row_height, search, .. } => {
                 let geom = ListGeometry::new(self.sn(rect), self.row_px(*row_height), *search);
                 out.push(Placed::List { id: id.clone(), geom });
+            }
+            PanelNode::TextInput { id, placeholder, .. } => {
+                let r = self.sn(Rect::new(rect.x, rect.y, rect.w, self.u(units::INPUT_H).min(rect.h)));
+                out.push(Placed::TextInput { id: id.clone(), rect: r, placeholder: placeholder.clone() });
             }
         }
     }
@@ -599,6 +710,15 @@ struct ListSlot {
     rows: RowStore,
 }
 
+const MAX_PENDING_EMITTED: usize = 32;
+
+#[derive(Clone, Debug)]
+struct TextInputSlot {
+    box_state: SearchBox,
+    from_tree: String,
+    pending_emitted: VecDeque<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TabState {
     selected: u16,
@@ -632,6 +752,8 @@ pub struct ModPanelState {
     tabs: HashMap<String, TabState>,
     lists: HashMap<String, ListSlot>,
     list_order: Vec<String>,
+    text_inputs: HashMap<String, TextInputSlot>,
+    text_input_order: Vec<String>,
     hover_list: Option<String>,
     press: Option<Press>,
     captured: bool,
@@ -656,6 +778,8 @@ impl ModPanelState {
             tabs: HashMap::new(),
             lists: HashMap::new(),
             list_order: Vec::new(),
+            text_inputs: HashMap::new(),
+            text_input_order: Vec::new(),
             hover_list: None,
             press: None,
             captured: false,
@@ -695,6 +819,7 @@ impl ModPanelState {
         self.captured = false;
         self.hover_list = None;
         self.lists.values_mut().for_each(|s| s.list.blur_search());
+        self.text_inputs.values_mut().for_each(|s| s.box_state.blur());
     }
 
     /// The user events since the last call, in order.
@@ -711,14 +836,19 @@ impl ModPanelState {
     pub fn rows(&self, list_id: &str) -> Option<&RowStore> {
         self.lists.get(list_id).map(|s| &s.rows)
     }
+    pub fn text_input(&self, node_id: &str) -> Option<&SearchBox> {
+        self.text_inputs.get(node_id).map(|s| &s.box_state)
+    }
 
-    /// Replaces the tree, keeping the state of lists and tab bars that keep their id.
+    /// Replaces the tree, keeping the state of lists, text inputs and tab bars that keep their id.
     pub fn set_tree(&mut self, root: PanelNode) {
         let mut leaves = Vec::new();
         collect(&root, &mut leaves);
         let mut tabs = HashMap::new();
         let mut lists = HashMap::new();
         let mut order = Vec::new();
+        let mut text_inputs = HashMap::new();
+        let mut text_input_order = Vec::new();
         for leaf in leaves {
             match leaf {
                 PanelNode::TabBar { id, tabs: labels, selected } => {
@@ -738,12 +868,38 @@ impl ModPanelState {
                     order.push(id.clone());
                     lists.insert(id, slot);
                 }
+                PanelNode::TextInput { id, value, .. } => {
+                    let slot = match self.text_inputs.remove(&id) {
+                        Some(mut old) => {
+                            if let Some(pos) = old.pending_emitted.iter().position(|v| v == &value) {
+                                old.pending_emitted.drain(..=pos);
+                                old.from_tree = value;
+                            } else if old.from_tree != value {
+                                old.pending_emitted.clear();
+                                old.from_tree = value.clone();
+                                if old.box_state.text() != value {
+                                    old.box_state.set_text(&value);
+                                }
+                            }
+                            old
+                        }
+                        None => {
+                            let mut box_state = SearchBox::default();
+                            box_state.set_text(&value);
+                            TextInputSlot { box_state, from_tree: value, pending_emitted: VecDeque::new() }
+                        }
+                    };
+                    text_input_order.push(id.clone());
+                    text_inputs.insert(id, slot);
+                }
                 _ => {}
             }
         }
         self.tabs = tabs;
         self.lists = lists;
         self.list_order = order;
+        self.text_inputs = text_inputs;
+        self.text_input_order = text_input_order;
         if self.hover_list.as_ref().is_some_and(|h| !self.lists.contains_key(h)) {
             self.hover_list = None;
         }
@@ -788,9 +944,11 @@ impl ModPanelState {
         self.tree.as_ref().map(|t| layout_tree_in_mode(t, mode, screen, self.scale, measure))
     }
 
-    /// Whether the keyboard belongs to the panel: it is open and a search box has focus.
+    /// Whether the keyboard belongs to the panel: it is open and a search box or text input has focus.
     pub fn captures_keyboard(&self) -> bool {
-        self.open && self.lists.values().any(|s| s.list.search_focused())
+        self.open
+            && (self.lists.values().any(|s| s.list.search_focused())
+                || self.text_inputs.values().any(|s| s.box_state.is_focused()))
     }
 
     /// One frame of pointer input; returns whether an open panel took it (cursor over the window, a press that began there, a bar drag).
@@ -809,6 +967,21 @@ impl ModPanelState {
                 Hit::Tab { id, index } => Some(Press::Tab(id.clone(), *index)),
                 _ => None,
             };
+            let mut seen_inputs = Vec::new();
+            for item in &layout.items {
+                if let Placed::TextInput { id, rect, .. } = item {
+                    seen_inputs.push(id.as_str());
+                    if let Some(slot) = self.text_inputs.get_mut(id) {
+                        let inner = SearchBox::inner(*rect);
+                        slot.box_state.press(rect.contains(cur), now, cur[0] - inner.x + slot.box_state.scroll_px(), width_of);
+                    }
+                }
+            }
+            for (id, slot) in &mut self.text_inputs {
+                if !seen_inputs.contains(&id.as_str()) {
+                    slot.box_state.blur();
+                }
+            }
         }
         let mut list_taken = false;
         self.hover_list = None;
@@ -844,10 +1017,37 @@ impl ModPanelState {
         taken
     }
 
-    /// Routes a key: a focused search takes all, else Escape closes and list keys move the selection; returns whether it was taken.
+    /// Routes a key: a focused text input or search box takes all, else Escape closes and list keys move the selection.
     pub fn key(&mut self, key: &Key) -> bool {
         if !self.open {
             return false;
+        }
+        if let Some(id) = self.text_input_order.iter().find(|id| self.text_inputs.get(*id).is_some_and(|s| s.box_state.is_focused())).cloned() {
+            let (consumed, changed) = match self.text_inputs.get_mut(&id) {
+                Some(slot) => {
+                    let out = slot.box_state.key(key);
+                    (out.consumed, out.changed.then(|| slot.box_state.text().to_string()))
+                }
+                None => (false, None),
+            };
+            if let Some(text) = changed {
+                if let Some(slot) = self.text_inputs.get_mut(&id) {
+                    if slot.pending_emitted.len() >= MAX_PENDING_EMITTED {
+                        slot.pending_emitted.pop_front();
+                    }
+                    slot.pending_emitted.push_back(text.clone());
+                }
+                self.emit(PanelEventKind::TextChange { node_id: id, text });
+            }
+            if !consumed {
+                if let Some(list_id) = self.hover_list.clone().or_else(|| self.list_order.first().cloned()) {
+                    if let Some(slot) = self.lists.get_mut(&list_id) {
+                        slot.list.key(key);
+                    }
+                    self.drain(&list_id);
+                }
+            }
+            return true;
         }
         let focused = self.list_order.iter().find(|id| self.lists.get(*id).is_some_and(|s| s.list.search_focused())).cloned();
         if let Some(id) = focused {
@@ -905,9 +1105,11 @@ impl ModPanelState {
                 Placed::Text { rect, lines, rgba, .. } => {
                     let color = if *rgba == 0 { theme.text } else { rgba_color(*rgba) };
                     let line_h = layout.k * units::LINE_H;
+                    ui.push_clip(*rect);
                     for (i, line) in lines.iter().enumerate() {
                         ui.text(line, &style.color(color).align(HAlign::Left, VAlign::Center), Rect::new(rect.x, rect.y + line_h * i as f32, rect.w, line_h));
                     }
+                    ui.pop_clip();
                 }
                 Placed::Tabs { id, labels, rects, .. } => {
                     let selected = self.tabs.get(id).map_or(0, |t| t.selected);
@@ -945,7 +1147,17 @@ impl ModPanelState {
                     };
                     paint_button_chrome(ui, *rect, *enabled, hovered, pressed, false, fill);
                     let color = if *enabled { theme.text } else { [theme.text[0], theme.text[1], theme.text[2], 0.4] };
-                    ui.text(label, &style.color(color).align(HAlign::Center, VAlign::Center), *rect);
+                    let room = (rect.w - 8.).max(1.);
+                    let width = ui.text_width(label, style);
+                    let fitted = if width > room { Style { size: style.size * (room / width).max(0.5), ..*style } } else { *style };
+                    ui.push_clip(*rect);
+                    ui.text(label, &fitted.color(color).align(HAlign::Center, VAlign::Center), *rect);
+                    ui.pop_clip();
+                }
+                Placed::TextInput { id, rect, placeholder } => {
+                    if let Some(slot) = self.text_inputs.get_mut(id) {
+                        slot.box_state.draw(ui, *rect, style, placeholder, &theme.list.search);
+                    }
                 }
                 Placed::List { id, geom } => {
                     let Some(ListSlot { list, rows }) = self.lists.get_mut(id) else { continue };
@@ -1039,7 +1251,7 @@ mod tests {
 
     fn rect_of(l: &PanelLayout, id: &str) -> Rect {
         match l.item(id).unwrap() {
-            Placed::Text { rect, .. } | Placed::Tabs { rect, .. } | Placed::Button { rect, .. } => *rect,
+            Placed::Text { rect, .. } | Placed::Tabs { rect, .. } | Placed::Button { rect, .. } | Placed::TextInput { rect, .. } => *rect,
             Placed::List { geom, .. } => geom.rect,
         }
     }
@@ -1191,7 +1403,7 @@ mod tests {
             }
             for item in &l.items {
                 match item {
-                    Placed::Text { rect, .. } | Placed::Button { rect, .. } => assert_whole(*rect, "item"),
+                    Placed::Text { rect, .. } | Placed::Button { rect, .. } | Placed::TextInput { rect, .. } => assert_whole(*rect, "item"),
                     Placed::Tabs { rects, .. } => rects.iter().for_each(|r| assert_whole(*r, "tab")),
                     Placed::List { geom, .. } => {
                         [geom.rect, geom.view, geom.bar].into_iter().chain(geom.search).for_each(|r| assert_whole(r, "list"));
@@ -1527,7 +1739,16 @@ mod tests {
 
     #[test]
     fn every_event_kind_a_panel_emits_round_trips_through_the_wire_format() {
-        let mut p = panel();
+        let mut p = ModPanelState::new("p");
+        let mut root = tree_with(500, 0);
+        if let PanelNode::Window { children, .. } = &mut root {
+            children.insert(
+                1,
+                PanelNode::TextInput { id: "query".into(), value: String::new(), placeholder: "Type...".into() },
+            );
+        }
+        p.set_tree(root);
+        p.open();
         let l = lay(&p);
         let g = geom_of(&l);
         click(&mut p, &l, rect_of(&l, "ok").center(), 0.);
@@ -1536,10 +1757,12 @@ mod tests {
         click(&mut p, &l, g.slot_rect(2).center(), 3.);
         click(&mut p, &l, g.search.unwrap().center(), 4.);
         p.key(&Key::Char('k'));
+        click(&mut p, &l, rect_of(&l, "query").center(), 5.);
+        p.key(&Key::Char('9'));
         p.key(&Key::Escape);
         p.key(&Key::Escape);
         let events = p.take_events();
-        let mut seen = [false; 6];
+        let mut seen = [false; 7];
         for ev in &events {
             assert_eq!(ev.panel_id, "p");
             let back = PanelEvent::decode(&ev.encode().unwrap()).unwrap();
@@ -1551,9 +1774,10 @@ mod tests {
                 PanelEventKind::ListSelect { .. } => 3,
                 PanelEventKind::SearchChange { .. } => 4,
                 PanelEventKind::Close => 5,
+                PanelEventKind::TextChange { .. } => 6,
             }] = true;
         }
-        assert_eq!(seen, [true; 6], "{events:?}");
+        assert_eq!(seen, [true; 7], "{events:?}");
         assert_eq!(events[0].kind, PanelEventKind::ButtonClick { node_id: "ok".into() });
         assert_eq!(events[1].kind, PanelEventKind::TabSelect { node_id: "tabs".into(), index: 1 });
         assert_eq!(events.last().unwrap().kind, PanelEventKind::Close);
@@ -1861,7 +2085,7 @@ mod tests {
             assert!(em >= 12., "legible classic em {em} at {output:?}");
             for item in &l.items {
                 let r = match item {
-                    Placed::Text { rect, .. } | Placed::Tabs { rect, .. } | Placed::Button { rect, .. } => *rect,
+                    Placed::Text { rect, .. } | Placed::Tabs { rect, .. } | Placed::Button { rect, .. } | Placed::TextInput { rect, .. } => *rect,
                     Placed::List { geom, .. } => geom.rect,
                 };
                 assert!(r.x >= l.window.x && r.right() <= l.window.right() + 0.01 && r.y >= l.window.y && r.bottom() <= l.window.bottom() + 0.01, "{r:?} outside {:?}", l.window);
@@ -1927,5 +2151,351 @@ mod tests {
         draw_classic(&mut h, &mut p, &release_at(l.close.center()));
         assert!(!p.is_open());
         assert_eq!(kinds(&mut p), [PanelEventKind::Close]);
+    }
+
+    fn text_change(node_id: &str, text: &str) -> PanelEventKind {
+        PanelEventKind::TextChange { node_id: node_id.into(), text: text.into() }
+    }
+
+    #[test]
+    fn text_input_layout_focus_typing_events_and_keyboard_capture() {
+        let build = |val: &str| PanelNode::Window {
+            id: "w".into(),
+            title: "Inputs".into(),
+            w: 1600.,
+            h: 1200.,
+            children: vec![
+                PanelNode::Row {
+                    id: "row".into(),
+                    children: vec![
+                        PanelNode::TextBlock { id: "lbl".into(), text: "Filter".into(), rgba: 0 },
+                        PanelNode::TextInput { id: "filter".into(), value: val.into(), placeholder: "Search...".into() },
+                        button("go", "Go", true),
+                    ],
+                },
+                PanelNode::TextInput { id: "standalone".into(), value: String::new(), placeholder: "Number".into() },
+                PanelNode::List { id: "items".into(), virtual_count: 20, search: true, row_height: 50. },
+            ],
+        };
+
+        let mut p = ModPanelState::new("p");
+        p.set_tree(build("hi"));
+        p.open();
+        let l = lay(&p);
+
+        let (lbl, filter, go, standalone, list) = (
+            rect_of(&l, "lbl"),
+            rect_of(&l, "filter"),
+            rect_of(&l, "go"),
+            rect_of(&l, "standalone"),
+            rect_of(&l, "items"),
+        );
+        assert!(filter.x >= lbl.right() && go.x >= filter.right());
+        assert!(near(go.right(), l.body.right()), "Row fills width cleanly: {} vs {}", go.right(), l.body.right());
+        assert!(near(standalone.w, l.body.w), "Column TextInput spans body width");
+        assert!(list.h > 200., "TextInput does not steal vertical flex height from List");
+        assert_eq!(l.hit(filter.center()), Hit::TextInput { id: "filter".into() });
+        assert_eq!(p.text_input("filter").unwrap().text(), "hi");
+        assert!(!p.captures_keyboard());
+
+        click(&mut p, &l, filter.center(), 0.);
+        assert!(p.captures_keyboard());
+        assert!(p.text_input("filter").unwrap().is_focused());
+        assert!(p.key(&Key::Char('!')) && p.key(&Key::Left) && p.key(&Key::Char('X')));
+        assert_eq!(p.text_input("filter").unwrap().text(), "hiX!");
+        assert_eq!(p.text_input("filter").unwrap().caret(), 3);
+        assert_eq!(kinds(&mut p), [text_change("filter", "hi!"), text_change("filter", "hiX!")]);
+
+        // Re-sending the tree with the unchanged initial value preserves live edits and caret.
+        p.set_tree(build("hi"));
+        assert_eq!(p.text_input("filter").unwrap().text(), "hiX!");
+        assert_eq!(p.text_input("filter").unwrap().caret(), 3);
+        assert!(p.captures_keyboard());
+
+        // Echoing back the current value also preserves caret position.
+        p.set_tree(build("hiX!"));
+        assert_eq!(p.text_input("filter").unwrap().caret(), 3);
+
+        // A genuinely new value from the mod updates the input text.
+        p.set_tree(build("reset"));
+        assert_eq!(p.text_input("filter").unwrap().text(), "reset");
+
+        // Paste, Backspace, Delete, and SelectAll all emit TextChange.
+        assert!(p.key(&Key::SelectAll) && p.key(&Key::Paste("123".into())));
+        assert!(p.key(&Key::Backspace) && p.key(&Key::Home) && p.key(&Key::Delete));
+        assert_eq!(p.text_input("filter").unwrap().text(), "2");
+        assert_eq!(
+            kinds(&mut p),
+            [text_change("filter", "123"), text_change("filter", "12"), text_change("filter", "2")]
+        );
+
+        // Clicking another TextInput blurs the first; clicking List search blurs TextInput.
+        click(&mut p, &l, standalone.center(), 1.);
+        assert!(!p.text_input("filter").unwrap().is_focused());
+        assert!(p.text_input("standalone").unwrap().is_focused());
+        assert!(p.captures_keyboard());
+        let g = geom_of(&l);
+        click(&mut p, &l, g.search.unwrap().center(), 2.);
+        assert!(!p.text_input("standalone").unwrap().is_focused());
+        assert!(p.list("items").unwrap().search_focused());
+        assert!(p.captures_keyboard());
+
+        // Escape clears & blurs TextInput first, then closes panel on second Escape.
+        click(&mut p, &l, filter.center(), 3.);
+        p.take_events();
+        assert!(p.key(&Key::Escape));
+        assert!(p.is_open() && !p.captures_keyboard());
+        assert_eq!(kinds(&mut p), [text_change("filter", "")]);
+        assert!(p.key(&Key::Escape) && !p.is_open());
+        assert_eq!(kinds(&mut p), [PanelEventKind::Close]);
+
+        // Raster draw paints the focused gold border and placeholder without panicking.
+        p.open();
+        let mut h = Harness::new();
+        let (list, _, l, _) = frame(&mut h, &mut p, &press_at(rect_of(&l, "standalone").center()), 1920, 1080);
+        let px = h.render(&list, 1920, 1080);
+        let sr = rect_of(&l, "standalone");
+        let focused_px = rgb(pixel(&px, 1920, sr.x, sr.y));
+        let expect = SearchTheme::default().border_focused;
+        assert_eq!(focused_px, [(expect[0] * 255.).round() as u8, (expect[1] * 255.).round() as u8, (expect[2] * 255.).round() as u8]);
+    }
+
+    fn rects_overlap(a: Rect, b: Rect) -> bool {
+        a.x < b.right() - 0.01 && a.right() > b.x + 0.01 && a.y < b.bottom() - 0.01 && a.bottom() > b.y + 0.01
+    }
+
+    fn dev_menu_tree() -> PanelNode {
+        PanelNode::Window {
+            id: "dev".into(),
+            title: "Developer Menu".into(),
+            w: 1794.,
+            h: 1504.,
+            children: vec![
+                PanelNode::TabBar {
+                    id: "tabs".into(),
+                    tabs: vec!["Items".into(), "Travel".into(), "Character".into(), "Unlocks".into(), "Quests".into()],
+                    selected: 0,
+                },
+                PanelNode::Row {
+                    id: "input_row".into(),
+                    children: vec![
+                        PanelNode::TextBlock { id: "input_lbl".into(), text: "Search / level".into(), rgba: 0 },
+                        PanelNode::TextInput { id: "input".into(), value: String::new(), placeholder: "Type to filter...".into() },
+                    ],
+                },
+                PanelNode::TabBar {
+                    id: "cats".into(),
+                    tabs: vec![
+                        "All".into(),
+                        "Uniques".into(),
+                        "Sets".into(),
+                        "Charms".into(),
+                        "Quest / misc".into(),
+                        "Bases".into(),
+                        "Runewords".into(),
+                    ],
+                    selected: 0,
+                },
+                PanelNode::List { id: "rows".into(), virtual_count: 500, search: false, row_height: 64. },
+                PanelNode::TextBlock { id: "header".into(), text: "Page 1 of 42 (500 matches)".into(), rgba: 0xC7B377FF },
+                PanelNode::TextBlock { id: "status".into(), text: "Ready.\nCtrl+F12 closes this menu.".into(), rgba: 0xC7B377FF },
+            ],
+        }
+    }
+
+    fn assert_items_contained_and_disjoint(l: &PanelLayout) {
+        let rects: Vec<Rect> = l
+            .items
+            .iter()
+            .map(|item| match item {
+                Placed::Text { rect, .. } | Placed::Tabs { rect, .. } | Placed::Button { rect, .. } | Placed::TextInput { rect, .. } => *rect,
+                Placed::List { geom, .. } => geom.rect,
+            })
+            .collect();
+        for &r in &rects {
+            assert!(
+                r.x >= l.window.x - 0.01 && r.right() <= l.window.right() + 0.01 && r.y >= l.window.y - 0.01 && r.bottom() <= l.window.bottom() + 0.01,
+                "{r:?} outside {:?}",
+                l.window
+            );
+        }
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                assert!(!rects_overlap(rects[i], rects[j]), "item {i} {:?} overlaps item {j} {:?}", rects[i], rects[j]);
+            }
+        }
+    }
+
+    #[test]
+    fn dev_panel_hd_and_classic_2d_sizing_and_row_counts() {
+        let root = dev_menu_tree();
+        for (screen, expect_w, expect_h) in [([3840., 2160.], 1794., 1504.), ([1920., 1080.], 897., 752.)] {
+            let l = layout_tree_in_mode(&root, UiMode::Hd, screen, PanelScale::Hd, M);
+            assert!(near(l.window.w, expect_w) && near(l.window.h, expect_h), "{screen:?}: {:?}", l.window);
+            let Placed::List { geom, .. } = l.item("rows").unwrap() else { unreachable!() };
+            assert!(geom.page_rows() >= 12, "HD {screen:?} page_rows {} < 12", geom.page_rows());
+            assert_items_contained_and_disjoint(&l);
+        }
+
+        for (output, vp, ref_sz) in [
+            ([800., 600.], Rect::new(0., 0., 800., 600.), [800., 600.]),
+            ([1066., 600.], Rect::new(0., 0., 1066., 600.), [1066., 600.]),
+            ([1600., 900.], Rect::new(200., 0., 1200., 900.), [800., 600.]),
+        ] {
+            let mode = UiMode::classic(vp, ref_sz);
+            let s = mode.scale();
+            let l = layout_tree_in_mode(&root, mode, output, PanelScale::Hd, M);
+            assert!(l.window.w <= CLASSIC_MAX_W * s + 0.01 && l.window.h <= CLASSIC_MAX_H * s + 0.01, "{output:?}: {:?}", l.window);
+            assert!(l.window.x >= vp.x && l.window.right() <= vp.right() && l.window.y >= vp.y && l.window.bottom() <= vp.bottom());
+            let center_err = ((l.window.x + l.window.w * 0.5) - (vp.x + vp.w * 0.5)).abs();
+            assert!(center_err <= 1.0, "centered in {vp:?}: {:?}", l.window);
+            assert_whole(l.window, "classic dev window");
+            let em = crate::text::em_px(units::TEXT_PT * l.k / s, s);
+            assert!(em >= 12., "readable classic em {em} at {output:?}");
+            let Placed::List { geom, .. } = l.item("rows").unwrap() else { unreachable!() };
+            assert!(geom.page_rows() >= 8, "Classic {output:?} page_rows {} < 8", geom.page_rows());
+            assert_items_contained_and_disjoint(&l);
+        }
+    }
+
+    #[test]
+    fn classic_button_chrome_selects_dc6_by_width_and_falls_back_cleanly() {
+        let theme = PanelTheme::classic();
+        assert_eq!(theme.face, Face::Formal);
+        assert_eq!(theme.window, [0.03, 0.03, 0.04, 0.97]);
+        assert_eq!(theme.border, [150. / 255., 130. / 255., 80. / 255., 1.]);
+
+        let vp = Rect::new(0., 0., 800., 600.);
+        let classic = UiMode::classic(vp, [800., 600.]);
+        let mut h = Harness::new();
+
+        // Without DC6 button sheets mounted, paint_button_chrome falls back to vector chrome.
+        let mut used_sprite = true;
+        let list = h.frame(&idle(), 800, 600, |ui| {
+            ui.set_mode(classic);
+            used_sprite = paint_button_chrome(ui, Rect::new(20., 20., 96., 28.), true, false, false, false, theme.button);
+        });
+        assert!(!used_sprite);
+        assert!(list.quads.len() >= 5, "fill + 4 gold border edges");
+
+        // Mount narrow, medium, and 2-piece wide DC6 sheets and verify selection by logical width.
+        h.assets.insert_sheet_for(classic, CLASSIC_BUTTON_NARROW_SHEET, Sheet::solid("dc6_narrow", 96, 32, 2, [100, 90, 70, 255]));
+        h.assets.insert_sheet_for(classic, CLASSIC_BUTTON_MEDIUM_SHEET, Sheet::solid("dc6_medium", 128, 32, 2, [110, 95, 75, 255]));
+        let mut wide = Sheet::solid("dc6_wide", 256, 32, 4, [120, 100, 80, 255]);
+        wide.frame_rects = vec![[0, 0, 256, 32], [256, 0, 16, 32], [512, 0, 256, 32], [768, 0, 16, 32]];
+        h.assets.insert_sheet_for(classic, CLASSIC_BUTTON_WIDE_SHEET, wide);
+
+        let sheet_names = |list: &DrawList| -> Vec<String> {
+            list.quads
+                .iter()
+                .filter_map(|q| match &q.tex {
+                    crate::draw::Tex::Sheet(s) => Some(s.name.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let narrow_list = h.frame(&idle(), 800, 600, |ui| {
+            ui.set_mode(classic);
+            assert!(paint_button_chrome(ui, Rect::new(20., 20., 96., 28.), true, false, false, false, theme.button));
+        });
+        assert_eq!(sheet_names(&narrow_list), vec!["dc6_narrow"]);
+
+        let medium_list = h.frame(&idle(), 800, 600, |ui| {
+            ui.set_mode(classic);
+            assert!(paint_button_chrome(ui, Rect::new(20., 20., 140., 28.), true, false, false, false, theme.button));
+        });
+        assert_eq!(sheet_names(&medium_list), vec!["dc6_medium"]);
+
+        let wide_list = h.frame(&idle(), 800, 600, |ui| {
+            ui.set_mode(classic);
+            assert!(paint_button_chrome(ui, Rect::new(20., 20., 260., 28.), true, false, true, false, theme.button));
+        });
+        assert_eq!(sheet_names(&wide_list), vec!["dc6_wide", "dc6_wide"], "2-piece wide DC6 draws left and right halves");
+
+        // Tiny widths (< 2px) on a 2-piece WideButtonBlank must never panic in clamp().
+        let mut tiny_h = Harness::new();
+        let mut tiny_wide = Sheet::solid("dc6_wide_only", 256, 32, 4, [120, 100, 80, 255]);
+        tiny_wide.frame_rects = vec![[0, 0, 256, 32], [256, 0, 16, 32], [512, 0, 256, 32], [768, 0, 16, 32]];
+        tiny_h.assets.insert_sheet_for(classic, CLASSIC_BUTTON_WIDE_SHEET, tiny_wide);
+        for w in [1.0f32, 0.5] {
+            let tiny_list = tiny_h.frame(&idle(), 800, 600, |ui| {
+                ui.set_mode(classic);
+                assert!(paint_button_chrome(ui, Rect::new(20., 20., w, 28.), true, false, false, false, theme.button));
+            });
+            assert_eq!(sheet_names(&tiny_list), vec!["dc6_wide_only"], "single-frame fallback at width {w}");
+        }
+        let zero_list = tiny_h.frame(&idle(), 800, 600, |ui| {
+            ui.set_mode(classic);
+            assert!(!paint_button_chrome(ui, Rect::new(20., 20., 0., 28.), true, false, false, false, theme.button));
+        });
+        assert!(zero_list.quads.is_empty());
+    }
+
+    #[test]
+    fn overflowing_row_with_text_input_and_wide_fixed_children_stays_contained_without_overlap() {
+        let root = PanelNode::Window {
+            id: "w".into(),
+            title: "Narrow".into(),
+            w: 500.,
+            h: 600.,
+            children: vec![
+                PanelNode::Row {
+                    id: "crowded".into(),
+                    children: vec![
+                        PanelNode::TextBlock { id: "lbl".into(), text: "Very wide descriptive label text".into(), rgba: 0 },
+                        PanelNode::TextInput { id: "inp".into(), value: String::new(), placeholder: "Type".into() },
+                        button("btn", "Wide Action Button Label", true),
+                    ],
+                },
+                PanelNode::TextBlock { id: "below".into(), text: "Next row must not be overlapped".into(), rgba: 0 },
+            ],
+        };
+        for (mode, screen) in [
+            (UiMode::Hd, [1920., 1080.]),
+            (UiMode::classic(Rect::new(0., 0., 800., 600.), [800., 600.]), [800., 600.]),
+        ] {
+            let l = layout_tree_in_mode(&root, mode, screen, PanelScale::Hd, M);
+            assert_items_contained_and_disjoint(&l);
+            let lbl = rect_of(&l, "lbl");
+            let below = rect_of(&l, "below");
+            assert!(lbl.bottom() <= below.y + 0.01, "shrunk TextBlock {lbl:?} must not overlap {below:?}");
+        }
+    }
+
+    #[test]
+    fn controlled_text_input_preserves_live_text_and_caret_across_multi_key_frame_echoes() {
+        let build = |val: &str| PanelNode::Window {
+            id: "w".into(),
+            title: "Controlled".into(),
+            w: 1200.,
+            h: 800.,
+            children: vec![PanelNode::TextInput { id: "q".into(), value: val.into(), placeholder: String::new() }],
+        };
+        let mut p = ModPanelState::new("p");
+        p.set_tree(build("ab"));
+        p.open();
+        let l = lay(&p);
+        click(&mut p, &l, rect_of(&l, "q").center(), 0.);
+        assert!(p.key(&Key::Home) && p.key(&Key::Right));
+        assert_eq!(p.text_input("q").unwrap().caret(), 1);
+
+        // Type two characters mid-string in the same frame before the mod processes events.
+        assert!(p.key(&Key::Char('X')) && p.key(&Key::Char('Y')));
+        assert_eq!(p.text_input("q").unwrap().text(), "aXYb");
+        assert_eq!(p.text_input("q").unwrap().caret(), 3);
+        assert_eq!(kinds(&mut p), [text_change("q", "aXb"), text_change("q", "aXYb")]);
+
+        // Controlled mod echoes the 1st intermediate value, then the 2nd final value.
+        p.set_tree(build("aXb"));
+        assert_eq!(p.text_input("q").unwrap().text(), "aXYb", "intermediate echo must not clobber live text");
+        assert_eq!(p.text_input("q").unwrap().caret(), 3, "intermediate echo must not move caret");
+        p.set_tree(build("aXYb"));
+        assert_eq!(p.text_input("q").unwrap().text(), "aXYb");
+        assert_eq!(p.text_input("q").unwrap().caret(), 3);
+
+        // An external programmatic update still replaces the text.
+        p.set_tree(build("cleared"));
+        assert_eq!(p.text_input("q").unwrap().text(), "cleared");
     }
 }

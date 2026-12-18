@@ -37,10 +37,14 @@ pub enum Input {
     /// (part B 2026-11-22). A chord binding is HOST POLICY: whether the game's key menu takes modifier chords is
     /// UNRESOLVED.
     ShiftKey(u16),
+    /// Ctrl held + a keyboard key (Windows virtual-key code).
+    CtrlKey(u16),
 }
 
 /// Windows virtual-key codes of Shift (either, left, right).
 pub const VK_SHIFTS: [u16; 3] = [0x10, 0xA0, 0xA1];
+/// Windows virtual-key codes of Ctrl (either, left, right).
+pub const VK_CTRLS: [u16; 3] = [0x11, 0xA2, 0xA3];
 
 pub use d2r_options::gameplay::SKILL_BINDING_SLOTS;
 
@@ -62,12 +66,19 @@ impl Input {
             Input::WheelUp => "wheel:up".into(),
             Input::WheelDown => "wheel:down".into(),
             Input::ShiftKey(vk) => format!("shift+key:{vk:#04x}"),
+            Input::CtrlKey(vk) => format!("ctrl+key:{vk:#04x}"),
         }
     }
     pub fn from_token(t: &str) -> Option<Input> {
         if let Some(rest) = t.strip_prefix("shift+") {
             return match Input::from_token(rest)? {
                 Input::Key(vk) if !VK_SHIFTS.contains(&vk) => Some(Input::ShiftKey(vk)),
+                _ => None,
+            };
+        }
+        if let Some(rest) = t.strip_prefix("ctrl+") {
+            return match Input::from_token(rest)? {
+                Input::Key(vk) if !VK_CTRLS.contains(&vk) => Some(Input::CtrlKey(vk)),
                 _ => None,
             };
         }
@@ -93,6 +104,7 @@ impl Input {
             Input::WheelUp => s("KeyWheelUp"),
             Input::WheelDown => s("KeyWheelDown"),
             Input::ShiftKey(vk) => NameKey::Shift(Box::new(Input::Key(vk).name_key())),
+            Input::CtrlKey(vk) => NameKey::Ctrl(Box::new(Input::Key(vk).name_key())),
             Input::Key(vk) => match vk {
                 0x30..=0x39 | 0x41..=0x5A => NameKey::Lit((vk as u8 as char).to_string()),
                 0x08 => s("KeyBack"),
@@ -156,6 +168,8 @@ pub enum NameKey {
     F(u16),
     /// "Shift + <key>" (the game's KeyShift name; the " + " joint is AUTHORED)
     Shift(Box<NameKey>),
+    /// "Ctrl + <key>" (the game's KeyControl name, or "Ctrl" fallback)
+    Ctrl(Box<NameKey>),
 }
 
 impl NameKey {
@@ -166,6 +180,7 @@ impl NameKey {
             NameKey::Num(n) => strings(&format!("KeyNumPad{n}")).unwrap_or_else(|| format!("Num Pad {n}")),
             NameKey::F(n) => strings(&format!("KeyF{n}")).unwrap_or_else(|| format!("F{n}")),
             NameKey::Shift(k) => format!("{} + {}", NameKey::Str("KeyShift").resolve(strings), k.resolve(strings)),
+            NameKey::Ctrl(k) => format!("{} + {}", strings("KeyControl").unwrap_or_else(|| "Ctrl".to_string()), k.resolve(strings)),
         }
     }
 }
@@ -443,17 +458,35 @@ impl Bindings {
     }
 
     /// Explicit skill edits in Controls take precedence over fallback gameplay panel shortcuts.
-    /// Apply the same Shift-chord choice as the frame remapper before testing a key.
     pub fn claims_skill_remap(&self, input: Input, shift: bool) -> bool {
-        let input = match input {
-            Input::Key(0x1b) => return false,
-            Input::Key(vk) if shift && self.slots.iter().any(|s| s.contains(&Some(Input::ShiftKey(vk)))) => {
-                Input::ShiftKey(vk)
-            }
-            _ => input,
+        self.claims_skill_remap_with_mods(input, shift, false)
+    }
+
+    /// Apply Shift and Ctrl chord resolution matching [`Self::remap_gameplay`] before testing a key.
+    pub fn claims_skill_remap_with_mods(&self, input: Input, shift: bool, ctrl: bool) -> bool {
+        if input == Input::Key(0x1b) {
+            return false;
+        }
+        let matches_skill = |candidate: Input| {
+            self.slots
+                .iter()
+                .zip(COMMANDS)
+                .take(SKILL_BINDING_SLOTS)
+                .any(|(slots, command)| *slots != command.defaults && slots.contains(&Some(candidate)))
         };
-        self.slots.iter().zip(COMMANDS).take(SKILL_BINDING_SLOTS)
-            .any(|(slots, command)| *slots != command.defaults && slots.contains(&Some(input)))
+        match input {
+            Input::Key(vk) => {
+                let shift_chord = shift && self.slots.iter().any(|s| s.contains(&Some(Input::ShiftKey(vk))));
+                let ctrl_chord = ctrl && self.slots.iter().any(|s| s.contains(&Some(Input::CtrlKey(vk))));
+                if shift_chord || ctrl_chord {
+                    (shift_chord && matches_skill(Input::ShiftKey(vk)))
+                        || (ctrl_chord && matches_skill(Input::CtrlKey(vk)))
+                } else {
+                    matches_skill(Input::Key(vk))
+                }
+            }
+            other => matches_skill(other),
+        }
     }
 
     pub fn to_json(&self) -> Value {
@@ -556,6 +589,7 @@ impl Bindings {
         }
         let mut bound_keys = [false; 256];
         let mut chord_bound = [false; 256];
+        let mut ctrl_chord_bound = [false; 256];
         let mut wheel_bound = [false; 2];
         let mut mouse_bound = [false; 6];
         for (c, s) in COMMANDS.iter().zip(&self.slots) {
@@ -567,6 +601,10 @@ impl Bindings {
                         bound_keys[*v as usize & 0xFF] = true;
                         chord_bound[*v as usize & 0xFF] = true;
                     }
+                    Input::CtrlKey(v) => {
+                        bound_keys[*v as usize & 0xFF] = true;
+                        ctrl_chord_bound[*v as usize & 0xFF] = true;
+                    }
                     Input::WheelUp => wheel_bound[0] = true,
                     Input::WheelDown => wheel_bound[1] = true,
                     Input::Mouse(b) => mouse_bound[(*b as usize).min(5)] = true,
@@ -574,11 +612,14 @@ impl Bindings {
             }
         }
         let shift = VK_SHIFTS.iter().any(|&v| phys.keys[v as usize]);
-        // a key pressed with Shift held goes to its Shift chord when one is bound, else to the plain key
+        let ctrl = VK_CTRLS.iter().any(|&v| phys.keys[v as usize]);
+        // a key pressed with Shift or Ctrl held goes to its bound chord, else to the plain key
         let chord = |v: usize| shift && chord_bound[v & 0xFF];
+        let ctrl_chord = |v: usize| ctrl && ctrl_chord_bound[v & 0xFF];
         // Shift as the old handlers must see it: Some(true) after a chord command, Some(false) after a plain
         // command on a Shift-reading key (a rebound "preset next" pressed while running stays "next")
         let mut force_shift: Option<bool> = None;
+        let mut force_ctrl: Option<bool> = None;
         // The old F1–F8 aliases remain available for untouched slots. A saved remap or clear
         // takes ownership of its slot, so the former alias no longer fires silently.
         for (c, slots) in COMMANDS.iter().zip(&self.slots) {
@@ -609,8 +650,9 @@ impl Bindings {
             if c.legacy == NO_VIEWER_INPUT { continue; }
             let s = &self.slots[ci];
             let held = s.iter().flatten().any(|i| match i {
-                Input::Key(v) => phys.keys[*v as usize & 0xFF] && !chord(*v as usize),
+                Input::Key(v) => phys.keys[*v as usize & 0xFF] && !chord(*v as usize) && !ctrl_chord(*v as usize),
                 Input::ShiftKey(v) => phys.keys[*v as usize & 0xFF] && chord(*v as usize),
+                Input::CtrlKey(v) => phys.keys[*v as usize & 0xFF] && ctrl_chord(*v as usize),
                 Input::Mouse(b) => phys.mouse_held.get(*b as usize).copied().unwrap_or(false),
                 Input::WheelUp => c.kind == Kind::Held && phys.wheel > 0,
                 Input::WheelDown => c.kind == Kind::Held && phys.wheel < 0,
@@ -619,8 +661,9 @@ impl Bindings {
                 .iter()
                 .flatten()
                 .map(|i| match i {
-                    Input::Key(v) => phys.pressed.iter().filter(|&&p| p == *v as usize && !chord(p)).count() as i32,
+                    Input::Key(v) => phys.pressed.iter().filter(|&&p| p == *v as usize && !chord(p) && !ctrl_chord(p)).count() as i32,
                     Input::ShiftKey(v) => phys.pressed.iter().filter(|&&p| p == *v as usize && chord(p)).count() as i32,
+                    Input::CtrlKey(v) => phys.pressed.iter().filter(|&&p| p == *v as usize && ctrl_chord(p)).count() as i32,
                     Input::Mouse(b) => phys.mouse_pressed.iter().filter(|&&p| p == *b).count() as i32,
                     Input::WheelUp => phys.wheel.max(0),
                     Input::WheelDown => (-phys.wheel).max(0),
@@ -646,6 +689,14 @@ impl Bindings {
                     }
                     if presses > 0 {
                         force_shift = Some(true);
+                    }
+                }
+                Input::CtrlKey(v) => {
+                    for _ in 0..presses {
+                        out.pressed.push(v as usize);
+                    }
+                    if presses > 0 {
+                        force_ctrl = Some(true);
                     }
                 }
                 Input::WheelUp => out.wheel += presses,
@@ -678,6 +729,9 @@ impl Bindings {
         out.wheel += wheel_through;
         if let Some(f) = force_shift {
             out.keys[0x10] = f;
+        }
+        if let Some(f) = force_ctrl {
+            out.keys[0x11] = f;
         }
         out
     }
@@ -752,7 +806,7 @@ impl Bindings {
 /// The keyboard key of an input (a Shift chord's key too).
 fn key_of(i: Input) -> Option<usize> {
     match i {
-        Input::Key(v) | Input::ShiftKey(v) => Some(v as usize),
+        Input::Key(v) | Input::ShiftKey(v) | Input::CtrlKey(v) => Some(v as usize),
         _ => None,
     }
 }
@@ -816,6 +870,12 @@ impl Input {
                 _ => None,
             };
         }
+        if let Some(rest) = compact.strip_prefix("ctrl+").or_else(|| compact.strip_prefix("control+")) {
+            return match Input::from_key_name(rest)? {
+                Input::Key(vk) if !VK_CTRLS.contains(&vk) => Some(Input::CtrlKey(vk)),
+                _ => None,
+            };
+        }
         if let Some(n) = compact.strip_prefix("mouse").or_else(|| compact.strip_prefix("button")) {
             return match n {
                 "wheelup" => Some(Input::WheelUp),
@@ -853,8 +913,10 @@ pub struct ModKeybindSpec {
     /// the action id reported back as the logical input action
     pub action_id: String,
     pub label: String,
-    /// the default Key 1 (Key 2 starts clear); None: unbound until the user binds it
+    /// the default Key 1; None: unbound until the user binds it
     pub default_key: Option<Input>,
+    /// the optional default Key 2
+    pub default_secondary: Option<Input>,
 }
 
 /// The registered Mods rows plus the user's saved bindings per mod and action (kept while a mod is unregistered).
@@ -906,7 +968,7 @@ impl ModBindings {
     /// Drops saved bindings that equal their registered default.
     fn normalize(&mut self) {
         for s in &self.specs {
-            let default = [s.default_key, None];
+            let default = [s.default_key, s.default_secondary];
             if let Some(m) = self.overrides.get_mut(&s.mod_id) {
                 if m.get(&s.action_id) == Some(&default) {
                     m.remove(&s.action_id);
@@ -917,7 +979,7 @@ impl ModBindings {
     }
 
     fn slots_of(&self, s: &ModKeybindSpec) -> [Option<Input>; 2] {
-        self.overrides.get(&s.mod_id).and_then(|m| m.get(&s.action_id)).copied().unwrap_or([s.default_key, None])
+        self.overrides.get(&s.mod_id).and_then(|m| m.get(&s.action_id)).copied().unwrap_or([s.default_key, s.default_secondary])
     }
 
     /// The two bindings of row `idx`.
@@ -1852,7 +1914,13 @@ mod tests {
     }
 
     fn spec(mod_id: &str, action: &str, default: Option<&str>) -> ModKeybindSpec {
-        ModKeybindSpec { mod_id: mod_id.into(), action_id: action.into(), label: format!("{action} label"), default_key: default.and_then(Input::from_key_name) }
+        ModKeybindSpec {
+            mod_id: mod_id.into(),
+            action_id: action.into(),
+            label: format!("{action} label"),
+            default_key: default.and_then(Input::from_key_name),
+            default_secondary: None,
+        }
     }
 
     fn sample_mods() -> ModBindings {
@@ -2180,5 +2248,59 @@ mod tests {
         assert_eq!(s.repeat_delay_s, 2.0);
         assert_eq!(s.repeat_interval_s, d.repeat_interval_s);
         assert_eq!(d.sanitized(), d);
+    }
+
+    #[test]
+    fn ctrl_key_tokens_names_remap_and_secondary_defaults_work() {
+        assert_eq!(VK_CTRLS, [0x11, 0xA2, 0xA3]);
+        assert_eq!(Input::from_key_name("Ctrl+F12"), Some(Input::CtrlKey(0x7B)));
+        assert_eq!(Input::from_key_name("Control + F12"), Some(Input::CtrlKey(0x7B)));
+        assert_eq!(Input::from_key_name("ctrl+key:0x7b"), Some(Input::CtrlKey(0x7B)));
+        assert_eq!(Input::CtrlKey(0x7B).token(), "ctrl+key:0x7b");
+        assert_eq!(Input::from_token("ctrl+key:0x7b"), Some(Input::CtrlKey(0x7B)));
+        assert_eq!(Input::from_token("ctrl+key:0x11"), None);
+        assert_eq!(Input::from_token("ctrl+key:0xa2"), None);
+        assert_eq!(Input::from_token("ctrl+mouse:1"), None);
+        assert_eq!(Input::from_key_name("Ctrl+Ctrl"), None);
+        assert_eq!(Input::from_key_name("Control+Control"), None);
+        assert_eq!(Input::CtrlKey(0x7B).name_key().resolve(&|_| None), "Ctrl + F12");
+        assert_eq!(
+            Input::CtrlKey(0x7B).name_key().resolve(&|k| (k == "KeyControl").then(|| "Ctrl".to_string())),
+            "Ctrl + F12"
+        );
+
+        let mut mods = ModBindings::default();
+        mods.register_mod(
+            "tools",
+            [ModKeybindSpec {
+                mod_id: "tools".into(),
+                action_id: "dev_panel".into(),
+                label: "Developer Menu".into(),
+                default_key: Input::from_key_name("Ctrl+F12"),
+                default_secondary: Input::from_key_name("F12"),
+            }],
+        );
+        assert_eq!(mods.slots(0), Some([Some(Input::CtrlKey(0x7B)), Some(Input::Key(0x7B))]));
+        assert_eq!(mods.actions_for(Input::CtrlKey(0x7B)), vec![("tools", "dev_panel")]);
+        assert_eq!(mods.actions_for(Input::Key(0x7B)), vec![("tools", "dev_panel")]);
+        assert_eq!(mods.overrides_json(), None);
+        mods.set(0, 1, None);
+        assert!(mods.overrides_json().is_some());
+        mods.set(0, 1, Some(Input::Key(0x7B)));
+        assert_eq!(mods.overrides_json(), None, "restoring secondary default drops override");
+
+        let mut stock = Bindings::default();
+        stock.assign(ci("hud"), 0, Input::CtrlKey(0x7B));
+        let plain = stock.remap(&phys(&[0x7B]));
+        assert!(plain.pressed.is_empty(), "plain F12 does not trigger Ctrl+F12");
+        let chord = stock.remap(&phys(&[0x11, 0x7B]));
+        assert_eq!(chord.pressed, vec![0x48]);
+
+        let mut skill_b = Bindings::default();
+        skill_b.assign(ci("skill9"), 0, Input::CtrlKey(0x43));
+        assert!(!skill_b.claims_skill_remap_with_mods(Input::Key(0x43), false, false));
+        assert!(skill_b.claims_skill_remap_with_mods(Input::Key(0x43), false, true));
+        assert!(skill_b.claims_skill_remap(Input::CtrlKey(0x43), false));
+        assert!(!skill_b.claims_skill_remap_with_mods(Input::Key(0x1b), false, true));
     }
 }
