@@ -278,6 +278,34 @@ impl SkillNames {
         Self::parse(&text(SKILLS)?, &text(SKILLDESC)?, &text(PLAYERCLASS)?, &text(CHARSTATS)?, &strings)
     }
 
+    pub fn load_from_files(files: &dyn crate::assets::Files) -> Result<Self, String> {
+        let text = |p: &str| files.read(p).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| format!("{p}: {e}"));
+        let mut strings = HashMap::new();
+        for rel in files.namespaced_strings().iter().rev() {
+            if let Ok(raw) = text(rel)
+                && let Ok(extra) = strings_en(&raw)
+            {
+                let ns = rel
+                    .strip_prefix(d2r_assets::item_catalog::NAMESPACED_STRINGS)
+                    .and_then(|rest| rest.split_once('/'))
+                    .and_then(|(ns, file)| (!ns.is_empty() && !file.contains('/')).then_some(ns));
+                for (k, v) in extra {
+                    if let Some(ns) = ns {
+                        strings.entry(format!("{ns}:{k}")).or_insert_with(|| v.clone());
+                    }
+                    strings.entry(k).or_insert(v);
+                }
+            }
+        }
+        for (k, v) in strings_en(&text(SKILL_STRINGS)?).map_err(|e| format!("{SKILL_STRINGS}: {e}"))? {
+            strings.entry(k).or_insert(v);
+        }
+        for (k, v) in strings_en(&text(ITEM_MODIFIERS)?).map_err(|e| format!("{ITEM_MODIFIERS}: {e}"))? {
+            strings.entry(k).or_insert(v);
+        }
+        Self::parse(&text(SKILLS)?, &text(SKILLDESC)?, &text(PLAYERCLASS)?, &text(CHARSTATS)?, &strings)
+    }
+
     /// `strings`: `item-modifiers.json` and `skills.json` text by key. charstats rows follow the playerclass order
     /// with the `Expansion` marker row skipped (HYPOTHESIS: the same marker rule as [`class_index`]).
     pub fn parse(skills_txt: &str, skilldesc_txt: &str, playerclass_txt: &str, charstats_txt: &str, strings: &HashMap<String, String>) -> Result<Self, String> {
@@ -287,7 +315,8 @@ impl SkillNames {
         let (dname, dstr) = (need(&head, "skilldesc.txt", "skilldesc")?, need(&head, "skilldesc.txt", "str name")?);
         let desc: HashMap<String, String> = rows.map(|r| (cell(&r, dname).to_string(), cell(&r, dstr).to_string())).collect();
         let (head, rows) = header(skills_txt);
-        let (sid, sclass, sdesc) = (need(&head, "skills.txt", "*Id")?, need(&head, "skills.txt", "charclass")?, need(&head, "skills.txt", "skilldesc")?);
+        let sid = head.iter().position(|h| *h == "*Id" || *h == "Id").ok_or_else(|| "skills.txt has no `*Id` column".to_string())?;
+        let (sclass, sdesc) = (need(&head, "skills.txt", "charclass")?, need(&head, "skills.txt", "skilldesc")?);
         let mut skills = BTreeMap::new();
         for r in rows {
             let Ok(id) = cell(&r, sid).parse::<u16>() else { continue };
@@ -858,9 +887,13 @@ fn line(text: &StatText, row: &StatTextRow, names: &SkillNames, param: u32, valu
         }
         Some(27) => {
             let only = skill(param).and_then(|s| s.class).and_then(|c| names.class(c)).and_then(|c| c.only.as_deref()).ok_or(Why::NoName)?;
-            sprintf(template(false)?, &[Arg::Int(value), Arg::Str(skill_name(param)?), Arg::Str(only)]).ok_or(Why::Template)
+            let tmpl = if row.pos_key.is_empty() && row.neg_key.is_empty() { "%+d to %s %s" } else { template(false)? };
+            sprintf(tmpl, &[Arg::Int(value), Arg::Str(skill_name(param)?), Arg::Str(only)]).ok_or(Why::Template)
         }
-        Some(28) => sprintf(template(false)?, &[Arg::Int(value), Arg::Str(skill_name(param)?)]).ok_or(Why::Template),
+        Some(28) => {
+            let tmpl = if row.pos_key.is_empty() && row.neg_key.is_empty() { "%+d to %s" } else { template(false)? };
+            sprintf(tmpl, &[Arg::Int(value), Arg::Str(skill_name(param)?)]).ok_or(Why::Template)
+        }
         Some(f) => Err(Why::Func(f)),
         None => Err(Why::Template),
     }
@@ -1643,6 +1676,72 @@ pois_perlevel\t233\t\t2\t3\tlevel\t33\t7\t2\tPois\tPois\tPerLvl\t\t\t\t\t\t
         assert_eq!(
             snapshot(Some(&t), &property_lines_with_level(Some(&t), &SkillNames::default(), &group_src, Some(60))),
             ["All Resists +25%"]
+        );
+    }
+
+    #[test]
+    fn nonclassskill_and_singleskill_support_extended_ids_namespaced_strings_and_classic_blank_keys() {
+        struct MemFiles {
+            files: HashMap<&'static str, Vec<u8>>,
+            namespaced: Vec<String>,
+        }
+        impl crate::assets::Files for MemFiles {
+            fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+                self.files.get(path).cloned().ok_or_else(|| format!("missing {path}"))
+            }
+            fn namespaced_strings(&self) -> Vec<String> {
+                self.namespaced.clone()
+            }
+        }
+
+        let ns_path = "data/local/lng/strings/custompack/pack.json";
+        let files = MemFiles {
+            files: HashMap::from([
+                (ITEM_MODIFIERS, br#"[{"Key":"ItemModifierNonClassSkill","enUS":"%+d to %s"},{"Key":"ItemModifierClassSkill","enUS":"%+d to %s %s"},{"Key":"SorOnly","enUS":"(Sorceress Only)"}]"#.to_vec()),
+                (SKILL_STRINGS, br#"[{"Key":"SkTeleport","enUS":"Teleport"}]"#.to_vec()),
+                (ns_path, br#"[{"Key":"SkillnameDarkSummon","enUS":"Dark Summoning"},{"Key":"SkillnameArcaneSurge","enUS":"Arcane Surge"}]"#.to_vec()),
+                (SKILLS, b"skill\t*Id\tcharclass\tskilldesc\nTeleport\t54\tsor\tteleport\nSummon Quest\t596\t\tquest_summon\nArcane Surge\t612\tsor\tarcane_surge\n".to_vec()),
+                (SKILLDESC, b"skilldesc\tstr name\nteleport\tSkTeleport\nquest_summon\tcustompack:SkillnameDarkSummon\narcane_surge\tcustompack:SkillnameArcaneSurge\n".to_vec()),
+                (PLAYERCLASS, b"Player Class\tCode\nAmazon\tama\nSorceress\tsor\n".to_vec()),
+                (CHARSTATS, b"class\tStrAllSkills\tStrSkillTab1\tStrSkillTab2\tStrSkillTab3\tStrClassOnly\nAmazon\t\t\t\t\t\nSorceress\t\t\t\t\tSorOnly\n".to_vec()),
+            ]),
+            namespaced: vec![ns_path.to_string()],
+        };
+        let names = SkillNames::load_from_files(&files).unwrap();
+        assert_eq!(names.skill(596).and_then(|s| s.name.as_deref()), Some("Dark Summoning"));
+        assert_eq!(names.skill(612).and_then(|s| s.name.as_deref()), Some("Arcane Surge"));
+
+        let isc_with_keys = "Stat\t*ID\tSave Param Bits\top\tdescpriority\tdescfunc\tdescstrpos\tdescstrneg\tdescstr2\tdgrp\tdgrpfunc\tdgrpstrpos\tdgrpstrneg\tdgrpstr2\n\
+            item_nonclassskill\t97\t11\t\t81\t28\tItemModifierNonClassSkill\tItemModifierNonClassSkill\t\t\t\t\t\t\n\
+            item_singleskill\t107\t11\t\t81\t27\tItemModifierClassSkill\tItemModifierClassSkill\t\t\t\t\t\t\n";
+        let mod_strings = HashMap::from([
+            ("ItemModifierNonClassSkill".into(), "%+d to %s".into()),
+            ("ItemModifierClassSkill".into(), "%+d to %s %s".into()),
+        ]);
+        let stat_text = StatText::parse(isc_with_keys, &mod_strings).unwrap();
+        let src = StatSource::Lists { stats: vec![s(97, 596, 1), s(107, 612, 2)], complete: true };
+        let lines = property_lines_with_level(Some(&stat_text), &names, &src, Some(99));
+        let rendered: Vec<(String, Tint)> = tooltip_lines(Some(&stat_text), &lines).into_iter().map(|l| (l.text.into_owned(), l.tint)).collect();
+        assert_eq!(
+            rendered,
+            [
+                ("+1 to Dark Summoning".to_string(), Tint::Magic),
+                ("+2 to Arcane Surge (Sorceress Only)".to_string(), Tint::Magic),
+            ]
+        );
+
+        let isc_blank_keys = "Stat\t*ID\tSave Param Bits\top\tdescpriority\tdescfunc\tdescstrpos\tdescstrneg\tdescstr2\tdgrp\tdgrpfunc\tdgrpstrpos\tdgrpstrneg\tdgrpstr2\n\
+            item_nonclassskill\t97\t11\t\t81\t28\t\t\t\t\t\t\t\t\n\
+            item_singleskill\t107\t11\t\t81\t27\t\t\t\t\t\t\t\t\n";
+        let classic_text = StatText::parse(isc_blank_keys, &HashMap::new()).unwrap();
+        let classic_lines = property_lines_with_level(Some(&classic_text), &names, &src, Some(99));
+        let classic_rendered: Vec<(String, Tint)> = tooltip_lines(Some(&classic_text), &classic_lines).into_iter().map(|l| (l.text.into_owned(), l.tint)).collect();
+        assert_eq!(
+            classic_rendered,
+            [
+                ("+1 to Dark Summoning".to_string(), Tint::Magic),
+                ("+2 to Arcane Surge (Sorceress Only)".to_string(), Tint::Magic),
+            ]
         );
     }
 }

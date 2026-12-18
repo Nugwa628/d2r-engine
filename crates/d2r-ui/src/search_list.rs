@@ -334,12 +334,12 @@ impl ListGeometry {
 
     /// Rows that fit the view whole (at least one).
     pub fn page_rows(&self) -> u32 {
-        ((self.view.h / self.row_h).floor() as u32).max(1)
+        (((self.view.h + 1e-3) / self.row_h).floor() as u32).max(1)
     }
 
     /// Rows that touch the view, the last possibly cut.
     pub fn drawn_rows(&self) -> u32 {
-        (self.view.h / self.row_h).ceil() as u32
+        ((self.view.h - 1e-3).max(0.) / self.row_h).ceil() as u32
     }
 
     /// The rectangle of view slot `slot` (0 = top).

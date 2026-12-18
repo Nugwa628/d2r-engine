@@ -386,8 +386,10 @@ impl PanelLayout {
                         ListPart::Search
                     } else if let Some(slot) = geom.slot_at(p) {
                         ListPart::Row(slot)
-                    } else {
+                    } else if geom.bar.contains(p) {
                         ListPart::Bar
+                    } else {
+                        return Hit::Window;
                     };
                     return Hit::List { id: id.clone(), part };
                 }
@@ -585,7 +587,14 @@ impl Lay<'_> {
                 out.push(Placed::Tabs { id: id.clone(), rect: r, labels: tabs.clone(), rects });
             }
             PanelNode::List { id, row_height, search, .. } => {
-                let geom = ListGeometry::new(self.sn(rect), self.row_px(*row_height), *search);
+                let mut geom = ListGeometry::new(self.sn(rect), self.row_px(*row_height), *search);
+                // Keep view and scrollbar snapped to whole rows so the last visible row never clips above status text.
+                let whole_rows = (geom.view.h / geom.row_h).floor();
+                if whole_rows >= 1. {
+                    let snapped_h = whole_rows * geom.row_h;
+                    geom.view.h = snapped_h;
+                    geom.bar.h = snapped_h;
+                }
                 out.push(Placed::List { id: id.clone(), geom });
             }
             PanelNode::TextInput { id, placeholder, .. } => {
@@ -2497,5 +2506,82 @@ mod tests {
         // An external programmatic update still replaces the text.
         p.set_tree(build("cleared"));
         assert_eq!(p.text_input("q").unwrap().text(), "cleared");
+    }
+
+    #[test]
+    fn classic_760x502_dev_panel_travel_list_fits_whole_rows_strictly_above_status() {
+        let travel_tree = PanelNode::Window {
+            id: "dev".into(),
+            title: "Developer menu".into(),
+            w: 1794.,
+            h: 1504.,
+            children: vec![
+                PanelNode::TabBar {
+                    id: "tabs".into(),
+                    tabs: vec!["Items".into(), "Travel".into(), "Character".into(), "Unlocks".into(), "Quests".into()],
+                    selected: 1,
+                },
+                PanelNode::List { id: "travel".into(), virtual_count: 100, search: true, row_height: 64. },
+                PanelNode::TextBlock { id: "status".into(), text: "Spawn: done.".into(), rgba: 0x7FD97FFF },
+                PanelNode::Row {
+                    id: "actions".into(),
+                    children: vec![button("run", "Travel", false), button("close", "Close", true)],
+                },
+            ],
+        };
+
+        for (output, vp, ref_sz) in [
+            ([800., 600.], Rect::new(0., 0., 800., 600.), [800., 600.]),
+            ([1066., 600.], Rect::new(0., 0., 1066., 600.), [1066., 600.]),
+            ([1280., 720.], Rect::new(0., 0., 1280., 720.), [1066., 600.]),
+            ([1600., 900.], Rect::new(200., 0., 1200., 900.), [800., 600.]),
+            ([1920., 1080.], Rect::new(0., 0., 1920., 1080.), [1066., 600.]),
+        ] {
+            let mode = UiMode::classic(vp, ref_sz);
+            let l = layout_tree_in_mode(&travel_tree, mode, output, PanelScale::Hd, M);
+            let Placed::List { geom, .. } = l.item("travel").unwrap() else { unreachable!() };
+            let status = rect_of(&l, "status");
+
+            assert_eq!(geom.drawn_rows(), geom.page_rows(), "{output:?}: partial row drawn");
+            assert_eq!(geom.view.h, geom.page_rows() as f32 * geom.row_h, "{output:?}: view height not exact whole rows");
+            assert_eq!(geom.bar.h, geom.view.h, "{output:?}: scrollbar height matches view");
+            assert_whole(geom.view, "classic travel list view");
+            assert!(geom.view.bottom() <= geom.rect.bottom() + 0.01, "{output:?}: view overflows list rect");
+            assert!(geom.view.bottom() < status.y, "{output:?}: list view {:?} must stay strictly above status {:?}", geom.view, status);
+
+            let last_slot = geom.slot_rect(geom.drawn_rows() - 1);
+            assert!(last_slot.bottom() <= geom.view.bottom() + 0.01, "{output:?}: last slot {last_slot:?} overflows view {:?}", geom.view);
+            assert!(last_slot.bottom() < status.y, "{output:?}: last slot {last_slot:?} must clear status {status:?}");
+        }
+
+        let mut h = Harness::new();
+        let mut p = ModPanelState::new("dev");
+        p.set_tree(travel_tree);
+        p.set_rows("travel", rows(0..40));
+        p.open();
+        let classic = UiMode::classic(Rect::new(0., 0., 800., 600.), [800., 600.]);
+        let mut status_rect = None;
+        let mut view_rect = None;
+        let list = h.frame(&idle(), 800, 600, |ui| {
+            ui.set_mode(classic);
+            let k = classic_px_per_unit(ui.mode);
+            let style = Style::new(Face::Formal, units::TEXT_PT * k / ui.scale, p.theme.text);
+            let l = p.layout_in_mode(ui.mode, [ui.w, ui.h], &|s| ui.text_width(s, &style)).unwrap();
+            let Placed::List { geom, .. } = l.item("travel").unwrap() else { unreachable!() };
+            view_rect = Some(geom.view);
+            status_rect = Some(rect_of(&l, "status"));
+            p.draw(ui);
+        });
+        let (view, status) = (view_rect.unwrap(), status_rect.unwrap());
+        let gap_top = view.bottom();
+        let gap_bottom = status.y;
+        assert!(gap_bottom > gap_top, "positive padding between list view and status");
+        for q in &list.quads {
+            if matches!(q.tex, crate::draw::Tex::Glyphs) {
+                let (qy0, qy1) = (q.dst[1], q.dst[1] + q.dst[3]);
+                let crosses_view_bottom = qy0 < gap_top && qy1 > gap_top + 0.01;
+                assert!(!crosses_view_bottom, "glyph quad {:?} crosses list bottom {gap_top}", q.dst);
+            }
+        }
     }
 }
