@@ -13,8 +13,79 @@ use d2r_legacy::renderer::{
     LegacyScene,
 };
 use std::collections::HashSet;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+const LEGACY_OUT_PNG_ENV: &str = "D2R_LEGACY_OUT_PNG";
+static CWD_LOCK: Mutex<()> = Mutex::new(());
+
+fn parse_optional_png_output_path(value: Option<OsString>) -> Result<Option<PathBuf>, String> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let raw_lossy = raw.to_string_lossy();
+    if raw_lossy.trim().is_empty() {
+        return Err(format!(
+            "invalid PNG output path '{}': path is blank",
+            raw_lossy
+        ));
+    }
+    if raw_lossy.ends_with('/') || raw_lossy.ends_with('\\') {
+        return Err(format!(
+            "invalid PNG output path '{}': path ends with a directory separator",
+            raw_lossy
+        ));
+    }
+    let path = PathBuf::from(raw);
+    if path.file_name().is_none() {
+        return Err(format!(
+            "invalid PNG output path '{}': missing file name",
+            path.display()
+        ));
+    }
+    if path.is_dir() {
+        return Err(format!(
+            "invalid PNG output path '{}': destination is an existing directory",
+            path.display()
+        ));
+    }
+    Ok(Some(path))
+}
+
+fn write_optional_rgba_png(
+    env_value: Option<OsString>,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<Option<PathBuf>, String> {
+    let Some(out_path) = parse_optional_png_output_path(env_value)? else {
+        return Ok(None);
+    };
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create PNG output dir {}: {e}", parent.display()))?;
+    }
+    let file = std::fs::File::create(&out_path)
+        .map_err(|e| format!("create PNG file {}: {e}", out_path.display()))?;
+    let mut encoder = png::Encoder::new(file, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|e| format!("write PNG header {}: {e}", out_path.display()))?;
+    writer
+        .write_image_data(rgba)
+        .map_err(|e| format!("write PNG RGBA data {}: {e}", out_path.display()))?;
+    writer
+        .finish()
+        .map_err(|e| format!("finish PNG {}: {e}", out_path.display()))?;
+    Ok(Some(out_path))
+}
 
 #[test]
 #[ignore = "requires installed D2R game files"]
@@ -414,26 +485,24 @@ fn casc_render_rogue_camp_legacy_800x600_png() {
         unique_colors.len()
     );
 
-    // Save PNG proof for visual inspection.
-    let out_path = std::env::var_os("D2R_LEGACY_OUT_PNG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("legacy-2d-renderer/rogue_camp_legacy_800x600.png"));
-    if let Some(parent) = out_path.parent() {
-        std::fs::create_dir_all(parent).expect("create PNG output dir");
+    // Optionally save PNG evidence when D2R_LEGACY_OUT_PNG is set and nonempty.
+    let out_path = {
+        let _cwd_guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        write_optional_rgba_png(
+            std::env::var_os(LEGACY_OUT_PNG_ENV),
+            frame.width,
+            frame.height,
+            &frame.rgba,
+        )
+        .unwrap_or_else(|e| panic!("{LEGACY_OUT_PNG_ENV}: {e}"))
+    };
+    if let Some(out_path) = out_path {
+        eprintln!(
+            "rendered Rogue Encampment legacy 800x600 PNG: {} ({non_black}/{total} lit pixels, {} unique RGBs)",
+            out_path.display(),
+            unique_colors.len()
+        );
     }
-    let file = std::fs::File::create(&out_path).expect("create PNG file");
-    let mut encoder = png::Encoder::new(file, frame.width, frame.height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().expect("write PNG header");
-    writer
-        .write_image_data(&frame.rgba)
-        .expect("write PNG RGBA data");
-    eprintln!(
-        "rendered Rogue Encampment legacy 800x600 PNG: {} ({non_black}/{total} lit pixels, {} unique RGBs)",
-        out_path.display(),
-        unique_colors.len()
-    );
 }
 
 #[test]
@@ -482,7 +551,8 @@ fn casc_hero_classes_npcs_and_all_act_palettes_resolve() {
 fn casc_decode_animdata_and_pl2_item_transforms() {
     let gf = gamefiles::require();
 
-    let animdata = d2r_legacy::AnimData::load(gf).expect("load data/global/animdata.d2");
+    let animdata = d2r_legacy::anim_data::AnimDataTable::load_from_gamefiles(gf)
+        .expect("load data/global/animdata.d2");
     assert!(!animdata.is_empty(), "animdata.d2 must contain records");
     assert!(
         animdata.len() > 100,
@@ -526,4 +596,185 @@ fn casc_decode_animdata_and_pl2_item_transforms() {
         "expected most item transform colormaps to remap colors, got {non_identity_count}/21"
     );
     assert!(pl2.item_transform_map(21).is_none());
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "d2r-legacy-png-test-{}-{}-{id}",
+            label,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path)
+            .unwrap_or_else(|e| panic!("create temp test dir {}: {e}", path.display()));
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct CwdGuard(PathBuf);
+
+impl CwdGuard {
+    fn enter(dir: &Path) -> Self {
+        let prev = std::env::current_dir().expect("read current working directory");
+        std::env::set_current_dir(dir)
+            .unwrap_or_else(|e| panic!("set current working directory {}: {e}", dir.display()));
+        Self(prev)
+    }
+}
+
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
+fn sample_rgba_2x2() -> Vec<u8> {
+    vec![
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ]
+}
+
+fn decode_rgba_png(path: &Path) -> (u32, u32, Vec<u8>) {
+    let file = std::fs::File::open(path)
+        .unwrap_or_else(|e| panic!("open PNG {}: {e}", path.display()));
+    let decoder = png::Decoder::new(std::io::BufReader::new(file));
+    let mut reader = decoder
+        .read_info()
+        .unwrap_or_else(|e| panic!("read PNG info {}: {e}", path.display()));
+    let mut buf = vec![0; reader.output_buffer_size().expect("PNG output buffer size")];
+    let info = reader
+        .next_frame(&mut buf)
+        .unwrap_or_else(|e| panic!("decode PNG frame {}: {e}", path.display()));
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    assert_eq!(info.bit_depth, png::BitDepth::Eight);
+    buf.truncate(info.buffer_size());
+    (info.width, info.height, buf)
+}
+
+#[test]
+fn optional_png_output_default_writes_nothing() {
+    let dir = TempDir::new("default");
+    let _lock = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _cwd = CwdGuard::enter(dir.path());
+    let rgba = sample_rgba_2x2();
+
+    assert_eq!(
+        write_optional_rgba_png(None, 2, 2, &rgba).expect("unset env var"),
+        None
+    );
+    assert_eq!(
+        write_optional_rgba_png(Some(OsString::new()), 2, 2, &rgba).expect("empty env var"),
+        None
+    );
+
+    let entries: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("read temp dir")
+        .collect();
+    assert!(
+        entries.is_empty(),
+        "expected no PNG output when env var is unset or empty, found {entries:?}"
+    );
+}
+
+#[test]
+fn optional_png_output_plain_filename_writes_valid_png() {
+    let dir = TempDir::new("plain");
+    let _lock = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _cwd = CwdGuard::enter(dir.path());
+    let rgba = sample_rgba_2x2();
+
+    let written = write_optional_rgba_png(Some(OsString::from("rogue_camp.png")), 2, 2, &rgba)
+        .expect("plain filename PNG write");
+    assert_eq!(written, Some(PathBuf::from("rogue_camp.png")));
+
+    let file_path = dir.path().join("rogue_camp.png");
+    assert!(file_path.is_file(), "expected {}", file_path.display());
+    let (w, h, pixels) = decode_rgba_png(&file_path);
+    assert_eq!((w, h), (2, 2));
+    assert_eq!(pixels, rgba);
+}
+
+#[test]
+fn optional_png_output_nested_path_creates_parent_dirs() {
+    let dir = TempDir::new("nested");
+    let rgba = sample_rgba_2x2();
+    let target = dir.path().join("nested").join("deep").join("rogue_camp.png");
+    assert!(!target.parent().unwrap().exists());
+
+    let written =
+        write_optional_rgba_png(Some(target.as_os_str().to_os_string()), 2, 2, &rgba)
+            .expect("nested path PNG write");
+    assert_eq!(written, Some(target.clone()));
+
+    assert!(target.is_file(), "expected {}", target.display());
+    let (w, h, pixels) = decode_rgba_png(&target);
+    assert_eq!((w, h), (2, 2));
+    assert_eq!(pixels, rgba);
+}
+
+#[test]
+fn optional_png_output_invalid_paths_return_clean_error() {
+    let dir = TempDir::new("invalid");
+    let rgba = sample_rgba_2x2();
+
+    // Parent component collides with an existing regular file.
+    let blocker = dir.path().join("blocker_file");
+    std::fs::write(&blocker, b"not a directory").expect("create blocker file");
+    let blocked_child = blocker.join("out.png");
+    let err = write_optional_rgba_png(Some(blocked_child.as_os_str().to_os_string()), 2, 2, &rgba)
+        .expect_err("file parent must fail cleanly");
+    assert!(
+        err.contains("create PNG output dir"),
+        "unexpected error for file parent: {err}"
+    );
+    assert!(!blocked_child.exists());
+
+    // Destination is an existing directory.
+    let existing_dir = dir.path().join("existing_dir");
+    std::fs::create_dir(&existing_dir).expect("create existing dir");
+    let err = write_optional_rgba_png(Some(existing_dir.as_os_str().to_os_string()), 2, 2, &rgba)
+        .expect_err("directory destination must fail cleanly");
+    assert!(
+        err.contains("existing directory"),
+        "unexpected error for directory destination: {err}"
+    );
+
+    // Trailing directory separator must fail without creating directories.
+    let trailing = format!("{}/", dir.path().join("should_not_exist").display());
+    let err = write_optional_rgba_png(Some(OsString::from(trailing)), 2, 2, &rgba)
+        .expect_err("trailing separator must fail cleanly");
+    assert!(
+        err.contains("directory separator"),
+        "unexpected error for trailing separator: {err}"
+    );
+    assert!(!dir.path().join("should_not_exist").exists());
+
+    // Missing file name and blank path must fail cleanly.
+    let err = write_optional_rgba_png(Some(OsString::from(".")), 2, 2, &rgba)
+        .expect_err("dot path must fail cleanly");
+    assert!(
+        err.contains("missing file name"),
+        "unexpected error for dot path: {err}"
+    );
+    let err = write_optional_rgba_png(Some(OsString::from("   ")), 2, 2, &rgba)
+        .expect_err("blank path must fail cleanly");
+    assert!(
+        err.contains("blank"),
+        "unexpected error for blank path: {err}"
+    );
 }

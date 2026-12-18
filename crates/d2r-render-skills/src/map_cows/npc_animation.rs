@@ -172,7 +172,11 @@ pub(super) fn load_hireling(
         // Assassin HTH state machine has no skill2/skill3/skill4/sequence bindings; keep core combat/locomotion required.
         required.retain(|&mode| matches!(mode, "neutral" | "walk" | "run" | "attack1" | "gethit" | "death" | "dead" | "knockback" | "cast"));
     }
-    load_modes_with_fallback(read, state_path, Some(stance), &required, fallback)
+    let rule = match monstats {
+        "roguehire" | "act2hire" | "act5hire1" | "act5hire2" => StanceRule::Strict(stance),
+        _ => StanceRule::Prefer(stance),
+    };
+    load_modes_with_fallback(read, state_path, rule, &required, fallback)
 }
 
 /// state-machine clip loader for enemy actors whose clips are bound through their `state_machine_filename`
@@ -183,7 +187,20 @@ pub(super) fn load_enemy_state_machine(
     state_path: &str,
     stance: Option<&str>,
 ) -> Result<Vec<(String, Animation)>, String> {
-    load_modes_with_fallback(read, state_path, stance, &["neutral"], None)
+    let rule = stance.map_or(StanceRule::TownNpc, StanceRule::Prefer);
+    load_modes_with_fallback(read, state_path, rule, &["neutral"], None)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StanceRule<'a> {
+    /// Town NPCs: `hth` or one unambiguous clip binding across all weapon classes.
+    TownNpc,
+    /// Classic split hirelings: require the declared base stance (Act V `death`/`dead` map to `hth`),
+    /// never switching to another weapon class when the declared stance key is absent.
+    Strict(&'a str),
+    /// Summons and enemy state machines: prefer the declared stance (Act V `death`/`dead` map to `hth`),
+    /// falling back to `hth` or one unambiguous clip binding.
+    Prefer(&'a str),
 }
 
 fn load_modes(
@@ -192,13 +209,14 @@ fn load_modes(
     hireling_stance: Option<&str>,
     required: &[&str],
 ) -> Result<Vec<(String, Animation)>, String> {
-    load_modes_with_fallback(read, state_path, hireling_stance, required, None)
+    let rule = hireling_stance.map_or(StanceRule::TownNpc, StanceRule::Prefer);
+    load_modes_with_fallback(read, state_path, rule, required, None)
 }
 
 fn load_modes_with_fallback(
     read: &dyn Fn(&str) -> Result<Vec<u8>, String>,
     state_path: &str,
-    hireling_stance: Option<&str>,
+    stance_rule: StanceRule<'_>,
     required: &[&str],
     fallback: Option<(&str, &str)>,
 ) -> Result<Vec<(String, Animation)>, String> {
@@ -219,14 +237,14 @@ fn load_modes_with_fallback(
     }
     let mut archives = ClipArchives::default();
     for mode in modes {
-        let mut try_load = |st: &Value, stance: Option<&str>| -> Result<Animation, String> {
-            let (archive, key) = source_clip(st, mode, stance)?;
+        let mut try_load = |st: &Value, rule: StanceRule<'_>| -> Result<Animation, String> {
+            let (archive, key) = source_clip(st, mode, rule)?;
             archives.decode(read, &archive, key, mode == "sequence")
         };
-        let clip = try_load(&state, hireling_stance).or_else(|primary_err| {
+        let clip = try_load(&state, stance_rule).or_else(|primary_err| {
             if let Some((fb_state, fb_stance)) = &fallback_state {
                 let fb_s = if matches!(mode, "death" | "dead") { "hth" } else { *fb_stance };
-                try_load(fb_state, Some(fb_s)).map_err(|fb_err| format!("{primary_err}; fallback: {fb_err}"))
+                try_load(fb_state, StanceRule::Prefer(fb_s)).map_err(|fb_err| format!("{primary_err}; fallback: {fb_err}"))
             } else {
                 Err(primary_err)
             }
@@ -242,9 +260,10 @@ fn load_modes_with_fallback(
     Ok(loaded)
 }
 
-/// Hirelings require the declared base stance, with the installed Act V death/dead
-/// states shared through HTH. Town NPCs keep the HTH or unambiguous-binding rule.
-fn source_clip<'a>(state: &'a Value, mode: &str, hireling_stance: Option<&str>) -> Result<(String, &'a str), String> {
+/// Classic split hirelings require the declared base stance, with the installed Act V death/dead
+/// states shared through HTH. Enemy state machines prefer the declared stance before falling back
+/// to HTH or an unambiguous binding. Town NPCs keep the HTH or unambiguous-binding rule.
+fn source_clip<'a>(state: &'a Value, mode: &str, stance_rule: StanceRule<'_>) -> Result<(String, &'a str), String> {
     let bind = if mode == "sequence" {
         jab_binding(state)?
     } else {
@@ -260,11 +279,24 @@ fn source_clip<'a>(state: &'a Value, mode: &str, hireling_stance: Option<&str>) 
         });
         let bindings = row.and_then(|row| row["animationBindings"].as_object())
             .ok_or("no state animation bindings")?;
-        let stance = match (hireling_stance, mode) {
-            (Some("1hs" | "2hs"), "death" | "dead") => Some("hth"),
-            _ => hireling_stance,
-        };
-        choose_binding(bindings, stance).ok_or("no unambiguous clip binding")?
+        match stance_rule {
+            StanceRule::Strict(stance) => {
+                let stance = match (stance, mode) {
+                    ("1hs" | "2hs", "death" | "dead") => "hth",
+                    _ => stance,
+                };
+                bindings.get(stance).and_then(first_clip)
+            }
+            StanceRule::Prefer(stance) => {
+                let stance = match (stance, mode) {
+                    ("1hs" | "2hs", "death" | "dead") => "hth",
+                    _ => stance,
+                };
+                choose_binding(bindings, Some(stance))
+            }
+            StanceRule::TownNpc => choose_binding(bindings, None),
+        }
+        .ok_or("no unambiguous clip binding")?
     };
     let file = animation_file(state, bind)?;
     if mode == "sequence" && file != JAB_FILE {
@@ -431,12 +463,12 @@ mod tests {
                 "animationBindings": {"hth": ["sequence"]}}],
             "animations": [{"name": "sequence", "filename": JAB_FILE}]
         });
-        assert_eq!(source_clip(&valid, "sequence", Some("hth")).unwrap(),
+        assert_eq!(source_clip(&valid, "sequence", StanceRule::Strict("hth")).unwrap(),
             ("data/hd/character/npc/act2guard1/animation/combined.animations".into(), "sequence"));
         let check = |field: &str, value: Value, why: &str| {
             let mut state = valid.clone();
             state[field] = value;
-            assert!(source_clip(&state, "sequence", Some("hth")).unwrap_err().contains(why));
+            assert!(source_clip(&state, "sequence", StanceRule::Strict("hth")).unwrap_err().contains(why));
         };
         let row = &valid["states"][0];
         check("states", serde_json::json!([]), "missing Jab sequence");
@@ -459,9 +491,9 @@ mod tests {
             "states": [{"name": "State_Neutral", "animationBindings": {"hth": ["neutral001"]}}],
             "animations": [{"name": "neutral001", "filename": "data/hd/character/npc/navi/animation/neutral.animation"}]
         });
-        assert_eq!(source_clip(&state, "neutral", None).unwrap(),
+        assert_eq!(source_clip(&state, "neutral", StanceRule::TownNpc).unwrap(),
             ("data/hd/character/npc/navi/animation/combined.animations".into(), "neutral"));
-        assert!(source_clip(&state, "walk", None).is_err());
+        assert!(source_clip(&state, "walk", StanceRule::TownNpc).is_err());
         let state_bytes = serde_json::to_vec(&state).unwrap();
         let read = |path: &str| if path == "rogue1_state_machine.json" {
             Ok(state_bytes.clone())
@@ -488,5 +520,92 @@ mod tests {
         assert!(err_walk_req.contains("tyrael1/animation/combined.animations"), "{err_walk_req}");
         let err_walk_opt = load_with_flags(&read, "tyrael1_state_machine.json", false).unwrap_err();
         assert!(err_walk_opt.contains("neutral") && !err_walk_opt.contains("walk"), "{err_walk_opt}");
+    }
+
+    #[test]
+    fn split_hireling_modes_and_strict_stance_reject_other_weapon_class() {
+        for (monstats, path, stance) in [
+            ("roguehire", "data/hd/character/enemy/roguehire.json", "hth"),
+            ("act2hire", "data/hd/character/enemy/act2hire.json", "hth"),
+            ("act5hire1", "data/hd/character/enemy/act5hire1.json", "1hs"),
+            ("act5hire2", "data/hd/character/enemy/act5hire1.json", "2hs"),
+        ] {
+            let ok = hireling_modes(monstats, path, || Some((0xFFFF, Some(stance.to_owned())))).unwrap();
+            assert_eq!(ok, Some((stance, 0xFFFF)), "{monstats}");
+            assert!(hireling_modes(monstats, "data/hd/character/enemy/other.json", || Some((0xFFFF, Some(stance.to_owned())))).is_err());
+            assert!(hireling_modes(monstats, path, || Some((0xFFFF, Some("bow".to_owned())))).is_err());
+            assert!(hireling_modes(monstats, path, || None).is_err());
+        }
+        assert_eq!(hireling_modes("fallen1", "data/hd/character/enemy/fallen1.json", || None).unwrap(), None);
+
+        let state = serde_json::json!({
+            "states": [
+                {"name": "State_Attack2", "animationBindings": {"1hs": ["a2_1hs"], "2hs": ["a2_2hs"]}},
+                {"name": "State_Attack1", "animationBindings": {"2hs": ["a1_2hs"]}},
+                {"name": "State_Death", "animationBindings": {"hth": ["death_hth"]}},
+                {"name": "State_Dead", "animationBindings": {"hth": ["dead_hth"]}}
+            ],
+            "animations": [
+                {"name": "a2_1hs", "filename": "data/hd/character/enemy/act5barb1/animation/attack2.animation"},
+                {"name": "a2_2hs", "filename": "data/hd/character/enemy/act5barb2/animation/attack3.animation"},
+                {"name": "a1_2hs", "filename": "data/hd/character/enemy/act5barb2/animation/attack1.animation"},
+                {"name": "death_hth", "filename": "data/hd/character/enemy/act5barb1/animation/death.animation"},
+                {"name": "dead_hth", "filename": "data/hd/character/enemy/act5barb1/animation/dead.animation"}
+            ]
+        });
+        assert_eq!(
+            source_clip(&state, "attack2", StanceRule::Strict("1hs")).unwrap(),
+            ("data/hd/character/enemy/act5barb1/animation/combined.animations".into(), "attack2")
+        );
+        assert_eq!(
+            source_clip(&state, "attack2", StanceRule::Strict("2hs")).unwrap(),
+            ("data/hd/character/enemy/act5barb2/animation/combined.animations".into(), "attack3")
+        );
+        // Act V death/dead share HTH bindings from act5barb1 for both 1hs and 2hs stances.
+        for stance in ["1hs", "2hs"] {
+            assert_eq!(
+                source_clip(&state, "death", StanceRule::Strict(stance)).unwrap(),
+                ("data/hd/character/enemy/act5barb1/animation/combined.animations".into(), "death")
+            );
+            assert_eq!(
+                source_clip(&state, "dead", StanceRule::Strict(stance)).unwrap(),
+                ("data/hd/character/enemy/act5barb1/animation/combined.animations".into(), "dead")
+            );
+        }
+        // Strict hireling stance never switches to the other weapon class when its own stance key is missing.
+        assert!(source_clip(&state, "attack1", StanceRule::Strict("1hs")).is_err());
+        assert_eq!(
+            source_clip(&state, "attack1", StanceRule::Strict("2hs")).unwrap(),
+            ("data/hd/character/enemy/act5barb2/animation/combined.animations".into(), "attack1")
+        );
+    }
+
+    #[test]
+    fn installed_split_hirelings_decode_all_required_state_machine_clips() {
+        let read = |rel: &str| d2r_assets::gamefiles::require().read_io(rel).map_err(|e| format!("{rel}: {e}"));
+        for (monstats, entity_path, expected_stance, need_sequence) in [
+            ("roguehire", "data/hd/character/enemy/roguehire.json", "hth", false),
+            ("act2hire", "data/hd/character/enemy/act2hire.json", "hth", true),
+            ("act5hire1", "data/hd/character/enemy/act5hire1.json", "1hs", false),
+            ("act5hire2", "data/hd/character/enemy/act5hire1.json", "2hs", false),
+        ] {
+            let (stance, flags) = hireling_modes(monstats, entity_path, || super::super::installed_kind_mode_info(&read, monstats))
+                .unwrap()
+                .expect("split hireling row");
+            assert_eq!(stance, expected_stance, "{monstats}");
+            let entity = read(entity_path).unwrap();
+            let def = d2r_assets::actor::read_actor_definition(&entity, "lit").unwrap();
+            let clips = load_hireling(&read, monstats, &def.state_machine, stance, flags).unwrap();
+            let names: Vec<&str> = clips.iter().map(|(n, _)| n.as_str()).collect();
+            for req in ["neutral", "walk", "run", "attack1", "gethit", "death", "dead", "knockback"] {
+                assert!(names.contains(&req), "{monstats} missing required clip {req}: {names:?}");
+            }
+            if need_sequence {
+                assert!(names.contains(&"sequence"), "{monstats} missing Act II Jab sequence clip: {names:?}");
+            }
+            for (name, anim) in &clips {
+                assert!(anim.duration.is_finite() && anim.duration > 0.0, "{monstats} {name}: invalid duration {}", anim.duration);
+            }
+        }
     }
 }

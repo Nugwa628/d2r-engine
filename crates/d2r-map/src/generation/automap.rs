@@ -6,7 +6,7 @@
 //! [`MapPlan`] the viewer's tile loader runs. Data tables and evidence:
 //!
 //! - Rules: `data/global/excel/automap.txt`, D2MOO `DATATBLS_LoadAutomapTxt` /
-//!   `DATATBLS_GetAutomapCellId` (MIT, Copyright (c) 2020-2025 The Phrozen Keep community). SOURCE: the row's LevelName is
+//!   `DATATBLS_GetAutomapCellId` (MIT; Copyright (c) 2020-2025 The Phrozen Keep community. See NOTICE.md). SOURCE: the row's LevelName is
 //!   the automap level type (`gszAutomapLevelNames`, index = LvlTypes id = levels.txt
 //!   `LevelType`), TileName the orientation (`gszAutomapTileNames`: fl=0, wl=1 .. fi=19); the
 //!   first row of that level type whose style (-1 = any) and sequence range (-1 = any) match

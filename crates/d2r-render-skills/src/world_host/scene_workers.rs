@@ -119,3 +119,191 @@ pub fn failed(cause: impl std::fmt::Display, cleanup: Result<(), String>) -> Str
         Err(e) => format!("{cause}; {e}"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn ingress_rejects_after_close_inputs_and_disconnects_receiver() {
+        let mut workers = SceneWorkers::default();
+        let (ingress, rx) = workers.channel::<u32>().expect("open channel");
+        let cloned = ingress.clone();
+
+        ingress.send(10).expect("send on original ingress");
+        cloned.send(20).expect("send on cloned ingress");
+        assert_eq!(rx.recv().unwrap(), 10);
+        assert_eq!(rx.recv().unwrap(), 20);
+
+        workers.close_inputs();
+
+        assert!(rx.recv().is_err(), "receiver must disconnect once inputs close");
+        assert_eq!(ingress.send(30).unwrap_err().0, 30);
+        assert_eq!(cloned.send(40).unwrap_err().0, 40);
+
+        let err = match workers.channel::<u32>() {
+            Ok(_) => panic!("channel must fail after close_inputs"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("scene input has closed"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn nested_spawner_jobs_all_join_before_finish_returns() {
+        let mut workers = SceneWorkers::default();
+        let (ingress, rx) = workers.channel::<u32>().expect("open channel");
+        let (started_tx, started_rx) = mpsc::channel();
+        let completed = Arc::new(AtomicUsize::new(0));
+        let grandchild_done = Arc::new(AtomicBool::new(false));
+
+        let c_parent = completed.clone();
+        let gc_flag = grandchild_done.clone();
+        workers
+            .spawner()
+            .spawn("parent".into(), move |spawner| {
+                started_tx.send(()).unwrap();
+                let mut sum = 0u32;
+                while let Ok(v) = rx.recv() {
+                    sum += v;
+                }
+                assert_eq!(sum, 7);
+
+                let c_child = c_parent.clone();
+                let gc_flag_child = gc_flag.clone();
+                spawner
+                    .spawn("child".into(), move |child_spawner| {
+                        let c_grand = c_child.clone();
+                        let gc_flag_grand = gc_flag_child.clone();
+                        child_spawner
+                            .spawn("grandchild".into(), move |_| {
+                                gc_flag_grand.store(true, Ordering::Release);
+                                c_grand.fetch_add(1, Ordering::AcqRel);
+                                Ok(())
+                            })
+                            .map_err(|e| e.to_string())?;
+                        c_child.fetch_add(1, Ordering::AcqRel);
+                        Ok(())
+                    })
+                    .map_err(|e| e.to_string())?;
+
+                c_parent.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            })
+            .expect("spawn parent");
+
+        started_rx.recv().unwrap();
+        ingress.send(3).unwrap();
+        ingress.send(4).unwrap();
+
+        workers.finish().expect("all nested workers finish cleanly");
+        assert!(grandchild_done.load(Ordering::Acquire));
+        assert_eq!(completed.load(Ordering::Acquire), 3);
+        assert!(ingress.send(1).is_err(), "ingress stays closed after finish");
+
+        workers.finish().expect("repeated finish is idempotent");
+    }
+
+    #[test]
+    fn finish_propagates_worker_errors_and_panics_cleanly() {
+        let mut workers = SceneWorkers::default();
+        let healthy_done = Arc::new(AtomicBool::new(false));
+        let healthy_flag = healthy_done.clone();
+
+        workers
+            .spawner()
+            .spawn("healthy-worker".into(), move |spawner| {
+                spawner
+                    .spawn("nested-err-worker".into(), |_| Err("nested failure".into()))
+                    .map_err(|e| e.to_string())?;
+                healthy_flag.store(true, Ordering::Release);
+                Ok(())
+            })
+            .expect("spawn healthy");
+
+        workers
+            .spawner()
+            .spawn("err-worker".into(), |_| Err("bad asset".into()))
+            .expect("spawn err");
+
+        workers
+            .spawner()
+            .spawn("panic-worker".into(), |_| panic!("worker exploded"))
+            .expect("spawn panic");
+
+        let err = workers.finish().expect_err("errors and panics must propagate");
+        assert!(healthy_done.load(Ordering::Acquire), "healthy worker still joined");
+        assert!(err.contains("err-worker: bad asset"), "missing worker error: {err}");
+        assert!(err.contains("nested-err-worker: nested failure"), "missing nested error: {err}");
+        assert!(err.contains("panic-worker panicked"), "missing panic report: {err}");
+    }
+
+    #[test]
+    fn construct_retires_workers_and_combines_cleanup_errors_on_build_failure() {
+        let ok = SceneWorkers::construct::<_, String>(|_| Ok(99u32));
+        assert_eq!(ok, Ok(99));
+
+        let joined_on_err = Arc::new(AtomicBool::new(false));
+        let flag = joined_on_err.clone();
+        let err_only: Result<(), String> = SceneWorkers::construct(|owner| {
+            let (_ingress, rx) = owner.channel::<()>().map_err(|e| e.to_string())?;
+            owner
+                .spawner()
+                .spawn("drain-on-fail".into(), move |_| {
+                    let _ = rx.recv();
+                    flag.store(true, Ordering::Release);
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?;
+            Err("open failed".into())
+        });
+        assert_eq!(err_only, Err("open failed".into()));
+        assert!(joined_on_err.load(Ordering::Acquire), "failed construct must join spawned workers");
+
+        let combined: Result<(), String> = SceneWorkers::construct(|owner| {
+            owner
+                .spawner()
+                .spawn("cleanup-err".into(), |_| Err("retire err".into()))
+                .map_err(|e| e.to_string())?;
+            owner
+                .spawner()
+                .spawn("cleanup-panic".into(), |_| panic!("retire panic"))
+                .map_err(|e| e.to_string())?;
+            Err("open failed".into())
+        });
+        let msg = combined.expect_err("combined error expected");
+        assert!(msg.starts_with("open failed; scene workers: "), "unexpected prefix: {msg}");
+        assert!(msg.contains("cleanup-err: retire err"), "missing retire err: {msg}");
+        assert!(msg.contains("cleanup-panic panicked"), "missing retire panic: {msg}");
+    }
+
+    #[test]
+    fn drop_joins_in_flight_workers() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = finished.clone();
+        {
+            let mut workers = SceneWorkers::default();
+            let (_ingress, rx) = workers.channel::<u32>().expect("open channel");
+            workers
+                .spawner()
+                .spawn("drop-joined".into(), move |_| {
+                    while rx.recv().is_ok() {}
+                    flag.store(true, Ordering::Release);
+                    Ok(())
+                })
+                .expect("spawn");
+        }
+        assert!(finished.load(Ordering::Acquire), "Drop must close inputs and join workers");
+    }
+
+    #[test]
+    fn outcomes_and_failed_aggregate_all_errors() {
+        assert_eq!(outcomes([Ok(()), Ok(())]), Ok(()));
+        assert_eq!(
+            outcomes([Ok(()), Err("first".into()), Ok(()), Err("second".into())]),
+            Err("first; second".into())
+        );
+        assert_eq!(failed("cause", Ok(())), "cause");
+        assert_eq!(failed("cause", Err("cleanup".into())), "cause; cleanup");
+    }
+}

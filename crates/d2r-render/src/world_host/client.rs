@@ -1021,7 +1021,7 @@ impl WorldScene {
         let mut lap = |name: &str, laps: &mut Vec<String>| laps.push(format!("{name} {:.2} s", t.elapsed().as_secs_f64()));
         self.scene.stop_worker_ingress();
         crate::map_external_units::with_external_units(|u| u.clear());
-        crate::ragdoll::reset_global();
+        crate::ragdoll::notify_scene_reset();
         let shut = self.src.take().map_or(Ok(()), |s| s.shutdown().map_err(|e| e.to_string()));
         let workers = self.scene.finish_workers_with(|| lap("producers stopped", &mut laps));
         lap("drain", &mut laps);
@@ -1382,7 +1382,7 @@ impl WorldFrameHost for WorldScene {
                 self.local_whirlwind_active = None;
                 self.local_held_whirlwind = false;
                 if crate::ragdoll::is_enabled() {
-                    crate::ragdoll::reset_global();
+                    crate::ragdoll::notify_scene_reset();
                 }
             }
             self.warlock_targets.observe(command, warlock::drawn_target);
@@ -1402,7 +1402,7 @@ impl WorldFrameHost for WorldScene {
             enchant::hit(h.key); // The damaged column of the unit's umods (lightning enchanted)
             if crate::ragdoll::is_enabled() {
                 let unit_id = h.key | crate::map_external_units::EXTERNAL_BIT;
-                crate::ragdoll::record_global_unit_hit(unit_id, feet, h.facing.unwrap_or(0.), None, 1.0);
+                crate::ragdoll::notify_unit_hit(unit_id, feet, h.facing.unwrap_or(0.), None, 1.0);
             }
             // The first 40 per process, for the live cast runs.
             static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1825,47 +1825,66 @@ impl WorldFrameHost for WorldScene {
                         local_caster_id,
                     );
                 let [neg_ox, neg_oz] = act_to_plan_hd([0.0, 0.0], *plan_origin_tiles);
+                let plan_origin_hd = [-neg_ox, -neg_oz];
+                let mut casters: Vec<(u32, [f32; 3])> = Vec::with_capacity(others.len() + 1);
+                let mut peer_casts: Vec<(u32, u32, u32, [f32; 3], [f32; 3])> = Vec::new();
+                if let Some(h) = *local_hero {
+                    casters.push((h.player, hero_pos));
+                }
+                for p in others.iter() {
+                    let py = floor.unit_height(p.ground_hd[0], p.ground_hd[1]).unwrap_or(hero_pos[1]);
+                    let ppos = crate::unit_ray::feet(p.ground_hd, py);
+                    casters.push((p.id, ppos));
+                    let alive_peer = p.corpse_of.is_none()
+                        && !matches!(
+                            p.pose,
+                            crate::world_frame::OtherPlayerPose::Dead
+                                | crate::world_frame::OtherPlayerPose::Death
+                        );
+                    if alive_peer && local_hero.is_none_or(|h| h.player != p.id) {
+                        let states = players.get(&p.id);
+                        if hurricane_retail
+                            && (states.is_some_and(|s| s.contains(&STATE_HURRICANE))
+                                || druid_hurricane_owners.contains(&p.id))
+                        {
+                            sustained_vortices.push((p.id, SKILL_HURRICANE, ppos));
+                        }
+                        if whirlwind_retail && states.is_some_and(|s| s.contains(&STATE_WHIRLWIND)) {
+                            sustained_vortices.push((p.id, SKILL_WHIRLWIND, ppos));
+                        }
+                    }
+                    if let crate::world_frame::OtherPlayerPose::Cast { skill, serial, target_hd, .. } = p.pose {
+                        // Tornado (245) & Twister (240) vortices track live `CastFx` missile trajectories via `live_missile_vortices`.
+                        if !(d2r_assets::skill_identity::retail(skill) && matches!(skill, 240 | 245)) {
+                            let tgt_xz = target_hd.unwrap_or(p.ground_hd);
+                            let ty = floor.unit_height(tgt_xz[0], tgt_xz[1]).unwrap_or(py);
+                            let tpos = crate::unit_ray::feet(tgt_xz, ty);
+                            peer_casts.push((p.id, serial, skill, ppos, tpos));
+                        }
+                    }
+                }
+                let handled_by_mod = crate::ragdoll::notify_frame_tick(
+                    dt,
+                    Some(hero_pos),
+                    Some(plan_origin_hd),
+                    &casters,
+                    &sustained_vortices,
+                    &live_missile_vortices,
+                    &peer_casts,
+                );
                 crate::ragdoll::with_global_world_mut(|pw| {
-                    pw.set_plan_origin_hd([-neg_ox, -neg_oz]);
-                    pw.update_hero_motion(hero_pos, dt);
-                    if let Some(h) = *local_hero {
-                        pw.update_caster_position_with_dt(h.player, hero_pos, dt);
-                    }
-                    for p in others.iter() {
-                        let py = floor.unit_height(p.ground_hd[0], p.ground_hd[1]).unwrap_or(hero_pos[1]);
-                        let ppos = crate::unit_ray::feet(p.ground_hd, py);
-                        pw.update_caster_position_with_dt(p.id, ppos, dt);
-                        let alive_peer = p.corpse_of.is_none()
-                            && !matches!(
-                                p.pose,
-                                crate::world_frame::OtherPlayerPose::Dead
-                                    | crate::world_frame::OtherPlayerPose::Death
-                            );
-                        if alive_peer && local_hero.is_none_or(|h| h.player != p.id) {
-                            let states = players.get(&p.id);
-                            if hurricane_retail
-                                && (states.is_some_and(|s| s.contains(&STATE_HURRICANE))
-                                    || druid_hurricane_owners.contains(&p.id))
-                            {
-                                sustained_vortices.push((p.id, SKILL_HURRICANE, ppos));
-                            }
-                            if whirlwind_retail && states.is_some_and(|s| s.contains(&STATE_WHIRLWIND)) {
-                                sustained_vortices.push((p.id, SKILL_WHIRLWIND, ppos));
-                            }
+                    if !handled_by_mod {
+                        pw.set_plan_origin_hd(plan_origin_hd);
+                        pw.update_hero_motion(hero_pos, dt);
+                        for &(cid, cpos) in &casters {
+                            pw.update_caster_position_with_dt(cid, cpos, dt);
                         }
-                        if let crate::world_frame::OtherPlayerPose::Cast { skill, serial, target_hd, .. } = p.pose {
-                            // Tornado (245) & Twister (240) vortices track their real live `CastFx`
-                            // missile trajectories via `sync_active_missile_vortices_with_caster`.
-                            if !(d2r_assets::skill_identity::retail(skill) && matches!(skill, 240 | 245)) {
-                                let tgt_xz = target_hd.unwrap_or(p.ground_hd);
-                                let ty = floor.unit_height(tgt_xz[0], tgt_xz[1]).unwrap_or(py);
-                                let tpos = crate::unit_ray::feet(tgt_xz, ty);
-                                pw.emit_peer_skill_cast(p.id, serial, skill, ppos, tpos);
-                            }
+                        for &(pid, serial, skill, ppos, tpos) in &peer_casts {
+                            pw.emit_peer_skill_cast(pid, serial, skill, ppos, tpos);
                         }
+                        pw.sync_active_sustained_vortices(&sustained_vortices);
+                        pw.sync_active_missile_vortices_with_caster(&live_missile_vortices, dt);
                     }
-                    pw.sync_active_sustained_vortices(&sustained_vortices);
-                    pw.sync_active_missile_vortices_with_caster(&live_missile_vortices, dt);
                     let terrain = crate::ragdoll::ClosureTerrain {
                         height_fn: |x, z| floor.unit_height(x, z).unwrap_or(hero_pos[1]),
                         walkable_fn: |x, z| critter_walkable(x, z),
@@ -2008,7 +2027,7 @@ impl WorldFrameHost for WorldScene {
                             crate::unit_ray::feet(h.ground_hd, hy)
                         })
                     });
-                crate::ragdoll::trigger_global_leap_landing(leap_skill, landing_pos, Some(leap_player));
+                crate::ragdoll::notify_leap_landing(leap_skill, landing_pos, Some(leap_player));
             }
         }
         let mut presented = false;
@@ -2513,12 +2532,14 @@ impl WorldFrameHost for WorldScene {
                 .then(|| other_timing.as_ref().map(|t| t.action_s))
                 .flatten()
                 .filter(|s| s.is_finite() && *s > 0.0);
-            crate::ragdoll::emit_global_skill_cast_with_delay(
+            crate::ragdoll::notify_skill_cast(
                 cast.skill,
                 caster_pos,
                 target_pos,
                 self.local_hero.map(|h| h.player),
+                0,
                 delay,
+                false,
             );
         }
         // When the local hero is drawn in a shape-shifted form (shapeshift removed it from others),
@@ -2591,21 +2612,14 @@ impl WorldFrameHost for WorldScene {
                     && skill_retail
                     && matches!(cast.skill, 132 | 143)
                 {
-                    let base_land = crate::ragdoll::leap_flight_land_delay_s(caster_pos, target_pos);
-                    // Give the exact `arm_local_leap` touchdown callback a brief grace window to
-                    // fire first (cancelling this fallback) while still firing cleanly on landing
-                    // if the marker is not reached.
-                    let fallback_delay = if self.pending_local_leap.is_some() {
-                        base_land + 0.08
-                    } else {
-                        base_land
-                    };
-                    crate::ragdoll::emit_global_skill_cast_with_delay(
+                    crate::ragdoll::notify_skill_cast(
                         cast.skill,
                         caster_pos,
                         target_pos,
                         Some(h.player),
-                        Some(fallback_delay),
+                        0,
+                        None,
+                        self.pending_local_leap.is_some(),
                     );
                 }
             }
@@ -2619,12 +2633,14 @@ impl WorldFrameHost for WorldScene {
             && skill_retail
             && matches!(cast.skill, 132 | 143)
         {
-            crate::ragdoll::emit_global_skill_cast_with_delay(
+            crate::ragdoll::notify_skill_cast(
                 cast.skill,
                 caster_pos,
                 target_pos,
                 self.local_hero.map(|h| h.player),
+                0,
                 None,
+                false,
             );
         }
         war_cry_trace::event(trace_cast, format_args!("equipped_route_unavailable"));
@@ -2852,7 +2868,7 @@ impl WorldFrameHost for WorldScene {
             && matches!(skill, 151 | 250)
             && let Some(h) = self.local_hero
         {
-            crate::ragdoll::clear_global_sustained_vortex(h.player, skill);
+            crate::ragdoll::notify_clear_sustained_vortex(h.player, skill);
         }
         crate::map_particles::cast::end_state(&mut self.scene.p_streamer, skill)
     }

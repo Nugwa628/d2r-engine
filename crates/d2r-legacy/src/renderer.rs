@@ -8,11 +8,13 @@ use crate::blit::{compute_present_rect, compute_present_uv, LegacyAspectMode};
 use crate::cof::{CofDrawEffect, CompositeActor, LayerPalShift};
 use crate::dc6::{Dc6, Dc6Frame};
 use crate::dcc::{Dcc, DccFrame};
-use crate::dt1::{Ds1Room, Dt1Library, Dt1Tile, Dt1TileRef};
+use crate::dt1::{
+    dt1_anim_frame_index, Ds1Room, Dt1Library, Dt1Tile, Dt1TileKey, Dt1TileRef, DT1_ANIM_FPS,
+};
 use crate::palette::{gamma_contrast_lut, Pl2, PL2_LIGHT_LEVELS};
 pub use d2r_options::display::LegacyVideoOptions;
 use d2r_options::display::{LEGACY_CONTRAST_DEFAULT, LEGACY_GAMMA_DEFAULT};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 /// Classic Diablo II internal framebuffer resolution (`display.legacy_resolution`).
@@ -281,68 +283,22 @@ impl LegacyActor {
     }
 }
 
-/// Sprite source for a classic unit overlay (aura, curse, buff, ground effect).
+/// A world-anchored spell, aura, curse, shrine, or state overlay sprite drawn cleanly
+/// in either the back pass (`pre_draw = true`, before actors at the same depth)
+/// or front pass (`pre_draw = false`, after actors at the same depth).
 #[derive(Clone, Debug)]
-pub enum LegacyOverlaySprite {
-    Dc6 {
-        sprite: Arc<Dc6>,
-        direction: usize,
-        frame: usize,
-    },
-    Dcc {
-        sprite: Arc<Dcc>,
-        direction: usize,
-        frame: usize,
-    },
-}
-
-impl LegacyOverlaySprite {
-    #[inline]
-    pub fn frame(&self) -> Option<LegacySpriteFrame<'_>> {
-        match self {
-            Self::Dc6 {
-                sprite,
-                direction,
-                frame,
-            } => sprite.frame(*direction, *frame).map(LegacySpriteFrame::Dc6),
-            Self::Dcc {
-                sprite,
-                direction,
-                frame,
-            } => sprite.frame(*direction, *frame).map(LegacySpriteFrame::Dcc),
-        }
-    }
-}
-
-/// A unit overlay drawn immediately behind (`pre_draw = true`) or over (`pre_draw = false`) actors.
-#[derive(Clone, Debug)]
-pub struct LegacyOverlay {
-    pub world_x: f32,
-    pub world_y: f32,
-    pub sprite: LegacyOverlaySprite,
+pub struct LegacyOverlaySprite {
+    /// When `true`, draws before actors at the same depth (e.g. ground auras, shrine back glow).
+    /// When `false`, draws after actors at the same depth (e.g. front spell shells, curses, buffs).
     pub pre_draw: bool,
-    pub x_offset: i32,
-    pub y_offset: i32,
+    /// World position in subtiles `[world_x, world_y]`.
+    pub subtile: [f32; 2],
+    /// Classic-pixel screen offset `[dx, dy]` applied after projecting `subtile`.
+    pub pixel_offset: [i32; 2],
+    /// Sprite source (Composite, DC6, or DCC).
+    pub sprite: LegacyActorSprite,
+    /// `pal.pl2` blend mode used to composite the overlay.
     pub blend: LegacyBlendMode,
-    pub full_bright: bool,
-    pub color_map: Option<[u8; 256]>,
-}
-
-impl LegacyOverlay {
-    /// Creates a full-bright additive overlay anchored at `(world_x, world_y)`.
-    pub fn new(world_x: f32, world_y: f32, sprite: LegacyOverlaySprite, pre_draw: bool) -> Self {
-        Self {
-            world_x,
-            world_y,
-            sprite,
-            pre_draw,
-            x_offset: 0,
-            y_offset: 0,
-            blend: LegacyBlendMode::Additive,
-            full_bright: true,
-            color_map: None,
-        }
-    }
 }
 
 /// Sprite source for a classic 2D missile or spell effect.
@@ -399,6 +355,78 @@ impl LegacyLight {
             tint_rgb: [1.0, 1.0, 1.0],
         }
     }
+
+    /// Creates a colored radial light source with linear RGB tint `[r, g, b]`.
+    pub fn colored(
+        world_x: f32,
+        world_y: f32,
+        radius_subtiles: f32,
+        intensity: f32,
+        rgb: [f32; 3],
+    ) -> Self {
+        Self {
+            world_x,
+            world_y,
+            radius_subtiles,
+            intensity,
+            tint_rgb: rgb,
+        }
+    }
+
+    /// Creates a colored radial light source from 8-bit RGB channels `[r, g, b]` (`0..=255`).
+    pub fn from_rgb8(
+        world_x: f32,
+        world_y: f32,
+        radius_subtiles: f32,
+        intensity: f32,
+        rgb: [u8; 3],
+    ) -> Self {
+        Self {
+            world_x,
+            world_y,
+            radius_subtiles,
+            intensity,
+            tint_rgb: [
+                f32::from(rgb[0]) / 255.0,
+                f32::from(rgb[1]) / 255.0,
+                f32::from(rgb[2]) / 255.0,
+            ],
+        }
+    }
+
+    /// Returns the light's RGB color tint `[r, g, b]`.
+    #[inline]
+    pub fn rgb(&self) -> [f32; 3] {
+        self.tint_rgb
+    }
+}
+
+/// Returns the 4-connected cluster of roof tile coordinates `(tile_x, tile_y)` covering
+/// `focus_subtile`, or an empty set if `focus_subtile` is not underneath a roof tile.
+pub fn compute_covered_roof_cluster(
+    roof_coords: &HashSet<(i32, i32)>,
+    focus_subtile: (f32, f32),
+) -> HashSet<(i32, i32)> {
+    let start = (
+        (focus_subtile.0 / 5.0).floor() as i32,
+        (focus_subtile.1 / 5.0).floor() as i32,
+    );
+    if !roof_coords.contains(&start) {
+        return HashSet::new();
+    }
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(start);
+    queue.push_back(start);
+    while let Some((tx, ty)) = queue.pop_front() {
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let next = (tx + dx, ty + dy);
+            if roof_coords.contains(&next) && visited.insert(next) {
+                queue.push_back(next);
+            }
+        }
+    }
+    visited
 }
 
 /// Complete classic 2D scene passed to [`LegacyRenderer::render`].
@@ -410,17 +438,29 @@ pub struct LegacyScene {
     pub upper_walls: Vec<PlacedDt1Tile>,
     pub roofs: Vec<PlacedDt1Tile>,
     pub actors: Vec<LegacyActor>,
-    pub overlays: Vec<LegacyOverlay>,
+    pub overlays: Vec<LegacyOverlaySprite>,
     pub missiles: Vec<LegacyMissile>,
     pub lights: Vec<LegacyLight>,
     /// Base ambient light level (`0..=31`, where `31` is full daylight).
     pub ambient_light: u8,
-    /// Level ambient RGB tint multiplier applied in [`LegacyLightingQuality::High`].
+    /// Level ambient RGB tint multiplier applied in [`LegacyLightingQuality::Medium`] and [`LegacyLightingQuality::High`].
     pub ambient_tint: [f32; 3],
     /// Optional hero subtile position used for indoor roof cutaway.
     pub hero_pos: Option<(f32, f32)>,
-    /// Cutaway radius in full tiles when `hero_pos` stands beneath a roof.
+    /// Optional hero subtile position `[x, y]` for indoor roof fade (takes precedence over `hero_pos`).
+    pub hero_subtile: Option<[f32; 2]>,
+    /// Cutaway radius in full tiles (retained for compatibility; connected roof clusters use flood fill).
     pub roof_cutaway_radius_tiles: i32,
+    /// Optional explicit opacity (`0.0..=1.0`) for the connected roof cluster covering the hero.
+    /// When `None`, fades smoothly over `anim_time_s` (or hides immediately when time does not advance).
+    pub roof_fade_alpha: Option<f32>,
+    /// Elapsed animation time in seconds used to advance animated DT1 water/lava/wall tiles and smooth roof fades.
+    pub anim_time_s: f32,
+    /// Playback speed in frames per second for animated DT1 tiles (default [`DT1_ANIM_FPS`]).
+    pub dt1_anim_fps: f32,
+    /// Animated DT1 frame sequences keyed by `(orientation, main_index, sub_index)`.
+    /// Populated automatically by [`Self::add_ds1_room`] and [`Self::register_dt1_animations`].
+    pub animated_sequences: HashMap<Dt1TileKey, Arc<[Dt1TileRef]>>,
 }
 
 impl Default for LegacyScene {
@@ -438,14 +478,42 @@ impl Default for LegacyScene {
             ambient_light: 24,
             ambient_tint: [1.0, 1.0, 1.0],
             hero_pos: None,
+            hero_subtile: None,
             roof_cutaway_radius_tiles: 3,
+            roof_fade_alpha: None,
+            anim_time_s: 0.0,
+            dt1_anim_fps: DT1_ANIM_FPS,
+            animated_sequences: HashMap::new(),
         }
     }
 }
 
 impl LegacyScene {
+    /// Returns the active hero focus subtile (`hero_subtile` if set, otherwise `hero_pos`).
+    #[inline]
+    pub fn focus_subtile(&self) -> Option<(f32, f32)> {
+        self.hero_subtile
+            .map(|p| (p[0], p[1]))
+            .or(self.hero_pos)
+    }
+
+    /// Registers all animated DT1 tile sequences indexed in `library` so matching placed tiles
+    /// advance automatically with [`Self::anim_time_s`].
+    pub fn register_dt1_animations(&mut self, library: &Dt1Library) {
+        for (&key, seq) in library.animated_sequences() {
+            self.animated_sequences.insert(key, Arc::clone(seq));
+        }
+    }
+
+    /// Registers an explicit animated frame sequence for `key`.
+    pub fn register_animated_sequence(&mut self, key: Dt1TileKey, frames: Arc<[Dt1TileRef]>) {
+        if frames.len() >= 2 {
+            self.animated_sequences.insert(key, frames);
+        }
+    }
+
     /// Populates floor, shadow, lower wall, upper wall, and roof tiles from a parsed
-    /// classic `.ds1` room and its [`Dt1Library`].
+    /// classic `.ds1` room and its [`Dt1Library`], registering any animated DT1 sequences.
     pub fn add_ds1_room(
         &mut self,
         room: &Ds1Room,
@@ -454,6 +522,7 @@ impl LegacyScene {
         origin_tile_y: i32,
         seed: u64,
     ) {
+        self.register_dt1_animations(library);
         for ty in 0..room.height {
             for tx in 0..room.width {
                 let idx = ty * room.width + tx;
@@ -587,20 +656,21 @@ impl LegacyRenderConfig {
 enum SortItem {
     DrawUnderActor { idx: usize, depth_y: i32 },
     UpperWall { idx: usize, depth_y: i32 },
-    PreOverlay { idx: usize, depth_y: i32 },
+    BackOverlay { idx: usize, depth_y: i32 },
     Actor { idx: usize, depth_y: i32 },
-    PostOverlay { idx: usize, depth_y: i32 },
+    FrontOverlay { idx: usize, depth_y: i32 },
     Missile { idx: usize, depth_y: i32 },
 }
 
 impl SortItem {
     fn sort_key(self) -> (i32, u8) {
         match self {
+            // Tie-breaker: draw-under -> walls -> back overlays -> actors -> front overlays -> missiles.
             Self::DrawUnderActor { depth_y, .. } => (depth_y, 0),
             Self::UpperWall { depth_y, .. } => (depth_y, 1),
-            Self::PreOverlay { depth_y, .. } => (depth_y, 2),
+            Self::BackOverlay { depth_y, .. } => (depth_y, 2),
             Self::Actor { depth_y, .. } => (depth_y, 3),
-            Self::PostOverlay { depth_y, .. } => (depth_y, 4),
+            Self::FrontOverlay { depth_y, .. } => (depth_y, 4),
             Self::Missile { depth_y, .. } => (depth_y, 5),
         }
     }
@@ -614,15 +684,37 @@ pub struct PlacedDt1Ref {
     pub tile: Dt1TileRef,
 }
 
+#[derive(Clone, Debug)]
+struct ChunkTileRef {
+    placed: PlacedDt1Ref,
+    anim_frames: Option<Arc<[Dt1TileRef]>>,
+}
+
+impl ChunkTileRef {
+    #[inline]
+    fn resolve_tile(&self, anim_time_s: f32, fps: f32) -> &Dt1Tile {
+        if let Some(frames) = &self.anim_frames {
+            if frames.len() > 1 {
+                let idx = dt1_anim_frame_index(anim_time_s, fps, frames.len());
+                return frames[idx].tile();
+            }
+        }
+        self.placed.tile.tile()
+    }
+}
+
 const TILE_CHUNK_SIZE: i32 = 8;
+
+/// Smooth indoor roof opacity fade rate in alpha-per-second (0.25 s across classic PL2 alpha steps).
+const ROOF_FADE_RATE: f32 = 4.0;
 
 #[derive(Clone, Debug, Default)]
 struct TileChunk {
-    floors: Vec<PlacedDt1Ref>,
-    shadows: Vec<PlacedDt1Ref>,
-    lower_walls: Vec<PlacedDt1Ref>,
-    upper_walls: Vec<PlacedDt1Ref>,
-    roofs: Vec<PlacedDt1Ref>,
+    floors: Vec<ChunkTileRef>,
+    shadows: Vec<ChunkTileRef>,
+    lower_walls: Vec<ChunkTileRef>,
+    upper_walls: Vec<ChunkTileRef>,
+    roofs: Vec<ChunkTileRef>,
 }
 
 /// Spatially-chunked (8×8-tile) zero-copy tile store for live multi-room levels across Acts I–V.
@@ -632,6 +724,7 @@ struct TileChunk {
 #[derive(Clone, Debug, Default)]
 pub struct LegacyTileMap {
     chunks: HashMap<(i32, i32), TileChunk>,
+    roof_coords: HashSet<(i32, i32)>,
     tile_count: usize,
 }
 
@@ -642,6 +735,7 @@ impl LegacyTileMap {
 
     pub fn clear(&mut self) {
         self.chunks.clear();
+        self.roof_coords.clear();
         self.tile_count = 0;
     }
 
@@ -651,6 +745,18 @@ impl LegacyTileMap {
 
     pub fn chunk_count(&self) -> usize {
         self.chunks.len()
+    }
+
+    /// Returns `true` if a roof tile (`orientation == 15`) occupies map tile `(tile_x, tile_y)`.
+    #[inline]
+    pub fn has_roof_at(&self, tile_x: i32, tile_y: i32) -> bool {
+        self.roof_coords.contains(&(tile_x, tile_y))
+    }
+
+    /// Returns the 4-connected cluster of roof tile coordinates covering `focus_subtile`,
+    /// or an empty set when `focus_subtile` is not underneath a roof tile.
+    pub fn covered_roof_cluster(&self, focus_subtile: (f32, f32)) -> HashSet<(i32, i32)> {
+        compute_covered_roof_cluster(&self.roof_coords, focus_subtile)
     }
 
     #[inline]
@@ -733,15 +839,22 @@ impl LegacyTileMap {
             else {
                 continue;
             };
-            let placed = PlacedDt1Ref {
-                tile_x,
-                tile_y,
-                tile,
+            let anim_frames = library.animation_frames(ori, main_index, sub_index);
+            let placed = ChunkTileRef {
+                placed: PlacedDt1Ref {
+                    tile_x,
+                    tile_y,
+                    tile,
+                },
+                anim_frames,
             };
             let chunk = self.chunks.entry(key).or_default();
             match ori {
                 0 => chunk.floors.push(placed),
-                15 => chunk.roofs.push(placed),
+                15 => {
+                    self.roof_coords.insert((tile_x, tile_y));
+                    chunk.roofs.push(placed);
+                }
                 13 => chunk.shadows.push(placed),
                 o if o >= 16 => chunk.lower_walls.push(placed),
                 _ => chunk.upper_walls.push(placed),
@@ -954,6 +1067,45 @@ impl LegacyViewport {
     }
 }
 
+/// Per-frame dynamic inputs for [`LegacyRenderer::render_tile_map`].
+#[derive(Clone, Debug)]
+pub struct LegacyTileMapFrameParams<'a> {
+    pub actors: &'a [LegacyActor],
+    pub overlays: &'a [LegacyOverlaySprite],
+    pub missiles: &'a [LegacyMissile],
+    pub lights: &'a [LegacyLight],
+    pub ambient_light: u8,
+    /// Level ambient RGB tint multiplier applied in [`LegacyLightingQuality::Medium`] and [`LegacyLightingQuality::High`].
+    pub ambient_tint: [f32; 3],
+    pub hero_pos: Option<(f32, f32)>,
+    pub roof_cutaway_radius_tiles: i32,
+    /// Optional explicit opacity (`0.0..=1.0`) for the connected roof cluster covering `hero_pos`.
+    /// When `None`, smoothly fades over `anim_time_s` (or hides immediately when time does not advance).
+    pub roof_fade_alpha: Option<f32>,
+    /// Elapsed world animation time in seconds for animated DT1 tiles and smooth roof fading.
+    pub anim_time_s: f32,
+    /// Playback speed in frames per second for animated DT1 tiles (default [`DT1_ANIM_FPS`]).
+    pub dt1_anim_fps: f32,
+}
+
+impl Default for LegacyTileMapFrameParams<'_> {
+    fn default() -> Self {
+        Self {
+            actors: &[],
+            overlays: &[],
+            missiles: &[],
+            lights: &[],
+            ambient_light: 24,
+            ambient_tint: [1.0, 1.0, 1.0],
+            hero_pos: None,
+            roof_cutaway_radius_tiles: 3,
+            roof_fade_alpha: None,
+            anim_time_s: 0.0,
+            dt1_anim_fps: DT1_ANIM_FPS,
+        }
+    }
+}
+
 /// Software classic Diablo II 2D isometric frame compositor.
 pub struct LegacyRenderer {
     config: LegacyRenderConfig,
@@ -961,15 +1113,24 @@ pub struct LegacyRenderer {
     tint_buf: Vec<[f32; 3]>,
     light_acc: Vec<f32>,
     tint_weights: Vec<f32>,
+    shadow_stamp: Vec<u16>,
+    shadow_stamp_gen: u16,
+    full_bright_mask: Vec<u8>,
+    has_full_bright_pixels: bool,
+    has_colored_lights: bool,
+    roof_fade_alpha: f32,
+    active_roof_cluster: HashSet<(i32, i32)>,
+    last_anim_time_s: Option<f32>,
+    scene_roof_coords: HashSet<(i32, i32)>,
     floor_idx: Vec<usize>,
     lower_idx: Vec<usize>,
     roof_idx: Vec<usize>,
     sort_scratch: Vec<SortItem>,
-    chunk_floors: Vec<PlacedDt1Ref>,
-    chunk_shadows: Vec<PlacedDt1Ref>,
-    chunk_lowers: Vec<PlacedDt1Ref>,
-    chunk_uppers: Vec<PlacedDt1Ref>,
-    chunk_roofs: Vec<PlacedDt1Ref>,
+    chunk_floors: Vec<ChunkTileRef>,
+    chunk_shadows: Vec<ChunkTileRef>,
+    chunk_lowers: Vec<ChunkTileRef>,
+    chunk_uppers: Vec<ChunkTileRef>,
+    chunk_roofs: Vec<ChunkTileRef>,
 }
 
 impl LegacyRenderer {
@@ -989,6 +1150,15 @@ impl LegacyRenderer {
             tint_buf: vec![[1.0, 1.0, 1.0]; pixels],
             light_acc: vec![0.0; pixels],
             tint_weights: vec![0.0; pixels],
+            shadow_stamp: vec![0; pixels],
+            shadow_stamp_gen: 0,
+            full_bright_mask: vec![0; pixels],
+            has_full_bright_pixels: false,
+            has_colored_lights: false,
+            roof_fade_alpha: 1.0,
+            active_roof_cluster: HashSet::new(),
+            last_anim_time_s: None,
+            scene_roof_coords: HashSet::new(),
             floor_idx: Vec::with_capacity(256),
             lower_idx: Vec::with_capacity(128),
             roof_idx: Vec::with_capacity(128),
@@ -1025,6 +1195,12 @@ impl LegacyRenderer {
             self.tint_buf.resize(pixels, [1.0, 1.0, 1.0]);
             self.light_acc.resize(pixels, 0.0);
             self.tint_weights.resize(pixels, 0.0);
+            self.shadow_stamp.resize(pixels, 0);
+            self.shadow_stamp.fill(0);
+            self.shadow_stamp_gen = 0;
+            self.full_bright_mask.resize(pixels, 0);
+            self.full_bright_mask.fill(0);
+            self.has_full_bright_pixels = false;
         }
     }
 
@@ -1054,6 +1230,74 @@ impl LegacyRenderer {
         &self.frame
     }
 
+    /// Returns the current indoor roof cluster opacity (`0.0` = hidden, `1.0` = fully opaque).
+    pub fn roof_fade_alpha(&self) -> f32 {
+        self.roof_fade_alpha
+    }
+
+    /// Resets stateful indoor roof fade progress (useful when changing areas or warps).
+    pub fn reset_roof_fade(&mut self) {
+        self.roof_fade_alpha = 1.0;
+        self.active_roof_cluster.clear();
+        self.last_anim_time_s = None;
+    }
+
+    #[inline]
+    fn next_shadow_stamp(&mut self) -> u16 {
+        let next = self.shadow_stamp_gen.wrapping_add(1);
+        if next == 0 {
+            self.shadow_stamp.fill(0);
+            self.shadow_stamp_gen = 1;
+            1
+        } else {
+            self.shadow_stamp_gen = next;
+            next
+        }
+    }
+
+    fn update_roof_fade_state(
+        &mut self,
+        covered_cluster: HashSet<(i32, i32)>,
+        explicit_alpha: Option<f32>,
+        anim_time_s: f32,
+    ) -> f32 {
+        let dt = self
+            .last_anim_time_s
+            .map_or(0.0, |prev| (anim_time_s - prev).max(0.0));
+        self.last_anim_time_s = Some(anim_time_s);
+
+        if let Some(alpha) = explicit_alpha {
+            let clamped = alpha.clamp(0.0, 1.0);
+            self.active_roof_cluster = covered_cluster;
+            self.roof_fade_alpha = clamped;
+            return clamped;
+        }
+
+        if dt <= 0.0 {
+            if !covered_cluster.is_empty() {
+                self.active_roof_cluster = covered_cluster;
+                self.roof_fade_alpha = 0.0;
+            } else {
+                self.active_roof_cluster.clear();
+                self.roof_fade_alpha = 1.0;
+            }
+            return self.roof_fade_alpha;
+        }
+
+        if !covered_cluster.is_empty() {
+            self.active_roof_cluster = covered_cluster;
+            self.roof_fade_alpha = (self.roof_fade_alpha - ROOF_FADE_RATE * dt).max(0.0);
+        } else if !self.active_roof_cluster.is_empty() {
+            self.roof_fade_alpha = (self.roof_fade_alpha + ROOF_FADE_RATE * dt).min(1.0);
+            if self.roof_fade_alpha >= 1.0 {
+                self.active_roof_cluster.clear();
+            }
+        } else {
+            self.roof_fade_alpha = 1.0;
+        }
+        self.roof_fade_alpha
+    }
+
     /// Renders `scene` centered on `(camera_world_x, camera_world_y)` (in subtiles)
     /// using `pl2` and returns the completed indexed + RGBA frame.
     pub fn render(
@@ -1080,8 +1324,12 @@ impl LegacyRenderer {
         let in_view = |tx: i32, ty: i32| tx >= min_tx && tx <= max_tx && ty >= min_ty && ty <= max_ty;
 
         self.frame.indexed.fill(0);
+        if self.has_full_bright_pixels {
+            self.full_bright_mask.fill(0);
+            self.has_full_bright_pixels = false;
+        }
 
-        // Pass 1: Classic 2D radial lightmap (Low = 8x8, Medium = 4x4, High = per-pixel + tint).
+        // Pass 1: Classic 2D radial lightmap (Low = 8x8 mono, Medium = 4x4 RGB, High = 1x1 RGB).
         self.build_lightmap_from_slice(
             &scene.lights,
             scene.ambient_light,
@@ -1097,6 +1345,12 @@ impl LegacyRenderer {
                 half_h + iy.round() as i32 - cam_iy,
             )
         };
+        let anim_time_s = scene.anim_time_s;
+        let anim_fps = if scene.dt1_anim_fps > 0.0 {
+            scene.dt1_anim_fps
+        } else {
+            DT1_ANIM_FPS
+        };
 
         // Pass 2: Viewport-culled DT1 Floor pass (sorted back-to-front by tile_x + tile_y).
         self.floor_idx.clear();
@@ -1111,14 +1365,15 @@ impl LegacyRenderer {
         });
         for &i in &self.floor_idx {
             let placed = &scene.floors[i];
+            let tile = resolve_scene_tile(scene, placed, anim_fps);
             let (dx, dy) = world_to_screen((placed.tile_x * 5) as f32, (placed.tile_y * 5) as f32);
-            let (sx, sy) = placed.tile.screen_origin(dx, dy);
+            let (sx, sy) = tile.screen_origin(dx, dy);
             blit_dt1_tile(
                 &mut self.frame.indexed,
                 &self.frame.lightmap,
                 w,
                 h,
-                &placed.tile,
+                tile,
                 sx,
                 sy,
                 pl2,
@@ -1127,18 +1382,22 @@ impl LegacyRenderer {
             );
         }
 
-        // Pass 3: Shadow pass (viewport-culled DT1 shadow tiles + projected actor shadows).
+        // Pass 3: Single-pass Shadow pass (viewport-culled DT1 shadows + projected actor shadows).
+        let shadow_stamp = self.next_shadow_stamp();
         for placed in &scene.shadows {
             if !in_view(placed.tile_x, placed.tile_y) {
                 continue;
             }
+            let tile = resolve_scene_tile(scene, placed, anim_fps);
             let (dx, dy) = world_to_screen((placed.tile_x * 5) as f32, (placed.tile_y * 5) as f32);
-            let (sx, sy) = placed.tile.screen_origin(dx, dy);
+            let (sx, sy) = tile.screen_origin(dx, dy);
             blit_dt1_shadow(
                 &mut self.frame.indexed,
+                &mut self.shadow_stamp,
+                shadow_stamp,
                 w,
                 h,
-                &placed.tile,
+                tile,
                 sx,
                 sy,
                 pl2,
@@ -1155,6 +1414,8 @@ impl LegacyRenderer {
             }
             draw_actor_shadow(
                 &mut self.frame.indexed,
+                &mut self.shadow_stamp,
+                shadow_stamp,
                 w,
                 h,
                 actor,
@@ -1178,14 +1439,15 @@ impl LegacyRenderer {
         });
         for &i in &self.lower_idx {
             let placed = &scene.lower_walls[i];
+            let tile = resolve_scene_tile(scene, placed, anim_fps);
             let (dx, dy) = world_to_screen((placed.tile_x * 5) as f32, (placed.tile_y * 5) as f32);
-            let (sx, sy) = placed.tile.screen_origin(dx, dy);
+            let (sx, sy) = tile.screen_origin(dx, dy);
             blit_dt1_tile(
                 &mut self.frame.indexed,
                 &self.frame.lightmap,
                 w,
                 h,
-                &placed.tile,
+                tile,
                 sx,
                 sy,
                 pl2,
@@ -1194,7 +1456,7 @@ impl LegacyRenderer {
             );
         }
 
-        // Pass 4b: Y-sorted upper walls, actors (hero/monsters/NPCs/objects), and missiles.
+        // Pass 4b: Y-sorted upper walls, back overlays, actors, front overlays, and missiles.
         self.sort_scratch.clear();
         for (idx, placed) in scene.upper_walls.iter().enumerate() {
             if !in_view(placed.tile_x, placed.tile_y) {
@@ -1205,6 +1467,18 @@ impl LegacyRenderer {
                 (placed.tile_y * 5) as f32 + 2.5,
             );
             self.sort_scratch.push(SortItem::UpperWall { idx, depth_y: dy });
+        }
+        for (idx, overlay) in scene.overlays.iter().enumerate() {
+            let (ox, oy) = world_to_screen(overlay.subtile[0], overlay.subtile[1]);
+            if ox >= -256 && ox <= w + 256 && oy >= -256 && oy <= h + 256 {
+                if overlay.pre_draw {
+                    self.sort_scratch
+                        .push(SortItem::BackOverlay { idx, depth_y: oy });
+                } else {
+                    self.sort_scratch
+                        .push(SortItem::FrontOverlay { idx, depth_y: oy });
+                }
+            }
         }
         for (idx, actor) in scene.actors.iter().enumerate() {
             let (ax, ay) = world_to_screen(actor.world_x, actor.world_y);
@@ -1217,17 +1491,6 @@ impl LegacyRenderer {
                 self.sort_scratch.push(item);
             }
         }
-        for (idx, overlay) in scene.overlays.iter().enumerate() {
-            let (ox, oy) = world_to_screen(overlay.world_x, overlay.world_y);
-            if ox >= -256 && ox <= w + 256 && oy >= -256 && oy <= h + 256 {
-                let item = if overlay.pre_draw {
-                    SortItem::PreOverlay { idx, depth_y: oy }
-                } else {
-                    SortItem::PostOverlay { idx, depth_y: oy }
-                };
-                self.sort_scratch.push(item);
-            }
-        }
         for (idx, missile) in scene.missiles.iter().enumerate() {
             let (mx, my) = world_to_screen(missile.world_x, missile.world_y);
             if mx >= -256 && mx <= w + 256 && my >= -256 && my <= h + 256 {
@@ -1236,25 +1499,44 @@ impl LegacyRenderer {
         }
         self.sort_scratch.sort_by_key(|item| item.sort_key());
 
+        let mut wrote_fb = false;
         for i in 0..self.sort_scratch.len() {
             match self.sort_scratch[i] {
                 SortItem::UpperWall { idx, .. } => {
                     let placed = &scene.upper_walls[idx];
+                    let tile = resolve_scene_tile(scene, placed, anim_fps);
                     let (dx, dy) =
                         world_to_screen((placed.tile_x * 5) as f32, (placed.tile_y * 5) as f32);
-                    let (sx, sy) = placed.tile.screen_origin(dx, dy);
+                    let (sx, sy) = tile.screen_origin(dx, dy);
                     blit_dt1_tile(
                         &mut self.frame.indexed,
                         &self.frame.lightmap,
                         w,
                         h,
-                        &placed.tile,
+                        tile,
                         sx,
                         sy,
                         pl2,
                         LegacyBlendMode::Opaque,
                         false,
                     );
+                }
+                SortItem::BackOverlay { idx, .. } | SortItem::FrontOverlay { idx, .. } => {
+                    let overlay = &scene.overlays[idx];
+                    let (ox, oy) = world_to_screen(overlay.subtile[0], overlay.subtile[1]);
+                    if draw_overlay(
+                        &mut self.frame.indexed,
+                        &self.frame.lightmap,
+                        &mut self.full_bright_mask,
+                        w,
+                        h,
+                        overlay,
+                        ox + overlay.pixel_offset[0],
+                        oy + overlay.pixel_offset[1],
+                        pl2,
+                    ) {
+                        wrote_fb = true;
+                    }
                 }
                 SortItem::DrawUnderActor { idx, .. } | SortItem::Actor { idx, .. } => {
                     let actor = &scene.actors[idx];
@@ -1270,53 +1552,39 @@ impl LegacyRenderer {
                         pl2,
                     );
                 }
-                SortItem::PreOverlay { idx, .. } | SortItem::PostOverlay { idx, .. } => {
-                    let overlay = &scene.overlays[idx];
-                    let (ox, oy) = world_to_screen(overlay.world_x, overlay.world_y);
-                    draw_overlay(
-                        &mut self.frame.indexed,
-                        &self.frame.lightmap,
-                        w,
-                        h,
-                        overlay,
-                        ox,
-                        oy,
-                        pl2,
-                    );
-                }
                 SortItem::Missile { idx, .. } => {
                     let missile = &scene.missiles[idx];
                     let (mx, my) = world_to_screen(missile.world_x, missile.world_y);
-                    draw_missile(
+                    if draw_missile(
                         &mut self.frame.indexed,
                         &self.frame.lightmap,
+                        &mut self.full_bright_mask,
                         w,
                         h,
                         missile,
                         mx,
                         my - missile.z_px,
                         pl2,
-                    );
+                    ) {
+                        wrote_fb = true;
+                    }
                 }
             }
         }
+        self.has_full_bright_pixels = wrote_fb;
 
-        // Pass 5: Roof pass with automatic indoor roof cutaway when hero stands beneath a roof.
-        let hero_under_roof = scene.hero_pos.is_some_and(|(hx, hy)| {
-            let htx = (hx / 5.0).floor() as i32;
-            let hty = (hy / 5.0).floor() as i32;
-            scene
-                .roofs
-                .iter()
-                .any(|r| (r.tile_x - htx).abs() <= 1 && (r.tile_y - hty).abs() <= 1)
-        });
-        let cutaway_center = if hero_under_roof {
-            scene
-                .hero_pos
-                .map(|(hx, hy)| ((hx / 5.0).floor() as i32, (hy / 5.0).floor() as i32))
-        } else {
-            None
-        };
+        // Pass 5: Roof pass with connected-cluster indoor roof fade.
+        self.scene_roof_coords.clear();
+        for r in &scene.roofs {
+            self.scene_roof_coords.insert((r.tile_x, r.tile_y));
+        }
+        let covered_cluster = scene
+            .focus_subtile()
+            .map(|focus| compute_covered_roof_cluster(&self.scene_roof_coords, focus))
+            .unwrap_or_default();
+        let cluster_alpha =
+            self.update_roof_fade_state(covered_cluster, scene.roof_fade_alpha, anim_time_s);
+        let cluster_blend = roof_blend_for_alpha(cluster_alpha);
 
         self.roof_idx.clear();
         for (i, t) in scene.roofs.iter().enumerate() {
@@ -1330,80 +1598,44 @@ impl LegacyRenderer {
         });
         for &i in &self.roof_idx {
             let placed = &scene.roofs[i];
-            if let Some((cx, cy)) = cutaway_center {
-                if (placed.tile_x - cx).abs() <= scene.roof_cutaway_radius_tiles
-                    && (placed.tile_y - cy).abs() <= scene.roof_cutaway_radius_tiles
-                {
+            let blend = if self
+                .active_roof_cluster
+                .contains(&(placed.tile_x, placed.tile_y))
+            {
+                let Some(mode) = cluster_blend else {
                     continue;
-                }
-            }
+                };
+                mode
+            } else {
+                LegacyBlendMode::Opaque
+            };
+            let tile = resolve_scene_tile(scene, placed, anim_fps);
             let (dx, dy) = world_to_screen((placed.tile_x * 5) as f32, (placed.tile_y * 5) as f32);
-            let (sx, sy) = placed.tile.screen_origin(dx, dy);
+            let (sx, sy) = tile.screen_origin(dx, dy);
             blit_dt1_tile(
                 &mut self.frame.indexed,
                 &self.frame.lightmap,
                 w,
                 h,
-                &placed.tile,
+                tile,
                 sx,
                 sy,
                 pl2,
-                LegacyBlendMode::Opaque,
+                blend,
                 false,
             );
         }
 
-        self.resolve_palette_to_rgba(
-            pl2,
-            !scene.lights.is_empty() || is_non_neutral_tint(scene.ambient_tint),
-        );
+        self.resolve_palette_to_rgba(pl2);
         &self.frame
     }
 
-    /// High-throughput zero-copy render path over a spatially-chunked [`LegacyTileMap`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_with_tile_map(
+    /// High-throughput zero-copy render path over a spatially-chunked [`LegacyTileMap`]
+    /// with full support for overlays, animated DT1 tiles, colored lights, and smooth indoor roof fade.
+    pub fn render_tile_map(
         &mut self,
         tile_map: &LegacyTileMap,
-        actors: &[LegacyActor],
-        missiles: &[LegacyMissile],
-        lights: &[LegacyLight],
-        ambient_light: u8,
-        hero_pos: Option<(f32, f32)>,
-        roof_cutaway_radius_tiles: i32,
-        pl2: &Pl2,
-        camera_world_x: f32,
-        camera_world_y: f32,
-    ) -> &LegacyFrame {
-        self.render_with_tile_map_ext(
-            tile_map,
-            actors,
-            &[],
-            missiles,
-            lights,
-            ambient_light,
-            [1.0, 1.0, 1.0],
-            hero_pos,
-            roof_cutaway_radius_tiles,
-            pl2,
-            camera_world_x,
-            camera_world_y,
-        )
-    }
-
-    /// Extended tile-map render path supporting unit overlays and level ambient RGB tint.
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_with_tile_map_ext(
-        &mut self,
-        tile_map: &LegacyTileMap,
-        actors: &[LegacyActor],
-        overlays: &[LegacyOverlay],
-        missiles: &[LegacyMissile],
-        lights: &[LegacyLight],
-        ambient_light: u8,
-        ambient_tint: [f32; 3],
-        hero_pos: Option<(f32, f32)>,
-        roof_cutaway_radius_tiles: i32,
+        params: &LegacyTileMapFrameParams<'_>,
         pl2: &Pl2,
         camera_world_x: f32,
         camera_world_y: f32,
@@ -1442,27 +1674,27 @@ impl LegacyRenderer {
                     continue;
                 };
                 for t in &chunk.floors {
-                    if in_view(t.tile_x, t.tile_y) {
+                    if in_view(t.placed.tile_x, t.placed.tile_y) {
                         self.chunk_floors.push(t.clone());
                     }
                 }
                 for t in &chunk.shadows {
-                    if in_view(t.tile_x, t.tile_y) {
+                    if in_view(t.placed.tile_x, t.placed.tile_y) {
                         self.chunk_shadows.push(t.clone());
                     }
                 }
                 for t in &chunk.lower_walls {
-                    if in_view(t.tile_x, t.tile_y) {
+                    if in_view(t.placed.tile_x, t.placed.tile_y) {
                         self.chunk_lowers.push(t.clone());
                     }
                 }
                 for t in &chunk.upper_walls {
-                    if in_view(t.tile_x, t.tile_y) {
+                    if in_view(t.placed.tile_x, t.placed.tile_y) {
                         self.chunk_uppers.push(t.clone());
                     }
                 }
                 for t in &chunk.roofs {
-                    if in_view(t.tile_x, t.tile_y) {
+                    if in_view(t.placed.tile_x, t.placed.tile_y) {
                         self.chunk_roofs.push(t.clone());
                     }
                 }
@@ -1470,10 +1702,14 @@ impl LegacyRenderer {
         }
 
         self.frame.indexed.fill(0);
+        if self.has_full_bright_pixels {
+            self.full_bright_mask.fill(0);
+            self.has_full_bright_pixels = false;
+        }
         self.build_lightmap_from_slice(
-            lights,
-            ambient_light,
-            ambient_tint,
+            params.lights,
+            params.ambient_light,
+            params.ambient_tint,
             camera_world_x,
             camera_world_y,
         );
@@ -1485,13 +1721,22 @@ impl LegacyRenderer {
                 half_h + iy.round() as i32 - cam_iy,
             )
         };
+        let anim_time_s = params.anim_time_s;
+        let anim_fps = if params.dt1_anim_fps > 0.0 {
+            params.dt1_anim_fps
+        } else {
+            DT1_ANIM_FPS
+        };
 
         // Pass 2: Floors
         self.chunk_floors
-            .sort_unstable_by_key(|t| (t.tile_x + t.tile_y, t.tile_x));
-        for placed in &self.chunk_floors {
-            let tile = placed.tile.tile();
-            let (dx, dy) = world_to_screen((placed.tile_x * 5) as f32, (placed.tile_y * 5) as f32);
+            .sort_unstable_by_key(|t| (t.placed.tile_x + t.placed.tile_y, t.placed.tile_x));
+        for entry in &self.chunk_floors {
+            let tile = entry.resolve_tile(anim_time_s, anim_fps);
+            let (dx, dy) = world_to_screen(
+                (entry.placed.tile_x * 5) as f32,
+                (entry.placed.tile_y * 5) as f32,
+            );
             let (sx, sy) = tile.screen_origin(dx, dy);
             blit_dt1_tile(
                 &mut self.frame.indexed,
@@ -1507,13 +1752,19 @@ impl LegacyRenderer {
             );
         }
 
-        // Pass 3: Shadows
-        for placed in &self.chunk_shadows {
-            let tile = placed.tile.tile();
-            let (dx, dy) = world_to_screen((placed.tile_x * 5) as f32, (placed.tile_y * 5) as f32);
+        // Pass 3: Single-pass Shadows
+        let shadow_stamp = self.next_shadow_stamp();
+        for entry in &self.chunk_shadows {
+            let tile = entry.resolve_tile(anim_time_s, anim_fps);
+            let (dx, dy) = world_to_screen(
+                (entry.placed.tile_x * 5) as f32,
+                (entry.placed.tile_y * 5) as f32,
+            );
             let (sx, sy) = tile.screen_origin(dx, dy);
             blit_dt1_shadow(
                 &mut self.frame.indexed,
+                &mut self.shadow_stamp,
+                shadow_stamp,
                 w,
                 h,
                 tile,
@@ -1523,7 +1774,7 @@ impl LegacyRenderer {
                 self.config.blended_shadows,
             );
         }
-        for actor in actors {
+        for actor in params.actors {
             if !actor.cast_shadow {
                 continue;
             }
@@ -1533,6 +1784,8 @@ impl LegacyRenderer {
             }
             draw_actor_shadow(
                 &mut self.frame.indexed,
+                &mut self.shadow_stamp,
+                shadow_stamp,
                 w,
                 h,
                 actor,
@@ -1545,10 +1798,13 @@ impl LegacyRenderer {
 
         // Pass 4a: Lower walls
         self.chunk_lowers
-            .sort_unstable_by_key(|t| (t.tile_x + t.tile_y, t.tile_x));
-        for placed in &self.chunk_lowers {
-            let tile = placed.tile.tile();
-            let (dx, dy) = world_to_screen((placed.tile_x * 5) as f32, (placed.tile_y * 5) as f32);
+            .sort_unstable_by_key(|t| (t.placed.tile_x + t.placed.tile_y, t.placed.tile_x));
+        for entry in &self.chunk_lowers {
+            let tile = entry.resolve_tile(anim_time_s, anim_fps);
+            let (dx, dy) = world_to_screen(
+                (entry.placed.tile_x * 5) as f32,
+                (entry.placed.tile_y * 5) as f32,
+            );
             let (sx, sy) = tile.screen_origin(dx, dy);
             blit_dt1_tile(
                 &mut self.frame.indexed,
@@ -1564,16 +1820,28 @@ impl LegacyRenderer {
             );
         }
 
-        // Pass 4b: Y-sorted upper walls, actors, and missiles
+        // Pass 4b: Y-sorted upper walls, back overlays, actors, front overlays, and missiles
         self.sort_scratch.clear();
-        for (idx, placed) in self.chunk_uppers.iter().enumerate() {
+        for (idx, entry) in self.chunk_uppers.iter().enumerate() {
             let (_, dy) = world_to_screen(
-                (placed.tile_x * 5) as f32 + 2.5,
-                (placed.tile_y * 5) as f32 + 2.5,
+                (entry.placed.tile_x * 5) as f32 + 2.5,
+                (entry.placed.tile_y * 5) as f32 + 2.5,
             );
             self.sort_scratch.push(SortItem::UpperWall { idx, depth_y: dy });
         }
-        for (idx, actor) in actors.iter().enumerate() {
+        for (idx, overlay) in params.overlays.iter().enumerate() {
+            let (ox, oy) = world_to_screen(overlay.subtile[0], overlay.subtile[1]);
+            if ox >= -256 && ox <= w + 256 && oy >= -256 && oy <= h + 256 {
+                if overlay.pre_draw {
+                    self.sort_scratch
+                        .push(SortItem::BackOverlay { idx, depth_y: oy });
+                } else {
+                    self.sort_scratch
+                        .push(SortItem::FrontOverlay { idx, depth_y: oy });
+                }
+            }
+        }
+        for (idx, actor) in params.actors.iter().enumerate() {
             let (ax, ay) = world_to_screen(actor.world_x, actor.world_y);
             if ax >= -256 && ax <= w + 256 && ay >= -256 && ay <= h + 256 {
                 let item = if actor.draw_under {
@@ -1584,18 +1852,7 @@ impl LegacyRenderer {
                 self.sort_scratch.push(item);
             }
         }
-        for (idx, overlay) in overlays.iter().enumerate() {
-            let (ox, oy) = world_to_screen(overlay.world_x, overlay.world_y);
-            if ox >= -256 && ox <= w + 256 && oy >= -256 && oy <= h + 256 {
-                let item = if overlay.pre_draw {
-                    SortItem::PreOverlay { idx, depth_y: oy }
-                } else {
-                    SortItem::PostOverlay { idx, depth_y: oy }
-                };
-                self.sort_scratch.push(item);
-            }
-        }
-        for (idx, missile) in missiles.iter().enumerate() {
+        for (idx, missile) in params.missiles.iter().enumerate() {
             let (mx, my) = world_to_screen(missile.world_x, missile.world_y);
             if mx >= -256 && mx <= w + 256 && my >= -256 && my <= h + 256 {
                 self.sort_scratch.push(SortItem::Missile { idx, depth_y: my });
@@ -1603,13 +1860,16 @@ impl LegacyRenderer {
         }
         self.sort_scratch.sort_by_key(|item| item.sort_key());
 
+        let mut wrote_fb = false;
         for i in 0..self.sort_scratch.len() {
             match self.sort_scratch[i] {
                 SortItem::UpperWall { idx, .. } => {
-                    let placed = &self.chunk_uppers[idx];
-                    let tile = placed.tile.tile();
-                    let (dx, dy) =
-                        world_to_screen((placed.tile_x * 5) as f32, (placed.tile_y * 5) as f32);
+                    let entry = &self.chunk_uppers[idx];
+                    let tile = entry.resolve_tile(anim_time_s, anim_fps);
+                    let (dx, dy) = world_to_screen(
+                        (entry.placed.tile_x * 5) as f32,
+                        (entry.placed.tile_y * 5) as f32,
+                    );
                     let (sx, sy) = tile.screen_origin(dx, dy);
                     blit_dt1_tile(
                         &mut self.frame.indexed,
@@ -1624,8 +1884,25 @@ impl LegacyRenderer {
                         false,
                     );
                 }
+                SortItem::BackOverlay { idx, .. } | SortItem::FrontOverlay { idx, .. } => {
+                    let overlay = &params.overlays[idx];
+                    let (ox, oy) = world_to_screen(overlay.subtile[0], overlay.subtile[1]);
+                    if draw_overlay(
+                        &mut self.frame.indexed,
+                        &self.frame.lightmap,
+                        &mut self.full_bright_mask,
+                        w,
+                        h,
+                        overlay,
+                        ox + overlay.pixel_offset[0],
+                        oy + overlay.pixel_offset[1],
+                        pl2,
+                    ) {
+                        wrote_fb = true;
+                    }
+                }
                 SortItem::DrawUnderActor { idx, .. } | SortItem::Actor { idx, .. } => {
-                    let actor = &actors[idx];
+                    let actor = &params.actors[idx];
                     let (ax, ay) = world_to_screen(actor.world_x, actor.world_y);
                     draw_actor(
                         &mut self.frame.indexed,
@@ -1638,63 +1915,55 @@ impl LegacyRenderer {
                         pl2,
                     );
                 }
-                SortItem::PreOverlay { idx, .. } | SortItem::PostOverlay { idx, .. } => {
-                    let overlay = &overlays[idx];
-                    let (ox, oy) = world_to_screen(overlay.world_x, overlay.world_y);
-                    draw_overlay(
-                        &mut self.frame.indexed,
-                        &self.frame.lightmap,
-                        w,
-                        h,
-                        overlay,
-                        ox,
-                        oy,
-                        pl2,
-                    );
-                }
                 SortItem::Missile { idx, .. } => {
-                    let missile = &missiles[idx];
+                    let missile = &params.missiles[idx];
                     let (mx, my) = world_to_screen(missile.world_x, missile.world_y);
-                    draw_missile(
+                    if draw_missile(
                         &mut self.frame.indexed,
                         &self.frame.lightmap,
+                        &mut self.full_bright_mask,
                         w,
                         h,
                         missile,
                         mx,
                         my - missile.z_px,
                         pl2,
-                    );
+                    ) {
+                        wrote_fb = true;
+                    }
                 }
             }
         }
+        self.has_full_bright_pixels = wrote_fb;
 
-        // Pass 5: Roofs with indoor cutaway
-        let hero_under_roof = hero_pos.is_some_and(|(hx, hy)| {
-            let htx = (hx / 5.0).floor() as i32;
-            let hty = (hy / 5.0).floor() as i32;
-            self.chunk_roofs
-                .iter()
-                .any(|r| (r.tile_x - htx).abs() <= 1 && (r.tile_y - hty).abs() <= 1)
-        });
-        let cutaway_center = if hero_under_roof {
-            hero_pos.map(|(hx, hy)| ((hx / 5.0).floor() as i32, (hy / 5.0).floor() as i32))
-        } else {
-            None
-        };
+        // Pass 5: Roofs with connected-cluster indoor roof fade
+        let covered_cluster = params
+            .hero_pos
+            .map(|focus| tile_map.covered_roof_cluster(focus))
+            .unwrap_or_default();
+        let cluster_alpha =
+            self.update_roof_fade_state(covered_cluster, params.roof_fade_alpha, anim_time_s);
+        let cluster_blend = roof_blend_for_alpha(cluster_alpha);
 
         self.chunk_roofs
-            .sort_unstable_by_key(|t| (t.tile_x + t.tile_y, t.tile_x));
-        for placed in &self.chunk_roofs {
-            if let Some((cx, cy)) = cutaway_center {
-                if (placed.tile_x - cx).abs() <= roof_cutaway_radius_tiles
-                    && (placed.tile_y - cy).abs() <= roof_cutaway_radius_tiles
-                {
+            .sort_unstable_by_key(|t| (t.placed.tile_x + t.placed.tile_y, t.placed.tile_x));
+        for entry in &self.chunk_roofs {
+            let blend = if self
+                .active_roof_cluster
+                .contains(&(entry.placed.tile_x, entry.placed.tile_y))
+            {
+                let Some(mode) = cluster_blend else {
                     continue;
-                }
-            }
-            let tile = placed.tile.tile();
-            let (dx, dy) = world_to_screen((placed.tile_x * 5) as f32, (placed.tile_y * 5) as f32);
+                };
+                mode
+            } else {
+                LegacyBlendMode::Opaque
+            };
+            let tile = entry.resolve_tile(anim_time_s, anim_fps);
+            let (dx, dy) = world_to_screen(
+                (entry.placed.tile_x * 5) as f32,
+                (entry.placed.tile_y * 5) as f32,
+            );
             let (sx, sy) = tile.screen_origin(dx, dy);
             blit_dt1_tile(
                 &mut self.frame.indexed,
@@ -1705,31 +1974,65 @@ impl LegacyRenderer {
                 sx,
                 sy,
                 pl2,
-                LegacyBlendMode::Opaque,
+                blend,
                 false,
             );
         }
 
-        self.resolve_palette_to_rgba(
-            pl2,
-            !lights.is_empty() || is_non_neutral_tint(ambient_tint),
-        );
+        self.resolve_palette_to_rgba(pl2);
         &self.frame
     }
 
-    fn resolve_palette_to_rgba(&mut self, pl2: &Pl2, has_tint: bool) {
+    /// High-throughput zero-copy render path over a spatially-chunked [`LegacyTileMap`],
+    /// visiting only the 8×8-tile chunks visible in the active `640x480`/`800x600` viewport.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_tile_map(
+        &mut self,
+        tile_map: &LegacyTileMap,
+        actors: &[LegacyActor],
+        missiles: &[LegacyMissile],
+        lights: &[LegacyLight],
+        ambient_light: u8,
+        hero_pos: Option<(f32, f32)>,
+        roof_cutaway_radius_tiles: i32,
+        pl2: &Pl2,
+        camera_world_x: f32,
+        camera_world_y: f32,
+    ) -> &LegacyFrame {
+        let params = LegacyTileMapFrameParams {
+            actors,
+            overlays: &[],
+            missiles,
+            lights,
+            ambient_light,
+            ambient_tint: [1.0, 1.0, 1.0],
+            hero_pos,
+            roof_cutaway_radius_tiles,
+            roof_fade_alpha: None,
+            anim_time_s: 0.0,
+            dt1_anim_fps: DT1_ANIM_FPS,
+        };
+        self.render_tile_map(tile_map, &params, pl2, camera_world_x, camera_world_y)
+    }
+
+    fn resolve_palette_to_rgba(&mut self, pl2: &Pl2) {
         let lut = gamma_contrast_lut(self.config.gamma, self.config.contrast);
         let rgba_table = pl2.base_palette.to_rgba_table(&lut);
-        let apply_tint =
-            self.config.lighting_quality == LegacyLightingQuality::High && has_tint;
+        let apply_tint = self.has_colored_lights;
+        let skip_fb = self.has_full_bright_pixels;
 
         for (i, &color_idx) in self.frame.indexed.iter().enumerate() {
             let [mut r, mut g, mut b, a] = rgba_table[color_idx as usize];
-            if apply_tint && color_idx != 0 && self.tint_weights[i] > 0.0 {
+            if apply_tint
+                && color_idx != 0
+                && (!skip_fb || self.full_bright_mask[i] == 0)
+                && self.tint_weights[i] > 0.0
+            {
+                let inv_w = 1.0 / self.tint_weights[i];
                 let [tr, tg, tb] = self.tint_buf[i];
-                r = ((r as f32 * tr).round().clamp(0.0, 255.0)) as u8;
-                g = ((g as f32 * tg).round().clamp(0.0, 255.0)) as u8;
-                b = ((b as f32 * tb).round().clamp(0.0, 255.0)) as u8;
+                r = ((r as f32 * (tr * inv_w)).round().clamp(0.0, 255.0)) as u8;
+                g = ((g as f32 * (tg * inv_w)).round().clamp(0.0, 255.0)) as u8;
+                b = ((b as f32 * (tb * inv_w)).round().clamp(0.0, 255.0)) as u8;
             }
             let off = i * 4;
             self.frame.rgba[off] = r;
@@ -1754,26 +2057,27 @@ impl LegacyRenderer {
         let ambient_u8 = ambient_light.min(max_lvl_u8);
         let ambient = f32::from(ambient_u8);
 
-        let compute_tint = self.config.lighting_quality == LegacyLightingQuality::High;
-        let has_ambient_tint = compute_tint && is_non_neutral_tint(ambient_tint);
+        let allow_color_tint = self.config.lighting_quality != LegacyLightingQuality::Low;
+        let has_ambient_tint = allow_color_tint && is_non_neutral_tint(ambient_tint);
+        let amb_chroma = [
+            ambient_tint[0].clamp(0.0, 1.5),
+            ambient_tint[1].clamp(0.0, 1.5),
+            ambient_tint[2].clamp(0.0, 1.5),
+        ];
 
         self.frame.lightmap.fill(ambient_u8);
-        if has_ambient_tint {
-            let clamped = [
-                ambient_tint[0].clamp(0.0, 1.5),
-                ambient_tint[1].clamp(0.0, 1.5),
-                ambient_tint[2].clamp(0.0, 1.5),
-            ];
-            let ambient_weight = (ambient / max_lvl).max(0.05);
-            self.tint_buf.fill(clamped);
-            self.tint_weights.fill(ambient_weight);
-        } else {
-            self.tint_weights.fill(0.0);
-            if compute_tint {
-                self.tint_buf.fill([1.0, 1.0, 1.0]);
-            }
-        }
+        self.has_colored_lights = false;
         if lights.is_empty() {
+            if has_ambient_tint {
+                let w_amb = (ambient / max_lvl).max(0.04);
+                self.tint_buf.fill([
+                    amb_chroma[0] * w_amb,
+                    amb_chroma[1] * w_amb,
+                    amb_chroma[2] * w_amb,
+                ]);
+                self.tint_weights.fill(w_amb);
+                self.has_colored_lights = true;
+            }
             return;
         }
 
@@ -1787,8 +2091,9 @@ impl LegacyRenderer {
         let half_h = (h as f32) * 0.5;
         let (cam_ix, cam_iy) = iso_project(cam_x, cam_y);
 
-        // Precompute screen-space positions and cull offscreen lights before rasterizing.
+        // Precompute screen-space positions, normalized RGB chroma, and cull offscreen lights.
         let mut visible_lights = Vec::with_capacity(lights.len());
+        let mut any_colored = false;
         for l in lights {
             if l.radius_subtiles <= 0.0 || l.intensity <= 0.0 {
                 continue;
@@ -1801,16 +2106,50 @@ impl LegacyRenderer {
             if sx + rx < 0.0 || sx - rx >= w as f32 || sy + ry < 0.0 || sy - ry >= h as f32 {
                 continue;
             }
-            visible_lights.push((sx, sy, rx, l.intensity.clamp(0.0, 1.0), l.tint_rgb));
+            let chroma = normalize_light_chroma(l.tint_rgb);
+            if (chroma[0] - 1.0).abs() > 1e-3
+                || (chroma[1] - 1.0).abs() > 1e-3
+                || (chroma[2] - 1.0).abs() > 1e-3
+            {
+                any_colored = true;
+            }
+            visible_lights.push((sx, sy, rx, l.intensity.clamp(0.0, 1.0), chroma));
         }
         if visible_lights.is_empty() {
+            if has_ambient_tint {
+                let w_amb = (ambient / max_lvl).max(0.04);
+                self.tint_buf.fill([
+                    amb_chroma[0] * w_amb,
+                    amb_chroma[1] * w_amb,
+                    amb_chroma[2] * w_amb,
+                ]);
+                self.tint_weights.fill(w_amb);
+                self.has_colored_lights = true;
+            }
             return;
         }
 
+        let compute_tint = allow_color_tint && (any_colored || has_ambient_tint);
+        self.has_colored_lights = compute_tint;
         self.light_acc.fill(ambient);
+        if compute_tint {
+            // Seed chroma accumulator with level ambient tint so radial lights blend smoothly over it.
+            let w_amb = (ambient / max_lvl).max(0.04);
+            let seed = if has_ambient_tint {
+                [
+                    amb_chroma[0] * w_amb,
+                    amb_chroma[1] * w_amb,
+                    amb_chroma[2] * w_amb,
+                ]
+            } else {
+                [w_amb, w_amb, w_amb]
+            };
+            self.tint_buf.fill(seed);
+            self.tint_weights.fill(w_amb);
+        }
 
         // Rasterize each light only over its tight screen-space bounding box.
-        for &(lx, ly, radius, intensity, tint) in &visible_lights {
+        for &(lx, ly, radius, intensity, chroma) in &visible_lights {
             let r_sq = radius * radius;
             let inv_r = 1.0 / radius;
             let ry = radius * 0.5;
@@ -1818,8 +2157,6 @@ impl LegacyRenderer {
             let max_x = (((lx + radius).ceil() as isize).min(w as isize).max(0) as usize).min(w);
             let min_y = (((ly - ry).floor() as isize).max(0) as usize / step) * step;
             let max_y = (((ly + ry).ceil() as isize).min(h as isize).max(0) as usize).min(h);
-
-            let has_color_tint = compute_tint && (has_ambient_tint || is_non_neutral_tint(tint));
 
             let mut y = min_y;
             while y < max_y {
@@ -1836,16 +2173,8 @@ impl LegacyRenderer {
                         if dist_sq < r_sq {
                             let t = 1.0 - dist_sq.sqrt() * inv_r;
                             let falloff = t * t * (3.0 - 2.0 * t);
-                            let contrib = falloff * intensity * max_lvl;
-                            let w_t = if has_color_tint {
-                                if has_ambient_tint {
-                                    falloff * intensity
-                                } else {
-                                    falloff * intensity * 0.35
-                                }
-                            } else {
-                                0.0
-                            };
+                            let weight = falloff * intensity;
+                            let contrib = weight * max_lvl;
                             let x_end = (x + step).min(w);
                             for by in y..y_end {
                                 let row = by * w;
@@ -1855,28 +2184,12 @@ impl LegacyRenderer {
                                     self.light_acc[idx] = next;
                                     self.frame.lightmap[idx] =
                                         next.round().clamp(0.0, max_lvl) as u8;
-                                    if w_t > 0.0 {
+                                    if compute_tint {
                                         let dst_t = &mut self.tint_buf[idx];
-                                        if has_ambient_tint {
-                                            let prev_w = self.tint_weights[idx];
-                                            let next_w = prev_w + w_t;
-                                            let inv = 1.0 / next_w;
-                                            dst_t[0] = ((dst_t[0] * prev_w + tint[0] * w_t) * inv)
-                                                .clamp(0.0, 1.5);
-                                            dst_t[1] = ((dst_t[1] * prev_w + tint[1] * w_t) * inv)
-                                                .clamp(0.0, 1.5);
-                                            dst_t[2] = ((dst_t[2] * prev_w + tint[2] * w_t) * inv)
-                                                .clamp(0.0, 1.5);
-                                            self.tint_weights[idx] = next_w;
-                                        } else {
-                                            dst_t[0] = (dst_t[0] + (tint[0] - 1.0) * w_t)
-                                                .clamp(0.75, 1.30);
-                                            dst_t[1] = (dst_t[1] + (tint[1] - 1.0) * w_t)
-                                                .clamp(0.75, 1.30);
-                                            dst_t[2] = (dst_t[2] + (tint[2] - 1.0) * w_t)
-                                                .clamp(0.75, 1.30);
-                                            self.tint_weights[idx] += w_t;
-                                        }
+                                        dst_t[0] += chroma[0] * weight;
+                                        dst_t[1] += chroma[1] * weight;
+                                        dst_t[2] += chroma[2] * weight;
+                                        self.tint_weights[idx] += weight;
                                     }
                                 }
                             }
@@ -1895,6 +2208,59 @@ fn is_non_neutral_tint(tint: [f32; 3]) -> bool {
     (tint[0] - 1.0).abs() > 1e-4
         || (tint[1] - 1.0).abs() > 1e-4
         || (tint[2] - 1.0).abs() > 1e-4
+}
+
+/// Resolves the active animation frame for a placed scene tile when its key is animated.
+#[inline]
+fn resolve_scene_tile<'a>(
+    scene: &'a LegacyScene,
+    placed: &'a PlacedDt1Tile,
+    anim_fps: f32,
+) -> &'a Dt1Tile {
+    if !scene.animated_sequences.is_empty() {
+        if let Some(seq) = scene.animated_sequences.get(&placed.tile.key()) {
+            if seq.len() > 1 {
+                let idx = dt1_anim_frame_index(scene.anim_time_s, anim_fps, seq.len());
+                return seq[idx].tile();
+            }
+        }
+    }
+    &placed.tile
+}
+
+/// Normalizes a light's RGB color tint to unit perceptual luminance so colored radial lights
+/// shift hue richly without fighting the `pal.pl2` 32-level indexed brightness curve.
+#[inline]
+fn normalize_light_chroma(rgb: [f32; 3]) -> [f32; 3] {
+    let r = rgb[0].max(0.0);
+    let g = rgb[1].max(0.0);
+    let b = rgb[2].max(0.0);
+    let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    if luma <= 1e-4 {
+        return [1.0, 1.0, 1.0];
+    }
+    let inv = 1.0 / luma;
+    [
+        (r * inv).clamp(0.30, 1.85),
+        (g * inv).clamp(0.30, 1.85),
+        (b * inv).clamp(0.30, 1.85),
+    ]
+}
+
+/// Quantizes a smooth indoor roof opacity (`0.0..=1.0`) to classic `pal.pl2` blend modes.
+#[inline]
+fn roof_blend_for_alpha(alpha: f32) -> Option<LegacyBlendMode> {
+    if alpha < 0.125 {
+        None
+    } else if alpha < 0.375 {
+        Some(LegacyBlendMode::Alpha25)
+    } else if alpha < 0.625 {
+        Some(LegacyBlendMode::Alpha50)
+    } else if alpha < 0.875 {
+        Some(LegacyBlendMode::Alpha75)
+    } else {
+        Some(LegacyBlendMode::Opaque)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1947,6 +2313,8 @@ fn blit_dt1_tile(
 #[allow(clippy::too_many_arguments)]
 fn blit_dt1_shadow(
     dst: &mut [u8],
+    shadow_stamp: &mut [u16],
+    stamp: u16,
     fb_w: i32,
     fb_h: i32,
     tile: &Dt1Tile,
@@ -1981,6 +2349,10 @@ fn blit_dt1_shadow(
             }
             let px = dst_x + sx;
             let d_idx = dst_row + px as usize;
+            if shadow_stamp[d_idx] == stamp {
+                continue;
+            }
+            shadow_stamp[d_idx] = stamp;
             if blended_shadows {
                 dst[d_idx] = pl2.darken(dst[d_idx]);
             } else if ((px + py) & 1) == 0 {
@@ -1994,6 +2366,8 @@ fn blit_dt1_shadow(
 #[allow(clippy::too_many_arguments)]
 fn draw_actor_shadow(
     dst: &mut [u8],
+    shadow_stamp: &mut [u16],
+    stamp: u16,
     fb_w: i32,
     fb_h: i32,
     actor: &LegacyActor,
@@ -2014,6 +2388,8 @@ fn draw_actor_shadow(
                 }
                 blit_projected_shadow(
                     dst,
+                    shadow_stamp,
+                    stamp,
                     fb_w,
                     fb_h,
                     &layer.frame.pixels,
@@ -2038,6 +2414,8 @@ fn draw_actor_shadow(
                 let (ox, oy) = f.draw_origin();
                 blit_projected_shadow(
                     dst,
+                    shadow_stamp,
+                    stamp,
                     fb_w,
                     fb_h,
                     &f.pixels,
@@ -2061,6 +2439,8 @@ fn draw_actor_shadow(
             if let Some(f) = sprite.frame(*direction, *frame) {
                 blit_projected_shadow(
                     dst,
+                    shadow_stamp,
+                    stamp,
                     fb_w,
                     fb_h,
                     &f.pixels,
@@ -2079,10 +2459,13 @@ fn draw_actor_shadow(
 }
 
 /// Projects a classic Diablo II skewed ground shadow (compressed vertically to 50%
-/// and sheared diagonally to the top-right from the unit's feet at `(anchor_x, anchor_y)`).
+/// and sheared diagonally to the top-right from the unit's feet at `(anchor_x, anchor_y)`),
+/// using `shadow_stamp` so overlapping layers or squashed rows darken each pixel at most once.
 #[allow(clippy::too_many_arguments)]
 fn blit_projected_shadow(
     dst: &mut [u8],
+    shadow_stamp: &mut [u16],
+    stamp: u16,
     fb_w: i32,
     fb_h: i32,
     pixels: &[u8],
@@ -2119,6 +2502,10 @@ fn blit_projected_shadow(
                 continue;
             }
             let d_idx = dst_row + px as usize;
+            if shadow_stamp[d_idx] == stamp {
+                continue;
+            }
+            shadow_stamp[d_idx] = stamp;
             if blended_shadows {
                 dst[d_idx] = pl2.darken(dst[d_idx]);
             } else if ((px + py) & 1) == 0 {
@@ -2126,6 +2513,106 @@ fn blit_projected_shadow(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_overlay(
+    dst: &mut [u8],
+    lightmap: &[u8],
+    full_bright_mask: &mut [u8],
+    fb_w: i32,
+    fb_h: i32,
+    overlay: &LegacyOverlaySprite,
+    anchor_x: i32,
+    anchor_y: i32,
+    pl2: &Pl2,
+) -> bool {
+    let full_bright = matches!(
+        overlay.blend,
+        LegacyBlendMode::Additive | LegacyBlendMode::MaxComponent
+    );
+    let mut mask = full_bright.then_some(full_bright_mask);
+    match &overlay.sprite {
+        LegacyActorSprite::Composite {
+            actor: comp,
+            direction,
+            frame,
+        } => {
+            for layer in comp.ordered_layers(*direction, *frame) {
+                blit_indexed_sprite(
+                    dst,
+                    lightmap,
+                    mask.as_deref_mut(),
+                    fb_w,
+                    fb_h,
+                    &layer.frame.pixels,
+                    layer.frame.width as i32,
+                    layer.frame.height as i32,
+                    anchor_x + layer.frame.offset_x,
+                    anchor_y + layer.frame.offset_y,
+                    pl2,
+                    layer.palshift,
+                    None,
+                    overlay.blend,
+                    false,
+                    full_bright,
+                );
+            }
+        }
+        LegacyActorSprite::Dc6 {
+            sprite,
+            direction,
+            frame,
+            palshift,
+            ..
+        } => {
+            if let Some(f) = sprite.frame(*direction, *frame) {
+                blit_sprite_frame(
+                    dst,
+                    lightmap,
+                    mask.as_deref_mut(),
+                    fb_w,
+                    fb_h,
+                    LegacySpriteFrame::Dc6(f),
+                    anchor_x,
+                    anchor_y,
+                    pl2,
+                    palshift.as_ref(),
+                    None,
+                    overlay.blend,
+                    false,
+                    full_bright,
+                );
+            }
+        }
+        LegacyActorSprite::Dcc {
+            sprite,
+            direction,
+            frame,
+            palshift,
+            ..
+        } => {
+            if let Some(f) = sprite.frame(*direction, *frame) {
+                blit_sprite_frame(
+                    dst,
+                    lightmap,
+                    mask.as_deref_mut(),
+                    fb_w,
+                    fb_h,
+                    LegacySpriteFrame::Dcc(f),
+                    anchor_x,
+                    anchor_y,
+                    pl2,
+                    palshift.as_ref(),
+                    None,
+                    overlay.blend,
+                    false,
+                    full_bright,
+                );
+            }
+        }
+    }
+    full_bright
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2151,6 +2638,7 @@ fn draw_actor(
                 blit_indexed_sprite(
                     dst,
                     lightmap,
+                    None,
                     fb_w,
                     fb_h,
                     &layer.frame.pixels,
@@ -2178,6 +2666,7 @@ fn draw_actor(
                 blit_sprite_frame(
                     dst,
                     lightmap,
+                    None,
                     fb_w,
                     fb_h,
                     LegacySpriteFrame::Dc6(f),
@@ -2203,6 +2692,7 @@ fn draw_actor(
                 blit_sprite_frame(
                     dst,
                     lightmap,
+                    None,
                     fb_w,
                     fb_h,
                     LegacySpriteFrame::Dcc(f),
@@ -2221,46 +2711,18 @@ fn draw_actor(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_overlay(
-    dst: &mut [u8],
-    lightmap: &[u8],
-    fb_w: i32,
-    fb_h: i32,
-    overlay: &LegacyOverlay,
-    anchor_x: i32,
-    anchor_y: i32,
-    pl2: &Pl2,
-) {
-    if let Some(frame) = overlay.sprite.frame() {
-        blit_sprite_frame(
-            dst,
-            lightmap,
-            fb_w,
-            fb_h,
-            frame,
-            anchor_x + overlay.x_offset,
-            anchor_y + overlay.y_offset,
-            pl2,
-            None,
-            overlay.color_map.as_ref(),
-            overlay.blend,
-            false,
-            overlay.full_bright,
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 fn draw_missile(
     dst: &mut [u8],
     lightmap: &[u8],
+    full_bright_mask: &mut [u8],
     fb_w: i32,
     fb_h: i32,
     missile: &LegacyMissile,
     anchor_x: i32,
     anchor_y: i32,
     pl2: &Pl2,
-) {
+) -> bool {
+    let mut mask = missile.full_bright.then_some(full_bright_mask);
     let frame = match &missile.sprite {
         LegacyMissileSprite::Dc6 {
             sprite,
@@ -2277,6 +2739,7 @@ fn draw_missile(
         blit_sprite_frame(
             dst,
             lightmap,
+            mask.as_deref_mut(),
             fb_w,
             fb_h,
             frame,
@@ -2290,12 +2753,14 @@ fn draw_missile(
             missile.full_bright,
         );
     }
+    missile.full_bright
 }
 
 #[allow(clippy::too_many_arguments)]
 fn blit_sprite_frame(
     dst: &mut [u8],
     lightmap: &[u8],
+    full_bright_mask: Option<&mut [u8]>,
     fb_w: i32,
     fb_h: i32,
     frame: LegacySpriteFrame<'_>,
@@ -2313,6 +2778,7 @@ fn blit_sprite_frame(
     blit_indexed_sprite(
         dst,
         lightmap,
+        full_bright_mask,
         fb_w,
         fb_h,
         frame.pixels(),
@@ -2333,6 +2799,7 @@ fn blit_sprite_frame(
 fn blit_indexed_sprite(
     dst: &mut [u8],
     lightmap: &[u8],
+    mut full_bright_mask: Option<&mut [u8]>,
     fb_w: i32,
     fb_h: i32,
     pixels: &[u8],
@@ -2381,6 +2848,9 @@ fn blit_indexed_sprite(
                 color = pl2.apply_light(color, lightmap[d_idx]);
             }
             dst[d_idx] = blend_pixel(pl2, blend, color, dst[d_idx]);
+            if let Some(mask) = full_bright_mask.as_deref_mut() {
+                mask[d_idx] = 1;
+            }
         }
     }
 }
@@ -2685,16 +3155,12 @@ mod tests {
             renderer.set_effective_resolution((1920, 1080), LegacyAspectMode::WidescreenFit),
             (1066, 600)
         );
-        let frame = renderer.render_with_tile_map_ext(
+        let frame = renderer.render_tile_map(
             &tile_map,
-            &[],
-            &[],
-            &[],
-            &[],
-            31,
-            [1.0, 1.0, 1.0],
-            None,
-            3,
+            &LegacyTileMapFrameParams {
+                ambient_light: 31,
+                ..LegacyTileMapFrameParams::default()
+            },
             &pl2,
             cam_x,
             cam_y,
@@ -2769,44 +3235,47 @@ mod tests {
         scene.actors.push(actor);
         scene.actors.push(under);
 
-        let mut pre_ov = LegacyOverlay::new(
-            0.0,
-            0.0,
-            LegacyOverlaySprite::Dcc {
+        let pre_ov = LegacyOverlaySprite {
+            pre_draw: true,
+            subtile: [0.0, 0.0],
+            pixel_offset: [0, 0],
+            sprite: LegacyActorSprite::Dcc {
                 sprite: solid_dcc(8, 8, -4, -4, 80),
                 direction: 0,
                 frame: 0,
+                palshift: None,
+                blend: LegacyBlendMode::Opaque,
             },
-            true,
-        );
-        pre_ov.blend = LegacyBlendMode::Opaque;
+            blend: LegacyBlendMode::Opaque,
+        };
 
-        let mut post_ov = LegacyOverlay::new(
-            0.0,
-            0.0,
-            LegacyOverlaySprite::Dcc {
+        let post_ov = LegacyOverlaySprite {
+            pre_draw: false,
+            subtile: [0.0, 0.0],
+            pixel_offset: [0, 0],
+            sprite: LegacyActorSprite::Dcc {
                 sprite: solid_dcc(2, 2, -1, -1, 60),
                 direction: 0,
                 frame: 0,
+                palshift: None,
+                blend: LegacyBlendMode::Additive,
             },
-            false,
-        );
-        post_ov.blend = LegacyBlendMode::Additive;
+            blend: LegacyBlendMode::Additive,
+        };
 
-        let mut offset_ov = LegacyOverlay::new(
-            0.0,
-            0.0,
-            LegacyOverlaySprite::Dcc {
+        let offset_ov = LegacyOverlaySprite {
+            pre_draw: false,
+            subtile: [0.0, 0.0],
+            pixel_offset: [20, -10],
+            sprite: LegacyActorSprite::Dcc {
                 sprite: solid_dcc(2, 2, 0, 0, 200),
                 direction: 0,
                 frame: 0,
+                palshift: None,
+                blend: LegacyBlendMode::Alpha50,
             },
-            false,
-        );
-        offset_ov.x_offset = 20;
-        offset_ov.y_offset = -10;
-        offset_ov.blend = LegacyBlendMode::Alpha50;
-        offset_ov.full_bright = false;
+            blend: LegacyBlendMode::Alpha50,
+        };
 
         scene.overlays.push(post_ov);
         scene.overlays.push(pre_ov);
@@ -2868,18 +3337,19 @@ mod tests {
         actor.color_map = Some(remap);
         scene.actors.push(actor);
 
-        let mut overlay = LegacyOverlay::new(
-            0.0,
-            0.0,
-            LegacyOverlaySprite::Dc6 {
+        let overlay = LegacyOverlaySprite {
+            pre_draw: false,
+            subtile: [0.0, 0.0],
+            pixel_offset: [0, 0],
+            sprite: LegacyActorSprite::Dc6 {
                 sprite: dc6_flipped,
                 direction: 0,
                 frame: 0,
+                palshift: Some(crate::tints::LegacyColorTable::palshift_from_table(remap)),
+                blend: LegacyBlendMode::Opaque,
             },
-            false,
-        );
-        overlay.blend = LegacyBlendMode::Opaque;
-        overlay.color_map = Some(remap);
+            blend: LegacyBlendMode::Opaque,
+        };
         scene.overlays.push(overlay);
 
         let frame = renderer.render(&scene, &pl2, 0.0, 0.0);
@@ -2934,19 +3404,22 @@ mod tests {
         assert!(lit[px + 1] > tinted[px + 1]);
         assert!(lit[px + 2] > tinted[px + 2]);
 
-        // Extended tile-map render path applies ambient_tint identically.
+        // Tile-map render path applies ambient_tint identically.
         let empty_map = LegacyTileMap::new();
         let map_lit = renderer
-            .render_with_tile_map_ext(
+            .render_tile_map(
                 &empty_map,
-                &scene.actors,
-                &scene.overlays,
-                &scene.missiles,
-                &scene.lights,
-                scene.ambient_light,
-                scene.ambient_tint,
-                scene.hero_pos,
-                scene.roof_cutaway_radius_tiles,
+                &LegacyTileMapFrameParams {
+                    actors: &scene.actors,
+                    overlays: &scene.overlays,
+                    missiles: &scene.missiles,
+                    lights: &scene.lights,
+                    ambient_light: scene.ambient_light,
+                    ambient_tint: scene.ambient_tint,
+                    hero_pos: scene.hero_pos,
+                    roof_cutaway_radius_tiles: scene.roof_cutaway_radius_tiles,
+                    ..LegacyTileMapFrameParams::default()
+                },
                 &pl2,
                 0.0,
                 0.0,

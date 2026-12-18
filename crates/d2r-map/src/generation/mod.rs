@@ -1,6 +1,6 @@
 //! Original-function outdoor layout generation for the endless Blood Moor land.
 //!
-//! D2MOO-derived DRLG outdoor generator (MIT, Copyright (c) 2020-2025 The Phrozen Keep community). Original game data
+//! D2MOO-derived DRLG outdoor generator (MIT; Copyright (c) 2020-2025 The Phrozen Keep community. See NOTICE.md). Original game data
 //! is read at runtime through [`d2r_assets::source::AssetSource`]; only D2Common code
 //! constant tables are compiled in ([`d2moo_tables`]). The two-neighbour topology and the
 //! piece-selection rules are AUTHORED inputs, kept separate from the original functions.

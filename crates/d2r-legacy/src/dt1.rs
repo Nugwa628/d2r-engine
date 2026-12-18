@@ -11,6 +11,20 @@ const DT1_HEADER_SIZE: usize = 276;
 const DT1_TILE_HEADER_SIZE: usize = 96;
 const DT1_BLOCK_HEADER_SIZE: usize = 20;
 
+/// Classic Diablo II animated DT1 tile playback speed in frames per second
+/// (water, lava, and animated floor/wall sequences).
+pub const DT1_ANIM_FPS: f32 = 10.0;
+
+/// Computes the deterministic looping frame index for an animated DT1 tile at `anim_time_s`.
+#[inline]
+pub fn dt1_anim_frame_index(anim_time_s: f32, fps: f32, frame_count: usize) -> usize {
+    if frame_count <= 1 || !anim_time_s.is_finite() || !fps.is_finite() || fps <= 0.0 {
+        return 0;
+    }
+    let steps = (anim_time_s.max(0.0) * fps).floor() as u64;
+    (steps % (frame_count as u64)) as usize
+}
+
 /// Isometric 32×16 subtile diamond row layout (15 rows, 256 bytes total).
 const ISO_X_JUMP: [usize; 15] = [14, 12, 10, 8, 6, 4, 2, 0, 2, 4, 6, 8, 10, 12, 14];
 const ISO_ROW_LEN: [usize; 15] = [4, 8, 12, 16, 20, 24, 28, 32, 28, 24, 20, 16, 12, 8, 4];
@@ -81,6 +95,27 @@ impl Dt1Tile {
             main_index: self.main_index,
             sub_index: self.sub_index,
         }
+    }
+
+    /// Returns the tile's `rarity` header field, which stores selection weight on static tiles
+    /// and the sequential 0-based frame index on animated DT1 tiles.
+    #[inline]
+    pub fn rarity_or_frame_index(&self) -> i32 {
+        self.rarity
+    }
+
+    /// Returns `true` for classic Diablo II animated floor tiles (`orientation == 0 && direction == 0`,
+    /// used by Act I–III water and Act IV River of Flame / Chaos Sanctuary lava).
+    #[inline]
+    pub fn is_animated_floor(&self) -> bool {
+        self.orientation == 0 && self.direction == 0
+    }
+
+    /// Returns `true` if the tile is marked as an animated floor (`orientation == 0 && direction == 0`)
+    /// or carries a non-zero animation/material flag byte in its DT1 header.
+    #[inline]
+    pub fn is_animated(&self) -> bool {
+        self.is_animated_floor() || self.animated
     }
 
     /// Computes the screen-space top-left `(x, y)` where `self.pixels` should be blitted,
@@ -416,12 +451,15 @@ impl Dt1TileRef {
 }
 
 /// Combined indexed library of one or more DT1 archives for a level type,
-/// supporting deterministic rarity-weighted tile selection.
+/// supporting deterministic rarity-weighted static selection and sequential
+/// frame-indexed animated tile lookup.
 #[derive(Clone, Debug, Default)]
 pub struct Dt1Library {
     archives: Vec<Arc<Dt1>>,
     /// Maps `(orientation, main_index, sub_index)` -> list of `(archive_idx, tile_idx)`.
     index: HashMap<Dt1TileKey, Vec<(usize, usize)>>,
+    /// Cached ordered frame sequences for animated DT1 tile keys (e.g. water, lava, torches).
+    animated_sequences: HashMap<Dt1TileKey, Arc<[Dt1TileRef]>>,
 }
 
 impl Dt1Library {
@@ -430,21 +468,147 @@ impl Dt1Library {
         Self::default()
     }
 
-    /// Adds a decoded DT1 archive and indexes all of its tiles.
+    /// Adds a decoded DT1 archive and indexes all of its tiles and animated sequences.
     pub fn add_dt1(&mut self, dt1: Arc<Dt1>) {
         let archive_idx = self.archives.len();
+        let mut touched_keys = Vec::new();
         for (tile_idx, tile) in dt1.tiles.iter().enumerate() {
-            self.index
-                .entry(tile.key())
-                .or_default()
-                .push((archive_idx, tile_idx));
+            let key = tile.key();
+            let entry = self.index.entry(key).or_default();
+            if entry.last().is_none_or(|&(a, _)| a != archive_idx) {
+                touched_keys.push(key);
+            }
+            entry.push((archive_idx, tile_idx));
         }
         self.archives.push(dt1);
+        for key in touched_keys {
+            self.rebuild_animation_sequence(key);
+        }
+    }
+
+    fn rebuild_animation_sequence(&mut self, key: Dt1TileKey) {
+        let Some(entries) = self.index.get(&key) else {
+            self.animated_sequences.remove(&key);
+            return;
+        };
+        if entries.len() < 2 {
+            self.animated_sequences.remove(&key);
+            return;
+        }
+
+        // Case 1: Classic Diablo II animated floor (`orientation == 0 && direction == 0`),
+        // e.g. Act I/II/III rivers & water and Act IV lava.
+        let mut seq_indices: Option<Vec<(usize, usize)>> = None;
+        if key.orientation == 0 {
+            let mut floor_anim: Vec<(usize, usize)> = entries
+                .iter()
+                .copied()
+                .filter(|&(a, t)| self.archives[a].tiles[t].direction == 0)
+                .collect();
+            if floor_anim.len() >= 2 {
+                // If multiple archives define the same animated floor key, keep the first
+                // archive that provides a full sequence so adjacent frames stay coherent.
+                let first_arch = floor_anim[0].0;
+                let same_arch_count = floor_anim.iter().filter(|&&(a, _)| a == first_arch).count();
+                if same_arch_count >= 2 && same_arch_count < floor_anim.len() {
+                    floor_anim.retain(|&(a, _)| a == first_arch);
+                }
+                floor_anim.sort_by_key(|&(a, t)| self.archives[a].tiles[t].rarity);
+                seq_indices = Some(floor_anim);
+            }
+        }
+
+        // Case 2: Explicitly flagged animated tile sequence (floors or walls/torches) whose
+        // `rarity_or_frame_index` values form a sequential `0..N` frame sequence.
+        // Requiring sequential `0..N` distinguishes animated tiles from static Act V snow floors
+        // whose upper material-flag byte is non-zero (`0x0200`) but whose `rarity` holds static weights.
+        if seq_indices.is_none() {
+            let mut flagged: Vec<(usize, usize)> = entries
+                .iter()
+                .copied()
+                .filter(|&(a, t)| self.archives[a].tiles[t].animated)
+                .collect();
+            if flagged.len() >= 2 {
+                let first_arch = flagged[0].0;
+                let same_arch_count = flagged.iter().filter(|&&(a, _)| a == first_arch).count();
+                if same_arch_count >= 2 && same_arch_count < flagged.len() {
+                    flagged.retain(|&(a, _)| a == first_arch);
+                }
+                flagged.sort_by_key(|&(a, t)| self.archives[a].tiles[t].rarity);
+                let is_sequential = flagged
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &(a, t))| self.archives[a].tiles[t].rarity == i as i32);
+                if is_sequential {
+                    seq_indices = Some(flagged);
+                }
+            }
+        }
+
+        if let Some(ordered) = seq_indices {
+            let refs: Vec<Dt1TileRef> = ordered
+                .into_iter()
+                .map(|(a, t)| Dt1TileRef {
+                    dt1: Arc::clone(&self.archives[a]),
+                    tile_idx: t,
+                })
+                .collect();
+            self.animated_sequences.insert(key, Arc::from(refs));
+        } else {
+            self.animated_sequences.remove(&key);
+        }
     }
 
     /// Total number of unique `(orientation, main_index, sub_index)` keys indexed.
     pub fn key_count(&self) -> usize {
         self.index.len()
+    }
+
+    /// Total number of animated multi-frame tile keys indexed in this library.
+    pub fn animated_key_count(&self) -> usize {
+        self.animated_sequences.len()
+    }
+
+    /// Returns `true` if `(orientation, main_index, sub_index)` is a multi-frame animated tile sequence.
+    pub fn is_animated_key(&self, orientation: i32, main_index: i32, sub_index: i32) -> bool {
+        self.animated_sequences.contains_key(&Dt1TileKey {
+            orientation,
+            main_index,
+            sub_index,
+        })
+    }
+
+    /// Returns the number of animation frames for `(orientation, main_index, sub_index)`,
+    /// or `0` if the key is static or missing.
+    pub fn animation_frame_count(&self, orientation: i32, main_index: i32, sub_index: i32) -> usize {
+        self.animated_sequences
+            .get(&Dt1TileKey {
+                orientation,
+                main_index,
+                sub_index,
+            })
+            .map_or(0, |seq| seq.len())
+    }
+
+    /// Returns the shared ordered animation frame sequence for `(orientation, main_index, sub_index)`.
+    pub fn animation_frames(
+        &self,
+        orientation: i32,
+        main_index: i32,
+        sub_index: i32,
+    ) -> Option<Arc<[Dt1TileRef]>> {
+        self.animated_sequences
+            .get(&Dt1TileKey {
+                orientation,
+                main_index,
+                sub_index,
+            })
+            .cloned()
+    }
+
+    /// Borrows the complete map of animated tile sequences indexed in this library.
+    pub fn animated_sequences(&self) -> &HashMap<Dt1TileKey, Arc<[Dt1TileRef]>> {
+        &self.animated_sequences
     }
 
     /// Returns all candidate tile variants for `(orientation, main_index, sub_index)`.
@@ -465,6 +629,7 @@ impl Dt1Library {
 
     /// Deterministically selects one tile variant matching `(orientation, main_index, sub_index)`
     /// using classic Diablo II rarity weights and a deterministic spatial hash of `(seed, tile_x, tile_y)`.
+    /// For animated tile sequences, returns frame `0`.
     pub fn select(
         &self,
         orientation: i32,
@@ -474,8 +639,40 @@ impl Dt1Library {
         tile_x: i32,
         tile_y: i32,
     ) -> Option<&Dt1Tile> {
+        if let Some(seq) = self.animated_sequences.get(&Dt1TileKey {
+            orientation,
+            main_index,
+            sub_index,
+        }) {
+            return seq.first().map(|r| r.tile());
+        }
         let (a, t) = self.select_indices(orientation, main_index, sub_index, seed, tile_x, tile_y)?;
         Some(&self.archives[a].tiles[t])
+    }
+
+    /// Selects the tile for `(orientation, main_index, sub_index)` at `anim_time_s`:
+    /// advances sequentially through animation frames at [`DT1_ANIM_FPS`] for animated keys,
+    /// or falls back to deterministic rarity-weighted [`Self::select`] for static keys.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_at_time(
+        &self,
+        orientation: i32,
+        main_index: i32,
+        sub_index: i32,
+        seed: u64,
+        tile_x: i32,
+        tile_y: i32,
+        anim_time_s: f32,
+    ) -> Option<&Dt1Tile> {
+        if let Some(seq) = self.animated_sequences.get(&Dt1TileKey {
+            orientation,
+            main_index,
+            sub_index,
+        }) {
+            let idx = dt1_anim_frame_index(anim_time_s, DT1_ANIM_FPS, seq.len());
+            return seq.get(idx).map(|r| r.tile());
+        }
+        self.select(orientation, main_index, sub_index, seed, tile_x, tile_y)
     }
 
     /// Zero-copy variant of [`Self::select`] returning an `Arc<Dt1>`-backed [`Dt1TileRef`].
@@ -488,11 +685,41 @@ impl Dt1Library {
         tile_x: i32,
         tile_y: i32,
     ) -> Option<Dt1TileRef> {
+        if let Some(seq) = self.animated_sequences.get(&Dt1TileKey {
+            orientation,
+            main_index,
+            sub_index,
+        }) {
+            return seq.first().cloned();
+        }
         let (a, t) = self.select_indices(orientation, main_index, sub_index, seed, tile_x, tile_y)?;
         Some(Dt1TileRef {
             dt1: Arc::clone(&self.archives[a]),
             tile_idx: t,
         })
+    }
+
+    /// Zero-copy time-varying variant of [`Self::select_at_time`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_ref_at_time(
+        &self,
+        orientation: i32,
+        main_index: i32,
+        sub_index: i32,
+        seed: u64,
+        tile_x: i32,
+        tile_y: i32,
+        anim_time_s: f32,
+    ) -> Option<Dt1TileRef> {
+        if let Some(seq) = self.animated_sequences.get(&Dt1TileKey {
+            orientation,
+            main_index,
+            sub_index,
+        }) {
+            let idx = dt1_anim_frame_index(anim_time_s, DT1_ANIM_FPS, seq.len());
+            return seq.get(idx).cloned();
+        }
+        self.select_ref(orientation, main_index, sub_index, seed, tile_x, tile_y)
     }
 
     fn select_indices(

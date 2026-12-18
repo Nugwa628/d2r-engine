@@ -111,12 +111,12 @@ pub fn sections(b: Build) -> Vec<Section> {
         ])
     };
     let mut parts = paragraphs(&[
-        "THIRD_PARTY\\PROVENANCE.txt lists every part of the package and its licence:",
-        "- map-viewer.exe and the launcher: this project, MIT licence (THIRD_PARTY\\d2rvs-LICENSE.txt), with third-party Rust crates under their own licences (THIRD_PARTY\\rust\\).",
-        "- dxbc-shader-translator.exe: a separate program under the GNU GPL version 3 or later (THIRD_PARTY\\rust-translator\\). Source: https://github.com/5andr0/dxbc-shader-translator",
+        "See LICENSE, NOTICE.md and THIRD_PARTY.md for every part of d2r-engine and its licence:",
+        "- d2r-engine and this viewer: AGPL-3.0-or-later (LICENSE, NOTICE.md), with third-party Rust crates and adapted source notices under their own licences (THIRD_PARTY.md).",
+        "- dxbc-shader-translator.exe: a separate program under AGPL-3.0-or-later combined with third-party GPL-3.0-or-later crates. Source: https://github.com/5andr0/dxbc-shader-translator",
         &ffmpeg,
         DXC,
-        "- Cascette-rs, MIT or Apache-2.0 licence (THIRD_PARTY\\Cascette-LICENSE-MIT.txt and THIRD_PARTY\\Cascette-LICENSE-APACHE.txt). Reads your installed game files. Source: https://github.com/wowemulation-dev/cascette-rs",
+        "- casc-reader (MIT) reads your installed game archives. Source: https://github.com/5andr0/casc-reader-rs",
     ]);
     if b.steam {
         parts.extend(STEAM_AUDIO.iter().map(|x| x.to_string()));
@@ -281,6 +281,24 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn viewer_credits_identify_engine_and_casc_reader() {
+        let viewer = text(BARE, false);
+        assert!(viewer.contains("d2r-engine and this viewer: AGPL-3.0-or-later"));
+        assert!(viewer.contains("casc-reader (MIT)"));
+        assert!(viewer.contains("https://github.com/5andr0/casc-reader-rs"));
+        assert!(viewer.contains("dxbc-shader-translator.exe: a separate program under AGPL-3.0-or-later"));
+        for stale in [
+            "map-viewer.exe",
+            "MIT licence",
+            "THIRD_PARTY\\PROVENANCE.txt",
+            "Cascette",
+            "cascette-rs",
+        ] {
+            assert!(!viewer.contains(stale), "{stale}");
         }
     }
 }

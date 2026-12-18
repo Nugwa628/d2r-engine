@@ -28,6 +28,102 @@ struct Admission {
     live: Option<u64>,
     failure: Option<String>,
 }
+
+impl Admission {
+    fn reserve(&mut self) -> Result<u64, String> {
+        if let Some(reason) = &self.failure {
+            return Err(reason.clone());
+        }
+        if self.live.is_some() {
+            return Err("the previous app scene still owns its device borrow".into());
+        }
+        self.last_issued = self
+            .last_issued
+            .checked_add(1)
+            .ok_or("app scene serial exhausted")?;
+        self.pending = Some(self.last_issued);
+        Ok(self.last_issued)
+    }
+
+    fn revoke_unclaimed(&mut self, serial: u64) {
+        if self.pending == Some(serial) {
+            self.pending = None;
+        }
+    }
+
+    fn cancel(&mut self, serial: u64) -> Result<(), String> {
+        if self.live.is_some() {
+            return Err("app scene already claimed the ticket".into());
+        }
+        if self.pending != Some(serial) {
+            return Err("stale app scene cancellation".into());
+        }
+        self.pending = None;
+        Ok(())
+    }
+
+    fn claim(&mut self, serial: u64) -> Result<(), String> {
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        if self.pending != Some(serial) || self.live.is_some() {
+            return Err("stale app scene ticket".into());
+        }
+        self.pending = None;
+        self.live = Some(serial);
+        Ok(())
+    }
+
+    fn finish(&mut self, serial: u64, mut result: Result<(), String>) -> Result<(), String> {
+        if self.live != Some(serial) {
+            result = super::scene_workers::outcomes([
+                result,
+                Err("app scene serial changed during close".into()),
+            ]);
+        }
+        if let Err(e) = &result {
+            self.failure = Some(e.clone());
+        }
+        self.live = None;
+        result
+    }
+
+    fn abandoned_live(&mut self) {
+        self.failure
+            .get_or_insert_with(|| "app scene dropped before checked close".into());
+    }
+}
+
+fn check_retention_owner<T>(gpu: &Arc<T>, retained_gpu: &Arc<T>) -> Result<(), String> {
+    if !Arc::ptr_eq(gpu, retained_gpu) {
+        return Err("foreign immutable retention owner".into());
+    }
+    Ok(())
+}
+
+fn check_ticket_target(ticket_host: Host, expected_host: Host, backend: &str) -> Result<(), String> {
+    if ticket_host != expected_host || backend != APP_BACKEND {
+        return Err("app scene ticket role or backend differs".into());
+    }
+    Ok(())
+}
+
+fn check_device_identity<O, D: PartialEq, Q: PartialEq>(
+    owner: &Arc<O>,
+    expected_owner: &Arc<O>,
+    device: &D,
+    expected_device: &D,
+    queue: &Q,
+    expected_queue: &Q,
+) -> Result<(), String> {
+    if !Arc::ptr_eq(owner, expected_owner)
+        || device != expected_device
+        || queue != expected_queue
+    {
+        return Err("scene device or precise owner differs from app negotiation".into());
+    }
+    Ok(())
+}
 pub struct AppGpu {
     dev: Device,
     adapter: wgpu::Adapter,
@@ -93,28 +189,16 @@ impl AppGpu {
         retained: &Arc<ImmutableRetention>,
         host: Host,
     ) -> Result<SceneTicket, String> {
-        if !Arc::ptr_eq(self, &retained.gpu) {
-            return Err("foreign immutable retention owner".into());
-        }
+        check_retention_owner(self, &retained.gpu)?;
         self.check_health()?;
         let mut a = self
             .admission
             .lock()
             .map_err(|_| "app device admission poisoned")?;
-        if let Some(reason) = &a.failure {
-            return Err(reason.clone());
-        }
-        if a.live.is_some() {
-            return Err("the previous app scene still owns its device borrow".into());
-        }
-        a.last_issued = a
-            .last_issued
-            .checked_add(1)
-            .ok_or("app scene serial exhausted")?;
-        a.pending = Some(a.last_issued);
+        let serial = a.reserve()?;
         Ok(SceneTicket {
             retained: retained.clone(),
-            serial: a.last_issued,
+            serial,
             host,
         })
     }
@@ -125,7 +209,7 @@ impl CancelScene {
     pub fn revoke_unclaimed(self) {
         if let Some(gpu) = self.gpu.upgrade() {
             let mut a = gpu.admission.lock().unwrap_or_else(|e| e.into_inner());
-            if a.pending == Some(self.serial) { a.pending = None; }
+            a.revoke_unclaimed(self.serial);
         }
     }
     /// Cancel only this dispatched, unclaimed opener. A claimed opener requires checked close.
@@ -135,14 +219,7 @@ impl CancelScene {
             .admission
             .lock()
             .map_err(|_| "app device admission poisoned")?;
-        if a.live.is_some() {
-            return Err("app scene already claimed the ticket".into());
-        }
-        if a.pending != Some(self.serial) {
-            return Err("stale app scene cancellation".into());
-        }
-        a.pending = None;
-        Ok(())
+        a.cancel(self.serial)
     }
 }
 impl SceneTicket {
@@ -159,23 +236,14 @@ impl SceneTicket {
         build: impl FnOnce(&Borrowed) -> Result<T, String>,
     ) -> Result<(T, Borrowed), String> {
         let gpu = &self.retained.gpu;
-        if self.host != host || backend != APP_BACKEND {
-            return Err("app scene ticket role or backend differs".into());
-        }
+        check_ticket_target(self.host, host, backend)?;
         gpu.check_health()?;
         {
             let mut a = gpu
                 .admission
                 .lock()
                 .map_err(|_| "app device admission poisoned")?;
-            if let Some(error) = &a.failure {
-                return Err(error.clone());
-            }
-            if a.pending != Some(self.serial) || a.live.is_some() {
-                return Err("stale app scene ticket".into());
-            }
-            a.pending = None;
-            a.live = Some(self.serial);
+            a.claim(self.serial)?;
         }
         let borrow = Borrowed {
             retained: self.retained,
@@ -226,12 +294,14 @@ impl Borrowed {
     }
     pub(super) fn health(&self, d: &Device) -> Result<Arc<Health>, String> {
         let gpu = &self.retained.gpu;
-        if !Arc::ptr_eq(&d.owner, &gpu.dev.owner)
-            || d.device != gpu.dev.device
-            || d.queue != gpu.dev.queue
-        {
-            return Err("scene device or precise owner differs from app negotiation".into());
-        }
+        check_device_identity(
+            &d.owner,
+            &gpu.dev.owner,
+            &d.device,
+            &gpu.dev.device,
+            &d.queue,
+            &gpu.dev.queue,
+        )?;
         gpu.check_health()?;
         Ok(gpu.health.clone())
     }
@@ -263,22 +333,13 @@ impl Borrowed {
     }
     pub(super) fn finish(mut self, result: Result<(), String>) -> Result<(), String> {
         let gpu = &self.retained.gpu;
-        let mut result = super::scene_workers::outcomes([
+        let result = super::scene_workers::outcomes([
             result,
             gpu.check_health(),
             self.retained.uploads.status(),
         ]);
         let mut a = gpu.admission.lock().unwrap_or_else(|e| e.into_inner());
-        if a.live != Some(self.serial) {
-            result = super::scene_workers::outcomes([
-                result,
-                Err("app scene serial changed during close".into()),
-            ]);
-        }
-        if let Err(e) = &result {
-            a.failure = Some(e.clone());
-        }
-        a.live = None;
+        let result = a.finish(self.serial, result);
         self.finished = true;
         result
     }
@@ -292,19 +353,23 @@ impl Drop for Borrowed {
                 .admission
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            a.failure
-                .get_or_insert_with(|| "app scene dropped before checked close".into());
+            a.abandoned_live();
         }
     }
 }
 
 const APP_BACKEND: &str = if cfg!(windows) { "dx12" } else { "vulkan" };
 
+fn advance_generation(counter: &AtomicU64) -> Result<u64, String> {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+        .map_err(|_| "app device generation exhausted".into())
+}
+
 fn next_generation() -> Result<u64, String> {
     // Standalone scenes use 1. Never recycle the physical app generation, including after device loss.
     static NEXT: AtomicU64 = AtomicU64::new(2);
-    NEXT.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
-        .map_err(|_| "app device generation exhausted".into())
+    advance_generation(&NEXT)
 }
 pub fn try_negotiate(
     target: impl Into<wgpu::SurfaceTarget<'static>>,
@@ -389,4 +454,212 @@ fn custody(dev: Device, adapter: wgpu::Adapter) -> Result<(Arc<AppGpu>, Arc<Immu
         images,
     });
     Ok((gpu, retained))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn admission_rejects_stale_tickets_and_cancellations_after_newer_reservation() {
+        let mut a = Admission::default();
+        let first = a.reserve().expect("first reservation");
+        assert_eq!(first, 1);
+
+        // A newer reservation invalidates the unopened earlier ticket.
+        let second = a.reserve().expect("second reservation supersedes first");
+        assert_eq!(second, 2);
+
+        assert_eq!(a.claim(first), Err("stale app scene ticket".into()));
+        assert_eq!(a.cancel(first), Err("stale app scene cancellation".into()));
+
+        // Revoking the superseded serial must leave the newer pending serial intact.
+        a.revoke_unclaimed(first);
+        assert_eq!(a.pending, Some(second));
+
+        // Cancelling the current pending serial succeeds once and then becomes stale.
+        a.cancel(second).expect("cancel active pending ticket");
+        assert_eq!(a.claim(second), Err("stale app scene ticket".into()));
+        assert_eq!(a.cancel(second), Err("stale app scene cancellation".into()));
+
+        // Revoking a pending serial clears it so a late claim is rejected.
+        let third = a.reserve().expect("third reservation");
+        assert_eq!(third, 3);
+        a.revoke_unclaimed(third);
+        assert_eq!(a.claim(third), Err("stale app scene ticket".into()));
+    }
+
+    #[test]
+    fn admission_blocks_overlap_while_live_and_allows_next_lease_after_clean_finish() {
+        let mut a = Admission::default();
+        let stage = a.reserve().expect("reserve stage");
+        a.claim(stage).expect("claim stage");
+
+        assert_eq!(
+            a.reserve(),
+            Err("the previous app scene still owns its device borrow".into())
+        );
+        assert_eq!(
+            a.cancel(stage),
+            Err("app scene already claimed the ticket".into())
+        );
+        assert_eq!(a.claim(stage), Err("stale app scene ticket".into()));
+
+        // revoke_unclaimed must never clear a live borrow.
+        a.revoke_unclaimed(stage);
+        assert_eq!(a.live, Some(stage));
+
+        a.finish(stage, Ok(())).expect("clean close releases borrow");
+        assert_eq!(a.live, None);
+
+        let world = a.reserve().expect("reserve world after clean close");
+        assert_eq!(world, stage + 1);
+        a.claim(world).expect("claim world");
+        a.finish(world, Ok(())).expect("clean world close");
+    }
+
+    #[test]
+    fn admission_poisons_device_on_failed_finish_or_unchecked_drop() {
+        let mut failed_close = Admission::default();
+        let s1 = failed_close.reserve().unwrap();
+        failed_close.claim(s1).unwrap();
+        assert_eq!(
+            failed_close.finish(s1, Err("upload fence failed".into())),
+            Err("upload fence failed".into())
+        );
+        assert_eq!(failed_close.live, None);
+        assert_eq!(failed_close.reserve(), Err("upload fence failed".into()));
+        assert_eq!(failed_close.claim(s1), Err("upload fence failed".into()));
+
+        let mut abandoned = Admission::default();
+        let s2 = abandoned.reserve().unwrap();
+        abandoned.claim(s2).unwrap();
+        abandoned.abandoned_live();
+        assert_eq!(
+            abandoned.reserve(),
+            Err("app scene dropped before checked close".into())
+        );
+        assert_eq!(
+            abandoned.claim(s2),
+            Err("app scene dropped before checked close".into())
+        );
+        assert_eq!(
+            abandoned.cancel(s2),
+            Err("app scene already claimed the ticket".into())
+        );
+    }
+
+    #[test]
+    fn admission_finish_detects_mismatched_live_serial_and_exhaustion() {
+        let mut a = Admission::default();
+        let s1 = a.reserve().unwrap();
+        a.claim(s1).unwrap();
+        let err = a
+            .finish(s1 + 99, Err("close err".into()))
+            .expect_err("serial mismatch must fail close");
+        assert_eq!(err, "close err; app scene serial changed during close");
+        assert_eq!(a.live, None);
+        assert_eq!(a.reserve(), Err(err));
+
+        let mut exhausted = Admission {
+            last_issued: u64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(exhausted.reserve(), Err("app scene serial exhausted".into()));
+    }
+
+    #[test]
+    fn identity_and_target_checks_reject_foreign_owner_role_backend_and_device_mismatch() {
+        let gpu_a = Arc::new(1u8);
+        let gpu_b = Arc::new(1u8);
+        assert_eq!(check_retention_owner(&gpu_a, &gpu_a), Ok(()));
+        assert_eq!(
+            check_retention_owner(&gpu_a, &gpu_b),
+            Err("foreign immutable retention owner".into())
+        );
+
+        assert_eq!(check_ticket_target(Host::Stage, Host::Stage, APP_BACKEND), Ok(()));
+        assert_eq!(check_ticket_target(Host::World, Host::World, APP_BACKEND), Ok(()));
+        assert_eq!(
+            check_ticket_target(Host::Stage, Host::World, APP_BACKEND),
+            Err("app scene ticket role or backend differs".into())
+        );
+        let other_backend = if APP_BACKEND == "dx12" { "vulkan" } else { "dx12" };
+        assert_eq!(
+            check_ticket_target(Host::World, Host::World, other_backend),
+            Err("app scene ticket role or backend differs".into())
+        );
+
+        let owner_a = Arc::new(10u32);
+        let owner_b = Arc::new(10u32);
+        assert_eq!(
+            check_device_identity(&owner_a, &owner_a, &1u32, &1u32, &2u32, &2u32),
+            Ok(())
+        );
+        assert_eq!(
+            check_device_identity(&owner_b, &owner_a, &1u32, &1u32, &2u32, &2u32),
+            Err("scene device or precise owner differs from app negotiation".into())
+        );
+        assert_eq!(
+            check_device_identity(&owner_a, &owner_a, &9u32, &1u32, &2u32, &2u32),
+            Err("scene device or precise owner differs from app negotiation".into())
+        );
+        assert_eq!(
+            check_device_identity(&owner_a, &owner_a, &1u32, &1u32, &9u32, &2u32),
+            Err("scene device or precise owner differs from app negotiation".into())
+        );
+    }
+
+    #[test]
+    fn health_events_block_healthy_checks_once_marked() {
+        let health = Health::default();
+        assert_eq!(health.checked_events(), Ok(()));
+        assert_eq!(health.first(), None);
+
+        health.mark("uncaptured: validation fault".into());
+        health.mark("device lost: removed".into());
+
+        let err = health.checked_events().expect_err("marked health must fail");
+        assert!(err.contains("uncaptured: validation fault"), "unexpected health err: {err}");
+        assert!(err.contains("device lost: removed"), "unexpected health err: {err}");
+        assert_eq!(health.first().as_deref(), Some("uncaptured: validation fault"));
+    }
+
+    #[test]
+    fn generations_never_recycle_and_disambiguate_multi_generation_leases() {
+        let counter = AtomicU64::new(2);
+        let g1 = advance_generation(&counter).expect("gen 1");
+        let g2 = advance_generation(&counter).expect("gen 2");
+        let g3 = advance_generation(&counter).expect("gen 3");
+        assert_eq!((g1, g2, g3), (2, 3, 4));
+        assert!(g1 > 1, "standalone scenes reserve generation 1");
+
+        let capped = AtomicU64::new(u64::MAX);
+        assert_eq!(
+            advance_generation(&capped),
+            Err("app device generation exhausted".into())
+        );
+
+        let live_a = next_generation().expect("process generation a");
+        let live_b = next_generation().expect("process generation b");
+        assert!(live_a >= 2 && live_b > live_a);
+
+        // Two recreated AppGpu generations restart Admission serials from 1,
+        // yet their (device_generation, scene_serial) entry leases stay globally unique.
+        let mut leases = BTreeSet::new();
+        for generation in [g1, g2, g3] {
+            let mut admission = Admission::default();
+            for _ in 0..3 {
+                let serial = admission.reserve().unwrap();
+                admission.claim(serial).unwrap();
+                assert!(
+                    leases.insert((generation, serial)),
+                    "lease ({generation}, {serial}) collided across generations"
+                );
+                admission.finish(serial, Ok(())).unwrap();
+            }
+        }
+        assert_eq!(leases.len(), 9);
+    }
 }

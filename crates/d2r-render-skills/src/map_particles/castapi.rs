@@ -121,6 +121,7 @@ pub mod superunique; // Superunique / boss umod rows for the enchants
 pub mod curse; // The curse umod (Amplify Damage on a successful hit)
 pub mod curse_client;
 pub mod bone_spirit;
+pub mod amazon;
 
 /// One castable skill. Only [`id`](Self::id) and [`sources`](Self::sources) are required; every other method
 /// has the table-chain default.
@@ -390,7 +391,12 @@ pub fn lookup_skill(skill: u32) -> Option<&'static dyn CastSkill> {
     if !d2r_assets::skill_identity::retail(skill) {
         return None; // A repurposed or mod-added id keeps no hardcoded presentation
     }
-    REGISTRY.iter().copied().find(|k| k.id() == skill).or_else(|| crate::classfx::class_skill(skill)) // Class state skills in the skill-test mode
+    REGISTRY
+        .iter()
+        .copied()
+        .find(|k| k.id() == skill)
+        .or_else(|| amazon::skill(skill))
+        .or_else(|| crate::classfx::class_skill(skill)) // Class state skills in the skill-test mode
 }
 
 /// Registry skills that cast (not withheld, not turned off), ascending id.

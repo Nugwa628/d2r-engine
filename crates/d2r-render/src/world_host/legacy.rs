@@ -7,17 +7,31 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use d2r_assets::gamefiles::{self, GameFiles};
+use d2r_assets::source::{AssetBytes, AssetSource};
+use d2r_legacy::anim_data::AnimDataTable;
 use d2r_legacy::blit::{LegacyAspectMode, LegacyBlitPass, LegacyEmulation};
 use d2r_legacy::cache::LegacyAssetCache;
 use d2r_legacy::cof::{classic_dir_to_dcc, Cof, Component, CompositeActor};
 use d2r_legacy::dc6::Dc6;
 use d2r_legacy::dcc::Dcc;
-use d2r_legacy::dt1::{select_lvltype_dt1s, Dt1Library};
+use d2r_legacy::dt1::{select_lvltype_dt1s, Dt1Library, DT1_ANIM_FPS};
+use d2r_legacy::missiles::{
+    LegacyMissileSim, LegacyMissileSpriteCache, LegacyMissileTable, LegacySkillCastTable,
+    SkillCastRequest,
+};
+use d2r_legacy::overlays::{
+    LegacyOverlayResolver, LegacyPortalKind, LegacyPortalPhase, OverlayDrawCall,
+};
 use d2r_legacy::palette::{PalShift, Pl2};
 use d2r_legacy::renderer::{
     iso_unproject, LegacyActor, LegacyActorSprite, LegacyBlendMode, LegacyLight, LegacyMissile,
-    LegacyMissileSprite, LegacyOverlay, LegacyOverlaySprite, LegacyRenderConfig, LegacyRenderer,
-    LegacyTileMap, LegacyVideoOptions, LegacyViewport,
+    LegacyMissileSprite, LegacyOverlaySprite, LegacyRenderConfig, LegacyRenderer, LegacyTileMap,
+    LegacyTileMapFrameParams, LegacyVideoOptions, LegacyViewport,
+};
+use d2r_legacy::tints::{
+    dc6_to_dcc, resolve_corpse_animation, ClassicHeroClass, EquipSlot, EquippedItem,
+    HeroEquipmentResolver, LegacyColorTable, MonsterRank, ResolvedActorPlan, StateColorTable,
+    UnitVisualState, UnitVisualTint,
 };
 use d2r_map::environment::{GameClock, TimeOfDay};
 use d2r_map::generation::outdoor_official::out_room_dt1_mask;
@@ -26,6 +40,7 @@ use d2r_map::placement::MapPlan;
 pub use overlays::{LegacyOverlayInput, LegacyOverlayTracker};
 pub use tables::object_mode_code;
 
+use crate::equip::colour::{ColourItem, ColourTables};
 use crate::world_host::campfire::{self, EnvObjects};
 use tables::{ClassicObjectDef, ClassicObjectMode, ClassicTables};
 
@@ -56,31 +71,67 @@ impl LegacyHeroMode {
             Self::Dead => "dd",
         }
     }
+
+    pub const fn is_alive(self) -> bool {
+        !matches!(self, Self::Death | Self::Dead)
+    }
+
+    pub const fn is_looping(self) -> bool {
+        matches!(
+            self,
+            Self::TownNeutral | Self::Neutral | Self::Walk | Self::Run
+        )
+    }
+}
+
+/// Live skill cast event driving classic 2D missile simulation and one-shot cast overlays.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LegacySkillCastEvent {
+    pub skill_id: u16,
+    pub caster_subtile: [f32; 2],
+    pub target_subtile: [f32; 2],
+    pub skill_level: u16,
+    pub dir64: Option<u8>,
+    pub seed: u64,
 }
 
 /// Live local hero state supplied per frame by the client.
 #[derive(Clone, Debug, Default)]
 pub struct LegacyHeroInput {
     pub class: u8,
+    pub player_id: u32,
     pub subtile: [f32; 2],
     pub dir64: u8,
     pub mode: LegacyHeroMode,
+    pub equipped: Vec<EquippedItem>,
     pub weapon_class: String,
     pub equipment: Vec<(Component, String)>,
     pub component_colors: Vec<(Component, u8)>,
+    pub active_states: Vec<u32>,
+    pub anim_rate_pct: u32,
     pub anim_time_s: f32,
 }
 
-/// Live monster or town NPC state supplied per frame.
+/// Live monster, hireling, summon, boss, or town NPC state supplied per frame.
 #[derive(Clone, Debug)]
 pub struct LegacyMonsterInput {
     pub supplier_key: u64,
     pub class_id: u32,
+    pub monstats_id: Option<String>,
     pub subtile: [f32; 2],
     pub dir64: u8,
     pub mode: u8,
     pub anim_time_s: f32,
-    pub palshift: Option<usize>,
+    pub rank: MonsterRank,
+    pub superunique_key: Option<String>,
+    pub unit_id: u32,
+    pub name_seed: u16,
+    pub ghostly: bool,
+    pub component_overrides: Vec<(Component, String)>,
+    pub active_states: Vec<u32>,
+    pub frozen: bool,
+    pub faded: bool,
+    pub color_shift: Option<u32>,
     pub selected: bool,
     pub is_npc: bool,
 }
@@ -116,13 +167,16 @@ pub struct LegacyOtherPlayerInput {
     pub subtile: [f32; 2],
     pub dir64: u8,
     pub mode: LegacyHeroMode,
+    pub equipped: Vec<EquippedItem>,
     pub weapon_class: String,
     pub equipment: Vec<(Component, String)>,
     pub component_colors: Vec<(Component, u8)>,
+    pub active_states: Vec<u32>,
+    pub anim_rate_pct: u32,
     pub anim_time_s: f32,
 }
 
-/// Live classic 2D missile or spell projectile supplied per frame.
+/// Server-revealed classic 2D missile or spell projectile supplied per frame.
 #[derive(Clone, Debug)]
 pub struct LegacyMissileInput {
     pub missile_id: u16,
@@ -136,6 +190,7 @@ pub struct LegacyMissileInput {
 #[derive(Clone, Debug, Default)]
 pub struct LegacyFrameInput {
     pub act: u8,
+    pub difficulty: u8,
     pub level_id: Option<u16>,
     pub camera_subtile: [f32; 2],
     pub time_s: f32,
@@ -146,6 +201,7 @@ pub struct LegacyFrameInput {
     pub other_players: Vec<LegacyOtherPlayerInput>,
     pub missiles: Vec<LegacyMissileInput>,
     pub overlays: Vec<LegacyOverlayInput>,
+    pub skill_casts: Vec<LegacySkillCastEvent>,
 }
 
 /// Presented classic viewport bounds and logical reference dimensions for UI alignment.
@@ -187,14 +243,20 @@ enum CachedSprite {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct CompositeCacheKey {
+struct CompositeGeomKey {
     category: &'static str,
     token: String,
     mode: String,
     weapon_class: String,
     equip_sig: String,
-    palshift: Option<usize>,
     exact_only: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CachedComposite {
+    actor: CompositeActor,
+    loaded_mode: String,
+    loaded_wc: String,
 }
 
 #[derive(Clone, Debug)]
@@ -209,18 +271,33 @@ struct PresetAmbientObject {
     y_offset: i32,
 }
 
+#[derive(Clone, Debug)]
+struct ActiveCastOverlay {
+    skill_id: u32,
+    subtile: [f32; 2],
+    dir64: u8,
+    started_s: f32,
+    seed: u64,
+}
+
+struct GameFilesSource(&'static GameFiles);
+
+impl AssetSource for GameFilesSource {
+    fn read(&mut self, original_path: &str) -> d2r_assets::Result<AssetBytes> {
+        let bytes = self.0.read(original_path)?;
+        Ok(AssetBytes::new(original_path, bytes))
+    }
+
+    fn game_files_session(&self) -> Option<&'static GameFiles> {
+        Some(self.0)
+    }
+}
+
 /// Resolves the classic 2-character hero class token (`am`, `so`, `ne`, `pa`, `ba`, `dz`, `ai`).
 pub fn hero_class_token(class: u8) -> &'static str {
-    match class {
-        0 => "am",
-        1 => "so",
-        2 => "ne",
-        3 => "pa",
-        4 => "ba",
-        5 => "dz",
-        6 => "ai",
-        _ => "ne",
-    }
+    ClassicHeroClass::from_class_id(class)
+        .unwrap_or(ClassicHeroClass::Necromancer)
+        .token()
 }
 
 /// Resolves default classic weapon class and starting equipment codes for a hero class.
@@ -256,13 +333,63 @@ pub fn monmode_code(mode: u8) -> &'static str {
     }
 }
 
-fn advance_hero_frame(mode: LegacyHeroMode, anim_time_s: f32, fps: f32, fpd: usize) -> usize {
-    let fpd = fpd.max(1);
-    match mode {
-        LegacyHeroMode::Dead => fpd.saturating_sub(1),
-        LegacyHeroMode::Death => ((anim_time_s.max(0.0) * fps) as usize).min(fpd - 1),
-        _ => ((anim_time_s.max(0.0) * fps) as usize) % fpd,
+/// Resolves a classic portal kind from `objects.txt` record index or object token.
+pub fn portal_kind_for_object(objects_record: i32, token: &str) -> Option<LegacyPortalKind> {
+    match objects_record {
+        59 => Some(LegacyPortalKind::TownPortal),
+        60 => Some(LegacyPortalKind::RedPortal),
+        _ if token.eq_ignore_ascii_case("tp") => Some(LegacyPortalKind::TownPortal),
+        _ if token.eq_ignore_ascii_case("pp") => Some(LegacyPortalKind::RedPortal),
+        _ => None,
     }
+}
+
+/// Maps a live server object mode (`0 = NU`, `1 = OP`, `2 = ON`, `3 = S1`) to a [`LegacyPortalPhase`].
+pub fn portal_phase_for_mode(mode: u8) -> LegacyPortalPhase {
+    match mode {
+        1 => LegacyPortalPhase::Opening,
+        3 => LegacyPortalPhase::Closing,
+        _ => LegacyPortalPhase::Open,
+    }
+}
+
+/// Builds combined monster [`UnitVisualState`] flags from live `states.txt` IDs and explicit flags.
+pub fn monster_visual_states(
+    state_colors: &StateColorTable,
+    active_states: &[u32],
+    frozen: bool,
+    faded: bool,
+    color_shift: Option<u32>,
+    alive: bool,
+) -> Vec<UnitVisualState> {
+    let mut out = Vec::new();
+    if frozen {
+        out.push(UnitVisualState::Frozen);
+    }
+    if faded && alive {
+        out.push(UnitVisualState::Fade);
+    }
+    if alive && active_states.iter().any(|&id| matches!(id, 119 | 159)) && !faded {
+        out.push(UnitVisualState::Fade);
+    }
+    if let Some(entry) = state_colors.winning_body_state(active_states, alive) {
+        if entry.color_shift > 0 {
+            out.push(UnitVisualState::CustomShift {
+                colorshift: entry.color_shift,
+                blend: None,
+            });
+        }
+    } else if let Some(shift) = color_shift {
+        if (1..=128).contains(&shift)
+            && (alive || shift == u32::from(d2r_legacy::tints::PL2_SHIFT_COLD))
+        {
+            out.push(UnitVisualState::CustomShift {
+                colorshift: shift as u8,
+                blend: None,
+            });
+        }
+    }
+    out
 }
 
 fn advance_object_frame(
@@ -297,9 +424,9 @@ fn apply_pixel_offset(subtile: [f32; 2], x_offset: i32, y_offset: i32) -> (f32, 
     (subtile[0] + dx, subtile[1] + dy)
 }
 
-fn resolve_anim_timing_from(animdata: &d2r_legacy::animdata::AnimData, cof_key: &str, cof: &Cof) -> (f32, usize) {
+fn resolve_anim_timing_from(anim_data: &AnimDataTable, cof_key: &str, cof: &Cof) -> (f32, usize) {
     let cof_fpd = cof.frames_per_direction.max(1);
-    if let Some(rec) = animdata.get(cof_key) {
+    if let Some(rec) = anim_data.get(cof_key) {
         let fps = rec.fps();
         if fps > 0.0 {
             let fpd = if rec.frames_per_dir > 0 {
@@ -311,10 +438,6 @@ fn resolve_anim_timing_from(animdata: &d2r_legacy::animdata::AnimData, cof_key: 
         }
     }
     (cof.fps(), cof_fpd)
-}
-
-fn effective_monster_palshift(rank_palshift: Option<usize>, trans_lvl: u8) -> Option<usize> {
-    rank_palshift.or_else(|| (trans_lvl > 0).then_some(usize::from(trans_lvl)))
 }
 
 fn parse_clock_start(raw: Option<&str>) -> Option<(TimeOfDay, f64)> {
@@ -390,6 +513,76 @@ fn advance_env_clock(clock: &mut GameClock, env_objects: &mut EnvObjects, dt: f6
     }
 }
 
+fn resolve_classic_worn_equipment_with(
+    resolver: &HeroEquipmentResolver,
+    colors: &LegacyColorTable,
+    class_id: u8,
+    items: &[(u8, String)],
+) -> (String, Vec<(Component, String)>) {
+    let mut head: Option<EquippedItem> = None;
+    let mut torso: Option<EquippedItem> = None;
+    let mut rarm_main: Option<EquippedItem> = None;
+    let mut larm_main: Option<EquippedItem> = None;
+    let mut rarm_alt: Option<EquippedItem> = None;
+    let mut larm_alt: Option<EquippedItem> = None;
+
+    for (body_loc, code) in items {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match *body_loc {
+            1 => head = Some(EquippedItem::new(EquipSlot::Head, trimmed)),
+            3 => torso = Some(EquippedItem::new(EquipSlot::Torso, trimmed)),
+            4 => rarm_main = Some(EquippedItem::new(EquipSlot::RightArm, trimmed)),
+            5 => larm_main = Some(EquippedItem::new(EquipSlot::LeftArm, trimmed)),
+            11 => rarm_alt = Some(EquippedItem::new(EquipSlot::RightArm, trimmed)),
+            12 => larm_alt = Some(EquippedItem::new(EquipSlot::LeftArm, trimmed)),
+            _ => {}
+        }
+    }
+
+    let (rarm, larm) = if rarm_main.is_some() || larm_main.is_some() {
+        (rarm_main, larm_main)
+    } else {
+        (rarm_alt, larm_alt)
+    };
+
+    let equipped: Vec<EquippedItem> = [head, torso, rarm, larm].into_iter().flatten().collect();
+    if equipped.is_empty() {
+        return ("hth".to_owned(), Vec::new());
+    }
+    let hero_class =
+        ClassicHeroClass::from_class_id(class_id).unwrap_or(ClassicHeroClass::Necromancer);
+    let resolved = resolver.resolve_hero(hero_class, &equipped, colors, None, None);
+    let has_torso = equipped
+        .iter()
+        .any(|e| e.slot == EquipSlot::Torso && resolver.item(&e.code).is_some());
+    let has_non_circlet_head = equipped.iter().any(|e| {
+        e.slot == EquipSlot::Head
+            && resolver.item(&e.code).is_some_and(|row| {
+                !resolver.is_type(&row.item_type, "circ")
+                    && !row.item_type.eq_ignore_ascii_case("circ")
+            })
+    });
+    let components = resolved
+        .components
+        .into_iter()
+        .filter(|c| match c.component {
+            Component::Ra
+            | Component::La
+            | Component::Tr
+            | Component::Lg
+            | Component::S1
+            | Component::S2 => has_torso,
+            Component::Hd => has_non_circlet_head,
+            _ => true,
+        })
+        .map(|c| (c.component, c.code))
+        .collect();
+    (resolved.weapon_class, components)
+}
+
 struct LegacyPresentationState {
     renderer: LegacyRenderer,
     emulation: LegacyEmulation,
@@ -451,10 +644,23 @@ pub struct LegacyWorldView {
     gamefiles: &'static GameFiles,
     cache: Arc<LegacyAssetCache>,
     tables: ClassicTables,
+    anim_data: AnimDataTable,
+    color_table: LegacyColorTable,
+    state_colors: StateColorTable,
+    equip_resolver: HeroEquipmentResolver,
+    colour_tables: Option<ColourTables>,
+    overlay_resolver: Option<LegacyOverlayResolver>,
+    missile_table: LegacyMissileTable,
+    skill_cast_table: LegacySkillCastTable,
+    missile_sim: LegacyMissileSim,
+    missile_sprites: LegacyMissileSpriteCache,
+    active_cast_overlays: Vec<ActiveCastOverlay>,
+    last_sim_time_s: Option<f32>,
+    warlock_notice_logged: bool,
     dt1_libraries: HashMap<(u32, u32), Arc<Dt1Library>>,
-    composites: HashMap<CompositeCacheKey, Option<(CompositeActor, String)>>,
+    composites: HashMap<CompositeGeomKey, Option<CachedComposite>>,
+    palshifts: HashMap<String, Option<Arc<PalShift>>>,
     sprites: HashMap<String, Option<CachedSprite>>,
-    item_palshifts: HashMap<(u8, u8), Arc<PalShift>>,
     tile_map: LegacyTileMap,
     preset_lights: Vec<LegacyLight>,
     preset_ambient_objects: Vec<PresetAmbientObject>,
@@ -475,20 +681,49 @@ impl LegacyWorldView {
     pub fn open(options: &LegacyVideoOptions) -> Result<Self, String> {
         let gf = gamefiles::active()
             .or_else(|| gamefiles::init_from_env().ok().flatten())
-            .ok_or_else(|| "D2R game files are not initialized for legacy 2D rendering".to_owned())?;
-        let tables = ClassicTables::load(gf);
+            .ok_or_else(|| {
+                "D2R game files are not initialized for legacy 2D rendering".to_owned()
+            })?;
+        let cache = Arc::new(LegacyAssetCache::new());
+        let anim_data = AnimDataTable::load_from_gamefiles(gf).unwrap_or_default();
+        let color_table = LegacyColorTable::load_from_gamefiles(&cache, gf)
+            .unwrap_or_else(|_| LegacyColorTable::synthetic());
+        let tables = ClassicTables::load(gf, &color_table);
+        let state_colors = StateColorTable::load_from_gamefiles(gf).unwrap_or_default();
+        let equip_resolver = HeroEquipmentResolver::load_from_gamefiles(gf).unwrap_or_default();
+        let mut gf_src = GameFilesSource(gf);
+        let colour_tables = ColourTables::load(&mut gf_src).ok();
+        let overlay_resolver =
+            LegacyOverlayResolver::from_game_files_with_cache(gf, Arc::clone(&cache)).ok();
+        let missile_table = LegacyMissileTable::from_game_files(gf).unwrap_or_default();
+        let skill_cast_table = LegacySkillCastTable::from_game_files(gf).unwrap_or_default();
+        let missile_sprites = LegacyMissileSpriteCache::with_asset_cache(Arc::clone(&cache));
         let presentation = LegacyPresentationState::from_options(options);
         let clock_start = clock_start_from_env();
         let env_clock = campfire::start_clock(clock_start);
         let env_objects = EnvObjects::new(clock_start);
+
         Ok(Self {
             gamefiles: gf,
-            cache: Arc::new(LegacyAssetCache::new()),
+            cache,
             tables,
+            anim_data,
+            color_table,
+            state_colors,
+            equip_resolver,
+            colour_tables,
+            overlay_resolver,
+            missile_table,
+            skill_cast_table,
+            missile_sim: LegacyMissileSim::default(),
+            missile_sprites,
+            active_cast_overlays: Vec::new(),
+            last_sim_time_s: None,
+            warlock_notice_logged: false,
             dt1_libraries: HashMap::new(),
             composites: HashMap::new(),
+            palshifts: HashMap::new(),
             sprites: HashMap::new(),
-            item_palshifts: HashMap::new(),
             tile_map: LegacyTileMap::new(),
             preset_lights: Vec::new(),
             preset_ambient_objects: Vec::new(),
@@ -525,6 +760,24 @@ impl LegacyWorldView {
         self.presentation.aspect
     }
 
+    /// Resets transient simulation state (active missiles, cast overlays, roof fade) on world reset.
+    pub fn reset_simulation(&mut self) {
+        self.missile_sim.clear();
+        self.active_cast_overlays.clear();
+        self.last_sim_time_s = None;
+        self.presentation.renderer.reset_roof_fade();
+    }
+
+    /// Resolves a worn [`ColourItem`] into its classic `colors.txt` code (e.g. `"cblu"`, `"cred"`).
+    pub fn resolve_worn_color_code(&self, item: &ColourItem) -> Option<String> {
+        let tables = self.colour_tables.as_ref()?;
+        let (_class, color_idx, _step) = tables.selector(item)?;
+        self.color_table
+            .color_code(color_idx as u8)
+            .map(str::to_owned)
+            .or_else(|| Some(color_idx.to_string()))
+    }
+
     /// Returns the most recently presented [`LegacyViewport`] for interactive 2D cursor picking.
     pub fn last_viewport(&self) -> Option<LegacyViewport> {
         self.last_viewport
@@ -542,7 +795,40 @@ impl LegacyWorldView {
 
     /// Resolves a skill id to its primary classic missile id from `skills.txt` / `missiles.txt`.
     pub fn missile_for_skill(&self, skill_id: u16) -> Option<u16> {
-        self.tables.skills_missile.get(&skill_id).copied()
+        let skill = self.skill_cast_table.get_by_id(skill_id)?;
+        let name = skill.primary_missile_name()?;
+        self.missile_table.id_by_name(name)
+    }
+
+    /// Injects a live skill cast into `LegacyMissileSim` and queues its one-shot cast overlay.
+    pub fn cast_skill(&mut self, event: LegacySkillCastEvent, now_s: f32) {
+        self.missile_sim.cast_skill(
+            &self.skill_cast_table,
+            &self.missile_table,
+            SkillCastRequest {
+                skill_id: event.skill_id,
+                caster_subtile: event.caster_subtile,
+                target_subtile: event.target_subtile,
+                skill_level: event.skill_level.max(1),
+                dir64: event.dir64,
+            },
+        );
+        let dir64 = event.dir64.unwrap_or_else(|| {
+            d2r_legacy::cof::delta_to_dir64(
+                event.target_subtile[0] - event.caster_subtile[0],
+                event.target_subtile[1] - event.caster_subtile[1],
+            )
+        });
+        self.active_cast_overlays.push(ActiveCastOverlay {
+            skill_id: u32::from(event.skill_id),
+            subtile: event.caster_subtile,
+            dir64,
+            started_s: now_s,
+            seed: event.seed,
+        });
+        if self.active_cast_overlays.len() > 64 {
+            self.active_cast_overlays.remove(0);
+        }
     }
 
     /// Resolves equipped `(body_loc, item_code)` pairs into classic `(weapon_class, component_codes)`.
@@ -551,24 +837,22 @@ impl LegacyWorldView {
         class_id: u8,
         items: &[(u8, String)],
     ) -> (String, Vec<(Component, String)>) {
-        self.tables.resolve_classic_worn_equipment(class_id, items)
+        resolve_classic_worn_equipment_with(&self.equip_resolver, &self.color_table, class_id, items)
     }
 
     /// Resolves a `colors.txt` code (e.g. `"cred"`, `"dpur"`) to its classic `0..=20` index.
     pub fn color_index(&self, code: &str) -> Option<u8> {
-        self.tables.color_index(code)
+        self.color_table.color_index(code)
     }
 
     /// Computes the playback duration in seconds for a classic `overlay.txt` id, if its sprite exists.
     pub fn overlay_duration_s(&mut self, overlay_id: u32) -> Option<f32> {
-        let def = self.tables.overlays.get(&overlay_id)?.clone();
-        let sprite = self.resolve_overlay_sprite(&def.filename)?;
-        let fpd = match sprite {
-            CachedSprite::Dcc(dcc) => dcc.frames_per_direction as usize,
-            CachedSprite::Dc6(dc6) => dc6.frames_per_direction as usize,
-        }
-        .max(1);
-        (def.fps > 0.0).then_some(fpd as f32 / def.fps)
+        let resolver = self.overlay_resolver.as_ref()?;
+        let def = resolver.overlays().by_id(overlay_id)?;
+        let sprite = resolver.load_overlay_sprite(self.gamefiles, def).ok()??;
+        let fpd = sprite.frames_per_direction().max(1);
+        let fps = def.fps();
+        (fps > 0.0).then_some(fpd as f32 / fps)
     }
 
     /// Number of tiles currently indexed in the spatially-chunked tile map.
@@ -576,43 +860,43 @@ impl LegacyWorldView {
         self.tile_map.tile_count()
     }
 
+    /// Number of active simulated missiles currently alive in `LegacyMissileSim`.
+    pub fn active_missile_count(&self) -> usize {
+        self.missile_sim.active_count()
+    }
+
+    /// Current indoor roof cluster opacity (`0.0` = hidden, `1.0` = opaque).
+    pub fn roof_fade_alpha(&self) -> f32 {
+        self.presentation.renderer.roof_fade_alpha()
+    }
+
     fn resolve_anim_timing(&self, cof_key: &str, cof: &Cof) -> (f32, usize) {
-        resolve_anim_timing_from(&self.tables.animdata, cof_key, cof)
+        resolve_anim_timing_from(&self.anim_data, cof_key, cof)
     }
 
-    fn resolve_item_color_map(&self, pl2: &Pl2, color_idx: u8) -> Option<[u8; 256]> {
-        let idx = usize::from(color_idx);
-        self.tables
-            .item_colormaps
-            .as_ref()
-            .and_then(|table| table.get(idx))
-            .or_else(|| pl2.item_transform_map(idx))
-            .copied()
-    }
-
-    fn apply_component_colors(
-        &mut self,
-        comp: &mut CompositeActor,
-        act: u8,
+    fn resolve_item_color_map(
+        &self,
         pl2: &Pl2,
-        colors: &[(Component, u8)],
-    ) {
-        let act_clamped = act.min(4);
-        for &(slot, color_idx) in colors {
-            let key = (act_clamped, color_idx);
-            let ps = if let Some(existing) = self.item_palshifts.get(&key) {
-                Arc::clone(existing)
-            } else if let Some(table) = self.resolve_item_color_map(pl2, color_idx) {
-                let arc = Arc::new(PalShift {
-                    tables: vec![table],
-                });
-                self.item_palshifts.insert(key, Arc::clone(&arc));
-                arc
-            } else {
-                continue;
-            };
-            comp.set_layer_palshift(slot, ps, 0);
+        item_code: Option<&str>,
+        color_idx: u8,
+    ) -> Option<[u8; 256]> {
+        let lookup_tc = |tc: u8| -> Option<[u8; 256]> {
+            if tc == 0 {
+                return None;
+            }
+            let ps = self.color_table.item_palshift_by_index(tc, color_idx)?;
+            ps.palshift.tables.get(ps.table_index).copied()
+        };
+        if let Some(code) = item_code {
+            if let Some(row) = self.equip_resolver.item(code) {
+                if let Some(tbl) = lookup_tc(row.inv_trans).or_else(|| lookup_tc(row.transform)) {
+                    return Some(tbl);
+                }
+            }
         }
+        lookup_tc(2)
+            .or_else(|| lookup_tc(7))
+            .or_else(|| pl2.item_transform_map(usize::from(color_idx)).copied())
     }
 
     fn ensure_act_palette(&mut self, act: u8) -> Result<Arc<Pl2>, String> {
@@ -630,6 +914,23 @@ impl LegacyWorldView {
         self.loaded_act = Some(act_clamped);
         self.pl2 = Some(Arc::clone(&pl2));
         Ok(pl2)
+    }
+
+    fn load_palshift_cached(&mut self, path: &str) -> Option<Arc<PalShift>> {
+        let key = path.to_ascii_lowercase();
+        if let Some(existing) = self.palshifts.get(&key) {
+            return existing.clone();
+        }
+        let loaded = if self.cache.is_known_missing(&key) {
+            None
+        } else if !self.gamefiles.contains(&key) {
+            self.cache.mark_missing(&key);
+            None
+        } else {
+            self.cache.load_palshift(self.gamefiles, &key).ok()
+        };
+        self.palshifts.insert(key, loaded.clone());
+        loaded
     }
 
     fn dt1_library(&mut self, level_type: u32, dt1_mask: u32) -> Arc<Dt1Library> {
@@ -679,6 +980,7 @@ impl LegacyWorldView {
         self.tile_map.clear();
         self.preset_lights.clear();
         self.preset_ambient_objects.clear();
+        self.presentation.renderer.reset_roof_fade();
 
         let origin = plan.origin_tiles;
         let default_ltype = plan
@@ -714,7 +1016,11 @@ impl LegacyWorldView {
             let Some(entry) = self.tables.lvlprest.get(&def).cloned() else {
                 continue;
             };
-            let Some(ds1_path) = entry.files.get(usize::from(piece.file)).and_then(|o| o.clone()) else {
+            let Some(ds1_path) = entry
+                .files
+                .get(usize::from(piece.file))
+                .and_then(|o| o.clone())
+            else {
                 continue;
             };
             if self.cache.is_known_missing(&ds1_path) {
@@ -810,13 +1116,13 @@ impl LegacyWorldView {
             }
             let light_d = obj_def.light_diameter_for_mode(0);
             if light_d > 0.0 {
-                self.preset_lights.push(LegacyLight {
-                    world_x: act_sx,
-                    world_y: act_sy,
-                    radius_subtiles: (light_d * 0.9).clamp(6.0, 24.0),
-                    intensity: 0.95,
-                    tint_rgb: obj_def.light_rgb,
-                });
+                self.preset_lights.push(LegacyLight::colored(
+                    act_sx,
+                    act_sy,
+                    (light_d * 0.9).clamp(6.0, 24.0),
+                    0.95,
+                    obj_def.light_rgb,
+                ));
             }
         }
 
@@ -833,16 +1139,15 @@ impl LegacyWorldView {
         );
     }
 
-    fn load_composite_cached(
+    fn load_composite_geom_cached(
         &mut self,
         category: &'static str,
         token: &str,
         mode: &str,
         weapon_class: &str,
         equipment: &[(Component, String)],
-        palshift: Option<usize>,
         exact_only: bool,
-    ) -> Option<(CompositeActor, String)> {
+    ) -> Option<CachedComposite> {
         let mut equip_sig = String::new();
         for (c, code) in equipment {
             equip_sig.push_str(c.code());
@@ -850,50 +1155,47 @@ impl LegacyWorldView {
             equip_sig.push_str(code);
             equip_sig.push(';');
         }
-        let key = CompositeCacheKey {
+        let key = CompositeGeomKey {
             category,
             token: token.to_ascii_lowercase(),
             mode: mode.to_ascii_lowercase(),
             weapon_class: weapon_class.to_ascii_lowercase(),
             equip_sig,
-            palshift,
             exact_only,
         };
         if let Some(cached) = self.composites.get(&key) {
             return cached.clone();
         }
-        let loaded = self.load_composite_uncached(
+        let loaded = self.load_composite_geom_uncached(
             category,
             &key.token,
             &key.mode,
             &key.weapon_class,
             equipment,
-            palshift,
             exact_only,
         );
         self.composites.insert(key, loaded.clone());
         loaded
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn load_composite_uncached(
+    fn load_composite_geom_uncached(
         &self,
         category: &str,
         token: &str,
         mode: &str,
         weapon_class: &str,
         equipment: &[(Component, String)],
-        palshift: Option<usize>,
         exact_only: bool,
-    ) -> Option<(CompositeActor, String)> {
-        let all_candidates: [(&str, &str); 5] = [
+    ) -> Option<CachedComposite> {
+        let all_candidates: [(&str, &str); 6] = [
             (mode, weapon_class),
             (mode, "hth"),
             ("nu", weapon_class),
             ("nu", "hth"),
+            ("tn", weapon_class),
             ("tn", "hth"),
         ];
-        let candidates = if exact_only {
+        let candidates: &[(&str, &str)] = if exact_only {
             &all_candidates[..1]
         } else {
             &all_candidates[..]
@@ -914,43 +1216,62 @@ impl LegacyWorldView {
             }
         }
         let (cof, md, wc) = resolved?;
-        let cof_key = format!("{token}{md}{wc}");
         let mut actor = CompositeActor::new(Arc::clone(&cof));
 
         for layer in &cof.layers {
             let requested = equipment
                 .iter()
                 .find(|(c, _)| *c == layer.component)
-                .map(|(_, code)| code.as_str())
-                .unwrap_or("lit");
+                .map(|(_, code)| code.as_str());
+            if matches!(requested, Some("")) {
+                continue;
+            }
+            let req_code = requested.unwrap_or("lit");
             let comp_code = layer.component.code();
             let layer_wc = if layer.weapon_class.is_empty() {
                 wc
             } else {
                 layer.weapon_class.as_str()
             };
-            let try_codes: [&str; 2] = if requested.eq_ignore_ascii_case("lit") {
+            let try_codes: [&str; 2] = if req_code.eq_ignore_ascii_case("lit") {
                 ["lit", ""]
             } else {
-                [requested, "lit"]
+                [req_code, "lit"]
             };
             for equip_code in try_codes {
                 if equip_code.is_empty() {
                     continue;
                 }
-                let dcc_path = format!(
-                    "data/global/{category}/{token}/{comp_code}/{token}{comp_code}{equip_code}{md}{layer_wc}.dcc"
+                let stem = format!(
+                    "data/global/{category}/{token}/{comp_code}/{token}{comp_code}{equip_code}{md}{layer_wc}"
                 );
-                if self.cache.is_known_missing(&dcc_path) {
-                    continue;
+                let dcc_path = format!("{stem}.dcc");
+                if !self.cache.is_known_missing(&dcc_path) {
+                    if self.gamefiles.contains(&dcc_path) {
+                        if let Ok(dcc) = self.cache.load_dcc(self.gamefiles, &dcc_path) {
+                            actor.set_component(layer.component, dcc);
+                            break;
+                        }
+                    } else {
+                        self.cache.mark_missing(&dcc_path);
+                    }
                 }
-                if !self.gamefiles.contains(&dcc_path) {
-                    self.cache.mark_missing(&dcc_path);
-                    continue;
-                }
-                if let Ok(dcc) = self.cache.load_dcc(self.gamefiles, &dcc_path) {
-                    actor.set_component(layer.component, dcc);
-                    break;
+                // Classic bosses/monsters (e.g. Mephisto `mp`, Diablo `di` death `dt`) author layers as `.dc6`.
+                let dc6_path = format!("{stem}.dc6");
+                if !self.cache.is_known_missing(&dc6_path) {
+                    if let Some(cached_dcc) = self.cache.get_dcc(&dc6_path) {
+                        actor.set_component(layer.component, cached_dcc);
+                        break;
+                    }
+                    if self.gamefiles.contains(&dc6_path) {
+                        if let Ok(dc6) = self.cache.load_dc6(self.gamefiles, &dc6_path) {
+                            let converted = self.cache.insert_dcc(&dc6_path, dc6_to_dcc(&dc6));
+                            actor.set_component(layer.component, converted);
+                            break;
+                        }
+                    } else {
+                        self.cache.mark_missing(&dc6_path);
+                    }
                 }
             }
         }
@@ -959,19 +1280,41 @@ impl LegacyWorldView {
             return None;
         }
 
-        if let Some(table_index) = palshift {
-            let ps_path = format!("data/global/{category}/{token}/cof/palshift.dat");
-            if !self.cache.is_known_missing(&ps_path) {
-                if self.gamefiles.contains(&ps_path) {
-                    if let Ok(ps) = self.cache.load_palshift(self.gamefiles, &ps_path) {
-                        actor.set_default_palshift(ps, table_index);
-                    }
-                } else {
-                    self.cache.mark_missing(&ps_path);
-                }
+        Some(CachedComposite {
+            actor,
+            loaded_mode: md.to_owned(),
+            loaded_wc: wc.to_owned(),
+        })
+    }
+
+    fn build_actor_from_plan(
+        &mut self,
+        plan: &ResolvedActorPlan,
+        mode: &str,
+    ) -> Option<(CompositeActor, String, String)> {
+        let equip_pairs: Vec<(Component, String)> = plan
+            .components
+            .iter()
+            .map(|c| (c.component, c.code.clone()))
+            .collect();
+        let cached = self.load_composite_geom_cached(
+            plan.category,
+            &plan.token,
+            mode,
+            &plan.weapon_class,
+            &equip_pairs,
+            false,
+        )?;
+        let mut actor = cached.actor;
+        if let Some(ps) = &plan.default_palshift {
+            actor.set_default_palshift(Arc::clone(&ps.palshift), ps.table_index);
+        }
+        for comp in &plan.components {
+            if let Some(ps) = &comp.palshift {
+                actor.set_layer_palshift(comp.component, Arc::clone(&ps.palshift), ps.table_index);
             }
         }
-        Some((actor, cof_key))
+        Some((actor, cached.loaded_mode, cached.loaded_wc))
     }
 
     fn load_sprite_cached(&mut self, path: &str) -> Option<CachedSprite> {
@@ -985,9 +1328,15 @@ impl LegacyWorldView {
             self.cache.mark_missing(&key);
             None
         } else if key.ends_with(".dcc") {
-            self.cache.load_dcc(self.gamefiles, &key).ok().map(CachedSprite::Dcc)
+            self.cache
+                .load_dcc(self.gamefiles, &key)
+                .ok()
+                .map(CachedSprite::Dcc)
         } else {
-            self.cache.load_dc6(self.gamefiles, &key).ok().map(CachedSprite::Dc6)
+            self.cache
+                .load_dc6(self.gamefiles, &key)
+                .ok()
+                .map(CachedSprite::Dc6)
         };
         self.sprites.insert(key, result.clone());
         result
@@ -1005,7 +1354,8 @@ impl LegacyWorldView {
             LegacyBlendMode::Opaque
         };
         for comp in ["tr", "s1", "s2", "s3", "s4", "s5"] {
-            let dcc_path = format!("data/global/objects/{token}/{comp}/{token}{comp}lit{md}hth.dcc");
+            let dcc_path =
+                format!("data/global/objects/{token}/{comp}/{token}{comp}lit{md}hth.dcc");
             if let Some(CachedSprite::Dcc(dcc)) = self.load_sprite_cached(&dcc_path) {
                 return Some(LegacyActorSprite::Dcc {
                     sprite: dcc,
@@ -1015,7 +1365,8 @@ impl LegacyWorldView {
                     blend,
                 });
             }
-            let dc6_path = format!("data/global/objects/{token}/{comp}/{token}{comp}lit{md}hth.dc6");
+            let dc6_path =
+                format!("data/global/objects/{token}/{comp}/{token}{comp}lit{md}hth.dc6");
             if let Some(CachedSprite::Dc6(dc6)) = self.load_sprite_cached(&dc6_path) {
                 return Some(LegacyActorSprite::Dc6 {
                     sprite: dc6,
@@ -1039,12 +1390,13 @@ impl LegacyWorldView {
             return None;
         }
         let md = object_mode_code(mode);
-        if let Some((comp, cof_key)) =
-            self.load_composite_cached("objects", token, md, "hth", &[], None, true)
+        if let Some(cached) =
+            self.load_composite_geom_cached("objects", token, md, "hth", &[], true)
         {
+            let cof_key = format!("{token}{}{}", cached.loaded_mode, cached.loaded_wc);
             return Some((
                 LegacyActorSprite::Composite {
-                    actor: comp,
+                    actor: cached.actor,
                     direction: 0,
                     frame: 0,
                 },
@@ -1058,12 +1410,13 @@ impl LegacyWorldView {
             if fallback_md == md {
                 continue;
             }
-            if let Some((comp, cof_key)) =
-                self.load_composite_cached("objects", token, fallback_md, "hth", &[], None, true)
+            if let Some(cached) =
+                self.load_composite_geom_cached("objects", token, fallback_md, "hth", &[], true)
             {
+                let cof_key = format!("{token}{}{}", cached.loaded_mode, cached.loaded_wc);
                 return Some((
                     LegacyActorSprite::Composite {
-                        actor: comp,
+                        actor: cached.actor,
                         direction: 0,
                         frame: 0,
                     },
@@ -1080,30 +1433,6 @@ impl LegacyWorldView {
             }
         }
         None
-    }
-
-    fn resolve_overlay_sprite(&mut self, filename: &str) -> Option<CachedSprite> {
-        if filename.is_empty() {
-            return None;
-        }
-        let dcc_path = format!("data/global/overlays/{filename}.dcc");
-        if let Some(s) = self.load_sprite_cached(&dcc_path) {
-            return Some(s);
-        }
-        let dc6_path = format!("data/global/overlays/{filename}.dc6");
-        self.load_sprite_cached(&dc6_path)
-    }
-
-    fn resolve_missile_sprite(&mut self, cel_file: &str) -> Option<CachedSprite> {
-        if cel_file.is_empty() {
-            return None;
-        }
-        let dcc_path = format!("data/global/missiles/{cel_file}.dcc");
-        if let Some(s) = self.load_sprite_cached(&dcc_path) {
-            return Some(s);
-        }
-        let dc6_path = format!("data/global/missiles/{cel_file}.dc6");
-        self.load_sprite_cached(&dc6_path)
     }
 
     fn resolve_ground_item_sprite(
@@ -1157,7 +1486,176 @@ impl LegacyWorldView {
         (dc6, color_idx)
     }
 
-    /// Renders one complete classic 2D frame on CPU and presents it onto `swap` via [`LegacyBlitPass`].
+    #[allow(clippy::too_many_arguments)]
+    fn advance_unit_frame(
+        &self,
+        token: &str,
+        loaded_md: &str,
+        loaded_wc: &str,
+        cof_fps: f32,
+        fpd: usize,
+        elapsed_s: f32,
+        rate_pct: u32,
+        looping: bool,
+    ) -> usize {
+        if fpd <= 1 {
+            return 0;
+        }
+        if let Some(rec) = self.anim_data.get_unit(token, loaded_md, loaded_wc) {
+            let raw = if rate_pct != 100 && rate_pct > 0 {
+                rec.advance_frame_with_rate(elapsed_s, rate_pct, looping)
+            } else {
+                rec.advance_frame(elapsed_s, looping)
+            };
+            return if looping {
+                raw % fpd
+            } else {
+                raw.min(fpd - 1)
+            };
+        }
+        let scale = if rate_pct > 0 {
+            (rate_pct as f32) / 100.0
+        } else {
+            1.0
+        };
+        let step = (elapsed_s.max(0.0) * cof_fps * scale).floor() as usize;
+        if looping {
+            step % fpd
+        } else {
+            step.min(fpd - 1)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_state_overlays(
+        &self,
+        active_states: &[u32],
+        subtile: [f32; 2],
+        dir64: u8,
+        seed: u64,
+        time_s: f32,
+        overlays: &mut Vec<LegacyOverlaySprite>,
+        lights: &mut Vec<LegacyLight>,
+    ) {
+        if active_states.is_empty() {
+            return;
+        }
+        let Some(resolver) = self.overlay_resolver.as_ref() else {
+            return;
+        };
+        let Ok(calls) = resolver.resolve_active_states(
+            self.gamefiles,
+            active_states,
+            time_s,
+            dir64,
+            seed,
+        ) else {
+            return;
+        };
+        push_overlay_draw_calls(calls, subtile, overlays, lights);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_player_plan(
+        &mut self,
+        class: u8,
+        equipped: &[EquippedItem],
+        manual_wc: &str,
+        manual_equip: &[(Component, String)],
+        manual_colors: &[(Component, u8)],
+        active_states: &[u32],
+        alive: bool,
+        pl2: &Pl2,
+    ) -> ResolvedActorPlan {
+        let hero_class = match ClassicHeroClass::from_class_id(class) {
+            Some(c) => c,
+            None => {
+                if !self.warlock_notice_logged {
+                    eprintln!(
+                        "d2r-legacy: class id {class} has no classic 2D assets; rendering with classic Necromancer fallback"
+                    );
+                    self.warlock_notice_logged = true;
+                }
+                ClassicHeroClass::Necromancer
+            }
+        };
+        let unit_tint = UnitVisualTint::from_state_ids(
+            pl2,
+            &self.state_colors,
+            &self.color_table,
+            active_states,
+            alive,
+        );
+        if !equipped.is_empty() {
+            return self.equip_resolver.resolve_hero_plan(
+                hero_class,
+                equipped,
+                &self.color_table,
+                Some(pl2),
+                Some(&unit_tint),
+            );
+        }
+        let mut plan = self.equip_resolver.resolve_hero_plan(
+            hero_class,
+            &[],
+            &self.color_table,
+            Some(pl2),
+            Some(&unit_tint),
+        );
+        if !manual_wc.is_empty() {
+            plan.weapon_class = manual_wc.to_ascii_lowercase();
+        } else if manual_equip.is_empty() {
+            let (def_wc, def_eq) = hero_default_weapon(class);
+            plan.weapon_class = def_wc.to_owned();
+            for &(comp, code) in def_eq {
+                if let Some(existing) = plan.components.iter_mut().find(|c| c.component == comp) {
+                    existing.code = code.to_owned();
+                } else {
+                    plan.components.push(d2r_legacy::tints::ResolvedComponent {
+                        component: comp,
+                        code: code.to_owned(),
+                        palshift: unit_tint.palshift.clone(),
+                        ethereal: false,
+                    });
+                }
+            }
+        }
+        for (comp, code) in manual_equip {
+            if let Some(existing) = plan.components.iter_mut().find(|c| c.component == *comp) {
+                existing.code = code.to_ascii_lowercase();
+            } else {
+                plan.components.push(d2r_legacy::tints::ResolvedComponent {
+                    component: *comp,
+                    code: code.to_ascii_lowercase(),
+                    palshift: unit_tint.palshift.clone(),
+                    ethereal: false,
+                });
+            }
+        }
+        for &(comp, color_idx) in manual_colors {
+            let Some(table) = self.resolve_item_color_map(pl2, None, color_idx) else {
+                continue;
+            };
+            let item_ps = LegacyColorTable::palshift_from_table(table);
+            let composed = LegacyColorTable::compose_layer_palshifts(
+                Some(&item_ps),
+                unit_tint.palshift.as_ref(),
+            );
+            if let Some(existing) = plan.components.iter_mut().find(|c| c.component == comp) {
+                existing.palshift = composed;
+            } else {
+                plan.components.push(d2r_legacy::tints::ResolvedComponent {
+                    component: comp,
+                    code: "lit".to_owned(),
+                    palshift: composed,
+                    ethereal: false,
+                });
+            }
+        }
+        plan
+    }
+
+    /// Renders one classic 2D frame via `LegacyRenderer::render_tile_map` and presents onto `swap`.
     pub fn render_and_present(
         &mut self,
         device: &wgpu::Device,
@@ -1173,6 +1671,17 @@ impl LegacyWorldView {
             advance_env_clock(&mut self.env_clock, &mut self.env_objects, dt);
         }
         let pl2 = self.ensure_act_palette(input.act)?;
+
+        let dt_s = self
+            .last_sim_time_s
+            .map_or(0.0, |prev| (input.time_s - prev).clamp(0.0, 0.25));
+        self.last_sim_time_s = Some(input.time_s);
+        for &cast in &input.skill_casts {
+            self.cast_skill(cast, input.time_s);
+        }
+        if dt_s > 0.0 {
+            self.missile_sim.update(&self.missile_table, dt_s);
+        }
 
         let swap_size = (swap.width(), swap.height());
         let aspect = self.presentation.aspect;
@@ -1203,10 +1712,11 @@ impl LegacyWorldView {
                 + input.ground_items.len()
                 + input.other_players.len(),
         );
-        let mut overlays: Vec<LegacyOverlay> = Vec::with_capacity(input.overlays.len());
-        let mut missiles: Vec<LegacyMissile> = Vec::with_capacity(input.missiles.len() + 8);
+        let mut overlays: Vec<LegacyOverlaySprite> = Vec::with_capacity(input.overlays.len() + 32);
+        let mut missiles: Vec<LegacyMissile> =
+            Vec::with_capacity(input.missiles.len() + self.missile_sim.active_count() + 8);
         let mut lights: Vec<LegacyLight> = Vec::with_capacity(
-            self.preset_lights.len() + self.preset_ambient_objects.len() + input.overlays.len() + 8,
+            self.preset_lights.len() + self.preset_ambient_objects.len() + input.overlays.len() + 24,
         );
         lights.extend_from_slice(&self.preset_lights);
 
@@ -1221,76 +1731,128 @@ impl LegacyWorldView {
         let mut hero_pos = None;
         if let Some(hero) = &input.hero {
             hero_pos = Some((hero.subtile[0], hero.subtile[1]));
-            lights.push(LegacyLight {
-                world_x: hero.subtile[0],
-                world_y: hero.subtile[1],
-                radius_subtiles: 15.0,
-                intensity: 0.85,
-                tint_rgb: [1.03, 1.02, 1.00],
-            });
-            let tok = hero_class_token(hero.class);
-            let (def_wc, def_eq) = hero_default_weapon(hero.class);
-            let use_defaults = hero.weapon_class.is_empty() && hero.equipment.is_empty();
-            let wc = if hero.weapon_class.is_empty() {
-                def_wc
-            } else {
-                hero.weapon_class.as_str()
-            };
-            let equip_owned: Vec<(Component, String)>;
-            let equip: &[(Component, String)] = if use_defaults {
-                equip_owned = def_eq.iter().map(|&(c, s)| (c, s.to_owned())).collect();
-                &equip_owned
-            } else {
-                &hero.equipment
-            };
-            if let Some((mut comp, cof_key)) =
-                self.load_composite_cached("chars", tok, hero.mode.code(), wc, equip, None, false)
-            {
-                if !hero.component_colors.is_empty() {
-                    self.apply_component_colors(&mut comp, input.act, &pl2, &hero.component_colors);
+            lights.push(LegacyLight::colored(
+                hero.subtile[0],
+                hero.subtile[1],
+                15.0,
+                0.85,
+                [1.0, 0.99, 0.96],
+            ));
+            let alive = hero.mode.is_alive();
+            let plan = self.resolve_player_plan(
+                hero.class,
+                &hero.equipped,
+                &hero.weapon_class,
+                &hero.equipment,
+                &hero.component_colors,
+                &hero.active_states,
+                alive,
+                &pl2,
+            );
+            let (mode_code, forced_frame) = match hero.mode {
+                LegacyHeroMode::Death => {
+                    let c = resolve_corpse_animation(
+                        &self.anim_data,
+                        &plan.token,
+                        &plan.weapon_class,
+                        plan.has_dead_mode,
+                        hero.anim_time_s,
+                    );
+                    (c.mode(), Some(c.frame()))
                 }
+                LegacyHeroMode::Dead => (plan.corpse_mode(), Some(0)),
+                other => (other.code(), None),
+            };
+            if let Some((comp, loaded_md, loaded_wc)) = self.build_actor_from_plan(&plan, mode_code)
+            {
                 let dir = classic_dir_to_dcc(hero.dir64, comp.cof.directions);
-                let (fps, fpd) = self.resolve_anim_timing(&cof_key, &comp.cof);
-                let frame = advance_hero_frame(hero.mode, hero.anim_time_s, fps, fpd);
-                let mut actor = LegacyActor::new(
-                    hero.subtile[0],
-                    hero.subtile[1],
-                    LegacyActorSprite::Composite {
-                        actor: comp,
-                        direction: dir,
-                        frame,
-                    },
-                );
-                actor.cast_shadow = !matches!(hero.mode, LegacyHeroMode::Dead);
-                actors.push(actor);
+                let fpd = comp.cof.frames_per_direction.max(1);
+                let frame = match forced_frame {
+                    Some(f) => f.min(fpd - 1),
+                    None => self.advance_unit_frame(
+                        &plan.token,
+                        &loaded_md,
+                        &loaded_wc,
+                        comp.cof.fps(),
+                        fpd,
+                        hero.anim_time_s,
+                        hero.anim_rate_pct,
+                        hero.mode.is_looping(),
+                    ),
+                };
+                let sprite = LegacyActorSprite::Composite {
+                    actor: comp,
+                    direction: dir,
+                    frame,
+                };
+                if let Some(blend) = plan.blend_override {
+                    overlays.push(LegacyOverlaySprite {
+                        pre_draw: false,
+                        subtile: hero.subtile,
+                        pixel_offset: [0, 0],
+                        sprite,
+                        blend,
+                    });
+                } else {
+                    let mut actor = LegacyActor::new(hero.subtile[0], hero.subtile[1], sprite);
+                    actor.cast_shadow = plan.cast_shadow && alive;
+                    actors.push(actor);
+                }
             }
+            self.push_state_overlays(
+                &hero.active_states,
+                hero.subtile,
+                hero.dir64,
+                u64::from(hero.player_id),
+                input.time_s,
+                &mut overlays,
+                &mut lights,
+            );
         }
 
         for peer in &input.other_players {
-            let tok = hero_class_token(peer.class);
-            let (def_wc, def_eq) = hero_default_weapon(peer.class);
-            let use_defaults = peer.weapon_class.is_empty() && peer.equipment.is_empty();
-            let wc = if peer.weapon_class.is_empty() {
-                def_wc
-            } else {
-                peer.weapon_class.as_str()
-            };
-            let equip_owned: Vec<(Component, String)>;
-            let equip: &[(Component, String)] = if use_defaults {
-                equip_owned = def_eq.iter().map(|&(c, s)| (c, s.to_owned())).collect();
-                &equip_owned
-            } else {
-                &peer.equipment
-            };
-            if let Some((mut comp, cof_key)) =
-                self.load_composite_cached("chars", tok, peer.mode.code(), wc, equip, None, false)
-            {
-                if !peer.component_colors.is_empty() {
-                    self.apply_component_colors(&mut comp, input.act, &pl2, &peer.component_colors);
+            let alive = peer.mode.is_alive();
+            let plan = self.resolve_player_plan(
+                peer.class,
+                &peer.equipped,
+                &peer.weapon_class,
+                &peer.equipment,
+                &peer.component_colors,
+                &peer.active_states,
+                alive,
+                &pl2,
+            );
+            let (mode_code, forced_frame) = match peer.mode {
+                LegacyHeroMode::Death => {
+                    let c = resolve_corpse_animation(
+                        &self.anim_data,
+                        &plan.token,
+                        &plan.weapon_class,
+                        plan.has_dead_mode,
+                        peer.anim_time_s,
+                    );
+                    (c.mode(), Some(c.frame()))
                 }
+                LegacyHeroMode::Dead => (plan.corpse_mode(), Some(0)),
+                other => (other.code(), None),
+            };
+            if let Some((comp, loaded_md, loaded_wc)) = self.build_actor_from_plan(&plan, mode_code)
+            {
                 let dir = classic_dir_to_dcc(peer.dir64, comp.cof.directions);
-                let (fps, fpd) = self.resolve_anim_timing(&cof_key, &comp.cof);
-                let frame = advance_hero_frame(peer.mode, peer.anim_time_s, fps, fpd);
+                let fpd = comp.cof.frames_per_direction.max(1);
+                let frame = match forced_frame {
+                    Some(f) => f.min(fpd - 1),
+                    None => self.advance_unit_frame(
+                        &plan.token,
+                        &loaded_md,
+                        &loaded_wc,
+                        comp.cof.fps(),
+                        fpd,
+                        peer.anim_time_s,
+                        peer.anim_rate_pct,
+                        peer.mode.is_looping(),
+                    ),
+                };
                 let sprite = LegacyActorSprite::Composite {
                     actor: comp,
                     direction: dir,
@@ -1302,35 +1864,122 @@ impl LegacyWorldView {
                         viewport.world_box_to_screen(peer.subtile[0], peer.subtile[1], rel),
                     ));
                 }
-                let mut actor = LegacyActor::new(peer.subtile[0], peer.subtile[1], sprite);
-                actor.cast_shadow = !matches!(peer.mode, LegacyHeroMode::Dead);
-                actors.push(actor);
+                if let Some(blend) = plan.blend_override {
+                    overlays.push(LegacyOverlaySprite {
+                        pre_draw: false,
+                        subtile: peer.subtile,
+                        pixel_offset: [0, 0],
+                        sprite,
+                        blend,
+                    });
+                } else {
+                    let mut actor = LegacyActor::new(peer.subtile[0], peer.subtile[1], sprite);
+                    actor.cast_shadow = plan.cast_shadow && alive;
+                    actors.push(actor);
+                }
             }
+            self.push_state_overlays(
+                &peer.active_states,
+                peer.subtile,
+                peer.dir64,
+                u64::from(peer.player_id),
+                input.time_s,
+                &mut overlays,
+                &mut lights,
+            );
         }
 
         for mob in &input.monsters {
-            let Some(def) = self.tables.monsters.get(&mob.class_id).cloned() else {
+            let Some(entry) = mob
+                .monstats_id
+                .as_deref()
+                .and_then(|id| self.equip_resolver.monster_by_id(id))
+                .or_else(|| self.equip_resolver.monster_by_class_id(mob.class_id))
+                .cloned()
+            else {
                 continue;
             };
-            let md = monmode_code(mob.mode);
-            let palshift = effective_monster_palshift(mob.palshift, def.trans_lvl);
-            if let Some((comp, cof_key)) = self.load_composite_cached(
-                "monsters",
-                &def.code,
-                md,
-                &def.base_w,
-                &def.equipment,
-                palshift,
-                false,
-            ) {
-                let dir = classic_dir_to_dcc(mob.dir64, comp.cof.directions);
-                let (fps, fpd) = self.resolve_anim_timing(&cof_key, &comp.cof);
-                let frame = if mob.mode == 12 {
-                    fpd.saturating_sub(1)
-                } else if mob.mode == 0 {
-                    ((mob.anim_time_s.max(0.0) * fps) as usize).min(fpd - 1)
+            let alive = !matches!(mob.mode, 0 | 12);
+            let visual_states = monster_visual_states(
+                &self.state_colors,
+                &mob.active_states,
+                mob.frozen,
+                mob.faded,
+                mob.color_shift,
+                alive,
+            );
+            let ps_path = format!("data/global/monsters/{}/cof/palshift.dat", entry.token);
+            let palshift_dat = self.load_palshift_cached(&ps_path);
+            let Some(mut plan) = self.equip_resolver.resolve_monster(
+                &entry.id,
+                mob.rank,
+                input.difficulty,
+                mob.superunique_key.as_deref(),
+                mob.unit_id,
+                mob.name_seed,
+                mob.ghostly,
+                None,
+                palshift_dat.as_ref(),
+                &self.color_table,
+                &pl2,
+                &visual_states,
+            ) else {
+                continue;
+            };
+            for (comp, code) in &mob.component_overrides {
+                if let Some(slot) = plan.components.iter_mut().find(|c| c.component == *comp) {
+                    slot.code = code.to_ascii_lowercase();
                 } else {
-                    ((mob.anim_time_s.max(0.0) * fps) as usize) % fpd
+                    plan.components.push(d2r_legacy::tints::ResolvedComponent {
+                        component: *comp,
+                        code: code.to_ascii_lowercase(),
+                        palshift: None,
+                        ethereal: plan.blend_override.is_some(),
+                    });
+                }
+            }
+
+            let (mode_code, forced_frame, looping) = match mob.mode {
+                0 => {
+                    let c = resolve_corpse_animation(
+                        &self.anim_data,
+                        &plan.token,
+                        &plan.weapon_class,
+                        plan.has_dead_mode,
+                        mob.anim_time_s,
+                    );
+                    (c.mode(), Some(c.frame()), false)
+                }
+                12 => {
+                    if plan.has_dead_mode {
+                        (d2r_legacy::tints::MODE_DEAD, Some(0), false)
+                    } else {
+                        (d2r_legacy::tints::MODE_DEATH, Some(usize::MAX), false)
+                    }
+                }
+                other => {
+                    let is_loop = matches!(other, 1 | 2 | 15);
+                    (monmode_code(other), None, is_loop)
+                }
+            };
+
+            if let Some((comp, loaded_md, loaded_wc)) = self.build_actor_from_plan(&plan, mode_code)
+            {
+                let dir = classic_dir_to_dcc(mob.dir64, comp.cof.directions);
+                let fpd = comp.cof.frames_per_direction.max(1);
+                let frame = match forced_frame {
+                    Some(usize::MAX) => fpd - 1,
+                    Some(f) => f.min(fpd - 1),
+                    None => self.advance_unit_frame(
+                        &plan.token,
+                        &loaded_md,
+                        &loaded_wc,
+                        comp.cof.fps(),
+                        fpd,
+                        mob.anim_time_s,
+                        100,
+                        looping,
+                    ),
                 };
                 let sprite = LegacyActorSprite::Composite {
                     actor: comp,
@@ -1341,17 +1990,92 @@ impl LegacyWorldView {
                 let rect = viewport.world_box_to_screen(mob.subtile[0], mob.subtile[1], rel);
                 unit_bounds.push((mob.supplier_key, rect));
                 unit_name_anchors.push((mob.supplier_key, [rect[0] + rect[2] * 0.5, rect[1]]));
-                let mut actor = LegacyActor::new(mob.subtile[0], mob.subtile[1], sprite);
-                actor.cast_shadow = mob.mode != 12;
-                actor.selected = mob.selected;
-                actors.push(actor);
+                if let Some(blend) = plan.blend_override {
+                    overlays.push(LegacyOverlaySprite {
+                        pre_draw: false,
+                        subtile: mob.subtile,
+                        pixel_offset: [0, 0],
+                        sprite,
+                        blend,
+                    });
+                } else {
+                    let mut actor = LegacyActor::new(mob.subtile[0], mob.subtile[1], sprite);
+                    actor.cast_shadow = plan.cast_shadow && alive;
+                    actor.selected = mob.selected;
+                    actors.push(actor);
+                }
             }
+            self.push_state_overlays(
+                &mob.active_states,
+                mob.subtile,
+                mob.dir64,
+                mob.supplier_key,
+                input.time_s,
+                &mut overlays,
+                &mut lights,
+            );
         }
 
         for obj in &input.objects {
             let Some(def) = self.tables.objects.get(&obj.objects_record).cloned() else {
                 continue;
             };
+            let (root_x, root_y) = viewport.world_to_screen(obj.subtile[0], obj.subtile[1]);
+            object_roots.push((obj.supplier_key, [root_x, root_y]));
+            if obj.objects_record == 267 {
+                stash_root = Some((obj.supplier_key, [root_x, root_y]));
+            }
+
+            if let Some(portal_kind) = portal_kind_for_object(obj.objects_record, &def.token) {
+                let phase = portal_phase_for_mode(obj.mode);
+                let resolved_calls = self
+                    .overlay_resolver
+                    .as_ref()
+                    .and_then(|r| {
+                        r.resolve_portal(self.gamefiles, portal_kind, phase, obj.anim_time_s)
+                            .ok()
+                    })
+                    .unwrap_or_default();
+                if !resolved_calls.is_empty() {
+                    let mut combined_bounds: Option<[i32; 4]> = None;
+                    for call in &resolved_calls {
+                        if let Some(b) = call.sprite.sprite_bounds() {
+                            combined_bounds = Some(match combined_bounds {
+                                Some(acc) => [
+                                    acc[0].min(b[0]),
+                                    acc[1].min(b[1]),
+                                    acc[2].max(b[2]),
+                                    acc[3].max(b[3]),
+                                ],
+                                None => b,
+                            });
+                        }
+                    }
+                    let rel = combined_bounds.unwrap_or([-32, -88, 32, 8]);
+                    object_bounds.push((
+                        obj.supplier_key,
+                        viewport.world_box_to_screen(obj.subtile[0], obj.subtile[1], rel),
+                    ));
+                    lights.push(LegacyLight::colored(
+                        obj.subtile[0],
+                        obj.subtile[1],
+                        portal_kind.light_radius(),
+                        0.95,
+                        portal_kind.light_rgb(),
+                    ));
+                    for call in resolved_calls {
+                        overlays.push(LegacyOverlaySprite {
+                            pre_draw: call.pre_draw,
+                            subtile: obj.subtile,
+                            pixel_offset: call.offset,
+                            sprite: call.sprite,
+                            blend: call.blend,
+                        });
+                    }
+                    continue;
+                }
+            }
+
             let mode = resolve_ambient_object_mode(
                 env_effect_class(None, &def.token),
                 obj.mode,
@@ -1359,18 +2083,13 @@ impl LegacyWorldView {
             );
             let light_d = def.light_diameter_for_mode(mode);
             if light_d > 0.0 {
-                lights.push(LegacyLight {
-                    world_x: obj.subtile[0],
-                    world_y: obj.subtile[1],
-                    radius_subtiles: (light_d * 0.9).clamp(6.0, 24.0),
-                    intensity: 0.95,
-                    tint_rgb: def.light_rgb,
-                });
-            }
-            let (root_x, root_y) = viewport.world_to_screen(obj.subtile[0], obj.subtile[1]);
-            object_roots.push((obj.supplier_key, [root_x, root_y]));
-            if obj.objects_record == 267 {
-                stash_root = Some((obj.supplier_key, [root_x, root_y]));
+                lights.push(LegacyLight::colored(
+                    obj.subtile[0],
+                    obj.subtile[1],
+                    (light_d * 0.9).clamp(6.0, 24.0),
+                    0.95,
+                    def.light_rgb,
+                ));
             }
             let mode_def = def.mode_def(mode);
             let draw_under = def.draw_under_for_mode(mode);
@@ -1381,11 +2100,10 @@ impl LegacyWorldView {
             {
                 match &mut sprite {
                     LegacyActorSprite::Composite { actor, frame, .. } => {
-                        let (fallback_fps, fpd) = cof_key
-                            .as_deref()
-                            .map_or_else(|| (actor.cof.fps(), actor.cof.frames_per_direction.max(1)), |k| {
-                                self.resolve_anim_timing(k, &actor.cof)
-                            });
+                        let (fallback_fps, fpd) = cof_key.as_deref().map_or_else(
+                            || (actor.cof.fps(), actor.cof.frames_per_direction.max(1)),
+                            |k| self.resolve_anim_timing(k, &actor.cof),
+                        );
                         *frame = advance_object_frame(mode_def, obj.anim_time_s, fallback_fps, fpd);
                     }
                     LegacyActorSprite::Dcc {
@@ -1402,10 +2120,7 @@ impl LegacyWorldView {
                     }
                 }
                 let rel = sprite.sprite_bounds().unwrap_or([-24, -48, 24, 12]);
-                object_bounds.push((
-                    obj.supplier_key,
-                    viewport.world_box_to_screen(wx, wy, rel),
-                ));
+                object_bounds.push((obj.supplier_key, viewport.world_box_to_screen(wx, wy, rel)));
                 if def.additive {
                     match sprite {
                         LegacyActorSprite::Dcc {
@@ -1480,13 +2195,13 @@ impl LegacyWorldView {
                 if let Some(def) = self.tables.objects.get(&amb.objects_record) {
                     let light_d = def.light_diameter_for_mode(mode);
                     if light_d > 0.0 {
-                        lights.push(LegacyLight {
-                            world_x: amb.subtile[0],
-                            world_y: amb.subtile[1],
-                            radius_subtiles: (light_d * 0.9).clamp(6.0, 24.0),
-                            intensity: 0.95,
-                            tint_rgb: def.light_rgb,
-                        });
+                        lights.push(LegacyLight::colored(
+                            amb.subtile[0],
+                            amb.subtile[1],
+                            (light_d * 0.9).clamp(6.0, 24.0),
+                            0.95,
+                            def.light_rgb,
+                        ));
                     }
                     (def.mode_def(mode), def.draw_under_for_mode(mode))
                 } else {
@@ -1540,11 +2255,10 @@ impl LegacyWorldView {
                         }
                     }
                     LegacyActorSprite::Composite { actor, frame, .. } => {
-                        let (fallback_fps, fpd) = cof_key
-                            .as_deref()
-                            .map_or_else(|| (actor.cof.fps(), actor.cof.frames_per_direction.max(1)), |k| {
-                                self.resolve_anim_timing(k, &actor.cof)
-                            });
+                        let (fallback_fps, fpd) = cof_key.as_deref().map_or_else(
+                            || (actor.cof.fps(), actor.cof.frames_per_direction.max(1)),
+                            |k| self.resolve_anim_timing(k, &actor.cof),
+                        );
                         *frame = advance_object_frame(mode_def, input.time_s, fallback_fps, fpd);
                     }
                 }
@@ -1573,7 +2287,8 @@ impl LegacyWorldView {
                 ));
                 let mut actor = LegacyActor::new(item.subtile[0], item.subtile[1], sprite);
                 actor.cast_shadow = false;
-                actor.color_map = color_idx.and_then(|idx| self.resolve_item_color_map(&pl2, idx));
+                actor.color_map =
+                    color_idx.and_then(|idx| self.resolve_item_color_map(&pl2, Some(&item.code), idx));
                 actors.push(actor);
             } else {
                 item_bounds.push((
@@ -1583,107 +2298,146 @@ impl LegacyWorldView {
             }
         }
 
-        for ov in &input.overlays {
-            let Some(def) = self.tables.overlays.get(&ov.overlay_id).cloned() else {
-                continue;
-            };
-            let Some(cached) = self.resolve_overlay_sprite(&def.filename) else {
-                continue;
-            };
-            let raw_frame = (ov.elapsed_secs.max(0.0) * def.fps) as usize;
-            let sprite = match cached {
-                CachedSprite::Dcc(dcc) => {
-                    let fpd = (dcc.frames_per_direction as usize).max(1);
-                    if !ov.looping && raw_frame >= fpd {
-                        continue;
-                    }
-                    let dir = if def.num_directions > 1 && dcc.direction_count() > 1 {
-                        classic_dir_to_dcc(ov.dir64, dcc.direction_count())
-                    } else {
-                        0
-                    };
-                    LegacyOverlaySprite::Dcc {
-                        sprite: dcc,
-                        direction: dir,
-                        frame: raw_frame % fpd,
-                    }
+        if let Some(resolver) = self.overlay_resolver.as_ref() {
+            for ov in &input.overlays {
+                let Some(def) = resolver.overlays().by_id(ov.overlay_id) else {
+                    continue;
+                };
+                let Ok(Some(sprite)) = resolver.load_overlay_sprite(self.gamefiles, def) else {
+                    continue;
+                };
+                let fpd = sprite.frames_per_direction();
+                if fpd == 0 {
+                    continue;
                 }
-                CachedSprite::Dc6(dc6) => {
-                    let fpd = (dc6.frames_per_direction as usize).max(1);
-                    if !ov.looping && raw_frame >= fpd {
-                        continue;
-                    }
-                    let dir = if def.num_directions > 1 && dc6.directions > 1 {
-                        classic_dir_to_dcc(ov.dir64, dc6.directions as usize)
-                    } else {
-                        0
-                    };
-                    LegacyOverlaySprite::Dc6 {
-                        sprite: dc6,
-                        direction: dir,
-                        frame: raw_frame % fpd,
-                    }
+                if ov.looping && def.is_in_loop_wait(ov.elapsed_secs, fpd) {
+                    continue;
                 }
-            };
-            if def.init_radius > 0.0 {
-                lights.push(LegacyLight {
-                    world_x: ov.world_x,
-                    world_y: ov.world_y,
-                    radius_subtiles: (def.init_radius * 0.85).clamp(4.0, 20.0),
-                    intensity: 0.85,
-                    tint_rgb: def.light_rgb,
-                });
+                if !ov.looping && def.is_one_shot_finished(ov.elapsed_secs, fpd) {
+                    continue;
+                }
+                let call =
+                    resolver.build_draw_call(def, &sprite, ov.elapsed_secs, ov.dir64, ov.looping);
+                push_overlay_draw_calls(
+                    vec![call],
+                    [ov.world_x, ov.world_y],
+                    &mut overlays,
+                    &mut lights,
+                );
             }
-            let full_bright = matches!(
-                def.blend,
-                LegacyBlendMode::Additive | LegacyBlendMode::MaxComponent
-            ) || def.init_radius > 0.0;
-            overlays.push(LegacyOverlay {
-                world_x: ov.world_x,
-                world_y: ov.world_y,
-                sprite,
-                pre_draw: def.pre_draw,
-                x_offset: def.x_offset,
-                y_offset: def.y_offset,
-                blend: def.blend,
-                full_bright,
-                color_map: None,
-            });
+
+            let mut keep_overlays = Vec::with_capacity(self.active_cast_overlays.len());
+            for cast_ov in self.active_cast_overlays.drain(..) {
+                let elapsed = (input.time_s - cast_ov.started_s).max(0.0);
+                if elapsed > 1.75 {
+                    continue;
+                }
+                let mut any_running = false;
+                if let Some(binding) = resolver.skills().by_id(cast_ov.skill_id) {
+                    let names = resolver
+                        .skills()
+                        .cast_overlay_names(&binding.skill, resolver.states());
+                    let mut calls = Vec::new();
+                    for name in names {
+                        let Some(def) = resolver.overlays().resolve_one_of_n(name, cast_ov.seed)
+                        else {
+                            continue;
+                        };
+                        let Ok(Some(sprite)) = resolver.load_overlay_sprite(self.gamefiles, def)
+                        else {
+                            continue;
+                        };
+                        let fpd = sprite.frames_per_direction();
+                        if fpd == 0 || def.is_one_shot_finished(elapsed, fpd) {
+                            continue;
+                        }
+                        any_running = true;
+                        calls.push(resolver.build_draw_call(
+                            def,
+                            &sprite,
+                            elapsed,
+                            cast_ov.dir64,
+                            false,
+                        ));
+                    }
+                    push_overlay_draw_calls(calls, cast_ov.subtile, &mut overlays, &mut lights);
+                }
+                if any_running {
+                    keep_overlays.push(cast_ov);
+                }
+            }
+            self.active_cast_overlays = keep_overlays;
+        } else {
+            self.active_cast_overlays.clear();
+        }
+
+        let sim_calls = self.missile_sprites.collect_draw_calls(
+            &self.missile_sim,
+            &self.missile_table,
+            self.gamefiles,
+        );
+        for call in &sim_calls {
+            let full_bright = call.blend == LegacyBlendMode::Additive || call.light_radius > 0.0;
+            if let Some(m) = call.to_legacy_missile(full_bright) {
+                missiles.push(m);
+            }
+            if call.light_radius > 0.0 {
+                lights.push(LegacyLight::colored(
+                    call.subtile[0],
+                    call.subtile[1],
+                    call.light_radius,
+                    0.9,
+                    call.light_rgb,
+                ));
+            }
         }
 
         for mis in &input.missiles {
-            let Some(def) = self.tables.missiles.get(&mis.missile_id).cloned() else {
+            let Some(def) = self.missile_table.get_by_id(mis.missile_id).cloned() else {
                 continue;
             };
-            if def.light_diameter > 0.0 {
-                lights.push(LegacyLight {
-                    world_x: mis.subtile[0],
-                    world_y: mis.subtile[1],
-                    radius_subtiles: (def.light_diameter * 0.85).clamp(4.0, 18.0),
-                    intensity: 0.9,
-                    tint_rgb: def.light_rgb,
-                });
+            let light_radius = def.light_radius_subtiles();
+            if light_radius > 0.0 {
+                lights.push(LegacyLight::colored(
+                    mis.subtile[0],
+                    mis.subtile[1],
+                    light_radius,
+                    0.9,
+                    def.light_rgb_norm(),
+                ));
             }
-            if let Some(cached) = self.resolve_missile_sprite(&def.cel_file) {
+            if def.cel_file.is_empty() {
+                continue;
+            }
+            if let Some(cached) = self.missile_sprites.load_sprite(self.gamefiles, &def.cel_file) {
+                let sprite_dirs = cached.direction_count();
+                let sprite_frames = cached.frames_per_direction();
+                if sprite_dirs == 0 || sprite_frames == 0 {
+                    continue;
+                }
+                let table_dirs = def.normalized_dir_count();
+                let effective_dirs = if table_dirs <= 1 {
+                    1
+                } else {
+                    sprite_dirs.min(table_dirs).max(1)
+                };
+                let dir_idx = classic_dir_to_dcc(mis.dir64, effective_dirs) % sprite_dirs;
+                let age_ticks = mis.anim_time_s.max(0.0) * d2r_legacy::missiles::LEGACY_TICK_HZ;
+                let frame_idx =
+                    def.frame_for_tick(age_ticks, 100, 0, sprite_frames) % sprite_frames;
                 let sprite = match cached {
-                    CachedSprite::Dcc(dcc) => {
-                        let dir = classic_dir_to_dcc(mis.dir64, dcc.direction_count());
-                        let fpd = (dcc.frames_per_direction as usize).max(1);
-                        let frame = ((mis.anim_time_s.max(0.0) * 20.0) as usize) % fpd;
+                    d2r_legacy::missiles::CachedMissileSprite::Dcc(dcc) => {
                         LegacyMissileSprite::Dcc {
                             sprite: dcc,
-                            direction: dir,
-                            frame,
+                            direction: dir_idx,
+                            frame: frame_idx,
                         }
                     }
-                    CachedSprite::Dc6(dc6) => {
-                        let dir = classic_dir_to_dcc(mis.dir64, dc6.directions as usize);
-                        let fpd = (dc6.frames_per_direction as usize).max(1);
-                        let frame = ((mis.anim_time_s.max(0.0) * 20.0) as usize) % fpd;
+                    d2r_legacy::missiles::CachedMissileSprite::Dc6(dc6) => {
                         LegacyMissileSprite::Dc6 {
                             sprite: dc6,
-                            direction: dir,
-                            frame,
+                            direction: dir_idx,
+                            frame: frame_idx,
                         }
                     }
                 };
@@ -1692,29 +2446,39 @@ impl LegacyWorldView {
                     world_y: mis.subtile[1],
                     z_px: mis.z_px,
                     sprite,
-                    blend: def.blend,
-                    full_bright: def.full_bright,
+                    blend: def.blend_mode(),
+                    full_bright: def.full_bright(),
                 });
             }
         }
 
-        let frame = self.presentation.renderer.render_with_tile_map_ext(
-            &self.tile_map,
-            &actors,
-            &overlays,
-            &missiles,
-            &lights,
+        let params = LegacyTileMapFrameParams {
+            actors: &actors,
+            overlays: &overlays,
+            missiles: &missiles,
+            lights: &lights,
             ambient_light,
             ambient_tint,
             hero_pos,
-            3,
+            roof_cutaway_radius_tiles: 3,
+            roof_fade_alpha: None,
+            anim_time_s: input.time_s,
+            dt1_anim_fps: DT1_ANIM_FPS,
+        };
+        let frame = self.presentation.renderer.render_tile_map(
+            &self.tile_map,
+            &params,
             &pl2,
             input.camera_subtile[0],
             input.camera_subtile[1],
         );
 
         let swap_format = swap.format();
-        if self.blit.as_ref().is_none_or(|(fmt, _)| *fmt != swap_format) {
+        if self
+            .blit
+            .as_ref()
+            .is_none_or(|(fmt, _)| *fmt != swap_format)
+        {
             let pass =
                 LegacyBlitPass::new_with_size(device, swap_format, (frame.width, frame.height));
             self.blit = Some((swap_format, pass));
@@ -1767,25 +2531,60 @@ impl LegacyWorldView {
     }
 }
 
+fn push_overlay_draw_calls(
+    calls: Vec<OverlayDrawCall>,
+    subtile: [f32; 2],
+    overlays: &mut Vec<LegacyOverlaySprite>,
+    lights: &mut Vec<LegacyLight>,
+) {
+    for call in calls {
+        if call.light_radius > 0.0 {
+            lights.push(LegacyLight::colored(
+                subtile[0],
+                subtile[1],
+                call.light_radius,
+                0.85,
+                call.light_rgb,
+            ));
+        }
+        overlays.push(LegacyOverlaySprite {
+            pre_draw: call.pre_draw,
+            subtile,
+            pixel_offset: call.offset,
+            sprite: call.sprite,
+            blend: call.blend,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
     use crate::world_frame::unit_overlay::{StagedOverlayOwner, StagedOverlays};
-    use d2r_legacy::animdata::{AnimData, ANIMDATA_BUCKETS, ANIMDATA_RECORD_BYTES};
+    use d2r_legacy::anim_data::{
+        cof_name_hash, AnimDataRecord, AnimDataTable, ANIM_DATA_BUCKETS, ANIM_DATA_RECORD_BYTES,
+    };
     use d2r_legacy::cof::{classic_dir_to_dcc, delta_to_dir64};
-    use d2r_legacy::dt1::Dt1;
+    use d2r_legacy::dt1::{Dt1, Dt1Library, Dt1Tile, Dt1TileKey};
+    use d2r_legacy::missiles::{LegacyMissileSim, LegacyMissileTable, LegacySkillCastTable};
+    use d2r_legacy::overlays::{
+        LegacyOverlayTable, LegacyPortalKind, LegacyPortalPhase, LegacyShrineKind,
+        LegacySkillOverlayMap, LegacyStateTable,
+    };
     use d2r_legacy::palette::{Palette, Pl2};
-    use d2r_legacy::renderer::LegacyResolution;
+    use d2r_legacy::renderer::{LegacyResolution, LegacyScene};
+    use d2r_legacy::tints::{
+        resolve_corpse_animation, CorpseAnimation, EquipSlot, EquippedItem, HeroEquipmentResolver,
+        LegacyColorTable, StateColorTable, UnitVisualTint, PL2_SHIFT_COLD, PL2_SHIFT_POISON,
+    };
     use tables::{
-        overlay_blend_from_trans, parse_base_items_table, parse_colors_table,
-        parse_itemtypes_table, parse_levels_table, parse_monstats2_table, parse_monstats_table,
-        parse_objects_table, parse_overlay_table, parse_quality_items_table,
+        parse_item_flippies, parse_levels_table, parse_objects_table, parse_quality_items_table,
     };
 
     #[test]
-    fn hero_tokens_and_monmode_codes_cover_all_classes() {
+    fn hero_tokens_monmode_and_portal_mapping_cover_all_classes() {
         assert_eq!(hero_class_token(0), "am");
         assert_eq!(hero_class_token(1), "so");
         assert_eq!(hero_class_token(2), "ne");
@@ -1811,12 +2610,32 @@ mod tests {
         assert_eq!(object_mode_code(6), "s4");
         assert_eq!(object_mode_code(7), "s5");
         assert_eq!(object_mode_code(99), "nu");
+
+        assert_eq!(
+            portal_kind_for_object(59, "tp"),
+            Some(LegacyPortalKind::TownPortal)
+        );
+        assert_eq!(
+            portal_kind_for_object(60, "pp"),
+            Some(LegacyPortalKind::RedPortal)
+        );
+        assert_eq!(portal_kind_for_object(267, "sh"), None);
+        assert_eq!(portal_phase_for_mode(1), LegacyPortalPhase::Opening);
+        assert_eq!(portal_phase_for_mode(2), LegacyPortalPhase::Open);
+        assert_eq!(portal_phase_for_mode(3), LegacyPortalPhase::Closing);
+        assert_eq!(
+            LegacyShrineKind::from_state_id(128),
+            Some(LegacyShrineKind::Armor)
+        );
     }
 
     #[test]
     fn viewport_roundtrip_and_direction_mapping_in_render_host() {
         for src in [(640, 480), (800, 600)] {
-            for aspect in [LegacyAspectMode::Pillarbox4x3, LegacyAspectMode::WidescreenFit] {
+            for aspect in [
+                LegacyAspectMode::Pillarbox4x3,
+                LegacyAspectMode::WidescreenFit,
+            ] {
                 let vp = LegacyViewport::new(src, (1920, 1080), aspect, (157.0, 82.0));
                 let (sx, sy) = vp.world_to_screen(160.5, 79.5);
                 let (wx, wy) = vp.screen_to_world(sx, sy).expect("in viewport");
@@ -1828,102 +2647,214 @@ mod tests {
     }
 
     #[test]
-    fn tile_map_culling_bounds_stay_compact() {
-        let (min_tx, max_tx, min_ty, max_ty) =
-            LegacyTileMap::visible_tile_bounds(157.0, 82.0, 800, 600, 3);
-        assert!(max_tx - min_tx < 40);
-        assert!(max_ty - min_ty < 40);
+    fn tile_map_render_advances_roof_fade_and_dt1_animations() {
         let pl2 = Pl2::synthetic_from_palette(Palette::grayscale());
         let mut renderer = LegacyRenderer::new(LegacyRenderConfig::default());
-        let map = LegacyTileMap::new();
-        let frame = renderer.render_with_tile_map(&map, &[], &[], &[], 20, None, 3, &pl2, 157.0, 82.0);
-        assert_eq!((frame.width, frame.height), (800, 600));
-        let _ = std::mem::size_of::<Dt1>();
+
+        let make_tile = |ori: i32, dir: i32, rarity: i32, fill: u8| Dt1Tile {
+            direction: dir,
+            roof_height: if ori == 15 { 64 } else { 0 },
+            sound: 0,
+            animated: ori == 0 && dir == 0,
+            height: 80,
+            width: 160,
+            orientation: ori,
+            main_index: 1,
+            sub_index: 1,
+            rarity,
+            subtile_flags: [0; 25],
+            blocks: Vec::new(),
+            origin_x: 0,
+            origin_y: 0,
+            pixel_width: 16,
+            pixel_height: 16,
+            pixels: vec![fill; 16 * 16],
+            opaque_mask: vec![1; 16 * 16],
+        };
+        let dt1 = Arc::new(Dt1 {
+            version: (7, 6),
+            tiles: vec![
+                make_tile(0, 0, 0, 40),
+                make_tile(0, 0, 1, 180),
+                make_tile(15, 3, 1, 220),
+            ],
+        });
+        let mut lib = Dt1Library::new();
+        lib.add_dt1(dt1);
+        assert_eq!(lib.animation_frame_count(0, 1, 1), 2);
+
+        let mut scene = LegacyScene::default();
+        scene.register_dt1_animations(&lib);
+        assert!(scene.animated_sequences.contains_key(&Dt1TileKey {
+            orientation: 0,
+            main_index: 1,
+            sub_index: 1,
+        }));
+
+        let mut map = LegacyTileMap::new();
+        let packed_floor = (1u32 << 20) | (1u32 << 8) | 0x02;
+        let packed_roof = (1u32 << 20) | (1u32 << 8) | 0x02;
+        map.add_packed_tile(31, 16, 0, packed_floor, &lib, 1);
+        map.add_packed_tile(31, 16, 15, packed_roof, &lib, 1);
+        assert!(map.has_roof_at(31, 16));
+
+        let light = LegacyLight::colored(157.0, 82.0, 12.0, 0.9, [1.0, 0.4, 0.2]);
+        let p0 = LegacyTileMapFrameParams {
+            lights: std::slice::from_ref(&light),
+            ambient_light: 20,
+            hero_pos: Some((140.0, 70.0)),
+            anim_time_s: 0.0,
+            ..Default::default()
+        };
+        let f0 = renderer
+            .render_tile_map(&map, &p0, &pl2, 157.0, 82.0)
+            .clone();
+        assert!((renderer.roof_fade_alpha() - 1.0).abs() < 1e-3);
+
+        let p1 = LegacyTileMapFrameParams {
+            lights: std::slice::from_ref(&light),
+            ambient_light: 20,
+            hero_pos: Some((157.0, 82.0)),
+            anim_time_s: 0.12,
+            ..Default::default()
+        };
+        let f1 = renderer
+            .render_tile_map(&map, &p1, &pl2, 157.0, 82.0)
+            .clone();
+        assert!(renderer.roof_fade_alpha() < 0.7 && renderer.roof_fade_alpha() > 0.2);
+
+        let p2 = LegacyTileMapFrameParams {
+            lights: std::slice::from_ref(&light),
+            ambient_light: 20,
+            hero_pos: Some((157.0, 82.0)),
+            anim_time_s: 0.40,
+            ..Default::default()
+        };
+        let _ = renderer.render_tile_map(&map, &p2, &pl2, 157.0, 82.0);
+        assert!(renderer.roof_fade_alpha() < 0.05);
+        assert_ne!(f0.indexed, f1.indexed);
     }
 
     #[test]
-    fn overlay_table_parses_columns_blends_and_row_indices() {
-        let tsv = "\
-overlay\tFilename\tTrans\tXoffset\tYoffset\tPreDraw\tInitRadius\tRadius\tAnimRate\tRed\tGreen\tBlue\tNumDirections
-poison\tpoison01\t2\t0\t-12\t0\t0\t0\t16\t0\t255\t0\t1
-
-lightning\tcommon\\Light01.DCC\t3\t4\t-8\t1\t1\t10\t8\t120\t180\t255\t8
-energy_shield\tESOrb\t5\t-3\t5\t1\t0\t0\t0\t0\t0\t0\t1
-Expansion\t\t\t\t\t\t\t\t\t\t\t\t
-aura_might\tPalAuraMight\t6\t0\t0\t1\t6\t4\t20\t255\t200\t100\t1
-";
-        let map = parse_overlay_table(tsv);
-        assert_eq!(map.len(), 4);
-
-        let p = &map[&0];
-        assert_eq!(p.key, "poison");
-        assert_eq!(p.filename, "poison01");
-        assert_eq!(p.blend, LegacyBlendMode::Alpha75);
-        assert_eq!((p.x_offset, p.y_offset), (0, -12));
-        assert!(!p.pre_draw);
-        assert_eq!(p.init_radius, 0.0);
-        assert!((p.fps - 25.0).abs() < 1e-4);
-
-        let l = &map[&1];
-        assert_eq!(l.filename, "common/light01");
-        assert_eq!(l.blend, LegacyBlendMode::Additive);
-        assert_eq!((l.x_offset, l.y_offset), (4, -8));
-        assert!(l.pre_draw);
-        assert_eq!(l.init_radius, 10.0);
-        assert!((l.fps - 12.5).abs() < 1e-4);
-        assert_eq!(l.num_directions, 8);
-        assert!(l.light_rgb[2] > l.light_rgb[0]);
-
-        let es = &map[&2];
-        assert_eq!(es.blend, LegacyBlendMode::Opaque);
-        assert!((es.fps - 16.0).abs() < 1e-4);
-        assert_eq!(es.light_rgb, [1.0, 1.0, 1.0]);
-
-        let m = &map[&3];
-        assert_eq!(m.key, "aura_might");
-        assert_eq!(m.blend, LegacyBlendMode::Alpha75);
-        assert_eq!(m.init_radius, 6.0);
-        assert!((m.fps - 31.25).abs() < 1e-4);
-
-        assert_eq!(overlay_blend_from_trans(0), LegacyBlendMode::Alpha25);
-        assert_eq!(overlay_blend_from_trans(1), LegacyBlendMode::Alpha50);
-        assert_eq!(overlay_blend_from_trans(2), LegacyBlendMode::Alpha75);
-        assert_eq!(overlay_blend_from_trans(3), LegacyBlendMode::Additive);
-        assert_eq!(overlay_blend_from_trans(4), LegacyBlendMode::Additive);
-        assert_eq!(overlay_blend_from_trans(5), LegacyBlendMode::Opaque);
-        assert_eq!(overlay_blend_from_trans(6), LegacyBlendMode::Alpha75);
-        assert_eq!(overlay_blend_from_trans(8), LegacyBlendMode::Opaque);
-    }
-
-    #[test]
-    fn monstats_trans_lvl_applies_only_when_rank_palshift_absent() {
-        let ms2 = parse_monstats2_table("Id\tBaseW\tRHv\nfallen1\t1hs\tclb,axe\n");
-        let ms = parse_monstats_table(
-            "Id\t*hcIdx\tCode\tMonStatsEx\tTransLvl\n\
-             fallen1\t19\tFA\tfallen1\t0\n\
-             carver1\t20\tFA\tfallen1\t3\n",
-            &ms2,
+    fn anim_data_equipment_tints_and_corpse_progression_work_deterministically() {
+        let mut anim = AnimDataTable::new();
+        anim.insert(AnimDataRecord {
+            cof_name: "FADTHTH".into(),
+            frames_per_dir: 10,
+            anim_speed: 256,
+            frame_flags: [0; 144],
+        });
+        anim.insert(AnimDataRecord {
+            cof_name: "FADDHTH".into(),
+            frames_per_dir: 1,
+            anim_speed: 256,
+            frame_flags: [0; 144],
+        });
+        let mid = resolve_corpse_animation(&anim, "fa", "hth", true, 0.20);
+        assert!(matches!(mid, CorpseAnimation::Dying { mode: "dt", .. }));
+        let resting = resolve_corpse_animation(&anim, "fa", "hth", true, 1.0);
+        assert_eq!(
+            resting,
+            CorpseAnimation::RestingCorpse {
+                mode: "dd",
+                frame: 0
+            }
         );
-        let fallen = &ms[&19];
-        assert_eq!(fallen.code, "fa");
-        assert_eq!(fallen.base_w, "1hs");
-        assert_eq!(fallen.trans_lvl, 0);
-        assert_eq!(effective_monster_palshift(None, fallen.trans_lvl), None);
-        assert_eq!(effective_monster_palshift(Some(4), fallen.trans_lvl), Some(4));
 
-        let carver = &ms[&20];
-        assert_eq!(carver.trans_lvl, 3);
-        assert_eq!(effective_monster_palshift(None, carver.trans_lvl), Some(3));
-        assert_eq!(effective_monster_palshift(Some(2), carver.trans_lvl), Some(2));
+        let weapons = b"code\tAlternategfx\ttype\ttype2\twclass\t2handedwclass\t2handed\t1or2handed\tcomponent\tTransform\tInvTrans\nssd\tssd\tswor\t\t1hs\t\t0\t0\t5\t1\t1\n";
+        let armor = b"code\tAlternategfx\ttype\ttype2\tcomponent\trArm\tlArm\tTorso\tLegs\trSPad\tlSPad\tTransform\tInvTrans\nqui\tqui\ttors\t\t1\t1\t1\t2\t1\t1\t1\t2\t2\nbuc\tbuc\tshie\t\t7\t0\t0\t0\t0\t0\t0\t1\t1\n";
+        let misc = b"code\tAlternategfx\ttype\ttype2\tcomponent\tTransform\tInvTrans\n";
+        let states_tsv = b"state\t*ID\tcolorpri\tcolorshift\titemtype\titemtrans\tmonstaydeath\nfreeze\t1\t100\t108\t\t\t1\npoison\t2\t95\t104\t\t\t0\nfade\t159\t80\t73\t\t\t0\n";
+        let resolver = HeroEquipmentResolver::parse(weapons, armor, misc, None, None, None, None)
+            .expect("parse equip tables");
+        let colors = LegacyColorTable::synthetic();
+        let state_colors = StateColorTable::parse(states_tsv).expect("parse states");
+        let pl2 = Pl2::synthetic_from_palette(Palette::grayscale());
+
+        let tint = UnitVisualTint::from_state_ids(&pl2, &state_colors, &colors, &[2, 159], true);
+        assert_eq!(tint.pl2_colorshift, Some(PL2_SHIFT_POISON));
+        assert!(tint.translucent);
+        assert_eq!(tint.blend_override, Some(LegacyBlendMode::Alpha50));
+
+        let dead_cold = UnitVisualTint::from_state_ids(&pl2, &state_colors, &colors, &[1, 2], false);
+        assert_eq!(dead_cold.pl2_colorshift, Some(PL2_SHIFT_COLD));
+
+        let equipped = vec![
+            EquippedItem::new(EquipSlot::Torso, "qui").with_color("cblu"),
+            EquippedItem::new(EquipSlot::RightArm, "ssd"),
+            EquippedItem::new(EquipSlot::LeftArm, "buc"),
+        ];
+        let plan = resolver.resolve_hero_plan(
+            ClassicHeroClass::Paladin,
+            &equipped,
+            &colors,
+            Some(&pl2),
+            Some(&tint),
+        );
+        assert_eq!(plan.weapon_class, "1hs");
+        assert_eq!(plan.component(Component::Tr).unwrap().code, "hvy");
+        assert_eq!(plan.component(Component::Rh).unwrap().code, "ssd");
+        assert_eq!(plan.component(Component::Sh).unwrap().code, "buc");
+        assert_eq!(plan.blend_override, Some(LegacyBlendMode::Alpha50));
+
+        let mob_states = monster_visual_states(&state_colors, &[2], false, true, None, true);
+        assert!(mob_states
+            .iter()
+            .any(|s| matches!(s, UnitVisualState::Fade)));
+    }
+
+    #[test]
+    fn missile_sim_and_overlay_tables_handle_blessed_hammer_and_auras() {
+        let missiles_tsv = "*ID\tMissile\tCelFile\tAnimLen\tAnimSpeed\tDir\tVel\tMaxVel\tRange\tLight\tRed\tGreen\tBlue\tTrans\tpCltDoFunc\n\
+            100\tblessedhammer\tBlessedHammer\t8\t16\t1\t12\t12\t40\t6\t255\t230\t120\t1\t0\n";
+        let skills_tsv = "*Id\tskill\tcharclass\tcltmissile\tcltdofunc\n\
+            112\tBlessed Hammer\tpal\tblessedhammer\t35\n";
+        let m_table = LegacyMissileTable::from_tsv(missiles_tsv);
+        let s_table = LegacySkillCastTable::from_tsv(skills_tsv);
+        let mut sim = LegacyMissileSim::new(42);
+        let ids = sim.cast_skill(
+            &s_table,
+            &m_table,
+            SkillCastRequest {
+                skill_id: 112,
+                caster_subtile: [100.0, 100.0],
+                target_subtile: [105.0, 100.0],
+                skill_level: 5,
+                dir64: None,
+            },
+        );
+        assert_eq!(ids.len(), 1);
+        sim.update(&m_table, 0.4);
+        let pos = sim.get(ids[0]).expect("hammer alive").subtile;
+        assert!((pos[0] - 100.0).hypot(pos[1] - 100.0) > 1.0);
+
+        let ov_tsv = "overlay\t*ID\tFilename\tPreDraw\tTrans\tRadius\tRed\tGreen\tBlue\n\
+            aura_might_back\t1\tAuraMightBack\t1\t3\t6\t255\t180\t80\n\
+            aura_might_front\t2\tAuraMightFront\t0\t3\t6\t255\t180\t80\n";
+        let st_tsv = "state\t*ID\toverlay1\toverlay2\taura\n\
+            might\t33\taura_might_back\taura_might_front\t1\n";
+        let sk_tsv = "skill\t*Id\taurastate\nMight\t98\tmight\n";
+        let ov_tbl = LegacyOverlayTable::from_tsv(ov_tsv).unwrap();
+        let st_tbl = LegacyStateTable::from_tsv(st_tsv).unwrap();
+        let sk_tbl = LegacySkillOverlayMap::from_tsv(sk_tsv).unwrap();
+        assert_eq!(sk_tbl.caster_overlay_names("Might", &st_tbl).len(), 2);
+        assert!(ov_tbl.by_name("aura_might_back").unwrap().pre_draw);
+        assert!(!ov_tbl.by_name("aura_might_front").unwrap().pre_draw);
     }
 
     #[test]
     fn unique_set_flippy_and_colors_transform_resolve_cleanly() {
-        let colors = parse_colors_table("Transform Color\tCode\nWhite\twhit\nLight Grey\tlgry\nCrystal Red\tcred\nDark Purple\tdpur\n");
-        assert_eq!(colors["whit"], 0);
-        assert_eq!(colors["lgry"], 1);
-        assert_eq!(colors["cred"], 2);
-        assert_eq!(colors["dpur"], 3);
+        let colors = LegacyColorTable::parse(
+            b"Transform Color\tCode\nWhite\twhit\nLight Grey\tlgry\nCrystal Red\tcred\nDark Purple\tdpur\n",
+            &[0u8; 256],
+        )
+        .expect("parse colors");
+        assert_eq!(colors.color_index("whit"), Some(0));
+        assert_eq!(colors.color_index("lgry"), Some(1));
+        assert_eq!(colors.color_index("cred"), Some(2));
+        assert_eq!(colors.color_index("dpur"), Some(3));
+        assert_eq!(colors.color_index("0"), Some(0));
+        assert_eq!(colors.color_index(""), None);
 
         let uniques = parse_quality_items_table(
             "index\t*ID\tflippyfile\tinvtransform\tchrtransform\n\
@@ -1949,15 +2880,10 @@ aura_might\tPalAuraMight\t6\t0\t0\t1\t6\t4\t20\t255\t200\t100\t1
         assert_eq!(sets[&80].inv_transform, Some(0));
         assert_eq!(sets[&80].chr_transform, Some(0));
 
-        let mut ct = ClassicTables::default();
-        ct.colors = colors;
-        assert_eq!(ct.color_index("0"), Some(0));
-        assert_eq!(ct.color_index("whit"), Some(0));
-        assert_eq!(ct.color_index("cred"), Some(2));
-        assert_eq!(ct.color_index(""), None);
-
         let pl2 = Pl2::synthetic_from_palette(Palette::grayscale());
-        assert!(pl2.item_transform_map(usize::from(sets[&79].inv_transform.unwrap())).is_some());
+        assert!(pl2
+            .item_transform_map(usize::from(sets[&79].inv_transform.unwrap()))
+            .is_some());
     }
 
     #[test]
@@ -1968,6 +2894,7 @@ Campfire\tFL\t128\t256\t0\t192\t1\t0\t1\t0\t2\t0\t1\t18\t12\t0\t255\t160\t60\t0\
 Expansion\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t
 Barrel\tBR\t0\t256\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t255\t255\t255\t1\t0\t0\t0
 GroundPad\tWP\t0\t256\t128\t0\t0\t0\t1\t0\t0\t0\t0\t0\t0\t14\t100\t180\t255\t2\t0\t0\t0
+RedPortal\tPP\t0\t0\t200\t0\t0\t0\t1\t0\t0\t0\t0\t0\t0\t19\t0\t0\t0\t0\t0\t0\t0
 ";
         let objs = parse_objects_table(classic_tsv);
         let fire = &objs[&0];
@@ -1995,14 +2922,20 @@ GroundPad\tWP\t0\t256\t128\t0\t0\t0\t1\t0\t0\t0\t0\t0\t0\t14\t100\t180\t255\t2\t
         assert_eq!(wp.light_diameter_for_mode(0), 0.0);
         assert_eq!(wp.light_diameter_for_mode(2), 14.0);
 
+        let pp = &objs[&3];
+        assert!(pp.additive);
+        assert_eq!(pp.light_rgb, [1.0, 1.0, 1.0]);
+
         let modern_tsv = "\
 Class\tToken\tLightDiameter\tLightR\tLightG\tLightB\tTrans
 Torch\tTO\t16\t255\t200\t100\t0
+FallbackFire\tRB\t19\t0\t0\t0\t0
 ";
         let modern = parse_objects_table(modern_tsv);
         assert!(!modern[&0].draw_under_for_mode(0));
         assert_eq!(modern[&0].light_diameter_for_mode(0), 16.0);
         assert!(modern[&0].light_rgb[0] > modern[&0].light_rgb[2]);
+        assert_eq!(modern[&1].light_rgb, [1.0, 0.78, 0.45]);
     }
 
     #[test]
@@ -2057,7 +2990,9 @@ Id\tLevelName\tLevelType\tAct\tDrlgType\tRain\tIsInside\tIntensity\tRed\tGreen\t
         let pose = tracker.overlay_pose(hero).expect("registered hero pose");
         assert!(tracker.overlay_ready(26));
 
-        let oneshot = tracker.start_overlay(26, pose).expect("start healing oneshot");
+        let oneshot = tracker
+            .start_overlay(26, pose)
+            .expect("start healing oneshot");
         let hold = tracker
             .start_aura_overlay(3, pose, Some((hero, 100)))
             .expect("start aura hold");
@@ -2095,44 +3030,57 @@ Id\tLevelName\tLevelType\tAct\tDrlgType\tRain\tIsInside\tIntensity\tRed\tGreen\t
 
     #[test]
     fn resolve_classic_worn_equipment_covers_armor_weapons_dual_wield_and_swap() {
-        let mut tables = ClassicTables::default();
-        tables.item_types = parse_itemtypes_table(
-            "Code\tEquiv1\tEquiv2\n\
-             weap\t\t\n\
-             swor\tweap\t\n\
-             axe\tweap\t\n\
-             staf\tweap\t\n\
-             bow\tweap\t\n\
-             h2h\tweap\t\n\
-             shld\t\t\n\
-             shie\tshld\t\n\
-             helm\t\t\n\
-             circ\thelm\t\n\
-             tors\t\t\n",
-        );
-        parse_base_items_table(
-            "code\ttype\talternategfx\t1or2handed\t2handed\twclass\t2handedwclass\tcomponent\tflippyfile\n\
-             sst\tstaf\tbst\t0\t1\tstf\tstf\t5\tflpstf\n\
-             crs\tswor\tcrs\t0\t0\t1hs\t\t5\tflpcrs\n\
-             gsd\tswor\tgsd\t1\t1\t1hs\t2hs\t5\tflpgsd\n\
-             sbw\tbow\tsbw\t0\t1\tbow\tbow\t6\tflpsbw\n\
-             ktr\th2h\tktr\t0\t0\tht1\t\t5\tflpktr\n",
-            true,
-            &mut tables.item_flippies,
-            &mut tables.items,
-        );
-        parse_base_items_table(
-            "code\ttype\talternategfx\trArm\tlArm\tTorso\tLegs\trSPad\tlSPad\tflippyfile\n\
-             ful\ttors\tful\t2\t2\t2\t1\t2\t0\tflpplt\n\
-             hlm\thelm\thlm\t0\t0\t0\t0\t0\t0\tflphlm\n\
-             ci0\tcirc\tci0\t0\t0\t0\t0\t0\t0\tflpci0\n\
-             kit\tshie\tkit\t0\t0\t0\t0\t0\t0\tflpkit\n",
-            false,
-            &mut tables.item_flippies,
-            &mut tables.items,
-        );
+        let itemtypes = "\
+Code\tEquiv1\tEquiv2
+weap\t\t
+swor\tweap\t
+axe\tweap\t
+staf\tweap\t
+bow\tweap\t
+h2h\tweap\t
+shld\t\t
+shie\tshld\t
+helm\t\t
+circ\thelm\t
+tors\t\t
+";
+        let weapons = "\
+code\ttype\talternategfx\t1or2handed\t2handed\twclass\t2handedwclass\tcomponent\tflippyfile
+sst\tstaf\tbst\t0\t1\tstf\tstf\t5\tflpstf
+crs\tswor\tcrs\t0\t0\t1hs\t\t5\tflpcrs
+gsd\tswor\tgsd\t1\t1\t1hs\t2hs\t5\tflpgsd
+sbw\tbow\tsbw\t0\t1\tbow\tbow\t6\tflpsbw
+ktr\th2h\tktr\t0\t0\tht1\t\t5\tflpktr
+";
+        let armor = "\
+code\ttype\talternategfx\trArm\tlArm\tTorso\tLegs\trSPad\tlSPad\tflippyfile
+ful\ttors\tful\t2\t2\t2\t1\t2\t0\tflpplt
+hlm\thelm\thlm\t0\t0\t0\t0\t0\t0\tflphlm
+ci0\tcirc\tci0\t0\t0\t0\t0\t0\t0\tflpci0
+kit\tshie\tkit\t0\t0\t0\t0\t0\t0\tflpkit
+";
+        let misc = "code\ttype\tflippyfile\n";
+        let resolver = HeroEquipmentResolver::parse(
+            weapons.as_bytes(),
+            armor.as_bytes(),
+            misc.as_bytes(),
+            Some(itemtypes.as_bytes()),
+            None,
+            None,
+            None,
+        )
+        .expect("parse equipment resolver");
+        let colors = LegacyColorTable::synthetic();
 
-        let (wc, eq) = tables.resolve_classic_worn_equipment(
+        let mut flippies = HashMap::new();
+        parse_item_flippies(weapons, &mut flippies);
+        parse_item_flippies(armor, &mut flippies);
+        assert_eq!(flippies.get("sst").map(String::as_str), Some("flpstf"));
+        assert_eq!(flippies.get("ful").map(String::as_str), Some("flpplt"));
+
+        let (wc, eq) = resolve_classic_worn_equipment_with(
+            &resolver,
+            &colors,
             1,
             &[(3, "ful".into()), (1, "hlm".into()), (4, "sst".into())],
         );
@@ -2143,36 +3091,57 @@ Id\tLevelName\tLevelType\tAct\tDrlgType\tRain\tIsInside\tIntensity\tRed\tGreen\t
         assert!(eq.contains(&(Component::Hd, "hlm".into())));
         assert!(eq.contains(&(Component::Rh, "bst".into())));
 
-        let (wc_circ, eq_circ) =
-            tables.resolve_classic_worn_equipment(0, &[(1, "ci0".into()), (4, "sbw".into())]);
+        let (wc_circ, eq_circ) = resolve_classic_worn_equipment_with(
+            &resolver,
+            &colors,
+            0,
+            &[(1, "ci0".into()), (4, "sbw".into())],
+        );
         assert_eq!(wc_circ, "bow");
         assert!(!eq_circ.iter().any(|(c, _)| *c == Component::Hd));
         assert!(eq_circ.contains(&(Component::Lh, "sbw".into())));
 
-        let (wc_barb_dual, eq_barb_dual) =
-            tables.resolve_classic_worn_equipment(4, &[(4, "crs".into()), (5, "crs".into())]);
+        let (wc_barb_dual, eq_barb_dual) = resolve_classic_worn_equipment_with(
+            &resolver,
+            &colors,
+            4,
+            &[(4, "crs".into()), (5, "crs".into())],
+        );
         assert_eq!(wc_barb_dual, "1ss");
         assert!(eq_barb_dual.contains(&(Component::Rh, "crs".into())));
         assert!(eq_barb_dual.contains(&(Component::Lh, "crs".into())));
 
-        let (wc_barb_2h, _) = tables.resolve_classic_worn_equipment(4, &[(4, "gsd".into())]);
+        let (wc_barb_2h, _) =
+            resolve_classic_worn_equipment_with(&resolver, &colors, 4, &[(4, "gsd".into())]);
         assert_eq!(wc_barb_2h, "2hs");
-        let (wc_barb_1h_sh, eq_barb_sh) =
-            tables.resolve_classic_worn_equipment(4, &[(4, "gsd".into()), (5, "kit".into())]);
+        let (wc_barb_1h_sh, eq_barb_sh) = resolve_classic_worn_equipment_with(
+            &resolver,
+            &colors,
+            4,
+            &[(4, "gsd".into()), (5, "kit".into())],
+        );
         assert_eq!(wc_barb_1h_sh, "1hs");
         assert!(eq_barb_sh.contains(&(Component::Sh, "kit".into())));
 
-        let (wc_sin, _) =
-            tables.resolve_classic_worn_equipment(6, &[(4, "ktr".into()), (5, "ktr".into())]);
+        let (wc_sin, _) = resolve_classic_worn_equipment_with(
+            &resolver,
+            &colors,
+            6,
+            &[(4, "ktr".into()), (5, "ktr".into())],
+        );
         assert_eq!(wc_sin, "ht2");
 
-        let (wc_swap, eq_swap) =
-            tables.resolve_classic_worn_equipment(3, &[(11, "crs".into()), (12, "kit".into())]);
+        let (wc_swap, eq_swap) = resolve_classic_worn_equipment_with(
+            &resolver,
+            &colors,
+            3,
+            &[(11, "crs".into()), (12, "kit".into())],
+        );
         assert_eq!(wc_swap, "1hs");
         assert!(eq_swap.contains(&(Component::Rh, "crs".into())));
         assert!(eq_swap.contains(&(Component::Sh, "kit".into())));
 
-        let (wc_empty, eq_empty) = tables.resolve_classic_worn_equipment(1, &[]);
+        let (wc_empty, eq_empty) = resolve_classic_worn_equipment_with(&resolver, &colors, 1, &[]);
         assert_eq!(wc_empty, "hth");
         assert!(eq_empty.is_empty());
     }
@@ -2243,10 +3212,11 @@ Id\tLevelName\tLevelType\tAct\tDrlgType\tRain\tIsInside\tIntensity\tRed\tGreen\t
 
     #[test]
     fn widescreen_effective_resolution_and_ui_viewport_match_aspect() {
-        let wide_size =
-            LegacyResolution::Res800x600.effective_size((1920, 1080), LegacyAspectMode::WidescreenFit);
+        let wide_size = LegacyResolution::Res800x600
+            .effective_size((1920, 1080), LegacyAspectMode::WidescreenFit);
         assert_eq!(wide_size, (1066, 600));
-        let wide_vp = LegacyViewport::new(wide_size, (1920, 1080), LegacyAspectMode::WidescreenFit, (0.0, 0.0));
+        let wide_vp =
+            LegacyViewport::new(wide_size, (1920, 1080), LegacyAspectMode::WidescreenFit, (0.0, 0.0));
         let wide_ui = LegacyUiViewport::from_viewport(&wide_vp);
         assert_eq!(wide_ui.aspect, LegacyAspectMode::WidescreenFit);
         assert_eq!(wide_ui.rect, wide_vp.present_rect());
@@ -2256,19 +3226,24 @@ Id\tLevelName\tLevelType\tAct\tDrlgType\tRain\tIsInside\tIntensity\tRed\tGreen\t
         assert!((wide_ui.rect[3] - 1080.0).abs() < 1e-2);
         assert_eq!(wide_ui.ref_size, [1066.0, 600.0]);
 
-        let wide1610_size =
-            LegacyResolution::Res800x600.effective_size((1920, 1200), LegacyAspectMode::WidescreenFit);
+        let wide1610_size = LegacyResolution::Res800x600
+            .effective_size((1920, 1200), LegacyAspectMode::WidescreenFit);
         assert_eq!(wide1610_size, (960, 600));
-        let wide1610_vp =
-            LegacyViewport::new(wide1610_size, (1920, 1200), LegacyAspectMode::WidescreenFit, (0.0, 0.0));
+        let wide1610_vp = LegacyViewport::new(
+            wide1610_size,
+            (1920, 1200),
+            LegacyAspectMode::WidescreenFit,
+            (0.0, 0.0),
+        );
         let wide1610_ui = LegacyUiViewport::from_viewport(&wide1610_vp);
         assert_eq!(wide1610_ui.rect, [0.0, 0.0, 1920.0, 1200.0]);
         assert_eq!(wide1610_ui.ref_size, [960.0, 600.0]);
 
-        let uw_size =
-            LegacyResolution::Res800x600.effective_size((2560, 1080), LegacyAspectMode::WidescreenFit);
+        let uw_size = LegacyResolution::Res800x600
+            .effective_size((2560, 1080), LegacyAspectMode::WidescreenFit);
         assert_eq!(uw_size, (1066, 600));
-        let uw_vp = LegacyViewport::new(uw_size, (2560, 1080), LegacyAspectMode::WidescreenFit, (0.0, 0.0));
+        let uw_vp =
+            LegacyViewport::new(uw_size, (2560, 1080), LegacyAspectMode::WidescreenFit, (0.0, 0.0));
         let uw_ui = LegacyUiViewport::from_viewport(&uw_vp);
         assert_eq!(uw_ui.aspect, LegacyAspectMode::WidescreenFit);
         assert_eq!(uw_ui.rect, uw_vp.present_rect());
@@ -2278,20 +3253,25 @@ Id\tLevelName\tLevelType\tAct\tDrlgType\tRain\tIsInside\tIntensity\tRed\tGreen\t
         assert!((uw_ui.rect[3] - 1080.0).abs() < 1e-2);
         assert_eq!(uw_ui.ref_size, [1066.0, 600.0]);
 
-        let wide480_size =
-            LegacyResolution::Res640x480.effective_size((1920, 1080), LegacyAspectMode::WidescreenFit);
+        let wide480_size = LegacyResolution::Res640x480
+            .effective_size((1920, 1080), LegacyAspectMode::WidescreenFit);
         assert_eq!(wide480_size.1, 480);
         assert!(wide480_size.0 == 853 || wide480_size.0 == 854);
-        let wide480_vp =
-            LegacyViewport::new(wide480_size, (1920, 1080), LegacyAspectMode::WidescreenFit, (0.0, 0.0));
+        let wide480_vp = LegacyViewport::new(
+            wide480_size,
+            (1920, 1080),
+            LegacyAspectMode::WidescreenFit,
+            (0.0, 0.0),
+        );
         let wide480_ui = LegacyUiViewport::from_viewport(&wide480_vp);
         assert_eq!(wide480_ui.rect, wide480_vp.present_rect());
         assert_eq!(wide480_ui.ref_size, [wide480_size.0 as f32, 480.0]);
 
-        let box_size =
-            LegacyResolution::Res800x600.effective_size((1920, 1080), LegacyAspectMode::Pillarbox4x3);
+        let box_size = LegacyResolution::Res800x600
+            .effective_size((1920, 1080), LegacyAspectMode::Pillarbox4x3);
         assert_eq!(box_size, (800, 600));
-        let box_vp = LegacyViewport::new(box_size, (1920, 1080), LegacyAspectMode::Pillarbox4x3, (0.0, 0.0));
+        let box_vp =
+            LegacyViewport::new(box_size, (1920, 1080), LegacyAspectMode::Pillarbox4x3, (0.0, 0.0));
         let box_ui = LegacyUiViewport::from_viewport(&box_vp);
         assert_eq!(box_ui.aspect, LegacyAspectMode::Pillarbox4x3);
         assert!((box_ui.rect[0] - 240.0).abs() < 1e-2);
@@ -2301,13 +3281,13 @@ Id\tLevelName\tLevelType\tAct\tDrlgType\tRain\tIsInside\tIntensity\tRed\tGreen\t
 
     #[test]
     fn animdata_lookup_overrides_cof_speed_and_falls_back_when_absent() {
-        let mut buckets: Vec<Vec<[u8; ANIMDATA_RECORD_BYTES]>> =
-            vec![Vec::new(); ANIMDATA_BUCKETS];
-        let mut rec = [0u8; ANIMDATA_RECORD_BYTES];
+        let mut buckets: Vec<Vec<[u8; ANIM_DATA_RECORD_BYTES]>> =
+            vec![Vec::new(); ANIM_DATA_BUCKETS];
+        let mut rec = [0u8; ANIM_DATA_RECORD_BYTES];
         rec[..7].copy_from_slice(b"SORNHTH");
         rec[8..12].copy_from_slice(&12u32.to_le_bytes());
-        rec[12..16].copy_from_slice(&192i32.to_le_bytes());
-        buckets[AnimData::hash_name("SORNHTH") as usize].push(rec);
+        rec[12..16].copy_from_slice(&192u32.to_le_bytes());
+        buckets[cof_name_hash("SORNHTH") as usize].push(rec);
 
         let mut raw = Vec::new();
         for b in buckets {
@@ -2316,7 +3296,7 @@ Id\tLevelName\tLevelType\tAct\tDrlgType\tRain\tIsInside\tIntensity\tRed\tGreen\t
                 raw.extend_from_slice(&entry);
             }
         }
-        let animdata = AnimData::parse(&raw).expect("valid animdata");
+        let animdata = AnimDataTable::parse(&raw).expect("valid animdata");
         let rec = animdata.get("sornhth").expect("case-insensitive lookup");
         assert!((rec.fps() - 18.75).abs() < 1e-4);
         assert_eq!(rec.frames_per_dir, 12);
@@ -2357,7 +3337,10 @@ Id\tLevelName\tLevelType\tAct\tDrlgType\tRain\tIsInside\tIntensity\tRed\tGreen\t
         let bonfire = &objs[&39];
         assert_eq!(bonfire.token, "rb");
         assert!(is_preset_ambient_token(&bonfire.token));
-        assert_eq!(env_effect_class(Some("RogueBonfire"), "rb"), Some("RogueBonfire"));
+        assert_eq!(
+            env_effect_class(Some("RogueBonfire"), "rb"),
+            Some("RogueBonfire")
+        );
         assert_eq!(env_effect_class(None, "rb"), Some("RogueBonfire"));
         assert_eq!(env_effect_class(Some("TikiTorch1"), "to"), None);
 
@@ -2368,8 +3351,14 @@ Id\tLevelName\tLevelType\tAct\tDrlgType\tRain\tIsInside\tIntensity\tRed\tGreen\t
         assert_eq!(objs[&37].light_diameter_for_mode(2), 19.0);
         assert_eq!(objs[&29].light_diameter_for_mode(2), 18.0);
 
-        assert_eq!(parse_clock_start(Some("night,0.5")), Some((TimeOfDay::Night, 0.5)));
-        assert_eq!(parse_clock_start(Some("dusk1,0.25")), Some((TimeOfDay::Dusk1, 0.25)));
+        assert_eq!(
+            parse_clock_start(Some("night,0.5")),
+            Some((TimeOfDay::Night, 0.5))
+        );
+        assert_eq!(
+            parse_clock_start(Some("dusk1,0.25")),
+            Some((TimeOfDay::Dusk1, 0.25))
+        );
         assert_eq!(parse_clock_start(None), None);
 
         let force = campfire::Force::from_env();
@@ -2382,7 +3371,10 @@ Id\tLevelName\tLevelType\tAct\tDrlgType\tRain\tIsInside\tIntensity\tRed\tGreen\t
             (TimeOfDay::Night, 1),
         ] {
             let clock = GameClock::at(slot, 0.5);
-            assert_eq!(campfire::mode(campfire::Force::Rule, &clock) as u8, expected_rule_mode);
+            assert_eq!(
+                campfire::mode(campfire::Force::Rule, &clock) as u8,
+                expected_rule_mode
+            );
             assert_eq!(campfire::mode(campfire::Force::On, &clock), 1);
             assert_eq!(campfire::mode(campfire::Force::Off, &clock), 0);
 
@@ -2399,7 +3391,10 @@ Id\tLevelName\tLevelType\tAct\tDrlgType\tRain\tIsInside\tIntensity\tRed\tGreen\t
         assert_eq!(parse_clock_start(Some("day,NaN")), None);
         assert_eq!(parse_clock_start(Some("day,inf")), None);
         assert_eq!(parse_clock_start(Some("day,-inf")), None);
-        assert_eq!(parse_clock_start(Some("day,0.25")), Some((TimeOfDay::Day, 0.25)));
+        assert_eq!(
+            parse_clock_start(Some("day,0.25")),
+            Some((TimeOfDay::Day, 0.25))
+        );
 
         assert_eq!(object_mode_code(1), "op");
         assert_eq!(advance_object_frame(bonfire.mode_def(1), 0.0, 16.0, 20), 0);
@@ -2416,9 +3411,15 @@ Id\tLevelName\tLevelType\tAct\tDrlgType\tRain\tIsInside\tIntensity\tRed\tGreen\t
 
             let mut dawn_clock = GameClock::at(TimeOfDay::Dawn2, 0.99);
             let mut dawn_env = EnvObjects::new(Some((TimeOfDay::Dawn2, 0.99)));
-            assert_eq!(resolve_ambient_object_mode(Some("RogueBonfire"), 0, &dawn_env), 1);
+            assert_eq!(
+                resolve_ambient_object_mode(Some("RogueBonfire"), 0, &dawn_env),
+                1
+            );
             advance_env_clock(&mut dawn_clock, &mut dawn_env, 20.0);
-            assert_eq!(resolve_ambient_object_mode(Some("RogueBonfire"), 0, &dawn_env), 0);
+            assert_eq!(
+                resolve_ambient_object_mode(Some("RogueBonfire"), 0, &dawn_env),
+                0
+            );
         }
     }
 
@@ -2433,19 +3434,47 @@ Id\tLevelName\tLevelType\tAct\tDrlgType\tRain\tIsInside\tIntensity\tRed\tGreen\t
             assert_eq!(pl2.apply_light(128, 31), 128);
         }
         for tok in ["am", "so", "ne", "pa", "ba", "dz", "ai"] {
-            let (comp, _) = view
-                .load_composite_cached("chars", tok, "tn", "hth", &[], None, false)
+            let cached = view
+                .load_composite_geom_cached("chars", tok, "tn", "hth", &[], false)
                 .unwrap_or_else(|| panic!("expected hero {tok} composite"));
-            assert!(comp.attached_layer_count() >= 4);
+            assert!(cached.actor.attached_layer_count() >= 4);
         }
-        assert!(view.tables.monsters.contains_key(&19), "Fallen row 19");
-        assert!(view.tables.monsters.contains_key(&148), "Akara row 148");
-        assert!(view.resolve_object_sprite("rb", 0, false).is_some(), "bonfire neutral");
-        assert!(view.resolve_object_sprite("rb", 1, false).is_some(), "bonfire burning");
-        assert!(view.resolve_object_sprite("to", 2, false).is_some(), "torch burning");
-        assert!(view.resolve_object_sprite("br", 2, false).is_some(), "brazier burning");
+        assert!(
+            view.equip_resolver.monster_by_class_id(19).is_some(),
+            "Fallen row 19"
+        );
+        assert!(
+            view.equip_resolver.monster_by_class_id(148).is_some(),
+            "Akara row 148"
+        );
+        assert!(view.equip_resolver.monster_casts_shadow("fallen1"));
+        assert!(!view.anim_data.is_empty(), "AnimData.d2 loaded");
+        assert!(view.overlay_resolver.is_some(), "Overlay resolver loaded");
+        assert!(
+            view.resolve_object_sprite("fl", 0, true).is_some(),
+            "campfire flame"
+        );
+        assert!(
+            view.resolve_object_sprite("rb", 0, false).is_some(),
+            "bonfire neutral"
+        );
+        assert!(
+            view.resolve_object_sprite("rb", 1, false).is_some(),
+            "bonfire burning"
+        );
+        assert!(
+            view.resolve_object_sprite("to", 2, false).is_some(),
+            "torch burning"
+        );
+        assert!(
+            view.resolve_object_sprite("br", 2, false).is_some(),
+            "brazier burning"
+        );
         assert!(view.missile_for_skill(36).is_some(), "Fire Bolt missile");
-        assert!(!view.tables.overlays.is_empty(), "overlay.txt loaded");
-        assert!(!view.tables.animdata.is_empty(), "animdata.d2 loaded");
+        assert!(view.missile_for_skill(47).is_some(), "Fire Ball missile");
+        assert!(
+            view.missile_for_skill(112).is_some(),
+            "Blessed Hammer missile"
+        );
     }
 }

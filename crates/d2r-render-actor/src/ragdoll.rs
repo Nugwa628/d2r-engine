@@ -1,4 +1,4 @@
-//! Clean-room client-side presentation ragdoll and world physics solver.
+//! Client-side presentation ragdoll and world physics solver.
 //!
 //! Inspired by **4Spartah**'s original **D2R Ragdoll Physics Mod**
 //! (<https://www.nexusmods.com/diablo2resurrected/mods/1402>).
@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use d2r_animation::{Matrix, multiply};
 pub use d2r_animation::Pose;
@@ -25,6 +25,211 @@ static PHYSICS_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Process-wide presentation physics world shared between the mod runtime and renderer hooks.
 static GLOBAL_WORLD: OnceLock<Mutex<PhysicsWorld>> = OnceLock::new();
+
+/// Fast-path check indicating whether an external mod orchestrator (e.g. Wasm plugin bridge)
+/// is registered to receive gameplay physics events.
+static HAS_EVENT_CALLBACK: AtomicBool = AtomicBool::new(false);
+
+/// Registered external event callback receiving gameplay physics events for Wasm/mod dispatch.
+static EVENT_CALLBACK: OnceLock<Mutex<Option<PhysicsEventCallback>>> = OnceLock::new();
+
+/// Gameplay event forwarded from the world host to an external physics mod orchestrator.
+#[derive(Clone, Debug)]
+pub enum PhysicsWorldEvent<'a> {
+    Reset,
+    UnitHit {
+        unit_id: u64,
+        unit_pos: [f32; 3],
+        unit_facing: f32,
+        attacker_pos: Option<[f32; 3]>,
+        strength: f32,
+    },
+    SkillCast {
+        skill_id: u32,
+        caster_pos: [f32; 3],
+        target_pos: [f32; 3],
+        caster_unit: Option<u32>,
+        peer_serial: u32,
+        delay_override_s: Option<f32>,
+        leap_grace: bool,
+    },
+    LeapLanding {
+        skill_id: u32,
+        landing_pos: [f32; 3],
+        caster_unit: Option<u32>,
+    },
+    ClearSustainedVortex {
+        owner_unit: u32,
+        skill_id: u32,
+    },
+    FrameTick {
+        dt: f32,
+        hero_pos: Option<[f32; 3]>,
+        plan_origin_hd: Option<[f32; 2]>,
+        casters: &'a [(u32, [f32; 3])],
+        sustained_vortices: &'a [(u32, u32, [f32; 3])],
+        missile_vortices: &'a [(u64, u32, u32, [f32; 3])],
+        peer_casts: &'a [(u32, u32, u32, [f32; 3], [f32; 3])],
+    },
+}
+
+/// Callback invoked by world-host ragdoll dispatch points when an external mod orchestrator
+/// (such as the `ragdoll-physics` WebAssembly plugin) owns skill rules and vortex scheduling.
+pub type PhysicsEventCallback = Arc<dyn for<'a> Fn(&PhysicsWorldEvent<'a>) + Send + Sync>;
+
+fn event_callback_slot() -> &'static Mutex<Option<PhysicsEventCallback>> {
+    EVENT_CALLBACK.get_or_init(|| Mutex::new(None))
+}
+
+/// Installs or clears the global external physics event orchestrator callback.
+pub fn set_event_callback(callback: Option<PhysicsEventCallback>) {
+    let has = callback.is_some();
+    if let Ok(mut slot) = event_callback_slot().lock() {
+        *slot = callback;
+    }
+    HAS_EVENT_CALLBACK.store(has, Ordering::Release);
+}
+
+/// Returns `true` when an external physics mod orchestrator callback is installed.
+#[inline]
+pub fn has_event_callback() -> bool {
+    HAS_EVENT_CALLBACK.load(Ordering::Acquire)
+}
+
+fn dispatch_event_callback(event: &PhysicsWorldEvent<'_>) -> bool {
+    if !has_event_callback() {
+        return false;
+    }
+    let cb = event_callback_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    if let Some(cb) = cb {
+        cb(event);
+        true
+    } else {
+        false
+    }
+}
+
+/// Notifies the active physics orchestrator (or resets the native world directly) on scene reset.
+pub fn notify_scene_reset() {
+    if !dispatch_event_callback(&PhysicsWorldEvent::Reset) {
+        reset_global();
+    }
+}
+
+/// Notifies the active physics orchestrator (or records directly) on a living monster hit.
+pub fn notify_unit_hit(
+    unit_id: u64,
+    unit_pos: [f32; 3],
+    unit_facing: f32,
+    attacker_pos: Option<[f32; 3]>,
+    strength: f32,
+) {
+    if !is_enabled() {
+        return;
+    }
+    if !dispatch_event_callback(&PhysicsWorldEvent::UnitHit {
+        unit_id,
+        unit_pos,
+        unit_facing,
+        attacker_pos,
+        strength,
+    }) {
+        record_global_unit_hit(unit_id, unit_pos, unit_facing, attacker_pos, strength);
+    }
+}
+
+/// Notifies the active physics orchestrator (or emits directly) on a local/peer skill cast.
+#[allow(clippy::too_many_arguments)]
+pub fn notify_skill_cast(
+    skill_id: u32,
+    caster_pos: [f32; 3],
+    target_pos: [f32; 3],
+    caster_unit: Option<u32>,
+    peer_serial: u32,
+    delay_override_s: Option<f32>,
+    leap_grace: bool,
+) {
+    if !is_enabled() {
+        return;
+    }
+    if !dispatch_event_callback(&PhysicsWorldEvent::SkillCast {
+        skill_id,
+        caster_pos,
+        target_pos,
+        caster_unit,
+        peer_serial,
+        delay_override_s,
+        leap_grace,
+    }) {
+        let effective_delay = delay_override_s.or_else(|| {
+            (leap_grace && matches!(skill_id, 132 | 143))
+                .then(|| leap_flight_land_delay_s(caster_pos, target_pos) + 0.08)
+        });
+        emit_global_skill_cast_with_delay(
+            skill_id,
+            caster_pos,
+            target_pos,
+            caster_unit,
+            effective_delay,
+        );
+    }
+}
+
+/// Notifies the active physics orchestrator (or triggers directly) on a Leap / Leap Attack touchdown.
+pub fn notify_leap_landing(skill_id: u32, landing_pos: [f32; 3], caster_unit: Option<u32>) {
+    if !is_enabled() {
+        return;
+    }
+    if !dispatch_event_callback(&PhysicsWorldEvent::LeapLanding {
+        skill_id,
+        landing_pos,
+        caster_unit,
+    }) {
+        trigger_global_leap_landing(skill_id, landing_pos, caster_unit);
+    }
+}
+
+/// Notifies the active physics orchestrator (or clears directly) when a sustained vortex state ends.
+pub fn notify_clear_sustained_vortex(owner_unit: u32, skill_id: u32) {
+    if !is_enabled() {
+        return;
+    }
+    if !dispatch_event_callback(&PhysicsWorldEvent::ClearSustainedVortex {
+        owner_unit,
+        skill_id,
+    }) {
+        clear_global_sustained_vortex(owner_unit, skill_id);
+    }
+}
+
+/// Notifies the active physics orchestrator for one frame tick; returns `true` when handled by
+/// the external callback (caller still advances the native bone solver via `step_global_world`).
+#[allow(clippy::too_many_arguments)]
+pub fn notify_frame_tick(
+    dt: f32,
+    hero_pos: Option<[f32; 3]>,
+    plan_origin_hd: Option<[f32; 2]>,
+    casters: &[(u32, [f32; 3])],
+    sustained_vortices: &[(u32, u32, [f32; 3])],
+    missile_vortices: &[(u64, u32, u32, [f32; 3])],
+    peer_casts: &[(u32, u32, u32, [f32; 3], [f32; 3])],
+) -> bool {
+    if !is_enabled() {
+        return false;
+    }
+    dispatch_event_callback(&PhysicsWorldEvent::FrameTick {
+        dt,
+        hero_pos,
+        plan_origin_hd,
+        casters,
+        sustained_vortices,
+        missile_vortices,
+        peer_casts,
+    })
+}
 
 fn global_mutex() -> &'static Mutex<PhysicsWorld> {
     GLOBAL_WORLD.get_or_init(|| Mutex::new(PhysicsWorld::new(PhysicsConfig::default())))
@@ -93,6 +298,22 @@ pub fn push_global_vortex(field: VortexField) {
         return;
     }
     with_global_world_mut(|w| w.push_vortex(field));
+}
+
+/// Removes an active [`VortexField`] by ID from the global force-field bus.
+pub fn remove_global_vortex(id: u64) -> bool {
+    if !is_enabled() {
+        return false;
+    }
+    with_global_world_mut(|w| w.remove_vortex(id))
+}
+
+/// Removes a tracked ragdoll body by unit ID from the global world.
+pub fn remove_global_ragdoll(unit_id: u64) {
+    if !is_enabled() {
+        return;
+    }
+    with_global_world_mut(|w| w.remove_ragdoll(unit_id));
 }
 
 /// Emits skill blast/vortex force fields for a cast onto the global bus (no-op if disabled).
@@ -279,6 +500,40 @@ pub fn apply_server_corpse_launch(
         return false;
     }
     with_global_world_mut(|w| w.apply_server_corpse_launch(corpse_id, origin_x, origin_y, skill_id))
+}
+
+/// Triggers a synchronized blast launch on a ragdoll corpse with explicit blast parameters
+/// supplied by the Wasm mod skill table and marks it airborne.
+pub fn apply_global_server_corpse_launch_with_params(
+    corpse_id: u64,
+    origin_x: f32,
+    origin_y: f32,
+    base_radius: f32,
+    strength: f32,
+    upward_lift: f32,
+) -> bool {
+    if !is_enabled() {
+        return false;
+    }
+    with_global_world_mut(|w| {
+        w.apply_server_corpse_launch_with_params(
+            corpse_id,
+            origin_x,
+            origin_y,
+            base_radius,
+            strength,
+            upward_lift,
+        )
+    })
+}
+
+/// Releases exclusive [`GrabOwner`] attachment on a ragdoll corpse (e.g. S2C `0xEC` `0x04`
+/// `GrabRelease`) so it flings out tangentially and lands naturally.
+pub fn release_global_corpse_grab(corpse_id: u64) -> bool {
+    if !is_enabled() {
+        return false;
+    }
+    with_global_world_mut(|w| w.release_corpse_grab(corpse_id))
 }
 
 /// Alias for [`PhysicsWorld`] for callers referring to the presentation ragdoll world.
@@ -3131,12 +3386,28 @@ impl PhysicsWorld {
             field.id = self.next_vortex_id;
             self.next_vortex_id = self.next_vortex_id.wrapping_add(1).max(1);
         } else if let Some(existing) = self.vortices.iter_mut().find(|v| v.id == field.id) {
-            *existing = field.clone();
+            let is_missile = field.missile_id.is_some();
+            *existing = field;
+            if is_missile {
+                self.missile_vortex_ids.insert(existing.id);
+            }
             return existing.id;
         }
         let id = field.id;
+        if field.missile_id.is_some() {
+            self.missile_vortex_ids.insert(id);
+        }
         self.vortices.push(field);
         id
+    }
+
+    /// Removes an active [`VortexField`] by ID. Returns `true` if a vortex was removed.
+    pub fn remove_vortex(&mut self, id: u64) -> bool {
+        let before = self.vortices.len();
+        self.vortices.retain(|v| v.id != id);
+        self.missile_vortex_ids.remove(&id);
+        self.missile_vortices.retain(|_, vid| *vid != id);
+        self.vortices.len() != before
     }
 
     /// Emits radial blast or tangential vortex force fields for a cast skill using its default
@@ -4057,8 +4328,6 @@ impl PhysicsWorld {
         if !origin_x.is_finite() || !origin_y.is_finite() {
             return false;
         }
-        let frame = self.frame_index;
-        let scale = self.config.impulse_scale;
         let (base_radius, strength, upward_lift) = match skill_physics_spec(u32::from(skill_id)) {
             Some(SkillPhysicsSpec::RadialBlast {
                 radius,
@@ -4073,6 +4342,37 @@ impl PhysicsWorld {
             }) => (radius, strength, upward_lift),
             _ => (16.0, 28.0, 14.0),
         };
+        self.apply_server_corpse_launch_with_params(
+            corpse_id,
+            origin_x,
+            origin_y,
+            base_radius,
+            strength,
+            upward_lift,
+        )
+    }
+
+    /// Triggers a synchronized blast launch on `corpse_id` using explicit blast parameters
+    /// `(base_radius, strength, upward_lift)` and marks it airborne.
+    pub fn apply_server_corpse_launch_with_params(
+        &mut self,
+        corpse_id: u64,
+        origin_x: f32,
+        origin_y: f32,
+        base_radius: f32,
+        strength: f32,
+        upward_lift: f32,
+    ) -> bool {
+        if !origin_x.is_finite()
+            || !origin_y.is_finite()
+            || !base_radius.is_finite()
+            || !strength.is_finite()
+            || !upward_lift.is_finite()
+        {
+            return false;
+        }
+        let frame = self.frame_index;
+        let scale = self.config.impulse_scale;
 
         let mut apply_to = |r: &mut SkeletonRagdoll| {
             r.grab_owner = None;
@@ -4099,6 +4399,32 @@ impl PhysicsWorld {
                 if (k & 0xFFFF_FFFF) == corpse_id {
                     apply_to(r);
                     matched = true;
+                }
+            }
+            return matched;
+        }
+        false
+    }
+
+    /// Releases any active exclusive [`GrabOwner`] lock on `corpse_id` (e.g. S2C `0xEC` `0x04`
+    /// `GrabRelease`) so the corpse flings out tangentially and falls under gravity.
+    pub fn release_corpse_grab(&mut self, corpse_id: u64) -> bool {
+        let frame = self.frame_index;
+        if let Some(r) = self.ragdolls.get_mut(&corpse_id) {
+            let had = r.grab_owner.is_some();
+            r.release_grab();
+            r.last_seen_frame = frame;
+            return had;
+        }
+        if corpse_id <= u32::MAX as u64 {
+            let mut matched = false;
+            for (&k, r) in self.ragdolls.iter_mut() {
+                if (k & 0xFFFF_FFFF) == corpse_id {
+                    if r.grab_owner.is_some() {
+                        matched = true;
+                    }
+                    r.release_grab();
+                    r.last_seen_frame = frame;
                 }
             }
             return matched;

@@ -12,8 +12,9 @@ use d2r_legacy::renderer::{
     LegacyLightingQuality, LegacyMissile, LegacyMissileSprite, LegacyRenderConfig, LegacyRenderer,
     LegacyResolution, LegacyScene, PlacedDt1Tile,
 };
-use d2r_legacy::animdata::{ANIMDATA_BUCKETS, ANIMDATA_RECORD_BYTES};
-use d2r_legacy::AnimData;
+use d2r_legacy::anim_data::{
+    cof_name_hash, AnimDataTable, ANIM_DATA_BUCKETS, ANIM_DATA_RECORD_BYTES,
+};
 use d2r_options::display::LegacyVideoOptions;
 use std::sync::Arc;
 
@@ -835,17 +836,17 @@ fn pl2_item_transform_map_and_animdata_parse() {
     assert_eq!(pl2.item_transform_map(20), pl2.inv_color_map(15));
     assert!(pl2.item_transform_map(21).is_none());
 
-    let mut buckets: Vec<Vec<[u8; ANIMDATA_RECORD_BYTES]>> = vec![Vec::new(); ANIMDATA_BUCKETS];
+    let mut buckets: Vec<Vec<[u8; ANIM_DATA_RECORD_BYTES]>> = vec![Vec::new(); ANIM_DATA_BUCKETS];
     for &(name, frames, speed, trigger_frame, trigger_val) in &[
-        ("SOTNSTF", 16u32, 256i32, 7usize, 1u8),
-        ("ama1hth", 12u32, 192i32, 5usize, 2u8),
+        ("SOTNSTF", 16u32, 256u32, 7usize, 1u8),
+        ("ama1hth", 12u32, 192u32, 5usize, 2u8),
     ] {
-        let mut rec = [0u8; ANIMDATA_RECORD_BYTES];
+        let mut rec = [0u8; ANIM_DATA_RECORD_BYTES];
         rec[..name.len()].copy_from_slice(name.as_bytes());
         rec[8..12].copy_from_slice(&frames.to_le_bytes());
         rec[12..16].copy_from_slice(&speed.to_le_bytes());
         rec[16 + trigger_frame] = trigger_val;
-        buckets[AnimData::hash_name(name) as usize].push(rec);
+        buckets[cof_name_hash(name) as usize].push(rec);
     }
     let mut raw = Vec::new();
     for bucket in buckets {
@@ -855,18 +856,18 @@ fn pl2_item_transform_map_and_animdata_parse() {
         }
     }
 
-    let anim = AnimData::parse(&raw).expect("parse synthetic animdata.d2");
+    let anim = AnimDataTable::parse(&raw).expect("parse synthetic animdata.d2");
     assert_eq!(anim.len(), 2);
     let sorc = anim.get("sotnstf.cof").expect("lookup with .cof suffix");
     assert_eq!(sorc.frames_per_dir, 16);
     assert!((sorc.fps() - 25.0).abs() < 1e-5);
-    assert_eq!(sorc.trigger_at(7), 1);
-    assert_eq!(sorc.first_trigger_frame(), Some(7));
+    assert_eq!(sorc.frame_flag(7), 1);
+    assert_eq!(sorc.first_action_frame(), Some((7, 1)));
 
     let amazon = anim.get("AMA1HTH").expect("case-insensitive lookup");
     assert_eq!(amazon.frames_per_dir, 12);
     assert!((amazon.fps() - 18.75).abs() < 1e-5);
-    assert_eq!(amazon.first_trigger_frame(), Some(5));
+    assert_eq!(amazon.first_action_frame(), Some((5, 2)));
 }
 
 #[test]

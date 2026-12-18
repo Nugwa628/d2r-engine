@@ -2036,7 +2036,7 @@ pub fn frame(streamer: &mut ParticleStreamer, bound: &dyn Fn(u64) -> bool, groun
                 let bytes = d2r_assets::gamefiles::read_under(&root.join(".local/extracted"), &sup.definition).map_err(|e| e.to_string())?;
                 if let Some(world) = &world { return world.definitions.resolve(root, &sup.definition, bytes); }
                 let v: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-                Ok(std::sync::Arc::new(definition_vfx(&v)))
+                Ok(std::sync::Arc::new(resolve_definition_vfx(root, &v)))
             });
             let definition = match def {
                 Ok(d) => d.clone(),
@@ -2379,7 +2379,7 @@ fn icons(s: &mut State, streamer: &mut ParticleStreamer, world: &Option<std::syn
             let bytes = d2r_assets::gamefiles::read_under(&root.join(".local/extracted"), definition).map_err(|e| e.to_string())?;
             if let Some(world) = world { return world.definitions.resolve(root, definition, bytes); }
             let v: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            Ok(std::sync::Arc::new(definition_vfx(&v)))
+            Ok(std::sync::Arc::new(resolve_definition_vfx(root, &v)))
         });
         let overlay = match def {
             Ok(d) => d.clone(),
@@ -4125,5 +4125,221 @@ mod tests {
         assert!(dreport.errors.is_empty(), "FX_DurielPortalDust native errors: {:?}", dreport.errors);
         assert!(dust_max > 0, "FX_DurielPortalDust must emit live dust particles in state 1");
         streamer.despawn_dynamic(dserial);
+    }
+
+    /// Installed-CASC shrine verification across candle flames, bone-attached brazier VFX,
+    /// floating shrine type icons (`SHRINE_ICONS`), and player shrine buff state overlays (`states.txt` 128..=137).
+    #[test]
+    #[ignore = "requires installed D2R game files"]
+    fn shrine_candles_icons_and_bone_attachments_match_installed_assets() {
+        use d2r_particles::pvm::{EffectProgram, InstanceConfig};
+        use std::sync::Arc;
+        let gf = d2r_assets::gamefiles::require();
+        let root = Path::new(".");
+        let xf = |m: &[f32; 16], p: [f32; 3]| -> [f32; 3] {
+            std::array::from_fn(|c| p[0] * m[c] + p[1] * m[4 + c] + p[2] * m[8 + c] + m[12 + c])
+        };
+
+        // 1. forest_altar (objects.txt 81): the tall dark rock shrine with 10 melted-wax candles.
+        let fa_path = "data/hd/objects/env_stone/forest_altar.json";
+        let fa_bytes = gf.read(fa_path).expect("forest_altar.json");
+        let fa_def = crate::object_pick::ObjectDefinition::parse(fa_path, &fa_bytes).expect("parse forest_altar");
+        let fa_root = crate::object_pick::root_world(&fa_def, [0., 0.], 0.).expect("forest_altar root");
+        let fa_parts = crate::object_pick::part_worlds(&fa_def, &fa_root).expect("forest_altar parts");
+        let fa_model_bytes = gf.read("data/hd/objects/env_stone/forest_altar/model/torso_lod0.model").expect("forest_altar torso");
+        let fa_model = d2r_assets::model::read_model(&mut d2r_assets::gr2::Reader::new(&fa_model_bytes).unwrap()).unwrap();
+        let (mut fa_min, mut fa_max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for mesh in &fa_model.meshes {
+            for v in &mesh.vertices {
+                let p = xf(&fa_parts[0], v.position);
+                for c in 0..3 {
+                    fa_min[c] = fa_min[c].min(p[c]);
+                    fa_max[c] = fa_max[c].max(p[c]);
+                }
+            }
+        }
+        let fa_json: Value = serde_json::from_slice(&fa_bytes).unwrap();
+        let (fa_q, fa_vfx) = resolve_definition_vfx(root, &fa_json);
+        assert_eq!(fa_q, [0., 0., 0., 1.], "forest_altar root rotation must stay identity");
+        assert_eq!(fa_vfx.len(), 1);
+        let fa_prog_bytes = gf.read(&fa_vfx[0].filename).expect("vfx_forest_altar.particles");
+        let fa_prog = Arc::new(EffectProgram::bind(&fa_prog_bytes).map_err(|e| e.0).unwrap());
+        let fa_plans = d2r_particles::pvm::capture::plan(&fa_prog).unwrap();
+        let mut fa_s0 = crate::map_particles::cast::new_instance(
+            fa_prog.clone(),
+            InstanceConfig { object_state: Some(0), owner_q: Some([0., 0., 0., 1.]), ..Default::default() },
+        ).unwrap();
+        for _ in 0..60 {
+            fa_s0.tick_frame(1.0 / 60.0).unwrap();
+        }
+        let j0: Value = serde_json::from_str(&fa_s0.frame_json(&fa_plans, 59, 0)).unwrap();
+        let flame_layers = [6usize, 8, 10, 12, 15, 17, 19, 21, 23, 25];
+        let mut flame_positions = Vec::new();
+        for &li in &flame_layers {
+            assert!(fa_s0.alive(li) > 0, "forest_altar Neutral flame layer {li} must be live");
+            let layer = &j0["layers"][li];
+            let part = &layer["particles"][0];
+            let pos = part["inputs"].as_array().unwrap().iter().find(|inp| {
+                let n = inp["name"].as_str().unwrap_or("");
+                (n.to_ascii_lowercase().contains("position") || inp["semantic"].as_u64() == Some(0))
+                    && inp["components"].as_u64().unwrap_or(0) >= 3
+            }).expect("flame position input");
+            let w: [f32; 3] = std::array::from_fn(|c| f32::from_bits(pos["words"][c].as_u64().unwrap() as u32));
+            flame_positions.push((li, w));
+            assert!(
+                w[0] >= fa_min[0] - 0.25 && w[0] <= fa_max[0] + 0.25
+                    && w[2] >= fa_min[2] - 0.25 && w[2] <= fa_max[2] + 0.25
+                    && w[1] >= 1.5 && w[1] <= fa_max[1],
+                "forest_altar flame layer {li} at {w:?} outside rock bounds min={fa_min:?} max={fa_max:?}"
+            );
+        }
+        assert!(fa_s0.alive(1) > 0, "forest_altar Neutral warm candle light (layer 1) must be live");
+        let mut fa_s1 = crate::map_particles::cast::new_instance(
+            fa_prog.clone(),
+            InstanceConfig { object_state: Some(1), owner_q: Some([0., 0., 0., 1.]), ..Default::default() },
+        ).unwrap();
+        for _ in 0..30 {
+            fa_s1.tick_frame(1.0 / 60.0).unwrap();
+        }
+        assert!(fa_s1.alive(3) > 0, "forest_altar Operating red light (layer 3) must be live");
+        let mut fa_s2 = crate::map_particles::cast::new_instance(
+            fa_prog.clone(),
+            InstanceConfig { object_state: Some(2), owner_q: Some([0., 0., 0., 1.]), ..Default::default() },
+        ).unwrap();
+        for _ in 0..60 {
+            fa_s2.tick_frame(1.0 / 60.0).unwrap();
+        }
+        for li in [7usize, 9, 11, 13, 16, 18, 20, 22, 24, 26] {
+            assert!(fa_s2.alive(li) > 0, "forest_altar Opened smoke layer {li} must be live");
+        }
+        eprintln!(
+            "forest_altar verified: rock bounds min={fa_min:?} max={fa_max:?}; 10 Neutral candle flames={flame_positions:?}"
+        );
+
+        // 2. holy_shrine_act_1 (objects.txt 260): installed asset routes only __e_Operating and omits special1.model.
+        let hs_path = "data/hd/objects/shrines_other/holy_shrine_act_1.json";
+        let hs_json: Value = serde_json::from_slice(&gf.read(hs_path).unwrap()).unwrap();
+        let (hs_q, hs_vfx) = resolve_definition_vfx(root, &hs_json);
+        assert_eq!(hs_q, [0., 0., 0., 1.]);
+        assert_eq!(hs_vfx.len(), 1);
+        assert!(!gf.contains("data/hd/objects/shrines_other/holy_shrine_act_1/model/special1.model"));
+        assert!(!gf.contains("data/hd/objects/shrines_other/holy_shrine_act_1/model/special1_lod0.model"));
+        let hs_prog = EffectProgram::bind(&gf.read(&hs_vfx[0].filename).unwrap()).map_err(|e| e.0).unwrap();
+        assert!(!hs_prog.routes.iter().any(|r| r.channel == "__e_Neutral"), "holy_shrine_act_1 has no __e_Neutral routes");
+        assert!(hs_prog.routes.iter().any(|r| r.channel == "__e_Operating"), "holy_shrine_act_1 routes __e_Operating");
+
+        // 3. snake_woman_shrine (objects.txt 116): EntityAttachmentDefinitionComponent targetbone lifts brazier flames.
+        let sw_path = "data/hd/objects/shrines_other/snake_woman_shrine.json";
+        let sw_bytes = gf.read(sw_path).expect("snake_woman_shrine.json");
+        let sw_def = crate::object_pick::ObjectDefinition::parse(sw_path, &sw_bytes).unwrap();
+        let sw_root = crate::object_pick::root_world(&sw_def, [0., 0.], 0.).unwrap();
+        let sw_parts = crate::object_pick::part_worlds(&sw_def, &sw_root).unwrap();
+        let sw_model_bytes = gf.read("data/hd/objects/shrines_other/snake_woman_shrine/model/torso_lod0.model").unwrap();
+        let sw_model = d2r_assets::model::read_model(&mut d2r_assets::gr2::Reader::new(&sw_model_bytes).unwrap()).unwrap();
+        let (mut sw_min, mut sw_max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for mesh in &sw_model.meshes {
+            for v in &mesh.vertices {
+                let p = xf(&sw_parts[0], v.position);
+                for c in 0..3 {
+                    sw_min[c] = sw_min[c].min(p[c]);
+                    sw_max[c] = sw_max[c].max(p[c]);
+                }
+            }
+        }
+        let sw_json: Value = serde_json::from_slice(&sw_bytes).unwrap();
+        let sw_skel = gf.read("data/hd/objects/shrines_other/snake_woman_shrine/skeleton/snake_woman_shrine.skeleton").unwrap();
+        let l_bone = crate::map_cows::bind_bone_world(&sw_skel, "L_brazier_smoke_jnt").unwrap();
+        let r_bone = crate::map_cows::bind_bone_world(&sw_skel, "R_brazier_smoke_jnt").unwrap();
+        let (_, sw_raw) = definition_vfx(&sw_json);
+        let (sw_q, sw_resolved) = resolve_definition_vfx(root, &sw_json);
+        assert_eq!(sw_q, [0., 0., 0., 1.]);
+        assert_eq!(sw_resolved.len(), 2);
+        eprintln!(
+            "snake_woman_shrine bounds min={sw_min:?} max={sw_max:?}; L_bone_t={:?} R_bone_t={:?}; raw={:?} -> resolved={:?}",
+            &l_bone[12..15],
+            &r_bone[12..15],
+            sw_raw.iter().map(|v| (&v.entity, v.local)).collect::<Vec<_>>(),
+            sw_resolved.iter().map(|v| (&v.entity, v.local)).collect::<Vec<_>>(),
+        );
+        // Verify raw fallback was near floor (|y| < 1.0) while bone-resolved sits at elevated brazier height.
+        for v in &sw_raw {
+            assert!(v.local[1].abs() < 1.0, "expected unattached raw offset near floor, got {:?}", v.local);
+        }
+        for v in &sw_resolved {
+            assert!(
+                v.local[1] > 2.0 && v.local[1] <= f64::from(sw_max[1]) + 1.5,
+                "snake_woman_shrine {} resolved Y={:.2} must sit at brazier height (model max Y={:.2})",
+                v.entity, v.local[1], sw_max[1]
+            );
+            assert!(
+                v.local[0] >= f64::from(sw_min[0]) - 1.5 && v.local[0] <= f64::from(sw_max[0]) + 1.5
+                    && v.local[2] >= f64::from(sw_min[2]) - 1.5 && v.local[2] <= f64::from(sw_max[2]) + 1.5,
+                "snake_woman_shrine {} resolved XZ={:?} outside statue bounds min={sw_min:?} max={sw_max:?}",
+                v.entity, v.local
+            );
+        }
+        // Audit all installed object definitions for EntityAttachmentDefinitionComponent + VfxDefinitionComponent.
+        let mut bone_attached_objects = Vec::new();
+        for name in gf.paths().filter(|p| p.starts_with("data/hd/objects/") && p.ends_with(".json") && !p.contains("state_machine")) {
+            let Ok(bytes) = gf.read(name) else { continue };
+            let Ok(v) = serde_json::from_slice::<Value>(&bytes) else { continue };
+            let has_vfx_attach = v["entities"].as_array().into_iter().flatten().any(|e| {
+                let comps: Vec<&Value> = e["components"].as_array().into_iter().flatten().collect();
+                comps.iter().any(|c| c["type"] == "VfxDefinitionComponent")
+                    && comps.iter().any(|c| c["type"] == "EntityAttachmentDefinitionComponent")
+            });
+            if has_vfx_attach {
+                let (_, raw) = definition_vfx(&v);
+                let (_, res) = resolve_definition_vfx(root, &v);
+                bone_attached_objects.push((name.to_string(), raw.len(), res.iter().map(|x| (x.entity.clone(), x.local)).collect::<Vec<_>>()));
+            }
+        }
+        eprintln!("installed object definitions with bone-attached VFX ({}): {bone_attached_objects:?}", bone_attached_objects.len());
+        assert!(
+            bone_attached_objects.iter().any(|(n, _, _)| n.ends_with("snake_woman_shrine.json")),
+            "snake_woman_shrine.json must be discovered in installed object scan"
+        );
+
+        // 4. All 10 floating shrine icons (codes 6..=15) and player shrine states (128..=137).
+        let overlay_txt = String::from_utf8_lossy(&gf.read("data/global/excel/overlay.txt").unwrap()).into_owned();
+        let terms = overlay_object_terms(&overlay_txt).unwrap();
+        for &(code, name) in &SHRINE_ICONS {
+            assert_eq!(terms.get(name), Some(&14), "overlay.txt {name} Height1 must be 14");
+            let def_path = shrine_icon(code).unwrap_or_else(|| panic!("missing icon for shrine code {code}"));
+            let ov_json: Value = serde_json::from_slice(&gf.read(def_path).unwrap()).unwrap();
+            let (_, ov_vfx) = definition_vfx(&ov_json);
+            assert_eq!(ov_vfx.len(), 1, "{def_path} must have 1 VFX entity");
+            let prog = Arc::new(EffectProgram::bind(&gf.read(&ov_vfx[0].filename).unwrap()).map_err(|e| e.0).unwrap());
+            let mut inst = crate::map_particles::cast::new_instance(
+                prog.clone(),
+                InstanceConfig { owner_q: Some([0., 0., 0., 1.]), ..Default::default() },
+            ).unwrap();
+            for _ in 0..60 {
+                inst.tick_frame(1.0 / 60.0).unwrap();
+            }
+            let alive_total: usize = (0..prog.layers.len()).map(|l| inst.alive(l)).sum();
+            assert!(alive_total > 0, "shrine icon {name} must have live particles at 1 s");
+        }
+        let states_txt = String::from_utf8_lossy(&gf.read("data/global/excel/states.txt").unwrap()).into_owned();
+        let mut lines = states_txt.lines();
+        let hdr: Vec<&str> = lines.next().unwrap().split('\t').map(str::trim).collect();
+        let i_state = hdr.iter().position(|h| *h == "state").unwrap();
+        let i_id = hdr.iter().position(|h| *h == "*ID").unwrap();
+        let i_ov1 = hdr.iter().position(|h| *h == "overlay1").unwrap();
+        let mut verified_states = 0usize;
+        for line in lines {
+            let cells: Vec<&str> = line.split('\t').collect();
+            let Some(id) = cells.get(i_id).and_then(|c| c.trim().parse::<u16>().ok()) else { continue };
+            if (128..=137).contains(&id) {
+                let ov1 = cells.get(i_ov1).map(|c| c.trim()).unwrap_or("");
+                let hold = crate::world_frame::unit_overlay::HOLDS
+                    .iter()
+                    .find(|a| a.name.eq_ignore_ascii_case(ov1))
+                    .unwrap_or_else(|| panic!("states.txt row {id} ({}) overlay1 {ov1:?} missing from HOLDS", cells[i_state]));
+                assert!(gf.contains(hold.definition), "missing installed overlay {}", hold.definition);
+                verified_states += 1;
+            }
+        }
+        assert_eq!(verified_states, 10, "all 10 shrine buff states 128..=137 must map to HOLDS");
     }
 }

@@ -152,6 +152,137 @@ pub fn definition_vfx(def: &Value) -> ([f64; 4], Vec<Vfx>) {
         (q, out)
 }
 
+/// Resolve `EntityAttachmentDefinitionComponent` bone offsets on server object VFX entities
+/// (for example `snake_woman_shrine` brazier joints `L_brazier_smoke_jnt` / `R_brazier_smoke_jnt`).
+/// Off: `D2R_OBJECT_FX_BONE_ATTACH=0`.
+pub fn bone_attach_on() -> bool {
+    std::env::var_os("D2R_OBJECT_FX_BONE_ATTACH").is_none_or(|v| v != "0")
+}
+
+/// Compose an entity's bone-local `TransformDefinitionComponent` with its target bone's bind-pose
+/// world transform (row-vector convention: `entity_local * bone_world`) and return the resulting
+/// object-local translation. When `inherit_only_position` is true, only the bone's translation is
+/// inherited (the entity's local offset is not rotated by the bone).
+pub fn compose_bone_attached_local(entity_local: &[f32; 16], bone_world: &[f32; 16]) -> [f64; 3] {
+    let attached = d2r_animation::multiply(entity_local, bone_world);
+    [f64::from(attached[12]), f64::from(attached[13]), f64::from(attached[14])]
+}
+
+pub fn compose_bone_attached_local_with(
+    entity_local: &[f32; 16],
+    bone_world: &[f32; 16],
+    inherit_only_position: bool,
+) -> [f64; 3] {
+    if inherit_only_position {
+        [
+            f64::from(entity_local[12]) + f64::from(bone_world[12]),
+            f64::from(entity_local[13]) + f64::from(bone_world[13]),
+            f64::from(entity_local[14]) + f64::from(bone_world[14]),
+        ]
+    } else {
+        compose_bone_attached_local(entity_local, bone_world)
+    }
+}
+
+fn entity_local_matrix(tr: Option<&Value>) -> [f32; 16] {
+    let Some(t) = tr else {
+        return d2r_animation::identity();
+    };
+    let f = |k: &str, a: &str, d: f64| t[k][a].as_f64().unwrap_or(d) as f32;
+    let s = [f("scale", "x", 1.), f("scale", "y", 1.), f("scale", "z", 1.)];
+    let local = d2r_animation::Transform {
+        flags: 0,
+        translation: [f("position", "x", 0.), f("position", "y", 0.), f("position", "z", 0.)],
+        rotation: [f("orientation", "x", 0.), f("orientation", "y", 0.), f("orientation", "z", 0.), f("orientation", "w", 1.)],
+        scale: [s[0], 0., 0., 0., s[1], 0., 0., 0., s[2]],
+    };
+    d2r_animation::compose(&local).unwrap_or_else(|_| d2r_animation::identity())
+}
+
+/// Like [`definition_vfx`], additionally resolving any `EntityAttachmentDefinitionComponent`
+/// `targetbone` against the definition's `SkeletonDefinitionComponent` bind pose.
+pub fn resolve_definition_vfx_with<F>(def: &Value, mut read_skeleton: F) -> ([f64; 4], Vec<Vfx>)
+where
+    F: FnMut(&str) -> Option<Vec<u8>>,
+{
+    let (q, mut out) = definition_vfx(def);
+    if !bone_attach_on() || out.is_empty() {
+        return (q, out);
+    }
+    let skeleton_path = def["entities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|e| e["components"].as_array().into_iter().flatten())
+        .find(|c| c["type"] == "SkeletonDefinitionComponent")
+        .and_then(|c| c["filename"].as_str())
+        .filter(|s| !s.is_empty());
+    let Some(skeleton_path) = skeleton_path else {
+        return (q, out);
+    };
+    let torso_scale = if crate::object_pick::object_scale_on() {
+        def["entities"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|e| e["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("entity_torso")))
+            .and_then(|e| {
+                e["components"]
+                    .as_array()?
+                    .iter()
+                    .find(|c| c["type"] == "TransformDefinitionComponent")
+            })
+            .map(|t| {
+                let f = |a: &str| t["scale"][a].as_f64().unwrap_or(1.0);
+                [f("x"), f("y"), f("z")]
+            })
+            .unwrap_or([1.0, 1.0, 1.0])
+    } else {
+        [1.0, 1.0, 1.0]
+    };
+    let mut skeleton_bytes: Option<Option<Vec<u8>>> = None;
+    let mut vfx_idx = 0usize;
+    for e in def["entities"].as_array().into_iter().flatten() {
+        let comps: Vec<&Value> = e["components"].as_array().into_iter().flatten().collect();
+        let target_bone = comps
+            .iter()
+            .find(|c| c["type"] == "EntityAttachmentDefinitionComponent")
+            .and_then(|c| c["targetbone"].as_str())
+            .filter(|s| !s.is_empty());
+        let tr = comps.iter().find(|c| c["type"] == "TransformDefinitionComponent").copied();
+        for c in &comps {
+            if c["type"].as_str() == Some("VfxDefinitionComponent") && c["filename"].as_str().is_some() {
+                if let (Some(bone), Some(item)) = (target_bone, out.get_mut(vfx_idx)) {
+                    let bytes = skeleton_bytes.get_or_insert_with(|| read_skeleton(skeleton_path));
+                    if let Some(skel) = bytes.as_deref()
+                        && let Ok(bone_world) = crate::map_cows::bind_bone_world(skel, bone)
+                    {
+                        let local = entity_local_matrix(tr);
+                        let inherit_only_pos = tr
+                            .and_then(|t| t["inheritOnlyPosition"].as_bool())
+                            .unwrap_or(false);
+                        let attached = compose_bone_attached_local_with(&local, &bone_world, inherit_only_pos);
+                        item.local = [
+                            attached[0] * torso_scale[0],
+                            attached[1] * torso_scale[1],
+                            attached[2] * torso_scale[2],
+                        ];
+                    }
+                }
+                vfx_idx += 1;
+            }
+        }
+    }
+    (q, out)
+}
+
+/// Resolve an HD object definition's root rotation and VFX placements, including any skeleton
+/// bone attachments read from installed game files under `root`.
+pub fn resolve_definition_vfx(root: &Path, def: &Value) -> ([f64; 4], Vec<Vfx>) {
+    let extracted = root.join(".local/extracted");
+    resolve_definition_vfx_with(def, |path| d2r_assets::gamefiles::read_under(&extracted, path).ok())
+}
+
 pub fn is_portal_vfx(filename: &str) -> bool {
     let f = filename.replace('\\', "/").to_ascii_lowercase();
     f.contains("/vfx_only/town_portal/vfx_town_portal_")
@@ -372,7 +503,7 @@ impl Definitions {
             return Ok(parsed.clone());
         }
         let value: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        let parsed = std::sync::Arc::new(definition_vfx(&value));
+        let parsed = std::sync::Arc::new(resolve_definition_vfx(root, &value));
         entries.insert(key, (bytes, parsed.clone()));
         Ok(parsed)
     }
@@ -481,4 +612,49 @@ fn chronicle_portal_inputs_follow_object_and_session_lifetimes() {
     inputs.end();
     inputs.set_chronicle_portal(8, true);
     assert!(!inputs.chronicle_portal(8));
+}
+
+#[test]
+fn compose_bone_attached_local_applies_entity_offset_in_bone_frame() {
+    // 90 deg yaw about +Y rotates local +X to -Z (row-vector convention), then adds bone translation.
+    let bone_world = d2r_animation::compose(&d2r_animation::Transform {
+        flags: 7,
+        translation: [2.0, 9.0, -1.5],
+        rotation: [0.0, std::f32::consts::FRAC_1_SQRT_2, 0.0, std::f32::consts::FRAC_1_SQRT_2],
+        scale: [1., 0., 0., 0., 1., 0., 0., 0., 1.],
+    })
+    .unwrap();
+    let entity_local = d2r_animation::compose(&d2r_animation::Transform {
+        flags: 7,
+        translation: [1.0, -0.5, 0.0],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1., 0., 0., 0., 1., 0., 0., 0., 1.],
+    })
+    .unwrap();
+    let out = compose_bone_attached_local(&entity_local, &bone_world);
+    assert!((out[0] - 2.0).abs() < 1e-4, "x={}", out[0]);
+    assert!((out[1] - 8.5).abs() < 1e-4, "y={}", out[1]);
+    assert!((out[2] - -2.5).abs() < 1e-4, "z={}", out[2]);
+    let pos_only = compose_bone_attached_local_with(&entity_local, &bone_world, true);
+    assert!((pos_only[0] - 3.0).abs() < 1e-4, "x={}", pos_only[0]);
+    assert!((pos_only[1] - 8.5).abs() < 1e-4, "y={}", pos_only[1]);
+    assert!((pos_only[2] - -1.5).abs() < 1e-4, "z={}", pos_only[2]);
+}
+
+#[test]
+fn resolve_definition_vfx_preserves_unattached_entities_when_no_skeleton() {
+    let def = serde_json::json!({
+        "entities": [
+            {"name": "entity_root", "components": [{"type": "UnitRootComponent", "doNotInheritRotation": false}]},
+            {"name": "entity_vfx", "components": [
+                {"type": "VfxDefinitionComponent", "filename": "data/hd/vfx/particles/test.particles"},
+                {"type": "TransformDefinitionComponent", "position": {"x": 2.9, "y": 2.7, "z": -2.3}}
+            ]}
+        ]
+    });
+    let (_, vfx) = resolve_definition_vfx_with(&def, |_| None);
+    assert_eq!(vfx.len(), 1);
+    assert!((vfx[0].local[0] - 2.9).abs() < 1e-6);
+    assert!((vfx[0].local[1] - 2.7).abs() < 1e-6);
+    assert!((vfx[0].local[2] - -2.3).abs() < 1e-6);
 }

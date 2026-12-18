@@ -49,6 +49,14 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+/// `monseq.txt` `seq_infernosentry` event frame (`event = 1` at frame 9 of 14 -> 0.36 s at 25 Hz).
+pub const INFERNO_SENTRY_RELEASE_TICKS: u32 = 9;
+pub const INFERNO_SENTRY_RELEASE_S: f32 = INFERNO_SENTRY_RELEASE_TICKS as f32 / CLASSIC_HZ;
+/// Dynamic point light stride for Wake of Fire wave pairs so multi-trap volleys stay inside the 64-light grid cap.
+const WAKE_WAVE_LIGHT_STRIDE: u32 = 3;
+/// Dynamic point light stride for Wake of Inferno flame bursts so multi-sentry streams stay inside the light grid cap.
+const INFERNO_BURST_LIGHT_STRIDE: u32 = 2;
+
 pub const OFF_ENV: &str = "D2R_TRAP_MISSILES";
 pub const WAKE_OF_DESTRUCTION_SENTRY: u32 = 281;
 pub const BOLT_SENTRY: u32 = 306;
@@ -294,8 +302,9 @@ pub enum TrapPlan {
     Wake { maker: MissilePlan, wave: MissilePlan },
     /// mon inferno sentry (311): flame stream repeating every `cadence` ticks for `base_duration + blvl` ticks.
     Inferno { flame: MissilePlan, base_range: i32, base_duration: i32, cadence: i32, synergy_skill: u32 },
-    /// mon death sentry (312): stationary corpse explosion at the target corpse.
-    CorpseExplosion(MissilePlan),
+    /// mon death sentry (312): stationary corpse explosion guts (`corpseexplosion`) + fiery explosion flash
+    /// (`explodingarrowexp` with `"Corpse Explosion"` skill filter) at the target corpse.
+    CorpseExplosion { guts: MissilePlan, blast: Option<MissilePlan> },
     /// NecromageMissile (338): Skeleton Mage elemental bolts (`necromage1..4` = pos, cld, fir, lht).
     MageBolts(Box<[MissilePlan; 4]>),
 }
@@ -393,7 +402,7 @@ pub fn pack_plans(read: Read) -> Vec<(u32, Result<MissilePlan, String>)> {
             }
             Ok(p) => {
                 let plan = match p {
-                    TrapPlan::Charged { plan, .. } | TrapPlan::Bolt(plan) | TrapPlan::CorpseExplosion(plan) => plan,
+                    TrapPlan::Charged { plan, .. } | TrapPlan::Bolt(plan) | TrapPlan::CorpseExplosion { guts: plan, .. } => plan,
                     TrapPlan::Wake { maker, .. } => maker,
                     TrapPlan::Inferno { flame, .. } => flame,
                     TrapPlan::MageBolts(_) => unreachable!(),
@@ -1684,8 +1693,18 @@ pub fn trap_plan(read: Read, skill: u32, level: u8) -> Result<TrapPlan, String> 
             }
             let m = missile_row("cltmissilea")?;
             let frames = int(m, "Range").filter(|r| *r > 0).ok_or("corpseexplosion has no Range")?;
-            let burst = plan_row_icase(read, &map, m, skill, &name, frames as f32)?;
-            Ok(TrapPlan::CorpseExplosion(burst))
+            let guts = plan_row_icase(read, &map, m, skill, &name, frames as f32)?;
+            // `deathsentryexplode` (`expansion_dethsentry_02.json`) carries no HD particle program; pair the guts
+            // burst with the installed `"Corpse Explosion"` blast (`explodingarrowexp` -> `vfx_exp_arrow_explode_corpse_explosion.particles`),
+            // matching Necromancer Corpse Explosion (74) and Nihlathak Corpse Explosion (351).
+            let blast = missiles
+                .iter()
+                .find(|r| r.get("Missile").is_some_and(|v| v.eq_ignore_ascii_case("explodingarrowexp")))
+                .and_then(|bm| {
+                    let bframes = int(bm, "Range").filter(|r| *r > 0).unwrap_or(16);
+                    plan_row_icase(read, &map, bm, skill, "Corpse Explosion", bframes as f32).ok()
+                });
+            Ok(TrapPlan::CorpseExplosion { guts, blast })
         }
         NECROMAGE_MISSILE => {
             let mut bolts = Vec::with_capacity(4);
@@ -1790,6 +1809,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
             }];
             let step_world = maker.speed_world_per_s / CLASSIC_HZ;
             let mut last_cell = world_cell(origin);
+            let mut crossing: u32 = 0;
             let ticks = maker.range_frames.round().max(0.0) as u32;
             for tick in 1..=ticks {
                 let d = step_world * tick as f32;
@@ -1798,6 +1818,8 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
                 if cell != last_cell {
                     last_cell = cell;
                     let delay_s = tick as f32 / CLASSIC_HZ;
+                    let emit_light = wave.light.is_some() && crossing % WAKE_WAVE_LIGHT_STRIDE == 0;
+                    crossing += 1;
                     for (side, dir) in [("L", perp), ("R", [-perp[0], 0.0, -perp[2]])] {
                         units.push(EffectUnit {
                             missile: None,
@@ -1811,7 +1833,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
                             motion: scaled_motion(Arc::new(Straight { dir, speed: wave.speed_world_per_s, range_s: wave_s }), wave),
                             running_for_life: false,
                             hide_at_end: false,
-                            light: wave.light.is_some(),
+                            light: emit_light,
                             label: format!("{label} {} wave {tick}{side}", wave.skill_name),
                             host_ints: Vec::new(),
                             seed: None,
@@ -1833,12 +1855,13 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
             let range_s = range_frames / CLASSIC_HZ;
             let mut units = Vec::new();
             let mut tick = 0;
+            let mut burst_idx: u32 = 0;
             while tick < duration_ticks {
                 units.push(EffectUnit {
                     missile: None,
                     program: flame.program.clone(),
                     anchor: origin,
-                    delay_s: tick as f32 / CLASSIC_HZ,
+                    delay_s: INFERNO_SENTRY_RELEASE_S + tick as f32 / CLASSIC_HZ,
                     life_s: range_s,
                     offset: flame.offset,
                     track: None,
@@ -1846,36 +1869,59 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
                     motion: scaled_motion(Arc::new(Straight { dir, speed: flame.speed_world_per_s, range_s }), flame),
                     running_for_life: false,
                     hide_at_end: false,
-                    light: flame.light.is_some(),
+                    light: flame.light.is_some() && burst_idx % INFERNO_BURST_LIGHT_STRIDE == 0,
                     label: format!("{label} {} t{tick}", flame.skill_name),
                     host_ints: Vec::new(),
                     seed: None,
                     policies: Vec::new(),
                 });
                 tick += step;
+                burst_idx += 1;
             }
             units
         }
-        TrapPlan::CorpseExplosion(burst) => {
-            let range_s = burst.range_frames / CLASSIC_HZ;
-            vec![EffectUnit {
+        TrapPlan::CorpseExplosion { guts, blast } => {
+            let guts_s = guts.range_frames / CLASSIC_HZ;
+            let mut units = vec![EffectUnit {
                 missile: None,
-                program: burst.program.clone(),
+                program: guts.program.clone(),
                 anchor: aim,
                 delay_s: 0.0,
-                life_s: range_s,
-                offset: burst.offset,
+                life_s: guts_s,
+                offset: guts.offset,
                 track: None,
-                missile_frames: Some((burst.range_frames, CLASSIC_HZ)),
-                motion: scaled_motion(Arc::new(Fixed { dir: [0.0, 0.0, 1.0] }), burst),
+                missile_frames: Some((guts.range_frames, CLASSIC_HZ)),
+                motion: scaled_motion(Arc::new(Fixed { dir: [0.0, 0.0, 1.0] }), guts),
                 running_for_life: false,
                 hide_at_end: false,
-                light: burst.light.is_some(),
-                label: format!("{label} {}", burst.skill_name),
+                light: guts.light.is_some(),
+                label: format!("{label} {}", guts.skill_name),
                 host_ints: Vec::new(),
                 seed: None,
                 policies: Vec::new(),
-            }]
+            }];
+            if let Some(bp) = blast {
+                let blast_s = (bp.range_frames / CLASSIC_HZ).max(0.45);
+                units.push(EffectUnit {
+                    missile: None,
+                    program: bp.program.clone(),
+                    anchor: aim,
+                    delay_s: 0.0,
+                    life_s: blast_s,
+                    offset: bp.offset,
+                    track: None,
+                    missile_frames: Some((bp.range_frames, CLASSIC_HZ)),
+                    motion: scaled_motion(Arc::new(Fixed { dir: [0.0, 0.0, 1.0] }), bp),
+                    running_for_life: false,
+                    hide_at_end: false,
+                    light: bp.light.is_some(),
+                    label: format!("{label} {} blast", guts.skill_name),
+                    host_ints: Vec::new(),
+                    seed: None,
+                    policies: Vec::new(),
+                });
+            }
+            units
         }
         TrapPlan::MageBolts(bolts) => {
             let b = &bolts[0];
@@ -1926,6 +1972,25 @@ fn necromage_element(id: u32) -> usize {
     })
 }
 
+/// Resolve a trap cast's world aim position from the live target position, the packet's `aim_delta_xz`,
+/// or (for directional trap projectiles, never corpse-targeted Death Sentry CE) the trap's current facing.
+fn resolve_trap_aim(
+    skill: u32,
+    origin: [f32; 3],
+    facing: Option<f32>,
+    target_pos: Option<[f32; 3]>,
+    aim_delta_xz: Option<[f32; 2]>,
+) -> Option<[f32; 3]> {
+    target_pos
+        .or_else(|| aim_delta_xz.map(|d| [origin[0] + d[0], origin[1], origin[2] + d[1]]))
+        .or_else(|| {
+            (skill != MON_DEATH_SENTRY)
+                .then_some(facing)
+                .flatten()
+                .map(|f| [origin[0] + f.cos() * 12.0, origin[1], origin[2] + f.sin() * 12.0])
+        })
+}
+
 /// The external unit position of a server id (latest generation).
 fn server_pos(id: u32) -> Option<[f32; 3]> {
     crate::map_external_units::with_external_units(|s| {
@@ -1971,7 +2036,7 @@ pub fn trap_frame(s: &mut super::super::ParticleStreamer, root_path: &std::path:
                             TrapPlan::Bolt(b) => println!("906 trap skill {} level {}: {} -> {} Range {} frames, {} world/s; {TRAP_POLICY}", c.skill, c.level, b.missile, b.program, b.range_frames, b.speed_world_per_s),
                             TrapPlan::Wake { maker, wave } => println!("906 trap skill {} level {}: {} ({} frames) + {} ({} frames) -> {}; {TRAP_POLICY}", c.skill, c.level, maker.missile, maker.range_frames, wave.missile, wave.range_frames, maker.program),
                             TrapPlan::Inferno { flame, base_range, base_duration, cadence, .. } => println!("906 trap skill {} level {}: {} -> {} base range {} duration {} cadence {}; {TRAP_POLICY}", c.skill, c.level, flame.missile, flame.program, base_range, base_duration, cadence),
-                            TrapPlan::CorpseExplosion(b) => println!("906 trap skill {} level {}: {} -> {} Range {} frames; {TRAP_POLICY}", c.skill, c.level, b.missile, b.program, b.range_frames),
+                            TrapPlan::CorpseExplosion { guts, blast } => println!("906 trap skill {} level {}: {} -> {} Range {} frames (blast {:?}); {TRAP_POLICY}", c.skill, c.level, guts.missile, guts.program, guts.range_frames, blast.as_ref().map(|b| &b.program)),
                             TrapPlan::MageBolts(bolts) => println!("906 trap skill {} level {}: necromage1..4 -> {}..{}; {TRAP_POLICY}", c.skill, c.level, bolts[0].program, bolts[3].program),
                         },
                         Err(e) => println!("906 trap skill {} level {} WITHHELD ({e})", c.skill, c.level),
@@ -1981,11 +2046,11 @@ pub fn trap_frame(s: &mut super::super::ParticleStreamer, root_path: &std::path:
                 .clone()
         };
         let Ok(plan) = plan else { continue };
-        let Some(origin) = server_pos(c.trap) else {
+        let Some((origin, facing)) = server_pose(c.trap) else {
             line(c.skill, || format!("skill {} of trap {} not drawn: no external unit", c.skill, c.trap));
             continue;
         };
-        let aim = c.target.and_then(server_pos).or_else(|| c.aim_delta_xz.map(|d| [origin[0] + d[0], origin[1], origin[2] + d[1]]));
+        let aim = resolve_trap_aim(c.skill, origin, facing, c.target.and_then(server_pos), c.aim_delta_xz);
         let Some(aim) = aim else {
             line(c.skill, || format!("skill {} of trap {} not drawn: target {:?} has no position", c.skill, c.trap, c.target));
             continue;
@@ -2073,25 +2138,26 @@ pub fn trap_frame(s: &mut super::super::ParticleStreamer, root_path: &std::path:
                             missile: flame.missile.clone(),
                             world: origin,
                             life_s,
-                            after_cast_s: 0.0,
+                            after_cast_s: INFERNO_SENTRY_RELEASE_S,
                             program: flame.program.clone(),
                             live_end: false,
                         });
                     }
-                    TrapPlan::CorpseExplosion(burst) => {
+                    TrapPlan::CorpseExplosion { guts, blast } => {
                         // Death Sentry 312: `explodingarrowexp` (`explosion_medium_1`) + `skills.txt` 312 `prgsound` (`necromancer_corpseexp_1`).
+                        let blast_prog = blast.as_ref().map_or_else(|| guts.program.clone(), |b| b.program.clone());
                         super::push_life(super::LifeEvent {
                             skill: c.skill,
                             missile: "explodingarrowexp".into(),
                             world: aim,
-                            life_s: (burst.range_frames / CLASSIC_HZ).max(0.2),
+                            life_s: (guts.range_frames / CLASSIC_HZ).max(0.2),
                             after_cast_s: 0.0,
-                            program: burst.program.clone(),
+                            program: blast_prog,
                             live_end: false,
                         });
                         super::push_hit(super::HitEvent {
-                            skill: burst.skill_name.clone(),
-                            missile: burst.missile.clone(),
+                            skill: guts.skill_name.clone(),
+                            missile: guts.missile.clone(),
                             after_cast_s: 0.0,
                             world: aim,
                             hit_sound: Some("necromancer_corpseexp_1".into()),
@@ -2195,6 +2261,8 @@ mod tests {
                     assert_eq!(wave.range_frames, 20.0);
                     let u = trap_units(&p, [0.0; 3], [20.0, 0.0, 0.0], "t");
                     assert!(u.len() >= 10 && u.len() % 2 == 1, "maker + symmetric L/R waves, got {}", u.len());
+                    let lit = u.iter().filter(|unit| unit.light).count();
+                    assert!(lit >= 3 && lit < u.len() / 2, "Wake of Fire wave lights must be strided (got {lit}/{})", u.len());
                 }
                 Ok(p @ TrapPlan::Inferno { .. }) => {
                     let TrapPlan::Inferno { flame, base_range, base_duration, cadence, synergy_skill } = &p else { unreachable!() };
@@ -2204,21 +2272,27 @@ mod tests {
                     assert_eq!(flame.offset, [0.0, 5.0, 0.0]);
                     assert_eq!((*base_range, *base_duration, *cadence, *synergy_skill), (20, 15, 3, 262));
                     set_local_blvl(262, Some(3));
-                    // Level 3 synergy: duration 18 ticks, cadence 3 -> ticks 0,3,6,9,12,15 = 6 bursts.
-                    assert_eq!(trap_units(&p, [0.0; 3], [20.0, 0.0, 0.0], "t").len(), 6);
+                    // Level 3 synergy: duration 18 ticks, cadence 3 -> ticks 0,3,6,9,12,15 = 6 bursts, starting at seq_infernosentry frame 9.
+                    let u3 = trap_units(&p, [0.0; 3], [20.0, 0.0, 0.0], "t");
+                    assert_eq!(u3.len(), 6);
+                    assert!((u3[0].delay_s - INFERNO_SENTRY_RELEASE_S).abs() < 1e-5, "delay={}", u3[0].delay_s);
+                    assert_eq!(u3.iter().filter(|unit| unit.light).count(), 3);
                     set_local_blvl(262, Some(20));
                     // Level 20 synergy: duration 35 ticks, cadence 3 -> 12 bursts.
                     assert_eq!(trap_units(&p, [0.0; 3], [20.0, 0.0, 0.0], "t").len(), 12);
                     set_local_blvl(262, None);
                 }
-                Ok(p @ TrapPlan::CorpseExplosion(_)) => {
-                    let TrapPlan::CorpseExplosion(b) = &p else { unreachable!() };
-                    println!("TRAP {skill} L{level}: ce {} ({}f) -> {}", b.missile, b.range_frames, b.program);
+                Ok(p @ TrapPlan::CorpseExplosion { .. }) => {
+                    let TrapPlan::CorpseExplosion { guts, blast } = &p else { unreachable!() };
+                    println!("TRAP {skill} L{level}: ce {} ({}f) -> {} + blast {:?}", guts.missile, guts.range_frames, guts.program, blast.as_ref().map(|b| &b.program));
                     assert_eq!(skill, MON_DEATH_SENTRY);
-                    assert!(b.program.ends_with("vfx_corpse_explosion.particles"), "{}", b.program);
+                    assert!(guts.program.ends_with("vfx_corpse_explosion.particles"), "{}", guts.program);
+                    let blast_plan = blast.as_ref().expect("Death Sentry CE must resolve explodingarrowexp blast");
+                    assert!(blast_plan.program.ends_with("vfx_exp_arrow_explode_corpse_explosion.particles"), "{}", blast_plan.program);
                     let u = trap_units(&p, [0.0; 3], [14.0, 0.0, 8.0], "t");
-                    assert_eq!(u.len(), 1);
+                    assert_eq!(u.len(), 2);
                     assert_eq!(u[0].anchor, [14.0, 0.0, 8.0]);
+                    assert_eq!(u[1].anchor, [14.0, 0.0, 8.0]);
                 }
                 Ok(p @ TrapPlan::MageBolts(_)) => {
                     let TrapPlan::MageBolts(bolts) = &p else { unreachable!() };
@@ -2384,6 +2458,28 @@ mod tests {
             }
             assert!(total_live > 0, "andariel_spell.particles produced live particles for dir {dir:?}");
         }
+    }
+
+    #[test]
+    fn resolve_trap_aim_falls_back_to_facing_except_death_sentry_ce() {
+        let origin = [100.0, 1.5, 200.0];
+        // Explicit target position always wins.
+        assert_eq!(
+            resolve_trap_aim(WAKE_OF_DESTRUCTION_SENTRY, origin, Some(0.0), Some([110.0, 1.5, 204.0]), Some([4.0, 2.0])),
+            Some([110.0, 1.5, 204.0])
+        );
+        // Aim delta is used when the target unit has no external position.
+        assert_eq!(
+            resolve_trap_aim(SENTRY_LIGHTNING, origin, Some(0.0), None, Some([6.0, -4.0])),
+            Some([106.0, 1.5, 196.0])
+        );
+        // Directional trap skills fall back to trap facing when neither target nor delta is available.
+        for skill in [WAKE_OF_DESTRUCTION_SENTRY, BOLT_SENTRY, MON_INFERNO_SENTRY, SENTRY_LIGHTNING, DEATH_SENTRY_LIGHTNING] {
+            let aim = resolve_trap_aim(skill, origin, Some(0.0), None, None).expect("facing fallback");
+            assert!((aim[0] - 112.0).abs() < 1e-4 && (aim[2] - 200.0).abs() < 1e-4, "skill {skill}: {aim:?}");
+        }
+        // Corpse-targeted Death Sentry CE never falls back to facing without a corpse position.
+        assert_eq!(resolve_trap_aim(MON_DEATH_SENTRY, origin, Some(0.0), None, None), None);
     }
 
     #[test]

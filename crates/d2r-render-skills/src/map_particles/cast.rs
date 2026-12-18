@@ -1623,7 +1623,7 @@ impl d2r_assets::prepared::Preparer for CastSorc {
         };
         let shape = format!("{shape}{}", super::castapi::state::barb_state::params());
         let shape = format!("{shape}{}", super::castapi::state::dust::params());
-        let shape = format!("{shape} bare-generate-inf{} fb-ground", crate::classfx::assassin::fireblast_sa_params()); // Bare Generate filters a +Inf offset (Frenzy row 163; an older entry holds its packaging refusal) + move Fire Blast screen-aligned explosion & ground bomb Standard body
+        let shape = format!("{shape} bare-generate-inf{} fb-ground{}", crate::classfx::assassin::fireblast_sa_params(), super::castapi::amazon::params()); // Bare Generate filters a +Inf offset (Frenzy row 163; an older entry holds its packaging refusal) + move Fire Blast screen-aligned explosion & ground bomb Standard body
         format!("{:?} level {SKILL_LEVEL}{packed}{variants}{typed}{icesa}{indicator}{}{}{hammer_body}{meditation}{shape}{}{}{}", self.0, crate::map_monster_missile::params(), crate::classfx::params(), crate::classfx::corpse_explosion::liquid_params74(), super::castapi::fireball47::sparks_params47(), super::shrinepair::params()).into_bytes() // sorclight HOOK {typed}; sorccold HOOK {icesa}; meteor_indicator HOOK {indicator}; path HOOK (Seam B): monster missiles (empty when off)
     }
     fn prepare(&self, input: &d2r_assets::prepared::Inputs, out: &mut d2r_assets::prepared::Outputs) -> d2r_assets::Result<()> {
@@ -1713,6 +1713,17 @@ impl d2r_assets::prepared::Preparer for CastSorc {
                         report.retain(|r| !(r["skill"] == key && r["source"].is_null()));
                     }
                     plans.push(p)
+                }
+                Err(e) => report.push(json!({"skill": key, "refused": e})),
+            }
+        }
+        // Amazon castapi skill plans (replace any prior refusal or class plan for those IDs).
+        for (key, p) in super::castapi::amazon::plans(&read, false) {
+            match p {
+                Ok(p) => {
+                    report.retain(|r| !(r["skill"] == key && r["source"].is_null()));
+                    plans.retain(|existing| existing.skill != key);
+                    plans.push(p);
                 }
                 Err(e) => report.push(json!({"skill": key, "refused": e})),
             }
@@ -2087,6 +2098,7 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
     plans.extend(crate::itemstate::plans(&read, true)); // Item state overlay programs
     // Monster cast overlay plans; the root 10:27 fix filters them like the pack does.
     plans.extend(crate::classfx::class_plans(&read, true)); // Non-Sorceress class skills (skill-test mode only)
+    plans.extend(super::castapi::amazon::plans(&read, true));
     lap("class plans", &mut build_timings);
     #[cfg(feature = "map-viewer")] if crate::footprint::only() { plans.retain(|k, _| crate::footprint::is_key(*k) || super::castapi::monfx::is_clip_key(*k) || crate::itemstate::is_key(*k)); }
     if let Some(l) = classes.report() {
@@ -3148,8 +3160,9 @@ impl CastFx {
         // in connected mode (`server_owned_resources()`), `ExternalVisualUnits::damage()` always returns false
         // so server-owned damage is never simulated locally while client hit explosions (Immolation Arrow 27,
         // Freezing Arrow 31, Exploding Arrow 16, Lightning Fury 35) still trigger on enemy contact.
-        let hit_withheld = !(crate::map_player_hit::server_owned_resources()
+        let hit_withheld = !((crate::map_player_hit::server_owned_resources()
             && std::env::var("D2R_CLIENT_MISSILE_HIT_FX").map_or(true, |v| v.trim() != "0"))
+            || super::castapi::amazon::allows_visual_hit_fx(c.skill))
             && row.as_ref().is_some_and(|row| crate::classfx::unsupported_hit(c.skill, row.srv_hit_func));
         if let Some(row) = row.as_ref().filter(|_| hit_withheld) {
             println!("906 classes unit hit skill {} WITHHELD (missiles.txt pSrvHitFunc {} has no runtime handler)", c.skill, row.srv_hit_func);
@@ -3353,6 +3366,34 @@ impl CastFx {
                                 if out.len() > start { fx.secondary_of = Some(out[start].serial); }
                                 fx.report.missile_row = xp.missile.clone();
                                 out.push(fx);
+                            }
+                            if let Some(lp) = plan.subs.iter().find(|sp| sp.role == SubRole::WallHit && sp.plan.missile == "lightning").map(|sp| sp.plan.clone()) {
+                                let travel_s = (norm / xp.speed_world_per_s.max(1.0)).min(xp.range_s());
+                                let hit_u = super::castapi::EffectUnit {
+                                    missile: None,
+                                    program: lp.program.clone(),
+                                    anchor: tgt,
+                                    delay_s: delay_s + travel_s,
+                                    life_s: lp.range_s(),
+                                    offset: lp.offset,
+                                    track: None,
+                                    missile_frames: Some((lp.range_frames, CLASSIC_HZ)),
+                                    motion: Arc::new(super::castapi::Fixed { dir }),
+                                    running_for_life: false,
+                                    hide_at_end: false,
+                                    light: false,
+                                    host_ints: Vec::new(),
+                                    seed: Some((bi as u32) + 101),
+                                    label: format!("{} split hit {bi}", plan.skill_name),
+                                    policies: Vec::new(),
+                                };
+                                let hit_start = out.len();
+                                for layer in lp.effect_units(hit_u, release_rel) {
+                                    let mut hfx = Self::fx_of_unit(state, layer, release, release_rel, base + out.len(), count)?;
+                                    if out.len() > hit_start { hfx.secondary_of = Some(out[hit_start].serial); }
+                                    hfx.report.missile_row = lp.missile.clone();
+                                    out.push(hfx);
+                                }
                             }
                         }
                     }
@@ -3909,7 +3950,7 @@ impl CastFx {
         // (CollideType 0 = no unit test). A stationary unit (Fire Wall, Blaze, Meteor fire: CollideType 3, no Vel)
         // tests its own cells every 25 Hz tick (HYPOTHESIS: the classic collision test of a zero-velocity missile).
         // Guided Arrow (22) performs its own target-locked MissileTracer unit collision inside GuidedArrowMotion.
-        fx.unit_flight = if c.skill == crate::classfx::amazon::GUIDED_ARROW {
+        fx.unit_flight = if retail(c.skill) && c.skill == crate::classfx::amazon::GUIDED_ARROW {
             None
         } else {
             path_flight(state, &fx.report.missile_row, (fx.range_s * CLASSIC_HZ).round() as i32, &plan.skill_name, c.skill)
@@ -5547,13 +5588,14 @@ fn released_war_cry(casts: &mut Vec<CastFx>) {
 
 fn released_class_ring(casts: &mut Vec<CastFx>) {
     use crate::classfx::ring_presentation;
-    if !ring_presentation::pending() {
+    let has_amazon = super::castapi::amazon::pending_impacts();
+    if !ring_presentation::pending() && !has_amazon {
         return;
     }
     let Ok(mut guard) = STATE.lock() else { return };
     let Some(state) = guard.as_mut() else { return };
     let action = Release { time: 0., bone: String::new(), offset: [0.; 3] };
-    for presentation in ring_presentation::take() {
+    for presentation in ring_presentation::take().into_iter().chain(super::castapi::amazon::take_pending_impacts()) {
         let count = presentation.units.len();
         let before = casts.len();
         for (i, unit) in presentation.units.into_iter().enumerate() {
