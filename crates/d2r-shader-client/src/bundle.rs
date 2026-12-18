@@ -21,18 +21,24 @@
 //! `.res.json.zst`/`.res.json` caching. Reads always check `bundle.bin` first and fall back to
 //! legacy per-file `.res.json.zst` and `.res.json`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 use structured_zstd::decoding::{ContentChecksum, StreamingDecoder};
 use structured_zstd::encoding::{CompressionLevel, compress_slice_to_vec};
 
 /// Kill-switch: `D2R_TRANSLATED_BUNDLE=0` reverts to legacy per-file `.res.json*` writes.
 pub const BUNDLE_ENV: &str = "D2R_TRANSLATED_BUNDLE";
+/// Kill-switch: `D2R_SHADER_MEM_CACHE=0` disables the in-memory decoded shader cache.
+pub const MEM_CACHE_ENV: &str = "D2R_SHADER_MEM_CACHE";
+/// Byte budget in MiB for the in-memory decoded shader cache (default 256; 0 disables).
+pub const MEM_CACHE_MB_ENV: &str = "D2R_SHADER_MEM_CACHE_MB";
+const DEFAULT_MEM_CACHE_MB: usize = 256;
 
 pub const DATA_FILE: &str = "bundle.bin";
 pub const INDEX_FILE: &str = "bundle.idx";
@@ -56,6 +62,9 @@ pub static BUNDLE_WRITES: AtomicU64 = AtomicU64::new(0);
 pub static BUNDLE_COMPRESSED_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static BUNDLE_DECOMPRESSED_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static BUNDLE_DECOMPRESS_NS: AtomicU64 = AtomicU64::new(0);
+pub static MEM_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+pub static MEM_CACHE_BYTES: AtomicU64 = AtomicU64::new(0);
+pub static MEM_CACHE_EVICTIONS: AtomicU64 = AtomicU64::new(0);
 
 /// True unless `D2R_TRANSLATED_BUNDLE=0`.
 pub fn on() -> bool {
@@ -288,11 +297,140 @@ pub fn contains(dir: &Path, key_hex: &str) -> bool {
     lookup_entry(dir, &key).is_some()
 }
 
-/// Reads the response JSON bytes for `key_hex` from `dir/bundle.bin`. Structure
-/// checks only (record magic and key, decode errors, decoded length); no CRC32, no XXH64 checksum.
-pub fn get(dir: &Path, key_hex: &str) -> std::io::Result<Option<Vec<u8>>> {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MemCacheKey {
+    dir: PathBuf,
+    key: [u8; 32],
+    offset: u64,
+    comp_len: u32,
+    raw_len: u32,
+}
+
+struct ByteLruCache {
+    budget: usize,
+    bytes: usize,
+    clock: u64,
+    map: HashMap<MemCacheKey, (u64, Arc<[u8]>)>,
+    lru: BTreeMap<u64, MemCacheKey>,
+}
+
+impl ByteLruCache {
+    fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            bytes: 0,
+            clock: 0,
+            map: HashMap::new(),
+            lru: BTreeMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: &MemCacheKey) -> Option<Arc<[u8]>> {
+        let entry = self.map.get_mut(key)?;
+        self.lru.remove(&entry.0);
+        self.clock = self.clock.wrapping_add(1);
+        entry.0 = self.clock;
+        self.lru.insert(self.clock, key.clone());
+        Some(Arc::clone(&entry.1))
+    }
+
+    fn insert(&mut self, key: MemCacheKey, val: Arc<[u8]>) -> (usize, u64) {
+        let len = val.len();
+        if self.budget == 0 || len > self.budget {
+            return (self.bytes, 0);
+        }
+        if let Some((old_tick, old_val)) = self.map.remove(&key) {
+            self.lru.remove(&old_tick);
+            self.bytes = self.bytes.saturating_sub(old_val.len());
+        }
+        let mut evicted = 0u64;
+        while self.bytes.saturating_add(len) > self.budget {
+            let Some((_, oldest_key)) = self.lru.pop_first() else { break };
+            if let Some((_, old_val)) = self.map.remove(&oldest_key) {
+                self.bytes = self.bytes.saturating_sub(old_val.len());
+                evicted += 1;
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.bytes = self.bytes.saturating_add(len);
+        self.lru.insert(self.clock, key.clone());
+        self.map.insert(key, (self.clock, val));
+        (self.bytes, evicted)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+fn parse_mem_cache_budget_bytes(enabled: Option<&OsStr>, mb: Option<&OsStr>) -> usize {
+    if enabled.is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "0")) {
+        return 0;
+    }
+    let mib = mb
+        .and_then(|v| v.to_str())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MEM_CACHE_MB);
+    mib.saturating_mul(1024 * 1024)
+}
+
+fn mem_cache() -> Option<&'static Mutex<ByteLruCache>> {
+    static CACHE: OnceLock<Option<Mutex<ByteLruCache>>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let budget = parse_mem_cache_budget_bytes(
+                std::env::var_os(MEM_CACHE_ENV).as_deref(),
+                std::env::var_os(MEM_CACHE_MB_ENV).as_deref(),
+            );
+            (budget > 0).then(|| Mutex::new(ByteLruCache::new(budget)))
+        })
+        .as_ref()
+}
+
+struct ReadCounters<'a> {
+    bundle_hits: &'a AtomicU64,
+    mem_hits: &'a AtomicU64,
+    mem_bytes: &'a AtomicU64,
+    mem_evictions: &'a AtomicU64,
+}
+
+fn global_counters() -> ReadCounters<'static> {
+    ReadCounters {
+        bundle_hits: &BUNDLE_HITS,
+        mem_hits: &MEM_CACHE_HITS,
+        mem_bytes: &MEM_CACHE_BYTES,
+        mem_evictions: &MEM_CACHE_EVICTIONS,
+    }
+}
+
+fn get_shared_with(
+    dir: &Path,
+    key_hex: &str,
+    cache: Option<&Mutex<ByteLruCache>>,
+    counters: &ReadCounters<'_>,
+) -> std::io::Result<Option<Arc<[u8]>>> {
     let Some(key) = decode_key(key_hex) else { return Ok(None) };
     let Some(entry) = lookup_entry(dir, &key) else { return Ok(None) };
+    let mem_key = MemCacheKey {
+        dir: dir.to_path_buf(),
+        key,
+        offset: entry.offset,
+        comp_len: entry.comp_len,
+        raw_len: entry.raw_len,
+    };
+    if let Some(cache) = cache {
+        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(hit) = guard.get(&mem_key) {
+            counters.mem_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(hit));
+        }
+    }
     let data_path = dir.join(DATA_FILE);
     let mut f = match File::open(&data_path) {
         Ok(f) => f,
@@ -333,11 +471,31 @@ pub fn get(dir: &Path, key_hex: &str) -> std::io::Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-    BUNDLE_HITS.fetch_add(1, Ordering::Relaxed);
+    counters.bundle_hits.fetch_add(1, Ordering::Relaxed);
     BUNDLE_COMPRESSED_BYTES.fetch_add(u64::from(entry.comp_len), Ordering::Relaxed);
     BUNDLE_DECOMPRESSED_BYTES.fetch_add(u64::from(entry.raw_len), Ordering::Relaxed);
     BUNDLE_DECOMPRESS_NS.fetch_add(ns, Ordering::Relaxed);
-    Ok(Some(decoded))
+    let shared: Arc<[u8]> = Arc::from(decoded);
+    if let Some(cache) = cache {
+        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        let (cur_bytes, evicted) = guard.insert(mem_key, Arc::clone(&shared));
+        counters.mem_bytes.store(cur_bytes as u64, Ordering::Relaxed);
+        if evicted > 0 {
+            counters.mem_evictions.fetch_add(evicted, Ordering::Relaxed);
+        }
+    }
+    Ok(Some(shared))
+}
+
+/// Reads the response JSON bytes as a shared buffer from RAM cache or `dir/bundle.bin`.
+pub(crate) fn get_shared(dir: &Path, key_hex: &str) -> std::io::Result<Option<Arc<[u8]>>> {
+    get_shared_with(dir, key_hex, mem_cache(), &global_counters())
+}
+
+/// Reads the response JSON bytes for `key_hex` from `dir/bundle.bin`. Structure
+/// checks only (record magic and key, decode errors, decoded length); no CRC32, no XXH64 checksum.
+pub fn get(dir: &Path, key_hex: &str) -> std::io::Result<Option<Vec<u8>>> {
+    Ok(get_shared(dir, key_hex)?.map(|b| b.to_vec()))
 }
 
 /// Atomically replaces `dst` with `tmp` across Windows and Unix.
@@ -745,6 +903,135 @@ mod tests {
         index_cache().lock().unwrap().remove(&dir);
         assert_eq!(recover_index_from_data(&data_path).0.len(), 0);
         assert_eq!(get(&dir, &k1).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn byte_lru_cache_cap_eviction_and_oversized() {
+        let mk = |n: u8, len: u32| MemCacheKey {
+            dir: PathBuf::from("d"),
+            key: [n; 32],
+            offset: u64::from(n) * 100,
+            comp_len: len,
+            raw_len: len,
+        };
+        let mut lru = ByteLruCache::new(100);
+        let k1 = mk(1, 40);
+        let k2 = mk(2, 40);
+        let k3 = mk(3, 40);
+        let k_big = mk(9, 101);
+
+        assert_eq!(lru.insert(k1.clone(), Arc::from(vec![1u8; 40])), (40, 0));
+        assert_eq!(lru.insert(k2.clone(), Arc::from(vec![2u8; 40])), (80, 0));
+        assert_eq!(lru.len(), 2);
+
+        // Oversized entry must be skipped without evicting existing entries.
+        assert_eq!(lru.insert(k_big.clone(), Arc::from(vec![9u8; 101])), (80, 0));
+        assert!(lru.get(&k_big).is_none());
+        assert_eq!(lru.len(), 2);
+
+        // Touch k1 so k2 becomes least-recently used.
+        assert!(lru.get(&k1).is_some());
+        assert_eq!(lru.insert(k3.clone(), Arc::from(vec![3u8; 40])), (80, 1));
+        assert!(lru.get(&k2).is_none(), "LRU entry k2 must be evicted");
+        assert!(lru.get(&k1).is_some(), "recently used k1 must remain");
+        assert!(lru.get(&k3).is_some(), "newly inserted k3 must remain");
+        assert_eq!(lru.bytes(), 80);
+    }
+
+    #[test]
+    fn mem_cache_opt_out_and_env_parsing() {
+        assert_eq!(parse_mem_cache_budget_bytes(None, None), 256 * 1024 * 1024);
+        assert_eq!(parse_mem_cache_budget_bytes(Some(OsStr::new("1")), None), 256 * 1024 * 1024);
+        assert_eq!(parse_mem_cache_budget_bytes(Some(OsStr::new("0")), None), 0);
+        assert_eq!(parse_mem_cache_budget_bytes(Some(OsStr::new(" 0 ")), Some(OsStr::new("512"))), 0);
+        assert_eq!(parse_mem_cache_budget_bytes(None, Some(OsStr::new("0"))), 0);
+        assert_eq!(parse_mem_cache_budget_bytes(None, Some(OsStr::new("64"))), 64 * 1024 * 1024);
+        assert_eq!(parse_mem_cache_budget_bytes(None, Some(OsStr::new("invalid"))), 256 * 1024 * 1024);
+
+        let dir = scratch("mem-opt-out");
+        let k = key_hex(4242);
+        let payload = br#"{"ok":{"shader":"opt-out-check"}}"#.to_vec();
+        put(&dir, &k, &payload).unwrap();
+
+        let disk_hits = AtomicU64::new(0);
+        let mem_hits = AtomicU64::new(0);
+        let mem_bytes = AtomicU64::new(0);
+        let mem_evictions = AtomicU64::new(0);
+        let counters = ReadCounters {
+            bundle_hits: &disk_hits,
+            mem_hits: &mem_hits,
+            mem_bytes: &mem_bytes,
+            mem_evictions: &mem_evictions,
+        };
+        let a = get_shared_with(&dir, &k, None, &counters).unwrap().unwrap();
+        let b = get_shared_with(&dir, &k, None, &counters).unwrap().unwrap();
+        assert_eq!(&*a, payload.as_slice());
+        assert_eq!(&*b, payload.as_slice());
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert_eq!(disk_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(mem_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(mem_bytes.load(Ordering::Relaxed), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mem_cache_hit_miss_and_speedup() {
+        let dir = scratch("mem-speedup");
+        let k = key_hex(9001);
+        let mut payload = Vec::with_capacity(600 * 1024);
+        payload.extend_from_slice(br#"{"ok":{"wgsl":""#);
+        for i in 0..18_000u32 {
+            payload.extend_from_slice(format!("let v{i}: f32 = f32({i}) * 0.5;\\n").as_bytes());
+        }
+        payload.extend_from_slice(br#""}}"#);
+        assert!(payload.len() >= 512 * 1024, "payload >= 512 KiB");
+        put(&dir, &k, &payload).unwrap();
+
+        let local = Mutex::new(ByteLruCache::new(16 * 1024 * 1024));
+        let disk_hits = AtomicU64::new(0);
+        let mem_hits = AtomicU64::new(0);
+        let mem_bytes = AtomicU64::new(0);
+        let mem_evictions = AtomicU64::new(0);
+        let counters = ReadCounters {
+            bundle_hits: &disk_hits,
+            mem_hits: &mem_hits,
+            mem_bytes: &mem_bytes,
+            mem_evictions: &mem_evictions,
+        };
+
+        let t_miss0 = std::time::Instant::now();
+        let first = get_shared_with(&dir, &k, Some(&local), &counters).unwrap().unwrap();
+        let miss_us = t_miss0.elapsed().as_secs_f64() * 1e6;
+        assert_eq!(&*first, payload.as_slice());
+        assert_eq!(disk_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(mem_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(mem_bytes.load(Ordering::Relaxed), payload.len() as u64);
+
+        const ITERS: u64 = 20;
+        let t_hit0 = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let hit = get_shared_with(&dir, &k, Some(&local), &counters).unwrap().unwrap();
+            assert!(Arc::ptr_eq(&first, &hit), "RAM cache hit must reuse Arc<[u8]> without cloning");
+        }
+        let hit_us = (t_hit0.elapsed().as_secs_f64() * 1e6) / ITERS as f64;
+        assert_eq!(disk_hits.load(Ordering::Relaxed), 1, "BUNDLE_HITS must count only disk decompressions");
+        assert_eq!(mem_hits.load(Ordering::Relaxed), ITERS);
+
+        if mem_cache().is_some() {
+            let g1 = get_shared(&dir, &k).unwrap().unwrap();
+            let g2 = get_shared(&dir, &k).unwrap().unwrap();
+            assert!(Arc::ptr_eq(&g1, &g2));
+            assert!(MEM_CACHE_HITS.load(Ordering::Relaxed) >= 1);
+            assert!(MEM_CACHE_BYTES.load(Ordering::Relaxed) >= payload.len() as u64);
+        }
+
+        let speedup = if hit_us > 0.0 { miss_us / hit_us } else { f64::INFINITY };
+        eprintln!(
+            "MEM_CACHE_BENCH payload={} KiB disk_decompress={miss_us:.1} us mem_hit_avg={hit_us:.2} us speedup={speedup:.1}x",
+            payload.len() / 1024
+        );
+        assert!(hit_us < miss_us, "RAM hit ({hit_us:.2} us) must be faster than disk decompress ({miss_us:.1} us)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

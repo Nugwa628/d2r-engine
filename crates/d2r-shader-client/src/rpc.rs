@@ -618,11 +618,19 @@ pub fn cached_request_exists(request: &Request) -> bool {
     cached_result_exists(&dir, &key, &res)
 }
 
+/// Reads a cached result as a shared buffer: checks RAM cache / `dir/bundle.bin` first, else legacy per-file.
+pub(crate) fn read_cached_result_bytes_shared(dir: &Path, key: &str, res: &Path) -> std::io::Result<Arc<[u8]>> {
+    if let Some(b) = crate::bundle::get_shared(dir, key)? {
+        return Ok(b);
+    }
+    read_result_bytes(res).map(Arc::from)
+}
+
 /// Reads a cached result: checks `dir/bundle.bin` first, then falls back to legacy `.res.json.zst`
 /// and `.res.json`.
 pub fn read_cached_result_bytes(dir: &Path, key: &str, res: &Path) -> std::io::Result<Vec<u8>> {
-    if let Some(b) = crate::bundle::get(dir, key)? {
-        return Ok(b);
+    if let Some(b) = crate::bundle::get_shared(dir, key)? {
+        return Ok(b.to_vec());
     }
     read_result_bytes(res)
 }
@@ -753,7 +761,7 @@ pub fn call_raw(request: Request) -> std::result::Result<Response, String> {
     let cacheable = envelope.request.cacheable();
     if cacheable {
         note_program_key(&root, &dir, &key);
-        if let Ok(b) = read_cached_result_bytes(&dir, &key, &res) {
+        if let Ok(b) = read_cached_result_bytes_shared(&dir, &key, &res) {
             if let Ok(r) = serde_json::from_slice::<Response>(&b) {
                 if !r.is_void_ok() {
                     HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -819,10 +827,10 @@ pub fn call_raw(request: Request) -> std::result::Result<Response, String> {
     let started = std::time::Instant::now();
     let what = format!("{} (request {})", envelope.request.name(), req.display());
     let read_fresh = || -> std::result::Result<Response, String> {
-        let b = if !cacheable && use_bundle {
-            std::fs::read(&tmp_res).map_err(|e| format!("temp result {}: {e}", tmp_res.display()))?
+        let b: Arc<[u8]> = if !cacheable && use_bundle {
+            std::fs::read(&tmp_res).map(Arc::from).map_err(|e| format!("temp result {}: {e}", tmp_res.display()))?
         } else {
-            read_cached_result_bytes(&dir, &key, &res).map_err(|e| format!("result {}: {e}", res.display()))?
+            read_cached_result_bytes_shared(&dir, &key, &res).map_err(|e| format!("result {}: {e}", res.display()))?
         };
         serde_json::from_slice::<Response>(&b).map_err(|e| format!("result {}: {e}", res.display()))
     };
@@ -1181,21 +1189,21 @@ fn create_lock(path: &Path) -> std::io::Result<std::fs::File> {
 pub struct Lock(PathBuf, Option<std::fs::File>);
 pub enum Taken {
     Owned(Lock),
-    /// Another holder wrote the result meanwhile (its bytes).
-    Written(Vec<u8>),
+    /// Another holder wrote the result meanwhile (its shared bytes).
+    Written(Arc<[u8]>),
 }
 impl Lock {
     /// Waits until this caller holds the request's lock or its result exists (bundle or legacy).
     pub fn take_cached(dir: &Path, key: &str, res: &Path, lock_file: &Path) -> Taken {
         let path = lock_file.to_path_buf();
         loop {
-            if let Ok(b) = read_cached_result_bytes(dir, key, res) {
+            if let Ok(b) = read_cached_result_bytes_shared(dir, key, res) {
                 return Taken::Written(b);
             }
             match create_lock(&path) {
                 Ok(f) => {
                     let lock = Lock(path.clone(), Some(f));
-                    if let Ok(b) = read_cached_result_bytes(dir, key, res) {
+                    if let Ok(b) = read_cached_result_bytes_shared(dir, key, res) {
                         return Taken::Written(b);
                     }
                     return Taken::Owned(lock);
@@ -1223,14 +1231,14 @@ impl Lock {
         let path = lock_path(res);
         loop {
             if let Ok(b) = read_result_bytes(res) {
-                return Taken::Written(b);
+                return Taken::Written(Arc::from(b));
             }
             match create_lock(&path) {
                 Ok(f) => {
                     let lock = Lock(path.clone(), Some(f));
                     // The holder may have finished between the result check and the lock.
                     if let Ok(b) = read_result_bytes(res) {
-                        return Taken::Written(b);
+                        return Taken::Written(Arc::from(b));
                     }
                     return Taken::Owned(lock);
                 }
@@ -1528,70 +1536,165 @@ fn warm_priority(cmd: &mut std::process::Command) {
 
 /// `D2R_TRANSLATOR_SERVE=0`: one translator process per request, as before.
 pub const SERVE_ENV: &str = "D2R_TRANSLATOR_SERVE";
+/// Optional cap on persistent translator workers (`1..=32`; default `min(cpus, 8)`).
+pub const SERVE_WORKERS_ENV: &str = "D2R_TRANSLATOR_WORKERS";
+/// Optional idle timeout in seconds (`0` = persistent for process lifetime).
+pub const SERVE_IDLE_SECS_ENV: &str = "D2R_TRANSLATOR_IDLE_SECS";
 /// The translator's worker mode: `serve <cache root>`.
 pub const SERVE_ARG: &str = "serve";
 /// The first word of a worker's answer line, before `ok` or `err`.
 pub const SERVE_ANSWER: &str = "serve-answer";
-/// An idle worker is closed after this long.
-const SERVE_IDLE_SECONDS: u64 = 10;
 
-/// Translator worker processes that stay for many requests.
-///
-/// Measured (CPU test, the 710 requests of one cold join, 4 at a time, same host): one process per request 219 s,
-/// one process for all 89 s. Starting a process per request cost more than the translations. A worker is one
-/// `dxbc-shader-translator serve <cache root>` process: it takes one request file path per line and answers `ok` or
-/// `err` (the translator's `serve`). One request runs on a worker at a time, so a request has its process to itself
-/// as before; request files, result files, keys and the cache folder are unchanged.
-///
-/// Two pools, by the priority class of the calling thread ([`set_background_requests`]): at most one worker per
-/// logical processor for ordinary requests and half of that (at least 2) for background ones. A caller beyond the
-/// limit waits for a free worker (before: one more process on a full machine). Workers idle for
-/// [`SERVE_IDLE_SECONDS`] are closed, and all end with this process (their standard input closes).
-///
-/// A request a worker cannot answer (`err`, a closed pipe, a worker that cannot start) runs again as a `run`
-/// process, which reports the failure exactly as before; that worker is closed.
+/// Drains and reaps persistent `dxbc-shader-translator serve` workers cleanly.
+pub fn shutdown_workers() {
+    serve::shutdown_workers();
+}
+
 mod serve {
+    use std::ffi::OsStr;
     use std::io::{BufRead, BufReader, Write};
-    use std::path::Path;
-    use std::process::{Child, ChildStdin, ChildStdout, Stdio};
-    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+    use std::sync::{Condvar, Mutex, Once, OnceLock};
     use std::time::{Duration, Instant};
+
+    const CLOSE_GRACE_MS: u64 = 300;
+    const ATEXIT_GRACE_MS: u64 = 150;
+    const BUSY_WAIT_MS: u64 = 500;
+
+    pub(super) fn parse_worker_cap(raw: Option<&OsStr>, cpus: usize) -> usize {
+        if let Some(n) = raw.and_then(|v| v.to_str()).and_then(|s| s.trim().parse::<usize>().ok()) {
+            return n.clamp(1, 32);
+        }
+        cpus.clamp(1, 8)
+    }
+
+    pub(super) fn parse_idle_secs(raw: Option<&OsStr>) -> u64 {
+        raw.and_then(|v| v.to_str())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    fn effective_background(background: bool) -> bool {
+        cfg!(windows) && background
+    }
 
     struct Worker {
         child: Child,
         stdin: ChildStdin,
         stdout: BufReader<ChildStdout>,
+        exe: PathBuf,
+        root: PathBuf,
+        generation: u64,
         idle_since: Instant,
         served: u32,
-        /// `spawn` call of this worker, ms
         start_ms: f64,
     }
 
     #[derive(Default)]
     struct State {
-        idle: Vec<Worker>,
-        /// idle and busy workers
-        live: usize,
+        fg_idle: Vec<Worker>,
+        bg_idle: Vec<Worker>,
+        fg_live: usize,
+        bg_live: usize,
         started: u32,
         served: u64,
-        /// Sum and longest of the workers' `spawn` calls, then of their first answers (request line written to
-        /// answer line read), ms: what a request pays for a worker that was not there yet.
         start_ms: [f64; 2],
         first_ms: [f64; 2],
+        reaper_started: bool,
+        shutdown_waiters: usize,
+        generation: u64,
     }
 
-    struct Pool {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum SpawnAction {
+        Wait,
+        GrowOwn,
+        EvictFg,
+        EvictBg,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn plan_spawn(
+        bg: bool,
+        cap: usize,
+        bg_cap: usize,
+        fg_live: usize,
+        bg_live: usize,
+        fg_idle: usize,
+        bg_idle: usize,
+        require_fresh: bool,
+    ) -> SpawnAction {
+        let total_live = fg_live + bg_live;
+        if !bg {
+            if total_live < cap {
+                SpawnAction::GrowOwn
+            } else if bg_idle > 0 {
+                SpawnAction::EvictBg
+            } else if require_fresh && fg_idle > 0 {
+                SpawnAction::EvictFg
+            } else {
+                SpawnAction::Wait
+            }
+        } else if bg_live < bg_cap && total_live < cap {
+            SpawnAction::GrowOwn
+        } else if require_fresh && bg_idle > 0 {
+            SpawnAction::EvictBg
+        } else if bg_live < bg_cap && fg_idle > 0 {
+            SpawnAction::EvictFg
+        } else {
+            SpawnAction::Wait
+        }
+    }
+
+    pub(super) struct Pool {
         state: Mutex<State>,
         freed: Condvar,
-        background: bool,
+        cap: usize,
+        idle_secs: u64,
     }
 
-    fn pools() -> &'static [Pool; 2] {
-        static POOLS: OnceLock<[Pool; 2]> = OnceLock::new();
-        POOLS.get_or_init(|| {
-            let pool = |background| Pool { state: Mutex::new(State::default()), freed: Condvar::new(), background };
-            let _ = std::thread::Builder::new().name("translator-idle".into()).spawn(close_idle);
-            [pool(false), pool(true)]
+    impl Pool {
+        pub(super) fn new(cap: usize, idle_secs: u64) -> Self {
+            Self {
+                state: Mutex::new(State::default()),
+                freed: Condvar::new(),
+                cap: cap.clamp(1, 32),
+                idle_secs,
+            }
+        }
+
+        pub(super) fn bg_cap(&self) -> usize {
+            (self.cap / 2).clamp(1, 4).min(self.cap)
+        }
+
+        pub(super) fn counts(&self) -> (u32, u64, [f64; 2], [f64; 2]) {
+            self.state
+                .lock()
+                .ok()
+                .map_or((0, 0, [0.0; 2], [0.0; 2]), |s| (s.started, s.served, s.start_ms, s.first_ms))
+        }
+
+        #[cfg(test)]
+        pub(super) fn live_count(&self) -> usize {
+            self.state.lock().map_or(0, |s| s.fg_live + s.bg_live)
+        }
+
+        #[cfg(test)]
+        pub(super) fn idle_count(&self) -> usize {
+            self.state.lock().map_or(0, |s| s.fg_idle.len() + s.bg_idle.len())
+        }
+    }
+
+    static POOL: OnceLock<Pool> = OnceLock::new();
+
+    fn global_pool() -> &'static Pool {
+        POOL.get_or_init(|| {
+            let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+            let cap = parse_worker_cap(std::env::var_os(super::SERVE_WORKERS_ENV).as_deref(), cpus);
+            let idle_secs = parse_idle_secs(std::env::var_os(super::SERVE_IDLE_SECS_ENV).as_deref());
+            Pool::new(cap, idle_secs)
         })
     }
 
@@ -1600,23 +1703,274 @@ mod serve {
         *ON.get_or_init(|| !std::env::var_os(super::SERVE_ENV).is_some_and(|v| v == "0"))
     }
 
-    fn limit(background: bool) -> usize {
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get());
-        if background { (n / 2).max(2) } else { n.max(2) }
+    #[cfg(windows)]
+    mod win_job {
+        use core::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+        use std::sync::Mutex;
+
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct JobLimits {
+            per_process_user_time: i64,
+            per_job_user_time: i64,
+            limit_flags: u32,
+            minimum_working_set: usize,
+            maximum_working_set: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+            io: [u64; 6],
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory: usize,
+            peak_job_memory: usize,
+        }
+
+        #[cfg(target_pointer_width = "64")]
+        const _: () = assert!(std::mem::size_of::<JobLimits>() == 144);
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> *mut c_void;
+            fn SetInformationJobObject(job: *mut c_void, class: i32, info: *const c_void, size: u32) -> i32;
+            fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+
+        struct JobState {
+            handle: *mut c_void,
+            initialized: bool,
+        }
+
+        // SAFETY: Windows job object handles are process-wide and serialized by JOB.
+        unsafe impl Send for JobState {}
+
+        static JOB: Mutex<JobState> = Mutex::new(JobState {
+            handle: std::ptr::null_mut(),
+            initialized: false,
+        });
+
+        fn ensure_job_locked(state: &mut JobState) -> *mut c_void {
+            if !state.initialized {
+                state.initialized = true;
+                // SAFETY: unnamed job object with verified JOBOBJECT_EXTENDED_LIMIT_INFORMATION layout.
+                unsafe {
+                    let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+                    if !job.is_null() {
+                        let limits = JobLimits {
+                            limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                            ..Default::default()
+                        };
+                        if SetInformationJobObject(
+                            job,
+                            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                            (&raw const limits).cast(),
+                            std::mem::size_of::<JobLimits>() as u32,
+                        ) == 0
+                        {
+                            CloseHandle(job);
+                        } else {
+                            state.handle = job;
+                        }
+                    }
+                }
+            }
+            state.handle
+        }
+
+        pub(super) fn assign(child: &std::process::Child) {
+            let mut guard = JOB.lock().unwrap_or_else(|p| p.into_inner());
+            let job = ensure_job_locked(&mut guard);
+            if !job.is_null() {
+                // Ignore failure on restricted nested-job hosts; hold JOB so close_for_atexit cannot race.
+                unsafe {
+                    let _ = AssignProcessToJobObject(job, child.as_raw_handle().cast());
+                }
+            }
+        }
+
+        pub(super) fn close_for_atexit() {
+            // Skip CloseHandle if contended; ExitProcess closes the handle after stopping threads.
+            if let Ok(mut guard) = JOB.try_lock() {
+                guard.initialized = true;
+                let job = std::mem::replace(&mut guard.handle, std::ptr::null_mut());
+                if !job.is_null() {
+                    // SAFETY: exclusive access under JOB mutex; closing terminates bound workers.
+                    unsafe {
+                        let _ = CloseHandle(job);
+                    }
+                }
+            }
+        }
     }
 
-    fn start(exe: &Path, root: &Path, background: bool) -> Option<Worker> {
-        let mut cmd = std::process::Command::new(exe);
+    #[cfg(target_os = "linux")]
+    fn spawn_serve_child(cmd: Command) -> std::io::Result<Child> {
+        use std::os::unix::process::CommandExt;
+        use std::sync::mpsc;
+
+        const PR_SET_PDEATHSIG: core::ffi::c_int = 1;
+        const SIGTERM: core::ffi::c_ulong = 15;
+
+        unsafe extern "C" {
+            fn prctl(option: core::ffi::c_int, ...) -> core::ffi::c_int;
+            fn getpid() -> core::ffi::c_int;
+            fn getppid() -> core::ffi::c_int;
+            fn _exit(status: core::ffi::c_int) -> !;
+        }
+
+        type SpawnReq = (Command, mpsc::SyncSender<std::io::Result<Child>>);
+        static SPAWNER: OnceLock<mpsc::Sender<SpawnReq>> = OnceLock::new();
+        let tx = SPAWNER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<SpawnReq>();
+            // Dedicated process-lifetime thread so PR_SET_PDEATHSIG ignores transient caller thread exits.
+            let _ = std::thread::Builder::new()
+                .name("translator-spawner".into())
+                .spawn(move || {
+                    // SAFETY: getpid returns this process's TGID.
+                    let parent_pid = unsafe { getpid() };
+                    while let Ok((mut cmd, reply)) = rx.recv() {
+                        // SAFETY: pre_exec only invokes async-signal-safe syscalls.
+                        unsafe {
+                            cmd.pre_exec(move || {
+                                if prctl(PR_SET_PDEATHSIG, SIGTERM, 0 as core::ffi::c_ulong, 0 as core::ffi::c_ulong, 0 as core::ffi::c_ulong) == 0
+                                    && getppid() != parent_pid
+                                {
+                                    _exit(1);
+                                }
+                                Ok(())
+                            });
+                        }
+                        let _ = reply.send(cmd.spawn());
+                    }
+                });
+            tx
+        });
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send((cmd, reply_tx))
+            .map_err(|_| std::io::Error::other("translator spawner thread stopped"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| std::io::Error::other("translator spawner thread dropped reply"))?
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn spawn_serve_child(mut cmd: Command) -> std::io::Result<Child> {
+        static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = SPAWN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let child = cmd.spawn()?;
+        #[cfg(windows)]
+        win_job::assign(&child);
+        Ok(child)
+    }
+
+    unsafe extern "C" fn atexit_shutdown() {
+        let _ = std::panic::catch_unwind(|| {
+            if let Some(pool) = POOL.get() {
+                // Use try_lock in atexit: on Windows UCRT exit() runs atexit before ExitProcess stops other threads.
+                if let Ok(mut state) = pool.state.try_lock() {
+                    state.shutdown_waiters = state.shutdown_waiters.saturating_add(1);
+                    state.generation = state.generation.wrapping_add(1);
+                    let fg_n = state.fg_idle.len();
+                    let bg_n = state.bg_idle.len();
+                    let mut workers = std::mem::take(&mut state.fg_idle);
+                    workers.append(&mut state.bg_idle);
+                    state.fg_live = state.fg_live.saturating_sub(fg_n);
+                    state.bg_live = state.bg_live.saturating_sub(bg_n);
+                    drop(state);
+                    close_workers_bounded(workers, Duration::from_millis(ATEXIT_GRACE_MS));
+                }
+            }
+            #[cfg(windows)]
+            win_job::close_for_atexit();
+        });
+    }
+
+    fn register_atexit_once() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            unsafe extern "C" {
+                fn atexit(cb: unsafe extern "C" fn()) -> core::ffi::c_int;
+            }
+            // SAFETY: atexit_shutdown is catch_unwind-guarded and never blocks on contended locks.
+            unsafe { atexit(atexit_shutdown) };
+        });
+    }
+
+    fn close_workers_bounded(workers: Vec<Worker>, timeout: Duration) {
+        if workers.is_empty() {
+            return;
+        }
+        let mut children: Vec<Child> = workers
+            .into_iter()
+            .map(|Worker { child, stdin, stdout, .. }| {
+                drop(stdin);
+                drop(stdout);
+                child
+            })
+            .collect();
+        let deadline = Instant::now() + timeout;
+        let mut step_ms = 1u64;
+        loop {
+            children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+            if children.is_empty() {
+                return;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait = Duration::from_millis(step_ms).min(deadline.saturating_duration_since(now));
+            std::thread::sleep(wait);
+            step_ms = (step_ms * 2).min(10);
+        }
+        for c in &mut children {
+            let _ = c.kill();
+        }
+        for mut c in children {
+            let _ = c.wait();
+        }
+    }
+
+    fn close_one_bounded(worker: Worker, timeout: Duration) {
+        close_workers_bounded(vec![worker], timeout);
+    }
+
+    fn start(exe: &Path, root: &Path, background: bool, generation: u64) -> Option<Worker> {
+        register_atexit_once();
+        super::output_not_inherited();
+        let mut cmd = Command::new(exe);
         if background {
             super::below_normal(&mut cmd);
         } else {
             super::own_class(&mut cmd);
         }
+        cmd.arg(super::SERVE_ARG)
+            .arg(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let t = Instant::now();
-        let (mut child, _) = super::spawn_worker(cmd.arg(super::SERVE_ARG).arg(root).stdin(Stdio::piped()), Stdio::piped()).ok()?;
+        let mut child = spawn_serve_child(cmd).ok()?;
+        let _forward = super::forward_stderr(&mut child);
         let start_ms = t.elapsed().as_secs_f64() * 1e3;
         match (child.stdin.take(), child.stdout.take()) {
-            (Some(stdin), Some(stdout)) => Some(Worker { child, stdin, stdout: BufReader::new(stdout), idle_since: Instant::now(), served: 0, start_ms }),
+            (Some(stdin), Some(stdout)) => Some(Worker {
+                child,
+                stdin,
+                stdout: BufReader::new(stdout),
+                exe: exe.to_path_buf(),
+                root: root.to_path_buf(),
+                generation,
+                idle_since: Instant::now(),
+                served: 0,
+                start_ms,
+            }),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -1625,126 +1979,363 @@ mod serve {
         }
     }
 
-    /// Closes the worker's standard input (it ends at the end of its input) and reaps it.
-    fn close(worker: Worker) {
-        let Worker { mut child, stdin, stdout, .. } = worker;
-        drop(stdin);
-        drop(stdout);
-        let _ = child.wait();
+    fn ensure_global_reaper(pool: &'static Pool) {
+        if pool.idle_secs == 0 {
+            return;
+        }
+        let should_spawn = match pool.state.lock() {
+            Ok(mut state) => {
+                if state.reaper_started {
+                    false
+                } else {
+                    state.reaper_started = true;
+                    true
+                }
+            }
+            Err(_) => false,
+        };
+        if should_spawn {
+            let idle_secs = pool.idle_secs;
+            let _ = std::thread::Builder::new()
+                .name("translator-idle".into())
+                .spawn(move || close_idle(pool, idle_secs));
+        }
     }
 
-    fn take(pool: &Pool, exe: &Path, root: &Path) -> Option<Worker> {
+    fn take(pool: &Pool, exe: &Path, root: &Path, background: bool, require_fresh: bool) -> Option<Worker> {
+        let bg = effective_background(background);
         let mut state = pool.state.lock().ok()?;
         loop {
-            if let Some(w) = state.idle.pop() {
-                return Some(w);
+            while state.shutdown_waiters > 0 {
+                state = pool.freed.wait(state).ok()?;
             }
-            if state.live < limit(pool.background) {
-                state.live += 1;
-                state.started += 1;
-                drop(state);
-                let worker = start(exe, root, pool.background);
-                if worker.is_none() {
-                    gone(pool);
+            let mut to_close = Vec::new();
+            let cur_gen = state.generation;
+            if !require_fresh {
+                let st = &mut *state;
+                let (idle, live) = if bg {
+                    (&mut st.bg_idle, &mut st.bg_live)
+                } else {
+                    (&mut st.fg_idle, &mut st.fg_live)
+                };
+                while let Some(w) = idle.pop() {
+                    if w.exe == exe && w.root == root && w.generation == cur_gen {
+                        let notify = !to_close.is_empty();
+                        drop(state);
+                        if notify {
+                            pool.freed.notify_all();
+                        }
+                        close_workers_bounded(to_close, Duration::from_millis(CLOSE_GRACE_MS));
+                        return Some(w);
+                    }
+                    *live = live.saturating_sub(1);
+                    to_close.push(w);
                 }
-                return worker;
+            }
+            let action = plan_spawn(
+                bg,
+                pool.cap,
+                pool.bg_cap(),
+                state.fg_live,
+                state.bg_live,
+                state.fg_idle.len(),
+                state.bg_idle.len(),
+                require_fresh,
+            );
+            let can_spawn = match action {
+                SpawnAction::GrowOwn => {
+                    if bg {
+                        state.bg_live += 1;
+                    } else {
+                        state.fg_live += 1;
+                    }
+                    true
+                }
+                SpawnAction::EvictFg => {
+                    if let Some(evicted) = state.fg_idle.pop() {
+                        if bg {
+                            state.fg_live = state.fg_live.saturating_sub(1);
+                            state.bg_live += 1;
+                        }
+                        to_close.push(evicted);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                SpawnAction::EvictBg => {
+                    if let Some(evicted) = state.bg_idle.pop() {
+                        if !bg {
+                            state.bg_live = state.bg_live.saturating_sub(1);
+                            state.fg_live += 1;
+                        }
+                        to_close.push(evicted);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                SpawnAction::Wait => false,
+            };
+            if can_spawn {
+                let spawn_gen = state.generation;
+                let notify = !to_close.is_empty();
+                drop(state);
+                if notify {
+                    pool.freed.notify_all();
+                }
+                close_workers_bounded(to_close, Duration::from_millis(CLOSE_GRACE_MS));
+                let worker = start(exe, root, bg, spawn_gen);
+                match worker {
+                    Some(w) => {
+                        let retire = match pool.state.lock() {
+                            Ok(mut st) => {
+                                if st.shutdown_waiters > 0 || w.generation != st.generation {
+                                    true
+                                } else {
+                                    st.started += 1;
+                                    false
+                                }
+                            }
+                            Err(_) => true,
+                        };
+                        if retire {
+                            // Reap before decrementing live so shutdown_pool never observes live == 0 early.
+                            close_one_bounded(w, Duration::from_millis(CLOSE_GRACE_MS));
+                            gone(pool, bg);
+                            return None;
+                        }
+                        return Some(w);
+                    }
+                    None => {
+                        gone(pool, bg);
+                        return None;
+                    }
+                }
+            }
+            if !to_close.is_empty() {
+                drop(state);
+                pool.freed.notify_all();
+                close_workers_bounded(to_close, Duration::from_millis(CLOSE_GRACE_MS));
+                state = pool.state.lock().ok()?;
+                continue;
             }
             state = pool.freed.wait(state).ok()?;
         }
     }
 
-    fn gone(pool: &Pool) {
+    fn gone(pool: &Pool, bg: bool) {
         if let Ok(mut state) = pool.state.lock() {
-            state.live = state.live.saturating_sub(1);
+            if bg {
+                state.bg_live = state.bg_live.saturating_sub(1);
+            } else {
+                state.fg_live = state.fg_live.saturating_sub(1);
+            }
         }
-        pool.freed.notify_one();
+        pool.freed.notify_all();
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum Outcome {
         Ok,
         OkNull,
         Failed,
     }
 
-    /// Runs the request file `req` on a worker. `Failed`: not run to a result here; the caller runs it as a process.
-    pub(super) fn run(exe: &Path, root: &Path, req: &Path) -> Outcome {
+    enum WorkerReply {
+        Ok,
+        OkNull,
+        ErrAnswer,
+        PipeBroken,
+    }
+
+    pub(super) fn run_on(pool: &Pool, exe: &Path, root: &Path, req: &Path, background: bool) -> Outcome {
         let Some(path) = req.to_str().filter(|p| !p.contains(['\n', '\r'])) else { return Outcome::Failed };
-        let pool = &pools()[usize::from(super::background_requests())];
-        let Some(mut worker) = take(pool, exe, root) else { return Outcome::Failed };
-        let asked_at = Instant::now();
-        let asked = writeln!(worker.stdin, "{path}").and_then(|()| worker.stdin.flush()).is_ok();
-        // The answer is the first line that starts with the mark; the end of the output is a failure.
-        let mut outcome = Outcome::Failed;
-        let mut line = String::new();
-        while asked && {
-            line.clear();
-            worker.stdout.read_line(&mut line).is_ok_and(|n| n > 0)
-        } {
-            if let Some(answer) = line.trim().strip_prefix(super::SERVE_ANSWER) {
-                outcome = match answer.trim() {
-                    "ok" => Outcome::Ok,
-                    a if a == super::SERVE_OK_NULL => Outcome::OkNull,
-                    _ => Outcome::Failed,
+        let bg = effective_background(background);
+        let mut retried = false;
+        loop {
+            let Some(mut worker) = take(pool, exe, root, background, retried) else { return Outcome::Failed };
+            let asked_at = Instant::now();
+            let asked = writeln!(worker.stdin, "{path}").and_then(|()| worker.stdin.flush()).is_ok();
+            let mut reply = WorkerReply::PipeBroken;
+            let mut line = String::new();
+            while asked && {
+                line.clear();
+                worker.stdout.read_line(&mut line).is_ok_and(|n| n > 0)
+            } {
+                if let Some(answer) = line.trim().strip_prefix(super::SERVE_ANSWER) {
+                    reply = match answer.trim() {
+                        "ok" => WorkerReply::Ok,
+                        a if a == super::SERVE_OK_NULL => WorkerReply::OkNull,
+                        _ => WorkerReply::ErrAnswer,
+                    };
+                    break;
+                }
+            }
+            match reply {
+                WorkerReply::Ok | WorkerReply::OkNull => {
+                    let outcome = if matches!(reply, WorkerReply::Ok) { Outcome::Ok } else { Outcome::OkNull };
+                    let first = (worker.served == 0).then(|| asked_at.elapsed().as_secs_f64() * 1e3);
+                    if let Some(first) = first.filter(|_| std::env::var_os(super::LOG_ENV).is_some_and(|v| v == "1")) {
+                        eprintln!("PRETRANS serve new worker: process start {:.0} ms, first answer {first:.0} ms", worker.start_ms);
+                    }
+                    worker.idle_since = Instant::now();
+                    worker.served += 1;
+                    let mut to_close = None;
+                    if let Ok(mut state) = pool.state.lock() {
+                        state.served += 1;
+                        if let Some(first) = first {
+                            state.start_ms = [state.start_ms[0] + worker.start_ms, state.start_ms[1].max(worker.start_ms)];
+                            state.first_ms = [state.first_ms[0] + first, state.first_ms[1].max(first)];
+                        }
+                        if state.shutdown_waiters > 0 || worker.generation != state.generation {
+                            to_close = Some(worker);
+                        } else if bg {
+                            state.bg_idle.push(worker);
+                        } else {
+                            state.fg_idle.push(worker);
+                        }
+                    } else {
+                        to_close = Some(worker);
+                    }
+                    if let Some(w) = to_close {
+                        // Reap before decrementing live so shutdown_pool never observes live == 0 early.
+                        close_one_bounded(w, Duration::from_millis(CLOSE_GRACE_MS));
+                        gone(pool, bg);
+                    } else {
+                        pool.freed.notify_all();
+                    }
+                    return outcome;
+                }
+                WorkerReply::ErrAnswer | WorkerReply::PipeBroken => {
+                    let was_reused = worker.served > 0;
+                    let _ = worker.child.kill();
+                    close_one_bounded(worker, Duration::from_millis(CLOSE_GRACE_MS));
+                    gone(pool, bg);
+                    if matches!(reply, WorkerReply::PipeBroken) && was_reused && !retried {
+                        retried = true;
+                        continue;
+                    }
+                    return Outcome::Failed;
+                }
+            }
+        }
+    }
+
+    /// Runs the request file `req` on a persistent worker; `Failed` falls back to one-shot `run`.
+    pub(super) fn run(exe: &Path, root: &Path, req: &Path) -> Outcome {
+        let pool = global_pool();
+        ensure_global_reaper(pool);
+        run_on(pool, exe, root, req, super::background_requests())
+    }
+
+    struct ShutdownGuard<'a>(&'a Pool);
+
+    impl Drop for ShutdownGuard<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut state) = self.0.state.lock() {
+                state.shutdown_waiters = state.shutdown_waiters.saturating_sub(1);
+            }
+            self.0.freed.notify_all();
+        }
+    }
+
+    pub(super) fn shutdown_pool(pool: &Pool) {
+        let (drained, fg_n, bg_n) = {
+            let Ok(mut state) = pool.state.lock() else { return };
+            state.shutdown_waiters = state.shutdown_waiters.saturating_add(1);
+            state.generation = state.generation.wrapping_add(1);
+            let fg_n = state.fg_idle.len();
+            let bg_n = state.bg_idle.len();
+            let mut workers = std::mem::take(&mut state.fg_idle);
+            workers.append(&mut state.bg_idle);
+            (workers, fg_n, bg_n)
+        };
+        let _guard = ShutdownGuard(pool);
+        pool.freed.notify_all();
+        if !drained.is_empty() {
+            close_workers_bounded(drained, Duration::from_millis(CLOSE_GRACE_MS));
+            if let Ok(mut state) = pool.state.lock() {
+                state.fg_live = state.fg_live.saturating_sub(fg_n);
+                state.bg_live = state.bg_live.saturating_sub(bg_n);
+            }
+            pool.freed.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_millis(BUSY_WAIT_MS);
+        let Ok(mut state) = pool.state.lock() else { return };
+        while state.fg_live > 0 || state.bg_live > 0 {
+            let fg_n = state.fg_idle.len();
+            let bg_n = state.bg_idle.len();
+            if fg_n > 0 || bg_n > 0 {
+                let mut late = std::mem::take(&mut state.fg_idle);
+                late.append(&mut state.bg_idle);
+                drop(state);
+                close_workers_bounded(late, Duration::from_millis(CLOSE_GRACE_MS));
+                state = match pool.state.lock() {
+                    Ok(mut s) => {
+                        s.fg_live = s.fg_live.saturating_sub(fg_n);
+                        s.bg_live = s.bg_live.saturating_sub(bg_n);
+                        s
+                    }
+                    Err(_) => return,
                 };
+                pool.freed.notify_all();
+                continue;
+            }
+            let now = Instant::now();
+            if now >= deadline {
                 break;
             }
+            let rem = deadline.saturating_duration_since(now);
+            state = match pool.freed.wait_timeout(state, rem) {
+                Ok((s, _)) => s,
+                Err(_) => return,
+            };
         }
-        if !matches!(outcome, Outcome::Failed) {
-            let first = (worker.served == 0).then(|| asked_at.elapsed().as_secs_f64() * 1e3);
-            if let Some(first) = first.filter(|_| std::env::var_os(super::LOG_ENV).is_some_and(|v| v == "1")) {
-                eprintln!("PRETRANS serve new worker: process start {:.0} ms, first answer {first:.0} ms", worker.start_ms);
-            }
-            worker.idle_since = Instant::now();
-            worker.served += 1;
-            if let Ok(mut state) = pool.state.lock() {
-                state.served += 1;
-                if let Some(first) = first {
-                    state.start_ms = [state.start_ms[0] + worker.start_ms, state.start_ms[1].max(worker.start_ms)];
-                    state.first_ms = [state.first_ms[0] + first, state.first_ms[1].max(first)];
-                }
-                state.idle.push(worker);
-            } else {
-                close(worker);
-            }
-            pool.freed.notify_one();
-        } else {
-            // The worker ends itself after an `err`; a broken pipe means it is gone already.
-            let _ = worker.child.kill();
-            close(worker);
-            gone(pool);
-        }
-        outcome
     }
 
-    fn close_idle() {
+    pub(super) fn shutdown_workers() {
+        if let Some(pool) = POOL.get() {
+            shutdown_pool(pool);
+        }
+    }
+
+    fn close_idle(pool: &'static Pool, idle_secs: u64) {
+        let sleep_dur = Duration::from_secs(idle_secs.clamp(1, 2));
         loop {
-            std::thread::sleep(Duration::from_secs(2));
-            for pool in pools() {
-                let old: Vec<Worker> = match pool.state.lock() {
-                    Ok(mut state) => {
-                        let (old, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut state.idle).into_iter().partition(|w| w.idle_since.elapsed().as_secs() >= super::SERVE_IDLE_SECONDS);
-                        state.idle = keep;
-                        state.live = state.live.saturating_sub(old.len());
-                        old
-                    }
-                    Err(_) => Vec::new(),
-                };
-                if !old.is_empty() {
-                    pool.freed.notify_all();
+            std::thread::sleep(sleep_dur);
+            let (old, fg_n, bg_n) = {
+                let Ok(mut state) = pool.state.lock() else { break };
+                if state.shutdown_waiters > 0 {
+                    continue;
                 }
-                old.into_iter().for_each(close);
+                let (fg_old, fg_keep): (Vec<_>, Vec<_>) = std::mem::take(&mut state.fg_idle)
+                    .into_iter()
+                    .partition(|w| w.idle_since.elapsed().as_secs() >= idle_secs);
+                let fg_n = fg_old.len();
+                state.fg_idle = fg_keep;
+                let (bg_old, bg_keep): (Vec<_>, Vec<_>) = std::mem::take(&mut state.bg_idle)
+                    .into_iter()
+                    .partition(|w| w.idle_since.elapsed().as_secs() >= idle_secs);
+                let bg_n = bg_old.len();
+                state.bg_idle = bg_keep;
+                let mut expired = fg_old;
+                expired.extend(bg_old);
+                (expired, fg_n, bg_n)
+            };
+            if !old.is_empty() {
+                close_workers_bounded(old, Duration::from_millis(CLOSE_GRACE_MS));
+                if let Ok(mut state) = pool.state.lock() {
+                    state.fg_live = state.fg_live.saturating_sub(fg_n);
+                    state.bg_live = state.bg_live.saturating_sub(bg_n);
+                }
+                pool.freed.notify_all();
             }
         }
     }
 
-    /// For [`super::summary`]: workers started and requests they answered, both pools; then the sum and the longest
-    /// of the process starts and of the first answers, ms.
     pub(super) fn counts() -> (u32, u64, [f64; 2], [f64; 2]) {
-        let add = |a: [f64; 2], b: [f64; 2]| [a[0] + b[0], a[1].max(b[1])];
-        pools()
-            .iter()
-            .filter_map(|p| p.state.lock().ok().map(|s| (s.started, s.served, s.start_ms, s.first_ms)))
-            .fold((0, 0, [0.0; 2], [0.0; 2]), |a, b| (a.0 + b.0, a.1 + b.1, add(a.2, b.2), add(a.3, b.3)))
+        POOL.get().map_or((0, 0, [0.0; 2], [0.0; 2]), Pool::counts)
     }
 }
 
@@ -1978,15 +2569,22 @@ pub fn summary() -> String {
     };
     let bun_hits = crate::bundle::BUNDLE_HITS.load(std::sync::atomic::Ordering::Relaxed);
     let bun_writes = crate::bundle::BUNDLE_WRITES.load(std::sync::atomic::Ordering::Relaxed);
+    let mem_hits = crate::bundle::MEM_CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed);
+    let mem_mib = crate::bundle::MEM_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1_048_576.0;
     let zst_hits = ZST_HITS.load(std::sync::atomic::Ordering::Relaxed);
     let legacy_hits = LEGACY_RES_HITS.load(std::sync::atomic::Ordering::Relaxed);
-    let cache_fmt = if bun_hits > 0 || bun_writes > 0 {
+    let cache_fmt = if bun_hits > 0 || bun_writes > 0 || mem_hits > 0 {
         let comp = crate::bundle::BUNDLE_COMPRESSED_BYTES.load(std::sync::atomic::Ordering::Relaxed) as f64;
         let raw = crate::bundle::BUNDLE_DECOMPRESSED_BYTES.load(std::sync::atomic::Ordering::Relaxed) as f64;
         let ms = crate::bundle::BUNDLE_DECOMPRESS_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
         let ratio = if comp > 0.0 { raw / comp } else { 1.0 };
+        let mem_part = if mem_hits > 0 || bun_hits > 0 {
+            format!(", mem {mem_hits} hits ({mem_mib:.1} MiB)")
+        } else {
+            String::new()
+        };
         format!(
-            "; bundle: {bun_hits} hits ({:.2} MiB -> {:.2} MiB, {ratio:.1}x, {ms:.1} ms), {bun_writes} writes, legacy_zst {zst_hits}, legacy_raw {legacy_hits} ({}=0: per-file)",
+            "; bundle: {bun_hits} hits ({:.2} MiB -> {:.2} MiB, {ratio:.1}x, {ms:.1} ms){mem_part}, {bun_writes} writes, legacy_zst {zst_hits}, legacy_raw {legacy_hits} ({}=0: per-file)",
             comp / 1_048_576.0,
             raw / 1_048_576.0,
             crate::bundle::BUNDLE_ENV
@@ -2318,7 +2916,7 @@ mod zstd_cache_tests {
         // Lock::take and Lock::try_take both see .res.json.zst.
         assert!(Lock::try_take(&res_zst).is_none());
         match Lock::take(&res_zst) {
-            Taken::Written(b) => assert_eq!(b, payload),
+            Taken::Written(b) => assert_eq!(&*b, payload.as_slice()),
             Taken::Owned(_) => panic!("Lock::take must observe existing .res.json.zst"),
         }
 
@@ -2347,23 +2945,23 @@ mod zstd_cache_tests {
         let tmp = PathBuf::from("/tmp");
 
         assert_eq!(
-            resolve_cache_root(CachePlatform::Windows, &env_of(&[("LOCALAPPDATA", r"C:\Users\bob\AppData\Local")]), tmp.clone()),
-            PathBuf::from(r"C:\Users\bob\AppData\Local").join("D2RES").join("cache").join("translated")
+            resolve_cache_root(CachePlatform::Windows, &env_of(&[("LOCALAPPDATA", r"C:\Users\user\AppData\Local")]), tmp.clone()),
+            PathBuf::from(r"C:\Users\user\AppData\Local").join("D2RES").join("cache").join("translated")
         );
         assert_eq!(
-            resolve_cache_root(CachePlatform::MacOs, &env_of(&[("HOME", "/Users/bob")]), tmp.clone()),
-            PathBuf::from("/Users/bob").join("Library").join("Caches").join("D2RES").join("translated")
+            resolve_cache_root(CachePlatform::MacOs, &env_of(&[("HOME", "/Users/user")]), tmp.clone()),
+            PathBuf::from("/Users/user").join("Library").join("Caches").join("D2RES").join("translated")
         );
         assert_eq!(
-            resolve_cache_root(CachePlatform::Linux, &env_of(&[("XDG_CACHE_HOME", "/var/cache"), ("HOME", "/home/bob")]), tmp.clone()),
+            resolve_cache_root(CachePlatform::Linux, &env_of(&[("XDG_CACHE_HOME", "/var/cache"), ("HOME", "/home/user")]), tmp.clone()),
             PathBuf::from("/var/cache").join("d2res").join("translated")
         );
         assert_eq!(
-            resolve_cache_root(CachePlatform::Linux, &env_of(&[("HOME", "/home/bob")]), tmp.clone()),
-            PathBuf::from("/home/bob").join(".cache").join("d2res").join("translated")
+            resolve_cache_root(CachePlatform::Linux, &env_of(&[("HOME", "/home/user")]), tmp.clone()),
+            PathBuf::from("/home/user").join(".cache").join("d2res").join("translated")
         );
         assert_eq!(
-            resolve_cache_root(CachePlatform::Windows, &env_of(&[("D2R_SHADER_CACHE_DIR", "/override/alt"), ("LOCALAPPDATA", r"C:\Users\bob\AppData\Local")]), tmp.clone()),
+            resolve_cache_root(CachePlatform::Windows, &env_of(&[("D2R_SHADER_CACHE_DIR", "/override/alt"), ("LOCALAPPDATA", r"C:\Users\user\AppData\Local")]), tmp.clone()),
             PathBuf::from("/override/alt")
         );
         assert_eq!(
@@ -2592,5 +3190,478 @@ mod worker_output {
         assert!(stderr.contains("forwarded"), "worker stderr not forwarded: {stderr}");
         assert!(fixed < Duration::from_secs(4), "a worker held the pipes: {fixed:?}");
         assert!(inherit >= Duration::from_secs(5), "the control did not hold the pipes ({inherit:?}): the test proves nothing");
+    }
+}
+
+#[cfg(test)]
+mod serve_pool_tests {
+    use super::serve::{Pool, SpawnAction, parse_idle_secs, parse_worker_cap, plan_spawn, shutdown_pool};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn serve_env_parsers_and_pool_bounds() {
+        assert_eq!(parse_worker_cap(None, 16), 8);
+        assert_eq!(parse_worker_cap(None, 4), 4);
+        assert_eq!(parse_worker_cap(None, 0), 1);
+        assert_eq!(parse_worker_cap(Some(OsStr::new("0")), 16), 1);
+        assert_eq!(parse_worker_cap(Some(OsStr::new("1")), 16), 1);
+        assert_eq!(parse_worker_cap(Some(OsStr::new("12")), 16), 12);
+        assert_eq!(parse_worker_cap(Some(OsStr::new(" 64 ")), 16), 32);
+        assert_eq!(parse_worker_cap(Some(OsStr::new("invalid")), 4), 4);
+
+        assert_eq!(parse_idle_secs(None), 0);
+        assert_eq!(parse_idle_secs(Some(OsStr::new(""))), 0);
+        assert_eq!(parse_idle_secs(Some(OsStr::new("0"))), 0);
+        assert_eq!(parse_idle_secs(Some(OsStr::new("15"))), 15);
+        assert_eq!(parse_idle_secs(Some(OsStr::new(" 30 "))), 30);
+        assert_eq!(parse_idle_secs(Some(OsStr::new("bad"))), 0);
+
+        let pool = Pool::new(4, 0);
+        assert_eq!(pool.bg_cap(), 2);
+        assert_eq!(pool.live_count(), 0);
+        assert_eq!(pool.idle_count(), 0);
+        assert_eq!(pool.counts().0, 0);
+        shutdown_pool(&pool);
+        assert_eq!(pool.live_count(), 0);
+    }
+
+    #[test]
+    fn bg_require_fresh_eviction_policy() {
+        // cap=4, bg_cap=2, total_live=4 (fg_live=3 busy, bg_live=1 idle): bg require_fresh evicts bg_idle.
+        assert_eq!(plan_spawn(true, 4, 2, 3, 1, 0, 1, true), SpawnAction::EvictBg);
+        // Prefer evicting bg_idle over fg_idle on bg require_fresh even when bg_live < bg_cap.
+        assert_eq!(plan_spawn(true, 4, 2, 3, 1, 1, 1, true), SpawnAction::EvictBg);
+        // Fall back to evicting fg_idle when bg_idle is empty and bg_live < bg_cap.
+        assert_eq!(plan_spawn(true, 4, 2, 3, 1, 1, 0, true), SpawnAction::EvictFg);
+        // When bg_live == bg_cap, require_fresh still evicts bg_idle, never fg_idle.
+        assert_eq!(plan_spawn(true, 4, 2, 2, 2, 1, 1, true), SpawnAction::EvictBg);
+        assert_eq!(plan_spawn(true, 4, 2, 2, 2, 1, 0, true), SpawnAction::Wait);
+        // Normal (non-fresh) bg request with capacity grows directly.
+        assert_eq!(plan_spawn(true, 4, 2, 1, 1, 0, 0, false), SpawnAction::GrowOwn);
+        // Normal bg request at total cap with bg_live < bg_cap evicts fg_idle.
+        assert_eq!(plan_spawn(true, 4, 2, 3, 1, 1, 0, false), SpawnAction::EvictFg);
+    }
+
+    #[cfg(unix)]
+    mod unix {
+        use super::*;
+        use crate::rpc::serve::{self, Outcome, run_on};
+        use crate::rpc::shutdown_workers;
+        use std::collections::BTreeSet;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::time::{Duration, Instant};
+
+        const ORPHAN_MODE_ENV: &str = "D2R_SERVE_ORPHAN_HELPER_MODE";
+        const ORPHAN_EXE_ENV: &str = "D2R_SERVE_ORPHAN_HELPER_EXE";
+        const ORPHAN_ROOT_ENV: &str = "D2R_SERVE_ORPHAN_HELPER_ROOT";
+
+        unsafe extern "C" {
+            fn kill(pid: core::ffi::c_int, sig: core::ffi::c_int) -> core::ffi::c_int;
+        }
+
+        fn scratch_dir(name: &str) -> PathBuf {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "d2r-serve-pool-{name}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn write_mock_translator(dir: &Path) -> PathBuf {
+            let tmp = dir.join("mock-translator.tmp");
+            let dst = dir.join("mock-translator.sh");
+            let script = concat!(
+                "#!/bin/sh\n",
+                "root=\"$2\"\n",
+                "printf '%s\\n' \"$$\" >> \"$root/pids.log\"\n",
+                "while IFS= read -r req; do\n",
+                "  case \"$req\" in\n",
+                "    *FAIL_ERR*)\n",
+                "      printf 'serve-answer err\\n'\n",
+                "      exit 0\n",
+                "      ;;\n",
+                "    *WORK*)\n",
+                "      i=0\n",
+                "      while [ \"$i\" -lt 250 ]; do i=$((i + 1)); done\n",
+                "      printf '%s\\n' \"$$\" > \"$req.pid\"\n",
+                "      printf 'serve-answer ok\\n'\n",
+                "      ;;\n",
+                "    *GATE*)\n",
+                "      printf '%s\\n' \"$$\" > \"$req.started.tmp\"\n",
+                "      mv \"$req.started.tmp\" \"$req.started\"\n",
+                "      while [ ! -f \"$req.go\" ]; do sleep 0.01; done\n",
+                "      printf '%s\\n' \"$$\" > \"$req.pid\"\n",
+                "      printf 'serve-answer ok\\n'\n",
+                "      ;;\n",
+                "    *)\n",
+                "      printf '%s\\n' \"$$\" > \"$req.pid\"\n",
+                "      printf 'serve-answer ok\\n'\n",
+                "      ;;\n",
+                "  esac\n",
+                "done\n",
+            );
+            {
+                let mut f = std::fs::File::create(&tmp).unwrap();
+                std::io::Write::write_all(&mut f, script.as_bytes()).unwrap();
+                f.sync_all().unwrap();
+            }
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(&tmp, &dst).unwrap();
+            dst
+        }
+
+        fn read_pid(path: &Path) -> i32 {
+            std::fs::read_to_string(path).unwrap().trim().parse::<i32>().unwrap()
+        }
+
+        fn read_pids(root: &Path) -> Vec<i32> {
+            std::fs::read_to_string(root.join("pids.log"))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.trim().parse::<i32>().ok())
+                .collect()
+        }
+
+        fn pid_is_running(pid: i32) -> bool {
+            // SAFETY: signal 0 only checks process existence.
+            if unsafe { kill(pid, 0) } != 0 {
+                return false;
+            }
+            #[cfg(target_os = "linux")]
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                if let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r.trim_start()) {
+                    if rest.starts_with('Z') || rest.starts_with('X') {
+                        return false;
+                    }
+                }
+            }
+            #[cfg(all(unix, not(target_os = "linux")))]
+            if let Ok(out) = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+            {
+                let stat = String::from_utf8_lossy(&out.stdout);
+                let trimmed = stat.trim();
+                if trimmed.is_empty() || trimmed.starts_with('Z') {
+                    return false;
+                }
+            }
+            true
+        }
+
+        fn wait_pid_dead(pid: i32, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                if !pid_is_running(pid) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            !pid_is_running(pid)
+        }
+
+        #[test]
+        fn persistent_pool_cap_and_reuse() {
+            let dir = scratch_dir("cap-reuse");
+            let root = dir.join("root1");
+            let root2 = dir.join("root2");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::create_dir_all(&root2).unwrap();
+            let exe = write_mock_translator(&dir);
+
+            let pool = Arc::new(Pool::new(2, 0));
+            let barrier = Arc::new(Barrier::new(8));
+            let next = Arc::new(AtomicU64::new(0));
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let pool = Arc::clone(&pool);
+                let exe = exe.clone();
+                let root = root.clone();
+                let barrier = Arc::clone(&barrier);
+                let next = Arc::clone(&next);
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    loop {
+                        let id = next.fetch_add(1, Ordering::Relaxed);
+                        if id >= 20 {
+                            break;
+                        }
+                        let req = root.join(format!("req_{id}_WORK.req.json"));
+                        assert_eq!(run_on(&pool, &exe, &root, &req, false), Outcome::Ok);
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            let (started_w1, served_w1, _, _) = pool.counts();
+            assert!(started_w1 >= 1 && started_w1 <= 2, "expected started <= 2, got {started_w1}");
+            assert_eq!(served_w1, 20);
+            assert!(pool.live_count() <= 2);
+
+            let pids_w1: BTreeSet<i32> = read_pids(&root).into_iter().collect();
+            assert!(pids_w1.len() <= 2, "expected <= 2 unique worker PIDs, got {pids_w1:?}");
+
+            // Wave 2 must reuse existing workers with zero new spawns.
+            for id in 20..28u64 {
+                let req = root.join(format!("req_{id}.req.json"));
+                assert_eq!(run_on(&pool, &exe, &root, &req, false), Outcome::Ok);
+            }
+            let (started_w2, served_w2, _, _) = pool.counts();
+            assert_eq!(started_w2, started_w1, "wave 2 must spawn 0 new workers");
+            assert_eq!(served_w2, 28);
+
+            // Switching (exe, root) must evict mismatched idle workers and spawn a matching one.
+            let req_r2 = root2.join("req_r2.req.json");
+            assert_eq!(run_on(&pool, &exe, &root2, &req_r2, false), Outcome::Ok);
+            let (started_r2, served_r2, _, _) = pool.counts();
+            assert_eq!(started_r2, started_w2 + 1);
+            assert_eq!(served_r2, 29);
+
+            let mut all_pids = read_pids(&root);
+            all_pids.extend(read_pids(&root2));
+            shutdown_pool(&pool);
+            assert_eq!(pool.live_count(), 0);
+            for pid in all_pids {
+                assert!(wait_pid_dead(pid, Duration::from_secs(2)), "worker pid {pid} survived shutdown");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn linux_transient_caller_thread_worker_survives() {
+            let dir = scratch_dir("linux-thread");
+            let root = dir.join("root");
+            std::fs::create_dir_all(&root).unwrap();
+            let exe = write_mock_translator(&dir);
+
+            let pool = Arc::new(Pool::new(2, 0));
+            let req1 = root.join("req1.req.json");
+            {
+                let pool = Arc::clone(&pool);
+                let exe = exe.clone();
+                let root = root.clone();
+                let req1 = req1.clone();
+                std::thread::spawn(move || {
+                    assert_eq!(run_on(&pool, &exe, &root, &req1, false), Outcome::Ok);
+                })
+                .join()
+                .unwrap();
+            }
+            let pid1 = read_pid(&root.join("req1.req.json.pid"));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(pid_is_running(pid1), "worker pid {pid1} died when transient caller thread exited");
+
+            let req2 = root.join("req2.req.json");
+            assert_eq!(run_on(&pool, &exe, &root, &req2, false), Outcome::Ok);
+            let pid2 = read_pid(&root.join("req2.req.json.pid"));
+            assert_eq!(pid1, pid2, "wave 2 must reuse the same worker PID");
+            let (started, served, _, _) = pool.counts();
+            assert_eq!(started, 1);
+            assert_eq!(served, 2);
+
+            shutdown_pool(&pool);
+            assert!(wait_pid_dead(pid1, Duration::from_secs(2)));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn reused_worker_broken_pipe_auto_respawns() {
+            let dir = scratch_dir("crash-respawn");
+            let root = dir.join("root");
+            std::fs::create_dir_all(&root).unwrap();
+            let exe = write_mock_translator(&dir);
+
+            let pool = Pool::new(2, 0);
+            let req1 = root.join("req1.req.json");
+            assert_eq!(run_on(&pool, &exe, &root, &req1, false), Outcome::Ok);
+            let pid1 = read_pid(&root.join("req1.req.json.pid"));
+
+            // Kill the idle reused worker so the next request hits broken pipe / EOF.
+            unsafe { kill(pid1, 9) };
+            assert!(wait_pid_dead(pid1, Duration::from_secs(2)), "killed worker pid {pid1} did not stop");
+
+            let req2 = root.join("req2.req.json");
+            assert_eq!(run_on(&pool, &exe, &root, &req2, false), Outcome::Ok);
+            let pid2 = read_pid(&root.join("req2.req.json.pid"));
+            assert_ne!(pid1, pid2, "broken reused worker must auto-respawn a fresh worker");
+            let (started, served, _, _) = pool.counts();
+            assert_eq!(started, 2);
+            assert_eq!(served, 2);
+
+            shutdown_pool(&pool);
+            assert!(wait_pid_dead(pid2, Duration::from_secs(2)));
+
+            // Fresh worker returning `serve-answer err` must fail immediately without respawning.
+            let err_pool = Pool::new(1, 0);
+            let req_err = root.join("req_FAIL_ERR.req.json");
+            assert_eq!(run_on(&err_pool, &exe, &root, &req_err, false), Outcome::Failed);
+            assert_eq!(err_pool.counts().0, 1);
+            assert_eq!(err_pool.live_count(), 0);
+            shutdown_pool(&err_pool);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn serve_orphan_helper() {
+            let Some(mode) = std::env::var_os(ORPHAN_MODE_ENV) else { return };
+            let exe = PathBuf::from(std::env::var_os(ORPHAN_EXE_ENV).expect("helper exe"));
+            let root = PathBuf::from(std::env::var_os(ORPHAN_ROOT_ENV).expect("helper root"));
+            let req = root.join("helper.req.json");
+            assert_eq!(serve::run(&exe, &root, &req), Outcome::Ok);
+            if mode == "exit0" {
+                std::process::exit(0);
+            }
+            if mode == "abort" {
+                std::process::abort();
+            }
+        }
+
+        #[test]
+        fn zero_orphan_on_shutdown_exit_and_abort() {
+            let dir = scratch_dir("zero-orphan");
+            let exe = write_mock_translator(&dir);
+
+            // 1. In-process shutdown_workers() reaps live workers and leaves the pool reusable.
+            let root_inproc = dir.join("inproc");
+            std::fs::create_dir_all(&root_inproc).unwrap();
+            let req1 = root_inproc.join("r1.req.json");
+            assert_eq!(serve::run(&exe, &root_inproc, &req1), Outcome::Ok);
+            let pid1 = read_pid(&root_inproc.join("r1.req.json.pid"));
+            assert!(pid_is_running(pid1));
+            shutdown_workers();
+            assert!(wait_pid_dead(pid1, Duration::from_secs(2)), "shutdown_workers left pid {pid1} alive");
+
+            let req2 = root_inproc.join("r2.req.json");
+            assert_eq!(serve::run(&exe, &root_inproc, &req2), Outcome::Ok);
+            let pid2 = read_pid(&root_inproc.join("r2.req.json.pid"));
+            assert_ne!(pid1, pid2);
+            shutdown_workers();
+            assert!(wait_pid_dead(pid2, Duration::from_secs(2)), "second shutdown_workers left pid {pid2} alive");
+
+            // 2. Subprocess exit(0) cleans up workers via atexit hook.
+            let me = std::env::current_exe().expect("test exe");
+            let root_exit = dir.join("exit0");
+            std::fs::create_dir_all(&root_exit).unwrap();
+            let st_exit = std::process::Command::new(&me)
+                .args(["--exact", "rpc::serve_pool_tests::unix::serve_orphan_helper", "--nocapture", "--test-threads=1"])
+                .env(ORPHAN_MODE_ENV, "exit0")
+                .env(ORPHAN_EXE_ENV, &exe)
+                .env(ORPHAN_ROOT_ENV, &root_exit)
+                .status()
+                .expect("run exit0 helper");
+            assert!(st_exit.success(), "exit0 helper status: {st_exit:?}");
+            let exit_pids = read_pids(&root_exit);
+            assert!(!exit_pids.is_empty(), "exit0 helper must have started a worker");
+            for pid in exit_pids {
+                assert!(wait_pid_dead(pid, Duration::from_secs(2)), "exit0 orphan pid {pid} survived");
+            }
+
+            // 3. Subprocess abort() cleans up workers via kernel parent-death signal on Linux.
+            #[cfg(target_os = "linux")]
+            {
+                let root_abort = dir.join("abort");
+                std::fs::create_dir_all(&root_abort).unwrap();
+                let st_abort = std::process::Command::new(&me)
+                    .args(["--exact", "rpc::serve_pool_tests::unix::serve_orphan_helper", "--nocapture", "--test-threads=1"])
+                    .env(ORPHAN_MODE_ENV, "abort")
+                    .env(ORPHAN_EXE_ENV, &exe)
+                    .env(ORPHAN_ROOT_ENV, &root_abort)
+                    .status()
+                    .expect("run abort helper");
+                assert!(!st_abort.success(), "abort helper must exit abnormally");
+                let abort_pids = read_pids(&root_abort);
+                assert!(!abort_pids.is_empty(), "abort helper must have started a worker");
+                for pid in abort_pids {
+                    assert!(wait_pid_dead(pid, Duration::from_secs(2)), "abort orphan pid {pid} survived");
+                }
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        fn wait_file(path: &Path, timeout: Duration) {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                if path.is_file() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("timed out waiting for {}", path.display());
+        }
+
+        #[test]
+        fn shutdown_retires_in_flight_and_late_workers() {
+            let dir = scratch_dir("shutdown-gen");
+            let root = dir.join("root");
+            std::fs::create_dir_all(&root).unwrap();
+            let exe = write_mock_translator(&dir);
+
+            let pool = Arc::new(Pool::new(2, 0));
+
+            // 1. In-flight worker finishing during shutdown_pool is reaped before shutdown_pool returns.
+            let req1 = root.join("req1_GATE.req.json");
+            let started1 = root.join("req1_GATE.req.json.started");
+            let go1 = root.join("req1_GATE.req.json.go");
+            let worker_t1 = {
+                let pool = Arc::clone(&pool);
+                let exe = exe.clone();
+                let root = root.clone();
+                let req1 = req1.clone();
+                std::thread::spawn(move || run_on(&pool, &exe, &root, &req1, false))
+            };
+            wait_file(&started1, Duration::from_secs(2));
+            let pid1 = read_pid(&started1);
+
+            let shut_a = {
+                let pool = Arc::clone(&pool);
+                std::thread::spawn(move || shutdown_pool(&pool))
+            };
+            let shut_b = {
+                let pool = Arc::clone(&pool);
+                std::thread::spawn(move || shutdown_pool(&pool))
+            };
+            std::thread::sleep(Duration::from_millis(30));
+            std::fs::write(&go1, b"go").unwrap();
+            shut_a.join().unwrap();
+            shut_b.join().unwrap();
+            assert_eq!(worker_t1.join().unwrap(), Outcome::Ok);
+            assert_eq!(pool.live_count(), 0);
+            assert_eq!(pool.idle_count(), 0);
+            assert!(!pid_is_running(pid1), "worker pid {pid1} must already be reaped when shutdown_pool returns");
+
+            // 2. Late pre-shutdown worker finishing after BUSY_WAIT_MS must retire via generation mismatch.
+            let req2 = root.join("req2_GATE.req.json");
+            let started2 = root.join("req2_GATE.req.json.started");
+            let go2 = root.join("req2_GATE.req.json.go");
+            let worker_t2 = {
+                let pool = Arc::clone(&pool);
+                let exe = exe.clone();
+                let root = root.clone();
+                let req2 = req2.clone();
+                std::thread::spawn(move || run_on(&pool, &exe, &root, &req2, false))
+            };
+            wait_file(&started2, Duration::from_secs(2));
+            let pid2 = read_pid(&started2);
+
+            // Exceed BUSY_WAIT_MS so shutdown_pool returns with shutdown_waiters == 0 and bumped generation.
+            shutdown_pool(&pool);
+            std::fs::write(&go2, b"go").unwrap();
+            assert_eq!(worker_t2.join().unwrap(), Outcome::Ok);
+            assert_eq!(pool.idle_count(), 0, "stale-generation worker must not re-enter idle");
+            assert_eq!(pool.live_count(), 0);
+            assert!(wait_pid_dead(pid2, Duration::from_secs(2)), "stale-generation worker pid {pid2} must retire");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

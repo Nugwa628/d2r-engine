@@ -76,6 +76,11 @@ pub mod pretrans {
         #[allow(unreachable_code)]
         None
     }
+    /// Stops persistent translator worker processes cleanly (`rpc::shutdown_workers`).
+    pub fn shutdown() {
+        #[cfg(feature = "shader-client")]
+        d2r_shader_client::rpc::shutdown_workers();
+    }
     /// prefetch: runs `jobs` at the same time when the translations go to the translator program
     /// (`d2r_shader_client::rpc::in_order`: up to half the logical processors), else one after another.
     /// `D2R_PRETRANS_PREFETCH=0`: one after another. Same requests, keys and results either way.
