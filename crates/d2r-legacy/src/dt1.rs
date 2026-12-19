@@ -59,6 +59,82 @@ pub struct Dt1BlockHeader {
     pub file_offset: u32,
 }
 
+/// Contiguous horizontal opaque pixel run `(x_start, x_len)` within one DT1 tile row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dt1RowSpan {
+    pub x_start: u16,
+    pub x_len: u16,
+}
+
+/// Precomputed per-row opaque spans in CSR layout for branchless DT1 blitting.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Dt1OpaqueSpans {
+    pub row_offsets: Vec<u32>,
+    pub spans: Vec<Dt1RowSpan>,
+    pub has_zero_opaque_pixel: bool,
+}
+
+impl Dt1OpaqueSpans {
+    /// Builds compact per-row opaque runs from `pixels` and `opaque_mask`.
+    pub fn from_mask(
+        pixel_width: u32,
+        pixel_height: u32,
+        pixels: &[u8],
+        opaque_mask: &[u8],
+    ) -> Self {
+        let w = pixel_width as usize;
+        let h = pixel_height as usize;
+        if w == 0 || h == 0 || opaque_mask.len() < w.saturating_mul(h) || pixels.len() < w.saturating_mul(h) {
+            return Self::default();
+        }
+        let mut row_offsets = Vec::with_capacity(h + 1);
+        let mut spans = Vec::with_capacity(h);
+        let mut has_zero_opaque_pixel = false;
+        let limit_w = w.min(u16::MAX as usize);
+        for y in 0..h {
+            row_offsets.push(spans.len() as u32);
+            let row_off = y * w;
+            let mask_row = &opaque_mask[row_off..row_off + limit_w];
+            let pix_row = &pixels[row_off..row_off + limit_w];
+            let mut x = 0usize;
+            while x < limit_w {
+                if mask_row[x] == 0 {
+                    x += 1;
+                    continue;
+                }
+                let start = x;
+                while x < limit_w && mask_row[x] != 0 {
+                    if pix_row[x] == 0 {
+                        has_zero_opaque_pixel = true;
+                    }
+                    x += 1;
+                }
+                spans.push(Dt1RowSpan {
+                    x_start: start as u16,
+                    x_len: (x - start) as u16,
+                });
+            }
+        }
+        row_offsets.push(spans.len() as u32);
+        Self {
+            row_offsets,
+            spans,
+            has_zero_opaque_pixel,
+        }
+    }
+
+    /// Returns the opaque `(x_start, x_len)` runs for row `y`.
+    #[inline]
+    pub fn row_spans(&self, y: usize) -> &[Dt1RowSpan] {
+        if y + 1 >= self.row_offsets.len() {
+            return &[];
+        }
+        let start = self.row_offsets[y] as usize;
+        let end = self.row_offsets[y + 1] as usize;
+        &self.spans[start..end]
+    }
+}
+
 /// A single decoded DT1 map tile with its metadata, 5×5 subtile flags, and indexed pixel bitmap.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dt1Tile {
@@ -84,9 +160,20 @@ pub struct Dt1Tile {
     pub pixels: Vec<u8>,
     /// Bitmask of valid opaque pixels (1 = drawn pixel, 0 = transparent). Allows index 0 inside floor diamonds.
     pub opaque_mask: Vec<u8>,
+    /// Precomputed contiguous opaque row spans built once at DT1 decode.
+    pub opaque_spans: Dt1OpaqueSpans,
 }
 
 impl Dt1Tile {
+    /// Builds [`Dt1OpaqueSpans`] from a tile's pixel buffer and opaque mask.
+    pub fn opaque_spans_from_mask(
+        pixel_width: u32,
+        pixel_height: u32,
+        pixels: &[u8],
+        opaque_mask: &[u8],
+    ) -> Dt1OpaqueSpans {
+        Dt1OpaqueSpans::from_mask(pixel_width, pixel_height, pixels, opaque_mask)
+    }
     /// Returns the lookup key `(orientation, main_index, sub_index)`.
     #[inline]
     pub fn key(&self) -> Dt1TileKey {
@@ -272,9 +359,9 @@ impl Dt1 {
                 });
             }
 
-            let (origin_x, origin_y, pixel_width, pixel_height, pixels, opaque_mask) =
+            let (origin_x, origin_y, pixel_width, pixel_height, pixels, opaque_mask, opaque_spans) =
                 if blocks.is_empty() {
-                    (0, 0, 0, 0, Vec::new(), Vec::new())
+                    (0, 0, 0, 0, Vec::new(), Vec::new(), Dt1OpaqueSpans::default())
                 } else {
                     let pw = (max_x - min_x) as usize;
                     let ph = (max_y - min_y) as usize;
@@ -327,7 +414,9 @@ impl Dt1 {
                             }
                         }
                     }
-                    (min_x, min_y, pw as u32, ph as u32, pixels, opaque_mask)
+                    let opaque_spans =
+                        Dt1OpaqueSpans::from_mask(pw as u32, ph as u32, &pixels, &opaque_mask);
+                    (min_x, min_y, pw as u32, ph as u32, pixels, opaque_mask, opaque_spans)
                 };
 
             tiles.push(Dt1Tile {
@@ -349,6 +438,7 @@ impl Dt1 {
                 pixel_height,
                 pixels,
                 opaque_mask,
+                opaque_spans,
             });
         }
 
@@ -1218,5 +1308,54 @@ TownB\t1\t0\t40\t40\tAct1/Town/townN1.ds1\t1\n";
         let parsed = parse_lvlprest_table(table);
         assert!(parsed[&863].kill_edge);
         assert!(!parsed[&1].kill_edge);
+    }
+
+    #[test]
+    fn opaque_spans_match_iso_diamond_rows() {
+        let mut pixels = vec![0u8; 32 * 16];
+        let mut mask = vec![0u8; 32 * 16];
+        let data = vec![42u8; 256];
+        decode_iso_block(&data, &mut pixels, &mut mask, 32, 16, 0, 0).unwrap();
+        let spans = Dt1OpaqueSpans::from_mask(32, 16, &pixels, &mask);
+        assert!(!spans.has_zero_opaque_pixel);
+        for row in 0..15 {
+            assert_eq!(
+                spans.row_spans(row),
+                &[Dt1RowSpan {
+                    x_start: ISO_X_JUMP[row] as u16,
+                    x_len: ISO_ROW_LEN[row] as u16,
+                }]
+            );
+        }
+        assert!(spans.row_spans(15).is_empty());
+    }
+
+    #[test]
+    fn opaque_spans_handle_gaps_empty_rows_and_zero_opaque_pixels() {
+        let w = 10u32;
+        let h = 4u32;
+        let mut mask = vec![0u8; (w * h) as usize];
+        let mut pixels = vec![0u8; (w * h) as usize];
+        for x in [1, 2, 5, 7, 8, 9] {
+            mask[10 + x] = 1;
+            pixels[10 + x] = (x as u8) + 10;
+        }
+        for x in 0..10 {
+            mask[20 + x] = 1;
+            pixels[20 + x] = if x == 4 { 0 } else { 77 };
+        }
+        let spans = Dt1OpaqueSpans::from_mask(w, h, &pixels, &mask);
+        assert!(spans.has_zero_opaque_pixel);
+        assert!(spans.row_spans(0).is_empty());
+        assert_eq!(
+            spans.row_spans(1),
+            &[
+                Dt1RowSpan { x_start: 1, x_len: 2 },
+                Dt1RowSpan { x_start: 5, x_len: 1 },
+                Dt1RowSpan { x_start: 7, x_len: 3 },
+            ]
+        );
+        assert_eq!(spans.row_spans(2), &[Dt1RowSpan { x_start: 0, x_len: 10 }]);
+        assert!(spans.row_spans(3).is_empty());
     }
 }

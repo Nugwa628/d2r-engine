@@ -72,6 +72,9 @@ fn build_solid_dt1_tile(
     color: u8,
 ) -> Dt1Tile {
     let count = (width as usize) * (height as usize);
+    let pixels = vec![color; count];
+    let opaque_mask = vec![1; count];
+    let opaque_spans = Dt1Tile::opaque_spans_from_mask(width, height, &pixels, &opaque_mask);
     Dt1Tile {
         direction,
         roof_height: 0,
@@ -89,8 +92,9 @@ fn build_solid_dt1_tile(
         origin_y,
         pixel_width: width,
         pixel_height: height,
-        pixels: vec![color; count],
-        opaque_mask: vec![1; count],
+        pixels,
+        opaque_mask,
+        opaque_spans,
     }
 }
 

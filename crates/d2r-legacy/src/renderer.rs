@@ -4,7 +4,10 @@
 //! directly from decoded DT1 tiles, COF+DCC composite actors, DC6/DCC sprites/missiles,
 //! and `pal.pl2` 32-level lightmaps & blend tables.
 
-use crate::blit::{compute_present_rect, compute_present_uv, LegacyAspectMode};
+use crate::blit::{
+    compute_present_rect, compute_present_uv, GpuLegacyLight, LegacyAspectMode,
+    LegacyGpuLighting, LegacyIndexedFrame,
+};
 use crate::cof::{CofDrawEffect, CompositeActor, LayerPalShift};
 use crate::dc6::{Dc6, Dc6Frame};
 use crate::dcc::{Dcc, DccFrame};
@@ -768,13 +771,19 @@ struct TileChunk {
     roofs: Vec<ChunkTileRef>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CulledTileIdx {
+    chunk_idx: u32,
+    tile_idx: u32,
+    sort_sum: i32,
+    tile_x: i32,
+}
+
 /// Spatially-chunked (8×8-tile) zero-copy tile store for live multi-room levels across Acts I–V.
-///
-/// Every tile references its decoded bitmap via `Arc<Dt1>` + tile index with zero pixel cloning,
-/// and viewport culling visits only the chunks intersecting the active `640x480`/`800x600` view.
 #[derive(Clone, Debug, Default)]
 pub struct LegacyTileMap {
-    chunks: HashMap<(i32, i32), TileChunk>,
+    chunks: Vec<TileChunk>,
+    chunk_lookup: HashMap<(i32, i32), u32>,
     roof_coords: HashSet<(i32, i32)>,
     tile_count: usize,
 }
@@ -786,6 +795,7 @@ impl LegacyTileMap {
 
     pub fn clear(&mut self) {
         self.chunks.clear();
+        self.chunk_lookup.clear();
         self.roof_coords.clear();
         self.tile_count = 0;
     }
@@ -898,7 +908,16 @@ impl LegacyTileMap {
                 },
                 anim_frames,
             };
-            let chunk = self.chunks.entry(key).or_default();
+            let chunk_idx = match self.chunk_lookup.get(&key) {
+                Some(&idx) => idx as usize,
+                None => {
+                    let idx = self.chunks.len();
+                    self.chunks.push(TileChunk::default());
+                    self.chunk_lookup.insert(key, idx as u32);
+                    idx
+                }
+            };
+            let chunk = &mut self.chunks[chunk_idx];
             match ori {
                 0 => chunk.floors.push(placed),
                 15 => {
@@ -1195,9 +1214,12 @@ pub struct LegacyRenderer {
     has_ambient_tint: bool,
     has_light_tints: bool,
     visible_lights: Vec<(f32, f32, f32, f32, [f32; 3])>,
+    gpu_lights: Vec<GpuLegacyLight>,
+    gpu_ambient_light: u8,
+    gpu_light_step: u32,
     shadow_stamp: Vec<u16>,
     shadow_stamp_gen: u16,
-    full_bright_mask: Vec<u8>,
+    full_bright_bits: Vec<u32>,
     has_full_bright_pixels: bool,
     has_colored_lights: bool,
     roof_fade_alpha: f32,
@@ -1208,11 +1230,11 @@ pub struct LegacyRenderer {
     lower_idx: Vec<usize>,
     roof_idx: Vec<usize>,
     sort_scratch: Vec<SortItem>,
-    chunk_floors: Vec<ChunkTileRef>,
-    chunk_shadows: Vec<ChunkTileRef>,
-    chunk_lowers: Vec<ChunkTileRef>,
-    chunk_uppers: Vec<ChunkTileRef>,
-    chunk_roofs: Vec<ChunkTileRef>,
+    chunk_floors: Vec<CulledTileIdx>,
+    chunk_shadows: Vec<(u32, u32)>,
+    chunk_lowers: Vec<CulledTileIdx>,
+    chunk_uppers: Vec<(u32, u32)>,
+    chunk_roofs: Vec<CulledTileIdx>,
 }
 
 impl LegacyRenderer {
@@ -1220,6 +1242,7 @@ impl LegacyRenderer {
     pub fn new(config: LegacyRenderConfig) -> Self {
         let (width, height) = config.resolution.dimensions();
         let pixels = (width as usize) * (height as usize);
+        let fb_words = pixels.div_ceil(32).max(1);
         let gamma_lut = gamma_contrast_lut(config.gamma, config.contrast);
         Self {
             config,
@@ -1231,17 +1254,20 @@ impl LegacyRenderer {
                 lightmap: vec![31; pixels],
                 rgba: vec![0; pixels * 4],
             },
-            tint_buf: vec![[0.0, 0.0, 0.0]; pixels],
-            light_acc: vec![0.0; pixels],
-            tint_weights: vec![0.0; pixels],
+            tint_buf: Vec::new(),
+            light_acc: Vec::new(),
+            tint_weights: Vec::new(),
             ambient_tint_weight: 1.0,
             ambient_tint_chroma: [1.0, 1.0, 1.0],
             has_ambient_tint: false,
             has_light_tints: false,
             visible_lights: Vec::with_capacity(32),
+            gpu_lights: Vec::with_capacity(32),
+            gpu_ambient_light: 31,
+            gpu_light_step: 1,
             shadow_stamp: vec![0; pixels],
             shadow_stamp_gen: 0,
-            full_bright_mask: vec![0; pixels],
+            full_bright_bits: vec![0; fb_words],
             has_full_bright_pixels: false,
             has_colored_lights: false,
             roof_fade_alpha: 1.0,
@@ -1279,19 +1305,26 @@ impl LegacyRenderer {
         let height = height.max(1);
         if self.frame.width != width || self.frame.height != height {
             let pixels = (width as usize) * (height as usize);
+            let fb_words = pixels.div_ceil(32).max(1);
             self.frame.width = width;
             self.frame.height = height;
             self.frame.indexed.resize(pixels, 0);
             self.frame.lightmap.resize(pixels, 31);
             self.frame.rgba.resize(pixels * 4, 0);
-            self.tint_buf.resize(pixels, [0.0, 0.0, 0.0]);
-            self.light_acc.resize(pixels, 0.0);
-            self.tint_weights.resize(pixels, 0.0);
+            if !self.tint_buf.is_empty() {
+                self.tint_buf.resize(pixels, [0.0, 0.0, 0.0]);
+            }
+            if !self.light_acc.is_empty() {
+                self.light_acc.resize(pixels, 0.0);
+            }
+            if !self.tint_weights.is_empty() {
+                self.tint_weights.resize(pixels, 0.0);
+            }
             self.shadow_stamp.resize(pixels, 0);
             self.shadow_stamp.fill(0);
             self.shadow_stamp_gen = 0;
-            self.full_bright_mask.resize(pixels, 0);
-            self.full_bright_mask.fill(0);
+            self.full_bright_bits.resize(fb_words, 0);
+            self.full_bright_bits.fill(0);
             self.has_full_bright_pixels = false;
         }
     }
@@ -1417,7 +1450,7 @@ impl LegacyRenderer {
 
         self.frame.indexed.fill(0);
         if self.has_full_bright_pixels {
-            self.full_bright_mask.fill(0);
+            self.full_bright_bits.fill(0);
             self.has_full_bright_pixels = false;
         }
 
@@ -1462,7 +1495,9 @@ impl LegacyRenderer {
             let (sx, sy) = tile.screen_origin(dx, dy);
             blit_dt1_tile(
                 &mut self.frame.indexed,
-                &self.frame.lightmap,
+                Some(&self.frame.lightmap),
+                None,
+                None,
                 w,
                 h,
                 tile,
@@ -1536,7 +1571,9 @@ impl LegacyRenderer {
             let (sx, sy) = tile.screen_origin(dx, dy);
             blit_dt1_tile(
                 &mut self.frame.indexed,
-                &self.frame.lightmap,
+                Some(&self.frame.lightmap),
+                None,
+                None,
                 w,
                 h,
                 tile,
@@ -1602,7 +1639,9 @@ impl LegacyRenderer {
                     let (sx, sy) = tile.screen_origin(dx, dy);
                     blit_dt1_tile(
                         &mut self.frame.indexed,
-                        &self.frame.lightmap,
+                        Some(&self.frame.lightmap),
+                        None,
+                        wrote_fb.then_some(self.full_bright_bits.as_mut_slice()),
                         w,
                         h,
                         tile,
@@ -1618,8 +1657,10 @@ impl LegacyRenderer {
                     let (ox, oy) = world_to_screen(overlay.subtile[0], overlay.subtile[1]);
                     if draw_overlay(
                         &mut self.frame.indexed,
-                        &self.frame.lightmap,
-                        &mut self.full_bright_mask,
+                        Some(&self.frame.lightmap),
+                        None,
+                        &mut self.full_bright_bits,
+                        wrote_fb,
                         w,
                         h,
                         overlay,
@@ -1633,24 +1674,31 @@ impl LegacyRenderer {
                 SortItem::DrawUnderActor { idx, .. } | SortItem::Actor { idx, .. } => {
                     let actor = &scene.actors[idx];
                     let (ax, ay) = world_to_screen(actor.world_x, actor.world_y);
-                    draw_actor(
+                    if draw_actor(
                         &mut self.frame.indexed,
-                        &self.frame.lightmap,
+                        Some(&self.frame.lightmap),
+                        None,
+                        &mut self.full_bright_bits,
+                        wrote_fb,
                         w,
                         h,
                         actor,
                         ax,
                         ay,
                         pl2,
-                    );
+                    ) {
+                        wrote_fb = true;
+                    }
                 }
                 SortItem::Missile { idx, .. } => {
                     let missile = &scene.missiles[idx];
                     let (mx, my) = world_to_screen(missile.world_x, missile.world_y);
                     if draw_missile(
                         &mut self.frame.indexed,
-                        &self.frame.lightmap,
-                        &mut self.full_bright_mask,
+                        Some(&self.frame.lightmap),
+                        None,
+                        &mut self.full_bright_bits,
+                        wrote_fb,
                         w,
                         h,
                         missile,
@@ -1706,7 +1754,10 @@ impl LegacyRenderer {
             let (sx, sy) = tile.screen_origin(dx, dy);
             blit_dt1_tile(
                 &mut self.frame.indexed,
-                &self.frame.lightmap,
+                Some(&self.frame.lightmap),
+                None,
+                self.has_full_bright_pixels
+                    .then_some(self.full_bright_bits.as_mut_slice()),
                 w,
                 h,
                 tile,
@@ -1723,7 +1774,7 @@ impl LegacyRenderer {
     }
 
     /// High-throughput zero-copy render path over a spatially-chunked [`LegacyTileMap`]
-    /// with full support for overlays, animated DT1 tiles, colored lights, and smooth indoor roof fade.
+    /// producing a fully CPU-lit RGBA8 frame for software capture and unit/CASC tests.
     pub fn render_tile_map(
         &mut self,
         tile_map: &LegacyTileMap,
@@ -1732,6 +1783,52 @@ impl LegacyRenderer {
         camera_world_x: f32,
         camera_world_y: f32,
     ) -> &LegacyFrame {
+        self.render_tile_map_passes(tile_map, params, pl2, camera_world_x, camera_world_y, true);
+        self.resolve_palette_to_rgba(pl2);
+        &self.frame
+    }
+
+    /// High-throughput GPU-lit render path over a spatially-chunked [`LegacyTileMap`]:
+    /// skips CPU lightmap rasterization and Pass 6 RGBA palette resolve, returning the indexed
+    /// framebuffer and visible radial light list for [`crate::blit::LegacyBlitPass`].
+    pub fn render_tile_map_indexed(
+        &mut self,
+        tile_map: &LegacyTileMap,
+        params: &LegacyTileMapFrameParams<'_>,
+        pl2: &Pl2,
+        camera_world_x: f32,
+        camera_world_y: f32,
+    ) -> LegacyIndexedFrame<'_> {
+        self.render_tile_map_passes(tile_map, params, pl2, camera_world_x, camera_world_y, false);
+        LegacyIndexedFrame {
+            width: self.frame.width,
+            height: self.frame.height,
+            indexed: &self.frame.indexed,
+            full_bright_bits: &self.full_bright_bits,
+            has_full_bright_pixels: self.has_full_bright_pixels,
+            gamma_lut: &self.gamma_lut,
+            gamma: self.config.gamma,
+            contrast: self.config.contrast,
+            lighting: LegacyGpuLighting {
+                ambient_light: self.gpu_ambient_light,
+                ambient_tint_weight: self.ambient_tint_weight,
+                ambient_tint_chroma: self.ambient_tint_chroma,
+                light_step: self.gpu_light_step,
+                compute_tint: self.has_colored_lights,
+                lights: &self.gpu_lights,
+            },
+        }
+    }
+
+    fn render_tile_map_passes(
+        &mut self,
+        tile_map: &LegacyTileMap,
+        params: &LegacyTileMapFrameParams<'_>,
+        pl2: &Pl2,
+        camera_world_x: f32,
+        camera_world_y: f32,
+        cpu_lit: bool,
+    ) {
         let w = self.frame.width as i32;
         let h = self.frame.height as i32;
         let half_w = w / 2;
@@ -1762,32 +1859,48 @@ impl LegacyRenderer {
 
         for cy in min_cy..=max_cy {
             for cx in min_cx..=max_cx {
-                let Some(chunk) = tile_map.chunks.get(&(cx, cy)) else {
+                let Some(&chunk_idx) = tile_map.chunk_lookup.get(&(cx, cy)) else {
                     continue;
                 };
-                for t in &chunk.floors {
+                let chunk = &tile_map.chunks[chunk_idx as usize];
+                for (ti, t) in chunk.floors.iter().enumerate() {
                     if in_view(t.placed.tile_x, t.placed.tile_y) {
-                        self.chunk_floors.push(t.clone());
+                        self.chunk_floors.push(CulledTileIdx {
+                            chunk_idx,
+                            tile_idx: ti as u32,
+                            sort_sum: t.placed.tile_x + t.placed.tile_y,
+                            tile_x: t.placed.tile_x,
+                        });
                     }
                 }
-                for t in &chunk.shadows {
+                for (ti, t) in chunk.shadows.iter().enumerate() {
                     if in_view(t.placed.tile_x, t.placed.tile_y) {
-                        self.chunk_shadows.push(t.clone());
+                        self.chunk_shadows.push((chunk_idx, ti as u32));
                     }
                 }
-                for t in &chunk.lower_walls {
+                for (ti, t) in chunk.lower_walls.iter().enumerate() {
                     if in_view(t.placed.tile_x, t.placed.tile_y) {
-                        self.chunk_lowers.push(t.clone());
+                        self.chunk_lowers.push(CulledTileIdx {
+                            chunk_idx,
+                            tile_idx: ti as u32,
+                            sort_sum: t.placed.tile_x + t.placed.tile_y,
+                            tile_x: t.placed.tile_x,
+                        });
                     }
                 }
-                for t in &chunk.upper_walls {
+                for (ti, t) in chunk.upper_walls.iter().enumerate() {
                     if in_view(t.placed.tile_x, t.placed.tile_y) {
-                        self.chunk_uppers.push(t.clone());
+                        self.chunk_uppers.push((chunk_idx, ti as u32));
                     }
                 }
-                for t in &chunk.roofs {
+                for (ti, t) in chunk.roofs.iter().enumerate() {
                     if in_view(t.placed.tile_x, t.placed.tile_y) {
-                        self.chunk_roofs.push(t.clone());
+                        self.chunk_roofs.push(CulledTileIdx {
+                            chunk_idx,
+                            tile_idx: ti as u32,
+                            sort_sum: t.placed.tile_x + t.placed.tile_y,
+                            tile_x: t.placed.tile_x,
+                        });
                     }
                 }
             }
@@ -1795,16 +1908,26 @@ impl LegacyRenderer {
 
         self.frame.indexed.fill(0);
         if self.has_full_bright_pixels {
-            self.full_bright_mask.fill(0);
+            self.full_bright_bits.fill(0);
             self.has_full_bright_pixels = false;
         }
-        self.build_lightmap_from_slice(
-            params.lights,
-            params.ambient_light,
-            params.ambient_tint,
-            camera_world_x,
-            camera_world_y,
-        );
+        if cpu_lit {
+            self.build_lightmap_from_slice(
+                params.lights,
+                params.ambient_light,
+                params.ambient_tint,
+                camera_world_x,
+                camera_world_y,
+            );
+        } else {
+            self.prepare_gpu_lights(
+                params.lights,
+                params.ambient_light,
+                params.ambient_tint,
+                camera_world_x,
+                camera_world_y,
+            );
+        }
 
         let world_to_screen = |wx: f32, wy: f32| -> (i32, i32) {
             let (ix, iy) = iso_project(wx, wy);
@@ -1819,34 +1942,40 @@ impl LegacyRenderer {
         } else {
             DT1_ANIM_FPS
         };
-
         // Pass 2: Floors
         self.chunk_floors
-            .sort_unstable_by_key(|t| (t.placed.tile_x + t.placed.tile_y, t.placed.tile_x));
-        for entry in &self.chunk_floors {
-            let tile = entry.resolve_tile(anim_time_s, anim_fps);
-            let (dx, dy) = world_to_screen(
-                (entry.placed.tile_x * 5) as f32,
-                (entry.placed.tile_y * 5) as f32,
-            );
-            let (sx, sy) = tile.screen_origin(dx, dy);
-            blit_dt1_tile(
-                &mut self.frame.indexed,
-                &self.frame.lightmap,
-                w,
-                h,
-                tile,
-                sx,
-                sy,
-                pl2,
-                LegacyBlendMode::Opaque,
-                true,
-            );
+            .sort_unstable_by_key(|c| (c.sort_sum, c.tile_x));
+        {
+            let lm_opt = cpu_lit.then_some(self.frame.lightmap.as_slice());
+            for &c in &self.chunk_floors {
+                let entry = &tile_map.chunks[c.chunk_idx as usize].floors[c.tile_idx as usize];
+                let tile = entry.resolve_tile(anim_time_s, anim_fps);
+                let (dx, dy) = world_to_screen(
+                    (entry.placed.tile_x * 5) as f32,
+                    (entry.placed.tile_y * 5) as f32,
+                );
+                let (sx, sy) = tile.screen_origin(dx, dy);
+                blit_dt1_tile(
+                    &mut self.frame.indexed,
+                    lm_opt,
+                    None,
+                    None,
+                    w,
+                    h,
+                    tile,
+                    sx,
+                    sy,
+                    pl2,
+                    LegacyBlendMode::Opaque,
+                    true,
+                );
+            }
         }
 
         // Pass 3: Single-pass Shadows
         let shadow_stamp = self.next_shadow_stamp();
-        for entry in &self.chunk_shadows {
+        for &(chunk_idx, tile_idx) in &self.chunk_shadows {
+            let entry = &tile_map.chunks[chunk_idx as usize].shadows[tile_idx as usize];
             let tile = entry.resolve_tile(anim_time_s, anim_fps);
             let (dx, dy) = world_to_screen(
                 (entry.placed.tile_x * 5) as f32,
@@ -1890,31 +2019,38 @@ impl LegacyRenderer {
 
         // Pass 4a: Lower walls
         self.chunk_lowers
-            .sort_unstable_by_key(|t| (t.placed.tile_x + t.placed.tile_y, t.placed.tile_x));
-        for entry in &self.chunk_lowers {
-            let tile = entry.resolve_tile(anim_time_s, anim_fps);
-            let (dx, dy) = world_to_screen(
-                (entry.placed.tile_x * 5) as f32,
-                (entry.placed.tile_y * 5) as f32,
-            );
-            let (sx, sy) = tile.screen_origin(dx, dy);
-            blit_dt1_tile(
-                &mut self.frame.indexed,
-                &self.frame.lightmap,
-                w,
-                h,
-                tile,
-                sx,
-                sy,
-                pl2,
-                LegacyBlendMode::Opaque,
-                false,
-            );
+            .sort_unstable_by_key(|c| (c.sort_sum, c.tile_x));
+        {
+            let lm_opt = cpu_lit.then_some(self.frame.lightmap.as_slice());
+            for &c in &self.chunk_lowers {
+                let entry = &tile_map.chunks[c.chunk_idx as usize].lower_walls[c.tile_idx as usize];
+                let tile = entry.resolve_tile(anim_time_s, anim_fps);
+                let (dx, dy) = world_to_screen(
+                    (entry.placed.tile_x * 5) as f32,
+                    (entry.placed.tile_y * 5) as f32,
+                );
+                let (sx, sy) = tile.screen_origin(dx, dy);
+                blit_dt1_tile(
+                    &mut self.frame.indexed,
+                    lm_opt,
+                    None,
+                    None,
+                    w,
+                    h,
+                    tile,
+                    sx,
+                    sy,
+                    pl2,
+                    LegacyBlendMode::Opaque,
+                    false,
+                );
+            }
         }
 
         // Pass 4b: Y-sorted upper walls, back overlays, actors, front overlays, and missiles
         self.sort_scratch.clear();
-        for (idx, entry) in self.chunk_uppers.iter().enumerate() {
+        for (idx, &(chunk_idx, tile_idx)) in self.chunk_uppers.iter().enumerate() {
+            let entry = &tile_map.chunks[chunk_idx as usize].upper_walls[tile_idx as usize];
             let (_, dy) = world_to_screen(
                 (entry.placed.tile_x * 5) as f32 + 2.5,
                 (entry.placed.tile_y * 5) as f32 + 2.5,
@@ -1952,11 +2088,18 @@ impl LegacyRenderer {
         }
         self.sort_scratch.sort_by_key(|item| item.sort_key());
 
+        let lm_opt = cpu_lit.then_some(self.frame.lightmap.as_slice());
+        let gpu_pt_light = (!cpu_lit).then_some((
+            self.gpu_ambient_light,
+            self.gpu_light_step,
+            self.gpu_lights.as_slice(),
+        ));
         let mut wrote_fb = false;
         for i in 0..self.sort_scratch.len() {
             match self.sort_scratch[i] {
                 SortItem::UpperWall { idx, .. } => {
-                    let entry = &self.chunk_uppers[idx];
+                    let (chunk_idx, tile_idx) = self.chunk_uppers[idx];
+                    let entry = &tile_map.chunks[chunk_idx as usize].upper_walls[tile_idx as usize];
                     let tile = entry.resolve_tile(anim_time_s, anim_fps);
                     let (dx, dy) = world_to_screen(
                         (entry.placed.tile_x * 5) as f32,
@@ -1965,7 +2108,9 @@ impl LegacyRenderer {
                     let (sx, sy) = tile.screen_origin(dx, dy);
                     blit_dt1_tile(
                         &mut self.frame.indexed,
-                        &self.frame.lightmap,
+                        lm_opt,
+                        gpu_pt_light,
+                        wrote_fb.then_some(self.full_bright_bits.as_mut_slice()),
                         w,
                         h,
                         tile,
@@ -1981,8 +2126,10 @@ impl LegacyRenderer {
                     let (ox, oy) = world_to_screen(overlay.subtile[0], overlay.subtile[1]);
                     if draw_overlay(
                         &mut self.frame.indexed,
-                        &self.frame.lightmap,
-                        &mut self.full_bright_mask,
+                        lm_opt,
+                        gpu_pt_light,
+                        &mut self.full_bright_bits,
+                        wrote_fb,
                         w,
                         h,
                         overlay,
@@ -1996,24 +2143,31 @@ impl LegacyRenderer {
                 SortItem::DrawUnderActor { idx, .. } | SortItem::Actor { idx, .. } => {
                     let actor = &params.actors[idx];
                     let (ax, ay) = world_to_screen(actor.world_x, actor.world_y);
-                    draw_actor(
+                    if draw_actor(
                         &mut self.frame.indexed,
-                        &self.frame.lightmap,
+                        lm_opt,
+                        gpu_pt_light,
+                        &mut self.full_bright_bits,
+                        wrote_fb,
                         w,
                         h,
                         actor,
                         ax,
                         ay,
                         pl2,
-                    );
+                    ) {
+                        wrote_fb = true;
+                    }
                 }
                 SortItem::Missile { idx, .. } => {
                     let missile = &params.missiles[idx];
                     let (mx, my) = world_to_screen(missile.world_x, missile.world_y);
                     if draw_missile(
                         &mut self.frame.indexed,
-                        &self.frame.lightmap,
-                        &mut self.full_bright_mask,
+                        lm_opt,
+                        gpu_pt_light,
+                        &mut self.full_bright_bits,
+                        wrote_fb,
                         w,
                         h,
                         missile,
@@ -2038,8 +2192,15 @@ impl LegacyRenderer {
         let cluster_blend = roof_blend_for_alpha(cluster_alpha);
 
         self.chunk_roofs
-            .sort_unstable_by_key(|t| (t.placed.tile_x + t.placed.tile_y, t.placed.tile_x));
-        for entry in &self.chunk_roofs {
+            .sort_unstable_by_key(|c| (c.sort_sum, c.tile_x));
+        let lm_opt = cpu_lit.then_some(self.frame.lightmap.as_slice());
+        let roof_gpu_pt_light = (!cpu_lit && self.has_full_bright_pixels).then_some((
+            self.gpu_ambient_light,
+            self.gpu_light_step,
+            self.gpu_lights.as_slice(),
+        ));
+        for &c in &self.chunk_roofs {
+            let entry = &tile_map.chunks[c.chunk_idx as usize].roofs[c.tile_idx as usize];
             let blend = if self
                 .active_roof_cluster
                 .contains(&(entry.placed.tile_x, entry.placed.tile_y))
@@ -2059,7 +2220,10 @@ impl LegacyRenderer {
             let (sx, sy) = tile.screen_origin(dx, dy);
             blit_dt1_tile(
                 &mut self.frame.indexed,
-                &self.frame.lightmap,
+                lm_opt,
+                roof_gpu_pt_light,
+                self.has_full_bright_pixels
+                    .then_some(self.full_bright_bits.as_mut_slice()),
                 w,
                 h,
                 tile,
@@ -2070,9 +2234,6 @@ impl LegacyRenderer {
                 false,
             );
         }
-
-        self.resolve_palette_to_rgba(pl2);
-        &self.frame
     }
 
     /// High-throughput zero-copy render path over a spatially-chunked [`LegacyTileMap`],
@@ -2123,7 +2284,7 @@ impl LegacyRenderer {
             let [mut r, mut g, mut b, a] = rgba_table[color_idx as usize];
             if apply_tint
                 && color_idx != 0
-                && (!skip_fb || self.full_bright_mask[i] == 0)
+                && (!skip_fb || ((self.full_bright_bits[i >> 5] >> (i & 31)) & 1) == 0)
             {
                 let tw = if has_light_tints { self.tint_weights[i] } else { 0.0 };
                 if tw > 0.0 {
@@ -2144,6 +2305,78 @@ impl LegacyRenderer {
             self.frame.rgba[off + 2] = b;
             self.frame.rgba[off + 3] = a;
         }
+    }
+
+    fn prepare_gpu_lights(
+        &mut self,
+        lights: &[LegacyLight],
+        ambient_light: u8,
+        ambient_tint: [f32; 3],
+        cam_x: f32,
+        cam_y: f32,
+    ) {
+        let w = self.frame.width as usize;
+        let h = self.frame.height as usize;
+        let max_lvl_u8 = (PL2_LIGHT_LEVELS - 1) as u8;
+        let max_lvl = f32::from(max_lvl_u8);
+        let ambient_u8 = ambient_light.min(max_lvl_u8);
+        let ambient = f32::from(ambient_u8);
+
+        let allow_color_tint = self.config.lighting_quality != LegacyLightingQuality::Low;
+        let has_ambient_tint = allow_color_tint && is_non_neutral_tint(ambient_tint);
+        let amb_chroma = [
+            ambient_tint[0].clamp(0.0, 1.5),
+            ambient_tint[1].clamp(0.0, 1.5),
+            ambient_tint[2].clamp(0.0, 1.5),
+        ];
+
+        self.gpu_ambient_light = ambient_u8;
+        self.gpu_light_step = match self.config.lighting_quality {
+            LegacyLightingQuality::Low => 8,
+            LegacyLightingQuality::Medium => 4,
+            LegacyLightingQuality::High => 1,
+        };
+        self.ambient_tint_weight = (ambient / max_lvl).max(0.04);
+        self.ambient_tint_chroma = if has_ambient_tint { amb_chroma } else { [1.0, 1.0, 1.0] };
+        self.has_ambient_tint = has_ambient_tint;
+        self.has_light_tints = false;
+        self.has_colored_lights = has_ambient_tint;
+        self.gpu_lights.clear();
+        if lights.is_empty() {
+            return;
+        }
+
+        let half_w = (w as f32) * 0.5;
+        let half_h = (h as f32) * 0.5;
+        let (cam_ix, cam_iy) = iso_project(cam_x, cam_y);
+
+        let mut any_colored = false;
+        for l in lights {
+            if l.radius_subtiles <= 0.0 || l.intensity <= 0.0 {
+                continue;
+            }
+            let (ix, iy) = iso_project(l.world_x, l.world_y);
+            let sx = half_w + (ix - cam_ix);
+            let sy = half_h + (iy - cam_iy);
+            let rx = l.radius_subtiles * 22.0;
+            let ry = rx * 0.5;
+            if sx + rx < 0.0 || sx - rx >= w as f32 || sy + ry < 0.0 || sy - ry >= h as f32 {
+                continue;
+            }
+            let chroma = normalize_light_chroma(l.tint_rgb);
+            if (chroma[0] - 1.0).abs() > 1e-3
+                || (chroma[1] - 1.0).abs() > 1e-3
+                || (chroma[2] - 1.0).abs() > 1e-3
+            {
+                any_colored = true;
+            }
+            self.gpu_lights.push(GpuLegacyLight {
+                pos_radius: [sx, sy, rx, 1.0 / rx],
+                chroma_intensity: [chroma[0], chroma[1], chroma[2], l.intensity.clamp(0.0, 1.0)],
+            });
+        }
+        self.has_colored_lights =
+            allow_color_tint && (has_ambient_tint || (any_colored && !self.gpu_lights.is_empty()));
     }
 
     fn build_lightmap_from_slice(
@@ -2221,9 +2454,18 @@ impl LegacyRenderer {
         let compute_tint = allow_color_tint && (any_colored || has_ambient_tint);
         self.has_colored_lights = compute_tint;
         self.has_light_tints = compute_tint;
+        let pixels = w * h;
+        if self.light_acc.len() != pixels {
+            self.light_acc.resize(pixels, ambient);
+        }
         self.light_acc.fill(ambient);
         if compute_tint {
-            // Seed delta accumulators to zero and blend ambient weight/chroma only where needed.
+            if self.tint_buf.len() != pixels {
+                self.tint_buf.resize(pixels, [0.0, 0.0, 0.0]);
+            }
+            if self.tint_weights.len() != pixels {
+                self.tint_weights.resize(pixels, 0.0);
+            }
             self.tint_buf.fill([0.0, 0.0, 0.0]);
             self.tint_weights.fill(0.0);
         }
@@ -2426,10 +2668,56 @@ fn roof_blend_for_alpha(alpha: f32) -> Option<LegacyBlendMode> {
     }
 }
 
+#[inline]
+fn fb_bit_is_set(bits: &[u32], idx: usize) -> bool {
+    ((bits[idx >> 5] >> (idx & 31)) & 1) != 0
+}
+
+#[inline]
+fn fb_bit_set(bits: &mut [u32], idx: usize) {
+    bits[idx >> 5] |= 1u32 << (idx & 31);
+}
+
+#[inline]
+fn fb_bit_clear(bits: &mut [u32], idx: usize) {
+    bits[idx >> 5] &= !(1u32 << (idx & 31));
+}
+
+#[inline]
+fn clear_fb_bit_range(bits: &mut [u32], start: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let mut cur = start;
+    let end = start + len;
+    if (cur & 31) != 0 {
+        let word = cur >> 5;
+        let bit0 = cur & 31;
+        let take = (32 - bit0).min(end - cur);
+        let mask = if take == 32 {
+            u32::MAX
+        } else {
+            ((1u32 << take) - 1) << bit0
+        };
+        bits[word] &= !mask;
+        cur += take;
+    }
+    while cur + 32 <= end {
+        bits[cur >> 5] = 0;
+        cur += 32;
+    }
+    if cur < end {
+        let rem = end - cur;
+        bits[cur >> 5] &= !((1u32 << rem) - 1);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn blit_dt1_tile(
     dst: &mut [u8],
-    lightmap: &[u8],
+    lightmap: Option<&[u8]>,
+    gpu_point_light: Option<(u8, u32, &[GpuLegacyLight])>,
+    mut full_bright_bits: Option<&mut [u32]>,
     fb_w: i32,
     fb_h: i32,
     tile: &Dt1Tile,
@@ -2454,21 +2742,195 @@ fn blit_dt1_tile(
 
     let fb_wu = fb_w as usize;
     let twu = tw as usize;
-    for sy in y_start..y_end {
-        let src_row = (sy as usize) * twu;
-        let dst_row = ((dst_y + sy) as usize) * fb_wu;
-        for sx in x_start..x_end {
-            let s_idx = src_row + sx as usize;
-            if tile.opaque_mask[s_idx] == 0 {
-                continue;
+    let skip_zero = !allow_zero_if_opaque && tile.opaque_spans.has_zero_opaque_pixel;
+
+    match (lightmap, blend, skip_zero) {
+        (None, LegacyBlendMode::Opaque, false) => {
+            for sy in y_start..y_end {
+                let src_row = (sy as usize) * twu;
+                let dst_row = ((dst_y + sy) as usize) * fb_wu;
+                for &span in tile.opaque_spans.row_spans(sy as usize) {
+                    let sx0 = i32::from(span.x_start).max(x_start);
+                    let sx1 = (i32::from(span.x_start) + i32::from(span.x_len)).min(x_end);
+                    if sx0 >= sx1 {
+                        continue;
+                    }
+                    let len = (sx1 - sx0) as usize;
+                    let s0 = src_row + sx0 as usize;
+                    let d0 = dst_row + (dst_x + sx0) as usize;
+                    dst[d0..d0 + len].copy_from_slice(&tile.pixels[s0..s0 + len]);
+                    if let Some(bits) = full_bright_bits.as_deref_mut() {
+                        clear_fb_bit_range(bits, d0, len);
+                    }
+                }
             }
-            let raw = tile.pixels[s_idx];
-            if raw == 0 && !allow_zero_if_opaque {
-                continue;
+        }
+        (None, LegacyBlendMode::Opaque, true) => {
+            for sy in y_start..y_end {
+                let src_row = (sy as usize) * twu;
+                let dst_row = ((dst_y + sy) as usize) * fb_wu;
+                for &span in tile.opaque_spans.row_spans(sy as usize) {
+                    let sx0 = i32::from(span.x_start).max(x_start);
+                    let sx1 = (i32::from(span.x_start) + i32::from(span.x_len)).min(x_end);
+                    if sx0 >= sx1 {
+                        continue;
+                    }
+                    let len = (sx1 - sx0) as usize;
+                    let s0 = src_row + sx0 as usize;
+                    let d0 = dst_row + (dst_x + sx0) as usize;
+                    if let Some(bits) = full_bright_bits.as_deref_mut() {
+                        for i in 0..len {
+                            let raw = tile.pixels[s0 + i];
+                            if raw != 0 {
+                                dst[d0 + i] = raw;
+                                fb_bit_clear(bits, d0 + i);
+                            }
+                        }
+                    } else {
+                        for (d, &raw) in dst[d0..d0 + len].iter_mut().zip(&tile.pixels[s0..s0 + len]) {
+                            if raw != 0 {
+                                *d = raw;
+                            }
+                        }
+                    }
+                }
             }
-            let d_idx = dst_row + (dst_x + sx) as usize;
-            let lit = pl2.apply_light(raw, lightmap[d_idx]);
-            dst[d_idx] = blend_pixel(pl2, blend, lit, dst[d_idx]);
+        }
+        (Some(lm), LegacyBlendMode::Opaque, false) => {
+            for sy in y_start..y_end {
+                let src_row = (sy as usize) * twu;
+                let dst_row = ((dst_y + sy) as usize) * fb_wu;
+                for &span in tile.opaque_spans.row_spans(sy as usize) {
+                    let sx0 = i32::from(span.x_start).max(x_start);
+                    let sx1 = (i32::from(span.x_start) + i32::from(span.x_len)).min(x_end);
+                    if sx0 >= sx1 {
+                        continue;
+                    }
+                    let len = (sx1 - sx0) as usize;
+                    let s0 = src_row + sx0 as usize;
+                    let d0 = dst_row + (dst_x + sx0) as usize;
+                    let src_slice = &tile.pixels[s0..s0 + len];
+                    let lm_slice = &lm[d0..d0 + len];
+                    let dst_slice = &mut dst[d0..d0 + len];
+                    for i in 0..len {
+                        dst_slice[i] = pl2.apply_light(src_slice[i], lm_slice[i]);
+                    }
+                    if let Some(bits) = full_bright_bits.as_deref_mut() {
+                        clear_fb_bit_range(bits, d0, len);
+                    }
+                }
+            }
+        }
+        (Some(lm), LegacyBlendMode::Opaque, true) => {
+            for sy in y_start..y_end {
+                let src_row = (sy as usize) * twu;
+                let dst_row = ((dst_y + sy) as usize) * fb_wu;
+                for &span in tile.opaque_spans.row_spans(sy as usize) {
+                    let sx0 = i32::from(span.x_start).max(x_start);
+                    let sx1 = (i32::from(span.x_start) + i32::from(span.x_len)).min(x_end);
+                    if sx0 >= sx1 {
+                        continue;
+                    }
+                    let len = (sx1 - sx0) as usize;
+                    let s0 = src_row + sx0 as usize;
+                    let d0 = dst_row + (dst_x + sx0) as usize;
+                    let src_slice = &tile.pixels[s0..s0 + len];
+                    let lm_slice = &lm[d0..d0 + len];
+                    let dst_slice = &mut dst[d0..d0 + len];
+                    if let Some(bits) = full_bright_bits.as_deref_mut() {
+                        for i in 0..len {
+                            let raw = src_slice[i];
+                            if raw != 0 {
+                                dst_slice[i] = pl2.apply_light(raw, lm_slice[i]);
+                                fb_bit_clear(bits, d0 + i);
+                            }
+                        }
+                    } else {
+                        for i in 0..len {
+                            let raw = src_slice[i];
+                            if raw != 0 {
+                                dst_slice[i] = pl2.apply_light(raw, lm_slice[i]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (None, non_opaque, _) => {
+            for sy in y_start..y_end {
+                let src_row = (sy as usize) * twu;
+                let py = (dst_y + sy) as u32;
+                let dst_row = (py as usize) * fb_wu;
+                for &span in tile.opaque_spans.row_spans(sy as usize) {
+                    let sx0 = i32::from(span.x_start).max(x_start);
+                    let sx1 = (i32::from(span.x_start) + i32::from(span.x_len)).min(x_end);
+                    if sx0 >= sx1 {
+                        continue;
+                    }
+                    let len = (sx1 - sx0) as usize;
+                    let s0 = src_row + sx0 as usize;
+                    let d0 = dst_row + (dst_x + sx0) as usize;
+                    if let (Some(bits), Some((ambient, step, lights))) =
+                        (full_bright_bits.as_deref(), gpu_point_light)
+                    {
+                        let px0 = (dst_x + sx0) as u32;
+                        for i in 0..len {
+                            let raw = tile.pixels[s0 + i];
+                            if skip_zero && raw == 0 {
+                                continue;
+                            }
+                            let d_idx = d0 + i;
+                            let src_val = if fb_bit_is_set(bits, d_idx) {
+                                let lvl = eval_gpu_light_level_at(
+                                    px0 + i as u32,
+                                    py,
+                                    ambient,
+                                    step,
+                                    lights,
+                                );
+                                pl2.apply_light(raw, lvl)
+                            } else {
+                                raw
+                            };
+                            dst[d_idx] = blend_pixel(pl2, non_opaque, src_val, dst[d_idx]);
+                        }
+                    } else {
+                        for (d, &raw) in dst[d0..d0 + len].iter_mut().zip(&tile.pixels[s0..s0 + len]) {
+                            if skip_zero && raw == 0 {
+                                continue;
+                            }
+                            *d = blend_pixel(pl2, non_opaque, raw, *d);
+                        }
+                    }
+                }
+            }
+        }
+        (Some(lm), non_opaque, _) => {
+            for sy in y_start..y_end {
+                let src_row = (sy as usize) * twu;
+                let dst_row = ((dst_y + sy) as usize) * fb_wu;
+                for &span in tile.opaque_spans.row_spans(sy as usize) {
+                    let sx0 = i32::from(span.x_start).max(x_start);
+                    let sx1 = (i32::from(span.x_start) + i32::from(span.x_len)).min(x_end);
+                    if sx0 >= sx1 {
+                        continue;
+                    }
+                    let len = (sx1 - sx0) as usize;
+                    let s0 = src_row + sx0 as usize;
+                    let d0 = dst_row + (dst_x + sx0) as usize;
+                    let src_slice = &tile.pixels[s0..s0 + len];
+                    let lm_slice = &lm[d0..d0 + len];
+                    let dst_slice = &mut dst[d0..d0 + len];
+                    for i in 0..len {
+                        let raw = src_slice[i];
+                        if skip_zero && raw == 0 {
+                            continue;
+                        }
+                        let lit = pl2.apply_light(raw, lm_slice[i]);
+                        dst_slice[i] = blend_pixel(pl2, non_opaque, lit, dst_slice[i]);
+                    }
+                }
+            }
         }
     }
 }
@@ -2501,26 +2963,32 @@ fn blit_dt1_shadow(
 
     let fb_wu = fb_w as usize;
     let twu = tw as usize;
+    let skip_zero = tile.opaque_spans.has_zero_opaque_pixel;
     for sy in y_start..y_end {
         let src_row = (sy as usize) * twu;
         let py = dst_y + sy;
         let dst_row = (py as usize) * fb_wu;
-        for sx in x_start..x_end {
-            let s_idx = src_row + sx as usize;
-            if tile.opaque_mask[s_idx] == 0 || tile.pixels[s_idx] == 0 {
+        for &span in tile.opaque_spans.row_spans(sy as usize) {
+            let sx0 = i32::from(span.x_start).max(x_start);
+            let sx1 = (i32::from(span.x_start) + i32::from(span.x_len)).min(x_end);
+            if sx0 >= sx1 {
                 continue;
             }
-            let px = dst_x + sx;
-            let d_idx = dst_row + px as usize;
-            if shadow_stamp[d_idx] == stamp {
-                continue;
-            }
-            shadow_stamp[d_idx] = stamp;
-            if blended_shadows {
-                dst[d_idx] = pl2.darken(dst[d_idx]);
-            } else if ((px + py) & 1) == 0 {
-                // Classic non-blended dithered shadow pattern.
-                dst[d_idx] = 0;
+            for sx in sx0..sx1 {
+                if skip_zero && tile.pixels[src_row + sx as usize] == 0 {
+                    continue;
+                }
+                let px = dst_x + sx;
+                let d_idx = dst_row + px as usize;
+                if shadow_stamp[d_idx] == stamp {
+                    continue;
+                }
+                shadow_stamp[d_idx] = stamp;
+                if blended_shadows {
+                    dst[d_idx] = pl2.darken(dst[d_idx]);
+                } else if ((px + py) & 1) == 0 {
+                    dst[d_idx] = 0;
+                }
             }
         }
     }
@@ -2678,11 +3146,41 @@ fn blit_projected_shadow(
     }
 }
 
+#[inline]
+fn eval_gpu_light_level_at(
+    px: u32,
+    py: u32,
+    ambient_light: u8,
+    step: u32,
+    lights: &[GpuLegacyLight],
+) -> u8 {
+    let mut light_acc = f32::from(ambient_light.min((PL2_LIGHT_LEVELS - 1) as u8));
+    if !lights.is_empty() {
+        let step = step.max(1);
+        let sx = ((px / step) * step) as f32 + (step as f32) * 0.5;
+        let sy = ((py / step) * step) as f32 + (step as f32) * 0.5;
+        for l in lights {
+            let dx = sx - l.pos_radius[0];
+            let dy = (sy - l.pos_radius[1]) * 2.0;
+            let dist_sq = dx * dx + dy * dy;
+            let r = l.pos_radius[2];
+            if dist_sq < r * r {
+                let t = 1.0 - dist_sq.sqrt() * l.pos_radius[3];
+                let falloff = t * t * (3.0 - 2.0 * t);
+                light_acc = (light_acc + falloff * l.chroma_intensity[3] * 31.0).min(31.0);
+            }
+        }
+    }
+    light_acc.round().clamp(0.0, 31.0) as u8
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_overlay(
     dst: &mut [u8],
-    lightmap: &[u8],
-    full_bright_mask: &mut [u8],
+    lightmap: Option<&[u8]>,
+    gpu_point_light: Option<(u8, u32, &[GpuLegacyLight])>,
+    full_bright_bits: &mut [u32],
+    has_prior_fb: bool,
     fb_w: i32,
     fb_h: i32,
     overlay: &LegacyOverlaySprite,
@@ -2694,7 +3192,7 @@ fn draw_overlay(
         overlay.blend,
         LegacyBlendMode::Additive | LegacyBlendMode::MaxComponent
     );
-    let mut mask = full_bright.then_some(full_bright_mask);
+    let mut mask = (full_bright || has_prior_fb).then_some(full_bright_bits);
     match &overlay.sprite {
         LegacyActorSprite::Composite {
             actor: comp,
@@ -2705,6 +3203,7 @@ fn draw_overlay(
                 blit_indexed_sprite(
                     dst,
                     lightmap,
+                    gpu_point_light,
                     mask.as_deref_mut(),
                     fb_w,
                     fb_h,
@@ -2733,6 +3232,7 @@ fn draw_overlay(
                 blit_sprite_frame(
                     dst,
                     lightmap,
+                    gpu_point_light,
                     mask.as_deref_mut(),
                     fb_w,
                     fb_h,
@@ -2759,6 +3259,7 @@ fn draw_overlay(
                 blit_sprite_frame(
                     dst,
                     lightmap,
+                    gpu_point_light,
                     mask.as_deref_mut(),
                     fb_w,
                     fb_h,
@@ -2781,15 +3282,19 @@ fn draw_overlay(
 #[allow(clippy::too_many_arguments)]
 fn draw_actor(
     dst: &mut [u8],
-    lightmap: &[u8],
+    lightmap: Option<&[u8]>,
+    gpu_point_light: Option<(u8, u32, &[GpuLegacyLight])>,
+    full_bright_bits: &mut [u32],
+    has_prior_fb: bool,
     fb_w: i32,
     fb_h: i32,
     actor: &LegacyActor,
     anchor_x: i32,
     anchor_y: i32,
     pl2: &Pl2,
-) {
+) -> bool {
     let color_map = actor.color_map.as_ref();
+    let mut mask = (actor.selected || has_prior_fb).then_some(full_bright_bits);
     match &actor.sprite {
         LegacyActorSprite::Composite {
             actor: comp,
@@ -2801,7 +3306,8 @@ fn draw_actor(
                 blit_indexed_sprite(
                     dst,
                     lightmap,
-                    None,
+                    gpu_point_light,
+                    mask.as_deref_mut(),
                     fb_w,
                     fb_h,
                     &layer.frame.pixels,
@@ -2829,7 +3335,8 @@ fn draw_actor(
                 blit_sprite_frame(
                     dst,
                     lightmap,
-                    None,
+                    gpu_point_light,
+                    mask.as_deref_mut(),
                     fb_w,
                     fb_h,
                     LegacySpriteFrame::Dc6(f),
@@ -2855,7 +3362,8 @@ fn draw_actor(
                 blit_sprite_frame(
                     dst,
                     lightmap,
-                    None,
+                    gpu_point_light,
+                    mask.as_deref_mut(),
                     fb_w,
                     fb_h,
                     LegacySpriteFrame::Dcc(f),
@@ -2871,13 +3379,16 @@ fn draw_actor(
             }
         }
     }
+    actor.selected
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_missile(
     dst: &mut [u8],
-    lightmap: &[u8],
-    full_bright_mask: &mut [u8],
+    lightmap: Option<&[u8]>,
+    gpu_point_light: Option<(u8, u32, &[GpuLegacyLight])>,
+    full_bright_bits: &mut [u32],
+    has_prior_fb: bool,
     fb_w: i32,
     fb_h: i32,
     missile: &LegacyMissile,
@@ -2885,7 +3396,7 @@ fn draw_missile(
     anchor_y: i32,
     pl2: &Pl2,
 ) -> bool {
-    let mut mask = missile.full_bright.then_some(full_bright_mask);
+    let mut mask = (missile.full_bright || has_prior_fb).then_some(full_bright_bits);
     let frame = match &missile.sprite {
         LegacyMissileSprite::Dc6 {
             sprite,
@@ -2902,6 +3413,7 @@ fn draw_missile(
         blit_sprite_frame(
             dst,
             lightmap,
+            gpu_point_light,
             mask.as_deref_mut(),
             fb_w,
             fb_h,
@@ -2922,8 +3434,9 @@ fn draw_missile(
 #[allow(clippy::too_many_arguments)]
 fn blit_sprite_frame(
     dst: &mut [u8],
-    lightmap: &[u8],
-    full_bright_mask: Option<&mut [u8]>,
+    lightmap: Option<&[u8]>,
+    gpu_point_light: Option<(u8, u32, &[GpuLegacyLight])>,
+    full_bright_bits: Option<&mut [u32]>,
     fb_w: i32,
     fb_h: i32,
     frame: LegacySpriteFrame<'_>,
@@ -2941,7 +3454,8 @@ fn blit_sprite_frame(
     blit_indexed_sprite(
         dst,
         lightmap,
-        full_bright_mask,
+        gpu_point_light,
+        full_bright_bits,
         fb_w,
         fb_h,
         frame.pixels(),
@@ -2961,8 +3475,9 @@ fn blit_sprite_frame(
 #[allow(clippy::too_many_arguments)]
 fn blit_indexed_sprite(
     dst: &mut [u8],
-    lightmap: &[u8],
-    mut full_bright_mask: Option<&mut [u8]>,
+    lightmap: Option<&[u8]>,
+    gpu_point_light: Option<(u8, u32, &[GpuLegacyLight])>,
+    mut full_bright_bits: Option<&mut [u32]>,
     fb_w: i32,
     fb_h: i32,
     pixels: &[u8],
@@ -2990,9 +3505,12 @@ fn blit_indexed_sprite(
 
     let fb_wu = fb_w as usize;
     let swu = sw as usize;
+    let is_opaque = blend == LegacyBlendMode::Opaque;
+    let is_prelit = full_bright || selected;
     for sy in y_start..y_end {
         let src_row = (sy as usize) * swu;
-        let dst_row = ((dst_y + sy) as usize) * fb_wu;
+        let py = (dst_y + sy) as u32;
+        let dst_row = (py as usize) * fb_wu;
         for sx in x_start..x_end {
             let mut color = pixels[src_row + sx as usize];
             if color == 0 {
@@ -3004,15 +3522,49 @@ fn blit_indexed_sprite(
             if let Some(cmap) = color_map {
                 color = cmap[color as usize];
             }
-            let d_idx = dst_row + (dst_x + sx) as usize;
+            let px = (dst_x + sx) as u32;
+            let d_idx = dst_row + px as usize;
             if selected {
                 color = pl2.highlight_selected(color);
             } else if !full_bright {
-                color = pl2.apply_light(color, lightmap[d_idx]);
+                if let Some(lm) = lightmap {
+                    color = pl2.apply_light(color, lm[d_idx]);
+                }
             }
-            dst[d_idx] = blend_pixel(pl2, blend, color, dst[d_idx]);
-            if let Some(mask) = full_bright_mask.as_deref_mut() {
-                mask[d_idx] = 1;
+            if is_opaque {
+                dst[d_idx] = color;
+                if let Some(bits) = full_bright_bits.as_deref_mut() {
+                    if is_prelit {
+                        fb_bit_set(bits, d_idx);
+                    } else {
+                        fb_bit_clear(bits, d_idx);
+                    }
+                }
+            } else {
+                let bg_already_lit = full_bright_bits
+                    .as_deref()
+                    .is_some_and(|bits| fb_bit_is_set(bits, d_idx));
+                let mut bg = dst[d_idx];
+                if is_prelit {
+                    if lightmap.is_none() && !bg_already_lit {
+                        if let Some((ambient, step, lights)) = gpu_point_light {
+                            let lvl = eval_gpu_light_level_at(px, py, ambient, step, lights);
+                            bg = pl2.apply_light(bg, lvl);
+                        }
+                    }
+                    dst[d_idx] = blend_pixel(pl2, blend, color, bg);
+                    if let Some(bits) = full_bright_bits.as_deref_mut() {
+                        fb_bit_set(bits, d_idx);
+                    }
+                } else {
+                    if lightmap.is_none() && bg_already_lit {
+                        if let Some((ambient, step, lights)) = gpu_point_light {
+                            let lvl = eval_gpu_light_level_at(px, py, ambient, step, lights);
+                            color = pl2.apply_light(color, lvl);
+                        }
+                    }
+                    dst[d_idx] = blend_pixel(pl2, blend, color, bg);
+                }
             }
         }
     }
@@ -3035,7 +3587,11 @@ fn blend_pixel(pl2: &Pl2, mode: LegacyBlendMode, src: u8, dst: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blit::{
+        apply_emulation_curve, build_palette_lut_rgba, eval_gpu_resolve_texel, LegacyEmulation,
+    };
     use crate::dcc::DccDirection;
+    use crate::dt1::Dt1;
     use crate::palette::Palette;
 
     fn solid_dc6(w: u32, h: u32, ox: i32, oy: i32, flip: bool, color: u8) -> Arc<Dc6> {
@@ -3221,8 +3777,6 @@ mod tests {
 
     #[test]
     fn widescreen_1066x600_renders_bottom_left_and_bottom_right_corner_tiles() {
-        use crate::dt1::Dt1;
-
         let mut floor_pixels = vec![0u8; 160 * 80];
         let mut floor_mask = vec![0u8; 160 * 80];
         for y in 0..80i32 {
@@ -3234,6 +3788,7 @@ mod tests {
                 }
             }
         }
+        let floor_spans = Dt1Tile::opaque_spans_from_mask(160, 80, &floor_pixels, &floor_mask);
         let floor_tile = Dt1Tile {
             direction: 0,
             roof_height: 0,
@@ -3253,7 +3808,11 @@ mod tests {
             pixel_height: 80,
             pixels: floor_pixels,
             opaque_mask: floor_mask,
+            opaque_spans: floor_spans,
         };
+        let wall_pixels = vec![180; 160 * 120];
+        let wall_mask = vec![1; 160 * 120];
+        let wall_spans = Dt1Tile::opaque_spans_from_mask(160, 120, &wall_pixels, &wall_mask);
         let wall_tile = Dt1Tile {
             direction: 0,
             roof_height: 0,
@@ -3271,8 +3830,9 @@ mod tests {
             origin_y: -120,
             pixel_width: 160,
             pixel_height: 120,
-            pixels: vec![180; 160 * 120],
-            opaque_mask: vec![1; 160 * 120],
+            pixels: wall_pixels,
+            opaque_mask: wall_mask,
+            opaque_spans: wall_spans,
         };
 
         let mut lib = Dt1Library::new();
@@ -3567,29 +4127,41 @@ mod tests {
         assert!(lit[px + 1] > tinted[px + 1]);
         assert!(lit[px + 2] > tinted[px + 2]);
 
-        // Tile-map render path applies ambient_tint identically.
+        // Tile-map render path applies ambient_tint identically on both CPU and GPU resolve paths.
         let empty_map = LegacyTileMap::new();
+        let map_params = LegacyTileMapFrameParams {
+            actors: &scene.actors,
+            overlays: &scene.overlays,
+            missiles: &scene.missiles,
+            lights: &scene.lights,
+            ambient_light: scene.ambient_light,
+            ambient_tint: scene.ambient_tint,
+            hero_pos: scene.hero_pos,
+            roof_cutaway_radius_tiles: scene.roof_cutaway_radius_tiles,
+            ..LegacyTileMapFrameParams::default()
+        };
         let map_lit = renderer
-            .render_tile_map(
-                &empty_map,
-                &LegacyTileMapFrameParams {
-                    actors: &scene.actors,
-                    overlays: &scene.overlays,
-                    missiles: &scene.missiles,
-                    lights: &scene.lights,
-                    ambient_light: scene.ambient_light,
-                    ambient_tint: scene.ambient_tint,
-                    hero_pos: scene.hero_pos,
-                    roof_cutaway_radius_tiles: scene.roof_cutaway_radius_tiles,
-                    ..LegacyTileMapFrameParams::default()
-                },
-                &pl2,
-                0.0,
-                0.0,
-            )
+            .render_tile_map(&empty_map, &map_params, &pl2, 0.0, 0.0)
             .rgba
             .clone();
         assert_eq!(map_lit[px..px + 4], lit[px..px + 4]);
+
+        let gpu_lit = renderer.render_tile_map_indexed(&empty_map, &map_params, &pl2, 0.0, 0.0);
+        let pal_lut = build_palette_lut_rgba(&pl2, gpu_lit.gamma_lut);
+        let gpu_px = eval_gpu_resolve_texel(
+            gpu_lit.indexed,
+            gpu_lit.full_bright_bits,
+            gpu_lit.has_full_bright_pixels,
+            &pal_lut,
+            gpu_lit.width,
+            gpu_lit.height,
+            &gpu_lit.lighting,
+            320,
+            240,
+        );
+        for ch in 0..3 {
+            assert!((i32::from(gpu_px[ch]) - i32::from(map_lit[px + ch])).abs() <= 1);
+        }
 
         // Low lighting quality skips RGB tint cleanly.
         let mut low_cfg = renderer.config();
@@ -3601,6 +4173,703 @@ mod tests {
             [base, base, base]
         );
     }
+
+    fn reference_per_pixel_blit_dt1(
+        dst: &mut [u8],
+        lightmap: Option<&[u8]>,
+        fb_w: i32,
+        fb_h: i32,
+        tile: &Dt1Tile,
+        dst_x: i32,
+        dst_y: i32,
+        pl2: &Pl2,
+        blend: LegacyBlendMode,
+        allow_zero_if_opaque: bool,
+    ) {
+        let tw = tile.pixel_width as i32;
+        let th = tile.pixel_height as i32;
+        let y_start = (-dst_y).max(0);
+        let y_end = th.min(fb_h - dst_y);
+        let x_start = (-dst_x).max(0);
+        let x_end = tw.min(fb_w - dst_x);
+        if x_start >= x_end || y_start >= y_end {
+            return;
+        }
+        for sy in y_start..y_end {
+            for sx in x_start..x_end {
+                let s_idx = (sy as usize) * (tw as usize) + (sx as usize);
+                if tile.opaque_mask[s_idx] == 0 {
+                    continue;
+                }
+                let raw = tile.pixels[s_idx];
+                if raw == 0 && !allow_zero_if_opaque {
+                    continue;
+                }
+                let d_idx = ((dst_y + sy) as usize) * (fb_w as usize) + ((dst_x + sx) as usize);
+                let val = match lightmap {
+                    Some(lm) => pl2.apply_light(raw, lm[d_idx]),
+                    None => raw,
+                };
+                dst[d_idx] = blend_pixel(pl2, blend, val, dst[d_idx]);
+            }
+        }
+    }
+
+    fn make_sparse_test_tile(w: u32, h: u32, include_zero_opaque: bool) -> Dt1Tile {
+        let count = (w * h) as usize;
+        let mut pixels = vec![0u8; count];
+        let mut mask = vec![0u8; count];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                let in_left = x >= 2 && x < 7 && y % 3 != 0;
+                let in_right = x >= 11 && x < w.saturating_sub(1);
+                if in_left || in_right {
+                    mask[i] = 1;
+                    pixels[i] = if include_zero_opaque && x == 4 && y == 1 {
+                        0
+                    } else {
+                        (((x * 7 + y * 13) % 200) + 20) as u8
+                    };
+                }
+            }
+        }
+        let opaque_spans = Dt1Tile::opaque_spans_from_mask(w, h, &pixels, &mask);
+        Dt1Tile {
+            direction: 3,
+            roof_height: 0,
+            sound: 0,
+            animated: false,
+            height: h as i32,
+            width: w as i32,
+            orientation: 0,
+            main_index: 1,
+            sub_index: 1,
+            rarity: 1,
+            subtile_flags: [0; 25],
+            blocks: Vec::new(),
+            origin_x: 0,
+            origin_y: 0,
+            pixel_width: w,
+            pixel_height: h,
+            pixels,
+            opaque_mask: mask,
+            opaque_spans,
+        }
+    }
+
+    #[test]
+    fn dt1_span_blit_matches_reference_per_pixel_blit() {
+        let pl2 = Pl2::synthetic_from_palette(Palette::grayscale());
+        let fb_w = 40i32;
+        let fb_h = 30i32;
+        let fb_len = (fb_w * fb_h) as usize;
+        let lm: Vec<u8> = (0..fb_len).map(|i| (i % 32) as u8).collect();
+
+        for include_zero in [false, true] {
+            let tile = make_sparse_test_tile(18, 12, include_zero);
+            for (dst_x, dst_y) in [(-5, -3), (10, 8), (30, 22)] {
+                for allow_zero in [false, true] {
+                    for blend in [LegacyBlendMode::Opaque, LegacyBlendMode::Alpha50] {
+                        for use_lm in [false, true] {
+                            let init: Vec<u8> = (0..fb_len).map(|i| ((i * 5) % 256) as u8).collect();
+                            let mut got = init.clone();
+                            let mut expected = init;
+                            let lm_opt = use_lm.then_some(lm.as_slice());
+                            blit_dt1_tile(
+                                &mut got,
+                                lm_opt,
+                                None,
+                                None,
+                                fb_w,
+                                fb_h,
+                                &tile,
+                                dst_x,
+                                dst_y,
+                                &pl2,
+                                blend,
+                                allow_zero,
+                            );
+                            reference_per_pixel_blit_dt1(
+                                &mut expected,
+                                lm_opt,
+                                fb_w,
+                                fb_h,
+                                &tile,
+                                dst_x,
+                                dst_y,
+                                &pl2,
+                                blend,
+                                allow_zero,
+                            );
+                            assert_eq!(
+                                got, expected,
+                                "mismatch for zero={include_zero} pos=({dst_x},{dst_y}) allow_zero={allow_zero} blend={blend:?} lm={use_lm}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn index_only_tile_culling_avoids_arc_clones_and_culls_offscreen() {
+        let pl2 = Pl2::synthetic_from_palette(Palette::grayscale());
+        let tile = make_sparse_test_tile(16, 16, false);
+        let dt1 = Arc::new(Dt1 {
+            version: (7, 6),
+            tiles: vec![tile],
+        });
+        let mut lib = Dt1Library::new();
+        lib.add_dt1(Arc::clone(&dt1));
+
+        let mut map = LegacyTileMap::new();
+        let packed = (1u32 << 20) | (1u32 << 8) | 0x02;
+        // Place visible tiles near origin and far-offscreen tiles in another chunk.
+        for ty in 0..3 {
+            for tx in 0..3 {
+                map.add_packed_tile(tx, ty, 0, packed, &lib, 1);
+            }
+        }
+        map.add_packed_tile(100, 100, 0, packed, &lib, 1);
+        assert_eq!(map.chunk_count(), 2);
+
+        let refs_before = Arc::strong_count(&dt1);
+        let mut renderer = LegacyRenderer::new(LegacyRenderConfig::default());
+        let params = LegacyTileMapFrameParams::default();
+        let _ = renderer.render_tile_map_indexed(&map, &params, &pl2, 5.0, 5.0);
+        assert_eq!(Arc::strong_count(&dt1), refs_before);
+        assert_eq!(renderer.chunk_floors.len(), 9);
+        assert!(renderer
+            .chunk_floors
+            .windows(2)
+            .all(|w| (w[0].sort_sum, w[0].tile_x) <= (w[1].sort_sum, w[1].tile_x)));
+    }
+
+    fn build_rich_test_palette() -> Palette {
+        let mut colors = [[0u8; 3]; 256];
+        for (i, rgb) in colors.iter_mut().enumerate() {
+            let v = i as u8;
+            *rgb = match i % 4 {
+                0 => [v, v, v],
+                1 => [v, (v / 2).saturating_add(20), v / 3],
+                2 => [v / 3, v, (v / 2).saturating_add(15)],
+                _ => [(v / 2).saturating_add(10), v / 3, v],
+            };
+        }
+        colors[0] = [0, 0, 0];
+        Palette { colors }
+    }
+
+    #[test]
+    fn cpu_vs_gpu_lighting_and_palette_resolve_parity() {
+        let pl2 = Pl2::synthetic_from_palette(build_rich_test_palette());
+        let tile_pixels = vec![145u8; 160 * 80];
+        let tile_mask = vec![1u8; 160 * 80];
+        let tile_spans = Dt1Tile::opaque_spans_from_mask(160, 80, &tile_pixels, &tile_mask);
+        let floor_tile = Dt1Tile {
+            direction: 3,
+            roof_height: 0,
+            sound: 0,
+            animated: false,
+            height: 80,
+            width: 160,
+            orientation: 0,
+            main_index: 1,
+            sub_index: 1,
+            rarity: 1,
+            subtile_flags: [0; 25],
+            blocks: Vec::new(),
+            origin_x: 0,
+            origin_y: 0,
+            pixel_width: 160,
+            pixel_height: 80,
+            pixels: tile_pixels,
+            opaque_mask: tile_mask,
+            opaque_spans: tile_spans,
+        };
+        let dt1 = Arc::new(Dt1 {
+            version: (7, 6),
+            tiles: vec![floor_tile],
+        });
+        let mut lib = Dt1Library::new();
+        lib.add_dt1(dt1);
+
+        let mut map = LegacyTileMap::new();
+        let packed = (1u32 << 20) | (1u32 << 8) | 0x02;
+        for ty in -3..=3 {
+            for tx in -3..=3 {
+                map.add_packed_tile(tx, ty, 0, packed, &lib, 7);
+            }
+        }
+
+        let missile_dc6 = Arc::new(Dc6 {
+            version: 6,
+            flags: 1,
+            encoding: 0,
+            termination: [0xEE; 4],
+            directions: 1,
+            frames_per_direction: 1,
+            frames: vec![Dc6Frame {
+                flip: false,
+                width: 12,
+                height: 12,
+                offset_x: -6,
+                offset_y: 6,
+                pixels: vec![220u8; 12 * 12],
+            }],
+        });
+        let full_bright_missile = LegacyMissile {
+            world_x: 2.0,
+            world_y: 1.0,
+            z_px: 0,
+            sprite: LegacyMissileSprite::Dc6 {
+                sprite: missile_dc6,
+                direction: 0,
+                frame: 0,
+            },
+            blend: LegacyBlendMode::Additive,
+            full_bright: true,
+        };
+
+        let cases: &[(&str, LegacyLightingQuality, i64, i64, u8, Vec<LegacyLight>, bool)] = &[
+            ("ambient_only", LegacyLightingQuality::High, 175, 50, 12, vec![], false),
+            (
+                "grayscale_low",
+                LegacyLightingQuality::Low,
+                175,
+                50,
+                8,
+                vec![LegacyLight::neutral(0.0, 0.0, 12.0, 0.9)],
+                false,
+            ),
+            (
+                "grayscale_medium",
+                LegacyLightingQuality::Medium,
+                140,
+                65,
+                10,
+                vec![LegacyLight::neutral(1.0, -1.0, 14.0, 0.85)],
+                false,
+            ),
+            (
+                "hero_warm_plus_colored_high",
+                LegacyLightingQuality::High,
+                205,
+                40,
+                10,
+                vec![
+                    LegacyLight::colored(0.0, 0.0, 15.0, 0.85, [1.0, 0.99, 0.96]),
+                    LegacyLight::colored(3.0, 1.0, 10.0, 0.95, [1.0, 0.55, 0.2]),
+                    LegacyLight::colored(-3.0, -2.0, 11.0, 0.8, [0.3, 0.6, 1.0]),
+                ],
+                true,
+            ),
+        ];
+
+        let assert_cpu_gpu_parity = |label: &str,
+                                     cpu_frame: &LegacyFrame,
+                                     gpu_frame: &LegacyIndexedFrame<'_>,
+                                     pl2: &Pl2,
+                                     full_scan: bool| {
+            let pal_lut = build_palette_lut_rgba(pl2, gpu_frame.gamma_lut);
+            let step = if full_scan { 1 } else { 3 };
+            let mut max_diff = 0i32;
+            let mut worst = (0u32, 0u32, [0u8; 4], [0u8; 4], false);
+            for y in (0..gpu_frame.height).step_by(step) {
+                for x in (0..gpu_frame.width).step_by(step) {
+                    let gpu_px = eval_gpu_resolve_texel(
+                        gpu_frame.indexed,
+                        gpu_frame.full_bright_bits,
+                        gpu_frame.has_full_bright_pixels,
+                        &pal_lut,
+                        gpu_frame.width,
+                        gpu_frame.height,
+                        &gpu_frame.lighting,
+                        x,
+                        y,
+                    );
+                    let off = ((y * gpu_frame.width + x) as usize) * 4;
+                    let cpu_px = [
+                        cpu_frame.rgba[off],
+                        cpu_frame.rgba[off + 1],
+                        cpu_frame.rgba[off + 2],
+                        cpu_frame.rgba[off + 3],
+                    ];
+                    for ch in 0..3 {
+                        let diff = (i32::from(gpu_px[ch]) - i32::from(cpu_px[ch])).abs();
+                        if diff > max_diff {
+                            max_diff = diff;
+                            let px_idx = (y * gpu_frame.width + x) as usize;
+                            let fb = gpu_frame.has_full_bright_pixels
+                                && fb_bit_is_set(gpu_frame.full_bright_bits, px_idx);
+                            worst = (x, y, cpu_px, gpu_px, fb);
+                        }
+                    }
+                    assert_eq!(gpu_px[3], 255);
+                }
+            }
+            assert!(
+                max_diff <= 1,
+                "case {label}: max RGB diff {max_diff} exceeded +/-1 LSB at ({},{}) cpu={:?} gpu={:?} fb={}",
+                worst.0,
+                worst.1,
+                worst.2,
+                worst.3,
+                worst.4
+            );
+        };
+
+        for &(label, quality, gamma, contrast, ambient, ref lights, with_missile) in cases {
+            let cfg = LegacyRenderConfig {
+                resolution: LegacyResolution::Res640x480,
+                blended_shadows: true,
+                lighting_quality: quality,
+                gamma,
+                contrast,
+            };
+            let missiles = if with_missile {
+                std::slice::from_ref(&full_bright_missile)
+            } else {
+                &[]
+            };
+            let params = LegacyTileMapFrameParams {
+                missiles,
+                lights,
+                ambient_light: ambient,
+                ..Default::default()
+            };
+
+            let mut cpu_renderer = LegacyRenderer::new(cfg);
+            let cpu_frame = cpu_renderer.render_tile_map(&map, &params, &pl2, 0.0, 0.0).clone();
+
+            let mut gpu_renderer = LegacyRenderer::new(cfg);
+            let gpu_frame = gpu_renderer.render_tile_map_indexed(&map, &params, &pl2, 0.0, 0.0);
+            assert_cpu_gpu_parity(label, &cpu_frame, &gpu_frame, &pl2, false);
+        }
+
+        let make_solid_dc6 = |w: u32, h: u32, color: u8| {
+            Arc::new(Dc6 {
+                version: 6,
+                flags: 1,
+                encoding: 0,
+                termination: [0xEE; 4],
+                directions: 1,
+                frames_per_direction: 1,
+                frames: vec![Dc6Frame {
+                    flip: false,
+                    width: w,
+                    height: h,
+                    offset_x: -(w as i32) / 2,
+                    offset_y: (h as i32) / 2,
+                    pixels: vec![color; (w * h) as usize],
+                }],
+            })
+        };
+        let make_dt1_tile = |ori: i32, main_idx: i32, origin_x: i32, origin_y: i32, w: u32, h: u32, color: u8| {
+            let pixels = vec![color; (w * h) as usize];
+            let opaque_mask = vec![1u8; (w * h) as usize];
+            let opaque_spans = Dt1Tile::opaque_spans_from_mask(w, h, &pixels, &opaque_mask);
+            Dt1Tile {
+                direction: 3,
+                roof_height: 0,
+                sound: 0,
+                animated: false,
+                height: h as i32,
+                width: w as i32,
+                orientation: ori,
+                main_index: main_idx,
+                sub_index: 1,
+                rarity: 1,
+                subtile_flags: [0; 25],
+                blocks: Vec::new(),
+                origin_x,
+                origin_y,
+                pixel_width: w,
+                pixel_height: h,
+                pixels,
+                opaque_mask,
+                opaque_spans,
+            }
+        };
+
+        let mut occ_lib = Dt1Library::new();
+        occ_lib.add_dt1(Arc::new(Dt1 {
+            version: (7, 6),
+            tiles: vec![
+                make_dt1_tile(0, 1, 0, 0, 160, 80, 145),
+                make_dt1_tile(1, 2, 48, -140, 64, 64, 165),
+                make_dt1_tile(15, 3, 48, -24, 64, 64, 185),
+            ],
+        }));
+        let mut occ_map = LegacyTileMap::new();
+        let packed_floor = (1u32 << 20) | (1u32 << 8) | 0x02;
+        let packed_wall = (2u32 << 20) | (1u32 << 8) | 0x02;
+        let packed_roof = (3u32 << 20) | (1u32 << 8) | 0x02;
+        for ty in -2..=2 {
+            for tx in -2..=2 {
+                occ_map.add_packed_tile(tx, ty, 0, packed_floor, &occ_lib, 7);
+            }
+        }
+        // UpperWall at tile (1, 1) draws after (0, 0) sprites in Pass 4b; Roof at (0, 0) covers center in Pass 5.
+        occ_map.add_packed_tile(1, 1, 1, packed_wall, &occ_lib, 7);
+        occ_map.add_packed_tile(0, 0, 15, packed_roof, &occ_lib, 7);
+
+        let dark_cfg = LegacyRenderConfig {
+            resolution: LegacyResolution::Res640x480,
+            blended_shadows: true,
+            lighting_quality: LegacyLightingQuality::High,
+            gamma: 175,
+            contrast: 50,
+        };
+        let warm_lights = vec![LegacyLight::colored(2.0, -2.0, 12.0, 0.65, [1.0, 0.7, 0.35])];
+
+        // (a) BackOverlay occluded by Opaque Actor + Opaque UpperWall & Opaque/Alpha50 Roof over full_bright missile.
+        let back_overlay = LegacyOverlaySprite {
+            pre_draw: true,
+            subtile: [0.0, 0.0],
+            pixel_offset: [0, 0],
+            sprite: LegacyActorSprite::Dc6 {
+                sprite: make_solid_dc6(32, 32, 230),
+                direction: 0,
+                frame: 0,
+                palshift: None,
+                blend: LegacyBlendMode::Additive,
+            },
+            blend: LegacyBlendMode::Additive,
+        };
+        let mut opaque_actor = LegacyActor::new(
+            0.0,
+            0.0,
+            LegacyActorSprite::Dc6 {
+                sprite: make_solid_dc6(16, 16, 130),
+                direction: 0,
+                frame: 0,
+                palshift: None,
+                blend: LegacyBlendMode::Opaque,
+            },
+        );
+        opaque_actor.cast_shadow = false;
+        let center_missile = LegacyMissile {
+            world_x: 0.5,
+            world_y: 0.5,
+            z_px: 0,
+            sprite: LegacyMissileSprite::Dc6 {
+                sprite: make_solid_dc6(28, 28, 220),
+                direction: 0,
+                frame: 0,
+            },
+            blend: LegacyBlendMode::Additive,
+            full_bright: true,
+        };
+        // (a1) BackOverlay occluded by Opaque Actor + Opaque UpperWall & Opaque Roof over full_bright missile.
+        {
+            let params = LegacyTileMapFrameParams {
+                actors: std::slice::from_ref(&opaque_actor),
+                overlays: std::slice::from_ref(&back_overlay),
+                missiles: std::slice::from_ref(&center_missile),
+                lights: &warm_lights,
+                ambient_light: 6,
+                hero_pos: Some((0.5, 0.5)),
+                roof_fade_alpha: Some(1.0),
+                ..Default::default()
+            };
+            let mut cpu_r = LegacyRenderer::new(dark_cfg);
+            let cpu_f = cpu_r.render_tile_map(&occ_map, &params, &pl2, 0.0, 0.0).clone();
+            let mut gpu_r = LegacyRenderer::new(dark_cfg);
+            let gpu_f = gpu_r.render_tile_map_indexed(&occ_map, &params, &pl2, 0.0, 0.0);
+            assert_cpu_gpu_parity("occlusion_opaque_roof_and_wall", &cpu_f, &gpu_f, &pl2, true);
+        }
+
+        // (a2) Translucent Alpha50 fading roof over full_bright missile: <=1 LSB on grayscale palette and on every fb=true pixel with colored lights.
+        {
+            let gray_pl2 = Pl2::synthetic_from_palette(Palette::grayscale());
+            let neutral_lights = vec![LegacyLight::neutral(2.0, -2.0, 12.0, 0.65)];
+            let gray_params = LegacyTileMapFrameParams {
+                actors: std::slice::from_ref(&opaque_actor),
+                overlays: std::slice::from_ref(&back_overlay),
+                missiles: std::slice::from_ref(&center_missile),
+                lights: &neutral_lights,
+                ambient_light: 6,
+                hero_pos: Some((0.5, 0.5)),
+                roof_fade_alpha: Some(0.5),
+                ..Default::default()
+            };
+            let mut cpu_r = LegacyRenderer::new(dark_cfg);
+            let cpu_f = cpu_r.render_tile_map(&occ_map, &gray_params, &gray_pl2, 0.0, 0.0).clone();
+            let mut gpu_r = LegacyRenderer::new(dark_cfg);
+            let gpu_f = gpu_r.render_tile_map_indexed(&occ_map, &gray_params, &gray_pl2, 0.0, 0.0);
+            assert_cpu_gpu_parity("occlusion_alpha50_fading_roof_gray", &cpu_f, &gpu_f, &gray_pl2, true);
+
+            let rich_params = LegacyTileMapFrameParams {
+                lights: &warm_lights,
+                ..gray_params
+            };
+            let mut cpu_rich = LegacyRenderer::new(dark_cfg);
+            let cpu_rf = cpu_rich.render_tile_map(&occ_map, &rich_params, &pl2, 0.0, 0.0).clone();
+            let mut gpu_rich = LegacyRenderer::new(dark_cfg);
+            let gpu_rf = gpu_rich.render_tile_map_indexed(&occ_map, &rich_params, &pl2, 0.0, 0.0);
+            let pal_lut = build_palette_lut_rgba(&pl2, gpu_rf.gamma_lut);
+            let mut fb_pixels_checked = 0usize;
+            for y in 0..gpu_rf.height {
+                for x in 0..gpu_rf.width {
+                    let px_idx = (y * gpu_rf.width + x) as usize;
+                    if !fb_bit_is_set(gpu_rf.full_bright_bits, px_idx) {
+                        continue;
+                    }
+                    fb_pixels_checked += 1;
+                    let gpu_px = eval_gpu_resolve_texel(
+                        gpu_rf.indexed,
+                        gpu_rf.full_bright_bits,
+                        gpu_rf.has_full_bright_pixels,
+                        &pal_lut,
+                        gpu_rf.width,
+                        gpu_rf.height,
+                        &gpu_rf.lighting,
+                        x,
+                        y,
+                    );
+                    let off = px_idx * 4;
+                    for ch in 0..3 {
+                        let diff = (i32::from(gpu_px[ch]) - i32::from(cpu_rf.rgba[off + ch])).abs();
+                        assert!(diff <= 1, "alpha50 roof over fb pixel ({x},{y}) diff {diff} > 1");
+                    }
+                }
+            }
+            assert!(fb_pixels_checked > 0);
+        }
+
+        // (b) Two overlapping full_bright Additive missiles in low ambient light (no double-darkening of bg).
+        let overlap_missiles = vec![
+            LegacyMissile {
+                world_x: 0.0,
+                world_y: 0.0,
+                z_px: 0,
+                sprite: LegacyMissileSprite::Dc6 {
+                    sprite: make_solid_dc6(24, 24, 150),
+                    direction: 0,
+                    frame: 0,
+                },
+                blend: LegacyBlendMode::Additive,
+                full_bright: true,
+            },
+            LegacyMissile {
+                world_x: 0.25,
+                world_y: 0.25,
+                z_px: 0,
+                sprite: LegacyMissileSprite::Dc6 {
+                    sprite: make_solid_dc6(24, 24, 140),
+                    direction: 0,
+                    frame: 0,
+                },
+                blend: LegacyBlendMode::Additive,
+                full_bright: true,
+            },
+        ];
+        {
+            let params = LegacyTileMapFrameParams {
+                missiles: &overlap_missiles,
+                lights: &[],
+                ambient_light: 6,
+                ..Default::default()
+            };
+            let mut cpu_r = LegacyRenderer::new(dark_cfg);
+            let cpu_f = cpu_r.render_tile_map(&map, &params, &pl2, 0.0, 0.0).clone();
+            let mut gpu_r = LegacyRenderer::new(dark_cfg);
+            let gpu_f = gpu_r.render_tile_map_indexed(&map, &params, &pl2, 0.0, 0.0);
+            assert_cpu_gpu_parity("overlapping_full_bright_missiles", &cpu_f, &gpu_f, &pl2, true);
+        }
+
+        // (c) Selected Alpha50 actor over a dark floor keeps background dark while highlighting actor.
+        let mut selected_alpha_actor = LegacyActor::new(
+            0.0,
+            0.0,
+            LegacyActorSprite::Dc6 {
+                sprite: make_solid_dc6(24, 24, 120),
+                direction: 0,
+                frame: 0,
+                palshift: None,
+                blend: LegacyBlendMode::Alpha50,
+            },
+        );
+        selected_alpha_actor.cast_shadow = false;
+        selected_alpha_actor.selected = true;
+        {
+            let params = LegacyTileMapFrameParams {
+                actors: std::slice::from_ref(&selected_alpha_actor),
+                lights: &warm_lights,
+                ambient_light: 6,
+                ..Default::default()
+            };
+            let mut cpu_r = LegacyRenderer::new(dark_cfg);
+            let cpu_f = cpu_r.render_tile_map(&map, &params, &pl2, 0.0, 0.0).clone();
+            let mut gpu_r = LegacyRenderer::new(dark_cfg);
+            let gpu_f = gpu_r.render_tile_map_indexed(&map, &params, &pl2, 0.0, 0.0);
+            assert!(gpu_f.has_full_bright_pixels);
+            assert_cpu_gpu_parity("selected_alpha50_actor_dark_floor", &cpu_f, &gpu_f, &pl2, true);
+        }
+
+        // (d) Reusing one LegacyRenderer across Frame 1 (full_bright) -> Frame 2 (none) -> Frame 3 (elsewhere).
+        let shifted_missile = LegacyMissile {
+            world_x: 3.0,
+            world_y: -2.0,
+            z_px: 0,
+            sprite: LegacyMissileSprite::Dc6 {
+                sprite: make_solid_dc6(20, 20, 225),
+                direction: 0,
+                frame: 0,
+            },
+            blend: LegacyBlendMode::Additive,
+            full_bright: true,
+        };
+        {
+            let mut cpu_r = LegacyRenderer::new(dark_cfg);
+            let mut gpu_r = LegacyRenderer::new(dark_cfg);
+
+            let p1 = LegacyTileMapFrameParams {
+                missiles: std::slice::from_ref(&center_missile),
+                lights: &warm_lights,
+                ambient_light: 8,
+                ..Default::default()
+            };
+            let c1 = cpu_r.render_tile_map(&map, &p1, &pl2, 0.0, 0.0).clone();
+            let g1 = gpu_r.render_tile_map_indexed(&map, &p1, &pl2, 0.0, 0.0);
+            assert!(g1.has_full_bright_pixels);
+            assert_cpu_gpu_parity("reuse_frame1_full_bright", &c1, &g1, &pl2, true);
+
+            let p2 = LegacyTileMapFrameParams {
+                lights: &warm_lights,
+                ambient_light: 8,
+                ..Default::default()
+            };
+            let c2 = cpu_r.render_tile_map(&map, &p2, &pl2, 0.0, 0.0).clone();
+            let g2 = gpu_r.render_tile_map_indexed(&map, &p2, &pl2, 0.0, 0.0);
+            assert!(!g2.has_full_bright_pixels);
+            assert_cpu_gpu_parity("reuse_frame2_no_full_bright", &c2, &g2, &pl2, true);
+
+            let p3 = LegacyTileMapFrameParams {
+                missiles: std::slice::from_ref(&shifted_missile),
+                lights: &warm_lights,
+                ambient_light: 8,
+                ..Default::default()
+            };
+            let c3 = cpu_r.render_tile_map(&map, &p3, &pl2, 0.0, 0.0).clone();
+            let g3 = gpu_r.render_tile_map_indexed(&map, &p3, &pl2, 0.0, 0.0);
+            assert!(g3.has_full_bright_pixels);
+            assert_cpu_gpu_parity("reuse_frame3_shifted_full_bright", &c3, &g3, &pl2, true);
+        }
+
+        // Verify Glide vs DirectDraw/GDI emulation curves on resolved RGB.
+        let sample = [0.5f32, 0.4, 0.3];
+        let gdi = apply_emulation_curve(sample, LegacyEmulation::Gdi);
+        let none = apply_emulation_curve(sample, LegacyEmulation::None);
+        let glide = apply_emulation_curve(sample, LegacyEmulation::Glide);
+        assert_eq!(gdi, sample);
+        assert_eq!(none, sample);
+        assert!(glide[0] > sample[0] && glide[1] > sample[1] && glide[2] > sample[2]);
+        assert!(glide[0] - sample[0] > glide[2] - sample[2]);
+    }
 }
 
 #[cfg(test)]
@@ -3609,6 +4878,9 @@ mod ds1_visibility_tests {
     use crate::dt1::{Ds1TileCell, Ds1WallCell, Dt1};
 
     fn synthetic_tile(orientation: i32, main_index: i32, sub_index: i32) -> Dt1Tile {
+        let pixels = vec![1];
+        let opaque_mask = vec![1];
+        let opaque_spans = Dt1Tile::opaque_spans_from_mask(1, 1, &pixels, &opaque_mask);
         Dt1Tile {
             direction: 3,
             roof_height: 0,
@@ -3626,8 +4898,9 @@ mod ds1_visibility_tests {
             origin_y: 0,
             pixel_width: 1,
             pixel_height: 1,
-            pixels: vec![1],
-            opaque_mask: vec![1],
+            pixels,
+            opaque_mask,
+            opaque_spans,
         }
     }
 

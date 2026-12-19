@@ -670,6 +670,7 @@ pub struct LegacyWorldView {
     loaded_plan_id: usize,
     loaded_act: Option<u8>,
     pl2: Option<Arc<Pl2>>,
+    pl2_generation: u64,
     presentation: LegacyPresentationState,
     blit: Option<(wgpu::TextureFormat, LegacyBlitPass)>,
     last_viewport: Option<LegacyViewport>,
@@ -733,6 +734,7 @@ impl LegacyWorldView {
             loaded_plan_id: 0,
             loaded_act: None,
             pl2: None,
+            pl2_generation: 0,
             presentation,
             blit: None,
             last_viewport: None,
@@ -913,6 +915,7 @@ impl LegacyWorldView {
             .map_err(|e| format!("legacy palette {path}: {e}"))?;
         self.loaded_act = Some(act_clamped);
         self.pl2 = Some(Arc::clone(&pl2));
+        self.pl2_generation = self.pl2_generation.wrapping_add(1).max(1);
         Ok(pl2)
     }
 
@@ -2463,6 +2466,7 @@ impl LegacyWorldView {
             }
         }
 
+        // 7. Render classic 2D indexed frame on CPU; defer lighting + palette resolve to GPU.
         let params = LegacyTileMapFrameParams {
             actors: &actors,
             overlays: &overlays,
@@ -2476,7 +2480,7 @@ impl LegacyWorldView {
             anim_time_s: input.time_s,
             dt1_anim_fps: DT1_ANIM_FPS,
         };
-        let frame = render_legacy_software_frame(
+        let frame = render_legacy_indexed_frame(
             &mut self.presentation.renderer,
             &self.tile_map,
             &params,
@@ -2485,6 +2489,7 @@ impl LegacyWorldView {
             input.camera_subtile[1],
         );
 
+        // 8. Upload R8Uint indexed framebuffer + cached 256x32 PL2 LUT + visible lights to GPU.
         let swap_format = swap.format();
         if self
             .blit
@@ -2496,7 +2501,9 @@ impl LegacyWorldView {
             self.blit = Some((swap_format, pass));
         }
         let (_, blit) = self.blit.as_mut().expect("blit initialized");
-        blit.upload_frame(device, queue, frame.width, frame.height, &frame.rgba);
+        let lut_key = (self.pl2_generation, frame.gamma, frame.contrast);
+        blit.upload_palette_lut(queue, lut_key, &pl2, frame.gamma_lut);
+        blit.upload_indexed_frame(device, queue, &frame);
 
         let view = swap.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2543,8 +2550,22 @@ impl LegacyWorldView {
     }
 }
 
+/// Renders a classic 2D indexed frame for GPU lighting + palette resolve and feeds the frame watchdog.
+fn render_legacy_indexed_frame<'a>(
+    renderer: &'a mut LegacyRenderer,
+    tile_map: &LegacyTileMap,
+    params: &LegacyTileMapFrameParams<'_>,
+    pl2: &Pl2,
+    camera_subtile_x: f32,
+    camera_subtile_y: f32,
+) -> d2r_legacy::blit::LegacyIndexedFrame<'a> {
+    crate::world_limits::heartbeat_beat();
+    renderer.render_tile_map_indexed(tile_map, params, pl2, camera_subtile_x, camera_subtile_y)
+}
+
 /// Renders a classic 2D software frame via `LegacyRenderer::render_tile_map` and refreshes the
 /// shared frame watchdog heartbeat so Legacy 2D frames never trigger a frame-hang timeout.
+#[allow(dead_code)]
 fn render_legacy_software_frame<'a>(
     renderer: &'a mut LegacyRenderer,
     tile_map: &LegacyTileMap,
@@ -2699,25 +2720,32 @@ mod tests {
         let pl2 = Pl2::synthetic_from_palette(Palette::grayscale());
         let mut renderer = LegacyRenderer::new(LegacyRenderConfig::default());
 
-        let make_tile = |ori: i32, dir: i32, rarity: i32, fill: u8| Dt1Tile {
-            direction: dir,
-            roof_height: if ori == 15 { 64 } else { 0 },
-            sound: 0,
-            animated: ori == 0 && dir == 0,
-            height: 80,
-            width: 160,
-            orientation: ori,
-            main_index: 1,
-            sub_index: 1,
-            rarity,
-            subtile_flags: [0; 25],
-            blocks: Vec::new(),
-            origin_x: 0,
-            origin_y: 0,
-            pixel_width: 16,
-            pixel_height: 16,
-            pixels: vec![fill; 16 * 16],
-            opaque_mask: vec![1; 16 * 16],
+        // Build a synthetic roof tile at (31, 16) -> subtiles [155..160, 80..85] plus animated floor.
+        let make_tile = |ori: i32, dir: i32, rarity: i32, fill: u8| {
+            let pixels = vec![fill; 16 * 16];
+            let opaque_mask = vec![1; 16 * 16];
+            let opaque_spans = Dt1Tile::opaque_spans_from_mask(16, 16, &pixels, &opaque_mask);
+            Dt1Tile {
+                direction: dir,
+                roof_height: if ori == 15 { 64 } else { 0 },
+                sound: 0,
+                animated: ori == 0 && dir == 0,
+                height: 80,
+                width: 160,
+                orientation: ori,
+                main_index: 1,
+                sub_index: 1,
+                rarity,
+                subtile_flags: [0; 25],
+                blocks: Vec::new(),
+                origin_x: 0,
+                origin_y: 0,
+                pixel_width: 16,
+                pixel_height: 16,
+                pixels,
+                opaque_mask,
+                opaque_spans,
+            }
         };
         let dt1 = Arc::new(Dt1 {
             version: (7, 6),
@@ -3554,6 +3582,21 @@ kit\tshie\tkit\t0\t0\t0\t0\t0\t0\tflpkit
         assert_eq!(out.len(), 2);
         assert_eq!((out[0].world_x, out[0].world_y), (140.0, 140.0));
         assert_eq!((out[1].world_x, out[1].world_y), (180.0, 180.0));
+    }
+
+    #[test]
+    fn legacy_blit_wgsl_parses_and_validates() {
+        let module = naga::front::wgsl::parse_str(d2r_legacy::blit::LEGACY_BLIT_WGSL)
+            .expect("LEGACY_BLIT_WGSL must parse cleanly");
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::default(),
+        );
+        let _info = validator
+            .validate(&module)
+            .expect("LEGACY_BLIT_WGSL must pass full naga validation");
+        assert_eq!(std::mem::size_of::<d2r_legacy::blit::LegacyBlitUniforms>(), 80);
+        assert_eq!(std::mem::size_of::<d2r_legacy::blit::GpuLegacyLight>(), 32);
     }
 
     #[test]

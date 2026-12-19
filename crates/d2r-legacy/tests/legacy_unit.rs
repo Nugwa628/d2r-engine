@@ -546,6 +546,9 @@ fn legacy_renderer_depth_sort_shadows_roof_cutaway_lighting_and_blends() {
     let dcc_back = Arc::new(Dcc::parse(&build_synthetic_dcc_two_frames()).unwrap());
 
     // Build a simple roof tile (orientation 15, roof_height 0, solid 16x16 color 30).
+    let roof_pixels = vec![30; 16 * 16];
+    let roof_mask = vec![1; 16 * 16];
+    let roof_spans = Dt1Tile::opaque_spans_from_mask(16, 16, &roof_pixels, &roof_mask);
     let roof_tile = Dt1Tile {
         direction: 3,
         roof_height: 0,
@@ -563,8 +566,9 @@ fn legacy_renderer_depth_sort_shadows_roof_cutaway_lighting_and_blends() {
         origin_y: 0,
         pixel_width: 16,
         pixel_height: 16,
-        pixels: vec![30; 16 * 16],
-        opaque_mask: vec![1; 16 * 16],
+        pixels: roof_pixels,
+        opaque_mask: roof_mask,
+        opaque_spans: roof_spans,
     };
 
     let mut scene = LegacyScene::default();
