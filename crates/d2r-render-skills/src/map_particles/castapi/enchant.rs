@@ -268,9 +268,9 @@ pub fn enchant_plans(read: Read, print: bool) -> Vec<(u32, std::result::Result<M
                         out.extend(super::curse::curse_plans(&c).into_iter().map(|(k, p)| (k, Ok(p))));
                         if print {
                             println!(
-                                "906 monfx curse: umod {} -> {} ({}) -> state {} -> overlay1 {} -> {}, castoverlay {}; auralencalc {} = {} + (lvl - 1) x {} frames (SOURCE)",
+                                "906 monfx curse: umod {} -> {} ({}) -> state {} -> overlay1 {} -> {}, castoverlay {}; auralencalc {} (lvl 1 = {} frames) (SOURCE)",
                                 super::curse::UMOD_CURSE, super::curse::CURSE_SKILL, c.skill_id, c.state, c.overlay.overlay, c.overlay.program,
-                                c.hit.as_ref().map_or("none".to_string(), |h| format!("{} -> {}", h.overlay, h.program)), c.len_formula, c.len.0, c.len.1
+                                c.hit.as_ref().map_or("none".to_string(), |h| format!("{} -> {}", h.overlay, h.program)), c.len_calc.formula, c.frames(1)
                             );
                             if let Ok(mut g) = CURSE.lock() {
                                 *g = Some(Arc::new(c));

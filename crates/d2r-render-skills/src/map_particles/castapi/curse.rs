@@ -69,9 +69,8 @@ pub struct Curse {
     pub overlay: CurseOverlay,
     /// states.txt castoverlay (once).
     pub hit: Option<CurseOverlay>,
-    /// auralencalc `lnXY` parameters (ParamX, ParamY).
-    pub len: (i32, i32),
-    pub len_formula: String,
+    /// Evaluated `auralencalc` formula and row inputs.
+    pub len_calc: super::state::SkillDurationCalc,
     /// monstats id -> Level (normal).
     pub levels: BTreeMap<String, i32>,
 }
@@ -80,9 +79,9 @@ impl Curse {
     pub fn skill_level(mlvl: i32) -> i32 {
         (mlvl / 5 + 1).max(1)
     }
-    /// The curse duration (25 Hz frames) at skill level `lvl` (`lnXY` = ParamX + (lvl - 1) x ParamY).
+    /// The curse duration (25 Hz frames) at skill level `lvl`.
     pub fn frames(&self, lvl: i32) -> i32 {
-        self.len.0 + (lvl - 1) * self.len.1
+        self.len_calc.eval_frames(lvl).unwrap_or(0)
     }
 }
 
@@ -113,14 +112,8 @@ pub fn load_curse(read: Read) -> Result<Curse, String> {
     let s = skills.iter().find(|r| r.get("skill").map(String::as_str) == Some(CURSE_SKILL)).ok_or(format!("skills.txt has no {CURSE_SKILL}"))?;
     let skill_id = s.get("*Id").and_then(|v| v.parse().ok()).ok_or("Amplify Damage has no *Id")?;
     let state = s.get("auratargetstate").filter(|v| !v.is_empty()).ok_or("Amplify Damage has no auratargetstate")?.to_ascii_lowercase();
-    let formula = s.get("auralencalc").cloned().unwrap_or_default();
-    let lower = formula.trim().to_ascii_lowercase();
-    let digits: Vec<u32> = lower.strip_prefix("ln").map(|d| d.chars().filter_map(|c| c.to_digit(10)).collect()).unwrap_or_default();
-    if digits.len() != 2 || lower.len() != 4 {
-        return Err(format!("auralencalc {formula:?}: only the lnXY form is ported"));
-    }
-    let param = |i: u32| s.get(&format!("Param{i}")).and_then(|v| v.parse::<i32>().ok());
-    let len = (param(digits[0]).ok_or(format!("auralencalc {formula}: Param{} empty", digits[0]))?, param(digits[1]).unwrap_or(0));
+    let len_calc = super::state::SkillDurationCalc::from_skill_row(s);
+    len_calc.eval_frames(1)?;
     let states = tsv_rows(&read(STATES_TXT)?);
     let st = states.iter().find(|r| r.get("state").is_some_and(|n| n.eq_ignore_ascii_case(&state))).ok_or(format!("states.txt has no {state}"))?;
     let overlays = tsv_rows(&read(OVERLAY_TXT)?);
@@ -132,7 +125,7 @@ pub fn load_curse(read: Read) -> Result<Curse, String> {
     };
     let monstats = tsv_rows(&read(super::superunique::MONSTATS_TXT)?);
     let levels = monstats.iter().filter_map(|r| Some((r.get("Id")?.to_ascii_lowercase(), r.get("Level")?.parse().ok()?))).collect();
-    Ok(Curse { skill_id, state, overlay, hit, len, len_formula: formula, levels })
+    Ok(Curse { skill_id, state, overlay, hit, len_calc, levels })
 }
 
 /// cast pack list and start (through enchant): one program-only plan per curse overlay.
@@ -197,9 +190,75 @@ mod tests {
     fn level_and_duration() {
         assert_eq!(Curse::skill_level(0), 1);
         assert_eq!(Curse::skill_level(14), 3);
-        let c = Curse { skill_id: 66, state: "amplifydamage".into(), overlay: CurseOverlay { overlay: "a".into(), overlay_id: 1, program: "p".into(), offset: [0.0; 3], hard_kill_on_destroy: false }, hit: None, len: (200, 75), len_formula: "ln34".into(), levels: BTreeMap::new() };
+        let mut params = [0; 8];
+        params[2] = 200;
+        params[3] = 75;
+        let c = Curse {
+            skill_id: 66,
+            state: "amplifydamage".into(),
+            overlay: CurseOverlay { overlay: "a".into(), overlay_id: 1, program: "p".into(), offset: [0.0; 3], hard_kill_on_destroy: false },
+            hit: None,
+            len_calc: super::super::state::SkillDurationCalc { formula: "ln34".into(), params, emin: 0, emax: 0, emin_lev: [0; 5], emax_lev: [0; 5], hit_shift: 8 },
+            levels: BTreeMap::new(),
+        };
         assert_eq!(c.frames(1), 200);
         assert_eq!(c.frames(3), 350);
+    }
+
+    #[test]
+    fn load_curse_evaluates_constant_quoted_and_calc_auralencalc() {
+        let load_with = |auralencalc: &str, p1: &str, p2: &str, p3: &str, p4: &str| {
+            let skills = format!(
+                "skill\t*Id\tauratargetstate\tauralencalc\tParam1\tParam2\tParam3\tParam4\n\
+                 {CURSE_SKILL}\t66\tamplifydamage\t{auralencalc}\t{p1}\t{p2}\t{p3}\t{p4}\n"
+            );
+            let states = "state\toverlay1\tcastoverlay\namplifydamage\tcurse_ov\tcurse_hit\n";
+            let overlays = "overlay\t*ID\tCharacter\ncurse_ov\t10\tcommon\ncurse_hit\t11\tcommon\n";
+            let monstats = "Id\tLevel\ngriswold\t14\n";
+            let ov_json = r#"{"entities":[{"components":[{"type":"VfxDefinitionComponent","filename":"data/hd/vfx/particles/overlays/curse_ov.particles"}]}]}"#;
+            let hit_json = r#"{"entities":[{"components":[{"type":"VfxDefinitionComponent","filename":"data/hd/vfx/particles/overlays/curse_hit.particles"}]}]}"#;
+            let read = |rel: &str| match rel {
+                r if r == SKILLS_TXT => Ok(skills.as_bytes().to_vec()),
+                r if r == STATES_TXT => Ok(states.as_bytes().to_vec()),
+                r if r == OVERLAY_TXT => Ok(overlays.as_bytes().to_vec()),
+                r if r == super::super::superunique::MONSTATS_TXT => Ok(monstats.as_bytes().to_vec()),
+                "data/hd/overlays/common/curse_ov.json" => Ok(ov_json.as_bytes().to_vec()),
+                "data/hd/overlays/common/curse_hit.json" => Ok(hit_json.as_bytes().to_vec()),
+                other => Err(format!("unexpected file {other}")),
+            };
+            load_curse(&read)
+        };
+
+        let constant = load_with("200", "", "", "", "").unwrap();
+        assert_eq!(constant.frames(1), 200);
+        assert_eq!(constant.frames(5), 200);
+        assert_eq!(constant.levels.get("griswold"), Some(&14));
+
+        let quoted = load_with("\"200\"", "", "", "", "").unwrap();
+        assert_eq!(quoted.frames(1), 200);
+        assert_eq!(quoted.frames(3), 200);
+
+        let spaced = load_with("  200  ", "", "", "", "").unwrap();
+        assert_eq!(spaced.frames(1), 200);
+
+        let quoted_spaced = load_with(" \" 200 \" ", "", "", "", "").unwrap();
+        assert_eq!(quoted_spaced.frames(1), 200);
+
+        let linear = load_with("ln34", "", "", "200", "75").unwrap();
+        assert_eq!(linear.frames(1), 200);
+        assert_eq!(linear.frames(3), 350);
+
+        let diminishing = load_with("dm12", "50", "500", "", "").unwrap();
+        assert_eq!(diminishing.frames(1), 117);
+        assert_eq!(diminishing.frames(5), 275);
+
+        let param_ref = load_with("par3", "", "", "180", "").unwrap();
+        assert_eq!(param_ref.frames(1), 180);
+
+        for invalid in ["", "   ", "\"\"", "0", "-25", "\"\"200\"\"", "\"200", "unknown_tok"] {
+            assert!(load_with(invalid, "", "", "", "").is_err(), "{invalid:?} should be rejected");
+        }
+        assert!(load_with("par1 - par2", "10", "50", "", "").is_err());
     }
 
     /// Installed tables: Amplify Damage 66 -> amplifydamage -> curseamplifydamage (overlay1) / curse_hit (castoverlay),
@@ -216,7 +275,8 @@ mod tests {
         assert_eq!(c.state, "amplifydamage");
         assert_eq!(c.overlay.overlay, "curseamplifydamage");
         assert_eq!(c.hit.as_ref().map(|h| h.overlay.as_str()), Some("curse_hit"));
-        assert_eq!(c.len, (200, 75));
+        assert_eq!(c.frames(1), 200);
+        assert_eq!(c.frames(3), 350);
         assert!(c.levels.contains_key("griswold"), "griswold monstats Level");
         assert_eq!(curse_plans(&c).len(), 2);
     }

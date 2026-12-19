@@ -538,6 +538,69 @@ pub const NO_EXPIRY_FRAMES: i32 = 25 * 600;
 const ELDRITCH_BLAST: u32 = 384;
 const ELDRITCH_BLAST_CALC: &str = "par3 + skill('Psychic Ward'.blvl) * par4";
 
+/// Inputs from a `skills.txt` row needed to evaluate `auralencalc` at any skill level.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillDurationCalc {
+    pub formula: String,
+    pub params: [i32; 8],
+    pub emin: i32,
+    pub emax: i32,
+    pub emin_lev: [i32; 5],
+    pub emax_lev: [i32; 5],
+    pub hit_shift: i32,
+}
+
+impl SkillDurationCalc {
+    /// Extracts `auralencalc`, `Param1..8`, and elemental damage columns from a `skills.txt` row.
+    pub fn from_skill_row(s: &BTreeMap<String, String>) -> Self {
+        let elem_lev = |primary: &str, alt: &str| -> [i32; 5] {
+            std::array::from_fn(|k| {
+                int_of(s, &format!("{primary}{}", k + 1))
+                    .or_else(|| int_of(s, &format!("{alt}{}", k + 1)))
+                    .unwrap_or(0)
+            })
+        };
+        Self {
+            formula: s.get("auralencalc").cloned().unwrap_or_default(),
+            params: std::array::from_fn(|k| int_of(s, &format!("Param{}", k + 1)).unwrap_or(0)),
+            emin: int_of(s, "EMin").unwrap_or(0),
+            emax: int_of(s, "EMax").unwrap_or(0),
+            emin_lev: elem_lev("EMinLev", "ELevMin"),
+            emax_lev: elem_lev("EMaxLev", "ELevMax"),
+            hit_shift: int_of(s, "HitShift").unwrap_or(8),
+        }
+    }
+
+    /// True when `formula` is empty after trimming optional whitespace and a single outer quote pair.
+    pub fn is_empty(&self) -> bool {
+        let trimmed = self.formula.trim();
+        let unquoted = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(trimmed).trim();
+        unquoted.is_empty()
+    }
+
+    /// Evaluates `auralencalc` in 25 Hz frames at `level`, rejecting empty or non-positive results.
+    pub fn eval_frames(&self, level: i32) -> std::result::Result<i32, String> {
+        if self.is_empty() {
+            return Err(format!("auralencalc {:?}: empty duration formula", self.formula));
+        }
+        let trimmed = self.formula.trim();
+        let edmn = d2r_game::missile_unit_hit::skill_elem_damage_token(self.emin, self.emin_lev, self.hit_shift, level);
+        let edmx = d2r_game::missile_unit_hit::skill_elem_damage_token(self.emax, self.emax_lev, self.hit_shift, level);
+        let env = d2r_game::missile_unit_hit::SkillCalcEnv {
+            skill: &|_| Some(0),
+            stat: &|_, _| None,
+            edmn,
+            edmx,
+        };
+        let frames = d2r_game::missile_unit_hit::eval_skill_calc_env(trimmed, &self.params, level, &env)
+            .map_err(|e| format!("auralencalc {:?}: {e}", self.formula))?;
+        if frames <= 0 {
+            return Err(format!("auralencalc {:?}: non-positive frame count {frames}", self.formula));
+        }
+        Ok(frames)
+    }
+}
+
 /// Viewer durations without a confirmed caster, evaluating `auralencalc` at [`LEVEL`] with zero external skills/stats; Eldritch Blast requires [`duration_frames_with_ward`].
 pub fn duration_frames(s: &BTreeMap<String, String>) -> std::result::Result<(i32, String), String> {
     duration_frames_with_ward(s, None)
@@ -571,49 +634,16 @@ pub fn duration_frames_with_ward(
     if let Some(barbarian) = barb_state::duration(s, LEVEL) {
         return barbarian;
     }
-    let f = s.get("auralencalc").cloned().unwrap_or_default();
-    let trimmed = f.trim();
-    let unquoted = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(trimmed).trim();
-    if unquoted.is_empty() {
+    let calc = SkillDurationCalc::from_skill_row(s);
+    if calc.is_empty() {
         return match int_of(s, "srvdofunc") {
             Some(18) => Ok((NO_EXPIRY_FRAMES, format!("(empty: no expiry, SrvDo018; viewer holds {} s, HOST POLICY)", NO_EXPIRY_FRAMES / 25))),
             Some(82) => Ok((NO_EXPIRY_FRAMES, format!("(empty: no expiry, SrvDo082; viewer holds {} s, HOST POLICY)", NO_EXPIRY_FRAMES / 25))),
-            _ => Err(format!("auralencalc {f:?}: empty duration formula")),
+            _ => Err(format!("auralencalc {:?}: empty duration formula", calc.formula)),
         };
     }
-    let params: [i32; 8] = std::array::from_fn(|k| int_of(s, &format!("Param{}", k + 1)).unwrap_or(0));
-    let elem_lev = |primary: &str, alt: &str| -> [i32; 5] {
-        std::array::from_fn(|k| {
-            int_of(s, &format!("{primary}{}", k + 1))
-                .or_else(|| int_of(s, &format!("{alt}{}", k + 1)))
-                .unwrap_or(0)
-        })
-    };
-    let hit_shift = int_of(s, "HitShift").unwrap_or(8);
-    let edmn = d2r_game::missile_unit_hit::skill_elem_damage_token(
-        int_of(s, "EMin").unwrap_or(0),
-        elem_lev("EMinLev", "ELevMin"),
-        hit_shift,
-        LEVEL,
-    );
-    let edmx = d2r_game::missile_unit_hit::skill_elem_damage_token(
-        int_of(s, "EMax").unwrap_or(0),
-        elem_lev("EMaxLev", "ELevMax"),
-        hit_shift,
-        LEVEL,
-    );
-    let env = d2r_game::missile_unit_hit::SkillCalcEnv {
-        skill: &|_| Some(0),
-        stat: &|_, _| None,
-        edmn,
-        edmx,
-    };
-    let frames = d2r_game::missile_unit_hit::eval_skill_calc_env(trimmed, &params, LEVEL, &env)
-        .map_err(|e| format!("auralencalc {f:?}: {e}"))?;
-    if frames <= 0 {
-        return Err(format!("auralencalc {f:?}: non-positive frame count {frames}"));
-    }
-    Ok((frames, f))
+    let frames = calc.eval_frames(LEVEL)?;
+    Ok((frames, calc.formula))
 }
 
 /// One state skill from the installed tables.
