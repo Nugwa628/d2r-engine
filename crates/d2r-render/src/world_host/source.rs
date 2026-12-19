@@ -1713,17 +1713,10 @@ impl PendingSource {
         let overlap = json!({"label":"prep W5: map ready does not wait for the seed windows (D2R_SEED_OVERLAP=0: off)","joined_at_ms":at,"waited_ms":waited,
             "scene_keys":keys,"rows":rows.iter().map(|r| r.0.clone()).collect::<Vec<_>>()});
         let s = Source::finish_generated(self.started, g, rows, &self.descriptor, &self.producer_name, self.workers, self.producers, self.cache_budget, overlap)?;
-        // The scene was built for the seed keys and the start region from their bounds: say so if a row differs.
-        // The tiles are in key order, the seed keys nearest first; compare in key order.
-        let mut sorted: Vec<&WindowKey> = self.keys.iter().collect();
-        sorted.sort_by_key(|k| k.to_string());
-        for (k, t) in sorted.into_iter().zip(&s.tiles) {
-            if t.key != k.to_string() || t.bounds != Source::window_bounds(k) {
-                eprintln!("906 W5 WARNING: seed key {k} bounds {:?} != tile {} {:?}", Source::window_bounds(k), t.key, t.bounds);
-            }
-        }
-        if s.tiles.len() != self.keys.len() {
-            eprintln!("906 W5 WARNING: {} seed keys, {} windows admitted (the scene was built for the keys)", self.keys.len(), s.tiles.len());
+        let empty_unproducible = BTreeSet::new();
+        let unproducible = s.generated.as_ref().map_or(&empty_unproducible, |g| &g.unproducible);
+        for warning in seed_tile_mismatch_warnings(&self.keys, &s.tiles, unproducible) {
+            eprintln!("{warning}");
         }
         println!("906 START W5: seed windows joined {at:.0} ms after the seed start, waited {waited:.0} ms (after Scene::new)");
         // loadperf build 15 (timing only): where the texture payload hashes of this process were computed so far.
@@ -1748,12 +1741,86 @@ fn failed_covered_for(value: Option<&str>) -> bool {
     !value.is_some_and(|v| v.trim() == "0")
 }
 
+fn seed_tile_mismatch_warnings(
+    keys: &[WindowKey],
+    tiles: &[Tile],
+    unproducible: &BTreeSet<WindowKey>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let expected: BTreeMap<String, WindowKey> = keys.iter().map(|&k| (k.to_string(), k)).collect();
+    let mut matched = BTreeSet::new();
+    for tile in tiles {
+        match expected.get(&tile.key) {
+            Some(&k) => {
+                matched.insert(k);
+                let bounds = Source::window_bounds(&k);
+                if tile.bounds != bounds {
+                    warnings.push(format!(
+                        "906 W5 WARNING: seed key {k} bounds {bounds:?} != tile {} {:?}",
+                        tile.key, tile.bounds
+                    ));
+                }
+            }
+            None => {
+                warnings.push(format!(
+                    "906 W5 WARNING: unexpected admitted tile {} {:?}",
+                    tile.key, tile.bounds
+                ));
+            }
+        }
+    }
+    let outside = expected.values().filter(|k| unproducible.contains(k)).count();
+    let missing = expected
+        .values()
+        .filter(|k| !matched.contains(k) && !unproducible.contains(k))
+        .count();
+    if missing > 0 {
+        warnings.push(format!(
+            "906 W5 WARNING: {} seed keys ({} missing, {} outside), {} windows admitted (the scene was built for the keys)",
+            expected.len(),
+            missing,
+            outside,
+            tiles.len()
+        ));
+    }
+    warnings
+}
+
 #[cfg(test)]
 mod failed_covered_tests {
+    use super::*;
+
     #[test]
     fn a_failed_window_counts_as_covered_by_default() {
         assert!(super::failed_covered_for(None));
         assert!(super::failed_covered_for(Some("1")));
         assert!(!super::failed_covered_for(Some(" 0")));
+    }
+
+    #[test]
+    fn outside_seed_key_does_not_shift_remaining_admitted_tiles() {
+        let k_outside = WindowKey { x: 400, z: 176 };
+        let k_a = WindowKey { x: 400, z: 192 };
+        let k_b = WindowKey { x: 416, z: 176 };
+        let keys = vec![k_outside, k_a, k_b];
+        let tiles = vec![
+            Tile { key: k_a.to_string(), bounds: Source::window_bounds(&k_a) },
+            Tile { key: k_b.to_string(), bounds: Source::window_bounds(&k_b) },
+        ];
+        let unproducible = BTreeSet::from([k_outside]);
+
+        assert!(seed_tile_mismatch_warnings(&keys, &tiles, &unproducible).is_empty());
+
+        let bad_tiles = vec![
+            Tile { key: k_a.to_string(), bounds: Source::window_bounds(&k_a) },
+            Tile { key: k_b.to_string(), bounds: [0.0, 0.0, 1.0, 1.0] },
+        ];
+        let warnings = seed_tile_mismatch_warnings(&keys, &bad_tiles, &unproducible);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("416-176"));
+
+        let missing_warnings = seed_tile_mismatch_warnings(&keys, &tiles, &BTreeSet::new());
+        assert_eq!(missing_warnings.len(), 1);
+        assert!(missing_warnings[0].contains("1 missing"));
     }
 }

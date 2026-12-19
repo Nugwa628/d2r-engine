@@ -815,7 +815,7 @@ impl Ds1TileCell {
             prop1,
             sub_index,
             main_index,
-            visible: prop1 != 0,
+            visible: prop1 != 0 && (raw & 0x8000_0000) == 0,
         }
     }
 }
@@ -841,7 +841,7 @@ impl Ds1WallCell {
             orientation,
             main_index,
             sub_index,
-            visible: prop1 != 0,
+            visible: prop1 != 0 && (raw_prop & 0x8000_0000) == 0,
         }
     }
 }
@@ -1047,6 +1047,7 @@ pub struct LvlPrestEntry {
     pub dt1_mask: u32,
     pub size_x: i32,
     pub size_y: i32,
+    pub kill_edge: bool,
 }
 
 /// Parses `data/global/excel/lvltypes.txt` into a map of `Id -> [Option<String>; 32]`
@@ -1128,6 +1129,7 @@ pub fn parse_lvlprest_table(lvlprest_bytes: &[u8]) -> HashMap<u32, LvlPrestEntry
     let dt1_mask_col = headers.iter().position(|&h| h.eq_ignore_ascii_case("Dt1Mask"));
     let size_x_col = headers.iter().position(|&h| h.eq_ignore_ascii_case("SizeX"));
     let size_y_col = headers.iter().position(|&h| h.eq_ignore_ascii_case("SizeY"));
+    let kill_edge_col = headers.iter().position(|&h| h.eq_ignore_ascii_case("KillEdge"));
     let file_cols: [Option<usize>; 6] = std::array::from_fn(|i| {
         let name = format!("File{}", i + 1);
         headers.iter().position(|&h| h.eq_ignore_ascii_case(&name))
@@ -1167,6 +1169,11 @@ pub fn parse_lvlprest_table(lvlprest_bytes: &[u8]) -> HashMap<u32, LvlPrestEntry
             .and_then(|c| cols.get(c))
             .and_then(|s| s.trim().parse::<i32>().ok())
             .unwrap_or(0);
+        let kill_edge = kill_edge_col
+            .and_then(|c| cols.get(c))
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(0)
+            != 0;
         map.insert(
             def,
             LvlPrestEntry {
@@ -1174,8 +1181,42 @@ pub fn parse_lvlprest_table(lvlprest_bytes: &[u8]) -> HashMap<u32, LvlPrestEntry
                 dt1_mask,
                 size_x,
                 size_y,
+                kill_edge,
             },
         );
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ds1_cells_mark_bit31_hidden_as_invisible() {
+        let visible_floor = Ds1TileCell::from_raw((3 << 20) | (2 << 8) | 0x02);
+        assert!(visible_floor.visible);
+
+        let hidden_floor = Ds1TileCell::from_raw(0x8000_0000 | (3 << 20) | (2 << 8) | 0x02);
+        assert!(!hidden_floor.visible);
+
+        let empty_floor = Ds1TileCell::from_raw((3 << 20) | (2 << 8));
+        assert!(!empty_floor.visible);
+
+        let visible_wall = Ds1WallCell::from_raw((5 << 20) | (1 << 8) | 0x01, 1);
+        assert!(visible_wall.visible);
+
+        let hidden_wall = Ds1WallCell::from_raw(0x8000_0000 | (5 << 20) | (1 << 8) | 0x01, 1);
+        assert!(!hidden_wall.visible);
+    }
+
+    #[test]
+    fn parse_lvlprest_reads_kill_edge_flag() {
+        let table = b"Name\tDef\tKillEdge\tSizeX\tSizeY\tFile1\tDt1Mask\n\
+TownA\t863\t1\t64\t64\tAct5/Town/town.ds1\t3\n\
+TownB\t1\t0\t40\t40\tAct1/Town/townN1.ds1\t1\n";
+        let parsed = parse_lvlprest_table(table);
+        assert!(parsed[&863].kill_edge);
+        assert!(!parsed[&1].kill_edge);
+    }
 }

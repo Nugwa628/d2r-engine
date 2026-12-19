@@ -1046,8 +1046,14 @@ impl LegacyWorldView {
                 .unwrap_or_else(|| level_type_at(px, py));
             let lib = self.dt1_library(ltype, entry.dt1_mask);
             let seed = base_seed ^ (piece_idx as u64).wrapping_mul(0x9E37_79B9);
-            self.tile_map
-                .add_ds1_room(&room, &lib, origin[0] + px, origin[1] + py, seed);
+            self.tile_map.add_ds1_room_with_kill_edge(
+                &room,
+                &lib,
+                origin[0] + px,
+                origin[1] + py,
+                seed,
+                entry.kill_edge,
+            );
         }
 
         for (ri, room) in plan.wild.rooms.iter().enumerate() {

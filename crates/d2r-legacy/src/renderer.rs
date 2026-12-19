@@ -522,16 +522,43 @@ impl LegacyScene {
         origin_tile_y: i32,
         seed: u64,
     ) {
+        self.add_ds1_room_with_kill_edge(room, library, origin_tile_x, origin_tile_y, seed, false);
+    }
+
+    /// Populates a parsed classic `.ds1` room, trimming the far east column and south row when `kill_edge` is set.
+    pub fn add_ds1_room_with_kill_edge(
+        &mut self,
+        room: &Ds1Room,
+        library: &Dt1Library,
+        origin_tile_x: i32,
+        origin_tile_y: i32,
+        seed: u64,
+        kill_edge: bool,
+    ) {
         self.register_dt1_animations(library);
-        for ty in 0..room.height {
-            for tx in 0..room.width {
+        let width = if kill_edge {
+            room.width.saturating_sub(1)
+        } else {
+            room.width
+        };
+        let height = if kill_edge {
+            room.height.saturating_sub(1)
+        } else {
+            room.height
+        };
+        for ty in 0..height {
+            for tx in 0..width {
                 let idx = ty * room.width + tx;
                 let world_tx = origin_tile_x + tx as i32;
                 let world_ty = origin_tile_y + ty as i32;
 
                 for layer in &room.floor_layers {
-                    let cell = layer[idx];
-                    if !cell.visible {
+                    let Some(&cell) = layer.get(idx) else {
+                        continue;
+                    };
+                    if !cell.visible
+                        || is_hidden_ds1_tile(0, cell.main_index, cell.sub_index, cell.raw)
+                    {
                         continue;
                     }
                     if let Some(tile) =
@@ -545,27 +572,44 @@ impl LegacyScene {
                     }
                 }
 
-                let shadow_cell = room.shadow_layer[idx];
-                if shadow_cell.visible {
-                    if let Some(tile) = library.select(
-                        13,
-                        shadow_cell.main_index,
-                        shadow_cell.sub_index,
-                        seed,
-                        world_tx,
-                        world_ty,
-                    ) {
-                        self.shadows.push(PlacedDt1Tile {
-                            tile_x: world_tx,
-                            tile_y: world_ty,
-                            tile: tile.clone(),
-                        });
+                if let Some(&shadow_cell) = room.shadow_layer.get(idx) {
+                    if shadow_cell.visible
+                        && !is_hidden_ds1_tile(
+                            13,
+                            shadow_cell.main_index,
+                            shadow_cell.sub_index,
+                            shadow_cell.raw,
+                        )
+                    {
+                        if let Some(tile) = library.select(
+                            13,
+                            shadow_cell.main_index,
+                            shadow_cell.sub_index,
+                            seed,
+                            world_tx,
+                            world_ty,
+                        ) {
+                            self.shadows.push(PlacedDt1Tile {
+                                tile_x: world_tx,
+                                tile_y: world_ty,
+                                tile: tile.clone(),
+                            });
+                        }
                     }
                 }
 
                 for layer in &room.wall_layers {
-                    let cell = layer[idx];
-                    if !cell.visible {
+                    let Some(&cell) = layer.get(idx) else {
+                        continue;
+                    };
+                    if !cell.visible
+                        || is_hidden_ds1_tile(
+                            cell.orientation,
+                            cell.main_index,
+                            cell.sub_index,
+                            cell.raw_prop,
+                        )
+                    {
                         continue;
                     }
                     // Orientation 3 corners pair with orientation 4 in classic DS1/DT1.
@@ -600,6 +644,13 @@ impl LegacyScene {
             }
         }
     }
+}
+
+#[inline]
+fn is_hidden_ds1_tile(orientation: i32, main_index: i32, sub_index: i32, raw: u32) -> bool {
+    (raw & 0x8000_0000) != 0
+        || matches!(orientation, 10 | 11)
+        || (orientation == 0 && main_index == 30 && (0..=1).contains(&sub_index))
 }
 
 /// Output frame produced by [`LegacyRenderer::render`].
@@ -821,12 +872,11 @@ impl LegacyTileMap {
         if prop1 == 0 {
             return;
         }
-        // Special warp / invisible map-marker orientations (10, 11) are never drawn in world space.
-        if matches!(orientation, 10 | 11) {
-            return;
-        }
         let sub_index = ((packed >> 8) & 0xFF) as i32;
         let main_index = ((packed >> 20) & 0x3F) as i32;
+        if is_hidden_ds1_tile(orientation, main_index, sub_index, packed) {
+            return;
+        }
 
         let orientations: &[i32] = if orientation == 3 {
             &[3, 4]
@@ -873,35 +923,61 @@ impl LegacyTileMap {
         origin_tile_y: i32,
         seed: u64,
     ) {
-        for ty in 0..room.height {
-            for tx in 0..room.width {
+        self.add_ds1_room_with_kill_edge(room, library, origin_tile_x, origin_tile_y, seed, false);
+    }
+
+    /// Populates a parsed `.ds1` room into spatial chunks, trimming the far east column and south row when `kill_edge` is set.
+    pub fn add_ds1_room_with_kill_edge(
+        &mut self,
+        room: &Ds1Room,
+        library: &Dt1Library,
+        origin_tile_x: i32,
+        origin_tile_y: i32,
+        seed: u64,
+        kill_edge: bool,
+    ) {
+        let width = if kill_edge {
+            room.width.saturating_sub(1)
+        } else {
+            room.width
+        };
+        let height = if kill_edge {
+            room.height.saturating_sub(1)
+        } else {
+            room.height
+        };
+        for ty in 0..height {
+            for tx in 0..width {
                 let idx = ty * room.width + tx;
                 let world_tx = origin_tile_x + tx as i32;
                 let world_ty = origin_tile_y + ty as i32;
 
                 for layer in &room.floor_layers {
-                    let cell = layer[idx];
-                    if cell.visible {
-                        self.add_packed_tile(world_tx, world_ty, 0, cell.raw, library, seed);
+                    if let Some(&cell) = layer.get(idx) {
+                        if cell.visible {
+                            self.add_packed_tile(world_tx, world_ty, 0, cell.raw, library, seed);
+                        }
                     }
                 }
 
-                let shadow_cell = room.shadow_layer[idx];
-                if shadow_cell.visible {
-                    self.add_packed_tile(world_tx, world_ty, 13, shadow_cell.raw, library, seed);
+                if let Some(&shadow_cell) = room.shadow_layer.get(idx) {
+                    if shadow_cell.visible {
+                        self.add_packed_tile(world_tx, world_ty, 13, shadow_cell.raw, library, seed);
+                    }
                 }
 
                 for layer in &room.wall_layers {
-                    let cell = layer[idx];
-                    if cell.visible {
-                        self.add_packed_tile(
-                            world_tx,
-                            world_ty,
-                            cell.orientation,
-                            cell.raw_prop,
-                            library,
-                            seed,
-                        );
+                    if let Some(&cell) = layer.get(idx) {
+                        if cell.visible {
+                            self.add_packed_tile(
+                                world_tx,
+                                world_ty,
+                                cell.orientation,
+                                cell.raw_prop,
+                                library,
+                                seed,
+                            );
+                        }
                     }
                 }
             }
@@ -3437,5 +3513,142 @@ mod tests {
             [low_rgba[px], low_rgba[px + 1], low_rgba[px + 2]],
             [base, base, base]
         );
+    }
+}
+
+#[cfg(test)]
+mod ds1_visibility_tests {
+    use super::*;
+    use crate::dt1::{Ds1TileCell, Ds1WallCell, Dt1};
+
+    fn synthetic_tile(orientation: i32, main_index: i32, sub_index: i32) -> Dt1Tile {
+        Dt1Tile {
+            direction: 3,
+            roof_height: 0,
+            sound: 0,
+            animated: false,
+            height: 80,
+            width: 160,
+            orientation,
+            main_index,
+            sub_index,
+            rarity: 1,
+            subtile_flags: [0; 25],
+            blocks: Vec::new(),
+            origin_x: 0,
+            origin_y: 0,
+            pixel_width: 1,
+            pixel_height: 1,
+            pixels: vec![1],
+            opaque_mask: vec![1],
+        }
+    }
+
+    fn test_library() -> Dt1Library {
+        let dt1 = Arc::new(Dt1 {
+            version: (7, 6),
+            tiles: vec![
+                synthetic_tile(0, 1, 0),
+                synthetic_tile(0, 30, 0),
+                synthetic_tile(0, 30, 1),
+                synthetic_tile(0, 30, 2),
+                synthetic_tile(1, 2, 0),
+                synthetic_tile(10, 0, 0),
+                synthetic_tile(11, 0, 0),
+                synthetic_tile(13, 1, 0),
+            ],
+        });
+        let mut lib = Dt1Library::new();
+        lib.add_dt1(dt1);
+        lib
+    }
+
+    fn pack(main_index: u32, sub_index: u32, prop1: u8, hidden: bool) -> u32 {
+        (if hidden { 0x8000_0000 } else { 0 })
+            | ((main_index & 0x3F) << 20)
+            | ((sub_index & 0xFF) << 8)
+            | u32::from(prop1)
+    }
+
+    #[test]
+    fn tile_map_add_packed_tile_skips_hidden_blank_and_special_markers() {
+        let lib = test_library();
+        let mut map = LegacyTileMap::new();
+
+        map.add_packed_tile(0, 0, 0, pack(1, 0, 0x02, true), &lib, 1);
+        map.add_packed_tile(1, 0, 0, pack(30, 0, 0x02, false), &lib, 1);
+        map.add_packed_tile(2, 0, 0, pack(30, 1, 0x02, false), &lib, 1);
+        map.add_packed_tile(3, 0, 10, pack(0, 0, 0x01, false), &lib, 1);
+        map.add_packed_tile(4, 0, 11, pack(0, 0, 0x01, false), &lib, 1);
+        assert_eq!(map.tile_count(), 0);
+
+        map.add_packed_tile(0, 1, 0, pack(1, 0, 0x02, false), &lib, 1);
+        map.add_packed_tile(1, 1, 0, pack(30, 2, 0x02, false), &lib, 1);
+        map.add_packed_tile(2, 1, 1, pack(2, 0, 0x01, false), &lib, 1);
+        assert_eq!(map.tile_count(), 3);
+    }
+
+    #[test]
+    fn ds1_room_omits_hidden_blank_markers_and_trims_kill_edge() {
+        let lib = test_library();
+        let normal_floor = Ds1TileCell::from_raw(pack(1, 0, 0x02, false));
+        let hidden_floor = Ds1TileCell::from_raw(pack(1, 0, 0x02, true));
+        let blank_floor_0 = Ds1TileCell::from_raw(pack(30, 0, 0x02, false));
+        let blank_floor_1 = Ds1TileCell::from_raw(pack(30, 1, 0x02, false));
+
+        let empty_wall = Ds1WallCell::from_raw(0, 0);
+        let normal_wall = Ds1WallCell::from_raw(pack(2, 0, 0x01, false), 1);
+        let hidden_wall = Ds1WallCell::from_raw(pack(2, 0, 0x01, true), 1);
+        let marker_wall_10 = Ds1WallCell::from_raw(pack(0, 0, 0x01, false), 10);
+        let marker_wall_11 = Ds1WallCell::from_raw(pack(0, 0, 0x01, false), 11);
+
+        let empty_shadow = Ds1TileCell::from_raw(0);
+        let hidden_shadow = Ds1TileCell::from_raw(pack(1, 0, 0x01, true));
+
+        // 3x3 room: interior 2x2 plus east column (tx == 2) and south row (ty == 2) trimmed by KillEdge.
+        let room = Ds1Room {
+            version: 18,
+            width: 3,
+            height: 3,
+            act: 4,
+            tile_files: Vec::new(),
+            floor_layers: vec![vec![
+                normal_floor, blank_floor_0, normal_floor,
+                blank_floor_1, hidden_floor, normal_floor,
+                normal_floor, normal_floor, normal_floor,
+            ]],
+            shadow_layer: vec![
+                hidden_shadow, empty_shadow, empty_shadow,
+                empty_shadow, empty_shadow, empty_shadow,
+                empty_shadow, empty_shadow, empty_shadow,
+            ],
+            wall_layers: vec![vec![
+                normal_wall, marker_wall_10, normal_wall,
+                marker_wall_11, hidden_wall, empty_wall,
+                empty_wall, empty_wall, normal_wall,
+            ]],
+        };
+
+        let mut map_trimmed = LegacyTileMap::new();
+        map_trimmed.add_ds1_room_with_kill_edge(&room, &lib, 10, 20, 7, true);
+        assert_eq!(map_trimmed.tile_count(), 2);
+
+        let mut scene_trimmed = LegacyScene::default();
+        scene_trimmed.add_ds1_room_with_kill_edge(&room, &lib, 10, 20, 7, true);
+        assert_eq!(scene_trimmed.floors.len(), 1);
+        assert_eq!(scene_trimmed.upper_walls.len(), 1);
+        assert!(scene_trimmed.shadows.is_empty());
+        assert_eq!((scene_trimmed.floors[0].tile_x, scene_trimmed.floors[0].tile_y), (10, 20));
+        assert_eq!((scene_trimmed.upper_walls[0].tile_x, scene_trimmed.upper_walls[0].tile_y), (10, 20));
+
+        let mut map_full = LegacyTileMap::new();
+        map_full.add_ds1_room_with_kill_edge(&room, &lib, 10, 20, 7, false);
+        assert_eq!(map_full.tile_count(), 9);
+
+        let mut scene_full = LegacyScene::default();
+        scene_full.add_ds1_room_with_kill_edge(&room, &lib, 10, 20, 7, false);
+        assert_eq!(scene_full.floors.len(), 6);
+        assert_eq!(scene_full.upper_walls.len(), 3);
+        assert!(scene_full.shadows.is_empty());
     }
 }
