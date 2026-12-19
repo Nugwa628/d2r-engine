@@ -16,6 +16,39 @@ const TONE_NAMES: [&str; 10] = ["White", "Grey", "Red", "Blue", "Yellow", "Purpl
 /// The smallest share of its authored size a label or value shrinks to before it is clipped.
 const MIN_FIT: f32 = 0.5;
 
+const CLASSIC_SHORT_LABELS: [(&str, &str); 23] = [
+    ("Prevent Monster Heal", "Prevent Heal"),
+    ("Increased Attack Speed", "Attack Speed"),
+    ("Fire Spell Damage", "Fire Spells"),
+    ("Cold Spell Damage", "Cold Spells"),
+    ("Lightning Spell Damage", "Lightning Spells"),
+    ("Poison Spell Damage", "Poison Spells"),
+    ("Enemy Fire Resistance", "Enemy Fire Res."),
+    ("Enemy Cold Resistance", "Enemy Cold Res."),
+    ("Chance to Avoid Damage", "Avoid Damage"),
+    ("Chance to Dodge Melee", "Dodge Melee"),
+    ("Faster Hit Recovery", "Hit Recovery"),
+    ("Defense vs. Missile", "Missile Defense"),
+    ("Defense vs. Melee", "Melee Defense"),
+    ("Defense from Skills", "Skill Defense"),
+    ("Half Freeze Duration", "Half Freeze"),
+    ("Attacker Takes Damage", "Reflect Damage"),
+    ("Minion Resistances", "Minion Res."),
+    ("Minion Attack Rating", "Minion Att. Rating"),
+    ("Life Stolen per Hit", "Life Leech"),
+    ("Mana Stolen per Hit", "Mana Leech"),
+    ("Life after each Kill", "Life per Kill"),
+    ("Mana after each Kill", "Mana per Kill"),
+    ("Reduced Vendor Prices", "Vendor Discount"),
+];
+
+pub fn classic_short_label(label: &str) -> &str {
+    CLASSIC_SHORT_LABELS
+        .iter()
+        .find_map(|&(full, short)| (full == label).then_some(short))
+        .unwrap_or(label)
+}
+
 /// A sprite frame at its output rectangle (its native size times the panel scale times the widget's `rect.scale`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct BookImage {
@@ -338,12 +371,13 @@ impl PageStyles {
     }
 }
 
-fn cell(ui: &mut Ui<'_>, styles: &PageStyles, slot: &BookCell, content: &crate::stat_book::Cell) {
+fn cell(ui: &mut Ui<'_>, styles: &PageStyles, slot: &BookCell, content: &crate::stat_book::Cell, short_label: bool) {
     if let Some(art) = &slot.art {
         draw_tiles(ui, art, [1.; 4]);
     }
     let tone = Tone::ALL.iter().position(|t| *t == content.tone).unwrap_or(0);
-    draw_fitted(ui, &content.label, styles.label, slot.label);
+    let label = if short_label { classic_short_label(&content.label) } else { &content.label };
+    draw_fitted(ui, label, styles.label, slot.label);
     draw_fitted(ui, &content.value, styles.values[tone], slot.value);
 }
 
@@ -358,11 +392,11 @@ fn paint_page(ui: &mut Ui<'_>, layout: &CharacterPanelLayout, slots: &BookSlots,
                 }
                 draw_fitted(ui, text, styles.heading, slot.heading);
             }
-            Line::Full(content) => cell(ui, &styles, &slot.full, content),
+            Line::Full(content) => cell(ui, &styles, &slot.full, content, false),
             Line::Pair { left, right } => {
-                cell(ui, &styles, &slot.left, left);
+                cell(ui, &styles, &slot.left, left, layout.classic);
                 if let Some(right) = right {
-                    cell(ui, &styles, &slot.right, right);
+                    cell(ui, &styles, &slot.right, right, layout.classic);
                 }
             }
         }

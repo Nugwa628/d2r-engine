@@ -63,11 +63,16 @@ pub mod attack;
 pub mod book;
 pub mod resistance;
 pub mod resistance_sources;
+pub mod side_book;
+
+pub use side_book::StatBookSidePanel;
 
 use resistance::DamageRow;
 
 pub const LAYOUT: &str = "characterstatspanelhd.json";
 pub const LAYOUT_CLASSIC: &str = "characterstatspanel.json";
+pub const SIDE_PANEL_LAYOUT: &str = "data/hd/global/ui/panel/statbook/sidepanelhd.json";
+pub const SIDE_PANEL_LAYOUT_CLASSIC: &str = "data/hd/global/ui/panel/statbook/sidepanel.json";
 /// Click message of the close button (SOURCE); the panel also closes itself.
 pub const CLOSE_MESSAGE: &str = "CharacterStatsPanelMessage:Close";
 pub const ADVANCED_MESSAGE: &str = "CharacterStatsPanelMessage:ToggleAdvancedStats";
@@ -77,6 +82,13 @@ pub fn layout_file_for(mode: UiMode) -> &'static str {
     match mode {
         UiMode::Hd => LAYOUT,
         UiMode::Classic { .. } => LAYOUT_CLASSIC,
+    }
+}
+
+pub fn side_panel_layout_file_for(mode: UiMode) -> &'static str {
+    match mode {
+        UiMode::Hd => SIDE_PANEL_LAYOUT,
+        UiMode::Classic { .. } => SIDE_PANEL_LAYOUT_CLASSIC,
     }
 }
 
@@ -347,17 +359,17 @@ pub struct PanelWidget {
 }
 
 impl PanelWidget {
-    fn str(&self, key: &str) -> Option<&str> {
+    pub(crate) fn str(&self, key: &str) -> Option<&str> {
         self.fields.get(key).and_then(Value::as_str)
     }
-    fn num(&self, key: &str) -> Option<f32> {
+    pub(crate) fn num(&self, key: &str) -> Option<f32> {
         jsonc::num(self.fields.get(key))
     }
     /// The path with its `#n` suffix removed.
     pub fn base_path(&self) -> &str {
         self.path.split('#').next().unwrap_or(&self.path)
     }
-    fn frames_for(&self, frame_count: u32) -> Frames {
+    pub(crate) fn frames_for(&self, frame_count: u32) -> Frames {
         let d = Frames::default();
         let num = |k: &str| self.num(k).map(|f| f.max(0.) as u32);
         let explicit_normal = num("normalFrame").or_else(|| num("frame"));
@@ -428,15 +440,29 @@ impl CharacterPanelLayout {
         Self::from_tree_for(&assets.layout(file), assets.profile_for(mode), mode)
     }
 
+    pub fn load_side_panel_for(assets: &Assets, mode: UiMode) -> Result<Self, String> {
+        let file = side_panel_layout_file_for(mode);
+        let bytes = assets.read_game_file(file).map_err(|e| format!("{file}: {e}"))?;
+        let tree = jsonc::parse(&String::from_utf8_lossy(&bytes)).map_err(|e| format!("{file}: {e}"))?;
+        Self::from_side_panel_tree_for(&tree, assets.profile_for(mode), mode)
+    }
+
     pub fn from_tree(tree: &Value, profile: &Profile) -> Result<Self, String> {
         Self::from_tree_for(tree, profile, UiMode::Hd)
     }
 
     pub fn from_tree_for(tree: &Value, profile: &Profile, mode: UiMode) -> Result<Self, String> {
-        let file = layout_file_for(mode);
+        Self::parse_tree_for(layout_file_for(mode), "CharacterStatsPanel", tree, profile, mode)
+    }
+
+    pub fn from_side_panel_tree_for(tree: &Value, profile: &Profile, mode: UiMode) -> Result<Self, String> {
+        Self::parse_tree_for(side_panel_layout_file_for(mode), "Panel", tree, profile, mode)
+    }
+
+    fn parse_tree_for(file: &str, expected_kind: &str, tree: &Value, profile: &Profile, mode: UiMode) -> Result<Self, String> {
         let root = WidgetNode::from_value(tree).map_err(|e| format!("{file}: {e}"))?;
-        if root.kind() != "CharacterStatsPanel" {
-            return Err(format!("{file}: no CharacterStatsPanel"));
+        if root.kind() != expected_kind {
+            return Err(format!("{file}: no {expected_kind}"));
         }
         let classic = mode.is_classic();
         let f = root.resolved_fields(profile).unwrap_or(Value::Null);
@@ -767,12 +793,14 @@ impl PanelPointer {
 }
 
 /// What the stat book changes in the installed layout's widgets while its tabs are shown.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BookChrome {
     /// The folder tab whose selected-tab gem and label show (0 = the sheet).
     pub selected_tab: usize,
     /// Whether the page body (`SbPageBody`) covers the sheet: a themed page or All Stats is showing.
     pub page_body: bool,
+    /// Whether the stat book is shown as a side panel beside the character sheet.
+    pub side_mode: bool,
 }
 
 /// The stat book's places in the installed layout, in output pixels.
@@ -786,7 +814,7 @@ pub struct BookArt {
     pub slots: Option<book::BookSlots>,
 }
 
-const PAGE_BODY: &str = "SbPageBody";
+pub(crate) const PAGE_BODY: &str = "SbPageBody";
 
 /// The top-level widgets kept under a stat book folder tab; every other widget is the sheet's and neither draws nor takes the pointer.
 const BOOK_CHROME: &[&str] = &[
@@ -797,7 +825,7 @@ const BOOK_CHROME: &[&str] = &[
 ];
 
 /// The tab index of a selected-tab overlay (`SbTab<i>Selected`, `SbTab<i>SelectedLabel`), by widget name.
-fn selected_tab_overlay(name: &str) -> Option<usize> {
+pub(crate) fn selected_tab_overlay(name: &str) -> Option<usize> {
     let rest = name.strip_prefix("SbTab")?;
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
     let (index, tail) = rest.split_at(digits);
@@ -835,10 +863,21 @@ impl CharacterPanel {
     fn shows(&self, w: &PanelWidget) -> bool {
         let Some(chrome) = self.chrome else { return w.visible };
         let base = w.base_path();
-        if chrome.selected_tab != 0 && !BOOK_CHROME.contains(&base.split('/').next().unwrap_or_default()) {
+        let top = base.split('/').next().unwrap_or_default();
+        let name = base.rsplit('/').next().unwrap_or_default();
+        if chrome.side_mode {
+            if matches!(top, "StatBookTabs" | PAGE_BODY | "StatBookPage" | "StatBookAll" | "SbTabsToggle")
+                || name == PAGE_BODY
+                || name == "SbTabsToggle"
+                || selected_tab_overlay(name).is_some()
+            {
+                return false;
+            }
+            return w.visible;
+        }
+        if chrome.selected_tab != 0 && !BOOK_CHROME.contains(&top) {
             return false;
         }
-        let name = base.rsplit('/').next().unwrap_or_default();
         if name == PAGE_BODY || base.starts_with("SbPageBody/") || base.contains("/SbPageBody/") {
             return chrome.page_body;
         }
@@ -852,7 +891,7 @@ impl CharacterPanel {
         PanelTransform::for_ui(ui, layout.anchor, layout.rect, layout.panel_scale)
     }
 
-    fn widget_button_rect(ui: &Ui<'_>, layout: &CharacterPanelLayout, path: &str) -> Option<Rect> {
+    pub(crate) fn widget_button_rect(ui: &Ui<'_>, layout: &CharacterPanelLayout, path: &str) -> Option<Rect> {
         let w = layout.widget(path)?;
         let transform = Self::transform(ui, layout);
         let at = transform.point([w.rect.x, w.rect.y]);
@@ -862,7 +901,14 @@ impl CharacterPanel {
             let (fw, fh) = sh.frame_size(frames.normal);
             return Some(Rect::new(at[0], at[1], fw as f32 * s, fh as f32 * s));
         }
-        (w.rect.w > 0. && w.rect.h > 0.).then(|| transform.rect(w.rect))
+        if w.rect.w > 0. && w.rect.h > 0. {
+            return Some(transform.rect(w.rect));
+        }
+        if w.base_path() == "SbTabsToggle" {
+            let [fw, fh] = if layout.classic { [14., 14.] } else { [69., 69.] };
+            return Some(Rect::new(at[0], at[1], fw * s, fh * s));
+        }
+        None
     }
 
     pub fn advanced_button_rect(ui: &Ui<'_>, layout: &CharacterPanelLayout) -> Option<Rect> {
@@ -972,10 +1018,11 @@ impl CharacterPanel {
     /// The installed click catcher in output pixels for world-pointer routing.
     pub fn bounds(ui: &Ui<'_>, layout: &CharacterPanelLayout) -> Rect {
         let transform = Self::transform(ui, layout);
-        let c = layout.widgets.iter().find(|w| w.kind == "ClickCatcherWidget").map_or(
-            LRect { x: 0., y: 0., w: layout.rect.w, h: layout.rect.h },
-            |w| w.rect,
-        );
+        let c = layout
+            .widgets
+            .iter()
+            .find(|w| w.kind == "ClickCatcherWidget" && w.rect.w > 0. && w.rect.h > 0.)
+            .map_or(LRect { x: 0., y: 0., w: layout.rect.w, h: layout.rect.h }, |w| w.rect);
         transform.rect(c)
     }
 
@@ -1049,8 +1096,16 @@ impl CharacterPanel {
                         let mut style = style;
                         let (shown, color) = match content(w.base_path(), sheet, layout, &text) {
                             Content::Layout => {
-                                let shown = w.str("text").map(|source| layout_text(ui, source, &w.fields, &style, r.w));
-                                let literal = w.str("text").is_some_and(|source| !source.trim_start().starts_with('@'));
+                                let source = w.str("text");
+                                let restored = self.chrome.is_some_and(|c| c.side_mode)
+                                    && w.base_path() == "StatsPanelTitle"
+                                    && source.is_none_or(|t| t.trim().is_empty());
+                                let shown = if restored {
+                                    Some(side_mode_sheet_title(assets))
+                                } else {
+                                    source.map(|source| layout_text(ui, source, &w.fields, &style, r.w))
+                                };
+                                let literal = !restored && source.is_some_and(|source| !source.trim_start().starts_with('@'));
                                 let (shown, fitted) = match shown {
                                     Some(shown) if literal && shown.contains('\n') && !layout.classic => fit_literal(ui, &shown, style, w.leading[0], r),
                                     shown => (shown.unwrap_or_default(), style),
@@ -1111,14 +1166,30 @@ impl CharacterPanel {
                     if w.kind == "CharacterStatLevelUpButtonWidget" && (!level_up || stat.is_none()) {
                         continue;
                     }
-                    let Some(sh) = w.str("filename").and_then(|f| ui.sheet(f)) else { continue };
-                    let frames = w.frames_for(sh.frames);
-                    let (fw, fh) = sh.frame_size(frames.normal);
-                    let r = Rect::new(r.x, r.y, ui.px(fw as f32), ui.px(fh as f32));
                     let enabled = stat.is_none_or(&can_spend);
-                    let resp = ui.interact(wid, r, enabled);
-                    let frame = if !enabled { frames.disabled } else if resp.held { frames.pressed } else if resp.hovered { frames.hovered } else { frames.normal };
-                    ui.image_in(&sh, frame, r, [1.; 4]);
+                    let (r, resp) = if let Some(sh) = w.str("filename").and_then(|f| ui.sheet(f)) {
+                        let frames = w.frames_for(sh.frames);
+                        let (fw, fh) = sh.frame_size(frames.normal);
+                        let r = Rect::new(r.x, r.y, ui.px(fw as f32), ui.px(fh as f32));
+                        let resp = ui.interact(wid, r, enabled);
+                        let frame = if !enabled { frames.disabled } else if resp.held { frames.pressed } else if resp.hovered { frames.hovered } else { frames.normal };
+                        ui.image_in(&sh, frame, r, [1.; 4]);
+                        (r, resp)
+                    } else if w.base_path() == "SbTabsToggle" {
+                        let [fw, fh] = if w.rect.w > 0. && w.rect.h > 0. {
+                            [w.rect.w, w.rect.h]
+                        } else if layout.classic {
+                            [14., 14.]
+                        } else {
+                            [69., 69.]
+                        };
+                        let r = Rect::new(r.x, r.y, ui.px(fw), ui.px(fh));
+                        let resp = ui.interact(wid, r, enabled);
+                        side_book::draw_tabs_toggle_fallback(ui, r, resp.hovered, resp.held, true);
+                        (r, resp)
+                    } else {
+                        continue;
+                    };
                     // An inactive stat book folder tab writes its own `textString`; the selected one has its overlay label.
                     if let Some(label) = w.str("textString").filter(|t| !t.is_empty())
                         && let Some(slot) = layout.widget(&format!("{}SelectedLabel", w.path))
@@ -1128,8 +1199,11 @@ impl CharacterPanel {
                         let style = jsonc::color_of(w.fields.get("textColor")).map_or(style, |c| style.color(c));
                         ui.text(&assets.text(label), &style, px(slot.rect));
                     }
-                    if enabled && let Some(t) = w.str("tooltipString") {
-                        tips.push((w.path.clone(), r, assets.text(t), w.fields.clone()));
+                    if enabled {
+                        let tip = w.str("tooltipString").or_else(|| (w.base_path() == "SbTabsToggle").then_some("Tabs: Top / Side"));
+                        if let Some(t) = tip {
+                            tips.push((w.path.clone(), r, assets.text(t), w.fields.clone()));
+                        }
                     }
                     if resp.clicked {
                         if let Some(snd) = w.str("sound").filter(|s| *s != "none") {
@@ -1178,6 +1252,15 @@ impl CharacterPanel {
     }
 }
 
+fn side_mode_sheet_title(assets: &Assets) -> String {
+    let resolved = assets.text("@minipanelchar");
+    if resolved.is_empty() || resolved == "minipanelchar" || resolved == "@minipanelchar" {
+        "Character".to_string()
+    } else {
+        resolved
+    }
+}
+
 // Shift classic header name/class boxes below their top gold frame border into the box interior.
 fn classic_text_rect(layout: &CharacterPanelLayout, path: &str, rect: LRect) -> LRect {
     if !layout.classic || !matches!(path, "CharacterName" | "ClassInfo") {
@@ -1191,7 +1274,7 @@ fn classic_text_rect(layout: &CharacterPanelLayout, path: &str, rect: LRect) -> 
     }
 }
 
-fn draw_text_classic(ui: &mut Ui<'_>, text: &str, mut style: Style, leading: f32, area: Rect) {
+pub(crate) fn draw_text_classic(ui: &mut Ui<'_>, text: &str, mut style: Style, leading: f32, area: Rect) {
     if text.is_empty() || area.w <= 0. || area.h <= 0. {
         return;
     }
@@ -1215,7 +1298,7 @@ fn draw_text_classic(ui: &mut Ui<'_>, text: &str, mut style: Style, leading: f32
 }
 
 /// A literal multiline label in `area`: one line when it fits, else the largest size that fits the width and height.
-fn fit_literal(ui: &Ui<'_>, text: &str, style: Style, leading: f32, area: Rect) -> (String, Style) {
+pub(crate) fn fit_literal(ui: &Ui<'_>, text: &str, style: Style, leading: f32, area: Rect) -> (String, Style) {
     if area.w <= 0. || area.h <= 0. {
         return (text.to_string(), style);
     }
@@ -1396,16 +1479,119 @@ mod tests {
         let shown = |panel: &CharacterPanel| -> Vec<&str> { l.widgets.iter().filter(|w| panel.shows(w)).map(|w| w.path.as_str()).collect() };
         let start = shown(&panel);
         assert!(start.contains(&"StatBookTabs/SbTab0Selected") && !start.contains(&"StatBookTabs/SbTab1SelectedLabel") && !start.contains(&"SbPageBody"), "{start:?}");
-        panel.set_book_chrome(Some(BookChrome { selected_tab: 1, page_body: true }));
+        panel.set_book_chrome(Some(BookChrome { selected_tab: 1, page_body: true, side_mode: false }));
         let page = shown(&panel);
         assert!(page.contains(&"StatBookTabs/SbTab1Selected") && page.contains(&"StatBookTabs/SbTab1SelectedLabel"), "{page:?}");
         assert!(!page.contains(&"StatBookTabs/SbTab0Selected") && !page.contains(&"StatBookTabs/SbTab0SelectedLabel"), "{page:?}");
         assert!(page.contains(&"SbPageBody") && !page.contains(&"StatBookAll/SbSearchLabel"), "{page:?}");
         assert!(!page.contains(&"StrengthStat") && !page.contains(&"AdvancedStats"), "sheet widgets neither draw nor take the pointer under a book tab: {page:?}");
         assert!(page.contains(&"CharacterName") && page.contains(&"CloseButton"), "the frame, header and close button stay on every tab: {page:?}");
-        panel.set_book_chrome(Some(BookChrome { selected_tab: 0, page_body: false }));
+        panel.set_book_chrome(Some(BookChrome { selected_tab: 0, page_body: false, side_mode: false }));
         let sheet = shown(&panel);
         assert!(!sheet.contains(&"SbPageBody") && sheet.contains(&"StrengthStat") && sheet.contains(&"AdvancedStats"), "{sheet:?}");
+    }
+
+    #[test]
+    fn side_mode_hides_sheet_tabs_and_toggle_and_restores_character_title() {
+        use crate::assets::GameReader;
+        use crate::draw::Tex;
+        use crate::text::Fonts;
+        use crate::ui::{Input, UiState};
+
+        let rect = |x, y, w, h| json!({"x": x, "y": y, "width": w, "height": h});
+        let node = |kind: &str, name: &str, fields: Value, children: Vec<Value>| {
+            json!({"type": kind, "name": name, "fields": fields, "children": children})
+        };
+        let tree = json!({
+            "type": "CharacterStatsPanel",
+            "fields": {"anchor": {"x": 0.0, "y": 0.397}, "rect": rect(236, -651, 1162, 1507)},
+            "children": [
+                node("TextBoxWidget", "StatsPanelTitle", json!({"rect": rect(120, 48, 920, 72), "text": "", "style": {"pointSize": 24, "alignment": {"h": "center", "v": "center"}}}), vec![]),
+                node("TextBoxWidget", "StrengthStat", json!({"rect": rect(100, 300, 80, 40)}), vec![]),
+                node("Widget", "LevelUpInfo", json!({}), vec![
+                    node("CharacterStatLevelUpButtonWidget", "StrengthPointButton", json!({"statsIndex": 0, "rect": rect(200, 300, 40, 40)}), vec![]),
+                ]),
+                node("ButtonWidget", "AdvancedStats", json!({"rect": rect(500, 300, 40, 40)}), vec![]),
+                node("Widget", "StatBookTabs", json!({"rect": rect(0, 0, 0, 0)}), vec![
+                    node("ButtonWidget", "SbTab0", json!({"rect": rect(0, 0, 100, 40), "visible": true}), vec![]),
+                    node("ImageWidget", "SbTab0Selected", json!({"rect": rect(0, 0, 100, 40), "visible": true}), vec![]),
+                    node("TextBoxWidget", "SbTab0SelectedLabel", json!({"rect": rect(0, 0, 100, 40), "text": "Char", "visible": true}), vec![]),
+                    node("ButtonWidget", "SbTab1", json!({"rect": rect(100, 0, 100, 40), "visible": true}), vec![]),
+                ]),
+                node("ImageWidget", "SbPageBody", json!({"rect": rect(50, 200, 1000, 1000), "visible": false}), vec![]),
+                node("Widget", "StatBookPage", json!({"visible": false}), vec![
+                    node("Widget", "SbLine00Heading", json!({"visible": true}), vec![]),
+                ]),
+                node("Widget", "StatBookAll", json!({"visible": false}), vec![
+                    node("TextBoxWidget", "SbSearchLabel", json!({"visible": true}), vec![]),
+                ]),
+                node("ButtonWidget", "SbTabsToggle", json!({"rect": rect(1039, 294, 0, 0), "tooltipString": "Tabs: Top / Side", "visible": false}), vec![]),
+            ]
+        });
+        let layout = CharacterPanelLayout::from_tree(&tree, &Profile::from_value(json!({}))).unwrap();
+        let mut panel = CharacterPanel { open: true, ..Default::default() };
+        panel.set_book_chrome(Some(BookChrome { selected_tab: 2, page_body: false, side_mode: true }));
+        let shown: Vec<&str> = layout.widgets.iter().filter(|w| panel.shows(w)).map(|w| w.path.as_str()).collect();
+        for hidden in [
+            "StatBookTabs",
+            "StatBookTabs/SbTab0",
+            "StatBookTabs/SbTab0Selected",
+            "StatBookTabs/SbTab0SelectedLabel",
+            "StatBookTabs/SbTab1",
+            "SbPageBody",
+            "StatBookPage",
+            "StatBookPage/SbLine00Heading",
+            "StatBookAll",
+            "StatBookAll/SbSearchLabel",
+            "SbTabsToggle",
+        ] {
+            assert!(!shown.contains(&hidden), "{hidden} must be hidden in side_mode: {shown:?}");
+        }
+        for kept in ["StatsPanelTitle", "StrengthStat", "LevelUpInfo", "LevelUpInfo/StrengthPointButton", "AdvancedStats"] {
+            assert!(shown.contains(&kept), "{kept} must stay visible in side_mode: {shown:?}");
+        }
+
+        d2r_assets::gamefiles::require();
+        let assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let (mut state, input) = (UiState::default(), Input::default());
+        let sheet = CharacterSheet::default();
+        let title_rect = CharacterPanel::transform(&Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080), &layout)
+            .rect(layout.widget("StatsPanelTitle").unwrap().rect);
+        let in_title = |q: &crate::draw::Quad| {
+            matches!(q.tex, Tex::Glyphs)
+                && q.dst[0] >= title_rect.x - 1.
+                && q.dst[0] <= title_rect.right() + 1.
+                && q.dst[1] >= title_rect.y - 1.
+                && q.dst[1] <= title_rect.bottom() + 1.
+        };
+
+        // Top mode keeps authored empty StatsPanelTitle blank.
+        panel.set_book_chrome(Some(BookChrome { selected_tab: 0, page_body: false, side_mode: false }));
+        let mut top_ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+        panel.draw(&mut top_ui, &layout, &sheet);
+        assert_eq!(top_ui.list.quads.iter().filter(|q| in_title(q)).count(), 0, "Top mode keeps empty StatsPanelTitle blank");
+
+        // Top mode on a book page draws fallback SbTabsToggle + tooltip when sprite is absent.
+        let toggle_rect = CharacterPanel::tabs_toggle_rect(&top_ui, &layout).expect("Top-mode SbTabsToggle fallback rect");
+        panel.set_book_chrome(Some(BookChrome { selected_tab: 1, page_body: true, side_mode: false }));
+        let hover_toggle = Input { cursor: toggle_rect.center(), ..Default::default() };
+        let mut toggle_ui = Ui::new(&assets, &mut fonts, &hover_toggle, &mut state, 1920, 1080);
+        panel.draw(&mut toggle_ui, &layout, &sheet);
+        let toggle_quads = toggle_ui
+            .list
+            .quads
+            .iter()
+            .filter(|q| matches!(q.tex, Tex::White) && q.dst[0] >= toggle_rect.x - 1. && q.dst[0] <= toggle_rect.right() + 1. && q.dst[1] >= toggle_rect.y - 1. && q.dst[1] <= toggle_rect.bottom() + 1.)
+            .count();
+        assert!(toggle_quads >= 5, "Top mode draws fallback SbTabsToggle icon");
+        assert!(toggle_ui.top.quads.iter().any(|q| matches!(q.tex, Tex::White)), "Top mode SbTabsToggle shows tooltip");
+
+        // Side mode restores @minipanelchar ("Character") into the empty StatsPanelTitle.
+        panel.set_book_chrome(Some(BookChrome { selected_tab: 2, page_body: false, side_mode: true }));
+        let mut side_ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+        panel.draw(&mut side_ui, &layout, &sheet);
+        assert!(side_ui.list.quads.iter().filter(|q| in_title(q)).count() > 0, "Side mode renders @minipanelchar in StatsPanelTitle");
     }
 
     #[test]
@@ -2246,7 +2432,7 @@ mod tests {
         assert_eq!(content("ExtMagicText", &sheet, &layout, &t), Content::Text("35%".into(), None));
 
         let mut panel = CharacterPanel { open: true, ..Default::default() };
-        panel.set_book_chrome(Some(BookChrome { selected_tab: 0, page_body: false }));
+        panel.set_book_chrome(Some(BookChrome { selected_tab: 0, page_body: false, side_mode: false }));
         let press = Input { cursor: adv_rect.center(), pressed: true, down: true, ..Default::default() };
         let mut u = Ui::new(&assets, &mut fonts, &press, &mut state, 1920, 1080).with_mode(classic);
         assert_eq!(panel.draw(&mut u, &layout, &sheet), None);
@@ -2254,7 +2440,7 @@ mod tests {
         let mut u = Ui::new(&assets, &mut fonts, &release, &mut state, 1920, 1080).with_mode(classic);
         assert_eq!(panel.draw(&mut u, &layout, &sheet), Some(PanelAction::ToggleAdvancedStats));
 
-        panel.set_book_chrome(Some(BookChrome { selected_tab: 1, page_body: true }));
+        panel.set_book_chrome(Some(BookChrome { selected_tab: 1, page_body: true, side_mode: false }));
         let mut u = Ui::new(&assets, &mut fonts, &idle, &mut state, 1920, 1080).with_mode(classic);
         assert_eq!(panel.draw(&mut u, &layout, &sheet), None);
         let count_sheet = |suffix: &str| {

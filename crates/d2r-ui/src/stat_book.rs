@@ -1168,7 +1168,7 @@ impl StatBookLayout {
         let line_h = line_h.max(1.);
         let margin = (line_h * 0.6).min(stone.w * 0.25).min(stone.h * 0.25);
         let body = Rect::new(stone.x + margin, stone.y + margin, stone.w - 2. * margin, stone.h - 2. * margin);
-        let tab_strip = tabs.iter().copied().reduce(|a, b| {
+        let tab_strip = tabs.iter().copied().filter(|r| r.w > 0. && r.h > 0.).reduce(|a, b| {
             let (x, y) = (a.x.min(b.x), a.y.min(b.y));
             Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
         });
@@ -1407,6 +1407,11 @@ impl StatBookState {
         self.shown.clear();
         if was != 0 && was <= self.tabs.pages {
             self.tabs.current = was;
+        } else if self.tabs_placement == TabsPlacement::Side && self.tabs.pages > 0 {
+            self.tabs.current = 1;
+            if was != 1 {
+                self.events.push(StatBookEvent::TabChanged { tab: 1 });
+            }
         } else if was != 0 {
             self.events.push(StatBookEvent::TabChanged { tab: 0 });
         }
@@ -1428,17 +1433,34 @@ impl StatBookState {
     pub fn tabs_placement(&self) -> TabsPlacement {
         self.tabs_placement
     }
+    pub fn set_tabs_placement(&mut self, placement: TabsPlacement) {
+        self.tabs_placement = placement;
+        if placement == TabsPlacement::Side && self.tabs.pages > 0 && self.tabs.current < 1 {
+            self.tabs.current = 1;
+            self.page_scroll = 0;
+        }
+    }
     pub fn toggle_tabs_placement(&mut self) -> TabsPlacement {
-        self.tabs_placement = self.tabs_placement.toggled();
-        self.events.push(StatBookEvent::TabsPlacementToggled { placement: self.tabs_placement });
-        self.tabs_placement
+        let next = self.tabs_placement.toggled();
+        self.tabs_placement = next;
+        if next == TabsPlacement::Side && self.tabs.pages > 0 && self.tabs.current < 1 {
+            self.tabs.current = 1;
+            self.changed_tab();
+        }
+        self.events.push(StatBookEvent::TabsPlacementToggled { placement: next });
+        next
     }
     pub fn view(&self) -> BookView {
         self.tabs.view()
     }
     /// The selected tab and page body the themed character panel shows (see [`crate::character_panel::CharacterPanel::set_book_chrome`]).
     pub fn chrome(&self) -> crate::character_panel::BookChrome {
-        crate::character_panel::BookChrome { selected_tab: self.tabs.current.max(0) as usize, page_body: self.view() != BookView::Sheet }
+        let side_mode = self.tabs_placement == TabsPlacement::Side;
+        crate::character_panel::BookChrome {
+            selected_tab: self.tabs.current.max(0) as usize,
+            page_body: !side_mode && self.view() != BookView::Sheet,
+            side_mode,
+        }
     }
     pub fn is_open(&self) -> bool {
         self.open
@@ -1514,10 +1536,11 @@ impl StatBookState {
     /// Shows `tab`; returns whether it exists. A change resets the page scroll and reports [`StatBookEvent::TabChanged`].
     pub fn select_tab(&mut self, tab: i32) -> bool {
         let was = self.tabs.current;
-        if !self.tabs.select(tab) {
+        let target = if self.tabs_placement == TabsPlacement::Side && tab == 0 && self.tabs.pages > 0 { 1 } else { tab };
+        if !self.tabs.select(target) {
             return false;
         }
-        if tab != was {
+        if self.tabs.current != was {
             self.changed_tab();
         }
         true
@@ -1525,7 +1548,15 @@ impl StatBookState {
 
     pub fn step_tab(&mut self, by: i32) {
         let was = self.tabs.current;
-        self.tabs.step(by);
+        if self.tabs_placement == TabsPlacement::Side && self.tabs.pages > 0 {
+            let n = self.tabs.count() - 1;
+            if n > 0 {
+                let i = self.tabs.current.max(1) - 1;
+                self.tabs.current = (i + by).rem_euclid(n) + 1;
+            }
+        } else {
+            self.tabs.step(by);
+        }
         if self.tabs.current != was {
             self.changed_tab();
         }
@@ -1642,8 +1673,17 @@ impl StatBookState {
         self.hovered_tab = layout.tab_at(cursor);
         let mut out = PointerOutcome { taken: layout.panel.contains(cursor), ..Default::default() };
         if input.pressed {
+            if (self.tabs_placement == TabsPlacement::Side || self.tabs.view() != BookView::Sheet)
+                && layout.tabs_toggle.is_some_and(|r| r.contains(cursor))
+            {
+                self.toggle_tabs_placement();
+                out.taken = true;
+                out.tabs_toggle_clicked = true;
+                return out;
+            }
             if let Some(tab) = self.hovered_tab {
                 self.select_tab(tab);
+                out.taken = true;
                 out.tab_clicked = Some(tab);
                 return out;
             }
@@ -1653,12 +1693,6 @@ impl StatBookState {
                 out.taken = true;
                 out.advanced_clicked = true;
                 out.tab_clicked = Some(all);
-                return out;
-            }
-            if self.tabs.view() != BookView::Sheet && layout.tabs_toggle.is_some_and(|r| r.contains(cursor)) {
-                self.toggle_tabs_placement();
-                out.taken = true;
-                out.tabs_toggle_clicked = true;
                 return out;
             }
         }
@@ -2649,5 +2683,70 @@ mod tests {
         assert!(st.page_scroll() > 0, "classic themed page scrolls with mouse wheel");
         st.pointer(&layout, &wheel(center(stone), 1), 0.8, &no_text);
         assert_eq!(st.page_scroll(), 0);
+    }
+
+    #[test]
+    fn side_placement_clamps_sheet_tab_steps_1_to_all_and_preserves_tab_on_toggle() {
+        let mut st = StatBookState::new(sample());
+        let all = st.tabs().all_stats();
+        assert_eq!((st.tabs().current, st.tabs_placement(), st.chrome().side_mode), (0, TabsPlacement::Top, false));
+
+        // Top tab 0 -> Side clamps to 1 and marks side_mode in chrome.
+        assert_eq!(st.toggle_tabs_placement(), TabsPlacement::Side);
+        assert_eq!((st.tabs().current, st.view(), st.chrome().side_mode, st.chrome().page_body), (1, BookView::Page(0), true, false));
+        assert_eq!(
+            st.take_events(),
+            [StatBookEvent::TabChanged { tab: 1 }, StatBookEvent::TabsPlacementToggled { placement: TabsPlacement::Side }]
+        );
+
+        // Selecting tab 0 in Side mode clamps to 1; invalid tabs still fail.
+        assert!(st.select_tab(2));
+        st.take_events();
+        assert!(st.select_tab(0));
+        assert_eq!(st.tabs().current, 1);
+        assert!(!st.select_tab(-1) && !st.select_tab(99));
+
+        // step_tab in Side wraps across 1..=all_stats, never 0.
+        st.step_tab(-1);
+        assert_eq!(st.tabs().current, all, "step backward from 1 wraps to All Stats");
+        st.step_tab(1);
+        assert_eq!(st.tabs().current, 1, "step forward from All Stats wraps to 1, never 0");
+        st.step_tab(1);
+        assert_eq!(st.tabs().current, 2);
+
+        // Side -> Top preserves active tab 1..=all_stats; Top tab 3 -> Side stays 3.
+        st.select_tab(all);
+        st.take_events();
+        assert_eq!(st.toggle_tabs_placement(), TabsPlacement::Top);
+        assert_eq!((st.tabs().current, st.chrome().side_mode, st.chrome().page_body), (all, false, true));
+        assert_eq!(st.take_events(), [StatBookEvent::TabsPlacementToggled { placement: TabsPlacement::Top }]);
+        assert_eq!(st.toggle_tabs_placement(), TabsPlacement::Side);
+        assert_eq!(st.tabs().current, all, "entering Side from All Stats preserves tab");
+        assert_eq!(st.take_events(), [StatBookEvent::TabsPlacementToggled { placement: TabsPlacement::Side }]);
+
+        // set_tabs_placement clamps silently without emitting any event.
+        st.set_tabs_placement(TabsPlacement::Top);
+        assert!(st.take_events().is_empty());
+        assert!(st.select_tab(0));
+        st.take_events();
+        st.set_tabs_placement(TabsPlacement::Side);
+        assert_eq!((st.tabs_placement(), st.tabs().current), (TabsPlacement::Side, 1));
+        assert!(st.take_events().is_empty(), "set_tabs_placement emits no event");
+
+        // pointer() handles tabs_toggle in Side mode even with a zero tab[0] rect.
+        let panel = Rect::new(200., 50., 400., 400.);
+        let tabs = vec![
+            Rect::new(0., 0., 0., 0.),
+            Rect::new(210., 100., 50., 30.),
+            Rect::new(210., 135., 50., 30.),
+            Rect::new(210., 170., 50., 30.),
+        ];
+        let toggle = Rect::new(550., 60., 30., 30.);
+        let layout = st.layout_themed(panel, tabs, Rect::new(270., 100., 300., 300.), 20.).unwrap().with_controls(None, Some(toggle));
+        assert_eq!(layout.tab_at([0., 0.]), None, "zero-sized tab 0 is never hit");
+        assert!(layout.tab_strip.x >= 210., "tab_strip ignores zero-sized tab 0");
+        let hit = st.pointer(&layout, &press(center(toggle)), 0., &no_text);
+        assert!(hit.taken && hit.tabs_toggle_clicked && st.tabs_placement() == TabsPlacement::Top);
+        assert_eq!(st.tabs().current, 1);
     }
 }
