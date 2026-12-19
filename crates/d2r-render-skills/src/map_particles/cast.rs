@@ -6209,10 +6209,11 @@ fn step_all(casts: &mut [CastFx], catalogue: &Catalogue, view: &M4, projection: 
 
 fn step_primary(casts: &mut [CastFx], catalogue: &Catalogue, view: &M4, projection: &M4, now: f64) -> Vec<Option<CastDrawn>> {
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, STEP_WORKERS);
-    // Heavy casts that can fan out their own tick run first, in turn, each with the whole pool; the rest are scheduled around them.
+    // Heavy casts that can fan out their own tick run first only while total live casts cannot saturate the worker pool.
+    let total_live = casts.iter().filter(|f| !f.report.finished && f.secondary_of.is_none() && !f.culled).count();
     let fan: Vec<bool> = casts
         .iter()
-        .map(|f| !f.report.finished && f.secondary_of.is_none() && !f.culled && fans_out(f.report.step_ns >= HEAVY_STEP_NS, f.inst.has_large_parallel_layer(), workers, crate::workers::steal_on()))
+        .map(|f| !f.report.finished && f.secondary_of.is_none() && !f.culled && fans_out(total_live, f.report.step_ns >= HEAVY_STEP_NS, f.inst.has_large_parallel_layer(), workers, crate::workers::steal_on()))
         .collect();
     for (fx, _) in casts.iter_mut().zip(&fan).filter(|(_, fan)| **fan) {
         let ticks = fx.report.live_ticks;
@@ -6327,9 +6328,9 @@ struct StepLoad {
 /// Measured step time (ns) from which a cast counts as heavy.
 const HEAVY_STEP_NS: u64 = 150_000;
 
-/// A heavy cast whose tick can use the pool is stepped on its own with every worker, so a long one never waits behind or starves the rest.
-fn fans_out(heavy: bool, intra_capable: bool, workers: usize, steal_on: bool) -> bool {
-    heavy && intra_capable && workers > 1 && steal_on
+/// A heavy cast whose tick can use the pool is stepped on its own with every worker when total live casts are fewer than the workers, so a lone long cast uses idle cores without serializing dense combat bursts.
+fn fans_out(total_live: usize, heavy: bool, intra_capable: bool, workers: usize, steal_on: bool) -> bool {
+    total_live < workers && heavy && intra_capable && workers > 1 && steal_on
 }
 
 /// Spreads the remaining casts over the workers once there are enough of them (or a heavy pair) to be worth it.
@@ -8898,11 +8899,14 @@ mod shape_frame_tests {
     fn heavy_casts_that_can_fan_out_step_alone_and_the_rest_keep_the_pool() {
         use super::{StepLoad, StepPlan, fans_out, step_plan};
         let load = |live, has_heavy, pooled| StepLoad { live, workers: 8, has_heavy, parallel_on: true, pooled };
-        // Only a heavy cast with a large parallel layer fans out, and only with spare workers and the pool on.
-        assert!(fans_out(true, true, 8, true));
-        assert!(!fans_out(false, true, 8, true), "a light intra-capable cast stays with the others");
-        assert!(!fans_out(true, false, 8, true), "a heavy cast that cannot fan out stays with the others");
-        assert!(!fans_out(true, true, 1, true) && !fans_out(true, true, 8, false));
+        // Only a heavy cast with a large parallel layer fans out, and only when total live casts cannot saturate the workers.
+        assert!(fans_out(2, true, true, 8, true));
+        assert!(fans_out(7, true, true, 8, true));
+        assert!(!fans_out(8, true, true, 8, true), "once live casts saturate workers, keep all casts in the outer pool");
+        assert!(!fans_out(20, true, true, 8, true), "dense combat bursts must not serialize heavy casts one by one");
+        assert!(!fans_out(2, false, true, 8, true), "a light intra-capable cast stays with the others");
+        assert!(!fans_out(2, true, false, 8, true), "a heavy cast that cannot fan out stays with the others");
+        assert!(!fans_out(1, true, true, 1, true) && !fans_out(2, true, true, 8, false));
         // A light intra-capable cast beside five ordinary ones leaves all six pooled.
         assert_eq!(step_plan(load(6, false, true)), StepPlan::Pooled);
         // One heavy fanning cast beside one heavy non-fanning cast: the second is the only one left, on the frame thread.
