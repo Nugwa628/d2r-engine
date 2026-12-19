@@ -32,7 +32,7 @@
 //!
 //! New work: no approval fixture covers a model missile. Human approval: none.
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -322,6 +322,25 @@ struct PendingMotionLaunch {
 }
 
 static PENDING_MOTION: Mutex<Vec<PendingMotionLaunch>> = Mutex::new(Vec::new());
+static HAS_PENDING_MOTION: AtomicBool = AtomicBool::new(false);
+static HAS_ACTIVE_FLIGHTS: AtomicBool = AtomicBool::new(false);
+
+pub fn has_pending_or_active() -> bool {
+    modelmissile_on()
+        && (HAS_PENDING_MOTION.load(Ordering::Acquire) || HAS_ACTIVE_FLIGHTS.load(Ordering::Acquire))
+}
+
+#[cfg(test)]
+pub(crate) fn clear_for_test() {
+    let mut q = PENDING_MOTION.lock().unwrap_or_else(|e| e.into_inner());
+    q.clear();
+    HAS_PENDING_MOTION.store(false, Ordering::Release);
+    drop(q);
+    if let Ok(mut g) = STATE.lock() {
+        *g = None;
+    }
+    HAS_ACTIVE_FLIGHTS.store(false, Ordering::Release);
+}
 
 pub fn queue_motion_launch(
     missile: &str,
@@ -341,6 +360,7 @@ pub fn queue_motion_launch(
         q.remove(0);
     }
     q.push(PendingMotionLaunch { row, origin, motion, life_s, delay_s: delay_s.max(0.0) });
+    HAS_PENDING_MOTION.store(true, Ordering::Release);
     true
 }
 
@@ -348,6 +368,7 @@ pub fn drain_queued() -> usize {
     let mut q = PENDING_MOTION.lock().unwrap_or_else(|e| e.into_inner());
     let n = q.len();
     q.clear();
+    HAS_PENDING_MOTION.store(false, Ordering::Release);
     n
 }
 
@@ -377,6 +398,7 @@ fn push(st: &mut State, f: Flight) {
         println!("906 monfx model missile {} flight at {:?} dir {:?} {:.1} world/s life {:.2} s; {MODELMISSILE_POLICY}", f.row.missile, f.origin, dir, speed, f.life_s);
     }
     st.flights.push(f);
+    HAS_ACTIVE_FLIGHTS.store(true, Ordering::Release);
 }
 
 /// True when the launch is a model missile (taken here, not by the particle route).
@@ -446,6 +468,7 @@ pub fn tick(now: f64) {
     }
     let queued = {
         let mut q = PENDING_MOTION.lock().unwrap_or_else(|e| e.into_inner());
+        HAS_PENDING_MOTION.store(false, Ordering::Release);
         std::mem::take(&mut *q)
     };
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -510,6 +533,7 @@ pub fn tick(now: f64) {
         }
     });
     st.worlds = worlds;
+    HAS_ACTIVE_FLIGHTS.store(!st.flights.is_empty() || !st.worlds.is_empty(), Ordering::Release);
 }
 
 /// This frame's (model path, world) instances.
@@ -746,6 +770,32 @@ mod tests {
         assert!(worlds().iter().all(|(p, _)| p != &r.model), "pruned on exact frame advance_to sets end_s");
         tick(100.70);
         assert_eq!(motion.advances.load(Ordering::Relaxed), 2, "removed flight is not advanced again");
+    }
+
+    #[test]
+    fn has_pending_or_active_tracks_queued_and_active_flights() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_for_test();
+        assert!(!has_pending_or_active());
+        let mut r = row();
+        r.missile = "PendingFlagBolt".into();
+        r.model = "data/hd/missiles/pending_flag/bolt.model".into();
+        add_thrown_rows(vec![r.clone()]);
+        let motion = Arc::new(super::super::Fixed { dir: [0.0, 0.0, 1.0] });
+        assert!(queue_motion_launch("pendingflagbolt", [0.0; 3], motion.clone(), 0.5, 0.25));
+        assert!(has_pending_or_active());
+        assert_eq!(drain_queued(), 1);
+        assert!(!has_pending_or_active());
+        assert!(queue_motion_launch("pendingflagbolt", [0.0; 3], motion, 0.5, 0.25));
+        assert!(has_pending_or_active());
+        tick(10.0);
+        assert!(has_pending_or_active(), "stays active while waiting for delayed birth");
+        tick(10.4);
+        assert!(has_pending_or_active(), "stays active while flying");
+        assert_eq!(worlds().iter().filter(|(p, _)| p == &r.model).count(), 1);
+        tick(10.8);
+        assert!(!has_pending_or_active(), "clears once last flight expires");
+        assert!(worlds().is_empty());
     }
 
     fn read(rel: &str) -> std::result::Result<Vec<u8>, String> {

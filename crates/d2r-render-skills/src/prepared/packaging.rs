@@ -718,6 +718,8 @@ pub struct PackOptions {
     /// When set, a program whose only renderers are `Diablo_Decal.pkma` still binds directly with
     /// zero template records so the world terrain decal receiver (`cast_decals`) draws its live samples.
     pub decal_receiver: bool,
+    /// When set, a program whose only renderers are non-decal `GeometryLight` still binds with zero template records for the cast light path.
+    pub light_receiver: bool,
     /// Reserve whole storage classes for camera-dependent ribbon joins. The
     /// recorded and live source rows still decide which slots draw.
     pub ribbon_slots_power_of_two: bool,
@@ -785,6 +787,7 @@ pub fn job_sig(spec: &EffectSpec, opt: &PackOptions) -> Option<String> {
         // The liquid-only admission below (`|| omitted_liquid`) already covers the receiver.
         liquid_receiver: _,
         decal_receiver: _,
+        light_receiver: _,
     } = opt;
     if host.as_ref().is_some_and(|h| !h.0.complete_label()) {
         return None;
@@ -1209,6 +1212,10 @@ struct Source {
     feature_set: String,
     props: Props,
 }
+fn is_light_only_renderer(props: &Props) -> bool {
+    props.num("GeometryLight") != 0 && props.num("Decal") & 0xff == 0
+}
+
 fn renderer_props(program: &EffectProgram, li: usize) -> Result<Vec<Source>> {
     let model = program.model();
     let uid = &program.layers[li].source_uid;
@@ -1306,6 +1313,7 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
     // ---- static per-renderer packaging (Builder.build, before the particle loop).
     let mut renderers = Vec::new();
     let mut omitted_liquid = false;
+    let mut omitted_light = false;
     for li in 0..program.layers.len() {
         for Source { ri, rid, class, feature_set, props } in renderer_props(&program, li)? {
             if arach_spurt && feature_set == "vfx/materials/Diablo_Liquid.pkma" {
@@ -1366,6 +1374,9 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
             // ribbon (package.py: GeometryRibbon layers through the charged-bolt ribbon policy).
             let is_ribbon = props.num("GeometryRibbon") != 0;
             if quad && props.num("GeometryBillboard") == 0 && !is_ribbon {
+                if opt.light_receiver && is_light_only_renderer(&props) {
+                    omitted_light = true;
+                }
                 notes.push(format!("Omitted non-mesh/non-billboard renderer {li}/{ri} (source {rid}, {feature_set})"));
                 continue;
             }
@@ -2217,7 +2228,8 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
         !effect_records.is_empty()
             || !parts.is_empty()
             || (opt.omit_standard_mesh && !omitted.is_empty())
-            || omitted_liquid,
+            || omitted_liquid
+            || omitted_light,
         "no renderable mesh/billboard samples",
     )?;
     // asset.d12 (D2NATIVE).
@@ -2276,7 +2288,7 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
             hi[i] = hi[i].max(p[i] as f64 + r.min(50.));
         }
     }
-    need(!effect_records.is_empty(), "no renderable mesh/billboard samples")?;
+    need(!effect_records.is_empty() || omitted_light, "no renderable mesh/billboard samples")?;
     let mut e = b"D2FXSC01".to_vec();
     e.extend_from_slice(&(effect_records.len() as u32).to_le_bytes());
     e.extend_from_slice(&((frames as f64 / 60.) as f32).to_le_bytes());

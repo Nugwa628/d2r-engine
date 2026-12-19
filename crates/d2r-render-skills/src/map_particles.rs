@@ -1763,6 +1763,7 @@ impl ParticleStreamer {
             || crate::classfx::war_cry_presentation::pending()
             || crate::classfx::ring_presentation::pending()
             || crate::classfx::bind_demon_overlay_pending()
+            || castapi::modelmissile::has_pending_or_active()
         {
             cast::select(self, cast_now, view, projection, stats, &mut out);
         } else if let Some(actor) = crate::classfx::spirit_aura_overlay::queued_oak_actor() {
@@ -2209,5 +2210,70 @@ mod normal_bend_tests {
         assert_eq!(floats::<1>(&cb_hard[..], 1280 + 84).unwrap()[0], 0.);
         assert_eq!(floats::<4>(&cb_hard[..], 2560).unwrap(), [0.; 4]);
         assert_eq!(floats::<3>(&cb_hard[..], 1536 + 53 * 16).unwrap(), [0.; 3]);
+    }
+}
+
+#[cfg(test)]
+mod model_missile_select_tests {
+    use super::*;
+
+    #[test]
+    fn select_ticks_queued_model_missile_when_casts_empty() {
+        let _guard = castapi::modelmissile::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        castapi::modelmissile::clear_for_test();
+        let row = castapi::modelmissile::ModelRow {
+            missile: "selectemptybolt".into(),
+            entity: "select_bolt".into(),
+            model: "data/hd/missiles/select_empty/bolt.model".into(),
+            position: [0.0, 2.0, 0.0],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+            root_override: [0.0, 0.0, 0.0, 1.0],
+            do_not_inherit_rotation: false,
+            vel: 16,
+            range: 25,
+        };
+        castapi::modelmissile::add_thrown_rows(vec![row.clone()]);
+        struct StraightMotion;
+        impl castapi::EffectMotion for StraightMotion {
+            fn path(&self, t: f32) -> ([f32; 3], [f32; 3]) {
+                ([0.0, 0.0, 10.0 * t], [0.0, 0.0, 1.0])
+            }
+            fn speed_at(&self, _t: f32) -> f32 {
+                10.0
+            }
+        }
+        let mut streamer = ParticleStreamer::new(Arc::new(Catalogue { effects: BTreeMap::new() }), BTreeMap::new()).unwrap();
+        assert!(streamer.casts.is_empty());
+        assert!(castapi::modelmissile::queue_motion_launch(
+            "selectemptybolt",
+            [4.0, 0.0, 8.0],
+            Arc::new(StraightMotion),
+            0.5,
+            0.0,
+        ));
+        let id: M4 = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+        let mut stats = ParticleFrameStats::default();
+        let _ = streamer.select(100.0, &id, &id, &mut stats);
+        let first: Vec<[f32; 16]> = castapi::modelmissile::worlds()
+            .into_iter()
+            .filter(|(p, _)| p == &row.model)
+            .map(|(_, w)| w)
+            .collect();
+        assert_eq!(first.len(), 1, "queued model missile must tick immediately even when casts is empty");
+        assert!((first[0][12] - 4.0).abs() < 1e-4 && (first[0][13] - 2.0).abs() < 1e-4 && (first[0][14] - 8.0).abs() < 1e-4);
+
+        let _ = streamer.select(100.2, &id, &id, &mut stats);
+        let mid: Vec<[f32; 16]> = castapi::modelmissile::worlds()
+            .into_iter()
+            .filter(|(p, _)| p == &row.model)
+            .map(|(_, w)| w)
+            .collect();
+        assert_eq!(mid.len(), 1, "active model missile must keep advancing while casts remains empty");
+        assert!(mid[0][14] > first[0][14] + 1.0);
+
+        let _ = streamer.select(101.0, &id, &id, &mut stats);
+        assert!(castapi::modelmissile::worlds().iter().all(|(p, _)| p != &row.model));
+        assert!(!castapi::modelmissile::has_pending_or_active());
     }
 }

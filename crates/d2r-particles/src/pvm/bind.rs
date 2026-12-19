@@ -1058,6 +1058,19 @@ impl EffectProgram {
     pub fn model(&self) -> &Model {
         &self.model
     }
+    pub fn from_layers_and_model(layers: Vec<LayerProgram>, model: Model) -> Self {
+        Self {
+            layers,
+            routes: Vec::new(),
+            child_rsm: None,
+            max_tick_delta: Ok(Some(0.2)),
+            max_tick_count: Ok(Some(10)),
+            unresolved_functions: Vec::new(),
+            reference_stubs: Vec::new(),
+            probe_host_functions: Vec::new(),
+            model,
+        }
+    }
 }
 
 #[cfg(test)]

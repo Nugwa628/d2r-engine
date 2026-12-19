@@ -645,6 +645,18 @@ pub fn bind_direct_effect_in(
         None
     };
     let program = share::program(s, &spec.source, opt.context_mesh_override)?;
+    bind_direct_program(s, spec, opt, context, context_override, namespace, program)
+}
+
+fn bind_direct_program(
+    s: &DirectSession,
+    spec: &EffectSpec,
+    opt: &PackOptions,
+    context: Option<&str>,
+    context_override: Option<&str>,
+    namespace: &str,
+    program: Arc<EffectProgram>,
+) -> Result<Arc<ParticleEffect>> {
     need(program.unresolved_functions.is_empty() || spec.sim.allow_reference_stubs, "unported particle functions")?;
     let arach_spurt = spec.source.eq_ignore_ascii_case(ARACH_SLIME_SPURT);
 
@@ -660,6 +672,7 @@ pub fn bind_direct_effect_in(
     let mut omitted_liquid = false;
     let mut omitted_standard = false;
     let mut omitted_decal = false;
+    let mut omitted_light = false;
     for li in 0..program.layers.len() {
         for Source { ri, rid: _, class, feature_set, props } in renderer_props(&program, li)? {
             if opt.decal_receiver && feature_set.eq_ignore_ascii_case("vfx/materials/Diablo_Decal.pkma") {
@@ -713,6 +726,9 @@ pub fn bind_direct_effect_in(
             let quad = mesh_path.is_empty();
             let is_ribbon = props.num("GeometryRibbon") != 0;
             if quad && props.num("GeometryBillboard") == 0 && !is_ribbon {
+                if opt.light_receiver && super::is_light_only_renderer(&props) {
+                    omitted_light = true;
+                }
                 continue;
             }
             let atlas_capsule = quad && !is_ribbon && props.num("General.BillboardingMode") == 4 && props.num("Atlas") != 0;
@@ -1425,7 +1441,7 @@ pub fn bind_direct_effect_in(
         }
     }
 
-    need(!records.is_empty() || total_parts > 0 || omitted_standard || omitted_liquid || omitted_decal, "no renderable mesh/billboard samples")?;
+    need(!records.is_empty() || total_parts > 0 || omitted_standard || omitted_liquid || omitted_decal || omitted_light, "no renderable mesh/billboard samples")?;
 
     let bounds = direct_bounds(namespace, &spec.source);
     Ok(Arc::new(ParticleEffect {
@@ -1679,6 +1695,110 @@ mod tests {
         run_wave(1);
         assert!(lock(&slot).take().is_some());
         run_wave(2);
+    }
+
+    #[test]
+    fn light_only_program_requires_light_receiver_and_binds_zero_records() {
+        use d2r_particles::pvm::{
+            asset::{Field, Model, Object},
+            bind::LayerProgram,
+        };
+
+        fn link_array(ids: &[u32]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(4 + ids.len() * 4);
+            out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+            for id in ids {
+                out.extend_from_slice(&id.to_le_bytes());
+            }
+            out
+        }
+
+        fn synth_program(renderers: Option<(u32, u32)>) -> Arc<EffectProgram> {
+            let mut objects = vec![Object {
+                uid: 1,
+                kind: "CLayerCompileCache".into(),
+                fields: vec![Field::new(
+                    "Renderers",
+                    "link[]",
+                    &link_array(if renderers.is_some() { &[2] } else { &[] }),
+                    "",
+                    Vec::new(),
+                )],
+            }];
+            if let Some((geom_light, decal)) = renderers {
+                objects.push(Object {
+                    uid: 2,
+                    kind: "CLayerCompileCacheRenderer".into(),
+                    fields: vec![
+                        Field::new("FeatureSetPath", "string", &[], "vfx/materials/Diablo_Light.pkma", Vec::new()),
+                        Field::new("RendererClass", "uint", &0u32.to_le_bytes(), "", Vec::new()),
+                        Field::new("Properties", "link[]", &link_array(&[3, 4]), "", Vec::new()),
+                    ],
+                });
+                objects.push(Object {
+                    uid: 3,
+                    kind: "CLayerCompileCacheRendererProperty".into(),
+                    fields: vec![
+                        Field::new("PropertyName", "string", &[], "GeometryLight", Vec::new()),
+                        Field::new("PropertyValueNumeric", "uint", &geom_light.to_le_bytes(), "", Vec::new()),
+                    ],
+                });
+                objects.push(Object {
+                    uid: 4,
+                    kind: "CLayerCompileCacheRendererProperty".into(),
+                    fields: vec![
+                        Field::new("PropertyName", "string", &[], "Decal", Vec::new()),
+                        Field::new("PropertyValueNumeric", "uint", &decal.to_le_bytes(), "", Vec::new()),
+                    ],
+                });
+            }
+            Arc::new(EffectProgram::from_layers_and_model(
+                vec![LayerProgram {
+                    id: 0,
+                    source_uid: "$00000001".into(),
+                    ..LayerProgram::default()
+                }],
+                Model { version: (2, 9, 5), revision: 8000, objects },
+            ))
+        }
+
+        let session = DirectSession {
+            legacy: PathBuf::new(),
+            uber: Mutex::new(None),
+            uber_init: Mutex::new(()),
+            files: Mutex::new(HashMap::new()),
+            models: Mutex::new(HashMap::new()),
+            tangents: Mutex::new(HashMap::new()),
+            tex_meta: Mutex::new(HashMap::new()),
+        };
+        let spec = EffectSpec {
+            key: "test_light_only".into(),
+            source: "data/hd/vfx/particles/test/fx_companion_light.particles".into(),
+            frames: 60,
+            sim: d2r_particles::pvm::InstanceConfig::default(),
+            soft_ps: false,
+            atlas_screen_aligned: true,
+            lit: false,
+            withhold_capsule_quads: false,
+        };
+
+        let light_prog = synth_program(Some((1, 0)));
+        let Err(refused) = bind_direct_program(&session, &spec, &PackOptions::default(), None, None, "cast", light_prog.clone()) else {
+            panic!("light-only program must fail without light_receiver");
+        };
+        assert!(refused.0.contains("no renderable mesh/billboard samples"), "{}", refused.0);
+
+        let light_opt = PackOptions { light_receiver: true, ..Default::default() };
+        let bound = bind_direct_program(&session, &spec, &light_opt, None, None, "cast", light_prog).unwrap();
+        assert_eq!(bound.key, spec.source);
+        assert!(bound.records.is_empty());
+        assert!(bound.direct_pvm.as_ref().is_some_and(|d| d.templates.is_empty()));
+
+        let decal_light = synth_program(Some((1, 1)));
+        assert!(bind_direct_program(&session, &spec, &light_opt, None, None, "cast", decal_light).is_err());
+
+        let empty_prog = synth_program(None);
+        assert!(bind_direct_program(&session, &spec, &light_opt, None, None, "cast", empty_prog).is_err());
     }
 }
 

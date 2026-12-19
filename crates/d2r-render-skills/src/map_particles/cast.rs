@@ -1752,7 +1752,7 @@ impl d2r_assets::prepared::Preparer for CastSorc {
         // axial_quads (prep axial_pack 7a1235c1): BillboardingMode 2/3 quads
         // (Fire Bolt / Fire Ball trails) get the per-frame axis-camera and billboard-mode records (camp native
         // billboarder port).
-        let opt = crate::prepared::packaging::PackOptions { soft_all_records: true, painted_meshes: true, axial_quads: true, default_mesh_adapter: true, variant_seeds: variant_seeds(), soft_billboards: super::castapi::druid::soft_billboard_on(), omit_liquid: super::liquid::on(), liquid_receiver: super::liquid::on(), ..Default::default() }; // The cast receiver draws every Diablo_Liquid renderer from the live instance // sorccold HOOK (default_mesh_adapter); druid HOOK
+        let opt = crate::prepared::packaging::PackOptions { soft_all_records: true, painted_meshes: true, axial_quads: true, default_mesh_adapter: true, variant_seeds: variant_seeds(), soft_billboards: super::castapi::druid::soft_billboard_on(), omit_liquid: super::liquid::on(), liquid_receiver: super::liquid::on(), light_receiver: true, ..Default::default() }; // The cast receiver draws every Diablo_Liquid renderer from the live instance // sorccold HOOK (default_mesh_adapter); druid HOOK
         let unique: Vec<MissilePlan> = unique_bindings(&plans);
         let steps = unique.len() + 2; // castbg: progress by program, then the overlays, then the textures
         super::castbg::conversion_step(0, steps);
@@ -2450,6 +2450,7 @@ fn build_phased_direct(
         axial_quads: true,
         default_mesh_adapter: true,
         soft_billboards: super::castapi::druid::soft_billboard_on(),
+        light_receiver: true,
         ..Default::default()
     };
     let unique: Vec<MissilePlan> = unique_bindings(&ok_plans);
@@ -4343,7 +4344,9 @@ impl CastFx {
     /// is shown: (program key, bound effect, instance, draw world = translate(anchor)). None
     /// before the first step and once finished or hidden (the light goes with the missile).
     pub fn light_input(&self) -> Option<(&str, &NativeEffect, &EffectInstance, M4)> {
-        (self.light && !self.report.finished && !self.turn_hidden() && !self.frames.is_empty()).then(|| (self.key.as_str(), &*self.effect, &self.inst, translate(self.light_anchor())))
+        let shown = !self.frames.is_empty() || (self.effect.configs.is_empty() && self.report.live_ticks > 0);
+        (self.light && !self.report.finished && !self.turn_hidden() && shown)
+            .then(|| (self.key.as_str(), &*self.effect, &self.inst, translate(self.light_anchor())))
     }
 
     /// The live instance for the cast liquid receiver while this cast is shown:
@@ -6567,6 +6570,75 @@ mod tests {
             panic!("expected missing-program error");
         };
         assert!(format!("{err}").contains("fx/missing.particles not in the catalogue"), "{err}");
+    }
+
+    #[test]
+    fn light_only_direct_cast_emits_light_input_without_mesh_records() {
+        use d2r_particles::pvm::{EffectProgram, asset::{Model, Object}, bind::LayerProgram};
+
+        let mut program = EffectProgram::from_layers_and_model(
+            vec![LayerProgram { id: 0, source_uid: "$00000001".into(), ..LayerProgram::default() }],
+            Model {
+                version: (2, 9, 5),
+                revision: 8000,
+                objects: vec![Object { uid: 1, kind: "CLayerCompileCache".into(), fields: Vec::new() }],
+            },
+        );
+        program.child_rsm = Some(1);
+        let program = Arc::new(program);
+        let key = "data/hd/vfx/particles/test/fx_light_only.particles".to_string();
+        let pe = Arc::new(ParticleEffect {
+            key: key.clone(),
+            bundle: PathBuf::from("direct/cast/bundles/fx-test-light"),
+            duration: 10.0,
+            bounds: [-5.0, -5.0, -5.0, 5.0, 5.0, 5.0],
+            records: Vec::new(),
+            geometry: Vec::new(),
+            textures: Vec::new(),
+            atlas_tiles: Vec::new(),
+            direct_pvm: Some(Arc::new(super::DirectEffect {
+                legacy: PathBuf::new(),
+                program,
+                templates: Vec::new(),
+            })),
+        });
+        let native = Arc::new(NativeEffect::load(Path::new("."), pe.clone()).unwrap());
+        let unit = super::castapi::EffectUnit {
+            missile: None,
+            program: key.clone(),
+            label: "light_only_test".into(),
+            anchor: [2.0, 0.0, 3.0],
+            offset: [0.0, 1.0, 0.0],
+            motion: Arc::new(super::castapi::Fixed { dir: [0.0, 0.0, 1.0] }),
+            life_s: 0.1,
+            delay_s: 0.0,
+            missile_frames: None,
+            track: None,
+            running_for_life: true,
+            light: true,
+            host_ints: Vec::new(),
+            hide_at_end: false,
+            seed: None,
+            policies: Vec::new(),
+            model_missile: false,
+        };
+        let release = Release { time: 0.0, bone: String::new(), offset: [0.0; 3] };
+        let mut fx = CastFx::from_bound_unit(native, unit, &release, None, 0, 1, false).unwrap();
+        assert!(fx.light_input().is_none(), "no light before first simulation tick");
+
+        let id: M4 = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+        let cat = Catalogue { effects: BTreeMap::from([(key.clone(), pe)]) };
+        fx.step_at(&id, 10.0).unwrap();
+        assert!(fx.frames.is_empty());
+        assert!(fx.report.live_ticks > 0 && !fx.report.finished);
+        assert!(fx.light_input().is_some(), "light-only cast must expose light_input once ticked");
+        let parts = fx.draw(&cat).expect("zero-record catalogue entry draws cleanly");
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].1.is_empty());
+
+        fx.step_at(&id, 10.12).unwrap();
+        assert!(fx.report.finished);
+        assert!(fx.light_input().is_none());
     }
 
     fn repo() -> PathBuf {
