@@ -110,6 +110,34 @@ pub(crate) fn panel_camera_height_target(local_hero_ground: Option<[f32; 2]>, fo
     if enabled { local_hero_ground.unwrap_or(focus) } else { focus }
 }
 
+fn resolve_unit_floor(floor: &crate::map_viewer::FloorMap, x: f32, z: f32, floorless: bool) -> Option<f32> {
+    floor.unit_height(x, z).or_else(|| (floorless && floor.fields.is_empty()).then_some(0.0))
+}
+
+fn resolve_terrain_unit_ground(terrain: &TerrainFrame, x: f32, z: f32, floorless: bool) -> Option<f32> {
+    terrain.unit_ground(x, z).or_else(|| (floorless && terrain.has_no_floors()).then_some(0.0))
+}
+
+fn active_floorless_ground(latched: bool, floor: &crate::map_viewer::FloorMap) -> bool {
+    latched && floor.fields.is_empty()
+}
+
+fn next_floorless_ground(
+    previous: bool,
+    frame: &TerrainFrame,
+    floor_fields_empty: bool,
+    focus_has_floor: bool,
+    focus_awaited: bool,
+) -> bool {
+    if !floor_fields_empty || focus_has_floor || focus_awaited {
+        false
+    } else if frame.floorless_ground() {
+        true
+    } else {
+        previous
+    }
+}
+
 pub use crate::host_kind::cast_catalogue;
 
 /// Run `f` (a headless cast entry conversion,
@@ -253,6 +281,7 @@ pub struct WorldScene {
     plane_height: std::sync::atomic::AtomicU32,
     /// Ground supplied by the last completed terrain pass.
     terrain_frame: TerrainFrame,
+    floorless_ground: bool,
     /// The on-screen window count last printed for the travel in progress.
     travel_awaited_line: Option<usize>,
     /// What the last frame's view still lacked (`WorldFrameHost::view_pending`).
@@ -940,6 +969,7 @@ impl WorldScene {
             walk_objects: std::sync::Mutex::new(None),
             plane_height: std::sync::atomic::AtomicU32::new(0f32.to_bits()),
             terrain_frame: TerrainFrame::default(),
+            floorless_ground: false,
             travel_awaited_line: None,
             view_pending: Default::default(),
             harrogath_platform,
@@ -1615,8 +1645,9 @@ impl WorldFrameHost for WorldScene {
             }
         }
         let floor = |x: f32, z: f32| src.floor.sample(x, z);
+        let floorless_ground = active_floorless_ground(self.floorless_ground, &src.floor);
         // The units' floor: where the unit ray of a logical point meets it (planar when off).
-        let unit_floor = |x: f32, z: f32| src.floor.unit_height(x, z);
+        let unit_floor = |x: f32, z: f32| resolve_unit_floor(&src.floor, x, z, floorless_ground);
         revealed_missiles.frame(walk_collision, &unit_floor, walk_grid_evidence, now, &mut scene.p_streamer.casts);
         // No double Sorceress (the Avatars avatar draws her once it is resident).
         scene.set_hero_motion(*motion);
@@ -1741,7 +1772,7 @@ impl WorldFrameHost for WorldScene {
                 states.get(monstats).and_then(|assets| assets.get(entity_path)).copied().unwrap_or(KindReady::Withheld)
             };
             *unit_stage = crate::map_external_units::with_external_units(|store| {
-                let stage = units.stage(unit_now_s, &kind, &|x, z| floor.unit_height(x, z), store);
+                let stage = units.stage(unit_now_s, &kind, &|x, z| resolve_unit_floor(floor, x, z, floorless_ground), store);
                 crate::classfx::assassin::sync_blade_sentinels(store);
                 stage
             });
@@ -1753,7 +1784,7 @@ impl WorldFrameHost for WorldScene {
             if let Some(source) = objects_source.as_mut() {
                 use d2r_assets::source::AssetSource;
                 let mut read = |rel: &str| source.read(rel).map(|b| b.bytes().to_vec()).map_err(|e| e.to_string());
-                let list = units.units(&|x, z| floor.unit_height(x, z));
+                let list = units.units(&|x, z| resolve_unit_floor(floor, x, z, floorless_ground));
                 crate::map_cows::companions::vines::client_frame(&mut read, list, dt);
             }
             // The form kinds on demand, then the shaped players' form units (after the stage, which
@@ -1768,7 +1799,7 @@ impl WorldFrameHost for WorldScene {
                 }
             }
             let cows = scene.cows.as_ref();
-            crate::map_external_units::with_external_units(|store| crate::shapeshift::stage(store, &|m, clip| cows.and_then(|c| c.clip_seconds(m, clip)), &|x, z| floor.unit_height(x, z), dt));
+            crate::map_external_units::with_external_units(|store| crate::shapeshift::stage(store, &|m, clip| cows.and_then(|c| c.clip_seconds(m, clip)), &|x, z| resolve_unit_floor(floor, x, z, floorless_ground), dt));
             // Feed the local hero's live form ("human"/"wolf"/"bear") to druid::Morph (into vs undo overlay)
             // and feed live connected Druid summons/spirits in ExternalUnits to summon_body (glowcards & spawn/body VFX).
             if let Some(h) = *local_hero {
@@ -1810,7 +1841,7 @@ impl WorldFrameHost for WorldScene {
             };
             let cows_mut = scene.cows.as_mut().or(cows_waiting.as_mut());
             crate::map_external_units::with_external_units(|store| {
-                ambient_critters.frame(*focus, dt, &|x, z| floor.unit_height(x, z), &critter_walkable, cows_mut, store);
+                ambient_critters.frame(*focus, dt, &|x, z| resolve_unit_floor(floor, x, z, floorless_ground), &critter_walkable, cows_mut, store);
             });
             let players = crate::shapeshift::player_states();
             if crate::ragdoll::is_enabled() {
@@ -1936,7 +1967,7 @@ impl WorldFrameHost for WorldScene {
             crate::map_particles::castapi::boss_deaths::frame_with_floor(
                 &mut scene.p_streamer,
                 &scene.args.root,
-                &|x, z| floor.unit_height(x, z),
+                &|x, z| resolve_unit_floor(floor, x, z, floorless_ground),
                 &critter_walkable,
             );
         }
@@ -1958,7 +1989,11 @@ impl WorldFrameHost for WorldScene {
             for (key, why) in o.rebind(presets, s) {
                 println!("world server object {key:#x} WITHHELD ({why})");
             }
-            o.resolve_ground_floor(&src.floor);
+            if floorless_ground {
+                o.resolve_ground(&|x, z| resolve_unit_floor(&src.floor, x, z, true));
+            } else {
+                o.resolve_ground_floor(&src.floor);
+            }
             shrine_feet_trace(o, &src.floor, was_resident);
             crate::world_frame::actors::WorldActors::begin(o, &f.view, &f.projection);
         }
@@ -1975,7 +2010,7 @@ impl WorldFrameHost for WorldScene {
             let now = Instant::now();
             #[cfg(test)]
             let now = critter_frames::drop_movie_now().unwrap_or(now);
-            g.resolve_ground(&|x, z| src.floor.unit_height(x, z), now);
+            g.resolve_ground(&|x, z| resolve_unit_floor(&src.floor, x, z, floorless_ground), now);
             crate::world_frame::actors::WorldActors::begin(g, &f.view, &f.projection);
         }
         {
@@ -1997,7 +2032,7 @@ impl WorldFrameHost for WorldScene {
                 }
             }
             super::object_fx::set_hero_ground(local_hero.map(|h| h.ground_hd).unwrap_or([focus[0], focus[1]]));
-            for l in super::object_fx::frame(&mut scene.p_streamer, &|k| bound.contains(&k), &|x, z| src.floor.unit_height(x, z), now_s) {
+            for l in super::object_fx::frame(&mut scene.p_streamer, &|k| bound.contains(&k), &|x, z| resolve_unit_floor(&src.floor, x, z, floorless_ground), now_s) {
                 println!("{l}");
             }
             loot_pillars.frame(&mut scene.p_streamer, scene.ground_item_actors.as_ref());
@@ -2024,11 +2059,11 @@ impl WorldFrameHost for WorldScene {
                 }
             }
         }
-        player.frame(scene, *local_hero, rig.focus(), dt, &|x, z| src.floor.unit_height(x, z)); // Avatar at the server position (LocalHero), sent casts
-        overlay_effects.frame(scene, *local_hero, glow_local, others, units, unit_now_s, &|x, z| src.floor.unit_height(x, z), update);
+        player.frame(scene, *local_hero, rig.focus(), dt, &|x, z| resolve_unit_floor(&src.floor, x, z, floorless_ground)); // Avatar at the server position (LocalHero), sent casts
+        overlay_effects.frame(scene, *local_hero, glow_local, others, units, unit_now_s, &|x, z| resolve_unit_floor(&src.floor, x, z, floorless_ground), update);
         let pending_warcries = if let Some(input) = &warcry {
             let local = input.local.filter(|&(id, _)| local_hero.is_some_and(|hero| {
-                hero.player == id && src.floor.unit_height(hero.ground_hd[0], hero.ground_hd[1]).is_some()
+                hero.player == id && resolve_unit_floor(&src.floor, hero.ground_hd[0], hero.ground_hd[1], floorless_ground).is_some()
             }));
             let actors = warcry_recipient_draw::FrameActors {
                 local,
@@ -2154,7 +2189,7 @@ impl WorldFrameHost for WorldScene {
         if crate::world_frame::monster_admission::enabled() {
             let floor = &src.floor;
             units.trace_projection(unit_now_s, *frame, size, *focus, |[x, z]| {
-                let y = floor.unit_height(x, z)?;
+                let y = resolve_unit_floor(floor, x, z, floorless_ground)?;
                 let [x, y, z] = crate::unit_ray::feet([x, z], y);
                 let [cx, cy, cz, w] = v::transform([x, y, z, 1.], &vp);
                 (w > 0. && cz >= 0.).then(|| [cx / w, cy / w])
@@ -2202,13 +2237,23 @@ impl WorldFrameHost for WorldScene {
         self.terrain_frame = TerrainFrame::record_with_support(
             &src.floor, &st.terrain_drawn_keys, *focus, st.onscreen_missing, presented, authored_support, focus_awaited,
         );
+        let focus_has_floor = self.terrain_frame.ground(focus[0], focus[1]).is_some()
+            || src.floor.unit_height(height_at[0], height_at[1]).is_some()
+            || src.floor.sample(height_at[0], height_at[1]).is_some();
+        self.floorless_ground = next_floorless_ground(
+            self.floorless_ground,
+            &self.terrain_frame,
+            src.floor.fields.is_empty(),
+            focus_has_floor,
+            focus_awaited,
+        );
         if presented && self.terrain_frame.resident()
             && let Some(objects) = self.scene.objects.as_ref()
         {
             let regular = self.scene.camp_models.as_ref()
                 .map(|c| (c.presets.as_slice(), &c.object_roots, &c.hidden_doors));
             self.hidden_door_bounds = objects.hidden_doors_at(regular, &self.object_bounds, &vp, object_extent,
-                |[x, z]| self.terrain_frame.unit_ground(x, z).is_some_and(f32::is_finite));
+                |[x, z]| resolve_terrain_unit_ground(&self.terrain_frame, x, z, self.floorless_ground).is_some_and(f32::is_finite));
         }
         let scene_sample = settlement_sample.filter(|_| self.observe_local_body && (self.harrogath_platform.is_some() || body_ticket.is_some()));
         self.terrain_frame.associated_sample = scene_sample;
@@ -2540,7 +2585,8 @@ impl WorldFrameHost for WorldScene {
         // The target arrives in act HD like every server position; the host draws in plan HD.
         let target_xz = act_to_plan_hd(cast.target_xz, self.plan_origin_tiles);
         // A hero drawn by the other player path plays the skill's clip of its weapon family.
-        let floor = |x: f32, z: f32| self.terrain_frame.unit_ground(x, z);
+        let floorless_ground = self.src.as_ref().is_some_and(|s| active_floorless_ground(self.floorless_ground, &s.floor));
+        let floor = |x: f32, z: f32| resolve_terrain_unit_ground(&self.terrain_frame, x, z, floorless_ground);
         let other_timing = self.local_hero.and_then(|h| {
             let family = self.scene.others.as_ref().and_then(|o| o.look(h.player)).map(|(_, fam, _)| fam).unwrap_or("hth");
             self.player.spell_timing(h.class, cast.skill, family, fcr)
@@ -3400,6 +3446,131 @@ mod panel_camera_height_tests {
         assert_eq!(panel_camera_height_target(Some(hero), shifted_focus, true), hero);
         assert_eq!(panel_camera_height_target(None, shifted_focus, true), shifted_focus);
         assert_eq!(panel_camera_height_target(Some(hero), shifted_focus, false), shifted_focus);
+    }
+}
+
+#[cfg(test)]
+mod floorless_ground_tests {
+    use std::sync::Arc;
+    use super::{active_floorless_ground, next_floorless_ground, resolve_terrain_unit_ground, resolve_unit_floor, TerrainFrame};
+    use crate::map_viewer::{FloorMap, HeightField};
+    use crate::world_frame::{KindReady, UnitHeld, WorldUnit, WorldUnitCommand, WorldUnits};
+    use crate::world_host::terrain::Floorless;
+
+    fn sample_unit(server_id: u32, ground_xz: [f32; 2]) -> WorldUnit {
+        WorldUnit {
+            server_id,
+            generation: 1,
+            monstats: "fallen1".into(),
+            entity_path: "data/hd/character/enemy/fallen1.json".into(),
+            ground_xz,
+            destination_xz: None,
+            speed_xz: None,
+            facing: Some(0.0),
+            monmode: 1,
+            corpse_hidden: false,
+            mode_token: 0,
+            skill: None,
+            life: 1.0,
+            hit_class: None,
+            ghostly_mode: None,
+            parts: None,
+            color_shift: None,
+            frozen: false,
+            shattered: false,
+        }
+    }
+
+    fn flat_field(x0: f32, z0: f32, size: f32, y: f32) -> Arc<HeightField> {
+        let (x1, z1) = (x0 + size, z0 + size);
+        Arc::new(
+            HeightField::from_triangles(vec![
+                [[x0, y, z0], [x1, y, z0], [x0, y, z1]],
+                [[x1, y, z0], [x1, y, z1], [x0, y, z1]],
+            ])
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn floorless_world_resolves_monster_and_sibling_ground_to_zero() {
+        let empty_floor = FloorMap::default();
+        let drawn = ["0-0".to_owned()];
+        let focus = [100.0, 200.0];
+
+        let priming = TerrainFrame::record_with_policy(&empty_floor, &drawn, focus, 1, true, None, Floorless::Resident);
+        assert!(!next_floorless_ground(false, &priming, true, false, false));
+        let awaited = TerrainFrame::record_with_policy(&empty_floor, &drawn, focus, 0, true, None, Floorless::Awaited);
+        assert!(!next_floorless_ground(false, &awaited, true, false, true));
+        let disabled = TerrainFrame::record_with_policy(&empty_floor, &drawn, focus, 0, true, None, Floorless::Off);
+        assert!(!next_floorless_ground(false, &disabled, true, false, false));
+
+        let resident = TerrainFrame::record_with_policy(&empty_floor, &drawn, focus, 0, true, None, Floorless::Resident);
+        let floorless = next_floorless_ground(false, &resident, true, false, false);
+        assert!(floorless);
+        assert!(active_floorless_ground(floorless, &empty_floor));
+        assert!(next_floorless_ground(floorless, &priming, true, false, false));
+        assert!(!next_floorless_ground(floorless, &awaited, true, false, true));
+        assert!(!next_floorless_ground(floorless, &resident, false, false, false));
+        assert!(!next_floorless_ground(floorless, &resident, true, true, false));
+
+        assert_eq!(resolve_unit_floor(&empty_floor, 100.0, 200.0, floorless), Some(0.0));
+        assert_eq!(resolve_terrain_unit_ground(&resident, 100.0, 200.0, floorless), Some(0.0));
+
+        let unit = sample_unit(10, [100.0, 200.0]);
+        let key = unit.key().unwrap();
+        let mut units = WorldUnits::default();
+        units.apply(vec![WorldUnitCommand::Spawn(unit)], 1.0);
+        let mut store = crate::map_external_units::ExternalUnits::default();
+        let ground = |x: f32, z: f32| resolve_unit_floor(&empty_floor, x, z, floorless);
+        let stage = units.stage(1.0, &|_, _| KindReady::Ready, &ground, &mut store);
+        assert_eq!(stage.drawn, 1);
+        assert_eq!(stage.held.get(&UnitHeld::NoGround), None);
+        assert_eq!(store.get(key).unwrap().pos, crate::unit_ray::feet([100.0, 200.0], 0.0));
+        assert_eq!(units.units(&ground).len(), 1);
+        assert!(units.pose_any(key, 1.0, &ground).is_some());
+
+        // Real floor arrival immediately disables floorless fallback before frame-end updates.
+        let mut arrived = FloorMap::default();
+        arrived.fields.insert("0-0".into(), flat_field(0.0, 0.0, 20.0, 4.5));
+        assert!(!active_floorless_ground(floorless, &arrived));
+        assert_eq!(resolve_unit_floor(&arrived, 5.0, 5.0, true), Some(4.5));
+        assert_eq!(resolve_unit_floor(&arrived, 100.0, 200.0, true), None);
+    }
+
+    #[test]
+    fn floored_world_still_holds_off_floor_monsters_with_no_ground() {
+        let mut floored = FloorMap::default();
+        floored.fields.insert("0-0".into(), flat_field(0.0, 0.0, 20.0, 4.5));
+        let drawn = ["0-0".to_owned()];
+
+        let frame = TerrainFrame::record_with_policy(&floored, &drawn, [5.0, 5.0], 0, true, None, Floorless::Resident);
+        let floorless = next_floorless_ground(false, &frame, false, true, false);
+        assert!(!floorless);
+
+        // Even if focus moves onto an unfloored spot on a floored world, floorless fallback stays off.
+        let off_focus = TerrainFrame::record_with_policy(&floored, &drawn, [80.0, 80.0], 0, true, None, Floorless::Resident);
+        assert!(!off_focus.floorless_ground());
+        assert!(!next_floorless_ground(false, &off_focus, false, false, false));
+        assert!(!next_floorless_ground(false, &off_focus, false, true, false));
+
+        assert_eq!(resolve_unit_floor(&floored, 5.0, 5.0, floorless), Some(4.5));
+        assert_eq!(resolve_unit_floor(&floored, 80.0, 80.0, floorless), None);
+        assert_eq!(resolve_terrain_unit_ground(&frame, 80.0, 80.0, floorless), None);
+        assert_eq!(resolve_terrain_unit_ground(&frame, 80.0, 80.0, true), None);
+
+        let on_floor = sample_unit(11, [5.0, 5.0]);
+        let off_floor = sample_unit(12, [80.0, 80.0]);
+        let off_key = off_floor.key().unwrap();
+        let mut units = WorldUnits::default();
+        units.apply(vec![WorldUnitCommand::Spawn(on_floor), WorldUnitCommand::Spawn(off_floor)], 1.0);
+        let mut store = crate::map_external_units::ExternalUnits::default();
+        let ground = |x: f32, z: f32| resolve_unit_floor(&floored, x, z, floorless);
+        let stage = units.stage(1.0, &|_, _| KindReady::Ready, &ground, &mut store);
+        assert_eq!(stage.drawn, 1);
+        assert_eq!(stage.held.get(&UnitHeld::NoGround), Some(&1));
+        assert_eq!(units.units(&ground).len(), 1);
+        assert!(units.pose_any(off_key, 1.0, &ground).is_none());
     }
 }
 

@@ -468,6 +468,11 @@ impl ServerObjects {
     /// Current root of every instance from the host ground (`WorldFrameHost::ground`). Call once per frame
     /// before the stage site; no ground means no matrix (not drawn, not pickable).
     pub fn resolve_ground(&mut self, ground: &dyn Fn(f32, f32) -> Option<f32>) {
+        self.ground_snap = None;
+        self.resolve_ground_inner(ground);
+    }
+
+    fn resolve_ground_inner(&mut self, ground: &dyn Fn(f32, f32) -> Option<f32>) {
         for p in self.placed.values_mut() {
             p.root = self.kinds.get(&p.kind).and_then(|k| place(&k.def, p.ground_hd, ground));
         }
@@ -479,7 +484,7 @@ impl ServerObjects {
     pub fn resolve_ground_floor(&mut self, floor: &crate::map_viewer::FloorMap) {
         if !pre_object_dirty_on() {
             self.ground_snap = None;
-            return self.resolve_ground(&|x, z| floor.unit_height(x, z));
+            return self.resolve_ground_inner(&|x, z| floor.unit_height(x, z));
         }
         let hosted = crate::unit_ray::on();
         let same = self.ground_snap.as_ref().is_some_and(|(h, snap)| {
@@ -488,7 +493,7 @@ impl ServerObjects {
         if same && self.placed.values().all(|p| p.root.is_some()) {
             return;
         }
-        self.resolve_ground(&|x, z| floor.unit_height(x, z));
+        self.resolve_ground_inner(&|x, z| floor.unit_height(x, z));
         if !same {
             self.ground_snap = Some((hosted, floor.fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect()));
         }
@@ -1340,6 +1345,58 @@ mod tests {
         floor.fields.insert("a".into(), tri());
         set.resolve_ground_floor(&floor);
         assert!(std::sync::Arc::ptr_eq(&set.ground_snap.as_ref().unwrap().1[0].1, &floor.fields["a"]));
+    }
+
+    #[test]
+    fn resolve_ground_invalidates_ground_snapshot_cache() {
+        use crate::map_viewer::{FloorMap, HeightField};
+        let mut floor = FloorMap::default();
+        floor.fields.insert(
+            "a".into(),
+            std::sync::Arc::new(HeightField::from_triangles(vec![[[0., 0., 0.], [40., 0., 0.], [0., 0., 40.]]]).unwrap()),
+        );
+        let def = ObjectDefinition::parse(BANK_DEFINITION, BANK_FIELDS).unwrap();
+        let mut src = Empty(0);
+        let models = ModelInstances::load_layers(&mut src, &[], &[], &Default::default(), &[]).unwrap();
+        let mut set = ServerObjects::new(4);
+        set.kinds.insert(
+            BANK_DEFINITION.to_owned(),
+            Kind {
+                def,
+                part_models: Vec::new(),
+                models,
+                ring: None,
+                worlds: Vec::new(),
+                owners: Vec::new(),
+                staged_ok: false,
+                hidden_doors: hidden_doors::Stage::default(),
+                last_error: None,
+                anim: None,
+                part_paths: Vec::new(),
+                part_mode_layers: Vec::new(),
+                doors: door_anim::Doors::default(),
+                part_timed: Vec::new(),
+                torso_idx: 0,
+                material_tracks: None,
+            },
+        );
+        let off_floor_key = object_key(1, 55).unwrap();
+        set.placed.insert(
+            off_floor_key,
+            Placed { kind: BANK_DEFINITION.to_owned(), ground_hd: [200.0, 200.0], root: None },
+        );
+
+        set.resolve_ground_floor(&floor);
+        assert!(set.ground_snap.is_some());
+        assert!(set.placed[&off_floor_key].root.is_none());
+
+        set.resolve_ground(&|_, _| Some(0.0));
+        assert!(set.ground_snap.is_none());
+        assert!(set.placed[&off_floor_key].root.is_some());
+
+        set.resolve_ground_floor(&floor);
+        assert!(set.ground_snap.is_some());
+        assert!(set.placed[&off_floor_key].root.is_none());
     }
 
     #[test]

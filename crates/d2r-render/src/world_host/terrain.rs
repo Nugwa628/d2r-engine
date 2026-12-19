@@ -34,6 +34,7 @@ pub(super) struct TerrainFrame {
     pub(super) visible_holes: Option<usize>,
     supports_focus: bool,
     resident: bool,
+    floorless_ground: bool,
 }
 
 impl TerrainFrame {
@@ -85,15 +86,16 @@ impl TerrainFrame {
             visible_holes: Some(onscreen_missing),
             supports_focus: false,
             resident: false,
+            floorless_ground: false,
         };
         frame.floors.extend(authored_support);
         frame.supports_focus = frame.ground(focus_xz[0], focus_xz[1]).is_some();
         frame.resident = onscreen_missing == 0 && frame.supports_focus;
         // The resident pieces' floor fixtures (bridge decks) join the cursor ray and the ground
-        if !frame.floors.is_empty() {
+        if !drawn.is_empty() || !frame.floors.is_empty() {
             frame.floors.extend(super::floor_physics::fields(source));
         }
-        frame.floorless(drawn, focus_xz, onscreen_missing, floorless);
+        frame.floorless(source, drawn, focus_xz, onscreen_missing, floorless);
         frame
     }
 
@@ -102,7 +104,7 @@ impl TerrainFrame {
     /// that draws windows and misses none on screen counts as resident even without a floor under the focus, unless
     /// the ground there is still to come ([`Floorless::Awaited`]). A health line names the floorless point.
     /// AUTHORED host policy; `D2R_FLOORLESS_RESIDENT=0` off.
-    fn floorless(&mut self, drawn: &[String], focus_xz: [f32; 2], onscreen_missing: usize, on: Floorless) {
+    fn floorless(&mut self, source: &FloorMap, drawn: &[String], focus_xz: [f32; 2], onscreen_missing: usize, on: Floorless) {
         if self.resident || onscreen_missing != 0 || drawn.is_empty() {
             return;
         }
@@ -123,6 +125,7 @@ impl TerrainFrame {
         }
         if on == Floorless::Resident {
             self.resident = true;
+            self.floorless_ground = with_fixtures.is_none() && source.fields.is_empty() && self.floors.is_empty();
         }
     }
 
@@ -191,6 +194,14 @@ impl TerrainFrame {
 
     pub(super) fn resident(&self) -> bool {
         self.resident
+    }
+
+    pub(super) fn floorless_ground(&self) -> bool {
+        self.floorless_ground
+    }
+
+    pub(super) fn has_no_floors(&self) -> bool {
+        self.floors.is_empty()
     }
 }
 
@@ -302,6 +313,28 @@ mod floorless_tests {
         // The ground under the focus is still to come (its window is in production or not drawn yet): not resident.
         assert!(!rec(0, &keys, Awaited).resident());
         // No floor is invented: the ground and the cursor ray stay empty there.
-        assert_eq!(rec(0, &keys, Resident).ground(off_floor[0], off_floor[1]), None);
+        let off_floor_on_floored_map = rec(0, &keys, Resident);
+        assert_eq!(off_floor_on_floored_map.ground(off_floor[0], off_floor[1]), None);
+        assert!(!off_floor_on_floored_map.floorless_ground());
+        assert!(!TerrainFrame::record_with_policy(&source, &keys, [2., 2.], 0, true, None, Resident).floorless_ground());
+
+        let empty = FloorMap::default();
+        let rec_empty = |missing, drawn: &[String], on| TerrainFrame::record_with_policy(&empty, drawn, off_floor, missing, true, None, on);
+        let floorless_frame = rec_empty(0, &keys, Resident);
+        assert!(floorless_frame.resident());
+        assert!(floorless_frame.floorless_ground());
+        assert_eq!(floorless_frame.ground(off_floor[0], off_floor[1]), None);
+        assert!(!rec_empty(0, &keys, Off).floorless_ground());
+        assert!(!rec_empty(1, &keys, Resident).floorless_ground());
+        assert!(!rec_empty(0, &[], Resident).floorless_ground());
+        assert!(!rec_empty(0, &keys, Awaited).floorless_ground());
+
+        let mut physics_only = FloorMap::default();
+        let fixture = Arc::new(HeightField::from_triangles(vec![[[35., 6., 0.], [45., 6., 0.], [35., 6., 10.]]]).unwrap());
+        physics_only.fields.insert("physics:0".into(), fixture);
+        let on_fixture = TerrainFrame::record_with_policy(&physics_only, &keys, off_floor, 0, true, None, Resident);
+        assert!(on_fixture.resident());
+        assert_eq!(on_fixture.ground(off_floor[0], off_floor[1]), Some(6.));
+        assert!(!on_fixture.floorless_ground());
     }
 }
