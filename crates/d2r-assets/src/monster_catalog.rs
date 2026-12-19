@@ -388,8 +388,8 @@ impl MonsterCatalog {
         let stat_table = read(ITEM_STAT_COST).map(|b| Tsv::parse(&b)).unwrap_or_default();
         let wanted: HashSet<u32> = titles::WANTED_IDS.into_iter().collect();
         let mut title_strings = HashMap::new();
-        let mut parse = |p: &str, b: Vec<u8>| {
-            let (keys, ids) = parse_strings(&b, language, &wanted);
+        let mut parse = |p: &str, b: Vec<u8>, namespaced: bool| {
+            let (keys, ids) = parse_strings(namespaced.then_some(p), &b, language, &wanted);
             for (id, s) in ids {
                 title_strings.entry(id).or_insert(s);
             }
@@ -398,11 +398,11 @@ impl MonsterCatalog {
         // The namespaced files come first, last file first: a key's first hit is then the file that wins.
         let namespaced = files.namespaced_strings();
         let overlay: Vec<(String, HashMap<String, String>)> =
-            namespaced.iter().rev().filter_map(|p| read(p).map(|b| parse(p, b))).collect();
+            namespaced.iter().rev().filter_map(|p| read(p).map(|b| parse(p, b, true))).collect();
         let strings: Vec<(String, HashMap<String, String>)> =
-            overlay.into_iter().chain(STRING_FILES.iter().filter_map(|p| read(p).map(|b| parse(p, b)))).collect();
+            overlay.into_iter().chain(STRING_FILES.iter().filter_map(|p| read(p).map(|b| parse(p, b, false)))).collect();
         let title_files: Vec<(String, HashMap<String, String>)> =
-            titles::TITLE_STRING_FILES.iter().filter_map(|p| read(p).map(|b| parse(p, b))).collect();
+            titles::TITLE_STRING_FILES.iter().filter_map(|p| read(p).map(|b| parse(p, b, false))).collect();
         let affixes = [titles::UNIQUE_PREFIX, titles::UNIQUE_SUFFIX, titles::UNIQUE_APPELLATION].map(|p| read(p).map(|b| Tsv::parse(&b)));
 
         let ms2: HashMap<String, usize> = monstats2
@@ -675,14 +675,21 @@ fn lookup(strings: &[(String, HashMap<String, String>)], key: &str) -> (Option<S
 
 /// String file: `[{ "id": .., "Key": .., "<language>": .. }]`; the first entry of a key (or id) wins. Returns every
 /// key, and the entries whose `id` is in `ids` ([`titles`] reads those strings by classic id).
-fn parse_strings(bytes: &[u8], language: &str, ids: &HashSet<u32>) -> (HashMap<String, String>, HashMap<u32, String>) {
+fn parse_strings(namespaced_path: Option<&str>, bytes: &[u8], language: &str, ids: &HashSet<u32>) -> (HashMap<String, String>, HashMap<u32, String>) {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let (mut out, mut by_id) = (HashMap::new(), HashMap::new());
     let Ok(serde_json::Value::Array(items)) = serde_json::from_slice::<serde_json::Value>(bytes) else { return (out, by_id) };
+    let ns = namespaced_path.and_then(crate::item_catalog::namespaced_string_namespace);
     for item in &items {
-        let Some(s) = item.get(language).and_then(|v| v.as_str()) else { continue };
+        let Some(s) = item.get(language).or_else(|| namespaced_path.and_then(|_| item.get(DEFAULT_LANGUAGE))).and_then(|v| v.as_str()) else {
+            continue;
+        };
         if let Some(k) = item.get("Key").and_then(|v| v.as_str()) {
-            out.entry(k.to_string()).or_insert_with(|| s.to_string());
+            if namespaced_path.is_some() {
+                crate::item_catalog::insert_namespaced_key(&mut out, ns.as_deref(), k, s);
+            } else {
+                out.entry(k.to_string()).or_insert_with(|| s.to_string());
+            }
         }
         if let Some(id) = item.get("id").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok()).filter(|id| ids.contains(id)) {
             by_id.entry(id).or_insert_with(|| s.to_string());
@@ -852,6 +859,26 @@ mod tests {
         assert_eq!(name(&c, 2), (Some("Deckard Cain".into()), Some(STRING_FILES[1].into())), "keys they lack stay retail");
         let bone = c.superunique(0).unwrap();
         assert_eq!((bone.name.as_deref(), bone.name_file.as_deref()), (Some("Breaker Z"), Some(z)));
+    }
+
+    #[test]
+    fn namespaced_monster_keys_and_d2r_overrides_resolve() {
+        let mut f = fake();
+        let monstats = "\u{feff}Id\t*hcIdx\tBaseId\tNextInClass\tNameStr\tMonStatsEx\tCode\tenabled\r\n\
+            skeleton1\t0\tskeleton1\t\tSkeleton\tskeleton1\tSK\t1\r\n\
+            custom1\t1\tcustom1\t\tcustompack:MonsterKey\tcustom1\tSK\t1\r\n";
+        f.files.insert(MONSTATS, monstats.as_bytes().to_vec());
+        let pack = "data/local/lng/strings/custompack/pack.json";
+        let overrides = "data/local/lng/strings/custompack/overrides.json";
+        f.files.insert(pack, br#"[{"Key":"MonsterKey","enUS":"Custom Fiend"}]"#.to_vec());
+        f.files.insert(overrides, br#"[{"Key":"d2r:Skeleton","enUS":"Risen Bone"},{"Key":"D2R:Bonebreak","enUS":"Bone Shatterer"}]"#.to_vec());
+        let c = MonsterCatalog::load(&f, DEFAULT_LANGUAGE);
+        let skel = c.resolve_wire(0).unwrap();
+        assert_eq!((skel.name.as_deref(), skel.name_file.as_deref()), (Some("Risen Bone"), Some(overrides)));
+        let custom = c.resolve_wire(1).unwrap();
+        assert_eq!((custom.name.as_deref(), custom.name_file.as_deref()), (Some("Custom Fiend"), Some(pack)));
+        let bone = c.superunique(0).unwrap();
+        assert_eq!((bone.name.as_deref(), bone.name_file.as_deref()), (Some("Bone Shatterer"), Some(overrides)));
     }
 
     #[test]

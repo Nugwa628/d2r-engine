@@ -316,28 +316,12 @@ impl SkillNames {
 
     pub fn load_from_files(files: &dyn crate::assets::Files) -> Result<Self, String> {
         let text = |p: &str| files.read(p).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| format!("{p}: {e}"));
-        let mut strings = HashMap::new();
-        for rel in files.namespaced_strings().iter().rev() {
-            if let Ok(raw) = text(rel)
-                && let Ok(extra) = strings_en(&raw)
-            {
-                let ns = rel
-                    .strip_prefix(d2r_assets::item_catalog::NAMESPACED_STRINGS)
-                    .and_then(|rest| rest.split_once('/'))
-                    .and_then(|(ns, file)| (!ns.is_empty() && !file.contains('/')).then_some(ns));
-                for (k, v) in extra {
-                    if let Some(ns) = ns {
-                        strings.entry(format!("{ns}:{k}")).or_insert_with(|| v.clone());
-                    }
-                    strings.entry(k).or_insert(v);
-                }
+        let mut strings = strings_en(&text(ITEM_MODIFIERS)?).map_err(|e| format!("{ITEM_MODIFIERS}: {e}"))?;
+        strings.extend(strings_en(&text(SKILL_STRINGS)?).map_err(|e| format!("{SKILL_STRINGS}: {e}"))?);
+        for rel in files.namespaced_strings() {
+            if let Ok(bytes) = files.read(&rel) {
+                d2r_assets::item_catalog::insert_namespaced_strings(&mut strings, &rel, &bytes, d2r_assets::item_catalog::DEFAULT_LANGUAGE);
             }
-        }
-        for (k, v) in strings_en(&text(SKILL_STRINGS)?).map_err(|e| format!("{SKILL_STRINGS}: {e}"))? {
-            strings.entry(k).or_insert(v);
-        }
-        for (k, v) in strings_en(&text(ITEM_MODIFIERS)?).map_err(|e| format!("{ITEM_MODIFIERS}: {e}"))? {
-            strings.entry(k).or_insert(v);
         }
         Self::parse(&text(SKILLS)?, &text(SKILLDESC)?, &text(PLAYERCLASS)?, &text(CHARSTATS)?, &strings)
     }
@@ -846,7 +830,7 @@ fn group_line(text: &StatText, members: &[u16], value: i64) -> Result<String, Wh
     }
 }
 
-fn format_classic(func: u8, desc_val: Option<u8>, tmpl: &str, value: i32) -> Option<String> {
+fn format_scalar_classic(func: u8, desc_val: Option<u8>, tmpl: &str, value: i32) -> Option<String> {
     let val = match func {
         1 => format!("{value:+}"),
         2 => format!("{value}%"),
@@ -869,7 +853,7 @@ fn format_classic_or_printf(func: u8, desc_val: Option<u8>, tmpl: &str, value: i
         let shown = if matches!(func, 20 | 21) { value.saturating_neg() } else { value };
         format_value(tmpl, shown)
     } else {
-        format_classic(func, desc_val, tmpl, value)
+        format_scalar_classic(func, desc_val, tmpl, value)
     }
 }
 
@@ -877,7 +861,7 @@ fn format_descfunc_5(desc_val: Option<u8>, tmpl: &str, pct: i32) -> Option<Strin
     if tmpl.contains('%') {
         format_value(tmpl, pct)
     } else {
-        format_classic(2, desc_val, tmpl, pct)
+        format_scalar_classic(2, desc_val, tmpl, pct)
     }
 }
 
@@ -1908,6 +1892,39 @@ item_howl\t112\t\t\t\t\t10\t5\t2\tPlainFlee\tPlainFlee\t\t\t\t\t\t
                 ("+2 to Arcane Surge (Sorceress Only)".to_string(), Tint::Magic),
             ]
         );
+    }
+
+    #[test]
+    fn skill_names_load_from_files_applies_d2r_prefix_overrides() {
+        struct MemFiles {
+            files: HashMap<&'static str, Vec<u8>>,
+            namespaced: Vec<String>,
+        }
+        impl crate::assets::Files for MemFiles {
+            fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+                self.files.get(path).cloned().ok_or_else(|| format!("missing {path}"))
+            }
+            fn namespaced_strings(&self) -> Vec<String> {
+                self.namespaced.clone()
+            }
+        }
+
+        let overrides = "data/local/lng/strings/custompack/overrides.json";
+        let files = MemFiles {
+            files: HashMap::from([
+                (ITEM_MODIFIERS, br#"[{"Key":"SorOnly","enUS":"(Sorceress Only)"}]"#.to_vec()),
+                (SKILL_STRINGS, br#"[{"Key":"SkTeleport","enUS":"Teleport"}]"#.to_vec()),
+                (overrides, br#"[{"Key":"d2r:SkTeleport","enUS":"Blink"},{"Key":"D2R:SorOnly","enUS":"(Mage Only)"}]"#.to_vec()),
+                (SKILLS, b"skill\t*Id\tcharclass\tskilldesc\nTeleport\t54\tsor\tteleport\n".to_vec()),
+                (SKILLDESC, b"skilldesc\tstr name\nteleport\tSkTeleport\n".to_vec()),
+                (PLAYERCLASS, b"Player Class\tCode\nSorceress\tsor\n".to_vec()),
+                (CHARSTATS, b"class\tStrAllSkills\tStrSkillTab1\tStrSkillTab2\tStrSkillTab3\tStrClassOnly\nSorceress\t\t\t\t\tSorOnly\n".to_vec()),
+            ]),
+            namespaced: vec![overrides.to_string()],
+        };
+        let names = SkillNames::load_from_files(&files).unwrap();
+        assert_eq!(names.skill(54).and_then(|s| s.name.as_deref()), Some("Blink"));
+        assert_eq!(names.class(0).and_then(|c| c.only.as_deref()), Some("(Mage Only)"));
     }
 
     #[test]

@@ -885,6 +885,41 @@ pub fn namespaced_string_files<'a>(paths: impl IntoIterator<Item = &'a str>) -> 
     files
 }
 
+/// Extracts the lower-case `<namespace>` from `data/local/lng/strings/<namespace>/<file>.json`.
+pub(crate) fn namespaced_string_namespace(path: &str) -> Option<String> {
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    let rest = normalized.strip_prefix(NAMESPACED_STRINGS)?;
+    let (ns, file) = rest.split_once('/')?;
+    (!ns.is_empty() && !file.contains('/') && !file.is_empty()).then(|| ns.to_string())
+}
+
+/// Strips an ASCII case-insensitive `d2r:` override prefix when a non-empty vanilla key follows.
+pub(crate) fn strip_d2r_prefix(key: &str) -> Option<&str> {
+    let (prefix, rest) = key.split_once(':')?;
+    (prefix.eq_ignore_ascii_case("d2r") && !rest.is_empty()).then_some(rest)
+}
+
+/// Inserts a single namespaced record into a per-file map (first occurrence in the file wins).
+pub(crate) fn insert_namespaced_key(dst: &mut HashMap<String, String>, ns: Option<&str>, key: &str, value: &str) {
+    if let Some(plain) = strip_d2r_prefix(key) {
+        dst.entry(plain.to_string()).or_insert_with(|| value.to_string());
+        dst.entry(key.to_string()).or_insert_with(|| value.to_string());
+    } else {
+        dst.entry(key.to_string()).or_insert_with(|| value.to_string());
+        if !key.contains(':')
+            && let Some(ns) = ns
+        {
+            dst.entry(format!("{ns}:{key}")).or_insert_with(|| value.to_string());
+        }
+    }
+}
+
+/// Parses a namespaced mod string JSON file and overlays its keys onto `dst`, overwriting existing entries.
+pub fn insert_namespaced_strings(dst: &mut HashMap<String, String>, path: &str, bytes: &[u8], language: &str) {
+    let (entries, _) = parse_namespaced_strings(path, bytes, language);
+    dst.extend(entries);
+}
+
 /// The namespaced string files the mounted overlays hold (storage keeps metadata folders there); overlays are already merged by priority.
 pub fn overlay_string_files(files: &crate::gamefiles::GameFiles) -> Vec<String> {
     if !files.has_overlays() {
@@ -950,14 +985,16 @@ impl ItemCatalog {
         let assets = read(ITEMS_JSON).map(|b| parse_items_json(&b)).unwrap_or_default();
         let unique_assets = read(UNIQUES_JSON).map(|b| parse_tier_json(&b)).unwrap_or_default();
         let set_assets = read(SETS_JSON).map(|b| parse_tier_json(&b)).unwrap_or_default();
-        // The namespaced files come first, last file first: a key's first hit is then the file that wins.
+        // Namespaced mod files come first (last sorted file wins), then retail string tables.
         let (strings, string_ids): (Vec<HashMap<String, String>>, Vec<HashMap<String, u32>>) = files
             .namespaced_strings()
             .iter()
             .rev()
-            .map(String::as_str)
-            .chain(STRING_FILES)
-            .filter_map(|p| read(p).map(|b| parse_strings(&b, language)))
+            .map(|p| (p.as_str(), true))
+            .chain(STRING_FILES.into_iter().map(|p| (p, false)))
+            .filter_map(|(p, namespaced)| {
+                read(p).map(|b| if namespaced { parse_namespaced_strings(p, &b, language) } else { parse_strings(&b, language) })
+            })
             .unzip();
         let lookup = |key: &str| strings.iter().find_map(|s| s.get(key).cloned());
         let gem_letters: HashMap<ItemCode, String> = read(GEMS)
@@ -2048,6 +2085,35 @@ fn fill_format(format: &str, args: &[&str]) -> Option<String> {
     Some(out)
 }
 
+fn parse_namespaced_strings(path: &str, bytes: &[u8], language: &str) -> (HashMap<String, String>, HashMap<String, u32>) {
+    let mut out = HashMap::new();
+    let mut ids = HashMap::new();
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else { return (out, ids) };
+    let ns = namespaced_string_namespace(path);
+    for e in v.as_array().into_iter().flatten() {
+        let Some(k) = e.get("Key").and_then(|x| x.as_str()) else { continue };
+        if let Some(id) = e.get("id").and_then(|x| x.as_u64()).and_then(|x| u32::try_from(x).ok()) {
+            if let Some(plain) = strip_d2r_prefix(k) {
+                ids.entry(plain.to_string()).or_insert(id);
+                ids.entry(k.to_string()).or_insert(id);
+            } else {
+                ids.entry(k.to_string()).or_insert(id);
+                if !k.contains(':')
+                    && let Some(ns) = ns.as_deref()
+                {
+                    ids.entry(format!("{ns}:{k}")).or_insert(id);
+                }
+            }
+        }
+        let s = e.get(language).or_else(|| e.get(DEFAULT_LANGUAGE)).and_then(|x| x.as_str());
+        if let Some(s) = s {
+            insert_namespaced_key(&mut out, ns.as_deref(), k, s);
+        }
+    }
+    (out, ids)
+}
+
 /// String table: `Key` -> `language` (falls back to `enUS` for an entry without the language field), and
 /// `Key` -> numeric `id` (the string index; first entry of a key wins for both).
 fn parse_strings(bytes: &[u8], language: &str) -> (HashMap<String, String>, HashMap<String, u32>) {
@@ -2716,6 +2782,51 @@ mod tests {
         assert_eq!(retail.runeword(20507).and_then(|r| r.display_name.as_deref()), Some("Ancients' Pledge"));
         let german = ItemCatalog::load(&f, "deDE");
         assert_eq!(german.magic_affix(1).and_then(|e| e.display_name.clone()).as_deref(), Some("nur deutsch"));
+    }
+
+    #[test]
+    fn namespaced_pack_keys_bare_gem_letters_and_d2r_overrides_resolve() {
+        let mut f = fixture();
+        f.files.insert(
+            WEAPONS,
+            "name\ttype\tcode\tnamestr\tinvwidth\tinvheight\tinvfile\n\
+             Dagger\tknif\tdgr\tcustompack:142\t1\t2\tinvdgr\n"
+                .to_string(),
+        );
+        f.files.insert(
+            MISC,
+            "code\tname\tnamestr\thasinv\n\
+             rin\tRing\trin\t0\n\
+             r13\tShael Rune\tr13\t0\n"
+                .to_string(),
+        );
+        f.files.insert(GEMS, "code\tletter\nr13\tSha\n".to_string());
+        f.files.insert(STRING_FILES[0], r#"[{"id":1,"Key":"rin","enUS":"Ring"}]"#.to_string());
+        f.files.insert(
+            "data/local/lng/strings/custompack/pack.json",
+            r#"[{"Key":"142","enUS":"Dagger (1)"},{"Key":"142","enUS":"Dagger Duplicate"}]"#.to_string(),
+        );
+        f.files.insert(
+            "data/local/lng/strings/custompack/overrides.json",
+            r#"[{"Key":"d2r:rin","enUS":"Custom Ring"}]"#.to_string(),
+        );
+        f.files.insert(
+            "data/local/lng/strings/otherpack/runes.json",
+            r#"[{"Key":"Sha","enUS":"Shael"}]"#.to_string(),
+        );
+        let cat = ItemCatalog::load(&f, DEFAULT_LANGUAGE);
+        assert_eq!(cat.resolve(&code("dgr")).unwrap().display_name.as_deref(), Some("Dagger (1)"));
+        assert_eq!(cat.resolve(&code("r13")).unwrap().rune_letter.as_deref(), Some("Shael"));
+        assert_eq!(cat.resolve(&code("rin")).unwrap().display_name.as_deref(), Some("Custom Ring"));
+
+        let mut map = HashMap::from([("rin".to_string(), "Ring".to_string())]);
+        insert_namespaced_strings(
+            &mut map,
+            "data/local/lng/strings/custompack/overrides.json",
+            br#"[{"Key":"D2R:rin","enUS":"Upper Override"}]"#,
+            DEFAULT_LANGUAGE,
+        );
+        assert_eq!(map.get("rin").map(String::as_str), Some("Upper Override"));
     }
 
     /// Live parity with the server order; needs `D2R_GAME_FILES` and `D2R_MOD_DIR`.

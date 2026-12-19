@@ -529,18 +529,18 @@ fn parse_faces(bytes: Vec<Result<Vec<u8>, String>>, names: &[String; Face::COUNT
     Some(out)
 }
 
-/// The strings of the namespaced mod files (last file first), then [`STRING_TABLES`]; the first hit of a key wins.
+/// Loads vanilla [`STRING_TABLES`], overlays namespaced mod strings (later file wins), then fills missing [`STRING_KEYS`].
 pub(crate) fn load_strings(files: &dyn Files) -> HashMap<String, String> {
     let mut strings = HashMap::new();
-    let namespaced = files.namespaced_strings();
-    for t in namespaced.iter().rev().map(String::as_str).chain(STRING_TABLES) {
+    for t in STRING_TABLES {
         match files.read(t) {
-            Ok(b) => {
-                add_strings(&mut strings, &b);
-                if let Some(ns) = namespace_of(t) {
-                    add_namespaced_strings(&mut strings, ns, &b);
-                }
-            }
+            Ok(b) => add_strings(&mut strings, &b),
+            Err(e) => eprintln!("906 ui WARNING string table {t}: {e}"),
+        }
+    }
+    for t in files.namespaced_strings() {
+        match files.read(&t) {
+            Ok(b) => d2r_assets::item_catalog::insert_namespaced_strings(&mut strings, &t, &b, d2r_assets::item_catalog::DEFAULT_LANGUAGE),
             Err(e) => eprintln!("906 ui WARNING string table {t}: {e}"),
         }
     }
@@ -561,24 +561,6 @@ pub(crate) fn load_strings(files: &dyn Files) -> HashMap<String, String> {
         }
     }
     strings
-}
-
-/// The lower-case `<namespace>` of a `data/local/lng/strings/<namespace>/<file>.json` path.
-fn namespace_of(path: &str) -> Option<&str> {
-    let rest = path.strip_prefix(d2r_assets::item_catalog::NAMESPACED_STRINGS)?;
-    let (ns, file) = rest.split_once('/')?;
-    (!ns.is_empty() && !file.contains('/')).then_some(ns)
-}
-
-/// Adds the `<namespace>:<Key>` form of every pair of a namespaced table; a form already in `strings` stays, as does the first entry of a key.
-fn add_namespaced_strings(strings: &mut HashMap<String, String>, namespace: &str, bytes: &[u8]) {
-    if let Ok(Value::Array(rows)) = serde_json::from_slice::<Value>(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)) {
-        for r in rows {
-            if let (Some(k), Some(v)) = (r.get("Key").and_then(Value::as_str), r.get("enUS").and_then(Value::as_str)) {
-                strings.entry(format!("{namespace}:{k}")).or_insert_with(|| v.to_string());
-            }
-        }
-    }
 }
 
 /// The `Key` -> `enUS` pairs of a string table. A key already in `strings` stays, as does the first entry of a key.
@@ -1438,6 +1420,23 @@ mod tests {
         let assets = Assets::synthetic(Profile::default(), Vec::new(), strings);
         assert_eq!(assets.text_unhooked("@custom_ns:MenuCredit"), "Credits Z");
         assert_eq!(assets.text_unhooked("@d2r:OptionsHD"), "Options");
+    }
+
+    #[test]
+    fn namespaced_d2r_prefix_overrides_vanilla_ui_strings() {
+        let mut files = retail();
+        files.0.insert(
+            "data/local/lng/strings/custom_ns/overrides.json",
+            table(&[("d2r:AdvancedUI", "Custom Interface"), ("D2R:hax", "Custom Axe"), ("d2r:ItemStats1j", "plus")]),
+        );
+        let strings = load_strings(&files);
+        assert_eq!(strings.get("AdvancedUI").map(String::as_str), Some("Custom Interface"));
+        assert_eq!(strings.get("hax").map(String::as_str), Some("Custom Axe"));
+        assert_eq!(strings.get("ItemStats1j").map(String::as_str), Some("plus"));
+        let assets = Assets::synthetic(Profile::default(), Vec::new(), strings);
+        assert_eq!(assets.text_unhooked("@AdvancedUI"), "Custom Interface");
+        assert_eq!(assets.text_unhooked("@d2r:AdvancedUI"), "Custom Interface");
+        assert_eq!(assets.text_unhooked("@D2R:hax"), "Custom Axe");
     }
 
     #[test]
