@@ -147,6 +147,11 @@ pub fn cast_lights_enabled() -> bool {
     std::env::var("D2R_CAST_LIGHT").map_or(true, |v| v != "0")
 }
 
+/// Cast entry cache-key token for `PackOptions::light_receiver`.
+pub fn pack_params() -> &'static str {
+    " light-receiver1"
+}
+
 /// GeometryLight renderers per program key, resolved once per process (an error is printed once
 /// and the program stays unlit: WITHHELD).
 static RENDERERS: std::sync::Mutex<std::collections::BTreeMap<String, Option<std::sync::Arc<Vec<LightRenderer>>>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
@@ -170,6 +175,21 @@ pub fn cached_renderers(key: &str, effect: &NativeEffect) -> Option<std::sync::A
     };
     g.insert(key.to_string(), v.clone());
     v
+}
+
+/// Whether a cast's `GeometryLight` renderer still has a live emitting particle.
+pub(crate) fn live(key: &str, effect: &NativeEffect, inst: &EffectInstance) -> bool {
+    if !cast_lights_enabled() {
+        return false;
+    }
+    let Some(renderers) = cached_renderers(key, effect) else {
+        return false;
+    };
+    if renderers.is_empty() {
+        return false;
+    }
+    const ID: M4 = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+    light_samples(inst, &effect.plans, &renderers, &ID).iter().any(|s| s.record().is_some())
 }
 
 /// Per frame: the live particle lights of the shown skill casts become map point lights labelled

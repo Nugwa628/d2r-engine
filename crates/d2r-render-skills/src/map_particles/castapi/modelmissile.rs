@@ -333,12 +333,10 @@ pub fn has_pending_or_active() -> bool {
 #[cfg(test)]
 pub(crate) fn clear_for_test() {
     let mut q = PENDING_MOTION.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     q.clear();
     HAS_PENDING_MOTION.store(false, Ordering::Release);
-    drop(q);
-    if let Ok(mut g) = STATE.lock() {
-        *g = None;
-    }
+    *g = None;
     HAS_ACTIVE_FLIGHTS.store(false, Ordering::Release);
 }
 
@@ -466,12 +464,14 @@ pub fn tick(now: f64) {
     if !modelmissile_on() {
         return;
     }
-    let queued = {
-        let mut q = PENDING_MOTION.lock().unwrap_or_else(|e| e.into_inner());
-        HAS_PENDING_MOTION.store(false, Ordering::Release);
-        std::mem::take(&mut *q)
-    };
+    let mut q = PENDING_MOTION.lock().unwrap_or_else(|e| e.into_inner());
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let queued = std::mem::take(&mut *q);
+    if !queued.is_empty() {
+        HAS_ACTIVE_FLIGHTS.store(true, Ordering::Release);
+    }
+    HAS_PENDING_MOTION.store(false, Ordering::Release);
+    drop(q);
     let st = guard.get_or_insert_with(State::default);
     for q in queued {
         push(
@@ -655,10 +655,7 @@ mod tests {
     #[test]
     fn queue_motion_launch_respects_delay_acceleration_scale_zero_dir_and_expiry() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = drain_queued();
-        if let Ok(mut g) = STATE.lock() {
-            *g = None;
-        }
+        clear_for_test();
         let mut r = row();
         r.missile = "MotionTestBolt".into();
         r.model = "data/hd/missiles/motion_test/bolt.model".into();
@@ -728,10 +725,7 @@ mod tests {
     #[test]
     fn effect_motion_early_stop_prunes_on_exact_frame_with_zero_lag() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = drain_queued();
-        if let Ok(mut g) = STATE.lock() {
-            *g = None;
-        }
+        clear_for_test();
         let mut r = row();
         r.missile = "EarlyStopBolt".into();
         r.model = "data/hd/missiles/early_stop/bolt.model".into();

@@ -1610,7 +1610,7 @@ impl d2r_assets::prepared::Preparer for CastSorc {
         let hammer_body = format!("{hammer_body}{}{}", super::castapi::druid::armageddon_fall_params(), super::castapi::druid::soft_billboard_params());
         let meditation = if crate::classfx::on() { " meditation-original-lit-atlas" } else { "" };
         let shape = d2r_particles::pvm::bind::shape_frame_tag(); // shape_frame (empty in the default frame)
-        let shape = format!("{shape}{}{}", crate::prepared::packaging::flight_host_tag(), crate::prepared::packaging::pvm_params()) + &crate::prepared::packaging::pack_rev_tag() + super::liquid::pack_params(); // liquid HOOK (token) // paladin packrev HOOK
+        let shape = format!("{shape}{}{}", crate::prepared::packaging::flight_host_tag(), crate::prepared::packaging::pvm_params()) + &crate::prepared::packaging::pack_rev_tag() + super::liquid::pack_params() + crate::map_particle_lights::pack_params(); // liquid HOOK (token) // paladin packrev HOOK
         let shape = shape + super::castapi::andariel::params() + super::castapi::boss_deaths::params(); // Boss death control & missile pack programs
         #[cfg(feature = "map-viewer")]
         let shape = format!("{shape}{}{}", crate::footprint::params(), crate::itemstate::params()); // clientgrass HOOK (footprint); clientgrass HOOK (itemstate) // prep HOOK host_flight (empty when on); packkey: shape-v29 / update-context (empty by default)
@@ -4333,7 +4333,8 @@ impl CastFx {
         let liquid = drawn == 0 && t > self.range_s && super::liquid::live(&self.key, &self.inst);
         // A live routed decal particle keeps the cast shown (decals are not packed records).
         let decal = drawn == 0 && t > self.range_s && !liquid && super::cast_decals::live(&self.key, &self.effect, &self.inst);
-        if t > self.range_s && ((drawn == 0 && !liquid && !decal) || t > self.range_s + AFTER_RANGE_CAP_S) {
+        let light = drawn == 0 && t > self.range_s && !liquid && !decal && self.light && crate::map_particle_lights::live(&self.key, &self.effect, &self.inst);
+        if t > self.range_s && ((drawn == 0 && !liquid && !decal && !light) || t > self.range_s + AFTER_RANGE_CAP_S) {
             self.report.finished = true;
             self.frames.clear();
         }
@@ -4344,8 +4345,7 @@ impl CastFx {
     /// is shown: (program key, bound effect, instance, draw world = translate(anchor)). None
     /// before the first step and once finished or hidden (the light goes with the missile).
     pub fn light_input(&self) -> Option<(&str, &NativeEffect, &EffectInstance, M4)> {
-        let shown = !self.frames.is_empty() || (self.effect.configs.is_empty() && self.report.live_ticks > 0);
-        (self.light && !self.report.finished && !self.turn_hidden() && shown)
+        (self.light && !self.report.finished && self.report.live_ticks > 0 && !self.turn_hidden())
             .then(|| (self.key.as_str(), &*self.effect, &self.inst, translate(self.light_anchor())))
     }
 
@@ -6639,6 +6639,207 @@ mod tests {
         fx.step_at(&id, 10.12).unwrap();
         assert!(fx.report.finished);
         assert!(fx.light_input().is_none());
+    }
+
+    #[test]
+    fn geometry_light_only_cast_stays_alive_past_range_until_light_dies_or_cap() {
+        use d2r_particles::pvm::{
+            EffectProgram,
+            asset::{Field, Model, Object},
+            bind::{LayerProgram, Renderer, RendererInput},
+            vm::Rv,
+        };
+
+        fn link_array(ids: &[u32]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(4 + ids.len() * 4);
+            out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+            for id in ids {
+                out.extend_from_slice(&id.to_le_bytes());
+            }
+            out
+        }
+
+        fn const_field(uid: u32, slot: u32, storage_size: u32, field_type: u32) -> Object {
+            Object {
+                uid,
+                kind: "CLayerCompileCacheField".into(),
+                fields: vec![
+                    Field::new("FieldNameID", "uint", &0u32.to_le_bytes(), "", Vec::new()),
+                    Field::new("FieldFlags", "uint", &4u32.to_le_bytes(), "", Vec::new()),
+                    Field::new("FieldConstantSlot", "uint", &slot.to_le_bytes(), "", Vec::new()),
+                    Field::new("FieldStorageSize", "uint", &storage_size.to_le_bytes(), "", Vec::new()),
+                    Field::new("FieldType", "uint", &field_type.to_le_bytes(), "", Vec::new()),
+                ],
+            }
+        }
+
+        let mut const_data = Vec::with_capacity(4 + 4 * 32);
+        const_data.extend_from_slice(&((4 * 32) as u32).to_le_bytes());
+        for w in [0.0f32, 2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0] {
+            const_data.extend_from_slice(&w.to_bits().to_le_bytes());
+        }
+        for w in [1.0f32, 0.5, 0.25, 1.0, 1.0, 0.5, 0.25, 1.0] {
+            const_data.extend_from_slice(&w.to_bits().to_le_bytes());
+        }
+        for _ in 0..8 {
+            const_data.extend_from_slice(&5000.0f32.to_bits().to_le_bytes());
+        }
+        for _ in 0..8 {
+            const_data.extend_from_slice(&20.0f32.to_bits().to_le_bytes());
+        }
+
+        let mut program = EffectProgram::from_layers_and_model(
+            vec![LayerProgram {
+                id: 0,
+                source_uid: "$00000001".into(),
+                external_count: 1,
+                inv_life_slot: Some(0),
+                renderers: vec![Renderer {
+                    class: 0,
+                    inputs: vec![
+                        RendererInput { semantic: 0, storage: 0, name: String::new() },
+                        RendererInput { semantic: 100, storage: 1, name: "Light.Color".into() },
+                        RendererInput { semantic: 101, storage: 2, name: "Light.Power".into() },
+                        RendererInput { semantic: 102, storage: 3, name: "LightAttenuation.Range".into() },
+                    ],
+                    model: None,
+                }],
+                ..LayerProgram::default()
+            }],
+            Model {
+                version: (2, 9, 5),
+                revision: 8000,
+                objects: vec![
+                    Object {
+                        uid: 1,
+                        kind: "CLayerCompileCache".into(),
+                        fields: vec![
+                            Field::new("Renderers", "link[]", &link_array(&[2]), "", Vec::new()),
+                            Field::new("Fields", "link[]", &link_array(&[6, 7, 8, 9]), "", Vec::new()),
+                            Field::new("ConstantData", "uint[]", &const_data, "", Vec::new()),
+                        ],
+                    },
+                    Object {
+                        uid: 2,
+                        kind: "CLayerCompileCacheRenderer".into(),
+                        fields: vec![
+                            Field::new("FeatureSetPath", "string", &[], "vfx/materials/Diablo_Light.pkma", Vec::new()),
+                            Field::new("RendererClass", "uint", &0u32.to_le_bytes(), "", Vec::new()),
+                            Field::new("Properties", "link[]", &link_array(&[3, 4, 5]), "", Vec::new()),
+                        ],
+                    },
+                    Object {
+                        uid: 3,
+                        kind: "CLayerCompileCacheRendererProperty".into(),
+                        fields: vec![
+                            Field::new("PropertyName", "string", &[], "GeometryLight", Vec::new()),
+                            Field::new("PropertyValueNumeric", "uint", &1u32.to_le_bytes(), "", Vec::new()),
+                        ],
+                    },
+                    Object {
+                        uid: 4,
+                        kind: "CLayerCompileCacheRendererProperty".into(),
+                        fields: vec![
+                            Field::new("PropertyName", "string", &[], "Decal", Vec::new()),
+                            Field::new("PropertyValueNumeric", "uint", &0u32.to_le_bytes(), "", Vec::new()),
+                        ],
+                    },
+                    Object {
+                        uid: 5,
+                        kind: "CLayerCompileCacheRendererProperty".into(),
+                        fields: vec![
+                            Field::new("PropertyName", "string", &[], "LightAttenuation.AttenuationSteepness", Vec::new()),
+                            Field::new("PropertyValueNumeric", "uint", &0.2f32.to_bits().to_le_bytes(), "", Vec::new()),
+                        ],
+                    },
+                    const_field(6, 0, 16, 34),
+                    const_field(7, 1, 16, 34),
+                    const_field(8, 2, 4, 31),
+                    const_field(9, 3, 4, 31),
+                ],
+            },
+        );
+        program.child_rsm = Some(1);
+        let program = Arc::new(program);
+        let key = "data/hd/vfx/particles/test/fx_geometry_light_tail.particles".to_string();
+        let pe = Arc::new(ParticleEffect {
+            key: key.clone(),
+            bundle: PathBuf::from("direct/cast/bundles/fx-test-geom-light"),
+            duration: 10.0,
+            bounds: [-5.0, -5.0, -5.0, 5.0, 5.0, 5.0],
+            records: Vec::new(),
+            geometry: Vec::new(),
+            textures: Vec::new(),
+            atlas_tiles: Vec::new(),
+            direct_pvm: Some(Arc::new(super::DirectEffect {
+                legacy: PathBuf::new(),
+                program,
+                templates: Vec::new(),
+            })),
+        });
+        let native = Arc::new(NativeEffect::load(Path::new("."), pe).unwrap());
+        let make_fx = |light: bool| {
+            let unit = super::castapi::EffectUnit {
+                missile: None,
+                program: key.clone(),
+                label: "geom_light_tail_test".into(),
+                anchor: [2.0, 0.0, 3.0],
+                offset: [0.0, 1.0, 0.0],
+                motion: Arc::new(super::castapi::Fixed { dir: [0.0, 0.0, 1.0] }),
+                life_s: 0.1,
+                delay_s: 0.0,
+                missile_frames: None,
+                track: None,
+                running_for_life: true,
+                light,
+                host_ints: Vec::new(),
+                hide_at_end: false,
+                seed: None,
+                policies: Vec::new(),
+                model_missile: false,
+            };
+            let release = Release { time: 0.0, bone: String::new(), offset: [0.0; 3] };
+            CastFx::from_bound_unit(native.clone(), unit, &release, None, 0, 1, false).unwrap()
+        };
+        let id: M4 = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+        let step_to = |fx: &mut CastFx, start: f64, target_age: f64| {
+            let mut age = 0.05;
+            while age < target_age {
+                fx.step_at(&id, start + age).unwrap();
+                age += 0.05;
+            }
+            fx.step_at(&id, start + target_age).unwrap();
+        };
+
+        let mut fx = make_fx(true);
+        fx.step_at(&id, 10.0).unwrap();
+        fx.inst.pools[0].particles[0].life_ratio = 0.0;
+        fx.inst.pools[0].ext[0] = Rv::scalar(1.0 / 0.5);
+        step_to(&mut fx, 10.0, 0.25);
+        assert!(!fx.report.finished, "live GeometryLight particle keeps cast alive past range_s");
+        assert!(fx.light_input().is_some());
+        step_to(&mut fx, 10.0, 0.65);
+        assert!(fx.report.finished, "cast finishes once GeometryLight particle dies");
+        assert!(fx.light_input().is_none());
+
+        let mut capped = make_fx(true);
+        capped.step_at(&id, 20.0).unwrap();
+        capped.inst.pools[0].particles[0].life_ratio = 0.0;
+        capped.inst.pools[0].ext[0] = Rv::scalar(0.01);
+        step_to(&mut capped, 20.0, 2.0);
+        assert!(!capped.report.finished, "long-lived GeometryLight stays alive before AFTER_RANGE_CAP_S");
+        step_to(&mut capped, 20.0, f64::from(0.1 + AFTER_RANGE_CAP_S + 0.1));
+        assert!(capped.report.finished, "AFTER_RANGE_CAP_S still caps long-lived GeometryLight casts");
+
+        let mut unlit = make_fx(false);
+        unlit.step_at(&id, 30.0).unwrap();
+        unlit.inst.pools[0].particles[0].life_ratio = 0.0;
+        unlit.inst.pools[0].ext[0] = Rv::scalar(0.01);
+        step_to(&mut unlit, 30.0, 0.2);
+        assert!(unlit.report.finished, "self.light=false does not extend cast lifetime past range_s");
+
+        let params = String::from_utf8(d2r_assets::prepared::Preparer::params(&CastSorc(vec![36]))).unwrap();
+        assert!(params.contains(crate::map_particle_lights::pack_params()), "{params}");
     }
 
     fn repo() -> PathBuf {
