@@ -95,6 +95,48 @@ pub(crate) fn resolve(
     Ok(picks)
 }
 
+pub(crate) fn overlay_norm_key(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    let mut out = String::with_capacity(lower.len() + 2);
+    let mut prev: Option<char> = None;
+    for ch in lower.chars() {
+        if ch.is_ascii_digit() && prev.is_some_and(|p| !p.is_ascii_digit() && p != '_') {
+            out.push('_');
+        }
+        out.push(ch);
+        prev = Some(ch);
+    }
+    out
+}
+
+pub(crate) fn load_overlay_json(
+    read: super::cast::Read,
+    folder: &str,
+    overlay: &str,
+) -> Result<(String, Value), String> {
+    let ch = folder.trim().to_ascii_lowercase();
+    let lower = overlay.trim().to_ascii_lowercase();
+    let literal = format!("data/hd/overlays/{ch}/{lower}.json");
+    match read(&literal) {
+        Ok(bytes) => {
+            let def = super::shared_tsv::json(&bytes).map_err(|e| format!("{literal}: {e}"))?;
+            Ok((literal, def))
+        }
+        Err(primary_err) => {
+            let norm = overlay_norm_key(&lower);
+            if norm != lower {
+                let fallback = format!("data/hd/overlays/{ch}/{norm}.json");
+                if let Ok(bytes) = read(&fallback) {
+                    let def =
+                        super::shared_tsv::json(&bytes).map_err(|e| format!("{fallback}: {e}"))?;
+                    return Ok((fallback, def));
+                }
+            }
+            Err(primary_err)
+        }
+    }
+}
+
 pub(crate) fn resolve_one(
     def: &Value,
     path: &str,
@@ -255,5 +297,51 @@ mod tests {
                 transformed(json!({"orientation": {"x": x, "y": y, "z": z, "w": w}})).unwrap_err();
             assert!(err.contains(PATH) && err.contains("orientation"));
         }
+    }
+
+    #[test]
+    fn overlay_norm_key_inserts_underscore_before_digit_runs() {
+        assert_eq!(overlay_norm_key("castfx2"), "castfx_2");
+        assert_eq!(overlay_norm_key("CastFx12"), "castfx_12");
+        assert_eq!(overlay_norm_key("cyclonearmor1front"), "cyclonearmor_1front");
+        assert_eq!(overlay_norm_key("fire_cast_2"), "fire_cast_2");
+        assert_eq!(overlay_norm_key("1cast"), "1cast");
+        assert_eq!(overlay_norm_key("cast_1part2"), "cast_1part_2");
+        assert_eq!(overlay_norm_key("plain"), "plain");
+    }
+
+    #[test]
+    fn load_overlay_json_prefers_literal_and_falls_back_to_norm_key() {
+        let literal_body = br#"{"name":"literal","entities":[]}"#.to_vec();
+        let fallback_body = br#"{"name":"fallback","entities":[]}"#.to_vec();
+        let read_both = |path: &str| match path {
+            "data/hd/overlays/common/castfx2.json" => Ok(literal_body.clone()),
+            "data/hd/overlays/common/castfx_2.json" => Ok(fallback_body.clone()),
+            _ => Err(format!("{path} missing")),
+        };
+        let (path, def) = load_overlay_json(&read_both, "Common", "CastFx2").unwrap();
+        assert_eq!(path, "data/hd/overlays/common/castfx2.json");
+        assert_eq!(def["name"], "literal");
+
+        let read_fallback = |path: &str| match path {
+            "data/hd/overlays/common/castfx_2.json" => Ok(fallback_body.clone()),
+            _ => Err(format!("{path} missing")),
+        };
+        let (path, def) = load_overlay_json(&read_fallback, "Common", "castfx2").unwrap();
+        assert_eq!(path, "data/hd/overlays/common/castfx_2.json");
+        assert_eq!(def["name"], "fallback");
+
+        let err = load_overlay_json(&read_fallback, "Common", "fire_cast_2").unwrap_err();
+        assert!(err.contains("data/hd/overlays/common/fire_cast_2.json"));
+        let err = load_overlay_json(&read_fallback, "Common", "missing9").unwrap_err();
+        assert!(err.contains("data/hd/overlays/common/missing9.json"));
+
+        let read_bad_literal = |path: &str| match path {
+            "data/hd/overlays/common/castfx2.json" => Ok(b"{bad json".to_vec()),
+            "data/hd/overlays/common/castfx_2.json" => Ok(fallback_body.clone()),
+            _ => Err(format!("{path} missing")),
+        };
+        let err = load_overlay_json(&read_bad_literal, "Common", "castfx2").unwrap_err();
+        assert!(err.contains("data/hd/overlays/common/castfx2.json"));
     }
 }

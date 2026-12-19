@@ -26,7 +26,7 @@
 //!
 //! With hero classes disabled, cast skips the class plans and their pack key.
 use crate::map_particles::cast::warlock_hex::{Enchantment, Hex};
-use crate::map_particles::castapi::castoverlay::{overlay_program_for_skill, OVERLAY_TXT};
+use crate::map_particles::castapi::castoverlay::{overlay_programs_for_skill, OVERLAY_TXT};
 use crate::map_particles::castapi::diabclip::clip_plan;
 use crate::map_particles::cast::{self, int, json_of, tsv_rows, CasterPlan, MissilePlan, Read, SKILLS_TXT};
 use crate::map_particles::castapi::state::{duration_frames, plan_of_buff, state_group, state_group_on, units_of_buff, BuffPlan, RECAST, STATES_TXT, StateGroup};
@@ -424,9 +424,18 @@ pub fn class_caster(read: Read, s: &BTreeMap<String, String>, overlays: &[BTreeM
     Ok(Some(plan))
 }
 
-/// An overlay.txt overlay by name -> its HD definition (Character folder) -> its one program.
+/// An overlay.txt overlay by name -> its HD definition (Character folder) -> its primary program.
 pub fn named_overlay(read: Read, overlay: &str, overlays: &[BTreeMap<String, String>]) -> Result<CasterPlan, String> {
     resolve_overlay(read, overlay, overlays, None).map(|(plan, _)| plan)
+}
+
+pub(super) fn named_overlay_programs(
+    read: Read,
+    overlay: &str,
+    overlays: &[BTreeMap<String, String>],
+) -> Result<(String, Vec<crate::map_particles::entity_vfx::EntityVfx>), String> {
+    let (definition, programs, _) = resolve_overlay_vfx(read, overlay, overlays, None)?;
+    Ok((definition, programs))
 }
 
 fn resolve_overlay(
@@ -435,20 +444,32 @@ fn resolve_overlay(
     overlays: &[BTreeMap<String, String>],
     source_skill: Option<&str>,
 ) -> Result<(CasterPlan, Option<usize>), String> {
-    let o = overlays.iter().find(|r| r.get("overlay").is_some_and(|n| n.eq_ignore_ascii_case(overlay))).ok_or(format!("castoverlay {overlay}: overlay.txt has no row"))?;
-    let ch = o.get("Character").map(|c| c.trim()).filter(|c| !c.is_empty()).ok_or(format!("castoverlay {overlay}: overlay.txt row has no Character folder"))?;
-    let definition = format!("data/hd/overlays/{}/{}.json", ch.to_ascii_lowercase(), overlay.to_ascii_lowercase());
-    let def = json_of(read, &definition)?;
-    let selected = overlay_program_for_skill(&def, &definition, source_skill)?;
-    crate::map_particles::castapi::state::note_hard_kill(&selected.program, selected.hard_kill_on_destroy);
+    let (definition, mut programs, filtered_entity) = resolve_overlay_vfx(read, overlay, overlays, source_skill)?;
+    let selected = programs.swap_remove(0);
     let plan = CasterPlan {
         overlay: overlay.to_string(),
         definition,
         program: selected.program,
         offset: selected.offset,
-        hard_kill_on_destroy: selected.hard_kill_on_destroy,
+        hard_kill_on_destroy: selected.hard_kill,
     };
-    Ok((plan, selected.filtered_entity))
+    Ok((plan, filtered_entity))
+}
+
+fn resolve_overlay_vfx(
+    read: Read,
+    overlay: &str,
+    overlays: &[BTreeMap<String, String>],
+    source_skill: Option<&str>,
+) -> Result<(String, Vec<crate::map_particles::entity_vfx::EntityVfx>, Option<usize>), String> {
+    let o = overlays.iter().find(|r| r.get("overlay").is_some_and(|n| n.eq_ignore_ascii_case(overlay))).ok_or(format!("castoverlay {overlay}: overlay.txt has no row"))?;
+    let ch = o.get("Character").map(|c| c.trim()).filter(|c| !c.is_empty()).ok_or(format!("castoverlay {overlay}: overlay.txt row has no Character folder"))?;
+    let (definition, def) = crate::map_particles::entity_vfx::load_overlay_json(read, ch, overlay)?;
+    let (programs, filtered_entity) = overlay_programs_for_skill(&def, &definition, source_skill)?;
+    for selected in &programs {
+        crate::map_particles::castapi::state::note_hard_kill(&selected.program, selected.hard_kill);
+    }
+    Ok((definition, programs, filtered_entity))
 }
 
 /// A self-state skill row (slice 3b rule): `aurastate` set, a cast animation, no `summon`, and the state's
@@ -2401,6 +2422,59 @@ mod tests {
         assert_eq!((c.program.as_str(), c.hard_kill_on_destroy, c.definition.as_str()), ("data/hd/vfx/particles/overlays/necro/x.particles", true, "data/hd/overlays/necro/bonecast.json"));
         assert!(class_caster(&read, &row(&[("castoverlay", "nothere")]), &overlays).unwrap_err().contains("no row"));
         assert_eq!(class_caster(&read, &row(&[("castoverlay", "")]), &overlays), Ok(None));
+    }
+
+    #[test]
+    fn resolve_overlay_supports_norm_key_fallback_multi_vfx_and_errors() {
+        let multi = serde_json::json!({"entities": [
+            {"name": "main", "components": [
+                {"type": "VfxDefinitionComponent", "filename": "data/hd/vfx/test/classfx_multi_main.particles", "hardKillOnDestroy": false},
+                {"type": "TransformDefinitionComponent", "position": {"x": 1, "y": 2, "z": 3}}
+            ]},
+            {"name": "light", "components": [
+                {"type": "VfxDefinitionComponent", "filename": "data/hd/vfx/test/classfx_multi_light.particles", "hardKillOnDestroy": true}
+            ]}
+        ]});
+        let single = serde_json::json!({"entities": [
+            {"name": "root", "components": [
+                {"type": "VfxDefinitionComponent", "filename": "data/hd/vfx/test/classfx_fire_cast_2.particles", "hardKillOnDestroy": false}
+            ]}
+        ]});
+        let read = |rel: &str| -> Result<Vec<u8>, String> {
+            match rel {
+                "data/hd/overlays/sorceress/castfx_2.json" => Ok(serde_json::to_vec(&multi).unwrap()),
+                "data/hd/overlays/sorceress/fire_cast_2.json" => Ok(serde_json::to_vec(&single).unwrap()),
+                "data/hd/overlays/sorceress/empty.json" => Ok(br#"{"entities":[]}"#.to_vec()),
+                _ => Err(format!("{rel} absent")),
+            }
+        };
+        let overlays = vec![
+            row(&[("overlay", "castfx2"), ("Character", "Sorceress")]),
+            row(&[("overlay", "fire_cast_2"), ("Character", "Sorceress")]),
+            row(&[("overlay", "empty"), ("Character", "Sorceress")]),
+            row(&[("overlay", "missing2"), ("Character", "Sorceress")]),
+        ];
+        let (def_path, programs, filtered) = resolve_overlay_vfx(&read, "castfx2", &overlays, None).unwrap();
+        assert_eq!(def_path, "data/hd/overlays/sorceress/castfx_2.json");
+        assert_eq!(filtered, None);
+        assert_eq!(programs.len(), 2);
+        assert_eq!(programs[0].program, "data/hd/vfx/test/classfx_multi_main.particles");
+        assert_eq!(programs[1].program, "data/hd/vfx/test/classfx_multi_light.particles");
+        assert_eq!(crate::map_particles::castapi::state::hard_kill_of("data/hd/vfx/test/classfx_multi_main.particles"), Some(false));
+        assert_eq!(crate::map_particles::castapi::state::hard_kill_of("data/hd/vfx/test/classfx_multi_light.particles"), Some(true));
+
+        let caster = class_caster(&read, &row(&[("castoverlay", "castfx2")]), &overlays).unwrap().unwrap();
+        assert_eq!(caster.definition, "data/hd/overlays/sorceress/castfx_2.json");
+        assert_eq!(caster.program, "data/hd/vfx/test/classfx_multi_main.particles");
+        assert_eq!(caster.offset, [1.0, 2.0, 3.0]);
+        assert!(!caster.hard_kill_on_destroy);
+
+        let lit = named_overlay(&read, "fire_cast_2", &overlays).unwrap();
+        assert_eq!(lit.definition, "data/hd/overlays/sorceress/fire_cast_2.json");
+        assert_eq!(lit.program, "data/hd/vfx/test/classfx_fire_cast_2.particles");
+
+        assert!(named_overlay(&read, "empty", &overlays).unwrap_err().contains("no program"));
+        assert!(named_overlay(&read, "missing2", &overlays).unwrap_err().contains("missing2.json absent"));
     }
 
     #[test]

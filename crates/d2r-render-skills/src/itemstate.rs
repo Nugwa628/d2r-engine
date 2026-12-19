@@ -65,7 +65,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::map_particles::cast::{json_of, tsv_rows, MissilePlan, Read};
+use crate::map_particles::cast::{tsv_rows, MissilePlan, Read};
+use crate::map_particles::entity_vfx::{self, EntityVfx};
 
 /// Off switch (module notes). ON by default.
 pub const ENV: &str = "D2R_CLIENT_ITEMSTATE";
@@ -96,6 +97,23 @@ pub struct Overlay {
     pub hard_kill: bool,
     /// The classic overlay length ([`anim_s`]).
     pub anim_s: f32,
+    pub(crate) programs: Vec<EntityVfx>,
+}
+
+impl Overlay {
+    fn resolved_programs(&self) -> Vec<EntityVfx> {
+        if !self.programs.is_empty() {
+            return self.programs.clone();
+        }
+        vec![EntityVfx {
+            entity: String::new(),
+            program: self.program.clone(),
+            offset: self.offset,
+            scale: 1.0,
+            track: None,
+            hard_kill: self.hard_kill,
+        }]
+    }
 }
 
 /// One item-granted state and its overlays.
@@ -151,18 +169,29 @@ pub fn item_state_names(tables: &[(&str, Vec<BTreeMap<String, String>>)]) -> BTr
     out
 }
 
-/// An overlay.txt overlay by name -> its HD definition (Character folder) -> its one program and its classic length.
+/// An overlay.txt overlay by name -> its HD definition (Character folder) -> its resolved programs and classic length.
 pub fn overlay(read: Read, name: &str, overlays: &[BTreeMap<String, String>]) -> Result<Overlay, String> {
     let o = overlays.iter().find(|r| cell(r, "overlay").eq_ignore_ascii_case(name)).ok_or(format!("overlay {name}: overlay.txt has no row"))?;
     let ch = cell(o, "Character");
     if ch.is_empty() {
         return Err(format!("overlay {name}: overlay.txt row has no Character folder"));
     }
-    let definition = format!("data/hd/overlays/{}/{}.json", ch.to_ascii_lowercase(), name.to_ascii_lowercase());
-    let def = json_of(read, &definition)?;
-    let (program, offset, hard_kill) = crate::map_particles::castapi::castoverlay::overlay_program(&def, &definition)?;
+    let (definition, def) = entity_vfx::load_overlay_json(read, ch, name)?;
+    let mut programs = crate::map_particles::castapi::castoverlay::overlay_programs_for_skill(&def, &definition, None).map(|(p, _)| p)?;
+    for vfx in &mut programs {
+        vfx.program = vfx.program.to_ascii_lowercase();
+    }
+    let first = &programs[0];
     let n = |k: &str| cell(o, k).parse::<u32>().unwrap_or(0);
-    Ok(Overlay { name: name.to_string(), definition, program: program.to_ascii_lowercase(), offset, hard_kill, anim_s: anim_s(n("*Frames"), n("AnimRate")) })
+    Ok(Overlay {
+        name: name.to_string(),
+        definition,
+        program: first.program.clone(),
+        offset: first.offset,
+        hard_kill: first.hard_kill,
+        anim_s: anim_s(n("*Frames"), n("AnimRate")),
+        programs,
+    })
 }
 
 /// The item-granted states of the installed tables (module notes): a state named by an item `state` property and
@@ -219,9 +248,11 @@ pub fn plans(read: Read, print: bool) -> Vec<(u32, std::result::Result<MissilePl
     let mut programs: Vec<String> = Vec::new();
     for s in &states {
         for o in s.cast.iter().chain(&s.loops).chain(&s.remove) {
-            crate::map_particles::castapi::state::note_hard_kill(&o.program, o.hard_kill);
-            if !programs.contains(&o.program) {
-                programs.push(o.program.clone());
+            for vfx in o.resolved_programs() {
+                crate::map_particles::castapi::state::note_hard_kill(&vfx.program, vfx.hard_kill);
+                if !programs.contains(&vfx.program) {
+                    programs.push(vfx.program);
+                }
             }
         }
         if print {
@@ -287,7 +318,7 @@ pub fn plan_frame(tracks: &mut BTreeMap<u32, Held>, table: &[ItemState], states:
     let end_loops = |acts: &mut Vec<Act>, player: u32, s: &ItemState, started: bool, cut_all: bool| {
         if started {
             for (i, o) in s.loops.iter().enumerate() {
-                acts.push(Act::End { player, state: s.state, slot: Slot::Loop(i as u8), cut: cut_all || o.hard_kill });
+                acts.push(Act::End { player, state: s.state, slot: Slot::Loop(i as u8), cut: cut_all || o.resolved_programs().iter().all(|p| p.hard_kill) });
             }
         }
     };
@@ -351,6 +382,7 @@ pub fn plan_frame(tracks: &mut BTreeMap<u32, Held>, table: &[ItemState], states:
 struct Follow {
     anchor: [f32; 3],
     pose: Mutex<([f32; 3], f32)>,
+    scale: f32,
 }
 
 impl crate::map_particles::castapi::EffectMotion for Follow {
@@ -360,6 +392,9 @@ impl crate::map_particles::castapi::EffectMotion for Follow {
     }
     fn speed_at(&self, _t: f32) -> f32 {
         0.0
+    }
+    fn scale_at(&self, _t: f32) -> f32 {
+        self.scale
     }
     fn rotation_at(&self, _t: f32) -> Option<[f32; 4]> {
         let (s, c) = (self.pose.lock().unwrap_or_else(|e| e.into_inner()).1 * 0.5).sin_cos();
@@ -374,6 +409,7 @@ struct Live {
     key: (u32, u8, Slot),
     serial: u64,
     follow: Arc<Follow>,
+    hard_kill: bool,
 }
 
 #[derive(Default)]
@@ -481,41 +517,43 @@ pub fn frame(s: &mut crate::map_particles::ParticleStreamer, root: &std::path::P
         for a in acts {
             match a {
                 Act::Start { player, state, slot, overlay, at, yaw, running_s } => {
-                    if !s.catalogue.effects.contains_key(&overlay.program) {
-                        *r.failures.entry(format!("{} not in the cast catalogue", overlay.program)).or_default() += 1;
-                        note(r, format!("state {state} {} {}: program {} not in the cast catalogue (WITHHELD)", overlay.name, if slot == Slot::Cast { "castoverlay" } else { "overlay" }, overlay.program));
-                        continue;
-                    }
-                    let follow = Arc::new(Follow { anchor: at, pose: Mutex::new((at, yaw)) });
-                    let unit = crate::map_particles::castapi::EffectUnit {
-                        missile: None,
-                        program: overlay.program.clone(),
-                        anchor: at,
-                        delay_s: 0.0,
-                        life_s: running_s,
-                        offset: overlay.offset,
-                        track: None,
-                        missile_frames: None,
-                        motion: follow.clone(),
-                        running_for_life: true,
-                        hide_at_end: matches!(slot, Slot::Loop(_)) && overlay.hard_kill,
-                        light: true,
-                        label: format!("itemstate player {player} state {state} {}", overlay.name),
-                        host_ints: Vec::new(),
-                        seed: None,
-                        policies: Vec::new(),
-                    };
-                    match crate::map_particles::cast::CastFx::equipment_fx(root, &s.catalogue, unit) {
-                        Ok(fx) => {
-                            note(r, format!("player {player} state {state}: {} {} -> {} started ({})", if slot == Slot::Cast { "castoverlay" } else if slot == Slot::Remove { "removerlay" } else { "overlay" }, overlay.name, overlay.program,
-                                if running_s.is_finite() { format!("isRunning {running_s:.2} s, then to its own end") } else { "for the state".into() }));
-                            *r.started.entry(overlay.name.clone()).or_default() += 1;
-                            r.live.push(Live { key: (player, state, slot), serial: fx.serial(), follow });
-                            s.casts.push(fx);
+                    for vfx in overlay.resolved_programs() {
+                        if !s.catalogue.effects.contains_key(&vfx.program) {
+                            *r.failures.entry(format!("{} not in the cast catalogue", vfx.program)).or_default() += 1;
+                            note(r, format!("state {state} {} {}: program {} not in the cast catalogue (WITHHELD)", overlay.name, if slot == Slot::Cast { "castoverlay" } else { "overlay" }, vfx.program));
+                            continue;
                         }
-                        Err(e) => {
-                            *r.failures.entry(e.to_string()).or_default() += 1;
-                            note(r, format!("state {state} {}: not started ({e})", overlay.name));
+                        let follow = Arc::new(Follow { anchor: at, pose: Mutex::new((at, yaw)), scale: vfx.scale });
+                        let unit = crate::map_particles::castapi::EffectUnit {
+                            missile: None,
+                            program: vfx.program.clone(),
+                            anchor: at,
+                            delay_s: 0.0,
+                            life_s: running_s,
+                            offset: vfx.offset,
+                            track: None,
+                            missile_frames: None,
+                            motion: follow.clone(),
+                            running_for_life: true,
+                            hide_at_end: matches!(slot, Slot::Loop(_)) && vfx.hard_kill,
+                            light: true,
+                            label: format!("itemstate player {player} state {state} {}", overlay.name),
+                            host_ints: Vec::new(),
+                            seed: None,
+                            policies: Vec::new(),
+                        };
+                        match crate::map_particles::cast::CastFx::equipment_fx(root, &s.catalogue, unit) {
+                            Ok(fx) => {
+                                note(r, format!("player {player} state {state}: {} {} -> {} started ({})", if slot == Slot::Cast { "castoverlay" } else if slot == Slot::Remove { "removerlay" } else { "overlay" }, overlay.name, vfx.program,
+                                    if running_s.is_finite() { format!("isRunning {running_s:.2} s, then to its own end") } else { "for the state".into() }));
+                                *r.started.entry(overlay.name.clone()).or_default() += 1;
+                                r.live.push(Live { key: (player, state, slot), serial: fx.serial(), follow, hard_kill: vfx.hard_kill });
+                                s.casts.push(fx);
+                            }
+                            Err(e) => {
+                                *r.failures.entry(e.to_string()).or_default() += 1;
+                                note(r, format!("state {state} {}: not started ({e})", overlay.name));
+                            }
                         }
                     }
                 }
@@ -523,7 +561,7 @@ pub fn frame(s: &mut crate::map_particles::ParticleStreamer, root: &std::path::P
                     let key = (player, state, slot);
                     for l in r.live.iter().filter(|l| l.key == key) {
                         if let Some(fx) = s.casts.iter_mut().find(|fx| fx.serial() == l.serial) {
-                            if cut {
+                            if cut || l.hard_kill {
                                 fx.hard_kill();
                             } else {
                                 fx.report.ended_by_cast = true;
@@ -564,7 +602,23 @@ mod tests {
     }
 
     fn ov(name: &str, anim_s: f32, hard: bool) -> Overlay {
-        Overlay { name: name.into(), definition: format!("d/{name}.json"), program: format!("p/{name}.particles"), offset: [0.0; 3], hard_kill: hard, anim_s }
+        let program = format!("p/{name}.particles");
+        Overlay {
+            name: name.into(),
+            definition: format!("d/{name}.json"),
+            program: program.clone(),
+            offset: [0.0; 3],
+            hard_kill: hard,
+            anim_s,
+            programs: vec![EntityVfx {
+                entity: String::new(),
+                program,
+                offset: [0.0; 3],
+                scale: 1.0,
+                track: None,
+                hard_kill: hard,
+            }],
+        }
     }
 
     #[test]
@@ -610,6 +664,76 @@ mod tests {
         let c = vamp.cast.as_ref().unwrap();
         assert_eq!(c.name, "fire_cast_2");
         assert!((c.anim_s - 0.64).abs() < 1e-6);
+    }
+
+    #[test]
+    fn overlay_and_plans_resolve_norm_key_and_multi_vfx_and_preserve_errors() {
+        let multi = r#"{"entities":[
+            {"name":"main","components":[{"type":"VfxDefinitionComponent","filename":"Data/HD/vfx/test/itemstate_multi_main.particles","hardKillOnDestroy":false}]},
+            {"name":"light","components":[{"type":"VfxDefinitionComponent","filename":"Data/HD/vfx/test/itemstate_multi_light.particles","hardKillOnDestroy":true},{"type":"TransformDefinitionComponent","position":{"y":2},"scale":{"x":1.2,"y":1.2,"z":1.2}}]}
+        ]}"#;
+        let files: BTreeMap<&str, &str> = [
+            (STATES, "state\toverlay1\toverlay2\tcastoverlay\tremoverlay\tnooverlays\nnone\t\t\t\t\t\nmultifx\tsetfx2\t\t\t\t"),
+            (OVERLAY, "overlay\t*Frames\tCharacter\tAnimRate\nsetfx2\t20\tpaladin\t16\nempty\t10\tpaladin\t16\nmissing2\t10\tpaladin\t16\nbadfilter\t10\tpaladin\t16"),
+            (SKILLS, "skill\taurastate"),
+            ("data/global/excel/sets.txt", "index\tFCode5\tFParam5\nTestSet\tstate\tmultifx"),
+            ("data/hd/overlays/paladin/setfx_2.json", multi),
+            ("data/hd/overlays/paladin/empty.json", r#"{"entities":[]}"#),
+            ("data/hd/overlays/paladin/badfilter.json", r#"{"entities":[{"components":[{"type":"VfxDefinitionComponent","filename":"a.particles"},{"type":"UnitSourceSkillFilterComponent","sourceSkill":""}]}]}"#),
+        ].into_iter().collect();
+        let read = |p: &str| files.get(p).map(|s| s.as_bytes().to_vec()).ok_or_else(|| format!("{p} missing"));
+        let overlays = rows(files[OVERLAY]);
+
+        let ov = overlay(&read, "setfx2", &overlays).unwrap();
+        assert_eq!(ov.definition, "data/hd/overlays/paladin/setfx_2.json");
+        assert_eq!(ov.program, "data/hd/vfx/test/itemstate_multi_main.particles");
+        assert!(!ov.hard_kill);
+        assert_eq!(ov.programs.len(), 2);
+        assert_eq!(ov.programs[1].program, "data/hd/vfx/test/itemstate_multi_light.particles");
+        assert_eq!(ov.programs[1].offset, [0.0, 2.0, 0.0]);
+        assert!(ov.programs[1].hard_kill);
+        assert_eq!(ov.programs[1].scale, 1.2);
+
+        let built = plans(&read, false);
+        let built_progs: Vec<String> = built.into_iter().filter_map(|(_, r)| r.ok()).map(|p| p.program).collect();
+        assert_eq!(built_progs, vec![
+            "data/hd/vfx/test/itemstate_multi_main.particles",
+            "data/hd/vfx/test/itemstate_multi_light.particles",
+        ]);
+        assert_eq!(crate::map_particles::castapi::state::hard_kill_of("data/hd/vfx/test/itemstate_multi_main.particles"), Some(false));
+        assert_eq!(crate::map_particles::castapi::state::hard_kill_of("data/hd/vfx/test/itemstate_multi_light.particles"), Some(true));
+
+        assert!(overlay(&read, "empty", &overlays).unwrap_err().contains("no program"));
+        assert!(overlay(&read, "missing2", &overlays).unwrap_err().contains("missing2.json missing"));
+        assert!(overlay(&read, "badfilter", &overlays).unwrap_err().contains("invalid sourceSkill"));
+    }
+
+    #[test]
+    fn mixed_hard_kill_loop_preserves_per_layer_end_and_cuts_out_of_view() {
+        let mixed = Overlay {
+            name: "mixed".into(),
+            definition: "d/mixed.json".into(),
+            program: "p/hard.particles".into(),
+            offset: [0.0; 3],
+            hard_kill: true,
+            anim_s: 0.4,
+            programs: vec![
+                EntityVfx { entity: "hard".into(), program: "p/hard.particles".into(), offset: [0.0; 3], scale: 1.0, track: None, hard_kill: true },
+                EntityVfx { entity: "soft".into(), program: "p/soft.particles".into(), offset: [0.0; 3], scale: 1.0, track: None, hard_kill: false },
+            ],
+        };
+        let t = vec![ItemState { state: 77, name: "mixed".into(), sources: vec![], cast: None, loops: vec![mixed], remove: None, missing: vec![] }];
+        let owner = [OwnerPose { id: 5, at: [0.0; 3], yaw: 0.0 }];
+        let st = |s: &[u8]| -> BTreeMap<u32, BTreeSet<u8>> { [(5u32, s.iter().copied().collect())].into_iter().collect() };
+
+        let mut tracks = BTreeMap::new();
+        assert_eq!(starts(&plan_frame(&mut tracks, &t, &st(&[77]), &owner, 0.04)), vec![(5, 77, Slot::Loop(0))]);
+        let end_normal = plan_frame(&mut tracks, &t, &st(&[]), &owner, 0.04);
+        assert_eq!(ends(&end_normal), vec![(5, 77, Slot::Loop(0), false)]);
+
+        assert_eq!(starts(&plan_frame(&mut tracks, &t, &st(&[77]), &owner, 0.04)), vec![(5, 77, Slot::Loop(0))]);
+        let end_gone = plan_frame(&mut tracks, &t, &st(&[77]), &[], 0.04);
+        assert_eq!(ends(&end_gone), vec![(5, 77, Slot::Loop(0), true)]);
     }
 
     fn table() -> Vec<ItemState> {

@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
-use super::super::cast::{json_of, tsv_rows, MissilePlan, Read, SKILLS_TXT};
+use super::super::cast::{tsv_rows, MissilePlan, Read, SKILLS_TXT, SubRole};
 use super::{EffectMotion, EffectUnit};
 use super::super::entity_vfx::{self, EntityVfx};
 use super::super::cast::entity_units;
@@ -109,16 +109,15 @@ pub(crate) struct OverlayProgram {
     pub offset: [f32; 3],
     pub hard_kill_on_destroy: bool,
     /// Only for distinguishing prepared caster bundles after selection.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub filtered_entity: Option<usize>,
 }
 
-/// Match the exact internal skills.txt name on each entity before checking its transform
-/// or counting programs. No source context can authorize a skill-specific component.
-pub(crate) fn overlay_program_for_skill(
+fn validate_and_find_filtered_entity(
     def: &Value,
     definition: &str,
     source_skill: Option<&str>,
-) -> Result<OverlayProgram, String> {
+) -> Result<Option<usize>, String> {
     let mut filtered_entity = None;
     for (index, entity) in def["entities"].as_array().into_iter().flatten().enumerate() {
         let components = || entity["components"].as_array().into_iter().flatten();
@@ -136,14 +135,37 @@ pub(crate) fn overlay_program_for_skill(
             if effects.next().is_some() {
                 return Err(format!("{definition}: entity {index} has multiple VFX components"));
             }
-            if effect["filename"].as_str().is_some_and(|s| !s.is_empty()) { filtered_entity = Some(index); }
+            if effect["filename"].as_str().is_some_and(|s| !s.is_empty()) {
+                filtered_entity.get_or_insert(index);
+            }
         }
     }
+    Ok(filtered_entity)
+}
+
+/// Match the exact internal skills.txt name on each entity before checking its transform
+/// or counting programs. No source context can authorize a skill-specific component.
+pub(crate) fn overlay_program_for_skill(
+    def: &Value,
+    definition: &str,
+    source_skill: Option<&str>,
+) -> Result<OverlayProgram, String> {
+    let filtered_entity = validate_and_find_filtered_entity(def, definition, source_skill)?;
     let selected = entity_vfx::resolve_one(def, definition, source_skill)?;
     Ok(OverlayProgram {
         program: selected.program, offset: selected.offset,
         hard_kill_on_destroy: selected.hard_kill, filtered_entity,
     })
+}
+
+pub(crate) fn overlay_programs_for_skill(
+    def: &Value,
+    definition: &str,
+    source_skill: Option<&str>,
+) -> Result<(Vec<EntityVfx>, Option<usize>), String> {
+    let filtered_entity = validate_and_find_filtered_entity(def, definition, source_skill)?;
+    let programs = overlay_programs(def, definition, source_skill)?;
+    Ok((programs, filtered_entity))
 }
 
 pub(crate) fn overlay_programs(def: &Value, definition: &str, source_skill: Option<&str>) -> Result<Vec<EntityVfx>, String> {
@@ -171,9 +193,13 @@ pub fn load_overlays(read: Read) -> Result<(Vec<MonOverlay>, Vec<String>), Strin
             bad.push(format!("{skill} ({skill_id}): overlay {overlay} has no Character folder"));
             continue;
         }
-        let definition = format!("data/hd/overlays/{}/{}.json", ch.to_ascii_lowercase(), overlay.to_ascii_lowercase());
-        match json_of(read, &definition).and_then(|d| overlay_programs(&d, &definition, Some(&skill))) {
-            Ok(programs) => {
+        match entity_vfx::load_overlay_json(read, ch, &overlay)
+            .and_then(|(definition, d)| overlay_programs(&d, &definition, Some(&skill)).map(|programs| (definition, programs)))
+        {
+            Ok((definition, programs)) => {
+                for vfx in &programs {
+                    super::state::note_hard_kill(&vfx.program, vfx.hard_kill);
+                }
                 let (program, offset, hard_kill_on_destroy) = (programs[0].program.clone(), programs[0].offset, programs[0].hard_kill);
                 good.push(MonOverlay { skill_id, skill, overlay: overlay.to_ascii_lowercase(), overlay_id, definition, program, offset, hard_kill_on_destroy, programs });
             }
@@ -210,9 +236,13 @@ fn load_shared_server_overlays(read: Read) -> Vec<MonOverlay> {
         if ch.is_empty() {
             continue;
         }
-        let definition = format!("data/hd/overlays/{}/{}.json", ch.to_ascii_lowercase(), overlay.to_ascii_lowercase());
         let skill = s.get("skill").cloned().unwrap_or_default();
-        if let Ok(programs) = json_of(read, &definition).and_then(|d| overlay_programs(&d, &definition, Some(&skill))) {
+        if let Ok((definition, programs)) = entity_vfx::load_overlay_json(read, ch, overlay)
+            .and_then(|(definition, d)| overlay_programs(&d, &definition, Some(&skill)).map(|programs| (definition, programs)))
+        {
+            for vfx in &programs {
+                super::state::note_hard_kill(&vfx.program, vfx.hard_kill);
+            }
             let (program, offset, hard_kill_on_destroy) = (programs[0].program.clone(), programs[0].offset, programs[0].hard_kill);
             out.push(MonOverlay { skill_id, skill, overlay: overlay.to_ascii_lowercase(), overlay_id, definition, program, offset, hard_kill_on_destroy, programs });
         }
@@ -281,7 +311,12 @@ pub fn castoverlay_plans(read: Read, print: bool) -> Vec<(u32, std::result::Resu
 /// program in the catalogue: the caster loop binds it under the program), so the player's pack is unchanged. The
 /// runtime plan list (build_cast_state, `print`) takes the same filter, so it names the bundles the pack wrote.
 pub fn pack_plans(read: Read, plans: &[MissilePlan], print: bool) -> Vec<(u32, std::result::Result<MissilePlan, String>)> {
-    let casters: std::collections::BTreeSet<String> = plans.iter().filter_map(|p| p.caster.as_ref()).map(|c| c.program.to_ascii_lowercase()).collect();
+    let casters: std::collections::BTreeSet<String> = plans.iter().flat_map(|p| {
+        p.caster.iter().map(|c| c.program.to_ascii_lowercase()).chain(
+            p.subs.iter().filter(|s| s.role == SubRole::Caster)
+                .flat_map(|s| s.plan.programs.iter().map(|v| v.program.to_ascii_lowercase()))
+        )
+    }).collect();
     let mut overlays = castoverlay_plans(read, print);
     overlays.retain_mut(|(_, result)| {
         let Ok(plan) = result else { return true };
@@ -726,6 +761,85 @@ mod tests {
         assert_eq!(units[1].offset, [0., 4., 0.]);
         assert!(units[1].hide_at_end);
         assert_eq!(units[1].motion.path(0.5), motion.path(0.5));
+    }
+
+    #[test]
+    fn load_overlays_resolves_norm_key_and_multi_vfx_and_preserves_errors() {
+        let def = serde_json::json!({"entities": [
+            {"name": "main", "components": [
+                {"type": "VfxDefinitionComponent", "filename": "data/hd/vfx/test/castoverlay_multi_main.particles", "hardKillOnDestroy": false}
+            ]},
+            {"name": "light", "components": [
+                {"type": "VfxDefinitionComponent", "filename": "data/hd/vfx/test/castoverlay_multi_light.particles", "hardKillOnDestroy": true},
+                {"type": "TransformDefinitionComponent", "position": {"y": 2}, "scale": {"x": 1.25, "y": 1.25, "z": 1.25}}
+            ]}
+        ]});
+        let read = |path: &str| match path {
+            SKILLS_TXT => Ok(b"*Id\tskill\tcastoverlay\n10\tMultiCast\tcastfx2\n11\tEmptyCast\temptyov\n12\tMissingCast\tmissing2".to_vec()),
+            OVERLAY_TXT => Ok(b"*ID\toverlay\tCharacter\n1\tcastfx2\tcommon\n2\temptyov\tcommon\n3\tmissing2\tcommon".to_vec()),
+            "data/hd/overlays/common/castfx_2.json" => Ok(def.to_string().into_bytes()),
+            "data/hd/overlays/common/emptyov.json" => Ok(br#"{"entities":[]}"#.to_vec()),
+            _ => Err(format!("{path} missing")),
+        };
+        let (rows, bad) = load_overlays(&read).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].definition, "data/hd/overlays/common/castfx_2.json");
+        assert_eq!(rows[0].programs.len(), 2);
+        assert_eq!(rows[0].program, "data/hd/vfx/test/castoverlay_multi_main.particles");
+        assert!(!rows[0].hard_kill_on_destroy);
+        assert_eq!(super::super::state::hard_kill_of("data/hd/vfx/test/castoverlay_multi_main.particles"), Some(false));
+        assert_eq!(super::super::state::hard_kill_of("data/hd/vfx/test/castoverlay_multi_light.particles"), Some(true));
+        let motion: Arc<dyn EffectMotion> = Arc::new(super::super::Fixed { dir: [1., 0., 0.] });
+        let units = rows[0].units([0.; 3], 1., motion, String::new(), Vec::new());
+        assert_eq!(units.len(), 2);
+        assert_eq!(units[1].program, "data/hd/vfx/test/castoverlay_multi_light.particles");
+        assert_eq!(units[1].offset, [0., 2., 0.]);
+        assert_eq!(units[1].motion.scale_at(0.), 1.25);
+        assert!(units[1].hide_at_end);
+        assert_eq!(bad.len(), 2, "{bad:?}");
+        assert!(bad.iter().any(|b| b.contains("emptyov.json: no program")), "{bad:?}");
+        assert!(bad.iter().any(|b| b.contains("missing2.json missing")), "{bad:?}");
+    }
+
+    #[test]
+    fn pack_plans_filters_secondary_player_caster_sub_programs() {
+        let shared_ov = serde_json::json!({"entities": [
+            {"name": "primary", "components": [{"type": "VfxDefinitionComponent", "filename": "data/hd/vfx/test/shared_primary.particles"}]},
+            {"name": "secondary", "components": [{"type": "VfxDefinitionComponent", "filename": "data/hd/vfx/test/shared_secondary.particles"}]}
+        ]});
+        let mixed_ov = serde_json::json!({"entities": [
+            {"name": "secondary", "components": [{"type": "VfxDefinitionComponent", "filename": "data/hd/vfx/test/shared_secondary.particles"}]},
+            {"name": "monster", "components": [
+                {"type": "VfxDefinitionComponent", "filename": "data/hd/vfx/test/monster_only.particles"},
+                {"type": "TransformDefinitionComponent", "position": {"y": 3}}
+            ]}
+        ]});
+        let read = |path: &str| match path {
+            SKILLS_TXT => Ok(b"*Id\tskill\tcastoverlay\n20\tSharedMon\tsharedov\n21\tMixedMon\tmixedov".to_vec()),
+            OVERLAY_TXT => Ok(b"*ID\toverlay\tCharacter\n1\tsharedov\tcommon\n2\tmixedov\tcommon".to_vec()),
+            "data/hd/overlays/common/sharedov.json" => Ok(shared_ov.to_string().into_bytes()),
+            "data/hd/overlays/common/mixedov.json" => Ok(mixed_ov.to_string().into_bytes()),
+            _ => Err(format!("{path} missing")),
+        };
+        let mut player = super::super::diabclip::clip_plan(1, "PlayerSkill", "data/hd/vfx/test/missile.particles", 1.0);
+        player.caster = Some(super::super::super::cast::CasterPlan {
+            overlay: "sharedov".into(),
+            definition: "data/hd/overlays/common/sharedov.json".into(),
+            program: "data/hd/vfx/test/shared_primary.particles".into(),
+            offset: [0.0; 3],
+            hard_kill_on_destroy: false,
+        });
+        player.add_caster_layers(vec![
+            EntityVfx { entity: "primary".into(), program: "data/hd/vfx/test/shared_primary.particles".into(), offset: [0.0; 3], scale: 1.0, track: None, hard_kill: false },
+            EntityVfx { entity: "secondary".into(), program: "data/hd/vfx/test/shared_secondary.particles".into(), offset: [0.0; 3], scale: 1.0, track: None, hard_kill: false },
+        ]);
+        let packed = pack_plans(&read, &[player], false);
+        assert_eq!(packed.len(), 1);
+        let plan = packed[0].1.as_ref().unwrap();
+        assert_eq!(plan.program, "data/hd/vfx/test/monster_only.particles");
+        assert_eq!(plan.offset, [0.0, 3.0, 0.0]);
+        assert_eq!(plan.programs.len(), 1);
+        assert_eq!(plan.programs[0].program, "data/hd/vfx/test/monster_only.particles");
     }
 
     #[test]
