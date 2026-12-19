@@ -186,6 +186,28 @@ fn hovered(key: u64, now: f64) -> bool {
 
 
 
+/// The regular presets bound to the server object hovered now, empty unless [`highlight_flags`] could light
+/// anything (highlight on, scalar loaded, a hover within [`HOVER_HOLD`]). One lock round per frame instead of one per preset.
+pub fn hovered_presets() -> Vec<usize> {
+    if !(highlight_on() && SCALAR.get().is_some_and(|r| r.is_ok())) {
+        return Vec::new();
+    }
+    let now = now();
+    #[cfg(feature = "map-viewer")]
+    if let Some(world) = crate::host_jobs::world_objects() {
+        return world.inputs.hovered_key(now, HOVER_HOLD).map_or_else(Vec::new, |key| world.presets_bound_to(key));
+    }
+    live(|l| live_hovered_presets(l, now))
+}
+
+fn live_hovered_presets(l: &Live, now: f64) -> Vec<usize> {
+    l.hover.filter(|&(_, at)| now - at <= HOVER_HOLD).map_or_else(Vec::new, |(key, _)| presets_of(&l.bound, key))
+}
+
+pub(crate) fn presets_of(bound: &BTreeMap<usize, u64>, key: u64) -> Vec<usize> {
+    bound.iter().filter(|&(_, &k)| k == key).map(|(&preset, _)| preset).collect()
+}
+
 /// The highlight flag of each entry's server key (objects without a clip; [`Doors::apply`] gives the flags of
 /// the animated ones). All false unless [`highlight_on`] and the scalar loaded.
 pub fn highlight_flags(keys: impl Iterator<Item = Option<u64>>) -> Vec<bool> {
@@ -472,6 +494,19 @@ mod tests {
                 assert!(after.as_ref().is_ok_and(|p| p.iter().any(|x| !x.meshes.is_empty())), "{name}: {}", count(&after));
             }
         }
+    }
+
+    #[test]
+    fn hover_lights_only_the_presets_bound_to_the_live_hovered_key() {
+        let mut live = Live { modes: BTreeMap::new(), bound: [(3, 7), (5, 9), (8, 7)].into_iter().collect(), hover: None, fed: BTreeMap::new() };
+        assert!(live_hovered_presets(&live, 1.0).is_empty(), "no hover lights nothing");
+        live.hover = Some((7, 1.0));
+        assert_eq!(live_hovered_presets(&live, 1.0 + HOVER_HOLD), vec![3, 8]);
+        live.hover = Some((9, 1.0));
+        assert_eq!(live_hovered_presets(&live, 1.1), vec![5]);
+        assert!(live_hovered_presets(&live, 1.0 + HOVER_HOLD + 0.01).is_empty(), "an expired hover lights nothing");
+        live.hover = Some((1, 1.0));
+        assert!(live_hovered_presets(&live, 1.0).is_empty(), "an unbound key lights nothing");
     }
 
     #[test]

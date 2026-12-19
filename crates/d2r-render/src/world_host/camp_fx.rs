@@ -1030,6 +1030,31 @@ pub fn door_frustum_fast_on() -> bool {
     *ON.get_or_init(|| std::env::var(DOOR_FRUSTUM_FAST_ENV).map_or(true, |v| v.trim() != "0"))
 }
 
+const STATIC_LAYER_SPEC: (crate::object_pick::ObjectModeLayers, bool) = (crate::object_pick::ObjectModeLayers::constant(u32::MAX), false);
+
+/// Whether the live mode of a server key can change an instance's layer mask: only through hide-when-opened or
+/// mode-varying layers. Otherwise the mask is the neutral one in every mode.
+pub(crate) fn layer_mask_needs_key(layers: &crate::object_pick::ObjectModeLayers, hide_open: bool) -> bool {
+    hide_open || layers.is_mode_varying()
+}
+
+/// Whether a camp instance's bound server key can change what is staged for it: its pose (animated part) or its
+/// layer mask. The hover highlight needs no per-instance key ([`mark_hovered`]), so every other instance skips the lookup.
+pub(crate) fn instance_needs_bound_key(animated: bool, layers: &crate::object_pick::ObjectModeLayers, hide_open: bool) -> bool {
+    animated || layer_mask_needs_key(layers, hide_open)
+}
+
+/// ORs the hover highlight into `flags` (one per staged instance, in `owners` order) for owners bound to the hovered key.
+fn mark_hovered(flags: &mut Vec<bool>, owners: impl ExactSizeIterator<Item = usize>, hovered: &[usize]) {
+    if hovered.is_empty() {
+        return;
+    }
+    flags.resize(owners.len(), false);
+    for (f, o) in flags.iter_mut().zip(owners) {
+        *f |= hovered.contains(&o);
+    }
+}
+
 pub(crate) fn camp_prop_in_clip(world: &[f32; 16], clip: &[f32; 16]) -> bool {
     let (wx, wy, wz) = (world[12], world[13], world[14]);
     crate::map_shadows::box_in_clip(
@@ -1265,6 +1290,8 @@ impl CampModels {
         let frustum_clip = clip.filter(|_| door_frustum_fast_on());
         let fast_door = crate::object_pick::actors::door_anim::door_anim_fast_on();
         let highlight = crate::object_pick::actors::door_anim::highlight_on();
+        let hide_open_on = crate::object_pick::hide_opened_door_on();
+        let hovered_presets = if highlight { crate::object_pick::actors::door_anim::hovered_presets() } else { Vec::new() };
         let mut entry_highlights = Vec::new();
         let mut scratch_fw: Option<Vec<(usize, [f32; 16])>> = None;
         let mut mask_src = 0u8; // drharro Batch 24: 0 every instance, 1 vis_idx_scratch, 2 cull_idx
@@ -1294,10 +1321,13 @@ impl CampModels {
                 }
                 fw.push(base);
                 vis_idx.push(idx);
-                bound_keys.push(crate::object_pick::actors::door_anim::bound_key(self.owners[idx]));
-                any_part |= self.animated_parts.get(idx).is_some_and(Option::is_some);
+                let animated = self.animated_parts.get(idx).is_some_and(Option::is_some);
+                let (layers, hide_open) = self.layer_specs.get(idx).copied().unwrap_or(STATIC_LAYER_SPEC);
+                let key = if instance_needs_bound_key(animated, &layers, hide_open_on && hide_open) { crate::object_pick::actors::door_anim::bound_key(self.owners[idx]) } else { None };
+                bound_keys.push(key);
+                any_part |= animated;
             }
-            if highlight || any_part {
+            if any_part {
                 let entries: Vec<Option<crate::object_pick::actors::door_anim::Entry<'_>>> = vis_idx
                     .iter()
                     .zip(bound_keys.iter())
@@ -1323,13 +1353,8 @@ impl CampModels {
                     println!("906 {l}");
                 }
                 entry_highlights = flags;
-                if highlight {
-                    let still = crate::object_pick::actors::door_anim::highlight_flags(bound_keys.iter().copied());
-                    for (f, s) in entry_highlights.iter_mut().zip(still) {
-                        *f |= s;
-                    }
-                }
             }
+            mark_hovered(&mut entry_highlights, vis_idx.iter().map(|&idx| self.owners[idx]), &hovered_presets);
             self.vis_idx_scratch = vis_idx;
             mask_src = 1;
             scratch_fw = Some(fw);
@@ -1352,12 +1377,7 @@ impl CampModels {
                     println!("906 {l}");
                 }
                 entry_highlights = flags;
-                if highlight {
-                    let still = crate::object_pick::actors::door_anim::highlight_flags(self.owners.iter().map(|&o| crate::object_pick::actors::door_anim::bound_key(o)));
-                    for (f, s) in entry_highlights.iter_mut().zip(still) {
-                        *f |= s;
-                    }
-                }
+                mark_hovered(&mut entry_highlights, self.owners.iter().copied(), &hovered_presets);
             }
             if let Some([x0, z0, x1, z1]) = cull {
                 let mut fw = std::mem::take(&mut self.fw_scratch);
@@ -1391,10 +1411,13 @@ impl CampModels {
         };
         // drharro Batch 24 (int-z23 merge over loadperf culling): per-instance render-layer masks, positional
         // like `entry_highlights`, so they follow the culled `worlds` subset (vis_idx / XZ cull indices) or every instance.
-        let hide_open_on = crate::object_pick::hide_opened_door_on();
         self.hidden_doors.clear();
         let mut mask_of = |(entry, j): (usize, usize)| -> u32 {
             let o = self.owners[j];
+            let (ml, hide_open) = self.layer_specs.get(j).copied().unwrap_or(STATIC_LAYER_SPEC);
+            if !layer_mask_needs_key(&ml, hide_open_on && hide_open) {
+                return ml.neutral;
+            }
             let key = if mask_src == 1 {
                 bound_keys[entry]
             } else {
@@ -1403,7 +1426,6 @@ impl CampModels {
             let live_mode = key
                 .and_then(crate::object_pick::actors::door_anim::door_mode)
                 .unwrap_or(0);
-            let (ml, hide_open) = self.layer_specs.get(j).copied().unwrap_or((crate::object_pick::ObjectModeLayers::constant(u32::MAX), false));
             let animated = self.animated_parts.get(j).is_some_and(Option::is_some);
             if crate::object_pick::hides_all_mesh_in_mode(hide_open_on && hide_open, animated, live_mode) {
                 if ml.neutral != 0 && self.lifted.get(j).is_some_and(Option::is_some)
@@ -2171,6 +2193,47 @@ mod tests {
         assert!(camp_models_fast_for(Some("1")));
         assert!(!camp_models_fast_for(Some("0")));
         assert!(!camp_models_fast_for(Some(" 0 ")));
+    }
+
+    #[test]
+    fn bound_key_is_needed_only_for_animated_parts_or_key_dependent_layer_masks() {
+        use crate::object_pick::{hides_all_mesh_in_mode, ObjectModeLayers};
+        let flat = ObjectModeLayers::constant(0b11);
+        assert!(!instance_needs_bound_key(false, &flat, false));
+        assert!(instance_needs_bound_key(true, &flat, false));
+        assert!(instance_needs_bound_key(false, &flat, true));
+        let (layers, hide_open) = STATIC_LAYER_SPEC;
+        assert!(!instance_needs_bound_key(false, &layers, hide_open));
+        let varied = [
+            ObjectModeLayers { operating: 0b01, ..flat },
+            ObjectModeLayers { opened: 0b01, ..flat },
+            ObjectModeLayers { neutral: 0b01, ..flat },
+            ObjectModeLayers { special: [0b11, 0b11, 0b01, 0b11, 0b11], ..flat },
+            ObjectModeLayers { special: [0b01, 0b11, 0b11, 0b11, 0b11], ..flat },
+            ObjectModeLayers { special: [0b11, 0b11, 0b11, 0b11, 0b01], ..flat },
+        ];
+        for layers in varied {
+            assert!(instance_needs_bound_key(false, &layers, false), "{layers:?}");
+        }
+        // A skipped instance resolves to the neutral mask and stays drawn in every mode, so its key cannot matter.
+        for mode in 0..=7u8 {
+            assert_eq!(flat.mask_for_mode(mode), flat.neutral);
+            assert!(!hides_all_mesh_in_mode(false, false, mode));
+            assert!(!hides_all_mesh_in_mode(false, true, mode));
+        }
+    }
+
+    #[test]
+    fn hover_highlight_marks_only_owners_bound_to_the_hovered_key() {
+        let owners = [4usize, 9, 12, 9];
+        let mut flags = Vec::new();
+        mark_hovered(&mut flags, owners.iter().copied(), &[]);
+        assert!(flags.is_empty(), "no hover leaves the flags empty (all false)");
+        mark_hovered(&mut flags, owners.iter().copied(), &[9]);
+        assert_eq!(flags, [false, true, false, true]);
+        let mut animated = vec![true, false, false, false];
+        mark_hovered(&mut animated, owners.iter().copied(), &[12]);
+        assert_eq!(animated, [true, false, true, false], "animated flags are kept");
     }
 
     #[test]

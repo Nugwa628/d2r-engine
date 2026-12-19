@@ -478,6 +478,10 @@ impl Inputs {
     pub(crate) fn hovered(&self, key: u64, now: f64, hold: f64) -> bool {
         self.modes.lock().unwrap_or_else(|e| e.into_inner()).hover.is_some_and(|(k, t)| k == key && now - t <= hold)
     }
+    /// The hovered server key while its last report is within `hold` seconds of `now`.
+    pub(crate) fn hovered_key(&self, now: f64, hold: f64) -> Option<u64> {
+        self.modes.lock().unwrap_or_else(|e| e.into_inner()).hover.filter(|&(_, t)| now - t <= hold).map(|(k, _)| k)
+    }
     pub(crate) fn forget(&self, key: u64) {
         let mut rows = self.modes.lock().unwrap_or_else(|e| e.into_inner());
         rows.modes.remove(&key);
@@ -534,6 +538,9 @@ impl WorldObjects {
     pub(crate) fn forget(&self, key: u64) {
         // The renderer retains the spawned variant until it retires the corresponding serials.
         self.visit(|_| self.inputs.forget(key));
+    }
+    pub(crate) fn presets_bound_to(&self, key: u64) -> Vec<usize> {
+        crate::object_pick::actors::door_anim::presets_of(&self.bound.lock().unwrap_or_else(|e| e.into_inner()), key)
     }
     pub(crate) fn bound_key(&self, preset: usize) -> Option<u64> {
         self.bound.lock().unwrap_or_else(|e| e.into_inner()).get(&preset).copied()
