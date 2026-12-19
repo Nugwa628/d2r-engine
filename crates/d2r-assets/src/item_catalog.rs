@@ -327,6 +327,24 @@ pub struct RunewordEntry {
     pub display_name: Option<String>,
 }
 
+/// One parsed `runes.txt` recipe row for socket-order matching without requiring a numeric string id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunewordRecipe {
+    pub row: u16,
+    pub key: String,
+    pub display_name: Option<String>,
+    pub complete: bool,
+    pub itypes: Vec<String>,
+    pub etypes: Vec<String>,
+    pub runes: Vec<ItemCode>,
+}
+
+impl RunewordRecipe {
+    pub fn display_name(&self) -> Option<&str> {
+        self.display_name.as_deref()
+    }
+}
+
 /// The name-bearing quality fields of one item INSTANCE, in wire numbering (decoded by the item packet reader).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WireNames {
@@ -809,6 +827,7 @@ pub struct ItemCatalog {
     rare: Vec<AffixEntry>,
     low_quality: Vec<AffixEntry>,
     runewords: HashMap<u16, RunewordEntry>,
+    runeword_recipes: Vec<RunewordRecipe>,
     /// itemstatcost.txt save widths of [`TAIL_STATS`] that were found.
     stat_saves: HashMap<u16, StatSave>,
     /// Every readable itemstatcost.txt row's save columns ([`Self::stat_defs`]).
@@ -1001,11 +1020,56 @@ impl ItemCatalog {
         };
         let low_quality = affixes(name_tables[5].as_ref(), AffixTable::LowQuality).unwrap_or_default();
         let mut runewords = HashMap::new();
+        let mut runeword_recipes = Vec::new();
         if let Some(t) = name_tables[6].as_ref() {
-            for (row, key) in records(t, "Name") {
+            let mut row_count = 0u32;
+            for r in &t.rows {
+                let raw_key = t.get(r, "Name");
+                if raw_key == "Expansion" {
+                    continue;
+                }
+                let row = u16::try_from(row_count).unwrap_or(u16::MAX);
+                row_count += 1;
+                let key = raw_key.to_string();
+                let display_name = lookup(&key);
+                let complete = t.get(r, "complete").parse::<i64>().unwrap_or(0) != 0;
+                let itypes: Vec<String> = ["itype1", "itype2", "itype3", "itype4", "itype5", "itype6"]
+                    .iter()
+                    .map(|col| t.get(r, col))
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                let etypes: Vec<String> = ["etype1", "etype2", "etype3"]
+                    .iter()
+                    .map(|col| t.get(r, col))
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                let mut runes = Vec::new();
+                let mut valid_runes = true;
+                for col in ["Rune1", "Rune2", "Rune3", "Rune4", "Rune5", "Rune6"] {
+                    let cell = t.get(r, col);
+                    if cell.is_empty() {
+                        continue;
+                    }
+                    match ItemCode::new(cell) {
+                        Some(code) => runes.push(code),
+                        None => valid_runes = false,
+                    }
+                }
+                if valid_runes && !runes.is_empty() {
+                    runeword_recipes.push(RunewordRecipe {
+                        row,
+                        key: key.clone(),
+                        display_name: display_name.clone(),
+                        complete,
+                        itypes,
+                        etypes,
+                        runes,
+                    });
+                }
                 let Some(&id) = string_ids.iter().find_map(|m| m.get(&key)) else { continue };
                 let Ok(string_id) = u16::try_from(id) else { continue };
-                let display_name = lookup(&key);
                 runewords.entry(string_id).or_insert(RunewordEntry { string_id, row, key, display_name });
             }
         }
@@ -1196,7 +1260,8 @@ impl ItemCatalog {
                 if index == "Expansion" {
                     continue; // separator row, not a record
                 }
-                let id = if with_id { t.get(r, "*ID").parse::<u16>().ok() } else { u16::try_from(record).ok() };
+                let raw_id = if with_id { t.get(r, "*ID") } else { "" };
+                let id = if raw_id.is_empty() { u16::try_from(record).ok() } else { raw_id.parse::<u16>().ok() };
                 record += 1;
                 let Some(id) = id else { continue };
                 let code = ItemCode::new(t.get(r, code_col));
@@ -1239,6 +1304,7 @@ impl ItemCatalog {
             rare,
             low_quality,
             runewords,
+            runeword_recipes,
             stat_saves,
             stat_defs,
             stat_ops,
@@ -1369,6 +1435,21 @@ impl ItemCatalog {
     /// The runes.txt record whose `Name` key has the string id `string_id` (the item packet's runeword value).
     pub fn runeword(&self, string_id: u16) -> Option<&RunewordEntry> {
         self.runewords.get(&string_id)
+    }
+
+    /// Matches a socketed base item and ordered filler codes against `runes.txt` recipes.
+    pub fn match_runeword(&self, entry: &ItemEntry, socket_total: u8, filler_codes: &[&ItemCode]) -> Option<&RunewordRecipe> {
+        let count = usize::from(socket_total);
+        if count == 0 || filler_codes.len() != count {
+            return None;
+        }
+        self.runeword_recipes.iter().find(|recipe| {
+            recipe.complete
+                && recipe.runes.len() == count
+                && recipe.runes.iter().zip(filler_codes).all(|(expected, actual)| expected == *actual)
+                && !recipe.etypes.iter().any(|etype| entry.is_type(etype))
+                && recipe.itypes.iter().any(|itype| entry.is_type(itype))
+        })
     }
 
     /// The name of one item instance from its decoded fields (rules in the module doc). `entry` is the instance's
@@ -3101,5 +3182,74 @@ mod tests {
             renewed.icon.hd.path(),
             Some("data/hd/global/ui/items/misc/charm/charm_large3.sprite")
         );
+    }
+
+    #[test]
+    fn blank_star_id_cells_fall_back_to_sequential_record_index() {
+        let mut f = fixture();
+        f.files.insert(
+            UNIQUEITEMS,
+            "index\t*ID\tcode\tinvfile\n\
+             First Unique\t\thax\tinvhaxgn\n\
+             Armor\t\t\t\n\
+             Expansion\t\t\t\n\
+             Second Unique\t\tamu\tinvamu2\n\
+             Invalid Row\tbad\thax\t\n\
+             Third Unique\t\tci0\t\n"
+                .to_string(),
+        );
+        f.files.insert(
+            SETITEMS,
+            "index\t*ID\titem\tinvfile\n\
+             Set First\t\thax\t\n\
+             Category Header\t\t\t\n\
+             Expansion\t\t\t\n\
+             Set Second\t\tamu\t\n"
+                .to_string(),
+        );
+        let cat = ItemCatalog::load(&f, DEFAULT_LANGUAGE);
+        assert_eq!(cat.quality_row(QualityKind::Unique, 0).map(|r| r.index.as_str()), Some("First Unique"));
+        assert_eq!(cat.quality_row(QualityKind::Unique, 1).map(|r| (r.index.as_str(), r.code.is_none())), Some(("Armor", true)));
+        assert_eq!(cat.quality_row(QualityKind::Unique, 2).map(|r| r.index.as_str()), Some("Second Unique"));
+        assert!(cat.quality_row(QualityKind::Unique, 3).is_none());
+        assert_eq!(cat.quality_row(QualityKind::Unique, 4).map(|r| r.index.as_str()), Some("Third Unique"));
+        assert_eq!(cat.quality_row(QualityKind::Set, 0).map(|r| r.index.as_str()), Some("Set First"));
+        assert_eq!(cat.quality_row(QualityKind::Set, 1).map(|r| (r.index.as_str(), r.code.is_none())), Some(("Category Header", true)));
+        assert_eq!(cat.quality_row(QualityKind::Set, 2).map(|r| r.index.as_str()), Some("Set Second"));
+    }
+
+    #[test]
+    fn runeword_recipe_matching_works_for_idless_names_and_enforces_types_and_order() {
+        let mut f = fixture();
+        f.files.insert(
+            RUNES,
+            "Name\tcomplete\titype1\titype2\tetype1\tRune1\tRune2\tRune3\n\
+             IncompleteWord\t0\tweap\t\t\tr01\tr02\t\n\
+             Expansion\t\t\t\t\t\t\t\n\
+             ExcludedAxeWord\t1\tweap\t\taxe\tr01\tr02\t\n\
+             MeleeWord\t1\tmele\tcirc\t\tr01\tr02\t\n\
+             ThreeRuneWord\t1\tweap\t\t\tr01\tr02\tr03\n"
+                .to_string(),
+        );
+        f.files.insert(
+            STRING_FILES[1],
+            r#"[{"Key":"MeleeWord","enUS":"Iron Oath"},{"Key":"ExcludedAxeWord","enUS":"Not For Axes"},{"Key":"ThreeRuneWord","enUS":"Triple Edge"}]"#
+                .to_string(),
+        );
+        let cat = ItemCatalog::load(&f, DEFAULT_LANGUAGE);
+        let hax = cat.resolve(&code("hax")).unwrap();
+        let ci0 = cat.resolve(&code("ci0")).unwrap();
+        let amu = cat.resolve(&code("amu")).unwrap();
+        let (r01, r02, r03) = (code("r01"), code("r02"), code("r03"));
+
+        let matched = cat.match_runeword(hax, 2, &[&r01, &r02]).expect("skips incomplete and etype-excluded recipes");
+        assert_eq!(matched.key, "MeleeWord");
+        assert_eq!(matched.display_name(), Some("Iron Oath"));
+        assert_eq!(cat.match_runeword(ci0, 2, &[&r01, &r02]).and_then(RunewordRecipe::display_name), Some("Iron Oath"));
+        assert!(cat.match_runeword(hax, 2, &[&r02, &r01]).is_none(), "rune order matters");
+        assert!(cat.match_runeword(hax, 3, &[&r01, &r02]).is_none(), "socket_total must equal filler count");
+        assert!(cat.match_runeword(hax, 2, &[&r01, &r02, &r03]).is_none());
+        assert!(cat.match_runeword(amu, 2, &[&r01, &r02]).is_none(), "itype must match");
+        assert_eq!(cat.match_runeword(hax, 3, &[&r01, &r02, &r03]).and_then(RunewordRecipe::display_name), Some("Triple Edge"));
     }
 }

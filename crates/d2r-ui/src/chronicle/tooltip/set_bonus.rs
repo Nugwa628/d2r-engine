@@ -1,7 +1,7 @@
 //! Conditional descriptions for catalog previews. Never fold these into the
 //! item's base stats or infer equipped pieces from Chronicle discoveries.
 
-use super::{HashMap, Key, Kind, Lines, Previews, Roll, Row, Tables, field, index, rows};
+use super::{HashMap, Key, Kind, Lines, Previews, Roll, Row, Tables, field, index, quality_row_id, rows};
 
 const PIECE: u8 = 2;
 const SET: u8 = 4;
@@ -16,10 +16,16 @@ pub(super) fn append(
 ) {
     // Preserve file order inside each set, including pieces omitted by catalog
     // filters. The companion slots use this order with the current piece removed.
-    let mut groups: HashMap<_, Vec<_>> = HashMap::new();
+    let mut groups: HashMap<_, Vec<(Option<u32>, Row<'_>)>> = HashMap::new();
+    let mut record = 0u32;
     for row in rows(setitems) {
+        if row.is_empty() || field(&row, "index") == "Expansion" {
+            continue;
+        }
+        let id = quality_row_id(&row, record);
+        record += 1;
         if let Some(&set) = row.get("set") {
-            groups.entry(set).or_default().push(row);
+            groups.entry(set).or_default().push((id, row));
         }
     }
     let definitions = index(sets, "index");
@@ -51,8 +57,8 @@ pub(super) fn append(
             }
         }
 
-        for (own, piece) in members.iter().enumerate() {
-            let Ok(id) = field(piece, "*ID").parse() else { continue };
+        for (own, (id, piece)) in members.iter().enumerate() {
+            let Some(id) = *id else { continue };
             let Some(lines) = previews.get_mut(&Key { kind: Kind::Set, id }) else { continue };
             // Same indexing as the client's resistance_items::set_list_active.
             // A sparse list retains its original slot, even if prior slots are blank.
@@ -60,7 +66,7 @@ pub(super) fn append(
                 let condition = match field(piece, "add func") {
                     "1" => {
                         let other = if list < own { list } else { list + 1 };
-                        let key = field(&members[other], "index");
+                        let key = field(&members[other].1, "index");
                         let Some(name) = names.get(key).filter(|s| !s.is_empty()) else { continue };
                         format!("+ {name}")
                     }
@@ -174,5 +180,15 @@ mod tests {
         let mut missing = Previews::from([(key(8), vec![])]);
         append(&mut missing, &tables, items, sets, &HashMap::new(), "");
         assert!(missing[&key(8)].is_empty());
+
+        let blank_id_items = "index\t*ID\tset\tadd func\taprop1a\tamin1a\tamax1a\n\
+                              First\t\tS\t2\tp\t3\t3\n\
+                              Heading\t\t\t\t\t\t\n\
+                              Expansion\t\tS\t\t\t\t\n\
+                              Second\t\tS\t\t\t\t";
+        let mut blank_previews = Previews::from([(key(0), vec![]), (key(2), vec![])]);
+        append(&mut blank_previews, &tables, blank_id_items, sets, &names, "");
+        assert_eq!(blank_previews[&key(0)][0], ("+3 (2/2)".to_string(), PIECE));
+        assert_eq!(blank_previews[&key(2)][0], ("Collection".to_string(), SET));
     }
 }

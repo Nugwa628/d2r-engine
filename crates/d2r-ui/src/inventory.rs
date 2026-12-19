@@ -1345,12 +1345,30 @@ pub struct SocketArea<'l> {
     pub size: [u8; 2],
 }
 
+fn socket_draw_size(at: SocketArea<'_>, native: [f32; 2]) -> Option<[f32; 2]> {
+    if at.size[0] == 0 || at.size[1] == 0 || at.area.w <= 0. || at.area.h <= 0. {
+        return None;
+    }
+    let cell = [at.area.w / f32::from(at.size[0]), at.area.h / f32::from(at.size[1])];
+    Some([native[0].min(cell[0]), native[1].min(cell[1])])
+}
+
+fn fit_socket_filler(area: Rect, raw: [f32; 2]) -> Rect {
+    let scale = if raw[0] > 0. && raw[1] > 0. {
+        (area.w / raw[0]).min(area.h / raw[1]).min(1.)
+    } else {
+        1.
+    };
+    let s = [raw[0] * scale, raw[1] * scale];
+    Rect::new(area.x + (area.w - s[0]) * 0.5, area.y + (area.h - s[1]) * 0.5, s[0], s[1])
+}
+
 /// The one socket drawer of the panels (module note), `origin` = the panel origin in pixels. Returns the pictures
 /// drawn (socket and filler pictures); none without the socket picture's sheet or an arrangement.
 pub fn draw_socket_area(ui: &mut Ui<'_>, origin: [f32; 2], at: SocketArea<'_>, widget_scale: f32, pictures: &[SocketPicture<'_>]) -> usize {
     let Some(socket) = ui.sheet(at.sheet) else { return 0 };
     let (sw, sh) = socket.frame_size(0);
-    let native = [sw as f32 * widget_scale, sh as f32 * widget_scale];
+    let Some(native) = socket_draw_size(at, [sw as f32 * widget_scale, sh as f32 * widget_scale]) else { return 0 };
     let Some(rects) = socket_rects(at.area, at.size, pictures.len(), native) else { return 0 };
     let mut drawn = 0;
     for (spot, icon) in socket_layers(&rects, pictures) {
@@ -1367,12 +1385,8 @@ pub fn draw_socket_area(ui: &mut Ui<'_>, origin: [f32; 2], at: SocketArea<'_>, w
         drawn += 1;
         if let Some(filler) = filler {
             let (fw, fh) = filler.frame_size(0);
-            let mut s = [ui.px(fw as f32 * widget_scale), ui.px(fh as f32 * widget_scale)];
-            if ui.mode.is_classic() && s[0] > 0. && s[1] > 0. {
-                let fit = (area.w / s[0]).min(area.h / s[1]).min(1.0);
-                s = [s[0] * fit, s[1] * fit];
-            }
-            ui.image_in(&filler, 0, Rect::new(area.x + (area.w - s[0]) * 0.5, area.y + (area.h - s[1]) * 0.5, s[0], s[1]), [1.; 4]);
+            let raw = [ui.px(fw as f32 * widget_scale), ui.px(fh as f32 * widget_scale)];
+            ui.image_in(&filler, 0, fit_socket_filler(area, raw), [1.; 4]);
             drawn += 1;
         }
     }
@@ -2829,6 +2843,35 @@ mod tests {
         assert!((fills.unusable[0] - 128. / 255.).abs() < 1e-4 && fills.unusable[1] == 0.);
         assert!((fills.stored[2] - 128. / 255.).abs() < 1e-4 && fills.stored[0] == 0.);
         assert!((fills.unusable[3] - 63. / 255.).abs() < 1e-4);
+    }
+
+    #[test]
+    fn hd_socket_hover_clamps_to_non_square_cell_and_aspect_fits_filler() {
+        let spot = SocketArea {
+            sheet: "PANEL/gemsocket",
+            area: LRect { x: 100., y: 200., w: 196., h: 282. },
+            size: [2, 3],
+        };
+        let clamped = socket_draw_size(spot, [98., 98.]).unwrap();
+        assert_eq!(clamped, [98., 94.]);
+        let rects = socket_rects(spot.area, spot.size, 6, clamped).unwrap();
+        for rect in &rects {
+            assert_eq!([rect.w, rect.h], [98., 94.]);
+            assert!(rect.x >= spot.area.x && rect.x + rect.w <= spot.area.x + spot.area.w + 1e-3);
+            assert!(rect.y >= spot.area.y && rect.y + rect.h <= spot.area.y + spot.area.h + 1e-3);
+        }
+
+        let cell_area = Rect::new(100., 200., 98., 94.);
+        let square_filler = fit_socket_filler(cell_area, [98., 98.]);
+        assert!((square_filler.w - 94.).abs() < 1e-3 && (square_filler.h - 94.).abs() < 1e-3);
+        assert!((square_filler.x - 102.).abs() < 1e-3 && (square_filler.y - 200.).abs() < 1e-3);
+
+        let wide_filler = fit_socket_filler(cell_area, [196., 98.]);
+        assert!((wide_filler.w - 98.).abs() < 1e-3 && (wide_filler.h - 49.).abs() < 1e-3);
+        assert!((wide_filler.x - 100.).abs() < 1e-3 && (wide_filler.y - 222.5).abs() < 1e-3);
+
+        let small_filler = fit_socket_filler(cell_area, [64., 64.]);
+        assert_eq!(small_filler, Rect::new(117., 215., 64., 64.));
     }
 }
 

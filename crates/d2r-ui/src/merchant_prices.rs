@@ -450,11 +450,23 @@ impl PriceTables {
             let body = text(path)?;
             let tsv = Tsv::parse(&body);
             let c = |n: &str| tsv.col(n).map_err(at(path));
-            let (id, mult, add) = (c("*ID")?, c("cost mult")?, c("cost add")?);
-            Ok(tsv
-                .records()
-                .filter_map(|r| cell(r, id).parse::<u16>().ok().map(|i| (i, CostMod { add: int(cell(r, add)), mult: int(cell(r, mult)) })))
-                .collect())
+            let (id, mult, add) = (tsv.col("*ID").ok(), c("cost mult")?, c("cost add")?);
+            let index = tsv.col("index").ok();
+            let mut out = HashMap::new();
+            let mut record = 0u32;
+            for r in &tsv.rows {
+                let is_expansion = index.map_or_else(|| r.first() == Some(&"Expansion"), |col| cell(r, col) == "Expansion");
+                if is_expansion {
+                    continue;
+                }
+                let raw = id.map(|col| cell(r, col)).unwrap_or("");
+                let row_id = if raw.is_empty() { u16::try_from(record).ok() } else { raw.parse::<u16>().ok() };
+                record += 1;
+                if let Some(i) = row_id {
+                    out.insert(i, CostMod { add: int(cell(r, add)), mult: int(cell(r, mult)) });
+                }
+            }
+            Ok(out)
         };
         t.uniques = by_id(UNIQUEITEMS)?;
         t.sets = by_id(SETITEMS)?;
@@ -1080,3 +1092,41 @@ fn int(s: &str) -> i64 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod blank_id_tests {
+    use super::*;
+
+    #[test]
+    fn blank_star_id_cells_in_unique_and_set_tables_use_sequential_record_index() {
+        let files: Vec<(&str, &str)> = vec![
+            (ITEMTYPES, "ItemType\tCode\tEquiv1\tEquiv2\tRepair\tQuiver\tThrowable\tStaffMods\tClass\nWeapon\tweap\t\t\t1\t\t0\t\t\n"),
+            (WEAPONS, "name\ttype\ttype2\tcode\tdurability\tnodurability\tlevel\tcost\tgamble cost\tnormcode\tubercode\tultracode\tstackable\tminstack\tmaxstack\nSword\tweap\t\twpn\t30\t0\t10\t1000\t0\t\t\t\t0\t0\t0\n"),
+            (ARMOR, "name\tminac\tmaxac\tdurability\tnodurability\tlevel\tcost\tgamble cost\tcode\tnormcode\tubercode\tultracode\tstackable\tminstack\tmaxstack\ttype\ttype2\n"),
+            (MISC, "name\tlevel\tnodurability\tcost\tgamble cost\tcode\ttype\ttype2\tstackable\tminstack\tmaxstack\n"),
+            (MAGICPREFIX, "Name\tmultiply\tadd\n"),
+            (MAGICSUFFIX, "Name\tmultiply\tadd\n"),
+            (AUTOMAGIC, "Name\tmultiply\tadd\n"),
+            (UNIQUEITEMS, "index\t*ID\tcost mult\tcost add\nFirst\t\t1024\t100\nHeading\t\t\t\nExpansion\t\t9999\t9999\nSecond\t\t2048\t500\n"),
+            (SETITEMS, "index\t*ID\tcost mult\tcost add\nSetFirst\t\t512\t50\nExpansion\t\t9999\t9999\nSetHeading\t\t\t\nSetSecond\t\t1024\t200\n"),
+            (SKILLS, "skill\t*Id\treqlevel\tcost mult\tcost add\n"),
+            (ITEMSTATCOST, "Stat\t*ID\tEncode\tAdd\tMultiply\nitem_singleskill\t107\t1\t0\t0\nitem_indesctructible\t152\t\t\t\nitem_charged_skill\t204\t3\t0\t0\nitem_replenish_durability\t252\t\t\t\nitem_replenish_quantity\t253\t\t\t\nitem_extra_stack\t254\t\t\t\n"),
+            (BOOKS, "Name\tCostPerCharge\n"),
+            (MONSTATS, "Id\tLevel\tLevel(N)\tLevel(H)\ntester\t1\t1\t1\n"),
+            (NPC, "npc\tbuy mult\tsell mult\trep mult\tquestflag A\tquestbuymult A\tquestsellmult A\tquestrepmult A\tquestflag B\tquestbuymult B\tquestsellmult B\tquestrepmult B\tquestflag C\tquestbuymult C\tquestsellmult C\tquestrepmult C\tmax buy\tmax buy (N)\tmax buy (H)\ntester\t512\t1024\t128\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t5000\t30000\t35000\n"),
+        ];
+        let tables = PriceTables::load(|p| {
+            files.iter().find(|(k, _)| *k == p).map(|(_, v)| v.as_bytes().to_vec()).ok_or_else(|| format!("missing {p}"))
+        }).unwrap();
+        let no_quest = |_: u16| Some(false);
+        let ctx = PriceContext { npc_class: 0, difficulty: 0, player_level: Some(10), reduced_prices: Some(0), quest_reward: &no_quest };
+        let base = PriceItem { code: "wpn", identified: true, durability: Some((30, 30)), socket_fillers: Some(&[]), stats: Some(&[]), ..Default::default() };
+
+        // Unique record 2 (after record 0 First, record 1 Heading, skipped Expansion): 1000 + 500 + 1000 * 2048 / 1024 = 3500.
+        let uniq = PriceItem { quality: Some(7), quality_row: QualityRow::Row(2), ..base.clone() };
+        assert_eq!(tables.price(&uniq, &ctx, Transaction::Buy).unwrap().gold, 3500);
+        // Set record 2 (after record 0 SetFirst, skipped Expansion, record 1 SetHeading): 1000 + 200 + 1000 * 1024 / 1024 = 2200.
+        let set_item = PriceItem { quality: Some(5), quality_row: QualityRow::Row(2), ..base };
+        assert_eq!(tables.price(&set_item, &ctx, Transaction::Buy).unwrap().gold, 2200);
+    }
+}

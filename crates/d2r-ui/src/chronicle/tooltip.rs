@@ -33,6 +33,15 @@ fn field<'a>(row: &Row<'a>, key: &str) -> &'a str {
     row.get(key).copied().unwrap_or_default()
 }
 
+fn quality_row_id(row: &Row<'_>, record: u32) -> Option<u32> {
+    let raw = field(row, "*ID");
+    if raw.is_empty() {
+        u16::try_from(record).ok().map(u32::from)
+    } else {
+        raw.parse().ok()
+    }
+}
+
 fn index<'a>(text: &'a str, key: &str) -> HashMap<&'a str, Row<'a>> {
     rows(text).filter_map(|row| Some((*row.get(key)?, row))).collect()
 }
@@ -71,8 +80,14 @@ fn build(read: impl Fn(&str) -> Result<Vec<u8>, String>) -> Previews {
     let mut previews = Previews::new();
     for (kind, table, column) in [(Kind::Unique, "uniqueitems", "code"), (Kind::Set, "setitems", "item")] {
         let source = excel(table);
+        let mut record = 0u32;
         for row in rows(&source) {
-            let Ok(id) = field(&row, "*ID").parse() else { continue };
+            if row.is_empty() || field(&row, "index") == "Expansion" {
+                continue;
+            }
+            let row_record = record;
+            record += 1;
+            let Some(id) = quality_row_id(&row, row_record) else { continue };
             let code = field(&row, column);
             let weapon = weapons.get(code);
             let Some(base) = weapon.or_else(|| bases.get(code)) else { continue };

@@ -101,6 +101,7 @@ pub const SKILL_STRINGS: &str = "data/local/lng/strings/skills.json";
 pub const DAMAGE_PAIRS: [(u16, u16); 7] = [(17, 18), (21, 22), (23, 24), (48, 49), (50, 51), (52, 53), (54, 55)];
 /// Poison damage stats (module note).
 pub const POISON: [u16; 3] = [57, 58, 59];
+const STAT_LEVEL: u16 = 12;
 
 /// The description columns of one `itemstatcost.txt` row with their `item-modifiers.json` strings. A string is
 /// `None` when its key is blank or not installed.
@@ -138,6 +139,7 @@ pub struct StatTextRow {
 #[derive(Clone, Debug, Default)]
 pub struct StatText {
     rows: BTreeMap<u16, StatTextRow>,
+    stat_id_by_name: HashMap<String, u16>,
     enhanced_damage: Option<String>,
     socket_damage: HashMap<&'static str, String>,
     /// `ModStre9u` ("Repairs 1 durability in %d seconds") for `descfunc 11` when value < 100.
@@ -195,16 +197,21 @@ impl StatText {
         let (desc_val, group_val) = (pos("descval"), pos("dgrpval"));
         let text = |k: &str| (!k.is_empty()).then(|| strings.get(k).cloned()).flatten();
         let mut rows = BTreeMap::new();
+        let mut stat_id_by_name = HashMap::new();
         for (i, r) in lines.enumerate() {
             let c = |n: usize| cell(&r, col[n]);
             let id = match star.map(|s| cell(&r, s)).filter(|s| !s.is_empty()) {
                 Some(s) => s.parse::<u16>().map_err(|_| format!("itemstatcost.txt row {i} has `*ID` {s}"))?,
                 None => u16::try_from(i).map_err(|_| format!("itemstatcost.txt row {i}: too many rows"))?,
             };
+            let stat = c(0).to_string();
+            if !stat.is_empty() {
+                stat_id_by_name.entry(stat.clone()).or_insert(id);
+            }
             rows.insert(
                 id,
                 StatTextRow {
-                    stat: c(0).to_string(),
+                    stat,
                     param_bits: c(1).parse().unwrap_or(0),
                     op: c(2).parse().ok(),
                     op_param: op_param.and_then(|col| cell(&r, col).parse().ok()),
@@ -231,11 +238,40 @@ impl StatText {
             );
         }
         let socket_damage = SOCKET_TEMPLATES.into_iter().filter_map(|key| text(key).map(|value| (key, value))).collect();
-        Ok(Self { rows, enhanced_damage: text("strModEnhancedDamage"), socket_damage, repair_in_seconds: text("ModStre9u") })
+        Ok(Self { rows, stat_id_by_name, enhanced_damage: text("strModEnhancedDamage"), socket_damage, repair_in_seconds: text("ModStre9u") })
     }
 
     pub fn get(&self, id: u16) -> Option<&StatTextRow> {
         self.rows.get(&id)
+    }
+
+    pub fn stat_id_by_name(&self, name: &str) -> Option<u16> {
+        self.stat_id_by_name.get(name).copied()
+    }
+
+    /// Formats a single scalar character stat across `descfunc` 1..=5, 12, 19, 20, 21, and 29.
+    pub fn format_stat_line(&self, stat: u16, value: i32) -> Option<String> {
+        if value == 0 {
+            return None;
+        }
+        let row = self.rows.get(&stat)?;
+        if matches!(row.op, Some(2..=7)) {
+            return None;
+        }
+        let tmpl = if value < 0 { row.neg.as_deref()? } else { row.pos.as_deref()? };
+        let line = match row.func? {
+            f @ (1..=4) => format_classic_or_printf(f, row.desc_val, tmpl, value)?,
+            5 => {
+                let pct = i32::try_from((i64::from(value) * 100) / 128).ok()?;
+                format_descfunc_5(row.desc_val, tmpl, pct)?
+            }
+            12 => format_descfunc_12(tmpl, value)?,
+            19 => format_value(tmpl, value)?,
+            f @ (20 | 21) => format_classic_or_printf(f, row.desc_val, tmpl, value)?,
+            29 => format_value(tmpl, value.saturating_abs())?,
+            _ => return None,
+        };
+        with_str2(&row.str2_key, row.str2.as_ref(), line).ok()
     }
 
     pub fn len(&self) -> usize {
@@ -462,15 +498,45 @@ pub struct Viewer {
     pub level: Option<u32>,
 }
 
+/// Unit stats available to `op` 2..=5 `op base` scaling: character level and optional full attribute map.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatViewer<'a> {
+    pub level: Option<u32>,
+    pub attributes: Option<&'a BTreeMap<u16, u32>>,
+}
+
+impl<'a> StatViewer<'a> {
+    pub fn from_level(level: Option<u32>) -> Self {
+        Self { level, attributes: None }
+    }
+
+    pub fn with_attributes(level: Option<u32>, attributes: &'a BTreeMap<u16, u32>) -> Self {
+        Self { level, attributes: Some(attributes) }
+    }
+
+    pub fn stat_value(&self, id: u16) -> Option<u32> {
+        if id == STAT_LEVEL {
+            return self.level.or_else(|| self.attributes.and_then(|attrs| attrs.get(&id).copied()));
+        }
+        self.attributes.and_then(|attrs| attrs.get(&id).copied())
+    }
+}
+
+impl From<Viewer> for StatViewer<'static> {
+    fn from(viewer: Viewer) -> Self {
+        Self::from_level(viewer.level)
+    }
+}
+
 /// The hover path's property lines (module note: the unknown sources stay apart). `text` `None` = the installed
 /// itemstatcost.txt / item-modifiers.json were not read.
 pub fn property_lines(text: Option<&StatText>, names: &SkillNames, source: &StatSource) -> Vec<StatLine> {
-    property_lines_inner(text, names, source, Viewer::default(), false)
+    property_lines_inner(text, names, source, StatViewer::default(), false)
 }
 
 /// items: [`property_lines`] for `viewer` (the by-character-level rows).
 pub fn property_lines_for(text: Option<&StatText>, names: &SkillNames, source: &StatSource, viewer: Viewer) -> Vec<StatLine> {
-    property_lines_inner(text, names, source, viewer, false)
+    property_lines_inner(text, names, source, viewer.into(), false)
 }
 
 /// Property lines with confirmed character level for `op` 2..=5 per-level stats,
@@ -478,11 +544,18 @@ pub fn property_lines_for(text: Option<&StatText>, names: &SkillNames, source: &
 pub fn property_lines_with_level(
     text: Option<&StatText>, names: &SkillNames, source: &StatSource, char_level: Option<u32>,
 ) -> Vec<StatLine> {
-    property_lines_inner(text, names, source, Viewer { level: char_level }, true)
+    property_lines_inner(text, names, source, StatViewer::from_level(char_level), true)
+}
+
+/// Property lines with full viewer stats for generalized `op` 2..=5 `op base` scaling and extended descfuncs.
+pub fn property_lines_with_viewer(
+    text: Option<&StatText>, names: &SkillNames, source: &StatSource, viewer: StatViewer<'_>,
+) -> Vec<StatLine> {
+    property_lines_inner(text, names, source, viewer, true)
 }
 
 fn property_lines_inner(
-    text: Option<&StatText>, names: &SkillNames, source: &StatSource, viewer: Viewer, extended: bool,
+    text: Option<&StatText>, names: &SkillNames, source: &StatSource, viewer: StatViewer<'_>, extended: bool,
 ) -> Vec<StatLine> {
     match (source, text) {
         (StatSource::NotDecoded, _) => vec![StatLine::NotDecoded],
@@ -516,17 +589,22 @@ fn merge(stats: &[StatValue]) -> BTreeMap<(u16, u32), i64> {
 
 /// The property lines of the given stats (module note). `complete` = every passed list ended with its terminator.
 pub fn stat_lines(text: &StatText, names: &SkillNames, stats: &[StatValue], complete: bool) -> Vec<StatLine> {
-    format_stat_lines_inner(text, names, stats, complete, false, None, Viewer::default(), false)
+    format_stat_lines_inner(text, names, stats, complete, false, None, StatViewer::default(), false)
 }
 
 /// items: [`stat_lines`] for `viewer` (the by-character-level rows).
 pub fn stat_lines_for(text: &StatText, names: &SkillNames, stats: &[StatValue], complete: bool, viewer: Viewer) -> Vec<StatLine> {
-    format_stat_lines_inner(text, names, stats, complete, false, None, viewer, false)
+    format_stat_lines_inner(text, names, stats, complete, false, None, viewer.into(), false)
+}
+
+/// Property lines for the given stats with full viewer attributes and extended descfunc support.
+pub fn stat_lines_with_viewer(text: &StatText, names: &SkillNames, stats: &[StatValue], complete: bool, viewer: StatViewer<'_>) -> Vec<StatLine> {
+    format_stat_lines_inner(text, names, stats, complete, false, None, viewer, true)
 }
 
 fn format_stat_lines_inner(
     text: &StatText, names: &SkillNames, stats: &[StatValue], complete: bool, socketed: bool,
-    poison_sources: Option<usize>, viewer: Viewer, extended: bool,
+    poison_sources: Option<usize>, viewer: StatViewer<'_>, extended: bool,
 ) -> Vec<StatLine> {
     let mut merged = merge(stats);
     let prio = |id: u16| text.get(id).map_or(0, |r| r.priority);
@@ -768,31 +846,77 @@ fn group_line(text: &StatText, members: &[u16], value: i64) -> Result<String, Wh
     }
 }
 
-/// items + Round 37: the shown value of an `op` 2..=5 row (module note).
-fn by_level(row: &StatTextRow, value: i64, viewer: Viewer, extended: bool) -> Result<i64, Why> {
-    let Some(level) = viewer.level else {
-        return Err(Why::ByLevel);
+fn format_classic(func: u8, desc_val: Option<u8>, tmpl: &str, value: i32) -> Option<String> {
+    let val = match func {
+        1 => format!("{value:+}"),
+        2 => format!("{value}%"),
+        3 => format!("{value}"),
+        4 => format!("{value:+}%"),
+        20 => format!("{}%", value.saturating_neg()),
+        21 => format!("{}", value.saturating_neg()),
+        _ => return None,
     };
-    let shift = if extended {
-        if row.op_base.as_deref().is_some_and(|b| b != "level") {
-            return Err(Why::ByLevel);
-        }
-        row.op_param.unwrap_or(0)
+    Some(match desc_val.unwrap_or(0) {
+        0 => tmpl.to_string(),
+        1 => format!("{val} {tmpl}"),
+        2 => format!("{tmpl} {val}"),
+        _ => return None,
+    })
+}
+
+fn format_classic_or_printf(func: u8, desc_val: Option<u8>, tmpl: &str, value: i32) -> Option<String> {
+    if tmpl.contains('%') {
+        let shown = if matches!(func, 20 | 21) { value.saturating_neg() } else { value };
+        format_value(tmpl, shown)
     } else {
-        let (Some(shift), Some("level")) = (row.op_param, row.op_base.as_deref()) else {
+        format_classic(func, desc_val, tmpl, value)
+    }
+}
+
+fn format_descfunc_5(desc_val: Option<u8>, tmpl: &str, pct: i32) -> Option<String> {
+    if tmpl.contains('%') {
+        format_value(tmpl, pct)
+    } else {
+        format_classic(2, desc_val, tmpl, pct)
+    }
+}
+
+fn format_descfunc_12(tmpl: &str, value: i32) -> Option<String> {
+    if tmpl.contains('%') {
+        format_value(tmpl, value)
+    } else if value > 1 {
+        Some(format!("{tmpl} +{value}"))
+    } else {
+        Some(tmpl.to_string())
+    }
+}
+
+fn by_op_base(text: &StatText, row: &StatTextRow, value: i64, viewer: StatViewer<'_>, extended: bool) -> Result<i64, Why> {
+    let (base_name, shift) = if extended {
+        (row.op_base.as_deref().unwrap_or("level"), row.op_param.unwrap_or(0))
+    } else {
+        let (Some(shift), Some(base_name)) = (row.op_param, row.op_base.as_deref()) else {
             return Err(Why::ByLevel);
         };
-        shift
+        (base_name, shift)
     };
     if shift >= 32 {
         return Err(Why::ByLevel);
     }
-    Ok(value.checked_mul(i64::from(level)).ok_or(Why::Range)? >> shift)
+    let base_val = if base_name == "level" {
+        let level_id = text.stat_id_by_name.get("level").copied().unwrap_or(STAT_LEVEL);
+        viewer.level.or_else(|| viewer.stat_value(level_id))
+    } else {
+        let &base_id = text.stat_id_by_name.get(base_name).ok_or(Why::ByLevel)?;
+        viewer.stat_value(base_id)
+    }
+    .ok_or(Why::ByLevel)?;
+    Ok(value.checked_mul(i64::from(base_val)).ok_or(Why::Range)? >> shift)
 }
 
-fn line(text: &StatText, row: &StatTextRow, names: &SkillNames, param: u32, value: i64, viewer: Viewer, extended: bool) -> Result<String, Why> {
+fn line(text: &StatText, row: &StatTextRow, names: &SkillNames, param: u32, value: i64, viewer: StatViewer<'_>, extended: bool) -> Result<String, Why> {
     let value = match row.op {
-        Some(2..=5) => by_level(row, value, viewer, extended)?,
+        Some(2..=5) => by_op_base(text, row, value, viewer, extended)?,
         Some(6 | 7) => return Err(Why::ByTime),
         _ => value,
     };
@@ -810,9 +934,8 @@ fn line(text: &StatText, row: &StatTextRow, names: &SkillNames, param: u32, valu
             format_classic(f, row.desc_val, template(true)?, int(value)?, &row.str2_key, row.str2.as_ref())
         }
         Some(5) if extended => {
-            // D2MOO D2Client: descfunc 5 scales value by 100 / 128 (e.g. `item_howl` "Hit Causes Monster to Flee %d%%").
-            let pct = (value * 100) / 128;
-            let line = format_value(template(false)?, int(pct)?).ok_or(Why::Template)?;
+            let pct = int((value * 100) / 128)?;
+            let line = format_descfunc_5(row.desc_val, template(false)?, pct).ok_or(Why::Template)?;
             with_str2(&row.str2_key, row.str2.as_ref(), line)
         }
         Some(11) if extended && value > 0 => {
@@ -834,16 +957,7 @@ fn line(text: &StatText, row: &StatTextRow, names: &SkillNames, param: u32, valu
             }
         }
         Some(12) if extended => {
-            // D2MOO D2Client: descfunc 12 (`item_stupidity` "Hit Blinds Target", `item_freeze` "Freezes target")
-            // formats `%+d`/`%d` when present, or appends ` +{value}` when `value > 1` on a plain template.
-            let tmpl = template(false)?;
-            let line = if tmpl.contains('%') {
-                format_value(tmpl, int(value)?).ok_or(Why::Template)?
-            } else if value > 1 {
-                format!("{tmpl} +{value}")
-            } else {
-                tmpl.to_string()
-            };
+            let line = format_descfunc_12(template(false)?, int(value)?).ok_or(Why::Template)?;
             with_str2(&row.str2_key, row.str2.as_ref(), line)
         }
         Some(19) => {
@@ -1680,6 +1794,57 @@ pois_perlevel\t233\t\t2\t3\tlevel\t33\t7\t2\tPois\tPois\tPerLvl\t\t\t\t\t\t
     }
 
     #[test]
+    fn op_base_scales_by_viewer_attributes_and_descfunc_5_plain_template_keeps_percent() {
+        const TABLE: &str = "Stat\t*ID\tSave Param Bits\top\top param\top base\tdescpriority\tdescfunc\tdescval\tdescstrpos\tdescstrneg\tdescstr2\tdgrp\tdgrpfunc\tdgrpstrpos\tdgrpstrneg\tdgrpstr2
+strength\t0\t\t\t\t\t67\t1\t1\tStrLabel\tStrLabel\t\t\t\t\t\t
+dexterity\t2\t\t\t\t\t65\t1\t1\tDexLabel\tDexLabel\t\t\t\t\t\t
+custom_pool\t350\t\t\t\t\t50\t3\t2\tPoolLabel\tPoolLabel\t\t\t\t\t\t
+ar_per_dex\t351\t\t2\t8\tdexterity\t60\t2\t2\tDexBonus\tDexBonus\tPerDex\t\t\t\t\t
+dmg_per_str\t352\t\t2\t8\tstrength\t59\t2\t2\tStrBonus\tStrBonus\tPerStr\t\t\t\t\t
+bonus_per_pool\t353\t\t2\t8\tcustom_pool\t58\t2\t2\tPoolBonus\tPoolBonus\t\t\t\t\t\t
+item_howl\t112\t\t\t\t\t10\t5\t2\tPlainFlee\tPlainFlee\t\t\t\t\t\t
+";
+        let strs: HashMap<String, String> = [
+            ("StrLabel", "to Strength"),
+            ("DexLabel", "to Dexterity"),
+            ("PoolLabel", "Pool"),
+            ("DexBonus", "Attack Rating Bonus"),
+            ("PerDex", "(Based on Dexterity)"),
+            ("StrBonus", "Damage Bonus"),
+            ("PerStr", "(Based on Strength)"),
+            ("PoolBonus", "Pool Scaling"),
+            ("PlainFlee", "Hit Causes Monster to Flee"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let text = StatText::parse(TABLE, &strs).unwrap();
+        assert_eq!(text.stat_id_by_name("dexterity"), Some(2));
+        assert_eq!(text.stat_id_by_name("custom_pool"), Some(350));
+
+        let attrs = BTreeMap::from([(0, 512), (2, 768), (350, 256)]);
+        let viewer = StatViewer::with_attributes(Some(50), &attrs);
+        let src = StatSource::Lists {
+            stats: vec![s(351, 0, 10), s(352, 0, 12), s(353, 0, 15), s(112, 0, 64)],
+            complete: true,
+        };
+        assert_eq!(
+            snapshot(Some(&text), &property_lines_with_viewer(Some(&text), &SkillNames::default(), &src, viewer)),
+            [
+                "Attack Rating Bonus 30% (Based on Dexterity)",
+                "Damage Bonus 24% (Based on Strength)",
+                "Pool Scaling 15%",
+                "Hit Causes Monster to Flee 50%",
+            ]
+        );
+        let level_only = StatViewer::from_level(Some(50));
+        assert_eq!(
+            snapshot(Some(&text), &stat_lines_with_viewer(&text, &SkillNames::default(), &[s(351, 0, 10)], true, level_only)),
+            ["?ar_per_dex 10 (ByLevel)"]
+        );
+    }
+
+    #[test]
     fn nonclassskill_and_singleskill_support_extended_ids_namespaced_strings_and_classic_blank_keys() {
         struct MemFiles {
             files: HashMap<&'static str, Vec<u8>>,
@@ -1743,5 +1908,66 @@ pois_perlevel\t233\t\t2\t3\tlevel\t33\t7\t2\tPois\tPois\tPerLvl\t\t\t\t\t\t
                 ("+2 to Arcane Surge (Sorceress Only)".to_string(), Tint::Magic),
             ]
         );
+    }
+
+    #[test]
+    fn format_stat_line_supports_scalar_descfuncs_and_filters_invalid_rows() {
+        const TABLE: &str = "Stat\t*ID\tSave Param Bits\top\top param\top base\tdescpriority\tdescfunc\tdescval\tdescstrpos\tdescstrneg\tdescstr2\tdgrp\tdgrpfunc\tdgrpstrpos\tdgrpstrneg\tdgrpstr2
+df1_before\t1\t\t\t\t\t10\t1\t1\tToStr\tToStr\t\t\t\t\t\t
+df1_zero\t2\t\t\t\t\t10\t1\t0\tNoVal\tNoVal\t\t\t\t\t\t
+df2_after\t3\t\t\t\t\t10\t2\t2\tPctAfter\tPctAfter\t\t\t\t\t\t
+df3_plain\t4\t\t\t\t\t10\t3\t2\tPlainAfter\tPlainAfter\t\t\t\t\t\t
+df4_signed_pct\t5\t\t\t\t\t10\t4\t1\tSignedPct\tSignedPct\t\t\t\t\t\t
+df5_plain\t6\t\t\t\t\t10\t5\t2\tFleePlain\tFleePlain\t\t\t\t\t\t
+df5_fmt\t7\t\t\t\t\t10\t5\t2\tFleeFmt\tFleeFmt\t\t\t\t\t\t
+df12_blind\t8\t\t\t\t\t10\t12\t2\tBlind\tBlind\t\t\t\t\t\t
+df19_fmt\t9\t\t\t\t\t10\t19\t\tFcrFmt\tFcrFmt\t\t\t\t\t\t
+df20_neg_pct\t10\t\t\t\t\t10\t20\t1\tPierce\tPierce\t\t\t\t\t\t
+df21_neg_flat\t11\t\t\t\t\t10\t21\t1\tDefDrop\tDefDrop\t\t\t\t\t\t
+df29_abs\t12\t\t\t\t\t10\t29\t\tDrPos\tDrNeg\t\t\t\t\t\t
+missing_key\t13\t\t\t\t\t10\t19\t\tAbsent\tAbsent\t\t\t\t\t\t
+op_scaled\t14\t\t2\t3\tlevel\t10\t19\t\tFcrFmt\tFcrFmt\t\t\t\t\t\t
+op_bytime\t15\t\t6\t\t\t10\t19\t\tFcrFmt\tFcrFmt\t\t\t\t\t\t
+";
+        let strs: HashMap<String, String> = [
+            ("ToStr", "to Strength"),
+            ("NoVal", "Cannot Be Frozen"),
+            ("PctAfter", "Enhanced Chance"),
+            ("PlainAfter", "Damage Reduced by"),
+            ("SignedPct", "Faster Cast Rate"),
+            ("FleePlain", "Hit Causes Monster to Flee"),
+            ("FleeFmt", "Hit Causes Monster to Flee %d%%"),
+            ("Blind", "Hit Blinds Target"),
+            ("FcrFmt", "%+d%% Faster Cast Rate"),
+            ("Pierce", "to Enemy Fire Resistance"),
+            ("DefDrop", "to Monster Defense Per Hit"),
+            ("DrPos", "Damage Reduced by %d%%"),
+            ("DrNeg", "Damage Increased by %d%%"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let text = StatText::parse(TABLE, &strs).unwrap();
+
+        assert_eq!(text.format_stat_line(1, 15).as_deref(), Some("+15 to Strength"));
+        assert_eq!(text.format_stat_line(1, -4).as_deref(), Some("-4 to Strength"));
+        assert_eq!(text.format_stat_line(2, 1).as_deref(), Some("Cannot Be Frozen"));
+        assert_eq!(text.format_stat_line(3, 25).as_deref(), Some("Enhanced Chance 25%"));
+        assert_eq!(text.format_stat_line(4, 12).as_deref(), Some("Damage Reduced by 12"));
+        assert_eq!(text.format_stat_line(5, 20).as_deref(), Some("+20% Faster Cast Rate"));
+        assert_eq!(text.format_stat_line(6, 64).as_deref(), Some("Hit Causes Monster to Flee 50%"));
+        assert_eq!(text.format_stat_line(7, 64).as_deref(), Some("Hit Causes Monster to Flee 50%"));
+        assert_eq!(text.format_stat_line(8, 1).as_deref(), Some("Hit Blinds Target"));
+        assert_eq!(text.format_stat_line(8, 3).as_deref(), Some("Hit Blinds Target +3"));
+        assert_eq!(text.format_stat_line(9, 30).as_deref(), Some("+30% Faster Cast Rate"));
+        assert_eq!(text.format_stat_line(10, 15).as_deref(), Some("-15% to Enemy Fire Resistance"));
+        assert_eq!(text.format_stat_line(11, 50).as_deref(), Some("-50 to Monster Defense Per Hit"));
+        assert_eq!(text.format_stat_line(12, 10).as_deref(), Some("Damage Reduced by 10%"));
+        assert_eq!(text.format_stat_line(12, -10).as_deref(), Some("Damage Increased by 10%"));
+        assert_eq!(text.format_stat_line(1, 0), None);
+        assert_eq!(text.format_stat_line(13, 5), None);
+        assert_eq!(text.format_stat_line(14, 8), None);
+        assert_eq!(text.format_stat_line(15, 8), None);
+        assert_eq!(text.format_stat_line(999, 5), None);
     }
 }
