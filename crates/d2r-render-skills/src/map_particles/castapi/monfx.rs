@@ -589,6 +589,25 @@ pub fn clip_liquid_params() -> &'static str {
     if clip_liquid_omitted() { " clip-liquid-omitted" } else { "" }
 }
 
+fn timelines_has_spawn_object_effect(tl: &Value) -> bool {
+    tl["timelines"].as_object().is_some_and(|clips| {
+        clips.values().any(|clip| {
+            clip["animationEvents"]
+                .as_array()
+                .is_some_and(|evs| evs.iter().any(|e| e["type"].as_str() == Some("SpawnObjectEffect")))
+        })
+    })
+}
+
+fn load_monster_clips(read: Read, hd: &str, tl: &Value) -> (KindClips, KindObjFxClips, Vec<String>) {
+    let entity_doc = if super::diabclip::objfx_on() && timelines_has_spawn_object_effect(tl) {
+        super::super::cast::json_of(read, &format!("data/hd/character/enemy/{hd}.json")).ok()
+    } else {
+        None
+    };
+    kind_clips_with_objfx(tl, false, entity_doc.as_ref())
+}
+
 /// One program-only plan per clip program of every [`CLIP_KINDS`] kind
 /// (packed and bound with the casts). Records the events and registers the event bones with map_monfx_bones.
 /// `print`: console notes (start only).
@@ -620,12 +639,7 @@ pub fn clip_plans(read: Read, print: bool) -> Vec<(u32, std::result::Result<Miss
                 continue;
             }
         };
-        let entity_doc = if matches!(*monstats, "mephisto" | "diablo") {
-            super::super::cast::json_of(read, &format!("data/hd/character/enemy/{hd}.json")).ok()
-        } else {
-            None
-        };
-        let (clips, objfx_clips, notes) = kind_clips_with_objfx(&tl, false, entity_doc.as_ref());
+        let (clips, objfx_clips, notes) = load_monster_clips(read, hd, &tl);
         let mut bones: Vec<String> = Vec::new();
         for (clip, (evs, dur)) in &clips {
             for e in evs {
@@ -2463,5 +2477,144 @@ mod tests {
         );
         assert!(objfx.contains_key("skill2"), "expected Diablo skill2 SpawnObjectEffect");
         assert!(objfx.contains_key("skill3"), "expected Diablo skill3 SpawnObjectEffect");
+    }
+
+    #[test]
+    fn generic_monster_spawn_object_effect_loads_entity_doc() {
+        let tl = serde_json::json!({
+            "timelines": {
+                "cast": {
+                    "duration": 1.0,
+                    "animationEvents": [
+                        {
+                            "type": "SpawnVFX",
+                            "eventTimestamp": 0.1,
+                            "duration": 0.0,
+                            "eventParams": [
+                                {"parameterName": "filename", "value": "data/hd/vfx/particles/character/enemy/skeleton_caster/cast_hand.particles"},
+                                {"parameterName": "attachToEntity", "value": true},
+                                {"parameterName": "boneName", "value": "L_hand"}
+                            ]
+                        },
+                        {
+                            "type": "SpawnObjectEffect",
+                            "eventTimestamp": 0.25,
+                            "duration": 0.5,
+                            "eventParams": [
+                                {"parameterName": "filename", "value": "data/hd/vfx/particles/character/enemy/skeleton_caster/cast_shell.particles"},
+                                {"parameterName": "unitPart", "value": "special1"},
+                                {"parameterName": "hardKillOnTimeout", "value": true}
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        let entity = serde_json::json!({
+            "entities": [
+                {
+                    "components": [
+                        {"type": "UnitPartComponent", "part": "special1", "variant": "lit"},
+                        {"type": "ModelDefinitionComponent", "filename": "data/hd/character/enemy/skeleton_caster/shell.model"}
+                    ]
+                }
+            ]
+        });
+        let entity_bytes = serde_json::to_vec(&entity).unwrap();
+        let reads = std::cell::RefCell::new(Vec::<String>::new());
+        let read = |rel: &str| {
+            reads.borrow_mut().push(rel.to_string());
+            if rel == "data/hd/character/enemy/skeleton_caster.json" {
+                Ok(entity_bytes.clone())
+            } else {
+                Err(format!("unexpected path: {rel}"))
+            }
+        };
+        let (clips, objfx_clips, notes) = load_monster_clips(&read, "skeleton_caster", &tl);
+        assert_eq!(*reads.borrow(), vec!["data/hd/character/enemy/skeleton_caster.json"]);
+        assert!(notes.is_empty(), "{notes:?}");
+        let (vfx_evs, vfx_dur) = clips.get("cast").expect("cast SpawnVFX");
+        assert_eq!((*vfx_dur, vfx_evs.len()), (1.0, 1));
+        assert_eq!(vfx_evs[0].bone, "L_hand");
+        let (obj_evs, obj_dur) = objfx_clips.get("cast").expect("cast SpawnObjectEffect");
+        assert_eq!((*obj_dur, obj_evs.len()), (1.0, 1));
+        assert_eq!(obj_evs[0].program, "data/hd/vfx/particles/character/enemy/skeleton_caster/cast_shell.particles");
+        assert_eq!(obj_evs[0].part, "special1");
+        assert_eq!(obj_evs[0].model, "data/hd/character/enemy/skeleton_caster/shell.model");
+        assert_eq!((obj_evs[0].time, obj_evs[0].duration, obj_evs[0].hard_kill), (0.25, 0.5, true));
+    }
+
+    #[test]
+    fn spawn_object_effect_missing_entity_degrades_and_skips_unneeded_reads() {
+        let tl_with_objfx = serde_json::json!({
+            "timelines": {
+                "cast": {
+                    "duration": 1.0,
+                    "animationEvents": [
+                        {
+                            "type": "SpawnVFX",
+                            "eventTimestamp": 0.1,
+                            "duration": 0.0,
+                            "eventParams": [
+                                {"parameterName": "filename", "value": "data/hd/vfx/particles/character/enemy/skeleton_caster/cast_hand.particles"},
+                                {"parameterName": "attachToEntity", "value": true},
+                                {"parameterName": "boneName", "value": "L_hand"}
+                            ]
+                        },
+                        {
+                            "type": "SpawnObjectEffect",
+                            "eventTimestamp": 0.25,
+                            "duration": 0.5,
+                            "eventParams": [
+                                {"parameterName": "filename", "value": "data/hd/vfx/particles/character/enemy/skeleton_caster/cast_shell.particles"},
+                                {"parameterName": "unitPart", "value": "special1"}
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        let missing_reads = std::cell::RefCell::new(Vec::<String>::new());
+        let read_missing = |rel: &str| {
+            missing_reads.borrow_mut().push(rel.to_string());
+            Err(format!("missing: {rel}"))
+        };
+        let (clips, objfx_clips, notes) = load_monster_clips(&read_missing, "skeleton_caster", &tl_with_objfx);
+        assert_eq!(*missing_reads.borrow(), vec!["data/hd/character/enemy/skeleton_caster.json"]);
+        assert!(objfx_clips.is_empty(), "{objfx_clips:?}");
+        assert_eq!(clips["cast"].0.len(), 1);
+        assert_eq!(clips["cast"].0[0].bone, "L_hand");
+        assert!(notes.iter().any(|n| n.contains("SpawnObjectEffect") && n.contains("WITHHELD")), "{notes:?}");
+
+        let tl_no_objfx = serde_json::json!({
+            "timelines": {
+                "death": {
+                    "duration": 0.8,
+                    "animationEvents": [
+                        {
+                            "type": "SpawnVFX",
+                            "eventTimestamp": 0.2,
+                            "duration": 0.0,
+                            "eventParams": [
+                                {"parameterName": "filename", "value": "data/hd/vfx/particles/character/enemy/zombie_walker/death.particles"},
+                                {"parameterName": "attachToEntity", "value": false},
+                                {"parameterName": "boneName", "value": "root"}
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        let no_objfx_reads = std::cell::RefCell::new(Vec::<String>::new());
+        let read_unused = |rel: &str| {
+            no_objfx_reads.borrow_mut().push(rel.to_string());
+            Err(format!("should not read: {rel}"))
+        };
+        let (clips, objfx_clips, notes) = load_monster_clips(&read_unused, "zombie_walker", &tl_no_objfx);
+        assert!(no_objfx_reads.borrow().is_empty(), "should skip entity read without SpawnObjectEffect: {:?}", no_objfx_reads.borrow());
+        assert!(objfx_clips.is_empty());
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(clips["death"].0.len(), 1);
+        assert_eq!(clips["death"].0[0].program, "data/hd/vfx/particles/character/enemy/zombie_walker/death.particles");
     }
 }
