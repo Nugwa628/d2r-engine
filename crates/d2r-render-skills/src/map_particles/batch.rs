@@ -120,22 +120,58 @@ pub fn same_draw(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a[..MODEL.start] == b[..MODEL.start] && a[MODEL.end..] == b[MODEL.end..]
 }
 
+const HASH_BLOCK: usize = 64;
+const HASH_KEYS: [u64; 8] = [
+    0x9e37_79b9_7f4a_7c15,
+    0xc2b2_ae3d_27d4_eb4f,
+    0x1656_67b1_9e37_79f9,
+    0x85eb_ca6b_c2b2_ae35,
+    0x27d4_eb2f_1656_67c5,
+    0xff51_afd7_ed55_8ccd,
+    0xc4ce_b9fe_1a85_ec53,
+    0x2545_f491_4f6c_dd1d,
+];
+
+fn fold_mul(a: u64, b: u64) -> u64 {
+    let m = u128::from(a) * u128::from(b);
+    m as u64 ^ (m >> 64) as u64
+}
+
+/// The eight words of block `k` of `bank` with the model page and any bytes past the end read as zero.
+fn masked_block(bank: &[u8], k: usize) -> [u64; 8] {
+    let (start, end) = (k * HASH_BLOCK, ((k + 1) * HASH_BLOCK).min(bank.len()));
+    let mut buf = [0u8; HASH_BLOCK];
+    buf[..end - start].copy_from_slice(&bank[start..end]);
+    let (lo, hi) = (MODEL.start.max(start), MODEL.end.min(end));
+    if lo < hi {
+        buf[lo - start..hi - start].fill(0);
+    }
+    std::array::from_fn(|i| u64::from_le_bytes(buf[8 * i..8 * i + 8].try_into().unwrap()))
+}
+
+/// Bucket key of a draw: a function of every byte outside the model page. Equal under [`same_draw`] implies equal
+/// hash; the converse is not assumed, so every join still verifies with `same_draw`. All-zero 64-byte blocks (most
+/// of a bank) are skipped and the block index is mixed in, so the key still separates banks that differ only in
+/// where their non-zero data sits.
 pub fn bank_hash(bank: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mix = |h: &mut u64, slice: &[u8]| {
-        let mut chunks = slice.chunks_exact(8);
-        for c in &mut chunks {
-            *h ^= u64::from_le_bytes(c.try_into().unwrap());
-            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    let mut h = HASH_KEYS[7] ^ bank.len() as u64;
+    for (k, chunk) in bank.chunks(HASH_BLOCK).enumerate() {
+        let touches_model = k * HASH_BLOCK < MODEL.end && (k + 1) * HASH_BLOCK > MODEL.start;
+        let w: [u64; 8] = if touches_model || chunk.len() < HASH_BLOCK {
+            masked_block(bank, k)
+        } else {
+            std::array::from_fn(|i| u64::from_le_bytes(chunk[8 * i..8 * i + 8].try_into().unwrap()))
+        };
+        if w.iter().fold(0, |acc, x| acc | x) == 0 {
+            continue;
         }
-        for &b in chunks.remainder() {
-            *h ^= u64::from(b);
-            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        let mut a = (k as u64 + 1).wrapping_mul(HASH_KEYS[0]);
+        for p in 0..4 {
+            a ^= fold_mul(w[2 * p] ^ HASH_KEYS[p], w[2 * p + 1] ^ HASH_KEYS[p + 4]);
         }
-    };
-    mix(&mut h, &bank[..MODEL.start]);
-    mix(&mut h, &bank[MODEL.end..]);
-    h
+        h = fold_mul(h ^ a, HASH_KEYS[1]);
+    }
+    fold_mul(h, HASH_KEYS[2])
 }
 
 pub fn validate_bend_quad(vertices: &[u8]) -> Result<()> {
@@ -206,14 +242,66 @@ pub struct BatchMember<'a> {
     pub bend_corners: Option<[d2r_particles::normal_bend::Corner; 4]>,
 }
 
-pub fn build_members(
-    members: &[BatchMember<'_>],
-    mv: Option<&M4>,
-    lit: bool,
-) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> {
+/// Output buffers of [`build_members`], reused across batches and frames (cleared and re-zeroed on every build).
+#[derive(Default)]
+pub struct BatchScratch {
+    pub bank: Vec<u8>,
+    pub soa: Vec<u8>,
+    pub vertices: Vec<u8>,
+    pub indices: Vec<u8>,
+}
+
+impl BatchScratch {
+    fn capacity(&self) -> usize {
+        self.bank.capacity() + self.soa.capacity() + self.vertices.capacity() + self.indices.capacity()
+    }
+
+    fn clear(&mut self) {
+        self.bank.clear();
+        self.soa.clear();
+        self.vertices.clear();
+        self.indices.clear();
+    }
+}
+
+/// Most bytes of buffer capacity the pool keeps between frames (AUTHORED: a few hundred 600-quad batches).
+const POOL_RETAIN_BYTES: usize = 64 << 20;
+
+/// Scratch buffers kept between frames, bounded by [`POOL_RETAIN_BYTES`] of total capacity.
+#[derive(Default)]
+pub struct BatchScratchPool {
+    free: Vec<BatchScratch>,
+    bytes: usize,
+}
+
+impl BatchScratchPool {
+    pub fn take(&mut self) -> BatchScratch {
+        match self.free.pop() {
+            Some(s) => {
+                self.bytes -= s.capacity();
+                s
+            }
+            None => BatchScratch::default(),
+        }
+    }
+
+    /// Returns a scratch to the pool, or drops it when the pool is at its byte budget.
+    pub fn give(&mut self, mut s: BatchScratch) {
+        s.clear();
+        if self.bytes + s.capacity() <= POOL_RETAIN_BYTES {
+            self.bytes += s.capacity();
+            self.free.push(s);
+        }
+    }
+}
+
+/// Builds one batch into `out` (every buffer cleared first, so no byte of an earlier batch survives).
+pub fn build_members(members: &[BatchMember<'_>], mv: Option<&M4>, lit: bool, out: &mut BatchScratch) -> Result<()> {
+    out.clear();
     let n = members.len();
     need(n >= 1 && n <= crate::prepared::packaging::DRAW_LIMIT, "batch size 1..=DRAW_LIMIT")?;
-    let mut bank = members[0].bank.to_vec();
+    let BatchScratch { bank, soa, vertices, indices } = out;
+    bank.extend_from_slice(members[0].bank);
     let model = match mv {
         Some(mv) => mat(mv, &scale([1., 1., -1.])),
         None => IDENTITY,
@@ -222,18 +310,18 @@ pub fn build_members(
         bank[MODEL.start + 4 * i..MODEL.start + 4 * i + 4].copy_from_slice(&x.to_le_bytes());
     }
     for f in FIELDS {
-        set_word(&mut bank, f.2, (f.0 * n / f.3) as u32);
+        set_word(bank, f.2, (f.0 * n / f.3) as u32);
     }
-    set_word(&mut bank, 31, n as u32);
-    set_word(&mut bank, 32, n as u32);
-    let has_atlas_tid = word_at(&bank, 65) as usize == ATLAS_TID_FIELD.0;
+    set_word(bank, 31, n as u32);
+    set_word(bank, 32, n as u32);
+    let has_atlas_tid = word_at(bank, 65) as usize == ATLAS_TID_FIELD.0;
     if has_atlas_tid {
-        set_word(&mut bank, ATLAS_TID_FIELD.2, (ATLAS_TID_FIELD.0 * n / ATLAS_TID_FIELD.3) as u32);
+        set_word(bank, ATLAS_TID_FIELD.2, (ATLAS_TID_FIELD.0 * n / ATLAS_TID_FIELD.3) as u32);
     }
     let stride = if has_atlas_tid { ATLAS_PARTICLE } else { PARTICLE };
-    let mut soa = vec![0u8; stride * n];
-    let mut vertices = vec![0u8; 4 * VFX76 * n];
-    let mut indices = vec![0u8; 6 * 4 * n];
+    soa.resize(stride * n, 0);
+    vertices.resize(4 * VFX76 * n, 0);
+    indices.resize(6 * 4 * n, 0);
     for (i, m) in members.iter().enumerate() {
         need(m.shared_vb.len() == 4 * VFX76 && m.shared_ib.len() == 6 * 4, "shared quad: 4 VFX76 vertices, 6 indices")?;
         need(m.stream.len() >= stride, "record stream")?;
@@ -290,10 +378,11 @@ pub fn build_members(
             idx_out[4 * k..4 * k + 4].copy_from_slice(&(val + base_v).to_le_bytes());
         }
     }
-    Ok((bank, soa, vertices, indices))
+    Ok(())
 }
 
-pub fn build(members: &[(&[u8], &[u8])], shared_vb: &[u8], shared_ib: &[u8], mv: &M4) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> {
+#[cfg(test)]
+fn build(members: &[(&[u8], &[u8])], shared_vb: &[u8], shared_ib: &[u8], mv: &M4) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> {
     let wrapped: Vec<BatchMember<'_>> = members
         .iter()
         .map(|&(bank, stream)| BatchMember {
@@ -305,7 +394,9 @@ pub fn build(members: &[(&[u8], &[u8])], shared_vb: &[u8], shared_ib: &[u8], mv:
             bend_corners: None,
         })
         .collect();
-    build_members(&wrapped, Some(mv), false)
+    let mut out = BatchScratch::default();
+    build_members(&wrapped, Some(mv), false, &mut out)?;
+    Ok((out.bank, out.soa, out.vertices, out.indices))
 }
 
 #[cfg(test)]
@@ -492,7 +583,9 @@ mod tests {
             BatchMember { bank: &bank, stream: &streams[2], shared_vb: &vb0, shared_ib: &ib, atlas_tile: Some(tile2), bend_corners: None },
         ];
         let mv = translate([1., 2., 3.]);
-        let (out_bank, soa, vertices, indices) = build_members(&members, Some(&mv), false).unwrap();
+        let mut built = BatchScratch::default();
+        build_members(&members, Some(&mv), false, &mut built).unwrap();
+        let BatchScratch { bank: out_bank, soa, vertices, indices } = built;
         assert_eq!(word_at(&out_bank, 65), 256 * 3);
         assert_eq!(soa.len(), ATLAS_PARTICLE * 3);
         assert_eq!(indices.len(), 24 * 3);
@@ -546,7 +639,9 @@ mod tests {
             BatchMember { bank: &banks[0], stream: &streams[0], shared_vb: &vb, shared_ib: &ib, atlas_tile: None, bend_corners: Some(bend) },
             BatchMember { bank: &banks[1], stream: &streams[1], shared_vb: &vb, shared_ib: &ib, atlas_tile: None, bend_corners: None },
         ];
-        let (out_bank, _, vertices, _) = build_members(&members, None, true).unwrap();
+        let mut built = BatchScratch::default();
+        build_members(&members, None, true, &mut built).unwrap();
+        let BatchScratch { bank: out_bank, vertices, .. } = built;
         assert_eq!(model_at(&out_bank), IDENTITY);
         for i in 0..2 {
             let record_model = model_at(&banks[i]);
@@ -603,6 +698,195 @@ mod tests {
         let members: Vec<BatchMember<'_>> = (0..over_limit)
             .map(|_| BatchMember { bank: &bank, stream: &stream, shared_vb: &vb, shared_ib: &ib, atlas_tile: None, bend_corners: None })
             .collect();
-        assert!(build_members(&members, None, false).is_err(), "batches above DRAW_LIMIT must be refused");
+        assert!(build_members(&members, None, false, &mut BatchScratch::default()).is_err(), "batches above DRAW_LIMIT must be refused");
+    }
+
+    /// A bank shaped like the exporter's: zero except the pages the exporter writes.
+    fn sparse_bank() -> Vec<u8> {
+        let mut b = vec![0u8; BANK];
+        for (at, len) in [(208usize, 64usize), (1024, 4), (1280, 112), (2384, 12), (2560, 208)] {
+            for (i, x) in b[at..at + len].iter_mut().enumerate() {
+                *x = (at + 3 * i) as u8 | 1;
+            }
+        }
+        for (offset, _, w, unit) in FIELDS {
+            set_word(&mut b, w, (offset / unit) as u32);
+        }
+        set_word(&mut b, 31, 1);
+        set_word(&mut b, 32, 1);
+        b
+    }
+
+    fn reference_same(a: &[u8], b: &[u8]) -> bool {
+        a.len() == b.len() && a[..80] == b[..80] && a[144..] == b[144..]
+    }
+
+    /// Every byte outside the model page decides `same_draw` and the bucket hash; the model page decides neither.
+    #[test]
+    fn same_draw_and_hash_see_exactly_the_bytes_outside_the_model_page() {
+        for base in [record_bank(), sparse_bank()] {
+            let h = bank_hash(&base);
+            for at in 0..BANK {
+                for flip in [0x01u8, 0x80, 0xff] {
+                    let mut other = base.clone();
+                    other[at] ^= flip;
+                    let in_model = MODEL.contains(&at);
+                    assert_eq!(same_draw(&base, &other), in_model, "byte {at} flip {flip:#x}");
+                    assert_eq!(same_draw(&base, &other), reference_same(&base, &other));
+                    assert_eq!(bank_hash(&other) == h, in_model, "hash of byte {at} flip {flip:#x}");
+                }
+            }
+        }
+    }
+
+    /// Two banks the compared bytes call equal always hash equal; random pairs agree with the byte-exact reference.
+    #[test]
+    fn equal_draws_hash_equal_for_any_model_page() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for base in [record_bank(), sparse_bank()] {
+            for _ in 0..200 {
+                let mut other = base.clone();
+                for x in other[MODEL].iter_mut() {
+                    *x = next() as u8;
+                }
+                assert!(same_draw(&base, &other));
+                assert_eq!(bank_hash(&base), bank_hash(&other));
+                if next() % 2 == 0 {
+                    let at = next() as usize % BANK;
+                    other[at] ^= 1 << (next() % 8);
+                }
+                assert_eq!(same_draw(&base, &other), reference_same(&base, &other));
+                if same_draw(&base, &other) {
+                    assert_eq!(bank_hash(&base), bank_hash(&other));
+                }
+            }
+        }
+    }
+
+    /// The hash skips all-zero blocks but still tells where the data sits and how long the bank is.
+    #[test]
+    fn hash_separates_moved_data_and_lengths() {
+        let mut a = vec![0u8; BANK];
+        a[1300..1308].copy_from_slice(&[7; 8]);
+        let mut b = vec![0u8; BANK];
+        b[1300 + 64..1308 + 64].copy_from_slice(&[7; 8]);
+        assert_ne!(bank_hash(&a), bank_hash(&b));
+        assert_ne!(bank_hash(&a), bank_hash(&vec![0u8; BANK]));
+        assert_ne!(bank_hash(&vec![0u8; BANK]), bank_hash(&vec![0u8; BANK - 64]));
+        assert!(!same_draw(&a, &a[..BANK - 64]));
+        for len in [BANK - 1, BANK - 63, 150, 80, 0] {
+            let short = &a[..len];
+            assert_eq!(bank_hash(short), bank_hash(&short.to_vec()));
+            if len >= MODEL.end {
+                assert!(same_draw(short, short));
+            }
+        }
+    }
+
+    fn batch_inputs(n: usize, atlas: bool) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<u8>, Vec<u8>) {
+        let (vb, ib) = quad();
+        let mut bank = record_bank();
+        if atlas {
+            set_word(&mut bank, 65, 256);
+        }
+        let banks: Vec<Vec<u8>> = (0..n)
+            .map(|i| {
+                let mut b = bank.clone();
+                for (k, x) in tr_of(i).iter().enumerate() {
+                    b[MODEL.start + 4 * k..MODEL.start + 4 * k + 4].copy_from_slice(&x.to_le_bytes());
+                }
+                b
+            })
+            .collect();
+        let streams = (0..n)
+            .map(|i| {
+                let mut s = record_stream(i, &tr_of(i));
+                if atlas {
+                    s[256..260].copy_from_slice(&(i as f32).to_le_bytes());
+                }
+                s
+            })
+            .collect();
+        (banks, streams, vb, ib)
+    }
+
+    fn built_bytes(n: usize, atlas: bool, mv: Option<&M4>, lit: bool, scratch: &mut BatchScratch) -> Result<[Vec<u8>; 4]> {
+        let (banks, streams, vb, ib) = batch_inputs(n, atlas);
+        let members: Vec<BatchMember<'_>> = (0..n)
+            .map(|i| BatchMember { bank: &banks[i], stream: &streams[i], shared_vb: &vb, shared_ib: &ib, atlas_tile: None, bend_corners: None })
+            .collect();
+        build_members(&members, mv, lit, scratch)?;
+        Ok([scratch.bank.clone(), scratch.soa.clone(), scratch.vertices.clone(), scratch.indices.clone()])
+    }
+
+    /// One scratch reused over batches of changing size, stride and mode builds the same bytes as a fresh scratch.
+    #[test]
+    fn scratch_reuse_is_byte_identical_over_varying_batches() {
+        let mv = translate([3., -2., 9.]);
+        let mut reused = BatchScratch::default();
+        let plan = [(601usize, false), (3, true), (64, false), (1, false), (7, true), (601, true), (2, false), (1, true)];
+        for round in 0..2 {
+            for &(n, atlas) in &plan {
+                for (view, lit) in [(Some(&mv), false), (None, true)] {
+                    let got = built_bytes(n, atlas, view, lit, &mut reused).unwrap();
+                    let want = built_bytes(n, atlas, view, lit, &mut BatchScratch::default()).unwrap();
+                    assert_eq!(got, want, "round {round} n {n} atlas {atlas} lit {lit}");
+                }
+            }
+        }
+    }
+
+    /// Stale bytes in every buffer (a larger or garbage-filled earlier batch) never reach the output, also across an error.
+    #[test]
+    fn scratch_reuse_never_carries_stale_bytes() {
+        let mut dirty = BatchScratch { bank: vec![0xab; 9000], soa: vec![0xcd; 400_000], vertices: vec![0xef; 400_000], indices: vec![0x99; 40_000] };
+        let mv = translate([1., 2., 3.]);
+        let got = built_bytes(5, false, Some(&mv), false, &mut dirty).unwrap();
+        assert_eq!(got, built_bytes(5, false, Some(&mv), false, &mut BatchScratch::default()).unwrap());
+        assert_eq!((dirty.bank.len(), dirty.soa.len(), dirty.vertices.len(), dirty.indices.len()), (BANK, 256 * 5, 4 * VFX76 * 5, 24 * 5));
+        let over_limit = crate::prepared::packaging::DRAW_LIMIT + 1;
+        let (vb, ib) = quad();
+        let (bank, stream) = (record_bank(), record_stream(1, &tr_of(1)));
+        let members: Vec<BatchMember<'_>> = (0..over_limit)
+            .map(|_| BatchMember { bank: &bank, stream: &stream, shared_vb: &vb, shared_ib: &ib, atlas_tile: None, bend_corners: None })
+            .collect();
+        assert!(build_members(&members, None, false, &mut dirty).is_err());
+        assert!(dirty.bank.is_empty() && dirty.soa.is_empty() && dirty.vertices.is_empty() && dirty.indices.is_empty(), "a refused batch leaves no bytes behind");
+        assert_eq!(built_bytes(5, false, Some(&mv), false, &mut dirty).unwrap(), got);
+    }
+
+    /// The pool hands back cleared scratches with their capacity and drops what exceeds its byte budget.
+    #[test]
+    fn scratch_pool_is_bounded_and_returns_cleared_buffers() {
+        let mut pool = BatchScratchPool::default();
+        let mut s = pool.take();
+        built_bytes(64, false, None, false, &mut s).unwrap();
+        let cap = s.capacity();
+        assert!(cap > 0);
+        pool.give(s);
+        let s = pool.take();
+        assert!(s.bank.is_empty() && s.soa.is_empty() && s.vertices.is_empty() && s.indices.is_empty());
+        assert_eq!(s.capacity(), cap, "capacity is kept for the next frame");
+        assert_eq!(pool.bytes, 0);
+        pool.give(s);
+        assert_eq!(pool.bytes, cap);
+        let huge = BatchScratch { soa: Vec::with_capacity(POOL_RETAIN_BYTES + 1), ..Default::default() };
+        pool.give(huge);
+        assert_eq!(pool.free.len(), 1, "a scratch over the budget is dropped");
+        let mut taken = Vec::new();
+        for _ in 0..1000 {
+            taken.push(BatchScratch { soa: Vec::with_capacity(1 << 20), ..Default::default() });
+        }
+        for s in taken {
+            pool.give(s);
+        }
+        assert!(pool.bytes <= POOL_RETAIN_BYTES);
+        assert!(pool.free.len() < 1000);
     }
 }

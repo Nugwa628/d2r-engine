@@ -3136,6 +3136,22 @@ impl MapParticlesGpu {
         self.batches.push(Pending { item: self.frame_items.len(), record_id, mv, lit, cross_instance, members: vec![member] });
         self.frame_items.push(Item { instance, pass, behind_caster: false, record_id, group_id, ring: usize::MAX, vb: None, batch: None });
     }
+    /// Places one built batch: its bank page and vertices in the frame ring, its SoA stream and indices in the batch rings.
+    pub(super) fn place_batch(&mut self, item: usize, members: usize, built: &super::batch::BatchScratch, st: &mut ParticleGpuStats) {
+        let (ring, vb) = self.cpu.push_batch(&built.bank, &built.vertices);
+        let stream = (self.bstream.len() as u64, built.soa.len() as u64);
+        self.bstream.extend_from_slice(&built.soa);
+        let padded = self.bstream.len().next_multiple_of(super::batch::STREAM_ALIGN);
+        self.bstream.resize(padded, 0);
+        let ib = (self.bib.len() as u64, (built.indices.len() / 4) as u32);
+        self.bib.extend_from_slice(&built.indices);
+        let it = &mut self.frame_items[item];
+        (it.ring, it.vb, it.batch) = (ring, vb, Some(self.placed.len()));
+        self.placed.push(Placed { stream, ib, group: None, group_key: None });
+        st.batches += 1;
+        st.batched_draws += members;
+        st.bank_bytes_written += BANK + built.soa.len();
+    }
     fn finish(&mut self, streamer: &ParticleStreamer, st: &mut ParticleGpuStats) {
         self.open.clear();
         self.bstream.clear();
@@ -3174,6 +3190,7 @@ impl MapParticlesGpu {
                 multi.push(b);
             }
         }
+        let mut scratch = self.pcpu.scratch.take();
         for b in multi {
             let rkey = self.records.key_by_id(b.record_id);
             let members: Result<Vec<super::batch::BatchMember<'_>>> = b
@@ -3193,28 +3210,15 @@ impl MapParticlesGpu {
                 })
                 .collect();
             let mv = (!b.cross_instance).then_some(&b.mv);
-            match members.and_then(|m| super::batch::build_members(&m, mv, b.lit)) {
-                Ok((bank, soa, vertices, indices)) => {
-                    let (ring, vb) = self.cpu.push_batch(&bank, &vertices);
-                    let stream = (self.bstream.len() as u64, soa.len() as u64);
-                    self.bstream.extend_from_slice(&soa);
-                    let padded = self.bstream.len().next_multiple_of(super::batch::STREAM_ALIGN);
-                    self.bstream.resize(padded, 0);
-                    let ib = (self.bib.len() as u64, (indices.len() / 4) as u32);
-                    self.bib.extend_from_slice(&indices);
-                    let it = &mut self.frame_items[b.item];
-                    (it.ring, it.vb, it.batch) = (ring, vb, Some(self.placed.len()));
-                    self.placed.push(Placed { stream, ib, group: None, group_key: None });
-                    st.batches += 1;
-                    st.batched_draws += b.members.len();
-                    st.bank_bytes_written += BANK + soa.len();
-                }
+            match members.and_then(|m| super::batch::build_members(&m, mv, b.lit, &mut scratch)) {
+                Ok(()) => self.place_batch(b.item, b.members.len(), &scratch, st),
                 Err(e) => {
                     st.refused_draws += b.members.len();
                     println!("906 particles batch {} record {}: batch of {} REFUSED from frame draw ({e})", rkey.0, rkey.1, b.members.len());
                 }
             }
         }
+        self.pcpu.scratch.give(scratch);
         st.batch_items = self.frame_items.len();
     }
     /// Grow (if needed) and upload the batch SoA stream and index rings.

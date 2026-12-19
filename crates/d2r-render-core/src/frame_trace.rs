@@ -172,8 +172,10 @@ pub enum Slot {
     FinQueueNs,
     /// Finish of the SMAA / final segment (segment queue).
     FinSmaaNs,
+    /// Particle GPU draws left after batching (`ParticleDraws` counts the draw list before it).
+    ParticleGpuDraws,
 }
-const SLOTS: usize = 92;
+const SLOTS: usize = 93;
 const NAMES: [&str; SLOTS] = [
     "bank_builds",
     "bank_ms",
@@ -267,8 +269,9 @@ const NAMES: [&str; SLOTS] = [
     "collect_wait_ms",
     "fin_queue_ms",
     "fin_smaa_ms",
+    "p_gpu_draws",
 ];
-const IS_NS: [bool; SLOTS] = [false, true, false, false, true, false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, false, false, false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, true, true, true, true, true, true, true, true, true, true, false, false, true, true, true, true, true, true, true, false, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, true, true, true, true, true, true, true, true];
+const IS_NS: [bool; SLOTS] = [false, true, false, false, true, false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, false, false, false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, true, true, true, true, true, true, true, true, true, true, false, false, true, true, true, true, true, true, true, false, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, true, true, true, true, true, true, true, true, false];
 
 static ACC: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 /// Frames closed by `end_frame` (producers use it to tell a new frame from a repeated call).
@@ -499,6 +502,19 @@ pub fn frame_epoch() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+/// The slot columns of a row (each with its leading comma): ns slots as ms, the others as counts.
+fn slot_cells(values: impl Iterator<Item = u64>) -> String {
+    let mut cells = String::new();
+    for (i, v) in values.enumerate() {
+        if IS_NS[i] {
+            cells.push_str(&format!(",{:.4}", v as f64 / 1e6));
+        } else {
+            cells.push_str(&format!(",{v}"));
+        }
+    }
+    cells
+}
+
 /// Writes the slots accumulated since the previous call as the row of `frame` and resets them.
 pub fn end_frame(frame: u64) {
     let Some(w) = out() else { return };
@@ -530,14 +546,7 @@ pub fn end_frame(frame: u64) {
         }
     }
     let mut row = format!("{frame}");
-    for (i, a) in ACC.iter().enumerate() {
-        let v = a.swap(0, Ordering::Relaxed);
-        if IS_NS[i] {
-            row.push_str(&format!(",{:.4}", v as f64 / 1e6));
-        } else {
-            row.push_str(&format!(",{v}"));
-        }
-    }
+    row.push_str(&slot_cells(ACC.iter().map(|a| a.swap(0, Ordering::Relaxed))));
     let gpu = GPU_DONE.lock().ok().and_then(|mut q| q.pop_front()).unwrap_or_else(gpu_empty);
     row.push(',');
     row.push_str(&gpu);
@@ -568,9 +577,27 @@ mod tests {
     use super::*;
     #[test]
     fn names_cover_every_slot() {
-        assert_eq!(Slot::FinSmaaNs as usize + 1, SLOTS);
+        assert_eq!(Slot::ParticleGpuDraws as usize + 1, SLOTS);
         assert_eq!(NAMES.len(), IS_NS.len());
         assert!(NAMES.iter().zip(IS_NS).all(|(n, ns)| n.ends_with("_ms") == ns));
+    }
+    #[test]
+    fn post_batch_draw_count_is_its_own_count_column() {
+        let at = |name: &str| NAMES.iter().position(|n| *n == name).unwrap();
+        assert_eq!(at("p_gpu_draws"), Slot::ParticleGpuDraws as usize);
+        assert_eq!(at("p_draws"), Slot::ParticleDraws as usize);
+        assert!(!IS_NS[Slot::ParticleGpuDraws as usize]);
+        let mut values = [0u64; SLOTS];
+        values[Slot::ParticleDraws as usize] = 601;
+        values[Slot::ParticleGpuDraws as usize] = 3;
+        values[Slot::BankNs as usize] = 2_500_000;
+        let cells = slot_cells(values.into_iter());
+        let row: Vec<&str> = cells[1..].split(',').collect();
+        assert_eq!(row.len(), SLOTS);
+        assert_eq!(row[Slot::ParticleDraws as usize], "601");
+        assert_eq!(row[Slot::ParticleGpuDraws as usize], "3");
+        assert_eq!(row[Slot::BankNs as usize], "2.5000");
+        assert_eq!(row.len(), NAMES.len(), "one cell per header column");
     }
     #[test]
     fn gpu_columns_line_up() {

@@ -74,7 +74,6 @@ struct Job<'a> {
     effect: &'a ParticleEffect,
     pair: &'a ShaderPairGpu,
     behind_caster: bool,
-    record_id: usize,
 }
 
 /// batch group 0 by (shared group id, batch stream bytes): what `make_groups` binds for a batch is the
@@ -87,6 +86,7 @@ pub(super) struct Cache {
     slab: Vec<SlabChunk>,
     open_slab: std::collections::HashMap<(u64, usize, u8, u64), usize>,
     slot_src: Vec<(usize, usize)>,
+    pub(super) scratch: super::super::batch::BatchScratchPool,
 }
 /// Most cached batch groups (AUTHORED); a full cache is emptied.
 const CACHE_MAX: usize = 1024;
@@ -207,6 +207,16 @@ fn fast_pre_on() -> bool {
     *ON.get_or_init(|| std::env::var("D2R_PCPU_FAST_PRE").map_or(true, |v| v.trim() != "0"))
 }
 
+/// Bucket hash and previous-draw match of the batchable draw in `slot`: a bank equal outside the model page to the
+/// previous batchable draw's `(scope, hash, slot)` takes that hash; only a different bank is hashed.
+fn chain_hash(batch: bool, prev: Option<(u64, u64, usize)>, scope: u64, banks: &[[u8; BANK]], slot: usize) -> (u64, bool) {
+    match prev {
+        _ if !batch => (0, false),
+        Some((ps, ph, pslot)) if ps == scope && super::super::batch::same_draw(&banks[pslot][..], &banks[slot][..]) => (ph, true),
+        _ => (super::super::batch::bank_hash(&banks[slot][..]), false),
+    }
+}
+
 /// In-place `prepare` writing directly into reusable slab buffers (zero per-draw Box allocs).
 fn prepare_into(
     cx: &Cx,
@@ -315,8 +325,8 @@ fn prepare_into(
         svb,
         sib,
     );
-    let bank_hash = if batch { super::super::batch::bank_hash(&bank[..]) } else { 0 };
-    Ok(PreparedMeta::Draw { custom_vb, atlas_tile, bend_corners, mv: camera.model_view, bend, batch, bank_hash, same_as_prev: false })
+    // The chunk loop fills `bank_hash` and `same_as_prev` once the previous draw's bank is at hand.
+    Ok(PreparedMeta::Draw { custom_vb, atlas_tile, bend_corners, mv: camera.model_view, bend, batch, bank_hash: 0, same_as_prev: false })
 }
 
 /// The former `draw_particle` from the export to the ring push, without the shared state (bind groups, batches, ring).
@@ -659,7 +669,7 @@ impl MapParticlesGpu {
         };
         let jobs: Vec<Job> = picked
             .iter()
-            .map(|p| Job { draw: &draws[p.draw], inst: p.inst, effect: p.effect, pair: self.pairs[p.pair].as_ref().expect("a drawn record's pair is built with it"), behind_caster: p.behind_caster, record_id: p.record_id })
+            .map(|p| Job { draw: &draws[p.draw], inst: p.inst, effect: p.effect, pair: self.pairs[p.pair].as_ref().expect("a drawn record's pair is built with it"), behind_caster: p.behind_caster })
             .collect();
         let results: Vec<OnceLock<std::result::Result<Prepared, Failed>>> = (0..jobs.len()).map(|_| OnceLock::new()).collect();
         let next = AtomicUsize::new(0);
@@ -829,7 +839,7 @@ impl MapParticlesGpu {
         };
         let jobs: Vec<Job> = picked
             .iter()
-            .map(|p| Job { draw: &draws[p.draw], inst: p.inst, effect: p.effect, pair: self.pairs[p.pair].as_ref().expect("a drawn record's pair is built with it"), behind_caster: p.behind_caster, record_id: p.record_id })
+            .map(|p| Job { draw: &draws[p.draw], inst: p.inst, effect: p.effect, pair: self.pairs[p.pair].as_ref().expect("a drawn record's pair is built with it"), behind_caster: p.behind_caster })
             .collect();
         let chunks = jobs.len().div_ceil(CHUNK);
         while self.pcpu.slab.len() < chunks {
@@ -852,25 +862,15 @@ impl MapParticlesGpu {
                 let mut ch = slab_mutexes[c].lock().unwrap_or_else(|p| p.into_inner());
                 ch.meta.clear();
                 let tc = trace_on.then(std::time::Instant::now);
-                let mut prev_batch: Option<(u64, usize, u64, usize)> = None;
+                let mut prev_batch: Option<(u64, u64, usize)> = None;
                 for (slot, i) in (from..end).enumerate() {
                     let SlabChunk { banks, streams, meta } = &mut *ch;
                     let r = prepare_into(&cx, &jobs[i], &mut camera, &mut banks[slot], &mut streams[slot]);
                     let r = match r {
-                        Ok(PreparedMeta::Draw { custom_vb, atlas_tile, bend_corners, mv, bend, batch, bank_hash, .. }) => {
+                        Ok(PreparedMeta::Draw { custom_vb, atlas_tile, bend_corners, mv, bend, batch, .. }) => {
                             let cur_scope = if cx.cross_instance { 0 } else { jobs[i].draw.instance };
-                            let cur_rec = jobs[i].record_id;
-                            let same_as_prev = if batch
-                                && let Some((ps, pr, ph, pslot)) = prev_batch
-                                && ps == cur_scope
-                                && pr == cur_rec
-                                && ph == bank_hash
-                            {
-                                super::super::batch::same_draw(&banks[pslot][..], &banks[slot][..])
-                            } else {
-                                false
-                            };
-                            prev_batch = batch.then_some((cur_scope, cur_rec, bank_hash, slot));
+                            let (bank_hash, same_as_prev) = chain_hash(batch, prev_batch, cur_scope, banks, slot);
+                            prev_batch = batch.then_some((cur_scope, bank_hash, slot));
                             Ok(PreparedMeta::Draw { custom_vb, atlas_tile, bend_corners, mv, bend, batch, bank_hash, same_as_prev })
                         }
                         other => {
@@ -915,7 +915,7 @@ impl MapParticlesGpu {
         let mut slot_src = std::mem::take(&mut self.pcpu.slot_src);
         slot_src.clear();
         let mut last_open: Option<(u64, usize, u8, u64, usize)> = None;
-        let mut last_joined: Option<(u64, usize, usize, usize, usize)> = None;
+        let mut last_joined: Option<(u64, usize, usize, usize)> = None;
         for (idx, p) in picked.into_iter().enumerate() {
             let ci = idx / CHUNK;
             let slot = idx % CHUNK;
@@ -987,7 +987,7 @@ impl MapParticlesGpu {
                     let same_bank = if has_room {
                         if same_as_prev
                             && slot > 0
-                            && last_joined == Some((scope, p.record_id, bi, ci, slot - 1))
+                            && last_joined == Some((scope, bi, ci, slot - 1))
                         {
                             true
                         } else {
@@ -1024,7 +1024,7 @@ impl MapParticlesGpu {
                     }
                 };
                 last_open = Some((scope, group_id, pass_lvl, bank_hash, bi));
-                last_joined = Some((scope, p.record_id, bi, ci, slot));
+                last_joined = Some((scope, bi, ci, slot));
                 continue;
             } else {
                 last_joined = None;
@@ -1096,8 +1096,7 @@ impl MapParticlesGpu {
         self.bstream.clear();
         self.bib.clear();
         self.placed.clear();
-        type Built = crate::Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)>;
-        let build = |b: &PendingSlab| -> Built {
+        let build = |b: &PendingSlab, out: &mut super::super::batch::BatchScratch| -> crate::Result<()> {
             let members: Result<Vec<super::super::batch::BatchMember<'_>>> = b
                 .members
                 .iter()
@@ -1115,15 +1114,18 @@ impl MapParticlesGpu {
                 })
                 .collect();
             let mv = (!b.cross_instance).then_some(&b.mv);
-            members.and_then(|m| super::super::batch::build_members(&m, mv, b.lit))
+            members.and_then(|m| super::super::batch::build_members(&m, mv, b.lit, out))
         };
         let multi: Vec<usize> = (0..batches.len()).filter(|&i| batches[i].members.len() > 1).collect();
-        let built: Vec<OnceLock<Built>> = (0..multi.len()).map(|_| OnceLock::new()).collect();
+        let built: Vec<OnceLock<crate::Result<()>>> = (0..multi.len()).map(|_| OnceLock::new()).collect();
+        let mut pool = std::mem::take(&mut self.pcpu.scratch);
+        let scratches: Vec<std::sync::Mutex<super::super::batch::BatchScratch>> = multi.iter().map(|_| std::sync::Mutex::new(pool.take())).collect();
         let next = AtomicUsize::new(0);
         let work = || loop {
             let k = next.fetch_add(1, Ordering::Relaxed);
             let Some(&i) = multi.get(k) else { break };
-            let _ = built[k].set(build(&batches[i]));
+            let mut out = scratches[k].lock().unwrap_or_else(|p| p.into_inner());
+            let _ = built[k].set(build(&batches[i], &mut out));
         };
         let members: usize = multi.iter().map(|&i| batches[i].members.len()).sum();
         if multi.len() >= 2 && members >= PARALLEL_FROM && crate::workers::steal_on() {
@@ -1159,32 +1161,20 @@ impl MapParticlesGpu {
             st.atlas_vb_writes += vb.is_some() as usize;
             st.bank_bytes_written += BANK + STREAM;
         }
-        for (i, slot) in multi.into_iter().zip(built) {
+        for ((i, slot), out) in multi.into_iter().zip(built).zip(scratches) {
             let b = &batches[i];
-            let built = match slot.into_inner().unwrap_or_else(|| Err(bad("batch build worker panicked"))) {
-                Ok(x) => x,
+            let out = out.into_inner().unwrap_or_else(|p| p.into_inner());
+            match slot.into_inner().unwrap_or_else(|| Err(bad("batch build worker panicked"))) {
+                Ok(()) => self.place_batch(b.item, b.members.len(), &out, st),
                 Err(e) => {
                     let rkey = self.records.key_by_id(b.record_id);
                     st.refused_draws += b.members.len();
                     println!("906 particles batch {} record {}: batch of {} REFUSED from frame draw ({e})", rkey.0, rkey.1, b.members.len());
-                    continue;
                 }
-            };
-            let (bank, soa, vertices, indices) = built;
-            let (ring, vb) = self.cpu.push_batch(&bank, &vertices);
-            let stream = (self.bstream.len() as u64, soa.len() as u64);
-            self.bstream.extend_from_slice(&soa);
-            let padded = self.bstream.len().next_multiple_of(super::super::batch::STREAM_ALIGN);
-            self.bstream.resize(padded, 0);
-            let ib = (self.bib.len() as u64, (indices.len() / 4) as u32);
-            self.bib.extend_from_slice(&indices);
-            let it = &mut self.frame_items[b.item];
-            (it.ring, it.vb, it.batch) = (ring, vb, Some(self.placed.len()));
-            self.placed.push(Placed { stream, ib, group: None, group_key: None });
-            st.batches += 1;
-            st.batched_draws += b.members.len();
-            st.bank_bytes_written += BANK + soa.len();
+            }
+            pool.give(out);
         }
+        self.pcpu.scratch = pool;
         st.batch_items = self.frame_items.len();
     }
 
@@ -1286,8 +1276,7 @@ impl MapParticlesGpu {
         self.bib.clear();
         self.placed.clear();
         let batches = std::mem::take(&mut self.batches);
-        type Built = crate::Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)>;
-        let build = |b: &Pending| -> Built {
+        let build = |b: &Pending, out: &mut super::super::batch::BatchScratch| -> crate::Result<()> {
             let members: Result<Vec<super::super::batch::BatchMember<'_>>> = b
                 .members
                 .iter()
@@ -1305,15 +1294,18 @@ impl MapParticlesGpu {
                 })
                 .collect();
             let mv = (!b.cross_instance).then_some(&b.mv);
-            members.and_then(|m| super::super::batch::build_members(&m, mv, b.lit))
+            members.and_then(|m| super::super::batch::build_members(&m, mv, b.lit, out))
         };
         let multi: Vec<usize> = (0..batches.len()).filter(|&i| batches[i].members.len() > 1).collect();
-        let built: Vec<OnceLock<Built>> = (0..multi.len()).map(|_| OnceLock::new()).collect();
+        let built: Vec<OnceLock<crate::Result<()>>> = (0..multi.len()).map(|_| OnceLock::new()).collect();
+        let mut pool = std::mem::take(&mut self.pcpu.scratch);
+        let scratches: Vec<std::sync::Mutex<super::super::batch::BatchScratch>> = multi.iter().map(|_| std::sync::Mutex::new(pool.take())).collect();
         let next = AtomicUsize::new(0);
         let work = || loop {
             let k = next.fetch_add(1, Ordering::Relaxed);
             let Some(&i) = multi.get(k) else { break };
-            let _ = built[k].set(build(&batches[i]));
+            let mut out = scratches[k].lock().unwrap_or_else(|p| p.into_inner());
+            let _ = built[k].set(build(&batches[i], &mut out));
         };
         let members: usize = multi.iter().map(|&i| batches[i].members.len()).sum();
         if multi.len() >= 2 && members >= PARALLEL_FROM && crate::workers::steal_on() {
@@ -1348,32 +1340,20 @@ impl MapParticlesGpu {
             st.atlas_vb_writes += vb.is_some() as usize;
             st.bank_bytes_written += BANK + STREAM;
         }
-        for (i, slot) in multi.into_iter().zip(built) {
+        for ((i, slot), out) in multi.into_iter().zip(built).zip(scratches) {
             let b = &batches[i];
-            let built = match slot.into_inner().unwrap_or_else(|| Err(bad("batch build worker panicked"))) {
-                Ok(x) => x,
+            let out = out.into_inner().unwrap_or_else(|p| p.into_inner());
+            match slot.into_inner().unwrap_or_else(|| Err(bad("batch build worker panicked"))) {
+                Ok(()) => self.place_batch(b.item, b.members.len(), &out, st),
                 Err(e) => {
                     let rkey = self.records.key_by_id(b.record_id);
                     st.refused_draws += b.members.len();
                     println!("906 particles batch {} record {}: batch of {} REFUSED from frame draw ({e})", rkey.0, rkey.1, b.members.len());
-                    continue;
                 }
-            };
-            let (bank, soa, vertices, indices) = built;
-            let (ring, vb) = self.cpu.push_batch(&bank, &vertices);
-            let stream = (self.bstream.len() as u64, soa.len() as u64);
-            self.bstream.extend_from_slice(&soa);
-            let padded = self.bstream.len().next_multiple_of(super::super::batch::STREAM_ALIGN);
-            self.bstream.resize(padded, 0);
-            let ib = (self.bib.len() as u64, (indices.len() / 4) as u32);
-            self.bib.extend_from_slice(&indices);
-            let it = &mut self.frame_items[b.item];
-            (it.ring, it.vb, it.batch) = (ring, vb, Some(self.placed.len()));
-            self.placed.push(Placed { stream, ib, group: None, group_key: None });
-            st.batches += 1;
-            st.batched_draws += b.members.len();
-            st.bank_bytes_written += BANK + soa.len();
+            }
+            pool.give(out);
         }
+        self.pcpu.scratch = pool;
         st.batch_items = self.frame_items.len();
     }
 
@@ -1475,6 +1455,29 @@ mod tests {
         assert!(!crate::map_particles::batch::same_draw(&b2, &b3));
         assert!(!crate::map_particles::batch::same_draw(&b0, &b3));
         assert_ne!(crate::map_particles::batch::bank_hash(&b0), crate::map_particles::batch::bank_hash(&b3));
+    }
+
+    #[test]
+    fn chain_hash_reuses_the_previous_hash_only_for_an_equal_bank() {
+        use crate::map_particles::batch::{bank_hash, same_draw};
+        let mut base = [0u8; BANK];
+        for (i, byte) in base.iter_mut().enumerate() {
+            *byte = ((i * 29) % 247) as u8;
+        }
+        let mut banks = vec![base; 4];
+        banks[1][80..144].fill(0xAA); // model page only
+        banks[2][1280] ^= 1; // material differs
+        banks[3][2560] ^= 1; // lit row differs
+        let h0 = bank_hash(&banks[0][..]);
+        assert_eq!(chain_hash(true, None, 0, &banks, 0), (h0, false), "no previous draw: hashed");
+        assert_eq!(chain_hash(true, Some((0, h0, 0)), 0, &banks, 1), (h0, true), "model page only: same bank, previous hash taken");
+        assert!(same_draw(&banks[0][..], &banks[1][..]));
+        let (h2, same) = chain_hash(true, Some((0, h0, 0)), 0, &banks, 2);
+        assert!(!same && h2 == bank_hash(&banks[2][..]) && h2 != h0, "different material: own hash, no match");
+        let (h3, same) = chain_hash(true, Some((0, h2, 2)), 0, &banks, 3);
+        assert!(!same && h3 == bank_hash(&banks[3][..]));
+        assert_eq!(chain_hash(true, Some((7, h0, 0)), 0, &banks, 1), (bank_hash(&banks[1][..]), false), "another scope never matches");
+        assert_eq!(chain_hash(false, Some((0, h0, 0)), 0, &banks, 1), (0, false), "not batchable: no hash, no match");
     }
 
     #[test]

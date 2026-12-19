@@ -6891,6 +6891,7 @@ impl Scene {
                 // The particle GPU stats of this update.
                 use crate::frame_trace::{Slot, add};
                 add(Slot::ParticleDraws, draws.len() as u64);
+                add(Slot::ParticleGpuDraws, gst.slots_live as u64);
                 add(Slot::ParticleExportNs, (gst.export_ms * 1e6) as u64);
                 add(Slot::ParticleWriteNs, (gst.write_ms * 1e6) as u64);
                 add(Slot::ParticleBendDraws, gst.bend_draws as u64);
