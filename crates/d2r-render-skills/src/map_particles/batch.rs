@@ -75,7 +75,7 @@ pub const FIELDS: [(usize, usize, usize, usize); 19] = [
 pub fn word_at(bank: &[u8], index: usize) -> u32 {
     u32::from_le_bytes(bank[512 + 4 * index..516 + 4 * index].try_into().unwrap())
 }
-fn set_word(bank: &mut [u8], index: usize, v: u32) {
+pub(super) fn set_word(bank: &mut [u8], index: usize, v: u32) {
     bank[512 + 4 * index..516 + 4 * index].copy_from_slice(&v.to_le_bytes());
 }
 
@@ -212,6 +212,48 @@ pub fn materialize_quad(
     Ok(out)
 }
 
+/// What a batch holds: billboard quads over the shared quad (`batchable`), or the node segments of a ribbon renderer
+/// strung into one strip (`ribbon_batch`). Draws of different kinds never share a batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Kind {
+    Quad,
+    Ribbon,
+}
+
+/// The kind of batch a record draw can join (`own`: the draw's own vertices), `None`: it draws on its own. Ribbon node
+/// segments are no billboard pair and never lit.
+#[allow(clippy::too_many_arguments)]
+pub fn classify(
+    behind_caster: bool,
+    pass: super::weighted::ParticlePass,
+    billboard_pair: bool,
+    lit: bool,
+    batch_on: bool,
+    bank: &[u8],
+    stream: &[u8],
+    own: Option<&[u8]>,
+    shared_vb: &[u8],
+    shared_ib: &[u8],
+) -> Option<Kind> {
+    if can_batch_draw(behind_caster, pass, billboard_pair, batch_on, own.is_some(), bank, stream, shared_vb, shared_ib) {
+        Some(Kind::Quad)
+    } else if !behind_caster && pass != super::weighted::ParticlePass::Opaque && !lit && batch_on && super::ribbon_batch::on() && super::ribbon_batch::batchable(bank, stream, own) {
+        Some(Kind::Ribbon)
+    } else {
+        None
+    }
+}
+
+/// Two draws of one kind draw alike in a batch: quads may differ in the model page (their transform is folded into the
+/// vertices), ribbon segments share the instance model page and so the whole bank.
+pub fn same_bank(kind: Kind, a: &[u8], b: &[u8]) -> bool {
+    match kind {
+        Kind::Quad => same_draw(a, b),
+        Kind::Ribbon => a == b,
+    }
+}
+
+/// The quad transform of a record (stream bytes 0..64, written by `export_frame_at`).
 fn transform(stream: &[u8]) -> M4 {
     std::array::from_fn(|i| f32::from_le_bytes(stream[4 * i..4 * i + 4].try_into().unwrap()))
 }
@@ -256,7 +298,7 @@ impl BatchScratch {
         self.bank.capacity() + self.soa.capacity() + self.vertices.capacity() + self.indices.capacity()
     }
 
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.bank.clear();
         self.soa.clear();
         self.vertices.clear();

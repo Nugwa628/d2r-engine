@@ -1295,11 +1295,14 @@ struct PendingMember {
     record_id: usize,
     atlas_tile: Option<[u8; 32]>,
     bend_corners: Option<[d2r_particles::normal_bend::Corner; 4]>,
+    /// A ribbon member's own vertices.
+    own: Option<Vec<u8>>,
 }
 struct Pending {
     item: usize,
     record_id: usize,
     mv: M4,
+    kind: super::batch::Kind,
     lit: bool,
     cross_instance: bool,
     members: Vec<PendingMember>,
@@ -1309,6 +1312,14 @@ struct Placed {
     ib: (u64, u32),
     group: Option<wgpu::BindGroup>,
     group_key: Option<(usize, u64)>,
+}
+/// batch: whether two records of one kind can share a batch draw: quad members carry their own shared quad, ribbon
+/// members need the same pipeline.
+fn same_geometry(records: &RecordTable, kind: super::batch::Kind, a: usize, b: usize) -> bool {
+    match kind {
+        super::batch::Kind::Quad => true,
+        super::batch::Kind::Ribbon => a == b || records.get_by_id(a).pair == records.get_by_id(b).pair,
+    }
 }
 /// 900e: GPU buffers retired by `update` (ring growth), dropped by the host after the frame.
 pub struct ReleasedBuffers(Vec<wgpu::Buffer>);
@@ -2324,7 +2335,7 @@ pub struct MapParticlesGpu {
     exposure: Option<f32>,
     /// batch: open batches by (instance, shared group id, pass), this frame's batches and placed batches, their SoA
     /// stream and index bytes, and the stream / index rings (buffer, capacity).
-    open: BTreeMap<(u64, usize, u8, u64), usize>,
+    open: BTreeMap<(u64, usize, u8, u64, super::batch::Kind), usize>,
     batches: Vec<Pending>,
     placed: Vec<Placed>,
     bstream: Vec<u8>,
@@ -3116,10 +3127,11 @@ impl MapParticlesGpu {
             });
         }
         let (svb, sib) = &streamer.catalogue.effects[&inst.key].geometry[d.record];
-        if super::batch::can_batch_draw(behind_caster, pass, billboard_pair, super::batch::on(), custom_vb.is_some(), &bank[..], &stream[..], svb, sib) {
-            let cross_instance = super::batch::cross_instance_on() && !crate::classfx::war_cry_trace::enabled();
+        if let Some(kind) = super::batch::classify(behind_caster, pass, billboard_pair, lit, super::batch::on(), &bank[..], &stream[..], custom_vb.as_deref(), svb, sib) {
+            let cross_instance = kind == super::batch::Kind::Quad && super::batch::cross_instance_on() && !crate::classfx::war_cry_trace::enabled();
             let bank_hash = super::batch::bank_hash(&bank[..]);
-            self.join(d.instance, record_id, group_id, pass, lit, cross_instance, bank_hash, camera.model_view, PendingMember { bank, stream, record_id, atlas_tile, bend_corners });
+            let member = PendingMember { bank, stream, record_id, atlas_tile, bend_corners, own: custom_vb.take() };
+            self.join(d.instance, record_id, group_id, pass, lit, kind, cross_instance, bank_hash, camera.model_view, member);
             return Ok(());
         }
         let shared = &streamer.catalogue.effects[&inst.key].geometry[d.record].0;
@@ -3138,20 +3150,20 @@ impl MapParticlesGpu {
         Ok(())
     }
     #[allow(clippy::too_many_arguments)]
-    fn join(&mut self, instance: u64, record_id: usize, group_id: usize, pass: ParticlePass, lit: bool, cross_instance: bool, bank_hash: u64, mv: M4, member: PendingMember) {
+    fn join(&mut self, instance: u64, record_id: usize, group_id: usize, pass: ParticlePass, lit: bool, kind: super::batch::Kind, cross_instance: bool, bank_hash: u64, mv: M4, member: PendingMember) {
         let rkey = self.records.key_by_id(record_id);
         let pass_lvl = pass as u8 | self.transp.as_ref().map_or(0, |t| t.level(&rkey.0, rkey.1, false, pass)) << 4;
         let scope = if cross_instance { 0 } else { instance };
-        let key = (scope, group_id, pass_lvl, bank_hash);
+        let key = (scope, group_id, pass_lvl, bank_hash, kind);
         if let Some(&i) = self.open.get(&key) {
             let b = &mut self.batches[i];
-            if b.members.len() < crate::prepared::packaging::DRAW_LIMIT && super::batch::same_draw(&b.members[0].bank[..], &member.bank[..]) {
+            if b.members.len() < crate::prepared::packaging::DRAW_LIMIT && same_geometry(&self.records, kind, record_id, b.record_id) && super::batch::same_bank(kind, &b.members[0].bank[..], &member.bank[..]) {
                 b.members.push(member);
                 return;
             }
         }
         self.open.insert(key, self.batches.len());
-        self.batches.push(Pending { item: self.frame_items.len(), record_id, mv, lit, cross_instance, members: vec![member] });
+        self.batches.push(Pending { item: self.frame_items.len(), record_id, mv, kind, lit, cross_instance, members: vec![member] });
         self.frame_items.push(Item { instance, pass, behind_caster: false, record_id, group_id, ring: usize::MAX, vb: None, batch: None });
     }
     /// Places one built batch: its bank page and vertices in the frame ring, its SoA stream and indices in the batch rings.
@@ -3181,7 +3193,7 @@ impl MapParticlesGpu {
             if b.members.len() == 1 {
                 let m = &b.members[0];
                 let rkey = self.records.key_by_id(m.record_id);
-                let mat_vb = (m.atlas_tile.is_some() || m.bend_corners.is_some()).then(|| {
+                let mat_vb = (m.own.is_none() && (m.atlas_tile.is_some() || m.bend_corners.is_some())).then(|| {
                     streamer
                         .catalogue
                         .effects
@@ -3198,7 +3210,7 @@ impl MapParticlesGpu {
                         continue;
                     }
                 };
-                let (ring, vb) = self.cpu.push(&m.bank[..], &m.stream[..], mat_vb.as_ref().map(|a| &a[..]));
+                let (ring, vb) = self.cpu.push(&m.bank[..], &m.stream[..], m.own.as_deref().or(mat_vb.as_ref().map(|a| &a[..])));
                 let it = &mut self.frame_items[b.item];
                 it.ring = ring;
                 it.vb = vb;
@@ -3211,24 +3223,34 @@ impl MapParticlesGpu {
         let mut scratch = self.pcpu.scratch.take();
         for b in multi {
             let rkey = self.records.key_by_id(b.record_id);
-            let members: Result<Vec<super::batch::BatchMember<'_>>> = b
-                .members
-                .iter()
-                .map(|m| {
-                    let mk = self.records.key_by_id(m.record_id);
-                    let (svb, sib) = streamer.catalogue.effects.get(&mk.0).and_then(|e| e.geometry.get(mk.1)).ok_or_else(|| bad("shared quad of the batch"))?;
-                    Ok(super::batch::BatchMember {
-                        bank: &m.bank[..],
-                        stream: &m.stream[..],
-                        shared_vb: svb,
-                        shared_ib: sib,
-                        atlas_tile: m.atlas_tile,
-                        bend_corners: m.bend_corners,
-                    })
-                })
-                .collect();
-            let mv = (!b.cross_instance).then_some(&b.mv);
-            match members.and_then(|m| super::batch::build_members(&m, mv, b.lit, &mut scratch)) {
+            let built = match b.kind {
+                super::batch::Kind::Quad => {
+                    let members: Result<Vec<super::batch::BatchMember<'_>>> = b
+                        .members
+                        .iter()
+                        .map(|m| {
+                            let mk = self.records.key_by_id(m.record_id);
+                            let (svb, sib) = streamer.catalogue.effects.get(&mk.0).and_then(|e| e.geometry.get(mk.1)).ok_or_else(|| bad("shared quad of the batch"))?;
+                            Ok(super::batch::BatchMember {
+                                bank: &m.bank[..],
+                                stream: &m.stream[..],
+                                shared_vb: svb,
+                                shared_ib: sib,
+                                atlas_tile: m.atlas_tile,
+                                bend_corners: m.bend_corners,
+                            })
+                        })
+                        .collect();
+                    let mv = (!b.cross_instance).then_some(&b.mv);
+                    members.and_then(|m| super::batch::build_members(&m, mv, b.lit, &mut scratch))
+                }
+                super::batch::Kind::Ribbon => {
+                    let members: Vec<(&[u8], &[u8])> = b.members.iter().map(|m| (&m.bank[..], &m.stream[..])).collect();
+                    let own: Vec<&[u8]> = b.members.iter().filter_map(|m| m.own.as_deref()).collect();
+                    super::ribbon_batch::build(&members, &own, &mut scratch)
+                }
+            };
+            match built {
                 Ok(()) => self.place_batch(b.item, b.members.len(), &scratch, st),
                 Err(e) => {
                     st.refused_draws += b.members.len();

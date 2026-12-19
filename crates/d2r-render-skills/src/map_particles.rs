@@ -1921,6 +1921,7 @@ pub mod native_decals; // Decal renderers of native programs (fire pools) -> ter
 pub mod vis; // Screen-space vis effect (Terror Zone ash; D2R_VIS_SCREEN=0 off)
 pub mod rain; // Client weather clock + rain.particles player (A23; D2R_RAIN=0 off)
 pub mod batch; // One draw per original renderer for billboard quads (D2R_BATCH=0 off)
+pub mod ribbon_batch; // One strip draw for the node segments of a ribbon renderer (D2R_RIBBON_BATCH=0 off)
 pub mod pack; // start: one pack file per prepared bundle
 pub mod castbg; // castbg (P2): cast effects converted after the first frame
 pub mod resume; // A stopped cast conversion resumes at the next start
