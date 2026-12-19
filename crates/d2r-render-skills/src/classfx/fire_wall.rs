@@ -83,8 +83,30 @@ static DELAY_UNTIL: Mutex<Option<f64>> = Mutex::new(None);
 
 type Row = BTreeMap<String, String>;
 
+fn field<'a>(skill: &'a Row, key: &str) -> &'a str {
+    skill.get(key).map(|value| value.trim().trim_matches('"')).unwrap_or("")
+}
+
+fn is_retail_fire_wall(skill: &Row, retail: bool) -> bool {
+    retail && (int(skill, "*Id") != Some(ID as i32) || (field(skill, "skill") == NAME && field(skill, "charclass") == "sor"))
+}
+
 /// Validate the installed Fire Wall rows; `publish` makes the result the live source.
 pub(super) fn install(read: Read, skill: &Row, publish: bool) -> Result<(), String> {
+    install_with_retail(read, skill, publish, d2r_assets::skill_identity::retail(ID))
+}
+
+fn install_with_retail(read: Read, skill: &Row, publish: bool, retail: bool) -> Result<(), String> {
+    if !is_retail_fire_wall(skill, retail) {
+        if publish {
+            let mut live = SOURCE.write().map_err(|_| "Fire Wall source lock poisoned")?;
+            *live = None;
+            if let Ok(mut delay) = DELAY_UNTIL.lock() {
+                *delay = None;
+            }
+        }
+        return Ok(());
+    }
     let source = read_missiles(read).and_then(|(maker, flame, range)| read_source(skill, &maker, &flame, &range));
     if publish {
         let mut live = SOURCE.write().map_err(|_| "Fire Wall source lock poisoned")?;
@@ -106,7 +128,7 @@ fn read_missiles(read: Read) -> Result<(MissileRow, MissileRow, String), String>
 }
 
 fn read_source(skill: &Row, maker: &MissileRow, flame: &MissileRow, range: &str) -> Result<Source, String> {
-    let text = |key: &str| skill.get(key).map(|value| value.trim().trim_matches('"')).unwrap_or("");
+    let text = |key: &str| field(skill, key);
     if int(skill, "*Id") != Some(ID as i32) {
         return Err("unsupported Fire Wall *Id".into());
     }
@@ -169,7 +191,7 @@ pub(crate) fn installed() -> bool {
 
 /// The release charge, town refusal, rank maker length and skill delay are on (installed rows, no off switch).
 pub(crate) fn on() -> bool {
-    installed() && std::env::var(OFF_ENV).map_or(true, |value| value.trim() != "0")
+    d2r_assets::skill_identity::retail(ID) && installed() && std::env::var(OFF_ENV).map_or(true, |value| value.trim() != "0")
 }
 
 fn delay_on() -> bool {
@@ -402,5 +424,42 @@ mod tests {
         let range = table.rows.iter().find(|r| table.get(r, "Missile") == MAKER).map(|r| table.get(r, "Range").to_owned()).unwrap();
         let s = read_source(skill, &maker, &flame, &range).unwrap();
         assert_eq!((s.mana.cost256(20), maker_updates(&s, 20), s.local_delay), (10496, 47, 35));
+    }
+
+    fn missiles_tsv() -> Vec<u8> {
+        let header = "Missile\t*ID\tVel\tMaxVel\tRange\tCollideType\tLastCollide\tCollision\tSize\tpSrvDoFunc\tpCltDoFunc\tpSrvHitFunc\tpSrvDmgFunc\tdParam1\tSkill";
+        let maker = format!("{MAKER}\t68\t12\t12\t{RANGE}\t8\t1\t0\t1\t6\t6\t0\t0\t0\t");
+        let flame = format!("{FLAME}\t69\t0\t0\t90\t3\t0\t1\t1\t5\t5\t0\t3\t19\t{NAME}");
+        format!("{header}\n{maker}\n{flame}\n").into_bytes()
+    }
+
+    #[test]
+    fn non_retail_install_skips_without_error_and_retail_stays_strict() {
+        let missiles = missiles_tsv();
+        let read_ok = |_path: &str| Ok(missiles.clone());
+        let read_unused = |path: &str| -> Result<Vec<u8>, String> { panic!("unexpected read of {path}") };
+
+        assert_eq!(install_with_retail(&read_ok, &fixture(), true, true), Ok(()));
+        assert!(installed());
+
+        assert_eq!(install_with_retail(&read_unused, &fixture(), true, false), Ok(()));
+        assert!(!installed(), "non-retail skill identity clears live source");
+
+        for (key, value) in [("charclass", ""), ("charclass", "nec"), ("skill", "Custom Wall")] {
+            assert_eq!(install_with_retail(&read_ok, &fixture(), true, true), Ok(()));
+            assert!(installed());
+            let mut repurposed = fixture();
+            repurposed.insert(key.into(), value.into());
+            assert_eq!(install_with_retail(&read_unused, &repurposed, true, true), Ok(()), "{key}={value:?}");
+            assert!(!installed(), "{key}={value:?} must not publish live source");
+        }
+
+        let mut broken_retail = fixture();
+        broken_retail.insert("srvdofunc".into(), "23".into());
+        assert!(install_with_retail(&read_ok, &broken_retail, false, true).is_err());
+
+        let mut wrong_id = fixture();
+        wrong_id.insert("*Id".into(), "46".into());
+        assert!(install_with_retail(&read_ok, &wrong_id, false, true).is_err());
     }
 }

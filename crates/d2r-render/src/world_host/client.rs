@@ -2682,10 +2682,29 @@ impl WorldFrameHost for WorldScene {
             let ground = floor(h.ground_hd[0], h.ground_hd[1]).unwrap_or(0.0);
             let origin = crate::unit_ray::feet(h.ground_hd, ground);
             let target = crate::unit_ray::feet(target_xz, floor(target_xz[0], target_xz[1]).unwrap_or(ground));
-            let release_s = other_timing.as_ref().map_or(0.0, |t| t.action_s);
+            let avatar_timing = if self.scene.player_actor.is_some() {
+                let family = crate::weaponcast::weapon_class().token();
+                self.player
+                    .spell_timing(h.class, cast.skill, family, fcr)
+                    .or_else(|| self.player.attack_timing(h.class, cast.skill, family))
+                    .or(other_timing)
+            } else {
+                other_timing
+            };
+            let release_s = avatar_timing.as_ref().map_or(0.0, |t| t.action_s);
             let root = self.scene.args.root.clone();
-            if let other_casts::Handled::Done(Some(line)) = other_casts::dispatch(&mut self.scene.p_streamer, &root, cast.skill, || other_casts::cast_input(origin, target, "", 0.0, release_s)) {
+            let handled = other_casts::dispatch(&mut self.scene.p_streamer, &root, cast.skill, || other_casts::cast_input(origin, target, "", 0.0, release_s));
+            if let other_casts::Handled::Done(Some(line)) = &handled {
                 println!("world player cast (generic) {line}");
+            }
+            if let Some(generic_presented) = generic_handled_avatar_clip(&handled, self.scene.player_actor.is_some()) {
+                let outcome = self.scene.avatars().map_or(AvatarGenericClipOutcome::Unpresented, |a| {
+                    play_avatar_generic_clip(a, cast.skill, target, avatar_timing.as_ref(), generic_presented)
+                });
+                if should_arm_unpresented_clock(outcome, cast.skill, crate::attack::on()) {
+                    self.player.unpresented(cast.skill);
+                }
+                return Ok(());
             }
         }
         self.player.cast(crate::world_frame::PlayerCast { target_xz, ..cast }, fcr, held_fire_bolt, &self.scene)
@@ -3398,6 +3417,272 @@ fn clock_start() -> Option<(d2r_map::environment::TimeOfDay, f64)> {
     let r = (d2r_map::environment::TimeOfDay::parse(t.trim()).ok()?, f.trim().parse::<f64>().ok()?);
     eprintln!("pf clock start {:?} {}", r.0, r.1);
     Some(r)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct AvatarGenericClip {
+    action: String,
+    clip: String,
+    mode: String,
+    fade_state: String,
+    is_sequence: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AvatarGenericClipOutcome {
+    Played,
+    Busy,
+    Unpresented,
+}
+
+#[derive(Debug)]
+enum AvatarClipTiming {
+    ClassicPose(crate::attack::ClassicSpellPose),
+    ActionRate(f32),
+    Unscaled,
+}
+
+fn should_arm_unpresented_clock(outcome: AvatarGenericClipOutcome, skill: u32, attack_on: bool) -> bool {
+    outcome == AvatarGenericClipOutcome::Unpresented && attack_on && skill != u32::MAX
+}
+
+fn generic_handled_avatar_clip(handled: &other_casts::Handled, avatar_resident: bool) -> Option<bool> {
+    if !avatar_resident {
+        return None;
+    }
+    match handled {
+        other_casts::Handled::Retail => None,
+        other_casts::Handled::Done(line) => Some(line.as_deref().is_some_and(|l| l.starts_with("generic presenter:"))),
+    }
+}
+
+fn resolve_avatar_generic_clip(
+    skills: &[crate::map_avatar::SkillEntry],
+    skill: u32,
+    generic_presented: bool,
+    fallback_cast_clip: impl FnOnce() -> Option<String>,
+) -> Option<AvatarGenericClip> {
+    if let Some(entry) = skills.iter().find(|s| s.id == skill) {
+        if entry.passive {
+            return None;
+        }
+        let (state, clip) = entry.clip.as_ref()?;
+        let is_sequence = entry.sequence.is_some();
+        let action = if is_sequence { crate::map_avatar::sequence_name(entry.id) } else { clip.clone() };
+        let fade_state = entry.fade_state.as_deref().unwrap_or(state).to_string();
+        return Some(AvatarGenericClip { action, clip: clip.clone(), mode: entry.mode.clone(), fade_state, is_sequence });
+    }
+    if !generic_presented {
+        return None;
+    }
+    let clip = fallback_cast_clip().or_else(|| {
+        skills.iter().find(|s| !s.passive && s.mode == "SC").and_then(|s| s.clip.as_ref().map(|(_, c)| c.clone()))
+    })?;
+    Some(AvatarGenericClip { action: clip.clone(), clip, mode: "SC".to_string(), fade_state: "State_Cast".to_string(), is_sequence: false })
+}
+
+fn select_avatar_clip_timing(
+    timing: &crate::attack::SpellTiming,
+    is_sequence: bool,
+    clip_duration: Option<f32>,
+    release_s: Option<f32>,
+    action_duration: f32,
+    forwarded_on: bool,
+) -> AvatarClipTiming {
+    let pose = if is_sequence {
+        None
+    } else {
+        let forwarded = clip_duration.and_then(|d| crate::attack::ClassicSpellPose::forwarded(timing, d));
+        forwarded.or_else(|| {
+            release_s
+                .zip(clip_duration)
+                .and_then(|(release, d)| crate::attack::ClassicSpellPose::new(timing, release, d))
+        })
+    };
+    if let Some(pose) = pose {
+        AvatarClipTiming::ClassicPose(pose)
+    } else if let (Some(rate), true) = (timing.hd_rate.filter(|_| forwarded_on), is_sequence) {
+        AvatarClipTiming::ActionRate(rate)
+    } else if action_duration.is_finite() && action_duration > 0.0 && timing.cycle_s > 0.0 {
+        AvatarClipTiming::ActionRate(action_duration / timing.cycle_s)
+    } else {
+        AvatarClipTiming::Unscaled
+    }
+}
+
+fn play_avatar_generic_clip(
+    avatars: &mut crate::map_avatar::Avatars,
+    skill: u32,
+    target: [f32; 3],
+    timing: Option<&crate::attack::SpellTiming>,
+    generic_presented: bool,
+) -> AvatarGenericClipOutcome {
+    if avatars.busy() {
+        return AvatarGenericClipOutcome::Busy;
+    }
+    let resolved = resolve_avatar_generic_clip(avatars.skills(avatars.active()), skill, generic_presented, || {
+        crate::weaponcast::clip_for(crate::weaponcast::weapon_class(), "State_Cast")
+            .filter(|c| avatars.active_actor().set().has_clip(c))
+    });
+    let Some(resolved) = resolved else {
+        return AvatarGenericClipOutcome::Unpresented;
+    };
+    let plain = (!resolved.is_sequence).then_some(resolved.clip.as_str());
+    let run = crate::runcast::decide_actor(&resolved.mode, skill, plain, avatars.active_actor());
+    let actor = avatars.active_actor_mut();
+    if !run || crate::map_actor::cast_face_fix_on() {
+        actor.face(target);
+    }
+    let Ok(action_duration) = actor.play_action_as(&resolved.action, Some(&resolved.fade_state)) else {
+        return AvatarGenericClipOutcome::Unpresented;
+    };
+    if let Some(timing) = timing {
+        let duration = actor.set().duration(&resolved.clip).ok();
+        match select_avatar_clip_timing(
+            timing,
+            resolved.is_sequence,
+            duration,
+            crate::runcast::release_s(&resolved.clip),
+            action_duration,
+            crate::attack::forwarded_on(),
+        ) {
+            AvatarClipTiming::ClassicPose(pose) => actor.set_classic_spell_pose(pose),
+            AvatarClipTiming::ActionRate(rate) => actor.set_action_rate(rate),
+            AvatarClipTiming::Unscaled => {}
+        }
+    }
+    if run {
+        crate::runcast::begin_actor(actor, &resolved.clip);
+    }
+    AvatarGenericClipOutcome::Played
+}
+
+#[cfg(test)]
+mod generic_avatar_cast_tests {
+    use super::{
+        generic_handled_avatar_clip, other_casts, resolve_avatar_generic_clip, select_avatar_clip_timing,
+        should_arm_unpresented_clock, AvatarClipTiming, AvatarGenericClip, AvatarGenericClipOutcome,
+    };
+    use crate::attack::SpellTiming;
+    use crate::map_actor::{ActionStep, StepLength};
+    use crate::map_avatar::{CastState, SkillEntry};
+
+    fn entry(id: u32, mode: &str, clip: Option<(&str, &str)>, fade_state: Option<&str>, sequence: bool, passive: bool) -> SkillEntry {
+        SkillEntry {
+            id,
+            name: format!("Skill {id}"),
+            class: "sor".into(),
+            icon: None,
+            passive,
+            mode: mode.into(),
+            clip: clip.map(|(st, c)| (st.into(), c.into())),
+            fade_state: fade_state.map(str::to_string),
+            sequence: sequence.then(|| vec![ActionStep { clip: "stf_cast".into(), length: StepLength::Plays(1), state: None }]),
+            cast: CastState::NotStarted,
+            note: Vec::new(),
+        }
+    }
+
+    fn timing(hd_rate: Option<f32>) -> SpellTiming {
+        SpellTiming {
+            action_ticks: 6,
+            cycle_ticks: 12,
+            action_s: 0.24,
+            cycle_s: 0.48,
+            source: "test".into(),
+            hd_rate,
+        }
+    }
+
+    #[test]
+    fn generic_handled_skips_retail_withheld_only_when_avatar_resident() {
+        let presented = other_casts::Handled::Done(Some("generic presenter: skill 51 Custom 3 units".into()));
+        let withheld = other_casts::Handled::Done(Some("906 cast WITHHELD (skill 51: unported)".into()));
+        let silent = other_casts::Handled::Done(None);
+
+        assert_eq!(generic_handled_avatar_clip(&other_casts::Handled::Retail, true), None);
+        assert_eq!(generic_handled_avatar_clip(&other_casts::Handled::Retail, false), None);
+        assert_eq!(generic_handled_avatar_clip(&presented, false), None);
+        assert_eq!(generic_handled_avatar_clip(&presented, true), Some(true));
+        assert_eq!(generic_handled_avatar_clip(&withheld, true), Some(false));
+        assert_eq!(generic_handled_avatar_clip(&silent, true), Some(false));
+    }
+
+    #[test]
+    fn arms_unpresented_clock_only_for_unpresented_non_probe_casts() {
+        assert!(!should_arm_unpresented_clock(AvatarGenericClipOutcome::Played, 51, true));
+        assert!(!should_arm_unpresented_clock(AvatarGenericClipOutcome::Busy, 51, true));
+        assert!(should_arm_unpresented_clock(AvatarGenericClipOutcome::Unpresented, 51, true));
+        assert!(!should_arm_unpresented_clock(AvatarGenericClipOutcome::Unpresented, u32::MAX, true));
+        assert!(!should_arm_unpresented_clock(AvatarGenericClipOutcome::Unpresented, 51, false));
+    }
+
+    #[test]
+    fn sequence_actions_never_attach_classic_spell_pose_and_use_action_duration() {
+        let with_rate = timing(Some(1.25));
+        match select_avatar_clip_timing(&with_rate, true, Some(0.8), Some(0.3), 1.44, true) {
+            AvatarClipTiming::ActionRate(rate) => assert!((rate - 1.25).abs() < 1e-6),
+            other => panic!("expected forwarded rate for sequence, got {other:?}"),
+        }
+        match select_avatar_clip_timing(&with_rate, true, Some(0.8), Some(0.3), 1.44, false) {
+            AvatarClipTiming::ActionRate(rate) => assert!((rate - 3.0).abs() < 1e-6),
+            other => panic!("expected action_duration / cycle_s for sequence, got {other:?}"),
+        }
+        let no_rate = timing(None);
+        match select_avatar_clip_timing(&no_rate, true, Some(0.8), Some(0.3), 0.96, true) {
+            AvatarClipTiming::ActionRate(rate) => assert!((rate - 2.0).abs() < 1e-6),
+            other => panic!("expected action_duration / cycle_s without ClassicSpellPose, got {other:?}"),
+        }
+        match select_avatar_clip_timing(&no_rate, false, Some(0.8), Some(0.3), 0.8, true) {
+            AvatarClipTiming::ClassicPose(pose) => assert_eq!(pose.rate(), None),
+            other => panic!("expected release-mapped ClassicSpellPose for plain clip, got {other:?}"),
+        }
+        match select_avatar_clip_timing(&with_rate, false, Some(0.8), Some(0.3), 0.8, true) {
+            AvatarClipTiming::ClassicPose(pose) => assert_eq!(pose.rate(), Some(1.25)),
+            other => panic!("expected forwarded ClassicSpellPose for plain clip, got {other:?}"),
+        }
+        match select_avatar_clip_timing(&no_rate, false, Some(0.8), None, 0.96, true) {
+            AvatarClipTiming::ActionRate(rate) => assert!((rate - 2.0).abs() < 1e-6),
+            other => panic!("expected action_duration / cycle_s when release is absent, got {other:?}"),
+        }
+        assert!(matches!(select_avatar_clip_timing(&no_rate, false, None, None, 0.0, true), AvatarClipTiming::Unscaled));
+    }
+
+    #[test]
+    fn resolves_entry_sequence_passive_and_generic_fallback_clips() {
+        let skills = vec![
+            entry(51, "SC", Some(("State_Cast", "stf_cast")), None, false, false),
+            entry(52, "SQ", Some(("State_Cast", "stf_cast")), Some("State_Skill2"), true, false),
+            entry(53, "", None, None, false, true),
+            entry(54, "", None, None, false, false),
+        ];
+
+        assert_eq!(
+            resolve_avatar_generic_clip(&skills, 51, true, || None),
+            Some(AvatarGenericClip { action: "stf_cast".into(), clip: "stf_cast".into(), mode: "SC".into(), fade_state: "State_Cast".into(), is_sequence: false })
+        );
+        assert_eq!(
+            resolve_avatar_generic_clip(&skills, 52, false, || None),
+            Some(AvatarGenericClip {
+                action: crate::map_avatar::sequence_name(52),
+                clip: "stf_cast".into(),
+                mode: "SQ".into(),
+                fade_state: "State_Skill2".into(),
+                is_sequence: true,
+            })
+        );
+        assert_eq!(resolve_avatar_generic_clip(&skills, 53, true, || Some("stf_cast".into())), None);
+        assert_eq!(resolve_avatar_generic_clip(&skills, 54, true, || Some("stf_cast".into())), None);
+        assert_eq!(
+            resolve_avatar_generic_clip(&skills, 400, true, || Some("1hs_cast".into())),
+            Some(AvatarGenericClip { action: "1hs_cast".into(), clip: "1hs_cast".into(), mode: "SC".into(), fade_state: "State_Cast".into(), is_sequence: false })
+        );
+        assert_eq!(
+            resolve_avatar_generic_clip(&skills, 400, true, || None),
+            Some(AvatarGenericClip { action: "stf_cast".into(), clip: "stf_cast".into(), mode: "SC".into(), fade_state: "State_Cast".into(), is_sequence: false })
+        );
+        assert_eq!(resolve_avatar_generic_clip(&skills, u32::MAX, false, || Some("1hs_cast".into())), None);
+    }
 }
 
 #[cfg(test)]
