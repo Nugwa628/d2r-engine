@@ -339,6 +339,20 @@ impl PoseKey {
     pub fn plain(clip: &str, t: f32) -> Self {
         Self { clip: clip.to_string(), t, from: None, run_cast_layer: None, equipment_layer: None, xr: None }
     }
+    /// Whether `other` poses the same clip, time, crossfade and layers, times and weights compared bitwise.
+    pub fn same_pose(&self, other: &PoseKey) -> bool {
+        let bits = |a: &Option<(String, f32, f32)>, b: &Option<(String, f32, f32)>| match (a, b) {
+            (None, None) => true,
+            (Some((ca, ta, wa)), Some((cb, tb, wb))) => ca == cb && ta.to_bits() == tb.to_bits() && wa.to_bits() == wb.to_bits(),
+            _ => false,
+        };
+        self.clip == other.clip
+            && self.t.to_bits() == other.t.to_bits()
+            && bits(&self.from, &other.from)
+            && bits(&self.equipment_layer, &other.equipment_layer)
+            && self.run_cast_layer.as_ref().map(|l| l.bits()) == other.run_cast_layer.as_ref().map(|l| l.bits())
+            && self.xr.as_ref().map(|x| x.bits()) == other.xr.as_ref().map(|x| x.bits())
+    }
     /// The exact (bitwise) skin key of this pose.
     pub fn skin_key(&self) -> SkinKey {
         let bits = |x: &Option<(String, f32, f32)>| x.as_ref().map(|(c, t, w)| (c.clone(), t.to_bits(), w.to_bits()));
@@ -373,7 +387,7 @@ pub fn blend_transform(a: &d2r_animation::Transform, b: &d2r_animation::Transfor
     let mut q = b.rotation;
     let na = a.rotation.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-20);
     let nb = q.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-20);
-    let pa: Vec<f32> = a.rotation.iter().map(|v| v / na).collect();
+    let pa = a.rotation.map(|v| v / na);
     for v in &mut q {
         *v /= nb;
     }
@@ -410,70 +424,109 @@ pub fn blend_transform(a: &d2r_animation::Transform, b: &d2r_animation::Transfor
     out.rotation = r;
     out
 }
-/// The original local transforms (not composed) of `animation` at `time`: the
-/// same sampling as `d2r_animation::sample_locals`, stopped before `compose`.
-fn sample_transforms(skeleton: &d2r_assets::skeleton::Skeleton, animation: &d2r_animation::Animation, time: f32) -> Result<Vec<d2r_animation::Transform>> {
-    need(time.is_finite() && time >= 0. && time <= animation.duration, "pose time inside the original clip")?;
-    let tracks: std::collections::BTreeMap<&str, &d2r_animation::Track> = animation.tracks.iter().map(|t| (t.name.as_str(), t)).collect();
-    skeleton
-        .bones
-        .iter()
-        .map(|b| {
-            let mut l = b.local.clone();
-            if let Some(t) = tracks.get(b.name.as_str()) {
-                need(t.position.dimension == 3 && t.orientation.dimension == 4 && t.scale.dimension == 9, "pose curve channel mismatch")?;
-                l.translation.copy_from_slice(&d2r_animation::sample_original(&t.position, time)?);
-                l.rotation.copy_from_slice(&d2r_animation::sample_original(&t.orientation, time)?);
-                l.scale.copy_from_slice(&d2r_animation::sample_original(&t.scale, time)?);
-            }
-            Ok(l)
-        })
-        .collect()
+/// A `BoundClip` per clip (list order) of one skeleton and clip list, built once and shared by every pose of the set.
+pub(crate) struct ClipBindings {
+    skeleton: std::sync::Arc<d2r_assets::skeleton::Skeleton>,
+    clips: std::sync::Arc<Vec<(String, d2r_animation::Animation)>>,
+    bound: Vec<d2r_animation::BoundClip>,
+}
+impl ClipBindings {
+    pub(crate) fn new(skeleton: std::sync::Arc<d2r_assets::skeleton::Skeleton>, clips: std::sync::Arc<Vec<(String, d2r_animation::Animation)>>) -> Self {
+        let bound = clips.iter().map(|(_, a)| d2r_animation::BoundClip::bind(&skeleton, a)).collect();
+        Self { skeleton, clips, bound }
+    }
+    fn is_for(&self, skeleton: &std::sync::Arc<d2r_assets::skeleton::Skeleton>, clips: &std::sync::Arc<Vec<(String, d2r_animation::Animation)>>) -> bool {
+        std::sync::Arc::ptr_eq(&self.skeleton, skeleton) && std::sync::Arc::ptr_eq(&self.clips, clips)
+    }
+    /// Original clip `name` of the list and its table.
+    fn clip(&self, name: &str) -> Result<(&d2r_animation::Animation, &d2r_animation::BoundClip)> {
+        let i = self.clips.iter().position(|(n, _)| n == name).ok_or_else(|| bad(format!("clip {name} not loaded")))?;
+        Ok((&self.clips[i].1, &self.bound[i]))
+    }
+}
+/// The set's bindings, rebuilt when its skeleton or clip list is another allocation than the cached one's; a clone shares them.
+#[derive(Default)]
+pub(crate) struct BindingCache(std::sync::RwLock<Option<std::sync::Arc<ClipBindings>>>);
+impl Clone for BindingCache {
+    fn clone(&self) -> Self {
+        Self(std::sync::RwLock::new(self.0.read().unwrap_or_else(|p| p.into_inner()).clone()))
+    }
+}
+impl BindingCache {
+    pub(crate) fn get(&self, skeleton: &std::sync::Arc<d2r_assets::skeleton::Skeleton>, clips: &std::sync::Arc<Vec<(String, d2r_animation::Animation)>>) -> std::sync::Arc<ClipBindings> {
+        let current = |c: &Option<std::sync::Arc<ClipBindings>>| c.as_ref().filter(|b| b.is_for(skeleton, clips)).cloned();
+        if let Some(b) = current(&self.0.read().unwrap_or_else(|p| p.into_inner())) {
+            return b;
+        }
+        let mut cached = self.0.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(b) = current(&cached) {
+            return b;
+        }
+        let b = std::sync::Arc::new(ClipBindings::new(skeleton.clone(), clips.clone()));
+        *cached = Some(b.clone());
+        b
+    }
+}
+/// The calling thread's crossfade buffers.
+fn with_pose_scratch<R>(f: impl FnOnce(&mut d2r_animation::PoseScratch) -> R) -> R {
+    thread_local! { static SCRATCH: std::cell::RefCell<d2r_animation::PoseScratch> = std::cell::RefCell::default(); }
+    SCRATCH.with(|s| match s.try_borrow_mut() {
+        Ok(mut scratch) => f(&mut scratch),
+        Err(_) => f(&mut d2r_animation::PoseScratch::default()),
+    })
 }
 /// The pose of a [`PoseKey`]: the base pose, then the equipment layer on its local matrices.
 /// Order SOURCE (the anim update samples the base state machine pose, then each
 /// `EquipmentAnimationLayersComponent` layer in list order on that local pose, before the world build).
-fn pose_key_parts(skeleton: &d2r_assets::skeleton::Skeleton, clips: &[(String, d2r_animation::Animation)], key: &PoseKey) -> Result<d2r_animation::Pose> {
-    let base = pose_key_base(skeleton, clips, key)?;
+fn pose_key_parts(bindings: &ClipBindings, key: &PoseKey) -> Result<d2r_animation::Pose> {
+    let base = pose_key_base(bindings, key)?;
     let pose = match &key.equipment_layer {
-        Some(l) => crate::equipment_layer::layer_pose(skeleton, clips, base, l).map_err(bad)?,
+        Some(l) => crate::equipment_layer::layer_pose(&bindings.skeleton, &bindings.clips, base, l).map_err(bad)?,
         None => base,
     };
     match &key.xr {
-        Some(x) => crate::xr::apply_pose(skeleton, pose, x),
+        Some(x) => crate::xr::apply_pose(&bindings.skeleton, pose, x),
         None => Ok(pose),
     }
 }
 /// The base pose of a [`PoseKey`]: the original pose, or the AUTHORED per-bone blend.
-fn pose_key_base(skeleton: &d2r_assets::skeleton::Skeleton, clips: &[(String, d2r_animation::Animation)], key: &PoseKey) -> Result<d2r_animation::Pose> {
+fn pose_key_base(bindings: &ClipBindings, key: &PoseKey) -> Result<d2r_animation::Pose> {
     if let Some(l) = &key.run_cast_layer {
-        return crate::runcast::pose(skeleton, clips, &key.clip, key.t, l);
+        return crate::runcast::pose(&bindings.skeleton, &bindings.clips, &key.clip, key.t, l);
     }
-    let Some((fc, ft, w_out)) = &key.from else { return pose_parts(skeleton, clips, &key.clip, key.t) };
-    let a = sample_transforms(skeleton, find_clip(clips, fc)?, *ft)?;
-    let b = sample_transforms(skeleton, find_clip(clips, &key.clip)?, key.t)?;
-    let local = a.iter().zip(&b).map(|(x, y)| d2r_animation::compose(&blend_transform(x, y, 1. - w_out))).collect::<std::result::Result<Vec<_>, _>>()?;
-    let parents: Vec<i32> = skeleton.bones.iter().map(|b| b.parent).collect();
-    let inverse: Vec<d2r_animation::Matrix> = skeleton.bones.iter().map(|b| b.inverse).collect();
-    Ok(d2r_animation::build_pose(&parents, &inverse, &local)?)
+    let Some((fc, ft, w_out)) = &key.from else { return pose_parts(bindings, &key.clip, key.t) };
+    let skeleton = &*bindings.skeleton;
+    let ((from, from_bound), (to, to_bound)) = (bindings.clip(fc)?, bindings.clip(&key.clip)?);
+    with_pose_scratch(|scratch| {
+        from_bound.sample_transforms_into(skeleton, from, *ft, &mut scratch.from)?;
+        to_bound.sample_transforms_into(skeleton, to, key.t, &mut scratch.to)?;
+        let mut pose = d2r_animation::Pose::default();
+        pose.local.reserve(scratch.from.len());
+        for (x, y) in scratch.from.iter().zip(&scratch.to) {
+            pose.local.push(d2r_animation::compose(&blend_transform(x, y, 1. - w_out))?);
+        }
+        pose.build_from_locals(skeleton)?;
+        Ok(pose)
+    })
 }
 /// Original pose matrices of `clip` at `seconds` (inside the clip); [`ActorSet::pose_matrices`].
-fn pose_parts(skeleton: &d2r_assets::skeleton::Skeleton, clips: &[(String, d2r_animation::Animation)], clip: &str, seconds: f32) -> Result<d2r_animation::Pose> {
-    let animation = find_clip(clips, clip)?;
+fn pose_parts(bindings: &ClipBindings, clip: &str, seconds: f32) -> Result<d2r_animation::Pose> {
+    let (animation, bound) = bindings.clip(clip)?;
     need(seconds.is_finite() && seconds >= 0. && seconds <= animation.duration, "pose time inside the original clip")?;
-    Ok(d2r_animation::pose_original(skeleton, animation, seconds)?)
+    let mut pose = d2r_animation::Pose::default();
+    bound.pose_into(&bindings.skeleton, animation, seconds, &mut pose)?;
+    Ok(pose)
 }
 /// [`ActorSet::skin_into`] over the set's immutable parts, so the skin worker
 /// ([`SkinWorker`]) runs the same code on its Arc'd copies.
 fn skin_parts_into(
-    skeleton: &d2r_assets::skeleton::Skeleton,
+    bindings: &ClipBindings,
     meshes: &[SourceMesh],
-    clips: &[(String, d2r_animation::Animation)],
     key: &PoseKey,
     out: &mut Vec<Vec<u8>>,
     threads: usize,
 ) -> Result<d2r_animation::Pose> {
-    let pose = pose_key_parts(skeleton, clips, key)?;
+    let pose = pose_key_parts(bindings, key)?;
     out.resize_with(meshes.len(), Vec::new);
     let threads = threads.min(meshes.len()).max(1);
     let mut order: Vec<usize> = (0..meshes.len()).collect();
@@ -572,7 +625,7 @@ pub struct SkinWorker {
 }
 impl SkinWorker {
     pub fn spawn(set: &ActorSet) -> Result<Self> {
-        let (skeleton, meshes, clips) = (set.skeleton.clone(), set.meshes.clone(), set.clips_now().clone()); // Clips_now
+        let (bindings, meshes) = (set.bindings(), set.meshes.clone());
         let (jobs, rx) = std::sync::mpsc::sync_channel::<(SkinKey, Vec<Vec<u8>>, bool)>(1);
         let (tx, done) = std::sync::mpsc::sync_channel::<SkinDone>(1);
         let handle = crate::host_jobs::Builder::new()
@@ -580,9 +633,9 @@ impl SkinWorker {
             .spawn(move || {
                 for (key, mut out, pose_only) in rx {
                     let r = if pose_only {
-                        pose_key_parts(&skeleton, &clips, &PoseKey::from_skin_key(&key)).map(|pose| (out, pose))
+                        pose_key_parts(&bindings, &PoseKey::from_skin_key(&key)).map(|pose| (out, pose))
                     } else {
-                        skin_parts_into(&skeleton, &meshes, &clips, &PoseKey::from_skin_key(&key), &mut out, skin_threads()).map(|pose| (out, pose))
+                        skin_parts_into(&bindings, &meshes, &PoseKey::from_skin_key(&key), &mut out, skin_threads()).map(|pose| (out, pose))
                     };
                     if tx.send((key, r)).is_err() {
                         break;
@@ -894,6 +947,8 @@ pub struct ActorSet {
     /// The full clip list once the look's action clips loaded after its locomotion
     /// (`equip_actor::add_clips`); unset = `clips`.
     full_clips: std::sync::OnceLock<std::sync::Arc<Vec<(String, d2r_animation::Animation)>>>,
+    /// The track-to-bone tables of the skeleton and `clips_now` ([`Self::bindings`]).
+    bindings: BindingCache,
     /// Lazily precomputed per-mesh active-bone local AABBs for fast cursor picking
     /// (`D2R_FAST_CURSOR_HITS=0` restores legacy full-vertex pick).
     pick_bounds: std::sync::OnceLock<std::sync::Arc<Vec<corpse_pick::PickMeshBounds>>>,
@@ -1039,6 +1094,7 @@ impl ActorSet {
         let mut set = self.clone();
         set.clips = std::sync::Arc::new(clips);
         set.full_clips = std::sync::OnceLock::new(); // The new list is `clips`
+        set.bindings = BindingCache::default();
         Ok((set, missing))
     }
 
@@ -1051,6 +1107,7 @@ impl ActorSet {
         need(names(&set.skeleton) == names(&self.skeleton), "the dressed models keep the actor's skeleton")?;
         set.skeleton = self.skeleton.clone();
         set.clips = self.clips_now().clone(); // Clips_now
+        set.bindings = self.bindings.clone();
         set.bundle_path = self.bundle_path.clone();
         set.state_machine = self.state_machine.clone();
         Ok(set)
@@ -1674,6 +1731,7 @@ impl ActorSet {
             decode_err,
             skin4: std::sync::OnceLock::new(),
             full_clips: std::sync::OnceLock::new(),
+            bindings: BindingCache::default(),
             pick_bounds: std::sync::OnceLock::new(),
             warlock_effects,
             warlock_rarm_mask_channel,
@@ -1682,6 +1740,10 @@ impl ActorSet {
     }
     fn clip(&self, name: &str) -> Result<&d2r_animation::Animation> {
         find_clip(self.clips_now(), name) // Clips_now
+    }
+    /// The track-to-bone tables of this set's skeleton and current clip list, built on first use.
+    pub(crate) fn bindings(&self) -> std::sync::Arc<ClipBindings> {
+        self.bindings.get(&self.skeleton, self.clips_now())
     }
     pub fn duration(&self, clip: &str) -> Result<f32> {
         Ok(self.clip(clip)?.duration)
@@ -1800,7 +1862,7 @@ impl ActorSet {
     }
     /// Original pose matrices of `clip` at `seconds` (inside the clip).
     pub fn pose_matrices(&self, clip: &str, seconds: f32) -> Result<d2r_animation::Pose> {
-        pose_parts(&self.skeleton, self.clips_now(), clip, seconds) // Clips_now
+        pose_parts(&self.bindings(), clip, seconds)
     }
     /// The shared skeleton and clips (read only).
     pub fn skeleton(&self) -> &d2r_assets::skeleton::Skeleton {
@@ -1811,16 +1873,16 @@ impl ActorSet {
     }
     /// Pose matrices of a [`PoseKey`] (original, or the AUTHORED crossfade).
     pub fn pose_matrices_key(&self, key: &PoseKey) -> Result<d2r_animation::Pose> {
-        pose_key_parts(&self.skeleton, self.clips_now(), key) // Clips_now
+        pose_key_parts(&self.bindings(), key)
     }
     /// [`Self::skin_into`] of a [`PoseKey`].
     pub fn skin_into_key(&self, key: &PoseKey, out: &mut Vec<Vec<u8>>) -> Result<()> {
-        skin_parts_into(&self.skeleton, &self.meshes, self.clips_now(), key, out, skin_threads())?; // Clips_now
+        skin_parts_into(&self.bindings(), &self.meshes, key, out, skin_threads())?;
         Ok(())
     }
     /// [`Self::skin_into_key`] returning the already-computed [`d2r_animation::Pose`].
     pub fn skin_into_key_with_pose(&self, key: &PoseKey, out: &mut Vec<Vec<u8>>) -> Result<d2r_animation::Pose> {
-        skin_parts_into(&self.skeleton, &self.meshes, self.clips_now(), key, out, skin_threads())
+        skin_parts_into(&self.bindings(), &self.meshes, key, out, skin_threads())
     }
     pub fn bone_names(&self) -> Vec<&str> {
         self.skeleton.bones.iter().map(|b| b.name.as_str()).collect()
@@ -1866,7 +1928,7 @@ impl ActorSet {
         Ok(())
     }
     fn skin_into_with(&self, clip: &str, seconds: f32, out: &mut Vec<Vec<u8>>, threads: usize) -> Result<()> {
-        skin_parts_into(&self.skeleton, &self.meshes, self.clips_now(), &PoseKey::plain(clip, seconds), out, threads)?; // Clips_now
+        skin_parts_into(&self.bindings(), &self.meshes, &PoseKey::plain(clip, seconds), out, threads)?;
         Ok(())
     }
     /// XZ footprint radius of the posed model about the actor origin, world HD units: max over
@@ -2232,6 +2294,8 @@ pub mod bench_draw;
 pub mod corpse_pick;
 pub mod owner_pose;
 pub mod leap_arc; // The Leap lift (legacy 3D vertical arc)
+#[cfg(test)]
+mod clip_bindings_tests;
 /// What [`ActorGpu::bind_views`] binds besides the vertex buffers and group 0
 /// (moved unchanged into [`bind_draws`], shared with the key-4 path).
 struct BoundDraws {

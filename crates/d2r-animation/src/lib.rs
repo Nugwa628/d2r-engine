@@ -67,22 +67,31 @@ pub fn multiply(a: &Matrix, b: &Matrix) -> Matrix {
 /// Retains every source knot. Internal polynomial ratios deliberately extrapolate
 /// beyond a quantized final knot; the clip-level entry point bounds external time.
 pub fn sample_original(curve: &Curve, time: f32) -> Result<Vec<f32>> {
+    let mut out = [0.; 9];
+    sample_original_into(curve, time, &mut out)?;
+    Ok(out[..curve.dimension].to_vec())
+}
+
+/// [`sample_original`] into a fixed buffer: the first `curve.dimension` entries are written, the rest untouched.
+pub fn sample_original_into(curve: &Curve, time: f32, out: &mut [f32; 9]) -> Result<()> {
     need(time.is_finite(), "Nonfinite original spline sample time")?;
     need(
         matches!(curve.dimension, 3 | 4 | 9),
         "Unsupported curve dimension",
     )?;
+    let dimension = curve.dimension;
+    let out = &mut out[..dimension];
     if curve.identity {
-        let mut out = vec![0.; curve.dimension];
-        if curve.dimension == 4 {
+        out.fill(0.);
+        if dimension == 4 {
             out[3] = 1.;
         }
-        if curve.dimension == 9 {
+        if dimension == 9 {
             out[0] = 1.;
             out[4] = 1.;
             out[8] = 1.;
         }
-        return Ok(out);
+        return Ok(());
     }
     need(
         !curve.times.is_empty() && curve.times.len() == curve.controls.len(),
@@ -90,11 +99,11 @@ pub fn sample_original(curve: &Curve, time: f32) -> Result<Vec<f32>> {
     )?;
     if curve.controls.len() == 1 {
         need(
-            curve.controls[0].len() == curve.dimension
-                && curve.controls[0].iter().all(|v| v.is_finite()),
+            curve.controls[0].len() == dimension && curve.controls[0].iter().all(|v| v.is_finite()),
             "Malformed constant curve",
         )?;
-        return Ok(curve.controls[0].clone());
+        out.copy_from_slice(&curve.controls[0]);
+        return Ok(());
     }
     need(curve.degree <= 3, "Unsupported source curve degree")?;
     let degree = curve.degree as isize;
@@ -114,13 +123,15 @@ pub fn sample_original(curve: &Curve, time: f32) -> Result<Vec<f32>> {
     let first = if degree == 0 { k } else { k - degree };
     for i in first..=k {
         need(
-            curve.controls[index(i)].len() == curve.dimension,
+            curve.controls[index(i)].len() == dimension,
             "Malformed curve control dimension",
         )?;
     }
-    let mut out = vec![0.; curve.dimension];
     for (j, value) in out.iter_mut().enumerate() {
-        let mut work: Vec<f32> = (first..=k).map(|i| curve.controls[index(i)][j]).collect();
+        let mut work = [0f32; 4];
+        for (slot, i) in (first..=k).enumerate() {
+            work[slot] = curve.controls[index(i)][j];
+        }
         for r in 1..=degree {
             for i in (r..=degree).rev() {
                 let at = k - degree + i;
@@ -130,19 +141,19 @@ pub fn sample_original(curve: &Curve, time: f32) -> Result<Vec<f32>> {
         }
         *value = work[degree as usize];
     }
-    if curve.dimension == 4 {
+    if dimension == 4 {
         let mut n = 0.;
-        for v in &out {
+        for v in out.iter() {
             n += v * v;
         }
         need(n > 0. && n.is_finite(), "Zero/nonfinite spline quaternion")?;
         let length = n.sqrt();
-        for v in &mut out {
+        for v in out.iter_mut() {
             *v /= length;
         }
     }
     need(out.iter().all(|v| v.is_finite()), "Nonfinite spline result")?;
-    Ok(out)
+    Ok(())
 }
 
 pub fn compose(t: &Transform) -> Result<Matrix> {
@@ -186,11 +197,82 @@ pub fn compose(t: &Transform) -> Result<Matrix> {
     Ok(m)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Pose {
     pub local: Vec<Matrix>,
     pub world: Vec<Matrix>,
     pub skin: Vec<Matrix>,
+}
+
+impl Pose {
+    /// Fills `world` and `skin` from the composed `local` matrices, reusing capacity; on error both are left cleared.
+    pub fn build_from_locals(&mut self, s: &Skeleton) -> Result<()> {
+        build_world_skin(
+            s.bones.len(),
+            |i| s.bones[i].parent,
+            |i| &s.bones[i].inverse,
+            self,
+        )
+    }
+}
+
+fn build_world_skin<'a>(
+    count: usize,
+    parent_of: impl Fn(usize) -> i32,
+    inverse_of: impl Fn(usize) -> &'a Matrix,
+    pose: &mut Pose,
+) -> Result<()> {
+    let built = try_build_world_skin(count, parent_of, inverse_of, pose);
+    if built.is_err() {
+        pose.world.clear();
+        pose.skin.clear();
+    }
+    built
+}
+
+fn try_build_world_skin<'a>(
+    count: usize,
+    parent_of: impl Fn(usize) -> i32,
+    inverse_of: impl Fn(usize) -> &'a Matrix,
+    pose: &mut Pose,
+) -> Result<()> {
+    pose.world.clear();
+    pose.skin.clear();
+    need(
+        count != 0 && count == pose.local.len(),
+        "Pose array length mismatch",
+    )?;
+    need(
+        pose.local.iter().flatten().all(|v| v.is_finite())
+            && (0..count).all(|i| inverse_of(i).iter().all(|v| v.is_finite())),
+        "Nonfinite pose matrix",
+    )?;
+    pose.world.reserve(count);
+    pose.skin.reserve(count);
+    for i in 0..count {
+        let parent = parent_of(i);
+        need(
+            parent >= -1 && (parent < 0 || (parent as usize) < i),
+            "Skeleton is not parent-first",
+        )?;
+        let m = pose.local[i];
+        let m = if parent >= 0 {
+            multiply(&m, &pose.world[parent as usize])
+        } else {
+            m
+        };
+        pose.world.push(m);
+        pose.skin.push(multiply(inverse_of(i), &m));
+    }
+    need(
+        pose.world
+            .iter()
+            .chain(pose.skin.iter())
+            .flatten()
+            .all(|v| v.is_finite()),
+        "Nonfinite hierarchical pose",
+    )?;
+    Ok(())
 }
 
 /// Checked shared boundary for motion's already sampled local affine matrices.
@@ -199,96 +281,160 @@ pub fn build_pose(parents: &[i32], inverse: &[Matrix], local: &[Matrix]) -> Resu
         !parents.is_empty() && parents.len() == inverse.len() && parents.len() == local.len(),
         "Pose array length mismatch",
     )?;
-    need(
-        local
-            .iter()
-            .chain(inverse.iter())
-            .flatten()
-            .all(|v| v.is_finite()),
-        "Nonfinite pose matrix",
-    )?;
-    let mut world = Vec::with_capacity(local.len());
-    let mut skin = Vec::with_capacity(local.len());
-    for (i, (&parent, m)) in parents.iter().zip(local).enumerate() {
-        need(
-            parent >= -1 && (parent < 0 || (parent as usize) < i),
-            "Skeleton is not parent-first",
-        )?;
-        let m = if parent >= 0 {
-            multiply(m, &world[parent as usize])
-        } else {
-            *m
-        };
-        world.push(m);
-        skin.push(multiply(&inverse[i], &m));
-    }
-    need(
-        world
-            .iter()
-            .chain(skin.iter())
-            .flatten()
-            .all(|v| v.is_finite()),
-        "Nonfinite hierarchical pose",
-    )?;
-    Ok(Pose {
+    let mut pose = Pose {
         local: local.to_vec(),
-        world,
-        skin,
-    })
+        ..Pose::default()
+    };
+    build_world_skin(parents.len(), |i| parents[i], |i| &inverse[i], &mut pose)?;
+    Ok(pose)
 }
 
-pub fn sample_locals(s: &Skeleton, a: &Animation, time: f32) -> Result<Vec<Matrix>> {
+/// A `(skeleton, animation)` pair's track-to-bone table, built once; sampling refuses a pair with other bone or track counts.
+#[derive(Clone, Debug)]
+pub struct BoundClip {
+    bones: usize,
+    tracks: usize,
+    /// The track of each bone; a repeated track name resolves to its last track.
+    track_of: Vec<Option<u32>>,
+    /// The strict sampler's error, found at bind time (ambiguous track name, empty or repeated bone name).
+    defect: Option<&'static str>,
+}
+
+/// Reusable buffers of the bound sampler: the outgoing and incoming local transforms of a crossfade.
+#[derive(Clone, Debug, Default)]
+pub struct PoseScratch {
+    pub from: Vec<Transform>,
+    pub to: Vec<Transform>,
+}
+
+fn time_in_clip(a: &Animation, time: f32) -> Result<()> {
     need(
         time.is_finite() && time >= 0. && time <= a.duration,
         "Sample outside original clip duration",
-    )?;
-    // Source track names can repeat within one group or across groups. A repeated name
-    // is ambiguous only when it maps to a bone of the skeleton being posed.
-    let mut tracks = BTreeMap::new();
-    let mut repeated = BTreeSet::new();
-    for t in &a.tracks {
-        if tracks.insert(t.name.as_str(), t).is_some() {
-            repeated.insert(t.name.as_str());
+    )
+}
+
+impl BoundClip {
+    pub fn bind(s: &Skeleton, a: &Animation) -> Self {
+        let mut tracks = BTreeMap::new();
+        let mut repeated = BTreeSet::new();
+        for (i, t) in a.tracks.iter().enumerate() {
+            if tracks.insert(t.name.as_str(), i).is_some() {
+                repeated.insert(t.name.as_str());
+            }
+        }
+        // A repeated track name is ambiguous only when it maps to a bone of the skeleton being posed.
+        let mut defect = s
+            .bones
+            .iter()
+            .any(|b| repeated.contains(b.name.as_str()))
+            .then_some("Duplicate source track name");
+        let mut names = BTreeSet::new();
+        let mut bad_bone = false;
+        let track_of = s
+            .bones
+            .iter()
+            .map(|b| {
+                bad_bone |= b.name.is_empty() || !names.insert(b.name.as_str());
+                tracks.get(b.name.as_str()).map(|&i| i as u32)
+            })
+            .collect();
+        defect = defect.or(bad_bone.then_some("Duplicate/empty bone name"));
+        Self {
+            bones: s.bones.len(),
+            tracks: a.tracks.len(),
+            track_of,
+            defect,
         }
     }
-    need(
-        !s.bones.iter().any(|b| repeated.contains(b.name.as_str())),
-        "Duplicate source track name",
-    )?;
-    let mut names = BTreeSet::new();
-    let mut out = Vec::with_capacity(s.bones.len());
-    for b in &s.bones {
+
+    fn check(&self, s: &Skeleton, a: &Animation) -> Result<()> {
         need(
-            !b.name.is_empty() && names.insert(b.name.as_str()),
-            "Duplicate/empty bone name",
-        )?;
-        let mut local = b.local.clone();
-        if let Some(t) = tracks.get(b.name.as_str()) {
+            self.bones == s.bones.len() && self.tracks == a.tracks.len(),
+            "Bound clip does not match the skeleton and animation",
+        )
+    }
+
+    fn local_at(&self, s: &Skeleton, a: &Animation, bone: usize, time: f32) -> Result<Transform> {
+        let mut local = s.bones[bone].local.clone();
+        if let Some(track) = self.track_of[bone] {
+            let t = &a.tracks[track as usize];
             need(
                 t.position.dimension == 3 && t.orientation.dimension == 4 && t.scale.dimension == 9,
                 "Pose curve channel mismatch",
             )?;
-            local
-                .translation
-                .copy_from_slice(&sample_original(&t.position, time)?);
-            local
-                .rotation
-                .copy_from_slice(&sample_original(&t.orientation, time)?);
-            local
-                .scale
-                .copy_from_slice(&sample_original(&t.scale, time)?);
+            let mut value = [0.; 9];
+            sample_original_into(&t.position, time, &mut value)?;
+            local.translation.copy_from_slice(&value[..3]);
+            sample_original_into(&t.orientation, time, &mut value)?;
+            local.rotation.copy_from_slice(&value[..4]);
+            sample_original_into(&t.scale, time, &mut value)?;
+            local.scale.copy_from_slice(&value);
         }
-        out.push(compose(&local)?);
+        Ok(local)
     }
+
+    /// Local transforms (not composed) at `time` into `out`: a repeated track name resolves to its last track, bone names go unchecked.
+    pub fn sample_transforms_into(
+        &self,
+        s: &Skeleton,
+        a: &Animation,
+        time: f32,
+        out: &mut Vec<Transform>,
+    ) -> Result<()> {
+        out.clear();
+        time_in_clip(a, time)?;
+        self.check(s, a)?;
+        out.reserve(self.bones);
+        for bone in 0..self.bones {
+            out.push(self.local_at(s, a, bone, time)?);
+        }
+        Ok(())
+    }
+
+    /// [`sample_locals`] into `out`: the same strict checks, the composed local matrices of every bone.
+    pub fn sample_locals_into(
+        &self,
+        s: &Skeleton,
+        a: &Animation,
+        time: f32,
+        out: &mut Vec<Matrix>,
+    ) -> Result<()> {
+        out.clear();
+        time_in_clip(a, time)?;
+        self.check(s, a)?;
+        if let Some(defect) = self.defect {
+            return Err(Error::Invalid(defect.into()));
+        }
+        out.reserve(self.bones);
+        for bone in 0..self.bones {
+            out.push(compose(&self.local_at(s, a, bone, time)?)?);
+        }
+        Ok(())
+    }
+
+    /// [`pose_original`] into `out`, reusing its vectors.
+    pub fn pose_into(
+        &self,
+        s: &Skeleton,
+        a: &Animation,
+        time: f32,
+        out: &mut Pose,
+    ) -> Result<()> {
+        self.sample_locals_into(s, a, time, &mut out.local)?;
+        out.build_from_locals(s)
+    }
+}
+
+pub fn sample_locals(s: &Skeleton, a: &Animation, time: f32) -> Result<Vec<Matrix>> {
+    let mut out = Vec::with_capacity(s.bones.len());
+    BoundClip::bind(s, a).sample_locals_into(s, a, time, &mut out)?;
     Ok(out)
 }
 pub fn pose_original(s: &Skeleton, a: &Animation, time: f32) -> Result<Pose> {
-    let local = sample_locals(s, a, time)?;
-    build_pose(
-        &s.bones.iter().map(|b| b.parent).collect::<Vec<_>>(),
-        &s.bones.iter().map(|b| b.inverse).collect::<Vec<_>>(),
-        &local,
-    )
+    let mut pose = Pose::default();
+    BoundClip::bind(s, a).pose_into(s, a, time, &mut pose)?;
+    Ok(pose)
 }
 
 /// Resolves mesh-local palette names without treating local slots as skeleton indices.
@@ -425,3 +571,6 @@ mod tests {
         assert_eq!(sample_original(&curve(9), 0.3).unwrap(), vec![1., 0., 0., 0., 1., 0., 0., 0., 1.]);
     }
 }
+
+#[cfg(test)]
+mod bound_tests;
