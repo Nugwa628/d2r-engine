@@ -220,8 +220,8 @@ fn shader_source(repo: &Path, rec: &ParticleRecord, stage: Stage) -> Result<Sour
 
 /// Both stages of a record from one container read and one resource hash (was two reads, two resource hashes
 /// and two more inside `extract_original`).
-fn shader_sources_with_sha(repo: &Path, rec: &ParticleRecord, precomputed_sha: Option<&str>) -> (Result<SourceShader>, Result<SourceShader>) {
-    match load_shader_container_with_sha(repo, rec, precomputed_sha) {
+fn shader_sources(repo: &Path, rec: &ParticleRecord) -> (Result<SourceShader>, Result<SourceShader>) {
+    match load_shader_container(repo, rec) {
         Ok(c) => (shader_slice(&c, rec, Stage::Vertex), shader_slice(&c, rec, Stage::Fragment)),
         Err(e) => {
             let e = e.to_string();
@@ -240,35 +240,23 @@ fn shader_slice(c: &ShaderContainer, rec: &ParticleRecord, stage: Stage) -> Resu
     SourceShader::from_authenticated_slice(id, Arc::from(slice)).map_err(bad)
 }
 
-pub(super) fn shader_container_rel(repo: &Path, container: &Path) -> String {
-    match container.strip_prefix(repo) {
+fn load_shader_container(repo: &Path, rec: &ParticleRecord) -> Result<ShaderContainer> {
+    let bytes: Arc<[u8]> = match &rec.container_bytes {
+        Some(b) => b.clone(),
+        None => super::pack::read_file(&rec.container)?.into(),
+    };
+    let rel = match rec.container.strip_prefix(repo) {
         Ok(r) => r.to_string_lossy().replace('\\', "/"),
         Err(_) => {
-            let parts: Vec<String> = container.components().filter_map(|c| match c {
+            let parts: Vec<String> = rec.container.components().filter_map(|c| match c {
                 std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
                 _ => None,
             }).collect();
             let from = parts.iter().rposition(|s| s.eq_ignore_ascii_case("prepared")).unwrap_or(parts.len().saturating_sub(4));
             format!("prepared/{}", parts[(from + 1).min(parts.len())..].join("/"))
         }
-    }
-}
-
-#[cfg(test)]
-fn load_shader_container(repo: &Path, rec: &ParticleRecord) -> Result<ShaderContainer> {
-    load_shader_container_with_sha(repo, rec, None)
-}
-
-fn load_shader_container_with_sha(repo: &Path, rec: &ParticleRecord, precomputed_sha: Option<&str>) -> Result<ShaderContainer> {
-    let bytes: Arc<[u8]> = match &rec.container_bytes {
-        Some(b) => b.clone(),
-        None => super::pack::read_file(&rec.container)?.into(),
     };
-    let rel = shader_container_rel(repo, &rec.container);
-    let sha256 = match precomputed_sha {
-        Some(s) if rec.container_bytes.is_some() => s.to_owned(),
-        _ => hash(&bytes),
-    };
+    let sha256 = hash(&bytes);
     Ok(ShaderContainer { rel, bytes, sha256 })
 }
 /// castbg: the catalogue order of the pair numbering (profiles `map-particles/pair<index>`, and
@@ -468,16 +456,16 @@ pub(super) fn laps() -> String {
 }
 pub(super) fn translate_pair(repo: &Path, rec: &ParticleRecord, index: usize, cache: Option<&Path>) -> TranslatedPair {
     let lap_start = std::time::Instant::now();
-    let keep_key = pair_keep::particle_pairs_keep_on()
-        .then(|| pair_keep::CpuPairKey::from_record(repo, rec, index, cache))
+    let keep_lookup = pair_keep::particle_pairs_keep_on()
+        .then(|| pair_keep::CpuPairLookup::from_record(rec, cache))
         .flatten();
-    if let Some(key) = &keep_key
-        && let Some(cached) = pair_keep::cpu_pair_get(key)
+    if let Some(lookup) = &keep_lookup
+        && let Some(cached) = pair_keep::cpu_pair_get(lookup)
     {
         let ms = lap_start.elapsed().as_secs_f64() * 1e3;
         record_pair_lap(0, lap_start);
         return TranslatedPair {
-            index: cached.index,
+            index,
             vs: Ok(cached.vs),
             ps: Ok(cached.ps),
             callers: Some((Ok(cached.callers.0), Ok(cached.callers.1))),
@@ -486,7 +474,7 @@ pub(super) fn translate_pair(repo: &Path, rec: &ParticleRecord, index: usize, ca
             ms,
         };
     }
-    let (vs, ps) = shader_sources_with_sha(repo, rec, keep_key.as_ref().and_then(pair_keep::CpuPairKey::in_memory_sha));
+    let (vs, ps) = shader_sources(repo, rec);
     let lap_start = record_pair_lap(0, lap_start);
     let mut t = TranslatedPair { index, vs, ps, callers: None, prepared: None, validated: None, ms: 0. };
     let (Ok(vs), Ok(ps)) = (&t.vs, &t.ps) else { return t };
@@ -519,15 +507,14 @@ pub(super) fn translate_pair(repo: &Path, rec: &ParticleRecord, index: usize, ca
         t.validated = Some(p.validate_artifact().map_err(|e| e.to_string()));
     }
     record_pair_lap(3, lap_start);
-    if let Some(key) = keep_key
+    if let Some(lookup) = keep_lookup
         && !d2r_assets::stop::requested()
         && matches!(t.validated, Some(Ok(())))
         && let (Ok(vs), Ok(ps), Some((Ok(cv), Ok(cp))), Some(Ok(prepared))) = (&t.vs, &t.ps, &t.callers, &t.prepared)
     {
         pair_keep::cpu_pair_put(
-            key,
+            lookup,
             pair_keep::CachedCpuPair {
-                index,
                 vs: vs.clone(),
                 ps: ps.clone(),
                 callers: (cv.clone(), cp.clone()),

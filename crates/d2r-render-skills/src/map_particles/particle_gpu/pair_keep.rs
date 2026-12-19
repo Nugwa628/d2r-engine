@@ -1,4 +1,4 @@
-use super::{ParticlePass, ParticleRecord, ShaderPair, ShaderPairGpu, opaque_depth_write, shader_container_rel};
+use super::{ParticlePass, ParticleRecord, ShaderPair, ShaderPairGpu, opaque_depth_write};
 use d2r_shader_iridia::{PreparedGraphics, SourceShader, resource_contract::CallerContract};
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -63,6 +63,13 @@ impl<K, V> BoundedLru<K, V> {
         self.entries.insert(key, (val, tick));
         let did_evict = evicted.is_some();
         (evicted, did_evict)
+    }
+
+    pub(super) fn remove(&mut self, key: &K) -> Option<V>
+    where
+        K: Eq + Hash,
+    {
+        self.entries.remove(key).map(|(v, _)| v)
     }
 
     pub(super) fn clear(&mut self) -> Vec<V> {
@@ -149,70 +156,120 @@ impl<D, K, V> DeviceScopedLru<D, K, V> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) enum ContainerStamp {
-    InMemory { len: usize, sha256: String },
-    File(super::super::pack::FileStamp),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct CpuPairKey {
-    index: usize,
     cache_dir: Option<PathBuf>,
-    container_path: PathBuf,
-    container_rel: String,
-    container_stamp: ContainerStamp,
-    vs: (usize, usize, String),
-    ps: (usize, usize, String),
+    ribbon_deform: bool,
+    vs_bytes: usize,
+    vs_sha256: String,
+    ps_bytes: usize,
+    ps_sha256: String,
 }
 
-impl CpuPairKey {
-    pub(super) fn from_record(repo: &Path, rec: &ParticleRecord, index: usize, cache: Option<&Path>) -> Option<Self> {
-        let container_stamp = match &rec.container_bytes {
-            Some(bytes) => ContainerStamp::InMemory { len: bytes.len(), sha256: super::super::hash(bytes) },
-            None => ContainerStamp::File(super::super::pack::file_stamp(&rec.container)?),
-        };
-        Some(Self {
-            index,
-            cache_dir: cache.map(Path::to_path_buf),
-            container_path: rec.container.clone(),
-            container_rel: shader_container_rel(repo, &rec.container),
-            container_stamp,
-            vs: rec.vs.clone(),
-            ps: rec.ps.clone(),
-        })
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CpuPairLookup {
+    pub(super) key: CpuPairKey,
+    file_stamp: Option<(PathBuf, super::super::pack::FileStamp)>,
+}
 
-    pub(super) fn in_memory_sha(&self) -> Option<&str> {
-        match &self.container_stamp {
-            ContainerStamp::InMemory { sha256, .. } => Some(sha256.as_str()),
-            ContainerStamp::File(_) => None,
-        }
+impl CpuPairLookup {
+    pub(super) fn from_record(rec: &ParticleRecord, cache: Option<&Path>) -> Option<Self> {
+        let file_stamp = match &rec.container_bytes {
+            Some(bytes) => {
+                let vs_slice = rec.vs.0.checked_add(rec.vs.1).and_then(|end| bytes.get(rec.vs.0..end))?;
+                let ps_slice = rec.ps.0.checked_add(rec.ps.1).and_then(|end| bytes.get(rec.ps.0..end))?;
+                if super::super::hash(vs_slice) != rec.vs.2 || super::super::hash(ps_slice) != rec.ps.2 {
+                    return None;
+                }
+                None
+            }
+            None => Some((rec.container.clone(), super::super::pack::file_stamp(&rec.container)?)),
+        };
+        let ribbon_deform = rec.container.file_name().is_some_and(|n| n == super::super::enchant::RIBBON_DEFORM);
+        Some(Self {
+            key: CpuPairKey {
+                cache_dir: cache.map(Path::to_path_buf),
+                ribbon_deform,
+                vs_bytes: rec.vs.1,
+                vs_sha256: rec.vs.2.clone(),
+                ps_bytes: rec.ps.1,
+                ps_sha256: rec.ps.2.clone(),
+            },
+            file_stamp,
+        })
     }
 }
 
 #[derive(Clone)]
 pub(super) struct CachedCpuPair {
-    pub(super) index: usize,
     pub(super) vs: SourceShader,
     pub(super) ps: SourceShader,
     pub(super) callers: (CallerContract, CallerContract),
     pub(super) prepared: Arc<PreparedGraphics>,
 }
 
-static CPU_PAIR_CACHE: LazyLock<Mutex<BoundedLru<CpuPairKey, CachedCpuPair>>> =
-    LazyLock::new(|| Mutex::new(BoundedLru::new(DEFAULT_CPU_PAIR_CAP)));
+pub(super) struct CpuPairCache<V> {
+    entries: BoundedLru<CpuPairKey, V>,
+    file_stamps: BoundedLru<PathBuf, super::super::pack::FileStamp>,
+}
+
+impl<V> CpuPairCache<V> {
+    pub(super) fn new(cap: usize) -> Self {
+        Self {
+            entries: BoundedLru::new(cap),
+            file_stamps: BoundedLru::new(cap.saturating_mul(4)),
+        }
+    }
+
+    pub(super) fn get(&mut self, lookup: &CpuPairLookup) -> (Option<V>, Option<V>)
+    where
+        V: Clone,
+    {
+        if let Some((path, stamp)) = &lookup.file_stamp {
+            if let Some(prev) = self.file_stamps.get_cloned(path)
+                && &prev != stamp
+            {
+                let invalidated = self.entries.remove(&lookup.key);
+                self.file_stamps.remove(path);
+                return (None, invalidated);
+            }
+        }
+        let Some(hit) = self.entries.get_cloned(&lookup.key) else {
+            return (None, None);
+        };
+        if let Some((path, stamp)) = &lookup.file_stamp {
+            self.file_stamps.insert(path.clone(), stamp.clone());
+        }
+        (Some(hit), None)
+    }
+
+    pub(super) fn put(&mut self, lookup: CpuPairLookup, val: V) -> (Option<V>, bool) {
+        if let Some((path, stamp)) = lookup.file_stamp {
+            self.file_stamps.insert(path, stamp);
+        }
+        self.entries.insert(lookup.key, val)
+    }
+
+    pub(super) fn clear(&mut self) -> Vec<V> {
+        self.file_stamps.clear();
+        self.entries.clear()
+    }
+}
+
+static CPU_PAIR_CACHE: LazyLock<Mutex<CpuPairCache<CachedCpuPair>>> =
+    LazyLock::new(|| Mutex::new(CpuPairCache::new(DEFAULT_CPU_PAIR_CAP)));
 static CPU_PAIR_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-pub(super) fn cpu_pair_get(key: &CpuPairKey) -> Option<CachedCpuPair> {
-    let hit = CPU_PAIR_CACHE.lock().unwrap_or_else(|p| p.into_inner()).get_cloned(key);
+pub(super) fn cpu_pair_get(lookup: &CpuPairLookup) -> Option<CachedCpuPair> {
+    let (hit, invalidated) = CPU_PAIR_CACHE.lock().unwrap_or_else(|p| p.into_inner()).get(lookup);
+    drop(invalidated);
     CPU_PAIR_STATS[usize::from(hit.is_some())].fetch_add(1, Ordering::Relaxed);
     hit
 }
 
-pub(super) fn cpu_pair_put(key: CpuPairKey, val: CachedCpuPair) {
+pub(super) fn cpu_pair_put(lookup: CpuPairLookup, val: CachedCpuPair) {
     let (displaced, evicted) = {
         let mut guard = CPU_PAIR_CACHE.lock().unwrap_or_else(|p| p.into_inner());
-        guard.insert(key, val)
+        guard.put(lookup, val)
     };
     if evicted {
         CPU_PAIR_STATS[2].fetch_add(1, Ordering::Relaxed);
@@ -344,14 +401,52 @@ mod tests {
 
     fn sample_cpu_key(index: usize) -> CpuPairKey {
         CpuPairKey {
-            index,
             cache_dir: Some(PathBuf::from("cache/pairs")),
-            container_path: PathBuf::from(format!("bundles/fx_{index}/mesh-preview.d12")),
-            container_rel: format!("bundles/fx_{index}/mesh-preview.d12"),
-            container_stamp: ContainerStamp::InMemory { len: 1024 + index, sha256: format!("{index:064x}") },
-            vs: (0, 256, format!("{:064x}", index + 1000)),
-            ps: (256, 512, format!("{:064x}", index + 2000)),
+            ribbon_deform: false,
+            vs_bytes: 256,
+            vs_sha256: format!("{:064x}", index + 1000),
+            ps_bytes: 512,
+            ps_sha256: format!("{:064x}", index + 2000),
         }
+    }
+
+    fn sample_in_memory_record(
+        container: PathBuf,
+        vs_payload: &[u8],
+        ps_payload: &[u8],
+        prefix_pad: usize,
+        tail_byte: u8,
+    ) -> ParticleRecord {
+        let mut bytes = vec![0xAA; prefix_pad];
+        let vs_off = bytes.len();
+        bytes.extend_from_slice(vs_payload);
+        let ps_off = bytes.len();
+        bytes.extend_from_slice(ps_payload);
+        bytes.extend_from_slice(&[tail_byte; 16]);
+        ParticleRecord {
+            part: 0,
+            additive: false,
+            folder: container.parent().map(Path::to_path_buf).unwrap_or_default(),
+            frames: 1,
+            container,
+            vs: (vs_off, vs_payload.len(), super::super::super::hash(vs_payload)),
+            ps: (ps_off, ps_payload.len(), super::super::super::hash(ps_payload)),
+            material: [0; 112],
+            physical: 0,
+            store: Arc::new(super::super::super::ParticleFrameStore::default()),
+            files: std::collections::BTreeMap::new(),
+            container_bytes: Some(Arc::from(bytes.into_boxed_slice())),
+        }
+    }
+
+    fn sample_disk_record(container: PathBuf, vs_payload: &[u8], ps_payload: &[u8]) -> ParticleRecord {
+        let mut rec = sample_in_memory_record(container.clone(), vs_payload, ps_payload, 16, 0x55);
+        let bytes = rec.container_bytes.take().expect("container bytes");
+        if let Some(parent) = container.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&container, &*bytes).unwrap();
+        rec
     }
 
     fn sample_pipeline_key() -> ParticlePairPipelineKey {
@@ -457,35 +552,133 @@ mod tests {
 
     #[test]
     fn cpu_pair_key_discriminates_every_field() {
-        use super::super::super::pack::FileStamp;
         let base = sample_cpu_key(0);
         let variants = [
-            CpuPairKey { index: 1, ..base.clone() },
             CpuPairKey { cache_dir: None, ..base.clone() },
             CpuPairKey { cache_dir: Some(PathBuf::from("cache/pairs_alt")), ..base.clone() },
-            CpuPairKey { container_path: PathBuf::from("other/mesh-preview.d12"), ..base.clone() },
-            CpuPairKey { container_rel: "other/mesh-preview.d12".to_owned(), ..base.clone() },
-            CpuPairKey { container_stamp: ContainerStamp::InMemory { len: 2048, sha256: format!("{:064x}", 0) }, ..base.clone() },
-            CpuPairKey { container_stamp: ContainerStamp::InMemory { len: 1024, sha256: format!("{:064x}", 9) }, ..base.clone() },
-            CpuPairKey { container_stamp: ContainerStamp::File(FileStamp::Loose { len: 1024, mtime_nanos: Some(100) }), ..base.clone() },
-            CpuPairKey { container_stamp: ContainerStamp::File(FileStamp::Loose { len: 2048, mtime_nanos: Some(100) }), ..base.clone() },
-            CpuPairKey { container_stamp: ContainerStamp::File(FileStamp::Loose { len: 1024, mtime_nanos: Some(200) }), ..base.clone() },
-            CpuPairKey { container_stamp: ContainerStamp::File(FileStamp::Packed { pack: PathBuf::from("fx-a.pack"), pack_len: 4096, pack_mtime_nanos: Some(100), offset: 64, entry_len: 512 }), ..base.clone() },
-            CpuPairKey { container_stamp: ContainerStamp::File(FileStamp::Packed { pack: PathBuf::from("fx-a.pack"), pack_len: 4096, pack_mtime_nanos: Some(200), offset: 64, entry_len: 512 }), ..base.clone() },
-            CpuPairKey { container_stamp: ContainerStamp::File(FileStamp::Packed { pack: PathBuf::from("fx-a.pack"), pack_len: 4096, pack_mtime_nanos: Some(100), offset: 128, entry_len: 512 }), ..base.clone() },
-            CpuPairKey { vs: (16, base.vs.1, base.vs.2.clone()), ..base.clone() },
-            CpuPairKey { vs: (base.vs.0, 512, base.vs.2.clone()), ..base.clone() },
-            CpuPairKey { vs: (base.vs.0, base.vs.1, "1".repeat(64)), ..base.clone() },
-            CpuPairKey { ps: (272, base.ps.1, base.ps.2.clone()), ..base.clone() },
-            CpuPairKey { ps: (base.ps.0, 768, base.ps.2.clone()), ..base.clone() },
-            CpuPairKey { ps: (base.ps.0, base.ps.1, "2".repeat(64)), ..base.clone() },
+            CpuPairKey { ribbon_deform: true, ..base.clone() },
+            CpuPairKey { vs_bytes: 512, ..base.clone() },
+            CpuPairKey { vs_sha256: "1".repeat(64), ..base.clone() },
+            CpuPairKey { ps_bytes: 768, ..base.clone() },
+            CpuPairKey { ps_sha256: "2".repeat(64), ..base.clone() },
         ];
+        assert_eq!(variants.len(), 7);
         let mut set = HashSet::new();
         set.insert(base.clone());
         for variant in variants {
             assert_ne!(variant, base);
             assert!(set.insert(variant));
         }
+        assert_eq!(set.len(), 8);
+    }
+
+    #[test]
+    fn cpu_pair_cache_hits_across_index_and_representative_container_shifts() {
+        let cache_dir = PathBuf::from("cache/pairs");
+        let mut cache: CpuPairCache<Arc<[u8]>> = CpuPairCache::new(DEFAULT_CPU_PAIR_CAP);
+        let make_pair = |id: usize, bundle: &str, pad: usize, tail: u8| {
+            let vs = format!("vs-dxbc-pair-{id:04}").into_bytes();
+            let ps = format!("ps-dxbc-pair-{id:04}").into_bytes();
+            sample_in_memory_record(PathBuf::from(format!("bundles/{bundle}/0/mesh-preview.d12")), &vs, &ps, pad, tail)
+        };
+
+        let mut world_a_payloads = Vec::new();
+        for id in 0..57usize {
+            let rec = make_pair(id, &format!("zone_a_{id:02}"), 16, id as u8);
+            let lookup = CpuPairLookup::from_record(&rec, Some(&cache_dir)).expect("lookup for world A");
+            assert!(cache.get(&lookup).0.is_none());
+            let payload: Arc<[u8]> = Arc::from(vec![id as u8; 1024].into_boxed_slice());
+            let (displaced, evicted) = cache.put(lookup, Arc::clone(&payload));
+            assert!(displaced.is_none());
+            assert!(!evicted);
+            world_a_payloads.push(payload);
+        }
+
+        let mut world_b_ids: Vec<usize> = (0..27).collect();
+        world_b_ids.push(999);
+        world_b_ids.extend(27..57);
+        assert_eq!(world_b_ids.len(), 58);
+
+        let mut hits = 0usize;
+        let mut misses = 0usize;
+        for (pos, id) in world_b_ids.into_iter().enumerate() {
+            let rec = make_pair(id, &format!("zone_b_{pos:02}"), 24 + (pos % 8), 0xCC);
+            let lookup = CpuPairLookup::from_record(&rec, Some(&cache_dir)).expect("lookup for world B");
+            match cache.get(&lookup).0 {
+                Some(hit) => {
+                    assert!(Arc::ptr_eq(&hit, &world_a_payloads[id]));
+                    hits += 1;
+                }
+                None => {
+                    assert_eq!(pos, 27);
+                    assert_eq!(id, 999);
+                    let payload: Arc<[u8]> = Arc::from(vec![0xFF; 1024].into_boxed_slice());
+                    cache.put(lookup, payload);
+                    misses += 1;
+                }
+            }
+        }
+        assert_eq!((hits, misses), (57, 1));
+    }
+
+    #[test]
+    fn cpu_pair_cache_invalidates_on_source_mutation_missing_file_and_opt_out() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("pair-keep-inv-{}-{nonce}", std::process::id()));
+        let cache_dir = root.join("pairs");
+        let vs_a = b"DXBC-vertex-shader-alpha";
+        let ps_a = b"DXBC-pixel-shader-alpha";
+        let rec_a = sample_disk_record(root.join("fx_a/0/mesh-preview.d12"), vs_a, ps_a);
+        let rec_b = sample_disk_record(root.join("fx_b/0/mesh-preview.d12"), vs_a, ps_a);
+
+        let mut cache: CpuPairCache<Arc<[u8]>> = CpuPairCache::new(DEFAULT_CPU_PAIR_CAP);
+        let payload: Arc<[u8]> = Arc::from(&[7u8; 64][..]);
+        let lookup_a = CpuPairLookup::from_record(&rec_a, Some(&cache_dir)).expect("loose file stamp");
+        assert!(cache.get(&lookup_a).0.is_none());
+        cache.put(lookup_a.clone(), Arc::clone(&payload));
+        assert!(Arc::ptr_eq(&cache.get(&lookup_a).0.expect("unchanged loose file hits"), &payload));
+
+        let lookup_b = CpuPairLookup::from_record(&rec_b, Some(&cache_dir)).expect("second zone loose file stamp");
+        assert!(Arc::ptr_eq(&cache.get(&lookup_b).0.expect("different representative container hits"), &payload));
+
+        let rec_deform = sample_disk_record(
+            root.join(format!("fx_a/0/{}", super::super::super::enchant::RIBBON_DEFORM)),
+            vs_a,
+            ps_a,
+        );
+        let lookup_deform = CpuPairLookup::from_record(&rec_deform, Some(&cache_dir)).expect("ribbon deform stamp");
+        assert!(cache.get(&lookup_deform).0.is_none());
+
+        let lookup_other_cache = CpuPairLookup::from_record(&rec_a, Some(&root.join("pairs_other"))).expect("alt cache");
+        assert!(cache.get(&lookup_other_cache).0.is_none());
+
+        let mut mutated_bytes = std::fs::read(&rec_a.container).unwrap();
+        mutated_bytes.extend_from_slice(b"mutated-on-disk");
+        std::fs::write(&rec_a.container, &mutated_bytes).unwrap();
+        let lookup_a_mutated = CpuPairLookup::from_record(&rec_a, Some(&cache_dir)).expect("mutated stamp");
+        let (hit_after_mut, invalidated) = cache.get(&lookup_a_mutated);
+        assert!(hit_after_mut.is_none());
+        assert!(invalidated.is_some());
+
+        std::fs::remove_file(&rec_a.container).unwrap();
+        assert!(CpuPairLookup::from_record(&rec_a, Some(&cache_dir)).is_none());
+
+        let mut rec_mem = sample_in_memory_record(PathBuf::from("bundles/mem/0/mesh-preview.d12"), vs_a, ps_a, 8, 1);
+        let lookup_mem = CpuPairLookup::from_record(&rec_mem, Some(&cache_dir)).expect("valid in-memory record");
+        cache.put(lookup_mem.clone(), Arc::clone(&payload));
+        assert!(cache.get(&lookup_mem).0.is_some());
+
+        let mut tampered = rec_mem.container_bytes.as_ref().unwrap().to_vec();
+        tampered[rec_mem.vs.0] ^= 0xFF;
+        rec_mem.container_bytes = Some(Arc::from(tampered.into_boxed_slice()));
+        assert!(CpuPairLookup::from_record(&rec_mem, Some(&cache_dir)).is_none());
+
+        let rec_diff_shader = sample_in_memory_record(PathBuf::from("bundles/mem/0/mesh-preview.d12"), b"DXBC-vertex-beta", ps_a, 8, 1);
+        let lookup_diff = CpuPairLookup::from_record(&rec_diff_shader, Some(&cache_dir)).expect("diff shader lookup");
+        assert!(cache.get(&lookup_diff).0.is_none());
+
+        assert!(!particle_pairs_keep_from(Some("0")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
