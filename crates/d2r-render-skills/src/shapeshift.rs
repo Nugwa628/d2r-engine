@@ -169,7 +169,11 @@ pub struct Rewind {
 impl Rewind {
     /// The strikes of a cast at `level` (at least 1).
     pub fn strikes(&self, level: u8) -> u32 {
-        d2r_game::missile_unit_hit::eval_skill_calc(&self.calc, &self.params, i32::from(level.max(1)), &|_| None).map_or(1, |n| n.max(1) as u32)
+        let calc = self.calc.trim();
+        if calc.starts_with('"') || calc.ends_with('"') {
+            return 1;
+        }
+        d2r_game::missile_unit_hit::eval_skill_calc(calc, &self.params, i32::from(level.max(1)), &|_| None).map_or(1, |n| n.max(1) as u32)
     }
 
     /// The frame a strike rolls back to from the action frame `action`.

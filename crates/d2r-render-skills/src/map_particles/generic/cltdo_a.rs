@@ -515,7 +515,7 @@ mod tests {
     #[test]
     fn fan_17_refuses_a_count_out_of_range_or_an_unported_formula_and_skips_zero() {
         let big = S { id: 9001, func: 17, a: "fanarrow", calc: "100", ..S::default() };
-        let stat = S { id: 9002, func: 17, a: "fanarrow", calc: "stat('x'.accr)", ..S::default() };
+        let stat = S { id: 9002, func: 17, a: "fanarrow", calc: "unported('x'.accr)", ..S::default() };
         let zero = S { id: 9003, func: 17, a: "fanarrow", calc: "0", ..S::default() };
         let none = S { id: 9004, func: 17, calc: "1", ..S::default() };
         let files = files(&[big, stat, zero, none], None, false);

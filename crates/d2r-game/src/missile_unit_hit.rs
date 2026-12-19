@@ -628,22 +628,28 @@ pub fn srv_hit_area_radius(hit_par1: i32, formula: &str, params: &[i32; 8], leve
     Ok(eval_skill_calc(formula, params, level, &|_| None)?.max(1))
 }
 
-/// `SKILLS_EvaluateSkillFormula` for the expressions the ported hit functions use (D2MOO's formula evaluator is
-/// outside the local subset, so the keyword meanings are UNVERIFIED, from the skill calc docs):
-/// * integers, `+ - * /` (C integer division, truncation toward 0), unary minus and parentheses;
-/// * `parN` = skills.txt `ParamN` (N 1-8); `lnXY` = `parX + (level - 1) x parY`; `lvl` = the skill level;
-/// * `skill('Name'.blvl)` / `skill('Name'.lvl)` = `other("Name")`; `Err` when the caller knows no level for it.
-/// * `min(a, b)` / `max(a, b)` (Fury 248 calc1 `min((par5 + lvl -1), par6)`).
-/// * comparisons `> < >= <= == !=` (1 or 0) and the ternary `c ? a : b` (extension skill calcs such as `(skill('X'.lvl)>0)?par5:0`).
-/// * `blvl` = the skill level and `ulvl` = 1: a viewer knows one skill level and no unit level (preview defaults, UNVERIFIED).
-///
-/// An empty formula is 0. Every other keyword or function is `Err` (not ported).
+/// External skill levels, stat values (`(name, lower_field)`), and `edmn`/`edmx` for [`eval_skill_calc_env`].
+pub struct SkillCalcEnv<'a> {
+    pub skill: &'a dyn Fn(&str) -> Option<i32>,
+    pub stat: &'a dyn Fn(&str, &str) -> Option<i32>,
+    pub edmn: i32,
+    pub edmx: i32,
+}
+
+/// Evaluates a D2 `skills.txt` calc formula (`parN`, `lnXY`, `dmXY`, `lvl`/`blvl`/`ulvl`, `edmn`/`edmx`, `min`/`max`, comparisons, ternary, `skill`, `stat`) with `skill` lookup only.
 pub fn eval_skill_calc(formula: &str, params: &[i32; 8], level: i32, other: &dyn Fn(&str) -> Option<i32>) -> Result<i32, String> {
+    let env = SkillCalcEnv { skill: other, stat: &|_, _| None, edmn: 0, edmx: 0 };
+    eval_skill_calc_env(formula, params, level, &env)
+}
+
+/// Evaluates a D2 `skills.txt` calc formula with separated skill, stat, and elemental damage resolvers.
+pub fn eval_skill_calc_env(formula: &str, params: &[i32; 8], level: i32, env: &SkillCalcEnv<'_>) -> Result<i32, String> {
     let c = formula.trim();
+    let c = c.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(c).trim();
     if c.is_empty() {
         return Ok(0);
     }
-    let mut p = Calc { s: c.as_bytes(), i: 0, depth: 0, params, level, other };
+    let mut p = Calc { s: c.as_bytes(), i: 0, depth: 0, params, level, env };
     let v = p.ternary()?;
     p.ws();
     if p.i != p.s.len() {
@@ -655,13 +661,50 @@ pub fn eval_skill_calc(formula: &str, params: &[i32; 8], level: i32, other: &dyn
 /// Deepest nesting of ternaries, parentheses, unary minus and min/max arguments one formula may use.
 const MAX_EXPR_DEPTH: usize = 64;
 
+fn eval_dm(level: i32, a: i32, b: i32) -> i32 {
+    if level <= 0 {
+        return a;
+    }
+    let lvl = i64::from(level);
+    let a64 = i64::from(a);
+    let b64 = i64::from(b);
+    let factor = ((110 * lvl) / (lvl + 6)).min(100);
+    let val = a64 + ((b64 - a64) * factor) / 100;
+    val.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+/// Evaluates D2 `edmn`/`edmx` (`(base + level_bonus(lev)) << hit_shift >> 8`) at `level`.
+pub fn skill_elem_damage_token(base: i32, lev: [i32; 5], hit_shift: i32, level: i32) -> i32 {
+    if level <= 0 {
+        return 0;
+    }
+    let lvl = i128::from(level);
+    let l = lev.map(i128::from);
+    let bonus = if lvl <= 1 {
+        0
+    } else if lvl > 28 {
+        7 * l[0] + 8 * l[1] + 6 * l[2] + 6 * l[3] + (lvl - 28) * l[4]
+    } else if lvl > 22 {
+        7 * l[0] + 8 * l[1] + 6 * l[2] + (lvl - 22) * l[3]
+    } else if lvl > 16 {
+        7 * l[0] + 8 * l[1] + (lvl - 16) * l[2]
+    } else if lvl > 8 {
+        7 * l[0] + (lvl - 8) * l[1]
+    } else {
+        (lvl - 1) * l[0]
+    };
+    let sh = hit_shift.clamp(0, 30);
+    let val = ((i128::from(base) + bonus) << sh) >> 8;
+    val.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
+}
+
 struct Calc<'a> {
     s: &'a [u8],
     i: usize,
     depth: usize,
     params: &'a [i32; 8],
     level: i32,
-    other: &'a dyn Fn(&str) -> Option<i32>,
+    env: &'a SkillCalcEnv<'a>,
 }
 
 impl Calc<'_> {
@@ -762,20 +805,31 @@ impl Calc<'_> {
         if let Ok(n) = word.parse::<i32>() {
             return Ok(n);
         }
+        let lower = word.to_ascii_lowercase();
         let par = |d: &str| d.parse::<usize>().ok().filter(|k| (1..=8).contains(k)).map(|k| self.params[k - 1]);
-        if let Some(v) = word.strip_prefix("par").and_then(par) {
+        if let Some(v) = lower.strip_prefix("par").and_then(par) {
             return Ok(v);
         }
-        if let Some((x, y)) = word.strip_prefix("ln").filter(|d| d.len() == 2).and_then(|d| Some((par(&d[..1])?, par(&d[1..])?))) {
-            return Ok(x + (self.level - 1) * y);
+        if let Some((x, y)) = lower.strip_prefix("ln").filter(|d| d.len() == 2).and_then(|d| Some((par(&d[..1])?, par(&d[1..])?))) {
+            let v = i64::from(x) + (i64::from(self.level) - 1) * i64::from(y);
+            return Ok(v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
         }
-        if word == "lvl" || word == "blvl" {
+        if let Some((x, y)) = lower.strip_prefix("dm").filter(|d| d.len() == 2).and_then(|d| Some((par(&d[..1])?, par(&d[1..])?))) {
+            return Ok(eval_dm(self.level, x, y));
+        }
+        if lower == "lvl" || lower == "blvl" {
             return Ok(self.level);
         }
-        if word == "ulvl" {
+        if lower == "ulvl" {
             return Ok(1);
         }
-        if (word == "min" || word == "max") && self.eat(b'(') {
+        if lower == "edmn" {
+            return Ok(self.env.edmn);
+        }
+        if lower == "edmx" {
+            return Ok(self.env.edmx);
+        }
+        if (lower == "min" || lower == "max") && self.eat(b'(') {
             let x = self.ternary()?;
             if !self.eat(b',') {
                 return Err(format!("formula: {word}( without ','"));
@@ -784,31 +838,44 @@ impl Calc<'_> {
             if !self.eat(b')') {
                 return Err(format!("formula: {word}( missing ')'"));
             }
-            return Ok(if word == "min" { x.min(y) } else { x.max(y) });
+            return Ok(if lower == "min" { x.min(y) } else { x.max(y) });
         }
-        if word == "skill" && self.eat(b'(') && self.eat(b'\'') {
+        if (lower == "skill" || lower == "stat") && self.eat(b'(') && self.eat(b'\'') {
             let n0 = self.i;
             while self.s.get(self.i).is_some_and(|b| *b != b'\'') {
                 self.i += 1;
             }
-            let skill = std::str::from_utf8(&self.s[n0..self.i]).unwrap_or("").to_string();
-            self.i += 1;
-            if !self.eat(b'.') {
-                return Err(format!("formula: skill('{skill}') without a field not ported"));
+            if self.s.get(self.i) != Some(&b'\'') {
+                return Err(format!("formula: {word} missing closing quote"));
             }
+            let name = std::str::from_utf8(&self.s[n0..self.i]).unwrap_or("").to_string();
+            self.i += 1;
+            if name.is_empty() {
+                return Err(format!("formula: {word}('') empty name"));
+            }
+            if !self.eat(b'.') {
+                return Err(format!("formula: {word}('{name}') without a field not ported"));
+            }
+            self.ws();
             let f0 = self.i;
             while self.s.get(self.i).is_some_and(|b| b.is_ascii_alphanumeric()) {
                 self.i += 1;
             }
             let field = std::str::from_utf8(&self.s[f0..self.i]).unwrap_or("").to_string();
             if !self.eat(b')') {
-                return Err(format!("formula: skill('{skill}'.{field}: missing ')'"));
+                return Err(format!("formula: {word}('{name}'.{field}: missing ')'"));
             }
-            let (skill, field) = (skill.as_str(), field.as_str());
-            if field != "blvl" && field != "lvl" {
-                return Err(format!("formula: skill field {field:?} not ported"));
+            let field_lower = field.to_ascii_lowercase();
+            if lower == "skill" {
+                if field_lower != "blvl" && field_lower != "lvl" {
+                    return Err(format!("formula: skill field {field:?} not ported"));
+                }
+                return (self.env.skill)(&name).ok_or(format!("formula: no level known for skill {name:?}"));
             }
-            return (self.other)(skill).ok_or(format!("formula: no level known for skill {skill:?}"));
+            if !matches!(field_lower.as_str(), "accr" | "base" | "mod") {
+                return Err(format!("formula: stat field {field:?} not ported"));
+            }
+            return Ok((self.env.stat)(&name, &field_lower).unwrap_or(0));
         }
         Err(format!("formula keyword {word:?} not ported"))
     }
@@ -1069,7 +1136,8 @@ mod tests {
         assert_eq!(srv_hit_area_radius(0, "ln12", &p, 1), Ok(4));
         assert_eq!(srv_hit_area_radius(0, "ln18", &p, 3), Ok(4 + 2 * 14));
         assert_eq!(srv_hit_area_radius(0, "ln34/par5", &p, 1), Ok(1));
-        assert!(srv_hit_area_radius(0, "dm12", &p, 1).is_err());
+        assert_eq!(srv_hit_area_radius(0, "dm12", &p, 1), Ok(4));
+        assert!(srv_hit_area_radius(0, "unknown_tok", &p, 1).is_err());
         assert!(srv_hit_area_radius(0, "par9", &p, 1).is_err());
         assert!(is_area_hit_func(1) && is_area_hit_func(13) && !is_area_hit_func(29));
     }
@@ -1119,6 +1187,67 @@ mod tests {
         assert_eq!(eval_skill_calc("(lvl==1)+(lvl!=1)*5+(lvl<9)", &p, 1, &|_| None), Ok(2));
         assert_eq!(eval_skill_calc("blvl*2+ulvl", &p, 4, &|_| None), Ok(9));
         assert!(eval_skill_calc("lvl?1", &p, 1, &|_| None).is_err());
+    }
+
+    #[test]
+    fn skill_calc_dm_stat_and_elem_tokens() {
+        let p = [50, 500, 10, 90, 200, 25, 5, 80];
+        let dm_levels: Vec<i32> = [1, 2, 3, 6, 20, 60, 99]
+            .iter()
+            .map(|&l| eval_skill_calc("dm12", &p, l, &|_| None).unwrap())
+            .collect();
+        assert_eq!(dm_levels, vec![117, 171, 212, 297, 428, 500, 500]);
+        assert_eq!(eval_skill_calc("dm34", &p, 1, &|_| None), Ok(22));
+        assert_eq!(eval_skill_calc("dm56", &p, 1, &|_| None), Ok(174));
+        assert_eq!(eval_skill_calc("dm78", &p, 20, &|_| None), Ok(68));
+        assert_eq!(eval_skill_calc("dm12", &p, 0, &|_| None), Ok(50));
+        assert_eq!(eval_skill_calc("dm12", &p, -6, &|_| None), Ok(50));
+        assert_eq!(eval_skill_calc("dm12", &[i32::MIN, i32::MAX, 0, 0, 0, 0, 0, 0], 20, &|_| None), Ok(1_460_288_879));
+        assert!(eval_skill_calc("dm19", &p, 1, &|_| None).is_err());
+
+        assert_eq!(eval_skill_calc("200", &p, 1, &|_| None), Ok(200));
+        assert_eq!(eval_skill_calc("\"min(max(par3, 15), 200)\"", &p, 1, &|_| None), Ok(15));
+        assert_eq!(eval_skill_calc("ln56", &p, 3, &|_| None), Ok(250));
+        assert_eq!(eval_skill_calc("ln78", &p, 2, &|_| None), Ok(85));
+        assert_eq!(eval_skill_calc("ln12", &[i32::MAX, i32::MAX, 0, 0, 0, 0, 0, 0], 3, &|_| None), Ok(i32::MAX));
+        assert_eq!(eval_skill_calc("ln12", &[i32::MIN, i32::MAX, 0, 0, 0, 0, 0, 0], i32::MIN, &|_| None), Ok(i32::MIN));
+
+        let dur = "(ln56*(100+stat('some_duration_mod'.accr)))/100";
+        assert_eq!(eval_skill_calc(dur, &p, 1, &|_| None), Ok(200));
+        assert_eq!(eval_skill_calc("skill('Blizzard'.blvl) + stat('x'.accr) + edmx + edmn", &p, 1, &|_| Some(20)), Ok(20));
+
+        let env = SkillCalcEnv {
+            skill: &|name| (name == "Blizzard").then_some(5),
+            stat: &|name, field| match (name, field) {
+                ("some_duration_mod", "accr") => Some(50),
+                ("x", "base") => Some(10),
+                ("x", "mod") => Some(5),
+                ("x", "accr") => Some(15),
+                _ => None,
+            },
+            edmn: 40,
+            edmx: 120,
+        };
+        assert_eq!(eval_skill_calc_env(dur, &p, 1, &env), Ok(300));
+        assert_eq!(eval_skill_calc_env("STAT('x'.BASE) + Stat('x'.Mod) + stat('x'.accr)", &p, 1, &env), Ok(30));
+        assert_eq!(eval_skill_calc_env("edmx - edmn + skill('Blizzard'.blvl)", &p, 1, &env), Ok(85));
+        assert!(eval_skill_calc("stat('x'.bad)", &p, 1, &|_| None).is_err());
+        assert!(eval_skill_calc("stat('unclosed", &p, 1, &|_| None).is_err());
+        assert!(eval_skill_calc("stat(''.accr)", &p, 1, &|_| None).is_err());
+        assert!(eval_skill_calc("skill(''.blvl)", &p, 1, &|_| Some(1)).is_err());
+
+        assert_eq!(eval_skill_calc("edmx + edmn", &p, 1, &|_| None), Ok(0));
+        assert_eq!(skill_elem_damage_token(40, [25, 45, 60, 80, 100], 8, 0), 0);
+        assert_eq!(skill_elem_damage_token(40, [25, 45, 60, 80, 100], 8, 1), 40);
+        assert_eq!(skill_elem_damage_token(40, [25, 45, 60, 80, 100], 8, 8), 215);
+        assert_eq!(skill_elem_damage_token(40, [25, 45, 60, 80, 100], 8, 9), 260);
+        assert_eq!(skill_elem_damage_token(40, [25, 45, 60, 80, 100], 8, 17), 635);
+        assert_eq!(skill_elem_damage_token(40, [25, 45, 60, 80, 100], 8, 23), 1015);
+        assert_eq!(skill_elem_damage_token(40, [25, 45, 60, 80, 100], 8, 29), 1515);
+        assert_eq!(skill_elem_damage_token(100, [0; 5], 7, 1), 50);
+        assert_eq!(skill_elem_damage_token(i32::MAX, [i32::MAX, 0, 0, 0, 0], 30, 5), i32::MAX);
+        assert_eq!(skill_elem_damage_token(0, [0, 0, 0, 0, i32::MAX], 30, i32::MAX), i32::MAX);
+        assert_eq!(skill_elem_damage_token(i32::MIN, [i32::MIN, 0, 0, 0, 0], 30, 5), i32::MIN);
     }
 
     #[test]

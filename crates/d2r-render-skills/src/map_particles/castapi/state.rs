@@ -529,7 +529,7 @@ pub fn units_of_buff(b: &BuffPlan, cast: &CastInput, root: Option<AvatarRoot>) -
 }
 
 fn int_of(r: &BTreeMap<String, String>, k: &str) -> Option<i32> {
-    r.get(k).filter(|v| !v.is_empty()).and_then(|v| v.parse().ok())
+    r.get(k).map(|v| v.trim()).filter(|v| !v.is_empty()).and_then(|v| v.parse().ok())
 }
 
 /// Viewer hold of a state without expiry (10 minutes at 25 Hz).
@@ -538,21 +538,22 @@ pub const NO_EXPIRY_FRAMES: i32 = 25 * 600;
 const ELDRITCH_BLAST: u32 = 384;
 const ELDRITCH_BLAST_CALC: &str = "par3 + skill('Psychic Ward'.blvl) * par4";
 
-/// Viewer durations without a confirmed caster. The `lnXY` path uses [`LEVEL`] and ignores
-/// other skill terms. Eldritch Blast requires [`duration_frames_with_ward`] with a known rank.
+/// Viewer durations without a confirmed caster, evaluating `auralencalc` at [`LEVEL`] with zero external skills/stats; Eldritch Blast requires [`duration_frames_with_ward`].
 pub fn duration_frames(s: &BTreeMap<String, String>) -> std::result::Result<(i32, String), String> {
     duration_frames_with_ward(s, None)
 }
 
-/// State presentation in 25 Hz frames and the original formula. For Eldritch Blast, supply the
-/// caster's confirmed Psychic Ward (387) hard points at application. Only `Some(0)` means zero.
+/// Evaluates state duration in 25 Hz frames via `eval_skill_calc_env` (with confirmed Psychic Ward hard points required for Eldritch Blast).
 pub fn duration_frames_with_ward(
     s: &BTreeMap<String, String>,
     psychic_ward_blvl: Option<u8>,
 ) -> std::result::Result<(i32, String), String> {
-    if int_of(s, "*Id") == Some(ELDRITCH_BLAST as i32) && crate::skill_identity::retail(ELDRITCH_BLAST) {
+    let is_eldritch_id = int_of(s, "*Id") == Some(ELDRITCH_BLAST as i32);
+    let is_eldritch_name = s.get("skill").is_some_and(|name| name.eq_ignore_ascii_case("Eldritch Blast"));
+    if (is_eldritch_id || is_eldritch_name) && crate::skill_identity::retail(ELDRITCH_BLAST) {
         let formula = s.get("auralencalc").map_or("", String::as_str);
-        if !s.get("skill").is_some_and(|name| name.eq_ignore_ascii_case("Eldritch Blast"))
+        if !is_eldritch_id
+            || !is_eldritch_name
             || !formula.trim().eq_ignore_ascii_case(ELDRITCH_BLAST_CALC)
         {
             return Err(format!("unsupported Eldritch Blast row or auralencalc {formula:?}"));
@@ -571,24 +572,48 @@ pub fn duration_frames_with_ward(
         return barbarian;
     }
     let f = s.get("auralencalc").cloned().unwrap_or_default();
-    let lower = f.trim().to_ascii_lowercase();
-    // SKILLS_SrvDo018_DefensiveBuff with an empty auralencalc sets the state without
-    // an expiry (Cyclone Armor: until the absorb pool is used up, ES overhaul). The viewer holds it NO_EXPIRY.
-    if lower.is_empty() && int_of(s, "srvdofunc") == Some(18) {
-        return Ok((NO_EXPIRY_FRAMES, format!("(empty: no expiry, SrvDo018; viewer holds {} s, HOST POLICY)", NO_EXPIRY_FRAMES / 25)));
+    let trimmed = f.trim();
+    let unquoted = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(trimmed).trim();
+    if unquoted.is_empty() {
+        return match int_of(s, "srvdofunc") {
+            Some(18) => Ok((NO_EXPIRY_FRAMES, format!("(empty: no expiry, SrvDo018; viewer holds {} s, HOST POLICY)", NO_EXPIRY_FRAMES / 25))),
+            Some(82) => Ok((NO_EXPIRY_FRAMES, format!("(empty: no expiry, SrvDo082; viewer holds {} s, HOST POLICY)", NO_EXPIRY_FRAMES / 25))),
+            _ => Err(format!("auralencalc {f:?}: empty duration formula")),
+        };
     }
-    let d = lower.strip_prefix("ln").ok_or(format!("auralencalc {f:?}: only the lnXY form is ported"))?;
-    let digits: Vec<u32> = d.chars().take(2).filter_map(|c| c.to_digit(10)).collect();
-    if digits.len() != 2 {
-        return Err(format!("auralencalc {f:?}: only the lnXY form is ported"));
+    let params: [i32; 8] = std::array::from_fn(|k| int_of(s, &format!("Param{}", k + 1)).unwrap_or(0));
+    let elem_lev = |primary: &str, alt: &str| -> [i32; 5] {
+        std::array::from_fn(|k| {
+            int_of(s, &format!("{primary}{}", k + 1))
+                .or_else(|| int_of(s, &format!("{alt}{}", k + 1)))
+                .unwrap_or(0)
+        })
+    };
+    let hit_shift = int_of(s, "HitShift").unwrap_or(8);
+    let edmn = d2r_game::missile_unit_hit::skill_elem_damage_token(
+        int_of(s, "EMin").unwrap_or(0),
+        elem_lev("EMinLev", "ELevMin"),
+        hit_shift,
+        LEVEL,
+    );
+    let edmx = d2r_game::missile_unit_hit::skill_elem_damage_token(
+        int_of(s, "EMax").unwrap_or(0),
+        elem_lev("EMaxLev", "ELevMax"),
+        hit_shift,
+        LEVEL,
+    );
+    let env = d2r_game::missile_unit_hit::SkillCalcEnv {
+        skill: &|_| Some(0),
+        stat: &|_, _| None,
+        edmn,
+        edmx,
+    };
+    let frames = d2r_game::missile_unit_hit::eval_skill_calc_env(trimmed, &params, LEVEL, &env)
+        .map_err(|e| format!("auralencalc {f:?}: {e}"))?;
+    if frames <= 0 {
+        return Err(format!("auralencalc {f:?}: non-positive frame count {frames}"));
     }
-    let rest = d[2..].trim_start(); // druid: "ln12 + skill('Eruption'.blvl) * par7" (Armageddon / Hurricane)
-    if !rest.is_empty() && !(rest.starts_with('+') && rest.contains("blvl")) {
-        return Err(format!("auralencalc {f:?}: terms other than other skills' levels not ported"));
-    }
-    let x = int_of(s, &format!("Param{}", digits[0])).ok_or(format!("auralencalc {f}: Param{} empty", digits[0]))?;
-    let y = int_of(s, &format!("Param{}", digits[1])).unwrap_or(0);
-    Ok((x + (LEVEL - 1) * y, f))
+    Ok((frames, f))
 }
 
 /// One state skill from the installed tables.
@@ -1482,8 +1507,31 @@ mod tests {
         assert_eq!(duration_frames(&row(&[("auralencalc", "ln12"), ("Param1", "3600"), ("Param2", "600")])).unwrap().0, 3600);
         let armor = row(&[("auralencalc", "ln34+(skill('Shiver Armor'.blvl)+skill('Chilling Armor'.blvl))*par7"), ("Param3", "3600"), ("Param4", "300"), ("Param7", "250")]);
         assert_eq!(duration_frames(&armor).unwrap().0, 3600);
+        assert_eq!(duration_frames(&row(&[("auralencalc", "min(ln12,5)"), ("Param1", "10")])).unwrap().0, 5);
+        assert_eq!(duration_frames(&row(&[("auralencalc", "max(par1, 25)"), ("Param1", "10")])).unwrap().0, 25);
+        assert_eq!(duration_frames(&row(&[("auralencalc", "ln12*2"), ("Param1", "1")])).unwrap().0, 2);
+        assert_eq!(duration_frames(&row(&[("auralencalc", "200")])).unwrap().0, 200);
+        assert_eq!(duration_frames(&row(&[("auralencalc", "\"200\"")])).unwrap().0, 200);
+        assert!(duration_frames(&row(&[("auralencalc", "\"\"200\"\"")])).is_err());
+        assert!(duration_frames(&row(&[("auralencalc", "\"200")])).is_err());
+        assert_eq!(duration_frames(&row(&[("auralencalc", "par8"), ("Param8", "125")])).unwrap().0, 125);
+        assert_eq!(duration_frames(&row(&[("auralencalc", "dm12"), ("Param1", "50"), ("Param2", "500")])).unwrap().0, 117);
+        assert_eq!(duration_frames(&row(&[("auralencalc", "dm34"), ("Param3", "10"), ("Param4", "90")])).unwrap().0, 22);
+        assert_eq!(duration_frames(&row(&[("auralencalc", "dm56"), ("Param5", "100"), ("Param6", "300")])).unwrap().0, 130);
+        assert_eq!(duration_frames(&row(&[("auralencalc", "dm78"), ("Param7", "25"), ("Param8", "125")])).unwrap().0, 40);
+        let stat_mod = row(&[("auralencalc", "(ln56*(100+stat('some_duration_mod'.accr)))/100"), ("Param5", "250"), ("Param6", "25")]);
+        assert_eq!(duration_frames(&stat_mod).unwrap().0, 250);
+        assert_eq!(duration_frames(&row(&[("auralencalc", "100 + stat('x'.base) + stat('x'.mod)")])).unwrap().0, 100);
+        assert_eq!(duration_frames(&row(&[("auralencalc", "edmx"), ("EMax", "150"), ("HitShift", "8")])).unwrap().0, 150);
+        assert_eq!(duration_frames(&row(&[("auralencalc", "edmn"), ("EMin", "80")])).unwrap().0, 80);
+        assert_eq!(duration_frames(&row(&[("auralencalc", ""), ("srvdofunc", "18")])).unwrap().0, NO_EXPIRY_FRAMES);
+        assert_eq!(duration_frames(&row(&[("auralencalc", ""), ("srvdofunc", "82")])).unwrap().0, NO_EXPIRY_FRAMES);
+        assert!(duration_frames(&row(&[("auralencalc", ""), ("srvdofunc", "1")])).is_err());
         assert!(duration_frames(&row(&[("auralencalc", "min(ln12,5)")])).is_err());
-        assert!(duration_frames(&row(&[("auralencalc", "ln12*2"), ("Param1", "1")])).is_err());
+        assert!(duration_frames(&row(&[("auralencalc", "0")])).is_err());
+        assert!(duration_frames(&row(&[("auralencalc", "-25")])).is_err());
+        assert!(duration_frames(&row(&[("auralencalc", "par1 - par2"), ("Param1", "10"), ("Param2", "50")])).is_err());
+        assert!(duration_frames(&row(&[("auralencalc", "unknown_tok")])).is_err());
     }
     #[test]
     fn eldritch_blast_duration_requires_confirmed_ward_points() {
