@@ -588,9 +588,9 @@ impl SkillDurationCalc {
         let edmx = d2r_game::missile_unit_hit::skill_elem_damage_token(self.emax, self.emax_lev, self.hit_shift, level);
         let env = d2r_game::missile_unit_hit::SkillCalcEnv {
             skill: &|_| Some(0),
-            stat: &|_, _| None,
-            edmn,
-            edmx,
+            stat: &|_, _| Some(0),
+            edmn: Some(edmn),
+            edmx: Some(edmx),
         };
         let frames = d2r_game::missile_unit_hit::eval_skill_calc_env(trimmed, &self.params, level, &env)
             .map_err(|e| format!("auralencalc {:?}: {e}", self.formula))?;
