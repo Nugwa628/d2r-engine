@@ -19,9 +19,10 @@
 //!   16..23 = spot count;
 //! - zero-power spots are dropped silently, as the camp path does (the original gather rejects zero RGB).
 //!
-//! HOST POLICY: every tile lists every spot (outside its cone and range a spot adds exactly zero:
-//! `max(1 - (d/range)^a, 0)^2` and the saturated cone term). Spots count against the host light buffer
-//! ([`crate::map_lights::T8_BYTES`]); spots that do not fit are WITHHELD with a line (AUTHORED host limit).
+//! HOST POLICY: each spotlight is conservatively binned into the screen tiles its view-space cone and range can
+//! reach (outside its cone and range a spot adds exactly zero: `max(1 - (d/range)^a, 0)^2` and the saturated cone
+//! term). Spots count against the host light buffer ([`crate::map_lights::T8_BYTES`]); spots that do not fit are
+//! WITHHELD with a line (AUTHORED host limit).
 //!
 //! Gate: only a front-end stage enables the path ([`enable`]); every other host keeps its grid byte-identical
 //! (no spot records). `D2R_SPOTS=0` keeps the front-end stage without spots.
@@ -285,6 +286,121 @@ impl WorldSpotLight {
     }
 }
 
+/// Conservative view-space (unflipped, input to `projection`) bounds decoded from a packed 64-byte spotlight record.
+pub(crate) struct SpotViewBounds {
+    pub sphere_center: [f32; 3],
+    pub sphere_radius: f32,
+    pub vertices: [[f32; 3]; 9],
+    pub vertex_count: usize,
+}
+
+/// Decodes a packed 64-byte spotlight record into conservative unflipped view-space cone bounds, or `None` for fallback.
+pub(crate) fn decode_view_bounds(record: &[u8; SPOT_RECORD]) -> Option<SpotViewBounds> {
+    let w = |i: usize| u32::from_le_bytes(record[i * 4..i * 4 + 4].try_into().unwrap());
+    let fl = |i: usize| f32::from_bits(w(i));
+    let pos_vf = [fl(0), fl(1), fl(2)];
+    let range = fl(7);
+    let atten = fl(12);
+    let sin_rec = fl(13);
+    if !pos_vf.iter().all(|v| v.is_finite()) || !range.is_finite() || range < 0.0 || !atten.is_finite() || !(atten > 0.0) {
+        return None;
+    }
+    let pos = [pos_vf[0], pos_vf[1], -pos_vf[2]];
+    let r = range * 1.001;
+    if !r.is_finite() {
+        return None;
+    }
+    let w9 = w(9);
+    let ex = ((w9 & 0xffff) as i16 as f32 / 32767.0).clamp(-1.0, 1.0);
+    let ey = (((w9 >> 16) & 0xffff) as i16 as f32 / 32767.0).clamp(-1.0, 1.0);
+    let ez = 1.0 - ex.abs() - ey.abs();
+    let (dx, dy) = if ez < 0.0 {
+        let sx = if ex >= 0.0 { 1.0 } else { -1.0 };
+        let sy = if ey >= 0.0 { 1.0 } else { -1.0 };
+        ((1.0 - ey.abs()) * sx, (1.0 - ex.abs()) * sy)
+    } else {
+        (ex, ey)
+    };
+    let dlen = (dx * dx + dy * dy + ez * ez).sqrt();
+    let w11 = w(11);
+    let cos_outer = ((w11 & 0xffff) as f32 / 65535.0).min(((w11 >> 16) & 0xffff) as f32 / 65535.0);
+    if dlen.is_finite() && dlen > 1e-6 && cos_outer > 1e-4 && sin_rec.is_finite() {
+        let theta_cos = cos_outer.clamp(0.0, 1.0).acos();
+        let theta_sin = if (0.0..=1.0).contains(&sin_rec) { sin_rec.asin() } else { std::f32::consts::FRAC_PI_2 };
+        // Angular pad absorbs SNORM16 octahedral direction and UNORM16 cosine quantization.
+        let theta = theta_cos.max(theta_sin) + 0.002;
+        if theta < std::f32::consts::FRAC_PI_2 - 1e-4 {
+            let dir = [dx / dlen, dy / dlen, -ez / dlen];
+            let ref_v = if dir[0].abs() < 0.9 { [1.0f32, 0.0, 0.0] } else { [0.0f32, 1.0, 0.0] };
+            let cx = dir[1] * ref_v[2] - dir[2] * ref_v[1];
+            let cy = dir[2] * ref_v[0] - dir[0] * ref_v[2];
+            let cz = dir[0] * ref_v[1] - dir[1] * ref_v[0];
+            let clen = (cx * cx + cy * cy + cz * cz).sqrt();
+            if clen.is_finite() && clen > 1e-6 {
+                let u = [cx / clen, cy / clen, cz / clen];
+                let v = [
+                    dir[1] * u[2] - dir[2] * u[1],
+                    dir[2] * u[0] - dir[0] * u[2],
+                    dir[0] * u[1] - dir[1] * u[0],
+                ];
+                let (sin_t, cos_t) = theta.sin_cos();
+                let tan_half_t = sin_t / (1.0 + cos_t);
+                let mid = [pos[0] + r * cos_t * dir[0], pos[1] + r * cos_t * dir[1], pos[2] + r * cos_t * dir[2]];
+                let tip = [pos[0] + r * dir[0], pos[1] + r * dir[1], pos[2] + r * dir[2]];
+                let hm = r * sin_t;
+                let ht = r * tan_half_t;
+                let corner = |c: [f32; 3], h: f32, su: f32, sv: f32| {
+                    [
+                        c[0] + h * (su * u[0] + sv * v[0]),
+                        c[1] + h * (su * u[1] + sv * v[1]),
+                        c[2] + h * (su * u[2] + sv * v[2]),
+                    ]
+                };
+                let vertices = [
+                    pos,
+                    corner(mid, hm, -1.0, -1.0),
+                    corner(mid, hm, 1.0, -1.0),
+                    corner(mid, hm, -1.0, 1.0),
+                    corner(mid, hm, 1.0, 1.0),
+                    corner(tip, ht, -1.0, -1.0),
+                    corner(tip, ht, 1.0, -1.0),
+                    corner(tip, ht, -1.0, 1.0),
+                    corner(tip, ht, 1.0, 1.0),
+                ];
+                let (sphere_center, sphere_radius) = if cos_t >= std::f32::consts::FRAC_1_SQRT_2 {
+                    let rs = r / (2.0 * cos_t);
+                    ([pos[0] + rs * dir[0], pos[1] + rs * dir[1], pos[2] + rs * dir[2]], rs)
+                } else {
+                    (mid, hm)
+                };
+                if sphere_center.iter().all(|x| x.is_finite())
+                    && sphere_radius.is_finite()
+                    && vertices.iter().flatten().all(|x| x.is_finite())
+                {
+                    return Some(SpotViewBounds { sphere_center, sphere_radius, vertices, vertex_count: 9 });
+                }
+            }
+        }
+    }
+    let mut vertices = [[0.0f32; 3]; 9];
+    for k in 0..8 {
+        vertices[k] = [
+            pos[0] + if k & 1 == 0 { -r } else { r },
+            pos[1] + if k & 2 == 0 { -r } else { r },
+            pos[2] + if k & 4 == 0 { -r } else { r },
+        ];
+    }
+    if !vertices[..8].iter().flatten().all(|x| x.is_finite()) {
+        return None;
+    }
+    Some(SpotViewBounds { sphere_center: pos, sphere_radius: r, vertices, vertex_count: 8 })
+}
+
+fn stable_spot_key(s: &WorldSpotLight) -> (&str, [i64; 3]) {
+    let q = |v: f32| if v.is_finite() { (v * 4.0).round() as i64 } else { i64::MAX };
+    (&s.label, [q(s.position[0]), q(s.position[1]), q(s.position[2])])
+}
+
 /// Inserts the non-casting `spots` into a packed one-cell grid between its points and its unit record (SOURCE
 /// order): the shared grid of the world host. Casting spots (a slot) never enter it (module notes). No admitted
 /// spot leaves the grid unchanged.
@@ -318,8 +434,9 @@ pub fn insert_world<'a>(
     if near.is_empty() {
         return Ok(());
     }
-    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    near.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| stable_spot_key(a.1).cmp(&stable_spot_key(b.1))));
     near.truncate(MAX_WORLD_SPOTS);
+    near.sort_by(|a, b| stable_spot_key(a.1).cmp(&stable_spot_key(b.1)));
     let list: Vec<&WorldSpotLight> = near.into_iter().map(|(_, s)| s).collect();
     insert_records(grid, &list, view)
 }
@@ -570,5 +687,35 @@ mod tests {
         // Without spots the tiled output is the former one.
         let plain = crate::map_lights::tile_lights(&base, &points, &IDENT, &IDENT, [3200, 2000], false).unwrap();
         assert_eq!(u32::from_le_bytes(plain.count[0..4].try_into().unwrap()) & 0x00ff_0000, 0);
+    }
+
+    #[test]
+    fn insert_world_keeps_stable_slot_order_across_small_camera_nudges() {
+        let spots: Vec<WorldSpotLight> = (0..40)
+            .map(|i| {
+                let x = (i as f64 - 19.5) * 4.0;
+                let z = if i % 2 == 0 { 2.0 } else { -2.0 };
+                match spot(&format!("world_spot_{i:02}"), &comp(50.0, 60.0, false), &world([x, 8.0, z], [0.0, -1.0, 0.0])) {
+                    Spot::Admit(s) => s,
+                    o => panic!("{o:?}"),
+                }
+            })
+            .collect();
+        let mut view_a = IDENT;
+        view_a[12] = -0.5;
+        let mut view_b = IDENT;
+        view_b[12] = 0.5;
+        let mut ga = pack(&[], None, &view_a).unwrap();
+        let mut gb = pack(&[], None, &view_b).unwrap();
+        insert_world(&mut ga, spots.iter(), &view_a).unwrap();
+        insert_world(&mut gb, spots.iter(), &view_b).unwrap();
+        assert_eq!((ga.spots(), gb.spots()), (MAX_WORLD_SPOTS as u32, MAX_WORLD_SPOTS as u32));
+        // View X shift moves every spot by +1.0 in view space; matching slots must differ by exactly +1.0 on X.
+        for k in 0..MAX_WORLD_SPOTS {
+            let off = k * SPOT_RECORD;
+            let xa = f32::from_le_bytes(ga.data[off..off + 4].try_into().unwrap());
+            let xb = f32::from_le_bytes(gb.data[off..off + 4].try_into().unwrap());
+            assert!((xb - xa - 1.0).abs() < 1e-4, "slot {k} reordered across camera nudge: xa={xa} xb={xb}");
+        }
     }
 }

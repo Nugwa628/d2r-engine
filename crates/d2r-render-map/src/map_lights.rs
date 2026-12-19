@@ -163,7 +163,10 @@ pub struct LightGrid {
 }
 impl LightGrid {
     pub fn points(&self) -> u32 {
-        (u32::from_le_bytes(self.count) >> 6) & 0x3ffff
+        (u32::from_le_bytes(self.count) >> 6) & 0x3ff
+    }
+    pub fn spots(&self) -> u32 {
+        (u32::from_le_bytes(self.count) >> 16) & 0xff
     }
     pub fn has_unit(&self) -> bool {
         u32::from_le_bytes(self.count) & (1 << 24) != 0
@@ -468,6 +471,17 @@ pub fn smooth_edge_fade_factor(dist: f32, range: f32, horizon: f32) -> f32 {
     (1.0 - smooth).clamp(0.0, 1.0)
 }
 
+fn stable_point_light_key(light: &WorldPointLight) -> (&str, u8, [i64; 3]) {
+    let owner_ord = match light.owner {
+        LightOwner::Particle => 0,
+        LightOwner::Object => 1,
+        LightOwner::Unit => 2,
+    };
+    let pos = light_record_position(&light.record);
+    let q = |v: f32| if v.is_finite() { (v * 4.0).round() as i64 } else { i64::MAX };
+    (&light.label, owner_ord, [q(pos[0]), q(pos[1]), q(pos[2])])
+}
+
 /// Light sources of the drawn streamed windows, gathered from their owners.
 #[derive(Default)]
 pub struct MapLightSources {
@@ -592,6 +606,7 @@ impl MapLightSources {
             .filter(|l| l.label.starts_with("DIAGNOSTIC-"))
             .take(cap)
             .collect();
+        let diag_count = selected.len();
         let mut scored: Vec<(f32, f32, f32, WorldPointLight)> = candidates
             .into_iter()
             .filter_map(|light| {
@@ -644,6 +659,8 @@ impl MapLightSources {
             next_active.insert(light.label.clone());
             selected.push(light);
         }
+        // Keep admitted slot order invariant to flickering power so t5 tile rows stay stable.
+        selected[diag_count..].sort_by(|a, b| stable_point_light_key(a).cmp(&stable_point_light_key(b)));
         self.points = selected;
         self.prev_active_labels = next_active;
         evicted
@@ -729,6 +746,7 @@ pub fn light_tile_scratch_on() -> bool {
 pub struct TileScratch {
     decal_lists: Vec<Vec<u32>>,
     lists: Vec<Vec<u32>>,
+    spot_lists: Vec<Vec<u32>>,
 }
 
 impl TiledLights {
@@ -1030,13 +1048,13 @@ fn tile_decals_into_with_corners(
     out: &mut TiledLights,
 ) -> Result<()> {
     let d = one.decals() as usize;
-    let n = (one.points() & 1023) as usize;
-    need(n <= points.len() && one.grid.len() == GRID_BYTES, "one-cell pack of these points")?;
-    need(decal_corners.len() == d, "one box per decal entry of the one-cell pack")?;
+    let n = one.points() as usize;
+    let spots = one.spots() as usize;
     let word = u32::from_le_bytes(one.count);
     let unit_bits = word & 0xff00_0000;
-    let spots = ((word >> 16) & 255) as usize;
     let units = (word >> 24) as usize;
+    need(n <= points.len() && d + n + spots + units <= GRID_BYTES / 4 && one.grid.len() == GRID_BYTES, "one-cell pack of these points")?;
+    need(decal_corners.len() == d, "one box per decal entry of the one-cell pack")?;
     let [tw, th] = TILES.map(|v| v as usize);
     let tiles = tw * th;
     let mul = |v: [f32; 4], m: &[f32; 16]| -> [f32; 4] { std::array::from_fn(|c| (0..4).map(|k| v[k] * m[k * 4 + c]).sum()) };
@@ -1186,6 +1204,113 @@ fn tile_decals_into_with_corners(
         }
     }
 
+    let entry = |i: usize| -> [u8; 4] { one.grid[i * 4..i * 4 + 4].try_into().unwrap() };
+    if spots > 0 {
+        if scratch.spot_lists.len() != tiles {
+            scratch.spot_lists.resize_with(tiles, Vec::new);
+        }
+        for l in &mut scratch.spot_lists {
+            l.clear();
+        }
+        let spot_corner_grid = if planes && corners {
+            const IDENT: [f32; 16] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+            CornerClipGrid::new(&IDENT, projection, extent, 1.0)
+        } else {
+            None
+        };
+        for k in 0..spots {
+            let f4_base = u32::from_le_bytes(entry(d + n + k)) as usize;
+            let bounds_opt = f4_base
+                .checked_mul(16)
+                .and_then(|b| one.data.get(b..b + crate::spot_lights::SPOT_RECORD))
+                .and_then(|s| <[u8; crate::spot_lights::SPOT_RECORD]>::try_from(s).ok())
+                .and_then(|rec| crate::spot_lights::decode_view_bounds(&rec));
+            let Some(bounds) = bounds_opt else {
+                for list in &mut scratch.spot_lists {
+                    list.push(k as u32);
+                }
+                continue;
+            };
+            let (mut lo, mut hi, mut all, mut all_behind) = ([f32::MAX; 2], [f32::MIN; 2], false, true);
+            for v in &bounds.vertices[..bounds.vertex_count] {
+                let c = mul([v[0], v[1], v[2], 1.0], projection);
+                if !c.iter().all(|x| x.is_finite()) {
+                    all = true;
+                    all_behind = false;
+                    break;
+                }
+                if c[3] > 0.0 {
+                    all_behind = false;
+                }
+                if !(c[3] > 1e-4) {
+                    all = true;
+                    continue;
+                }
+                if !all {
+                    let s = [(c[0] / c[3] * 0.5 + 0.5) * w, (0.5 - c[1] / c[3] * 0.5) * h];
+                    if !s[0].is_finite() || !s[1].is_finite() {
+                        all = true;
+                        continue;
+                    }
+                    for a in 0..2 {
+                        lo[a] = lo[a].min(s[a]);
+                        hi[a] = hi[a].max(s[a]);
+                    }
+                }
+            }
+            if all_behind {
+                continue;
+            }
+            let (mut x0, mut x1, mut y0, mut y1) = if all {
+                (0, tw - 1, 0, th - 1)
+            } else {
+                if hi[0] + TILE_PAD_PX < 0.0 || hi[1] + TILE_PAD_PX < 0.0 || lo[0] - TILE_PAD_PX >= w || lo[1] - TILE_PAD_PX >= h {
+                    continue;
+                }
+                let t = |v: f32, size: f32, tiles: usize| (((v / size) * tiles as f32).floor().max(0.0) as usize).min(tiles - 1);
+                (t(lo[0] - TILE_PAD_PX, w, tw), t(hi[0] + TILE_PAD_PX, w, tw), t(lo[1] - TILE_PAD_PX, h, th), t(hi[1] + TILE_PAD_PX, h, th))
+            };
+            let sc = bounds.sphere_center;
+            let sr = bounds.sphere_radius;
+            if planes && sr.is_finite() && sr >= 0.0 {
+                let side = |axis: usize, px: f32| -> Option<f32> {
+                    let a = if axis == 0 { px / w * 2.0 - 1.0 } else { 1.0 - px / h * 2.0 };
+                    let c: [f32; 4] = std::array::from_fn(|r| projection[r * 4 + axis] - a * projection[r * 4 + 3]);
+                    let len = norm(c[0], c[1], c[2]);
+                    let dist = (c[0] * sc[0] + c[1] * sc[1] + c[2] * sc[2] + c[3]) / len;
+                    (len > 1e-12 && dist.is_finite()).then_some(if axis == 0 { dist } else { -dist })
+                };
+                if side(0, w + TILE_PAD_PX).is_some_and(|d| d > sr)
+                    || side(0, -TILE_PAD_PX).is_some_and(|d| d < -sr)
+                    || side(1, h + TILE_PAD_PX).is_some_and(|d| d > sr)
+                    || side(1, -TILE_PAD_PX).is_some_and(|d| d < -sr)
+                {
+                    continue;
+                }
+                let (cw, ch) = (w / tw as f32, h / th as f32);
+                while x0 < x1 && side(0, (x0 + 1) as f32 * cw + TILE_PAD_PX).is_some_and(|d| d > sr) {
+                    x0 += 1;
+                }
+                while x0 < x1 && side(0, x1 as f32 * cw - TILE_PAD_PX).is_some_and(|d| d < -sr) {
+                    x1 -= 1;
+                }
+                while y0 < y1 && side(1, (y0 + 1) as f32 * ch + TILE_PAD_PX).is_some_and(|d| d > sr) {
+                    y0 += 1;
+                }
+                while y0 < y1 && side(1, y1 as f32 * ch - TILE_PAD_PX).is_some_and(|d| d < -sr) {
+                    y1 -= 1;
+                }
+            }
+            if !spot_corner_grid.as_ref().is_some_and(|cg| cg.push_point(&mut scratch.spot_lists, tw, k as u32, sc, sr, x0, x1, y0, y1)) {
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        scratch.spot_lists[y * tw + x].push(k as u32);
+                    }
+                }
+            }
+        }
+    }
+
     if out.count.len() != tiles * 4 {
         out.count.resize(tiles * 4, 0);
     }
@@ -1197,13 +1322,13 @@ fn tile_decals_into_with_corners(
     }
     out.max_points = 0;
     out.sum_points = 0;
-    let entry = |i: usize| -> [u8; 4] { one.grid[i * 4..i * 4 + 4].try_into().unwrap() };
     for (t, list) in scratch.lists.iter().enumerate() {
         let decals = if d > 0 { scratch.decal_lists[t].as_slice() } else { &[] };
-        let (dl, pl) = (decals.len(), list.len());
-        let new_used = dl + pl + spots + units;
-        need(dl <= MAX_DECALS && new_used <= GRID_BYTES / 4, "at most 63 decals and 256 entries per tile")?;
-        out.count[t * 4..t * 4 + 4].copy_from_slice(&(dl as u32 | ((pl as u32) << 6) | (word & 0x00ff_0000) | unit_bits).to_le_bytes());
+        let tile_spots = if spots > 0 { scratch.spot_lists[t].as_slice() } else { &[] };
+        let (dl, pl, sl) = (decals.len(), list.len(), tile_spots.len());
+        let new_used = dl + pl + sl + units;
+        need(dl <= MAX_DECALS && sl <= 255 && new_used <= GRID_BYTES / 4, "at most 63 decals and 256 entries per tile")?;
+        out.count[t * 4..t * 4 + 4].copy_from_slice(&(dl as u32 | ((pl as u32) << 6) | ((sl as u32) << 16) | unit_bits).to_le_bytes());
         let row = &mut out.rows[t * GRID_BYTES..(t + 1) * GRID_BYTES];
         for (j, i) in decals.iter().enumerate() {
             row[j * 4..j * 4 + 4].copy_from_slice(&entry(*i as usize));
@@ -1211,11 +1336,11 @@ fn tile_decals_into_with_corners(
         for (j, i) in list.iter().enumerate() {
             row[(dl + j) * 4..(dl + j) * 4 + 4].copy_from_slice(&entry(d + *i as usize));
         }
-        for k in 0..spots {
-            row[(dl + pl + k) * 4..(dl + pl + k) * 4 + 4].copy_from_slice(&entry(d + n + k));
+        for (j, k) in tile_spots.iter().enumerate() {
+            row[(dl + pl + j) * 4..(dl + pl + j) * 4 + 4].copy_from_slice(&entry(d + n + *k as usize));
         }
         for u in 0..units {
-            let (j, e) = (dl + pl + spots + u, d + n + spots + u);
+            let (j, e) = (dl + pl + sl + u, d + n + spots + u);
             row[j * 4..j * 4 + 4].copy_from_slice(&entry(e));
         }
         let prev_used = out.used[t] as usize;
@@ -1279,147 +1404,9 @@ fn tile_decals_with_corners(
     planes: bool,
     corners: bool,
 ) -> Result<TiledLights> {
-    let d = one.decals() as usize;
-    let n = (one.points() & 1023) as usize; // The point field is bits 6..15 (16..23 are spot lanes)
-    need(n <= points.len() && one.grid.len() == GRID_BYTES, "one-cell pack of these points")?;
-    need(decal_corners.len() == d, "one box per decal entry of the one-cell pack")?;
-    let word = u32::from_le_bytes(one.count);
-    let unit_bits = word & 0xff00_0000;
-    // Spot lanes (front-end stages only; `spot_lights`): every tile lists every spot, between
-    // its points and the unit (SOURCE order). Zero spots give the former rows.
-    let spots = ((word >> 16) & 255) as usize;
-    let units = (word >> 24) as usize;
-    let [tw, th] = TILES.map(|v| v as usize);
-    let mul = |v: [f32; 4], m: &[f32; 16]| -> [f32; 4] { std::array::from_fn(|c| (0..4).map(|k| v[k] * m[k * 4 + c]).sum()) };
-    // Smallest stretch of the view's 3x3 (1 for a rigid camera): a view-space distance below the range means a
-    // world distance below range / stretch.
-    let norm = |a: f32, b: f32, c: f32| (a * a + b * b + c * c).sqrt();
-    let stretch = (0..3).map(|i| norm(view[i * 4], view[i * 4 + 1], view[i * 4 + 2]).min(norm(view[i], view[4 + i], view[8 + i]))).fold(f32::MAX, f32::min);
-    let (w, h) = (extent[0] as f32, extent[1] as f32);
-    // World -> clip (row vectors), for the boundary planes.
-    let vp: [f32; 16] = std::array::from_fn(|i| (0..4).map(|j| view[(i / 4) * 4 + j] * projection[j * 4 + i % 4]).sum());
-    // diablo D4: decal boxes (view-space corners) -> tile ranges, the same screen rectangle rule as the points.
-    let mut decal_lists: Vec<Vec<u32>> = if d == 0 { Vec::new() } else { vec![Vec::new(); tw * th] };
-    for (i, corners) in decal_corners.iter().enumerate() {
-        let (mut lo, mut hi, mut all) = ([f32::MAX; 2], [f32::MIN; 2], false);
-        for v in corners {
-            // Undo the receiver-space Z flip in decal_attachment before projection.
-            let c = mul([v[0], v[1], -v[2], 1.0], projection);
-            if !(c[3] > 1e-4) || !c.iter().all(|v| v.is_finite()) {
-                all = true;
-                break;
-            }
-            let s = [(c[0] / c[3] * 0.5 + 0.5) * w, (0.5 - c[1] / c[3] * 0.5) * h];
-            for a in 0..2 {
-                lo[a] = lo[a].min(s[a]);
-                hi[a] = hi[a].max(s[a]);
-            }
-        }
-        let (x0, x1, y0, y1) = if all {
-            (0, tw - 1, 0, th - 1)
-        } else {
-            if hi[0] + TILE_PAD_PX < 0.0 || hi[1] + TILE_PAD_PX < 0.0 || lo[0] - TILE_PAD_PX >= w || lo[1] - TILE_PAD_PX >= h {
-                continue;
-            }
-            let t = |v: f32, size: f32, tiles: usize| (((v / size) * tiles as f32).floor().max(0.0) as usize).min(tiles - 1);
-            (t(lo[0] - TILE_PAD_PX, w, tw), t(hi[0] + TILE_PAD_PX, w, tw), t(lo[1] - TILE_PAD_PX, h, th), t(hi[1] + TILE_PAD_PX, h, th))
-        };
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                decal_lists[y * tw + x].push(i as u32);
-            }
-        }
-    }
-    let mut lists: Vec<Vec<u32>> = vec![Vec::new(); tw * th];
-    let corner_grid = if planes && corners && n > 0 {
-        CornerClipGrid::new(view, projection, extent, stretch)
-    } else {
-        None
-    };
-    for (i, p) in points[..n].iter().enumerate() {
-        let f = |c: usize| f32::from_le_bytes(p.record[c * 4..c * 4 + 4].try_into().unwrap());
-        let (pos, range) = ([f(0), f(1), f(2)], f(7));
-        let r = range / stretch * 1.001;
-        let (mut lo, mut hi, mut all) = ([f32::MAX; 2], [f32::MIN; 2], !(r.is_finite() && r >= 0.0 && stretch > 1e-6));
-        for k in 0..8 {
-            let c = mul(mul([pos[0] + if k & 1 == 0 { -r } else { r }, pos[1] + if k & 2 == 0 { -r } else { r }, pos[2] + if k & 4 == 0 { -r } else { r }, 1.0], view), projection);
-            if !(c[3] > 1e-4) || !c.iter().all(|v| v.is_finite()) {
-                all = true;
-                break;
-            }
-            let s = [(c[0] / c[3] * 0.5 + 0.5) * w, (0.5 - c[1] / c[3] * 0.5) * h];
-            for a in 0..2 {
-                lo[a] = lo[a].min(s[a]);
-                hi[a] = hi[a].max(s[a]);
-            }
-        }
-        let (x0, x1, y0, y1) = if all {
-            (0, tw - 1, 0, th - 1)
-        } else {
-            if hi[0] + TILE_PAD_PX < 0.0 || hi[1] + TILE_PAD_PX < 0.0 || lo[0] - TILE_PAD_PX >= w || lo[1] - TILE_PAD_PX >= h {
-                continue; // no pixel of the target can be inside the range
-            }
-            let t = |v: f32, size: f32, tiles: usize| (((v / size) * tiles as f32).floor().max(0.0) as usize).min(tiles - 1);
-            (t(lo[0] - TILE_PAD_PX, w, tw), t(hi[0] + TILE_PAD_PX, w, tw), t(lo[1] - TILE_PAD_PX, h, th), t(hi[1] + TILE_PAD_PX, h, th))
-        };
-        let (mut x0, mut x1, mut y0, mut y1) = (x0, x1, y0, y1);
-        if planes && r.is_finite() && r >= 0.0 {
-            // Signed world distance of the light from the plane of screen coordinate `px` on `axis`, positive
-            // towards larger pixel coordinates (None: no usable plane, nothing is dropped).
-            let side = |axis: usize, px: f32| -> Option<f32> {
-                let a = if axis == 0 { px / w * 2.0 - 1.0 } else { 1.0 - px / h * 2.0 };
-                let c: [f32; 4] = std::array::from_fn(|k| vp[k * 4 + axis] - a * vp[k * 4 + 3]);
-                let len = norm(c[0], c[1], c[2]);
-                let d = (c[0] * pos[0] + c[1] * pos[1] + c[2] * pos[2] + c[3]) / len;
-                (len > 1e-12 && d.is_finite()).then_some(if axis == 0 { d } else { -d })
-            };
-            let (cw, ch) = (w / tw as f32, h / th as f32);
-            while x0 < x1 && side(0, (x0 + 1) as f32 * cw + TILE_PAD_PX).is_some_and(|d| d > r) {
-                x0 += 1;
-            }
-            while x0 < x1 && side(0, x1 as f32 * cw - TILE_PAD_PX).is_some_and(|d| d < -r) {
-                x1 -= 1;
-            }
-            while y0 < y1 && side(1, (y0 + 1) as f32 * ch + TILE_PAD_PX).is_some_and(|d| d > r) {
-                y0 += 1;
-            }
-            while y0 < y1 && side(1, y1 as f32 * ch - TILE_PAD_PX).is_some_and(|d| d < -r) {
-                y1 -= 1;
-            }
-        }
-        if !corner_grid.as_ref().is_some_and(|cg| cg.push_point(&mut lists, tw, i as u32, pos, r, x0, x1, y0, y1)) {
-            for y in y0..=y1 {
-                for x in x0..=x1 {
-                    lists[y * tw + x].push(i as u32);
-                }
-            }
-        }
-    }
-    let entry = |i: usize| -> [u8; 4] { one.grid[i * 4..i * 4 + 4].try_into().unwrap() };
-    let mut out = TiledLights { count: vec![0; tw * th * 4], rows: vec![0; tw * th * GRID_BYTES], used: vec![0; tw * th], max_points: 0, sum_points: 0 };
-    for (t, list) in lists.iter().enumerate() {
-        let decals = decal_lists.get(t).map(Vec::as_slice).unwrap_or_default();
-        let (dl, pl) = (decals.len(), list.len());
-        need(dl <= MAX_DECALS && dl + pl + spots + units <= GRID_BYTES / 4, "at most 63 decals and 256 entries per tile")?;
-        out.count[t * 4..t * 4 + 4].copy_from_slice(&(dl as u32 | ((pl as u32) << 6) | (word & 0x00ff_0000) | unit_bits).to_le_bytes());
-        let row = &mut out.rows[t * GRID_BYTES..(t + 1) * GRID_BYTES];
-        for (j, i) in decals.iter().enumerate() {
-            row[j * 4..j * 4 + 4].copy_from_slice(&entry(*i as usize));
-        }
-        for (j, i) in list.iter().enumerate() {
-            row[(dl + j) * 4..(dl + j) * 4 + 4].copy_from_slice(&entry(d + *i as usize));
-        }
-        for k in 0..spots {
-            row[(dl + pl + k) * 4..(dl + pl + k) * 4 + 4].copy_from_slice(&entry(d + n + k));
-        }
-        for u in 0..units {
-            let (j, e) = (dl + pl + spots + u, d + n + spots + u);
-            row[j * 4..j * 4 + 4].copy_from_slice(&entry(e));
-        }
-        out.used[t] = (dl + pl + spots + units) as u16;
-        out.max_points = out.max_points.max(pl as u32);
-        out.sum_points += pl as u32;
-    }
+    let mut scratch = TileScratch::default();
+    let mut out = TiledLights::empty();
+    tile_decals_into_with_corners(one, decal_corners, points, view, projection, extent, planes, corners, &mut scratch, &mut out)?;
     Ok(out)
 }
 
@@ -2453,6 +2440,276 @@ mod tests {
             let pub_fresh = tile_lights(&one_pub, &pts, &view, &proj, [3840, 2160], true).unwrap();
             tile_into(&one_pub, &pts, &view, &proj, [3840, 2160], true, &mut scratch, &mut reused).unwrap();
             assert_eq!(reused, pub_fresh, "{label} public tile_into == tile_lights");
+        }
+    }
+
+    fn make_test_spot(label: &str, pos: [f32; 3], dir: [f32; 3], distance: f32, angle_deg: f32) -> crate::spot_lights::WorldSpotLight {
+        let half = angle_deg.to_radians() * 0.5;
+        let (sin_half, cos_half) = half.sin_cos();
+        let solid = (std::f32::consts::TAU * (1.0 - cos_half)).max(1e-4);
+        crate::spot_lights::WorldSpotLight {
+            label: label.to_owned(),
+            position: pos,
+            direction: dir,
+            power: 500.0 / solid,
+            color: [1.0, 0.7, 0.4],
+            distance,
+            attenuation: 4.0,
+            cos_half,
+            sin_half,
+            diffuse: 1.0,
+            specular: 0.5,
+            world: [[1., 0., 0., 0.], [0., 1., 0., 0.], [dir[0], dir[1], dir[2], 0.], [pos[0], pos[1], pos[2], 1.]],
+            light_mask: 1,
+            slot: None,
+        }
+    }
+
+    fn tile_spot_entries(t: &TiledLights, tile_idx: usize) -> Vec<u32> {
+        let word = u32::from_le_bytes(t.count[tile_idx * 4..tile_idx * 4 + 4].try_into().unwrap());
+        let decals = (word & 63) as usize;
+        let pts = ((word >> 6) & 0x3ff) as usize;
+        let spots = ((word >> 16) & 0xff) as usize;
+        let row = &t.rows[tile_idx * GRID_BYTES..];
+        (0..spots)
+            .map(|j| u32::from_le_bytes(row[(decals + pts + j) * 4..(decals + pts + j) * 4 + 4].try_into().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn light_grid_points_mask_excludes_spot_count_bits() {
+        let id = ident();
+        let pts: Vec<WorldPointLight> = (0..5).map(|i| make_real_light(LightOwner::Object, &format!("p{i}"), [i as f32, 0.0, 0.0], 100.0, 10.0)).collect();
+        let unit = player_unit_light([0.0, 0.0, 0.0]);
+        let mut g = pack(&pts, Some(&unit), &id).unwrap();
+        let spots: Vec<_> = (0..17).map(|i| make_test_spot(&format!("s{i}"), [i as f32, 2.0, 5.0], [0.0, -1.0, 0.0], 12.0, 50.0)).collect();
+        crate::spot_lights::insert(&mut g, &spots, &id).unwrap();
+        assert_eq!(g.decals(), 0);
+        assert_eq!(g.points(), 5);
+        assert_eq!(g.spots(), 17);
+        assert!(g.has_unit());
+
+        let synthetic = LightGrid {
+            count: (63u32 | (1023u32 << 6) | (255u32 << 16) | (1u32 << 24)).to_le_bytes(),
+            grid: vec![0; GRID_BYTES],
+            data: vec![0; MIN_DATA_BYTES],
+        };
+        assert_eq!((synthetic.decals(), synthetic.points(), synthetic.spots(), synthetic.has_unit()), (63, 1023, 255, true));
+        let zero_pts = LightGrid {
+            count: (32u32 << 16).to_le_bytes(),
+            grid: vec![0; GRID_BYTES],
+            data: vec![0; MIN_DATA_BYTES],
+        };
+        assert_eq!((zero_pts.points(), zero_pts.spots(), zero_pts.has_unit()), (0, 32, false));
+    }
+
+    #[test]
+    fn spotlights_conservatively_bin_cone_volumes_and_cull_outside_tiles() {
+        let mul = |v: [f32; 4], m: &[f32; 16]| -> [f32; 4] {
+            std::array::from_fn(|c| (0..4).map(|k| v[k] * m[k * 4 + c]).sum())
+        };
+        // Directional separation check: two spotlights at the same center pointing left vs right.
+        let id = ident();
+        let left_spot = make_test_spot("left", [0.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 0.45, 40.0);
+        let right_spot = make_test_spot("right", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 0.45, 40.0);
+        let off_spot = make_test_spot("off", [3.0, 0.0, 0.0], [1.0, 0.0, 0.0], 0.4, 50.0);
+        let unit = [7u8; UNIT_RECORD];
+        let mut dir_grid = pack(&[], Some(&unit), &id).unwrap();
+        crate::spot_lights::insert(&mut dir_grid, &[left_spot, right_spot, off_spot], &id).unwrap();
+        let t_dir = tile_lights(&dir_grid, &[], &id, &id, [3200, 2000], true).unwrap();
+        let left_tile = 10 * 32 + 12;
+        let right_tile = 10 * 32 + 20;
+        let far_tile = 0;
+        assert_eq!(tile_spot_entries(&t_dir, left_tile), vec![0]);
+        assert_eq!(tile_spot_entries(&t_dir, right_tile), vec![4]);
+        assert!(tile_spot_entries(&t_dir, far_tile).is_empty());
+        // Unit offset (12) still follows immediately after each tile's spot list.
+        for tile_idx in [left_tile, right_tile, far_tile] {
+            let last = t_dir.used[tile_idx] as usize - 1;
+            let row = &t_dir.rows[tile_idx * GRID_BYTES..];
+            assert_eq!(u32::from_le_bytes(row[last * 4..last * 4 + 4].try_into().unwrap()), 12);
+        }
+
+        // Dense volumetric coverage + culling check across 32 distributed spotlights on gameplay cameras.
+        let focus = [2454.5f32, 0.0, 421.0];
+        let view_g = gameplay_test_view(focus);
+        let mut spots = Vec::new();
+        for i in 0..32 {
+            let gx = (i % 8) as f32 - 3.5;
+            let gz = (i / 8) as f32 - 1.5;
+            let pos = [focus[0] + gx * 12.0, focus[1] + 5.0, focus[2] + gz * 12.0];
+            let yaw = i as f32 * 0.61;
+            let dir = [yaw.cos() * 0.45, -0.89, yaw.sin() * 0.45];
+            let angle = [30.0, 45.0, 65.0, 110.0][i % 4];
+            let dist = 9.0 + (i % 3) as f32 * 3.0;
+            spots.push(make_test_spot(&format!("s{i:02}"), pos, dir, dist, angle));
+        }
+        let mut one = pack(&[], Some(&unit), &view_g).unwrap();
+        crate::spot_lights::insert(&mut one, &spots, &view_g).unwrap();
+        assert_eq!(one.spots(), 32);
+
+        let mut scratch = TileScratch::default();
+        let mut reused = TiledLights::empty();
+        for (label, proj) in [("4K ortho", gameplay_test_ortho_proj()), ("4K persp", gameplay_test_persp_proj())] {
+            let t_box = tile_lights(&one, &[], &view_g, &proj, [3840, 2160], false).unwrap();
+            let t_planes = tile_lights(&one, &[], &view_g, &proj, [3840, 2160], true).unwrap();
+            tile_into(&one, &[], &view_g, &proj, [3840, 2160], true, &mut scratch, &mut reused).unwrap();
+            assert_eq!(reused, t_planes, "{label}: tile_into must match tile_lights verbatim");
+
+            let box_sum: usize = (0..TILE_COUNT).map(|t| tile_spot_entries(&t_box, t).len()).sum();
+            let plane_sum: usize = (0..TILE_COUNT).map(|t| tile_spot_entries(&t_planes, t).len()).sum();
+            assert!(plane_sum <= box_sum, "{label}: planes ({plane_sum}) must not exceed box ({box_sum})");
+            let avg_spots = plane_sum as f32 / TILE_COUNT as f32;
+            assert!(avg_spots < 6.0, "{label}: expected sparse spotlight binning (< 6/tile), got {avg_spots:.2}");
+
+            // Every sampled point inside every spotlight's view-space cone and range must be listed.
+            let (w, h) = (3840.0f32, 2160.0f32);
+            let [tw, th] = TILES.map(|v| v as usize);
+            let (cw, ch) = (w / tw as f32, h / th as f32);
+            for (k, s) in spots.iter().enumerate() {
+                let want_entry = (k * 4) as u32;
+                let pv = mul([s.position[0], s.position[1], s.position[2], 1.0], &view_g);
+                let dv_raw = [
+                    s.direction[0] * view_g[0] + s.direction[1] * view_g[4] + s.direction[2] * view_g[8],
+                    s.direction[0] * view_g[1] + s.direction[1] * view_g[5] + s.direction[2] * view_g[9],
+                    s.direction[0] * view_g[2] + s.direction[1] * view_g[6] + s.direction[2] * view_g[10],
+                ];
+                let dlen = (dv_raw[0] * dv_raw[0] + dv_raw[1] * dv_raw[1] + dv_raw[2] * dv_raw[2]).sqrt();
+                let dv = [dv_raw[0] / dlen, dv_raw[1] / dlen, dv_raw[2] / dlen];
+                let ref_v = if dv[0].abs() < 0.9 { [1.0f32, 0.0, 0.0] } else { [0.0f32, 1.0, 0.0] };
+                let u_raw = [dv[1] * ref_v[2] - dv[2] * ref_v[1], dv[2] * ref_v[0] - dv[0] * ref_v[2], dv[0] * ref_v[1] - dv[1] * ref_v[0]];
+                let ulen = (u_raw[0] * u_raw[0] + u_raw[1] * u_raw[1] + u_raw[2] * u_raw[2]).sqrt();
+                let u = [u_raw[0] / ulen, u_raw[1] / ulen, u_raw[2] / ulen];
+                let v = [dv[1] * u[2] - dv[2] * u[1], dv[2] * u[0] - dv[0] * u[2], dv[0] * u[1] - dv[1] * u[0]];
+                let half = s.cos_half.clamp(-1.0, 1.0).acos();
+                for &rho_frac in &[0.0f32, 0.25, 0.65, 1.0] {
+                    let rho = s.distance * rho_frac;
+                    for &ang_frac in &[0.0f32, 0.5, 1.0] {
+                        let phi = half * ang_frac;
+                        let (sp, cp) = phi.sin_cos();
+                        let az_steps = if rho_frac == 0.0 || ang_frac == 0.0 { 1 } else { 16 };
+                        for az in 0..az_steps {
+                            let a = az as f32 / az_steps as f32 * std::f32::consts::TAU;
+                            let (sa, ca) = a.sin_cos();
+                            let q = [
+                                pv[0] + rho * (cp * dv[0] + sp * (ca * u[0] + sa * v[0])),
+                                pv[1] + rho * (cp * dv[1] + sp * (ca * u[1] + sa * v[1])),
+                                pv[2] + rho * (cp * dv[2] + sp * (ca * u[2] + sa * v[2])),
+                                1.0,
+                            ];
+                            let c = mul(q, &proj);
+                            if c[3] <= 1e-3 || !c.iter().all(|x| x.is_finite()) {
+                                continue;
+                            }
+                            let (px, py) = ((c[0] / c[3] * 0.5 + 0.5) * w, (0.5 - c[1] / c[3] * 0.5) * h);
+                            if (0.0..w).contains(&px) && (0.0..h).contains(&py) {
+                                let tx = ((px / cw) as usize).min(tw - 1);
+                                let ty = ((py / ch) as usize).min(th - 1);
+                                let entries = tile_spot_entries(&t_planes, ty * tw + tx);
+                                assert!(
+                                    entries.contains(&want_entry),
+                                    "{label}: spot {k} sample at pixel ({px:.1}, {py:.1}) missed tile ({tx}, {ty})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spotlight_tile_binning_fallbacks_cover_near_plane_camera_inside_and_unbounded() {
+        let id = ident();
+        let mut persp = [0.0f32; 16];
+        (persp[0], persp[5], persp[11], persp[14]) = (1.5, 2.4, 1.0, 0.5);
+
+        // 1. Camera inside cone: apex behind eye at z = -5 pointing along +Z through the camera with range 25.
+        let cam_inside = make_test_spot("cam_inside", [0.0, 0.0, -5.0], [0.0, 0.0, 1.0], 25.0, 60.0);
+        let mut g_in = pack(&[], None, &id).unwrap();
+        crate::spot_lights::insert(&mut g_in, &[cam_inside], &id).unwrap();
+        let t_in = tile_lights(&g_in, &[], &id, &persp, [1920, 1080], true).unwrap();
+        assert_eq!((0..TILE_COUNT).filter(|&t| !tile_spot_entries(&t_in, t).is_empty()).count(), TILE_COUNT);
+
+        // 2. Spotlight strictly behind the camera pointing away: culled from all tiles.
+        let behind = make_test_spot("behind", [0.0, 0.0, -30.0], [0.0, 0.0, -1.0], 10.0, 50.0);
+        let mut g_behind = pack(&[], None, &id).unwrap();
+        crate::spot_lights::insert(&mut g_behind, &[behind], &id).unwrap();
+        let t_behind = tile_lights(&g_behind, &[], &id, &persp, [1920, 1080], true).unwrap();
+        assert_eq!((0..TILE_COUNT).map(|t| tile_spot_entries(&t_behind, t).len()).sum::<usize>(), 0);
+
+        // 3. Wide >180 deg cone (cos_half < 0, clamped to 0 in UNORM16): falls back to full range sphere, not hemisphere.
+        let wide = make_test_spot("wide", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 0.25, 210.0);
+        let mut g_wide = pack(&[], None, &id).unwrap();
+        crate::spot_lights::insert(&mut g_wide, &[wide], &id).unwrap();
+        let t_wide = tile_lights(&g_wide, &[], &id, &id, [3200, 2000], true).unwrap();
+        // Back hemisphere point (-0.2, 0, 0) lands at tile x = 12, y = 10 and must stay listed, while corner (0, 0) is culled.
+        assert_eq!(tile_spot_entries(&t_wide, 10 * 32 + 12), vec![0]);
+        assert!(tile_spot_entries(&t_wide, 0).is_empty());
+
+        // 4. Unbounded / non-finite range falls back cleanly to all tiles without panicking.
+        let mut bad_rec = g_wide.clone();
+        bad_rec.data[28..32].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        let t_bad = tile_lights(&bad_rec, &[], &id, &id, [3200, 2000], true).unwrap();
+        assert_eq!((0..TILE_COUNT).filter(|&t| !tile_spot_entries(&t_bad, t).is_empty()).count(), TILE_COUNT);
+    }
+
+    #[test]
+    fn stable_point_light_order_produces_zero_t5_diff_under_power_flicker() {
+        use d2r_quality::vfx_lighting::Tier;
+
+        let focus = [2454.5f32, 0.0, 421.0];
+        let view = gameplay_test_view(focus);
+        let proj = gameplay_test_persp_proj();
+        let unit = player_unit_light(focus);
+        let mut sources = MapLightSources::default();
+        sources.unit = Some(unit);
+        let mut scratch = TileScratch::default();
+
+        // Build 18 near flickering lights + 60 far static lights (> MAX_POINTS = 64) plus duplicate-label lights.
+        let make_frame = |frame: usize| -> Vec<WorldPointLight> {
+            let mut cands = Vec::with_capacity(80);
+            for i in 0..18 {
+                let ang = i as f32 * 0.35;
+                let dist = 4.0 + (i % 5) as f32 * 2.5;
+                let pos = [focus[0] + dist * ang.cos(), focus[1] + 2.0, focus[2] + dist * ang.sin()];
+                let flicker = 300.0 + (((frame * 7 + i * 13) % 19) as f32) * 220.0;
+                cands.push(make_real_light(LightOwner::Particle, &format!("camp fire #{i:02}"), pos, flicker, 16.0));
+            }
+            // Two lights sharing one label at distinct positions test the quantized-position tiebreaker.
+            let p_a = if frame % 2 == 0 { 1200.0 } else { 400.0 };
+            let p_b = if frame % 2 == 0 { 400.0 } else { 1200.0 };
+            cands.push(make_real_light(LightOwner::Object, "shared_brazier", [focus[0] - 5.0, focus[1] + 2.0, focus[2]], p_a, 14.0));
+            cands.push(make_real_light(LightOwner::Object, "shared_brazier", [focus[0] + 5.0, focus[1] + 2.0, focus[2]], p_b, 14.0));
+            for i in 0..60 {
+                let ang = i as f32 * 0.11;
+                let dist = 25.0 + i as f32 * 2.0;
+                let pos = [focus[0] + dist * ang.cos(), focus[1] + 2.0, focus[2] + dist * ang.sin()];
+                cands.push(make_real_light(LightOwner::Object, &format!("camp piece 0 static_{i:02}"), pos, 250.0, 18.0));
+            }
+            cands
+        };
+
+        let evicted0 = sources.schedule_frame_lights(make_frame(0), focus, T8_BYTES, Tier::ULTRA);
+        assert_eq!(sources.points.len(), MAX_POINTS);
+        assert_eq!(evicted0, 16);
+        let order0: Vec<(String, [f32; 3])> = sources.points.iter().map(|l| (l.label.clone(), light_record_position(&l.record))).collect();
+        let grid0 = sources.pack(&view).unwrap();
+        let mut tiled0 = TiledLights::empty();
+        tile_into(&grid0, &sources.points, &view, &proj, [1920, 1080], true, &mut scratch, &mut tiled0).unwrap();
+
+        let mut tiled_next = TiledLights::empty();
+        for frame in 1..=8 {
+            let evicted = sources.schedule_frame_lights(make_frame(frame), focus, T8_BYTES, Tier::ULTRA);
+            assert_eq!(evicted, evicted0);
+            let order_n: Vec<(String, [f32; 3])> = sources.points.iter().map(|l| (l.label.clone(), light_record_position(&l.record))).collect();
+            assert_eq!(order_n, order0, "frame {frame}: flickering power must not permute admitted slots");
+            let grid_n = sources.pack(&view).unwrap();
+            tile_into(&grid_n, &sources.points, &view, &proj, [1920, 1080], true, &mut scratch, &mut tiled_next).unwrap();
+            let diff = diff_tiled(&tiled_next, Some(&tiled0));
+            assert_eq!(diff.changed_rows, 0, "frame {frame}: expected 0 changed t5 tile rows");
+            assert_eq!(diff.total_bytes, 0, "frame {frame}: expected 0 t5 upload bytes");
+            assert!(diff.is_empty(), "frame {frame}: expected empty tile diff");
         }
     }
 }
