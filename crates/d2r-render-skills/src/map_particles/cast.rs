@@ -73,6 +73,8 @@ pub const CAST_SERIAL_BASE: u64 = 1 << 43;
 pub const SKILL_LEVEL: i32 = 1;
 /// AUTHORED cleanup bound after the missile's Range (the program may loop).
 pub const AFTER_RANGE_CAP_S: f32 = 4.0;
+pub const CAST_TICK_CULL_MARGIN: f32 = 32.0;
+pub const CAST_REENTRY_CATCH_UP: usize = 4;
 /// ancients-fx 1211 off switch: `D2R_MISSILE_HARD_KILL_END=0` keeps a hard-kill missile ticking after its Range
 /// end (the former look: a thrown axe spun in place until [`AFTER_RANGE_CAP_S`]).
 pub const MISSILE_HARD_KILL_END_ENV: &str = "D2R_MISSILE_HARD_KILL_END";
@@ -2852,6 +2854,9 @@ pub struct CastFx {
     /// Some(unit id) for an effect of another player's cast: placed at
     /// that unit's cast start, never on the local caster root (follow, warp), ended only by that unit's own recasts.
     pub(crate) other: Option<u32>,
+    culled: bool,
+    needs_repack: bool,
+    active_light_range: f32,
     pub report: CastReport,
 }
 
@@ -3856,6 +3861,7 @@ impl CastFx {
             origin: unit.anchor, dir, release: Some(release.clone()), release_rel,
             first: first && i == 0, missile: (i, count), ..Default::default()
         };
+        let active_light_range = effect.static_light_range;
         Ok(Self {
             effect, inst, report, bone_spear, hide_at_end: unit_hides_at_end(&unit),
             key: unit.program, anchor: unit.anchor, dir, table_motion: Some(unit.motion), secondary_of: None,
@@ -3867,6 +3873,7 @@ impl CastFx {
             standard_stage_at: None, motion: None, running_for_life: unit.running_for_life,
             light: unit.light, host_ints: unit.host_ints, unit_flight: None, nova_follow: None,
             other: None, fire_cast: None, curse_area: None,
+            culled: false, needs_repack: false, active_light_range,
         })
     }
 
@@ -3917,6 +3924,7 @@ impl CastFx {
             missile: (i, count),
             ..Default::default()
         };
+        let active_light_range = effect.static_light_range;
         Ok(Self {
             effect,
             key: u.program.clone(),
@@ -3949,6 +3957,9 @@ impl CastFx {
             fire_cast: None,
             curse_area,
             bone_spear: None,
+            culled: false,
+            needs_repack: false,
+            active_light_range,
             report,
         })
     }
@@ -4068,10 +4079,108 @@ impl CastFx {
         particle_view
     }
 
+    fn is_persistent(&self) -> bool {
+        self.range_s >= 1e30
+    }
+
+    pub(crate) fn tick_cull_eligible(&self) -> bool {
+        if !self.is_persistent()
+            || self.report.finished
+            || self.report.ended_by_cast
+            || self.unit_flight.is_some()
+            || self.table_motion.is_some()
+            || self.secondary_of.is_some()
+            || self.curse_area.is_some()
+            || self.bone_spear.is_some()
+            || self.nova_follow.is_some()
+            || self.fire_cast.is_some()
+        {
+            return false;
+        }
+        #[cfg(feature = "map-viewer")]
+        if self.has_hammer_body112() {
+            return false;
+        }
+        if let Some(m) = &self.motion
+            && (!m.tick_cull_safe()
+                || m.speed_at(0.0) != 0.0
+                || m.end_s().is_some()
+                || m.range_end().is_some()
+                || m.live_range_s().is_some())
+        {
+            return false;
+        }
+        (self.overlay && self.equipment)
+            || (self.report.missile_row.is_empty() && self.report.class_skill.is_none())
+    }
+
+    pub(crate) fn light_exempt_radius(&self) -> Option<f32> {
+        (self.light && self.effect.has_light_renderers()).then(|| {
+            self.active_light_range
+                .max(self.effect.static_light_range)
+                .max(super::native_particles::LIGHT_EXEMPT_RADIUS)
+        })
+    }
+
+    fn cull_world_pos(&self) -> [f32; 3] {
+        if let Some(m) = &self.motion {
+            let age = self.report.live_ticks.saturating_sub(1) as f32 / 60.0;
+            let (disp, _) = m.path(age);
+            return std::array::from_fn(|j| self.anchor[j] + disp[j] + self.offset[j]);
+        }
+        self.position
+    }
+
+    pub(crate) fn should_tick_in_frustum(&self, frustum: &super::Frustum) -> bool {
+        if !self.tick_cull_eligible() {
+            return true;
+        }
+        let pos = self.cull_world_pos();
+        if frustum.contains_point_radius(pos, CAST_TICK_CULL_MARGIN) {
+            return true;
+        }
+        if let Some(r) = self.light_exempt_radius()
+            && frustum.contains_point_radius(pos, r)
+        {
+            return true;
+        }
+        false
+    }
+
+    fn cull_offscreen(&mut self, now: f64) {
+        self.culled = true;
+        self.frames.clear();
+        self.start.get_or_insert(now);
+    }
+
+    fn prepare_reentry(&mut self, now: f64) {
+        if !self.culled {
+            return;
+        }
+        self.culled = false;
+        self.needs_repack = self.report.live_ticks > 0;
+        if self.is_persistent() {
+            let cap = CAST_REENTRY_CATCH_UP.max(1);
+            if let Some(start) = self.start {
+                let elapsed = (now - start) as f32 - self.release_delay_s;
+                let (last, _) = ticks_due(elapsed, self.report.live_ticks);
+                if last.saturating_sub(self.report.live_ticks) > cap {
+                    let target_last = self.report.live_ticks + cap;
+                    self.start = Some(now - ((target_last - 1) as f64 / 60.0 + f64::from(self.release_delay_s)));
+                }
+            }
+        }
+    }
+
     fn step_projected(&mut self, view: &M4, projection: Option<&M4>, now: f64) -> Result<()> {
+        self.step_projected_with(view, projection, now, true)
+    }
+
+    fn step_projected_with(&mut self, view: &M4, projection: Option<&M4>, now: f64, allow_parallel: bool) -> Result<()> {
         if self.report.finished {
             return Ok(());
         }
+        self.prepare_reentry(now);
         #[cfg(feature = "map-viewer")]
         if self.revealed_missile.as_ref().is_some_and(|reveal| !reveal.in_scope()) {
             self.report.finished = true;
@@ -4111,15 +4220,28 @@ impl CastFx {
             }
         }
         if last <= first {
-            if !self.frames.is_empty() && self.curse_area.is_none() && self.effect.has_view_aligned_ribbon() {
-                let pv = self.particle_view(view);
-                if pv.camera().0 != self.inst.view_camera() {
-                    self.inst.set_view(pv);
-                    self.frames = self.effect.frames_indexed(&self.inst)?;
+            let repack_reentry = self.needs_repack && self.frames.is_empty() && first > 0 && !self.turn_hidden();
+            let ribbon_check = !repack_reentry
+                && !self.frames.is_empty()
+                && self.curse_area.is_none()
+                && self.effect.has_view_aligned_ribbon();
+            if repack_reentry || ribbon_check {
+                let pv = self.curse_area.is_none().then(|| self.particle_view(view));
+                let needs_pack = repack_reentry || pv.is_some_and(|p| p.camera().0 != self.inst.view_camera());
+                if needs_pack {
+                    if let Some(p) = pv {
+                        self.inst.set_view(p);
+                    }
+                    let pack_par = allow_parallel
+                        && super::native_particles::parallel_pack::indexed_parallel_on()
+                        && super::native_particles::parallel_pack::on()
+                        && crate::workers::steal_on();
+                    self.frames = self.effect.frames_indexed_with(&self.inst, pack_par)?;
                     if let Some(m) = self.motion.as_ref() {
                         let t = first.saturating_sub(1) as f32 / 60.0;
                         m.frames_indexed(t, &mut self.frames);
                     }
+                    self.needs_repack = false;
                 }
             }
             return Ok(());
@@ -4240,6 +4362,30 @@ impl CastFx {
             let particle_view = self.particle_view(view);
             self.inst.set_view(particle_view);
         }
+        let warp = d2r_game::teleport_rules::teleported();
+        let owner_teleporting = super::castapi::casteronly::owner_warp_bit(
+            warp && self.other.is_none(),
+            self.motion.as_ref().is_some_and(|m| m.warps_with_player()),
+            self.overlay,
+            self.equipment,
+            crate::runcast::follow().is_some(),
+            super::castapi::casteronly::tele_overlay_bit_on(),
+        );
+        let max_pool_w = if allow_parallel && crate::workers::steal_on() {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .saturating_sub(1)
+                .clamp(1, STEP_WORKERS)
+                .min(crate::workers::capacity() + 1)
+        } else {
+            1
+        };
+        let pool_run = |want: usize, work: &(dyn Fn() + Sync)| {
+            let n = want.min(max_pool_w).max(1);
+            let _ = crate::workers::steal(n, work);
+        };
+        let mut last_disp = [0.0f32; 3];
+        let mut have_last_disp = false;
         for k in first..last {
             if let Some(CurseAreaFx::Live(owner)) = self.curse_area.as_mut() {
                 let projection = projection.ok_or_else(|| bad("curse area needs the current world projection"))?;
@@ -4249,6 +4395,8 @@ impl CastFx {
             let t = k as f32 / 60.0;
             let moving = t < self.range_s;
             let (s, d) = self.path(t);
+            last_disp = s;
+            have_last_disp = true;
             let v = self.speed_at(t);
             let o = self.emitter(t);
             let q = self.motion.as_ref().and_then(|m| m.rotation_at(t)).unwrap_or_else(|| heading_quat(d));
@@ -4274,12 +4422,8 @@ impl CastFx {
                     },
                 ));
             }
-            // The warp frame of a Teleport: the manager teleport byte for every instance, the owner's
-            // `effect.isTeleporting` bit for the instances attached to the player (wiki/Technical/Teleport movement).
-            let warp = d2r_game::teleport_rules::teleported();
             self.inst.set_teleported(warp);
-            // A caster overlay following the caster root is attached to the warped unit too.
-            self.inst.set_owner_teleporting(super::castapi::casteronly::owner_warp_bit(warp && self.other.is_none(), self.motion.as_ref().is_some_and(|m| m.warps_with_player()), self.overlay, self.equipment, crate::runcast::follow().is_some(), super::castapi::casteronly::tele_overlay_bit_on()));
+            self.inst.set_owner_teleporting(owner_teleporting);
             for (name, at, v) in &self.host_ints {
                 if *at <= t {
                     self.inst.set_host_int(name, *v).map_err(|e| bad(format!("{}: {}", self.key, e.0)))?;
@@ -4303,19 +4447,35 @@ impl CastFx {
                 // The missile ends at its hit tick (soft stop; wins over the missile clock).
                 self.inst.stop_effect();
             }
-            self.inst.tick_frame(1.0 / 60.0).map_err(|e| bad(format!("{}: {}", self.key, e.0)))?;
+            let tick_res = if max_pool_w > 1 && self.inst.has_large_parallel_layer() {
+                self.inst.tick_frame_with_pool(1.0 / 60.0, &pool_run)
+            } else {
+                self.inst.tick_frame(1.0 / 60.0)
+            };
+            tick_res.map_err(|e| bad(format!("{}: {}", self.key, e.0)))?;
+        }
+        if self.light && self.effect.has_light_renderers() {
+            self.active_light_range = self.effect.max_live_light_range(&self.inst);
         }
         let t_ticked = t0.elapsed().as_secs_f64() * 1e3;
         self.report.tick_ms += t_ticked;
         let t = (last - 1) as f32 / 60.0;
-        let (s, _) = self.path(t);
+        let s = if have_last_disp { last_disp } else { self.path(t).0 };
         let o = self.emitter(t);
         self.position = std::array::from_fn(|j| self.anchor[j] + s[j] + o[j]);
-        self.frames = self.effect.frames_indexed(&self.inst)?;
-        // The context model's posed vertices of this age.
-        if let Some(m) = self.motion.as_ref() {
-            m.frames_indexed(t, &mut self.frames);
+        if self.turn_hidden() && t <= self.range_s {
+            self.frames.clear();
+        } else {
+            let pack_par = allow_parallel
+                && super::native_particles::parallel_pack::indexed_parallel_on()
+                && super::native_particles::parallel_pack::on()
+                && crate::workers::steal_on();
+            self.frames = self.effect.frames_indexed_with(&self.inst, pack_par)?;
+            if let Some(m) = self.motion.as_ref() {
+                m.frames_indexed(t, &mut self.frames);
+            }
         }
+        self.needs_repack = false;
         if !self.effect.direct_pvm {
             record_guard(&self.effect, &self.inst, &self.key);
         }
@@ -4354,7 +4514,7 @@ impl CastFx {
     pub fn liquid_input(&self) -> Option<(&str, &EffectInstance, M4)> {
         // A liquid-only program packs zero records, so its frames stay empty: shown = ticked and not finished
         // (aura-turn 1212: and not hidden by its owner or the aura turn).
-        (!self.report.finished && self.report.live_ticks > 0 && !self.turn_hidden())
+        (!self.report.finished && !self.culled && self.report.live_ticks > 0 && !self.turn_hidden())
             .then(|| (self.key.as_str(), &self.inst, if self.curse_area.is_some() { translate([0.; 3]) } else { translate(self.anchor) }))
     }
 
@@ -4367,7 +4527,7 @@ impl CastFx {
     /// (program key, bound effect, instance, draw world as `liquid_input`, cast serial).
     pub fn decal_input(&self) -> Option<(&str, &NativeEffect, &EffectInstance, M4, u64)> {
         // aura-turn 1212: a hidden cast (owner hide or aura turn) is not shown, so it gives no decal either.
-        (!self.report.finished && self.report.live_ticks > 0 && !self.turn_hidden()).then(|| {
+        (!self.report.finished && !self.culled && self.report.live_ticks > 0 && !self.turn_hidden()).then(|| {
             let world = if self.curse_area.is_some() { translate([0.; 3]) } else { translate(self.anchor) };
             (self.key.as_str(), &*self.effect, &self.inst, world, self.serial)
         })
@@ -4741,6 +4901,7 @@ fn caster_layer(state: &mut State, plan: &MissilePlan, cp: &CasterPlan, scale: f
     let fire_cast = crate::runcast::fire_cast(&cp.program, &effect, origin);
     policies.extend(fire_cast.as_ref().map(crate::runcast::fire_cast_policy));
     let report = CastReport { skill: format!("{} caster", plan.skill_name), program: cp.program.clone(), origin, dir: facing, release: None, policies, first, missile: (count, count), ..Default::default() };
+    let active_light_range = effect.static_light_range;
     Ok(CastFx {
         effect,
         key: cp.program.clone(),
@@ -4772,6 +4933,9 @@ fn caster_layer(state: &mut State, plan: &MissilePlan, cp: &CasterPlan, scale: f
             fire_cast,
             curse_area: None,
             bone_spear: None,
+            culled: false,
+            needs_repack: false,
+            active_light_range,
         report,
     })
 }
@@ -5943,13 +6107,13 @@ fn trace_firebolt_contact(serial: u64, tick: u32, at: [i64; 2], end: Option<(u32
 }
 
 /// One instance's step; an error stops only that instance (one console line).
-fn step_one(fx: &mut CastFx, view: &M4, projection: &M4, now: f64) {
+fn step_one(fx: &mut CastFx, view: &M4, projection: &M4, now: f64, allow_parallel: bool) {
     if fx.standard_stage_at == Some(now) { return; }
     if !fx.equipment && !fx.report.finished && !fx.report.ended_by_cast && fx.report.aura.is_some_and(|id| id != crate::classfx::selected_aura()) {
         let skill = fx.report.skill.clone();
         end_running(std::iter::once(&mut fx.report), &skill);
     }
-    if let Err(e) = fx.step_projected(view, Some(projection), now) {
+    if let Err(e) = fx.step_projected_with(view, Some(projection), now, allow_parallel) {
         println!("906 cast {} effect stopped ({e})", fx.report.skill);
         fx.report.errors.push(e.to_string());
         fx.report.finished = true;
@@ -6033,34 +6197,50 @@ fn step_all(casts: &mut [CastFx], catalogue: &Catalogue, view: &M4, projection: 
     if casts.iter().any(|fx| fx.secondary_of.is_some()) {
         let lifetimes: BTreeMap<_, _> = casts.iter().filter(|fx| fx.secondary_of.is_none())
             .map(|fx| (fx.serial, (fx.range_s, fx.running_for_life))).collect();
-        for fx in casts.iter_mut().filter(|fx| fx.secondary_of.is_some() && !fx.report.finished) {
+        for fx in casts.iter_mut().filter(|fx| fx.secondary_of.is_some() && !fx.report.finished && !fx.culled) {
             if let Some(life) = fx.secondary_of.and_then(|id| lifetimes.get(&id)) {
                 (fx.range_s, fx.running_for_life) = *life;
             }
-            step_one(fx, view, projection, now);
+            step_one(fx, view, projection, now, true);
         }
     }
     drawn
 }
 
 fn step_primary(casts: &mut [CastFx], catalogue: &Catalogue, view: &M4, projection: &M4, now: f64) -> Vec<Option<CastDrawn>> {
-    let live = casts.iter().filter(|f| !f.report.finished && f.secondary_of.is_none()).count();
+    let mut live = 0usize;
+    let mut has_heavy = false;
+    for f in casts.iter() {
+        if !f.report.finished && f.secondary_of.is_none() && !f.culled {
+            live += 1;
+            if f.report.step_ns >= 150_000 {
+                has_heavy = true;
+            }
+        }
+    }
+    if live == 0 {
+        return Vec::new();
+    }
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, STEP_WORKERS);
-    let parallel = live >= PARALLEL_FROM && workers > 1 && sched::cast_parallel();
+    let parallel = workers > 1 && sched::cast_parallel() && (live >= PARALLEL_FROM || (live >= 2 && has_heavy));
     if !parallel {
-        for fx in casts.iter_mut().filter(|fx| fx.secondary_of.is_none()) {
-            step_one(fx, view, projection, now);
+        for fx in casts.iter_mut() {
+            if fx.report.finished || fx.culled || fx.secondary_of.is_some() {
+                continue;
+            }
+            let ticks = fx.report.live_ticks;
+            let t = std::time::Instant::now();
+            step_one(fx, view, projection, now, true);
+            if fx.report.live_ticks != ticks {
+                fx.report.step_ns = (t.elapsed().as_nanos() as u64).max(1);
+            }
         }
         return Vec::new();
     }
-    // The steps on the persistent pool threads (workers), claimed one
-    // instance at a time; a share no thread has picked up when the frame thread is done is taken back unrun.
-    // Same instances, same steps, same results (each instance owns its program state and seed).
-    // `D2R_STEAL=0` or `D2R_CAST_STEAL=0` keeps the scoped threads below.
     if crate::workers::steal_on() && sched::cast_steal() {
         use crate::frame_trace::Slot as TraceSlot;
         let count = casts.len();
-        let mut claims: Vec<(u64, (usize, &mut CastFx))> = casts.iter_mut().enumerate().filter(|(_, f)| !f.report.finished && f.secondary_of.is_none()).map(|(i, f)| (f.report.step_ns, (i, f))).collect();
+        let mut claims: Vec<(u64, (usize, &mut CastFx))> = casts.iter_mut().enumerate().filter(|(_, f)| !f.report.finished && f.secondary_of.is_none() && !f.culled).map(|(i, f)| (f.report.step_ns, (i, f))).collect();
         if sched::longest_first() {
             sched::sort_claims(&mut claims);
         }
@@ -6075,11 +6255,11 @@ fn step_primary(casts: &mut [CastFx], catalogue: &Catalogue, view: &M4, projecti
             let Some((index, fx)) = item.lock().unwrap_or_else(|p| p.into_inner()).take() else { continue };
             let ticks = fx.report.live_ticks;
             let t = std::time::Instant::now();
-            step_one(fx, view, projection, now);
+            step_one(fx, view, projection, now, false);
             if fx.report.live_ticks != ticks {
                 fx.report.step_ns = (t.elapsed().as_nanos() as u64).max(1);
             }
-            if draw_here && !fx.report.finished {
+            if draw_here && !fx.report.finished && !fx.turn_hidden() {
                 let t_draw = std::time::Instant::now();
                 let parts = fx.draw(catalogue);
                 fx.report.draw_ms += t_draw.elapsed().as_secs_f64() * 1e3;
@@ -6088,14 +6268,12 @@ fn step_primary(casts: &mut [CastFx], catalogue: &Catalogue, view: &M4, projecti
         });
         crate::frame_trace::max(TraceSlot::CastStepStartNs, r.start_max_ns);
         crate::frame_trace::add(TraceSlot::CastStepRevoked, r.revoked as u64);
-        // The scoped path below propagates a worker's panic; so does this one.
         assert!(!r.panicked, "cast step worker panicked");
         return drawn.into_iter().map(|d| d.into_inner().unwrap_or_else(|p| p.into_inner())).collect();
     }
-    // Interleaved split (instance i to worker i % n): the costly orb and its shards spread over the workers.
     let n = workers.min(live);
     let mut parts: Vec<Vec<&mut CastFx>> = (0..n).map(|_| Vec::new()).collect();
-    for (i, fx) in casts.iter_mut().filter(|f| !f.report.finished && f.secondary_of.is_none()).enumerate() {
+    for (i, fx) in casts.iter_mut().filter(|f| !f.report.finished && f.secondary_of.is_none() && !f.culled).enumerate() {
         parts[i % n].push(fx);
     }
     std::thread::scope(|sc| {
@@ -6104,13 +6282,12 @@ fn step_primary(casts: &mut [CastFx], catalogue: &Catalogue, view: &M4, projecti
         for part in parts {
             sc.spawn(move || {
                 for fx in part {
-                    step_one(fx, view, projection, now);
+                    step_one(fx, view, projection, now, false);
                 }
             });
         }
-        // The frame thread steps the first share itself.
         for fx in mine.into_iter().flatten() {
-            step_one(fx, view, projection, now);
+            step_one(fx, view, projection, now, false);
         }
     });
     Vec::new()
@@ -6119,10 +6296,12 @@ fn step_primary(casts: &mut [CastFx], catalogue: &Catalogue, view: &M4, projecti
 /// One cast instance's draw parts ([`CastFx::draw`]).
 type CastDrawn = Option<Vec<(ParticleInstance, Vec<(usize, ParticleFrame)>)>>;
 
-pub(super) fn select(s: &mut ParticleStreamer, now: f64, view: &M4, projection: &M4, stats: &mut ParticleFrameStats, out: &mut Vec<ParticleDraw>) {
-    s.instances.retain(|k, _| *k < CAST_SERIAL_BASE || *k >= CAST_SERIAL_BASE << 1);
+pub(super) fn select(s: &mut ParticleStreamer, now: f64, view: &M4, projection: &M4, frustum: &super::Frustum, stats: &mut ParticleFrameStats, out: &mut Vec<ParticleDraw>) {
+    let cast_keys: Vec<u64> = s.instances.range(CAST_SERIAL_BASE..CAST_SERIAL_BASE << 1).map(|(&k, _)| k).collect();
+    for k in cast_keys {
+        s.instances.remove(&k);
+    }
     let mut casts = std::mem::take(&mut s.casts);
-    // The chill clock (game frame of `now`) and the end of expired / dead units' cold state.
     super::hitend::chill_tick(now, &|id| crate::map_units::with_units(|r| r.units().iter().find(|u| u.id as u32 == id && u.live()).map(|u| u.pos)));
     use crate::frame_trace::{Slot as TraceSlot, add_since as lap};
     let trace_start = std::time::Instant::now();
@@ -6132,53 +6311,59 @@ pub(super) fn select(s: &mut ParticleStreamer, now: f64, view: &M4, projection: 
     released_bind_demon(&mut casts);
     lap(TraceSlot::CastTickNs, trace_start);
     let trace_start = std::time::Instant::now();
-    // The monster-owned missiles launched since the last frame (one launch call, beside the player casts).
     for l in crate::map_monster_missile::take_launches() {
         super::castapi::monfx::note_launch(l.serial, super::castapi::monfx::LaunchNote { plan_key: l.plan_key, height: l.origin[1], dir: l.dir });
         if super::castapi::modelmissile::launch(&l, now) {
-            continue; // A model missile (arrow.json) is drawn by the scene model instances
+            continue;
         }
         match CastFx::monster_missile(&l) {
             Ok(effects) => casts.extend(effects),
             Err(x) => println!("906 path monster missile {} {} {} draw WITHHELD ({x})", l.serial, l.monstats, l.missile),
         }
     }
-    // The local hero's thrown model missiles (knives, javelins) of this frame's casts.
     for l in crate::classfx::double_throw::take_model_launches() {
         if !super::castapi::modelmissile::launch_thrown(&l.missile, l.origin, l.dir, l.speed, l.life_s, now + f64::from(l.delay_s)) {
             println!("906 double throw: thrown model missile {} not drawn (model missiles off or row not registered)", l.missile);
         }
     }
-    // The local hero's thrown potions of this frame (flight + range-end hit).
     for t in crate::classfx::throw::take_throws() {
         match CastFx::throw(&t, now) {
             Ok(v) => casts.extend(v),
             Err(x) => println!("906 throw: thrown {} draw WITHHELD ({x})", t.missile),
         }
     }
-    // move HOOK (connected monster model missiles: cr_arrow1, skbowarrow1, raven1, blowgun).
     for l in super::castapi::trap::take_monster_model_launches() {
         let _ = super::castapi::modelmissile::launch_thrown(&l.missile, l.origin, l.dir, l.speed, l.life_s, now + f64::from(l.delay_s));
     }
-    super::castapi::modelmissile::tick(now); // Model missile worlds of this frame
-    // The impact effects of the monster missile ends (ExplosionMissile at the end).
+    super::castapi::modelmissile::tick(now);
     for e in crate::map_monster_missile::take_ends() {
         match CastFx::monster_end_fx(&e) {
             Ok(v) => casts.extend(v),
             Err(x) => println!("906 monfx monster missile {} {} {} impact WITHHELD ({x})", e.serial, e.monstats, e.missile),
         }
     }
+    if sched::cast_tick_cull_on() {
+        for fx in &mut casts {
+            if fx.report.finished {
+                continue;
+            }
+            if !fx.should_tick_in_frustum(frustum) {
+                fx.cull_offscreen(now);
+                stats.culled_instances += 1;
+            } else if fx.culled {
+                fx.prepare_reentry(now);
+            }
+        }
+    }
     let mut cast_draws = step_all(&mut casts, &s.catalogue, view, projection, now);
     lap(TraceSlot::CastStepNs, trace_start);
     let trace_start = std::time::Instant::now();
-    // Hit effects of this frame's unit contacts (explosion / client hit sub-missiles at the contact).
     for e in super::hitend::take_unit_hits() {
         match CastFx::unit_hit_fx(&e) {
             Ok(v) => casts.extend(v),
             Err(x) => println!("906 cast {} unit hit effect WITHHELD ({x})", e.skill),
         }
     }
-    // The icebreak missiles of this frame's frozen deaths (D2R_SHATTER=0 off).
     for l in super::castapi::state::shatter::take_shatters() {
         match CastFx::shatter(&l) {
             Ok(effects) => casts.extend(effects),
@@ -6188,9 +6373,11 @@ pub(super) fn select(s: &mut ParticleStreamer, now: f64, view: &M4, projection: 
     lifecycle(&mut casts);
     lap(TraceSlot::CastLifeNs, trace_start);
     let trace_start = std::time::Instant::now();
-    let vp = mat(view, projection);
     for (index, fx) in casts.iter_mut().enumerate() {
-        if fx.report.finished {
+        if fx.report.finished || fx.culled {
+            continue;
+        }
+        if fx.turn_hidden() {
             continue;
         }
         let drawn = match cast_draws.get_mut(index).and_then(Option::take) {
@@ -6203,15 +6390,11 @@ pub(super) fn select(s: &mut ParticleStreamer, now: f64, view: &M4, projection: 
             }
         };
         let Some(parts) = drawn else { continue };
-        if fx.turn_hidden() {
-            continue;
-        }
         let f = fx.inst.frame as usize;
         for (inst, recs) in parts {
-            // One part per instance (the fire cast ground part has its own world).
             let serial = inst.serial;
             let bounds = inst.world_bounds;
-            let vis = super::visible_vp(&bounds, &vp);
+            let vis = frustum.contains_aabb(&bounds);
             s.instances.insert(serial, inst);
             if !vis {
                 if crate::classfx::sweep_on() && !fx.report.culled && !recs.is_empty() {
@@ -8672,6 +8855,251 @@ mod shape_frame_tests {
             assert!(crate::map_particles::standard_body::routed(prog), "{prog} routes through PBR standard_body");
         }
         assert!(!super::is_smithhole_program("data/hd/vfx/particles/missiles/fire_ball/fire_ball.particles"));
+    }
+
+    #[test]
+    fn idle_cast_tick_cull_light_exemption_reentry_and_active_preservation() {
+        use super::{CAST_REENTRY_CATCH_UP, CAST_SERIAL_BASE, CastFx, CastReport, sched, select};
+        use crate::map_particles::{
+            Catalogue, Frustum, M4, ParticleFrame, ParticleFrameStats, ParticleStreamer,
+            castapi::{EffectMotion, Fixed, Straight},
+            native_particles::NativeEffect,
+        };
+        use d2r_particles::pvm::{EffectInstance, InstanceConfig};
+        use std::collections::BTreeMap;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct MovableFollow {
+            anchor: [f32; 3],
+            pos: Mutex<[f32; 3]>,
+            repacks: Arc<AtomicUsize>,
+            safe: bool,
+        }
+        impl EffectMotion for MovableFollow {
+            fn path(&self, _: f32) -> ([f32; 3], [f32; 3]) {
+                let p = *self.pos.lock().unwrap();
+                (std::array::from_fn(|j| p[j] - self.anchor[j]), [0.0, 0.0, 1.0])
+            }
+            fn speed_at(&self, _: f32) -> f32 {
+                0.0
+            }
+            fn frames_indexed(&self, _: f32, _: &mut [(usize, ParticleFrame)]) {
+                self.repacks.fetch_add(1, Ordering::Relaxed);
+            }
+            fn tick_cull_safe(&self) -> bool {
+                self.safe
+            }
+        }
+
+        assert!(sched::cast_tick_cull_for(None));
+        assert!(sched::cast_tick_cull_for(Some("1")));
+        assert!(!sched::cast_tick_cull_for(Some("0")));
+        assert!(!sched::cast_tick_cull_for(Some(" 0 ")));
+
+        let ortho_vp: M4 = [
+            1.0 / 50.0, 0.0, 0.0, 0.0,
+            0.0, 1.0 / 50.0, 0.0, 0.0,
+            0.0, 0.0, 1.0 / 100.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let frustum = Frustum::from_vp(&ortho_vp);
+        let id: M4 = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+
+        let mk_fx = |serial: u64,
+                     pos: [f32; 3],
+                     offset: [f32; 3],
+                     overlay: bool,
+                     equipment: bool,
+                     range_s: f32,
+                     hide_at_end: bool,
+                     light_range: f32,
+                     motion: Option<Arc<dyn EffectMotion>>|
+         -> CastFx {
+            let effect = NativeEffect::synthetic(light_range);
+            let inst = EffectInstance::new(effect.program.clone(), InstanceConfig::default()).unwrap();
+            CastFx {
+                effect,
+                key: "synthetic/test.particles".into(),
+                inst,
+                anchor: pos,
+                dir: [0.0, 0.0, 1.0],
+                table_motion: None,
+                secondary_of: None,
+                range_s,
+                offset,
+                track: None,
+                release_delay_s: 0.0,
+                start: None,
+                position: std::array::from_fn(|j| pos[j] + offset[j]),
+                frames: Vec::new(),
+                serial,
+                overlay,
+                equipment,
+                #[cfg(feature = "map-viewer")]
+                revealed_missile: None,
+                standard_stage_at: None,
+                motion,
+                running_for_life: false,
+                hide_at_end,
+                light: light_range > 0.0,
+                host_ints: Vec::new(),
+                unit_flight: None,
+                nova_follow: None,
+                other: None,
+                fire_cast: None,
+                curse_area: None,
+                bone_spear: None,
+                culled: false,
+                needs_repack: false,
+                active_light_range: light_range,
+                report: CastReport::default(),
+            }
+        };
+
+        let ambient_offscreen = mk_fx(CAST_SERIAL_BASE + 1, [200.0, 0.0, 50.0], [0.0; 3], true, true, f32::MAX, false, 0.0, None);
+        let ambient_light_near = mk_fx(CAST_SERIAL_BASE + 2, [100.0, 0.0, 50.0], [0.0; 3], true, true, f32::MAX, false, 64.0, None);
+        let ambient_light_far = mk_fx(CAST_SERIAL_BASE + 3, [250.0, 0.0, 50.0], [0.0; 3], true, true, f32::MAX, false, 64.0, None);
+        let active_missile_offscreen = mk_fx(CAST_SERIAL_BASE + 4, [200.0, 0.0, 50.0], [0.0; 3], false, false, 2.0, false, 0.0, None);
+        let moving_equip_projectile = mk_fx(
+            CAST_SERIAL_BASE + 5,
+            [200.0, 0.0, 50.0],
+            [0.0; 3],
+            true,
+            true,
+            0.5,
+            true,
+            0.0,
+            Some(Arc::new(Straight { dir: [1.0, 0.0, 0.0], speed: 15.0, range_s: 0.5 })),
+        );
+        let stateful_equip_overlay = mk_fx(
+            CAST_SERIAL_BASE + 6,
+            [200.0, 0.0, 50.0],
+            [0.0; 3],
+            true,
+            true,
+            f32::INFINITY,
+            true,
+            0.0,
+            Some(Arc::new(MovableFollow {
+                anchor: [200.0, 0.0, 50.0],
+                pos: Mutex::new([200.0, 0.0, 50.0]),
+                repacks: Arc::new(AtomicUsize::new(0)),
+                safe: false,
+            })),
+        );
+        let offset_no_motion = mk_fx(CAST_SERIAL_BASE + 7, [10.0, 0.0, 20.0], [5.0, 2.0, -3.0], true, true, f32::MAX, false, 0.0, None);
+        let offset_fixed_motion = mk_fx(
+            CAST_SERIAL_BASE + 8,
+            [10.0, 0.0, 20.0],
+            [5.0, 2.0, -3.0],
+            true,
+            true,
+            f32::MAX,
+            false,
+            0.0,
+            Some(Arc::new(Fixed { dir: [0.0, 0.0, 1.0] })),
+        );
+
+        assert!(!ambient_offscreen.should_tick_in_frustum(&frustum));
+        assert!(ambient_light_near.should_tick_in_frustum(&frustum));
+        assert!(!ambient_light_far.should_tick_in_frustum(&frustum));
+        assert!(active_missile_offscreen.should_tick_in_frustum(&frustum));
+        assert!(!moving_equip_projectile.tick_cull_eligible());
+        assert!(moving_equip_projectile.should_tick_in_frustum(&frustum));
+        assert!(!stateful_equip_overlay.tick_cull_eligible());
+        assert!(stateful_equip_overlay.should_tick_in_frustum(&frustum));
+        assert_eq!(offset_no_motion.cull_world_pos(), [15.0, 2.0, 17.0]);
+        assert_eq!(offset_fixed_motion.cull_world_pos(), [15.0, 2.0, 17.0]);
+
+        let repacks = Arc::new(AtomicUsize::new(0));
+        let follow = Arc::new(MovableFollow {
+            anchor: [0.0, 0.0, 50.0],
+            pos: Mutex::new([0.0, 0.0, 50.0]),
+            repacks: repacks.clone(),
+            safe: true,
+        });
+        let ambient_serial = CAST_SERIAL_BASE + 9;
+        let proj_serial = CAST_SERIAL_BASE + 10;
+        let fx_reentry = mk_fx(ambient_serial, [0.0, 0.0, 50.0], [0.0; 3], true, true, f32::MAX, false, 0.0, Some(follow.clone()));
+        let fx_proj = mk_fx(
+            proj_serial,
+            [200.0, 0.0, 50.0],
+            [0.0; 3],
+            true,
+            true,
+            0.5,
+            true,
+            0.0,
+            Some(Arc::new(Straight { dir: [1.0, 0.0, 0.0], speed: 15.0, range_s: 0.5 })),
+        );
+
+        let mut effects = BTreeMap::new();
+        effects.insert(fx_reentry.key.clone(), fx_reentry.effect.effect.clone());
+        let mut streamer = ParticleStreamer::new(Arc::new(Catalogue { effects }), BTreeMap::new()).unwrap();
+        streamer.casts.push(fx_reentry);
+        streamer.casts.push(fx_proj);
+
+        // Initial on-screen tick via cast::select / step_all.
+        let mut stats = ParticleFrameStats::default();
+        let mut out = Vec::new();
+        select(&mut streamer, 0.0, &id, &ortho_vp, &frustum, &mut stats, &mut out);
+        assert_eq!(stats.culled_instances, 1);
+        assert!(!streamer.casts[0].culled);
+        assert_eq!(streamer.casts[0].inst.frame, 1);
+        assert_eq!(streamer.casts[0].report.live_ticks, 1);
+        assert!(streamer.instances.contains_key(&ambient_serial));
+        assert!(streamer.instances.contains_key(&proj_serial));
+        assert_eq!(repacks.load(Ordering::Relaxed), 1);
+        assert!(!streamer.casts[1].culled);
+        assert!(!streamer.casts[1].report.finished);
+        assert_eq!(streamer.casts[1].inst.frame, 1);
+
+        // Move persistent ambient cast off-screen and cull it; moving finite projectile stays live.
+        *follow.pos.lock().unwrap() = [200.0, 0.0, 50.0];
+        let mut stats = ParticleFrameStats::default();
+        select(&mut streamer, 0.1, &id, &ortho_vp, &frustum, &mut stats, &mut out);
+        assert_eq!(stats.culled_instances, 2);
+        assert!(streamer.casts[0].culled);
+        assert!(!streamer.casts[0].report.finished);
+        assert_eq!(streamer.casts[0].inst.frame, 1);
+        assert!(!streamer.instances.contains_key(&ambient_serial));
+        assert!(!streamer.casts[1].culled);
+        assert!(!streamer.casts[1].report.finished);
+        assert!(streamer.casts[1].inst.frame > 1);
+
+        // Re-enter view after 10 seconds off-screen via cast::select / step_all: catch-up is bounded and draws resume.
+        *follow.pos.lock().unwrap() = [0.0, 0.0, 50.0];
+        let mut stats = ParticleFrameStats::default();
+        select(&mut streamer, 10.0, &id, &ortho_vp, &frustum, &mut stats, &mut out);
+        assert!(!streamer.casts[0].culled);
+        assert_eq!(streamer.casts[0].inst.frame, (1 + CAST_REENTRY_CATCH_UP) as u64);
+        assert_eq!(streamer.casts[0].report.live_ticks, 1 + CAST_REENTRY_CATCH_UP);
+        assert!(streamer.instances.contains_key(&ambient_serial));
+        assert_eq!(repacks.load(Ordering::Relaxed), 2);
+
+        // Same-tick cull and re-entry at > 60 FPS: repacks immediately without waiting for the next 60 Hz tick.
+        *follow.pos.lock().unwrap() = [200.0, 0.0, 50.0];
+        let mut stats = ParticleFrameStats::default();
+        select(&mut streamer, 10.004, &id, &ortho_vp, &frustum, &mut stats, &mut out);
+        assert!(streamer.casts[0].culled);
+        assert!(streamer.casts[0].frames.is_empty());
+
+        *follow.pos.lock().unwrap() = [0.0, 0.0, 50.0];
+        let mut stats = ParticleFrameStats::default();
+        select(&mut streamer, 10.008, &id, &ortho_vp, &frustum, &mut stats, &mut out);
+        assert!(!streamer.casts[0].culled);
+        assert!(!streamer.casts[0].needs_repack);
+        assert_eq!(streamer.casts[0].report.live_ticks, 1 + CAST_REENTRY_CATCH_UP);
+        assert!(streamer.instances.contains_key(&ambient_serial));
+        assert_eq!(repacks.load(Ordering::Relaxed), 3);
+
+        // Another same-tick frame does not redundantly repack once needs_repack is cleared.
+        let mut stats = ParticleFrameStats::default();
+        select(&mut streamer, 10.010, &id, &ortho_vp, &frustum, &mut stats, &mut out);
+        assert_eq!(repacks.load(Ordering::Relaxed), 3);
     }
 }
 

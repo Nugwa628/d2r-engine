@@ -23,6 +23,8 @@ pub mod stage_axes; // Native coordinate selector 0 for the front-end stage plac
 
 const FLOOR_HAZE: &str = "data/hd/vfx/particles/env/common/generic/fx_floorhaze_20x20.particles";
 const ACT2_SAND: &str = "data/hd/vfx/particles/env/ui/fx_uifrontendact2_sand_30x30.particles";
+pub const LIGHT_EXEMPT_RADIUS: f32 = 64.0;
+pub const REENTRY_CATCH_UP: usize = 4;
 
 /// Native simulation configuration (`ParticleStreamer::attach_native`).
 #[derive(Clone, Debug)]
@@ -109,6 +111,8 @@ pub struct NativeEffect {
     selfid: bool,
     /// Precompiled per-record packaging plans (None for ribbon records).
     pub(super) pack_plans: Vec<Option<live_particles::RecordPackPlan>>,
+    pub(crate) light_renderers: Vec<crate::map_particle_lights::LightRenderer>,
+    pub(crate) static_light_range: f32,
 }
 /// The programs whose unbound SelfID / ParentID renderer inputs (semantic 9 / 10, native type 26 = int2)
 /// resolve to the live particle's own runtime ids. In the original every particle carries both fields, so the
@@ -204,10 +208,78 @@ pub(super) fn cast_instance_config(unit: &super::castapi::EffectUnit, sequence: 
 }
 
 impl NativeEffect {
-    /// True when any packed record is a view-aligned (BillboardingMode 0) ribbon whose vertex
-    /// side vectors depend on the live camera eye position.
     pub fn has_view_aligned_ribbon(&self) -> bool {
         self.ribbons.iter().any(|mode| *mode == Some(0))
+    }
+    pub(crate) fn has_light_renderers(&self) -> bool {
+        !self.light_renderers.is_empty()
+    }
+    #[cfg(test)]
+    pub(crate) fn synthetic(light_range: f32) -> Arc<Self> {
+        let program = Arc::new(EffectProgram::empty());
+        let light_renderers = if light_range > 0.0 {
+            vec![crate::map_particle_lights::LightRenderer { layer: 0, renderer: 0, inputs: [0; 4], steepness: 1.0 }]
+        } else {
+            Vec::new()
+        };
+        let effect = Arc::new(ParticleEffect {
+            key: "synthetic/test.particles".into(),
+            bundle: PathBuf::new(),
+            duration: 1.0,
+            bounds: [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
+            records: Vec::new(),
+            geometry: Vec::new(),
+            textures: Vec::new(),
+            atlas_tiles: Vec::new(),
+            direct_pvm: None,
+        });
+        Arc::new(Self {
+            program,
+            plans: Vec::new(),
+            configs: Vec::new(),
+            ribbons: Vec::new(),
+            ribbon_uv: Vec::new(),
+            effect,
+            animated_mesh: None,
+            #[cfg(feature = "map-viewer")]
+            hammer_body112: None,
+            #[cfg(feature = "map-viewer")]
+            standard_bodies: None,
+            direct_pvm: true,
+            selfid: false,
+            pack_plans: Vec::new(),
+            light_renderers,
+            static_light_range: light_range,
+        })
+    }
+    pub(crate) fn max_live_light_range(&self, inst: &EffectInstance) -> f32 {
+        let mut max_range = self.static_light_range;
+        for r in &self.light_renderers {
+            let (Some(pool), Some(plan)) = (inst.pools.get(r.layer), self.plans.get(r.layer)) else { continue };
+            let ec = pool.ext_count;
+            let power_inp = &plan.inputs[r.inputs[2]];
+            let range_inp = &plan.inputs[r.inputs[3]];
+            for (pi, p) in pool.particles.iter().enumerate() {
+                if p.is_dead() {
+                    continue;
+                }
+                let ext = &pool.ext[pi * ec..(pi + 1) * ec];
+                let read_x = |inp: &d2r_particles::pvm::capture::InputPlan| -> f32 {
+                    let w = match (inp.slot.filter(|x| (*x as usize) < ec), inp.constant) {
+                        (Some(x), _) => ext[x as usize].l[0],
+                        (None, Some(c)) => c[0],
+                        _ => 0,
+                    };
+                    f32::from_bits(w)
+                };
+                let power = read_x(power_inp);
+                let range = read_x(range_inp);
+                if power.is_finite() && power > 0.0 && range.is_finite() && range > max_range {
+                    max_range = range;
+                }
+            }
+        }
+        max_range
     }
     pub fn load(extracted: &Path, effect: Arc<ParticleEffect>) -> Result<Self> {
         let (program, plans, configs, ribbons, direct_pvm) = if let Some(d) = &effect.direct_pvm {
@@ -275,6 +347,15 @@ impl NativeEffect {
                 Some(live_particles::RecordPackPlan::compile(c, plan, ext_count, selfid))
             })
             .collect();
+        let light_renderers = crate::map_particle_lights::light_renderers(&program, &plans).unwrap_or_default();
+        let static_light_range = light_renderers
+            .iter()
+            .filter_map(|r| {
+                let c = plans.get(r.layer)?.inputs.get(r.inputs[3])?.constant?;
+                let v = f32::from_bits(c[0]);
+                (v.is_finite() && v > 0.0).then_some(v)
+            })
+            .fold(0.0f32, f32::max);
         Ok(Self {
             program, plans, configs, ribbons, ribbon_uv, effect, animated_mesh,
             #[cfg(feature = "map-viewer")]
@@ -284,6 +365,8 @@ impl NativeEffect {
             direct_pvm,
             selfid,
             pack_plans,
+            light_renderers,
+            static_light_range,
         })
     }
     /// The input rows of live particle `pi` of `layer` (captureFrame words).
@@ -425,11 +508,59 @@ impl NativeEffect {
                 .filter(|(_, f)| f.sample[304..308] != [0; 4])
                 .collect());
         }
-        let mut out: Vec<(usize, usize, ParticleFrame)> = Vec::new();
+        let fast = live_particles::convert_fast_on();
+        if self.animated_mesh.is_none() && self.configs.len() == 1 && self.ribbons[0].is_none() && fast {
+            let rec = &self.effect.records[0];
+            let base_c = &self.configs[0];
+            let pool = &inst.pools[base_c.layer];
+            if let Some(Some(plan)) = self.pack_plans.first()
+                && plan.layer_ext_count == pool.ext_count
+            {
+                if allow_parallel && pool.particles.len() >= parallel_pack::PACK_PARALLEL_FROM {
+                    let ids: Vec<usize> = pool.particles.iter().enumerate().filter(|(_, p)| !p.is_dead()).map(|(i, _)| i).collect();
+                    if ids.len() >= parallel_pack::PACK_PARALLEL_FROM {
+                        return Ok(self
+                            .pack_indexed_non_ribbon_parallel(inst, 0, rec, base_c, &ids)?
+                            .into_iter()
+                            .filter(|(_, _, f)| f.sample[304..308] != [0; 4])
+                            .map(|(r, _, f)| (r, f))
+                            .collect());
+                    }
+                }
+                let has_atlas_file = rec.files.contains_key("atlas.d12");
+                let ec = pool.ext_count;
+                let mut out = Vec::new();
+                for (pi, p) in pool.particles.iter().enumerate() {
+                    if p.is_dead() {
+                        continue;
+                    }
+                    let ext = &pool.ext[pi * ec..(pi + 1) * ec];
+                    let Some(fr) = live_particles::pack_particle_frame(
+                        base_c,
+                        plan,
+                        ext,
+                        p.source_identity,
+                        p.self_id,
+                        p.parent_self_id,
+                        true,
+                    )? else {
+                        continue;
+                    };
+                    need(has_atlas_file == fr.side.contains_key("atlas.d12"), "live atlas sidecar layout")?;
+                    if fr.sample[304..308] != [0; 4] {
+                        out.push((0, fr));
+                    }
+                }
+                return Ok(out);
+            }
+        }
+        let mut out_mesh: Vec<(usize, usize, ParticleFrame)> = Vec::new();
+        let mut out_direct: Vec<(usize, ParticleFrame)> = Vec::new();
+        let has_mesh = self.animated_mesh.is_some();
         let mut ribbon: BTreeMap<(usize, u64), (Vec<Vec<InputRow>>, Vec<live_particles::RibbonSeg>)> = BTreeMap::new();
         let camera = inst.view_camera().map(|x| x as f64);
         let mut live_ids: Vec<Option<Vec<usize>>> = vec![None; inst.pools.len()];
-        let mut cached_rows: Vec<Option<Vec<Vec<InputRow>>>> = vec![None; inst.pools.len()];
+        let mut cached_rows: Vec<Option<Vec<Vec<InputRow>>>> = Vec::new();
 
         for (r, (((rec, base_c), mode), uv)) in self
             .effect
@@ -473,13 +604,23 @@ impl NativeEffect {
                             continue;
                         }
                         need(rec.files.contains_key("atlas.d12") == side.iter().any(|(n, _)| *n == "atlas.d12"), "live atlas sidecar layout")?;
-                        out.push((r, si, ParticleFrame { sample: sample[..].try_into().map_err(bad)?, side: side.into_iter().collect() }));
+                        let fr = ParticleFrame { sample: sample[..].try_into().map_err(bad)?, side: side.into_iter().collect() };
+                        if has_mesh {
+                            out_mesh.push((r, si, fr));
+                        } else {
+                            out_direct.push((r, fr));
+                        }
                     }
                 }
                 None => {
                     if allow_parallel && ids.len() >= parallel_pack::PACK_PARALLEL_FROM {
-                        out.extend(self.pack_indexed_non_ribbon_parallel(inst, r, rec, base_c, ids)?);
-                    } else if live_particles::convert_fast_on()
+                        let chunk = self.pack_indexed_non_ribbon_parallel(inst, r, rec, base_c, ids)?;
+                        if has_mesh {
+                            out_mesh.extend(chunk);
+                        } else {
+                            out_direct.extend(chunk.into_iter().filter(|(_, _, f)| f.sample[304..308] != [0; 4]).map(|(r, _, f)| (r, f)));
+                        }
+                    } else if fast
                         && let Some(Some(plan)) = self.pack_plans.get(r)
                         && plan.layer_ext_count == pool.ext_count
                     {
@@ -500,9 +641,16 @@ impl NativeEffect {
                                 continue;
                             };
                             need(has_atlas_file == fr.side.contains_key("atlas.d12"), "live atlas sidecar layout")?;
-                            out.push((r, slot_idx, fr));
+                            if has_mesh {
+                                out_mesh.push((r, slot_idx, fr));
+                            } else if fr.sample[304..308] != [0; 4] {
+                                out_direct.push((r, fr));
+                            }
                         }
                     } else {
+                        if cached_rows.is_empty() {
+                            cached_rows.resize_with(inst.pools.len(), || None);
+                        }
                         let layer_rows = cached_rows[base_c.layer].get_or_insert_with(|| {
                             ids.iter().map(|&pi| self.rows(inst, base_c.layer, pi)).collect()
                         });
@@ -514,20 +662,26 @@ impl NativeEffect {
                                 continue;
                             }
                             need(rec.files.contains_key("atlas.d12") == side.iter().any(|(n, _)| *n == "atlas.d12"), "live atlas sidecar layout")?;
-                            out.push((r, slot_idx, ParticleFrame { sample: sample[..].try_into().map_err(bad)?, side: side.into_iter().collect() }));
+                            let fr = ParticleFrame { sample: sample[..].try_into().map_err(bad)?, side: side.into_iter().collect() };
+                            if has_mesh {
+                                out_mesh.push((r, slot_idx, fr));
+                            } else {
+                                out_direct.push((r, fr));
+                            }
                         }
                     }
                 }
             }
         }
         if let Some(mesh) = &self.animated_mesh {
-            mesh.bind_indexed(inst, &mut out)?;
+            mesh.bind_indexed(inst, &mut out_mesh)?;
+            return Ok(out_mesh
+                .into_iter()
+                .filter(|(_, _, f)| f.sample[304..308] != [0; 4])
+                .map(|(r, _, f)| (r, f))
+                .collect());
         }
-        Ok(out
-            .into_iter()
-            .filter(|(_, _, f)| f.sample[304..308] != [0; 4])
-            .map(|(r, _, f)| (r, f))
-            .collect())
+        Ok(out_direct)
     }
 }
 /// One resident instance's native simulation.
@@ -552,6 +706,9 @@ pub struct NativeSim {
     /// perf trace (timing only): frame epoch of `trace_ns` and this frame's advance time.
     trace_epoch: u64,
     trace_ns: u64,
+    culled: bool,
+    frame_offset: usize,
+    active_light_range: f32,
 }
 /// The host view (row vectors, renderer world) as the `view.*` input of an effect placed at `world`.
 /// Map renderer view looks along +Z (LH), while PopcornFX `ViewInput::camera()` reads forward
@@ -679,10 +836,61 @@ pub const ADVANCE_WORKERS: usize = 8;
 /// Fewest instances worth spreading over workers (AUTHORED).
 pub const ADVANCE_PARALLEL_FROM: usize = 8;
 impl NativeSim {
-    /// The bound effect of this sim.
     pub(crate) fn effect(&self) -> &Arc<NativeEffect> { &self.effect }
-    /// The placement world (row vectors, effect space -> world).
     pub(crate) fn world(&self) -> &M4 { &self.world }
+    pub(crate) fn mark_culled(&mut self) {
+        self.culled = true;
+        self.current = None;
+    }
+    #[cfg(test)]
+    pub(crate) fn is_culled(&self) -> bool { self.culled }
+    #[cfg(test)]
+    pub(crate) fn frame_offset(&self) -> usize { self.frame_offset }
+    pub(crate) fn light_exempt_radius(&self) -> Option<f32> {
+        self.effect
+            .has_light_renderers()
+            .then(|| self.active_light_range.max(self.effect.static_light_range).max(LIGHT_EXEMPT_RADIUS))
+    }
+    fn effective_target_peek(&self, raw_frame: usize) -> usize {
+        raw_frame.saturating_sub(self.frame_offset)
+    }
+    fn incoming_view_camera(&self, eye: Option<[f32; 3]>, view: Option<M4>) -> [f32; 3] {
+        if self.game_view
+            && !self.source_scene_view
+            && let Some(v) = view
+        {
+            return host_view_input(&self.world, &v).camera().0;
+        }
+        if self.source_scene_view {
+            return self.inst.view_camera();
+        }
+        if let (Some(e), Some(w)) = (eye, self.world_inv.as_ref()) {
+            return std::array::from_fn(|j| e[0] * w[j] + e[1] * w[4 + j] + e[2] * w[8 + j] + w[12 + j]);
+        }
+        self.inst.view_camera()
+    }
+    fn needs_advance(&self, f: usize, eye: Option<[f32; 3]>, view: Option<M4>) -> bool {
+        if self.culled || (self.inst.frame as usize) <= self.effective_target_peek(f) {
+            return true;
+        }
+        if !self.effect.has_view_aligned_ribbon() {
+            return false;
+        }
+        let cam = self.incoming_view_camera(eye, view);
+        self.inst.view_camera() != cam || (self.current.is_some() && self.last_ribbon_camera != Some(cam))
+    }
+    fn resolve_reentry(&mut self, raw_frame: usize, reentry_cap: usize) -> usize {
+        if self.culled {
+            self.culled = false;
+            let nominal = raw_frame.saturating_sub(self.frame_offset);
+            let needed = nominal.saturating_add(1).saturating_sub(self.inst.frame as usize);
+            let cap = reentry_cap.max(1);
+            if needed > cap {
+                self.frame_offset = self.frame_offset.saturating_add(needed - cap);
+            }
+        }
+        raw_frame.saturating_sub(self.frame_offset)
+    }
     /// Steps this instance to simulation frame `f` (at most `catch_up` steps); the host eye
     /// `eye` (renderer world) sets the program's camera position first.
     fn advance_to(&mut self, f: usize, catch_up: usize, eye: Option<[f32; 3]>, view: Option<M4>) -> std::result::Result<(), String> {
@@ -699,6 +907,7 @@ impl NativeSim {
         view: Option<M4>,
         pool_run: Option<&(dyn Fn(usize, &(dyn Fn() + Sync)) + Sync)>,
     ) -> std::result::Result<(), String> {
+        let target_f = self.resolve_reentry(f, REENTRY_CATCH_UP);
         if let (Some(e), Some(w)) = (eye, self.world_inv.as_ref()) {
             self.inst.cfg.camera_position = std::array::from_fn(|j| e[0] * w[j] + e[1] * w[4 + j] + e[2] * w[8 + j] + w[12 + j]);
         }
@@ -713,7 +922,7 @@ impl NativeSim {
         let t = std::time::Instant::now();
         let mut stepped = 0;
         let mut err = None;
-        while (self.inst.frame as usize) <= f && stepped < catch_up {
+        while (self.inst.frame as usize) <= target_f && stepped < catch_up {
             let step_res = match (scene_view, pool_run) {
                 (Some(v), _) => self.inst.tick_with_source_scene_view(1.0 / 60.0, v),
                 (None, Some(pool)) => self.inst.tick_frame_with_pool(1.0 / 60.0, pool),
@@ -724,6 +933,9 @@ impl NativeSim {
                 break;
             }
             stepped += 1;
+        }
+        if stepped > 0 && self.effect.has_light_renderers() {
+            self.active_light_range = self.effect.max_live_light_range(&self.inst);
         }
         let ns = t.elapsed().as_nanos() as u64;
         self.tick_ms += ns as f64 / 1e6;
@@ -775,6 +987,9 @@ pub struct NativeSet {
     /// [`Self::advance_all`] may spread instances over worker threads
     /// (`D2R_PARTICLE_PARALLEL=0` at start = off).
     pub(crate) parallel: bool,
+    last_select_tick: Option<i64>,
+    advancing_streak: u8,
+    same_tick_reuse: bool,
 }
 /// A closing scene hands its effect programs and recordings to a thread that frees them. They are plain
 /// memory (bound programs, recorded frames, file bytes; no device object), and freeing the set of the character
@@ -855,7 +1070,7 @@ impl NativeSet {
             println!("906 nativeshare: {shared} of {} catalogue programs shared with the cast state's binding (D2R_NATIVE_SHARE=0: bound again)", effects.len());
         }
         let report = NativeReport { seed_source: "HOST POLICY root word = FNV-1a32(source#entity@x,z) (887r A.3); native child rule parentWord+RandomSeedModifier+111 (887r A.1)".into(), slot_rule: format!("{:?}", cfg.slot_rule), ..Default::default() };
-        Ok(Self { cfg, effects, sims: BTreeMap::new(), report, eye: None, view: None, parallel: std::env::var("D2R_PARTICLE_PARALLEL").map_or(true, |v| v != "0") })
+        Ok(Self { cfg, effects, sims: BTreeMap::new(), report, eye: None, view: None, parallel: std::env::var("D2R_PARTICLE_PARALLEL").map_or(true, |v| v != "0"), last_select_tick: None, advancing_streak: 0, same_tick_reuse: false })
     }
     /// Bind and register a lazily-loaded catalogue effect into `self.effects` if not already bound.
     pub fn ensure_registered(&mut self, key: &str, effect: Arc<ParticleEffect>) {
@@ -920,7 +1135,8 @@ impl NativeSet {
         };
         match made {
             Ok(inst) => {
-                self.sims.insert(instance.serial, NativeSim { inst, effect, world: instance.world, world_inv: inverse(&instance.world).ok(), source_scene_view, game_view, current: None, last_ribbon_camera: None, tick_ms: 0.0, trace_epoch: u64::MAX, trace_ns: 0 });
+                let active_light_range = effect.static_light_range;
+                self.sims.insert(instance.serial, NativeSim { inst, effect, world: instance.world, world_inv: inverse(&instance.world).ok(), source_scene_view, game_view, current: None, last_ribbon_camera: None, tick_ms: 0.0, trace_epoch: u64::MAX, trace_ns: 0, culled: false, frame_offset: 0, active_light_range });
                 self.report.started += 1;
                 self.report.max_active = self.report.max_active.max(self.sims.len());
             }
@@ -947,8 +1163,12 @@ impl NativeSet {
     pub fn set_view(&mut self, view: M4) {
         self.view = Some(view);
     }
-    /// Advance instance `serial` to simulation frame `f` (bounded catch-up). Called for every resident
-    /// instance each frame, visible or not: the simulation does not depend on visibility.
+    pub(crate) fn sim_light_exempt(&self, serial: u64, world: &M4, frustum: &Frustum) -> bool {
+        let Some(r) = self.sims.get(&serial).and_then(NativeSim::light_exempt_radius) else {
+            return false;
+        };
+        frustum.contains_point_radius([world[12], world[13], world[14]], r)
+    }
     pub fn advance(&mut self, serial: u64, f: usize) {
         let (catch_up, eye, view) = (self.cfg.catch_up, self.eye, self.view);
         let Some(sim) = self.sims.get_mut(&serial) else { return };
@@ -957,60 +1177,79 @@ impl NativeSet {
             self.sims.remove(&serial);
         }
     }
-    /// Advances every listed instance to its frame like
-    /// [`Self::advance`], on up to [`ADVANCE_WORKERS`] scoped threads when there are at least
-    /// [`ADVANCE_PARALLEL_FROM`] of them. Instances are independent (own program state, own
-    /// seed, own eye transform), so the order of the steps does not change any instance's state.
-    /// Errors are reported and the failed instances removed after the join, in serial order.
-    /// `D2R_PARTICLE_PARALLEL=0` steps them all on the calling thread (former behaviour; CPU test
-    /// `native_parallel_advance_equals_serial`).
     pub fn advance_all(&mut self, targets: &BTreeMap<u64, usize>) {
+        let sorted: Vec<(u64, usize)> = targets.iter().map(|(&s, &f)| (s, f)).collect();
+        self.advance_sorted(&sorted, false);
+    }
+    /// Advances sorted `(serial, target_frame)` pairs, optionally marking skipped sims culled.
+    pub(crate) fn advance_sorted(&mut self, targets: &[(u64, usize)], mark_skipped_culled: bool) {
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, ADVANCE_WORKERS);
-        let has_large = self.parallel
-            && workers > 1
-            && crate::workers::steal_on()
-            && d2r_particles::pvm::pvm_evolve_par_on()
-            && self.sims.iter().any(|(s, sim)| targets.contains_key(s) && sim.inst.has_large_parallel_layer());
-        let parallel = self.parallel && workers > 1 && (targets.len() >= ADVANCE_PARALLEL_FROM || has_large);
+        let (catch_up, eye, view) = (self.cfg.catch_up, self.eye, self.view);
+        let steal_on = crate::workers::steal_on();
+        let evolve_par_on = d2r_particles::pvm::pvm_evolve_par_on();
+        let can_large = self.parallel && workers > 1 && steal_on && evolve_par_on;
+        let mut small_raw: Vec<(u64, usize, &mut NativeSim)> = Vec::with_capacity(targets.len());
+        let mut large: Vec<(u64, usize, &mut NativeSim)> = Vec::new();
+        let mut ti = 0usize;
+        for (&serial, sim) in self.sims.iter_mut() {
+            while ti < targets.len() && targets[ti].0 < serial {
+                ti += 1;
+            }
+            if ti < targets.len() && targets[ti].0 == serial {
+                let f = targets[ti].1;
+                ti += 1;
+                if can_large && sim.inst.has_large_parallel_layer() {
+                    large.push((serial, f, sim));
+                } else {
+                    small_raw.push((serial, f, sim));
+                }
+            } else if mark_skipped_culled {
+                sim.mark_culled();
+            }
+        }
+        let has_large = !large.is_empty();
+        let parallel = self.parallel && workers > 1 && (small_raw.len() + large.len() >= ADVANCE_PARALLEL_FROM || has_large);
         if !parallel {
-            for (s, f) in targets {
-                self.advance(*s, *f);
+            let mut errors: Vec<(u64, String)> = Vec::new();
+            for (s, f, sim) in small_raw.into_iter().chain(large) {
+                if let Err(e) = sim.advance_to(f, catch_up, eye, view) {
+                    errors.push((s, e));
+                }
+            }
+            for (serial, e) in errors {
+                self.error(format!("#{serial}: {e}"));
+                self.sims.remove(&serial);
             }
             return;
         }
-        let (catch_up, eye, view) = (self.cfg.catch_up, self.eye, self.view);
         use crate::frame_trace::{Slot as TraceSlot, max as max};
-        // Claim-based sharing on the workers pool with revocation: the
-        // frame thread steps instances itself from a shared counter, pool threads that are scheduled in time take
-        // the next ones, and unstarted pool jobs are taken back when no instance is left. Same steps per instance
-        // (independent instances, errors sorted by serial below). `D2R_STEAL=0`: the former paths.
-        if crate::workers::steal_on() {
-            // Partition pure large instances (`rain.particles`, `snow.particles`, >=64 live particles)
-            // out of the outer `steal` loop so each gets uncontested intra-layer parallelism on `workers`
-            // (which holds a single global `busy` lock).
-            let mut small: Vec<std::sync::Mutex<Option<(u64, usize, &mut NativeSim)>>> = Vec::new();
-            let mut large: Vec<(u64, usize, &mut NativeSim)> = Vec::new();
-            for (serial, sim) in self.sims.iter_mut().filter(|(s, _)| targets.contains_key(s)) {
-                let f = targets[serial];
-                if has_large && sim.inst.has_large_parallel_layer() {
-                    large.push((*serial, f, sim));
-                } else {
-                    small.push(std::sync::Mutex::new(Some((*serial, f, sim))));
-                }
-            }
+        if steal_on {
             let errors = std::sync::Mutex::new(Vec::new());
-            if !small.is_empty() {
-                if small.len() >= ADVANCE_PARALLEL_FROM {
+            if !small_raw.is_empty() {
+                if small_raw.len() >= ADVANCE_PARALLEL_FROM {
+                    let n = workers.min(crate::workers::capacity() + 1).min(small_raw.len());
+                    let chunk_size = (small_raw.len() / (n * 8)).clamp(1, 8);
+                    let mut chunks: Vec<std::sync::Mutex<Option<Vec<(u64, usize, &mut NativeSim)>>>> =
+                        Vec::with_capacity(small_raw.len().div_ceil(chunk_size));
+                    let mut iter = small_raw.into_iter();
+                    loop {
+                        let batch: Vec<_> = iter.by_ref().take(chunk_size).collect();
+                        if batch.is_empty() {
+                            break;
+                        }
+                        chunks.push(std::sync::Mutex::new(Some(batch)));
+                    }
                     let next = std::sync::atomic::AtomicUsize::new(0);
-                    let n = workers.min(crate::workers::capacity() + 1).min(small.len());
                     let r = crate::workers::steal(n, &|| {
                         let t = std::time::Instant::now();
                         loop {
                             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(item) = small.get(i) else { break };
-                            let Some((s, f, sim)) = item.lock().unwrap_or_else(|p| p.into_inner()).take() else { continue };
-                            if let Err(e) = sim.advance_to(f, catch_up, eye, view) {
-                                errors.lock().unwrap_or_else(|p| p.into_inner()).push((s, e));
+                            let Some(item) = chunks.get(i) else { break };
+                            let Some(batch) = item.lock().unwrap_or_else(|p| p.into_inner()).take() else { continue };
+                            for (s, f, sim) in batch {
+                                if let Err(e) = sim.advance_to(f, catch_up, eye, view) {
+                                    errors.lock().unwrap_or_else(|p| p.into_inner()).push((s, e));
+                                }
                             }
                         }
                         max(TraceSlot::SelAdvWorkMaxNs, t.elapsed().as_nanos() as u64);
@@ -1023,11 +1262,9 @@ impl NativeSet {
                     }
                 } else {
                     let t = std::time::Instant::now();
-                    for item in &small {
-                        if let Some((s, f, sim)) = item.lock().unwrap_or_else(|p| p.into_inner()).take() {
-                            if let Err(e) = sim.advance_to(f, catch_up, eye, view) {
-                                errors.lock().unwrap_or_else(|p| p.into_inner()).push((s, e));
-                            }
+                    for (s, f, sim) in small_raw {
+                        if let Err(e) = sim.advance_to(f, catch_up, eye, view) {
+                            errors.lock().unwrap_or_else(|p| p.into_inner()).push((s, e));
                         }
                     }
                     max(TraceSlot::SelAdvWorkMaxNs, t.elapsed().as_nanos() as u64);
@@ -1048,7 +1285,6 @@ impl NativeSet {
                 }
                 max(TraceSlot::SelAdvWorkMaxNs, t.elapsed().as_nanos() as u64);
             }
-            drop(small);
             let mut errors = errors.into_inner().unwrap_or_else(|p| p.into_inner());
             errors.sort();
             for (serial, e) in errors {
@@ -1057,15 +1293,13 @@ impl NativeSet {
             }
             return;
         }
-        // Persistent pool threads (workers) instead of scoped threads
-        // spawned every frame, only with `D2R_ADVANCE_POOL=1` (default OFF: the spawn path). Same split, same results.
         let pooled = crate::workers::pool_on();
         let workers = if pooled { workers.min(crate::workers::capacity() + 1) } else { workers };
-        let n = workers.min(targets.len());
+        let total = small_raw.len() + large.len();
+        let n = workers.min(total).max(1);
         let mut parts: Vec<Vec<(u64, usize, &mut NativeSim)>> = (0..n).map(|_| Vec::new()).collect();
-        // Interleaved split (instance i to worker i % n), as cast step_all.
-        for (i, (serial, sim)) in self.sims.iter_mut().filter(|(s, _)| targets.contains_key(s)).enumerate() {
-            parts[i % n].push((*serial, targets[serial], sim));
+        for (i, entry) in small_raw.into_iter().chain(large).enumerate() {
+            parts[i % n].push(entry);
         }
         let errors: Vec<(u64, String)> = if pooled {
             let parts: Vec<std::sync::Mutex<Vec<(u64, usize, &mut NativeSim)>>> = parts.into_iter().map(std::sync::Mutex::new).collect();
@@ -1095,7 +1329,7 @@ impl NativeSet {
                 let handles: Vec<_> = parts
                     .map(|part| {
                         sc.spawn(move || {
-                            max(TraceSlot::SelAdvStartNs, t0.elapsed().as_nanos() as u64); // perf trace: spawn delay
+                            max(TraceSlot::SelAdvStartNs, t0.elapsed().as_nanos() as u64);
                             let t = std::time::Instant::now();
                             let e = part.into_iter().filter_map(|(s, f, sim)| sim.advance_to(f, catch_up, eye, view).err().map(|e| (s, e))).collect::<Vec<_>>();
                             max(TraceSlot::SelAdvWorkMaxNs, t.elapsed().as_nanos() as u64);
@@ -1121,12 +1355,17 @@ impl NativeSet {
             self.sims.remove(&serial);
         }
     }
-    /// Pre-package all visible instances whose cached frames were invalidated by a tick,
-    /// in parallel on `workers::steal` (`D2R_PARTICLE_PACKAGE_PARALLEL=0`: serial in `view_indexed`).
-    /// Large instances (`rain.particles`, 64+ live particles) are partitioned out of the outer `steal`
-    /// loop so their intra-instance `frames_indexed` / `frames_parallel` gets uncontested access
-    /// to `workers::steal` (which has a single global `busy` lock).
     pub fn package_visible(&mut self, visible: &[(u64, usize)]) {
+        if visible.windows(2).all(|w| w[0].0 < w[1].0) {
+            self.package_visible_sorted(visible);
+        } else {
+            let mut sorted = visible.to_vec();
+            sorted.sort_unstable_by_key(|&(s, _)| s);
+            sorted.dedup_by_key(|(s, _)| *s);
+            self.package_visible_sorted(&sorted);
+        }
+    }
+    pub(crate) fn package_visible_sorted(&mut self, visible: &[(u64, usize)]) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var("D2R_PARTICLE_PACKAGE_PARALLEL").map_or(true, |v| v.trim() != "0")) {
             return;
@@ -1134,17 +1373,27 @@ impl NativeSet {
         if !self.parallel || !crate::workers::steal_on() || visible.is_empty() {
             return;
         }
-        // First ensure any lagging visible sim (or view-aligned ribbon whose camera moved) has updated.
-        for &(serial, f) in visible {
-            if self.sims.get(&serial).is_some_and(|s| (s.inst.frame as usize) <= f || s.effect.has_view_aligned_ribbon()) {
-                self.advance(serial, f);
-            }
-        }
-        let wanted: std::collections::BTreeSet<u64> = visible.iter().map(|(s, _)| *s).collect();
-        let mut small: Vec<std::sync::Mutex<Option<(u64, &mut NativeSim)>>> = Vec::new();
+        let (catch_up, eye, view) = (self.cfg.catch_up, self.eye, self.view);
+        let mut small_raw: Vec<(u64, &mut NativeSim)> = Vec::new();
         let mut large: Vec<(u64, &mut NativeSim)> = Vec::new();
-        for (s, sim) in self.sims.iter_mut() {
-            if !wanted.contains(s) || sim.current.is_some() {
+        let mut adv_errors: Vec<(u64, String)> = Vec::new();
+        let mut vi = 0usize;
+        for (&serial, sim) in self.sims.iter_mut() {
+            while vi < visible.len() && visible[vi].0 < serial {
+                vi += 1;
+            }
+            if vi >= visible.len() || visible[vi].0 != serial {
+                continue;
+            }
+            let f = visible[vi].1;
+            vi += 1;
+            if sim.needs_advance(f, eye, view) {
+                if let Err(e) = sim.advance_to(f, catch_up, eye, view) {
+                    adv_errors.push((serial, e));
+                    continue;
+                }
+            }
+            if sim.current.is_some() {
                 continue;
             }
             let is_large = if sim.effect.direct_pvm {
@@ -1153,43 +1402,55 @@ impl NativeSet {
                 sim.effect.pack_parallel()
             };
             if is_large {
-                large.push((*s, sim));
+                large.push((serial, sim));
             } else {
-                small.push(std::sync::Mutex::new(Some((*s, sim))));
+                small_raw.push((serial, sim));
             }
         }
-        if small.len() < 4 && large.is_empty() {
+        if small_raw.len() < 4 && large.is_empty() && adv_errors.is_empty() {
             return;
         }
         let t2 = std::time::Instant::now();
-        let errors = std::sync::Mutex::new(Vec::new());
+        let errors = std::sync::Mutex::new(adv_errors);
         let mut panicked = false;
-        if small.len() >= 4 {
+        if small_raw.len() >= 4 {
             let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, ADVANCE_WORKERS);
-            let n = workers.min(crate::workers::capacity() + 1).min(small.len());
+            let n = workers.min(crate::workers::capacity() + 1).min(small_raw.len());
             if n >= 2 {
+                let chunk_size = (small_raw.len() / (n * 8)).clamp(1, 8);
+                let mut chunks: Vec<std::sync::Mutex<Option<Vec<(u64, &mut NativeSim)>>>> =
+                    Vec::with_capacity(small_raw.len().div_ceil(chunk_size));
+                let mut iter = small_raw.into_iter();
+                loop {
+                    let batch: Vec<_> = iter.by_ref().take(chunk_size).collect();
+                    if batch.is_empty() {
+                        break;
+                    }
+                    chunks.push(std::sync::Mutex::new(Some(batch)));
+                }
                 let next = std::sync::atomic::AtomicUsize::new(0);
                 let r = crate::workers::steal(n, &|| loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(item) = small.get(i) else { break };
-                    let Some((serial, sim)) = item.lock().unwrap_or_else(|p| p.into_inner()).take() else { continue };
-                    let res = if sim.effect.direct_pvm {
-                        sim.effect.frames_indexed_with(&sim.inst, false)
-                    } else {
-                        sim.effect.frames(&sim.inst).map(|v| v.into_iter().enumerate().collect())
-                    };
-                    match res {
-                        Ok(fr) => {
-                            sim.last_ribbon_camera = Some(sim.inst.view_camera());
-                            sim.current = Some(fr);
+                    let Some(item) = chunks.get(i) else { break };
+                    let Some(batch) = item.lock().unwrap_or_else(|p| p.into_inner()).take() else { continue };
+                    for (serial, sim) in batch {
+                        let res = if sim.effect.direct_pvm {
+                            sim.effect.frames_indexed_with(&sim.inst, false)
+                        } else {
+                            sim.effect.frames(&sim.inst).map(|v| v.into_iter().enumerate().collect())
+                        };
+                        match res {
+                            Ok(fr) => {
+                                sim.last_ribbon_camera = Some(sim.inst.view_camera());
+                                sim.current = Some(fr);
+                            }
+                            Err(e) => errors.lock().unwrap_or_else(|p| p.into_inner()).push((serial, e.to_string())),
                         }
-                        Err(e) => errors.lock().unwrap_or_else(|p| p.into_inner()).push((serial, e.to_string())),
                     }
                 });
                 panicked |= r.panicked;
             }
         }
-        drop(small);
         for (serial, sim) in large {
             let res = if sim.effect.direct_pvm {
                 sim.effect.frames_indexed(&sim.inst)
@@ -1217,72 +1478,130 @@ impl NativeSet {
         }
     }
 
-    /// Emit visible draws for instance `serial` directly into `out`, skipping redundant
-    /// `advance` work when `advance_all` + `package_visible` already produced frame `f`, and
-    /// avoiding intermediate `Vec<(usize, ParticleSource)>` allocations and disabled-frame clones.
-    pub(super) fn select_visible_into(
+    fn update_tick_reuse(&mut self, now: f64) {
+        let tick = (now * 60.0).floor() as i64;
+        if self.last_select_tick == Some(tick) {
+            self.advancing_streak = 0;
+            self.same_tick_reuse = true;
+        } else {
+            self.last_select_tick = Some(tick);
+            self.advancing_streak = self.advancing_streak.saturating_add(1);
+            if self.advancing_streak >= 16 {
+                self.same_tick_reuse = false;
+            }
+        }
+    }
+
+    /// Emit visible draws for sorted `(serial, age)` map instances in a single lockstep scan.
+    pub(super) fn emit_visible_into(
         &mut self,
-        serial: u64,
-        f: usize,
-        key: &str,
+        visible: &[(u64, usize)],
+        instances: &BTreeMap<u64, ParticleInstance>,
+        now: f64,
         out: &mut Vec<ParticleDraw>,
         stats: &mut ParticleFrameStats,
         hold_out: &mut u64,
-    ) -> bool {
-        let needs_advance = match self.sims.get(&serial) {
-            None => return false,
-            Some(sim) => (sim.inst.frame as usize) <= f || sim.current.is_none() || sim.effect.has_view_aligned_ribbon(),
-        };
-        if needs_advance {
-            self.advance(serial, f);
-        }
-        let Some(sim) = self.sims.get_mut(&serial) else { return false };
-        if crate::frame_trace::enabled() {
-            crate::frame_trace::add(crate::frame_trace::Slot::ParticleVisibleInstances, 1);
-            crate::frame_trace::add(crate::frame_trace::Slot::ParticleVisibleTickNs, std::mem::take(&mut sim.trace_ns));
-        }
-        let mut err = None;
-        if sim.current.is_none() {
-            let t2 = std::time::Instant::now();
-            let res = if sim.effect.direct_pvm {
-                sim.effect.frames_indexed(&sim.inst)
-            } else {
-                sim.effect.frames(&sim.inst).map(|v| v.into_iter().enumerate().collect())
-            };
-            match res {
-                Ok(fr) => {
-                    sim.last_ribbon_camera = Some(sim.inst.view_camera());
-                    sim.current = Some(fr);
-                }
-                Err(e) => err = Some(e.to_string()),
+    ) -> Vec<(u64, usize)> {
+        self.update_tick_reuse(now);
+        let reuse = self.same_tick_reuse;
+        let (catch_up, eye, view) = (self.cfg.catch_up, self.eye, self.view);
+        let trace_on = crate::frame_trace::enabled();
+        let mut unhandled = Vec::new();
+        let mut failed: Vec<(u64, String)> = Vec::new();
+        let mut vi = 0usize;
+        for (&serial, sim) in self.sims.iter_mut() {
+            while vi < visible.len() && visible[vi].0 < serial {
+                unhandled.push(visible[vi]);
+                vi += 1;
             }
-            self.report.package_ms_total += t2.elapsed().as_secs_f64() * 1e3;
-            crate::frame_trace::add_since(crate::frame_trace::Slot::ParticlePackageNs, t2);
+            if vi >= visible.len() || visible[vi].0 != serial {
+                continue;
+            }
+            let f = visible[vi].1;
+            vi += 1;
+            if sim.needs_advance(f, eye, view) {
+                if let Err(e) = sim.advance_to(f, catch_up, eye, view) {
+                    failed.push((serial, e));
+                    unhandled.push((serial, f));
+                    continue;
+                }
+            }
+            if trace_on {
+                crate::frame_trace::add(crate::frame_trace::Slot::ParticleVisibleInstances, 1);
+                crate::frame_trace::add(crate::frame_trace::Slot::ParticleVisibleTickNs, std::mem::take(&mut sim.trace_ns));
+            }
+            if sim.current.is_none() {
+                let t2 = std::time::Instant::now();
+                let res = if sim.effect.direct_pvm {
+                    sim.effect.frames_indexed(&sim.inst)
+                } else {
+                    sim.effect.frames(&sim.inst).map(|v| v.into_iter().enumerate().collect())
+                };
+                self.report.package_ms_total += t2.elapsed().as_secs_f64() * 1e3;
+                crate::frame_trace::add_since(crate::frame_trace::Slot::ParticlePackageNs, t2);
+                match res {
+                    Ok(fr) => {
+                        sim.last_ribbon_camera = Some(sim.inst.view_camera());
+                        sim.current = Some(fr);
+                    }
+                    Err(e) => {
+                        failed.push((serial, e.to_string()));
+                        unhandled.push((serial, f));
+                        continue;
+                    }
+                }
+            }
+            let target_f = sim.effective_target_peek(f);
+            let hold = (sim.inst.frame as usize) <= target_f;
+            if hold {
+                self.report.hold_draws += 1;
+            }
+            let key = instances.get(&serial).map_or("", |i| i.key.as_str());
+            if reuse {
+                let Some(frames) = sim.current.as_ref() else {
+                    unhandled.push((serial, f));
+                    continue;
+                };
+                out.reserve(frames.len());
+                for (r, frame) in frames {
+                    if hold {
+                        stats.tail_hold_draws += 1;
+                        *hold_out += 1;
+                    }
+                    plane_lit::diag(key, *r, "select", || format!("live alive {:?} hold {hold} f {f}", &frame.sample[304..308]));
+                    if frame.sample[304..308] != [0; 4] {
+                        stats.live_draws += 1;
+                        out.push(ParticleDraw { instance: serial, record: *r, frame: f, data: Some(frame.clone()) });
+                    }
+                }
+            } else {
+                let Some(frames) = sim.current.take() else {
+                    unhandled.push((serial, f));
+                    continue;
+                };
+                out.reserve(frames.len());
+                for (r, frame) in frames {
+                    if hold {
+                        stats.tail_hold_draws += 1;
+                        *hold_out += 1;
+                    }
+                    plane_lit::diag(key, r, "select", || format!("live alive {:?} hold {hold} f {f}", &frame.sample[304..308]));
+                    if frame.sample[304..308] != [0; 4] {
+                        stats.live_draws += 1;
+                        out.push(ParticleDraw { instance: serial, record: r, frame: f, data: Some(frame) });
+                    }
+                }
+            }
         }
-        if let Some(e) = err {
+        while vi < visible.len() {
+            unhandled.push(visible[vi]);
+            vi += 1;
+        }
+        for (serial, e) in failed {
             self.error(format!("#{serial}: {e}"));
             self.sims.remove(&serial);
-            return false;
         }
-        let have = sim.inst.frame as usize;
-        let hold = have <= f;
-        if hold {
-            self.report.hold_draws += 1;
-        }
-        let Some(frames) = sim.current.as_ref() else { return false };
-        out.reserve(frames.len());
-        for (r, frame) in frames {
-            if hold {
-                stats.tail_hold_draws += 1;
-                *hold_out += 1;
-            }
-            plane_lit::diag(key, *r, "select", || format!("live alive {:?} hold {hold} f {f}", &frame.sample[304..308]));
-            if frame.sample[304..308] != [0; 4] {
-                stats.live_draws += 1;
-                out.push(ParticleDraw { instance: serial, record: *r, frame: f, data: Some(frame.clone()) });
-            }
-        }
-        true
+        unhandled
     }
 
     /// Advance (if needed) and package instance `serial` at simulation frame `f` with dynamic
@@ -1291,7 +1610,6 @@ impl NativeSet {
         self.advance(serial, f);
         let sim = self.sims.get_mut(&serial)?;
         if crate::frame_trace::enabled() {
-            // perf trace: this drawn instance's advance time of the frame (the rest is culled).
             crate::frame_trace::add(crate::frame_trace::Slot::ParticleVisibleInstances, 1);
             crate::frame_trace::add(crate::frame_trace::Slot::ParticleVisibleTickNs, std::mem::take(&mut sim.trace_ns));
         }
@@ -1311,6 +1629,7 @@ impl NativeSet {
                 Err(e) => err = Some(e.to_string()),
             }
         }
+        let target_f = sim.effective_target_peek(f);
         let have = sim.inst.frame as usize;
         let current = sim.current.clone();
         self.report.package_ms_total += t2.elapsed().as_secs_f64() * 1e3;
@@ -1320,7 +1639,7 @@ impl NativeSet {
             self.sims.remove(&serial);
             return None;
         }
-        let hold = have <= f;
+        let hold = have <= target_f;
         if hold {
             self.report.hold_draws += 1;
         }
@@ -1616,5 +1935,146 @@ mod tests {
         }
         assert!(runs[0].iter().map(Vec::len).sum::<usize>() > 0);
         assert_eq!(runs[0], runs[1], "parallel advance draws the serial bytes");
+    }
+
+    #[test]
+    fn offscreen_tick_cull_light_exemption_and_bounded_reentry() {
+        let mk_sim = |effect: Arc<NativeEffect>, pos: [f32; 3]| -> NativeSim {
+            let inst = EffectInstance::new(effect.program.clone(), InstanceConfig::default()).unwrap();
+            let mut world = ident();
+            world[12] = pos[0];
+            world[13] = pos[1];
+            world[14] = pos[2];
+            let active_light_range = effect.static_light_range;
+            NativeSim {
+                effect,
+                inst,
+                current: None,
+                world,
+                world_inv: inverse(&world).ok(),
+                source_scene_view: false,
+                game_view: false,
+                last_ribbon_camera: None,
+                tick_ms: 0.0,
+                trace_epoch: 0,
+                trace_ns: 0,
+                culled: false,
+                frame_offset: 0,
+                active_light_range,
+            }
+        };
+
+        let ortho_vp: M4 = [
+            1.0 / 50.0, 0.0, 0.0, 0.0,
+            0.0, 1.0 / 50.0, 0.0, 0.0,
+            0.0, 0.0, 1.0 / 100.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let frustum = super::super::Frustum::from_vp(&ortho_vp);
+
+        let plain = NativeEffect::synthetic(0.0);
+        let lit = NativeEffect::synthetic(LIGHT_EXEMPT_RADIUS);
+        let mut set = NativeSet {
+            cfg: NativeConfig::new(Path::new(".")),
+            effects: BTreeMap::new(),
+            sims: BTreeMap::new(),
+            report: NativeReport::default(),
+            eye: None,
+            view: None,
+            parallel: false,
+            last_select_tick: None,
+            advancing_streak: 0,
+            same_tick_reuse: false,
+        };
+        set.sims.insert(1, mk_sim(plain.clone(), [0.0, 0.0, 50.0]));
+        set.sims.insert(2, mk_sim(plain, [200.0, 0.0, 50.0]));
+        set.sims.insert(3, mk_sim(lit.clone(), [95.0, 0.0, 50.0]));
+        set.sims.insert(4, mk_sim(lit, [250.0, 0.0, 50.0]));
+
+        assert!(!set.sim_light_exempt(1, set.sims[&1].world(), &frustum));
+        assert!(!set.sim_light_exempt(2, set.sims[&2].world(), &frustum));
+        assert!(set.sim_light_exempt(3, set.sims[&3].world(), &frustum));
+        assert!(!set.sim_light_exempt(4, set.sims[&4].world(), &frustum));
+
+        for f in 0..10 {
+            set.advance_sorted(&[(1, f), (3, f)], true);
+        }
+        assert_eq!(set.sims[&1].inst.frame, 10);
+        assert!(!set.sims[&1].is_culled());
+        assert_eq!(set.sims[&2].inst.frame, 0);
+        assert!(set.sims[&2].is_culled());
+        assert_eq!(set.sims[&3].inst.frame, 10);
+        assert!(!set.sims[&3].is_culled());
+        assert_eq!(set.sims[&4].inst.frame, 0);
+        assert!(set.sims[&4].is_culled());
+
+        // Instance 2 re-enters view at frame 600 after 10 seconds culled: catch-up is bounded to REENTRY_CATCH_UP ticks.
+        set.advance_sorted(&[(1, 600), (2, 600), (3, 600)], true);
+        assert!(!set.sims[&2].is_culled());
+        assert_eq!(set.sims[&2].inst.frame, REENTRY_CATCH_UP as u64);
+        assert_eq!(set.sims[&2].frame_offset(), 601 - REENTRY_CATCH_UP);
+
+        // Next frame advances by exactly 1 tick.
+        set.advance_sorted(&[(1, 601), (2, 601), (3, 601)], true);
+        assert_eq!(set.sims[&2].inst.frame, (REENTRY_CATCH_UP + 1) as u64);
+    }
+
+    #[test]
+    fn tick_reuse_hysteresis_and_ribbon_camera_advance_check() {
+        let mut set = NativeSet {
+            cfg: NativeConfig::new(Path::new(".")),
+            effects: BTreeMap::new(),
+            sims: BTreeMap::new(),
+            report: NativeReport::default(),
+            eye: None,
+            view: None,
+            parallel: false,
+            last_select_tick: None,
+            advancing_streak: 0,
+            same_tick_reuse: false,
+        };
+
+        // Enter reuse mode on a repeated 60 Hz tick, then stay in reuse across 15 advancing ticks (61-119 FPS).
+        set.update_tick_reuse(0.0);
+        assert!(!set.same_tick_reuse);
+        set.update_tick_reuse(0.008);
+        assert!(set.same_tick_reuse);
+        for tick in 1..=15 {
+            set.update_tick_reuse(tick as f64 / 60.0 + 0.001);
+            assert!(set.same_tick_reuse, "must stay in reuse at advancing streak {tick}");
+        }
+        set.update_tick_reuse(16.0 / 60.0 + 0.001);
+        assert!(!set.same_tick_reuse, "drops back to move mode after 16 advancing ticks");
+
+        let mut ribbon_eff = NativeEffect::synthetic(0.0);
+        Arc::get_mut(&mut ribbon_eff).unwrap().ribbons = vec![Some(0)];
+        let inst = EffectInstance::new(ribbon_eff.program.clone(), InstanceConfig::default()).unwrap();
+        let world = ident();
+        let mut sim = NativeSim {
+            effect: ribbon_eff,
+            inst,
+            current: None,
+            world,
+            world_inv: inverse(&world).ok(),
+            source_scene_view: false,
+            game_view: false,
+            last_ribbon_camera: None,
+            tick_ms: 0.0,
+            trace_epoch: 0,
+            trace_ns: 0,
+            culled: false,
+            frame_offset: 0,
+            active_light_range: 0.0,
+        };
+
+        // After advance_to syncs camera and invalidates `current`, needs_advance is false (no redundant advance_to).
+        sim.advance_to(0, 8, Some([10.0, 20.0, 30.0]), None).unwrap();
+        assert!(!sim.needs_advance(0, Some([10.0, 20.0, 30.0]), None));
+
+        // Simulate packaging at the synced camera, then moving the camera without calling advance_sorted first.
+        sim.current = Some(Vec::new());
+        sim.last_ribbon_camera = Some(sim.inst.view_camera());
+        assert!(!sim.needs_advance(0, Some([10.0, 20.0, 30.0]), None));
+        assert!(sim.needs_advance(0, Some([11.0, 20.0, 30.0]), None));
     }
 }

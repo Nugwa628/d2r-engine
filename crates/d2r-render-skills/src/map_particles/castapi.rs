@@ -951,6 +951,10 @@ pub trait EffectMotion: Send + Sync {
     fn ground_y(&self) -> Option<f32> {
         None
     }
+    /// True when this motion is stationary or externally updated with no stateful `advance_to` or self-ending lifecycle.
+    fn tick_cull_safe(&self) -> bool {
+        false
+    }
 }
 
 /// Straight flight along `dir` at `speed` world/s up to `range_s`, then at rest (the basic missile, pSrvDoFunc 1).
@@ -981,6 +985,9 @@ impl EffectMotion for Fixed {
     }
     fn speed_at(&self, _t: f32) -> f32 {
         0.0
+    }
+    fn tick_cull_safe(&self) -> bool {
+        true
     }
 }
 

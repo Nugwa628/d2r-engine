@@ -766,6 +766,9 @@ impl crate::map_particles::castapi::EffectMotion for ItemFxFollow {
     fn rotation_at(&self, _t: f32) -> Option<[f32; 4]> {
         Some(self.now().1)
     }
+    fn tick_cull_safe(&self) -> bool {
+        true
+    }
 }
 
 /// Ambient actor effects (`ObjectEffectDefinitionComponent` and `VfxDefinitionComponent`)
@@ -1007,6 +1010,9 @@ impl crate::map_particles::castapi::EffectMotion for ActorAmbientFxFollow {
     }
     fn object_context(&self) -> bool {
         self.object_context
+    }
+    fn tick_cull_safe(&self) -> bool {
+        true
     }
     fn frames(&self, _t: f32, frames: &mut [crate::map_particles::ParticleFrame]) {
         self.attach_meshes(frames.iter_mut().enumerate());

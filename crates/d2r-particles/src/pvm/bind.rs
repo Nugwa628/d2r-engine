@@ -1115,6 +1115,21 @@ impl EffectProgram {
             model,
         }
     }
+
+    /// Empty bound program with zero layers for unit tests and synthetic host instances.
+    pub fn empty() -> Self {
+        EffectProgram {
+            layers: Vec::new(),
+            routes: Vec::new(),
+            child_rsm: None,
+            max_tick_delta: Ok(None),
+            max_tick_count: Ok(None),
+            unresolved_functions: Vec::new(),
+            reference_stubs: Vec::new(),
+            probe_host_functions: Vec::new(),
+            model: Model { version: (0, 0, 0), revision: 0, objects: Vec::new() },
+        }
+    }
 }
 
 #[cfg(test)]

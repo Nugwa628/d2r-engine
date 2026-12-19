@@ -123,6 +123,9 @@ impl EffectMotion for Follow {
     fn warps_with_player(&self) -> bool {
         true
     }
+    fn tick_cull_safe(&self) -> bool {
+        true
+    }
 }
 
 struct Attached {

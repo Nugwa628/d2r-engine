@@ -36,6 +36,10 @@ impl EffectMotion for FollowOverlay {
     fn aura_turn(&self) -> Option<crate::map_particles::aura_turn::AuraTag> {
         self.aura
     }
+
+    fn tick_cull_safe(&self) -> bool {
+        true
+    }
 }
 
 /// aura-turn 1212: the turn unit of a staged owner (unit type, server id).

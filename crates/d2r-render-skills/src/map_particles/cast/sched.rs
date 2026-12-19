@@ -45,6 +45,15 @@ pub(super) fn targets_cache_on() -> bool {
     *ON.get_or_init(|| std::env::var("D2R_EXT_TARGETS_CACHE").map_or(true, |v| v.trim() != "0"))
 }
 
+pub(crate) fn cast_tick_cull_for(v: Option<&str>) -> bool {
+    v.map(str::trim) != Some("0")
+}
+
+pub(super) fn cast_tick_cull_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cast_tick_cull_for(std::env::var("D2R_CAST_TICK_CULL").ok().as_deref()))
+}
+
 /// The claim key of an instance from the wall time of its last ticking step: an instance without one (new) first,
 /// then the longest step, so the long steps do not start last and stretch the join.
 pub(super) fn claim_key(step_ns: u64) -> u64 {

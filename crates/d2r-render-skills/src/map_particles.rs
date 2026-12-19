@@ -1196,19 +1196,74 @@ fn cull_world_bounds(b: &[f32; 6], w: &M4) -> [f32; 6] {
     }
     o
 }
-/// Clip-space frustum test of a world AABB under a precomputed `view * projection` matrix
-/// (row vectors, D3D depth 0..1). True when not provably outside one clip plane.
-pub(crate) fn visible_vp(b: &[f32; 6], vp: &M4) -> bool {
-    let mut out = [0u32; 6];
-    for c in 0..8 {
-        let p = [b[if c & 1 == 0 { 0 } else { 3 }], b[if c & 2 == 0 { 1 } else { 4 }], b[if c & 4 == 0 { 2 } else { 5 }], 1.];
-        let h: [f32; 4] = std::array::from_fn(|j| p[0] * vp[j] + p[1] * vp[4 + j] + p[2] * vp[8 + j] + p[3] * vp[12 + j]);
-        let tests = [h[0] < -h[3], h[0] > h[3], h[1] < -h[3], h[1] > h[3], h[2] < 0., h[2] > h[3]];
-        for (k, t) in tests.iter().enumerate() {
-            out[k] += *t as u32;
-        }
+pub const TICK_CULL_ENV: &str = "D2R_PARTICLE_TICK_CULL";
+pub const TICK_CULL_MARGIN: f32 = 8.0;
+
+pub(crate) fn tick_cull_for(v: Option<&str>) -> bool {
+    v.map(str::trim) != Some("0")
+}
+
+pub fn tick_cull_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| tick_cull_for(std::env::var(TICK_CULL_ENV).ok().as_deref()))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Frustum {
+    planes: [[f32; 4]; 6],
+    abs_sums: [f32; 6],
+}
+
+impl Frustum {
+    pub(crate) fn from_vp(vp: &M4) -> Self {
+        let planes = [
+            [vp[0] + vp[3], vp[4] + vp[7], vp[8] + vp[11], vp[12] + vp[15]],
+            [vp[3] - vp[0], vp[7] - vp[4], vp[11] - vp[8], vp[15] - vp[12]],
+            [vp[1] + vp[3], vp[5] + vp[7], vp[9] + vp[11], vp[13] + vp[15]],
+            [vp[3] - vp[1], vp[7] - vp[5], vp[11] - vp[9], vp[15] - vp[13]],
+            [vp[2], vp[6], vp[10], vp[14]],
+            [vp[3] - vp[2], vp[7] - vp[6], vp[11] - vp[10], vp[15] - vp[14]],
+        ];
+        let abs_sums = planes.map(|p| p[0].abs() + p[1].abs() + p[2].abs());
+        Self { planes, abs_sums }
     }
-    !out.iter().any(|n| *n == 8)
+
+    #[inline]
+    pub(crate) fn contains_aabb(&self, b: &[f32; 6]) -> bool {
+        self.contains_aabb_expanded(b, 0.0)
+    }
+
+    #[inline]
+    pub(crate) fn contains_aabb_expanded(&self, b: &[f32; 6], margin: f32) -> bool {
+        let (x0, x1) = if b[0] <= b[3] { (b[0], b[3]) } else { (b[3], b[0]) };
+        let (y0, y1) = if b[1] <= b[4] { (b[1], b[4]) } else { (b[4], b[1]) };
+        let (z0, z1) = if b[2] <= b[5] { (b[2], b[5]) } else { (b[5], b[2]) };
+        for i in 0..6 {
+            let p = self.planes[i];
+            let px = if p[0] >= 0.0 { x1 } else { x0 };
+            let py = if p[1] >= 0.0 { y1 } else { y0 };
+            let pz = if p[2] >= 0.0 { z1 } else { z0 };
+            if p[0] * px + p[1] * py + p[2] * pz + p[3] + margin * self.abs_sums[i] < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    pub(crate) fn contains_point_radius(&self, pos: [f32; 3], radius: f32) -> bool {
+        for i in 0..6 {
+            let p = self.planes[i];
+            if p[0] * pos[0] + p[1] * pos[1] + p[2] * pos[2] + p[3] + radius * self.abs_sums[i] < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub(crate) fn visible_vp(b: &[f32; 6], vp: &M4) -> bool {
+    Frustum::from_vp(vp).contains_aabb(b)
 }
 /// Clip-space frustum test of a world AABB under `view * projection` (row vectors,
 /// D3D depth 0..1). True when not provably outside one clip plane.
@@ -1371,15 +1426,17 @@ pub struct ParticleStreamer {
     pub skulls: Vec<skull::SkullDraw>,
     /// Played Sorceress casts (`cast::attach`).
     pub casts: Vec<cast::CastFx>,
-    /// Live skull flights (`attach_skulls_live`); None = recorded 168 frames.
     pub skulls_live: Option<live_skull::LiveSkulls>,
+    vis_map_scratch: Vec<(u64, usize)>,
+    tick_targets_scratch: Vec<(u64, usize)>,
+    last_draw_count: usize,
 }
 impl ParticleStreamer {
     pub fn new(catalogue: Arc<Catalogue>, placements: BTreeMap<WindowKey, Vec<VfxPlacement>>) -> Result<Self> {
         for p in placements.values().flatten() {
             need(catalogue.effects.contains_key(&p.effect_key()), "placement without loaded original effect")?;
         }
-        Ok(Self { catalogue, placements, instances: BTreeMap::new(), by_window: BTreeMap::new(), bench: bench_placements::Trace::requested(), serial: 0, #[cfg(test)] live: None, owners: BTreeMap::new(), native: None, orbs: None, orbs_run: true, diablo: None, skulls: Vec::new(), casts: Vec::new(), skulls_live: None, #[cfg(feature = "map-viewer")] footprints: Default::default() })
+        Ok(Self { catalogue, placements, instances: BTreeMap::new(), by_window: BTreeMap::new(), bench: bench_placements::Trace::requested(), serial: 0, #[cfg(test)] live: None, owners: BTreeMap::new(), native: None, orbs: None, orbs_run: true, diablo: None, skulls: Vec::new(), casts: Vec::new(), skulls_live: None, #[cfg(feature = "map-viewer")] footprints: Default::default(), vis_map_scratch: Vec::new(), tick_targets_scratch: Vec::new(), last_draw_count: 0 })
     }
     /// Add object-attached effects (objects-domain hook, `object_effects`).
     pub fn add_objects(&mut self, objects: Vec<ObjectEffect>) -> Result<()> {
@@ -1608,98 +1665,68 @@ impl ParticleStreamer {
     /// Tick resident map programs even when the live window cannot present.
     pub fn advance_placements(&mut self, now: f64) {
         if let Some(n) = self.native.as_mut() {
-            let targets: BTreeMap<u64, usize> = self.instances.values().filter(|i| i.serial < experience_orbs::ORB_SERIAL_BASE).map(|i| (i.serial, placement_frame(now, i.spawned))).collect();
-            n.advance_all(&targets);
+            let mut targets = std::mem::take(&mut self.tick_targets_scratch);
+            targets.clear();
+            for (&serial, i) in self.instances.range(..experience_orbs::ORB_SERIAL_BASE) {
+                targets.push((serial, placement_frame(now, i.spawned)));
+            }
+            n.advance_sorted(&targets, false);
+            self.tick_targets_scratch = targets;
         }
     }
     /// Visible draws at scene time `now` (60 Hz simulation frames since spawn).
     pub fn select(&mut self, now: f64, view: &M4, projection: &M4, stats: &mut ParticleFrameStats) -> Vec<ParticleDraw> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.last_draw_count);
         let mut hold = 0u64;
         #[cfg(test)]
         let mut pending = 0u64;
-        // 878d: view.* camera of the native programs = the host camera eye (row-vector view: eye = inverse(view) row 3).
         if let (Some(n), Ok(iv)) = (self.native.as_mut(), inverse(view)) {
             n.set_eye([iv[12], iv[13], iv[14]]);
             n.set_view(*view);
         }
-        // Every resident map instance is advanced first, in parallel
-        // (native_particles `advance_all`; independent instances, same frames); the loop below then finds
-        // each one at its frame and only culls and packages (`view` keeps its own advance call, so a
-        // bounded catch-up steps exactly as before: once for culled, twice for drawn instances).
-        use crate::frame_trace::{Slot as TraceSlot, add_since as lap}; // Select splits (timing only)
-        let trace_start = std::time::Instant::now();
-        self.advance_placements(now);
-        lap(TraceSlot::SelAdvanceNs, trace_start);
+        use crate::frame_trace::{Slot as TraceSlot, add_since as lap};
         let trace_start = std::time::Instant::now();
         let vp = mat(view, projection);
-        // 904: dynamic orb instances are drawn only by the orb block below (never from recordings).
-        let mut vis_map: Vec<(u64, usize)> = Vec::new();
-        for i in self.instances.values().filter(|i| i.serial < experience_orbs::ORB_SERIAL_BASE) {
-            if !visible_vp(&i.world_bounds, &vp) {
-                stats.culled_instances += 1;
+        let frustum = Frustum::from_vp(&vp);
+        let tick_cull = tick_cull_on();
+        let mut vis_map = std::mem::take(&mut self.vis_map_scratch);
+        let mut tick_targets = std::mem::take(&mut self.tick_targets_scratch);
+        vis_map.clear();
+        tick_targets.clear();
+        for (&serial, i) in self.instances.range(..experience_orbs::ORB_SERIAL_BASE) {
+            if frustum.contains_aabb(&i.world_bounds) {
+                stats.visible_instances += 1;
+                let age = placement_frame(now, i.spawned);
+                vis_map.push((serial, age));
+                tick_targets.push((serial, age));
                 continue;
             }
-            stats.visible_instances += 1;
-            vis_map.push((i.serial, placement_frame(now, i.spawned)));
+            stats.culled_instances += 1;
+            if !tick_cull
+                || frustum.contains_aabb_expanded(&i.world_bounds, TICK_CULL_MARGIN)
+                || self.native.as_ref().is_some_and(|n| n.sim_light_exempt(serial, &i.world, &frustum))
+            {
+                tick_targets.push((serial, placement_frame(now, i.spawned)));
+            }
         }
         if let Some(n) = self.native.as_mut() {
-            n.package_visible(&vis_map);
+            n.advance_sorted(&tick_targets, tick_cull);
         }
-        for (serial, age) in vis_map {
-            let i = &self.instances[&serial];
-            if let Some(n) = self.native.as_mut() {
-                if n.select_visible_into(i.serial, age, &i.key, &mut out, stats, &mut hold) {
-                    continue;
-                }
+        self.tick_targets_scratch = tick_targets;
+        lap(TraceSlot::SelAdvanceNs, trace_start);
+        let trace_start = std::time::Instant::now();
+        if let Some(n) = self.native.as_mut() {
+            n.package_visible_sorted(&vis_map);
+            let unhandled = n.emit_visible_into(&vis_map, &self.instances, now, &mut out, stats, &mut hold);
+            for (serial, age) in unhandled {
+                self.emit_non_native_draw(serial, age, &mut out, stats, &mut hold, #[cfg(test)] &mut pending);
             }
-            let effect = &self.catalogue.effects[&i.key];
-            #[cfg(test)]
-            if let Some((sources, f)) = self.live.as_ref().and_then(|l| l.sims.get(&i.serial)).map(|sim| {
-                let f = age + sim.prewarm;
-                (sim.view(f, effect.records.len()).into_iter().enumerate().collect::<Vec<_>>(), f)
-            }) {
-                for (r, src) in sources {
-                    match src {
-                        live_particles::ParticleSource::Recorded(frame) => {
-                            if frame < f {
-                                stats.tail_hold_draws += 1;
-                                hold += 1;
-                            }
-                            if effect.records[r].enabled(frame) {
-                                out.push(ParticleDraw { instance: i.serial, record: r, frame, data: None });
-                            }
-                        }
-                        live_particles::ParticleSource::Live { frame, hold: h } => {
-                            if h {
-                                stats.tail_hold_draws += 1;
-                                hold += 1;
-                            }
-                            plane_lit::diag(&i.key, r, "select", || format!("live alive {:?} hold {h} f {f}", &frame.sample[304..308]));
-                            if frame.sample[304..308] != [0; 4] {
-                                stats.live_draws += 1;
-                                out.push(ParticleDraw { instance: i.serial, record: r, frame: f, data: Some(frame) });
-                            }
-                        }
-                        live_particles::ParticleSource::Pending => {
-                            stats.pending_draws += 1;
-                            pending += 1;
-                        }
-                    }
-                }
-                continue;
-            }
-            for (r, rec) in effect.records.iter().enumerate() {
-                let n = rec.available();
-                let frame = age.min(n - 1);
-                if age >= n {
-                    stats.tail_hold_draws += 1;
-                }
-                if rec.enabled(frame) {
-                    out.push(ParticleDraw { instance: i.serial, record: r, frame, data: None });
-                }
+        } else {
+            for &(serial, age) in &vis_map {
+                self.emit_non_native_draw(serial, age, &mut out, stats, &mut hold, #[cfg(test)] &mut pending);
             }
         }
+        self.vis_map_scratch = vis_map;
         lap(TraceSlot::SelMapNs, trace_start);
         let trace_start = std::time::Instant::now();
         if let Some(orbs) = &mut self.orbs {
@@ -1711,11 +1738,11 @@ impl ParticleStreamer {
         }
         // Draw the most recently simulated orb state, including between world ticks.
         if let Some(o) = self.orbs.as_mut().filter(|_| self.orbs_run) {
-            self.instances.retain(|s, _| *s < experience_orbs::ORB_SERIAL_BASE);
+            let _ = self.instances.split_off(&experience_orbs::ORB_SERIAL_BASE);
             for (inst, recs) in o.draws(&self.catalogue) {
                 let serial = inst.serial;
                 let f = o.set.get(serial - experience_orbs::ORB_SERIAL_BASE).map(|i| i.frame as usize).unwrap_or(0);
-                let vis = visible_vp(&inst.world_bounds, &vp);
+                let vis = frustum.contains_aabb(&inst.world_bounds);
                 self.instances.insert(serial, inst);
                 if !vis {
                     stats.culled_instances += 1;
@@ -1741,7 +1768,7 @@ impl ParticleStreamer {
             for (inst, recs) in d.draws(&self.catalogue) {
                 let serial = inst.serial;
                 let f = d.frame_of((serial - diablo::DIABLO_SERIAL_BASE) as usize);
-                let vis = visible_vp(&inst.world_bounds, &vp);
+                let vis = frustum.contains_aabb(&inst.world_bounds);
                 self.instances.insert(serial, inst);
                 if !vis {
                     stats.culled_instances += 1;
@@ -1764,7 +1791,7 @@ impl ParticleStreamer {
         if !self.casts.is_empty()
             || self.instances.range(cast::CAST_SERIAL_BASE..cast::CAST_SERIAL_BASE << 1).next().is_some()
             || crate::map_monster_missile::pending()
-            || crate::classfx::throw::pending() // A queued potion throw
+            || crate::classfx::throw::pending()
             || crate::classfx::rabies_ticker_pending()
             || crate::classfx::war_cry_presentation::pending()
             || crate::classfx::ring_presentation::pending()
@@ -1772,7 +1799,7 @@ impl ParticleStreamer {
             || castapi::modelmissile::has_pending_or_active()
             || cast::druid_ticker_pending()
         {
-            cast::select(self, cast_now, view, projection, stats, &mut out);
+            cast::select(self, cast_now, view, projection, &frustum, stats, &mut out);
         } else if let Some(actor) = crate::classfx::spirit_aura_overlay::queued_oak_actor() {
             cast::run_tickers(&mut self.casts, cast_now, Some(actor));
         }
@@ -1790,11 +1817,72 @@ impl ParticleStreamer {
         #[cfg(not(test))]
         let _ = hold;
         stats.draws = out.len();
+        self.last_draw_count = out.len();
         if let Some(trace) = &mut self.bench {
             trace.selected(crate::timeline::frame(), now, &self.instances, self.native.as_ref(), (view, projection), &out);
         }
         vfx::note_frame(out.len());
         out
+    }
+
+    fn emit_non_native_draw(
+        &self,
+        serial: u64,
+        age: usize,
+        out: &mut Vec<ParticleDraw>,
+        stats: &mut ParticleFrameStats,
+        hold: &mut u64,
+        #[cfg(test)] pending: &mut u64,
+    ) {
+        let i = &self.instances[&serial];
+        let effect = &self.catalogue.effects[&i.key];
+        #[cfg(test)]
+        if let Some((sources, f)) = self.live.as_ref().and_then(|l| l.sims.get(&i.serial)).map(|sim| {
+            let f = age + sim.prewarm;
+            (sim.view(f, effect.records.len()).into_iter().enumerate().collect::<Vec<_>>(), f)
+        }) {
+            for (r, src) in sources {
+                match src {
+                    live_particles::ParticleSource::Recorded(frame) => {
+                        if frame < f {
+                            stats.tail_hold_draws += 1;
+                            *hold += 1;
+                        }
+                        if effect.records[r].enabled(frame) {
+                            out.push(ParticleDraw { instance: i.serial, record: r, frame, data: None });
+                        }
+                    }
+                    live_particles::ParticleSource::Live { frame, hold: h } => {
+                        if h {
+                            stats.tail_hold_draws += 1;
+                            *hold += 1;
+                        }
+                        plane_lit::diag(&i.key, r, "select", || format!("live alive {:?} hold {h} f {f}", &frame.sample[304..308]));
+                        if frame.sample[304..308] != [0; 4] {
+                            stats.live_draws += 1;
+                            out.push(ParticleDraw { instance: i.serial, record: r, frame: f, data: Some(frame) });
+                        }
+                    }
+                    live_particles::ParticleSource::Pending => {
+                        stats.pending_draws += 1;
+                        *pending += 1;
+                    }
+                }
+            }
+            return;
+        }
+        #[cfg(not(test))]
+        let _ = hold;
+        for (r, rec) in effect.records.iter().enumerate() {
+            let n = rec.available();
+            let frame = age.min(n - 1);
+            if age >= n {
+                stats.tail_hold_draws += 1;
+            }
+            if rec.enabled(frame) {
+                out.push(ParticleDraw { instance: i.serial, record: r, frame, data: None });
+            }
+        }
     }
 }
 
@@ -2217,6 +2305,63 @@ mod normal_bend_tests {
         assert_eq!(floats::<1>(&cb_hard[..], 1280 + 84).unwrap()[0], 0.);
         assert_eq!(floats::<4>(&cb_hard[..], 2560).unwrap(), [0.; 4]);
         assert_eq!(floats::<3>(&cb_hard[..], 1536 + 53 * 16).unwrap(), [0.; 3]);
+    }
+    #[test]
+    fn frustum_cull_margin_and_gate() {
+        assert!(tick_cull_for(None));
+        assert!(tick_cull_for(Some("1")));
+        assert!(!tick_cull_for(Some("0")));
+        assert!(!tick_cull_for(Some(" 0 ")));
+
+        let ortho_vp: M4 = [
+            1.0 / 50.0, 0.0, 0.0, 0.0,
+            0.0, 1.0 / 50.0, 0.0, 0.0,
+            0.0, 0.0, 1.0 / 100.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let frustum = Frustum::from_vp(&ortho_vp);
+        let visible_box = [-5.0, -5.0, 10.0, 5.0, 5.0, 20.0];
+        let edge_box = [52.0, -5.0, 10.0, 56.0, 5.0, 20.0];
+        let far_box = [80.0, -5.0, 10.0, 84.0, 5.0, 20.0];
+        assert!(frustum.contains_aabb(&visible_box));
+        assert!(!frustum.contains_aabb(&edge_box));
+        assert!(frustum.contains_aabb_expanded(&edge_box, TICK_CULL_MARGIN));
+        assert!(!frustum.contains_aabb_expanded(&far_box, TICK_CULL_MARGIN));
+        assert!(frustum.contains_point_radius([100.0, 0.0, 50.0], 64.0));
+        assert!(!frustum.contains_point_radius([140.0, 0.0, 50.0], 64.0));
+
+        let view = gameplay_view();
+        let proj: M4 = [
+            1.0 / 1.777, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 500.0 / 499.0, 1.0,
+            0.0, 0.0, -500.0 / 499.0, 0.0,
+        ];
+        let vp = mat(&view, &proj);
+        let persp = Frustum::from_vp(&vp);
+        let corners_visible = |b: &[f32; 6]| -> bool {
+            let mut m = [true; 6];
+            for c in 0..8 {
+                let p = [b[if c & 1 == 0 { 0 } else { 3 }], b[if c & 2 == 0 { 1 } else { 4 }], b[if c & 4 == 0 { 2 } else { 5 }]];
+                let q = |j: usize| p[0] * vp[j] + p[1] * vp[4 + j] + p[2] * vp[8 + j] + vp[12 + j];
+                let (x, y, z, w) = (q(0), q(1), q(2), q(3));
+                m[0] &= x < -w;
+                m[1] &= x > w;
+                m[2] &= y < -w;
+                m[3] &= y > w;
+                m[4] &= z < 0.0;
+                m[5] &= z > w;
+            }
+            !m.iter().any(|&outside| outside)
+        };
+        for box_i in [
+            [-5.0, -5.0, -5.0, 5.0, 5.0, 5.0],
+            [2440.0, -5.0, 360.0, 2460.0, 5.0, 380.0],
+            [5000.0, 0.0, 5000.0, 5010.0, 10.0, 5010.0],
+            [-500.0, -50.0, -500.0, -490.0, -40.0, -490.0],
+        ] {
+            assert_eq!(persp.contains_aabb(&box_i), corners_visible(&box_i), "{box_i:?}");
+        }
     }
 }
 

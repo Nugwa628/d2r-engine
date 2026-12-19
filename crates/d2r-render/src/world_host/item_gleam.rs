@@ -109,6 +109,9 @@ impl crate::map_particles::castapi::EffectMotion for GleamOwner {
     fn rotation_at(&self, _t: f32) -> Option<[f32; 4]> {
         Some([0., 0., 0., 1.])
     }
+    fn tick_cull_safe(&self) -> bool {
+        true
+    }
 }
 
 /// `items` = this frame's placed ground items (`GroundItemActors::placed_points`), `now` = world
