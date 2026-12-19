@@ -69,6 +69,35 @@ impl ModelDecals {
     }
 }
 
+/// Base light-grid upload decision for `ModelDecals::grid` before `Decals::stage`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BaseUploadPlan {
+    SkipForDecals,
+    Upload { fresh: bool },
+}
+
+/// Skips base upload when decals will overwrite the grid this frame; otherwise consumes `dirty`.
+pub fn plan_base_upload(dirty: &mut bool, decals_pending: bool) -> BaseUploadPlan {
+    if decals_pending {
+        BaseUploadPlan::SkipForDecals
+    } else {
+        BaseUploadPlan::Upload { fresh: std::mem::take(dirty) }
+    }
+}
+
+/// Reconciles `dirty` after `Decals::stage`, returning true when a skipped base upload must run as fallback.
+pub fn finish_decal_stage(dirty: &mut bool, plan: BaseUploadPlan, decals_staged: bool) -> bool {
+    if decals_staged {
+        *dirty = true;
+        false
+    } else if plan == BaseUploadPlan::SkipForDecals {
+        *dirty = false;
+        true
+    } else {
+        false
+    }
+}
+
 /// The decal gate a decal receiver window's draws read (PS CB2[20].x bit 16, written into the per-draw root 16 copy by
 /// `StandardWindow::set_decal_bit`): on only for decal receiver windows in frames with packed decals, and
 /// `D2R_DECAL_BANK16` applies as on the terrain. GPU A/B 1 found that the frame bank's root 16 ([`bank`]) is not
@@ -189,5 +218,46 @@ mod tests {
             assert!(!bit(window, active), "window {window} active {active}");
         }
         assert_eq!(bit(true, true), dr::bank_bit());
+    }
+
+    #[test]
+    fn base_upload_skips_dead_writes_and_falls_back_when_decals_fail_or_vanish() {
+        let mut dirty = true;
+
+        let p0 = plan_base_upload(&mut dirty, true);
+        assert_eq!(p0, BaseUploadPlan::SkipForDecals);
+        assert!(!finish_decal_stage(&mut dirty, p0, true));
+        assert!(dirty);
+
+        for _ in 0..5 {
+            let p = plan_base_upload(&mut dirty, true);
+            assert_eq!(p, BaseUploadPlan::SkipForDecals);
+            assert!(!finish_decal_stage(&mut dirty, p, true));
+            assert!(dirty);
+        }
+
+        let p_off = plan_base_upload(&mut dirty, false);
+        assert_eq!(p_off, BaseUploadPlan::Upload { fresh: true });
+        assert!(!dirty);
+        assert!(!finish_decal_stage(&mut dirty, p_off, false));
+        assert!(!dirty);
+
+        let p_steady_off = plan_base_upload(&mut dirty, false);
+        assert_eq!(p_steady_off, BaseUploadPlan::Upload { fresh: false });
+        assert!(!finish_decal_stage(&mut dirty, p_steady_off, false));
+
+        let p_fail = plan_base_upload(&mut dirty, true);
+        assert_eq!(p_fail, BaseUploadPlan::SkipForDecals);
+        assert!(finish_decal_stage(&mut dirty, p_fail, false));
+        assert!(!dirty);
+
+        let p_re_on = plan_base_upload(&mut dirty, true);
+        assert_eq!(p_re_on, BaseUploadPlan::SkipForDecals);
+        assert!(!finish_decal_stage(&mut dirty, p_re_on, true));
+        assert!(dirty);
+        let p_fail_dirty = plan_base_upload(&mut dirty, true);
+        assert_eq!(p_fail_dirty, BaseUploadPlan::SkipForDecals);
+        assert!(finish_decal_stage(&mut dirty, p_fail_dirty, false));
+        assert!(!dirty);
     }
 }

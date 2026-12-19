@@ -2045,6 +2045,7 @@ impl Scene {
         println!("906 terrainring (AUTHORED host limit): terrain bank ring {} windows per frame (GPU window cap {}, floor {TERRAIN_RING_MIN}, ceiling {TERRAIN_RING_MAX}); drawn nearest-first from the eye", ring.capacity(), args.gpu_windows);
         let mut standard_pipeline = standard_pipeline_result?; // 919: naga-IR route on both backends
         standard_pipeline.use_samplers(t::original_samplers(device, &sampler_descs));
+        standard_pipeline.lights = pipeline.lights.clone();
         if receiver_start.is_none() {
             // The in-world windows bind this pipeline (no prop receiver): its fade rows.
             crate::prop_receiver::install_ghost(device, &mut standard_pipeline, crate::standard_translate::StandardVariant::Typed);
@@ -2151,7 +2152,12 @@ impl Scene {
         // is a labelled diagnostic override. A translator refusal leaves the run without grass, named.
         let grass_dom = match grass_domain_result.unwrap_or_else(|| gr::GrassDomain::new(device, &args.root, &args.grass_wgsl, [crate::world_host::extent::scene_ext()[0], crate::world_host::extent::scene_ext()[1]])) {
             // The grass lighting PS reads the shared shadow array (t39/s6); D2R_GRASS_SHADOW=0 off.
-            Ok(g) => Some(Arc::new(g.with_shadow_receiver(&shadow_targets))),
+            Ok(mut g) => {
+                if let Err(e) = g.draw.use_light_buffers(pipeline.lights.clone()) {
+                    eprintln!("viewer: grass kept private light buffers ({e})");
+                }
+                Some(Arc::new(g.with_shadow_receiver(&shadow_targets)))
+            }
             Err(e) => {
                 eprintln!("viewer: GRASS OFF: {e}");
                 None
@@ -4546,13 +4552,13 @@ impl Scene {
             }
         }
         let grid = self.light_sources.pack(&f.view)?;
-        if let Some(d) = &mut self.decals { d.collect(mp::cast::clock(now), f); }
+        if let Some(d) = &mut self.decals { d.collect(mp::cast::clock(now), f, &unjittered_projection); }
         // Preset DecalDefinitionComponent decals (D2R_PRESET_DECALS=0 off).
         if let (Some(d), Some(g)) = (&mut self.decals, &self.generated)
             && !crate::grass_probe::on("nodecals")
         {
             let presets: Vec<_> = g.scene.piece_decals().collect();
-            d.collect_presets(&presets, f);
+            d.collect_presets(&presets, f, &unjittered_projection);
         }
         envlap!("light pack, decals");
         let mut decal_grid = None;
@@ -4560,26 +4566,31 @@ impl Scene {
         if let Some(fs) = &self.foliage_shared {
             fs.check_light_grid(&grid.count, &grid.grid, &grid.data)?;
         }
-        // The model decal grid takes the shared grid; every row after a decal frame.
-        let model_fresh = self.model_decals.as_mut().map(|m| std::mem::take(&mut m.dirty));
+        let decals_pending = self.decals.as_ref().is_some_and(|d| d.has_pending_records());
+        let model_plan = self.model_decals.as_mut().map(|m| crate::model_decals::plan_base_upload(&mut m.dirty, decals_pending));
+        let mut model_base_written = false;
         if crate::map_lights::tiles() {
             // The scene passes and the lit particles read per-tile lists
             // (CB10[13].zw = 32, 20 from the setter); D2R_PARTICLE_TILES=0 keeps the particles' one cell.
             let planes = super::submit::tile_planes() && !super::submit::ab_off("planes", frame);
             let data = (self.light_bytes.as_ref() != Some(&grid)).then_some(grid.data.as_slice());
-            let mut sets = vec![(self.pipeline.lights.each_ref(), false), (self.standard_pipeline.lights.each_ref(), false)];
-            if let (Some(m), Some(fresh)) = (&self.model_decals, model_fresh) {
-                sets.push((m.grid.each_ref(), fresh));
+            let mut sets = Vec::with_capacity(5);
+            crate::map_lights::push_unique_light_set(&mut sets, self.pipeline.lights.each_ref(), false);
+            crate::map_lights::push_unique_light_set(&mut sets, self.standard_pipeline.lights.each_ref(), false);
+            if let (Some(m), Some(crate::model_decals::BaseUploadPlan::Upload { fresh })) = (&self.model_decals, model_plan) {
+                crate::map_lights::push_unique_light_set(&mut sets, m.grid.each_ref(), fresh);
             }
             if let Some(gd) = &self.grass_dom {
-                sets.push((gd.draw.light_buffers(), false));
+                crate::map_lights::push_unique_light_set(&mut sets, gd.draw.light_buffers(), false);
             }
-            if super::submit::particle_tiles() {
-                sets.extend(self.p_gpu.light_buffers());
+            if super::submit::particle_tiles()
+                && let Some((bufs, fresh)) = self.p_gpu.light_buffers()
+            {
+                crate::map_lights::push_unique_light_set(&mut sets, bufs, fresh);
             }
             if crate::map_lights::light_tile_scratch_on() {
                 let mut next = self.light_tiles_next.take().unwrap_or_else(crate::map_lights::TiledLights::empty);
-                crate::map_lights::tile_into(&grid, &self.light_sources.points, &f.view, &f.projection, [f.width, f.height], planes, &mut self.light_tile_scratch, &mut next)?;
+                crate::map_lights::tile_into(&grid, &self.light_sources.points, &f.view, &unjittered_projection, [f.width, f.height], planes, &mut self.light_tile_scratch, &mut next)?;
                 if crate::map_lights::light_tile_batch_on() {
                     let old = self.light_tiles.as_ref();
                     let diff = crate::map_lights::diff_tiled(&next, old);
@@ -4589,6 +4600,9 @@ impl Scene {
                         for (s, fresh) in sets {
                             if !(changed || fresh) {
                                 continue;
+                            }
+                            if self.model_decals.as_ref().is_some_and(|m| m.grid.each_ref() == s) {
+                                model_base_written = true;
                             }
                             let [rows, bytes] = if fresh {
                                 let fd = fresh_diff.get_or_insert_with(|| crate::map_lights::diff_tiled(&next, None));
@@ -4613,6 +4627,9 @@ impl Scene {
                             if !(changed || fresh) {
                                 continue;
                             }
+                            if self.model_decals.as_ref().is_some_and(|m| m.grid.each_ref() == s) {
+                                model_base_written = true;
+                            }
                             let (old, data) = if fresh { (None, Some(grid.data.as_slice())) } else { (old, data) };
                             let [rows, bytes] = crate::map_lights::write_tiled(&queue, s, &next, old, data)?;
                             self.light_tile_writes[1] += rows as u64;
@@ -4626,13 +4643,16 @@ impl Scene {
                     }
                 }
             } else {
-                let tiled = crate::map_lights::tile_lights(&grid, &self.light_sources.points, &f.view, &f.projection, [f.width, f.height], planes)?;
+                let tiled = crate::map_lights::tile_lights(&grid, &self.light_sources.points, &f.view, &unjittered_projection, [f.width, f.height], planes)?;
                 let changed = data.is_some() || self.light_tiles.as_ref() != Some(&tiled);
                 if changed || sets.iter().any(|s| s.1) {
                     let old = self.light_tiles.as_ref();
                     for (s, fresh) in sets {
                         if !(changed || fresh) {
                             continue;
+                        }
+                        if self.model_decals.as_ref().is_some_and(|m| m.grid.each_ref() == s) {
+                            model_base_written = true;
                         }
                         // A consumer's first frame takes every row and the records, whatever the others hold.
                         let (old, data) = if fresh { (None, Some(grid.data.as_slice())) } else { (old, data) };
@@ -4650,17 +4670,32 @@ impl Scene {
                 println!("perf TILES frame {}: {} point lights, at most {} in a tile, {:.2} per tile on average (one cell: {} for every pixel); since the last line: {frames} frames wrote lights, {rows} changed tile rows, {bytes} list bytes (all consumers)", self.light_points, grid.points(), t.max_points, t.sum_points as f32 / crate::map_lights::TILE_COUNT as f32, grid.points());
             }
             self.light_bytes = Some(grid);
-        } else if self.light_bytes.as_ref() != Some(&grid) || model_fresh == Some(true) {
-            t::write_light_buffers(&queue, &self.pipeline.lights, &grid.count, &grid.grid, &grid.data)?;
-            t::write_light_buffers(&queue, &self.standard_pipeline.lights, &grid.count, &grid.grid, &grid.data)?;
-            if let Some(m) = &self.model_decals {
-                t::write_light_buffers(&queue, &m.grid, &grid.count, &grid.grid, &grid.data)?;
+        } else {
+            let changed = self.light_bytes.as_ref() != Some(&grid);
+            let mut sets = Vec::with_capacity(4);
+            crate::map_lights::push_unique_light_set(&mut sets, self.pipeline.lights.each_ref(), false);
+            crate::map_lights::push_unique_light_set(&mut sets, self.standard_pipeline.lights.each_ref(), false);
+            if let (Some(m), Some(crate::model_decals::BaseUploadPlan::Upload { fresh })) = (&self.model_decals, model_plan) {
+                crate::map_lights::push_unique_light_set(&mut sets, m.grid.each_ref(), fresh);
             }
-            // 922 (as map-traversal): the grass lighting PS reads the same shared grid (player unit light).
             if let Some(gd) = &self.grass_dom {
-                gd.draw.write_light_grid(&queue, &grid.count, &grid.grid, &grid.data)?;
+                crate::map_lights::push_unique_light_set(&mut sets, gd.draw.light_buffers(), false);
             }
-            self.light_bytes = Some(grid);
+            for (s, fresh) in sets {
+                if !(changed || fresh) {
+                    continue;
+                }
+                if self.model_decals.as_ref().is_some_and(|m| m.grid.each_ref() == s) {
+                    model_base_written = true;
+                }
+                t::write_light_buffers(&queue, &[s[0].clone(), s[1].clone(), s[2].clone()], &grid.count, &grid.grid, &grid.data)?;
+            }
+            if changed {
+                self.light_bytes = Some(grid);
+            }
+        }
+        if model_base_written && let Some(d) = &mut self.decals {
+            d.invalidate_grid_cache();
         }
         envlap!("light buffers");
         let envsplit_slice = &envsplit[..envsplit_len];
@@ -4787,7 +4822,7 @@ impl Scene {
                 }
                 let decals_active = *decal_grid.get_or_insert_with(|| self.decals.as_mut().is_some_and(|d|
                     d.stage(&device, &queue, light.as_ref().map(|_| &self.shadow_targets), self.light_bytes.as_ref().expect("uploaded light grid"),
-                        &self.light_sources, f, frame)));
+                        &self.light_sources, f, &unjittered_projection, frame)));
                 let off = match (bank, &light) {
                     (Some(mut b), Some(l)) => {
                         l.receiver.patch_terrain_bank(&mut b)?;
@@ -4823,9 +4858,23 @@ impl Scene {
                 drawn.push((k.clone(), off));
             }
         }
-        // The model decal grid now holds this frame's decal-carrying form.
-        if decal_grid == Some(true) && let Some(m) = self.model_decals.as_mut() {
-            m.dirty = true;
+        if let (Some(m), Some(plan)) = (self.model_decals.as_mut(), model_plan)
+            && crate::model_decals::finish_decal_stage(&mut m.dirty, plan, decal_grid == Some(true))
+            && let Some(base) = self.light_bytes.as_ref()
+        {
+            if crate::map_lights::tiles() {
+                if let Some(tiled) = self.light_tiles.as_ref() {
+                    let fd = crate::map_lights::diff_tiled(tiled, None);
+                    let [rows, bytes] = crate::map_lights::write_tiled_with_diff(&queue, m.grid.each_ref(), tiled, &fd, Some(base.data.as_slice()))?;
+                    self.light_tile_writes[1] += rows as u64;
+                    self.light_tile_writes[2] += bytes as u64;
+                }
+            } else {
+                t::write_light_buffers(&queue, &m.grid, &base.count, &base.grid, &base.data)?;
+            }
+            if let Some(d) = &mut self.decals {
+                d.invalidate_grid_cache();
+            }
         }
         let model_decals_active = decal_grid == Some(true) && self.model_decals.is_some()
             && !crate::grass_probe::on("nomodeldecals");

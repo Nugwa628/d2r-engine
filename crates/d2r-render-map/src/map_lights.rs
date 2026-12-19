@@ -1499,6 +1499,15 @@ pub fn diff_tiled(new: &TiledLights, old: Option<&TiledLights>) -> TileDiff {
     TileDiff { count_changed, runs, changed_rows, total_bytes }
 }
 
+/// Appends a `(t4, t5, t8)` consumer set if not already present, merging `fresh` when shared.
+pub fn push_unique_light_set<T: PartialEq>(sets: &mut Vec<([T; 3], bool)>, buffers: [T; 3], fresh: bool) {
+    if let Some(existing) = sets.iter_mut().find(|(b, _)| *b == buffers) {
+        existing.1 |= fresh;
+    } else {
+        sets.push((buffers, fresh));
+    }
+}
+
 /// Writes `new` into one consumer's light buffers using a precomputed [`TileDiff`].
 pub fn write_tiled_with_diff(queue: &wgpu::Queue, buffers: [&wgpu::Buffer; 3], new: &TiledLights, diff: &TileDiff, data: Option<&[u8]>) -> Result<[u32; 2]> {
     need(buffers[0].size() >= TILED_T4_BYTES && buffers[1].size() >= TILED_T5_BYTES, "light buffers sized for the tiled grid")?;
@@ -2711,6 +2720,68 @@ mod tests {
             assert_eq!(diff.changed_rows, 0, "frame {frame}: expected 0 changed t5 tile rows");
             assert_eq!(diff.total_bytes, 0, "frame {frame}: expected 0 t5 upload bytes");
             assert!(diff.is_empty(), "frame {frame}: expected empty tile diff");
+        }
+    }
+
+    #[test]
+    fn push_unique_light_set_deduplicates_and_merges_fresh() {
+        let mut sets = Vec::new();
+        push_unique_light_set(&mut sets, [1u32, 2, 3], false);
+        push_unique_light_set(&mut sets, [1, 2, 3], false);
+        push_unique_light_set(&mut sets, [4, 5, 6], false);
+        push_unique_light_set(&mut sets, [1, 2, 3], true);
+        push_unique_light_set(&mut sets, [7, 8, 9], true);
+        assert_eq!(sets, vec![([1, 2, 3], true), ([4, 5, 6], false), ([7, 8, 9], true)]);
+    }
+
+    #[test]
+    fn unjittered_projection_avoids_jitter_tile_churn_while_covering_jittered_samples() {
+        let extent = [1600u32, 900u32];
+        let id = ident();
+        let tile_w = extent[0] as f32 / TILES[0] as f32;
+        let border_px = 5.0 * tile_w;
+        let half_span_px = 100.0f32;
+        let center_px = border_px + half_span_px + TILE_PAD_PX;
+        let ndc_x = center_px / extent[0] as f32 * 2.0 - 1.0;
+        let range = half_span_px / (extent[0] as f32 * 0.5) / 1.001;
+        let mut pt = light([ndc_x, 0.0, 0.0], 1);
+        pt.record[28..32].copy_from_slice(&range.to_le_bytes());
+        let pts = [pt];
+        let one = pack(&pts, None, &id).unwrap();
+
+        let jitter_proj = |dx_px: f32, dy_px: f32| -> [f32; 16] {
+            let mut p = id;
+            p[12] = dx_px * 2.0 / extent[0] as f32;
+            p[13] = -dy_px * 2.0 / extent[1] as f32;
+            p
+        };
+        let p_a = jitter_proj(-0.25, 0.25);
+        let p_b = jitter_proj(0.25, -0.25);
+
+        let mut scratch = TileScratch::default();
+        let mut t_a = TiledLights::empty();
+        let mut t_b = TiledLights::empty();
+        tile_into(&one, &pts, &id, &p_a, extent, false, &mut scratch, &mut t_a).unwrap();
+        tile_into(&one, &pts, &id, &p_b, extent, false, &mut scratch, &mut t_b).unwrap();
+        assert!(!diff_tiled(&t_b, Some(&t_a)).is_empty(), "alternating SMAA jitter churns boundary tiles");
+
+        let mut u_a = TiledLights::empty();
+        let mut u_b = TiledLights::empty();
+        tile_into(&one, &pts, &id, &id, extent, true, &mut scratch, &mut u_a).unwrap();
+        tile_into(&one, &pts, &id, &id, extent, true, &mut scratch, &mut u_b).unwrap();
+        let u_diff = diff_tiled(&u_b, Some(&u_a));
+        assert!(u_diff.is_empty() && u_diff.changed_rows == 0 && u_diff.total_bytes == 0);
+
+        for p_j in [&p_a, &p_b] {
+            for sign in [-1.0f32, 0.0, 1.0] {
+                let px_ndc = ndc_x + sign * range + p_j[12];
+                let py_ndc = p_j[13];
+                let sx = (px_ndc * 0.5 + 0.5) * extent[0] as f32;
+                let sy = (0.5 - py_ndc * 0.5) * extent[1] as f32;
+                let tx = ((sx / tile_w) as usize).min(TILES[0] as usize - 1);
+                let ty = ((sy / (extent[1] as f32 / TILES[1] as f32)) as usize).min(TILES[1] as usize - 1);
+                assert!(tile_point_entries(&u_a, ty * TILES[0] as usize + tx).contains(&0));
+            }
         }
     }
 }

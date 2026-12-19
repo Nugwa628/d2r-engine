@@ -184,35 +184,53 @@ impl FrameDecals {
     pub fn records(&self) -> &[[u8; 112]] { &self.records }
 }
 
-/// Prepend decal rows to an existing one-cell grid (including cinematic spotlights).
-/// Model and foliage consumers keep the original grid. Caller chooses one-cell or
-/// replicated/tiled publication to match its CB10 tile dimensions.
-pub fn prepend(base: &ml::LightGrid, decals: &[[u8; 112]]) -> crate::Result<ml::LightGrid> {
+/// Prepend decal rows into `out` reusing its backing buffers.
+pub fn prepend_into(base: &ml::LightGrid, decals: &[[u8; 112]], out: &mut ml::LightGrid) -> crate::Result<()> {
     let word = u32::from_le_bytes(base.count);
     let entries = ((word >> 6) & 0x3ff) + ((word >> 16) & 255) + (word >> 24);
     let n = decals.len();
     crate::need(word & 63 == 0 && n <= 63 && n + entries as usize <= 256 && base.grid.len() == ml::GRID_BYTES,
         "terrain decal prefix fits the source light grid")?;
-    if n == 0 { return Ok(base.clone()); }
-    let mut grid = vec![0; ml::GRID_BYTES];
-    for (i, chunk) in grid.chunks_exact_mut(4).take(n).enumerate() {
+    out.count = (word | n as u32).to_le_bytes();
+    if out.grid.len() != ml::GRID_BYTES {
+        out.grid.resize(ml::GRID_BYTES, 0);
+    }
+    if n == 0 {
+        out.grid.copy_from_slice(&base.grid);
+        out.data.clear();
+        out.data.extend_from_slice(&base.data);
+        return Ok(());
+    }
+    out.grid.fill(0);
+    for (i, chunk) in out.grid.chunks_exact_mut(4).take(n).enumerate() {
         chunk.copy_from_slice(&(7 * i as u32).to_le_bytes());
     }
-    for (dst, src) in grid[n*4..].chunks_exact_mut(4).zip(base.grid.chunks_exact(4)).take(entries as usize) {
+    for (dst, src) in out.grid[n * 4..].chunks_exact_mut(4).zip(base.grid.chunks_exact(4)).take(entries as usize) {
         let index = u32::from_le_bytes(src.try_into().unwrap());
         crate::need((index as u64) * 16 < base.data.len() as u64, "light index outside source records")?;
         dst.copy_from_slice(&(index + 7 * n as u32).to_le_bytes());
     }
-    let mut data = Vec::with_capacity(n * 112 + base.data.len());
-    for r in decals { data.extend_from_slice(r); }
-    data.extend_from_slice(&base.data);
-    Ok(ml::LightGrid { count: (word | n as u32).to_le_bytes(), grid, data })
+    out.data.clear();
+    out.data.reserve(n * 112 + base.data.len());
+    for r in decals { out.data.extend_from_slice(r); }
+    out.data.extend_from_slice(&base.data);
+    Ok(())
+}
+
+/// Prepend decal rows to an existing one-cell grid (including cinematic spotlights).
+/// Model and foliage consumers keep the original grid. Caller chooses one-cell or
+/// replicated/tiled publication to match its CB10 tile dimensions.
+pub fn prepend(base: &ml::LightGrid, decals: &[[u8; 112]]) -> crate::Result<ml::LightGrid> {
+    let mut out = ml::LightGrid { count: [0; 4], grid: Vec::new(), data: Vec::new() };
+    prepend_into(base, decals, &mut out)?;
+    Ok(out)
 }
 
 pub struct TerrainReceiver {
     root: PathBuf,
     pub frame: FrameDecals,
     arrays: Option<DecalArrays>,
+    grid: Option<[wgpu::Buffer; 3]>,
     uploaded: BTreeSet<(u8,u32)>,
     pipelines: [Option<dr::TerrainDecalPipeline>; 2],
     /// decal-receiver 1211 diagnostics (`D2R_DECAL_DUMP`): prepare calls and the upload log.
@@ -222,7 +240,7 @@ pub struct TerrainReceiver {
 
 impl TerrainReceiver {
     pub fn new(root: &Path) -> Self {
-        Self { root: root.into(), frame: Default::default(), arrays: None, uploaded: Default::default(), pipelines: [None, None],
+        Self { root: root.into(), frame: Default::default(), arrays: None, grid: None, uploaded: Default::default(), pipelines: [None, None],
             prepares: 0, uploads: Vec::new() }
     }
 
@@ -288,11 +306,12 @@ impl TerrainReceiver {
         }
         self.dump(shared);
         let arrays = self.arrays.as_ref().expect("decal arrays created above");
+        let grid = self.grid.get_or_insert_with(|| dr::create_decal_grid(device)).clone();
         let p = &mut self.pipelines[usize::from(shadow.is_some())];
         if p.is_none() {
             let mut ps = dr::TerrainDecalProgram::prepare(&self.root, shadow.is_some()).map_err(|e| e.to_string())?;
             ps.pixel_wgsl = rewrite(ps.pixel_wgsl)?;
-            *p = Some(dr::TerrainDecalPipeline::new_order(device, terrain, &ps, shadow, arrays).map_err(|e| e.to_string())?);
+            *p = Some(dr::TerrainDecalPipeline::new_order_with_grid(device, terrain, &ps, shadow, arrays, grid).map_err(|e| e.to_string())?);
         }
         Ok(p.as_ref().unwrap())
     }
@@ -311,6 +330,13 @@ impl TerrainReceiver {
     pub fn share_arrays(&mut self, arrays: crate::decal_arrays::DecalArrays) {
         if self.arrays.is_none() {
             self.arrays = Some(arrays);
+        }
+    }
+
+    /// Shares a pre-allocated decal light grid across all pipelines built by this receiver.
+    pub fn share_grid(&mut self, grid: [wgpu::Buffer; 3]) {
+        if self.grid.is_none() && self.pipelines.iter().all(Option::is_none) {
+            self.grid = Some(grid);
         }
     }
 

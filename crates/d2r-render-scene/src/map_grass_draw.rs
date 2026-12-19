@@ -196,6 +196,18 @@ impl GrassDraw {
     pub fn light_buffers(&self) -> [&wgpu::Buffer; 3] {
         std::array::from_fn(|i| &self.light_grid[i].1)
     }
+    /// Replaces the grass lighting buffers with the scene's shared `(t4, t5, t8)` buffers before window bind.
+    pub fn use_light_buffers(&mut self, buffers: [wgpu::Buffer; 3]) -> Result<()> {
+        for ((_, min), buf) in LIGHT_GRID_BYTES.iter().zip(&buffers) {
+            if buf.size() < *min || !buf.usage().contains(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST) {
+                return Err("shared light buffer does not satisfy grass lighting requirements".into());
+            }
+        }
+        for (slot, buf) in self.light_grid.iter_mut().zip(buffers) {
+            slot.1 = buf;
+        }
+        Ok(())
+    }
     pub fn write_light_grid(&self, queue: &wgpu::Queue, count: &[u8], grid: &[u8], data: &[u8]) -> Result<()> {
         for ((b, buf), bytes) in self.light_grid.iter().zip([count, grid, data]) {
             if bytes.len() as u64 > buf.size() || bytes.len() % 4 != 0 {
@@ -589,6 +601,13 @@ mod tests {
     #[test]
     fn payloads_are_pinned() {
         assert!(GrassPrograms::from_compiler_wgsl("a".into(), "b".into(), "c".into(), "d".into()).is_err());
+    }
+    #[test]
+    #[cfg(feature = "map-traversal")]
+    fn shared_light_buffer_sizes_match_terrain_and_standard() {
+        let grass = LIGHT_GRID_BYTES.map(|(_, n)| n);
+        assert_eq!(grass, crate::map_terrain::LIGHT_BUFFER_BYTES);
+        assert_eq!(grass, crate::map_standard::LIGHT_BUFFER_BYTES);
     }
     #[test]
     fn comparison_uses_match_the_original_lighting_ps() {

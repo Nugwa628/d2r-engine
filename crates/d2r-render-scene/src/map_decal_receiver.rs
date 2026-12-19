@@ -186,6 +186,18 @@ pub fn group3_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
     e
 }
 
+/// Allocates one `(t4, t5, t8)` storage buffer triple sized for [`DECAL_GRID_BYTES`].
+pub fn create_decal_grid(device: &wgpu::Device) -> [wgpu::Buffer; 3] {
+    DECAL_GRID_BYTES.map(|size| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("1160 decal receiver light grid"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    })
+}
+
 /// Terrain decal receiver pipeline: 878 layouts g0..g2 + group 3 ([`group3_entries`]).
 pub struct TerrainDecalPipeline {
     pub pipeline: wgpu::RenderPipeline,
@@ -201,6 +213,18 @@ impl TerrainDecalPipeline {
         program: &TerrainDecalProgram,
         shadow: Option<&crate::map_shadows::ShadowTargets>,
         arrays: &crate::decal_arrays::DecalArrays,
+    ) -> Result<Self> {
+        Self::new_order_with_grid(device, terrain, program, shadow, arrays, create_decal_grid(device))
+    }
+
+    /// Like [`Self::new_order`], binding a caller-supplied shared decal light grid.
+    pub fn new_order_with_grid(
+        device: &wgpu::Device,
+        terrain: &crate::map_terrain::TerrainPipeline,
+        program: &TerrainDecalProgram,
+        shadow: Option<&crate::map_shadows::ShadowTargets>,
+        arrays: &crate::decal_arrays::DecalArrays,
+        grid: [wgpu::Buffer; 3],
     ) -> Result<Self> {
         let vertex = &terrain.vertex;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -225,14 +249,9 @@ impl TerrainDecalPipeline {
             multiview_mask: None,
             cache: None,
         });
-        let grid = DECAL_GRID_BYTES.map(|size| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("1160 decal receiver light grid"),
-                size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        });
+        for (buf, min) in grid.iter().zip(DECAL_GRID_BYTES) {
+            need(buf.size() >= min && buf.usage().contains(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST), "shared decal grid meets size and usage")?;
+        }
         let mut bindings = Vec::new();
         if let Some(shadow) = shadow {
             bindings.extend([
