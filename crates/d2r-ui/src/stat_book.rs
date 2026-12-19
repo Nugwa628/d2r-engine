@@ -1407,7 +1407,7 @@ impl StatBookState {
         self.shown.clear();
         if was != 0 && was <= self.tabs.pages {
             self.tabs.current = was;
-        } else if self.tabs_placement == TabsPlacement::Side && self.tabs.pages > 0 {
+        } else if self.tabs_placement == TabsPlacement::Side && self.tabs.count() > 1 {
             self.tabs.current = 1;
             if was != 1 {
                 self.events.push(StatBookEvent::TabChanged { tab: 1 });
@@ -1435,7 +1435,7 @@ impl StatBookState {
     }
     pub fn set_tabs_placement(&mut self, placement: TabsPlacement) {
         self.tabs_placement = placement;
-        if placement == TabsPlacement::Side && self.tabs.pages > 0 && self.tabs.current < 1 {
+        if placement == TabsPlacement::Side && self.tabs.count() > 1 && self.tabs.current < 1 {
             self.tabs.current = 1;
             self.page_scroll = 0;
         }
@@ -1443,7 +1443,7 @@ impl StatBookState {
     pub fn toggle_tabs_placement(&mut self) -> TabsPlacement {
         let next = self.tabs_placement.toggled();
         self.tabs_placement = next;
-        if next == TabsPlacement::Side && self.tabs.pages > 0 && self.tabs.current < 1 {
+        if next == TabsPlacement::Side && self.tabs.count() > 1 && self.tabs.current < 1 {
             self.tabs.current = 1;
             self.changed_tab();
         }
@@ -1536,7 +1536,7 @@ impl StatBookState {
     /// Shows `tab`; returns whether it exists. A change resets the page scroll and reports [`StatBookEvent::TabChanged`].
     pub fn select_tab(&mut self, tab: i32) -> bool {
         let was = self.tabs.current;
-        let target = if self.tabs_placement == TabsPlacement::Side && tab == 0 && self.tabs.pages > 0 { 1 } else { tab };
+        let target = if self.tabs_placement == TabsPlacement::Side && tab == 0 && self.tabs.count() > 1 { 1 } else { tab };
         if !self.tabs.select(target) {
             return false;
         }
@@ -1548,7 +1548,7 @@ impl StatBookState {
 
     pub fn step_tab(&mut self, by: i32) {
         let was = self.tabs.current;
-        if self.tabs_placement == TabsPlacement::Side && self.tabs.pages > 0 {
+        if self.tabs_placement == TabsPlacement::Side && self.tabs.count() > 1 {
             let n = self.tabs.count() - 1;
             if n > 0 {
                 let i = self.tabs.current.max(1) - 1;

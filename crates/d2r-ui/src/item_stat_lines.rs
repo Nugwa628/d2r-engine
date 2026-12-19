@@ -829,71 +829,85 @@ fn group_line(text: &StatText, members: &[u16], value: i64) -> Result<String, Wh
     }
 }
 
-fn has_int_specifier(tmpl: &str) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrintfSpec {
+    None,
+    Int,
+    Other,
+}
+
+fn scan_printf_spec(tmpl: &str) -> PrintfSpec {
     let mut chars = tmpl.chars().peekable();
+    let mut has_int = false;
     while let Some(c) = chars.next() {
         if c != '%' {
             continue;
         }
-        match chars.peek() {
+        match chars.peek().copied() {
             Some('%') => {
                 chars.next();
             }
             Some('+') => {
                 chars.next();
-                if matches!(chars.next(), Some('d' | 'i')) {
-                    return true;
+                match chars.peek().copied() {
+                    Some('d' | 'i') => {
+                        chars.next();
+                        has_int = true;
+                    }
+                    Some(next) if next.is_ascii_alphabetic() => return PrintfSpec::Other,
+                    _ => {}
                 }
             }
-            Some('d' | 'i' | 'u') => return true,
+            Some('d' | 'i' | 'u') => {
+                chars.next();
+                has_int = true;
+            }
+            Some(next) if next.is_ascii_alphabetic() => return PrintfSpec::Other,
             _ => {}
         }
     }
-    false
-}
-
-fn format_scalar_classic(func: u8, desc_val: Option<u8>, tmpl: &str, value: i32) -> Option<String> {
-    let val = match func {
-        1 => format!("{value:+}"),
-        2 => format!("{value}%"),
-        3 => format!("{value}"),
-        4 => format!("{value:+}%"),
-        20 => format!("{}%", value.saturating_neg()),
-        21 => format!("{}", value.saturating_neg()),
-        _ => return None,
-    };
-    Some(match desc_val.unwrap_or(0) {
-        0 => tmpl.to_string(),
-        1 => format!("{val} {tmpl}"),
-        2 => format!("{tmpl} {val}"),
-        _ => return None,
-    })
+    if has_int { PrintfSpec::Int } else { PrintfSpec::None }
 }
 
 fn format_classic_or_printf(func: u8, desc_val: Option<u8>, tmpl: &str, value: i32) -> Option<String> {
-    if has_int_specifier(tmpl) {
-        let shown = if matches!(func, 20 | 21) { value.saturating_neg() } else { value };
-        format_value(tmpl, shown)
-    } else {
-        format_scalar_classic(func, desc_val, tmpl, value)
+    if tmpl.is_empty() {
+        return None;
+    }
+    match scan_printf_spec(tmpl) {
+        PrintfSpec::Int => {
+            let shown = if matches!(func, 20 | 21) { value.saturating_neg() } else { value };
+            format_value(tmpl, shown)
+        }
+        PrintfSpec::None => format_classic(func, desc_val, tmpl, value, "", None).ok(),
+        PrintfSpec::Other => None,
     }
 }
 
 fn format_descfunc_5(desc_val: Option<u8>, tmpl: &str, pct: i32) -> Option<String> {
-    if has_int_specifier(tmpl) {
-        format_value(tmpl, pct)
-    } else {
-        format_scalar_classic(2, desc_val, tmpl, pct)
+    if tmpl.is_empty() {
+        return None;
+    }
+    match scan_printf_spec(tmpl) {
+        PrintfSpec::Int => format_value(tmpl, pct),
+        PrintfSpec::None => format_classic(2, desc_val, tmpl, pct, "", None).ok(),
+        PrintfSpec::Other => None,
     }
 }
 
 fn format_descfunc_12(tmpl: &str, value: i32) -> Option<String> {
-    if has_int_specifier(tmpl) {
-        format_value(tmpl, value)
-    } else if value > 1 {
-        Some(format!("{tmpl} +{value}"))
-    } else {
-        Some(tmpl.to_string())
+    if tmpl.is_empty() {
+        return None;
+    }
+    match scan_printf_spec(tmpl) {
+        PrintfSpec::Int => format_value(tmpl, value),
+        PrintfSpec::None => {
+            if value > 1 {
+                Some(format!("{tmpl} +{value}"))
+            } else {
+                Some(tmpl.to_string())
+            }
+        }
+        PrintfSpec::Other => None,
     }
 }
 
@@ -943,11 +957,17 @@ fn line(text: &StatText, row: &StatTextRow, names: &SkillNames, param: u32, valu
             format_classic(f, row.desc_val, template(true)?, int(value)?, &row.str2_key, row.str2.as_ref())
         }
         Some(5) if extended => {
+            if row.param_bits > 0 {
+                return Err(Why::ParamNotWorded);
+            }
             let pct = int(value.checked_mul(100).ok_or(Why::Range)? / 128)?;
             let line = format_descfunc_5(row.desc_val, template(false)?, pct).ok_or(Why::Template)?;
             with_str2(&row.str2_key, row.str2.as_ref(), line)
         }
         Some(11) if extended && value > 0 => {
+            if row.param_bits > 0 {
+                return Err(Why::ParamNotWorded);
+            }
             // D2MOO D2Client: value < 100 prints "Repairs 1 durability in (100 / value) seconds" (`ModStre9u`),
             // value >= 100 prints "Repairs (value / 100) durability per second" (`ModStre9t` / descstrpos).
             // Installed D2R `ModStre9u` has two `%d` placeholders ("Repairs %d durability in %d seconds").
@@ -966,6 +986,9 @@ fn line(text: &StatText, row: &StatTextRow, names: &SkillNames, param: u32, valu
             }
         }
         Some(12) if extended => {
+            if row.param_bits > 0 {
+                return Err(Why::ParamNotWorded);
+            }
             let line = format_descfunc_12(template(false)?, int(value)?).ok_or(Why::Template)?;
             with_str2(&row.str2_key, row.str2.as_ref(), line)
         }
@@ -981,6 +1004,9 @@ fn line(text: &StatText, row: &StatTextRow, names: &SkillNames, param: u32, valu
             with_str2(&row.str2_key, row.str2.as_ref(), line)
         }
         Some(29) => {
+            if row.param_bits > 0 {
+                return Err(Why::ParamNotWorded);
+            }
             let line = format_value(template(true)?, int(value.saturating_abs())?).ok_or(Why::Template)?;
             with_str2(&row.str2_key, row.str2.as_ref(), line)
         }
@@ -1808,8 +1834,8 @@ pois_perlevel\t233\t\t2\t3\tlevel\t33\t7\t2\tPois\tPois\tPerLvl\t\t\t\t\t\t
 strength\t0\t\t\t\t\t67\t1\t1\tStrLabel\tStrLabel\t\t\t\t\t\t
 dexterity\t2\t\t\t\t\t65\t1\t1\tDexLabel\tDexLabel\t\t\t\t\t\t
 custom_pool\t350\t\t\t\t\t50\t3\t2\tPoolLabel\tPoolLabel\t\t\t\t\t\t
-ar_per_dex\t351\t\t2\t8\tdexterity\t60\t2\t2\tDexBonus\tDexBonus\tPerDex\t\t\t\t\t
-dmg_per_str\t352\t\t2\t8\tstrength\t59\t2\t2\tStrBonus\tStrBonus\tPerStr\t\t\t\t\t
+ar_per_dex\t351\t\t2\t8\tdexterity\t60\t2\t2\tDexBonus\tDexBonus\t\t\t\t\t\t
+dmg_per_str\t352\t\t2\t8\tstrength\t59\t2\t2\tStrBonus\tStrBonus\t\t\t\t\t\t
 bonus_per_pool\t353\t\t2\t8\tcustom_pool\t58\t2\t2\tPoolBonus\tPoolBonus\t\t\t\t\t\t
 item_howl\t112\t\t\t\t\t10\t5\t2\tPlainFlee\tPlainFlee\t\t\t\t\t\t
 ";
@@ -1818,9 +1844,7 @@ item_howl\t112\t\t\t\t\t10\t5\t2\tPlainFlee\tPlainFlee\t\t\t\t\t\t
             ("DexLabel", "to Dexterity"),
             ("PoolLabel", "Pool"),
             ("DexBonus", "Attack Rating Bonus"),
-            ("PerDex", "(Based on Dexterity)"),
             ("StrBonus", "Damage Bonus"),
-            ("PerStr", "(Based on Strength)"),
             ("PoolBonus", "Pool Scaling"),
             ("PlainFlee", "Hit Causes Monster to Flee"),
         ]
@@ -1978,6 +2002,11 @@ param_classic\t16\t3\t\t\t\t10\t1\t1\tToStr\tToStr\t\t\t\t\t\t
 lit_pct\t17\t\t\t\t\t10\t1\t1\tLitPct\tLitPct\t\t\t\t\t\t
 dbl_pct\t18\t\t\t\t\t10\t5\t2\tDblPct\tDblPct\t\t\t\t\t\t
 lit_pct_df12\t19\t\t\t\t\t10\t12\t2\tLitPct\tLitPct\t\t\t\t\t\t
+blank_tmpl\t20\t\t\t\t\t10\t1\t1\tBlankTmpl\tBlankTmpl\t\t\t\t\t\t
+default_descval\t21\t\t\t\t\t10\t1\t\tToStr\tToStr\t\t\t\t\t\t
+non_int_spec\t22\t\t\t\t\t10\t1\t1\tNonIntSpec\tNonIntSpec\t\t\t\t\t\t
+plus_u_spec\t23\t\t\t\t\t10\t1\t1\tPlusUSpec\tPlusUSpec\t\t\t\t\t\t
+param_df5\t24\t3\t\t\t\t10\t5\t2\tFleePlain\tFleePlain\t\t\t\t\t\t
 ";
         let strs: HashMap<String, String> = [
             ("ToStr", "to Strength"),
@@ -1995,6 +2024,9 @@ lit_pct_df12\t19\t\t\t\t\t10\t12\t2\tLitPct\tLitPct\t\t\t\t\t\t
             ("DrNeg", "Damage Increased by %d%%"),
             ("LitPct", "Damage (10% cap)"),
             ("DblPct", "100%% Chance to Flee"),
+            ("BlankTmpl", ""),
+            ("NonIntSpec", "to %s"),
+            ("PlusUSpec", "%+u Bonus"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -2019,6 +2051,11 @@ lit_pct_df12\t19\t\t\t\t\t10\t12\t2\tLitPct\tLitPct\t\t\t\t\t\t
         assert_eq!(text.format_stat_line(17, 5).as_deref(), Some("+5 Damage (10% cap)"));
         assert_eq!(text.format_stat_line(18, 64).as_deref(), Some("100%% Chance to Flee 50%"));
         assert_eq!(text.format_stat_line(19, 2).as_deref(), Some("Damage (10% cap) +2"));
+        assert_eq!(text.format_stat_line(20, 5), None);
+        assert_eq!(text.format_stat_line(21, 5).as_deref(), Some("+5 to Strength"));
+        assert_eq!(text.format_stat_line(22, 5), None);
+        assert_eq!(text.format_stat_line(23, 5), None);
+        assert_eq!(scan_printf_spec("%+%d"), PrintfSpec::Int);
         assert_eq!(text.format_stat_line(1, 0), None);
         assert_eq!(text.format_stat_line(13, 5), None);
         assert_eq!(text.format_stat_line(14, 8), None);
@@ -2028,6 +2065,11 @@ lit_pct_df12\t19\t\t\t\t\t10\t12\t2\tLitPct\tLitPct\t\t\t\t\t\t
         assert_eq!(
             snapshot(Some(&text), &stat_lines(&text, &SkillNames::default(), &[s(16, 1, 5)], true)),
             ["?param_classic[1] 5 (ParamNotWorded)"]
+        );
+        let df5_src = StatSource::Lists { stats: vec![s(24, 1, 64)], complete: true };
+        assert_eq!(
+            snapshot(Some(&text), &property_lines_with_level(Some(&text), &SkillNames::default(), &df5_src, Some(60))),
+            ["?param_df5[1] 64 (ParamNotWorded)"]
         );
     }
 }
