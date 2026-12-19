@@ -255,19 +255,18 @@ impl StatText {
             return None;
         }
         let row = self.rows.get(&stat)?;
-        if matches!(row.op, Some(2..=7)) {
+        if matches!(row.op, Some(2..=7)) || row.param_bits > 0 {
             return None;
         }
         let tmpl = if value < 0 { row.neg.as_deref()? } else { row.pos.as_deref()? };
         let line = match row.func? {
-            f @ (1..=4) => format_classic_or_printf(f, row.desc_val, tmpl, value)?,
+            f @ (1..=4 | 20 | 21) => return format_classic_or_printf(f, row.desc_val, tmpl, value),
             5 => {
                 let pct = i32::try_from((i64::from(value) * 100) / 128).ok()?;
                 format_descfunc_5(row.desc_val, tmpl, pct)?
             }
             12 => format_descfunc_12(tmpl, value)?,
             19 => format_value(tmpl, value)?,
-            f @ (20 | 21) => format_classic_or_printf(f, row.desc_val, tmpl, value)?,
             29 => format_value(tmpl, value.saturating_abs())?,
             _ => return None,
         };
@@ -830,6 +829,29 @@ fn group_line(text: &StatText, members: &[u16], value: i64) -> Result<String, Wh
     }
 }
 
+fn has_int_specifier(tmpl: &str) -> bool {
+    let mut chars = tmpl.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            continue;
+        }
+        match chars.peek() {
+            Some('%') => {
+                chars.next();
+            }
+            Some('+') => {
+                chars.next();
+                if matches!(chars.next(), Some('d' | 'i')) {
+                    return true;
+                }
+            }
+            Some('d' | 'i' | 'u') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn format_scalar_classic(func: u8, desc_val: Option<u8>, tmpl: &str, value: i32) -> Option<String> {
     let val = match func {
         1 => format!("{value:+}"),
@@ -849,7 +871,7 @@ fn format_scalar_classic(func: u8, desc_val: Option<u8>, tmpl: &str, value: i32)
 }
 
 fn format_classic_or_printf(func: u8, desc_val: Option<u8>, tmpl: &str, value: i32) -> Option<String> {
-    if tmpl.contains('%') {
+    if has_int_specifier(tmpl) {
         let shown = if matches!(func, 20 | 21) { value.saturating_neg() } else { value };
         format_value(tmpl, shown)
     } else {
@@ -858,7 +880,7 @@ fn format_classic_or_printf(func: u8, desc_val: Option<u8>, tmpl: &str, value: i
 }
 
 fn format_descfunc_5(desc_val: Option<u8>, tmpl: &str, pct: i32) -> Option<String> {
-    if tmpl.contains('%') {
+    if has_int_specifier(tmpl) {
         format_value(tmpl, pct)
     } else {
         format_scalar_classic(2, desc_val, tmpl, pct)
@@ -866,7 +888,7 @@ fn format_descfunc_5(desc_val: Option<u8>, tmpl: &str, pct: i32) -> Option<Strin
 }
 
 fn format_descfunc_12(tmpl: &str, value: i32) -> Option<String> {
-    if tmpl.contains('%') {
+    if has_int_specifier(tmpl) {
         format_value(tmpl, value)
     } else if value > 1 {
         Some(format!("{tmpl} +{value}"))
@@ -915,10 +937,13 @@ fn line(text: &StatText, row: &StatTextRow, names: &SkillNames, param: u32, valu
     };
     match row.func {
         Some(f @ (1..=4 | 6..=9 | 20 | 21)) => {
+            if row.param_bits > 0 {
+                return Err(Why::ParamNotWorded);
+            }
             format_classic(f, row.desc_val, template(true)?, int(value)?, &row.str2_key, row.str2.as_ref())
         }
         Some(5) if extended => {
-            let pct = int((value * 100) / 128)?;
+            let pct = int(value.checked_mul(100).ok_or(Why::Range)? / 128)?;
             let line = format_descfunc_5(row.desc_val, template(false)?, pct).ok_or(Why::Template)?;
             with_str2(&row.str2_key, row.str2.as_ref(), line)
         }
@@ -1815,8 +1840,8 @@ item_howl\t112\t\t\t\t\t10\t5\t2\tPlainFlee\tPlainFlee\t\t\t\t\t\t
         assert_eq!(
             snapshot(Some(&text), &property_lines_with_viewer(Some(&text), &SkillNames::default(), &src, viewer)),
             [
-                "Attack Rating Bonus 30% (Based on Dexterity)",
-                "Damage Bonus 24% (Based on Strength)",
+                "Attack Rating Bonus 30%",
+                "Damage Bonus 24%",
                 "Pool Scaling 15%",
                 "Hit Causes Monster to Flee 50%",
             ]
@@ -1825,6 +1850,10 @@ item_howl\t112\t\t\t\t\t10\t5\t2\tPlainFlee\tPlainFlee\t\t\t\t\t\t
         assert_eq!(
             snapshot(Some(&text), &stat_lines_with_viewer(&text, &SkillNames::default(), &[s(351, 0, 10)], true, level_only)),
             ["?ar_per_dex 10 (ByLevel)"]
+        );
+        assert_eq!(
+            snapshot(Some(&text), &stat_lines_with_viewer(&text, &SkillNames::default(), &[s(112, 0, i64::MAX)], true, level_only)),
+            [format!("?item_howl {} (Range)", i64::MAX)]
         );
     }
 
@@ -1945,6 +1974,10 @@ df29_abs\t12\t\t\t\t\t10\t29\t\tDrPos\tDrNeg\t\t\t\t\t\t
 missing_key\t13\t\t\t\t\t10\t19\t\tAbsent\tAbsent\t\t\t\t\t\t
 op_scaled\t14\t\t2\t3\tlevel\t10\t19\t\tFcrFmt\tFcrFmt\t\t\t\t\t\t
 op_bytime\t15\t\t6\t\t\t10\t19\t\tFcrFmt\tFcrFmt\t\t\t\t\t\t
+param_classic\t16\t3\t\t\t\t10\t1\t1\tToStr\tToStr\t\t\t\t\t\t
+lit_pct\t17\t\t\t\t\t10\t1\t1\tLitPct\tLitPct\t\t\t\t\t\t
+dbl_pct\t18\t\t\t\t\t10\t5\t2\tDblPct\tDblPct\t\t\t\t\t\t
+lit_pct_df12\t19\t\t\t\t\t10\t12\t2\tLitPct\tLitPct\t\t\t\t\t\t
 ";
         let strs: HashMap<String, String> = [
             ("ToStr", "to Strength"),
@@ -1960,6 +1993,8 @@ op_bytime\t15\t\t6\t\t\t10\t19\t\tFcrFmt\tFcrFmt\t\t\t\t\t\t
             ("DefDrop", "to Monster Defense Per Hit"),
             ("DrPos", "Damage Reduced by %d%%"),
             ("DrNeg", "Damage Increased by %d%%"),
+            ("LitPct", "Damage (10% cap)"),
+            ("DblPct", "100%% Chance to Flee"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -1981,10 +2016,18 @@ op_bytime\t15\t\t6\t\t\t10\t19\t\tFcrFmt\tFcrFmt\t\t\t\t\t\t
         assert_eq!(text.format_stat_line(11, 50).as_deref(), Some("-50 to Monster Defense Per Hit"));
         assert_eq!(text.format_stat_line(12, 10).as_deref(), Some("Damage Reduced by 10%"));
         assert_eq!(text.format_stat_line(12, -10).as_deref(), Some("Damage Increased by 10%"));
+        assert_eq!(text.format_stat_line(17, 5).as_deref(), Some("+5 Damage (10% cap)"));
+        assert_eq!(text.format_stat_line(18, 64).as_deref(), Some("100%% Chance to Flee 50%"));
+        assert_eq!(text.format_stat_line(19, 2).as_deref(), Some("Damage (10% cap) +2"));
         assert_eq!(text.format_stat_line(1, 0), None);
         assert_eq!(text.format_stat_line(13, 5), None);
         assert_eq!(text.format_stat_line(14, 8), None);
         assert_eq!(text.format_stat_line(15, 8), None);
+        assert_eq!(text.format_stat_line(16, 5), None);
         assert_eq!(text.format_stat_line(999, 5), None);
+        assert_eq!(
+            snapshot(Some(&text), &stat_lines(&text, &SkillNames::default(), &[s(16, 1, 5)], true)),
+            ["?param_classic[1] 5 (ParamNotWorded)"]
+        );
     }
 }

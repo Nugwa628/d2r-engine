@@ -97,10 +97,11 @@ fn visit(text: &str, mut f: impl FnMut(Row<'_>)) {
         .next()
         .unwrap_or("")
         .split('\t')
+        .map(str::trim)
         .enumerate()
         .map(|(i, k)| (k, i))
         .collect();
-    for line in lines.filter(|line| !line.is_empty()) {
+    for line in lines.filter(|line| !line.trim().is_empty()) {
         f(Row {
             columns: &columns,
             cells: line.split('\t').collect(),
@@ -383,8 +384,9 @@ mod tests {
 
     #[test]
     fn blank_star_id_cells_resolve_by_sequential_record_index() {
-        let data = "index\t*ID\tdisabled\tdisableChronicle\tset\n\
+        let data = " index \t *ID \tdisabled\tdisableChronicle\tset\n\
                     Alpha\t\t\t\tSetA\n\
+                    \t\t\t\t\n\
                     Heading\t\t\t\t\n\
                     Expansion\t\t\t\tSetA\n\
                     Beta\t\t\t\tSetA\n\

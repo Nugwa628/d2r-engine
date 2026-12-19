@@ -1084,10 +1084,16 @@ impl ItemCatalog {
                     .collect();
                 let mut runes = Vec::new();
                 let mut valid_runes = true;
+                let mut ended = false;
                 for col in ["Rune1", "Rune2", "Rune3", "Rune4", "Rune5", "Rune6"] {
                     let cell = t.get(r, col);
                     if cell.is_empty() {
+                        ended = true;
                         continue;
+                    }
+                    if ended {
+                        valid_runes = false;
+                        break;
                     }
                     match ItemCode::new(cell) {
                         Some(code) => runes.push(code),
@@ -3337,6 +3343,7 @@ mod tests {
             "Name\tcomplete\titype1\titype2\tetype1\tRune1\tRune2\tRune3\n\
              IncompleteWord\t0\tweap\t\t\tr01\tr02\t\n\
              Expansion\t\t\t\t\t\t\t\n\
+             SparseWord\t1\tweap\t\t\tr01\t\tr02\n\
              ExcludedAxeWord\t1\tweap\t\taxe\tr01\tr02\t\n\
              MeleeWord\t1\tmele\tcirc\t\tr01\tr02\t\n\
              ThreeRuneWord\t1\tweap\t\t\tr01\tr02\tr03\n"
@@ -3344,7 +3351,7 @@ mod tests {
         );
         f.files.insert(
             STRING_FILES[1],
-            r#"[{"Key":"MeleeWord","enUS":"Iron Oath"},{"Key":"ExcludedAxeWord","enUS":"Not For Axes"},{"Key":"ThreeRuneWord","enUS":"Triple Edge"}]"#
+            r#"[{"Key":"SparseWord","enUS":"Sparse"},{"Key":"MeleeWord","enUS":"Iron Oath"},{"Key":"ExcludedAxeWord","enUS":"Not For Axes"},{"Key":"ThreeRuneWord","enUS":"Triple Edge"}]"#
                 .to_string(),
         );
         let cat = ItemCatalog::load(&f, DEFAULT_LANGUAGE);
