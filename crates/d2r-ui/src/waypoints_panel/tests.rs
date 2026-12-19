@@ -219,7 +219,27 @@ fn destinations_group_by_act_in_waypoint_order() {
     assert_eq!(d.by_level(2), None);
     assert_eq!(d.waypoint_count(), 36);
     assert!(Destinations::parse("Name\tId\tAct\tLevelName\n").is_err());
-    assert!(Destinations::parse("Id\tAct\tWaypoint\tLevelName\n1\t0\t0\tA\n2\t0\t0\tB\n").is_err());
+    let dup = Destinations::parse("Id\tAct\tWaypoint\tLevelName\n1\t0\t0\tA\n2\t0\t0\tB\n").unwrap();
+    assert_eq!(dup.act(0), &[Destination { waypoint: 0, level_id: 1, act: 0, name_key: "A".to_string() }]);
+}
+
+#[test]
+fn duplicate_waypoint_keeps_first_row_and_preserves_other_destinations() {
+    let table = "Name\tId\tAct\tWaypoint\tLevelName\n\
+        Act 1 - Town\t1\t0\t0\tTown One\n\
+        Act 2 - Town\t40\t1\t9\tTown Two\n\
+        Act 2 - Final\t46\t1\t17\tCanyon Destination\n\
+        Act 5 - Town\t109\t4\t30\tTown Five\n\
+        Act 5 - Extra\t134\t4\t17\tExtra Destination\n\
+        Act 5 - Keep\t129\t4\t38\tFinal Keep\n";
+    let d = Destinations::parse(table).unwrap();
+    assert_eq!(d.acts(), 5);
+    assert_eq!(d.by_waypoint(17), Some(&Destination { waypoint: 17, level_id: 46, act: 1, name_key: "Canyon Destination".to_string() }));
+    assert_eq!(d.by_level(134), None);
+    assert_eq!(d.act(0).iter().map(|x| (x.waypoint, x.level_id)).collect::<Vec<_>>(), vec![(0, 1)]);
+    assert_eq!(d.act(1).iter().map(|x| (x.waypoint, x.level_id)).collect::<Vec<_>>(), vec![(9, 40), (17, 46)]);
+    assert_eq!(d.act(4).iter().map(|x| (x.waypoint, x.level_id)).collect::<Vec<_>>(), vec![(30, 109), (38, 129)]);
+    assert_eq!(d.iter().count(), 5);
 }
 
 #[test]

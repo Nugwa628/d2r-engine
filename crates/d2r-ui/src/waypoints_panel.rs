@@ -178,7 +178,8 @@ impl Destinations {
                 return Err(format!("waypoint {waypoint}: no numeric Id / Act"));
             };
             if acts.iter().flatten().any(|d| d.waypoint == waypoint) {
-                return Err(format!("waypoint {waypoint} is listed twice"));
+                // Keep the first row when a table reuses a waypoint index so the panel still loads.
+                continue;
             }
             let a = usize::from(act);
             if acts.len() <= a {
