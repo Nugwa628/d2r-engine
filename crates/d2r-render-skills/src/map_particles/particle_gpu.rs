@@ -993,6 +993,7 @@ struct ShaderPairGpu {
     bindings: [Vec<BindingManifestEntry>; 2],
     pass: ParticlePass,
     transport: bool,
+    billboard: bool,
     lit: bool,
     soft: bool,
     /// Per stage, the frame-ring bindings in binding order (dynamic offsets).
@@ -1198,11 +1199,13 @@ struct RingCpu {
     stream: Vec<u8>,
     vb: Vec<u8>,
     draws: usize,
+    stream_draws: usize,
 }
 impl RingCpu {
     fn begin(&mut self) {
         self.vb.clear();
         self.draws = 0;
+        self.stream_draws = 0;
     }
     #[inline]
     fn bank_bytes(&self) -> &[u8] {
@@ -1210,11 +1213,11 @@ impl RingCpu {
     }
     #[inline]
     fn stream_bytes(&self) -> &[u8] {
-        &self.stream[..self.draws * STREAM]
+        &self.stream[..self.stream_draws * STREAM]
     }
-    /// Places one draw: (ring index, byte range of its own vertices in the vertex ring).
     fn push(&mut self, bank: &[u8], stream: &[u8], vertex: Option<&[u8]>) -> (usize, Option<(u64, u64)>) {
         debug_assert!(bank.len() == BANK && stream.len() == STREAM);
+        debug_assert_eq!(self.draws, self.stream_draws);
         let idx = self.draws;
         let b_end = (idx + 1) * BANK;
         let s_end = (idx + 1) * STREAM;
@@ -1232,12 +1235,26 @@ impl RingCpu {
             (at, v.len() as u64)
         });
         self.draws = idx + 1;
+        self.stream_draws = idx + 1;
         (idx, vb)
     }
-    /// Reserves one ring slot (appending optional own vertices immediately); bank/stream bytes
-    /// are populated before `finish_slab` / `flush_ring`.
+    // Batched draws read their SoA stream from `gstream`, so they skip `ring.stream` slots when placed after direct draws.
+    fn push_batch(&mut self, bank: &[u8], vertex: &[u8]) -> (usize, Option<(u64, u64)>) {
+        debug_assert!(bank.len() == BANK);
+        let idx = self.draws;
+        let b_end = (idx + 1) * BANK;
+        if self.bank.len() < b_end {
+            self.bank.resize(b_end, 0);
+        }
+        self.bank[idx * BANK..b_end].copy_from_slice(bank);
+        let at = self.vb.len() as u64;
+        self.vb.extend_from_slice(vertex);
+        self.draws = idx + 1;
+        (idx, Some((at, vertex.len() as u64)))
+    }
     #[inline]
     fn reserve_slot(&mut self, vertex: Option<&[u8]>) -> (usize, Option<(u64, u64)>) {
+        debug_assert_eq!(self.draws, self.stream_draws);
         let idx = self.draws;
         let vb = vertex.map(|v| {
             let at = self.vb.len() as u64;
@@ -1245,15 +1262,15 @@ impl RingCpu {
             (at, v.len() as u64)
         });
         self.draws = idx + 1;
+        self.stream_draws = idx + 1;
         (idx, vb)
     }
-    /// Ensures `bank` and `stream` cover at least `self.draws` slots.
     fn ensure_draw_len(&mut self) {
         let b_need = self.draws * BANK;
         if self.bank.len() < b_need {
             self.bank.resize(b_need, 0);
         }
-        let s_need = self.draws * STREAM;
+        let s_need = self.stream_draws * STREAM;
         if self.stream.len() < s_need {
             self.stream.resize(s_need, 0);
         }
@@ -1271,18 +1288,26 @@ struct Item {
     /// batch: index into `placed` (a batch of N quads of one renderer).
     batch: Option<usize>,
 }
-/// batch: an open batch of this frame (frame item place, first record, instance model-view, members' bank and stream).
+struct PendingMember {
+    bank: Box<[u8; BANK]>,
+    stream: Box<[u8; STREAM]>,
+    record_id: usize,
+    atlas_tile: Option<[u8; 32]>,
+    bend_corners: Option<[d2r_particles::normal_bend::Corner; 4]>,
+}
 struct Pending {
     item: usize,
     record_id: usize,
     mv: M4,
-    members: Vec<(Box<[u8; BANK]>, Box<[u8; STREAM]>)>,
+    lit: bool,
+    cross_instance: bool,
+    members: Vec<PendingMember>,
 }
-/// batch: a placed batch: (offset, bytes) in the SoA stream ring, (offset, index count) in the index ring, group 0.
 struct Placed {
     stream: (u64, u64),
     ib: (u64, u32),
     group: Option<wgpu::BindGroup>,
+    group_key: Option<(usize, u64)>,
 }
 /// 900e: GPU buffers retired by `update` (ring growth), dropped by the host after the frame.
 pub struct ReleasedBuffers(Vec<wgpu::Buffer>);
@@ -1491,7 +1516,7 @@ fn pair_gpu(device: &wgpu::Device, p: &ShaderPair, compare: wgpu::CompareFunctio
         });
         laps.pipelines += lap(&mut lt);
         let soft = pair_uses_soft_depth(&bindings[1]);
-        Ok(ShaderPairGpu { pipeline, layouts, bindings, pass: p.pass, transport, lit: p.lit, soft, dynamic })
+        Ok(ShaderPairGpu { pipeline, layouts, bindings, pass: p.pass, transport, billboard: p.billboard, lit: p.lit, soft, dynamic })
     })();
     let errors: Vec<String> = scopes
         .into_iter()
@@ -2298,7 +2323,7 @@ pub struct MapParticlesGpu {
     exposure: Option<f32>,
     /// batch: open batches by (instance, shared group id, pass), this frame's batches and placed batches, their SoA
     /// stream and index bytes, and the stream / index rings (buffer, capacity).
-    open: BTreeMap<(u64, usize, u8), usize>,
+    open: BTreeMap<(u64, usize, u8, u64), usize>,
     batches: Vec<Pending>,
     placed: Vec<Placed>,
     bstream: Vec<u8>,
@@ -3003,23 +3028,20 @@ impl MapParticlesGpu {
         let mut bank = bank;
         crate::map_particles::exposure::patch(&mut bank[..], crate::map_particles::exposure::frame_value(self.exposure, true));
         let gpu = self.pairs[self.records.get_by_id(record_id).pair].as_ref().expect("a drawn record's pair is built with it");
-        let (lit, pass) = (gpu.lit, gpu.pass);
+        let (billboard_pair, lit, pass) = (gpu.billboard, gpu.lit, gpu.pass);
         if lit {
-            // 887c: lit PS CB3 rows 0..12 (target size, light-grid tile scale/offset, inverse view*flip, eye)
-            // = the frame's environment bank PS CB3 (page 17), same camera as the exported model-view.
             let rows = self.lit.as_ref().and_then(|l| l.camera_rows.as_ref()).ok_or_else(|| bad("lit environment not set for this frame (set_environment)"))?;
             bank[2560..2560 + 208].copy_from_slice(rows);
             transp::patch_lit_rows(&mut bank[2560..2560 + 208], self.extent, extent);
             st.lit_draws += 1;
         }
-        // Atlas tile of this frame (live frames carry their own seed-dependent tile) and, for lit
-        // mode-0 records, the native NormalBend normals/tangents of this frame (902).
         let baked = streamer.catalogue.effects[&inst.key].atlas_tiles[d.record];
-        let mut bytes: Option<Vec<u8>> = d.data.as_ref().and_then(super::enchant::node_vb); // Own vertices of an original ribbon node segment
-        if bytes.is_none() {
-            // The context model's posed vertices over the shared mesh vertices.
-            bytes = d.data.as_ref().and_then(|fr| super::castapi::diabclip::objfx_vb_part(fr, &streamer.catalogue.effects[&inst.key].geometry[d.record].0, Some(rec.part as usize)));
+        let mut custom_vb: Option<Vec<u8>> = d.data.as_ref().and_then(super::enchant::node_vb);
+        if custom_vb.is_none() {
+            custom_vb = d.data.as_ref().and_then(|fr| super::castapi::diabclip::objfx_vb_part(fr, &streamer.catalogue.effects[&inst.key].geometry[d.record].0, Some(rec.part as usize)));
         }
+        let mut atlas_tile: Option<[u8; 32]> = None;
+        let mut bend_corners: Option<[d2r_particles::normal_bend::Corner; 4]> = None;
         if baked.is_some() || lit {
             let recorded;
             let fr = match &d.data {
@@ -3033,150 +3055,214 @@ impl MapParticlesGpu {
             if let Some(baked) = baked {
                 let tile: [u8; 32] = fr.side.get("atlas.d12").and_then(|b| b.get(..32)).ok_or_else(|| bad("atlas frame"))?.try_into().unwrap();
                 if tile != baked {
-                    bytes = Some(atlas_vertices(shared, &tile)?);
+                    need(shared.len() == 4 * super::batch::VFX76, "four-corner atlas geometry")?;
+                    custom_vb = None;
+                    atlas_tile = Some(tile);
                 }
             }
             if lit {
-                if let Some(corners) = record_normal_bend(rec, fr, &inst.world, view)? {
-                    apply_normal_bend(bytes.get_or_insert_with(|| shared.to_vec()), &corners)?;
-                    st.bend_draws += 1;
+                let corners = if let Some(corners) = record_normal_bend(rec, fr, &inst.world, view)? {
+                    Some(corners)
                 } else if let Some(corners) = super::plane_lit::corners(rec, fr)? {
-                    // Lit plane5 quads (the bonfire smoke cards) had a zero tangent.
                     super::plane_lit::diag(&inst.key, d.record, "bend", || format!("plane5 corners {:?}", corners[0]));
-                    apply_normal_bend(bytes.get_or_insert_with(|| shared.to_vec()), &corners)?;
-                    st.bend_draws += 1;
-                } else if let Some(corners) = super::fastlit_billboard::oriented_corners(rec, fr, camera, &stream[..])? {
-                    apply_normal_bend(bytes.get_or_insert_with(|| shared.to_vec()), &corners)?;
+                    Some(corners)
+                } else {
+                    super::fastlit_billboard::oriented_corners(rec, fr, camera, &stream[..])?
+                };
+                if let Some(corners) = corners {
+                    if let Some(vb) = custom_vb.as_mut() {
+                        apply_normal_bend(vb, &corners)?;
+                    } else {
+                        super::batch::validate_bend_quad(shared)?;
+                        bend_corners = Some(corners);
+                    }
                     st.bend_draws += 1;
                 }
                 super::plane_lit::diag(&inst.key, d.record, "lit", || format!("pass {pass:?} pos {:?} scale {:?} plane5 {:?}", floats::<4>(&fr.sample[..], 0).ok(), floats::<4>(&fr.sample[..], 16).ok(), fr.side.get("source-plane5.d12").and_then(|p| floats::<7>(p, 0).ok())));
             }
         }
-        // batch: a billboard quad of one renderer joins its instance's batch of this frame (one draw per renderer, as the
-        // original billboarder submits it); built and placed in `finish`.
         let mut stream = stream;
-        if !behind_caster && pass != ParticlePass::Opaque && !lit && super::batch::on() {
-            let (svb, sib) = &streamer.catalogue.effects[&inst.key].geometry[d.record];
-            if super::batch::batchable(&bank[..], &stream[..], bytes.is_some(), svb, sib) {
-                match self.join(d.instance, record_id, group_id, pass, camera.model_view, bank, stream) {
-                    None => return Ok(()),
-                    Some((b, s)) => (bank, stream) = (b, s),
-                }
-            }
-        }
         if lit {
-            // The exact PS/VS inputs of the lit bonfire cards.
             super::plane_lit::gain(&inst.key, rec, &mut stream[..]);
             super::plane_lit::diag(&inst.key, d.record, "dump", || {
                 let hex = |b: &[u8]| b.chunks_exact(4).map(|w| format!("{:08x}", u32::from_le_bytes(w.try_into().unwrap()))).collect::<Vec<_>>().join(" ");
-                format!("cb3[0..17] {} | vscb4[0..18] {} | vscb10[0] {} | pscb4[0..8] {} | pscb3 {} | stream {} | vb {}", hex(&bank[..272]), hex(&bank[512..512 + 288]), hex(&bank[1024..1040]), hex(&bank[1280..1280 + 128]), hex(&bank[2560..2560 + 208]), hex(&stream[..304]), bytes.as_deref().map_or("shared".into(), |b| hex(&b[..b.len().min(76 * 4)])))
+                let shared = &streamer.catalogue.effects[&inst.key].geometry[d.record].0;
+                let mat_vb = (custom_vb.is_none() && (atlas_tile.is_some() || bend_corners.is_some()))
+                    .then(|| super::batch::materialize_quad(shared, atlas_tile.as_ref(), bend_corners.as_ref()).ok())
+                    .flatten();
+                let vb_hex = custom_vb
+                    .as_deref()
+                    .or(mat_vb.as_ref().map(|a| &a[..]))
+                    .map_or("shared".into(), |b| hex(&b[..b.len().min(76 * 4)]));
+                format!("cb3[0..17] {} | vscb4[0..18] {} | vscb10[0] {} | pscb4[0..8] {} | pscb3 {} | stream {} | vb {}", hex(&bank[..272]), hex(&bank[512..512 + 288]), hex(&bank[1024..1040]), hex(&bank[1280..1280 + 128]), hex(&bank[2560..2560 + 208]), hex(&stream[..304]), vb_hex)
             });
         }
+        let (svb, sib) = &streamer.catalogue.effects[&inst.key].geometry[d.record];
+        if super::batch::can_batch_draw(behind_caster, pass, billboard_pair, super::batch::on(), custom_vb.is_some(), &bank[..], &stream[..], svb, sib) {
+            let cross_instance = super::batch::cross_instance_on() && !crate::classfx::war_cry_trace::enabled();
+            let bank_hash = super::batch::bank_hash(&bank[..]);
+            self.join(d.instance, record_id, group_id, pass, lit, cross_instance, bank_hash, camera.model_view, PendingMember { bank, stream, record_id, atlas_tile, bend_corners });
+            return Ok(());
+        }
+        let shared = &streamer.catalogue.effects[&inst.key].geometry[d.record].0;
+        let mat_vb = if custom_vb.is_none() && (atlas_tile.is_some() || bend_corners.is_some()) {
+            Some(super::batch::materialize_quad(shared, atlas_tile.as_ref(), bend_corners.as_ref())?)
+        } else {
+            None
+        };
+        let vb_slice = custom_vb.as_deref().or(mat_vb.as_ref().map(|a| &a[..]));
         let t0 = std::time::Instant::now();
-        // This draw's bank, stream and own vertices go to the frame ring (one belt write
-        // per ring buffer in `update`); same bytes before the same draw as the former per-slot buffers.
-        let (ring, vb) = self.cpu.push(&bank[..], &stream[..], bytes.as_deref());
+        let (ring, vb) = self.cpu.push(&bank[..], &stream[..], vb_slice);
         st.atlas_vb_writes += vb.is_some() as usize;
         st.write_ms += t0.elapsed().as_secs_f64() * 1e3;
         st.bank_bytes_written += BANK + STREAM;
         self.frame_items.push(Item { instance: d.instance, pass, behind_caster, record_id, group_id, ring, vb, batch: None });
         Ok(())
     }
-    /// batch: adds a batchable draw to the open batch of (instance, shared groups, pass); a member whose bank differs
-    /// from the batch's first outside the model page, or whose quad differs, is handed back and drawn on its own.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn join(&mut self, instance: u64, record_id: usize, group_id: usize, pass: ParticlePass, mv: M4, bank: Box<[u8; BANK]>, stream: Box<[u8; STREAM]>) -> Option<(Box<[u8; BANK]>, Box<[u8; STREAM]>)> {
+    #[allow(clippy::too_many_arguments)]
+    fn join(&mut self, instance: u64, record_id: usize, group_id: usize, pass: ParticlePass, lit: bool, cross_instance: bool, bank_hash: u64, mv: M4, member: PendingMember) {
         let rkey = self.records.key_by_id(record_id);
-        let key = (instance, group_id, pass as u8 | self.transp.as_ref().map_or(0, |t| t.level(&rkey.0, rkey.1, false, pass)) << 4); // One level per batch
+        let pass_lvl = pass as u8 | self.transp.as_ref().map_or(0, |t| t.level(&rkey.0, rkey.1, false, pass)) << 4;
+        let scope = if cross_instance { 0 } else { instance };
+        let key = (scope, group_id, pass_lvl, bank_hash);
         if let Some(&i) = self.open.get(&key) {
             let b = &mut self.batches[i];
-            let same_quad = record_id == b.record_id || {
-                let (a, c) = (self.records.get_by_id(record_id), self.records.get_by_id(b.record_id));
-                Arc::ptr_eq(&a.vertex, &c.vertex) && Arc::ptr_eq(&a.index, &c.index)
-            };
-            if !same_quad || !super::batch::same_draw(&b.members[0].0[..], &bank[..]) {
-                return Some((bank, stream));
+            if b.members.len() < crate::prepared::packaging::DRAW_LIMIT && super::batch::same_draw(&b.members[0].bank[..], &member.bank[..]) {
+                b.members.push(member);
+                return;
             }
-            b.members.push((bank, stream));
-            return None;
         }
         self.open.insert(key, self.batches.len());
-        self.batches.push(Pending { item: self.frame_items.len(), record_id, mv, members: vec![(bank, stream)] });
+        self.batches.push(Pending { item: self.frame_items.len(), record_id, mv, lit, cross_instance, members: vec![member] });
         self.frame_items.push(Item { instance, pass, behind_caster: false, record_id, group_id, ring: usize::MAX, vb: None, batch: None });
-        None
     }
-    /// batch: places this frame's batches in the frame ring (before `flush_ring`): a single member as the former draw,
-    /// more as one draw (`batch::build`: SoA stream, expanded quads, indices, quad and owner count N).
     fn finish(&mut self, streamer: &ParticleStreamer, st: &mut ParticleGpuStats) {
         self.open.clear();
         self.bstream.clear();
         self.bib.clear();
         self.placed.clear();
-        for b in std::mem::take(&mut self.batches) {
-            let built = match b.members.len() {
-                1 => None,
-                _ => {
-                    let rkey = self.records.key_by_id(b.record_id);
-                    let members: Vec<(&[u8], &[u8])> = b.members.iter().map(|(x, y)| (&x[..], &y[..])).collect();
-                    let geometry = streamer.catalogue.effects.get(&rkey.0).and_then(|e| e.geometry.get(rkey.1)).ok_or_else(|| bad("shared quad of the batch"));
-                    match geometry.and_then(|(vb, ib)| super::batch::build(&members, vb, ib, &b.mv)) {
-                        Ok(x) => Some(x),
-                        Err(e) => {
-                            st.refused_draws += b.members.len(); // the placeholder item keeps ring usize::MAX: not encoded
-                            println!("906 particles batch {} record {}: batch of {} REFUSED from frame draw ({e})", rkey.0, rkey.1, b.members.len());
-                            continue;
-                        }
+        let batches = std::mem::take(&mut self.batches);
+        let mut multi = Vec::new();
+        for b in batches {
+            if b.members.len() == 1 {
+                let m = &b.members[0];
+                let rkey = self.records.key_by_id(m.record_id);
+                let mat_vb = (m.atlas_tile.is_some() || m.bend_corners.is_some()).then(|| {
+                    streamer
+                        .catalogue
+                        .effects
+                        .get(&rkey.0)
+                        .and_then(|e| e.geometry.get(rkey.1))
+                        .ok_or_else(|| bad("shared quad of the batch"))
+                        .and_then(|(svb, _)| super::batch::materialize_quad(svb, m.atlas_tile.as_ref(), m.bend_corners.as_ref()))
+                });
+                let mat_vb = match mat_vb.transpose() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        st.refused_draws += 1;
+                        println!("906 particles batch {} record {}: single draw REFUSED ({e})", rkey.0, rkey.1);
+                        continue;
                     }
-                }
-            };
-            let it = &mut self.frame_items[b.item];
-            match built {
-                None => {
-                    let (bank, stream) = &b.members[0];
-                    let (ring, _) = self.cpu.push(&bank[..], &stream[..], None);
-                    it.ring = ring;
-                    st.bank_bytes_written += BANK + STREAM;
-                }
-                Some((bank, soa, vertices, indices)) => {
-                    let (ring, vb) = self.cpu.push(&bank, &[0u8; STREAM], Some(&vertices));
+                };
+                let (ring, vb) = self.cpu.push(&m.bank[..], &m.stream[..], mat_vb.as_ref().map(|a| &a[..]));
+                let it = &mut self.frame_items[b.item];
+                it.ring = ring;
+                it.vb = vb;
+                st.atlas_vb_writes += vb.is_some() as usize;
+                st.bank_bytes_written += BANK + STREAM;
+            } else {
+                multi.push(b);
+            }
+        }
+        for b in multi {
+            let rkey = self.records.key_by_id(b.record_id);
+            let members: Result<Vec<super::batch::BatchMember<'_>>> = b
+                .members
+                .iter()
+                .map(|m| {
+                    let mk = self.records.key_by_id(m.record_id);
+                    let (svb, sib) = streamer.catalogue.effects.get(&mk.0).and_then(|e| e.geometry.get(mk.1)).ok_or_else(|| bad("shared quad of the batch"))?;
+                    Ok(super::batch::BatchMember {
+                        bank: &m.bank[..],
+                        stream: &m.stream[..],
+                        shared_vb: svb,
+                        shared_ib: sib,
+                        atlas_tile: m.atlas_tile,
+                        bend_corners: m.bend_corners,
+                    })
+                })
+                .collect();
+            let mv = (!b.cross_instance).then_some(&b.mv);
+            match members.and_then(|m| super::batch::build_members(&m, mv, b.lit)) {
+                Ok((bank, soa, vertices, indices)) => {
+                    let (ring, vb) = self.cpu.push_batch(&bank, &vertices);
                     let stream = (self.bstream.len() as u64, soa.len() as u64);
                     self.bstream.extend_from_slice(&soa);
+                    let padded = self.bstream.len().next_multiple_of(super::batch::STREAM_ALIGN);
+                    self.bstream.resize(padded, 0);
                     let ib = (self.bib.len() as u64, (indices.len() / 4) as u32);
                     self.bib.extend_from_slice(&indices);
+                    let it = &mut self.frame_items[b.item];
                     (it.ring, it.vb, it.batch) = (ring, vb, Some(self.placed.len()));
-                    self.placed.push(Placed { stream, ib, group: None });
+                    self.placed.push(Placed { stream, ib, group: None, group_key: None });
                     st.batches += 1;
                     st.batched_draws += b.members.len();
                     st.bank_bytes_written += BANK + soa.len();
+                }
+                Err(e) => {
+                    st.refused_draws += b.members.len();
+                    println!("906 particles batch {} record {}: batch of {} REFUSED from frame draw ({e})", rkey.0, rkey.1, b.members.len());
                 }
             }
         }
         st.batch_items = self.frame_items.len();
     }
-    /// batch: writes the batches' streams and indices (after `flush_ring`) and binds each batch's stream range.
-    fn flush_batches(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<()> {
-        if self.placed.is_empty() {
-            return Ok(());
-        }
-        for (cpu, gpu, usage, label) in [(&self.bstream, &mut self.gstream, wgpu::BufferUsages::STORAGE, "887 batch SoA stream ring"), (&self.bib, &mut self.gib, wgpu::BufferUsages::INDEX, "887 batch index ring")] {
-            let n = cpu.len() as u64;
-            if gpu.as_ref().is_none_or(|g| g.1 < n) {
-                let cap = n.next_power_of_two().max(1 << 16);
+    /// Grow (if needed) and upload the batch SoA stream and index rings.
+    /// Always invalidates `self.pcpu` cached bind groups whenever `self.gstream` is replaced,
+    /// regardless of whether the upload came from `flush_batches` or `pcpu::flush`.
+    pub(super) fn upload_batch_rings(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let need_stream = self
+            .placed
+            .iter()
+            .map(|p| p.stream.0 + super::batch::stream_bind_bytes(p.stream.1))
+            .max()
+            .unwrap_or(0)
+            .max(self.bstream.len() as u64);
+        let mut regrown = false;
+        for (cpu, need_cap, gpu, usage, label, is_stream) in [
+            (&self.bstream, need_stream, &mut self.gstream, wgpu::BufferUsages::STORAGE, "887 batch SoA stream ring", true),
+            (&self.bib, self.bib.len() as u64, &mut self.gib, wgpu::BufferUsages::INDEX, "887 batch index ring", false),
+        ] {
+            if gpu.as_ref().is_none_or(|g| g.1 < need_cap) {
+                let cap = need_cap.next_power_of_two().max(1 << 16);
                 if let Some((old, _)) = gpu.take() {
                     self.released.push(old);
                 }
                 *gpu = Some((device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: cap, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }), cap));
+                regrown |= is_stream;
             }
             crate::frame_upload::write(queue, &gpu.as_ref().unwrap().0, 0, cpu);
         }
+        if regrown {
+            self.pcpu.invalidate();
+        }
+    }
+    fn flush_batches(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<()> {
+        if self.placed.is_empty() {
+            return Ok(());
+        }
+        self.upload_batch_rings(device, queue);
         let buffer = &self.gstream.as_ref().expect("written above").0;
         let mut groups = Vec::with_capacity(self.placed.len());
         for it in self.frame_items.iter().filter(|it| it.batch.is_some()) {
-            let p = &self.placed[it.batch.unwrap()];
-            groups.push((it.batch.unwrap(), self.make_groups(device, it.record_id, Some((buffer, p.stream.1)))?));
+            let i = it.batch.unwrap();
+            let p = &self.placed[i];
+            let bucket = super::batch::stream_bind_bytes(p.stream.1);
+            groups.push((i, (it.group_id, bucket), self.make_groups(device, it.record_id, Some((buffer, bucket)))?));
         }
-        for (i, [g0, _]) in groups {
+        for (i, key, [g0, _]) in groups {
             self.placed[i].group = Some(g0);
+            self.placed[i].group_key = Some(key);
         }
         Ok(())
     }
@@ -3759,52 +3845,162 @@ impl MapParticlesGpu {
         pass.set_viewport(0., 0., self.extent[0] as f32, self.extent[1] as f32, 0., 1.);
         pass.draw(0..3, 0..1);
     }
-    /// transp: the former per-item draw loop of `encode_passes` (moved unchanged; the reduced levels reuse it).
     fn draw_group(&self, pass: &mut wgpu::RenderPass<'_>, group: &[&Item], mut trace: Option<&mut crate::classfx::war_cry_trace::Frame>) -> Result<()> {
+        let sorted = sort_order_independent_items(group, |rid| self.records.get_by_id(rid).pair);
+        let items = sorted.as_deref().unwrap_or(group);
         let mut offs = Vec::with_capacity(16);
-        for it in group {
+        let mut state = PassStateTracker::default();
+        for it in items {
             if it.ring == usize::MAX {
-                continue; // batch: a refused batch
+                continue;
             }
             let rg = self.records.get_by_id(it.record_id);
             let gpu = self.pairs[rg.pair].as_ref().expect("a drawn record's pair is built with it");
             let groups = self.groups.get_by_id(it.group_id).ok_or_else(|| bad("shared draw group dropped between update and encode"))?;
-            if let Some(p) = it.batch.map(|i| &self.placed[i]) {
-                // batch: one draw of the renderer's N quads (own group 0 over the batch's stream range).
+            if state.need_pipeline(rg.pair) {
+                pass.set_pipeline(&gpu.pipeline);
+            }
+            if let Some(batch_idx) = it.batch {
+                let p = &self.placed[batch_idx];
                 let (g0, ib) = (p.group.as_ref().ok_or_else(|| bad("batch group not built"))?, &self.gib.as_ref().ok_or_else(|| bad("batch index ring"))?.0);
                 let vb = &self.vb.as_ref().ok_or_else(|| bad("batch vertex ring"))?.0;
                 let (o, n) = it.vb.ok_or_else(|| bad("batch vertices"))?;
-                pass.set_pipeline(&gpu.pipeline);
                 offs.clear();
                 offs.extend(gpu.dynamic[0].iter().map(|d| match d {
                     Dyn::Bank(c) => (it.ring * BANK) as u32 + *c as u32,
                     Dyn::Stream => p.stream.0 as u32,
                 }));
-                pass.set_bind_group(0, g0, &offs);
-                pass.set_bind_group(1, &groups[1], offsets(&gpu.dynamic[1], it.ring, &mut offs));
-                pass.set_vertex_buffer(0, vb.slice(o..o + n));
-                pass.set_index_buffer(ib.slice(p.ib.0..p.ib.0 + 4 * p.ib.1 as u64), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..p.ib.1, 0, 0..1);
+                let bg0_key = match p.group_key {
+                    Some((gid, bucket)) => BgKey::Batch(gid, bucket),
+                    None => BgKey::BatchUnique(batch_idx),
+                };
+                if state.need_bind_group(0, bg0_key, &offs) {
+                    pass.set_bind_group(0, g0, &offs);
+                }
+                let offs1 = offsets(&gpu.dynamic[1], it.ring, &mut offs);
+                if state.need_bind_group(1, BgKey::Shared(it.group_id), offs1) {
+                    pass.set_bind_group(1, &groups[1], offs1);
+                }
+                if state.need_vb(VbKey::Ring(o, n)) {
+                    pass.set_vertex_buffer(0, vb.slice(o..o + n));
+                }
+                if state.need_ib(IbKey::BatchRing) {
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                }
+                debug_assert_eq!(p.ib.0 % 4, 0);
+                let first_index = (p.ib.0 / 4) as u32;
+                pass.draw_indexed(first_index..first_index + p.ib.1, 0, 0..1);
                 if let Some(frame) = trace.as_deref_mut() {
                     frame.encoded(it.instance, p.ib.1);
                 }
                 continue;
             }
-            pass.set_pipeline(&gpu.pipeline);
-            // The draw's ring place through the dynamic offsets.
-            pass.set_bind_group(0, &groups[0], offsets(&gpu.dynamic[0], it.ring, &mut offs));
-            pass.set_bind_group(1, &groups[1], offsets(&gpu.dynamic[1], it.ring, &mut offs));
-            match (it.vb, &self.vb) {
-                (Some((o, n)), Some((vb, _))) => pass.set_vertex_buffer(0, vb.slice(o..o + n)),
-                _ => pass.set_vertex_buffer(0, rg.vertex.slice(..)),
+            let offs0 = offsets(&gpu.dynamic[0], it.ring, &mut offs);
+            if state.need_bind_group(0, BgKey::Shared(it.group_id), offs0) {
+                pass.set_bind_group(0, &groups[0], offs0);
             }
-            pass.set_index_buffer(rg.index.slice(..), wgpu::IndexFormat::Uint32);
+            let offs1 = offsets(&gpu.dynamic[1], it.ring, &mut offs);
+            if state.need_bind_group(1, BgKey::Shared(it.group_id), offs1) {
+                pass.set_bind_group(1, &groups[1], offs1);
+            }
+            match (it.vb, &self.vb) {
+                (Some((o, n)), Some((vb, _))) => {
+                    if state.need_vb(VbKey::Ring(o, n)) {
+                        pass.set_vertex_buffer(0, vb.slice(o..o + n));
+                    }
+                }
+                _ => {
+                    if state.need_vb(VbKey::Shared(Arc::as_ptr(&rg.vertex) as usize)) {
+                        pass.set_vertex_buffer(0, rg.vertex.slice(..));
+                    }
+                }
+            }
+            if state.need_ib(IbKey::Shared(Arc::as_ptr(&rg.index) as usize)) {
+                pass.set_index_buffer(rg.index.slice(..), wgpu::IndexFormat::Uint32);
+            }
             pass.draw_indexed(0..rg.count, 0, 0..1);
             if let Some(frame) = trace.as_deref_mut() {
                 frame.encoded(it.instance, rg.count);
             }
         }
         Ok(())
+    }
+}
+
+fn sort_order_independent_items<'a>(group: &[&'a Item], pair_of: impl Fn(usize) -> usize) -> Option<Vec<&'a Item>> {
+    if group.len() <= 1 || group.iter().any(|it| it.pass == ParticlePass::Opaque) {
+        return None;
+    }
+    let mut sorted = group.to_vec();
+    sorted.sort_by_key(|it| (pair_of(it.record_id), it.batch.is_some(), it.group_id, it.record_id));
+    Some(sorted)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BgKey {
+    Shared(usize),
+    Batch(usize, u64),
+    BatchUnique(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VbKey {
+    Shared(usize),
+    Ring(u64, u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IbKey {
+    Shared(usize),
+    BatchRing,
+}
+
+#[derive(Default)]
+struct PassStateTracker {
+    pipeline: Option<usize>,
+    bind_group: [Option<BgKey>; 2],
+    dyn_offs: [Vec<u32>; 2],
+    vb: Option<VbKey>,
+    ib: Option<IbKey>,
+}
+
+impl PassStateTracker {
+    fn need_pipeline(&mut self, pair: usize) -> bool {
+        if self.pipeline == Some(pair) {
+            return false;
+        }
+        self.pipeline = Some(pair);
+        // Distinct shader pairs own distinct pipeline layouts, so previously bound groups are invalidated.
+        self.bind_group = [None, None];
+        self.dyn_offs[0].clear();
+        self.dyn_offs[1].clear();
+        true
+    }
+
+    fn need_bind_group(&mut self, slot: usize, key: BgKey, offs: &[u32]) -> bool {
+        if self.bind_group[slot] == Some(key) && self.dyn_offs[slot].as_slice() == offs {
+            return false;
+        }
+        self.bind_group[slot] = Some(key);
+        self.dyn_offs[slot].clear();
+        self.dyn_offs[slot].extend_from_slice(offs);
+        true
+    }
+
+    fn need_vb(&mut self, key: VbKey) -> bool {
+        if self.vb == Some(key) {
+            return false;
+        }
+        self.vb = Some(key);
+        true
+    }
+
+    fn need_ib(&mut self, key: IbKey) -> bool {
+        if self.ib == Some(key) {
+            return false;
+        }
+        self.ib = Some(key);
+        true
     }
 }
 
@@ -4693,6 +4889,86 @@ mod tests {
             direct_bcn_identity("data/HD/VFX/Textures/White.Texture"),
             direct_bcn_identity("data/hd/vfx/textures/white.texture")
         );
+    }
+
+    #[test]
+    fn pass_state_tracker_deduplicates_and_invalidates_on_pipeline_or_offset_change() {
+        let mut st = PassStateTracker::default();
+        assert!(st.need_pipeline(0));
+        assert!(!st.need_pipeline(0));
+        assert!(st.need_bind_group(0, BgKey::Shared(1), &[0, 512, 0]));
+        assert!(!st.need_bind_group(0, BgKey::Shared(1), &[0, 512, 0]));
+        assert!(st.need_bind_group(0, BgKey::Shared(1), &[3072, 3584, 512]), "dynamic offset change must rebind");
+        assert!(st.need_bind_group(1, BgKey::Shared(1), &[]));
+        assert!(!st.need_bind_group(1, BgKey::Shared(1), &[]), "static group 1 skips rebind");
+        assert!(st.need_vb(VbKey::Shared(0x1000)));
+        assert!(!st.need_vb(VbKey::Shared(0x1000)));
+        assert!(st.need_ib(IbKey::BatchRing));
+        assert!(!st.need_ib(IbKey::BatchRing));
+
+        assert!(st.need_pipeline(2), "pipeline change invalidates both bind groups");
+        assert!(st.need_bind_group(0, BgKey::Shared(1), &[3072, 3584, 512]));
+        assert!(st.need_bind_group(1, BgKey::Shared(1), &[]));
+        assert!(!st.need_vb(VbKey::Shared(0x1000)), "pipeline change keeps vertex buffer bound");
+        assert!(!st.need_ib(IbKey::BatchRing), "pipeline change keeps index buffer bound");
+
+        assert!(st.need_bind_group(0, BgKey::Batch(1, 1024), &[0, 512, 256]));
+        assert!(!st.need_bind_group(0, BgKey::Batch(1, 1024), &[0, 512, 256]));
+        assert!(st.need_bind_group(0, BgKey::Batch(1, 2048), &[0, 512, 256]), "distinct bucket rebinds");
+        assert!(st.need_vb(VbKey::Ring(0, 304)));
+        assert!(st.need_vb(VbKey::Ring(304, 304)));
+        assert!(st.need_ib(IbKey::Shared(0x2000)));
+    }
+
+    #[test]
+    fn ring_cpu_push_batch_omits_dummy_stream_slots() {
+        let mut cpu = RingCpu::default();
+        let bank = [3u8; BANK];
+        let stream = [7u8; STREAM];
+        let verts = [9u8; 4 * 76 * 3];
+        cpu.begin();
+        let (r0, vb0) = cpu.push(&bank, &stream, None);
+        let (r1, vb1) = cpu.push_batch(&bank, &verts);
+        let (r2, vb2) = cpu.push_batch(&bank, &verts);
+        assert_eq!((r0, r1, r2), (0, 1, 2));
+        assert!(vb0.is_none());
+        assert_eq!(vb1, Some((0, verts.len() as u64)));
+        assert_eq!(vb2, Some((verts.len() as u64, verts.len() as u64)));
+        assert_eq!(cpu.bank_bytes().len(), 3 * BANK);
+        assert_eq!(cpu.stream_bytes().len(), STREAM, "batched slots must not inflate stream uploads");
+    }
+
+    #[test]
+    fn order_independent_draw_sort_preserves_opaque_and_groups_transparent_by_pipeline() {
+        let mk = |pass, record_id, group_id, batch| Item {
+            instance: 1,
+            pass,
+            behind_caster: false,
+            record_id,
+            group_id,
+            ring: 0,
+            vb: None,
+            batch,
+        };
+        let opaque = [
+            mk(ParticlePass::Opaque, 2, 1, None),
+            mk(ParticlePass::Opaque, 0, 0, None),
+            mk(ParticlePass::Opaque, 1, 0, None),
+        ];
+        let opaque_refs: Vec<&Item> = opaque.iter().collect();
+        assert!(sort_order_independent_items(&opaque_refs, |rid| rid).is_none(), "opaque pass order must never change");
+
+        let weighted = [
+            mk(ParticlePass::Weighted, 2, 1, None),
+            mk(ParticlePass::Weighted, 0, 0, Some(0)),
+            mk(ParticlePass::Weighted, 1, 0, None),
+            mk(ParticlePass::Weighted, 3, 1, Some(1)),
+        ];
+        let w_refs: Vec<&Item> = weighted.iter().collect();
+        let pairs = [1usize, 0, 1, 0];
+        let sorted = sort_order_independent_items(&w_refs, |rid| pairs[rid]).unwrap();
+        let got: Vec<usize> = sorted.iter().map(|it| it.record_id).collect();
+        assert_eq!(got, vec![1, 3, 2, 0], "weighted items group by (pair, is_batch, group_id, record_id)");
     }
 
     /// Every vs_popcorn_mesh_v VERTEX_DISPLACEMENT variant the Default Mesh adapter selects (COLORS and
