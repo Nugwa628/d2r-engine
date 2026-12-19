@@ -2109,17 +2109,19 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             continue;
         }
         if target_state::is_target_state_row(row) {
-            let plan = TargetStatePlan::read(r, id, row, &states, &overlays, caster).map(|target| {
+            let plan = TargetStatePlan::read(r, id, row, &states, &overlays, caster.clone()).map(|target| {
                 let plan = target.plan();
                 lines.push((id, format!("{name} ({id}, {class}): {}", target.summary())));
                 register_state(id, ClassStatePlan::TargetState(target));
                 plan
             });
-            if let Err(e) = &plan {
-                lines.push((id, format!("{name} ({id}, {class}): WITHHELD (target state: {e})")));
+            if hard || plan.is_ok() {
+                if let Err(e) = &plan {
+                    lines.push((id, format!("{name} ({id}, {class}): WITHHELD (target state: {e})")));
+                }
+                out.push((id, plan));
+                continue;
             }
-            out.push((id, plan));
-            continue;
         }
         if is_state_skill(row, &states) {
             let plan = class_buff_plan(r, id, row, &states, &overlays, &caster).map(|b| {
@@ -2129,41 +2131,34 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
                 register_state(id, ClassStatePlan::Buff(b, state_group(&skills, &states, row)));
                 top
             });
-            if let Err(e) = &plan {
-                lines.push((id, format!("{name} ({id}, {class}): WITHHELD (state skill: {e})")));
-            }
-            out.push((id, plan));
-            continue;
-        }
-        let plan = match cast::plan(r, id) {
-            Ok(mut p) => {
-                match &caster {
-                    Ok(c) => (p.caster, p.caster_withheld) = (c.clone(), None),
-                    Err(e) => (p.caster, p.caster_withheld) = (None, Some(e.clone())),
+            if hard || plan.is_ok() {
+                if let Err(e) = &plan {
+                    lines.push((id, format!("{name} ({id}, {class}): WITHHELD (state skill: {e})")));
                 }
+                out.push((id, plan));
+                continue;
+            }
+        }
+        let plan = match resolve_class_plan(r, id, &name, hard, &caster) {
+            Ok(ClassPlanSource::Missile(p)) => {
                 lines.push((id, format!("{name} ({id}, {class}): missile {} -> {}{}{holy_bolt_status}", p.missile, p.program, p.caster.as_ref().map_or_else(|| p.caster_withheld.as_ref().map_or(String::new(), |w| format!("; caster overlay WITHHELD ({w})")), |c| format!("; caster overlay {} -> {}", c.overlay, c.program)))));
                 Ok(p)
             }
-            Err(missile) => match &caster {
-                Ok(Some(c)) => {
-                    let mut p = clip_plan(id, &name, "", 1.0);
-                    p.missile = format!("caster-{}", c.overlay.to_ascii_lowercase());
-                    p.caster = Some(c.clone());
-                    let status = match &shout {
-                        Some(Ok(())) => match &war_cry_travel {
-                            Some(Ok(plan)) => format!("; SrvDo068 live physical stun ring -> {}", plan.program),
-                            Some(Err(error)) => format!("; SrvDo068 live physical stun ring; travel WITHHELD ({error})"),
-                            None => "; SrvDo068 live physical stun ring".to_owned(),
-                        },
-                        Some(Err(error)) => format!("; gameplay WITHHELD ({error})"),
-                        None => format!(" alone (missile: {missile})"),
-                    };
-                    lines.push((id, format!("{name} ({id}, {class}): caster overlay {} -> {}{status}", c.overlay, c.program)));
-                    Ok(p)
-                }
-                Ok(None) => Err(format!("missile: {missile}; no castoverlay")),
-                Err(e) => Err(format!("missile: {missile}; caster overlay: {e}")),
-            },
+            Ok(ClassPlanSource::CasterOnly { plan: p, missile_err: missile }) => {
+                let c = p.caster.as_ref().expect("caster-only plan carries its caster overlay");
+                let status = match &shout {
+                    Some(Ok(())) => match &war_cry_travel {
+                        Some(Ok(plan)) => format!("; SrvDo068 live physical stun ring -> {}", plan.program),
+                        Some(Err(error)) => format!("; SrvDo068 live physical stun ring; travel WITHHELD ({error})"),
+                        None => "; SrvDo068 live physical stun ring".to_owned(),
+                    },
+                    Some(Err(error)) => format!("; gameplay WITHHELD ({error})"),
+                    None => format!(" alone (missile: {missile})"),
+                };
+                lines.push((id, format!("{name} ({id}, {class}): caster overlay {} -> {}{status}", c.overlay, c.program)));
+                Ok(p)
+            }
+            Err(e) => Err(e),
         };
         if let Err(e) = &plan {
             lines.push((id, format!("{name} ({id}, {class}): WITHHELD ({e})")));
@@ -2218,6 +2213,45 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
     out.extend(crate::map_particles::castapi::andariel::pack_plans(r)); // Andariel death control programs
     out.extend(crate::map_particles::castapi::suicide::pack_plans(r)); // Suicide minion explosion programs
     out
+}
+
+enum ClassPlanSource {
+    Missile(MissilePlan),
+    CasterOnly { plan: MissilePlan, missile_err: String },
+}
+
+fn resolve_class_plan(
+    r: Read,
+    id: u32,
+    name: &str,
+    hard: bool,
+    caster: &Result<Option<CasterPlan>, String>,
+) -> Result<ClassPlanSource, String> {
+    let resolved = if hard {
+        cast::plan(r, id)
+    } else {
+        crate::map_particles::castapi::GenericCast::resolve(r, id).map(|gc| gc.pack_plan())
+    };
+    match resolved {
+        Ok(mut p) => {
+            match caster {
+                Ok(c) => (p.caster, p.caster_withheld) = (c.clone(), None),
+                Err(e) if p.caster.is_none() => (p.caster, p.caster_withheld) = (None, Some(e.clone())),
+                Err(_) => {}
+            }
+            Ok(ClassPlanSource::Missile(p))
+        }
+        Err(missile) => match caster {
+            Ok(Some(c)) => {
+                let mut p = clip_plan(id, name, "", 1.0);
+                p.missile = format!("caster-{}", c.overlay.to_ascii_lowercase());
+                p.caster = Some(c.clone());
+                Ok(ClassPlanSource::CasterOnly { plan: p, missile_err: missile })
+            }
+            Ok(None) => Err(format!("missile: {missile}; no castoverlay")),
+            Err(e) => Err(format!("missile: {missile}; caster overlay: {e}")),
+        },
+    }
 }
 
 /// skill id -> its class's `combined.timelines` (classes without a readable file are left out: the cast then names
@@ -2523,5 +2557,73 @@ mod tests {
         }
         assert!(instance.spawned_totals.iter().any(|&count| count > 0));
         println!("Bind Demon original opening allocated particles by layer {:?}", instance.spawned_totals);
+    }
+
+    #[test]
+    fn non_retail_class_plan_routes_through_generic_and_falls_back_to_castoverlay() {
+        let skills_txt = concat!(
+            "skill\t*Id\tcharclass\tsrvdofunc\tlob\tsrvmissile\tcltmissile\tcastoverlay\tsummon\n",
+            "test_client_bolt\t910\tama\t\t\t\ttestbolt\ttestcast\t\n",
+            "test_lob_bolt\t911\tama\t\t1\ttestbolt\t\t\t\n",
+            "test_summon_only\t912\tnec\t\t\t\t\ttestcast\ttestminion\n",
+            "test_bare_melee\t913\tbar\t\t\t\t\t\t\n",
+        );
+        let missiles_txt = "Missile\tVel\tVelLev\tRange\tpSrvDoFunc\ntestbolt\t16\t0\t30\t1\n";
+        let missiles_json = serde_json::json!({"testbolt": "test_bolt"}).to_string();
+        let bolt_def = serde_json::json!({
+            "entities": [{"name": "root", "components": [{"type": "VfxDefinitionComponent", "filename": "fx/test_bolt.particles"}]}]
+        }).to_string();
+        let cast_def = serde_json::json!({
+            "entities": [{"components": [{"type": "VfxDefinitionComponent", "filename": "data/hd/vfx/particles/overlays/common/test_cast.particles"}]}]
+        }).to_string();
+        let overlays_txt = "overlay\tCharacter\ntestcast\tCommon\n";
+        let files: BTreeMap<&str, Vec<u8>> = BTreeMap::from([
+            (SKILLS_TXT, skills_txt.as_bytes().to_vec()),
+            (crate::map_particles::cast::MISSILES_TXT, missiles_txt.as_bytes().to_vec()),
+            (crate::map_particles::cast::MISSILES_JSON, missiles_json.into_bytes()),
+            ("data/hd/missiles/test_bolt.json", bolt_def.into_bytes()),
+            (OVERLAY_TXT, overlays_txt.as_bytes().to_vec()),
+            ("data/hd/overlays/common/testcast.json", cast_def.into_bytes()),
+        ]);
+        let read = |rel: &str| files.get(rel).cloned().ok_or_else(|| format!("{rel} absent"));
+        let skills = tsv_rows(skills_txt.as_bytes());
+        let overlays = tsv_rows(overlays_txt.as_bytes());
+
+        // Non-retail skill with only cltmissile resolves via generic presenter and keeps its class castoverlay.
+        let caster_910 = class_caster(&read, &skills[0], &overlays);
+        assert!(matches!(resolve_class_plan(&read, 910, "test_client_bolt", true, &caster_910), Ok(ClassPlanSource::CasterOnly { .. })));
+        match resolve_class_plan(&read, 910, "test_client_bolt", false, &caster_910).unwrap() {
+            ClassPlanSource::Missile(p) => {
+                assert_eq!(p.missile, "testbolt");
+                assert_eq!(p.program, "fx/test_bolt.particles");
+                assert_eq!(p.caster.as_ref().unwrap().overlay, "testcast");
+            }
+            ClassPlanSource::CasterOnly { .. } => panic!("expected generic missile plan for non-retail cltmissile skill"),
+        }
+
+        // Non-retail lob skill resolves via generic presenter where legacy cast::plan refuses lob.
+        assert!(resolve_class_plan(&read, 911, "test_lob_bolt", true, &Ok(None)).is_err());
+        match resolve_class_plan(&read, 911, "test_lob_bolt", false, &Ok(None)).unwrap() {
+            ClassPlanSource::Missile(p) => {
+                assert_eq!(p.missile, "testbolt");
+                assert_eq!(p.program, "fx/test_bolt.particles");
+            }
+            ClassPlanSource::CasterOnly { .. } => panic!("expected generic lob plan"),
+        }
+
+        // Non-retail missileless summon/buff/melee skill falls back cleanly to its castoverlay.
+        let caster_912 = class_caster(&read, &skills[2], &overlays);
+        match resolve_class_plan(&read, 912, "test_summon_only", false, &caster_912).unwrap() {
+            ClassPlanSource::CasterOnly { plan, .. } => {
+                assert!(plan.program.is_empty());
+                assert_eq!(plan.missile, "caster-testcast");
+                assert_eq!(plan.caster.as_ref().unwrap().program, "data/hd/vfx/particles/overlays/common/test_cast.particles");
+            }
+            ClassPlanSource::Missile(_) => panic!("expected caster-only fallback for missileless skill"),
+        }
+
+        // Non-retail skill with neither missile nor castoverlay stays withheld.
+        let err = resolve_class_plan(&read, 913, "test_bare_melee", false, &Ok(None)).err().expect("expected bare melee to stay withheld");
+        assert!(err.contains("no castoverlay"), "{err}");
     }
 }

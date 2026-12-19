@@ -1268,7 +1268,7 @@ mod generic_host_tests {
     const SKILLS: &str = "skill\t*Id\tsrvdofunc\tsrvmissile\tcltdofunc\n\
         retail_bolt\t901\t\tgenbolt\t\n\
         mod_bolt\t902\t\tgenbolt\t\n\
-        mod_unported\t903\t17\tgenbolt\t\n\
+        mod_unported\t903\t17\t\t\n\
         mod_unknown_cast\t904\t\tgenbolt\t4242\n";
     const MISSILES: &str = "Missile\t*ID\tVel\tRange\tpCltHitFunc\tcHitPar1\tcHitPar2\tcHitPar3\tCltHitSubMissile1\n\
         genbolt\t300\t12\t30\t1\t3\t1\t0\tsubone\n\

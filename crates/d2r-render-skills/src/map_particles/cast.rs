@@ -1705,28 +1705,11 @@ impl d2r_assets::prepared::Preparer for CastSorc {
         }
         // The non-Sorceress class skills (skill-test mode only; none otherwise).
         for (key, p) in crate::classfx::class_plans(&read, false) {
-            match p {
-                Ok(p) => {
-                    // A ported Amazon / Assassin skill replaces its table-chain refusal (plan_of above),
-                    // else the bind pass withholds the port through that refusal.
-                    if crate::classfx::port(key) {
-                        report.retain(|r| !(r["skill"] == key && r["source"].is_null()));
-                    }
-                    plans.push(p)
-                }
-                Err(e) => report.push(json!({"skill": key, "refused": e})),
-            }
+            merge_prepared_plan(&mut plans, &mut report, key, p, crate::classfx::port(key));
         }
         // Amazon castapi skill plans (replace any prior refusal or class plan for those IDs).
         for (key, p) in super::castapi::amazon::plans(&read, false) {
-            match p {
-                Ok(p) => {
-                    report.retain(|r| !(r["skill"] == key && r["source"].is_null()));
-                    plans.retain(|existing| existing.skill != key);
-                    plans.push(p);
-                }
-                Err(e) => report.push(json!({"skill": key, "refused": e})),
-            }
+            merge_prepared_plan(&mut plans, &mut report, key, p, true);
         }
         // The monster skill cast overlays; programs of player caster overlays stay
         // the player's caster bundles (root 10:27 blocker fix: pack_plans leaves them out).
@@ -2032,6 +2015,41 @@ fn cast_plan_memo_on() -> bool {
     std::env::var(CAST_PLAN_MEMO_ENV).map_or(true, |v| v.trim() != "0")
 }
 
+fn merge_plans(
+    plans: &mut BTreeMap<u32, std::result::Result<MissilePlan, String>>,
+    incoming: impl IntoIterator<Item = (u32, std::result::Result<MissilePlan, String>)>,
+) {
+    for (key, plan) in incoming {
+        if plan.is_err() && plans.get(&key).is_some_and(std::result::Result::is_ok) {
+            continue;
+        }
+        plans.insert(key, plan);
+    }
+}
+
+fn merge_prepared_plan(
+    plans: &mut Vec<MissilePlan>,
+    report: &mut Vec<Value>,
+    key: u32,
+    plan: std::result::Result<MissilePlan, String>,
+    clear_refusal: bool,
+) {
+    match plan {
+        Ok(p) => {
+            if clear_refusal {
+                report.retain(|r| !(r["skill"] == key && r["source"].is_null()));
+            }
+            plans.retain(|existing| existing.skill != key);
+            plans.push(p);
+        }
+        Err(e) => {
+            if !plans.iter().any(|existing| existing.skill == key) {
+                report.push(json!({"skill": key, "refused": e}));
+            }
+        }
+    }
+}
+
 fn build_phased(cat: &mut Catalogue, repo: &Path, first: Option<(&BTreeSet<u32>, Deliver<'_>)>) -> Option<State> {
     build_phased_mode(cat, repo, first, false)
 }
@@ -2097,8 +2115,8 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
     #[cfg(feature = "map-viewer")]
     plans.extend(crate::itemstate::plans(&read, true)); // Item state overlay programs
     // Monster cast overlay plans; the root 10:27 fix filters them like the pack does.
-    plans.extend(crate::classfx::class_plans(&read, true)); // Non-Sorceress class skills (skill-test mode only)
-    plans.extend(super::castapi::amazon::plans(&read, true));
+    merge_plans(&mut plans, crate::classfx::class_plans(&read, true)); // Non-Sorceress class skills (skill-test mode only)
+    merge_plans(&mut plans, super::castapi::amazon::plans(&read, true));
     lap("class plans", &mut build_timings);
     #[cfg(feature = "map-viewer")] if crate::footprint::only() { plans.retain(|k, _| crate::footprint::is_key(*k) || super::castapi::monfx::is_clip_key(*k) || crate::itemstate::is_key(*k)); }
     if let Some(l) = classes.report() {
@@ -2969,6 +2987,10 @@ impl CastFx {
     fn start_fx(repo: &Path, catalogue: &Catalogue, caster: &Caster, c: &PendingCast, part: &mut crate::runcast::Part) -> Result<Vec<Self>> {
         let mut guard = STATE.lock().map_err(|_| bad("cast state poisoned"))?;
         let state = Option::as_mut(&mut *guard).ok_or_else(|| bad("cast effects not loaded"))?;
+        Self::start_fx_with_state(state, repo, catalogue, caster, c, part)
+    }
+
+    fn start_fx_with_state(state: &mut State, repo: &Path, catalogue: &Catalogue, caster: &Caster, c: &PendingCast, part: &mut crate::runcast::Part) -> Result<Vec<Self>> {
         let plan = match state.plans.get(&c.skill) {
             Some(Ok(p)) => p.clone(),
             Some(Err(e)) => return Err(bad(e)),
@@ -3031,6 +3053,10 @@ impl CastFx {
             let clip = caster.clip()?.ok_or_else(|| bad("cast clip UNRESOLVED (caster overlay length)"))?;
             *part = crate::runcast::Part::All;
             return caster_fx(state, &plan, c, caster.other, caster.clip_duration(&clip)?, &clip, 1);
+        }
+        if plan.program.is_empty() {
+            *part = crate::runcast::Part::All;
+            return Ok(Vec::new());
         }
         for program in std::iter::once(&plan.program).chain(plan.entries().iter().skip(1).map(|v| &v.program)) {
             if state.try_ensure_lazy(program).is_none() {
@@ -3487,11 +3513,18 @@ impl CastFx {
     pub fn monster_missile(l: &crate::map_monster_missile::Launch) -> Result<Vec<Self>> {
         let mut guard = STATE.lock().map_err(|_| bad("cast state poisoned"))?;
         let state = Option::as_mut(&mut *guard).ok_or_else(|| bad("cast effects not loaded"))?;
+        Self::monster_missile_with_state(state, l)
+    }
+
+    fn monster_missile_with_state(state: &mut State, l: &crate::map_monster_missile::Launch) -> Result<Vec<Self>> {
         let plan = match state.plans.get(&l.plan_key) {
             Some(Ok(p)) => p.clone(),
             Some(Err(e)) => return Err(bad(e.clone())),
             None => return Err(bad(format!("no plan {:#x} (missile not in the packed list)", l.plan_key))),
         };
+        if plan.program.is_empty() {
+            return Ok(Vec::new());
+        }
         let u = super::castapi::EffectUnit {
             missile: None,
             program: plan.program.clone(),
@@ -6399,6 +6432,125 @@ mod tests {
         assert!(reuse_bind_demon_overlay(&report, &plan));
         plan.skill = 376;
         assert!(!reuse_bind_demon_overlay(&report, &plan));
+    }
+
+    #[test]
+    fn merge_plans_preserves_ok_generic_plan_against_err_and_allows_ok_override() {
+        let generic = super::super::castapi::diabclip::clip_plan(500, "Generic Skill", "fx/generic.particles", 1.0);
+        let retail_generic = super::super::castapi::diabclip::clip_plan(6, "Generic Override", "fx/old.particles", 1.0);
+        let specialized = super::super::castapi::diabclip::clip_plan(6, "Specialized Class", "fx/specialized.particles", 1.0);
+        let recovered = super::super::castapi::diabclip::clip_plan(7, "Recovered", "fx/recovered.particles", 1.0);
+        let mut plans = BTreeMap::from([
+            (500, Ok(generic.clone())),
+            (6, Ok(retail_generic)),
+            (7, Err("prior refusal".to_string())),
+        ]);
+        merge_plans(
+            &mut plans,
+            vec![
+                (500, Err("class_plans refused".to_string())),
+                (6, Ok(specialized.clone())),
+                (7, Ok(recovered.clone())),
+                (8, Err("fresh refusal".to_string())),
+            ],
+        );
+        assert_eq!(plans[&500].as_ref().unwrap().program, generic.program);
+        assert_eq!(plans[&6].as_ref().unwrap().program, specialized.program);
+        assert_eq!(plans[&7].as_ref().unwrap().program, recovered.program);
+        assert_eq!(plans[&8].as_ref().unwrap_err(), "fresh refusal");
+    }
+
+    #[test]
+    fn merge_prepared_plan_preserves_ok_plan_against_err_and_overrides_on_ok() {
+        let generic = super::super::castapi::diabclip::clip_plan(500, "Generic Skill", "fx/generic.particles", 1.0);
+        let specialized = super::super::castapi::diabclip::clip_plan(500, "Specialized Skill", "fx/specialized.particles", 1.0);
+        let mut plans = vec![generic.clone()];
+        let mut report = vec![json!({"skill": 6, "refused": "table refusal"})];
+        merge_prepared_plan(&mut plans, &mut report, 500, Err("class refusal".into()), false);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].program, generic.program);
+        assert!(report.iter().all(|r| r["skill"] != 500));
+
+        merge_prepared_plan(&mut plans, &mut report, 500, Ok(specialized.clone()), false);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].program, specialized.program);
+
+        let ported = super::super::castapi::diabclip::clip_plan(6, "Ported Skill", "fx/ported.particles", 1.0);
+        merge_prepared_plan(&mut plans, &mut report, 6, Ok(ported.clone()), true);
+        assert!(report.iter().all(|r| r["skill"] != 6));
+        assert!(plans.iter().any(|p| p.skill == 6 && p.program == ported.program));
+
+        merge_prepared_plan(&mut plans, &mut report, 9, Err("unplanned refusal".into()), false);
+        assert!(report.iter().any(|r| r["skill"] == 9 && r["refused"] == "unplanned refusal"));
+    }
+
+    #[test]
+    fn empty_program_plans_start_cleanly_for_monster_missiles_and_carrier_casts() {
+        let monster_key = crate::map_monster_missile::plan_key(135);
+        let err_key = crate::map_monster_missile::plan_key(139);
+        let empty_monster = super::super::castapi::diabclip::clip_plan(monster_key, "raven1", "", 2.0);
+        let empty_carrier = super::super::castapi::diabclip::clip_plan(500, "Carrier Cast", "", 1.0);
+        let missing_prog = super::super::castapi::diabclip::clip_plan(501, "Missing Program", "fx/missing.particles", 1.0);
+        let mut state = State {
+            plans: BTreeMap::from([
+                (monster_key, Ok(empty_monster)),
+                (err_key, Err("refused monster".into())),
+                (500, Ok(empty_carrier)),
+                (501, Ok(missing_prog)),
+            ]),
+            timelines: None,
+            effects: BTreeMap::new(),
+            announced: BTreeSet::new(),
+            missiles: None,
+            lazy: None,
+        };
+
+        let make_launch = |plan_key| crate::map_monster_missile::Launch {
+            serial: 1,
+            unit: 10,
+            monstats: "bloodraven".into(),
+            missile: "raven1".into(),
+            plan_key,
+            origin: [0.0; 3],
+            dir: [1.0, 0.0, 0.0],
+            speed_world_per_s: 12.0,
+            life_s: 2.0,
+            shared: Arc::new(crate::map_monster_missile::FlightShared::default()),
+            policies: Vec::new(),
+        };
+        assert!(CastFx::monster_missile_with_state(&mut state, &make_launch(monster_key)).unwrap().is_empty());
+        assert!(CastFx::monster_missile_with_state(&mut state, &make_launch(err_key)).is_err());
+        assert!(CastFx::monster_missile_with_state(&mut state, &make_launch(crate::map_monster_missile::plan_key(999))).is_err());
+
+        let catalogue = Catalogue { effects: BTreeMap::new() };
+        let caster = Caster {
+            actor: None,
+            world: None,
+            clip: Ok(Some("cast".into())),
+            shaped_clip_s: Some(0.5),
+            shaped_yaw: 0.0,
+            name: "Carrier Cast".into(),
+            other: Some(1),
+            joined: 0.0,
+        };
+        let cast = PendingCast {
+            avatar: AvatarId::Sorceress,
+            skill: 500,
+            origin: [0.0; 3],
+            target: [4.0, 0.0, 0.0],
+            release_delay_s: 0.0,
+        };
+        let mut part = crate::runcast::Part::Press;
+        let started = CastFx::start_fx_with_state(&mut state, Path::new("."), &catalogue, &caster, &cast, &mut part).unwrap();
+        assert!(started.is_empty());
+        assert_eq!(part, crate::runcast::Part::All);
+
+        let missing_cast = PendingCast { skill: 501, ..cast };
+        let mut part2 = crate::runcast::Part::All;
+        let Err(err) = CastFx::start_fx_with_state(&mut state, Path::new("."), &catalogue, &caster, &missing_cast, &mut part2) else {
+            panic!("expected missing-program error");
+        };
+        assert!(format!("{err}").contains("fx/missing.particles not in the catalogue"), "{err}");
     }
 
     fn repo() -> PathBuf {

@@ -302,8 +302,14 @@ fn func_of(row: &Row, kind: FuncKind) -> Result<Option<u32>, String> {
 
 pub(crate) fn creator_of(skill: &Row) -> Result<&'static dyn Create, String> {
     let func = func_of(skill, FuncKind::SrvDo)?.unwrap_or(0);
-    if func == 0 && int(skill, "lob") == Some(1) {
+    let clt = func_of(skill, FuncKind::CltDo)?;
+    let has_srv = skill.get("srvmissile").is_some_and(|v| !v.trim().is_empty());
+    let default_srv = func == 0 || (func != 22 && has_srv && matches!(clt, None | Some(83)));
+    if default_srv && int(skill, "lob") == Some(1) {
         return creates().find(|h| h.lob()).ok_or_else(|| "lob missile creation (SKILLS_CreateMissileFromOrigin) not ported".to_string());
+    }
+    if default_srv {
+        return lookup(FuncKind::SrvDo, 0, creates().filter(|h| !h.lob()), |h| h.ids(), |h| h.refused());
     }
     lookup(FuncKind::SrvDo, func, creates().filter(|h| !h.lob()), |h| h.ids(), |h| h.refused())
 }
@@ -363,18 +369,62 @@ impl GenericPlan {
         out
     }
 
+    pub(crate) fn has_visible_program(&self) -> bool {
+        fn walk(layers: &[Bound]) -> bool {
+            layers.iter().any(|b| {
+                let l = b.parts().1;
+                l.plans.iter().any(|p| !p.program.is_empty()) || walk(&l.children)
+            })
+        }
+        !self.base.program.is_empty() || walk(&self.layers)
+    }
+
+    fn emit_visible(&self, cast: &CastInput, units: Vec<EffectUnit>, out: &mut Vec<EffectUnit>) -> Result<bool, String> {
+        let mut hit_base = false;
+        for u in units {
+            if !u.program.is_empty() {
+                out.push(u);
+                continue;
+            }
+            if u.missile_frames.is_some()
+                && let Some(missile) = u.missile.as_deref()
+            {
+                hit_base |= missile.eq_ignore_ascii_case(&self.base.missile);
+                let (shift, dir) = u.motion.path(u.life_s);
+                let pos = [0, 1, 2].map(|i| u.anchor[i] + shift[i]);
+                let hits = self.spawn_hit(&Hit { cast, missile, pos, dir, delay_s: u.delay_s + u.life_s })?;
+                out.extend(hits.into_iter().filter(|h| !h.program.is_empty()));
+            }
+        }
+        Ok(hit_base)
+    }
+
     /// Units of one cast: the skill-level `cltdofunc` units, then each launch through its missile's `pCltDoFunc`.
     pub(crate) fn spawn(&self, cast: &CastInput) -> Result<Vec<EffectUnit>, String> {
         let mut out = Vec::new();
         for b in &self.layers {
             if let Bound::CltDo(h, l) = b {
-                out.extend(h.spawn(l, self, cast)?);
+                let _ = self.emit_visible(cast, h.spawn(l, self, cast)?, &mut out)?;
             }
         }
         for launch in self.create.launches(&self.base, cast)? {
-            match self.motion_of(&self.base.missile) {
-                Some((h, l)) if !(self.create.lob() && l.func == 1) => out.extend(h.spawn(l, self, cast, &launch)?),
-                _ => out.extend(self.create.units(&self.base, cast, &launch)?),
+            let emitted = match self.motion_of(&self.base.missile) {
+                Some((h, l)) if !(self.create.lob() && l.func == 1) => h.spawn(l, self, cast, &launch)?,
+                _ => self.create.units(&self.base, cast, &launch)?,
+            };
+            let hit_base = self.emit_visible(cast, emitted, &mut out)?;
+            if self.base.program.is_empty() && !hit_base {
+                let life_s = self.base.range_s();
+                let delay_s = cast.release.time.max(0.0) + launch.delay_s;
+                let (pos, dir) = if self.base.vel > 0 && self.base.accel != 0 {
+                    let units = self.base.table_units(launch.anchor, launch.dir, Vec::new(), delay_s, life_s, None);
+                    let (shift, dir) = units.first().map_or(([0.0; 3], launch.dir), |u| u.motion.path(life_s));
+                    ([0, 1, 2].map(|i| launch.anchor[i] + shift[i]), dir)
+                } else {
+                    ([0, 1, 2].map(|i| launch.anchor[i] + launch.dir[i] * self.base.speed_world_per_s * life_s), launch.dir)
+                };
+                let hits = self.spawn_hit(&Hit { cast, missile: &self.base.missile, pos, dir, delay_s: delay_s + life_s })?;
+                out.extend(hits.into_iter().filter(|h| !h.program.is_empty()));
             }
         }
         Ok(out)
@@ -452,17 +502,170 @@ pub(crate) fn plan(read: Read, skill: u32, lvl: u32) -> Result<GenericPlan, Stri
         let h = lookup(FuncKind::CltDo, f, cltdos(), |h| h.ids(), |h| h.refused())?;
         layers.push(Bound::CltDo(h, h.plan(&cx, f)?));
     }
-    let (create, base) = match creator_of(row) {
-        Ok(create) => (create, create.plan(&cx)?),
+    let first_layer_plan = |layers: &[Bound]| layers.iter().flat_map(|b| b.parts().1.plans.first()).next().cloned();
+    let (create, base, client_only) = match creator_of(row).and_then(|create| create.plan(&cx).map(|base| (create, base))) {
+        Ok((create, base)) => (create, base, false),
         Err(e) if layers.is_empty() => return Err(e),
         Err(e) => {
-            let base = layers.iter().flat_map(|b| b.parts().1.plans.first()).next().cloned().ok_or(e)?;
-            (&CLIENT_ONLY as &'static dyn Create, base)
+            let base = first_layer_plan(&layers).ok_or(e)?;
+            (&CLIENT_ONLY as &'static dyn Create, base, true)
         }
     };
-    let mut seen = std::collections::BTreeSet::new();
-    for p in row_plans(&base).into_iter().filter(|p| seen.insert(p.missile.to_ascii_lowercase())) {
-        layers.extend(missile_layers(&cx, &p.missile)?);
+    if !client_only {
+        let mut seen = std::collections::BTreeSet::new();
+        for p in row_plans(&base).into_iter().filter(|p| seen.insert(p.missile.to_ascii_lowercase())) {
+            layers.extend(missile_layers(&cx, &p.missile)?);
+        }
     }
-    Ok(GenericPlan { skill, name: name.to_string(), lvl, base, create, layers })
+    let gp = GenericPlan { skill, name: name.to_string(), lvl, base, create, layers };
+    if !gp.has_visible_program() {
+        let entity = if gp.base.entity.is_empty() { "null" } else { gp.base.entity.as_str() };
+        return Err(format!("data/hd/missiles/{entity}.json: no program"));
+    }
+    Ok(gp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    const SKILLS: &str = "skill\t*Id\tsrvdofunc\tlob\tsrvmissile\tcltdofunc\tcltmissilea\tcltmissileb\tcastoverlay\n\
+        carrier_do\t951\t\t\tnulldo\t\t\t\t\n\
+        carrier_hit\t952\t\t\tnullhit\t\t\t\t\n\
+        carrier_cel\t953\t\t\tcelnull\t\t\t\t\n\
+        orphan_null\t954\t\t\tnullbare\t\t\t\t\n\
+        empty_kids\t955\t\t\tnullnokids\t\t\t\t\n\
+        model_hit\t956\t\t\tarrowhit\t\t\t\t\n\
+        lob_other\t957\t42\t1\tsparkbolt\t\t\t\t\n\
+        client_hit\t958\t8\t\t\t29\thitbolt\t\t\n\
+        ovl_collide\t959\t20\t\t\t75\t\t\tstomp_dust\n\
+        carrier_exp\t960\t\t\tnullexp\t\t\t\t\n\
+        carrier_orb\t961\t\t\tnullorb\t\t\t\t\n\
+        carrier_sub\t962\t\t\tnullnokids\t\t\tspark\t\n\
+        model_bare\t963\t\t\tarrowbare\t\t\t\t\n\
+        accel_hit\t964\t\t\tnullaccel\t\t\t\t\n";
+
+    const MISSILES: &str = "Missile\t*ID\tCelFile\tVel\tRange\tAccel\tpSrvDoFunc\tSubMissile1\tExplosionMissile\tpCltDoFunc\tCltParam1\tCltParam2\tCltSubMissile1\tpCltHitFunc\tcHitPar1\tcHitPar2\tCltHitSubMissile1\n\
+        spark\t1\t\t0\t12\t\t1\t\t\t\t\t\t\t\t\t\t\n\
+        sparkbolt\t2\t\t16\t20\t\t1\t\t\t1\t\t\t\t\t\t\t\n\
+        nulldo\t3\tnull\t10\t10\t\t1\t\t\t19\t2\t4\tspark\t\t\t\t\n\
+        nullhit\t4\tnull\t12\t15\t\t1\t\t\t1\t\t\t\t1\t1\t1\tspark\n\
+        celnull\t5\tnull\t10\t10\t\t1\t\t\t19\t2\t4\tspark\t\t\t\t\n\
+        nullbare\t6\tnull\t10\t10\t\t1\t\t\t1\t\t\t\t\t\t\t\n\
+        nullnokids\t7\tnull\t10\t10\t\t1\t\t\t19\t2\t4\t\t\t\t\t\n\
+        arrowhit\t8\t\t20\t15\t\t1\t\t\t1\t\t\t\t1\t1\t1\tspark\n\
+        hitbolt\t9\t\t12\t15\t\t1\t\t\t1\t\t\t\t1\t1\t1\tspark\n\
+        stomp_dust\t10\t\t10\t10\t\t1\t\t\t777\t\t\t\t\t\t\t\n\
+        nullexp\t11\tnull\t10\t10\t\t1\t\tspark\t1\t\t\t\t\t\t\t\n\
+        nullorb\t12\tnull\t10\t10\t\t15\tspark\t\t1\t\t\t\t\t\t\t\n\
+        arrowbare\t13\t\t20\t15\t\t1\t\t\t1\t\t\t\t\t\t\t\n\
+        burst\t14\t\t0\t10\t\t1\t\t\t\t\t\t\t\t\t\t\n\
+        nullaccel\t15\tnull\t24\t15\t-1000\t1\t\t\t46\t\t\tspark\t1\t0\t1\tburst\n";
+
+    fn files() -> BTreeMap<String, Vec<u8>> {
+        let vfx = |fx: &str| json!({"entities": [{"name": "entity_root", "components": [{"type": "VfxDefinitionComponent", "filename": fx}]}]}).to_string().into_bytes();
+        let arrow = json!({"entities": [{"name": "entity_vfx", "components": [{"type": "ModelDefinitionComponent", "filename": "data/hd/missiles/arrow/arrow.model"}]}]}).to_string().into_bytes();
+        let empty = json!({"entities": []}).to_string().into_bytes();
+        let overlays = "overlay\tFilename\tAnimRate\tCharacter\nstomp_dust\tstompdust\t256\tcommon\n";
+        BTreeMap::from([
+            (SKILLS_TXT.to_string(), SKILLS.as_bytes().to_vec()),
+            (MISSILES_TXT.to_string(), MISSILES.as_bytes().to_vec()),
+            (
+                MISSILES_JSON.to_string(),
+                json!({
+                    "spark": "ent_spark",
+                    "sparkbolt": "ent_spark",
+                    "hitbolt": "ent_spark",
+                    "burst": "ent_burst",
+                    "nulldo": "null",
+                    "nullhit": "null",
+                    "nullbare": "null",
+                    "nullnokids": "null",
+                    "nullexp": "null",
+                    "nullorb": "null",
+                    "nullaccel": "null",
+                    "arrowhit": "arrow",
+                    "arrowbare": "arrow"
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            ("data/hd/missiles/ent_spark.json".to_string(), vfx("fx/spark.particles")),
+            ("data/hd/missiles/ent_burst.json".to_string(), vfx("fx/burst.particles")),
+            ("data/hd/missiles/null.json".to_string(), empty),
+            ("data/hd/missiles/arrow.json".to_string(), arrow),
+            ("data/global/excel/overlay.txt".to_string(), overlays.as_bytes().to_vec()),
+            ("data/hd/overlays/common/stomp_dust.json".to_string(), vfx("fx/stomp_dust.particles")),
+            ("data/global/overlays/stompdust.dcc".to_string(), vec![0x74, 6, 1, 14, 0, 0, 0]),
+        ])
+    }
+
+    fn resolve(skill: u32) -> Result<GenericPlan, String> {
+        let files = files();
+        plan(&|rel| files.get(rel).cloned().ok_or(format!("{rel}: missing")), skill, 1)
+    }
+
+    #[test]
+    fn zero_program_carriers_succeed_with_visible_children_and_fail_when_orphan() {
+        let c = create::fixture::cast([0.0; 3], [0.0, 0.0, 40.0]);
+        for id in [951, 953] {
+            let gp = resolve(id).unwrap();
+            assert!(gp.base.program.is_empty());
+            assert!(gp.has_visible_program());
+            let units = gp.spawn(&c).unwrap();
+            assert_eq!(units.len(), 5, "skill {id}");
+            assert!(units.iter().all(|u| u.program == "fx/spark.particles"));
+        }
+        let hit_gp = resolve(952).unwrap();
+        let hit_units = hit_gp.spawn(&c).unwrap();
+        assert_eq!(hit_units.len(), 5);
+        assert!(hit_units.iter().all(|u| u.program == "fx/spark.particles"));
+        for orphan in [954, 955, 960, 961, 962] {
+            assert_eq!(resolve(orphan).unwrap_err(), "data/hd/missiles/null.json: no program", "skill {orphan}");
+        }
+    }
+
+    #[test]
+    fn model_missile_requires_visible_child_and_arbitrary_lob_srvmissile_resolves() {
+        let c = create::fixture::cast([0.0; 3], [0.0, 0.0, 40.0]);
+        let arrow = resolve(956).unwrap();
+        assert!(arrow.base.program.is_empty());
+        let hits = arrow.spawn(&c).unwrap();
+        assert_eq!(hits.len(), 5);
+        assert!(hits.iter().all(|u| u.program == "fx/spark.particles"));
+        assert_eq!(resolve(963).unwrap_err(), "data/hd/missiles/arrow.json: no program");
+        let lob = resolve(957).unwrap();
+        assert!(lob.create.lob());
+        let units = lob.spawn(&c).unwrap();
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].program, "fx/spark.particles");
+    }
+
+    #[test]
+    fn client_only_does_not_duplicate_hit_layers_or_collide_overlay_with_missiles() {
+        let c = create::fixture::cast([0.0; 3], [0.0, 0.0, 40.0]);
+        let gp = resolve(958).unwrap();
+        assert_eq!(gp.layers.len(), 1);
+        let hits = gp.spawn_hit(&Hit { cast: &c, missile: "hitbolt", pos: [0.0, 0.0, 20.0], dir: [0.0, 0.0, 1.0], delay_s: 0.5 }).unwrap();
+        assert_eq!(hits.len(), 5);
+
+        let ovl = resolve(959).unwrap();
+        assert_eq!(ovl.layers.len(), 1);
+        let units = ovl.spawn(&c).unwrap();
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].program, "fx/stomp_dust.particles");
+    }
+
+    #[test]
+    fn accelerating_zero_program_carrier_uses_table_motion_for_terminal_hit() {
+        let c = create::fixture::cast([0.0; 3], [0.0, 0.0, 60.0]);
+        let gp = resolve(964).unwrap();
+        let units = gp.spawn(&c).unwrap();
+        let burst: Vec<&EffectUnit> = units.iter().filter(|u| u.program == "fx/burst.particles").collect();
+        assert_eq!(burst.len(), 1);
+        let const_dist = gp.base.speed_world_per_s * gp.base.range_s();
+        assert!(burst[0].anchor[2] > 10.0 && burst[0].anchor[2] < const_dist - 2.0, "{:?} vs const {const_dist}", burst[0].anchor);
+    }
 }

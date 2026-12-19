@@ -1,6 +1,6 @@
 //! cltdofunc family B: the client do slots outside family A, from the client SKILLS function table (slot index = cltdofunc).
 use super::{missile_layers, straight_units, Bound, CltDo, Ctx, GenericPlan, Launch, Layer, Registry, Row};
-use crate::map_particles::cast::{int, MissilePlan};
+use crate::map_particles::cast::{int, Creation, MissilePlan};
 use crate::map_particles::castapi::chargedbolt::{cell_centre_world, charged_bolt_velocity, inner_positions, particle_seed, waypoints, world_cell, ChargedLane, ChargedMotion, Seed, LIFETIME_CAP, PATH_HIGH_SEED};
 use crate::map_particles::castapi::druid;
 use crate::map_particles::castapi::{CastInput, EffectUnit};
@@ -42,6 +42,8 @@ enum Kind {
     Ring,
     /// The 64-entry radial table around the caster.
     Radial,
+    /// 75 EMon_ScreenShake: optional radial cltmissilea and/or castoverlay at the caster.
+    RadialShake,
     /// calc1 missiles spaced across the caster -> target direction.
     Line,
     /// Two missiles toward the target, each cltmissilea or (seed bit) cltmissileb.
@@ -59,6 +61,7 @@ impl Kind {
     const fn slots(self) -> &'static [(usize, bool)] {
         match self {
             Self::Inert | Self::Spread { .. } | Self::Ring => &[],
+            Self::RadialShake => &[(0, false)],
             Self::AtTarget { slots: [0], .. } => &[(0, true)],
             Self::AtTarget { .. } => &[(0, true), (1, false)],
             Self::AtCaster { slots: [1] } => &[(1, true)],
@@ -124,20 +127,22 @@ fn row_vel(cx: &Ctx, row: &Row) -> i32 {
     int(row, "Vel").unwrap_or(0) + cx.lvl as i32 * int(row, "VelLev").unwrap_or(0) / 8
 }
 
-/// The unit plan of a missiles.txt row: a flight when it has a velocity, else a standing unit.
-fn missile_plan(cx: &Ctx, name: &str) -> Result<MissilePlan, String> {
-    let row = cx.tables.missile(name)?;
-    if row_vel(cx, row) > 0 {
-        cx.flight_plan(row, 0)
-    } else {
-        cx.unit_plan(name)
-    }
+fn layers_have_program(layers: &[Bound]) -> bool {
+    layers.iter().any(|b| {
+        let l = b.parts().1;
+        l.plans.iter().any(|p| !p.program.is_empty()) || layers_have_program(&l.children)
+    })
 }
 
 /// Add the plan of `name` and its pCltDoFunc / pCltHitFunc layers; returns the plan index.
 fn add_missile(cx: &Ctx, layer: &mut Layer, name: &str) -> Result<usize, String> {
-    let plan = missile_plan(cx, name)?;
-    layer.children.extend(missile_layers(cx, name)?);
+    let row = cx.tables.missile(name)?;
+    let plan = super::create::row_plan_for_generic(cx, row, Creation::Single, 0)?;
+    let kids = missile_layers(cx, name)?;
+    if plan.program.is_empty() && !layers_have_program(&kids) {
+        return Err(format!("data/hd/missiles/{}.json: no program", plan.entity));
+    }
+    layer.children.extend(kids);
     layer.plans.push(plan);
     Ok(layer.plans.len() - 1)
 }
@@ -210,9 +215,28 @@ impl Kind {
                 cfg.spacing = int(b, "Param1").unwrap_or(0).max(1);
                 cfg.step_frames = int(b, "Param2").unwrap_or(0).max(1);
             }
+            Self::RadialShake => {
+                if let Some(idx) = cfg.slot[0] {
+                    cfg.count = i32::from(layer.plans[idx].vel > 0);
+                }
+                if let Some(name) = cx.skill.get("castoverlay").map(|v| v.trim()).filter(|v| !v.is_empty()) {
+                    match cx.overlay_plan(name) {
+                        Ok(plan) => {
+                            layer.plans.push(plan);
+                            cfg.extra = Some(layer.plans.len() - 1);
+                        }
+                        Err(e) if cfg.slot[0].is_none() => return Err(e),
+                        Err(_) => {}
+                    }
+                }
+            }
             _ => {}
         }
-        layer.nums = vec![cfg.count as i64, cfg.radius as i64];
+        layer.nums = if self == Self::RadialShake {
+            (1..=4).map(|k| i64::from(int(cx.skill, &format!("Param{k}")).unwrap_or(0))).collect()
+        } else {
+            vec![cfg.count as i64, cfg.radius as i64]
+        };
         Ok(cfg)
     }
 }
@@ -316,6 +340,18 @@ impl Cfg {
             Kind::Radial => {
                 let plan = self.slot_plan(0)?;
                 (0..RING_X.len()).map(|i| at(plan, o, ring_dir(i), 0.0)).collect()
+            }
+            Kind::RadialShake => {
+                let mut out = Vec::new();
+                if let Some(p) = self.slot[0] {
+                    if self.count > 0 {
+                        out.extend((0..RING_X.len()).map(|i| at(p, o, ring_dir(i), 0.0)));
+                    } else {
+                        out.push(at(p, o, face, 0.0));
+                    }
+                }
+                out.extend(self.extra.map(|p| at(p, o, face, 0.0)));
+                out
             }
             Kind::Line => {
                 if rel_sub == [0, 0] {
@@ -447,8 +483,8 @@ const fn family(ids: &'static [u32], kind: Kind) -> Family {
 
 /// 3 Ass_Melee_TargetValidate, 16 Ama_PlayDoSound, 21 Ama_Impale, 37 Pal_HolyBolt_Melee, 39 Bar_DoubleSwing_Sound, 45 Bar_Whirlwind_EndCollision, 46 Mon_ResetAnimSpeed, 47 Mon_AdvanceFrameMetrics, 49 Mon_SetSequenceFromCalc, 50 Mon_RemoveCollisionAtParam, 52 Mon_AdvanceFrameMetrics2, 59 Mon_ChargeAnim, 62 Mon_MeleeRepeat, 64 Mon_BaalTaunt_AnimCycle.
 static INERT: Family = family(&[3, 16, 21, 37, 39, 45, 46, 47, 49, 50, 52, 59, 62, 64], Kind::Inert);
-/// 31 Nec_TargetedMissileAtParam, 79 EMon_MissileAtParamSP1: cltmissilea at the target coordinates.
-static AT_TARGET: Family = family(&[31, 79], Kind::AtTarget { slots: &[0], overlay: false });
+/// 31 Nec_TargetedMissileAtParam, 33 Nec_PoisonExplosion, 79 EMon_MissileAtParamSP1: cltmissilea at the target coordinates.
+static AT_TARGET: Family = family(&[31, 33, 79], Kind::AtTarget { slots: &[0], overlay: false });
 /// 78 EMon_MissileAtParam: cltmissilea then cltmissileb at the target coordinates.
 static AT_TARGET_AB: Family = family(&[78], Kind::AtTarget { slots: &[0, 1], overlay: false });
 /// 36 Pal_FistOfHeavens: cltmissilea at the target and the prgoverlay on it.
@@ -457,8 +493,8 @@ static FIST: Family = family(&[36], Kind::AtTarget { slots: &[0], overlay: true 
 static AT_CASTER: Family = family(&[6], Kind::AtCaster { slots: &[0] });
 /// 73 EMon_CastAttackMissileB: cltmissileb at the caster.
 static AT_CASTER_B: Family = family(&[73], Kind::AtCaster { slots: &[1] });
-/// 18 Ama_GuidedArrow, 27 Sor_MissileWithChargeCount, 29 Sor_SimpleMakeMissile, 57 Mon_DirectionalBeam, 66 Mon_ArrowModifier_MakeMissile: cltmissilea from the caster toward the target.
-static TOWARD: Family = family(&[18, 27, 29, 57, 66], Kind::Toward { no_lift: false });
+/// 18 Ama_GuidedArrow, 27 Sor_MissileWithChargeCount, 29 Sor_SimpleMakeMissile, 57 Mon_DirectionalBeam, 66 Mon_ArrowModifier_MakeMissile, 113 bolt: cltmissilea from the caster toward the target.
+static TOWARD: Family = family(&[18, 27, 29, 57, 66, 113], Kind::Toward { no_lift: false });
 /// 72 EMon_MissileAtOwnerWithZ: cltmissilea at the owner (lob rows), no Z drop.
 static TOWARD_OWNER: Family = family(&[72], Kind::Toward { no_lift: true });
 /// 51 Mon_JumpMissileTowardTarget.
@@ -477,6 +513,10 @@ static LANES_RANDOM: Family = family(&[58], Kind::Lanes { random: true });
 static RING: Family = family(&[55], Kind::Ring);
 /// 61 Mon_RadialMissileExplosion.
 static RADIAL: Family = family(&[61], Kind::Radial);
+/// 75 EMon_ScreenShake: radial cltmissilea and/or castoverlay at the caster.
+static RADIAL_SHAKE: Family = family(&[75], Kind::RadialShake);
+/// 83: returns 0 without a confirmed target unit and falls through to srvmissile[0] when present.
+static TARGET_FALLBACK: Family = family(&[83], Kind::Inert);
 /// 60 Mon_LineMissileSpread.
 static LINE: Family = family(&[60], Kind::Line);
 /// 54 Mon_RandomDualMissile.
@@ -503,15 +543,12 @@ static REFUSALS: Family = Family {
         (42, WEAPON),
         (24, "channelled Inferno beam: needs the held-cast per-frame ticker and the inferno state, a one-shot cast cannot run it"),
         (32, TARGET_CLASS),
-        (33, TARGET_CLASS),
         (43, "the leap arc particle follows the unit's server path landing and the skill flag state machine (dynamic path state)"),
         (44, "the leap arc particle follows the unit's server path landing and the skill flag state machine (dynamic path state)"),
         (48, "the spawn offset reads the casting monster's animation frame and composite frame tables"),
         (56, "fires on every Nth repeated client call through a per-cast call counter (skill Param1)"),
         (71, "falling missile with a Z arc over the missile's animation frames (cltcalc Z plus particle height)"),
         (74, "offsets the missile to the target unit's sprite position after a distance-checked CastAttack (live target unit)"),
-        (75, "screen shake is a camera effect (view SetShake), not a unit the presenter spawns"),
-        (83, "needs a confirmed target unit and the per-missile extended client path generator"),
         (94, "the missile row is cltmissilea plus the casting monster's runtime Components[10] index"),
         (95, "the missile row is cltmissilea plus the casting monster's runtime Components[11] index"),
         (97, D2R_NATIVE),
@@ -526,7 +563,6 @@ static REFUSALS: Family = Family {
         (106, D2R_NATIVE),
         (108, D2R_NATIVE),
         (109, D2R_NATIVE),
-        (113, "plugin slot of the removed Lightning Strike client half (Piercing Shot body): searches the live client units for a secondary target"),
     ],
 };
 
@@ -547,6 +583,8 @@ static ENTRIES: Registry<dyn CltDo> = &[
     &LANES_RANDOM,
     &RING,
     &RADIAL,
+    &RADIAL_SHAKE,
+    &TARGET_FALLBACK,
     &LINE,
     &DUAL,
     &SCATTER,
@@ -642,10 +680,11 @@ mod tests {
         let all = || register().iter().copied();
         let err = |f| lookup(FuncKind::CltDo, f, all(), |h| h.ids(), |h| h.refused()).map(|_| ()).unwrap_err();
         assert!(err(24).starts_with("cltdofunc 24 refused: channelled Inferno"));
-        assert!(err(75).contains("camera effect"));
         assert!(err(97).contains("D2R-native"));
         assert!(err(32).contains("monster size class"));
-        assert!(lookup(FuncKind::CltDo, 26, all(), |h| h.ids(), |h| h.refused()).is_ok());
+        for ported in [26, 33, 75, 83, 113] {
+            assert!(lookup(FuncKind::CltDo, ported, all(), |h| h.ids(), |h| h.refused()).is_ok(), "{ported}");
+        }
     }
 
     #[test]
@@ -749,5 +788,66 @@ mod tests {
     #[test]
     fn the_ring_velocity_override_is_a_stored_velocity() {
         assert_eq!((override_vel(12), override_vel(3), override_vel(1)), (4, 1, 1));
+    }
+
+    fn ported_files() -> BTreeMap<String, Vec<u8>> {
+        let skills = "skill\t*Id\tsrvdofunc\tlob\tsrvmissile\tcltdofunc\tcltmissilea\tcastoverlay\tParam1\tParam2\tParam3\tParam4\n\
+            burst33\t811\t63\t\t\t33\tburst\t\t\t\t\t\n\
+            shake75_ring\t812\t20\t\t\t75\tbolt\t\t4\t5\t20\t15\n\
+            shake75_ovl\t813\t20\t\t\t75\t\tstomp_dust\t4\t5\t25\t15\n\
+            fall83\t814\t65\t\tbolt\t83\t\t\t\t\t\t\n\
+            fall83_lob\t815\t65\t1\tbolt\t83\t\t\t\t\t\t\n\
+            fall83_bare\t816\t65\t\t\t83\t\t\t\t\t\t\n\
+            bolt113\t817\t8\t\t\t113\tbolt\t\t\t\t\t\n";
+        let missiles = "Missile\tVel\tRange\nbolt\t12\t30\nburst\t0\t15\n";
+        let overlays = "overlay\tFilename\tAnimRate\tCharacter\nstomp_dust\tstompdust\t256\tcommon\n";
+        let vfx = |fx: &str| json!({"entities": [{"name": "entity_root", "components": [{"type": "VfxDefinitionComponent", "filename": fx}]}]}).to_string().into_bytes();
+        BTreeMap::from([
+            (SKILLS_TXT.to_string(), skills.as_bytes().to_vec()),
+            (MISSILES_TXT.to_string(), missiles.as_bytes().to_vec()),
+            (MISSILES_JSON.to_string(), json!({"bolt": "ent_bolt", "burst": "ent_burst"}).to_string().into_bytes()),
+            ("data/hd/missiles/ent_bolt.json".to_string(), vfx("fx/bolt.particles")),
+            ("data/hd/missiles/ent_burst.json".to_string(), vfx("fx/burst.particles")),
+            ("data/global/excel/overlay.txt".to_string(), overlays.as_bytes().to_vec()),
+            ("data/hd/overlays/common/stomp_dust.json".to_string(), vfx("fx/stomp_dust.particles")),
+            ("data/global/overlays/stompdust.dcc".to_string(), vec![0x74, 6, 1, 14, 0, 0, 0]),
+        ])
+    }
+
+    #[test]
+    fn cltdofunc_33_75_83_and_113_resolve_and_spawn() {
+        let files = ported_files();
+        let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
+        let c = cast();
+        let burst = super::super::plan(&read, 811, 1).unwrap().spawn(&c).unwrap();
+        assert_eq!(burst.len(), 1);
+        assert_eq!((burst[0].anchor, burst[0].program.as_str()), (c.target, "fx/burst.particles"));
+
+        let ring_gp = super::super::plan(&read, 812, 1).unwrap();
+        let ring_nums = ring_gp.layers.iter().find_map(|b| match b {
+            Bound::CltDo(_, l) => Some(l.nums.clone()),
+            _ => None,
+        });
+        assert_eq!(ring_nums, Some(vec![4, 5, 20, 15]));
+        let ring_units = ring_gp.spawn(&c).unwrap();
+        assert_eq!(ring_units.len(), 64);
+        assert!(ring_units.iter().all(|u| u.anchor == c.origin && u.program == "fx/bolt.particles"));
+
+        let ovl_units = super::super::plan(&read, 813, 1).unwrap().spawn(&c).unwrap();
+        assert_eq!(ovl_units.len(), 1);
+        assert_eq!((ovl_units[0].anchor, ovl_units[0].program.as_str()), (c.origin, "fx/stomp_dust.particles"));
+
+        let f83 = super::super::plan(&read, 814, 1).unwrap();
+        let f83_units = f83.spawn(&c).unwrap();
+        assert_eq!(f83_units.len(), 1);
+        assert_eq!((f83_units[0].anchor, f83_units[0].program.as_str()), (c.origin, "fx/bolt.particles"));
+        let f83_lob = super::super::plan(&read, 815, 1).unwrap();
+        assert!(f83_lob.create.lob());
+        assert_eq!(f83_lob.spawn(&c).unwrap().len(), 1);
+        assert!(super::super::plan(&read, 816, 1).unwrap_err().contains("srvdofunc 65"));
+
+        let b113 = super::super::plan(&read, 817, 1).unwrap().spawn(&c).unwrap();
+        assert_eq!(b113.len(), 1);
+        assert_eq!((b113[0].anchor, b113[0].motion.path(0.2).1, b113[0].program.as_str()), (c.origin, c.facing, "fx/bolt.particles"));
     }
 }

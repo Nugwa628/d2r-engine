@@ -4,7 +4,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 const SKILLS: &str = "skill\t*Id\tsrvdofunc\tlob\tsrvmissile\tcltdofunc\n\
-    gen_ring\t901\t17\t\tgenbolt\t\n\
+    gen_ring\t901\t17\t\t\t\n\
     gen_lob\t902\t\t1\tgenbolt\t\n\
     gen_cast\t903\t\t\tgenbolt\t4242\n";
 const MISSILES: &str = "Missile\tVel\tRange\tpCltDoFunc\tpCltHitFunc\n\
@@ -254,7 +254,7 @@ fn every_mod_missile_skill_is_ported_or_accounted_for() {
             continue;
         }
         match plan(&read, id, 1) {
-            Ok(p) if !p.base.program.is_empty() && !p.plans().is_empty() => {
+            Ok(p) if p.has_visible_program() => {
                 ported += 1;
                 *by_class.entry(row.get("charclass").filter(|c| !c.is_empty()).cloned().unwrap_or_else(|| "none".into())).or_default() += 1;
             }

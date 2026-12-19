@@ -1,6 +1,6 @@
 //! pCltDoFunc tail: the classic client missile functions outside the basic, firewall and nova families, as data-driven handlers.
 use super::{func_of, lookup, misshits, missdos, Bound, Ctx, FuncKind, GenericPlan, Hit, Launch, Layer, MissDo, Registry, Row};
-use crate::map_particles::cast::{int, MissilePlan};
+use crate::map_particles::cast::{int, Creation, MissilePlan};
 use crate::map_particles::castapi::blizzard::{children as fall_children, Field, FIXTURE_SEED};
 use crate::map_particles::castapi::chargedbolt::{cell_centre_world, world_cell, Seed, PATH_HIGH_SEED};
 use crate::map_particles::castapi::druid::{cell_children, cell_free, col, eruption_cracks, Sampled, CELL_TEST};
@@ -25,7 +25,7 @@ const NO_LIVE: &str = "no live units in the viewer";
 pub(crate) struct Tail;
 pub(crate) static TAIL: Tail = Tail;
 
-const IDS: &[u32] = &[2, 3, 7, 10, 13, 16, 18, 23, 25, 28, 30, 37, 43, 45, 47, 48, 49, 51, 53, 60, 63, 67, 68];
+const IDS: &[u32] = &[2, 3, 7, 10, 13, 16, 18, 23, 25, 28, 30, 37, 43, 45, 46, 47, 48, 49, 51, 53, 60, 63, 67, 68, 69];
 
 const HARD_IDS: &str = "spawns hard-coded retail missile ids, which are not columns of the installed table";
 
@@ -50,7 +50,6 @@ const REFUSED: &[(u32, &str)] = &[
     (41, "MISSILE_CltDoFn41_HfSpirit changes the animation speed and the velocity offset at fixed frames"),
     (42, "MISSILE_CltDoFn42_IzualControl reads the hard-coded missiles.txt row 379 and spawns the hard-coded retail missile ids Izualmistloop and Izuallightning"),
     (44, "MISSILE_CltDoFn44_Distraction runs only while the owner's current skill is the missile's skill"),
-    (46, "MISSILE_CltDoFn46_LightningTrailingJavelin mirrors its sub-missiles by the TargetX/TargetY delta stored by the creating skill"),
     (54, "MISSILE_CltDoFn54_AnyaCenter spawns hard-coded retail missile ids (Anyaicemagic, Anyasteam1) with a screen shake"),
     (55, "MISSILE_CltDoFn55_AncientDeathCenter spawns the hard-coded retail missile id AncientDeathCloud"),
     (56, "MISSILE_CltDoFn56_BaalTauntControl picks its sub-missile slot by the unit seed and explodes the sub-missile at once"),
@@ -62,7 +61,6 @@ const REFUSED: &[(u32, &str)] = &[
     (64, "MISSILE_CltDoFn64_BaalFxControl spawns the hard-coded retail missile ids Baalfxspirit1 and BaalfxBaalHeadAppear on a fixed frame schedule"),
     (65, "MISSILE_CltDoFn65_BaalFxSpirit follows the state of its server-side control missile found by the stored GUID"),
     (66, "MISSILE_CltDoFn66_WorldStoneShake is a screen shake (View::SetShake), not a particle effect"),
-    (69, "id above the 68-entry classic client dispatch table; the extension function body is not in the reconstructed client source"),
     (70, "id above the 68-entry classic client dispatch table; the extension function body is not in the reconstructed client source"),
     (71, "id above the 68-entry classic client dispatch table; the extension function body is not in the reconstructed client source"),
     (73, "id above the 68-entry classic client dispatch table; the extension function body is not in the reconstructed client source"),
@@ -90,7 +88,8 @@ struct Falling {
 enum Op {
     Body { note: &'static str },
     Follow,
-    Trail { pick: Pick, inherit: bool, gate: i32 },
+    Trail { pick: Pick, inherit: bool, gate: i32, mirror: bool },
+    Burst,
     Vines,
     Mist,
     Chest,
@@ -107,6 +106,7 @@ enum Op {
 #[derive(Debug)]
 struct Kid {
     name: String,
+    vel: i32,
     plan: Option<usize>,
     motion: Option<usize>,
     hit: Option<usize>,
@@ -201,7 +201,10 @@ fn kid_of(cx: &Ctx, layer: &mut Layer, own_name: &str, name: &str, falling: bool
         return Err(format!("missile {own_name}: sub-missile {name} is the row itself"));
     }
     let row = cx.tables.missile(name)?;
-    let mut kid = Kid { name: name_of(row), plan: None, motion: None, hit: None };
+    let resolved_row = super::missdo::resolved(cx, row);
+    let r = resolved_row.as_ref().unwrap_or(row);
+    let vel = int(r, "Vel").unwrap_or(0) + cx.lvl as i32 * int(r, "VelLev").unwrap_or(0) / 8;
+    let mut kid = Kid { name: name_of(row), vel, plan: None, motion: None, hit: None };
     match func_of(row, FuncKind::MissDo)? {
         None | Some(1) => {
             let mut p = build(cx, row, range_of(cx, row)?)?;
@@ -239,11 +242,11 @@ fn falling_ids(cx: &Ctx, row: &Row) -> Result<((i32, i32), Vec<Option<String>>),
 fn shape_of(cx: &Ctx, func: u32, row: &Row, n: &[i64]) -> Result<Shape, String> {
     let kids = |cols: &[&str]| cols.iter().map(|c| slot(row, c)).collect::<Vec<_>>();
     let body = |note| Shape { op: Op::Body { note }, kids: Vec::new(), own_required: true, falling: false };
-    let trail = |pick, inherit, gate, cols: &[&str], required: bool| -> Result<Shape, String> {
+    let trail = |pick, inherit, gate, mirror, cols: &[&str], required: bool| -> Result<Shape, String> {
         if required {
             need(row, "CltSubMissile1")?;
         }
-        Ok(Shape { op: Op::Trail { pick, inherit, gate }, kids: kids(cols), own_required: true, falling: false })
+        Ok(Shape { op: Op::Trail { pick, inherit, gate, mirror }, kids: kids(cols), own_required: true, falling: false })
     };
     let one = |op, own_required| -> Result<Shape, String> { Ok(Shape { op, kids: vec![Some(need(row, "CltSubMissile1")?)], own_required, falling: false }) };
     let centre = |op, cols: &[&str], falling| Shape { op, kids: kids(cols), own_required: false, falling };
@@ -253,11 +256,12 @@ fn shape_of(cx: &Ctx, func: u32, row: &Row, n: &[i64]) -> Result<Shape, String> 
         23 => Ok(body("MISSILE_CltDoFn23_DenOfEvilLight re-arms its clock to frame 500 below frame 100 until the server removes it; the viewer holds the Range")),
         37 => Ok(body("MISSILE_CltDoFn37_DiabloAppears adds a screen shake at frame 150 and a sound at frame 50; the unit itself is the basic missile")),
         43 => Ok(Shape { op: Op::Follow, kids: Vec::new(), own_required: true, falling: false }),
-        3 => trail(Pick::First, false, 0, &["CltSubMissile1"], false),
-        18 => trail(Pick::First, true, n[N_INIT] as i32, &["CltSubMissile1"], true),
-        53 | 68 => trail(Pick::First, false, 0, &["CltSubMissile1"], true),
-        16 => trail(Pick::Variant, false, 0, &["CltSubMissile1"], true),
-        47 => trail(Pick::Fire, false, 0, &["CltSubMissile1", "CltSubMissile2", "CltSubMissile3"], true),
+        3 => trail(Pick::First, false, 0, false, &["CltSubMissile1"], false),
+        18 => trail(Pick::First, true, n[N_INIT] as i32, false, &["CltSubMissile1"], true),
+        46 => trail(Pick::First, true, n[N_INIT] as i32, true, &["CltSubMissile1"], false),
+        53 | 68 => trail(Pick::First, false, 0, false, &["CltSubMissile1"], true),
+        16 => trail(Pick::Variant, false, 0, false, &["CltSubMissile1"], true),
+        47 => trail(Pick::Fire, false, 0, false, &["CltSubMissile1", "CltSubMissile2", "CltSubMissile3"], true),
         49 => one(Op::Vines, true),
         25 => one(Op::Mist, true),
         30 => one(Op::Chest, false),
@@ -270,6 +274,7 @@ fn shape_of(cx: &Ctx, func: u32, row: &Row, n: &[i64]) -> Result<Shape, String> 
         }
         51 => Ok(centre(Op::Recycler, &["CltSubMissile1", "CltSubMissile2"], false)),
         67 => Ok(centre(Op::Timed, &["CltSubMissile1", "CltSubMissile2", "CltSubMissile3"], false)),
+        69 => Ok(centre(Op::Burst, &["CltSubMissile1", "CltSubMissile2", "CltSubMissile3"], false)),
         13 => {
             let (radius, interval) = (skill_calc(cx, "calc1")?, skill_calc(cx, "calc2")?);
             if radius < 2 || interval < 1 {
@@ -308,9 +313,18 @@ impl MissDo for Tail {
         let mut layer = Layer::new(func, &name);
         layer.nums = [range, par(1), par(2), par(3), par(4), par(5), int(row, "InitSteps").unwrap_or(0)].map(i64::from).to_vec();
         let shape = shape_of(cx, func, row, &layer.nums)?;
+        let has_kids = shape.kids.iter().any(Option::is_some);
         let own = match build(cx, row, range) {
             Ok(p) => Some(p),
-            Err(e) if !shape.own_required && no_vfx(&e) => None,
+            Err(e) if (!shape.own_required || has_kids) && no_vfx(&e) => {
+                if shape.own_required {
+                    Some(super::create::empty_row_plan(cx, row, Creation::Single, 0, Some(range))?)
+                } else if !has_kids && matches!(shape.op, Op::Burst) {
+                    return Err(e);
+                } else {
+                    None
+                }
+            }
             Err(e) => return Err(e),
         };
         let has_own = own.is_some();
@@ -456,6 +470,7 @@ impl Run<'_> {
 
     fn body(&self) -> Vec<EffectUnit> {
         match self.own {
+            Some(p) if p.program.is_empty() => Vec::new(),
             Some(p) if p.vel > 0 => super::straight_units(p, self.cast, self.launch),
             Some(p) => kid_units(p, self.cast, self.site(self.launch.anchor, 0)),
             None => Vec::new(),
@@ -494,7 +509,8 @@ impl Run<'_> {
                 let notes = vec!["pCltDoFunc 43 MISSILE_CltDoFn43_FollowOwner: the unit sits on its owner every frame; the owner is the caster and stands still in the viewer (HYPOTHESIS)".into()];
                 Ok((kid_units(p, self.cast, self.site(at, 0)), notes))
             }
-            Op::Trail { pick, inherit, gate } => self.trail(*pick, *inherit, *gate),
+            Op::Trail { pick, inherit, gate, mirror } => self.trail(*pick, *inherit, *gate, *mirror),
+            Op::Burst => self.burst(),
             Op::Vines => self.vines(),
             Op::Mist => self.mist(),
             Op::Chest => self.chest(),
@@ -508,10 +524,10 @@ impl Run<'_> {
         }
     }
 
-    fn trail(&self, pick: Pick, inherit: bool, gate: i32) -> Result<(Vec<EffectUnit>, Vec<String>), String> {
+    fn trail(&self, pick: Pick, inherit: bool, gate: i32, mirror: bool) -> Result<(Vec<EffectUnit>, Vec<String>), String> {
         let own = self.own_plan()?;
         let (l, cell) = snapped(self.launch);
-        let mut units = super::straight_units(own, self.cast, &l);
+        let mut units = if own.program.is_empty() { Vec::new() } else { super::straight_units(own, self.cast, &l) };
         let range = own.range_frames as usize;
         let path = flight_cells(cell, aim_of(l.dir), range, firewall_velocity(own.vel));
         let mut seed = host_seed(cell[0]);
@@ -533,8 +549,15 @@ impl Run<'_> {
                 }
             };
             let Some(kid) = self.kid(index) else { continue };
-            let site = Site { at: world(q, l.anchor[1]), dir: l.dir, heading: if inherit { l.dir } else { [0.0, 0.0, 1.0] }, delay_s: l.delay_s + secs(k + 1), lit };
-            units.extend(self.emit(kid, site)?);
+            if mirror && kid.vel > 0 {
+                for dir in [[-l.dir[2], 0.0, l.dir[0]], [l.dir[2], 0.0, -l.dir[0]]] {
+                    let site = Site { at: world(q, l.anchor[1]), dir, heading: dir, delay_s: l.delay_s + secs(k + 1), lit };
+                    units.extend(self.emit(kid, site)?);
+                }
+            } else {
+                let site = Site { at: world(q, l.anchor[1]), dir: l.dir, heading: if inherit { l.dir } else { [0.0, 0.0, 1.0] }, delay_s: l.delay_s + secs(k + 1), lit };
+                units.extend(self.emit(kid, site)?);
+            }
         }
         let mut notes = vec![format!(
             "pCltDoFunc {} trail: one CltSubMissile per cell change of the straight flight (path cell-change flag, SOURCE; maker path port firewall), at the pre-move subtile position, created the update after; {SEED_NOTE}; {NO_LIVE}",
@@ -548,13 +571,26 @@ impl Run<'_> {
         if inherit {
             notes.push(format!("children inherit the heading and start at frame >= InitSteps {gate} (SOURCE)"));
         }
+        if mirror {
+            notes.push("pCltDoFunc 46 MISSILE_CltDoFn46_LightningTrailingJavelin: moving sub-missiles mirror perpendicular to launch dir (TargetX/TargetY delta not carried, HYPOTHESIS)".into());
+        }
+        Ok((units, notes))
+    }
+
+    fn burst(&self) -> Result<(Vec<EffectUnit>, Vec<String>), String> {
+        let cell = world_cell(self.launch.anchor);
+        let mut units = self.body();
+        for kid in self.data.kids.iter().flatten() {
+            units.extend(self.emit(kid, self.site(self.at(cell), 0))?);
+        }
+        let notes = vec!["pCltDoFunc 69 stationary burst (corpse-explosion style): own unit and any CltSubMissile1..3 at anchor for Range frames (HYPOTHESIS)".into()];
         Ok((units, notes))
     }
 
     fn vines(&self) -> Result<(Vec<EffectUnit>, Vec<String>), String> {
         let own = self.own_plan()?;
         let (l, cell) = snapped(self.launch);
-        let mut units = super::straight_units(own, self.cast, &l);
+        let mut units = if own.program.is_empty() { Vec::new() } else { super::straight_units(own, self.cast, &l) };
         let range = own.range_frames as usize;
         let path = flight_cells(cell, aim_of(l.dir), range, firewall_velocity(own.vel));
         let every = self.n(N_P1).max(1) as usize;
@@ -570,7 +606,7 @@ impl Run<'_> {
     fn mist(&self) -> Result<(Vec<EffectUnit>, Vec<String>), String> {
         let own = self.own_plan()?;
         let (l, cell) = snapped(self.launch);
-        let mut units = super::straight_units(own, self.cast, &l);
+        let mut units = if own.program.is_empty() { Vec::new() } else { super::straight_units(own, self.cast, &l) };
         let range = own.range_frames as usize;
         let path = flight_cells(cell, aim_of(l.dir), range, firewall_velocity(own.vel));
         let (spread, base) = (self.n(N_P1).max(0), self.n(N_P2).max(0));
@@ -973,5 +1009,43 @@ mod tests {
         assert_eq!(landing_frames(&BTreeMap::new()), 1);
         assert_eq!(unit_dir([0, 0]), None);
         assert_eq!(unit_dir([3, 4]).map(|d| (d[0] * 5.0).round() as i32), Some(3));
+    }
+
+    #[test]
+    fn trailing_javelin_46_mirrors_moving_sub_missiles_and_supports_carrier() {
+        let lead = "lead\t2\t46\t\t24\t12\t\t\t\t\t\tspark\t\t";
+        let spark = "spark\t3\t\t\t10\t8\t\t\t\t\t\t\t\t";
+        let expected = maker([50, 50], [51, 50], 12, firewall_velocity(24)).len();
+        let (_, units) = run(&[BASE, lead, spark], &[], "lead").unwrap();
+        let sparks: Vec<&EffectUnit> = units.iter().filter(|u| u.label.ends_with("spark")).collect();
+        assert_eq!(sparks.len(), 2 * expected);
+        assert!(units[0].policies.iter().any(|p| p.contains("pCltDoFunc 46")));
+        for pair in sparks.chunks(2) {
+            let (a, b) = (pair[0].motion.path(0.2).1, pair[1].motion.path(0.2).1);
+            assert!((a[2] - 1.0).abs() < 1e-5 && (b[2] + 1.0).abs() < 1e-5, "{a:?} {b:?}");
+        }
+        let puff = "puff\t3\t\t\t\t6\t\t\t\t\t\t\t\t";
+        let lead_puff = "lead\t2\t46\t\t24\t12\t\t\t\t\t\tpuff\t\t";
+        let (_, puff_units) = run(&[BASE, lead_puff, puff], &[], "lead").unwrap();
+        assert_eq!(puff_units.iter().filter(|u| u.label.ends_with("puff")).count(), expected);
+        let (_, carrier_units) = run(&[BASE, lead, spark], &[("lead", 0, 1.0)], "lead").unwrap();
+        assert_eq!(carrier_units.len(), 2 * expected);
+        assert!(carrier_units.iter().all(|u| !u.program.is_empty()));
+    }
+
+    #[test]
+    fn stationary_burst_69_emits_own_or_children_and_refuses_orphan_empty() {
+        let burst = "burst\t2\t69\t\t\t15\t\t\t\t\t\t\t\t";
+        let (_, units) = run(&[BASE, burst], &[], "burst").unwrap();
+        assert_eq!(units.len(), 1);
+        assert!((units[0].life_s - 15.0 / 25.0).abs() < 1e-6);
+        assert!(units[0].policies.iter().any(|p| p.contains("pCltDoFunc 69")));
+        let carrier = "carrier\t2\t69\t\t\t15\t\t\t\t\t\tguts\t\t";
+        let guts = "guts\t3\t\t\t\t10\t\t\t\t\t\t\t\t";
+        let (_, carrier_units) = run(&[BASE, carrier, guts], &[("carrier", 0, 1.0)], "carrier").unwrap();
+        assert_eq!(carrier_units.len(), 1);
+        assert!(carrier_units[0].label.ends_with("guts"));
+        let err = run(&[BASE, burst], &[("burst", 0, 1.0)], "burst").err().expect("expected orphan empty burst to fail");
+        assert!(err.contains(": no program"), "{err}");
     }
 }

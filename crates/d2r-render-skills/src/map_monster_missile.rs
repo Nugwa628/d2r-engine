@@ -1736,6 +1736,121 @@ mod draw {
             .map_or(1, missile_level)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn model_or_sub_plan(
+        read: Read,
+        map: &serde_json::Value,
+        missiles: &[BTreeMap<String, String>],
+        m: &BTreeMap<String, String>,
+        key: u32,
+        name: &str,
+        level: i32,
+        err: String,
+    ) -> std::result::Result<MissilePlan, String> {
+        if !err.ends_with(": no program") {
+            return Err(err);
+        }
+        let Some(entity) = crate::map_particles::cast::hd_missile(map, name) else {
+            return Err(err);
+        };
+        let def = json_of(read, &format!("data/hd/missiles/{entity}.json")).map_err(|_| err.clone())?;
+        let is_model = crate::map_particles::castapi::modelmissile::model_entity(&def).is_ok();
+        let (subs, notes) = crate::map_particles::castapi::monfx::end_subs(read, map, missiles, m, key, name);
+        if !is_model && subs.is_empty() {
+            return Err(err);
+        }
+        for n in notes {
+            println!("906 monfx {n}");
+        }
+        let d = MissileDamage {
+            name: name.to_string(),
+            vel: int(m, "Vel").unwrap_or(0),
+            vel_lev: int(m, "VelLev").unwrap_or(0),
+            range: int(m, "Range").unwrap_or(0),
+            lev_range: int(m, "LevRange").unwrap_or(0),
+            ..Default::default()
+        };
+        let vel = missile_vel(&d, level);
+        let speed = speed_world_per_s(vel);
+        Ok(MissilePlan {
+            skill: key,
+            skill_name: name.to_string(),
+            creation: Creation::Single,
+            missile: name.to_string(),
+            vel,
+            subtiles_per_frame: speed / (2.0 * HZ),
+            speed_world_per_s: speed,
+            range_frames: missile_range(&d, level).max(1) as f32,
+            accel: int(m, "Accel").unwrap_or(0),
+            light: int(m, "Light"),
+            explosion: m.get("ExplosionMissile").filter(|v| !v.is_empty()).cloned(),
+            always_explode: int(m, "AlwaysExplode") == Some(1),
+            entity,
+            program: String::new(),
+            offset: [0.0; 3],
+            programs: Vec::new(),
+            track_transition: None,
+            subs,
+            caster: None,
+            caster_withheld: None,
+        })
+    }
+
+    fn plan_row(
+        read: Read,
+        map: &serde_json::Value,
+        missiles: &[BTreeMap<String, String>],
+        m: &BTreeMap<String, String>,
+        key: u32,
+        name: &str,
+        level: i32,
+    ) -> std::result::Result<MissilePlan, String> {
+        let base = if COMPANION_MISSILES.contains(&name) && int(m, "Vel").unwrap_or(0) == 0 {
+            crate::map_particles::cast::entity_program(read, map, &name.replace(' ', "_"), name).and_then(|(entity, program, offset, track_transition)| {
+                let range_frames = if name == "plague vines trail" { 100 + 25 * level } else { int(m, "Range").ok_or_else(|| "stationary missile range unavailable".to_string())? };
+                Ok(MissilePlan {
+                    skill: key,
+                    skill_name: name.to_string(),
+                    creation: Creation::Single,
+                    missile: name.to_string(),
+                    vel: 0,
+                    subtiles_per_frame: 0.,
+                    speed_world_per_s: 0.,
+                    range_frames: range_frames as f32,
+                    accel: 0,
+                    light: int(m, "Light"),
+                    explosion: None,
+                    always_explode: int(m, "AlwaysExplode") == Some(1),
+                    entity,
+                    program,
+                    offset,
+                    programs: Vec::new(),
+                    track_transition,
+                    subs: vec![],
+                    caster: None,
+                    caster_withheld: None,
+                })
+            })
+        } else {
+            missile_unit_plan(read, map, m, key, name, Creation::Single, 0)
+        };
+        let mut p = match base {
+            Ok(p) => p,
+            Err(err) => return model_or_sub_plan(read, map, missiles, m, key, name, level, err),
+        };
+        let d = MissileDamage { name: name.to_string(), vel: int(m, "Vel").unwrap_or(0), vel_lev: int(m, "VelLev").unwrap_or(0), range: int(m, "Range").unwrap_or(0), lev_range: int(m, "LevRange").unwrap_or(0), ..Default::default() };
+        p.vel = missile_vel(&d, level);
+        p.subtiles_per_frame = speed_world_per_s(p.vel) / (2.0 * HZ);
+        p.speed_world_per_s = speed_world_per_s(p.vel);
+        if !COMPANION_MISSILES.contains(&name) || p.vel > 0 { p.range_frames = missile_range(&d, level).max(1) as f32; }
+        let (subs, notes) = crate::map_particles::castapi::monfx::end_subs(read, map, missiles, m, key, name);
+        for n in notes {
+            println!("906 monfx {n}");
+        }
+        p.subs = subs;
+        Ok(p)
+    }
+
     /// The cast plans of [`MISSILES`] (key [`plan_key`]): the row's motion at the SOURCE monster level and
     /// the program of its HD entity. Empty when off.
     pub fn plans(read: Read) -> Vec<(u32, std::result::Result<MissilePlan, String>)> {
@@ -1755,27 +1870,7 @@ mod draw {
                     return (PLAN_BASE, Err(format!("missiles.txt has no row {name}")));
                 };
                 let key = plan_key(int(m, "*ID").unwrap_or(0));
-                let plan = map.as_ref().map_err(|e| e.clone()).and_then(|map| {
-                    // missile_unit_plan moves by the cast level; the plan takes the monster level (SOURCE Missiles.cpp:127).
-                    let mut p = if COMPANION_MISSILES.contains(name) && int(m,"Vel").unwrap_or(0)==0 {
-                        let (entity,program,offset,track_transition)=crate::map_particles::cast::entity_program(read,map,&name.replace(' ', "_"),name)?;
-                        let range_frames=if *name=="plague vines trail" {100+25*level}else{int(m,"Range").ok_or("stationary missile range unavailable")?};
-                        MissilePlan {skill:key,skill_name:name.to_string(),creation:Creation::Single,missile:name.to_string(),vel:0,subtiles_per_frame:0.,speed_world_per_s:0.,
-                            range_frames:range_frames as f32,accel:0,light:int(m,"Light"),explosion:None,always_explode:int(m,"AlwaysExplode")==Some(1),entity,program,offset,programs:Vec::new(),track_transition,subs:vec![],caster:None,caster_withheld:None}
-                    }else{missile_unit_plan(read, map, m, key, name, Creation::Single, 0)?};
-                    let d = MissileDamage { name: name.to_string(), vel: int(m, "Vel").unwrap_or(0), vel_lev: int(m, "VelLev").unwrap_or(0), range: int(m, "Range").unwrap_or(0), lev_range: int(m, "LevRange").unwrap_or(0), ..Default::default() };
-                    p.vel = missile_vel(&d, level);
-                    p.subtiles_per_frame = speed_world_per_s(p.vel) / (2.0 * HZ);
-                    p.speed_world_per_s = speed_world_per_s(p.vel);
-                    if !COMPANION_MISSILES.contains(name) || p.vel>0 {p.range_frames = missile_range(&d, level).max(1) as f32;}
-                    // The impact sub-plans (ExplosionMissile / client hit sub-missile).
-                    let (subs, notes) = crate::map_particles::castapi::monfx::end_subs(read, map, &missiles, m, key, name);
-                    for n in notes {
-                        println!("906 monfx {n}");
-                    }
-                    p.subs = subs;
-                    Ok(p)
-                });
+                let plan = map.as_ref().map_err(|e| e.clone()).and_then(|map| plan_row(read, map, &missiles, m, key, name, level));
                 (key, plan)
             })
             .filter(|(key, result)| result.is_err() || seen.insert(*key));
@@ -1829,7 +1924,10 @@ mod draw {
         let plans = plans(read);
         for (k, p) in &plans {
             match p {
-                Ok(p) => println!("906 path monster missile plan {}: key {k:#x}, entity {}, program {}, vel {}, {:.1} world/s, Range {} frames", p.missile, p.entity, p.program, p.vel, p.speed_world_per_s, p.range_frames),
+                Ok(p) => {
+                    let program = if p.program.is_empty() { "<model/sub>" } else { p.program.as_str() };
+                    println!("906 path monster missile plan {}: key {k:#x}, entity {}, program {program}, vel {}, {:.1} world/s, Range {} frames", p.missile, p.entity, p.vel, p.speed_world_per_s, p.range_frames);
+                }
                 Err(e) => println!("906 path monster missile plan WITHHELD ({e})"),
             }
         }
@@ -1850,6 +1948,66 @@ mod draw {
             assert_eq!(plan_level(&|_| Ok(b"MonsterSkillBonus\ninvalid\n".to_vec())), 1);
             assert_eq!(plan_level(&|_| Ok(b"MonsterSkillBonus\n".to_vec())), 1);
             assert_eq!(plan_level(&|_| Err("missing table".into())), 1);
+        }
+
+        #[test]
+        fn model_only_arrow_and_hit_sub_missiles_plan_while_death_sentry_stub_stays_refused() {
+            let missiles_txt = concat!(
+                "Missile\t*ID\tVel\tVelLev\tRange\tLevRange\tExplosionMissile\n",
+                "raven1\t135\t16\t0\t50\t0\t\n",
+                "raven_exploding\t137\t16\t0\t50\t0\ttestexp\n",
+                "sub_carrier\t138\t12\t0\t30\t0\ttestexp\n",
+                "deathsentry\t139\t12\t0\t30\t0\t\n",
+                "testexp\t140\t0\t0\t15\t0\t\n",
+            );
+            let map = serde_json::json!({
+                "raven1": "arrow",
+                "raven_exploding": "arrow",
+                "sub_carrier": "death_sentry",
+                "deathsentry": "death_sentry",
+                "testexp": "test_exp",
+            });
+            let arrow_json = serde_json::json!({
+                "dependencies": {"particles": [], "models": [{"path": "data/hd/missiles/arrow/arrow.model"}]},
+                "entities": [
+                    {"name": "entity_root", "components": [{"type": "UnitRootComponent", "doNotInheritRotation": false}]},
+                    {"name": "entity_vfx", "components": [
+                        {"type": "ModelDefinitionComponent", "filename": "data/hd/missiles/arrow/arrow.model"},
+                        {"type": "TransformDefinitionComponent", "position": {"x": 0.0, "y": 5.0, "z": 0.0}, "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}, "scale": {"x": 1.25, "y": 1.25, "z": 1.25}, "inheritOnlyPosition": false}
+                    ]}
+                ]
+            }).to_string();
+            let death_sentry_json = serde_json::json!({"entities": []}).to_string();
+            let exp_json = serde_json::json!({
+                "entities": [{"name": "root", "components": [{"type": "VfxDefinitionComponent", "filename": "fx/test_exp.particles"}]}]
+            }).to_string();
+            let files: BTreeMap<&str, Vec<u8>> = BTreeMap::from([
+                ("data/hd/missiles/arrow.json", arrow_json.into_bytes()),
+                ("data/hd/missiles/death_sentry.json", death_sentry_json.into_bytes()),
+                ("data/hd/missiles/test_exp.json", exp_json.into_bytes()),
+            ]);
+            let read = |rel: &str| files.get(rel).cloned().ok_or_else(|| format!("{rel} absent"));
+            let missiles = tsv_rows(missiles_txt.as_bytes());
+            let row = |name: &str| missiles.iter().find(|r| r.get("Missile").map(String::as_str) == Some(name)).unwrap();
+
+            let arrow = plan_row(&read, &map, &missiles, row("raven1"), plan_key(135), "raven1", 1).unwrap();
+            assert_eq!(arrow.entity, "arrow");
+            assert!(arrow.program.is_empty());
+            assert_eq!((arrow.vel, arrow.range_frames), (16, 50.0));
+            assert!(arrow.subs.is_empty());
+
+            let exploding = plan_row(&read, &map, &missiles, row("raven_exploding"), plan_key(137), "raven_exploding", 1).unwrap();
+            assert_eq!(exploding.entity, "arrow");
+            assert!(exploding.program.is_empty());
+            assert!(exploding.subs.iter().any(|s| s.plan.missile == "testexp" && s.plan.program == "fx/test_exp.particles"));
+
+            let carrier = plan_row(&read, &map, &missiles, row("sub_carrier"), plan_key(138), "sub_carrier", 1).unwrap();
+            assert_eq!(carrier.entity, "death_sentry");
+            assert!(carrier.program.is_empty());
+            assert!(carrier.subs.iter().any(|s| s.plan.missile == "testexp"));
+
+            let err = plan_row(&read, &map, &missiles, row("deathsentry"), plan_key(139), "deathsentry", 1).unwrap_err();
+            assert_eq!(err, "data/hd/missiles/death_sentry.json: no program");
         }
 
         /// The installed spike1 row: its HD entity program as the plan, at the SOURCE monster level (Vel 11, Range 40),
