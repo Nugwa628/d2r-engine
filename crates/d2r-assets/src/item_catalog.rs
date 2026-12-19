@@ -23,8 +23,9 @@
 //!   a lower-case one and before a digit that follows a letter, apostrophes dropped, other non-alphanumerics to `_`).
 //!   STATIC check against an installed copy matched all 140 set rows and every unique row with a code except
 //!   new rows absent from that JSON copy. After resolving `..` segments, all 1630 normal/uber/ultra paths matched
-//!   the inventory of installed UI assets. HYPOTHESIS: the client derives the key the same way. A key missing
-//!   from the JSON stays UNRESOLVED.
+//!   the inventory of installed UI assets. Lookups normalize keys case-insensitively and try [`hd_quality_key`],
+//!   flat lowercase, and (for `<namespace>:<local>` tokens) the unprefixed local forms; rows without a stored
+//!   JSON sprite fall back to the base item's HD chain when stored.
 //!
 //! Art paths:
 //! - Classic: `data/global/items/<invfile>.dc6`, as in the installed `inv1x2.dc6`.
@@ -54,9 +55,10 @@
 //!   `ubercode` / `ultracode`); a row without its own `invfile` whose asset is the base asset of an alternate-picture
 //!   type uses the alternate by graphic index (Seraph's Hymn has `invfile` `invamu2` and asset `amulet/amulet2`, the
 //!   other unique and set amulets have no `invfile` and asset `amulet/amulet`).
-//! - The installed latent and renewed Sunder Charm records (426–437) have no unique override.
-//!   For the exact record and base pairs below, HD uses the Grand Charm variant from the item's graphic index.
-//!   The installed records alone do not establish which picture the retail client displays.
+//! - When an identified unique / set record has no JSON entry, an unresolved tier, or an HD sprite absent from
+//!   storage, HD falls back to the base item's HD chain (alternate by graphic index for `VarInvGfx` types, or the
+//!   base `items.json` sprite when stored), covering records without unique overrides (including Sunder Charms
+//!   426–437) generically.
 //! - Without a row record (unidentified, `no row` 4095, or a row index outside the installed table) the client has
 //!   only the base row: classic keeps the base `uniqueinvfile` / `setinvfile`, HD takes the base chain (the items.json
 //!   asset, or the alternate by graphic index). Sources: the row is sent only for an identified item (D2MOO
@@ -68,8 +70,8 @@
 //!   until a retail capture of an unidentified unique / set item. Undecoded rows and rows of another base keep the
 //!   HD picture UNRESOLVED (the real client would know the row).
 //!
-//! UNRESOLVED, kept as such, never guessed: a json key or tier that is absent, an alternate sprite that is not stored,
-//! a graphic index that was not decoded.
+//! UNRESOLVED, kept as such, never guessed: a graphic index that was not decoded, an undecoded row or a row of
+//! another base, and any item whose resolved and fallback HD sprites are absent from storage.
 //!
 //! Name of one item INSTANCE ([`ItemCatalog::instance_name`]; the ids are instance data from the packet):
 //! - Magic affixes: `magicsuffix.txt`, `magicprefix.txt`, `automagic.txt` (`Name`), one record list in that order
@@ -1310,20 +1312,23 @@ impl ItemCatalog {
                 let code = ItemCode::new(t.get(r, code_col));
                 let invfile = t.get(r, "invfile");
                 let classic_icon = (!invfile.is_empty()).then(|| icon(files, "invfile", invfile, None).classic);
-                let hd_key = hd_quality_key(index);
                 let table = code.as_ref().and_then(|c| entries.get(c)).map(|e| e.table);
-                let hd_tiers = json.get(&hd_key).map(|assets| {
-                    assets.clone().map(|asset| {
-                        let (hd, hd_lowend) = match table {
-                            Some(table) => hd_art(files, table, &asset),
-                            None => {
-                                let why = "row base code not in the item tables (HD folder unknown)";
-                                (Art::unresolved(None, why), Art::unresolved(None, why))
-                            }
-                        };
-                        TierArt { asset, hd, hd_lowend }
-                    })
-                });
+                let (hd_key, hd_tiers) = match lookup_quality_hd_tiers(json, index) {
+                    Some((matched_key, assets)) => {
+                        let tiers = assets.clone().map(|asset| {
+                            let (hd, hd_lowend) = match table {
+                                Some(table) => hd_art(files, table, &asset),
+                                None => {
+                                    let why = "row base code not in the item tables (HD folder unknown)";
+                                    (Art::unresolved(None, why), Art::unresolved(None, why))
+                                }
+                            };
+                            TierArt { asset, hd, hd_lowend }
+                        });
+                        (matched_key, Some(tiers))
+                    }
+                    None => (hd_quality_key(index), None),
+                };
                 out.entry(id).or_insert(QualityRowEntry {
                     kind,
                     id,
@@ -1771,34 +1776,14 @@ impl ItemCatalog {
             }
         };
         let (hd, hd_lowend) = match &row.hd_tiers {
-            None if row.kind == QualityKind::Unique
-                && matches!(
-                    (row.id, row.index.as_str(), entry.code.as_str()),
-                    (426, "PreCrafted Cold Rupture", "cm3")
-                        | (427, "Crafted Cold Rupture", "cs2")
-                        | (428, "PreCrafted Flame Rift", "cm3")
-                        | (429, "PreCrafted Crack of the Heavens", "cm3")
-                        | (430, "PreCrafted Rotting Fissure", "cm3")
-                        | (431, "PreCrafted Bone Break", "cm3")
-                        | (432, "PreCrafted Black Cleft", "cm3")
-                        | (433, "Crafted Flame Rift", "cs2")
-                        | (434, "Crafted Crack of the Heavens", "cs2")
-                        | (435, "Crafted Rotting Fissure", "cs2")
-                        | (436, "Crafted Bone Break", "cs2")
-                        | (437, "Crafted Black Cleft", "cs2")
-                )
-                && row.classic_icon.is_none()
-                && entry.unique_icon.is_none()
-                && entry.hd_asset.as_deref() == Some("charm/charm_large")
-                && entry.alternates.len() == 3 =>
-            {
-                notes.push("Sunder Charm without an inventory override: alternate by graphic index".into());
-                let icon = self.alternate(entry, wire.gfx_index, &mut notes);
-                (icon.hd, icon.hd_lowend)
-            }
             None => {
                 let why = format!("no {} entry {}", row.kind.json(), row.hd_key);
-                (Art::unresolved(None, why.clone()), Art::unresolved(None, why))
+                if let Some(pair) = self.fallback_base_hd(entry, wire.gfx_index, &mut notes) {
+                    notes.push(format!("{why}; base HD fallback"));
+                    pair
+                } else {
+                    (Art::unresolved(None, why.clone()), Art::unresolved(None, why))
+                }
             }
             Some(tiers) => {
                 let tier = if tiers.iter().all(|t| t.asset == tiers[0].asset) {
@@ -1809,14 +1794,36 @@ impl ItemCatalog {
                 match tier {
                     None => {
                         let why = format!("{}: tier of base {} UNRESOLVED (not in normcode/ubercode/ultracode)", row.hd_key, entry.code.as_str());
-                        (Art::unresolved(None, why.clone()), Art::unresolved(None, why))
+                        if let Some(pair) = self.fallback_base_hd(entry, wire.gfx_index, &mut notes) {
+                            notes.push(format!("{why}; base HD fallback"));
+                            pair
+                        } else {
+                            (Art::unresolved(None, why.clone()), Art::unresolved(None, why))
+                        }
                     }
                     Some(t) if row.classic_icon.is_none() && !entry.alternates.is_empty() && entry.hd_asset.as_ref() == Some(&t.asset) => {
                         notes.push("base asset of an alternate-picture type: alternate by graphic index".into());
                         let icon = self.alternate(entry, wire.gfx_index, &mut notes);
-                        (icon.hd, icon.hd_lowend)
+                        if icon.hd.path().is_none() && wire.gfx_index.is_some() && t.hd.path().is_some() {
+                            notes.push("alternate HD sprite not in storage; base HD fallback".into());
+                            (t.hd.clone(), t.hd_lowend.clone())
+                        } else {
+                            (icon.hd, icon.hd_lowend)
+                        }
                     }
-                    Some(t) => (t.hd.clone(), t.hd_lowend.clone()),
+                    Some(t) if t.hd.path().is_some() => (t.hd.clone(), t.hd_lowend.clone()),
+                    Some(t) => {
+                        if let Some(pair) = self.fallback_base_hd(entry, wire.gfx_index, &mut notes) {
+                            let reason = match &t.hd {
+                                Art::Unresolved { why, .. } => why.as_str(),
+                                Art::Found { .. } => "unresolved",
+                            };
+                            notes.push(format!("{} asset {} ({reason}); base HD fallback", row.kind.json(), t.asset));
+                            pair
+                        } else {
+                            (t.hd.clone(), t.hd_lowend.clone())
+                        }
+                    }
                 }
             }
         };
@@ -1825,6 +1832,20 @@ impl ItemCatalog {
             note: notes.join("; "),
             row: Some((row.kind, row.id)),
         }
+    }
+
+    fn fallback_base_hd(&self, entry: &ItemEntry, gfx_index: Option<u8>, notes: &mut Vec<String>) -> Option<(Art, Art)> {
+        let mut base_notes = Vec::new();
+        let base = self.base_chain(entry, gfx_index, &mut base_notes);
+        if base.hd.path().is_some() {
+            notes.extend(base_notes);
+            return Some((base.hd, base.hd_lowend));
+        }
+        if gfx_index.is_some() && entry.base_icon.hd.path().is_some() {
+            notes.push("base invfile".into());
+            return Some((entry.base_icon.hd.clone(), entry.base_icon.hd_lowend.clone()));
+        }
+        None
     }
 
     /// Alternate picture by graphic index, then the base picture.
@@ -1882,6 +1903,42 @@ pub fn hd_quality_key(index: &str) -> String {
         }
     }
     collapsed.trim_matches('_').to_string()
+}
+
+fn hd_quality_key_flat(index: &str) -> String {
+    let mut out = String::new();
+    for c in index.chars() {
+        match c {
+            '\'' => {}
+            c if c.is_ascii_alphanumeric() => out.push(c.to_ascii_lowercase()),
+            _ => out.push('_'),
+        }
+    }
+    let mut collapsed = String::new();
+    for c in out.chars() {
+        if c != '_' || !collapsed.ends_with('_') {
+            collapsed.push(c);
+        }
+    }
+    collapsed.trim_matches('_').to_string()
+}
+
+fn lookup_quality_hd_tiers<'a>(
+    json: &'a HashMap<String, [String; 3]>,
+    index: &str,
+) -> Option<(String, &'a [String; 3])> {
+    let try_key = |key: String| (!key.is_empty()).then(|| json.get(&key).map(|assets| (key, assets))).flatten();
+    if let Some(hit) = try_key(hd_quality_key(index)).or_else(|| try_key(hd_quality_key_flat(index))) {
+        return Some(hit);
+    }
+    if let Some((ns, local)) = index.split_once(':')
+        && !ns.is_empty()
+        && ns.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && !local.is_empty()
+    {
+        return try_key(hd_quality_key(local)).or_else(|| try_key(hd_quality_key_flat(local)));
+    }
+    None
 }
 
 /// `data/hd/global/ui/items/<table dir>/<asset>` with `.` / `..` segments resolved; `None` for an empty asset or when
@@ -1952,9 +2009,13 @@ fn parse_tier_json(bytes: &[u8]) -> HashMap<String, [String; 3]> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) else { return out };
     for e in v.as_array().into_iter().flatten() {
         for (key, body) in e.as_object().into_iter().flatten() {
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
             let tier = |t: &str| body.get(t).and_then(|a| a.as_str()).map(str::to_string);
             if let (Some(n), Some(u), Some(x)) = (tier("normal"), tier("uber"), tier("ultra")) {
-                out.entry(key.trim().to_string()).or_insert([n, u, x]);
+                out.entry(trimmed.to_ascii_lowercase()).or_insert([n, u, x]);
             }
         }
     }
@@ -2510,10 +2571,12 @@ mod tests {
         assert_eq!(p.icon.classic.path(), Some("data/global/items/invhaxgn.dc6"));
         assert_eq!(p.icon.hd.path(), Some("data/hd/global/ui/items/weapon/axe/the_gnasher.sprite"));
         assert_eq!(p.row, Some((QualityKind::Unique, 0)));
-        // A row without invfile and without a json entry: classic base uniqueinvfile, HD UNRESOLVED.
+        // A row without invfile and without a json entry falls back to base HD art when stored.
         let p = cat.packet_icon(hax, &wire(7, WireRow::Row(1), None));
         assert_eq!(p.icon.classic.path(), Some("data/global/items/invhaxu.dc6"));
-        assert!(matches!(&p.icon.hd, Art::Unresolved { why, .. } if why.contains("empty_row")), "{p:?}");
+        assert_eq!(p.icon.hd.path(), Some("data/hd/global/ui/items/weapon/axe/hand_axe.sprite"));
+        assert_eq!(p.icon.hd_lowend.path(), Some("data/hd/global/ui/items/weapon/axe/hand_axe.lowend.sprite"));
+        assert!(p.note.contains("empty_row") && p.note.contains("base HD fallback"), "{p:?}");
         // Tiers differ: the base code's tier (hax = normcode) and `..` resolved inside the items folder.
         let p = cat.packet_icon(hax, &wire(7, WireRow::Row(4), None));
         assert_eq!(p.icon.hd.path(), Some("data/hd/global/ui/items/weapon/axe/giant.sprite"));
@@ -2593,10 +2656,159 @@ mod tests {
             assert_eq!(p.icon.hd.path(), Some("data/hd/global/ui/items/armor/amulet/amulet2.sprite"), "{q}");
             assert_eq!(p.row, None);
         }
-        // Tiers differ and the base row has no tier codes: UNRESOLVED, no tier guessed.
+        // Tiers differ and the base row has no tier codes or stored base HD art: UNRESOLVED.
         let circ = cat.resolve(&code("ci0")).unwrap();
         let p = cat.packet_icon(circ, &wire(7, WireRow::Row(5), Some(0)));
         assert!(matches!(&p.icon.hd, Art::Unresolved { why, .. } if why.contains("tier")), "{p:?}");
+    }
+
+    #[test]
+    fn quality_hd_icons_match_namespaced_flat_keys_and_fall_back_to_base_art() {
+        let mut f = fixture();
+        f.files.insert(
+            MISC,
+            "code\tname\ttype\tinvwidth\tinvheight\tinvfile\n\
+             rin\tRing\tring\t1\t1\tinvrin\n\
+             t01\tScroll Tome\tbook\t1\t2\tinvtome\n\
+             t02\tRelic Blade\tbook\t1\t2\tinvrelic\n"
+                .to_string(),
+        );
+        f.files.get_mut(ITEMTYPES).unwrap().push_str("Ring\tring\tmisc\t\t3\tinvrin1\tinvrin2\tinvrin3\t\t\t\n");
+        f.files.insert(
+            ITEMS_JSON,
+            r#"[
+                {"hax":{"asset":"axe/hand_axe"}},
+                {"sbw":{"asset":"bow/short_bow"}},
+                {"rin":{"asset":"ring/ring"}},
+                {"t01":{"asset":"custom/tome"}},
+                {"t02":{"asset":"custom/relic"}}
+            ]"#
+            .to_string(),
+        );
+        f.files.insert(
+            UNIQUEITEMS,
+            "index\t*ID\tcode\tinvfile\n\
+             pack:TomeOfSparks\t0\tt01\t\n\
+             pack:ShadowBlade2\t1\tt02\t\n\
+             pack:BandOfEchoesX\t2\trin\t\n\
+             pack:The Gnasher\t3\thax\tinvhaxgn\n\
+             pack:MissingAssetUnique\t4\thax\tinvcustom\n\
+             pack:MissingJsonUnique\t5\trin\t\n\
+             pack:MissingBothUnique\t6\tsbw\tinvcustom\n\
+             pack:MissingTierUnique\t7\tt01\t\n\
+             pack:PrefixedItem\t8\thax\t\n\
+             CamelEdge\t9\thax\t\n\
+             Chapter 1: The Gnasher\t10\thax\t\n\
+             pack:---\t11\thax\t\n"
+                .to_string(),
+        );
+        f.files.insert(
+            SETITEMS,
+            "index\t*ID\titem\tinvfile\n\
+             pack:SetTomeAlpha\t0\tt01\t\n\
+             pack:SetWithoutJson\t1\tt02\t\n\
+             pack:SetMissingSprite\t2\thax\tinvcustom\n"
+                .to_string(),
+        );
+        f.files.insert(
+            UNIQUES_JSON,
+            r#"[
+                {"": {"normal":"axe/the_gnasher","uber":"axe/the_gnasher","ultra":"axe/the_gnasher"}},
+                {"tomeofsparks":{"normal":"custom/tome","uber":"custom/tome","ultra":"custom/tome"}},
+                {"ShadowBlade2":{"normal":"custom/relic_unique","uber":"custom/relic_unique","ultra":"custom/relic_unique"}},
+                {"bandofechoesx":{"normal":"ring/ring","uber":"ring/ring","ultra":"ring/ring"}},
+                {"the_gnasher":{"normal":"axe/the_gnasher","uber":"axe/the_gnasher","ultra":"axe/the_gnasher"}},
+                {"missingassetunique":{"normal":"axe/not_stored","uber":"axe/not_stored","ultra":"axe/not_stored"}},
+                {"missingbothunique":{"normal":"bow/not_stored","uber":"bow/not_stored","ultra":"bow/not_stored"}},
+                {"missingtierunique":{"normal":"custom/a","uber":"custom/b","ultra":"custom/c"}},
+                {"pack_prefixed_item":{"normal":"axe/giant","uber":"axe/giant","ultra":"axe/giant"}},
+                {"prefixed_item":{"normal":"axe/the_gnasher","uber":"axe/the_gnasher","ultra":"axe/the_gnasher"}},
+                {"camel_edge":{"normal":"axe/giant","uber":"axe/giant","ultra":"axe/giant"}},
+                {"cameledge":{"normal":"axe/the_gnasher","uber":"axe/the_gnasher","ultra":"axe/the_gnasher"}}
+            ]"#
+            .to_string(),
+        );
+        f.files.insert(
+            SETS_JSON,
+            r#"[
+                {"settomealpha":{"normal":"custom/tome_set","uber":"custom/tome_set","ultra":"custom/tome_set"}},
+                {"setmissingsprite":{"normal":"axe/not_stored","uber":"axe/not_stored","ultra":"axe/not_stored"}}
+            ]"#
+            .to_string(),
+        );
+        for p in [
+            "data/hd/global/ui/items/misc/custom/tome.sprite",
+            "data/hd/global/ui/items/misc/custom/tome_set.sprite",
+            "data/hd/global/ui/items/misc/custom/relic.sprite",
+            "data/hd/global/ui/items/misc/custom/relic_unique.sprite",
+            "data/hd/global/ui/items/misc/ring/ring.sprite",
+            "data/hd/global/ui/items/misc/ring/ring1.sprite",
+            "data/hd/global/ui/items/misc/ring/ring2.sprite",
+        ] {
+            f.stored.insert(p.to_string());
+        }
+        let cat = ItemCatalog::load(&f, DEFAULT_LANGUAGE);
+        let hax = cat.resolve(&code("hax")).unwrap();
+        let sbw = cat.resolve(&code("sbw")).unwrap();
+        let rin = cat.resolve(&code("rin")).unwrap();
+        let t01 = cat.resolve(&code("t01")).unwrap();
+        let t02 = cat.resolve(&code("t02")).unwrap();
+
+        // Namespaced flat CamelCase and digit keys resolve their exact JSON sprites.
+        let p = cat.packet_icon(t01, &wire(7, WireRow::Row(0), None));
+        assert_eq!(p.icon.hd.path(), Some("data/hd/global/ui/items/misc/custom/tome.sprite"));
+        assert_eq!(cat.quality_row(QualityKind::Unique, 0).unwrap().hd_key, "tomeofsparks");
+        let p = cat.packet_icon(t02, &wire(7, WireRow::Row(1), None));
+        assert_eq!(p.icon.hd.path(), Some("data/hd/global/ui/items/misc/custom/relic_unique.sprite"));
+        // Namespaced snake_case key matches retail-style uniques.json entry.
+        let p = cat.packet_icon(hax, &wire(7, WireRow::Row(3), None));
+        assert_eq!(p.icon.hd.path(), Some("data/hd/global/ui/items/weapon/axe/the_gnasher.sprite"));
+        assert_eq!(cat.quality_row(QualityKind::Unique, 3).unwrap().hd_key, "the_gnasher");
+        // Namespaced VarInvGfx unique matching base asset uses graphic index, or falls back to base sprite if that alternate is absent.
+        let p = cat.packet_icon(rin, &wire(7, WireRow::Row(2), Some(1)));
+        assert_eq!(p.icon.hd.path(), Some("data/hd/global/ui/items/misc/ring/ring2.sprite"));
+        let p = cat.packet_icon(rin, &wire(7, WireRow::Row(2), Some(2)));
+        assert_eq!(p.icon.hd.path(), Some("data/hd/global/ui/items/misc/ring/ring.sprite"));
+        // Missing unique HD sprite in storage falls back cleanly to stored base HD sprite.
+        let p = cat.packet_icon(hax, &wire(7, WireRow::Row(4), None));
+        assert_eq!(p.icon.hd.path(), Some("data/hd/global/ui/items/weapon/axe/hand_axe.sprite"));
+        assert!(p.note.contains("base HD fallback"), "{p:?}");
+        // Missing uniques.json entry on a VarInvGfx base falls back to alternate by graphic index, or base sprite if that alternate is missing.
+        let p = cat.packet_icon(rin, &wire(7, WireRow::Row(5), Some(0)));
+        assert_eq!(p.icon.hd.path(), Some("data/hd/global/ui/items/misc/ring/ring1.sprite"));
+        let p = cat.packet_icon(rin, &wire(7, WireRow::Row(5), Some(2)));
+        assert_eq!(p.icon.hd.path(), Some("data/hd/global/ui/items/misc/ring/ring.sprite"));
+        let p = cat.packet_icon(rin, &wire(7, WireRow::Row(5), None));
+        assert!(p.icon.hd.path().is_none(), "undecoded graphic index stays unresolved");
+        // When neither unique nor base HD sprite exists in storage, keep the missing unique candidate unresolved.
+        let p = cat.packet_icon(sbw, &wire(7, WireRow::Row(6), None));
+        assert_eq!(
+            p.icon.hd,
+            Art::Unresolved {
+                candidate: Some("data/hd/global/ui/items/weapon/bow/not_stored.sprite".into()),
+                why: "HD sprite not in storage".into(),
+            }
+        );
+        // Unresolved tier falls back to stored base HD sprite when available.
+        let p = cat.packet_icon(t01, &wire(7, WireRow::Row(7), None));
+        assert_eq!(p.icon.hd.path(), Some("data/hd/global/ui/items/misc/custom/tome.sprite"));
+        assert!(p.note.contains("base HD fallback"), "{p:?}");
+        // Set items: namespaced flat key, missing sets.json entry, and missing custom HD sprite all resolve.
+        assert_eq!(cat.packet_icon(t01, &wire(5, WireRow::Row(0), None)).icon.hd.path(), Some("data/hd/global/ui/items/misc/custom/tome_set.sprite"));
+        assert_eq!(cat.packet_icon(t02, &wire(5, WireRow::Row(1), None)).icon.hd.path(), Some("data/hd/global/ui/items/misc/custom/relic.sprite"));
+        assert_eq!(cat.packet_icon(hax, &wire(5, WireRow::Row(2), None)).icon.hd.path(), Some("data/hd/global/ui/items/weapon/axe/hand_axe.sprite"));
+        // Precedence: prefixed key beats unprefixed local key, and snake_case beats flat.
+        assert_eq!(cat.packet_icon(hax, &wire(7, WireRow::Row(8), None)).icon.hd.path(), Some("data/hd/global/ui/items/weapon/axe/giant.sprite"));
+        assert_eq!(cat.quality_row(QualityKind::Unique, 8).unwrap().hd_key, "pack_prefixed_item");
+        assert_eq!(cat.packet_icon(hax, &wire(7, WireRow::Row(9), None)).icon.hd.path(), Some("data/hd/global/ui/items/weapon/axe/giant.sprite"));
+        assert_eq!(cat.quality_row(QualityKind::Unique, 9).unwrap().hd_key, "camel_edge");
+        // Prose colon names do not strip a namespace prefix, and punctuation-only local keys do not match empty JSON entries.
+        let prose = cat.packet_icon(hax, &wire(7, WireRow::Row(10), None));
+        assert!(cat.quality_row(QualityKind::Unique, 10).unwrap().hd_tiers.is_none());
+        assert_eq!(prose.icon.hd.path(), Some("data/hd/global/ui/items/weapon/axe/hand_axe.sprite"));
+        let punct = cat.packet_icon(hax, &wire(7, WireRow::Row(11), None));
+        assert!(cat.quality_row(QualityKind::Unique, 11).unwrap().hd_tiers.is_none());
+        assert_eq!(punct.icon.hd.path(), Some("data/hd/global/ui/items/weapon/axe/hand_axe.sprite"));
     }
 
     #[test]
