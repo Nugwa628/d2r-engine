@@ -74,11 +74,15 @@ pub fn receiver_window(key: &str) {
     }
 }
 
+pub fn is_receiver_window(key: &str) -> bool {
+    let w = RECEIVER_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    !w.is_empty() && w.iter().any(|k| k == key)
+}
+
 /// HOOK target of the scene's model-window bank writer: a rebound stage window's frame bank gets the receiver's
 /// spot texel offsets; every other window's bank is unchanged.
 pub fn window_bank(key: &str, bank: &mut [u8]) {
-    let w = RECEIVER_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-    if !w.is_empty() && w.iter().any(|k| k == key) {
+    if is_receiver_window(key) {
         write_spot_offsets(bank);
     }
 }

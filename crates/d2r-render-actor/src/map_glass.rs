@@ -300,6 +300,7 @@ impl ModelGlass {
     }
     /// Writes CPU-posed rows into the bound vertex buffer of glass mesh `i` (nothing while unbound).
     pub(super) fn write_index(&self, queue: &wgpu::Queue, i: usize, bytes: &[u8]) -> Result<()> {
+        let queue = crate::map_actor::FrameQueue(queue);
         include!("glass_write_index.in")
     }
 }

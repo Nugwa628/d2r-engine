@@ -1438,6 +1438,72 @@ fn root_scale(entity: &[u8]) -> std::result::Result<[f32; 3], String> {
     Ok([1.0; 3])
 }
 
+type AmbientMeshes = Arc<Vec<Vec<([f32; 3], [f32; 3])>>>;
+
+#[derive(Default)]
+struct AmbientPoseCache {
+    key: Option<((&'static str, u32), [u32; 16])>,
+    meshes: Vec<Option<AmbientMeshes>>,
+}
+
+impl AmbientPoseCache {
+    fn clear(&mut self) {
+        self.key = None;
+        self.meshes.clear();
+    }
+
+    fn resolve(
+        &mut self,
+        skinned: Option<(&'static str, u32)>,
+        physics_driven: bool,
+        world: &[f32; 16],
+        skin: Option<&[[f32; 16]]>,
+        parts: &[crate::map_actor::PartMesh],
+        specs: &[&'static ActorAmbientFxSpec],
+        part_indices: &[Vec<usize>],
+    ) -> Vec<Option<AmbientMeshes>> {
+        let cache_key = (!physics_driven)
+            .then_some(skinned)
+            .flatten()
+            .map(|s| (s, world.map(f32::to_bits)));
+        if cache_key.is_some() && self.key == cache_key && self.meshes.len() == specs.len() {
+            return self.meshes.clone();
+        }
+        let mut skin_world: Option<Vec<[f32; 12]>> = None;
+        let mut out_list = Vec::with_capacity(specs.len());
+        for (si, spec) in specs.iter().enumerate() {
+            let posed = if spec.context_model.is_some() {
+                skin.map(|skin_mats| {
+                    let idxs = part_indices.get(si).map_or(&[][..], Vec::as_slice);
+                    if idxs.is_empty() {
+                        return Arc::new(Vec::new());
+                    }
+                    let sw = skin_world.get_or_insert_with(|| crate::map_actor::PartMesh::skin_world(skin_mats, world));
+                    let meshes: Vec<Vec<([f32; 3], [f32; 3])>> = idxs
+                        .iter()
+                        .map(|&pi| {
+                            let mut out = Vec::new();
+                            parts[pi].posed_with_skin_world(sw, &mut out);
+                            out
+                        })
+                        .collect();
+                    Arc::new(meshes)
+                })
+            } else {
+                None
+            };
+            out_list.push(posed);
+        }
+        if cache_key.is_some() {
+            self.key = cache_key;
+            self.meshes = out_list.clone();
+        } else {
+            self.clear();
+        }
+        out_list
+    }
+}
+
 #[derive(Default)]
 struct Cow {
     #[cfg(feature = "map-viewer")]
@@ -1496,6 +1562,7 @@ struct Cow {
     physics_uploaded_world_pos: Option<[f32; 3]>,
     /// Previous frame's GetHit flag so newly entered hit-recovery frames trigger recoil once.
     physics_was_gethit: bool,
+    ambient_cache: AmbientPoseCache,
 }
 
 /// One drawn kind: its shared actor set and attachments, and its units' per-unit state.
@@ -1535,6 +1602,7 @@ struct KindActors {
     weapon_note: String,
     /// Precomputed ambient actor effect specs matching `entity` (never changes after load).
     ambient_specs: Vec<&'static ActorAmbientFxSpec>,
+    ambient_part_indices: Vec<Vec<usize>>,
     /// Staged units whose RH / SH code had no loaded attachment, and units whose code is a WITHHELD attachment.
     weapon_unmatched: u64,
     attachment_withheld: u64,
@@ -2407,6 +2475,16 @@ impl KindActors {
             w.held_key = format!("{} {} {}", kind.monstats, w.part, w.variant);
         }
         let ambient_specs = actor_ambient_specs(&entity_path);
+        let ambient_part_indices: Vec<Vec<usize>> = ambient_specs
+            .iter()
+            .map(|spec| {
+                set.parts()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| ambient_part_matches(&p.entity, spec.part_entity).then_some(i))
+                    .collect()
+            })
+            .collect();
         let default_attachments = installed_default_attachments(read, &kind.monstats, &weapons);
         // Each drawn unit stages one more bank per model of each slot's attachment (the largest item counts).
         let slot_max = |slot: usize| weapons.iter().filter(|w| w.slot == slot).map(|w| w.model_paths.len() as u32).max().unwrap_or(0);
@@ -2485,6 +2563,7 @@ impl KindActors {
                 weapon_seeded,
                 weapon_note: notes.join("; "),
                 ambient_specs,
+                ambient_part_indices,
                 weapon_unmatched: 0,
                 attachment_withheld: 0,
                 banks_per_unit,
@@ -2970,6 +3049,7 @@ impl KindActors {
                     cow.pose_skin = None;
                     cow.physics_sleeping_uploaded = false;
                     cow.physics_uploaded_world_pos = None;
+                    cow.ambient_cache.clear();
                 } else if let Some(g) = &cow.gpu {
                     // When presentation ragdoll physics already owns a dying/dead corpse's GPU
                     // pose, never overwrite its palettes/vertices with the static `dead` clip.
@@ -3463,25 +3543,20 @@ impl KindActors {
                         }
                         if ambient_fx_on {
                             if mode == UnitMode::Dead {
+                                cow.ambient_cache.clear();
                                 ambient_fx_drop.push(id);
                             } else {
                                 let cw = cow.pick_world;
-                                for spec in &self.ambient_specs {
-                                    let posed = if spec.context_model.is_some() {
-                                        cow.pose_skin.as_ref().map(|skin| {
-                                            let meshes: Vec<Vec<([f32; 3], [f32; 3])>> = self.set.parts().iter()
-                                                .filter(|p| ambient_part_matches(&p.entity, spec.part_entity))
-                                                .map(|p| {
-                                                    let mut out = Vec::new();
-                                                    p.posed(skin, &cw, &mut out);
-                                                    out
-                                                })
-                                                .collect();
-                                            Arc::new(meshes)
-                                        })
-                                    } else {
-                                        None
-                                    };
+                                let posed_list = cow.ambient_cache.resolve(
+                                    cow.skinned,
+                                    cow.physics_driven,
+                                    &cw,
+                                    cow.pose_skin.as_deref(),
+                                    &self.set.parts(),
+                                    &self.ambient_specs,
+                                    &self.ambient_part_indices,
+                                );
+                                for (spec, posed) in self.ambient_specs.iter().zip(posed_list) {
                                     ambient_fx_poses.push((
                                         (id, spec.program.to_string()),
                                         ActorAmbientFxPose {
@@ -6418,5 +6493,35 @@ mod tests {
         assert!((end - (1.0 - 1e-4)).abs() < 1e-6, "Dead falling back to Death holds terminal pose, got {end}");
         assert_eq!(cow_clip_t_for(UnitMode::Dead, UnitMode::Dead, 0.5, 1.0), 0.0);
         assert!((cow_clip_t_for(UnitMode::Walk, UnitMode::Walk, 1.25, 1.0) - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ambient_pose_cache_hits_on_same_pose_and_invalidates_on_pose_world_or_physics() {
+        let specs = actor_ambient_specs("data/hd/character/npc/tyrael2.json");
+        assert!(!specs.is_empty());
+        let part_indices: Vec<Vec<usize>> = vec![Vec::new(); specs.len()];
+        let skin = vec![d2r_animation::identity()];
+        let w1 = d2r_animation::identity();
+        let mut w2 = d2r_animation::identity();
+        w2[12] = 5.0;
+        let mut cache = AmbientPoseCache::default();
+
+        let first = cache.resolve(Some(("neutral", 10)), false, &w1, Some(&skin), &[], &specs, &part_indices);
+        let second = cache.resolve(Some(("neutral", 10)), false, &w1, Some(&skin), &[], &specs, &part_indices);
+        assert!(Arc::ptr_eq(first[0].as_ref().unwrap(), second[0].as_ref().unwrap()), "same pose and world reuses Arc");
+
+        let moved = cache.resolve(Some(("neutral", 10)), false, &w2, Some(&skin), &[], &specs, &part_indices);
+        assert!(!Arc::ptr_eq(first[0].as_ref().unwrap(), moved[0].as_ref().unwrap()), "world change invalidates cache");
+
+        let posed = cache.resolve(Some(("neutral", 11)), false, &w2, Some(&skin), &[], &specs, &part_indices);
+        assert!(!Arc::ptr_eq(moved[0].as_ref().unwrap(), posed[0].as_ref().unwrap()), "clip time change invalidates cache");
+
+        let crossfade = cache.resolve(None, false, &w2, Some(&skin), &[], &specs, &part_indices);
+        assert!(!Arc::ptr_eq(posed[0].as_ref().unwrap(), crossfade[0].as_ref().unwrap()), "crossfade bypasses cache");
+        assert!(cache.key.is_none());
+
+        let ragdoll = cache.resolve(Some(("death", 1)), true, &w2, Some(&skin), &[], &specs, &part_indices);
+        assert!(ragdoll[0].is_some());
+        assert!(cache.key.is_none(), "physics-driven pose never caches");
     }
 }

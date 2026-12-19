@@ -1073,6 +1073,9 @@ pub struct CampModels {
     /// Reusable scratch buffers for per-frame culled world staging.
     fw_scratch: Vec<(usize, [f32; 16])>,
     vis_idx_scratch: Vec<usize>,
+    bound_keys_scratch: Vec<Option<u64>>,
+    shared_frame: crate::shared_bank::Frame,
+    sb_scratch: Vec<u8>,
     /// The exact `worlds` subset and its owners that the last culled stage call took
     /// (loadperf XZ / frustum cull), for the bound objects' screen boxes ([`Self::bounds_input`]).
     staged_worlds: Vec<(usize, [f32; 16])>,
@@ -1266,6 +1269,8 @@ impl CampModels {
         let mut scratch_fw: Option<Vec<(usize, [f32; 16])>> = None;
         let mut mask_src = 0u8; // drharro Batch 24: 0 every instance, 1 vis_idx_scratch, 2 cull_idx
         let mut cull_idx: Vec<usize> = Vec::new();
+        let mut bound_keys = std::mem::take(&mut self.bound_keys_scratch);
+        bound_keys.clear();
         let worlds: &[(usize, [f32; 16])] = if fast_door && (cull.is_some() || frustum_clip.is_some()) {
             // Cull by drawn-window XZ and view frustum BEFORE door_anim so
             // off-screen objects (including looping animated props like bar_patron_turner) never
@@ -1289,16 +1294,18 @@ impl CampModels {
                 }
                 fw.push(base);
                 vis_idx.push(idx);
+                bound_keys.push(crate::object_pick::actors::door_anim::bound_key(self.owners[idx]));
                 any_part |= self.animated_parts.get(idx).is_some_and(Option::is_some);
             }
             if highlight || any_part {
                 let entries: Vec<Option<crate::object_pick::actors::door_anim::Entry<'_>>> = vis_idx
                     .iter()
-                    .map(|&idx| {
+                    .zip(bound_keys.iter())
+                    .map(|(&idx, &key)| {
                         let o = self.owners[idx];
                         self.animated_parts[idx].as_ref().map(|(anim, model)| crate::object_pick::actors::door_anim::Entry {
                             instance: o as u64,
-                            key: crate::object_pick::actors::door_anim::bound_key(o),
+                            key,
                             anim,
                             model,
                         })
@@ -1317,9 +1324,7 @@ impl CampModels {
                 }
                 entry_highlights = flags;
                 if highlight {
-                    let still = crate::object_pick::actors::door_anim::highlight_flags(
-                        vis_idx.iter().map(|&idx| crate::object_pick::actors::door_anim::bound_key(self.owners[idx])),
-                    );
+                    let still = crate::object_pick::actors::door_anim::highlight_flags(bound_keys.iter().copied());
                     for (f, s) in entry_highlights.iter_mut().zip(still) {
                         *f |= s;
                     }
@@ -1390,7 +1395,11 @@ impl CampModels {
         self.hidden_doors.clear();
         let mut mask_of = |(entry, j): (usize, usize)| -> u32 {
             let o = self.owners[j];
-            let key = crate::object_pick::actors::door_anim::bound_key(o);
+            let key = if mask_src == 1 {
+                bound_keys[entry]
+            } else {
+                crate::object_pick::actors::door_anim::bound_key(o)
+            };
             let live_mode = key
                 .and_then(crate::object_pick::actors::door_anim::door_mode)
                 .unwrap_or(0);
@@ -1414,6 +1423,7 @@ impl CampModels {
             2 => cull_idx.iter().copied().enumerate().map(&mut mask_of).collect(),
             _ => (0..self.owners.len()).enumerate().map(mask_of).collect(),
         };
+        self.bound_keys_scratch = bound_keys;
         let physics_worlds: Option<Vec<(usize, [f32; 16])>> = if crate::ragdoll::is_enabled() {
             let mut perturbed = Vec::with_capacity(worlds.len());
             crate::ragdoll::with_global_world_mut(|pw| {
@@ -1436,7 +1446,9 @@ impl CampModels {
             None
         };
         let stage_worlds = physics_worlds.as_deref().unwrap_or(worlds);
-        let stage_res = if own_ring_on() {
+        let stage_res = if stage_worlds.is_empty() && self.models.drawn_last_frame == 0 {
+            Ok(())
+        } else if own_ring_on() {
             if self.ring.is_none() {
                 let windows = (self.worlds.len() as u32).max(1);
                 self.ring = Some(crate::map_terrain::BankRing::new(device, 3, windows)?);
@@ -1444,18 +1456,24 @@ impl CampModels {
             }
             let ring = self.ring.as_mut().expect("camp model ring");
             ring.begin_frame(frame);
+            self.shared_frame.clear_keep_cap();
             let models = &mut self.models;
+            let shared_frame = &mut self.shared_frame;
+            let sb_scratch = &mut self.sb_scratch;
             let res = crate::object_pick::actors::door_anim::with_layer_masks(masks, || crate::object_pick::actors::door_anim::with_highlight(entry_highlights, || {
-                models.stage_terrain(device, queue, pipeline, ring, bank, windows, terrain, stage_worlds)
+                models.stage_terrain_with_shared(device, queue, pipeline, ring, bank, windows, terrain, stage_worlds, 1, shared_frame, sb_scratch, true, None)
             })); // clientportal HOOK + drharro Batch 24
             if res.is_ok() {
                 ring.flush(queue);
             }
             res
         } else {
+            self.shared_frame.clear_keep_cap();
             let models = &mut self.models;
+            let shared_frame = &mut self.shared_frame;
+            let sb_scratch = &mut self.sb_scratch;
             crate::object_pick::actors::door_anim::with_layer_masks(masks, || crate::object_pick::actors::door_anim::with_highlight(entry_highlights, || {
-                models.stage_terrain(device, queue, pipeline, shared, bank, windows, terrain, stage_worlds)
+                models.stage_terrain_with_shared(device, queue, pipeline, shared, bank, windows, terrain, stage_worlds, 1, shared_frame, sb_scratch, true, None)
             })) // clientportal HOOK + drharro Batch 24
         };
         // Keep the staged subset with its owners. `ModelInstances::drawn_last_frame`
@@ -1885,7 +1903,7 @@ fn load_models_fast(repo: &Path, units: &[PresetUnit]) -> Option<CampModels> {
     }
     let grounds: Vec<[f32; 2]> = owners.iter().map(|&o| units.get(o).map_or([0.; 2], |u| [u.hd[0] as f32, u.hd[1] as f32])).collect();
     let lifted = vec![None; grounds.len()];
-    Some(CampModels { models, worlds, owners, object_roots, presets, hidden_doors: Default::default(), ring: None, ring_full_said: false, base, animated_parts, layer_specs, doors: Default::default(), grounds, lifted, owner_lifted: BTreeMap::new(), floor_snap: None, wait: 0, fw_scratch: Vec::new(), vis_idx_scratch: Vec::new(), staged_worlds: Vec::new(), staged_owners: Vec::new(), staged_subset: false, object_lights })
+    Some(CampModels { models, worlds, owners, object_roots, presets, hidden_doors: Default::default(), ring: None, ring_full_said: false, base, animated_parts, layer_specs, doors: Default::default(), grounds, lifted, owner_lifted: BTreeMap::new(), floor_snap: None, wait: 0, fw_scratch: Vec::new(), vis_idx_scratch: Vec::new(), bound_keys_scratch: Vec::new(), shared_frame: Default::default(), sb_scratch: Vec::new(), staged_worlds: Vec::new(), staged_owners: Vec::new(), staged_subset: false, object_lights })
 }
 
 /// HYPOTHESES (console): root = `actor_world(rotationOverride, yaw 0, [x, 0, z])` (object heading
@@ -2140,7 +2158,7 @@ pub fn load_models(repo: &Path, units: &[PresetUnit]) -> Option<CampModels> {
     }
     let grounds: Vec<[f32; 2]> = owners.iter().map(|&o| units.get(o).map_or([0.; 2], |u| [u.hd[0] as f32, u.hd[1] as f32])).collect();
     let lifted = vec![None; grounds.len()];
-    Some(CampModels { models, worlds, owners, object_roots, presets, hidden_doors: Default::default(), ring: None, ring_full_said: false, base, animated_parts, layer_specs, doors: Default::default(), grounds, lifted, owner_lifted: BTreeMap::new(), floor_snap: None, wait: 0, fw_scratch: Vec::new(), vis_idx_scratch: Vec::new(), staged_worlds: Vec::new(), staged_owners: Vec::new(), staged_subset: false, object_lights })
+    Some(CampModels { models, worlds, owners, object_roots, presets, hidden_doors: Default::default(), ring: None, ring_full_said: false, base, animated_parts, layer_specs, doors: Default::default(), grounds, lifted, owner_lifted: BTreeMap::new(), floor_snap: None, wait: 0, fw_scratch: Vec::new(), vis_idx_scratch: Vec::new(), bound_keys_scratch: Vec::new(), shared_frame: Default::default(), sb_scratch: Vec::new(), staged_worlds: Vec::new(), staged_owners: Vec::new(), staged_subset: false, object_lights })
 }
 
 #[cfg(test)]

@@ -4913,6 +4913,7 @@ impl Scene {
         let mut model_index = 0;
         let mut model_decal_windows = 0usize; // receives_decals
         let world_spot_on = self.world_spot.is_some();
+        let mut std_bank_cache = sm::StandardFrameBankCache::default();
         for (k, _) in &drawn {
             if let Some(m) = self.bound_models.get_mut(k) {
                 let audit = if audit_all || model_index == audit_pick { sm::ROOT0_AUDIT_PER_FRAME } else { 0 };
@@ -5022,7 +5023,13 @@ impl Scene {
                 {
                     bound.prepare(&queue, frame, &|b: &[u8]| bank_for(b, false), 1)?; // Plain Standard bank
                 }
-                drawn_models.push((k.clone(), m.stage_frame_audited(&bank, &mut self.ring_m, audit)?));
+                let spot_offsets = world_spot_bank || crate::spot_shadow::is_receiver_window(k);
+                let bank_variant = u64::from(receiver_rows.is_some())
+                    | (u64::from(decal_window) << 1)
+                    | (u64::from(decal_window && model_decals_active) << 2)
+                    | (u64::from(spot_offsets) << 3)
+                    | (u64::from(m.shadow_quality().map_or(0, |q| q + 1)) << 8);
+                drawn_models.push((k.clone(), m.stage_frame_cached(&bank, &mut self.ring_m, audit, &mut std_bank_cache, bank_variant)?));
                 model_decal_windows += usize::from(decal_window);
             }
         }

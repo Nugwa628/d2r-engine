@@ -458,22 +458,30 @@ impl StandardWindow {
     pub fn stage_ghost_dither(&self, camera_row: &[u8], range_row: [f32; 4]) -> bool {
         let (Some(g), Some(own)) = (&self.ghost, &self.own) else { return false };
         let Some(d) = &g.dither else { return false };
-        if !self.has_ghost() || own.staged.is_empty() {
+        if !self.has_ghost() || own.last_roots.is_empty() || own.last_roots.iter().any(Option::is_none) {
             return false;
         }
         let mut staged = d.staged.lock().unwrap();
-        staged.clear();
-        staged.extend_from_slice(&own.staged);
-        for gi in 0..staged.len() / BANK_BYTES {
-            let cam = gi * BANK_BYTES + 17 * 1536 + 37 * 16;
+        let total = own.last_roots.len() * BANK_BYTES;
+        if staged.len() != total {
+            staged.resize(total, 0);
+        }
+        for (gi, roots) in own.last_roots.iter().enumerate() {
+            let roots = roots.as_ref().unwrap();
+            let base = gi * BANK_BYTES;
+            for (ri, &root_idx) in FRAME_ROOTS.iter().enumerate() {
+                let dst = base + root_idx * 1536;
+                staged[dst..dst + 1536].copy_from_slice(&roots[ri]);
+            }
+            let cam = base + 17 * 1536 + 37 * 16;
             let n = camera_row.len().min(1536 - 37 * 16);
             staged[cam..cam + n].copy_from_slice(&camera_row[..n]);
-            let range = gi * BANK_BYTES + 24 * 1536 + 53 * 16;
+            let range = base + 24 * 1536 + 53 * 16;
             for (j, v) in range_row.iter().enumerate() {
                 staged[range + j * 4..range + j * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }
         }
-        self.gpu.1.write_buffer(&d.bank, 0, &staged);
+        crate::frame_upload::write(&self.gpu.1, &d.bank, 0, &staged);
         true
     }
     /// Fade row 0x20000000 (colour = the R32Float linear depth, MIN; depth = the scene depth, read only).

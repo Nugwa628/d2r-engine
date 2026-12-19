@@ -245,6 +245,8 @@ pub struct ServerObjects {
     last_rebind: Option<(u64, Option<Vec<PresetObject>>)>,
     /// loadperf Report 89: unit-ray hosting and floor fields of the last ground resolve.
     ground_snap: Option<(bool, Vec<(String, std::sync::Arc<crate::map_viewer::HeightField>)>)>,
+    shared_frame: crate::shared_bank::Frame,
+    sb_scratch: Vec<u8>,
 }
 
 impl ServerObjects {
@@ -265,6 +267,8 @@ impl ServerObjects {
             supplied_gen: 0,
             last_rebind: None,
             ground_snap: None,
+            shared_frame: Default::default(),
+            sb_scratch: Vec::new(),
         }
     }
 
@@ -809,11 +813,20 @@ impl WorldActors for ServerObjects {
 
     fn stage(&mut self, s: &StageInputs<'_>) {
         self.frame += 1;
+        if self.placed.is_empty() {
+            return;
+        }
         let frame = self.frame;
         let ring_windows = self.ring_windows;
-        for (path, k) in self.kinds.iter_mut() {
-            let roots = self.placed.iter().filter(|(_, p)| &p.kind == path).filter_map(|(key, p)| p.root.as_ref().map(|r| (*key, r)));
-            let (worlds, owners) = instance_worlds(&k.def, &k.part_models, roots);
+        let mut by_kind: BTreeMap<&str, Vec<(u64, &M4)>> = BTreeMap::new();
+        for (key, p) in &self.placed {
+            if let Some(r) = p.root.as_ref() {
+                by_kind.entry(p.kind.as_str()).or_default().push((*key, r));
+            }
+        }
+        for (path, roots) in by_kind {
+            let Some(k) = self.kinds.get_mut(path) else { continue };
+            let (worlds, owners) = instance_worlds(&k.def, &k.part_models, roots.into_iter());
             k.worlds = worlds;
             k.owners = owners;
             if k.worlds.is_empty() {
@@ -913,9 +926,14 @@ impl WorldActors for ServerObjects {
                 None => Vec::new(),
             };
             ring.begin_frame(frame);
+            self.shared_frame.clear_keep_cap();
+            let shared_frame = &mut self.shared_frame;
+            let sb_scratch = &mut self.sb_scratch;
             let staged = crate::object_pick::highlight::with_material_overrides(material_overrides, || {
                 door_anim::with_layer_masks(masks, || {
-                    door_anim::with_highlight(entry_highlights, || k.models.stage_terrain(s.device, s.queue, s.pipeline, ring, s.bank, s.windows, s.terrain, &k.worlds))
+                    door_anim::with_highlight(entry_highlights, || {
+                        k.models.stage_terrain_with_shared(s.device, s.queue, s.pipeline, ring, s.bank, s.windows, s.terrain, &k.worlds, 1, shared_frame, sb_scratch, true, None)
+                    })
                 })
             });
             ring.flush(s.queue);

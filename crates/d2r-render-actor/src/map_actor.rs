@@ -765,25 +765,63 @@ impl PartMesh {
     pub(crate) fn bind_positions(&self) -> impl Iterator<Item = [f32; 3]> + '_ {
         self.vertices.iter().map(|(p, ..)| *p)
     }
+    /// Precomputes the 12 affine entries of `skin[i] * world` once per bone for [`Self::posed_with_skin_world`].
+    pub fn skin_world(skin: &[d2r_animation::Matrix], world: &[f32; 16]) -> Vec<[f32; 12]> {
+        skin.iter()
+            .map(|s| {
+                let m = d2r_animation::multiply(s, world);
+                [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10], m[12], m[13], m[14]]
+            })
+            .collect()
+    }
+    /// Posed vertices using precomputed per-bone `skin * world` affine matrices from [`Self::skin_world`].
+    pub fn posed_with_skin_world(&self, skin_world: &[[f32; 12]], out: &mut Vec<([f32; 3], [f32; 3])>) {
+        out.clear();
+        out.reserve(self.vertices.len());
+        let transform = |m: &[f32; 12], p: [f32; 3], n: [f32; 3]| -> ([f32; 3], [f32; 3]) {
+            let pos = [
+                p[0] * m[0] + p[1] * m[3] + p[2] * m[6] + m[9],
+                p[0] * m[1] + p[1] * m[4] + p[2] * m[7] + m[10],
+                p[0] * m[2] + p[1] * m[5] + p[2] * m[8] + m[11],
+            ];
+            let dn = [
+                n[0] * m[0] + n[1] * m[3] + n[2] * m[6],
+                n[0] * m[1] + n[1] * m[4] + n[2] * m[7],
+                n[0] * m[2] + n[1] * m[5] + n[2] * m[8],
+            ];
+            (pos, norm3(dn))
+        };
+        for &(p, n, s, w) in &self.vertices {
+            if w[1] == 0. && w[2] == 0. && w[3] == 0. {
+                if w[0] == 1. {
+                    if let Some(m) = skin_world.get(s[0] as usize) {
+                        out.push(transform(m, p, n));
+                        continue;
+                    }
+                } else if w[0] == 0. {
+                    out.push(([0., 0., 0.], [0., 0., 0.]));
+                    continue;
+                }
+            }
+            let mut blend = [0f32; 12];
+            for k in 0..4 {
+                let wk = w[k];
+                if wk == 0. {
+                    continue;
+                }
+                let Some(m) = skin_world.get(s[k] as usize) else { continue };
+                for i in 0..12 {
+                    blend[i] += m[i] * wk;
+                }
+            }
+            out.push(transform(&blend, p, n));
+        }
+    }
     /// Posed vertices: linear blend of the original skin matrices (`skin` = inverse bind x world, as the drawn
     /// meshes), then `world` (row vectors, the actor world). Out: position, unit normal per vertex.
     pub fn posed(&self, skin: &[d2r_animation::Matrix], world: &[f32; 16], out: &mut Vec<([f32; 3], [f32; 3])>) {
-        out.clear();
-        out.reserve(self.vertices.len());
-        for (p, n, s, w) in &self.vertices {
-            let mut blend = [0f32; 16];
-            for k in 0..4 {
-                if w[k] == 0. {
-                    continue;
-                }
-                let Some(m) = skin.get(s[k] as usize) else { continue };
-                for (b, x) in blend.iter_mut().zip(m) {
-                    *b += x * w[k];
-                }
-            }
-            let m = d2r_animation::multiply(&blend, world);
-            out.push((point(&m, *p), norm3(dir(&m, *n))));
-        }
+        let sw = Self::skin_world(skin, world);
+        self.posed_with_skin_world(&sw, out);
     }
 }
 /// Bestiary part residency: the definition component (`UnitPartComponent` part and variant; an
@@ -2202,11 +2240,34 @@ struct BoundDraws {
     draws: Vec<ActorDraw>,
     bound: Vec<Value>,
 }
+pub(crate) struct FrameQueue<'a>(pub(crate) &'a wgpu::Queue);
+
+impl FrameQueue<'_> {
+    pub(crate) fn write_buffer(&self, buf: &wgpu::Buffer, offset: u64, data: &[u8]) {
+        crate::frame_upload::write(self.0, buf, offset, data);
+    }
+}
+
+impl std::ops::Deref for FrameQueue<'_> {
+    type Target = wgpu::Queue;
+    fn deref(&self) -> &wgpu::Queue {
+        self.0
+    }
+}
+
+struct FrameWrite<'a>(&'a wgpu::Queue);
+
+impl crate::upload::Write for FrameWrite<'_> {
+    fn write(&mut self, buf: &wgpu::Buffer, offset: u64, data: &[u8]) {
+        crate::frame_upload::write(self.0, buf, offset, data);
+    }
+}
+
 impl ActorGpu {
     /// Writes steady-state root16 directly from a 1,536-byte root16 slice without
     /// requiring a full 43 KiB whole28 bank allocation.
     pub fn write_root16_slice(&self, queue: &wgpu::Queue, root16: &[u8]) -> Result<()> {
-        self.write_root16_slice_via(&mut crate::upload::Queued(queue), root16)
+        self.write_root16_slice_via(&mut FrameWrite(queue), root16)
     }
     pub fn write_root16_slice_via(&self, w: &mut dyn crate::upload::Write, root16: &[u8]) -> Result<()> {
         need(root16.len() == 1536, "root16 slice")?;
@@ -2220,7 +2281,7 @@ impl ActorGpu {
     /// PS CB2 = the steady root16 of this frame's bank (the player rows 18..20 follow
     /// the blended profile; the bind-time copy came from the first bank only).
     pub fn write_root16(&self, queue: &wgpu::Queue, bank: &[u8]) -> Result<()> {
-        self.write_root16_via(&mut crate::upload::Queued(queue), bank)
+        self.write_root16_via(&mut FrameWrite(queue), bank)
     }
     /// `write_root16` into any write sink (the monster stage's belt).
     pub fn write_root16_via(&self, w: &mut dyn crate::upload::Write, bank: &[u8]) -> Result<()> {
@@ -3635,7 +3696,7 @@ impl ModelInstances {
             };
             let (vb, _) = g.vbs.get(i).ok_or_else(|| bad(format!("{path} {name}: mesh not bound")))?;
             crate::need(bytes.len() as u64 == vb.size(), "posed raw20 size of the bound mesh")?;
-            queue.write_buffer(vb, 0, bytes);
+            crate::frame_upload::write(queue, vb, 0, bytes);
         }
         Ok(rows.len())
     }
@@ -3661,6 +3722,7 @@ impl ModelInstances {
     /// loadperf Report 70: indexed equivalent of [`Self::write_model_vertices`].
     /// The glass mesh of a slot takes the same rows (held glass items: the glass parts follow the pose).
     pub fn write_vertices_indexed(&self, queue: &wgpu::Queue, model_idx: usize, indices: &[MeshSlot], rows: &[Vec<u8>]) -> Result<usize> {
+        let queue = &FrameQueue(queue);
         include!("model_write_indexed.in")
     }
     // Pose variants of a loaded model for per-instance posed rows.
@@ -3722,7 +3784,7 @@ impl ModelInstances {
             m.raw20_gen = m.raw20_gen.wrapping_add(1);
             if let Some((vb, _)) = m.gpu.as_ref().and_then(|g| g.vbs.get(i)) {
                 need(bytes.len() as u64 == vb.size(), "posed raw20 size of the bound mesh")?;
-                queue.write_buffer(vb, 0, bytes);
+                crate::frame_upload::write(queue, vb, 0, bytes);
             }
         }
         Ok(skipped)
@@ -7535,6 +7597,61 @@ mod tests {
             set.casters.iter().any(|c| c.name == "materialset_body_mesh_dead_burnedShape"),
             "opaque body mesh keeps its shadow caster"
         );
+    }
+
+    #[test]
+    fn part_mesh_posed_matches_reference_across_weights_and_transforms() {
+        let naive = |mesh: &PartMesh, skin: &[d2r_animation::Matrix], world: &[f32; 16]| -> Vec<([f32; 3], [f32; 3])> {
+            mesh.vertices
+                .iter()
+                .map(|(p, n, s, w)| {
+                    let mut blend = [0f32; 16];
+                    for k in 0..4 {
+                        if w[k] == 0. {
+                            continue;
+                        }
+                        let Some(m) = skin.get(s[k] as usize) else { continue };
+                        for (b, x) in blend.iter_mut().zip(m) {
+                            *b += x * w[k];
+                        }
+                    }
+                    let m = d2r_animation::multiply(&blend, world);
+                    (point(&m, *p), norm3(dir(&m, *n)))
+                })
+                .collect()
+        };
+        let mesh = PartMesh {
+            entity: "wings".into(),
+            part: "torso".into(),
+            model: "wings.model".into(),
+            mesh: "wingsShape".into(),
+            vertices: vec![
+                ([1.0, 2.0, -3.0], [0.0, 1.0, 0.0], [0, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]),
+                ([-2.5, 0.5, 4.0], [0.6, 0.8, 0.0], [0, 1, 0, 0], [0.35, 0.65, 0.0, 0.0]),
+                ([0.2, -1.5, 2.2], [0.0, 0.0, 1.0], [0, 1, 2, 1], [0.25, 0.25, 0.25, 0.25]),
+                ([3.0, 1.0, -1.0], [1.0, 0.0, 0.0], [0, 0, 0, 0], [0.0, 0.0, 0.0, 0.0]),
+                ([1.0, 1.0, 1.0], [0.0, 1.0, 0.0], [99, 1, 0, 0], [0.4, 0.6, 0.0, 0.0]),
+            ],
+        };
+        let skin_a: Vec<d2r_animation::Matrix> = vec![
+            [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, -1.0, 3.0, 1.0],
+            [0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -4.0, 5.0, 1.0, 1.0],
+            [0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 1.0, 2.0, -2.0, 1.0],
+        ];
+        let world_a: [f32; 16] = [0.8, 0.0, 0.6, 0.0, 0.0, 1.2, 0.0, 0.0, -0.6, 0.0, 0.8, 0.0, 100.0, 4.0, -50.0, 1.0];
+        let world_b: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 250.0, 0.0, 10.0, 1.0];
+        let mut got = Vec::new();
+        for (skin, world) in [(&skin_a, &world_a), (&skin_a, &world_b)] {
+            let want = naive(&mesh, skin, world);
+            mesh.posed(skin, world, &mut got);
+            assert_eq!(got.len(), want.len());
+            for (i, ((gp, gn), (wp, wn))) in got.iter().zip(&want).enumerate() {
+                for a in 0..3 {
+                    assert!((gp[a] - wp[a]).abs() < 1e-4, "v{i} pos[{a}]: {} vs {}", gp[a], wp[a]);
+                    assert!((gn[a] - wn[a]).abs() < 1e-5, "v{i} norm[{a}]: {} vs {}", gn[a], wn[a]);
+                }
+            }
+        }
     }
 }
 

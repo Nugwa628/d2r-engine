@@ -1983,10 +1983,115 @@ pub struct StandardWindow {
 /// frame. The bytes are the same canonical setter results the shared ring
 /// receives; only their location is per window, so the dynamic offsets of
 /// every draw are constant and the draws can be recorded once.
+type FrameRootBytes = [[u8; 1536]; FRAME_ROOTS.len()];
+
+fn frame_roots_hash(source: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for r in FRAME_ROOTS {
+        root(source, r).hash(&mut h);
+    }
+    source[FLAGS_AT..FLAGS_AT + 4].hash(&mut h);
+    h.finish()
+}
+
+fn frame_roots_source_eq(a: &[u8], b: &[u8]) -> bool {
+    a[FLAGS_AT..FLAGS_AT + 4] == b[FLAGS_AT..FLAGS_AT + 4]
+        && FRAME_ROOTS.iter().all(|&r| root(a, r) == root(b, r))
+}
+
+fn extract_frame_roots(bank: &[u8]) -> FrameRootBytes {
+    std::array::from_fn(|i| root(bank, FRAME_ROOTS[i]).try_into().unwrap())
+}
+
+fn diff_frame_root_writes(
+    group: usize,
+    prev: Option<&FrameRootBytes>,
+    next: &FrameRootBytes,
+    mut write: impl FnMut(u64, &[u8]),
+) {
+    let base = (group * BANK_BYTES) as u64;
+    let changed = |i: usize| prev.is_none_or(|p| p[i] != next[i]);
+    if changed(0) {
+        write(base + 3 * 1536, &next[0]);
+    }
+    match (changed(1), changed(2)) {
+        (true, true) => {
+            let mut pair = [0u8; 3072];
+            pair[..1536].copy_from_slice(&next[1]);
+            pair[1536..].copy_from_slice(&next[2]);
+            write(base + 14 * 1536, &pair);
+        }
+        (true, false) => write(base + 14 * 1536, &next[1]),
+        (false, true) => write(base + 15 * 1536, &next[2]),
+        (false, false) => {}
+    }
+    if changed(3) {
+        write(base + 17 * 1536, &next[3]);
+    }
+    if changed(4) {
+        write(base + 24 * 1536, &next[4]);
+    }
+}
+
+struct FrameBankCacheEntry {
+    variant: u64,
+    hash: u64,
+    source: Arc<[u8]>,
+    roots: FrameRootBytes,
+}
+
+/// Per-frame deduplication of patched `FRAME_ROOTS` across drawn `StandardWindow`s sharing source roots and patch variant.
+#[derive(Default)]
+pub struct StandardFrameBankCache {
+    entries: Vec<FrameBankCacheEntry>,
+}
+
+impl StandardFrameBankCache {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn get_or_build(
+        &mut self,
+        variant: u64,
+        hash: u64,
+        source: &Arc<[u8]>,
+        build: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<&FrameRootBytes> {
+        if let Some(idx) = self.entries.iter().position(|e| {
+            e.variant == variant
+                && e.hash == hash
+                && (Arc::ptr_eq(&e.source, source) || frame_roots_source_eq(&e.source, source))
+        }) {
+            return Ok(&self.entries[idx].roots);
+        }
+        let bank = build()?;
+        need(bank.len() == BANK_BYTES, "whole28 bank")?;
+        let roots = extract_frame_roots(&bank);
+        self.entries.push(FrameBankCacheEntry {
+            variant,
+            hash,
+            source: Arc::clone(source),
+            roots,
+        });
+        Ok(&self.entries.last().unwrap().roots)
+    }
+}
+
 struct OwnBanks {
     buffer: wgpu::Buffer,
     queue: wgpu::Queue,
-    staged: Vec<u8>,
+    last_roots: Vec<Option<FrameRootBytes>>,
+    group_hashes: Vec<u64>,
 }
 /// Where a window's frame-root groups live: the host's shared per-frame ring
 /// (offsets returned by `BankRing::stage`) or the window's own buffer.
@@ -2295,7 +2400,8 @@ impl StandardWindow {
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
-                Some(OwnBanks { buffer, queue: queue.clone(), staged: Vec::with_capacity(groups * BANK_BYTES) })
+                let group_hashes = facts.group_sources.iter().map(|s| frame_roots_hash(s)).collect();
+                Some(OwnBanks { buffer, queue: queue.clone(), last_roots: vec![None; groups], group_hashes })
             }
         };
         let roots_buffer: &wgpu::Buffer = match (&roots, &own) {
@@ -2580,20 +2686,54 @@ impl StandardWindow {
         self.stage_frame_with_directional_set(bank, ring, audit, 1)
     }
 
+    pub fn stage_frame_cached(
+        &mut self,
+        bank: &dyn Fn(&[u8]) -> Result<Vec<u8>>,
+        ring: &mut BankRing,
+        audit: usize,
+        cache: &mut StandardFrameBankCache,
+        variant: u64,
+    ) -> Result<Vec<u32>> {
+        self.stage_frame_with_directional_set_cached(bank, ring, audit, 1, Some((cache, variant)))
+    }
+
     pub fn stage_frame_with_directional_set(&mut self, bank: &dyn Fn(&[u8]) -> Result<Vec<u8>>, ring: &mut BankRing,
         audit: usize, directional_count: u32) -> Result<Vec<u32>> {
+        self.stage_frame_with_directional_set_cached(bank, ring, audit, directional_count, None)
+    }
+
+    fn stage_frame_with_directional_set_cached(
+        &mut self,
+        bank: &dyn Fn(&[u8]) -> Result<Vec<u8>>,
+        ring: &mut BankRing,
+        audit: usize,
+        directional_count: u32,
+        mut cache: Option<(&mut StandardFrameBankCache, u64)>,
+    ) -> Result<Vec<u32>> {
         let mut offsets = Vec::with_capacity(self.facts.group_sources.len());
         if let Some(own) = self.own.as_mut() {
-            own.staged.clear();
+            let shadow_quality = self.shadow_quality;
+            let receives_decals = self.receives_decals;
             for (g, s) in self.facts.group_sources.iter().enumerate() {
-                let b = bank(s)?;
-                standard_frame_guards_with_decals(&b, directional_count, self.shadow_quality, self.receives_decals)?;
-                need(b.len() == BANK_BYTES, "whole28 bank")?;
-                own.staged.extend_from_slice(&b);
+                let hash = own.group_hashes[g];
+                let build = || -> Result<Vec<u8>> {
+                    let b = bank(s)?;
+                    standard_frame_guards_with_decals(&b, directional_count, shadow_quality, receives_decals)?;
+                    need(b.len() == BANK_BYTES, "whole28 bank")?;
+                    Ok(b)
+                };
+                let next_owned;
+                let next: &FrameRootBytes = if let Some((cache, variant)) = cache.as_mut() {
+                    cache.get_or_build(*variant, hash, s, build)?
+                } else {
+                    next_owned = extract_frame_roots(&build()?);
+                    &next_owned
+                };
+                diff_frame_root_writes(g, own.last_roots[g].as_ref(), next, |offset, bytes| {
+                    crate::frame_upload::write(&own.queue, &own.buffer, offset, bytes);
+                });
+                own.last_roots[g] = Some(*next);
                 offsets.push((g * BANK_BYTES) as u32);
-            }
-            if !own.staged.is_empty() {
-                crate::frame_upload::write(&own.queue, &own.buffer, 0, &own.staged);
             }
         } else {
             for s in &self.facts.group_sources {
@@ -3985,5 +4125,93 @@ mod alpha_threshold_split {
         assert_eq!(release_pipeline_cache(), 0);
         assert_eq!(release_pipeline_cache(), 0);
         let _ = pipeline_cache_stats();
+    }
+
+    #[test]
+    fn standard_frame_bank_cache_dedups_and_invalidates() {
+        let make_src = |seed: u8, flags: u32| -> Arc<[u8]> {
+            let mut b = vec![0u8; BANK_BYTES];
+            for (i, r) in FRAME_ROOTS.iter().enumerate() {
+                b[r * 1536..r * 1536 + 16].fill(seed.wrapping_add(i as u8));
+            }
+            b[FLAGS_AT..FLAGS_AT + 4].copy_from_slice(&flags.to_le_bytes());
+            Arc::from(b)
+        };
+        let s1 = make_src(1, 2);
+        let s1_clone = make_src(1, 2);
+        let mut s1_root0_diff = s1.to_vec();
+        s1_root0_diff[0..64].fill(0xaa);
+        let s1_root0_diff: Arc<[u8]> = Arc::from(s1_root0_diff);
+        let s2_root_diff = make_src(2, 2);
+        let s3_flags_diff = make_src(1, 18);
+
+        let mut cache = StandardFrameBankCache::default();
+        let mut builds = 0usize;
+        let run = |cache: &mut StandardFrameBankCache, variant: u64, src: &Arc<[u8]>, tag: u8, builds: &mut usize| -> FrameRootBytes {
+            let h = frame_roots_hash(src);
+            *cache
+                .get_or_build(variant, h, src, || {
+                    *builds += 1;
+                    let mut out = src.to_vec();
+                    out[3 * 1536] = tag;
+                    out[24 * 1536] = variant as u8;
+                    Ok(out)
+                })
+                .unwrap()
+        };
+
+        let a = run(&mut cache, 1, &s1, 10, &mut builds);
+        assert_eq!(builds, 1);
+        assert_eq!(run(&mut cache, 1, &s1_clone, 99, &mut builds), a);
+        assert_eq!(builds, 1, "identical source FRAME_ROOTS and variant hits cache");
+        assert_eq!(run(&mut cache, 1, &s1_root0_diff, 99, &mut builds), a);
+        assert_eq!(builds, 1, "root0-only difference still hits cache");
+        let b = run(&mut cache, 2, &s1, 20, &mut builds);
+        assert_eq!(builds, 2, "variant change misses cache");
+        assert_ne!(b, a);
+        let _ = run(&mut cache, 1, &s2_root_diff, 30, &mut builds);
+        assert_eq!(builds, 3, "FRAME_ROOTS source byte change misses cache");
+        let _ = run(&mut cache, 1, &s3_flags_diff, 40, &mut builds);
+        assert_eq!(builds, 4, "FLAGS_AT change misses cache");
+        cache.clear();
+        let c = run(&mut cache, 1, &s1, 50, &mut builds);
+        assert_eq!(builds, 5, "clear invalidates for next frame");
+        assert_eq!(c[0][0], 50);
+    }
+
+    #[test]
+    fn diff_frame_root_writes_emits_only_changed_roots_and_coalesces_14_15() {
+        let mut base: FrameRootBytes = [[0u8; 1536]; 5];
+        for (i, r) in base.iter_mut().enumerate() {
+            r.fill((i + 1) as u8);
+        }
+        let collect = |group: usize, prev: Option<&FrameRootBytes>, next: &FrameRootBytes| -> Vec<(u64, usize)> {
+            let mut spans = Vec::new();
+            diff_frame_root_writes(group, prev, next, |off, bytes| spans.push((off, bytes.len())));
+            spans
+        };
+        assert_eq!(
+            collect(0, None, &base),
+            vec![(3 * 1536, 1536), (14 * 1536, 3072), (17 * 1536, 1536), (24 * 1536, 1536)],
+            "initial frame uploads all five FRAME_ROOTS with 14+15 coalesced"
+        );
+        assert!(collect(0, Some(&base), &base).is_empty(), "unchanged frame uploads zero bytes");
+        let mut next = base;
+        next[4][44] = 99;
+        assert_eq!(
+            collect(2, Some(&base), &next),
+            vec![(2 * BANK_BYTES as u64 + 24 * 1536, 1536)],
+            "only root 24 changes uploads 1536 bytes at group offset"
+        );
+        next[1][0] = 77;
+        assert_eq!(
+            collect(1, Some(&base), &next),
+            vec![(BANK_BYTES as u64 + 14 * 1536, 1536), (BANK_BYTES as u64 + 24 * 1536, 1536)],
+        );
+        next[2][0] = 88;
+        assert_eq!(
+            collect(1, Some(&base), &next),
+            vec![(BANK_BYTES as u64 + 14 * 1536, 3072), (BANK_BYTES as u64 + 24 * 1536, 1536)],
+        );
     }
 }

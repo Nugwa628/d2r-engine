@@ -48,6 +48,28 @@ fn need(ok: bool, what: &str) -> Result<()> {
     if ok { Ok(()) } else { Err(Error::Invalid(format!("shared_bank: {what}"))) }
 }
 
+/// Zero-allocation stack-buffer root-0 builder using a precomputed normal transpose (byte-for-byte identical to `patch_map_bank45`).
+pub fn root0_with_transpose_into(
+    source_root0: &[u8],
+    transpose: &[f32; 16],
+    frame_bank: &[u8],
+    r: &mut [u8; ROOT],
+) -> Result<()> {
+    need(source_root0.len() >= ROOT && frame_bank.len() == crate::map_terrain::BANK_BYTES, "one source root 0 and a whole28 frame bank")?;
+    r.copy_from_slice(&source_root0[..ROOT]);
+    let vr: [f32; 16] = std::array::from_fn(|i| f32::from_le_bytes(frame_bank[VR_AT + i * 4..VR_AT + i * 4 + 4].try_into().unwrap()));
+    let normal = d2r_animation::multiply(transpose, &vr);
+    need(normal.iter().all(|v| v.is_finite()), "Rock frame transform overflow")?;
+    for row in 0..3 {
+        for c in 0..3 {
+            let o = 128 + row * 16 + c * 4;
+            r[o..o + 4].copy_from_slice(&normal[row * 4 + c].to_le_bytes());
+        }
+        r[140 + row * 16..144 + row * 16].fill(0);
+    }
+    Ok(())
+}
+
 /// Zero-allocation stack-buffer variant of [`unit_root0`] (byte-for-byte identical).
 pub fn unit_root0_into(source_root0: &[u8], world: &[f32; 16], frame_bank: &[u8], r: &mut [u8; ROOT]) -> Result<()> {
     need(source_root0.len() >= ROOT && frame_bank.len() == crate::map_terrain::BANK_BYTES, "one source root 0 and a whole28 frame bank")?;
@@ -440,6 +462,10 @@ mod tests {
             assert_eq!(&want[ROOT..], &bank[ROOT..], "roots 1..27, world {i}");
             assert_eq!(&want[..ROOT], &unit_root0(&donor[..ROOT], &w, &bank).unwrap()[..], "root 0, world {i}");
             assert_eq!(full(&bank, &unit_root0(&donor[..ROOT], &w, &bank).unwrap()), want);
+            let transpose = crate::standard_rock_component::source_bank_normal_transpose(&src).unwrap();
+            let mut r0_fast = [0u8; ROOT];
+            root0_with_transpose_into(&src[..ROOT], &transpose, &bank, &mut r0_fast).unwrap();
+            assert_eq!(&r0_fast[..], &want[..ROOT], "precomputed transpose root 0, world {i}");
         }
         assert_eq!(built.0.len(), BANK_BYTES);
         // A changed donor tail is not shared.

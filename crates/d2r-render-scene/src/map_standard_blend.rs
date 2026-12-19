@@ -382,17 +382,17 @@ impl BlendModelGpu {
     fn write_root16(&mut self, queue: &wgpu::Queue, bank: &[u8]) {
         let r16 = steady_state_root16(&bank[16 * 1536..17 * 1536]);
         if self.root16_written != r16 {
-            queue.write_buffer(&self.root16, 0, &r16);
+            crate::frame_upload::write(queue, &self.root16, 0, &r16);
             self.root16_written = r16;
         }
     }
 
-    fn record(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline, offset: u32) {
+    fn record_split(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline, root0_offset: u32, bank_offset: u32) {
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &self.group0, &[offset, offset]);
+        pass.set_bind_group(0, &self.group0, &[root0_offset, bank_offset]);
         for d in &self.draws {
             let (vb, ib) = &self.vbs[d.mesh];
-            pass.set_bind_group(1, &d.group1, &[offset, offset, offset, offset]);
+            pass.set_bind_group(1, &d.group1, &[bank_offset, bank_offset, bank_offset, bank_offset]);
             pass.set_vertex_buffer(0, vb.slice(..));
             pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(d.first..d.first + d.count, 0, 0..1);
@@ -402,8 +402,9 @@ impl BlendModelGpu {
 
 struct BlendInstance {
     owner_key: String,
-    model: ModelKey,
-    source_bank: Vec<u8>,
+    model: usize,
+    root0: [u8; crate::shared_bank::ROOT],
+    transpose: [f32; 16],
 }
 
 pub struct PreparedStandardBlend {
@@ -417,9 +418,11 @@ pub struct PreparedStandardBlend {
 
 pub struct WorldStandardBlendPass {
     pipeline: wgpu::RenderPipeline,
-    models: BTreeMap<ModelKey, BlendModelGpu>,
+    models: Vec<BlendModelGpu>,
+    donor_source: Vec<u8>,
     instances: Vec<BlendInstance>,
-    active: Vec<(ModelKey, u32)>,
+    active: Vec<(usize, u32, u32)>,
+    root16_done: Vec<bool>,
     ring: BankRing,
     first_logged: bool,
     /// L18map: world XZ extent of this pass's placements per owner window key.
@@ -445,7 +448,7 @@ impl PreparedStandardBlend {
             &device.limits(),
         )?;
         let pipeline = BlendPipeline::new(device, &program)?;
-        let ring = BankRing::new(device, 3, placements.len().clamp(1, 512) as u32)?;
+        let ring = BankRing::new(device, 3, placements.len().clamp(2, 512) as u32)?;
         let keys = placements
             .iter()
             .map(|place| (place.model.clone(), place.visible))
@@ -519,8 +522,10 @@ impl PreparedStandardBlend {
                 size: wgpu::BufferSize::new(1536),
             })
         };
-        let mut models = BTreeMap::new();
+        let mut models = Vec::with_capacity(source_meshes.len());
+        let mut model_index = BTreeMap::new();
         let mut sections = 0usize;
+        let donor_source = actor_source_bank(&source, &d2r_animation::identity())?;
         for (key, ms) in source_meshes {
             let source_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("1204 StandardBlend source bank"),
@@ -622,34 +627,36 @@ impl PreparedStandardBlend {
                     });
                 }
             }
-            models.insert(
-                key,
-                BlendModelGpu {
-                    _source_buffer: source_buffer,
-                    root16,
-                    root16_written: r16,
-                    group0,
-                    vbs,
-                    draws,
-                },
-            );
+            model_index.insert(key, models.len());
+            models.push(BlendModelGpu {
+                _source_buffer: source_buffer,
+                root16,
+                root16_written: r16,
+                group0,
+                vbs,
+                draws,
+            });
         }
         let mut instances = Vec::new();
         let mut placed = Vec::new();
         for place in placements {
-            let model = (place.model.clone(), place.visible);
-            if !models.contains_key(&model) {
+            let key = (place.model.clone(), place.visible);
+            let Some(&model) = model_index.get(&key) else {
                 continue;
-            }
+            };
             let world = crate::map_water::f32_world(&place.world);
             let owner_key = format!("{}-{}", place.window[0], place.window[1]);
-            if let Some(b) = local_bounds.get(&model).and_then(|local| crate::forward_bounds::placed_xz(local, &place.world)) {
+            if let Some(b) = local_bounds.get(&key).and_then(|local| crate::forward_bounds::placed_xz(local, &place.world)) {
                 placed.push((owner_key.clone(), b));
             }
+            let sb = actor_source_bank(&source, &world)?;
+            let transpose = crate::standard_rock_component::source_bank_normal_transpose(&sb)?;
+            let root0: [u8; crate::shared_bank::ROOT] = sb[..crate::shared_bank::ROOT].try_into().unwrap();
             instances.push(BlendInstance {
                 owner_key,
                 model,
-                source_bank: actor_source_bank(&source, &world)?,
+                root0,
+                transpose,
             });
         }
         println!(
@@ -658,11 +665,14 @@ impl PreparedStandardBlend {
             models.len(),
             views.len()
         );
+        let root16_done = vec![false; models.len()];
         Ok(WorldStandardBlendPass {
             pipeline: pipeline.pipeline,
             models,
+            donor_source,
             instances,
             active: Vec::new(),
+            root16_done,
             ring,
             first_logged: false,
             owner_bounds: crate::forward_bounds::per_owner(placed),
@@ -684,23 +694,47 @@ impl WorldStandardBlendPass {
         bank: &dyn Fn(&[u8]) -> Result<Vec<u8>>,
         directional_count: u32,
     ) -> Result<()> {
-        self.ring.begin_frame(ordinal);
         self.active.clear();
+        if drawn_keys.is_empty() || self.instances.is_empty() {
+            return Ok(());
+        }
+        let mut shared: Option<(Vec<u8>, u32)> = None;
+        self.root16_done.fill(false);
+        let mut r0 = [0u8; crate::shared_bank::ROOT];
         for inst in &self.instances {
             if !drawn_keys.contains(&inst.owner_key) {
                 continue;
             }
-            let current = bank(&inst.source_bank)?;
-            standard_directional_set_guards(&current, directional_count)?;
-            if let Some(m) = self.models.get_mut(&inst.model) {
-                m.write_root16(queue, &current);
+            if shared.is_none() {
+                self.ring.begin_frame(ordinal);
+                let current = bank(&self.donor_source)?;
+                standard_directional_set_guards(&current, directional_count)?;
+                let Ok(offset) = self.ring.stage(&current) else {
+                    break;
+                };
+                shared = Some((current, offset));
             }
-            let Ok(offset) = self.ring.stage(&current) else {
-                break;
+            let (current, shared_offset) = shared.as_ref().unwrap();
+            if !self.root16_done[inst.model] {
+                self.models[inst.model].write_root16(queue, current);
+                self.root16_done[inst.model] = true;
+            }
+            crate::shared_bank::root0_with_transpose_into(&inst.root0, &inst.transpose, current, &mut r0)?;
+            let (root0_offset, bank_offset) = match self.ring.stage_root(&r0) {
+                Ok(off) => (off, *shared_offset),
+                Err(_) => {
+                    let full = crate::shared_bank::full(current, &r0);
+                    let Ok(off) = self.ring.stage(&full) else {
+                        break;
+                    };
+                    (off, off)
+                }
             };
-            self.active.push((inst.model.clone(), offset));
+            self.active.push((inst.model, root0_offset, bank_offset));
         }
-        self.ring.flush(queue);
+        if shared.is_some() {
+            self.ring.flush(queue);
+        }
         if !self.first_logged && !self.active.is_empty() {
             self.first_logged = true;
             println!(
@@ -713,10 +747,8 @@ impl WorldStandardBlendPass {
     }
 
     pub fn record(&self, pass: &mut wgpu::RenderPass<'_>) {
-        for (model, offset) in &self.active {
-            if let Some(gpu) = self.models.get(model) {
-                gpu.record(pass, &self.pipeline, *offset);
-            }
+        for &(model, root0_offset, bank_offset) in &self.active {
+            self.models[model].record_split(pass, &self.pipeline, root0_offset, bank_offset);
         }
     }
 }

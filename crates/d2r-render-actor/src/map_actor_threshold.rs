@@ -468,7 +468,7 @@ impl ThresholdGpu {
                 }
                 let off = frame_base + self.next_slot * self.slot_stride;
                 self.next_slot += 1;
-                queue.write_buffer(&self.cb4_ring, u64::from(off), &bytes);
+                crate::frame_upload::write(queue, &self.cb4_ring, u64::from(off), &bytes);
                 offsets.push(off);
             }
             offsets

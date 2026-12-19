@@ -118,13 +118,16 @@ fn meshes(bytes: &[u8], visible: u32) -> Result<(Vec<ActorMesh>, Option<crate::f
 
 type ModelKey = (String, u32);
 struct Instance {
-    model: ModelKey,
-    source_bank: Vec<u8>,
-    offset: u32,
+    model: usize,
+    root0: [u8; crate::shared_bank::ROOT],
+    transpose: [f32; 16],
+    root0_offset: u32,
+    bank_offset: u32,
 }
 
 pub struct DetailNormalPass {
-    models: BTreeMap<ModelKey, ActorGpu>,
+    models: Vec<ActorGpu>,
+    donor_source: Vec<u8>,
     instances: Vec<Instance>,
     section_draws: usize,
     ring: BankRing,
@@ -132,17 +135,20 @@ pub struct DetailNormalPass {
 
 struct WorldInstance {
     owner_key: String,
-    model: ModelKey,
-    source_bank: Vec<u8>,
+    model: usize,
+    root0: [u8; crate::shared_bank::ROOT],
+    transpose: [f32; 16],
 }
 
 /// Gameplay world DetailNormalMaterial pass (Act I cliffs, Act III stairs/riverbanks, Act V mountains).
 /// Filters instances to currently drawn windows and allows mirrored placements (`actor_source_bank` sets
 /// `TANGENT_SIGN_AT = -1.0`; `StandardPipeline` draws unculled).
 pub struct WorldDetailNormalPass {
-    models: BTreeMap<ModelKey, ActorGpu>,
+    models: Vec<ActorGpu>,
+    donor_source: Vec<u8>,
     instances: Vec<WorldInstance>,
-    active: Vec<(ModelKey, u32)>,
+    active: Vec<(usize, u32, u32)>,
+    root16_done: Vec<bool>,
     ring: BankRing,
     first_logged: bool,
     /// L18map: world XZ extent of this pass's placements per owner window key.
@@ -166,7 +172,7 @@ impl PreparedDetailNormal {
         let shader_root = root.join(crate::map_reflections::SHADER_SOURCE_ROOT);
         let program = programs(&gamefiles::read_under(&shader_root, VS)?, &gamefiles::read_under(&shader_root, PS)?, &device.limits())?;
         let pipeline = StandardPipeline::new(device, &program)?;
-        let ring = BankRing::new(device, 3, placements.len().clamp(1, 512) as u32)?;
+        let ring = BankRing::new(device, 3, placements.len().clamp(2, 512) as u32)?;
         let keys = placements.iter().map(|place| (place.model.clone(), place.visible)).collect::<BTreeSet<_>>();
         let mut source_meshes = BTreeMap::new();
         let mut local_bounds = BTreeMap::new();
@@ -201,31 +207,36 @@ impl PreparedDetailNormal {
         pipeline.use_samplers([standard.sampler(0).clone(), standard.sampler(1).clone()]);
         let (source, environment) = donor.actor_donor()?;
         let empty = Arc::new(ActorTexturePayload::resident(vec![]));
-        let mut models = BTreeMap::new();
+        let mut models = Vec::with_capacity(source_meshes.len());
+        let mut model_index = BTreeMap::new();
         let mut sections = 0;
-        let mut model_sections = BTreeMap::new();
+        let mut model_sections = Vec::with_capacity(source_meshes.len());
+        let donor_source = actor_source_bank(&source, &d2r_animation::identity())?;
         for (key, meshes) in source_meshes {
             let count: usize = meshes.iter().map(|mesh| mesh.groups.len()).sum();
             sections += count;
-            model_sections.insert(key.clone(), count);
             let pose = ActorPose { meshes, textures: empty.clone(), root_rotation: [0., 0., 0., 1.], receipt: serde_json::Value::Null };
-            let bank = actor_source_bank(&source, &d2r_animation::identity())?;
-            let gpu = ActorGpu::bind_detail_views(device, &pipeline, &ring, &pose, bank, &source, &environment, &views)?;
-            models.insert(key, gpu);
+            let gpu = ActorGpu::bind_detail_views(device, &pipeline, &ring, &pose, donor_source.clone(), &source, &environment, &views)?;
+            model_index.insert(key, models.len());
+            models.push(gpu);
+            model_sections.push(count);
         }
         let mut instances = Vec::new();
         let mut section_draws = 0usize;
         for place in placements {
-            let model = (place.model.clone(), place.visible);
-            if !models.contains_key(&model) { continue; }
+            let key = (place.model.clone(), place.visible);
+            let Some(&model) = model_index.get(&key) else { continue };
             let world = crate::map_water::f32_world(&place.world);
             need(!mirror_selector(&world), "original cinematic DetailNormal placement is not mirrored")?;
-            section_draws += model_sections.get(&model).copied().unwrap_or(0);
-            instances.push(Instance { model, source_bank: actor_source_bank(&source, &world)?, offset: 0 });
+            section_draws += model_sections[model];
+            let sb = actor_source_bank(&source, &world)?;
+            let transpose = crate::standard_rock_component::source_bank_normal_transpose(&sb)?;
+            let root0: [u8; crate::shared_bank::ROOT] = sb[..crate::shared_bank::ROOT].try_into().unwrap();
+            instances.push(Instance { model, root0, transpose, root0_offset: 0, bank_offset: 0 });
         }
         println!("906 Cinematic original {TECHNIQUE}: {} instances, {} models, {sections} source sections, {section_draws} section draws, {} textures",
             instances.len(), models.len(), views.len());
-        Ok(DetailNormalPass { models, instances, section_draws, ring })
+        Ok(DetailNormalPass { models, donor_source, instances, section_draws, ring })
     }
 
     pub fn bind_world(self, device: &wgpu::Device, standard: &StandardPipeline,
@@ -235,31 +246,37 @@ impl PreparedDetailNormal {
         pipeline.use_samplers([standard.sampler(0).clone(), standard.sampler(1).clone()]);
         let (source, environment) = donor.actor_donor()?;
         let empty = Arc::new(ActorTexturePayload::resident(vec![]));
-        let mut models = BTreeMap::new();
+        let mut models = Vec::with_capacity(source_meshes.len());
+        let mut model_index = BTreeMap::new();
         let mut sections = 0;
+        let donor_source = actor_source_bank(&source, &d2r_animation::identity())?;
         for (key, meshes) in source_meshes {
             sections += meshes.iter().map(|mesh| mesh.groups.len()).sum::<usize>();
             let pose = ActorPose { meshes, textures: empty.clone(), root_rotation: [0., 0., 0., 1.], receipt: serde_json::Value::Null };
-            let bank = actor_source_bank(&source, &d2r_animation::identity())?;
-            let gpu = ActorGpu::bind_detail_views(device, &pipeline, &ring, &pose, bank, &source, &environment, &views)?;
-            models.insert(key, gpu);
+            let gpu = ActorGpu::bind_detail_views(device, &pipeline, &ring, &pose, donor_source.clone(), &source, &environment, &views)?;
+            model_index.insert(key, models.len());
+            models.push(gpu);
         }
         let mut instances = Vec::new();
         let mut placed = Vec::new();
         for place in placements {
-            let model = (place.model.clone(), place.visible);
-            if !models.contains_key(&model) { continue; }
+            let key = (place.model.clone(), place.visible);
+            let Some(&model) = model_index.get(&key) else { continue };
             let world = crate::map_water::f32_world(&place.world);
             let owner_key = format!("{}-{}", place.window[0], place.window[1]);
-            if let Some(b) = local_bounds.get(&model).and_then(|local| crate::forward_bounds::placed_xz(local, &place.world)) {
+            if let Some(b) = local_bounds.get(&key).and_then(|local| crate::forward_bounds::placed_xz(local, &place.world)) {
                 placed.push((owner_key.clone(), b));
             }
-            instances.push(WorldInstance { owner_key, model, source_bank: actor_source_bank(&source, &world)? });
+            let sb = actor_source_bank(&source, &world)?;
+            let transpose = crate::standard_rock_component::source_bank_normal_transpose(&sb)?;
+            let root0: [u8; crate::shared_bank::ROOT] = sb[..crate::shared_bank::ROOT].try_into().unwrap();
+            instances.push(WorldInstance { owner_key, model, root0, transpose });
         }
         let owner_bounds = crate::forward_bounds::per_owner(placed);
         println!("906 world original {TECHNIQUE}: {} instances, {} models, {sections} source sections, {} textures",
             instances.len(), models.len(), views.len());
-        Ok(WorldDetailNormalPass { models, instances, active: Vec::new(), ring, first_logged: false, owner_bounds })
+        let root16_done = vec![false; models.len()];
+        Ok(WorldDetailNormalPass { models, donor_source, instances, active: Vec::new(), root16_done, ring, first_logged: false, owner_bounds })
     }
 }
 
@@ -272,12 +289,28 @@ impl DetailNormalPass {
 
 
     pub fn prepare(&mut self, queue: &wgpu::Queue, ordinal: u64, bank: &dyn Fn(&[u8]) -> Result<Vec<u8>>, directional_count: u32) -> Result<()> {
+        if self.instances.is_empty() {
+            return Ok(());
+        }
         self.ring.begin_frame(ordinal);
+        let shared = bank(&self.donor_source)?;
+        standard_directional_set_guards(&shared, directional_count)?;
+        for m in &self.models {
+            m.write_root16(queue, &shared)?;
+        }
+        let shared_offset = self.ring.stage(&shared)?;
+        let mut r0 = [0u8; crate::shared_bank::ROOT];
         for instance in &mut self.instances {
-            let current = bank(&instance.source_bank)?;
-            standard_directional_set_guards(&current, directional_count)?;
-            self.models[&instance.model].write_root16(queue, &current)?;
-            instance.offset = self.ring.stage(&current)?;
+            crate::shared_bank::root0_with_transpose_into(&instance.root0, &instance.transpose, &shared, &mut r0)?;
+            if let Ok(root0_offset) = self.ring.stage_root(&r0) {
+                instance.root0_offset = root0_offset;
+                instance.bank_offset = shared_offset;
+            } else {
+                let full = crate::shared_bank::full(&shared, &r0);
+                let off = self.ring.stage(&full)?;
+                instance.root0_offset = off;
+                instance.bank_offset = off;
+            }
         }
         self.ring.flush(queue);
         Ok(())
@@ -292,7 +325,9 @@ impl DetailNormalPass {
     }
 
     pub fn record(&self, pass: &mut wgpu::RenderPass<'_>) {
-        for instance in &self.instances { self.models[&instance.model].record(pass, instance.offset); }
+        for instance in &self.instances {
+            self.models[instance.model].record_split(pass, instance.root0_offset, instance.bank_offset);
+        }
     }
 }
 
@@ -308,23 +343,47 @@ impl WorldDetailNormalPass {
         bank: &dyn Fn(&[u8]) -> Result<Vec<u8>>,
         directional_count: u32,
     ) -> Result<()> {
-        self.ring.begin_frame(ordinal);
         self.active.clear();
+        if drawn_keys.is_empty() || self.instances.is_empty() {
+            return Ok(());
+        }
+        let mut shared: Option<(Vec<u8>, u32)> = None;
+        self.root16_done.fill(false);
+        let mut r0 = [0u8; crate::shared_bank::ROOT];
         for inst in &self.instances {
             if !drawn_keys.contains(&inst.owner_key) {
                 continue;
             }
-            let current = bank(&inst.source_bank)?;
-            standard_directional_set_guards(&current, directional_count)?;
-            if let Some(m) = self.models.get(&inst.model) {
-                m.write_root16(queue, &current)?;
+            if shared.is_none() {
+                self.ring.begin_frame(ordinal);
+                let current = bank(&self.donor_source)?;
+                standard_directional_set_guards(&current, directional_count)?;
+                let Ok(offset) = self.ring.stage(&current) else {
+                    break;
+                };
+                shared = Some((current, offset));
             }
-            let Ok(offset) = self.ring.stage(&current) else {
-                break;
+            let (current, shared_offset) = shared.as_ref().unwrap();
+            if !self.root16_done[inst.model] {
+                self.models[inst.model].write_root16(queue, current)?;
+                self.root16_done[inst.model] = true;
+            }
+            crate::shared_bank::root0_with_transpose_into(&inst.root0, &inst.transpose, current, &mut r0)?;
+            let (root0_offset, bank_offset) = match self.ring.stage_root(&r0) {
+                Ok(off) => (off, *shared_offset),
+                Err(_) => {
+                    let full = crate::shared_bank::full(current, &r0);
+                    let Ok(off) = self.ring.stage(&full) else {
+                        break;
+                    };
+                    (off, off)
+                }
             };
-            self.active.push((inst.model.clone(), offset));
+            self.active.push((inst.model, root0_offset, bank_offset));
         }
-        self.ring.flush(queue);
+        if shared.is_some() {
+            self.ring.flush(queue);
+        }
         if !self.first_logged && !self.active.is_empty() {
             self.first_logged = true;
             println!(
@@ -337,10 +396,8 @@ impl WorldDetailNormalPass {
     }
 
     pub fn record(&self, pass: &mut wgpu::RenderPass<'_>) {
-        for (model, offset) in &self.active {
-            if let Some(gpu) = self.models.get(model) {
-                gpu.record(pass, *offset);
-            }
+        for &(model, root0_offset, bank_offset) in &self.active {
+            self.models[model].record_split(pass, root0_offset, bank_offset);
         }
     }
 }

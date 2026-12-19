@@ -653,6 +653,8 @@ pub struct GroundItemActors {
     worker_source: Option<WorkerSource>,
     /// hitch-prewarm: kind workers by entity path.
     jobs: BTreeMap<String, crate::host_jobs::Job<Loaded>>,
+    shared_frame: crate::shared_bank::Frame,
+    sb_scratch: Vec<u8>,
 }
 
 impl GroundItemActors {
@@ -674,6 +676,8 @@ impl GroundItemActors {
             realized_any: false,
             worker_source: None,
             jobs: BTreeMap::new(),
+            shared_frame: Default::default(),
+            sb_scratch: Vec::new(),
         }
     }
 
@@ -1085,6 +1089,9 @@ impl WorldActors for GroundItemActors {
 
     fn stage(&mut self, s: &StageInputs<'_>) {
         self.frame += 1;
+        if self.supplied.is_empty() {
+            return;
+        }
         let (frame, ring_windows, view) = (self.frame, self.ring_windows, self.view);
         for (entity, k) in self.kinds.iter_mut() {
             let h = VIEW_MARGIN * k.app.half_extent;
@@ -1109,7 +1116,22 @@ impl WorldActors for GroundItemActors {
             }
             let Some(ring) = k.ring.as_mut() else { continue };
             ring.begin_frame(frame);
-            let staged = k.app.models.stage_terrain(s.device, s.queue, s.pipeline, ring, s.bank, s.windows, s.terrain, &k.worlds);
+            self.shared_frame.clear_keep_cap();
+            let staged = k.app.models.stage_terrain_with_shared(
+                s.device,
+                s.queue,
+                s.pipeline,
+                ring,
+                s.bank,
+                s.windows,
+                s.terrain,
+                &k.worlds,
+                1,
+                &mut self.shared_frame,
+                &mut self.sb_scratch,
+                true,
+                None,
+            );
             ring.flush(s.queue);
             match staged {
                 Ok(()) => {
