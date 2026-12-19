@@ -149,6 +149,7 @@ pub(in super::super) fn pending(roster: &super::super::Roster) -> Option<(Weak<M
         host_ints: Vec::new(),
         seed: None,
         policies: Vec::new(),
+        model_missile: false,
     };
     Some((owner, unit))
 }

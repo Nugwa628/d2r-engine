@@ -416,6 +416,7 @@ impl crate::map_particles::castapi::EffectMotion for GuidedArrowMotion {
                             host_ints: Vec::new(),
                             seed: None,
                             policies: Vec::new(),
+                            model_missile: false,
                         };
                         super::ring_presentation::enqueue(super::ring_presentation::Presentation {
                             skill: GUIDED_ARROW,
@@ -766,6 +767,7 @@ fn empty_plan(skill: u32, name: &str, missile: &str) -> MissilePlan {
         subs: Vec::new(),
         caster: None,
         caster_withheld: None,
+        model_missile: false,
     }
 }
 
@@ -907,6 +909,7 @@ impl CastSkill for ChargedStrike {
                         policies: if n == 0 { vec![policy.clone()] } else { Vec::new() },
                         host_ints: Vec::new(),
                         seed: Some(n as u32 + 1),
+                        model_missile: false,
                     }
                 })
                 .collect();

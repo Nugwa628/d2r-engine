@@ -191,6 +191,7 @@ impl CastSkill for Fist {
                 motion: Arc::new(FollowUnit::new(target.id, target.pos, target.facing)), running_for_life: true,
                 hide_at_end: false, light: true, label: format!("{NAME} strike"), host_ints: Vec::new(), seed: None,
                 policies: vec![format!("SrvDo080 srvoverlay {OVERLAY} on target {} ({:.3} s overlay clock)", target.id, source.overlay_s)],
+                model_missile: false,
             });
             let burst_s = source.delay_frames as f32 / CLASSIC_HZ;
             push_life(LifeEvent { skill: ID, missile: DELAY.into(), program: String::new(),

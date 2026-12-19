@@ -82,6 +82,7 @@ pub fn drain_queues() -> Vec<(&'static str, usize)> {
         ("knockback requests", super::units::take_knockbacks().len()),
         ("new Hydra heads", super::hydra::take_heads().len()),
         ("new DiabPrison units", super::diabprison::take_prisons().len()),
+        ("queued model missiles", super::modelmissile::drain_queued()),
     ];
     counts.into_iter().filter(|(_, n)| *n > 0).collect()
 }
@@ -143,6 +144,7 @@ mod tests {
     #[test]
     fn queues_are_empty_after_the_key() {
         use crate::map_particles::castapi as api;
+        let _mm_lock = super::super::modelmissile::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         api::push_summon(api::SummonEvent { skill: 62, monstats: "hydra1".into(), hd_dir: "hydra".into(), world: [0.0; 3], clips: Vec::new() });
         let _ = drain_queues();
         assert!(api::take_summon_events().is_empty());

@@ -463,7 +463,7 @@ fn unit(program: &str, name: &str, world: [f32; 3], offset: [f32; 3], life_s: f3
 {
     EffectUnit { missile: None, program: program.into(), anchor: world, delay_s: 0., life_s, offset, track: None,
         missile_frames, motion, running_for_life: true, hide_at_end, light: false, label: name.into(),
-        host_ints: Vec::new(), seed: None, policies: Vec::new() }
+        host_ints: Vec::new(), seed: None, policies: Vec::new(), model_missile: false }
 }
 
 fn overlay_unit(layer: &CasterPlan, name: &str, world: [f32; 3], life_s: f32,

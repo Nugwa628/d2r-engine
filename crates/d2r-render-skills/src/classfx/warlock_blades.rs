@@ -409,6 +409,7 @@ impl CastSkill for EchoingStrikeFx {
                 policies: vec![
                     "skills.txt 388 Echoing Strike boomerang weapon flight (presentation only; server owns hits)".into(),
                 ],
+                model_missile: false,
             });
         }
         Some(Ok(units))
@@ -532,6 +533,7 @@ impl CastSkill for BladeWarpFx {
             policies: vec![
                 "skills.txt 390 Blade Warp flight and arrival burst (presentation only; server owns warp and AoE)".into(),
             ],
+            model_missile: false,
         };
 
         let explode = EffectUnit {
@@ -554,6 +556,7 @@ impl CastSkill for BladeWarpFx {
             host_ints: Vec::new(),
             seed: None,
             policies: Vec::new(),
+            model_missile: false,
         };
 
         Some(Ok(vec![flight, explode]))
@@ -699,6 +702,7 @@ impl CastSkill for CleaveFx {
             policies: vec![
                 "skills.txt 391 Cleave weapon-family SpawnVFX arc sweep (presentation only; server owns melee hits)".into(),
             ],
+            model_missile: false,
         };
         Some(Ok(vec![unit]))
     }
@@ -876,6 +880,7 @@ impl CastSkill for MirroredBladesFx {
                 policies: vec![
                     "skills.txt 392 Mirrored Blades multi-strike slash overlays (presentation only; server owns hits)".into(),
                 ],
+                model_missile: false,
             });
         }
         Some(Ok(units))

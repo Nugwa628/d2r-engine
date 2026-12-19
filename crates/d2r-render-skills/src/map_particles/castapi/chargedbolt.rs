@@ -483,6 +483,7 @@ impl CastSkill for ChargedBolt {
                     policies: if n == 0 { policies.clone() } else { Vec::new() },
                     host_ints: Vec::new(),
                     seed: Some(n as u32 + 1),
+                    model_missile: false,
                 }
             })
             .collect();

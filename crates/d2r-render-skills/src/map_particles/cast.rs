@@ -208,6 +208,8 @@ pub struct MissilePlan {
     pub caster: Option<CasterPlan>,
     /// Why the caster overlay is not played (unreadable definition, pack refusal, bind error).
     pub caster_withheld: Option<String>,
+    #[serde(default)]
+    pub model_missile: bool,
 }
 
 /// skills caster overlay port: skills.txt `castoverlay` -> `data/hd/overlays/<class>/<name>.json`
@@ -341,6 +343,10 @@ pub(crate) fn entity_units(entries: &[EntityVfx], unit: EffectUnit, release_rel:
 }
 
 impl MissilePlan {
+    pub fn is_visible(&self) -> bool {
+        !self.program.is_empty() || self.model_missile
+    }
+
     pub(crate) fn add_caster_layers(&mut self, programs: Vec<EntityVfx>) {
         let Some(caster) = &self.caster else { return };
         if programs.len() == 1 && programs[0].scale == 1.0 { return; }
@@ -360,7 +366,7 @@ impl MissilePlan {
             program: self.program.clone(), anchor, delay_s, life_s, offset: self.offset, track,
             missile_frames: Some((self.range_frames, CLASSIC_HZ)), motion: Arc::new(motion),
             running_for_life: false, hide_at_end, light: true, label: self.skill_name.clone(),
-            host_ints: Vec::new(), seed: None, policies: Vec::new(),
+            host_ints: Vec::new(), seed: None, policies: Vec::new(), model_missile: self.model_missile,
         }, None)
     }
 
@@ -629,6 +635,7 @@ pub(crate) fn overlay_unit_plan(read: Read, overlay: &str, skill: u32, name: &st
         subs: Vec::new(),
         caster: None,
         caster_withheld: None,
+        model_missile: false,
     })
 }
 
@@ -676,6 +683,7 @@ fn sorceress_unit_hit_overlay(
         host_ints: Vec::new(),
         seed,
         policies: Vec::new(),
+        model_missile: false,
     })
 }
 
@@ -754,6 +762,7 @@ pub fn explosion_plan(read: Read, map: &Value, missiles: &[BTreeMap<String, Stri
         subs: Vec::new(),
         caster: None,
         caster_withheld: None,
+        model_missile: false,
     })
 }
 
@@ -796,6 +805,7 @@ pub fn missile_unit_plan_at(read: Read, map: &Value, m: &BTreeMap<String, String
         subs: Vec::new(),
         caster: None,
         caster_withheld: None,
+        model_missile: false,
     })
 }
 
@@ -3385,6 +3395,7 @@ impl CastFx {
                                 seed: Some(bi as u32 + 1),
                                 label: format!("{} split {bi}", plan.skill_name),
                                 policies: if bi == 0 { vec![format!("{label}: Lightning Fury client hit 25 -> furylightning x{n_bolts} (cap {cap} at level {lvl}) within 15 subtiles")] } else { Vec::new() },
+                                model_missile: false,
                             };
                             let start = out.len();
                             for layer in xp.effect_units(u, release_rel) {
@@ -3412,6 +3423,7 @@ impl CastFx {
                                     seed: Some((bi as u32) + 101),
                                     label: format!("{} split hit {bi}", plan.skill_name),
                                     policies: Vec::new(),
+                                    model_missile: false,
                                 };
                                 let hit_start = out.len();
                                 for layer in lp.effect_units(hit_u, release_rel) {
@@ -3461,6 +3473,7 @@ impl CastFx {
                     seed: None,
                     label: format!("{} {}", plan.skill_name, if label.starts_with("unit") { "unit hit" } else { "wall hit" }),
                     policies: if pi == 0 { vec![format!("{label}: {rule} -> {} x{n_places}, {:.3} s after the host start (contact tick {tick}, cell {cell:?}); HitSound {:?} -> sound via castapi::take_hit_events; light only on the first instance (AUTHORED){}", xp.program, delay_s, h.hit_sound, super::hitend::impact_policy(&xp.program))] } else { Vec::new() },
+                    model_missile: false,
                 };
                 let start = out.len();
                 for layer in xp.effect_units(u, release_rel) {
@@ -3542,6 +3555,7 @@ impl CastFx {
             host_ints: Vec::new(),
             seed: None,
             policies: l.policies.clone(),
+            model_missile: false,
         };
         let release = Release { time: 0.0, bone: String::new(), offset: [0.0; 3] };
         Self::missile_layers(state, &plan, u, &release, &l.missile)
@@ -3728,6 +3742,7 @@ impl CastFx {
             host_ints: Vec::new(),
             seed: None,
             policies: Vec::new(),
+            model_missile: false,
         })?;
         // Use the original optical forward and attached layer rules. The scene owns this instance's life.
         fx.report.class_skill = Some(SKILL);
@@ -3777,6 +3792,7 @@ impl CastFx {
                 host_ints: Vec::new(),
                 seed: None,
                 policies: Vec::new(),
+                model_missile: false,
             })?;
             fx.report.class_skill = Some(skill);
             fx.report.aura = Some(skill);
@@ -6744,7 +6760,7 @@ mod tests {
                 TickOut { units, done: frame >= 12 }
             }
         }
-        let plan = MissilePlan { skill: 57, skill_name: "Thunder Storm".into(), creation: Creation::Single, missile: "m".into(), vel: 0, subtiles_per_frame: 0.0, speed_world_per_s: 0.0, range_frames: 25.0, accel: 0, light: None, explosion: None, always_explode: false, entity: String::new(), programs: Vec::new(), program: "p".into(), offset: [0.0; 3], track_transition: None, subs: Vec::new(), caster: None, caster_withheld: None };
+        let plan = MissilePlan { skill: 57, skill_name: "Thunder Storm".into(), creation: Creation::Single, missile: "m".into(), vel: 0, subtiles_per_frame: 0.0, speed_world_per_s: 0.0, range_frames: 25.0, accel: 0, light: None, explosion: None, always_explode: false, entity: String::new(), programs: Vec::new(), program: "p".into(), offset: [0.0; 3], track_transition: None, subs: Vec::new(), caster: None, caster_withheld: None, model_missile: false };
         let cast = CastInput { origin: [1.0, 0.0, 2.0], target: [1.0, 0.0, 9.0], facing: [0.0, 0.0, 1.0], release: Release { time: 0.25, bone: "x".into(), offset: [0.0; 3] }, release_rel: None, clip: "c".into(), clip_s: 1.0, caster: None, grid: None };
         let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
         let mut t = Ticking { skill: 57, pending: PendingCast { avatar: AvatarId::Sorceress, skill: 57, origin: cast.origin, target: cast.target, release_delay_s: 0.25 }, name: "Thunder Storm".into(), avatar: AvatarId::Sorceress, other: None, caster_pos: cast.origin, plan, cast, ticker: Box::new(Every5 { seen: seen.clone() }), start: None, done: 0, units: 0, caster_active: false, held_since: None, clipped: false };
@@ -6779,7 +6795,7 @@ mod tests {
                 TickOut::default()
             }
         }
-        let plan = MissilePlan { skill: 41, skill_name: "Inferno".into(), creation: Creation::Single, missile: "m".into(), vel: 0, subtiles_per_frame: 0.0, speed_world_per_s: 0.0, range_frames: 25.0, accel: 0, light: None, explosion: None, always_explode: false, entity: String::new(), programs: Vec::new(), program: "p".into(), offset: [0.0; 3], track_transition: None, subs: Vec::new(), caster: None, caster_withheld: None };
+        let plan = MissilePlan { skill: 41, skill_name: "Inferno".into(), creation: Creation::Single, missile: "m".into(), vel: 0, subtiles_per_frame: 0.0, speed_world_per_s: 0.0, range_frames: 25.0, accel: 0, light: None, explosion: None, always_explode: false, entity: String::new(), programs: Vec::new(), program: "p".into(), offset: [0.0; 3], track_transition: None, subs: Vec::new(), caster: None, caster_withheld: None, model_missile: false };
         let cast = CastInput { origin: [0.0; 3], target: [0.0, 0.0, 5.0], facing: [0.0, 0.0, 1.0], release: Release { time: 0.0, bone: "x".into(), offset: [0.0; 3] }, release_rel: None, clip: "c".into(), clip_s: 1.0, caster: None, grid: None };
         let rec = std::sync::Arc::new(Mutex::new(Vec::new()));
         let pending = PendingCast { avatar: AvatarId::Sorceress, skill: 41, origin: cast.origin, target: cast.target, release_delay_s: 0.0 };
@@ -7023,7 +7039,7 @@ mod tests {
             program: program.into(), anchor: [0.0; 3], delay_s: 0.0, life_s, offset: [0.0; 3], track: None,
             missile_frames: frames.then_some((20.0, CLASSIC_HZ)), motion: Arc::new(Fixed { dir: [0.0, 0.0, 1.0] }),
             running_for_life: false, hide_at_end: false, light: false, label: String::new(), host_ints: Vec::new(),
-            seed: None, policies: Vec::new(),
+            seed: None, policies: Vec::new(), model_missile: false,
         };
         assert!(unit_hides_at_end(&unit("t1211/axe.particles", true, 0.8)));
         assert!(!unit_hides_at_end(&unit("t1211/axe.particles", false, 0.8)), "not a missile unit");
@@ -7222,7 +7238,7 @@ mod tests {
     /// (e < Param1 6, e % Param2 2 == 0), the first before the first step; no change after (terminal trace43).
     #[test]
     fn frozen_orb_nova_turns() {
-        let unit = |m: &str| MissilePlan { skill: 64, skill_name: "x".into(), creation: Creation::Single, missile: m.into(), vel: 24, subtiles_per_frame: 1.125, speed_world_per_s: 56.25, range_frames: 25.0, accel: 0, light: None, explosion: None, always_explode: true, entity: String::new(), programs: Vec::new(), program: m.into(), offset: [0.0; 3], track_transition: None, subs: Vec::new(), caster: None, caster_withheld: None };
+        let unit = |m: &str| MissilePlan { skill: 64, skill_name: "x".into(), creation: Creation::Single, missile: m.into(), vel: 24, subtiles_per_frame: 1.125, speed_world_per_s: 56.25, range_frames: 25.0, accel: 0, light: None, explosion: None, always_explode: true, entity: String::new(), programs: Vec::new(), program: m.into(), offset: [0.0; 3], track_transition: None, subs: Vec::new(), caster: None, caster_withheld: None, model_missile: false };
         let mut p = unit("orb");
         p.subs.push(SubPlan { role: SubRole::EndRing { every: 16, turn: Some((6, 2)) }, plan: unit("nova") });
         let t = orb_tracks(&p, [0.0, 0.0, 1.0]);

@@ -316,6 +316,7 @@ pub fn plan_of_buff(b: &BuffPlan) -> MissilePlan {
         subs: Vec::new(),
         caster: None,
         caster_withheld: None,
+        model_missile: false,
     };
     // Bundle keys "1137<state>_overlay" / "1137<state>_castoverlay" (no missiles.txt row: sound finds none).
     let overlay = b.overlay.as_ref().map(|o| row(o, format!("{}_overlay", b.state.to_ascii_lowercase())));
@@ -491,6 +492,7 @@ pub fn units_of_buff(b: &BuffPlan, cast: &CastInput, root: Option<AvatarRoot>) -
         host_ints: Vec::new(),
         seed: None,
         policies: Vec::new(),
+        model_missile: false,
     };
     let mut out = Vec::new();
     if let Some(o) = b.overlay.as_ref() {
@@ -1097,6 +1099,7 @@ impl HitTicker {
             host_ints: Vec::new(),
             seed: None,
             policies: Vec::new(),
+            model_missile: false,
         }
     }
     /// Frozen Armor: freeze the attacker ([`FreezeOnHit`]) through monster's registry

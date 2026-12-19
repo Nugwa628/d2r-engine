@@ -143,6 +143,7 @@ pub(crate) fn overlay_unit(hit: &HitOverlay, e: &UnitHitEvent, unit: Option<[f32
         } else {
             Vec::new()
         },
+        model_missile: false,
     }
 }
 

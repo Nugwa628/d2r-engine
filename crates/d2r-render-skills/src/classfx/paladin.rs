@@ -137,6 +137,7 @@ impl CastSkill for SacrificeFx {
             host_ints: Vec::new(),
             seed: None,
             policies: vec!["skills.txt 96 Sacrifice cltmissilea blood1 (presentation only; server owns hits)".into()],
+            model_missile: false,
         };
         Some(Ok(vec![unit]))
     }
@@ -271,6 +272,7 @@ impl CastSkill for ChargeFx {
             host_ints: Vec::new(),
             seed: None,
             policies: vec!["paladin combined.timelines Charge_Run (*_skill2) SpawnVFX (presentation only)".into()],
+            model_missile: false,
         }];
         if let Some(sub) = plan.subs.first() {
             let impact_anchor = if dist > CHARGE_MELEE_THRESHOLD_HD { cast.target } else { cast.origin };
@@ -292,6 +294,7 @@ impl CastSkill for ChargeFx {
                 host_ints: Vec::new(),
                 seed: Some(2),
                 policies: Vec::new(),
+                model_missile: false,
             });
         }
         Some(Ok(units))
@@ -357,6 +360,7 @@ impl CastSkill for VengeanceFx {
             host_ints: Vec::new(),
             seed: None,
             policies: vec!["skills.txt 111 Vengeance elemental hit overlay (presentation only; server owns hits)".into()],
+            model_missile: false,
         }];
         for (idx, sub) in plan.subs.iter().enumerate() {
             units.push(EffectUnit {
@@ -376,6 +380,7 @@ impl CastSkill for VengeanceFx {
                 host_ints: Vec::new(),
                 seed: Some(2 + idx as u32),
                 policies: Vec::new(),
+                model_missile: false,
             });
         }
         Some(Ok(units))
@@ -468,6 +473,7 @@ impl CastSkill for FistOfTheHeavensFx {
             host_ints: Vec::new(),
             seed: None,
             policies: vec!["skills.txt 121 srvoverlay handofgod at target (presentation only; server owns hits)".into()],
+            model_missile: false,
         });
 
         // 2. Secondary radial `fistoftheheavensbolt` missiles after `fistoftheheavensdelay` Range (10 frames).

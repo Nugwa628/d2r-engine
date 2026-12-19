@@ -443,6 +443,7 @@ fn still(
         host_ints: Vec::new(),
         seed: None,
         policies: vec![CHILD_POLICY.into()],
+        model_missile: false,
     }
 }
 

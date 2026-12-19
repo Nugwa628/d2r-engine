@@ -32,6 +32,7 @@
 //!
 //! New work: no approval fixture covers a model missile. Human approval: none.
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -147,7 +148,7 @@ pub fn model_rows(read: Read, names: &[String]) -> Vec<(String, Result<ModelRow,
                 } else {
                     return Err(format!("{file}: model not readable (nor _lod0)"));
                 };
-                Ok(ModelRow { missile: name.clone(), entity, model, position, orientation, scale, root_override, do_not_inherit_rotation: dnir, vel: int(row, "Vel").unwrap_or(0), range: int(row, "Range").unwrap_or(0) })
+                Ok(ModelRow { missile: name.to_ascii_lowercase(), entity, model, position, orientation, scale, root_override, do_not_inherit_rotation: dnir, vel: int(row, "Vel").unwrap_or(0), range: int(row, "Range").unwrap_or(0) })
             })();
             (name.clone(), r)
         })
@@ -158,17 +159,68 @@ static ROWS: Mutex<Option<BTreeMap<String, ModelRow>>> = Mutex::new(None);
 /// The thrown weapon rows that are model missiles
 /// (throwknife, javelin, ...; Double Throw's plan registers them), merged into the drawn rows by [`start_rows`].
 static THROWN: Mutex<Option<BTreeMap<String, ModelRow>>> = Mutex::new(None);
+static ROWS_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn rows_generation() -> u64 {
+    ROWS_GENERATION.load(Ordering::Acquire)
+}
+
+fn lookup_row(missile: &str, arrow_fallback: bool) -> Option<ModelRow> {
+    let lower = missile.to_ascii_lowercase();
+    let find_in = |m: &BTreeMap<String, ModelRow>| {
+        m.get(&lower).or_else(|| {
+            if arrow_fallback && (lower == "arrow" || lower.starts_with("cr_arrow") || lower.starts_with("skbowarrow") || lower.starts_with("raven")) {
+                m.get("cr_arrow1")
+            } else {
+                None
+            }
+        }).cloned()
+    };
+    if let Some(row) = ROWS.lock().ok().and_then(|g| g.as_ref().and_then(find_in)) {
+        return Some(row);
+    }
+    THROWN.lock().ok().and_then(|t| t.as_ref().and_then(find_in))
+}
+
+pub fn is_registered(missile: &str) -> bool {
+    lookup_row(missile, false).is_some()
+}
+
+pub fn register_row(read: Read, missile: &str) -> Result<ModelRow, String> {
+    let key = missile.to_ascii_lowercase();
+    let row = model_rows(read, std::slice::from_ref(&key))
+        .pop()
+        .map(|(_, r)| r)
+        .unwrap_or_else(|| Err(format!("missile {missile}: not resolved")))?;
+    add_thrown_rows(vec![row.clone()]);
+    Ok(row)
+}
 
 /// Thrown weapon missiles drawn as model missiles.
 pub fn add_thrown_rows(rows: Vec<ModelRow>) {
     let mut t = THROWN.lock().unwrap_or_else(|e| e.into_inner());
     let t = t.get_or_insert_with(BTreeMap::new);
     let mut g = ROWS.lock().unwrap_or_else(|e| e.into_inner());
-    for row in rows {
-        if let Some(g) = g.as_mut() {
-            g.entry(row.missile.clone()).or_insert_with(|| row.clone());
+    let mut changed = false;
+    for mut row in rows {
+        let key = row.missile.to_ascii_lowercase();
+        row.missile = key.clone();
+        if let Some(g) = g.as_mut()
+            && g.get(&key) != Some(&row)
+        {
+            g.insert(key.clone(), row.clone());
+            changed = true;
         }
-        t.insert(row.missile.clone(), row);
+        if t.get(&key) != Some(&row) {
+            t.insert(key, row);
+            changed = true;
+        }
+    }
+    if changed {
+        ROWS_GENERATION.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -178,22 +230,12 @@ pub fn launch_thrown(missile: &str, origin: [f32; 3], dir: [f32; 3], speed: f32,
     if !modelmissile_on() {
         return false;
     }
-    let lower = missile.to_ascii_lowercase();
-    let Some(row) = ROWS.lock().ok().and_then(|g| {
-        let m = g.as_ref()?;
-        m.get(&lower).or_else(|| {
-            if lower == "arrow" || lower.starts_with("cr_arrow") || lower.starts_with("skbowarrow") || lower.starts_with("raven") {
-                m.get("cr_arrow1")
-            } else {
-                None
-            }
-        }).cloned()
-    }) else {
+    let Some(row) = lookup_row(missile, true) else {
         return false;
     };
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let st = guard.get_or_insert_with(State::default);
-    push(st, Flight { row, origin, dir, speed, life_s, born, shared: None });
+    push(st, Flight { row, origin, motion: FlightMotion::Straight { dir, speed }, life_s, born, shared: None });
     true
 }
 
@@ -219,7 +261,7 @@ pub fn start_rows(read: Read) {
         match r {
             Ok(row) => {
                 println!("906 monfx model missile {name} -> data/hd/missiles/{}.json -> {} offset {:?} scale {:?} rotationOverride {:?} doNotInheritRotation {} (SOURCE)", row.entity, row.model, row.position, row.scale, row.root_override, row.do_not_inherit_rotation);
-                good.insert(name, row);
+                good.insert(row.missile.clone(), row);
             }
             Err(e) if e.contains("not a model missile") => {}
             Err(e) => println!("906 monfx model missile {name} WITHHELD ({e})"),
@@ -228,31 +270,85 @@ pub fn start_rows(read: Read) {
     // Double Throw's thrown weapon model rows (registered by its plan, before this start)
     if let Some(thrown) = THROWN.lock().ok().and_then(|t| t.clone()) {
         for (name, row) in thrown {
-            good.entry(name).or_insert(row);
+            good.entry(name.to_ascii_lowercase()).or_insert(row);
         }
     }
-    if let Ok(mut g) = ROWS.lock() {
+    if let Ok(mut g) = ROWS.lock()
+        && g.as_ref() != Some(&good)
+    {
         *g = Some(good);
+        ROWS_GENERATION.fetch_add(1, Ordering::Release);
     }
 }
 
 /// The distinct model paths (the scene loads them once, shared by every flight).
 pub fn model_paths() -> Vec<String> {
-    let g = ROWS.lock().ok();
-    let mut v: Vec<String> = g.as_ref().and_then(|g| g.as_ref()).map(|m| m.values().map(|r| r.model.clone()).collect()).unwrap_or_default();
+    let mut v = Vec::new();
+    if let Ok(g) = ROWS.lock()
+        && let Some(m) = g.as_ref()
+    {
+        v.extend(m.values().map(|r| r.model.clone()));
+    }
+    if let Ok(t) = THROWN.lock()
+        && let Some(m) = t.as_ref()
+    {
+        v.extend(m.values().map(|r| r.model.clone()));
+    }
     v.sort();
     v.dedup();
     v
 }
 
+enum FlightMotion {
+    Straight { dir: [f32; 3], speed: f32 },
+    Effect(Arc<dyn super::EffectMotion>),
+}
+
 struct Flight {
     row: ModelRow,
     origin: [f32; 3],
-    dir: [f32; 3],
-    speed: f32,
+    motion: FlightMotion,
     life_s: f32,
     born: f64,
     shared: Option<Arc<crate::map_monster_missile::FlightShared>>,
+}
+
+struct PendingMotionLaunch {
+    row: ModelRow,
+    origin: [f32; 3],
+    motion: Arc<dyn super::EffectMotion>,
+    life_s: f32,
+    delay_s: f32,
+}
+
+static PENDING_MOTION: Mutex<Vec<PendingMotionLaunch>> = Mutex::new(Vec::new());
+
+pub fn queue_motion_launch(
+    missile: &str,
+    origin: [f32; 3],
+    motion: Arc<dyn super::EffectMotion>,
+    life_s: f32,
+    delay_s: f32,
+) -> bool {
+    if !modelmissile_on() {
+        return false;
+    }
+    let Some(row) = lookup_row(missile, false) else {
+        return false;
+    };
+    let mut q = PENDING_MOTION.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() >= FLIGHT_CAP {
+        q.remove(0);
+    }
+    q.push(PendingMotionLaunch { row, origin, motion, life_s, delay_s: delay_s.max(0.0) });
+    true
+}
+
+pub fn drain_queued() -> usize {
+    let mut q = PENDING_MOTION.lock().unwrap_or_else(|e| e.into_inner());
+    let n = q.len();
+    q.clear();
+    n
 }
 
 #[derive(Default)]
@@ -274,7 +370,11 @@ fn push(st: &mut State, f: Flight) {
     *st.counts.entry(f.row.missile.clone()).or_default() += 1;
     if !st.printed.contains(&f.row.missile) {
         st.printed.push(f.row.missile.clone());
-        println!("906 monfx model missile {} flight at {:?} dir {:?} {:.1} world/s life {:.2} s; {MODELMISSILE_POLICY}", f.row.missile, f.origin, f.dir, f.speed, f.life_s);
+        let (dir, speed) = match &f.motion {
+            FlightMotion::Straight { dir, speed } => (*dir, *speed),
+            FlightMotion::Effect(m) => (m.path(0.0).1, m.speed_at(0.0)),
+        };
+        println!("906 monfx model missile {} flight at {:?} dir {:?} {:.1} world/s life {:.2} s; {MODELMISSILE_POLICY}", f.row.missile, f.origin, dir, speed, f.life_s);
     }
     st.flights.push(f);
 }
@@ -284,27 +384,55 @@ pub fn launch(l: &crate::map_monster_missile::Launch, now: f64) -> bool {
     if !modelmissile_on() {
         return false;
     }
-    let Some(row) = ROWS.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&l.missile.to_ascii_lowercase()).cloned())) else { return false };
+    let Some(row) = lookup_row(&l.missile, false) else { return false };
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let st = guard.get_or_insert_with(State::default);
-    push(st, Flight { row, origin: l.origin, dir: l.dir, speed: l.speed_world_per_s, life_s: l.life_s, born: now, shared: Some(l.shared.clone()) });
+    push(st, Flight { row, origin: l.origin, motion: FlightMotion::Straight { dir: l.dir, speed: l.speed_world_per_s }, life_s: l.life_s, born: now, shared: Some(l.shared.clone()) });
     true
 }
 
-/// The world matrix of one flight at age `t` (None once it has ended).
-pub fn flight_world(row: &ModelRow, origin: [f32; 3], dir: [f32; 3], speed: f32, stop_s: f32, t: f32) -> Option<[f32; 16]> {
+fn heading_dir(dir: [f32; 3], fallback: impl FnOnce() -> [f32; 3]) -> [f32; 3] {
+    let valid = |d: [f32; 3]| d[0].hypot(d[2]) > 1e-6;
+    if valid(dir) {
+        return dir;
+    }
+    let alt = fallback();
+    if valid(alt) {
+        return alt;
+    }
+    [0.0, 0.0, 1.0]
+}
+
+fn flight_world_motion(row: &ModelRow, origin: [f32; 3], motion: &FlightMotion, stop_s: f32, t: f32) -> Option<[f32; 16]> {
     if t < 0.0 || t > stop_s {
         return None;
     }
-    let pos = std::array::from_fn(|j| origin[j] + dir[j] * speed * t);
+    let (pos, dir, scale_k) = match motion {
+        FlightMotion::Straight { dir, speed } => (
+            std::array::from_fn(|j| origin[j] + dir[j] * speed * t),
+            heading_dir(*dir, || [0.0, 0.0, 1.0]),
+            1.0,
+        ),
+        FlightMotion::Effect(m) => {
+            let (shift, raw_dir) = m.path(t);
+            let dir = heading_dir(raw_dir, || m.path(0.0).1);
+            let pos = std::array::from_fn(|j| origin[j] + shift[j]);
+            (pos, dir, m.scale_at(t))
+        }
+    };
     let unit = if row.do_not_inherit_rotation {
         crate::map_actor::actor_world(row.root_override, 0.0, pos).ok()?
     } else {
         crate::map_actor::actor_world([0.0, 0.0, 0.0, 1.0], dir[0].atan2(dir[2]), pos).ok()?
     };
-    let s = row.scale;
+    let s = row.scale.map(|c| c * scale_k);
     let child = d2r_animation::compose(&d2r_animation::Transform { flags: 7, translation: row.position, rotation: row.orientation, scale: [s[0], 0., 0., 0., s[1], 0., 0., 0., s[2]] }).ok()?;
     Some(d2r_animation::multiply(&child, &unit))
+}
+
+/// The world matrix of one flight at age `t` (None once it has ended).
+pub fn flight_world(row: &ModelRow, origin: [f32; 3], dir: [f32; 3], speed: f32, stop_s: f32, t: f32) -> Option<[f32; 16]> {
+    flight_world_motion(row, origin, &FlightMotion::Straight { dir, speed }, stop_s, t)
 }
 
 fn entered_attack(prev: Option<&String>, clip: &str) -> bool {
@@ -316,10 +444,27 @@ pub fn tick(now: f64) {
     if !modelmissile_on() {
         return;
     }
+    let queued = {
+        let mut q = PENDING_MOTION.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *q)
+    };
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let st = guard.get_or_insert_with(State::default);
+    for q in queued {
+        push(
+            st,
+            Flight {
+                row: q.row,
+                origin: q.origin,
+                motion: FlightMotion::Effect(q.motion),
+                life_s: q.life_s,
+                born: now + f64::from(q.delay_s.max(0.0)),
+                shared: None,
+            },
+        );
+    }
     if let Some(test) = test_row() {
-        let row = ROWS.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&test).cloned()));
+        let row = lookup_row(&test, false);
         if let Some(row) = row {
             let units = crate::map_units::unit_clips();
             let present: std::collections::BTreeSet<u64> = units.iter().map(|u| u.id).collect();
@@ -333,20 +478,35 @@ pub fn tick(now: f64) {
                 let speed = crate::map_monster_missile::speed_world_per_s(row.vel);
                 let life_s = row.range as f32 / MISSILE_HZ;
                 let dir = [u.facing.cos(), 0.0, u.facing.sin()];
-                push(st, Flight { row: row.clone(), origin: u.pos, dir, speed, life_s, born: now, shared: None });
+                push(st, Flight { row: row.clone(), origin: u.pos, motion: FlightMotion::Straight { dir, speed }, life_s, born: now, shared: None });
             }
         }
     }
     let mut worlds = Vec::with_capacity(st.flights.len());
     st.flights.retain(|f| {
+        if now < f.born {
+            return true;
+        }
         let t = (now - f.born) as f32;
-        let stop = f.shared.as_ref().and_then(|s| s.end_s()).unwrap_or(f.life_s).min(f.life_s);
-        match flight_world(&f.row, f.origin, f.dir, f.speed, stop, t) {
+        if let FlightMotion::Effect(m) = &f.motion {
+            m.advance_to(t);
+        }
+        let stop = f.shared.as_ref().and_then(|s| s.end_s())
+            .or_else(|| match &f.motion {
+                FlightMotion::Effect(m) => m.end_s().or_else(|| m.range_end()),
+                FlightMotion::Straight { .. } => None,
+            })
+            .unwrap_or(f.life_s)
+            .min(f.life_s);
+        if t >= stop || now >= f.born + f64::from(stop) {
+            return false;
+        }
+        match flight_world_motion(&f.row, f.origin, &f.motion, stop, t) {
             Some(w) => {
                 worlds.push((f.row.model.clone(), w));
                 true
             }
-            None => t < 0.0,
+            None => false,
         }
     });
     st.worlds = worlds;
@@ -419,6 +579,173 @@ mod tests {
         o.do_not_inherit_rotation = true;
         let w2 = flight_world(&o, [0.0; 3], dir, 5.0, 1.0, 0.0).unwrap();
         assert!((w2[0] - 1.25 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4, "override branch: {:?}", &w2[0..3]);
+    }
+
+    #[test]
+    fn case_insensitive_thrown_rows_generation_and_model_paths() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut r = row();
+        r.missile = "TestMixedArrow".into();
+        r.model = "data/hd/missiles/test_mixed/test_mixed_lod0.model".into();
+        let gen0 = rows_generation();
+        assert!(!is_registered("testmixedarrow"));
+        add_thrown_rows(vec![r.clone()]);
+        let gen1 = rows_generation();
+        assert!(gen1 > gen0, "generation must advance on new entry");
+        assert!(is_registered("testmixedarrow"));
+        assert!(is_registered("TestMixedArrow"));
+        assert!(is_registered("TESTMIXEDARROW"));
+        assert!(model_paths().contains(&r.model));
+        add_thrown_rows(vec![r.clone()]);
+        assert_eq!(rows_generation(), gen1, "identical re-registration does not bump generation");
+        let mut updated = r.clone();
+        updated.scale = [2.0; 3];
+        add_thrown_rows(vec![updated]);
+        assert!(rows_generation() > gen1, "updated entry advances generation");
+    }
+
+    #[test]
+    fn register_row_resolves_lod0_and_rejects_unreadable_model() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let missiles_txt = "Missile\tVel\tRange\nRegArrow\t16\t25\nMissingModel\t16\t25\n";
+        let files = BTreeMap::from([
+            (MISSILES_TXT.to_string(), missiles_txt.as_bytes().to_vec()),
+            (MISSILES_JSON.to_string(), serde_json::json!({"regarrow": "ent_reg", "missingmodel": "ent_missing"}).to_string().into_bytes()),
+            ("data/hd/missiles/ent_reg.json".to_string(), arrow_def().to_string().into_bytes()),
+            ("data/hd/missiles/ent_missing.json".to_string(), arrow_def().to_string().into_bytes()),
+            ("data/hd/missiles/arrow/arrow_lod0.model".to_string(), b"model".to_vec()),
+        ]);
+        let read = |rel: &str| files.get(rel).cloned().ok_or_else(|| format!("{rel}: missing"));
+        let registered = register_row(&read, "RegArrow").unwrap();
+        assert_eq!(registered.missile, "regarrow");
+        assert_eq!(registered.model, "data/hd/missiles/arrow/arrow_lod0.model");
+        assert!(is_registered("regarrow"));
+        assert!(is_registered("REGARROW"));
+        assert!(model_paths().contains(&registered.model));
+        let files_no_model: BTreeMap<String, Vec<u8>> = files.into_iter().filter(|(k, _)| !k.ends_with(".model")).collect();
+        let read_missing = |rel: &str| files_no_model.get(rel).cloned().ok_or_else(|| format!("{rel}: missing"));
+        assert!(register_row(&read_missing, "MissingModel").is_err());
+        assert!(!is_registered("missingmodel"));
+    }
+
+    #[test]
+    fn queue_motion_launch_respects_delay_acceleration_scale_zero_dir_and_expiry() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain_queued();
+        if let Ok(mut g) = STATE.lock() {
+            *g = None;
+        }
+        let mut r = row();
+        r.missile = "MotionTestBolt".into();
+        r.model = "data/hd/missiles/motion_test/bolt.model".into();
+        add_thrown_rows(vec![r.clone()]);
+        struct AccelScaledMotion;
+        impl super::super::EffectMotion for AccelScaledMotion {
+            fn path(&self, t: f32) -> ([f32; 3], [f32; 3]) {
+                let d = 4.0 * t + 2.0 * t * t;
+                let dir = if t >= 0.75 { [0.0, 0.0, 0.0] } else { [0.6, 0.0, 0.8] };
+                ([0.6 * d, 0.0, 0.8 * d], dir)
+            }
+            fn speed_at(&self, t: f32) -> f32 {
+                4.0 + 4.0 * t
+            }
+            fn scale_at(&self, t: f32) -> f32 {
+                1.0 + t
+            }
+        }
+        assert!(!queue_motion_launch("unregistered_test_missile", [0.0; 3], Arc::new(AccelScaledMotion), 1.0, 0.5));
+        assert!(queue_motion_launch("motiontestbolt", [10.0, 0.0, 20.0], Arc::new(AccelScaledMotion), 1.0, 0.5));
+        tick(100.0);
+        assert!(worlds().iter().all(|(p, _)| p != &r.model), "must not draw while now < born");
+        tick(100.49);
+        assert!(worlds().iter().all(|(p, _)| p != &r.model), "must not drop or draw before born");
+        tick(101.0);
+        let found: Vec<[f32; 16]> = worlds().into_iter().filter(|(p, _)| p == &r.model).map(|(_, w)| w).collect();
+        assert_eq!(found.len(), 1, "drawn at t=0.5 after born=100.5");
+        let w = found[0];
+        let d = 4.0 * 0.5 + 2.0 * 0.25;
+        let expected_pos = [10.0 + 0.6 * d, 5.0, 20.0 + 0.8 * d];
+        for (a, b) in [w[12], w[13], w[14]].iter().zip(expected_pos) {
+            assert!((a - b).abs() < 1e-4, "pos {:?} != {:?}", &w[12..15], expected_pos);
+        }
+        let expected_z = [0.6, 0.0, 0.8].map(|c| c * 1.25 * 1.5);
+        for (a, b) in [w[8], w[9], w[10]].iter().zip(expected_z) {
+            assert!((a - b).abs() < 1e-4, "scaled +Z {:?} != {:?}", &w[8..11], expected_z);
+        }
+        tick(101.3);
+        let zero_dir_w = worlds().into_iter().find(|(p, _)| p == &r.model).map(|(_, w)| w).expect("still alive at t=0.8");
+        let expected_z_fallback = [0.6, 0.0, 0.8].map(|c| c * 1.25 * 1.8);
+        for (a, b) in [zero_dir_w[8], zero_dir_w[9], zero_dir_w[10]].iter().zip(expected_z_fallback) {
+            assert!((a - b).abs() < 1e-4, "zero-dir fallback {:?} != {:?}", &zero_dir_w[8..11], expected_z_fallback);
+        }
+        tick(101.5);
+        assert!(worlds().iter().all(|(p, _)| p != &r.model), "pruned at now == born + life_s");
+        tick(101.6);
+        assert!(worlds().iter().all(|(p, _)| p != &r.model), "stays pruned after expiry");
+    }
+
+    #[test]
+    fn drain_queued_clears_pending_motion_launches() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain_queued();
+        let mut r = row();
+        r.missile = "DrainTestBolt".into();
+        r.model = "data/hd/missiles/drain_test/bolt.model".into();
+        add_thrown_rows(vec![r.clone()]);
+        let motion = Arc::new(super::super::Fixed { dir: [0.0, 0.0, 1.0] });
+        assert!(queue_motion_launch("draintestbolt", [0.0; 3], motion.clone(), 1.0, 0.0));
+        assert!(queue_motion_launch("DRAINTESTBOLT", [1.0, 0.0, 0.0], motion, 1.0, 0.25));
+        assert_eq!(drain_queued(), 2);
+        assert_eq!(drain_queued(), 0);
+        tick(200.0);
+        assert!(worlds().iter().all(|(p, _)| p != &r.model));
+    }
+
+    #[test]
+    fn effect_motion_early_stop_prunes_on_exact_frame_with_zero_lag() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain_queued();
+        if let Ok(mut g) = STATE.lock() {
+            *g = None;
+        }
+        let mut r = row();
+        r.missile = "EarlyStopBolt".into();
+        r.model = "data/hd/missiles/early_stop/bolt.model".into();
+        add_thrown_rows(vec![r.clone()]);
+        struct EarlyStopMotion {
+            stop: Mutex<Option<f32>>,
+            advances: AtomicU64,
+        }
+        impl super::super::EffectMotion for EarlyStopMotion {
+            fn path(&self, t: f32) -> ([f32; 3], [f32; 3]) {
+                ([0.0, 0.0, 4.0 * t], [0.0, 0.0, 1.0])
+            }
+            fn speed_at(&self, _t: f32) -> f32 {
+                4.0
+            }
+            fn advance_to(&self, age: f32) {
+                self.advances.fetch_add(1, Ordering::Relaxed);
+                if age >= 0.35 {
+                    *self.stop.lock().unwrap() = Some(0.35);
+                }
+            }
+            fn end_s(&self) -> Option<f32> {
+                *self.stop.lock().unwrap()
+            }
+        }
+        let motion = Arc::new(EarlyStopMotion { stop: Mutex::new(None), advances: AtomicU64::new(0) });
+        assert!(queue_motion_launch("earlystopbolt", [0.0; 3], motion.clone(), 1.0, 0.25));
+        tick(100.0);
+        assert_eq!(motion.advances.load(Ordering::Relaxed), 0, "must not advance while now < born");
+        assert!(worlds().iter().all(|(p, _)| p != &r.model));
+        tick(100.45);
+        assert_eq!(motion.advances.load(Ordering::Relaxed), 1, "advances once per active frame");
+        assert_eq!(worlds().iter().filter(|(p, _)| p == &r.model).count(), 1);
+        tick(100.65);
+        assert_eq!(motion.advances.load(Ordering::Relaxed), 2);
+        assert!(worlds().iter().all(|(p, _)| p != &r.model), "pruned on exact frame advance_to sets end_s");
+        tick(100.70);
+        assert_eq!(motion.advances.load(Ordering::Relaxed), 2, "removed flight is not advanced again");
     }
 
     fn read(rel: &str) -> std::result::Result<Vec<u8>, String> {

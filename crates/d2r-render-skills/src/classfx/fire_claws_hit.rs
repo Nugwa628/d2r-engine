@@ -75,6 +75,7 @@ pub(super) fn on_hit(target: &Unit, clock: u64) {
         host_ints: Vec::new(),
         seed: None,
         policies: vec!["SrvDo002 srvoverlay on a successful hit (D2MOO, legacy code reconstruction); classic overlay clock life".into()],
+        model_missile: false,
     };
     ring_presentation::enqueue(Presentation { skill: ID, name: "Fire Claws", missile: None, event: "fireclawshit", clock, target: Some(target.id), units: vec![unit] });
 }

@@ -115,6 +115,7 @@ pub(crate) fn row_plan(read: Read, t: &Tables, missile: &str, skill: u32, skill_
         subs: Vec::new(),
         caster: None,
         caster_withheld: None,
+        model_missile: false,
     })
 }
 
@@ -354,6 +355,7 @@ pub fn spawn_spread(plan: &MissilePlan, cast: &CastInput) -> std::result::Result
             policies: Vec::new(),
             host_ints: Vec::new(),
             seed: Some(n as u32 + 1),
+            model_missile: false,
         });
     }
     if let Some(u) = units.iter_mut().find(|u| u.label.ends_with(" lead") || u.label.ends_with(" 0")) {
@@ -1201,6 +1203,7 @@ impl CastSkill for Morph {
                 "{which} at the cast start (cltstfunc 45 AddAuraToggleOverlay, SOURCE): form {form:?} vs aurastate {state} ({}); follows the avatar root (state Follow, HYPOTHESIS); isRunning for the overlay clock {life:.3} s (overlay_clock, SOURCE rule), then to its own end",
                 if reverting { "in the state: undo" } else { "not in the state: into" },
             )],
+            model_missile: false,
         };
         Some(Ok(vec![u]))
     }

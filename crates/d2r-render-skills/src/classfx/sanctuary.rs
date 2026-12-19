@@ -205,6 +205,7 @@ impl Area {
                         host_ints: Vec::new(),
                         seed: None,
                         policies: Vec::new(),
+                        model_missile: false,
                     };
                     match CastFx::from_bound_unit(
                         effect.clone(),

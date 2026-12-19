@@ -487,6 +487,7 @@ fn spawn(s: &mut crate::map_particles::ParticleStreamer, root: &std::path::Path,
                 host_ints: Vec::new(),
                 seed: None,
                 policies: if first { vec![POLICY.into()] } else { Vec::new() },
+                model_missile: false,
             };
             match crate::map_particles::cast::CastFx::equipment_fx(root, &s.catalogue, u) {
                 Ok(fx) => {

@@ -150,6 +150,7 @@ impl TargetStatePlan {
                     offset: o.offset, track: None, missile_frames: None, motion: motion.clone(), running_for_life: true,
                     hide_at_end, light: false, label: self.name.clone(), host_ints: Vec::new(), seed: None,
                     policies: vec![format!("{} on target {}", self.summary(), target.id)],
+                    model_missile: false,
                 });
             };
             unit(&self.target_layer, frames as f32 / CLASSIC_HZ, self.target_layer.hard_kill_on_destroy);

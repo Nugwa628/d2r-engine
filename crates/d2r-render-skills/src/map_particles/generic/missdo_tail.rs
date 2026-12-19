@@ -179,15 +179,7 @@ fn no_vfx(error: &str) -> bool {
 
 /// A moving row (`Vel` above 0) as a flight plan, any other row as a standing unit; both at the evaluated `Range`.
 fn build(cx: &Ctx, row: &Row, range: i32) -> Result<MissilePlan, String> {
-    if int(row, "Vel").unwrap_or(0) > 0 {
-        let mut r = row.clone();
-        r.insert("Range".into(), range.to_string());
-        cx.flight_plan(&r, 0)
-    } else {
-        let mut p = cx.unit_plan(&name_of(row))?;
-        p.range_frames = range as f32;
-        Ok(p)
-    }
+    super::create::row_plan_for_generic_at(cx, row, Creation::Single, 0, Some(range))
 }
 
 /// `MISSILE_SetupFallingZPos`: the unit starts at max(CltParam1, step) and drops `step` = max(CltParam2, 1) per frame.
@@ -207,17 +199,22 @@ fn kid_of(cx: &Ctx, layer: &mut Layer, own_name: &str, name: &str, falling: bool
     let mut kid = Kid { name: name_of(row), vel, plan: None, motion: None, hit: None };
     match func_of(row, FuncKind::MissDo)? {
         None | Some(1) => {
-            let mut p = build(cx, row, range_of(cx, row)?)?;
-            if falling {
-                p.range_frames = landing_frames(row) as f32;
+            let range = if falling { landing_frames(row) } else { range_of(cx, row)? };
+            if let Some(p) = super::create::child_row_plan(cx, row, Some(range))? {
+                kid.plan = Some(layer.plans.len());
+                layer.plans.push(p);
             }
-            kid.plan = Some(layer.plans.len());
-            layer.plans.push(p);
         }
         Some(f) => {
             let h = lookup(FuncKind::MissDo, f, missdos(), |h| h.ids(), |h| h.refused()).map_err(|e| format!("missile {name}: {e}"))?;
+            let child_layer = h.plan(cx, f, row)?;
+            if !child_layer.plans.iter().any(|p| p.missile.eq_ignore_ascii_case(&kid.name))
+                && let Some(p) = super::create::child_row_plan(cx, row, None)?
+            {
+                layer.plans.push(p);
+            }
             kid.motion = Some(layer.children.len());
-            layer.children.push(Bound::MissDo(h, h.plan(cx, f, row)?));
+            layer.children.push(Bound::MissDo(h, child_layer));
         }
     }
     if let Some(f) = func_of(row, FuncKind::MissHit)? {
@@ -315,9 +312,21 @@ impl MissDo for Tail {
         let shape = shape_of(cx, func, row, &layer.nums)?;
         let has_kids = shape.kids.iter().any(Option::is_some);
         let own = match build(cx, row, range) {
+            Ok(p)
+                if !p.is_visible()
+                    && !has_kids
+                    && matches!(shape.op, Op::Burst)
+                    && func_of(row, FuncKind::MissHit)?.is_none()
+                    && int(row, "AlwaysExplode") != Some(1) =>
+            {
+                return Err(format!("data/hd/missiles/{}.json: no program", p.entity));
+            }
             Ok(p) => Some(p),
             Err(e) if (!shape.own_required || has_kids) && no_vfx(&e) => {
-                if shape.own_required {
+                if shape.own_required
+                    || func_of(row, FuncKind::MissHit)?.is_some()
+                    || int(row, "AlwaysExplode") == Some(1)
+                {
                     Some(super::create::empty_row_plan(cx, row, Creation::Single, 0, Some(range))?)
                 } else if !has_kids && matches!(shape.op, Op::Burst) {
                     return Err(e);
@@ -342,8 +351,9 @@ impl MissDo for Tail {
         let own = data.own.then(|| plan.base.all().into_iter().find(|p| p.missile.eq_ignore_ascii_case(&layer.missile)).unwrap_or(&layer.plans[0]));
         let run = Run { layer, plan, cast, launch, data, own };
         let (mut units, notes) = run.run()?;
-        if let Some(first) = units.first_mut() {
-            first.policies.extend(notes);
+        if !units.is_empty() {
+            let first = units.iter().position(EffectUnit::is_visible).unwrap_or(0);
+            units[first].policies.extend(notes);
         }
         Ok(units)
     }
@@ -353,6 +363,13 @@ static ENTRIES: Registry<dyn MissDo> = &[&TAIL];
 
 pub(crate) fn register() -> Registry<dyn MissDo> {
     ENTRIES
+}
+
+fn own_units(p: &MissilePlan, cast: &CastInput, launch: &Launch) -> Vec<EffectUnit> {
+    if p.vel > 0 && p.accel != 0 {
+        return p.table_units(launch.anchor, launch.dir, Vec::new(), cast.release.time.max(0.0) + launch.delay_s, p.range_s(), None);
+    }
+    super::straight_units(p, cast, launch)
 }
 
 /// A plain sub-missile unit: a flight along `dir`, or a standing unit with `heading`; every program and uniform scale of its entity.
@@ -470,8 +487,7 @@ impl Run<'_> {
 
     fn body(&self) -> Vec<EffectUnit> {
         match self.own {
-            Some(p) if p.program.is_empty() => Vec::new(),
-            Some(p) if p.vel > 0 => super::straight_units(p, self.cast, self.launch),
+            Some(p) if p.vel > 0 => own_units(p, self.cast, self.launch),
             Some(p) => kid_units(p, self.cast, self.site(self.launch.anchor, 0)),
             None => Vec::new(),
         }
@@ -479,10 +495,15 @@ impl Run<'_> {
 
     fn emit(&self, kid: &Kid, site: Site) -> Result<Vec<EffectUnit>, String> {
         let (mut out, mut life, mut end) = (Vec::new(), 0.0, site.at);
-        if let Some(i) = kid.motion {
+        let handled_by_caller = if let Some(i) = kid.motion {
             let Bound::MissDo(h, l) = &self.layer.children[i] else { return Err(format!("sub-missile {}: handler slot is not a pCltDoFunc layer", kid.name)) };
             out = h.spawn(l, self.plan, self.cast, &Launch { index: 0, anchor: site.at, dir: site.dir, delay_s: site.delay_s })?;
             life = out.iter().map(|u| u.life_s).fold(0.0, f32::max);
+            out.iter().any(|u| {
+                u.missile_frames.is_some()
+                    && u.missile.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&kid.name))
+                    && (!u.is_visible() || u.motion.speed_at(0.0) > 0.0 || self.plan.always_explodes(&kid.name))
+            })
         } else if let Some(i) = kid.plan {
             let p = &self.layer.plans[i];
             out = kid_units(p, self.cast, site);
@@ -490,8 +511,11 @@ impl Run<'_> {
             if p.vel > 0 {
                 end = [site.at[0] + site.dir[0] * p.speed_world_per_s * life, site.at[1], site.at[2] + site.dir[2] * p.speed_world_per_s * life];
             }
-        }
-        if let Some(i) = kid.hit {
+            !p.is_visible() || p.vel > 0 || p.always_explode || self.plan.always_explodes(&kid.name)
+        } else {
+            false
+        };
+        if !handled_by_caller && let Some(i) = kid.hit {
             let Bound::MissHit(h, l) = &self.layer.children[i] else { return Err(format!("sub-missile {}: hit slot is not a pCltHitFunc layer", kid.name)) };
             let hit = Hit { cast: self.cast, missile: &kid.name, pos: end, dir: site.dir, delay_s: self.cast.release.time.max(0.0) + site.delay_s + life };
             out.extend(h.spawn(l, self.plan, &hit)?);
@@ -527,7 +551,7 @@ impl Run<'_> {
     fn trail(&self, pick: Pick, inherit: bool, gate: i32, mirror: bool) -> Result<(Vec<EffectUnit>, Vec<String>), String> {
         let own = self.own_plan()?;
         let (l, cell) = snapped(self.launch);
-        let mut units = if own.program.is_empty() { Vec::new() } else { super::straight_units(own, self.cast, &l) };
+        let mut units = own_units(own, self.cast, &l);
         let range = own.range_frames as usize;
         let path = flight_cells(cell, aim_of(l.dir), range, firewall_velocity(own.vel));
         let mut seed = host_seed(cell[0]);
@@ -590,7 +614,7 @@ impl Run<'_> {
     fn vines(&self) -> Result<(Vec<EffectUnit>, Vec<String>), String> {
         let own = self.own_plan()?;
         let (l, cell) = snapped(self.launch);
-        let mut units = if own.program.is_empty() { Vec::new() } else { super::straight_units(own, self.cast, &l) };
+        let mut units = own_units(own, self.cast, &l);
         let range = own.range_frames as usize;
         let path = flight_cells(cell, aim_of(l.dir), range, firewall_velocity(own.vel));
         let every = self.n(N_P1).max(1) as usize;
@@ -606,7 +630,7 @@ impl Run<'_> {
     fn mist(&self) -> Result<(Vec<EffectUnit>, Vec<String>), String> {
         let own = self.own_plan()?;
         let (l, cell) = snapped(self.launch);
-        let mut units = if own.program.is_empty() { Vec::new() } else { super::straight_units(own, self.cast, &l) };
+        let mut units = own_units(own, self.cast, &l);
         let range = own.range_frames as usize;
         let path = flight_cells(cell, aim_of(l.dir), range, firewall_velocity(own.vel));
         let (spread, base) = (self.n(N_P1).max(0), self.n(N_P2).max(0));
@@ -1029,8 +1053,9 @@ mod tests {
         let (_, puff_units) = run(&[BASE, lead_puff, puff], &[], "lead").unwrap();
         assert_eq!(puff_units.iter().filter(|u| u.label.ends_with("puff")).count(), expected);
         let (_, carrier_units) = run(&[BASE, lead, spark], &[("lead", 0, 1.0)], "lead").unwrap();
-        assert_eq!(carrier_units.len(), 2 * expected);
-        assert!(carrier_units.iter().all(|u| !u.program.is_empty()));
+        assert_eq!(carrier_units.len(), 1 + 2 * expected);
+        assert!(!carrier_units[0].is_visible() && carrier_units[0].missile.as_deref() == Some("lead"));
+        assert!(carrier_units[1..].iter().all(|u| u.is_visible() && !u.program.is_empty()));
     }
 
     #[test]
@@ -1043,9 +1068,184 @@ mod tests {
         let carrier = "carrier\t2\t69\t\t\t15\t\t\t\t\t\tguts\t\t";
         let guts = "guts\t3\t\t\t\t10\t\t\t\t\t\t\t\t";
         let (_, carrier_units) = run(&[BASE, carrier, guts], &[("carrier", 0, 1.0)], "carrier").unwrap();
-        assert_eq!(carrier_units.len(), 1);
-        assert!(carrier_units[0].label.ends_with("guts"));
+        assert_eq!(carrier_units.len(), 2);
+        assert!(!carrier_units[0].is_visible() && carrier_units[0].missile.as_deref() == Some("carrier"));
+        assert!(carrier_units[1].is_visible() && carrier_units[1].label.ends_with("guts"));
         let err = run(&[BASE, burst], &[("burst", 0, 1.0)], "burst").err().expect("expected orphan empty burst to fail");
         assert!(err.contains(": no program"), "{err}");
+    }
+
+    #[test]
+    fn model_only_owner_and_child_and_dead_null_child_in_tail() {
+        let _mm_lock = crate::map_particles::castapi::modelmissile::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let skills = "skill\t*Id\tsrvmissile\n\
+            tail_body\t945\tmdl_body\n\
+            tail_trail\t946\tmdl_trail\n\
+            tail_burst\t947\tburst_mix\n";
+        let missiles = "Missile\t*ID\tCelFile\tpCltDoFunc\tVel\tRange\tCltSubMissile1\tCltSubMissile2\n\
+            mdl_body\t1\t\t2\t20\t12\t\t\n\
+            mdl_trail\t2\t\t3\t24\t12\tpuff\t\n\
+            puff\t3\t\t\t0\t6\t\t\n\
+            mdl_kid\t4\t\t1\t16\t10\t\t\n\
+            deadnull\t5\tnull\t1\t0\t10\t\t\n\
+            burst_mix\t6\tnull\t69\t0\t10\tmdl_kid\tdeadnull\n";
+        let arrow = json!({"entities": [{"name": "entity_vfx", "components": [{"type": "ModelDefinitionComponent", "filename": "data/hd/missiles/arrow/arrow.model"}]}]}).to_string().into_bytes();
+        let vfx = json!({"entities": [{"name": "e0", "components": [{"type": "VfxDefinitionComponent", "filename": "data/hd/vfx/puff_0.particles"}]}]}).to_string().into_bytes();
+        let empty = json!({"entities": []}).to_string().into_bytes();
+        let files = BTreeMap::from([
+            (SKILLS_TXT.to_string(), skills.as_bytes().to_vec()),
+            (MISSILES_TXT.to_string(), missiles.as_bytes().to_vec()),
+            (
+                MISSILES_JSON.to_string(),
+                json!({
+                    "mdl_body": "arrow",
+                    "mdl_trail": "arrow",
+                    "mdl_kid": "arrow",
+                    "puff": "ent_puff",
+                    "deadnull": "null",
+                    "burst_mix": "null"
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            ("data/hd/missiles/arrow.json".to_string(), arrow),
+            ("data/hd/missiles/arrow/arrow.model".to_string(), b"mdl".to_vec()),
+            ("data/hd/missiles/ent_puff.json".to_string(), vfx),
+            ("data/hd/missiles/null.json".to_string(), empty),
+        ]);
+        let read = |rel: &str| files.get(rel).cloned().ok_or_else(|| format!("{rel}: missing"));
+
+        let gp_body = super::super::plan(&read, 945, 1).unwrap();
+        let body_units = gp_body.spawn(&cast()).unwrap();
+        assert_eq!(body_units.len(), 1);
+        assert!(body_units[0].model_missile && body_units[0].is_visible());
+
+        let gp_trail = super::super::plan(&read, 946, 1).unwrap();
+        let trail_units = gp_trail.spawn(&cast()).unwrap();
+        assert!(trail_units.iter().any(|u| u.model_missile && u.is_visible()));
+        assert!(trail_units.iter().any(|u| u.program.ends_with("puff_0.particles")));
+
+        let gp_burst = super::super::plan(&read, 947, 1).unwrap();
+        let burst_units = gp_burst.spawn(&cast()).unwrap();
+        assert_eq!(burst_units.len(), 1);
+        assert!(burst_units[0].model_missile && burst_units[0].is_visible());
+    }
+
+    #[test]
+    fn non_base_null_tail_carrier_dispatches_hit_and_always_explode_via_emit_visible() {
+        let skills = "skill\t*Id\tsrvdofunc\tsrvmissile\tcltdofunc\tcltmissilea\n\
+            via_hit\t948\t\tstarter\t\t\n\
+            via_cltdo\t949\t8\t\t29\ttrail_carrier\n";
+        let missiles = "Missile\t*ID\tCelFile\tpCltDoFunc\tpCltHitFunc\tVel\tRange\tAlwaysExplode\tExplosionMissile\tCltSubMissile1\tCltHitSubMissile1\n\
+            starter\t1\tnull\t1\t3\t10\t4\t\t\t\tburst_carrier\n\
+            burst_carrier\t2\tnull\t69\t\t0\t6\t1\tspark\t\t\n\
+            trail_carrier\t3\tnull\t46\t3\t12\t4\t\t\t\tspark\n\
+            spark\t4\t\t\t\t0\t8\t\t\t\t\n";
+        let vfx = json!({"entities": [{"name": "e0", "components": [{"type": "VfxDefinitionComponent", "filename": "data/hd/vfx/spark.particles"}]}]}).to_string().into_bytes();
+        let empty = json!({"entities": []}).to_string().into_bytes();
+        let files = BTreeMap::from([
+            (SKILLS_TXT.to_string(), skills.as_bytes().to_vec()),
+            (MISSILES_TXT.to_string(), missiles.as_bytes().to_vec()),
+            (
+                MISSILES_JSON.to_string(),
+                json!({
+                    "starter": "null",
+                    "burst_carrier": "null",
+                    "trail_carrier": "null",
+                    "spark": "ent_spark"
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            ("data/hd/missiles/ent_spark.json".to_string(), vfx),
+            ("data/hd/missiles/null.json".to_string(), empty),
+        ]);
+        let read = |rel: &str| files.get(rel).cloned().ok_or_else(|| format!("{rel}: missing"));
+
+        let gp_hit = super::super::plan(&read, 948, 1).unwrap();
+        let units_hit = gp_hit.spawn(&cast()).unwrap();
+        assert_eq!(units_hit.len(), 1);
+        assert_eq!(units_hit[0].program, "data/hd/vfx/spark.particles");
+
+        let gp_clt = super::super::plan(&read, 949, 1).unwrap();
+        let units_clt = gp_clt.spawn(&cast()).unwrap();
+        assert_eq!(units_clt.len(), 1);
+        assert_eq!(units_clt[0].program, "data/hd/vfx/spark.particles");
+    }
+
+    #[test]
+    fn visible_moving_and_model_tail_kids_fire_hit_once_without_double_hit() {
+        let _mm_lock = crate::map_particles::castapi::modelmissile::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let skills = "skill\t*Id\tsrvmissile\n\
+            vfx_kid_hit\t950\tburst_vfx\n\
+            mdl_kid_hit\t951\tburst_mdl\n";
+        let missiles = "Missile\t*ID\tCelFile\tpCltDoFunc\tpCltHitFunc\tVel\tRange\tCltSubMissile1\tCltHitSubMissile1\n\
+            burst_vfx\t1\tnull\t69\t\t0\t10\tbolt_hit\t\n\
+            burst_mdl\t2\tnull\t69\t\t0\t10\tarrow_hit\t\n\
+            bolt_hit\t3\t\t1\t3\t16\t10\t\tspark\n\
+            arrow_hit\t4\t\t1\t3\t16\t10\t\tspark\n\
+            spark\t5\t\t\t\t0\t8\t\t\n";
+        let vfx = |fx: &str| json!({"entities": [{"name": "e0", "components": [{"type": "VfxDefinitionComponent", "filename": fx}]}]}).to_string().into_bytes();
+        let arrow = json!({"entities": [{"name": "entity_vfx", "components": [{"type": "ModelDefinitionComponent", "filename": "data/hd/missiles/arrow/arrow.model"}]}]}).to_string().into_bytes();
+        let empty = json!({"entities": []}).to_string().into_bytes();
+        let files = BTreeMap::from([
+            (SKILLS_TXT.to_string(), skills.as_bytes().to_vec()),
+            (MISSILES_TXT.to_string(), missiles.as_bytes().to_vec()),
+            (
+                MISSILES_JSON.to_string(),
+                json!({
+                    "burst_vfx": "null",
+                    "burst_mdl": "null",
+                    "bolt_hit": "ent_bolt",
+                    "arrow_hit": "arrow",
+                    "spark": "ent_spark"
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            ("data/hd/missiles/ent_bolt.json".to_string(), vfx("data/hd/vfx/bolt.particles")),
+            ("data/hd/missiles/ent_spark.json".to_string(), vfx("data/hd/vfx/spark.particles")),
+            ("data/hd/missiles/arrow.json".to_string(), arrow),
+            ("data/hd/missiles/arrow/arrow.model".to_string(), b"mdl".to_vec()),
+            ("data/hd/missiles/null.json".to_string(), empty),
+        ]);
+        let read = |rel: &str| files.get(rel).cloned().ok_or_else(|| format!("{rel}: missing"));
+        let c = cast();
+
+        for (skill_id, expect_model) in [(950, false), (951, true)] {
+            let gc = crate::map_particles::castapi::GenericCast::resolve(&read, skill_id).unwrap();
+            let spawned = gc.spawn(&c).unwrap();
+            assert_eq!(spawned.len(), 1, "skill {skill_id} spawn emits only the moving kid");
+            assert_eq!(spawned[0].model_missile, expect_model);
+            let hits = gc.ground_hits(&c, &spawned).unwrap();
+            assert_eq!(hits.len(), 1, "skill {skill_id} ground_hits fires the kid hit once");
+            assert_eq!(hits[0].program, "data/hd/vfx/spark.particles");
+        }
+    }
+
+    #[test]
+    fn invisible_tail_kid_with_always_explode_emits_explosion_via_emit_visible() {
+        let skills = "skill\t*Id\tsrvmissile\ntail_kid_exp\t952\tburst_parent\n";
+        let missiles = "Missile\t*ID\tCelFile\tpCltDoFunc\tVel\tRange\tAlwaysExplode\tExplosionMissile\tCltSubMissile1\n\
+            burst_parent\t1\tnull\t69\t0\t10\t\t\tkid_exp\n\
+            kid_exp\t2\tnull\t1\t10\t6\t1\tspark\t\n\
+            spark\t3\t\t\t0\t8\t\t\t\n";
+        let vfx = json!({"entities": [{"name": "e0", "components": [{"type": "VfxDefinitionComponent", "filename": "data/hd/vfx/spark.particles"}]}]}).to_string().into_bytes();
+        let empty = json!({"entities": []}).to_string().into_bytes();
+        let files = BTreeMap::from([
+            (SKILLS_TXT.to_string(), skills.as_bytes().to_vec()),
+            (MISSILES_TXT.to_string(), missiles.as_bytes().to_vec()),
+            (
+                MISSILES_JSON.to_string(),
+                json!({"burst_parent": "null", "kid_exp": "null", "spark": "ent_spark"}).to_string().into_bytes(),
+            ),
+            ("data/hd/missiles/ent_spark.json".to_string(), vfx),
+            ("data/hd/missiles/null.json".to_string(), empty),
+        ]);
+        let read = |rel: &str| files.get(rel).cloned().ok_or_else(|| format!("{rel}: missing"));
+        let gp = super::super::plan(&read, 952, 1).unwrap();
+        let units = gp.spawn(&cast()).unwrap();
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].program, "data/hd/vfx/spark.particles");
     }
 }

@@ -258,6 +258,7 @@ pub(super) fn row_plan(read: Read, map: &Value, m: &BTreeMap<String, String>, ke
         subs: Vec::new(),
         caster: None,
         caster_withheld: None,
+        model_missile: false,
     })
 }
 
@@ -399,6 +400,7 @@ pub(super) fn fixed_unit(plan: &MissilePlan, anchor: [f32; 3], label: String) ->
         host_ints: Vec::new(),
         seed: None,
         policies: Vec::new(),
+        model_missile: false,
     }
 }
 

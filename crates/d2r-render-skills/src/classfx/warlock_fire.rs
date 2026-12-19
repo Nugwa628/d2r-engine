@@ -278,6 +278,7 @@ impl CastSkill for RingOfFireFx {
                 host_ints: Vec::new(),
                 seed: None,
                 policies: vec!["skills.txt 394 Ring of Fire radial ring (presentation only; server owns hits)".into()],
+                model_missile: false,
             });
 
             // Terminal ExplosionMissile (`ringoffireexplode`, AlwaysExplode=1) at end of flight.
@@ -303,6 +304,7 @@ impl CastSkill for RingOfFireFx {
                 host_ints: Vec::new(),
                 seed: None,
                 policies: Vec::new(),
+                model_missile: false,
             });
         }
         Some(Ok(units))
@@ -444,6 +446,7 @@ impl CastSkill for FlameWaveFx {
                 host_ints: Vec::new(),
                 seed: None,
                 policies: vec!["skills.txt 398 Flame Wave unveiling wall (presentation only; server owns hits)".into()],
+                model_missile: false,
             });
 
             if offset.unsigned_abs() % 2 == 0 {
@@ -472,6 +475,7 @@ impl CastSkill for FlameWaveFx {
                         host_ints: Vec::new(),
                         seed: None,
                         policies: Vec::new(),
+                        model_missile: false,
                     });
                 }
             }
@@ -546,6 +550,7 @@ impl CastSkill for ApocalypseFx {
             host_ints: Vec::new(),
             seed: None,
             policies: vec!["skills.txt 401 Apocalypse target pentagram (per-target crack eruptions arrive via S2C 0x11 overlay 296)".into()],
+            model_missile: false,
         };
         Some(Ok(vec![unit]))
     }
@@ -635,6 +640,7 @@ impl CastSkill for SigilRancorFx {
             host_ints: Vec::new(),
             seed: None,
             policies: vec!["skills.txt 396 Sigil Rancor placement (presentation only; server owns curse pulses)".into()],
+            model_missile: false,
         };
         Some(Ok(vec![unit]))
     }
@@ -718,6 +724,7 @@ impl CastSkill for BloodBoilFx {
                 host_ints: Vec::new(),
                 seed: None,
                 policies: vec!["skills.txt 380 Blood Boil detonation at summoned demons (presentation only; server owns damage)".into()],
+                model_missile: false,
             });
         }
         Some(Ok(units))

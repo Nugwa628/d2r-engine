@@ -1,6 +1,6 @@
 //! pCltDoFunc 1, 19, 5, 8, 20, 50, 6, 9, 4, 11, 52: the client missile do functions that fly, scatter or trail child missiles.
 use super::{missile_layers, straight_units, Bound, Ctx, GenericPlan, Launch, Layer, MissDo, PlanGuard, Registry, Row};
-use crate::map_particles::cast::{aim_q12, explosion_plan, hd_missile, int, q16_world, step_q16, stored_vel, MissilePlan, OrbTick, SPIRAL_FIRST_INDEX};
+use crate::map_particles::cast::{aim_q12, hd_missile, int, q16_world, step_q16, stored_vel, MissilePlan, OrbTick, SPIRAL_FIRST_INDEX};
 use crate::map_particles::castapi::chargedbolt::{world_cell, Seed, PATH_HIGH_SEED};
 use crate::map_particles::castapi::druid::cell_children;
 use crate::map_particles::castapi::meteor::MeteorFall;
@@ -66,18 +66,14 @@ pub(super) fn resolved(cx: &Ctx, row: &Row) -> Result<Row, String> {
     Ok(out)
 }
 
-/// The program of a sub-missile row: a flight when it has a velocity, else a standing unit; `None` without an HD effect.
+/// The program of a sub-missile row: a flight when it has a velocity, else a standing unit; `None` for dead-end null or unmapped rows.
 fn child_plan(cx: &Ctx, name: &str) -> Result<Option<MissilePlan>, String> {
-    if hd_missile(&cx.tables.map, name).is_none() {
-        return Ok(None);
+    let row = cx.tables.missile(name)?;
+    match super::create::child_row_plan(cx, row, None) {
+        Ok(plan) => Ok(plan),
+        Err(e) if hd_missile(&cx.tables.map, name).is_none() && e.contains(" has no entry for ") => Ok(None),
+        Err(e) => Err(e),
     }
-    let row = resolved(cx, cx.tables.missile(name)?)?;
-    let vel = int(&row, "Vel").unwrap_or(0) + cx.lvl as i32 * int(&row, "VelLev").unwrap_or(0) / 8;
-    if vel > 0 {
-        return cx.flight_plan(&row, 0).map(Some);
-    }
-    let own = row.get("Missile").cloned().unwrap_or_default();
-    explosion_plan(cx.read, &cx.tables.map, std::slice::from_ref(&row), &own, cx.id, cx.name).map(Some)
 }
 
 /// skills.txt fallbacks of the pCltDoFunc 50 interval (`calc4`) and aura range (`aurarangecalc`), each at least 1.
@@ -819,5 +815,73 @@ mod tests {
         let debris = named(&units, "debris");
         assert_eq!(debris.len(), 62, "calc4 = 2");
         assert!(debris.iter().all(|d| [0, 2].iter().all(|a| (d.anchor[*a] - 100.0).abs() <= 8.0 + 1e-3)), "aurarangecalc = 4");
+    }
+
+    #[test]
+    fn nested_srvdofunc15_and_cltdofunc19_chains_resolve_vfx_and_model_only() {
+        let _mm_lock = crate::map_particles::castapi::modelmissile::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let skills = "skill\t*Id\tsrvdofunc\tsrvmissile\n\
+            nested_vfx\t941\t\torb_outer_vfx\n\
+            nested_mdl\t942\t\torb_outer_mdl\n\
+            dead_wall\t943\t\twall_dead\n\
+            stub_orb\t944\t\torb_stub\n";
+        let missiles = "Missile\t*ID\tCelFile\tVel\tRange\tpSrvDoFunc\tSubMissile1\tpCltDoFunc\tCltParam1\tCltParam2\tCltSubMissile1\tCltSubMissile2\n\
+            spark\t1\t\t0\t12\t1\t\t\t\t\t\t\n\
+            sub_arrow\t2\t\t16\t12\t1\t\t1\t\t\t\t\n\
+            deadnull\t3\tnull\t0\t10\t1\t\t1\t\t\t\t\n\
+            deathstub\t4\t\t0\t10\t1\t\t1\t\t\t\t\n\
+            orb_inner_vfx\t5\tnull\t10\t4\t15\tspark\t19\t2\t4\tspark\t\n\
+            orb_outer_vfx\t6\tnull\t10\t4\t15\torb_inner_vfx\t19\t2\t4\torb_inner_vfx\t\n\
+            orb_inner_mdl\t7\tnull\t10\t4\t15\tsub_arrow\t19\t2\t4\tsub_arrow\t\n\
+            orb_outer_mdl\t8\tnull\t10\t4\t15\torb_inner_mdl\t19\t2\t4\torb_inner_mdl\t\n\
+            wall_dead\t9\t\t12\t12\t1\t\t6\t0\t0\tspark\tdeadnull\n\
+            orb_stub\t10\tnull\t10\t4\t1\t\t19\t2\t4\tdeathstub\t\n";
+        let arrow = json!({"entities": [{"name": "entity_vfx", "components": [{"type": "ModelDefinitionComponent", "filename": "data/hd/missiles/arrow/arrow.model"}]}]}).to_string().into_bytes();
+        let empty = json!({"entities": []}).to_string().into_bytes();
+        let files = BTreeMap::from([
+            (SKILLS_TXT.to_string(), skills.as_bytes().to_vec()),
+            (MISSILES_TXT.to_string(), missiles.as_bytes().to_vec()),
+            (
+                MISSILES_JSON.to_string(),
+                json!({
+                    "spark": "e_spark",
+                    "wall_dead": "e_wall",
+                    "sub_arrow": "arrow",
+                    "deadnull": "null",
+                    "deathstub": "death_sentry",
+                    "orb_inner_vfx": "null",
+                    "orb_outer_vfx": "null",
+                    "orb_inner_mdl": "null",
+                    "orb_outer_mdl": "null",
+                    "orb_stub": "null"
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            ("data/hd/missiles/e_spark.json".to_string(), entity("spark", &[])),
+            ("data/hd/missiles/e_wall.json".to_string(), entity("wall_dead", &[])),
+            ("data/hd/missiles/null.json".to_string(), empty.clone()),
+            ("data/hd/missiles/death_sentry.json".to_string(), empty),
+            ("data/hd/missiles/arrow.json".to_string(), arrow),
+            ("data/hd/missiles/arrow/arrow.model".to_string(), b"mdl".to_vec()),
+        ]);
+        let read = |rel: &str| files.get(rel).cloned().ok_or_else(|| format!("{rel}: missing"));
+
+        let gp_vfx = super::super::plan(&read, 941, 1).unwrap();
+        let vfx_units = gp_vfx.spawn(&cast()).unwrap();
+        assert_eq!(vfx_units.len(), 4);
+        assert!(vfx_units.iter().all(|u| u.is_visible() && u.program == "fx/spark"));
+
+        let gp_mdl = super::super::plan(&read, 942, 1).unwrap();
+        let mdl_units = gp_mdl.spawn(&cast()).unwrap();
+        assert_eq!(mdl_units.len(), 4);
+        assert!(mdl_units.iter().all(|u| u.model_missile && u.is_visible()));
+
+        let gp_wall = super::super::plan(&read, 943, 1).unwrap();
+        let wall_units = gp_wall.spawn(&cast()).unwrap();
+        assert!(wall_units.iter().all(EffectUnit::is_visible));
+        assert!(wall_units.iter().any(|u| u.program == "fx/spark"));
+
+        assert_eq!(super::super::plan(&read, 944, 1).unwrap_err(), "data/hd/missiles/death_sentry.json: no program");
     }
 }

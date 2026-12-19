@@ -328,6 +328,7 @@ impl Guided {
             host_ints: Vec::new(),
             seed: None,
             policies: Vec::new(),
+            model_missile: false,
         };
         ring_presentation::enqueue(ring_presentation::Presentation {
             skill: ID,

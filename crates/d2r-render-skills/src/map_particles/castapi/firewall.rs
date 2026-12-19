@@ -224,6 +224,7 @@ pub fn flame_plan(skill: u32, name: &str, t: &FireWallTables) -> MissilePlan {
         subs: Vec::new(),
         caster: None,
         caster_withheld: None,
+        model_missile: false,
     }
 }
 

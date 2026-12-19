@@ -611,6 +611,7 @@ pub fn caster_only_plan(read: Read, k: &CasterOnly) -> Result<MissilePlan, Strin
         subs: Vec::new(),
         caster: Some(caster),
         caster_withheld: None,
+        model_missile: false,
     })
 }
 

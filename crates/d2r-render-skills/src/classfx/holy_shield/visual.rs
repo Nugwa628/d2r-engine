@@ -309,6 +309,7 @@ impl ShieldPart {
             host_ints: vec![],
             seed: None,
             policies: vec![],
+            model_missile: false,
         };
         if let Ok(fx) = CastFx::equipment_fx(root, &stream.catalogue, unit) {
             self.attached = Some(Attached {

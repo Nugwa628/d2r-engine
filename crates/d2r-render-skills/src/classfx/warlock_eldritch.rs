@@ -226,6 +226,7 @@ fn sigil_spawn(
         host_ints: Vec::new(),
         seed: None,
         policies: vec![policy.into()],
+        model_missile: false,
     };
     Some(Ok(vec![unit]))
 }
@@ -352,6 +353,7 @@ impl CastSkill for EngorgeFx {
             policies: vec![
                 "skills.txt 379 Engorge corpse consumption and blood stream (presentation only; server owns demon buff and S2C 0x11 engorgecast 302)".into(),
             ],
+            model_missile: false,
         });
 
         let speed = plan.speed_world_per_s;
@@ -391,6 +393,7 @@ impl CastSkill for EngorgeFx {
                 host_ints: Vec::new(),
                 seed: None,
                 policies: Vec::new(),
+                model_missile: false,
             });
         }
         Some(Ok(units))
@@ -785,6 +788,7 @@ impl CastSkill for MiasmaChainsFx {
             policies: vec![
                 "skills.txt 399 Miasma Chains tethered beam and cloud (presentation only; server owns hits and damage)".into(),
             ],
+            model_missile: false,
         };
         let cloud_unit = EffectUnit {
             missile: None,
@@ -803,6 +807,7 @@ impl CastSkill for MiasmaChainsFx {
             host_ints: Vec::new(),
             seed: None,
             policies: Vec::new(),
+            model_missile: false,
         };
         if let Some(sound) = &cfg.maker_sound {
             push_hit(HitEvent {
@@ -931,6 +936,7 @@ impl CastSkill for AbyssFx {
             policies: vec![
                 "skills.txt 402 Abyss vortex and closing burst (presentation only; server owns pull and damage)".into(),
             ],
+            model_missile: false,
         };
         let explode = EffectUnit {
             missile: None,
@@ -952,6 +958,7 @@ impl CastSkill for AbyssFx {
             host_ints: Vec::new(),
             seed: None,
             policies: Vec::new(),
+            model_missile: false,
         };
         Some(Ok(vec![vortex, explode]))
     }

@@ -432,7 +432,7 @@ pub(crate) fn release_local(skill: u32, born: u64, anchor: [f32; 3], trace_cast:
             program: plan.program.clone(), anchor, delay_s: 0., life_s,
             offset: plan.offset, track: None, missile_frames: Some((plan.range_frames, CLASSIC_HZ)),
             motion: Arc::new(motion), running_for_life: true, hide_at_end: visual.hide_at_end, light: false,
-            label: format!("{label} travel {born}"), host_ints: Vec::new(), seed: None, policies: Vec::new(),
+            label: format!("{label} travel {born}"), host_ints: Vec::new(), seed: None, policies: Vec::new(), model_missile: false,
         }
     }).collect::<Vec<_>>();
     let count = units.len();
@@ -477,7 +477,7 @@ fn release_leap_dust(born: u64, anchor: [f32; 3], trace_cast: u64) -> Option<Loc
         missile: None,
         program: layer.program.clone(), anchor, delay_s: 0., life_s, offset: layer.offset, track: None, missile_frames: None,
         motion: Arc::new(Still), running_for_life: true, hide_at_end: layer.hard_kill_on_destroy, light: false,
-        label: format!("Leap dust {born}"), host_ints: Vec::new(), seed: None, policies: Vec::new(),
+        label: format!("Leap dust {born}"), host_ints: Vec::new(), seed: None, policies: Vec::new(), model_missile: false,
     };
     if !enqueue(Released { skill: LEAP, missile: LEAP_DUST, born, trace_cast, units: vec![unit], local: Some(release.0.clone()), cue: None }) {
         refused("release_queue");
@@ -506,7 +506,7 @@ pub fn release_other(skill: u32, born: u64, anchor: [f32; 3]) -> bool {
             missile: None,
             program: layer.program.clone(), anchor, delay_s: 0., life_s, offset: layer.offset, track: None, missile_frames: None,
             motion: Arc::new(Still), running_for_life: true, hide_at_end: layer.hard_kill_on_destroy, light: false,
-            label: format!("Other Leap dust {born}"), host_ints: Vec::new(), seed: None, policies: Vec::new(),
+            label: format!("Other Leap dust {born}"), host_ints: Vec::new(), seed: None, policies: Vec::new(), model_missile: false,
         };
         return enqueue(Released { skill: LEAP, missile: LEAP_DUST, born, trace_cast: 0, units: vec![unit], local: None, cue: None });
     }
@@ -541,7 +541,7 @@ pub fn release_other(skill: u32, born: u64, anchor: [f32; 3]) -> bool {
             program: plan.program.clone(), anchor, delay_s: 0., life_s,
             offset: plan.offset, track: None, missile_frames: Some((plan.range_frames, CLASSIC_HZ)),
             motion: Arc::new(motion), running_for_life: true, hide_at_end: visual.hide_at_end, light: false,
-            label: format!("Other {label} travel {born}"), host_ints: Vec::new(), seed: None, policies: Vec::new(),
+            label: format!("Other {label} travel {born}"), host_ints: Vec::new(), seed: None, policies: Vec::new(), model_missile: false,
         }
     }).collect::<Vec<_>>();
     enqueue(Released { skill, missile: missile_name, born, trace_cast: 0, units, local: None, cue: None })
@@ -710,7 +710,7 @@ pub(super) fn release(born: u64, anchor: [f32; 3], dirs: &[[f32; 3]], range: i32
             program: visual.plan.program.clone(), anchor, delay_s: 0., life_s,
             offset: visual.plan.offset, track: None, missile_frames: Some((range as f32, CLASSIC_HZ)),
             motion: ray.clone(), running_for_life: true, hide_at_end: true, light: false,
-            label: format!("{SKILL} travel {born}"), host_ints: Vec::new(), seed: None, policies: Vec::new(),
+            label: format!("{SKILL} travel {born}"), host_ints: Vec::new(), seed: None, policies: Vec::new(), model_missile: false,
         });
         rays.push(ray);
     }

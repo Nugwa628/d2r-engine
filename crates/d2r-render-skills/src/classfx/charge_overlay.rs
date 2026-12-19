@@ -237,6 +237,7 @@ impl CastTicker for Carrier {
                         } else {
                             Vec::new()
                         },
+                        model_missile: false,
                     });
                 }
             }

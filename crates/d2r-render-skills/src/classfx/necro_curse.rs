@@ -186,6 +186,7 @@ fn unit(plan: &MissilePlan, at: [f32; 3], delay: f32) -> EffectUnit {
         host_ints: Vec::new(),
         seed: None,
         policies: Vec::new(),
+        model_missile: false,
     }
 }
 

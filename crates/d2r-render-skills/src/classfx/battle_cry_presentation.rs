@@ -125,7 +125,7 @@ pub(super) fn state(id: UnitId, at: [f32; 3], facing: f32, state: MonsterCurse) 
         offset: layer.offset, track: None, missile_frames: None,
         motion: Arc::new(CurseMotion::new(id, at, facing, state)),
         running_for_life: true, hide_at_end: layer.hard_kill_on_destroy, light: false,
-        label: format!("{SKILL} state on {id}"), host_ints: Vec::new(), seed: None, policies: Vec::new(),
+        label: format!("{SKILL} state on {id}"), host_ints: Vec::new(), seed: None, policies: Vec::new(), model_missile: false,
     }] });
 }
 

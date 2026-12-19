@@ -103,6 +103,7 @@ pub(crate) fn cast_unit(plan: &MissilePlan, origin: [f32; 3], dir: [f32; 3]) -> 
         host_ints: Vec::new(),
         seed: None,
         policies: vec!["Bone Spear cltstfunc 19: installed bonecast start flash".into()],
+        model_missile: false,
     })
 }
 
@@ -302,6 +303,7 @@ mod tests {
             caster: None,
             caster_withheld: None,
             subs: Vec::new(),
+            model_missile: false,
         };
         assert!(cast_unit(&plan, [10., 0., 20.], [1., 0., 0.]).is_none());
         let mut bonecast = plan.clone();

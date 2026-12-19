@@ -127,22 +127,11 @@ fn row_vel(cx: &Ctx, row: &Row) -> i32 {
     int(row, "Vel").unwrap_or(0) + cx.lvl as i32 * int(row, "VelLev").unwrap_or(0) / 8
 }
 
-fn layers_have_program(layers: &[Bound]) -> bool {
-    layers.iter().any(|b| {
-        let l = b.parts().1;
-        l.plans.iter().any(|p| !p.program.is_empty()) || layers_have_program(&l.children)
-    })
-}
-
 /// Add the plan of `name` and its pCltDoFunc / pCltHitFunc layers; returns the plan index.
 fn add_missile(cx: &Ctx, layer: &mut Layer, name: &str) -> Result<usize, String> {
     let row = cx.tables.missile(name)?;
     let plan = super::create::row_plan_for_generic(cx, row, Creation::Single, 0)?;
-    let kids = missile_layers(cx, name)?;
-    if plan.program.is_empty() && !layers_have_program(&kids) {
-        return Err(format!("data/hd/missiles/{}.json: no program", plan.entity));
-    }
-    layer.children.extend(kids);
+    layer.children.extend(missile_layers(cx, name)?);
     layer.plans.push(plan);
     Ok(layer.plans.len() - 1)
 }
@@ -205,7 +194,7 @@ impl Kind {
                 let passes = if cfg.count > 1 { 2 } else { 1 };
                 for param in ["Param1", "Param2"].into_iter().take(passes) {
                     let vel = int(row, param).filter(|p| *p > 0).map_or(base, override_vel);
-                    layer.plans.push(cx.flight_plan(row, vel - base)?);
+                    layer.plans.push(super::create::row_plan_for_generic(cx, row, Creation::Single, vel - base)?);
                     cfg.rings.push(layer.plans.len() - 1);
                 }
                 layer.children.extend(missile_layers(cx, name)?);
@@ -849,5 +838,35 @@ mod tests {
         let b113 = super::super::plan(&read, 817, 1).unwrap().spawn(&c).unwrap();
         assert_eq!(b113.len(), 1);
         assert_eq!((b113[0].anchor, b113[0].motion.path(0.2).1, b113[0].program.as_str()), (c.origin, c.facing, "fx/bolt.particles"));
+    }
+
+    #[test]
+    fn cltdo_b_allows_multi_hop_always_explode_carrier_and_rejects_orphan_null() {
+        let skills = "skill\t*Id\tsrvdofunc\tcltdofunc\tcltmissilea\n\
+            hop_exp\t818\t8\t29\thop_a\n\
+            dead_null\t819\t8\t29\tdead_a\n";
+        let missiles = "Missile\t*ID\tCelFile\tVel\tRange\tpCltDoFunc\tpCltHitFunc\tCltHitSubMissile1\tAlwaysExplode\tExplosionMissile\n\
+            hop_a\t1\tnull\t10\t4\t1\t3\thop_b\t\t\n\
+            hop_b\t2\tnull\t10\t4\t1\t\t\t1\tburst\n\
+            dead_a\t3\tnull\t10\t4\t1\t3\t\t\t\n\
+            burst\t4\t\t0\t12\t\t\t\t\t\n";
+        let vfx = json!({"entities": [{"name": "entity_root", "components": [{"type": "VfxDefinitionComponent", "filename": "fx/burst.particles"}]}]}).to_string().into_bytes();
+        let empty = json!({"entities": []}).to_string().into_bytes();
+        let files = BTreeMap::from([
+            (SKILLS_TXT.to_string(), skills.as_bytes().to_vec()),
+            (MISSILES_TXT.to_string(), missiles.as_bytes().to_vec()),
+            (
+                MISSILES_JSON.to_string(),
+                json!({"hop_a": "null", "hop_b": "null", "dead_a": "null", "burst": "ent_burst"}).to_string().into_bytes(),
+            ),
+            ("data/hd/missiles/ent_burst.json".to_string(), vfx),
+            ("data/hd/missiles/null.json".to_string(), empty),
+        ]);
+        let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
+        let gp = super::super::plan(&read, 818, 1).unwrap();
+        let units = gp.spawn(&cast()).unwrap();
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].program, "fx/burst.particles");
+        assert_eq!(super::super::plan(&read, 819, 1).unwrap_err(), "data/hd/missiles/null.json: no program");
     }
 }

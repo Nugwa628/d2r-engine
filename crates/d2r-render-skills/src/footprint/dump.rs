@@ -188,6 +188,7 @@ fn footprint_records_lit_check() {
         host_ints: Vec::new(),
         seed: Some(d2r_particles::pvm::set::root_word_policy(key, 1)),
         policies: Vec::new(),
+        model_missile: false,
     };
     let view = crate::map_terrain::OriginalCamera::gameplay(unit.anchor).unwrap().view;
     let mut cast = cast::CastFx::equipment_fx(&root, &catalogue, unit).unwrap();

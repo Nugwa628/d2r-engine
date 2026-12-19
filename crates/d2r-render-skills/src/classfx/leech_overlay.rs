@@ -93,6 +93,7 @@ pub(super) fn on_hit(caster: [f32; 3], life_leech: i32, mana_leech: i32, clock: 
         host_ints: Vec::new(),
         seed: None,
         policies: vec!["SUNITDMG leech overlay on the attacker (D2MOO SUnitDmg.cpp, legacy code reconstruction); classic overlay clock life; follows the avatar root (HYPOTHESIS)".into()],
+        model_missile: false,
     };
     let name = NAMES[slot].1;
     ring_presentation::enqueue(Presentation { skill: NAMES[slot].0, name, missile: None, event: name, clock, target: None, units: vec![unit] });

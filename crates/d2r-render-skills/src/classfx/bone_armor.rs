@@ -190,7 +190,7 @@ fn present(overlay: &CasterPlan, generation: u64, at: [f32; 3], now: f64) {
         program: overlay.program.clone(), anchor: at, delay_s: 0., life_s: f32::INFINITY,
         offset: overlay.offset, track: None, missile_frames: None, motion: Arc::new(motion),
         running_for_life: true, hide_at_end: overlay.hard_kill_on_destroy, light: false,
-        label: SKILL.into(), host_ints: Vec::new(), seed: None, policies: Vec::new(),
+        label: SKILL.into(), host_ints: Vec::new(), seed: None, policies: Vec::new(), model_missile: false,
     };
     ring_presentation::enqueue(Presentation {
         skill: ID, name: SKILL, missile: None, event: "bone armor state", clock: (now * f64::from(CLASSIC_HZ)) as u64,

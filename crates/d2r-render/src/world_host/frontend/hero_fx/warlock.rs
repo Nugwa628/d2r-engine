@@ -373,6 +373,7 @@ impl Attachments {
             host_ints: vec![(WEAPON_STATE_ATTR.into(), 0.0, weapon_state)],
             seed: None,
             policies: vec![],
+            model_missile: false,
         };
         let release = Release {
             time: 0.,

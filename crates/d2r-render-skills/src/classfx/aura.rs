@@ -164,6 +164,7 @@ impl AuraPlan {
                 host_ints: Vec::new(),
                 seed: None,
                 policies: vec![self.summary()],
+                model_missile: false,
             };
             cast::entity_units(std::slice::from_ref(&o.vfx), base, None)
         }).collect()

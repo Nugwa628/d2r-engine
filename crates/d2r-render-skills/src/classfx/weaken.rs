@@ -458,7 +458,7 @@ fn present(source: &Source, id: UnitId, at: [f32; 3], facing: f32, state: Monste
         track: None, missile_frames: None,
         motion: if running { motion.clone() } else { Arc::new(crate::map_particles::castapi::state::FollowUnit::new(id, at, facing)) },
         running_for_life: true, hide_at_end: layer.hard_kill_on_destroy, light: false,
-        label: format!("{} {label} on {id}", curse.name), host_ints: Vec::new(), seed: None, policies: Vec::new(),
+        label: format!("{} {label} on {id}", curse.name), host_ints: Vec::new(), seed: None, policies: Vec::new(), model_missile: false,
     };
     let mut units = vec![build(&source.target, (state.expire - state.began) as f32 / CLASSIC_HZ, true, "state")];
     if let Some(application) = &source.application {

@@ -128,6 +128,7 @@ pub(crate) fn plans(
                     subs: Vec::new(),
                     caster: None,
                     caster_withheld: None,
+                    model_missile: false,
                 })
             })();
             out.push((key, plan));
@@ -230,6 +231,7 @@ impl Hit {
             host_ints: Vec::new(),
             seed: None,
             policies: Vec::new(),
+            model_missile: false,
         })
     }
 }

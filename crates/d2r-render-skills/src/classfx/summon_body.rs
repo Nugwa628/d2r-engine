@@ -116,6 +116,7 @@ pub fn publish(summons: Vec<Summon>) {
             host_ints: Vec::new(),
             seed: None,
             policies: vec!["summon unit definition VfxDefinitionComponent on its target bone (SOURCE entity); bone world x entity local, running while the summon lives (HYPOTHESIS)".into()],
+            model_missile: false,
         };
         ring_presentation::enqueue(Presentation { skill: key(s.skill), name: "summon body", missile: None, event: "summon body", clock: (born * 25.0) as u64, target: None, units: vec![unit] });
     }

@@ -187,10 +187,9 @@ fn classify(err: &str) -> Outcome {
         }
     }
     // Known gaps of the viewer's preview formulas and plans, parked with their cause until a lane owns them.
-    const PARKED: [(&str, &str); 4] = [
+    const PARKED: [(&str, &str); 3] = [
         ("formula keyword \"stat\" not ported", "formula reads the casting unit's stats (no unit in the viewer)"),
         ("formula keyword \"clc2\" not ported", "formula keyword clc2 has no known meaning"),
-        ("pSrvDoFunc Some(15) not ported (only 1)", "a frozen-orb chain nested in a frozen-orb sub-missile"),
         (" has no Range", "the row declares no Range (a zero lifetime)"),
     ];
     if let Some((_, why)) = PARKED.iter().find(|(m, _)| err.contains(m)) {
@@ -254,7 +253,7 @@ fn every_mod_missile_skill_is_ported_or_accounted_for() {
             continue;
         }
         match plan(&read, id, 1) {
-            Ok(p) if p.has_visible_program() => {
+            Ok(p) if p.has_visible_presentation() => {
                 ported += 1;
                 *by_class.entry(row.get("charclass").filter(|c| !c.is_empty()).cloned().unwrap_or_else(|| "none".into())).or_default() += 1;
             }

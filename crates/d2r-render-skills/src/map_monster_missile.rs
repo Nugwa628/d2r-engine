@@ -1793,6 +1793,7 @@ mod draw {
             subs,
             caster: None,
             caster_withheld: None,
+            model_missile: false,
         })
     }
 
@@ -1829,6 +1830,7 @@ mod draw {
                     subs: vec![],
                     caster: None,
                     caster_withheld: None,
+                    model_missile: false,
                 })
             })
         } else {

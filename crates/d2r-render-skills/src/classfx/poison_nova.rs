@@ -156,6 +156,7 @@ pub(super) fn connected_units(
             host_ints: Vec::new(),
             seed: None,
             policies: Vec::new(),
+            model_missile: false,
         });
     }
     if source.travel_sound {

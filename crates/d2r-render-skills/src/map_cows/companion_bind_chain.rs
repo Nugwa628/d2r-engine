@@ -226,6 +226,7 @@ impl Live {
             host_ints: vec![],
             seed: None,
             policies: vec![],
+            model_missile: false,
         })
     }
 }

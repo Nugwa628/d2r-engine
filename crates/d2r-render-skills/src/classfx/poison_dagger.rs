@@ -469,6 +469,7 @@ impl Strike {
             host_ints: Vec::new(),
             seed: None,
             policies: Vec::new(),
+            model_missile: false,
         };
         Ok((
             outcome,

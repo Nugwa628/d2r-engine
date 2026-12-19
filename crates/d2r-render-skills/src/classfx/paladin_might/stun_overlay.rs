@@ -203,6 +203,7 @@ pub(super) fn take_units() -> Vec<EffectUnit> {
                 host_ints: Vec::new(),
                 seed: None,
                 policies: vec![],
+                model_missile: false,
             });
             true
         });

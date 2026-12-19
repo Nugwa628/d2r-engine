@@ -271,6 +271,7 @@ pub(crate) fn units(plan: &MissilePlan, t: &ThrowLaunch, now: f64) -> Result<Vec
             host_ints: Vec::new(),
             seed: None,
             policies: vec![flight_policy.clone()],
+            model_missile: false,
         };
         if std::env::var("D2R_CAST_TRACK").as_deref() != Ok("0") {
             u.track = p.track_transition.filter(|&x| x > 0.).zip(t.release_rel);
@@ -315,6 +316,7 @@ pub(crate) fn units(plan: &MissilePlan, t: &ThrowLaunch, now: f64) -> Result<Vec
             host_ints: Vec::new(),
             seed: None,
             policies: if k == 0 { vec![format!("Throw range end (client hit dispatcher at the Range, AlwaysExplode EMULATED): pCltHitFunc {:?} sub-missiles {:?} then ExplosionMissile {:?}, each at the end point {:.3} s after the creation (placement pattern of client hit function {:?} UNRESOLVED); HitSound {:?} -> sound", h.client_hit_func, h.client_hit_sub_missiles.iter().map(|s| &s.name).collect::<Vec<_>>(), h.explosion.as_ref().map(|x| &x.name), life_s, h.client_hit_func, h.hit_sound)] } else { Vec::new() },
+            model_missile: false,
         });
     }
     println!(

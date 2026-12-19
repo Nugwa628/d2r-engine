@@ -169,6 +169,7 @@ impl Pillars {
             host_ints: vec![],
             seed: None,
             policies: vec![],
+            model_missile: false,
         };
         let release = Release {
             time: 0.,

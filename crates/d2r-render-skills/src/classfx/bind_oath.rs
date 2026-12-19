@@ -110,6 +110,7 @@ pub(crate) fn consume_unit(plan: &MissilePlan, cast: &CastInput) -> Result<Effec
         host_ints: Vec::new(),
         seed: None,
         policies: Vec::new(),
+        model_missile: false,
     })
 }
 

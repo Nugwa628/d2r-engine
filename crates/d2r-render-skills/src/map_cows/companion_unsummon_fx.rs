@@ -105,7 +105,7 @@ pub(crate) fn frame(s: &mut crate::map_particles::ParticleStreamer, root: &Path)
             motion: Arc::new(Fixed { dir: [facing.cos(), 0.0, facing.sin()] }),
             running_for_life: false, hide_at_end: effect.hard_kill, light: false,
             label: format!("companion death hit overlay {id}"), host_ints: Vec::new(), seed: None,
-            policies: Vec::new(),
+            policies: Vec::new(), model_missile: false,
         };
         match CastFx::equipment_fx(root, &s.catalogue, unit) {
             Ok(fx) => {

@@ -380,6 +380,7 @@ fn plan_row_icase(read: Read, map: &Value, m: &BTreeMap<String, String>, skill: 
         subs: Vec::new(),
         caster: None,
         caster_withheld: None,
+        model_missile: false,
     })
 }
 
@@ -499,6 +500,7 @@ fn monster_plan_row(read: Read, map: &Value, m: &BTreeMap<String, String>, key: 
         subs: Vec::new(),
         caster: None,
         caster_withheld: None,
+        model_missile: false,
     })
 }
 
@@ -727,6 +729,7 @@ fn monster_straight_unit(plan: &MissilePlan, origin: [f32; 3], dir: [f32; 3], de
         host_ints: Vec::new(),
         seed: None,
         policies: Vec::new(),
+        model_missile: false,
     }
 }
 
@@ -927,6 +930,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                             host_ints: Vec::new(),
                                             seed: None,
                                             policies: Vec::new(),
+                                            model_missile: false,
                                         });
                                     }
                                 }
@@ -969,6 +973,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                     host_ints: Vec::new(),
                                     seed: None,
                                     policies: Vec::new(),
+                                    model_missile: false,
                                 });
                             }
                         }
@@ -1152,6 +1157,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                         host_ints: Vec::new(),
                                         seed: None,
                                         policies: Vec::new(),
+                                        model_missile: false,
                                     });
                                 }
                                 for (k, pos_q16) in super::diabwall::children(&m) {
@@ -1177,6 +1183,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                         host_ints: Vec::new(),
                                         seed: None,
                                         policies: Vec::new(),
+                                        model_missile: false,
                                     });
                                 }
                             }
@@ -1217,6 +1224,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                     host_ints: Vec::new(),
                                     seed: None,
                                     policies: Vec::new(),
+                                    model_missile: false,
                                 });
                                 if let Some(ep) = &exp_plan {
                                     units.push(EffectUnit {
@@ -1236,6 +1244,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                         host_ints: Vec::new(),
                                         seed: None,
                                         policies: Vec::new(),
+                                        model_missile: false,
                                     });
                                 }
                                 if let Some(fp) = &fire_plan {
@@ -1256,6 +1265,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                         host_ints: Vec::new(),
                                         seed: None,
                                         policies: Vec::new(),
+                                        model_missile: false,
                                     });
                                 }
                             }
@@ -1281,6 +1291,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 host_ints: Vec::new(),
                                 seed: None,
                                 policies: Vec::new(),
+                                model_missile: false,
                             });
                             // Nihlathak Corpse Explosion (351, srvdofunc 55): also emit `cltmissileb` (`explodingarrowexp`
                             // with `"Corpse Explosion"` skill filter) alongside `corpseexplosion` guts.
@@ -1305,6 +1316,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                         host_ints: Vec::new(),
                                         seed: None,
                                         policies: Vec::new(),
+                                        model_missile: false,
                                     });
                                 }
                             }
@@ -1330,6 +1342,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                         host_ints: Vec::new(),
                                         seed: None,
                                         policies: Vec::new(),
+                                        model_missile: false,
                                     });
                                 }
                             }
@@ -1353,6 +1366,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 host_ints: Vec::new(),
                                 seed: None,
                                 policies: Vec::new(),
+                                model_missile: false,
                             });
                             if let Some(MonsterMissileSpec::Particle(lp)) = resolve_monster_missile(read, &tables, "baal taunt lightning trail", "Baal Taunt", 1.0) {
                                 units.push(EffectUnit {
@@ -1372,6 +1386,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                     host_ints: Vec::new(),
                                     seed: None,
                                     policies: Vec::new(),
+                                    model_missile: false,
                                 });
                             }
                         }
@@ -1412,6 +1427,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                     host_ints: Vec::new(),
                                     seed: None,
                                     policies: Vec::new(),
+                                    model_missile: false,
                                 });
                                 if let Some(ep) = &exp_plan {
                                     units.push(EffectUnit {
@@ -1431,6 +1447,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                         host_ints: Vec::new(),
                                         seed: None,
                                         policies: Vec::new(),
+                                        model_missile: false,
                                     });
                                 }
                             }
@@ -1455,6 +1472,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 host_ints: Vec::new(),
                                 seed: None,
                                 policies: Vec::new(),
+                                model_missile: false,
                             });
                             if let Some(MonsterMissileSpec::Particle(drop_plan)) = resolve_monster_missile(read, &tables, "vampiremeteor", &sk.name, 1.0) {
                                 units.push(EffectUnit {
@@ -1474,6 +1492,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                     host_ints: Vec::new(),
                                     seed: None,
                                     policies: Vec::new(),
+                                    model_missile: false,
                                 });
                             }
                         }
@@ -1497,6 +1516,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 host_ints: Vec::new(),
                                 seed: None,
                                 policies: Vec::new(),
+                                model_missile: false,
                             });
                         }
                         // All other straight-flight monster skill projectiles (ShamanFire 160/355, UnHolyBolt 157/354,
@@ -1546,6 +1566,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                         host_ints: Vec::new(),
                                         seed: None,
                                         policies: Vec::new(),
+                                        model_missile: false,
                                     });
                                 }
                             }
@@ -1754,6 +1775,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
                         policies: if n == 0 { policies.clone() } else { Vec::new() },
                         host_ints: Vec::new(),
                         seed: Some(n as u32 + 1),
+                        model_missile: false,
                     }
                 })
                 .collect()
@@ -1780,6 +1802,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
                 host_ints: Vec::new(),
                 seed: None,
                 policies: Vec::new(),
+                model_missile: false,
             }]
         }
         TrapPlan::Wake { maker, wave } => {
@@ -1806,6 +1829,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
                 host_ints: Vec::new(),
                 seed: None,
                 policies: Vec::new(),
+                model_missile: false,
             }];
             let step_world = maker.speed_world_per_s / CLASSIC_HZ;
             let mut last_cell = world_cell(origin);
@@ -1838,6 +1862,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
                             host_ints: Vec::new(),
                             seed: None,
                             policies: Vec::new(),
+                            model_missile: false,
                         });
                     }
                 }
@@ -1874,6 +1899,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
                     host_ints: Vec::new(),
                     seed: None,
                     policies: Vec::new(),
+                    model_missile: false,
                 });
                 tick += step;
                 burst_idx += 1;
@@ -1899,6 +1925,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
                 host_ints: Vec::new(),
                 seed: None,
                 policies: Vec::new(),
+                model_missile: false,
             }];
             if let Some(bp) = blast {
                 let blast_s = (bp.range_frames / CLASSIC_HZ).max(0.45);
@@ -1919,6 +1946,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
                     host_ints: Vec::new(),
                     seed: None,
                     policies: Vec::new(),
+                    model_missile: false,
                 });
             }
             units
@@ -1948,6 +1976,7 @@ pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) ->
                 host_ints: Vec::new(),
                 seed: None,
                 policies: Vec::new(),
+                model_missile: false,
             }]
         }
     }
@@ -2091,6 +2120,7 @@ pub fn trap_frame(s: &mut super::super::ParticleStreamer, root_path: &std::path:
                     host_ints: Vec::new(),
                     seed: None,
                     policies: Vec::new(),
+                    model_missile: false,
                 }]
             }
             _ => {

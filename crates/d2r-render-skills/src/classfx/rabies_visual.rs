@@ -146,6 +146,7 @@ impl CastTicker for CarrierTicker {
                 host_ints: Vec::new(),
                 seed: None,
                 policies: vec!["Installed Rabies overlay1 on the living carrier's root with its HD entity offset. Hard removal when the carrier dies or its original deadline expires. The installed carrier and contagion missile rows have no HD entity.".into()],
+                model_missile: false,
             });
         }
         TickOut { units, done: !active && ctx.t_s > ctx.cast.clip_s }

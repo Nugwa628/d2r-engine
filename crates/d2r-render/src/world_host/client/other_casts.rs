@@ -24,7 +24,7 @@
 
 use crate::map_avatar::{AvatarId, PendingCast};
 use crate::map_particles::cast::{attach_other, release_due_other, set_other_roots, Caster, CastFx, Release};
-use crate::map_particles::castapi::{self, CastInput, GenericCast, Presenter};
+use crate::map_particles::castapi::{self, modelmissile, CastInput, EffectUnit, GenericCast, Presenter};
 use crate::map_particles::ParticleStreamer;
 use crate::world_frame::{OtherPlayer, OtherPlayerPose};
 use std::collections::BTreeMap;
@@ -57,22 +57,60 @@ pub fn cast_input(origin: [f32; 3], target: [f32; 3], clip: &str, clip_s: f32, r
     CastInput { origin, target, facing, release, release_rel: None, clip: clip.into(), clip_s, caster: None, grid: castapi::collision() }
 }
 
-/// Every unit of one generic cast (the cast's units and their range-end contacts) as a live instance of its catalogue program;
+/// Every unit of one generic cast (the cast's units and their range-end contacts) as a live particle instance or queued model missile;
 /// all of them start or none do. Returns the unit count.
 pub fn start_generic(streamer: &mut ParticleStreamer, root: &std::path::Path, cast: &GenericCast, input: &CastInput) -> Result<usize, String> {
     let mut units = cast.spawn(input)?;
     let contacts = cast.ground_hits(input, &units)?;
     units.extend(contacts);
+    start_generic_units(streamer, root, units)
+}
+
+fn start_generic_units(streamer: &mut ParticleStreamer, root: &std::path::Path, units: Vec<EffectUnit>) -> Result<usize, String> {
     if units.is_empty() {
         return Err("the presenter spawned no unit".into());
     }
     let total = units.len();
-    let mut started = Vec::with_capacity(total);
+    let mut particle_units = Vec::new();
+    let mut model_units = Vec::new();
     for unit in units {
+        if !unit.is_visible() {
+            return Err(format!("unit {:?} has neither a particle program nor a model missile", unit.label));
+        }
+        if !unit.program.is_empty() {
+            particle_units.push(unit);
+        } else {
+            model_units.push(unit);
+        }
+    }
+    let mut verified_models = Vec::with_capacity(model_units.len());
+    if !model_units.is_empty() {
+        if !modelmissile::modelmissile_on() {
+            return Err(format!("model missiles off ({}=0)", modelmissile::OFF_ENV_MODELMISSILE));
+        }
+        for unit in model_units {
+            let missile = unit
+                .missile
+                .as_deref()
+                .filter(|m| !m.is_empty())
+                .ok_or_else(|| format!("model missile unit {:?} has no missile row", unit.label))?
+                .to_owned();
+            if !modelmissile::is_registered(&missile) {
+                return Err(format!("model missile {missile} is not registered"));
+            }
+            verified_models.push((missile, unit));
+        }
+    }
+    let mut started = Vec::with_capacity(particle_units.len());
+    for unit in particle_units {
         let program = unit.program.clone();
         started.push(CastFx::equipment_fx(root, &streamer.catalogue, unit).map_err(|e| format!("{program}: {e}"))?);
     }
     streamer.casts.extend(started);
+    for (missile, unit) in verified_models {
+        let queued = modelmissile::queue_motion_launch(&missile, unit.anchor, unit.motion, unit.life_s, unit.delay_s);
+        debug_assert!(queued, "validated model missile {missile} failed to queue");
+    }
     Ok(total)
 }
 
@@ -374,5 +412,107 @@ impl OtherCasts {
         Some(format!("local shaped hero {id}: skill {skill} effect from {origin:?} to {target:?} (clip {clip} {clip_s:.3} s)"))
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::map_particles::castapi::Straight;
+    use crate::map_particles::Catalogue;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    static MODEL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn empty_streamer() -> ParticleStreamer {
+        ParticleStreamer::new(Arc::new(Catalogue { effects: BTreeMap::new() }), BTreeMap::new()).unwrap()
+    }
+
+    fn test_unit(program: &str, missile: Option<&str>, model_missile: bool) -> EffectUnit {
+        EffectUnit {
+            program: program.into(),
+            anchor: [1.0, 0.0, 2.0],
+            delay_s: 0.0,
+            life_s: 1.0,
+            offset: [0.0; 3],
+            track: None,
+            missile_frames: Some((25.0, 25.0)),
+            motion: Arc::new(Straight { dir: [0.0, 0.0, 1.0], speed: 10.0, range_s: 1.0 }),
+            running_for_life: false,
+            hide_at_end: false,
+            light: false,
+            label: "test_unit".into(),
+            host_ints: Vec::new(),
+            seed: None,
+            policies: Vec::new(),
+            missile: missile.map(str::to_owned),
+            model_missile,
+        }
+    }
+
+    fn register_test_model(missile: &str) {
+        modelmissile::add_thrown_rows(vec![modelmissile::ModelRow {
+            missile: missile.into(),
+            entity: "test_bolt".into(),
+            model: "data/hd/missiles/test_bolt/test_bolt_lod0.model".into(),
+            position: [0.0, 5.0, 0.0],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+            root_override: [0.0, 0.0, 0.0, 1.0],
+            do_not_inherit_rotation: false,
+            vel: 16,
+            range: 25,
+        }]);
+    }
+
+    #[test]
+    fn start_generic_units_routes_pure_model_missiles_and_checks_atomically() {
+        let _guard = MODEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = modelmissile::drain_queued();
+        let mut streamer = empty_streamer();
+        let root = Path::new(".");
+
+        let err = start_generic_units(&mut streamer, root, Vec::new()).unwrap_err();
+        assert!(err.contains("no unit"), "{err}");
+
+        let err = start_generic_units(&mut streamer, root, vec![test_unit("", Some("any"), false)]).unwrap_err();
+        assert!(err.contains("neither a particle program nor a model missile"), "{err}");
+        assert_eq!(modelmissile::drain_queued(), 0);
+
+        let err = start_generic_units(&mut streamer, root, vec![test_unit("", None, true)]).unwrap_err();
+        assert!(err.contains("no missile row"), "{err}");
+        assert_eq!(modelmissile::drain_queued(), 0);
+
+        let err = start_generic_units(&mut streamer, root, vec![test_unit("", Some("generic_unregistered_bolt"), true)]).unwrap_err();
+        assert!(err.contains("not registered"), "{err}");
+        assert_eq!(modelmissile::drain_queued(), 0);
+
+        register_test_model("generic_registered_bolt");
+        let count = start_generic_units(
+            &mut streamer,
+            root,
+            vec![
+                test_unit("", Some("generic_registered_bolt"), true),
+                test_unit("", Some("GENERIC_REGISTERED_BOLT"), true),
+            ],
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+        assert!(streamer.casts.is_empty());
+        assert_eq!(modelmissile::drain_queued(), 2);
+
+        let err = start_generic_units(
+            &mut streamer,
+            root,
+            vec![
+                test_unit("", Some("generic_registered_bolt"), true),
+                test_unit("missing/test.particles", Some("missing_fx"), false),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.contains("missing/test.particles"), "{err}");
+        assert!(streamer.casts.is_empty());
+        assert_eq!(modelmissile::drain_queued(), 0);
+    }
 }
 

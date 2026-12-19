@@ -110,6 +110,7 @@ fn ground_plan(read: Read, map: &serde_json::Value, rows: &[BTreeMap<String, Str
         subs: Vec::new(),
         caster: None,
         caster_withheld: None,
+        model_missile: false,
     })
 }
 

@@ -243,6 +243,7 @@ impl CastSkill for Teeth {
                 host_ints: Vec::new(),
                 seed: None,
                 policies: vec!["Teeth cltstfunc 19: installed bonecast start flash".into()],
+                model_missile: false,
             });
             Ok(units)
         })())

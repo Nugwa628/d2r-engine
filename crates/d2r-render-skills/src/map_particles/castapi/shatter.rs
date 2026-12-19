@@ -292,6 +292,7 @@ pub fn shatter_unit(plan: &MissilePlan, s: &Shatter) -> EffectUnit {
         host_ints: Vec::new(),
         seed: None,
         policies: s.policies.clone(),
+        model_missile: false,
     }
 }
 

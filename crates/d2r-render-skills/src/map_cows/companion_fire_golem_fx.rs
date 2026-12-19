@@ -214,6 +214,7 @@ pub(super) fn frame(streamer: &mut crate::map_particles::ParticleStreamer, root:
             host_ints: Vec::new(),
             policies: Vec::new(),
             seed: None,
+            model_missile: false,
         };
         match CastFx::equipment_fx(root, &streamer.catalogue, unit) {
             Ok(running) => streamer.casts.push(running),

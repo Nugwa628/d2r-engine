@@ -286,6 +286,7 @@ fn program_plan(name: &str, program: &str, offset: [f32; 3], range_frames: f32, 
         subs: Vec::new(),
         caster: None,
         caster_withheld: None,
+        model_missile: false,
     }
 }
 
@@ -925,6 +926,7 @@ pub fn shot_unit(plan: &MissilePlan, from: [f32; 3], dir: [f32; 3], rel: [f32; 3
         policies: Vec::new(),
         host_ints: Vec::new(),
         seed: None,
+        model_missile: false,
     }
 }
 
@@ -1168,6 +1170,7 @@ fn spawn(plan: &MissilePlan, cast: &CastInput) -> std::result::Result<Vec<Effect
             policies: Vec::new(),
             host_ints: Vec::new(),
             seed: None,
+            model_missile: false,
         };
         for a in &sp.attachments {
             let Some(bone) = bone_of(&set, &a.bone) else {
@@ -1225,6 +1228,7 @@ fn spawn(plan: &MissilePlan, cast: &CastInput) -> std::result::Result<Vec<Effect
             policies: Vec::new(),
             host_ints: Vec::new(),
             seed: None,
+            model_missile: false,
         });
         let d = plan.speed_world_per_s * travel;
         if travel + 1e-4 < rules.range_s {
@@ -1258,6 +1262,7 @@ fn spawn(plan: &MissilePlan, cast: &CastInput) -> std::result::Result<Vec<Effect
                 policies: Vec::new(),
                 host_ints: Vec::new(),
                 seed: None,
+                model_missile: false,
             });
         }
     }

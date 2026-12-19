@@ -228,6 +228,7 @@ pub fn clip_plan(skill: u32, name: &str, program: &str, clip_s: f32) -> MissileP
         subs: Vec::new(),
         caster: None,
         caster_withheld: None,
+        model_missile: false,
     }
 }
 
@@ -710,6 +711,7 @@ pub fn clip_units_for_actor(plan: &MissilePlan, cast: &CastInput,
                         host_ints: Vec::new(),
                         seed: None,
                         policies: Vec::new(),
+                        model_missile: false,
                     });
                     continue;
                 }
@@ -751,6 +753,7 @@ pub fn clip_units_for_actor(plan: &MissilePlan, cast: &CastInput,
                     host_ints: Vec::new(),
                     seed: None,
                     policies: Vec::new(),
+                    model_missile: false,
                 });
             }
         }

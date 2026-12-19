@@ -495,6 +495,7 @@ impl HeroFx {
                 host_ints: Vec::new(),
                 seed: None,
                 policies: if first { vec![POLICY.into()] } else { Vec::new() },
+                model_missile: false,
             };
             let release = Release { time: 0.0, bone: String::new(), offset: [0.0; 3] };
             match CastFx::from_bound_unit(effect, u, &release, None, 0, 1, first) {

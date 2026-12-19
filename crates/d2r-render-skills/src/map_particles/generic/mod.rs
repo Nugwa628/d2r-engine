@@ -6,6 +6,7 @@ use super::shared_tsv::Rows;
 use serde_json::Value;
 use std::any::Any;
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub(crate) mod cltdo_a;
@@ -369,20 +370,38 @@ impl GenericPlan {
         out
     }
 
-    pub(crate) fn has_visible_program(&self) -> bool {
+    pub(crate) fn has_visible_presentation(&self) -> bool {
         fn walk(layers: &[Bound]) -> bool {
             layers.iter().any(|b| {
                 let l = b.parts().1;
-                l.plans.iter().any(|p| !p.program.is_empty()) || walk(&l.children)
+                l.plans.iter().any(MissilePlan::is_visible) || walk(&l.children)
             })
         }
-        !self.base.program.is_empty() || walk(&self.layers)
+        self.base.is_visible() || walk(&self.layers)
     }
 
-    fn emit_visible(&self, cast: &CastInput, units: Vec<EffectUnit>, out: &mut Vec<EffectUnit>) -> Result<bool, String> {
+    pub(crate) fn has_visible_program(&self) -> bool {
+        self.has_visible_presentation()
+    }
+
+    pub(crate) fn always_explodes(&self, missile: &str) -> bool {
+        fn walk(layers: &[Bound], missile: &str) -> bool {
+            layers.iter().any(|b| {
+                let l = b.parts().1;
+                (matches!(b, Bound::MissHit(..))
+                    && l.missile.eq_ignore_ascii_case(missile)
+                    && l.data.as_deref().is_some_and(|d| d.is::<AlwaysExplodeTag>()))
+                    || walk(&l.children, missile)
+            })
+        }
+        walk(&self.layers, missile)
+    }
+
+    fn emit_visible(&self, cast: &CastInput, units: Vec<EffectUnit>, out: &mut Vec<EffectUnit>, depth: usize) -> Result<bool, String> {
         let mut hit_base = false;
         for u in units {
-            if !u.program.is_empty() {
+            if u.is_visible() {
+                hit_base |= u.missile.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&self.base.missile));
                 out.push(u);
                 continue;
             }
@@ -392,11 +411,28 @@ impl GenericPlan {
                 hit_base |= missile.eq_ignore_ascii_case(&self.base.missile);
                 let (shift, dir) = u.motion.path(u.life_s);
                 let pos = [0, 1, 2].map(|i| u.anchor[i] + shift[i]);
-                let hits = self.spawn_hit(&Hit { cast, missile, pos, dir, delay_s: u.delay_s + u.life_s })?;
-                out.extend(hits.into_iter().filter(|h| !h.program.is_empty()));
+                let hit = Hit { cast, missile, pos, dir, delay_s: u.delay_s + u.life_s };
+                self.emit_hit(&hit, out, depth)?;
             }
         }
         Ok(hit_base)
+    }
+
+    fn emit_hit(&self, hit: &Hit<'_>, out: &mut Vec<EffectUnit>, depth: usize) -> Result<(), String> {
+        if depth < MAX_PLAN_DEPTH {
+            let raw = self.spawn_hit_raw(hit)?;
+            let _ = self.emit_visible(hit.cast, raw, out, depth + 1)?;
+            return Ok(());
+        }
+        for b in &self.layers {
+            if let Bound::MissHit(h, l) = b
+                && l.missile.eq_ignore_ascii_case(hit.missile)
+                && l.data.as_deref().is_some_and(|d| d.is::<AlwaysExplodeTag>())
+            {
+                out.extend(h.spawn(l, self, hit)?);
+            }
+        }
+        Ok(())
     }
 
     /// Units of one cast: the skill-level `cltdofunc` units, then each launch through its missile's `pCltDoFunc`.
@@ -404,7 +440,7 @@ impl GenericPlan {
         let mut out = Vec::new();
         for b in &self.layers {
             if let Bound::CltDo(h, l) = b {
-                let _ = self.emit_visible(cast, h.spawn(l, self, cast)?, &mut out)?;
+                let _ = self.emit_visible(cast, h.spawn(l, self, cast)?, &mut out, 0)?;
             }
         }
         for launch in self.create.launches(&self.base, cast)? {
@@ -412,8 +448,8 @@ impl GenericPlan {
                 Some((h, l)) if !(self.create.lob() && l.func == 1) => h.spawn(l, self, cast, &launch)?,
                 _ => self.create.units(&self.base, cast, &launch)?,
             };
-            let hit_base = self.emit_visible(cast, emitted, &mut out)?;
-            if self.base.program.is_empty() && !hit_base {
+            let hit_base = self.emit_visible(cast, emitted, &mut out, 0)?;
+            if !self.base.is_visible() && !hit_base {
                 let life_s = self.base.range_s();
                 let delay_s = cast.release.time.max(0.0) + launch.delay_s;
                 let (pos, dir) = if self.base.vel > 0 && self.base.accel != 0 {
@@ -423,26 +459,51 @@ impl GenericPlan {
                 } else {
                     ([0, 1, 2].map(|i| launch.anchor[i] + launch.dir[i] * self.base.speed_world_per_s * life_s), launch.dir)
                 };
-                let hits = self.spawn_hit(&Hit { cast, missile: &self.base.missile, pos, dir, delay_s: delay_s + life_s })?;
-                out.extend(hits.into_iter().filter(|h| !h.program.is_empty()));
+                let hit = Hit { cast, missile: &self.base.missile, pos, dir, delay_s: delay_s + life_s };
+                self.emit_hit(&hit, &mut out, 0)?;
             }
         }
         Ok(out)
     }
 
-    /// Units of one contact of `hit.missile`: every `pCltHitFunc` layer of that missile (including child layers).
-    pub(crate) fn spawn_hit(&self, hit: &Hit) -> Result<Vec<EffectUnit>, String> {
-        fn walk(layers: &[Bound], plan: &GenericPlan, hit: &Hit, out: &mut Vec<EffectUnit>) -> Result<(), String> {
+    fn spawn_hit_raw(&self, hit: &Hit<'_>) -> Result<Vec<EffectUnit>, String> {
+        fn walk(
+            layers: &[Bound],
+            plan: &GenericPlan,
+            hit: &Hit,
+            visited: &mut BTreeSet<(FuncKind, bool, u32, String)>,
+            out: &mut Vec<EffectUnit>,
+        ) -> Result<(), String> {
             for b in layers {
+                let (kind, l) = b.parts();
+                let is_always_explode = matches!(b, Bound::MissHit(..))
+                    && l.data.as_deref().is_some_and(|d| d.is::<AlwaysExplodeTag>());
+                if !l.missile.is_empty()
+                    && !visited.insert((kind, is_always_explode, l.func, l.missile.to_ascii_lowercase()))
+                {
+                    continue;
+                }
                 if let Bound::MissHit(h, l) = b && l.missile.eq_ignore_ascii_case(hit.missile) {
                     out.extend(h.spawn(l, plan, hit)?);
                 }
-                walk(&b.parts().1.children, plan, hit, out)?;
+                walk(&l.children, plan, hit, visited, out)?;
             }
             Ok(())
         }
         let mut out = Vec::new();
-        walk(&self.layers, self, hit, &mut out)?;
+        let mut visited = BTreeSet::new();
+        walk(&self.layers, self, hit, &mut visited, &mut out)?;
+        Ok(out)
+    }
+
+    /// Units of one contact of `hit.missile`: every `pCltHitFunc` layer of that missile (including child layers).
+    pub(crate) fn spawn_hit(&self, hit: &Hit<'_>) -> Result<Vec<EffectUnit>, String> {
+        self.spawn_hit_raw(hit)
+    }
+
+    pub(crate) fn spawn_hit_visible(&self, hit: &Hit<'_>) -> Result<Vec<EffectUnit>, String> {
+        let mut out = Vec::new();
+        self.emit_hit(hit, &mut out, 0)?;
         Ok(out)
     }
 
@@ -460,6 +521,86 @@ impl GenericPlan {
         }
         walk(&self.layers, missile)
     }
+}
+
+struct AlwaysExplodeTag;
+struct AlwaysExplodeHit;
+static ALWAYS_EXPLODE_HIT: AlwaysExplodeHit = AlwaysExplodeHit;
+
+impl MissHit for AlwaysExplodeHit {
+    fn ids(&self) -> &'static [u32] {
+        &[]
+    }
+    fn plan(&self, _: &Ctx, _: u32, _: &Row) -> Result<Layer, String> {
+        Err("internal AlwaysExplode hit handler".to_string())
+    }
+    fn spawn(&self, layer: &Layer, _: &GenericPlan, hit: &Hit) -> Result<Vec<EffectUnit>, String> {
+        let mut out = Vec::new();
+        for exp in &layer.plans {
+            out.extend(explosion_units(exp, hit.cast, hit.pos, hit.delay_s));
+        }
+        Ok(out)
+    }
+}
+
+fn explosion_units(plan: &MissilePlan, cast: &CastInput, pos: [f32; 3], delay_s: f32) -> Vec<EffectUnit> {
+    let mut unit = EffectUnit::ground(plan, cast, pos, 0.0, plan.range_s());
+    unit.delay_s = delay_s;
+    plan.effect_units(unit, None)
+}
+
+fn always_explode_plan(cx: &Ctx, row: &Row) -> Option<MissilePlan> {
+    if int(row, "AlwaysExplode") != Some(1) {
+        return None;
+    }
+    let exp_name = row.get("ExplosionMissile").map(|s| s.trim()).filter(|s| !s.is_empty())?;
+    let exp_row = cx.tables.missile(exp_name).ok()?;
+    let resolved = missdo::resolved(cx, exp_row).ok()?;
+    let canonical = resolved.get("Missile").map_or(exp_name, String::as_str);
+    explosion_plan(cx.read, &cx.tables.map, std::slice::from_ref(&resolved), canonical, cx.id, cx.name)
+        .ok()
+        .filter(MissilePlan::is_visible)
+}
+
+fn collect_always_explode_layers(cx: &Ctx, base: &MissilePlan, client_only: bool, layers: &[Bound]) -> Vec<Bound> {
+    fn walk(layers: &[Bound], names: &mut Vec<String>) {
+        for b in layers {
+            let l = b.parts().1;
+            if !l.missile.is_empty() {
+                names.push(l.missile.clone());
+            }
+            for p in &l.plans {
+                if !p.missile.is_empty() {
+                    names.push(p.missile.clone());
+                }
+            }
+            walk(&l.children, names);
+        }
+    }
+    let mut names = Vec::new();
+    if !client_only && !base.missile.is_empty() {
+        names.push(base.missile.clone());
+    }
+    walk(layers, &mut names);
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for name in names {
+        let key = name.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let Ok(row) = cx.tables.missile(&name) else { continue };
+        if int(row, "AlwaysExplode") != Some(1) {
+            continue;
+        }
+        let mut layer = Layer::new(0, &name);
+        if let Some(exp) = always_explode_plan(cx, row) {
+            layer.plans.push(exp);
+        }
+        layer.data = Some(Arc::new(AlwaysExplodeTag));
+        out.push(Bound::MissHit(&ALWAYS_EXPLODE_HIT, layer));
+    }
+    out
 }
 
 /// The default straight table flight of `plan` from one launch (also the layers of a multi-program entity).
@@ -517,8 +658,9 @@ pub(crate) fn plan(read: Read, skill: u32, lvl: u32) -> Result<GenericPlan, Stri
             layers.extend(missile_layers(&cx, &p.missile)?);
         }
     }
+    layers.extend(collect_always_explode_layers(&cx, &base, client_only, &layers));
     let gp = GenericPlan { skill, name: name.to_string(), lvl, base, create, layers };
-    if !gp.has_visible_program() {
+    if !gp.has_visible_presentation() {
         let entity = if gp.base.entity.is_empty() { "null" } else { gp.base.entity.as_str() };
         return Err(format!("data/hd/missiles/{entity}.json: no program"));
     }
@@ -531,38 +673,46 @@ mod tests {
     use serde_json::json;
     use std::collections::BTreeMap;
 
-    const SKILLS: &str = "skill\t*Id\tsrvdofunc\tlob\tsrvmissile\tcltdofunc\tcltmissilea\tcltmissileb\tcastoverlay\n\
-        carrier_do\t951\t\t\tnulldo\t\t\t\t\n\
-        carrier_hit\t952\t\t\tnullhit\t\t\t\t\n\
-        carrier_cel\t953\t\t\tcelnull\t\t\t\t\n\
-        orphan_null\t954\t\t\tnullbare\t\t\t\t\n\
-        empty_kids\t955\t\t\tnullnokids\t\t\t\t\n\
-        model_hit\t956\t\t\tarrowhit\t\t\t\t\n\
-        lob_other\t957\t42\t1\tsparkbolt\t\t\t\t\n\
-        client_hit\t958\t8\t\t\t29\thitbolt\t\t\n\
-        ovl_collide\t959\t20\t\t\t75\t\t\tstomp_dust\n\
-        carrier_exp\t960\t\t\tnullexp\t\t\t\t\n\
-        carrier_orb\t961\t\t\tnullorb\t\t\t\t\n\
-        carrier_sub\t962\t\t\tnullnokids\t\t\tspark\t\n\
-        model_bare\t963\t\t\tarrowbare\t\t\t\t\n\
-        accel_hit\t964\t\t\tnullaccel\t\t\t\t\n";
+    const SKILLS: &str = "skill\t*Id\tsrvdofunc\tlob\tsrvmissile\tcltdofunc\tcltmissilea\tcltmissileb\tcastoverlay\tcalc1\n\
+        carrier_do\t951\t\t\tnulldo\t\t\t\t\t\n\
+        carrier_hit\t952\t\t\tnullhit\t\t\t\t\t\n\
+        carrier_cel\t953\t\t\tcelnull\t\t\t\t\t\n\
+        orphan_null\t954\t\t\tnullbare\t\t\t\t\t\n\
+        empty_kids\t955\t\t\tnullnokids\t\t\t\t\t\n\
+        model_hit\t956\t\t\tarrowhit\t\t\t\t\t\n\
+        lob_other\t957\t42\t1\tsparkbolt\t\t\t\t\t\n\
+        client_hit\t958\t8\t\t\t29\thitbolt\t\t\t\n\
+        ovl_collide\t959\t20\t\t\t75\t\t\tstomp_dust\t\n\
+        carrier_exp\t960\t\t\tnullexp\t\t\t\t\t\n\
+        carrier_orb\t961\t\t\tnullorb\t\t\t\t\t\n\
+        carrier_sub\t962\t\t\tnullnokids\t\t\tspark\t\t\n\
+        model_bare\t963\t\t\tarrowbare\t\t\t\t\t\n\
+        accel_hit\t964\t\t\tnullaccel\t\t\t\t\t\n\
+        model_fan\t965\t8\t\t\t17\tarrowbare\t\t\t3\n\
+        always_exp\t966\t\t\tnullalwaysexp\t\t\t\t\t\n\
+        static_exp\t967\t\t\tstaticalwaysexp\t\t\t\t\t\n\
+        gen_orb15\t968\t\t\torb15\t\t\t\t\t\n";
 
-    const MISSILES: &str = "Missile\t*ID\tCelFile\tVel\tRange\tAccel\tpSrvDoFunc\tSubMissile1\tExplosionMissile\tpCltDoFunc\tCltParam1\tCltParam2\tCltSubMissile1\tpCltHitFunc\tcHitPar1\tcHitPar2\tCltHitSubMissile1\n\
-        spark\t1\t\t0\t12\t\t1\t\t\t\t\t\t\t\t\t\t\n\
-        sparkbolt\t2\t\t16\t20\t\t1\t\t\t1\t\t\t\t\t\t\t\n\
-        nulldo\t3\tnull\t10\t10\t\t1\t\t\t19\t2\t4\tspark\t\t\t\t\n\
-        nullhit\t4\tnull\t12\t15\t\t1\t\t\t1\t\t\t\t1\t1\t1\tspark\n\
-        celnull\t5\tnull\t10\t10\t\t1\t\t\t19\t2\t4\tspark\t\t\t\t\n\
-        nullbare\t6\tnull\t10\t10\t\t1\t\t\t1\t\t\t\t\t\t\t\n\
-        nullnokids\t7\tnull\t10\t10\t\t1\t\t\t19\t2\t4\t\t\t\t\t\n\
-        arrowhit\t8\t\t20\t15\t\t1\t\t\t1\t\t\t\t1\t1\t1\tspark\n\
-        hitbolt\t9\t\t12\t15\t\t1\t\t\t1\t\t\t\t1\t1\t1\tspark\n\
-        stomp_dust\t10\t\t10\t10\t\t1\t\t\t777\t\t\t\t\t\t\t\n\
-        nullexp\t11\tnull\t10\t10\t\t1\t\tspark\t1\t\t\t\t\t\t\t\n\
-        nullorb\t12\tnull\t10\t10\t\t15\tspark\t\t1\t\t\t\t\t\t\t\n\
-        arrowbare\t13\t\t20\t15\t\t1\t\t\t1\t\t\t\t\t\t\t\n\
-        burst\t14\t\t0\t10\t\t1\t\t\t\t\t\t\t\t\t\t\n\
-        nullaccel\t15\tnull\t24\t15\t-1000\t1\t\t\t46\t\t\tspark\t1\t0\t1\tburst\n";
+    const MISSILES: &str = "Missile\t*ID\tCelFile\tVel\tRange\tAccel\tpSrvDoFunc\tSubMissile1\tpSrvHitFunc\tHitSubMissile1\tExplosionMissile\tAlwaysExplode\tpCltDoFunc\tCltParam1\tCltParam2\tCltSubMissile1\tpCltHitFunc\tcHitPar1\tcHitPar2\tCltHitSubMissile1\n\
+        spark\t1\t\t0\t12\t\t1\t\t\t\t\t\t\t\t\t\t\t\t\t\n\
+        sparkbolt\t2\t\t16\t20\t\t1\t\t\t\t\t\t1\t\t\t\t\t\t\t\n\
+        nulldo\t3\tnull\t10\t10\t\t1\t\t\t\t\t\t19\t2\t4\tspark\t\t\t\t\n\
+        nullhit\t4\tnull\t12\t15\t\t1\t\t\t\t\t\t1\t\t\t\t1\t1\t1\tspark\n\
+        celnull\t5\tnull\t10\t10\t\t1\t\t\t\t\t\t19\t2\t4\tspark\t\t\t\t\n\
+        nullbare\t6\tnull\t10\t10\t\t1\t\t\t\t\t\t1\t\t\t\t\t\t\t\n\
+        nullnokids\t7\tnull\t10\t10\t\t1\t\t\t\t\t\t19\t2\t4\t\t\t\t\t\n\
+        arrowhit\t8\t\t20\t15\t\t1\t\t\t\t\t\t1\t\t\t\t1\t1\t1\tspark\n\
+        hitbolt\t9\t\t12\t15\t\t1\t\t\t\t\t\t1\t\t\t\t1\t1\t1\tspark\n\
+        stomp_dust\t10\t\t10\t10\t\t1\t\t\t\t\t\t777\t\t\t\t\t\t\t\n\
+        nullexp\t11\tnull\t10\t10\t\t1\t\t\t\tspark\t0\t1\t\t\t\t\t\t\t\n\
+        nullorb\t12\tnull\t10\t10\t\t15\tspark\t\t\t\t\t1\t\t\t\t\t\t\t\n\
+        arrowbare\t13\t\t20\t15\t\t1\t\t\t\t\t\t1\t\t\t\t\t\t\t\n\
+        burst\t14\t\t0\t10\t\t1\t\t\t\t\t\t\t\t\t\t\t\t\t\n\
+        nullaccel\t15\tnull\t24\t15\t-1000\t1\t\t\t\t\t\t46\t\t\tspark\t1\t0\t1\tburst\n\
+        nullalwaysexp\t16\tnull\t10\t10\t\t1\t\t\t\tburst\t1\t1\t\t\t\t\t\t\t\n\
+        staticalwaysexp\t17\t\t0\t10\t\t1\t\t\t\tburst\t1\t\t\t\t\t1\t0\t1\tspark\n\
+        srvsub2\t18\t\t0\t10\t\t2\t\t\t\t\t\t\t\t\t\t\t\t\t\n\
+        orb15\t19\tnull\t10\t10\t\t15\tsrvsub2\t36\tburst\t\t\t19\t2\t4\tspark\t\t\t\t\n";
 
     fn files() -> BTreeMap<String, Vec<u8>> {
         let vfx = |fx: &str| json!({"entities": [{"name": "entity_root", "components": [{"type": "VfxDefinitionComponent", "filename": fx}]}]}).to_string().into_bytes();
@@ -586,6 +736,9 @@ mod tests {
                     "nullexp": "null",
                     "nullorb": "null",
                     "nullaccel": "null",
+                    "nullalwaysexp": "null",
+                    "staticalwaysexp": "ent_spark",
+                    "orb15": "null",
                     "arrowhit": "arrow",
                     "arrowbare": "arrow"
                 })
@@ -596,6 +749,7 @@ mod tests {
             ("data/hd/missiles/ent_burst.json".to_string(), vfx("fx/burst.particles")),
             ("data/hd/missiles/null.json".to_string(), empty),
             ("data/hd/missiles/arrow.json".to_string(), arrow),
+            ("data/hd/missiles/arrow/arrow.model".to_string(), b"mdl".to_vec()),
             ("data/global/excel/overlay.txt".to_string(), overlays.as_bytes().to_vec()),
             ("data/hd/overlays/common/stomp_dust.json".to_string(), vfx("fx/stomp_dust.particles")),
             ("data/global/overlays/stompdust.dcc".to_string(), vec![0x74, 6, 1, 14, 0, 0, 0]),
@@ -613,7 +767,7 @@ mod tests {
         for id in [951, 953] {
             let gp = resolve(id).unwrap();
             assert!(gp.base.program.is_empty());
-            assert!(gp.has_visible_program());
+            assert!(gp.has_visible_presentation());
             let units = gp.spawn(&c).unwrap();
             assert_eq!(units.len(), 5, "skill {id}");
             assert!(units.iter().all(|u| u.program == "fx/spark.particles"));
@@ -628,19 +782,72 @@ mod tests {
     }
 
     #[test]
-    fn model_missile_requires_visible_child_and_arbitrary_lob_srvmissile_resolves() {
+    fn model_missile_resolves_pure_and_fan_without_double_hit_and_arbitrary_lob_resolves() {
+        let _mm_lock = super::super::castapi::modelmissile::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let c = create::fixture::cast([0.0; 3], [0.0, 0.0, 40.0]);
-        let arrow = resolve(956).unwrap();
-        assert!(arrow.base.program.is_empty());
-        let hits = arrow.spawn(&c).unwrap();
-        assert_eq!(hits.len(), 5);
-        assert!(hits.iter().all(|u| u.program == "fx/spark.particles"));
-        assert_eq!(resolve(963).unwrap_err(), "data/hd/missiles/arrow.json: no program");
+        let files = files();
+        let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
+
+        let arrow_hit = super::super::castapi::GenericCast::resolve(&read, 956).unwrap();
+        let spawned = arrow_hit.spawn(&c).unwrap();
+        assert_eq!(spawned.len(), 1, "visible model missile does not double-hit during spawn");
+        assert!(spawned[0].model_missile && spawned[0].is_visible());
+        let end_hits = arrow_hit.ground_hits(&c, &spawned).unwrap();
+        assert_eq!(end_hits.len(), 5);
+        assert!(end_hits.iter().all(|u| u.program == "fx/spark.particles"));
+
+        let bare = resolve(963).unwrap();
+        assert!(bare.base.model_missile && bare.has_visible_presentation());
+        let bare_units = bare.spawn(&c).unwrap();
+        assert_eq!(bare_units.len(), 1);
+        assert!(bare_units[0].model_missile && bare_units[0].is_visible());
+
+        let fan = resolve(965).unwrap();
+        assert!(fan.has_visible_presentation());
+        let fan_units = fan.spawn(&c).unwrap();
+        assert_eq!(fan_units.len(), 3);
+        assert!(fan_units.iter().all(|u| u.model_missile && u.is_visible()));
+
         let lob = resolve(957).unwrap();
         assert!(lob.create.lob());
         let units = lob.spawn(&c).unwrap();
         assert_eq!(units.len(), 1);
         assert_eq!(units[0].program, "fx/spark.particles");
+    }
+
+    #[test]
+    fn always_explode_carrier_emits_explosion_at_range_end_and_stationary_triggers_ground_hits() {
+        let c = create::fixture::cast([0.0; 3], [0.0, 0.0, 40.0]);
+        let gp = resolve(966).unwrap();
+        assert!(gp.has_visible_presentation());
+        assert!(gp.plans().iter().any(|p| p.program == "fx/burst.particles"));
+        let units = gp.spawn(&c).unwrap();
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].program, "fx/burst.particles");
+        let expected_dist = gp.base.speed_world_per_s * gp.base.range_s();
+        assert!((units[0].anchor[2] - expected_dist).abs() < 1e-4, "{:?} vs {expected_dist}", units[0].anchor);
+        assert!((units[0].delay_s - (c.release.time + gp.base.range_s())).abs() < 1e-5);
+        assert_eq!(resolve(960).unwrap_err(), "data/hd/missiles/null.json: no program");
+
+        let files = files();
+        let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
+        let stationary = super::super::castapi::GenericCast::resolve(&read, 967).unwrap();
+        let spawned = stationary.spawn(&c).unwrap();
+        assert_eq!(spawned.len(), 1);
+        assert_eq!(spawned[0].motion.speed_at(0.0), 0.0);
+        let hits = stationary.ground_hits(&c, &spawned).unwrap();
+        assert!(hits.iter().any(|u| u.program == "fx/burst.particles"));
+        assert!(hits.iter().any(|u| u.program == "fx/spark.particles"));
+    }
+
+    #[test]
+    fn generic_srvdofunc_15_with_cltdofunc_19_plans_and_spawns_client_spiral() {
+        let c = create::fixture::cast([0.0; 3], [0.0, 0.0, 40.0]);
+        let gp = resolve(968).unwrap();
+        assert!(gp.has_visible_presentation());
+        let units = gp.spawn(&c).unwrap();
+        assert_eq!(units.len(), 5);
+        assert!(units.iter().all(|u| u.program == "fx/spark.particles"));
     }
 
     #[test]
@@ -667,5 +874,89 @@ mod tests {
         assert_eq!(burst.len(), 1);
         let const_dist = gp.base.speed_world_per_s * gp.base.range_s();
         assert!(burst[0].anchor[2] > 10.0 && burst[0].anchor[2] < const_dist - 2.0, "{:?} vs const {const_dist}", burst[0].anchor);
+    }
+
+    #[test]
+    fn eight_hop_null_misshit_chain_plans_and_emits_terminal_visible_unit() {
+        let skills = "skill\t*Id\tsrvmissile\nchain8\t971\tc1\n";
+        let missiles = "Missile\t*ID\tCelFile\tVel\tRange\tpSrvDoFunc\tpCltDoFunc\tpCltHitFunc\tCltHitSubMissile1\n\
+            spark\t1\t\t0\t12\t1\t\t\t\n\
+            c1\t11\tnull\t10\t4\t1\t1\t3\tc2\n\
+            c2\t12\tnull\t10\t4\t1\t1\t3\tc3\n\
+            c3\t13\tnull\t10\t4\t1\t1\t3\tc4\n\
+            c4\t14\tnull\t10\t4\t1\t1\t3\tc5\n\
+            c5\t15\tnull\t10\t4\t1\t1\t3\tc6\n\
+            c6\t16\tnull\t10\t4\t1\t1\t3\tc7\n\
+            c7\t17\tnull\t10\t4\t1\t1\t3\tc8\n\
+            c8\t18\tnull\t10\t4\t1\t1\t3\tspark\n";
+        let vfx = json!({"entities": [{"name": "entity_root", "components": [{"type": "VfxDefinitionComponent", "filename": "fx/spark.particles"}]}]}).to_string().into_bytes();
+        let empty = json!({"entities": []}).to_string().into_bytes();
+        let files = BTreeMap::from([
+            (SKILLS_TXT.to_string(), skills.as_bytes().to_vec()),
+            (MISSILES_TXT.to_string(), missiles.as_bytes().to_vec()),
+            (
+                MISSILES_JSON.to_string(),
+                json!({
+                    "spark": "ent_spark",
+                    "c1": "null", "c2": "null", "c3": "null", "c4": "null",
+                    "c5": "null", "c6": "null", "c7": "null", "c8": "null"
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            ("data/hd/missiles/ent_spark.json".to_string(), vfx),
+            ("data/hd/missiles/null.json".to_string(), empty),
+        ]);
+        let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
+        let c = create::fixture::cast([0.0; 3], [0.0, 0.0, 40.0]);
+        let gp = plan(&read, 971, 1).unwrap();
+        assert!(gp.has_visible_presentation());
+        let units = gp.spawn(&c).unwrap();
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].program, "fx/spark.particles");
+        let hit_units = gp.spawn_hit_visible(&Hit { cast: &c, missile: "c1", pos: [0.0; 3], dir: [0.0, 0.0, 1.0], delay_s: 0.2 }).unwrap();
+        assert_eq!(hit_units.len(), 1);
+        assert_eq!(hit_units[0].program, "fx/spark.particles");
+    }
+
+    #[test]
+    fn diamond_misshit_dag_emits_shared_leaf_once() {
+        let skills = "skill\t*Id\tsrvmissile\ndiamond\t972\td_root\n";
+        let missiles = "Missile\t*ID\tCelFile\tVel\tRange\tpSrvDoFunc\tpCltDoFunc\tpCltHitFunc\tCltHitSubMissile1\tCltHitSubMissile2\n\
+            spark\t1\t\t0\t12\t1\t\t\t\t\n\
+            d_root\t30\tnull\t10\t4\t1\t1\t19\td_l1\td_r1\n\
+            d_l1\t31\tnull\t0\t4\t1\t1\t3\td_mid\t\n\
+            d_r1\t32\tnull\t0\t4\t1\t1\t3\td_mid\t\n\
+            d_mid\t33\tnull\t0\t4\t1\t1\t19\td_l2\td_r2\n\
+            d_l2\t34\tnull\t0\t4\t1\t1\t3\td_leaf\t\n\
+            d_r2\t35\tnull\t0\t4\t1\t1\t3\td_leaf\t\n\
+            d_leaf\t36\tnull\t0\t4\t1\t1\t3\tspark\t\n";
+        let vfx = json!({"entities": [{"name": "entity_root", "components": [{"type": "VfxDefinitionComponent", "filename": "fx/spark.particles"}]}]}).to_string().into_bytes();
+        let empty = json!({"entities": []}).to_string().into_bytes();
+        let files = BTreeMap::from([
+            (SKILLS_TXT.to_string(), skills.as_bytes().to_vec()),
+            (MISSILES_TXT.to_string(), missiles.as_bytes().to_vec()),
+            (
+                MISSILES_JSON.to_string(),
+                json!({
+                    "spark": "ent_spark",
+                    "d_root": "null", "d_l1": "null", "d_r1": "null",
+                    "d_mid": "null", "d_l2": "null", "d_r2": "null", "d_leaf": "null"
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            ("data/hd/missiles/ent_spark.json".to_string(), vfx),
+            ("data/hd/missiles/null.json".to_string(), empty),
+        ]);
+        let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
+        let c = create::fixture::cast([0.0; 3], [0.0, 0.0, 40.0]);
+        let gp = plan(&read, 972, 1).unwrap();
+        let units = gp.spawn(&c).unwrap();
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].program, "fx/spark.particles");
+        let leaf_hits = gp.spawn_hit_visible(&Hit { cast: &c, missile: "d_leaf", pos: [0.0; 3], dir: [0.0, 0.0, 1.0], delay_s: 0.2 }).unwrap();
+        assert_eq!(leaf_hits.len(), 1);
+        assert_eq!(leaf_hits[0].program, "fx/spark.particles");
     }
 }

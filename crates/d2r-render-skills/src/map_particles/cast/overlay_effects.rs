@@ -141,7 +141,7 @@ impl CastFx {
             missile: None,
             program: plan.program.clone(), anchor: origin, delay_s: 0., life_s: live_life, offset,
             track: None, missile_frames: None, motion, running_for_life: true, hide_at_end: false,
-            light: true, label: asset.name.into(), host_ints: Vec::new(), seed: None, policies: Vec::new(),
+            light: true, label: asset.name.into(), host_ints: Vec::new(), seed: None, policies: Vec::new(), model_missile: false,
         };
         let mana_context = plan.program.replace('\\', "/").eq_ignore_ascii_case(MANA_SHRINE_PROGRAM) && mana_shrine_context_on();
         let release = Release { time: 0., bone: String::new(), offset: [0.; 3] };

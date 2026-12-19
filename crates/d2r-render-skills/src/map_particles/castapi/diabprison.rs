@@ -426,6 +426,7 @@ pub fn prison_at_target(plan: &MissilePlan, cast: &CastInput, kinds: &[PrisonKin
                 host_ints: Vec::new(),
                 seed: None,
                 policies: Vec::new(),
+                model_missile: false,
             });
         }
     }

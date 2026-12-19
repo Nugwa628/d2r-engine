@@ -331,6 +331,7 @@ fn units(def: &S1Def, clip: &str, set: &ActorSet, world: [f32; 16], t0: f32, lab
             host_ints: Vec::new(),
             seed: None,
             policies: vec![format!("{} {clip} {} (combined.timelines SOURCE); trigger and pose: see s1_objfx (HYPOTHESIS)", def.base, f.kind)],
+            model_missile: false,
         });
     }
     (units, notes)

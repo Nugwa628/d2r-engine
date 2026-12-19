@@ -217,6 +217,7 @@ impl CastSkill for CorpseBlood {
             host_ints: Vec::new(),
             seed: None,
             policies: vec![format!("skills.txt {} {} corpse blood1 (presentation only; server owns drops)", self.id, self.name)],
+            model_missile: false,
         };
         Some(Ok(vec![unit]))
     }

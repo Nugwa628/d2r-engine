@@ -229,7 +229,7 @@ pub(super) fn release(identity: Identity, visual: Option<&Layer>, sound: bool,
             program: plan.program.clone(), anchor, delay_s: 0., life_s,
             offset: plan.offset, track: None, missile_frames: Some((range as f32, CLASSIC_HZ)),
             motion: ray.clone(), running_for_life: true, hide_at_end: *hard_kill, light: false,
-            label: format!("{skill} travel {born}"), host_ints: Vec::new(), seed: None, policies: Vec::new(),
+            label: format!("{skill} travel {born}"), host_ints: Vec::new(), seed: None, policies: Vec::new(), model_missile: false,
         });
         rays.push(ray);
     }

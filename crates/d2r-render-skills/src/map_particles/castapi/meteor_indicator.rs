@@ -89,6 +89,7 @@ pub fn indicator_plan(read: Read, name: &str) -> std::result::Result<(MissilePla
         subs: Vec::new(),
         caster: None,
         caster_withheld: None,
+        model_missile: false,
     };
     Ok((plan, rot))
 }
@@ -223,6 +224,7 @@ mod tests {
             subs: Vec::new(),
             caster: None,
             caster_withheld: None,
+            model_missile: false,
         };
         let release = super::super::super::cast::Release { time: 0.333_333_34, bone: "L_weapon_attach".into(), offset: [0.0; 3] };
         let cast = CastInput { origin: [0.0; 3], target: [10.0, 2.0, 20.0], facing: [0.0, 0.0, 1.0], release, release_rel: None, clip: "hth_cast".into(), clip_s: 0.96666676, caster: None, grid: None };

@@ -16,7 +16,7 @@
 //!
 //! - self-state skills (slice 3b): a row with `aurastate`, a cast animation, no `summon`, whose states.txt row names
 //!   `overlay1` or `castoverlay` (warcries, armors, Quickness, Fade, Blade Shield, ...) plays the sorccold state
-//!   chain: overlay1 on the caster for the auralencalc duration (lnXY form only), castoverlay once at the start
+//!   chain: overlay1 on the caster for the auralencalc duration (via eval_skill_calc_env), castoverlay once at the start
 //!   (`plan_of_buff` / `units_of_buff`, PORT of the Sorceress armor rule; overlays through the overlay.txt
 //!   folder rule above). The skill answers through the castapi registry lookup ([`class_skill`], cast HOOK in
 //!   `lookup_skill`). Hit overlays of these states are not drawn (listed).
@@ -2141,7 +2141,8 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
         }
         let plan = match resolve_class_plan(r, id, &name, hard, &caster) {
             Ok(ClassPlanSource::Missile(p)) => {
-                lines.push((id, format!("{name} ({id}, {class}): missile {} -> {}{}{holy_bolt_status}", p.missile, p.program, p.caster.as_ref().map_or_else(|| p.caster_withheld.as_ref().map_or(String::new(), |w| format!("; caster overlay WITHHELD ({w})")), |c| format!("; caster overlay {} -> {}", c.overlay, c.program)))));
+                let target = format_missile_target(&p);
+                lines.push((id, format!("{name} ({id}, {class}): missile {} -> {target}{}{holy_bolt_status}", p.missile, p.caster.as_ref().map_or_else(|| p.caster_withheld.as_ref().map_or(String::new(), |w| format!("; caster overlay WITHHELD ({w})")), |c| format!("; caster overlay {} -> {}", c.overlay, c.program)))));
                 Ok(p)
             }
             Ok(ClassPlanSource::CasterOnly { plan: p, missile_err: missile }) => {
@@ -2218,6 +2219,18 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
 enum ClassPlanSource {
     Missile(MissilePlan),
     CasterOnly { plan: MissilePlan, missile_err: String },
+}
+
+fn format_missile_target(p: &MissilePlan) -> String {
+    if !p.program.is_empty() {
+        p.program.clone()
+    } else if p.model_missile {
+        format!("data/hd/missiles/{}.json (model)", p.entity)
+    } else if !p.subs.is_empty() {
+        format!("carrier ({} sub-programs)", p.subs.len())
+    } else {
+        format!("data/hd/missiles/{}.json (carrier)", p.entity)
+    }
 }
 
 fn resolve_class_plan(
@@ -2625,5 +2638,50 @@ mod tests {
         // Non-retail skill with neither missile nor castoverlay stays withheld.
         let err = resolve_class_plan(&read, 913, "test_bare_melee", false, &Ok(None)).err().expect("expected bare melee to stay withheld");
         assert!(err.contains("no castoverlay"), "{err}");
+    }
+
+    #[test]
+    fn format_missile_target_describes_particle_model_and_carrier_plans() {
+        let base = MissilePlan {
+            skill: 910,
+            skill_name: "test".into(),
+            creation: crate::map_particles::cast::Creation::Single,
+            missile: "test_missile".into(),
+            vel: 16,
+            subtiles_per_frame: 0.75,
+            speed_world_per_s: 10.0,
+            range_frames: 25.0,
+            accel: 0,
+            light: None,
+            explosion: None,
+            always_explode: false,
+            entity: "test_entity".into(),
+            programs: Vec::new(),
+            program: "fx/test.particles".into(),
+            offset: [0.0; 3],
+            track_transition: None,
+            subs: Vec::new(),
+            caster: None,
+            caster_withheld: None,
+            model_missile: false,
+        };
+        assert_eq!(format_missile_target(&base), "fx/test.particles");
+
+        let mut model = base.clone();
+        model.program.clear();
+        model.model_missile = true;
+        assert_eq!(format_missile_target(&model), "data/hd/missiles/test_entity.json (model)");
+
+        let mut carrier_subs = base.clone();
+        carrier_subs.program.clear();
+        carrier_subs.subs.push(crate::map_particles::cast::SubPlan {
+            role: crate::map_particles::cast::SubRole::Unit,
+            plan: base.clone(),
+        });
+        assert_eq!(format_missile_target(&carrier_subs), "carrier (1 sub-programs)");
+
+        let mut carrier_empty = base;
+        carrier_empty.program.clear();
+        assert_eq!(format_missile_target(&carrier_empty), "data/hd/missiles/test_entity.json (carrier)");
     }
 }

@@ -160,6 +160,7 @@ pub fn curse_units(c: &Curse, root: super::super::buff::AvatarRoot, life_s: Opti
         host_ints: Vec::new(),
         seed: None,
         policies: Vec::new(),
+        model_missile: false,
     };
     let mut out = Vec::new();
     if let Some(life) = life_s {

@@ -1451,8 +1451,8 @@ pub struct Scene {
     pub cast_clock: f64, // diablo avatars (bounded block): play seconds for D2R_CAST
     /// Skull head cores (original undeadmissile models, recorded 168 core streams, reused world list).
     pub skull_cores: Option<(crate::map_actor::ModelInstances, mp::skull::CoreFrames, Vec<(usize, [f32; 16])>)>,
-    /// Model missiles (arrow.json): shared models (loaded on the first flight), tried flag, reused world list.
-    pub model_missiles: (Option<crate::map_actor::ModelInstances>, bool, Vec<(usize, [f32; 16])>),
+    /// Model missiles: shared models (reloaded when the registered row generation advances), loaded generation, reused world list.
+    pub model_missiles: (Option<crate::map_actor::ModelInstances>, Option<u64>, Vec<(usize, [f32; 16])>),
     pub hammer_body112: Option<Result<crate::map_actor::ModelInstances, String>>,
     /// The Standard model bodies of the Druid elemental programs, one model set
     /// per installed model (loaded on its first cast).
@@ -2685,7 +2685,7 @@ impl Scene {
             lava,
             glass,
             world_extra,
-            model_missiles: (None, false, Vec::new()),
+            model_missiles: (None, None, Vec::new()),
             hammer_body112: None,
             standard_bodies: Vec::new(),
             vine_death_ahead: Default::default(),
@@ -5087,24 +5087,27 @@ impl Scene {
             }
         }
         {
-            // Model missiles (arrow.json) of path's flights, one shared model, one instance per flight.
+            // Model missiles: shared models reloaded once per registered row generation, one instance per flight.
             use crate::map_particles::castapi::modelmissile as mm;
-            let (models, tried, worlds) = &mut self.model_missiles;
+            let (models, loaded_gen, worlds) = &mut self.model_missiles;
             let inst = mm::worlds();
-            if models.is_none() && !*tried && !inst.is_empty() {
-                *tried = true;
+            let rows_gen = mm::rows_generation();
+            if !inst.is_empty() && *loaded_gen != Some(rows_gen) {
                 let paths = mm::model_paths();
-                let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-                let load = || -> Result<_, Any> {
-                    let mut src = d2r_assets::source::ExtractedFolder::new(self.args.root.join(".local/extracted"))?;
-                    Ok(crate::map_actor::ModelInstances::load(&mut src, &refs)?)
-                };
-                match load() {
-                    Ok(m) => {
-                        println!("906 monfx model missiles: {} shared models {:?}", paths.len(), paths);
-                        *models = Some(m);
+                *loaded_gen = Some(rows_gen);
+                if !paths.is_empty() {
+                    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+                    let load = || -> Result<_, Any> {
+                        let mut src = d2r_assets::source::ExtractedFolder::new(self.args.root.join(".local/extracted"))?;
+                        Ok(crate::map_actor::ModelInstances::load(&mut src, &refs)?)
+                    };
+                    match load() {
+                        Ok(m) => {
+                            println!("906 monfx model missiles: {} shared models {:?}", paths.len(), paths);
+                            *models = Some(m);
+                        }
+                        Err(e) => println!("906 monfx model missiles WITHHELD ({e})"),
                     }
-                    Err(e) => println!("906 monfx model missiles WITHHELD ({e})"),
                 }
             }
             if let Some(m) = models.as_mut() {

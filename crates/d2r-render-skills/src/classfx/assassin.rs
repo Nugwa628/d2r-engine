@@ -310,6 +310,7 @@ pub fn sync_blade_sentinels(store: &crate::map_external_units::ExternalUnits) {
                 "Blade Sentinel (257) bladecreeper.json entity_vfx_streaks ({}) on bone {} (SOURCE entity); bone world while live (HYPOTHESIS); {BLADE_SENTINEL_FX_ENV}=0 off",
                 body.program, body.bone
             )],
+            model_missile: false,
         };
         super::ring_presentation::enqueue(super::ring_presentation::Presentation {
             skill: BLADE_SENTINEL_KEY,
@@ -1162,6 +1163,7 @@ fn static_unit_opts(program: &str, at: [f32; 3], offset: [f32; 3], delay_s: f32,
         host_ints: Vec::new(),
         seed: None,
         policies: Vec::new(),
+        model_missile: false,
     }
 }
 
@@ -1192,6 +1194,7 @@ fn bolt_unit_opts(
         host_ints: Vec::new(),
         seed: None,
         policies: Vec::new(),
+        model_missile: false,
     }
 }
 
@@ -1258,6 +1261,7 @@ fn spiral_bolt_unit(
         host_ints: Vec::new(),
         seed: None,
         policies: Vec::new(),
+        model_missile: false,
     }
 }
 
@@ -1434,6 +1438,7 @@ pub fn ma_release_units(skill: u32, param: u8, at: [f32; 3]) -> Option<Vec<Effec
                         host_ints: Vec::new(),
                         seed: None,
                         policies: Vec::new(),
+                        model_missile: false,
                     };
                     let mut u = vec![
                         indicator,

@@ -541,6 +541,7 @@ pub fn frame(s: &mut crate::map_particles::ParticleStreamer, root: &std::path::P
                             host_ints: Vec::new(),
                             seed: None,
                             policies: Vec::new(),
+                            model_missile: false,
                         };
                         match crate::map_particles::cast::CastFx::equipment_fx(root, &s.catalogue, unit) {
                             Ok(fx) => {

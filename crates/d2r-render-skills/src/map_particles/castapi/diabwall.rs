@@ -131,6 +131,7 @@ pub fn tables(read: Read) -> std::result::Result<(DiabWallTables, MissilePlan), 
         subs: vec![unit_sub(maker_plan.clone())],
         caster: None,
         caster_withheld: None,
+        model_missile: false,
     };
     match caster_plan(read, &s) {
         Ok(c) => plan.caster = c,
@@ -296,6 +297,7 @@ pub fn spawn_diab_wall(plan: &MissilePlan, cast: &CastInput, t: &DiabWallTables)
             host_ints: Vec::new(),
             seed: None,
             policies: Vec::new(),
+            model_missile: false,
         });
         for (k, p) in kids {
             let mut u = EffectUnit::ground(plan, cast, world_of(p, y), k as f32 / CLASSIC_HZ, plan.range_s());

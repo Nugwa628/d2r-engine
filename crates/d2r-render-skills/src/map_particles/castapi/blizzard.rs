@@ -345,6 +345,7 @@ pub fn row_plan(u: &BlizzardMissile) -> MissilePlan {
         subs: Vec::new(),
         caster: None,
         caster_withheld: None,
+        model_missile: false,
     }
 }
 
@@ -583,6 +584,7 @@ pub(crate) fn unit(u: &BlizzardMissile, anchor: [f32; 3], delay_s: f32, life_s: 
         host_ints: Vec::new(),
         seed: None,
         policies: Vec::new(),
+        model_missile: false,
     }
 }
 

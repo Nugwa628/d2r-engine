@@ -112,6 +112,7 @@ pub fn blaze_plan(read: Read, skill: u32, name: &str) -> std::result::Result<(Mi
         subs: Vec::new(),
         caster: None,
         caster_withheld: None,
+        model_missile: false,
     };
     Ok((plan, duration, s))
 }

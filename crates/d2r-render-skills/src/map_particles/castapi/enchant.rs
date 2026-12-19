@@ -375,6 +375,7 @@ pub fn cast_units(p: &EnchantPlans, cast: Cast, at: [f32; 3], dir: [f32; 3], lab
         host_ints: Vec::new(),
         seed,
         policies: Vec::new(),
+        model_missile: false,
     };
     match cast {
         Cast::CorpseExplode => vec![base(&p.corpse, Arc::new(Fixed { dir }), p.corpse.range_s(), true, None, format!("{label} corpse explosion"))],

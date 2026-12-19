@@ -138,7 +138,7 @@ pub(crate) fn unit(
         },
         running_for_life: true, hide_at_end: false, light: light && plan.light.is_some(),
         label: format!("{} owner {}/{}", plan.skill_name, owner.0, owner.1),
-        host_ints: Vec::new(), seed: None, policies: Vec::new(),
+        host_ints: Vec::new(), seed: None, policies: Vec::new(), model_missile: false,
     })
 }
 
@@ -200,6 +200,7 @@ fn catalogue(read: Read, native: bool) -> impl Iterator<Item = (u32, Result<Miss
                 subs: Vec::new(),
                 caster: None,
                 caster_withheld: None,
+                model_missile: false,
             })
         })();
         (key, plan)

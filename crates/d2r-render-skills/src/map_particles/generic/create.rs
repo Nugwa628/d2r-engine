@@ -2,11 +2,10 @@
 use super::{Create, Ctx, Launch, Registry, Tables};
 use crate::map_particles::castapi::{modelmissile, CastInput};
 use crate::map_particles::cast::{
-    caster_programs, explosion_plan, hd_missile, int, json_of, missile_unit_plan_at, sorceress_hit_overlay_plan, wall_hit_missiles, Creation, MissilePlan, Read, SubPlan, SubRole, MISSILES_TXT, SKILLS_TXT,
+    caster_programs, explosion_plan, hd_missile, int, missile_unit_plan_at, sorceress_hit_overlay_plan, wall_hit_missiles, Creation, MissilePlan, Read, SubPlan, SubRole, MISSILES_TXT, SKILLS_TXT,
 };
 use crate::map_particles::diablo::{classic_subtiles_per_frame, CLASSIC_HZ};
 use crate::skill_identity::retail;
-use serde_json::Value;
 
 /// skills.txt client missile columns, in the order the generic creation falls back to them.
 const CLIENT_COLUMNS: [&str; 5] = ["cltmissile", "cltmissilea", "cltmissileb", "cltmissilec", "cltmissiled"];
@@ -104,12 +103,11 @@ fn chain(cx: &Ctx, creation: Creation, column: &'static str, extra_vel: i32, col
         match cx.unit_plan(own) {
             Ok(unit) => plan.subs.push(SubPlan { role: SubRole::Unit, plan: unit }),
             Err(e) if is_zero_program_error(row, &e) => {
-                if is_model_missile(cx.read, &cx.tables.map, own) {
-                    register_model_missile(cx.read, own);
-                    let unit = empty_row_plan(cx, row, Creation::Single, 0, None).map_err(|err| format!("{c} {name}: {err}"))?;
+                if try_register_model_missile(cx, own) {
+                    let unit = empty_row_plan_mode(cx, row, Creation::Single, 0, None, true).map_err(|err| format!("{c} {name}: {err}"))?;
                     plan.subs.push(SubPlan { role: SubRole::Unit, plan: unit });
                 } else if has_carrier_hooks(row) {
-                    let unit = empty_row_plan(cx, row, Creation::Single, 0, None).map_err(|err| format!("{c} {name}: {err}"))?;
+                    let unit = empty_row_plan_mode(cx, row, Creation::Single, 0, None, false).map_err(|err| format!("{c} {name}: {err}"))?;
                     plan.subs.push(SubPlan { role: SubRole::Unit, plan: unit });
                 }
             }
@@ -136,20 +134,10 @@ pub(crate) fn table_plan(read: Read, skill: u32, lvl: i32) -> Result<MissilePlan
     TableCreate::resolve(&cx, Columns::Server)
 }
 
-pub(crate) fn is_model_missile(read: Read, map: &Value, missile: &str) -> bool {
-    let Some(entity) = hd_missile(map, missile) else { return false };
-    let Ok(def) = json_of(read, &format!("data/hd/missiles/{entity}.json")) else { return false };
-    modelmissile::model_entity(&def).is_ok()
-}
-
-fn register_model_missile(read: Read, missile: &str) {
-    if let Some((_, Ok(row))) = modelmissile::model_rows(read, &[missile.to_ascii_lowercase()]).pop() {
-        modelmissile::add_thrown_rows(vec![row]);
-    }
-}
-
 fn has_carrier_hooks(row: &super::Row) -> bool {
-    int(row, "pCltDoFunc").is_some_and(|f| f > 1) || int(row, "pCltHitFunc").is_some_and(|f| f > 0)
+    int(row, "pCltDoFunc").is_some_and(|f| f > 1)
+        || int(row, "pCltHitFunc").is_some_and(|f| f > 0)
+        || (int(row, "AlwaysExplode") == Some(1) && row.get("ExplosionMissile").is_some_and(|s| !s.trim().is_empty()))
 }
 
 fn is_zero_program_error(row: &super::Row, error: &str) -> bool {
@@ -158,8 +146,26 @@ fn is_zero_program_error(row: &super::Row, error: &str) -> bool {
             && row.get("CelFile").is_some_and(|v| v.trim().eq_ignore_ascii_case("null")))
 }
 
-pub(crate) fn empty_row_plan(cx: &Ctx, m: &super::Row, creation: Creation, extra_vel: i32, range_override: Option<i32>) -> Result<MissilePlan, String> {
-    let row = super::missdo::resolved(cx, m)?;
+fn resolved_with_range(cx: &Ctx, m: &super::Row, range_override: Option<i32>) -> Result<super::Row, String> {
+    if let Some(r) = range_override {
+        let mut patched = m.clone();
+        patched.insert("Range".to_string(), r.max(1).to_string());
+        let mut row = super::missdo::resolved(cx, &patched)?;
+        row.insert("Range".to_string(), r.max(1).to_string());
+        return Ok(row);
+    }
+    super::missdo::resolved(cx, m)
+}
+
+fn empty_row_plan_mode(
+    cx: &Ctx,
+    m: &super::Row,
+    creation: Creation,
+    extra_vel: i32,
+    range_override: Option<i32>,
+    model_missile: bool,
+) -> Result<MissilePlan, String> {
+    let row = resolved_with_range(cx, m, range_override)?;
     let missile = row.get("Missile").cloned().unwrap_or_default();
     let vel = int(&row, "Vel").unwrap_or(0) + cx.lvl as i32 * int(&row, "VelLev").unwrap_or(0) / 8 + extra_vel;
     if creation == Creation::Ring && vel <= 0 {
@@ -193,20 +199,38 @@ pub(crate) fn empty_row_plan(cx: &Ctx, m: &super::Row, creation: Creation, extra
         subs: Vec::new(),
         caster: None,
         caster_withheld: None,
+        model_missile,
     })
 }
 
-pub(crate) fn row_plan_for_generic(cx: &Ctx, m: &super::Row, creation: Creation, extra_vel: i32) -> Result<MissilePlan, String> {
-    match row_plan(cx, m, creation, extra_vel) {
+pub(crate) fn empty_row_plan(cx: &Ctx, m: &super::Row, creation: Creation, extra_vel: i32, range_override: Option<i32>) -> Result<MissilePlan, String> {
+    empty_row_plan_mode(cx, m, creation, extra_vel, range_override, false)
+}
+
+fn try_register_model_missile(cx: &Ctx, missile: &str) -> bool {
+    let Some(entity) = hd_missile(&cx.tables.map, missile) else { return false };
+    if entity.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    modelmissile::register_row(cx.read, missile).is_ok()
+}
+
+pub(crate) fn row_plan_for_generic_at(
+    cx: &Ctx,
+    m: &super::Row,
+    creation: Creation,
+    extra_vel: i32,
+    range_override: Option<i32>,
+) -> Result<MissilePlan, String> {
+    match row_plan_at(cx, m, creation, extra_vel, range_override) {
         Ok(plan) => Ok(plan),
         Err(e) if is_zero_program_error(m, &e) => {
             let missile = m.get("Missile").map(String::as_str).unwrap_or("");
-            if is_model_missile(cx.read, &cx.tables.map, missile) {
-                register_model_missile(cx.read, missile);
-                return empty_row_plan(cx, m, creation, extra_vel, None);
+            if try_register_model_missile(cx, missile) {
+                return empty_row_plan_mode(cx, m, creation, extra_vel, range_override, true);
             }
             if has_carrier_hooks(m) {
-                return empty_row_plan(cx, m, creation, extra_vel, None);
+                return empty_row_plan_mode(cx, m, creation, extra_vel, range_override, false);
             }
             Err(e)
         }
@@ -214,15 +238,32 @@ pub(crate) fn row_plan_for_generic(cx: &Ctx, m: &super::Row, creation: Creation,
     }
 }
 
+pub(crate) fn row_plan_for_generic(cx: &Ctx, m: &super::Row, creation: Creation, extra_vel: i32) -> Result<MissilePlan, String> {
+    row_plan_for_generic_at(cx, m, creation, extra_vel, None)
+}
+
+#[allow(dead_code)]
+pub(crate) fn child_row_plan(cx: &Ctx, m: &super::Row, range_override: Option<i32>) -> Result<Option<MissilePlan>, String> {
+    match row_plan_for_generic_at(cx, m, Creation::Single, 0, range_override) {
+        Ok(plan) => Ok(Some(plan)),
+        Err(e) if is_zero_program_error(m, &e) && m.get("CelFile").is_some_and(|c| c.trim().eq_ignore_ascii_case("null")) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// The plan of one missile row at the skill level: a flight with a velocity (or any ring), else a standing unit; `Range` / `Vel` formulas are evaluated first.
-fn row_plan(cx: &Ctx, m: &super::Row, creation: Creation, extra_vel: i32) -> Result<MissilePlan, String> {
-    let row = super::missdo::resolved(cx, m)?;
+fn row_plan_at(cx: &Ctx, m: &super::Row, creation: Creation, extra_vel: i32, range_override: Option<i32>) -> Result<MissilePlan, String> {
+    let row = resolved_with_range(cx, m, range_override)?;
     let vel = int(&row, "Vel").unwrap_or(0) + cx.lvl as i32 * int(&row, "VelLev").unwrap_or(0) / 8 + extra_vel;
     if vel > 0 || creation == Creation::Ring {
         return missile_unit_plan_at(cx.read, &cx.tables.map, &row, cx.id, cx.name, creation, extra_vel, cx.lvl as i32);
     }
     let own = row.get("Missile").cloned().unwrap_or_default();
     explosion_plan(cx.read, &cx.tables.map, std::slice::from_ref(&row), &own, cx.id, cx.name)
+}
+
+fn row_plan(cx: &Ctx, m: &super::Row, creation: Creation, extra_vel: i32) -> Result<MissilePlan, String> {
+    row_plan_at(cx, m, creation, extra_vel, None)
 }
 
 /// Missile chain of the creation row `column`: hit radii, sub-missiles, wall hits, caster overlay.
@@ -279,7 +320,7 @@ fn table_chain_with_options(cx: &Ctx, creation: Creation, column: &str, extra_ve
         super::super::hitend::note_cold_tables(tables.and_then(|(ms, dl)| super::super::hitend::ColdTables::parse(&ms, &dl)));
     }
     let mut plan = unit_plan(m, creation, extra_vel)?;
-    let frozen_orb = int(m, "pSrvDoFunc") == Some(15);
+    let frozen_orb = !allow_empty && int(m, "pSrvDoFunc") == Some(15);
     // Every other server function: the client flight (pCltDoFunc / pCltHitFunc / Vel / Range) drives the presentation, so the plan is the basic one.
     if frozen_orb {
         // MISSMODE_SrvDo15_FrozenOrb: SubMissile1 every max(Param1, 1) frames, table index step Param2.
@@ -364,6 +405,7 @@ fn table_chain_with_options(cx: &Ctx, creation: Creation, column: &str, extra_ve
                         subs: Vec::new(),
                         caster: None,
                         caster_withheld: None,
+                        model_missile: false,
                     },
                 });
             }
@@ -419,6 +461,7 @@ pub(super) mod fixture {
             ("data/hd/missiles/gen_spark.json".to_string(), entity("fx/spark.particles")),
             ("data/hd/missiles/gen_glow.json".to_string(), entity("fx/glow.particles")),
             ("data/hd/missiles/arrow.json".to_string(), arrow),
+            ("data/hd/missiles/arrow/arrow.model".to_string(), b"mdl".to_vec()),
             ("data/hd/missiles/death_sentry.json".to_string(), empty),
         ])
     }
@@ -506,22 +549,44 @@ mod tests {
     }
 
     #[test]
-    fn model_only_missile_resolves_row_plan_and_lowercases_registration_while_pure_generic_fails() {
+    fn model_only_missile_registers_and_resolves_while_missing_model_and_empty_stub_fail() {
+        let _mm_lock = modelmissile::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let model = plan_of(911).unwrap();
         assert_eq!((model.missile.as_str(), model.entity.as_str(), model.vel, model.range_frames), ("GenArrow", "arrow", 24, 30.0));
         assert!(model.program.is_empty());
-        let mut files = files();
-        files.insert("data/hd/missiles/arrow/arrow.model".to_string(), b"mdl".to_vec());
+        assert!(model.model_missile && model.is_visible());
+        assert!(modelmissile::is_registered("GenArrow"));
+        assert!(modelmissile::model_paths().iter().any(|p| p == "data/hd/missiles/arrow/arrow.model"));
+        let files = files();
         let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
-        let tables = Tables::read(&read).unwrap();
-        assert!(is_model_missile(&read, &tables.map, "GenArrow"));
-        assert!(!is_model_missile(&read, &tables.map, "deathstub"));
-        let (_, row) = modelmissile::model_rows(&read, &["GenArrow".to_ascii_lowercase()]).pop().unwrap();
-        assert_eq!(row.unwrap().missile, "genarrow");
-        register_model_missile(&read, "GenArrow");
-        assert_eq!(super::super::plan(&read, 911, 1).unwrap_err(), "data/hd/missiles/arrow.json: no program");
+        let gp = super::super::plan(&read, 911, 1).unwrap();
+        assert!(gp.base.model_missile && gp.base.is_visible());
+        let units = gp.spawn(&cast([0.0; 3], [0.0, 0.0, 40.0])).unwrap();
+        assert_eq!(units.len(), 1);
+        assert!(units[0].model_missile && units[0].is_visible());
+
+        let mut without_model = files.clone();
+        without_model.remove("data/hd/missiles/arrow/arrow.model");
+        let read_missing = |rel: &str| without_model.get(rel).cloned().ok_or(format!("{rel}: missing"));
+        assert_eq!(super::super::plan(&read_missing, 911, 1).unwrap_err(), "data/hd/missiles/arrow.json: no program");
         assert_eq!(plan_of(912).unwrap_err(), "data/hd/missiles/death_sentry.json: no program");
         assert_eq!(super::super::plan(&read, 912, 1).unwrap_err(), "data/hd/missiles/death_sentry.json: no program");
+    }
+
+    #[test]
+    fn child_row_plan_skips_dead_null_but_keeps_broken_non_null_error() {
+        let mut files = files();
+        let orig = String::from_utf8(files[MISSILES_TXT].clone()).unwrap();
+        let mut lines: Vec<String> = orig.lines().enumerate().map(|(i, l)| if i == 0 { format!("CelFile\t{l}") } else { format!("\t{l}") }).collect();
+        lines.push("null\tnullchild\t0\t0\t10\t1".to_string());
+        files.insert(MISSILES_TXT.to_string(), format!("{}\n", lines.join("\n")).into_bytes());
+        let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
+        let tables = Tables::read(&read).unwrap();
+        let cx = Ctx { read: &read, tables: &tables, skill: tables.skill(901).unwrap(), id: 901, name: "gen", lvl: 1 };
+        assert!(child_row_plan(&cx, tables.missile("nullchild").unwrap(), Some(12)).unwrap().is_none());
+        assert_eq!(child_row_plan(&cx, tables.missile("deathstub").unwrap(), None).unwrap_err(), "data/hd/missiles/death_sentry.json: no program");
+        let arrow = child_row_plan(&cx, tables.missile("GenArrow").unwrap(), Some(15)).unwrap().unwrap();
+        assert!(arrow.model_missile && arrow.range_frames == 15.0);
     }
 
     #[test]
@@ -534,5 +599,41 @@ mod tests {
         assert_eq!(ring[0].dir, crate::map_particles::diablo::ring_dir(0));
         assert_eq!(ring[16].dir, crate::map_particles::diablo::ring_dir(16));
         assert!(ring.iter().all(|l| l.anchor == c.origin));
+    }
+
+    #[test]
+    fn null_carrier_does_not_reparse_missile_tables_for_model_registration() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let skills = "skill\t*Id\tsrvmissile\nnull_carrier\t913\tnullhit\n";
+        let missiles = "Missile\t*ID\tCelFile\tVel\tRange\tpSrvDoFunc\tpCltDoFunc\tpCltHitFunc\tCltHitSubMissile1\n\
+            nullhit\t1\tnull\t10\t6\t1\t1\t3\tspark\n\
+            spark\t2\t\t0\t10\t1\t\t\t\n";
+        let vfx = serde_json::json!({"entities": [{"name": "root", "components": [{"type": "VfxDefinitionComponent", "filename": "fx/spark.particles"}]}]}).to_string().into_bytes();
+        let empty = serde_json::json!({"entities": []}).to_string().into_bytes();
+        let files = std::collections::BTreeMap::from([
+            (SKILLS_TXT.to_string(), skills.as_bytes().to_vec()),
+            (MISSILES_TXT.to_string(), missiles.as_bytes().to_vec()),
+            (crate::map_particles::cast::MISSILES_JSON.to_string(), serde_json::json!({"nullhit": "null", "spark": "ent_spark"}).to_string().into_bytes()),
+            ("data/hd/missiles/ent_spark.json".to_string(), vfx),
+            ("data/hd/missiles/null.json".to_string(), empty),
+        ]);
+        let txt_reads = AtomicUsize::new(0);
+        let json_reads = AtomicUsize::new(0);
+        let read = |rel: &str| {
+            if rel == MISSILES_TXT {
+                txt_reads.fetch_add(1, Ordering::Relaxed);
+            } else if rel == crate::map_particles::cast::MISSILES_JSON {
+                json_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            files.get(rel).cloned().ok_or(format!("{rel}: missing"))
+        };
+        let tables = Tables::read(&read).unwrap();
+        let before_txt = txt_reads.load(Ordering::Relaxed);
+        let before_json = json_reads.load(Ordering::Relaxed);
+        let cx = Ctx { read: &read, tables: &tables, skill: tables.skill(913).unwrap(), id: 913, name: "null_carrier", lvl: 1 };
+        let plan = row_plan_for_generic(&cx, tables.missile("nullhit").unwrap(), Creation::Single, 0).unwrap();
+        assert!(!plan.is_visible());
+        assert_eq!(txt_reads.load(Ordering::Relaxed), before_txt);
+        assert_eq!(json_reads.load(Ordering::Relaxed), before_json);
     }
 }

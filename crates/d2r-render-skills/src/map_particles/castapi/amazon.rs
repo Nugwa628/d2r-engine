@@ -437,6 +437,7 @@ impl CastSkill for TargetSparkleSkill {
                             "{} rank {rank}: target overlay {} ({:.1} HD radius, {} frames, illuminated)",
                             src.name, src.target_overlay.overlay, radius_hd, frames
                         )],
+                        model_missile: false,
                     }
                 })
                 .collect();
@@ -1030,6 +1031,7 @@ impl EffectMotion for GuidedMotion {
                             host_ints: Vec::new(),
                             seed: None,
                             policies: Vec::new(),
+                            model_missile: false,
                         };
                         enqueue_impact(crate::classfx::ring_presentation::Presentation {
                             skill: GUIDED_ARROW,
@@ -1306,6 +1308,7 @@ impl CastSkill for SummonOverlaySkill {
                 host_ints: Vec::new(),
                 seed: Some(self.0),
                 policies: vec![format!("{} summon appearance overlay {}", src.name, src.appear.overlay)],
+                model_missile: false,
             }];
             if let Some((aura, aura_s)) = &src.aura {
                 units.push(EffectUnit {
@@ -1325,6 +1328,7 @@ impl CastSkill for SummonOverlaySkill {
                     host_ints: Vec::new(),
                     seed: Some(self.0 + 100),
                     policies: vec![format!("{} persistent aura overlay {}", src.name, aura.overlay)],
+                    model_missile: false,
                 });
             }
             Ok(units)

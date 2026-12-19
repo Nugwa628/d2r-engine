@@ -493,16 +493,19 @@ impl GenericCast {
 
     /// Units of one contact of `missile` at `pos` flying along `dir`, `delay_s` after the cast start (the `pCltHitFunc` layers).
     pub fn spawn_hit(&self, cast: &CastInput, missile: &str, pos: [f32; 3], dir: [f32; 3], delay_s: f32) -> std::result::Result<Vec<EffectUnit>, String> {
-        self.plan.spawn_hit(&generic::Hit { cast, missile, pos, dir, delay_s }).map(drop_repeats)
+        self.plan.spawn_hit_visible(&generic::Hit { cast, missile, pos, dir, delay_s }).map(drop_repeats)
     }
 
-    /// The ground contacts of the moving missiles of `units`: each reaches the end of its Range (no wall or unit
-    /// contact is traced here), and its `pCltHitFunc` units follow. A unit contact calls [`Self::spawn_hit`] at the struck unit's point.
+    /// The ground contacts of the moving or always-exploding missiles of `units`: each reaches the end of its Range (no wall or unit
+    /// contact is traced here), and its `pCltHitFunc` / `AlwaysExplode` units follow. A unit contact calls [`Self::spawn_hit`] at the struck unit's point.
     pub fn ground_hits(&self, cast: &CastInput, units: &[EffectUnit]) -> std::result::Result<Vec<EffectUnit>, String> {
         let mut out = Vec::new();
-        for u in units.iter().filter(|u| u.missile_frames.is_some() && u.motion.speed_at(0.0) > 0.0) {
+        for u in units.iter().filter(|u| u.missile_frames.is_some()) {
             // Only the primary layer expanded from a logical missile retains `missile: Some(..)`.
             let Some(missile) = u.missile.as_deref() else { continue };
+            if u.motion.speed_at(0.0) <= 0.0 && !self.plan.always_explodes(missile) {
+                continue;
+            }
             let (shift, dir) = u.motion.path(u.life_s);
             let pos = [0, 1, 2].map(|i| u.anchor[i] + shift[i]);
             out.extend(self.spawn_hit(cast, missile, pos, dir, u.delay_s + u.life_s)?);
@@ -521,7 +524,7 @@ fn drop_repeats(units: Vec<EffectUnit>) -> Vec<EffectUnit> {
         let scale = bits(&[u.motion.scale_at(0.0), u.motion.scale_at(u.life_s)]);
         (
             (u.program.clone(), u.missile.clone(), bits(&u.anchor), bits(&[u.delay_s, u.life_s]), bits(&u.offset), bits(&end), bits(&dir), bits(&u.motion.path(0.0).1)),
-            (scale, track, u.hide_at_end, u.running_for_life),
+            (scale, track, u.hide_at_end, u.running_for_life, u.model_missile),
         )
     };
     let mut seen = Vec::new();
@@ -1085,9 +1088,14 @@ pub struct EffectUnit {
     pub policies: Vec<String>,
     /// The missiles.txt row this unit was placed for (set by the plan that placed it); None for units that are no missile row.
     pub missile: Option<String>,
+    pub model_missile: bool,
 }
 
 impl EffectUnit {
+    pub fn is_visible(&self) -> bool {
+        !self.program.is_empty() || self.model_missile
+    }
+
     /// A basic missile of `plan` from `anchor` toward `dir`, started at the release point plus `delay_s`.
     pub fn missile(plan: &MissilePlan, cast: &CastInput, anchor: [f32; 3], dir: [f32; 3], delay_s: f32) -> Self {
         Self {
@@ -1107,6 +1115,7 @@ impl EffectUnit {
             seed: None,
             policies: Vec::new(),
             missile: Some(plan.missile.clone()),
+            model_missile: plan.model_missile,
         }
     }
     /// A stationary program of `plan` at `anchor` (ground effect), emitting for `life_s`.
@@ -1128,6 +1137,7 @@ impl EffectUnit {
             seed: None,
             policies: Vec::new(),
             missile: Some(plan.missile.clone()),
+            model_missile: plan.model_missile,
         }
     }
 }
@@ -1474,5 +1484,24 @@ mod generic_host_tests {
         assert_eq!(once.len(), 1);
         let ring = drop_repeats(vec![unit([1.0, 0.0, 0.0]), unit([0.0, 0.0, 1.0]), unit([1.0, 0.0, 0.0])]);
         assert_eq!(ring.len(), 2);
+    }
+
+    #[test]
+    fn model_missile_units_are_visible_and_not_coalesced_with_non_model_units() {
+        let mut plan = presented(902, false).1.unwrap().plan.base.clone();
+        plan.program.clear();
+        assert!(!plan.is_visible());
+        let input = cast();
+        let non_model = EffectUnit::missile(&plan, &input, [0.0; 3], [1.0, 0.0, 0.0], 0.0);
+        assert!(!non_model.is_visible());
+        plan.model_missile = true;
+        assert!(plan.is_visible());
+        let model = EffectUnit::missile(&plan, &input, [0.0; 3], [1.0, 0.0, 0.0], 0.0);
+        let ground = EffectUnit::ground(&plan, &input, [0.0; 3], 0.0, 1.0);
+        assert!(model.is_visible() && model.model_missile);
+        assert!(ground.is_visible() && ground.model_missile);
+        let kept = drop_repeats(vec![non_model.clone(), model.clone(), model, non_model]);
+        assert_eq!(kept.len(), 2);
+        assert_ne!(kept[0].model_missile, kept[1].model_missile);
     }
 }

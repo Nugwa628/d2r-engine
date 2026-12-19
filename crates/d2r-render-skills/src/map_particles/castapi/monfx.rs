@@ -1155,6 +1155,7 @@ pub fn stage_object_effects(
                 host_ints: Vec::new(),
                 seed: None,
                 policies: Vec::new(),
+                model_missile: false,
             },
         ));
     }
@@ -1311,6 +1312,7 @@ pub fn clip_fx_frame(s: &mut super::super::ParticleStreamer, root: &std::path::P
                 host_ints: clip_host_ints(&uc.clip, &e.program),
                 seed: None,
                 policies: if first { vec![CLIP_POLICY.into()] } else { Vec::new() },
+                model_missile: false,
             };
             match super::super::cast::CastFx::equipment_fx(root, &s.catalogue, u) {
                 Ok(mut fx) => {

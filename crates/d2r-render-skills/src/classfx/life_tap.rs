@@ -105,6 +105,7 @@ pub(super) fn present(owner: HeroCurseRecipient, at: [f32; 3]) {
         host_ints: Vec::new(),
         seed: None,
         policies: Vec::new(),
+        model_missile: false,
     };
     let target = match owner {
         HeroCurseRecipient::Player => None,

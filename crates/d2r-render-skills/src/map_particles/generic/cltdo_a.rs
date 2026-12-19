@@ -2,7 +2,7 @@
 use super::{missile_layers, straight_units, Bound, CltDo, Ctx, GenericPlan, Launch, Layer, Registry, Row};
 use crate::classfx::amazon::{fan, strike_lanes_with_facing};
 use crate::classfx::charged_bolt_path;
-use crate::map_particles::cast::{explosion_plan, int, MissilePlan};
+use crate::map_particles::cast::{int, Creation, MissilePlan};
 use crate::map_particles::castapi::chargedbolt::{cell_centre_world, charged_bolt_velocity, world_cell, ChargedPlan, LIFETIME_CAP};
 use crate::map_particles::castapi::{CastInput, EffectUnit};
 use crate::map_particles::diablo::{ring_dir, RING_X};
@@ -125,11 +125,7 @@ fn missile_row(cx: &Ctx, name: &str) -> Result<Row, String> {
 /// A flying plan when the row has a velocity (`extra_vel` included), else a standing unit whose Range is its clock.
 fn missile_plan(cx: &Ctx, name: &str, extra_vel: i32) -> Result<MissilePlan, String> {
     let row = missile_row(cx, name)?;
-    let vel = int(&row, "Vel").unwrap_or(0) + cx.lvl as i32 * int(&row, "VelLev").unwrap_or(0) / 8 + extra_vel;
-    if vel > 0 {
-        return cx.flight_plan(&row, extra_vel);
-    }
-    explosion_plan(cx.read, &cx.tables.map, std::slice::from_ref(&row), text(&row, "Missile"), cx.id, cx.name)
+    super::create::row_plan_for_generic(cx, &row, Creation::Single, extra_vel)
 }
 
 /// The layer of `plans` with the client functions of their missile rows resolved as children.
@@ -321,7 +317,7 @@ fn spray_units(layer: &Layer, gp: &GenericPlan, cast: &CastInput, count: usize, 
     for lane in lanes {
         let n = lane.lane;
         let unit = EffectUnit {
-            missile: None,
+            missile: Some(mp.missile.clone()),
             program: mp.program.clone(),
             anchor,
             delay_s: cast.release.time.max(0.0),
@@ -337,6 +333,7 @@ fn spray_units(layer: &Layer, gp: &GenericPlan, cast: &CastInput, count: usize, 
             host_ints: Vec::new(),
             seed: Some(n as u32 + 1),
             policies: Vec::new(),
+            model_missile: mp.model_missile,
         };
         out.extend(mp.effect_units(unit, cast.release_rel));
     }

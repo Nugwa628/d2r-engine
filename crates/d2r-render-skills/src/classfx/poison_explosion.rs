@@ -202,6 +202,7 @@ pub(super) fn connected_units(center: [f32; 3], delay_s: f32) -> Result<Vec<Effe
         host_ints: Vec::new(),
         seed: None,
         policies: Vec::new(),
+        model_missile: false,
     };
     let mut units = Vec::with_capacity(1 + HEADINGS.len() * 2);
     units.push(make(
@@ -437,6 +438,7 @@ fn show(
         host_ints: Vec::new(),
         seed: None,
         policies: Vec::new(),
+        model_missile: false,
     };
     ring_presentation::enqueue(Presentation {
         skill: ID,

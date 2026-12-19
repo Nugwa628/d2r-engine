@@ -311,6 +311,7 @@ fn mount_body(
         host_ints: Vec::new(),
         seed: None,
         policies: vec!["unit definition VfxDefinitionComponent on its target bone (SOURCE entity); bone world x entity local, running while the spirit lives (HYPOTHESIS)".into()],
+        model_missile: false,
     })
 }
 
@@ -381,6 +382,7 @@ impl CastTicker for Carrier {
                     host_ints: Vec::new(),
                     seed: None,
                     policies: vec!["aura target state overlay2 on a recipient in range (SrvDo065, SOURCE); held while the unit receives the aura (pulse period not modelled, HOST POLICY)".into()],
+                    model_missile: false,
                 });
             }
         }

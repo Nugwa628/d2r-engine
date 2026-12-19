@@ -290,6 +290,7 @@ pub fn item_fx_frame(s: &mut crate::map_particles::ParticleStreamer, root: &std:
             host_ints: vec![("__a_MonsterState".into(), 0.0, 1)],
             seed: None,
             policies: vec![TORCH_POLICY.into()],
+            model_missile: false,
         };
         match crate::map_particles::cast::CastFx::equipment_fx(root, &s.catalogue, u) {
             Ok(fx) => {
@@ -613,6 +614,7 @@ pub fn actor_ambient_fx_frame(s: &mut crate::map_particles::ParticleStreamer, ro
             host_ints: Vec::new(),
             seed: None,
             policies: vec!["actorfx: SOURCE entity ObjectEffectDefinitionComponent / VfxDefinitionComponent; D2R_ACTOR_AMBIENT_FX=0 off".into()],
+            model_missile: false,
         };
         match crate::map_particles::cast::CastFx::equipment_fx(root, &s.catalogue, u) {
             Ok(fx) => {

@@ -87,6 +87,7 @@ impl CastSkill for CorpseSummonFx {
             host_ints: Vec::new(),
             seed: None,
             policies: Vec::new(),
+            model_missile: false,
         };
         Some(Ok(vec![unit]))
     }

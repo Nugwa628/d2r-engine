@@ -133,26 +133,37 @@ impl<'a, 'b> Build<'a, 'b> {
         Ok(self.plans.len() - 1)
     }
     /// A sub-missile row: its flight when it has a velocity, else a standing unit; a `Range` formula is evaluated at the skill level.
-    fn child(&mut self, name: &str) -> Result<usize, String> {
+    fn child(&mut self, name: &str) -> Result<Option<usize>, String> {
+        let key = format!("m:{}", name.to_ascii_lowercase());
+        if let Some(i) = self.keys.iter().position(|k| *k == key) {
+            return Ok(Some(i));
+        }
         let row = self.cx.tables.missile(name)?;
-        let flies = int(row, "Vel").unwrap_or(0) > 0;
         let range = if int(row, "Range").is_none() { Some(missile_calc(self.cx, row, "Range")?.max(1)) } else { None };
-        self.push(format!("m:{}", name.to_ascii_lowercase()), |cx| {
-            let mut row = row.clone();
-            if let Some(frames) = range {
-                row.insert("Range".into(), frames.to_string());
-            }
-            if flies { cx.flight_plan(&row, 0) } else { cx.unit_plan(name).map(|p| MissilePlan { range_frames: range.map_or(p.range_frames, |f| f as f32), ..p }) }
-        })
+        let Some(plan) = super::create::child_row_plan(self.cx, row, range)? else {
+            return Ok(None);
+        };
+        self.plans.push(plan);
+        self.keys.push(key);
+        Ok(Some(self.plans.len() - 1))
     }
     fn overlay(&mut self, name: &str) -> Result<usize, String> {
         self.push(format!("o:{}", name.to_ascii_lowercase()), |cx| cx.overlay_plan(name).map_err(|e| format!("hit overlay {name}: {e}")))
     }
     /// The row named by `column` (`CltHitSubMissileN`, `HitSubMissileN`), when set.
     fn column(&mut self, row: &Row, column: &str) -> Result<Option<usize>, String> {
-        let cx = self.cx;
-        cx.named(row, column)?.map(|r| self.child(r.get("Missile").map(String::as_str).unwrap_or(""))).transpose()
+        let Some(r) = self.cx.named(row, column)? else { return Ok(None) };
+        self.child(r.get("Missile").map(String::as_str).unwrap_or(""))
     }
+}
+
+fn is_missing_overlay(err: &str) -> bool {
+    err.contains("not in the game storage")
+        || err.contains("overlay.txt has no row ")
+        || err.contains(": no Character folder")
+        || err.ends_with(": missing")
+        || err.contains("No such file")
+        || err.contains("not found")
 }
 
 fn par(row: &Row, column: &str) -> i32 {
@@ -243,7 +254,11 @@ fn ops_of(cx: &Ctx, func: u32, row: &Row, b: &mut Build) -> Result<(Vec<Op>, &'s
         10 | 16 => {
             for column in OVERLAY_COLUMNS {
                 if let Some(name) = row.get(column).filter(|v| !v.is_empty()) {
-                    let child = b.overlay(name)?;
+                    let child = match b.overlay(name) {
+                        Ok(c) => c,
+                        Err(e) if is_missing_overlay(&e) => continue,
+                        Err(e) => return Err(e),
+                    };
                     if !ops.iter().any(|o| matches!(o, Op::Overlay { child: c, .. } if *c == child)) {
                         ops.push(Op::Overlay { child, owner: false });
                     }
@@ -255,9 +270,12 @@ fn ops_of(cx: &Ctx, func: u32, row: &Row, b: &mut Build) -> Result<(Vec<Op>, &'s
         12 | 36 => {
             let mut children = Vec::new();
             for n in 1..=3 {
-                match b.column(row, &format!("CltHitSubMissile{n}"))? {
-                    Some(c) => children.push(c),
-                    None => break,
+                let col = format!("CltHitSubMissile{n}");
+                if row.get(&col).is_none_or(|v| v.is_empty()) {
+                    break;
+                }
+                if let Some(c) = b.column(row, &col)? {
+                    children.push(c);
                 }
             }
             if !children.is_empty() {
@@ -311,9 +329,13 @@ fn ops_of(cx: &Ctx, func: u32, row: &Row, b: &mut Build) -> Result<(Vec<Op>, &'s
                 let mut children = Vec::new();
                 for id in lo..=hi {
                     let name = row_of_id(cx, id).and_then(|r| r.get("Missile")).ok_or(format!("missiles.txt has no id {id}"))?.clone();
-                    children.push(b.child(&name)?);
+                    if let Some(c) = b.child(&name)? {
+                        children.push(c);
+                    }
                 }
-                ops.push(Op::Pick { children, gate: None });
+                if !children.is_empty() {
+                    ops.push(Op::Pick { children, gate: None });
+                }
             }
             "CltHitFuncRandomSubMissile: one row of the CltHitSubMissile1..2 id range at the contact (seeded pick)"
         }
@@ -362,7 +384,7 @@ fn ops_of(cx: &Ctx, func: u32, row: &Row, b: &mut Build) -> Result<(Vec<Op>, &'s
         // CltHitFuncIceBreak: the melt row of the break size, at the contact.
         31 => {
             let name = if row.get("Missile").is_some_and(|m| m.to_ascii_lowercase().contains("small")) { MELT_SMALL } else { MELT_LARGE };
-            ops.push(Op::At(b.child(name)?));
+            ops.extend(b.child(name)?.map(Op::At));
             "CltHitFuncIceBreak: the small melt row for small breaks, else the large melt row, at the contact (ground contact)"
         }
         // CltHitFuncFireHead: sub1 at the contact, sub2 disc, steallife on the target and ProgOverlay on the owner.
@@ -385,15 +407,21 @@ fn ops_of(cx: &Ctx, func: u32, row: &Row, b: &mut Build) -> Result<(Vec<Op>, &'s
             let mut children = Vec::new();
             for next in [id + 1, id + 2] {
                 let name = row_of_id(cx, next).and_then(|r| r.get("Missile")).ok_or(format!("missiles.txt has no id {next}"))?.clone();
-                children.push(b.child(&name)?);
+                if let Some(c) = b.child(&name)? {
+                    children.push(c);
+                }
             }
-            ops.push(Op::Pick { children, gate: Some(2) });
+            if !children.is_empty() {
+                ops.push(Op::Pick { children, gate: Some(2) });
+            }
             "CltHitFuncQueenDeathGlob: with a 1 in 2 roll, one of the next two missile ids at the contact"
         }
         // CltHitFuncDurielDeathRock: 3 debris within 6 subtiles and a smoke unit at the contact.
         41 => {
-            ops.push(Op::Scatter { child: b.child(DURIEL_DEBRIS)?, count: 3, radius: 6 });
-            ops.push(Op::At(b.child(DURIEL_SMOKE)?));
+            if let Some(child) = b.child(DURIEL_DEBRIS)? {
+                ops.push(Op::Scatter { child, count: 3, radius: 6 });
+            }
+            ops.extend(b.child(DURIEL_SMOKE)?.map(Op::At));
             "CltHitFuncDurielDeathRock: 3 debris toward random points within 6 subtiles and the smoke at the contact"
         }
         // CltHitFuncCatapultChargedBall / LightTrailJavelin: spiral grid of HitSubMissile1 (count from level) or CltHitSubMissile1 (cHitPar1).
@@ -423,6 +451,8 @@ fn ops_of(cx: &Ctx, func: u32, row: &Row, b: &mut Build) -> Result<(Vec<Op>, &'s
             }
             if let Some(child) = s1 {
                 ops.push(Op::Scatter { child, count, radius: count / 4 });
+            }
+            if cx.named(row, "CltHitSubMissile1")?.is_some() {
                 ops.extend(b.column(row, "CltHitSubMissile2")?.map(Op::At));
             }
             "CltHitFuncCatapultSpikeBall: count of sub1 toward random points within count / 4 subtiles, sub2 at the contact"
@@ -465,28 +495,58 @@ impl MissHit for Hits {
     }
     fn plan(&self, cx: &Ctx, func: u32, missile: &Row) -> Result<Layer, String> {
         let name = missile.get("Missile").map(String::as_str).unwrap_or("");
+        let _guard = super::PlanGuard::enter(name)?;
         let mut b = Build { cx, plans: Vec::new(), keys: Vec::new() };
         let (ops, policy) = ops_of(cx, func, missile, &mut b)?;
         let mut layer = Layer::new(func, name);
+        let child_names: Vec<String> = b
+            .keys
+            .iter()
+            .zip(&b.plans)
+            .filter(|(k, _)| k.starts_with("m:"))
+            .map(|(_, p)| p.missile.clone())
+            .collect();
         layer.plans = b.plans;
+        for child in child_names {
+            layer.children.extend(super::missile_layers(cx, &child)?);
+        }
         layer.data = Some(Arc::new(Rule { ops, policy: format!("client hit {func} {policy}") }));
         Ok(layer)
     }
-    fn spawn(&self, layer: &Layer, _plan: &GenericPlan, hit: &Hit) -> Result<Vec<EffectUnit>, String> {
+    fn spawn(&self, layer: &Layer, plan: &GenericPlan, hit: &Hit) -> Result<Vec<EffectUnit>, String> {
         let rule = layer.data.as_ref().and_then(|d| d.downcast_ref::<Rule>()).ok_or(format!("pCltHitFunc {}: layer carries no rule", layer.func))?;
         let mut seed = seed_at(hit);
         let mut out: Vec<EffectUnit> = Vec::new();
+        let launch_delay_s = hit.delay_s - hit.cast.release.time.max(0.0);
+        let mut placed_index = 0usize;
         for op in &rule.ops {
             for p in place(op, hit, &layer.plans, &mut seed) {
-                let plan = &layer.plans[p.child];
-                let mut unit = unit_of(plan, &p, hit, layer.func, &mut seed);
+                let child_plan = &layer.plans[p.child];
+                let motion = (!p.overlay).then(|| {
+                    layer.children.iter().find_map(|b| match b {
+                        super::Bound::MissDo(h, l) if l.func != 1 && l.missile.eq_ignore_ascii_case(&child_plan.missile) => Some((*h, l)),
+                        _ => None,
+                    })
+                }).flatten();
+                if let Some((h, l)) = motion {
+                    let launch = super::Launch { index: placed_index, anchor: p.at, dir: p.dir, delay_s: launch_delay_s };
+                    placed_index += 1;
+                    let mut spawned = h.spawn(l, plan, hit.cast, &launch)?;
+                    if out.is_empty() && !spawned.is_empty() {
+                        let first = spawned.iter().position(|u| u.is_visible()).unwrap_or(0);
+                        spawned[first].policies.push(rule.policy.clone());
+                    }
+                    out.extend(spawned);
+                    continue;
+                }
+                let mut unit = unit_of(child_plan, &p, hit, layer.func, &mut seed);
                 if out.is_empty() {
                     unit.policies.push(rule.policy.clone());
                     unit.light = true;
                 } else {
                     unit.light = false;
                 }
-                out.extend(plan.effect_units(unit, hit.cast.release_rel));
+                out.extend(child_plan.effect_units(unit, hit.cast.release_rel));
             }
         }
         Ok(out)
@@ -645,6 +705,7 @@ fn unit_of(plan: &MissilePlan, p: &Placed, hit: &Hit, func: u32, seed: &mut D2Se
             host_ints: Vec::new(),
             seed: target.then(|| impact_seed((seed.roll() as u32 % 4) as usize)),
             policies: Vec::new(),
+            model_missile: false,
         };
     }
     let frames = p.life_frames.unwrap_or(plan.range_frames);
@@ -655,7 +716,7 @@ fn unit_of(plan: &MissilePlan, p: &Placed, hit: &Hit, func: u32, seed: &mut D2Se
     };
     let motion: Arc<dyn EffectMotion> = if speed > 0.0 { Arc::new(Straight { dir: p.dir, speed, range_s: life_s }) } else { Arc::new(Fixed { dir: p.dir }) };
     EffectUnit {
-        missile: None,
+        missile: (!p.overlay).then(|| plan.missile.clone()),
         program: plan.program.clone(),
         anchor: p.at,
         delay_s: hit.delay_s,
@@ -671,6 +732,7 @@ fn unit_of(plan: &MissilePlan, p: &Placed, hit: &Hit, func: u32, seed: &mut D2Se
         host_ints: Vec::new(),
         seed: None,
         policies: Vec::new(),
+        model_missile: if p.overlay { false } else { plan.model_missile },
     }
 }
 
@@ -949,5 +1011,200 @@ mod tests {
         }
         assert!(!PORTED.iter().any(|id| REFUSED.iter().any(|(r, _)| r == id)));
         assert!(failure(run(&[case(99, [0, 0, 0], ["", "", "", ""])])).contains("pCltHitFunc 99 not ported"));
+    }
+
+    fn chain_fixture() -> BTreeMap<String, Vec<u8>> {
+        let skills = "skill\t*Id\tsrvdofunc\tsrvmissile\n\
+            s_2hop\t921\t\thop_a\n\
+            s_4hop\t922\t\td1\n\
+            s_6hop\t923\t\tc1\n\
+            s_hit_do19\t924\t\tcarrier19\n\
+            s_hit_do50\t925\t\tcarrier50\n\
+            s_dead_sib\t926\t\tsib_head\n\
+            s_dead_chain\t927\t\tdead_root\n\
+            s_bad_stub\t928\t\tstub_head\n\
+            s_ovl10_vis\t929\t\tvis_ovl10\n\
+            s_ovl16_vis\t930\t\tvis_ovl16\n\
+            s_ovl10_null\t931\t\tnull_ovl10\n\
+            s_ovl10_bad\t932\t\tvis_bad_ovl\n\
+            s_hit_model\t933\t\tmodel_head\n\
+            s_hit_cycle\t934\t\tcyc_a\n";
+        let missiles = "Missile\t*ID\tCelFile\tVel\tRange\tpSrvDoFunc\tpCltDoFunc\tCltParam1\tCltParam2\tCltParam3\tCltParam4\tCltSubMissile1\tpCltHitFunc\tCltHitSubMissile1\tCltHitSubMissile2\tProgOverlay\tTgtOverlay\n\
+            spark\t1\t\t0\t10\t1\t\t\t\t\t\t\t\t\t\t\t\n\
+            hit_arrow\t2\t\t16\t12\t1\t1\t\t\t\t\t\t\t\t\t\t\n\
+            deadnull\t3\tnull\t0\t10\t1\t1\t\t\t\t\t\t\t\t\t\t\n\
+            deathstub\t4\t\t0\t10\t1\t1\t\t\t\t\t\t\t\t\t\t\n\
+            hop_a\t10\tnull\t10\t5\t1\t1\t\t\t\t\t\t44\thop_b\t\t\t\n\
+            hop_b\t11\tnull\t10\t5\t1\t1\t\t\t\t\t\t44\tspark\t\t\t\n\
+            d1\t12\tnull\t10\t4\t1\t19\t4\t1\t\t\th1\t\t\t\t\t\n\
+            h1\t13\tnull\t10\t5\t1\t1\t\t\t\t\t\t44\td2\t\t\t\n\
+            d2\t14\tnull\t10\t4\t1\t19\t4\t1\t\t\th2\t\t\t\t\t\n\
+            h2\t15\tnull\t10\t5\t1\t1\t\t\t\t\t\t44\tspark\t\t\t\n\
+            c1\t21\tnull\t10\t5\t1\t1\t\t\t\t\t\t44\tc2\t\t\t\n\
+            c2\t22\tnull\t10\t5\t1\t1\t\t\t\t\t\t44\tc3\t\t\t\n\
+            c3\t23\tnull\t10\t5\t1\t1\t\t\t\t\t\t44\tc4\t\t\t\n\
+            c4\t24\tnull\t10\t5\t1\t1\t\t\t\t\t\t44\tc5\t\t\t\n\
+            c5\t25\tnull\t10\t5\t1\t1\t\t\t\t\t\t44\tc6\t\t\t\n\
+            c6\t26\tnull\t10\t5\t1\t1\t\t\t\t\t\t44\tspark\t\t\t\n\
+            carrier19\t30\tnull\t10\t10\t1\t1\t\t\t\t\t\t44\torb_child\t\t\t\n\
+            orb_child\t31\tnull\t10\t6\t1\t19\t2\t4\t\t\tspark\t\t\t\t\t\n\
+            carrier50\t32\tnull\t10\t10\t1\t1\t\t\t\t\t\t44\tvolc_child\t\t\t\n\
+            volc_child\t33\tnull\t0\t10\t1\t50\t2\t3\t1\t7\tspark\t\t\t\t\t\n\
+            sib_head\t34\tnull\t10\t5\t1\t1\t\t\t\t\t\t55\tdeadnull\tspark\t\t\n\
+            dead_root\t35\tnull\t10\t5\t1\t1\t\t\t\t\t\t44\tdead_mid\t\t\t\n\
+            dead_mid\t36\tnull\t10\t5\t1\t1\t\t\t\t\t\t44\tdeadnull\t\t\t\n\
+            stub_head\t37\tnull\t10\t5\t1\t1\t\t\t\t\t\t44\tdeathstub\t\t\t\n\
+            vis_ovl10\t38\t\t10\t10\t1\t1\t\t\t\t\t\t10\t\t\tmissing_ovl\t\n\
+            vis_ovl16\t39\t\t10\t10\t1\t1\t\t\t\t\t\t16\t\t\t\tnojson_ovl\n\
+            null_ovl10\t40\tnull\t10\t10\t1\t1\t\t\t\t\t\t10\t\t\tmissing_ovl\t\n\
+            vis_bad_ovl\t41\t\t10\t10\t1\t1\t\t\t\t\t\t10\t\t\tbroken_ovl\t\n\
+            model_head\t42\tnull\t10\t5\t1\t1\t\t\t\t\t\t44\thit_arrow\t\t\t\n\
+            cyc_a\t43\tnull\t10\t5\t1\t1\t\t\t\t\t\t44\tcyc_b\t\t\t\n\
+            cyc_b\t44\tnull\t10\t5\t1\t1\t\t\t\t\t\t44\tcyc_a\t\t\t\n";
+        let overlays = "overlay\tFilename\tAnimRate\tCharacter\n\
+            nojson_ovl\tnojson\t256\tcommon\n\
+            broken_ovl\tbroken\t256\tcommon\n";
+        let arrow = json!({"entities": [{"name": "entity_vfx", "components": [{"type": "ModelDefinitionComponent", "filename": "data/hd/missiles/arrow/arrow.model"}]}]}).to_string().into_bytes();
+        let empty = json!({"entities": []}).to_string().into_bytes();
+        let mut map = serde_json::Map::new();
+        for name in [
+            "deadnull", "hop_a", "hop_b", "d1", "h1", "d2", "h2", "c1", "c2", "c3", "c4", "c5", "c6",
+            "carrier19", "orb_child", "carrier50", "volc_child", "sib_head", "dead_root", "dead_mid",
+            "stub_head", "null_ovl10", "model_head", "cyc_a", "cyc_b",
+        ] {
+            map.insert(name.to_string(), json!("null"));
+        }
+        for name in ["spark", "vis_ovl10", "vis_ovl16", "vis_bad_ovl"] {
+            map.insert(name.to_string(), json!("ent_spark"));
+        }
+        map.insert("hit_arrow".into(), json!("arrow"));
+        map.insert("deathstub".into(), json!("death_sentry"));
+        BTreeMap::from([
+            (SKILLS_TXT.into(), skills.as_bytes().to_vec()),
+            (MISSILES_TXT.into(), missiles.as_bytes().to_vec()),
+            (MISSILES_JSON.into(), serde_json::Value::Object(map).to_string().into_bytes()),
+            ("data/hd/missiles/ent_spark.json".into(), entity("spark")),
+            ("data/hd/missiles/null.json".into(), empty.clone()),
+            ("data/hd/missiles/death_sentry.json".into(), empty.clone()),
+            ("data/hd/missiles/arrow.json".into(), arrow),
+            ("data/hd/missiles/arrow/arrow.model".into(), b"mdl".to_vec()),
+            ("data/global/excel/overlay.txt".into(), overlays.as_bytes().to_vec()),
+            ("data/hd/overlays/common/broken_ovl.json".into(), empty),
+        ])
+    }
+
+    fn cast_with_release(release_s: f32) -> CastInput {
+        CastInput {
+            release: Release { time: release_s, bone: String::new(), offset: [0.0; 3] },
+            ..cast()
+        }
+    }
+
+    #[test]
+    fn multi_hop_null_carrier_chains_resolve_and_emit_only_visible_units() {
+        let files = chain_fixture();
+        let read = |rel: &str| files.get(rel).cloned().ok_or_else(|| format!("{rel}: not in the game storage"));
+        let c = cast_with_release(0.2);
+
+        let gp2 = super::super::plan(&read, 921, 1).unwrap();
+        assert!(gp2.has_visible_presentation());
+        let u2 = gp2.spawn(&c).unwrap();
+        assert_eq!(u2.len(), 1);
+        assert!(u2.iter().all(EffectUnit::is_visible));
+        assert!(u2[0].program.ends_with("spark.particles"));
+        assert!((u2[0].delay_s - 0.6).abs() < 1e-5, "{}", u2[0].delay_s);
+
+        let gp4 = super::super::plan(&read, 922, 1).unwrap();
+        assert!(gp4.has_visible_presentation());
+        let u4 = gp4.spawn(&c).unwrap();
+        assert_eq!(u4.len(), 1);
+        assert!(u4.iter().all(EffectUnit::is_visible));
+        assert!(u4[0].program.ends_with("spark.particles"));
+        assert!((u4[0].delay_s - 0.6).abs() < 1e-5, "{}", u4[0].delay_s);
+
+        let gp6 = super::super::plan(&read, 923, 1).unwrap();
+        assert!(gp6.has_visible_presentation());
+        let u6 = gp6.spawn(&c).unwrap();
+        assert_eq!(u6.len(), 1);
+        assert!(u6.iter().all(EffectUnit::is_visible));
+        assert!(u6[0].program.ends_with("spark.particles"));
+        assert!((u6[0].delay_s - 1.4).abs() < 1e-5, "{}", u6[0].delay_s);
+
+        let cyc_err = super::super::plan(&read, 934, 1).unwrap_err();
+        assert!(cyc_err.contains("cycle"), "{cyc_err}");
+    }
+
+    #[test]
+    fn hit_spawned_missdo_carriers_dispatch_at_exact_hit_delay_without_leaking_nulls() {
+        let files = chain_fixture();
+        let read = |rel: &str| files.get(rel).cloned().ok_or_else(|| format!("{rel}: not in the game storage"));
+        let c = cast_with_release(0.25);
+
+        let gp19 = super::super::plan(&read, 924, 1).unwrap();
+        let u19 = gp19.spawn(&c).unwrap();
+        assert_eq!(u19.len(), 3);
+        assert!(u19.iter().all(|u| u.is_visible() && u.program.ends_with("spark.particles")));
+        let delays19: Vec<f32> = u19.iter().map(|u| u.delay_s).collect();
+        for (got, want) in delays19.iter().zip([0.65_f32, 0.73, 0.81]) {
+            assert!((got - want).abs() < 1e-5, "{delays19:?}");
+        }
+
+        let gp50 = super::super::plan(&read, 925, 1).unwrap();
+        let u50 = gp50.spawn(&c).unwrap();
+        assert_eq!(u50.len(), 3);
+        assert!(u50.iter().all(|u| u.is_visible() && u.program.ends_with("spark.particles")));
+        let delays50: Vec<f32> = u50.iter().map(|u| u.delay_s).collect();
+        for (got, want) in delays50.iter().zip([0.73_f32, 0.81, 0.89]) {
+            assert!((got - want).abs() < 1e-5, "{delays50:?}");
+        }
+    }
+
+    #[test]
+    fn dead_null_hit_child_skipped_while_empty_chain_and_broken_stub_rejected() {
+        let files = chain_fixture();
+        let read = |rel: &str| files.get(rel).cloned().ok_or_else(|| format!("{rel}: not in the game storage"));
+        let c = cast_with_release(0.2);
+
+        let gp = super::super::plan(&read, 926, 1).unwrap();
+        let units = gp.spawn(&c).unwrap();
+        assert_eq!(units.len(), 1);
+        assert!(units[0].is_visible() && units[0].program.ends_with("spark.particles"));
+
+        assert_eq!(super::super::plan(&read, 927, 1).unwrap_err(), "data/hd/missiles/null.json: no program");
+        assert_eq!(super::super::plan(&read, 928, 1).unwrap_err(), "data/hd/missiles/death_sentry.json: no program");
+    }
+
+    #[test]
+    fn missing_optional_hit_overlay_is_skipped_only_when_chain_has_visible_presentation() {
+        let files = chain_fixture();
+        let read = |rel: &str| files.get(rel).cloned().ok_or_else(|| format!("{rel}: not in the game storage"));
+        let c = cast_with_release(0.2);
+
+        let gp10 = super::super::plan(&read, 929, 1).unwrap();
+        assert!(gp10.has_visible_presentation());
+        assert!(gp10.spawn_hit(&Hit { cast: &c, missile: "vis_ovl10", pos: [0.0; 3], dir: [1.0, 0.0, 0.0], delay_s: 0.5 }).unwrap().is_empty());
+
+        let gp16 = super::super::plan(&read, 930, 1).unwrap();
+        assert!(gp16.has_visible_presentation());
+        assert!(gp16.spawn_hit(&Hit { cast: &c, missile: "vis_ovl16", pos: [0.0; 3], dir: [1.0, 0.0, 0.0], delay_s: 0.5 }).unwrap().is_empty());
+
+        assert_eq!(super::super::plan(&read, 931, 1).unwrap_err(), "data/hd/missiles/null.json: no program");
+        let bad_err = super::super::plan(&read, 932, 1).unwrap_err();
+        assert!(bad_err.contains(": no program"), "{bad_err}");
+    }
+
+    #[test]
+    fn model_only_hit_sub_missile_resolves_and_emits_model_unit() {
+        let _mm_lock = crate::map_particles::castapi::modelmissile::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let files = chain_fixture();
+        let read = |rel: &str| files.get(rel).cloned().ok_or_else(|| format!("{rel}: not in the game storage"));
+        let c = cast_with_release(0.2);
+
+        let gp = super::super::plan(&read, 933, 1).unwrap();
+        assert!(gp.has_visible_presentation());
+        let units = gp.spawn(&c).unwrap();
+        assert_eq!(units.len(), 1);
+        assert!(units[0].model_missile && units[0].is_visible());
+        assert_eq!(units[0].missile.as_deref(), Some("hit_arrow"));
     }
 }

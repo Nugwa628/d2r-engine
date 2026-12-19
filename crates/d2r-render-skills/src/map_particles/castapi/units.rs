@@ -795,6 +795,7 @@ pub fn impact_plan(skill: u32, skill_name: &str, program: &str) -> MissilePlan {
         subs: Vec::new(),
         caster: None,
         caster_withheld: None,
+        model_missile: false,
     }
 }
 
@@ -900,6 +901,7 @@ pub fn impact_unit(program: &str, cast: &CastInput, pos: [f32; 3], after_release
         host_ints: Vec::new(),
         seed: Some(impact_seed(index)),
         policies: Vec::new(),
+        model_missile: false,
     }
 }
 
