@@ -198,6 +198,10 @@ pub struct MonsterEntry {
     /// Classic sprite token (`Code`, for example `SK`).
     pub code: String,
     pub enabled: bool,
+    /// Installed MonStats `killable` flag.
+    pub killable: bool,
+    /// Installed MonStats2 `isSel` without `noSel`.
+    pub selectable: bool,
     /// Installed MonStats NPC flag.
     pub npc: bool,
     /// Installed MonStats `interact` flag (the classic automap marks such
@@ -448,6 +452,12 @@ impl MonsterCatalog {
             let hidedead = monstats2_row.is_some_and(|i| {
                 monstats2.get(&monstats2.rows[i], "SpawnUniqueMod").trim().eq_ignore_ascii_case("hidedead")
             });
+            let killable_cell = monstats.get(cells, "killable").trim();
+            let killable = !killable_cell.is_empty() && killable_cell != "0";
+            let selectable = monstats2_row.is_some_and(|i| {
+                let r = &monstats2.rows[i];
+                monstats2.get(r, "isSel").trim() == "1" && monstats2.get(r, "noSel").trim() != "1"
+            });
             let res_i16 = |c: &str| get(c).trim().parse::<i16>().unwrap_or(0);
             let resists = [
                 [res_i16("ResFi"), res_i16("ResCo"), res_i16("ResLi"), res_i16("ResPo"), res_i16("ResDm"), res_i16("ResMa")],
@@ -465,6 +475,8 @@ impl MonsterCatalog {
                 monstats_ex,
                 code: get("Code"),
                 enabled: get("enabled").trim() == "1",
+                killable,
+                selectable,
                 npc: get("npc").trim() == "1",
                 interact: get("interact").trim() == "1",
                 name_key,
@@ -1152,5 +1164,39 @@ mod tests {
         assert_eq!(base.map(|r| monster_immunities_mask(r, &[])), [0, 0, 2]);
         assert_eq!(base.map(|r| monster_immunities_mask(r, &[fire])), [0, 0, 3]);
         assert_eq!(base.map(|r| monster_immunities_mask(r, &[19])), [0, 0, 2]);
+    }
+
+    #[test]
+    fn killable_and_selectable_flags_distinguish_combat_and_dummy_entries() {
+        let monstats = "Id\t*hcIdx\tMonStatsEx\tenabled\tkillable\r\n\
+            combat1\t0\tcombat1\t1\t1\r\n\
+            emitter1\t1\temitter1\t1\t\r\n\
+            immortal1\t2\timmortal1\t1\t0\r\n\
+            blocked1\t3\tblocked1\t1\t1\r\n\
+            no_ms2\t4\t\t1\t1\r\n";
+        let monstats2 = "Id\tisSel\tnoSel\r\n\
+            combat1\t1\t\r\n\
+            emitter1\t\t\r\n\
+            immortal1\t1\t0\r\n\
+            blocked1\t1\t1\r\n";
+        let mut files = HashMap::new();
+        files.insert(MONSTATS, monstats.as_bytes().to_vec());
+        files.insert(MONSTATS2, monstats2.as_bytes().to_vec());
+        let c = MonsterCatalog::load(&Fake { files: files.clone(), exists: HashSet::new() }, DEFAULT_LANGUAGE);
+        let combat = c.resolve_wire(0).unwrap();
+        assert!((combat.killable, combat.selectable) == (true, true));
+        let emitter = c.resolve_wire(1).unwrap();
+        assert!((emitter.killable, emitter.selectable) == (false, false));
+        let immortal = c.resolve_wire(2).unwrap();
+        assert!((immortal.killable, immortal.selectable) == (false, true));
+        let blocked = c.resolve_wire(3).unwrap();
+        assert!((blocked.killable, blocked.selectable) == (true, false));
+        let no_ms2 = c.resolve_wire(4).unwrap();
+        assert!((no_ms2.killable, no_ms2.selectable) == (true, false));
+
+        files.remove(MONSTATS2);
+        let without_ms2 = MonsterCatalog::load(&Fake { files, exists: HashSet::new() }, DEFAULT_LANGUAGE);
+        assert!(without_ms2.resolve_wire(0).unwrap().killable);
+        assert!(!without_ms2.resolve_wire(0).unwrap().selectable);
     }
 }

@@ -30,7 +30,7 @@ pub const MIN_DATA_BYTES: usize = 160;
 /// point's attenuation `max(1 - (d/r)^e, 0)^2` is exactly 0 beyond its range) at a cost linear
 /// in the count. AUTHORED (host limit), not a game value; the original admission budget is
 /// UNRESOLVED.
-pub const MAX_POINTS: usize = 64;
+pub const MAX_POINTS: usize = 128;
 /// Dedicated spot-light room in the shared t8 buffer so up to 32 nearby gameplay
 /// `SpotLightDefinitionComponent` entries always fit alongside `MAX_POINTS` point lights
 /// (e.g. River of Flame lava/knight-statue spotlights when 64 lava point lights are active).
@@ -1491,6 +1491,7 @@ mod tests {
     }
     #[test]
     fn admission_follows_the_bound_buffer() {
+        assert_eq!((MAX_POINTS, T8_BYTES, T8_BYTES / 16), (128, 8256, 516));
         assert_eq!((points_capacity(160), points_capacity(304), points_capacity(T8_BYTES)), (2, 5, MAX_POINTS));
         let mut s = MapLightSources::streamed_blood_moor();
         for i in 0..4 {
@@ -1727,7 +1728,7 @@ mod tests {
             assert_eq!(med.admit_point_with_vfx_lighting(l, T8_BYTES, Tier::MEDIUM), i < 24, "camp {i}");
         }
         assert_eq!(med.points.len(), 48);
-        // Object lights are unaffected by the particle light budget and fit up to MAX_POINTS (64).
+        // Object lights are unaffected by the particle light budget and fit up to MAX_POINTS (128).
         assert!(med.admit_point_with_vfx_lighting(obj, T8_BYTES, Tier::MEDIUM));
         assert_eq!(med.points.len(), 49);
 
@@ -1765,12 +1766,13 @@ mod tests {
         let anchor = [0.0, 0.0, 0.0];
         let mut sources = MapLightSources::default();
         let mut candidates = Vec::new();
-        // 80 static world lights spread from 15..175 units away (more than MAX_POINTS = 64).
-        for i in 0..80 {
+        // 144 static world lights spread from 15..303 units away (more than MAX_POINTS = 128).
+        let static_count = MAX_POINTS + 16;
+        for i in 0..static_count {
             let d = 15.0 + i as f32 * 2.0;
             candidates.push(make_real_light(
                 LightOwner::Object,
-                &format!("camp piece 0 static_{i:02}"),
+                &format!("camp piece 0 static_{i:03}"),
                 [d, 2.0, 0.0],
                 200.0,
                 20.0,
@@ -1791,7 +1793,7 @@ mod tests {
         assert!(sources.points.iter().any(|l| l.label == "camp fire #10"));
         assert!(sources.points.iter().any(|l| l.label == "objfx light #20"));
         // Farthest static light evicted cleanly.
-        assert!(sources.points.iter().all(|l| l.label != "camp piece 0 static_79"));
+        assert!(sources.points.iter().all(|l| l.label != format!("camp piece 0 static_{:03}", static_count - 1)));
         // Near-hero spell keeps exact un-attenuated photometry.
         let fb = sources.points.iter().find(|l| l.label == "cast fireball #0").unwrap();
         let expected_power = 5000.0f32 * f32::from_bits(0x3da2_f983);

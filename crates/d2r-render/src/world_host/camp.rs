@@ -327,6 +327,10 @@ pub(crate) fn camp_fire_program(key: &str) -> bool {
 pub const LIGHT_CULL_FAST_ENV: &str = "D2R_LIGHT_CULL_FAST";
 pub(crate) const LIGHT_CULL_RADIUS: f32 = 64.0;
 
+pub fn visible_cull_enabled() -> bool {
+    river_lights::visible_cull_enabled()
+}
+
 pub fn light_cull_fast_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var(LIGHT_CULL_FAST_ENV).map_or(true, |v| v.trim() != "0"))
@@ -359,6 +363,10 @@ impl Camp {
     /// Rebuild `sources.points` (camp-owned Object lights) when the resident piece set changed.
     /// Returns true when the point list changed.
     pub fn sync(&mut self, resident: &[i64], assembly: &Lookup, sources: &mut MapLightSources) -> bool {
+        self.sync_with_scheduling(resident, assembly, sources, false)
+    }
+    /// Same as [`Self::sync`]; when `defer_admit` is true, skip eager `admit_point` because a per-frame scheduler populates `sources.points`.
+    pub fn sync_with_scheduling(&mut self, resident: &[i64], assembly: &Lookup, sources: &mut MapLightSources, defer_admit: bool) -> bool {
         let Some(anchor) = self.anchor else { return false };
         let want: BTreeSet<i64> = resident.iter().copied().collect();
         let have: BTreeSet<i64> = self.pieces.keys().copied().collect();
@@ -470,14 +478,16 @@ impl Camp {
             }
         }
         sources.points.retain(|l| !l.label.starts_with("camp "));
-        for (p, list) in &self.pieces {
-            for l in list {
-                // light1124: admitted while the bound light buffers hold it, else "906 light <name> WITHHELD (...)".
-                sources.admit_point(WorldPointLight { owner: LightOwner::Object, label: format!("camp piece {p} {}", l.label), record: l.record }, T8_BYTES);
+        if !defer_admit {
+            for (p, list) in &self.pieces {
+                for l in list {
+                    // light1124: admitted while the bound light buffers hold it, else "906 light <name> WITHHELD (...)".
+                    sources.admit_point(WorldPointLight { owner: LightOwner::Object, label: format!("camp piece {p} {}", l.label), record: l.record }, T8_BYTES);
+                }
             }
-        }
-        for l in &self.object_lights {
-            sources.admit_point(WorldPointLight { owner: LightOwner::Object, label: format!("camp obj {}", l.label), record: l.record }, T8_BYTES);
+            for l in &self.object_lights {
+                sources.admit_point(WorldPointLight { owner: LightOwner::Object, label: format!("camp obj {}", l.label), record: l.record }, T8_BYTES);
+            }
         }
         true
     }
@@ -962,8 +972,7 @@ mod tests {
         assert_eq!(obj_lights.len(), 1);
         assert_eq!(obj_lights[0].position, [10.0, 6.0, 21.0]);
 
-        // Populate 80 in-frustum lights at increasing XY distances + 10 off-screen lights;
-        // verify frustum culling + camera-axis sort keeps the 64 closest visible lights (MAX_POINTS).
+        // Populate 150 in-frustum lights at increasing XY distances + 10 off-screen lights; verify camera-axis sort keeps MAX_POINTS (128).
         let mut camp = Camp::new([0.0; 3]);
         let mut piece_lights = Vec::new();
         let make_light = |label: &str, pos: [f32; 3], radius: f32| {
@@ -973,17 +982,66 @@ mod tests {
         for i in 0..10 {
             piece_lights.push(make_light(&format!("offscreen_{i}"), [50.0 + i as f32, 0.0, 0.5], 0.1));
         }
-        for i in (0..80).rev() {
-            let x = (i as f32) * 0.01;
-            piece_lights.push(make_light(&format!("vis_{i:02}"), [x, 0.0, 0.5], 0.2));
+        for i in (0..150).rev() {
+            let x = (i as f32) * 0.005;
+            piece_lights.push(make_light(&format!("vis_{i:03}"), [x, 0.0, 0.5], 0.2));
         }
         camp.pieces.insert(0, piece_lights);
         let mut sources = MapLightSources::default();
         let id = d2r_animation::identity();
         camp.river_visible_lights(&mut sources, &id, &id, 1);
         assert_eq!(sources.points.len(), crate::map_lights::MAX_POINTS);
-        assert!(sources.points[0].label.contains("vis_00"), "closest visible light first: {}", sources.points[0].label);
+        assert!(sources.points[0].label.contains("vis_000"), "closest visible light first: {}", sources.points[0].label);
         assert!(sources.points.iter().all(|l| !l.label.contains("offscreen_")), "off-screen lights rejected");
-        assert!(sources.points.iter().all(|l| !l.label.contains("vis_79")), "farthest excess lights culled");
+        assert!(sources.points.iter().all(|l| !l.label.contains("vis_149")), "farthest excess lights culled");
+    }
+
+    #[test]
+    fn sync_deferred_for_priority_scheduler_avoids_withheld_for_large_preset() {
+        use d2r_quality::vfx_lighting::Tier;
+
+        let entities: Vec<Value> = (0..201)
+            .map(|i| {
+                let x = (i as f64) * 0.004;
+                json!({
+                    "entity": format!("light_{i:03}"),
+                    "source": "large_preset.json",
+                    "offsetWorld": [x, 0.0, 0.5],
+                    "transformChain": [{"transform": null}],
+                    "components": [{
+                        "type": "PointLightDefinitionComponent",
+                        "color": {"x": 1.0, "y": 0.6, "z": 0.2},
+                        "power": 250.0,
+                        "radius": 0.2,
+                        "attenuation": 2.0,
+                        "lightMask": 1,
+                        "diffuseContribution": 1.0,
+                        "specularContribution": 1.0
+                    }]
+                })
+            })
+            .collect();
+        let piece = std::sync::Arc::new(AssembledPiece::from_json(&json!({"entities": entities})).unwrap());
+        let lookup = move |p: i64| -> Result<Option<std::sync::Arc<AssembledPiece>>, String> {
+            Ok((p == 1).then(|| piece.clone()))
+        };
+
+        let mut camp = Camp::new([0.0; 3]);
+        let mut sources = MapLightSources::default();
+        assert!(camp.sync_with_scheduling(&[1], &lookup, &mut sources, true));
+        assert!(sources.withheld.is_empty(), "deferred sync must emit 0 WITHHELD records");
+        assert!(sources.points.is_empty(), "deferred sync leaves admission to per-frame scheduler");
+
+        let id = d2r_animation::identity();
+        let mut candidates = Vec::new();
+        camp.collect_visible_candidates(&id, &id, &mut candidates);
+        assert_eq!(candidates.len(), 201);
+
+        let evicted = sources.schedule_frame_lights(candidates, [0.0, 0.0, 0.5], T8_BYTES, Tier::ULTRA);
+        assert_eq!(sources.points.len(), crate::map_lights::MAX_POINTS);
+        assert_eq!(evicted, 201 - crate::map_lights::MAX_POINTS);
+        assert!(sources.withheld.is_empty());
+        assert!(sources.points.iter().any(|l| l.label.contains("light_000")));
+        assert!(sources.points.iter().all(|l| !l.label.contains("light_200")));
     }
 }

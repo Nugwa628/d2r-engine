@@ -4311,9 +4311,14 @@ impl Scene {
             super::floor_physics::sync(&self.args.root, &floor_pieces, &p.assembly, &mut src.floor); // Bridge decks (D2R_FLOOR_PHYSICS=0: off)
         }
         envlap!("floor physics");
+        static PRIORITY_LIGHT_SCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_priority_sched = self.frontend.is_none()
+            && *PRIORITY_LIGHT_SCHED.get_or_init(|| {
+                std::env::var("D2R_LIGHT_PRIORITY_SCHED").map_or(true, |v| v.trim() != "0")
+            });
         if let (Some(g), Some(src)) = (self.generated.as_ref(), self.args.generated_pieces.as_ref()) {
-            // Camp lights follow the resident generated pieces.
-            if self.camp.sync(&g.scene.resident_pieces(), &*src.assembly, &mut self.light_sources) {
+            let defer_camp_admit = use_priority_sched || super::camp::visible_cull_enabled();
+            if self.camp.sync_with_scheduling(&g.scene.resident_pieces(), &*src.assembly, &mut self.light_sources, defer_camp_admit) {
                 crate::spot_lights::sync(&g.scene.resident_pieces(), &*src.assembly, self.camp.anchor, &mut self.light_sources);
                 self.receipt["camp"] = self.camp.receipt();
             }
@@ -4343,11 +4348,6 @@ impl Scene {
         crate::frame_trace::add_since(crate::frame_trace::Slot::ParticleSyncNs, trace_start);
         envlap!("particle sync");
         let view_clip = d2r_animation::multiply(&f.view, &f.projection);
-        static PRIORITY_LIGHT_SCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let use_priority_sched = self.frontend.is_none()
-            && *PRIORITY_LIGHT_SCHED.get_or_init(|| {
-                std::env::var("D2R_LIGHT_PRIORITY_SCHED").map_or(true, |v| v.trim() != "0")
-            });
         if use_priority_sched {
             let mut candidates: Vec<crate::map_lights::WorldPointLight> = Vec::with_capacity(96);
             self.camp.collect_visible_candidates(&f.view, &f.projection, &mut candidates);

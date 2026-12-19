@@ -1923,6 +1923,46 @@ enum KindPrepareError {
     Failed(String),
 }
 
+fn is_missing_asset_error(e: &str) -> bool {
+    e.contains("not in the game storage")
+        || e.contains("NotFound")
+        || e.contains("missing from the offline mirror")
+        || e.contains("absent from every root")
+}
+
+fn rest_pose_neutral_clips() -> Vec<(String, d2r_animation::Animation)> {
+    vec![("neutral".into(), d2r_animation::Animation {
+        name: "neutral".into(),
+        duration: 1.0,
+        time_step: 1.0 / 30.0,
+        tracks: vec![],
+    })]
+}
+
+fn enemy_rest_pose_fallback(
+    read: &dyn Fn(&str) -> std::result::Result<Vec<u8>, String>,
+    entity: &[u8],
+    body_variant: &str,
+    bundle_err: &str,
+) -> Option<Vec<(String, d2r_animation::Animation)>> {
+    if !is_missing_asset_error(bundle_err) {
+        return None;
+    }
+    let def = d2r_assets::actor::read_actor_definition(entity, body_variant)
+        .or_else(|_| d2r_assets::actor::read_actor_definition_where(entity, &|_, _| true))
+        .ok()?;
+    if def.models.is_empty() || read(&def.skeleton).is_err() {
+        return None;
+    }
+    let has_model = def.models.iter().any(|m| {
+        d2r_assets::actor::diagnostic_lod_path(&m.logical_filename, 0)
+            .ok()
+            .is_some_and(|p| read(&p).is_ok())
+            || read(&m.logical_filename).is_ok()
+    });
+    has_model.then(rest_pose_neutral_clips)
+}
+
 impl From<String> for KindPrepareError {
     fn from(error: String) -> Self {
         Self::Failed(error)
@@ -1999,16 +2039,8 @@ impl KindActors {
                 let walk_required = !flag_unset(mode_flags, "walk");
                 match npc_animation::load_with_flags(read, &definition.state_machine, walk_required) {
                     Ok(clips) => clips,
-                    // static rest-pose NPCs (Arreat Summit `ancientstatue1..3`) have valid skeleton + models
-                    // and no installed animation archive. Keep missing-skeleton placeholders (`act2child`) failing later.
-                    Err(e) if (e.contains("not in the game storage") || e.contains("NotFound")) && read(&definition.skeleton).is_ok() => {
-                        vec![("neutral".into(), d2r_animation::Animation {
-                            name: "neutral".into(),
-                            duration: 1.0,
-                            time_step: 1.0 / 30.0,
-                            tracks: vec![],
-                        })]
-                    }
+                    // Static rest-pose NPCs (e.g. `ancientstatue1..3`) have valid skeleton + models and no animation archive.
+                    Err(e) if is_missing_asset_error(&e) && read(&definition.skeleton).is_ok() => rest_pose_neutral_clips(),
                     Err(e) => return Err(e.into()),
                 }
             };
@@ -2044,19 +2076,30 @@ impl KindActors {
                     loaded_names
                 }
                 (_, Ok(convention)) => convention.names,
-                // enemy actors without a local `combined.animations` whose state machine binds clips from
-                // another archive (e.g. `baalcrabstairs` -> `baalcrab/animation/combined.animations`).
-                (_, Err(bundle_err)) if selectable => {
-                    if let Ok(clips) = npc_animation::load_enemy_state_machine(read, sm_path.as_deref().unwrap_or_default(), stance.as_deref()) {
+                // enemy actors without a local `combined.animations`: try cross-archive state machine
+                // (e.g. `baalcrabstairs`), then a static rest-pose clip when skeleton and mesh exist.
+                (bound_res, Err(bundle_err)) => {
+                    let recovered = if selectable {
+                        npc_animation::load_enemy_state_machine(
+                            read,
+                            sm_path.as_deref().unwrap_or_default(),
+                            stance.as_deref(),
+                        )
+                        .ok()
+                    } else {
+                        None
+                    }
+                    .or_else(|| enemy_rest_pose_fallback(read, &entity, &body_variant, &bundle_err));
+                    if let Some(clips) = recovered {
                         let loaded_names = clips.iter().map(|(n, _)| n.clone()).collect();
                         state_clips = Some(clips);
                         loaded_names
+                    } else if let Err(bound_err) = bound_res {
+                        return Err(format!("{bundle_err}; state bindings: {bound_err}").into());
                     } else {
                         return Err(bundle_err.into());
                     }
                 }
-                (Err(bound_err), Err(bundle_err)) => return Err(format!("{bundle_err}; state bindings: {bound_err}").into()),
-                (Ok(None), Err(bundle_err)) => return Err(bundle_err.into()),
             }
         };
         // Combat/summon actors whose `combined.animations` uses player-skeleton stance
@@ -5968,5 +6011,62 @@ mod tests {
 
         let mut m = ACTOR_AMBIENT_FX_POSES.lock().unwrap();
         m.remove(&(unit_id, program.to_string()));
+    }
+
+    #[test]
+    fn enemy_rest_pose_fallback_requires_missing_bundle_plus_present_skeleton_and_mesh() {
+        let skel_path = "data/hd/character/enemy/static_prop/skeleton/static_prop.skeleton";
+        let model_logical = "data/hd/character/enemy/static_prop/torso.model";
+        let model_lod0 = "data/hd/character/enemy/static_prop/torso_lod0.model";
+        let static_entity = serde_json::to_vec(&json!({
+            "type": "UnitDefinition",
+            "entities": [
+                {"type": "Entity", "name": "root", "components": [
+                    {"type": "SkeletonDefinitionComponent", "filename": skel_path}
+                ]},
+                {"type": "Entity", "name": "torso", "components": [
+                    {"type": "ModelDefinitionComponent", "name": "torso", "filename": model_logical, "visibleLayers": 1}
+                ]}
+            ]
+        })).unwrap();
+        let meshless_entity = serde_json::to_vec(&json!({
+            "type": "UnitDefinition",
+            "entities": [
+                {"type": "Entity", "name": "root", "components": [
+                    {"type": "SkeletonDefinitionComponent", "filename": skel_path}
+                ]}
+            ]
+        })).unwrap();
+        let skeletonless_entity = serde_json::to_vec(&json!({
+            "type": "UnitDefinition",
+            "entities": [
+                {"type": "Entity", "name": "torso", "components": [
+                    {"type": "ModelDefinitionComponent", "name": "torso", "filename": model_logical, "visibleLayers": 1}
+                ]}
+            ]
+        })).unwrap();
+
+        let missing_err = "data/hd/character/enemy/static_prop/animation/combined.animations: not in the game storage";
+        let has_both = |p: &str| {
+            if p == skel_path || p == model_lod0 { Ok(vec![1]) } else { Err(format!("{p}: not in the game storage")) }
+        };
+        let clips = enemy_rest_pose_fallback(&has_both, &static_entity, "lit", missing_err).expect("rest-pose fallback");
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].0, "neutral");
+        assert!(clips[0].1.tracks.is_empty());
+
+        assert!(enemy_rest_pose_fallback(&has_both, &static_entity, "lit", "corrupt gr2 header").is_none());
+        assert!(enemy_rest_pose_fallback(&has_both, &meshless_entity, "lit", missing_err).is_none());
+        assert!(enemy_rest_pose_fallback(&has_both, &skeletonless_entity, "lit", missing_err).is_none());
+
+        let only_skel = |p: &str| {
+            if p == skel_path { Ok(vec![1]) } else { Err(format!("{p}: not in the game storage")) }
+        };
+        assert!(enemy_rest_pose_fallback(&only_skel, &static_entity, "lit", missing_err).is_none());
+
+        let only_model = |p: &str| {
+            if p == model_lod0 { Ok(vec![1]) } else { Err(format!("{p}: not in the game storage")) }
+        };
+        assert!(enemy_rest_pose_fallback(&only_model, &static_entity, "lit", missing_err).is_none());
     }
 }
