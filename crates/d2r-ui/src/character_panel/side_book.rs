@@ -143,9 +143,28 @@ fn side_heading_text(state: &StatBookState, snapshot: &StatBookSnapshot) -> Stri
     }
 }
 
+const CLASSIC_HEADING_HEADER_H: f32 = 69.0;
+const CLASSIC_HEADING_LEFT_DIVIDER: (f32, f32) = (54.0, 66.0);
+const CLASSIC_HEADING_RIGHT_DIVIDER: (f32, f32) = (182.0, 194.0);
+const CLASSIC_HEADING_BOX_PAD: f32 = 2.0;
+
 fn classic_side_title_rect(rect: LRect) -> LRect {
     if rect.y < 19.0 {
         LRect { y: 19.0, ..rect }
+    } else {
+        rect
+    }
+}
+
+// Classic side header band splits y=33..65 into three boxes; clamp divider-straddling headings into the middle box.
+fn classic_side_heading_rect(rect: LRect) -> LRect {
+    let right = rect.x + rect.w;
+    let hits_left = rect.x < CLASSIC_HEADING_LEFT_DIVIDER.1 && right > CLASSIC_HEADING_LEFT_DIVIDER.0;
+    let hits_right = rect.x < CLASSIC_HEADING_RIGHT_DIVIDER.1 && right > CLASSIC_HEADING_RIGHT_DIVIDER.0;
+    if rect.y < CLASSIC_HEADING_HEADER_H && (hits_left || hits_right) {
+        let x = CLASSIC_HEADING_LEFT_DIVIDER.1 + CLASSIC_HEADING_BOX_PAD;
+        let w = (CLASSIC_HEADING_RIGHT_DIVIDER.0 - CLASSIC_HEADING_LEFT_DIVIDER.1) - 2.0 * CLASSIC_HEADING_BOX_PAD;
+        LRect { x, w, ..rect }
     } else {
         rect
     }
@@ -375,7 +394,11 @@ impl StatBookSidePanel {
                         text
                     };
                     if layout.classic {
-                        let rect = if base == SIDE_TITLE { classic_side_title_rect(w.rect) } else { w.rect };
+                        let rect = match base {
+                            SIDE_TITLE => classic_side_title_rect(w.rect),
+                            SIDE_HEADING => classic_side_heading_rect(w.rect),
+                            _ => w.rect,
+                        };
                         draw_text_classic(ui, &shown, style, w.leading[0], px(rect));
                     } else {
                         let alt = w.alt_style.map(|a| (a, w.leading[1]));
@@ -682,34 +705,7 @@ mod tests {
         assert!(all_heading_glyphs > 0, "dynamic SbSideHeading renders All Stats title");
     }
 
-    #[test]
-    fn classic_side_panel_layout_geometry_and_4tile_body_for_4x3_and_widescreen() {
-        d2r_assets::gamefiles::require();
-        let assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
-        let mode_4x3 = UiMode::classic(Rect::new(0., 0., 800., 600.), [800., 600.]);
-        let mode_wide = UiMode::classic(Rect::new(0., 0., 1066., 600.), [1066., 600.]);
-        let mut pal_bytes = vec![0u8; 768];
-        pal_bytes[3..6].copy_from_slice(&[200, 180, 160]);
-        let pal = BgrPalette::parse(&pal_bytes).unwrap();
-        let make_dc6 = |name: &str, specs: &[(u32, u32)]| -> Sheet {
-            let bufs: Vec<Vec<u8>> = specs.iter().map(|&(w, h)| vec![1u8; (w * h) as usize]).collect();
-            let frames: Vec<(u32, u32, &[u8])> = specs.iter().zip(&bufs).map(|(&(w, h), b)| (w, h, b.as_slice())).collect();
-            decode_dc6_sheet(name, &encode_dc6_for_test(&frames), &pal).unwrap()
-        };
-
-        let tab_widths: [u32; 7] = [55, 44, 55, 45, 43, 50, 28];
-        assert_eq!(tab_widths.iter().sum::<u32>(), 320);
-        let tabs_frames: Vec<(u32, u32)> = tab_widths.iter().flat_map(|&w| [(w, 18), (w, 18)]).collect();
-        let sel_frames: Vec<(u32, u32)> = tab_widths.iter().map(|&w| (w, 18)).collect();
-        for mode in [mode_4x3, mode_wide] {
-            assets.insert_sheet_for(mode, "PANEL\\StatBook\\Band", make_dc6("band", &[(256, 69), (64, 69)]));
-            assets.insert_sheet_for(mode, "PANEL\\StatBook\\Body", make_dc6("body", &[(256, 256), (64, 256)]));
-            assets.insert_sheet_for(mode, "PANEL\\StatBook\\BodyLow", make_dc6("bodylow", &[(256, 107), (64, 107)]));
-            assets.insert_sheet_for(mode, "PANEL\\StatBook\\SideTabs", make_dc6("sidetabs", &tabs_frames));
-            assets.insert_sheet_for(mode, "PANEL\\StatBook\\SideTabsSelected", make_dc6("sidetabssel", &sel_frames));
-            assets.insert_sheet_for(mode, "PANEL\\StatBook\\TabsToggle", make_dc6("toggle", &[(14, 14); 4]));
-        }
-
+    fn classic_side_tree(tab_widths: &[u32; 7]) -> Value {
         let mut tab_children = Vec::new();
         let mut x = 0i32;
         for (i, &w) in tab_widths.iter().enumerate() {
@@ -744,7 +740,7 @@ mod tests {
             left.push(ctext(&format!("SbLine00LeftValue{t}"), 108, 0, 42, 13, "6pt"));
             right.push(ctext(&format!("SbLine00RightValue{t}"), 108, 0, 42, 13, "6pt"));
         }
-        let tree = json!({
+        json!({
             "type": "Panel",
             "name": "statbook/SbSidePanel",
             "fields": {"rect": {"x": 0, "y": -240, "width": 320, "height": 432}, "anchor": "$RightPanelAnchor", "priority": 5},
@@ -774,7 +770,136 @@ mod tests {
                 ]},
                 {"type": "ButtonWidget", "name": "SbTabsToggle", "fields": {"rect": {"x": 296, "y": 19}, "filename": "PANEL\\StatBook\\TabsToggle", "normalFrame": 2, "hoveredFrame": 2, "pressedFrame": 3, "disabledFrame": 2, "tooltipString": "Tabs: Top / Side", "visible": true}}
             ]
-        });
+        })
+    }
+
+    fn install_classic_side_sheets(assets: &Assets, modes: &[UiMode], tab_widths: &[u32; 7]) {
+        let mut pal_bytes = vec![0u8; 768];
+        pal_bytes[3..6].copy_from_slice(&[200, 180, 160]);
+        let pal = BgrPalette::parse(&pal_bytes).unwrap();
+        let make_dc6 = |name: &str, specs: &[(u32, u32)]| -> Sheet {
+            let bufs: Vec<Vec<u8>> = specs.iter().map(|&(w, h)| vec![1u8; (w * h) as usize]).collect();
+            let frames: Vec<(u32, u32, &[u8])> = specs.iter().zip(&bufs).map(|(&(w, h), b)| (w, h, b.as_slice())).collect();
+            decode_dc6_sheet(name, &encode_dc6_for_test(&frames), &pal).unwrap()
+        };
+        let tabs_frames: Vec<(u32, u32)> = tab_widths.iter().flat_map(|&w| [(w, 18), (w, 18)]).collect();
+        let sel_frames: Vec<(u32, u32)> = tab_widths.iter().map(|&w| (w, 18)).collect();
+        for &mode in modes {
+            assets.insert_sheet_for(mode, "PANEL\\StatBook\\Band", make_dc6("band", &[(256, 69), (64, 69)]));
+            assets.insert_sheet_for(mode, "PANEL\\StatBook\\Body", make_dc6("body", &[(256, 256), (64, 256)]));
+            assets.insert_sheet_for(mode, "PANEL\\StatBook\\BodyLow", make_dc6("bodylow", &[(256, 107), (64, 107)]));
+            assets.insert_sheet_for(mode, "PANEL\\StatBook\\SideTabs", make_dc6("sidetabs", &tabs_frames));
+            assets.insert_sheet_for(mode, "PANEL\\StatBook\\SideTabsSelected", make_dc6("sidetabssel", &sel_frames));
+            assets.insert_sheet_for(mode, "PANEL\\StatBook\\TabsToggle", make_dc6("toggle", &[(14, 14); 4]));
+        }
+    }
+
+    #[test]
+    fn classic_side_heading_rect_clamps_divider_straddling_rects_into_middle_box() {
+        let full = classic_side_heading_rect(LRect { x: 10., y: 36., w: 300., h: 30. });
+        assert_eq!(full, LRect { x: 68., y: 36., w: 112., h: 30. });
+        assert!(full.x >= CLASSIC_HEADING_LEFT_DIVIDER.1 + CLASSIC_HEADING_BOX_PAD);
+        assert!(full.x + full.w <= CLASSIC_HEADING_RIGHT_DIVIDER.0 - CLASSIC_HEADING_BOX_PAD);
+
+        let left_cross = classic_side_heading_rect(LRect { x: 10., y: 36., w: 170., h: 30. });
+        assert_eq!(left_cross, LRect { x: 68., y: 36., w: 112., h: 30. });
+
+        let right_cross = classic_side_heading_rect(LRect { x: 66., y: 36., w: 244., h: 30. });
+        assert_eq!(right_cross, LRect { x: 68., y: 36., w: 112., h: 30. });
+
+        let middle = LRect { x: 66., y: 36., w: 116., h: 30. };
+        assert_eq!(classic_side_heading_rect(middle), middle);
+
+        let right_box = LRect { x: 194., y: 36., w: 116., h: 30. };
+        assert_eq!(classic_side_heading_rect(right_box), right_box);
+
+        let below_header = LRect { x: 10., y: 77., w: 300., h: 14. };
+        assert_eq!(classic_side_heading_rect(below_header), below_header);
+    }
+
+    #[test]
+    fn classic_side_heading_subtitles_stay_clear_of_header_dividers_for_all_pages() {
+        d2r_assets::gamefiles::require();
+        let assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+        let tab_widths: [u32; 7] = [55, 44, 55, 45, 43, 50, 28];
+        let mode_4x3 = UiMode::classic(Rect::new(0., 0., 800., 600.), [800., 600.]);
+        let mode_wide = UiMode::classic(Rect::new(0., 0., 1066., 600.), [1066., 600.]);
+        let mode_wide_scaled = UiMode::classic(Rect::new(0., 0., 800., 450.), [1066., 600.]);
+        install_classic_side_sheets(&assets, &[mode_4x3, mode_wide, mode_wide_scaled], &tab_widths);
+
+        let layout = CharacterPanelLayout::from_side_panel_tree_for(
+            &classic_side_tree(&tab_widths),
+            assets.profile_for(mode_4x3),
+            mode_4x3,
+        )
+        .unwrap();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut state = StatBookState::new(six_page_book());
+        state.set_tabs_placement(TabsPlacement::Side);
+        let stats = StatMap::new();
+        let mut side = StatBookSidePanel::default();
+        let middle_center = 0.5 * (CLASSIC_HEADING_LEFT_DIVIDER.1 + CLASSIC_HEADING_RIGHT_DIVIDER.0);
+
+        for (label, mode, width, height) in [
+            ("4:3 800x600", mode_4x3, 800u32, 600u32),
+            ("16:9 1066x600", mode_wide, 1066u32, 600u32),
+            ("16:9 800x450", mode_wide_scaled, 800u32, 450u32),
+        ] {
+            let scale = mode.scale();
+            for tab in 1..=7i32 {
+                state.select_tab(tab);
+                let (mut ui_state, input) = (UiState::default(), Input::default());
+                let sb_layout = {
+                    let ui = Ui::new(&assets, &mut fonts, &input, &mut ui_state, width, height).with_mode(mode);
+                    StatBookSidePanel::stat_book_layout(&ui, &layout, &state)
+                };
+                let snapshot = state.snapshot(&sb_layout, &stats);
+                let subtitle = side_heading_text(&state, &snapshot);
+                assert!(!subtitle.is_empty(), "tab {tab} must have a subtitle");
+
+                let mut ui = Ui::new(&assets, &mut fonts, &input, &mut ui_state, width, height).with_mode(mode);
+                let bounds = StatBookSidePanel::bounds(&ui, &layout);
+                side.draw_snapshot(&mut ui, &layout, &state, &sb_layout, &snapshot);
+
+                let band_top = bounds.y + 36.0 * scale;
+                let band_bottom = bounds.y + 66.0 * scale;
+                let glyphs: Vec<[f32; 4]> = ui
+                    .list
+                    .quads
+                    .iter()
+                    .filter(|q| matches!(q.tex, Tex::Glyphs) && q.dst[1] >= band_top - 1. && q.dst[1] + q.dst[3] <= band_bottom + 1.)
+                    .map(|q| q.dst)
+                    .collect();
+                assert!(!glyphs.is_empty(), "{label} tab {tab} ({subtitle}) must render heading glyphs");
+
+                let min_x = glyphs.iter().map(|d| (d[0] - bounds.x) / scale).fold(f32::INFINITY, f32::min);
+                let max_x = glyphs.iter().map(|d| (d[0] + d[2] - bounds.x) / scale).fold(f32::NEG_INFINITY, f32::max);
+                let left_pad = min_x - CLASSIC_HEADING_LEFT_DIVIDER.1;
+                let right_pad = CLASSIC_HEADING_RIGHT_DIVIDER.0 - max_x;
+                let center_x = 0.5 * (min_x + max_x);
+                assert!(
+                    left_pad >= CLASSIC_HEADING_BOX_PAD && right_pad >= CLASSIC_HEADING_BOX_PAD,
+                    "{label} tab {tab} ({subtitle}) bounds [{min_x:.2}..{max_x:.2}] must stay inside middle box [66..182] with >=2px padding (left_pad={left_pad:.2}, right_pad={right_pad:.2})"
+                );
+                assert!(
+                    (center_x - middle_center).abs() <= 2.0,
+                    "{label} tab {tab} ({subtitle}) center {center_x:.2} must align with middle box center {middle_center:.2}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn classic_side_panel_layout_geometry_and_4tile_body_for_4x3_and_widescreen() {
+        d2r_assets::gamefiles::require();
+        let assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+        let mode_4x3 = UiMode::classic(Rect::new(0., 0., 800., 600.), [800., 600.]);
+        let mode_wide = UiMode::classic(Rect::new(0., 0., 1066., 600.), [1066., 600.]);
+
+        let tab_widths: [u32; 7] = [55, 44, 55, 45, 43, 50, 28];
+        assert_eq!(tab_widths.iter().sum::<u32>(), 320);
+        install_classic_side_sheets(&assets, &[mode_4x3, mode_wide], &tab_widths);
+        let tree = classic_side_tree(&tab_widths);
 
         let layout = CharacterPanelLayout::from_side_panel_tree_for(&tree, assets.profile_for(mode_4x3), mode_4x3).unwrap();
         let mut fonts = Fonts::new(&assets).unwrap();
