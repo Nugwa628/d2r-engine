@@ -443,7 +443,15 @@ impl WorldScene {
         let gamefiles = d2r_assets::gamefiles::trim_mem_cache(16 << 20);
         let grass = d2r_map::generation::window_packets::grass::release_idle_caches();
         let srccache = d2r_map::generation::window_packets::source_cache_release_now();
-        let shaders = crate::shader_checks::clear_memo();
+        let shaders = if keep_device_caches_live() {
+            0
+        } else {
+            crate::shader_checks::clear_memo()
+        };
+        #[cfg(feature = "map-particles")]
+        if !crate::map_particles::particle_gpu::particle_pairs_keep_on() {
+            crate::map_particles::particle_gpu::clear_all_pair_caches();
+        }
         crate::workers::collect_all_and_trim();
         let total_mib = (pairs + actor + direct + gamefiles + grass + srccache) as f64 / (1u64 << 20) as f64;
         if total_mib >= 1.0 || shaders > 0 {
@@ -1062,10 +1070,32 @@ impl WorldScene {
 /// only the device, its queue and instance stay. The window still gives up its own handles at a reopen and takes them
 /// again with the next host (`Gfx::with_world`).
 static KEPT_DEVICE: std::sync::Mutex<Option<(String, Device)>> = std::sync::Mutex::new(None);
+
+pub(crate) fn has_kept_world_device() -> bool {
+    KEPT_DEVICE.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+pub(crate) fn keep_device_caches_live() -> bool {
+    super::app_device::has_live_app_gpu() || has_kept_world_device()
+}
+
+fn release_kept_device_caches() {
+    if !super::app_device::has_live_app_gpu() {
+        crate::map_terrain::release_pipeline_cache();
+        crate::map_standard::release_pipeline_cache();
+        #[cfg(feature = "map-particles")]
+        crate::map_particles::particle_gpu::release_pair_pipeline_cache();
+        crate::terrain_cache_compute::release_resident_rings();
+        crate::shader_checks::clear_memo();
+    }
+}
+
 /// Switching from connected gameplay to a front-end device ends same-device reuse between levels.
 pub(super) fn retire_kept_world_device() {
     crate::map_particles::particle_gpu::imageshare::release_kept();
-    KEPT_DEVICE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let old = KEPT_DEVICE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    release_kept_device_caches();
+    drop(old);
 }
 
 fn copy_device(d: &Device) -> Device {
@@ -1083,11 +1113,14 @@ fn keep_new_device(backend: &str, dev: &Device) {
     if released > 0 {
         println!("world keepdev: a new world device; {released} cast images kept on the earlier one released");
     }
-    if crate::map_particles::castspawn::keep_device_on() {
-        if let Ok(mut k) = KEPT_DEVICE.lock() {
-            *k = Some((backend.to_string(), copy_device(dev)));
-        }
-    }
+    release_kept_device_caches();
+    let previous = if crate::map_particles::castspawn::keep_device_on() {
+        let mut k = KEPT_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        k.replace((backend.to_string(), copy_device(dev)))
+    } else {
+        KEPT_DEVICE.lock().unwrap_or_else(|e| e.into_inner()).take()
+    };
+    drop(previous);
 }
 
 /// What the closed

@@ -21,13 +21,88 @@ pub fn unchecked() -> bool {
     })
 }
 
+const DEFAULT_SHADER_MEMO_CAP: usize = 512;
+
+struct BoundedMemoBuckets<V> {
+    buckets: [std::collections::HashMap<[u8; 32], (V, u64)>; 4],
+    cap: usize,
+    next_tick: u64,
+}
+
+impl<V> BoundedMemoBuckets<V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| std::collections::HashMap::new()),
+            cap,
+            next_tick: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.buckets.iter().map(std::collections::HashMap::len).sum()
+    }
+
+    fn bump_tick(&mut self) -> u64 {
+        let tick = self.next_tick;
+        self.next_tick = self.next_tick.wrapping_add(1);
+        tick
+    }
+
+    fn get(&mut self, kind: usize, key: &[u8; 32]) -> Option<&V> {
+        let tick = self.next_tick;
+        let entry = self.buckets[kind].get_mut(key)?;
+        self.next_tick = tick.wrapping_add(1);
+        entry.1 = tick;
+        Some(&entry.0)
+    }
+
+    fn insert(&mut self, kind: usize, key: [u8; 32], value: V) -> Option<V> {
+        if self.cap == 0 {
+            return Some(value);
+        }
+        let tick = self.bump_tick();
+        if let Some((slot, last_used)) = self.buckets[kind].get_mut(&key) {
+            *last_used = tick;
+            return Some(std::mem::replace(slot, value));
+        }
+        let evicted = if self.len() >= self.cap {
+            self.evict_lru()
+        } else {
+            None
+        };
+        self.buckets[kind].insert(key, (value, tick));
+        evicted
+    }
+
+    fn evict_lru(&mut self) -> Option<V> {
+        let mut oldest: Option<(usize, [u8; 32], u64)> = None;
+        for (bucket_idx, bucket) in self.buckets.iter().enumerate() {
+            for (&key, (_, tick)) in bucket {
+                if oldest.is_none_or(|(_, _, best)| *tick < best) {
+                    oldest = Some((bucket_idx, key, *tick));
+                }
+            }
+        }
+        let (bucket_idx, key, _) = oldest?;
+        self.buckets[bucket_idx].remove(&key).map(|(v, _)| v)
+    }
+
+    fn clear(&mut self) -> usize {
+        let count = self.len();
+        for bucket in &mut self.buckets {
+            bucket.clear();
+        }
+        count
+    }
+}
+
 /// The WGSL modules one device has made, keyed by SHA-256 of their source text so full WGSL
 /// source strings are not retained in memory. The memo holds the modules of one device; a call
 /// with another device starts it again. Index: runtime checks off (1), depth vertex contract (2).
 /// `D2R_SHADER_MODULE_MEMO=0`: every module made anew, as before.
 struct Memo {
+    modules: BoundedMemoBuckets<wgpu::ShaderModule>,
     device: wgpu::Device,
-    modules: [std::collections::HashMap<[u8; 32], wgpu::ShaderModule>; 4],
 }
 static MEMO: std::sync::Mutex<Option<Memo>> = std::sync::Mutex::new(None);
 static MEMO_COUNTS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
@@ -46,8 +121,12 @@ fn memo_get(device: &wgpu::Device, kind: usize, key: &[u8; 32]) -> Option<wgpu::
     if !memo_on() {
         return None;
     }
-    let slot = MEMO.lock().ok()?;
-    let found = slot.as_ref().filter(|m| m.device == *device)?.modules[kind].get(key).cloned();
+    let found = {
+        let mut slot = MEMO.lock().unwrap_or_else(|e| e.into_inner());
+        slot.as_mut()
+            .filter(|m| m.device == *device)
+            .and_then(|m| m.modules.get(kind, key).cloned())
+    };
     MEMO_COUNTS[found.is_some() as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     found
 }
@@ -56,20 +135,29 @@ fn memo_put(device: &wgpu::Device, kind: usize, key: [u8; 32], module: &wgpu::Sh
     if !memo_on() {
         return;
     }
-    let Ok(mut slot) = MEMO.lock() else { return };
-    if slot.as_ref().is_none_or(|m| m.device != *device) {
-        *slot = Some(Memo { device: device.clone(), modules: Default::default() });
-    }
-    if let Some(m) = slot.as_mut() {
-        m.modules[kind].insert(key, module.clone());
-    }
+    let mut dropped_memo: Option<Memo> = None;
+    let evicted = {
+        let mut slot = MEMO.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_none_or(|m| m.device != *device) {
+            dropped_memo = slot.replace(Memo {
+                device: device.clone(),
+                modules: BoundedMemoBuckets::new(DEFAULT_SHADER_MEMO_CAP),
+            });
+        }
+        slot.as_mut()
+            .and_then(|m| m.modules.insert(kind, key, module.clone()))
+    };
+    drop(evicted);
+    drop(dropped_memo);
 }
 
 /// Drop cached WGSL shader module handles once startup pipeline compilation settles.
 pub fn clear_memo() -> usize {
-    let Ok(mut slot) = MEMO.lock() else { return 0 };
-    let Some(m) = slot.take() else { return 0 };
-    m.modules.iter().map(std::collections::HashMap::len).sum()
+    let old = {
+        let mut slot = MEMO.lock().unwrap_or_else(|e| e.into_inner());
+        slot.take()
+    };
+    old.map_or(0, |mut m| m.modules.clear())
 }
 
 /// WGSL modules made anew and taken from the memo so far in this process.
@@ -257,5 +345,49 @@ mod tests {
         let before = hlsl(&ir);
         assert!(invariant_vertex_position(&mut ir).is_err());
         assert_eq!(hlsl(&ir), before);
+    }
+
+    #[test]
+    fn bounded_memo_buckets_evicts_lru_across_kinds() {
+        let mut cache = BoundedMemoBuckets::new(3);
+        let k0 = [0u8; 32];
+        let k1 = [1u8; 32];
+        let k2 = [2u8; 32];
+        let k3 = [3u8; 32];
+        let k4 = [4u8; 32];
+
+        assert_eq!(cache.insert(0, k0, "k0"), None);
+        assert_eq!(cache.insert(1, k1, "k1"), None);
+        assert_eq!(cache.insert(2, k2, "k2"), None);
+        assert_eq!(cache.len(), 3);
+
+        assert_eq!(cache.get(0, &k0), Some(&"k0"));
+
+        assert_eq!(cache.insert(3, k3, "k3"), Some("k1"));
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get(1, &k1), None);
+        assert_eq!(cache.get(0, &k0), Some(&"k0"));
+        assert_eq!(cache.get(2, &k2), Some(&"k2"));
+        assert_eq!(cache.get(3, &k3), Some(&"k3"));
+
+        assert_eq!(cache.insert(0, k0, "k0_v2"), Some("k0"));
+        assert_eq!(cache.len(), 3);
+
+        assert_eq!(cache.insert(1, k4, "k4"), Some("k2"));
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get(2, &k2), None);
+        assert_eq!(cache.get(0, &k0), Some(&"k0_v2"));
+        assert_eq!(cache.get(3, &k3), Some(&"k3"));
+        assert_eq!(cache.get(1, &k4), Some(&"k4"));
+
+        assert_eq!(cache.clear(), 3);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.clear(), 0);
+    }
+
+    #[test]
+    fn clear_memo_is_idempotent() {
+        let _ = clear_memo();
+        assert_eq!(clear_memo(), 0);
     }
 }

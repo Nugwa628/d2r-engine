@@ -220,8 +220,8 @@ fn shader_source(repo: &Path, rec: &ParticleRecord, stage: Stage) -> Result<Sour
 
 /// Both stages of a record from one container read and one resource hash (was two reads, two resource hashes
 /// and two more inside `extract_original`).
-fn shader_sources(repo: &Path, rec: &ParticleRecord) -> (Result<SourceShader>, Result<SourceShader>) {
-    match load_shader_container(repo, rec) {
+fn shader_sources_with_sha(repo: &Path, rec: &ParticleRecord, precomputed_sha: Option<&str>) -> (Result<SourceShader>, Result<SourceShader>) {
+    match load_shader_container_with_sha(repo, rec, precomputed_sha) {
         Ok(c) => (shader_slice(&c, rec, Stage::Vertex), shader_slice(&c, rec, Stage::Fragment)),
         Err(e) => {
             let e = e.to_string();
@@ -240,26 +240,35 @@ fn shader_slice(c: &ShaderContainer, rec: &ParticleRecord, stage: Stage) -> Resu
     SourceShader::from_authenticated_slice(id, Arc::from(slice)).map_err(bad)
 }
 
-fn load_shader_container(repo: &Path, rec: &ParticleRecord) -> Result<ShaderContainer> {
-    let bytes: Arc<[u8]> = match &rec.container_bytes {
-        Some(b) => b.clone(),
-        None => super::pack::read_file(&rec.container)?.into(), // In-entry packs
-    };
-    // Identity label only (the bytes come from `container`; SourceIdentity wants a relative path):
-    // repo-relative for package bundles; prepared bundles (prep cache,
-    // %LOCALAPPDATA%\D2RVS\cache\prepared\...) lie outside --root and are labelled `prepared/<path below it>`.
-    let rel = match rec.container.strip_prefix(repo) {
+pub(super) fn shader_container_rel(repo: &Path, container: &Path) -> String {
+    match container.strip_prefix(repo) {
         Ok(r) => r.to_string_lossy().replace('\\', "/"),
         Err(_) => {
-            let parts: Vec<String> = rec.container.components().filter_map(|c| match c {
+            let parts: Vec<String> = container.components().filter_map(|c| match c {
                 std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
                 _ => None,
             }).collect();
             let from = parts.iter().rposition(|s| s.eq_ignore_ascii_case("prepared")).unwrap_or(parts.len().saturating_sub(4));
             format!("prepared/{}", parts[(from + 1).min(parts.len())..].join("/"))
         }
+    }
+}
+
+#[cfg(test)]
+fn load_shader_container(repo: &Path, rec: &ParticleRecord) -> Result<ShaderContainer> {
+    load_shader_container_with_sha(repo, rec, None)
+}
+
+fn load_shader_container_with_sha(repo: &Path, rec: &ParticleRecord, precomputed_sha: Option<&str>) -> Result<ShaderContainer> {
+    let bytes: Arc<[u8]> = match &rec.container_bytes {
+        Some(b) => b.clone(),
+        None => super::pack::read_file(&rec.container)?.into(),
     };
-    let sha256 = hash(&bytes);
+    let rel = shader_container_rel(repo, &rec.container);
+    let sha256 = match precomputed_sha {
+        Some(s) if rec.container_bytes.is_some() => s.to_owned(),
+        _ => hash(&bytes),
+    };
     Ok(ShaderContainer { rel, bytes, sha256 })
 }
 /// castbg: the catalogue order of the pair numbering (profiles `map-particles/pair<index>`, and
@@ -408,7 +417,7 @@ fn prepare_pairs_scoped(catalogue: &Catalogue, repo: &Path, gameplay: bool) -> R
                 rows.push(serde_json::json!({"pair":pairs.len(),"VS":sha.0,"PS":sha.1,"pass":format!("{pass:?}"),"billboard":rec.billboard(),
                     "VS_payload":prepared.vertex.identity().payload_bytes_sha256,"PS_payload":prepared.fragment.identity().payload_bytes_sha256,"preparation_ms":ms})); // The stored digest (validate_artifact proves it equals payload().bytes_sha256() at store time), not a hash per start
                 let lit = cp.resources.iter().any(|r| r.class == RegisterClass::ConstantBuffer && r.register == 1);
-                pairs.push(ShaderPair { vs, ps, prepared: Arc::new(prepared), pass, billboard: rec.billboard(), lit, painted: rec.files.contains_key("vertex-colors.d12"), validated: t.validated });
+                pairs.push(ShaderPair { vs, ps, prepared, pass, billboard: rec.billboard(), lit, painted: rec.files.contains_key("vertex-colors.d12"), validated: t.validated });
                 by_sha.insert(sha, pairs.len() - 1);
                 pairs.len() - 1
             };
@@ -432,7 +441,7 @@ pub(super) struct TranslatedPair {
     vs: Result<SourceShader>,
     ps: Result<SourceShader>,
     callers: Option<(Result<CallerContract>, Result<CallerContract>)>,
-    prepared: Option<std::result::Result<d2r_shader_iridia::PreparedGraphics, String>>,
+    prepared: Option<std::result::Result<Arc<d2r_shader_iridia::PreparedGraphics>, String>>,
     /// prep B12 (1b): `validate_artifact` of a prepared pair (outside `ms`).
     validated: Option<std::result::Result<(), String>>,
     /// Caller inspection + preparation (the receipt's `preparation_ms`).
@@ -458,8 +467,26 @@ pub(super) fn laps() -> String {
     format!("summed ms: sources {:.0}, callers {:.0}, cache load/prepare {:.0}, validate {:.0}", v[0], v[1], v[2], v[3])
 }
 pub(super) fn translate_pair(repo: &Path, rec: &ParticleRecord, index: usize, cache: Option<&Path>) -> TranslatedPair {
-    let lap_start = std::time::Instant::now(); // paircause (diagnostic only)
-    let (vs, ps) = shader_sources(repo, rec);
+    let lap_start = std::time::Instant::now();
+    let keep_key = pair_keep::particle_pairs_keep_on()
+        .then(|| pair_keep::CpuPairKey::from_record(repo, rec, index, cache))
+        .flatten();
+    if let Some(key) = &keep_key
+        && let Some(cached) = pair_keep::cpu_pair_get(key)
+    {
+        let ms = lap_start.elapsed().as_secs_f64() * 1e3;
+        record_pair_lap(0, lap_start);
+        return TranslatedPair {
+            index: cached.index,
+            vs: Ok(cached.vs),
+            ps: Ok(cached.ps),
+            callers: Some((Ok(cached.callers.0), Ok(cached.callers.1))),
+            prepared: Some(Ok(cached.prepared)),
+            validated: Some(Ok(())),
+            ms,
+        };
+    }
+    let (vs, ps) = shader_sources_with_sha(repo, rec, keep_key.as_ref().and_then(pair_keep::CpuPairKey::in_memory_sha));
     let lap_start = record_pair_lap(0, lap_start);
     let mut t = TranslatedPair { index, vs, ps, callers: None, prepared: None, validated: None, ms: 0. };
     let (Ok(vs), Ok(ps)) = (&t.vs, &t.ps) else { return t };
@@ -470,21 +497,18 @@ pub(super) fn translate_pair(repo: &Path, rec: &ParticleRecord, index: usize, ca
         let profile = format!("map-particles/pair{index}");
         let draw = d2r_shader_iridia::stage_link::DrawContract { revision: d2r_shader_iridia::stage_link::DRAW_REVISION.into(), topology: "triangle-list".into(), base_group: 0, base_binding: 127 };
         let target = crate::background_iridia::background_target();
-        // prep P4: the stored preparation when the pair cache is on and holds this pair.
         let cache = super::pair_cache::entry(cache, &profile, vs, ps, cv, cp, &draw, &target);
         t.prepared = Some(match cache.as_ref().and_then(|c| c.load(&profile, vs, ps)) {
-            // `load` returns only entries validated when stored (marked) whose profile
-            // and source identities match; it hashes nothing and the artifact is not validated again.
             Some(p) => {
                 t.validated = Some(Ok(()));
-                Ok(p)
+                Ok(Arc::new(p))
             }
             None => {
                 let r = d2r_shader_iridia::prepare_controlled_graphics(&profile, vs, ps, cv, cp, &draw, &target, None).map_err(|e| e.to_string());
                 if let (Some(c), Ok(p)) = (&cache, &r) {
                     c.store(p);
                 }
-                r
+                r.map(Arc::new)
             }
         });
     }
@@ -495,6 +519,22 @@ pub(super) fn translate_pair(repo: &Path, rec: &ParticleRecord, index: usize, ca
         t.validated = Some(p.validate_artifact().map_err(|e| e.to_string()));
     }
     record_pair_lap(3, lap_start);
+    if let Some(key) = keep_key
+        && !d2r_assets::stop::requested()
+        && matches!(t.validated, Some(Ok(())))
+        && let (Ok(vs), Ok(ps), Some((Ok(cv), Ok(cp))), Some(Ok(prepared))) = (&t.vs, &t.ps, &t.callers, &t.prepared)
+    {
+        pair_keep::cpu_pair_put(
+            key,
+            pair_keep::CachedCpuPair {
+                index,
+                vs: vs.clone(),
+                ps: ps.clone(),
+                callers: (cv.clone(), cp.clone()),
+                prepared: Arc::clone(prepared),
+            },
+        );
+    }
     t
 }
 
@@ -514,6 +554,7 @@ pub fn translate_pairs_ahead(catalogue: &std::sync::Arc<Catalogue>, repo: &Path)
     // Laps of the ahead work, part of the scene's "particle catalogue" start item.
     let t0 = std::time::Instant::now();
     let (mut pairs_n, mut pairs_s, mut images_n, mut images_s) = (0usize, 0f64, None, None);
+    let (mut dhits, mut dmisses) = (0u64, 0u64);
     std::thread::scope(|s| {
         // prep B12 (scene item 1a): the record textures decoded meanwhile (D2R_IMAGES_AHEAD=0: in prepare_at, as before).
         let images = std::env::var("D2R_IMAGES_AHEAD").map_or(true, |v| v != "0").then(|| {
@@ -524,7 +565,11 @@ pub fn translate_pairs_ahead(catalogue: &std::sync::Arc<Catalogue>, repo: &Path)
                 (m, bcn, t.elapsed().as_secs_f64())
             })
         });
+        let before_keep = pair_keep::cpu_pair_cache_stats();
         let done = translate_pairs_parallel(catalogue, repo);
+        let after_keep = pair_keep::cpu_pair_cache_stats();
+        dmisses = after_keep.0.saturating_sub(before_keep.0);
+        dhits = after_keep.1.saturating_sub(before_keep.1);
         (pairs_n, pairs_s) = (done.len(), t0.elapsed().as_secs_f64());
         *EARLY_PAIRS.lock().unwrap_or_else(|p| p.into_inner()) = Some((std::sync::Arc::downgrade(catalogue), done));
         if let Some(Ok((images, bcn, s))) = images.map(|j| j.join().inspect_err(|_| crate::host_jobs::record_panic("cast image decode"))) {
@@ -534,7 +579,7 @@ pub fn translate_pairs_ahead(catalogue: &std::sync::Arc<Catalogue>, repo: &Path)
         }
     });
     println!(
-        "906 particle catalogue ahead (catlap1177): {pairs_n} unique pairs in {pairs_s:.1} s, {} images decoded in {} beside them, both {:.1} s; pair cache (paircause): {}",
+        "906 particle catalogue ahead (catlap1177): {pairs_n} unique pairs in {pairs_s:.1} s, {} images decoded in {} beside them, both {:.1} s; pair cache (paircause): {}; pair_keep: {dhits} hits, {dmisses} misses",
         images_n.map_or("-".to_owned(), |n| n.to_string()),
         images_s.map_or("- (D2R_IMAGES_AHEAD=0)".to_owned(), |s| format!("{s:.1} s")),
         t0.elapsed().as_secs_f64(),
@@ -1200,7 +1245,22 @@ fn pair_gpu(device: &wgpu::Device, p: &ShaderPair, compare: wgpu::CompareFunctio
         None => pair.validate_artifact().map_err(bad)?,
     }
     laps.validate += lap(&mut lt);
-    let (bindings, transport) = pair_bindings(pair)?;
+    let vs_entry = pair.vertex.entry_point().map_err(bad)?;
+    let ps_entry = pair.fragment.entry_point().map_err(bad)?;
+    let keep_key = pair_keep::particle_pairs_keep_on()
+        .then(|| pair_keep::ParticlePairPipelineKey::from_pair(p, vs_entry, ps_entry, compare));
+    if let Some(key) = &keep_key
+        && let Some(cached) = pair_keep::gpu_pair_get(device, key)
+    {
+        return Ok(cached);
+    }
+    let scopes = [
+        device.push_error_scope(wgpu::ErrorFilter::Validation),
+        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
+        device.push_error_scope(wgpu::ErrorFilter::Internal),
+    ];
+    let built = (|| -> Result<ShaderPairGpu> {
+        let (bindings, transport) = pair_bindings(pair)?;
         let mut layouts = Vec::new();
         let mut dynamic: [Vec<(u32, Dyn)>; 2] = Default::default();
         for (stage, rows) in bindings.iter().enumerate() {
@@ -1229,24 +1289,41 @@ fn pair_gpu(device: &wgpu::Device, p: &ShaderPair, compare: wgpu::CompareFunctio
         need(uniform <= limits.max_dynamic_uniform_buffers_per_pipeline_layout && storage <= limits.max_dynamic_storage_buffers_per_pipeline_layout, "frame-ring bindings within the dynamic offset limits")?;
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("887 exact original material"), bind_group_layouts: &[Some(&layouts[0]), Some(&layouts[1])], immediate_size: 0 });
         lap(&mut lt);
-        let vs = create_shader_module(device, pair.vertex.payload(), naga::ShaderStage::Vertex, pair.vertex.entry_point().map_err(bad)?)?;
-        let ps = create_shader_module(device, pair.fragment.payload(), naga::ShaderStage::Fragment, pair.fragment.entry_point().map_err(bad)?)?;
+        let vs = create_shader_module(device, pair.vertex.payload(), naga::ShaderStage::Vertex, vs_entry)?;
+        let ps = create_shader_module(device, pair.fragment.payload(), naga::ShaderStage::Fragment, ps_entry)?;
         laps.modules += lap(&mut lt);
         let mut attrs = pair_attributes(p);
-        super::enchant::deform_attributes(&p.vs.identity().path, &mut attrs); // UV_MODE 1 ribbon pair only: ATTR6 (ratios) at the VFX76 colour
+        super::enchant::deform_attributes(&p.vs.identity().path, &mut attrs);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("887 original map particle pair"),
             layout: Some(&layout),
-            vertex: wgpu::VertexState { module: &vs, entry_point: Some(pair.vertex.entry_point().map_err(bad)?), compilation_options: Default::default(), buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 76, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs })] },
+            vertex: wgpu::VertexState { module: &vs, entry_point: Some(vs_entry), compilation_options: Default::default(), buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 76, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs })] },
             primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState { format: crate::map_terrain::scene_depth_format() /* depth24 */, depth_write_enabled: Some(opaque_depth_write(p.pass)), depth_compare: Some(compare), stencil: Default::default(), bias: Default::default() }),
+            depth_stencil: Some(wgpu::DepthStencilState { format: crate::map_terrain::scene_depth_format(), depth_write_enabled: Some(opaque_depth_write(p.pass)), depth_compare: Some(compare), stencil: Default::default(), bias: Default::default() }),
             multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState { module: &ps, entry_point: Some(pair.fragment.entry_point().map_err(bad)?), compilation_options: Default::default(), targets: &particle_color_targets(p.pass) }),
+            fragment: Some(wgpu::FragmentState { module: &ps, entry_point: Some(ps_entry), compilation_options: Default::default(), targets: &particle_color_targets(p.pass) }),
             multiview_mask: None,
             cache: None,
         });
         laps.pipelines += lap(&mut lt);
-    Ok(ShaderPairGpu { pipeline, layouts, bindings, pass: p.pass, transport, lit: p.lit, dynamic })
+        Ok(ShaderPairGpu { pipeline, layouts, bindings, pass: p.pass, transport, lit: p.lit, dynamic })
+    })();
+    let errors: Vec<String> = scopes
+        .into_iter()
+        .rev()
+        .filter_map(|sc| crate::map_terrain::pollster_block(sc.pop()))
+        .map(|e| e.to_string())
+        .collect();
+    let built = match built {
+        Ok(g) if errors.is_empty() => g,
+        Ok(_) => return Err(bad(format!("GPU preparation errors: {errors:?}"))),
+        Err(e) if errors.is_empty() => return Err(e),
+        Err(e) => return Err(bad(format!("{e}; GPU scope errors: {errors:?}"))),
+    };
+    if let Some(key) = keep_key && !d2r_assets::stop::requested() {
+        pair_keep::gpu_pair_put(device, key, built.clone());
+    }
+    Ok(built)
 }
 /// One record's geometry, textures and samplers (moved unchanged from `prepare_at`).
 #[allow(clippy::too_many_arguments)]
@@ -1829,7 +1906,7 @@ fn late_pair(rec: &ParticleRecord, t: TranslatedPair) -> Result<ShaderPair> {
     };
     let prepared = t.prepared.expect("preparation follows valid callers").map_err(|e| bad(format!("original pair {}/{} controlled-stage gap: {e}", &rec.vs.2[..12], &rec.ps.2[..12])))?;
     let lit = cp.resources.iter().any(|r| r.class == RegisterClass::ConstantBuffer && r.register == 1);
-    Ok(ShaderPair { vs, ps, prepared: Arc::new(prepared), pass: particle_pass(rec), billboard: rec.billboard(), lit, painted: rec.files.contains_key("vertex-colors.d12"), validated: t.validated })
+    Ok(ShaderPair { vs, ps, prepared, pass: particle_pass(rec), billboard: rec.billboard(), lit, painted: rec.files.contains_key("vertex-colors.d12"), validated: t.validated })
 }
 /// Whether a streamed late build hands its untranslated pairs to the stream's
 /// pool (on unless `D2R_CAST_PAIRS_LAZY=0`).
@@ -3588,6 +3665,12 @@ mod pipes; // The cast stream's pairs built on worker threads
 pub(crate) mod pathkey;
 /// imageshare (perfb PF4, integrated by hitch): opt-in image reuse between particle caches of one device.
 pub mod imageshare;
+mod pair_keep;
+pub use pair_keep::{
+    PARTICLE_PAIRS_KEEP_ENV, clear_all_pair_caches, clear_cpu_pair_cache, cpu_pair_cache_stats,
+    pair_pipeline_cache_generation, pair_pipeline_cache_stats, particle_pairs_keep_from,
+    particle_pairs_keep_on, release_pair_pipeline_cache,
+};
 
 #[cfg(test)]
 mod tests {
@@ -3867,7 +3950,7 @@ mod tests {
         for (i, t) in taken {
             assert_eq!(t.index(), base + i);
             let p = t.prepared.unwrap().unwrap();
-            assert_eq!(serde_json::to_vec(&p).unwrap(), serde_json::to_vec(&*plain[i].prepared).unwrap(), "{}", p.profile);
+            assert_eq!(serde_json::to_vec(&*p).unwrap(), serde_json::to_vec(&*plain[i].prepared).unwrap(), "{}", p.profile);
         }
         // 2. End to end: the late build with a finished prefetch gives the same pairs and record map.
         start_prefetch(&cat.effects, &repo);
@@ -4028,11 +4111,13 @@ mod tests {
                 assert_eq!(a.prepared, b.prepared);
             }
         };
+        clear_cpu_pair_cache();
         pc::set_for_test(None);
         assert!(pc::current().is_none(), "plain pass needs an uncached process");
         let t = std::time::Instant::now();
         let (plain, _, _) = prepare_pairs(&cat, &repo).unwrap();
         let plain_s = t.elapsed().as_secs_f64();
+        clear_cpu_pair_cache();
         pc::set_for_test(Some(dir.clone()));
         let (cold, _, _) = prepare_pairs(&cat, &repo).unwrap();
         let n = plain.len();
@@ -4040,6 +4125,7 @@ mod tests {
         assert_eq!(pc::counts(), (0, n, 0), "cold: every pair stored");
         same(&plain, &cold);
         let dir = snapshot(&dir, "warm");
+        clear_cpu_pair_cache();
         pc::set_for_test(Some(dir.clone()));
         let t = std::time::Instant::now();
         let (warm, _, _) = prepare_pairs(&cat, &repo).unwrap();
@@ -4088,11 +4174,13 @@ mod tests {
             bytes = compress_slice_to_vec(&bytes, CompressionLevel::from_level(5));
         }
         fs::write(first, bytes).unwrap();
+        clear_cpu_pair_cache();
         pc::set_for_test(Some(dir.clone()));
         let (repaired, _, _) = prepare_pairs(&cat, &repo).unwrap();
         assert_eq!(pc::counts(), (n - 1, 1, 1), "one refused and rewritten");
         same(&plain, &repaired);
         let dir = snapshot(&dir, "verified");
+        clear_cpu_pair_cache();
         pc::set_for_test(Some(dir.clone()));
         let (verified, _, _) = prepare_pairs(&cat, &repo).unwrap();
         assert_eq!(pc::counts(), (n, 0, 0), "repaired cache must reload from disk");

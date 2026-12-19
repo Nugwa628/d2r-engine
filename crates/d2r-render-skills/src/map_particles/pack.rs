@@ -655,6 +655,44 @@ fn index(at: &At) -> std::io::Result<Index> {
     Ok(index)
 }
 
+/// Content-change stamp for a loose or in-entry packed file.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FileStamp {
+    Loose { len: u64, mtime_nanos: Option<u128> },
+    Packed { pack: PathBuf, pack_len: u64, pack_mtime_nanos: Option<u128>, offset: u64, entry_len: u64 },
+}
+
+fn metadata_stamp(meta: &std::fs::Metadata) -> (u64, Option<u128>) {
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    (meta.len(), mtime_nanos)
+}
+
+/// Content-change stamp for `path`, checking disk first and falling back to an in-entry pack
+/// (same lookup order as [`read_file`]). Returns `None` when absent in both.
+pub fn file_stamp(path: &Path) -> Option<FileStamp> {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let (len, mtime_nanos) = metadata_stamp(&meta);
+            return Some(FileStamp::Loose { len, mtime_nanos });
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    for bundle in path.ancestors().skip(1).take(4) {
+        let Some(at) = locate_in_entry(bundle) else { continue };
+        let Some(name) = rel(&at.entry, path) else { return None };
+        let Some(&(offset, entry_len)) = index(&at).ok()?.get(&name) else { return None };
+        let meta = std::fs::metadata(&at.pack).ok()?;
+        let (pack_len, pack_mtime_nanos) = metadata_stamp(&meta);
+        return Some(FileStamp::Packed { pack: at.pack, pack_len, pack_mtime_nanos, offset, entry_len });
+    }
+    None
+}
+
 /// File `path` of a prepared entry, from disk, else from the in-entry pack of the bundle
 /// that holds it (same bytes). Other paths read as `std::fs::read`.
 pub fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -983,5 +1021,36 @@ mod tests {
         assert!(!r.release_samples());
         assert!(keep.released().is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn file_stamp_covers_loose_packed_and_missing() {
+        let root_loose = tmp("file-stamp-loose");
+        let (_, b_loose) = entry(&root_loose);
+        let loose_path = b_loose.join("0").join("x.d12");
+        assert!(matches!(file_stamp(&loose_path), Some(FileStamp::Loose { len: 7, .. })));
+        assert!(file_stamp(&b_loose.join("0").join("absent.d12")).is_none());
+
+        let root_packed = tmp("file-stamp-packed");
+        let (e_packed, b_packed) = entry(&root_packed);
+        let mut files = BTreeMap::new();
+        files.insert("bundles/fx-a/effect.d12".to_owned(), b"effect".to_vec());
+        files.insert("bundles/fx-a/0/x.d12".to_owned(), b"x-bytes".to_vec());
+        let packed_bytes = entry_pack("bundles/fx-a", &files).unwrap();
+        let pack_path = e_packed.join("bundles").join("fx-a.pack");
+        std::fs::remove_dir_all(&b_packed).unwrap();
+        std::fs::write(&pack_path, &packed_bytes).unwrap();
+        let out = serde_json::json!({"outputs": [["bundles/fx-a.pack", packed_bytes.len(), "-"]]});
+        std::fs::write(e_packed.join("ENTRY.json"), serde_json::to_vec(&out).unwrap()).unwrap();
+
+        let packed_member = b_packed.join("0").join("x.d12");
+        let stamp1 = file_stamp(&packed_member);
+        assert!(matches!(stamp1, Some(FileStamp::Packed { entry_len: 7, .. })));
+        assert!(file_stamp(&b_packed.join("0").join("absent.d12")).is_none());
+
+        std::fs::remove_file(&pack_path).unwrap();
+        assert!(file_stamp(&packed_member).is_none());
+        let _ = std::fs::remove_dir_all(&root_loose);
+        let _ = std::fs::remove_dir_all(&root_packed);
     }
 }

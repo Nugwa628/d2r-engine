@@ -137,6 +137,8 @@ impl Drop for AppGpu {
         if LIVE_APP_GPUS.fetch_sub(1, Ordering::AcqRel) == 1 {
             crate::map_terrain::release_pipeline_cache();
             crate::map_standard::release_pipeline_cache();
+            #[cfg(feature = "map-particles")]
+            crate::map_particles::particle_gpu::release_pair_pipeline_cache();
             crate::terrain_cache_compute::release_resident_rings();
             crate::shader_checks::clear_memo();
         }

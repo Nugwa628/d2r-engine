@@ -8189,6 +8189,8 @@ pub(crate) fn reset_session_render_state(keep_device_pipelines: bool) {
         crate::terrain_cache_compute::release_resident_rings();
         crate::map_terrain::release_pipeline_cache();
         crate::map_standard::release_pipeline_cache();
+        #[cfg(feature = "map-particles")]
+        crate::map_particles::particle_gpu::release_pair_pipeline_cache();
         crate::shader_checks::clear_memo();
     }
 }
@@ -8369,7 +8371,7 @@ impl Scene {
                 shadow_unfitted_frames terrain_ring_overflow_logged ring_m_full_since shadow_unfitted_since
                 receipt dev
             );
-            reset_session_render_state(super::app_device::has_live_app_gpu());
+            reset_session_render_state(super::client::keep_device_caches_live());
             return format!(
                 "{:.0} ms in all (par_drop; D2R_CLOSE_PAR_DROP=0 seq); fields of 20 ms or more (ms): {}",
                 t0.elapsed().as_secs_f64() * 1e3,
@@ -8394,7 +8396,45 @@ impl Scene {
             vram_holds vram_evictions vram_cap vram_cap_holds vram_peak anchor_bound_peak idle_keep prime_no_draw hole_last visible_missing_last upload_probe_print
             upload_progress_at shadow_unfitted_frames terrain_ring_overflow_logged ring_m_full_since shadow_unfitted_since receipt workers
         );
-        reset_session_render_state(super::app_device::has_live_app_gpu());
+        reset_session_render_state(super::client::keep_device_caches_live());
         format!("{:.0} ms in all; fields of 20 ms or more (ms): {}", t0.elapsed().as_secs_f64() * 1e3, if slow.is_empty() { "none".to_owned() } else { slow.join(", ") })
+    }
+}
+
+#[cfg(test)]
+mod particle_pair_cache_lifecycle_tests {
+    #[test]
+    fn reset_session_render_state_keep_true_preserves_pair_pipeline_generation() {
+        #[cfg(feature = "map-particles")]
+        let before = crate::map_particles::particle_gpu::pair_pipeline_cache_generation();
+        super::reset_session_render_state(true);
+        #[cfg(feature = "map-particles")]
+        assert_eq!(
+            crate::map_particles::particle_gpu::pair_pipeline_cache_generation(),
+            before
+        );
+    }
+
+    #[test]
+    fn reset_session_render_state_keep_false_releases_idempotently() {
+        super::reset_session_render_state(false);
+        #[cfg(feature = "map-particles")]
+        let gen_after_first = crate::map_particles::particle_gpu::pair_pipeline_cache_generation();
+        super::reset_session_render_state(false);
+        #[cfg(feature = "map-particles")]
+        {
+            assert_eq!(
+                crate::map_particles::particle_gpu::pair_pipeline_cache_generation(),
+                gen_after_first
+            );
+            assert_eq!(crate::map_particles::particle_gpu::release_pair_pipeline_cache(), 0);
+        }
+    }
+
+    #[test]
+    fn world_scene_release_cold_caches_is_idempotent_without_live_device() {
+        assert!(!super::super::client::keep_device_caches_live());
+        super::super::client::WorldScene::release_cold_caches();
+        super::super::client::WorldScene::release_cold_caches();
     }
 }
