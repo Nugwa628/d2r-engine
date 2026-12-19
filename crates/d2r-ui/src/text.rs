@@ -284,27 +284,43 @@ impl Style {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ShapedGlyph {
+    x: f32,
+    slot: GlyphSlot,
+}
+
 pub struct Fonts {
     faces: Vec<FontArc>,
     pub atlas: Atlas,
+    shaped: Vec<ShapedGlyph>,
 }
 
 impl Fonts {
     pub fn new(assets: &Assets) -> Result<Self, String> {
         // shared handles: no font bytes are copied per Fonts (BlizzardGlobal is 8 MB)
         let faces = Face::ALL.into_iter().map(|f| assets.font(f).ok_or_else(|| format!("font {f:?}: not loaded"))).collect::<Result<_, _>>()?;
-        Ok(Fonts { faces, atlas: Atlas::new() })
+        Ok(Fonts { faces, atlas: Atlas::new(), shaped: Vec::new() })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_font_arc(font: FontArc) -> Self {
+        let faces = vec![font; Face::COUNT];
+        Fonts { faces, atlas: Atlas::new(), shaped: Vec::new() }
+    }
+
+    fn scale_for_face(font: &FontArc, em_px: f32) -> PxScale {
+        let upem = font.units_per_em().unwrap_or(1000.);
+        PxScale::from(em_px * font.height_unscaled() / upem)
     }
 
     #[cfg(test)]
     pub(crate) fn empty_for_test() -> Self {
-        Fonts { faces: Vec::new(), atlas: Atlas::new() }
+        Fonts { faces: Vec::new(), atlas: Atlas::new(), shaped: Vec::new() }
     }
 
     fn scale(&self, face: Face, em_px: f32) -> PxScale {
-        let f = &self.faces[face as usize];
-        let upem = f.units_per_em().unwrap_or(1000.);
-        PxScale::from(em_px * f.height_unscaled() / upem)
+        Self::scale_for_face(&self.faces[face as usize], em_px)
     }
 
     /// Pixel width of `text` at `em_px` pixels per em.
@@ -364,24 +380,27 @@ impl Fonts {
         (sf.ascent(), sf.descent())
     }
 
-    fn slot(&mut self, face: Face, em_px: f32, g: GlyphId) -> Option<GlyphSlot> {
-        let size_key = (em_px * 4.).round() as u32; // quarter-pixel size buckets
+    fn slot_for_face(
+        font: &FontArc,
+        atlas: &mut Atlas,
+        face: Face,
+        size_key: u32,
+        slot_scale: PxScale,
+        g: GlyphId,
+    ) -> Option<GlyphSlot> {
         let key = (face, size_key, g.0);
-        if let Some(s) = self.atlas.slots.get(&key) {
+        if let Some(s) = atlas.slots.get(&key) {
             return *s;
         }
-        let em = size_key as f32 / 4.;
-        let f = self.faces[face as usize].clone();
-        let scale = self.scale(face, em);
-        let out = f.outline_glyph(g.with_scale_and_position(scale, ab_glyph::point(0., 0.))).and_then(|og| {
+        let out = font.outline_glyph(g.with_scale_and_position(slot_scale, ab_glyph::point(0., 0.))).and_then(|og| {
             let b = og.px_bounds();
             let (w, h) = (b.width().ceil() as u32, b.height().ceil() as u32);
             if w == 0 || h == 0 {
                 return None;
             }
-            let at = self.atlas.alloc(w, h)?;
-            let aw = self.atlas.w;
-            let buf = &mut self.atlas.rgba;
+            let at = atlas.alloc(w, h)?;
+            let aw = atlas.w;
+            let buf = &mut atlas.rgba;
             og.draw(|x, y, c| {
                 let o = (((at[1] + y) * aw + at[0] + x) * 4) as usize;
                 buf[o] = 255;
@@ -389,11 +408,27 @@ impl Fonts {
                 buf[o + 2] = 255;
                 buf[o + 3] = (c.clamp(0., 1.) * 255.).round() as u8;
             });
-            self.atlas.record_dirty([at[0], at[1], w, h]);
+            atlas.record_dirty([at[0], at[1], w, h]);
             Some(GlyphSlot { x: at[0], y: at[1], w, h, ox: b.min.x, oy: b.min.y })
         });
-        self.atlas.slots.insert(key, out);
+        atlas.slots.insert(key, out);
         out
+    }
+
+    fn emit_shaped(list: &mut DrawList, shaped: &[ShapedGlyph], pen: [f32; 2], color: [f32; 4]) {
+        if color[3] <= 0. {
+            return;
+        }
+        for &ShapedGlyph { x: gx, slot: s } in shaped {
+            let dx = (pen[0] + gx + s.ox).round();
+            let dy = (pen[1] + s.oy).round();
+            list.quad(
+                Tex::Glyphs,
+                [s.x as f32, s.y as f32, s.w as f32, s.h as f32],
+                [dx, dy, s.w as f32, s.h as f32],
+                color,
+            );
+        }
     }
 
     /// Draws one line; `scale` = output height / 2160. Returns the drawn width (pixels).
@@ -407,14 +442,32 @@ impl Fonts {
     pub fn draw_bounds(&mut self, list: &mut DrawList, text: &str, style: &Style, area: Rect, scale: f32) -> (f32, Option<Rect>) {
         let start = list.quads.len();
         let em = em_px(style.size, scale);
-        let width = self.measure(style.face, em, style.kerning, text);
-        let (asc, desc) = self.metrics(style.face, em);
+        let f = &self.faces[style.face as usize];
+        let sf = f.as_scaled(Self::scale_for_face(f, em));
+        let (asc, desc) = (sf.ascent(), sf.descent());
+        let size_key = (em * 4.).round() as u32;
+        let slot_scale = Self::scale_for_face(f, size_key as f32 / 4.);
+
+        self.shaped.clear();
+        let mut width = 0.;
+        let mut prev: Option<GlyphId> = None;
+        for ch in text.chars() {
+            let g = sf.glyph_id(ch);
+            if let Some(p) = prev {
+                width += sf.kern(p, g);
+            }
+            if let Some(slot) = Self::slot_for_face(f, &mut self.atlas, style.face, size_key, slot_scale, g) {
+                self.shaped.push(ShapedGlyph { x: width, slot });
+            }
+            width += sf.h_advance(g) * style.kerning;
+            prev = Some(g);
+        }
+
         let x = match style.h {
             HAlign::Left => area.x,
             HAlign::Center => area.x + (area.w - width) * 0.5,
             HAlign::Right => area.right() - width,
         };
-        // baseline: the line box (ascent - descent) placed in the area
         let line_h = asc - desc;
         let top = match style.v {
             VAlign::Top => area.y,
@@ -423,35 +476,19 @@ impl Fonts {
         };
         let baseline = top + asc;
         if let Some((c, off)) = style.shadow {
-            self.line(list, text, style, em, [x + off[0] * scale, baseline + off[1] * scale], [c[0], c[1], c[2], c[3] * style.color[3]]);
+            Self::emit_shaped(
+                list,
+                &self.shaped,
+                [x + off[0] * scale, baseline + off[1] * scale],
+                [c[0], c[1], c[2], c[3] * style.color[3]],
+            );
         }
-        self.line(list, text, style, em, [x, baseline], style.color);
+        Self::emit_shaped(list, &self.shaped, [x, baseline], style.color);
         let bounds = list.quads[start..].iter().map(|q| q.dst).reduce(|a, b| {
             let (x0, y0) = (a[0].min(b[0]), a[1].min(b[1]));
             [x0, y0, (a[0] + a[2]).max(b[0] + b[2]) - x0, (a[1] + a[3]).max(b[1] + b[3]) - y0]
         });
         (width, bounds.map(|d| Rect::new(d[0], d[1], d[2], d[3])))
-    }
-
-    fn line(&mut self, list: &mut DrawList, text: &str, style: &Style, em: f32, pen: [f32; 2], color: [f32; 4]) {
-        let f = self.faces[style.face as usize].clone();
-        let sf = f.as_scaled(self.scale(style.face, em));
-        let mut x = pen[0];
-        let mut prev: Option<GlyphId> = None;
-        for ch in text.chars() {
-            let g = sf.glyph_id(ch);
-            if let Some(p) = prev {
-                x += sf.kern(p, g);
-            }
-            // snap the pen to whole pixels so the cached bitmap stays sharp
-            if let Some(s) = self.slot(style.face, em, g) {
-                let dx = (x + s.ox).round();
-                let dy = (pen[1] + s.oy).round();
-                list.quad(Tex::Glyphs, [s.x as f32, s.y as f32, s.w as f32, s.h as f32], [dx, dy, s.w as f32, s.h as f32], color);
-            }
-            x += sf.h_advance(g) * style.kerning;
-            prev = Some(g);
-        }
     }
 }
 
@@ -488,10 +525,337 @@ mod point_size_tests {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{ATLAS_H, ATLAS_W, Atlas, Style};
+pub(crate) mod tests {
+    use super::{em_px, ATLAS_H, ATLAS_W, Atlas, Fonts, HAlign, Style, VAlign};
     use crate::assets::Face;
-    use crate::draw::{DrawList, Rect};
+    use crate::draw::{raster, DrawList, Rect, Tex};
+    use ab_glyph::{Font, FontArc, GlyphId, ScaleFont};
+
+    fn build_synthetic_ttf() -> Vec<u8> {
+        let num_glyphs: u16 = 97;
+        let glyph_id_of = |ch: char| -> u16 {
+            match ch {
+                '\u{0020}'..='\u{007E}' => (ch as u16) - 0x0020 + 1,
+                '\u{00FF}' => 96,
+                _ => 0,
+            }
+        };
+
+        let mut glyf = Vec::<u8>::new();
+        let mut loca = Vec::<u8>::new();
+        let mut hmtx = Vec::<u8>::new();
+
+        for gid in 0..num_glyphs {
+            loca.extend_from_slice(&((glyf.len() / 2) as u16).to_be_bytes());
+            let ch = match gid {
+                1..=95 => char::from_u32(0x20 + (gid - 1) as u32),
+                96 => Some('ÿ'),
+                _ => None,
+            };
+            let adv: u16 = match ch {
+                Some(' ') => 300,
+                Some('i' | 'l' | 'I' | '.' | ',' | ':') => 350,
+                Some('W' | 'M' | 'm' | 'w') => 800,
+                Some('0'..='9') => 550,
+                Some(_) => 600,
+                None => 500,
+            };
+            let lsb: i16 = if gid >= 2 { 40 } else { 0 };
+            hmtx.extend_from_slice(&adv.to_be_bytes());
+            hmtx.extend_from_slice(&lsb.to_be_bytes());
+
+            if gid >= 2 {
+                let x0: i16 = 40;
+                let x1: i16 = (adv as i16) - 40;
+                let y0: i16 = 0;
+                let y1: i16 = 600 + ((gid % 3) as i16) * 40;
+                glyf.extend_from_slice(&1i16.to_be_bytes());
+                glyf.extend_from_slice(&x0.to_be_bytes());
+                glyf.extend_from_slice(&y0.to_be_bytes());
+                glyf.extend_from_slice(&x1.to_be_bytes());
+                glyf.extend_from_slice(&y1.to_be_bytes());
+                glyf.extend_from_slice(&3u16.to_be_bytes());
+                glyf.extend_from_slice(&0u16.to_be_bytes());
+                glyf.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+                for dx in [x0, 0, x1 - x0, 0] {
+                    glyf.extend_from_slice(&dx.to_be_bytes());
+                }
+                for dy in [y0, y1 - y0, 0, -(y1 - y0)] {
+                    glyf.extend_from_slice(&dy.to_be_bytes());
+                }
+            }
+        }
+        loca.extend_from_slice(&((glyf.len() / 2) as u16).to_be_bytes());
+
+        let mut head = Vec::<u8>::with_capacity(54);
+        head.extend_from_slice(&1u16.to_be_bytes());
+        head.extend_from_slice(&0u16.to_be_bytes());
+        head.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        head.extend_from_slice(&0u32.to_be_bytes());
+        head.extend_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head.extend_from_slice(&0u16.to_be_bytes());
+        head.extend_from_slice(&1000u16.to_be_bytes());
+        head.extend_from_slice(&0i64.to_be_bytes());
+        head.extend_from_slice(&0i64.to_be_bytes());
+        head.extend_from_slice(&0i16.to_be_bytes());
+        head.extend_from_slice(&(-200i16).to_be_bytes());
+        head.extend_from_slice(&800i16.to_be_bytes());
+        head.extend_from_slice(&880i16.to_be_bytes());
+        head.extend_from_slice(&0u16.to_be_bytes());
+        head.extend_from_slice(&8u16.to_be_bytes());
+        head.extend_from_slice(&2i16.to_be_bytes());
+        head.extend_from_slice(&0i16.to_be_bytes());
+        head.extend_from_slice(&0i16.to_be_bytes());
+
+        let mut hhea = Vec::<u8>::with_capacity(36);
+        hhea.extend_from_slice(&1u16.to_be_bytes());
+        hhea.extend_from_slice(&0u16.to_be_bytes());
+        hhea.extend_from_slice(&880i16.to_be_bytes());
+        hhea.extend_from_slice(&(-200i16).to_be_bytes());
+        hhea.extend_from_slice(&0i16.to_be_bytes());
+        hhea.extend_from_slice(&800u16.to_be_bytes());
+        hhea.extend_from_slice(&0i16.to_be_bytes());
+        hhea.extend_from_slice(&0i16.to_be_bytes());
+        hhea.extend_from_slice(&800i16.to_be_bytes());
+        hhea.extend_from_slice(&1i16.to_be_bytes());
+        hhea.extend_from_slice(&0i16.to_be_bytes());
+        hhea.extend_from_slice(&0i16.to_be_bytes());
+        hhea.extend_from_slice(&[0u8; 8]);
+        hhea.extend_from_slice(&0i16.to_be_bytes());
+        hhea.extend_from_slice(&num_glyphs.to_be_bytes());
+
+        let mut maxp = Vec::<u8>::with_capacity(32);
+        maxp.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp.extend_from_slice(&num_glyphs.to_be_bytes());
+        maxp.extend_from_slice(&4u16.to_be_bytes());
+        maxp.extend_from_slice(&1u16.to_be_bytes());
+        maxp.extend_from_slice(&0u16.to_be_bytes());
+        maxp.extend_from_slice(&0u16.to_be_bytes());
+        maxp.extend_from_slice(&1u16.to_be_bytes());
+        maxp.extend_from_slice(&[0u8; 16]);
+
+        let mut cmap = Vec::<u8>::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        let seg_count: u16 = 3;
+        let sub_len: u16 = 14 + seg_count * 8 + 2;
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&sub_len.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&(seg_count * 2).to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&2u16.to_be_bytes());
+        for end in [0x007Eu16, 0x00FF, 0xFFFF] {
+            cmap.extend_from_slice(&end.to_be_bytes());
+        }
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        for start in [0x0020u16, 0x00FF, 0xFFFF] {
+            cmap.extend_from_slice(&start.to_be_bytes());
+        }
+        for delta in [(1i32 - 0x20) as i16, (96i32 - 0xFF) as i16, 1i16] {
+            cmap.extend_from_slice(&delta.to_be_bytes());
+        }
+        for _ in 0..seg_count {
+            cmap.extend_from_slice(&0u16.to_be_bytes());
+        }
+
+        let mut pairs: Vec<(u16, u16, i16)> = vec![
+            (glyph_id_of('A'), glyph_id_of('V'), -120),
+            (glyph_id_of('F'), glyph_id_of('a'), -60),
+            (glyph_id_of('T'), glyph_id_of('o'), -80),
+            (glyph_id_of('W'), glyph_id_of('e'), -70),
+        ];
+        pairs.sort_by_key(|&(l, r, _)| ((l as u32) << 16) | (r as u32));
+        let mut kern = Vec::<u8>::new();
+        kern.extend_from_slice(&0u16.to_be_bytes());
+        kern.extend_from_slice(&1u16.to_be_bytes());
+        let sub_len = (14 + pairs.len() * 6) as u16;
+        kern.extend_from_slice(&0u16.to_be_bytes());
+        kern.extend_from_slice(&sub_len.to_be_bytes());
+        kern.extend_from_slice(&1u16.to_be_bytes());
+        kern.extend_from_slice(&(pairs.len() as u16).to_be_bytes());
+        kern.extend_from_slice(&24u16.to_be_bytes());
+        kern.extend_from_slice(&2u16.to_be_bytes());
+        kern.extend_from_slice(&0u16.to_be_bytes());
+        for (l, r, v) in pairs {
+            kern.extend_from_slice(&l.to_be_bytes());
+            kern.extend_from_slice(&r.to_be_bytes());
+            kern.extend_from_slice(&v.to_be_bytes());
+        }
+
+        let tables: [([u8; 4], Vec<u8>); 8] = [
+            (*b"cmap", cmap),
+            (*b"glyf", glyf),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"kern", kern),
+            (*b"loca", loca),
+            (*b"maxp", maxp),
+        ];
+
+        let mut out = Vec::<u8>::new();
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+        out.extend_from_slice(&128u16.to_be_bytes());
+        out.extend_from_slice(&3u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut offset = 12 + tables.len() * 16;
+        for (tag, data) in &tables {
+            let sum = data
+                .chunks(4)
+                .fold(0u32, |acc, c| {
+                    let mut b = [0u8; 4];
+                    b[..c.len()].copy_from_slice(c);
+                    acc.wrapping_add(u32::from_be_bytes(b))
+                });
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&sum.to_be_bytes());
+            out.extend_from_slice(&(offset as u32).to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            offset += (data.len() + 3) & !3;
+        }
+        for (_, data) in &tables {
+            out.extend_from_slice(data);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn synthetic_test_fonts() -> Fonts {
+        let font = FontArc::try_from_vec(build_synthetic_ttf()).expect("valid synthetic TTF");
+        Fonts::from_font_arc(font)
+    }
+
+    fn draw_bounds_multi_pass_ref(
+        fonts: &mut Fonts,
+        list: &mut DrawList,
+        text: &str,
+        style: &Style,
+        area: Rect,
+        scale: f32,
+    ) -> (f32, Option<Rect>) {
+        let start = list.quads.len();
+        let em = em_px(style.size, scale);
+        let width = fonts.measure(style.face, em, style.kerning, text);
+        let (asc, desc) = fonts.metrics(style.face, em);
+        let x = match style.h {
+            HAlign::Left => area.x,
+            HAlign::Center => area.x + (area.w - width) * 0.5,
+            HAlign::Right => area.right() - width,
+        };
+        let line_h = asc - desc;
+        let top = match style.v {
+            VAlign::Top => area.y,
+            VAlign::Center => area.y + (area.h - line_h) * 0.5,
+            VAlign::Bottom => area.bottom() - line_h,
+        };
+        let baseline = top + asc;
+        let emit_line = |fonts: &mut Fonts, list: &mut DrawList, pen: [f32; 2], color: [f32; 4]| {
+            let f = fonts.faces[style.face as usize].clone();
+            let sf = f.as_scaled(fonts.scale(style.face, em));
+            let size_key = (em * 4.).round() as u32;
+            let slot_scale = fonts.scale(style.face, size_key as f32 / 4.);
+            let mut cur_x = pen[0];
+            let mut prev: Option<GlyphId> = None;
+            for ch in text.chars() {
+                let g = sf.glyph_id(ch);
+                if let Some(p) = prev {
+                    cur_x += sf.kern(p, g);
+                }
+                if let Some(s) = Fonts::slot_for_face(&f, &mut fonts.atlas, style.face, size_key, slot_scale, g) {
+                    let dx = (cur_x + s.ox).round();
+                    let dy = (pen[1] + s.oy).round();
+                    list.quad(
+                        Tex::Glyphs,
+                        [s.x as f32, s.y as f32, s.w as f32, s.h as f32],
+                        [dx, dy, s.w as f32, s.h as f32],
+                        color,
+                    );
+                }
+                cur_x += sf.h_advance(g) * style.kerning;
+                prev = Some(g);
+            }
+        };
+        if let Some((c, off)) = style.shadow {
+            emit_line(fonts, list, [x + off[0] * scale, baseline + off[1] * scale], [c[0], c[1], c[2], c[3] * style.color[3]]);
+        }
+        emit_line(fonts, list, [x, baseline], style.color);
+        let bounds = list.quads[start..].iter().map(|q| q.dst).reduce(|a, b| {
+            let (x0, y0) = (a[0].min(b[0]), a[1].min(b[1]));
+            [x0, y0, (a[0] + a[2]).max(b[0] + b[2]) - x0, (a[1] + a[3]).max(b[1] + b[3]) - y0]
+        });
+        (width, bounds.map(|d| Rect::new(d[0], d[1], d[2], d[3])))
+    }
+
+    #[test]
+    fn single_pass_shadowed_draw_bounds_matches_multi_pass_reference() {
+        let mut actual_fonts = synthetic_test_fonts();
+        let mut ref_fonts = synthetic_test_fonts();
+
+        let area = Rect::new(24.0, 16.0, 320.0, 64.0);
+        let shadow_color = [0.0, 0.0, 0.0, 200.0 / 255.0];
+        let shadow_offset = [3.0, 3.0];
+
+        let cases = [
+            ("AVATAR To Fallen We", HAlign::Left, VAlign::Top, 1.0, 0.5, Some((shadow_color, shadow_offset)), [1.0, 0.85, 0.4, 1.0], None),
+            ("AVATAR To Fallen We", HAlign::Center, VAlign::Center, 0.95, 0.5, Some((shadow_color, shadow_offset)), [1.0, 1.0, 1.0, 0.75], None),
+            ("AVATAR To Fallen We", HAlign::Right, VAlign::Bottom, 0.95, 0.75, Some((shadow_color, shadow_offset)), [0.8, 0.9, 1.0, 1.0], Some(Rect::new(40.0, 20.0, 220.0, 50.0))),
+            ("Shadowless Line", HAlign::Center, VAlign::Center, 1.0, 1.0, None, [0.9, 0.9, 0.9, 1.0], None),
+            ("     ", HAlign::Center, VAlign::Center, 1.0, 0.5, Some((shadow_color, shadow_offset)), [1.0; 4], None),
+            ("", HAlign::Left, VAlign::Top, 1.0, 0.5, Some((shadow_color, shadow_offset)), [1.0; 4], None),
+        ];
+
+        for (text, h, v, kerning, scale, shadow, color, clip) in cases {
+            let mut style = Style::new(Face::Exocet, 36.0, color).align(h, v);
+            style.kerning = kerning;
+            style.shadow = shadow;
+
+            let mut actual_list = DrawList::new();
+            let mut ref_list = DrawList::new();
+            if let Some(c) = clip {
+                actual_list.push_clip(c);
+                ref_list.push_clip(c);
+            }
+
+            let (actual_w, actual_b) = actual_fonts.draw_bounds(&mut actual_list, text, &style, area, scale);
+            let (ref_w, ref_b) = draw_bounds_multi_pass_ref(&mut ref_fonts, &mut ref_list, text, &style, area, scale);
+
+            assert_eq!(actual_w, actual_fonts.measure(style.face, em_px(style.size, scale), style.kerning, text));
+            assert_eq!(actual_w, ref_w, "width mismatch for {text:?}");
+            assert_eq!(actual_b, ref_b, "bounds mismatch for {text:?}");
+            assert_eq!(actual_list.quads.len(), ref_list.quads.len(), "quad count mismatch for {text:?}");
+
+            if shadow.is_some() && !actual_list.quads.is_empty() {
+                let half = actual_list.quads.len() / 2;
+                let expected_shadow_tint = [shadow_color[0], shadow_color[1], shadow_color[2], shadow_color[3] * color[3]];
+                assert!(actual_list.quads[..half].iter().all(|q| q.tint == expected_shadow_tint));
+                assert!(actual_list.quads[half..].iter().all(|q| q.tint == color));
+            }
+
+            for (i, (a, r)) in actual_list.quads.iter().zip(ref_list.quads.iter()).enumerate() {
+                assert_eq!(a.tex.key(), r.tex.key(), "tex mismatch at quad {i} for {text:?}");
+                assert_eq!(a.src, r.src, "src UV mismatch at quad {i} for {text:?}");
+                assert_eq!(a.dst, r.dst, "dst rect mismatch at quad {i} for {text:?}");
+                assert_eq!(a.tint, r.tint, "tint mismatch at quad {i} for {text:?}");
+                assert_eq!(a.hsv, r.hsv, "hsv mismatch at quad {i} for {text:?}");
+            }
+
+            let (rw, rh) = (400u32, 100u32);
+            let mut actual_px = vec![0u8; (rw * rh * 4) as usize];
+            let mut ref_px = vec![0u8; (rw * rh * 4) as usize];
+            raster(&actual_list, &actual_fonts.atlas, &mut actual_px, rw, rh);
+            raster(&ref_list, &ref_fonts.atlas, &mut ref_px, rw, rh);
+            assert_eq!(actual_px, ref_px, "rasterized pixels differ for {text:?}");
+        }
+    }
 
     #[test]
     fn empty_rects_do_not_bump_version_or_record_dirty_history() {

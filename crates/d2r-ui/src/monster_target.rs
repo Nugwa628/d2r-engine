@@ -316,67 +316,117 @@ fn draw_pip(list: &mut DrawList, cx: f32, cy: f32, size: f32, fill: [f32; 4]) {
     list.rect(Rect::new(cx - size * 0.5, cy - size * 0.5, size, size), fill);
 }
 
-fn draw_colored_centered_line(list: &mut DrawList, fonts: &mut Fonts, text: &str, style: &Style, vp_x: f32, y: f32, vp_w: f32, scale: f32) {
-    if !text.contains("ÿc") {
-        fonts.draw(list, text, style, Rect::new(vp_x, y, vp_w, 0.), scale);
-        return;
-    }
-    let mut runs: Vec<(String, [f32; 4], Option<[f32; 4]>)> = Vec::new();
-    let mut color = style.color;
-    let mut pip: Option<[f32; 4]> = None;
-    let mut cur = String::new();
-    let mut it = text.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == 'ÿ' && it.peek() == Some(&'c') {
-            it.next();
-            let Some(code) = it.next() else { break };
-            if !cur.is_empty() {
-                runs.push((std::mem::take(&mut cur), color, pip));
+struct ColorRun<'a> {
+    text: &'a str,
+    color: [f32; 4],
+    pip: Option<[f32; 4]>,
+}
+
+fn parse_color_runs(text: &str, base_color: [f32; 4], with_pips: bool) -> (Vec<ColorRun<'_>>, [f32; 4]) {
+    let mut runs = Vec::new();
+    let mut color = base_color;
+    let mut pip = None;
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(pos) = rest.find("ÿc") {
+            if pos > 0 {
+                runs.push(ColorRun { text: &rest[..pos], color, pip });
             }
-            color = immunity_code_color(code, style.color);
-            pip = immunity_pip_color(code);
+            let after = &rest[pos + "ÿc".len()..];
+            let Some(code) = after.chars().next() else { break };
+            color = immunity_code_color(code, color);
+            pip = with_pips.then(|| immunity_pip_color(code)).flatten();
+            rest = &after[code.len_utf8()..];
         } else {
-            cur.push(c);
+            runs.push(ColorRun { text: rest, color, pip });
+            break;
         }
     }
-    if !cur.is_empty() {
-        runs.push((cur, color, pip));
+    (runs, color)
+}
+
+fn measure_color_stripped(fonts: &Fonts, face: crate::assets::Face, em: f32, kerning: f32, text: &str) -> f32 {
+    if !text.contains("ÿc") {
+        return fonts.measure(face, em, kerning, text);
+    }
+    let mut total = 0.0;
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(pos) = rest.find("ÿc") {
+            if pos > 0 {
+                total += fonts.measure(face, em, kerning, &rest[..pos]);
+            }
+            let after = &rest[pos + "ÿc".len()..];
+            let Some(code) = after.chars().next() else { break };
+            rest = &after[code.len_utf8()..];
+        } else {
+            total += fonts.measure(face, em, kerning, rest);
+            break;
+        }
+    }
+    total
+}
+
+fn draw_colored_centered_in_rect(
+    list: &mut DrawList,
+    fonts: &mut Fonts,
+    text: &str,
+    style: &Style,
+    area: Rect,
+    scale: f32,
+    with_pips: bool,
+) -> [f32; 4] {
+    if !text.contains("ÿc") {
+        fonts.draw(list, text, &style.align(crate::text::HAlign::Center, style.v), area, scale);
+        return style.color;
+    }
+    let (runs, end_color) = parse_color_runs(text, style.color, with_pips);
+    if runs.is_empty() {
+        return end_color;
     }
     let em = em_px(style.size, scale);
     let pip_size = (em * 0.44).round().max(5.0);
     let pip_gap = (em * 0.25).round().max(3.0);
     let mut widths: Vec<f32> = Vec::with_capacity(runs.len());
-    for (s, _, p) in &runs {
-        let mut rw = fonts.measure(style.face, em, style.kerning, s);
-        if p.is_some() && !s.trim().is_empty() {
+    for run in &runs {
+        let mut rw = fonts.measure(style.face, em, style.kerning, run.text);
+        if run.pip.is_some() && !run.text.trim().is_empty() {
             rw += pip_size + pip_gap;
         }
         widths.push(rw);
     }
     let total: f32 = widths.iter().sum();
-    let mut x = vp_x + ((vp_w - total) * 0.5).max(4.0_f32.min(vp_w * 0.5));
+    let centered_x = area.x + (area.w - total) * 0.5;
+    let mut x = if with_pips {
+        centered_x.max(area.x + 4.0_f32.min(area.w * 0.5))
+    } else {
+        centered_x
+    };
     let left_style = style.align(crate::text::HAlign::Left, style.v);
-    for ((s, col, p), rw) in runs.iter().zip(widths) {
+    for (run, rw) in runs.iter().zip(widths) {
         let mut draw_x = x;
-        if let Some(pip_col) = *p && !s.trim().is_empty() {
-            let leading = s.len() - s.trim_start().len();
+        if let Some(pip_col) = run.pip
+            && !run.text.trim().is_empty()
+        {
+            let leading = run.text.len() - run.text.trim_start().len();
             let lead_w = if leading > 0 {
-                fonts.measure(style.face, em, style.kerning, &s[..leading])
+                fonts.measure(style.face, em, style.kerning, &run.text[..leading])
             } else {
                 0.0
             };
             let pip_cx = draw_x + lead_w + pip_size * 0.5;
-            let pip_cy = y + em * 0.52;
+            let pip_cy = area.y + em * 0.52;
             draw_pip(list, pip_cx, pip_cy, pip_size, pip_col);
             draw_x += lead_w + pip_size + pip_gap;
-            let trimmed = s.trim_start();
+            let trimmed = run.text.trim_start();
             let tw = fonts.measure(style.face, em, style.kerning, trimmed);
-            fonts.draw(list, trimmed, &left_style.color(*col), Rect::new(draw_x, y, tw + 2.0, 0.), scale);
+            fonts.draw(list, trimmed, &left_style.color(run.color), Rect::new(draw_x, area.y, tw + 2.0, area.h), scale);
         } else {
-            fonts.draw(list, s, &left_style.color(*col), Rect::new(draw_x, y, rw + 2.0, 0.), scale);
+            fonts.draw(list, run.text, &left_style.color(run.color), Rect::new(draw_x, area.y, rw + 2.0, area.h), scale);
         }
         x += rw;
     }
+    end_color
 }
 
 impl TargetLayout {
@@ -498,7 +548,7 @@ impl TargetLayout {
         let target = target?;
         let title = strings.title(target);
         let style = self.title_style(target);
-        let text_width = fonts.measure(style.face, em_px(style.size, scale), style.kerning, &title);
+        let text_width = measure_color_stripped(fonts, style.face, em_px(style.size, scale), style.kerning, &title);
         let terrorized = target.terrorized && !target.corpse;
         let badge_extra = if terrorized { 56.0 * scale } else { 0.0 };
         let g = self.geometry_in_viewport(text_width + badge_extra, target.life, target.corpse, viewport, scale);
@@ -520,7 +570,7 @@ impl TargetLayout {
                 }
             }
         }
-        fonts.draw(list, &title, &style, g.bar, scale);
+        draw_colored_centered_in_rect(list, fonts, &title, &style, g.bar, scale, false);
         let unique_y = if monster_immunities_on() {
             self.unique_y.max(self.bar_y + self.bar_height + 6.0)
         } else {
@@ -531,13 +581,23 @@ impl TargetLayout {
         let unique_lines = target
             .unique_line
             .filter(|t| !t.trim().is_empty())
-            .map(|text| wrap_centered_lines(text, safe_line_w, |s| fonts.measure(self.unique.face, unique_em, self.unique.kerning, s)))
+            .map(|text| wrap_centered_lines(text, safe_line_w, |s| measure_color_stripped(fonts, self.unique.face, unique_em, self.unique.kerning, s)))
             .unwrap_or_default();
         let has_unique = !unique_lines.is_empty();
         let line_step = self.unique.size * 1.25;
+        let mut unique_color = self.unique.color;
         for (idx, line) in unique_lines.iter().enumerate() {
             let y = unique_y + (idx as f32) * line_step;
-            fonts.draw(list, line, &self.unique, Rect::new(viewport.x, viewport.y + y * scale, viewport.w, 0.), scale);
+            let line_style = self.unique.color(unique_color);
+            unique_color = draw_colored_centered_in_rect(
+                list,
+                fonts,
+                line,
+                &line_style,
+                Rect::new(viewport.x, viewport.y + y * scale, viewport.w, 0.),
+                scale,
+                false,
+            );
         }
         let additional_y = if monster_immunities_on() {
             let after_unique = unique_y + (unique_lines.len().max(1) as f32) * line_step;
@@ -547,7 +607,15 @@ impl TargetLayout {
         };
         if let Some(text) = target.additional.filter(|t| !t.is_empty()) {
             let y = if has_unique { additional_y } else { unique_y };
-            draw_colored_centered_line(list, fonts, text, &self.additional, viewport.x, viewport.y + y * scale, viewport.w, scale);
+            draw_colored_centered_in_rect(
+                list,
+                fonts,
+                text,
+                &self.additional,
+                Rect::new(viewport.x, viewport.y + y * scale, viewport.w, 0.),
+                scale,
+                true,
+            );
         }
         list.pop_clip();
         Some(g.bar)
@@ -1005,5 +1073,107 @@ mod tests {
         let mut direct_list = DrawList::new();
         let hd_direct_bar = l.draw(&mut direct_list, &mut fonts, &strings, Some(&target), 1920, 1080).unwrap();
         assert_eq!(hd_ui_bar, hd_direct_bar);
+    }
+
+    #[test]
+    fn colored_monster_title_and_unique_lines_strip_codes_without_pips_while_additional_keeps_pips() {
+        use crate::draw::Tex;
+        use crate::text::HAlign;
+
+        let mut l = layout();
+        l.unique = l.unique.align(HAlign::Center, VAlign::Top);
+        l.additional = l.additional.align(HAlign::Center, VAlign::Top);
+        let strings = TargetStrings::default();
+        let orange = immunity_pip_color('8').expect("orange code");
+        let fire_red = immunity_pip_color('1').expect("fire code");
+        let cold_blue = immunity_pip_color('3').expect("cold code");
+
+        let mut fonts_colored = crate::text::tests::synthetic_test_fonts();
+        let mut fonts_plain = crate::text::tests::synthetic_test_fonts();
+
+        let target_colored = MonsterTarget::resolved(Some("ÿc8Fallen Shaman"), 0.75, false).unwrap();
+        let target_plain = MonsterTarget::resolved(Some("Fallen Shaman"), 0.75, false).unwrap();
+
+        let mut list_colored = DrawList::new();
+        let mut list_plain = DrawList::new();
+        let bar_colored = l.draw(&mut list_colored, &mut fonts_colored, &strings, Some(&target_colored), 1920, 1080).unwrap();
+        let bar_plain = l.draw(&mut list_plain, &mut fonts_plain, &strings, Some(&target_plain), 1920, 1080).unwrap();
+
+        assert_eq!(bar_colored, bar_plain, "bar width and centering must use stripped title width");
+        let white_colored: Vec<_> = list_colored.quads.iter().filter(|q| matches!(q.tex, Tex::White)).collect();
+        assert_eq!(white_colored.len(), 2, "title must emit only bar background and fill, no immunity pips");
+
+        let glyphs_colored: Vec<_> = list_colored.quads.iter().filter(|q| matches!(q.tex, Tex::Glyphs)).collect();
+        let glyphs_plain: Vec<_> = list_plain.quads.iter().filter(|q| matches!(q.tex, Tex::Glyphs)).collect();
+        assert_eq!(glyphs_colored.len(), "FallenShaman".len(), "literal ÿc8 characters must not be drawn");
+        assert_eq!(glyphs_colored.len(), glyphs_plain.len());
+        for (c, p) in glyphs_colored.iter().zip(glyphs_plain.iter()) {
+            assert_eq!(c.dst, p.dst, "colored title glyphs must center identically to plain stripped title");
+            assert_eq!(c.src, p.src);
+            assert_eq!(c.tint, orange, "ÿc8-prefixed monster name must render in orange");
+        }
+
+        let mut with_unique = MonsterTarget::resolved(Some("ÿc8Fallen"), 0.8, false).unwrap();
+        with_unique.unique_line = Some("ÿc8Extra Strong ÿc1Fire Enchanted");
+        let mut list_unique = DrawList::new();
+        l.draw(&mut list_unique, &mut fonts_colored, &strings, Some(&with_unique), 1920, 1080).unwrap();
+        let white_unique_count = list_unique.quads.iter().filter(|q| matches!(q.tex, Tex::White)).count();
+        assert_eq!(white_unique_count, 2, "unique_lines must not draw immunity pips");
+        let glyphs_unique: Vec<_> = list_unique.quads.iter().filter(|q| matches!(q.tex, Tex::Glyphs)).collect();
+        let title_n = "Fallen".len();
+        let first_run_n = "ExtraStrong".len();
+        let second_run_n = "FireEnchanted".len();
+        assert_eq!(glyphs_unique.len(), title_n + first_run_n + second_run_n);
+        assert!(glyphs_unique[..title_n].iter().all(|q| q.tint == orange));
+        assert!(glyphs_unique[title_n..title_n + first_run_n].iter().all(|q| q.tint == orange));
+        assert!(glyphs_unique[title_n + first_run_n..].iter().all(|q| q.tint == fire_red));
+
+        let mut with_wrapped_unique = MonsterTarget::resolved(Some("Fallen"), 0.8, false).unwrap();
+        with_wrapped_unique.unique_line = Some("ÿc8Extra Strong ÿcZExtra Fast Magic Resistant Lightning Enchanted Stone Skin Spectral Hit");
+        let mut left_unique_layout = l;
+        left_unique_layout.unique = left_unique_layout.unique.align(HAlign::Left, VAlign::Top);
+        let mut list_wrapped = DrawList::new();
+        left_unique_layout.draw(&mut list_wrapped, &mut fonts_colored, &strings, Some(&with_wrapped_unique), 640, 360).unwrap();
+        let wrapped_white = list_wrapped.quads.iter().filter(|q| matches!(q.tex, Tex::White)).count();
+        assert_eq!(wrapped_white, 2, "wrapped colored unique_lines must not draw immunity pips");
+        let wrapped_unique_glyphs: Vec<_> = list_wrapped
+            .quads
+            .iter()
+            .filter(|q| matches!(q.tex, Tex::Glyphs))
+            .skip("Fallen".len())
+            .collect();
+        let distinct_ys: std::collections::BTreeSet<i32> = wrapped_unique_glyphs.iter().map(|q| q.dst[1].round() as i32).collect();
+        assert!(distinct_ys.len() >= 2, "long unique_line should wrap into multiple lines");
+        assert!(wrapped_unique_glyphs.iter().all(|q| q.tint == orange), "unknown ÿcZ and wrapped lines must keep active orange color");
+        let min_x_per_line = distinct_ys.iter().all(|&line_y| {
+            let line_min_x = wrapped_unique_glyphs
+                .iter()
+                .filter(|q| q.dst[1].round() as i32 == line_y)
+                .map(|q| q.dst[0])
+                .fold(f32::INFINITY, f32::min);
+            line_min_x > 40.0
+        });
+        assert!(min_x_per_line, "both colored and plain continuation lines must center regardless of style.h");
+
+        let mut with_additional = with_unique;
+        with_additional.additional = Some("ÿc1Immune to Fire  ÿc3Immune to Cold");
+        let mut list_additional = DrawList::new();
+        l.draw(&mut list_additional, &mut fonts_colored, &strings, Some(&with_additional), 1920, 1080).unwrap();
+        let white_additional: Vec<_> = list_additional.quads.iter().filter(|q| matches!(q.tex, Tex::White)).collect();
+        assert_eq!(white_additional.len(), 6, "bar (2) + two immunity pips (2 quads each) = 6 white quads");
+        let pip_fills: Vec<[f32; 4]> = white_additional[2..].iter().map(|q| q.tint).collect();
+        assert!(pip_fills.contains(&fire_red), "Fire immunity pip must be drawn on target.additional");
+        assert!(pip_fills.contains(&cold_blue), "Cold immunity pip must be drawn on target.additional");
+        let extra_glyphs: Vec<_> = list_additional
+            .quads
+            .iter()
+            .filter(|q| matches!(q.tex, Tex::Glyphs))
+            .skip(glyphs_unique.len())
+            .collect();
+        let fire_len = "ImmunetoFire".len();
+        let cold_len = "ImmunetoCold".len();
+        assert_eq!(extra_glyphs.len(), fire_len + cold_len, "additional line must strip ÿc1 and ÿc3");
+        assert!(extra_glyphs[..fire_len].iter().all(|q| q.tint == fire_red));
+        assert!(extra_glyphs[fire_len..].iter().all(|q| q.tint == cold_blue));
     }
 }
