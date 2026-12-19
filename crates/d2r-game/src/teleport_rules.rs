@@ -219,6 +219,23 @@ pub fn level_teleport(level: &str) -> Option<u8> {
     LEVELS.get()?.get(level.trim()).copied()
 }
 
+/// Whether the installed `levels.txt` Teleport table has been populated.
+pub fn is_prewarmed() -> bool {
+    LEVELS.get().is_some()
+}
+
+/// Pre-populates the `levels.txt` Teleport table from `load_levels_txt` if not already loaded.
+/// Idempotent and safe when data files are unavailable (`load_levels_txt` returns `None`).
+pub fn prewarm(load_levels_txt: impl FnOnce() -> Option<String>) -> bool {
+    if LEVELS.get().is_some() {
+        return true;
+    }
+    let Some(text) = load_levels_txt() else {
+        return false;
+    };
+    set_levels_txt(&text).is_ok()
+}
+
 /// One Teleport cast waiting for its release frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Request {
@@ -459,5 +476,28 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].target, [10.0, 0.0, 10.0]);
         assert!(take_due(10.0).is_empty());
+    }
+
+    #[test]
+    fn prewarm_is_idempotent_and_safe_without_data() {
+        let mut calls = 0usize;
+        if !is_prewarmed() {
+            assert!(!prewarm(|| {
+                calls += 1;
+                None
+            }));
+            assert_eq!(calls, 1);
+            assert!(!is_prewarmed());
+        }
+        let sample = "Name\tId\tTeleport\tLevelName\nAct 1 - Town\t1\t1\tRogue Encampment\n";
+        assert!(prewarm(|| Some(sample.to_string())));
+        assert!(is_prewarmed());
+        // Calling again must not invoke the loader once populated.
+        let mut second_calls = 0usize;
+        assert!(prewarm(|| {
+            second_calls += 1;
+            None
+        }));
+        assert_eq!(second_calls, 0);
     }
 }

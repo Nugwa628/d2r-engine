@@ -74,17 +74,22 @@ struct Job<'a> {
     effect: &'a ParticleEffect,
     pair: &'a ShaderPairGpu,
     behind_caster: bool,
+    record_id: usize,
 }
 
-/// batch group 0 by (shared group key, batch stream bytes): what `make_groups` binds for a batch is the
-/// record's pair, textures and samplers (= the shared group key), the frame ring, the soft-depth view and sampler,
+/// batch group 0 by (shared group id, batch stream bytes): what `make_groups` binds for a batch is the
+/// record's pair, textures and samplers (= the shared group id), the frame ring, the soft-depth view and sampler,
 /// the zero row and the stream ring range of that size. Emptied where the shared groups are (ring growth, lit images,
 /// resize) and when the stream ring grows; the former path built every batch group every frame.
 #[derive(Default)]
 pub(super) struct Cache {
-    groups: BTreeMap<(GroupKey, u64), wgpu::BindGroup>,
+    groups: std::collections::HashMap<(usize, u64), wgpu::BindGroup>,
     /// Reusable per-chunk BANK/STREAM slabs (`D2R_PCPU_SLAB=0` off).
     slab: Vec<SlabChunk>,
+    /// Reusable open-batch lookup table keyed by `(instance, group_id, pass_lvl)`.
+    open_slab: std::collections::HashMap<(u64, usize, u8), usize>,
+    /// Reusable ring-slot scatter source list `(chunk_idx, slot)` for parallel copy into `RingCpu`.
+    slot_src: Vec<(usize, usize)>,
 }
 /// Most cached batch groups (AUTHORED); a full cache is emptied.
 const CACHE_MAX: usize = 1024;
@@ -119,26 +124,28 @@ enum PreparedMeta {
         mv: M4,
         bend: bool,
         batch: bool,
+        /// True when this draw and the previous slot in the same chunk are both batchable for
+        /// the same `(instance, record_id)` and passed `batch::same_draw` on the worker thread.
+        same_as_prev: bool,
     },
 }
 
 /// Slab-backed pending batch entry (stores `(chunk_idx, slot)` instead of boxed banks).
 struct PendingSlab {
     item: usize,
-    rec_idx: usize,
-    record: (String, usize),
+    record_id: usize,
     mv: M4,
     members: Vec<(usize, usize)>,
 }
 
-/// Compact pre-pass draw entry indexing into `unique_recs` (no per-draw `String` / `GroupKey` clones).
+/// Compact pre-pass draw entry storing dense `record_id` (zero per-draw `String` / `GroupKey` clones).
 struct PickedSlab<'a> {
     draw: usize,
     behind_caster: bool,
     inst: &'a ParticleInstance,
     effect: &'a ParticleEffect,
     pair: usize,
-    rec_idx: usize,
+    record_id: usize,
 }
 
 /// Zero-alloc slab + interned record keys + chunked timing (`D2R_PCPU_SLAB=0`: boxed path).
@@ -147,15 +154,14 @@ fn slab_on() -> bool {
     *ON.get_or_init(|| std::env::var("D2R_PCPU_SLAB").map_or(true, |v| v.trim() != "0"))
 }
 
-/// One draw after the pre-pass (owned record key, its shared group key and pair).
+/// One draw after the pre-pass (boxed fallback path).
 struct Picked<'a> {
     draw: usize,
     behind_caster: bool,
     inst: &'a ParticleInstance,
     effect: &'a ParticleEffect,
     pair: usize,
-    group: GroupKey,
-    key: (String, usize),
+    record_id: usize,
 }
 
 /// Result of the pure part of one draw.
@@ -279,7 +285,7 @@ fn prepare_into(
             format!("cb3[0..17] {} | vscb4[0..18] {} | vscb10[0] {} | pscb4[0..8] {} | pscb3 {} | stream {} | vb {}", hex(&bank[..272]), hex(&bank[512..512 + 288]), hex(&bank[1024..1040]), hex(&bank[1280..1280 + 128]), hex(&bank[2560..2560 + 208]), hex(&stream[..304]), bytes.as_deref().map_or("shared".into(), |b| hex(&b[..b.len().min(76 * 4)])))
         });
     }
-    Ok(PreparedMeta::Draw { bytes, mv: camera.model_view, bend, batch })
+    Ok(PreparedMeta::Draw { bytes, mv: camera.model_view, bend, batch, same_as_prev: false })
 }
 
 /// The former `draw_particle` from the export to the ring push, without the shared state (bind groups, batches, ring).
@@ -407,6 +413,59 @@ fn log(on: bool, t: Times) {
     v.clear();
 }
 
+/// Scatter-copies direct-draw bank and stream slices from prepared slabs into `RingCpu` in
+/// parallel chunks (safe Rust, byte-identical to serial `RingCpu::push`).
+fn scatter_slab_into_ring(
+    slot_src: &[(usize, usize)],
+    slab: &[SlabChunk],
+    bank: &mut [u8],
+    stream: &mut [u8],
+) {
+    const COPY_CHUNK: usize = 32;
+    let n = slot_src.len();
+    if n == 0 {
+        return;
+    }
+    let bank_out = &mut bank[..n * BANK];
+    let stream_out = &mut stream[..n * STREAM];
+    if n >= PARALLEL_FROM && crate::workers::steal_on() {
+        let chunks: Vec<std::sync::Mutex<Option<(usize, &mut [u8], &mut [u8])>>> = bank_out
+            .chunks_mut(COPY_CHUNK * BANK)
+            .zip(stream_out.chunks_mut(COPY_CHUNK * STREAM))
+            .enumerate()
+            .map(|(k, (b, s))| std::sync::Mutex::new(Some((k * COPY_CHUNK, b, s))))
+            .collect();
+        let next = AtomicUsize::new(0);
+        let workers = (crate::workers::capacity() + 1).min(chunks.len()).max(1);
+        let _ = crate::workers::steal(workers, &|| loop {
+            let k = next.fetch_add(1, Ordering::Relaxed);
+            let Some(cell) = chunks.get(k) else { break };
+            let Some((base, b_dst, s_dst)) = cell.lock().unwrap_or_else(|p| p.into_inner()).take() else { continue };
+            let count = b_dst.len() / BANK;
+            for j in 0..count {
+                let (ci, slot) = slot_src[base + j];
+                b_dst[j * BANK..(j + 1) * BANK].copy_from_slice(&slab[ci].banks[slot]);
+                s_dst[j * STREAM..(j + 1) * STREAM].copy_from_slice(&slab[ci].streams[slot]);
+            }
+        });
+        for cell in chunks {
+            if let Some((base, b_dst, s_dst)) = cell.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                let count = b_dst.len() / BANK;
+                for j in 0..count {
+                    let (ci, slot) = slot_src[base + j];
+                    b_dst[j * BANK..(j + 1) * BANK].copy_from_slice(&slab[ci].banks[slot]);
+                    s_dst[j * STREAM..(j + 1) * STREAM].copy_from_slice(&slab[ci].streams[slot]);
+                }
+            }
+        }
+    } else {
+        for (j, &(ci, slot)) in slot_src.iter().enumerate() {
+            bank_out[j * BANK..(j + 1) * BANK].copy_from_slice(&slab[ci].banks[slot]);
+            stream_out[j * STREAM..(j + 1) * STREAM].copy_from_slice(&slab[ci].streams[slot]);
+        }
+    }
+}
+
 impl MapParticlesGpu {
     /// Which path this frame uses (the former loop when false).
     pub(super) fn split(&self) -> bool {
@@ -428,14 +487,15 @@ impl MapParticlesGpu {
         static UPDATES: AtomicU64 = AtomicU64::new(0);
         let n = UPDATES.fetch_add(1, Ordering::Relaxed);
         let mut h = std::hash::DefaultHasher::new(); // fixed keys: comparable across runs
-        (&self.cpu.bank, &self.cpu.stream, &self.cpu.vb, &self.bstream, &self.bib).hash(&mut h);
+        (self.cpu.bank_bytes(), self.cpu.stream_bytes(), &self.cpu.vb, &self.bstream, &self.bib).hash(&mut h);
         for x in &self.frame_items {
-            format!("{:?}", (x.pass, x.behind_caster, &x.record, x.ring, x.vb, x.batch)).hash(&mut h);
+            let record = self.records.key_by_id(x.record_id);
+            format!("{:?}", (x.pass, x.behind_caster, record, x.ring, x.vb, x.batch)).hash(&mut h);
         }
         for p in &self.placed {
             (p.stream, p.ib).hash(&mut h);
         }
-        println!("906 PCPU digest update {n}: {:016x} ({} items, {} ring B)", h.finish(), self.frame_items.len(), self.cpu.bank.len());
+        println!("906 PCPU digest update {n}: {:016x} ({} items, {} ring B)", h.finish(), self.frame_items.len(), self.cpu.bank_bytes().len());
     }
 
     /// `update` with the split per-draw work (same results as the former loop; see the module comment).
@@ -474,14 +534,14 @@ impl MapParticlesGpu {
         let t = std::time::Instant::now();
         let aura = crate::classfx::paladin_aura::caster_depth_aura(); // The connected hero's shown aura too
         let fast_pre = fast_pre_on();
-        let mut last_hit: Option<(u64, usize, bool, &ParticleInstance, &ParticleEffect, usize, GroupKey, (String, usize))> = None;
+        let mut last_hit: Option<(u64, usize, bool, &ParticleInstance, &ParticleEffect, usize, usize)> = None;
         let mut last_miss: Option<(u64, usize)> = None;
         let mut picked: Vec<Picked> = Vec::with_capacity(draws.len());
         for (i, d) in draws.iter().enumerate() {
             if fast_pre {
-                if let Some((li, lr, behind_caster, inst, effect, pair, ref group, ref key)) = last_hit {
+                if let Some((li, lr, behind_caster, inst, effect, pair, record_id)) = last_hit {
                     if li == d.instance && lr == d.record {
-                        picked.push(Picked { draw: i, behind_caster, inst, effect, pair, group: group.clone(), key: key.clone() });
+                        picked.push(Picked { draw: i, behind_caster, inst, effect, pair, record_id });
                         continue;
                     }
                 } else if last_miss == Some((d.instance, d.record)) {
@@ -490,32 +550,38 @@ impl MapParticlesGpu {
                 }
             }
             let inst = &streamer.instances[&d.instance];
-            let key = (inst.key.clone(), d.record);
-            if !self.records.contains_key(&key) && self.deferred.as_ref().is_some_and(|x| x.job.is_some() && x.keys.contains(&inst.key))
-                && !self.deferred.as_mut().and_then(|x| x.stream.as_mut()).is_some_and(|s| s.ask(&inst.key)) // Asked first, not waited for
-            {
-                let _h = d2r_assets::hitch::span(format!("particles wait for cast pipelines {}", inst.key));
-                self.poll_deferred(Some(&inst.key)); // This cast waits for its pipelines
-            }
-            let Some(rg) = self.records.get(&key) else {
-                st.withheld_draws += 1; // 904: record withheld at preparation
-                if fast_pre {
-                    last_hit = None;
-                    last_miss = Some((d.instance, d.record));
+            let record_id = if let Some(id) = self.records.id(&inst.key, d.record) {
+                id
+            } else {
+                if self.deferred.as_ref().is_some_and(|x| x.job.is_some() && x.keys.contains(&inst.key))
+                    && !self.deferred.as_mut().and_then(|x| x.stream.as_mut()).is_some_and(|s| s.ask(&inst.key)) // Asked first, not waited for
+                {
+                    let _h = d2r_assets::hitch::span(format!("particles wait for cast pipelines {}", inst.key));
+                    self.poll_deferred(Some(&inst.key)); // This cast waits for its pipelines
                 }
-                continue;
+                if let Some(id) = self.records.id(&inst.key, d.record) {
+                    id
+                } else {
+                    st.withheld_draws += 1; // 904: record withheld at preparation
+                    if fast_pre {
+                        last_hit = None;
+                        last_miss = Some((d.instance, d.record));
+                    }
+                    continue;
+                }
             };
+            let rg = self.records.get_by_id(record_id);
             if self.pairs[rg.pair].as_ref().expect("a drawn record's pair is built with it").lit && self.lit.as_ref().and_then(|l| l.camera_rows.as_ref()).is_none() {
                 return Err(bad("lit environment not set for this frame (set_environment)"));
             }
             let behind_caster = super::behind_caster(aura, streamer, &inst.key, d.instance, d.record);
-            let (pair, group) = (rg.pair, Self::group_key_of(rg));
+            let pair = rg.pair;
             let effect = &streamer.catalogue.effects[&inst.key];
             if fast_pre {
                 last_miss = None;
-                last_hit = Some((d.instance, d.record, behind_caster, inst, effect, pair, group.clone(), key.clone()));
+                last_hit = Some((d.instance, d.record, behind_caster, inst, effect, pair, record_id));
             }
-            picked.push(Picked { draw: i, behind_caster, inst, effect, pair, group, key });
+            picked.push(Picked { draw: i, behind_caster, inst, effect, pair, record_id });
         }
         times.pre = t.elapsed().as_secs_f64() * 1e3;
         // 2. pure prepare, in parallel chunks.
@@ -533,7 +599,7 @@ impl MapParticlesGpu {
         };
         let jobs: Vec<Job> = picked
             .iter()
-            .map(|p| Job { draw: &draws[p.draw], inst: p.inst, effect: p.effect, pair: self.pairs[p.pair].as_ref().expect("a drawn record's pair is built with it"), behind_caster: p.behind_caster })
+            .map(|p| Job { draw: &draws[p.draw], inst: p.inst, effect: p.effect, pair: self.pairs[p.pair].as_ref().expect("a drawn record's pair is built with it"), behind_caster: p.behind_caster, record_id: p.record_id })
             .collect();
         let results: Vec<OnceLock<std::result::Result<Prepared, Failed>>> = (0..jobs.len()).map(|_| OnceLock::new()).collect();
         let next = AtomicUsize::new(0);
@@ -575,11 +641,11 @@ impl MapParticlesGpu {
         // 3. in-order commit.
         let t = std::time::Instant::now();
         let mut refused_now = BTreeSet::new();
-        let mut verified: Option<GroupKey> = None;
         for (p, slot) in picked.into_iter().zip(results) {
             let d = &draws[p.draw];
             let prepared = slot.into_inner().expect("every claimed draw is prepared");
-            if let Err((e, key)) = self.commit(device, d, p.key, p.group, p.pair, p.behind_caster, prepared, &mut verified, &mut st) {
+            if let Err(e) = self.commit(device, d, p.record_id, p.pair, p.behind_caster, prepared, &mut st) {
+                let key = self.records.key_by_id(p.record_id).clone();
                 st.refused_draws += 1;
                 if refused_now.insert(key.clone()) && !self.refused_prev.contains(&key) {
                     println!("906 particles {} record {} REFUSED from frame draw (B10b per-draw refusal; episode {}): {e}", key.0, key.1, self.refused_episodes + 1);
@@ -632,19 +698,18 @@ impl MapParticlesGpu {
         self.ensure_ring(device, draws.len());
         static REUSE_CAMERA: OnceLock<bool> = OnceLock::new();
         let reuse_camera = *REUSE_CAMERA.get_or_init(|| std::env::var("D2R_PARTICLE_EXPORT_CAMERA").as_deref() != Ok("0"));
-        // 1. in-order pre-pass with interned record keys (zero per-draw String/GroupKey clones).
+        // 1. in-order pre-pass using dense `record_id` (zero per-draw String/GroupKey clones).
         let t = std::time::Instant::now();
         let aura = crate::classfx::paladin_aura::caster_depth_aura();
         let fast_pre = fast_pre_on();
-        let mut unique_recs: Vec<((String, usize), GroupKey)> = Vec::with_capacity(32);
         let mut last_hit: Option<(u64, usize, bool, &ParticleInstance, &ParticleEffect, usize, usize)> = None;
         let mut last_miss: Option<(u64, usize)> = None;
         let mut picked: Vec<PickedSlab> = Vec::with_capacity(draws.len());
         for (i, d) in draws.iter().enumerate() {
             if fast_pre {
-                if let Some((li, lr, behind_caster, inst, effect, pair, rec_idx)) = last_hit {
+                if let Some((li, lr, behind_caster, inst, effect, pair, record_id)) = last_hit {
                     if li == d.instance && lr == d.record {
-                        picked.push(PickedSlab { draw: i, behind_caster, inst, effect, pair, rec_idx });
+                        picked.push(PickedSlab { draw: i, behind_caster, inst, effect, pair, record_id });
                         continue;
                     }
                 } else if last_miss == Some((d.instance, d.record)) {
@@ -653,34 +718,38 @@ impl MapParticlesGpu {
                 }
             }
             let inst = &streamer.instances[&d.instance];
-            let key = (inst.key.clone(), d.record);
-            if !self.records.contains_key(&key) && self.deferred.as_ref().is_some_and(|x| x.job.is_some() && x.keys.contains(&inst.key))
-                && !self.deferred.as_mut().and_then(|x| x.stream.as_mut()).is_some_and(|s| s.ask(&inst.key))
-            {
-                let _h = d2r_assets::hitch::span(format!("particles wait for cast pipelines {}", inst.key));
-                self.poll_deferred(Some(&inst.key));
-            }
-            let Some(rg) = self.records.get(&key) else {
-                st.withheld_draws += 1;
-                if fast_pre {
-                    last_hit = None;
-                    last_miss = Some((d.instance, d.record));
+            let record_id = if let Some(id) = self.records.id(&inst.key, d.record) {
+                id
+            } else {
+                if self.deferred.as_ref().is_some_and(|x| x.job.is_some() && x.keys.contains(&inst.key))
+                    && !self.deferred.as_mut().and_then(|x| x.stream.as_mut()).is_some_and(|s| s.ask(&inst.key))
+                {
+                    let _h = d2r_assets::hitch::span(format!("particles wait for cast pipelines {}", inst.key));
+                    self.poll_deferred(Some(&inst.key));
                 }
-                continue;
+                if let Some(id) = self.records.id(&inst.key, d.record) {
+                    id
+                } else {
+                    st.withheld_draws += 1;
+                    if fast_pre {
+                        last_hit = None;
+                        last_miss = Some((d.instance, d.record));
+                    }
+                    continue;
+                }
             };
+            let rg = self.records.get_by_id(record_id);
             if self.pairs[rg.pair].as_ref().expect("a drawn record's pair is built with it").lit && self.lit.as_ref().and_then(|l| l.camera_rows.as_ref()).is_none() {
                 return Err(bad("lit environment not set for this frame (set_environment)"));
             }
             let behind_caster = super::behind_caster(aura, streamer, &inst.key, d.instance, d.record);
-            let (pair, group) = (rg.pair, Self::group_key_of(rg));
+            let pair = rg.pair;
             let effect = &streamer.catalogue.effects[&inst.key];
-            let rec_idx = unique_recs.len();
-            unique_recs.push((key, group));
             if fast_pre {
                 last_miss = None;
-                last_hit = Some((d.instance, d.record, behind_caster, inst, effect, pair, rec_idx));
+                last_hit = Some((d.instance, d.record, behind_caster, inst, effect, pair, record_id));
             }
-            picked.push(PickedSlab { draw: i, behind_caster, inst, effect, pair, rec_idx });
+            picked.push(PickedSlab { draw: i, behind_caster, inst, effect, pair, record_id });
         }
         times.pre = t.elapsed().as_secs_f64() * 1e3;
         // 2. pure prepare into reusable per-chunk slabs (zero per-draw Box allocs).
@@ -698,7 +767,7 @@ impl MapParticlesGpu {
         };
         let jobs: Vec<Job> = picked
             .iter()
-            .map(|p| Job { draw: &draws[p.draw], inst: p.inst, effect: p.effect, pair: self.pairs[p.pair].as_ref().expect("a drawn record's pair is built with it"), behind_caster: p.behind_caster })
+            .map(|p| Job { draw: &draws[p.draw], inst: p.inst, effect: p.effect, pair: self.pairs[p.pair].as_ref().expect("a drawn record's pair is built with it"), behind_caster: p.behind_caster, record_id: p.record_id })
             .collect();
         let chunks = jobs.len().div_ceil(CHUNK);
         while self.pcpu.slab.len() < chunks {
@@ -721,9 +790,31 @@ impl MapParticlesGpu {
                 let mut ch = slab_mutexes[c].lock().unwrap_or_else(|p| p.into_inner());
                 ch.meta.clear();
                 let tc = trace_on.then(std::time::Instant::now);
+                let mut prev_batch: Option<(u64, usize, usize)> = None;
                 for (slot, i) in (from..end).enumerate() {
                     let SlabChunk { banks, streams, meta } = &mut *ch;
                     let r = prepare_into(&cx, &jobs[i], &mut camera, &mut banks[slot], &mut streams[slot]);
+                    let r = match r {
+                        Ok(PreparedMeta::Draw { bytes, mv, bend, batch, .. }) => {
+                            let cur_inst = jobs[i].draw.instance;
+                            let cur_rec = jobs[i].record_id;
+                            let same_as_prev = if batch
+                                && let Some((pi, pr, pslot)) = prev_batch
+                                && pi == cur_inst
+                                && pr == cur_rec
+                            {
+                                super::super::batch::same_draw(&banks[pslot][..], &banks[slot][..])
+                            } else {
+                                false
+                            };
+                            prev_batch = batch.then_some((cur_inst, cur_rec, slot));
+                            Ok(PreparedMeta::Draw { bytes, mv, bend, batch, same_as_prev })
+                        }
+                        other => {
+                            prev_batch = None;
+                            other
+                        }
+                    };
                     meta.push(r);
                 }
                 if let Some(tc) = tc {
@@ -753,110 +844,131 @@ impl MapParticlesGpu {
         times.threads = threads as f64;
         st.export_ms += cx.export_ns.load(Ordering::Relaxed) as f64 / 1e6;
         drop(jobs);
-        // 3. in-order commit directly from `slab_ready` (no Box moves, MRU batch join, minimal clones).
+        // 3. in-order commit directly from `slab_ready` (dense IDs, zero String/GroupKey clones, parallel ring scatter).
         let t = std::time::Instant::now();
         let mut refused_now = BTreeSet::new();
-        let mut verified_idx: Option<usize> = None;
-        let mut verified_key: Option<GroupKey> = None;
         let mut pending_slab: Vec<PendingSlab> = Vec::new();
+        let mut open_slab = std::mem::take(&mut self.pcpu.open_slab);
+        open_slab.clear();
+        let mut slot_src = std::mem::take(&mut self.pcpu.slot_src);
+        slot_src.clear();
         let mut last_open: Option<(u64, usize, u8, usize)> = None;
+        let mut last_joined: Option<(u64, usize, usize, usize, usize)> = None;
         for (idx, p) in picked.into_iter().enumerate() {
             let ci = idx / CHUNK;
             let slot = idx % CHUNK;
             let d = &draws[p.draw];
-            let (ref record, ref key) = unique_recs[p.rec_idx];
             let prepared = std::mem::replace(&mut slab_ready[ci].meta[slot], Ok(PreparedMeta::Zero));
-            let same_verified = verified_idx == Some(p.rec_idx)
-                || verified_key.as_ref().is_some_and(|v| v.0 == key.0 && Arc::ptr_eq(&v.1, &key.1));
-            let group_ok = if same_verified || self.groups.contains_key(key) {
-                if !same_verified {
-                    verified_idx = Some(p.rec_idx);
-                    verified_key = Some(key.clone());
-                }
-                Ok(())
+            let group_id = if let Some(gid) = self.groups.for_record(p.record_id) {
+                gid
             } else {
                 let _h = d2r_assets::hitch::span("particles draw bind group");
-                match self.group(device, record) {
-                    Ok(g) => {
-                        verified_idx = Some(p.rec_idx);
-                        verified_key = Some(g);
-                        Ok(())
+                match self.group_id(device, p.record_id) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        let record = self.records.key_by_id(p.record_id).clone();
+                        st.refused_draws += 1;
+                        if refused_now.insert(record.clone()) && !self.refused_prev.contains(&record) {
+                            println!("906 particles {} record {} REFUSED from frame draw (B10b per-draw refusal; episode {}): {e}", record.0, record.1, self.refused_episodes + 1);
+                            self.refused_episodes += 1;
+                        }
+                        last_joined = None;
+                        continue;
                     }
-                    Err(e) => Err(e),
                 }
             };
-            if let Err(e) = group_ok {
-                st.refused_draws += 1;
-                if refused_now.insert(record.clone()) && !self.refused_prev.contains(record) {
-                    println!("906 particles {} record {} REFUSED from frame draw (B10b per-draw refusal; episode {}): {e}", record.0, record.1, self.refused_episodes + 1);
-                    self.refused_episodes += 1;
-                }
-                continue;
-            }
             let pair = self.pairs[p.pair].as_ref().expect("a drawn record's pair is built with it");
             let (lit, pass) = (pair.lit, pair.pass);
-            let (bytes, mv, bend, batch) = match prepared {
+            let (bytes, mv, bend, batch, same_as_prev) = match prepared {
                 Ok(PreparedMeta::Zero) => {
                     st.zero_area_draws += 1;
-                    if self.zero_area_reported.insert(record.0.clone()) {
-                        println!("906 particles {}: zero-area plane quads skipped (record {} first; source axes span no plane)", record.0, d.record);
+                    let effect_key = &self.records.key_by_id(p.record_id).0;
+                    if !self.zero_area_reported.contains(effect_key) {
+                        let k = effect_key.clone();
+                        self.zero_area_reported.insert(k.clone());
+                        println!("906 particles {k}: zero-area plane quads skipped (record {} first; source axes span no plane)", d.record);
                     }
+                    last_joined = None;
                     continue;
                 }
-                Ok(PreparedMeta::Draw { bytes, mv, bend, batch }) => (bytes, mv, bend, batch),
+                Ok(PreparedMeta::Draw { bytes, mv, bend, batch, same_as_prev }) => (bytes, mv, bend, batch, same_as_prev),
                 Err((e, counted_lit)) => {
                     st.lit_draws += counted_lit as usize;
                     st.refused_draws += 1;
-                    if refused_now.insert(record.clone()) && !self.refused_prev.contains(record) {
+                    let record = self.records.key_by_id(p.record_id).clone();
+                    if refused_now.insert(record.clone()) && !self.refused_prev.contains(&record) {
                         println!("906 particles {} record {} REFUSED from frame draw (B10b per-draw refusal; episode {}): {e}", record.0, record.1, self.refused_episodes + 1);
                         self.refused_episodes += 1;
                     }
+                    last_joined = None;
                     continue;
                 }
             };
             st.lit_draws += lit as usize;
             st.bend_draws += bend as usize;
             if batch {
-                let pass_lvl = pass as u8 | self.transp.as_ref().map_or(0, |t| t.level(&record.0, record.1, false, pass)) << 4;
+                let pass_lvl = pass as u8
+                    | self.transp.as_ref().map_or(0, |t| {
+                        let r = self.records.key_by_id(p.record_id);
+                        t.level(&r.0, r.1, false, pass)
+                    }) << 4;
                 let existing = match last_open {
-                    Some((li, lri, lpl, bi)) if li == d.instance && lri == p.rec_idx && lpl == pass_lvl => Some(bi),
-                    _ => self.open.get(&(d.instance, key.clone(), pass_lvl)).copied(),
+                    Some((li, lg, lpl, bi)) if li == d.instance && lg == group_id && lpl == pass_lvl => Some(bi),
+                    _ => open_slab.get(&(d.instance, group_id, pass_lvl)).copied(),
                 };
                 let joined = if let Some(bi) = existing {
                     let b = &mut pending_slab[bi];
-                    let same_quad = b.rec_idx == p.rec_idx || record == &b.record || {
-                        let (a, c) = (&self.records[record], &self.records[&b.record]);
+                    let same_quad = b.record_id == p.record_id || {
+                        let (a, c) = (self.records.get_by_id(p.record_id), self.records.get_by_id(b.record_id));
                         Arc::ptr_eq(&a.vertex, &c.vertex) && Arc::ptr_eq(&a.index, &c.index)
                     };
-                    let (fci, fslot) = b.members[0];
-                    if same_quad && super::super::batch::same_draw(&slab_ready[fci].banks[fslot][..], &slab_ready[ci].banks[slot][..]) {
-                        b.members.push((ci, slot));
-                        last_open = Some((d.instance, p.rec_idx, pass_lvl, bi));
+                    let same_bank = if same_as_prev
+                        && slot > 0
+                        && last_joined == Some((d.instance, p.record_id, bi, ci, slot - 1))
+                    {
                         true
                     } else {
+                        let (fci, fslot) = b.members[0];
+                        super::super::batch::same_draw(&slab_ready[fci].banks[fslot][..], &slab_ready[ci].banks[slot][..])
+                    };
+                    if same_quad && same_bank {
+                        b.members.push((ci, slot));
+                        last_open = Some((d.instance, group_id, pass_lvl, bi));
+                        last_joined = Some((d.instance, p.record_id, bi, ci, slot));
+                        true
+                    } else {
+                        last_joined = None;
                         false
                     }
                 } else {
                     let bi = pending_slab.len();
-                    self.open.insert((d.instance, key.clone(), pass_lvl), bi);
-                    pending_slab.push(PendingSlab { item: self.frame_items.len(), rec_idx: p.rec_idx, record: record.clone(), mv, members: vec![(ci, slot)] });
-                    self.frame_items.push(Item { instance: d.instance, pass, behind_caster: false, record: record.clone(), group: key.clone(), ring: usize::MAX, vb: None, batch: None });
-                    last_open = Some((d.instance, p.rec_idx, pass_lvl, bi));
+                    open_slab.insert((d.instance, group_id, pass_lvl), bi);
+                    pending_slab.push(PendingSlab { item: self.frame_items.len(), record_id: p.record_id, mv, members: vec![(ci, slot)] });
+                    self.frame_items.push(Item { instance: d.instance, pass, behind_caster: false, record_id: p.record_id, group_id, ring: usize::MAX, vb: None, batch: None });
+                    last_open = Some((d.instance, group_id, pass_lvl, bi));
+                    last_joined = Some((d.instance, p.record_id, bi, ci, slot));
                     true
                 };
                 if joined {
                     continue;
                 }
+            } else {
+                last_joined = None;
             }
-            let tw = trace_on.then(std::time::Instant::now);
-            let (ring, vb) = self.cpu.push(&slab_ready[ci].banks[slot][..], &slab_ready[ci].streams[slot][..], bytes.as_deref());
+            let (ring, vb) = self.cpu.reserve_slot(bytes.as_deref());
+            slot_src.push((ci, slot));
             st.atlas_vb_writes += vb.is_some() as usize;
-            if let Some(tw) = tw {
-                st.write_ms += tw.elapsed().as_secs_f64() * 1e3;
-            }
             st.bank_bytes_written += BANK + STREAM;
-            self.frame_items.push(Item { instance: d.instance, pass, behind_caster: p.behind_caster, record: record.clone(), group: key.clone(), ring, vb, batch: None });
+            self.frame_items.push(Item { instance: d.instance, pass, behind_caster: p.behind_caster, record_id: p.record_id, group_id, ring, vb, batch: None });
         }
+        let tw = trace_on.then(std::time::Instant::now);
+        self.cpu.ensure_draw_len();
+        scatter_slab_into_ring(&slot_src, &slab_ready, &mut self.cpu.bank, &mut self.cpu.stream);
+        if let Some(tw) = tw {
+            st.write_ms += tw.elapsed().as_secs_f64() * 1e3;
+        }
+        self.pcpu.open_slab = open_slab;
+        self.pcpu.slot_src = slot_src;
         self.refused_prev = refused_now;
         times.commit = t.elapsed().as_secs_f64() * 1e3;
         let t0 = std::time::Instant::now();
@@ -896,8 +1008,9 @@ impl MapParticlesGpu {
         self.placed.clear();
         type Built = crate::Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)>;
         let build = |b: &PendingSlab| -> Built {
+            let rkey = self.records.key_by_id(b.record_id);
             let members: Vec<(&[u8], &[u8])> = b.members.iter().map(|&(ci, slot)| (&slab_ready[ci].banks[slot][..], &slab_ready[ci].streams[slot][..])).collect();
-            let geometry = streamer.catalogue.effects.get(&b.record.0).and_then(|e| e.geometry.get(b.record.1)).ok_or_else(|| bad("shared quad of the batch"));
+            let geometry = streamer.catalogue.effects.get(&rkey.0).and_then(|e| e.geometry.get(rkey.1)).ok_or_else(|| bad("shared quad of the batch"));
             geometry.and_then(|(vb, ib)| super::super::batch::build(&members, vb, ib, &b.mv))
         };
         let multi: Vec<usize> = (0..batches.len()).filter(|&i| batches[i].members.len() > 1).collect();
@@ -921,8 +1034,9 @@ impl MapParticlesGpu {
                 _ => match built.next().and_then(OnceLock::into_inner).unwrap_or_else(|| Err(bad("batch build worker panicked"))) {
                     Ok(x) => Some(x),
                     Err(e) => {
+                        let rkey = self.records.key_by_id(b.record_id);
                         st.refused_draws += b.members.len();
-                        println!("906 particles batch {} record {}: batch of {} REFUSED from frame draw ({e})", b.record.0, b.record.1, b.members.len());
+                        println!("906 particles batch {} record {}: batch of {} REFUSED from frame draw ({e})", rkey.0, rkey.1, b.members.len());
                         continue;
                     }
                 },
@@ -953,7 +1067,7 @@ impl MapParticlesGpu {
     }
 
     /// The shared group key of a record, as `group` computes it.
-    fn group_key_of(rg: &RecordGpu) -> GroupKey {
+    pub(super) fn group_key_of(rg: &RecordGpu) -> GroupKey {
         static REUSE: OnceLock<bool> = OnceLock::new();
         if *REUSE.get_or_init(|| std::env::var("D2R_GROUP_KEY").as_deref() != Ok("0")) {
             rg.group_key.get_or_init(|| group_key(rg)).clone()
@@ -963,44 +1077,37 @@ impl MapParticlesGpu {
     }
 
     /// The former `draw_particle` shared-state part of one prepared draw, in draw order.
-    /// A failure hands the record back (refusal episode bookkeeping).
     #[allow(clippy::too_many_arguments)]
-    fn commit(&mut self, device: &wgpu::Device, d: &ParticleDraw, record: (String, usize), key: GroupKey, pair_index: usize, behind_caster: bool, prepared: std::result::Result<Prepared, Failed>, verified: &mut Option<GroupKey>, st: &mut ParticleGpuStats) -> std::result::Result<(), (crate::Error, (String, usize))> {
-        // The span measures the bind-group build; a cached group is a lookup (below the span floor).
-        // `verified`: the last key found in `groups` this frame (groups are only added during the draws).
-        let same = |a: &GroupKey, b: &GroupKey| a.0 == b.0 && Arc::ptr_eq(&a.1, &b.1);
-        let group = if verified.as_ref().is_some_and(|v| same(v, &key)) || self.groups.contains_key(&key) {
-            key
+    fn commit(&mut self, device: &wgpu::Device, d: &ParticleDraw, record_id: usize, pair_index: usize, behind_caster: bool, prepared: std::result::Result<Prepared, Failed>, st: &mut ParticleGpuStats) -> Result<()> {
+        let group_id = if let Some(gid) = self.groups.for_record(record_id) {
+            gid
         } else {
             let _h = d2r_assets::hitch::span("particles draw bind group");
-            match self.group(device, &record) {
-                Ok(g) => g,
-                Err(e) => return Err((e, record)),
-            }
+            self.group_id(device, record_id)?
         };
-        if !verified.as_ref().is_some_and(|v| same(v, &group)) {
-            *verified = Some(group.clone());
-        }
         let pair = self.pairs[pair_index].as_ref().expect("a drawn record's pair is built with it");
         let (lit, pass) = (pair.lit, pair.pass);
         let (mut bank, mut stream, bytes, mv, bend, batch) = match prepared {
             Ok(Prepared::Zero) => {
                 st.zero_area_draws += 1;
-                if self.zero_area_reported.insert(record.0.clone()) {
-                    println!("906 particles {}: zero-area plane quads skipped (record {} first; source axes span no plane)", record.0, d.record);
+                let effect_key = &self.records.key_by_id(record_id).0;
+                if !self.zero_area_reported.contains(effect_key) {
+                    let k = effect_key.clone();
+                    self.zero_area_reported.insert(k.clone());
+                    println!("906 particles {k}: zero-area plane quads skipped (record {} first; source axes span no plane)", d.record);
                 }
                 return Ok(());
             }
             Ok(Prepared::Draw { bank, stream, bytes, mv, bend, batch }) => (bank, stream, bytes, mv, bend, batch),
             Err((e, counted_lit)) => {
                 st.lit_draws += counted_lit as usize;
-                return Err((e, record));
+                return Err(e);
             }
         };
         st.lit_draws += lit as usize;
         st.bend_draws += bend as usize;
         if batch {
-            match self.join(d.instance, &record, &group, pass, mv, bank, stream) {
+            match self.join(d.instance, record_id, group_id, pass, mv, bank, stream) {
                 None => return Ok(()),
                 Some((b, s)) => (bank, stream) = (b, s),
             }
@@ -1010,7 +1117,7 @@ impl MapParticlesGpu {
         st.atlas_vb_writes += vb.is_some() as usize;
         st.write_ms += t0.elapsed().as_secs_f64() * 1e3;
         st.bank_bytes_written += BANK + STREAM;
-        self.frame_items.push(Item { instance: d.instance, pass, behind_caster, record, group, ring, vb, batch: None });
+        self.frame_items.push(Item { instance: d.instance, pass, behind_caster, record_id, group_id, ring, vb, batch: None });
         Ok(())
     }
 
@@ -1040,11 +1147,11 @@ impl MapParticlesGpu {
         for it in self.frame_items.iter().filter(|it| it.batch.is_some()) {
             let i = it.batch.unwrap();
             let bytes = self.placed[i].stream.1;
-            let key = (it.group.clone(), bytes);
+            let key = (it.group_id, bytes);
             let g0 = match self.pcpu.groups.get(&key) {
                 Some(g) => g.clone(),
                 None => {
-                    let [g0, _] = self.make_groups(device, &it.record, Some((buffer, bytes)))?;
+                    let [g0, _] = self.make_groups(device, it.record_id, Some((buffer, bytes)))?;
                     self.pcpu.groups.insert(key, g0.clone());
                     g0
                 }
@@ -1067,8 +1174,9 @@ impl MapParticlesGpu {
         let batches = std::mem::take(&mut self.batches);
         type Built = crate::Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)>;
         let build = |b: &Pending| -> Built {
+            let rkey = self.records.key_by_id(b.record_id);
             let members: Vec<(&[u8], &[u8])> = b.members.iter().map(|(x, y)| (&x[..], &y[..])).collect();
-            let geometry = streamer.catalogue.effects.get(&b.record.0).and_then(|e| e.geometry.get(b.record.1)).ok_or_else(|| bad("shared quad of the batch"));
+            let geometry = streamer.catalogue.effects.get(&rkey.0).and_then(|e| e.geometry.get(rkey.1)).ok_or_else(|| bad("shared quad of the batch"));
             geometry.and_then(|(vb, ib)| super::super::batch::build(&members, vb, ib, &b.mv))
         };
         let multi: Vec<usize> = (0..batches.len()).filter(|&i| batches[i].members.len() > 1).collect();
@@ -1092,8 +1200,9 @@ impl MapParticlesGpu {
                 _ => match built.next().and_then(OnceLock::into_inner).unwrap_or_else(|| Err(bad("batch build worker panicked"))) {
                     Ok(x) => Some(x),
                     Err(e) => {
+                        let rkey = self.records.key_by_id(b.record_id);
                         st.refused_draws += b.members.len(); // the placeholder item keeps ring usize::MAX: not encoded
-                        println!("906 particles batch {} record {}: batch of {} REFUSED from frame draw ({e})", b.record.0, b.record.1, b.members.len());
+                        println!("906 particles batch {} record {}: batch of {} REFUSED from frame draw ({e})", rkey.0, rkey.1, b.members.len());
                         continue;
                     }
                 },
@@ -1132,9 +1241,11 @@ impl MapParticlesGpu {
         let (prev, episodes) = (self.refused_prev.clone(), self.refused_episodes);
         let former = self.update_former(device, queue, streamer, draws, view, projection);
         let snap = |s: &Self| {
-            let items: Vec<_> = s.frame_items.iter().map(|x| (x.pass, x.behind_caster, x.record.clone(), x.group.clone(), x.ring, x.vb, x.batch)).collect();
+            let items: Vec<_> = s.frame_items.iter().map(|x| {
+                (x.pass, x.behind_caster, s.records.key_by_id(x.record_id).clone(), s.groups.key_by_id(x.group_id).clone(), x.ring, x.vb, x.batch)
+            }).collect();
             let placed: Vec<_> = s.placed.iter().map(|p| (p.stream, p.ib)).collect();
-            (s.cpu.bank.clone(), s.cpu.stream.clone(), s.cpu.vb.clone(), s.bstream.clone(), s.bib.clone(), items, placed)
+            (s.cpu.bank_bytes().to_vec(), s.cpu.stream_bytes().to_vec(), s.cpu.vb.clone(), s.bstream.clone(), s.bib.clone(), items, placed)
         };
         let a = former.as_ref().ok().map(|_| snap(self));
         (self.refused_prev, self.refused_episodes) = (prev, episodes);
@@ -1154,5 +1265,69 @@ impl MapParticlesGpu {
             println!("906 PCPU check: {checked} frames compared, {differ} differ (this frame {}; {draws_n} draw items, ring {} B)", if same { "identical" } else { "DIFFERS" }, b.as_ref().map_or(0, |b| b.0.len()));
         }
         split
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_cpu_scatter_matches_serial_push_exact() {
+        let count = 96usize; // exercises PARALLEL_FROM (>= 48) across multiple COPY_CHUNK slices
+        let chunks = count.div_ceil(CHUNK);
+        let mut slab: Vec<SlabChunk> = (0..chunks).map(|_| SlabChunk::new()).collect();
+        let mut slot_src = Vec::with_capacity(count);
+        let mut serial = RingCpu::default();
+        let mut scattered = RingCpu::default();
+
+        // Populate two frames (second frame smaller to verify retained-length slicing).
+        for n in [count, 19usize] {
+            serial.begin();
+            scattered.begin();
+            slot_src.clear();
+            for i in 0..n {
+                let ci = i / CHUNK;
+                let slot = i % CHUNK;
+                let b_val = ((i * 13 + n) % 251) as u8;
+                let s_val = ((i * 29 + n) % 241) as u8;
+                slab[ci].banks[slot].fill(b_val);
+                slab[ci].banks[slot][0..4].copy_from_slice(&(i as u32).to_le_bytes());
+                slab[ci].streams[slot].fill(s_val);
+                slab[ci].streams[slot][0..4].copy_from_slice(&((i as u32) ^ 0x5A5A).to_le_bytes());
+                let vb = (i % 7 == 0).then(|| vec![b_val; 76]);
+                let (r1, v1) = serial.push(&slab[ci].banks[slot], &slab[ci].streams[slot], vb.as_deref());
+                let (r2, v2) = scattered.reserve_slot(vb.as_deref());
+                assert_eq!((r1, v1), (r2, v2));
+                slot_src.push((ci, slot));
+            }
+            scattered.ensure_draw_len();
+            scatter_slab_into_ring(&slot_src, &slab, &mut scattered.bank, &mut scattered.stream);
+            assert_eq!(serial.bank_bytes(), scattered.bank_bytes());
+            assert_eq!(serial.stream_bytes(), scattered.stream_bytes());
+            assert_eq!(serial.vb, scattered.vb);
+            assert_eq!(serial.bank_bytes().len(), n * BANK);
+            assert_eq!(serial.stream_bytes().len(), n * STREAM);
+        }
+    }
+
+    #[test]
+    fn same_draw_transitivity_matches_first_member_comparison() {
+        let mut b0 = [0u8; BANK];
+        for (i, byte) in b0.iter_mut().enumerate() {
+            *byte = ((i * 17) % 251) as u8;
+        }
+        let mut b1 = b0;
+        b1[80..144].fill(0xAA); // model page differs
+        let mut b2 = b0;
+        b2[80..144].fill(0x55); // model page differs differently
+        assert!(crate::map_particles::batch::same_draw(&b0, &b1));
+        assert!(crate::map_particles::batch::same_draw(&b1, &b2));
+        assert!(crate::map_particles::batch::same_draw(&b0, &b2));
+
+        let mut b3 = b2;
+        b3[1280] ^= 1; // material differs outside model page
+        assert!(!crate::map_particles::batch::same_draw(&b2, &b3));
+        assert!(!crate::map_particles::batch::same_draw(&b0, &b3));
     }
 }

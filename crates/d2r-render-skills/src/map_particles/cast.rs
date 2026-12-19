@@ -5305,6 +5305,12 @@ fn end_scoped_state(s: &mut ParticleStreamer, skill: u32, owner: Option<u32>) ->
 pub fn tickers() -> usize {
     TICKERS.lock().map_or(0, |l| l.len())
 }
+
+/// Whether an Armageddon or Hurricane ticker is active so `ParticleStreamer::select`
+/// enters `cast::select` even when `casts` is empty (no caster overlay or between meteors).
+pub(super) fn druid_ticker_pending() -> bool {
+    TICKERS.lock().is_ok_and(|l| l.iter().any(|t| super::castapi::druid_state::state_skill(t.skill)))
+}
 /// The plan skill names (cast labels) of `ids` (plans loaded at the viewer start).
 pub fn skill_names(ids: &[u32]) -> Vec<String> {
     let Ok(g) = STATE.lock() else { return Vec::new() };
@@ -6182,6 +6188,7 @@ pub(super) fn select(s: &mut ParticleStreamer, now: f64, view: &M4, projection: 
     lifecycle(&mut casts);
     lap(TraceSlot::CastLifeNs, trace_start);
     let trace_start = std::time::Instant::now();
+    let vp = mat(view, projection);
     for (index, fx) in casts.iter_mut().enumerate() {
         if fx.report.finished {
             continue;
@@ -6204,7 +6211,7 @@ pub(super) fn select(s: &mut ParticleStreamer, now: f64, view: &M4, projection: 
             // One part per instance (the fire cast ground part has its own world).
             let serial = inst.serial;
             let bounds = inst.world_bounds;
-            let vis = visible(&bounds, view, projection);
+            let vis = super::visible_vp(&bounds, &vp);
             s.instances.insert(serial, inst);
             if !vis {
                 if crate::classfx::sweep_on() && !fx.report.culled && !recs.is_empty() {
@@ -7016,6 +7023,125 @@ mod tests {
         assert!(idle_oak_unit(&mut t, actor, 1.04).is_none());
         assert_eq!(calls.lock().unwrap().as_slice(), &[actor]);
         assert_eq!(t.done, 0);
+    }
+
+    #[test]
+    fn confirmed_hurricane_ticker_wakes_empty_streamer_and_ends_cleanly() {
+        use super::super::castapi::chargedbolt::{cell_centre_world, world_cell};
+        use super::super::castapi::druid::{HURRICANE, HURRICANE_SKILL};
+        use super::super::castapi::{druid_state as ds, CastSkill};
+        use crate::world_frame::DruidState;
+
+        let _lock = ds::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        struct Restore {
+            state: Option<State>,
+            tickers: Vec<Ticking>,
+            clock: Option<CastClock>,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                if let Ok(mut g) = STATE.lock() {
+                    *g = self.state.take();
+                }
+                if let Ok(mut g) = TICKERS.lock() {
+                    *g = std::mem::take(&mut self.tickers);
+                }
+                if let Ok(mut g) = CAST_CLOCK.lock() {
+                    *g = self.clock.take();
+                }
+                player_caster::clear_other();
+                ds::reset();
+                ds::set_server(false);
+            }
+        }
+        let _restore = Restore {
+            state: STATE.lock().unwrap_or_else(|p| p.into_inner()).take(),
+            tickers: std::mem::take(&mut *TICKERS.lock().unwrap_or_else(|p| p.into_inner())),
+            clock: CAST_CLOCK.lock().unwrap_or_else(|p| p.into_inner()).take(),
+        };
+        player_caster::clear_other();
+        ds::reset();
+        ds::set_server(true);
+
+        let game = d2r_assets::gamefiles::require();
+        let read = |path: &str| game.read(path).map_err(|error| error.to_string());
+        let plan = HURRICANE_SKILL.plan(&read).unwrap();
+        let mut catalogue = Catalogue { effects: BTreeMap::new() };
+        let state = build_phased_direct(
+            &mut catalogue,
+            game.mirror(),
+            game.mirror(),
+            BTreeMap::from([(HURRICANE, Ok(plan))]),
+            None,
+            None,
+            &read,
+            false,
+            None,
+            false,
+            std::time::Instant::now(),
+            Vec::new(),
+        )
+        .unwrap();
+        *STATE.lock().unwrap_or_else(|p| p.into_inner()) = Some(state);
+
+        let mut streamer = ParticleStreamer::new(Arc::new(catalogue), BTreeMap::new()).unwrap();
+        let player = 1u32;
+        let origin = [0.0f32, 0.0, 0.0];
+        let moved = [20.0f32, 0.0, 10.0];
+        let identity = glam::Mat4::IDENTITY.to_cols_array();
+        let view = identity;
+        let projection = glam::Mat4::from_scale(glam::Vec3::splat(1.0 / 256.0)).to_cols_array();
+
+        ds::set_local(Some(player));
+        ds::replace(vec![DruidState {
+            player,
+            skill: HURRICANE,
+            activation: 1,
+            remote_generation: None,
+            meteors_xz: Vec::new(),
+        }]);
+        set_other_roots([(player, origin, identity)]);
+        assert!(!druid_ticker_pending());
+        bind_druid(player, HURRICANE);
+        assert!(druid_ticker_pending());
+        assert!(streamer.casts.is_empty(), "Hurricane starts with no caster overlay");
+
+        let mut total_draws = 0usize;
+        for step in 0..8 {
+            let mut stats = ParticleFrameStats::default();
+            let draws = streamer.select(f64::from(step) / 25.0, &view, &projection, &mut stats);
+            total_draws += draws.len();
+        }
+        assert!(
+            !streamer.casts.is_empty(),
+            "empty ParticleStreamer::select must wake and run the confirmed Hurricane ticker"
+        );
+        assert!(
+            streamer.casts.iter().all(|fx| fx.other == Some(player) && fx.report.class_skill == Some(HURRICANE)),
+            "spawned units must belong to the confirmed Hurricane owner"
+        );
+        assert!(total_draws > 0, "Hurricane ticker units must emit visible ParticleDraws");
+
+        // Moving the caster root updates the anchor of newly spawned Hurricane units.
+        set_other_roots([(player, moved, identity)]);
+        let moved_anchor = cell_centre_world(world_cell(moved), moved[1]);
+        for step in 8..12 {
+            let mut stats = ParticleFrameStats::default();
+            let _ = streamer.select(f64::from(step) / 25.0, &view, &projection, &mut stats);
+        }
+        assert!(
+            streamer.casts.iter().any(|fx| fx.anchor == moved_anchor),
+            "Hurricane must follow the moving caster root"
+        );
+
+        // Ending state 144 removes the ticker and clears all active Hurricane units.
+        assert_eq!(ds::replace(Vec::new()), vec![(player, HURRICANE)]);
+        let _ = end_druid(&mut streamer, player, HURRICANE);
+        assert!(!druid_ticker_pending());
+        let mut end_stats = ParticleFrameStats::default();
+        let end_draws = streamer.select(12.0 / 25.0, &view, &projection, &mut end_stats);
+        assert!(end_draws.is_empty(), "ended Hurricane must emit no draws");
+        assert!(streamer.casts.is_empty(), "ended Hurricane must retire all units");
     }
 
     /// castapi ticker: due 25 Hz game frames on the cast clock, in order, from frame 1; units returned per

@@ -161,6 +161,32 @@ pub struct Pending {
     pub int_slots: Vec<super::typed_integer_events::IntSlot>,
     pub valid: bool,
 }
+impl Pending {
+    fn reset_for(&mut self, event_id: u32) {
+        self.orientation_field = None;
+        self.event_id = event_id;
+        self.position_payload_id = 0;
+        self.orientation_payload_id = 0;
+        self.position_count = 0;
+        self.legacy_position = None;
+        self.has_orientation = false;
+        self.orientation = [0.0, 0.0, 0.0, 1.0];
+        self.has_int = false;
+        self.int_width = 0;
+        self.int_payload = [0; 4];
+        self.int_payload_id = 0;
+        self.has_spawn_index = false;
+        self.spawn_index_id = 0;
+        self.spawn_index_base = 0;
+        self.has_bool = false;
+        self.bool_width = 0;
+        self.bool_payload = [0; 4];
+        self.bool_payload_id = 0;
+        self.float_slots.clear();
+        self.int_slots.clear();
+        self.valid = true;
+    }
+}
 impl Default for Pending {
     fn default() -> Self {
         Pending {
@@ -313,6 +339,11 @@ pub struct Scratch {
     pub self_kill: bool,
     pub function_depth: u32,
     pub scratch_counter: u32,
+    event_caches_dirty: bool,
+    pending_dirty: bool,
+    pending_kick_dirty: bool,
+    pub(super) built_floats_dirty: bool,
+    pub(super) built_ints_dirty: bool,
 }
 impl Default for Scratch {
     fn default() -> Self {
@@ -325,7 +356,7 @@ impl Default for Scratch {
             source_trigger:None,
             handle_regs: Vec::with_capacity(16),
             pending_kick: [None; 8],
-            pending: vec![Pending::default(); 8],
+            pending: Vec::new(),
             next_payload_element_id: 1,
             last_generate_count: 0,
             last_generate_valid: false,
@@ -338,6 +369,11 @@ impl Default for Scratch {
             self_kill: false,
             function_depth: 0,
             scratch_counter: 0,
+            event_caches_dirty: false,
+            pending_dirty: false,
+            pending_kick_dirty: false,
+            built_floats_dirty: false,
+            built_ints_dirty: false,
         }
     }
 }
@@ -356,16 +392,31 @@ impl Scratch {
         self.last_generate_valid = false;
         self.last_generate_count = 0;
         self.built_index.0 = false;
-        self.built_ints.reset();
-        for e in &mut self.event_caches {
-            e.valid = false;
+        if self.built_ints_dirty {
+            self.built_ints.reset();
+            self.built_ints_dirty = false;
         }
-        for p in &mut self.pending {
-            p.valid = false;
+        if self.event_caches_dirty {
+            for e in &mut self.event_caches {
+                e.valid = false;
+            }
+            self.event_caches_dirty = false;
         }
-        self.pending_kick.fill(None);
-        for b in &mut self.built_floats {
-            b.valid = false;
+        if self.pending_dirty {
+            for p in &mut self.pending {
+                p.valid = false;
+            }
+            self.pending_dirty = false;
+        }
+        if self.pending_kick_dirty {
+            self.pending_kick.fill(None);
+            self.pending_kick_dirty = false;
+        }
+        if self.built_floats_dirty {
+            for b in &mut self.built_floats {
+                b.valid = false;
+            }
+            self.built_floats_dirty = false;
         }
     }
     /// `allocEventCacheEntry`
@@ -375,16 +426,26 @@ impl Scratch {
         }
         let e = self.event_caches.iter_mut().find(|e| !e.valid)?;
         *e = EventCache { key, count: 0, valid: true, legacy_time: None };
+        self.event_caches_dirty = true;
         Some(e)
     }
     pub(super) fn set_pending_kick(&mut self, event: u32, cache: Option<EventCache>) {
         if let Some(slot) = self.pending_kick.iter_mut().find(|p| p.is_some_and(|p| p.0 == event)) {
             *slot = cache.map(|cache| (event, cache));
+            if slot.is_some() {
+                self.pending_kick_dirty = true;
+            }
         } else if let Some(slot) = self.pending_kick.iter_mut().find(|p| p.is_none()) {
             *slot = cache.map(|cache| (event, cache));
+            if slot.is_some() {
+                self.pending_kick_dirty = true;
+            }
         }
     }
     pub(super) fn take_pending_kick(&mut self, event: u32) -> Option<EventCache> {
+        if !self.pending_kick_dirty {
+            return None;
+        }
         self.pending_kick.iter_mut()
             .find(|p| p.is_some_and(|p| p.0 == event))
             .and_then(Option::take)
@@ -395,9 +456,17 @@ impl Scratch {
         if let Some(i) = self.pending.iter().position(|s| s.valid && s.event_id == event) {
             return Some(&mut self.pending[i]);
         }
-        let s = self.pending.iter_mut().find(|s| !s.valid)?;
-        *s = Pending { event_id: event, valid: true, ..Pending::default() };
-        Some(s)
+        if let Some(i) = self.pending.iter().position(|s| !s.valid) {
+            self.pending[i].reset_for(event);
+            self.pending_dirty = true;
+            return Some(&mut self.pending[i]);
+        }
+        if self.pending.len() < 8 {
+            self.pending.push(Pending { event_id: event, valid: true, ..Pending::default() });
+            self.pending_dirty = true;
+            return self.pending.last_mut();
+        }
+        None
     }
 }
 
@@ -472,7 +541,9 @@ pub struct Run<'a> {
 impl Run<'_> {
     #[inline]
     fn const_hit(&self, d: RegId) -> bool {
-        d.scope == 0 && (d.local as usize) * 32 + 16 <= self.prog.constants.len()
+        d.scope == 0
+            && ((d.local as usize) < self.prog.const_words.len()
+                || (self.prog.const_words.is_empty() && (d.local as usize) * 32 + 16 <= self.prog.constants.len()))
     }
     /// `readSrc`
     #[inline]
@@ -481,14 +552,19 @@ impl Run<'_> {
             return Ok(Rv { l: [0; 4], n: 1, b: bank::FLOAT });
         }
         let d = decode_reg(reg);
-        if self.const_hit(d) {
-            let off = d.local as usize * 32;
-            let c = &self.prog.constants[off..off + 16];
-            let mut v = Rv { l: [0; 4], n: components(d.bank), b: d.bank };
-            for i in 0..4 {
-                v.l[i] = u32::from_le_bytes(c[i * 4..i * 4 + 4].try_into().unwrap());
+        if d.scope == 0 {
+            if let Some(&l) = self.prog.const_words.get(d.local as usize) {
+                return Ok(Rv { l, n: components(d.bank), b: d.bank });
             }
-            return Ok(v);
+            if self.prog.const_words.is_empty() && (d.local as usize) * 32 + 16 <= self.prog.constants.len() {
+                let off = d.local as usize * 32;
+                let c = &self.prog.constants[off..off + 16];
+                let mut v = Rv { l: [0; 4], n: components(d.bank), b: d.bank };
+                for i in 0..4 {
+                    v.l[i] = u32::from_le_bytes(c[i * 4..i * 4 + 4].try_into().unwrap());
+                }
+                return Ok(v);
+            }
         }
         let Some(&r) = self.regs[d.scope as usize].get(d.local as usize) else {
             return fatal("VM: register index out of bounds");
@@ -503,7 +579,10 @@ impl Run<'_> {
     /// `writeDst` (generic, no bool masking).
     #[inline]
     pub fn write(&mut self, reg: u32, v: Rv) -> VmResult<()> {
-        let d = decode_reg(reg);
+        self.write_decoded(decode_reg(reg), v)
+    }
+    #[inline]
+    fn write_decoded(&mut self, d: RegId, v: Rv) -> VmResult<()> {
         if self.const_hit(d) {
             return fatal("VM: write to constant-pool or input register");
         }
@@ -522,8 +601,7 @@ impl Run<'_> {
     }
     /// `ScalarBackend::writeDst` with D2R_SOURCE_BOOL_INT_MASK.
     #[inline]
-    fn write_masked(&mut self, reg: u32, v: Rv) -> VmResult<()> {
-        let d = decode_reg(reg);
+    fn write_masked_decoded(&mut self, d: RegId, v: Rv) -> VmResult<()> {
         let mut st = v;
         if d.bank == bank::BOOL || d.bank == bank::BOOL3 {
             st.n = components(d.bank);
@@ -532,11 +610,14 @@ impl Run<'_> {
                 st.seti(i, if v.i(i) != 0 || v.f(i) != 0.0 { -1 } else { 0 });
             }
         }
-        self.write(reg, st)
+        self.write_decoded(d, st)
     }
     /// `canonicalExternalSlot`
     #[inline]
     pub fn ext_slot(&self, byte_slot: u16) -> u16 {
+        if let Some(&s) = self.prog.ext_resolved.get(byte_slot as usize) {
+            return s;
+        }
         match self.prog.externals.get(byte_slot as usize) {
             Some(b) => b.resolved_slot(),
             None => byte_slot,
@@ -581,7 +662,7 @@ fn step(ins: &Ins, r: &mut Run) -> VmResult<()> {
                     r.s.handle_regs.push((dst, byte_slot));
                 }
             }
-            r.write_masked(dst, v)
+            r.write_masked_decoded(d, v)
         }
         0x44 => {
             let slot = r.ext_slot(ins.o[1] as u16) as usize;
@@ -637,7 +718,7 @@ fn step(ins: &Ins, r: &mut Run) -> VmResult<()> {
                     v.l[i] = if i < fc { flat[i] } else { 0 };
                 }
             }
-            r.write_masked(dst, v)
+            r.write_masked_decoded(d, v)
         }
         0x4D => {
             // VecSwizzle
@@ -667,7 +748,7 @@ fn step(ins: &Ins, r: &mut Run) -> VmResult<()> {
                     _ => return fatal("IR: VecSwizzle component code out of range"),
                 }
             }
-            r.write_masked(dst, out)
+            r.write_masked_decoded(d, out)
         }
         0x4E | 0x70 => {
             let op = ins.o[0] as u8;
@@ -695,7 +776,7 @@ fn step(ins: &Ins, r: &mut Run) -> VmResult<()> {
                 let cl = if i < cond.n as usize { i } else { 0 };
                 out.l[i] = if cond.truthy(cl) { tv.l[i] } else { fv.l[i] };
             }
-            r.write_masked(dst, out)
+            r.write_masked_decoded(d, out)
         }
         0x53 => funcs::call(ins, r),
         0x6F => {
@@ -710,7 +791,7 @@ fn step(ins: &Ins, r: &mut Run) -> VmResult<()> {
             for i in 0..dc as usize {
                 v.l[i] = s.l[0];
             }
-            r.write_masked(dst, v)
+            r.write_masked_decoded(d, v)
         }
         0x75 => {
             if ins.argc != 4 {
@@ -726,7 +807,7 @@ fn step(ins: &Ins, r: &mut Run) -> VmResult<()> {
             for i in 0..c as usize {
                 out.setf(i, a.f(i) * b.f(i) + cc.f(i));
             }
-            r.write_masked(dst, out)
+            r.write_masked_decoded(d, out)
         }
         0x76 => {
             if ins.argc != 5 {
@@ -752,7 +833,7 @@ fn step(ins: &Ins, r: &mut Run) -> VmResult<()> {
                 let shifted = (adjusted as i32) >> shift;
                 out.seti(i, shifted.wrapping_add(((shifted as u32) >> 31) as i32));
             }
-            r.write_masked(dst, out)
+            r.write_masked_decoded(d, out)
         }
         0x7C => {
             r.s.function_depth += 1;
@@ -779,7 +860,7 @@ fn exec_move(ins: &Ins, r: &mut Run) -> VmResult<()> {
     if !convert {
         v.b = d.bank;
         v.n = dc;
-        return r.write_masked(dst, v);
+        return r.write_masked_decoded(d, v);
     }
     let sfam = family(v.b);
     let mut out = Rv::typed(d.bank, dc);
@@ -796,7 +877,7 @@ fn exec_move(ins: &Ins, r: &mut Run) -> VmResult<()> {
             out.l[i] = v.l[i];
         }
     }
-    r.write_masked(dst, out)
+    r.write_masked_decoded(d, out)
 }
 
 /// `applyMathOp` + `B::writeDst`.
@@ -870,7 +951,7 @@ fn binary(r: &mut Run, op: u8, dst: u32, s0: u32, s1: u32) -> VmResult<()> {
             out.seti(i, v);
         }
     }
-    r.write_masked(dst, out)
+    r.write_masked_decoded(d, out)
 }
 
 fn math_func1(ins: &Ins, r: &mut Run) -> VmResult<()> {
@@ -891,7 +972,7 @@ fn math_func1(ins: &Ins, r: &mut Run) -> VmResult<()> {
     match f {
         3 | 34 => {
             out.setf(0, length(&a));
-            return r.write_masked(dst, out);
+            return r.write_masked_decoded(d, out);
         }
         4 | 35 => {
             let len = length(&a);
@@ -899,7 +980,7 @@ fn math_func1(ins: &Ins, r: &mut Run) -> VmResult<()> {
             for i in 0..dc as usize {
                 out.setf(i, if i < a.n as usize { a.f(i) * inv } else { 0.0 });
             }
-            return r.write_masked(dst, out);
+            return r.write_masked_decoded(d, out);
         }
         7 | 38 => {
             for i in 0..dc as usize {
@@ -908,7 +989,7 @@ fn math_func1(ins: &Ins, r: &mut Run) -> VmResult<()> {
                 let (s, c) = m::engine_sincos(x);
                 out.setf(i, if i & 1 != 0 { c } else { s });
             }
-            return r.write_masked(dst, out);
+            return r.write_masked_decoded(d, out);
         }
         49 | 50 => {
             let any = f == 50;
@@ -924,7 +1005,7 @@ fn math_func1(ins: &Ins, r: &mut Run) -> VmResult<()> {
                 }
             }
             out.setf(0, if res { 1.0 } else { 0.0 });
-            return r.write_masked(dst, out);
+            return r.write_masked_decoded(d, out);
         }
         _ => {}
     }
@@ -966,7 +1047,7 @@ fn math_func1(ins: &Ins, r: &mut Run) -> VmResult<()> {
         };
         out.setf(i, v);
     }
-    r.write_masked(dst, out)
+    r.write_masked_decoded(d, out)
 }
 
 fn math_func2(ins: &Ins, r: &mut Run) -> VmResult<()> {
@@ -1018,20 +1099,20 @@ fn math_func2(ins: &Ins, r: &mut Run) -> VmResult<()> {
                 }
                 out.n = 1;
                 out.setf(0, acc);
-                return r.write_masked(dst, out);
+                return r.write_masked_decoded(d, out);
             }
             30 => {
                 out.n = 3;
                 out.setf(0, a.f(1) * b.f(2) - a.f(2) * b.f(1));
                 out.setf(1, a.f(2) * b.f(0) - a.f(0) * b.f(2));
                 out.setf(2, a.f(0) * b.f(1) - a.f(1) * b.f(0));
-                return r.write_masked(dst, out);
+                return r.write_masked_decoded(d, out);
             }
             _ => return fatal(format!("IR: MathFunc2 sub-id {f} not implemented (reference: warn + no-op)")),
         };
         out.setf(i, v);
     }
-    r.write_masked(dst, out)
+    r.write_masked_decoded(d, out)
 }
 
 fn math_func3(ins: &Ins, r: &mut Run) -> VmResult<()> {
@@ -1052,5 +1133,5 @@ fn math_func3(ins: &Ins, r: &mut Run) -> VmResult<()> {
             _ => return fatal("IR: MathFunc3 sub-id not implemented"),
         }
     }
-    r.write_masked(dst, out)
+    r.write_masked_decoded(d, out)
 }

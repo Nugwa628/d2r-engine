@@ -125,6 +125,31 @@ pub struct CubeLayout {
 }
 
 impl CubeLayout {
+    /// Lists every sprite sheet referenced by the Horadric Cube layout so the host can prefetch
+    /// them off the main thread (`Assets::prefetch_sheets`).
+    pub fn sheet_files(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        if let Some(bg) = &self.background {
+            out.push(bg.sheet());
+        }
+        if let Some(hinge) = &self.hinge {
+            out.push(&hinge.sheet);
+        }
+        for btn in [&self.transmute, &self.close].into_iter().flatten() {
+            out.push(&btn.sheet);
+        }
+        if let Some(gem) = &self.grid.gem_socket {
+            out.push(gem);
+        }
+        if let Some(flourish) = &self.flourish {
+            out.push(&flourish.sheet);
+        }
+        out.retain(|f| !f.is_empty());
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     pub fn transform(&self, extent: [f32; 2]) -> PanelTransform {
         PanelTransform::new(extent, self.anchor, self.rect, self.panel_scale)
     }
@@ -151,6 +176,13 @@ impl CubeLayout {
 
     pub fn bounds_for_in_mode(&self, mode: UiMode, extent: [f32; 2], dims: GridDims) -> Rect {
         self.transform_in_mode(mode, extent).bounds(self.rect_for(dims), self.catcher_for(dims))
+    }
+
+    /// Lists every sprite sheet referenced by the installed Horadric Cube layout.
+    pub fn installed_sheet_files(assets: &Assets) -> Vec<String> {
+        Self::load(assets)
+            .map(|l| l.sheet_files().into_iter().map(str::to_owned).collect())
+            .unwrap_or_default()
     }
 
     /// Reads the installed layout through the HD profile.

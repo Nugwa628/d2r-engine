@@ -100,7 +100,8 @@ pub const HELL_BOVINE_ENTITY: &str = "data/hd/character/enemy/hellbovine.json";
 pub const OFF_ENV_KINDLOAD: &str = "D2R_KINDLOAD";
 
 fn kindload_on() -> bool {
-    std::env::var(OFF_ENV_KINDLOAD).map_or(true, |v| v.trim() != "0")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var(OFF_ENV_KINDLOAD).map_or(true, |v| v.trim() != "0"))
 }
 
 /// The monstats2 mode flags of `monstats` (bit = monmode row: DT NU WL GH A1 A2 BL
@@ -581,7 +582,8 @@ pub const WITHHELD_ATTACHMENTS: [(&str, &str); 1] = [("rhand", "fla")];
 pub const TORCH_ENV: &str = "D2R_MONSTER_TORCH";
 /// Whether the Fallen torch and its flame are drawn (`D2R_MONSTER_TORCH=0` off).
 pub fn torch_on() -> bool {
-    std::env::var(TORCH_ENV).map_or(true, |v| v != "0")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var(TORCH_ENV).map_or(true, |v| v != "0"))
 }
 /// Whether the attachment variant is WITHHELD this run ([`WITHHELD_ATTACHMENTS`], or the torch switched off).
 pub fn attachment_withheld(part: &str, v: &str) -> bool {
@@ -905,7 +907,13 @@ pub fn objfx_entities(definition: &serde_json::Value) -> Vec<(String, String, Op
 }
 
 pub fn actor_ambient_fx_on() -> bool {
-    std::env::var("D2R_ACTOR_AMBIENT_FX").map_or(true, |v| v.trim() != "0")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_ACTOR_AMBIENT_FX").map_or(true, |v| v.trim() != "0"))
+}
+
+fn actor_root_rot_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_ACTOR_ROOT_ROT").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Matches a loaded part entity name against an `ActorAmbientFxSpec::part_entity`, accounting for
@@ -1184,7 +1192,8 @@ fn weapon(
     }
     #[cfg(feature = "map-shadow")]
     let held_shadow_inputs = crate::held_casters::read_inputs(&mut ReadSource(read), &item, &model_paths);
-    Ok(Weapon { slot, part: part.to_string(), variant: variant.to_string(), item, socket, socket_name, local, models, pick_bounds, model_paths, vfx,
+    Ok(Weapon { slot, part: part.to_string(), variant: variant.to_string(), item, socket, socket_name, local, models, pick_bounds, model_paths, vfx, drawn_last_frame: 0,
+        #[cfg(feature = "map-shadow")] held_key: String::new(),
         #[cfg(feature = "map-shadow")] held_shadow_inputs, #[cfg(feature = "map-shadow")] held_roots: vec![], #[cfg(feature = "map-shadow")] held_casters: Default::default(),
         #[cfg(feature = "map-shadow")] tinted: BTreeMap::new(), #[cfg(feature = "map-shadow")] tinted_now: Vec::new(),
         #[cfg(feature = "map-shadow")] held_tinted_roots: Vec::new() })
@@ -1371,6 +1380,11 @@ struct Weapon {
     model_paths: Vec<String>,
     /// The item's approved effect entities ([`APPROVED_ITEM_VFX`]).
     vfx: Vec<WeaponVfx>,
+    /// Units drawn with this attachment on the last stage (aggregated into `receipt`).
+    drawn_last_frame: u64,
+    /// Precomputed cache key `"<monstats> <part> <variant>"` for slice-0 held shadow casters.
+    #[cfg(feature = "map-shadow")]
+    held_key: String,
     /// The item unit's slice-0 caster inputs (its preset `shadowMask`, 3 on every
     /// installed item: a monster's UnitAttachmentComponent item loads as category 4, no instance mask write),
     /// this frame's root-0 rows of the admitted owners and the caster buffers.
@@ -1513,9 +1527,9 @@ struct KindActors {
     /// true: each unit draws its own RH / SH components; false: every cow draws `weapons[0]` (D2R_COW_WEAPON).
     weapon_seeded: bool,
     weapon_note: String,
-    /// Units drawn per attachment variant last frame, staged units whose RH / SH code had no loaded attachment,
-    /// and units whose code is a WITHHELD attachment (the torch).
-    weapon_drawn: BTreeMap<String, u64>,
+    /// Precomputed ambient actor effect specs matching `entity` (never changes after load).
+    ambient_specs: Vec<&'static ActorAmbientFxSpec>,
+    /// Staged units whose RH / SH code had no loaded attachment, and units whose code is a WITHHELD attachment.
     weapon_unmatched: u64,
     attachment_withheld: u64,
     /// Banks per unit: the body and the largest attachment of each slot.
@@ -1549,6 +1563,9 @@ struct KindActors {
     /// whether the kind's texture set was uploaded in it (its first drawn unit).
     binds: usize,
     first_upload: bool,
+    /// True once `gpuskin::skips_cpu_skin(&self.set)` has been observed, skipping per-frame `warm_kinds` probes.
+    #[cfg(feature = "map-shadow")]
+    skin4_warmed: bool,
     /// The entity's installed state machine (states and transition `crossfadeSeconds`) for the mode
     /// crossfades of external units; None when it did not read (the units cut, as before).
     graph: Option<crate::map_actor::StateGraph>,
@@ -1577,6 +1594,54 @@ pub fn cow_stage_fast_on() -> bool {
     *ON.get_or_init(|| std::env::var(COW_STAGE_FAST_ENV).map_or(true, |v| v.trim() != "0"))
 }
 
+/// Per-unit staging input collected once per frame before dispatching to each kind.
+#[derive(Clone)]
+struct StagedUnit {
+    id: UnitId,
+    pos: [f32; 3],
+    facing: f32,
+    mode: UnitMode,
+    clip_t: f32,
+    hd: Option<String>,
+    rh: Option<String>,
+    lh: Option<String>,
+    sh: Option<String>,
+    ghost_mode: Option<u8>,
+    state_flags: u8,
+    color_shift: Option<u32>,
+}
+
+/// Resolved kind reference for a unit in one frame's snapshot.
+enum KindRef {
+    Loaded(usize),
+    Unloaded(String),
+}
+
+/// Staged unit bank without allocating a per-unit heap `Vec<u8>` on the shared-bank root-0 path.
+enum StagedBank {
+    Full(Vec<u8>),
+    Shared { root0: [u8; crate::shared_bank::ROOT], bank_offset: u32 },
+}
+
+impl StagedBank {
+    fn stage(&self, ring: &mut BankRing) -> Result<(u32, Option<u32>)> {
+        match self {
+            Self::Full(b) => Ok((ring.stage(b)?, None)),
+            Self::Shared { root0, bank_offset } => Ok((*bank_offset, Some(ring.stage_root(root0)?))),
+        }
+    }
+}
+
+fn weapon_drawn_counts<'a>(weapons: impl IntoIterator<Item = (&'a str, &'a str, u64)>) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    for (part, variant, count) in weapons {
+        if count > 0 {
+            *out.entry(format!("{part} {variant}")).or_default() += count;
+        }
+    }
+    out
+}
+
 /// The drawn monsters (scene hook: `stage` after the player, `record` after the player record).
 pub struct Cows {
     #[cfg(feature = "map-viewer")]
@@ -1584,6 +1649,10 @@ pub struct Cows {
     #[cfg(feature = "map-viewer")]
     ranked_bodies: Vec<ranked_bodies::Loader>,
     kinds: Vec<KindActors>,
+    /// O(1) lookup of base-tier (`body_tier == 0`) kinds by monstats name; kept in sync by `push_kind`.
+    base_kind_index: HashMap<String, usize>,
+    /// Reused per-kind staging buckets across frames to avoid per-frame bucket allocations.
+    stage_buckets: Vec<Vec<StagedUnit>>,
     shared_tails: crate::shared_bank::Tails,
     sb_scratch: Vec<u8>,
     external_body_probe: external_body::Probe,
@@ -2327,6 +2396,11 @@ impl KindActors {
             }
         }
         notes.extend(vfx_notes);
+        #[cfg(feature = "map-shadow")]
+        for w in &mut weapons {
+            w.held_key = format!("{} {} {}", kind.monstats, w.part, w.variant);
+        }
+        let ambient_specs = actor_ambient_specs(&entity_path);
         let default_attachments = installed_default_attachments(read, &kind.monstats, &weapons);
         // Each drawn unit stages one more bank per model of each slot's attachment (the largest item counts).
         let slot_max = |slot: usize| weapons.iter().filter(|w| w.slot == slot).map(|w| w.model_paths.len() as u32).max().unwrap_or(0);
@@ -2404,7 +2478,7 @@ impl KindActors {
                 default_attachments,
                 weapon_seeded,
                 weapon_note: notes.join("; "),
-                weapon_drawn: BTreeMap::new(),
+                ambient_specs,
                 weapon_unmatched: 0,
                 attachment_withheld: 0,
                 banks_per_unit,
@@ -2426,6 +2500,8 @@ impl KindActors {
                 states: vec![],
                 binds: 0,
                 first_upload: false,
+                #[cfg(feature = "map-shadow")]
+                skin4_warmed: false,
                 graph,
             },
             kind,
@@ -2454,7 +2530,7 @@ impl KindActors {
         // NPCs/props such as Hadriel `malachai.json`, Tyrael, Baal throne, catapults, sarcophagi, trapped souls)
         // orient purely from `rotationOverride` (`self.set.root_rotation`) and do NOT inherit server path heading.
         // Calling `facing_yaw` on them cancelled `root_rotation` back to path heading. Off: `D2R_ACTOR_ROOT_ROT=0`.
-        let yaw = if self.set.do_not_inherit_rotation && std::env::var("D2R_ACTOR_ROOT_ROT").map_or(true, |v| v.trim() != "0") {
+        let yaw = if self.set.do_not_inherit_rotation && actor_root_rot_on() {
             0.0
         } else {
             facing_yaw(self.set.root_rotation, MODEL_FORWARD, [facing.cos(), 0.0, facing.sin()])?
@@ -2510,7 +2586,7 @@ impl KindActors {
         crate::preskin::preskin(&jobs)
     }
 
-    /// Pose and stage this kind's units (`units`: id, feet, facing, mode, clip time, RH code, SH code).
+    /// Pose and stage this kind's units (`units`: per-unit staged snapshots).
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn stage(
         &mut self,
@@ -2526,10 +2602,10 @@ impl KindActors {
         #[cfg(feature = "map-viewer")] revived: &std::collections::BTreeSet<UnitId>,
         #[cfg(feature = "map-viewer")] ghost_frame: Option<&ghostly::Frame<'_>>,
         #[cfg(feature = "map-viewer")] ghost_targets: &mut Option<Arc<crate::map_ghostly::Targets>>,
-        units: Vec<(UnitId, [f32; 3], f32, UnitMode, f32, Option<String>, Option<String>, Option<String>, Option<String>, Option<u8>)>,
+        units: &mut Vec<StagedUnit>,
         ring_full: &mut bool,
         skipped_ring_full: &mut u64,
-        posted: Option<HashMap<UnitId, crate::preskin::Done>>,
+        posted: Option<&mut HashMap<UnitId, crate::preskin::Done>>,
         up: &mut crate::upload::Writer<'_>,
         refused: &std::collections::HashSet<UnitId>,
         view: Option<&view::View>, // Units outside it are not staged
@@ -2542,14 +2618,19 @@ impl KindActors {
             &mut Vec<u8>,
             Option<UnitId>,
             &std::collections::HashMap<UnitId, crate::map_external_units::UnitFade>,
+            &std::collections::HashMap<UnitId, &'static str>,
         )>,
-    ) -> usize {
+    ) -> (usize, bool) {
         #[cfg(not(feature = "map-shadow"))]
         let _ = hair;
         if hair.is_none() && self.hair_note.is_empty() && !self.set.hair.is_empty() {
             self.hair_note = "no host precise owner given: fur not drawn".into();
         }
-        self.cows.retain(|id, _| units.iter().any(|u| u.0 == *id));
+        let prev_cows = self.cows.len();
+        if !self.cows.is_empty() {
+            self.cows.retain(|id, _| units.iter().any(|u| u.id == *id));
+        }
+        let dropped_any = self.cows.len() < prev_cows;
         self.drawn_last_frame = 0;
         self.hair_drawn_last_frame = 0;
         self.states.clear();
@@ -2560,9 +2641,8 @@ impl KindActors {
         let mut fx_poses: Vec<((UnitId, String), ItemFxPose)> = vec![];
         let mut ambient_fx_poses: Vec<((UnitId, String), ActorAmbientFxPose)> = vec![];
         let mut ambient_fx_drop: Vec<UnitId> = vec![];
-        let ambient_specs = if actor_ambient_fx_on() { actor_ambient_specs(&self.entity) } else { Vec::new() };
+        let ambient_fx_on = !self.ambient_specs.is_empty() && actor_ambient_fx_on();
         let fx_frame = ITEM_FX_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.weapon_drawn.clear();
         // The CPU skins + pose matrices of the bound units whose pose changed,
         // on scoped threads before the sequential staging; same calls, same bytes. D2R_COW_PARALLEL=0 off.
         let preskin_start = std::time::Instant::now();
@@ -2571,29 +2651,59 @@ impl KindActors {
         // A unit not bound yet is staged (bound and drawn once, clipped) while its box widened by
         // PREBIND_SCALE meets the view, so it is bound before it walks or scrolls into the view.
         let near = |pos: [f32; 3]| prebind_on() && view.map_or(true, |v| v.sees(pos, view_height * PREBIND_SCALE));
-        let mut pre = match posted { Some(p) => p, None => self.preskin(units.iter().filter(|u| seen(u.1)).map(|u| (u.0, u.3, u.4))) }; // cut 10: posted earlier; 3a: seen only
+        let mut local_pre;
+        let pre = match posted {
+            Some(p) => p,
+            None => {
+                local_pre = self.preskin(units.iter().filter(|u| seen(u.pos)).map(|u| (u.id, u.mode, u.clip_t)));
+                &mut local_pre
+            }
+        };
         let mut view_out: Vec<UnitId> = vec![];
         let mut invisible: Vec<UnitId> = vec![]; // Units hidden by the server state invis
         crate::frame_trace::add_since(crate::frame_trace::Slot::CowPreskinNs, preskin_start);
         let mut local_shared = crate::shared_bank::Frame::default();
         let mut local_sb = Vec::new();
         let local_fades;
-        let (frame_bank, mut ext_tails, sb_scratch, highlighted, fades, cross_fast) = match cross_shared {
-            Some((sf, st, sb, hl, fd)) => (sf, Some(st), sb, hl, fd, true),
+        let local_clips;
+        let (frame_bank, mut ext_tails, sb_scratch, highlighted, fades, over, cross_fast) = match cross_shared {
+            Some((sf, st, sb, hl, fd, cl)) => (sf, Some(st), sb, hl, fd, cl, true),
             None => {
-                local_fades = crate::map_external_units::with_external_units(|u| u.fades());
-                (&mut local_shared, None, &mut local_sb, crate::corpse::highlighted_id(), &local_fades, false)
+                let (fd, cl) = crate::map_external_units::with_external_units(|u| (u.fades(), u.clips()));
+                local_fades = fd;
+                local_clips = cl;
+                (&mut local_shared, None, &mut local_sb, crate::corpse::highlighted_id(), &local_fades, &local_clips, false)
             }
         };
         if let Some(h) = highlighted {
-            if units.iter().any(|u| u.0 == h) {
+            if units.iter().any(|u| u.id == h) {
                 crate::corpse::note_highlight(h, &self.monstats, "listed");
             }
         }
         let trace = crate::world_frame::monster_admission::enabled();
         let trace_hireling = hireling_trace::enabled(&self.monstats);
-        let over = crate::map_external_units::with_external_units(|u| u.clips());
-        for (id, pos, facing, mode, t, hd, rh, lh, sh, _ghost_mode) in units {
+        let kind_monfx = crate::map_monfx_bones::wants(&self.monstats);
+        static COW_SLOTS_SCRATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let slots_scratch = *COW_SLOTS_SCRATCH.get_or_init(|| {
+            std::env::var("D2R_COW_SLOTS_SCRATCH").map_or(true, |v| v.trim() != "0")
+        });
+        let invis_body_on = crate::map_external_units::invis_body_on();
+        let mut any_binding = false;
+        for StagedUnit {
+            id,
+            pos,
+            facing,
+            mode,
+            clip_t: t,
+            hd,
+            rh,
+            lh,
+            sh,
+            ghost_mode: _ghost_mode,
+            state_flags,
+            color_shift: ext_color_shift,
+        } in units.drain(..)
+        {
             // Out of the map for this unit's staging (the closure below borrows `self` mutably); put back below.
             let mut cow = self.cows.remove(&id).unwrap_or_default();
             cow.pick_items.clear();
@@ -2634,7 +2744,7 @@ impl KindActors {
             // A unit with the server state invis is not staged (no body, attachments,
             // item effects, caster or pick), as the classic world draw skips it; its bound state is kept and it is
             // staged again (velocity restarted) when the state ends. D2R_UNIT_INVIS_BODY=0: drawn as before.
-            if crate::map_external_units::hidden_by_invis(crate::map_external_units::state_flags_by_id(id), crate::map_external_units::invis_body_on()) {
+            if crate::map_external_units::hidden_by_invis(state_flags, invis_body_on) {
                 #[cfg(feature = "map-shadow")]
                 cow.velocity_slot.unstage();
                 cow.view_out = true;
@@ -2661,10 +2771,6 @@ impl KindActors {
             // The unit's attachments: its own RH / LH / SH components (seeded) or the forced cow weapon.
             // Avoid per-unit-per-frame `body_variant.clone()` + `Vec<usize>` heap allocs
             // (`D2R_COW_SLOTS_SCRATCH=0` restores the previous Vec/String path).
-            static COW_SLOTS_SCRATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let slots_scratch = *COW_SLOTS_SCRATCH.get_or_init(|| {
-                std::env::var("D2R_COW_SLOTS_SCRATCH").map_or(true, |v| v.trim() != "0")
-            });
             let mut slots_arr = [0usize; 5];
             let mut slots_len = 0usize;
             let slots_vec: Vec<usize>;
@@ -2748,7 +2854,7 @@ impl KindActors {
             crate::frame_trace::add(crate::frame_trace::Slot::CowUnits, 1);
             let trace_start = std::time::Instant::now();
             let mut hireling_sample = None;
-            let r = (|| -> Result<Option<crate::shared_bank::Unit>> { // The staged bank
+            let r = (|| -> Result<Option<StagedBank>> { // The staged bank
                 let requested_mode = mode;
                 // A mode without its clip plays the D2MOO fallback mode.
                 // A server unit's skill-bound SQ / SC clip comes first (sq_state).
@@ -2785,8 +2891,10 @@ impl KindActors {
                 let variant = self.palette.rows.as_deref().and_then(|rows| cold.variant_pipeline().map(|pipe| (rows, pipe)));
                 let binding = cow.gpu.is_none() || cow.donor.as_deref() != Some(key.as_str()) || cow.variant_bound != variant.is_some();
                 if binding {
+                    any_binding = true;
                     #[cfg(feature = "map-viewer")]
                     { cow.ghost = Default::default(); }
+                    cow.cold = None;
                     cow.tail = None; // A new binding (the only place `cow.gpu` becomes Some) takes a new tail id
                     let (donor, images) = donor_inputs(&key, windows, terrain)?;
                     let trace_key = if trace { crate::map_external_units::external_key(id) } else { None };
@@ -3025,12 +3133,12 @@ impl KindActors {
                 }
                 tc = crate::crowd::add(crate::crowd::Part::Pose, tc); // Crowd split (timing only)
                 let fur = self.hair_note.is_empty() && !self.set.hair.is_empty();
-                let monfx = crate::map_monfx_bones::wants(&self.monstats); // Clip effect bones need the pose worlds
+                let monfx = kind_monfx; // Clip effect bones need the pose worlds
                 #[cfg(feature = "map-viewer")]
                 let monfx = monfx
                     || (self.monstats == "necromage"
                         && (id & companions::FRIENDLY_BIT != 0 || crate::map_external_units::external_key(id).is_some()));
-                let ambient_needs_skin = !ambient_specs.is_empty() && mode != UnitMode::Dead;
+                let ambient_needs_skin = ambient_fx_on && mode != UnitMode::Dead;
                 if ((!slots.is_empty() || monfx) && cow.pose_world.is_none()) || ((fur || ambient_needs_skin) && cow.pose_skin.is_none()) {
                     let pose = match staged_pose.take() { Some(p) => p, None => pose_now(&self.set)? };
                     cow.pose_world = Some(pose.world);
@@ -3071,15 +3179,10 @@ impl KindActors {
                 let shared_hit = shared_b.is_some();
                 let (b, split_root0) = match shared_b {
                     Some((sb, off)) => {
-                        let r0 = if cross_fast {
-                            let mut stack = [0u8; crate::shared_bank::ROOT];
-                            crate::shared_bank::unit_root0_into(g.source_bank(), &world, &sb, &mut stack)?;
-                            stack.to_vec()
-                        } else {
-                            crate::shared_bank::unit_root0(g.source_bank(), &world, &sb)?
-                        };
+                        let mut stack = [0u8; crate::shared_bank::ROOT];
+                        crate::shared_bank::unit_root0_into(g.source_bank(), &world, &sb, &mut stack)?;
                         frame_bank.units += 1;
-                        (sb, Some((r0, off)))
+                        (sb, Some((stack, off)))
                     }
                     None => {
                         let mut b = if cross_fast {
@@ -3108,17 +3211,13 @@ impl KindActors {
                 if !(cross_fast && shared_hit) {
                     crate::map_standard::standard_guards(&b)?;
                 }
-                if variant.is_none() {
-                    g.write_root16_via(up, &b)?;
-                }
-                tc = crate::crowd::add(crate::crowd::Part::BankWrite, tc); // Crowd split (timing only)
                 let trace_start = { crate::frame_trace::add_since(crate::frame_trace::Slot::CowBankNs, trace_start); std::time::Instant::now() };
                 // A chilled living unit, a frozen unit, and a unit that died frozen (states.txt freeze
                 // monstaydeath 1: frozen_now = u64::MAX) draw with the cold colour shift (map_cold; freeze and
                 // cold share colorpri 100 / colorshift 108); a poisoned living unit draws with the poison shift (104)
                 // unless freeze / cold (colorpri 100 > 95) hold (map_cold::look). The registry lock is not held here.
-                let look = if let Some(ext_key) = crate::map_external_units::external_key(id) {
-                    crate::map_external_units::with_external_units(|store| store.get(ext_key).and_then(|u| u.color_shift))
+                let look = if crate::map_external_units::external_key(id).is_some() {
+                    ext_color_shift
                 } else {
                     let look = { let _h = d2r_assets::hitch::span("monster cold look"); cold.look(id, mode.live()) }; // Span
                     #[cfg(feature = "map-viewer")]
@@ -3132,6 +3231,7 @@ impl KindActors {
                     Some(rows)
                 });
                 cow.tint = held;
+                let wrote_body_root16 = body.is_some();
                 if let Some(rows) = body {
                     // Both bank paths bind a private PS CB2, leaving the donor and attachments untouched.
                     let root = crate::map_cold::body_root16(&b, rows).map_err(crate::Error::Invalid)?;
@@ -3142,25 +3242,27 @@ impl KindActors {
                 }
                 let hitch_span = d2r_assets::hitch::span("monster cold stage");
                 // A shift above 128 draws the kind's own custom entry (none: no tint); the global
-                // transforms.json selector is 0 there (SOURCE STATIC).
-                // Physics-driven corpses always draw their live ragdoll-posed body instead of the
-                // un-ragdolled key-8 chilled/poisoned static clip body.
-                let suppress_cold_for_ragdoll =
-                    cow.physics_driven && matches!(requested_mode, UnitMode::Death | UnitMode::Dead);
-                cow.cold_on = if cow.variant_bound || suppress_cold_for_ragdoll {
+                // transforms.json selector is 0 there (SOURCE STATIC). The key-8 body shares `g`'s
+                // GPU-skinned bone palettes (or posed raw20 VBs), so crossfades and ragdoll poses carry over.
+                cow.cold_on = if cow.variant_bound {
                     false
                 } else {
                     match look {
                         Some(shift) if shift > 128 => match self.palette.custom.get(&shift).filter(|_| crate::map_cold::custom_shift_on()) {
-                            Some(rows) => cold.stage_cow_rows(device, queue, ring, &self.set, self.views.as_ref(), shift, Some(rows), &mut cow.cold, cow.donor.as_deref(), windows, terrain, (clip, t), &world, bank, &b),
+                            Some(rows) => cold.stage_cow_rows(device, up, ring, &self.set, g, self.views.as_ref(), shift, Some(rows), &mut cow.cold, cow.donor.as_deref(), windows, terrain, &b),
                             None => false,
                         },
-                        _ => cold.stage_cow(device, queue, ring, &self.set, self.views.as_ref(), look, &mut cow.cold, cow.donor.as_deref(), windows, terrain, (clip, t), &world, bank, &b),
+                        _ => cold.stage_cow(device, up, ring, &self.set, g, self.views.as_ref(), look, &mut cow.cold, cow.donor.as_deref(), windows, terrain, &b),
                     }
                 };
                 drop(hitch_span);
                 let trace_start = { crate::frame_trace::add_since(crate::frame_trace::Slot::CowColdNs, trace_start); std::time::Instant::now() };
                 tc = crate::crowd::add(crate::crowd::Part::Cold, tc); // Crowd split (timing only)
+                if !cow.cold_on && !wrote_body_root16 {
+                    g.write_root16_via(up, &b)?;
+                }
+                tc = crate::crowd::add(crate::crowd::Part::BankWrite, tc); // Crowd split (timing only)
+                let trace_start = { crate::frame_trace::add_since(crate::frame_trace::Slot::CowBankNs, trace_start); std::time::Instant::now() };
                 // Fur: the unit's own HairGpu (as the player hair), staged with the same frame bank.
                 // A prepare/bind failure stops the fur of every unit of the kind (one line); the body still draws.
                 #[cfg(feature = "map-shadow")]
@@ -3278,7 +3380,7 @@ impl KindActors {
                 let admitted = {
                     let corpse = requested_mode == UnitMode::Dead || (requested_mode == UnitMode::Death && mode == UnitMode::Death && clip_end);
                     // A server-confirmed STATE_INVIS unit (external flags) is opacity 0 (no shadow).
-                    let invisible = crate::map_external_units::state_flags_by_id(id) & crate::map_external_units::EXT_STATE_INVIS != 0;
+                    let invisible = state_flags & crate::map_external_units::EXT_STATE_INVIS != 0;
                     let opacity = if invisible { 0. } else { _ghost_mode.map_or(1., crate::equip::ethereal::visibility) };
                     !crate::map_actor_shadow::unit_casters::on() || self.casters.admit_unit(&self.monstats, renderer_frame, corpse, opacity)
                 };
@@ -3298,7 +3400,7 @@ impl KindActors {
                     }
                 }
                 // Keep the actual pose inputs through bank admission. A bind uses the single clip even
-                // when a fade key was resolved. The separate colour-shift body also uses (clip, t).
+                // when a fade key was resolved. The colour-shift body shares the primary GPU pose.
                 if trace_hireling {
                     hireling_sample = Some(Box::new(hireling_trace::Sample {
                         requested_mode, mode, clip, raw: raw_time, t, duration: d, fade,
@@ -3306,8 +3408,8 @@ impl KindActors {
                     }));
                 }
                 Ok(Some(match split_root0 {
-                    Some((root0, bank_offset)) => crate::shared_bank::Unit::Shared { root0, bank_offset },
-                    None => crate::shared_bank::Unit::Full(std::sync::Arc::try_unwrap(b).unwrap_or_else(|a| (*a).clone())),
+                    Some((root0, bank_offset)) => StagedBank::Shared { root0, bank_offset },
+                    None => StagedBank::Full(std::sync::Arc::try_unwrap(b).unwrap_or_else(|a| (*a).clone())),
                 }))
             })();
             if new {
@@ -3353,12 +3455,12 @@ impl KindActors {
                         if cow.hair.is_some() && self.hair_note.is_empty() {
                             self.hair_drawn_last_frame += 1;
                         }
-                        if !ambient_specs.is_empty() {
+                        if ambient_fx_on {
                             if mode == UnitMode::Dead {
                                 ambient_fx_drop.push(id);
                             } else {
                                 let cw = cow.pick_world;
-                                for spec in &ambient_specs {
+                                for spec in &self.ambient_specs {
                                     let posed = if spec.context_model.is_some() {
                                         cow.pose_skin.as_ref().map(|skin| {
                                             let meshes: Vec<Vec<([f32; 3], [f32; 3])>> = self.set.parts().iter()
@@ -3398,7 +3500,7 @@ impl KindActors {
                             } else if self.monstats == "firegolem" {
                                 companions::fire_golem_fx::stage(&mut cow.fire_golem_fx, mode.live(), &self.set, pw, &cw);
                             }
-                            if crate::map_monfx_bones::wants(&self.monstats) {
+                            if kind_monfx {
                                 crate::map_monfx_bones::put(id, &self.monstats, &|n| self.set.bone_index(n), pw, &cw);
                             }
                             for &i in slots {
@@ -3410,7 +3512,6 @@ impl KindActors {
                                         fx_poses.push(((id, x.vfx.program.clone()), ItemFxPose { world: d2r_animation::multiply(&x.in_item, &ww), frame: fx_frame, hard_kill: x.vfx.hard_kill }));
                                     }
                                     weapon_worlds.push((i, id, ww));
-                                    *self.weapon_drawn.entry(format!("{} {}", w.part, w.variant)).or_default() += 1;
                                 }
                             }
                         }
@@ -3430,6 +3531,7 @@ impl KindActors {
                     self.states.push((id, DrawState::Error));
                     self.dropped += 1;
                     cow.gpu = None;
+                    cow.cold = None;
                     cow.skinned = None;
                     #[cfg(feature = "map-shadow")]
                     cow.velocity_slot.unstage();
@@ -3441,8 +3543,9 @@ impl KindActors {
         // A donor fur root set no bound fur uses any more is dropped.
         #[cfg(feature = "map-shadow")]
         self.fur_roots.retain(|(_, f)| self.cows.values().any(|c| c.hair.as_ref().and_then(|h| h.donor_roots_id()) == Some(f.id)));
+        let tail_dirty = dropped_any || any_binding;
         // A tail no unit holds any more is dropped (ids are never reused).
-        if !cross_fast {
+        if !cross_fast && tail_dirty {
             self.tails.retain(|id| self.cows.values().any(|c| c.tail == Some(id)));
         }
         if !fx_poses.is_empty() {
@@ -3472,6 +3575,7 @@ impl KindActors {
             // Every model of the item unit at the same world (the halberd has one).
             #[allow(unused_mut)]
             let mut mine: Vec<_> = weapon_worlds.iter().filter(|(i, _, _)| *i == wi).collect();
+            w.drawn_last_frame = mine.len() as u64;
             #[cfg(feature = "map-shadow")]
             w.tinted_now.clear();
             // The placements whose owner has a colour shift (<= 128) stage on the item's key-112 copies
@@ -3567,14 +3671,15 @@ impl KindActors {
         }
         crate::frame_trace::add_since(crate::frame_trace::Slot::CowWeaponsNs, trace_start);
         crate::crowd::add(crate::crowd::Part::Attachments, trace_start); // Crowd split (timing only)
-        view_out.len()
+        (view_out.len(), tail_dirty)
     }
 
     fn record(&self, pass: &mut wgpu::RenderPass<'_>, looks: &appearance::Bodies) {
+        let default_mask = if self.body_tier == 0 { looks.default_mask(&self.monstats) } else { None };
         for (id, c) in self.cows.iter() {
             if let (Some(g), Some(off)) = (&c.gpu, c.staged) {
                 // The draws the unit's body does not show (empty for a plain set and companion tiers).
-                let skip: &[(usize, u32)] = if self.body_tier == 0 { looks.skip(&self.monstats, *id) } else { &[] };
+                let skip: &[(usize, u32)] = default_mask.map_or(&[], |dm| looks.mask_for(dm, *id).draws.as_slice());
                 #[cfg(feature = "map-viewer")]
                 let opaque_mask = ghostly::opaque_mask(skip, c.ghost.covers());
                 #[cfg(feature = "map-viewer")]
@@ -3616,11 +3721,12 @@ impl KindActors {
             "hairNote": self.hair_note, "hairBinds": self.hair_binds, "hairBindMs": self.hair_bind_ms, "hairDrawnLastFrame": self.hair_drawn_last_frame, "skinGroupsAsStandard": self.set.skin.len(), "withheldGroups": self.set.withheld, "footprintHd": self.footprint_hd,
             "instances": self.cows.len(), "banksPerUnit": self.banks_per_unit, "drawnLastFrame": self.drawn_last_frame, "skippedNoDonor": self.skipped_no_donor, "dropped": self.dropped,
             "shared": "one ActorSet (skeleton, meshes, clips, textures) and one uploaded texture set for all units of the kind; per unit only the skinned vertex buffer + bind state"});
+        let weapon_drawn = weapon_drawn_counts(self.weapons.iter().map(|w| (w.part.as_str(), w.variant.as_str(), w.drawn_last_frame)));
         let attachments = json!({
             "weapons": self.weapons.iter().map(|w| json!({"part": w.part, "variant": w.variant, "item": w.item, "models": w.model_paths, "socket": w.socket_name, "local": w.local, "instances": w.models.receipt(), "effects": w.vfx.iter().map(|x| json!({"entity": x.vfx.entity, "program": x.vfx.program, "targetBone": x.vfx.target_bone, "local": x.vfx.local, "inItem": x.in_item, "hardKillOnDestroy": x.vfx.hard_kill})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
             "weaponChoice": if !self.weapon_seeded { "forced by D2R_COW_WEAPON" } else if cow { "seeded: each cow's RH component, SOURCE rule (classic reference D2MOO MONSTER_SetComponents per-slot branch: Hell Bovine TotalPieces 2 outside a palette level), HOST seed splitmix64(map seed, unit id)" } else { "seeded: each unit's RH and SH components, SOURCE rule (classic reference D2MOO MONSTER_SetComponents per-slot branch), HOST seed splitmix64(map seed, unit id); regional component variants (TotalPieces > 2) not modelled" },
             "weaponRule": "local(attachmentTransform; empty = identity) x socket bone world (override bone, else rhand R_weapon_attach / shield shield_attach) x unit world, as the human-approved first cow still (2026-11-06) and the approved Fallen torch placement (FX174); orientToward and the item root rotation UNRESOLVED, not applied",
-            "weaponDrawnLastFrame": self.weapon_drawn, "weaponUnmatched": self.weapon_unmatched, "attachmentWithheld": self.attachment_withheld,
+            "weaponDrawnLastFrame": weapon_drawn, "weaponUnmatched": self.weapon_unmatched, "attachmentWithheld": self.attachment_withheld,
             "weaponNote": self.weapon_note,
             "open": ["two-hand orientation toward L_weapon_attach UNRESOLVED (not applied)", "weapon choice: rule SOURCE (classic reference, not proven for current D2R), seed HOST POLICY; regional component variants of a palette level not modelled", "body part variants: every part draws lit (HOST POLICY; the HD/TR/LG.. components do not choose part variants yet)", "clip crossfades UNRESOLVED (hard cuts)", "fur weighted pass 0x2: one OIT pair shared by all units is HOST POLICY (sharing across units UNRESOLVED)", "Standard program substitutions as map_actor"]});
         if let (Some(b), Value::Object(a)) = (body.as_object_mut(), attachments) {
@@ -3663,12 +3769,20 @@ impl Cows {
             }
         }
         let per_unit = loaded.iter().map(|k| k.banks_per_unit).max().unwrap_or(1);
+        let mut base_kind_index = HashMap::with_capacity(loaded.len());
+        for (i, k) in loaded.iter().enumerate() {
+            if k.body_tier == 0 {
+                base_kind_index.entry(k.monstats.clone()).or_insert(i);
+            }
+        }
         let s = Self {
             #[cfg(feature = "map-viewer")]
             ranked_bodies: Vec::new(),
             #[cfg(feature = "map-viewer")]
             ghost_targets: None,
             kinds: loaded,
+            base_kind_index,
+            stage_buckets: Vec::new(),
             shared_tails: Default::default(),
             sb_scratch: Vec::new(),
             external_body_probe: Default::default(),
@@ -3721,22 +3835,73 @@ impl Cows {
         self.view = view::on().then(|| view::View::new(view, projection));
     }
 
+    fn push_kind(&mut self, kind: KindActors) {
+        let idx = self.kinds.len();
+        if kind.body_tier == 0 {
+            self.base_kind_index.entry(kind.monstats.clone()).or_insert(idx);
+        }
+        self.kinds.push(kind);
+    }
+
+    fn base_kind_idx(&self, monstats: &str) -> Option<usize> {
+        self.base_kind_index.get(monstats).copied()
+    }
+
+    #[cfg(feature = "map-viewer")]
+    fn kind_idx(&self, monstats: &str, tier: u8) -> Option<usize> {
+        if tier == 0 {
+            self.base_kind_index.get(monstats).copied()
+        } else {
+            self.kinds.iter().position(|k| k.monstats == monstats && k.body_tier == tier)
+        }
+    }
+
     pub fn post(&mut self) {
         self.posted = None; // a ticket never joined finishes here first
-        if !cow_parallel() || !crate::preskin::post_on() {
+        if !cow_parallel() || !crate::preskin::post_on() || self.kinds.is_empty() {
             return;
         }
-        let mut units = crate::map_units::with_units(|r| r.units().iter().map(|u| (u.monstats.clone(), 0, u.id, u.mode, u.clip_t, u.pos)).collect::<Vec<_>>());
+        let kinds = &self.kinds;
+        let base_kind_index = &self.base_kind_index;
+        let mut units: Vec<(usize, UnitId, UnitMode, f32, [f32; 3])> = crate::map_units::with_units(|r| {
+            r.units()
+                .iter()
+                .filter_map(|u| {
+                    let ki = base_kind_index.get(u.monstats.as_str()).copied()?;
+                    Some((ki, u.id, u.mode, u.clip_t, u.pos))
+                })
+                .collect()
+        });
         #[cfg(feature = "map-viewer")]
-        units.extend(companions::render_units(|u,_,id| (u.monstats.clone(),companions::raise_skeleton::body_tier(u),id,u.mode,u.clip_t,u.pos)));
+        units.extend(
+            companions::render_units(|u, _, id| {
+                let tier = companions::raise_skeleton::body_tier(u);
+                let ki = if tier == 0 {
+                    base_kind_index.get(u.monstats.as_str()).copied()
+                } else {
+                    kinds.iter().position(|k| k.monstats == u.monstats && k.body_tier == tier)
+                };
+                ki.map(|ki| (ki, id, u.mode, u.clip_t, u.pos))
+            })
+            .into_iter()
+            .flatten(),
+        );
         // The external units get posted pose jobs like the registry units.
-        units.extend(crate::map_external_units::render_units(|u, id, _| (u.monstats.clone(), 0, id, u.mode, u.clip_t, u.pos)));
+        let (external, over, fades) = crate::map_external_units::with_external_units(|store| {
+            let rows = store.render_units(|u, id, _| {
+                base_kind_index
+                    .get(u.monstats.as_str())
+                    .copied()
+                    .map(|ki| (ki, id, u.mode, u.clip_t, u.pos))
+            });
+            (rows, store.clips(), store.fades())
+        });
+        units.extend(external.into_iter().flatten());
         let view = self.view; // No job for a unit the frame will not stage
-        let over = crate::map_external_units::with_external_units(|u| u.clips());
         let jobs: Vec<crate::preskin::OwnedJob<UnitId>> = units
             .into_iter()
-            .filter_map(|(monstats, tier, id, mode, t, pos)| {
-                let k = self.kinds.iter().find(|k| k.monstats == monstats && k.body_tier == tier)?;
+            .filter_map(|(ki, id, requested_mode, t, pos)| {
+                let k = &kinds[ki];
                 if view.is_some_and(|v| !v.sees(pos, k.view_h)) {
                     return None;
                 }
@@ -3746,8 +3911,12 @@ impl Cows {
                 if cow.is_none() && !crate::map_actor::gpuskin::skips_cpu_skin(&k.set) {
                     return None;
                 }
-                let (mode, clip) = drawn_clip(mode, over.get(&id).copied(), |c| k.set.duration(c).is_ok());
-                let t = cow_clip_t(mode, t, k.set.duration(clip).ok()?);
+                let (mode, clip) = drawn_clip(requested_mode, over.get(&id).copied(), |c| k.set.duration(c).is_ok());
+                let d = k.set.duration(clip).ok()?;
+                let t = cow_clip_t_for(requested_mode, mode, t, d);
+                if k.fade_key(clip, t, fades.get(&id).copied()).is_some() {
+                    return None;
+                }
                 (cow.and_then(|c| c.skinned) != Some((clip, t.to_bits()))).then(|| (id, k.set.clone(), clip, t))
             })
             .collect();
@@ -3785,11 +3954,13 @@ impl Cows {
         let body_view = self.external_body_probe.start_stage();
         // hitch HOOK (crowd cut 8) INVARIANT guard: the encoder taken in the last frame was not confirmed submitted
         // (its copies may be lost): no skipped-write tracker can be trusted, so every unit binds again (full writes).
-        if std::mem::take(&mut self.upload_taken) {
+        let upload_reset = std::mem::take(&mut self.upload_taken);
+        if upload_reset {
             println!("906 hitch crowd cut 8 INVARIANT BROKEN: the taken upload encoder was not confirmed submitted before this stage; every unit binds again (full writes)");
             for k in &mut self.kinds {
                 for c in k.cows.values_mut() {
                     c.gpu = None;
+                    c.cold = None;
                     c.skinned = None;
                     #[cfg(feature = "map-shadow")]
                     {
@@ -3831,7 +4002,23 @@ impl Cows {
         crate::map_actor::gpuskin::start_ahead(device, pipeline, || self.kinds.iter().map(|k| k.set.clone()).collect());
         // With the pipeline made before these kinds, their key-4 meshes on a worker (once per set).
         #[cfg(feature = "map-shadow")]
-        crate::map_actor::gpuskin::warm_kinds(device, || self.kinds.iter().map(|k| k.set.clone()).collect());
+        if crate::map_actor::gpuskin::on() && self.kinds.iter().any(|k| !k.skin4_warmed) {
+            let mut any_pending = false;
+            for k in &mut self.kinds {
+                if !k.skin4_warmed {
+                    if crate::map_actor::gpuskin::skips_cpu_skin(&k.set) {
+                        k.skin4_warmed = true;
+                    } else {
+                        any_pending = true;
+                    }
+                }
+            }
+            if any_pending {
+                crate::map_actor::gpuskin::warm_kinds(device, || {
+                    self.kinds.iter().filter(|k| !k.skin4_warmed).map(|k| k.set.clone()).collect()
+                });
+            }
+        }
         if let Some(ahead) = crate::views_ahead::for_device(device) {
             ahead.start_once(|| {
                 let mut jobs: Vec<_> = self.kinds.iter()
@@ -3853,31 +4040,86 @@ impl Cows {
         self.cold.begin_frame();
         ring.begin_frame(self.frame);
         self.appearance.begin_frame(); // This frame's unit masks
-        type Staged = (UnitId, [f32; 3], f32, UnitMode, f32, Option<String>, Option<String>, Option<String>, Option<String>, Option<u8>);
         let mut tc = std::time::Instant::now(); // Crowd split (timing only)
         let mut identities = Vec::new();
         let kinds = &self.kinds;
-        let mut units: Vec<(String, u8, Staged)> = crate::map_units::with_units(|r| {
+        let base_kind_index = &self.base_kind_index;
+        let mut units: Vec<(KindRef, u8, StagedUnit)> = crate::map_units::with_units(|r| {
             r.units()
                 .iter()
                 .map(|u| {
                     let k = r.kind(u.kind);
                     identities.push((u.id, if u.live() { u.life_generation } else { u.corpse_death }));
+                    let ki = base_kind_index.get(u.monstats.as_str()).copied();
                     let hd = u
                         .component_code(k, COMPONENT_HD)
                         .map(String::from)
-                        .or_else(|| kinds.iter().find(|ka| ka.monstats == u.monstats && ka.body_tier == 0).and_then(|ka| ka.default_attachments.hd.clone()));
-                    (u.monstats.clone(), 0, (u.id, u.pos, u.facing, u.mode, u.clip_t, hd, u.component_code(k, COMPONENT_RH).map(String::from), u.component_code(k, COMPONENT_LH).map(String::from), u.component_code(k, COMPONENT_SH).map(String::from), None))
+                        .or_else(|| ki.and_then(|i| kinds[i].default_attachments.hd.clone()));
+                    let kref = match ki {
+                        Some(i) => KindRef::Loaded(i),
+                        None => KindRef::Unloaded(u.monstats.clone()),
+                    };
+                    (
+                        kref,
+                        0,
+                        StagedUnit {
+                            id: u.id,
+                            pos: u.pos,
+                            facing: u.facing,
+                            mode: u.mode,
+                            clip_t: u.clip_t,
+                            hd,
+                            rh: u.component_code(k, COMPONENT_RH).map(String::from),
+                            lh: u.component_code(k, COMPONENT_LH).map(String::from),
+                            sh: u.component_code(k, COMPONENT_SH).map(String::from),
+                            ghost_mode: None,
+                            state_flags: 0,
+                            color_shift: None,
+                        },
+                    )
                 })
                 .collect()
         });
         #[cfg(feature = "map-viewer")]
-        units.extend(companions::render_units(|u,k,id| {
+        let mut ranked_wants: Vec<(String, u8)> = Vec::new();
+        #[cfg(feature = "map-viewer")]
+        units.extend(companions::render_units(|u, k, id| {
+            let tier = companions::raise_skeleton::body_tier(u);
+            if tier != 0 {
+                ranked_wants.push((u.monstats.clone(), tier));
+            }
+            let base_ki = base_kind_index.get(u.monstats.as_str()).copied();
+            let ki = if tier == 0 {
+                base_ki
+            } else {
+                kinds.iter().position(|ka| ka.monstats == u.monstats && ka.body_tier == tier)
+            };
             let hd = u
                 .component_code(k, COMPONENT_HD)
                 .map(String::from)
-                .or_else(|| kinds.iter().find(|ka| ka.monstats == u.monstats && ka.body_tier == 0).and_then(|ka| ka.default_attachments.hd.clone()));
-            (u.monstats.clone(), companions::raise_skeleton::body_tier(u), (id,u.pos,u.facing,u.mode,u.clip_t,hd,u.component_code(k,COMPONENT_RH).map(String::from),u.component_code(k,COMPONENT_LH).map(String::from),u.component_code(k,COMPONENT_SH).map(String::from),None))
+                .or_else(|| base_ki.and_then(|i| kinds[i].default_attachments.hd.clone()));
+            let kref = match ki {
+                Some(i) => KindRef::Loaded(i),
+                None => KindRef::Unloaded(u.monstats.clone()),
+            };
+            (
+                kref,
+                tier,
+                StagedUnit {
+                    id,
+                    pos: u.pos,
+                    facing: u.facing,
+                    mode: u.mode,
+                    clip_t: u.clip_t,
+                    hd,
+                    rh: u.component_code(k, COMPONENT_RH).map(String::from),
+                    lh: u.component_code(k, COMPONENT_LH).map(String::from),
+                    sh: u.component_code(k, COMPONENT_SH).map(String::from),
+                    ghost_mode: None,
+                    state_flags: 0,
+                    color_shift: None,
+                },
+            )
         }));
         // The externally supplied units (crate::map_external_units), same kinds and shared sets;
         // never in the registry, so no simulation, hold or corpse bookkeeping touches them.
@@ -3885,32 +4127,70 @@ impl Cows {
         // Without parts: the kind's default body and the supplier's own codes, as before.
         let looks = &mut self.appearance;
         let mut held_wants = Vec::new();
-        let (external, supplier_stamp) = crate::map_external_units::with_external_units(|store| {
+        let states_on = crate::map_external_units::monster_states_on();
+        let cross_on = cow_shared_cross_on();
+        let (external, supplier_stamp, cross_fades, cross_clips) = crate::map_external_units::with_external_units(|store| {
             let stamp = body_view.as_ref().map(|_| (store.revision(), store.len()));
             let rows = store.render_units(|u, id, facing| {
-                let kind = kinds.iter().find(|k| k.monstats == u.monstats && k.body_tier == 0);
+                let ki = base_kind_index.get(u.monstats.as_str()).copied();
+                let kind = ki.map(|i| &kinds[i]);
                 let hd = head_attachment_code(kind, u.parts.as_deref());
                 let (rh, lh, sh) = looks.unit(&u.monstats, id, u.parts.as_ref(), u.rh.clone(), u.sh.clone());
-                let (rh, lh, sh) = held_item::hands(kinds, &u.monstats, id, rh, lh, sh, &mut held_wants);
-                (u.monstats.clone(), 0, (id, u.pos, facing, u.mode, u.clip_t, hd, rh, lh, sh, u.ghostly_mode))
+                let (rh, lh, sh) = held_item::hands_for_kind(kind, &u.monstats, id, rh, lh, sh, &mut held_wants);
+                let state_flags = if states_on {
+                    crate::map_external_units::external_key(id).map_or(0, |k| store.state_flags(k))
+                } else {
+                    0
+                };
+                let kref = match ki {
+                    Some(i) => KindRef::Loaded(i),
+                    None => KindRef::Unloaded(u.monstats.clone()),
+                };
+                (
+                    kref,
+                    0,
+                    StagedUnit {
+                        id,
+                        pos: u.pos,
+                        facing,
+                        mode: u.mode,
+                        clip_t: u.clip_t,
+                        hd,
+                        rh,
+                        lh,
+                        sh,
+                        ghost_mode: u.ghostly_mode,
+                        state_flags,
+                        color_shift: u.color_shift,
+                    },
+                )
             });
-            (rows, stamp)
+            let fades = if cross_on { store.fades() } else { HashMap::new() };
+            let clips = if cross_on { store.clips() } else { HashMap::new() };
+            (rows, stamp, fades, clips)
         });
         units.extend(external);
         self.request_held(held_wants);
         #[cfg(feature = "map-viewer")]
-        self.prepare_ranked_bodies(units.iter().map(|(kind,tier,_)| (kind.as_str(),*tier)));
+        {
+            let kinds_before = self.kinds.len();
+            self.prepare_ranked_bodies(ranked_wants.iter().map(|(kind, tier)| (kind.as_str(), *tier)));
+            if self.kinds.len() != kinds_before {
+                for (kref, tier, _) in &mut units {
+                    if let KindRef::Unloaded(m) = kref
+                        && let Some(ki) = self.kind_idx(m, *tier)
+                    {
+                        *kref = KindRef::Loaded(ki);
+                    }
+                }
+            }
+        }
         #[cfg(feature = "map-viewer")]
         let revived = companions::revive_color_ids();
         tc = crate::crowd::add(crate::crowd::Part::Snapshot, tc); // Crowd split (timing only)
         let mut ring_full = false;
         let mut skipped_ring_full = 0u64;
         let fast = cow_stage_fast_on();
-        let kind_index: HashMap<(&str, u8), usize> = if fast && !units.is_empty() {
-            self.kinds.iter().enumerate().map(|(i, k)| ((k.monstats.as_str(), k.body_tier), i)).collect()
-        } else {
-            HashMap::new()
-        };
         // A unit the kind stage leaves out for the view (outside it, bound) stages no bank and takes no ring window.
         // D2R_ADMIT_VIEW=0: every unit is counted.
         let view = self.view.as_ref().filter(|_| admit_view_on());
@@ -3921,27 +4201,33 @@ impl Cows {
                 })
             })
         };
-        let admission: Vec<(UnitId, DrawClass, u32)> = if fast {
-            units
-                .iter()
-                .filter_map(|(m, tier, u)| kind_index.get(&(m.as_str(), *tier)).map(|&ki| &self.kinds[ki]).filter(|k| counted(k, u.0, u.1)).map(|k| (u.0, DrawClass::of(u.3), k.banks_per_unit)))
-                .collect()
-        } else {
-            units
-                .iter()
-                .filter_map(|(m, tier, u)| self.kinds.iter().find(|k| k.monstats == *m && k.body_tier == *tier).filter(|k| counted(k, u.0, u.1)).map(|k| (u.0, DrawClass::of(u.3), k.banks_per_unit)))
-                .collect()
-        };
+        let total_units = units.len();
+        let admission: Vec<(UnitId, DrawClass, u32)> = units
+            .iter()
+            .filter_map(|(kref, _, u)| {
+                let KindRef::Loaded(ki) = *kref else { return None };
+                let k = &self.kinds[ki];
+                counted(k, u.id, u.pos).then_some((u.id, DrawClass::of(u.mode), k.banks_per_unit))
+            })
+            .collect();
         let refused = admit(&admission, ring.capacity());
         let reg_empty = identities.is_empty();
         let due = self.count_line_at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
-        let need_classes = !fast || !reg_empty || due || self.slow_lines < SLOW_STAGE_LINES;
+        let need_classes = !fast || !reg_empty || due || self.held_count != 0 || self.frame == 1;
         let classes: Vec<(UnitId, String, DrawClass)> = if need_classes {
-            units.iter().map(|(m, _, u)| (u.0, m.clone(), DrawClass::of(u.3))).collect()
+            units
+                .iter()
+                .map(|(kref, _, u)| {
+                    let name = match kref {
+                        KindRef::Loaded(ki) => self.kinds[*ki].monstats.clone(),
+                        KindRef::Unloaded(m) => m.clone(),
+                    };
+                    (u.id, name, DrawClass::of(u.mode))
+                })
+                .collect()
         } else {
             Vec::new()
         };
-        drop(kind_index);
         tc = crate::crowd::add(crate::crowd::Part::Admission, tc); // Crowd split (timing only)
         // The jobs posted by `post` (every kind), joined here and handed to each kind.
         let preskin_start = std::time::Instant::now();
@@ -3952,7 +4238,6 @@ impl Cows {
         // staging belt, copied by one command buffer submitted after the ring flush below. D2R_UPLOAD=0 off.
         let mut belt = self.belt.take();
         self.view_skipped = 0;
-        let mut up = crate::upload::Writer::open(&mut belt, device, queue);
         let mut binds = NewBinds::new(NewBinds::budget_from_env());
         // Single-pass O(U) bucketing by kind index + skip empty inactive kinds
         // instead of O(K * U) scanning/cloning `units` and allocating empty `pre` HashMaps
@@ -3961,84 +4246,82 @@ impl Cows {
         let cows_scratch = *COWS_SCRATCH.get_or_init(|| {
             std::env::var("D2R_COWS_SCRATCH").map_or(true, |v| v.trim() != "0")
         });
-        let cross_on = cow_shared_cross_on();
         let mut cross_frame = crate::shared_bank::Frame::default();
         let cross_highlighted = if cross_on { crate::corpse::highlighted_id() } else { None };
-        let cross_fades = if cross_on {
-            crate::map_external_units::with_external_units(|u| u.fades())
-        } else {
-            std::collections::HashMap::new()
-        };
-        if cows_scratch {
-            let mut by_kind: Vec<Vec<Staged>> = (0..self.kinds.len()).map(|_| Vec::new()).collect();
-            if fast && !units.is_empty() {
-                let kind_index: HashMap<(&str, u8), usize> =
-                    self.kinds.iter().enumerate().map(|(i, k)| ((k.monstats.as_str(), k.body_tier), i)).collect();
-                for (m, tier, u) in units {
-                    if let Some(&ki) = kind_index.get(&(m.as_str(), tier)) {
-                        by_kind[ki].push(u);
-                    }
-                }
-            } else {
-                for (m, tier, u) in units {
-                    if let Some(ki) = self.kinds.iter().position(|k| k.monstats == m && k.body_tier == tier) {
-                        by_kind[ki].push(u);
-                    }
+        let mut any_tail_dirty = upload_reset;
+        let up = if cows_scratch {
+            let mut by_kind = std::mem::take(&mut self.stage_buckets);
+            if by_kind.len() < self.kinds.len() {
+                by_kind.resize_with(self.kinds.len(), Vec::new);
+            }
+            for bucket in &mut by_kind {
+                bucket.clear();
+            }
+            for (kref, _, u) in units {
+                if let KindRef::Loaded(ki) = kref {
+                    by_kind[ki].push(u);
                 }
             }
-            for (k, mine) in self.kinds.iter_mut().zip(by_kind.into_iter()) {
+            let has_active = self.kinds.iter().zip(by_kind.iter()).any(|(k, mine)| {
+                !(mine.is_empty() && k.cows.is_empty() && k.states.is_empty() && k.drawn_last_frame == 0 && k.hair_drawn_last_frame == 0)
+            });
+            let mut up = has_active.then(|| crate::upload::Writer::open(&mut belt, device, queue));
+            for (k, mine) in self.kinds.iter_mut().zip(by_kind.iter_mut()) {
                 if mine.is_empty() && k.cows.is_empty() && k.states.is_empty() && k.drawn_last_frame == 0 && k.hair_drawn_last_frame == 0 {
                     continue;
                 }
-                let tk = std::time::Instant::now(); // Crowd split (timing only)
-                let pre = if mine.is_empty() {
-                    None
-                } else {
-                    joined.as_mut().map(|j| {
-                        let mut m = HashMap::with_capacity(mine.len());
-                        for u in &mine {
-                            if let Some(d) = j.remove(&u.0) {
-                                m.insert(u.0, d);
-                            }
-                        }
-                        m
-                    })
-                };
-                crate::crowd::add(crate::crowd::Part::Admission, tk); // Crowd split (timing only)
+                let Some(writer) = up.as_mut() else { continue };
                 let cross_arg = cross_on.then_some((
                     &mut cross_frame,
                     &mut self.shared_tails,
                     &mut self.sb_scratch,
                     cross_highlighted,
                     &cross_fades,
+                    &cross_clips,
                 ));
-                self.view_skipped += k.stage(device, queue, pipeline, bank, windows, terrain, hair, &mut ring, &mut self.cold,
+                let (skipped, tail_dirty) = k.stage(
+                    device, queue, pipeline, bank, windows, terrain, hair, &mut ring, &mut self.cold,
                     #[cfg(feature = "map-viewer")] &revived,
                     #[cfg(feature = "map-viewer")] ghost_frame,
                     #[cfg(feature = "map-viewer")] &mut self.ghost_targets,
-                    mine, &mut ring_full, &mut skipped_ring_full, pre, &mut up, &refused, self.view.as_ref(), self.frame, &mut binds, self.body_inventory.as_mut(), cross_arg);
+                    mine, &mut ring_full, &mut skipped_ring_full, joined.as_mut(), writer, &refused,
+                    self.view.as_ref(), self.frame, &mut binds, self.body_inventory.as_mut(), cross_arg,
+                );
+                self.view_skipped += skipped;
+                any_tail_dirty |= tail_dirty;
             }
+            self.stage_buckets = by_kind;
+            up
         } else {
-            for k in &mut self.kinds {
-                let tk = std::time::Instant::now(); // Crowd split (timing only)
-                let mine: Vec<Staged> = units.iter().filter(|(m,tier,_)| *m == k.monstats && *tier == k.body_tier).map(|(_,_,u)| u.clone()).collect();
-                let pre = joined.as_mut().map(|j| mine.iter().filter_map(|u| j.remove(&u.0).map(|d| (u.0, d))).collect::<HashMap<_, _>>());
-                crate::crowd::add(crate::crowd::Part::Admission, tk); // Crowd split (timing only)
+            let mut up = (!self.kinds.is_empty()).then(|| crate::upload::Writer::open(&mut belt, device, queue));
+            for (ki, k) in self.kinds.iter_mut().enumerate() {
+                let mut mine: Vec<StagedUnit> = units
+                    .iter()
+                    .filter_map(|(kref, _, u)| matches!(*kref, KindRef::Loaded(i) if i == ki).then(|| u.clone()))
+                    .collect();
+                let Some(writer) = up.as_mut() else { continue };
                 let cross_arg = cross_on.then_some((
                     &mut cross_frame,
                     &mut self.shared_tails,
                     &mut self.sb_scratch,
                     cross_highlighted,
                     &cross_fades,
+                    &cross_clips,
                 ));
-                self.view_skipped += k.stage(device, queue, pipeline, bank, windows, terrain, hair, &mut ring, &mut self.cold,
+                let (skipped, tail_dirty) = k.stage(
+                    device, queue, pipeline, bank, windows, terrain, hair, &mut ring, &mut self.cold,
                     #[cfg(feature = "map-viewer")] &revived,
                     #[cfg(feature = "map-viewer")] ghost_frame,
                     #[cfg(feature = "map-viewer")] &mut self.ghost_targets,
-                    mine, &mut ring_full, &mut skipped_ring_full, pre, &mut up, &refused, self.view.as_ref(), self.frame, &mut binds, self.body_inventory.as_mut(), cross_arg);
+                    &mut mine, &mut ring_full, &mut skipped_ring_full, joined.as_mut(), writer, &refused,
+                    self.view.as_ref(), self.frame, &mut binds, self.body_inventory.as_mut(), cross_arg,
+                );
+                self.view_skipped += skipped;
+                any_tail_dirty |= tail_dirty;
             }
-        }
-        if cross_on {
+            up
+        };
+        if cross_on && any_tail_dirty {
             let kinds = &self.kinds;
             self.shared_tails.retain(|id| kinds.iter().any(|k| k.cows.values().any(|c| c.tail == Some(id))));
         }
@@ -4065,10 +4348,12 @@ impl Cows {
         if let Some(e) = self.upload_pending.take() {
             queue.submit([e.finish()]); // not taken by the host since the last stage: submitted here, before this stage's copies
         }
-        if self.upload_push && crate::shared_bank::upload_push_on() {
-            self.upload_pending = up.finish_deferred();
-        } else {
-            up.finish(queue);
+        if let Some(up) = up {
+            if self.upload_push && crate::shared_bank::upload_push_on() {
+                self.upload_pending = up.finish_deferred();
+            } else {
+                up.finish(queue);
+            }
         }
         self.belt = belt;
         crate::frame_trace::add_since(crate::frame_trace::Slot::UploadNs, upload_start);
@@ -4127,7 +4412,7 @@ impl Cows {
             println!(
                 "906 monster stage slow frame {}: {ms:.1} ms for {} units ({} ready); first binds {:?} (diagnostics for hitch, at least {SLOW_STAGE_MS} ms, first {SLOW_STAGE_LINES})",
                 self.frame,
-                classes.len(),
+                total_units,
                 self.drawn_last_frame,
                 binds
             );
@@ -4187,15 +4472,16 @@ impl Cows {
         for k in &mut self.kinds {
             k.casters.begin_record();
             let Some(body) = k.casters.body_meshes() else { continue };
-            let selectable = k.body_tier == 0;
+            let default_mask = if k.body_tier == 0 { looks.default_mask(&k.monstats) } else { None };
             for (id, c) in &k.cows {
                 let (Some(_), Some(u)) = (c.staged, c.caster.as_ref()) else { continue };
                 if u.staged() != stage {
                     continue;
                 }
                 // The caster meshes parallel the drawn meshes, then the fur meshes.
-                let skip: &[(usize, u32)] = if selectable { looks.skip(&k.monstats, *id) } else { &[] };
-                let fur: &[bool] = if selectable { looks.hair(&k.monstats, *id) } else { &[] };
+                let mask = default_mask.map(|dm| looks.mask_for(dm, *id));
+                let skip: &[(usize, u32)] = mask.map_or(&[], |m| m.draws.as_slice());
+                let fur: &[bool] = mask.map_or(&[], |m| m.hair.as_slice());
                 let hidden = |mi: usize| if mi < body { skip.iter().any(|(m, _)| *m == mi) } else { fur.get(mi - body).copied().unwrap_or(false) };
                 n += k.casters.record_unit(queue, pass, fit, u, &hidden, &mut last_pipe);
             }
@@ -4220,8 +4506,7 @@ impl Cows {
         for k in &mut self.kinds {
             for w in &mut k.weapons {
                 let (Ok(inputs), false) = (&w.held_shadow_inputs, w.held_roots.is_empty()) else { continue };
-                let key = format!("{} {} {}", k.monstats, w.part, w.variant);
-                n += w.held_casters.record(device, queue, pass, pipe, slot, &key, &w.models, &w.held_roots, inputs);
+                n += w.held_casters.record(device, queue, pass, pipe, slot, &w.held_key, &w.models, &w.held_roots, inputs);
             }
         }
         n
@@ -4297,17 +4582,20 @@ impl Cows {
         // Staged units with bound fur, in (kind, id) order (a fixed accumulation order every frame).
         let mut ids: Vec<(usize, UnitId)> = vec![];
         for (ki, k) in self.kinds.iter().enumerate() {
-            if !k.hair_note.is_empty() {
+            if !k.hair_note.is_empty() || k.set.hair.is_empty() || k.cows.is_empty() {
                 continue;
             }
-            let mut mine: Vec<UnitId> = k.cows.iter().filter(|(_, c)| c.gpu.is_some() && c.staged.is_some() && c.hair.is_some()).filter(|(_, c)| {
-                #[cfg(feature = "map-viewer")]
-                { !c.ghost.hair_active }
-                #[cfg(not(feature = "map-viewer"))]
-                { let _ = c; true }
-            }).map(|(id, _)| *id).collect();
-            mine.sort_unstable();
-            ids.extend(mine.into_iter().map(|id| (ki, id)));
+            let start = ids.len();
+            for (&id, c) in &k.cows {
+                if c.gpu.is_some() && c.staged.is_some() && c.hair.is_some() {
+                    #[cfg(feature = "map-viewer")]
+                    if c.ghost.hair_active {
+                        continue;
+                    }
+                    ids.push((ki, id));
+                }
+            }
+            ids[start..].sort_unstable_by_key(|&(_, id)| id);
         }
         if ids.is_empty() {
             return Ok(0);
@@ -4380,7 +4668,7 @@ impl Cows {
     /// The loaded duration of `clip` of the kind `monstats` (base body tier);
     /// None when the kind or that clip is not loaded.
     pub fn clip_seconds(&self, monstats: &str, clip: &str) -> Option<f32> {
-        self.kinds.iter().find(|k| k.monstats == monstats && k.body_tier == 0).and_then(|k| k.set.duration(clip).ok())
+        self.base_kind_idx(monstats).and_then(|i| self.kinds[i].set.duration(clip).ok())
     }
 }
 
@@ -6068,5 +6356,61 @@ mod tests {
             if p == model_lod0 { Ok(vec![1]) } else { Err(format!("{p}: not in the game storage")) }
         };
         assert!(enemy_rest_pose_fallback(&only_model, &static_entity, "lit", missing_err).is_none());
+    }
+
+    #[test]
+    fn status_tinted_monster_staging_skips_primary_root16_and_never_takes_cpu_clip_pose() {
+        // Compile-time signature check: ColdBodies::stage_cow and stage_cow_rows reuse the
+        // primary ActorGpu directly via the staging write sink and accept no CPU clip/time inputs.
+        type StageCowFn = fn(
+            &mut crate::map_cold::ColdBodies,
+            &wgpu::Device,
+            &mut dyn crate::upload::Write,
+            &BankRing,
+            &ActorSet,
+            &ActorGpu,
+            Option<&Vec<(String, wgpu::TextureView)>>,
+            Option<u32>,
+            &mut Option<crate::map_cold::ColdCow>,
+            Option<&str>,
+            &BTreeMap<String, StandardWindow>,
+            &TerrainWindows,
+            &[u8],
+        ) -> bool;
+        let _stage_cow_ref: StageCowFn = crate::map_cold::ColdBodies::stage_cow;
+
+        // Frozen corpses keep their status look even when physics-driven (ragdoll shares primary palettes).
+        let states = crate::map_cold::ColourStates {
+            freeze: Some((100, 108)),
+            poison: Some((95, 104)),
+            cold: Some((100, 108)),
+        };
+        assert_eq!(crate::map_cold::colour_look(&states, false, false, Some(u64::MAX), None), Some(("freeze", 108)));
+        assert_eq!(crate::map_cold::colour_look(&states, true, false, None, Some(10)), Some(("poison", 104)));
+        assert_eq!(crate::map_cold::colour_look(&states, true, true, None, Some(10)), Some(("cold", 108)));
+    }
+
+    #[test]
+    fn weapon_drawn_counts_omits_zero_and_aggregates_matching_part_variant() {
+        let counts = weapon_drawn_counts([
+            ("rhand", "axe", 0),
+            ("rhand", "pax", 3),
+            ("shield", "buc", 2),
+            ("rhand", "pax", 4),
+            ("shield", "tch", 0),
+        ]);
+        assert_eq!(counts.len(), 2);
+        assert_eq!(counts.get("rhand pax"), Some(&7));
+        assert_eq!(counts.get("shield buc"), Some(&2));
+        assert!(!counts.contains_key("rhand axe"));
+        assert!(!counts.contains_key("shield tch"));
+    }
+
+    #[test]
+    fn dead_fallback_to_death_uses_terminal_clip_time_in_cow_clip_t_for() {
+        let end = cow_clip_t_for(UnitMode::Dead, UnitMode::Death, 0.0, 1.0);
+        assert!((end - (1.0 - 1e-4)).abs() < 1e-6, "Dead falling back to Death holds terminal pose, got {end}");
+        assert_eq!(cow_clip_t_for(UnitMode::Dead, UnitMode::Dead, 0.5, 1.0), 0.0);
+        assert!((cow_clip_t_for(UnitMode::Walk, UnitMode::Walk, 1.25, 1.0) - 0.25).abs() < 1e-6);
     }
 }

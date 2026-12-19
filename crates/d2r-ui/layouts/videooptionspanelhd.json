@@ -79,13 +79,37 @@
                             ]
                         },
                         {
+                            "type": "TableRowWidget", "name": "Row ResolutionScale",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "ResolutionScaleText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "SettingsSliderWidget", "name": "ResolutionScale",
+                                    "fields": {
+                                        "rect": "$OptionsSliderRect",
+                                        "indicatorFilepath": "PauseMenu\\HorizontalIndicator",
+                                        "optionId": "display.resolution_scale",
+                                        "range": [50, 150],
+                                        "increment": 5,
+                                        "background": "$SettingsSliderBackground",
+                                        "leftButton": "$SettingsSliderLeftButtonFields",
+                                        "rightButton": "$SettingsSliderRightButtonFields",
+                                        "valueText": "$SettingsSliderValueFields",
+                                        "tooltipString": "Scale internal 3D rendering resolution (50% to 150%) while keeping the 2D HUD and UI crisp at native resolution.",
+                                        "tooltipStyle": { "showAfterDelay": true }
+                                    }
+                                }
+                            ]
+                        },
+                        {
                             "type": "TableRowWidget", "name": "Row DLSS",
                             "children": [
                                 {
                                     "type": "TextBoxWidget", "name": "DLSSText",
-                                    "sourceName": "ResolutionScaleText",
-                                    "importFields": ["text", "style"],
-                                    "fields": {}
+                                    "fields": { "text": "DLSS", "style": "$StyleSettingsText" }
                                 },
                                 {
                                     "type": "CarouselWidget", "name": "DLSS",

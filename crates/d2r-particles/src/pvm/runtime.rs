@@ -297,10 +297,14 @@ pub struct EffectInstance {
     next_self_id: u64,
     scene_time: f32,
     initialized: bool,
-    /// Per-layer `attributeDefaults` (install + host attributes appended at run time).
-    defaults: Vec<Vec<(String, [u32; 4])>>,
+    /// Per-layer pre-resolved `(slot, words)` for `attribute_defaults` and host attributes.
+    default_slots: Vec<Vec<(u16, [u32; 4])>>,
+    /// Per-layer pre-resolved `(slot, words)` for `overrides`.
+    override_slots: Vec<Vec<(u16, [u32; 4])>>,
     /// `attributeOverrides_` in insertion order.
     overrides: Vec<(String, [u32; 4])>,
+    /// Cached indices into `overrides` for [`super::bind::STD_HOST_ATTR_NAMES`].
+    std_override_idx: [Option<usize>; 7],
     scratch: Box<Scratch>,
     lights: LightPool,
     decals: LightPool,
@@ -390,9 +394,9 @@ impl EffectInstance {
                 };
                 self.set_source_provider(source.clone())?;source.claim(&sample.transform).map_err(|e|RuntimeError(e.0))?;
                 if super::funcs::requires_point_context(&self.program){sample.transform.validate_point_inputs().map_err(|e|RuntimeError(e.0))?;}
-                self.host_attribute("effect.dt",batch.step.to_bits(),31)?;
-                if let Some(s)=self.cfg.object_state{self.host_attribute("__a_ObjectState",s as u32,25)?;}
-                if let Some(c)=self.cfg.color_variant{self.host_attribute("__a_ColorVariantIndex",c as u32,25)?;}
+                self.set_std_host_attr(0,batch.step.to_bits(),31)?;
+                if let Some(s)=self.cfg.object_state{self.set_std_host_attr(1,s as u32,25)?;}
+                if let Some(c)=self.cfg.color_variant{self.set_std_host_attr(2,c as u32,25)?;}
                 self.tick(batch.step,sample.transform.inputs().times.effect_age)?;
                 self.effect_age=sample.transform.inputs().times.effect_age+batch.step;
                 self.actual.as_mut().unwrap().committed=Some(self.context().unwrap().clone());
@@ -485,7 +489,22 @@ impl EffectInstance {
         };
         let pools = program.layers.iter().map(Pool::new).collect();
         let n = program.layers.len();
-        let defaults = program.layers.iter().map(|l| l.attribute_defaults.clone()).collect();
+        let default_slots = program
+            .layers
+            .iter()
+            .map(|lp| {
+                let mut out: Vec<(u16, [u32; 4])> = Vec::with_capacity(lp.attribute_defaults.len());
+                for (name, v) in &lp.attribute_defaults {
+                    let Some(b) = lp.binding(name) else { continue };
+                    let s = b.resolved_slot();
+                    match out.iter_mut().find(|d| d.0 == s) {
+                        Some(d) => d.1 = *v,
+                        None => out.push((s, *v)),
+                    }
+                }
+                out
+            })
+            .collect();
         let owner = OwnerHost {
             scale: cfg.owner_scale,
             has_owner: cfg.owner_q.is_some(),
@@ -514,8 +533,10 @@ impl EffectInstance {
             next_self_id: 1,
             scene_time: 0.0,
             initialized: false,
-            defaults,
+            default_slots,
+            override_slots: vec![Vec::new(); n],
             overrides: Vec::new(),
+            std_override_idx: [None; 7],
             scratch: Box::default(),
             lights: LightPool::default(),
             decals: LightPool::default(),
@@ -559,6 +580,59 @@ impl EffectInstance {
             Some(o) => o.1 = v,
             None => self.overrides.push((name.to_owned(), v)),
         }
+        for (li, lp) in self.program.layers.iter().enumerate() {
+            let Some(b) = lp.binding(name) else { continue };
+            let s = b.resolved_slot();
+            let dest = &mut self.override_slots[li];
+            match dest.iter_mut().find(|o| o.0 == s) {
+                Some(o) => o.1 = v,
+                None => dest.push((s, v)),
+            }
+        }
+    }
+    /// Fast path for [`super::bind::STD_HOST_ATTR_NAMES`] using pre-resolved per-layer slot tables.
+    fn set_std_host_attr(&mut self, idx: usize, bits: u32, expected: u32) -> Result<(), RuntimeError> {
+        let name = super::bind::STD_HOST_ATTR_NAMES[idx];
+        let v = [bits, 0, 0, 0];
+        for lp in &self.program.layers {
+            let found = match lp.std_host_slots {
+                Some(table) => table[idx],
+                None => lp.binding(name).map(|b| (b.resolved_slot(), b.native_type)),
+            };
+            if let Some((_, native_type)) = found {
+                if native_type != expected {
+                    return Err(RuntimeError(format!("Unexpected host attribute type for {name}")));
+                }
+            }
+        }
+        for (li, lp) in self.program.layers.iter().enumerate() {
+            let found = match lp.std_host_slots {
+                Some(table) => table[idx],
+                None => lp.binding(name).map(|b| (b.resolved_slot(), b.native_type)),
+            };
+            let Some((slot, _)) = found else { continue };
+            let d = &mut self.default_slots[li];
+            match d.iter_mut().find(|x| x.0 == slot) {
+                Some(x) => x.1 = v,
+                None => d.push((slot, v)),
+            }
+            let o = &mut self.override_slots[li];
+            match o.iter_mut().find(|x| x.0 == slot) {
+                Some(x) => x.1 = v,
+                None => o.push((slot, v)),
+            }
+        }
+        if let Some(oi) = self.std_override_idx[idx] {
+            self.overrides[oi].1 = v;
+        } else if let Some(oi) = self.overrides.iter().position(|o| o.0 == name) {
+            self.overrides[oi].1 = v;
+            self.std_override_idx[idx] = Some(oi);
+        } else {
+            let oi = self.overrides.len();
+            self.overrides.push((name.to_owned(), v));
+            self.std_override_idx[idx] = Some(oi);
+        }
+        Ok(())
     }
     /// `D2RSourceDefaults::hostAttribute`
     fn host_attribute(&mut self, name: &str, bits: u32, expected: u32) -> Result<(), RuntimeError> {
@@ -571,10 +645,11 @@ impl EffectInstance {
             if b.native_type != expected {
                 return Err(RuntimeError(format!("Unexpected host attribute type for {name}")));
             }
-            let dest = &mut self.defaults[li];
-            match dest.iter_mut().find(|d| d.0 == name) {
+            let s = b.resolved_slot();
+            let dest = &mut self.default_slots[li];
+            match dest.iter_mut().find(|d| d.0 == s) {
                 Some(d) => d.1 = v,
-                None => dest.push((name.to_owned(), v)),
+                None => dest.push((s, v)),
             }
         }
         self.set_override(name, v);
@@ -782,26 +857,26 @@ impl EffectInstance {
         let frame = self.frame;
         let base_dt = 1.0f32 / 60.0;
         // per-frame host attributes at the frame dt (main.cpp order)
-        self.host_attribute("effect.dt", base_dt.to_bits(), 31)?;
+        self.set_std_host_attr(0, base_dt.to_bits(), 31)?;
         if let Some(s) = self.cfg.object_state {
-            self.host_attribute("__a_ObjectState", s as u32, 25)?;
+            self.set_std_host_attr(1, s as u32, 25)?;
         }
         if let Some(c) = self.cfg.color_variant {
-            self.host_attribute("__a_ColorVariantIndex", c as u32, 25)?;
+            self.set_std_host_attr(2, c as u32, 25)?;
         }
         if let Some((frames, hz)) = self.cfg.missile_frames {
             // main.cpp: attributes at the frame-start effect age (frame/60 on the uniform path).
             let age = self.effect_age;
-            self.host_attribute("__a_MissileFrames", (frames / hz).to_bits(), 31)?;
-            self.host_attribute("__a_MissileSlowFactor", 1.0f32.to_bits(), 31)?;
-            self.host_attribute("__a_MissileCurrentFrame", (frames.min((age * hz).floor()) / hz).to_bits(), 31)?;
+            self.set_std_host_attr(3, (frames / hz).to_bits(), 31)?;
+            self.set_std_host_attr(4, 1.0f32.to_bits(), 31)?;
+            self.set_std_host_attr(5, (frames.min((age * hz).floor()) / hz).to_bits(), 31)?;
             // `__a_MissileRange` is the missile's total duration in seconds. The initial binding divides the
             // signed 16-bit range by 25. For missile units, `frames` holds the `missiles.txt` Range at 25 Hz,
             // so `frames / hz` gives that duration. Installed programs using this attribute include the three
             // Hurricane debris programs and Druid Tornado (`druid_missile_range_census`).
             // `D2R_MISSILE_RANGE=0` disables the binding. It is enabled when the variable is unset.
             if missile_range_on() {
-                self.host_attribute("__a_MissileRange", (frames / hz).to_bits(), 31)?;
+                self.set_std_host_attr(6, (frames / hz).to_bits(), 31)?;
             }
             self.effect_running = !self.stopped && age * hz < self.missile_residence.map_or(frames, |r| r.max(frames));
         }
@@ -816,7 +891,7 @@ impl EffectInstance {
         let step = dt * (1.0 / substeps as f32);
         if substeps != 1 || step != base_dt {
             for _ in 0..substeps.max(0) {
-                self.host_attribute("effect.dt", step.to_bits(), 31)?;
+                self.set_std_host_attr(0, step.to_bits(), 31)?;
                 let age = self.effect_age;
                 self.tick_with_scene_side(step, age, source_scene_side, pool_run)?;
                 self.effect_age += step;
@@ -854,9 +929,9 @@ impl EffectInstance {
             Ok(())
         })();
         let result=result.and_then(|_| {
-            self.host_attribute("effect.dt",dt.to_bits(),31)?;
-            if let Some(s)=self.cfg.object_state {self.host_attribute("__a_ObjectState",s as u32,25)?;}
-            if let Some(c)=self.cfg.color_variant {self.host_attribute("__a_ColorVariantIndex",c as u32,25)?;}
+            self.set_std_host_attr(0,dt.to_bits(),31)?;
+            if let Some(s)=self.cfg.object_state {self.set_std_host_attr(1,s as u32,25)?;}
+            if let Some(c)=self.cfg.color_variant {self.set_std_host_attr(2,c as u32,25)?;}
             self.tick(dt,ctx.inputs().times.effect_age)?;
             self.effect_age=ctx.inputs().times.effect_age+dt;self.frame+=1;Ok(())
         });
@@ -967,24 +1042,30 @@ impl EffectInstance {
             if self.lifecycle.is_none() {self.prepare(lp, i, dt);}
             let pool = &mut self.pools[i];
             let ec = pool.ext_count;
-            for p in 0..pool.particles.len() {
-                for &s in &lp.scene_dt_slots {
-                    if (s as usize) < ec {
-                        pool.ext[p * ec + s as usize] = Rv::scalar(dt);
+            let n_parts = pool.particles.len();
+            if !lp.scene_dt_slots.is_empty() || !lp.scene_time_slots.is_empty() {
+                let dt_rv = Rv::scalar(dt);
+                let st_rv = Rv::scalar(self.scene_time);
+                for p in 0..n_parts {
+                    let base = p * ec;
+                    for &s in &lp.scene_dt_slots {
+                        if (s as usize) < ec {
+                            pool.ext[base + s as usize] = dt_rv;
+                        }
                     }
-                }
-                for &s in &lp.scene_time_slots {
-                    if (s as usize) < ec {
-                        pool.ext[p * ec + s as usize] = Rv::scalar(self.scene_time);
+                    for &s in &lp.scene_time_slots {
+                        if (s as usize) < ec {
+                            pool.ext[base + s as usize] = st_rv;
+                        }
                     }
                 }
             }
-            for (name, v) in &self.overrides {
-                let Some(b) = lp.binding(name) else { continue };
-                let s = b.resolved_slot() as usize;
-                for p in 0..pool.particles.len() {
-                    if s < ec {
-                        pool.ext[p * ec + s] = Rv { l: *v, n: 4, b: 0 };
+            for &(slot, v) in &self.override_slots[i] {
+                let s = slot as usize;
+                if s < ec {
+                    let rv = Rv { l: v, n: 4, b: 0 };
+                    for p in 0..n_parts {
+                        pool.ext[p * ec + s] = rv;
                     }
                 }
             }
@@ -1194,18 +1275,26 @@ impl EffectInstance {
         }
         let ext = &mut ext[p * ec..(p + 1) * ec];
         ext.fill(Rv::default());
-        for (name, v) in &self.defaults[i] {
-            let Some(b) = lp.binding(name) else { continue };
-            let s = b.resolved_slot() as usize;
+        for &(slot, v) in &self.default_slots[i] {
+            let s = slot as usize;
             if s < ec {
-                ext[s] = Rv { l: *v, n: 4, b: 0 };
+                ext[s] = Rv { l: v, n: 4, b: 0 };
             }
         }
-        for (name, g) in &lp.event_externals {
-            let Some(b) = lp.binding(name) else { continue };
-            let s = b.resolved_slot() as usize;
-            if s < ec {
-                ext[s] = Rv::scalar_i(*g as i32);
+        if lp.std_host_slots.is_some() {
+            for &(slot, g) in &lp.event_external_slots {
+                let s = slot as usize;
+                if s < ec {
+                    ext[s] = Rv::scalar_i(g);
+                }
+            }
+        } else {
+            for (name, g) in &lp.event_externals {
+                let Some(b) = lp.binding(name) else { continue };
+                let s = b.resolved_slot() as usize;
+                if s < ec {
+                    ext[s] = Rv::scalar_i(*g as i32);
+                }
             }
         }
         if let Some(s) = lp.init_scene_time_slot.filter(|s| (*s as usize) < ec) {
@@ -1564,5 +1653,173 @@ mod update_context {
             assert_eq!(a.pools[0].particles[p].life_ratio.to_bits(), b.pools[0].particles[p].life_ratio.to_bits());
             assert_eq!(a.pools[0].particles[p].rng.0, b.pools[0].particles[p].rng.0);
         }
+    }
+
+    #[test]
+    fn predecoded_tables_and_host_slots_match_raw_fallback() {
+        use super::super::bind::{ExternalBinding, STD_HOST_ATTR_NAMES};
+        use super::super::vm::{bank, Ins};
+
+        let make_const_bytes = |entries: &[[u32; 4]]| -> Vec<u8> {
+            let mut out = vec![0u8; entries.len() * 32];
+            for (idx, words) in entries.iter().enumerate() {
+                for (w, val) in words.iter().enumerate() {
+                    let off = idx * 32 + w * 4;
+                    out[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                }
+            }
+            out
+        };
+
+        let c0 = [1.5f32.to_bits(), 2.5f32.to_bits(), 3.5f32.to_bits(), 4.5f32.to_bits()];
+        let c1 = [7.0f32.to_bits(), 0, 0, 0];
+        let constants = make_const_bytes(&[c0, c1]);
+
+        let reg = |bank_id: u8, scope: u8, local: u16| -> u32 {
+            ((bank_id as u32) << 24) | ((scope as u32) << 16) | (local as u32)
+        };
+        let ext_bindings = vec![
+            ExternalBinding { slot: 0, canonical: 0, name: "effect.dt".into(), native_type: 31 },
+            ExternalBinding { slot: 1, canonical: 1, name: "__a_ColorVariantIndex".into(), native_type: 25 },
+            ExternalBinding { slot: 2, canonical: 2, name: "__a_MissileCurrentFrame".into(), native_type: 31 },
+            ExternalBinding { slot: 3, canonical: 3, name: "OutVec".into(), native_type: 34 },
+            ExternalBinding { slot: 4, canonical: 4, name: "OutScalar".into(), native_type: 31 },
+            ExternalBinding { slot: 5, canonical: 5, name: "EvtSlot".into(), native_type: 25 },
+        ];
+        // Copy constant entry 0 (scope 0, local 0) -> temp reg (scope 1) -> ext slot 3,
+        // and load ext slot 0 (effect.dt) -> temp reg (scope 1) -> ext slot 4.
+        let r_vec = reg(bank::FLOAT4, 1, 0);
+        let r_dt = reg(bank::FLOAT, 1, 1);
+        let ins = vec![
+            Ins { op: 0x4A, argc: 2, sampler_index: None, o: [r_vec, reg(bank::FLOAT4, 0, 0), 0, 0, 0], extra: vec![] },
+            Ins { op: 0x44, argc: 2, sampler_index: None, o: [r_vec, 3, 0, 0, 0], extra: vec![] },
+            Ins { op: 0x43, argc: 2, sampler_index: None, o: [r_dt, 0, 0, 0, 0], extra: vec![] },
+            Ins { op: 0x44, argc: 2, sampler_index: None, o: [r_dt, 4, 0, 0, 0], extra: vec![] },
+        ];
+
+        let build_effect = |predecoded: bool| -> Arc<EffectProgram> {
+            let mut evolve = Program {
+                has_code: true,
+                instructions: ins.clone(),
+                constants: constants.clone(),
+                externals: ext_bindings.clone(),
+                ..Default::default()
+            };
+            if predecoded {
+                evolve.const_words = vec![c0, c1];
+                evolve.ext_resolved = ext_bindings.iter().map(ExternalBinding::resolved_slot).collect();
+            }
+            let mut lp = LayerProgram {
+                id: 0,
+                external_count: 6,
+                registers_per_bank: [0, 2, 0, 0],
+                physics: evolve,
+                attribute_defaults: vec![("OutVec".into(), [9.0f32.to_bits(), 0, 0, 0])],
+                event_externals: vec![("EvtSlot".into(), 42)],
+                ..Default::default()
+            };
+            if predecoded {
+                lp.event_external_slots = vec![(5, 42)];
+                lp.std_host_slots = Some(std::array::from_fn(|k| {
+                    lp.binding(STD_HOST_ATTR_NAMES[k]).map(|b| (b.resolved_slot(), b.native_type))
+                }));
+            }
+            Arc::new(EffectProgram {
+                layers: vec![lp],
+                routes: vec![],
+                child_rsm: None,
+                max_tick_delta: Ok(None),
+                max_tick_count: Ok(None),
+                unresolved_functions: vec![],
+                reference_stubs: vec![],
+                probe_host_functions: vec![],
+                model: super::super::asset::Model { version: (2, 9, 5), revision: 0, objects: vec![] },
+            })
+        };
+
+        let cfg = InstanceConfig {
+            color_variant: Some(3),
+            missile_frames: Some((10.0, 25.0)),
+            ..Default::default()
+        };
+        let mut fast = EffectInstance::new(build_effect(true), cfg.clone()).unwrap();
+        let mut fallback = EffectInstance::new(build_effect(false), cfg).unwrap();
+
+        for _ in 0..4 {
+            fast.tick_frame(1.0 / 60.0).unwrap();
+            fallback.tick_frame(1.0 / 60.0).unwrap();
+            assert_eq!(fast.pools[0].ext, fallback.pools[0].ext);
+            assert_eq!(fast.host_float("effect.dt"), fallback.host_float("effect.dt"));
+            assert_eq!(fast.host_float("__a_MissileCurrentFrame"), fallback.host_float("__a_MissileCurrentFrame"));
+        }
+        assert_eq!(fast.pools[0].ext[3].l, c0);
+        assert_eq!(fast.pools[0].ext[4].l[0], (1.0f32 / 60.0).to_bits());
+        assert_eq!(fast.pools[0].ext[5].l[0], 42);
+
+        // Type mismatch must error cleanly on the fast path too.
+        let mut bad_lp = LayerProgram {
+            id: 0,
+            external_count: 1,
+            physics: Program {
+                externals: vec![ExternalBinding { slot: 0, canonical: 0, name: "effect.dt".into(), native_type: 25 }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        bad_lp.std_host_slots = Some(std::array::from_fn(|k| {
+            bad_lp.binding(STD_HOST_ATTR_NAMES[k]).map(|b| (b.resolved_slot(), b.native_type))
+        }));
+        let bad_prog = Arc::new(EffectProgram {
+            layers: vec![bad_lp],
+            routes: vec![],
+            child_rsm: None,
+            max_tick_delta: Ok(None),
+            max_tick_count: Ok(None),
+            unresolved_functions: vec![],
+            reference_stubs: vec![],
+            probe_host_functions: vec![],
+            model: super::super::asset::Model { version: (2, 9, 5), revision: 0, objects: vec![] },
+        });
+        let mut bad_inst = EffectInstance::new(bad_prog, InstanceConfig::default()).unwrap();
+        assert!(bad_inst.tick_frame(1.0 / 60.0).is_err());
+    }
+
+    #[test]
+    fn scratch_lazy_pending_and_dirty_reset() {
+        let mut s = Scratch::default();
+        assert!(s.pending.is_empty());
+        // Clean reset keeps pending empty.
+        s.reset_per_scope_run();
+        assert!(s.pending.is_empty());
+
+        // Populating scratch tables sets dirty flags and reset clears them.
+        assert!(s.alloc_event_cache(7).is_some());
+        s.set_pending_kick(11, Some(super::super::vm::EventCache { key: 7, count: 2, valid: true, legacy_time: None }));
+        {
+            let p = s.pending_for(11).unwrap();
+            p.has_int = true;
+            p.int_payload = [1, 2, 3, 4];
+            p.position_count = 3;
+        }
+        assert_eq!(s.pending.len(), 1);
+        assert!(s.pending[0].valid);
+        assert!(s.built_ints.build(true, true, 0, 1, 99, [5, 0, 0, 0], [5, 0, 0, 0]));
+        s.built_ints_dirty = true;
+        s.built_floats[0].valid = true;
+        s.built_floats_dirty = true;
+
+        s.reset_per_scope_run();
+        assert!(!s.pending[0].valid);
+        assert!(s.take_pending_kick(11).is_none());
+        assert!(s.event_caches.iter().all(|e| !e.valid));
+        assert!(s.built_ints.find(99).is_none());
+        assert!(s.built_floats.iter().all(|b| !b.valid));
+
+        // Reuse of an existing pending slot resets stale fields without growing capacity.
+        let p = s.pending_for(19).unwrap();
+        assert_eq!(p.event_id, 19);
+        assert!(!p.has_int);
+        assert_eq!(p.position_count, 0);
+        assert_eq!(s.pending.len(), 1);
     }
 }

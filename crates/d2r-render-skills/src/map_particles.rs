@@ -1196,10 +1196,9 @@ fn cull_world_bounds(b: &[f32; 6], w: &M4) -> [f32; 6] {
     }
     o
 }
-/// Clip-space frustum test of a world AABB under `view * projection` (row vectors,
-/// D3D depth 0..1). True when not provably outside one clip plane.
-pub fn visible(b: &[f32; 6], view: &M4, projection: &M4) -> bool {
-    let vp = mat(view, projection);
+/// Clip-space frustum test of a world AABB under a precomputed `view * projection` matrix
+/// (row vectors, D3D depth 0..1). True when not provably outside one clip plane.
+pub(crate) fn visible_vp(b: &[f32; 6], vp: &M4) -> bool {
     let mut out = [0u32; 6];
     for c in 0..8 {
         let p = [b[if c & 1 == 0 { 0 } else { 3 }], b[if c & 2 == 0 { 1 } else { 4 }], b[if c & 4 == 0 { 2 } else { 5 }], 1.];
@@ -1210,6 +1209,11 @@ pub fn visible(b: &[f32; 6], view: &M4, projection: &M4) -> bool {
         }
     }
     !out.iter().any(|n| *n == 8)
+}
+/// Clip-space frustum test of a world AABB under `view * projection` (row vectors,
+/// D3D depth 0..1). True when not provably outside one clip plane.
+pub fn visible(b: &[f32; 6], view: &M4, projection: &M4) -> bool {
+    visible_vp(b, &mat(view, projection))
 }
 /// Owner inputs of an object-attached effect (probe_b D2R_OWNER / D2R_OBJECT_STATE).
 #[derive(Clone, Debug, PartialEq)]
@@ -1611,7 +1615,9 @@ impl ParticleStreamer {
     /// Visible draws at scene time `now` (60 Hz simulation frames since spawn).
     pub fn select(&mut self, now: f64, view: &M4, projection: &M4, stats: &mut ParticleFrameStats) -> Vec<ParticleDraw> {
         let mut out = Vec::new();
-        let (mut hold, mut pending) = (0u64, 0u64);
+        let mut hold = 0u64;
+        #[cfg(test)]
+        let mut pending = 0u64;
         // 878d: view.* camera of the native programs = the host camera eye (row-vector view: eye = inverse(view) row 3).
         if let (Some(n), Ok(iv)) = (self.native.as_mut(), inverse(view)) {
             n.set_eye([iv[12], iv[13], iv[14]]);
@@ -1626,10 +1632,11 @@ impl ParticleStreamer {
         self.advance_placements(now);
         lap(TraceSlot::SelAdvanceNs, trace_start);
         let trace_start = std::time::Instant::now();
+        let vp = mat(view, projection);
         // 904: dynamic orb instances are drawn only by the orb block below (never from recordings).
         let mut vis_map: Vec<(u64, usize)> = Vec::new();
         for i in self.instances.values().filter(|i| i.serial < experience_orbs::ORB_SERIAL_BASE) {
-            if !visible(&i.world_bounds, view, projection) {
+            if !visible_vp(&i.world_bounds, &vp) {
                 stats.culled_instances += 1;
                 continue;
             }
@@ -1641,18 +1648,17 @@ impl ParticleStreamer {
         }
         for (serial, age) in vis_map {
             let i = &self.instances[&serial];
+            if let Some(n) = self.native.as_mut() {
+                if n.select_visible_into(i.serial, age, &i.key, &mut out, stats, &mut hold) {
+                    continue;
+                }
+            }
             let effect = &self.catalogue.effects[&i.key];
-            let sources = match self.native.as_mut() {
-                Some(n) => n.view_indexed(i.serial, age).map(|v| (v, age)),
-                #[cfg(test)]
-                None => self.live.as_ref().and_then(|l| l.sims.get(&i.serial)).map(|sim| {
-                    let f = age + sim.prewarm;
-                    (sim.view(f, effect.records.len()).into_iter().enumerate().collect(), f)
-                }),
-                #[cfg(not(test))]
-                None => None,
-            };
-            if let Some((sources, f)) = sources {
+            #[cfg(test)]
+            if let Some((sources, f)) = self.live.as_ref().and_then(|l| l.sims.get(&i.serial)).map(|sim| {
+                let f = age + sim.prewarm;
+                (sim.view(f, effect.records.len()).into_iter().enumerate().collect::<Vec<_>>(), f)
+            }) {
                 for (r, src) in sources {
                     match src {
                         live_particles::ParticleSource::Recorded(frame) => {
@@ -1709,7 +1715,7 @@ impl ParticleStreamer {
             for (inst, recs) in o.draws(&self.catalogue) {
                 let serial = inst.serial;
                 let f = o.set.get(serial - experience_orbs::ORB_SERIAL_BASE).map(|i| i.frame as usize).unwrap_or(0);
-                let vis = visible(&inst.world_bounds, view, projection);
+                let vis = visible_vp(&inst.world_bounds, &vp);
                 self.instances.insert(serial, inst);
                 if !vis {
                     stats.culled_instances += 1;
@@ -1735,7 +1741,7 @@ impl ParticleStreamer {
             for (inst, recs) in d.draws(&self.catalogue) {
                 let serial = inst.serial;
                 let f = d.frame_of((serial - diablo::DIABLO_SERIAL_BASE) as usize);
-                let vis = visible(&inst.world_bounds, view, projection);
+                let vis = visible_vp(&inst.world_bounds, &vp);
                 self.instances.insert(serial, inst);
                 if !vis {
                     stats.culled_instances += 1;
@@ -1764,6 +1770,7 @@ impl ParticleStreamer {
             || crate::classfx::ring_presentation::pending()
             || crate::classfx::bind_demon_overlay_pending()
             || castapi::modelmissile::has_pending_or_active()
+            || cast::druid_ticker_pending()
         {
             cast::select(self, cast_now, view, projection, stats, &mut out);
         } else if let Some(actor) = crate::classfx::spirit_aura_overlay::queued_oak_actor() {
@@ -1781,7 +1788,7 @@ impl ParticleStreamer {
             l.note(hold, pending);
         }
         #[cfg(not(test))]
-        let _ = (hold, pending);
+        let _ = hold;
         stats.draws = out.len();
         if let Some(trace) = &mut self.bench {
             trace.selected(crate::timeline::frame(), now, &self.instances, self.native.as_ref(), (view, projection), &out);

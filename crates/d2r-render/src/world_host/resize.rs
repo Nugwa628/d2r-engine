@@ -45,6 +45,7 @@ fn with_resize_error_scopes<R>(device: &wgpu::Device, stage: &str, prepare: impl
 pub struct ResizeRequest {
     pub generation: u64,
     pub output: [u32; 2],
+    pub resolution_scale: u32,
     pub sr: Option<sr::Mode>,
     pub aa: AaMode,
     pub ao: AoQuality,
@@ -63,6 +64,8 @@ pub struct ResizeReady {
     pub render: [u32; 2],
     request: ResizeRequest,
     sr: Option<ViewerSr>,
+    render_scaler: Option<sr::RenderScaleUpscaler>,
+    smaa_programs: Option<Arc<SmaaPrograms>>,
     hdr: wgpu::Texture,
     hdr_view: wgpu::TextureView,
     hdr_pair: Option<wgpu::Texture>,
@@ -120,15 +123,36 @@ impl ResizeState {
     }
 }
 
+fn resolve_smaa_programs<T, E>(
+    aa: AaMode,
+    cached: Option<Arc<T>>,
+    prepare: impl FnOnce() -> Result<Arc<T>, E>,
+) -> Result<Option<Arc<T>>, E> {
+    if aa == AaMode::Off {
+        Ok(None)
+    } else if let Some(programs) = cached {
+        Ok(Some(programs))
+    } else {
+        prepare().map(Some)
+    }
+}
+
 impl Scene {
-    pub fn resize_request(&self, generation: u64, output: [u32; 2]) -> ResizeRequest {
+    pub fn resize_request(&self, generation: u64, output: [u32; 2], resolution_scale: u32) -> ResizeRequest {
         ResizeRequest {
             generation,
             output,
+            resolution_scale: super::extent::clamp_resolution_scale(resolution_scale),
             sr: self.sr.as_ref().map(|sr| sr.mode),
             aa: self.smaa.mode,
             ao: self.assao.quality,
         }
+    }
+
+    fn matches_resize_request(&self, request: ResizeRequest) -> bool {
+        self.sr.as_ref().map(|sr| sr.mode) == request.sr
+            && self.smaa.mode == request.aa
+            && self.assao.quality == request.ao
     }
 
     pub fn poll_resize(&self, state: &mut ResizeState) -> ResizePoll {
@@ -169,7 +193,7 @@ impl Scene {
 
     fn start_resize(&self, request: ResizeRequest) -> Result<ResizeWork, Any> {
         sr::check_output_extent(request.output)?;
-        if self.resize_request(request.generation, request.output) != request {
+        if !self.matches_resize_request(request) {
             return Err("live resize settings no longer match the scene".into());
         }
         if self.kit_inputs.is_none() {
@@ -180,30 +204,30 @@ impl Scene {
         if request.output.into_iter().any(|n| n > limits.max_texture_dimension_2d) {
             return Err("live resize output exceeds the device texture limit".into());
         }
+        let scale = super::extent::clamp_resolution_scale(request.resolution_scale);
         let (render, ngx) = match request.sr {
             Some(mode) => sr::live_render_at(device, queue, mode, self.sr.as_ref(), request.output)?,
-            None => (request.output, None),
+            None => (super::extent::scaled_extent(request.output, scale, limits.max_texture_dimension_2d), None),
         };
         sr::check_output_extent(render)?;
         let root = self.args.root.clone();
         let bloom = self.env.bloom_fields().unwrap_or(self.display_bloom);
         let lut = self.env.grading_lut().unwrap_or_else(|_| "data/hd/env/lut/default.dds".into());
-        let job = thread::Builder::new().name("906 extent inputs (live resize)".into()).spawn(move || {
+        let cached_smaa = self.smaa_programs.clone();
+        let job = thread::Builder::new().name("extent inputs (live resize)".into()).spawn(move || {
             let [w, h] = request.output;
             let display = md::DisplayInputs::load_at_with_profile(&root, (w, h), bloom, &lut).map_err(|e| e.to_string())?;
             let reflections = refl::ReflectionPrograms::prepare_at(&root, render).map_err(|e| e.to_string())?;
-            let smaa = if request.aa == AaMode::Off {
-                None
-            } else {
-                Some(SmaaPrograms::prepare(&root, &limits).map_err(|e| e.to_string())?)
-            };
+            let smaa = resolve_smaa_programs(request.aa, cached_smaa, || {
+                SmaaPrograms::prepare(&root, &limits).map_err(|e| e.to_string())
+            })?;
             Ok(ResizeInputs { display, reflections, smaa })
         })?;
         Ok(ResizeWork { request, render, ngx, job })
     }
 
     fn build_resize(&self, request: ResizeRequest, render: [u32; 2], ngx: Option<LiveNgx>, inputs: ResizeInputs) -> Result<ResizeReady, Any> {
-        if self.resize_request(request.generation, request.output) != request {
+        if !self.matches_resize_request(request) {
             return Err("live resize settings changed during preparation".into());
         }
         let Some((display_programs, _, atmo_programs)) = self.kit_inputs.as_ref() else {
@@ -221,10 +245,20 @@ impl Scene {
                 Some(mode) => Some(ViewerSr::prepare_at(device, queue, &depth, mode, render, request.output, ngx)?),
                 None => None,
             };
-            let (display_in, out_depth) = sr.as_ref().map_or((&hdr, &depth), |sr| (sr.output(), sr.depth_out_view()));
+            let render_scaler = if sr.is_none() && render != request.output {
+                Some(sr::RenderScaleUpscaler::new(device, queue, &hdr, &depth, render, request.output)?)
+            } else {
+                None
+            };
+            let (display_in, out_depth) = match (&sr, &render_scaler) {
+                (Some(sr), _) => (sr.output(), sr.depth_out_view()),
+                (None, Some(sc)) => (sc.output(), sc.depth_out_view()),
+                (None, None) => (&hdr, &depth),
+            };
             let display = md::MapDisplay::new(device, queue, display_programs, &inputs.display, display_in)?;
             let [w, h] = request.output;
             let atmosphere = atm::MapAtmosphere::new(device, queue, atmo_programs, out_depth, (w, h), display.bloom_scene.format())?;
+            let smaa_programs = inputs.smaa.clone();
             let smaa = MapSmaa::new_with(device, queue, &self.args.root, request.aa, inputs.smaa, display.aa_target(), out_depth, &atmosphere.linear_depth)?;
             let fa40 = self.assao.clone_fa40();
             let mut assao = MapAssao::new_shared(
@@ -247,6 +281,8 @@ impl Scene {
                 render,
                 request,
                 sr,
+                render_scaler,
+                smaa_programs,
                 hdr,
                 hdr_view,
                 hdr_pair,
@@ -270,8 +306,7 @@ impl Scene {
     /// Checked immediately before configuring the surface: a lazy foliage bind can appear while the host holds the
     /// candidate and keeps drawing its old extent.
     pub fn ready_resize(&self, state: &ResizeState, ready: &ResizeReady) -> bool {
-        let request = self.resize_request(ready.generation, ready.output);
-        if ready.request != request || state.desired != Some(request) {
+        if !self.matches_resize_request(ready.request) || state.desired != Some(ready.request) {
             return false;
         }
         #[cfg(feature = "map-scene")]
@@ -332,8 +367,8 @@ impl Scene {
     pub fn commit_resize(&mut self, state: &mut ResizeState, ready: Box<ResizeReady>) -> [u32; 2] {
         debug_assert!(self.ready_resize(state, &ready));
         let ResizeReady {
-            output, render, mut sr, hdr, hdr_view, hdr_pair, normal, depth, display, display_inputs, atmosphere, smaa,
-            assao, reflections, particles, grass, grass_bindings,
+            output, render, request, mut sr, render_scaler, smaa_programs, hdr, hdr_view, hdr_pair, normal, depth,
+            display, display_inputs, atmosphere, smaa, assao, reflections, particles, grass, grass_bindings,
             #[cfg(feature = "map-scene")]
             foliage,
             ..
@@ -342,12 +377,18 @@ impl Scene {
         super::extent::publish_extent(output);
         drop(self.sr.take());
         if let Some(sr) = sr.as_mut() {
+            super::extent::publish_scene_extent([0, 0]);
             sr.publish_extent();
         } else {
-            sr::live_config_at(None, render, output);
+            sr::live_scale_config(render, output);
         }
         d2r_map::bank_template::set_viewer_previous_vp(None);
         self.sr = sr;
+        self.render_scaler = render_scaler;
+        self.resolution_scale = super::extent::clamp_resolution_scale(request.resolution_scale);
+        if let Some(programs) = smaa_programs {
+            self.smaa_programs = Some(programs);
+        }
         if let Some(pair) = hdr_pair {
             crate::hdr_pair::register(&hdr, &pair);
         }
@@ -393,7 +434,14 @@ mod tests {
     #[test]
     fn live_resize_only_delivers_the_latest_wanted_generation_once() {
         let mut state = ResizeState::default();
-        let first = ResizeRequest { generation: 1, output: [1920, 1080], sr: None, aa: AaMode::Off, ao: AoQuality::Off };
+        let first = ResizeRequest {
+            generation: 1,
+            output: [1920, 1080],
+            resolution_scale: 100,
+            sr: None,
+            aa: AaMode::Off,
+            ao: AoQuality::Off,
+        };
         let second = ResizeRequest { generation: 2, output: [3840, 2160], ..first };
         state.request(Some(first));
         assert!(state.accepts(first) && state.busy());
@@ -409,5 +457,75 @@ mod tests {
         let again = ResizeRequest { generation: 3, ..second };
         state.request(Some(again));
         assert!(state.accepts(again));
+    }
+
+    #[test]
+    fn resize_request_accepts_resolution_scale_changes_at_unchanged_output() {
+        let mut state = ResizeState::default();
+        let native = ResizeRequest {
+            generation: 1,
+            output: [1920, 1080],
+            resolution_scale: 100,
+            sr: None,
+            aa: AaMode::SmaaT2x,
+            ao: AoQuality::VeryHigh,
+        };
+        let scaled = ResizeRequest { generation: 2, resolution_scale: 75, ..native };
+        state.request(Some(native));
+        state.delivered = Some(native);
+        assert!(!state.busy());
+
+        state.request(Some(scaled));
+        assert!(state.accepts(scaled));
+        assert!(state.busy());
+        assert_eq!(
+            super::super::extent::scaled_extent(scaled.output, scaled.resolution_scale, 4096),
+            [1440, 810]
+        );
+    }
+
+    #[test]
+    fn smaa_programs_cache_reuses_prepared_arc_across_resizes() {
+        let cached = Arc::new(42u32);
+        let mut prepare_calls = 0usize;
+
+        // With cached SMAA programs, live resize reuses the exact Arc without re-preparing shaders.
+        let reused = resolve_smaa_programs(AaMode::SmaaT2x, Some(cached.clone()), || -> Result<Arc<u32>, ()> {
+            prepare_calls += 1;
+            Ok(Arc::new(99))
+        })
+        .unwrap()
+        .expect("cached programs returned");
+        assert_eq!(prepare_calls, 0);
+        assert!(Arc::ptr_eq(&cached, &reused));
+
+        // Second consecutive resize also reuses the same cached Arc.
+        let reused_again = resolve_smaa_programs(AaMode::Smaa1x, Some(reused.clone()), || -> Result<Arc<u32>, ()> {
+            prepare_calls += 1;
+            Ok(Arc::new(100))
+        })
+        .unwrap()
+        .expect("cached programs returned");
+        assert_eq!(prepare_calls, 0);
+        assert!(Arc::ptr_eq(&cached, &reused_again));
+
+        // AA Off returns None and does not prepare.
+        let off = resolve_smaa_programs(AaMode::Off, Some(cached), || -> Result<Arc<u32>, ()> {
+            prepare_calls += 1;
+            Ok(Arc::new(101))
+        })
+        .unwrap();
+        assert!(off.is_none());
+        assert_eq!(prepare_calls, 0);
+
+        // Cache miss with AA enabled prepares exactly once.
+        let fresh = resolve_smaa_programs(AaMode::SmaaT2x, None, || -> Result<Arc<u32>, ()> {
+            prepare_calls += 1;
+            Ok(Arc::new(77))
+        })
+        .unwrap()
+        .expect("prepared programs");
+        assert_eq!(prepare_calls, 1);
+        assert_eq!(*fresh, 77);
     }
 }

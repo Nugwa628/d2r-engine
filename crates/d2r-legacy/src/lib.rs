@@ -18,6 +18,7 @@ pub mod overlays;
 pub mod palette;
 pub mod renderer;
 pub mod tints;
+pub mod ui_font;
 
 use thiserror::Error;
 

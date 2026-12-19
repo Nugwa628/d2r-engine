@@ -1578,8 +1578,272 @@ pub fn std_chunk_cull_on() -> bool {
 struct StandardChunk {
     bounds: [[f32; 3]; 2],
     draws: usize,
+    members: Vec<usize>,
+    has_hidden: bool,
+    has_floor: bool,
     bundle: wgpu::RenderBundle,
     depth_bundle: Option<wgpu::RenderBundle>,
+    non_floor_depth_bundle: Option<wgpu::RenderBundle>,
+    floor_depth_bundle: Option<wgpu::RenderBundle>,
+    non_floor_draws: usize,
+    floor_draws: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DepthSubset {
+    All,
+    NonFloor,
+    Floor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DepthBundleKind {
+    All,
+    NonFloor,
+    Floor,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DepthChunkMeta {
+    pub bounds: [[f32; 3]; 2],
+    pub draws: usize,
+    pub non_floor_draws: usize,
+    pub floor_draws: usize,
+    pub has_hidden: bool,
+    pub has_floor: bool,
+    pub has_depth_bundle: bool,
+    pub has_non_floor_bundle: bool,
+    pub has_floor_bundle: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ChunkDepthAction {
+    Empty,
+    Culled,
+    Bundle(DepthBundleKind, usize, f32),
+    Direct(f32),
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct DepthChunkPlan {
+    pub bundled: Vec<(usize, DepthBundleKind, usize)>,
+    pub direct: Vec<usize>,
+    pub culled_chunks: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChunkColourAction {
+    Culled,
+    Bundle(usize),
+    Direct,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ColourChunkPlan {
+    pub bundled: Vec<(usize, usize)>,
+    pub direct: Vec<usize>,
+    pub culled_chunks: usize,
+}
+
+/// Reversed-Z NDC depth of a chunk AABB center for front-to-back depth prepass ordering
+/// (larger values are closer to the camera in reversed-Z; points on or behind the near plane sort first).
+pub(crate) fn chunk_clip_depth(bounds: &[[f32; 3]; 2], clip: &[f32; 16]) -> f32 {
+    let cx = (bounds[0][0] + bounds[1][0]) * 0.5;
+    let cy = (bounds[0][1] + bounds[1][1]) * 0.5;
+    let cz = (bounds[0][2] + bounds[1][2]) * 0.5;
+    let z = cx * clip[2] + cy * clip[6] + cz * clip[10] + clip[14];
+    let w = cx * clip[3] + cy * clip[7] + cz * clip[11] + clip[15];
+    if !z.is_finite() || !w.is_finite() || w <= 1e-6 {
+        f32::INFINITY
+    } else {
+        z / w
+    }
+}
+
+pub(crate) fn classify_depth_chunk(
+    c: &DepthChunkMeta,
+    clip: &[f32; 16],
+    subset: DepthSubset,
+) -> ChunkDepthAction {
+    let count = match subset {
+        DepthSubset::All => c.draws,
+        DepthSubset::NonFloor => c.non_floor_draws,
+        DepthSubset::Floor => c.floor_draws,
+    };
+    if count == 0 {
+        return ChunkDepthAction::Empty;
+    }
+    if !crate::map_shadows::box_in_clip(&c.bounds, clip) {
+        return ChunkDepthAction::Culled;
+    }
+    let depth_key = chunk_clip_depth(&c.bounds, clip);
+    if !c.has_hidden {
+        match subset {
+            DepthSubset::All if c.has_depth_bundle => {
+                return ChunkDepthAction::Bundle(DepthBundleKind::All, count, depth_key);
+            }
+            DepthSubset::NonFloor if !c.has_floor && c.has_depth_bundle => {
+                return ChunkDepthAction::Bundle(DepthBundleKind::All, count, depth_key);
+            }
+            DepthSubset::NonFloor if c.has_floor && c.has_non_floor_bundle => {
+                return ChunkDepthAction::Bundle(DepthBundleKind::NonFloor, count, depth_key);
+            }
+            DepthSubset::Floor if c.has_floor_bundle => {
+                return ChunkDepthAction::Bundle(DepthBundleKind::Floor, count, depth_key);
+            }
+            _ => {}
+        }
+    }
+    ChunkDepthAction::Direct(depth_key)
+}
+
+pub(crate) fn classify_colour_chunk(
+    bounds: &[[f32; 3]; 2],
+    draws: usize,
+    has_direct_override: bool,
+    clip: &[f32; 16],
+) -> ChunkColourAction {
+    if draws == 0 || !crate::map_shadows::box_in_clip(bounds, clip) {
+        return ChunkColourAction::Culled;
+    }
+    if has_direct_override {
+        ChunkColourAction::Direct
+    } else {
+        ChunkColourAction::Bundle(draws)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn plan_depth_chunks(
+    window_bounds: Option<&[[f32; 3]; 2]>,
+    chunks: &[DepthChunkMeta],
+    clip: &[f32; 16],
+    subset: DepthSubset,
+) -> DepthChunkPlan {
+    if let Some(wb) = window_bounds
+        && !crate::map_shadows::box_in_clip(wb, clip)
+    {
+        return DepthChunkPlan {
+            bundled: Vec::new(),
+            direct: Vec::new(),
+            culled_chunks: chunks.len(),
+        };
+    }
+    let mut bundled_keys: Vec<(f32, usize, DepthBundleKind, usize)> = Vec::new();
+    let mut direct_keys: Vec<(f32, usize)> = Vec::new();
+    let mut culled_chunks = 0usize;
+    for (ci, c) in chunks.iter().enumerate() {
+        match classify_depth_chunk(c, clip, subset) {
+            ChunkDepthAction::Empty => {}
+            ChunkDepthAction::Culled => culled_chunks += 1,
+            ChunkDepthAction::Bundle(kind, count, key) => bundled_keys.push((key, ci, kind, count)),
+            ChunkDepthAction::Direct(key) => direct_keys.push((key, ci)),
+        }
+    }
+    bundled_keys.sort_by(|a, b| b.0.total_cmp(&a.0));
+    direct_keys.sort_by(|a, b| b.0.total_cmp(&a.0));
+    DepthChunkPlan {
+        bundled: bundled_keys.into_iter().map(|(_, ci, kind, count)| (ci, kind, count)).collect(),
+        direct: direct_keys.into_iter().map(|(_, ci)| ci).collect(),
+        culled_chunks,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn plan_colour_chunks(
+    window_bounds: Option<&[[f32; 3]; 2]>,
+    chunks: &[([[f32; 3]; 2], usize, bool)],
+    clip: &[f32; 16],
+) -> ColourChunkPlan {
+    if let Some(wb) = window_bounds
+        && !crate::map_shadows::box_in_clip(wb, clip)
+    {
+        return ColourChunkPlan {
+            bundled: Vec::new(),
+            direct: Vec::new(),
+            culled_chunks: chunks.len(),
+        };
+    }
+    let mut plan = ColourChunkPlan::default();
+    for (ci, &(bounds, draws, has_direct_override)) in chunks.iter().enumerate() {
+        match classify_colour_chunk(&bounds, draws, has_direct_override, clip) {
+            ChunkColourAction::Culled => plan.culled_chunks += 1,
+            ChunkColourAction::Bundle(count) => plan.bundled.push((ci, count)),
+            ChunkColourAction::Direct => plan.direct.push(ci),
+        }
+    }
+    plan
+}
+
+fn build_depth_bundle(
+    device: &wgpu::Device,
+    depth: &[wgpu::RenderPipeline; 2],
+    group0: &wgpu::BindGroup,
+    draws: &[DrawGpu],
+    indices: &[usize],
+) -> wgpu::RenderBundle {
+    let prez_group0 = std_prez_group0_on();
+    let mut e = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+        label: Some("Standard depth prepass (bundle)"),
+        color_formats: &[],
+        depth_stencil: Some(wgpu::RenderBundleDepthStencil {
+            format: crate::map_terrain::scene_depth_format(),
+            depth_read_only: false,
+            stencil_read_only: true,
+        }),
+        sample_count: 1,
+        multiview: None,
+    });
+    let order: Vec<usize> = if prez_group0 {
+        let mut m = indices.to_vec();
+        m.sort_by_key(|&idx| {
+            let d = &draws[idx];
+            (
+                d.mirrored,
+                std_buf_key(d.vertices.buffer()),
+                d.vertices.offset(),
+                d.vertices.size(),
+                std_buf_key(d.indices.buffer()),
+                d.indices.offset(),
+                d.indices.size(),
+                idx,
+            )
+        });
+        m
+    } else {
+        indices.to_vec()
+    };
+    e.set_pipeline(&depth[0]);
+    let mut mirrored = false;
+    let mut last_vb: Option<(&wgpu::Buffer, u64, u64)> = None;
+    let mut last_ib: Option<(&wgpu::Buffer, u64, u64)> = None;
+    for &idx in &order {
+        let d = &draws[idx];
+        if d.mirrored != mirrored {
+            mirrored = d.mirrored;
+            e.set_pipeline(&depth[mirrored as usize]);
+        }
+        let o = (d.group * BANK_BYTES) as u32;
+        e.set_bind_group(0, group0, &[d.root0_offset, o]);
+        if prez_group0 {
+            let vb = (d.vertices.buffer(), d.vertices.offset(), d.vertices.size());
+            if last_vb != Some(vb) {
+                e.set_vertex_buffer(0, d.vertices.slice(..));
+                last_vb = Some(vb);
+            }
+            let ib = (d.indices.buffer(), d.indices.offset(), d.indices.size());
+            if last_ib != Some(ib) {
+                e.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
+                last_ib = Some(ib);
+            }
+        } else {
+            e.set_bind_group(1, d.group1.as_ref(), &[o; 4]);
+            e.set_vertex_buffer(0, d.vertices.slice(..));
+            e.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
+        }
+        e.draw_indexed(0..d.count, 0, 0..1);
+    }
+    e.finish(&wgpu::RenderBundleDescriptor { label: Some("Standard depth prepass (bundle)") })
 }
 
 /// Pure spatial chunk partition helper. When `cell_bounded` is true (Report 82 `D2R_TIGHT_CHUNKS`),
@@ -1669,11 +1933,14 @@ pub struct StandardWindow {
     pipeline: wgpu::RenderPipeline,
     /// 910: mirrored variant (cull FRONT), switched per draw.
     pipeline_mirrored: wgpu::RenderPipeline,
-    /// Depth prepass pipelines [plain, mirrored] and the pre-recorded depth bundle.
+    /// Depth prepass pipelines [plain, mirrored] and the pre-recorded depth bundles.
     depth: Option<[wgpu::RenderPipeline; 2]>,
     depth_bundle: Option<wgpu::RenderBundle>,
-    /// Spatial 48u chunks (colour + depth prepass bundles) & whole-window union AABB.
+    non_floor_depth_bundle: Option<wgpu::RenderBundle>,
+    floor_depth_bundle: Option<wgpu::RenderBundle>,
+    /// Spatial chunks (colour + depth prepass bundles), per-draw AABBs & whole-window union AABB.
     chunks: Vec<StandardChunk>,
+    draw_bounds: Vec<[[f32; 3]; 2]>,
     window_bounds: Option<[[f32; 3]; 2]>,
     shadow_quality: Option<u32>,
     /// receives_decals: bound with the decal receiver pipeline (its banks may carry bit 16).
@@ -1943,63 +2210,7 @@ impl StandardWindow {
         };
         let record_depth = |indices: &[usize]| -> Option<wgpu::RenderBundle> {
             let p = pipeline.prez.as_ref()?;
-            let mut e = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
-                label: Some("perf Standard depth prepass (bundle)"),
-                color_formats: &[],
-                depth_stencil: Some(wgpu::RenderBundleDepthStencil { format: crate::map_terrain::scene_depth_format(), depth_read_only: false, stencil_read_only: true }),
-                sample_count: 1,
-                multiview: None,
-            });
-            let order: Vec<usize> = if prez_group0 {
-                let mut m = indices.to_vec();
-                m.sort_by_key(|&idx| {
-                    let d = &w.draws[idx];
-                    (
-                        d.mirrored,
-                        std_buf_key(d.vertices.buffer()),
-                        d.vertices.offset(),
-                        d.vertices.size(),
-                        std_buf_key(d.indices.buffer()),
-                        d.indices.offset(),
-                        d.indices.size(),
-                        idx,
-                    )
-                });
-                m
-            } else {
-                indices.to_vec()
-            };
-            e.set_pipeline(&p.depth[0]);
-            let mut mirrored = false;
-            let mut last_vb: Option<(&wgpu::Buffer, u64, u64)> = None;
-            let mut last_ib: Option<(&wgpu::Buffer, u64, u64)> = None;
-            for &idx in &order {
-                let d = &w.draws[idx];
-                if d.mirrored != mirrored {
-                    mirrored = d.mirrored;
-                    e.set_pipeline(&p.depth[mirrored as usize]);
-                }
-                let o = (d.group * BANK_BYTES) as u32;
-                e.set_bind_group(0, &w.group0, &[d.root0_offset, o]);
-                if prez_group0 {
-                    let vb = (d.vertices.buffer(), d.vertices.offset(), d.vertices.size());
-                    if last_vb != Some(vb) {
-                        e.set_vertex_buffer(0, d.vertices.slice(..));
-                        last_vb = Some(vb);
-                    }
-                    let ib = (d.indices.buffer(), d.indices.offset(), d.indices.size());
-                    if last_ib != Some(ib) {
-                        e.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
-                        last_ib = Some(ib);
-                    }
-                } else {
-                    e.set_bind_group(1, d.group1.as_ref(), &[o; 4]);
-                    e.set_vertex_buffer(0, d.vertices.slice(..));
-                    e.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
-                }
-                e.draw_indexed(0..d.count, 0, 0..1);
-            }
-            Some(e.finish(&wgpu::RenderBundleDescriptor { label: Some("perf Standard depth prepass (bundle)") }))
+            Some(build_depth_bundle(device, &p.depth, &w.group0, &w.draws, indices))
         };
         if std_chunk_cull_on()
             && !w.draws.is_empty()
@@ -2026,14 +2237,23 @@ impl StandardWindow {
                 }
                 let bundle = record_colour(&members);
                 let depth_bundle = record_depth(&members);
+                let count = members.len();
                 chunks.push(StandardChunk {
                     bounds: cb,
-                    draws: members.len(),
+                    draws: count,
+                    members,
+                    has_hidden: false,
+                    has_floor: false,
                     bundle,
                     depth_bundle,
+                    non_floor_depth_bundle: None,
+                    floor_depth_bundle: None,
+                    non_floor_draws: count,
+                    floor_draws: 0,
                 });
             }
             w.window_bounds = Some([lo, hi]);
+            w.draw_bounds = draw_bounds;
             w.chunks = chunks;
             return Ok(w);
         }
@@ -2227,7 +2447,7 @@ impl StandardWindow {
         }
         let group0 = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("878b Standard window"), layout: &pipeline.layouts[0], entries: &e0 });
         let root0_now = facts.models.iter().flat_map(|m| m.root0.iter().copied()).collect();
-        Ok(Self { window: input.window.clone(), input, facts, roots0, group0, draws, audit_cursor: 0, root0_now, root0_rotation: None, root0_sources: vec![], _roots16: roots16, own, bundle: None, pipeline: colour(pipeline, false).clone(), pipeline_mirrored: colour(pipeline, true).clone(), depth: pipeline.prez.as_ref().map(|p| p.depth.clone()), depth_bundle: None, chunks: Vec::new(), window_bounds: None, shadow_quality, receives_decals: pipeline.decal_arrays.is_some(), decal_bit: false, decal_receivers, light_masks: None, masks_bound: false, hidden: Default::default(), transparent_pipeline: pipeline.transparent.clone(), transparent: Default::default(), highlight_pipeline: pipeline.highlight.clone(), highlight: Default::default(), composer: None, gpu: (device.clone(), queue.clone(), pipeline.layouts[1].clone()), floor_models: Default::default(), floor_all: Default::default(), model_bounds: None, ghost_rows: pipeline.ghost.clone(), ghost: None })
+        Ok(Self { window: input.window.clone(), input, facts, roots0, group0, draws, audit_cursor: 0, root0_now, root0_rotation: None, root0_sources: vec![], _roots16: roots16, own, bundle: None, pipeline: colour(pipeline, false).clone(), pipeline_mirrored: colour(pipeline, true).clone(), depth: pipeline.prez.as_ref().map(|p| p.depth.clone()), depth_bundle: None, non_floor_depth_bundle: None, floor_depth_bundle: None, chunks: Vec::new(), draw_bounds: Vec::new(), window_bounds: None, shadow_quality, receives_decals: pipeline.decal_arrays.is_some(), decal_bit: false, decal_receivers, light_masks: None, masks_bound: false, hidden: Default::default(), transparent_pipeline: pipeline.transparent.clone(), transparent: Default::default(), highlight_pipeline: pipeline.highlight.clone(), highlight: Default::default(), composer: None, gpu: (device.clone(), queue.clone(), pipeline.layouts[1].clone()), floor_models: Default::default(), floor_all: Default::default(), model_bounds: None, ghost_rows: pipeline.ghost.clone(), ghost: None })
     }
     pub fn window(&self) -> &Window {
         &self.window
@@ -2311,7 +2531,7 @@ impl StandardWindow {
         let per = self.light_masks.as_deref().filter(|_| masks);
         let staged = gated_roots16(self.facts.models.iter().enumerate().map(|(i, m)| (m.root16.as_slice(), per.and_then(|p| p[i]))),
             decal_on, self.decal_receivers.as_deref());
-        queue.write_buffer(&self._roots16, 0, &staged);
+        crate::frame_upload::write(queue, &self._roots16, 0, &staged);
         self.decal_bit = decal_on;
         self.masks_bound = masks;
         self.write_composer();
@@ -2362,7 +2582,7 @@ impl StandardWindow {
 
     pub fn stage_frame_with_directional_set(&mut self, bank: &dyn Fn(&[u8]) -> Result<Vec<u8>>, ring: &mut BankRing,
         audit: usize, directional_count: u32) -> Result<Vec<u32>> {
-        let mut offsets = vec![];
+        let mut offsets = Vec::with_capacity(self.facts.group_sources.len());
         if let Some(own) = self.own.as_mut() {
             own.staged.clear();
             for (g, s) in self.facts.group_sources.iter().enumerate() {
@@ -2426,18 +2646,113 @@ impl StandardWindow {
             need(root(&full, 0) == &rows[..1536], "906 root 0 fast path equals the full setter")?;
         }
         self.root0_now = rows;
-        queue.write_buffer(&self.roots0, 0, &self.root0_now);
+        crate::frame_upload::write(queue, &self.roots0, 0, &self.root0_now);
         self.root0_rotation = Some(key);
         Ok(true)
     }
-    /// Own-bank windows execute their pre-recorded bundle (which sets the
-    /// Standard pipeline itself; `offsets` are the fixed ones it was recorded with).
+    fn chunk_has_colour_override(&self, c: &StandardChunk) -> bool {
+        c.has_hidden
+            || self.composer.as_ref().is_some_and(|comp| c.members.iter().any(|di| comp.groups.contains_key(di)))
+            || (self.settling() && c.members.iter().any(|&di| self.ghost_g1(di).is_some()))
+    }
+
+    fn record_colour_chunks_direct(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        offsets: &[u32],
+        chunk_indices: &[usize],
+        clip: Option<&[f32; 16]>,
+    ) -> usize {
+        let mut drawn = 0usize;
+        pass.set_pipeline(&self.pipeline);
+        let mut mirrored = false;
+        for &ci in chunk_indices {
+            let c = &self.chunks[ci];
+            for &di in &c.members {
+                let d = &self.draws[di];
+                if self.hidden.contains(&d.mesh) {
+                    continue;
+                }
+                if let Some(clip) = clip
+                    && let Some(b) = self.draw_bounds.get(di)
+                    && !crate::map_shadows::box_in_clip(b, clip)
+                {
+                    continue;
+                }
+                if d.mirrored != mirrored {
+                    mirrored = d.mirrored;
+                    pass.set_pipeline(if mirrored { &self.pipeline_mirrored } else { &self.pipeline });
+                }
+                let o = self.group_offset(d, offsets);
+                let g1 = self
+                    .composer
+                    .as_ref()
+                    .and_then(|comp| comp.groups.get(&di))
+                    .or_else(|| self.ghost_g1(di))
+                    .unwrap_or(&d.group1);
+                pass.set_bind_group(0, &self.group0, &[d.root0_offset, o]);
+                pass.set_bind_group(1, g1.as_ref(), &[o; 4]);
+                pass.set_vertex_buffer(0, d.vertices.slice(..));
+                pass.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..d.count, 0, 0..1);
+                drawn += 1;
+            }
+        }
+        if mirrored {
+            pass.set_pipeline(&self.pipeline);
+        }
+        drawn
+    }
+
+    /// Own-bank windows execute their pre-recorded bundles (which set the
+    /// Standard pipeline themselves; `offsets` are the fixed ones they were recorded with).
+    /// Chunks unaffected by hidden roofs, highlights, or settling stay bundled.
     pub fn record(&self, pass: &mut wgpu::RenderPass<'_>, offsets: &[u32]) {
-        let direct = !self.hidden.is_empty() || self.composer.is_some() || self.settling();
-        if !direct && !self.chunks.is_empty() {
-            pass.execute_bundles(self.chunks.iter().map(|c| &c.bundle));
+        if !self.chunks.is_empty() {
+            let any_override = !self.hidden.is_empty() || self.composer.is_some() || self.settling();
+            if !any_override {
+                pass.execute_bundles(self.chunks.iter().map(|c| &c.bundle));
+                return;
+            }
+            if self.chunks.len() <= 64 {
+                let mut bundles: [Option<&wgpu::RenderBundle>; 64] = [None; 64];
+                let mut direct = [0usize; 64];
+                let (mut nb, mut nd) = (0usize, 0usize);
+                for (ci, c) in self.chunks.iter().enumerate() {
+                    if self.chunk_has_colour_override(c) {
+                        direct[nd] = ci;
+                        nd += 1;
+                    } else {
+                        bundles[nb] = Some(&c.bundle);
+                        nb += 1;
+                    }
+                }
+                if nb > 0 {
+                    pass.execute_bundles(bundles[..nb].iter().flatten().copied());
+                }
+                if nd > 0 {
+                    let _ = self.record_colour_chunks_direct(pass, offsets, &direct[..nd], None);
+                }
+            } else {
+                let mut bundles: Vec<&wgpu::RenderBundle> = Vec::with_capacity(self.chunks.len());
+                let mut direct: Vec<usize> = Vec::new();
+                for (ci, c) in self.chunks.iter().enumerate() {
+                    if self.chunk_has_colour_override(c) {
+                        direct.push(ci);
+                    } else {
+                        bundles.push(&c.bundle);
+                    }
+                }
+                if !bundles.is_empty() {
+                    pass.execute_bundles(bundles);
+                }
+                if !direct.is_empty() {
+                    let _ = self.record_colour_chunks_direct(pass, offsets, &direct, None);
+                }
+            }
             return;
         }
+        let direct = !self.hidden.is_empty() || self.composer.is_some() || self.settling();
         if let Some(b) = self.bundle.as_ref().filter(|_| !direct) {
             pass.execute_bundles(std::iter::once(b));
             return;
@@ -2461,10 +2776,250 @@ impl StandardWindow {
             pass.set_pipeline(&self.pipeline);
         }
     }
-    /// [`Self::record`] frustum-culling spatial 48u chunks against `clip` (`view * projection`).
+    /// [`Self::record`] frustum-culling spatial chunks against `clip` (`view * projection`).
+    /// Chunks unaffected by hidden roofs, highlights, or settling keep executing pre-recorded
+    /// bundles; only affected visible chunks fall back to per-draw frustum-culled direct draws.
     /// Off (`D2R_STD_CHUNK_CULL=0`) or without chunk bounds: executes all draws as [`Self::record`].
     pub fn record_culled(&self, pass: &mut wgpu::RenderPass<'_>, offsets: &[u32], clip: &[f32; 16]) -> usize {
-        if std_chunk_cull_on() && self.hidden.is_empty() && self.composer.is_none() && !self.settling() && !self.chunks.is_empty() {
+        if std_chunk_cull_on() && !self.chunks.is_empty() {
+            if let Some(wb) = &self.window_bounds
+                && !crate::map_shadows::box_in_clip(wb, clip)
+            {
+                return 0;
+            }
+            let any_override = !self.hidden.is_empty() || self.composer.is_some() || self.settling();
+            let mut drawn = 0usize;
+            if self.chunks.len() <= 64 {
+                let mut stack: [Option<&wgpu::RenderBundle>; 64] = [None; 64];
+                let mut direct = [0usize; 64];
+                let (mut n, mut nd) = (0usize, 0usize);
+                for (ci, c) in self.chunks.iter().enumerate() {
+                    let has_override = any_override && self.chunk_has_colour_override(c);
+                    match classify_colour_chunk(&c.bounds, c.draws, has_override, clip) {
+                        ChunkColourAction::Culled => {}
+                        ChunkColourAction::Bundle(count) => {
+                            stack[n] = Some(&c.bundle);
+                            n += 1;
+                            drawn += count;
+                        }
+                        ChunkColourAction::Direct => {
+                            direct[nd] = ci;
+                            nd += 1;
+                        }
+                    }
+                }
+                if n > 0 {
+                    pass.execute_bundles(stack[..n].iter().flatten().copied());
+                }
+                if nd > 0 {
+                    drawn += self.record_colour_chunks_direct(pass, offsets, &direct[..nd], Some(clip));
+                }
+            } else {
+                let mut list: Vec<&wgpu::RenderBundle> = Vec::with_capacity(self.chunks.len());
+                let mut direct: Vec<usize> = Vec::new();
+                for (ci, c) in self.chunks.iter().enumerate() {
+                    let has_override = any_override && self.chunk_has_colour_override(c);
+                    match classify_colour_chunk(&c.bounds, c.draws, has_override, clip) {
+                        ChunkColourAction::Culled => {}
+                        ChunkColourAction::Bundle(count) => {
+                            list.push(&c.bundle);
+                            drawn += count;
+                        }
+                        ChunkColourAction::Direct => {
+                            direct.push(ci);
+                        }
+                    }
+                }
+                if !list.is_empty() {
+                    pass.execute_bundles(list);
+                }
+                if !direct.is_empty() {
+                    drawn += self.record_colour_chunks_direct(pass, offsets, &direct, Some(clip));
+                }
+            }
+            return drawn;
+        }
+        self.record(pass, offsets);
+        self.draws.len().saturating_sub(self.hidden.len())
+    }
+    fn chunk_depth_meta(c: &StandardChunk) -> DepthChunkMeta {
+        DepthChunkMeta {
+            bounds: c.bounds,
+            draws: c.draws,
+            non_floor_draws: c.non_floor_draws,
+            floor_draws: c.floor_draws,
+            has_hidden: c.has_hidden,
+            has_floor: c.has_floor,
+            has_depth_bundle: c.depth_bundle.is_some(),
+            has_non_floor_bundle: c.non_floor_depth_bundle.is_some(),
+            has_floor_bundle: c.floor_depth_bundle.is_some(),
+        }
+    }
+
+    fn chunk_depth_bundle(c: &StandardChunk, kind: DepthBundleKind) -> Option<&wgpu::RenderBundle> {
+        match kind {
+            DepthBundleKind::All => c.depth_bundle.as_ref(),
+            DepthBundleKind::NonFloor => c.non_floor_depth_bundle.as_ref(),
+            DepthBundleKind::Floor => c.floor_depth_bundle.as_ref(),
+        }
+    }
+
+    fn mesh_in_depth_subset(&self, mesh: usize, subset: DepthSubset) -> bool {
+        match subset {
+            DepthSubset::All => true,
+            DepthSubset::NonFloor => !self.floor_models.contains(&mesh),
+            DepthSubset::Floor => self.floor_models.contains(&mesh),
+        }
+    }
+
+    fn record_depth_chunks_direct(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        offsets: &[u32],
+        chunk_indices: &[usize],
+        clip: Option<&[f32; 16]>,
+        subset: DepthSubset,
+    ) -> usize {
+        let Some(p) = &self.depth else { return 0 };
+        let prez_group0 = std_prez_group0_on();
+        let mut drawn = 0usize;
+        pass.set_pipeline(&p[0]);
+        let mut mirrored = false;
+        for &ci in chunk_indices {
+            let c = &self.chunks[ci];
+            for &di in &c.members {
+                let d = &self.draws[di];
+                if self.hidden.contains(&d.mesh) || !self.mesh_in_depth_subset(d.mesh, subset) {
+                    continue;
+                }
+                if let Some(clip) = clip
+                    && let Some(b) = self.draw_bounds.get(di)
+                    && !crate::map_shadows::box_in_clip(b, clip)
+                {
+                    continue;
+                }
+                if d.mirrored != mirrored {
+                    mirrored = d.mirrored;
+                    pass.set_pipeline(&p[mirrored as usize]);
+                }
+                let o = self.group_offset(d, offsets);
+                pass.set_bind_group(0, &self.group0, &[d.root0_offset, o]);
+                if !prez_group0 {
+                    pass.set_bind_group(1, d.group1.as_ref(), &[o; 4]);
+                }
+                pass.set_vertex_buffer(0, d.vertices.slice(..));
+                pass.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..d.count, 0, 0..1);
+                drawn += 1;
+            }
+        }
+        drawn
+    }
+
+    fn record_depth_subset(&self, pass: &mut wgpu::RenderPass<'_>, offsets: &[u32], subset: DepthSubset) -> usize {
+        if self.depth.is_none() || (subset == DepthSubset::Floor && self.floor_models.is_empty()) {
+            return 0;
+        }
+        if !self.chunks.is_empty() {
+            let mut drawn = 0usize;
+            if self.chunks.len() <= 64 {
+                let mut bundles: [Option<&wgpu::RenderBundle>; 64] = [None; 64];
+                let mut direct = [0usize; 64];
+                let (mut nb, mut nd) = (0usize, 0usize);
+                for (ci, c) in self.chunks.iter().enumerate() {
+                    let count = match subset {
+                        DepthSubset::All => c.draws,
+                        DepthSubset::NonFloor => c.non_floor_draws,
+                        DepthSubset::Floor => c.floor_draws,
+                    };
+                    if count == 0 {
+                        continue;
+                    }
+                    let bundle = (!c.has_hidden).then(|| match subset {
+                        DepthSubset::All => c.depth_bundle.as_ref(),
+                        DepthSubset::NonFloor if !c.has_floor => c.depth_bundle.as_ref(),
+                        DepthSubset::NonFloor => c.non_floor_depth_bundle.as_ref(),
+                        DepthSubset::Floor => c.floor_depth_bundle.as_ref(),
+                    }).flatten();
+                    if let Some(b) = bundle {
+                        bundles[nb] = Some(b);
+                        nb += 1;
+                        drawn += count;
+                    } else {
+                        direct[nd] = ci;
+                        nd += 1;
+                    }
+                }
+                if nb > 0 {
+                    pass.execute_bundles(bundles[..nb].iter().flatten().copied());
+                }
+                if nd > 0 {
+                    drawn += self.record_depth_chunks_direct(pass, offsets, &direct[..nd], None, subset);
+                }
+            } else {
+                let mut bundles: Vec<&wgpu::RenderBundle> = Vec::with_capacity(self.chunks.len());
+                let mut direct: Vec<usize> = Vec::new();
+                for (ci, c) in self.chunks.iter().enumerate() {
+                    let count = match subset {
+                        DepthSubset::All => c.draws,
+                        DepthSubset::NonFloor => c.non_floor_draws,
+                        DepthSubset::Floor => c.floor_draws,
+                    };
+                    if count == 0 {
+                        continue;
+                    }
+                    let bundle = (!c.has_hidden).then(|| match subset {
+                        DepthSubset::All => c.depth_bundle.as_ref(),
+                        DepthSubset::NonFloor if !c.has_floor => c.depth_bundle.as_ref(),
+                        DepthSubset::NonFloor => c.non_floor_depth_bundle.as_ref(),
+                        DepthSubset::Floor => c.floor_depth_bundle.as_ref(),
+                    }).flatten();
+                    if let Some(b) = bundle {
+                        bundles.push(b);
+                        drawn += count;
+                    } else {
+                        direct.push(ci);
+                    }
+                }
+                if !bundles.is_empty() {
+                    pass.execute_bundles(bundles);
+                }
+                if !direct.is_empty() {
+                    drawn += self.record_depth_chunks_direct(pass, offsets, &direct, None, subset);
+                }
+            }
+            return drawn;
+        }
+        if self.hidden.is_empty() {
+            let bundle = match subset {
+                DepthSubset::All => self.depth_bundle.as_ref(),
+                DepthSubset::NonFloor if self.floor_models.is_empty() => self.depth_bundle.as_ref(),
+                DepthSubset::NonFloor => self.non_floor_depth_bundle.as_ref(),
+                DepthSubset::Floor => self.floor_depth_bundle.as_ref(),
+            };
+            if let Some(b) = bundle {
+                pass.execute_bundles(std::iter::once(b));
+                return match subset {
+                    DepthSubset::All => self.draws.len(),
+                    DepthSubset::NonFloor => self.draws.len().saturating_sub(self.floor_models.len()),
+                    DepthSubset::Floor => self.floor_models.len(),
+                };
+            }
+        }
+        self.record_depth_filtered(pass, offsets, |m| self.mesh_in_depth_subset(m, subset))
+    }
+
+    fn record_depth_subset_culled(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        offsets: &[u32],
+        clip: &[f32; 16],
+        subset: DepthSubset,
+    ) -> usize {
+        if self.depth.is_none() || (subset == DepthSubset::Floor && self.floor_models.is_empty()) {
+            return 0;
+        }
+        if std_chunk_cull_on() && !self.chunks.is_empty() {
             if let Some(wb) = &self.window_bounds
                 && !crate::map_shadows::box_in_clip(wb, clip)
             {
@@ -2472,81 +3027,103 @@ impl StandardWindow {
             }
             let mut drawn = 0usize;
             if self.chunks.len() <= 64 {
-                let mut stack: [Option<&wgpu::RenderBundle>; 64] = [None; 64];
-                let mut n = 0usize;
-                for c in &self.chunks {
-                    if crate::map_shadows::box_in_clip(&c.bounds, clip) {
-                        stack[n] = Some(&c.bundle);
-                        n += 1;
-                        drawn += c.draws;
+                let mut bundled: [(f32, Option<&wgpu::RenderBundle>); 64] = [(0.0, None); 64];
+                let mut direct: [(f32, usize); 64] = [(0.0, 0); 64];
+                let (mut nb, mut nd) = (0usize, 0usize);
+                for (ci, c) in self.chunks.iter().enumerate() {
+                    let meta = Self::chunk_depth_meta(c);
+                    match classify_depth_chunk(&meta, clip, subset) {
+                        ChunkDepthAction::Empty | ChunkDepthAction::Culled => {}
+                        ChunkDepthAction::Bundle(kind, count, depth_key) => {
+                            if let Some(b) = Self::chunk_depth_bundle(c, kind) {
+                                bundled[nb] = (depth_key, Some(b));
+                                nb += 1;
+                                drawn += count;
+                            } else {
+                                direct[nd] = (depth_key, ci);
+                                nd += 1;
+                            }
+                        }
+                        ChunkDepthAction::Direct(depth_key) => {
+                            direct[nd] = (depth_key, ci);
+                            nd += 1;
+                        }
                     }
                 }
-                if n > 0 {
-                    pass.execute_bundles(stack[..n].iter().flatten().copied());
+                if nb > 0 {
+                    bundled[..nb].sort_by(|a, b| b.0.total_cmp(&a.0));
+                    pass.execute_bundles(bundled[..nb].iter().filter_map(|(_, b)| *b));
+                }
+                if nd > 0 {
+                    direct[..nd].sort_by(|a, b| b.0.total_cmp(&a.0));
+                    let mut idxs = [0usize; 64];
+                    for (k, &(_, ci)) in direct[..nd].iter().enumerate() {
+                        idxs[k] = ci;
+                    }
+                    drawn += self.record_depth_chunks_direct(pass, offsets, &idxs[..nd], Some(clip), subset);
                 }
             } else {
-                let mut list: Vec<&wgpu::RenderBundle> = Vec::with_capacity(self.chunks.len());
-                for c in &self.chunks {
-                    if crate::map_shadows::box_in_clip(&c.bounds, clip) {
-                        list.push(&c.bundle);
-                        drawn += c.draws;
+                let mut bundled: Vec<(f32, &wgpu::RenderBundle)> = Vec::with_capacity(self.chunks.len());
+                let mut direct: Vec<(f32, usize)> = Vec::new();
+                for (ci, c) in self.chunks.iter().enumerate() {
+                    let meta = Self::chunk_depth_meta(c);
+                    match classify_depth_chunk(&meta, clip, subset) {
+                        ChunkDepthAction::Empty | ChunkDepthAction::Culled => {}
+                        ChunkDepthAction::Bundle(kind, count, depth_key) => {
+                            if let Some(b) = Self::chunk_depth_bundle(c, kind) {
+                                bundled.push((depth_key, b));
+                                drawn += count;
+                            } else {
+                                direct.push((depth_key, ci));
+                            }
+                        }
+                        ChunkDepthAction::Direct(depth_key) => {
+                            direct.push((depth_key, ci));
+                        }
                     }
                 }
-                if !list.is_empty() {
-                    pass.execute_bundles(list);
+                if !bundled.is_empty() {
+                    bundled.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    pass.execute_bundles(bundled.into_iter().map(|(_, b)| b));
+                }
+                if !direct.is_empty() {
+                    direct.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    let idxs: Vec<usize> = direct.into_iter().map(|(_, ci)| ci).collect();
+                    drawn += self.record_depth_chunks_direct(pass, offsets, &idxs, Some(clip), subset);
                 }
             }
             return drawn;
         }
-        self.record(pass, offsets);
-        self.draws.len()
+        self.record_depth_subset(pass, offsets, subset)
     }
+
     /// The window's draws depth only (prepass pipelines), in a pass without colour
     /// attachments. No-op when the prepass is off.
     pub fn record_depth(&self, pass: &mut wgpu::RenderPass<'_>, offsets: &[u32]) {
-        if self.hidden.is_empty() && !self.chunks.is_empty() {
-            let mut list: Vec<&wgpu::RenderBundle> = Vec::with_capacity(self.chunks.len());
-            for c in &self.chunks {
-                if let Some(b) = &c.depth_bundle {
-                    list.push(b);
-                }
-            }
-            if !list.is_empty() {
-                pass.execute_bundles(list);
-            }
-            return;
-        }
-        if let Some(b) = self.depth_bundle.as_ref().filter(|_| self.hidden.is_empty()) {
-            pass.execute_bundles(std::iter::once(b));
-            return;
-        }
-        self.record_depth_filtered(pass, offsets, |_| true);
+        let _ = self.record_depth_subset(pass, offsets, DepthSubset::All);
     }
-    /// Batch 16A + loadperf: depth prepass of List-0 (non-floor) draws with spatial chunk frustum culling when no floor models exist in this window.
+    /// Depth prepass of List-0 (non-floor) draws with spatial chunk frustum culling,
+    /// front-to-back chunk ordering, and cached per-chunk depth bundles even when floor models
+    /// or hidden roofs exist in the window.
     pub fn record_depth_non_floor_culled(&self, pass: &mut wgpu::RenderPass<'_>, offsets: &[u32], clip: &[f32; 16]) {
-        if self.floor_models.is_empty() {
-            let _ = self.record_depth_culled(pass, offsets, clip);
-            return;
-        }
-        self.record_depth_filtered(pass, offsets, |m| !self.floor_models.contains(&m));
+        let _ = self.record_depth_subset_culled(pass, offsets, clip, DepthSubset::NonFloor);
     }
-    /// Batch 16A: depth prepass of List-0 (non-floor) draws only.
+    /// Depth prepass of List-0 (non-floor) draws only.
     pub fn record_depth_non_floor(&self, pass: &mut wgpu::RenderPass<'_>, offsets: &[u32]) {
-        if self.floor_models.is_empty() {
-            self.record_depth(pass, offsets);
-            return;
-        }
-        self.record_depth_filtered(pass, offsets, |m| !self.floor_models.contains(&m));
+        let _ = self.record_depth_subset(pass, offsets, DepthSubset::NonFloor);
     }
-    /// Batch 16A: depth prepass of List-2 (floor) draws only.
+    /// Depth prepass of List-2 (floor) draws only, reusing cached floor depth bundles.
     pub fn record_depth_floor(&self, pass: &mut wgpu::RenderPass<'_>, offsets: &[u32]) {
-        if self.floor_models.is_empty() {
-            return;
-        }
-        self.record_depth_filtered(pass, offsets, |m| self.floor_models.contains(&m));
+        let _ = self.record_depth_subset(pass, offsets, DepthSubset::Floor);
     }
-    fn record_depth_filtered(&self, pass: &mut wgpu::RenderPass<'_>, offsets: &[u32], keep: impl Fn(usize) -> bool) {
-        let Some(p) = &self.depth else { return };
+    /// Depth prepass of List-2 (floor) draws with spatial chunk frustum culling and cached floor bundles.
+    pub fn record_depth_floor_culled(&self, pass: &mut wgpu::RenderPass<'_>, offsets: &[u32], clip: &[f32; 16]) -> usize {
+        self.record_depth_subset_culled(pass, offsets, clip, DepthSubset::Floor)
+    }
+    fn record_depth_filtered(&self, pass: &mut wgpu::RenderPass<'_>, offsets: &[u32], keep: impl Fn(usize) -> bool) -> usize {
+        let Some(p) = &self.depth else { return 0 };
+        let prez_group0 = std_prez_group0_on();
+        let mut drawn = 0usize;
         pass.set_pipeline(&p[0]);
         let mut mirrored = false;
         for d in self.draws.iter().filter(|d| !self.hidden.contains(&d.mesh) && keep(d.mesh)) {
@@ -2556,16 +3133,87 @@ impl StandardWindow {
             }
             let o = self.group_offset(d, offsets);
             pass.set_bind_group(0, &self.group0, &[d.root0_offset, o]);
-            pass.set_bind_group(1, d.group1.as_ref(), &[o; 4]);
+            if !prez_group0 {
+                pass.set_bind_group(1, d.group1.as_ref(), &[o; 4]);
+            }
             pass.set_vertex_buffer(0, d.vertices.slice(..));
             pass.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..d.count, 0, 0..1);
+            drawn += 1;
         }
+        drawn
     }
-    /// Batch 16A: sets this window's List-2 floor-model draw indices (`mesh`).
+    /// Sets this window's List-2 floor-model draw indices (`mesh`) and caches partitioned
+    /// non-floor/floor depth prepass bundles for affected chunks.
     pub fn set_floor_models(&mut self, floor_models: &std::collections::BTreeSet<usize>) {
-        self.floor_models = self.draws.iter().map(|d| d.mesh).filter(|m| floor_models.contains(m)).collect();
         self.floor_all = floor_models.clone();
+        let own_floor: std::collections::BTreeSet<usize> = self
+            .draws
+            .iter()
+            .map(|d| d.mesh)
+            .filter(|m| floor_models.contains(m))
+            .collect();
+        if self.floor_models == own_floor {
+            return;
+        }
+        self.floor_models = own_floor;
+        let can_bundle = self.own.is_some() && self.depth.is_some();
+        if !self.chunks.is_empty() {
+            for c in &mut self.chunks {
+                let has_floor = !self.floor_models.is_empty()
+                    && c.members.iter().any(|&di| self.floor_models.contains(&self.draws[di].mesh));
+                if !has_floor {
+                    c.has_floor = false;
+                    c.non_floor_depth_bundle = None;
+                    c.floor_depth_bundle = None;
+                    c.non_floor_draws = c.members.len();
+                    c.floor_draws = 0;
+                    continue;
+                }
+                let mut non_floor = Vec::with_capacity(c.members.len());
+                let mut floor = Vec::new();
+                for &di in &c.members {
+                    if self.floor_models.contains(&self.draws[di].mesh) {
+                        floor.push(di);
+                    } else {
+                        non_floor.push(di);
+                    }
+                }
+                c.has_floor = true;
+                c.non_floor_draws = non_floor.len();
+                c.floor_draws = floor.len();
+                if can_bundle {
+                    let depth = self.depth.as_ref().unwrap();
+                    c.non_floor_depth_bundle = (!non_floor.is_empty())
+                        .then(|| build_depth_bundle(&self.gpu.0, depth, &self.group0, &self.draws, &non_floor));
+                    c.floor_depth_bundle = (!floor.is_empty())
+                        .then(|| build_depth_bundle(&self.gpu.0, depth, &self.group0, &self.draws, &floor));
+                } else {
+                    c.non_floor_depth_bundle = None;
+                    c.floor_depth_bundle = None;
+                }
+            }
+            self.non_floor_depth_bundle = None;
+            self.floor_depth_bundle = None;
+        } else if can_bundle && !self.floor_models.is_empty() {
+            let depth = self.depth.as_ref().unwrap();
+            let mut non_floor = Vec::with_capacity(self.draws.len());
+            let mut floor = Vec::new();
+            for (di, d) in self.draws.iter().enumerate() {
+                if self.floor_models.contains(&d.mesh) {
+                    floor.push(di);
+                } else {
+                    non_floor.push(di);
+                }
+            }
+            self.non_floor_depth_bundle = (!non_floor.is_empty())
+                .then(|| build_depth_bundle(&self.gpu.0, depth, &self.group0, &self.draws, &non_floor));
+            self.floor_depth_bundle = (!floor.is_empty())
+                .then(|| build_depth_bundle(&self.gpu.0, depth, &self.group0, &self.draws, &floor));
+        } else {
+            self.non_floor_depth_bundle = None;
+            self.floor_depth_bundle = None;
+        }
     }
     pub fn has_floor_models(&self) -> bool {
         !self.floor_models.is_empty()
@@ -2588,12 +3236,25 @@ impl StandardWindow {
     }
     /// The packet draws to leave out (a fading roof). Returns whether it changed.
     pub fn set_hidden(&mut self, hidden: &std::collections::BTreeSet<usize>) -> bool {
-        // Only this window's own draws (the set also names the packet's AlphaThreshold draws).
-        let own: std::collections::BTreeSet<usize> = self.draws.iter().map(|d| d.mesh).filter(|m| hidden.contains(m)).collect();
-        if self.hidden == own {
+        if hidden.is_empty() && self.hidden.is_empty() {
             return false;
         }
+        // Only this window's own draws (the set also names the packet's AlphaThreshold draws).
+        let unchanged = self.hidden.iter().all(|m| hidden.contains(m))
+            && !self.draws.iter().any(|d| hidden.contains(&d.mesh) && !self.hidden.contains(&d.mesh));
+        if unchanged {
+            return false;
+        }
+        let own: std::collections::BTreeSet<usize> = if hidden.is_empty() {
+            Default::default()
+        } else {
+            self.draws.iter().map(|d| d.mesh).filter(|m| hidden.contains(m)).collect()
+        };
         self.hidden = own;
+        for c in &mut self.chunks {
+            c.has_hidden = !self.hidden.is_empty()
+                && c.members.iter().any(|&di| self.hidden.contains(&self.draws[di].mesh));
+        }
         true
     }
     pub fn hidden(&self) -> &std::collections::BTreeSet<usize> {
@@ -2601,6 +3262,9 @@ impl StandardWindow {
     }
     /// Draws rendered semi-transparent after actors (`mesh -> alpha`).
     pub fn set_transparent(&mut self, alphas: &BTreeMap<usize, f32>) -> bool {
+        if alphas.is_empty() && self.transparent.is_empty() {
+            return false;
+        }
         let own: BTreeMap<usize, f32> = self.draws.iter()
             .filter_map(|d| alphas.get(&d.mesh).map(|&a| (d.mesh, a)))
             .collect();
@@ -2647,51 +3311,16 @@ impl StandardWindow {
             pass.draw_indexed(0..d.count, 0, 0..1);
         }
     }
-    /// [`Self::record_depth`] frustum-culling spatial 48u chunks against `clip` (`view * projection`).
+    /// [`Self::record_depth`] frustum-culling spatial chunks against `clip` (`view * projection`)
+    /// with front-to-back chunk ordering and per-chunk hidden-roof fallback.
     pub fn record_depth_culled(&self, pass: &mut wgpu::RenderPass<'_>, offsets: &[u32], clip: &[f32; 16]) -> usize {
-        if std_chunk_cull_on() && self.hidden.is_empty() && !self.chunks.is_empty() {
-            if let Some(wb) = &self.window_bounds
-                && !crate::map_shadows::box_in_clip(wb, clip)
-            {
-                return 0;
-            }
-            let mut drawn = 0usize;
-            if self.chunks.len() <= 64 {
-                let mut stack: [Option<&wgpu::RenderBundle>; 64] = [None; 64];
-                let mut n = 0usize;
-                for c in &self.chunks {
-                    if let Some(b) = &c.depth_bundle
-                        && crate::map_shadows::box_in_clip(&c.bounds, clip)
-                    {
-                        stack[n] = Some(b);
-                        n += 1;
-                        drawn += c.draws;
-                    }
-                }
-                if n > 0 {
-                    pass.execute_bundles(stack[..n].iter().flatten().copied());
-                }
-            } else {
-                let mut list: Vec<&wgpu::RenderBundle> = Vec::with_capacity(self.chunks.len());
-                for c in &self.chunks {
-                    if let Some(b) = &c.depth_bundle
-                        && crate::map_shadows::box_in_clip(&c.bounds, clip)
-                    {
-                        list.push(b);
-                        drawn += c.draws;
-                    }
-                }
-                if !list.is_empty() {
-                    pass.execute_bundles(list);
-                }
-            }
-            return drawn;
-        }
-        self.record_depth(pass, offsets);
-        self.draws.len()
+        self.record_depth_subset_culled(pass, offsets, clip, DepthSubset::All)
     }
     /// Sets hovered `LitVersion == 1` warp doorway draws (`mesh`) and brighten scalar.
     pub fn set_highlight(&mut self, meshes: &std::collections::BTreeSet<usize>, scalar: f32) -> bool {
+        if meshes.is_empty() && self.highlight.0.is_empty() {
+            return false;
+        }
         let own: std::collections::BTreeSet<usize> = self.draws.iter().map(|d| d.mesh).filter(|m| meshes.contains(m) && !self.hidden.contains(m)).collect();
         let sc = if own.is_empty() { 0.0 } else { scalar.clamp(0.0, 1.5) };
         if self.highlight.0 == own && (self.highlight.1 - sc).abs() < 0.005 {
@@ -2755,14 +3384,19 @@ impl StandardWindow {
     fn write_composer(&self) {
         let Some(c) = &self.composer else { return };
         let per = self.light_masks.as_deref().filter(|_| self.masks_bound);
+        let at = FLAGS_AT - 16 * 1536;
         let mut staged = Vec::with_capacity(c.slots.len() * 1536);
+        let mut slot = [0u8; 1536];
         for &di in &c.slots {
             let i = self.draws[di].model;
-            let mut slot = compose_roots16(std::iter::once((self.facts.models[i].root16.as_slice(), per.and_then(|p| p[i]))), self.decal_bit);
+            slot.copy_from_slice(&self.facts.models[i].root16);
+            let base = u32::from_le_bytes(slot[at..at + 4].try_into().unwrap());
+            let word = draw_flags(base, per.and_then(|p| p[i]), self.decal_bit);
+            slot[at..at + 4].copy_from_slice(&word.to_le_bytes());
             composer_highlight_root16(&mut slot, self.highlight.1);
             staged.extend_from_slice(&slot);
         }
-        self.gpu.1.write_buffer(&c.buffer, 0, &staged);
+        crate::frame_upload::write(&self.gpu.1, &c.buffer, 0, &staged);
     }
     /// Additive depth-EQUAL brighten pass for hovered `LitVersion == 1` warp doorways.
     pub fn record_highlight(&self, pass: &mut wgpu::RenderPass<'_>, offsets: &[u32]) {
@@ -3163,6 +3797,167 @@ mod alpha_threshold_split {
     fn std_group1_dedup_gate() {
         assert_eq!(STD_GROUP1_DEDUP_ENV, "D2R_STD_GROUP1_DEDUP");
         assert!(std_group1_dedup_on());
+    }
+
+    #[test]
+    fn depth_non_floor_culled_preserves_frustum_culling_and_bundles_with_floor_models() {
+        // Identity clip matrix: NDC x,y in [-1, 1], z in [0, 1].
+        // Larger z sorts earlier for reversed-Z front-to-back Hi-Z ordering.
+        let id = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+        let chunks = vec![
+            // Chunk 0: visible, farther (z ~ 0.2), non-floor only -> reuses full depth bundle.
+            DepthChunkMeta {
+                bounds: [[-0.5, -0.5, 0.15], [0.5, 0.5, 0.25]],
+                draws: 5,
+                non_floor_draws: 5,
+                floor_draws: 0,
+                has_hidden: false,
+                has_floor: false,
+                has_depth_bundle: true,
+                has_non_floor_bundle: false,
+                has_floor_bundle: false,
+            },
+            // Chunk 1: visible, closer (z ~ 0.8), mixed floor + non-floor -> uses partitioned bundles.
+            DepthChunkMeta {
+                bounds: [[-0.4, -0.4, 0.75], [0.4, 0.4, 0.85]],
+                draws: 6,
+                non_floor_draws: 4,
+                floor_draws: 2,
+                has_hidden: false,
+                has_floor: true,
+                has_depth_bundle: true,
+                has_non_floor_bundle: true,
+                has_floor_bundle: true,
+            },
+            // Chunk 2: outside clip frustum, mixed floor + non-floor -> frustum-culled.
+            DepthChunkMeta {
+                bounds: [[5.0, -0.5, 0.4], [6.0, 0.5, 0.6]],
+                draws: 8,
+                non_floor_draws: 6,
+                floor_draws: 2,
+                has_hidden: false,
+                has_floor: true,
+                has_depth_bundle: true,
+                has_non_floor_bundle: true,
+                has_floor_bundle: true,
+            },
+            // Chunk 3: visible, middle depth (z ~ 0.5), floor-only -> skipped in non-floor pass.
+            DepthChunkMeta {
+                bounds: [[-0.2, -0.2, 0.45], [0.2, 0.2, 0.55]],
+                draws: 3,
+                non_floor_draws: 0,
+                floor_draws: 3,
+                has_hidden: false,
+                has_floor: true,
+                has_depth_bundle: true,
+                has_non_floor_bundle: false,
+                has_floor_bundle: true,
+            },
+        ];
+        let window_bounds = [[-0.5, -0.5, 0.15], [6.0, 0.5, 0.85]];
+        let non_floor = plan_depth_chunks(Some(&window_bounds), &chunks, &id, DepthSubset::NonFloor);
+        assert_eq!(non_floor.culled_chunks, 1, "off-screen chunk stays culled when floor models exist");
+        assert!(non_floor.direct.is_empty(), "all visible chunks stay bundled without direct fallback");
+        assert_eq!(
+            non_floor.bundled,
+            vec![
+                (1, DepthBundleKind::NonFloor, 4),
+                (0, DepthBundleKind::All, 5),
+            ],
+            "closer mixed chunk executes its non-floor bundle first, then farther non-floor chunk reuses full bundle"
+        );
+
+        let floor = plan_depth_chunks(Some(&window_bounds), &chunks, &id, DepthSubset::Floor);
+        assert_eq!(floor.culled_chunks, 1);
+        assert!(floor.direct.is_empty());
+        assert_eq!(
+            floor.bundled,
+            vec![
+                (1, DepthBundleKind::Floor, 2),
+                (3, DepthBundleKind::Floor, 3),
+            ],
+            "floor pass executes only visible chunks with floor models in front-to-back order"
+        );
+
+        // Whole-window cull rejects all chunks immediately.
+        let off_window = [[10.0, 0.0, 0.2], [12.0, 1.0, 0.8]];
+        let rejected = plan_depth_chunks(Some(&off_window), &chunks, &id, DepthSubset::NonFloor);
+        assert!(rejected.bundled.is_empty() && rejected.direct.is_empty());
+        assert_eq!(rejected.culled_chunks, chunks.len());
+    }
+
+    #[test]
+    fn hidden_roof_filtering_preserves_culling_and_bundles_for_visible_non_roof_chunks() {
+        let id = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+        let window_bounds = [[-0.8, -0.5, 0.1], [8.0, 0.5, 0.9]];
+        let colour_chunks = vec![
+            ([[-0.6, -0.4, 0.2], [-0.2, 0.4, 0.3]], 8usize, false),
+            ([[-0.1, -0.4, 0.6], [0.2, 0.4, 0.7]], 5usize, true),  // visible hidden-roof chunk
+            ([[0.3, -0.4, 0.4], [0.7, 0.4, 0.5]], 12usize, false),
+            ([[5.0, -0.4, 0.3], [7.0, 0.4, 0.5]], 9usize, true),  // off-screen hidden-roof chunk
+        ];
+        let colour = plan_colour_chunks(Some(&window_bounds), &colour_chunks, &id);
+        assert_eq!(colour.culled_chunks, 1, "off-screen roof chunk is culled instead of drawing directly");
+        assert_eq!(colour.bundled, vec![(0, 8), (2, 12)], "visible non-roof chunks remain bundled");
+        assert_eq!(colour.direct, vec![1], "only the visible chunk containing a hidden roof falls back to direct");
+
+        let depth_chunks = vec![
+            DepthChunkMeta {
+                bounds: colour_chunks[0].0,
+                draws: 8,
+                non_floor_draws: 8,
+                floor_draws: 0,
+                has_hidden: false,
+                has_floor: false,
+                has_depth_bundle: true,
+                has_non_floor_bundle: false,
+                has_floor_bundle: false,
+            },
+            DepthChunkMeta {
+                bounds: colour_chunks[1].0,
+                draws: 5,
+                non_floor_draws: 4,
+                floor_draws: 1,
+                has_hidden: true,
+                has_floor: true,
+                has_depth_bundle: true,
+                has_non_floor_bundle: true,
+                has_floor_bundle: true,
+            },
+            DepthChunkMeta {
+                bounds: colour_chunks[2].0,
+                draws: 12,
+                non_floor_draws: 10,
+                floor_draws: 2,
+                has_hidden: false,
+                has_floor: true,
+                has_depth_bundle: true,
+                has_non_floor_bundle: true,
+                has_floor_bundle: true,
+            },
+            DepthChunkMeta {
+                bounds: colour_chunks[3].0,
+                draws: 9,
+                non_floor_draws: 9,
+                floor_draws: 0,
+                has_hidden: true,
+                has_floor: false,
+                has_depth_bundle: true,
+                has_non_floor_bundle: false,
+                has_floor_bundle: false,
+            },
+        ];
+        let depth = plan_depth_chunks(Some(&window_bounds), &depth_chunks, &id, DepthSubset::NonFloor);
+        assert_eq!(depth.culled_chunks, 1);
+        assert_eq!(
+            depth.bundled,
+            vec![
+                (2, DepthBundleKind::NonFloor, 10),
+                (0, DepthBundleKind::All, 8),
+            ],
+            "visible non-roof chunks keep using depth bundles in front-to-back order"
+        );
+        assert_eq!(depth.direct, vec![1], "only the visible hidden-roof chunk uses direct culled depth draws");
     }
 
     #[test]

@@ -52,7 +52,8 @@ use d2r_shader_iridia::{
 use serde::Serialize;
 use std::borrow::Cow;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 fn bad(e: impl ToString) -> Error {
     Error::Invalid(format!("map atmosphere: {}", e.to_string()))
@@ -605,11 +606,15 @@ fn put_u(b: &mut [u8], row: usize, v: [u32; 4]) {
 /// non-volumetric apply permutation reads them. 5.w (unnamed)
 /// and 12.w (mode-2 ground height, writer unresolved) stay 0.
 pub fn cb13(f: &FogRecord, frame_counter: u64, size: (u32, u32)) -> Vec<u8> {
-    cb13_for(f, frame_counter, size, HeightFogMode::Gameplay)
+    cb13_for_array(f, frame_counter, size, HeightFogMode::Gameplay).to_vec()
 }
+#[cfg(test)]
 fn cb13_for(f: &FogRecord, frame_counter: u64, size: (u32, u32), mode: HeightFogMode) -> Vec<u8> {
+    cb13_for_array(f, frame_counter, size, mode).to_vec()
+}
+fn cb13_for_array(f: &FogRecord, frame_counter: u64, size: (u32, u32), mode: HeightFogMode) -> [u8; CB13_BYTES] {
     let f = f.sanitize();
-    let mut b = vec![0u8; CB13_BYTES];
+    let mut b = [0u8; CB13_BYTES];
     put_u(&mut b, 0, QUALITY_ROW0);
     put(
         &mut b,
@@ -716,12 +721,11 @@ fn mul(a: &M4, b: &M4) -> M4 {
     o
 }
 fn inverse(m: &M4) -> Result<M4> {
-    let a: Vec<f64> = m.iter().map(|v| *v as f64).collect();
     let mut inv = [0f64; 16];
     let mut s = [[0f64; 8]; 4];
     for r in 0..4 {
         for c in 0..4 {
-            s[r][c] = a[r * 4 + c];
+            s[r][c] = m[r * 4 + c] as f64;
         }
         s[r][4 + r] = 1.;
     }
@@ -782,7 +786,10 @@ pub fn near_far(projection: &M4) -> Result<(f32, f32)> {
 /// View rows are the original right-handed view (= frame view * reflectZ, the
 /// SourceBank root3+80 convention); projection pairs with it.
 pub fn cb3(view: &M4, projection: &M4, size: (u32, u32)) -> Result<Vec<u8>> {
-    let mut b = vec![0u8; CB3_BYTES];
+    Ok(cb3_array(view, projection, size)?.to_vec())
+}
+fn cb3_array(view: &M4, projection: &M4, size: (u32, u32)) -> Result<[u8; CB3_BYTES]> {
+    let mut b = [0u8; CB3_BYTES];
     let (w, h) = (size.0 as f32, size.1 as f32);
     put(&mut b, 0, [w, h, 1. / w, 1. / h]);
     put(&mut b, 1, [w, h, 1. / w, 1. / h]);
@@ -807,23 +814,31 @@ pub fn cb3(view: &M4, projection: &M4, size: (u32, u32)) -> Result<Vec<u8>> {
     Ok(b)
 }
 /// CB10 frame block rows read by the apply plus the exposure scalar row:
-/// [0].x = 0.18/((2^EV*10)/65) (886 path), [53] = (f-n, 1/(f-n), n, 0).
+/// [0].x = 0.18/((2^EV*10)/65), [53] = (f-n, 1/(f-n), n, 0).
 /// [47] (x/y renderer bytes, zw height-map origin) stays 0: UNRESOLVED and inert
 /// with the cleared height-map stand-in.
 pub fn cb10(exposure: f32, projection: &M4) -> Result<Vec<u8>> {
-    Ok(cb10_depth_range(exposure, near_far(projection)?))
+    Ok(cb10_depth_range_array(exposure, near_far(projection)?).to_vec())
 }
 
-fn cb10_depth_range(exposure: f32, (n, f): (f32, f32)) -> Vec<u8> {
-    let mut b = vec![0u8; CB10_BYTES];
+fn cb10_depth_range_array(exposure: f32, (n, f): (f32, f32)) -> [u8; CB10_BYTES] {
+    let mut b = [0u8; CB10_BYTES];
     put(&mut b, 0, [exposure, 0., 0., 0.]);
     put(&mut b, 53, [f - n, 1. / (f - n), n, 0.]);
     b
 }
 /// CB0 row0.y = level gate (HYP: the per-frame CB0 stays bound). Same value as the terrain stand-in (0); only reaches height fog.
 pub fn cb0(level_gate: f32) -> Vec<u8> {
-    let mut b = vec![0u8; CB0_BYTES];
+    cb0_array(level_gate).to_vec()
+}
+fn cb0_array(level_gate: f32) -> [u8; CB0_BYTES] {
+    let mut b = [0u8; CB0_BYTES];
     put(&mut b, 0, [0., level_gate, 0., 0.]);
+    b
+}
+fn transport_bytes(p22: f32, p32: f32, near: f32, far: f32) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    put(&mut b, 0, [p22, p32, near, far]);
     b
 }
 
@@ -862,6 +877,79 @@ pub struct AtmosphereFrame {
     pub height_extinction: f32,
 }
 
+/// Tracks ping-pong depth layer ownership (`0` / `1`) across frames so downstream temporal AA
+/// reads the current and previous linear depth layers directly without a full-resolution copy.
+#[derive(Debug)]
+pub(crate) struct DepthSlotTracker {
+    next_write: AtomicU8,
+    last_written: AtomicU8,
+}
+
+impl DepthSlotTracker {
+    pub(crate) const fn new() -> Self {
+        Self {
+            next_write: AtomicU8::new(0),
+            last_written: AtomicU8::new(0),
+        }
+    }
+
+    pub(crate) fn advance_write(&self) -> usize {
+        let slot = self.next_write.fetch_xor(1, Ordering::AcqRel) & 1;
+        self.last_written.store(slot, Ordering::Release);
+        slot as usize
+    }
+
+    pub(crate) fn current_slot(&self) -> usize {
+        (self.last_written.load(Ordering::Acquire) & 1) as usize
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_and_previous(&self) -> (usize, usize) {
+        let cur = self.current_slot();
+        (cur, cur ^ 1)
+    }
+}
+
+pub(crate) struct DepthParity {
+    texture: wgpu::Texture,
+    slots: DepthSlotTracker,
+}
+
+impl DepthParity {
+    fn new(texture: wgpu::Texture) -> Self {
+        Self { texture, slots: DepthSlotTracker::new() }
+    }
+
+    fn advance_write(&self) -> usize {
+        self.slots.advance_write()
+    }
+
+    pub(crate) fn current_slot(&self) -> usize {
+        self.slots.current_slot()
+    }
+}
+
+static DEPTH_PARITIES: Mutex<Vec<Weak<DepthParity>>> = Mutex::new(Vec::new());
+
+fn register_depth_parity(parity: &Arc<DepthParity>) {
+    let mut list = DEPTH_PARITIES.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|w| w.strong_count() > 0);
+    list.push(Arc::downgrade(parity));
+}
+
+pub(crate) fn lookup_depth_parity(texture: &wgpu::Texture) -> Option<Arc<DepthParity>> {
+    let mut list = DEPTH_PARITIES.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|w| w.strong_count() > 0);
+    list.iter()
+        .filter_map(|w| w.upgrade())
+        .find(|entry| entry.texture == *texture)
+}
+
+fn overwrite_load_op() -> wgpu::LoadOp<wgpu::Color> {
+    // SAFETY: full-screen triangle draws cover every target pixel with blending disabled.
+    wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() })
+}
+
 pub struct MapAtmosphere {
     mode: HeightFogMode,
     pipelines: Vec<(u32, wgpu::RenderPipeline)>,
@@ -869,20 +957,31 @@ pub struct MapAtmosphere {
     transport_group: wgpu::BindGroup,
     transport_buffer: wgpu::Buffer,
     vertex_group: wgpu::BindGroup,
-    pixel_group: wgpu::BindGroup,
+    pixel_layout: wgpu::BindGroupLayout,
+    pixel_groups: [wgpu::BindGroup; 2],
+    external_pixel_cache: Mutex<Option<(wgpu::TextureView, wgpu::BindGroup)>>,
     cb3: wgpu::Buffer,
     cb0: wgpu::Buffer,
     cb10: wgpu::Buffer,
     cb13: wgpu::Buffer,
     quad: wgpu::Buffer,
     pub linear_depth: wgpu::Texture,
-    linear_depth_view: wgpu::TextureView,
+    linear_depth_views: [wgpu::TextureView; 2],
+    depth_parity: Option<Arc<DepthParity>>,
     _heightmap: Option<wgpu::Texture>,
+    heightmap_view: Option<wgpu::TextureView>,
     _attenuation: wgpu::Texture,
+    attenuation_view: wgpu::TextureView,
+    s1: wgpu::Sampler,
+    s3: wgpu::Sampler,
+    last_transport: Option<[u8; 16]>,
+    last_cb3_key: Option<([u32; 16], [u32; 16])>,
+    last_cb10_key: Option<[u32; 3]>,
+    last_cb13: Option<[u8; CB13_BYTES]>,
     current: Option<AtmosphereFrame>,
     pub size: (u32, u32),
     pub receipt: serde_json::Value,
-    /// B10b site 10: frames whose blended fog record had fogDensity > 0, drawn without the
+    /// Frames whose blended fog record had fogDensity > 0, drawn without the
     /// volumetric term (UNRESOLVED; one console line at the first such frame).
     pub volumetric_unhosted_frames: u64,
 }
@@ -1138,20 +1237,39 @@ impl MapAtmosphere {
                 view_formats: &[],
             })
         };
-        let linear_depth = crate::rt_pool::texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("896 t11 normalized linear depth (HOST)"),
-                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        let depth_pingpong = crate::map_smaa::pingpong_on();
+        let linear_depth = if depth_pingpong {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("atmosphere t11 normalized linear depth ping-pong pair"),
+                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 2 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::R32Float,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
-            },
-            crate::rt_pool::Class::LinearDepth,
-        );
+            })
+        } else {
+            crate::rt_pool::texture(
+                device,
+                &wgpu::TextureDescriptor {
+                    label: Some("atmosphere t11 normalized linear depth"),
+                    size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R32Float,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                },
+                crate::rt_pool::Class::LinearDepth,
+            )
+        };
+        let depth_parity = depth_pingpong.then(|| {
+            let parity = Arc::new(DepthParity::new(linear_depth.clone()));
+            register_depth_parity(&parity);
+            parity
+        });
         // t41 stand-in: original extent, every texel the clear value 1.0 ("no ground").
         let heightmap = (mode == HeightFogMode::Gameplay).then(|| {
             let heightmap = make(
@@ -1205,9 +1323,14 @@ impl MapAtmosphere {
                 mapped_at_creation: false,
             })
         };
+        let cb0_zero = cb0_array(0.);
         let (cb3b, cb0b, cb10b, cb13b) = (
             buffer("896 CB3 camera block", CB3_BYTES),
-            buffer("896 CB0", CB0_BYTES),
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("896 CB0"),
+                contents: &cb0_zero,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            }),
             buffer("896 CB10 frame rows", CB10_BYTES),
             buffer("896 CB13 atmosphere", CB13_BYTES),
         );
@@ -1245,7 +1368,19 @@ impl MapAtmosphere {
             wgpu::MipmapFilterMode::Nearest,
         );
         let view = |t: &wgpu::Texture| t.create_view(&Default::default());
-        let linear_depth_view = view(&linear_depth);
+        let linear_depth_views = if depth_pingpong {
+            [0u32, 1].map(|layer| {
+                linear_depth.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: layer,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+            })
+        } else {
+            let single = view(&linear_depth);
+            [single.clone(), single]
+        };
         let hv = heightmap.as_ref().map(view);
         let av = view(&attenuation);
         let vertex_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1256,47 +1391,55 @@ impl MapAtmosphere {
                 resource: cb3b.as_entire_binding(),
             }],
         });
-        let mut pixel_entries = vec![
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: cb0b.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 10,
-                resource: cb10b.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 13,
-                resource: cb13b.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 43,
-                resource: wgpu::BindingResource::TextureView(&linear_depth_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 76,
-                resource: wgpu::BindingResource::TextureView(&av),
-            },
-            wgpu::BindGroupEntry {
-                binding: 65,
-                resource: wgpu::BindingResource::Sampler(&s1),
-            },
-            wgpu::BindGroupEntry {
-                binding: 67,
-                resource: wgpu::BindingResource::Sampler(&s3),
-            },
-        ];
-        if let Some(hv) = &hv {
-            pixel_entries.push(wgpu::BindGroupEntry {
-                binding: 73,
-                resource: wgpu::BindingResource::TextureView(hv),
-            });
-        }
-        let pixel_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("896 apply PS bindings"),
-            layout: &pixel_layout,
-            entries: &pixel_entries,
-        });
+        let make_pixel_group = |depth_view: &wgpu::TextureView| {
+            let mut pixel_entries = vec![
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: cb0b.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: cb10b.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: cb13b.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 43,
+                    resource: wgpu::BindingResource::TextureView(depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 76,
+                    resource: wgpu::BindingResource::TextureView(&av),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 65,
+                    resource: wgpu::BindingResource::Sampler(&s1),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 67,
+                    resource: wgpu::BindingResource::Sampler(&s3),
+                },
+            ];
+            if let Some(hv) = &hv {
+                pixel_entries.push(wgpu::BindGroupEntry {
+                    binding: 73,
+                    resource: wgpu::BindingResource::TextureView(hv),
+                });
+            }
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("896 apply PS bindings"),
+                layout: &pixel_layout,
+                entries: &pixel_entries,
+            })
+        };
+        let pixel_groups = if depth_pingpong {
+            [make_pixel_group(&linear_depth_views[0]), make_pixel_group(&linear_depth_views[1])]
+        } else {
+            let single = make_pixel_group(&linear_depth_views[0]);
+            [single.clone(), single]
+        };
         if let Some(e) = crate::map_display::block(scope.pop()) {
             return Err(bad(format!("atmosphere shader/pipeline validation: {e}")));
         }
@@ -1332,16 +1475,27 @@ impl MapAtmosphere {
             transport_group,
             transport_buffer,
             vertex_group,
-            pixel_group,
+            pixel_layout,
+            pixel_groups,
+            external_pixel_cache: Mutex::new(None),
             cb3: cb3b,
             cb0: cb0b,
             cb10: cb10b,
             cb13: cb13b,
             quad,
             linear_depth,
-            linear_depth_view,
+            linear_depth_views,
+            depth_parity,
             _heightmap: heightmap,
+            heightmap_view: hv,
             _attenuation: attenuation,
+            attenuation_view: av,
+            s1,
+            s3,
+            last_transport: None,
+            last_cb3_key: None,
+            last_cb10_key: None,
+            last_cb13: None,
             current: None,
             size,
             receipt,
@@ -1369,24 +1523,35 @@ impl MapAtmosphere {
         exposure: f32, frame_counter: u64, (n, f): (f32, f32),
     ) -> Result<&AtmosphereFrame> {
         need(n.is_finite() && f.is_finite() && n >= 0. && f > n, "valid atmosphere depth range")?;
-        // B10b site 10: never refuse a volumetric record mid-session; draw it without
-        // the volumetric term (UNRESOLVED), counted, one line at the first frame.
+        // Never refuse a volumetric record mid-session; draw it without the volumetric term
+        // (UNRESOLVED), counted, one line at the first frame.
         let permutation = self.mode.permutation(fog.depth_fog_density > 0.);
         if fog.volumetric() {
-            self.volumetric_unhosted_frames += 1; // the host prints the episode line (906: refusals_b10b)
+            self.volumetric_unhosted_frames += 1;
         }
-        crate::frame_upload::write(queue,
-            &self.transport_buffer,
-            0,
-            &[projection[10], projection[14], n, f]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<_>>(),
-        );
-        crate::frame_upload::write(queue, &self.cb3, 0, &cb3(view, projection, self.size)?);
-        crate::frame_upload::write(queue, &self.cb0, 0, &cb0(0.));
-        crate::frame_upload::write(queue, &self.cb10, 0, &cb10_depth_range(exposure, (n, f)));
-        crate::frame_upload::write(queue, &self.cb13, 0, &cb13_for(fog, frame_counter, self.size, self.mode));
+        let transport = transport_bytes(projection[10], projection[14], n, f);
+        if self.last_transport != Some(transport) {
+            crate::frame_upload::write(queue, &self.transport_buffer, 0, &transport);
+            self.last_transport = Some(transport);
+        }
+        let cb3_key = (view.map(f32::to_bits), projection.map(f32::to_bits));
+        if self.last_cb3_key != Some(cb3_key) {
+            let bytes = cb3_array(view, projection, self.size)?;
+            crate::frame_upload::write(queue, &self.cb3, 0, &bytes);
+            self.last_cb3_key = Some(cb3_key);
+        }
+        // CB0 is pre-initialized to zero and stays constant across frames.
+        let cb10_key = [exposure.to_bits(), n.to_bits(), f.to_bits()];
+        if self.last_cb10_key != Some(cb10_key) {
+            let bytes = cb10_depth_range_array(exposure, (n, f));
+            crate::frame_upload::write(queue, &self.cb10, 0, &bytes);
+            self.last_cb10_key = Some(cb10_key);
+        }
+        let cb13_bytes = cb13_for_array(fog, frame_counter, self.size, self.mode);
+        if self.last_cb13.as_ref() != Some(&cb13_bytes) {
+            crate::frame_upload::write(queue, &self.cb13, 0, &cb13_bytes);
+            self.last_cb13 = Some(cb13_bytes);
+        }
         self.current = Some(AtmosphereFrame {
             permutation,
             fog: *fog,
@@ -1399,43 +1564,74 @@ impl MapAtmosphere {
     pub fn current(&self) -> Option<&AtmosphereFrame> {
         self.current.as_ref()
     }
-    /// Records the HOST depth transport and the original apply draw into
-    /// `target` (the bloomed scene the tonemap reads). Requires `update`.
-    pub fn encode(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-    ) -> Result<()> {
+    /// View of the most recently written normalized linear depth layer.
+    pub fn linear_depth_view(&self) -> &wgpu::TextureView {
+        let slot = self.depth_parity.as_ref().map_or(0, |p| p.current_slot());
+        &self.linear_depth_views[slot]
+    }
+    fn current_pipeline(&self) -> Result<&wgpu::RenderPipeline> {
         let perm = self
             .current
             .as_ref()
             .ok_or_else(|| bad("update() before encode"))?
             .permutation;
-        let pipeline = &self
+        Ok(&self
             .pipelines
             .iter()
             .find(|(p, _)| *p == perm)
             .ok_or_else(|| bad(format!("permutation {perm} not hosted")))?
-            .1;
-        {
-            let colors = [Some(wgpu::RenderPassColorAttachment {
-                view: &self.linear_depth_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
-                    store: wgpu::StoreOp::Store,
-                },
-            })];
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("896 HOST linear depth"),
-                color_attachments: &colors,
-                ..Default::default()
+            .1)
+    }
+    fn build_pixel_group(&self, device: &wgpu::Device, depth_view: &wgpu::TextureView) -> wgpu::BindGroup {
+        let mut pixel_entries = vec![
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: self.cb0.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: self.cb10.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 13,
+                resource: self.cb13.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 43,
+                resource: wgpu::BindingResource::TextureView(depth_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 76,
+                resource: wgpu::BindingResource::TextureView(&self.attenuation_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 65,
+                resource: wgpu::BindingResource::Sampler(&self.s1),
+            },
+            wgpu::BindGroupEntry {
+                binding: 67,
+                resource: wgpu::BindingResource::Sampler(&self.s3),
+            },
+        ];
+        if let Some(hv) = &self.heightmap_view {
+            pixel_entries.push(wgpu::BindGroupEntry {
+                binding: 73,
+                resource: wgpu::BindingResource::TextureView(hv),
             });
-            pass.set_pipeline(&self.transport);
-            pass.set_bind_group(0, &self.transport_group, &[]);
-            pass.draw(0..3, 0..1);
         }
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("atmosphere apply external linear depth bindings"),
+            layout: &self.pixel_layout,
+            entries: &pixel_entries,
+        })
+    }
+    fn encode_apply_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        pipeline: &wgpu::RenderPipeline,
+        pixel_group: &wgpu::BindGroup,
+    ) {
         let colors = [Some(wgpu::RenderPassColorAttachment {
             view: target,
             depth_slice: None,
@@ -1452,11 +1648,64 @@ impl MapAtmosphere {
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.vertex_group, &[]);
-        pass.set_bind_group(1, &self.pixel_group, &[]);
+        pass.set_bind_group(1, pixel_group, &[]);
         pass.set_vertex_buffer(0, self.quad.slice(..));
         pass.set_viewport(0., 0., self.size.0 as f32, self.size.1 as f32, 0., 1.);
         pass.set_scissor_rect(0, 0, self.size.0, self.size.1);
         pass.draw(0..6, 0..1);
+    }
+    /// Records the HOST depth transport and the original apply draw into
+    /// `target` (the bloomed scene the tonemap reads). Requires `update`.
+    pub fn encode(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+    ) -> Result<()> {
+        let pipeline = self.current_pipeline()?;
+        let slot = self.depth_parity.as_ref().map_or(0, |p| p.advance_write());
+        {
+            let colors = [Some(wgpu::RenderPassColorAttachment {
+                view: &self.linear_depth_views[slot],
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: overwrite_load_op(),
+                    store: wgpu::StoreOp::Store,
+                },
+            })];
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("896 HOST linear depth"),
+                color_attachments: &colors,
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.transport);
+            pass.set_bind_group(0, &self.transport_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.encode_apply_pass(encoder, target, pipeline, &self.pixel_groups[slot]);
+        Ok(())
+    }
+    /// Records the original apply draw into `target`, reusing `external_linear_depth` when
+    /// provided so the redundant depth linearization pass is skipped.
+    pub fn encode_with_linear_depth(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        external_linear_depth: Option<&wgpu::TextureView>,
+    ) -> Result<()> {
+        let Some(ext_view) = external_linear_depth else {
+            return self.encode(encoder, target);
+        };
+        let pipeline = self.current_pipeline()?;
+        let mut cache = self.external_pixel_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let hit = cache.as_ref().is_some_and(|(v, _)| v == ext_view);
+        if !hit {
+            let group = self.build_pixel_group(device, ext_view);
+            *cache = Some((ext_view.clone(), group));
+        }
+        let pixel_group = &cache.as_ref().expect("external pixel group cached above").1;
+        self.encode_apply_pass(encoder, target, pipeline, pixel_group);
         Ok(())
     }
 }
@@ -1863,5 +2112,48 @@ mod tests {
             assert!(!declares_float_controls2(spirv_words(&pair.fragment).unwrap()));
         }
         println!("{}", serde_json::to_string_pretty(&menu.receipt).unwrap());
+    }
+
+    #[test]
+    fn depth_slot_tracker_alternates_and_preserves_previous_layer() {
+        let tracker = DepthSlotTracker::new();
+        assert_eq!(tracker.current_and_previous(), (0, 1));
+        assert_eq!(tracker.advance_write(), 0);
+        assert_eq!(tracker.current_and_previous(), (0, 1));
+        assert_eq!(tracker.advance_write(), 1);
+        assert_eq!(tracker.current_and_previous(), (1, 0));
+        assert_eq!(tracker.advance_write(), 0);
+        assert_eq!(tracker.current_and_previous(), (0, 1));
+        // Without another write, readers keep observing the same (current, previous) pair.
+        assert_eq!(tracker.current_and_previous(), (0, 1));
+    }
+
+    #[test]
+    fn stack_constant_builders_match_public_buffers() {
+        let view: M4 = [
+            1., 0., 0., 0.,
+            0., 1., 0., 0.,
+            0., 0., 1., 0.,
+            0., 0., 900., 1.,
+        ];
+        let mut proj = [0f32; 16];
+        proj[0] = 1.08055;
+        proj[5] = 1.92098;
+        proj[10] = 1.001;
+        proj[11] = 1.0;
+        proj[14] = -1.001;
+        let fog = day();
+
+        assert_eq!(cb0_array(0.).as_slice(), cb0(0.).as_slice());
+        assert!(cb0_array(0.).iter().all(|&b| b == 0));
+        assert_eq!(cb3_array(&view, &proj, (1920, 1080)).unwrap().as_slice(), cb3(&view, &proj, (1920, 1080)).unwrap().as_slice());
+        let nf = near_far(&proj).unwrap();
+        assert_eq!(cb10_depth_range_array(0.073125, nf).as_slice(), cb10(0.073125, &proj).unwrap().as_slice());
+        assert_eq!(cb13_for_array(&fog, 17, (1920, 1080), HeightFogMode::Gameplay).as_slice(), cb13(&fog, 17, (1920, 1080)).as_slice());
+        let tb = transport_bytes(proj[10], proj[14], nf.0, nf.1);
+        assert_eq!(f32::from_le_bytes(tb[0..4].try_into().unwrap()), proj[10]);
+        assert_eq!(f32::from_le_bytes(tb[4..8].try_into().unwrap()), proj[14]);
+        assert_eq!(f32::from_le_bytes(tb[8..12].try_into().unwrap()), nf.0);
+        assert_eq!(f32::from_le_bytes(tb[12..16].try_into().unwrap()), nf.1);
     }
 }

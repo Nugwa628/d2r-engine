@@ -183,6 +183,438 @@ fn convert_fast_for(v: Option<&str>) -> bool {
     !v.is_some_and(|s| s.trim() == "0")
 }
 
+/// Pre-resolved source for one renderer input of a [`RecordPackPlan`].
+#[derive(Clone, Copy, Debug)]
+enum PackInputSource {
+    Slot(u16),
+    Const([u32; 4]),
+    IdentitySelfId { semantic: u32 },
+    IdentityOptional { semantic: u32 },
+    Unresolved,
+}
+impl PackInputSource {
+    #[inline]
+    fn resolve(
+        self,
+        ext: &[d2r_particles::pvm::vm::Rv],
+        identity: Option<(u64, u64)>,
+        self_id: u64,
+        parent_self_id: u64,
+    ) -> Option<[u32; 4]> {
+        match self {
+            PackInputSource::Slot(s) => ext.get(s as usize).map(|rv| rv.l),
+            PackInputSource::Const(k) => Some(k),
+            PackInputSource::IdentitySelfId { semantic } => {
+                let id = if let Some((s, pa)) = identity {
+                    if semantic == 9 { s } else { pa }
+                } else if semantic == 9 {
+                    self_id
+                } else {
+                    parent_self_id
+                };
+                Some([id as u32, (id >> 32) as u32, 0, 0])
+            }
+            PackInputSource::IdentityOptional { semantic } => {
+                let (s, pa) = identity?;
+                let id = if semantic == 9 { s } else { pa };
+                Some([id as u32, (id >> 32) as u32, 0, 0])
+            }
+            PackInputSource::Unresolved => None,
+        }
+    }
+    #[inline]
+    fn words_or_zero(
+        self,
+        ext: &[d2r_particles::pvm::vm::Rv],
+        identity: Option<(u64, u64)>,
+        self_id: u64,
+        parent_self_id: u64,
+    ) -> [u32; 4] {
+        self.resolve(ext, identity, self_id, parent_self_id).unwrap_or([0; 4])
+    }
+}
+
+/// One dynamically-bound material field written into `sample[48..304]`.
+#[derive(Clone, Copy, Debug)]
+struct BoundRawField {
+    off: u16,
+    count: u8,
+    src: PackInputSource,
+    clamp_1e6: bool,
+}
+
+/// Precompiled per-record packaging plan built once at effect load from `ConversionConfig` and
+/// `LayerPlan`, eliminating per-particle `Vec<InputRow>`, linear field-name scans, and temporary
+/// sample/sidecar allocations while preserving byte-identical `convert_rows` output.
+#[derive(Clone, Debug)]
+pub(super) struct RecordPackPlan {
+    pub(super) layer_ext_count: usize,
+    has_any: bool,
+    has_always_unresolved: bool,
+    needs_source_identity: bool,
+    sem2_sources: Vec<PackInputSource>,
+    sem: [Option<PackInputSource>; 16],
+    raw_template: [u8; 256],
+    bound_fields: Vec<BoundRawField>,
+    atlas_id: Option<PackInputSource>,
+    disp_uv: Option<PackInputSource>,
+    disp_dist: Option<PackInputSource>,
+    db_color: Option<PackInputSource>,
+    db_fade: Option<PackInputSource>,
+}
+
+fn uber_field_default(name: &str) -> [f64; 4] {
+    if name.contains("UVScale") {
+        [1., 1., 0., 0.]
+    } else if matches!(name, "Color.Color" | "Blend.BaseContribution" | "MonsterFade.Fade" | "Exposure.ExposureMultiplier") {
+        [1.; 4]
+    } else {
+        [0.; 4]
+    }
+}
+
+impl RecordPackPlan {
+    pub(super) fn compile(
+        c: &ConversionConfig,
+        plan: &d2r_particles::pvm::capture::LayerPlan,
+        layer_ext_count: usize,
+        selfid: bool,
+    ) -> Self {
+        let mut has_any = false;
+        let mut has_always_unresolved = false;
+        let mut needs_source_identity = false;
+        let mut sem2_sources: Vec<PackInputSource> = Vec::new();
+        let mut sem: [Option<PackInputSource>; 16] = [None; 16];
+        let mut named_last: Vec<(&str, PackInputSource)> = Vec::new();
+        let mut db_color: Option<PackInputSource> = None;
+        let mut db_fade: Option<PackInputSource> = None;
+
+        for inp in &plan.inputs {
+            if inp.renderer as u64 != c.renderer {
+                continue;
+            }
+            has_any = true;
+            let slot = inp.slot.filter(|s| (*s as usize) < layer_ext_count);
+            let is_identity = inp.native_type == 26 && (inp.semantic == 9 || inp.semantic == 10);
+            let src = match (slot, inp.constant) {
+                (Some(s), _) => PackInputSource::Slot(s),
+                (None, Some(k)) => PackInputSource::Const(k),
+                (None, None) if is_identity && selfid => PackInputSource::IdentitySelfId { semantic: inp.semantic },
+                (None, None) if is_identity => {
+                    needs_source_identity = true;
+                    PackInputSource::IdentityOptional { semantic: inp.semantic }
+                }
+                (None, None) => {
+                    has_always_unresolved = true;
+                    PackInputSource::Unresolved
+                }
+            };
+            if inp.name.is_empty() && inp.semantic == 2 {
+                sem2_sources.push(src);
+            }
+            if matches!(src, PackInputSource::Unresolved) {
+                continue;
+            }
+            if inp.name.is_empty() {
+                if (inp.semantic as usize) < sem.len() {
+                    sem[inp.semantic as usize] = Some(src);
+                }
+            } else {
+                if inp.name == "Diffuse.Color" && db_color.is_none() {
+                    db_color = Some(src);
+                }
+                if inp.name == "MonsterFade.Fade" && db_fade.is_none() {
+                    db_fade = Some(src);
+                }
+                if let Some(entry) = named_last.iter_mut().find(|(n, _)| *n == inp.name.as_str()) {
+                    entry.1 = src;
+                } else {
+                    named_last.push((inp.name.as_str(), src));
+                }
+            }
+        }
+
+        let find_named = |name: &str| -> Option<PackInputSource> {
+            named_last.iter().find(|(n, _)| *n == name).map(|(_, s)| *s)
+        };
+        let atlas_id = find_named("Atlas.TextureID");
+        let disp_uv = find_named("VertexDisplacement.DisplacementUVScaleAndOffset");
+        let disp_dist = find_named("VertexDisplacement.DisplacementDistance");
+
+        let mut raw_template = [0u8; 256];
+        let mut bound_fields = Vec::new();
+        if c.default_mesh {
+            for (off, count, name, fallback) in super::default_mesh::FIELDS {
+                for k in 0..count {
+                    raw_template[off + k * 4..off + k * 4 + 4].copy_from_slice(&(fallback[k] as f32).to_le_bytes());
+                }
+                if let Some(src) = find_named(name) {
+                    match src {
+                        PackInputSource::Const(words) => {
+                            let vals = fwords(&words);
+                            if vals[..count].iter().all(|x| x.is_finite()) {
+                                for k in 0..count {
+                                    raw_template[off + k * 4..off + k * 4 + 4]
+                                        .copy_from_slice(&(vals[k] as f32).to_le_bytes());
+                                }
+                            }
+                        }
+                        _ => bound_fields.push(BoundRawField {
+                            off: off as u16,
+                            count: count as u8,
+                            src,
+                            clamp_1e6: false,
+                        }),
+                    }
+                }
+            }
+        } else {
+            for (off, count, name) in FIELDS {
+                let default = uber_field_default(name);
+                for k in 0..count {
+                    raw_template[off + k * 4..off + k * 4 + 4].copy_from_slice(&(default[k] as f32).to_le_bytes());
+                }
+                if let Some(src) = find_named(name) {
+                    match src {
+                        PackInputSource::Const(words) => {
+                            let vals = fwords(&words);
+                            if vals[..count].iter().all(|x| x.is_finite() && x.abs() < 1e6) {
+                                for k in 0..count {
+                                    raw_template[off + k * 4..off + k * 4 + 4]
+                                        .copy_from_slice(&(vals[k] as f32).to_le_bytes());
+                                }
+                            }
+                        }
+                        _ => bound_fields.push(BoundRawField {
+                            off: off as u16,
+                            count: count as u8,
+                            src,
+                            clamp_1e6: true,
+                        }),
+                    }
+                }
+            }
+        }
+        bound_fields.shrink_to_fit();
+        sem2_sources.shrink_to_fit();
+
+        Self {
+            layer_ext_count,
+            has_any,
+            has_always_unresolved,
+            needs_source_identity,
+            sem2_sources,
+            sem,
+            raw_template,
+            bound_fields,
+            atlas_id,
+            disp_uv,
+            disp_dist,
+            db_color,
+            db_fade,
+        }
+    }
+}
+
+/// Package an absent particle slot (`convert_rows(c, &[])`) directly into a `ParticleFrame`.
+pub(super) fn pack_empty_frame(c: &ConversionConfig) -> ParticleFrame {
+    let mut sample = [0u8; SAMPLE];
+    if c.default_billboard {
+        sample[48 + 152..48 + 156].copy_from_slice(&1.0f32.to_le_bytes());
+    }
+    let mut side: BTreeMap<&'static str, Vec<u8>> = BTreeMap::new();
+    if c.screen_aligned {
+        side.insert("screen-aligned.d12", vec![0u8; 4]);
+    }
+    if c.plane5 {
+        side.insert("source-plane5.d12", vec![0u8; 28]);
+        if c.size2d {
+            side.insert(PLANE5_SIZE2D, vec![0u8; 8]);
+        }
+    }
+    if c.displacement {
+        side.insert("vertex-displacement.d12", vec![0u8; 20]);
+    }
+    if c.atlas.is_some() {
+        side.insert("atlas.d12", vec![0u8; 36]);
+    }
+    if c.axis_camera {
+        side.insert("axis-camera.d12", vec![0u8; 12]);
+    }
+    ParticleFrame { sample, side }
+}
+
+/// Package one live particle directly from its external slot slice using a precompiled [`RecordPackPlan`].
+/// When `skip_disabled` is true, returns `Ok(None)` without building sidecars once all validation
+/// checks pass and the sample would be disabled (`sample[304..308] == [0; 4]`).
+pub(super) fn pack_particle_frame(
+    c: &ConversionConfig,
+    plan: &RecordPackPlan,
+    ext: &[d2r_particles::pvm::vm::Rv],
+    identity: Option<(u64, u64)>,
+    self_id: u64,
+    parent_self_id: u64,
+    skip_disabled: bool,
+) -> Result<Option<ParticleFrame>> {
+    let read_f4 = |opt: Option<PackInputSource>| -> Option<[f64; 4]> {
+        opt.and_then(|s| s.resolve(ext, identity, self_id, parent_self_id)).map(|w| fwords(&w))
+    };
+
+    let mut disp_v = [0f32; 5];
+    if c.displacement && plan.has_any {
+        let uv = read_f4(plan.disp_uv)
+            .ok_or_else(|| bad("vertex displacement input VertexDisplacement.DisplacementUVScaleAndOffset"))?;
+        let d = read_f4(plan.disp_dist)
+            .ok_or_else(|| bad("vertex displacement input VertexDisplacement.DisplacementDistance"))?;
+        disp_v = [uv[0] as f32, uv[1] as f32, uv[2] as f32, uv[3] as f32, d[0] as f32];
+    }
+
+    let all_resolved = !plan.has_always_unresolved && (!plan.needs_source_identity || identity.is_some());
+    let sem2_off = !plan.sem2_sources.is_empty()
+        && sem2_gate_on()
+        && plan
+            .sem2_sources
+            .iter()
+            .any(|s| s.words_or_zero(ext, identity, self_id, parent_self_id)[0] == 0);
+    let ok = plan.has_any && all_resolved && !sem2_off;
+
+    let size2d = if c.size2d && (c.plane5 || (c.mode == 0 && c.screen_aligned && c.screen_size2d)) {
+        let size = if ok {
+            read_f4(plan.sem[7]).ok_or_else(|| bad("billboard missing source Size2D"))?
+        } else {
+            [0.; 4]
+        };
+        Some(size)
+    } else {
+        None
+    };
+
+    let mut atlas_frame = [0f32; 9];
+    if ok {
+        if let Some((cols, rows)) = c.atlas {
+            let id = read_f4(plan.atlas_id)
+                .ok_or_else(|| bad("Atlas renderer missing source TextureID"))?[0];
+            let corners = grid_corners(id, cols, rows)?;
+            atlas_frame[..8].copy_from_slice(&corners);
+            atlas_frame[8] = id as f32;
+        }
+    }
+
+    let mut sample = [0u8; SAMPLE];
+    let mut enabled = false;
+    if ok {
+        let pos = read_f4(plan.sem[0]).unwrap_or([0.; 4]);
+        let mut size = size2d.or_else(|| read_f4(plan.sem[1])).unwrap_or([1., 1., 1., 0.]);
+        let mut rotation = read_f4(plan.sem[14]).unwrap_or([0., 0., 0., 1.]);
+        if pos.iter().chain(&size).chain(&rotation).all(|x| x.is_finite() && x.abs() < 1e5) {
+            enabled = true;
+            if !c.mesh {
+                let axis0 = read_f4(plan.sem[4]).map(|a| [a[0], a[1], a[2]]).unwrap_or([0., 1., 0.]);
+                let axis1 = read_f4(plan.sem[5]).map(|a| [a[0], a[1], a[2]]).unwrap_or([0.; 3]);
+                let toward = bnorm([3. - pos[0], 2. - pos[1], -8. - pos[2]]);
+                let mut right = bnorm(bcross([0., 1., 0.], toward));
+                let mut up = bnorm(bcross(toward, right));
+                let sx = size[0];
+                let mut sy = if c.size2d { size[1] } else { size[0] };
+                let x = bcross(axis0, axis1);
+                if c.mode == 5 && x[0] * x[0] + x[1] * x[1] + x[2] * x[2] > 1e-8 {
+                    right = bnorm(x);
+                    up = bcross(axis1, right);
+                    sy *= (0.0 + up[0] * up[0] + up[1] * up[1] + up[2] * up[2]).sqrt();
+                    up = bnorm(up);
+                } else if [2, 3, 4].contains(&c.mode) && axis0[0] * axis0[0] + axis0[1] * axis0[1] + axis0[2] * axis0[2] > 1e-8 {
+                    up = bnorm(axis0);
+                    right = bnorm(bcross(up, toward));
+                }
+                let a = read_f4(plan.sem[6]).map(|w| w[0]).unwrap_or(0.);
+                let (co, si) = (a.cos(), a.sin());
+                let (r, u) = (right, up);
+                right = std::array::from_fn(|i| co * r[i] - si * u[i]);
+                up = std::array::from_fn(|i| si * r[i] + co * u[i]);
+                rotation = quat(right, up);
+                size = [sx * 2., sy * 2., 1., 0.];
+            }
+            for (k, v) in pos.iter().chain(&size).chain(&rotation).enumerate() {
+                sample[k * 4..k * 4 + 4].copy_from_slice(&(*v as f32).to_le_bytes());
+            }
+            sample[48..304].copy_from_slice(&plan.raw_template);
+            for bf in &plan.bound_fields {
+                if let Some(words) = bf.src.resolve(ext, identity, self_id, parent_self_id) {
+                    let valid = if bf.clamp_1e6 {
+                        (0..bf.count as usize).all(|k| {
+                            let v = f32::from_bits(words[k]);
+                            v.is_finite() && v.abs() < 1e6
+                        })
+                    } else {
+                        (0..bf.count as usize).all(|k| f32::from_bits(words[k]).is_finite())
+                    };
+                    if valid {
+                        let base = 48 + bf.off as usize;
+                        for k in 0..bf.count as usize {
+                            sample[base + k * 4..base + k * 4 + 4].copy_from_slice(&words[k].to_le_bytes());
+                        }
+                    }
+                }
+            }
+            if let Some(rgba) = c.water_tint
+                && water_mesh_tint_on()
+            {
+                for (k, v) in rgba.into_iter().enumerate() {
+                    sample[48 + 64 + k * 4..48 + 68 + k * 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            sample[304..308].copy_from_slice(&1u32.to_le_bytes());
+        }
+    }
+    if skip_disabled && !enabled {
+        return Ok(None);
+    }
+
+    if c.default_billboard {
+        let color = read_f4(plan.db_color).unwrap_or([0.; 4]);
+        for k in 0..4 {
+            sample[48 + 64 + k * 4..48 + 68 + k * 4].copy_from_slice(&(color[k] as f32).to_le_bytes());
+        }
+        let fade = read_f4(plan.db_fade).map(|w| w[0]).unwrap_or(1.);
+        sample[48 + 152..48 + 156].copy_from_slice(&(fade as f32).to_le_bytes());
+    }
+
+    let mut side: BTreeMap<&'static str, Vec<u8>> = BTreeMap::new();
+    let angle = if c.screen_aligned || c.plane5 {
+        read_f4(plan.sem[6]).map(|w| w[0]).unwrap_or(0.)
+    } else {
+        0.
+    };
+    if c.screen_aligned {
+        side.insert("screen-aligned.d12", (angle as f32).to_le_bytes().to_vec());
+    }
+    if c.plane5 {
+        let a = read_f4(plan.sem[4]).unwrap_or([0.; 4]);
+        let b = read_f4(plan.sem[5]).unwrap_or([0.; 4]);
+        side.insert(
+            "source-plane5.d12",
+            [a[0], a[1], a[2], b[0], b[1], b[2], angle]
+                .iter()
+                .flat_map(|x| (*x as f32).to_le_bytes())
+                .collect(),
+        );
+        if let Some(size) = size2d {
+            side.insert(PLANE5_SIZE2D, size[..2].iter().flat_map(|v| (*v as f32).to_le_bytes()).collect());
+        }
+    }
+    if c.displacement {
+        side.insert("vertex-displacement.d12", disp_v.iter().flat_map(|x| x.to_le_bytes()).collect());
+    }
+    if c.atlas.is_some() {
+        side.insert("atlas.d12", atlas_frame.iter().flat_map(|x| x.to_le_bytes()).collect());
+    }
+    if c.axis_camera {
+        let a = read_f4(plan.sem[4]).unwrap_or([0.; 4]);
+        side.insert("axis-camera.d12", a[..3].iter().flat_map(|x| (*x as f32).to_le_bytes()).collect());
+    }
+    Ok(Some(ParticleFrame { sample, side }))
+}
+
 /// `convert` on input rows (shared by the probe JSON path and the native 899 runtime).
 pub fn convert_rows(c: &ConversionConfig, all: &[InputRow]) -> Result<(Vec<u8>, Vec<(&'static str, Vec<u8>)>)> {
     if convert_fast_on() {
@@ -880,6 +1312,138 @@ mod tests {
                 assert_eq!(convert_rows_legacy(&ct, &rows).unwrap(), convert_rows_fast(&ct, &rows).unwrap(), "water_tint parity");
             }
         }
+    }
+
+    #[test]
+    fn record_pack_plan_matches_convert_rows_exact() {
+        use d2r_particles::pvm::vm::Rv;
+        use d2r_particles::pvm::capture::{InputPlan, LayerPlan};
+
+        let f4 = |a: [f32; 4]| a.map(f32::to_bits);
+        let rv = |a: [f32; 4]| Rv { l: f4(a), n: 4, b: 0 };
+        let ext = vec![
+            rv([1.5, 2.25, -3.75, 0.0]),         // 0: pos
+            rv([0.5, 0.75, 1.0, 0.0]),           // 1: size
+            rv([0.0, 1.0, 0.0, 0.0]),            // 2: axis0
+            rv([1.0, 0.0, 0.0, 0.0]),            // 3: axis1
+            rv([0.4, 0.0, 0.0, 0.0]),            // 4: angle
+            rv([0.6, 1.2, 0.0, 0.0]),            // 5: size2d
+            rv([0.0, 0.0, 0.0, 1.0]),            // 6: rot
+            rv([0.9, 0.8, 0.7, 0.5]),            // 7: Color.Color
+            rv([3.0, 0.0, 0.0, 0.0]),            // 8: Atlas.TextureID
+            rv([0.2, 0.3, 0.4, 1.0]),            // 9: Diffuse.Color (first)
+            rv([0.75, 0.0, 0.0, 0.0]),           // 10: MonsterFade.Fade
+            rv([2.0, 2.0, 0.1, 0.2]),            // 11: DisplacementUV
+            rv([0.35, 0.0, 0.0, 0.0]),           // 12: DisplacementDistance
+            rv([1.0, 0.0, 0.0, 0.0]),            // 13: sem2 enabled
+            rv([0.9, 0.1, 0.2, 0.8]),            // 14: Diffuse.Color (second, tests first vs last wins)
+        ];
+        let inp = |renderer: usize, semantic: u32, name: &str, slot: Option<u16>, constant: Option<[u32; 4]>| InputPlan {
+            renderer,
+            semantic,
+            storage: 0,
+            name: name.into(),
+            field: String::new(),
+            native_type: 31,
+            slot,
+            constant,
+        };
+        let layer_plan = LayerPlan {
+            inputs: vec![
+                inp(0, 0, "", Some(0), None),
+                inp(0, 1, "", Some(1), None),
+                inp(0, 2, "", Some(13), None),
+                inp(0, 4, "", Some(2), None),
+                inp(0, 5, "", Some(3), None),
+                inp(0, 6, "", Some(4), None),
+                inp(0, 7, "", Some(5), None),
+                inp(0, 14, "", Some(6), None),
+                inp(0, 0, "Color.Color", Some(7), None),
+                inp(0, 0, "Atlas.TextureID", Some(8), None),
+                inp(0, 0, "Diffuse.Color", Some(9), None),
+                inp(0, 0, "Diffuse.Color", Some(14), None),
+                inp(0, 0, "MonsterFade.Fade", Some(10), None),
+                inp(0, 0, "VertexDisplacement.DisplacementUVScaleAndOffset", Some(11), None),
+                inp(0, 0, "VertexDisplacement.DisplacementDistance", Some(12), None),
+                inp(0, 0, "Exposure.ExposureMultiplier", None, Some(f4([2.5, 0.0, 0.0, 0.0]))),
+                inp(1, 0, "Color.Color", None, None),
+            ],
+            inv_life: None,
+            fields: vec![],
+        };
+        let rows: Vec<InputRow> = layer_plan
+            .inputs
+            .iter()
+            .map(|i| {
+                let words = match (i.slot, i.constant) {
+                    (Some(s), _) => ext[s as usize].l,
+                    (None, Some(k)) => k,
+                    _ => [0; 4],
+                };
+                InputRow {
+                    renderer: Some(i.renderer as u64),
+                    semantic: i.semantic as u64,
+                    name: &i.name,
+                    resolved: i.slot.is_some() || i.constant.is_some(),
+                    words,
+                }
+            })
+            .collect();
+
+        for (mode, mesh, plane5, screen_aligned, size2d, atlas, axis_camera, displacement, default_billboard, default_mesh, water_tint) in [
+            (0u32, false, false, false, false, None, false, false, false, false, None),
+            (2, false, false, true, false, Some((4, 4)), true, false, false, false, None),
+            (5, false, true, false, true, Some((2, 2)), false, true, true, false, None),
+            (0, true, false, false, false, None, false, true, false, true, None),
+            (0, true, false, false, false, None, false, false, false, false, Some([0.6, 0.05, 0.05, 0.9])),
+        ] {
+            let c = ConversionConfig {
+                layer: 0,
+                renderer: 0,
+                particle: 0,
+                mode,
+                mesh,
+                plane5,
+                screen_aligned,
+                size2d,
+                screen_size2d: false,
+                atlas,
+                axis_camera,
+                displacement,
+                default_billboard,
+                default_mesh,
+                water_tint,
+            };
+            let plan = RecordPackPlan::compile(&c, &layer_plan, ext.len(), false);
+            let (want_sample, want_side) = convert_rows_fast(&c, &rows).unwrap();
+            let want_side_map: BTreeMap<&'static str, Vec<u8>> = want_side.into_iter().collect();
+            let got = pack_particle_frame(&c, &plan, &ext, None, 1, 0, false).unwrap().unwrap();
+            assert_eq!(&got.sample[..], &want_sample[..], "sample mismatch mode={mode} mesh={mesh} dm={default_mesh}");
+            assert_eq!(got.side, want_side_map, "side mismatch mode={mode} mesh={mesh} dm={default_mesh}");
+
+            // Empty frame parity.
+            let (empty_sample, empty_side) = convert_rows_fast(&c, &[]).unwrap();
+            let empty_got = pack_empty_frame(&c);
+            assert_eq!(&empty_got.sample[..], &empty_sample[..], "empty sample mismatch");
+            assert_eq!(empty_got.side, empty_side.into_iter().collect::<BTreeMap<_, _>>(), "empty side mismatch");
+        }
+
+        // Disabled particle (sem2 == 0) skips frame when skip_disabled == true.
+        let mut ext_off = ext.clone();
+        ext_off[13] = Rv { l: [0; 4], n: 1, b: 0 };
+        let c = ConversionConfig {
+            layer: 0, renderer: 0, particle: 0, mode: 0, mesh: false, plane5: false,
+            screen_aligned: true, size2d: false, screen_size2d: false, atlas: None,
+            axis_camera: false, displacement: false, default_billboard: true,
+            default_mesh: false, water_tint: None,
+        };
+        let plan = RecordPackPlan::compile(&c, &layer_plan, ext_off.len(), false);
+        assert!(pack_particle_frame(&c, &plan, &ext_off, None, 1, 0, true).unwrap().is_none());
+        let disabled = pack_particle_frame(&c, &plan, &ext_off, None, 1, 0, false).unwrap().unwrap();
+        assert_eq!(disabled.sample[304..308], [0; 4]);
+        // Truncated `ext` slice must not panic (bounds-checked slot lookup).
+        let short_ext = &ext[..2];
+        assert!(pack_particle_frame(&c, &plan, short_ext, None, 1, 0, true).is_ok());
     }
 
     #[test]

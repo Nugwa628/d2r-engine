@@ -26,7 +26,8 @@ pub const ENV: &str = "D2R_HIRELING_ITEM";
 /// (`act2hire.json` `rhand/spr` -> `kaelan_spear.json`), not an equipped Thresher (`polearm/scythe.json`).
 /// Opt-in: `D2R_HIRELING_ITEM=1`.
 pub fn on() -> bool {
-    std::env::var(ENV).map_or(false, |v| v.trim() == "1")
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var(ENV).map_or(false, |v| v.trim() == "1"))
 }
 
 static HELD: Mutex<BTreeMap<u32, [Option<String>; 2]>> = Mutex::new(BTreeMap::new());
@@ -60,8 +61,8 @@ pub(super) struct Held {
     done: BTreeSet<Key>,
 }
 
-/// The (RH, LH, SH) codes a unit draws: its equipped item's variant once loaded, else its token. Requests the missing loads.
-pub(super) fn hands(
+#[cfg(test)]
+fn hands(
     kinds: &[KindActors],
     monstats: &str,
     id: u64,
@@ -70,7 +71,21 @@ pub(super) fn hands(
     sh: Option<String>,
     wants: &mut Vec<Want>,
 ) -> (Option<String>, Option<String>, Option<String>) {
-    let Some(kind) = kinds.iter().find(|k| k.monstats == monstats && k.body_tier == 0) else { return (rh, lh, sh) };
+    let kind = kinds.iter().find(|k| k.monstats == monstats && k.body_tier == 0);
+    hands_for_kind(kind, monstats, id, rh, lh, sh, wants)
+}
+
+/// Resolve the three hand slots from the selected base kind and request missing item variants.
+pub(super) fn hands_for_kind(
+    kind: Option<&KindActors>,
+    monstats: &str,
+    id: u64,
+    rh: Option<String>,
+    lh: Option<String>,
+    sh: Option<String>,
+    wants: &mut Vec<Want>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let Some(kind) = kind else { return (rh, lh, sh) };
     // When a hireling has no 0xAC component selection (ModelParts::NotSent),
     // fall back to its class defaults from installed monstats2.txt intersected with its
     // entity attachments (e.g. act2hire `spr`, act5hire1 dual `lsd`, act5hire2 single `bsd`,
@@ -176,7 +191,7 @@ impl Cows {
             if self.held_items.done.contains(&key) || self.held_items.jobs.contains_key(&key) {
                 continue;
             }
-            let Some(kind) = self.kinds.iter().find(|k| k.monstats == monstats && k.body_tier == 0) else { continue };
+            let Some(kind) = self.base_kind_idx(&monstats).map(|i| &self.kinds[i]) else { continue };
             let Some(read) = self.on_demand.as_ref().map(|d| d.reader()) else {
                 println!("906 monster held {monstats}: item {code} WITHHELD (no on-demand reader in this renderer)");
                 self.held_items.done.insert(key);
@@ -208,9 +223,13 @@ impl Cows {
             let Some(job) = self.held_items.jobs.remove(&key) else { continue };
             let (monstats, slot, code) = &key;
             match job.join().unwrap_or_else(|_| Err("item loader panicked".into())) {
-                Ok(w) => match self.kinds.iter_mut().find(|k| k.monstats == *monstats && k.body_tier == 0) {
+                Ok(mut w) => match self.base_kind_idx(monstats).map(|i| &mut self.kinds[i]) {
                     Some(kind) => {
                         println!("906 monster held {monstats}: equipped {code} drawn in slot {slot} ({}, {} models) (HYPOTHESIS; {ENV}=0 off)", w.item, w.model_paths.len());
+                        #[cfg(feature = "map-shadow")]
+                        {
+                            w.held_key = format!("{monstats} {} {}", w.part, w.variant);
+                        }
                         kind.weapons.push(w);
                         let slot_max = |s: usize| kind.weapons.iter().filter(|w| w.slot == s).map(|w| w.model_paths.len() as u32).max().unwrap_or(0);
                         kind.banks_per_unit = 1

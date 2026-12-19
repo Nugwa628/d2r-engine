@@ -418,6 +418,36 @@ fn content(path: &str, sheet: &HirelingSheet<'_>, text: &dyn Fn(&str) -> String)
     }
 }
 
+impl HirelingLayout {
+    /// Lists every sprite sheet referenced by the hireling panel (slot silhouettes, widget
+    /// backgrounds, buttons, skill icons, and socket rings) so the host can prefetch them off
+    /// the main thread (`Assets::prefetch_sheets`).
+    pub fn sheet_files(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        if let Some(slot) = &self.slot_sheet {
+            out.push(slot);
+        }
+        for w in &self.widgets {
+            for key in ["filename", "skillIconFilename", "gemSocketFilename", "backgroundFilename"] {
+                if let Some(f) = w.str(key) {
+                    out.push(f);
+                }
+            }
+        }
+        out.retain(|f| !f.is_empty());
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
+/// Lists every sprite sheet referenced by the installed hireling panel layout.
+pub fn sheet_files(assets: &Assets) -> Vec<String> {
+    HirelingLayout::load(assets)
+        .map(|l| l.sheet_files().into_iter().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
 /// Open state of the panel (the product decides when it opens: only while it has a hireling to show).
 #[derive(Default)]
 pub struct HirelingPanel {

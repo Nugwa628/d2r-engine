@@ -268,6 +268,31 @@ pub struct FrameRows {
     pub near_far: [f32; 2],
     pub eye: [f32; 3],
 }
+
+/// Number of active reflective planes encoded in `cb13` (row 90.x i32 count).
+pub fn cb13_plane_count(cb13: &[u8]) -> usize {
+    let at = rp::CAPACITY * rp::RECORD_BYTES;
+    if cb13.len() < at + 4 {
+        return 0;
+    }
+    i32::from_le_bytes(cb13[at..at + 4].try_into().unwrap()).max(0) as usize
+}
+
+/// Pure fast-path gate: skip all PPR passes when zero reflective planes are active.
+pub fn should_skip_ppr_encode(planes_empty: bool) -> bool {
+    planes_empty
+}
+
+impl FrameRows {
+    /// Number of active reflective planes in this frame's `cb13`.
+    pub fn plane_count(&self) -> usize {
+        cb13_plane_count(&self.cb13)
+    }
+    /// Whether zero reflective planes were collected for this frame.
+    pub fn is_empty(&self) -> bool {
+        self.plane_count() == 0
+    }
+}
 fn put(b: &mut [u8], row: usize, v: [f32; 4]) {
     for (i, x) in v.iter().enumerate() {
         b[row * 16 + i * 4..row * 16 + i * 4 + 4].copy_from_slice(&x.to_le_bytes());
@@ -381,7 +406,14 @@ pub fn dfg_view(uploaded: &gpu::UploadedWindow, source: &RendererPrepared) -> Re
 /// Source host full-screen quad (x, y, z, u, v) x 6.
 const QUAD: [f32; 30] = [-1., 1., 0., 0., 0., 1., 1., 0., 1., 0., -1., -1., 0., 0., 1., -1., -1., 0., 0., 1., 1., 1., 0., 1., 0., 1., -1., 0., 1., 1.];
 
-/// GPU state of the PPR family for one 1920x1080 target set.
+#[derive(Default)]
+struct LastRows {
+    cb3: Vec<u8>,
+    cb10: Vec<u8>,
+    cb13: Vec<u8>,
+}
+
+/// GPU state of the PPR family for one target set.
 pub struct MapReflections {
     lin_pipeline: wgpu::RenderPipeline,
     init_pipeline: wgpu::ComputePipeline,
@@ -403,7 +435,8 @@ pub struct MapReflections {
     quad: wgpu::Buffer,
     pub receipt: serde_json::Value,
     extent: [u32; 2],
-    last_cb13: std::sync::Mutex<Vec<u8>>,
+    last_rows: std::sync::Mutex<LastRows>,
+    active_planes: std::sync::atomic::AtomicUsize,
 }
 
 struct Bind<'a> {
@@ -548,22 +581,59 @@ impl MapReflections {
             return Err(bad(format!("PPR pipeline validation: {e}")));
         }
         let receipt = serde_json::json!({"programs": programs.receipt, "bindings": programs.decls.iter().map(|d| d.iter().map(|x| format!("{:?}{}->g{}b{}", x.class, x.register, x.group, x.binding)).collect::<Vec<_>>()).collect::<Vec<_>>()});
-        Ok(Self { lin_pipeline, init_pipeline, proj_pipeline, resolve_pipeline, lin_groups: [g0, g1], init_group: gi, proj_group: gp, resolve_groups, resolve_pair, cb3, cb10, cb13, hash, linear, linear_v, scene, quad, receipt, extent: programs.extent, last_cb13: std::sync::Mutex::new(Vec::new()) })
+        Ok(Self {
+            lin_pipeline,
+            init_pipeline,
+            proj_pipeline,
+            resolve_pipeline,
+            lin_groups: [g0, g1],
+            init_group: gi,
+            proj_group: gp,
+            resolve_groups,
+            resolve_pair,
+            cb3,
+            cb10,
+            cb13,
+            hash,
+            linear,
+            linear_v,
+            scene,
+            quad,
+            receipt,
+            extent: programs.extent,
+            last_rows: std::sync::Mutex::new(LastRows::default()),
+            active_planes: std::sync::atomic::AtomicUsize::new(0),
+        })
     }
     pub fn write(&self, queue: &wgpu::Queue, r: &FrameRows) {
-        // 900: frame-thread belt (same bytes, staged before the frame's commands).
-        crate::frame_upload::write(queue, &self.cb3, 0, &r.cb3);
-        crate::frame_upload::write(queue, &self.cb10, 0, &r.cb10);
+        let planes = r.plane_count();
+        self.active_planes.store(planes, std::sync::atomic::Ordering::Relaxed);
         if refl_lava_fast_on() {
-            let mut prev = self.last_cb13.lock().unwrap_or_else(|p| p.into_inner());
-            if prev.as_slice() != r.cb13.as_slice() {
+            let mut prev = self.last_rows.lock().unwrap_or_else(|p| p.into_inner());
+            if prev.cb3.as_slice() != r.cb3.as_slice() {
+                crate::frame_upload::write(queue, &self.cb3, 0, &r.cb3);
+                prev.cb3.clear();
+                prev.cb3.extend_from_slice(&r.cb3);
+            }
+            if prev.cb10.as_slice() != r.cb10.as_slice() {
+                crate::frame_upload::write(queue, &self.cb10, 0, &r.cb10);
+                prev.cb10.clear();
+                prev.cb10.extend_from_slice(&r.cb10);
+            }
+            if planes > 0 && prev.cb13.as_slice() != r.cb13.as_slice() {
                 crate::frame_upload::write(queue, &self.cb13, 0, &r.cb13);
-                prev.clear();
-                prev.extend_from_slice(&r.cb13);
+                prev.cb13.clear();
+                prev.cb13.extend_from_slice(&r.cb13);
             }
         } else {
+            crate::frame_upload::write(queue, &self.cb3, 0, &r.cb3);
+            crate::frame_upload::write(queue, &self.cb10, 0, &r.cb10);
             crate::frame_upload::write(queue, &self.cb13, 0, &r.cb13);
         }
+    }
+    /// Whether the most recently written frame rows contain zero active reflective planes.
+    pub fn is_empty(&self) -> bool {
+        self.active_planes.load(std::sync::atomic::Ordering::Relaxed) == 0
     }
     /// Diagnostic: the projection hash buffer (u32 per pixel, 0xffffffff = no reflection source).
     pub fn hash_buffer(&self) -> &wgpu::Buffer {
@@ -576,10 +646,39 @@ impl MapReflections {
     pub fn linear_depth_view(&self) -> &wgpu::TextureView {
         &self.linear_v
     }
+    /// Records only the linearize-depth pass into `self.linear_v` (for downstream consumers such
+    /// as water or lava when zero planar reflection planes are visible).
+    pub fn encode_linearize_only(&self, encoder: &mut wgpu::CommandEncoder, ts: Option<(&wgpu::QuerySet, u32)>) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("original linearize depth"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.linear_v,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: ts.map(|(q, i)| wgpu::RenderPassTimestampWrites {
+                query_set: q,
+                beginning_of_pass_write_index: Some(i),
+                end_of_pass_write_index: Some(i + 1),
+            }),
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.lin_pipeline);
+        pass.set_bind_group(0, &self.lin_groups[0], &[]);
+        pass.set_bind_group(1, &self.lin_groups[1], &[]);
+        pass.set_vertex_buffer(0, self.quad.slice(..));
+        pass.draw(0..6, 0..1);
+    }
     /// Records linearize -> init -> projection -> HDR copy -> reflection into `hdr`.
+    /// Short-circuits immediately with zero passes when zero reflective planes are active.
     /// `ts` = (query set, first index): writes 2 timestamps (start, end).
     pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, hdr: &wgpu::Texture, hdr_v: &wgpu::TextureView, ts: Option<(&wgpu::QuerySet, u32)>) -> Result<()> {
         need(hdr.format() == crate::formats::hdr_format() && [hdr.width(), hdr.height()] == self.extent && hdr.usage().contains(wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT), "output-extent Rgba16Float HDR for PPR copy/output")?;
+        if should_skip_ppr_encode(self.is_empty()) {
+            return Ok(());
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("893 original linearize depth"),
@@ -644,3 +743,54 @@ pub fn cb13_sha256(r: &FrameRows) -> String {
 #[cfg(test)]
 #[path = "map_reflections_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+
+    #[test]
+    fn empty_planes_short_circuit_ppr_encode() {
+        let empty = rp::collect(std::iter::empty(), |_| true).unwrap();
+        let cb13_empty = rp::cb13_bytes(&empty);
+        assert_eq!(cb13_plane_count(&cb13_empty), 0);
+        let rows_empty = FrameRows {
+            cb3: vec![0u8; CB3_BYTES],
+            cb10: vec![0u8; CB10_BYTES],
+            cb13: cb13_empty,
+            near_far: [550.0, 1060.0],
+            eye: [0.0; 3],
+        };
+        assert!(rows_empty.is_empty());
+        assert_eq!(rows_empty.plane_count(), 0);
+        assert!(should_skip_ppr_encode(rows_empty.is_empty()));
+
+        let plane = rp::SourcePlane {
+            position: [0.0, 0.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+            size: [10.0, 0.0, 10.0],
+        };
+        let placed = rp::PlacedPlanes {
+            record: "pond".into(),
+            model: "pond.model".into(),
+            translation: [0.0, 0.0, 0.0],
+            scale: [1.0; 3],
+            planes: vec![plane],
+        };
+        let non_empty = rp::collect([&placed], |_| true).unwrap();
+        let cb13_non_empty = rp::cb13_bytes(&non_empty);
+        assert_eq!(cb13_plane_count(&cb13_non_empty), 1);
+        let rows_active = FrameRows {
+            cb3: vec![0u8; CB3_BYTES],
+            cb10: vec![0u8; CB10_BYTES],
+            cb13: cb13_non_empty,
+            near_far: [550.0, 1060.0],
+            eye: [0.0; 3],
+        };
+        assert!(!rows_active.is_empty());
+        assert_eq!(rows_active.plane_count(), 1);
+        assert!(!should_skip_ppr_encode(rows_active.is_empty()));
+
+        // Short or malformed cb13 safely reports zero planes.
+        assert_eq!(cb13_plane_count(&[]), 0);
+    }
+}

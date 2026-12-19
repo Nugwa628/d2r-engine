@@ -268,3 +268,36 @@ pub fn draw(ui: &mut Ui, focus: &mut usize, activate: bool, time: f64, darken_bg
     }
     action
 }
+
+/// Lists every sprite sheet referenced by the pause menu layout (animated logo parts, table
+/// buttons, and garden divider) so the host can prefetch them off the main thread.
+pub fn sheet_files(assets: &crate::assets::Assets) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in ["FullGlow", "Logo", "ResurrectedText", "BottomFlames"] {
+        if let Some(f) = assets.fields(LAYOUT, name).get("filename").and_then(Value::as_str) {
+            out.push(f.to_string());
+        }
+    }
+    let lay = assets.layout(LAYOUT);
+    if let Some(t) = jsonc::find(&lay, "PauseTable") {
+        for r in t.get("children").and_then(Value::as_array).into_iter().flatten() {
+            for b in r.get("children").and_then(Value::as_array).into_iter().flatten() {
+                let fields = assets.profile.resolve(b.get("fields").unwrap_or(&Value::Null));
+                let sheet = fields
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .unwrap_or("PauseMenu\\PauseButton");
+                out.push(sheet.to_string());
+            }
+        }
+    } else {
+        out.push("PauseMenu\\PauseButton".to_string());
+    }
+    if let Some(f) = assets.fields(GARDEN_LAYOUT, "LootChron Separator").get("filename").and_then(Value::as_str) {
+        out.push(f.to_string());
+    }
+    out.retain(|f| !f.is_empty());
+    out.sort_unstable();
+    out.dedup();
+    out
+}

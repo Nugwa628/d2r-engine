@@ -107,6 +107,8 @@ pub struct NativeEffect {
     pub direct_pvm: bool,
     /// Resolve the SelfID / ParentID renderer inputs from the live particle (see [`selfid_rows`]).
     selfid: bool,
+    /// Precompiled per-record packaging plans (None for ribbon records).
+    pub(super) pack_plans: Vec<Option<live_particles::RecordPackPlan>>,
 }
 /// The programs whose unbound SelfID / ParentID renderer inputs (semantic 9 / 10, native type 26 = int2)
 /// resolve to the live particle's own runtime ids. In the original every particle carries both fields, so the
@@ -261,6 +263,18 @@ impl NativeEffect {
             None
         };
         let selfid = selfid_rows(&effect.key);
+        let pack_plans = configs
+            .iter()
+            .zip(&ribbons)
+            .map(|(c, mode)| {
+                if mode.is_some() {
+                    return None;
+                }
+                let plan = plans.get(c.layer)?;
+                let ext_count = program.layers.get(c.layer)?.external_count;
+                Some(live_particles::RecordPackPlan::compile(c, plan, ext_count, selfid))
+            })
+            .collect();
         Ok(Self {
             program, plans, configs, ribbons, ribbon_uv, effect, animated_mesh,
             #[cfg(feature = "map-viewer")]
@@ -269,6 +283,7 @@ impl NativeEffect {
             standard_bodies,
             direct_pvm,
             selfid,
+            pack_plans,
         })
     }
     /// The input rows of live particle `pi` of `layer` (captureFrame words).
@@ -301,6 +316,40 @@ impl NativeEffect {
             })
             .collect()
     }
+    pub(super) fn pack_non_ribbon_slot(
+        &self,
+        inst: &EffectInstance,
+        r: usize,
+        c: &live_particles::ConversionConfig,
+        pi: usize,
+        skip_disabled: bool,
+    ) -> Result<Option<ParticleFrame>> {
+        if live_particles::convert_fast_on()
+            && let Some(Some(plan)) = self.pack_plans.get(r)
+        {
+            let pool = &inst.pools[c.layer];
+            if pool.ext_count == plan.layer_ext_count {
+                let ec = pool.ext_count;
+                let ext = &pool.ext[pi * ec..(pi + 1) * ec];
+                let p = &pool.particles[pi];
+                return live_particles::pack_particle_frame(
+                    c,
+                    plan,
+                    ext,
+                    p.source_identity,
+                    p.self_id,
+                    p.parent_self_id,
+                    skip_disabled,
+                );
+            }
+        }
+        let (sample, side) = convert_rows(c, &self.rows(inst, c.layer, pi))?;
+        if skip_disabled && sample[304..308] == [0; 4] {
+            return Ok(None);
+        }
+        Ok(Some(ParticleFrame { sample: sample[..].try_into().map_err(bad)?, side: side.into_iter().collect() }))
+    }
+
     /// Package the instance's current state into one `ParticleFrame` per record.
     pub fn frames(&self, inst: &EffectInstance) -> Result<Vec<ParticleFrame>> {
         if self.pack_parallel() {
@@ -318,10 +367,10 @@ impl NativeEffect {
         // scanned again for every record (`live().nth(c.particle)` per record was quadratic: rain.particles has
         // 601 records over its live pool). Same indices, same order.
         let mut live_ids: Vec<Option<Vec<usize>>> = vec![None; inst.pools.len()];
-        for (((rec, c), mode), uv) in self.effect.records.iter().zip(&self.configs).zip(&self.ribbons).zip(&self.ribbon_uv) {
+        for (r, (((rec, c), mode), uv)) in self.effect.records.iter().zip(&self.configs).zip(&self.ribbons).zip(&self.ribbon_uv).enumerate() {
             let pool = &inst.pools[c.layer];
             let live = || pool.particles.iter().enumerate().filter(|(_, p)| !p.is_dead()).map(|(i, _)| i);
-            let (sample, side) = match mode {
+            match mode {
                 Some(mode) => {
                     if !ribbon.contains_key(&(c.layer, c.renderer)) {
                         let ids: Vec<usize> = live().collect();
@@ -331,16 +380,27 @@ impl NativeEffect {
                         ribbon.insert((c.layer, c.renderer), (rows, segs));
                     }
                     let (rows, segs) = &ribbon[&(c.layer, c.renderer)];
-                    super::enchant::ribbon_frame(rec, c, rows, segs, *mode, camera, *uv)?
+                    let (sample, side) = super::enchant::ribbon_frame(rec, c, rows, segs, *mode, camera, *uv)?;
+                    need(rec.files.contains_key("atlas.d12") == side.iter().any(|(n, _)| *n == "atlas.d12"), "live atlas sidecar layout")?;
+                    out.push(ParticleFrame { sample: sample[..].try_into().map_err(bad)?, side: side.into_iter().collect() });
                 }
                 // c.particle = index among the live particles in slot order (captureFrame order).
-                None => match live_ids[c.layer].get_or_insert_with(|| live().collect()).get(c.particle).copied() {
-                    Some(pi) => convert_rows(c, &self.rows(inst, c.layer, pi))?,
-                    None => convert_rows(c, &[])?,
-                },
-            };
-            need(rec.files.contains_key("atlas.d12") == side.iter().any(|(n, _)| *n == "atlas.d12"), "live atlas sidecar layout")?;
-            out.push(ParticleFrame { sample: sample[..].try_into().map_err(bad)?, side: side.into_iter().collect() });
+                None => {
+                    let fr = match live_ids[c.layer].get_or_insert_with(|| live().collect()).get(c.particle).copied() {
+                        Some(pi) => self.pack_non_ribbon_slot(inst, r, c, pi, false)?.unwrap(),
+                        None => {
+                            if live_particles::convert_fast_on() {
+                                live_particles::pack_empty_frame(c)
+                            } else {
+                                let (sample, side) = convert_rows(c, &[])?;
+                                ParticleFrame { sample: sample[..].try_into().map_err(bad)?, side: side.into_iter().collect() }
+                            }
+                        }
+                    };
+                    need(rec.files.contains_key("atlas.d12") == fr.side.contains_key("atlas.d12"), "live atlas sidecar layout")?;
+                    out.push(fr);
+                }
+            }
         }
         if let Some(mesh) = &self.animated_mesh {
             mesh.bind(inst, &self.configs, &mut out)?;
@@ -419,6 +479,29 @@ impl NativeEffect {
                 None => {
                     if allow_parallel && ids.len() >= parallel_pack::PACK_PARALLEL_FROM {
                         out.extend(self.pack_indexed_non_ribbon_parallel(inst, r, rec, base_c, ids)?);
+                    } else if live_particles::convert_fast_on()
+                        && let Some(Some(plan)) = self.pack_plans.get(r)
+                        && plan.layer_ext_count == pool.ext_count
+                    {
+                        let has_atlas_file = rec.files.contains_key("atlas.d12");
+                        let ec = pool.ext_count;
+                        for (slot_idx, &pi) in ids.iter().enumerate() {
+                            let ext = &pool.ext[pi * ec..(pi + 1) * ec];
+                            let p = &pool.particles[pi];
+                            let Some(fr) = live_particles::pack_particle_frame(
+                                base_c,
+                                plan,
+                                ext,
+                                p.source_identity,
+                                p.self_id,
+                                p.parent_self_id,
+                                true,
+                            )? else {
+                                continue;
+                            };
+                            need(has_atlas_file == fr.side.contains_key("atlas.d12"), "live atlas sidecar layout")?;
+                            out.push((r, slot_idx, fr));
+                        }
                     } else {
                         let layer_rows = cached_rows[base_c.layer].get_or_insert_with(|| {
                             ids.iter().map(|&pi| self.rows(inst, base_c.layer, pi)).collect()
@@ -1132,6 +1215,74 @@ impl NativeSet {
             self.error(format!("#{serial}: {e}"));
             self.sims.remove(&serial);
         }
+    }
+
+    /// Emit visible draws for instance `serial` directly into `out`, skipping redundant
+    /// `advance` work when `advance_all` + `package_visible` already produced frame `f`, and
+    /// avoiding intermediate `Vec<(usize, ParticleSource)>` allocations and disabled-frame clones.
+    pub(super) fn select_visible_into(
+        &mut self,
+        serial: u64,
+        f: usize,
+        key: &str,
+        out: &mut Vec<ParticleDraw>,
+        stats: &mut ParticleFrameStats,
+        hold_out: &mut u64,
+    ) -> bool {
+        let needs_advance = match self.sims.get(&serial) {
+            None => return false,
+            Some(sim) => (sim.inst.frame as usize) <= f || sim.current.is_none() || sim.effect.has_view_aligned_ribbon(),
+        };
+        if needs_advance {
+            self.advance(serial, f);
+        }
+        let Some(sim) = self.sims.get_mut(&serial) else { return false };
+        if crate::frame_trace::enabled() {
+            crate::frame_trace::add(crate::frame_trace::Slot::ParticleVisibleInstances, 1);
+            crate::frame_trace::add(crate::frame_trace::Slot::ParticleVisibleTickNs, std::mem::take(&mut sim.trace_ns));
+        }
+        let mut err = None;
+        if sim.current.is_none() {
+            let t2 = std::time::Instant::now();
+            let res = if sim.effect.direct_pvm {
+                sim.effect.frames_indexed(&sim.inst)
+            } else {
+                sim.effect.frames(&sim.inst).map(|v| v.into_iter().enumerate().collect())
+            };
+            match res {
+                Ok(fr) => {
+                    sim.last_ribbon_camera = Some(sim.inst.view_camera());
+                    sim.current = Some(fr);
+                }
+                Err(e) => err = Some(e.to_string()),
+            }
+            self.report.package_ms_total += t2.elapsed().as_secs_f64() * 1e3;
+            crate::frame_trace::add_since(crate::frame_trace::Slot::ParticlePackageNs, t2);
+        }
+        if let Some(e) = err {
+            self.error(format!("#{serial}: {e}"));
+            self.sims.remove(&serial);
+            return false;
+        }
+        let have = sim.inst.frame as usize;
+        let hold = have <= f;
+        if hold {
+            self.report.hold_draws += 1;
+        }
+        let Some(frames) = sim.current.as_ref() else { return false };
+        out.reserve(frames.len());
+        for (r, frame) in frames {
+            if hold {
+                stats.tail_hold_draws += 1;
+                *hold_out += 1;
+            }
+            plane_lit::diag(key, *r, "select", || format!("live alive {:?} hold {hold} f {f}", &frame.sample[304..308]));
+            if frame.sample[304..308] != [0; 4] {
+                stats.live_draws += 1;
+                out.push(ParticleDraw { instance: serial, record: *r, frame: f, data: Some(frame.clone()) });
+            }
+        }
+        true
     }
 
     /// Advance (if needed) and package instance `serial` at simulation frame `f` with dynamic

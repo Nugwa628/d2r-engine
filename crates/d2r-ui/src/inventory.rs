@@ -100,6 +100,47 @@ use crate::ui::{Frames, Ui, id};
 
 pub use crate::inventory_layout::{InventoryLayout, Variant, body_loc};
 
+impl InventoryLayout {
+    /// Lists every sprite sheet referenced by the inventory panel layout (background, hinge,
+    /// buttons, socket ring, paperdoll silhouettes, and weapon-swap tabs) so the host can
+    /// prefetch them off the main thread (`Assets::prefetch_sheets`).
+    pub fn sheet_files(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        if let Some(bg) = &self.background {
+            out.push(bg.sheet());
+        }
+        if let Some(hinge) = &self.hinge {
+            out.push(&hinge.sheet);
+        }
+        for btn in [&self.gold_button, &self.send_stash_button, &self.inv_tabs_button, &self.close].into_iter().flatten() {
+            out.push(&btn.sheet);
+        }
+        if let Some(gem) = &self.grid.gem_socket {
+            out.push(gem);
+        }
+        for slot in &self.slots {
+            if let Some(bg) = &slot.background {
+                out.push(bg);
+            }
+            if let Some(gem) = &slot.gem_socket {
+                out.push(gem);
+            }
+        }
+        if let Some(swap) = &self.swap {
+            for tab in &swap.tabs {
+                if let Some(img) = &tab.set_one {
+                    out.push(&img.sheet);
+                }
+                out.push(&tab.set_two.sheet);
+            }
+        }
+        out.retain(|f| !f.is_empty());
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Location {
     Bag { column: u8, row: u8 },

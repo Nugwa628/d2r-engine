@@ -330,6 +330,49 @@ fn fe_share_inputs_on() -> bool {
     fe_switch_on(std::env::var("D2R_FE_SHARE_INPUTS").ok().as_deref())
 }
 
+fn fe_prepared_overlap_on() -> bool {
+    fe_switch_on(std::env::var("D2R_FE_PREPARED_AHEAD").ok().as_deref())
+}
+
+fn fe_poll_source_early_on() -> bool {
+    fe_switch_on(std::env::var("D2R_FE_POLL_SOURCE_EARLY").ok().as_deref())
+}
+
+/// Stage particle prewarm reads `resolve-wgsl` only in `MapParticlesGpu::prepare_core`, which
+/// waits on `Scene::new_on` handing over `(device, queue)` strictly after the prepared barrier.
+/// Its CPU catalogue phase is independent of `prepared::start_host` unless Blood Moor bundles are
+/// forced on with direct PVM disabled.
+fn stage_prewarm_before_prepared_ok(map_particles_env: Option<&str>, core_direct_pvm: bool) -> bool {
+    core_direct_pvm || map_particles_env.map(str::trim) != Some("1")
+}
+
+/// Runs `prepared` on a scoped worker alongside `independent`, then deterministically joins
+/// `prepared` before returning so prepared consumers never observe a partial install and the
+/// scoped worker cannot leak on an early error. Returns `(prepared_result, wait_ms, independent)`.
+fn overlap_with_prepared<T, P, F, G>(overlap: bool, prepared: F, independent: G) -> Result<(P, f64, T), String>
+where
+    P: Send,
+    F: FnOnce() -> Result<P, String> + Send,
+    G: FnOnce() -> Result<T, String>,
+{
+    if !overlap {
+        let p = prepared()?;
+        let t = independent()?;
+        return Ok((p, 0.0, t));
+    }
+    std::thread::scope(|s| {
+        let job = std::thread::Builder::new()
+            .name("realm prepared host".into())
+            .stack_size(64 << 20)
+            .spawn_scoped(s, prepared)
+            .map_err(|e| format!("realm prepared host thread: {e}"))?;
+        let t = independent()?;
+        let t_wait = Instant::now();
+        let p = job.join().unwrap_or_else(|_| Err("realm prepared host thread panicked".into()))?;
+        Ok((p, t_wait.elapsed().as_secs_f64() * 1e3, t))
+    })
+}
+
 /// Whether a front-end stage uses the Skin152 spot-shadow receiver (`t40`/`s6` depth comparisons
 /// for shadow-casting stage spotlights). Character Create (`charactercreate.json`: three
 /// `shadowCaster` cool-blue fill/rim spots hitting the standing heroes) and Act I Character Select
@@ -1555,17 +1598,6 @@ pub struct FrontendScene {
 /// The stage the screen shows first, told by the client before the open (None: unknown).
 static FIRST_SHOWN: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
 
-/// The process's prepared installation, started by the realm screens beside the stage
-/// specifications (it was the open's first wait, 0.2 to 0.4 s after them). The open's own start then finds it made or
-/// waits for the rest of it. Nothing is done before the game files are mounted (the open mounts them and starts the
-/// installation itself, as before); a failure here is reported by the open's own start. Returns the time taken.
-pub fn prepared_ahead(root: &Path) -> Option<f64> {
-    d2r_assets::gamefiles::active()?;
-    let t = Instant::now();
-    crate::prepared::start_host(root).ok()?;
-    Some(t.elapsed().as_secs_f64() * 1e3)
-}
-
 /// Names the stage (index into the open's specs) the first presented frame shows. The
 /// open then warms that stage only; every other stage is warmed at its first visit (the same rule: its first
 /// presented frame shows the whole stage), with its heroes prepared ahead over the frames in between.
@@ -1644,83 +1676,144 @@ impl FrontendScene {
         if let Some(g) = d2r_assets::gamefiles::init_from_env().map_err(|e| e.0)? {
             eprintln!("realm GAMEFILES mirror {}", g.mirror().display());
         }
-        // Start (or reuse) the shared lazy terrain compute thread right away so
-        // D3D12 compute device + pipeline setup (~580-640 ms) overlaps hero/host/stage setup,
-        // and stays warm for WorldScene after character select (`D2R_FE_COMPUTE_AHEAD=0` off).
-        let compute_ahead = fe_compute_ahead_on().then(|| super::generated::shared_lazy_compute(&root));
-        // Build WindowInputs::endless once off-thread beside StageState::build and share
-        // it (+ one SourceCatalog) across all stage producers instead of re-reading 53.3 MiB grass
-        // template 5x (`D2R_FE_SHARE_INPUTS=0`: per-stage WindowInputs::endless).
-        let shared_inputs_job = fe_share_inputs_on().then(|| {
-            let root = root.clone();
-            std::thread::Builder::new().name("realm inputs".into()).spawn(move || -> Result<(Arc<WindowInputs>, Arc<SourceCatalog>), String> {
-                let inputs = Arc::new(WindowInputs::endless(&root).map_err(|e| e.to_string())?);
-                let catalog = Arc::new(SourceCatalog::import_only(&root, [0.; 3], ModelRoots::endless(&root)));
-                Ok((inputs, catalog))
-            }).ok()
-        }).flatten();
-        // The chosen heroes' clip effect programs join the front-end pack (the catalogue is built by the scene).
-        let hero_fx_plan = hero_fx::plan(&root, specs);
-        fx::set_hero_programs(hero_fx_plan.programs.clone());
-        // The hero meshes, textures, clips and held item models load on the CPU beside the stage build, the device and
-        // the scene (stage positions are added after the join).
-        // The heroes' shared hair state (stage modules, pipelines, reflectance volumes) is then created on its own
-        // thread as soon as the device exists (`fur_shared`), not at the first stage frame.
-        let (owner_tx, owner_rx) = std::sync::mpsc::channel::<Arc<crate::precise_stage::PreciseOwner>>();
-        let hero_load = {
-            let (root, heroes) = (root.clone(), specs.iter().map(|s| s.heroes.clone()).collect::<Vec<_>>());
-            std::thread::Builder::new().name("realm heroes".into()).spawn_scoped(workers, move || {
-                let t = Instant::now();
-                let h = FrontendHeroes::load(&root, &heroes)?;
-                let took = t.elapsed();
-                let inputs: Vec<_> = h.looks.iter().filter_map(|(_, a)| crate::fur_shared::Inputs::of(a.set())).collect();
-                let casters: Vec<_> = h.looks.iter().filter_map(|(_, a)| a.set().shaders.clone()).collect();
-                if let Ok(owner) = owner_rx.recv() {
-                    crate::caster_shared::start(&owner, &root, casters, "front-end hero looks");
-                    crate::fur_shared::start(&owner, &root, inputs, "front-end hero looks");
-                }
-                Ok::<_, String>((h, took))
-            }).map_err(|e| format!("realm heroes thread: {e}"))?
-        };
-        crate::pretrans::start_warm_program();
-        let t_host = Instant::now();
-        crate::prepared::start_host(&root)?;
-        let host_ms = t_host.elapsed().as_secs_f64() * 1e3;
-        super::load::start_early(&root, false);
-        let before_ms = t_open.elapsed().as_secs_f64() * 1e3;
-        let t_stages = Instant::now();
-        let bases = d2r_map::terrain_packet::BiomeBases::default();
-        // The stages are built side by side, one thread each (they were built one after
-        // the other in 335 to 356 ms of the open thread; the particle preload and the stage particle prewarm read the
-        // programs the stages place and start after them). A stage build reads its preset and writes only the placed
-        // program set and the biome base cache, both order-free; the lines of the stages print in any order.
-        // D2R_FE_STAGES_PARALLEL=0: one after the other, as before.
-        let stages_parallel = specs.len() > 1 && !std::env::var("D2R_FE_STAGES_PARALLEL").is_ok_and(|v| v.trim() == "0");
-        let prefab_cache: PrefabCache = Default::default();
-        let stages: Vec<StageState> = if stages_parallel {
-            std::thread::scope(|builders| {
-                let jobs: Vec<_> = specs.iter().enumerate().map(|(i, s)| {
-                    let (root, bases, cache) = (&root, &bases, &prefab_cache);
-                    std::thread::Builder::new().name(format!("realm stage build {i}")).spawn_scoped(builders, move || StageState::build_with_cache(root, i, s, bases, Some(cache)))
-                }).collect();
-                jobs.into_iter().map(|job| match job {
-                    Ok(job) => job.join().unwrap_or_else(|_| Err("realm: a stage build thread panicked".into())),
-                    Err(e) => Err(format!("realm stage build thread: {e}")),
-                }).collect::<Result<_, String>>()
-            })?
-        } else {
-            specs.iter().enumerate().map(|(i, s)| StageState::build_with_cache(&root, i, s, &bases, Some(&prefab_cache))).collect::<Result<_, _>>()?
-        };
-        let stages_ms = t_stages.elapsed().as_secs_f64() * 1e3;
-        // The placed front-end and the hero programs load beside the device and the scene (the scene's catalogue takes
-        // them; the stage opens lit, SceneArgs particle_lit).
-        fx::start_preload(preload, &root, true);
-        // The stage's particle catalogue, pair translations, texture decodes and GPU core
-        // on a thread beside the device and the scene (`scene::stage_prewarm`; 1.28 s of the scene's 1.85 s were
-        // this one lap). D2R_FE_PARTICLE_PREWARM=0: inside Scene::new, as before.
-        let prewarm = (!std::env::var("D2R_FE_PARTICLE_PREWARM").is_ok_and(|v| v.trim() == "0") && super::particles::particle_prewarm())
-            .then(|| super::scene::stage_prewarm(&root, preload.hand_over()));
+        let prepared_overlap = fe_prepared_overlap_on();
+        // Overlap `prepared::start_host` with prepared-independent stage setup (hero_fx plan,
+        // hero CPU load + early device open for caster/fur prewarm, StageState build, FX preload,
+        // and particle catalogue/pair translation) behind a deterministic barrier ahead of all
+        // prepared consumers (WindowInputs, terrain compute lift, Scene::new_on).
+        let prepared_root = root.clone();
+        let (
+            host_ms,
+            host_wait_ms,
+            (
+                hero_fx_plan,
+                hero_load,
+                before_ms,
+                stages,
+                stages_ms,
+                stages_parallel,
+                mut prewarm,
+                want_prewarm,
+                dev,
+                device_ms,
+            ),
+        ) = overlap_with_prepared(
+            prepared_overlap,
+            move || -> Result<f64, String> {
+                let t_host = Instant::now();
+                crate::prepared::start_host(&prepared_root)?;
+                Ok(t_host.elapsed().as_secs_f64() * 1e3)
+            },
+            || {
+                // The chosen heroes' clip effect programs join the front-end pack (the catalogue is built by the scene).
+                let hero_fx_plan = hero_fx::plan(&root, specs);
+                fx::set_hero_programs(hero_fx_plan.programs.clone());
+                // The hero meshes, textures, clips and held item models load on the CPU beside the prepared
+                // installation, stage build, device and scene (stage positions are added after the join).
+                // The heroes' shared hair and caster state starts on worker threads as soon as the device exists.
+                let (owner_tx, owner_rx) = std::sync::mpsc::channel::<Arc<crate::precise_stage::PreciseOwner>>();
+                let hero_load = {
+                    let (root, heroes) = (root.clone(), specs.iter().map(|s| s.heroes.clone()).collect::<Vec<_>>());
+                    std::thread::Builder::new().name("realm heroes".into()).spawn_scoped(workers, move || {
+                        let t = Instant::now();
+                        let h = FrontendHeroes::load(&root, &heroes)?;
+                        let took = t.elapsed();
+                        let inputs: Vec<_> = h.looks.iter().filter_map(|(_, a)| crate::fur_shared::Inputs::of(a.set())).collect();
+                        let casters: Vec<_> = h.looks.iter().filter_map(|(_, a)| a.set().shaders.clone()).collect();
+                        if let Ok(owner) = owner_rx.recv() {
+                            crate::caster_shared::start(&owner, &root, casters, "front-end hero looks");
+                            crate::fur_shared::start(&owner, &root, inputs, "front-end hero looks");
+                        }
+                        Ok::<_, String>((h, took))
+                    }).map_err(|e| format!("realm heroes thread: {e}"))?
+                };
+                crate::pretrans::start_warm_program();
+                super::load::start_early(&root, false);
+                let before_ms = t_open.elapsed().as_secs_f64() * 1e3;
+                let t_stages = Instant::now();
+                let bases = d2r_map::terrain_packet::BiomeBases::default();
+                // The stages are built side by side, one thread each; the particle preload and stage particle
+                // prewarm read the programs the stages place and start after them.
+                // D2R_FE_STAGES_PARALLEL=0: one after the other, as before.
+                let stages_parallel = specs.len() > 1 && !std::env::var("D2R_FE_STAGES_PARALLEL").is_ok_and(|v| v.trim() == "0");
+                let prefab_cache: PrefabCache = Default::default();
+                let stages: Vec<StageState> = if stages_parallel {
+                    std::thread::scope(|builders| {
+                        let jobs: Vec<_> = specs.iter().enumerate().map(|(i, s)| {
+                            let (root, bases, cache) = (&root, &bases, &prefab_cache);
+                            std::thread::Builder::new().name(format!("realm stage build {i}")).spawn_scoped(builders, move || StageState::build_with_cache(root, i, s, bases, Some(cache)))
+                        }).collect();
+                        jobs.into_iter().map(|job| match job {
+                            Ok(job) => job.join().unwrap_or_else(|_| Err("realm: a stage build thread panicked".into())),
+                            Err(e) => Err(format!("realm stage build thread: {e}")),
+                        }).collect::<Result<_, String>>()
+                    })?
+                } else {
+                    specs.iter().enumerate().map(|(i, s)| StageState::build_with_cache(&root, i, s, &bases, Some(&prefab_cache))).collect::<Result<_, _>>()?
+                };
+                let stages_ms = t_stages.elapsed().as_secs_f64() * 1e3;
+                // The placed front-end and the hero programs load beside the prepared installation, device and scene.
+                fx::start_preload(preload, &root, true);
+                let want_prewarm = !std::env::var("D2R_FE_PARTICLE_PREWARM").is_ok_and(|v| v.trim() == "0")
+                    && super::particles::particle_prewarm();
+                let prewarm_before_prepared = want_prewarm
+                    && stage_prewarm_before_prepared_ok(
+                        std::env::var(crate::stage_policy::PARTICLES_ENV).ok().as_deref(),
+                        crate::prepared::packaging::direct::core_direct_pvm_on(),
+                    );
+                let prewarm = prewarm_before_prepared.then(|| super::scene::stage_prewarm(&root, preload.hand_over()));
+                // Open/borrow the GPU device before waiting on the prepared barrier so `hero_load`
+                // can launch `caster_shared` and `fur_shared` while prepared installation finishes.
+                let t_device = Instant::now();
+                let dev = if let Some(a) = app {
+                    a.scene_device()
+                } else {
+                    let d = match crate::world_device::open_world_device(backend, false, "realm front-end Vulkan owner", &crate::world_device::plain_vulkan_owner) {
+                        Ok(d) if d.info.device_type == wgpu::DeviceType::DiscreteGpu => d,
+                        Ok(d) => return Err(format!("realm: discrete GPU required, got {:?}", d.info.name)),
+                        Err(e) => return Err(e),
+                    };
+                    Device { instance: d.instance, device: d.device, queue: d.queue, info: d.info, owner: d.owner }
+                };
+                *acquired = Some(dev.device.clone());
+                let _ = owner_tx.send(dev.owner.clone());
+                let device_ms = t_device.elapsed().as_secs_f64() * 1e3;
+                Ok((
+                    hero_fx_plan,
+                    hero_load,
+                    before_ms,
+                    stages,
+                    stages_ms,
+                    stages_parallel,
+                    prewarm,
+                    want_prewarm,
+                    dev,
+                    device_ms,
+                ))
+            },
+        )?;
+        if want_prewarm && prewarm.is_none() {
+            prewarm = Some(super::scene::stage_prewarm(&root, preload.hand_over()));
+        }
+        // Start prepared-dependent producers strictly after `prepared::start_host` is ready so
+        // `WindowInputs::endless` sees `prep-runtime-grass` / `bank-base` and terrain compute
+        // hits `prep-lift-terrain-cs` without duplicating the lift. Both workers are scoped so
+        // no handle detaches on early return.
         let t_compute = Instant::now();
+        let compute_ahead = fe_compute_ahead_on().then(|| super::generated::shared_lazy_compute(&root));
+        let shared_inputs_job = fe_share_inputs_on()
+            .then(|| {
+                let root = root.clone();
+                std::thread::Builder::new()
+                    .name("realm inputs".into())
+                    .spawn_scoped(workers, move || -> Result<(Arc<WindowInputs>, Arc<SourceCatalog>), String> {
+                        let inputs = Arc::new(WindowInputs::endless(&root).map_err(|e| e.to_string())?);
+                        let catalog = Arc::new(SourceCatalog::import_only(&root, [0.; 3], ModelRoots::endless(&root)));
+                        Ok((inputs, catalog))
+                    })
+                    .ok()
+            })
+            .flatten();
         let compute: Arc<dyn TerrainCompute> = match compute_ahead {
             Some(c) => c,
             None => Arc::new(crate::terrain_cache_compute::GpuTerrainCompute::new(&root).map_err(|e| e.to_string())?),
@@ -1751,20 +1844,17 @@ impl FrontendScene {
         let seed: Vec<WindowKey> = stages.iter().map(|s| s.key).collect();
         let descriptor = json!({"viewer": "realm front-end stages", "producer": "frontend",
             "stages": stages.iter().map(|s| json!({"name": s.name, "window": s.key.to_string(), "models": s.counts[0], "rows": s.counts[1]})).collect::<Vec<_>>()});
-        // The stage windows are produced, joined, admitted and demanded on threads while
-        // the device opens and the scene is built (Scene::new reads only their keys; the world host's W5 and early
-        // join). They were produced before the device (0.9 s of the profiled open). D2R_FE_SEED_OVERLAP=0: as
-        // before.
-        // Priming (the map and client hosts' prime rule): until the stage window is resident, the frame takes the
-        // staged uploads without the paced per-frame budget (8 ms / 48 MiB), which held the 0.5 GiB stage window for
-        // about 100 frames (GPU run 28). D2R_FE_PRIME=0: paced from the first frame.
+        // The stage windows are produced, joined, admitted and demanded on a scoped thread while
+        // the scene is built (`Scene::new_on` reads only their keys). `D2R_FE_SEED_OVERLAP=0`: as before.
+        // Priming: until the stage window is resident, the frame takes the staged uploads without
+        // the paced per-frame budget (`D2R_FE_PRIME=0`: paced from the first frame).
         let mut start_keys: Vec<String> = seed.iter().map(|k| k.to_string()).collect();
         start_keys.sort(); // the source's tiles are in key order
         let overlap = !std::env::var("D2R_FE_SEED_OVERLAP").is_ok_and(|v| v.trim() == "0");
-        let source: Result<Source, std::thread::JoinHandle<Result<Source, String>>> = if overlap {
+        let source: Result<Source, std::thread::ScopedJoinHandle<'scope, Result<Source, String>>> = if overlap {
             let pending = Source::begin_generated(&descriptor, "frontend", producer, &seed, WORKERS, PRODUCERS, seed.len().max(8), CACHE_MIB << 20, PIN_MIB << 20)
                 .map_err(|e| e.to_string())?;
-            let spawned = std::thread::Builder::new().name("realm stage windows".into()).spawn(move || -> Result<Source, String> {
+            let spawned = std::thread::Builder::new().name("realm stage windows".into()).spawn_scoped(workers, move || -> Result<Source, String> {
                 let mut s = pending.finish().map_err(|e| e.to_string())?;
                 s.first_frame = prime_on();
                 println!("realm stage source online {:.1} s (beside the scene build): {} windows", t0.elapsed().as_secs_f32(), s.tiles.len());
@@ -1783,30 +1873,12 @@ impl FrontendScene {
             Ok(src)
         };
         // A failed step from here on joins the stage windows before it returns.
-        let join = |s: Result<Source, std::thread::JoinHandle<Result<Source, String>>>| match s {
+        let join = |s: Result<Source, std::thread::ScopedJoinHandle<'scope, Result<Source, String>>>| match s {
             Ok(s) => Ok(s),
             Err(job) => job.join().unwrap_or_else(|_| Err("realm stage windows thread panicked".into())),
         };
-        let abandon = |s: Result<Source, std::thread::JoinHandle<Result<Source, String>>>| join(s).and_then(|s| s.shutdown().map_err(|e| e.to_string()));
+        let abandon = |s: Result<Source, std::thread::ScopedJoinHandle<'scope, Result<Source, String>>>| join(s).and_then(|s| s.shutdown().map_err(|e| e.to_string()));
         let source_ms = t_compute.elapsed().as_secs_f64() * 1e3 - compute_ms;
-        let t_device = Instant::now();
-        let dev = if let Some(a)=app { a.scene_device() } else {
-        let d = match crate::world_device::open_world_device(backend, false, "realm front-end Vulkan owner", &crate::world_device::plain_vulkan_owner) {
-            Ok(d) if d.info.device_type == wgpu::DeviceType::DiscreteGpu => d,
-            Ok(d) => {
-                let _ = abandon(source);
-                return Err(format!("realm: discrete GPU required, got {:?}", d.info.name));
-            }
-            Err(e) => {
-                let _ = abandon(source);
-                return Err(e);
-            }
-        };
-        Device { instance: d.instance, device: d.device, queue: d.queue, info: d.info, owner: d.owner }
-        };
-        *acquired = Some(dev.device.clone());
-        let _ = owner_tx.send(dev.owner.clone());
-        let device_ms = t_device.elapsed().as_secs_f64() * 1e3;
         // The scene's fact frames are a camera-translation pair (the foliage setter's root 0 must not change between
         // them): the first stage's camera at its own and at the last stage's whole-tile offset.
         let f0 = stages[0].camera.frame(stages[0].t, stages[0].near, 0.);
@@ -1850,7 +1922,7 @@ impl FrontendScene {
             }
         };
         let t_windows = Instant::now();
-        let src = match join(source) {
+        let mut src = match join(source) {
             Ok(s) => s,
             Err(e) => {
                 scene.stop_worker_ingress();
@@ -1862,6 +1934,23 @@ impl FrontendScene {
             key: s.key.to_string(), places: places.clone(), bound: None,
             prepared: detail_ahead(scene.args.root.clone(), scene.dev.device.clone(), scene.dev.queue.clone(), places.clone()),
         }));
+        // Dispatch already-prepared stage windows into `scene`'s facts/foliage workers before
+        // `SpotShadows::open` and `isolate.open`, so foliage pair translations overlap them
+        // instead of starting on warm frame 1 (`D2R_FE_POLL_SOURCE_EARLY=0` off).
+        if fe_poll_source_early_on() {
+            let mut sender = scene.on_prepared_sender();
+            let poll = src.poll(0, seed.len().max(8), &mut sender);
+            drop(sender); // Release the cloned senders before joining workers on failure.
+            if let Err(e) = poll {
+                scene.stop_worker_ingress();
+                let source = src.shutdown().map_err(|e| e.to_string());
+                let workers = scene.finish_workers();
+                return Err(super::scene_workers::failed(
+                    format!("realm stage windows poll: {e}"),
+                    super::scene_workers::outcomes([source, workers]),
+                ));
+            }
+        }
         let scene_ms = t_scene.elapsed().as_secs_f64() * 1e3;
         let t_join = Instant::now();
         let joined = hero_load.join().unwrap_or_else(|_| Err("the hero load thread panicked".into()));
@@ -1883,7 +1972,7 @@ impl FrontendScene {
                 println!("realm open split ms: stages {stages_ms:.0}, device {device_ms:.0}, scene {scene_ms:.0}, stage windows waited {windows_wait_ms:.0} after the scene, heroes {:.0} on a thread \
                     (waited {:.0} after the scene)", took.as_secs_f64() * 1e3, t_join.elapsed().as_secs_f64() * 1e3);
                 // The steps the line above leaves out, in the order they run on the open thread.
-                println!("realm open split, the other steps ms (loadperf): before the stages {before_ms:.0} (hero effect plan, prepared host {host_ms:.0}, early prefetch start), \
+                println!("realm open split, the other steps ms (loadperf): before the stages {before_ms:.0} (hero effect plan, prepared host {host_ms:.0}, waited {host_wait_ms:.0}, early prefetch start), \
                     terrain compute device {compute_ms:.0}, stage source begin {source_ms:.0}; the open began {:.0} ms after the process clock; stages built {} \
                     (D2R_FE_STAGES_PARALLEL=0: one after the other)", t_open.duration_since(t0).as_secs_f64() * 1e3, if stages_parallel { "side by side" } else { "one after the other" });
                 scene.frontend = Some(h);
@@ -2719,5 +2808,86 @@ mod stage_policy_installed {
             ]
         });
         assert!(has_player_item_animation(&serde_json::to_vec(&bow_json).unwrap()));
+    }
+
+    #[test]
+    fn prepared_overlap_gates_preserve_deterministic_ordering() {
+        assert!(stage_prewarm_before_prepared_ok(None, true));
+        assert!(stage_prewarm_before_prepared_ok(Some("1"), true));
+        assert!(stage_prewarm_before_prepared_ok(None, false));
+        assert!(stage_prewarm_before_prepared_ok(Some("0"), false));
+        assert!(!stage_prewarm_before_prepared_ok(Some("1"), false));
+        assert!(!stage_prewarm_before_prepared_ok(Some(" 1 "), false));
+    }
+
+    #[test]
+    fn overlap_with_prepared_runs_concurrently_enforces_barrier_and_joins_on_error() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        // Overlap enabled: independent work runs while prepared is in flight, and prepared
+        // completes before `overlap_with_prepared` returns to prepared-dependent consumers.
+        let (prep_started_tx, prep_started_rx) = mpsc::channel();
+        let (allow_prep_tx, allow_prep_rx) = mpsc::channel();
+        let prep_done = AtomicBool::new(false);
+        let prep_done_ref = &prep_done;
+        let (p, _wait_ms, t) = overlap_with_prepared(
+            true,
+            move || {
+                let _ = prep_started_tx.send(());
+                allow_prep_rx.recv().map_err(|e| e.to_string())?;
+                prep_done_ref.store(true, Ordering::Release);
+                Ok("prepared")
+            },
+            || {
+                prep_started_rx.recv().map_err(|e| e.to_string())?;
+                assert!(!prep_done.load(Ordering::Acquire), "independent work must overlap prepared");
+                allow_prep_tx.send(()).map_err(|e| e.to_string())?;
+                Ok("independent")
+            },
+        )
+        .expect("overlapped barrier succeeds");
+        assert_eq!((p, t), ("prepared", "independent"));
+        assert!(prep_done.load(Ordering::Acquire), "prepared must finish before barrier returns");
+
+        // Early independent error still joins the scoped prepared worker before returning.
+        let (err_started_tx, err_started_rx) = mpsc::channel();
+        let (err_release_tx, err_release_rx) = mpsc::channel();
+        let err_prep_done = AtomicBool::new(false);
+        let err_prep_done_ref = &err_prep_done;
+        let err = overlap_with_prepared(
+            true,
+            move || {
+                let _ = err_started_tx.send(());
+                let _ = err_release_rx.recv();
+                err_prep_done_ref.store(true, Ordering::Release);
+                Ok(())
+            },
+            || -> Result<(), String> {
+                err_started_rx.recv().map_err(|e| e.to_string())?;
+                let _ = err_release_tx.send(());
+                Err("stage build failed".into())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "stage build failed");
+        assert!(err_prep_done.load(Ordering::Acquire), "scoped prepared worker must join on early error");
+
+        // Overlap disabled (`D2R_FE_PREPARED_AHEAD=0`): prepared finishes strictly before independent starts.
+        let serial_done = AtomicBool::new(false);
+        let serial_done_ref = &serial_done;
+        let (p, wait_ms, t) = overlap_with_prepared(
+            false,
+            move || {
+                serial_done_ref.store(true, Ordering::Release);
+                Ok(1u8)
+            },
+            || {
+                assert!(serial_done.load(Ordering::Acquire));
+                Ok(2u8)
+            },
+        )
+        .expect("serial barrier succeeds");
+        assert_eq!((p, wait_ms, t), (1, 0.0, 2));
     }
 }

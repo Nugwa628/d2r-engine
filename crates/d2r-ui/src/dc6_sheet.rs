@@ -1,9 +1,13 @@
 use crate::assets::Sheet;
+pub use d2r_legacy::dc6::Dc6Frame;
 
 pub const UNITS_PALETTE: &str = "data/global/palette/units/pal.dat";
 
+#[cfg(test)]
 const DC6_VERSION: i32 = 6;
+#[cfg(test)]
 const DC6_HEADER_SIZE: usize = 24;
+#[cfg(test)]
 const DC6_FRAME_HEADER_SIZE: usize = 32;
 const MAX_ATLAS_W: u32 = 4096;
 
@@ -38,115 +42,8 @@ impl BgrPalette {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Dc6Frame {
-    pub flip: bool,
-    pub width: u32,
-    pub height: u32,
-    pub offset_x: i32,
-    pub offset_y: i32,
-    pub pixels: Vec<u8>,
-}
-
-fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, String> {
-    let slice = bytes.get(off..off + 4).ok_or_else(|| format!("DC6 truncated at offset {off}"))?;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn read_i32_le(bytes: &[u8], off: usize) -> Result<i32, String> {
-    Ok(read_u32_le(bytes, off)? as i32)
-}
-
 pub fn parse_dc6(bytes: &[u8]) -> Result<Vec<Dc6Frame>, String> {
-    if bytes.len() < DC6_HEADER_SIZE {
-        return Err(format!("DC6 header truncated ({} bytes)", bytes.len()));
-    }
-    let version = read_i32_le(bytes, 0)?;
-    if version != DC6_VERSION {
-        return Err(format!("unsupported DC6 version {version}"));
-    }
-    let directions = read_u32_le(bytes, 16)?;
-    let frames_per_direction = read_u32_le(bytes, 20)?;
-    let total_frames = (directions as usize)
-        .checked_mul(frames_per_direction as usize)
-        .ok_or_else(|| "DC6 frame count overflow".to_string())?;
-    let ptr_end = DC6_HEADER_SIZE
-        .checked_add(total_frames.saturating_mul(4))
-        .ok_or_else(|| "DC6 pointer table overflow".to_string())?;
-    if ptr_end > bytes.len() {
-        return Err(format!("DC6 pointer table truncated (need {ptr_end}, have {})", bytes.len()));
-    }
-
-    let mut frames = Vec::with_capacity(total_frames);
-    for idx in 0..total_frames {
-        let ptr = read_u32_le(bytes, DC6_HEADER_SIZE + idx * 4)? as usize;
-        let hdr_end = ptr
-            .checked_add(DC6_FRAME_HEADER_SIZE)
-            .ok_or_else(|| format!("DC6 frame {idx} pointer overflow"))?;
-        if hdr_end > bytes.len() {
-            return Err(format!("DC6 frame {idx} header truncated"));
-        }
-        let flip = read_u32_le(bytes, ptr)? != 0;
-        let width = read_u32_le(bytes, ptr + 4)?;
-        let height = read_u32_le(bytes, ptr + 8)?;
-        let offset_x = read_i32_le(bytes, ptr + 12)?;
-        let offset_y = read_i32_le(bytes, ptr + 16)?;
-        let length = read_u32_le(bytes, ptr + 28)? as usize;
-
-        let data_end = hdr_end
-            .checked_add(length)
-            .ok_or_else(|| format!("DC6 frame {idx} length overflow"))?;
-        let rle = bytes
-            .get(hdr_end..data_end)
-            .ok_or_else(|| format!("DC6 frame {idx} payload truncated"))?;
-
-        let w = width as usize;
-        let h = height as usize;
-        let pixel_count = w
-            .checked_mul(h)
-            .ok_or_else(|| format!("DC6 frame {idx} dimensions {w}x{h} overflow"))?;
-        let mut pixels = vec![0u8; pixel_count];
-
-        if w > 0 && h > 0 {
-            let mut x = 0usize;
-            let mut y = if flip { 0usize } else { h - 1 };
-            let mut cursor = 0usize;
-            while cursor < rle.len() {
-                let b = rle[cursor];
-                cursor += 1;
-                if b == 0x80 {
-                    x = 0;
-                    if flip {
-                        y += 1;
-                        if y >= h {
-                            break;
-                        }
-                    } else if y == 0 {
-                        break;
-                    } else {
-                        y -= 1;
-                    }
-                } else if (b & 0x80) != 0 {
-                    x += (b & 0x7F) as usize;
-                } else {
-                    let run = (b as usize).min(rle.len() - cursor);
-                    let row_off = y * w;
-                    for i in 0..run {
-                        let px = x + i;
-                        if px < w {
-                            pixels[row_off + px] = rle[cursor + i];
-                        }
-                    }
-                    cursor += run;
-                    x += run;
-                }
-            }
-        }
-
-        frames.push(Dc6Frame { flip, width, height, offset_x, offset_y, pixels });
-    }
-
-    Ok(frames)
+    d2r_legacy::dc6::Dc6::parse(bytes).map(|dc6| dc6.frames).map_err(|e| e.to_string())
 }
 
 pub fn decode_dc6_sheet(name: &str, bytes: &[u8], palette: &BgrPalette) -> Result<Sheet, String> {

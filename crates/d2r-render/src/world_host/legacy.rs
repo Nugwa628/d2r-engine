@@ -1669,6 +1669,9 @@ impl LegacyWorldView {
         swap: &wgpu::Texture,
         input: &LegacyFrameInput,
     ) -> Result<LegacyFrameOutput, String> {
+        // Refresh the process frame watchdog heartbeat on every Legacy 2D frame since the 3D
+        // `Scene::frame` path is intentionally bypassed while classic 2D mode is active.
+        crate::world_limits::heartbeat_beat();
         self.sync_active_plan();
         let now_s = f64::from(input.time_s);
         if now_s.is_finite() && now_s > self.last_env_time_s {
@@ -1724,7 +1727,7 @@ impl LegacyWorldView {
         let mut lights: Vec<LegacyLight> = Vec::with_capacity(
             self.preset_lights.len() + self.preset_ambient_objects.len() + input.overlays.len() + 24,
         );
-        lights.extend_from_slice(&self.preset_lights);
+        push_deduped_preset_lights(&self.preset_lights, &input.objects, &self.tables.objects, &mut lights);
 
         let mut unit_bounds = Vec::with_capacity(input.monsters.len());
         let mut unit_name_anchors = Vec::with_capacity(input.monsters.len());
@@ -2185,7 +2188,8 @@ impl LegacyWorldView {
             }
         }
 
-        let preset_ambients = self.preset_ambient_objects.clone();
+        // 4b. Static ambient preset flames (campfires/braziers) not already provided as live server objects.
+        let preset_ambients = std::mem::take(&mut self.preset_ambient_objects);
         for amb in &preset_ambients {
             let duplicated = input.objects.iter().any(|o| {
                 (o.subtile[0] - amb.subtile[0]).abs() <= 2.5
@@ -2274,6 +2278,7 @@ impl LegacyWorldView {
                 actors.push(actor);
             }
         }
+        self.preset_ambient_objects = preset_ambients;
 
         for item in &input.ground_items {
             let (dc6_opt, color_idx) = self.resolve_ground_item_sprite(item);
@@ -2471,7 +2476,8 @@ impl LegacyWorldView {
             anim_time_s: input.time_s,
             dt1_anim_fps: DT1_ANIM_FPS,
         };
-        let frame = self.presentation.renderer.render_tile_map(
+        let frame = render_legacy_software_frame(
+            &mut self.presentation.renderer,
             &self.tile_map,
             &params,
             &pl2,
@@ -2534,6 +2540,42 @@ impl LegacyWorldView {
             item_bounds,
             player_bounds,
         })
+    }
+}
+
+/// Renders a classic 2D software frame via `LegacyRenderer::render_tile_map` and refreshes the
+/// shared frame watchdog heartbeat so Legacy 2D frames never trigger a frame-hang timeout.
+fn render_legacy_software_frame<'a>(
+    renderer: &'a mut LegacyRenderer,
+    tile_map: &LegacyTileMap,
+    params: &LegacyTileMapFrameParams<'_>,
+    pl2: &Pl2,
+    camera_subtile_x: f32,
+    camera_subtile_y: f32,
+) -> &'a d2r_legacy::renderer::LegacyFrame {
+    crate::world_limits::heartbeat_beat();
+    renderer.render_tile_map(tile_map, params, pl2, camera_subtile_x, camera_subtile_y)
+}
+
+/// Appends static DS1 preset lights that are not already covered by a live server object light
+/// within 2.5 subtiles, preventing duplicate full-radius software light rasterization in towns.
+fn push_deduped_preset_lights(
+    preset_lights: &[LegacyLight],
+    live_objects: &[LegacyObjectInput],
+    object_defs: &HashMap<i32, ClassicObjectDef>,
+    out: &mut Vec<LegacyLight>,
+) {
+    for &light in preset_lights {
+        let duplicated = live_objects.iter().any(|o| {
+            (o.subtile[0] - light.world_x).abs() <= 2.5
+                && (o.subtile[1] - light.world_y).abs() <= 2.5
+                && object_defs
+                    .get(&o.objects_record)
+                    .is_some_and(|def| def.light_diameter_for_mode(o.mode) > 0.0)
+        });
+        if !duplicated {
+            out.push(light);
+        }
     }
 }
 
@@ -3427,6 +3469,91 @@ kit\tshie\tkit\t0\t0\t0\t0\t0\t0\tflpkit
                 0
             );
         }
+    }
+
+    #[test]
+    fn legacy_software_frame_advances_frame_watchdog_heartbeat() {
+        let pl2 = Pl2::synthetic_from_palette(Palette::grayscale());
+        let mut renderer = LegacyRenderer::new(LegacyRenderConfig::default());
+        let tile_map = LegacyTileMap::new();
+        let params = LegacyTileMapFrameParams {
+            ambient_light: 24,
+            ..Default::default()
+        };
+
+        let _ = render_legacy_software_frame(&mut renderer, &tile_map, &params, &pl2, 100.0, 100.0);
+        let first_hb = crate::world_limits::heartbeat_ms();
+        assert!(first_hb > 0, "Legacy 2D frame must arm and feed the frame watchdog heartbeat");
+        assert!(crate::world_limits::heartbeat_waiting());
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let _ = render_legacy_software_frame(&mut renderer, &tile_map, &params, &pl2, 100.0, 100.0);
+        let second_hb = crate::world_limits::heartbeat_ms();
+        assert!(
+            second_hb > first_hb,
+            "subsequent Legacy 2D frame must advance frame watchdog heartbeat ({first_hb} -> {second_hb})"
+        );
+    }
+
+    #[test]
+    fn deduped_preset_lights_skips_live_object_duplicates() {
+        let mut defs = HashMap::new();
+        defs.insert(
+            39,
+            ClassicObjectDef {
+                token: "fl".into(),
+                light_diameter: 14.0,
+                light_rgb: [1.0, 0.78, 0.45],
+                additive: true,
+                draw_under: 0,
+                x_offset: 0,
+                y_offset: 0,
+                modes: [ClassicObjectMode::default(); 8],
+            },
+        );
+        defs.insert(
+            267,
+            ClassicObjectDef {
+                token: "sh".into(),
+                light_diameter: 0.0,
+                light_rgb: [1.0, 1.0, 1.0],
+                additive: false,
+                draw_under: 0,
+                x_offset: 0,
+                y_offset: 0,
+                modes: [ClassicObjectMode::default(); 8],
+            },
+        );
+        let presets = vec![
+            LegacyLight::colored(100.0, 100.0, 12.6, 0.95, [1.0, 0.78, 0.45]),
+            LegacyLight::colored(140.0, 140.0, 12.6, 0.95, [1.0, 0.78, 0.45]),
+            LegacyLight::colored(180.0, 180.0, 12.6, 0.95, [1.0, 0.78, 0.45]),
+        ];
+        let live_objects = vec![
+            // Overlaps first preset light with a lit object -> preset skipped.
+            LegacyObjectInput {
+                supplier_key: 1,
+                objects_record: 39,
+                subtile: [101.0, 99.5],
+                mode: 0,
+                anim_time_s: 0.0,
+                selected: false,
+            },
+            // Overlaps second preset light with an unlit object (stash) -> preset kept.
+            LegacyObjectInput {
+                supplier_key: 2,
+                objects_record: 267,
+                subtile: [140.0, 140.0],
+                mode: 0,
+                anim_time_s: 0.0,
+                selected: false,
+            },
+        ];
+        let mut out = Vec::new();
+        push_deduped_preset_lights(&presets, &live_objects, &defs, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].world_x, out[0].world_y), (140.0, 140.0));
+        assert_eq!((out[1].world_x, out[1].world_y), (180.0, 180.0));
     }
 
     #[test]

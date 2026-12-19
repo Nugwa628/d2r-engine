@@ -62,7 +62,8 @@ use d2r_shader_iridia::{
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 fn bad(e: impl ToString) -> Error {
     Error::Invalid(format!("map display885: {}", e.to_string()))
@@ -543,6 +544,73 @@ fn apply_blend() -> wgpu::BlendState {
     }
 }
 
+fn overwrite_load_op() -> wgpu::LoadOp<wgpu::Color> {
+    // SAFETY: full-screen quad draws cover every target pixel with blending disabled.
+    wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() })
+}
+
+/// Dirty-state tracker for the 65^3 `LUT_COMBINE1` compute dispatch.
+/// Starts dirty so the first frame generates the LUT; subsequent frames skip the
+/// 9x9x9 compute dispatch unless the grading volume or calibration/HDR constants change.
+#[derive(Debug)]
+struct LutCombineCache {
+    dirty: AtomicBool,
+    grading_path: String,
+    calibration: crate::display_calibration::Calibration,
+    hdr: Option<crate::display_calibration::HdrOutput>,
+}
+
+impl LutCombineCache {
+    fn new(
+        grading_path: String,
+        calibration: crate::display_calibration::Calibration,
+        hdr: Option<crate::display_calibration::HdrOutput>,
+    ) -> Self {
+        Self {
+            dirty: AtomicBool::new(true),
+            grading_path,
+            calibration,
+            hdr,
+        }
+    }
+
+    fn mark_grading_changed(&mut self, norm_path: String) -> bool {
+        if self.grading_path == norm_path {
+            return false;
+        }
+        self.grading_path = norm_path;
+        self.dirty.store(true, Ordering::Release);
+        true
+    }
+
+    fn mark_calibration_changed(
+        &mut self,
+        calibration: crate::display_calibration::Calibration,
+        hdr: Option<crate::display_calibration::HdrOutput>,
+    ) -> bool {
+        if self.calibration == calibration && self.hdr == hdr {
+            return false;
+        }
+        self.calibration = calibration;
+        self.hdr = hdr;
+        self.dirty.store(true, Ordering::Release);
+        true
+    }
+
+    fn invalidate(&self) {
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::AcqRel)
+    }
+
+    #[cfg(test)]
+    fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+}
+
 /// One host instance of the original display chain bound to one scene HDR.
 pub struct MapDisplay {
     compute: wgpu::ComputePipeline,
@@ -588,10 +656,14 @@ pub struct MapDisplay {
     bloom_views: Vec<wgpu::TextureView>,
     output_view: wgpu::TextureView,
     pub receipt: serde_json::Value,
-    /// dlsskeys OP2: the upsample constants and the Sharpening value they hold.
+    /// The upsample constants and the Sharpening value they hold.
     sharpen: Sharpen,
     /// The LUT_COMBINE1 constant buffer and the Brightness / Color Blind values it holds.
     calibration_sync: crate::display_calibration::CalibrationSync,
+    /// Tracks whether `LUT_COMBINE1` must be re-dispatched before tonemapping.
+    lut_cache: LutCombineCache,
+    /// Optional direct-tonemap handoff registered by SMAA T2x to avoid a full-resolution copy.
+    smaa_bridge: Mutex<Option<Weak<crate::map_smaa::TonemapBridge>>>,
     /// The frame format this chain produces (SDR RGBA8 unless ui requested linear scRGB and AA is Off).
     frame_presentation: crate::display_hdr::Presentation,
 }
@@ -615,15 +687,17 @@ impl MapDisplay {
             return None;
         }
         let [_, cb] = final_constants_with(s.extent.0, s.extent.1, upsample_sharpen(now));
-        queue.write_buffer(&s.buffer, 0, &cb);
+        crate::frame_upload::write(queue, &s.buffer, 0, &cb);
         Some((std::mem::replace(&mut s.written, now), now))
     }
-    /// perf OP4: when the live Brightness (GammaHD) or Color Blind values changed, the 1280 B LUT_COMBINE1
-    /// block is written again; the LUT is generated every frame, so this frame's dispatch uses it.
+    /// When the live Brightness (GammaHD) or Color Blind values changed, the 1280 B LUT_COMBINE1
+    /// block is written again and the LUT cache is invalidated so the next frame regenerates it.
     pub fn sync_display_calibration(&mut self, queue: &wgpu::Queue) -> Option<(crate::display_calibration::Calibration, crate::display_calibration::Calibration)> {
         use crate::display_calibration::describe;
         match self.calibration_sync.sync(queue) {
             Ok(Some((was, now))) => {
+                self.lut_cache.mark_calibration_changed(now, self.calibration_sync.hdr_rows());
+                self.lut_cache.invalidate();
                 println!("perf OP4 display calibration: {} -> {} (LUT_COMBINE1 CB10 rows 35..46, 47, 49.w, 52.z)", describe(was), describe(now));
                 Some((was, now))
             }
@@ -634,8 +708,8 @@ impl MapDisplay {
             }
         }
     }
-    /// Uploads the active visual profile's 65^3 grading LUT into `_grading` when `path` changes.
-    /// `LUT_COMBINE1` dispatches every frame, so the combined display LUT updates on the same frame.
+    /// Uploads the active visual profile's 65^3 grading LUT into `_grading` when `path` changes,
+    /// marking `LUT_COMBINE1` dirty so the combined display LUT updates on the same frame.
     /// Returns `Ok(true)` when a new volume was uploaded.
     pub fn sync_grading_lut(&mut self, queue: &wgpu::Queue, root: &Path, path: &str) -> Result<bool> {
         let norm = norm_lut_path(path);
@@ -657,6 +731,7 @@ impl MapDisplay {
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(65 * 8), rows_per_image: Some(65) },
             self._grading.size(),
         );
+        self.lut_cache.mark_grading_changed(norm.clone());
         self.grading_path = norm;
         Ok(true)
     }
@@ -948,7 +1023,7 @@ impl MapDisplay {
         // Pyramid sizes come from the validated original schedule: bloom[i] is draw i's destination.
         let bloom: Vec<wgpu::Texture> = inputs.plan.bloom.iter().take(7).map(|d| make("885 original R11G11B10 bloom level", (d.viewport.0, d.viewport.1, 1), d2, r11, rt)).collect();
         let output = make(if frame_presentation.chain_ready() { "885 original display RGBA16F linear scRGB (perf OP4)" } else { "885 original display RGBA8" }, (w, h, 1), d2, output_format,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | output_usage);
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING | output_usage);
         // With AA on the same slot is the RGBA8 colour the host SMAA reads and writes
         // in place (no extra target: it replaces the F360 that AA off uses).
         let tonemapped = if final_after_aa {
@@ -1125,6 +1200,7 @@ impl MapDisplay {
         let bloom_fields: [f32; 4] = std::array::from_fn(|i| {
             f32::from_le_bytes(inputs.plan.bloom[0].source_cb32[i * 4..i * 4 + 4].try_into().unwrap())
         });
+        let lut_cache = LutCombineCache::new(inputs.grading_path.clone(), calibration_sync.written(), calibration_sync.hdr_rows());
         let mut grading_cache = std::collections::HashMap::new();
         grading_cache.insert(inputs.grading_path.clone(), inputs.grading.clone());
         Ok(Self {
@@ -1150,6 +1226,8 @@ impl MapDisplay {
             _constants: constants.into_iter().chain(final_constants).collect(),
             sharpen,
             calibration_sync,
+            lut_cache,
+            smaa_bridge: Mutex::new(None),
             frame_presentation,
             _grading: grading,
             grading_path: inputs.grading_path.clone(),
@@ -1217,13 +1295,30 @@ impl MapDisplay {
             self.upsample_pass(encoder, None);
         }
     }
+    fn resolve_smaa_bridge(&self) -> Option<Arc<crate::map_smaa::TonemapBridge>> {
+        if !crate::map_smaa::has_tonemap_bridges() {
+            return None;
+        }
+        let mut cached = self.smaa_bridge.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(weak) = cached.as_ref() {
+            if let Some(bridge) = weak.upgrade() {
+                return Some(bridge);
+            }
+            *cached = None;
+        }
+        let found = crate::map_smaa::lookup_tonemap_bridge(self.aa_target())?;
+        let bridge = found.upgrade()?;
+        *cached = Some(found);
+        Some(bridge)
+    }
+
     fn upsample_pass(&self, encoder: &mut wgpu::CommandEncoder, end_ts: Option<(&wgpu::QuerySet, u32)>) {
         let (w, h) = self.plan.extent;
         let colors = [Some(wgpu::RenderPassColorAttachment {
             view: &self.output_view,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            ops: wgpu::Operations { load: overwrite_load_op(), store: wgpu::StoreOp::Store },
         })];
         let timestamp_writes = end_ts.map(|(q, i)| wgpu::RenderPassTimestampWrites { query_set: q, beginning_of_pass_write_index: None, end_of_pass_write_index: Some(i) });
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("1124 ORIGINAL final upsample"), color_attachments: &colors, timestamp_writes, ..Default::default() });
@@ -1281,11 +1376,14 @@ impl MapDisplay {
         levels: &[wgpu::TextureView], groups: &[wgpu::BindGroup]) {
         for (index, draw) in plan.bloom.iter().enumerate() {
             let target = if draw.destination == 0 { destination } else { &levels[draw.destination - 1] };
+            // Cutoff (0) and downsamples (1..7) overwrite every pixel with blending disabled;
+            // apply passes (7..13) blend additively over the destination and must load prior contents.
+            let load = if index < 7 { overwrite_load_op() } else { wgpu::LoadOp::Load };
             let colors = [Some(wgpu::RenderPassColorAttachment {
                 view: target,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
             })];
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("885 ORIGINAL mode3 bloom"), color_attachments: &colors, ..Default::default() });
             pass.set_pipeline(if index == 0 {
@@ -1311,7 +1409,7 @@ impl MapDisplay {
     fn encode_chain_ts(&self, encoder: &mut wgpu::CommandEncoder, before_tonemap: &mut dyn FnMut(&mut wgpu::CommandEncoder, &wgpu::TextureView) -> Result<()>, end_ts: Option<(&wgpu::QuerySet, u32)>) -> Result<()> {
         let (w, h) = self.plan.extent;
         encoder.copy_texture_to_texture(self.input.as_image_copy(), self.bloom_scene.as_image_copy(), wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
-        {
+        if self.lut_cache.take_dirty() {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("885 ORIGINAL LUT_COMBINE1 65cube"), timestamp_writes: None });
             pass.set_pipeline(&self.compute);
             for (i, g) in self.compute_groups.iter().enumerate() {
@@ -1319,7 +1417,7 @@ impl MapDisplay {
             }
             pass.dispatch_workgroups(9, 9, 9);
         }
-        // 930 diagnostic stage toggles (stage decomposition only; unset = original chain):
+        // Diagnostic stage toggles (stage decomposition only; unset = original chain):
         // D2R_DISPLAY_STAGES contains "nobloom" (skip the 13 bloom draws) / "noatmo" (skip the
         // atmosphere apply hook before the tonemap).
         let stages = diagnostic_stages();
@@ -1331,13 +1429,15 @@ impl MapDisplay {
         if !stages.1 {
             before_tonemap(encoder, &self.bloom_scene_view)?;
         }
+        let bridge_arc = self.resolve_smaa_bridge();
         if !self.final_stage {
-            // D2R_FINAL_STAGE=0: the tonemap writes the RGBA8 output (no final stage, no vignette).
+            // D2R_FINAL_STAGE=0: the tonemap writes the RGBA8 output (or SMAA T2x color[c] directly).
+            let tonemap_view = bridge_arc.as_deref().map_or(&self.output_view, |b| b.acquire_tonemap_view());
             let colors = [Some(wgpu::RenderPassColorAttachment {
-                view: &self.output_view,
+                view: tonemap_view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                ops: wgpu::Operations { load: overwrite_load_op(), store: wgpu::StoreOp::Store },
             })];
             let timestamp_writes = end_ts.map(|(q, i)| wgpu::RenderPassTimestampWrites { query_set: q, beginning_of_pass_write_index: None, end_of_pass_write_index: Some(i) });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("885 ORIGINAL source tonemap"), color_attachments: &colors, timestamp_writes, ..Default::default() });
@@ -1350,11 +1450,12 @@ impl MapDisplay {
             pass.draw(0..6, 0..1);
             return Ok(());
         }
+        let tonemap_view = bridge_arc.as_deref().map_or(&self.tonemapped_view, |b| b.acquire_tonemap_view());
         let colors = [Some(wgpu::RenderPassColorAttachment {
-            view: &self.tonemapped_view,
+            view: tonemap_view,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            ops: wgpu::Operations { load: overwrite_load_op(), store: wgpu::StoreOp::Store },
         })];
         {
             // With AA on the tonemap pass ends the chain, so it carries the end timestamp.
@@ -1568,5 +1669,61 @@ mod tests {
         let inputs = DisplayInputs::load(&root).unwrap();
         assert_eq!((inputs.vignette.width, inputs.vignette.height), (1024, 576));
         println!("{}", serde_json::to_string_pretty(&p.receipt).unwrap());
+    }
+
+    #[test]
+    fn lut_combine_cache_invalidates_only_on_input_changes() {
+        use crate::display_calibration::{Calibration, HdrOutput};
+        let base_cal = Calibration::default();
+        let mut cache = LutCombineCache::new(DEFAULT_GRADING_LUT.to_owned(), base_cal, None);
+
+        // Initial state is dirty so the first frame populates the 65^3 LUT.
+        assert!(cache.is_dirty());
+        assert!(cache.take_dirty());
+        assert!(!cache.is_dirty());
+        assert!(!cache.take_dirty());
+
+        // No-op updates must keep the cache clean.
+        assert!(!cache.mark_grading_changed(DEFAULT_GRADING_LUT.to_owned()));
+        assert!(!cache.mark_calibration_changed(base_cal, None));
+        assert!(!cache.take_dirty());
+
+        // Switching grading LUT invalidates exactly once.
+        assert!(cache.mark_grading_changed("data/hd/env/lut/act2_desert.dds".to_owned()));
+        assert!(cache.take_dirty());
+        assert!(!cache.take_dirty());
+
+        // Changing GammaHD, color-blind mode, or color-blind strength invalidates.
+        let gamma_cal = Calibration { gamma_hd: 2600, ..base_cal };
+        assert!(cache.mark_calibration_changed(gamma_cal, None));
+        assert!(cache.take_dirty());
+        assert!(!cache.take_dirty());
+
+        let cb_cal = Calibration { mode: 2, strength: 75, ..gamma_cal };
+        assert!(cache.mark_calibration_changed(cb_cal, None));
+        assert!(cache.take_dirty());
+        assert!(!cache.take_dirty());
+
+        // Changing HDR parameters invalidates even when SDR calibration is unchanged.
+        let hdr_a = HdrOutput {
+            paper_white: 200,
+            max_luminance: 600,
+            contrast: 200,
+            display_min_luminance: 0.0,
+            anti_aliasing: 3,
+            upscaler: false,
+        };
+        let hdr_b = HdrOutput { paper_white: 300, ..hdr_a };
+        assert!(cache.mark_calibration_changed(cb_cal, Some(hdr_a)));
+        assert!(cache.take_dirty());
+        assert!(!cache.mark_calibration_changed(cb_cal, Some(hdr_a)));
+        assert!(!cache.take_dirty());
+        assert!(cache.mark_calibration_changed(cb_cal, Some(hdr_b)));
+        assert!(cache.take_dirty());
+
+        // Explicit invalidation forces a rebuild on the next dispatch.
+        cache.invalidate();
+        assert!(cache.take_dirty());
+        assert!(!cache.take_dirty());
     }
 }

@@ -1511,6 +1511,10 @@ pub struct Scene {
     pub caster_warm_checked: BTreeSet<String>,
     pub caster_warm_rx: Option<mpsc::Receiver<(String, sh::GeneratedCasterStats, f64)>>,
     pub shadow_targets: sh::ShadowTargets,
+    shadow_static_slice0: Option<(wgpu::Texture, wgpu::TextureView)>,
+    shadow_slice0_cache: sh::Slice0CacheState,
+    shadow_slice1_cache: sh::Slice1CacheState,
+    shadow_static_casters_gen: u64,
     pub decals: Option<super::decals::Decals>,
     /// receives_decals: the model decal receiver's grid and arrays (None: off or not built).
     pub model_decals: Option<crate::model_decals::ModelDecals>,
@@ -1552,6 +1556,12 @@ pub struct Scene {
     pub caster_depth: Option<crate::classfx::paladin_aura::caster_depth::CasterDepth>,
     /// DLSS Super Resolution (None unless D2R_DLSS_SR / --dlss-sr).
     pub sr: Option<super::sr::ViewerSr>,
+    /// Lightweight HDR + depth resampler when Render Scale is active without DLSS SR.
+    pub render_scaler: Option<super::sr::RenderScaleUpscaler>,
+    /// Active internal render scale percentage (`50..=150`, default `100`).
+    pub resolution_scale: u32,
+    /// Cached extent-independent SMAA programs reused across live resizes.
+    pub smaa_programs: Option<Arc<crate::map_smaa::SmaaPrograms>>,
     /// What a live Video setting switch re-creates from (scene/live.rs).
     /// world step 5d-2: the live switch kit's inputs, taken by the viewer Scene (viewer scene.rs: Kit::new).
     pub kit_inputs: Option<(Arc<md::DisplayPrograms>, md::DisplayInputs, Arc<atm::AtmospherePrograms>)>,
@@ -1618,6 +1628,7 @@ pub struct Scene {
     pub extra_received: BTreeSet<String>,
     pub fact_frames: (AuthoredFrame, AuthoredFrame),
     pub coverages: std::collections::VecDeque<(t::TerrainCoverage, sm::StandardCoverage)>,
+    pub coverage_submissions: std::collections::VecDeque<wgpu::SubmissionIndex>,
     pub pending_gpu: BTreeMap<u64, usize>,
     pub gpu_times: BTreeMap<u64, f64>,
     pub events: Vec<Value>,
@@ -2205,9 +2216,17 @@ impl Scene {
         let depth = target(t::scene_depth_format(), "906 depth"); // depth24
         let (hdr_v, normal_v, depth_v) = (hdr.create_view(&Default::default()), normal.create_view(&Default::default()), depth.create_view(&Default::default()));
         let sr = super::sr::ViewerSr::new(device, queue, &depth_v)?;
-        let (display_in, out_depth_v) = match &sr {
-            Some(s) => (s.output(), s.depth_out_view().clone()),
-            None => (&hdr, depth_v.clone()),
+        let out_ext = super::extent::ext();
+        let render_ext = super::extent::scene_ext();
+        let render_scaler = if sr.is_none() && render_ext != out_ext {
+            Some(super::sr::RenderScaleUpscaler::new(device, queue, &hdr, &depth_v, render_ext, out_ext)?)
+        } else {
+            None
+        };
+        let (display_in, out_depth_v) = match (&sr, &render_scaler) {
+            (Some(s), _) => (s.output(), s.depth_out_view().clone()),
+            (None, Some(sc)) => (sc.output(), sc.depth_out_view().clone()),
+            (None, None) => (&hdr, depth_v.clone()),
         };
         let dp = match pre.as_mut().and_then(|p| take(&mut p.display, &mut p.log, "display programs")) {
             Some(p) => p,
@@ -2225,17 +2244,26 @@ impl Scene {
             Some(p) => p,
             None => atm::AtmospherePrograms::prepare(&args.root, &device.limits())?,
         };
-        // prep B12: SMAA/ASSAO programs from the start thread when present (else prepared here).
-        // Taken before the atmosphere; ASSAO is built beside the atmosphere and
-        // SMAA (D2R_SCENE_PIPES=0: after them, as before).
-        let smaa_programs = pre.as_mut().and_then(|p| take(&mut p.smaa, &mut p.log, "SMAA programs"));
+        // SMAA/ASSAO programs from the start thread when present (else prepared here);
+        // keep the extent-independent SMAA programs cached on the scene for fast live resizes.
+        let aa_mode = crate::map_smaa::AaMode::from_env()?;
+        let prewarmed_smaa = pre.as_mut().and_then(|p| take(&mut p.smaa, &mut p.log, "SMAA programs"));
+        let smaa_programs = if aa_mode == crate::map_smaa::AaMode::Off {
+            None
+        } else {
+            match prewarmed_smaa {
+                Some(p) => Some(p),
+                None => Some(crate::map_smaa::SmaaPrograms::prepare(&args.root, &device.limits())?),
+            }
+        };
+        let smaa_for_init = smaa_programs.clone();
         let assao_programs = pre.as_mut().and_then(|p| take(&mut p.assao, &mut p.log, "ASSAO programs"));
         let (atmosphere_result, assao_result) = build_in_parallel(
             "ASSAO",
             || -> Result<_, Any> {
                 let atmosphere = atm::MapAtmosphere::new(device, queue, &atmo_programs, &out_depth_v, (super::extent::ext()[0], super::extent::ext()[1]), display.bloom_scene.format())?; // formats HOOK (HDR o0 in the original R11G11B10_FLOAT; off D2R_FORMAT_HDR=0) (the atmosphere writes the bloom scene)
                 let atmo_env = atm::AtmosphereEnvironment::new(&env)?;
-                let smaa = crate::map_smaa::MapSmaa::from_env_with(device, queue, &args.root, smaa_programs, display.aa_target(), &out_depth_v, &atmosphere.linear_depth)?; // 925 HOOK (dlss: output-size depth): original SMAA (D2R_ANTIALIASING)
+                let smaa = crate::map_smaa::MapSmaa::new_with(device, queue, &args.root, aa_mode, smaa_for_init, display.aa_target(), &out_depth_v, &atmosphere.linear_depth)?;
                 Ok((atmosphere, atmo_env, smaa))
             },
             || crate::map_assao::MapAssao::from_env_with(device, queue, &args.root, assao_programs, &hdr, &normal_v, &depth_v), // 925 HOOK (AO): original ASSAO (D2R_AMBIENT_OCCLUSION)
@@ -2581,6 +2609,10 @@ impl Scene {
             caster_warm_checked: BTreeSet::new(),
             caster_warm_rx,
             shadow_targets,
+            shadow_static_slice0: None,
+            shadow_slice0_cache: sh::Slice0CacheState::default(),
+            shadow_slice1_cache: sh::Slice1CacheState::default(),
+            shadow_static_casters_gen: 0,
             decals: super::decals::Decals::new(&args.root, pipeline.clone()).map(|mut d| {
                 if let Some(m) = &model_decals { d.share_model(m); }
                 d
@@ -2717,6 +2749,9 @@ impl Scene {
             hdr,
             hdr_v,
             sr,
+            render_scaler,
+            resolution_scale: super::extent::resolution_scale_pct(),
+            smaa_programs,
             kit_inputs: Some((dp, di, atmo_programs)),
             display_bloom,
             normal_v,
@@ -2756,6 +2791,7 @@ impl Scene {
             extra_received: BTreeSet::new(),
             fact_frames,
             coverages: Default::default(),
+            coverage_submissions: Default::default(),
             pending_gpu: BTreeMap::new(),
             gpu_times: BTreeMap::new(),
             events: start_events,
@@ -2887,7 +2923,12 @@ impl Scene {
         if let Ok(wk) = d2r_map::map_vfx::parse_window(k) {
             self.resident_keys.remove(&wk);
         }
-        self.dropper.drop_after_frame(f, (self.bound.remove(k), self.bound_models.remove(k), self.bound_casters.remove(k), self.bound_alpha.remove(k)));
+        let removed_caster = self.bound_casters.remove(k);
+        let removed_alpha = self.bound_alpha.remove(k);
+        if removed_caster.is_some() || removed_alpha.is_some() {
+            self.shadow_static_casters_gen = self.shadow_static_casters_gen.wrapping_add(1);
+        }
+        self.dropper.drop_after_frame(f, (self.bound.remove(k), self.bound_models.remove(k), removed_caster, removed_alpha));
         self.dropper.drop_after_frame(f, self.grass_dom.as_ref().and_then(|d| d.height.as_ref()).and_then(|h| h.remove_terrain(k))); // grass B1
         if let Some(g) = self.bound_grass.remove(k) {
             self.dropper.drop_after_frame(f, g);
@@ -3567,6 +3608,7 @@ impl Scene {
         crate::timeline::ev("frame_begin", 0);
         let now = self.world_time.seconds;
         let clock = self.clock_base.map_or(0, |b| frame.saturating_sub(b)); // prep scene clock
+        let unjittered_projection = f.projection;
         let mut jittered_frame = f.clone(); // 925 HOOK: T2x jitter on this frame's camera
         self.smaa.begin_frame(&jittered_frame.view, &mut jittered_frame.projection, clock)?; // 925 HOOK
         if let Some(sr) = self.sr.as_mut() {
@@ -4490,10 +4532,11 @@ impl Scene {
         // The world spot maps and receiver rows of this frame; the casting spots enter the grid.
         if let Some(mut ws) = self.world_spot.take() {
             if self.frontend.is_some() || self.light_sources.active_spot_piece.is_some() {
+                ws.clear_pending();
                 self.light_sources.world_casters.clear();
                 self.world_spot = Some(ws);
             } else {
-                match ws.frame(&self.dev, &mut self.light_sources, &self.bound_models, &self.caster_bounds, &f.view) {
+                match ws.prepare_frame(&self.dev, &mut self.light_sources, &self.bound_models, &self.caster_bounds, &f.view) {
                     Ok(()) => self.world_spot = Some(ws),
                     Err(e) => {
                         println!("1211 world spot shadow pass STOPPED ({e}): the casting spots leave the grid");
@@ -4704,11 +4747,11 @@ impl Scene {
                         // looking above the horizon) or a per-frame fit error draws this frame
                         // through the shadows-off path (no shadow passes, terrain without the
                         // shadow term). The original fit is unguarded (sh::EMPTY_LIGHT_VOLUME).
-                        shadow_fit = Some(match sh::FrameLight::try_from_bank(&b_arc, focus, &f.view, &f.projection, sh::shadow_quality() /* D2R_SHADOW_QUALITY=1..4 and the live seam; default 3 */) {
+                        shadow_fit = Some(match sh::FrameLight::try_from_bank_snapped(&b_arc, focus, &f.view, &unjittered_projection, sh::shadow_quality() /* D2R_SHADOW_QUALITY=1..4 and the live seam; default 3 */) {
                             Ok(Some(mut l)) => {
                                 if !self.hide_avatar_dead && let Some(a) = self.player_actor.as_mut() {
                                     secondary_shadow_frame = a.active_actor_mut().fresh_secondary_frame(
-                                        &device, &self.shadow_targets, frame, focus, &f.view, &f.projection, self.args.shadows)?;
+                                        &device, &self.shadow_targets, frame, focus, &f.view, &unjittered_projection, self.args.shadows)?;
                                     if let Some(secondary) = &secondary_shadow_frame {
                                         l.slice1 = secondary.fit.slice.clone();
                                         let darkness = sh::character_darkness_from_bank(&b_arc)?;
@@ -4720,7 +4763,7 @@ impl Scene {
                                 // focus, so the monsters, NPCs and other players still cast. D2R_UNIT_CASTERS=0: player only.
                                 slice1_fit = secondary_shadow_frame.as_ref().map(|s| s.fit.clone());
                                 if slice1_fit.is_none() && crate::map_actor_shadow::unit_casters::on() {
-                                    match crate::map_actor_shadow::secondary_shadow::unit_fit(&self.shadow_targets, focus, &f.view, &f.projection) {
+                                    match crate::map_actor_shadow::secondary_shadow::unit_fit(&self.shadow_targets, focus, &f.view, &unjittered_projection) {
                                         Ok(fit) => {
                                             l.slice1 = fit.slice.clone();
                                             let darkness = sh::character_darkness_from_bank(&b_arc)?;
@@ -4997,7 +5040,7 @@ impl Scene {
                             frame,
                             focus,
                             &f.view,
-                            &f.projection,
+                            &unjittered_projection,
                             self.args.shadows,
                         )?;
                     }
@@ -5522,115 +5565,279 @@ impl Scene {
         };
         let draw_start = Instant::now();
         gpu_trace::begin(&mut encoder, gpu_trace::Pass::Shadow);
+        if let Some(ws) = self.world_spot.as_mut() {
+            if let Err(e) = ws.encode_pending(&queue, &mut encoder) {
+                println!("1211 world spot shadow encode STOPPED ({e}): the casting spots leave the grid");
+                self.light_sources.world_casters.clear();
+                self.world_spot = None;
+            }
+        }
         #[allow(unused_mut)]
         let mut units_slice1 = 0usize; // Unit slice-1 caster draws this frame
         if let Some(l) = &light {
             let slot = (frame % 3) as u32;
-            self.caster_pipe.write_view(&queue, slot, &l.slice0.clip);
-            for (i, view) in self.shadow_targets.slice_views.iter().enumerate() {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some(if i == 0 { "906 shadow slice0 key light" } else { "shadow slice1 (character shadow)" }),
-                    color_attachments: &[],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(self.depth_policy.clear), store: wgpu::StoreOp::Store }), stencil_ops: None }),
-                    ..Default::default()
-                });
-                if i == 0 {
-                    pass.set_pipeline(&self.caster_pipe.pipeline);
-                    if crate::map_actor_shadow::shadow_record_fast_on() {
-                        let mut caster_bundles: Vec<&wgpu::RenderBundle> = Vec::with_capacity(self.bound_casters.len() * 4);
-                        let mut direct_casters = Vec::new();
-                        for c in self.bound_casters.values() {
-                            c.check()?;
-                            if c.collect_bundles(slot, &l.slice0.clip, &mut caster_bundles).is_none() {
-                                direct_casters.push(c);
-                            }
-                        }
-                        if !caster_bundles.is_empty() {
-                            pass.execute_bundles(caster_bundles);
-                            pass.set_pipeline(&self.caster_pipe.pipeline);
-                        }
-                        for c in direct_casters {
-                            let _ = c.record(&mut pass, slot, &l.slice0.clip);
-                        }
-                    } else {
-                        for c in self.bound_casters.values() {
-                            c.check()?;
-                            let _ = c.record(&mut pass, slot, &l.slice0.clip);
+            let slice0_player = !(crate::map_actor_shadow::secondary_shadow::unit_slice1_on() && secondary_shadow_frame.is_some());
+            let held_slice0 = crate::held_casters::held_slice0_on();
+            let has_foliage_casters = {
+                #[cfg(feature = "map-scene")]
+                {
+                    self.foliage_shared.is_some() && !foliage_caster_keys.is_empty()
+                }
+                #[cfg(not(feature = "map-scene"))]
+                {
+                    false
+                }
+            };
+            let has_dynamic_slice0 = has_foliage_casters
+                || (!self.hide_avatar_dead && slice0_player && self.player_actor.is_some() && shadow_trace::player_caster_on())
+                || (!self.hide_avatar_dead && (slice0_player || held_slice0) && self.weapons.is_some())
+                || (held_slice0 && self.others.is_some())
+                || (held_slice0 && self.cows.as_ref().is_some_and(|c| c.drawn_last_frame > 0));
+            let hidden_hash = compute_shadow_hidden_hash(&self.bound_casters, &self.bound_alpha);
+            let static_key = sh::StaticSlice0Key::new(&l.slice0.clip, self.shadow_static_casters_gen, hidden_hash);
+            let s0_action = self.shadow_slice0_cache.plan(sh::shadow_cache_on(), static_key, has_dynamic_slice0);
+            if matches!(
+                s0_action,
+                sh::Slice0Action::PromoteStaticAndDynamic
+                    | sh::Slice0Action::BackupLiveAndDynamic
+                    | sh::Slice0Action::CopyStaticAndDynamic
+                    | sh::Slice0Action::RestoreStaticOnly
+            ) && self.shadow_static_slice0.is_none()
+            {
+                self.shadow_static_slice0 = Some(sh::ShadowTargets::create_static_slice0(&device));
+            }
+            if !matches!(s0_action, sh::Slice0Action::SkipAll | sh::Slice0Action::RestoreStaticOnly) {
+                self.caster_pipe.write_view(&queue, slot, &l.slice0.clip);
+            }
+            let record_static = |pass: &mut wgpu::RenderPass<'_>,
+                                 caster_pipe: &sh::CasterPipeline,
+                                 bound_casters: &BTreeMap<String, sh::CasterWindow>,
+                                 bound_alpha: &BTreeMap<String, at::AlphaThresholdWindow>|
+             -> Result<(), Any> {
+                pass.set_pipeline(&caster_pipe.pipeline);
+                if crate::map_actor_shadow::shadow_record_fast_on() {
+                    let mut caster_bundles: Vec<&wgpu::RenderBundle> = Vec::with_capacity(bound_casters.len() * 4);
+                    let mut partial_casters = Vec::new();
+                    for c in bound_casters.values() {
+                        c.check()?;
+                        if c.collect_bundles_partial(slot, &l.slice0.clip, &mut caster_bundles).0 {
+                            partial_casters.push(c);
                         }
                     }
-                    // parts 2b: alpha-tested casters (ps_alpha_threshold_shadows_p-1); none with D2R_AT_IN_BANK=0 (default on)
-                    if !self.bound_alpha.is_empty() {
-                        for a in self.bound_alpha.values() {
-                            a.check()?;
-                            let _ = a.record_casters(&mut pass, slot, &l.slice0.clip);
-                        }
-                        pass.set_pipeline(&self.caster_pipe.pipeline);
+                    if !caster_bundles.is_empty() {
+                        pass.execute_bundles(caster_bundles);
+                        pass.set_pipeline(&caster_pipe.pipeline);
                     }
-                    // Foliage casters (vs_models_shadows_v-1 + ps_alpha_threshold_shadows_p-1) of the
-                    // foliage windows staged this frame; D2R_FOLIAGE_SHADOW=0 attaches none.
+                    for c in partial_casters {
+                        let _ = c.record_partial(pass, slot, &l.slice0.clip);
+                    }
+                } else {
+                    for c in bound_casters.values() {
+                        c.check()?;
+                        let _ = c.record(pass, slot, &l.slice0.clip);
+                    }
+                }
+                if !bound_alpha.is_empty() {
+                    for a in bound_alpha.values() {
+                        a.check()?;
+                        let _ = a.record_casters(pass, slot, &l.slice0.clip);
+                    }
+                    pass.set_pipeline(&caster_pipe.pipeline);
+                }
+                Ok(())
+            };
+            macro_rules! record_slice0_dynamic {
+                ($pass:expr) => {{
                     #[cfg(feature = "map-scene")]
                     if let Some(fs) = &self.foliage_shared {
                         let mut n = 0;
                         let caster_start = Instant::now();
                         for k in &foliage_caster_keys {
                             if let Some(fw) = self.bound_foliage.get(k) {
-                                n += fw.gpu.record_casters(&mut pass, &fs.pipeline, slot).map_err(|e| format!("light1124 foliage casters {k}: {e}"))?;
+                                n += fw.gpu.record_casters(&mut $pass, &fs.pipeline, slot).map_err(|e| format!("light1124 foliage casters {k}: {e}"))?;
                             }
                         }
                         crate::frame_trace::add_since(crate::frame_trace::Slot::EncFoliageCastersNs, caster_start);
                         if n > 0 {
-                            pass.set_pipeline(&self.caster_pipe.pipeline);
+                            $pass.set_pipeline(&self.caster_pipe.pipeline);
                         }
                     }
-                    // pf HOOK (actor-prop-shadows-missing (a)): with the slice-1 character shadow bound, the player and its
-                    // held items stay out of slice 0 (runtime unit shadowMask 4 has no slice-0 bit). D2R_UNIT_SLICE1=0: old.
-                    let slice0_player = !(crate::map_actor_shadow::secondary_shadow::unit_slice1_on() && secondary_shadow_frame.is_some());
                     if !self.hide_avatar_dead && slice0_player && let Some(a) = self.player_actor.as_mut().filter(|_| shadow_trace::player_caster_on()) {
-                        // diablo player shadow: slice-0 caster (original shadow programs).
-                        let draws = a.active_actor_mut().record_shadow(&queue, &mut pass, &l.slice0.clip, &self.caster_pipe.pipeline);
+                        let draws = a.active_actor_mut().record_shadow(&queue, &mut $pass, &l.slice0.clip, &self.caster_pipe.pipeline);
                         bench_scene_trace::shadow(&mut bench, "avatar_slice0", draws, &l.slice0.clip);
                     }
-                    // A held item keeps its unit's shadowMask 3 (category 4:
-                    // no instance mask write), so it casts into slice 0 with the
-                    // slice-1 body caster bound too; the other players' held items likewise. D2R_HELD_SLICE0=0: pf.
-                    let held_slice0 = crate::held_casters::held_slice0_on();
                     if !self.hide_avatar_dead && (slice0_player || held_slice0) && let Some(w) = self.weapons.as_mut() {
-                        let draws = w.record_shadow(&device, &queue, &mut pass, &self.caster_pipe, slot); // Held items in slice 0
+                        let draws = w.record_shadow(&device, &queue, &mut $pass, &self.caster_pipe, slot);
                         bench_scene_trace::shadow(&mut bench, "avatar_held_slice0", draws, &l.slice0.clip);
                     }
                     if let Some(o) = self.others.as_mut() {
-                        let draws = o.record_held_slice0(&device, &queue, &mut pass, &self.caster_pipe, slot);
+                        let draws = o.record_held_slice0(&device, &queue, &mut $pass, &self.caster_pipe, slot);
                         crate::map_actor_shadow::unit_casters::note_held(draws);
                         bench_scene_trace::shadow(&mut bench, "other_held_slice0", draws, &l.slice0.clip);
                     }
-                    // Monster UnitAttachmentComponent items (category 4, shadowMask 3).
                     if let Some(c) = self.cows.as_mut() {
-                        crate::map_actor_shadow::unit_casters::note_monster_held(c.record_held_slice0(&device, &queue, &mut pass, &self.caster_pipe, slot));
+                        crate::map_actor_shadow::unit_casters::note_monster_held(c.record_held_slice0(&device, &queue, &mut $pass, &self.caster_pipe, slot));
                     }
-                } else if let Some(slice_fit) = &slice1_fit {
-                    if let Some(secondary) = &secondary_shadow_frame
-                        && !self.hide_avatar_dead && let Some(a) = self.player_actor.as_mut().filter(|_| shadow_trace::player_caster_on()) {
-                        let draws = a.active_actor_mut().record_fresh_secondary(&queue, &mut pass, secondary, &self.caster_pipe.pipeline)?;
-                        bench_scene_trace::shadow(&mut bench, "avatar_slice1", draws, &secondary.fit.slice.clip);
+                }};
+            }
+            match s0_action {
+                sh::Slice0Action::SkipAll => {}
+                sh::Slice0Action::RestoreStaticOnly => {
+                    self.shadow_targets.copy_slice0_from(&mut encoder, &self.shadow_static_slice0.as_ref().unwrap().0);
+                }
+                sh::Slice0Action::RenderStaticDirect => {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("906 shadow slice0 key light"),
+                        color_attachments: &[],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &self.shadow_targets.slice_views[0],
+                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(self.depth_policy.clear), store: wgpu::StoreOp::Store }),
+                            stencil_ops: None,
+                        }),
+                        ..Default::default()
+                    });
+                    record_static(&mut pass, &self.caster_pipe, &self.bound_casters, &self.bound_alpha)?;
+                }
+                sh::Slice0Action::RenderAllDirect => {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("906 shadow slice0 key light"),
+                        color_attachments: &[],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &self.shadow_targets.slice_views[0],
+                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(self.depth_policy.clear), store: wgpu::StoreOp::Store }),
+                            stencil_ops: None,
+                        }),
+                        ..Default::default()
+                    });
+                    record_static(&mut pass, &self.caster_pipe, &self.bound_casters, &self.bound_alpha)?;
+                    record_slice0_dynamic!(pass);
+                }
+                sh::Slice0Action::PromoteStaticAndDynamic => {
+                    {
+                        let static_view = &self.shadow_static_slice0.as_ref().unwrap().1;
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("shadow slice0 static cache"),
+                            color_attachments: &[],
+                            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                                view: static_view,
+                                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(self.depth_policy.clear), store: wgpu::StoreOp::Store }),
+                                stencil_ops: None,
+                            }),
+                            ..Default::default()
+                        });
+                        record_static(&mut pass, &self.caster_pipe, &self.bound_casters, &self.bound_alpha)?;
                     }
-                    // Monsters, NPCs and companions (category-1 shadowMask 8) and
-                    // the other players (shadowMask 4) into the same slice-1 texture with the player's fit.
-                    // D2R_UNIT_CASTERS=0: none.
-                    if let Some(c) = self.cows.as_mut() {
-                        units_slice1 += c.record_slice1(&queue, &mut pass, slice_fit, self.args.shadows, &self.caster_pipe.pipeline);
-                    }
-                    if let Some(o) = self.others.as_mut() {
-                        let draws = {
-                            let capture = bench_scene_trace::capture(&mut bench, "other_slice1_actors");
-                            let draws = o.record_slice1(&device, &queue, &mut pass, &self.shadow_targets, frame, focus, &f.view, &f.projection, self.args.shadows, &self.caster_pipe.pipeline);
-                            if let Some(c) = capture { c.finish(o.actors()); }
-                            draws
-                        };
-                        units_slice1 += draws;
-                        bench_scene_trace::other_shadow(&mut bench, draws);
-                    }
+                    self.shadow_targets.copy_slice0_from(&mut encoder, &self.shadow_static_slice0.as_ref().unwrap().0);
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("shadow slice0 dynamic overlay"),
+                        color_attachments: &[],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &self.shadow_targets.slice_views[0],
+                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                            stencil_ops: None,
+                        }),
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(&self.caster_pipe.pipeline);
+                    record_slice0_dynamic!(pass);
+                }
+                sh::Slice0Action::BackupLiveAndDynamic => {
+                    self.shadow_targets.copy_slice0_to(&mut encoder, &self.shadow_static_slice0.as_ref().unwrap().0);
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("shadow slice0 dynamic overlay"),
+                        color_attachments: &[],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &self.shadow_targets.slice_views[0],
+                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                            stencil_ops: None,
+                        }),
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(&self.caster_pipe.pipeline);
+                    record_slice0_dynamic!(pass);
+                }
+                sh::Slice0Action::CopyStaticAndDynamic => {
+                    self.shadow_targets.copy_slice0_from(&mut encoder, &self.shadow_static_slice0.as_ref().unwrap().0);
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("shadow slice0 dynamic overlay"),
+                        color_attachments: &[],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &self.shadow_targets.slice_views[0],
+                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                            stencil_ops: None,
+                        }),
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(&self.caster_pipe.pipeline);
+                    record_slice0_dynamic!(pass);
                 }
             }
+
+            let player_slice1 = secondary_shadow_frame.is_some()
+                && !self.hide_avatar_dead
+                && self.player_actor.is_some()
+                && shadow_trace::player_caster_on();
+            let unit_casters_on = crate::map_actor_shadow::unit_casters::on();
+            let cows_slice1 = unit_casters_on && self.cows.as_ref().is_some_and(|c| c.drawn_last_frame > 0);
+            let others_slice1 = unit_casters_on && self.others.as_ref().is_some_and(|o| o.actors().next().is_some());
+            let slice1_has_casters = slice1_fit.is_some() && (player_slice1 || cows_slice1 || others_slice1);
+            match self.shadow_slice1_cache.plan(sh::shadow_cache_on(), slice1_has_casters) {
+                sh::Slice1Action::SkipClean => {}
+                sh::Slice1Action::ClearOnly => {
+                    drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("shadow slice1 (character shadow)"),
+                        color_attachments: &[],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &self.shadow_targets.slice_views[1],
+                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(self.depth_policy.clear), store: wgpu::StoreOp::Store }),
+                            stencil_ops: None,
+                        }),
+                        ..Default::default()
+                    }));
+                }
+                sh::Slice1Action::ClearAndDraw => {
+                    let mut slice1_draws = 0usize;
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("shadow slice1 (character shadow)"),
+                        color_attachments: &[],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &self.shadow_targets.slice_views[1],
+                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(self.depth_policy.clear), store: wgpu::StoreOp::Store }),
+                            stencil_ops: None,
+                        }),
+                        ..Default::default()
+                    });
+                    if let Some(slice_fit) = &slice1_fit {
+                        if let Some(secondary) = &secondary_shadow_frame
+                            && !self.hide_avatar_dead && let Some(a) = self.player_actor.as_mut().filter(|_| shadow_trace::player_caster_on())
+                        {
+                            let draws = a.active_actor_mut().record_fresh_secondary(&queue, &mut pass, secondary, &self.caster_pipe.pipeline)?;
+                            slice1_draws += draws;
+                            bench_scene_trace::shadow(&mut bench, "avatar_slice1", draws, &secondary.fit.slice.clip);
+                        }
+                        if let Some(c) = self.cows.as_mut() {
+                            let draws = c.record_slice1(&queue, &mut pass, slice_fit, self.args.shadows, &self.caster_pipe.pipeline);
+                            units_slice1 += draws;
+                            slice1_draws += draws;
+                        }
+                        if let Some(o) = self.others.as_mut() {
+                            let draws = {
+                                let capture = bench_scene_trace::capture(&mut bench, "other_slice1_actors");
+                                let draws = o.record_slice1(&device, &queue, &mut pass, &self.shadow_targets, frame, focus, &f.view, &unjittered_projection, self.args.shadows, &self.caster_pipe.pipeline);
+                                if let Some(c) = capture { c.finish(o.actors()); }
+                                draws
+                            };
+                            units_slice1 += draws;
+                            slice1_draws += draws;
+                            bench_scene_trace::other_shadow(&mut bench, draws);
+                        }
+                    }
+                    self.shadow_slice1_cache.record_draws(slice1_draws);
+                }
+            }
+        } else {
+            self.shadow_slice0_cache.invalidate();
+            self.shadow_slice1_cache.invalidate();
         }
         gpu_trace::end(&mut encoder, gpu_trace::Pass::Shadow);
         bench_targets!(encoder, "shadow_depth" => &self.shadow_targets.texture);
@@ -5654,9 +5861,14 @@ impl Scene {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(t::HOST_DEPTH.clear()), store: wgpu::StoreOp::Store }), stencil_ops: None }),
                 ..Default::default()
             });
+            let at_cull = at::at_cull_on();
             for (k, _) in &drawn_models {
                 if let Some(a) = self.bound_alpha.get(k) {
-                    a.record_prepass(&mut pass);
+                    if at_cull {
+                        a.record_prepass_culled(&mut pass, &view_clip);
+                    } else {
+                        a.record_prepass(&mut pass);
+                    }
                 }
             }
         }
@@ -5788,7 +6000,7 @@ impl Scene {
         // List-0 depth that was written only inside the
         // Standard colour pass, i.e. after the Batch 16A D0 capture, so the units (tested against D0) drew over it:
         // - AlphaThreshold key 4 (without the original AT order, i.e. on Depth32Float): the Pandemonium gargoyle;
-        //   the Standard-pass key 4 still runs (same depth values). D2R_AT_D0=0 = former.
+        //   List-0 depth can be reused because later draws only raise reversed Z. D2R_AT_D0=0 disables the early pass.
         // - the world StandardBlend (Lut Gholein adobe house walls) and DetailNormal (cliffs, mountain walls)
         //   passes: drawn here instead of in the Standard pass (opaque, depth test + write; the Standard colour is
         //   depth EQUAL, so the final colour per pixel is unchanged). D2R_EXTRA_D0=0 = former.
@@ -5811,9 +6023,15 @@ impl Scene {
                 self.world_extra.record(&mut pass);
             }
             let mut n = 0usize;
+            let at_cull = at::at_cull_on();
             for (k, _) in drawn_models.iter().filter(|_| at_early) {
                 if let Some(a) = self.bound_alpha.get(k) {
-                    n += a.record_prepass_list0(&mut pass, self.bound_models[k].floor_all());
+                    let floor = self.bound_models[k].floor_all();
+                    n += if at_cull {
+                        a.record_prepass_list0_culled(&mut pass, floor, &view_clip)
+                    } else {
+                        a.record_prepass_list0(&mut pass, floor)
+                    };
                 }
             }
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -5833,8 +6051,13 @@ impl Scene {
                 }),
                 ..Default::default()
             });
+            let floor_cull = floor_depth_cull_on();
             for (k, offs) in &drawn_models {
-                self.bound_models[k].record_depth_floor(&mut pass, offs);
+                if floor_cull {
+                    let _ = self.bound_models[k].record_depth_floor_culled(&mut pass, offs, &view_clip);
+                } else {
+                    self.bound_models[k].record_depth_floor(&mut pass, offs);
+                }
             }
         }
         gpu_trace::end(&mut encoder, gpu_trace::Pass::Terrain);
@@ -5906,16 +6129,28 @@ impl Scene {
             // parts 2b: AlphaThreshold original key 4 (depth, colour untouched) of every window,
             // then key 1 (depth EQUAL, no write) of every window. atorder: key 4 ran before the
             // terrain unless D2R_AT_ORDER=0.
+            let at_cull = at::at_cull_on();
             if !at_first {
+                let floor_only = should_record_at_floor_only_in_standard(at_early, at_prepass_dedup_on());
                 for (k, _) in &drawn_models {
                     if let Some(a) = self.bound_alpha.get(k) {
-                        a.record_prepass(&mut pass);
+                        if floor_only {
+                            a.record_prepass_floor_culled(&mut pass, self.bound_models[k].floor_all(), at_cull.then_some(&view_clip));
+                        } else if at_cull {
+                            a.record_prepass_culled(&mut pass, &view_clip);
+                        } else {
+                            a.record_prepass(&mut pass);
+                        }
                     }
                 }
             }
             for (k, _) in &drawn_models {
                 if let Some(a) = self.bound_alpha.get(k) {
-                    let recorded = a.record_colour(&mut pass);
+                    let recorded = if at_cull {
+                        a.record_colour_culled(&mut pass, &view_clip)
+                    } else {
+                        a.record_colour(&mut pass)
+                    };
                     if let Some(trace) = &mut bench { trace.alpha_colour.push((k.clone(), recorded)); }
                 }
             }
@@ -6311,7 +6546,10 @@ impl Scene {
             self.finisher.push_tag(std::mem::replace(&mut encoder, device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("906 frame segment") })), super::submit::TAG_SEG2A);
         }
         gpu_trace::begin(&mut encoder, gpu_trace::Pass::Assao);
+        let mut assao_linear: Option<wgpu::TextureView> = None;
+        let has_roof_ghost = self.bound_models.values().any(|w| w.has_ghost());
         self.assao.encode_with_linear_depth(&queue, &mut encoder, &f.projection, |encoder, linear| {
+            assao_linear = Some(linear.view.clone());
             // Fade row 0x20000000 of the fading roofs (before the cows' borrow of `linear`).
             super::roof_ghost::RoofGhost::dither(encoder, self.bound_models.values().filter(|w| w.has_ghost()), &linear, &self.depth_v);
             if let Some(cows) = &self.cows {
@@ -6320,6 +6558,10 @@ impl Scene {
         })?;
         gpu_trace::end(&mut encoder, gpu_trace::Pass::Assao);
         bench_targets!(encoder, "assao_hdr" => &self.hdr);
+        let assao_linear_usable = assao_linear.filter(|_| {
+            !has_roof_ghost && self.assao.depth_range() == Some(crate::zoom_depth::range())
+        });
+        let mut water_lava_linear: Option<wgpu::TextureView> = None;
         gpu_trace::begin(&mut encoder, gpu_trace::Pass::Ppr);
         if self.args.ppr {
             if self.census.is_none() && self.census_job.as_ref().is_some_and(|j| j.is_finished()) {
@@ -6341,20 +6583,35 @@ impl Scene {
             };
             if let (Some(placed), Some((k, _))) = (placed, drawn.first()) {
                 let w = &self.bound[k];
-                if self.refl_gpu.is_none() {
-                    let [_, t37] = w.lit_images()?;
-                    self.refl_gpu = Some(refl::MapReflections::new(&device, &self.refl_programs, &self.normal_v, &self.depth_v, &t37.1)?);
-                }
                 let bank: std::borrow::Cow<[u8]> = match frame_banks.get(k) {
                     Some(b) => b.as_slice().into(),
                     None => self.env.bank(w.original_bank(), f)?.into(),
                 };
                 // B10b site 32: plane rows that fail for this frame skip the PPR pass (one line per episode).
-                match refl::collect_frame(placed, &bank).and_then(|col| refl::frame_rows(&bank, &col)) {
-                    Ok(rows) => {
-                        let g = self.refl_gpu.as_ref().unwrap();
-                        g.write(&queue, &rows);
-                        g.encode(&mut encoder, &self.hdr, &self.hdr_v, None)?; // HDR_PAIR FIRST FLIP (perf: target 0 is current here; later passes take hdr_now)
+                match refl::collect_frame(placed, &bank) {
+                    Ok(col) => {
+                        let need_water_or_lava = self.water_materials.is_some() || self.lava.pass.is_some();
+                        if should_skip_empty_ppr(ppr_skip_empty_on(), col.records.is_empty(), need_water_or_lava, assao_linear_usable.is_some()) {
+                            if need_water_or_lava {
+                                water_lava_linear = assao_linear_usable;
+                            }
+                        } else {
+                            if self.refl_gpu.is_none() {
+                                let [_, t37] = w.lit_images()?;
+                                self.refl_gpu = Some(refl::MapReflections::new(&device, &self.refl_programs, &self.normal_v, &self.depth_v, &t37.1)?);
+                            }
+                            match refl::frame_rows(&bank, &col) {
+                                Ok(rows) => {
+                                    let g = self.refl_gpu.as_ref().unwrap();
+                                    g.write(&queue, &rows);
+                                    g.encode(&mut encoder, &self.hdr, &self.hdr_v, None)?; // HDR_PAIR FIRST FLIP (perf: target 0 is current here; later passes take hdr_now)
+                                    water_lava_linear = Some(g.linear_depth_view().clone());
+                                }
+                                Err(e) => {
+                                    self.refusals.refuse("ppr_rows", "frame", frame, &e);
+                                }
+                            }
+                        }
                     }
                     Err(e) => {
                         self.refusals.refuse("ppr_rows", "frame", frame, &e);
@@ -6366,10 +6623,10 @@ impl Scene {
         bench_targets!(encoder, "ppr_hdr" => &hdr_now(&self.hdr, &self.hdr_v).0);
         gpu_trace::begin(&mut encoder, gpu_trace::Pass::Water);
         // Pass 0x400000 after the opaque passes and PPR: t38 = the original linearized depth of
-        // this frame (PPR chain), t43 = one copy of the HDR scene colour. Without PPR this frame: no water draw.
-        if let (Some(wp), Some(g)) = (self.water_materials.as_mut(), self.refl_gpu.as_ref().filter(|_| self.args.ppr)) {
+        // this frame (PPR or shared ASSAO linearize), t43 = one copy of the HDR scene colour. Without PPR this frame: no water draw.
+        if let (Some(wp), Some(linear)) = (self.water_materials.as_mut(), water_lava_linear.as_ref()) {
             let (hdr, hdr_v) = hdr_now(&self.hdr, &self.hdr_v);
-            match wp.encode(&device, &mut encoder, &hdr, &hdr_v, &self.normal_v, &self.depth_v, g.linear_depth_view()) {
+            match wp.encode(&device, &mut encoder, &hdr, &hdr_v, &self.normal_v, &self.depth_v, linear) {
                 Ok(n) if wp.frames_drawn() == 1 => println!("906 water first frame: {n} section draws of {} placements", wp.placements()),
                 Ok(_) => {}
                 Err(e) => {
@@ -6378,12 +6635,11 @@ impl Scene {
                 }
             }
         }
-        // The lava draw after the water draw, same PPR linear depth (t38); without PPR no lava draw.
+        // The lava draw after the water draw, same linear depth (t38); without PPR no lava draw.
         bench_targets!(encoder, "water_hdr" => &hdr_now(&self.hdr, &self.hdr_v).0);
         if self.lava.pass.is_some() {
-            let linear = self.refl_gpu.as_ref().filter(|_| self.args.ppr).map(|g| g.linear_depth_view());
             let (_lava_hdr, lava_hdr_view) = hdr_now(&self.hdr, &self.hdr_v);
-            self.lava.encode(&device, &mut encoder, &lava_hdr_view, &self.normal_v, &self.depth_v, linear);
+            self.lava.encode(&device, &mut encoder, &lava_hdr_view, &self.normal_v, &self.depth_v, water_lava_linear.as_ref());
         }
         // The glass draws queued by the props pass, after the water and lava draws (t43 = a copy of the
         // HDR scene colour here); no PPR input.
@@ -6723,10 +6979,14 @@ impl Scene {
         let display_split = if !sr_submitted && !self.submit_before_present && !super::submit::ab_off("final", frame) { super::submit::split_final() } else { 0 };
         self.display.sync_sharpening(&queue); // Live Sharpening / Brightness / Color Blind rows (no-op unless changed)
         gpu_trace::begin(&mut encoder, gpu_trace::Pass::Display);
+        if let Some(scaler) = self.render_scaler.as_ref() {
+            scaler.encode(&mut encoder);
+        }
         if let Some(trace) = &mut pass_trace {
-            let (hdr, depth) = match &self.sr {
-                Some(sr) => (sr.output(), sr.depth_out()),
-                None => (&self.hdr, self.depth_v.texture()),
+            let (hdr, depth) = match (&self.sr, &self.render_scaler) {
+                (Some(sr), _) => (sr.output(), sr.depth_out()),
+                (None, Some(sc)) => (sc.output(), sc.depth_out()),
+                (None, None) => (&self.hdr, self.depth_v.texture()),
             };
             trace.copy(&mut encoder, "display_hdr", hdr);
             trace.copy(&mut encoder, "display_depth", depth);
@@ -6867,6 +7127,7 @@ impl Scene {
         }
         commands.extend(finished); // bundles HOOK cut 8
         let command = queue.submit(commands);
+        let coverage_submission = command.clone();
         if let (Some(t), Some(sample)) = (&self.bench_pass, pass_trace.or(grass_trace)) {
             t.submit(sample);
         }
@@ -6927,23 +7188,31 @@ impl Scene {
             self.pending_gpu.insert(frame, s);
         }
         self.coverages.push_back((coverage, model_coverage));
+        self.coverage_submissions.push_back(coverage_submission);
         crate::frame_trace::add_since(crate::frame_trace::Slot::AfterSubmitNs, trace_start);
         r.t_submit_ms = r.submit_ms;
         mark!(14);
         let w0 = Instant::now();
         let mut note_at = Duration::from_secs(5);
         while self.coverages.len() > 2 {
-            if self.coverages.front().map(|c| c.0.completed() && c.1.completed()).unwrap() {
+            if self.coverages.front().is_some_and(|c| c.0.completed() && c.1.completed()) {
                 self.coverages.pop_front();
+                self.coverage_submissions.pop_front();
             } else {
                 if w0.elapsed() > note_at {
-                    // B10b site 37: keep waiting with one line every 5 s; a real hang is
+                    // Keep waiting with one line every 5 s; a real hang is
                     // ended by the frame watchdog (FRAME_HANG_S), not by this wait.
-                    println!("906 frame {frame}: frame completion callback not observed for {:.0} s; still waiting (frame watchdog {FRAME_HANG_S} s)", w0.elapsed().as_secs_f64());
+                    println!("frame {frame}: frame completion callback not observed for {:.0} s; still waiting (frame watchdog {FRAME_HANG_S} s)", w0.elapsed().as_secs_f64());
                     note_at += Duration::from_secs(5);
                 }
-                let _ = device.poll(wgpu::PollType::Poll);
-                std::thread::yield_now();
+                let oldest = self.coverage_submissions.front().cloned();
+                let _ = device.poll(wgpu::PollType::Wait {
+                    submission_index: oldest,
+                    timeout: Some(Duration::from_millis(5)),
+                });
+                if self.coverages.front().is_some_and(|c| !(c.0.completed() && c.1.completed())) {
+                    std::thread::sleep(Duration::from_micros(250));
+                }
             }
         }
         if let Some(ts) = self.ts.as_mut() {
@@ -7326,6 +7595,7 @@ impl Scene {
                                 self.bound_alpha.insert(key.clone(), a);
                             }
                             self.bound_casters.insert(key.clone(), cw);
+                            self.shadow_static_casters_gen = self.shadow_static_casters_gen.wrapping_add(1);
                             super::reveal_parts::bound(&key, frame, mw.draw_count(), bms); // arcane-reveal (log only)
                             self.bound_models.insert(key, mw);
                         }
@@ -7753,6 +8023,9 @@ impl Scene {
         if let Some(sr) = &self.sr {
             return sr.depth_out_view(); // Output-size depth for NR
         }
+        if let Some(scaler) = &self.render_scaler {
+            return scaler.depth_out_view();
+        }
         &self.depth_v
     }
     pub fn bestiary_display(&self) -> &wgpu::Texture {
@@ -7957,6 +8230,87 @@ fn pause_uploads_for_legacy_2d<Q: LegacyUploadQueue>(
     withdrawn
 }
 
+/// Skip empty planar reflection passes when no reflective planes are visible in the frustum
+/// (and water/lava either have no pass or can reuse ASSAO's linearized depth). Off: `D2R_PPR_SKIP_EMPTY=0`.
+pub const PPR_SKIP_EMPTY_ENV: &str = "D2R_PPR_SKIP_EMPTY";
+
+fn ppr_skip_empty_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| ppr_skip_empty_for(std::env::var(PPR_SKIP_EMPTY_ENV).ok().as_deref()))
+}
+
+fn ppr_skip_empty_for(v: Option<&str>) -> bool {
+    !v.is_some_and(|s| s.trim() == "0")
+}
+
+/// Decides whether the 4 full-res PPR passes can be skipped completely on this frame.
+pub fn should_skip_empty_ppr(skip_enabled: bool, planes_empty: bool, need_water_or_lava: bool, assao_linear_usable: bool) -> bool {
+    skip_enabled && planes_empty && (!need_water_or_lava || assao_linear_usable)
+}
+
+/// Skip repeating List-0 AlphaThreshold prepass in the Standard pass when it already ran before D0 capture
+/// (only List-2 floor AT draws remain for the Standard pass). Off: `D2R_AT_PREPASS_DEDUP=0`.
+pub const AT_PREPASS_DEDUP_ENV: &str = "D2R_AT_PREPASS_DEDUP";
+
+fn at_prepass_dedup_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| at_prepass_dedup_for(std::env::var(AT_PREPASS_DEDUP_ENV).ok().as_deref()))
+}
+
+fn at_prepass_dedup_for(v: Option<&str>) -> bool {
+    !v.is_some_and(|s| s.trim() == "0")
+}
+
+/// Decides whether the Standard-pass AlphaThreshold prepass only needs List-2 floor draws.
+pub fn should_record_at_floor_only_in_standard(at_early: bool, dedup_enabled: bool) -> bool {
+    at_early && dedup_enabled
+}
+
+/// Frustum-cull and front-to-back sort List-2 Standard floor-model depth chunks. Off: `D2R_FLOOR_DEPTH_CULL=0`.
+pub const FLOOR_DEPTH_CULL_ENV: &str = "D2R_FLOOR_DEPTH_CULL";
+
+fn floor_depth_cull_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| floor_depth_cull_for(std::env::var(FLOOR_DEPTH_CULL_ENV).ok().as_deref()))
+}
+
+fn floor_depth_cull_for(v: Option<&str>) -> bool {
+    !v.is_some_and(|s| s.trim() == "0")
+}
+
+fn compute_shadow_hidden_hash(
+    bound_casters: &BTreeMap<String, sh::CasterWindow>,
+    bound_alpha: &BTreeMap<String, at::AlphaThresholdWindow>,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut any = false;
+    for (k, c) in bound_casters {
+        let ch = c.hidden_hash();
+        if ch != 0 {
+            any = true;
+            for b in k.as_bytes() {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h ^= ch;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    for (k, a) in bound_alpha {
+        let hc = a.hidden_count() as u64;
+        if hc != 0 {
+            any = true;
+            for b in k.as_bytes() {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h ^= hc;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    if any { h } else { 0 }
+}
+
 #[cfg(test)]
 mod stall_tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -8154,6 +8508,46 @@ pub mod pairthread_tests {
         assert_eq!(shape(&fortress_second), shape(&uncached_fort));
         assert_eq!(shape(&lava_second), shape(&uncached_lava));
     }
+
+    #[test]
+    fn empty_ppr_skip_guard_matrix() {
+        assert!(super::ppr_skip_empty_for(None));
+        assert!(super::ppr_skip_empty_for(Some("1")));
+        assert!(!super::ppr_skip_empty_for(Some("0")));
+        assert!(!super::ppr_skip_empty_for(Some(" 0 ")));
+
+        // Dry/dungeon frame (no planes, no water/lava): skip regardless of ASSAO state.
+        assert!(super::should_skip_empty_ppr(true, true, false, false));
+        assert!(super::should_skip_empty_ppr(true, true, false, true));
+        // Water/lava present with no reflective planes: skip only when ASSAO linear depth is reusable.
+        assert!(super::should_skip_empty_ppr(true, true, true, true));
+        assert!(!super::should_skip_empty_ppr(true, true, true, false));
+        // Reflective planes visible: never skip PPR.
+        assert!(!super::should_skip_empty_ppr(true, false, false, true));
+        assert!(!super::should_skip_empty_ppr(true, false, true, true));
+        // Kill switch off: never skip PPR.
+        assert!(!super::should_skip_empty_ppr(false, true, false, true));
+    }
+
+    #[test]
+    fn alpha_prepass_dedup_and_floor_depth_cull_switches() {
+        assert_eq!(super::AT_PREPASS_DEDUP_ENV, "D2R_AT_PREPASS_DEDUP");
+        assert!(super::at_prepass_dedup_for(None));
+        assert!(super::at_prepass_dedup_for(Some("1")));
+        assert!(!super::at_prepass_dedup_for(Some("0")));
+        assert!(!super::at_prepass_dedup_for(Some(" 0 ")));
+
+        assert!(super::should_record_at_floor_only_in_standard(true, true));
+        assert!(!super::should_record_at_floor_only_in_standard(true, false));
+        assert!(!super::should_record_at_floor_only_in_standard(false, true));
+        assert!(!super::should_record_at_floor_only_in_standard(false, false));
+
+        assert_eq!(super::FLOOR_DEPTH_CULL_ENV, "D2R_FLOOR_DEPTH_CULL");
+        assert!(super::floor_depth_cull_for(None));
+        assert!(super::floor_depth_cull_for(Some("1")));
+        assert!(!super::floor_depth_cull_for(Some("0")));
+        assert!(!super::floor_depth_cull_for(Some(" 0 ")));
+    }
 }
 
 /// Default cap on synchronous frame-thread `TerrainWindow::bind` calls per live gameplay frame
@@ -8281,15 +8675,16 @@ impl Scene {
             camp_models, camp_models_enabled, hydra_heads, diab_prisons, cows, objects, ground_items, ground_item_actors,
             weapons, water_materials, water_deferred, water_job, lava, world_extra, pipeline, ring, standard_pipeline,
             ring_m, grass_dom, uploads, limits, display, atmosphere, smaa, assao,
-            atmo_env, caster_pipe, preview_alpha, caster_warm, caster_warm_sent, caster_warm_checked, caster_warm_rx, shadow_targets, decals,
+            atmo_env, caster_pipe, preview_alpha, caster_warm, caster_warm_sent, caster_warm_checked, caster_warm_rx, shadow_targets,
+            shadow_static_slice0, shadow_slice0_cache: _, shadow_slice1_cache: _, shadow_static_casters_gen: _, decals,
             terrain_shadow, depth_policy, bestiary_key_off, bound_casters, bound_alpha, caster_bounds, bounds_rx, refl_programs,
             census_job, census, generated, refl_gpu, p_streamer, p_gpu, p_slots, castbg,
-            p_lit_images, hdr, hdr_v, normal_v, depth_v, caster_depth, sr, kit_inputs,
+            p_lit_images, hdr, hdr_v, normal_v, depth_v, caster_depth, sr, render_scaler, resolution_scale: _, smaa_programs, kit_inputs,
             display_bloom, ts, bound, resident_keys, bound_models, bound_grass, grass_released, bound_foliage, foliage_shared,
             binder, instance_models, finisher, dropper, frames_done, bind_inflight, evict_gen, frame_now,
             clock_base, world_time, world_dt, pair_rx, pipes, foliage_kind_refused, gpu_last_wanted, upload_started,
             missing_open, missing_stage_frames, missing_intervals, upload_walls, upload_seeded, prime_waited, upload_first, facts_tx, facts_rx,
-            extra_tx, extra_rx, extra_received, fact_frames, coverages, pending_gpu, gpu_times, events,
+            extra_tx, extra_rx, extra_received, fact_frames, coverages, coverage_submissions, pending_gpu, gpu_times, events,
             gpu_evictions, cached_reuploads, refusals, submit_before_present, upload_keeps, bind_refused, evicted_ever, prewarmed,
             vram, vram_bar, vram_key, vram_at, vram_holds, vram_evictions, vram_cap, vram_cap_holds,
             vram_peak, anchor_bound_peak, idle_keep, prime_no_draw, hole_last, visible_missing_last, upload_probe_print, upload_progress_at, shadow_unfitted_frames,
@@ -8324,7 +8719,7 @@ impl Scene {
             let (s_a, s_b, s_c, s_d) = std::thread::scope(|s| {
                 let ha = s.spawn(move || {
                     let t = std::time::Instant::now();
-                    drop((bound_casters, bound_alpha, caster_pipe, preview_alpha, shadow_targets, terrain_shadow, caster_bounds, bounds_rx, decals));
+                    drop((bound_casters, bound_alpha, caster_pipe, preview_alpha, shadow_targets, shadow_static_slice0, terrain_shadow, caster_bounds, bounds_rx, decals));
                     let ms = t.elapsed().as_secs_f64() * 1e3;
                     (ms >= 20.).then(|| format!("par_casters_alpha {ms:.0}"))
                 });
@@ -8336,7 +8731,7 @@ impl Scene {
                 });
                 let hc = s.spawn(move || {
                     let t = std::time::Instant::now();
-                    drop((atmosphere, display, smaa, assao, atmo_env, grass_dom, refl_gpu, refl_programs, display_bloom, hdr, hdr_v, normal_v, depth_v, caster_depth, copy_probe_tex, kit_inputs));
+                    drop((atmosphere, display, smaa, assao, atmo_env, grass_dom, refl_gpu, refl_programs, display_bloom, hdr, hdr_v, normal_v, depth_v, caster_depth, copy_probe_tex, render_scaler, smaa_programs, kit_inputs));
                     let ms = t.elapsed().as_secs_f64() * 1e3;
                     (ms >= 20.).then(|| format!("par_post_atmo {ms:.0}"))
                 });
@@ -8367,7 +8762,7 @@ impl Scene {
                 evict_gen frame_now clock_base world_time world_dt pair_rx pipes foliage_kind_refused
                 gpu_last_wanted upload_started missing_open missing_stage_frames missing_intervals upload_walls
                 upload_seeded prime_waited upload_first facts_tx facts_rx extra_tx extra_rx
-                extra_received fact_frames coverages pending_gpu gpu_times events gpu_evictions cached_reuploads
+                extra_received fact_frames coverages coverage_submissions pending_gpu gpu_times events gpu_evictions cached_reuploads
                 refusals submit_before_present upload_keeps bind_refused evicted_ever prewarmed vram vram_bar
                 vram_key vram_at vram_holds vram_evictions vram_cap vram_cap_holds vram_peak anchor_bound_peak
                 idle_keep prime_no_draw hole_last visible_missing_last upload_probe_print upload_progress_at
@@ -8388,13 +8783,13 @@ impl Scene {
             hammer_body112 standard_bodies stencil_mesh camp_models camp_models_enabled hydra_heads diab_prisons cows objects ground_items ground_item_actors
             weapons water_materials water_deferred water_job lava world_extra pipeline ring standard_pipeline ring_m grass_dom
             uploads limits display atmosphere smaa assao atmo_env caster_pipe preview_alpha caster_warm
-            caster_warm_sent caster_warm_checked caster_warm_rx shadow_targets decals terrain_shadow depth_policy bestiary_key_off bound_casters bound_alpha caster_bounds
+            caster_warm_sent caster_warm_checked caster_warm_rx shadow_targets shadow_static_slice0 decals terrain_shadow depth_policy bestiary_key_off bound_casters bound_alpha caster_bounds
             bounds_rx refl_programs census_job census generated refl_gpu p_streamer p_gpu p_slots castbg
-            p_lit_images hdr hdr_v normal_v depth_v caster_depth copy_probe_tex sr kit_inputs display_bloom ts
+            p_lit_images hdr hdr_v normal_v depth_v caster_depth copy_probe_tex sr render_scaler smaa_programs kit_inputs display_bloom ts
             bound resident_keys bound_models bound_grass grass_released bound_foliage foliage_shared binder instance_models finisher dropper
             frames_done bind_inflight evict_gen frame_now clock_base world_time world_dt pair_rx pipes foliage_kind_refused
             gpu_last_wanted upload_started missing_open missing_stage_frames missing_intervals upload_walls upload_seeded prime_waited upload_first facts_tx facts_rx
-            extra_tx extra_rx extra_received fact_frames coverages pending_gpu gpu_times events gpu_evictions cached_reuploads
+            extra_tx extra_rx extra_received fact_frames coverages coverage_submissions pending_gpu gpu_times events gpu_evictions cached_reuploads
             refusals submit_before_present upload_keeps bind_refused evicted_ever prewarmed vram vram_bar vram_key vram_at
             vram_holds vram_evictions vram_cap vram_cap_holds vram_peak anchor_bound_peak idle_keep prime_no_draw hole_last visible_missing_last upload_probe_print
             upload_progress_at shadow_unfitted_frames terrain_ring_overflow_logged ring_m_full_since shadow_unfitted_since receipt workers

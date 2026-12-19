@@ -168,6 +168,9 @@ thread_local! {
 pub fn set_thread_progress(sink: Option<std::rc::Rc<dyn Fn(&str)>>) {
     SINK.with(|s| *s.borrow_mut() = sink);
 }
+fn has_thread_progress() -> bool {
+    SINK.with(|s| s.borrow().is_some())
+}
 fn say(line: String) {
     eprintln!("{line}");
     if let Some(f) = SINK.with(|s| s.borrow().clone()) {
@@ -650,6 +653,88 @@ fn valid_kind(k: &str) -> bool {
     !k.is_empty() && k.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"._-".contains(&c)) && !k.starts_with('.')
 }
 
+/// Known independent startup shader conversions that may overlap inside [`Cache::ensure_each`].
+/// Each reads only original game shader containers via [`Inputs::game`], never calls
+/// [`Inputs::prepared`], writes small non-streamed outputs, and translates through the
+/// thread-safe shader client.
+const OVERLAP_CONVERSION_KINDS: [&str; 3] = [
+    "grass-wgsl",
+    "standard-spirv",
+    "prep-lift-terrain-cs",
+];
+
+/// Exact shader-conversion tail assembled by the host startup preparer list.
+/// `resolve-wgsl` stays serial while the three heavy independent shader conversions overlap.
+const HOST_SHADER_TAIL: [&str; 4] = [
+    "grass-wgsl",
+    "resolve-wgsl",
+    "standard-spirv",
+    "prep-lift-terrain-cs",
+];
+
+/// Worker thread stack size for overlapped shader-translation conversions.
+const OVERLAP_STACK_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OverlapPlan {
+    /// Prefix indices `0..tail_start` that run serially before the tail starts.
+    tail_start: usize,
+    /// Original `list` indices within `tail_start..` that may run concurrently when cold.
+    overlap_indices: Vec<usize>,
+    /// Original `list` indices within `tail_start..` that stay serial.
+    serial_tail_indices: Vec<usize>,
+}
+
+fn overlap_thread_budget() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(OVERLAP_CONVERSION_KINDS.len())
+}
+
+fn plan_overlap(
+    kinds: &[String],
+    has_progress_sink: bool,
+    has_job_scope: bool,
+    thread_budget: usize,
+) -> Option<OverlapPlan> {
+    if has_progress_sink || has_job_scope || thread_budget <= 1 || kinds.len() < 2 {
+        return None;
+    }
+    // Reject invalid or duplicate kinds anywhere in the list to preserve exact serial semantics.
+    let mut seen = std::collections::BTreeSet::new();
+    for k in kinds {
+        if !valid_kind(k) || !seen.insert(k.as_str()) {
+            return None;
+        }
+    }
+    // Exact host shader tail: prefix entries finish serially first and nothing follows the tail.
+    if kinds.len() >= HOST_SHADER_TAIL.len() {
+        let tail_start = kinds.len() - HOST_SHADER_TAIL.len();
+        if kinds[tail_start..]
+            .iter()
+            .zip(HOST_SHADER_TAIL.iter())
+            .all(|(k, &want)| k.as_str() == want)
+        {
+            return Some(OverlapPlan {
+                tail_start,
+                overlap_indices: vec![tail_start, tail_start + 2, tail_start + 3],
+                serial_tail_indices: vec![tail_start + 1],
+            });
+        }
+    }
+    // Or a list containing exclusively 2..=3 distinct known independent shader conversions.
+    if kinds.len() <= OVERLAP_CONVERSION_KINDS.len()
+        && kinds.iter().all(|k| OVERLAP_CONVERSION_KINDS.contains(&k.as_str()))
+    {
+        return Some(OverlapPlan {
+            tail_start: 0,
+            overlap_indices: (0..kinds.len()).collect(),
+            serial_tail_indices: Vec::new(),
+        });
+    }
+    None
+}
+
 impl Cache {
     pub fn open(dir: &Path, mode: Mode) -> Result<Self> {
         std::fs::create_dir_all(dir).map_err(|e| Error(format!("prepared: {}: {e}", dir.display())))?;
@@ -785,6 +870,10 @@ impl Cache {
         Ok(None)
     }
 
+    fn format_ensure_error(&self, p: &dyn Preparer, kind: &str, source: &dyn GameSource, at: &Path, e: Error) -> Error {
+        Error(format!("prepared: {} ({kind}) FAILED: {}; source {}; entry folder {}", p.label(), e.0, source.label(), at.display()))
+    }
+
     /// The entry of `p`: the newest cached one of its identity whose recorded inputs are unchanged,
     /// else a fresh conversion (published atomically next to any other entry). Progress and reasons
     /// go to stderr; a failure names the entry, the reason, the source and the entry folder.
@@ -798,9 +887,24 @@ impl Cache {
             return Ok(Entry { converted: false, ..e.clone() });
         }
         let at = self.identity_dir(p);
-        self.ensure_at(p, source, &at).map_err(|e| {
-            Error(format!("prepared: {} ({kind}) FAILED: {}; source {}; entry folder {}", p.label(), e.0, source.label(), at.display()))
-        })
+        self.ensure_at(p, source, &at).map_err(|e| self.format_ensure_error(p, &kind, source, &at, e))
+    }
+
+    /// Checks whether `p` is already ready or valid in cache without converting, using the same
+    /// error formatting as [`Self::ensure`]. Returns `Ok(None)` on cache miss or in `Mode::Verify`.
+    fn try_cached_for_ensure(&self, p: &dyn Preparer, source: &dyn GameSource) -> Result<Option<Entry>> {
+        let kind = p.kind();
+        if !valid_kind(&kind) {
+            return Err(Error(format!("prepared: bad kind {kind:?}")));
+        }
+        if !source.is_live() && let Some(e) = self.ready.lock().unwrap().get(&kind) {
+            return Ok(Some(Entry { converted: false, ..e.clone() }));
+        }
+        if self.mode == Mode::Verify {
+            return Ok(None);
+        }
+        let at = self.identity_dir(p);
+        self.cached(p, source).map_err(|e| self.format_ensure_error(p, &kind, source, &at, e))
     }
 
     /// loadperf Report 72: checks whether a bundled entry record in `entries1204.bin` is usable.
@@ -1317,16 +1421,73 @@ impl Cache {
     /// Ensures every preparer in order, continuing past failures: each failure is printed (entry,
     /// reason, source, folder) and returned; the caller installs the entries that succeeded and the
     /// consumers of a failed kind use their labelled legacy path.
+    ///
+    /// Known independent shader conversions (`grass-wgsl`, `standard-spirv`, `prep-lift-terrain-cs`)
+    /// may overlap on bounded worker threads when cold and no thread progress sink or job scope is
+    /// active; returned entries and errors always stay in `list` order.
     pub fn ensure_each(&self, list: &[&dyn Preparer], source: &dyn GameSource) -> (Vec<Entry>, Vec<Error>) {
+        self.ensure_each_with(list, source, overlap_thread_budget(), usize::MAX)
+    }
+
+    fn ensure_each_with(
+        &self,
+        list: &[&dyn Preparer],
+        source: &dyn GameSource,
+        thread_budget: usize,
+        spawn_limit: usize,
+    ) -> (Vec<Entry>, Vec<Error>) {
         let t = Instant::now();
         let (mut out, mut failed) = (Vec::new(), Vec::new());
-        for p in list {
-            match self.ensure(*p, source) {
-                Ok(e) => out.push(e),
-                Err(e) => {
-                    say(format!("{}; its consumers use their legacy path", e.0));
-                    failed.push(e);
+        let kinds: Vec<String> = list.iter().map(|p| p.kind()).collect();
+        let plan = plan_overlap(&kinds, has_thread_progress(), has_job_scope(), thread_budget);
+        let push_result = |res: Result<Entry>, out: &mut Vec<Entry>, failed: &mut Vec<Error>| match res {
+            Ok(e) => out.push(e),
+            Err(e) => {
+                say(format!("{}; its consumers use their legacy path", e.0));
+                failed.push(e);
+            }
+        };
+        if let Some(plan) = plan {
+            for p in &list[..plan.tail_start] {
+                push_result(self.ensure(*p, source), &mut out, &mut failed);
+            }
+            let tail_len = list.len() - plan.tail_start;
+            let mut tail_results: Vec<Option<Result<Entry>>> = (0..tail_len).map(|_| None).collect();
+            // Warm hits resolve on the calling thread in original order without spawning threads.
+            for idx in plan.tail_start..list.len() {
+                match self.try_cached_for_ensure(list[idx], source) {
+                    Ok(Some(entry)) => tail_results[idx - plan.tail_start] = Some(Ok(entry)),
+                    Ok(None) => {}
+                    Err(err) => tail_results[idx - plan.tail_start] = Some(Err(err)),
                 }
+            }
+            let cold_overlap: Vec<usize> = plan
+                .overlap_indices
+                .iter()
+                .copied()
+                .filter(|&idx| tail_results[idx - plan.tail_start].is_none())
+                .collect();
+            if cold_overlap.len() >= 2 {
+                let batch = self.run_overlapped(list, &cold_overlap, source, thread_budget, spawn_limit);
+                for (list_idx, res) in cold_overlap.into_iter().zip(batch) {
+                    tail_results[list_idx - plan.tail_start] = Some(res);
+                }
+            } else {
+                for list_idx in cold_overlap {
+                    tail_results[list_idx - plan.tail_start] = Some(self.ensure(list[list_idx], source));
+                }
+            }
+            for idx in plan.serial_tail_indices {
+                if tail_results[idx - plan.tail_start].is_none() {
+                    tail_results[idx - plan.tail_start] = Some(self.ensure(list[idx], source));
+                }
+            }
+            for res in tail_results {
+                push_result(res.expect("every tail entry ran"), &mut out, &mut failed);
+            }
+        } else {
+            for p in list {
+                push_result(self.ensure(*p, source), &mut out, &mut failed);
             }
         }
         let conv = out.iter().filter(|e| e.converted).count();
@@ -1339,6 +1500,43 @@ impl Cache {
             self.dir.display()
         ));
         (out, failed)
+    }
+
+    fn run_overlapped(
+        &self,
+        list: &[&dyn Preparer],
+        cold_overlap: &[usize],
+        source: &dyn GameSource,
+        thread_budget: usize,
+        spawn_limit: usize,
+    ) -> Vec<Result<Entry>> {
+        // At most three independent shaders. Spawn the longest jobs first and run
+        // the rest here, including any job for which thread creation failed.
+        let workers = thread_budget.min(cold_overlap.len()).saturating_sub(1).min(spawn_limit);
+        #[cfg(test)]
+        let bundle = crate::prepared_bundle::enabled();
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::with_capacity(workers);
+            for &idx in &cold_overlap[..workers] {
+                let worker = std::thread::Builder::new()
+                    .name(format!("prepare {}", list[idx].kind()))
+                    .stack_size(OVERLAP_STACK_BYTES)
+                    .spawn_scoped(scope, move || {
+                        #[cfg(test)]
+                        crate::prepared_bundle::set_thread_override_for_test(Some(bundle));
+                        self.ensure(list[idx], source)
+                    });
+                match worker {
+                    Ok(job) => jobs.push(job),
+                    Err(_) => break,
+                }
+            }
+            let local: Vec<_> = cold_overlap[jobs.len()..].iter().map(|&idx| self.ensure(list[idx], source)).collect();
+            jobs.into_iter()
+                .map(|job| job.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                .chain(local)
+                .collect()
+        })
     }
 
     /// Ensures every preparer in order and prints one summary line.
@@ -1364,6 +1562,9 @@ impl Cache {
 // record does not match is converted as before.
 thread_local! {
     static JOB_SCOPE: std::cell::RefCell<Option<JobReads>> = const { std::cell::RefCell::new(None) };
+}
+fn has_job_scope() -> bool {
+    JOB_SCOPE.with(|s| s.borrow().is_some())
 }
 /// What one job read and noted (see [`JobScope`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2563,5 +2764,491 @@ mod tests {
     #[test]
     fn live_bundled_dependency_chain_follows_edited_inputs() {
         live_dependency_chain_follows_edited_inputs("live-chain-bundle", true);
+    }
+
+    struct TrackedStats {
+        active: std::sync::atomic::AtomicUsize,
+        max_active: std::sync::atomic::AtomicUsize,
+        calls: std::sync::atomic::AtomicUsize,
+        events: Mutex<Vec<String>>,
+    }
+    impl TrackedStats {
+        fn new() -> Self {
+            Self {
+                active: std::sync::atomic::AtomicUsize::new(0),
+                max_active: std::sync::atomic::AtomicUsize::new(0),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                events: Mutex::new(Vec::new()),
+            }
+        }
+        fn enter(&self, kind: &str) {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let now = self.active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let mut prev = self.max_active.load(std::sync::atomic::Ordering::SeqCst);
+            while now > prev {
+                match self.max_active.compare_exchange(
+                    prev,
+                    now,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                ) {
+                    Ok(_) => break,
+                    Err(p) => prev = p,
+                }
+            }
+            self.events.lock().unwrap().push(format!("start:{kind}:{now}"));
+        }
+        fn leave(&self, kind: &str) {
+            let left = self.active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) - 1;
+            self.events.lock().unwrap().push(format!("end:{kind}:{left}"));
+        }
+        fn max_active(&self) -> usize {
+            self.max_active.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    struct TrackedPreparer {
+        kind: &'static str,
+        stats: Arc<TrackedStats>,
+        barrier: Option<Arc<std::sync::Barrier>>,
+        barrier_slots: Option<(Arc<std::sync::atomic::AtomicUsize>, usize)>,
+        fail_msg: Option<&'static str>,
+        wait_flag: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
+        signal_flag: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
+        emit_progress: bool,
+    }
+    impl TrackedPreparer {
+        fn new(kind: &'static str, stats: Arc<TrackedStats>) -> Self {
+            Self {
+                kind,
+                stats,
+                barrier: None,
+                barrier_slots: None,
+                fail_msg: None,
+                wait_flag: None,
+                signal_flag: None,
+                emit_progress: false,
+            }
+        }
+    }
+    impl Preparer for TrackedPreparer {
+        fn kind(&self) -> String {
+            self.kind.into()
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn prepare(&self, input: &Inputs, out: &mut Outputs) -> Result<()> {
+            self.stats.enter(self.kind);
+            struct Leave<'a>(&'a TrackedStats, &'static str);
+            impl Drop for Leave<'_> {
+                fn drop(&mut self) {
+                    self.0.leave(self.1);
+                }
+            }
+            let _leave = Leave(&self.stats, self.kind);
+            if self.emit_progress {
+                input.progress(0, 1, self.kind);
+            }
+            let a = input.game("data/a.txt")?;
+            if let Some(b) = &self.barrier {
+                let should_wait = match &self.barrier_slots {
+                    Some((entered, limit)) => entered.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < *limit,
+                    None => true,
+                };
+                if should_wait {
+                    b.wait();
+                }
+            }
+            if let Some(flag) = &self.wait_flag {
+                let (lock, cv) = &**flag;
+                let guard = lock.lock().unwrap();
+                let _ = cv.wait_timeout_while(guard, std::time::Duration::from_secs(2), |done| !*done);
+            }
+            if let Some(flag) = &self.signal_flag {
+                let (lock, cv) = &**flag;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            if let Some(msg) = self.fail_msg {
+                return Err(Error(msg.into()));
+            }
+            out.put("out.txt", format!("{}:{}", self.kind, String::from_utf8_lossy(&a)).into_bytes())?;
+            if self.emit_progress {
+                input.progress(1, 1, "done");
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn overlap_host_list_overlaps_shader_conversions_and_keeps_warm_hits_serial() {
+        let (root, dir, src) = fixture("overlap-host");
+        let stats = Arc::new(TrackedStats::new());
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let bank = TrackedPreparer::new("bank-base", stats.clone());
+        let mut grass = TrackedPreparer::new("grass-wgsl", stats.clone());
+        grass.barrier = Some(barrier.clone());
+        let resolve = TrackedPreparer::new("resolve-wgsl", stats.clone());
+        let mut standard = TrackedPreparer::new("standard-spirv", stats.clone());
+        standard.barrier = Some(barrier.clone());
+        let mut terrain = TrackedPreparer::new("prep-lift-terrain-cs", stats.clone());
+        terrain.barrier = Some(barrier);
+        let list: [&dyn Preparer; 5] = [&bank, &grass, &resolve, &standard, &terrain];
+        let expected_kinds = ["bank-base", "grass-wgsl", "resolve-wgsl", "standard-spirv", "prep-lift-terrain-cs"];
+
+        let cache = Cache::open(&dir, Mode::On).unwrap();
+        let (ok, failed) = cache.ensure_each_with(&list, &src, 3, usize::MAX);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(ok.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), expected_kinds);
+        assert!(ok.iter().all(|e| e.converted));
+        for e in &ok {
+            assert_eq!(e.read_to_string("out.txt").unwrap(), format!("{}:abc", e.kind));
+        }
+        assert_eq!(stats.max_active(), 3, "the three shader conversions must overlap concurrently");
+        {
+            let events = stats.events.lock().unwrap();
+            assert_eq!(events.len(), 10);
+            assert_eq!(events[0], "start:bank-base:1");
+            assert_eq!(events[1], "end:bank-base:0");
+            assert_eq!(events[8], "start:resolve-wgsl:1");
+            assert_eq!(events[9], "end:resolve-wgsl:0");
+        }
+
+        // Warm hit on the same Cache: zero conversions, exact order.
+        let (warm_same, failed) = cache.ensure_each(&list, &src);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(warm_same.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), expected_kinds);
+        assert!(warm_same.iter().all(|e| !e.converted));
+        assert_eq!(stats.calls(), 5);
+
+        // Warm hit on a fresh Cache: zero conversions, exact order.
+        let fresh = Cache::open(&dir, Mode::On).unwrap();
+        let (warm_disk, failed) = fresh.ensure_each(&list, &src);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(warm_disk.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), expected_kinds);
+        assert!(warm_disk.iter().all(|e| !e.converted));
+        assert_eq!(stats.calls(), 5);
+
+        // Verify mode still overlaps cleanly and compares identical bytes.
+        let verify = Cache::open(&dir, Mode::Verify).unwrap();
+        let (verified, failed) = verify.ensure_each_with(&list, &src, 3, usize::MAX);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(verified.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), expected_kinds);
+        assert!(verified.iter().all(|e| !e.converted));
+        assert_eq!(stats.calls(), 10);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overlap_preserves_deterministic_result_and_error_order() {
+        let (root, dir, src) = fixture("overlap-order");
+        let stats = Arc::new(TrackedStats::new());
+        let terrain_done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let bank = TrackedPreparer::new("bank-base", stats.clone());
+        let mut grass = TrackedPreparer::new("grass-wgsl", stats.clone());
+        grass.wait_flag = Some(terrain_done.clone());
+        grass.fail_msg = Some("grass failed second");
+        let resolve = TrackedPreparer::new("resolve-wgsl", stats.clone());
+        let standard = TrackedPreparer::new("standard-spirv", stats.clone());
+        let mut terrain = TrackedPreparer::new("prep-lift-terrain-cs", stats.clone());
+        terrain.signal_flag = Some(terrain_done);
+        terrain.fail_msg = Some("terrain failed first");
+        let list: [&dyn Preparer; 5] = [&bank, &grass, &resolve, &standard, &terrain];
+
+        let cache = Cache::open(&dir, Mode::On).unwrap();
+        let (ok, failed) = cache.ensure_each_with(&list, &src, 3, usize::MAX);
+        assert_eq!(
+            ok.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+            vec!["bank-base", "resolve-wgsl", "standard-spirv"]
+        );
+        assert_eq!(failed.len(), 2);
+        assert!(
+            failed[0].0.contains("(grass-wgsl) FAILED") && failed[0].0.contains("grass failed second"),
+            "unexpected first error: {}",
+            failed[0].0
+        );
+        assert!(
+            failed[1].0.contains("(prep-lift-terrain-cs) FAILED") && failed[1].0.contains("terrain failed first"),
+            "unexpected second error: {}",
+            failed[1].0
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overlap_preserves_serial_for_other_kinds_duplicates_dependencies_and_progress_sink() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            plan_overlap(&s(&["bank-base", "grass-wgsl", "resolve-wgsl", "standard-spirv", "prep-lift-terrain-cs"]), false, false, 3),
+            Some(OverlapPlan { tail_start: 1, overlap_indices: vec![1, 3, 4], serial_tail_indices: vec![2] })
+        );
+        assert_eq!(
+            plan_overlap(&s(&["grass-wgsl", "standard-spirv", "prep-lift-terrain-cs"]), false, false, 3),
+            Some(OverlapPlan { tail_start: 0, overlap_indices: vec![0, 1, 2], serial_tail_indices: Vec::new() })
+        );
+        assert_eq!(plan_overlap(&s(&["test-upper", "test-twice"]), false, false, 3), None);
+        assert_eq!(
+            plan_overlap(&s(&["bank-base", "grass-wgsl", "resolve-wgsl", "standard-spirv", "prep-lift-terrain-cs", "test-after"]), false, false, 3),
+            None
+        );
+        assert_eq!(
+            plan_overlap(&s(&["grass-wgsl", "test-mid", "standard-spirv", "prep-lift-terrain-cs"]), false, false, 3),
+            None
+        );
+        assert_eq!(plan_overlap(&s(&["grass-wgsl", "grass-wgsl"]), false, false, 3), None);
+        assert_eq!(
+            plan_overlap(&s(&["bank-base", "grass-wgsl", "grass-wgsl", "resolve-wgsl", "standard-spirv", "prep-lift-terrain-cs"]), false, false, 3),
+            None
+        );
+        assert_eq!(
+            plan_overlap(&s(&["bank-base", "grass-wgsl", "resolve-wgsl", "standard-spirv", "prep-lift-terrain-cs"]), true, false, 3),
+            None
+        );
+        assert_eq!(
+            plan_overlap(&s(&["bank-base", "grass-wgsl", "resolve-wgsl", "standard-spirv", "prep-lift-terrain-cs"]), false, true, 3),
+            None
+        );
+        assert_eq!(
+            plan_overlap(&s(&["bank-base", "grass-wgsl", "resolve-wgsl", "standard-spirv", "prep-lift-terrain-cs"]), false, false, 1),
+            None
+        );
+
+        let (root, dir, src) = fixture("overlap-serial");
+        // Dependencies between other kinds stay serial.
+        let dep_cache = Cache::open(&dir.join("deps"), Mode::On).unwrap();
+        let (ok, failed) = dep_cache.ensure_each_with(&[&Upper(1), &Twice], &src, 3, usize::MAX);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(ok.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), vec!["test-upper", "test-twice"]);
+        assert_eq!(ok[1].read("aa").unwrap(), b"ABCABC");
+
+        // Duplicates stay serial.
+        let dup_stats = Arc::new(TrackedStats::new());
+        let dup_a = TrackedPreparer::new("grass-wgsl", dup_stats.clone());
+        let dup_b = TrackedPreparer::new("grass-wgsl", dup_stats.clone());
+        let dup_cache = Cache::open(&dir.join("dup"), Mode::On).unwrap();
+        let (ok, failed) = dup_cache.ensure_each_with(&[&dup_a, &dup_b], &src, 3, usize::MAX);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(ok.len(), 2);
+        assert!(ok[0].converted && !ok[1].converted);
+        assert_eq!(dup_stats.max_active(), 1);
+        assert_eq!(dup_stats.calls(), 1);
+
+        // Active progress sink keeps execution serial on the calling thread so all lines reach the sink.
+        struct ProgressGuard;
+        impl Drop for ProgressGuard {
+            fn drop(&mut self) {
+                set_thread_progress(None);
+            }
+        }
+        let lines = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let lines_sink = lines.clone();
+        set_thread_progress(Some(std::rc::Rc::new(move |line: &str| {
+            lines_sink.borrow_mut().push(line.to_owned());
+        })));
+        let _progress_guard = ProgressGuard;
+        let sink_stats = Arc::new(TrackedStats::new());
+        let mut p0 = TrackedPreparer::new("bank-base", sink_stats.clone());
+        let mut p1 = TrackedPreparer::new("grass-wgsl", sink_stats.clone());
+        let mut p2 = TrackedPreparer::new("resolve-wgsl", sink_stats.clone());
+        let mut p3 = TrackedPreparer::new("standard-spirv", sink_stats.clone());
+        let mut p4 = TrackedPreparer::new("prep-lift-terrain-cs", sink_stats.clone());
+        for p in [&mut p0, &mut p1, &mut p2, &mut p3, &mut p4] {
+            p.emit_progress = true;
+        }
+        let sink_cache = Cache::open(&dir.join("sink"), Mode::On).unwrap();
+        let (ok, failed) = sink_cache.ensure_each_with(&[&p0, &p1, &p2, &p3, &p4], &src, 3, usize::MAX);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(ok.len(), 5);
+        assert_eq!(sink_stats.max_active(), 1);
+        let captured = lines.borrow();
+        for kind in ["grass-wgsl", "standard-spirv", "prep-lift-terrain-cs"] {
+            assert!(
+                captured.iter().any(|l| l.contains(kind)),
+                "progress sink missed {kind}: {captured:?}"
+            );
+        }
+        drop(captured);
+        drop(_progress_guard);
+
+        // Open JobScope stays serial on the calling thread.
+        let scope_stats = Arc::new(TrackedStats::new());
+        let s1 = TrackedPreparer::new("grass-wgsl", scope_stats.clone());
+        let s2 = TrackedPreparer::new("standard-spirv", scope_stats.clone());
+        let s3 = TrackedPreparer::new("prep-lift-terrain-cs", scope_stats.clone());
+        let scope_cache = Cache::open(&dir.join("scope"), Mode::On).unwrap();
+        let scope = JobScope::open();
+        let (ok, failed) = scope_cache.ensure_each_with(&[&s1, &s2, &s3], &src, 3, usize::MAX);
+        let recorded = scope.finish();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(ok.len(), 3);
+        assert_eq!(scope_stats.max_active(), 1);
+        assert!(recorded.reads.contains("game:data/a.txt"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overlap_handles_low_core_budget_and_spawn_failure() {
+        let (root, dir, src) = fixture("overlap-bounds");
+        let expected_host = ["bank-base", "grass-wgsl", "resolve-wgsl", "standard-spirv", "prep-lift-terrain-cs"];
+
+        // 1-core budget stays strictly serial.
+        let s1 = Arc::new(TrackedStats::new());
+        let (b, g, r, st, t) = (
+            TrackedPreparer::new("bank-base", s1.clone()),
+            TrackedPreparer::new("grass-wgsl", s1.clone()),
+            TrackedPreparer::new("resolve-wgsl", s1.clone()),
+            TrackedPreparer::new("standard-spirv", s1.clone()),
+            TrackedPreparer::new("prep-lift-terrain-cs", s1.clone()),
+        );
+        let (ok, failed) = Cache::open(&dir.join("budget1"), Mode::On)
+            .unwrap()
+            .ensure_each_with(&[&b, &g, &r, &st, &t], &src, 1, usize::MAX);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(ok.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), expected_host);
+        assert_eq!(s1.max_active(), 1);
+
+        // 2-core budget overlaps at most 2 concurrent conversions for 3 items.
+        let s2 = Arc::new(TrackedStats::new());
+        let barrier2 = Arc::new(std::sync::Barrier::new(2));
+        let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut g2 = TrackedPreparer::new("grass-wgsl", s2.clone());
+        let mut st2 = TrackedPreparer::new("standard-spirv", s2.clone());
+        let mut t2 = TrackedPreparer::new("prep-lift-terrain-cs", s2.clone());
+        for p in [&mut g2, &mut st2, &mut t2] {
+            p.barrier = Some(barrier2.clone());
+            p.barrier_slots = Some((entered.clone(), 2));
+        }
+        let (ok, failed) = Cache::open(&dir.join("budget2"), Mode::On)
+            .unwrap()
+            .ensure_each_with(&[&g2, &st2, &t2], &src, 2, usize::MAX);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(
+            ok.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+            vec!["grass-wgsl", "standard-spirv", "prep-lift-terrain-cs"]
+        );
+        assert_eq!(s2.max_active(), 2);
+
+        // Total spawn failure falls back cleanly to the calling thread.
+        let s0 = Arc::new(TrackedStats::new());
+        let (b, g, r, st, t) = (
+            TrackedPreparer::new("bank-base", s0.clone()),
+            TrackedPreparer::new("grass-wgsl", s0.clone()),
+            TrackedPreparer::new("resolve-wgsl", s0.clone()),
+            TrackedPreparer::new("standard-spirv", s0.clone()),
+            TrackedPreparer::new("prep-lift-terrain-cs", s0.clone()),
+        );
+        let (ok, failed) = Cache::open(&dir.join("spawn0"), Mode::On)
+            .unwrap()
+            .ensure_each_with(&[&b, &g, &r, &st, &t], &src, 3, 0);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(ok.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), expected_host);
+        assert_eq!(s0.max_active(), 1);
+
+        // Partial spawn failure (1 worker spawns, 2nd fails) finishes all items cleanly within 2 threads.
+        let sp = Arc::new(TrackedStats::new());
+        let (b, g, r, st, t) = (
+            TrackedPreparer::new("bank-base", sp.clone()),
+            TrackedPreparer::new("grass-wgsl", sp.clone()),
+            TrackedPreparer::new("resolve-wgsl", sp.clone()),
+            TrackedPreparer::new("standard-spirv", sp.clone()),
+            TrackedPreparer::new("prep-lift-terrain-cs", sp.clone()),
+        );
+        let (ok, failed) = Cache::open(&dir.join("spawn1"), Mode::On)
+            .unwrap()
+            .ensure_each_with(&[&b, &g, &r, &st, &t], &src, 3, 1);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(ok.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), expected_host);
+        assert!(sp.max_active() <= 2, "max_active={}", sp.max_active());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overlap_supports_concurrent_ensure_each_calls_and_bundle_mode() {
+        let expected_host = ["bank-base", "grass-wgsl", "resolve-wgsl", "standard-spirv", "prep-lift-terrain-cs"];
+
+        for (tag, bundled) in [("overlap-concurrent-loose", false), ("overlap-concurrent-bundle", true)] {
+            let (root, dir, src) = fixture(tag);
+            let cache = Arc::new(Cache::open(&dir, Mode::On).unwrap());
+            let src = Arc::new(src);
+            let joins: Vec<_> = (0..4)
+                .map(|_| {
+                    let (cache, src) = (cache.clone(), src.clone());
+                    std::thread::spawn(move || {
+                        struct BundleGuard;
+                        impl Drop for BundleGuard {
+                            fn drop(&mut self) {
+                                crate::prepared_bundle::set_thread_override_for_test(None);
+                            }
+                        }
+                        crate::prepared_bundle::set_thread_override_for_test(Some(bundled));
+                        let _guard = BundleGuard;
+                        let stats = Arc::new(TrackedStats::new());
+                        let (b, g, r, st, t) = (
+                            TrackedPreparer::new("bank-base", stats.clone()),
+                            TrackedPreparer::new("grass-wgsl", stats.clone()),
+                            TrackedPreparer::new("resolve-wgsl", stats.clone()),
+                            TrackedPreparer::new("standard-spirv", stats.clone()),
+                            TrackedPreparer::new("prep-lift-terrain-cs", stats),
+                        );
+                        let list: [&dyn Preparer; 5] = [&b, &g, &r, &st, &t];
+                        let (ok, failed) = cache.ensure_each(&list, src.as_ref());
+                        assert!(failed.is_empty(), "{failed:?}");
+                        let kinds: Vec<String> = ok.iter().map(|e| e.kind.clone()).collect();
+                        let outputs: Vec<String> = ok.iter().map(|e| e.read_to_string("out.txt").unwrap()).collect();
+                        (kinds, outputs)
+                    })
+                })
+                .collect();
+            for j in joins {
+                let (kinds, outputs) = j.join().unwrap();
+                assert_eq!(kinds.iter().map(String::as_str).collect::<Vec<_>>(), expected_host);
+                for (kind, out) in expected_host.iter().zip(outputs.iter()) {
+                    assert_eq!(out, &format!("{kind}:abc"));
+                }
+            }
+            if bundled {
+                struct BundleGuard;
+                impl Drop for BundleGuard {
+                    fn drop(&mut self) {
+                        crate::prepared_bundle::set_thread_override_for_test(None);
+                    }
+                }
+                crate::prepared_bundle::set_thread_override_for_test(Some(true));
+                let _guard = BundleGuard;
+                assert_eq!(
+                    names(&dir),
+                    vec![crate::prepared_bundle::BIN_FILE.to_string(), crate::prepared_bundle::IDX_FILE.to_string()]
+                );
+                let stats = Arc::new(TrackedStats::new());
+                let (b, g, r, st, t) = (
+                    TrackedPreparer::new("bank-base", stats.clone()),
+                    TrackedPreparer::new("grass-wgsl", stats.clone()),
+                    TrackedPreparer::new("resolve-wgsl", stats.clone()),
+                    TrackedPreparer::new("standard-spirv", stats.clone()),
+                    TrackedPreparer::new("prep-lift-terrain-cs", stats.clone()),
+                );
+                let fresh = Cache::open(&dir, Mode::On).unwrap();
+                let (ok, failed) = fresh.ensure_each(&[&b, &g, &r, &st, &t], src.as_ref());
+                assert!(failed.is_empty(), "{failed:?}");
+                assert_eq!(ok.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), expected_host);
+                assert!(ok.iter().all(|e| !e.converted));
+                assert_eq!(stats.calls(), 0);
+            } else {
+                for id in names(&dir) {
+                    assert!(
+                        names(&dir.join(&id)).iter().all(|n| !n.starts_with('.')),
+                        "{id}: temporary folder left"
+                    );
+                }
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }

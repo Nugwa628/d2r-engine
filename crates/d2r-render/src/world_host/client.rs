@@ -350,7 +350,7 @@ pub struct WorldScene {
 
 #[derive(Default)]
 struct Resize {
-    want: Option<[u32; 2]>,
+    want: Option<([u32; 2], u32)>,
     generation: u64,
     state: super::resize::ResizeState,
     candidate: Option<Box<super::resize::ResizeReady>>,
@@ -530,6 +530,12 @@ impl WorldScene {
             return Err("world: a world is still open (close it first)".into());
         }
         super::extent::claim_extent(o.extent)?;
+        // Publish the initial non-SR render scale extent before Scene::new builds targets.
+        if super::sr::mode().is_none() {
+            let scale = super::extent::resolution_scale_pct();
+            let render = super::extent::scaled_extent(o.extent, scale, super::extent::RENDER_MAX_DIM);
+            super::sr::live_scale_config(render, o.extent);
+        }
         // The game sizes the terrain ring from the output size (D2R_TERRAIN_RING=formula; the first open wins).
         d2r_map::generation::terrain_cache::set_output_extent(o.extent[0], o.extent[1]);
         owner.own_jobs();
@@ -574,6 +580,10 @@ impl WorldScene {
         if let Some(class) = confirmed_class { cast::ahead(&o.root, class); }
         let mut acquired = app.map(|a|a.retirement_device());
         let mut world = Self::open_inner(o, &mut acquired, app).map_err(|error| {
+            let out = super::extent::ext();
+            if super::sr::mode().is_none() {
+                super::sr::live_scale_config(out, out);
+            }
             let jobs = owner.finish_jobs();
             let hair = release_world_caches();
             let plan = generated::close_plan();
@@ -1058,6 +1068,10 @@ impl WorldScene {
         let mut laps = Vec::new();
         let mut lap = |name: &str, laps: &mut Vec<String>| laps.push(format!("{name} {:.2} s", t.elapsed().as_secs_f64()));
         self.scene.stop_worker_ingress();
+        if self.scene.sr.is_none() {
+            let out = super::extent::ext();
+            super::sr::live_scale_config(out, out);
+        }
         crate::map_external_units::with_external_units(|u| u.clear());
         crate::ragdoll::notify_scene_reset();
         let shut = self.src.take().map_or(Ok(()), |s| s.shutdown().map_err(|e| e.to_string()));
@@ -1491,14 +1505,18 @@ impl WorldFrameHost for WorldScene {
         use super::resize::ResizePoll;
         use crate::world_frame::ResizeOutput as Out;
         let current = super::extent::ext();
+        let current_scale = self.scene.resolution_scale;
+        let desired_scale = super::extent::resolution_scale_pct();
+        let target_output = want.filter(|w| !w.contains(&0)).unwrap_or(current);
+        let scale_changed = self.scene.sr.is_none() && desired_scale != current_scale;
+        let want_pair = (target_output != current || scale_changed).then_some((target_output, desired_scale));
         let r = &mut self.resize;
-        let want = want.filter(|w| *w != current && !w.contains(&0));
-        if want != r.want {
-            r.want = want;
+        if want_pair != r.want {
+            r.want = want_pair;
             r.generation += 1;
             r.candidate = None;
         }
-        let Some(output) = want else {
+        let Some((output, resolution_scale)) = want_pair else {
             r.state.request(None);
             let _ = self.scene.poll_resize(&mut r.state); // drop a finished stale worker
             return Out::Idle;
@@ -1506,7 +1524,7 @@ impl WorldFrameHost for WorldScene {
         if r.rejected == Some(r.generation) {
             return Out::Idle;
         }
-        let request = self.scene.resize_request(r.generation, output);
+        let request = self.scene.resize_request(r.generation, output, resolution_scale);
         if r.candidate.as_ref().is_some_and(|c| c.generation != r.generation || !self.scene.ready_resize(&r.state, c)) {
             r.candidate = None;
         }
@@ -1515,7 +1533,7 @@ impl WorldFrameHost for WorldScene {
             match self.scene.poll_resize(&mut r.state) {
                 ResizePoll::Idle | ResizePoll::Pending { .. } => return Out::Pending,
                 ResizePoll::Rejected { generation, reason } => {
-                    eprintln!("world live resize: generation {generation} to {output:?} refused: {reason}");
+                    eprintln!("world live resize: generation {generation} to {output:?} (scale {resolution_scale}%) refused: {reason}");
                     r.rejected = Some(r.generation);
                     r.state.request(None);
                     return Out::Rejected(reason);
@@ -1524,8 +1542,13 @@ impl WorldFrameHost for WorldScene {
             }
         }
         let mut candidate = r.candidate.take().expect("prepared live resize candidate");
+        let output_changed = output != current;
         let accepted = self.scene.with_resize_candidate(&r.state, &mut candidate, |device| {
-            configure(device, output).map_err(Into::into)
+            if output_changed {
+                configure(device, output).map_err(Into::into)
+            } else {
+                Ok(())
+            }
         });
         match accepted {
             Ok(None) => {
@@ -1534,7 +1557,7 @@ impl WorldFrameHost for WorldScene {
             }
             Err(error) => {
                 let reason = error.to_string();
-                eprintln!("world live resize: generation {} to {output:?} not applied: {reason}", r.generation);
+                eprintln!("world live resize: generation {} to {output:?} (scale {resolution_scale}%) not applied: {reason}", r.generation);
                 r.rejected = Some(r.generation);
                 r.state.request(None);
                 Out::Rejected(reason)
@@ -1543,7 +1566,7 @@ impl WorldFrameHost for WorldScene {
                 let render = candidate.render;
                 let committed = self.scene.commit_resize(&mut r.state, candidate);
                 r.want = None;
-                eprintln!("world live resize: generation {} committed at frame {}: output {committed:?}, scene render {render:?}", r.generation, self.frame);
+                eprintln!("world live resize: generation {} committed at frame {}: output {committed:?}, scene render {render:?} ({resolution_scale}%)", r.generation, self.frame);
                 Out::Committed(committed)
             }
         }
@@ -1936,7 +1959,7 @@ impl WorldFrameHost for WorldScene {
                     &live_missile_vortices,
                     &peer_casts,
                 );
-                crate::ragdoll::with_global_world_mut(|pw| {
+                let settled_corpses = crate::ragdoll::with_global_world_mut(|pw| {
                     if !handled_by_mod {
                         pw.set_plan_origin_hd(plan_origin_hd);
                         pw.update_hero_motion(hero_pos, dt);
@@ -1954,7 +1977,11 @@ impl WorldFrameHost for WorldScene {
                         walkable_fn: |x, z| critter_walkable(x, z),
                     };
                     pw.step(dt, &terrain);
+                    pw.drain_settled_corpses()
                 });
+                if !settled_corpses.is_empty() {
+                    crate::ragdoll::notify_corpses_settled(&settled_corpses);
+                }
             }
             // The item-granted state overlays (full-set glow, Trang-Oul cast) on the drawn players: the
             // shaped form units just written, the others actors, the set_player hero. D2R_CLIENT_ITEMSTATE=0 off.

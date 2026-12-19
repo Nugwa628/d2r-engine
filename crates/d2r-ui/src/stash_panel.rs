@@ -251,6 +251,31 @@ pub struct StashLayout {
 }
 
 impl StashLayout {
+    /// Lists every sprite sheet referenced by the stash panel layout so the host can prefetch
+    /// them off the main thread (`Assets::prefetch_sheets`).
+    pub fn sheet_files(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        if let Some(bg) = &self.background {
+            out.push(bg.sheet());
+        }
+        if let Some(hinge) = &self.hinge {
+            out.push(&hinge.sheet);
+        }
+        for btn in [&self.withdraw, &self.close].into_iter().flatten() {
+            out.push(&btn.sheet);
+        }
+        if let Some(gem) = &self.grid.gem_socket {
+            out.push(gem);
+        }
+        if let Some(tabs) = &self.tabs {
+            out.push(&tabs.sheet);
+        }
+        out.retain(|f| !f.is_empty());
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     pub fn transform(&self, extent: [f32; 2]) -> PanelTransform {
         PanelTransform::new(extent, self.anchor, self.rect, self.panel_scale)
     }

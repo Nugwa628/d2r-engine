@@ -117,6 +117,17 @@ pub fn build(members: &[(&[u8], &[u8])], shared_vb: &[u8], shared_ib: &[u8], mv:
     }
     set_word(&mut bank, 31, n as u32);
     set_word(&mut bank, 32, n as u32);
+    let base_verts: [&[u8]; 4] = std::array::from_fn(|c| &shared_vb[c * VFX76..(c + 1) * VFX76]);
+    let base_pos: [[f32; 3]; 4] = std::array::from_fn(|c| {
+        let v = base_verts[c];
+        std::array::from_fn(|k| f32::from_le_bytes(v[4 * k..4 * k + 4].try_into().unwrap()))
+    });
+    let mut base_idx = [0u32; 6];
+    for (k, ix) in shared_ib.chunks_exact(4).enumerate() {
+        let val = u32::from_le_bytes(ix.try_into().unwrap());
+        need(val < 4, "shared quad index")?;
+        base_idx[k] = val;
+    }
     let mut soa = vec![0u8; PARTICLE * n];
     let mut vertices = Vec::with_capacity(4 * VFX76 * n);
     let mut indices = Vec::with_capacity(6 * 4 * n);
@@ -126,18 +137,15 @@ pub fn build(members: &[(&[u8], &[u8])], shared_vb: &[u8], shared_ib: &[u8], mv:
             soa[offset * n + width * i..offset * n + width * (i + 1)].copy_from_slice(&stream[offset..offset + width]);
         }
         let tr = transform(stream);
-        for v in shared_vb.chunks_exact(VFX76) {
-            let at = vertices.len();
-            vertices.extend_from_slice(v);
-            let p: [f32; 3] = std::array::from_fn(|k| f32::from_le_bytes(v[4 * k..4 * k + 4].try_into().unwrap()));
-            for (k, x) in point(p, &tr).iter().enumerate() {
-                vertices[at + 4 * k..at + 4 * k + 4].copy_from_slice(&x.to_le_bytes());
+        for c in 0..4 {
+            for x in point(base_pos[c], &tr) {
+                vertices.extend_from_slice(&x.to_le_bytes());
             }
+            vertices.extend_from_slice(&base_verts[c][12..]);
         }
-        for ix in shared_ib.chunks_exact(4) {
-            let ix = u32::from_le_bytes(ix.try_into().unwrap());
-            need(ix < 4, "shared quad index")?;
-            indices.extend_from_slice(&(ix + 4 * i as u32).to_le_bytes());
+        let base_v = 4 * i as u32;
+        for ix in base_idx {
+            indices.extend_from_slice(&(ix + base_v).to_le_bytes());
         }
     }
     Ok((bank, soa, vertices, indices))
@@ -272,5 +280,8 @@ mod tests {
         assert!(same_draw(&bank, &other), "the model page may differ");
         other[1300] ^= 1;
         assert!(!same_draw(&bank, &other), "material differs");
+        // Verify out-of-range shared quad index is rejected.
+        let bad_ib: Vec<u8> = [0u32, 1, 2, 2, 4, 0].iter().flat_map(|i| i.to_le_bytes()).collect();
+        assert!(build(&[(&bank[..], &stream[..])], &vb, &bad_ib, &tr_of(0)).is_err());
     }
 }

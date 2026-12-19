@@ -832,6 +832,22 @@ pub(crate) fn selected_tab_overlay(name: &str) -> Option<usize> {
     matches!(tail, "Selected" | "SelectedLabel").then(|| index.parse().ok()).flatten()
 }
 
+impl CharacterPanelLayout {
+    /// Lists every sprite sheet referenced by the character panel layout so the host can
+    /// prefetch them off the main thread (`Assets::prefetch_sheets`).
+    pub fn sheet_files(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self
+            .widgets
+            .iter()
+            .filter_map(|w| w.str("filename"))
+            .filter(|f| !f.is_empty())
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
 /// Open state of the panel (the product decides when it opens: the game's character panel key).
 #[derive(Default)]
 pub struct CharacterPanel {

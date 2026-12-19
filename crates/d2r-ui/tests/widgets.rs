@@ -473,11 +473,63 @@ fn video_page_lists_sharpening_and_omits_unsupported_rows() {
     assert!(at("Row DLSS").is_some_and(|d| d < sharpening), "after DLSS, the game's order: {names:?}");
     assert!(at("Row VSync").is_some_and(|v| sharpening < v), "before VSync, the game's order: {names:?}");
     assert_eq!(ov.options.listed[sharpening].1, None, "a live row: no note");
-    for n in ["Row ResolutionScale", "Row DynamicResolutionScaling", "Row FramerateTarget"] {
+    let resolution_scale = at("Row ResolutionScale").expect("Resolution Scale listed");
+    assert_eq!(ov.options.listed[resolution_scale].1, None, "Resolution Scale is live: no note");
+    for n in ["Row DynamicResolutionScaling", "Row FramerateTarget"] {
         assert!(at(n).is_none(), "{n} is not supported and not listed");
     }
     let s = ov.options.store.read().unwrap();
     assert_eq!(s.get_i64(d2r_ui::options::store::video::ids::SHARPENING), 6, "default 6");
+    assert_eq!(s.get_i64(d2r_ui::options::store::display::ids::RESOLUTION_SCALE), 100, "default 100%");
+}
+
+#[test]
+fn video_page_resolution_scale_slider_binds_persists_and_resets() {
+    use d2r_ui::options::{store, Page};
+    use store::display::ids::RESOLUTION_SCALE;
+    let a = assets();
+    let mut ov = Overlay::from_assets(a, None).expect("overlay");
+    ov.open(Screen::Pause);
+    ov.open(Screen::Options);
+    ov.options.tab = 1;
+    let neutral = frame([-1., -1.], false, false, false);
+    for _ in 0..3 {
+        ov.frame(&neutral, 1920, 1080);
+    }
+    let names: Vec<&str> = ov.options.listed.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(names.contains(&"Row ResolutionScale"), "Resolution Scale row listed: {names:?}");
+    assert!(names.contains(&"Row DLSS"), "DLSS row listed: {names:?}");
+    // Verify DLSS row has its own label rather than colliding with ResolutionScaleText.
+    let dlss_label = ov.assets.fields(d2r_ui::options::VIDEO, "DLSSText")
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    assert_eq!(dlss_label, "DLSS");
+    assert_eq!(ov.options.store.read().unwrap().get_i64(RESOLUTION_SCALE), 100);
+
+    // Step right (+5%) and left (-5%) via the slider arrows.
+    let (right_btn, _, _) = row_arrow(&mut ov, "videooptionspanel_hd.json", "Row ResolutionScale", true);
+    ov.frame(&frame(right_btn, true, true, false), 1920, 1080);
+    ov.frame(&frame(right_btn, false, false, true), 1920, 1080);
+    assert_eq!(ov.options.store.read().unwrap().get_i64(RESOLUTION_SCALE), 105);
+    assert!(ov.options.dirty());
+
+    // Apply persists to the options document and reloads cleanly.
+    ov.options.apply();
+    assert!(!ov.options.dirty());
+    let mut disk = store::MemBackend::default();
+    let json = ov.options.store.read().unwrap().read_doc(store::DOC).unwrap().unwrap();
+    disk.docs.insert(store::DOC.to_owned(), json);
+    let restarted = store::Store::load(Box::new(disk), |_| None);
+    assert_eq!(restarted.get_i64(RESOLUTION_SCALE), 105);
+
+    // Discard reverts an unapplied edit; Default on Video resets back to 100.
+    ov.options.store.write().unwrap().set(RESOLUTION_SCALE, 75.into());
+    ov.options.discard();
+    assert_eq!(ov.options.store.read().unwrap().get_i64(RESOLUTION_SCALE), 105);
+    ov.options.defaults(Page::Video);
+    assert_eq!(ov.options.store.read().unwrap().get_i64(RESOLUTION_SCALE), 100);
 }
 
 /// OP2: the Framerate Cap row is the original 101-position table; opening the Video page never rewrites a saved

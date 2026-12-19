@@ -230,30 +230,50 @@ pub fn composed(block: &[u8]) -> Result<Vec<u8>, String> {
     Ok(block.repeat(3))
 }
 
+/// Patches a 1,536-byte PS CB2 (`root16`) slice in place with the status colour shift:
+/// rows 0..17 = `transforms`, CB2[20].z (`+0x148`) = `1.0`.
+pub fn apply_root16_slice(root16: &mut [u8], transforms: &[u8]) -> Result<(), String> {
+    if root16.len() != 1536 || transforms.len() != TRANSFORMS_BYTES {
+        return Err("root16 slice / composed transforms".into());
+    }
+    root16[..TRANSFORMS_BYTES].copy_from_slice(transforms);
+    root16[MASK_FLOOR_AT..MASK_FLOOR_AT + 4].copy_from_slice(&1f32.to_le_bytes());
+    Ok(())
+}
+
+/// Builds a patched 1,536-byte `root16` stack array directly from a whole28 `frame_bank`
+/// without allocating or copying the 43 KiB bank.
+pub fn patched_root16_from_bank(frame_bank: &[u8], transforms: &[u8]) -> Result<[u8; 1536], String> {
+    let r16 = 16 * 1536;
+    if frame_bank.len() < r16 + 1536 {
+        return Err("whole28 bank".into());
+    }
+    let mut out = [0u8; 1536];
+    out.copy_from_slice(&frame_bank[r16..r16 + 1536]);
+    apply_root16_slice(&mut out, transforms)?;
+    Ok(out)
+}
+
 /// PS CB2 (root 16 of a whole28 bank) with the colour shift: rows 0..17 = `transforms`, CB2[20].z = 1.0.
 pub fn apply_root16(bank: &mut [u8], transforms: &[u8]) -> Result<(), String> {
     let r16 = 16 * 1536;
     if bank.len() < r16 + 1536 || transforms.len() != TRANSFORMS_BYTES {
         return Err("whole28 bank / composed transforms".into());
     }
-    apply_rows(&mut bank[r16..r16 + 1536], transforms);
-    Ok(())
+    apply_root16_slice(&mut bank[r16..r16 + 1536], transforms)
 }
 
-fn apply_rows(root: &mut [u8], transforms: &[u8]) {
-    root[..TRANSFORMS_BYTES].copy_from_slice(transforms);
-    root[MASK_FLOOR_AT..MASK_FLOOR_AT + 4].copy_from_slice(&1f32.to_le_bytes());
+/// Returns true when the 1,536-byte tinted `root16` slice must be uploaded and records `next` in `last`.
+pub fn root16_needs_write(last: &mut Option<[u8; 1536]>, next: &[u8; 1536], skip_unchanged: bool) -> bool {
+    if skip_unchanged && last.as_ref() == Some(next) {
+        return false;
+    }
+    *last = Some(*next);
+    true
 }
 
 pub(crate) fn body_root16(bank: &[u8], rows: &[u8]) -> Result<[u8; 1536], String> {
-    let mut root = [0; 1536];
-    let source = bank.get(16 * 1536..17 * 1536).ok_or("missing body root16")?;
-    if rows.len() != TRANSFORMS_BYTES {
-        return Err("body transform size".into());
-    }
-    root.copy_from_slice(source);
-    apply_rows(&mut root, rows);
-    Ok(root)
+    patched_root16_from_bank(bank, rows)
 }
 
 // Report counters (play report `monsters.coldTint`).
@@ -282,7 +302,7 @@ pub use gpu::*;
 #[cfg(feature = "map-shadow")]
 mod gpu {
     use super::*;
-    use crate::map_actor::{ActorGpu, ActorSet, TerrainWindows, actor_source_bank, donor_inputs};
+    use crate::map_actor::{ActorGpu, ActorSet, TerrainWindows, donor_inputs};
     use crate::map_standard::{StandardPipeline, StandardProgram, StandardWindow};
     use crate::map_terrain::BankRing;
     use d2r_shader_iridia::{self as compiler, Stage};
@@ -360,11 +380,14 @@ mod gpu {
         pipeline
     }
 
-    /// One chilled cow's key-8 draw state (own skinned vertices, root16 and bind groups).
+    /// One status-tinted monster's key-8 draw state: shares the primary [`ActorGpu`]'s GPU-skinned
+    /// raw28 vertex/index buffers and per-mesh bone-palette group-0 bind groups (or raw20 VBs on
+    /// the CPU fallback) with its own 1,536-byte tinted `root16` uniform buffer.
     pub struct ColdCow {
         gpu: ActorGpu,
         donor: String,
-        skinned: (&'static str, u32),
+        skin4: bool,
+        last_r16: Option<[u8; 1536]>,
     }
 
     /// Off-thread compile of the key-8 cold-tint pipeline (`=0`: inline in `ready`, as before).
@@ -639,41 +662,42 @@ mod gpu {
             }
             colour_look(&self.states, live, m::chill_now(id).is_some(), m::frozen_now(id), m::poisoned_now(id)).map(|l| l.1)
         }
-        /// Stages the tinted draw of one cow. `look`: the colorshift of its winning colour state ([`Self::look`]).
-        /// Returns true when the cow draws tinted this frame (record `slot` instead of the body).
+        /// Stages the tinted draw of one monster sharing `primary`'s posed GPU geometry (key-4 bone
+        /// palettes and raw28 buffers, or posed raw20 VBs on the CPU fallback). `look`: the
+        /// colorshift of its winning colour state ([`Self::look`]). Returns true when the monster
+        /// draws tinted this frame (record `slot` instead of `primary`).
         #[allow(clippy::too_many_arguments)]
         pub fn stage_cow(
             &mut self,
             device: &wgpu::Device,
-            queue: &wgpu::Queue,
+            up: &mut dyn crate::upload::Write,
             ring: &BankRing,
             set: &ActorSet,
+            primary: &ActorGpu,
             views: Option<&Vec<(String, wgpu::TextureView)>>,
             look: Option<u32>,
             slot: &mut Option<ColdCow>,
             donor: Option<&str>,
             windows: &BTreeMap<String, StandardWindow>,
             terrain: &TerrainWindows,
-            (clip, t): (&'static str, f32),
-            world: &[f32; 16],
-            bank: &dyn Fn(&[u8]) -> crate::Result<Vec<u8>>,
             frame_bank: &[u8],
         ) -> bool {
             let Some(shift) = look else {
                 return false;
             };
-            self.stage_cow_rows(device, queue, ring, set, views, shift, None, slot, donor, windows, terrain, (clip, t), world, bank, frame_bank)
+            self.stage_cow_rows(device, up, ring, set, primary, views, shift, None, slot, donor, windows, terrain, frame_bank)
         }
 
-        /// [`Self::stage_cow`] with the composed rows given (`rows`: a monster's own custom entry for a shift
-        /// above 128, [`custom_shifts`]); None: the transforms.json rows of `shift`.
+        /// [`Self::stage_cow`] with explicit composed rows (`rows`: a monster's own custom entry for
+        /// a shift above 128, [`custom_shifts`]); None: the transforms.json rows of `shift`.
         #[allow(clippy::too_many_arguments)]
         pub fn stage_cow_rows(
             &mut self,
             device: &wgpu::Device,
-            queue: &wgpu::Queue,
+            up: &mut dyn crate::upload::Write,
             ring: &BankRing,
             set: &ActorSet,
+            primary: &ActorGpu,
             views: Option<&Vec<(String, wgpu::TextureView)>>,
             shift: u32,
             rows: Option<&[u8]>,
@@ -681,9 +705,6 @@ mod gpu {
             donor: Option<&str>,
             windows: &BTreeMap<String, StandardWindow>,
             terrain: &TerrainWindows,
-            (clip, t): (&'static str, f32),
-            world: &[f32; 16],
-            bank: &dyn Fn(&[u8]) -> crate::Result<Vec<u8>>,
             frame_bank: &[u8],
         ) -> bool {
             let transforms = rows.or_else(|| self.transforms.get(&shift).map(|v| v.as_slice()));
@@ -693,22 +714,36 @@ mod gpu {
             };
             let r = (|| -> std::result::Result<(), String> {
                 let e = |x: crate::Error| format!("{x:?}");
-                if slot.as_ref().is_none_or(|c| c.donor != donor) {
-                    let pose = set.pose(clip, t).map_err(e)?;
-                    let (donor_bank, images) = donor_inputs(donor, windows, terrain).map_err(e)?;
-                    let sb = actor_source_bank(&donor_bank, world).map_err(e)?;
-                    let first = bank(&sb).map_err(e)?;
-                    let gpu = ActorGpu::bind_views(device, pipeline, ring, &pose, sb, &first, &images, views).map_err(e)?;
-                    *slot = Some(ColdCow { gpu, donor: donor.to_string(), skinned: (clip, t.to_bits()) });
+                let skin4 = primary.is_skin4();
+                if slot.as_ref().is_none_or(|c| c.donor != donor || c.skin4 != skin4) {
+                    let (_, images) = donor_inputs(donor, windows, terrain).map_err(e)?;
+                    let label = if skin4 {
+                        "monster status tint key 4 (original vs_models_v-4 + ps_models_p-8)"
+                    } else {
+                        "monster status tint raw20 (original vs_models_v-0 + ps_models_p-8)"
+                    };
+                    let gpu = crate::map_actor::gpuskin::bind_variant_shared(
+                        device,
+                        pipeline,
+                        ring,
+                        set,
+                        primary,
+                        frame_bank,
+                        &images,
+                        views,
+                        &[],
+                        None,
+                        label,
+                    )
+                    .map_err(e)?;
+                    *slot = Some(ColdCow { gpu, donor: donor.to_string(), skin4, last_r16: None });
                 }
                 let c = slot.as_mut().ok_or("cold cow")?;
-                if c.skinned != (clip, t.to_bits()) {
-                    c.gpu.write_vertices(queue, &set.skin(clip, t).map_err(e)?.0).map_err(e)?;
-                    c.skinned = (clip, t.to_bits());
+                let r16 = patched_root16_from_bank(frame_bank, transforms)?;
+                if root16_needs_write(&mut c.last_r16, &r16, crate::shared_bank::donor_roots_on()) {
+                    c.gpu.write_root16_slice_via(up, &r16).map_err(e)?;
                 }
-                let mut b = frame_bank.to_vec();
-                apply_root16(&mut b, transforms)?;
-                c.gpu.write_root16(queue, &b).map_err(e)
+                Ok(())
             })();
             match r {
                 Ok(()) => {
@@ -796,6 +831,10 @@ mod gpu {
         }
     }
     impl ColdCow {
+        /// True when this status-tinted draw shares key-4 GPU-skinned bone palettes with the primary body.
+        pub fn is_skin4(&self) -> bool {
+            self.skin4
+        }
         pub fn record(&self, pass: &mut wgpu::RenderPass<'_>, offset: u32) {
             self.gpu.record(pass, offset);
         }
@@ -973,6 +1012,77 @@ mod tests {
         assert!(p.fragment.bindings.iter().any(|r| r.group == 1 && r.binding == 2), "PS reads CB2");
         assert!(p.fragment.bindings.iter().any(|r| r.group == 1 && r.binding == 45), "PS reads t13");
         assert!(!p.fragment.bindings.iter().any(|r| r.group == 1 && (r.binding == 67 || r.binding == 73)), "no t35 / t41");
+    }
+
+    #[test]
+    fn patched_root16_from_bank_matches_apply_root16_and_skips_unchanged_writes() {
+        let tj = transforms(128);
+        let (cold_block, _) = transform_block(&tj, 108).unwrap();
+        let cold_t = composed(&cold_block).unwrap();
+        let mut poison_block = cold_block.clone();
+        poison_block[0] ^= 0x55;
+        let poison_t = composed(&poison_block).unwrap();
+
+        let mut frame_bank = vec![0u8; 28 * 1536];
+        let r16_off = 16 * 1536;
+        for (i, b) in frame_bank[r16_off..r16_off + 1536].iter_mut().enumerate() {
+            *b = ((i * 31 + 7) & 0xFF) as u8;
+        }
+        let mut full = frame_bank.clone();
+        apply_root16(&mut full, &cold_t).unwrap();
+
+        let sliced = patched_root16_from_bank(&frame_bank, &cold_t).unwrap();
+        assert_eq!(&sliced[..], &full[r16_off..r16_off + 1536]);
+        assert_eq!(&sliced[..TRANSFORMS_BYTES], cold_t.as_slice());
+        assert_eq!(f32::from_le_bytes(sliced[MASK_FLOOR_AT..MASK_FLOOR_AT + 4].try_into().unwrap()), 1.0);
+        // Ambient / character adjustment / flags bytes outside the transform block and mask floor stay intact.
+        assert_eq!(&sliced[TRANSFORMS_BYTES..MASK_FLOOR_AT], &frame_bank[r16_off + TRANSFORMS_BYTES..r16_off + MASK_FLOOR_AT]);
+        assert_eq!(&sliced[MASK_FLOOR_AT + 4..], &frame_bank[r16_off + MASK_FLOOR_AT + 4..r16_off + 1536]);
+
+        // Dirty-skip contract for the 1,536-byte tinted root16 slice.
+        let mut last = None;
+        assert!(root16_needs_write(&mut last, &sliced, true), "first frame must upload");
+        assert!(!root16_needs_write(&mut last, &sliced, true), "identical frame skips upload");
+        assert!(root16_needs_write(&mut last, &sliced, false), "forced upload mode still writes");
+
+        let poison_sliced = patched_root16_from_bank(&frame_bank, &poison_t).unwrap();
+        assert!(root16_needs_write(&mut last, &poison_sliced, true), "status shift change uploads");
+        assert!(!root16_needs_write(&mut last, &poison_sliced, true));
+
+        // Ambient lighting change outside 0..0x120 also triggers upload.
+        frame_bank[r16_off + 0x200] ^= 0xFF;
+        let relit = patched_root16_from_bank(&frame_bank, &poison_t).unwrap();
+        assert!(root16_needs_write(&mut last, &relit, true));
+
+        // Bounds errors are rejected cleanly.
+        assert!(patched_root16_from_bank(&frame_bank[..100], &cold_t).is_err());
+        assert!(apply_root16_slice(&mut [0u8; 512], &cold_t).is_err());
+        assert!(apply_root16_slice(&mut [0u8; 1536], &cold_t[..16]).is_err());
+    }
+
+    #[cfg(feature = "map-shadow")]
+    #[test]
+    fn installed_key4_vertex_links_to_status_tint_pixel_shaders() {
+        let g = d2r_assets::gamefiles::require();
+        let rd = |p: &str| g.read(p).unwrap_or_else(|e| panic!("{p}: {}", e.0));
+        let files: Vec<(String, std::sync::Arc<[u8]>, &'static str)> = crate::map_hair::HAIR_SHADER_FILES
+            .iter()
+            .map(|&p| (p.to_string(), std::sync::Arc::from(rd(p)), "installed"))
+            .collect();
+        let hair = crate::map_hair::HairShaders { files };
+        let vs4 = crate::map_actor::gpuskin::key4_stage(&hair, &wgpu::Limits::default()).unwrap();
+        assert!(vs4.bindings.iter().any(|r| r.group == 0 && r.binding == 2), "key-4 VS reads CB2 bone palette");
+
+        let (vs_bin, ps_bin) = (rd(VS_BIN), rd(PS_BIN));
+        let (key8, _) = variant_body_program(&vs_bin, &ps_bin).unwrap();
+        let missing8 = crate::map_actor::gpuskin::unmatched_fragment_inputs(&vs4, &key8.fragment);
+        assert!(missing8.is_empty(), "vs_models_v#4 outputs must cover ps_models_p#8 inputs: {missing8:?}");
+
+        let (key104, _) = crate::equip::tint::tint_program(&vs_bin, &ps_bin, crate::equip::tint::BODY_KEY).unwrap();
+        let missing104 = crate::map_actor::gpuskin::unmatched_fragment_inputs(&vs4, &key104.fragment);
+        assert!(missing104.is_empty(), "vs_models_v#4 outputs must cover ps_models_p#104 inputs: {missing104:?}");
+        assert!(key104.fragment.bindings.iter().any(|r| r.group == 1 && r.binding == 2), "key-104 PS reads CB2");
+        assert!(key104.fragment.bindings.iter().any(|r| r.group == 1 && r.binding == 45), "key-104 PS reads t13");
     }
 
     /// 36 (user, zip -21: "glacial spike does not freeze monsters or gives them blue

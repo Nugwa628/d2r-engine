@@ -388,6 +388,41 @@ pub fn at_dyn_bg_on() -> bool {
     *ON.get_or_init(|| std::env::var(AT_DYN_BG_ENV).map_or(true, |v| v.trim() != "0"))
 }
 
+/// Frustum-cull AlphaThreshold camera passes (prepass, List-0 D0 prepass, and colour) against
+/// the window/draw world AABBs. Off: `D2R_AT_CULL=0`.
+pub const AT_CULL_ENV: &str = "D2R_AT_CULL";
+
+pub fn at_cull_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| at_cull_switch(std::env::var(AT_CULL_ENV).ok().as_deref()))
+}
+
+fn at_cull_switch(v: Option<&str>) -> bool {
+    !v.is_some_and(|s| s.trim() == "0")
+}
+
+fn window_culled_by_clip(window_bounds: Option<&[[f32; 3]; 2]>, clip: Option<&sh::M4>) -> bool {
+    matches!((window_bounds, clip), (Some(wb), Some(c)) if !sh::box_in_clip(wb, c))
+}
+
+fn prepass_draw_kept(
+    mesh: usize,
+    bounds: Option<[[f32; 3]; 2]>,
+    hidden: &std::collections::BTreeSet<usize>,
+    floor_filter: Option<(&std::collections::BTreeSet<usize>, bool)>,
+    clip: Option<&sh::M4>,
+) -> bool {
+    if hidden.contains(&mesh) {
+        return false;
+    }
+    if let Some((floor, want_floor)) = floor_filter
+        && floor.contains(&mesh) != want_floor
+    {
+        return false;
+    }
+    clip.is_none_or(|c| bounds.is_none_or(|b| sh::box_in_clip(&b, c)))
+}
+
 fn at_buf_key(b: &wgpu::Buffer) -> usize {
     b as *const wgpu::Buffer as usize
 }
@@ -761,6 +796,9 @@ pub struct AlphaThresholdWindow {
     /// casters (no keep-shadow). Non-empty: the bundles are bypassed.
     hidden: std::collections::BTreeSet<usize>,
     shadowless: std::collections::BTreeSet<usize>,
+    /// Precomputed union AABB of all AT draws (Some iff every draw has known bounds)
+    /// for whole-window clip culling in `record_prepass_culled` / `record_colour_culled`.
+    window_bounds: Option<[[f32; 3]; 2]>,
     /// Precomputed caster count and union AABB (Some iff all casters have known bounds)
     /// for O(1) whole-window clip culling in `record_casters`.
     caster_count: usize,
@@ -1206,7 +1244,16 @@ impl AlphaThresholdWindow {
         let grunge_floor = grunge.len();
         grunge.append(&mut grunge_rest);
         let (mut caster_count, mut lo, mut hi, mut all_bounded) = (0usize, [f32::INFINITY; 3], [f32::NEG_INFINITY; 3], true);
+        let (mut w_lo, mut w_hi, mut all_draws_bounded) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3], !draws.is_empty());
         for d in &draws {
+            if let Some(b) = d.bounds {
+                for k in 0..3 {
+                    w_lo[k] = w_lo[k].min(b[0][k]);
+                    w_hi[k] = w_hi[k].max(b[1][k]);
+                }
+            } else {
+                all_draws_bounded = false;
+            }
             if d.casters.is_some() {
                 caster_count += 1;
                 if let Some(b) = d.bounds {
@@ -1219,6 +1266,7 @@ impl AlphaThresholdWindow {
                 }
             }
         }
+        let window_bounds = all_draws_bounded.then_some([w_lo, w_hi]);
         let caster_bounds = (caster_count > 0 && all_bounded).then_some([lo, hi]);
         let mut w = Self {
             window: window.clone(),
@@ -1238,6 +1286,7 @@ impl AlphaThresholdWindow {
             bundles: [None, None],
             hidden: Default::default(),
             shadowless: Default::default(),
+            window_bounds,
             caster_count,
             caster_bounds,
             caster_bundles: [None, None, None],
@@ -1535,13 +1584,17 @@ impl AlphaThresholdWindow {
         pipelines: &[wgpu::RenderPipeline; 3],
         dyn_g0: &[Source],
         view3_override: Option<u32>,
-        groups: impl Fn(&DrawGpu) -> Option<&[Arc<wgpu::BindGroup>]>,
+        groups: impl Fn(&DrawGpu) -> Option<(&[Arc<wgpu::BindGroup>], u32)>,
         keep: impl Fn(&DrawGpu) -> bool,
     ) -> usize {
+        let dyn_on = at_dyn_bg_on();
         let mut bound = usize::MAX;
+        let mut last_g1: Option<u32> = None;
+        let mut last_vb: Option<(&wgpu::Buffer, u64, u64)> = None;
+        let mut last_ib: Option<(&wgpu::Buffer, u64, u64)> = None;
         let mut n = 0;
         for d in &self.draws {
-            let Some(gs) = groups(d) else { continue };
+            let Some((gs, g1_id)) = groups(d) else { continue };
             if !keep(d) {
                 continue;
             }
@@ -1551,14 +1604,40 @@ impl AlphaThresholdWindow {
             }
             let (offs, on) = at_dyn_g0_offsets(dyn_g0, d.root0_off, view3_override.unwrap_or(d.banks_off));
             for (g, b) in gs.iter().enumerate() {
-                pass.set_bind_group(g as u32, b.as_ref(), if g == 0 { &offs[..on] } else { &[] });
+                if g == 0 {
+                    pass.set_bind_group(0, b.as_ref(), &offs[..on]);
+                } else if g == 1 && dyn_on {
+                    if last_g1 != Some(g1_id) {
+                        pass.set_bind_group(1, b.as_ref(), &[]);
+                        last_g1 = Some(g1_id);
+                    }
+                } else {
+                    pass.set_bind_group(g as u32, b.as_ref(), &[]);
+                }
             }
-            pass.set_vertex_buffer(0, d.vertices.slice(..));
-            pass.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
+            if dyn_on {
+                let vb = (d.vertices.buffer(), d.vertices.offset(), d.vertices.size());
+                if last_vb != Some(vb) {
+                    pass.set_vertex_buffer(0, d.vertices.slice(..));
+                    last_vb = Some(vb);
+                }
+                let ib = (d.indices.buffer(), d.indices.offset(), d.indices.size());
+                if last_ib != Some(ib) {
+                    pass.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    last_ib = Some(ib);
+                }
+            } else {
+                pass.set_vertex_buffer(0, d.vertices.slice(..));
+                pass.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
+            }
             pass.draw_indexed(0..d.count, 0, 0..1);
             n += 1;
         }
         n
+    }
+    /// Union world AABB of all AlphaThreshold draws in this window (when bounds are known).
+    pub fn window_bounds(&self) -> Option<[[f32; 3]; 2]> {
+        self.window_bounds
     }
     /// Original key 4: depth written where `albedo.a >= AlphaThreshold`, colour targets untouched.
     /// Recorded in its own pass before the terrain ([`original_order`]); with
@@ -1569,16 +1648,82 @@ impl AlphaThresholdWindow {
             pass.execute_bundles(std::iter::once(b));
             return self.draws.len();
         }
-        self.record_with(pass, &self.prepass, &self.prepass_dyn_g0, None, |d| Some(&d.prepass), |d| !self.hidden.contains(&d.mesh))
+        self.record_with(pass, &self.prepass, &self.prepass_dyn_g0, None, |d| Some((&d.prepass, d.prepass_g1_id)), |d| !self.hidden.contains(&d.mesh))
     }
-    /// Key 4 of the List-0 draws only (not hidden, not
-    /// in `floor`, the packet's List-2 floor-model meshes), recorded before the Batch 16A D0 capture so the
-    /// alpha-tested List-0 depth occludes the units like the Standard List-0 depth. Returns draws recorded.
+    /// [`Self::record_prepass`] with whole-window (and per-draw fallback) view-frustum culling against `clip`.
+    pub fn record_prepass_culled(&self, pass: &mut wgpu::RenderPass<'_>, clip: &sh::M4) -> usize {
+        if let Some(wb) = &self.window_bounds
+            && !sh::box_in_clip(wb, clip)
+        {
+            return 0;
+        }
+        if let Some(b) = self.bundles[0].as_ref().filter(|_| at_bundle() && self.hidden.is_empty()) {
+            pass.execute_bundles(std::iter::once(b));
+            return self.draws.len();
+        }
+        self.record_with(
+            pass,
+            &self.prepass,
+            &self.prepass_dyn_g0,
+            None,
+            |d| Some((&d.prepass, d.prepass_g1_id)),
+            |d| !self.hidden.contains(&d.mesh) && d.bounds.is_none_or(|b| sh::box_in_clip(&b, clip)),
+        )
+    }
+    /// Key 4 of the List-0 draws only (not hidden, not in `floor`, the packet's List-2 floor-model meshes),
+    /// recorded before D0 capture so alpha-tested List-0 depth occludes units like Standard List-0 depth.
+    /// Keeps executing the pre-recorded bundle whenever none of this window's AT draws are in `floor`.
     pub fn record_prepass_list0(&self, pass: &mut wgpu::RenderPass<'_>, floor: &std::collections::BTreeSet<usize>) -> usize {
-        if floor.is_empty() {
+        if floor.is_empty() || !self.draws.iter().any(|d| floor.contains(&d.mesh)) {
             return self.record_prepass(pass);
         }
-        self.record_with(pass, &self.prepass, &self.prepass_dyn_g0, None, |d| Some(&d.prepass), |d| !self.hidden.contains(&d.mesh) && !floor.contains(&d.mesh))
+        self.record_with(pass, &self.prepass, &self.prepass_dyn_g0, None, |d| Some((&d.prepass, d.prepass_g1_id)), |d| !self.hidden.contains(&d.mesh) && !floor.contains(&d.mesh))
+    }
+    /// [`Self::record_prepass_list0`] with whole-window (and per-draw fallback) view-frustum culling against `clip`.
+    pub fn record_prepass_list0_culled(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        floor: &std::collections::BTreeSet<usize>,
+        clip: &sh::M4,
+    ) -> usize {
+        if floor.is_empty() || !self.draws.iter().any(|d| floor.contains(&d.mesh)) {
+            return self.record_prepass_culled(pass, clip);
+        }
+        if window_culled_by_clip(self.window_bounds.as_ref(), Some(clip)) {
+            return 0;
+        }
+        self.record_with(
+            pass,
+            &self.prepass,
+            &self.prepass_dyn_g0,
+            None,
+            |d| Some((&d.prepass, d.prepass_g1_id)),
+            |d| prepass_draw_kept(d.mesh, d.bounds, &self.hidden, Some((floor, false)), Some(clip)),
+        )
+    }
+    /// Key 4 of the List-2 floor-model AT draws only (not hidden, in `floor`), optionally frustum-culled
+    /// against `clip`. Used in the Standard pass when List-0 AT prepass already ran before D0 capture so
+    /// List-0 draws do not run their alpha-tested prepass twice.
+    pub fn record_prepass_floor_culled(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        floor: &std::collections::BTreeSet<usize>,
+        clip: Option<&sh::M4>,
+    ) -> usize {
+        if floor.is_empty() || !self.draws.iter().any(|d| floor.contains(&d.mesh)) {
+            return 0;
+        }
+        if window_culled_by_clip(self.window_bounds.as_ref(), clip) {
+            return 0;
+        }
+        self.record_with(
+            pass,
+            &self.prepass,
+            &self.prepass_dyn_g0,
+            None,
+            |d| Some((&d.prepass, d.prepass_g1_id)),
+            |d| prepass_draw_kept(d.mesh, d.bounds, &self.hidden, Some((floor, true)), clip),
+        )
     }
     /// The fading draws of this window (`hidden`: prepass and colour;
     /// `shadowless`: casters). Returns whether the colour set changed.
@@ -1586,15 +1731,30 @@ impl AlphaThresholdWindow {
         self.hidden.len()
     }
     pub fn set_hidden(&mut self, hidden: &std::collections::BTreeSet<usize>, shadowless: &std::collections::BTreeSet<usize>) -> bool {
-        let own = |set: &std::collections::BTreeSet<usize>| -> std::collections::BTreeSet<usize> {
-            self.draws.iter().map(|d| d.mesh).filter(|m| set.contains(m)).collect()
-        };
-        let (h, sh) = (own(hidden), own(shadowless));
-        self.shadowless = sh;
-        if h == self.hidden {
+        if !(shadowless.is_empty() && self.shadowless.is_empty()) {
+            let sh_same = self.shadowless.iter().all(|m| shadowless.contains(m))
+                && !self.draws.iter().any(|d| shadowless.contains(&d.mesh) && !self.shadowless.contains(&d.mesh));
+            if !sh_same {
+                self.shadowless = if shadowless.is_empty() {
+                    Default::default()
+                } else {
+                    self.draws.iter().map(|d| d.mesh).filter(|m| shadowless.contains(m)).collect()
+                };
+            }
+        }
+        if hidden.is_empty() && self.hidden.is_empty() {
             return false;
         }
-        self.hidden = h;
+        let h_same = self.hidden.iter().all(|m| hidden.contains(m))
+            && !self.draws.iter().any(|d| hidden.contains(&d.mesh) && !self.hidden.contains(&d.mesh));
+        if h_same {
+            return false;
+        }
+        self.hidden = if hidden.is_empty() {
+            Default::default()
+        } else {
+            self.draws.iter().map(|d| d.mesh).filter(|m| hidden.contains(m)).collect()
+        };
         true
     }
     /// Original key 1 (after every window's prepass): depth EQUAL, both colour targets written.
@@ -1606,7 +1766,30 @@ impl AlphaThresholdWindow {
             pass.execute_bundles(std::iter::once(b));
             return self.draws.len();
         }
-        self.record_with(pass, &self.colour, &self.colour_dyn_g0, None, |d| Some(&d.colour), |d| !self.hidden.contains(&d.mesh))
+        self.record_with(pass, &self.colour, &self.colour_dyn_g0, None, |d| Some((&d.colour, d.colour_g1_id)), |d| !self.hidden.contains(&d.mesh))
+    }
+    /// [`Self::record_colour`] with whole-window (and per-draw fallback) view-frustum culling against `clip`.
+    pub fn record_colour_culled(&self, pass: &mut wgpu::RenderPass<'_>, clip: &sh::M4) -> usize {
+        if crate::grass_probe::on("noatcolour") {
+            return 0;
+        }
+        if let Some(wb) = &self.window_bounds
+            && !sh::box_in_clip(wb, clip)
+        {
+            return 0;
+        }
+        if let Some(b) = self.bundles[1].as_ref().filter(|_| at_bundle() && self.hidden.is_empty()) {
+            pass.execute_bundles(std::iter::once(b));
+            return self.draws.len();
+        }
+        self.record_with(
+            pass,
+            &self.colour,
+            &self.colour_dyn_g0,
+            None,
+            |d| Some((&d.colour, d.colour_g1_id)),
+            |d| !self.hidden.contains(&d.mesh) && d.bounds.is_none_or(|b| sh::box_in_clip(&b, clip)),
+        )
     }
     /// Alpha-tested shadow casters of slice 0 (shadow view ring `slot`), culled by `clip` when
     /// the bounds are known. Returns (recorded, culled). The caller rebinds its own pipeline after.
@@ -1635,7 +1818,7 @@ impl AlphaThresholdWindow {
         } else {
             self.draws.iter().filter(|d| d.casters.is_some()).count()
         };
-        let n = self.record_with(pass, &self.casters, &self.casters_dyn_g0, Some((s * 1536) as u32), |d| d.casters.as_ref().map(|c| c[s].as_slice()), inside);
+        let n = self.record_with(pass, &self.casters, &self.casters_dyn_g0, Some((s * 1536) as u32), |d| d.casters.as_ref().map(|c| (c[s].as_slice(), d.casters_g1_id)), inside);
         (n, total - n)
     }
 }
@@ -1809,5 +1992,51 @@ mod tests {
         assert_eq!((n, &offs[..n]), (1, &[4608u32][..]));
         let (offs, n) = at_dyn_g0_offsets(&[], 4608, 1536);
         assert_eq!((n, &offs[..n]), (0, &[][..]));
+    }
+
+    #[test]
+    fn at_window_bounds_clip_culling() {
+        let id: sh::M4 = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+        assert!(sh::box_in_clip(&[[-0.5, -0.5, 0.2], [0.5, 0.5, 0.8]], &id));
+        assert!(!sh::box_in_clip(&[[2.5, -0.5, 0.2], [3.5, 0.5, 0.8]], &id));
+    }
+
+    #[test]
+    fn at_cull_switch_and_list_partition() {
+        assert_eq!(AT_CULL_ENV, "D2R_AT_CULL");
+        assert!(at_cull_switch(None));
+        assert!(at_cull_switch(Some("1")));
+        assert!(!at_cull_switch(Some("0")));
+        assert!(!at_cull_switch(Some(" 0 ")));
+
+        let id: sh::M4 = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+        let visible = [[-0.5, -0.5, 0.2], [0.5, 0.5, 0.8]];
+        let outside = [[2.5, -0.5, 0.2], [3.5, 0.5, 0.8]];
+        let non_finite = [[f32::NAN, -0.5, 0.2], [0.5, 0.5, 0.8]];
+
+        assert!(!window_culled_by_clip(Some(&visible), Some(&id)));
+        assert!(window_culled_by_clip(Some(&outside), Some(&id)));
+        assert!(!window_culled_by_clip(Some(&outside), None));
+        assert!(!window_culled_by_clip(None, Some(&id)));
+        assert!(!window_culled_by_clip(Some(&non_finite), Some(&id)));
+
+        let hidden: std::collections::BTreeSet<usize> = [3].into_iter().collect();
+        let floor: std::collections::BTreeSet<usize> = [2, 4].into_iter().collect();
+
+        // Visible List-0 vs List-2 floor partition is disjoint and covers every visible non-hidden draw.
+        for mesh in 1..=5 {
+            let list0 = prepass_draw_kept(mesh, Some(visible), &hidden, Some((&floor, false)), Some(&id));
+            let list2 = prepass_draw_kept(mesh, Some(visible), &hidden, Some((&floor, true)), Some(&id));
+            assert!(!(list0 && list2), "mesh {mesh} must not be drawn in both List-0 and List-2");
+            assert_eq!(list0 || list2, !hidden.contains(&mesh), "mesh {mesh} coverage");
+        }
+        // Off-screen draws are culled when clip is present and kept when culling is off.
+        assert!(!prepass_draw_kept(1, Some(outside), &hidden, Some((&floor, false)), Some(&id)));
+        assert!(!prepass_draw_kept(2, Some(outside), &hidden, Some((&floor, true)), Some(&id)));
+        assert!(prepass_draw_kept(1, Some(outside), &hidden, Some((&floor, false)), None));
+        assert!(prepass_draw_kept(2, Some(outside), &hidden, Some((&floor, true)), None));
+        // Missing bounds conservatively stay visible.
+        assert!(prepass_draw_kept(1, None, &hidden, Some((&floor, false)), Some(&id)));
+        assert!(prepass_draw_kept(2, None, &hidden, Some((&floor, true)), Some(&id)));
     }
 }

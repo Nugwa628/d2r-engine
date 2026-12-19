@@ -391,6 +391,34 @@ impl PartyLayout {
         }
         Some(name)
     }
+
+    /// Lists every sprite sheet referenced by the party panel (panel widgets, list template
+    /// widgets, and 1..=7-slot group borders) so the host can prefetch them off the main thread.
+    pub fn sheet_files(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .widgets
+            .iter()
+            .filter_map(|w| w.str("filename"))
+            .map(str::to_owned)
+            .collect();
+        if let Some(list) = &self.list {
+            out.extend(list.template.iter().filter_map(|w| w.str("filename")).map(str::to_owned));
+        }
+        for slots in 1..=7 {
+            if let Some(border) = self.resolved_border_sheet(slots) {
+                out.push(border);
+            }
+        }
+        out.retain(|f| !f.is_empty());
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
+/// Lists every sprite sheet referenced by the installed party panel layout (`Assets::prefetch_sheets`).
+pub fn sheet_files(assets: &Assets) -> Vec<String> {
+    PartyLayout::load(assets).map(|l| l.sheet_files()).unwrap_or_default()
 }
 
 /// The listed members in the panel's order (module HYPOTHESIS): indices into `frame.members`.

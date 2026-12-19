@@ -66,8 +66,8 @@ use d2r_shader_iridia::{
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 fn bad(e: impl ToString) -> Error {
     Error::Invalid(format!("map smaa925: {}", e.to_string()))
@@ -331,9 +331,9 @@ fn put(b: &mut [u8], row: usize, v: [f32; 4]) {
 fn put_u(b: &mut [u8], row: usize, col: usize, v: u32) {
     b[row * 16 + col * 4..row * 16 + col * 4 + 4].copy_from_slice(&v.to_le_bytes());
 }
-/// CB4 as written at the fixed 100% render scale.
-pub fn cb4(size: (u32, u32), parity: u32) -> Vec<u8> {
-    let mut b = vec![0u8; CB4_BYTES];
+/// CB4 as written at the fixed 100% render scale (stack-allocated).
+fn cb4_array(size: (u32, u32), parity: u32) -> [u8; CB4_BYTES] {
+    let mut b = [0u8; CB4_BYTES];
     let (w, h) = (size.0 as f32, size.1 as f32);
     put(&mut b, 0, [1. / w, 1. / h, w, h]);
     put(&mut b, 1, [1.; 4]);
@@ -344,18 +344,24 @@ pub fn cb4(size: (u32, u32), parity: u32) -> Vec<u8> {
     put_u(&mut b, 4, 0, parity);
     b
 }
+/// CB4 as written at the fixed 100% render scale.
+pub fn cb4(size: (u32, u32), parity: u32) -> Vec<u8> {
+    cb4_array(size, parity).to_vec()
+}
 /// CB10 rows read by the SMAA programs: [51].w = HDR flag (SDR 0), [53].
 pub fn cb10(projection: &M4) -> Result<Vec<u8>> {
     cb10_hdr(projection, 0)
 }
+fn cb10_hdr_from_nf((n, f): (f32, f32), hdr_flag: u32) -> [u8; CB10_BYTES] {
+    let mut b = [0u8; CB10_BYTES];
+    put_u(&mut b, 51, 3, hdr_flag);
+    put(&mut b, 53, [f - n, 1. / (f - n), n, 0.]);
+    b
+}
 /// [`cb10`] with [51].w = `hdr_flag` (the renderer's HDR byte;
 /// 1 selects the PQ perception in the edge and resolve passes).
 pub fn cb10_hdr(projection: &M4, hdr_flag: u32) -> Result<Vec<u8>> {
-    let (n, f) = crate::map_atmosphere::near_far(projection)?;
-    let mut b = vec![0u8; CB10_BYTES];
-    put_u(&mut b, 51, 3, hdr_flag);
-    put(&mut b, 53, [f - n, 1. / (f - n), n, 0.]);
-    Ok(b)
+    Ok(cb10_hdr_from_nf(crate::map_atmosphere::near_far(projection)?, hdr_flag).to_vec())
 }
 /// Clip translation of the T2x jitter on a row-vector projection: P * T,
 /// T = identity with row 3 = (2jx/W, 2jy/H, 0, 1).
@@ -560,19 +566,154 @@ pub struct SmaaFrame {
     pub parity: u32,
 }
 
+/// Pure-CPU ping-pong parity tracker for SMAA T2x direct-tonemap handoff.
+#[derive(Debug)]
+pub(crate) struct TonemapSlotTracker {
+    expected_slot: AtomicU8,
+    direct_slot: AtomicU8,
+}
+
+const NO_DIRECT_SLOT: u8 = u8::MAX;
+
+impl TonemapSlotTracker {
+    pub(crate) const fn new() -> Self {
+        Self {
+            expected_slot: AtomicU8::new(0),
+            direct_slot: AtomicU8::new(NO_DIRECT_SLOT),
+        }
+    }
+
+    pub(crate) fn expected_slot(&self) -> usize {
+        (self.expected_slot.load(Ordering::Acquire) & 1) as usize
+    }
+
+    pub(crate) fn mark_direct_slot(&self, slot: usize) {
+        self.direct_slot.store((slot & 1) as u8, Ordering::Release);
+    }
+
+    pub(crate) fn take_direct_slot(&self) -> Option<usize> {
+        let v = self.direct_slot.swap(NO_DIRECT_SLOT, Ordering::AcqRel);
+        (v != NO_DIRECT_SLOT).then_some((v & 1) as usize)
+    }
+
+    pub(crate) fn set_expected_slot(&self, slot: usize) {
+        self.expected_slot.store((slot & 1) as u8, Ordering::Release);
+    }
+}
+
+/// Shared handoff letting `MapDisplay` tonemap directly into SMAA T2x's active `color[c]`
+/// texture view, avoiding a full-resolution copy from the AA target before edge detection.
+pub(crate) struct TonemapBridge {
+    output: wgpu::Texture,
+    color_views: [wgpu::TextureView; 2],
+    slots: TonemapSlotTracker,
+}
+
+impl TonemapBridge {
+    fn new(output: wgpu::Texture, color_views: [wgpu::TextureView; 2]) -> Arc<Self> {
+        TONEMAP_BRIDGE_COUNT.fetch_add(1, Ordering::Relaxed);
+        let arc = Arc::new(Self {
+            output,
+            color_views,
+            slots: TonemapSlotTracker::new(),
+        });
+        let mut list = TONEMAP_BRIDGES.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|w| w.strong_count() > 0);
+        list.push(Arc::downgrade(&arc));
+        arc
+    }
+
+    /// Selects the active SMAA ping-pong colour view for tonemapping and records that it was
+    /// written directly so SMAA skips the `output -> color[c]` copy on this frame.
+    pub(crate) fn acquire_tonemap_view(&self) -> &wgpu::TextureView {
+        let slot = self.slots.expected_slot();
+        self.slots.mark_direct_slot(slot);
+        &self.color_views[slot]
+    }
+
+    fn take_direct_slot(&self) -> Option<usize> {
+        self.slots.take_direct_slot()
+    }
+
+    fn set_expected_slot(&self, slot: usize) {
+        self.slots.set_expected_slot(slot);
+    }
+}
+
+impl Drop for TonemapBridge {
+    fn drop(&mut self) {
+        TONEMAP_BRIDGE_COUNT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+static TONEMAP_BRIDGES: Mutex<Vec<Weak<TonemapBridge>>> = Mutex::new(Vec::new());
+static TONEMAP_BRIDGE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn has_tonemap_bridges() -> bool {
+    TONEMAP_BRIDGE_COUNT.load(Ordering::Relaxed) > 0
+}
+
+pub(crate) fn lookup_tonemap_bridge(output: &wgpu::Texture) -> Option<Weak<TonemapBridge>> {
+    if !has_tonemap_bridges() {
+        return None;
+    }
+    let mut list = TONEMAP_BRIDGES.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|w| w.strong_count() > 0);
+    list.iter()
+        .filter_map(|w| w.upgrade().map(|arc| (w, arc)))
+        .find(|(_, arc)| arc.output == *output)
+        .map(|(w, _)| w.clone())
+}
+
+fn overwrite_load_op() -> wgpu::LoadOp<wgpu::Color> {
+    // SAFETY: full-screen passes cover every target pixel with blending disabled and no discard.
+    wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() })
+}
+
+/// Pure-CPU ping-pong parity and ring index mapping for SMAA T2x frame scheduling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PingPongFrameIndices {
+    pub ring: usize,
+    pub parity: usize,
+    pub color_current: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub color_previous: usize,
+    pub depth_current: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub depth_previous: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub luma_history: [usize; 3],
+}
+
+pub(crate) fn ping_pong_frame_indices(ring: u32, parity: u32, pingpong: bool, depth_slot: usize) -> PingPongFrameIndices {
+    let r = (ring & 3) as usize;
+    let p = (parity & 1) as usize;
+    let c = if pingpong { r & 1 } else { 0 };
+    let d = depth_slot & 1;
+    PingPongFrameIndices {
+        ring: r,
+        parity: p,
+        color_current: c,
+        color_previous: c ^ 1,
+        depth_current: d,
+        depth_previous: d ^ 1,
+        luma_history: [(r + 3) & 3, (r + 2) & 3, (r + 1) & 3],
+    }
+}
+
 pub struct MapSmaa {
     pub mode: AaMode,
     gpu: Option<Box<Gpu>>,
     view_proj: Option<(M4, M4)>,      // (current jittered VP, current unjittered VP)
     prev_view_proj: Option<M4>,       // previous unjittered VP
-    cb10: Option<Vec<u8>>,
+    cb10_nf: Option<(u32, u32)>,      // (near.to_bits(), far.to_bits())
     frame: u64,
     ring: u32,
     parity: u32,
     executions: u64,
     pub receipt: serde_json::Value,
 }
-/// loadperf Report 87: skip redundant per-frame `SMAA` `cb10`/`cb4` queue writes, avoid
+/// Skip redundant per-frame `SMAA` `cb10`/`cb4` queue writes, avoid
 /// per-frame heap allocs in `SMAA`/`ASSAO`, and cache `D2R_WEAPONCAST_SHADOW` + `root0`
 /// writes in `weaponcast`. Off: `D2R_POST_FAST=0`.
 pub const POST_FAST_ENV: &str = "D2R_POST_FAST";
@@ -592,7 +733,8 @@ struct Gpu {
     /// is current and index 1 receives the former end-of-frame copies.
     color: [wgpu::Texture; 2],
     linear_depth: wgpu::Texture,
-    prev_depth: wgpu::Texture,
+    prev_depth: Option<wgpu::Texture>,
+    depth_parity: Option<Arc<crate::map_atmosphere::DepthParity>>,
     velocity: [wgpu::Texture; 2],
     color_view: [wgpu::TextureView; 2],
     edges_view: wgpu::TextureView,
@@ -602,14 +744,16 @@ struct Gpu {
     output_view: wgpu::TextureView,
     luma_views: Vec<wgpu::TextureView>,
     quad: wgpu::Buffer,
-    cb4: wgpu::Buffer,
+    _cb4: [wgpu::Buffer; 2],
     cb10: wgpu::Buffer,
     transport_params: wgpu::Buffer,
     vertex_group: wgpu::BindGroup,
     edge_group: [wgpu::BindGroup; 2],
-    morph_group: wgpu::BindGroup,
-    resolve_groups: Vec<wgpu::BindGroup>,
+    edge_group_output: Option<wgpu::BindGroup>,
+    morph_group: [wgpu::BindGroup; 2],
+    resolve_groups: [[wgpu::BindGroup; 2]; 4],
     transport_group: wgpu::BindGroup,
+    tonemap_bridge: Option<Arc<TonemapBridge>>,
     edge: wgpu::RenderPipeline,
     morph: wgpu::RenderPipeline,
     resolve: wgpu::RenderPipeline,
@@ -617,8 +761,7 @@ struct Gpu {
     timing: Option<Timing>,
     /// CB10 [51].w for this AA target (`display_hdr::smaa_hdr_flag`).
     hdr_flag: u32,
-    cb10_last: Vec<u8>,
-    cb4_last: Vec<u8>,
+    cb10_last_nf: Option<(u32, u32)>,
 }
 
 impl MapSmaa {
@@ -639,7 +782,7 @@ impl MapSmaa {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn new_with(device: &wgpu::Device, queue: &wgpu::Queue, repo: &Path, mode: AaMode, programs: Option<Arc<SmaaPrograms>>, output: &wgpu::Texture, depth: &wgpu::TextureView, linear_depth: &wgpu::Texture) -> Result<Self> {
-        let mut s = Self { mode, gpu: None, view_proj: None, prev_view_proj: None, cb10: None, frame: 0, ring: 0, parity: 0, executions: 0, receipt: serde_json::json!({"mode": mode, "aa_setting": mode.setting()}) };
+        let mut s = Self { mode, gpu: None, view_proj: None, prev_view_proj: None, cb10_nf: None, frame: 0, ring: 0, parity: 0, executions: 0, receipt: serde_json::json!({"mode": mode, "aa_setting": mode.setting()}) };
         if mode == AaMode::Off {
             return Ok(s);
         }
@@ -650,7 +793,7 @@ impl MapSmaa {
         };
         let area = smaa_texture(&d2r_assets::gamefiles::read_under(&repo.join("artifacts/aa925/source"), "data/hd/global/textures/smaa/smaa_texture.dds")?)?;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let gpu = Gpu::new(device, queue, repo, &programs, &area, output, depth, linear_depth)?;
+        let gpu = Gpu::new(device, queue, repo, mode, &programs, &area, output, depth, linear_depth)?;
         if let Some(e) = pollster_block(scope.pop()) {
             return Err(bad(format!("GPU objects: {e}")));
         }
@@ -698,7 +841,8 @@ impl MapSmaa {
         if self.mode == AaMode::SmaaT2x {
             *projection = jittered(projection, self.jitter_px(frame), g.size);
         }
-        self.cb10 = Some(cb10_hdr(projection, g.hdr_flag)?); // [51].w = 1 on a float AA target
+        let (n, f) = crate::map_atmosphere::near_far(projection)?;
+        self.cb10_nf = Some((n.to_bits(), f.to_bits()));
         self.view_proj = Some((mul(view, projection), plain));
         Ok(())
     }
@@ -709,29 +853,42 @@ impl MapSmaa {
         let (cur, plain) = self.view_proj.take().ok_or_else(|| bad("begin_frame not called for this frame"))?;
         let (w, h) = g.size;
         let fast_post = post_fast_on();
-        let cb4_bytes = cb4(g.size, self.parity);
-        if !fast_post || g.cb4_last.as_slice() != cb4_bytes.as_slice() {
-            queue.write_buffer(&g.cb4, 0, &cb4_bytes);
+        let nf_bits = self.cb10_nf.expect("set by begin_frame");
+        if !fast_post || g.cb10_last_nf != Some(nf_bits) {
+            let cb10_bytes = cb10_hdr_from_nf((f32::from_bits(nf_bits.0), f32::from_bits(nf_bits.1)), g.hdr_flag);
+            crate::frame_upload::write(queue, &g.cb10, 0, &cb10_bytes);
             if fast_post {
-                g.cb4_last = cb4_bytes;
-            }
-        }
-        let cb10_bytes = self.cb10.as_ref().expect("set by begin_frame");
-        if !fast_post || g.cb10_last.as_slice() != cb10_bytes.as_slice() {
-            queue.write_buffer(&g.cb10, 0, cb10_bytes);
-            if fast_post {
-                g.cb10_last.clear();
-                g.cb10_last.extend_from_slice(cb10_bytes);
+                g.cb10_last_nf = Some(nf_bits);
             }
         }
         if let Some(t) = g.timing.as_mut() {
             t.begin();
         }
         let extent = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-        // The current index of the colour / velocity pair.
-        let c = if pingpong_on() { (self.ring & 1) as usize } else { 0 };
-        encoder.copy_texture_to_texture(g.output.as_image_copy(), g.color[c].as_image_copy(), extent);
+        let pingpong = pingpong_on();
+        let depth_slot_raw = if g.prev_depth.is_none() {
+            g.depth_parity.as_ref().map_or((self.ring & 1) as usize, |p| p.current_slot())
+        } else {
+            0
+        };
+        let idx = ping_pong_frame_indices(self.ring, self.parity, pingpong, depth_slot_raw);
+        let c = idx.color_current;
         let t2x = self.mode == AaMode::SmaaT2x;
+        let parity_idx = idx.parity;
+        let edge_group = if !t2x {
+            if let Some(ref eg) = g.edge_group_output {
+                eg
+            } else {
+                encoder.copy_texture_to_texture(g.output.as_image_copy(), g.color[c].as_image_copy(), extent);
+                &g.edge_group[c]
+            }
+        } else {
+            let direct_hit = g.tonemap_bridge.as_ref().and_then(|b| b.take_direct_slot()) == Some(c);
+            if !direct_hit {
+                encoder.copy_texture_to_texture(g.output.as_image_copy(), g.color[c].as_image_copy(), extent);
+            }
+            &g.edge_group[c]
+        };
         if t2x {
             let j = jitter;
             let mut b = [0u8; 160];
@@ -743,8 +900,8 @@ impl MapSmaa {
             for (i, v) in [w as f32, h as f32, 1. / w as f32, 1. / h as f32, j[0] / w as f32, -j[1] / h as f32, 0., 0.].iter().enumerate() {
                 b[128 + i * 4..132 + i * 4].copy_from_slice(&v.to_le_bytes());
             }
-            queue.write_buffer(&g.transport_params, 0, &b);
-            let colors = [Some(wgpu::RenderPassColorAttachment { view: &g.velocity_view[c], depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } })];
+            crate::frame_upload::write(queue, &g.transport_params, 0, &b);
+            let colors = [Some(wgpu::RenderPassColorAttachment { view: &g.velocity_view[c], depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: overwrite_load_op(), store: wgpu::StoreOp::Store } })];
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("925 HOST camera-only velocity"), color_attachments: &colors, timestamp_writes: g.timing.as_ref().and_then(|t| t.writes(0)), ..Default::default() });
             pass.set_pipeline(&g.transport);
             pass.set_bind_group(0, &g.transport_group, &[]);
@@ -763,11 +920,11 @@ impl MapSmaa {
                 timestamp_writes: g.timing.as_ref().and_then(|t| t.writes(1)),
                 ..Default::default()
             });
-            g.draw(&mut pass, &g.edge, &g.edge_group[c]);
+            g.draw(&mut pass, &g.edge, edge_group);
         }
         {
             // In-place blend target: the output itself for SMAA 1x (morph reads only
-            // t10..t12), the colour copy for T2x (the resolve's current t10).
+            // t10..t12), the colour slot for T2x (the resolve's current t10).
             let target = if t2x { &g.color_view[c] } else { &g.output_view };
             let colors = [Some(wgpu::RenderPassColorAttachment { view: target, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })];
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -777,31 +934,37 @@ impl MapSmaa {
                 timestamp_writes: g.timing.as_ref().and_then(|t| t.writes(2)),
                 ..Default::default()
             });
-            g.draw(&mut pass, &g.morph, &g.morph_group);
+            g.draw(&mut pass, &g.morph, &g.morph_group[parity_idx]);
         }
         if t2x {
+            let depth_slot = if g.prev_depth.is_none() { idx.depth_current } else { 0 };
             {
-                let ops = wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store };
+                let ops = wgpu::Operations { load: overwrite_load_op(), store: wgpu::StoreOp::Store };
                 let colors = [
                     Some(wgpu::RenderPassColorAttachment { view: &g.output_view, depth_slice: None, resolve_target: None, ops }),
-                    Some(wgpu::RenderPassColorAttachment { view: &g.luma_views[self.ring as usize], depth_slice: None, resolve_target: None, ops }),
+                    Some(wgpu::RenderPassColorAttachment { view: &g.luma_views[idx.ring], depth_slice: None, resolve_target: None, ops }),
                 ];
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("925 ORIGINAL smaa_resolve permutation 0"), color_attachments: &colors, timestamp_writes: g.timing.as_ref().and_then(|t| t.writes(3)), ..Default::default() });
-                g.draw(&mut pass, &g.resolve, &g.resolve_groups[self.ring as usize]);
+                g.draw(&mut pass, &g.resolve, &g.resolve_groups[idx.ring][depth_slot]);
             }
-            if !pingpong_on() {
+            if !pingpong {
                 encoder.copy_texture_to_texture(g.color[0].as_image_copy(), g.color[1].as_image_copy(), extent);
                 encoder.copy_texture_to_texture(g.velocity[0].as_image_copy(), g.velocity[1].as_image_copy(), extent);
             }
-            encoder.copy_texture_to_texture(g.linear_depth.as_image_copy(), g.prev_depth.as_image_copy(), extent);
+            if let Some(prev_depth) = &g.prev_depth {
+                encoder.copy_texture_to_texture(g.linear_depth.as_image_copy(), prev_depth.as_image_copy(), extent);
+            }
             self.prev_view_proj = Some(plain);
         }
         if let Some(t) = g.timing.as_mut() {
             t.end(encoder);
         }
-        let row = SmaaFrame { frame: self.frame, jitter_px: self.jitter_px(self.frame), ring_index: self.ring, parity: self.parity };
+        let row = SmaaFrame { frame: self.frame, jitter_px: jitter, ring_index: self.ring, parity: self.parity };
         self.parity ^= 1;
         self.ring = (self.ring + 1) & 3;
+        if let Some(bridge) = &g.tonemap_bridge {
+            bridge.set_expected_slot((self.ring & 1) as usize);
+        }
         self.executions += 1;
         Ok(Some(row))
     }
@@ -834,15 +997,22 @@ pub fn pingpong_on() -> bool {
 
 impl Gpu {
     #[allow(clippy::too_many_arguments)]
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, repo: &Path, programs: &SmaaPrograms, area: &[u8], output: &wgpu::Texture, depth: &wgpu::TextureView, linear_depth: &wgpu::Texture) -> Result<Self> {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, repo: &Path, mode: AaMode, programs: &SmaaPrograms, area: &[u8], output: &wgpu::Texture, depth: &wgpu::TextureView, linear_depth: &wgpu::Texture) -> Result<Self> {
         use wgpu::util::DeviceExt;
         let sz = output.size();
         let size = (sz.width, sz.height);
         // RGBA8 (SDR chain) or a float AA target on a linear chain (original F360 R11G11B10, or the RGBA16F output with the final stage off).
         need(matches!(output.format(), wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rg11b10Ufloat | wgpu::TextureFormat::Rgba16Float) && output.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC), "output: RGBA8Unorm, Rg11b10Ufloat or Rgba16Float, RENDER_ATTACHMENT | COPY_SRC")?;
         let hdr_flag = crate::display_hdr::smaa_hdr_flag(output.format());
+        let pingpong = pingpong_on();
         let ls = linear_depth.size();
-        need((ls.width, ls.height) == size && linear_depth.usage().contains(wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING), "linear depth: output size, COPY_SRC | TEXTURE_BINDING")?;
+        let depth_pingpong = pingpong && linear_depth.depth_or_array_layers() >= 2;
+        need(
+            (ls.width, ls.height) == size
+                && linear_depth.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
+                && (depth_pingpong || linear_depth.usage().contains(wgpu::TextureUsages::COPY_SRC)),
+            "linear depth: output size, TEXTURE_BINDING (and COPY_SRC when single-layer)",
+        )?;
         let extent = wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 };
         let make = |label: &str, format: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
             device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size: extent, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] })
@@ -855,7 +1025,12 @@ impl Gpu {
         let neighbour = make("925 SMAA neighbour colour + code", wgpu::TextureFormat::Rgba8Unorm, rt); // original engine format 31 in SDR and HDR (perf OP4: a linear neighbour clamps to [0, 1] as in the original)
         let stencil = make("925 SMAA stencil (host)", wgpu::TextureFormat::Stencil8, U::RENDER_ATTACHMENT);
         let velocity = [0, 1].map(|i| make(if i == 0 { "925 velocity R16G16 A (HOST camera-only; perf ping-pong)" } else { "925 velocity R16G16 B (previous; perf ping-pong)" }, wgpu::TextureFormat::Rg16Float, rt | U::COPY_SRC | U::COPY_DST));
-        let prev_depth = make("925 previous linear depth", linear_depth.format(), U::TEXTURE_BINDING | U::COPY_DST);
+        let prev_depth = (!depth_pingpong).then(|| make("925 previous linear depth", linear_depth.format(), U::TEXTURE_BINDING | U::COPY_DST));
+        let depth_parity = if depth_pingpong {
+            crate::map_atmosphere::lookup_depth_parity(linear_depth)
+        } else {
+            None
+        };
         let luma: Vec<_> = (0..4).map(|i| make(&format!("925 SMAA Luma History {i}"), wgpu::TextureFormat::R8Unorm, rt)).collect();
         let area_tex = device.create_texture_with_data(
             queue,
@@ -876,8 +1051,17 @@ impl Gpu {
         let resolve_layout = layout("925 resolve PS", &re);
         let buf = |label: &str, contents: &[u8]| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST });
         let cb3 = buf("925 fullscreen CB3", &crate::actor_resolve::constants());
-        let cb4b = buf("925 SMAA CB4", &cb4(size, 0));
-        let cb10b = buf("925 SMAA CB10", &vec![0u8; CB10_BYTES]);
+        // Static pre-initialized CB4 constant buffers for parity 0 and parity 1: zero per-frame uploads.
+        let cb4_pair = [0u32, 1].map(|p| {
+            let bytes = cb4_array(size, p);
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(if p == 0 { "SMAA CB4 parity 0" } else { "SMAA CB4 parity 1" }),
+                contents: &bytes,
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
+        });
+        let cb10_zero = [0u8; CB10_BYTES];
+        let cb10b = buf("925 SMAA CB10", &cb10_zero);
         let quad = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("925 original resolve quad"), contents: &crate::map_display::quad_bytes(), usage: wgpu::BufferUsages::VERTEX });
         // s1 = CLAMP[Texture Anisotropy] of the original common table (922 quality 4).
         let table = crate::map_environment::original_sampler_table(repo)?;
@@ -889,22 +1073,68 @@ impl Gpu {
             wgpu::BindGroupEntry { binding, resource }
         }
         let vertex_group = bg(&vertex_layout, "925 b3", &[be(3, cb3.as_entire_binding())]);
+        let output_view = v(output);
         let (color_v, edges_v, neighbour_v, area_v) = (color.each_ref().map(v), v(&edges), v(&neighbour), v(&area_tex));
         let edge_group = [0, 1].map(|c| bg(&edge_layout, "925 edge", &[be(10, cb10b.as_entire_binding()), be(42, wgpu::BindingResource::TextureView(&color_v[c]))]));
-        let morph_group = bg(&morph_layout, "925 morph", &[be(4, cb4b.as_entire_binding()), be(42, wgpu::BindingResource::TextureView(&area_v)), be(43, wgpu::BindingResource::TextureView(&edges_v)), be(44, wgpu::BindingResource::TextureView(&neighbour_v)), be(65, wgpu::BindingResource::Sampler(&morph_sampler))]);
-        let (velocity_v, depth_v, prev_depth_v) = (velocity.each_ref().map(v), v(linear_depth), v(&prev_depth));
+        let edge_group_output = output
+            .usage()
+            .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+            .then(|| bg(&edge_layout, "SMAA edge direct output", &[be(10, cb10b.as_entire_binding()), be(42, wgpu::BindingResource::TextureView(&output_view))]));
+        let morph_group = [0, 1].map(|p| {
+            bg(
+                &morph_layout,
+                "925 morph",
+                &[
+                    be(4, cb4_pair[p].as_entire_binding()),
+                    be(42, wgpu::BindingResource::TextureView(&area_v)),
+                    be(43, wgpu::BindingResource::TextureView(&edges_v)),
+                    be(44, wgpu::BindingResource::TextureView(&neighbour_v)),
+                    be(65, wgpu::BindingResource::Sampler(&morph_sampler)),
+                ],
+            )
+        });
+        let velocity_v = velocity.each_ref().map(v);
+        let depth_views = if depth_pingpong {
+            [0u32, 1].map(|layer| {
+                linear_depth.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: layer,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+            })
+        } else {
+            [v(linear_depth), v(prev_depth.as_ref().expect("single-layer prev_depth"))]
+        };
         let luma_v: Vec<_> = luma.iter().map(v).collect();
-        let resolve_groups = (0..4usize)
-            .map(|i| {
-                // Ring i writes pair index i & 1 and reads the other as previous (off: 0 / 1).
-                let c = if pingpong_on() { i & 1 } else { 0 };
-                let tv = [&color_v[c], &color_v[c ^ 1], &velocity_v[c], &depth_v, &prev_depth_v, &velocity_v[c ^ 1], &luma_v[(i + 3) & 3], &luma_v[(i + 2) & 3], &luma_v[(i + 1) & 3]];
-                let mut e = vec![be(4, cb4b.as_entire_binding()), be(10, cb10b.as_entire_binding())];
+        let resolve_groups: [[wgpu::BindGroup; 2]; 4] = std::array::from_fn(|i| {
+            let c = if pingpong { i & 1 } else { 0 };
+            let parity_buf = &cb4_pair[i & 1];
+            std::array::from_fn(|d| {
+                let (cur_depth, prev_depth_view) = if depth_pingpong {
+                    (&depth_views[d], &depth_views[d ^ 1])
+                } else {
+                    (&depth_views[0], &depth_views[1])
+                };
+                let tv = [
+                    &color_v[c],
+                    &color_v[c ^ 1],
+                    &velocity_v[c],
+                    cur_depth,
+                    prev_depth_view,
+                    &velocity_v[c ^ 1],
+                    &luma_v[(i + 3) & 3],
+                    &luma_v[(i + 2) & 3],
+                    &luma_v[(i + 1) & 3],
+                ];
+                let mut e = vec![be(4, parity_buf.as_entire_binding()), be(10, cb10b.as_entire_binding())];
                 e.extend(tv.iter().enumerate().map(|(k, t)| be(42 + k as u32, wgpu::BindingResource::TextureView(t))));
                 e.push(be(65, wgpu::BindingResource::Sampler(&nearest)));
                 bg(&resolve_layout, "925 resolve", &e)
             })
-            .collect();
+        });
+        let tonemap_bridge = (mode == AaMode::SmaaT2x && pingpong && std::env::var_os("D2R_BENCH_PASS_TRACE").is_none())
+            .then(|| TonemapBridge::new(output.clone(), color_v.clone()));
         let attributes = [
             wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
             wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 12, shader_location: 3 },
@@ -956,12 +1186,11 @@ impl Gpu {
         });
         Ok(Self {
             hdr_flag,
-            cb10_last: Vec::new(),
-            cb4_last: Vec::new(),
+            cb10_last_nf: None,
             size,
             edges: edges.clone(),
             output: output.clone(),
-            output_view: v(output),
+            output_view,
             color_view: color_v,
             edges_view: edges_v,
             neighbour_view: neighbour_v,
@@ -971,16 +1200,19 @@ impl Gpu {
             color,
             linear_depth: linear_depth.clone(),
             prev_depth,
+            depth_parity,
             velocity,
             quad,
-            cb4: cb4b,
+            _cb4: cb4_pair,
             cb10: cb10b,
             transport_params,
             vertex_group,
             edge_group,
+            edge_group_output,
             morph_group,
             resolve_groups,
             transport_group,
+            tonemap_bridge,
             edge,
             morph,
             resolve,
@@ -1007,7 +1239,7 @@ mod tests {
     #[test]
     fn live_handoff_preserves_t2x_previous_projection() {
         let mut aa = MapSmaa { mode: AaMode::SmaaT2x, gpu: None, view_proj: None, prev_view_proj: None,
-            cb10: None, frame: 0, ring: 0, parity: 0, executions: 0, receipt: serde_json::Value::Null };
+            cb10_nf: None, frame: 0, ring: 0, parity: 0, executions: 0, receipt: serde_json::Value::Null };
         let delta = [-5760., 5760.];
         aa.translate_history_xz(delta);
         assert!(aa.prev_view_proj.is_none());
@@ -1200,5 +1432,66 @@ mod tests {
     fn post_fast_gate() {
         assert_eq!(POST_FAST_ENV, "D2R_POST_FAST");
         assert!(post_fast_on());
+    }
+
+    #[test]
+    fn ping_pong_parity_and_depth_indices_alternate_across_ring_cycle() {
+        let depth_slots = crate::map_atmosphere::DepthSlotTracker::new();
+        let tonemap_slots = TonemapSlotTracker::new();
+        let mut ring = 0u32;
+        let mut parity = 0u32;
+
+        for step in 0..8usize {
+            let written_depth = depth_slots.advance_write();
+            assert_eq!(written_depth, step & 1);
+
+            let expected_color = tonemap_slots.expected_slot();
+            assert_eq!(expected_color, (ring & 1) as usize);
+            tonemap_slots.mark_direct_slot(expected_color);
+
+            let idx = ping_pong_frame_indices(ring, parity, true, depth_slots.current_slot());
+            assert_eq!(idx.ring, step & 3);
+            assert_eq!(idx.parity, step & 1);
+            assert_eq!(idx.color_current, step & 1);
+            assert_eq!(idx.color_previous, (step & 1) ^ 1);
+            assert_eq!(idx.depth_current, step & 1);
+            assert_eq!(idx.depth_previous, (step & 1) ^ 1);
+            assert!(!idx.luma_history.contains(&idx.ring));
+            assert_eq!(tonemap_slots.take_direct_slot(), Some(idx.color_current));
+            assert_eq!(tonemap_slots.take_direct_slot(), None);
+
+            parity ^= 1;
+            ring = (ring + 1) & 3;
+            tonemap_slots.set_expected_slot((ring & 1) as usize);
+        }
+
+        // If a frame skips the atmosphere depth write, the reader still targets the last written slice.
+        let held_depth = depth_slots.current_slot();
+        let skipped = ping_pong_frame_indices(ring, parity, true, held_depth);
+        assert_eq!(skipped.depth_current, held_depth);
+        assert_eq!(skipped.depth_previous, held_depth ^ 1);
+
+        // With ping-pong disabled, colour stays on slot 0 (current) / slot 1 (copied previous).
+        let legacy = ping_pong_frame_indices(1, 1, false, 0);
+        assert_eq!((legacy.color_current, legacy.color_previous), (0, 1));
+    }
+
+    #[test]
+    fn static_cb4_and_stack_cb10_match_public_builders() {
+        let p0 = cb4_array((2560, 1440), 0);
+        let p1 = cb4_array((2560, 1440), 1);
+        assert_eq!(p0.as_slice(), cb4((2560, 1440), 0).as_slice());
+        assert_eq!(p1.as_slice(), cb4((2560, 1440), 1).as_slice());
+        let diff_offsets: Vec<usize> = p0.iter().zip(p1.iter()).enumerate().filter_map(|(i, (a, b))| (a != b).then_some(i)).collect();
+        assert_eq!(diff_offsets, vec![64]);
+
+        let mut proj = [0f32; 16];
+        proj[0] = 18.75;
+        proj[5] = 33.333;
+        proj[11] = 1.0;
+        proj[14] = 10.0;
+        let nf = crate::map_atmosphere::near_far(&proj).unwrap();
+        assert_eq!(cb10_hdr_from_nf(nf, 0).as_slice(), cb10_hdr(&proj, 0).unwrap().as_slice());
+        assert_eq!(cb10_hdr_from_nf(nf, 1).as_slice(), cb10_hdr(&proj, 1).unwrap().as_slice());
     }
 }

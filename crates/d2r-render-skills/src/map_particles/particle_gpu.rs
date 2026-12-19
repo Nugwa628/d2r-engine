@@ -873,8 +873,49 @@ fn resolve_wgsl(repo: &Path) -> Result<(String, String, String)> {
 }
 
 const SOFT_DEPTH: &str = include_str!("../map_particles_depth.wgsl");
-/// scene_particles647 `SoftDepth` on the traversal depth: PS t38 R32 absolute
-/// linear depth via the SourceLinearDepth45 HOST transport (labelled host input).
+/// Pure dirty-check and stack-buffer packing for `SoftDepth`'s 16-byte uniform buffer
+/// (`[P33, P43, far, reversed]`). Returns `(byte_offset, stack_bytes, valid_len)` when a write is needed.
+fn soft_depth_uniform_update(
+    cached_p33_p43: [u32; 2],
+    cached_far: f32,
+    camera_enabled: bool,
+    p33_p43: [f32; 2],
+    far: f32,
+) -> Option<(u64, [u8; 12], usize)> {
+    let next_bits = [p33_p43[0].to_bits(), p33_p43[1].to_bits()];
+    let update_proj = camera_enabled && next_bits != cached_p33_p43;
+    let update_far = far != cached_far && far.is_finite() && far > 0.0;
+    if update_proj && update_far {
+        let mut bytes = [0u8; 12];
+        bytes[0..4].copy_from_slice(&p33_p43[0].to_le_bytes());
+        bytes[4..8].copy_from_slice(&p33_p43[1].to_le_bytes());
+        bytes[8..12].copy_from_slice(&far.to_le_bytes());
+        Some((0, bytes, 12))
+    } else if update_proj {
+        let mut bytes = [0u8; 12];
+        bytes[0..4].copy_from_slice(&p33_p43[0].to_le_bytes());
+        bytes[4..8].copy_from_slice(&p33_p43[1].to_le_bytes());
+        Some((0, bytes, 8))
+    } else if update_far {
+        let mut bytes = [0u8; 12];
+        bytes[0..4].copy_from_slice(&far.to_le_bytes());
+        Some((8, bytes, 4))
+    } else {
+        None
+    }
+}
+
+/// Whether a fragment binding list samples the soft-depth linear depth texture (`t38`).
+fn pair_uses_soft_depth(ps_bindings: &[BindingManifestEntry]) -> bool {
+    ps_bindings.iter().any(|r| r.register == 38 && matches!(r.resource, K::Texture { .. }))
+}
+
+/// Pure gate deciding whether the full-res soft-depth linearization pass must run this frame.
+fn should_encode_soft_depth(stage_soft: bool, has_soft_target: bool, active_soft_particles: bool) -> bool {
+    stage_soft && has_soft_target && active_soft_particles
+}
+
+/// `SoftDepth` on the traversal depth: PS t38 R32 absolute linear depth via host transport.
 struct SoftDepth {
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
@@ -882,6 +923,8 @@ struct SoftDepth {
     group: wgpu::BindGroup,
     _projection: wgpu::Buffer,
     sampler: wgpu::Sampler,
+    /// Last written `(projection[10], projection[14])` bit patterns.
+    p33_p43: [u32; 2],
     /// The background (sky) depth last written (follows `transport_near_far`).
     far: f32,
 }
@@ -889,23 +932,32 @@ impl SoftDepth {
     /// The background depth follows the frame's linear-depth range (on-foot zoom).
     fn set_far(&mut self, queue: &wgpu::Queue, projection: &M4) -> Result<()> {
         let (_, far) = crate::map_terrain::transport_near_far(projection)?;
-        if crate::camera::enabled() {
-            queue.write_buffer(&self._projection, 0, &[projection[10], projection[14]].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()); // P33/P43 follow the frame (orthographic on foot, perspective in free fly)
-        }
-        if far != self.far && far.is_finite() && far > 0.0 {
-            queue.write_buffer(&self._projection, 8, &far.to_le_bytes());
-            self.far = far;
+        let camera_on = crate::camera::enabled();
+        let p33_p43 = [projection[10], projection[14]];
+        if let Some((offset, bytes, len)) = soft_depth_uniform_update(self.p33_p43, self.far, camera_on, p33_p43, far) {
+            crate::frame_upload::write(queue, &self._projection, offset, &bytes[..len]);
+            if offset == 0 {
+                self.p33_p43 = [p33_p43[0].to_bits(), p33_p43[1].to_bits()];
+            }
+            if offset == 8 || len == 12 {
+                self.far = far;
+            }
         }
         Ok(())
     }
     fn prepare(device: &wgpu::Device, depth: &wgpu::TextureView, projection: &M4, extent: [u32; 2]) -> Result<Self> {
         // z = P43 / (d - P33) for both conventions; background = far (forward far plane, or the
-        // labelled RETAINED_LAYOUT_FAR stand-in for the reversed infinite projection, 878d).
+        // labelled RETAINED_LAYOUT_FAR stand-in for the reversed infinite projection).
         let (a, b) = (projection[10], projection[14]);
         let reversed = crate::map_terrain::depth_convention(projection)? == crate::map_terrain::DepthConvention::Reversed;
         let (_, far) = crate::map_terrain::transport_near_far(projection)?;
         need([a, b, far].iter().all(|x| x.is_finite()) && far > 0.0, "exact finite current projection required")?;
-        let pbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("887 soft-depth P33/P43/far/reversed"), contents: &[a, b, far, if reversed { 1.0 } else { 0.0 }].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>(), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST }); // Far follows the zoom
+        let mut init_bytes = [0u8; 16];
+        init_bytes[0..4].copy_from_slice(&a.to_le_bytes());
+        init_bytes[4..8].copy_from_slice(&b.to_le_bytes());
+        init_bytes[8..12].copy_from_slice(&far.to_le_bytes());
+        init_bytes[12..16].copy_from_slice(&(if reversed { 1.0f32 } else { 0.0f32 }).to_le_bytes());
+        let pbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("soft-depth P33/P43/far/reversed"), contents: &init_bytes, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST }); // Far follows the zoom
         let texture = crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some("887 absolute linear depth t38 (SourceLinearDepth45 HOST)"), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::R32Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }, crate::rt_pool::Class::LinearDepth);
         let view = texture.create_view(&Default::default());
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("SourceLinearDepth45 HOST/887"), source: wgpu::ShaderSource::Wgsl(SOFT_DEPTH.into()) });
@@ -930,7 +982,7 @@ impl SoftDepth {
         });
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("887 current D32 -> absoluteR32"), layout: &layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(depth) }, wgpu::BindGroupEntry { binding: 1, resource: pbuf.as_entire_binding() }] });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("887 original soft-depth s3 POINT/CLAMP (native sourceSoft)"), ..Default::default() });
-        Ok(Self { _texture: texture, view, pipeline, group, _projection: pbuf, sampler, far: far })
+        Ok(Self { _texture: texture, view, pipeline, group, _projection: pbuf, sampler, p33_p43: [a.to_bits(), b.to_bits()], far })
     }
 }
 
@@ -942,6 +994,7 @@ struct ShaderPairGpu {
     pass: ParticlePass,
     transport: bool,
     lit: bool,
+    soft: bool,
     /// Per stage, the frame-ring bindings in binding order (dynamic offsets).
     dynamic: [Vec<Dyn>; 2],
 }
@@ -971,6 +1024,56 @@ struct RecordGpu {
     count: u32,
     textures: BTreeMap<u32, Arc<ParticleImage>>,
     samplers: BTreeMap<u32, Arc<wgpu::Sampler>>,
+}
+#[derive(Clone)]
+struct RecordEntry {
+    key: (String, usize),
+    gpu: RecordGpu,
+}
+/// Dense indexed table of prepared GPU records (`effect_key, record_index -> record_id`),
+/// supporting zero-allocation `&str` lookups in the per-frame pre-pass and O(1) indexing in commit/encode.
+#[derive(Clone, Default)]
+pub(super) struct RecordTable {
+    items: Vec<RecordEntry>,
+    by_effect: std::collections::HashMap<String, Vec<Option<usize>>>,
+}
+impl RecordTable {
+    fn insert(&mut self, key: (String, usize), gpu: RecordGpu) -> usize {
+        if let Some(id) = self.id(&key.0, key.1) {
+            self.items[id].gpu = gpu;
+            return id;
+        }
+        let id = self.items.len();
+        let (effect, rec) = (key.0.clone(), key.1);
+        self.items.push(RecordEntry { key, gpu });
+        let slots = self.by_effect.entry(effect).or_default();
+        if slots.len() <= rec {
+            slots.resize(rec + 1, None);
+        }
+        slots[rec] = Some(id);
+        id
+    }
+    fn extend(&mut self, iter: impl IntoIterator<Item = ((String, usize), RecordGpu)>) {
+        for (k, v) in iter {
+            self.insert(k, v);
+        }
+    }
+    #[inline]
+    fn id(&self, effect: &str, record: usize) -> Option<usize> {
+        self.by_effect.get(effect)?.get(record).copied().flatten()
+    }
+    #[inline]
+    fn get_by_id(&self, id: usize) -> &RecordGpu {
+        &self.items[id].gpu
+    }
+    #[inline]
+    pub(super) fn key_by_id(&self, id: usize) -> &(String, usize) {
+        &self.items[id].key
+    }
+    #[inline]
+    fn contains(&self, effect: &str, record: usize) -> bool {
+        self.id(effect, record).is_some()
+    }
 }
 /// Particle draws share immutable GPU data across instances of the same model.
 /// - Immutable, one copy per program record (SOURCE: the .particles program file, built at preparation):
@@ -1022,6 +1125,60 @@ fn group_key(rg: &RecordGpu) -> GroupKey {
     let s = rg.samplers.iter().map(|(b, x)| (*b | 1 << 31, Arc::as_ptr(x) as *const u8 as usize, (0, 0)));
     (rg.pair, t.chain(s).collect())
 }
+/// Dense indexed table of shared bind-group pairs with a direct `record_id -> group_id` fast path.
+#[derive(Default)]
+struct GroupTable {
+    items: Vec<[wgpu::BindGroup; 2]>,
+    keys: Vec<GroupKey>,
+    by_key: BTreeMap<GroupKey, usize>,
+    by_record: Vec<Option<usize>>,
+}
+impl GroupTable {
+    fn clear(&mut self) {
+        self.items.clear();
+        self.keys.clear();
+        self.by_key.clear();
+        self.by_record.clear();
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+    #[inline]
+    fn get_by_id(&self, id: usize) -> Option<&[wgpu::BindGroup; 2]> {
+        self.items.get(id)
+    }
+    #[inline]
+    fn key_by_id(&self, id: usize) -> &GroupKey {
+        &self.keys[id]
+    }
+    #[inline]
+    fn for_record(&self, record_id: usize) -> Option<usize> {
+        self.by_record.get(record_id).copied().flatten()
+    }
+    #[inline]
+    fn bind_record(&mut self, record_id: usize, group_id: usize) {
+        if self.by_record.len() <= record_id {
+            self.by_record.resize(record_id + 1, None);
+        }
+        self.by_record[record_id] = Some(group_id);
+    }
+    #[inline]
+    fn id_by_key(&self, key: &GroupKey) -> Option<usize> {
+        self.by_key.get(key).copied()
+    }
+    fn insert(&mut self, key: GroupKey, groups: [wgpu::BindGroup; 2]) -> usize {
+        if let Some(&id) = self.by_key.get(&key) {
+            self.items[id] = groups;
+            return id;
+        }
+        let id = self.items.len();
+        self.items.push(groups);
+        self.keys.push(key.clone());
+        self.by_key.insert(key, id);
+        id
+    }
+}
 /// Ring capacity in draws for `need` draws (powers of two from 64; never shrinks, so the
 /// high-water mark is the busiest frame).
 fn ring_cap(cap: usize, need: usize) -> usize {
@@ -1034,6 +1191,7 @@ struct Ring {
     cap: usize,
 }
 /// This frame's ring bytes on the CPU, rebuilt every frame (`begin`).
+/// Retains `bank`/`stream` lengths at high-water mark so steady frames avoid zero-filling.
 #[derive(Default)]
 struct RingCpu {
     bank: Vec<u8>,
@@ -1043,23 +1201,62 @@ struct RingCpu {
 }
 impl RingCpu {
     fn begin(&mut self) {
-        self.bank.clear();
-        self.stream.clear();
         self.vb.clear();
         self.draws = 0;
+    }
+    #[inline]
+    fn bank_bytes(&self) -> &[u8] {
+        &self.bank[..self.draws * BANK]
+    }
+    #[inline]
+    fn stream_bytes(&self) -> &[u8] {
+        &self.stream[..self.draws * STREAM]
     }
     /// Places one draw: (ring index, byte range of its own vertices in the vertex ring).
     fn push(&mut self, bank: &[u8], stream: &[u8], vertex: Option<&[u8]>) -> (usize, Option<(u64, u64)>) {
         debug_assert!(bank.len() == BANK && stream.len() == STREAM);
-        self.bank.extend_from_slice(bank);
-        self.stream.extend_from_slice(stream);
+        let idx = self.draws;
+        let b_end = (idx + 1) * BANK;
+        let s_end = (idx + 1) * STREAM;
+        if self.bank.len() < b_end {
+            self.bank.resize(b_end, 0);
+        }
+        if self.stream.len() < s_end {
+            self.stream.resize(s_end, 0);
+        }
+        self.bank[idx * BANK..b_end].copy_from_slice(bank);
+        self.stream[idx * STREAM..s_end].copy_from_slice(stream);
         let vb = vertex.map(|v| {
             let at = self.vb.len() as u64;
             self.vb.extend_from_slice(v);
             (at, v.len() as u64)
         });
-        self.draws += 1;
-        (self.draws - 1, vb)
+        self.draws = idx + 1;
+        (idx, vb)
+    }
+    /// Reserves one ring slot (appending optional own vertices immediately); bank/stream bytes
+    /// are populated before `finish_slab` / `flush_ring`.
+    #[inline]
+    fn reserve_slot(&mut self, vertex: Option<&[u8]>) -> (usize, Option<(u64, u64)>) {
+        let idx = self.draws;
+        let vb = vertex.map(|v| {
+            let at = self.vb.len() as u64;
+            self.vb.extend_from_slice(v);
+            (at, v.len() as u64)
+        });
+        self.draws = idx + 1;
+        (idx, vb)
+    }
+    /// Ensures `bank` and `stream` cover at least `self.draws` slots.
+    fn ensure_draw_len(&mut self) {
+        let b_need = self.draws * BANK;
+        if self.bank.len() < b_need {
+            self.bank.resize(b_need, 0);
+        }
+        let s_need = self.draws * STREAM;
+        if self.stream.len() < s_need {
+            self.stream.resize(s_need, 0);
+        }
     }
 }
 /// One draw of this frame.
@@ -1067,8 +1264,8 @@ struct Item {
     instance: u64,
     pass: ParticlePass,
     behind_caster: bool,
-    record: (String, usize),
-    group: GroupKey,
+    record_id: usize,
+    group_id: usize,
     ring: usize,
     vb: Option<(u64, u64)>,
     /// batch: index into `placed` (a batch of N quads of one renderer).
@@ -1077,7 +1274,7 @@ struct Item {
 /// batch: an open batch of this frame (frame item place, first record, instance model-view, members' bank and stream).
 struct Pending {
     item: usize,
-    record: (String, usize),
+    record_id: usize,
     mv: M4,
     members: Vec<(Box<[u8; BANK]>, Box<[u8; STREAM]>)>,
 }
@@ -1293,7 +1490,8 @@ fn pair_gpu(device: &wgpu::Device, p: &ShaderPair, compare: wgpu::CompareFunctio
             cache: None,
         });
         laps.pipelines += lap(&mut lt);
-        Ok(ShaderPairGpu { pipeline, layouts, bindings, pass: p.pass, transport, lit: p.lit, dynamic })
+        let soft = pair_uses_soft_depth(&bindings[1]);
+        Ok(ShaderPairGpu { pipeline, layouts, bindings, pass: p.pass, transport, lit: p.lit, soft, dynamic })
     })();
     let errors: Vec<String> = scopes
         .into_iter()
@@ -1758,7 +1956,7 @@ fn build_deferred(device: &wgpu::Device, queue: &wgpu::Queue, effects: BTreeMap<
 /// the list. As [`MapParticlesGpu::late_done`] checks for a whole late build, an effect with a lit pair
 /// without the start's lit inputs, or a soft pair without its soft depth, is WITHHELD (one line); a record whose pair
 /// is not built (its effect withheld or failed) is not taken, so a draw of it counts as withheld.
-fn absorb_chunks(pairs: &mut Vec<Option<ShaderPairGpu>>, records: &mut BTreeMap<(String, usize), RecordGpu>, lit: bool, soft: bool, chunks: Vec<stream::Chunk>) {
+fn absorb_chunks(pairs: &mut Vec<Option<ShaderPairGpu>>, records: &mut RecordTable, lit: bool, soft: bool, chunks: Vec<stream::Chunk>) {
     for (key, r) in chunks {
         let Ok((built, recs)) = r else { continue };
         let lit_missing = !lit && built.iter().any(|(_, g)| g.lit);
@@ -2019,7 +2217,7 @@ pub struct PreviewGpuAssets {
     device: wgpu::Device,
     compare: wgpu::CompareFunction,
     pairs: Vec<Option<ShaderPairGpu>>,
-    records: BTreeMap<(String, usize), RecordGpu>,
+    records: RecordTable,
     shared: SharedResources,
     needs_soft: bool,
     any_lit: bool,
@@ -2060,7 +2258,7 @@ pub struct MapParticlesGpu {
     pub receipt: serde_json::Value,
     /// `None` = a cast-only pair whose builder thread has not delivered it yet.
     pairs: Vec<Option<ShaderPairGpu>>,
-    records: BTreeMap<(String, usize), RecordGpu>,
+    records: RecordTable,
     soft: Option<SoftDepth>,
     lit: Option<LitResources>,
     _sum: wgpu::Texture,
@@ -2074,7 +2272,7 @@ pub struct MapParticlesGpu {
     ring: Option<Ring>,
     cpu: RingCpu,
     vb: Option<(wgpu::Buffer, u64)>,
-    groups: BTreeMap<GroupKey, [wgpu::BindGroup; 2]>,
+    groups: GroupTable,
     groups_created: u64,
     /// The transport binding 127 (draw first instance 0) of every slot: one constant 16-byte
     /// buffer for all, created at preparation (was one per slot, created on the frame thread).
@@ -2098,9 +2296,9 @@ pub struct MapParticlesGpu {
     /// castbg: the start's shared images, samplers and geometry (late effects reuse them: one copy in VRAM).
     shared: SharedResources,    /// The frame's profile exposure for VS b10[0].x (None = the former constant 1).
     exposure: Option<f32>,
-    /// batch: open batches by (instance, shared groups, pass), this frame's batches and placed batches, their SoA
+    /// batch: open batches by (instance, shared group id, pass), this frame's batches and placed batches, their SoA
     /// stream and index bytes, and the stream / index rings (buffer, capacity).
-    open: BTreeMap<(u64, GroupKey, u8), usize>,
+    open: BTreeMap<(u64, usize, u8), usize>,
     batches: Vec<Pending>,
     placed: Vec<Placed>,
     bstream: Vec<u8>,
@@ -2197,17 +2395,19 @@ impl MapParticlesGpu {
     /// camera are window independent) and the 886 light grid packed for the same view.
     pub fn set_environment(&mut self, queue: &wgpu::Queue, bank: &[u8], grid: &crate::map_lights::LightGrid) -> Result<()> {
         let Some(lit) = self.lit.as_mut() else { return Ok(()) };
-        let (cb0, cb1, cam, mut cb10) = lit_pages(bank)?;
+        need(bank.len() == 28 * 1536, "whole28 environment bank")?;
+        let page = |n: usize| &bank[(14 + n) * 1536..(15 + n) * 1536];
+        let cam: [u8; 208] = page(3)[..208].try_into().unwrap();
+        let mut env = [0u8; LIT_ENV_BYTES as usize];
+        env[..160].copy_from_slice(&page(0)[..160]);
+        env[256..416].copy_from_slice(&page(1)[..160]);
+        env[512..512 + 1440].copy_from_slice(&page(10)[..1440]);
         // Lit draws bind this shared page instead of the per-draw page. Its depth
         // encoding must describe our t38, even when the terrain bank leaves row 53 zero.
         static ABSOLUTE_DEPTH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if self.soft.is_some() && *ABSOLUTE_DEPTH.get_or_init(|| std::env::var("D2R_LIT_SOFT_DEPTH").map_or(true, |v| v != "0")) {
-            super::set_absolute_soft_depth(&mut cb10);
+            super::set_absolute_soft_depth(&mut env[512..512 + 1440]);
         }
-        let mut env = vec![0u8; LIT_ENV_BYTES as usize];
-        env[..160].copy_from_slice(&cb0);
-        env[256..416].copy_from_slice(&cb1);
-        env[512..512 + 1440].copy_from_slice(&cb10);
         // With the scene's tiled writer on these buffers (`light_buffers`) the
         // lit PS keeps the setter's CB10[13].zw (32, 20) and reads the same per-tile lists as terrain, as the
         // original does; otherwise one cell (their own t4 / t5 / t8, written from the one-cell pack below).
@@ -2219,9 +2419,9 @@ impl MapParticlesGpu {
             let hex = |b: &[u8]| b.chunks_exact(4).map(|w| format!("{:08x}", u32::from_le_bytes(w.try_into().unwrap()))).collect::<Vec<_>>().join(" ");
             let uploaded_cb10 = &env[512..512 + 1440];
             let row = |n: usize| hex(&uploaded_cb10[n * 16..n * 16 + 16]);
-            format!("cb0[0..10] {} | cb1[0..10] {} | cb10[0] {} [13] {} [53] {} [85..90] {}", hex(&cb0), hex(&cb1), row(0), row(13), row(53), hex(&uploaded_cb10[85 * 16..90 * 16]))
+            format!("cb0[0..10] {} | cb1[0..10] {} | cb10[0] {} [13] {} [53] {} [85..90] {}", hex(&env[..160]), hex(&env[256..416]), row(0), row(13), row(53), hex(&uploaded_cb10[85 * 16..90 * 16]))
         });
-        crate::frame_upload::write(queue, &lit.env, 0, &env); // 900: frame-thread belt
+        crate::frame_upload::write(queue, &lit.env, 0, &env);
         lit.camera_rows = Some(cam);
         if !lit.tiled && lit.light.as_ref() != Some(grid) {
             need(grid.data.len() as u64 <= T8_ELEMENTS * 16 && grid.grid.len() == 1024, "light grid fits the lit t5/t8 buffers")?;
@@ -2407,13 +2607,13 @@ impl MapParticlesGpu {
                         return Err(bad(d2r_assets::stop::STOPPED)); // start
                     }
                     let (bindings, _) = pair_bindings(&p.prepared)?;
-                    needs_soft |= bindings[1].iter().any(|r| r.register == 38 && matches!(r.resource, K::Texture { .. }));
+                    needs_soft |= pair_uses_soft_depth(&bindings[1]);
                     any_lit |= p.lit;
                     gpus.push(if now_pairs.contains(&i) { Some(match start.remove(&i) { Some(g) => g, None => pair_gpu(device, p, compare, &mut laps)? }) } else { None });
                 }
                 let gpu_pairs_done = started.elapsed().as_secs_f64() * 1e3;
                 let mut shared = SharedResources::default();
-                let mut records = BTreeMap::new();
+                let mut records = RecordTable::default();
                 for (key, effect) in &catalogue.effects {
                     if deferred_keys.contains(key) {
                         continue;
@@ -2503,7 +2703,7 @@ impl MapParticlesGpu {
                 };
                 Some(Deferred { keys: deferred_keys, job: Some(job), started: std::time::Instant::now(), stream })
             };
-            let mut gpu = Self { liquid: super::liquid::Receiver::new(repo, compare), receipt, pairs: gpus, records, soft: None, lit, _sum: sum, _reveal: reveal, _add: add, sum_view, reveal_view, add_view, resolve, ring: None, cpu: RingCpu::default(), vb: None, groups: BTreeMap::new(), groups_created: 0, zero: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("887 original instance zero (one for all slots, leak)"), contents: &d2r_shader::draw::uniform_bytes(0), usage: wgpu::BufferUsages::UNIFORM }), released: Vec::new(), zero_area_reported: BTreeSet::new(), refused_prev: BTreeSet::new(), refused_episodes: 0, frame_items: Vec::new(), extent, deferred, late: None, known, shared: shared, exposure: None, open: BTreeMap::new(), batches: Vec::new(), placed: Vec::new(), bstream: Vec::new(), bib: Vec::new(), gstream: None, gib: None, pcpu: Default::default(), transp: transp::Transp::prepare(device, catalogue, gameplay), class };
+            let mut gpu = Self { liquid: super::liquid::Receiver::new(repo, compare), receipt, pairs: gpus, records, soft: None, lit, _sum: sum, _reveal: reveal, _add: add, sum_view, reveal_view, add_view, resolve, ring: None, cpu: RingCpu::default(), vb: None, groups: GroupTable::default(), groups_created: 0, zero: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("887 original instance zero (one for all slots, leak)"), contents: &d2r_shader::draw::uniform_bytes(0), usage: wgpu::BufferUsages::UNIFORM }), released: Vec::new(), zero_area_reported: BTreeSet::new(), refused_prev: BTreeSet::new(), refused_episodes: 0, frame_items: Vec::new(), extent, deferred, late: None, known, shared: shared, exposure: None, open: BTreeMap::new(), batches: Vec::new(), placed: Vec::new(), bstream: Vec::new(), bib: Vec::new(), gstream: None, gib: None, pcpu: Default::default(), transp: transp::Transp::prepare(device, catalogue, gameplay), class };
             // cast-stability 1212 HOOK (liquid ahead): the liquid programs of the hero's class and the shared effects,
             // in the cast stream's order (classpre::order), computed and loaded on the receiver's worker.
             if super::liquid::ahead_on() {
@@ -2672,7 +2872,7 @@ impl MapParticlesGpu {
         if built.iter().any(|(_, g)| g.lit) && self.lit.is_none() {
             return Err(bad("lazy effect requires lit inputs unavailable on this scene"));
         }
-        if built.iter().any(|(_, g)| g.bindings[1].iter().any(|r| r.register == 38 && matches!(r.resource, K::Texture { .. }))) && self.soft.is_none() {
+        if built.iter().any(|(_, g)| g.soft) && self.soft.is_none() {
             return Err(bad("lazy effect requires soft depth unavailable on this scene"));
         }
         for (i, g) in built {
@@ -2702,7 +2902,7 @@ impl MapParticlesGpu {
                 if built.iter().any(|(_, g)| g.lit) && self.lit.is_none() {
                     return Some(Err("late effects WITHHELD (a lit pair, and the start catalogue prepared no lit inputs)".into()));
                 }
-                if built.iter().any(|(_, g)| g.bindings[1].iter().any(|r| r.register == 38 && matches!(r.resource, K::Texture { .. }))) && self.soft.is_none() {
+                if built.iter().any(|(_, g)| g.soft) && self.soft.is_none() {
                     return Some(Err("late effects WITHHELD (a soft pair, and the start catalogue prepared no soft depth)".into()));
                 }
                 for (i, g) in built {
@@ -2767,16 +2967,15 @@ impl MapParticlesGpu {
     }
     /// One draw of `update` (B10b: moved unchanged from the loop body; its errors refuse this draw).
     #[allow(clippy::too_many_arguments)]
-    fn draw_particle(&mut self, device: &wgpu::Device, streamer: &ParticleStreamer, d: &ParticleDraw, view: &M4, projection: &M4, camera: &mut Option<(u64, ExportCamera)>, st: &mut ParticleGpuStats) -> Result<()> {
+    fn draw_particle(&mut self, device: &wgpu::Device, streamer: &ParticleStreamer, d: &ParticleDraw, record_id: usize, view: &M4, projection: &M4, camera: &mut Option<(u64, ExportCamera)>, st: &mut ParticleGpuStats) -> Result<()> {
         let inst = &streamer.instances[&d.instance];
-        let record = (inst.key.clone(), d.record);
         let hitch_span = d2r_assets::hitch::span("particles draw bind group");
-        let group = self.group(device, &record)?;
+        let group_id = self.group_id(device, record_id)?;
         drop(hitch_span);
         let rec = &streamer.catalogue.effects[&inst.key].records[d.record];
         // Decided before the export (was after it; a pure predicate), so the export knows the level.
         let behind_caster = behind_caster(crate::classfx::paladin_aura::caster_depth_aura(), streamer, &inst.key, d.instance, d.record);
-        let pass = self.pairs[self.records[&record].pair].as_ref().expect("a drawn record's pair is built with it").pass;
+        let pass = self.pairs[self.records.get_by_id(record_id).pair].as_ref().expect("a drawn record's pair is built with it").pass;
         let extent = self.extent(&inst.key, d.record, behind_caster, pass);
         let t0 = std::time::Instant::now();
         let camera = match camera {
@@ -2803,7 +3002,7 @@ impl MapParticlesGpu {
         st.export_ms += t0.elapsed().as_secs_f64() * 1e3;
         let mut bank = bank;
         crate::map_particles::exposure::patch(&mut bank[..], crate::map_particles::exposure::frame_value(self.exposure, true));
-        let gpu = self.pairs[self.records[&record].pair].as_ref().expect("a drawn record's pair is built with it");
+        let gpu = self.pairs[self.records.get_by_id(record_id).pair].as_ref().expect("a drawn record's pair is built with it");
         let (lit, pass) = (gpu.lit, gpu.pass);
         if lit {
             // 887c: lit PS CB3 rows 0..12 (target size, light-grid tile scale/offset, inverse view*flip, eye)
@@ -2859,7 +3058,7 @@ impl MapParticlesGpu {
         if !behind_caster && pass != ParticlePass::Opaque && !lit && super::batch::on() {
             let (svb, sib) = &streamer.catalogue.effects[&inst.key].geometry[d.record];
             if super::batch::batchable(&bank[..], &stream[..], bytes.is_some(), svb, sib) {
-                match self.join(d.instance, &record, &group, pass, camera.model_view, bank, stream) {
+                match self.join(d.instance, record_id, group_id, pass, camera.model_view, bank, stream) {
                     None => return Ok(()),
                     Some((b, s)) => (bank, stream) = (b, s),
                 }
@@ -2880,18 +3079,19 @@ impl MapParticlesGpu {
         st.atlas_vb_writes += vb.is_some() as usize;
         st.write_ms += t0.elapsed().as_secs_f64() * 1e3;
         st.bank_bytes_written += BANK + STREAM;
-        self.frame_items.push(Item { instance: d.instance, pass, behind_caster, record, group, ring, vb, batch: None });
+        self.frame_items.push(Item { instance: d.instance, pass, behind_caster, record_id, group_id, ring, vb, batch: None });
         Ok(())
     }
     /// batch: adds a batchable draw to the open batch of (instance, shared groups, pass); a member whose bank differs
     /// from the batch's first outside the model page, or whose quad differs, is handed back and drawn on its own.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn join(&mut self, instance: u64, record: &(String, usize), group: &GroupKey, pass: ParticlePass, mv: M4, bank: Box<[u8; BANK]>, stream: Box<[u8; STREAM]>) -> Option<(Box<[u8; BANK]>, Box<[u8; STREAM]>)> {
-        let key = (instance, group.clone(), pass as u8 | self.transp.as_ref().map_or(0, |t| t.level(&record.0, record.1, false, pass)) << 4); // One level per batch
+    fn join(&mut self, instance: u64, record_id: usize, group_id: usize, pass: ParticlePass, mv: M4, bank: Box<[u8; BANK]>, stream: Box<[u8; STREAM]>) -> Option<(Box<[u8; BANK]>, Box<[u8; STREAM]>)> {
+        let rkey = self.records.key_by_id(record_id);
+        let key = (instance, group_id, pass as u8 | self.transp.as_ref().map_or(0, |t| t.level(&rkey.0, rkey.1, false, pass)) << 4); // One level per batch
         if let Some(&i) = self.open.get(&key) {
             let b = &mut self.batches[i];
-            let same_quad = record == &b.record || {
-                let (a, c) = (&self.records[record], &self.records[&b.record]);
+            let same_quad = record_id == b.record_id || {
+                let (a, c) = (self.records.get_by_id(record_id), self.records.get_by_id(b.record_id));
                 Arc::ptr_eq(&a.vertex, &c.vertex) && Arc::ptr_eq(&a.index, &c.index)
             };
             if !same_quad || !super::batch::same_draw(&b.members[0].0[..], &bank[..]) {
@@ -2901,8 +3101,8 @@ impl MapParticlesGpu {
             return None;
         }
         self.open.insert(key, self.batches.len());
-        self.batches.push(Pending { item: self.frame_items.len(), record: record.clone(), mv, members: vec![(bank, stream)] });
-        self.frame_items.push(Item { instance, pass, behind_caster: false, record: record.clone(), group: group.clone(), ring: usize::MAX, vb: None, batch: None });
+        self.batches.push(Pending { item: self.frame_items.len(), record_id, mv, members: vec![(bank, stream)] });
+        self.frame_items.push(Item { instance, pass, behind_caster: false, record_id, group_id, ring: usize::MAX, vb: None, batch: None });
         None
     }
     /// batch: places this frame's batches in the frame ring (before `flush_ring`): a single member as the former draw,
@@ -2916,13 +3116,14 @@ impl MapParticlesGpu {
             let built = match b.members.len() {
                 1 => None,
                 _ => {
+                    let rkey = self.records.key_by_id(b.record_id);
                     let members: Vec<(&[u8], &[u8])> = b.members.iter().map(|(x, y)| (&x[..], &y[..])).collect();
-                    let geometry = streamer.catalogue.effects.get(&b.record.0).and_then(|e| e.geometry.get(b.record.1)).ok_or_else(|| bad("shared quad of the batch"));
+                    let geometry = streamer.catalogue.effects.get(&rkey.0).and_then(|e| e.geometry.get(rkey.1)).ok_or_else(|| bad("shared quad of the batch"));
                     match geometry.and_then(|(vb, ib)| super::batch::build(&members, vb, ib, &b.mv)) {
                         Ok(x) => Some(x),
                         Err(e) => {
                             st.refused_draws += b.members.len(); // the placeholder item keeps ring usize::MAX: not encoded
-                            println!("906 particles batch {} record {}: batch of {} REFUSED from frame draw ({e})", b.record.0, b.record.1, b.members.len());
+                            println!("906 particles batch {} record {}: batch of {} REFUSED from frame draw ({e})", rkey.0, rkey.1, b.members.len());
                             continue;
                         }
                     }
@@ -2972,35 +3173,35 @@ impl MapParticlesGpu {
         let mut groups = Vec::with_capacity(self.placed.len());
         for it in self.frame_items.iter().filter(|it| it.batch.is_some()) {
             let p = &self.placed[it.batch.unwrap()];
-            groups.push((it.batch.unwrap(), self.make_groups(device, &it.record, Some((buffer, p.stream.1)))?));
+            groups.push((it.batch.unwrap(), self.make_groups(device, it.record_id, Some((buffer, p.stream.1)))?));
         }
         for (i, [g0, _]) in groups {
             self.placed[i].group = Some(g0);
         }
         Ok(())
     }
-    /// The shared bind groups of a record (built on first use; one per pair, textures and
+    /// The shared bind group id of a record (built on first use; one per pair, textures and
     /// samplers; rebuilt after a ring growth or new lit images).
-    fn group(&mut self, device: &wgpu::Device, record: &(String, usize)) -> Result<GroupKey> {
-        let rg = &self.records[record];
-        static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let key = if *REUSE.get_or_init(|| std::env::var("D2R_GROUP_KEY").as_deref() != Ok("0")) {
-            rg.group_key.get_or_init(|| group_key(rg)).clone()
-        } else {
-            group_key(rg)
-        };
-        if self.groups.contains_key(&key) {
-            return Ok(key);
+    fn group_id(&mut self, device: &wgpu::Device, record_id: usize) -> Result<usize> {
+        if let Some(gid) = self.groups.for_record(record_id) {
+            return Ok(gid);
         }
-        let groups = self.make_groups(device, record, None)?;
-        self.groups.insert(key.clone(), groups);
+        let rg = self.records.get_by_id(record_id);
+        let key = Self::group_key_of(rg);
+        if let Some(gid) = self.groups.id_by_key(&key) {
+            self.groups.bind_record(record_id, gid);
+            return Ok(gid);
+        }
+        let groups = self.make_groups(device, record_id, None)?;
+        let gid = self.groups.insert(key, groups);
+        self.groups.bind_record(record_id, gid);
         self.groups_created += 1;
-        Ok(key)
+        Ok(gid)
     }
     /// The two bind groups of a record over the frame ring; batch: `stream` = (buffer, bytes) binds a batch's
     /// structure-of-arrays stream (its exact length) instead of the 512-byte ring stream.
-    fn make_groups(&self, device: &wgpu::Device, record: &(String, usize), stream: Option<(&wgpu::Buffer, u64)>) -> Result<[wgpu::BindGroup; 2]> {
-        let rg = &self.records[record];
+    fn make_groups(&self, device: &wgpu::Device, record_id: usize, stream: Option<(&wgpu::Buffer, u64)>) -> Result<[wgpu::BindGroup; 2]> {
+        let rg = self.records.get_by_id(record_id);
         let gpu = &self.pairs[rg.pair].as_ref().expect("a drawn record's pair is built with it");
         let ring = self.ring.as_ref().ok_or_else(|| bad("frame ring before the first update"))?;
         let mut groups = Vec::new();
@@ -3072,8 +3273,8 @@ impl MapParticlesGpu {
     fn flush_ring(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, st: &mut ParticleGpuStats) {
         if self.cpu.draws > 0 {
             let r = self.ring.as_ref().expect("ring sized before the draws");
-            crate::frame_upload::write(queue, &r.bank, 0, &self.cpu.bank);
-            crate::frame_upload::write(queue, &r.stream, 0, &self.cpu.stream);
+            crate::frame_upload::write(queue, &r.bank, 0, self.cpu.bank_bytes());
+            crate::frame_upload::write(queue, &r.stream, 0, self.cpu.stream_bytes());
         }
         let n = self.cpu.vb.len() as u64;
         if n > 0 {
@@ -3090,7 +3291,7 @@ impl MapParticlesGpu {
     }
     /// Whether a live particle record has a prepared GPU binding.
     pub fn has_prepared_record(&self, key: &str, record: usize) -> bool {
-        self.records.contains_key(&(key.to_owned(), record))
+        self.records.contains(key, record)
     }
 
     /// torch diagnostic: with `D2R_PARTICLE_CENSUS=<part of an effect key>` (e.g. `tikitorch`), every
@@ -3111,7 +3312,7 @@ impl MapParticlesGpu {
             let vis = super::visible(&inst.world_bounds, view, projection);
             visible += vis as usize;
             let mine: Vec<&ParticleDraw> = draws.iter().filter(|d| d.instance == inst.serial).collect();
-            let prepared = mine.iter().filter(|d| self.records.contains_key(&(inst.key.clone(), d.record))).count();
+            let prepared = mine.iter().filter(|d| self.records.contains(&inst.key, d.record)).count();
             let b = &inst.world_bounds;
             lines.push(format!(
                 "  serial {} window {:?} at ({:.1}, {:.1}, {:.1}) bounds [{:.1} {:.1} {:.1} .. {:.1} {:.1} {:.1}] {} draws {} prepared {} key {}",
@@ -3189,27 +3390,33 @@ impl MapParticlesGpu {
         let mut camera = None;
         for d in draws {
             let inst = &streamer.instances[&d.instance];
-            if !self.records.contains_key(&(inst.key.clone(), d.record)) && self.deferred.as_ref().is_some_and(|x| x.job.is_some() && x.keys.contains(&inst.key))
-                && !self.deferred.as_mut().and_then(|x| x.stream.as_mut()).is_some_and(|s| s.ask(&inst.key)) // Asked first, not waited for
-            {
-                let _h = d2r_assets::hitch::span(format!("particles wait for cast pipelines {}", inst.key));
-                self.poll_deferred(Some(&inst.key)); // This cast waits for its pipelines
-            }
-            if !self.records.contains_key(&(inst.key.clone(), d.record)) {
-                // 904: record withheld at preparation (refused orb pair, see receipt "withheld").
-                st.withheld_draws += 1;
-                continue;
-            }
+            let record_id = if let Some(id) = self.records.id(&inst.key, d.record) {
+                id
+            } else {
+                if self.deferred.as_ref().is_some_and(|x| x.job.is_some() && x.keys.contains(&inst.key))
+                    && !self.deferred.as_mut().and_then(|x| x.stream.as_mut()).is_some_and(|s| s.ask(&inst.key)) // Asked first, not waited for
+                {
+                    let _h = d2r_assets::hitch::span(format!("particles wait for cast pipelines {}", inst.key));
+                    self.poll_deferred(Some(&inst.key)); // This cast waits for its pipelines
+                }
+                if let Some(id) = self.records.id(&inst.key, d.record) {
+                    id
+                } else {
+                    // 904: record withheld at preparation (refused orb pair, see receipt "withheld").
+                    st.withheld_draws += 1;
+                    continue;
+                }
+            };
             // B10b: a failing draw is refused for this frame (counted, one console line per
             // (effect, record) episode = consecutive frames with a refusal); never silent. The frame-order
             // invariant (lit draw without this frame's set_environment) stays FATAL, checked here first.
-            if self.pairs[self.records[&(inst.key.clone(), d.record)].pair].as_ref().expect("a drawn record's pair is built with it").lit && self.lit.as_ref().and_then(|l| l.camera_rows.as_ref()).is_none() {
+            if self.pairs[self.records.get_by_id(record_id).pair].as_ref().expect("a drawn record's pair is built with it").lit && self.lit.as_ref().and_then(|l| l.camera_rows.as_ref()).is_none() {
                 return Err(bad("lit environment not set for this frame (set_environment)"));
             }
             if !reuse {
                 camera = None;
             }
-            if let Err(e) = self.draw_particle(device, streamer, d, view, projection, &mut camera, &mut st) {
+            if let Err(e) = self.draw_particle(device, streamer, d, record_id, view, projection, &mut camera, &mut st) {
                 st.refused_draws += 1;
                 let k = (inst.key.clone(), d.record);
                 if refused_now.insert(k.clone()) && !self.refused_prev.contains(&k) {
@@ -3290,7 +3497,7 @@ impl MapParticlesGpu {
         if guest.extent != self.extent {
             return Err(bad(format!("joint: preview extents differ ({:?} and {:?})", self.extent, guest.extent)));
         }
-        if [self, guest].iter().any(|g| g.transp.as_ref().and_then(|t| t.frame(&g.frame_items)).is_some()) {
+        if [self, guest].iter().any(|g| g.transp.as_ref().and_then(|t| t.frame(&g.frame_items, &g.records)).is_some()) {
             return Err(bad("joint: a preview instance has reduced Transparency Quality levels this frame"));
         }
         let t0 = std::time::Instant::now();
@@ -3343,6 +3550,18 @@ impl MapParticlesGpu {
         Ok(items.iter().filter(|x| x.ring != usize::MAX).count())
     }
 
+    /// Whether any active (non-refused) particle draw queued for the current frame samples soft depth (t38).
+    fn has_active_soft_particles(&self) -> bool {
+        self.frame_items.iter().any(|it| {
+            it.ring != usize::MAX
+                && self
+                    .pairs
+                    .get(self.records.get_by_id(it.record_id).pair)
+                    .and_then(|p| p.as_ref())
+                    .is_some_and(|gpu| gpu.soft)
+        })
+    }
+
     fn encode_passes(
         &self, encoder: &mut wgpu::CommandEncoder, hdr: &wgpu::Texture, hdr_view: &wgpu::TextureView,
         depth_view: &wgpu::TextureView, caster: Option<&crate::classfx::paladin_aura::caster_depth::CasterDepth>,
@@ -3358,10 +3577,10 @@ impl MapParticlesGpu {
         let mut first = true;
         // Below Ultra, the reduced levels first (depth mips, quarter and half draws); the passes below
         // then draw level 0 only. None: every item is level 0 (the former path).
-        let low = self.transp.as_ref().and_then(|t| t.frame(&self.frame_items));
+        let low = self.transp.as_ref().and_then(|t| t.frame(&self.frame_items, &self.records));
         // With the opaque pass writing depth, the soft depth follows it (see [`soft_after_opaque_on`]);
         // the reduced Transparency Quality levels draw before the opaque pass, so they keep the former order.
-        let mut soft_pending = stages.soft && self.soft.is_some();
+        let mut soft_pending = should_encode_soft_depth(stages.soft, self.soft.is_some(), self.has_active_soft_particles());
         if soft_pending && !(soft_after_opaque() && low.is_none()) {
             self.encode_soft_depth(encoder, begin(first));
             first = false;
@@ -3547,9 +3766,9 @@ impl MapParticlesGpu {
             if it.ring == usize::MAX {
                 continue; // batch: a refused batch
             }
-            let rg = &self.records[&it.record];
+            let rg = self.records.get_by_id(it.record_id);
             let gpu = self.pairs[rg.pair].as_ref().expect("a drawn record's pair is built with it");
-            let groups = self.groups.get(&it.group).ok_or_else(|| bad("shared draw group dropped between update and encode"))?;
+            let groups = self.groups.get_by_id(it.group_id).ok_or_else(|| bad("shared draw group dropped between update and encode"))?;
             if let Some(p) = it.batch.map(|i| &self.placed[i]) {
                 // batch: one draw of the renderer's N quads (own group 0 over the batch's stream range).
                 let (g0, ib) = (p.group.as_ref().ok_or_else(|| bad("batch group not built"))?, &self.gib.as_ref().ok_or_else(|| bad("batch index ring"))?.0);
@@ -3706,7 +3925,8 @@ mod tests {
                     }
                 }
             }
-            assert_eq!((cpu.draws, cpu.bank.len(), cpu.stream.len()), (draws, draws * BANK, draws * STREAM));
+            assert_eq!((cpu.draws, cpu.bank_bytes().len(), cpu.stream_bytes().len()), (draws, draws * BANK, draws * STREAM));
+            assert_eq!((cpu.bank.len(), cpu.stream.len()), (most * BANK, most * STREAM), "scratch storage stops growing at peak demand");
         }
         assert_eq!(cpu.draws, 15, "after the last cast only the map draws are placed");
         assert_eq!(cap, most.next_power_of_two().max(64), "capacity = the busiest frame, not the casts made (75 x 26 instance records)");
@@ -4404,6 +4624,67 @@ mod tests {
         assert_eq!(px.expect("changed content decoded").width, 2);
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn soft_depth_gate_skips_when_zero_soft_particles_queued() {
+        assert!(!should_encode_soft_depth(true, true, false), "skip linearization when 0 soft particles are active");
+        assert!(should_encode_soft_depth(true, true, true), "encode linearization when an active soft particle is queued");
+        assert!(!should_encode_soft_depth(false, true, true), "stage without soft flag never linearizes");
+        assert!(!should_encode_soft_depth(true, false, true), "missing soft-depth target never linearizes");
+
+        let make_entry = |register: u32, resource: K| BindingManifestEntry {
+            source_resource_id: register,
+            class: RegisterClass::ShaderResource,
+            register,
+            space: 0,
+            group: 1,
+            binding: register,
+            resource,
+            physical_binding_required: true,
+        };
+        let tex_2d = K::Texture {
+            dimension: "d2".into(),
+            arrayed: false,
+            multisampled: false,
+            sample: "float".into(),
+        };
+        let non_soft = [
+            make_entry(10, tex_2d.clone()),
+            make_entry(38, K::Sampler { comparison: false }),
+        ];
+        assert!(!pair_uses_soft_depth(&non_soft));
+        let soft = [
+            make_entry(10, tex_2d.clone()),
+            make_entry(38, tex_2d),
+        ];
+        assert!(pair_uses_soft_depth(&soft));
+    }
+
+    #[test]
+    fn soft_depth_uniform_update_skips_unchanged_and_packs_on_stack() {
+        let p33 = 0.0f32;
+        let p43 = 1.0f32;
+        let cached = [p33.to_bits(), p43.to_bits()];
+        // Unchanged projection and far -> 0 buffer writes.
+        assert_eq!(soft_depth_uniform_update(cached, 1060.0, true, [p33, p43], 1060.0), None);
+        // Camera disabled ignores projection change when far is unchanged.
+        assert_eq!(soft_depth_uniform_update(cached, 1060.0, false, [0.5, 2.0], 1060.0), None);
+        // Far-only update writes 4 bytes at offset 8.
+        let (off, bytes, len) = soft_depth_uniform_update(cached, 1060.0, true, [p33, p43], 800.0).unwrap();
+        assert_eq!((off, len), (8, 4));
+        assert_eq!(&bytes[..4], &800.0f32.to_le_bytes());
+        // Projection-only update writes 8 bytes at offset 0.
+        let (off, bytes, len) = soft_depth_uniform_update(cached, 1060.0, true, [0.25, 4.0], 1060.0).unwrap();
+        assert_eq!((off, len), (0, 8));
+        assert_eq!(&bytes[0..4], &0.25f32.to_le_bytes());
+        assert_eq!(&bytes[4..8], &4.0f32.to_le_bytes());
+        // Combined projection + far update coalesces into one 12-byte write at offset 0.
+        let (off, bytes, len) = soft_depth_uniform_update(cached, 1060.0, true, [0.25, 4.0], 900.0).unwrap();
+        assert_eq!((off, len), (0, 12));
+        assert_eq!(&bytes[0..4], &0.25f32.to_le_bytes());
+        assert_eq!(&bytes[4..8], &4.0f32.to_le_bytes());
+        assert_eq!(&bytes[8..12], &900.0f32.to_le_bytes());
     }
 
     #[test]

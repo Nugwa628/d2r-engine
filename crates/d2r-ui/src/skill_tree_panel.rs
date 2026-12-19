@@ -678,6 +678,39 @@ pub struct SkillHover {
     pub icon: Rect,
 }
 
+impl SkillTreeLayout {
+    /// Lists every sprite sheet referenced by the skill tree panel (frame images, cancel button,
+    /// per-class backgrounds, and per-class skill icon sheets) so the host can prefetch them off
+    /// the main thread (`Assets::prefetch_sheets`).
+    pub fn sheet_files(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self.images.iter().map(|i| i.file.as_str()).collect();
+        if let Some(cancel) = &self.cancel {
+            out.push(&cancel.file);
+        }
+        out.extend(self.background_files.iter().map(String::as_str));
+        out.extend(self.button_files.iter().map(String::as_str));
+        out.retain(|f| !f.is_empty());
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Lists the class-specific tree background and skill-icon sheets for `class_index`.
+    pub fn class_sheet_files(&self, class_index: usize) -> Vec<&str> {
+        let mut out: Vec<&str> = [
+            self.background_files.get(class_index).map(String::as_str),
+            self.button_files.get(class_index).map(String::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|f| !f.is_empty())
+        .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
 /// Local UI state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SkillTreePanel {

@@ -78,6 +78,12 @@ impl NativeEffect {
         base_c: &crate::map_particles::live_particles::ConversionConfig,
         ids: &[usize],
     ) -> Result<Vec<(usize, usize, ParticleFrame)>> {
+        let pool = &inst.pools[base_c.layer];
+        let plan = live_particles::convert_fast_on()
+            .then(|| self.pack_plans.get(r).and_then(Option::as_ref))
+            .flatten()
+            .filter(|p| p.layer_ext_count == pool.ext_count);
+        let has_atlas_file = rec.files.contains_key("atlas.d12");
         let n = ids.len();
         let chunks = n.div_ceil(CHUNK);
         let chunk_slots: Vec<OnceLock<Result<Vec<(usize, usize, ParticleFrame)>>>> = (0..chunks).map(|_| OnceLock::new()).collect();
@@ -92,17 +98,39 @@ impl NativeEffect {
             let start = ch * CHUNK;
             let end = (start + CHUNK).min(n);
             let res = (|| -> Result<Vec<(usize, usize, ParticleFrame)>> {
-                let mut c = base_c.clone();
                 let mut chunk_out = Vec::with_capacity(end - start);
-                for slot_idx in start..end {
-                    let rw = self.rows(inst, base_c.layer, ids[slot_idx]);
-                    c.particle = slot_idx;
-                    let (sample, side) = convert_rows(&c, &rw)?;
-                    if sample[304..308] == [0; 4] {
-                        continue;
+                if let Some(plan) = plan {
+                    let ec = pool.ext_count;
+                    for slot_idx in start..end {
+                        let pi = ids[slot_idx];
+                        let ext = &pool.ext[pi * ec..(pi + 1) * ec];
+                        let p = &pool.particles[pi];
+                        let Some(fr) = live_particles::pack_particle_frame(
+                            base_c,
+                            plan,
+                            ext,
+                            p.source_identity,
+                            p.self_id,
+                            p.parent_self_id,
+                            true,
+                        )? else {
+                            continue;
+                        };
+                        need(has_atlas_file == fr.side.contains_key("atlas.d12"), "live atlas sidecar layout")?;
+                        chunk_out.push((r, slot_idx, fr));
                     }
-                    need(rec.files.contains_key("atlas.d12") == side.iter().any(|(n, _)| *n == "atlas.d12"), "live atlas sidecar layout")?;
-                    chunk_out.push((r, slot_idx, ParticleFrame { sample: sample[..].try_into().map_err(bad)?, side: side.into_iter().collect() }));
+                } else {
+                    let mut c = base_c.clone();
+                    for slot_idx in start..end {
+                        let rw = self.rows(inst, base_c.layer, ids[slot_idx]);
+                        c.particle = slot_idx;
+                        let (sample, side) = convert_rows(&c, &rw)?;
+                        if sample[304..308] == [0; 4] {
+                            continue;
+                        }
+                        need(has_atlas_file == side.iter().any(|(n, _)| *n == "atlas.d12"), "live atlas sidecar layout")?;
+                        chunk_out.push((r, slot_idx, ParticleFrame { sample: sample[..].try_into().map_err(bad)?, side: side.into_iter().collect() }));
+                    }
                 }
                 Ok(chunk_out)
             })();
@@ -120,12 +148,19 @@ impl NativeEffect {
     /// One record's frame, the steps of the serial loop of [`NativeEffect::frames`] for a non-ribbon record.
     fn record_frame(&self, inst: &EffectInstance, r: usize, live: &[Vec<usize>]) -> Result<ParticleFrame> {
         let (rec, c) = (&self.effect.records[r], &self.configs[r]);
-        let (sample, side) = match live[c.layer].get(c.particle) {
-            Some(&pi) => convert_rows(c, &self.rows(inst, c.layer, pi))?,
-            None => convert_rows(c, &[])?,
+        let fr = match live[c.layer].get(c.particle) {
+            Some(&pi) => self.pack_non_ribbon_slot(inst, r, c, pi, false)?.unwrap(),
+            None => {
+                if live_particles::convert_fast_on() {
+                    live_particles::pack_empty_frame(c)
+                } else {
+                    let (sample, side) = convert_rows(c, &[])?;
+                    ParticleFrame { sample: sample[..].try_into().map_err(bad)?, side: side.into_iter().collect() }
+                }
+            }
         };
-        need(rec.files.contains_key("atlas.d12") == side.iter().any(|(n, _)| *n == "atlas.d12"), "live atlas sidecar layout")?;
-        Ok(ParticleFrame { sample: sample[..].try_into().map_err(bad)?, side: side.into_iter().collect() })
+        need(rec.files.contains_key("atlas.d12") == fr.side.contains_key("atlas.d12"), "live atlas sidecar layout")?;
+        Ok(fr)
     }
     /// [`NativeEffect::frames`] with the records shared between the caller and the pool (same frames, same order).
     pub(super) fn frames_parallel(&self, inst: &EffectInstance) -> Result<Vec<ParticleFrame>> {

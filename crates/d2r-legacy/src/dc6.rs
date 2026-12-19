@@ -111,16 +111,32 @@ impl Dc6 {
             let height = read_u32_le(bytes, ptr + 8)?;
             let offset_x = read_i32_le(bytes, ptr + 12)?;
             let offset_y = read_i32_le(bytes, ptr + 16)?;
+            let next_block = read_u32_le(bytes, ptr + 24)?;
             let length = read_u32_le(bytes, ptr + 28)? as usize;
 
-            let data_end = hdr_end
+            // Some classic UI DC6 frames encode `next_block == 0` followed by 3 zero
+            // padding bytes immediately before the RLE payload. Skip that 3-byte prefix
+            // when the full `length`-byte payload still fits inside the buffer.
+            let rle_start = if next_block == 0
+                && bytes.get(hdr_end..hdr_end + 3) == Some(&[0, 0, 0])
+                && hdr_end
+                    .checked_add(3)
+                    .and_then(|s| s.checked_add(length))
+                    .is_some_and(|end| end <= bytes.len())
+            {
+                hdr_end + 3
+            } else {
+                hdr_end
+            };
+
+            let data_end = rle_start
                 .checked_add(length)
                 .ok_or_else(|| LegacyError::CorruptPayload {
                     format: "DC6",
                     detail: format!("frame {idx} length overflow"),
                 })?;
-            let rle = bytes.get(hdr_end..data_end).ok_or(LegacyError::Truncated {
-                offset: hdr_end,
+            let rle = bytes.get(rle_start..data_end).ok_or(LegacyError::Truncated {
+                offset: rle_start,
                 expected: data_end,
                 actual: bytes.len(),
             })?;
@@ -198,5 +214,267 @@ impl Dc6 {
         }
         self.frames
             .get(direction * self.frames_per_direction as usize + frame)
+    }
+
+    /// Parses a DC6 buffer and verifies every frame's RLE stream decodes without
+    /// truncated literal runs or scanline column overruns.
+    pub fn parse_strict(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < DC6_HEADER_SIZE {
+            return Err(LegacyError::Truncated {
+                offset: 0,
+                expected: DC6_HEADER_SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let version = read_i32_le(bytes, 0)?;
+        if version != DC6_VERSION {
+            return Err(LegacyError::InvalidHeader {
+                format: "DC6",
+                detail: format!("unsupported version {version}, expected 6"),
+            });
+        }
+        let directions = read_u32_le(bytes, 16)?;
+        let frames_per_direction = read_u32_le(bytes, 20)?;
+        let total_frames = (directions as usize)
+            .checked_mul(frames_per_direction as usize)
+            .ok_or_else(|| LegacyError::InvalidHeader {
+                format: "DC6",
+                detail: "frame count overflow".into(),
+            })?;
+        for idx in 0..total_frames {
+            let ptr = read_u32_le(bytes, DC6_HEADER_SIZE + idx * 4)? as usize;
+            let hdr_end = ptr
+                .checked_add(DC6_FRAME_HEADER_SIZE)
+                .ok_or_else(|| LegacyError::CorruptPayload {
+                    format: "DC6",
+                    detail: format!("frame {idx} pointer overflow"),
+                })?;
+            if hdr_end > bytes.len() {
+                return Err(LegacyError::Truncated {
+                    offset: ptr,
+                    expected: hdr_end,
+                    actual: bytes.len(),
+                });
+            }
+            let flip = read_u32_le(bytes, ptr)? != 0;
+            let w = read_u32_le(bytes, ptr + 4)? as usize;
+            let h = read_u32_le(bytes, ptr + 8)? as usize;
+            let next_block = read_u32_le(bytes, ptr + 24)?;
+            let length = read_u32_le(bytes, ptr + 28)? as usize;
+            let rle_start = if next_block == 0
+                && bytes.get(hdr_end..hdr_end + 3) == Some(&[0, 0, 0])
+                && hdr_end
+                    .checked_add(3)
+                    .and_then(|s| s.checked_add(length))
+                    .is_some_and(|end| end <= bytes.len())
+            {
+                hdr_end + 3
+            } else {
+                hdr_end
+            };
+            let data_end = rle_start
+                .checked_add(length)
+                .ok_or_else(|| LegacyError::CorruptPayload {
+                    format: "DC6",
+                    detail: format!("frame {idx} length overflow"),
+                })?;
+            let rle = bytes.get(rle_start..data_end).ok_or(LegacyError::Truncated {
+                offset: rle_start,
+                expected: data_end,
+                actual: bytes.len(),
+            })?;
+            if w > 0 && h > 0 {
+                let mut x = 0usize;
+                let mut y = if flip { 0usize } else { h - 1 };
+                let mut cursor = 0usize;
+                while cursor < rle.len() {
+                    let b = rle[cursor];
+                    cursor += 1;
+                    if b == 0x80 {
+                        x = 0;
+                        if flip {
+                            y += 1;
+                            if y >= h {
+                                break;
+                            }
+                        } else if y == 0 {
+                            break;
+                        } else {
+                            y -= 1;
+                        }
+                    } else if (b & 0x80) != 0 {
+                        x += (b & 0x7F) as usize;
+                        if x > w {
+                            return Err(LegacyError::CorruptPayload {
+                                format: "DC6",
+                                detail: format!("frame {idx} row {y} transparent skip overrun ({x} > {w})"),
+                            });
+                        }
+                    } else {
+                        let run = b as usize;
+                        if cursor + run > rle.len() {
+                            return Err(LegacyError::CorruptPayload {
+                                format: "DC6",
+                                detail: format!(
+                                    "frame {idx} row {y} literal run overrun ({} + {run} > {})",
+                                    cursor,
+                                    rle.len()
+                                ),
+                            });
+                        }
+                        if x + run > w {
+                            return Err(LegacyError::CorruptPayload {
+                                format: "DC6",
+                                detail: format!("frame {idx} row {y} literal pixel overrun ({} > {w})", x + run),
+                            });
+                        }
+                        cursor += run;
+                        x += run;
+                    }
+                }
+            }
+        }
+        Self::parse(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestFrameSpec<'a> {
+        flip: bool,
+        width: u32,
+        height: u32,
+        offset_x: i32,
+        offset_y: i32,
+        next_block: u32,
+        leading_zero_pad: bool,
+        rle: &'a [u8],
+    }
+
+    fn encode_test_dc6(specs: &[TestFrameSpec<'_>]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&DC6_VERSION.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes()); // flags
+        buf.extend_from_slice(&0u32.to_le_bytes()); // encoding
+        buf.extend_from_slice(&[0xEE, 0xEE, 0xEE, 0xEE]); // termination
+        buf.extend_from_slice(&1u32.to_le_bytes()); // directions
+        buf.extend_from_slice(&(specs.len() as u32).to_le_bytes()); // frames_per_direction
+
+        let ptr_table_start = buf.len();
+        buf.resize(ptr_table_start + specs.len() * 4, 0);
+
+        for (i, spec) in specs.iter().enumerate() {
+            let frame_ptr = buf.len() as u32;
+            buf[ptr_table_start + i * 4..ptr_table_start + (i + 1) * 4]
+                .copy_from_slice(&frame_ptr.to_le_bytes());
+            buf.extend_from_slice(&u32::from(spec.flip).to_le_bytes());
+            buf.extend_from_slice(&spec.width.to_le_bytes());
+            buf.extend_from_slice(&spec.height.to_le_bytes());
+            buf.extend_from_slice(&spec.offset_x.to_le_bytes());
+            buf.extend_from_slice(&spec.offset_y.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // alloc_size
+            buf.extend_from_slice(&spec.next_block.to_le_bytes());
+            buf.extend_from_slice(&(spec.rle.len() as u32).to_le_bytes());
+            if spec.leading_zero_pad {
+                buf.extend_from_slice(&[0, 0, 0]);
+            }
+            buf.extend_from_slice(spec.rle);
+            if !spec.leading_zero_pad {
+                buf.extend_from_slice(&[0xEE, 0xEE, 0xEE]);
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn decodes_standard_and_three_byte_padded_dc6_frames_identically() {
+        // 4x3 bottom-up image:
+        // y=2 (bottom): [10, 0, 20, 21] -> literal 1 (10), skip 1, literal 2 (20, 21), EOL
+        // y=1 (middle): [0, 30, 31, 0]  -> skip 1, literal 2 (30, 31), EOL
+        // y=0 (top):    [40, 41, 42, 43] -> literal 4 (40, 41, 42, 43), EOL
+        let rle: &[u8] = &[
+            1, 10, 0x81, 2, 20, 21, 0x80,
+            0x81, 2, 30, 31, 0x80,
+            4, 40, 41, 42, 43, 0x80,
+        ];
+        let expected_pixels = vec![
+            40, 41, 42, 43,
+            0, 30, 31, 0,
+            10, 0, 20, 21,
+        ];
+
+        // Standard frame with non-zero next_block and no leading padding.
+        let standard_bytes = encode_test_dc6(&[TestFrameSpec {
+            flip: false,
+            width: 4,
+            height: 3,
+            offset_x: -2,
+            offset_y: 3,
+            next_block: 128,
+            leading_zero_pad: false,
+            rle,
+        }]);
+        let standard = Dc6::parse_strict(&standard_bytes).expect("standard DC6 must decode cleanly");
+        assert_eq!(standard.frames.len(), 1);
+        assert_eq!(standard.frames[0].pixels, expected_pixels);
+        assert_eq!(standard.frames[0].draw_origin(), (-2, 0));
+
+        // Padded frame with next_block == 0 and 3 leading 0x00 bytes before RLE.
+        // Without skipping the 3 zero bytes, the final 3 bytes of `rle` (42, 43, 0x80)
+        // would be truncated and `parse_strict` would report a literal run overrun.
+        let padded_bytes = encode_test_dc6(&[
+            TestFrameSpec {
+                flip: false,
+                width: 4,
+                height: 3,
+                offset_x: -2,
+                offset_y: 3,
+                next_block: 0,
+                leading_zero_pad: true,
+                rle,
+            },
+            TestFrameSpec {
+                flip: true,
+                width: 4,
+                height: 3,
+                offset_x: 1,
+                offset_y: 2,
+                next_block: 0,
+                leading_zero_pad: true,
+                rle,
+            },
+        ]);
+        let padded = Dc6::parse_strict(&padded_bytes).expect("3-byte padded DC6 must decode cleanly");
+        assert_eq!(padded.frames.len(), 2);
+        assert_eq!(padded.frames[0].pixels, expected_pixels);
+        // Flipped frame writes rows top-down instead of bottom-up.
+        assert_eq!(
+            padded.frames[1].pixels,
+            vec![
+                10, 0, 20, 21,
+                0, 30, 31, 0,
+                40, 41, 42, 43,
+            ]
+        );
+        assert_eq!(padded.frames[1].draw_origin(), (1, 2));
+    }
+
+    #[test]
+    fn unpadded_frame_with_zero_next_block_is_not_shifted() {
+        let rle: &[u8] = &[2, 55, 66, 0x80, 2, 77, 88, 0x80];
+        let bytes = encode_test_dc6(&[TestFrameSpec {
+            flip: false,
+            width: 2,
+            height: 2,
+            offset_x: 0,
+            offset_y: 2,
+            next_block: 0,
+            leading_zero_pad: false,
+            rle,
+        }]);
+        let parsed = Dc6::parse_strict(&bytes).expect("unpadded next_block==0 frame decodes");
+        assert_eq!(parsed.frames[0].pixels, vec![77, 88, 55, 66]);
     }
 }

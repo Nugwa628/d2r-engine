@@ -62,6 +62,9 @@ pub enum PhysicsWorldEvent<'a> {
         owner_unit: u32,
         skill_id: u32,
     },
+    CorpsesSettled {
+        settled: &'a [(u32, f32, f32)],
+    },
     FrameTick {
         dt: f32,
         hero_pos: Option<[f32; 3]>,
@@ -203,6 +206,15 @@ pub fn notify_clear_sustained_vortex(owner_unit: u32, skill_id: u32) {
     }) {
         clear_global_sustained_vortex(owner_unit, skill_id);
     }
+}
+
+/// Notifies the active physics orchestrator when blasted or vortex-released corpses have
+/// finished sliding to rest, carrying `(corpse_id, act_subtile_x, act_subtile_y)` triples.
+pub fn notify_corpses_settled(settled: &[(u32, f32, f32)]) {
+    if !is_enabled() || settled.is_empty() {
+        return;
+    }
+    let _ = dispatch_event_callback(&PhysicsWorldEvent::CorpsesSettled { settled });
 }
 
 /// Notifies the active physics orchestrator for one frame tick; returns `true` when handled by
@@ -399,6 +411,19 @@ pub fn set_global_plan_origin_hd(origin_hd: [f32; 2]) {
 /// Converts act-space HD ground coordinates `[x, z]` into the active plan-HD frame.
 pub fn act_hd_to_plan_hd(act_hd: [f32; 2]) -> [f32; 2] {
     with_global_world(|w| w.act_hd_to_plan_hd(act_hd))
+}
+
+/// Converts plan-HD ground coordinates `[x, z]` back into act-space HD coordinates.
+pub fn plan_hd_to_act_hd(plan_hd: [f32; 2]) -> [f32; 2] {
+    with_global_world(|w| w.plan_hd_to_act_hd(plan_hd))
+}
+
+/// Drains settled corpse landing reports `(corpse_id, act_subtile_x, act_subtile_y)` from the global world.
+pub fn drain_global_settled_corpses() -> Vec<(u32, f32, f32)> {
+    if !is_enabled() {
+        return Vec::new();
+    }
+    with_global_world_mut(|w| w.drain_settled_corpses())
 }
 
 /// Immediately clears a sustained caster-anchored vortex `(owner_unit, skill_id)` on the global bus.
@@ -603,11 +628,11 @@ impl Default for PhysicsConfig {
         Self {
             gravity: -34.0,
             impulse_scale: 1.0,
-            air_damping: 0.985,
-            ground_restitution: 0.28,
-            ground_friction: 0.72,
+            air_damping: 0.990,
+            ground_restitution: 0.25,
+            ground_friction: 0.33,
             wall_restitution: 0.55,
-            max_corpse_drift_hd: 22.0,
+            max_corpse_drift_hd: 64.0,
             sleep_energy_threshold: 0.35,
             sleep_delay_s: 0.35,
             max_active_ragdolls: 96,
@@ -634,7 +659,7 @@ impl PhysicsConfig {
         self.wall_restitution =
             finite_or(self.wall_restitution, def.wall_restitution).clamp(0.0, 0.9);
         self.max_corpse_drift_hd =
-            finite_or(self.max_corpse_drift_hd, def.max_corpse_drift_hd).clamp(1.0, 48.0);
+            finite_or(self.max_corpse_drift_hd, def.max_corpse_drift_hd).clamp(1.0, 128.0);
         self.sleep_energy_threshold =
             finite_or(self.sleep_energy_threshold, def.sleep_energy_threshold).clamp(0.01, 10.0);
         self.sleep_delay_s = finite_or(self.sleep_delay_s, def.sleep_delay_s).clamp(0.05, 5.0);
@@ -1099,18 +1124,28 @@ pub struct SkeletonRagdoll {
     sleeping: bool,
     airborne: bool,
     airborne_hold_s: f32,
-    landing_target: Option<[f32; 2]>,
+    pending_landing: Option<[f32; 2]>,
     low_energy_time: f32,
     age_s: f32,
     last_seen_frame: u64,
     bound_radius: f32,
     vortex_phase: f32,
     local_spine_axis: Vec3,
+    started_prone: bool,
     just_launched: bool,
     grab_owner: Option<GrabOwner>,
     grab_locked_by_server: bool,
+    grab_orphan_s: f32,
     was_vortex_carried: bool,
     post_land_cooldown_s: f32,
+    locally_launched_or_released: bool,
+    needs_landing_report: bool,
+    last_vortex_origin: Option<Vec3>,
+    last_vortex_skill_id: Option<u32>,
+    last_released_owner: Option<(GrabOwner, f32)>,
+    last_sampled_unit_pos: [f32; 3],
+    last_blast_age_s: f32,
+    last_blast_origin: [f32; 2],
 }
 
 impl SkeletonRagdoll {
@@ -1339,31 +1374,37 @@ impl SkeletonRagdoll {
         let phase_hash = (server_anchor.x * 1.73 + server_anchor.z * 2.91).fract().abs();
         let vortex_phase = phase_hash * std::f32::consts::TAU;
 
-        // Measure the corpse's natural spine axis on frame 0 so upright-dying monsters tip flat
-        // onto the ground while already-prone corpses stay flat rather than rolling upright.
-        let mut lowest_body = com;
-        let mut highest_body = com;
-        let mut low_y = f32::MAX;
-        let mut high_y = f32::MIN;
+        // Measure the corpse's longest physical body axis on frame 0 (head-to-feet for both
+        // upright-dying monsters and already-prone corpses) so ground flattening always tips
+        // the body naturally horizontal and never freezes vertically on head/shoulders.
+        let mut best_pair = (com, com);
+        let mut best_dist_sq = 0.0f32;
         for i in 0..n {
-            if is_body_contact[i] {
-                if init_pos[i].y < low_y {
-                    low_y = init_pos[i].y;
-                    lowest_body = init_pos[i];
+            if !is_body_contact[i] {
+                continue;
+            }
+            for j in (i + 1)..n {
+                if !is_body_contact[j] {
+                    continue;
                 }
-                if init_pos[i].y > high_y {
-                    high_y = init_pos[i].y;
-                    highest_body = init_pos[i];
+                let d_sq = init_pos[i].distance_squared(init_pos[j]);
+                if d_sq > best_dist_sq {
+                    best_dist_sq = d_sq;
+                    best_pair = if init_pos[i].y >= init_pos[j].y {
+                        (init_pos[i], init_pos[j])
+                    } else {
+                        (init_pos[j], init_pos[i])
+                    };
                 }
             }
         }
-        let span_vec = highest_body - lowest_body;
-        let local_spine_axis = if span_vec.length_squared() > 0.25 && (high_y - low_y) > 0.55 {
+        let span_vec = best_pair.0 - best_pair.1;
+        let local_spine_axis = if best_dist_sq > 0.09 {
             span_vec.normalize()
         } else {
-            // Already prone on frame 0: spine runs along horizontal XZ.
-            Vec3::X
+            Vec3::Y
         };
+        let started_prone = local_spine_axis.y.abs() < 0.45;
 
         let mut ragdoll = Self {
             server_anchor,
@@ -1378,18 +1419,28 @@ impl SkeletonRagdoll {
             sleeping: false,
             airborne,
             airborne_hold_s: 0.0,
-            landing_target: None,
+            pending_landing: None,
             low_energy_time: 0.0,
             age_s: 0.0,
             last_seen_frame: 0,
             bound_radius,
             vortex_phase,
             local_spine_axis,
+            started_prone,
             just_launched: lift > 1.0,
             grab_owner: None,
             grab_locked_by_server: false,
+            grab_orphan_s: 0.0,
             was_vortex_carried: false,
             post_land_cooldown_s: 0.0,
+            locally_launched_or_released: airborne,
+            needs_landing_report: false,
+            last_vortex_origin: None,
+            last_vortex_skill_id: None,
+            last_released_owner: None,
+            last_sampled_unit_pos: server_anchor.to_array(),
+            last_blast_age_s: -10.0,
+            last_blast_origin: [0.0, 0.0],
         };
         ragdoll.update_fk();
         ragdoll
@@ -1451,40 +1502,141 @@ impl SkeletonRagdoll {
         self.grab_owner
     }
 
+    /// Returns `|world_spine.y|` in `[0.0, 1.0]` (`0.0` = lying flat on floor, `1.0` = vertical/upside-down).
+    pub fn world_spine_verticality(&self) -> f32 {
+        (self.rot * self.local_spine_axis).y.abs()
+    }
+
+    /// Returns `(self.rot * Vec3::Y).y` in `[-1.0, 1.0]` (`+1.0` = back-up flat pose, `-1.0` = inverted).
+    pub fn world_up_y(&self) -> f32 {
+        (self.rot * Vec3::Y).y
+    }
+
+    /// Returns the current linear velocity vector of the rigid core in HD units/s.
+    pub fn velocity(&self) -> Vec3 {
+        self.vel
+    }
+
     /// Locks exclusive [`GrabOwner`] attachment on this corpse from an authoritative server
     /// `0xEC` `CorpseGrab` (`0x01`) notice and marks it airborne (unclickable while carried).
     pub fn apply_server_grab(&mut self, owner: GrabOwner) {
         self.grab_owner = Some(owner);
         self.grab_locked_by_server = true;
+        self.grab_orphan_s = 0.0;
         self.was_vortex_carried = true;
         self.post_land_cooldown_s = 0.0;
+        self.last_released_owner = None;
         self.airborne = true;
         self.airborne_hold_s = 0.0;
-        self.landing_target = None;
+        self.pending_landing = None;
         self.sleeping = false;
         self.low_energy_time = 0.0;
         self.just_launched = true;
+        self.locally_launched_or_released = true;
         self.com.y += 0.16;
         self.vel.y = self.vel.y.max(5.0);
     }
 
-    /// Releases any active [`GrabOwner`] attachment cleanly, clamping extreme orbital speed
-    /// so the corpse inherits natural tangential fling velocity and arcs smoothly to the ground.
-    fn release_grab(&mut self) {
-        if self.grab_owner.is_none() {
+    /// Releases any active [`GrabOwner`] attachment cleanly, preserving live tangential orbital
+    /// velocity and adding a gentle outward radial fan with slight per-corpse variation so packs
+    /// scatter in a graceful spiral arc, bounce lightly, and slide smoothly along the ground.
+    fn release_grab(&mut self, vortex_origin: Option<Vec3>) {
+        let Some(old_owner) = self.grab_owner.take() else {
             return;
-        }
-        self.grab_owner = None;
+        };
         self.grab_locked_by_server = false;
-        let horiz = Vec3::new(self.vel.x, 0.0, self.vel.z);
-        let hlen = horiz.length();
-        const MAX_RELEASE_HORIZ: f32 = 22.0;
-        if hlen > MAX_RELEASE_HORIZ && hlen.is_finite() {
-            let s = MAX_RELEASE_HORIZ / hlen;
-            self.vel.x *= s;
-            self.vel.z *= s;
+        self.grab_orphan_s = 0.0;
+        self.last_released_owner = Some((old_owner, 0.6));
+        self.locally_launched_or_released = true;
+        self.needs_landing_report = true;
+        self.airborne = true;
+        self.sleeping = false;
+        self.low_energy_time = 0.0;
+
+        let origin = vortex_origin
+            .or(self.last_vortex_origin)
+            .unwrap_or(self.server_anchor);
+        let d_xz = Vec3::new(self.com.x - origin.x, 0.0, self.com.z - origin.z);
+        let dist_xz = if d_xz.is_finite() { d_xz.length() } else { 0.0 };
+        let (ps, pc) = self.vortex_phase.sin_cos();
+        let phase_radial = Vec3::new(pc, 0.0, ps);
+        let phase_frac = (self.vortex_phase / std::f32::consts::TAU).clamp(0.0, 1.0);
+        let tight_funnel = dist_xz < 3.0;
+
+        let radial = if tight_funnel {
+            // Tight funnel (Tornado/Twister): blend deterministic 360-degree `vortex_phase` outward
+            // direction with `d_xz` so tightly packed corpses fan out into a spiral rather than
+            // clumping on one side.
+            let d_dir = if dist_xz > 1e-2 {
+                d_xz / dist_xz
+            } else {
+                phase_radial
+            };
+            let d_weight = (dist_xz / 3.0).clamp(0.0, 1.0) * 0.35;
+            let blended = phase_radial * (1.0 - d_weight) + d_dir * d_weight;
+            if blended.length_squared() > 1e-4 && blended.is_finite() {
+                blended.normalize()
+            } else {
+                phase_radial
+            }
+        } else {
+            d_xz / dist_xz
+        };
+        let tangent = Vec3::new(-radial.z, 0.0, radial.x);
+        let spin_dir = match self.last_vortex_skill_id {
+            Some(250) => -tangent,
+            _ => tangent,
+        };
+
+        let mut horiz = Vec3::new(self.vel.x, 0.0, self.vel.z);
+        if tight_funnel {
+            // Seed a smooth tangential floor around each corpse's spiral arm plus an outward
+            // radial fan so a tight funnel pack arcs outward 360 degrees before bouncing and
+            // sliding across the grass, without cancelling pre-release orbital/funnel momentum.
+            let pre_hlen = if horiz.is_finite() { horiz.length() } else { 0.0 };
+            let cur_tang = horiz.dot(spin_dir);
+            let tang_floor = 7.0 + phase_frac * 3.5;
+            if cur_tang < tang_floor {
+                horiz += spin_dir * (tang_floor - cur_tang);
+            }
+            let fan_speed = 4.8 + phase_frac * 3.7;
+            horiz += radial * fan_speed;
+            let min_speed = pre_hlen.max(tang_floor.hypot(fan_speed)).max(12.0);
+            let cur_len = horiz.length();
+            if cur_len > 1e-4 && cur_len < min_speed {
+                horiz *= min_speed / cur_len;
+            }
+        } else {
+            // Wide orbit (Hurricane / Whirlwind): preserve live tangential orbital velocity vector;
+            // if barely moving at release, seed a smooth tangential speed matching the vortex spin.
+            if horiz.length() < 4.0 {
+                horiz += spin_dir * (7.5 + phase_frac * 3.5);
+            }
+            let fan_speed = 3.5 + phase_frac * 3.0;
+            let angle_jitter = (self.vortex_phase * 2.0).sin() * 0.16;
+            let (ja_s, ja_c) = angle_jitter.sin_cos();
+            let fan_dir = Vec3::new(
+                radial.x * ja_c - radial.z * ja_s,
+                0.0,
+                radial.x * ja_s + radial.z * ja_c,
+            );
+            horiz += fan_dir * fan_speed;
         }
-        self.vel.y = self.vel.y.clamp(-14.0, 11.0);
+
+        const MAX_RELEASE_HORIZ: f32 = 26.0;
+        let hlen = horiz.length();
+        if hlen > MAX_RELEASE_HORIZ && hlen.is_finite() {
+            horiz *= MAX_RELEASE_HORIZ / hlen;
+        }
+        self.vel.x = horiz.x;
+        self.vel.z = horiz.z;
+        // Preserve gentle parabolic glide instead of slamming downward.
+        let min_arc_y = if tight_funnel {
+            4.0 + phase_frac * 2.5
+        } else {
+            2.5 + phase_frac * 1.5
+        };
+        self.vel.y = self.vel.y.clamp(-5.0, 9.5).max(min_arc_y);
     }
 
     /// Marks the corpse airborne in response to an authoritative server transport event
@@ -1492,10 +1644,12 @@ impl SkeletonRagdoll {
     pub fn mark_airborne(&mut self, impulse_kind: u8, flight_ticks: u16) {
         self.airborne = true;
         self.airborne_hold_s = (f32::from(flight_ticks) * 0.04).clamp(0.08, 6.0);
-        self.landing_target = None;
+        self.pending_landing = None;
         self.sleeping = false;
         self.low_energy_time = 0.0;
         self.just_launched = true;
+        self.locally_launched_or_released = true;
+        self.needs_landing_report = true;
 
         let (lift, spin) = match impulse_kind {
             1 => (8.5, 9.0),   // Whirlwind swirl
@@ -1508,25 +1662,46 @@ impl SkeletonRagdoll {
         self.kick_limb_joints(Vec3::Y * lift, spin);
     }
 
-    /// Updates the authoritative corpse landing coordinates `(world_x, world_y)` (XZ ground plane),
-    /// releases any exclusive grab ownership, initiates smooth bone-preserving convergence onto
-    /// the landing tile, and marks the corpse grounded and targetable immediately.
+    /// Records the server's authoritative landing coordinates `(world_x, world_y)` (XZ ground plane)
+    /// and updates `server_anchor` without ever tractor-beaming an airborne or sliding corpse in mid-air.
+    ///
+    /// If the corpse is still flying or sliding, it stores `pending_landing` and lets the natural
+    /// ballistic arc and ground slide finish first; once grounded and nearly stopped, small walkable-tile
+    /// snaps (`<= 4.0` HD) or remote peer corpses ease gently along the ground.
     pub fn apply_server_landing(&mut self, world_x: f32, world_y: f32) {
         if !world_x.is_finite() || !world_y.is_finite() {
             return;
         }
-        self.grab_owner = None;
-        self.grab_locked_by_server = false;
+        if self.grab_owner.is_some() {
+            self.release_grab(None);
+        }
         self.was_vortex_carried = false;
-        self.post_land_cooldown_s = 0.75;
+        self.post_land_cooldown_s = 0.20;
         self.server_anchor.x = world_x;
         self.server_anchor.z = world_y;
-        self.landing_target = Some([world_x, world_y]);
-        self.airborne = false;
+        self.pending_landing = Some([world_x, world_y]);
         self.airborne_hold_s = 0.0;
         self.sleeping = false;
         self.low_energy_time = 0.0;
-        self.just_launched = false;
+    }
+
+    /// Returns and consumes the resting plan-HD `(x, z)` coordinates once a blasted or
+    /// vortex-released corpse has finished sliding to rest so the client can report it via C2S `0x04`.
+    fn take_settled_report(&mut self, terrain: &dyn TerrainQuery) -> Option<[f32; 2]> {
+        if !self.needs_landing_report || self.grab_owner.is_some() || self.airborne_hold_s > 0.0 {
+            return None;
+        }
+        let clearance = self.min_body_clearance(terrain);
+        let speed_h = self.vel.x.hypot(self.vel.z);
+        let rested = self.sleeping
+            || (!self.airborne && clearance <= 0.35 && speed_h <= 0.6 && self.vel.y.abs() <= 0.6);
+        if !rested {
+            return None;
+        }
+        self.needs_landing_report = false;
+        self.server_anchor.x = self.com.x;
+        self.server_anchor.z = self.com.z;
+        Some([self.com.x, self.com.z])
     }
 
     /// Returns the world-space center of mass of the ragdoll.
@@ -1615,6 +1790,21 @@ impl SkeletonRagdoll {
             return;
         }
 
+        // Deduplicate simultaneous local predicted blast + server `CorpseLaunch` echo from the
+        // same epicenter within 0.35 s so Corpse Explosion never double-stacks launch velocity.
+        if event.direction.is_none()
+            && event.ttl_s <= 0.0
+            && (self.age_s - self.last_blast_age_s) < 0.35
+            && (origin.x - self.last_blast_origin[0]).hypot(origin.z - self.last_blast_origin[1])
+                < 4.0
+        {
+            self.airborne = true;
+            self.pending_landing = None;
+            self.locally_launched_or_released = true;
+            self.needs_landing_report = true;
+            return;
+        }
+
         self.sleeping = false;
         self.low_energy_time = 0.0;
 
@@ -1644,8 +1834,14 @@ impl SkeletonRagdoll {
 
         if dv.y > 1.2 || dv.x.hypot(dv.z) > 3.5 {
             self.airborne = true;
-            self.landing_target = None;
+            self.pending_landing = None;
             self.just_launched = true;
+            self.locally_launched_or_released = true;
+            self.needs_landing_report = true;
+            if event.direction.is_none() && event.ttl_s <= 0.0 {
+                self.last_blast_age_s = self.age_s;
+                self.last_blast_origin = [origin.x, origin.z];
+            }
             // Clear ground contact slightly so tangential ground friction never steals frame-0 blast launch speed.
             self.com.y += 0.14;
         }
@@ -1692,16 +1888,27 @@ impl SkeletonRagdoll {
         if self.post_land_cooldown_s > 0.0 {
             self.post_land_cooldown_s = (self.post_land_cooldown_s - dt).max(0.0);
         }
+        if let Some((owner, rem)) = self.last_released_owner {
+            let next = rem - dt;
+            if next <= 0.0 {
+                self.last_released_owner = None;
+            } else {
+                self.last_released_owner = Some((owner, next));
+            }
+        }
 
         // Reconcile exclusive GrabOwner against currently active vortices:
         // - If already grabbed, ONLY the owning vortex may act on this corpse (never stolen!).
-        // - If the owning vortex has expired/ended locally, release cleanly with tangential fling.
+        // - If the owning vortex has expired/ended locally, release cleanly with tangential spiral fling.
         // - If ungrabbed (and not converging to a server landing), acquire the nearest overlapping
-        //   grabbing vortex exclusively.
+        //   grabbing vortex exclusively (never re-acquiring a vortex we just released).
         let mut active_grab_vortex_idx: Option<usize> = None;
         if let Some(owner) = self.grab_owner {
             if let Some(idx) = vortices.iter().position(|v| v.matches_grab_owner(owner)) {
                 active_grab_vortex_idx = Some(idx);
+                self.grab_orphan_s = 0.0;
+                self.last_vortex_origin = Some(Vec3::from(vortices[idx].origin));
+                self.last_vortex_skill_id = vortices[idx].skill_id;
                 if self.sleeping {
                     self.sleeping = false;
                     self.low_energy_time = 0.0;
@@ -1711,11 +1918,16 @@ impl SkeletonRagdoll {
                     self.just_launched = true;
                 }
             } else if !self.grab_locked_by_server {
-                self.release_grab();
+                self.release_grab(None);
+            } else {
+                self.grab_orphan_s += dt;
+                if self.grab_orphan_s > 0.35 {
+                    self.release_grab(None);
+                }
             }
         }
         if self.grab_owner.is_none()
-            && self.landing_target.is_none()
+            && self.pending_landing.is_none()
             && self.post_land_cooldown_s <= 0.0
         {
             let com = self.com;
@@ -1727,6 +1939,12 @@ impl SkeletonRagdoll {
                 if v.remaining_s <= 0.0 {
                     continue;
                 }
+                if self
+                    .last_released_owner
+                    .is_some_and(|(rel, _)| rel == owner || v.matches_grab_owner(rel))
+                {
+                    continue;
+                }
                 let d_xz = (com.x - v.origin[0]).hypot(com.z - v.origin[2]);
                 let capture_r = v.radius + self.bound_radius * 0.65;
                 if d_xz.is_finite() && d_xz <= capture_r && best.is_none_or(|b| d_xz < b.1) {
@@ -1735,7 +1953,10 @@ impl SkeletonRagdoll {
             }
             if let Some((idx, _, owner)) = best {
                 self.grab_owner = Some(owner);
+                self.grab_orphan_s = 0.0;
                 self.was_vortex_carried = true;
+                self.last_vortex_origin = Some(Vec3::from(vortices[idx].origin));
+                self.last_vortex_skill_id = vortices[idx].skill_id;
                 active_grab_vortex_idx = Some(idx);
                 self.airborne = true;
                 if self.sleeping {
@@ -1817,6 +2038,7 @@ impl SkeletonRagdoll {
         config: &PhysicsConfig,
     ) {
         let damp = config.air_damping.powf(dt * 60.0);
+        let air_drag_ff = (-60.0 * config.air_damping.ln()).clamp(0.0, 2.0);
         let mut accel = Vec3::new(0.0, config.gravity, 0.0);
         let mut torque = Vec3::ZERO;
         let mut in_vortex = false;
@@ -1831,6 +2053,7 @@ impl SkeletonRagdoll {
                 self.vel,
                 v,
                 config.impulse_scale,
+                air_drag_ff,
                 self.age_s,
                 self.vortex_phase,
                 self.bound_radius,
@@ -1838,6 +2061,8 @@ impl SkeletonRagdoll {
             );
             if captured {
                 in_vortex = true;
+                self.last_vortex_origin = Some(Vec3::from(v.origin));
+                self.last_vortex_skill_id = v.skill_id;
                 if v.upward_lift > 1.0 {
                     vortex_lifting = true;
                 }
@@ -1855,6 +2080,7 @@ impl SkeletonRagdoll {
                     self.vel,
                     v,
                     config.impulse_scale,
+                    air_drag_ff,
                     self.age_s,
                     self.vortex_phase,
                     self.bound_radius,
@@ -1975,41 +2201,103 @@ impl SkeletonRagdoll {
                 let vn = self.vel.dot(n);
                 if vn < 0.0 && (!vortex_lifting || vn < -1.5) {
                     let vt = self.vel - n * vn;
-                    let bounce = if -vn > 1.6 {
+                    let speed_t = vt.length();
+                    let bounce = if -vn > 2.0 {
                         -vn * config.ground_restitution
                     } else {
                         0.0
                     };
-                    // Time-step-invariant Coulomb-like sliding friction so blasted corpses visibly skid & roll.
-                    let fric = (-config.ground_friction * 9.0 * dt).exp().clamp(0.0, 1.0);
-                    self.vel = vt * fric + n * bounce;
-                    let ang_fric = (-config.ground_friction * 7.5 * dt).exp().clamp(0.0, 1.0);
+                    // Smooth Coulomb kinetic ground friction + light drag so corpses bounce
+                    // naturally once and visibly slide/skitter across the floor before stopping.
+                    let new_vt = if speed_t > 1e-4 && speed_t.is_finite() {
+                        let dir_t = vt / speed_t;
+                        let mu = config.ground_friction;
+                        let g_mag = config.gravity.abs();
+                        let next_speed = if bounce > 0.0 {
+                            (speed_t - mu * (-vn) * 0.40).max(speed_t * 0.65)
+                        } else {
+                            let drag = (-0.65 * dt).exp();
+                            (speed_t * drag - mu * g_mag * dt).max(0.0)
+                        };
+                        dir_t * next_speed
+                    } else {
+                        Vec3::ZERO
+                    };
+                    self.vel = new_vt + n * bounce;
+                    let ang_fric = (-4.2 * dt).exp().clamp(0.0, 1.0);
                     self.ang_vel *= ang_fric;
                     // Roll torque from tangential ground sliding velocity.
-                    let roll = n.cross(vt) * 0.22;
-                    self.ang_vel += roll * (dt * 12.0);
-                    // Contact lever tipping torque so corpses never balance vertically on feet/head.
-                    if contact_count > 0 {
+                    let roll = n.cross(new_vt) * 0.16;
+                    self.ang_vel += roll * (dt * 10.0);
+                    // Contact lever tipping torque when hitting on an edge/limb.
+                    if contact_count > 0 && bounce > 0.0 {
                         let contact_pt = contact_sum / (contact_count as f32);
                         let lever = contact_pt - self.com;
-                        let tip = lever.cross(n * (-vn).min(12.0)) * 0.35;
+                        let tip = lever.cross(n * (-vn).min(12.0)) * 0.30;
                         self.ang_vel += tip * dt * 8.0;
                     }
                 }
-                // Gentle gravity-settling torque when grounded so corpses lie flat horizontally at rest.
-                if !in_vortex && self.vel.y.abs() < 2.0 {
-                    let world_spine = self.rot * self.local_spine_axis;
-                    if world_spine.y.abs() > 0.22 {
-                        let mut tip_axis = world_spine.cross(Vec3::Y);
-                        if tip_axis.length_squared() < 1e-3 {
-                            let (s, c) = self.vortex_phase.sin_cos();
-                            tip_axis = Vec3::new(c, 0.0, s);
+            }
+        }
+        // Smooth physical righting/flattening torque whenever near or on the ground so corpses
+        // tumble naturally onto their backs/fronts/sides and NEVER freeze upside-down on heads.
+        let clearance_now = if max_pen > 0.0 {
+            0.0
+        } else {
+            self.min_body_clearance(terrain)
+        };
+        if !in_vortex && !self.just_launched && clearance_now <= 0.55 && self.vel.y.abs() < 4.0 {
+            if self.started_prone {
+                let world_up = self.rot * Vec3::Y;
+                if world_up.y < 0.92 {
+                    let cross = world_up.cross(Vec3::Y);
+                    let right_axis = if cross.length_squared() > 1e-4 && cross.is_finite() {
+                        cross.normalize()
+                    } else {
+                        let world_spine = self.rot * self.local_spine_axis;
+                        let spine_horiz = Vec3::new(world_spine.x, 0.0, world_spine.z);
+                        if spine_horiz.length_squared() > 1e-4 && spine_horiz.is_finite() {
+                            spine_horiz.normalize()
                         } else {
-                            tip_axis = tip_axis.normalize();
+                            Vec3::X
                         }
-                        let sign = if world_spine.y >= 0.0 { 1.0 } else { -1.0 };
-                        self.ang_vel += tip_axis * (sign * world_spine.y.abs() * 14.0 * dt);
+                    };
+                    let tilt_angle = world_up.y.clamp(-1.0, 1.0).acos();
+                    let target_rate = (tilt_angle * 9.0).clamp(1.6, 8.0);
+                    let cur_rate = self.ang_vel.dot(right_axis);
+                    self.ang_vel += right_axis * ((target_rate - cur_rate) * (14.0 * dt).min(1.0));
+                }
+            } else {
+                let world_spine = self.rot * self.local_spine_axis;
+                if world_spine.y.abs() > 0.14 {
+                    let horiz = Vec3::new(world_spine.x, 0.0, world_spine.z);
+                    let s_horiz = if horiz.length_squared() > 1e-4 && horiz.is_finite() {
+                        horiz.normalize()
+                    } else {
+                        let (s, c) = self.vortex_phase.sin_cos();
+                        Vec3::new(c, 0.0, s)
+                    };
+                    // `world_spine x s_horiz` rotates `world_spine` strictly downward toward horizontal
+                    // for both upright (`y > 0`) and upside-down (`y < 0`) orientations.
+                    let flat_axis = world_spine.cross(s_horiz).normalize_or_zero();
+                    if flat_axis.length_squared() > 0.5 {
+                        let tilt_angle = world_spine.y.abs().clamp(0.0, 1.0).asin();
+                        let target_rate = (tilt_angle * 8.5).clamp(1.2, 6.5);
+                        let cur_rate = self.ang_vel.dot(flat_axis);
+                        self.ang_vel += flat_axis * ((target_rate - cur_rate) * (12.0 * dt).min(1.0));
                     }
+                }
+            }
+        }
+        // Gently relax articulated limb joints toward their flat rest pose when settled near the
+        // floor so bent legs and arms settle onto the ground instead of freezing sticking up.
+        if !in_vortex && !self.just_launched && clearance_now <= 0.45 && self.vel.length() < 4.0 {
+            let relax_alpha = (5.5 * dt).min(1.0);
+            let ang_damp = (-6.0 * dt).exp();
+            for b in &mut self.bones {
+                if let Some(j) = &mut b.joint {
+                    j.flex_rot = j.flex_rot.slerp(Quat::IDENTITY, relax_alpha).normalize();
+                    j.ang_vel *= ang_damp;
                 }
             }
         }
@@ -2043,7 +2331,7 @@ impl SkeletonRagdoll {
             }
         }
 
-        // Sleep check (only when not captured by an active vortex or converging to a server landing).
+        // Sleep check (only when grounded, lying flat horizontally, not in a vortex, and no pending snap).
         let limb_energy: f32 = self
             .bones
             .iter()
@@ -2051,17 +2339,24 @@ impl SkeletonRagdoll {
             .sum();
         let energy =
             0.5 * self.vel.length_squared() + 0.25 * self.ang_vel.length_squared() + 0.02 * limb_energy;
-        let grounded_near_floor = max_pen > 0.0 || self.min_body_clearance(terrain) < 0.35;
+        let grounded_near_floor = max_pen > 0.0 || clearance_now < 0.35;
+        let lying_flat = if self.started_prone {
+            (self.rot * Vec3::Y).y >= 0.85
+        } else {
+            (self.rot * self.local_spine_axis).y.abs() <= 0.25
+        };
         if !in_vortex
             && self.grab_owner.is_none()
             && grounded_near_floor
-            && self.landing_target.is_none()
+            && lying_flat
+            && self.pending_landing.is_none()
             && energy < config.sleep_energy_threshold
         {
             self.low_energy_time += dt;
             if self.low_energy_time >= config.sleep_delay_s {
                 self.sleeping = true;
                 self.airborne = false;
+                self.locally_launched_or_released = false;
                 self.vel = Vec3::ZERO;
                 self.ang_vel = Vec3::ZERO;
                 for b in &mut self.bones {
@@ -2136,30 +2431,6 @@ impl SkeletonRagdoll {
         terrain: &dyn TerrainQuery,
         vortices: &[VortexField],
     ) {
-        // Smoothly converge onto the server's authoritative landing coordinates (100% bone-length preserving).
-        if let Some([tx, tz]) = self.landing_target {
-            let alpha = (1.0 - (-12.0 * dt).exp()).clamp(0.0, 1.0);
-            let dx = tx - self.com.x;
-            let dz = tz - self.com.z;
-            let dist_xz = dx.hypot(dz);
-            self.com.x += dx * alpha;
-            self.com.z += dz * alpha;
-            let target_floor = terrain.ground_y(tx, tz) + self.core_radius;
-            if self.com.y > target_floor {
-                self.com.y += (target_floor - self.com.y) * alpha;
-            }
-            self.vel *= (1.0 - 6.0 * dt).clamp(0.0, 1.0);
-            self.ang_vel *= (1.0 - 6.0 * dt).clamp(0.0, 1.0);
-            self.airborne = false;
-            if dist_xz < 0.06 && self.vel.length() < 0.8 {
-                self.com.x = tx;
-                self.com.z = tz;
-                self.vel = Vec3::ZERO;
-                self.landing_target = None;
-            }
-            return;
-        }
-
         if self.grab_owner.is_some() {
             self.airborne = true;
             return;
@@ -2175,6 +2446,9 @@ impl SkeletonRagdoll {
             v.remaining_s > 0.0
                 && v.upward_lift > 1.0
                 && d_xz <= v.radius + self.bound_radius * 0.75
+                && self
+                    .last_released_owner
+                    .is_none_or(|(owner, _)| !v.matches_grab_owner(owner))
         });
         if vortex_lifting {
             self.airborne = true;
@@ -2182,10 +2456,46 @@ impl SkeletonRagdoll {
         }
         let clearance = self.min_body_clearance(terrain);
         let speed_h = self.vel.x.hypot(self.vel.z);
+        let still_sliding_or_airborne = clearance > 0.35 || speed_h > 1.2 || self.vel.y.abs() > 1.2;
+
         if clearance > 0.45 || self.vel.y > 1.8 {
             self.airborne = true;
-        } else if clearance <= 0.30 && self.vel.y.abs() < 1.2 && speed_h < 2.4 {
+        } else if !still_sliding_or_airborne {
             self.airborne = false;
+        }
+
+        // Never tractor-beam an airborne or actively sliding corpse! Let natural ballistic flight
+        // and ground slide finish first, then gently ease along the ground for small walkable-tile
+        // snaps (`<= 4.0` HD) or remote peer corpses that were not locally launched/released.
+        if self.airborne || still_sliding_or_airborne {
+            return;
+        }
+        if let Some([tx, tz]) = self.pending_landing {
+            let dx = tx - self.com.x;
+            let dz = tz - self.com.z;
+            let dist_xz = dx.hypot(dz);
+            if dist_xz <= 4.0 || !self.locally_launched_or_released {
+                let alpha = (1.0 - (-8.0 * dt).exp()).clamp(0.0, 1.0);
+                self.com.x += dx * alpha;
+                self.com.z += dz * alpha;
+                let floor_min_y = terrain.ground_y(self.com.x, self.com.z) + self.core_radius;
+                if self.com.y < floor_min_y {
+                    self.com.y = floor_min_y;
+                }
+                self.vel.x *= (1.0 - 8.0 * dt).clamp(0.0, 1.0);
+                self.vel.z *= (1.0 - 8.0 * dt).clamp(0.0, 1.0);
+                if dist_xz < 0.06 {
+                    self.com.x = tx;
+                    self.com.z = tz;
+                    self.vel = Vec3::ZERO;
+                    self.pending_landing = None;
+                    self.locally_launched_or_released = false;
+                }
+            } else {
+                // Stale distant server landing on a locally launched/released corpse: drop it
+                // rather than rubber-banding the corpse backward!
+                self.pending_landing = None;
+            }
         }
     }
 
@@ -2313,6 +2623,7 @@ fn eval_vortex_body_forces(
     vel: Vec3,
     v: &VortexField,
     impulse_scale: f32,
+    air_drag_ff: f32,
     age_s: f32,
     vortex_phase: f32,
     bound_radius: f32,
@@ -2404,9 +2715,9 @@ fn eval_vortex_body_forces(
         }
     };
 
-    // 1. Tangential orbital velocity tracking + gentle air-drag feedforward so steady-state
+    // 1. Tangential orbital velocity tracking + exact air-drag feedforward so steady-state
     //    angular velocity matches the target orbit speed accurately.
-    let a_tan = tangent * ((v_tan_target - v_tan) * k_tan + v_tan_target * 0.92);
+    let a_tan = tangent * ((v_tan_target - v_tan) * k_tan + v_tan_target * air_drag_ff);
 
     // 2. Exact centripetal compensation + radial spring confinement onto `r_orbit` so carried
     //    corpses circle cleanly without drifting outward or getting left behind on turns.
@@ -2415,7 +2726,7 @@ fn eval_vortex_body_forces(
     let a_rad = -radial * (centripetal + spring_in) - radial * (v_rad * k_damp);
 
     // 3. Funnel/caster travel feedforward so air damping never creates steady-state trail lag.
-    let a_carry = funnel_vel * 0.92;
+    let a_carry = funnel_vel * air_drag_ff;
 
     // 4. Vertical updraft holding grabbed corpses cleanly aloft inside the target band.
     let a_up = if v.upward_lift > 0.0 {
@@ -3047,7 +3358,7 @@ pub fn skill_physics_spec(skill_id: u32) -> Option<SkillPhysicsSpec> {
         64 => Some(RadialBlast { radius: 8.0, strength: 13.5, upward_lift: 6.5, at_caster: false }),
 
         // Necromancer: Corpse Explosion, Bone Spear, Poison Nova, Bone Spirit
-        74 => Some(RadialBlast { radius: 16.0, strength: 34.0, upward_lift: 18.0, at_caster: false }),
+        74 => Some(RadialBlast { radius: 18.0, strength: 38.0, upward_lift: 20.0, at_caster: false }),
         84 => Some(DirectionalBlast { radius: 7.0, strength: 12.0, upward_lift: 4.5 }),
         92 => Some(RadialBlast { radius: 10.0, strength: 13.0, upward_lift: 5.5, at_caster: true }),
         93 => Some(RadialBlast { radius: 6.5, strength: 17.0, upward_lift: 9.0, at_caster: false }),
@@ -3239,6 +3550,7 @@ pub struct PhysicsWorld {
     hero_vel: Vec3,
     last_cast_origin: Option<(Vec3, f32)>,
     plan_origin_hd: [f32; 2],
+    settled_corpses: Vec<(u32, f32, f32)>,
 }
 
 impl Default for PhysicsWorld {
@@ -3272,6 +3584,7 @@ impl PhysicsWorld {
             hero_vel: Vec3::ZERO,
             last_cast_origin: None,
             plan_origin_hd: [0.0, 0.0],
+            settled_corpses: Vec::new(),
         }
     }
 
@@ -3289,6 +3602,20 @@ impl PhysicsWorld {
             act_hd[0] - self.plan_origin_hd[0],
             act_hd[1] - self.plan_origin_hd[1],
         ]
+    }
+
+    /// Converts plan-HD ground coordinates `[x, z]` back into act-space HD coordinates.
+    pub fn plan_hd_to_act_hd(&self, plan_hd: [f32; 2]) -> [f32; 2] {
+        [
+            plan_hd[0] + self.plan_origin_hd[0],
+            plan_hd[1] + self.plan_origin_hd[1],
+        ]
+    }
+
+    /// Drains settled corpse resting positions `(corpse_id, act_subtile_x, act_subtile_y)` produced
+    /// during [`PhysicsWorld::step`] so the client can report them via C2S `0x04 RequestCorpseTransport`.
+    pub fn drain_settled_corpses(&mut self) -> Vec<(u32, f32, f32)> {
+        std::mem::take(&mut self.settled_corpses)
     }
 
     pub fn config(&self) -> &PhysicsConfig {
@@ -3317,6 +3644,7 @@ impl PhysicsWorld {
         self.hero_pos = None;
         self.hero_vel = Vec3::ZERO;
         self.last_cast_origin = None;
+        self.settled_corpses.clear();
     }
 
     /// Diagnostic snapshot of live body and force-field counts.
@@ -3955,7 +4283,7 @@ impl PhysicsWorld {
         let prop_scale = self.config.prop_reaction_scale;
         for imp in &mut self.impulses {
             for ragdoll in self.ragdolls.values_mut() {
-                if ragdoll.landing_target.is_none() {
+                if ragdoll.pending_landing.is_none() {
                     ragdoll.apply_impulse(imp, scale * dt * 10.0, dt);
                 }
             }
@@ -3984,9 +4312,18 @@ impl PhysicsWorld {
 
         let hero_push = self.hero_pos.map(|p| (p, self.hero_vel));
 
-        // Step ragdolls.
-        for ragdoll in self.ragdolls.values_mut() {
+        // Step ragdolls and collect resting-spot landing reports for blasted/released corpses.
+        let plan_origin = self.plan_origin_hd;
+        for (&unit_id, ragdoll) in self.ragdolls.iter_mut() {
             ragdoll.step(dt, terrain, &self.vortices, hero_push, &self.config);
+            if let Some([px, pz]) = ragdoll.take_settled_report(terrain) {
+                let corpse_id = (unit_id & 0xFFFF_FFFF) as u32;
+                let act_subtile_x = (px + plan_origin[0]) * 0.5;
+                let act_subtile_y = (pz + plan_origin[1]) * 0.5;
+                if corpse_id != 0 && act_subtile_x.is_finite() && act_subtile_y.is_finite() {
+                    self.settled_corpses.push((corpse_id, act_subtile_x, act_subtile_y));
+                }
+            }
         }
 
         // Step living hit-lean recoils and prune settled ones.
@@ -4054,6 +4391,17 @@ impl PhysicsWorld {
         let frame = self.frame_index;
         if let Some(existing) = self.ragdolls.get_mut(&unit_id) {
             existing.last_seen_frame = frame;
+            // When server `0x69` updates the corpse's authoritative tile, refresh `server_anchor`
+            // so `max_corpse_drift_hd` never pulls the corpse back to an older spawn tile on a 2nd Tornado.
+            let prev_u = existing.last_sampled_unit_pos;
+            if unit_pos[0].is_finite()
+                && unit_pos[2].is_finite()
+                && (unit_pos[0] - prev_u[0]).hypot(unit_pos[2] - prev_u[2]) > 0.25
+            {
+                existing.last_sampled_unit_pos = unit_pos;
+                existing.server_anchor.x = unit_pos[0];
+                existing.server_anchor.z = unit_pos[2];
+            }
             return existing.build_pose(skeleton, actor_world);
         }
 
@@ -4407,12 +4755,20 @@ impl PhysicsWorld {
     }
 
     /// Releases any active exclusive [`GrabOwner`] lock on `corpse_id` (e.g. S2C `0xEC` `0x04`
-    /// `GrabRelease`) so the corpse flings out tangentially and falls under gravity.
+    /// `GrabRelease`) so the corpse flings out tangentially in a spiral arc and lands naturally.
     pub fn release_corpse_grab(&mut self, corpse_id: u64) -> bool {
         let frame = self.frame_index;
+        let find_origin = |owner: Option<GrabOwner>, vortices: &[VortexField]| -> Option<Vec3> {
+            let owner = owner?;
+            vortices
+                .iter()
+                .find(|v| v.matches_grab_owner(owner))
+                .map(|v| Vec3::from(v.origin))
+        };
         if let Some(r) = self.ragdolls.get_mut(&corpse_id) {
             let had = r.grab_owner.is_some();
-            r.release_grab();
+            let origin = find_origin(r.grab_owner, &self.vortices);
+            r.release_grab(origin);
             r.last_seen_frame = frame;
             return had;
         }
@@ -4423,7 +4779,8 @@ impl PhysicsWorld {
                     if r.grab_owner.is_some() {
                         matched = true;
                     }
-                    r.release_grab();
+                    let origin = find_origin(r.grab_owner, &self.vortices);
+                    r.release_grab(origin);
                     r.last_seen_frame = frame;
                 }
             }
@@ -4861,7 +5218,7 @@ mod tests {
     }
 
     #[test]
-    fn airborne_corpse_tracking_and_server_landing_convergence() {
+    fn airborne_corpse_tracking_and_server_landing_never_tractor_beams_midair() {
         let (skel, rest_pose) = make_humanoid_skeleton();
         let anchor = [0.0, 0.0, 0.0];
         let actor_world = translated_world(anchor);
@@ -4874,35 +5231,60 @@ mod tests {
         // Immediately after a strong killing-blow launch, corpse is airborne (untargetable).
         assert!(world.is_corpse_airborne(99), "launched corpse must report airborne");
 
-        // Step a few frames mid-flight while still airborne, then receive authoritative server landing.
+        // Step a few frames mid-flight while still airborne, then receive an early/backward
+        // server landing notice: must NEVER tractor-beam backward or kill velocity mid-air!
         for _ in 0..8 {
             world.step(1.0 / 60.0, &terrain);
         }
         assert!(world.is_corpse_airborne(99));
+        let pre_x = world.ragdoll(99).unwrap().center_of_mass().x;
+        let pre_vx = world.ragdoll(99).unwrap().velocity().x;
+        assert!(pre_vx > 6.0, "corpse should still be flying forward (+X): vx={pre_vx}");
 
-        let landing_x = 12.5;
-        let landing_z = -4.25;
-        assert!(world.apply_server_corpse_landing(99, landing_x, landing_z));
+        // Server sends an early landing behind the flying corpse at (-2.0, 0.0).
+        assert!(world.apply_server_corpse_landing(99, -2.0, 0.0));
         assert!(
-            !world.is_corpse_airborne(99),
-            "server corpse landing must mark corpse grounded/targetable immediately"
+            world.is_corpse_airborne(99),
+            "early server landing while airborne must not slam corpse to ground mid-flight"
         );
-        let updated_anchor = world.ragdoll(99).unwrap().server_anchor();
-        assert!((updated_anchor.x - landing_x).abs() < 1e-4);
-        assert!((updated_anchor.z - landing_z).abs() < 1e-4);
+        for _ in 0..10 {
+            world.step(1.0 / 60.0, &terrain);
+        }
+        let mid_com = world.ragdoll(99).unwrap().center_of_mass();
+        assert!(
+            mid_com.x > pre_x + 1.0,
+            "corpse must continue natural forward arc without mid-air tractor-beam (pre_x={pre_x:.2}, mid_x={:.2})",
+            mid_com.x
+        );
 
-        // Converge smoothly over ~0.6s and verify bone lengths stay intact and COM lands on target.
-        for _ in 0..45 {
+        // Let the natural arc + ground slide finish completely.
+        for _ in 0..240 {
+            world.step(1.0 / 60.0, &terrain);
+        }
+        let stopped = world.ragdoll(99).unwrap().center_of_mass();
+        assert!(!world.is_corpse_airborne(99));
+        assert!(stopped.x > pre_x + 3.0, "stale distant server landing must not pull corpse backward");
+
+        // Now send a nearby walkable-tile snap landing (`<= 4.0` HD): corpse gently eases along
+        // the ground onto the exact authoritative tile while keeping bone lengths intact.
+        let snap_x = stopped.x + 1.75;
+        let snap_z = stopped.z - 1.25;
+        assert!(world.apply_server_corpse_landing(99, snap_x, snap_z));
+        let updated_anchor = world.ragdoll(99).unwrap().server_anchor();
+        assert!((updated_anchor.x - snap_x).abs() < 1e-4);
+        assert!((updated_anchor.z - snap_z).abs() < 1e-4);
+
+        for _ in 0..60 {
             world.step(1.0 / 60.0, &terrain);
             assert!(
                 world.ragdoll(99).unwrap().max_bone_length_error() < 0.08,
-                "server landing convergence must preserve bone lengths"
+                "ground snap easing must preserve bone lengths"
             );
         }
         let landed_com = world.ragdoll(99).unwrap().center_of_mass();
         assert!(
-            (landed_com.x - landing_x).abs() < 0.15 && (landed_com.z - landing_z).abs() < 0.15,
-            "corpse COM should converge onto authoritative landing ({landing_x}, {landing_z}), got ({}, {})",
+            (landed_com.x - snap_x).abs() < 0.15 && (landed_com.z - snap_z).abs() < 0.15,
+            "grounded corpse should ease cleanly onto nearby walkable snap ({snap_x}, {snap_z}), got ({}, {})",
             landed_com.x,
             landed_com.z
         );
@@ -5727,25 +6109,35 @@ mod tests {
             assert!(world.is_corpse_airborne(301));
         }
 
-        // 2. Server 0xEC CorpseLand releases GrabOwner, settles smoothly onto (target_x, target_y),
-        //    and clears airborne so corpse remains visible & clickable on the ground!
-        assert!(world.apply_server_corpse_landing(301, 28.5, 24.0));
+        // 2. Server 0xEC GrabRelease releases GrabOwner cleanly; corpse spirals out, slides to rest,
+        //    emits its settled resting coordinates, and eases onto server walkable-tile CorpseLand!
+        assert!(world.release_corpse_grab(301));
         assert_eq!(world.ragdoll(301).unwrap().grab_owner(), None);
-        assert!(!world.is_corpse_airborne(301));
-
         world.sync_active_missile_vortices_with_caster(&[], dt);
-        for _ in 0..90 {
+        let mut reported = Vec::new();
+        for _ in 0..240 {
+            world.step(dt, &terrain);
+            assert!(world.ragdoll(301).unwrap().max_bone_strain_ratio() < 0.005);
+            reported.extend(world.drain_settled_corpses());
+        }
+        assert_eq!(reported.len(), 1, "settled corpse after GrabRelease must emit resting report");
+        assert_eq!(reported[0].0, 301);
+        let rest_com = world.ragdoll(301).unwrap().center_of_mass();
+        let snap_x = rest_com.x + 1.25;
+        let snap_z = rest_com.z - 0.75;
+        assert!(world.apply_server_corpse_landing(301, snap_x, snap_z));
+        for _ in 0..60 {
             world.step(dt, &terrain);
             assert!(world.ragdoll(301).unwrap().max_bone_strain_ratio() < 0.005);
         }
         let landed = world.ragdoll(301).expect("corpse must remain visible after CorpseLand");
-        assert!((landed.center_of_mass().x - 28.5).abs() < 0.25);
-        assert!((landed.center_of_mass().z - 24.0).abs() < 0.25);
+        assert!((landed.center_of_mass().x - snap_x).abs() < 0.25);
+        assert!((landed.center_of_mass().z - snap_z).abs() < 0.25);
         assert!(!world.is_corpse_airborne(301));
 
         // 3. Server 0xEC CorpseLaunch triggers radial blast launch and marks airborne, then
         //    touch_and_is_sleeping retains the settled corpse even past 30 seconds!
-        assert!(world.apply_server_corpse_launch(301, 26.5, 24.0, 74));
+        assert!(world.apply_server_corpse_launch(301, snap_x - 2.0, snap_z, 74));
         assert!(world.is_corpse_airborne(301));
         for _ in 0..260 {
             world.step(dt, &terrain);
@@ -5763,5 +6155,495 @@ mod tests {
             "settled corpse rendered every frame must never be pruned by GC"
         );
         assert!(world.ragdoll_visual_pos(301).is_some());
+    }
+
+    #[test]
+    fn corpse_explosion_far_ballistic_arc_visible_ground_slide_and_settled_report() {
+        let (skel, rest_pose) = make_articulated_rogue_skeleton();
+        let terrain = FlatTerrain { floor_y: 0.0 };
+        let dt = 1.0 / 60.0;
+        let mut world = PhysicsWorld::default();
+        world.set_plan_origin_hd([200.0, 300.0]);
+
+        // Place a resting corpse 4.5 HD east of the Corpse Explosion epicenter.
+        let epicenter = [50.0f32, 0.0, 50.0];
+        let corpse_pos = [54.5f32, 0.0, 50.0];
+        let _ = world.sample_corpse_ragdoll(
+            401,
+            &skel,
+            &rest_pose,
+            &translated_world(corpse_pos),
+            corpse_pos,
+            0.0,
+            true,
+        );
+        assert!(world.ragdoll(401).unwrap().is_sleeping());
+        let start_com = world.ragdoll(401).unwrap().center_of_mass();
+
+        // Trigger Corpse Explosion (74) at epicenter with 0 delay (detonation frame).
+        world.emit_skill_cast_with_delay(74, [46.0, 0.0, 50.0], epicenter, Some(1), Some(0.0));
+        assert!(world.is_corpse_airborne(401));
+
+        let mut peak_y = start_com.y;
+        let mut first_touchdown_x: Option<f32> = None;
+        let mut was_above_arc = false;
+        let mut settled_reports = Vec::new();
+
+        for _ in 0..260 {
+            world.step(dt, &terrain);
+            let r = world.ragdoll(401).unwrap();
+            let com = r.center_of_mass();
+            peak_y = peak_y.max(com.y);
+            if com.y > 2.4 {
+                was_above_arc = true;
+            }
+            if was_above_arc && first_touchdown_x.is_none() && r.min_body_clearance(&terrain) <= 0.15 {
+                first_touchdown_x = Some(com.x);
+            }
+            settled_reports.extend(world.drain_settled_corpses());
+        }
+
+        let final_r = world.ragdoll(401).unwrap();
+        let final_com = final_r.center_of_mass();
+        let total_dist = (final_com.x - start_com.x).hypot(final_com.z - start_com.z);
+        let touch_x = first_touchdown_x.expect("corpse must arc cleanly above ground and touch down");
+        let slide_dist = final_com.x - touch_x;
+
+        assert!(
+            peak_y > 3.5,
+            "Corpse Explosion must launch corpse into a clear ballistic arc (peak_y={peak_y:.2})"
+        );
+        assert!(
+            total_dist >= 18.0 && total_dist <= 40.0,
+            "Corpse Explosion must carry corpse far outward (~18..32 HD), got {total_dist:.2} HD"
+        );
+        assert!(
+            slide_dist >= 3.0,
+            "Corpse must visibly bounce/slide >= 3 HD across the floor after touchdown, got {slide_dist:.2} HD"
+        );
+        assert!(final_r.is_sleeping(), "corpse must settle cleanly to sleep");
+        assert!(
+            final_r.world_spine_verticality() <= 0.25,
+            "resting corpse must lie flat on the floor (verticality={:.3})",
+            final_r.world_spine_verticality()
+        );
+        assert_eq!(settled_reports.len(), 1, "must emit exactly one settled resting-spot report");
+        let (cid, ax, ay) = settled_reports[0];
+        assert_eq!(cid, 401);
+        assert!((ax - (final_com.x + 200.0) * 0.5).abs() < 0.5);
+        assert!((ay - (final_com.z + 300.0) * 0.5).abs() < 0.5);
+    }
+
+    #[test]
+    fn tornado_and_hurricane_release_preserves_tangent_spirals_out_slides_and_reports() {
+        let (skel, rest_pose) = make_articulated_rogue_skeleton();
+        let terrain = FlatTerrain { floor_y: 0.0 };
+        let dt = 1.0 / 60.0;
+        let mut world = PhysicsWorld::default();
+
+        // Spawn 4 corpses around a Hurricane (250) and 2 corpses near a Tornado (245).
+        let hurr_center = [40.0f32, 0.0, 40.0];
+        for i in 0..4u64 {
+            let ang = (i as f32) * std::f32::consts::FRAC_PI_2;
+            let p = [hurr_center[0] + ang.cos() * 7.0, 0.0, hurr_center[2] + ang.sin() * 7.0];
+            let _ = world.sample_corpse_ragdoll(600 + i, &skel, &rest_pose, &translated_world(p), p, 0.0, true);
+        }
+        let torn_center = [120.0f32, 0.0, 40.0];
+        for i in 0..2u64 {
+            let p = [torn_center[0] + (i as f32) * 1.5, 0.0, torn_center[2] + 1.2];
+            let _ = world.sample_corpse_ragdoll(700 + i, &skel, &rest_pose, &translated_world(p), p, 0.0, true);
+        }
+
+        // Spin Hurricane and moving Tornado for 1.0 s so corpses reach steady orbital speed.
+        let mut last_tx = torn_center[0];
+        for step in 0..60 {
+            let tx = torn_center[0] + (step as f32) * dt * 12.0;
+            last_tx = tx;
+            world.sync_active_sustained_vortices(&[(10, 250, hurr_center)]);
+            world.sync_active_missile_vortices_with_caster(&[(901, 10, 245, [tx, 0.0, torn_center[2]])], dt);
+            world.step(dt, &terrain);
+        }
+
+        // Snapshot pre-release orbital velocities & radial distances for all 6 corpses.
+        let mut pre_release: HashMap<u64, (Vec3, Vec3)> = HashMap::new();
+        for id in [600u64, 601, 602, 603, 700, 701] {
+            let r = world.ragdoll(id).unwrap();
+            assert!(r.grab_owner().is_some(), "corpse {id} must be actively grabbed");
+            pre_release.insert(id, (r.center_of_mass(), r.velocity()));
+        }
+
+        // Release via S2C 0x04 GrabRelease on Hurricane corpses and vortex expiry on Tornado corpses!
+        for id in [600u64, 601, 602, 603] {
+            assert!(world.release_corpse_grab(id));
+        }
+        world.sync_active_sustained_vortices(&[]);
+        world.sync_active_missile_vortices_with_caster(&[], dt);
+        world.step(dt, &terrain);
+
+        // Immediately after release: tangential velocity is preserved AND outward radial fan is added!
+        for id in [600u64, 601, 602, 603] {
+            let r = world.ragdoll(id).unwrap();
+            let (pre_com, pre_vel) = pre_release[&id];
+            let pre_h = Vec3::new(pre_vel.x, 0.0, pre_vel.z);
+            let post_h = Vec3::new(r.velocity().x, 0.0, r.velocity().z);
+            assert!(
+                post_h.length() > 8.0,
+                "Hurricane release must preserve tangential speed for corpse {id} (got {:.2})",
+                post_h.length()
+            );
+            assert!(
+                post_h.normalize().dot(pre_h.normalize()) > 0.6,
+                "Hurricane release must preserve tangential orbital direction for corpse {id}"
+            );
+            let radial = Vec3::new(pre_com.x - hurr_center[0], 0.0, pre_com.z - hurr_center[2]).normalize();
+            assert!(
+                post_h.dot(radial) > 1.5,
+                "Hurricane release must impart outward radial fan for spiral scatter (corpse {id}, v_rad={:.2})",
+                post_h.dot(radial)
+            );
+        }
+
+        // Step until all 6 corpses arc down, slide along ground, flatten, and report resting spots.
+        let mut touchdown_xz: HashMap<u64, [f32; 2]> = HashMap::new();
+        let mut reports = Vec::new();
+        for _ in 0..300 {
+            world.step(dt, &terrain);
+            for id in [600u64, 601, 602, 603, 700, 701] {
+                let r = world.ragdoll(id).unwrap();
+                if !touchdown_xz.contains_key(&id) && r.min_body_clearance(&terrain) <= 0.15 {
+                    let c = r.center_of_mass();
+                    touchdown_xz.insert(id, [c.x, c.z]);
+                }
+            }
+            reports.extend(world.drain_settled_corpses());
+        }
+
+        let mut reported_ids: HashSet<u32> = HashSet::new();
+        for (cid, _, _) in &reports {
+            reported_ids.insert(*cid);
+        }
+        for id in [600u64, 601, 602, 603, 700, 701] {
+            let r = world.ragdoll(id).unwrap();
+            assert!(r.is_sleeping(), "corpse {id} must settle cleanly to sleep");
+            assert!(!world.is_corpse_airborne(id));
+            assert!(
+                r.world_spine_verticality() <= 0.25,
+                "corpse {id} must settle flat on floor (verticality={:.3})",
+                r.world_spine_verticality()
+            );
+            let td = touchdown_xz.get(&id).expect("corpse must touch down");
+            let end = r.center_of_mass();
+            let slide = (end.x - td[0]).hypot(end.z - td[1]);
+            assert!(
+                slide >= 2.0,
+                "vortex-released corpse {id} must visibly slide along floor after touchdown (slide={slide:.2})"
+            );
+            assert!(
+                reported_ids.contains(&(id as u32)),
+                "vortex-released corpse {id} must emit settled resting-spot report"
+            );
+            // Verify Hurricane corpses fanned outward well beyond their orbit radius.
+            if id < 700 {
+                let dist_from_center = (end.x - hurr_center[0]).hypot(end.z - hurr_center[2]);
+                assert!(
+                    dist_from_center > 11.0,
+                    "Hurricane spiral scatter must carry corpse {id} outward (r={dist_from_center:.2})"
+                );
+            } else {
+                let dist_from_stop = (end.x - last_tx).hypot(end.z - torn_center[2]);
+                assert!(
+                    dist_from_stop > 4.0,
+                    "Tornado spiral scatter must carry corpse {id} outward from stop point (d={dist_from_stop:.2})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn upside_down_corpse_flattens_horizontally_on_ground_before_sleeping() {
+        let (skel, rest_pose) = make_articulated_rogue_skeleton();
+        let terrain = FlatTerrain { floor_y: 0.0 };
+        let dt = 1.0 / 60.0;
+        let cfg = PhysicsConfig::default();
+
+        let anchor = [15.0, 0.0, 15.0];
+        let mut ragdoll = SkeletonRagdoll::from_death_pose(
+            &skel,
+            &rest_pose.world,
+            &translated_world(anchor),
+            Vec3::X,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        // Flip the corpse completely upside-down (head pointing straight down, legs sticking
+        // straight up into the sky) with zero angular velocity right above the ground!
+        ragdoll.rot = Quat::from_rotation_x(std::f32::consts::PI);
+        ragdoll.vel = Vec3::ZERO;
+        ragdoll.ang_vel = Vec3::ZERO;
+        ragdoll.update_fk();
+        assert!(
+            ragdoll.world_spine_verticality() > 0.95,
+            "test setup must start strictly upside-down"
+        );
+
+        for _ in 0..240 {
+            ragdoll.step(dt, &terrain, &[], None, &cfg);
+            if ragdoll.is_sleeping() {
+                assert!(
+                    ragdoll.world_spine_verticality() <= 0.25,
+                    "ragdoll must NEVER sleep vertically/upside-down (verticality={:.3})",
+                    ragdoll.world_spine_verticality()
+                );
+            }
+        }
+        assert!(ragdoll.is_sleeping(), "upside-down corpse must tumble flat and settle to sleep");
+        assert!(
+            ragdoll.world_spine_verticality() <= 0.25,
+            "final resting corpse must lie flat horizontally (verticality={:.3})",
+            ragdoll.world_spine_verticality()
+        );
+    }
+
+    #[test]
+    fn second_tornado_and_second_corpse_explosion_operate_from_new_resting_spot_without_snapback() {
+        let (skel, rest_pose) = make_articulated_rogue_skeleton();
+        let terrain = FlatTerrain { floor_y: 0.0 };
+        let dt = 1.0 / 60.0;
+        let mut world = PhysicsWorld::default();
+
+        let spawn = [10.0f32, 0.0, 10.0];
+        let _ = world.sample_corpse_ragdoll(801, &skel, &rest_pose, &translated_world(spawn), spawn, 0.0, true);
+
+        // 1. First Tornado carries corpse 801 far east (+X) from x=10 -> x~45 and releases it!
+        for step in 0..120 {
+            let tx = 10.0 + (step as f32) * dt * 18.0;
+            world.sync_active_missile_vortices_with_caster(&[(1001, 1, 245, [tx, 0.0, 10.0])], dt);
+            world.step(dt, &terrain);
+        }
+        world.sync_active_missile_vortices_with_caster(&[], dt);
+        for _ in 0..240 {
+            world.step(dt, &terrain);
+        }
+        let _ = world.drain_settled_corpses();
+        let rest1 = world.ragdoll(801).unwrap().center_of_mass();
+        assert!(rest1.x > 40.0, "1st Tornado should carry corpse far east (x={:.2})", rest1.x);
+        assert!(world.ragdoll(801).unwrap().is_sleeping());
+
+        // Simulate server 0x69 + CorpseLand updating corpse 801's authoritative position to rest1.
+        assert!(world.apply_server_corpse_landing(801, rest1.x, rest1.z));
+        let rest1_arr = [rest1.x, 0.0, rest1.z];
+        let _ = world.sample_corpse_ragdoll(801, &skel, &rest_pose, &translated_world(rest1_arr), rest1_arr, 0.0, true);
+        for _ in 0..40 {
+            world.step(dt, &terrain);
+        }
+
+        // 2. Second Tornado sweeps from rest1 even further east (+X by another ~40 HD -> x > 80)!
+        //    Original spawn was x=10 (dist > 70 > 64), so if server_anchor had stayed stale at 10,
+        //    max_corpse_drift_hd would snap it backward!
+        for step in 0..120 {
+            let tx = rest1.x + (step as f32) * dt * 18.0;
+            world.sync_active_missile_vortices_with_caster(&[(1002, 1, 245, [tx, 0.0, rest1.z])], dt);
+            world.step(dt, &terrain);
+        }
+        world.sync_active_missile_vortices_with_caster(&[], dt);
+        for _ in 0..240 {
+            world.step(dt, &terrain);
+        }
+        let rest2 = world.ragdoll(801).unwrap().center_of_mass();
+        assert!(
+            rest2.x > rest1.x + 25.0,
+            "2nd Tornado must carry corpse further east with ZERO snap-back to spawn x=10 (rest1={:.2}, rest2={:.2})",
+            rest1.x,
+            rest2.x
+        );
+        assert!(world.ragdoll(801).unwrap().is_sleeping());
+
+        // 3. Chain Corpse Explosion right west of rest2 blasts corpse even further east!
+        let _ = world.drain_settled_corpses();
+        world.emit_skill_cast_with_delay(
+            74,
+            [rest2.x - 6.0, 0.0, rest2.z],
+            [rest2.x - 4.0, 0.0, rest2.z],
+            Some(2),
+            Some(0.0),
+        );
+        for _ in 0..260 {
+            world.step(dt, &terrain);
+        }
+        let rest3 = world.ragdoll(801).unwrap().center_of_mass();
+        let ce_reports = world.drain_settled_corpses();
+        assert!(
+            rest3.x > rest2.x + 18.0,
+            "2nd Corpse Explosion at rest2 must launch corpse cleanly outward (rest2={:.2}, rest3={:.2})",
+            rest2.x,
+            rest3.x
+        );
+        assert_eq!(ce_reports.len(), 1, "Chain CE resting spot must emit C2S 0x04 report");
+    }
+
+    #[test]
+    fn prone_corpse_flipped_upside_down_around_spine_rights_flat_before_sleeping() {
+        let (skel, rest_pose) = make_articulated_rogue_skeleton();
+        let terrain = FlatTerrain { floor_y: 0.0 };
+        let dt = 1.0 / 60.0;
+        let cfg = PhysicsConfig::default();
+
+        // Lay the skeleton prone horizontally along +Z (matching an already-dead `DD` corpse pose
+        // whose longest spine axis is horizontal and whose `Vec3::Y` is the flat back-up normal).
+        let prone_rot = Mat4::from_translation(Vec3::new(0.0, 0.35, 0.0))
+            * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        let prone_world: Vec<Matrix> = rest_pose
+            .world
+            .iter()
+            .map(|m| {
+                let prod = prone_rot * mat4_from_row(m);
+                row_from_mat4(prod)
+            })
+            .collect();
+
+        let anchor = [20.0, 0.0, 20.0];
+        let mut ragdoll = SkeletonRagdoll::from_death_pose(
+            &skel,
+            &prone_world,
+            &translated_world(anchor),
+            Vec3::X,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        assert!(
+            ragdoll.started_prone,
+            "horizontal DD corpse pose must be classified as started_prone (local_spine.y={:.3})",
+            ragdoll.local_spine_axis.y
+        );
+
+        // Flip the prone corpse 180 degrees around its horizontal spine axis so its spine stays
+        // horizontal (`world_spine_verticality() ~ 0`) while its body/legs point straight up
+        // (`world_up_y() ~ -1.0`).
+        let spine = ragdoll.local_spine_axis;
+        ragdoll.rot = Quat::from_axis_angle(spine, std::f32::consts::PI);
+        ragdoll.vel = Vec3::ZERO;
+        ragdoll.ang_vel = Vec3::ZERO;
+        for b in &mut ragdoll.bones {
+            if let Some(j) = &mut b.joint {
+                j.flex_rot = Quat::from_rotation_x(0.45);
+            }
+        }
+        ragdoll.update_fk();
+
+        assert!(
+            ragdoll.world_spine_verticality() < 0.05,
+            "flipped prone corpse keeps horizontal spine (verticality={:.3})",
+            ragdoll.world_spine_verticality()
+        );
+        assert!(
+            ragdoll.world_up_y() < -0.95,
+            "test setup must start strictly inverted around spine (world_up_y={:.3})",
+            ragdoll.world_up_y()
+        );
+
+        for _ in 0..240 {
+            ragdoll.step(dt, &terrain, &[], None, &cfg);
+            if ragdoll.is_sleeping() {
+                assert!(
+                    ragdoll.world_up_y() >= 0.85,
+                    "prone ragdoll must NEVER sleep inverted (world_up_y={:.3})",
+                    ragdoll.world_up_y()
+                );
+            }
+        }
+
+        assert!(
+            ragdoll.is_sleeping(),
+            "inverted prone corpse must roll over flat and settle to sleep (world_up_y={:.3})",
+            ragdoll.world_up_y()
+        );
+        assert!(
+            ragdoll.world_up_y() >= 0.85,
+            "settled prone corpse must rest right-side-up on its flat pose (world_up_y={:.3})",
+            ragdoll.world_up_y()
+        );
+        for b in &ragdoll.bones {
+            if let Some(j) = &b.joint {
+                let (_, angle) = quat_axis_angle(j.flex_rot);
+                assert!(
+                    angle < 0.15,
+                    "grounded limb flex must relax toward flat rest pose (angle={angle:.3} rad)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tight_tornado_pack_fans_out_across_quadrants_in_spiral_on_release() {
+        let (skel, rest_pose) = make_articulated_rogue_skeleton();
+        let terrain = FlatTerrain { floor_y: 0.0 };
+        let dt = 1.0 / 60.0;
+        let mut world = PhysicsWorld::default();
+
+        // Spawn 6 corpses tightly around the Tornado center so they bunch inside the narrow funnel
+        // (`d_xz < 3.0`) before release.
+        let center = [60.0f32, 0.0, 60.0];
+        let offsets = [
+            [0.2, 0.1],
+            [0.5, 0.3],
+            [0.9, 0.2],
+            [1.3, 0.6],
+            [1.7, 0.9],
+            [2.1, 1.1],
+        ];
+        for (i, [dx, dz]) in offsets.iter().enumerate() {
+            let p = [center[0] + dx, 0.0, center[2] + dz];
+            let _ = world.sample_corpse_ragdoll(
+                900 + i as u64,
+                &skel,
+                &rest_pose,
+                &translated_world(p),
+                p,
+                0.0,
+                true,
+            );
+        }
+
+        // Spin inside a stationary Tornado funnel for 0.6 s so all 6 are tightly captured.
+        for _ in 0..36 {
+            world.sync_active_missile_vortices_with_caster(&[(1201, 10, 245, center)], dt);
+            world.step(dt, &terrain);
+        }
+        // Release the Tornado and let all 6 corpses spiral out and settle.
+        world.sync_active_missile_vortices_with_caster(&[], dt);
+        for _ in 0..240 {
+            world.step(dt, &terrain);
+        }
+
+        let mut quadrants = [false; 4];
+        for i in 0..6u64 {
+            let r = world.ragdoll(900 + i).unwrap();
+            assert!(r.is_sleeping(), "corpse {} must settle cleanly to sleep", 900 + i);
+            let c = r.center_of_mass();
+            let dx = c.x - center[0];
+            let dz = c.z - center[2];
+            let dist = dx.hypot(dz);
+            assert!(
+                dist > 5.0,
+                "tight Tornado release must fling corpse {} outward in spiral (dist={dist:.2})",
+                900 + i
+            );
+            let q = match (dx >= 0.0, dz >= 0.0) {
+                (true, true) => 0,
+                (false, true) => 1,
+                (false, false) => 2,
+                (true, false) => 3,
+            };
+            quadrants[q] = true;
+        }
+        let spread_quadrants = quadrants.iter().filter(|&&hit| hit).count();
+        assert!(
+            spread_quadrants >= 3,
+            "tight Tornado pack must fan out across >= 3 quadrants instead of clumping (quadrants={quadrants:?})"
+        );
     }
 }

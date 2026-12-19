@@ -106,7 +106,8 @@ struct TexCache {
     epoch: u64,
     tex_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    sheets: HashMap<usize, Texture>,
+    sampler_nearest: wgpu::Sampler,
+    sheets: HashMap<(usize, bool), Texture>,
     white: Texture,
 }
 
@@ -145,8 +146,9 @@ impl TexCache {
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("ui"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
+        let sampler_nearest = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("ui nearest"), mag_filter: wgpu::FilterMode::Nearest, min_filter: wgpu::FilterMode::Nearest, ..Default::default() });
         let white = make_texture(device, queue, &tex_layout, &sampler, 1, 1, &[255; 4], None);
-        TexCache { device: device.clone(), epoch: 0, tex_layout, sampler, sheets: HashMap::new(), white }
+        TexCache { device: device.clone(), epoch: 0, tex_layout, sampler, sampler_nearest, sheets: HashMap::new(), white }
     }
 
     /// The device's shared cache (created on first use), or a private one with `D2R_UI_SHARED_TEXTURES=0`.
@@ -183,8 +185,8 @@ pub struct Renderer {
     vbuf: Option<(wgpu::Buffer, u64)>,
     /// perfb PF4: sheet and white textures shared with the device's other renderers (immutable)
     textures: Arc<Mutex<TexCache>>,
-    /// this renderer's own glyph atlas texture and the atlas version it holds (mutable, never shared)
-    glyphs: Option<(Texture, u64)>,
+    /// this renderer's own glyph atlas texture, the atlas id it mirrors, and the atlas version it holds (mutable, never shared)
+    glyphs: Option<(Texture, u64, u64)>,
     max_dim: u32,
     /// sheets too large for one texture (skipped, listed once)
     pub refused: Vec<String>,
@@ -260,7 +262,11 @@ impl Renderer {
     /// loading screen's 10-frame image, about 69 MB, once the client no longer draws it). A later draw uploads it again.
     /// Returns whether one was cached.
     pub fn forget_sheet(&self, sheet: &crate::assets::SheetRef) -> bool {
-        lock(&self.textures).sheets.remove(&(Arc::as_ptr(sheet) as usize)).is_some()
+        let mut tc = lock(&self.textures);
+        let k = Arc::as_ptr(sheet) as usize;
+        let removed_linear = tc.sheets.remove(&(k, false)).is_some();
+        let removed_nearest = tc.sheets.remove(&(k, true)).is_some();
+        removed_linear || removed_nearest
     }
 
     /// Uploads what the list needs (new sheets, a changed glyph atlas) and records the pass.
@@ -273,55 +279,71 @@ impl Renderer {
         let mut tc = lock(&textures);
         // textures
         for q in &list.quads {
-            if let Tex::Sheet(s) = &q.tex {
-                let k = Arc::as_ptr(s) as usize;
-                if !tc.sheets.contains_key(&k) {
-                    let fits = s.strip_w > 0 && s.h > 0 && s.strip_w <= self.max_dim && s.h <= self.max_dim;
-                    let grid = (!fits).then(|| grid_of(s, self.max_dim)).flatten();
-                    if !fits && grid.is_none() {
-                        if !self.refused.contains(&s.name) {
-                            eprintln!("906 ui WARNING sprite {} ({}x{}) exceeds the texture limit {}: not drawn", s.name, s.strip_w, s.h, self.max_dim);
-                            self.refused.push(s.name.clone());
-                        }
-                        continue;
+            let (s, nearest) = match &q.tex {
+                Tex::Sheet(s) => (s, false),
+                Tex::SheetNearest(s) => (s, true),
+                _ => continue,
+            };
+            let k = (Arc::as_ptr(s) as usize, nearest);
+            if !tc.sheets.contains_key(&k) {
+                let fits = s.strip_w > 0 && s.h > 0 && s.strip_w <= self.max_dim && s.h <= self.max_dim;
+                let grid = (!fits).then(|| grid_of(s, self.max_dim)).flatten();
+                if !fits && grid.is_none() {
+                    if !self.refused.contains(&s.name) {
+                        eprintln!("906 ui WARNING sprite {} ({}x{}) exceeds the texture limit {}: not drawn", s.name, s.strip_w, s.h, self.max_dim);
+                        self.refused.push(s.name.clone());
                     }
-                    let t = match grid {
-                        None => make_texture(device, queue, &tc.tex_layout, &tc.sampler, s.strip_w, s.h, &s.rgba, Some(s.clone())),
-                        Some(cols) => {
-                            // one frame per grid cell, same pixels (the strip is only re-arranged).
-                            // perfb PF4: every frame is written into its cell straight from the strip, the
-                            // source rows read at the strip's own pitch, so there is no zero-filled CPU grid and no
-                            // CPU repack (logoanimation: 2 x ~20 MiB on its first frame). wgpu zero-initialises
-                            // the texels no frame covers (the unused cells) before the first partial write, as the
-                            // zeroed grid did.
-                            let rows = s.frames.div_ceil(cols);
-                            let (gw, gh) = (cols * s.frame_w, rows * s.h);
-                            let mut t = new_texture(device, &tc.tex_layout, &tc.sampler, gw, gh, Some(s.clone()));
-                            let pitch = s.strip_w * 4;
-                            for (src, cx, cy) in grid_cells(s, cols) {
-                                queue.write_texture(
-                                    wgpu::TexelCopyTextureInfo { texture: &t._tex, mip_level: 0, origin: wgpu::Origin3d { x: cx, y: cy, z: 0 }, aspect: wgpu::TextureAspect::All },
-                                    &s.rgba[src],
-                                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pitch), rows_per_image: Some(s.h) },
-                                    wgpu::Extent3d { width: s.frame_w, height: s.h, depth_or_array_layers: 1 },
-                                );
-                            }
-                            t.grid = Some((s.stride as f32, s.frame_w as f32, cols, s.h as f32));
-                            t
-                        }
-                    };
-                    tc.sheets.insert(k, t);
+                    continue;
                 }
+                let sampler = if nearest { &tc.sampler_nearest } else { &tc.sampler };
+                let t = match grid {
+                    None => make_texture(device, queue, &tc.tex_layout, sampler, s.strip_w, s.h, &s.rgba, Some(s.clone())),
+                    Some(cols) => {
+                        // one frame per grid cell, same pixels (the strip is only re-arranged).
+                        // perfb PF4: every frame is written into its cell straight from the strip, the
+                        // source rows read at the strip's own pitch, so there is no zero-filled CPU grid and no
+                        // CPU repack (logoanimation: 2 x ~20 MiB on its first frame). wgpu zero-initialises
+                        // the texels no frame covers (the unused cells) before the first partial write, as the
+                        // zeroed grid did.
+                        let rows = s.frames.div_ceil(cols);
+                        let (gw, gh) = (cols * s.frame_w, rows * s.h);
+                        let mut t = new_texture(device, &tc.tex_layout, sampler, gw, gh, Some(s.clone()));
+                        let pitch = s.strip_w * 4;
+                        for (src, cx, cy) in grid_cells(s, cols) {
+                            queue.write_texture(
+                                wgpu::TexelCopyTextureInfo { texture: &t._tex, mip_level: 0, origin: wgpu::Origin3d { x: cx, y: cy, z: 0 }, aspect: wgpu::TextureAspect::All },
+                                &s.rgba[src],
+                                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pitch), rows_per_image: Some(s.h) },
+                                wgpu::Extent3d { width: s.frame_w, height: s.h, depth_or_array_layers: 1 },
+                            );
+                        }
+                        t.grid = Some((s.stride as f32, s.frame_w as f32, cols, s.h as f32));
+                        t
+                    }
+                };
+                tc.sheets.insert(k, t);
             }
         }
-        // perfb PF4: the glyph atlas texture is this renderer's own (its bind group uses the shared layout and sampler)
-        if list.quads.iter().any(|q| matches!(q.tex, Tex::Glyphs)) && self.glyphs.as_ref().is_none_or(|g| g.1 != glyphs.version) {
-            match &self.glyphs {
-                Some((t, _)) => queue.write_texture(t._tex.as_image_copy(), &glyphs.rgba, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(glyphs.w * 4), rows_per_image: Some(glyphs.h) }, wgpu::Extent3d { width: glyphs.w, height: glyphs.h, depth_or_array_layers: 1 }),
-                None => self.glyphs = Some((make_texture(device, queue, &tc.tex_layout, &tc.sampler, glyphs.w, glyphs.h, &glyphs.rgba, None), 0)),
+        // the glyph atlas texture is owned per renderer (its bind group uses the shared layout and sampler)
+        if list.quads.iter().any(|q| matches!(q.tex, Tex::Glyphs)) {
+            let need_recreate = self.glyphs.as_ref().is_none_or(|(t, _, _)| t.size != [glyphs.w as f32, glyphs.h as f32]);
+            if need_recreate {
+                let tex = new_texture(device, &tc.tex_layout, &tc.sampler, glyphs.w, glyphs.h, None);
+                self.glyphs = Some((tex, glyphs.id(), 0));
             }
-            if let Some(g) = self.glyphs.as_mut() {
-                g.1 = glyphs.version;
+            if let Some((t, atlas_id, synced)) = self.glyphs.as_mut() {
+                if *atlas_id != glyphs.id() {
+                    if let Some(plan) = atlas_upload_rect(glyphs, [0, 0, glyphs.w, glyphs.h]) {
+                        write_atlas_upload(queue, &t._tex, glyphs, plan);
+                    }
+                    *atlas_id = glyphs.id();
+                    *synced = glyphs.version;
+                } else if *synced != glyphs.version {
+                    if let Some(plan) = atlas_upload_plan(glyphs, *synced) {
+                        write_atlas_upload(queue, &t._tex, glyphs, plan);
+                    }
+                    *synced = glyphs.version;
+                }
             }
         }
         // vertices + batches (consecutive quads of one texture; reuse scratch Vecs across frames)
@@ -343,14 +365,21 @@ impl Renderer {
             b
         } else {
             Vec::new()
-        }; // (sheet key, kind 0 white 1 sheet 2 glyphs, first, count)
+        }; // (sheet key, kind 0 white 1 linear sheet 2 glyphs 3 nearest sheet, first, count)
         for q in &list.quads {
             let (kind, key, size, grid) = match &q.tex {
                 Tex::White => (0u8, None, [1., 1.], None),
                 Tex::Sheet(s) => {
                     let k = Arc::as_ptr(s) as usize;
-                    match tc.sheets.get(&k) {
+                    match tc.sheets.get(&(k, false)) {
                         Some(t) => (1, Some(k), t.size, t.grid),
+                        None => continue,
+                    }
+                }
+                Tex::SheetNearest(s) => {
+                    let k = Arc::as_ptr(s) as usize;
+                    match tc.sheets.get(&(k, true)) {
+                        Some(t) => (3, Some(k), t.size, t.grid),
                         None => continue,
                     }
                 }
@@ -415,9 +444,10 @@ impl Renderer {
         pass.set_vertex_buffer(0, vbuf.slice(..need));
         for &(key, kind, first, count) in &batches {
             let bind = match (kind, key) {
-                (1, Some(k)) => &tc.sheets[&k].bind,
+                (1, Some(k)) => &tc.sheets[&(k, false)].bind,
+                (3, Some(k)) => &tc.sheets[&(k, true)].bind,
                 (2, _) => match &self.glyphs {
-                    Some((t, _)) => &t.bind,
+                    Some((t, _, _)) => &t.bind,
                     None => continue,
                 },
                 _ => &tc.white.bind,
@@ -474,6 +504,63 @@ impl Renderer {
         }
         Ok(out)
     }
+}
+
+/// Sub-rect upload parameters for copying dirty glyph texels from [`Atlas::rgba`] to the GPU texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AtlasUpload {
+    origin: [u32; 2],
+    extent: [u32; 2],
+    offset: usize,
+    end: usize,
+    bytes_per_row: u32,
+}
+
+impl AtlasUpload {
+    /// Exact RGBA8 texel bytes written into the destination sub-rect (`width * height * 4`).
+    #[cfg(test)]
+    fn texel_bytes(&self) -> usize {
+        self.extent[0] as usize * self.extent[1] as usize * 4
+    }
+}
+
+/// Computes the `queue.write_texture` source slice and layout for `rect = [x, y, w, h]` within `atlas`.
+fn atlas_upload_rect(atlas: &Atlas, rect: [u32; 4]) -> Option<AtlasUpload> {
+    let [x, y, w, h] = rect;
+    if w == 0 || h == 0 || x.saturating_add(w) > atlas.w || y.saturating_add(h) > atlas.h {
+        return None;
+    }
+    let pitch = atlas.w as usize * 4;
+    let offset = (y as usize * atlas.w as usize + x as usize) * 4;
+    let end = offset + (h as usize - 1) * pitch + w as usize * 4;
+    if end > atlas.rgba.len() {
+        return None;
+    }
+    Some(AtlasUpload { origin: [x, y], extent: [w, h], offset, end, bytes_per_row: atlas.w * 4 })
+}
+
+/// Plans the incremental sub-rect (or initial/fallback) upload needed to sync `last_uploaded_version` to `atlas`.
+fn atlas_upload_plan(atlas: &Atlas, last_uploaded_version: u64) -> Option<AtlasUpload> {
+    let rect = atlas.dirty_rect_since(last_uploaded_version)?;
+    atlas_upload_rect(atlas, rect)
+}
+
+fn write_atlas_upload(queue: &wgpu::Queue, tex: &wgpu::Texture, atlas: &Atlas, plan: AtlasUpload) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x: plan.origin[0], y: plan.origin[1], z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        },
+        &atlas.rgba[plan.offset..plan.end],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(plan.bytes_per_row),
+            rows_per_image: Some(plan.extent[1]),
+        },
+        wgpu::Extent3d { width: plan.extent[0], height: plan.extent[1], depth_or_array_layers: 1 },
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -594,5 +681,93 @@ mod tests {
         let cols = grid_of(&logo, 8192).unwrap();
         assert_eq!((cols, logo.frames.div_ceil(cols)), (14, 2));
         assert!(grid_cells(&logo, cols).all(|(r, cx, cy)| r.end <= logo.rgba.len() && cx + 584 <= 14 * 584 && cy + 328 <= 2 * 328));
+    }
+
+    fn apply_upload(dst: &mut [u8], atlas: &Atlas, plan: AtlasUpload) {
+        let data = &atlas.rgba[plan.offset..plan.end];
+        let pitch = plan.bytes_per_row as usize;
+        let row_bytes = plan.extent[0] as usize * 4;
+        assert_eq!(data.len(), (plan.extent[1] as usize - 1) * pitch + row_bytes);
+        for row in 0..plan.extent[1] as usize {
+            let src_start = row * pitch;
+            let dst_start = ((plan.origin[1] as usize + row) * atlas.w as usize + plan.origin[0] as usize) * 4;
+            dst[dst_start..dst_start + row_bytes].copy_from_slice(&data[src_start..src_start + row_bytes]);
+        }
+    }
+
+    #[test]
+    fn atlas_sub_rect_uploads_match_full_atlas_across_multiple_renderers() {
+        let mut atlas = Atlas::new();
+        let full_bytes = (atlas.w as usize) * (atlas.h as usize) * 4;
+
+        // Seed one glyph before initial bootstrap
+        let g0 = atlas.alloc_and_fill_for_test(16, 20, [255, 255, 255, 190]).unwrap();
+        assert_eq!(g0, [1, 1, 16, 20]);
+
+        // Renderer A bootstraps from version 0 into a zero-initialized GPU texture
+        let mut tex_a = vec![0u8; full_bytes];
+        let init_a = atlas_upload_plan(&atlas, 0).expect("initial bootstrap upload");
+        assert_eq!(init_a.origin, [0, 0]);
+        assert_eq!(init_a.extent, [atlas.w, 21]);
+        assert_eq!(init_a.offset, 0);
+        assert_eq!(init_a.bytes_per_row, atlas.w * 4);
+        apply_upload(&mut tex_a, &atlas, init_a);
+        assert_eq!(tex_a, atlas.rgba);
+        let mut ver_a = atlas.version;
+        assert_eq!(atlas_upload_plan(&atlas, ver_a), None);
+
+        // Renderer B also bootstraps at the same point
+        let mut tex_b = vec![0u8; full_bytes];
+        let init_b = atlas_upload_plan(&atlas, 0).expect("renderer B bootstrap");
+        apply_upload(&mut tex_b, &atlas, init_b);
+        assert_eq!(tex_b, atlas.rgba);
+        let mut ver_b = atlas.version;
+
+        // Add glyph 1: Renderer A uploads only the tight sub-rect
+        let g1 = atlas.alloc_and_fill_for_test(14, 18, [255, 255, 255, 230]).unwrap();
+        assert_eq!(g1, [18, 1, 14, 18]);
+        let plan_a1 = atlas_upload_plan(&atlas, ver_a).expect("renderer A incremental");
+        assert_eq!(plan_a1.origin, [18, 1]);
+        assert_eq!(plan_a1.extent, [14, 18]);
+        assert_eq!(plan_a1.offset, ((atlas.w + 18) * 4) as usize);
+        assert_eq!(plan_a1.bytes_per_row, atlas.w * 4);
+        assert_eq!(plan_a1.texel_bytes(), 14 * 18 * 4);
+        assert!(plan_a1.texel_bytes() * 1000 < full_bytes);
+        apply_upload(&mut tex_a, &atlas, plan_a1);
+        assert_eq!(tex_a, atlas.rgba);
+        ver_a = atlas.version;
+
+        // Add glyph 2 after filling to the right edge so it wraps onto row 2
+        let g2 = atlas.alloc_and_fill_for_test(2020, 12, [255, 255, 255, 120]).unwrap();
+        assert_eq!(g2[1], 22);
+        let plan_a2 = atlas_upload_plan(&atlas, ver_a).expect("renderer A row 2");
+        assert_eq!(plan_a2.origin, [g2[0], g2[1]]);
+        assert_eq!(plan_a2.extent, [g2[2], g2[3]]);
+        apply_upload(&mut tex_a, &atlas, plan_a2);
+        assert_eq!(tex_a, atlas.rgba);
+        ver_a = atlas.version;
+
+        // Renderer B catches up over both g1 and g2 in one union sub-rect upload
+        let plan_b = atlas_upload_plan(&atlas, ver_b).expect("renderer B union");
+        assert_eq!(plan_b.origin, [1, 1]);
+        assert_eq!(plan_b.extent, [2020, 33]);
+        assert!(plan_b.texel_bytes() < full_bytes / 40);
+        apply_upload(&mut tex_b, &atlas, plan_b);
+        assert_eq!(tex_b, atlas.rgba);
+        ver_b = atlas.version;
+        assert_eq!(atlas_upload_plan(&atlas, ver_a), None);
+        assert_eq!(atlas_upload_plan(&atlas, ver_b), None);
+
+        // Switching to a different Atlas instance does a clean full-atlas upload that clears stale texels
+        let mut atlas2 = Atlas::new();
+        assert_ne!(atlas.id(), atlas2.id());
+        atlas2.alloc_and_fill_for_test(10, 10, [255, 255, 255, 77]).unwrap();
+        let full_plan = atlas_upload_rect(&atlas2, [0, 0, atlas2.w, atlas2.h]).expect("full upload");
+        assert_eq!(full_plan.origin, [0, 0]);
+        assert_eq!(full_plan.extent, [atlas2.w, atlas2.h]);
+        assert_eq!(full_plan.offset, 0);
+        assert_eq!(full_plan.texel_bytes(), full_bytes);
+        apply_upload(&mut tex_a, &atlas2, full_plan);
+        assert_eq!(tex_a, atlas2.rgba);
     }
 }

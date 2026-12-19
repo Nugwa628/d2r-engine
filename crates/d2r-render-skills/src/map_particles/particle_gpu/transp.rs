@@ -402,8 +402,13 @@ impl Transp {
     }
 
     /// The targets when this frame routes any draw below level 0.
-    pub(super) fn frame(&self, items: &[Item]) -> Option<&Targets> {
-        self.targets.as_ref().filter(|_| items.iter().any(|it| self.level(&it.record.0, it.record.1, it.behind_caster, it.pass) > 0))
+    pub(super) fn frame(&self, items: &[Item], records: &RecordTable) -> Option<&Targets> {
+        self.targets.as_ref().filter(|_| {
+            items.iter().any(|it| {
+                let r = records.key_by_id(it.record_id);
+                self.level(&r.0, r.1, it.behind_caster, it.pass) > 0
+            })
+        })
     }
 }
 
@@ -437,7 +442,10 @@ impl MapParticlesGpu {
     }
     /// Level of a frame item (0 without the reduced path).
     pub(super) fn level(&self, it: &Item) -> u8 {
-        self.transp.as_ref().map_or(0, |t| t.level(&it.record.0, it.record.1, it.behind_caster, it.pass))
+        self.transp.as_ref().map_or(0, |t| {
+            let r = self.records.key_by_id(it.record_id);
+            t.level(&r.0, r.1, it.behind_caster, it.pass)
+        })
     }
 
     /// Steps 1 and 2: depth mips, then every reduced level's weighted and additive draws (quarter first).

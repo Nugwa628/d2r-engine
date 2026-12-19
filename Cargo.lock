@@ -928,6 +928,7 @@ dependencies = [
  "d2r-assets",
  "d2r-audio",
  "d2r-bestiary",
+ "d2r-legacy",
  "d2r-options",
  "png",
  "serde",

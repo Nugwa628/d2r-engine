@@ -1185,10 +1185,16 @@ impl Default for LegacyTileMapFrameParams<'_> {
 /// Software classic Diablo II 2D isometric frame compositor.
 pub struct LegacyRenderer {
     config: LegacyRenderConfig,
+    gamma_lut: [u8; 256],
     frame: LegacyFrame,
     tint_buf: Vec<[f32; 3]>,
     light_acc: Vec<f32>,
     tint_weights: Vec<f32>,
+    ambient_tint_weight: f32,
+    ambient_tint_chroma: [f32; 3],
+    has_ambient_tint: bool,
+    has_light_tints: bool,
+    visible_lights: Vec<(f32, f32, f32, f32, [f32; 3])>,
     shadow_stamp: Vec<u16>,
     shadow_stamp_gen: u16,
     full_bright_mask: Vec<u8>,
@@ -1214,8 +1220,10 @@ impl LegacyRenderer {
     pub fn new(config: LegacyRenderConfig) -> Self {
         let (width, height) = config.resolution.dimensions();
         let pixels = (width as usize) * (height as usize);
+        let gamma_lut = gamma_contrast_lut(config.gamma, config.contrast);
         Self {
             config,
+            gamma_lut,
             frame: LegacyFrame {
                 width,
                 height,
@@ -1223,9 +1231,14 @@ impl LegacyRenderer {
                 lightmap: vec![31; pixels],
                 rgba: vec![0; pixels * 4],
             },
-            tint_buf: vec![[1.0, 1.0, 1.0]; pixels],
+            tint_buf: vec![[0.0, 0.0, 0.0]; pixels],
             light_acc: vec![0.0; pixels],
             tint_weights: vec![0.0; pixels],
+            ambient_tint_weight: 1.0,
+            ambient_tint_chroma: [1.0, 1.0, 1.0],
+            has_ambient_tint: false,
+            has_light_tints: false,
+            visible_lights: Vec::with_capacity(32),
             shadow_stamp: vec![0; pixels],
             shadow_stamp_gen: 0,
             full_bright_mask: vec![0; pixels],
@@ -1250,6 +1263,9 @@ impl LegacyRenderer {
     /// Updates renderer configuration, resetting buffer dimensions only when `resolution` changes.
     pub fn set_config(&mut self, config: LegacyRenderConfig) {
         let res_changed = self.config.resolution != config.resolution;
+        if self.config.gamma != config.gamma || self.config.contrast != config.contrast {
+            self.gamma_lut = gamma_contrast_lut(config.gamma, config.contrast);
+        }
         self.config = config;
         if res_changed {
             let (width, height) = config.resolution.dimensions();
@@ -1268,7 +1284,7 @@ impl LegacyRenderer {
             self.frame.indexed.resize(pixels, 0);
             self.frame.lightmap.resize(pixels, 31);
             self.frame.rgba.resize(pixels * 4, 0);
-            self.tint_buf.resize(pixels, [1.0, 1.0, 1.0]);
+            self.tint_buf.resize(pixels, [0.0, 0.0, 0.0]);
             self.light_acc.resize(pixels, 0.0);
             self.tint_weights.resize(pixels, 0.0);
             self.shadow_stamp.resize(pixels, 0);
@@ -2092,23 +2108,35 @@ impl LegacyRenderer {
     }
 
     fn resolve_palette_to_rgba(&mut self, pl2: &Pl2) {
-        let lut = gamma_contrast_lut(self.config.gamma, self.config.contrast);
-        let rgba_table = pl2.base_palette.to_rgba_table(&lut);
+        let rgba_table = pl2.base_palette.to_rgba_table(&self.gamma_lut);
         let apply_tint = self.has_colored_lights;
         let skip_fb = self.has_full_bright_pixels;
+        let w_amb = self.ambient_tint_weight;
+        let [ar, ag, ab] = self.ambient_tint_chroma;
+        let has_ambient_tint = self.has_ambient_tint;
+        let has_light_tints = self.has_light_tints;
+        let amb_r = ar * w_amb;
+        let amb_g = ag * w_amb;
+        let amb_b = ab * w_amb;
 
         for (i, &color_idx) in self.frame.indexed.iter().enumerate() {
             let [mut r, mut g, mut b, a] = rgba_table[color_idx as usize];
             if apply_tint
                 && color_idx != 0
                 && (!skip_fb || self.full_bright_mask[i] == 0)
-                && self.tint_weights[i] > 0.0
             {
-                let inv_w = 1.0 / self.tint_weights[i];
-                let [tr, tg, tb] = self.tint_buf[i];
-                r = ((r as f32 * (tr * inv_w)).round().clamp(0.0, 255.0)) as u8;
-                g = ((g as f32 * (tg * inv_w)).round().clamp(0.0, 255.0)) as u8;
-                b = ((b as f32 * (tb * inv_w)).round().clamp(0.0, 255.0)) as u8;
+                let tw = if has_light_tints { self.tint_weights[i] } else { 0.0 };
+                if tw > 0.0 {
+                    let inv_w = 1.0 / (w_amb + tw);
+                    let [tr, tg, tb] = self.tint_buf[i];
+                    r = ((r as f32 * ((amb_r + tr) * inv_w)).round().clamp(0.0, 255.0)) as u8;
+                    g = ((g as f32 * ((amb_g + tg) * inv_w)).round().clamp(0.0, 255.0)) as u8;
+                    b = ((b as f32 * ((amb_b + tb) * inv_w)).round().clamp(0.0, 255.0)) as u8;
+                } else if has_ambient_tint {
+                    r = ((r as f32 * ar).round().clamp(0.0, 255.0)) as u8;
+                    g = ((g as f32 * ag).round().clamp(0.0, 255.0)) as u8;
+                    b = ((b as f32 * ab).round().clamp(0.0, 255.0)) as u8;
+                }
             }
             let off = i * 4;
             self.frame.rgba[off] = r;
@@ -2142,18 +2170,12 @@ impl LegacyRenderer {
         ];
 
         self.frame.lightmap.fill(ambient_u8);
-        self.has_colored_lights = false;
+        self.ambient_tint_weight = (ambient / max_lvl).max(0.04);
+        self.ambient_tint_chroma = if has_ambient_tint { amb_chroma } else { [1.0, 1.0, 1.0] };
+        self.has_ambient_tint = has_ambient_tint;
+        self.has_light_tints = false;
+        self.has_colored_lights = has_ambient_tint;
         if lights.is_empty() {
-            if has_ambient_tint {
-                let w_amb = (ambient / max_lvl).max(0.04);
-                self.tint_buf.fill([
-                    amb_chroma[0] * w_amb,
-                    amb_chroma[1] * w_amb,
-                    amb_chroma[2] * w_amb,
-                ]);
-                self.tint_weights.fill(w_amb);
-                self.has_colored_lights = true;
-            }
             return;
         }
 
@@ -2168,7 +2190,7 @@ impl LegacyRenderer {
         let (cam_ix, cam_iy) = iso_project(cam_x, cam_y);
 
         // Precompute screen-space positions, normalized RGB chroma, and cull offscreen lights.
-        let mut visible_lights = Vec::with_capacity(lights.len());
+        self.visible_lights.clear();
         let mut any_colored = false;
         for l in lights {
             if l.radius_subtiles <= 0.0 || l.intensity <= 0.0 {
@@ -2189,43 +2211,108 @@ impl LegacyRenderer {
             {
                 any_colored = true;
             }
-            visible_lights.push((sx, sy, rx, l.intensity.clamp(0.0, 1.0), chroma));
+            self.visible_lights
+                .push((sx, sy, rx, l.intensity.clamp(0.0, 1.0), chroma));
         }
-        if visible_lights.is_empty() {
-            if has_ambient_tint {
-                let w_amb = (ambient / max_lvl).max(0.04);
-                self.tint_buf.fill([
-                    amb_chroma[0] * w_amb,
-                    amb_chroma[1] * w_amb,
-                    amb_chroma[2] * w_amb,
-                ]);
-                self.tint_weights.fill(w_amb);
-                self.has_colored_lights = true;
-            }
+        if self.visible_lights.is_empty() {
             return;
         }
 
         let compute_tint = allow_color_tint && (any_colored || has_ambient_tint);
         self.has_colored_lights = compute_tint;
+        self.has_light_tints = compute_tint;
         self.light_acc.fill(ambient);
         if compute_tint {
-            // Seed chroma accumulator with level ambient tint so radial lights blend smoothly over it.
-            let w_amb = (ambient / max_lvl).max(0.04);
-            let seed = if has_ambient_tint {
-                [
-                    amb_chroma[0] * w_amb,
-                    amb_chroma[1] * w_amb,
-                    amb_chroma[2] * w_amb,
-                ]
-            } else {
-                [w_amb, w_amb, w_amb]
-            };
-            self.tint_buf.fill(seed);
-            self.tint_weights.fill(w_amb);
+            // Seed delta accumulators to zero and blend ambient weight/chroma only where needed.
+            self.tint_buf.fill([0.0, 0.0, 0.0]);
+            self.tint_weights.fill(0.0);
         }
 
-        // Rasterize each light only over its tight screen-space bounding box.
-        for &(lx, ly, radius, intensity, chroma) in &visible_lights {
+        // Rasterize each light only over its tight screen-space ellipse chord.
+        if step == 1 {
+            let mut dirty_min_x = w;
+            let mut dirty_max_x = 0usize;
+            let mut dirty_min_y = h;
+            let mut dirty_max_y = 0usize;
+
+            for i in 0..self.visible_lights.len() {
+                let (lx, ly, radius, intensity, chroma) = self.visible_lights[i];
+                let r_sq = radius * radius;
+                let inv_r = 1.0 / radius;
+                let ry = radius * 0.5;
+                let min_y = ((ly - ry).floor() as isize).clamp(0, h as isize) as usize;
+                let max_y = ((ly + ry).ceil() as isize).clamp(0, h as isize) as usize;
+                if min_y >= max_y {
+                    continue;
+                }
+                dirty_min_y = dirty_min_y.min(min_y);
+                dirty_max_y = dirty_max_y.max(max_y);
+
+                for y in min_y..max_y {
+                    let sy = y as f32 + 0.5;
+                    let dy = (sy - ly) * 2.0;
+                    let dy_sq = dy * dy;
+                    if dy_sq >= r_sq {
+                        continue;
+                    }
+                    let half_dx = (r_sq - dy_sq).sqrt();
+                    let x_lo = ((lx - half_dx - 0.5).floor() as isize).clamp(0, w as isize) as usize;
+                    let x_hi = (((lx + half_dx - 0.5).ceil() as isize) + 1).clamp(0, w as isize) as usize;
+                    if x_lo >= x_hi {
+                        continue;
+                    }
+                    dirty_min_x = dirty_min_x.min(x_lo);
+                    dirty_max_x = dirty_max_x.max(x_hi);
+
+                    let row = y * w;
+                    let light_row = &mut self.light_acc[row + x_lo..row + x_hi];
+                    if compute_tint {
+                        let tint_row = &mut self.tint_buf[row + x_lo..row + x_hi];
+                        let weight_row = &mut self.tint_weights[row + x_lo..row + x_hi];
+                        for (j, x) in (x_lo..x_hi).enumerate() {
+                            let dx = (x as f32 + 0.5) - lx;
+                            let dist_sq = dx * dx + dy_sq;
+                            if dist_sq < r_sq {
+                                let t = 1.0 - dist_sq.sqrt() * inv_r;
+                                let falloff = t * t * (3.0 - 2.0 * t);
+                                let weight = falloff * intensity;
+                                light_row[j] = (light_row[j] + weight * max_lvl).min(max_lvl);
+                                let dst_t = &mut tint_row[j];
+                                dst_t[0] += chroma[0] * weight;
+                                dst_t[1] += chroma[1] * weight;
+                                dst_t[2] += chroma[2] * weight;
+                                weight_row[j] += weight;
+                            }
+                        }
+                    } else {
+                        for (j, x) in (x_lo..x_hi).enumerate() {
+                            let dx = (x as f32 + 0.5) - lx;
+                            let dist_sq = dx * dx + dy_sq;
+                            if dist_sq < r_sq {
+                                let t = 1.0 - dist_sq.sqrt() * inv_r;
+                                let falloff = t * t * (3.0 - 2.0 * t);
+                                light_row[j] = (light_row[j] + falloff * intensity * max_lvl).min(max_lvl);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if dirty_min_x < dirty_max_x && dirty_min_y < dirty_max_y {
+                for y in dirty_min_y..dirty_max_y {
+                    let row = y * w;
+                    let acc_row = &self.light_acc[row + dirty_min_x..row + dirty_max_x];
+                    let lm_row = &mut self.frame.lightmap[row + dirty_min_x..row + dirty_max_x];
+                    for (dst, &acc) in lm_row.iter_mut().zip(acc_row.iter()) {
+                        *dst = acc.round().clamp(0.0, max_lvl) as u8;
+                    }
+                }
+            }
+            return;
+        }
+
+        for i in 0..self.visible_lights.len() {
+            let (lx, ly, radius, intensity, chroma) = self.visible_lights[i];
             let r_sq = radius * radius;
             let inv_r = 1.0 / radius;
             let ry = radius * 0.5;

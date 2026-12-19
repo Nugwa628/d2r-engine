@@ -245,14 +245,30 @@ struct Draw {
 struct Mesh {
     vb: wgpu::Buffer,
     ib: wgpu::Buffer,
-    bones: Vec<u32>,
+    bone_count: usize,
     hair: bool,
     draws: Vec<Draw>,
+}
+/// One uniform buffer in a unit's caster palette plan: one standalone palette or several
+/// 256-byte-aligned palettes packed within `[0, palette_pack::PREV)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PaletteBufferPlan {
+    entries: Vec<(Vec<u32>, usize)>,
+    extent: usize,
+    size: usize,
+}
+/// Deduplicated and packed CB2 palette layout across a kind's caster and hair meshes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PalettePlan {
+    buffers: Vec<PaletteBufferPlan>,
+    /// For each mesh in `KindGpu::meshes`: `(buffer_index, window_offset)`.
+    mesh_slots: Vec<(usize, usize)>,
 }
 struct KindGpu {
     /// `casters` meshes, then `hair` meshes (the player caster's order).
     meshes: Vec<Mesh>,
     body_meshes: usize,
+    palette_plan: PalettePlan,
 }
 
 /// One kind's caster geometry (one copy for every unit of the kind) and its state.
@@ -262,11 +278,17 @@ pub struct Kind {
     gpu: Option<KindGpu>,
     /// Why this kind casts nothing (told once); empty = casting.
     note: String,
-    rows: Vec<u8>,
     pub drawn_last: usize,
     pub units_last: usize,
     /// The kind's admission inputs and the last stage's refusals.
     admit: KindAdmit,
+}
+
+/// The pose of the last palette write and whether that write had previous == current.
+#[derive(Default)]
+struct PaletteState {
+    last_skin: Option<Vec<[f32; 16]>>,
+    settled: bool,
 }
 
 /// One unit's caster inputs: its object rows and its mesh palettes.
@@ -275,10 +297,76 @@ pub struct Unit {
     palettes: Vec<wgpu::Buffer>,
     vs: Vec<wgpu::BindGroup>,
     last_cb0: Box<[u8; 1536]>,
-    /// The pose of the last palette write and whether that write had previous == current.
-    last_skin: Option<Vec<[f32; 16]>>,
-    settled: bool,
+    palette_state: PaletteState,
     staged: u64,
+}
+
+impl PalettePlan {
+    /// Deduplicates identical mesh bone palettes across a kind and packs eligible non-empty
+    /// palettes (every vertex joint within the palette length) using [`crate::palette_pack`].
+    fn build(meshes: &[(&[u8], &[u32])], pack_enabled: bool, multipack_enabled: bool) -> Result<Self> {
+        struct Unique<'a> {
+            bones: &'a [u32],
+            joints_ok: bool,
+        }
+        let mut unique: Vec<Unique<'_>> = Vec::new();
+        let mut mesh_to_unique = Vec::with_capacity(meshes.len());
+        for &(raw28, bones) in meshes {
+            need(bones.len() <= PREVIOUS_ENTRY, "unit caster palette fits 256 entries")?;
+            let ok = !bones.is_empty() && crate::palette_pack::joints_within(raw28, bones.len());
+            if let Some(ui) = unique.iter().position(|u| u.bones == bones) {
+                unique[ui].joints_ok &= ok;
+                mesh_to_unique.push(ui);
+            } else {
+                let ui = unique.len();
+                unique.push(Unique { bones, joints_ok: ok });
+                mesh_to_unique.push(ui);
+            }
+        }
+        let mut buffers = Vec::new();
+        let mut unique_slot = vec![(0usize, 0usize); unique.len()];
+        let mut packed = vec![false; unique.len()];
+        let packable: Vec<usize> = (0..unique.len()).filter(|&ui| unique[ui].joints_ok).collect();
+        if pack_enabled && packable.len() >= 2 {
+            let lens: Vec<usize> = packable.iter().map(|&ui| unique[ui].bones.len()).collect();
+            if let Some(pack) = crate::palette_pack::layout(&lens) {
+                let bi = buffers.len();
+                let mut entries = Vec::with_capacity(packable.len());
+                for (&ui, &base) in packable.iter().zip(&pack.bases) {
+                    entries.push((unique[ui].bones.to_vec(), base));
+                    unique_slot[ui] = (bi, base);
+                    packed[ui] = true;
+                }
+                buffers.push(PaletteBufferPlan { entries, extent: pack.extent, size: pack.size });
+            } else if multipack_enabled
+                && let Some(mp) = crate::palette_pack::layout_multi(&lens)
+            {
+                for bucket in &mp.buckets {
+                    let bi = buffers.len();
+                    let mut entries = Vec::with_capacity(bucket.meshes.len());
+                    for &(pi, base) in &bucket.meshes {
+                        let ui = packable[pi];
+                        entries.push((unique[ui].bones.to_vec(), base));
+                        unique_slot[ui] = (bi, base);
+                        packed[ui] = true;
+                    }
+                    buffers.push(PaletteBufferPlan { entries, extent: bucket.extent, size: bucket.size });
+                }
+            }
+        }
+        for (ui, u) in unique.iter().enumerate() {
+            if packed[ui] {
+                continue;
+            }
+            let bi = buffers.len();
+            let extent = u.bones.len() * 48;
+            let entries = if u.bones.is_empty() { Vec::new() } else { vec![(u.bones.to_vec(), 0)] };
+            buffers.push(PaletteBufferPlan { entries, extent, size: crate::palette_pack::WINDOW });
+            unique_slot[ui] = (bi, 0);
+        }
+        let mesh_slots = mesh_to_unique.into_iter().map(|ui| unique_slot[ui]).collect();
+        Ok(Self { buffers, mesh_slots })
+    }
 }
 
 impl Kind {
@@ -289,6 +377,14 @@ impl Kind {
 
     fn bind_kind(shared: &Shared, device: &wgpu::Device, casters: &[CasterMesh], hair: &[HairMesh], views: &[(String, wgpu::TextureView)]) -> Result<KindGpu> {
         use wgpu::util::DeviceExt;
+        let palette_inputs: Vec<(&[u8], &[u32])> = casters
+            .iter()
+            .map(|m| (m.raw28.as_slice(), m.palette.as_slice()))
+            .chain(hair.iter().map(|m| (m.raw28.as_slice(), m.palette.as_slice())))
+            .collect();
+        let pack_ok = crate::palette_pack::on()
+            && crate::palette_pack::ALIGN % device.limits().min_uniform_buffer_offset_alignment as usize == 0;
+        let palette_plan = PalettePlan::build(&palette_inputs, pack_ok, crate::palette_pack::multipack_on())?;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let geometry = |raw28: &[u8], indices: &[u32]| {
             let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("1208 unit caster raw28"), contents: raw28, usage: wgpu::BufferUsages::VERTEX });
@@ -301,14 +397,12 @@ impl Kind {
         };
         let mut meshes = vec![];
         for m in casters {
-            need(m.palette.len() <= PREVIOUS_ENTRY, "unit caster palette fits 256 entries")?;
             let (vb, ib) = geometry(&m.raw28, &m.indices);
             let draws = m.groups.iter().map(|(first, count, double)| Draw { first: *first, count: *count, pipeline: if *double { 1 } else { 0 }, ps: None }).collect();
-            meshes.push(Mesh { vb, ib, bones: m.palette.clone(), hair: false, draws });
+            meshes.push(Mesh { vb, ib, bone_count: m.palette.len(), hair: false, draws });
         }
         let albedo = HAIR_MAPS.iter().find(|(s, _)| *s == 10).map(|(_, n)| *n).ok_or_else(|| bad("hair t10 map name"))?;
         for m in hair {
-            need(m.palette.len() <= PREVIOUS_ENTRY, "unit caster hair palette fits 256 entries")?;
             let (vb, ib) = geometry(&m.raw28, &m.indices);
             let mut draws = vec![];
             for g in &m.groups {
@@ -328,45 +422,66 @@ impl Kind {
                 let ps = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("1208 unit caster hair PS"), layout: &shared.ho.bind_group_layouts[1], entries: &entries });
                 draws.push(Draw { first: g.first_index, count: g.index_count, pipeline: 2, ps: Some(ps) });
             }
-            meshes.push(Mesh { vb, ib, bones: m.palette.clone(), hair: true, draws });
+            meshes.push(Mesh { vb, ib, bone_count: m.palette.len(), hair: true, draws });
         }
         if let Some(e) = crate::map_terrain::pollster_block(scope.pop()) {
             return Err(bad(format!("unit caster geometry validation: {e}")));
         }
-        Ok(KindGpu { meshes, body_meshes: casters.len() })
+        Ok(KindGpu { meshes, body_meshes: casters.len(), palette_plan })
     }
 
     fn bind_unit(shared: &Shared, gpu: &KindGpu, device: &wgpu::Device) -> Result<Unit> {
-        use wgpu::util::DeviceExt;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let uniform = |label: &str, bytes: &[u8]| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytes, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST })
+        let uniform = |label: &str, size: usize| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: size as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
         };
-        let cb0 = uniform("1208 unit caster VS CB0 (unit object rows)", &[0u8; 1536]);
-        let mut palettes = vec![];
-        let mut vs = vec![];
-        for m in &gpu.meshes {
-            let palette = uniform("1208 unit caster CB2 palette", &vec![0u8; crate::map_hair::PALETTE_BYTES]);
+        let cb0 = uniform("unit caster VS CB0 (unit object rows)", 1536);
+        let palettes: Vec<wgpu::Buffer> = gpu
+            .palette_plan
+            .buffers
+            .iter()
+            .map(|b| uniform("unit caster CB2 palette", b.size))
+            .collect();
+        let mut vs = Vec::with_capacity(gpu.meshes.len());
+        let mut vs_cache: Vec<((usize, usize, bool), wgpu::BindGroup)> = Vec::new();
+        for (mi, m) in gpu.meshes.iter().enumerate() {
+            let (bi, base) = gpu.palette_plan.mesh_slots[mi];
+            let key = (bi, base, m.hair);
+            if let Some((_, existing)) = vs_cache.iter().find(|(k, _)| *k == key) {
+                vs.push(existing.clone());
+                continue;
+            }
             let (layouts, payload) = if m.hair { (&shared.ho.bind_group_layouts, &shared.hvs) } else { (&shared.bo.bind_group_layouts, &shared.bvs) };
+            let palette_window = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &palettes[bi],
+                offset: base as u64,
+                size: wgpu::BufferSize::new(crate::palette_pack::WINDOW as u64),
+            });
             let mut entries = vec![];
             for b in payload.bindings() {
                 need(b.group == 0, "unit caster VS group 0")?;
                 let resource = match b.binding {
                     0 => cb0.as_entire_binding(),
-                    2 => palette.as_entire_binding(),
+                    2 => palette_window.clone(),
                     3 => shared.cb3.as_entire_binding(),
                     127 => shared.draw_word.as_entire_binding(),
                     n => return Err(bad(format!("unbound unit caster VS binding {n}"))),
                 };
                 entries.push(wgpu::BindGroupEntry { binding: b.binding, resource });
             }
-            vs.push(device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("1208 unit caster VS"), layout: &layouts[0], entries: &entries }));
-            palettes.push(palette);
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("unit caster VS"), layout: &layouts[0], entries: &entries });
+            vs_cache.push((key, group.clone()));
+            vs.push(group);
         }
         if let Some(e) = crate::map_terrain::pollster_block(scope.pop()) {
             return Err(bad(format!("unit caster bind validation: {e}")));
         }
-        Ok(Unit { cb0, palettes, vs, last_cb0: Box::new([0u8; 1536]), last_skin: None, settled: false, staged: 0 })
+        Ok(Unit { cb0, palettes, vs, last_cb0: Box::new([0u8; 1536]), palette_state: PaletteState::default(), staged: 0 })
     }
 
     /// Stages one unit's caster from the bank root 0 and the pose its body is staged with (`frame` = the renderer's
@@ -415,7 +530,7 @@ impl Kind {
             }
         }
         let (Some(gpu), Some(u)) = (self.gpu.as_ref(), unit.as_mut()) else { return };
-        if let Err(e) = write_unit(gpu, u, &mut self.rows, root0, skin, up) {
+        if let Err(e) = write_unit(gpu, u, root0, skin, up) {
             return self.withhold(label, format!("stage: {e}"));
         }
         u.staged = frame;
@@ -504,42 +619,122 @@ impl Kind {
                 "keep_shadow": self.admit.keep_shadow, "refused_last_stage": self.admit.refused},
             "note": self.note,
             "shared": self.shared.as_ref().map(|s| s.receipt.clone()),
-            "meshes": self.gpu.as_ref().map(|g| g.meshes.iter().map(|m| json!({"hair": m.hair, "draws": m.draws.len(), "bones": m.bones.len()})).collect::<Vec<_>>()),
+            "meshes": self.gpu.as_ref().map(|g| g.meshes.iter().map(|m| json!({"hair": m.hair, "draws": m.draws.len(), "bones": m.bone_count})).collect::<Vec<_>>()),
             "units_last": self.units_last,
             "draws_last": self.drawn_last,
         })
     }
 }
 
+/// Writes one mesh palette's rows directly into `dst[..bones.len() * 48]` in the
+/// [`crate::map_hair::palette_rows`] layout.
+fn write_palette_rows(pose: &[[f32; 16]], bones: &[u32], dst: &mut [u8]) -> Result<()> {
+    need(bones.len() <= PREVIOUS_ENTRY, "mesh palette fits 256 entries")?;
+    need(dst.len() == bones.len() * 48, "palette destination byte length")?;
+    let mut at = 0usize;
+    for &bone in bones {
+        let m = pose.get(bone as usize).ok_or_else(|| bad("palette bone outside the pose"))?;
+        for axis in 0..3 {
+            for row in 0..4 {
+                let v = m[row * 4 + axis];
+                need(v.is_finite(), "finite skin matrix")?;
+                dst[at..at + 4].copy_from_slice(&v.to_le_bytes());
+                at += 4;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Packs all palette entries of one buffer plan for `pose` into `scratch[..plan.extent]`.
+fn pack_buffer_pose<'a>(
+    plan: &PaletteBufferPlan,
+    pose: &[[f32; 16]],
+    scratch: &'a mut [u8; crate::palette_pack::PREV],
+) -> Result<&'a [u8]> {
+    let slice = &mut scratch[..plan.extent];
+    if plan.entries.len() > 1 {
+        slice.fill(0);
+    }
+    for (bones, base) in &plan.entries {
+        let len = bones.len() * 48;
+        write_palette_rows(pose, bones, &mut slice[*base..*base + len])?;
+    }
+    Ok(slice)
+}
+
+/// Writes a unit's deduplicated and packed palette buffers (current pose at offset 0, previous
+/// pose at `palette_pack::PREV`), skipping writes whose bytes did not change:
+/// - settled pose (`skin == last_skin && settled`): 0 writes;
+/// - settling frame (`skin == last_skin && !settled`): previous pose only (offset 0 already holds `skin`);
+/// - first write (`last_skin == None`): pack once, write to both offset 0 and `PREV`;
+/// - pose change: write current at 0 and previous at `PREV`.
+fn write_palettes(
+    plan: &PalettePlan,
+    state: &mut PaletteState,
+    skin: &[[f32; 16]],
+    mut write_buf: impl FnMut(usize, u64, &[u8]),
+) -> Result<()> {
+    let same = state.last_skin.as_deref() == Some(skin);
+    if same && state.settled {
+        return Ok(());
+    }
+    let prev_offset = crate::palette_pack::PREV as u64;
+    let mut scratch = [0u8; crate::palette_pack::PREV];
+    if same {
+        for (bi, buf) in plan.buffers.iter().enumerate() {
+            if buf.extent == 0 {
+                continue;
+            }
+            let bytes = pack_buffer_pose(buf, skin, &mut scratch)?;
+            write_buf(bi, prev_offset, bytes);
+        }
+        state.settled = true;
+        return Ok(());
+    }
+    let previous = state.last_skin.take();
+    state.settled = false;
+    if let Some(mut previous) = previous {
+        for (bi, buf) in plan.buffers.iter().enumerate() {
+            if buf.extent == 0 {
+                continue;
+            }
+            let cur = pack_buffer_pose(buf, skin, &mut scratch)?;
+            write_buf(bi, 0, cur);
+            let prev = pack_buffer_pose(buf, &previous, &mut scratch)?;
+            write_buf(bi, prev_offset, prev);
+        }
+        previous.clear();
+        previous.extend_from_slice(skin);
+        state.last_skin = Some(previous);
+    } else {
+        for (bi, buf) in plan.buffers.iter().enumerate() {
+            if buf.extent == 0 {
+                continue;
+            }
+            let cur = pack_buffer_pose(buf, skin, &mut scratch)?;
+            write_buf(bi, 0, cur);
+            write_buf(bi, prev_offset, cur);
+        }
+        state.settled = true;
+        state.last_skin = Some(skin.to_vec());
+    }
+    Ok(())
+}
+
 /// The unit's cb0 (bank root 0) and palettes (current pose, previous pose at entry 256), skipping writes whose
 /// bytes did not change: cb0 equal to the last written rows; palettes when the pose equals the last written pose
 /// and that write already had previous == current.
-fn write_unit(gpu: &KindGpu, u: &mut Unit, rows: &mut Vec<u8>, root0: &[u8], skin: &[[f32; 16]], up: &mut dyn crate::upload::Write) -> Result<()> {
+fn write_unit(gpu: &KindGpu, u: &mut Unit, root0: &[u8], skin: &[[f32; 16]], up: &mut dyn crate::upload::Write) -> Result<()> {
     need(root0.len() >= 1536, "bank root 0 of 1536 bytes")?;
+    need(u.palettes.len() == gpu.palette_plan.buffers.len(), "unit caster palette buffers match plan")?;
     if u.staged == 0 || u.last_cb0[..] != root0[..1536] {
         up.write(&u.cb0, 0, &root0[..1536]);
         u.last_cb0.copy_from_slice(&root0[..1536]);
     }
-    let same = u.last_skin.as_deref() == Some(skin);
-    if same && u.settled {
-        return Ok(());
-    }
-    let previous = u.last_skin.take().unwrap_or_else(|| skin.to_vec());
-    for (m, palette) in gpu.meshes.iter().zip(&u.palettes) {
-        if m.bones.is_empty() {
-            continue;
-        }
-        crate::map_hair::palette_rows(skin, &m.bones, rows)?;
-        up.write(palette, 0, rows);
-        crate::map_hair::palette_rows(&previous, &m.bones, rows)?;
-        up.write(palette, (PREVIOUS_ENTRY * 48) as u64, rows);
-    }
-    u.settled = previous[..] == skin[..];
-    let mut last = previous;
-    last.clear();
-    last.extend_from_slice(skin);
-    u.last_skin = Some(last);
-    Ok(())
+    write_palettes(&gpu.palette_plan, &mut u.palette_state, skin, |bi, offset, bytes| {
+        up.write(&u.palettes[bi], offset, bytes);
+    })
 }
 
 impl Unit {
@@ -769,6 +964,210 @@ mod tests {
         assert!(!keep_shadow(br#"{"a":{"ghostShadows":false},"b":{"ghostShadows" : false}}"#));
         assert!(keep_shadow(br#"{"a":{"ghostShadows":false},"b":{"ghostShadows": true}}"#));
         assert!(!keep_shadow(br#"{"shadowMask":3}"#));
+    }
+
+    fn raw28_with_joints(joints: &[[u8; 4]]) -> Vec<u8> {
+        let mut raw = vec![0u8; joints.len() * 28];
+        for (i, j) in joints.iter().enumerate() {
+            raw[i * 28 + 12..i * 28 + 16].copy_from_slice(j);
+        }
+        raw
+    }
+
+    fn make_pose(bones: usize, tag: f32) -> Vec<[f32; 16]> {
+        (0..bones)
+            .map(|b| std::array::from_fn(|k| tag * 100.0 + (b as f32) * 16.0 + (k as f32) * 0.25))
+            .collect()
+    }
+
+    fn assert_windows_match(
+        plan: &PalettePlan,
+        bufs: &[Vec<u8>],
+        mesh_bones: &[&[u32]],
+        cur: &[[f32; 16]],
+        prev: &[[f32; 16]],
+    ) {
+        let mut expected_cur = Vec::new();
+        let mut expected_prev = Vec::new();
+        for (mi, bones) in mesh_bones.iter().enumerate() {
+            let (bi, base) = plan.mesh_slots[mi];
+            assert_eq!(base % crate::palette_pack::ALIGN, 0, "mesh {mi} alignment");
+            let window = &bufs[bi][base..base + crate::palette_pack::WINDOW];
+            if bones.is_empty() {
+                assert!(window.iter().all(|&b| b == 0), "empty-bones mesh {mi} stays zero");
+                continue;
+            }
+            crate::map_hair::palette_rows(cur, bones, &mut expected_cur).unwrap();
+            crate::map_hair::palette_rows(prev, bones, &mut expected_prev).unwrap();
+            assert_eq!(&window[..expected_cur.len()], &expected_cur[..], "mesh {mi} current");
+            let p = crate::palette_pack::PREV;
+            assert_eq!(&window[p..p + expected_prev.len()], &expected_prev[..], "mesh {mi} previous");
+        }
+    }
+
+    fn run_write(plan: &PalettePlan, state: &mut PaletteState, bufs: &mut [Vec<u8>], pose: &[[f32; 16]]) -> Vec<(usize, u64, usize)> {
+        let mut writes = Vec::new();
+        write_palettes(plan, state, pose, |bi, offset, bytes| {
+            let off = offset as usize;
+            bufs[bi][off..off + bytes.len()].copy_from_slice(bytes);
+            writes.push((bi, offset, bytes.len()));
+        })
+        .unwrap();
+        writes
+    }
+
+    #[test]
+    fn palette_plan_dedup_pack_and_write_lifecycle() {
+        let raw3 = raw28_with_joints(&[[0, 1, 2, 0]]);
+        let raw1 = raw28_with_joints(&[[0, 0, 0, 0]]);
+        let b0 = [0u32, 3, 7];
+        let b1 = [2u32];
+        let b3 = [1u32, 4, 5];
+        let inputs: [(&[u8], &[u32]); 5] = [
+            (&raw3, &b0),
+            (&raw1, &b1),
+            (&raw3, &b0),
+            (&raw3, &b3),
+            (&raw1, &b1),
+        ];
+        let mesh_bones: [&[u32]; 5] = [&b0, &b1, &b0, &b3, &b1];
+
+        let unpacked = PalettePlan::build(&inputs, false, false).unwrap();
+        assert_eq!(unpacked.buffers.len(), 3, "5 meshes with 2 duplicates dedup to 3 buffers");
+        assert_eq!(unpacked.mesh_slots[0], unpacked.mesh_slots[2]);
+        assert_eq!(unpacked.mesh_slots[1], unpacked.mesh_slots[4]);
+
+        let packed = PalettePlan::build(&inputs, true, true).unwrap();
+        assert_eq!(packed.buffers.len(), 1, "3 unique small palettes pack into 1 buffer");
+        assert_eq!(packed.mesh_slots[0], packed.mesh_slots[2]);
+        assert_eq!(packed.mesh_slots[1], packed.mesh_slots[4]);
+        assert!(packed.buffers[0].extent <= crate::palette_pack::PREV);
+
+        let mut bufs: Vec<Vec<u8>> = packed.buffers.iter().map(|b| vec![0u8; b.size]).collect();
+        let mut state = PaletteState::default();
+        let p0 = make_pose(8, 1.0);
+        let p1 = make_pose(8, 2.0);
+        let p2 = make_pose(8, 3.0);
+
+        // Initial write: current and previous both equal P0 (2 writes total, not 10).
+        let w = run_write(&packed, &mut state, &mut bufs, &p0);
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[0].1, 0);
+        assert_eq!(w[1].1, crate::palette_pack::PREV as u64);
+        assert_windows_match(&packed, &bufs, &mesh_bones, &p0, &p0);
+
+        // Repeated pose while already settled: 0 writes.
+        assert!(run_write(&packed, &mut state, &mut bufs, &p0).is_empty());
+
+        // Moving pose P1: current = P1, previous = P0.
+        let w = run_write(&packed, &mut state, &mut bufs, &p1);
+        assert_eq!(w.len(), 2);
+        assert_windows_match(&packed, &bufs, &mesh_bones, &p1, &p0);
+
+        // Next moving pose P2: current = P2, previous = P1.
+        let w = run_write(&packed, &mut state, &mut bufs, &p2);
+        assert_eq!(w.len(), 2);
+        assert_windows_match(&packed, &bufs, &mesh_bones, &p2, &p1);
+
+        // Settling frame (same pose P2): writes only previous at PREV (1 write).
+        let w = run_write(&packed, &mut state, &mut bufs, &p2);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].1, crate::palette_pack::PREV as u64);
+        assert_windows_match(&packed, &bufs, &mesh_bones, &p2, &p2);
+
+        // Settled frame: 0 writes.
+        assert!(run_write(&packed, &mut state, &mut bufs, &p2).is_empty());
+    }
+
+    #[test]
+    fn palette_plan_multipack_and_fallbacks() {
+        // Dedup reduces repeated palettes before packing so 8 meshes fit in 1 bucket.
+        let b_a: Vec<u32> = (0..82).collect();
+        let b_b: Vec<u32> = (0..9).collect();
+        let b_c: Vec<u32> = (0..30).collect();
+        let b_d: Vec<u32> = (0..44).collect();
+        let r_a = raw28_with_joints(&[[0, 1, 80, 81]]);
+        let r_b = raw28_with_joints(&[[0, 2, 7, 8]]);
+        let r_c = raw28_with_joints(&[[0, 10, 20, 29]]);
+        let r_d = raw28_with_joints(&[[0, 15, 30, 43]]);
+        let repeated: [(&[u8], &[u32]); 8] = [
+            (&r_a, &b_a), (&r_b, &b_b), (&r_c, &b_c), (&r_d, &b_d),
+            (&r_a, &b_a), (&r_b, &b_b), (&r_c, &b_c), (&r_d, &b_d),
+        ];
+        let dedup_packed = PalettePlan::build(&repeated, true, true).unwrap();
+        assert_eq!(dedup_packed.buffers.len(), 1);
+
+        // Distinct palettes exceeding PREV (340 bones total) pack into 2 multi-pack buckets.
+        let m0: Vec<u32> = (0..100).collect();
+        let m1: Vec<u32> = (1..101).collect();
+        let m2: Vec<u32> = (2..82).collect();
+        let m3: Vec<u32> = (3..63).collect();
+        let r100 = raw28_with_joints(&[[0, 50, 99, 1]]);
+        let r80 = raw28_with_joints(&[[0, 40, 79, 2]]);
+        let r60 = raw28_with_joints(&[[0, 30, 59, 3]]);
+        let big_inputs: [(&[u8], &[u32]); 4] = [(&r100, &m0), (&r100, &m1), (&r80, &m2), (&r60, &m3)];
+        let big_bones: [&[u32]; 4] = [&m0, &m1, &m2, &m3];
+        let mp = PalettePlan::build(&big_inputs, true, true).unwrap();
+        assert_eq!(mp.buffers.len(), 2);
+        let no_mp = PalettePlan::build(&big_inputs, true, false).unwrap();
+        assert_eq!(no_mp.buffers.len(), 4);
+
+        let mut bufs: Vec<Vec<u8>> = mp.buffers.iter().map(|b| vec![0u8; b.size]).collect();
+        let mut state = PaletteState::default();
+        let p0 = make_pose(105, 1.0);
+        let p1 = make_pose(105, 2.0);
+        assert_eq!(run_write(&mp, &mut state, &mut bufs, &p0).len(), 4);
+        assert_windows_match(&mp, &bufs, &big_bones, &p0, &p0);
+        assert_eq!(run_write(&mp, &mut state, &mut bufs, &p1).len(), 4);
+        assert_windows_match(&mp, &bufs, &big_bones, &p1, &p0);
+
+        // Out-of-range joint keeps its palette standalone (still deduped) and empty-bones mesh
+        // gets a zeroed buffer with 0 writes, while valid non-empty meshes still pack together.
+        let ok2 = raw28_with_joints(&[[0, 1, 0, 1]]);
+        let bad2 = raw28_with_joints(&[[0, 1, 2, 0]]);
+        let ok3 = raw28_with_joints(&[[0, 1, 2, 0]]);
+        let shared_bad = [0u32, 1];
+        let empty: [u32; 0] = [];
+        let good_a = [2u32, 3];
+        let good_b = [4u32, 5, 6];
+        let mixed: [(&[u8], &[u32]); 5] = [
+            (&ok2, &shared_bad),
+            (&bad2, &shared_bad),
+            (&ok2, &empty),
+            (&ok2, &good_a),
+            (&ok3, &good_b),
+        ];
+        let mixed_bones: [&[u32]; 5] = [&shared_bad, &shared_bad, &empty, &good_a, &good_b];
+        let plan = PalettePlan::build(&mixed, true, true).unwrap();
+        assert_eq!(plan.buffers.len(), 3, "1 packed (meshes 3+4) + 1 standalone deduped (0+1) + 1 empty (2)");
+        assert_eq!(plan.mesh_slots[0], plan.mesh_slots[1]);
+        assert_eq!(plan.mesh_slots[0].1, 0);
+        assert_eq!(plan.buffers[plan.mesh_slots[2].0].extent, 0);
+        assert_eq!(plan.mesh_slots[3].0, plan.mesh_slots[4].0);
+
+        let mut bufs: Vec<Vec<u8>> = plan.buffers.iter().map(|b| vec![0u8; b.size]).collect();
+        let mut state = PaletteState::default();
+        let q0 = make_pose(8, 1.0);
+        let q1 = make_pose(8, 2.0);
+        let w = run_write(&plan, &mut state, &mut bufs, &q0);
+        assert_eq!(w.len(), 4, "2 non-empty buffers x 2 (current + previous); empty buffer skipped");
+        assert_windows_match(&plan, &bufs, &mixed_bones, &q0, &q0);
+        // Out-of-range joint entry 2 in the standalone buffer remains zero.
+        let (bad_bi, _) = plan.mesh_slots[1];
+        assert!(bufs[bad_bi][2 * 48..3 * 48].iter().all(|&b| b == 0));
+        let _ = run_write(&plan, &mut state, &mut bufs, &q1);
+        assert_windows_match(&plan, &bufs, &mixed_bones, &q1, &q0);
+
+        // Validation errors: >256 palette entries, out-of-bounds bone, non-finite matrix.
+        let too_many: Vec<u32> = (0..=PREVIOUS_ENTRY as u32).collect();
+        assert!(PalettePlan::build(&[(&ok2, &too_many)], true, true).is_err());
+        let short_pose = make_pose(2, 1.0);
+        assert!(write_palettes(&plan, &mut state, &short_pose, |_, _, _| {}).is_err());
+        assert!(state.last_skin.is_none() && !state.settled);
+        let mut nan_pose = make_pose(8, 1.0);
+        nan_pose[2][0] = f32::NAN;
+        assert!(write_palettes(&plan, &mut state, &nan_pose, |_, _, _| {}).is_err());
+        assert!(state.last_skin.is_none() && !state.settled);
     }
 
 }

@@ -596,6 +596,40 @@ impl WaypointsLayout {
     }
 }
 
+impl WaypointsLayout {
+    /// Lists every sprite sheet referenced by the waypoints panel so the host can prefetch them
+    /// off the main thread (`Assets::prefetch_sheets`).
+    pub fn sheet_files(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = [&self.background, &self.left_hinge, &self.terror_icon, &self.overlay]
+            .into_iter()
+            .flatten()
+            .map(|i| i.file.as_str())
+            .collect();
+        out.push(&self.tabs.file);
+        out.push(&self.unselectable_file);
+        if let Some(f) = &self.selectable_file {
+            out.push(f);
+        }
+        if let Some(f) = &self.current_file {
+            out.push(f);
+        }
+        if let Some(c) = &self.close {
+            out.push(&c.file);
+        }
+        out.retain(|f| !f.is_empty());
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
+/// Lists every sprite sheet referenced by the installed waypoints layout for `variant`.
+pub fn sheet_files(assets: &Assets, variant: Variant) -> Vec<String> {
+    WaypointsLayout::load(assets, variant)
+        .map(|l| l.sheet_files().into_iter().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
 // ---------------------------------------------------------------- panel
 
 /// A request from the panel. Nothing is sent: the product decides what a choice does.

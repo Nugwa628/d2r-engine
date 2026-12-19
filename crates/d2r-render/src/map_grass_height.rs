@@ -30,7 +30,7 @@
 //!   A/B checks it against a CPU raster on a window with relief.
 use crate::{Error, Result};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 fn bad(s: impl ToString) -> Error {
@@ -65,6 +65,52 @@ pub fn enabled() -> bool {
 pub fn all_terrain() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("D2R_GRASS_HEIGHT_TERRAIN").is_ok_and(|v| v.trim() == "all"))
+}
+
+/// Pure switch rule for `D2R_GRASS_HEIGHT_CACHE`: unset or anything other than `"0"` skips the
+/// height render pass when the resident D16 target already holds the exact same square and draws.
+pub fn parse_height_cache_switch(v: Option<&str>) -> bool {
+    v.is_none_or(|v| v.trim() != "0")
+}
+
+/// Skip the 2048^2 D16 height render pass when the resident target already contains the exact
+/// result for the same immutable [`HeightSquare`] and ordered [`HeightDraw`] set. Default ON;
+/// `D2R_GRASS_HEIGHT_CACHE=0` redraws the height target every frame.
+pub fn height_cache_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_height_cache_switch(std::env::var("D2R_GRASS_HEIGHT_CACHE").ok().as_deref()))
+}
+
+static NEXT_HEIGHT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_height_id() -> u64 {
+    NEXT_HEIGHT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Default)]
+struct HeightCacheState {
+    last: Option<(u64, Vec<u64>)>,
+}
+
+impl HeightCacheState {
+    fn needs_record(&mut self, square_id: u64, draw_ids: impl Iterator<Item = u64> + Clone, enabled: bool) -> bool {
+        if !enabled {
+            self.last = None;
+            return true;
+        }
+        if self.last.as_ref().is_some_and(|(sq, ids)| *sq == square_id && ids.iter().copied().eq(draw_ids.clone())) {
+            return false;
+        }
+        let (sq, ids) = self.last.get_or_insert_with(|| (square_id, Vec::new()));
+        *sq = square_id;
+        ids.clear();
+        ids.extend(draw_ids);
+        true
+    }
+
+    fn invalidate(&mut self) {
+        self.last = None;
+    }
 }
 
 /// Strip probe (diagnostic, not a game shader): counts the placed records whose first float3 y is
@@ -131,6 +177,8 @@ pub struct HeightPass {
     terrain: Mutex<HashMap<String, Arc<HeightDraw>>>,
     probe: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
     probes: Mutex<Vec<Weak<StripProbe>>>,
+    /// Last `(square_id, draw_ids)` rasterized into `_texture` so unchanged frames skip redrawing t41.
+    cache: Mutex<HeightCacheState>,
 }
 
 fn uniform(binding: u32, size: u64) -> wgpu::BindGroupLayoutEntry {
@@ -182,7 +230,7 @@ impl HeightPass {
         if let Some(e) = crate::map_terrain::pollster_block(scope.pop()) {
             return Err(bad(format!("height pass pipeline validation: {e}")));
         }
-        Ok(Self { pipeline, layouts, _texture: texture, target, sampled, domain: Mutex::new(None), draws: Mutex::new(vec![]), terrain: Mutex::new(HashMap::new()), probe: (probe_pipeline, probe_layout), probes: Mutex::new(vec![]) })
+        Ok(Self { pipeline, layouts, _texture: texture, target, sampled, domain: Mutex::new(None), draws: Mutex::new(vec![]), terrain: Mutex::new(HashMap::new()), probe: (probe_pipeline, probe_layout), probes: Mutex::new(vec![]), cache: Mutex::default() })
     }
     /// The t41 view for the placement CS (bound as unfilterable float with the point s3).
     pub fn t41_view(&self) -> &wgpu::TextureView {
@@ -258,8 +306,21 @@ impl HeightPass {
         let tops: Vec<String> = rows.iter().filter(|(_, l)| l[0] > 0).take(top).map(|(k, l)| format!("{k} {}/{}", l[0], l[1])).collect();
         format!("strip records below -100 {below} of {total} in {} windows ({with} with any; terrain {}{held}) {}", rows.len(), if all_terrain() { "all +" } else { "grass-only " }, tops.join(" "))
     }
+    /// Clears the cached `(square, draws)` state so the next [`Self::record`] always rasterizes t41.
+    pub fn invalidate(&self) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.invalidate();
+        }
+    }
     /// The height pass for `square`: clear 1.0, then every draw with that square's camera.
+    /// Skipped when the resident target already holds the exact output of the same immutable
+    /// `square` and ordered `draws` (controlled by `D2R_GRASS_HEIGHT_CACHE`, default ON).
     pub fn record(&self, encoder: &mut wgpu::CommandEncoder, square: &HeightSquare, draws: &[Arc<HeightDraw>]) {
+        let draw_ids = draws.iter().map(|d| d.id);
+        let should_record = self.cache.lock().map(|mut c| c.needs_record(square.id, draw_ids, height_cache_enabled())).unwrap_or(true);
+        if !should_record {
+            return;
+        }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("grass height t41 pass"),
             color_attachments: &[],
@@ -295,6 +356,7 @@ fn check_bank(bank: &[u8]) -> Result<()> {
 /// (identity world). Root 3 is its root 3 with rows 21..24 = the height camera for the square.
 /// Static per window (the square does not move): written once at creation.
 pub struct HeightSquare {
+    id: u64,
     pub origin: [f32; 2],
     _roots: wgpu::Buffer,
     roots_group: wgpu::BindGroup,
@@ -316,13 +378,14 @@ impl HeightSquare {
         let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("grass height roots 0/3"), contents: &roots, usage: wgpu::BufferUsages::UNIFORM });
         let root = |r: u64| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &buf, offset: r * ROOT as u64, size: wgpu::BufferSize::new(ROOT as u64) });
         let roots_group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("grass height roots"), layout: &pass.layouts[0], entries: &[wgpu::BindGroupEntry { binding: 0, resource: root(0) }, wgpu::BindGroupEntry { binding: 3, resource: root(1) }] });
-        Ok(Self { origin, _roots: buf, roots_group })
+        Ok(Self { id: next_height_id(), origin, _roots: buf, roots_group })
     }
 }
 
 /// One window's terrain for the height pass: its terrain buffers (the same resources as its 878
 /// terrain draw) and the shared factor-1 domain basis.
 pub struct HeightDraw {
+    id: u64,
     terrain_group: wgpu::BindGroup,
     _draw_words: wgpu::Buffer,
     generated: u32,
@@ -359,7 +422,7 @@ impl HeightDraw {
             layout: &pass.layouts[1],
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: vb }, wgpu::BindGroupEntry { binding: 1, resource: ib }, wgpu::BindGroupEntry { binding: 2, resource: domain_binding }, wgpu::BindGroupEntry { binding: 3, resource: draw_words.as_entire_binding() }],
         });
-        Ok(Self { terrain_group, _draw_words: draw_words, generated: index_count, bounds, _lease: None, key: String::new() })
+        Ok(Self { id: next_height_id(), terrain_group, _draw_words: draw_words, generated: index_count, bounds, _lease: None, key: String::new() })
     }
     /// From a bound streamed window: the uploaded terrain vertex/index buffers of `source` (the
     /// same resources the 878 terrain draw binds). Returns the draw and the window's bank.
@@ -514,6 +577,40 @@ mod tests {
             let (u, v) = ((c[0] + 1.) / 2., (1. - c[1]) / 2.);
             assert!((u - uvd[0]).abs() < 1e-5 && (v - uvd[1]).abs() < 1e-5 && (c[2] - uvd[2]).abs() < 1e-6, "{p:?} -> {c:?}");
         }
+    }
+
+    #[test]
+    fn height_cache_switch_defaults_on() {
+        assert!(parse_height_cache_switch(None));
+        assert!(parse_height_cache_switch(Some("1")));
+        assert!(parse_height_cache_switch(Some("")));
+        assert!(!parse_height_cache_switch(Some("0")));
+        assert!(!parse_height_cache_switch(Some(" 0 ")));
+    }
+
+    #[test]
+    fn height_cache_skips_only_exact_same_square_and_draws() {
+        let mut cache = HeightCacheState::default();
+        // First call must always clear and rasterize even with an empty draw list.
+        assert!(cache.needs_record(1, [].into_iter(), true));
+        assert!(!cache.needs_record(1, [].into_iter(), true));
+        // Any change in draws (addition, order, replacement, removal) forces a redraw.
+        assert!(cache.needs_record(1, [10, 20].into_iter(), true));
+        assert!(!cache.needs_record(1, [10, 20].into_iter(), true));
+        assert!(cache.needs_record(1, [20, 10].into_iter(), true));
+        assert!(cache.needs_record(1, [20, 30].into_iter(), true));
+        assert!(cache.needs_record(1, [20].into_iter(), true));
+        // Moving to a new square ID forces a redraw; returning later also redraws.
+        assert!(cache.needs_record(2, [20].into_iter(), true));
+        assert!(!cache.needs_record(2, [20].into_iter(), true));
+        assert!(cache.needs_record(1, [20].into_iter(), true));
+        // Explicit invalidation forces a redraw.
+        cache.invalidate();
+        assert!(cache.needs_record(1, [20].into_iter(), true));
+        assert!(!cache.needs_record(1, [20].into_iter(), true));
+        // Disabling the switch always redraws and clears cached state.
+        assert!(cache.needs_record(1, [20].into_iter(), false));
+        assert!(cache.needs_record(1, [20].into_iter(), true));
     }
 }
 

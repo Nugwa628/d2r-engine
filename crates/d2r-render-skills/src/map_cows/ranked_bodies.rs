@@ -37,7 +37,11 @@ impl Cows {
         for loader in &mut self.ranked_bodies {
             if let Some(done) = loader.poll(visible.clone()) {
                 match done {
-                    Ok(kind) => self.kinds.push(kind),
+                    Ok(kind) => {
+                        // Ranked loaders only request nonzero tiers, never base kinds.
+                        debug_assert_ne!(kind.body_tier, 0);
+                        self.kinds.push(kind);
+                    }
                     Err(reason) => self.withheld.push((loader.kind.monstats.clone(), reason)),
                 }
             }

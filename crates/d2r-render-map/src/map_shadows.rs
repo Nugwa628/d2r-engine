@@ -84,6 +84,201 @@ pub fn set_shadow_quality(q: u32) -> Result<()> {
     SHADOW_QUALITY.store(q, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
+/// Directional shadow depth-texture copy cache switch (opt-in; default off).
+/// On: `D2R_SHADOW_CACHE=1` / `true` / `on` / `yes`.
+pub const SHADOW_CACHE_ENV: &str = "D2R_SHADOW_CACHE";
+
+/// Whether directional shadow caching (static Slice 0 D16 copy cache and empty Slice 1 skip) is enabled.
+///
+/// Defaults to `false` (opt-in via `D2R_SHADOW_CACHE=1` / `true` / `on` / `yes`): copying the
+/// 32 MiB 4096x4096 D16 shadow map regresses active walk and cast frames, while texel-snapped
+/// unjittered shadow projection, per-chunk shadow bundles, and spot-shadow caching stay enabled.
+pub fn shadow_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| shadow_cache_for(std::env::var(SHADOW_CACHE_ENV).ok().as_deref()))
+}
+
+fn shadow_cache_for(v: Option<&str>) -> bool {
+    v.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
+/// Texel-grid snapping switch for directional Slice 0 frustum fitting. Off: `D2R_SHADOW_TEXEL_SNAP=0`.
+pub const SHADOW_TEXEL_SNAP_ENV: &str = "D2R_SHADOW_TEXEL_SNAP";
+
+/// Whether directional Slice 0 snaps its light-space frustum bounds to the shadow-map texel grid.
+pub fn shadow_texel_snap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| shadow_texel_snap_for(std::env::var(SHADOW_TEXEL_SNAP_ENV).ok().as_deref()))
+}
+
+fn shadow_texel_snap_for(v: Option<&str>) -> bool {
+    !v.is_some_and(|s| s.trim() == "0")
+}
+
+fn canonical_f32_bits(v: f32) -> u32 {
+    if v == 0.0 { 0 } else { v.to_bits() }
+}
+
+/// Deterministic invalidation key for the cached static Slice 0 shadow depth layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaticSlice0Key {
+    pub clip_bits: [u32; 16],
+    pub static_casters_gen: u64,
+    pub hidden_hash: u64,
+}
+
+impl StaticSlice0Key {
+    pub fn new(clip: &M4, static_casters_gen: u64, hidden_hash: u64) -> Self {
+        Self { clip_bits: clip.map(canonical_f32_bits), static_casters_gen, hidden_hash }
+    }
+}
+
+/// Action to execute for directional Slice 0 on the current frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slice0Action {
+    /// Clear slice 0 and draw static and dynamic casters in a single pass.
+    RenderAllDirect,
+    /// Clear slice 0 and draw static casters directly into slice 0 (no dynamic casters).
+    RenderStaticDirect,
+    /// Render static casters into the static backing texture, copy to slice 0, then draw dynamic casters.
+    PromoteStaticAndDynamic,
+    /// Copy the already-clean slice 0 into the static backing texture, then draw dynamic casters into slice 0.
+    BackupLiveAndDynamic,
+    /// Copy the cached static backing texture into slice 0, then draw dynamic casters with Load.
+    CopyStaticAndDynamic,
+    /// Restore slice 0 from the cached static backing texture without opening a render pass.
+    RestoreStaticOnly,
+    /// Slice 0 already contains the exact clean static depth for this frame; skip all work.
+    SkipAll,
+}
+
+/// State machine tracking static Slice 0 caching and dynamic overlay dirtiness.
+#[derive(Clone, Debug, Default)]
+pub struct Slice0CacheState {
+    last_seen_key: Option<StaticSlice0Key>,
+    live_key: Option<StaticSlice0Key>,
+    live_dirty_dynamic: bool,
+    backup_key: Option<StaticSlice0Key>,
+}
+
+impl Slice0CacheState {
+    pub fn invalidate(&mut self) {
+        self.last_seen_key = None;
+        self.live_key = None;
+        self.live_dirty_dynamic = true;
+        self.backup_key = None;
+    }
+
+    pub fn plan(&mut self, enabled: bool, key: StaticSlice0Key, has_dynamic: bool) -> Slice0Action {
+        if !enabled {
+            self.invalidate();
+            return Slice0Action::RenderAllDirect;
+        }
+        if !has_dynamic {
+            if self.live_key.as_ref() == Some(&key) && !self.live_dirty_dynamic {
+                return Slice0Action::SkipAll;
+            }
+            if self.backup_key.as_ref() == Some(&key) {
+                self.live_key = Some(key.clone());
+                self.last_seen_key = Some(key);
+                self.live_dirty_dynamic = false;
+                return Slice0Action::RestoreStaticOnly;
+            }
+            self.live_key = Some(key.clone());
+            self.last_seen_key = Some(key);
+            self.live_dirty_dynamic = false;
+            return Slice0Action::RenderStaticDirect;
+        }
+        if self.backup_key.as_ref() == Some(&key) {
+            self.live_key = Some(key.clone());
+            self.last_seen_key = Some(key);
+            self.live_dirty_dynamic = true;
+            return Slice0Action::CopyStaticAndDynamic;
+        }
+        if self.live_key.as_ref() == Some(&key) && !self.live_dirty_dynamic {
+            self.backup_key = Some(key.clone());
+            self.last_seen_key = Some(key);
+            self.live_dirty_dynamic = true;
+            return Slice0Action::BackupLiveAndDynamic;
+        }
+        if self.last_seen_key.as_ref() == Some(&key) {
+            self.backup_key = Some(key.clone());
+            self.live_key = Some(key);
+            self.live_dirty_dynamic = true;
+            return Slice0Action::PromoteStaticAndDynamic;
+        }
+        self.last_seen_key = Some(key.clone());
+        self.live_key = Some(key);
+        self.live_dirty_dynamic = true;
+        Slice0Action::RenderAllDirect
+    }
+}
+
+/// Action to execute for directional Slice 1 on the current frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slice1Action {
+    /// Clear slice 1 and draw character/unit casters.
+    ClearAndDraw,
+    /// Clear slice 1 to the far depth value without drawing casters.
+    ClearOnly,
+    /// Slice 1 is already cleared and no casters draw this frame; skip the pass.
+    SkipClean,
+}
+
+/// State machine tracking whether directional Slice 1 already holds its clear value.
+#[derive(Clone, Debug, Default)]
+pub struct Slice1CacheState {
+    clean: bool,
+}
+
+impl Slice1CacheState {
+    pub fn invalidate(&mut self) {
+        self.clean = false;
+    }
+
+    pub fn plan(&mut self, enabled: bool, has_casters: bool) -> Slice1Action {
+        if !enabled {
+            self.clean = false;
+            return if has_casters { Slice1Action::ClearAndDraw } else { Slice1Action::ClearOnly };
+        }
+        if has_casters {
+            self.clean = false;
+            return Slice1Action::ClearAndDraw;
+        }
+        if self.clean {
+            Slice1Action::SkipClean
+        } else {
+            self.clean = true;
+            Slice1Action::ClearOnly
+        }
+    }
+
+    pub fn record_draws(&mut self, draws: usize) {
+        self.clean = draws == 0;
+    }
+}
+
+/// Deterministic FNV-1a hash of a window's hidden mesh set for cache invalidation.
+pub fn hash_hidden_meshes(hidden: &std::collections::BTreeSet<usize>) -> u64 {
+    if hidden.is_empty() {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &mesh in hidden {
+        h ^= mesh as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Determine which spatial chunks contain at least one hidden mesh draw.
+pub fn chunk_hidden_flags(chunk_members: &[&[usize]], draw_meshes: &[usize], hidden: &std::collections::BTreeSet<usize>) -> Vec<bool> {
+    if hidden.is_empty() {
+        return vec![false; chunk_members.len()];
+    }
+    chunk_members.iter().map(|members| members.iter().any(|&i| hidden.contains(&draw_meshes[i]))).collect()
+}
+
 /// Directional shadow resolution: default 4096 (BYTES).
 pub const DIRECTIONAL_RESOLUTION: u32 = 4096;
 /// Slice 0 key light (render mask 0x2000), slice 1 character view (0x4000).
@@ -423,6 +618,126 @@ pub fn fit_slice_opt(light_forward: [f32; 3], focus: [f32; 3], view: &M4, projec
     Ok(Some(SliceView { clip, texture, inverse_projection, pcss }))
 }
 
+fn quantize_shadow_extent(raw: f64, width: u32) -> f64 {
+    let texel = raw / f64::from(width.max(1));
+    // Add 2 texels headroom so flooring the light-space min bound always keeps max covered,
+    // and round up to a 1-unit step so camera translation keeps texel size strictly constant.
+    (raw + 2.0 * texel).ceil().max(1.0)
+}
+
+/// Slice fit with world-space shadow texel-grid snapping so camera translation shifts the
+/// ortho grid in exact integer texel steps (no edge swimming) and stationary frames stay
+/// bit-identical for static shadow caching.
+pub fn fit_slice_snapped_opt(light_forward: [f32; 3], focus: [f32; 3], view: &M4, projection: &M4, width: u32, key: bool) -> Result<Option<SliceView>> {
+    let eye_l = sub(focus, light_forward.map(|v| v * LIGHT_EYE_DISTANCE));
+    let iv_cam = inverse(view).ok_or_else(|| bad("singular camera view"))?;
+    let eye = [iv_cam[12], iv_cam[13], iv_cam[14]];
+    let inv_vp = inverse(&mul(view, projection)).ok_or_else(|| bad("singular camera view-projection"))?;
+    let ortho = crate::camera::is_orthographic(projection);
+    let centre = {
+        let o: [f32; 4] = std::array::from_fn(|c| 0.5 * inv_vp[8 + c] + inv_vp[12 + c]);
+        [o[0] / o[3], o[1] / o[3], o[2] / o[3]]
+    };
+    let ray = |ndc: [f32; 2]| -> ([f32; 3], [f32; 3]) {
+        if ortho {
+            let (hx, hy) = (ndc[0] / projection[0], ndc[1] / projection[5]);
+            let o = [0, 1, 2].map(|c| eye[c] + iv_cam[c] * hx + iv_cam[4 + c] * hy);
+            (o, norm(sub(centre, eye)))
+        } else {
+            (eye, corner_ray(&inv_vp, eye, ndc))
+        }
+    };
+    let (above, below) = if key { (focus[1] + KEY_PLANE_ABOVE, (focus[1] as f64 - KEY_PLANE_BELOW) as f32) } else { (focus[1] + CHARACTER_PLANE_ABOVE, focus[1]) };
+    let mut pts = Vec::with_capacity(6);
+    for x in [-1f32, 1.] {
+        let (o, d) = ray([x, -1.]);
+        pts.push(hit_plane_y(o, d, above));
+    }
+    let mut low = Vec::with_capacity(4);
+    for i in 2..6 {
+        let ndc = [if i & 1 == 1 { 1. } else { -1. }, if (i >> 1) & 1 == 1 { -1. } else { 1. }];
+        let (o, d) = ray(ndc);
+        let p = hit_plane_y(o, d, below);
+        pts.push(p);
+        low.push(p);
+    }
+    // Pure orthonormal light basis in f64 (independent of camera/focus translation).
+    let lf = light_forward.map(f64::from);
+    let len_z = (lf[0] * lf[0] + lf[1] * lf[1] + lf[2] * lf[2]).sqrt();
+    need(len_z.is_finite() && len_z > 1e-12, "finite light forward")?;
+    let z_axis = [-lf[0] / len_z, -lf[1] / len_z, -lf[2] / len_z];
+    let x_raw = [z_axis[2], 0.0, -z_axis[0]];
+    let len_x = (x_raw[0] * x_raw[0] + x_raw[2] * x_raw[2]).sqrt();
+    need(len_x.is_finite() && len_x > 1e-12, "non-vertical light forward")?;
+    let x_axis = [x_raw[0] / len_x, 0.0, x_raw[2] / len_x];
+    let y_axis = [
+        z_axis[1] * x_axis[2] - z_axis[2] * x_axis[1],
+        z_axis[2] * x_axis[0] - z_axis[0] * x_axis[2],
+        z_axis[0] * x_axis[1] - z_axis[1] * x_axis[0],
+    ];
+    let dot64 = |a: [f64; 3], p: [f32; 3]| a[0] * f64::from(p[0]) + a[1] * f64::from(p[1]) + a[2] * f64::from(p[2]);
+    let (mut mn_x, mut mx_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut mn_y, mut mx_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut mn_z, mut mx_z) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &p in &pts {
+        let (x, y, z) = (dot64(x_axis, p), dot64(y_axis, p), dot64(z_axis, p));
+        mn_x = mn_x.min(x);
+        mx_x = mx_x.max(x);
+        mn_y = mn_y.min(y);
+        mx_y = mx_y.max(y);
+        mn_z = mn_z.min(z);
+        mx_z = mx_z.max(z);
+    }
+    let z_eye = dot64(z_axis, eye_l);
+    let max_z_world = if key {
+        z_eye + f64::from(KEY_MAX_Z)
+    } else {
+        low.iter().map(|p| dot64(z_axis, [p[0], above, p[2]])).fold(mx_z, f64::max)
+    };
+    need([mn_x, mx_x, mn_y, mx_y, mn_z, max_z_world].iter().all(|v| v.is_finite()), "finite light-space points")?;
+    if !(mx_x > mn_x && mx_y > mn_y && max_z_world > mn_z) {
+        return Ok(None);
+    }
+    let w_snap = quantize_shadow_extent(mx_x - mn_x, width);
+    let h_snap = quantize_shadow_extent(mx_y - mn_y, width);
+    let texel_x = w_snap / f64::from(width.max(1));
+    let texel_y = h_snap / f64::from(width.max(1));
+    let world_l = (mn_x / texel_x).floor() * texel_x;
+    let world_r = world_l + w_snap;
+    let world_b = (mn_y / texel_y).floor() * texel_y;
+    let world_t = world_b + h_snap;
+    let z_far = mn_z.floor();
+    let z_near = max_z_world.ceil();
+    let cx = 0.5 * (world_l + world_r);
+    let cy = 0.5 * (world_b + world_t);
+    let cz = z_near + 1.0;
+    let n = (cz - z_far) as f32;
+    let f = (cz - z_near) as f32;
+    let v_snapped: M4 = [
+        x_axis[0] as f32, y_axis[0] as f32, z_axis[0] as f32, 0.0,
+        x_axis[1] as f32, y_axis[1] as f32, z_axis[1] as f32, 0.0,
+        x_axis[2] as f32, y_axis[2] as f32, z_axis[2] as f32, 0.0,
+        (-cx) as f32,     (-cy) as f32,     (-cz) as f32,     1.0,
+    ];
+    let p = ortho_off_center_rh((-0.5 * w_snap) as f32, (0.5 * w_snap) as f32, (-0.5 * h_snap) as f32, (0.5 * h_snap) as f32, n, f);
+    // Compute clip in f64 so world-space translation cancels cleanly with full precision.
+    let inv_w = 2.0 / w_snap;
+    let inv_h = 2.0 / h_snap;
+    let inv_d = 1.0 / (z_near - z_far);
+    let clip: M4 = [
+        (x_axis[0] * inv_w) as f32, (y_axis[0] * inv_h) as f32, (z_axis[0] * inv_d) as f32, 0.0,
+        (x_axis[1] * inv_w) as f32, (y_axis[1] * inv_h) as f32, (z_axis[1] * inv_d) as f32, 0.0,
+        (x_axis[2] * inv_w) as f32, (y_axis[2] * inv_h) as f32, (z_axis[2] * inv_d) as f32, 0.0,
+        (-cx * inv_w) as f32,       (-cy * inv_h) as f32,       (-z_far * inv_d) as f32,    1.0,
+    ];
+    let _ = v_snapped;
+    let texture = mul(&clip, &TEXTURE_BIAS);
+    let inverse_projection = inverse(&p).ok_or_else(|| bad("singular light projection"))?;
+    let pcss = [SOFT_SHADOW_BLUR / w_snap as f32, SOFT_SHADOW_BLUR / h_snap as f32, f];
+    need(clip.iter().chain(&texture).chain(&inverse_projection).all(|x| x.is_finite()), "finite slice matrices")?;
+    Ok(Some(SliceView { clip, texture, inverse_projection, pcss }))
+}
+
 /// Light state of one frame: slice 0 (key, pitch replaced) and slice 1
 /// (character view; rotation HYPOTHESIS = key yaw + key pitch, mode 1 of
 /// the original view). Slice 1 holds only its clear value 0 here; with the GREATER
@@ -462,6 +777,20 @@ impl FrameLight {
     /// light1124 (B10): [`Self::from_bank`] with `Ok(None)` for an empty light volume.
     pub fn try_from_bank(bank: &[u8], focus: [f32; 3], view: &M4, projection: &M4, quality: u32) -> Result<Option<Self>> {
         Self::try_with_character_darkness(key_forward_from_bank(bank, view)?, focus, view, projection, quality, character_darkness_from_bank(bank)?)
+    }
+    /// Fits Slice 0 using the texel-grid snapped ortho frustum when [`shadow_texel_snap_on`] is active,
+    /// stabilizing shadow edges during camera motion and keeping stationary frames bit-identical for caching.
+    pub fn try_from_bank_snapped(bank: &[u8], focus: [f32; 3], view: &M4, projection: &M4, quality: u32) -> Result<Option<Self>> {
+        if !shadow_texel_snap_on() {
+            return Self::try_from_bank(bank, focus, view, projection, quality);
+        }
+        let key_forward = key_yaw_diag(key_forward_from_bank(bank, view)?);
+        let character_darkness = character_darkness_from_bank(bank)?;
+        let f0 = key_slice_forward(key_forward, key_shadow_pitch());
+        let Some(slice0) = fit_slice_snapped_opt(f0, focus, view, projection, DIRECTIONAL_RESOLUTION, true)? else { return Ok(None) };
+        let Some(slice1) = fit_slice_opt(norm(key_forward), focus, view, projection, DIRECTIONAL_RESOLUTION, false)? else { return Ok(None) };
+        let receiver = ReceiverRows::new(view, &slice0, &slice1, filter_mode(quality)?, character_darkness, 0.)?;
+        Ok(Some(Self { key_forward, slice0, slice1, receiver }))
     }
     pub fn receipt(&self) -> serde_json::Value {
         let darkness = self.receiver.rows.iter().find(|(r, _)| *r == 49).map(|(_, v)| v[0]);
@@ -1262,7 +1591,7 @@ impl ShadowTargets {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: SHADOW_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let slice = |i: u32| {
@@ -1283,6 +1612,54 @@ impl ShadowTargets {
         });
         let (s3, s6) = Self::samplers(device, compare);
         Self { texture, slice_views, array_view, s3, s6 }
+    }
+
+    /// Allocates a single-layer D16 backing texture for caching static directional Slice 0 geometry.
+    pub fn create_static_slice0(device: &wgpu::Device) -> (wgpu::Texture, wgpu::TextureView) {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("directional shadow static slice0 cache"),
+            size: wgpu::Extent3d { width: DIRECTIONAL_RESOLUTION, height: DIRECTIONAL_RESOLUTION, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SHADOW_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("directional shadow static slice0 view"),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            ..Default::default()
+        });
+        (texture, view)
+    }
+
+    /// Copies the cached static backing texture into directional Slice 0.
+    pub fn copy_slice0_from(&self, encoder: &mut wgpu::CommandEncoder, src: &wgpu::Texture) {
+        encoder.copy_texture_to_texture(
+            src.as_image_copy(),
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d { width: DIRECTIONAL_RESOLUTION, height: DIRECTIONAL_RESOLUTION, depth_or_array_layers: 1 },
+        );
+    }
+
+    /// Copies the current directional Slice 0 into the static backing texture.
+    pub fn copy_slice0_to(&self, encoder: &mut wgpu::CommandEncoder, dst: &wgpu::Texture) {
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            dst.as_image_copy(),
+            wgpu::Extent3d { width: DIRECTIONAL_RESOLUTION, height: DIRECTIONAL_RESOLUTION, depth_or_array_layers: 1 },
+        );
     }
 
     pub fn samplers(device: &wgpu::Device, compare: wgpu::CompareFunction) -> (wgpu::Sampler, wgpu::Sampler) {
@@ -1479,11 +1856,11 @@ impl CasterPipeline {
     }
     /// Light clip rows of this frame (ring slot `slot` of 3).
     pub fn write_view(&self, queue: &wgpu::Queue, slot: u32, clip: &M4) {
-        let mut cb = vec![0u8; 1536];
+        let mut bytes = [0u8; 64];
         for (i, v) in clip.iter().enumerate() {
-            cb[21 * 16 + i * 4..21 * 16 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
-        crate::frame_upload::write(queue, &self.view_cb, slot as u64 * 1536, &cb); // 900: frame-thread belt
+        crate::frame_upload::write(queue, &self.view_cb, slot as u64 * 1536 + 21 * 16, &bytes);
     }
 }
 
@@ -1509,11 +1886,15 @@ impl CasterDraw {
         caster_pipeline_index(self.cull, self.mirrored)
     }
 }
-/// 900: a spatially compact run of caster draws recorded once per view slot.
+/// A spatially compact run of caster draws recorded once per view slot.
 struct CasterChunk {
     /// Union of the members' world AABBs.
     bounds: [[f32; 3]; 2],
     draws: usize,
+    /// Indices into `CasterWindow::draws` belonging to this chunk (used when only this chunk has hidden roof meshes).
+    members: Vec<usize>,
+    /// True when at least one draw in `members` is currently in `CasterWindow::hidden`.
+    has_hidden: bool,
     bundles: [wgpu::RenderBundle; 3],
 }
 /// 900: draws per caster chunk.
@@ -1529,15 +1910,16 @@ pub struct CasterWindow {
     draws: Vec<CasterDraw>,
     /// Static (cull back, cull none, mirrored cull front) caster pipelines ([`caster_pipeline_index`]).
     pipelines: [wgpu::RenderPipeline; 3],
-    /// loadperf dynfix: the dynamic-offset caster pipelines matching `dyn_group` (same order). The direct
-    /// (roof-hide) path must draw with these whenever it binds `dyn_group`; the static `pipelines` reject it.
+    /// Dynamic-offset caster pipelines matching `dyn_group` (same order). Direct draws
+    /// must bind these whenever using `dyn_group`; the static `pipelines` reject it.
     dyn_pipelines: Option<[wgpu::RenderPipeline; 3]>,
     /// Admitted models left out of slice 0 by the shadowMask gate.
     gated: usize,
     chunks: Vec<CasterChunk>,
-    /// `ModelFacts::mesh` numbers left out while their entity fades without
-    /// keep-shadow (`map_roof_fade::pass_mask`). Non-empty: the chunk bundles are bypassed.
+    /// `ModelFacts::mesh` numbers left out while their entity fades without keep-shadow.
     hidden: std::collections::BTreeSet<usize>,
+    /// Deterministic hash of `hidden` for shadow cache invalidation.
+    hidden_hash: u64,
     /// Union world AABB of all caster draws in this window for O(1) whole-window clip cull.
     window_bounds: Option<[[f32; 3]; 2]>,
 }
@@ -1814,7 +2196,7 @@ impl CasterWindow {
             }
             Some([lo, hi])
         };
-        Ok(Self { window: window.clone(), input: input.clone(), _roots0: roots0, dyn_group, draws, chunks, pipelines: [pipe.pipeline.clone(), pipe.pipeline_cull_none.clone(), pipe.pipeline_mirrored.clone()], dyn_pipelines, gated, hidden: Default::default(), window_bounds })
+        Ok(Self { window: window.clone(), input: input.clone(), _roots0: roots0, dyn_group, draws, chunks, pipelines: [pipe.pipeline.clone(), pipe.pipeline_cull_none.clone(), pipe.pipeline_mirrored.clone()], dyn_pipelines, gated, hidden: Default::default(), hidden_hash: 0, window_bounds })
     }
     pub fn window(&self) -> &Window {
         &self.window
@@ -1858,7 +2240,22 @@ impl CasterWindow {
             return false;
         }
         self.hidden = hidden.clone();
+        self.hidden_hash = hash_hidden_meshes(&self.hidden);
+        if self.hidden.is_empty() {
+            for c in &mut self.chunks {
+                c.has_hidden = false;
+            }
+        } else {
+            for c in &mut self.chunks {
+                c.has_hidden = c.members.iter().any(|&i| self.hidden.contains(&self.draws[i].mesh));
+            }
+        }
         true
+    }
+
+    /// Deterministic hash of the window's currently hidden roof meshes (0 when none hidden).
+    pub fn hidden_hash(&self) -> u64 {
+        self.hidden_hash
     }
 
     /// Collect visible chunk render bundles into `out` so the caller can
@@ -1870,32 +2267,125 @@ impl CasterWindow {
         clip: &M4,
         out: &mut Vec<&'a wgpu::RenderBundle>,
     ) -> Option<(usize, usize)> {
-        // int-z23 merge: like `record`, chunk bundles only serve when no roof-hide mesh is hidden.
-        if self.chunks.is_empty() || !self.hidden.is_empty() {
-            return None;
+        let start = out.len();
+        let (has_partial, drawn, culled) = self.collect_bundles_partial(slot, clip, out);
+        if has_partial {
+            out.truncate(start);
+            None
+        } else {
+            Some((drawn, culled))
+        }
+    }
+
+    /// Collects pre-recorded chunk bundles for all visible unaffected chunks even when some roof
+    /// meshes in this window are hidden. Returns `(needs_partial_direct, bundled_draws, culled_draws)`.
+    /// When `needs_partial_direct` is true, the caller runs [`Self::record_partial`] after executing bundles.
+    pub fn collect_bundles_partial<'a>(
+        &'a self,
+        slot: u32,
+        clip: &M4,
+        out: &mut Vec<&'a wgpu::RenderBundle>,
+    ) -> (bool, usize, usize) {
+        if self.chunks.is_empty() {
+            return (!self.draws.is_empty(), 0, 0);
         }
         if caster_bounds_cull_on() {
             if self.draws.is_empty() {
-                return Some((0, 0));
+                return (false, 0, 0);
             }
             if let Some(wb) = &self.window_bounds {
                 if !box_in_clip(wb, clip) {
-                    return Some((0, self.draws.len()));
+                    return (false, 0, self.draws.len());
                 }
             }
         }
-        let mut n = (0, 0);
+        let mut bundled = 0usize;
+        let mut culled = 0usize;
+        let mut has_partial = false;
         let s = slot as usize % 3;
         for c in &self.chunks {
-            if box_in_clip(&c.bounds, clip) {
-                out.push(&c.bundles[s]);
-                n.0 += c.draws;
+            if !box_in_clip(&c.bounds, clip) {
+                culled += c.draws;
+            } else if c.has_hidden {
+                has_partial = true;
             } else {
-                n.1 += c.draws;
+                out.push(&c.bundles[s]);
+                bundled += c.draws;
             }
         }
-        Some(n)
+        (has_partial, bundled, culled)
     }
+
+    /// Records only the visible non-hidden draws belonging to chunks that contain hidden roof meshes
+    /// (or all draws if the window has no spatial chunks). Leaves the static cull-back pipeline bound on exit.
+    pub fn record_partial(&self, pass: &mut wgpu::RenderPass<'_>, slot: u32, clip: &M4) -> (usize, usize) {
+        if self.chunks.is_empty() {
+            return self.record_direct(pass, slot, clip, 0..self.draws.len());
+        }
+        let mut n = (0, 0);
+        let mut bound: (bool, usize) = (false, 0);
+        for c in &self.chunks {
+            if !c.has_hidden || !box_in_clip(&c.bounds, clip) {
+                continue;
+            }
+            self.record_indices(pass, slot, clip, &c.members, &mut bound, &mut n);
+        }
+        if bound != (false, 0) {
+            pass.set_pipeline(&self.pipelines[0]);
+        }
+        n
+    }
+
+    fn record_direct(&self, pass: &mut wgpu::RenderPass<'_>, slot: u32, clip: &M4, indices: std::ops::Range<usize>) -> (usize, usize) {
+        let mut n = (0, 0);
+        let mut bound: (bool, usize) = (false, 0);
+        for idx in indices {
+            self.record_one(pass, slot, clip, idx, &mut bound, &mut n);
+        }
+        if bound != (false, 0) {
+            pass.set_pipeline(&self.pipelines[0]);
+        }
+        n
+    }
+
+    fn record_indices(&self, pass: &mut wgpu::RenderPass<'_>, slot: u32, clip: &M4, indices: &[usize], bound: &mut (bool, usize), n: &mut (usize, usize)) {
+        for &idx in indices {
+            self.record_one(pass, slot, clip, idx, bound, n);
+        }
+    }
+
+    fn record_one(&self, pass: &mut wgpu::RenderPass<'_>, slot: u32, clip: &M4, idx: usize, bound: &mut (bool, usize), n: &mut (usize, usize)) {
+        let d = &self.draws[idx];
+        if self.hidden.contains(&d.mesh) {
+            return;
+        }
+        if !box_in_clip(&d.bounds, clip) {
+            n.1 += 1;
+            return;
+        }
+        let want = match (&d.groups, &self.dyn_group, &self.dyn_pipelines) {
+            (Some(_), _, _) => (false, d.variant()),
+            (None, Some(_), Some(_)) => (true, d.variant()),
+            _ => return,
+        };
+        if want != *bound {
+            *bound = want;
+            match (bound.0, &self.dyn_pipelines) {
+                (true, Some(dp)) => pass.set_pipeline(&dp[bound.1]),
+                _ => pass.set_pipeline(&self.pipelines[bound.1]),
+            }
+        }
+        if let Some(ref gs) = d.groups {
+            pass.set_bind_group(0, &gs[slot as usize], &[]);
+        } else if let Some(ref dg) = self.dyn_group {
+            pass.set_bind_group(0, dg, &[d.root0_offset, (slot % 3) * 1536]);
+        }
+        pass.set_vertex_buffer(0, d.vertices.slice(..));
+        pass.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..d.count, 0, 0..1);
+        n.0 += 1;
+    }
+
     pub fn record(&self, pass: &mut wgpu::RenderPass<'_>, slot: u32, clip: &M4) -> (usize, usize) {
         if caster_bounds_cull_on() {
             if self.draws.is_empty() {
@@ -1907,78 +2397,52 @@ impl CasterWindow {
                 }
             }
         }
-        if !self.chunks.is_empty() && self.hidden.is_empty() {
+        if !self.chunks.is_empty() {
             let mut n = (0, 0);
+            let mut has_partial = false;
             if caster_bounds_cull_on() && self.chunks.len() <= 64 {
                 let mut arr: [Option<&wgpu::RenderBundle>; 64] = [None; 64];
                 let mut len = 0usize;
                 for c in &self.chunks {
-                    if box_in_clip(&c.bounds, clip) {
+                    if !box_in_clip(&c.bounds, clip) {
+                        n.1 += c.draws;
+                    } else if c.has_hidden {
+                        has_partial = true;
+                    } else {
                         arr[len] = Some(&c.bundles[slot as usize % 3]);
                         len += 1;
                         n.0 += c.draws;
-                    } else {
-                        n.1 += c.draws;
                     }
                 }
                 if len > 0 {
                     pass.execute_bundles(arr[..len].iter().map(|b| b.unwrap()));
                     pass.set_pipeline(&self.pipelines[0]);
                 }
-                return n;
-            }
-            let mut list = Vec::with_capacity(self.chunks.len());
-            for c in &self.chunks {
-                if box_in_clip(&c.bounds, clip) {
-                    list.push(&c.bundles[slot as usize % 3]);
-                    n.0 += c.draws;
-                } else {
-                    n.1 += c.draws;
+            } else {
+                let mut list = Vec::with_capacity(self.chunks.len());
+                for c in &self.chunks {
+                    if !box_in_clip(&c.bounds, clip) {
+                        n.1 += c.draws;
+                    } else if c.has_hidden {
+                        has_partial = true;
+                    } else {
+                        list.push(&c.bundles[slot as usize % 3]);
+                        n.0 += c.draws;
+                    }
+                }
+                if !list.is_empty() {
+                    pass.execute_bundles(list);
+                    pass.set_pipeline(&self.pipelines[0]);
                 }
             }
-            if !list.is_empty() {
-                pass.execute_bundles(list);
-                pass.set_pipeline(&self.pipelines[0]);
+            if has_partial {
+                let (p0, p1) = self.record_partial(pass, slot, clip);
+                n.0 += p0;
+                n.1 += p1;
             }
             return n;
         }
-        let mut n = (0, 0);
-        // loadperf dynfix (ZIP 47 River of Flame / roof-hide): a draw without static groups binds the
-        // dynamic-offset window group, which only the dyn pipelines accept ('895 caster dyn' layout).
-        // The pass enters with the static cull-back pipeline bound, so the first dynamic draw switches to the
-        // matching dyn variant, and the static cull-back pipeline is restored on exit for later direct draws.
-        let mut bound: (bool, usize) = (false, 0);
-        for d in self.draws.iter().filter(|d| !self.hidden.contains(&d.mesh)) {
-            if !box_in_clip(&d.bounds, clip) {
-                n.1 += 1;
-                continue;
-            }
-            let want = match (&d.groups, &self.dyn_group, &self.dyn_pipelines) {
-                (Some(_), _, _) => (false, d.variant()),
-                (None, Some(_), Some(_)) => (true, d.variant()),
-                _ => continue, // unreachable: a draw has static groups or the window has the dynamic group and its pipelines
-            };
-            if want != bound {
-                bound = want;
-                match (bound.0, &self.dyn_pipelines) {
-                    (true, Some(dp)) => pass.set_pipeline(&dp[bound.1]),
-                    _ => pass.set_pipeline(&self.pipelines[bound.1]),
-                }
-            }
-            if let Some(ref gs) = d.groups {
-                pass.set_bind_group(0, &gs[slot as usize], &[]);
-            } else if let Some(ref dg) = self.dyn_group {
-                pass.set_bind_group(0, dg, &[d.root0_offset, (slot % 3) * 1536]);
-            }
-            pass.set_vertex_buffer(0, d.vertices.slice(..));
-            pass.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..d.count, 0, 0..1);
-            n.0 += 1;
-        }
-        if bound != (false, 0) {
-            pass.set_pipeline(&self.pipelines[0]);
-        }
-        n
+        self.record_direct(pass, slot, clip, 0..self.draws.len())
     }
 }
 /// Break `CasterWindow` chunks at 48-unit spatial cell boundaries
@@ -2100,7 +2564,7 @@ fn build_chunks(device: &wgpu::Device, pipe: &CasterPipeline, draws: &[CasterDra
                 }
                 e.finish(&wgpu::RenderBundleDescriptor { label: Some("900 shadow caster chunk (bundle)") })
             });
-            CasterChunk { bounds: [lo, hi], draws: members.len(), bundles }
+            CasterChunk { bounds: [lo, hi], draws: sorted_members.len(), members: sorted_members, has_hidden: false, bundles }
         })
         .collect()
 }
@@ -2396,4 +2860,156 @@ fn oriented_aabb_cache_reuses_entries_and_matches_direct_decode() {
         let direct = d2r_map::caster_bounds::raw20_world_aabb(&verts, &world).unwrap();
         assert_eq!(cached, direct);
     }
+}
+
+#[test]
+fn shadow_cache_and_texel_snap_env_gates() {
+    assert!(!shadow_cache_for(None));
+    assert!(!shadow_cache_for(Some("")));
+    assert!(!shadow_cache_for(Some("0")));
+    assert!(!shadow_cache_for(Some(" 0 ")));
+    assert!(!shadow_cache_for(Some("false")));
+    assert!(shadow_cache_for(Some("1")));
+    assert!(shadow_cache_for(Some(" 1 ")));
+    assert!(shadow_cache_for(Some("true")));
+    assert!(shadow_cache_for(Some("TRUE")));
+    assert!(shadow_cache_for(Some("on")));
+    assert!(shadow_cache_for(Some("yes")));
+    assert!(shadow_texel_snap_for(None));
+    assert!(shadow_texel_snap_for(Some("1")));
+    assert!(!shadow_texel_snap_for(Some("0")));
+    assert!(!shadow_texel_snap_for(Some(" 0 ")));
+}
+
+#[test]
+fn shadow_frustum_unjittered_and_texel_snapped_stability() {
+    // Gameplay-like camera looking downward at focus with reverse-Z infinite perspective projection.
+    let focus = [120.0f32, 0.0, -80.0];
+    let cam_offset = [0.0f32, 42.0, 48.0];
+    let make_view = |f: [f32; 3]| -> M4 {
+        let eye = [f[0] + cam_offset[0], f[1] + cam_offset[1], f[2] + cam_offset[2]];
+        let dir = norm(sub(f, eye));
+        look_to_rh(eye, dir)
+    };
+    let aspect = 16.0f32 / 9.0;
+    let fy = 1.0f32 / (20.0f32.to_radians() * 0.5).tan();
+    let fx = fy / aspect;
+    let near = 10.0f32;
+    let unjittered_proj: M4 = [
+        fx, 0., 0., 0.,
+        0., fy, 0., 0.,
+        0., 0., 0., -1.,
+        0., 0., near, 0.,
+    ];
+    let mut jittered_proj = unjittered_proj;
+    // Simulate SMAA T2x ±0.25 px subpixel jitter in clip space.
+    jittered_proj[8] += 0.25 * 2.0 / 1920.0;
+    jittered_proj[9] -= 0.25 * 2.0 / 1080.0;
+
+    let light_fwd = key_slice_forward([-0.43426096, -0.7372773, 0.51753217], DEFAULT_SHADOW_PITCH);
+    let view0 = make_view(focus);
+
+    // Unjittered fit stays bit-identical across frames, while jittered projection perturbs the un-snapped clip.
+    let raw_unjit = fit_slice_opt(light_fwd, focus, &view0, &unjittered_proj, DIRECTIONAL_RESOLUTION, true).unwrap().unwrap();
+    let raw_jit = fit_slice_opt(light_fwd, focus, &view0, &jittered_proj, DIRECTIONAL_RESOLUTION, true).unwrap().unwrap();
+    assert_ne!(raw_unjit.clip.map(canonical_f32_bits), raw_jit.clip.map(canonical_f32_bits));
+
+    let snap0 = fit_slice_snapped_opt(light_fwd, focus, &view0, &unjittered_proj, DIRECTIONAL_RESOLUTION, true).unwrap().unwrap();
+    let snap0_again = fit_slice_snapped_opt(light_fwd, focus, &view0, &unjittered_proj, DIRECTIONAL_RESOLUTION, true).unwrap().unwrap();
+    assert_eq!(snap0.clip.map(canonical_f32_bits), snap0_again.clip.map(canonical_f32_bits));
+
+    // Pan the camera smoothly and verify a fixed world anchor stays locked to the shadow texel grid (no swimming).
+    let anchor = [focus[0] + 3.5, 0.0, focus[2] - 2.25];
+    let texel_uv = |s: &SliceView| -> [f64; 2] {
+        let t = transform(anchor, &s.texture);
+        [f64::from(t[0]) * f64::from(DIRECTIONAL_RESOLUTION), f64::from(t[1]) * f64::from(DIRECTIONAL_RESOLUTION)]
+    };
+    let uv0 = texel_uv(&snap0);
+    for step in 1..=8 {
+        let f_pan = [focus[0] + step as f32 * 0.37, focus[1], focus[2] - step as f32 * 0.29];
+        let v_pan = make_view(f_pan);
+        let snap_pan = fit_slice_snapped_opt(light_fwd, f_pan, &v_pan, &unjittered_proj, DIRECTIONAL_RESOLUTION, true).unwrap().unwrap();
+        let uvp = texel_uv(&snap_pan);
+        let du = uvp[0] - uv0[0];
+        let dv = uvp[1] - uv0[1];
+        assert!((du - du.round()).abs() < 1e-2, "step {step}: shadow texel U swam by non-integer {du}");
+        assert!((dv - dv.round()).abs() < 1e-2, "step {step}: shadow texel V swam by non-integer {dv}");
+        // Focus point must remain strictly inside the snapped shadow frustum.
+        let c = transform(f_pan, &snap_pan.clip);
+        assert!(c[0] >= -1.0 && c[0] <= 1.0 && c[1] >= -1.0 && c[1] <= 1.0 && c[2] >= 0.0 && c[2] <= 1.0);
+    }
+}
+
+#[test]
+fn static_slice0_key_invalidation_and_cache_state_machine() {
+    let mut clip_a = [0.0f32; 16];
+    clip_a[0] = 1.0;
+    clip_a[5] = -0.0;
+    let mut clip_a_pos_zero = clip_a;
+    clip_a_pos_zero[5] = 0.0;
+    let mut clip_b = clip_a;
+    clip_b[12] = 0.25;
+
+    let k1 = StaticSlice0Key::new(&clip_a, 10, 0);
+    let k1_same = StaticSlice0Key::new(&clip_a_pos_zero, 10, 0);
+    assert_eq!(k1, k1_same, "-0.0 and +0.0 canonicalize identically");
+    assert_ne!(k1, StaticSlice0Key::new(&clip_b, 10, 0), "clip change invalidates key");
+    assert_ne!(k1, StaticSlice0Key::new(&clip_a, 11, 0), "caster generation change invalidates key");
+    assert_ne!(k1, StaticSlice0Key::new(&clip_a, 10, 99), "hidden roof hash change invalidates key");
+
+    let mut s0 = Slice0CacheState::default();
+    // Static-only flow: first frame draws static directly, second frame skips completely.
+    assert_eq!(s0.plan(true, k1.clone(), false), Slice0Action::RenderStaticDirect);
+    assert_eq!(s0.plan(true, k1.clone(), false), Slice0Action::SkipAll);
+    // Dynamic caster appears while slice0 already has clean static: back up live slice0 without re-rendering static.
+    assert_eq!(s0.plan(true, k1.clone(), true), Slice0Action::BackupLiveAndDynamic);
+    assert_eq!(s0.plan(true, k1.clone(), true), Slice0Action::CopyStaticAndDynamic);
+    // Dynamic caster disappears: restore clean static once, then skip completely on subsequent frames.
+    assert_eq!(s0.plan(true, k1.clone(), false), Slice0Action::RestoreStaticOnly);
+    assert_eq!(s0.plan(true, k1.clone(), false), Slice0Action::SkipAll);
+
+    // Cold dynamic motion promotes static backup on the second consecutive matching frame.
+    let k2 = StaticSlice0Key::new(&clip_b, 10, 0);
+    assert_eq!(s0.plan(true, k2.clone(), true), Slice0Action::RenderAllDirect);
+    assert_eq!(s0.plan(true, k2.clone(), true), Slice0Action::PromoteStaticAndDynamic);
+    assert_eq!(s0.plan(true, k2.clone(), true), Slice0Action::CopyStaticAndDynamic);
+
+    // Kill switch off always renders direct and clears cached state.
+    assert_eq!(s0.plan(false, k2.clone(), true), Slice0Action::RenderAllDirect);
+    assert_eq!(s0.plan(true, k2, false), Slice0Action::RenderStaticDirect);
+
+    // Slice 1 empty skip state machine.
+    let mut s1 = Slice1CacheState::default();
+    assert_eq!(s1.plan(true, false), Slice1Action::ClearOnly);
+    assert_eq!(s1.plan(true, false), Slice1Action::SkipClean);
+    assert_eq!(s1.plan(true, true), Slice1Action::ClearAndDraw);
+    s1.record_draws(3);
+    assert_eq!(s1.plan(true, false), Slice1Action::ClearOnly);
+    assert_eq!(s1.plan(true, false), Slice1Action::SkipClean);
+    assert_eq!(s1.plan(true, true), Slice1Action::ClearAndDraw);
+    s1.record_draws(0);
+    assert_eq!(s1.plan(true, false), Slice1Action::SkipClean);
+    assert_eq!(s1.plan(false, false), Slice1Action::ClearOnly);
+}
+
+#[test]
+fn per_chunk_hidden_roof_preserves_unaffected_chunks() {
+    let draw_meshes = [10, 11, 12, 20, 21, 30];
+    let c0: &[usize] = &[0, 1];
+    let c1: &[usize] = &[2, 3];
+    let c2: &[usize] = &[4, 5];
+    let chunks = [c0, c1, c2];
+
+    let empty = std::collections::BTreeSet::new();
+    assert_eq!(chunk_hidden_flags(&chunks, &draw_meshes, &empty), vec![false, false, false]);
+    assert_eq!(hash_hidden_meshes(&empty), 0);
+
+    let roof_hidden = std::collections::BTreeSet::from([20]);
+    assert_eq!(chunk_hidden_flags(&chunks, &draw_meshes, &roof_hidden), vec![false, true, false]);
+    let h1 = hash_hidden_meshes(&roof_hidden);
+    assert_ne!(h1, 0);
+
+    let roof_hidden_more = std::collections::BTreeSet::from([20, 30]);
+    assert_eq!(chunk_hidden_flags(&chunks, &draw_meshes, &roof_hidden_more), vec![false, true, true]);
+    assert_ne!(h1, hash_hidden_meshes(&roof_hidden_more));
 }

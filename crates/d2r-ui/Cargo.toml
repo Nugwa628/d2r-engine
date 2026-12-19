@@ -18,6 +18,8 @@ d2-mod.workspace = true
 d2r-options = { path = "../d2r-options" }
 # The Bestiary page's monster catalogue (pure CPU)
 d2r-bestiary = { path = "../d2r-bestiary" }
+# Classic Diablo II 2D DC6 sprite, palette, font, and viewport math
+d2r-legacy = { path = "../d2r-legacy" }
 
 [target.'cfg(not(windows))'.dependencies]
 wgpu = { workspace = true, optional = true, features = ["metal", "vulkan"] }

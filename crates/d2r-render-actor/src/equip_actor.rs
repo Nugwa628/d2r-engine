@@ -216,7 +216,9 @@ pub fn actor_tint_weapon_fast_for(v: Option<&str>) -> bool {
     !v.is_some_and(|s| s.trim() == "0")
 }
 
-/// The armor parts' colour draw of one unit: a key-104 [`ActorGpu`] over the actor's own vertex buffers.
+/// The armor parts' or status colour draw of one unit: a key-104 [`ActorGpu`] sharing the
+/// actor's primary GPU-skinned bone palettes and raw28 geometry (or raw20 vertex buffers on
+/// the CPU fallback) with its own 1,536-byte tinted `root16` uniform buffer.
 pub struct BodyTint {
     gpu: ActorGpu,
     /// The actor's bind it was made over (`PlayerActor::rebinds`) and its set.
@@ -227,12 +229,9 @@ pub struct BodyTint {
     /// (mesh, first index) of the tinted draws and of the other draws.
     pub tinted: Vec<(usize, u32)>,
     untinted: Vec<(usize, u32)>,
-    /// Batch 16A: when true, this unit-state
-    /// tint (`cold` / `freeze` / `poison`) covers ALL actor meshes including `skin_skip` (suppressing
-    /// the untinted `SkinGpu` pass).
+    /// When true, this unit-state tint (`cold` / `freeze` / `poison`) covers ALL actor meshes
+    /// including `skin_skip` (suppressing the untinted `SkinGpu` pass).
     full_body: bool,
-    /// Reused CPU skin output for the cold draw over a GPU-skinned actor.
-    cold_raw20: Vec<Vec<u8>>,
     /// Last written 1,536-byte tinted root16 slice (skip identical GPU writes).
     last_r16: Option<[u8; 1536]>,
     /// Whether this tinted draw bound the shared Warlock Fresnel textures on `t20..t24`.
@@ -240,55 +239,51 @@ pub struct BodyTint {
     pub receipt: Value,
 }
 
-// The installed ColdFrozen shift is shared by cold and freeze. Only the full-body
-// state selector can request this route. Ordinary item selectors keep their geometry.
-fn cold_needs_raw20(skin4: bool, full_body: bool, selector: (u32, u32)) -> bool {
-    skin4 && full_body && selector == (u32::MAX, 108)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TintSkinMode {
+    SharedGpuSkin4,
+    SharedCpuRaw20,
 }
 
-fn cold_mesh_matches(raw28_bytes: u64, index_bytes: u64, mesh: &ActorMesh) -> bool {
-    mesh.raw20.len() % 20 == 0
-        && raw28_bytes == (mesh.raw20.len() / 20) as u64 * 28
-        && index_bytes == mesh.indices.len() as u64 * 4
+/// Selects the geometry sharing route for a tinted `PlayerActor` draw.
+/// A GPU-skinned primary actor always shares its raw28 geometry and bone palettes via
+/// `vs_models_v` key 4 + `ps_models_p` key 104 without CPU vertex skinning.
+fn tint_skin_mode(primary_skin4: bool) -> TintSkinMode {
+    if primary_skin4 {
+        TintSkinMode::SharedGpuSkin4
+    } else {
+        TintSkinMode::SharedCpuRaw20
+    }
 }
 
 impl PlayerActor {
-    /// Key 104 is paired with the raw20 vertex shader. On a key-4 actor only the
-    /// index buffers can be shared. Keep its original raw28 and palettes untouched.
+    /// Binds `ps_models_p` key 104 over `g`'s geometry: when `g.is_skin4()` is true, pairs
+    /// `vs_models_v` key 4 with `pipeline.ps` and shares `g`'s raw28 VBs/IBs and per-mesh
+    /// bone-palette bind groups; on the CPU raw20 fallback, shares `g`'s posed raw20 VBs/IBs.
     #[allow(clippy::too_many_arguments)]
     fn bind_tint_geometry(
         &self, g: &ActorGpu, device: &wgpu::Device, pipeline: &StandardPipeline,
-        ring: &BankRing, pose: &ActorPose, bank: &[u8],
-        views: &[(String, wgpu::TextureView)], cold_pose: bool,
+        ring: &BankRing, bank: &[u8],
+        views: &[(String, wgpu::TextureView)],
         warlock: Option<(&crate::warlock_gpu::WarlockEffectTextures, u32)>,
     ) -> Result<ActorGpu> {
-        use wgpu::util::DeviceExt;
-        if !cold_pose {
-            return ActorGpu::bind_views_with_warlock(
-                device, pipeline, ring, pose, g.source_bank.clone(), bank,
-                &self.donor_images, views, &pipeline.lights, None, &self.set.emissive.draws,
-                Some(&g.vbs), None, warlock,
-            );
-        }
-        need(g.vbs.len() == pose.meshes.len() && g.vbs.iter().zip(&pose.meshes)
-            .all(|((vb, ib), m)| cold_mesh_matches(vb.size(), ib.size(), m)), "cold tint actor mesh layout")?;
-        let geometry: Vec<_> = g.vbs.iter().zip(&pose.meshes).map(|((_, ib), mesh)| {
-            let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("equip cold posed raw20"),
-                contents: &mesh.raw20,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            });
-            (vb, ib.clone())
-        }).collect();
-        ActorGpu::bind_views_with_warlock(device, pipeline, ring, pose, g.source_bank.clone(), bank,
-            &self.donor_images, views, &pipeline.lights, None, &self.set.emissive.draws, Some(&geometry), None, warlock)
-    }
-
-    /// The actor updates only its bone palettes on key 4. Refresh the tint pose
-    /// even when the colour constants have not changed.
-    fn update_cold_pose(&self, t: &mut BodyTint, queue: &wgpu::Queue) -> Result<()> {
-        self.set.skin_into_key(&self.pose_key_now()?, &mut t.cold_raw20)?;
-        t.gpu.write_vertices(queue, &t.cold_raw20)
+        let label = match tint_skin_mode(g.is_skin4()) {
+            TintSkinMode::SharedGpuSkin4 => "equip body tint key 4 (original vs_models_v-4 + ps_models_p-104)",
+            TintSkinMode::SharedCpuRaw20 => "equip body tint raw20 (original vs_models_v-0 + ps_models_p-104)",
+        };
+        gpuskin::bind_variant_shared(
+            device,
+            pipeline,
+            ring,
+            &self.set,
+            g,
+            bank,
+            &self.donor_images,
+            views,
+            &self.set.emissive.draws,
+            warlock,
+            label,
+        )
     }
 
     /// Stages the armor parts' colour draw after [`Self::stage_owned_terrain`] of this frame: binds it on the first
@@ -329,11 +324,8 @@ impl PlayerActor {
                 && t.parts == parts
                 && t.full_body == full_body
                 && t.warlock_bound == warlock_bound
+                && t.gpu.is_skin4() == g.is_skin4()
         });
-        let cold_pose = cold_needs_raw20(g.is_skin4(), full_body, selector);
-        if fresh && cold_pose {
-            self.update_cold_pose(slot.as_mut().ok_or_else(|| bad("bound body tint"))?, queue)?;
-        }
         let apply_warlock = |r16: &mut [u8]| -> Result<()> {
             if warlock_rarm {
                 if let Some(def) = self.set.warlock_effects.as_ref() {
@@ -372,29 +364,31 @@ impl PlayerActor {
             *slot = None;
             let names = self.set.mesh_parts().ok_or_else(|| bad("no UnitPart residency of the set's meshes"))?;
             let views = self.views.as_ref().ok_or_else(|| bad("uploaded actor textures"))?;
-            let pose = self.set.pose_key(&self.pose_key_now()?)?;
-            let gpu = self.bind_tint_geometry(g, device, pipeline, ring, &pose, &b, views, cold_pose, warlock_tex)?;
+            let gpu = self.bind_tint_geometry(g, device, pipeline, ring, &b, views, warlock_tex)?;
             let (tinted, untinted): (Vec<(usize, u32)>, Vec<(usize, u32)>) = if full_body {
                 (gpu.draws.iter().map(|d| (d.mesh, d.first)).collect(), Vec::new())
             } else {
                 gpu.draws.iter().map(|d| (d.mesh, d.first)).partition(|(m, first)| {
                     names.get(*m).is_some_and(|n| parts.contains(n))
-                        && pose.meshes[*m].groups.iter().find(|g| g.first_index == *first)
-                            .and_then(|g| g.maps.get("MaskTexture"))
+                        && self.set.meshes[*m].groups.iter().find(|grp| grp.first_index == *first)
+                            .and_then(|grp| grp.maps.get("MaskTexture"))
                             .is_some_and(|path| views.iter().any(|(uploaded, _)| uploaded == path))
                 })
             };
-            let receipt = json!({"selector": selector, "parts": parts, "fullBody": full_body, "tintedDraws": tinted.len(), "otherDraws": untinted.len(),
+            let receipt = json!({"selector": selector, "parts": parts, "fullBody": full_body, "skin4": gpu.is_skin4(), "tintedDraws": tinted.len(), "otherDraws": untinted.len(),
                 "meshes": tinted.iter().map(|(m, f)| format!("{} {} @{f}", names[*m], self.set.meshes[*m].name)).collect::<Vec<_>>()});
-            *slot = Some(BodyTint { gpu, rebinds: self.rebinds, set, selector, parts: parts.to_vec(), tinted, untinted, full_body, cold_raw20: Vec::new(), last_r16: None, warlock_bound, receipt });
+            *slot = Some(BodyTint { gpu, rebinds: self.rebinds, set, selector, parts: parts.to_vec(), tinted, untinted, full_body, last_r16: None, warlock_bound, receipt });
         }
         let t = slot.as_mut().ok_or_else(|| bad("bound body tint"))?;
-        t.gpu.write_root16(queue, &b)?;
         if b.len() >= 17 * 1536 {
             let mut r16 = [0u8; 1536];
             r16.copy_from_slice(&b[16 * 1536..17 * 1536]);
-            t.last_r16 = Some(r16);
+            if !(actor_tint_weapon_fast_on() && t.last_r16.as_ref() == Some(&r16)) {
+                t.gpu.write_root16_slice(queue, &r16)?;
+                t.last_r16 = Some(r16);
+            }
         } else {
+            t.gpu.write_root16(queue, &b)?;
             t.last_r16 = None;
         }
         Ok(!t.tinted.is_empty())
@@ -416,24 +410,38 @@ impl PlayerActor {
     ) -> Result<bool> {
         let (Some(g), Some(_)) = (&self.gpu, self.staged) else { return Ok(false) };
         let set = std::sync::Arc::as_ptr(&self.set) as usize;
-        let mut b = bank(&g.source_bank)?;
+        let mut b = match self.cached_bank() {
+            Some(cached) => cached.to_vec(),
+            None => bank(&g.source_bank)?,
+        };
         tint(&mut b).map_err(bad)?;
-        let fresh = slot.as_ref().is_some_and(|t| t.rebinds == self.rebinds && t.set == set && t.selector == selector && t.parts.is_empty());
-        let cold_pose = cold_needs_raw20(g.is_skin4(), true, selector);
-        if fresh && cold_pose {
-            self.update_cold_pose(slot.as_mut().ok_or_else(|| bad("bound state tint"))?, queue)?;
-        }
+        let fresh = slot.as_ref().is_some_and(|t| {
+            t.rebinds == self.rebinds
+                && t.set == set
+                && t.selector == selector
+                && t.parts.is_empty()
+                && t.gpu.is_skin4() == g.is_skin4()
+        });
         if !fresh {
             *slot = None;
             let views = self.views.as_ref().ok_or_else(|| bad("uploaded actor textures"))?;
-            let pose = self.set.pose_key(&self.pose_key_now()?)?;
-            let gpu = self.bind_tint_geometry(g, device, pipeline, ring, &pose, &b, views, cold_pose, None)?;
+            let gpu = self.bind_tint_geometry(g, device, pipeline, ring, &b, views, None)?;
             let tinted: Vec<(usize, u32)> = gpu.draws.iter().map(|d| (d.mesh, d.first)).collect();
-            let receipt = json!({"stateShift": selector.1, "tintedDraws": tinted.len()});
-            *slot = Some(BodyTint { gpu, rebinds: self.rebinds, set, selector, parts: Vec::new(), tinted, untinted: Vec::new(), full_body: true, cold_raw20: Vec::new(), last_r16: None, warlock_bound: false, receipt });
+            let receipt = json!({"stateShift": selector.1, "skin4": gpu.is_skin4(), "tintedDraws": tinted.len()});
+            *slot = Some(BodyTint { gpu, rebinds: self.rebinds, set, selector, parts: Vec::new(), tinted, untinted: Vec::new(), full_body: true, last_r16: None, warlock_bound: false, receipt });
         }
-        let t = slot.as_ref().ok_or_else(|| bad("bound state tint"))?;
-        t.gpu.write_root16(queue, &b)?;
+        let t = slot.as_mut().ok_or_else(|| bad("bound state tint"))?;
+        if b.len() >= 17 * 1536 {
+            let mut r16 = [0u8; 1536];
+            r16.copy_from_slice(&b[16 * 1536..17 * 1536]);
+            if !(actor_tint_weapon_fast_on() && t.last_r16.as_ref() == Some(&r16)) {
+                t.gpu.write_root16_slice(queue, &r16)?;
+                t.last_r16 = Some(r16);
+            }
+        } else {
+            t.gpu.write_root16(queue, &b)?;
+            t.last_r16 = None;
+        }
         Ok(!t.tinted.is_empty())
     }
 
@@ -511,58 +519,31 @@ mod cold_tint_tests {
     use super::*;
 
     #[test]
-    fn hero_cold_only_converts_gpu_whole_body() {
-        let cold = (u32::MAX, 108);
-        assert!(cold_needs_raw20(true, true, cold));
-        assert!(!cold_needs_raw20(false, true, cold));
-        assert!(!cold_needs_raw20(true, false, cold));
-        assert!(!cold_needs_raw20(true, true, (1, 108)));
-        for other in [73, 100, 103, 104, 106, 107] {
-            assert!(!cold_needs_raw20(true, true, (u32::MAX, other)));
-        }
+    fn hero_and_hireling_tints_share_gpu_skin4_without_cpu_fallback() {
+        assert_eq!(tint_skin_mode(true), TintSkinMode::SharedGpuSkin4);
+        assert_eq!(tint_skin_mode(false), TintSkinMode::SharedCpuRaw20);
     }
 
     #[test]
     #[ignore = "requires installed Sorceress assets (D2R_GAME_FILES)"]
-    fn hero_cold_sorceress_pose_and_indices_follow_the_actor() {
+    fn hero_cold_sorceress_key4_meshes_and_palettes_cover_actor() {
         let game = d2r_assets::gamefiles::require();
         let mut src = d2r_assets::source::ExtractedFolder::new(game.mirror()).unwrap();
         let mut actor = PlayerActor::sorceress(&mut src).unwrap();
-        let mut refreshed = Vec::new();
-        let mut first = None;
-        let mut changed = false;
-        for frame in 0..4 {
-            actor.set_player([frame as f32, 0.0, 0.0], frame > 0, 1.0 / 30.0);
-            let key = actor.pose_key_now().unwrap();
-            let pose = actor.set.pose_key(&key).unwrap();
-            actor.set.skin_into_key(&key, &mut refreshed).unwrap();
-            assert!(!pose.meshes.is_empty());
-            assert_eq!(pose.meshes.len(), actor.set.meshes.len());
-            assert_eq!(pose.meshes.len(), refreshed.len());
-            for ((mesh, source), posed) in pose.meshes.iter().zip(actor.set.meshes.iter()).zip(&refreshed) {
-                let raw28 = source.raw28.as_ref().expect("key-4 mesh");
-                assert!(cold_mesh_matches(raw28.len() as u64, source.indices.len() as u64 * 4, mesh));
-                assert_eq!(mesh.name, source.name);
-                assert!(mesh.indices == source.indices, "index order for {}", mesh.name);
-                assert!(mesh.indices.iter().all(|&i| (i as usize) < source.vertices.len()));
-                assert!(mesh.raw20 == *posed, "stale or different vertices for {}", mesh.name);
-            }
-            changed |= first.get_or_insert_with(|| refreshed.clone()).as_slice() != refreshed.as_slice();
+        assert!(!actor.set.meshes.is_empty());
+        for source in actor.set.meshes.iter() {
+            let raw28 = source.raw28.as_ref().expect("key-4 raw28 mesh");
+            assert_eq!(raw28.len(), source.vertices.len() * 28);
+            assert!(source.palette.len() <= crate::map_hair::PREVIOUS_ENTRY);
+            assert!(source.indices.iter().all(|&i| (i as usize) < source.vertices.len()));
         }
-        assert!(changed, "the running pose must differ from the idle bind");
-    }
-
-    #[test]
-    fn hero_cold_requires_matching_vertex_and_index_counts() {
-        let mut mesh = ActorMesh {
-            name: String::new(), raw20: vec![0; 60], indices: vec![0, 1, 2], groups: Vec::new(),
-        };
-        assert!(cold_mesh_matches(84, 12, &mesh));
-        assert!(!cold_mesh_matches(60, 12, &mesh));
-        assert!(!cold_mesh_matches(112, 12, &mesh));
-        assert!(!cold_mesh_matches(84, 8, &mesh));
-        mesh.raw20.push(0);
-        assert!(!cold_mesh_matches(84, 12, &mesh));
+        actor.set_player([1.0, 0.0, 0.0], true, 1.0 / 30.0);
+        let pose = actor.set.pose_matrices_key(&actor.pose_key_now().unwrap()).unwrap();
+        for source in actor.set.meshes.iter() {
+            let mut rows = Vec::new();
+            gpuskin::palette_rows(&pose.skin, &source.palette, &mut rows).unwrap();
+            assert_eq!(rows.len(), source.palette.len() * 48);
+        }
     }
 
     #[test]

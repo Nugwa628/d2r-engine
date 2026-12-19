@@ -102,10 +102,17 @@ pub fn swap_bytes(tight: &[u8], frame: wgpu::TextureFormat, swap: wgpu::TextureF
     })
 }
 
+struct CachedBind {
+    source: wgpu::Texture,
+    _view: wgpu::TextureView,
+    group: wgpu::BindGroup,
+}
+
 struct Gpu {
     pipeline: wgpu::RenderPipeline,
     bind_layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
+    cached_bind: Option<CachedBind>,
 }
 
 struct Targets {
@@ -113,6 +120,7 @@ struct Targets {
     /// `Rgba16Float` copy of the source when it cannot be sampled (a swap image).
     staging: wgpu::Texture,
     out: wgpu::Texture,
+    out_view: wgpu::TextureView,
 }
 
 /// Converts an `Rgba16Float` frame to an `Rgba8Unorm` texture for capture copies. Nothing is created on
@@ -122,6 +130,18 @@ pub struct ToRgba8 {
     gpu: Option<Gpu>,
     targets: Option<Targets>,
     written: Option<i32>,
+}
+
+fn params_bytes(paper_white: i32) -> [u8; 16] {
+    let k = 80.0 / paper_white.max(1) as f32;
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&k.to_le_bytes());
+    out
+}
+
+fn overwrite_load_op() -> wgpu::LoadOp<wgpu::Color> {
+    // SAFETY: full-screen triangle draws cover every target pixel with blending disabled.
+    wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() })
 }
 
 impl Gpu {
@@ -157,7 +177,32 @@ impl Gpu {
             cache: None,
         });
         let params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("op4 capture rgba8"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        Self { pipeline, bind_layout, params }
+        Self { pipeline, bind_layout, params, cached_bind: None }
+    }
+
+    /// Reuses the view and bind group whenever the sampled source texture is unchanged,
+    /// returning both the pipeline and cached bind group under a shared borrow.
+    fn pipeline_and_bind(&mut self, device: &wgpu::Device, read: &wgpu::Texture, label: &str) -> (&wgpu::RenderPipeline, &wgpu::BindGroup) {
+        let hit = self.cached_bind.as_ref().is_some_and(|cached| cached.source == *read);
+        if !hit {
+            let view = read.create_view(&wgpu::TextureViewDescriptor {
+                mip_level_count: Some(1),
+                base_array_layer: 0,
+                array_layer_count: Some(1),
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                ..Default::default()
+            });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.bind_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                ],
+            });
+            self.cached_bind = Some(CachedBind { source: read.clone(), _view: view, group });
+        }
+        (&self.pipeline, &self.cached_bind.as_ref().expect("cached bind set above").group)
     }
 }
 
@@ -172,17 +217,20 @@ impl ToRgba8 {
         let gpu = self.gpu.get_or_insert_with(|| Gpu::new(device));
         let pw = paper_white();
         if self.written != Some(pw) {
-            let k = 80.0 / pw.max(1) as f32;
-            queue.write_buffer(&gpu.params, 0, &[k, 0.0, 0.0, 0.0].iter().flat_map(|v: &f32| v.to_le_bytes()).collect::<Vec<u8>>());
+            let bytes = params_bytes(pw);
+            crate::frame_upload::write(queue, &gpu.params, 0, &bytes);
             self.written = Some(pw);
         }
         let size = wgpu::Extent3d { width: src.width(), height: src.height(), depth_or_array_layers: 1 };
         if self.targets.as_ref().is_none_or(|t| t.size != size) {
             let tex = |label, format, usage| device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] });
+            let out = tex("op4 capture rgba8", wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING);
+            let out_view = out.create_view(&Default::default());
             self.targets = Some(Targets {
                 size,
                 staging: tex("op4 capture linear copy", wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING),
-                out: tex("op4 capture rgba8", wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING),
+                out,
+                out_view,
             });
         }
         let t = self.targets.as_ref().expect("targets set above");
@@ -192,23 +240,17 @@ impl ToRgba8 {
             enc.copy_texture_to_texture(src.as_image_copy(), t.staging.as_image_copy(), size);
             &t.staging
         };
-        let read_view = read.create_view(&wgpu::TextureViewDescriptor { mip_level_count: Some(1), base_array_layer: 0, array_layer_count: Some(1), dimension: Some(wgpu::TextureViewDimension::D2), ..Default::default() });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("op4 capture rgba8"),
-            layout: &gpu.bind_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: gpu.params.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&read_view) }],
-        });
-        let out_view = t.out.create_view(&Default::default());
+        let (pipeline, bind) = gpu.pipeline_and_bind(device, read, "op4 capture rgba8");
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("op4 capture rgba8"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &out_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &t.out_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: overwrite_load_op(), store: wgpu::StoreOp::Store } })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&gpu.pipeline);
-        pass.set_bind_group(0, &bind, &[]);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind, &[]);
         pass.draw(0..3, 0..1);
         drop(pass);
         &self.targets.as_ref().expect("targets set above").out
@@ -248,12 +290,12 @@ impl FramePresenter {
                 self.passes.len() - 1
             }
         };
-        let gpu = &self.passes[at].2;
+        let gpu = &mut self.passes[at].2;
         if route == PresentRoute::Expose {
             let pw = paper_white();
             if !self.written.contains(&(format, pw)) {
-                let k = 80.0 / pw.max(1) as f32;
-                queue.write_buffer(&gpu.params, 0, &[k, 0.0, 0.0, 0.0].iter().flat_map(|v: &f32| v.to_le_bytes()).collect::<Vec<u8>>());
+                let bytes = params_bytes(pw);
+                crate::frame_upload::write(queue, &gpu.params, 0, &bytes);
                 self.written.retain(|(f, _)| *f != format);
                 self.written.push((format, pw));
             }
@@ -268,23 +310,18 @@ impl FramePresenter {
             enc.copy_texture_to_texture(frame.as_image_copy(), staging.as_image_copy(), size);
             staging
         };
-        let read_view = read.create_view(&wgpu::TextureViewDescriptor { mip_level_count: Some(1), base_array_layer: 0, array_layer_count: Some(1), dimension: Some(wgpu::TextureViewDimension::D2), ..Default::default() });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("op4 present"),
-            layout: &gpu.bind_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: gpu.params.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&read_view) }],
-        });
+        let (pipeline, bind) = gpu.pipeline_and_bind(device, read, "op4 present");
         let swap_view = swap.create_view(&Default::default());
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("op4 present"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &swap_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &swap_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: overwrite_load_op(), store: wgpu::StoreOp::Store } })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&gpu.pipeline);
-        pass.set_bind_group(0, &bind, &[]);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind, &[]);
         pass.draw(0..3, 0..1);
         Some(route)
     }
@@ -336,5 +373,14 @@ mod tests {
         let px: Vec<u8> = [0x4100u16, 0x3c00, 0, 0x3c00].iter().flat_map(|h| h.to_le_bytes()).collect();
         assert_eq!(rgba8_bytes(px, wgpu::TextureFormat::Rgba16Float, 200), Some(vec![255, 170, 0, 255]));
         assert_eq!(rgba8_bytes(vec![0; 4], wgpu::TextureFormat::Bgra8Unorm, 200), None);
+    }
+
+    #[test]
+    fn params_bytes_pack_paper_white_scale_without_allocation() {
+        let b = params_bytes(200);
+        assert_eq!(f32::from_le_bytes(b[0..4].try_into().unwrap()), 0.4f32);
+        assert_eq!(&b[4..], &[0u8; 12]);
+        let clamped = params_bytes(0);
+        assert_eq!(f32::from_le_bytes(clamped[0..4].try_into().unwrap()), 80.0f32);
     }
 }

@@ -370,9 +370,35 @@ pub fn live_config_at(mode: Option<Mode>, render: [u32; 2], out: [u32; 2]) -> f3
     c.mode = mode;
     c.render = mode.map(|_| render);
     drop(c);
-    let bias = mode.map_or(0.0, |_| lod_bias(render, out));
+    let bias = match mode {
+        Some(_) => lod_bias(render, out),
+        None => scale_lod_bias(render, out),
+    };
     d2r_map::bank_template::set_viewer_lod_bias(bias);
     bias
+}
+
+/// Publish a non-SR render-scale configuration (update live scene extent and texture LOD bias).
+pub fn live_scale_config(render: [u32; 2], out: [u32; 2]) -> f32 {
+    if CONFIG.get().is_some() {
+        let mut c = config();
+        c.mode = None;
+        c.render = None;
+    }
+    super::extent::publish_scene_extent(if render == out { [0, 0] } else { render });
+    let bias = scale_lod_bias(render, out);
+    d2r_map::bank_template::set_viewer_lod_bias(bias);
+    bias
+}
+
+/// Texture LOD bias for non-SR render scale: negative bias when downscaled (`render < out`) so
+/// mip selection stays sharp, zero at native or supersampled scales (`render >= out`).
+pub fn scale_lod_bias(render: [u32; 2], out: [u32; 2]) -> f32 {
+    if render[0] == 0 || out[0] == 0 || render[0] >= out[0] {
+        0.0
+    } else {
+        lod_bias(render, out)
+    }
 }
 
 fn lod_bias(render: [u32; 2], out: [u32; 2]) -> f32 {
@@ -385,11 +411,12 @@ pub fn mode() -> Option<Mode> {
     config().mode
 }
 
-/// The scene (render) extent: the SR render size while SR is on, else the output extent.
+/// The scene (render) extent: the SR render size while SR is on, else the published scaled scene
+/// extent (or the output extent).
 pub fn scene_ext() -> [u32; 2] {
     match CONFIG.get() {
-        Some(_) => config().render.unwrap_or_else(super::extent::ext),
-        None => super::extent::ext(),
+        Some(_) => config().render.unwrap_or_else(super::extent::scene_ext),
+        None => super::extent::scene_ext(),
     }
 }
 
@@ -503,6 +530,276 @@ struct U { scale: vec4<f32> }
     return textureLoad(hardware, s, 0);
 }
 "#;
+
+/// Lightweight linear HDR colour resample from the internal render extent to the output extent
+/// when Render Scale is active without DLSS Super Resolution.
+const RENDER_SCALE_HDR_WGSL: &str = r#"
+@group(0) @binding(0) var src_hdr: texture_2d<f32>;
+@group(0) @binding(1) var src_sampler: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex fn vertex(@builtin(vertex_index) id: u32) -> VsOut {
+    let uv = vec2<f32>(f32((id << 1u) & 2u), f32(id & 2u));
+    var out: VsOut;
+    out.pos = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    out.uv = uv;
+    return out;
+}
+
+@fragment fn fragment(in: VsOut) -> @location(0) vec4<f32> {
+    return textureSample(src_hdr, src_sampler, in.uv);
+}
+"#;
+
+/// Lightweight HDR colour + nearest-depth resampler for configurable Render Scale (`50..=150%`)
+/// when DLSS Super Resolution is off. Feeds `MapDisplay`, `MapAtmosphere`, and `MapSmaa` at native
+/// `output` resolution while all 3D scene passes run at `render` resolution.
+pub struct RenderScaleUpscaler {
+    pub render: [u32; 2],
+    pub out: [u32; 2],
+    hdr_out: wgpu::Texture,
+    hdr_out_v: wgpu::TextureView,
+    depth_out: wgpu::Texture,
+    depth_out_v: wgpu::TextureView,
+    hdr_pipeline: wgpu::RenderPipeline,
+    hdr_group: wgpu::BindGroup,
+    depth_pipeline: wgpu::RenderPipeline,
+    depth_group: wgpu::BindGroup,
+}
+
+impl RenderScaleUpscaler {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        hdr: &wgpu::Texture,
+        depth: &wgpu::TextureView,
+        render: [u32; 2],
+        out: [u32; 2],
+    ) -> Result<Self, Any> {
+        use wgpu::TextureUsages as U;
+        check_output_extent(out)?;
+        check_output_extent(render)?;
+        let hdr_format = hdr.format();
+        let hdr_out = tex(
+            device,
+            "render-scale HDR output",
+            out,
+            hdr_format,
+            U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC,
+        );
+        let hdr_out_v = hdr_out.create_view(&Default::default());
+        let depth_out = tex(
+            device,
+            "render-scale depth output",
+            out,
+            wgpu::TextureFormat::Depth32Float,
+            U::RENDER_ATTACHMENT | U::COPY_SRC | U::TEXTURE_BINDING,
+        );
+        let depth_out_v = depth_out.create_view(&Default::default());
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("render-scale linear clamp"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let hlayout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("render-scale HDR"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let hmodule = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("render-scale HDR shader"),
+            source: wgpu::ShaderSource::Wgsl(RENDER_SCALE_HDR_WGSL.into()),
+        });
+        let hpl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("render-scale HDR"),
+            bind_group_layouts: &[Some(&hlayout)],
+            immediate_size: 0,
+        });
+        let hdr_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("render-scale HDR resample"),
+            layout: Some(&hpl),
+            vertex: wgpu::VertexState {
+                module: &hmodule,
+                entry_point: Some("vertex"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &hmodule,
+                entry_point: Some("fragment"),
+                compilation_options: Default::default(),
+                targets: &[Some(hdr_format.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let src_hdr_v = hdr.create_view(&Default::default());
+        let hdr_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("render-scale HDR"),
+            layout: &hlayout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src_hdr_v) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+            ],
+        });
+
+        let dlayout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("render-scale depth"),
+            entries: &[depth_entry(0), ubo_entry(1)],
+        });
+        let dmodule = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("render-scale depth shader"),
+            source: wgpu::ShaderSource::Wgsl(UPSAMPLE_WGSL.into()),
+        });
+        let dpl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("render-scale depth"),
+            bind_group_layouts: &[Some(&dlayout)],
+            immediate_size: 0,
+        });
+        let depth_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("render-scale depth resample"),
+            layout: Some(&dpl),
+            vertex: wgpu::VertexState {
+                module: &dmodule,
+                entry_point: Some("vertex"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &dmodule,
+                entry_point: Some("fragment"),
+                compilation_options: Default::default(),
+                targets: &[],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let up_params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("render-scale depth params"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut up = [0u8; 16];
+        for (i, v) in [
+            render[0] as f32 / out[0] as f32,
+            render[1] as f32 / out[1] as f32,
+            render[0] as f32,
+            render[1] as f32,
+        ]
+        .iter()
+        .enumerate()
+        {
+            up[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        queue.write_buffer(&up_params, 0, &up);
+        let depth_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("render-scale depth"),
+            layout: &dlayout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(depth) },
+                wgpu::BindGroupEntry { binding: 1, resource: up_params.as_entire_binding() },
+            ],
+        });
+
+        Ok(Self {
+            render,
+            out,
+            hdr_out,
+            hdr_out_v,
+            depth_out,
+            depth_out_v,
+            hdr_pipeline,
+            hdr_group,
+            depth_pipeline,
+            depth_group,
+        })
+    }
+
+    pub fn output(&self) -> &wgpu::Texture {
+        &self.hdr_out
+    }
+
+    pub fn depth_out(&self) -> &wgpu::Texture {
+        &self.depth_out
+    }
+
+    pub fn depth_out_view(&self) -> &wgpu::TextureView {
+        &self.depth_out_v
+    }
+
+    pub fn encode(&self, encoder: &mut wgpu::CommandEncoder) {
+        {
+            let colors = [Some(wgpu::RenderPassColorAttachment {
+                view: &self.hdr_out_v,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+            })];
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("render-scale HDR resample"),
+                color_attachments: &colors,
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.hdr_pipeline);
+            pass.set_bind_group(0, &self.hdr_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("render-scale depth resample"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_out_v,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.depth_pipeline);
+            pass.set_bind_group(0, &self.depth_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+}
 
 /// Failed DLSS SR evaluations in a row after which the run
 /// leaves SR for the plain path at the output size (AUTHORED: a few frames, so a one-off failure does not switch).
@@ -1331,6 +1628,14 @@ mod tests {
         assert_eq!(render_for(Mode::Quality, [1920, 1080]), [1280, 720]);
         assert_eq!(render_for(Mode::Performance, [1920, 1080]), [960, 540]);
     }
+    #[test]
+    fn scale_lod_bias_only_applies_when_downscaling() {
+        assert!(scale_lod_bias([960, 540], [1920, 1080]) < -0.9);
+        assert!(scale_lod_bias([1440, 810], [1920, 1080]) < -0.3);
+        assert_eq!(scale_lod_bias([1920, 1080], [1920, 1080]), 0.0);
+        assert_eq!(scale_lod_bias([2880, 1620], [1920, 1080]), 0.0);
+    }
+
     #[test]
     fn inverse_round_trip() {
         let m: M4 = [2., 0., 0., 0., 0., 3., 0., 0., 0., 0., 0., 1., 1., 2., 0.5, 0.];

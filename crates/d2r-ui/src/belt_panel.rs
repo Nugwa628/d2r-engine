@@ -455,6 +455,25 @@ fn arrow_file(hud: &Value, profile: &Profile) -> Option<String> {
     jsonc::fields(hud, profile, "BeltPopupArrow")?.get("filename")?.as_str().map(str::to_owned)
 }
 
+/// Lists every sprite sheet referenced by the popped belt panel (`poppedRowFilename`,
+/// `poppedCapFilename`, `BeltPopupArrow`) so the host can prefetch them off the main thread.
+pub fn sheet_files(assets: &crate::assets::Assets) -> Vec<String> {
+    let hud = assets.layout(HUD_PANEL);
+    let profile = &assets.profile;
+    let mut out: Vec<String> = [
+        popped_file(&hud, profile, "poppedRowFilename"),
+        popped_file(&hud, profile, "poppedCapFilename"),
+        arrow_file(&hud, profile),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|f| !f.is_empty())
+    .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 #[cfg(test)]
 mod tests;
 

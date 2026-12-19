@@ -322,11 +322,11 @@ pub fn extra_on() -> bool {
 
 /// Device-wide Clutter draw state.
 pub struct ClutterDraw {
-    pipes: [Option<Pipe>; 2],
+    pipes: [Option<Arc<Pipe>>; 2],
     /// [prepass, opaque][vertex kind].
-    extra: [[Option<Extra>; 2]; 2],
+    extra: [[Option<Arc<Extra>>; 2]; 2],
     /// [vertex-only depth, opaque EQUAL][vertex kind].
-    standard: [Option<[Extra; 2]>; 2],
+    standard: [Option<Arc<[Extra; 2]>>; 2],
     types: Vec<Type>,
     culling: ClutterCulling,
     pub status: Vec<String>,
@@ -541,25 +541,141 @@ impl Assets {
     }
 }
 
+fn build_shared_draw_pipes(
+    device: &wgpu::Device,
+    read: &ReadAsset<'_>,
+    records: u64,
+    detail: ClutterDetail,
+    seed_standard_kinds: [bool; 2],
+    standard_cache: &[OnceLock<SharedStandardPipe>; 2],
+) -> Result<SharedDrawPipes> {
+    let weighted_sources = if detail.weighted {
+        let vs_bin = read(tr::VS_BIN).map_err(bad)?;
+        let ps = tr::permutation(&read(tr::PS_BIN).map_err(bad)?, tr::PS_KEY, tr::PS_BIN).map_err(bad)?;
+        Some((vs_bin, ps))
+    } else {
+        None
+    };
+    let mut pipes: [Option<Arc<Pipe>>; 2] = [None, None];
+    // Both VS keys are translated at the same time (cold first start: 3.3 + 3.4 s
+    // of translation one after another). Same requests and results. D2R_PRETRANS_PREFETCH=0: one after another.
+    let keys = [(0usize, tr::VS_KEY_PLAIN), (1, tr::VS_KEY_COLOUR)];
+    let mut translated = if let Some((vs_bin, ps)) = weighted_sources {
+        let mut vss = Vec::with_capacity(keys.len());
+        for (_, key) in keys {
+            vss.push(tr::permutation(&vs_bin, key, tr::VS_BIN).map_err(bad)?);
+        }
+        let (mut plain, mut colour) = (None, None);
+        crate::pretrans::at_once(vec![
+            Box::new(|| plain = Some(tr::translate_draw(&vss[0], &ps, records))),
+            Box::new(|| colour = Some(tr::translate_draw(&vss[1], &ps, records))),
+        ]);
+        [plain, colour]
+    } else {
+        [None, None]
+    };
+    // Every clutter pipeline of the domain is built at the same time (build_pipelines): optional weighted pipes,
+    // depth and opaque pipes, and any uncached Standard pipes needed by the initializing biome. Their payloads are
+    // read here first (`read` stays on this thread); statuses, pipes and the first error keep the former order.
+    // D2R_CLUTTER_PIPES=0: one after the other, as before.
+    let together = parallel_clutter_pipelines_enabled();
+    let seed_standard: [bool; 2] = std::array::from_fn(|kind| seed_standard_kinds[kind] && standard_cache[kind].get().is_none());
+    let extra_bins = (together && extra_on()).then(|| extra_bins(read));
+    let standard_bins = (together && seed_standard.contains(&true)).then(|| load_standard_binaries(read));
+    let mut jobs: Vec<Box<dyn FnOnce() -> BuiltPipeline + Send + '_>> = Vec::new();
+    let mut paired = [!detail.weighted; 2];
+    if detail.weighted {
+        for (kind, key) in keys {
+            let translated = translated[kind].take().expect("weighted clutter key job ran");
+            paired[kind] = translated.is_ok();
+            jobs.push(Box::new(move || BuiltPipeline::Main(build_main_pipeline(device, kind, key, translated))));
+        }
+    }
+    if let Some(Ok(bins)) = &extra_bins {
+        for (which, kind, key) in extra_slots() {
+            if paired[kind] {
+                jobs.push(Box::new(move || BuiltPipeline::Extra(extra_job(device, which, kind, key, bins, records))));
+            }
+        }
+    }
+    if let Some(Ok((vs, ps))) = &standard_bins {
+        for (kind, key) in standard_pipeline_slots() {
+            if seed_standard[kind] {
+                jobs.push(Box::new(move || BuiltPipeline::Standard(build_standard_pipeline(device, kind, key, vs, ps, records))));
+            }
+        }
+    }
+    let mut built = build_pipelines(jobs).into_iter();
+    let mut status = Vec::new();
+    if detail.weighted {
+        for slot in &mut pipes {
+            let Some(BuiltPipeline::Main(made)) = built.next() else { unreachable!("weighted clutter pipes come first") };
+            let (pipe, st) = made?;
+            status.extend(st);
+            *slot = pipe.map(Arc::new);
+        }
+    }
+    let admitted = pipes.each_ref().map(|pipe| detail.admit_extra(pipe.is_some()));
+    let mut extra: [[Option<Arc<Extra>>; 2]; 2] = match extra_bins {
+        None if !together => {
+            if extra_on() {
+                extra_pipes(device, read, records, admitted, &mut status).map(|row| row.map(|pipe| pipe.map(Arc::new)))
+            } else {
+                Default::default()
+            }
+        }
+        None => Default::default(),
+        Some(Err(e)) => {
+            status.push(format!("CLUTTER_PREPASS WITHHELD (programs: {e})"));
+            Default::default()
+        }
+        Some(Ok(_)) => {
+            let mut out: [[Option<Arc<Extra>>; 2]; 2] = Default::default();
+            for (which, kind, key) in extra_slots() {
+                if !paired[kind] {
+                    continue;
+                }
+                let Some(BuiltPipeline::Extra(made)) = built.next() else { unreachable!("extra clutter pipes follow") };
+                if !admitted[kind] {
+                    continue;
+                }
+                match made {
+                    Ok(e) => out[which][kind] = Some(Arc::new(e)),
+                    Err(e) => status.push(format!("{} VS key {key} WITHHELD ({e})", extra_label(which))),
+                }
+            }
+            out
+        }
+    };
+    detail.keep_complete_pairs(&mut extra);
+    if let Some(Ok(_)) = &standard_bins {
+        for (kind, key) in standard_pipeline_slots() {
+            if !seed_standard[kind] {
+                continue;
+            }
+            let Some(BuiltPipeline::Standard(made)) = built.next() else { unreachable!("standard clutter pipes come last") };
+            let entry = match made {
+                Ok(p) => SharedStandardPipe { pipes: Some(Arc::new(p)), status: Vec::new() },
+                Err(e) => SharedStandardPipe { pipes: None, status: vec![format!("Standard VS key {key} withheld ({e})")] },
+            };
+            let _ = standard_cache[kind].set(entry);
+        }
+    }
+    Ok(SharedDrawPipes { pipes, extra, status })
+}
+
 impl ClutterDraw {
     /// Translates the draw pairs, loads the placed types' LOD0 models and their maps through
-    /// `read` (installed game files) and creates the shared device resources.
-    fn new(biome: &str, device: &wgpu::Device, queue: &wgpu::Queue, table: &ct::ClutterTable, read: &ReadAsset<'_>, assets: &Mutex<Assets>) -> Result<Self> {
+    /// `read` (installed game files) and creates or reuses the shared device resources.
+    fn new(biome: &str, device: &wgpu::Device, queue: &wgpu::Queue, table: &ct::ClutterTable, read: &ReadAsset<'_>, cache: &ClutterDomains) -> Result<Self> {
         use wgpu::util::DeviceExt;
-        let records = records(table);
+        let records = contract_records();
         let detail = ClutterDetail::new(d2r_map::model_detail::settings());
-        let weighted_sources = if detail.weighted {
-            let vs_bin = read(tr::VS_BIN).map_err(bad)?;
-            let ps = tr::permutation(&read(tr::PS_BIN).map_err(bad)?, tr::PS_KEY, tr::PS_BIN).map_err(bad)?;
-            Some((vs_bin, ps))
-        } else {
-            None
-        };
         let mut status = vec![];
         let mut bytes = 0u64;
         let mut types = Vec::new();
         {
-            let mut assets = assets.lock().map_err(|_| bad("asset cache poisoned"))?;
+            let mut assets = cache.assets.lock().map_err(|_| bad("asset cache poisoned"))?;
             for ty in table.placed_types() {
                 let path = ct::lod0_path(&asset_path(&table.types[ty as usize]));
                 if hidden(clutter_hide(), &path) {
@@ -580,115 +696,39 @@ impl ClutterDraw {
                 types.push(Type { ty, parts, cb0 });
             }
         }
-        let mut pipes: [Option<Pipe>; 2] = [None, None];
-        // Both VS keys are translated at the same time (cold first start: 3.3 + 3.4 s
-        // of translation one after another). Same requests and results. D2R_PRETRANS_PREFETCH=0: one after another.
-        let keys = [(0usize, tr::VS_KEY_PLAIN), (1, tr::VS_KEY_COLOUR)];
-        let mut translated = if let Some((vs_bin, ps)) = weighted_sources {
-            let mut vss = Vec::with_capacity(keys.len());
-            for (_, key) in keys {
-                vss.push(tr::permutation(&vs_bin, key, tr::VS_BIN).map_err(bad)?);
-            }
-            let (mut plain, mut colour) = (None, None);
-            crate::pretrans::at_once(vec![
-                Box::new(|| plain = Some(tr::translate_draw(&vss[0], &ps, records))),
-                Box::new(|| colour = Some(tr::translate_draw(&vss[1], &ps, records))),
-            ]);
-            [plain, colour]
-        } else {
-            [None, None]
-        };
-        // Every clutter pipeline of the
-        // domain is built at the same time (build_pipelines): optional weighted pipes, depth and opaque pipes, and the Standard
-        // pipes. Their payloads are read here first (`read` stays on this thread); statuses, pipes and the first error
-        // keep the former order. D2R_CLUTTER_PIPES=0: one after the other, as before.
         let standard_kinds: [bool; 2] = std::array::from_fn(|kind| types.iter().flat_map(|t| t.parts.iter()).any(|p| p.kind == kind && p.material_root.is_some()));
-        let together = parallel_clutter_pipelines_enabled();
-        let extra_bins = (together && extra_on()).then(|| extra_bins(read));
-        let standard_bins = (together && standard_kinds.contains(&true)).then(|| load_standard_binaries(read));
-        let mut jobs: Vec<Box<dyn FnOnce() -> BuiltPipeline + Send + '_>> = Vec::new();
-        let mut paired = [!detail.weighted; 2];
-        if detail.weighted {
-            for (kind, key) in keys {
-                let translated = translated[kind].take().expect("prefetch1177: the key job ran");
-                paired[kind] = translated.is_ok();
-                jobs.push(Box::new(move || BuiltPipeline::Main(build_main_pipeline(device, kind, key, translated))));
-            }
-        }
-        if let Some(Ok(bins)) = &extra_bins {
-            for (which, kind, key) in extra_slots() {
-                if paired[kind] {
-                    jobs.push(Box::new(move || BuiltPipeline::Extra(extra_job(device, which, kind, key, bins, records))));
+        let shared = cache
+            .draw_pipes
+            .get_or_init(|| {
+                build_shared_draw_pipes(device, read, records, detail, standard_kinds, &cache.standard_pipes)
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(bad)?;
+        let pipes = shared.pipes.clone();
+        let extra = shared.extra.clone();
+        status.extend(shared.status.iter().cloned());
+        let missing_standard: [bool; 2] = std::array::from_fn(|kind| standard_kinds[kind] && cache.standard_pipes[kind].get().is_none());
+        if missing_standard.contains(&true) {
+            let mut std_status = Vec::new();
+            let built = standard_pipes(device, read, records, missing_standard, &mut std_status);
+            for (kind, built_opt) in built.into_iter().enumerate() {
+                if let Some(pipes) = built_opt {
+                    let _ = cache.standard_pipes[kind].set(SharedStandardPipe { pipes: Some(Arc::new(pipes)), status: Vec::new() });
                 }
             }
+            status.extend(std_status);
         }
-        if let Some(Ok((vs, ps))) = &standard_bins {
-            for (kind, key) in standard_pipeline_slots() {
-                if standard_kinds[kind] {
-                    jobs.push(Box::new(move || BuiltPipeline::Standard(build_standard_pipeline(device, kind, key, vs, ps, records))));
-                }
+        let mut standard: [Option<Arc<[Extra; 2]>>; 2] = [None, None];
+        for kind in 0..2 {
+            if !standard_kinds[kind] {
+                continue;
             }
-        }
-        let mut built = build_pipelines(jobs).into_iter();
-        if detail.weighted {
-            for slot in &mut pipes {
-                let Some(BuiltPipeline::Main(made)) = built.next() else { unreachable!("pipes0130: the weighted pipes come first") };
-                let (pipe, st) = made?;
-                status.extend(st);
-                *slot = pipe;
+            if let Some(cached) = cache.standard_pipes[kind].get() {
+                standard[kind] = cached.pipes.clone();
+                status.extend(cached.status.iter().cloned());
             }
         }
-        let admitted = pipes.each_ref().map(|pipe| detail.admit_extra(pipe.is_some()));
-        let mut extra = match extra_bins {
-            None if !together => {
-                if extra_on() { extra_pipes(device, read, records, admitted, &mut status) } else { Default::default() }
-            }
-            None => Default::default(),
-            Some(Err(e)) => {
-                status.push(format!("CLUTTER_PREPASS WITHHELD (programs: {e})"));
-                Default::default()
-            }
-            Some(Ok(_)) => {
-                let mut out: [[Option<Extra>; 2]; 2] = Default::default();
-                for (which, kind, key) in extra_slots() {
-                    if !paired[kind] {
-                        continue;
-                    }
-                    let Some(BuiltPipeline::Extra(made)) = built.next() else { unreachable!("pipes0130: the extra pipes follow") };
-                    if !admitted[kind] {
-                        continue;
-                    }
-                    match made {
-                        Ok(e) => out[which][kind] = Some(e),
-                        Err(e) => status.push(format!("{} VS key {key} WITHHELD ({e})", extra_label(which))),
-                    }
-                }
-                out
-            }
-        };
-        detail.keep_complete_pairs(&mut extra);
-        let standard = match standard_bins {
-            None if !together => standard_pipes(device, read, records, standard_kinds, &mut status),
-            None => [None, None],
-            Some(Err(e)) => {
-                status.push(format!("Standard shader payloads withheld ({e})"));
-                [None, None]
-            }
-            Some(Ok(_)) => {
-                let mut out = [None, None];
-                for (kind, key) in standard_pipeline_slots() {
-                    if !standard_kinds[kind] {
-                        continue;
-                    }
-                    let Some(BuiltPipeline::Standard(made)) = built.next() else { unreachable!("pipes0130: the Standard pipes come last") };
-                    match made {
-                        Ok(p) => out[kind] = Some(p),
-                        Err(e) => status.push(format!("Standard VS key {key} withheld ({e})")),
-                    }
-                }
-                out
-            }
-        };
         let culling = ClutterCulling::new(biome, clutter_cull(), clutter_face(), || {
             types.iter().any(|t| t.parts.iter().any(|p| p.weed_blade)) && weed_backface_culling()
         });
@@ -713,9 +753,9 @@ impl ClutterDraw {
 
     fn extra_pipe(&self, p: &Part, pass: usize) -> Option<&Extra> {
         match (p.material_root.is_some(), pass) {
-            (true, STANDARD_DEPTH) => self.standard[p.kind].as_ref().map(|pipes| &pipes[0]),
-            (true, STANDARD_COLOUR) => self.standard[p.kind].as_ref().map(|pipes| &pipes[1]),
-            (false, PREPASS | OPAQUE) => self.extra[pass][p.kind].as_ref(),
+            (true, STANDARD_DEPTH) => self.standard[p.kind].as_deref().map(|pipes| &pipes[0]),
+            (true, STANDARD_COLOUR) => self.standard[p.kind].as_deref().map(|pipes| &pipes[1]),
+            (false, PREPASS | OPAQUE) => self.extra[pass][p.kind].as_deref(),
             _ => None,
         }
     }
@@ -842,7 +882,7 @@ impl ClutterDraw {
         };
         for t in &self.types {
             for p in t.parts.iter() {
-                let pipe = self.pipes[p.kind].as_ref().filter(|_| weighted && p.material_root.is_none());
+                let pipe = self.pipes[p.kind].as_deref().filter(|_| weighted && p.material_root.is_none());
                 groups.push(pipe.map(|pipe| make(t, p, &pipe.layouts, &pipe.vertex, &pipe.pixel, pipe.draw, &pipe.words, pipe.tblend)).transpose()?);
                 for (which, slot) in extra_groups.iter_mut().enumerate() {
                     slot.push(match self.extra_pipe(p, which).filter(|_| weighted || p.material_root.is_some() || p.alpha_threshold_root.is_some()) {
@@ -864,7 +904,7 @@ impl ClutterDraw {
         let mut drawn = 0;
         let mut current = None;
         for (n, p) in self.types.iter().flat_map(|t| t.parts.iter()).enumerate() {
-            let (Some(pipe), Some(groups)) = (self.pipes[p.kind].as_ref(), &b.groups[n]) else { continue };
+            let (Some(pipe), Some(groups)) = (self.pipes[p.kind].as_deref(), &b.groups[n]) else { continue };
             let back = pipe.pipeline.pipeline_back.as_ref().filter(|_| self.culling.selects_variant(p.double_sided, p.weed_blade));
             if current != Some((p.kind, back.is_some())) {
                 pass.set_pipeline(back.unwrap_or(&pipe.pipeline.pipeline));
@@ -946,9 +986,15 @@ fn clear_extra_precise(vs: &mut [u8]) -> tr::Result<usize> {
     Ok(marks.len())
 }
 
-/// The clutter draw records of a table (part of every clutter draw-pair request).
+/// Per-window clutter record count for a biome table (used for GPU buffer allocation).
 fn records(table: &ct::ClutterTable) -> u64 {
     table.types.len().max(1) as u64 * u64::from(ct::RECORDS_PER_TYPE)
+}
+
+/// Canonical clutter record count for shader draw contracts, matching the placement CS's
+/// 39-type contract capacity so translated shaders share one cache entry across all biomes.
+fn contract_records() -> u64 {
+    u64::from(tr::RECORD_CAPACITY)
 }
 
 pub const CLUTTERPRE_ENV: &str = "D2R_CLUTTERPRE1177";
@@ -962,15 +1008,21 @@ fn clutterpre_on(own: Option<&str>, prefetch: Option<&str>) -> bool {
 /// 3.0 s) (GPU hold 9, translator request times). None of the CS or extra-pair requests needs a pipeline or a
 /// window, so they start here at once on their own thread when the table exists. The serial steps after
 /// it then read the cached results or wait on the request in flight. Same requests and results (the inputs
-/// come from [`extra_inputs`] and [`records`]); a refusal comes back again to the serial call.
+/// come from [`extra_inputs`] and [`contract_records`]); a refusal comes back again to the serial call.
 /// Translator builds only (in process there is no cache to fill). `D2R_CLUTTERPRE1177=0` or
 /// `D2R_PRETRANS_PREFETCH=0`: off.
-fn prefetch(read: &dyn Fn(&str) -> std::result::Result<Vec<u8>, String>, records: u64) {
-    if !crate::pretrans::client() || !clutterpre_on(std::env::var(CLUTTERPRE_ENV).ok().as_deref(), std::env::var("D2R_PRETRANS_PREFETCH").ok().as_deref()) {
+fn prefetch(read: &dyn Fn(&str) -> std::result::Result<Vec<u8>, String>, records: u64, need_cs: bool, need_extra: bool) {
+    if (!need_cs && !need_extra)
+        || !crate::pretrans::client()
+        || !clutterpre_on(std::env::var(CLUTTERPRE_ENV).ok().as_deref(), std::env::var("D2R_PRETRANS_PREFETCH").ok().as_deref())
+    {
         return;
     }
-    let cs = read(tr::CS_BIN).ok();
-    let bins = if extra_on() { extra_bins(read).ok().map(Arc::new) } else { None };
+    let cs = need_cs.then(|| read(tr::CS_BIN).ok()).flatten();
+    let bins = (need_extra && extra_on()).then(|| extra_bins(read).ok().map(Arc::new)).flatten();
+    if cs.is_none() && bins.is_none() {
+        return;
+    }
     let spawned = std::thread::Builder::new().name("clutter prefetch (clutterpre1177)".into()).spawn(move || {
         let t0 = std::time::Instant::now();
         let mut jobs: Vec<Box<dyn FnOnce() + Send>> = vec![];
@@ -1419,13 +1471,27 @@ fn clutter_layers(biome: &serde_json::Value, environment_detail: u8) -> Result<(
 
 type DomainSlot = Arc<OnceLock<Option<Arc<ClutterDomain>>>>;
 
+struct SharedDrawPipes {
+    pipes: [Option<Arc<Pipe>>; 2],
+    extra: [[Option<Arc<Extra>>; 2]; 2],
+    status: Vec<String>,
+}
+
+struct SharedStandardPipe {
+    pipes: Option<Arc<[Extra; 2]>>,
+    status: Vec<String>,
+}
+
 /// GPU resources with the lifetime of their grass device. Biome tables and type numbering
-/// are independent; a model or texture reached by multiple tables is uploaded once.
+/// are independent; compiled draw pipelines, placement CS, models and textures reached by
+/// multiple tables are built or uploaded once.
 #[derive(Default)]
 pub struct ClutterDomains {
     domains: Mutex<BTreeMap<String, DomainSlot>>,
     assets: Mutex<Assets>,
     placement: OnceLock<std::result::Result<Arc<crate::map_clutter::ClutterPlacement>, String>>,
+    draw_pipes: OnceLock<std::result::Result<SharedDrawPipes, String>>,
+    standard_pipes: [OnceLock<SharedStandardPipe>; 2],
     terrain: OnceLock<std::result::Result<TerrainResources, String>>,
 }
 
@@ -1455,6 +1521,10 @@ struct TerrainBinding {
 impl ClutterDomains {
     fn slot(&self, biome: &str) -> DomainSlot {
         self.domains.lock().unwrap_or_else(|e| e.into_inner()).entry(biome.to_ascii_lowercase()).or_default().clone()
+    }
+
+    fn prefetch_needed(&self) -> (bool, bool) {
+        (self.placement.get().is_none(), self.draw_pipes.get().is_none())
     }
 
     pub fn get(&self, biome: &str, device: &wgpu::Device, queue: &wgpu::Queue, height: bool) -> Option<Arc<ClutterDomain>> {
@@ -1676,7 +1746,8 @@ impl ClutterDomain {
             }
         };
         // The tier is fixed per process (`model_detail::settings` is read once), so the per-biome domain slot is
-        // the whole identity; the translation requests carry `records(&table)` as an input.
+        // the whole identity; draw shader contracts use the canonical `contract_records()` capacity while each
+        // window allocates only `records(&table)` slots.
         let (data_set, layers) = clutter_layers(&v, d2r_map::model_detail::settings().environment_detail)?;
         let tblend_rows = g::clutter_tblend().then(|| v.get(data_set).and_then(tblend_rows)).flatten();
         if g::clutter_tblend() {
@@ -1688,9 +1759,10 @@ impl ClutterDomain {
         if placed.is_empty() {
             return Ok(None);
         }
-        // The CS and extra-pair translations start now beside the weighted keys;
+        // The CS and extra-pair translations start now beside the weighted keys when not already cached;
         // the CS is taken after the draw pairs (only the placement below uses it).
-        prefetch(&read, records(&table));
+        let (need_cs, need_extra) = cache.prefetch_needed();
+        prefetch(&read, contract_records(), need_cs, need_extra);
         // The placement CS pipeline (1.3 s cold) is built beside the draw pipes
         // (its container read here, `read` stays on this thread); taken as before after the draw pipes.
         // D2R_CLUTTER_PIPES=0: after them, as before.
@@ -1703,7 +1775,7 @@ impl ClutterDomain {
             std::thread::scope(|scope| {
                 let name = format!("{} placement (pipes0130)", std::thread::current().name().unwrap_or("clutter"));
                 let place = std::thread::Builder::new().name(name).spawn_scoped(scope, || place_cs(cs));
-                let draw = ClutterDraw::new(biome, device, queue, &table, &read, &cache.assets);
+                let draw = ClutterDraw::new(biome, device, queue, &table, &read, cache);
                 let place = match place {
                     Ok(h) => h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
                     Err(e) => Err(format!("placement thread refused ({e})")),
@@ -1711,7 +1783,7 @@ impl ClutterDomain {
                 (draw, Some(place))
             })
         } else {
-            (ClutterDraw::new(biome, device, queue, &table, &read, &cache.assets), None)
+            (ClutterDraw::new(biome, device, queue, &table, &read, cache), None)
         };
         let draw = draw?;
         let placement = cache.placement.get_or_init(|| match early_place {
@@ -2264,6 +2336,64 @@ mod clutter_biome_tests {
         let lod_path = "data/hd/example_lod0.model";
         assert_eq!(ct::lod0_path(&asset_path(declared)), lod_path);
         assert_eq!(ct::lod0_path(&asset_path(lod_path)), lod_path);
+    }
+
+    #[test]
+    fn draw_contract_records_matches_placement_capacity_while_window_records_scale_with_biome() {
+        assert_eq!(contract_records(), u64::from(tr::RECORD_CAPACITY));
+        for count in [1usize, 4, 7, 14, 18, 21] {
+            let entries: Vec<_> = (0..count)
+                .map(|i| serde_json::json!({"ModelFilename": format!("model_{i}.model"), "Density": 0.1, "Scale": {"x": 1, "y": 1}, "Sink": {"x": 0, "y": 0}, "RotationMax": 180}))
+                .collect();
+            let layers = serde_json::json!([{"ClutterDensity": 0.2, "Clutter": entries}]);
+            let table = ct::ClutterTable::new(&layers, &|_| [0.0; 2]).unwrap();
+            assert_eq!(table.types.len(), count);
+            assert_eq!(records(&table), count as u64 * u64::from(ct::RECORDS_PER_TYPE));
+            assert!(records(&table) <= contract_records());
+        }
+    }
+
+    #[test]
+    fn shared_draw_pipeline_cache_skips_extra_prefetch_once_populated() {
+        let cache = ClutterDomains::default();
+        assert_eq!(cache.prefetch_needed(), (true, true));
+        assert!(cache.draw_pipes.get().is_none());
+        assert!(cache.standard_pipes[0].get().is_none());
+        assert!(cache.standard_pipes[1].get().is_none());
+        assert!(cache
+            .draw_pipes
+            .set(Ok(SharedDrawPipes {
+                pipes: [None, None],
+                extra: [[None, None], [None, None]],
+                status: vec!["cached".into()],
+            }))
+            .is_ok());
+        assert_eq!(cache.prefetch_needed(), (true, false));
+        assert!(cache.standard_pipes[0].set(SharedStandardPipe { pipes: None, status: Vec::new() }).is_ok());
+        assert!(cache.standard_pipes[0].get().is_some());
+        assert!(cache.standard_pipes[1].get().is_none());
+    }
+
+    #[test]
+    fn installed_clutter_draw_contract_capacity_produces_identical_wgsl_and_layouts() {
+        let game = d2r_assets::gamefiles::require();
+        let read = |rel: &str| game.read_io(rel);
+        let vs_bin = read(tr::VS_BIN).unwrap();
+        let ps_bin = read(tr::PS_BIN).unwrap();
+        let mut vs = tr::permutation(&vs_bin, tr::VS_KEY_PLAIN, tr::VS_BIN).unwrap();
+        clear_extra_precise(&mut vs).unwrap();
+        let ps = tr::permutation(&ps_bin, OPAQUE_PS_KEY, tr::PS_BIN).unwrap();
+        let canonical = tr::translate_draw(&vs, &ps, contract_records()).unwrap();
+        let biome_sized = tr::translate_draw(&vs, &ps, 4 * u64::from(ct::RECORDS_PER_TYPE)).unwrap();
+        assert_eq!(canonical.prepared.vertex.wgsl().unwrap(), biome_sized.prepared.vertex.wgsl().unwrap());
+        assert_eq!(canonical.prepared.fragment.wgsl().unwrap(), biome_sized.prepared.fragment.wgsl().unwrap());
+        let draw_c = canonical.prepared.vertex.draw_transport().unwrap().map(|d| (d.group, d.binding, d.uniform_bytes, d.first_instance_offset));
+        let draw_b = biome_sized.prepared.vertex.draw_transport().unwrap().map(|d| (d.group, d.binding, d.uniform_bytes, d.first_instance_offset));
+        assert_eq!(draw_c, draw_b);
+        assert_eq!(
+            g::layout_entries(&canonical.vertex, &canonical.pixel, draw_c).unwrap(),
+            g::layout_entries(&biome_sized.vertex, &biome_sized.pixel, draw_b).unwrap(),
+        );
     }
 
     #[test]

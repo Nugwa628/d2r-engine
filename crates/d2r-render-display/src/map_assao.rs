@@ -113,44 +113,214 @@ pub const SHIPPED: Settings = Settings {
     detail_shadow_strength: 1.0,
 };
 
-/// Hosted original AO quality values.
+/// Hosted original AO quality values (0 = Off, 1 = Low, 2 = Medium, 3 = High, 4 = VeryHigh).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum AoQuality {
     Off,
+    Low,
+    Medium,
     High,
     VeryHigh,
 }
+impl Default for AoQuality {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
 impl AoQuality {
+    /// Balanced default matching retail half-resolution AO budgets without paying VeryHigh's mip and wide-blur passes.
+    pub const DEFAULT: Self = Self::Medium;
+
     pub fn from_setting(v: u32) -> Result<Self> {
         match v {
             0 => Ok(Self::Off),
+            1 => Ok(Self::Low),
+            2 => Ok(Self::Medium),
             3 => Ok(Self::High),
             4 => Ok(Self::VeryHigh),
-            _ => Err(bad(format!("AO quality {v} not hosted (0, 3, 4)"))),
+            _ => Err(bad(format!("AO quality {v} not hosted (0..=4)"))),
         }
     }
-    /// `D2R_AMBIENT_OCCLUSION` = original AO quality byte (0, 3, 4). Default 4 = the VeryHigh
-    /// preset and the user's installed game.
-    /// dlsskeys UI11: a live value set by [`set_live_ao`] wins over the env (the env sets the start).
+    /// Parses a numeric (`0..=4`) or named (`off`, `low`, `medium`, `high`, `very_high`) AO quality value.
+    pub fn parse(v: &str) -> Result<Self> {
+        let s = v.trim();
+        if let Ok(n) = s.parse::<u32>() {
+            return Self::from_setting(n);
+        }
+        match s.to_ascii_lowercase().as_str() {
+            "off" => Ok(Self::Off),
+            "low" => Ok(Self::Low),
+            "medium" | "med" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "very_high" | "very-high" | "veryhigh" => Ok(Self::VeryHigh),
+            _ => Err(bad(format!("AO quality `{s}` must be 0..=4 or off|low|medium|high|very_high"))),
+        }
+    }
+    /// Resolves AO quality from live UI override, `D2R_AO_QUALITY`, `D2R_AMBIENT_OCCLUSION`, or [`Self::DEFAULT`].
     pub fn from_env() -> Result<Self> {
-        if let Some(v) = live_ao() {
-            return Self::from_setting(v);
-        }
-        match std::env::var("D2R_AMBIENT_OCCLUSION") {
-            Ok(v) => Self::from_setting(v.trim().parse().map_err(|_| bad("D2R_AMBIENT_OCCLUSION must be 0, 3 or 4"))?),
-            Err(_) => Ok(Self::VeryHigh),
-        }
+        let ao_quality = std::env::var("D2R_AO_QUALITY").ok();
+        let ambient = std::env::var("D2R_AMBIENT_OCCLUSION").ok();
+        resolve_quality(live_ao(), ao_quality.as_deref(), ambient.as_deref())
     }
     pub fn setting(self) -> u32 {
         match self {
             Self::Off => 0,
+            Self::Low => 1,
+            Self::Medium => 2,
             Self::High => 3,
             Self::VeryHigh => 4,
         }
     }
 }
 
-/// dlsskeys UI11: live AO quality byte (0, 3, 4); u32::MAX = none (the env decides).
+/// Pure quality resolution helper: live value wins, then `D2R_AO_QUALITY`, then `D2R_AMBIENT_OCCLUSION`, then [`AoQuality::DEFAULT`].
+pub fn resolve_quality(live: Option<u32>, ao_quality_env: Option<&str>, ambient_occlusion_env: Option<&str>) -> Result<AoQuality> {
+    if let Some(v) = live {
+        return AoQuality::from_setting(v);
+    }
+    if let Some(v) = ao_quality_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return AoQuality::parse(v);
+    }
+    if let Some(v) = ambient_occlusion_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return AoQuality::parse(v);
+    }
+    Ok(AoQuality::DEFAULT)
+}
+
+/// Parses a boolean environment flag such as `D2R_AO_HALF_RES`.
+pub fn parse_half_res_flag(v: &str) -> Result<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(bad(format!("D2R_AO_HALF_RES `{other}` must be 0|1|false|true"))),
+    }
+}
+
+/// Returns true when `D2R_AO_HALF_RES` explicitly enables 2-slice half-resolution AO scaling.
+pub fn half_res_from_env() -> bool {
+    std::env::var("D2R_AO_HALF_RES")
+        .ok()
+        .and_then(|v| parse_half_res_flag(&v).ok())
+        .unwrap_or(false)
+}
+
+/// Execution plan for one active ASSAO quality level and resolution mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct AoPassPlan {
+    pub quality: AoQuality,
+    /// True when ASSAO runs the retail 2-slice half-resolution path (slices 0 and 3,
+    /// 2-target depth prepare, and half-res apply). Always true for `Low`, and opt-in
+    /// via `D2R_AO_HALF_RES=1` for higher quality tiers.
+    pub half_res: bool,
+    /// Number of half-resolution depth targets prepared (2 in half-res, 4 in full-res).
+    pub depth_targets: u32,
+    /// Depth mip count per half-resolution target (4 for full-res VeryHigh, 1 otherwise).
+    pub depth_mips: u32,
+    /// Active deinterleaved slice count (2 in half-res, 4 in full-res).
+    pub slice_count: usize,
+    /// Blur passes executed per active slice.
+    pub blur_passes: u32,
+    /// True when the non-smart bilinear blur (`BLUR_V0`) is used instead of edge-aware `SmartBlur`.
+    pub non_smart_blur: bool,
+}
+impl AoPassPlan {
+    /// Active deinterleaved slice indices (`[0, 3]` in half-res, `[0, 1, 2, 3]` in full-res).
+    pub fn slices(&self) -> &'static [usize] {
+        if self.half_res { &[0, 3] } else { &[0, 1, 2, 3] }
+    }
+    /// Number of depth-mip generation passes executed per frame.
+    pub fn depth_mip_passes(&self) -> u32 {
+        self.depth_mips.saturating_sub(1)
+    }
+    /// Number of wide blur passes per slice (Intel schedule: `blur_passes.saturating_sub(2)` when smart blur is used).
+    pub fn wide_blur_passes(&self) -> u32 {
+        if self.non_smart_blur { 0 } else { self.blur_passes.saturating_sub(2) }
+    }
+    /// Number of ASSAO render passes per frame (excluding the upstream hardware-depth linearization pass).
+    pub fn assao_pass_count(&self) -> u32 {
+        1 + self.depth_mip_passes() + (self.slice_count as u32) * (1 + self.blur_passes) + 1
+    }
+    /// Total render passes recorded per frame including hardware-depth linearization.
+    pub fn total_pass_count(&self) -> u32 {
+        1 + self.assao_pass_count()
+    }
+    fn prepare_depths_prog(&self) -> Prog {
+        if self.half_res { PREPARE_DEPTHS_V1 } else { PREPARE_DEPTHS_V3 }
+    }
+    fn generate_prog(&self) -> Prog {
+        match self.quality {
+            AoQuality::Off => unreachable!("pass plan is only built for active AO qualities"),
+            AoQuality::Low => GENERATE_V0,
+            AoQuality::Medium => GENERATE_V1,
+            AoQuality::High => GENERATE_V2,
+            AoQuality::VeryHigh => if self.half_res { GENERATE_V2 } else { GENERATE_V3 },
+        }
+    }
+    fn apply_prog(&self) -> Prog {
+        if self.half_res {
+            APPLY_V0
+        } else if self.quality == AoQuality::VeryHigh {
+            APPLY_V2
+        } else {
+            APPLY_V1
+        }
+    }
+}
+
+/// Computes the deterministic ASSAO pass plan for `(quality, half_res_override)`.
+pub fn pass_plan(quality: AoQuality, half_res_override: bool) -> Option<AoPassPlan> {
+    let shipped_blurs = SHIPPED.blur_pass_count.min(6);
+    match quality {
+        AoQuality::Off => None,
+        AoQuality::Low => Some(AoPassPlan {
+            quality,
+            half_res: true,
+            depth_targets: 2,
+            depth_mips: 1,
+            slice_count: 2,
+            blur_passes: 1,
+            non_smart_blur: true,
+        }),
+        AoQuality::Medium => {
+            let half_res = half_res_override;
+            Some(AoPassPlan {
+                quality,
+                half_res,
+                depth_targets: if half_res { 2 } else { 4 },
+                depth_mips: 1,
+                slice_count: if half_res { 2 } else { 4 },
+                blur_passes: 1,
+                non_smart_blur: false,
+            })
+        }
+        AoQuality::High => {
+            let half_res = half_res_override;
+            Some(AoPassPlan {
+                quality,
+                half_res,
+                depth_targets: if half_res { 2 } else { 4 },
+                depth_mips: 1,
+                slice_count: if half_res { 2 } else { 4 },
+                blur_passes: shipped_blurs,
+                non_smart_blur: false,
+            })
+        }
+        AoQuality::VeryHigh => {
+            let half_res = half_res_override;
+            Some(AoPassPlan {
+                quality,
+                half_res,
+                depth_targets: if half_res { 2 } else { 4 },
+                depth_mips: if half_res { 1 } else { 4 },
+                slice_count: if half_res { 2 } else { 4 },
+                blur_passes: shipped_blurs,
+                non_smart_blur: false,
+            })
+        }
+    }
+}
+
+/// Live AO quality byte (`0..=4`); `u32::MAX` means unset (environment and default decide).
 static LIVE_AO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
 pub fn set_live_ao(v: Option<u32>) -> Result<()> {
     if let Some(v) = v {
@@ -166,13 +336,18 @@ pub fn live_ao() -> Option<u32> {
 // ------------------------------------------------------- original sources ----
 /// (path, package sha256, package bytes, offset, bytes, dxbc sha256).
 type Prog = (&'static str, &'static str, u64, u64, u64, &'static str);
+const PREPARE_DEPTHS_V1: Prog = ("data/hd/shaders/ps_assao_prepare_depths_p.bin", "f0ada94e513212a709fed3dbae1928f2af8d0f6336025aea725bac721a92f9d8", 38968, 1500, 468, "c7df628a0f156977909319845543eb7ed39c95e601b83d4e1c106b486b11f4f9");
 const PREPARE_DEPTHS_V3: Prog = ("data/hd/shaders/ps_assao_prepare_depths_p.bin", "f0ada94e513212a709fed3dbae1928f2af8d0f6336025aea725bac721a92f9d8", 38968, 3780, 660, "730146f794a4a601cbd282a5bc369bc80dfc16da71b0948d5a6b584f707230a0");
 /// The three DEPTH_MIP variants are byte-identical containers; v0 is used for every mip.
 const DEPTH_MIP_V0: Prog = ("data/hd/shaders/ps_assao_prepare_depth_mip_p.bin", "66ff5b9893900f01abe5dd5981f9c571d7aff5d8d408000cd2c0757f1e52aa26", 10292, 316, 3264, "ff89078b3559a7a32e66ee95717b373871f6b44b66c3c7f4259d4dd7c026b18c");
+const GENERATE_V0: Prog = ("data/hd/shaders/ps_assao_generate_p.bin", "918aa279e8cec290c6cd126c5d6555458dd54873af4126cd794c7358d28c9b77", 41364, 364, 4140, "8d861a5a1e01320534799137cce484a2f3de99b596608b581eb30264327e925b");
+const GENERATE_V1: Prog = ("data/hd/shaders/ps_assao_generate_p.bin", "918aa279e8cec290c6cd126c5d6555458dd54873af4126cd794c7358d28c9b77", 41364, 4596, 5276, "ce766c0ac5612eca96bd8ff834d12274c363a4a2056ea7118ab39f16eb20a6fb");
 const GENERATE_V2: Prog = ("data/hd/shaders/ps_assao_generate_p.bin", "918aa279e8cec290c6cd126c5d6555458dd54873af4126cd794c7358d28c9b77", 41364, 9964, 8580, "29bb9bb1a32c10b8f16931eb2a058e73cb892d6d9f1e2e1c160a78c99f66e83b");
 const GENERATE_V3: Prog = ("data/hd/shaders/ps_assao_generate_p.bin", "918aa279e8cec290c6cd126c5d6555458dd54873af4126cd794c7358d28c9b77", 41364, 18636, 8708, "acfd04d802e01756e374d4e8d4f5244fd62ca74160321de1026fbaf2e99bb378");
+const BLUR_V0: Prog = ("data/hd/shaders/ps_assao_blur_p.bin", "e8df153ecf99a10f05228a1e86145a84ce65439f3b7726f2687bf0eea8307146", 4300, 320, 744, "fba1e609c1a9832d7c83a251aa048e5dfd47526ca9411d08ea14b86ab602a3a4");
 const BLUR_V1: Prog = ("data/hd/shaders/ps_assao_blur_p.bin", "e8df153ecf99a10f05228a1e86145a84ce65439f3b7726f2687bf0eea8307146", 4300, 1156, 1192, "4c3eee608b9e725bf2f703fa2c6c3b40e4c0a5557fbfc9d45fbeee8dced08153");
 const BLUR_V2: Prog = ("data/hd/shaders/ps_assao_blur_p.bin", "e8df153ecf99a10f05228a1e86145a84ce65439f3b7726f2687bf0eea8307146", 4300, 2440, 1860, "5242d479f56f7a37b43e894b405a9e1d057145d9a9c58ed343edcba620504bf5");
+const APPLY_V0: Prog = ("data/hd/shaders/ps_assao_apply_p.bin", "345c0688e2bfb5b457bc91b05f401c4f4e064af9dbf6eac707f5960e58f200bd", 4336, 320, 760, "789e284d4b71a926d27621d400d0b731b33d829f8189f05824a45a3c4f5044b8");
 const APPLY_V1: Prog = ("data/hd/shaders/ps_assao_apply_p.bin", "345c0688e2bfb5b457bc91b05f401c4f4e064af9dbf6eac707f5960e58f200bd", 4336, 1172, 1000, "7cf3e412c50f7c0a74bfda7fdc151e6969af69d97649975b61265053082ec491");
 const APPLY_V2: Prog = ("data/hd/shaders/ps_assao_apply_p.bin", "345c0688e2bfb5b457bc91b05f401c4f4e064af9dbf6eac707f5960e58f200bd", 4336, 2264, 2072, "531f870e071c2104bec8ee12bcbf5b041ec0072b120d7aded6ef363e864d0930");
 const LINEARIZE_PS: Prog = ("data/hd/shaders/ps_linearize_depth.bin", "7fe8fc0867a3cd6b5c10c9c8707f520139dacacf0d0431096df57d470694ff9c", 864, 236, 628, "a6c75b5d63a38c94900d2a716d6382b0df9e3e9a7b68e98fd49b36474d91f5d2");
@@ -251,6 +426,7 @@ pub enum Pass {
     PrepareDepths,
     DepthMip,
     Generate,
+    BlurNonSmart,
     BlurSmart,
     BlurWide,
     Apply,
@@ -262,28 +438,40 @@ struct Program {
     ps: Vec<Decl>,
 }
 
-/// Immutable prepared original ASSAO pairs for one quality (shared by every host instance).
+/// Immutable prepared original ASSAO pairs for one quality and resolution mode (shared by every host instance).
 pub struct AssaoPrograms {
     pub quality: AoQuality,
+    pub plan: AoPassPlan,
     programs: Vec<Program>,
     pub receipt: serde_json::Value,
 }
 impl AssaoPrograms {
-    /// CPU-only Iridia controlled lift of the original pairs used at `quality` (3 or 4).
+    /// CPU-only controlled lift of the original pairs used at `quality` (`Low..=VeryHigh`), honoring `D2R_AO_HALF_RES`.
     pub fn prepare(repo: &Path, limits: &wgpu::Limits, quality: AoQuality) -> Result<Self> {
-        need(quality != AoQuality::Off, "programs for AO quality 3 or 4")?;
+        Self::prepare_with_half_res(repo, limits, quality, half_res_from_env())
+    }
+    /// CPU-only controlled lift of the original pairs used for `(quality, half_res_override)`.
+    pub fn prepare_with_half_res(repo: &Path, limits: &wgpu::Limits, quality: AoQuality, half_res_override: bool) -> Result<Self> {
+        let plan = pass_plan(quality, half_res_override).ok_or_else(|| bad("programs require active AO quality (1..=4)"))?;
         let started = std::time::Instant::now();
         let target = crate::map_display::target(limits, false);
-        let q4 = quality == AoQuality::VeryHigh;
-        let list: Vec<(Pass, Prog, Prog)> = vec![
+        let mut list: Vec<(Pass, Prog, Prog)> = vec![
             (Pass::Linearize, LINEARIZE_VS, LINEARIZE_PS),
-            (Pass::PrepareDepths, FULLSCREEN_VS, PREPARE_DEPTHS_V3),
-            (Pass::DepthMip, FULLSCREEN_VS, DEPTH_MIP_V0),
-            (Pass::Generate, FULLSCREEN_VS, if q4 { GENERATE_V3 } else { GENERATE_V2 }),
-            (Pass::BlurSmart, FULLSCREEN_VS, BLUR_V1),
-            (Pass::BlurWide, FULLSCREEN_VS, BLUR_V2),
-            (Pass::Apply, FULLSCREEN_VS, if q4 { APPLY_V2 } else { APPLY_V1 }),
+            (Pass::PrepareDepths, FULLSCREEN_VS, plan.prepare_depths_prog()),
         ];
+        if plan.depth_mip_passes() > 0 {
+            list.push((Pass::DepthMip, FULLSCREEN_VS, DEPTH_MIP_V0));
+        }
+        list.push((Pass::Generate, FULLSCREEN_VS, plan.generate_prog()));
+        if plan.non_smart_blur {
+            list.push((Pass::BlurNonSmart, FULLSCREEN_VS, BLUR_V0));
+        } else {
+            list.push((Pass::BlurSmart, FULLSCREEN_VS, BLUR_V1));
+            if plan.wide_blur_passes() > 0 {
+                list.push((Pass::BlurWide, FULLSCREEN_VS, BLUR_V2));
+            }
+        }
+        list.push((Pass::Apply, FULLSCREEN_VS, plan.apply_prog()));
         let mut programs = vec![];
         let mut stages = serde_json::Map::new();
         for (pass, v, p) in list {
@@ -296,12 +484,12 @@ impl AssaoPrograms {
                 10 => CB10_BYTES as u64,
                 _ => size,
             })?;
-            let profile = format!("assao925:{pass:?}");
+            let profile = format!("assao:{pass:?}");
             let g = shader::prepare_controlled_graphics(&profile, &vs, &px, &vc, &pc, &crate::map_display::draw_contract(), &target, None)
                 .map_err(|e| bad(format!("{pass:?} pair: {e}")))?;
             g.validate_for_profile(&profile, vs.identity(), px.identity()).map_err(bad)?;
             for s in [&g.vertex, &g.fragment] {
-                need(!crate::map_atmosphere::declares_float_controls2(spirv(s)?), "FloatControls2 payload needs the 882 precise owner")?;
+                need(!crate::map_atmosphere::declares_float_controls2(spirv(s)?), "FloatControls2 payload requires the precise owner")?;
             }
             stages.insert(format!("{pass:?}"), serde_json::json!({
                 "vertex": v.0, "pixel": p.0, "pixel_dxbc_sha256": p.5,
@@ -310,16 +498,17 @@ impl AssaoPrograms {
             programs.push(Program { pass, pair: g, vs: vd, ps: pd });
         }
         let receipt = serde_json::json!({
-            "schema": "map-assao925-programs-v1",
+            "schema": "map-assao-programs-v1",
             "quality": quality, "ao_setting": quality.setting(),
+            "plan": plan,
             "iridia_adapter_revision": shader::ADAPTER_REVISION,
             "pairs": stages,
             "preparation_ms": started.elapsed().as_secs_f64() * 1e3,
         });
-        Ok(Self { quality, programs, receipt })
+        Ok(Self { quality, plan, programs, receipt })
     }
     fn get(&self, p: Pass) -> &Program {
-        self.programs.iter().find(|q| q.pass == p).expect("every ASSAO pass prepared")
+        self.programs.iter().find(|q| q.pass == p).expect("requested ASSAO pass prepared")
     }
 }
 
@@ -332,9 +521,9 @@ fn put(b: &mut [u8], row: usize, v: [f32; 4]) {
 fn put_i(b: &mut [u8], row: usize, col: usize, v: i32) {
     b[row * 16 + col * 4..row * 16 + col * 4 + 4].copy_from_slice(&v.to_le_bytes());
 }
-/// CB4 as packed for `pass` (0..3). `p00`/`p11` = projection diagonal, `zoom` = the global zoom.
-pub fn cb4(size: (u32, u32), p00: f32, p11: f32, quality: u32, pass: u32, zoom: f32, s: &Settings) -> Vec<u8> {
-    let mut b = vec![0u8; CB4_BYTES];
+/// Writes CB4 packed for `pass` (`0..=3`) into `b` without heap allocation.
+pub fn write_cb4_into(b: &mut [u8; CB4_BYTES], size: (u32, u32), p00: f32, p11: f32, quality: u32, pass: u32, zoom: f32, s: &Settings) {
+    b.fill(0);
     let (w, h) = (size.0 as f32, size.1 as f32);
     let (hw, hh) = ((size.0 >> 1).max(1) as f32, (size.1 >> 1).max(1) as f32);
     let (qw, qh) = ((size.0 >> 2).max(1) as f32, (size.1 >> 2).max(1) as f32);
@@ -349,53 +538,70 @@ pub fn cb4(size: (u32, u32), p00: f32, p11: f32, quality: u32, pass: u32, zoom: 
     }
     near /= ty;
     let (px, py) = ((pass % 2) as f32, (pass / 2) as f32);
-    put(&mut b, 0, [1. / w, 1. / h, 1. / hw, 1. / hh]);
-    put(&mut b, 1, [tx, ty, 2. * tx, -2. * ty]);
-    put(&mut b, 2, [-tx, ty, 0., 0.]);
-    put_i(&mut b, 2, 2, (pass % 2) as i32);
-    put_i(&mut b, 2, 3, (pass / 2) as i32);
-    put(&mut b, 3, [px / w, py / h, 2. / w, 2. / h]);
-    put(&mut b, 4, [0.5 / w, 0.5 / h, radius, (s.shadow_multiplier * 4.3).clamp(0., 10.)]);
+    put(b, 0, [1. / w, 1. / h, 1. / hw, 1. / hh]);
+    put(b, 1, [tx, ty, 2. * tx, -2. * ty]);
+    put(b, 2, [-tx, ty, 0., 0.]);
+    put_i(b, 2, 2, (pass % 2) as i32);
+    put_i(b, 2, 3, (pass / 2) as i32);
+    put(b, 3, [px / w, py / h, 2. / w, 2. / h]);
+    put(b, 4, [0.5 / w, 0.5 / h, radius, (s.shadow_multiplier * 4.3).clamp(0., 10.)]);
     let d = s.fade_out_to - s.fade_out_from;
-    put(&mut b, 5, [s.shadow_power.clamp(0., 10.), s.shadow_clamp.clamp(0., 1.), -1. / d, s.fade_out_from / d + 1.]);
-    put(&mut b, 6, [s.horizon_angle_threshold.clamp(0., 1.), 1. / near, 0.9992, -1. / radius]);
-    put(&mut b, 7, [9. / (qw * qh * 255.), s.adaptive_quality_limit, (1. - s.sharpness).clamp(0., 1.), 0.]);
-    put_i(&mut b, 7, 3, pass as i32);
-    put(&mut b, 8, [1. / qw, 1. / qh, 0., 0.]);
+    put(b, 5, [s.shadow_power.clamp(0., 10.), s.shadow_clamp.clamp(0., 1.), -1. / d, s.fade_out_from / d + 1.]);
+    put(b, 6, [s.horizon_angle_threshold.clamp(0., 1.), 1. / near, 0.9992, -1. / radius]);
+    put(b, 7, [9. / (qw * qh * 255.), s.adaptive_quality_limit, (1. - s.sharpness).clamp(0., 1.), 0.]);
+    put_i(b, 7, 3, pass as i32);
+    put(b, 8, [1. / qw, 1. / qh, 0., 0.]);
     const SUB_PASS: [u32; 5] = [0, 1, 4, 3, 2];
     for (sp, &k) in SUB_PASS.iter().enumerate() {
         let a = (pass as f32 + k as f32 / 5.) * std::f32::consts::FRAC_PI_2 + s.temporal_angle_offset;
         let sc = (1. + (pass as f32 - 1.5 + (k as f32 - 2.) / 5.) * 0.07) * s.temporal_radius_offset;
         let (sa, ca) = a.sin_cos();
-        put(&mut b, 9 + sp, [sc * ca, -sc * sa, -sc * sa, -sc * ca]);
+        put(b, 9 + sp, [sc * ca, -sc * sa, -sc * sa, -sc * ca]);
     }
-    put(&mut b, 14, [2., -1., s.detail_shadow_strength, 0.]);
-    b
+    put(b, 14, [2., -1., s.detail_shadow_strength, 0.]);
+}
+/// CB4 as packed for `pass` (0..3). `p00`/`p11` = projection diagonal, `zoom` = the global zoom.
+pub fn cb4(size: (u32, u32), p00: f32, p11: f32, quality: u32, pass: u32, zoom: f32, s: &Settings) -> Vec<u8> {
+    let mut b = [0u8; CB4_BYTES];
+    write_cb4_into(&mut b, size, p00, p11, quality, pass, zoom, s);
+    b.to_vec()
+}
+/// Extracts the CB3[37] linear-depth row from `projection` without heap allocation.
+pub fn cb3_depth_row(projection: &M4) -> Result<[f32; 4]> {
+    if crate::camera::is_reversed_orthographic(projection) {
+        return Ok(crate::camera::depth_row(projection));
+    }
+    need(projection[10].abs() < 1e-6 && projection[11] == 1. && projection[15] == 0. && projection[14] > 0., "host reversed infinite perspective projection")?;
+    Ok([projection[14], 0., 0., 0.])
+}
+/// Writes CB3 linear-depth rows into `b` without heap allocation.
+pub fn write_cb3_into(b: &mut [u8; CB3_BYTES], depth_row: [f32; 4]) {
+    b.fill(0);
+    put(b, 3, [1., 1., 0., 0.]);
+    put(b, 37, depth_row);
 }
 /// Linear-depth rows of the host reversed infinite projection (row vectors,
 /// w = z_view, d = near / z): CB3[37] = (near, 0, 0, perspective 0) and the
 /// VS rows CB3[2].zw = 0, CB3[3].xy = 1 (full-target UV).
 pub fn cb3(projection: &M4) -> Result<Vec<u8>> {
-    if crate::camera::is_reversed_orthographic(projection) { // Original orthographic depth row (SOURCE)
-        let mut b = vec![0u8; CB3_BYTES];
-        put(&mut b, 3, [1., 1., 0., 0.]);
-        put(&mut b, 37, crate::camera::depth_row(projection));
-        return Ok(b);
-    }
-    need(projection[10].abs() < 1e-6 && projection[11] == 1. && projection[15] == 0. && projection[14] > 0., "host reversed infinite perspective projection")?;
-    let mut b = vec![0u8; CB3_BYTES];
-    put(&mut b, 3, [1., 1., 0., 0.]);
-    put(&mut b, 37, [projection[14], 0., 0., 0.]);
-    Ok(b)
+    let row = cb3_depth_row(projection)?;
+    let mut b = [0u8; CB3_BYTES];
+    write_cb3_into(&mut b, row);
+    Ok(b.to_vec())
+}
+/// Writes CB10[53] for a linear-depth range `(min, max)` into `b` without heap allocation.
+pub fn write_cb10_range_into(b: &mut [u8; CB10_BYTES], range: (f32, f32)) {
+    b.fill(0);
+    put(b, 53, crate::map_terrain::cb10_53(range));
 }
 pub fn cb10() -> Vec<u8> {
     cb10_range(crate::map_terrain::GAMEPLAY_LINEAR_DEPTH_RANGE)
 }
 /// CB10 with CB10[53] of a linear-depth range (min, max).
 pub fn cb10_range(range: (f32, f32)) -> Vec<u8> {
-    let mut b = vec![0u8; CB10_BYTES];
-    put(&mut b, 53, crate::map_terrain::cb10_53(range));
-    b
+    let mut b = [0u8; CB10_BYTES];
+    write_cb10_range_into(&mut b, range);
+    b.to_vec()
 }
 
 /// Linear depth texture and the projection and normalization rows used to populate it.
@@ -493,6 +699,7 @@ pub struct MapAssao {
     slot: Option<Fa40Slot>,
 }
 struct Gpu {
+    plan: AoPassPlan,
     size: (u32, u32),
     half: (u32, u32),
     mips: u32,
@@ -500,7 +707,10 @@ struct Gpu {
     cb10: wgpu::Buffer,
     cb10_range: (f32, f32),
     cb4: Vec<wgpu::Buffer>,
-    cb3_last: Vec<u8>,
+    cb3_buf: [u8; CB3_BYTES],
+    cb3_key: Option<[u32; 4]>,
+    cb10_buf: [u8; CB10_BYTES],
+    cb4_buf: [u8; CB4_BYTES],
     cb4_key: Option<[u32; 2]>,
     quad: wgpu::Buffer,
     vertex_groups: Vec<(Pass, wgpu::BindGroup)>,
@@ -508,7 +718,7 @@ struct Gpu {
     linear_view: wgpu::TextureView,
     hdr_view: wgpu::TextureView,
     ao_view: wgpu::TextureView,
-    depth_rt: Vec<Vec<wgpu::TextureView>>, // [mip][i]
+    depth_rt: Vec<Vec<wgpu::TextureView>>, // [mip][depth_slot]
     ping_view: wgpu::TextureView,
     pong_view: wgpu::TextureView,
     slice_views: Vec<wgpu::TextureView>,
@@ -516,7 +726,7 @@ struct Gpu {
     prepare_group: wgpu::BindGroup,
     mip_groups: Vec<wgpu::BindGroup>,
     generate_groups: Vec<wgpu::BindGroup>,
-    blur_groups: Vec<[wgpu::BindGroup; 2]>, // [pass][source ping, pong]
+    blur_groups: Vec<[wgpu::BindGroup; 2]>, // [active_slot][source ping, pong]
     apply_group: wgpu::BindGroup,
     cleared: bool,
     timing: Option<crate::map_smaa::Timing>,
@@ -525,15 +735,14 @@ struct Gpu {
 }
 
 impl MapAssao {
-    /// Quality from `D2R_AMBIENT_OCCLUSION` (default 4 = VeryHigh). `hdr`: the scene HDR colour
+    /// Quality from `D2R_AO_QUALITY` / `D2R_AMBIENT_OCCLUSION` (default `Medium`). `hdr`: the scene HDR colour
     /// (F360, RENDER_ATTACHMENT); `normal`: the opaque o1 target (F4C0); `depth`:
     /// the scene's reversed-Z hardware D32 (F780).
     pub fn from_env(device: &wgpu::Device, queue: &wgpu::Queue, repo: &Path, hdr: &wgpu::Texture, normal: &wgpu::TextureView, depth: &wgpu::TextureView) -> Result<Self> {
         Self::new(device, queue, repo, AoQuality::from_env()?, hdr, normal, depth)
     }
-    /// prep B12 (start-up time): [`Self::from_env`] with the programs prepared ahead (a start
-    /// thread, against the limits the device is opened with); `None` or programs of another
-    /// quality = prepared here, as before.
+    /// [`Self::from_env`] with programs prepared ahead against the device limits; `None` or programs of another
+    /// quality are prepared inline.
     pub fn from_env_with(device: &wgpu::Device, queue: &wgpu::Queue, repo: &Path, programs: Option<AssaoPrograms>, hdr: &wgpu::Texture, normal: &wgpu::TextureView, depth: &wgpu::TextureView) -> Result<Self> {
         Self::new_with(device, queue, repo, AoQuality::from_env()?, programs, hdr, normal, depth)
     }
@@ -548,9 +757,8 @@ impl MapAssao {
         };
         Self::new_shared(device, queue, repo, quality, programs, hdr, normal, depth, None)
     }
-    /// dlsskeys UI11 (live AO switch, the one constructor behind [`Self::new_with`]): `programs` shared (kept by
-    /// the viewer per quality); `fa40` = the previous instance's FA40 target, reused when it has this size and
-    /// format (foliage windows bound it as their t42; their bind groups and bundles keep that texture). With AO off
+    /// Shared-program constructor behind [`Self::new_with`]: `fa40` is the previous instance's FA40 target,
+    /// reused when it matches this size and format (foliage windows keep it bound as t42). With AO off,
     /// a handed-over FA40 is kept and filled with 1.0.
     #[allow(clippy::too_many_arguments)]
     pub fn new_shared(device: &wgpu::Device, queue: &wgpu::Queue, repo: &Path, quality: AoQuality, programs: Option<std::sync::Arc<AssaoPrograms>>, hdr: &wgpu::Texture, normal: &wgpu::TextureView, depth: &wgpu::TextureView, fa40: Option<wgpu::Texture>) -> Result<Self> {
@@ -567,8 +775,8 @@ impl MapAssao {
         if quality == AoQuality::Off {
             if let Some(t) = fa40 {
                 let v = t.create_view(&Default::default());
-                let mut e = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("1245 parked FA40 = 1.0") });
-                e.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("1245 parked FA40 = 1.0 (AO off)"), color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &v, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store } })], ..Default::default() });
+                let mut e = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("parked FA40 = 1.0") });
+                e.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("parked FA40 = 1.0 (AO off)"), color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &v, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store } })], ..Default::default() });
                 queue.submit([e.finish()]);
                 s.parked = Some(t);
                 s.fa40_kept = true;
@@ -582,8 +790,8 @@ impl MapAssao {
         };
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let size = (hdr.width(), hdr.height());
-        // A handed-over FA40 of another size (live DLSS SR switch) stays the foliage t42 slot: this instance renders its
-        // own FA40 and blits it into the slot (HOST, linear resample at screen UV, the foliage PS's own sampling).
+        // A handed-over FA40 of another size stays the foliage t42 slot: this instance renders its
+        // own FA40 and blits it into the slot with linear resampling at screen UV.
         let (fa40, slot) = match fa40 {
             Some(t) if t.format() == wgpu::TextureFormat::R16Float && (t.width(), t.height()) == size => (Some(t), None),
             Some(t) if t.format() == wgpu::TextureFormat::R16Float => (None, Some(t)),
@@ -597,38 +805,36 @@ impl MapAssao {
             return Err(bad(format!("GPU objects: {e}")));
         }
         s.receipt = serde_json::json!({
-            "schema": "map-assao925-v1",
+            "schema": "map-assao-v1",
             "quality": quality, "ao_setting": quality.setting(),
-            "preset_note": "graphicspresetdata.json VeryHigh stores Ambient Occlusion 4, High 3; the user's installed game stores 4",
+            "plan": gpu.plan,
             "size": [gpu.size.0, gpu.size.1], "half": [gpu.half.0, gpu.half.1], "depth_mips": gpu.mips,
             "settings": SHIPPED, "zoom": 1.0,
             "programs": programs.receipt,
-            "host_differences": [
-                "F4C0 = host Rgba16Float opaque o1 target (terrain + Standard props); host grass does not write o1",
-                "F990 R32Float / FA40 R16Float (original format bytes renderer+0x66E8/+0x66E9 UNRESOLVED)",
-                "CB3[37] = (near,0,0,0) of the host reversed infinite projection; CB10[53] = gameplay linear-depth range (893 convention) for the game's camera",
-                "AO AUTHORED (precision only): CB10[53] = (projection near, 1060) for non-original cameras (chase, free fly); R16_FLOAT half depths band at 0.498 HD steps with (550,1060) at 30-45 HD; D2R_AO_RANGE=min,max|game overrides",
-                "zoom global = 1.0 (original behaviour) (HYPOTHESIS: camera zoom)",
-                "extra F990 render lists (flag 0x20000000) not drawn (UNRESOLVED)",
-                "6-vertex quad instead of the original 3-vertex triangle",
-                "FA40 not yet bound to the foliage t42 input"
-            ],
-            "apply_hdr": apply_hdr, // False = FA40 factor only, F360 untouched
+            "apply_hdr": apply_hdr,
             "gpu_timestamps": gpu.timing.is_some(),
             "creation_ms": started.elapsed().as_secs_f64() * 1e3,
         });
         s.gpu = Some(Box::new(gpu));
         Ok(s)
     }
-    /// FA40: the AO factor target (t42 of the original alpha-blended foliage / hair).
-    /// AO: sets the camera kind (the hook for an explicit game/authored camera).
+    /// Sets the camera kind for the CB10[53] linear-depth range.
     pub fn set_camera(&mut self, camera: AoCamera) {
         self.camera = camera;
     }
-    /// AO: the CB10[53] range last written (None with AO off).
+    /// The CB10[53] linear-depth range last written (`None` when AO is off).
     pub fn depth_range(&self) -> Option<(f32, f32)> {
         self.gpu.as_ref().map(|g| g.cb10_range)
     }
+    /// The active ASSAO execution plan (`None` when AO is off).
+    pub fn pass_plan(&self) -> Option<AoPassPlan> {
+        self.gpu.as_ref().map(|g| g.plan)
+    }
+    /// The normalized linear depth texture view produced by the upstream linearize pass (`None` when AO is off).
+    pub fn linear_depth_view(&self) -> Option<&wgpu::TextureView> {
+        self.gpu.as_ref().map(|g| &g.linear_view)
+    }
+    /// FA40: the AO factor target (`t42` of alpha-blended foliage and hair).
     pub fn ao_view(&self) -> Option<&wgpu::TextureView> {
         self.gpu.as_ref().map(|g| &g.ao_view)
     }
@@ -671,20 +877,23 @@ impl MapAssao {
         projection: &M4, extra: impl FnOnce(&mut wgpu::CommandEncoder, LinearDepthTarget<'_>)) -> Result<()> {
         let quality = self.quality.setting();
         let Some(g) = self.gpu.as_mut() else { return Ok(()) };
-        let c3 = cb3(projection)?;
-        if c3 != g.cb3_last {
-            queue.write_buffer(&g.cb3, 0, &c3);
-            g.cb3_last = c3;
+        let depth_row = cb3_depth_row(projection)?;
+        let row_key = depth_row.map(f32::to_bits);
+        if g.cb3_key != Some(row_key) {
+            write_cb3_into(&mut g.cb3_buf, depth_row);
+            crate::frame_upload::write(queue, &g.cb3, 0, &g.cb3_buf);
+            g.cb3_key = Some(row_key);
         }
         let (range, source) = match range_override()? {
             Some(r) => (r, RangeSource::Override),
             None => depth_range(self.camera, projection),
         };
         if range != g.cb10_range {
-            queue.write_buffer(&g.cb10, 0, &cb10_range(range));
+            write_cb10_range_into(&mut g.cb10_buf, range);
+            crate::frame_upload::write(queue, &g.cb10, 0, &g.cb10_buf);
             g.cb10_range = range;
             println!(
-                "906 AO depth range {},{} ({})",
+                "AO depth range {},{} ({})",
                 range.0,
                 range.1,
                 match source {
@@ -696,10 +905,11 @@ impl MapAssao {
         }
         let key = [projection[0].to_bits(), projection[5].to_bits()];
         if g.cb4_key != Some(key) {
-            for (p, b) in g.cb4.iter().enumerate() {
-                // CB4 from the frame projection in both modes (SOURCE: the generate pass takes its
-                // orthographic branch on CB3[37].w and reads CB4[1].zw / CB4[2].xy as absolute view units there).
-                queue.write_buffer(b, 0, &cb4(g.size, projection[0], projection[5], quality, p as u32, 1.0, &SHIPPED));
+            for &p in g.plan.slices() {
+                // CB4 from the frame projection in both modes: the generate pass takes its
+                // orthographic branch on CB3[37].w and reads CB4[1].zw / CB4[2].xy as absolute view units.
+                write_cb4_into(&mut g.cb4_buf, g.size, projection[0], projection[5], quality, p as u32, 1.0, &SHIPPED);
+                crate::frame_upload::write(queue, &g.cb4[p], 0, &g.cb4_buf);
             }
             g.cb4_key = Some(key);
         }
@@ -725,67 +935,66 @@ impl MapAssao {
         if !g.cleared {
             // First-creation clears: ping 1, pong 0, AO array slices 1.
             let white = wgpu::LoadOp::Clear(wgpu::Color::WHITE);
-            encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("925 ASSAO creation clear ping"), color_attachments: &[rt(&g.ping_view, white)], ..Default::default() });
-            encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("925 ASSAO creation clear pong"), color_attachments: &[rt(&g.pong_view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT))], ..Default::default() });
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("ASSAO creation clear ping"), color_attachments: &[rt(&g.ping_view, white)], ..Default::default() });
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("ASSAO creation clear pong"), color_attachments: &[rt(&g.pong_view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT))], ..Default::default() });
             for v in &g.slice_views {
-                encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("925 ASSAO creation clear AO slice"), color_attachments: &[rt(v, white)], ..Default::default() });
+                encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("ASSAO creation clear AO slice"), color_attachments: &[rt(v, white)], ..Default::default() });
             }
         }
         let clear0 = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
-        draw(encoder, "925 ORIGINAL linearize_depth (F780 -> F990)", &[rt(&g.linear_view, clear0)], Pass::Linearize, &g.linearize_group, g.size, ts_first);
-        extra(encoder, LinearDepthTarget { view: &g.linear_view, camera_row: &g.cb3_last[37 * 16..38 * 16],
+        draw(encoder, "ORIGINAL linearize_depth (F780 -> F990)", &[rt(&g.linear_view, clear0)], Pass::Linearize, &g.linearize_group, g.size, ts_first);
+        extra(encoder, LinearDepthTarget { view: &g.linear_view, camera_row: &g.cb3_buf[37 * 16..38 * 16],
             range_row: crate::map_terrain::cb10_53(range) });
-        if crate::map_smaa::post_fast_on() && g.depth_rt[0].len() == 4 {
+        if g.depth_rt[0].len() == 2 {
+            let rts = [
+                rt(&g.depth_rt[0][0], clear0),
+                rt(&g.depth_rt[0][1], clear0),
+            ];
+            draw(encoder, "ORIGINAL assao_prepare_depths half", &rts, Pass::PrepareDepths, &g.prepare_group, g.half, None);
+        } else {
             let rts = [
                 rt(&g.depth_rt[0][0], clear0),
                 rt(&g.depth_rt[0][1], clear0),
                 rt(&g.depth_rt[0][2], clear0),
                 rt(&g.depth_rt[0][3], clear0),
             ];
-            draw(encoder, "925 ORIGINAL assao_prepare_depths v3", &rts, Pass::PrepareDepths, &g.prepare_group, g.half, None);
-            if self.quality == AoQuality::VeryHigh {
-                for m in 1..g.mips as usize {
-                    let rts = [
-                        rt(&g.depth_rt[m][0], clear0),
-                        rt(&g.depth_rt[m][1], clear0),
-                        rt(&g.depth_rt[m][2], clear0),
-                        rt(&g.depth_rt[m][3], clear0),
-                    ];
-                    let vp = ((g.half.0 >> m).max(1), (g.half.1 >> m).max(1));
-                    draw(encoder, "925 ORIGINAL assao_prepare_depth_mip", &rts, Pass::DepthMip, &g.mip_groups[m - 1], vp, None);
-                }
-            }
-        } else {
-            let rts: Vec<_> = g.depth_rt[0].iter().map(|v| rt(v, clear0)).collect();
-            draw(encoder, "925 ORIGINAL assao_prepare_depths v3", &rts, Pass::PrepareDepths, &g.prepare_group, g.half, None);
-            if self.quality == AoQuality::VeryHigh {
-                for m in 1..g.mips as usize {
-                    let rts: Vec<_> = g.depth_rt[m].iter().map(|v| rt(v, clear0)).collect();
-                    let vp = ((g.half.0 >> m).max(1), (g.half.1 >> m).max(1));
-                    draw(encoder, "925 ORIGINAL assao_prepare_depth_mip", &rts, Pass::DepthMip, &g.mip_groups[m - 1], vp, None);
-                }
+            draw(encoder, "ORIGINAL assao_prepare_depths", &rts, Pass::PrepareDepths, &g.prepare_group, g.half, None);
+        }
+        if g.plan.depth_mip_passes() > 0 {
+            for m in 1..g.mips as usize {
+                let rts = [
+                    rt(&g.depth_rt[m][0], clear0),
+                    rt(&g.depth_rt[m][1], clear0),
+                    rt(&g.depth_rt[m][2], clear0),
+                    rt(&g.depth_rt[m][3], clear0),
+                ];
+                let vp = ((g.half.0 >> m).max(1), (g.half.1 >> m).max(1));
+                draw(encoder, "ORIGINAL assao_prepare_depth_mip", &rts, Pass::DepthMip, &g.mip_groups[m - 1], vp, None);
             }
         }
-        let blurs = SHIPPED.blur_pass_count.min(6);
-        for p in 0..4usize {
-            draw(encoder, "925 ORIGINAL assao_generate", &[rt(&g.ping_view, wgpu::LoadOp::Load)], Pass::Generate, &g.generate_groups[p], g.half, None);
+        let blurs = g.plan.blur_passes;
+        for (slot, &p) in g.plan.slices().iter().enumerate() {
+            // Generate and blur shaders have no discard instructions and write full-screen quads.
+            draw(encoder, "ORIGINAL assao_generate", &[rt(&g.ping_view, clear0)], Pass::Generate, &g.generate_groups[slot], g.half, None);
             // Intel schedule: wide blurs first (max(0, blurs - 2)), final blur into slice p.
-            let mut wide = blurs.saturating_sub(2);
+            let mut wide = g.plan.wide_blur_passes();
             let mut src_ping = true;
             for i in 0..blurs {
-                let pass = if wide > 0 {
+                let pass = if g.plan.non_smart_blur {
+                    Pass::BlurNonSmart
+                } else if wide > 0 {
                     wide -= 1;
                     Pass::BlurWide
                 } else {
                     Pass::BlurSmart
                 };
                 let target = if i + 1 == blurs { &g.slice_views[p] } else if src_ping { &g.pong_view } else { &g.ping_view };
-                let group = &g.blur_groups[p][if src_ping { 0 } else { 1 }];
-                draw(encoder, "925 ORIGINAL assao_blur", &[rt(target, wgpu::LoadOp::Load)], pass, group, g.half, None);
+                let group = &g.blur_groups[slot][if src_ping { 0 } else { 1 }];
+                draw(encoder, "ORIGINAL assao_blur", &[rt(target, clear0)], pass, group, g.half, None);
                 src_ping = !src_ping;
             }
         }
-        draw(encoder, "925 ORIGINAL assao_apply (F360 *= f, FA40 = f)", &[rt(&g.hdr_view, wgpu::LoadOp::Load), rt(&g.ao_view, wgpu::LoadOp::Load)], Pass::Apply, &g.apply_group, g.size, ts_last);
+        draw(encoder, "ORIGINAL assao_apply (F360 *= f, FA40 = f)", &[rt(&g.hdr_view, wgpu::LoadOp::Load), rt(&g.ao_view, wgpu::LoadOp::Clear(wgpu::Color::WHITE))], Pass::Apply, &g.apply_group, g.size, ts_last);
         let g = self.gpu.as_mut().unwrap();
         g.cleared = true;
         if let Some(t) = g.timing.as_mut() {
@@ -793,7 +1002,7 @@ impl MapAssao {
         }
         self.executions += 1;
         if let Some(s) = &self.slot {
-            s.encode(encoder); // dlsskeys UI11: FA40 into the foliage t42 slot of another size
+            s.encode(encoder);
         }
         Ok(())
     }
@@ -866,22 +1075,27 @@ impl Gpu {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue, programs: &AssaoPrograms, hdr: &wgpu::Texture, normal: &wgpu::TextureView, depth: &wgpu::TextureView, fa40: Option<wgpu::Texture>, apply_hdr: bool) -> Result<Self> {
         use wgpu::TextureUsages as U;
         use wgpu::util::DeviceExt;
+        let plan = programs.plan;
         let sz = hdr.size();
         let size = (sz.width, sz.height);
         need(hdr.usage().contains(U::RENDER_ATTACHMENT), "HDR colour: RENDER_ATTACHMENT")?;
         let half = ((size.0 >> 1).max(1), (size.1 >> 1).max(1));
-        let mips = 4u32;
+        let mips = plan.depth_mips;
         let tex = |label: &str, (w, h): (u32, u32), layers: u32, mips: u32, format: wgpu::TextureFormat, usage: U| {
             device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: layers }, mip_level_count: mips, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] })
         };
         let rt = U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC; // COPY_SRC: diagnostics
-        let linear = crate::rt_pool::texture_unless(device, &wgpu::TextureDescriptor { label: Some("925 F990 normalized linear depth (R32Float host)"), size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::R32Float, usage: rt, view_formats: &[] }, crate::rt_pool::Class::LinearDepth, "D2R_AMBIENT_OCCLUSION_PROBE");
-        let depths: Vec<_> = (0..4).map(|i| tex(&format!("925 ASSAO Half Depths[{i}] R16_FLOAT"), half, 1, mips, wgpu::TextureFormat::R16Float, rt)).collect();
-        let ping = tex("925 ASSAO ping R8G8", half, 1, 1, wgpu::TextureFormat::Rg8Unorm, rt);
-        let pong = tex("925 ASSAO pong R8G8", half, 1, 1, wgpu::TextureFormat::Rg8Unorm, rt);
-        let final_ao = tex("925 ASSAO final AO array[4] R8G8", half, 4, 1, wgpu::TextureFormat::Rg8Unorm, rt);
-        // dlsskeys UI11: textures[4] = FA40 (take_fa40); a live switch hands the previous one over.
-        let ao = fa40.unwrap_or_else(|| tex("925 FA40 AO factor (R16Float host)", size, 1, 1, wgpu::TextureFormat::R16Float, rt | U::COPY_SRC));
+        let linear = crate::rt_pool::texture_unless(device, &wgpu::TextureDescriptor { label: Some("F990 normalized linear depth (R32Float host)"), size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::R32Float, usage: rt, view_formats: &[] }, crate::rt_pool::Class::LinearDepth, "D2R_AMBIENT_OCCLUSION_PROBE");
+        let depths: Vec<_> = plan
+            .slices()
+            .iter()
+            .map(|&slice| tex(&format!("ASSAO Half Depths[{slice}] R16_FLOAT"), half, 1, mips, wgpu::TextureFormat::R16Float, rt))
+            .collect();
+        let ping = tex("ASSAO ping R8G8", half, 1, 1, wgpu::TextureFormat::Rg8Unorm, rt);
+        let pong = tex("ASSAO pong R8G8", half, 1, 1, wgpu::TextureFormat::Rg8Unorm, rt);
+        let final_ao = tex("ASSAO final AO array[4] R8G8", half, 4, 1, wgpu::TextureFormat::Rg8Unorm, rt);
+        // textures[4] = FA40 (take_fa40); a live switch hands the previous one over.
+        let ao = fa40.unwrap_or_else(|| tex("FA40 AO factor (R16Float host)", size, 1, 1, wgpu::TextureFormat::R16Float, rt | U::COPY_SRC));
         let v = |t: &wgpu::Texture| t.create_view(&Default::default());
         let mip_view = |t: &wgpu::Texture, m: u32| t.create_view(&wgpu::TextureViewDescriptor { base_mip_level: m, mip_level_count: Some(1), ..Default::default() });
         let depth_rt: Vec<Vec<_>> = (0..mips).map(|m| depths.iter().map(|t| mip_view(t, m)).collect()).collect();
@@ -895,16 +1109,20 @@ impl Gpu {
         let sampler = |label: &str, filter: wgpu::FilterMode, mode: wgpu::AddressMode| {
             device.create_sampler(&wgpu::SamplerDescriptor { label: Some(label), address_mode_u: mode, address_mode_v: mode, address_mode_w: mode, mag_filter: filter, min_filter: filter, mipmap_filter: if filter == wgpu::FilterMode::Linear { wgpu::MipmapFilterMode::Linear } else { wgpu::MipmapFilterMode::Nearest }, ..Default::default() })
         };
-        let s0 = sampler("925 ASSAO s0 PointClamp", wgpu::FilterMode::Nearest, clamp);
-        let s1 = sampler("925 ASSAO s1 LinearClamp", wgpu::FilterMode::Linear, clamp);
-        let s2 = sampler("925 ASSAO s2 PointMirror", wgpu::FilterMode::Nearest, wgpu::AddressMode::MirrorRepeat);
-        let s3 = sampler("925 ASSAO s3 ViewportClamp (point clamp)", wgpu::FilterMode::Nearest, clamp);
+        let s0 = sampler("ASSAO s0 PointClamp", wgpu::FilterMode::Nearest, clamp);
+        let s1 = sampler("ASSAO s1 LinearClamp", wgpu::FilterMode::Linear, clamp);
+        let s2 = sampler("ASSAO s2 PointMirror", wgpu::FilterMode::Nearest, wgpu::AddressMode::MirrorRepeat);
+        let s3 = sampler("ASSAO s3 ViewportClamp (point clamp)", wgpu::FilterMode::Nearest, clamp);
         let ubo = |label: &str, contents: &[u8]| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST });
-        let vs_cb3 = ubo("925 fullscreen VS CB3", &crate::actor_resolve::constants());
-        let cb3b = ubo("925 ASSAO CB3", &vec![0u8; CB3_BYTES]);
-        let cb10b = ubo("925 ASSAO CB10", &cb10());
-        let cb4b: Vec<_> = (0..4).map(|p| ubo(&format!("925 ASSAO CB4 pass {p}"), &vec![0u8; CB4_BYTES])).collect();
-        let quad = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("925 ASSAO quad"), contents: &crate::map_display::quad_bytes(), usage: wgpu::BufferUsages::VERTEX });
+        let cb3_buf = [0u8; CB3_BYTES];
+        let mut cb10_buf = [0u8; CB10_BYTES];
+        write_cb10_range_into(&mut cb10_buf, crate::map_terrain::GAMEPLAY_LINEAR_DEPTH_RANGE);
+        let cb4_buf = [0u8; CB4_BYTES];
+        let vs_cb3 = ubo("fullscreen VS CB3", &crate::actor_resolve::constants());
+        let cb3b = ubo("ASSAO CB3", &cb3_buf);
+        let cb10b = ubo("ASSAO CB10", &cb10_buf);
+        let cb4b: Vec<_> = (0..4).map(|p| ubo(&format!("ASSAO CB4 pass {p}"), &cb4_buf)).collect();
+        let quad = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("ASSAO quad"), contents: &crate::map_display::quad_bytes(), usage: wgpu::BufferUsages::VERTEX });
 
         enum R {
             Buf(wgpu::Buffer),
@@ -922,7 +1140,7 @@ impl Gpu {
                 };
                 entries.push(wgpu::BindGroupLayoutEntry { binding: d.binding, visibility: vis, ty, count: None });
             }
-            Ok(device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("925 ASSAO layout"), entries: &entries }))
+            Ok(device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("ASSAO layout"), entries: &entries }))
         };
         let group_of = |layout: &wgpu::BindGroupLayout, decls: &[Decl], res: &dyn Fn(&Decl) -> Result<R>| -> Result<wgpu::BindGroup> {
             let held = decls.iter().map(res).collect::<Result<Vec<R>>>()?;
@@ -935,7 +1153,7 @@ impl Gpu {
                 };
                 entries.push(wgpu::BindGroupEntry { binding: d.binding, resource });
             }
-            Ok(device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("925 ASSAO group"), layout, entries: &entries }))
+            Ok(device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("ASSAO group"), layout, entries: &entries }))
         };
         let attributes = [
             wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
@@ -947,7 +1165,7 @@ impl Gpu {
             need(d.class == RegisterClass::ConstantBuffer && d.register == 3, "fullscreen VS declares only CB3")?;
             Ok(R::Buf(vs_cb3.clone()))
         };
-        // Per-pass PS resources. `res(pass, variant)` maps one declaration to a resource.
+        // Per-pass PS resources.
         let common = |d: &Decl, cb4: &wgpu::Buffer| -> Option<R> {
             match (d.class, d.register) {
                 (RegisterClass::ConstantBuffer, 3) => Some(R::Buf(cb3b.clone())),
@@ -967,8 +1185,9 @@ impl Gpu {
             let opaque = |f: wgpu::TextureFormat| Some(wgpu::ColorTargetState { format: f, blend: None, write_mask: wgpu::ColorWrites::ALL });
             match p {
                 Pass::Linearize => vec![opaque(wgpu::TextureFormat::R32Float)],
-                Pass::PrepareDepths | Pass::DepthMip => vec![opaque(wgpu::TextureFormat::R16Float); 4],
-                Pass::Generate | Pass::BlurSmart | Pass::BlurWide => vec![opaque(wgpu::TextureFormat::Rg8Unorm)],
+                Pass::PrepareDepths => vec![opaque(wgpu::TextureFormat::R16Float); plan.depth_targets as usize],
+                Pass::DepthMip => vec![opaque(wgpu::TextureFormat::R16Float); 4],
+                Pass::Generate | Pass::BlurNonSmart | Pass::BlurSmart | Pass::BlurWide => vec![opaque(wgpu::TextureFormat::Rg8Unorm)],
                 Pass::Apply => {
                     // Blend: RT0 colour ZERO/SRC_COLOR add, alpha ZERO/SRC_ALPHA, mask RGB;
                     // RT1 ONE/ZERO (overwrite), mask R.
@@ -1009,26 +1228,26 @@ impl Gpu {
                 }
             }
         };
-        let gen_res = |p: usize| {
+        let gen_res = |depth_slot: usize, cb4_slice: usize| {
             let depth_all = &depth_all;
             let common = &common;
             let cb4b = &cb4b;
             move |d: &Decl| -> Result<R> {
                 match (d.class, d.register) {
-                    (RegisterClass::ShaderResource, 10) => Ok(R::Tex((depth_all[p]).clone(), true)),
+                    (RegisterClass::ShaderResource, 10) => Ok(R::Tex((depth_all[depth_slot]).clone(), true)),
                     (RegisterClass::ShaderResource, 11) => Ok(R::Tex(normal.clone(), true)),
-                    _ => common(d, &cb4b[p]).ok_or_else(|| missing(d, Pass::Generate)),
+                    _ => common(d, &cb4b[cb4_slice]).ok_or_else(|| missing(d, Pass::Generate)),
                 }
             }
         };
-        let blur_res = |p: usize, from_ping: bool| {
+        let blur_res = |cb4_slice: usize, from_ping: bool| {
             let (ping_v, pong_v) = (&ping_v, &pong_v);
             let common = &common;
             let cb4b = &cb4b;
             move |d: &Decl| -> Result<R> {
                 match (d.class, d.register) {
                     (RegisterClass::ShaderResource, 12) => Ok(R::Tex(if from_ping { ping_v.clone() } else { pong_v.clone() }, true)),
-                    _ => common(d, &cb4b[p]).ok_or_else(|| missing(d, Pass::BlurSmart)),
+                    _ => common(d, &cb4b[cb4_slice]).ok_or_else(|| missing(d, Pass::BlurSmart)),
                 }
             }
         };
@@ -1045,24 +1264,25 @@ impl Gpu {
                 Pass::Linearize => &lin_res,
                 Pass::PrepareDepths => &prep_res,
                 Pass::DepthMip => &mip_res(1),
-                Pass::Generate => &gen_res(0),
-                Pass::BlurSmart | Pass::BlurWide => &blur_res(0, true),
+                Pass::Generate => &gen_res(0, 0),
+                Pass::BlurNonSmart | Pass::BlurSmart | Pass::BlurWide => &blur_res(0, true),
                 Pass::Apply => &apply_res,
             };
             // Blur v1/v2 declare the same set: the wide pipeline shares the smart layout (and groups).
+            // Blur v0 uses linear sampler s1 and keeps its own bind group layout.
             let pl = match (prog.pass, layouts.iter().find(|(q, _)| *q == Pass::BlurSmart)) {
                 (Pass::BlurWide, Some((_, l))) => l.clone(),
                 _ => layout_of(&prog.ps, fs, first)?,
             };
             let module = |s: &PreparedShader| -> Result<(wgpu::ShaderModule, String)> {
-                Ok((crate::shader_checks::module(&device, wgpu::ShaderModuleDescriptor { label: Some("925 original ASSAO program"), source: wgpu::ShaderSource::SpirV(Cow::Borrowed(spirv(s)?)) }), s.entry_point().map_err(bad)?.to_owned()))
+                Ok((crate::shader_checks::module(&device, wgpu::ShaderModuleDescriptor { label: Some("original ASSAO program"), source: wgpu::ShaderSource::SpirV(Cow::Borrowed(spirv(s)?)) }), s.entry_point().map_err(bad)?.to_owned()))
             };
             let (vm, ve) = module(&prog.pair.vertex)?;
             let (fm, fe) = module(&prog.pair.fragment)?;
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("925 ASSAO pipeline layout"), bind_group_layouts: &[Some(&vl), Some(&pl)], immediate_size: 0 });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ASSAO pipeline layout"), bind_group_layouts: &[Some(&vl), Some(&pl)], immediate_size: 0 });
             let targets = targets_of(prog.pass);
             let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(&format!("925 original ASSAO {:?}", prog.pass)),
+                label: Some(&format!("original ASSAO {:?}", prog.pass)),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState { module: &vm, entry_point: Some(&ve), compilation_options: Default::default(), buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 20, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attributes })] },
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() },
@@ -1080,15 +1300,30 @@ impl Gpu {
         let ps = |p: Pass| &programs.get(p).ps;
         let linearize_group = group_of(pl(Pass::Linearize), ps(Pass::Linearize), &lin_res)?;
         let prepare_group = group_of(pl(Pass::PrepareDepths), ps(Pass::PrepareDepths), &prep_res)?;
-        let mip_groups = (1..mips as usize).map(|m| group_of(pl(Pass::DepthMip), ps(Pass::DepthMip), &mip_res(m))).collect::<Result<Vec<_>>>()?;
-        let generate_groups = (0..4).map(|p| group_of(pl(Pass::Generate), ps(Pass::Generate), &gen_res(p))).collect::<Result<Vec<_>>>()?;
-        need(ps(Pass::BlurSmart).iter().map(|d| (d.class, d.register)).eq(ps(Pass::BlurWide).iter().map(|d| (d.class, d.register))), "blur v1/v2 share one declaration set")?;
-        let blur_groups = (0..4)
-            .map(|p| Ok([group_of(pl(Pass::BlurSmart), ps(Pass::BlurSmart), &blur_res(p, true))?, group_of(pl(Pass::BlurSmart), ps(Pass::BlurSmart), &blur_res(p, false))?]))
+        let mip_groups = if plan.depth_mip_passes() > 0 {
+            (1..mips as usize).map(|m| group_of(pl(Pass::DepthMip), ps(Pass::DepthMip), &mip_res(m))).collect::<Result<Vec<_>>>()?
+        } else {
+            vec![]
+        };
+        let generate_groups = plan
+            .slices()
+            .iter()
+            .enumerate()
+            .map(|(slot, &p)| group_of(pl(Pass::Generate), ps(Pass::Generate), &gen_res(slot, p)))
+            .collect::<Result<Vec<_>>>()?;
+        let blur_base = if plan.non_smart_blur { Pass::BlurNonSmart } else { Pass::BlurSmart };
+        if !plan.non_smart_blur && plan.wide_blur_passes() > 0 {
+            need(ps(Pass::BlurSmart).iter().map(|d| (d.class, d.register)).eq(ps(Pass::BlurWide).iter().map(|d| (d.class, d.register))), "blur v1/v2 share one declaration set")?;
+        }
+        let blur_groups = plan
+            .slices()
+            .iter()
+            .map(|&p| Ok([group_of(pl(blur_base), ps(blur_base), &blur_res(p, true))?, group_of(pl(blur_base), ps(blur_base), &blur_res(p, false))?]))
             .collect::<Result<Vec<_>>>()?;
         let apply_group = group_of(pl(Pass::Apply), ps(Pass::Apply), &apply_res)?;
-        let timing = crate::map_smaa::Timing::new(device, queue, 1, "D2R_AMBIENT_OCCLUSION_GPU", "925 ASSAO");
+        let timing = crate::map_smaa::Timing::new(device, queue, 1, "D2R_AMBIENT_OCCLUSION_GPU", "ASSAO");
         Ok(Self {
+            plan,
             size,
             half,
             mips,
@@ -1096,7 +1331,10 @@ impl Gpu {
             cb10: cb10b,
             cb10_range: crate::map_terrain::GAMEPLAY_LINEAR_DEPTH_RANGE,
             cb4: cb4b,
-            cb3_last: vec![],
+            cb3_buf,
+            cb3_key: None,
+            cb10_buf,
+            cb4_buf,
             cb4_key: None,
             quad,
             vertex_groups,
@@ -1203,10 +1441,181 @@ mod tests {
         }
     }
     #[test]
+    fn quality_parsing_and_default() {
+        assert_eq!(AoQuality::DEFAULT, AoQuality::Medium);
+        assert_eq!(AoQuality::default(), AoQuality::Medium);
+        for (n, q) in [
+            (0, AoQuality::Off),
+            (1, AoQuality::Low),
+            (2, AoQuality::Medium),
+            (3, AoQuality::High),
+            (4, AoQuality::VeryHigh),
+        ] {
+            assert_eq!(AoQuality::from_setting(n).unwrap(), q);
+            assert_eq!(q.setting(), n);
+            assert_eq!(AoQuality::parse(&n.to_string()).unwrap(), q);
+        }
+        assert!(AoQuality::from_setting(5).is_err());
+        for (raw, expected) in [
+            ("off", AoQuality::Off),
+            (" OFF ", AoQuality::Off),
+            ("low", AoQuality::Low),
+            ("Low", AoQuality::Low),
+            ("medium", AoQuality::Medium),
+            ("med", AoQuality::Medium),
+            ("high", AoQuality::High),
+            ("very_high", AoQuality::VeryHigh),
+            ("very-high", AoQuality::VeryHigh),
+            ("VeryHigh", AoQuality::VeryHigh),
+        ] {
+            assert_eq!(AoQuality::parse(raw).unwrap(), expected, "parse({raw})");
+        }
+        for invalid in ["", "5", "-1", "ultra", "half"] {
+            assert!(AoQuality::parse(invalid).is_err(), "expected err for `{invalid}`");
+        }
+        // Precedence: live > D2R_AO_QUALITY > D2R_AMBIENT_OCCLUSION > default Medium.
+        assert_eq!(resolve_quality(None, None, None).unwrap(), AoQuality::Medium);
+        assert_eq!(resolve_quality(None, None, Some("4")).unwrap(), AoQuality::VeryHigh);
+        assert_eq!(resolve_quality(None, Some("low"), Some("4")).unwrap(), AoQuality::Low);
+        assert_eq!(resolve_quality(Some(3), Some("low"), Some("4")).unwrap(), AoQuality::High);
+        assert_eq!(resolve_quality(None, Some(" "), Some("high")).unwrap(), AoQuality::High);
+
+        for (raw, expected) in [("1", true), ("true", true), ("YES", true), ("on", true), ("0", false), ("false", false), ("no", false), ("off", false)] {
+            assert_eq!(parse_half_res_flag(raw).unwrap(), expected, "half_res({raw})");
+        }
+        assert!(parse_half_res_flag("maybe").is_err());
+    }
+    #[test]
+    fn pass_plans_and_slice_selection() {
+        assert_eq!(pass_plan(AoQuality::Off, false), None);
+        assert_eq!(pass_plan(AoQuality::Off, true), None);
+
+        // Low (q1): retail half-res path (2 slices {0,3}, 0 depth mips, 1 NonSmartBlur, APPLY_V0).
+        for half_override in [false, true] {
+            let low = pass_plan(AoQuality::Low, half_override).unwrap();
+            assert!(low.half_res);
+            assert_eq!(low.slices(), &[0, 3]);
+            assert_eq!(low.depth_targets, 2);
+            assert_eq!(low.depth_mips, 1);
+            assert_eq!(low.depth_mip_passes(), 0);
+            assert_eq!(low.blur_passes, 1);
+            assert!(low.non_smart_blur);
+            assert_eq!(low.wide_blur_passes(), 0);
+            assert_eq!(low.assao_pass_count(), 6);
+            assert_eq!(low.total_pass_count(), 7);
+            assert_eq!(low.prepare_depths_prog().5, PREPARE_DEPTHS_V1.5);
+            assert_eq!(low.generate_prog().5, GENERATE_V0.5);
+            assert_eq!(low.apply_prog().5, APPLY_V0.5);
+        }
+
+        // Default Medium (q2, half_res_override = false): 4 slices, 0 mips, 1 SmartBlur, GENERATE_V1, APPLY_V1.
+        let med = pass_plan(AoQuality::DEFAULT, false).unwrap();
+        assert!(!med.half_res);
+        assert_eq!(med.slices(), &[0, 1, 2, 3]);
+        assert_eq!(med.depth_targets, 4);
+        assert_eq!(med.depth_mips, 1);
+        assert_eq!(med.depth_mip_passes(), 0);
+        assert_eq!(med.blur_passes, 1);
+        assert!(!med.non_smart_blur);
+        assert_eq!(med.wide_blur_passes(), 0);
+        assert_eq!(med.assao_pass_count(), 10);
+        assert_eq!(med.total_pass_count(), 11);
+        assert_eq!(med.prepare_depths_prog().5, PREPARE_DEPTHS_V3.5);
+        assert_eq!(med.generate_prog().5, GENERATE_V1.5);
+        assert_eq!(med.apply_prog().5, APPLY_V1.5);
+
+        // Medium with D2R_AO_HALF_RES=1: 2 slices {0,3}, 1 SmartBlur, GENERATE_V1, APPLY_V0.
+        let med_half = pass_plan(AoQuality::Medium, true).unwrap();
+        assert!(med_half.half_res);
+        assert_eq!(med_half.slices(), &[0, 3]);
+        assert_eq!(med_half.depth_targets, 2);
+        assert_eq!(med_half.blur_passes, 1);
+        assert!(!med_half.non_smart_blur);
+        assert_eq!(med_half.assao_pass_count(), 6);
+        assert_eq!(med_half.total_pass_count(), 7);
+        assert_eq!(med_half.prepare_depths_prog().5, PREPARE_DEPTHS_V1.5);
+        assert_eq!(med_half.generate_prog().5, GENERATE_V1.5);
+        assert_eq!(med_half.apply_prog().5, APPLY_V0.5);
+
+        // High (q3): 4 slices, 0 mips, 3 blurs (1 wide + 2 smart), GENERATE_V2, APPLY_V1.
+        let high = pass_plan(AoQuality::High, false).unwrap();
+        assert_eq!(high.slices(), &[0, 1, 2, 3]);
+        assert_eq!(high.depth_mip_passes(), 0);
+        assert_eq!(high.blur_passes, 3);
+        assert_eq!(high.wide_blur_passes(), 1);
+        assert_eq!(high.assao_pass_count(), 18);
+        assert_eq!(high.total_pass_count(), 19);
+        assert_eq!(high.generate_prog().5, GENERATE_V2.5);
+        assert_eq!(high.apply_prog().5, APPLY_V1.5);
+
+        let high_half = pass_plan(AoQuality::High, true).unwrap();
+        assert!(high_half.half_res);
+        assert_eq!(high_half.slices(), &[0, 3]);
+        assert_eq!(high_half.assao_pass_count(), 10);
+        assert_eq!(high_half.total_pass_count(), 11);
+        assert_eq!(high_half.apply_prog().5, APPLY_V0.5);
+
+        // VeryHigh (q4): 4 slices, 3 depth mips, 3 blurs (1 wide + 2 smart), GENERATE_V3, APPLY_V2.
+        let vhigh = pass_plan(AoQuality::VeryHigh, false).unwrap();
+        assert!(!vhigh.half_res);
+        assert_eq!(vhigh.slices(), &[0, 1, 2, 3]);
+        assert_eq!(vhigh.depth_mips, 4);
+        assert_eq!(vhigh.depth_mip_passes(), 3);
+        assert_eq!(vhigh.blur_passes, 3);
+        assert_eq!(vhigh.wide_blur_passes(), 1);
+        assert_eq!(vhigh.assao_pass_count(), 21);
+        assert_eq!(vhigh.total_pass_count(), 22);
+        assert_eq!(vhigh.prepare_depths_prog().5, PREPARE_DEPTHS_V3.5);
+        assert_eq!(vhigh.generate_prog().5, GENERATE_V3.5);
+        assert_eq!(vhigh.apply_prog().5, APPLY_V2.5);
+
+        // VeryHigh with D2R_AO_HALF_RES=1 drops depth mips and uses 2 slices + APPLY_V0.
+        let vhigh_half = pass_plan(AoQuality::VeryHigh, true).unwrap();
+        assert!(vhigh_half.half_res);
+        assert_eq!(vhigh_half.slices(), &[0, 3]);
+        assert_eq!(vhigh_half.depth_mips, 1);
+        assert_eq!(vhigh_half.depth_mip_passes(), 0);
+        assert_eq!(vhigh_half.assao_pass_count(), 10);
+        assert_eq!(vhigh_half.total_pass_count(), 11);
+        assert_eq!(vhigh_half.generate_prog().5, GENERATE_V2.5);
+        assert_eq!(vhigh_half.apply_prog().5, APPLY_V0.5);
+    }
+    #[test]
+    fn stack_constant_writers_match_allocating_helpers() {
+        let mut proj = [0f32; 16];
+        proj[0] = 18.75;
+        proj[5] = 33.333;
+        proj[11] = 1.;
+        proj[14] = 10.;
+
+        let mut c3_buf = [0u8; CB3_BYTES];
+        write_cb3_into(&mut c3_buf, cb3_depth_row(&proj).unwrap());
+        assert_eq!(c3_buf.as_slice(), cb3(&proj).unwrap().as_slice());
+
+        let mut c10_buf = [0u8; CB10_BYTES];
+        write_cb10_range_into(&mut c10_buf, (10., 1060.));
+        assert_eq!(c10_buf.as_slice(), cb10_range((10., 1060.)).as_slice());
+
+        let mut c4_buf = [0u8; CB4_BYTES];
+        for q in 1..=4u32 {
+            write_cb4_into(&mut c4_buf, (1920, 1080), 1., 1., q, 3, 1., &SHIPPED);
+            assert_eq!(c4_buf.as_slice(), cb4((1920, 1080), 1., 1., q, 3, 1., &SHIPPED).as_slice());
+        }
+        // Retail quality scaling: q=1 scales radius by 0.8 and near by 1.5; q=2 scales near by 1.5 only.
+        let q1 = cb4((1920, 1080), 1., 1., 1, 0, 1., &SHIPPED);
+        let q2 = cb4((1920, 1080), 1., 1., 2, 0, 1., &SHIPPED);
+        let q3 = cb4((1920, 1080), 1., 1., 3, 0, 1., &SHIPPED);
+        assert!((f(&q1, 4, 2) - 2.4).abs() < 1e-6);
+        assert!((f(&q2, 4, 2) - 3.0).abs() < 1e-6);
+        assert!((f(&q1, 6, 1) - 1. / 5.4).abs() < 1e-6);
+        assert!((f(&q2, 6, 1) - 1. / 5.4).abs() < 1e-6);
+        assert!((f(&q3, 6, 1) - 1. / 3.6).abs() < 1e-6);
+    }
+    #[test]
     #[ignore = "requires the corpus42 shaders (D2R_MAP_FIXTURE_ROOT)"]
     fn original_programs_lift() {
         let root = std::path::PathBuf::from(std::env::var("D2R_MAP_FIXTURE_ROOT").unwrap());
-        for q in [AoQuality::High, AoQuality::VeryHigh] {
+        for q in [AoQuality::Low, AoQuality::Medium, AoQuality::High, AoQuality::VeryHigh] {
             let p = AssaoPrograms::prepare(&root, &wgpu::Limits::default(), q).unwrap();
             eprintln!("{}", serde_json::to_string(&p.receipt).unwrap());
         }

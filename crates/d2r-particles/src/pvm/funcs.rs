@@ -1424,14 +1424,17 @@ fn kick(r: &mut Run, ins: &Ins, out: &mut Rv) -> VmResult<()> {
         let at=r.s.pending_event_times.iter().position(|(id,_)|*id==event).ok_or_else(||super::vm::VmError("NeedInput: source event timing owner not retained".into()))?;
         Some(r.s.pending_event_times.remove(at).1)
     }else{None};
-    let mut pending = None;
-    if let Some(slot) = r.s.pending.iter_mut().find(|s| s.valid && s.event_id == event) {
-        pending = Some(slot.clone());
+    let pending_idx = r.s.pending.iter().position(|s| s.valid && s.event_id == event);
+    let (pending_pos_count, pending_has_orientation) = if let Some(idx) = pending_idx {
+        let slot = &mut r.s.pending[idx];
+        let saved = (slot.position_count, slot.has_orientation);
         slot.valid = false;
         slot.position_count = 0;
         slot.has_orientation = false;
-    }
-    let pending = pending.unwrap_or_default();
+        saved
+    } else {
+        (0, false)
+    };
     let parent = r.p.self_id;
     let source_parent = r.p.source_identity.map(|s| s.0);
     // A scope run without a bound spawn queue (root init on the first tick) drops the kick
@@ -1448,6 +1451,8 @@ fn kick(r: &mut Run, ins: &Ins, out: &mut Rv) -> VmResult<()> {
     if legacy_time.is_some() {
         queue.try_reserve(count as usize).map_err(|e| VmError(format!("legacy event queue allocation: {e}")))?;
     }
+    let pending = pending_idx.map(|idx| &r.s.pending[idx]);
+    let pending_pos_payload_id = pending.map_or(0, |p| p.position_payload_id);
     let mut copied_seed=r.p.rng;
     for i in 0..count {
         let time=generated.as_ref().map(|(_,events)|events[i as usize].clone()).or_else(||time.clone());
@@ -1473,8 +1478,8 @@ fn kick(r: &mut Run, ins: &Ins, out: &mut Rv) -> VmResult<()> {
             bool_width: 0,
             bool_payload: [0; 4],
             bool_payload_id: 0,
-            float_slots: pending.float_slots.clone(),
-            int_slots: pending.int_slots.clone(),
+            float_slots: pending.map_or_else(Vec::new, |p| p.float_slots.clone()),
+            int_slots: pending.map_or_else(Vec::new, |p| p.int_slots.clone()),
             lerped_time: 0.0,
         };
         let (fraction, lerped_time) = if let Some(time) = &time {
@@ -1483,42 +1488,44 @@ fn kick(r: &mut Run, ins: &Ins, out: &mut Rv) -> VmResult<()> {
             legacy_time.expect("timing validated before kick").sample(i)
         };
         ev.lerped_time = lerped_time;
-        if let Some(position) = pending.legacy_position {
-            ev.has_position = true;
-            ev.position = position.sample(fraction);
-            ev.position_payload_id = pending.position_payload_id;
-        } else if i < pending.position_count {
-            ev.has_position = true;
-            ev.position = pending.positions[i as usize];
-            ev.position_payload_id = pending.position_payload_id;
-        }
-        if let Some(field)=&pending.orientation_field {
-            let time=time.as_ref().ok_or_else(||VmError("source orientation kick task time absent".into()))?;
-            let lane=orientation_lane.ok_or_else(||VmError("source orientation kick generated owner absent".into()))?;
-            let (value,name)=field.emit(time,i as usize,lane)?;
-            ev.has_orientation=true;ev.orientation=value;ev.orientation_payload_id=name;
-        } else if pending.has_orientation {
-            ev.has_orientation = true;
-            ev.orientation = pending.orientation;
-            ev.orientation_payload_id = pending.orientation_payload_id;
-        }
-        if pending.has_int {
-            ev.has_int = true;
-            ev.int_width = pending.int_width;
-            ev.int_payload = pending.int_payload;
-            ev.int_payload_id = pending.int_payload_id;
-        }
-        if pending.has_spawn_index {
-            ev.has_int = true;
-            ev.int_width = 1;
-            ev.int_payload_id = pending.spawn_index_id;
-            ev.int_payload = [pending.spawn_index_base.wrapping_add(i as i32), 0, 0, 0];
-        }
-        if pending.has_bool {
-            ev.has_bool = true;
-            ev.bool_width = pending.bool_width;
-            ev.bool_payload = pending.bool_payload;
-            ev.bool_payload_id = pending.bool_payload_id;
+        if let Some(p) = pending {
+            if let Some(position) = p.legacy_position {
+                ev.has_position = true;
+                ev.position = position.sample(fraction);
+                ev.position_payload_id = p.position_payload_id;
+            } else if i < pending_pos_count {
+                ev.has_position = true;
+                ev.position = p.positions[i as usize];
+                ev.position_payload_id = p.position_payload_id;
+            }
+            if let Some(field)=&p.orientation_field {
+                let time=time.as_ref().ok_or_else(||VmError("source orientation kick task time absent".into()))?;
+                let lane=orientation_lane.ok_or_else(||VmError("source orientation kick generated owner absent".into()))?;
+                let (value,name)=field.emit(time,i as usize,lane)?;
+                ev.has_orientation=true;ev.orientation=value;ev.orientation_payload_id=name;
+            } else if pending_has_orientation {
+                ev.has_orientation = true;
+                ev.orientation = p.orientation;
+                ev.orientation_payload_id = p.orientation_payload_id;
+            }
+            if p.has_int {
+                ev.has_int = true;
+                ev.int_width = p.int_width;
+                ev.int_payload = p.int_payload;
+                ev.int_payload_id = p.int_payload_id;
+            }
+            if p.has_spawn_index {
+                ev.has_int = true;
+                ev.int_width = 1;
+                ev.int_payload_id = p.spawn_index_id;
+                ev.int_payload = [p.spawn_index_base.wrapping_add(i as i32), 0, 0, 0];
+            }
+            if p.has_bool {
+                ev.has_bool = true;
+                ev.bool_width = p.bool_width;
+                ev.bool_payload = p.bool_payload;
+                ev.bool_payload_id = p.bool_payload_id;
+            }
         }
         // D2R_SOURCE_LINEAR_F3 / _F1: original linear payload expansion with the event fraction.
         for fs in ev.float_slots.iter_mut().filter(|f| f.linear) {
@@ -1528,15 +1535,15 @@ fn kick(r: &mut Run, ins: &Ins, out: &mut Rv) -> VmResult<()> {
                 let scaled = delta * t;
                 fs.value[c] = scaled + fs.a[c];
             }
-            if fs.width == 3 && ((generated.is_some() && fs.name_id == pending.position_payload_id)
+            if fs.width == 3 && ((generated.is_some() && fs.name_id == pending_pos_payload_id)
                 || (ev.has_position && fs.name_id == ev.position_payload_id)) {
-                ev.has_position=true;ev.position_payload_id=pending.position_payload_id;
+                ev.has_position=true;ev.position_payload_id=pending_pos_payload_id;
                 ev.position = [fs.value[0], fs.value[1], fs.value[2]];
             }
         }
-        if generated.is_some() && i>=pending.position_count && pending.position_count!=0 && !ev.has_position {
-            if let Some(fs)=ev.float_slots.iter().find(|f|f.width==3 && f.name_id==pending.position_payload_id) {
-                ev.has_position=true;ev.position_payload_id=pending.position_payload_id;ev.position=[fs.value[0],fs.value[1],fs.value[2]];
+        if generated.is_some() && i>=pending_pos_count && pending_pos_count!=0 && !ev.has_position {
+            if let Some(fs)=ev.float_slots.iter().find(|f|f.width==3 && f.name_id==pending_pos_payload_id) {
+                ev.has_position=true;ev.position_payload_id=pending_pos_payload_id;ev.position=[fs.value[0],fs.value[1],fs.value[2]];
             } else {return fatal("source position payload lacks retained interpolation operands beyond legacy cache");}
         }
         queue.push(ev);
@@ -1546,6 +1553,7 @@ fn kick(r: &mut Run, ins: &Ins, out: &mut Rv) -> VmResult<()> {
 }
 
 fn stash_built_float(r: &mut Run, element: u32, width: u8, value: [f32; 4]) {
+    r.s.built_floats_dirty = true;
     let bf = &mut r.s.built_floats;
     if let Some(b) = bf.iter_mut().find(|b| b.valid && b.element_id == element) {
         b.width = width;
@@ -1645,7 +1653,9 @@ fn build_payload_element(r: &mut Run, ins: &Ins, out: &mut Rv) -> VmResult<()> {
         }
         r.s.built_index = (true, element, base);
     }
-    if is_int { r.s.built_ints.build(super::typed_integer_events::on(), true, packed, iw, element, [pa.i(0), pa.i(1), pa.i(2), pa.i(3)], [pb.i(0), pb.i(1), pb.i(2), pb.i(3)]); }
+    if is_int && r.s.built_ints.build(super::typed_integer_events::on(), true, packed, iw, element, [pa.i(0), pa.i(1), pa.i(2), pa.i(3)], [pb.i(0), pb.i(1), pb.i(2), pb.i(3)]) {
+        r.s.built_ints_dirty = true;
+    }
     let Some(event) = kick_event(r, ins) else { return Ok(()) };
     let (lgv, lgc, ts) = (r.s.last_generate_valid, r.s.last_generate_count, r.s.last_generate_ts);
     let Some(slot) = r.s.pending_for(event) else { return Ok(()) };
@@ -1721,7 +1731,7 @@ fn append_payload(r: &mut Run, ins: &Ins, out: &mut Rv) -> VmResult<()> {
     let (Ok(slot_reg), Ok(elem_reg)) = (r.arg(ins, 1), r.arg(ins, 2)) else { return Ok(()) };
     let pe = slot_reg.l[0];
     let element = elem_reg.l[0];
-    let ch = channel(r, ins).to_owned();
+    let ch = channel(r, ins);
     let mut name_id = 0u32;
     if let Some(d) = r.layer.kicked_events.iter().find(|d| d.channel == ch && (pe as usize) < d.elements.len()) {
         name_id = d.elements[pe as usize].name_id;

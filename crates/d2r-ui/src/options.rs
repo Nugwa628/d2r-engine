@@ -63,6 +63,13 @@ pub const ONLINE: &str = "onlinegameoptionspanelhd.json";
 pub use d2r_options as store;
 use store::{ids, Shared, Snapshot};
 
+const VIDEO_DISPLAY_IDS: &[&str] = &[
+    store::display::ids::RESOLUTION_SCALE,
+    store::display::ids::LEGACY_ACTIVE,
+    store::display::ids::LEGACY_WIDESCREEN,
+    store::display::ids::LEGACY_RESOLUTION,
+];
+
 /// Live tooltip preference. Without an installed store, use the Gameplay default.
 pub fn show_item_level() -> bool {
     store::get_bool(store::gameplay::ids::SHOW_ITEM_LEVEL).unwrap_or(true)
@@ -524,7 +531,7 @@ impl Options {
                     Page::Video => store::record::defs()
                         .into_iter()
                         .chain(store::video::defs())
-                        .chain(store::display::defs())
+                        .chain(store::display::defs().into_iter().filter(|d| VIDEO_DISPLAY_IDS.contains(&d.id)))
                         .collect(),
                     Page::Gameplay => store::gameplay::defs(),
                     _ => store::viewer::defs(),
@@ -1720,6 +1727,14 @@ fn recording_page(ui: &mut Ui, o: &mut Options, file: &str) {
                                 s.set(id, Value::from(store::video::cap_value(pos)));
                             }
                         }
+                    } else if id == store::display::ids::RESOLUTION_SCALE {
+                        let mut v = stored.clamp(range[0], range[1]);
+                        if ui.slider_shown(&wid, &p, r, &mut v, range, inc, !locked, |q| format!("{q}%")) {
+                            changed = true;
+                            if let Ok(mut s) = o.store.write() {
+                                s.set(id, Value::from(v));
+                            }
+                        }
                     } else {
                         let mut v = stored;
                         if ui.slider(&wid, &p, r, &mut v, range, inc, !locked) {
@@ -2115,6 +2130,58 @@ pub fn draw(ui: &mut Ui, o: &mut Options, _keys: &[usize]) -> Action {
     a
 }
 
+/// Lists every sprite sheet referenced by the options window frame, controls, and VRAM bar
+/// so the host can prefetch them off the main thread (`Assets::prefetch_sheets`).
+pub fn sheet_files(assets: &crate::assets::Assets) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |s: Option<&str>| {
+        if let Some(name) = s.filter(|n| !n.is_empty()) {
+            out.push(name.to_string());
+        }
+    };
+    let panel = SETTINGS;
+    let lay = assets.layout(panel);
+    if let Some(win) = jsonc::find(&lay, "Background") {
+        for ch in win.get("children").and_then(Value::as_array).into_iter().flatten() {
+            let f = assets.profile.resolve(ch.get("fields").unwrap_or(&Value::Null));
+            push(f.get("filename").and_then(Value::as_str));
+        }
+    }
+    push(assets.fields(panel, "SettingsBackground").get("filename").and_then(Value::as_str));
+    push(Some(
+        assets
+            .fields(panel, "OptionsTabs")
+            .get("filename")
+            .and_then(Value::as_str)
+            .unwrap_or("Controller/Panel/Stash/V2/StashTabs"),
+    ));
+    push(Some("PANEL\\closebtn_4x"));
+    push(Some("FrontEnd\\HD\\Final\\FrontEnd_ButtonMed"));
+    push(Some("PauseMenu\\HorizontalIndicator"));
+    push(Some("PauseMenu\\VerticalIndicator"));
+    push(Some("PauseMenu\\Divider"));
+    push(Some("FrontEnd\\HD\\Final\\FrontEnd_ScrollUpBtn"));
+    push(Some("FrontEnd\\HD\\Final\\FrontEnd_ScrollDownBtn"));
+    push(Some("Lobby\\CreateGame\\CreateGame_AdvancedCheckbox"));
+    for var in [
+        "SettingsSliderBackground",
+        "SettingsSliderLeftButtonFields",
+        "SettingsSliderRightButtonFields",
+    ] {
+        push(assets.var(var).get("filename").and_then(Value::as_str));
+    }
+    let video = assets.layout(GAME_VIDEO);
+    for widget in ["VRAMUsageImage", "VRAMUsageRectangle"] {
+        if let Some(f) = jsonc::fields(&video, &assets.profile, widget) {
+            push(f.get("filename").and_then(Value::as_str));
+        }
+    }
+    out.retain(|f| !f.is_empty());
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2457,11 +2524,6 @@ mod tests {
 
     #[test]
     fn own_video_layout_rows_match_the_store_options() {
-        const VIDEO_DISPLAY_IDS: &[&str] = &[
-            store::display::ids::LEGACY_ACTIVE,
-            store::display::ids::LEGACY_WIDESCREEN,
-            store::display::ids::LEGACY_RESOLUTION,
-        ];
         let defs: Vec<store::Def> = store::record::defs()
             .into_iter()
             .chain(store::video::defs())
@@ -2759,6 +2821,17 @@ mod tests {
                         let r = f["range"].as_array().unwrap();
                         assert_eq!((r[0].as_i64(), r[1].as_i64()), (Some(0), Some(store::video::RATE_POSITIONS as i64)), "{id}: positions");
                         assert_eq!(store::video::cap_position(d.default.as_i64().unwrap() as i32), store::video::RATE_POSITIONS, "{id}: default = right end");
+                    }
+                    ("SettingsSliderWidget", store::Kind::Int { min, max })
+                        if id == store::display::ids::RESOLUTION_SCALE =>
+                    {
+                        // The stored option accepts 50..=200 while the live renderer and Video slider clamp to 50..=150.
+                        let r = f["range"].as_array().unwrap();
+                        let (lo, hi) = (r[0].as_i64().unwrap(), r[1].as_i64().unwrap());
+                        assert!(lo >= min && hi <= max && lo < hi, "{id}: slider range [{lo}, {hi}] inside store [{min}, {max}]");
+                        let inc = f["increment"].as_i64().unwrap();
+                        let def = d.default.as_i64().unwrap();
+                        assert!((lo..=hi).contains(&def) && (def - lo) % inc == 0, "{id}: the default is a step");
                     }
                     ("SettingsSliderWidget", store::Kind::Int { min, max }) => {
                         let r = f["range"].as_array().unwrap();

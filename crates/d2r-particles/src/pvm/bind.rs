@@ -31,7 +31,11 @@ pub struct Program {
     pub has_code: bool,
     pub instructions: Vec<Ins>,
     pub constants: Vec<u8>,
+    /// Pre-decoded 4-word constant entries (`constants[i * 32 .. i * 32 + 16]`).
+    pub const_words: Vec<[u32; 4]>,
     pub externals: Vec<ExternalBinding>,
+    /// Pre-resolved external slot indices parallel to `externals`.
+    pub ext_resolved: Vec<u16>,
     pub functions: Vec<FunctionBinding>,
     pub register_counts: [u32; 5],
 }
@@ -228,6 +232,17 @@ pub struct KickedEvent {
     pub channel: String,
     pub elements: Vec<PayloadElement>,
 }
+/// Standard per-tick host attribute names resolved once per layer in [`derive_layout`].
+pub(crate) const STD_HOST_ATTR_NAMES: [&str; 7] = [
+    "effect.dt",
+    "__a_ObjectState",
+    "__a_ColorVariantIndex",
+    "__a_MissileFrames",
+    "__a_MissileSlowFactor",
+    "__a_MissileCurrentFrame",
+    "__a_MissileRange",
+];
+
 #[derive(Clone, Debug, Default)]
 pub struct LayerProgram {
     pub id: u32,
@@ -253,6 +268,10 @@ pub struct LayerProgram {
     pub scene_dt_slots: Vec<u16>,
     pub scene_time_slots: Vec<u16>,
     pub init_scene_time_slot: Option<u16>,
+    /// Pre-resolved `(resolved_slot, event_id as i32)` for `event_externals`.
+    pub event_external_slots: Vec<(u16, i32)>,
+    /// Pre-resolved `(resolved_slot, native_type)` for [`STD_HOST_ATTR_NAMES`] (`Some` after `derive_layout`).
+    pub std_host_slots: Option<[Option<(u16, u32)>; 7]>,
 }
 impl LayerProgram {
     pub fn scopes(&self) -> [&Program; 4] {
@@ -333,6 +352,7 @@ fn program_from_blob(model: &Model, blob: &Object) -> Result<Program> {
         })
         .collect();
     p.constants = constants.to_vec();
+    p.const_words = decode_const_words(&p.constants);
     p.register_counts = std::array::from_fn(|i| w(16 + i * 4) as u32);
     let names = blob.strings("RuntimeExternalNames");
     let meta = blob.uints("RuntimeExternalsBlob");
@@ -594,6 +614,28 @@ fn derive_layout(lp: &mut LayerProgram) {
     lp.scene_dt_slots = scene("scene.dt");
     lp.scene_time_slots = scene("scene.time");
     lp.init_scene_time_slot = lp.init.externals.iter().find(|b| b.name == "scene.time").map(|b| b.resolved_slot());
+    lp.event_external_slots = lp
+        .event_externals
+        .iter()
+        .filter_map(|(name, g)| lp.binding(name).map(|b| (b.resolved_slot(), *g as i32)))
+        .collect();
+    lp.std_host_slots = Some(std::array::from_fn(|k| {
+        lp.binding(STD_HOST_ATTR_NAMES[k]).map(|b| (b.resolved_slot(), b.native_type))
+    }));
+    for p in [&mut lp.init, &mut lp.physics, &mut lp.time_fixed, &mut lp.time_varying] {
+        p.ext_resolved = p.externals.iter().map(ExternalBinding::resolved_slot).collect();
+    }
+}
+
+fn decode_const_words(constants: &[u8]) -> Vec<[u32; 4]> {
+    let count = if constants.len() >= 16 { (constants.len() - 16) / 32 + 1 } else { 0 };
+    let mut out = Vec::with_capacity(count);
+    for idx in 0..count {
+        let off = idx * 32;
+        let c = &constants[off..off + 16];
+        out.push(std::array::from_fn(|i| u32::from_le_bytes(c[i * 4..i * 4 + 4].try_into().unwrap())));
+    }
+    out
 }
 
 fn words16(b: &[u8]) -> [u32; 4] {
@@ -1024,7 +1066,9 @@ impl EffectProgram {
             for p in [&mut lp.init, &mut lp.physics, &mut lp.time_fixed, &mut lp.time_varying] {
                 p.instructions.shrink_to_fit();
                 p.constants.shrink_to_fit();
+                p.const_words.shrink_to_fit();
                 p.externals.shrink_to_fit();
+                p.ext_resolved.shrink_to_fit();
                 p.functions.shrink_to_fit();
             }
         }

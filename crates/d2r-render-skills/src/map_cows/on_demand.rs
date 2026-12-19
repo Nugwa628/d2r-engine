@@ -232,7 +232,7 @@ impl Cows {
     fn request(&mut self, monstats: &str, entity_path: &str, urgent: bool) -> KindState {
         if self.on_demand.as_ref().is_some_and(|d| d.owner.closed()) { return KindState::Withheld("monster renderer retiring".into()); }
         let conflict = || KindState::Withheld(format!("{monstats}: source identity differs from {entity_path}"));
-        if let Some(kind) = self.kinds.iter().find(|k| k.monstats == monstats && k.body_tier == 0) {
+        if let Some(kind) = self.base_kind_idx(monstats).map(|i| &self.kinds[i]) {
             return if kind.entity == entity_path { KindState::Ready } else { conflict() };
         }
         if self.on_demand.as_ref().and_then(|d| d.sources.get(monstats)).is_some_and(|path| path != entity_path) {
@@ -275,7 +275,7 @@ impl Cows {
 
     /// The state of `monstats` without requesting anything.
     pub fn kind_state(&self, monstats: &str) -> KindState {
-        if self.kinds.iter().any(|k| k.monstats == monstats && k.body_tier == 0) {
+        if self.base_kind_idx(monstats).is_some() {
             KindState::Ready
         } else if let Some((_, why)) = self.withheld.iter().find(|(m, _)| m == monstats) {
             KindState::Withheld(why.clone())
@@ -321,7 +321,7 @@ impl Cows {
                         self.ring_windows = self.ring_windows.max(a.banks_per_unit * d.ring_units);
                     }
                     println!("906 monster kind {monstats} loaded on demand ({} banks per unit)", a.banks_per_unit);
-                    self.kinds.push(a);
+                    self.push_kind(a);
                     adopted.push(monstats);
                 }
                 // The job printed the reason ([`kind_gap`]).

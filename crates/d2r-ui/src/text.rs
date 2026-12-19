@@ -41,6 +41,15 @@ pub fn ft_height_px(units: i64, upem: i64, em: f32) -> f32 {
 pub const ATLAS_W: u32 = 2048;
 pub const ATLAS_H: u32 = 2048;
 
+/// Cap on retained per-glyph dirty-rect entries before compacting the oldest half.
+const MAX_EDIT_HISTORY: usize = 16_384;
+
+fn next_atlas_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, Debug)]
 struct GlyphSlot {
     /// atlas rect
@@ -58,18 +67,133 @@ pub struct Atlas {
     pub w: u32,
     pub h: u32,
     pub rgba: Vec<u8>,
-    /// bumped on every change; the GPU side re-uploads when it differs
+    /// bumped on every inked glyph write; the GPU side uploads the dirty sub-rect since its last version
     pub version: u64,
+    id: u64,
     slots: HashMap<(Face, u32, u16), Option<GlyphSlot>>,
     pen: [u32; 2],
     row_h: u32,
+    /// append-only log of `(version, [x, y, w, h])` glyph writes in strictly increasing version order
+    edits: Vec<(u64, [u32; 4])>,
+    /// earliest version whose subsequent writes are all present in `edits`
+    history_base: u64,
     pub full: bool,
 }
 
 impl Atlas {
     pub fn new() -> Self {
-        Atlas { w: ATLAS_W, h: ATLAS_H, rgba: vec![0; (ATLAS_W * ATLAS_H * 4) as usize], version: 1, slots: HashMap::new(), pen: [1, 1], row_h: 0, full: false }
+        Atlas {
+            w: ATLAS_W,
+            h: ATLAS_H,
+            rgba: vec![0; (ATLAS_W * ATLAS_H * 4) as usize],
+            version: 1,
+            id: next_atlas_id(),
+            slots: HashMap::new(),
+            pen: [1, 1],
+            row_h: 0,
+            edits: Vec::new(),
+            history_base: 1,
+            full: false,
+        }
     }
+
+    /// Unique monotonic identifier for this atlas instance.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Number of rows from the top of the atlas covering all shelf allocations so far.
+    pub fn used_height(&self) -> u32 {
+        self.pen[1].saturating_add(self.row_h).min(self.h)
+    }
+
+    fn record_dirty(&mut self, rect: [u32; 4]) {
+        self.record_dirty_with_limit(rect, MAX_EDIT_HISTORY);
+    }
+
+    fn record_dirty_with_limit(&mut self, rect: [u32; 4], max_history: usize) {
+        if rect[2] == 0 || rect[3] == 0 {
+            return;
+        }
+        let x0 = rect[0].min(self.w);
+        let y0 = rect[1].min(self.h);
+        let x1 = rect[0].saturating_add(rect[2]).min(self.w);
+        let y1 = rect[1].saturating_add(rect[3]).min(self.h);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        self.version += 1;
+        if max_history > 0 && self.edits.len() >= max_history {
+            let drop_n = (max_history / 2).max(1).min(self.edits.len());
+            self.edits.drain(..drop_n);
+            self.history_base = self.edits.first().map_or(self.version - 1, |(v, _)| v.saturating_sub(1));
+        }
+        self.edits.push((self.version, [x0, y0, x1 - x0, y1 - y0]));
+    }
+
+    /// Union bounding rect `[x, y, w, h]` of all glyph writes with `version > last_uploaded_version`.
+    ///
+    /// Returns `None` when `last_uploaded_version == self.version`. On initial upload
+    /// (`last_uploaded_version == 0`) returns the active top band `[0, 0, self.w, active_h]`
+    /// (or the full atlas if history was compacted or `version` was mutated externally).
+    /// On version reset (`last_uploaded_version > self.version`) or history overflow
+    /// (`last_uploaded_version < history_base`) returns the full atlas `[0, 0, self.w, self.h]`.
+    pub fn dirty_rect_since(&self, last_uploaded_version: u64) -> Option<[u32; 4]> {
+        if self.w == 0 || self.h == 0 || last_uploaded_version == self.version {
+            return None;
+        }
+        let full = [0, 0, self.w, self.h];
+        if last_uploaded_version > self.version {
+            return Some(full);
+        }
+        let history_consistent = if self.version == self.history_base {
+            self.edits.is_empty()
+        } else {
+            self.edits.last().is_some_and(|&(v, _)| v == self.version)
+        };
+        if !history_consistent {
+            return Some(full);
+        }
+        if last_uploaded_version == 0 {
+            if self.history_base > 1 {
+                return Some(full);
+            }
+            let edits_h = self.edits.iter().map(|(_, r)| r[1].saturating_add(r[3])).max().unwrap_or(0);
+            let active_h = self.used_height().max(edits_h).min(self.h).max(1);
+            return Some([0, 0, self.w, active_h]);
+        }
+        if last_uploaded_version < self.history_base {
+            return Some(full);
+        }
+        let start = self.edits.partition_point(|(v, _)| *v <= last_uploaded_version);
+        let slice = &self.edits[start..];
+        if slice.is_empty() {
+            return Some(full);
+        }
+        let mut x0 = u32::MAX;
+        let mut y0 = u32::MAX;
+        let mut x1 = 0u32;
+        let mut y1 = 0u32;
+        for &(_, [x, y, w, h]) in slice {
+            if w == 0 || h == 0 {
+                continue;
+            }
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x.saturating_add(w));
+            y1 = y1.max(y.saturating_add(h));
+        }
+        let x0 = x0.min(self.w);
+        let y0 = y0.min(self.h);
+        let x1 = x1.min(self.w);
+        let y1 = y1.min(self.h);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        Some([x0, y0, x1 - x0, y1 - y0])
+    }
+
     fn alloc(&mut self, w: u32, h: u32) -> Option<[u32; 2]> {
         if self.pen[0] + w + 1 > self.w {
             self.pen = [1, self.pen[1] + self.row_h + 1];
@@ -83,6 +207,24 @@ impl Atlas {
         self.pen[0] += w + 1;
         self.row_h = self.row_h.max(h);
         Some(at)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn alloc_and_fill_for_test(&mut self, w: u32, h: u32, pixel: [u8; 4]) -> Option<[u32; 4]> {
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let at = self.alloc(w, h)?;
+        let aw = self.w;
+        for y in 0..h {
+            for x in 0..w {
+                let o = (((at[1] + y) * aw + at[0] + x) * 4) as usize;
+                self.rgba[o..o + 4].copy_from_slice(&pixel);
+            }
+        }
+        let rect = [at[0], at[1], w, h];
+        self.record_dirty(rect);
+        Some(rect)
     }
 }
 
@@ -234,7 +376,10 @@ impl Fonts {
         let out = f.outline_glyph(g.with_scale_and_position(scale, ab_glyph::point(0., 0.))).and_then(|og| {
             let b = og.px_bounds();
             let (w, h) = (b.width().ceil() as u32, b.height().ceil() as u32);
-            let at = self.atlas.alloc(w.max(1), h.max(1))?;
+            if w == 0 || h == 0 {
+                return None;
+            }
+            let at = self.atlas.alloc(w, h)?;
             let aw = self.atlas.w;
             let buf = &mut self.atlas.rgba;
             og.draw(|x, y, c| {
@@ -244,9 +389,9 @@ impl Fonts {
                 buf[o + 2] = 255;
                 buf[o + 3] = (c.clamp(0., 1.) * 255.).round() as u8;
             });
+            self.atlas.record_dirty([at[0], at[1], w, h]);
             Some(GlyphSlot { x: at[0], y: at[1], w, h, ox: b.min.x, oy: b.min.y })
         });
-        self.atlas.version += 1;
         self.atlas.slots.insert(key, out);
         out
     }
@@ -339,5 +484,169 @@ mod point_size_tests {
         let (_assets, fonts) = crate::frontend::testing::installed();
         assert_eq!(fonts.line_height(crate::assets::Face::Exocet, 25.), 27.);
         assert_eq!(fonts.line_height(crate::assets::Face::Exocet, layout_em(36.)) * 0.5, 27.);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ATLAS_H, ATLAS_W, Atlas, Style};
+    use crate::assets::Face;
+    use crate::draw::{DrawList, Rect};
+
+    #[test]
+    fn empty_rects_do_not_bump_version_or_record_dirty_history() {
+        let mut atlas = Atlas::new();
+        let v0 = atlas.version;
+        atlas.record_dirty([10, 10, 0, 16]);
+        atlas.record_dirty([10, 10, 16, 0]);
+        atlas.record_dirty([0, 0, 0, 0]);
+        assert_eq!(atlas.version, v0);
+        assert!(atlas.edits.is_empty());
+        assert_eq!(atlas.dirty_rect_since(v0), None);
+    }
+
+    #[test]
+    fn single_new_glyph_yields_tight_dirty_sub_rect() {
+        let mut atlas = Atlas::new();
+        let v0 = atlas.version;
+        let rect = atlas.alloc_and_fill_for_test(16, 20, [255, 255, 255, 200]).expect("glyph fits");
+        assert_eq!(rect, [1, 1, 16, 20]);
+        assert_eq!(atlas.version, v0 + 1);
+        let dirty = atlas.dirty_rect_since(v0).expect("dirty rect present");
+        assert_eq!(dirty, [1, 1, 16, 20]);
+        let full_bytes = (ATLAS_W * ATLAS_H * 4) as usize;
+        let dirty_bytes = (dirty[2] * dirty[3] * 4) as usize;
+        assert_eq!(dirty_bytes, 1280);
+        assert!(dirty_bytes * 1000 < full_bytes, "expected tight dirty rect, got {dirty_bytes} vs {full_bytes}");
+        assert_eq!(atlas.dirty_rect_since(atlas.version), None);
+    }
+
+    #[test]
+    fn multiple_renderers_receive_exact_union_of_missed_glyphs() {
+        let mut atlas = Atlas::new();
+        let r0 = atlas.alloc_and_fill_for_test(10, 12, [255, 255, 255, 100]).unwrap();
+        assert_eq!(r0, [1, 1, 10, 12]);
+        let v1 = atlas.version;
+
+        // Both renderers synced to v1
+        let mut r1_ver = v1;
+        let mut r2_ver = v1;
+
+        let g2 = atlas.alloc_and_fill_for_test(14, 16, [255, 255, 255, 150]).unwrap();
+        assert_eq!(g2, [12, 1, 14, 16]);
+        let v2 = atlas.version;
+
+        // Renderer 1 uploads g2 while renderer 2 lags behind at v1
+        assert_eq!(atlas.dirty_rect_since(r1_ver), Some([12, 1, 14, 16]));
+        r1_ver = v2;
+
+        let g3 = atlas.alloc_and_fill_for_test(8, 20, [255, 255, 255, 220]).unwrap();
+        assert_eq!(g3, [27, 1, 8, 20]);
+        let v3 = atlas.version;
+
+        // Renderer 1 only needs g3; renderer 2 needs the exact union of g2 and g3
+        assert_eq!(atlas.dirty_rect_since(r1_ver), Some([27, 1, 8, 20]));
+        assert_eq!(atlas.dirty_rect_since(r2_ver), Some([12, 1, 23, 20]));
+        r1_ver = v3;
+        r2_ver = v3;
+        assert_eq!(atlas.dirty_rect_since(r1_ver), None);
+        assert_eq!(atlas.dirty_rect_since(r2_ver), None);
+    }
+
+    #[test]
+    fn shelf_row_wrap_union_spans_both_rows_cleanly() {
+        let mut atlas = Atlas::new();
+        // Place a glyph near the right edge of row 1
+        atlas.pen = [ATLAS_W - 20, 1];
+        atlas.row_h = 18;
+        let v_before = atlas.version;
+        let right_edge = atlas.alloc_and_fill_for_test(16, 18, [255, 255, 255, 180]).unwrap();
+        assert_eq!(right_edge, [ATLAS_W - 20, 1, 16, 18]);
+        let v_after_row1 = atlas.version;
+
+        // Next glyph wraps onto row 2 at x = 1, y = 20
+        let wrapped = atlas.alloc_and_fill_for_test(14, 16, [255, 255, 255, 240]).unwrap();
+        assert_eq!(wrapped, [1, 20, 14, 16]);
+
+        // Renderer synced after row 1 gets only the tiny row 2 glyph
+        assert_eq!(atlas.dirty_rect_since(v_after_row1), Some([1, 20, 14, 16]));
+        // Renderer lagging across the wrap gets the bounding union across both rows
+        let union = atlas.dirty_rect_since(v_before).unwrap();
+        assert_eq!(union, [1, 1, (ATLAS_W - 20 + 16) - 1, (20 + 16) - 1]);
+    }
+
+    #[test]
+    fn initial_upload_reset_and_overflow_cover_active_or_full_atlas() {
+        let mut atlas = Atlas::new();
+        let g = atlas.alloc_and_fill_for_test(18, 24, [255, 255, 255, 255]).unwrap();
+        assert_eq!(g, [1, 1, 18, 24]);
+
+        // Initial bootstrap (last_uploaded_version == 0) covers the active band
+        let initial = atlas.dirty_rect_since(0).unwrap();
+        assert_eq!(initial, [0, 0, ATLAS_W, 25]);
+        assert!(initial[0] <= g[0] && initial[1] <= g[1]);
+        assert!(initial[0] + initial[2] >= g[0] + g[2] && initial[1] + initial[3] >= g[1] + g[3]);
+
+        // Version ahead of atlas (reset) falls back to full atlas
+        assert_eq!(atlas.dirty_rect_since(atlas.version + 10), Some([0, 0, ATLAS_W, ATLAS_H]));
+
+        // External manual version bump without edit history falls back to full atlas
+        let mut manual = Atlas::new();
+        manual.version += 1;
+        assert_eq!(manual.dirty_rect_since(1), Some([0, 0, ATLAS_W, ATLAS_H]));
+        assert_eq!(manual.dirty_rect_since(0), Some([0, 0, ATLAS_W, ATLAS_H]));
+
+        // Edit history overflow: stale renderer falls back to full atlas; recent renderer stays incremental
+        let mut capped = Atlas::new();
+        let v_stale = capped.version;
+        for i in 0..8u32 {
+            capped.record_dirty_with_limit([1 + i * 10, 1, 8, 8], 4);
+        }
+        let v_recent = capped.version;
+        capped.record_dirty_with_limit([200, 1, 12, 14], 4);
+        assert_eq!(capped.dirty_rect_since(v_stale), Some([0, 0, ATLAS_W, ATLAS_H]));
+        assert_eq!(capped.dirty_rect_since(0), Some([0, 0, ATLAS_W, ATLAS_H]));
+        assert_eq!(capped.dirty_rect_since(v_recent), Some([200, 1, 12, 14]));
+    }
+
+    #[test]
+    fn installed_whitespace_glyphs_skip_version_bump_and_new_glyph_is_tight() {
+        let (_assets, mut fonts) = crate::frontend::testing::installed();
+        let style = Style::new(Face::Exocet, 36., [1.; 4]);
+        let area = Rect::new(0., 0., 400., 60.);
+        let mut list = DrawList::new();
+
+        // Whitespace glyphs must not bump version or add dirty rects
+        let v0 = fonts.atlas.version;
+        fonts.draw(&mut list, "     ", &style, area, 0.5);
+        assert_eq!(fonts.atlas.version, v0);
+        assert_eq!(fonts.atlas.dirty_rect_since(v0), None);
+
+        // Rasterizing one inked glyph bumps version and yields a tight sub-rect
+        fonts.draw(&mut list, "A", &style, area, 0.5);
+        let v1 = fonts.atlas.version;
+        assert_eq!(v1, v0 + 1);
+        let rect_a = fonts.atlas.dirty_rect_since(v0).expect("glyph A dirty rect");
+        let bytes_a = (rect_a[2] * rect_a[3] * 4) as usize;
+        assert!(bytes_a > 0 && bytes_a < 16 * 1024, "glyph A bytes {bytes_a} (rect {rect_a:?})");
+
+        // Re-drawing cached glyph + spaces does not bump version
+        fonts.draw(&mut list, " A  A ", &style, area, 0.5);
+        assert_eq!(fonts.atlas.version, v1);
+        assert_eq!(fonts.atlas.dirty_rect_since(v1), None);
+
+        // Adding one more unseen glyph yields only that glyph's tiny rect
+        fonts.draw(&mut list, "B", &style, area, 0.5);
+        let v2 = fonts.atlas.version;
+        assert_eq!(v2, v1 + 1);
+        let rect_b = fonts.atlas.dirty_rect_since(v1).expect("glyph B dirty rect");
+        let bytes_b = (rect_b[2] * rect_b[3] * 4) as usize;
+        let full_bytes = (ATLAS_W * ATLAS_H * 4) as usize;
+        assert!(bytes_b > 0 && bytes_b < 16 * 1024, "glyph B bytes {bytes_b} (rect {rect_b:?})");
+        assert!(bytes_b * 1000 < full_bytes);
+        eprintln!(
+            "atlas incremental glyph upload: 'A'={}x{} ({} B), 'B'={}x{} ({} B) vs full {} B",
+            rect_a[2], rect_a[3], bytes_a, rect_b[2], rect_b[3], bytes_b, full_bytes
+        );
     }
 }

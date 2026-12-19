@@ -101,6 +101,8 @@ pub struct SkinPipeline {
     pipeline: wgpu::RenderPipeline,
     layout0: wgpu::BindGroupLayout,
     vertex_bindings: Vec<Reflected>,
+    vs_module: wgpu::ShaderModule,
+    vs_entry: String,
     pub receipt: Value,
 }
 /// raw28 attribute formats in [`crate::map_hair::RAW28`] order (as `map_skin`): Position snorm16x4,
@@ -114,14 +116,15 @@ const RAW28_FORMATS: [wgpu::VertexFormat; 6] = [
     wgpu::VertexFormat::Float16x2,
 ];
 impl SkinPipeline {
-    /// Creates a key-4 render pipeline reusing an existing `layout0` (so per-mesh bone-palette
-    /// bind groups built for the standard key-4 pipeline bind directly without extra group-0 copies).
-    pub(crate) fn new_pipeline_with_layout0(
+    /// Creates a key-4 render pipeline reusing an existing `layout0` and compiled `vs_models_v`
+    /// key-4 shader module so per-mesh bone-palette bind groups from the standard key-4 pipeline
+    /// bind directly without extra group-0 copies or vertex-stage recompilation.
+    pub(crate) fn new_pipeline_with_layout0_module(
         device: &wgpu::Device,
         layout0: &wgpu::BindGroupLayout,
         layout1: &wgpu::BindGroupLayout,
         ps: &(wgpu::ShaderModule, String),
-        vs4: &StandardStage,
+        vs: (&wgpu::ShaderModule, &str),
         label: &str,
     ) -> Result<wgpu::RenderPipeline> {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -130,13 +133,6 @@ impl SkinPipeline {
             bind_group_layouts: &[Some(layout0), Some(layout1)],
             immediate_size: 0,
         });
-        let vs = crate::shader_checks::module(
-            device,
-            wgpu::ShaderModuleDescriptor {
-                label: Some("original vs_models_v key 4 (ActorVertex4)"),
-                source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(vs4.module.clone())),
-            },
-        );
         let attrs: Vec<wgpu::VertexAttribute> = crate::map_hair::RAW28
             .iter()
             .zip(RAW28_FORMATS)
@@ -146,12 +142,13 @@ impl SkinPipeline {
         let targets = crate::formats::opaque_formats()
             .map(|format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL }));
         let (ps, ps_entry) = ps;
+        let (vs_module, vs_entry) = vs;
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
-                module: &vs,
-                entry_point: Some(&vs4.entry),
+                module: vs_module,
+                entry_point: Some(vs_entry),
                 compilation_options: Default::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 28, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs })],
             },
@@ -174,6 +171,27 @@ impl SkinPipeline {
         Ok(pipeline)
     }
 
+    /// Creates a key-4 render pipeline reusing an existing `layout0` (so per-mesh bone-palette
+    /// bind groups built for the standard key-4 pipeline bind directly without extra group-0 copies).
+    #[allow(dead_code)]
+    pub(crate) fn new_pipeline_with_layout0(
+        device: &wgpu::Device,
+        layout0: &wgpu::BindGroupLayout,
+        layout1: &wgpu::BindGroupLayout,
+        ps: &(wgpu::ShaderModule, String),
+        vs4: &StandardStage,
+        label: &str,
+    ) -> Result<wgpu::RenderPipeline> {
+        let vs = crate::shader_checks::module(
+            device,
+            wgpu::ShaderModuleDescriptor {
+                label: Some("original vs_models_v key 4 (ActorVertex4)"),
+                source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(vs4.module.clone())),
+            },
+        );
+        Self::new_pipeline_with_layout0_module(device, layout0, layout1, ps, (&vs, &vs4.entry), label)
+    }
+
     /// `layout1` and `ps` are the Standard pipeline's group-1 layout and PS module + entry
     /// ([`StandardPipeline::actor_layouts`], `ps`), cloned so the pipeline can be made on a worker.
     pub fn new(device: &wgpu::Device, layout1: &wgpu::BindGroupLayout, ps: &(wgpu::ShaderModule, String), vs4: &StandardStage) -> Result<Self> {
@@ -192,12 +210,19 @@ impl SkinPipeline {
         need(vs4.bindings.iter().any(|r| r.binding == 2), "gpuskin: key-4 VS reads the CB2 palette")?;
         let e0: Vec<_> = vs4.bindings.iter().map(|r| crate::map_standard::layout_entry(r, wgpu::ShaderStages::VERTEX)).collect();
         let layout0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("key-4 actor group 0 (roots 0/3, palette, draw word)"), entries: &e0 });
-        let pipeline = Self::new_pipeline_with_layout0(
+        let vs_module = crate::shader_checks::module(
+            device,
+            wgpu::ShaderModuleDescriptor {
+                label: Some("original vs_models_v key 4 (ActorVertex4)"),
+                source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(vs4.module.clone())),
+            },
+        );
+        let pipeline = Self::new_pipeline_with_layout0_module(
             device,
             &layout0,
             layout1,
             ps,
-            vs4,
+            (&vs_module, &vs4.entry),
             "actor key 4 (original vs_models_v-4 + qualified Standard ps_models_p)",
         )?;
         let receipt = json!({
@@ -207,7 +232,7 @@ impl SkinPipeline {
             "policies": ["previous pose = current pose (no velocity output read)", "palette rows outside the mesh palette stay zero (UNRESOLVED)"],
             "create_ms": t0.elapsed().as_secs_f64() * 1e3,
         });
-        Ok(Self { pipeline, layout0, vertex_bindings: vs4.bindings.clone(), receipt })
+        Ok(Self { pipeline, layout0, vertex_bindings: vs4.bindings.clone(), vs_module, vs_entry: vs4.entry.clone(), receipt })
     }
 }
 
@@ -220,6 +245,12 @@ static PIPELINE: std::sync::Mutex<Option<std::result::Result<Arc<SkinPipeline>, 
 #[cfg(all(feature = "map-shadow", feature = "iridia-adapter"))]
 static ALPHA_THRESHOLD_PIPELINE: std::sync::Mutex<Option<(u64, crate::standard_translate::StandardVariant, Arc<StandardPipeline>, Arc<wgpu::RenderPipeline>)>> =
     std::sync::Mutex::new(None);
+/// Cached key-4 variant pipelines (`vs_models_v-4` + variant `ps_models_p` such as key 8 or 104),
+/// keyed by `(device life, variant StandardPipeline::pipeline)`, sharing `PIPELINE`'s group-0 layout
+/// so bone-palette bind groups from a primary key-4 `ActorGpu` bind directly.
+#[cfg(feature = "map-shadow")]
+static VARIANT_PIPELINES: std::sync::Mutex<Vec<(u64, wgpu::RenderPipeline, wgpu::RenderPipeline)>> =
+    std::sync::Mutex::new(Vec::new());
 /// Set once the worker of [`start_ahead`] is spawned (per device life).
 static AHEAD: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 /// Device lives ended by [`release`]: a pipeline made for an earlier life is not kept.
@@ -242,6 +273,48 @@ pub fn release() {
     {
         *ALPHA_THRESHOLD_PIPELINE.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
+    #[cfg(feature = "map-shadow")]
+    {
+        VARIANT_PIPELINES.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+}
+
+/// Pairs the session key-4 vertex shader (`vs_models_v` key 4) with a variant `StandardPipeline`
+/// fragment shader (such as `ps_models_p` key 8 for monster status tints or key 104 for hero/hireling
+/// tints), reusing `SkinPipeline::layout0` so primary bone-palette bind groups bind directly.
+/// Cached per `(device life, variant.pipeline)`.
+#[cfg(feature = "map-shadow")]
+pub fn variant_pipeline(
+    device: &wgpu::Device,
+    variant: &StandardPipeline,
+    label: &str,
+) -> Result<wgpu::RenderPipeline> {
+    let life = LIFE.load(std::sync::atomic::Ordering::SeqCst);
+    {
+        let cache = VARIANT_PIPELINES.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, _, rp)) = cache.iter().find(|(l, k, _)| *l == life && *k == variant.pipeline) {
+            return Ok(rp.clone());
+        }
+    }
+    let pipe = made()
+        .ok_or_else(|| bad("gpuskin variant: session key-4 pipeline absent"))?
+        .map_err(bad)?;
+    let rp = SkinPipeline::new_pipeline_with_layout0_module(
+        device,
+        &pipe.layout0,
+        &variant.actor_layouts().0[1],
+        &variant.ps,
+        (&pipe.vs_module, &pipe.vs_entry),
+        label,
+    )?;
+    if LIFE.load(std::sync::atomic::Ordering::SeqCst) == life {
+        let mut cache = VARIANT_PIPELINES.lock().unwrap_or_else(|p| p.into_inner());
+        cache.retain(|(l, _, _)| *l == life);
+        if !cache.iter().any(|(_, k, _)| *k == variant.pipeline) {
+            cache.push((life, variant.pipeline.clone(), rp.clone()));
+        }
+    }
+    Ok(rp)
 }
 
 #[cfg(all(feature = "map-shadow", feature = "iridia-adapter"))]
@@ -249,7 +322,6 @@ fn alpha_threshold_pipeline(
     device: &wgpu::Device,
     standard: &StandardPipeline,
     pipe: &SkinPipeline,
-    set: &ActorSet,
 ) -> Result<(Arc<StandardPipeline>, Arc<wgpu::RenderPipeline>)> {
     let life = LIFE.load(std::sync::atomic::Ordering::SeqCst);
     let variant = standard.variant();
@@ -260,15 +332,13 @@ fn alpha_threshold_pipeline(
     {
         return Ok((Arc::clone(at_std), Arc::clone(at_pipe)));
     }
-    let shaders = set.shaders.as_ref().ok_or_else(|| bad("gpuskin alpha-threshold: installed shader containers absent"))?;
     let at_std = crate::map_standard::primary_threshold_pipeline(device, standard)?;
-    let vs4 = key4_stage(shaders, &device.limits())?;
-    let at_pipe = Arc::new(SkinPipeline::new_pipeline_with_layout0(
+    let at_pipe = Arc::new(SkinPipeline::new_pipeline_with_layout0_module(
         device,
         &pipe.layout0,
         &at_std.actor_layouts().0[1],
         &at_std.ps,
-        &vs4,
+        (&pipe.vs_module, &pipe.vs_entry),
         "actor key 4 alpha-threshold (original vs_models_v-4 + ps_models_p ALPHA_THRESHOLD=1)",
     )?);
     if LIFE.load(std::sync::atomic::Ordering::SeqCst) == life {
@@ -649,7 +719,7 @@ pub fn bind_unit_with_pipeline(
         .iter()
         .any(|m| m.groups.iter().any(|g| g.threshold.as_ref().is_some_and(|t| t.alpha_threshold == 1)))
     {
-        match alpha_threshold_pipeline(device, pipeline, &pipe, set) {
+        match alpha_threshold_pipeline(device, pipeline, &pipe) {
             Ok(pair) => Some(pair),
             Err(e) => {
                 eprintln!("gpuskin primary alpha-threshold fallback for {}: {e}", set.entity);
@@ -801,6 +871,130 @@ pub fn bind_unit_with_pipeline(
     })
 }
 
+/// Binds a variant [`StandardPipeline`] (such as `ps_models_p` key 8 for monster status tints or
+/// key 104 for hero/hireling tints) directly over an existing primary [`ActorGpu`]'s geometry.
+///
+/// - When `primary.is_skin4()` is true, pairs `vs_models_v` key 4 with `variant.ps` reusing the
+///   session key-4 group-0 layout, and shares `primary`'s raw28 vertex/index buffers and per-mesh
+///   bone-palette group-0 bind groups (no CPU skeleton evaluation, no CPU vertex skinning, and no
+///   duplicate vertex or palette buffers).
+/// - When `primary.is_skin4()` is false (raw20 CPU-skin fallback), uses `variant.pipeline` and
+///   shares `primary`'s already-posed raw20 vertex/index buffers (no second CPU skinning pass).
+#[allow(clippy::too_many_arguments)]
+pub fn bind_variant_shared(
+    device: &wgpu::Device,
+    variant: &StandardPipeline,
+    ring: &BankRing,
+    set: &ActorSet,
+    primary: &ActorGpu,
+    first_bank: &[u8],
+    donor_images: &[(u32, wgpu::TextureView)],
+    views: &[(String, wgpu::TextureView)],
+    emissive: &[usize],
+    warlock: Option<(&crate::warlock_gpu::WarlockEffectTextures, u32)>,
+    label: &str,
+) -> Result<ActorGpu> {
+    need(first_bank.len() == BANK_BYTES, "whole28 bank")?;
+    need(primary.vbs.len() == set.meshes.len(), "shared variant mesh count")?;
+    let meshes: Vec<(&str, &[ActorGroup])> = set.meshes.iter().map(|m| (m.name.as_str(), m.groups.as_slice())).collect();
+    let BoundDraws { source_buffer, root16, draws, bound } = super::bind_material_draws(
+        device,
+        variant,
+        ring,
+        &meshes,
+        &primary.source_bank,
+        first_bank,
+        donor_images,
+        views,
+        &variant.lights,
+        None,
+        emissive,
+        None,
+        warlock,
+        None,
+    )?;
+    let mirrored = crate::map_standard::mirror_selector(&crate::map_standard::root0_world(&primary.source_bank[..1536]));
+    need(!mirrored, "actor world is not mirrored")?;
+    if primary.is_skin4() {
+        #[cfg(feature = "map-shadow")]
+        {
+            need(primary.palettes.len() == set.meshes.len(), "shared key-4 palette count")?;
+            let rp = variant_pipeline(device, variant, label)?;
+            return Ok(ActorGpu {
+                source_bank: primary.source_bank.clone(),
+                _source_buffer: source_buffer,
+                root16,
+                group0: primary.group0.clone(),
+                vbs: primary.vbs.clone(),
+                draws,
+                pipeline: rp,
+                highlight_pipeline: None,
+                receipt: json!({
+                    "draws": bound,
+                    "skinning": "GPU, original vs_models_v key 4 shared with primary bone palettes",
+                    "sharedGeometry": true,
+                }),
+                palettes: primary.palettes.clone(),
+                root16_written: Default::default(),
+                threshold: None,
+            });
+        }
+        #[cfg(not(feature = "map-shadow"))]
+        {
+            return Err(bad("gpuskin variant requires map-shadow feature"));
+        }
+    }
+    let ring_root = |r: u64| wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+        buffer: &ring.buffer,
+        offset: r * 1536,
+        size: wgpu::BufferSize::new(1536),
+    });
+    let (layouts, vertex_bindings, _) = variant.actor_layouts();
+    let mut e0 = Vec::with_capacity(vertex_bindings.len());
+    for r in vertex_bindings {
+        let resource = match r.binding {
+            0 => ring_root(0),
+            3 => ring_root(3),
+            127 => variant.draw_word().as_entire_binding(),
+            _ => return Err(bad("unbound variant VS binding")),
+        };
+        e0.push(wgpu::BindGroupEntry { binding: r.binding, resource });
+    }
+    let group0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout: &layouts[0],
+        entries: &e0,
+    });
+    Ok(ActorGpu {
+        source_bank: primary.source_bank.clone(),
+        _source_buffer: source_buffer,
+        root16,
+        group0,
+        vbs: primary.vbs.clone(),
+        draws,
+        pipeline: variant.pipeline.clone(),
+        highlight_pipeline: None,
+        receipt: json!({
+            "draws": bound,
+            "skinning": "CPU raw20 shared with primary vertex buffers",
+            "sharedGeometry": true,
+        }),
+        palettes: Vec::new(),
+        root16_written: Default::default(),
+        threshold: None,
+    })
+}
+
+/// Checks that every non-builtin fragment input of `ps` is matched in location, type, and
+/// interpolation/sampling by a vertex output of `vs`. Returns any unmatched fragment inputs.
+pub fn unmatched_fragment_inputs(vs: &StandardStage, ps: &StandardStage) -> Vec<Io> {
+    let outputs = interface(vs, true);
+    interface(ps, false)
+        .into_iter()
+        .filter(|i| !i.0.starts_with("builtin") && !outputs.iter().any(|o| o.0 == i.0 && o.1 == i.1 && o.2 == i.2))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -817,6 +1011,75 @@ mod tests {
         let prev = crate::map_hair::PREVIOUS_ENTRY * 48;
         assert_eq!(&full[prev..prev + rows.len()], &rows[..]);
         assert!(full[rows.len()..prev].iter().all(|b| *b == 0) && full[prev + rows.len()..].iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn palette_rows_into_matches_palette_rows_and_release_resets_variant_cache() {
+        let skin: Vec<[f32; 16]> = (0..16).map(|b| std::array::from_fn(|i| (b * 13 + i) as f32 * 0.25 - 1.5)).collect();
+        let palette = vec![15u32, 2, 0, 9];
+        let mut expected = Vec::new();
+        palette_rows(&skin, &palette, &mut expected).unwrap();
+        let mut dst = vec![0xAAu8; palette.len() * 48];
+        palette_rows_into(&skin, &palette, &mut dst).unwrap();
+        assert_eq!(dst, expected);
+
+        let before = LIFE.load(std::sync::atomic::Ordering::SeqCst);
+        release();
+        let after = LIFE.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(after > before, "release must advance device life");
+        #[cfg(feature = "map-shadow")]
+        assert!(VARIANT_PIPELINES.lock().unwrap_or_else(|p| p.into_inner()).is_empty());
+    }
+
+    #[test]
+    fn unmatched_fragment_inputs_checks_location_type_and_interpolation() {
+        let make_stage = |wgsl: &str, stage: naga::ShaderStage| -> StandardStage {
+            let module = naga::front::wgsl::parse_str(wgsl).expect("valid wgsl");
+            let entry = module.entry_points[0].name.clone();
+            let _ = stage;
+            StandardStage {
+                module,
+                entry,
+                bindings: Vec::new(),
+                locations: Vec::new(),
+                payload_sha256: String::new(),
+                words: std::sync::Arc::from([]),
+            }
+        };
+        let vs = make_stage(
+            r#"
+            struct VsOut {
+                @builtin(position) pos: vec4<f32>,
+                @location(0) uv: vec2<f32>,
+                @location(1) normal: vec3<f32>,
+            }
+            @vertex fn vs_main() -> VsOut {
+                return VsOut(vec4<f32>(0.0), vec2<f32>(0.0), vec3<f32>(0.0));
+            }
+            "#,
+            naga::ShaderStage::Vertex,
+        );
+        let ps_ok = make_stage(
+            r#"
+            @fragment fn ps_main(@builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) n: vec3<f32>) -> @location(0) vec4<f32> {
+                return vec4<f32>(uv, n.x + p.x, 1.0);
+            }
+            "#,
+            naga::ShaderStage::Fragment,
+        );
+        assert!(unmatched_fragment_inputs(&vs, &ps_ok).is_empty());
+
+        let ps_bad = make_stage(
+            r#"
+            @fragment fn ps_main(@location(0) uv: vec2<f32>, @location(2) missing: vec4<f32>) -> @location(0) vec4<f32> {
+                return vec4<f32>(uv, missing.xy);
+            }
+            "#,
+            naga::ShaderStage::Fragment,
+        );
+        let missing = unmatched_fragment_inputs(&vs, &ps_bad);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].0, "location 2");
     }
     /// CPU: the installed key-4 VS (as prepared for the player hair, ActorVertex4) against the map's
     /// Standard pair. Needs the installed game (GameFiles from the environment) and D2R_EXTRACTED.

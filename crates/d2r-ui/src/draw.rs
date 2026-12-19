@@ -9,8 +9,10 @@ use std::sync::Arc;
 pub enum Tex {
     /// a solid colour (the tint)
     White,
-    /// a sprite sheet (straight-alpha RGBA, source rect in strip pixels)
+    /// a sprite sheet sampled with bilinear filtering (straight-alpha RGBA, source rect in strip pixels)
     Sheet(SheetRef),
+    /// a sprite sheet sampled with nearest-neighbor filtering (classic pixel-art DC6 sprites & bitmap fonts)
+    SheetNearest(SheetRef),
     /// the text atlas (white RGB, coverage in alpha)
     Glyphs,
 }
@@ -21,7 +23,21 @@ impl Tex {
             Tex::White => 0,
             Tex::Glyphs => 1,
             Tex::Sheet(s) => Arc::as_ptr(s) as usize,
+            Tex::SheetNearest(s) => (Arc::as_ptr(s) as usize) | 1,
         }
+    }
+
+    /// Returns the underlying sprite sheet if this texture samples a sheet (linear or nearest).
+    pub fn sheet(&self) -> Option<&SheetRef> {
+        match self {
+            Tex::Sheet(s) | Tex::SheetNearest(s) => Some(s),
+            Tex::White | Tex::Glyphs => None,
+        }
+    }
+
+    /// Returns `true` when this quad uses nearest-neighbor texel sampling.
+    pub fn is_nearest(&self) -> bool {
+        matches!(self, Tex::SheetNearest(_))
     }
 }
 
@@ -102,6 +118,11 @@ impl DrawList {
         self.quad_with_hsv(tex, src, dst, tint, None);
     }
 
+    /// Adds a nearest-neighbor sampled sprite quad, clipped against the current clip rect.
+    pub fn quad_nearest(&mut self, sheet: SheetRef, src: [f32; 4], dst: [f32; 4], tint: [f32; 4]) {
+        self.quad_with_hsv(Tex::SheetNearest(sheet), src, dst, tint, None);
+    }
+
     pub(crate) fn quad_with_hsv(
         &mut self, tex: Tex, src: [f32; 4], dst: [f32; 4], tint: [f32; 4], hsv: Option<[f32; 3]>,
     ) {
@@ -158,10 +179,11 @@ fn raster_with_bilinear<const ALPHA_WEIGHTED_RGB: bool>(
     list: &DrawList, glyphs: &crate::text::Atlas, target: &mut [u8], w: u32, h: u32,
 ) {
     for q in &list.quads {
-        let (tex_w, tex_h, px): (u32, u32, &[u8]) = match &q.tex {
-            Tex::White => (1, 1, &[255, 255, 255, 255]),
-            Tex::Sheet(s) => (s.strip_w, s.h, &s.rgba),
-            Tex::Glyphs => (glyphs.w, glyphs.h, &glyphs.rgba),
+        let (tex_w, tex_h, px, is_nearest): (u32, u32, &[u8], bool) = match &q.tex {
+            Tex::White => (1, 1, &[255, 255, 255, 255], true),
+            Tex::Sheet(s) => (s.strip_w, s.h, &s.rgba, false),
+            Tex::SheetNearest(s) => (s.strip_w, s.h, &s.rgba, true),
+            Tex::Glyphs => (glyphs.w, glyphs.h, &glyphs.rgba, false),
         };
         let x0 = q.dst[0].floor().max(0.) as i64;
         let y0 = q.dst[1].floor().max(0.) as i64;
@@ -182,6 +204,8 @@ fn raster_with_bilinear<const ALPHA_WEIGHTED_RGB: bool>(
                 let v = q.src[1] + (cy - q.dst[1]) / q.dst[3] * q.src[3];
                 let mut s = if matches!(q.tex, Tex::White) {
                     [1.; 4]
+                } else if is_nearest {
+                    nearest_sample(px, tex_w, tex_h, u, v, q.src)
                 } else {
                     bilinear::<ALPHA_WEIGHTED_RGB>(px, tex_w, tex_h, u, v, q.src)
                 };
@@ -232,6 +256,25 @@ pub(crate) fn hsv_sample([r, g, b, a]: [f32; 4], [dh, ds, dv]: [f32; 3]) -> [f32
     [channel(0.), channel(2. / 3.), channel(1. / 3.), a]
 }
 
+fn nearest_sample(px: &[u8], w: u32, h: u32, u: f32, v: f32, src: [f32; 4]) -> [f32; 4] {
+    if w == 0 || h == 0 {
+        return [0.; 4];
+    }
+    let lo_x = src[0].floor().max(0.);
+    let hi_x = ((src[0] + src[2]).ceil() - 1.).max(lo_x).min(w as f32 - 1.);
+    let lo_y = src[1].floor().max(0.);
+    let hi_y = ((src[1] + src[3]).ceil() - 1.).max(lo_y).min(h as f32 - 1.);
+    let ix = u.floor().clamp(lo_x, hi_x) as usize;
+    let iy = v.floor().clamp(lo_y, hi_y) as usize;
+    let o = (iy * w as usize + ix) * 4;
+    [
+        px[o] as f32 / 255.,
+        px[o + 1] as f32 / 255.,
+        px[o + 2] as f32 / 255.,
+        px[o + 3] as f32 / 255.,
+    ]
+}
+
 fn bilinear<const ALPHA_WEIGHTED_RGB: bool>(
     px: &[u8], w: u32, h: u32, u: f32, v: f32, src: [f32; 4],
 ) -> [f32; 4] {
@@ -280,5 +323,36 @@ mod tests {
         assert_eq!(q.src, [5., 0., 15., 10.]);
         d.quad(Tex::White, [0.; 4], [200., 0., 10., 10.], [1.; 4]);
         assert_eq!(d.quads.len(), 1);
+    }
+
+    #[test]
+    fn nearest_sheet_rasterizes_crisp_without_bilinear_bleed() {
+        // 2x1 sheet: left pixel red, right pixel blue.
+        let sheet = Arc::new(crate::assets::Sheet::from_rgba_atlas(
+            "px",
+            2,
+            1,
+            vec![255, 0, 0, 255, 0, 0, 255, 255],
+        ));
+        let glyphs = crate::text::Atlas::new();
+
+        let mut nearest_list = DrawList::new();
+        nearest_list.quad_nearest(sheet.clone(), [0., 0., 2., 1.], [0., 0., 4., 1.], [1.; 4]);
+        let mut nearest_out = vec![0u8; 4 * 4];
+        raster(&nearest_list, &glyphs, &mut nearest_out, 4, 1);
+        // Pixels 0, 1 are pure red; pixels 2, 3 are pure blue (zero purple blend).
+        assert_eq!(&nearest_out[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&nearest_out[4..8], &[255, 0, 0, 255]);
+        assert_eq!(&nearest_out[8..12], &[0, 0, 255, 255]);
+        assert_eq!(&nearest_out[12..16], &[0, 0, 255, 255]);
+
+        let mut linear_list = DrawList::new();
+        linear_list.quad(Tex::Sheet(sheet.clone()), [0., 0., 2., 1.], [0., 0., 4., 1.], [1.; 4]);
+        let mut linear_out = vec![0u8; 4 * 4];
+        raster(&linear_list, &glyphs, &mut linear_out, 4, 1);
+        // Linear filtering blends red and blue at interior pixels 1 and 2.
+        assert!(linear_out[4] > 0 && linear_out[6] > 0);
+        assert!(linear_out[8] > 0 && linear_out[10] > 0);
+        assert_ne!(Tex::Sheet(sheet.clone()).key(), Tex::SheetNearest(sheet).key());
     }
 }

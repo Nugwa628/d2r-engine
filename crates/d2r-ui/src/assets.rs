@@ -354,6 +354,20 @@ impl Sheet {
         let (w, h) = self.frame_size(0);
         [w as f32, h as f32]
     }
+    /// Wraps a packed single-image RGBA8 atlas (such as a classic DC6 sprite or bitmap font atlas).
+    pub fn from_rgba_atlas(name: impl Into<String>, w: u32, h: u32, rgba: Vec<u8>) -> Self {
+        debug_assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+        Sheet {
+            name: name.into(),
+            frame_w: w,
+            h,
+            frames: 1,
+            stride: w,
+            strip_w: w,
+            rgba,
+            frame_rects: Vec::new(),
+        }
+    }
     /// Synthetic sheet for tests.
     pub fn solid(name: &str, w: u32, h: u32, frames: u32, rgba: [u8; 4]) -> Self {
         let strip_w = w * frames;
@@ -460,6 +474,8 @@ pub struct Assets {
     fonts: Vec<FontArc>,
     /// The `fontLoadingInfo` font name drawing each face ([`Assets::font_name`]).
     font_names: [String; Face::COUNT],
+    /// Lazily populated classic legacy 2D UI sprite, palette, font, and SD layout cache.
+    legacy: crate::legacy_assets::LegacyUiAssets,
     pub missing: RefCell<Vec<String>>,
 }
 
@@ -579,6 +595,44 @@ impl Assets {
         self.files.read(path)
     }
 
+    /// Underlying game file reader (`data/...` -> bytes).
+    pub fn files(&self) -> &dyn Files {
+        self.files.as_ref()
+    }
+
+    /// Lazily populated classic legacy 2D UI asset cache (zero I/O until first use).
+    pub fn legacy(&self) -> &crate::legacy_assets::LegacyUiAssets {
+        &self.legacy
+    }
+
+    /// Sets the active Act (`1..=5`) palette for classic legacy 2D UI sprites.
+    pub fn set_legacy_act(&self, act: u8) {
+        self.legacy.set_act(act);
+    }
+
+    /// Loads or returns a cached classic legacy `.dc6` sprite atlas using the active Act palette.
+    pub fn legacy_sprite(&self, path: &str) -> Option<Arc<crate::legacy_assets::LegacySprite>> {
+        self.legacy.sprite(self.files.as_ref(), path)
+    }
+
+    /// Loads or returns a cached classic inventory item `.dc6` icon (`data/global/items/<invfile>.dc6`).
+    pub fn legacy_item_sprite(&self, invfile: &str) -> Option<Arc<crate::legacy_assets::LegacySprite>> {
+        self.legacy.item_sprite(self.files.as_ref(), invfile)
+    }
+
+    /// Loads or returns a cached classic class skill icon sheet (`0..=7` class, `8` shared).
+    pub fn legacy_skill_icons(&self, class_id: u8) -> Option<Arc<crate::legacy_assets::LegacySprite>> {
+        self.legacy.skill_icons(self.files.as_ref(), class_id)
+    }
+
+    /// Loads or returns a cached classic Latin bitmap font atlas.
+    pub fn legacy_font(
+        &self,
+        id: d2r_legacy::ui_font::ClassicFontId,
+    ) -> Option<Arc<crate::legacy_assets::LegacyFontSheet>> {
+        self.legacy.font(self.files.as_ref(), id)
+    }
+
     pub fn load(files: Box<dyn Files>) -> Result<Self, String> {
         let profile = Profile::from_value(jsonc::parse(&String::from_utf8_lossy(&files.read(PROFILE_HD)?))?);
         let mut missing = Vec::new();
@@ -620,6 +674,7 @@ impl Assets {
             strings,
             fonts,
             font_names,
+            legacy: crate::legacy_assets::LegacyUiAssets::new(),
             missing: RefCell::new(missing),
         };
         use crate::bestiary::trial;
@@ -950,6 +1005,7 @@ impl Assets {
                 parse_faces(fonts.into_iter().map(Ok).collect(), &Face::ALL.map(|f| f.name().to_string()), &mut Vec::new()).unwrap_or_default()
             },
             font_names: Face::ALL.map(|f| f.name().to_string()),
+            legacy: crate::legacy_assets::LegacyUiAssets::new(),
             missing: RefCell::new(Vec::new()),
         }
     }

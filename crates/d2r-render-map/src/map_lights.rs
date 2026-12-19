@@ -767,6 +767,224 @@ impl TiledLights {
     }
 }
 
+/// Reject false-positive corner tiles of point-light spheres using conservative diagonal
+/// clip-space separating planes when `planes` tiling is enabled (`D2R_LIGHT_TILE_CORNERS=0`
+/// restores the axis-aligned rectangle path).
+pub fn light_tile_corners_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_LIGHT_TILE_CORNERS").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Pixel-space slopes `tan(theta)` for the 6 diagonal direction pairs (`+-22.5`, `+-45`, `+-67.5` deg)
+/// that together with the 4 axis-aligned tile planes form a conservative 16-gon around each projected
+/// light sphere.
+const CORNER_DIAG_COUNT: usize = 6;
+const CORNER_DIAG_SLOPES: [f64; CORNER_DIAG_COUNT] = [
+    std::f64::consts::SQRT_2 - 1.0,
+    1.0,
+    std::f64::consts::SQRT_2 + 1.0,
+    -(std::f64::consts::SQRT_2 - 1.0),
+    -1.0,
+    -(std::f64::consts::SQRT_2 + 1.0),
+];
+
+/// Precomputed per-frame data for one diagonal separating-plane family `u + beta * v = const`
+/// (equivalent to pixel-space `sx + slope * sy = const`).
+struct CornerDiag {
+    slope: f64,
+    beta: f64,
+    /// World-space linear part `A = col0(vp) + beta * col1(vp)` of `clip_x + beta * clip_y`.
+    a: [f64; 3],
+    /// `dot(A, col3(vp))`.
+    ab: f64,
+    /// `||A x col3(vp)||^2 >= 0` (Lagrange identity for `||A||^2 ||B||^2 - (A . B)^2`).
+    ab_cross2: f64,
+}
+
+/// Per-frame hoisted clip-space diagonal separating planes for conservative corner-tile rejection.
+///
+/// Under the existing world-space range sphere `||Q - pos||_2 <= r`, any visible point `Q` has
+/// `clip_w(Q) > 0` and NDC `(u, v) = (clip_x(Q)/clip_w(Q), clip_y(Q)/clip_w(Q))`. Whenever the
+/// sphere lies strictly in front of the `clip_w = 0` plane (`clip_w(pos) > r * ||col3(vp)||_2`),
+/// the quadratic `(s_c - m * w_c)^2 = r^2 * ||A - m * B||_2^2` has exact roots `m_min <= m_max`
+/// proving `m_min <= u(Q) + beta * v(Q) <= m_max` for every `Q` in the sphere with `clip_w(Q) > 0`.
+/// Converting `[m_min, m_max]` to pixel-space bounds on `sx + slope * sy` clips each tile row
+/// analytically against tile bounds widened by `TILE_PAD_PX`.
+struct CornerClipGrid {
+    vp_x: [f64; 4],
+    vp_y: [f64; 4],
+    vp_w: [f64; 4],
+    bb: f64,
+    len_w: f64,
+    half_w: f64,
+    ch: f64,
+    inv_cw: f64,
+    diags: [CornerDiag; CORNER_DIAG_COUNT],
+}
+
+impl CornerClipGrid {
+    fn new(view: &[f32; 16], projection: &[f32; 16], extent: [u32; 2], stretch: f32) -> Option<Self> {
+        if extent[0] == 0 || extent[1] == 0 || !stretch.is_finite() || stretch <= 1e-6 {
+            return None;
+        }
+        if !view.iter().all(|v| v.is_finite()) || !projection.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let col = |c: usize| -> [f64; 4] {
+            std::array::from_fn(|r| (0..4).map(|k| view[r * 4 + k] as f64 * projection[k * 4 + c] as f64).sum())
+        };
+        let vp_x = col(0);
+        let vp_y = col(1);
+        let vp_w = col(3);
+        if !vp_x.iter().chain(&vp_y).chain(&vp_w).all(|v| v.is_finite()) {
+            return None;
+        }
+        let bb = vp_w[0] * vp_w[0] + vp_w[1] * vp_w[1] + vp_w[2] * vp_w[2];
+        let len_w = bb.sqrt();
+        if !bb.is_finite() || !len_w.is_finite() {
+            return None;
+        }
+        let w = extent[0] as f64;
+        let h = extent[1] as f64;
+        let [tw, th] = TILES.map(|v| v as f64);
+        let cw = w / tw;
+        let ch = h / th;
+        let inv_cw = 1.0 / cw;
+        let aspect_inv = h / w;
+        if !(cw > 0.0 && ch > 0.0 && inv_cw.is_finite() && aspect_inv.is_finite()) {
+            return None;
+        }
+        let mut ok = true;
+        let diags = std::array::from_fn(|k| {
+            let slope = CORNER_DIAG_SLOPES[k];
+            let beta = -slope * aspect_inv;
+            let a = [vp_x[0] + beta * vp_y[0], vp_x[1] + beta * vp_y[1], vp_x[2] + beta * vp_y[2]];
+            let ab = a[0] * vp_w[0] + a[1] * vp_w[1] + a[2] * vp_w[2];
+            let cx = a[1] * vp_w[2] - a[2] * vp_w[1];
+            let cy = a[2] * vp_w[0] - a[0] * vp_w[2];
+            let cz = a[0] * vp_w[1] - a[1] * vp_w[0];
+            let ab_cross2 = cx * cx + cy * cy + cz * cz;
+            if !(beta.is_finite() && a.iter().all(|v| v.is_finite()) && ab.is_finite() && ab_cross2.is_finite()) {
+                ok = false;
+            }
+            CornerDiag { slope, beta, a, ab, ab_cross2 }
+        });
+        ok.then_some(Self {
+            vp_x,
+            vp_y,
+            vp_w,
+            bb,
+            len_w,
+            half_w: 0.5 * w,
+            ch,
+            inv_cw,
+            diags,
+        })
+    }
+
+    /// Pushes `light_index` into every tile in `(x0..=x1, y0..=y1)` not separated from the light's
+    /// world sphere `(pos, r)` by any diagonal halfspace. Returns `false` without mutating `lists`
+    /// when the sphere cannot be safely bounded, so the caller falls back to the rectangle.
+    #[allow(clippy::too_many_arguments)]
+    fn push_point(
+        &self,
+        lists: &mut [Vec<u32>],
+        tw: usize,
+        light_index: u32,
+        pos: [f32; 3],
+        r: f32,
+        x0: usize,
+        x1: usize,
+        y0: usize,
+        y1: usize,
+    ) -> bool {
+        if !r.is_finite() || r < 0.0 || !pos.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let (px, py, pz) = (pos[0] as f64, pos[1] as f64, pos[2] as f64);
+        let cc_x = px * self.vp_x[0] + py * self.vp_x[1] + pz * self.vp_x[2] + self.vp_x[3];
+        let cc_y = px * self.vp_y[0] + py * self.vp_y[1] + pz * self.vp_y[2] + self.vp_y[3];
+        let cc_w = px * self.vp_w[0] + py * self.vp_w[1] + pz * self.vp_w[2] + self.vp_w[3];
+        if !(cc_x.is_finite() && cc_y.is_finite() && cc_w.is_finite()) {
+            return false;
+        }
+        // Small relative safety factor absorbs floating-point rounding and keeps `qa > 0` well-conditioned.
+        let r_safe = (r as f64) * (1.0 + 1e-6);
+        if !(cc_w > 1e-4 && cc_w > r_safe * self.len_w * (1.0 + 1e-5)) {
+            return false;
+        }
+        let r2 = r_safe * r_safe;
+        let qa = cc_w * cc_w - r2 * self.bb;
+        if !(qa > 0.0 && qa.is_finite()) {
+            return false;
+        }
+        let inv_qa = 1.0 / qa;
+        if !inv_qa.is_finite() {
+            return false;
+        }
+
+        let mut l_min = [0.0f64; CORNER_DIAG_COUNT];
+        let mut l_max = [0.0f64; CORNER_DIAG_COUNT];
+        for (k, d) in self.diags.iter().enumerate() {
+            let s_c = cc_x + d.beta * cc_y;
+            let qb = s_c * cc_w - r2 * d.ab;
+            let vx = cc_w * d.a[0] - s_c * self.vp_w[0];
+            let vy = cc_w * d.a[1] - s_c * self.vp_w[1];
+            let vz = cc_w * d.a[2] - s_c * self.vp_w[2];
+            let v2 = vx * vx + vy * vy + vz * vz;
+            let inner = (v2 - r2 * d.ab_cross2).max(0.0);
+            let rad = r_safe * inner.sqrt();
+            let m_min = (qb - rad) * inv_qa;
+            let m_max = (qb + rad) * inv_qa;
+            if !(m_min.is_finite() && m_max.is_finite() && m_min <= m_max) {
+                return false;
+            }
+            let lo = self.half_w * (m_min + 1.0 - d.beta) - 1e-5;
+            let hi = self.half_w * (m_max + 1.0 - d.beta) + 1e-5;
+            if !(lo.is_finite() && hi.is_finite()) {
+                return false;
+            }
+            l_min[k] = lo;
+            l_max[k] = hi;
+        }
+
+        let pad = TILE_PAD_PX as f64;
+        for y in y0..=y1 {
+            let mut rx0 = x0 as isize;
+            let mut rx1 = x1 as isize;
+            let py0 = y as f64 * self.ch - pad;
+            let py1 = (y + 1) as f64 * self.ch + pad;
+            for (k, d) in self.diags.iter().enumerate() {
+                let s = d.slope;
+                let (sy_lo, sy_hi) = if s >= 0.0 { (s * py0, s * py1) } else { (s * py1, s * py0) };
+                let v_lo = (l_min[k] - pad - sy_hi) * self.inv_cw;
+                let v_hi = (l_max[k] + pad - sy_lo) * self.inv_cw;
+                if v_lo > (rx0 + 1) as f64 {
+                    if v_lo > (rx1 + 1) as f64 {
+                        rx0 = rx1 + 1;
+                        break;
+                    }
+                    rx0 = v_lo.ceil() as isize - 1;
+                }
+                if v_hi < rx1 as f64 {
+                    if v_hi < rx0 as f64 {
+                        rx0 = rx1 + 1;
+                        break;
+                    }
+                    rx1 = v_hi.floor() as isize;
+                }
+            }
+            if rx0 <= rx1 {
+                let base = y * tw;
+                for x in (rx0 as usize)..=(rx1 as usize) {
+                    lists[base + x].push(light_index);
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Zero-allocation [`tile_lights`] writing into reusable `scratch` and `out`.
 pub fn tile_into(
     one: &LightGrid,
@@ -792,6 +1010,22 @@ pub fn tile_decals_into(
     projection: &[f32; 16],
     extent: [u32; 2],
     planes: bool,
+    scratch: &mut TileScratch,
+    out: &mut TiledLights,
+) -> Result<()> {
+    tile_decals_into_with_corners(one, decal_corners, points, view, projection, extent, planes, light_tile_corners_on(), scratch, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tile_decals_into_with_corners(
+    one: &LightGrid,
+    decal_corners: &[[[f32; 3]; 8]],
+    points: &[WorldPointLight],
+    view: &[f32; 16],
+    projection: &[f32; 16],
+    extent: [u32; 2],
+    planes: bool,
+    corners: bool,
     scratch: &mut TileScratch,
     out: &mut TiledLights,
 ) -> Result<()> {
@@ -855,6 +1089,11 @@ pub fn tile_decals_into(
     for l in &mut scratch.lists {
         l.clear();
     }
+    let corner_grid = if planes && corners && n > 0 {
+        CornerClipGrid::new(view, projection, extent, stretch)
+    } else {
+        None
+    };
     for (i, p) in points[..n].iter().enumerate() {
         let f = |c: usize| f32::from_le_bytes(p.record[c * 4..c * 4 + 4].try_into().unwrap());
         let (pos, range) = ([f(0), f(1), f(2)], f(7));
@@ -938,9 +1177,11 @@ pub fn tile_decals_into(
                 y1 -= 1;
             }
         }
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                scratch.lists[y * tw + x].push(i as u32);
+        if !corner_grid.as_ref().is_some_and(|cg| cg.push_point(&mut scratch.lists, tw, i as u32, pos, r, x0, x1, y0, y1)) {
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    scratch.lists[y * tw + x].push(i as u32);
+                }
             }
         }
     }
@@ -997,11 +1238,12 @@ pub fn tile_decals_into(
 /// light sum keeps the same terms in the same order as with the one cell. The unit light stays in every tile.
 /// `view` / `projection`: row-vector camera matrices of the frame (as `rect::project_box`); `extent`: the
 /// target size the setters write to CB3[1].
-/// `planes` (sprint, default on in the viewer, `D2R_TILE_PLANES=0` off): the tile rectangle of the box is then
+/// `planes` (default on in the viewer, `D2R_TILE_PLANES=0` off): the tile rectangle of the box is then
 /// narrowed by the range sphere against the tile boundary planes (`clip.x - a * clip.w = 0` and the same for y, in
 /// world space): a column or row is dropped when the whole sphere lies beyond its boundary, widened by the same
-/// pad. The box corners over-list by the projected box diagonal; the sphere bound lists a subset of those tiles
-/// and still every tile the range can touch.
+/// pad. Unless `D2R_LIGHT_TILE_CORNERS=0`, diagonal clip-space separating planes then clip false-positive corner
+/// tiles per row against the widened tile bounds. The box corners over-list by the projected box diagonal; the
+/// sphere planes list a subset of those tiles and still every tile the range can touch.
 pub fn tile_lights(one: &LightGrid, points: &[WorldPointLight], view: &[f32; 16], projection: &[f32; 16], extent: [u32; 2], planes: bool) -> Result<TiledLights> {
     tile_decals(one, &[], points, view, projection, extent, planes)
 }
@@ -1022,6 +1264,20 @@ pub fn tile_decals(
     projection: &[f32; 16],
     extent: [u32; 2],
     planes: bool,
+) -> Result<TiledLights> {
+    tile_decals_with_corners(one, decal_corners, points, view, projection, extent, planes, light_tile_corners_on())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tile_decals_with_corners(
+    one: &LightGrid,
+    decal_corners: &[[[f32; 3]; 8]],
+    points: &[WorldPointLight],
+    view: &[f32; 16],
+    projection: &[f32; 16],
+    extent: [u32; 2],
+    planes: bool,
+    corners: bool,
 ) -> Result<TiledLights> {
     let d = one.decals() as usize;
     let n = (one.points() & 1023) as usize; // The point field is bits 6..15 (16..23 are spot lanes)
@@ -1075,6 +1331,11 @@ pub fn tile_decals(
         }
     }
     let mut lists: Vec<Vec<u32>> = vec![Vec::new(); tw * th];
+    let corner_grid = if planes && corners && n > 0 {
+        CornerClipGrid::new(view, projection, extent, stretch)
+    } else {
+        None
+    };
     for (i, p) in points[..n].iter().enumerate() {
         let f = |c: usize| f32::from_le_bytes(p.record[c * 4..c * 4 + 4].try_into().unwrap());
         let (pos, range) = ([f(0), f(1), f(2)], f(7));
@@ -1126,9 +1387,11 @@ pub fn tile_decals(
                 y1 -= 1;
             }
         }
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                lists[y * tw + x].push(i as u32);
+        if !corner_grid.as_ref().is_some_and(|cg| cg.push_point(&mut lists, tw, i as u32, pos, r, x0, x1, y0, y1)) {
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    lists[y * tw + x].push(i as u32);
+                }
             }
         }
     }
@@ -1325,25 +1588,33 @@ mod tests {
         let pts = [a, off, b];
         let unit = [7u8; UNIT_RECORD];
         let one = pack(&pts, Some(&unit), &id).unwrap();
-        let t = tile_lights(&one, &pts, &id, &id, [3200, 2000], true).unwrap(); // 100 px tiles
         let w = |b: &[u8], i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
         let tile = |x: usize, y: usize| y * 32 + x;
-        // a: centre px (800, 500), box +-0.1001 world = +-160.2 x / +-100.1 y px, + 4 px pad -> x 635.8..964.2, y 395.9..604.1
-        for y in 0..20 {
-            for x in 0..32 {
-                let (ia, ib) = ((6..=9).contains(&x) && (3..=6).contains(&y), (23..=24).contains(&x) && (14..=15).contains(&y));
-                let c = w(&t.count, tile(x, y));
-                assert_eq!(c, ((ia as u32 + ib as u32) << 6) | (1 << 24), "tile {x},{y}");
-                let row = &t.rows[tile(x, y) * GRID_BYTES..];
-                let mut want = vec![];
-                if ia { want.push(0) } // a = point 0 -> offset 0
-                if ib { want.push(6) } // b = point 2 -> offset 6
-                want.push(9); // unit after 3 points
-                assert_eq!((0..want.len()).map(|j| w(row, j)).collect::<Vec<_>>(), want, "row {x},{y}");
-                assert_eq!(t.used[tile(x, y)] as usize, want.len());
+        // a: centre px (800, 500), box +-0.1001 world = +-160.2 x / +-100.1 y px, + 4 px pad -> x 635.8..964.2, y 395.9..604.1.
+        // Without planes, the full 4x4 box (6..=9, 3..=6) is listed; with planes and corner rejection,
+        // the 4 outer corners (6,3), (9,3), (6,6), (9,6) lie beyond a's range sphere even with TILE_PAD_PX.
+        for planes in [false, true] {
+            let t = tile_lights(&one, &pts, &id, &id, [3200, 2000], planes).unwrap(); // 100 px tiles
+            let drop_corners = planes && light_tile_corners_on();
+            for y in 0..20 {
+                for x in 0..32 {
+                    let ia_box = (6..=9).contains(&x) && (3..=6).contains(&y);
+                    let ia_corner = (x == 6 || x == 9) && (y == 3 || y == 6);
+                    let ia = ia_box && !(drop_corners && ia_corner);
+                    let ib = (23..=24).contains(&x) && (14..=15).contains(&y);
+                    let c = w(&t.count, tile(x, y));
+                    assert_eq!(c, ((ia as u32 + ib as u32) << 6) | (1 << 24), "planes={planes} tile {x},{y}");
+                    let row = &t.rows[tile(x, y) * GRID_BYTES..];
+                    let mut want = vec![];
+                    if ia { want.push(0) } // a = point 0 -> offset 0
+                    if ib { want.push(6) } // b = point 2 -> offset 6
+                    want.push(9); // unit after 3 points
+                    assert_eq!((0..want.len()).map(|j| w(row, j)).collect::<Vec<_>>(), want, "planes={planes} row {x},{y}");
+                    assert_eq!(t.used[tile(x, y)] as usize, want.len());
+                }
             }
+            assert_eq!((t.max_points, t.sum_points), (1, if drop_corners { 12 + 4 } else { 16 + 4 }));
         }
-        assert_eq!((t.max_points, t.sum_points), (1, 16 + 4));
         // A corner at w <= 0: every tile lists the point.
         let mut persp = id;
         persp[11] = 1.0; // w = z
@@ -1828,5 +2099,360 @@ mod tests {
         sources.unit = Some(player_unit_light([0.0; 3]));
         sources.clear_all();
         assert!(sources.points.is_empty() && sources.unit.is_none() && sources.spots.is_empty() && sources.world_casters.is_empty());
+    }
+
+    fn gameplay_test_view(focus: [f32; 3]) -> [f32; 16] {
+        // Fixed 45 deg yaw / 30 deg pitch gameplay rotation (`GAMEPLAY_NATIVE_ROTATION`), flipped Z.
+        let rot: [f32; 9] = [
+            0.707_106_83, -0.353_553_44, 0.612_372_46,
+            2.980_232_2e-8, 0.866_025_5, 0.5,
+            -0.707_106_83, -0.353_553_38, 0.612_372_46,
+        ];
+        let mut view = [0.0f32; 16];
+        for r in 0..3 {
+            for c in 0..3 {
+                view[r * 4 + c] = rot[r * 3 + c] * if c == 2 { -1.0 } else { 1.0 };
+            }
+        }
+        let eye = [
+            focus[0] - 885.0 * view[2],
+            focus[1] - 885.0 * view[6],
+            focus[2] - 885.0 * view[10],
+        ];
+        for c in 0..3 {
+            view[12 + c] = -(eye[0] * view[c] + eye[1] * view[4 + c] + eye[2] * view[8 + c]);
+        }
+        view[15] = 1.0;
+        view
+    }
+
+    fn gameplay_test_ortho_proj() -> [f32; 16] {
+        // 16:9 mode-1 gameplay orthographic extent: 94.281 x 53.033 HD units.
+        let mut proj = [0.0f32; 16];
+        proj[0] = 2.0 / 94.281;
+        proj[5] = 2.0 / 53.033;
+        proj[15] = 1.0;
+        proj
+    }
+
+    fn gameplay_test_persp_proj() -> [f32; 16] {
+        // 16:9 reversed infinite gameplay perspective projection.
+        let mut proj = [0.0f32; 16];
+        proj[0] = 18.750_002;
+        proj[5] = 33.333_336;
+        proj[11] = 1.0;
+        proj[14] = 10.0;
+        proj
+    }
+
+    fn tile_point_entries(t: &TiledLights, tile_idx: usize) -> Vec<u32> {
+        let word = u32::from_le_bytes(t.count[tile_idx * 4..tile_idx * 4 + 4].try_into().unwrap());
+        let decals = (word & 63) as usize;
+        let pts = ((word >> 6) & 1023) as usize;
+        let row = &t.rows[tile_idx * GRID_BYTES..];
+        (0..pts)
+            .map(|j| u32::from_le_bytes(row[(decals + j) * 4..(decals + j) * 4 + 4].try_into().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn tile_corner_rejection_conservatively_covers_projected_samples() {
+        let mul = |v: [f32; 4], m: &[f32; 16]| -> [f32; 4] {
+            std::array::from_fn(|c| (0..4).map(|k| v[k] * m[k * 4 + c]).sum())
+        };
+        let norm = |a: f32, b: f32, c: f32| (a * a + b * b + c * c).sqrt();
+        let assert_case = |label: &str, view: &[f32; 16], proj: &[f32; 16], extent: [u32; 2], specs: &[([f32; 3], f32)]| -> (u32, u32) {
+            let pts: Vec<WorldPointLight> = specs
+                .iter()
+                .enumerate()
+                .map(|(k, &(pos, range))| {
+                    let mut l = light(pos, (k % 250 + 1) as u8);
+                    l.record[28..32].copy_from_slice(&range.to_le_bytes());
+                    l
+                })
+                .collect();
+            let unit = [7u8; UNIT_RECORD];
+            let one = pack(&pts, Some(&unit), view).unwrap();
+            let rect = tile_decals_with_corners(&one, &[], &pts, view, proj, extent, true, false).unwrap();
+            let clipped = tile_decals_with_corners(&one, &[], &pts, view, proj, extent, true, true).unwrap();
+
+            // Clipped lists must be exact order-preserving subsequences of the rectangle lists.
+            for t in 0..TILE_COUNT {
+                let r_entries = tile_point_entries(&rect, t);
+                let c_entries = tile_point_entries(&clipped, t);
+                let mut ri = 0usize;
+                for &ce in &c_entries {
+                    while ri < r_entries.len() && r_entries[ri] != ce {
+                        ri += 1;
+                    }
+                    assert!(ri < r_entries.len(), "{label}: tile {t} entry {ce} missing or out of order");
+                    ri += 1;
+                }
+                // Unit entry follows at the end of every tile row unchanged.
+                let r_unit = u32::from_le_bytes(rect.rows[t * GRID_BYTES + (rect.used[t] as usize - 1) * 4..t * GRID_BYTES + rect.used[t] as usize * 4].try_into().unwrap());
+                let c_unit = u32::from_le_bytes(clipped.rows[t * GRID_BYTES + (clipped.used[t] as usize - 1) * 4..t * GRID_BYTES + clipped.used[t] as usize * 4].try_into().unwrap());
+                assert_eq!(c_unit, r_unit, "{label}: tile {t} unit entry");
+            }
+
+            // Every projected point inside each light's conservative world range sphere must be listed.
+            let stretch = (0..3)
+                .map(|i| norm(view[i * 4], view[i * 4 + 1], view[i * 4 + 2]).min(norm(view[i], view[4 + i], view[8 + i])))
+                .fold(f32::MAX, f32::min);
+            let (w, h) = (extent[0] as f32, extent[1] as f32);
+            let [tw, th] = TILES.map(|v| v as usize);
+            let (cw, ch) = (w / tw as f32, h / th as f32);
+            for (idx, &(pos, range)) in specs.iter().enumerate() {
+                let want_entry = (idx * 3) as u32;
+                let world_r = range / stretch;
+                let check_pt = |p: [f32; 3]| {
+                    let c = mul(mul([p[0], p[1], p[2], 1.0], view), proj);
+                    if c[3] <= 1e-3 || !c.iter().all(|v| v.is_finite()) {
+                        return;
+                    }
+                    let (px, py) = ((c[0] / c[3] * 0.5 + 0.5) * w, (0.5 - c[1] / c[3] * 0.5) * h);
+                    if (0.0..w).contains(&px) && (0.0..h).contains(&py) {
+                        let tx = ((px / cw) as usize).min(tw - 1);
+                        let ty = ((py / ch) as usize).min(th - 1);
+                        let entries = tile_point_entries(&clipped, ty * tw + tx);
+                        assert!(
+                            entries.contains(&want_entry),
+                            "{label}: light {idx} sample at pixel ({px:.1}, {py:.1}) missed tile ({tx}, {ty})"
+                        );
+                    }
+                };
+                check_pt(pos);
+                for a in 0..20 {
+                    let th_ang = (a as f32 + 0.5) / 20.0 * std::f32::consts::PI;
+                    let (st, ct) = th_ang.sin_cos();
+                    for b in 0..40 {
+                        let ph_ang = b as f32 / 40.0 * std::f32::consts::TAU;
+                        let (sp, cp) = ph_ang.sin_cos();
+                        let dir = [st * cp, st * sp, ct];
+                        for s in [1.0f32, 0.85, 0.5, 0.1] {
+                            check_pt([
+                                pos[0] + dir[0] * world_r * s,
+                                pos[1] + dir[1] * world_r * s,
+                                pos[2] + dir[2] * world_r * s,
+                            ]);
+                        }
+                    }
+                }
+            }
+            (rect.sum_points, clipped.sum_points)
+        };
+
+        // 1 & 2: 4K gameplay orthographic and perspective cameras with 24 overlapping cast lights.
+        let focus = [2454.5f32, 0.0, 421.0];
+        let view_g = gameplay_test_view(focus);
+        let cast_lights: Vec<([f32; 3], f32)> = (0..24)
+            .map(|i| {
+                let ang = i as f32 * 0.71;
+                let dist = (i % 7) as f32 * 5.5;
+                let pos = [focus[0] + dist * ang.cos(), focus[1] + (i % 4) as f32 * 1.5, focus[2] + dist * ang.sin()];
+                let range = 8.0 + (i % 6) as f32 * 4.5;
+                (pos, range)
+            })
+            .collect();
+        let (rect_ortho, clip_ortho) = assert_case("4K gameplay ortho", &view_g, &gameplay_test_ortho_proj(), [3840, 2160], &cast_lights);
+        assert!(clip_ortho < rect_ortho, "4K ortho must reject false-positive corners: {clip_ortho} vs {rect_ortho}");
+        let (rect_persp, clip_persp) = assert_case("4K gameplay persp", &view_g, &gameplay_test_persp_proj(), [3840, 2160], &cast_lights);
+        assert!(clip_persp < rect_persp, "4K persp must reject false-positive corners: {clip_persp} vs {rect_persp}");
+
+        // 3: Wide perspective camera at oblique yaw/pitch.
+        let (sy, cy, sp, cp) = (0.70710678f32, 0.70710678f32, 0.81915204f32, 0.57357644f32);
+        let yaw = [cy, sy, 0.0, 0.0, -sy, cy, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let pitch = [1.0, 0.0, 0.0, 0.0, 0.0, cp, sp, 0.0, 0.0, -sp, cp, 0.0, 0.0, 0.0, 40.0, 1.0];
+        let mm = |a: &[f32; 16], b: &[f32; 16]| -> [f32; 16] { std::array::from_fn(|i| (0..4).map(|j| a[(i / 4) * 4 + j] * b[j * 4 + i % 4]).sum()) };
+        let view_wide = mm(&yaw, &pitch);
+        let mut proj_wide = [0.0f32; 16];
+        (proj_wide[0], proj_wide[5], proj_wide[10], proj_wide[11], proj_wide[14]) = (2.0, 3.2, 1.0, 1.0, -0.1);
+        let wide_lights = [
+            ([0.0, 0.0, 0.0], 6.0),
+            ([9.0, -4.0, 1.0], 3.0),
+            ([-14.0, 10.0, 0.5], 8.0),
+            ([3.0, 22.0, 2.0], 5.0),
+            ([0.0, -30.0, 0.0], 12.0),
+            ([5.0, 5.0, 30.0], 9.5),
+            ([-60.0, 0.0, 0.0], 4.0),
+        ];
+        let (rect_wide, clip_wide) = assert_case("wide persp", &view_wide, &proj_wide, [3200, 2000], &wide_lights);
+        assert!(clip_wide < rect_wide, "wide persp must reject corners: {clip_wide} vs {rect_wide}");
+
+        // 4: Extreme 90 deg FOV perspective camera.
+        let mut view_fov90 = ident();
+        view_fov90[14] = 20.0;
+        let mut proj_fov90 = [0.0f32; 16];
+        (proj_fov90[0], proj_fov90[5], proj_fov90[10], proj_fov90[11], proj_fov90[14]) = (1.0, 16.0 / 9.0, 0.0, 1.0, 0.5);
+        let fov90_lights = [
+            ([0.0, 0.0, 0.0], 7.0),
+            ([8.0, 4.0, 2.0], 6.0),
+            ([-12.0, -6.0, 5.0], 8.0),
+            ([18.0, 10.0, 0.0], 6.5),
+        ];
+        let (rect_90, clip_90) = assert_case("90deg persp", &view_fov90, &proj_fov90, [1920, 1080], &fov90_lights);
+        assert!(clip_90 < rect_90, "90deg persp must reject corners: {clip_90} vs {rect_90}");
+
+        // 5: Reflected and non-uniformly scaled view matrix (`stretch = 2.0`, det < 0).
+        let view_scaled = [
+            -2.0, 0.0, 0.0, 0.0,
+            0.0, 3.0, 0.0, 0.0,
+            0.0, 0.0, 2.0, 0.0,
+            0.0, 0.0, 40.0, 1.0,
+        ];
+        let mut proj_scaled = [0.0f32; 16];
+        (proj_scaled[0], proj_scaled[5], proj_scaled[11], proj_scaled[14]) = (1.5, 2.4, 1.0, 0.5);
+        let scaled_lights = [([0.0, 0.0, 0.0], 14.0), ([4.0, -2.0, 3.0], 10.0), ([-6.0, 3.0, -2.0], 12.0)];
+        let (rect_sc, clip_sc) = assert_case("reflected scaled view", &view_scaled, &proj_scaled, [1920, 1080], &scaled_lights);
+        assert!(clip_sc < rect_sc, "reflected scaled view must reject corners: {clip_sc} vs {rect_sc}");
+    }
+
+    #[test]
+    fn tile_corner_rejection_edge_cases_and_fallbacks() {
+        let id = ident();
+        let make = |pos: [f32; 3], range: f32, tag: u8| {
+            let mut l = light(pos, tag);
+            l.record[28..32].copy_from_slice(&range.to_le_bytes());
+            l
+        };
+
+        // 1. `planes = false` never invokes corner rejection.
+        let a = make([-0.5, 0.5, 0.0], 0.1, 1);
+        let one_a = pack(std::slice::from_ref(&a), None, &id).unwrap();
+        let no_planes_off = tile_decals_with_corners(&one_a, &[], std::slice::from_ref(&a), &id, &id, [3200, 2000], false, false).unwrap();
+        let no_planes_on = tile_decals_with_corners(&one_a, &[], std::slice::from_ref(&a), &id, &id, [3200, 2000], false, true).unwrap();
+        assert_eq!(no_planes_on, no_planes_off);
+
+        // 2. Zero-range light still lists its center tile.
+        let zero = make([0.0, 0.0, 0.0], 0.0, 2);
+        let one_zero = pack(std::slice::from_ref(&zero), None, &id).unwrap();
+        let t_zero = tile_decals_with_corners(&one_zero, &[], std::slice::from_ref(&zero), &id, &id, [3200, 2000], true, true).unwrap();
+        assert!(t_zero.sum_points >= 1);
+        assert!(!tile_point_entries(&t_zero, 10 * 32 + 16).is_empty());
+
+        // 3. Sphere crossing clip_w = 0 falls back cleanly to the rectangle (all 640 tiles).
+        let mut persp = id;
+        persp[11] = 1.0;
+        persp[15] = 0.0;
+        let near = make([0.0, 0.0, 0.05], 0.1, 3);
+        let one_near = pack(std::slice::from_ref(&near), None, &id).unwrap();
+        let near_rect = tile_decals_with_corners(&one_near, &[], std::slice::from_ref(&near), &id, &persp, [3200, 2000], true, false).unwrap();
+        let near_clip = tile_decals_with_corners(&one_near, &[], std::slice::from_ref(&near), &id, &persp, [3200, 2000], true, true).unwrap();
+        assert_eq!(near_clip, near_rect);
+        assert_eq!(near_clip.sum_points, 640);
+
+        // 4. AABB corner pokes behind clip_w = 0 (`all = true`) while the sphere itself is strictly in front.
+        // Forward axis is (1, 1, 1)/sqrt(3): sphere at z_view = 13 with r = 10 has min z_view = +3 > 0,
+        // while AABB corner (-r, -r, -r) has z_view = 13 - 10*sqrt(3) = -4.32 < 0.
+        let inv_s2 = std::f32::consts::FRAC_1_SQRT_2;
+        let inv_s3 = 1.0f32 / 3.0f32.sqrt();
+        let inv_s6 = 1.0f32 / 6.0f32.sqrt();
+        let view_diag = [
+            inv_s2, -inv_s6, inv_s3, 0.0,
+            -inv_s2, -inv_s6, inv_s3, 0.0,
+            0.0, 2.0 * inv_s6, inv_s3, 0.0,
+            0.0, 0.0, 13.0, 1.0,
+        ];
+        let mut proj_diag = [0.0f32; 16];
+        (proj_diag[0], proj_diag[5], proj_diag[11], proj_diag[14]) = (0.6, 1.0, 1.0, 0.5);
+        let corner_behind = make([0.0, 0.0, 0.0], 10.0, 4);
+        let one_cb = pack(std::slice::from_ref(&corner_behind), None, &view_diag).unwrap();
+        let cb_rect = tile_decals_with_corners(&one_cb, &[], std::slice::from_ref(&corner_behind), &view_diag, &proj_diag, [1920, 1080], true, false).unwrap();
+        let cb_clip = tile_decals_with_corners(&one_cb, &[], std::slice::from_ref(&corner_behind), &view_diag, &proj_diag, [1920, 1080], true, true).unwrap();
+        assert!(cb_clip.sum_points < cb_rect.sum_points, "all-fallback sphere should still reject corners: {} vs {}", cb_clip.sum_points, cb_rect.sum_points);
+        let mul = |v: [f32; 4], m: &[f32; 16]| -> [f32; 4] { std::array::from_fn(|c| (0..4).map(|k| v[k] * m[k * 4 + c]).sum()) };
+        for a_i in 0..16 {
+            let th_ang = (a_i as f32 + 0.5) / 16.0 * std::f32::consts::PI;
+            for b_i in 0..32 {
+                let ph_ang = b_i as f32 / 32.0 * std::f32::consts::TAU;
+                let p = [10.0 * th_ang.sin() * ph_ang.cos(), 10.0 * th_ang.sin() * ph_ang.sin(), 10.0 * th_ang.cos(), 1.0];
+                let c = mul(mul(p, &view_diag), &proj_diag);
+                if c[3] <= 1e-3 { continue; }
+                let (px, py) = ((c[0] / c[3] * 0.5 + 0.5) * 1920.0, (0.5 - c[1] / c[3] * 0.5) * 1080.0);
+                if (0.0..1920.0).contains(&px) && (0.0..1080.0).contains(&py) {
+                    let tx = ((px / (1920.0 / 32.0)) as usize).min(31);
+                    let ty = ((py / (1080.0 / 20.0)) as usize).min(19);
+                    assert!(!tile_point_entries(&cb_clip, ty * 32 + tx).is_empty(), "all-fallback sphere sample missed ({tx}, {ty})");
+                }
+            }
+        }
+
+        // 5. Out-of-view light stays empty.
+        let off = make([5.0, 0.0, 0.0], 0.5, 5);
+        let one_off = pack(std::slice::from_ref(&off), None, &id).unwrap();
+        assert_eq!(tile_decals_with_corners(&one_off, &[], std::slice::from_ref(&off), &id, &id, [3200, 2000], true, true).unwrap().sum_points, 0);
+
+        // 6. Off-screen corner light whose AABB overlaps tile (31, 19) but whose sphere misses widened (31, 19).
+        let corner_off = make([1.08, -1.12, 0.0], 0.125, 6);
+        let one_co = pack(std::slice::from_ref(&corner_off), None, &id).unwrap();
+        let co_rect = tile_decals_with_corners(&one_co, &[], std::slice::from_ref(&corner_off), &id, &id, [3200, 2000], true, false).unwrap();
+        let co_clip = tile_decals_with_corners(&one_co, &[], std::slice::from_ref(&corner_off), &id, &id, [3200, 2000], true, true).unwrap();
+        assert!(co_rect.sum_points >= 1, "axis-aligned box should include corner tile (31, 19)");
+        assert_eq!(co_clip.sum_points, 0, "diagonal separating plane should reject off-screen corner sphere");
+
+        // 7. Degenerate/invalid inputs fall back cleanly to the rectangle path without panicking.
+        for bad_extent in [[0, 1080], [1920, 0]] {
+            let r0 = tile_decals_with_corners(&one_a, &[], std::slice::from_ref(&a), &id, &id, bad_extent, true, false).unwrap();
+            let r1 = tile_decals_with_corners(&one_a, &[], std::slice::from_ref(&a), &id, &id, bad_extent, true, true).unwrap();
+            assert_eq!(r1, r0, "zero extent fallback {bad_extent:?}");
+        }
+        let mut nan_view = id;
+        nan_view[0] = f32::NAN;
+        assert!(CornerClipGrid::new(&nan_view, &id, [1920, 1080], 1.0).is_none());
+        let mut inf_proj = id;
+        inf_proj[5] = f32::INFINITY;
+        assert!(CornerClipGrid::new(&id, &inf_proj, [1920, 1080], 1.0).is_none());
+        assert!(CornerClipGrid::new(&id, &id, [1920, 1080], 1e-8).is_none());
+
+        let neg_range = make([0.0, 0.0, 0.0], -2.0, 7);
+        let one_neg = pack(std::slice::from_ref(&neg_range), None, &id).unwrap();
+        let neg_rect = tile_decals_with_corners(&one_neg, &[], std::slice::from_ref(&neg_range), &id, &id, [3200, 2000], true, false).unwrap();
+        let neg_clip = tile_decals_with_corners(&one_neg, &[], std::slice::from_ref(&neg_range), &id, &id, [3200, 2000], true, true).unwrap();
+        assert_eq!(neg_clip, neg_rect);
+    }
+
+    #[test]
+    fn tile_into_and_tile_lights_match_verbatim_with_corner_rejection() {
+        let focus = [2454.5f32, 0.0, 421.0];
+        let view = gameplay_test_view(focus);
+        let unit = [7u8; UNIT_RECORD];
+        let mut pts = Vec::new();
+        for i in 0..8 {
+            let ang = i as f32 * 0.85;
+            let dist = (i % 4) as f32 * 6.0;
+            let mut l = light([focus[0] + dist * ang.cos(), focus[1] + 2.0, focus[2] + dist * ang.sin()], i as u8 + 1);
+            l.record[28..32].copy_from_slice(&(10.0 + (i % 3) as f32 * 6.0).to_le_bytes());
+            pts.push(l);
+        }
+        // One simple decal record (same layout as `decals_bin_first_per_tile_and_corners_invert_the_record`).
+        let mut rec = [0u8; DECAL_RECORD];
+        for c in 0..3 {
+            rec[(c * 4 + c) * 4..(c * 4 + c) * 4 + 4].copy_from_slice(&5.0f32.to_le_bytes());
+        }
+        let corners = decal_corners(&rec).unwrap();
+
+        let mut scratch = TileScratch::default();
+        let mut reused = TiledLights::empty();
+        for (label, proj) in [("4K ortho", gameplay_test_ortho_proj()), ("4K persp", gameplay_test_persp_proj())] {
+            for use_corners in [false, true] {
+                // Full batch with decal + 8 lights + unit.
+                let one_full = pack_decals(&[rec], &pts, Some(&unit), &view).unwrap();
+                let fresh_full = tile_decals_with_corners(&one_full, &[corners], &pts, &view, &proj, [3840, 2160], true, use_corners).unwrap();
+                tile_decals_into_with_corners(&one_full, &[corners], &pts, &view, &proj, [3840, 2160], true, use_corners, &mut scratch, &mut reused).unwrap();
+                assert_eq!(reused, fresh_full, "{label} full corners={use_corners}");
+                assert!(reused.eq_used(&fresh_full), "{label} full eq_used corners={use_corners}");
+
+                // Shrinking frame (3 lights, no decals) verifies tail zeroing matches verbatim.
+                let one_small = pack(&pts[..3], Some(&unit), &view).unwrap();
+                let fresh_small = tile_decals_with_corners(&one_small, &[], &pts[..3], &view, &proj, [3840, 2160], true, use_corners).unwrap();
+                tile_decals_into_with_corners(&one_small, &[], &pts[..3], &view, &proj, [3840, 2160], true, use_corners, &mut scratch, &mut reused).unwrap();
+                assert_eq!(reused, fresh_small, "{label} small corners={use_corners}");
+                assert!(reused.eq_used(&fresh_small), "{label} small eq_used corners={use_corners}");
+            }
+            // Public entrypoints stay equal too.
+            let one_pub = pack(&pts, Some(&unit), &view).unwrap();
+            let pub_fresh = tile_lights(&one_pub, &pts, &view, &proj, [3840, 2160], true).unwrap();
+            tile_into(&one_pub, &pts, &view, &proj, [3840, 2160], true, &mut scratch, &mut reused).unwrap();
+            assert_eq!(reused, pub_fresh, "{label} public tile_into == tile_lights");
+        }
     }
 }

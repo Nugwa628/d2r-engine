@@ -584,8 +584,18 @@ impl Bodies {
     }
 
     fn mask(&self, monstats: &str, id: UnitId) -> Option<&Mask> {
-        let k = self.kinds.get(monstats)?;
-        Some(self.layers.get(&id).or_else(|| self.frame.get(&id)).unwrap_or(&k.default_mask))
+        let default_mask = self.default_mask(monstats)?;
+        Some(self.mask_for(default_mask, id))
+    }
+
+    /// Default body mask for a selectable kind, hoisted once per kind in hot draw loops.
+    pub(super) fn default_mask(&self, monstats: &str) -> Option<&Mask> {
+        self.kinds.get(monstats).map(|k| k.default_mask.as_ref())
+    }
+
+    /// Resolves a unit's effective mask using a pre-fetched kind default mask.
+    pub(super) fn mask_for<'a>(&'a self, default_mask: &'a Mask, id: UnitId) -> &'a Mask {
+        self.layers.get(&id).or_else(|| self.frame.get(&id)).map_or(default_mask, Arc::as_ref)
     }
 
     /// The draws a unit of `monstats` does not record this frame (HOOK, `KindActors::record`); empty for a kind
@@ -643,7 +653,7 @@ impl Cows {
                         (Err(why), _) => s.appearance.notes.push(format!("{name}: {why}; plain body")),
                         (_, None) => s.appearance.notes.push(format!("{name}: mesh part tags incomplete; plain body")),
                     }
-                    s.kinds.push(a);
+                    s.push_kind(a);
                     out.push(k);
                 }
                 Err(e) => s.withheld.push((name, e)),
@@ -663,10 +673,14 @@ impl Cows {
 /// Flags each staged unit's fur draws by its mask (HOOK: `Cows::stage` after the kinds' stage).
 #[cfg(feature = "map-shadow")]
 pub(super) fn hide_fur(looks: &Bodies, kinds: &mut [KindActors]) {
-    for k in kinds.iter_mut().filter(|k| k.body_tier == 0 && looks.selectable(&k.monstats)) {
+    for k in kinds.iter_mut() {
+        if k.body_tier != 0 || k.set.hair.is_empty() || k.cows.is_empty() {
+            continue;
+        }
+        let Some(default_mask) = looks.default_mask(&k.monstats) else { continue };
         for (id, c) in k.cows.iter_mut() {
             if let Some(h) = c.hair.as_mut() {
-                h.hide_meshes(&k.set.hair, looks.hair(&k.monstats, *id));
+                h.hide_meshes(&k.set.hair, looks.mask_for(default_mask, *id).hair.as_slice());
             }
         }
     }
@@ -963,6 +977,14 @@ mod tests {
         // A kind without masks: counted, the supplier's codes.
         assert_eq!(b.unit("fallen1", 4, Some(&med), None, Some("tch".to_string())), (None, None, Some("tch".to_string())));
         assert_eq!(b.unmasked, 1);
+        // Hoisted kind default_mask + mask_for matches skip() and hair() across all units.
+        assert!(b.default_mask("fallen1").is_none());
+        let dm = b.default_mask("skeleton1").expect("registered selectable kind");
+        for id in [1u64, 2, 3, 7, 10, 11, 12, 13, 14, 15] {
+            let mask = b.mask_for(dm, id);
+            assert_eq!(mask.draws.as_slice(), b.skip("skeleton1", id), "draws parity for unit {id}");
+            assert_eq!(mask.hair.as_slice(), b.hair("skeleton1", id), "hair parity for unit {id}");
+        }
         // The next frame forgets the units.
         b.begin_frame();
         assert_eq!(b.skip("skeleton1", 2), default_draws.as_slice());
