@@ -164,9 +164,9 @@ pub enum BindingKind {
     ComparisonSampler,
 }
 /// Extents (t4 count, t5 indices, t8 records) of the light buffers Standard props allocate:
-/// map_lights capacity, at least the 304 B the Standard pair reads (test
+/// map_lights capacity, at least the 304 B the Standard pair reads and the lit particles' 1024 float4 (test
 /// `map_foliage_stream::every_shared_light_consumer_accepts_the_same_t8`).
-pub const LIGHT_BUFFER_BYTES: [u64; 3] = [crate::map_lights::TILED_T4_BYTES, crate::map_lights::TILED_T5_BYTES, if crate::map_lights::T8_BYTES > 304 { crate::map_lights::T8_BYTES } else { 304 }];
+pub const LIGHT_BUFFER_BYTES: [u64; 3] = [crate::map_lights::TILED_T4_BYTES, crate::map_lights::TILED_T5_BYTES, crate::map_lights::T8_ALLOC_BYTES];
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reflected {
     pub group: u32,

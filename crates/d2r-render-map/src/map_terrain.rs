@@ -142,7 +142,7 @@ pub fn write_light_buffers(queue: &wgpu::Queue, buffers: &[wgpu::Buffer; 3], cou
 
 /// Extents (t4 count, t5 indices, t8 records) of the shared light buffers terrain
 /// allocates; foliage binds these same buffers (test `every_shared_light_consumer_accepts_the_same_t8`).
-pub const LIGHT_BUFFER_BYTES: [u64; 3] = [crate::map_lights::TILED_T4_BYTES, crate::map_lights::TILED_T5_BYTES, crate::map_lights::T8_BYTES]; // 640 tiles; one cell = the first word / row
+pub const LIGHT_BUFFER_BYTES: [u64; 3] = [crate::map_lights::TILED_T4_BYTES, crate::map_lights::TILED_T5_BYTES, crate::map_lights::T8_ALLOC_BYTES]; // 640 tiles; one cell = the first word / row
 
 /// Original-source Terrain53 preparation, run once off the frame loop.
 pub struct TerrainPrograms {

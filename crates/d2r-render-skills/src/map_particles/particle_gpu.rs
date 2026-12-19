@@ -80,6 +80,7 @@ pub fn layout_entry_with_lighting(r: &BindingManifestEntry, stage: wgpu::ShaderS
 }
 /// 887c: t8 capacity of the lit particle light grid (float4 elements).
 pub const T8_ELEMENTS: u64 = 1024;
+const _: () = assert!(T8_ELEMENTS * 16 <= crate::map_lights::T8_ALLOC_BYTES);
 /// 887c: shared per-frame lit environment buffer: PS CB0 @0, PS CB1 @256, PS CB10 @512 (1536).
 pub const LIT_ENV_BYTES: u64 = 2048;
 fn lit_env_offset(r: u32) -> Option<u64> {
@@ -2351,6 +2352,8 @@ struct LitResources {
     light: Option<crate::map_lights::LightGrid>,
     /// The scene's tiled writer fills `lights` (see `light_buffers`).
     tiled: bool,
+    /// `lights` are the scene's shared buffers (`use_light_buffers`): the one-cell pack must never write them.
+    shared: bool,
 }
 impl LitResources {
     fn prepare(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
@@ -2362,7 +2365,7 @@ impl LitResources {
         queue.write_texture(zero.as_image_copy(), &[0u8; 8], wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: Some(1) }, zero.size());
         let zero3d = zero.create_view(&Default::default());
         let volume_sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("887c unobserved volume sampler s4"), ..Default::default() });
-        Self { env, lights, _zero: zero, zero3d, volume_sampler, images: None, camera_rows: None, light: None, tiled: false }
+        Self { env, lights, _zero: zero, zero3d, volume_sampler, images: None, camera_rows: None, light: None, tiled: false, shared: false }
     }
 }
 /// 887c: the lit PS pages of one environment bank (whole 28x1536 SourceBank bank after the 886 setter):
@@ -2413,8 +2416,23 @@ impl MapParticlesGpu {
     /// the records). From the first call on `set_environment` leaves the light buffers and CB10[13].zw alone.
     pub fn light_buffers(&mut self) -> Option<([&wgpu::Buffer; 3], bool)> {
         let lit = self.lit.as_mut()?;
-        let fresh = !std::mem::replace(&mut lit.tiled, true);
-        Some((lit.lights.each_ref(), fresh))
+        let first = !std::mem::replace(&mut lit.tiled, true);
+        Some((lit.lights.each_ref(), first && !lit.shared))
+    }
+    /// Takes the scene's shared `(t4, t5, t8)` buffers (already filled by the tiled writer for the other consumers)
+    /// instead of the private triple; false when the catalogue has no lit pairs. Call before the first draw.
+    pub fn use_light_buffers(&mut self, buffers: [wgpu::Buffer; 3]) -> Result<bool> {
+        let Some(lit) = self.lit.as_mut() else { return Ok(false) };
+        let min = [crate::map_lights::TILED_T4_BYTES, crate::map_lights::TILED_T5_BYTES, T8_ELEMENTS * 16];
+        need(
+            buffers.iter().zip(min).all(|(b, n)| b.size() >= n && b.usage().contains(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST)),
+            "shared light buffers fit the lit t4 / t5 / t8",
+        )?;
+        lit.lights = buffers;
+        lit.shared = true;
+        self.groups.clear();
+        self.pcpu.invalidate();
+        Ok(true)
     }
     /// 887c: per frame, before `update`: the frame's environment bank (any drawn window; environment rows and
     /// camera are window independent) and the 886 light grid packed for the same view.
@@ -2448,7 +2466,7 @@ impl MapParticlesGpu {
         });
         crate::frame_upload::write(queue, &lit.env, 0, &env);
         lit.camera_rows = Some(cam);
-        if !lit.tiled && lit.light.as_ref() != Some(grid) {
+        if !lit.tiled && !lit.shared && lit.light.as_ref() != Some(grid) {
             need(grid.data.len() as u64 <= T8_ELEMENTS * 16 && grid.grid.len() == 1024, "light grid fits the lit t5/t8 buffers")?;
             crate::map_terrain::write_light_buffers(queue, &lit.lights, &grid.count, &grid.grid, &grid.data)?;
             lit.light = Some(grid.clone());

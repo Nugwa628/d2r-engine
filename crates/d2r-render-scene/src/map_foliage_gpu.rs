@@ -62,11 +62,11 @@ pub const ACCUMULATION_CLEAR: wgpu::Color = wgpu::Color { r: 0.0, g: 0.0, b: 0.0
 pub const REVEALAGE_CLEAR: wgpu::Color = wgpu::Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
 
 /// Whether shared light buffers of sizes `bound` (t4, t5, t8) may bind for a pair sealed at
-/// `sealed`: t4/t5 exact; t8 between the sealed records and `map_lights::T8_BYTES` (the per-frame
+/// `sealed`: t4/t5 exact; t8 between the sealed records and `map_lights::T8_ALLOC_BYTES` (the per-frame
 /// payload is checked by `check_light_grid`).
 pub fn shared_light_extents_ok(bound: [u64; 3], sealed: [u64; 3]) -> bool {
     // T4 / t5 are the sealed one cell or the 640-tile grid (map_lights::TILED_*).
-    (bound[0] == sealed[0] || bound[0] == crate::map_lights::TILED_T4_BYTES) && (bound[1] == sealed[1] || bound[1] == crate::map_lights::TILED_T5_BYTES) && bound[2] >= sealed[2] && bound[2] <= crate::map_lights::T8_BYTES.max(sealed[2])
+    (bound[0] == sealed[0] || bound[0] == crate::map_lights::TILED_T4_BYTES) && (bound[1] == sealed[1] || bound[1] == crate::map_lights::TILED_T5_BYTES) && bound[2] >= sealed[2] && bound[2] <= crate::map_lights::T8_ALLOC_BYTES.max(sealed[2])
 }
 /// Shared per-device zero SRVs of every declared kind.
 pub struct ZeroResources {
@@ -779,8 +779,8 @@ impl FoliageWindowGpu {
         let grid_buffers = match lights {
             Some(l) => {
                 let sizes = [grid.count.len(), grid.indices.len(), grid.records.len()];
-                // T4/t5 exact; the shared t8 may exceed the sealed records (map_lights::T8_BYTES
-                // point capacity; the per-frame payload is checked by check_light_grid).
+                // T4/t5 exact; the shared t8 may exceed the sealed records (map_lights::T8_ALLOC_BYTES
+                // capacity; the per-frame payload is checked by check_light_grid).
                 if !shared_light_extents_ok([l[0].size(), l[1].size(), l[2].size()], sizes.map(|n| n as u64)) {
                     return Err("shared light buffers differ from the sealed grid extents".into());
                 }

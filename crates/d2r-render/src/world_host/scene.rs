@@ -2580,6 +2580,11 @@ impl Scene {
         world_extra.start(device, queue);
         // A cast delivery that is already there (a kept load) streams from here.
         let (mut p_streamer, mut p_gpu) = (p_streamer, p_gpu);
+        if crate::map_lights::tiles() && super::submit::particle_tiles()
+            && let Err(e) = p_gpu.use_light_buffers(pipeline.lights.clone())
+        {
+            eprintln!("viewer: lit particles kept private light buffers ({e})");
+        }
         let castbg = mp::castbg::take().map(|mut bg| {
             bg.early(device, queue, &args.root, &mut p_streamer, &mut p_gpu, &fact_frames.0.projection);
             bg

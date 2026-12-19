@@ -839,10 +839,14 @@ mod unit_light_grid_tests {
             assert!(g::shared_light_extents_ok(c, full), "{name} light buffers {c:?} cannot hold the full frame grid {full:?}");
         }
         check_light_layout(&light, &f.count, &f.grid, &f.data).unwrap();
+        // The lit particle PS binds 1024 float4 of the shared t8 (particle_gpu::T8_ELEMENTS).
+        for (name, c) in [("terrain", terrain), ("standard", standard), ("grass", grass)] {
+            assert!(c[2] >= 1024 * 16, "{name} t8 {} B cannot back the lit particle binding", c[2]);
+        }
         assert_eq!(full[2], (ml::UNIT_RECORD + ml::POINT_RECORD * ml::MAX_POINTS) as u64);
         assert_eq!(full[2] + (64 * ml::MAX_SPOTS) as u64, ml::T8_BYTES);
         // A larger t8 than the admission can fill is refused by the bind (one source of truth).
-        assert!(!g::shared_light_extents_ok([4, 1024, ml::T8_BYTES + 16], sealed));
+        assert!(!g::shared_light_extents_ok([4, 1024, ml::T8_ALLOC_BYTES + 16], sealed));
     }
     #[test]
     fn grouped_roots_audit_bank_reconstructs_root0_and_group_roots() {

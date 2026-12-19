@@ -499,7 +499,7 @@ impl GrassStageDomains {
 /// Empty light grid (t4 counts 4 B, t5 indices 1024 B, t8 records 10 x float4): no point light and
 /// no unit light (unit-light flag OFF), the same payload sizes as the terrain domain's empty grid.
 /// T8 sized for map_lights::MAX_POINTS point records + the unit record (AUTHORED host capacity).
-pub const LIGHT_GRID_BYTES: [(u32, u64); 3] = [(24, crate::map_lights::TILED_T4_BYTES), (25, crate::map_lights::TILED_T5_BYTES), (28, crate::map_lights::T8_BYTES)];
+pub const LIGHT_GRID_BYTES: [(u32, u64); 3] = [(24, crate::map_lights::TILED_T4_BYTES), (25, crate::map_lights::TILED_T5_BYTES), (28, crate::map_lights::T8_ALLOC_BYTES)];
 
 #[cfg(test)]
 #[path = "map_grass_tests.rs"]
