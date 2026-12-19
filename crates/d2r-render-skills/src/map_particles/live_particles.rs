@@ -422,24 +422,24 @@ pub(super) fn pack_empty_frame(c: &ConversionConfig) -> ParticleFrame {
     if c.default_billboard {
         sample[48 + 152..48 + 156].copy_from_slice(&1.0f32.to_le_bytes());
     }
-    let mut side: BTreeMap<&'static str, Vec<u8>> = BTreeMap::new();
+    let mut side: BTreeMap<&'static str, Arc<[u8]>> = BTreeMap::new();
     if c.screen_aligned {
-        side.insert("screen-aligned.d12", vec![0u8; 4]);
+        side.insert("screen-aligned.d12", Arc::from([0u8; 4]));
     }
     if c.plane5 {
-        side.insert("source-plane5.d12", vec![0u8; 28]);
+        side.insert("source-plane5.d12", Arc::from([0u8; 28]));
         if c.size2d {
-            side.insert(PLANE5_SIZE2D, vec![0u8; 8]);
+            side.insert(PLANE5_SIZE2D, Arc::from([0u8; 8]));
         }
     }
     if c.displacement {
-        side.insert("vertex-displacement.d12", vec![0u8; 20]);
+        side.insert("vertex-displacement.d12", Arc::from([0u8; 20]));
     }
     if c.atlas.is_some() {
-        side.insert("atlas.d12", vec![0u8; 36]);
+        side.insert("atlas.d12", Arc::from([0u8; 36]));
     }
     if c.axis_camera {
-        side.insert("axis-camera.d12", vec![0u8; 12]);
+        side.insert("axis-camera.d12", Arc::from([0u8; 12]));
     }
     ParticleFrame { sample, side }
 }
@@ -579,14 +579,14 @@ pub(super) fn pack_particle_frame(
         sample[48 + 152..48 + 156].copy_from_slice(&(fade as f32).to_le_bytes());
     }
 
-    let mut side: BTreeMap<&'static str, Vec<u8>> = BTreeMap::new();
+    let mut side: BTreeMap<&'static str, Arc<[u8]>> = BTreeMap::new();
     let angle = if c.screen_aligned || c.plane5 {
         read_f4(plan.sem[6]).map(|w| w[0]).unwrap_or(0.)
     } else {
         0.
     };
     if c.screen_aligned {
-        side.insert("screen-aligned.d12", (angle as f32).to_le_bytes().to_vec());
+        side.insert("screen-aligned.d12", Arc::from((angle as f32).to_le_bytes()));
     }
     if c.plane5 {
         let a = read_f4(plan.sem[4]).unwrap_or([0.; 4]);
@@ -1180,7 +1180,7 @@ pub enum ParticleSource {
     /// The shared immutable recorded frame.
     Recorded(usize),
     /// A live frame of this instance (`hold` = the wanted frame is not simulated yet).
-    Live { frame: ParticleFrame, hold: bool },
+    Live { frame: Arc<ParticleFrame>, hold: bool },
     /// Nothing simulated yet (seeded instance without shared prefix).
     Pending,
 }
@@ -1217,7 +1217,7 @@ mod tests {
                             assert_eq!(&old.sample[..], &sample[..], "{name} part {} frame {f} sample", rec.part);
                             assert_eq!(old.side.len(), side.len(), "{name} sidecar set");
                             for (k, b) in &side {
-                                assert_eq!(old.side.get(k), Some(b), "{name} part {} frame {f} {k}", rec.part);
+                                assert_eq!(old.side.get(k).map(|v| &v[..]), Some(&b[..]), "{name} part {} frame {f} {k}", rec.part);
                             }
                         }
                         n += 1;
@@ -1416,7 +1416,7 @@ mod tests {
             };
             let plan = RecordPackPlan::compile(&c, &layer_plan, ext.len(), false);
             let (want_sample, want_side) = convert_rows_fast(&c, &rows).unwrap();
-            let want_side_map: BTreeMap<&'static str, Vec<u8>> = want_side.into_iter().collect();
+            let want_side_map = shared_side(want_side);
             let got = pack_particle_frame(&c, &plan, &ext, None, 1, 0, false).unwrap().unwrap();
             assert_eq!(&got.sample[..], &want_sample[..], "sample mismatch mode={mode} mesh={mesh} dm={default_mesh}");
             assert_eq!(got.side, want_side_map, "side mismatch mode={mode} mesh={mesh} dm={default_mesh}");
@@ -1425,7 +1425,7 @@ mod tests {
             let (empty_sample, empty_side) = convert_rows_fast(&c, &[]).unwrap();
             let empty_got = pack_empty_frame(&c);
             assert_eq!(&empty_got.sample[..], &empty_sample[..], "empty sample mismatch");
-            assert_eq!(empty_got.side, empty_side.into_iter().collect::<BTreeMap<_, _>>(), "empty side mismatch");
+            assert_eq!(empty_got.side, shared_side(empty_side), "empty side mismatch");
         }
 
         // Disabled particle (sem2 == 0) skips frame when skip_disabled == true.

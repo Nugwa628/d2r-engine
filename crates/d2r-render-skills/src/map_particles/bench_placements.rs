@@ -288,10 +288,10 @@ mod tests {
             instance: serial,
             record,
             frame: 160,
-            data: Some(ParticleFrame {
+            data: Some(std::sync::Arc::new(ParticleFrame {
                 sample: [0; SAMPLE],
-                side: BTreeMap::from([("test", vec![1, 2])]),
-            }),
+                side: BTreeMap::from([("test", std::sync::Arc::from([1u8, 2]))]),
+            })),
         }
     }
 
@@ -402,10 +402,10 @@ mod tests {
         let row = selected(instance(7, 0.), &[draw(8, 1), a.clone(), b.clone()]);
         assert_eq!(row["payload_sha256"], base);
         assert_eq!(row["items"][0]["order"], 1);
-        a.data.as_mut().unwrap().sample[0] = 1;
+        std::sync::Arc::make_mut(a.data.as_mut().unwrap()).sample[0] = 1;
         assert_ne!(base, hash(&[a.clone(), b.clone()]));
-        a.data.as_mut().unwrap().sample[0] = 0;
-        a.data.as_mut().unwrap().side.insert("test", vec![2, 1]);
+        std::sync::Arc::make_mut(a.data.as_mut().unwrap()).sample[0] = 0;
+        std::sync::Arc::make_mut(a.data.as_mut().unwrap()).side.insert("test", std::sync::Arc::from([2u8, 1]));
         assert_ne!(base, hash(&[a.clone(), b.clone()]));
         a.data = None;
         let recorded = hash(&[a.clone(), b.clone()]);

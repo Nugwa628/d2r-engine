@@ -1286,7 +1286,7 @@ mod tests {
                 }
                 sample[304] = 1;
                 let axis: Vec<u8> = [0f32, 1., 0.].iter().flat_map(|x| x.to_le_bytes()).collect();
-                let fr = super::super::ParticleFrame { sample, side: [("axis-camera.d12", axis)].into_iter().collect() };
+                let fr = super::super::ParticleFrame { sample, side: super::super::shared_side([("axis-camera.d12", axis)]) };
                 let unit: [f32; 16] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
                 let (cb, stream) = super::super::export_frame(&e.records[sparks_at[0]], &fr, &unit, &unit, &unit).unwrap();
                 let w = |i: usize| u32::from_le_bytes(cb[512 + 4 * i..516 + 4 * i].try_into().unwrap());
@@ -1465,7 +1465,7 @@ mod tests {
         assert_eq!([w(30), w(31), w(32), w(36), w(39), w(40), w(41), w(54), w(56), w(58), w(59), w(60), w(66), w(67), w(68), w(69)], [1, 2, 2, 10, 16, 24, 26, 288, 480, 496, 28, 336, 8, 320, 312, 304]);
         // draw vertices: the original order (indices (0, 1, 2, 2, 1, 3) of node_geometry), coefficients at the
         // tangent, the quad's ratios at the colour
-        let fr = super::super::ParticleFrame { sample: [0; 308], side: [(NODES, nodes.clone())].into_iter().collect() };
+        let fr = super::super::ParticleFrame { sample: [0; 308], side: super::super::shared_side([(NODES, nodes.clone())]) };
         let vb = node_vb(&fr).unwrap();
         let x = |k: usize| f32::from_le_bytes(vb[76 * k..76 * k + 4].try_into().unwrap());
         assert_eq!([x(0), x(1), x(2), x(3)], [0.0, 5.0, 10.0, 15.0]);

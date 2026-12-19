@@ -351,7 +351,7 @@ impl MeshPart {
             )?;
             let key = (age.to_bits(), mesh);
             if let std::collections::btree_map::Entry::Vacant(entry) = poses.entry(key) {
-                entry.insert(self.mesh_vertices_at(age, mesh)?);
+                entry.insert(Arc::<[u8]>::from(self.mesh_vertices_at(age, mesh)?));
             }
             frame.side.insert(OBJFX_SIDE, poses[&key].clone());
         }
@@ -404,7 +404,7 @@ impl MeshPart {
             )?;
             let key = (age.to_bits(), mesh);
             if let std::collections::btree_map::Entry::Vacant(entry) = poses.entry(key) {
-                entry.insert(self.mesh_vertices_at(age, mesh)?);
+                entry.insert(Arc::<[u8]>::from(self.mesh_vertices_at(age, mesh)?));
             }
             frame.side.insert(OBJFX_SIDE, poses[&key].clone());
         }
@@ -536,9 +536,9 @@ mod tests {
                     .unwrap();
                 assert!(particle.init_scene_time > 0.0);
                 assert_eq!(
-                    frame.side[OBJFX_SIDE],
-                    mesh.vertices_at(inst.scene_time() - particle.init_scene_time)
-                        .unwrap()
+                    &*frame.side[OBJFX_SIDE],
+                    &mesh.vertices_at(inst.scene_time() - particle.init_scene_time)
+                        .unwrap()[..]
                 );
             }
             (vertices, frames.iter().filter(|f| enabled(f)).count())

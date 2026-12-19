@@ -174,7 +174,7 @@ impl InstanceSim {
         match newest {
             Some(n) if f >= ring.base => {
                 let at = f.min(n);
-                ring.frames[at - ring.base].iter().map(|fr| ParticleSource::Live { frame: fr.clone(), hold: at < f }).collect()
+                ring.frames[at - ring.base].iter().map(|fr| ParticleSource::Live { frame: Arc::new(fr.clone()), hold: at < f }).collect()
             }
             _ if self.shared_prefix => (0..records).map(|_| ParticleSource::Recorded(self.recorded - 1)).collect(),
             _ => (0..records).map(|_| ParticleSource::Pending).collect(),
@@ -276,12 +276,12 @@ fn pump(probe: &Path, source: &Path, work: &Path, seed: Option<&ProbeSeed>, effe
                         if shared_prefix && fno < recorded {
                             // Recorded prefix: the live original frames must reproduce it.
                             let old = rec.store.frame(fno)?;
-                            need(old.sample[..] == sample[..] && side.iter().all(|(n, b)| old.side.get(n) == Some(b)), &format!("live frame {fno} differs from the recorded original"))?;
+                            need(old.sample[..] == sample[..] && side.iter().all(|(n, b)| old.side.get(n).is_some_and(|o| o[..] == b[..])), &format!("live frame {fno} differs from the recorded original"))?;
                             continue;
                         }
                         // Live atlas tiles (seed dependent) reach the draw through a per-slot VB (particle_gpu).
                         need(rec.files.contains_key("atlas.d12") == side.iter().any(|(n, _)| *n == "atlas.d12"), "live atlas sidecar layout")?;
-                        out.push(ParticleFrame { sample: sample[..].try_into().map_err(bad)?, side: side.into_iter().collect() });
+                        out.push(ParticleFrame { sample: sample[..].try_into().map_err(bad)?, side: shared_side(side) });
                     }
                     if out.len() == effect.records.len() {
                         let mut ring = sh.ring.lock().unwrap();

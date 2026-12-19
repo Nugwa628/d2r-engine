@@ -503,7 +503,7 @@ pub(super) fn select(s: &mut ParticleStreamer, view: &M4, projection: &M4, stats
                         if let Some(rc) = rc.filter(|rc| rc.constant[r]) {
                             constant_sample(&mut fr.sample, rc.q16);
                         }
-                        out.push(ParticleDraw { instance: serial, record: r, frame, data: Some(fr) });
+                        out.push(ParticleDraw { instance: serial, record: r, frame, data: Some(Arc::new(fr)) });
                     }
                 }
                 continue;
@@ -532,7 +532,7 @@ pub(super) fn select(s: &mut ParticleStreamer, view: &M4, projection: &M4, stats
                     constant_sample(&mut fr.sample, rc.q16);
                     fr
                 }));
-                out.push(ParticleDraw { instance: serial, record: r, frame, data });
+                out.push(ParticleDraw { instance: serial, record: r, frame, data: data.map(Arc::new) });
             }
         }
     }

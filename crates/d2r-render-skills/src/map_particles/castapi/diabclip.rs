@@ -557,30 +557,47 @@ impl EffectMotion for ObjFxMotion {
     fn object_context(&self) -> bool {
         true
     }
-    fn frames(&self, t: f32, frames: &mut [super::super::ParticleFrame]) {
-        if !frames.iter().any(|f| f.sample[304..308] != [0; 4]) {
-            return;
-        }
-        let posed = self.posed_at(t);
-        for fr in frames.iter_mut().filter(|f| f.sample[304..308] != [0; 4]) {
-            fr.side.insert(OBJFX_SIDE, objfx_side(&posed, &fr.sample, self.anchor));
-        }
-    }
     fn frames_indexed(&self, t: f32, frames: &mut [(usize, super::super::ParticleFrame)]) {
         if !frames.iter().any(|(_, f)| f.sample[304..308] != [0; 4]) {
             return;
         }
         let posed = self.posed_at(t);
+        let mut sides = ObjfxSides::new(&posed, self.anchor);
         for (_, fr) in frames.iter_mut().filter(|(_, f)| f.sample[304..308] != [0; 4]) {
-            fr.side.insert(OBJFX_SIDE, objfx_side(&posed, &fr.sample, self.anchor));
+            fr.side.insert(OBJFX_SIDE, sides.side(&fr.sample));
         }
+    }
+}
+
+/// Side data of one posed frame, built once per distinct record transform and shared by the records using it.
+pub struct ObjfxSides<'a> {
+    posed: &'a [Vec<([f32; 3], [f32; 3])>],
+    anchor: [f32; 3],
+    built: Vec<([u8; 40], Arc<[u8]>)>,
+}
+impl<'a> ObjfxSides<'a> {
+    pub fn new(posed: &'a [Vec<([f32; 3], [f32; 3])>], anchor: [f32; 3]) -> Self {
+        Self { posed, anchor, built: Vec::new() }
+    }
+    /// The side data of a record with this `sample` (only its position, size and rotation matter).
+    pub fn side(&mut self, sample: &[u8]) -> Arc<[u8]> {
+        let mut key = [0u8; 40];
+        key[..12].copy_from_slice(&sample[..12]);
+        key[12..24].copy_from_slice(&sample[16..28]);
+        key[24..].copy_from_slice(&sample[32..48]);
+        if let Some((_, side)) = self.built.iter().find(|(k, _)| *k == key) {
+            return side.clone();
+        }
+        let side = objfx_side(self.posed, sample, self.anchor);
+        self.built.push((key, side.clone()));
+        side
     }
 }
 
 /// The side data of one mesh record: u32 mesh count, then per mesh u32 vertex count and per vertex position and
 /// normal (6 f32). World vertices go through the inverse of the record's own transform (sample pos 0..12, size
 /// 16..28, rotation quaternion 32..48, around the unit anchor), so the record draws them at the entity pose.
-pub fn objfx_side(posed: &[Vec<([f32; 3], [f32; 3])>], sample: &[u8], anchor: [f32; 3]) -> Vec<u8> {
+pub fn objfx_side(posed: &[Vec<([f32; 3], [f32; 3])>], sample: &[u8], anchor: [f32; 3]) -> Arc<[u8]> {
     let f = |o: usize| f32::from_le_bytes(sample[o..o + 4].try_into().unwrap());
     let pos = [f(0), f(4), f(8)];
     let size = [f(16), f(20), f(24)].map(|x| if x.abs() > 1e-6 { x } else { 1.0 });
@@ -603,7 +620,7 @@ pub fn objfx_side(posed: &[Vec<([f32; 3], [f32; 3])>], sample: &[u8], anchor: [f
             }
         }
     }
-    out
+    out.into()
 }
 
 /// The per-draw vertices of an object-effect mesh record: the shared VFX76 vertices (uvs, colours)
@@ -1172,5 +1189,48 @@ mod tests {
         let x1 = f32::from_le_bytes(p1[0..4].try_into().unwrap());
         assert!((x0 - 1.0).abs() < 1e-4, "part 0 x={x0}");
         assert!((x1 - 10.0).abs() < 1e-4, "part 1 x={x1}");
+    }
+
+    fn sample_with(pos: [f32; 3], size: [f32; 3], q: [f32; 4]) -> [u8; 308] {
+        let mut sample = [0u8; 308];
+        for (at, vals) in [(0usize, &pos[..]), (16, &size[..]), (32, &q[..])] {
+            for (k, v) in vals.iter().enumerate() {
+                sample[at + k * 4..at + k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        sample
+    }
+
+    #[test]
+    fn objfx_sides_build_once_per_record_transform_and_match_objfx_side() {
+        let posed = vec![vec![([1.0f32, 2.0, 3.0], [0.0, 1.0, 0.0]), ([4.0, 5.0, 6.0], [1.0, 0.0, 0.0])]];
+        let anchor = [0.5, 0.0, -1.0];
+        let a = sample_with([1.0, 0.0, 0.0], [1.0; 3], [0.0, 0.0, 0.0, 1.0]);
+        let mut a_other_tail = a;
+        a_other_tail[300..308].fill(9);
+        let b = sample_with([2.0, 0.0, 0.0], [1.0; 3], [0.0, 0.0, 0.0, 1.0]);
+        let mut sides = ObjfxSides::new(&posed, anchor);
+        let (first, again, tail, other) = (sides.side(&a), sides.side(&a), sides.side(&a_other_tail), sides.side(&b));
+        assert!(Arc::ptr_eq(&first, &again) && Arc::ptr_eq(&first, &tail), "one build serves every record with this transform");
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert_eq!(&*first, &*objfx_side(&posed, &a, anchor));
+        assert_eq!(&*other, &*objfx_side(&posed, &b, anchor));
+        assert_ne!(&*first, &*other);
+    }
+
+    #[test]
+    fn objfx_vb_reads_the_shared_side_like_the_owned_one() {
+        let posed = vec![vec![([1.0f32, 2.0, 3.0], [0.0, 1.0, 0.0]), ([4.0, 5.0, 6.0], [1.0, 0.0, 0.0])]];
+        let sample = sample_with([0.0; 3], [1.0; 3], [0.0, 0.0, 0.0, 1.0]);
+        let mut sides = ObjfxSides::new(&posed, [0.0; 3]);
+        let side = sides.side(&sample);
+        let mut fr = super::super::super::ParticleFrame { sample, side: std::collections::BTreeMap::new() };
+        fr.side.insert(OBJFX_SIDE, side.clone());
+        let shared = vec![0u8; 2 * 76];
+        let direct = objfx_vb(&fr, &shared).unwrap();
+        let cloned = objfx_vb(&fr.clone(), &shared).unwrap();
+        assert_eq!(direct, cloned);
+        assert!(Arc::ptr_eq(&fr.clone().side[OBJFX_SIDE], &side), "cloning a frame shares its side data");
+        assert_eq!(f32::from_le_bytes(direct[0..4].try_into().unwrap()), 1.0);
     }
 }

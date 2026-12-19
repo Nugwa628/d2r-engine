@@ -3036,7 +3036,7 @@ impl MapParticlesGpu {
             st.lit_draws += 1;
         }
         let baked = streamer.catalogue.effects[&inst.key].atlas_tiles[d.record];
-        let mut custom_vb: Option<Vec<u8>> = d.data.as_ref().and_then(super::enchant::node_vb);
+        let mut custom_vb: Option<Vec<u8>> = d.data.as_deref().and_then(super::enchant::node_vb);
         if custom_vb.is_none() {
             custom_vb = d.data.as_ref().and_then(|fr| super::castapi::diabclip::objfx_vb_part(fr, &streamer.catalogue.effects[&inst.key].geometry[d.record].0, Some(rec.part as usize)));
         }

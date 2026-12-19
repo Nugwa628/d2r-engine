@@ -371,7 +371,7 @@ fn ash_projected_sizes_at_the_gameplay_camera() {
         for d in s.select(now, &view, &projection, &mut st).into_iter().filter(|d| d.instance == sr) {
             let rec = &effect.records[d.record];
             let fr = match &d.data {
-                Some(fr) => fr.clone(),
+                Some(fr) => fr.as_ref().clone(),
                 None => rec.store.frame(d.frame).unwrap(),
             };
             if fr.sample[304..308] == [0; 4] {
@@ -388,7 +388,7 @@ fn ash_projected_sizes_at_the_gameplay_camera() {
             let is_capsule = mode == Some(4);
             if is_capsule {
                 let axis = fr.side.get("axis-camera.d12").expect("mode 4 ash frame requires Axis0");
-                assert_eq!(&stream[..12], axis.as_slice(), "capsule Axis0 record {} frame {f}", d.record);
+                assert_eq!(&stream[..12], &axis[..], "capsule Axis0 record {} frame {f}", d.record);
             }
             kinds[d.record] = match (is_capsule, mode, fr.side.contains_key("screen-aligned.d12")) {
                 (true, _, _) => "capsule (mode 4)",

@@ -1014,32 +1014,6 @@ impl crate::map_particles::castapi::EffectMotion for ActorAmbientFxFollow {
     fn tick_cull_safe(&self) -> bool {
         true
     }
-    fn frames(&self, _t: f32, frames: &mut [crate::map_particles::ParticleFrame]) {
-        self.attach_meshes(frames.iter_mut().enumerate());
-    }
-    fn frames_indexed(&self, _t: f32, frames: &mut [(usize, crate::map_particles::ParticleFrame)]) {
-        self.attach_meshes(frames.iter_mut().map(|(record, frame)| (*record, frame)));
-    }
-}
-
-impl ActorAmbientFxFollow {
-    fn attach_meshes<'a>(&self, frames: impl Iterator<Item = (usize, &'a mut crate::map_particles::ParticleFrame)>) {
-        if !self.object_context || !self.mesh_records.iter().any(|&b| b) {
-            return;
-        }
-        let Some(posed) = self.now().2 else { return };
-        if posed.is_empty() {
-            return;
-        }
-        for (idx, fr) in frames {
-            if self.mesh_records.get(idx).copied().unwrap_or(false) && fr.sample[304..308] != [0; 4] {
-                fr.side.insert(
-                    crate::map_particles::castapi::diabclip::OBJFX_SIDE,
-                    crate::map_particles::castapi::diabclip::objfx_side(&posed, &fr.sample, self.anchor),
-                );
-            }
-        }
-    }
     fn frames_indexed(&self, _t: f32, frames: &mut [(usize, crate::map_particles::ParticleFrame)]) {
         if !self.object_context || !self.mesh_records.iter().any(|&b| b) {
             return;
@@ -1048,12 +1022,10 @@ impl ActorAmbientFxFollow {
         if posed.is_empty() {
             return;
         }
+        let mut sides = crate::map_particles::castapi::diabclip::ObjfxSides::new(&posed, self.anchor);
         for (idx, fr) in frames.iter_mut() {
             if self.mesh_records.get(*idx).copied().unwrap_or(false) && fr.sample[304..308] != [0; 4] {
-                fr.side.insert(
-                    crate::map_particles::castapi::diabclip::OBJFX_SIDE,
-                    crate::map_particles::castapi::diabclip::objfx_side(&posed, &fr.sample, self.anchor),
-                );
+                fr.side.insert(crate::map_particles::castapi::diabclip::OBJFX_SIDE, sides.side(&fr.sample));
             }
         }
     }

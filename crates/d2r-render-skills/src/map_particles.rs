@@ -291,7 +291,11 @@ impl LazySamples {
 #[derive(Clone, Debug)]
 pub struct ParticleFrame {
     pub sample: [u8; SAMPLE],
-    pub side: BTreeMap<&'static str, Vec<u8>>,
+    pub side: BTreeMap<&'static str, Arc<[u8]>>,
+}
+/// Owned sidecar payloads as the shared payloads a [`ParticleFrame`] holds.
+pub(crate) fn shared_side(side: impl IntoIterator<Item = (&'static str, Vec<u8>)>) -> BTreeMap<&'static str, Arc<[u8]>> {
+    side.into_iter().map(|(name, bytes)| (name, Arc::from(bytes))).collect()
 }
 impl ParticleFrameStore {
     pub fn frames(&self) -> usize {
@@ -308,7 +312,7 @@ impl ParticleFrameStore {
         let mut side = BTreeMap::new();
         for (name, _, stride) in PER_FRAME {
             if let Some((b, header)) = self.sidecars.get(name) {
-                side.insert(name, b[*header..].get(f * stride..(f + 1) * stride).ok_or_else(|| bad("sidecar frame"))?.to_vec());
+                side.insert(name, Arc::from(b[*header..].get(f * stride..(f + 1) * stride).ok_or_else(|| bad("sidecar frame"))?));
             }
         }
         Ok(ParticleFrame { sample, side })
@@ -1379,7 +1383,7 @@ pub struct ParticleDraw {
     /// Simulation frame (recorded frame when `data` is None).
     pub frame: usize,
     /// Live per-instance frame past the shared recorded prefix.
-    pub data: Option<ParticleFrame>,
+    pub data: Option<Arc<ParticleFrame>>,
 }
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct ParticleFrameStats {
@@ -1751,7 +1755,7 @@ impl ParticleStreamer {
                 stats.visible_instances += 1;
                 for (r, frame) in recs {
                     stats.live_draws += 1;
-                    out.push(ParticleDraw { instance: serial, record: r, frame: f, data: Some(frame) });
+                    out.push(ParticleDraw { instance: serial, record: r, frame: f, data: Some(Arc::new(frame)) });
                 }
             }
         }
@@ -1777,7 +1781,7 @@ impl ParticleStreamer {
                 stats.visible_instances += 1;
                 for (r, frame) in recs {
                     stats.live_draws += 1;
-                    out.push(ParticleDraw { instance: serial, record: r, frame: f, data: Some(frame) });
+                    out.push(ParticleDraw { instance: serial, record: r, frame: f, data: Some(Arc::new(frame)) });
                 }
             }
         }
@@ -2283,7 +2287,7 @@ mod normal_bend_tests {
         let mut sample = [0u8; SAMPLE];
         sample[304..308].copy_from_slice(&1u32.to_le_bytes());
         let mut side = BTreeMap::new();
-        side.insert(enchant::NODES, vec![0u8; 512 + 4 * 20 + 16]);
+        side.insert(enchant::NODES, Arc::from(vec![0u8; 512 + 4 * 20 + 16]));
         let fr = ParticleFrame { sample, side };
         let id: M4 = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
         let (cb, _) = export_frame_at(&rec, &fr, &id, &id, &id, [1920, 1080]).unwrap();

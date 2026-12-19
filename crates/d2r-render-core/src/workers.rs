@@ -308,6 +308,35 @@ fn steal_in(p: &Pool, n: usize, work: &(dyn Fn() + Sync)) -> Steal {
     out
 }
 
+/// Shares `items` out through [`steal`]: every element is handed to `work` exactly once, claimed through one atomic
+/// cursor by whichever participant is free, and mutated in place; no lock or allocation is involved.
+pub fn steal_each<C: Send>(n: usize, items: &mut [C], work: &(dyn Fn(&mut C) + Sync)) -> Steal {
+    struct Base<C>(*mut C);
+    // SAFETY: the pointer is only dereferenced through `claim`, which hands each index to one thread.
+    unsafe impl<C: Send> Sync for Base<C> {}
+    impl<C> Base<C> {
+        /// SAFETY: `i` is in bounds and claimed by exactly one caller while the slice borrow lives.
+        unsafe fn claim(&self, i: usize) -> &mut C {
+            unsafe { &mut *self.0.add(i) }
+        }
+    }
+    let len = items.len();
+    if len == 0 {
+        return Steal::default();
+    }
+    let base = Base(items.as_mut_ptr());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    steal(n, &|| loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        if i >= len {
+            break;
+        }
+        // SAFETY: `fetch_add` yields each index below `len` once, so no two threads hold the same element, and
+        // `steal` returns only after every participant has left this closure, inside the `items` borrow.
+        work(unsafe { base.claim(i) });
+    })
+}
+
 /// draws cut 10 (ORDER 17:45, stage_units): `work` posted to up to `n` pool threads now and joined later
 /// with [`Posted::join`], so the caller does other work in between. `work` claims its own items and
 /// owns its data (`'static`). At the join the caller runs `work` too (the items nobody claimed yet), the jobs
@@ -585,6 +614,40 @@ mod tests {
         let again = AtomicU64::new(0);
         assert!(!broadcast(3, &|_| { again.fetch_add(1, Ordering::Relaxed); }).panicked);
         assert_eq!(again.load(Ordering::Relaxed), 3);
+    }
+    /// Every element is claimed once and mutated in place, whatever the participant count and pool state.
+    #[test]
+    fn steal_each_visits_every_element_once() {
+        for n in [1usize, 2, 8] {
+            for len in [0usize, 1, 5, 300] {
+                let mut items: Vec<(usize, u32)> = (0..len).map(|i| (i, 0)).collect();
+                let r = steal_each(n, &mut items, &|c| c.1 += 1 + c.0 as u32);
+                assert!(!r.panicked);
+                assert!(items.iter().all(|&(i, v)| v == 1 + i as u32), "n {n} len {len}");
+            }
+        }
+    }
+    /// A batch opened inside a claimed element runs inline on that participant and still visits everything.
+    #[test]
+    fn steal_each_nested_runs_inline() {
+        let mut outer: Vec<Vec<u8>> = (0..16).map(|_| vec![0u8; 10]).collect();
+        steal_each(4, &mut outer, &|inner| {
+            steal_each(4, inner, &|b| *b += 1);
+        });
+        assert!(outer.iter().all(|v| v.iter().all(|&b| b == 1)));
+    }
+    /// A panicking element is reported, not unwound through the caller.
+    #[test]
+    fn steal_each_reports_a_panicking_element() {
+        let mut items = vec![0u8; 8];
+        let hit = AtomicU64::new(0);
+        let r = steal_each(1, &mut items, &|_| {
+            if hit.fetch_add(1, Ordering::Relaxed) == 3 {
+                panic!("element 3");
+            }
+        });
+        assert!(r.panicked);
+        assert_eq!(hit.load(Ordering::Relaxed), 4);
     }
     /// A nested broadcast runs inline instead of deadlocking.
     #[test]

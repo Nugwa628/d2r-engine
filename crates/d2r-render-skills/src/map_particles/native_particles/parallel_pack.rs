@@ -129,7 +129,7 @@ impl NativeEffect {
                             continue;
                         }
                         need(has_atlas_file == side.iter().any(|(n, _)| *n == "atlas.d12"), "live atlas sidecar layout")?;
-                        chunk_out.push((r, slot_idx, ParticleFrame { sample: sample[..].try_into().map_err(bad)?, side: side.into_iter().collect() }));
+                        chunk_out.push((r, slot_idx, ParticleFrame { sample: sample[..].try_into().map_err(bad)?, side: shared_side(side) }));
                     }
                 }
                 Ok(chunk_out)
@@ -155,7 +155,7 @@ impl NativeEffect {
                     live_particles::pack_empty_frame(c)
                 } else {
                     let (sample, side) = convert_rows(c, &[])?;
-                    ParticleFrame { sample: sample[..].try_into().map_err(bad)?, side: side.into_iter().collect() }
+                    ParticleFrame { sample: sample[..].try_into().map_err(bad)?, side: shared_side(side) }
                 }
             }
         };
@@ -233,7 +233,7 @@ mod tests {
                     None => convert_rows(c, &[])?,
                 };
                 need(rec.files.contains_key("atlas.d12") == side.iter().any(|(n, _)| *n == "atlas.d12"), "live atlas sidecar layout")?;
-                out.push(ParticleFrame { sample: sample[..].try_into().map_err(bad)?, side: side.into_iter().collect() });
+                out.push(ParticleFrame { sample: sample[..].try_into().map_err(bad)?, side: shared_side(side) });
             }
             Ok(out)
         }
