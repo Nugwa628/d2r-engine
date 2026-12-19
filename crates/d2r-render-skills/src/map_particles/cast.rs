@@ -6466,7 +6466,7 @@ pub(super) fn select(s: &mut ParticleStreamer, now: f64, view: &M4, projection: 
             stats.visible_instances += 1;
             for (r, frame) in recs {
                 stats.live_draws += 1;
-                out.push(ParticleDraw { instance: serial, record: r, frame: f, data: Some(Arc::new(frame)) });
+                out.push(ParticleDraw { instance: serial, record: r, frame: f, data: Some(frame) });
             }
         }
     }

@@ -287,15 +287,140 @@ impl LazySamples {
         self.cell.get().is_some()
     }
 }
+/// Refcounted sidecar bytes so cloning a [`ParticleFrame`] shares its payload.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SharedBytes(Arc<[u8]>);
+impl SharedBytes {
+    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+        Arc::ptr_eq(&a.0, &b.0)
+    }
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+impl std::ops::Deref for SharedBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+impl std::borrow::Borrow<[u8]> for SharedBytes {
+    fn borrow(&self) -> &[u8] {
+        &self.0
+    }
+}
+impl From<Arc<[u8]>> for SharedBytes {
+    fn from(bytes: Arc<[u8]>) -> Self {
+        Self(bytes)
+    }
+}
+impl From<Vec<u8>> for SharedBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(Arc::from(bytes))
+    }
+}
+impl From<&[u8]> for SharedBytes {
+    fn from(bytes: &[u8]) -> Self {
+        Self(Arc::from(bytes))
+    }
+}
+impl From<Box<[u8]>> for SharedBytes {
+    fn from(bytes: Box<[u8]>) -> Self {
+        Self(Arc::from(bytes))
+    }
+}
+impl<const N: usize> From<[u8; N]> for SharedBytes {
+    fn from(bytes: [u8; N]) -> Self {
+        Self(Arc::from(bytes))
+    }
+}
+impl FromIterator<u8> for SharedBytes {
+    fn from_iter<T: IntoIterator<Item = u8>>(iter: T) -> Self {
+        Self(Arc::from_iter(iter))
+    }
+}
+impl PartialEq<[u8]> for SharedBytes {
+    fn eq(&self, other: &[u8]) -> bool {
+        &*self.0 == other
+    }
+}
+impl PartialEq<&[u8]> for SharedBytes {
+    fn eq(&self, other: &&[u8]) -> bool {
+        &*self.0 == *other
+    }
+}
+impl PartialEq<Vec<u8>> for SharedBytes {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        &*self.0 == other.as_slice()
+    }
+}
+impl<const N: usize> PartialEq<[u8; N]> for SharedBytes {
+    fn eq(&self, other: &[u8; N]) -> bool {
+        &*self.0 == other.as_slice()
+    }
+}
+pub struct SharedBytesIter {
+    bytes: Arc<[u8]>,
+    index: usize,
+    end: usize,
+}
+impl Iterator for SharedBytesIter {
+    type Item = u8;
+    fn next(&mut self) -> Option<u8> {
+        if self.index < self.end {
+            let b = self.bytes[self.index];
+            self.index += 1;
+            Some(b)
+        } else {
+            None
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.end - self.index;
+        (rem, Some(rem))
+    }
+}
+impl DoubleEndedIterator for SharedBytesIter {
+    fn next_back(&mut self) -> Option<u8> {
+        if self.index < self.end {
+            self.end -= 1;
+            Some(self.bytes[self.end])
+        } else {
+            None
+        }
+    }
+}
+impl ExactSizeIterator for SharedBytesIter {}
+impl std::iter::FusedIterator for SharedBytesIter {}
+impl IntoIterator for SharedBytes {
+    type Item = u8;
+    type IntoIter = SharedBytesIter;
+    fn into_iter(self) -> Self::IntoIter {
+        let end = self.0.len();
+        SharedBytesIter { bytes: self.0, index: 0, end }
+    }
+}
+impl<'a> IntoIterator for &'a SharedBytes {
+    type Item = &'a u8;
+    type IntoIter = std::slice::Iter<'a, u8>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
 /// One frame of a record, copied out of the store (or produced live).
 #[derive(Clone, Debug)]
 pub struct ParticleFrame {
     pub sample: [u8; SAMPLE],
-    pub side: BTreeMap<&'static str, Arc<[u8]>>,
+    pub side: BTreeMap<&'static str, SharedBytes>,
 }
 /// Owned sidecar payloads as the shared payloads a [`ParticleFrame`] holds.
-pub(crate) fn shared_side(side: impl IntoIterator<Item = (&'static str, Vec<u8>)>) -> BTreeMap<&'static str, Arc<[u8]>> {
-    side.into_iter().map(|(name, bytes)| (name, Arc::from(bytes))).collect()
+pub(crate) fn shared_side(side: impl IntoIterator<Item = (&'static str, Vec<u8>)>) -> BTreeMap<&'static str, SharedBytes> {
+    side.into_iter().map(|(name, bytes)| (name, SharedBytes::from(bytes))).collect()
 }
 impl ParticleFrameStore {
     pub fn frames(&self) -> usize {
@@ -312,7 +437,7 @@ impl ParticleFrameStore {
         let mut side = BTreeMap::new();
         for (name, _, stride) in PER_FRAME {
             if let Some((b, header)) = self.sidecars.get(name) {
-                side.insert(name, Arc::from(b[*header..].get(f * stride..(f + 1) * stride).ok_or_else(|| bad("sidecar frame"))?));
+                side.insert(name, SharedBytes::from(b[*header..].get(f * stride..(f + 1) * stride).ok_or_else(|| bad("sidecar frame"))?));
             }
         }
         Ok(ParticleFrame { sample, side })
@@ -1383,7 +1508,7 @@ pub struct ParticleDraw {
     /// Simulation frame (recorded frame when `data` is None).
     pub frame: usize,
     /// Live per-instance frame past the shared recorded prefix.
-    pub data: Option<Arc<ParticleFrame>>,
+    pub data: Option<ParticleFrame>,
 }
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct ParticleFrameStats {
@@ -1755,7 +1880,7 @@ impl ParticleStreamer {
                 stats.visible_instances += 1;
                 for (r, frame) in recs {
                     stats.live_draws += 1;
-                    out.push(ParticleDraw { instance: serial, record: r, frame: f, data: Some(Arc::new(frame)) });
+                    out.push(ParticleDraw { instance: serial, record: r, frame: f, data: Some(frame) });
                 }
             }
         }
@@ -1781,7 +1906,7 @@ impl ParticleStreamer {
                 stats.visible_instances += 1;
                 for (r, frame) in recs {
                     stats.live_draws += 1;
-                    out.push(ParticleDraw { instance: serial, record: r, frame: f, data: Some(Arc::new(frame)) });
+                    out.push(ParticleDraw { instance: serial, record: r, frame: f, data: Some(frame) });
                 }
             }
         }
@@ -2288,7 +2413,7 @@ mod normal_bend_tests {
         let mut sample = [0u8; SAMPLE];
         sample[304..308].copy_from_slice(&1u32.to_le_bytes());
         let mut side = BTreeMap::new();
-        side.insert(enchant::NODES, Arc::from(vec![0u8; 512 + 4 * 20 + 16]));
+        side.insert(enchant::NODES, SharedBytes::from(vec![0u8; 512 + 4 * 20 + 16]));
         let fr = ParticleFrame { sample, side };
         let id: M4 = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
         let (cb, _) = export_frame_at(&rec, &fr, &id, &id, &id, [1920, 1080]).unwrap();
@@ -2367,6 +2492,23 @@ mod normal_bend_tests {
         ] {
             assert_eq!(persp.contains_aabb(&box_i), corners_visible(&box_i), "{box_i:?}");
         }
+    }
+
+    #[test]
+    fn shared_bytes_shares_payload_and_iterates_bytes() {
+        let collected: SharedBytes = [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let cloned = collected.clone();
+        assert!(SharedBytes::ptr_eq(&collected, &cloned));
+        assert_eq!(collected.len(), 8);
+        assert_eq!(collected.as_slice(), &*cloned);
+        assert_eq!(collected, vec![0, 0, 128, 63, 0, 0, 0, 64]);
+        let mut iter = cloned.into_iter();
+        assert_eq!(iter.len(), 8);
+        assert_eq!(iter.next(), Some(0));
+        assert_eq!(iter.next_back(), Some(64));
+        let mut out = Vec::new();
+        out.extend(collected);
+        assert_eq!(out, [0, 0, 128, 63, 0, 0, 0, 64]);
     }
 }
 

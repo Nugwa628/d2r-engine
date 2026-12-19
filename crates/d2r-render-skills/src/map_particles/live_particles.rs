@@ -422,24 +422,24 @@ pub(super) fn pack_empty_frame(c: &ConversionConfig) -> ParticleFrame {
     if c.default_billboard {
         sample[48 + 152..48 + 156].copy_from_slice(&1.0f32.to_le_bytes());
     }
-    let mut side: BTreeMap<&'static str, Arc<[u8]>> = BTreeMap::new();
+    let mut side: BTreeMap<&'static str, SharedBytes> = BTreeMap::new();
     if c.screen_aligned {
-        side.insert("screen-aligned.d12", Arc::from([0u8; 4]));
+        side.insert("screen-aligned.d12", SharedBytes::from([0u8; 4]));
     }
     if c.plane5 {
-        side.insert("source-plane5.d12", Arc::from([0u8; 28]));
+        side.insert("source-plane5.d12", SharedBytes::from([0u8; 28]));
         if c.size2d {
-            side.insert(PLANE5_SIZE2D, Arc::from([0u8; 8]));
+            side.insert(PLANE5_SIZE2D, SharedBytes::from([0u8; 8]));
         }
     }
     if c.displacement {
-        side.insert("vertex-displacement.d12", Arc::from([0u8; 20]));
+        side.insert("vertex-displacement.d12", SharedBytes::from([0u8; 20]));
     }
     if c.atlas.is_some() {
-        side.insert("atlas.d12", Arc::from([0u8; 36]));
+        side.insert("atlas.d12", SharedBytes::from([0u8; 36]));
     }
     if c.axis_camera {
-        side.insert("axis-camera.d12", Arc::from([0u8; 12]));
+        side.insert("axis-camera.d12", SharedBytes::from([0u8; 12]));
     }
     ParticleFrame { sample, side }
 }
@@ -579,14 +579,14 @@ pub(super) fn pack_particle_frame(
         sample[48 + 152..48 + 156].copy_from_slice(&(fade as f32).to_le_bytes());
     }
 
-    let mut side: BTreeMap<&'static str, Arc<[u8]>> = BTreeMap::new();
+    let mut side: BTreeMap<&'static str, SharedBytes> = BTreeMap::new();
     let angle = if c.screen_aligned || c.plane5 {
         read_f4(plan.sem[6]).map(|w| w[0]).unwrap_or(0.)
     } else {
         0.
     };
     if c.screen_aligned {
-        side.insert("screen-aligned.d12", Arc::from((angle as f32).to_le_bytes()));
+        side.insert("screen-aligned.d12", SharedBytes::from((angle as f32).to_le_bytes()));
     }
     if c.plane5 {
         let a = read_f4(plan.sem[4]).unwrap_or([0.; 4]);
@@ -1180,7 +1180,7 @@ pub enum ParticleSource {
     /// The shared immutable recorded frame.
     Recorded(usize),
     /// A live frame of this instance (`hold` = the wanted frame is not simulated yet).
-    Live { frame: Arc<ParticleFrame>, hold: bool },
+    Live { frame: ParticleFrame, hold: bool },
     /// Nothing simulated yet (seeded instance without shared prefix).
     Pending,
 }

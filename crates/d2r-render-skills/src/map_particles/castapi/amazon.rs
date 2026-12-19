@@ -1779,7 +1779,7 @@ mod tests {
             }
             let draws: Vec<ParticleDraw> = frames
                 .into_iter()
-                .map(|(r, data)| ParticleDraw { instance: serial, record: r, frame: 0, data: Some(Arc::new(data)) })
+                .map(|(r, data)| ParticleDraw { instance: serial, record: r, frame: 0, data: Some(data) })
                 .collect();
 
             let mut stats = ParticleGpuStats::default();

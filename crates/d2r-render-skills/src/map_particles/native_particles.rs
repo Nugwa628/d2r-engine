@@ -700,7 +700,7 @@ pub struct NativeSim {
     /// ([`object_view`]) instead of the probe camera.
     game_view: bool,
     /// Packaged frames of simulation frame `inst.frame - 1`: `(template_or_record_index, ParticleFrame)`.
-    current: Option<Vec<(usize, Arc<ParticleFrame>)>>,
+    current: Option<Vec<(usize, ParticleFrame)>>,
     /// Effect-space camera eye baked into `current` for view-aligned (mode 0) ribbons.
     last_ribbon_camera: Option<[f32; 3]>,
     pub tick_ms: f64,
@@ -710,10 +710,6 @@ pub struct NativeSim {
     culled: bool,
     frame_offset: usize,
     active_light_range: f32,
-}
-/// Packaged frames as the shared frames a same-tick reuse hands to every draw of the instance.
-fn share_frames(frames: Vec<(usize, ParticleFrame)>) -> Vec<(usize, Arc<ParticleFrame>)> {
-    frames.into_iter().map(|(r, frame)| (r, Arc::new(frame))).collect()
 }
 /// The host view (row vectors, renderer world) as the `view.*` input of an effect placed at `world`.
 /// Map renderer view looks along +Z (LH), while PopcornFX `ViewInput::camera()` reads forward
@@ -1421,7 +1417,7 @@ impl NativeSet {
                     match res {
                         Ok(fr) => {
                             sim.last_ribbon_camera = Some(sim.inst.view_camera());
-                            sim.current = Some(share_frames(fr));
+                            sim.current = Some(fr);
                         }
                         Err(e) => failed.push((*serial, e.to_string())),
                     }
@@ -1439,7 +1435,7 @@ impl NativeSet {
             match res {
                 Ok(fr) => {
                     sim.last_ribbon_camera = Some(sim.inst.view_camera());
-                    sim.current = Some(share_frames(fr));
+                    sim.current = Some(fr);
                 }
                 Err(e) => errors.lock().unwrap_or_else(|p| p.into_inner()).push((serial, e.to_string())),
             }
@@ -1521,7 +1517,7 @@ impl NativeSet {
                 match res {
                     Ok(fr) => {
                         sim.last_ribbon_camera = Some(sim.inst.view_camera());
-                        sim.current = Some(share_frames(fr));
+                        sim.current = Some(fr);
                     }
                     Err(e) => {
                         failed.push((serial, e.to_string()));
@@ -1550,7 +1546,7 @@ impl NativeSet {
                     plane_lit::diag(key, *r, "select", || format!("live alive {:?} hold {hold} f {f}", &frame.sample[304..308]));
                     if frame.sample[304..308] != [0; 4] {
                         stats.live_draws += 1;
-                        out.push(ParticleDraw { instance: serial, record: *r, frame: f, data: Some(Arc::clone(frame)) });
+                        out.push(ParticleDraw { instance: serial, record: *r, frame: f, data: Some(frame.clone()) });
                     }
                 }
             } else {
@@ -1603,7 +1599,7 @@ impl NativeSet {
             match res {
                 Ok(fr) => {
                     sim.last_ribbon_camera = Some(sim.inst.view_camera());
-                    sim.current = Some(share_frames(fr));
+                    sim.current = Some(fr);
                 }
                 Err(e) => err = Some(e.to_string()),
             }
@@ -2096,14 +2092,14 @@ mod tests {
         sim
     }
 
-    fn frame_with(alive: bool, tag: u8) -> Arc<ParticleFrame> {
+    fn frame_with(alive: bool, tag: u8) -> ParticleFrame {
         let mut sample = [tag; SAMPLE];
         sample[304..308].fill(u8::from(alive));
-        Arc::new(ParticleFrame { sample, side: BTreeMap::from([("tag.d12", Arc::from([tag; 3]))]) })
+        ParticleFrame { sample, side: BTreeMap::from([("tag.d12", SharedBytes::from([tag; 3]))]) }
     }
 
     #[test]
-    fn same_tick_reuse_hands_every_draw_the_same_shared_frame() {
+    fn same_tick_reuse_hands_every_draw_the_same_shared_sidecars() {
         let (alive, dead) = (frame_with(true, 7), frame_with(false, 9));
         let mut set = bare_set();
         let mut sim = ticked_sim();
@@ -2121,7 +2117,7 @@ mod tests {
         assert_eq!(draws.len(), 6);
         for d in &draws {
             let shared = d.data.as_ref().unwrap();
-            assert!(Arc::ptr_eq(shared, &alive), "reuse must not clone the frame");
+            assert!(SharedBytes::ptr_eq(&shared.side["tag.d12"], &alive.side["tag.d12"]), "reuse must share sidecar bytes");
             assert_eq!(shared.sample, alive.sample);
             assert_eq!(shared.side, alive.side);
         }
@@ -2141,7 +2137,7 @@ mod tests {
         assert!(!set.same_tick_reuse);
         assert!(set.sims[&1].current.is_none());
         assert_eq!(draws.len(), 1);
-        assert!(Arc::ptr_eq(draws[0].data.as_ref().unwrap(), &alive));
+        assert!(SharedBytes::ptr_eq(&draws[0].data.as_ref().unwrap().side["tag.d12"], &alive.side["tag.d12"]));
     }
 
     #[test]

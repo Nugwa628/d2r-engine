@@ -372,7 +372,7 @@ mod tests {
 
         let mut target = ParticleFrame {
             sample: std::array::from_fn(|_| 0x2a),
-            side: [("screen-aligned.d12", std::sync::Arc::<[u8]>::from([7u8; 4]))].into_iter().collect(),
+            side: [("screen-aligned.d12", vec![7; 4].into())].into_iter().collect(),
         };
         let position = |frame: &ParticleFrame| std::array::from_fn::<_, 3, _>(|axis| {
             let at = axis * 4;
@@ -395,7 +395,7 @@ mod tests {
         for (i, word) in nodes.chunks_exact_mut(4).enumerate() {
             word.copy_from_slice(&(i as f32).to_le_bytes());
         }
-        let mut frame = ParticleFrame { sample: [0; 308], side: [(key, std::sync::Arc::<[u8]>::from(nodes.clone()))].into_iter().collect() };
+        let mut frame = ParticleFrame { sample: [0; 308], side: [(key, nodes.clone().into())].into_iter().collect() };
         let delta = [0.25, -0.5, 0.125];
         translate_draw_position(&mut frame, delta);
         let moved = &frame.side[key];
@@ -407,9 +407,9 @@ mod tests {
             assert_eq!(word(moved, i), expected, "node word {i}");
         }
         // A side entry of another length is not a node segment and stays as it was.
-        let mut other = ParticleFrame { sample: [0; 308], side: [(key, std::sync::Arc::<[u8]>::from([1u8; 64]))].into_iter().collect() };
+        let mut other = ParticleFrame { sample: [0; 308], side: [(key, vec![1; 64].into())].into_iter().collect() };
         translate_draw_position(&mut other, delta);
-        assert_eq!(&*other.side[key], &[1u8; 64][..]);
+        assert_eq!(other.side[key], vec![1; 64]);
 
         assert!(lights_follow_owner(102, HOLY_FIRE, &[4]));
         assert!(!lights_follow_owner(102, HOLY_FIRE, &[4, 15]));

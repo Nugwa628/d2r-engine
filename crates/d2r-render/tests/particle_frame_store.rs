@@ -101,7 +101,7 @@ fn check_frames(k: &str, r: &mp::ParticleRecord) {
         assert_eq!(fr.side.len(), names.len());
         for (name, header, stride) in mp::PER_FRAME {
             if let Some(d) = r.files.get(name) {
-                assert_eq!(&fr.side[name][..], &d[header + f * stride..header + (f + 1) * stride], "{k} part {} frame {f} {name}", r.part);
+                assert_eq!(fr.side[name], d[header + f * stride..header + (f + 1) * stride], "{k} part {} frame {f} {name}", r.part);
             }
         }
     }

@@ -179,7 +179,7 @@ fn check_gpu_records(host: &mut FrontendScene) -> Result<(), String> {
                 return Err(format!("attachment {serial} outside the selected view"));
             }
             draws.extend(records.into_iter().map(|(record, data)| crate::map_particles::ParticleDraw {
-                instance: serial, record, frame: cast.report.live_ticks, data: Some(std::sync::Arc::new(data)),
+                instance: serial, record, frame: cast.report.live_ticks, data: Some(data),
             }));
         }
         let name = cast.report.program.clone();

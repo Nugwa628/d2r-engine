@@ -573,14 +573,14 @@ impl EffectMotion for ObjFxMotion {
 pub struct ObjfxSides<'a> {
     posed: &'a [Vec<([f32; 3], [f32; 3])>],
     anchor: [f32; 3],
-    built: Vec<([u8; 40], Arc<[u8]>)>,
+    built: Vec<([u8; 40], super::super::SharedBytes)>,
 }
 impl<'a> ObjfxSides<'a> {
     pub fn new(posed: &'a [Vec<([f32; 3], [f32; 3])>], anchor: [f32; 3]) -> Self {
         Self { posed, anchor, built: Vec::new() }
     }
     /// The side data of a record with this `sample` (only its position, size and rotation matter).
-    pub fn side(&mut self, sample: &[u8]) -> Arc<[u8]> {
+    pub fn side(&mut self, sample: &[u8]) -> super::super::SharedBytes {
         let mut key = [0u8; 40];
         key[..12].copy_from_slice(&sample[..12]);
         key[12..24].copy_from_slice(&sample[16..28]);
@@ -597,7 +597,7 @@ impl<'a> ObjfxSides<'a> {
 /// The side data of one mesh record: u32 mesh count, then per mesh u32 vertex count and per vertex position and
 /// normal (6 f32). World vertices go through the inverse of the record's own transform (sample pos 0..12, size
 /// 16..28, rotation quaternion 32..48, around the unit anchor), so the record draws them at the entity pose.
-pub fn objfx_side(posed: &[Vec<([f32; 3], [f32; 3])>], sample: &[u8], anchor: [f32; 3]) -> Arc<[u8]> {
+pub fn objfx_side(posed: &[Vec<([f32; 3], [f32; 3])>], sample: &[u8], anchor: [f32; 3]) -> super::super::SharedBytes {
     let f = |o: usize| f32::from_le_bytes(sample[o..o + 4].try_into().unwrap());
     let pos = [f(0), f(4), f(8)];
     let size = [f(16), f(20), f(24)].map(|x| if x.abs() > 1e-6 { x } else { 1.0 });
@@ -1211,11 +1211,11 @@ mod tests {
         let b = sample_with([2.0, 0.0, 0.0], [1.0; 3], [0.0, 0.0, 0.0, 1.0]);
         let mut sides = ObjfxSides::new(&posed, anchor);
         let (first, again, tail, other) = (sides.side(&a), sides.side(&a), sides.side(&a_other_tail), sides.side(&b));
-        assert!(Arc::ptr_eq(&first, &again) && Arc::ptr_eq(&first, &tail), "one build serves every record with this transform");
-        assert!(!Arc::ptr_eq(&first, &other));
-        assert_eq!(&*first, &*objfx_side(&posed, &a, anchor));
-        assert_eq!(&*other, &*objfx_side(&posed, &b, anchor));
-        assert_ne!(&*first, &*other);
+        assert!(super::super::super::SharedBytes::ptr_eq(&first, &again) && super::super::super::SharedBytes::ptr_eq(&first, &tail), "one build serves every record with this transform");
+        assert!(!super::super::super::SharedBytes::ptr_eq(&first, &other));
+        assert_eq!(first, objfx_side(&posed, &a, anchor));
+        assert_eq!(other, objfx_side(&posed, &b, anchor));
+        assert_ne!(first, other);
     }
 
     #[test]
@@ -1230,7 +1230,7 @@ mod tests {
         let direct = objfx_vb(&fr, &shared).unwrap();
         let cloned = objfx_vb(&fr.clone(), &shared).unwrap();
         assert_eq!(direct, cloned);
-        assert!(Arc::ptr_eq(&fr.clone().side[OBJFX_SIDE], &side), "cloning a frame shares its side data");
+        assert!(super::super::super::SharedBytes::ptr_eq(&fr.clone().side[OBJFX_SIDE], &side), "cloning a frame shares its side data");
         assert_eq!(f32::from_le_bytes(direct[0..4].try_into().unwrap()), 1.0);
     }
 }

@@ -264,7 +264,7 @@ fn prepare_into(
         super::transp::patch_lit_rows(&mut bank[2560..2560 + 208], cx.extent, extent);
     }
     let baked = effect.atlas_tiles[d.record];
-    let mut custom_vb: Option<Vec<u8>> = d.data.as_deref().and_then(super::super::enchant::node_vb);
+    let mut custom_vb: Option<Vec<u8>> = d.data.as_ref().and_then(super::super::enchant::node_vb);
     if custom_vb.is_none() {
         custom_vb = d.data.as_ref().and_then(|fr| super::super::castapi::diabclip::objfx_vb_part(fr, &effect.geometry[d.record].0, Some(rec.part as usize)));
     }
@@ -374,7 +374,7 @@ fn prepare(cx: &Cx, job: &Job, camera: &mut Option<(u64, ExportCamera)>, local_e
         super::transp::patch_lit_rows(&mut bank[2560..2560 + 208], cx.extent, extent);
     }
     let baked = effect.atlas_tiles[d.record];
-    let mut custom_vb: Option<Vec<u8>> = d.data.as_deref().and_then(super::super::enchant::node_vb);
+    let mut custom_vb: Option<Vec<u8>> = d.data.as_ref().and_then(super::super::enchant::node_vb);
     if custom_vb.is_none() {
         custom_vb = d.data.as_ref().and_then(|fr| super::super::castapi::diabclip::objfx_vb_part(fr, &effect.geometry[d.record].0, Some(rec.part as usize)));
     }

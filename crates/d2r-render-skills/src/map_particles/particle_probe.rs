@@ -174,7 +174,7 @@ impl InstanceSim {
         match newest {
             Some(n) if f >= ring.base => {
                 let at = f.min(n);
-                ring.frames[at - ring.base].iter().map(|fr| ParticleSource::Live { frame: Arc::new(fr.clone()), hold: at < f }).collect()
+                ring.frames[at - ring.base].iter().map(|fr| ParticleSource::Live { frame: fr.clone(), hold: at < f }).collect()
             }
             _ if self.shared_prefix => (0..records).map(|_| ParticleSource::Recorded(self.recorded - 1)).collect(),
             _ => (0..records).map(|_| ParticleSource::Pending).collect(),
