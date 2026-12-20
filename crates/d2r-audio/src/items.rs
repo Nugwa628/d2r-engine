@@ -153,12 +153,12 @@ impl ItemTables {
                 return Err(format!("{file}: no column {c:?}"));
             }
             for (row, line) in t.rows.iter().zip(&t.lines) {
-                let code = t.get(row, "code");
-                if code.is_empty() || base.contains_key(code) {
+                let code = t.get(row, "code").to_ascii_lowercase();
+                if code.is_empty() || base.contains_key(&code) {
                     continue; // the first table and row with the code wins (load order weapons, armor, misc)
                 }
                 base.insert(
-                    code.to_owned(),
+                    code,
                     BaseRow {
                         drop: t.get(row, "dropsound").to_owned(),
                         frame: t.int(row, "dropsfxframe").max(0) as u32,
@@ -183,14 +183,14 @@ impl ItemTables {
         Ok(ItemTables { base, unique: over("uniqueitems.txt", unique)?, set: over("setitems.txt", set)? })
     }
 
-    /// Item codes with a base row.
+    /// Item codes with a base row (ASCII-lowercase, like the catalogue's item codes).
     pub fn codes(&self) -> impl Iterator<Item = &str> {
         self.base.keys().map(|s| s.as_str())
     }
 
     /// The sounds of `code` with `quality` (decoded resolution, see the module text).
     pub fn sounds(&self, code: &str, quality: Quality) -> Result<ItemSounds, String> {
-        let b = self.base.get(code).ok_or(format!("no weapons / armor / misc row with code {code:?}"))?;
+        let b = self.base.get(&code.to_ascii_lowercase()).ok_or(format!("no weapons / armor / misc row with code {code:?}"))?;
         let mut drop = some(&b.drop);
         let mut frame = DROP_FRAME_DEFAULT;
         if drop.is_some() && b.frame != 0 {

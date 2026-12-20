@@ -16,6 +16,21 @@ fn tables() -> ItemTables {
 }
 
 #[test]
+fn item_codes_match_regardless_of_ascii_case() {
+    let w = tsv("name|code|dropsound|dropsfxframe|usesound|useable\nMixed|AbC|item_sword|12|item_sword|0");
+    let m = tsv("name|code|dropsound|dropsfxframe|usesound|useable\nSymbols|!@B|item_potion|14|item_potion|0");
+    let u = tsv("index|*ID|code|dropsound|dropsfxframe|usesound\nExpansion|||||");
+    let s = tsv("index|*ID|dropsound|dropsfxframe|usesound\nSet A|0|||");
+    let t = ItemTables::from_tables(&w, &tsv("name|code|dropsound|dropsfxframe|usesound|useable"), &m, &u, &s).unwrap();
+    for code in ["AbC", "abc", "ABC", "!@B", "!@b"] {
+        assert!(t.sounds(code, Quality::Other).is_ok(), "{code}");
+    }
+    assert_eq!(t.sounds("AbC", Quality::Other).unwrap(), t.sounds("abc", Quality::Other).unwrap());
+    assert!(t.codes().all(|c| c == c.to_ascii_lowercase()));
+    assert!(t.sounds("abd", Quality::Other).is_err());
+}
+
+#[test]
 fn items_resolution_overrides_and_cues() {
     let t = tables();
     // load order weapons, armor, misc: the first code wins
