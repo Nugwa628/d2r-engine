@@ -17,6 +17,7 @@
 //! The sign-in screen has no installed layout (step 2 of the plan waits for the user's decision).
 
 pub mod account; // The 1.14d account screens (no installed layout)
+pub mod brand; // The optional backdrop and logo behind the sign-in and account screens
 pub mod character_create;
 pub mod character_select;
 pub mod chat;
