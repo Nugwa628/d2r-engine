@@ -14,12 +14,15 @@
 //!
 //! Keys: Enter logs in, Tab and Shift+Tab switch the boxes, Esc quits. A click on a box focuses it.
 //!
+//! An optional backdrop and logo ([`FrontendBrand`], [`Login::with_brand`]) draw under the widgets; the default has none.
+//!
 //! The password stays in this widget until the host takes it with [`Login::take_password`]. It is never part of a
 //! `Debug` print ([`Login`] prints the mask).
 //!
 //! UNRESOLVED: the account name's length limit is the installed `strnomorethantwenty` text ("can't be more than 15
 //! characters"); the password box's limit (63) has no source.
 
+use super::brand::FrontendBrand;
 use super::text_input::{TextEvent, TextInput, TextKey};
 use super::tree::{self, Node, Tree};
 use crate::assets::Assets;
@@ -78,6 +81,8 @@ pub struct Login {
     /// show the "Register in Browser" button beside Account Settings
     pub has_registration_url: bool,
     pub message: Option<Message>,
+    /// the backdrop and logo under the widgets (none by default)
+    pub brand: FrontendBrand,
 }
 
 impl std::fmt::Debug for Login {
@@ -104,6 +109,7 @@ impl Default for Login {
             busy: false,
             has_registration_url: false,
             message: None,
+            brand: FrontendBrand::default(),
         }
     }
 }
@@ -124,6 +130,12 @@ impl Login {
     /// Enable or disable the "Register in Browser" button on this screen.
     pub fn with_registration_url(mut self, enabled: bool) -> Self {
         self.has_registration_url = enabled;
+        self
+    }
+
+    /// Draws `brand` (backdrop and logo) under the widgets.
+    pub fn with_brand(mut self, brand: FrontendBrand) -> Self {
+        self.brand = brand;
         self
     }
 
@@ -199,6 +211,7 @@ impl Login {
             }
         }
         let press = ui.input.pressed.then_some(ui.input.cursor);
+        self.brand.draw(ui);
         for n in &t.nodes {
             match n.name.as_str() {
                 "AccountInput" | "PasswordInput" => {

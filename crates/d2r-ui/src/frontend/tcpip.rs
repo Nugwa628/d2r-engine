@@ -55,6 +55,9 @@ pub const ADDRESS_MAX: usize = 63;
 pub struct TcpipMode {
     /// false: a private game (the default); true: a public host
     pub public: bool,
+    /// true: the host allows the Online roster tab from this offline mode (for example, when a realm preset is
+    /// available); false: the tab stays disabled (the default)
+    pub online: bool,
 }
 
 impl TcpipMode {
@@ -260,7 +263,7 @@ mod tests {
         assert_eq!(toggle_look(false, true, 3), (2, [1.; 4]));
         assert_eq!(toggle_look(true, true, 3), (2, [1.; 4]));
         assert_eq!(TcpipMode::default().left_key(), PLAY_KEY, "private is the default");
-        assert_eq!(TcpipMode { public: true }.left_key(), HOST_KEY);
+        assert_eq!(TcpipMode { public: true, ..Default::default() }.left_key(), HOST_KEY);
     }
 
     /// Installed files: the join panel's entry, wait and failure states draw; typing and Ok return the address;
@@ -332,7 +335,7 @@ mod tests {
         let list = run(&mut screen, &mut st, &held, &mut fonts);
         dump("tcpip-select-pressed.png", &list, &fonts, w, h);
         run(&mut screen, &mut st, &[crate::ui::Input { cursor: toggle, released: true, dt: 1. / 60., ..Default::default() }], &mut fonts);
-        screen.tcpip = Some(TcpipMode { public: true });
+        screen.tcpip = Some(TcpipMode { public: true, ..Default::default() });
         let list = run(&mut screen, &mut st, &[idle()], &mut fonts);
         dump("tcpip-select-public.png", &list, &fonts, w, h);
         // the Online tab does not switch

@@ -34,9 +34,9 @@
 //! online path, so Play and its cog stand at the online position ([`online_play`]): Play left of the divider,
 //! Lobby right of it, the cog under Play, as in the retail capture 01. Which position the panel class picks when
 //! is a HYPOTHESIS by the field names (capture 01 matches the online one).
-//! tcpip-ui: [`CharacterSelect::tcpip`] is the offline TCP/IP mode without a gateway: the Online tab disabled,
-//! Play / Host with the party icon, the divider and Join at the online positions, the cog enabled
-//! ([`super::tcpip`]).
+//! tcpip-ui: [`CharacterSelect::tcpip`] is the offline TCP/IP mode without a gateway: the Online tab disabled
+//! unless [`super::tcpip::TcpipMode::online`] is set, Play / Host with the party icon, the divider and Join at the
+//! online positions, the cog enabled ([`super::tcpip`]).
 
 use super::modal::Modal;
 use super::tree::{self, Tree};
@@ -466,8 +466,8 @@ impl CharacterSelect {
                 true
             }
             "Tabs" => {
-                // tcpip-ui: without a gateway the Online tab is disabled (its `disabledFrames` entry)
-                let enabled = if self.tcpip.is_some() { [false, !busy] } else { [!busy; 2] };
+                // tcpip-ui: the Online tab is disabled (its `disabledFrames` entry) unless the host enables it
+                let enabled = if let Some(tcpip) = self.tcpip { [tcpip.online && !busy, !busy] } else { [!busy; 2] };
                 if let Some(index) = tree::tabs(ui, "frontend/select", n, [0., 0.], self.roster as usize, &enabled)
                     && let Some(&tab) = [RosterTab::Online, RosterTab::Offline].get(index)
                     && tab != self.roster
@@ -949,5 +949,36 @@ This is a longer test line that wraps at the width of the message of the day tex
         screen.set_roster(RosterTab::Offline);
         screen.reconcile_selection(&offline);
         assert_eq!((screen.selected, screen.selected_name()), (Some(1), Some("LocalTwo")));
+    }
+
+    #[test]
+    fn tcpip_online_tab_is_off_by_default() {
+        assert!(!super::super::tcpip::TcpipMode::default().online);
+    }
+
+    /// Installed files: a click on the Online tab in the TCP/IP mode emits the roster switch only when the mode
+    /// enables it and the screen is not busy.
+    #[test]
+    fn installed_tcpip_online_tab_follows_mode_and_busy() {
+        use super::super::tcpip::TcpipMode;
+        let (assets, mut fonts) = installed();
+        let l = Layouts::load(&assets).expect("installed realm layouts");
+        let rows = rows();
+        let (w, h) = (1920, 1080);
+        let scale = h as f32 / 2160.;
+        let tabs = l.select.get("Tabs").unwrap();
+        let tab = crate::jsonc::xy_of(tabs.fields.get("tabSize"));
+        let online = [tabs.anchor[0] * w as f32 + (tabs.at[0] + tab[0] * 0.5) * scale, tabs.anchor[1] * h as f32 + (tabs.at[1] + tab[1] * 0.5) * scale];
+        let mut click_online = |mode: TcpipMode, busy: bool| {
+            let mut st = UiState::default();
+            let mut screen = CharacterSelect { tcpip: Some(mode), ..Default::default() };
+            screen.set_roster(RosterTab::Offline);
+            let mut events = Vec::new();
+            frames(&assets, &mut fonts, &mut st, &click(online), w, h, |ui, _| events.extend(screen.draw(ui, &l, &rows, busy, &[])));
+            events
+        };
+        assert!(!click_online(TcpipMode::default(), false).contains(&SelectEvent::Roster(RosterTab::Online)), "disabled by default");
+        assert!(click_online(TcpipMode { online: true, ..Default::default() }, false).contains(&SelectEvent::Roster(RosterTab::Online)), "enabled by the host");
+        assert!(!click_online(TcpipMode { online: true, ..Default::default() }, true).contains(&SelectEvent::Roster(RosterTab::Online)), "busy disables it");
     }
 }
