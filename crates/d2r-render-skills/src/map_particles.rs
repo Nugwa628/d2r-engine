@@ -2004,6 +2004,9 @@ impl ParticleStreamer {
         let _ = hold;
         for (r, rec) in effect.records.iter().enumerate() {
             let n = rec.available();
+            if n == 0 {
+                continue;
+            }
             let frame = age.min(n - 1);
             if age >= n {
                 stats.tail_hold_draws += 1;
@@ -2179,6 +2182,54 @@ mod tests {
             }
         }
         assert!(axial(1, [0.; 3], [0., 1., 0.], 1., [0., 0., -5.]).is_err());
+    }
+    fn record_without_frames() -> Arc<ParticleRecord> {
+        Arc::new(ParticleRecord {
+            part: 0,
+            additive: false,
+            folder: PathBuf::new(),
+            frames: 0,
+            container: PathBuf::new(),
+            vs: (0, 0, String::new()),
+            ps: (0, 0, String::new()),
+            material: [0; 112],
+            physical: 0,
+            store: Arc::default(),
+            files: BTreeMap::new(),
+            container_bytes: None,
+        })
+    }
+    #[test]
+    fn a_placed_effect_without_recorded_frames_draws_nothing_and_does_not_underflow() {
+        let key = "data/hd/vfx/particles/test/empty.particles";
+        let effect = Arc::new(ParticleEffect {
+            key: key.into(),
+            bundle: PathBuf::new(),
+            duration: 1.,
+            bounds: [-0.5, -0.5, 0.25, 0.5, 0.5, 0.75],
+            records: vec![record_without_frames()],
+            geometry: Vec::new(),
+            textures: Vec::new(),
+            atlas_tiles: Vec::new(),
+            direct_pvm: None,
+        });
+        let catalogue = Arc::new(Catalogue { effects: BTreeMap::from([(key.to_owned(), effect)]) });
+        let mut s = ParticleStreamer::new(catalogue, BTreeMap::new()).unwrap();
+        s.instances.insert(1, ParticleInstance {
+            serial: 1,
+            window: (0, 0),
+            key: key.into(),
+            world: ident(),
+            spawned: 0.,
+            entity_id: 1,
+            source: "fixture".into(),
+            owner: None,
+            world_bounds: [-0.5, -0.5, 0.25, 0.5, 0.5, 0.75],
+        });
+        let mut st = ParticleFrameStats::default();
+        let draws = s.select(5., &ident(), &ident(), &mut st);
+        assert!(draws.is_empty());
+        assert_eq!((st.visible_instances, st.tail_hold_draws), (1, 0));
     }
 }
 

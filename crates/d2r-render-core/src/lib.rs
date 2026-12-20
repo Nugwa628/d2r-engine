@@ -150,6 +150,9 @@ pub enum Error {
     /// original draws nothing for it is inferred, not GPU-compared. Hosts skip and count the draw.
     #[error("render input: zero-area plane quad ({0}); not drawn")]
     ZeroAreaQuad(String),
+    /// A particle program calling functions the native runtime has not ported (a host may leave that effect out).
+    #[error("render input: {0}")]
+    UnportedProgram(String),
 }
 pub type Result<T> = std::result::Result<T, Error>;
 /// Runs one future to completion on the calling thread (parks until woken).
