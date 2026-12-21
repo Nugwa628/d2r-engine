@@ -38,6 +38,7 @@
 pub mod capture; // lobby: the 3D capture views and their images (ref 08)
 pub mod members;
 
+pub use super::RegionOption;
 use super::chat::{channel_command, command_words, Chat, ChatAction, ChatLine, ChatView};
 use members::{LobbyMember, MemberAction, Members};
 use super::friends::{Friends, FriendsAction, FriendsView};
@@ -45,8 +46,10 @@ use super::ladder::{Ladder, LadderAction, LadderChoice, LadderView};
 use super::modal::Modal;
 use super::text_input::{TextEvent, TextInput, TextKey};
 use super::tree::{self, Node, Tree};
-use super::{fitting_style, hms, input_style, level_class, scroll_parts, walk, CharacterRow, Layouts};
+use super::{draw_outline, fitting_style, hms, input_style, level_class, region_dropdown, region_dropdown_id, scroll_parts, selected_region_preference, update_region_list, walk, CharacterRow, Layouts};
+use crate::assets::Face;
 use crate::draw::Rect;
+use crate::text::{HAlign, Style, VAlign};
 use crate::ui::{id, NumberParts, Ui};
 use serde_json::Value;
 
@@ -66,6 +69,7 @@ const HIDDEN_CREATE: &[&str] = &[];
 const HIDDEN_JOIN: &[&str] = &["GameListRedirector", "DesecratedCheckbox", "PlayerListScrollBar"];
 const GAMES_SCROLL: &str = "frontend/join/games";
 const PLAYERS_SCROLL: &str = "frontend/join/players";
+const CREATE_REGION_SCOPE: &str = "frontend/create-game";
 
 pub const TAB_CREATE: usize = 0;
 pub const TAB_JOIN: usize = 1;
@@ -75,6 +79,46 @@ pub const TAB_LADDER: usize = 2;
 pub struct GameRow {
     pub name: String,
     pub players: u8,
+    pub region_label: String,
+    pub ping_ms: Option<u16>,
+    pub player_hosted: bool,
+    pub host_name: String,
+}
+
+impl GameRow {
+    pub fn community_badge(&self) -> Option<String> {
+        self.player_hosted.then(|| {
+            let host = if !self.host_name.is_empty() {
+                self.host_name.as_str()
+            } else if !self.region_label.is_empty() {
+                self.region_label.as_str()
+            } else {
+                "Host"
+            };
+            format!("[Community: {host}]")
+        })
+    }
+
+    pub fn display_title(&self) -> String {
+        match self.community_badge() {
+            Some(badge) => format!("{} {badge}", self.name),
+            None => self.name.clone(),
+        }
+    }
+
+    pub fn ping_color(ms: u16) -> [f32; 4] {
+        if ms < 80 {
+            [0.35, 0.85, 0.42, 1.0]
+        } else if ms <= 180 {
+            [0.95, 0.82, 0.28, 1.0]
+        } else {
+            [0.92, 0.32, 0.28, 1.0]
+        }
+    }
+
+    pub fn format_ping(ms: Option<u16>) -> Option<String> {
+        ms.map(|v| format!("{v} ms"))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -113,6 +157,8 @@ pub struct NewGameRequest {
     pub max_players: u8,
     /// MCP_CREATEGAME level difference; 0xff unrestricted
     pub level_difference: u8,
+    pub preferred_region: Option<String>,
+    pub allow_community: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,6 +216,8 @@ pub struct Lobby {
     pub filter_difficulty: Option<usize>,
     /// Create Game: Friends List Joining, Item Spacing, Terrorized (presentation only)
     pub create_options: [bool; 3],
+    pub regions: Vec<RegionOption>,
+    pub selected_region: usize,
     reset_games_scroll: bool,
     reset_players_scroll: bool,
 }
@@ -195,6 +243,8 @@ impl std::fmt::Debug for Lobby {
             .field("gem", &self.gem)
             .field("filter_difficulty", &self.filter_difficulty)
             .field("create_options", &self.create_options)
+            .field("regions", &self.regions)
+            .field("selected_region", &self.selected_region)
             .finish_non_exhaustive()
     }
 }
@@ -239,6 +289,8 @@ impl Default for Lobby {
             members: Members::default(),
             filter_difficulty: None,
             create_options: [true; 3],
+            regions: Vec::new(),
+            selected_region: 0,
             reset_games_scroll: false,
             reset_players_scroll: false,
         }
@@ -281,6 +333,14 @@ impl Lobby {
         }
     }
 
+    pub fn set_regions(&mut self, regions: Vec<RegionOption>) {
+        update_region_list(&mut self.regions, &mut self.selected_region, regions);
+    }
+
+    pub fn selected_region_preference(&self) -> (Option<String>, bool) {
+        selected_region_preference(&self.regions, self.selected_region)
+    }
+
     pub fn create_request(&self) -> Option<NewGameRequest> {
         self.create_request_for(2)
     }
@@ -288,6 +348,7 @@ impl Lobby {
     /// Builds a create-game request validated against `max_difficulty` (0 Normal .. 2 Hell).
     pub fn create_request_for(&self, max_difficulty: u8) -> Option<NewGameRequest> {
         let name = self.game_name.text().trim();
+        let (preferred_region, allow_community) = self.selected_region_preference();
         (!name.is_empty()).then(|| NewGameRequest {
             name: name.into(),
             password: self.game_password.text().into(),
@@ -295,6 +356,8 @@ impl Lobby {
             difficulty: self.difficulty.min(max_difficulty.min(2)),
             max_players: self.max_players.clamp(1, 8) as u8,
             level_difference: if self.limit_level { self.level_difference.clamp(0, 99) as u8 } else { 0xff },
+            preferred_region,
+            allow_community,
         })
     }
 
@@ -338,15 +401,28 @@ impl Lobby {
         let enter = keys.contains(&TextKey::Enter);
         let escape = keys.contains(&TextKey::Escape);
         let mut out = None;
+        let region_did = region_dropdown_id(CREATE_REGION_SCOPE);
+        if (self.tab != TAB_CREATE || self.regions.is_empty() || f.busy) && ui.st.open_dropdown == Some(region_did) {
+            ui.st.open_dropdown = None;
+            ui.st.scroll.remove(&region_did);
+        }
         let over_menu = self.members.menu_rect(ui, &l.context_menu).is_some_and(|r| r.contains(ui.input.cursor));
         let blocked = self.message.is_some() || over_menu || self.friends.covers(ui, &l.friends, &l.context_menu, ui.input.cursor);
+        let region_open = !blocked
+            && !ui.pointer_blocked()
+            && self.tab == TAB_CREATE
+            && !self.regions.is_empty()
+            && !f.busy
+            && ui.st.open_dropdown == Some(region_did);
         let words = command_words(ui.assets);
         self.friends.anchor = super::chat::friends_anchor(ui, &l.chat);
-        ui.with_pointer_blocked(blocked, |ui| {
+        ui.with_pointer_blocked(blocked || region_open, |ui| {
             out = self.draw_background(ui, &l.lobby, f);
             if let Some(a) = self.chat.draw_with(ui, &l.chat, &f.chat, !f.busy, &words) {
                 out = self.chat_event(a);
             }
+        });
+        ui.with_pointer_blocked(blocked, |ui| {
             let sub = match self.tab {
                 TAB_CREATE => self.draw_create(ui, &l.create_game, f, zones),
                 TAB_JOIN => self.draw_join(ui, &l.join_game, f),
@@ -367,6 +443,9 @@ impl Lobby {
                 self.message = None;
             }
             return None;
+        }
+        if matches!(out, Some(LobbyEvent::Create(_))) {
+            ui.st.open_dropdown = None;
         }
         if out.is_some() {
             return out;
@@ -393,6 +472,14 @@ impl Lobby {
                 self.chat.channels_open = false;
                 return None;
             }
+            if self.tab == TAB_CREATE && ui.st.open_dropdown == Some(region_did) {
+                ui.st.open_dropdown = None;
+                ui.st.scroll.remove(&region_did);
+                return None;
+            }
+        }
+        if self.tab == TAB_CREATE && ui.st.open_dropdown == Some(region_did) {
+            return None;
         }
         if self.chat.focused {
             if f.busy {
@@ -446,6 +533,7 @@ impl Lobby {
                     TextKey::Enter if !f.busy => {
                         if tab == TAB_CREATE {
                             if let Some(req) = self.create_request_for(max_diff) {
+                                ui.st.open_dropdown = None;
                                 return Some(LobbyEvent::Create(req));
                             }
                             self.focus = 0;
@@ -472,6 +560,7 @@ impl Lobby {
                 Some(TextEvent::Submit) if !f.busy => {
                     if tab == TAB_CREATE {
                         if let Some(req) = self.create_request_for(max_diff) {
+                            ui.st.open_dropdown = None;
                             return Some(LobbyEvent::Create(req));
                         }
                         self.focus = 0;
@@ -500,6 +589,9 @@ impl Lobby {
                     if tab != self.tab {
                         self.tab = tab;
                         self.focus = 0;
+                        if ui.st.open_dropdown == Some(region_dropdown_id(CREATE_REGION_SCOPE)) {
+                            ui.st.open_dropdown = None;
+                        }
                         if super::character_create::realm_polish_on() {
                             self.chat.focused = false;
                         }
@@ -580,74 +672,93 @@ impl Lobby {
         let normal_at = t.get("DifficultyNormal").map(|n| n.at);
         let chosen_at = t.get(["DifficultyNormal", "DifficultyNightmare", "DifficultyHell"][self.difficulty as usize]).map(|n| n.at);
         let can_create = !f.busy && !self.game_name.text().trim().is_empty();
-        walk(ui, t, [0., 0.], HIDDEN_CREATE, |ui, _, n| match n.name.as_str() {
-            "GameNameInput" | "PasswordInput" | "DescriptionInput" => {
-                self.input(ui, n, TAB_CREATE, &CREATE_FIELDS, !f.busy);
-                true
-            }
-            name @ ("DifficultyNormal" | "DifficultyNightmare" | "DifficultyHell") => {
-                let d = ["DifficultyNormal", "DifficultyNightmare", "DifficultyHell"].iter().position(|x| *x == name).unwrap_or(0) as u8;
-                if tree::button(ui, "frontend/create-game", n, [0., 0.], !f.busy && d <= max_diff) {
-                    self.difficulty = d;
-                    self.chat.focused = false;
-                    if super::character_select::realm_keynav_polish_on() {
-                        self.focus = DIFFICULTY_FOCUS;
+        let has_regions = !self.regions.is_empty();
+        let region_did = region_dropdown_id(CREATE_REGION_SCOPE);
+        let region_open = has_regions && !f.busy && !ui.pointer_blocked() && ui.st.open_dropdown == Some(region_did);
+        ui.with_pointer_blocked(region_open, |ui| {
+            walk(ui, t, [0., 0.], HIDDEN_CREATE, |ui, _, n| match n.name.as_str() {
+                "GameNameInput" | "PasswordInput" | "DescriptionInput" => {
+                    self.input(ui, n, TAB_CREATE, &CREATE_FIELDS, !f.busy);
+                    true
+                }
+                name @ ("DifficultyNormal" | "DifficultyNightmare" | "DifficultyHell") => {
+                    let d = ["DifficultyNormal", "DifficultyNightmare", "DifficultyHell"].iter().position(|x| *x == name).unwrap_or(0) as u8;
+                    if tree::button(ui, "frontend/create-game", n, [0., 0.], !f.busy && d <= max_diff) {
+                        self.difficulty = d;
+                        self.chat.focused = false;
+                        if super::character_select::realm_keynav_polish_on() {
+                            self.focus = DIFFICULTY_FOCUS;
+                        }
                     }
+                    // The keyboard focus mark on the Difficulty slot is unresolved: no retail layout node or sprite for it
+                    // has been found, so no invented frame is drawn (the selected radio state still shows the choice).
+                    true
                 }
-                // The keyboard focus mark on the Difficulty slot is unresolved: no retail layout node or sprite for it
-                // has been found, so no invented frame is drawn (the selected radio state still shows the choice).
-                true
-            }
-            "DifficultySelector" => {
-                if let (Some(a), Some(b)) = (normal_at, chosen_at) {
-                    tree::draw_static(ui, n, [b[0] - a[0], b[1] - a[1]]);
-                }
-                true
-            }
-            // the counter images are the number fields' backgrounds (drawn by them)
-            "MaxPlayerCounter" | "MaxLevelCounter" => true,
-            "MaxPlayersInput" => {
-                let mut v = self.max_players.clamp(1, 8);
-                numeric(ui, "frontend/create-game/players", n, t.get("MaxPlayerCounter"), &mut v, !f.busy);
-                self.max_players = v.clamp(1, 8);
-                true
-            }
-            "CharacterDifferenceToggle" => {
-                if tree::toggle(ui, "frontend/create-game", n, [0., 0.], self.limit_level, !f.busy) {
-                    self.limit_level = !self.limit_level;
-                    self.chat.focused = false;
-                }
-                true
-            }
-            "MaxLevelDifferenceInput" => {
-                let mut v = self.level_difference.clamp(0, 99);
-                numeric(ui, "frontend/create-game/level", n, t.get("MaxLevelCounter"), &mut v, !f.busy && self.limit_level);
-                self.level_difference = v.clamp(0, 99);
-                true
-            }
-            name if CREATE_OPTIONS.contains(&name) => {
-                let k = CREATE_OPTIONS.iter().position(|x| *x == name).unwrap_or(0);
-                let (value, allowed) = match zones.as_mut() {
-                    Some((mask, preference)) if name == "DesecratedZonesCheckbox" => {
-                        (&mut **preference, mask.get(usize::from(self.difficulty)) == Some(&true))
+                "DifficultySelector" => {
+                    if let (Some(a), Some(b)) = (normal_at, chosen_at) {
+                        tree::draw_static(ui, n, [b[0] - a[0], b[1] - a[1]]);
                     }
-                    _ => (&mut self.create_options[k], true),
-                };
-                if tree::toggle(ui, "frontend/create-game", n, [0., 0.], allowed && *value, allowed && !f.busy) {
-                    *value = !*value;
-                    self.chat.focused = false;
+                    true
                 }
-                true
-            }
-            "CreateGameButton" => {
-                if tree::button(ui, "frontend/create-game", n, [0., 0.], can_create) {
-                    self.chat.focused = false;
-                    out = self.create_request_for(max_diff).map(LobbyEvent::Create);
+                // the counter images are the number fields' backgrounds (drawn by them)
+                "MaxPlayerCounter" | "MaxLevelCounter" => true,
+                "MaxPlayersInput" => {
+                    let mut v = self.max_players.clamp(1, 8);
+                    numeric(ui, "frontend/create-game/players", n, t.get("MaxPlayerCounter"), &mut v, !f.busy);
+                    self.max_players = v.clamp(1, 8);
+                    true
                 }
-                true
-            }
-            _ => false,
+                "CharacterDifferenceToggle" => {
+                    if tree::toggle(ui, "frontend/create-game", n, [0., 0.], self.limit_level, !f.busy) {
+                        self.limit_level = !self.limit_level;
+                        self.chat.focused = false;
+                    }
+                    true
+                }
+                "MaxLevelDifferenceInput" => {
+                    let mut v = self.level_difference.clamp(0, 99);
+                    numeric(ui, "frontend/create-game/level", n, t.get("MaxLevelCounter"), &mut v, !f.busy && self.limit_level);
+                    self.level_difference = v.clamp(0, 99);
+                    true
+                }
+                name if CREATE_OPTIONS.contains(&name) => {
+                    let k = CREATE_OPTIONS.iter().position(|x| *x == name).unwrap_or(0);
+                    let (value, allowed) = match zones.as_mut() {
+                        Some((mask, preference)) if name == "DesecratedZonesCheckbox" => {
+                            (&mut **preference, mask.get(usize::from(self.difficulty)) == Some(&true))
+                        }
+                        _ => (&mut self.create_options[k], true),
+                    };
+                    if tree::toggle(ui, "frontend/create-game", n, [0., 0.], allowed && *value, allowed && !f.busy) {
+                        *value = !*value;
+                        self.chat.focused = false;
+                    }
+                    true
+                }
+                "CreateGameButton" => {
+                    if tree::button(ui, "frontend/create-game", n, [0., 0.], can_create) {
+                        self.chat.focused = false;
+                        out = self.create_request_for(max_diff).map(LobbyEvent::Create);
+                        if out.is_some() {
+                            ui.st.open_dropdown = None;
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            });
         });
+        if has_regions {
+            let (label_rect, field_rect) = create_region_rects(ui, t);
+            let gold = crate::jsonc::color_of(Some(&ui.assets.var("FontColorGoldYellow"))).unwrap_or([0.78, 0.70, 0.47, 1.]);
+            let label_st = Style::new(Face::Exocet, 22., gold).align(HAlign::Left, VAlign::Center);
+            ui.text("Region", &label_st, label_rect);
+            if region_dropdown(ui, CREATE_REGION_SCOPE, field_rect, &mut self.selected_region, &self.regions, !f.busy, true)
+                || ui.st.open_dropdown == Some(region_did)
+            {
+                self.chat.focused = false;
+            }
+        }
         out
     }
 
@@ -881,9 +992,35 @@ fn numeric(ui: &mut Ui<'_>, wid: &str, n: &Node, background: Option<&Node>, valu
     ui.number(wid, &parts, r, value, [lo, hi], enabled);
 }
 
-/// One games list row from the `Template` (slats image, GameName, PlayerCount; the indicators hidden).
+fn create_region_rects(ui: &Ui<'_>, t: &Tree) -> (Rect, Rect) {
+    let (anchor, at) = t.nodes.first().map_or(([0.5, 0.], [452., 210.]), |r| (r.anchor, r.at));
+    let label_origin = ui.anchored(anchor, [at[0] + 565., at[1] + 882.]);
+    let field_origin = ui.anchored(anchor, [at[0] + 565., at[1] + 924.]);
+    (
+        Rect::new(label_origin[0], label_origin[1], ui.px(365.), ui.px(38.)),
+        Rect::new(field_origin[0], field_origin[1], ui.px(365.), ui.px(66.)),
+    )
+}
+
+fn draw_ping_indicator(ui: &mut Ui<'_>, row_rect: Rect, ms: u16) {
+    let Some(text) = GameRow::format_ping(Some(ms)) else { return };
+    let color = GameRow::ping_color(ms);
+    let st = Style::new(Face::BlizzardGlobal, 15., color).align(HAlign::Right, VAlign::Center);
+    let pad_r = ui.px(6.);
+    let dot_sz = ui.px(8.).max(4.);
+    let gap = ui.px(5.);
+    let text_w = ui.text_width(&text, &st);
+    let text_r = Rect::new((row_rect.right() - pad_r - text_w).max(row_rect.x), row_rect.y, text_w, row_rect.h);
+    let dot_x = (text_r.x - gap - dot_sz).max(row_rect.x);
+    let dot_y = row_rect.y + (row_rect.h - dot_sz) * 0.5;
+    ui.fill(Rect::new(dot_x, dot_y, dot_sz, dot_sz), color);
+    ui.text(&text, &st, text_r);
+}
+
 fn game_row(ui: &mut Ui<'_>, t: &Tree, tpl: Option<usize>, off: [f32; 2], g: &GameRow) {
     let Some(tpl) = tpl else { return };
+    let row_rect = tree::rect(ui, &t.nodes[tpl], off);
+    let mut drew_ping = false;
     for i in tpl + 1..t.nodes.len() {
         let n = &t.nodes[i];
         if n.depth <= t.nodes[tpl].depth {
@@ -893,13 +1030,68 @@ fn game_row(ui: &mut Ui<'_>, t: &Tree, tpl: Option<usize>, off: [f32; 2], g: &Ga
             "Image" => tree::draw_static(ui, n, off),
             "GameName" => {
                 let st = fitting_style(ui, n, &g.name);
-                ui.text(&g.name, &st, tree::rect(ui, n, off));
+                let mut r = tree::rect(ui, n, off);
+                if g.ping_ms.is_some() {
+                    r.w = (r.w - ui.px(68.)).max(0.);
+                }
+                if let Some(badge) = g.community_badge() {
+                    let badge_st = Style::new(Face::BlizzardGlobal, (st.size * 0.80).max(15.), [0.55, 0.88, 1.0, 1.0])
+                        .align(HAlign::Center, VAlign::Center);
+                    let pad_x = ui.px(8.);
+                    let gap = ui.px(10.);
+                    let badge_w = (ui.text_width(&badge, &badge_st) + pad_x * 2.).min((r.w - gap).max(0.) * 0.58);
+                    let max_name_w = (r.w - badge_w - gap).max(0.);
+                    let name_r = Rect::new(r.x, r.y, max_name_w, r.h);
+                    ui.push_clip(name_r);
+                    ui.text(&g.name, &st, name_r);
+                    ui.pop_clip();
+                    let badge_h = (r.h - ui.px(12.)).max(ui.px(22.));
+                    let badge_x = r.x + ui.text_width(&g.name, &st).min(max_name_w) + gap;
+                    let badge_r = Rect::new(badge_x, r.y + (r.h - badge_h) * 0.5, badge_w, badge_h);
+                    ui.fill(badge_r, [0.07, 0.16, 0.22, 0.90]);
+                    draw_outline(ui, badge_r, ui.px(1.), [0.35, 0.72, 0.88, 0.85]);
+                    ui.push_clip(badge_r);
+                    ui.text(&badge, &badge_st, badge_r);
+                    ui.pop_clip();
+                } else if !g.region_label.is_empty() {
+                    let tag = format!("[{}]", g.region_label);
+                    let tag_st = Style::new(Face::BlizzardGlobal, (st.size * 0.78).max(14.), [0.72, 0.68, 0.56, 0.90])
+                        .align(HAlign::Left, VAlign::Center);
+                    let gap = ui.px(10.);
+                    let tag_w = ui.text_width(&tag, &tag_st).min((r.w - gap).max(0.) * 0.40);
+                    let max_name_w = (r.w - tag_w - gap).max(0.);
+                    let name_r = Rect::new(r.x, r.y, max_name_w, r.h);
+                    ui.push_clip(name_r);
+                    ui.text(&g.name, &st, name_r);
+                    ui.pop_clip();
+                    let tag_x = r.x + ui.text_width(&g.name, &st).min(max_name_w) + gap;
+                    let tag_r = Rect::new(tag_x, r.y, tag_w, r.h);
+                    ui.push_clip(tag_r);
+                    ui.text(&tag, &tag_st, tag_r);
+                    ui.pop_clip();
+                } else {
+                    ui.push_clip(r);
+                    ui.text(&g.name, &st, r);
+                    ui.pop_clip();
+                }
             }
             "PlayerCount" => {
                 let st = n.style("style");
-                ui.text(&g.players.to_string(), &st, tree::rect(ui, n, off));
+                let count_off = if g.ping_ms.is_some() { [off[0] - 64., off[1]] } else { off };
+                ui.text(&g.players.to_string(), &st, tree::rect(ui, n, count_off));
+            }
+            "PingIndicator" => {
+                if let Some(ms) = g.ping_ms {
+                    draw_ping_indicator(ui, row_rect, ms);
+                    drew_ping = true;
+                }
             }
             _ => {}
+        }
+    }
+    if !drew_ping {
+        if let Some(ms) = g.ping_ms {
+            draw_ping_indicator(ui, row_rect, ms);
         }
     }
 }
@@ -980,7 +1172,10 @@ mod tests {
         l.level_difference = 10;
         assert_eq!(l.create_request().unwrap().level_difference, 10);
         l.search.set_text("RUN");
-        let games = [GameRow { name: "cow run".into(), players: 2 }, GameRow { name: "baal".into(), players: 1 }];
+        let games = [
+            GameRow { name: "cow run".into(), players: 2, ..Default::default() },
+            GameRow { name: "baal".into(), players: 1, ..Default::default() },
+        ];
         assert_eq!(l.shown_games(&games).len(), 1);
     }
 
@@ -994,7 +1189,11 @@ mod tests {
         let (w, h) = (1920, 1080);
         let scale = h as f32 / 2160.;
         let me = CharacterRow { name: "Vexamara".into(), class: 1, level: 24, expansion: true, ..Default::default() };
-        let games = vec![GameRow { name: "cows-4".into(), players: 3 }, GameRow { name: "baal run 12".into(), players: 7 }, GameRow { name: "trade".into(), players: 1 }];
+        let games = vec![
+            GameRow { name: "cows-4".into(), players: 3, ..Default::default() },
+            GameRow { name: "baal run 12".into(), players: 7, ..Default::default() },
+            GameRow { name: "trade".into(), players: 1, ..Default::default() },
+        ];
         let details = GameDetailsRow { name: "baal run 12".into(), elapsed_s: 754, level_range: Some((14, 34)), description: "fast runs".into(), players: vec![("Orvalin".into(), 3, 61), ("Mirelle".into(), 0, 40)] };
         let mut st = UiState::default();
         let mut lobby = Lobby::open(TAB_JOIN);
@@ -1040,7 +1239,16 @@ mod tests {
         let want = vec![
             LobbyEvent::Details("baal run 12".into()),
             LobbyEvent::Join { name: "baal run 12".into(), password: String::new() },
-            LobbyEvent::Create(NewGameRequest { name: "cows-5".into(), password: "pw".into(), description: String::new(), difficulty: 1, max_players: 8, level_difference: 0xff }),
+            LobbyEvent::Create(NewGameRequest {
+                name: "cows-5".into(),
+                password: "pw".into(),
+                description: String::new(),
+                difficulty: 1,
+                max_players: 8,
+                level_difference: 0xff,
+                preferred_region: None,
+                allow_community: false,
+            }),
         ];
         assert_eq!(events, want, "frames {} {}", join_png.display(), create_png.display());
         assert!(assets.missing.borrow().iter().all(|m| !m.contains("sprite")), "missing sprites: {:?}", assets.missing.borrow());
@@ -1183,6 +1391,8 @@ mod tests {
                 difficulty: 1,
                 max_players: 8,
                 level_difference: 0xff,
+                preferred_region: None,
+                allow_community: false,
             }))
         );
         // Join tab: Name (0) -> Tab -> Password (1) -> Tab -> Difficulty (2) -> Left filters difficulty!
@@ -1228,8 +1438,8 @@ mod tests {
 
         // Search filter trims whitespace and matches case-insensitively.
         let games = [
-            GameRow { name: "Cow Run".into(), players: 2 },
-            GameRow { name: "Baal-99".into(), players: 8 },
+            GameRow { name: "Cow Run".into(), players: 2, ..Default::default() },
+            GameRow { name: "Baal-99".into(), players: 8, ..Default::default() },
         ];
         l.search.set_text("   ");
         assert_eq!(l.shown_games(&games).len(), 2, "whitespace-only search shows all games");
@@ -1270,8 +1480,8 @@ mod tests {
         let bob = LobbyMember { user: "Bob*acc".into(), ..Default::default() };
         let members = [bob.clone()];
         let games = vec![
-            GameRow { name: "cows-4".into(), players: 3 },
-            GameRow { name: "baal-12".into(), players: 7 },
+            GameRow { name: "cows-4".into(), players: 3, ..Default::default() },
+            GameRow { name: "baal-12".into(), players: 7, ..Default::default() },
         ];
         let mut st = UiState::default();
         let mut lobby = Lobby::open(TAB_JOIN);
@@ -1355,5 +1565,356 @@ mod tests {
         create_lobby.focus = 1;
         assert_eq!(step(&mut create_lobby, &[idle()], &[TextKey::Enter], false), None);
         assert_eq!(create_lobby.focus, 0);
+    }
+
+    #[test]
+    fn lobby_regions_preferences_refresh_and_game_row_helpers() {
+        let mut lobby = Lobby::open(TAB_CREATE);
+        lobby.game_name.set_text("baal-1");
+        assert_eq!(lobby.selected_region_preference(), (None, false));
+        let req = lobby.create_request().unwrap();
+        assert_eq!((req.preferred_region, req.allow_community), (None, false));
+
+        let us = RegionOption { id: Some("us-east".into()), label: "US East".into(), rtt_ms: Some(32), player_hosted: false, host_name: String::new(), free_seats: 40 };
+        let eu = RegionOption { id: Some("eu-west".into()), label: "EU West".into(), rtt_ms: Some(115), player_hosted: false, host_name: String::new(), free_seats: 30 };
+        let comm = RegionOption { id: Some("comm-1".into()), label: "EU Host".into(), rtt_ms: Some(64), player_hosted: true, host_name: "Deckard".into(), free_seats: 8 };
+
+        lobby.set_regions(vec![RegionOption::auto(), us.clone(), comm.clone()]);
+        assert_eq!(lobby.selected_region, 0);
+        assert_eq!(lobby.selected_region_preference(), (None, false));
+
+        lobby.selected_region = 1;
+        assert_eq!(lobby.selected_region_preference(), (Some("us-east".into()), false));
+        let req = lobby.create_request().unwrap();
+        assert_eq!((req.preferred_region, req.allow_community), (Some("us-east".into()), false));
+
+        lobby.selected_region = 2;
+        assert_eq!(lobby.selected_region_preference(), (Some("comm-1".into()), true));
+        let req = lobby.create_request().unwrap();
+        assert_eq!((req.preferred_region, req.allow_community), (Some("comm-1".into()), true));
+
+        // Catalog refresh reorders regions while preserving the selected id.
+        lobby.set_regions(vec![RegionOption::auto(), us.clone(), eu.clone(), comm.clone()]);
+        assert_eq!(lobby.selected_region, 3);
+        assert_eq!(lobby.selected_region_preference(), (Some("comm-1".into()), true));
+
+        // Removing the selected community node resets selection to 0 (Auto).
+        lobby.set_regions(vec![RegionOption::auto(), us, eu]);
+        assert_eq!(lobby.selected_region, 0);
+        assert_eq!(lobby.selected_region_preference(), (None, false));
+
+        // Out-of-bounds selected_region safely resolves to Auto.
+        lobby.selected_region = 99;
+        assert_eq!(lobby.selected_region_preference(), (None, false));
+
+        // GameRow community badge & PingIndicator helpers.
+        let official = GameRow { name: "cows-1".into(), players: 3, region_label: "US East".into(), ping_ms: Some(45), player_hosted: false, host_name: String::new() };
+        assert_eq!(official.community_badge(), None);
+        assert_eq!(official.display_title(), "cows-1");
+
+        let community = GameRow { name: "chaos-9".into(), players: 5, region_label: "EU".into(), ping_ms: Some(120), player_hosted: true, host_name: "Cain".into() };
+        assert_eq!(community.community_badge(), Some("[Community: Cain]".into()));
+        assert_eq!(community.display_title(), "chaos-9 [Community: Cain]");
+
+        let community_fallback = GameRow { name: "uber-1".into(), players: 2, region_label: "Asia".into(), ping_ms: None, player_hosted: true, host_name: String::new() };
+        assert_eq!(community_fallback.community_badge(), Some("[Community: Asia]".into()));
+
+        let community_default_host = GameRow { name: "test".into(), players: 1, player_hosted: true, ..Default::default() };
+        assert_eq!(community_default_host.community_badge(), Some("[Community: Host]".into()));
+
+        assert_eq!(GameRow::format_ping(None), None);
+        assert_eq!(GameRow::format_ping(Some(0)), Some("0 ms".into()));
+        assert_eq!(GameRow::format_ping(Some(142)), Some("142 ms".into()));
+
+        let green = GameRow::ping_color(79);
+        let yellow_lo = GameRow::ping_color(80);
+        let yellow_hi = GameRow::ping_color(180);
+        let red = GameRow::ping_color(181);
+        assert!(green[1] > green[0] && green[1] > green[2], "ping < 80 should be green: {green:?}");
+        assert_eq!(yellow_lo, yellow_hi);
+        assert!(yellow_lo[0] > 0.8 && yellow_lo[1] > 0.7 && yellow_lo[2] < 0.5, "ping 80..=180 should be yellow: {yellow_lo:?}");
+        assert!(red[0] > red[1] && red[0] > red[2], "ping > 180 should be red: {red:?}");
+    }
+
+    #[test]
+    fn installed_lobby_region_selector_and_join_badges() {
+        let (assets, mut fonts) = installed();
+        let l = Layouts::load(&assets).expect("installed realm layouts");
+        let (w, h) = (1920, 1080);
+        let me = CharacterRow { name: "Vexamara".into(), class: 1, level: 24, expansion: true, ..Default::default() };
+        let games = vec![
+            GameRow { name: "cows-4".into(), players: 3, region_label: "US East".into(), ping_ms: Some(38), player_hosted: false, host_name: String::new() },
+            GameRow { name: "baal run 12".into(), players: 7, region_label: "EU West".into(), ping_ms: Some(125), player_hosted: true, host_name: "Deckard".into() },
+            GameRow { name: "trade".into(), players: 1, region_label: String::new(), ping_ms: Some(240), player_hosted: false, host_name: String::new() },
+        ];
+        let mut st = UiState::default();
+        let mut lobby = Lobby::open(TAB_JOIN);
+        lobby.set_regions(vec![
+            RegionOption::auto(),
+            RegionOption { id: Some("us-east".into()), label: "US East".into(), rtt_ms: Some(38), player_hosted: false, host_name: String::new(), free_seats: 50 },
+            RegionOption { id: Some("comm-deckard".into()), label: "EU".into(), rtt_ms: Some(92), player_hosted: true, host_name: "Deckard".into(), free_seats: 8 },
+        ]);
+
+        let frame = LobbyFrame {
+            character: &me,
+            games: &games,
+            details: None,
+            max_difficulty: 2,
+            busy: false,
+            chat: ChatView::default(),
+            friends: FriendsView::default(),
+            ladder: LadderView::default(),
+            members: &[],
+            right_click: None,
+        };
+        let join_shot = frames(&assets, &mut fonts, &mut st, &[idle()], w, h, |ui, _| {
+            let _ = lobby.draw(ui, &l, &frame, &[]);
+        });
+        let _ = dump("lobby-join-regions.png", &join_shot, &fonts, w, h);
+
+        lobby.tab = TAB_CREATE;
+        lobby.game_name.set_text("baal-run");
+        let mut field_rect = Rect::new(0., 0., 0., 0.);
+        let closed_shot = frames(&assets, &mut fonts, &mut st, &[idle()], w, h, |ui, _| {
+            field_rect = create_region_rects(ui, &l.create_game).1;
+            let _ = lobby.draw(ui, &l, &frame, &[]);
+        });
+        let _ = dump("lobby-create-regions-closed.png", &closed_shot, &fonts, w, h);
+
+        // Clicking the Region dropdown opens it without altering checkboxes.
+        let before_options = lobby.create_options;
+        frames(&assets, &mut fonts, &mut st, &click(field_rect.center()), w, h, |ui, _| {
+            let _ = lobby.draw(ui, &l, &frame, &[]);
+        });
+        assert_eq!(st.open_dropdown, Some(region_dropdown_id(CREATE_REGION_SCOPE)));
+        let open_shot = frames(&assets, &mut fonts, &mut st, &[idle()], w, h, |ui, _| {
+            let _ = lobby.draw(ui, &l, &frame, &[]);
+        });
+        let _ = dump("lobby-create-regions-open.png", &open_shot, &fonts, w, h);
+
+        // Clicking row 2 (community host) selects it, closes dropdown, and does not toggle checkboxes underneath.
+        let row2 = super::super::dropdown_list::row_rect(field_rect, 2, lobby.regions.len(), true);
+        frames(&assets, &mut fonts, &mut st, &click(row2.center()), w, h, |ui, _| {
+            let _ = lobby.draw(ui, &l, &frame, &[]);
+        });
+        assert_eq!(st.open_dropdown, None);
+        assert_eq!(lobby.selected_region, 2);
+        assert_eq!(lobby.create_options, before_options);
+
+        let cb = l.create_game.get("CreateGameButton").unwrap();
+        let mut cb_center = [0.; 2];
+        frames(&assets, &mut fonts, &mut st, &[idle()], w, h, |ui, _| {
+            cb_center = tree::rect(ui, cb, [0., 0.]).center();
+            let _ = lobby.draw(ui, &l, &frame, &[]);
+        });
+        let mut created = None;
+        frames(&assets, &mut fonts, &mut st, &click(cb_center), w, h, |ui, _| {
+            if let Some(ev) = lobby.draw(ui, &l, &frame, &[]) {
+                created = Some(ev);
+            }
+        });
+        assert_eq!(
+            created,
+            Some(LobbyEvent::Create(NewGameRequest {
+                name: "baal-run".into(),
+                password: String::new(),
+                description: String::new(),
+                difficulty: 0,
+                max_players: 8,
+                level_difference: 0xff,
+                preferred_region: Some("comm-deckard".into()),
+                allow_community: true,
+            }))
+        );
+    }
+
+    #[test]
+    fn installed_lobby_create_region_dropdown_suppresses_keys_and_blocks_lobby_tabs() {
+        let (assets, mut fonts) = installed();
+        let l = Layouts::load(&assets).expect("installed realm layouts");
+        let (w, h) = (1920, 1080);
+        let me = CharacterRow { name: "Vexamara".into(), class: 1, level: 24, expansion: true, ..Default::default() };
+        let frame = LobbyFrame {
+            character: &me,
+            games: &[],
+            details: None,
+            max_difficulty: 2,
+            busy: false,
+            chat: ChatView::default(),
+            friends: FriendsView::default(),
+            ladder: LadderView::default(),
+            members: &[],
+            right_click: None,
+        };
+        let mut regions = vec![RegionOption::auto()];
+        for i in 1..=32 {
+            regions.push(RegionOption {
+                id: Some(format!("region-{i:02}")),
+                label: format!("Region {i:02}"),
+                rtt_ms: Some(30 + i as u16),
+                player_hosted: false,
+                host_name: String::new(),
+                free_seats: 20,
+            });
+        }
+        let mut st = UiState::default();
+        let mut lobby = Lobby::open(TAB_CREATE);
+        lobby.set_regions(regions);
+        lobby.game_name.set_text("baal-1");
+        let region_did = region_dropdown_id(CREATE_REGION_SCOPE);
+
+        let mut field_rect = Rect::new(0., 0., 0., 0.);
+        let mut join_tab_center = [0.; 2];
+        let mut tabs_bottom = 0f32;
+        frames(&assets, &mut fonts, &mut st, &[idle()], w, h, |ui, _| {
+            field_rect = create_region_rects(ui, &l.create_game).1;
+            let tabs = l.lobby.get("LobbyTabs").unwrap();
+            let tab_size = crate::jsonc::xy_of(tabs.fields.get("tabSize"));
+            let tab_pad = crate::jsonc::xy_of(tabs.fields.get("tabPadding"));
+            let join_origin = tree::origin(ui, tabs, [tab_size[0] + tab_pad[0], tab_pad[1]]);
+            let join_rect = Rect::new(join_origin[0], join_origin[1], ui.px(tab_size[0]), ui.px(tab_size[1]));
+            join_tab_center = join_rect.center();
+            tabs_bottom = join_rect.bottom();
+            let _ = lobby.draw(ui, &l, &frame, &[]);
+        });
+
+        frames(&assets, &mut fonts, &mut st, &click(field_rect.center()), w, h, |ui, _| {
+            let _ = lobby.draw(ui, &l, &frame, &[]);
+        });
+        assert_eq!(st.open_dropdown, Some(region_did));
+
+        // Capped list stays strictly inside the viewport and below LobbyTabs.
+        let (layout, leaked_ev) = {
+            let input = idle();
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, w, h);
+            let layout = super::super::region_dropdown_layout(&ui, field_rect, lobby.regions.len(), true);
+            assert!(layout.list_rect.y >= ui.px(8.) - 0.01);
+            assert!(layout.list_rect.y >= tabs_bottom, "open dropdown must not overlap LobbyTabs");
+            let ev = lobby.draw(&mut ui, &l, &frame, &[TextKey::Char('x'), TextKey::Tab, TextKey::Enter]);
+            for q in &ui.top.quads {
+                assert!(q.dst[1] >= -0.01 && q.dst[1] + q.dst[3] <= h as f32 + 0.01);
+            }
+            (layout, ev)
+        };
+        assert_eq!(leaked_ev, None, "Enter/Tab/typing must not submit or edit while region dropdown is open");
+        assert_eq!(lobby.game_name.text(), "baal-1");
+        assert_eq!(lobby.focus, 0);
+        assert_eq!(st.open_dropdown, Some(region_did));
+
+        // Escape closes the open region dropdown without exiting the lobby.
+        let mut esc_ev = None;
+        frames(&assets, &mut fonts, &mut st, &[idle()], w, h, |ui, _| {
+            esc_ev = lobby.draw(ui, &l, &frame, &[TextKey::Escape]);
+        });
+        assert_eq!(esc_ev, None);
+        assert_eq!(st.open_dropdown, None);
+
+        // Clicking LobbyTabs (Join Game tab) while open closes dropdown without switching tabs.
+        frames(&assets, &mut fonts, &mut st, &click(field_rect.center()), w, h, |ui, _| {
+            let _ = lobby.draw(ui, &l, &frame, &[]);
+        });
+        assert_eq!(st.open_dropdown, Some(region_did));
+        let mut tab_ev = None;
+        frames(&assets, &mut fonts, &mut st, &click(join_tab_center), w, h, |ui, _| {
+            if let Some(e) = lobby.draw(ui, &l, &frame, &[]) {
+                tab_ev = Some(e);
+            }
+        });
+        assert_eq!(tab_ev, None);
+        assert_eq!(lobby.tab, TAB_CREATE, "clicking over LobbyTabs while region dropdown is open must not switch tabs");
+        assert_eq!(st.open_dropdown, None);
+
+        // Re-open, wheel-scroll to row 32, and select it.
+        frames(&assets, &mut fonts, &mut st, &click(field_rect.center()), w, h, |ui, _| {
+            let _ = lobby.draw(ui, &l, &frame, &[]);
+        });
+        let wheel_down = crate::ui::Input { cursor: layout.list_rect.center(), wheel: -40, dt: 1. / 60., ..Default::default() };
+        frames(&assets, &mut fonts, &mut st, &[wheel_down], w, h, |ui, _| {
+            let _ = lobby.draw(ui, &l, &frame, &[]);
+        });
+        let last_row = [layout.rows_rect.x + 30., layout.rows_rect.bottom() - layout.pitch * 0.5];
+        frames(&assets, &mut fonts, &mut st, &click(last_row), w, h, |ui, _| {
+            let _ = lobby.draw(ui, &l, &frame, &[]);
+        });
+        assert_eq!(lobby.selected_region, 32);
+        assert_eq!(st.open_dropdown, None);
+        assert_eq!(lobby.tab, TAB_CREATE);
+
+        // Modal opening while region dropdown is open clears dropdown and emits zero top quads.
+        frames(&assets, &mut fonts, &mut st, &click(field_rect.center()), w, h, |ui, _| {
+            let _ = lobby.draw(ui, &l, &frame, &[]);
+        });
+        assert_eq!(st.open_dropdown, Some(region_did));
+        lobby.show_message("Notice");
+        {
+            let input = idle();
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, w, h);
+            let _ = lobby.draw(&mut ui, &l, &frame, &[]);
+            assert!(ui.top.quads.is_empty(), "modal must suppress region dropdown top-layer rendering");
+        }
+        assert_eq!(st.open_dropdown, None);
+        frames(&assets, &mut fonts, &mut st, &[idle()], w, h, |ui, _| {
+            let _ = lobby.draw(ui, &l, &frame, &[TextKey::Escape]);
+        });
+        assert!(lobby.message.is_none());
+
+        // Enter once dropdown is closed emits Create with the scrolled selection and leaves dropdown closed.
+        let mut created = None;
+        frames(&assets, &mut fonts, &mut st, &[idle()], w, h, |ui, _| {
+            created = lobby.draw(ui, &l, &frame, &[TextKey::Enter]);
+        });
+        assert_eq!(st.open_dropdown, None);
+        assert_eq!(
+            created,
+            Some(LobbyEvent::Create(NewGameRequest {
+                name: "baal-1".into(),
+                password: String::new(),
+                description: String::new(),
+                difficulty: 0,
+                max_players: 8,
+                level_difference: 0xff,
+                preferred_region: Some("region-32".into()),
+                allow_community: false,
+            }))
+        );
+    }
+
+    #[test]
+    fn installed_join_game_row_4digit_ping_and_community_badge_do_not_collide() {
+        let (assets, mut fonts) = installed();
+        let l = Layouts::load(&assets).expect("installed realm layouts");
+        let (w, h) = (1920, 1080);
+        let list_i = l.join_game.index("GamesList").unwrap();
+        let tpl = l.join_game.index_in(list_i, "Template").unwrap();
+        let name_node = &l.join_game.nodes[l.join_game.index_in(tpl, "GameName").unwrap()];
+        let count_node = &l.join_game.nodes[l.join_game.index_in(tpl, "PlayerCount").unwrap()];
+        let g = GameRow {
+            name: "WWWWWWWWWWWWWWW".into(),
+            players: 8,
+            region_label: "US East".into(),
+            ping_ms: Some(9999),
+            player_hosted: true,
+            host_name: "LongHostName123".into(),
+        };
+        let mut st = UiState::default();
+        let input = idle();
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, w, h);
+        let row_rect = tree::rect(&ui, &l.join_game.nodes[tpl], [0., 0.]);
+        let name_r = {
+            let mut r = tree::rect(&ui, name_node, [0., 0.]);
+            r.w = (r.w - ui.px(68.)).max(0.);
+            r
+        };
+        let count_r = tree::rect(&ui, count_node, [-64., 0.]);
+        let count_w = ui.text_width("8", &count_node.style("style"));
+        let ping_st = Style::new(Face::BlizzardGlobal, 15., GameRow::ping_color(9999)).align(HAlign::Right, VAlign::Center);
+        let ping_w = ui.text_width("9999 ms", &ping_st);
+        let dot_x = row_rect.right() - ui.px(6.) - ping_w - ui.px(5.) - ui.px(8.).max(4.);
+        assert!(name_r.right() < count_r.x, "GameName/badge right {} must clear PlayerCount left {}", name_r.right(), count_r.x);
+        assert!(count_r.x + count_w < dot_x, "PlayerCount right {} must clear 4-digit ping dot {}", count_r.x + count_w, dot_x);
+        game_row(&mut ui, &l.join_game, Some(tpl), [0., 0.], &g);
+        for q in &ui.list.quads {
+            assert!(q.dst[0] >= row_rect.x - 1. && q.dst[0] + q.dst[2] <= row_rect.right() + 1., "row quad overflows row_rect: {:?}", q.dst);
+        }
     }
 }

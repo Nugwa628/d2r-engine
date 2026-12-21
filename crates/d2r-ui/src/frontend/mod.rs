@@ -35,14 +35,313 @@ pub mod text_input;
 pub mod tree;
 pub mod waiting;
 
-use crate::assets::Assets;
+use crate::assets::{Assets, Face};
+use crate::draw::Rect;
 use crate::jsonc;
-use crate::text::Style;
-use crate::ui::{ScrollParts, Ui};
+use crate::text::{HAlign, Style, VAlign};
+use crate::ui::{id, Id, ScrollParts, Ui};
 use serde_json::Value;
 use tree::{Node, Tree};
 
 pub use text_input::{Charset, TextEvent, TextInput, TextKey};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegionOption {
+    /// None = Auto (Lowest Ping); Some(region_id) = explicit official or community region/host.
+    pub id: Option<String>,
+    pub label: String,
+    pub rtt_ms: Option<u16>,
+    pub player_hosted: bool,
+    pub host_name: String,
+    pub free_seats: u16,
+}
+
+impl RegionOption {
+    pub fn auto() -> Self {
+        Self {
+            id: None,
+            label: "Auto (Lowest Ping)".into(),
+            rtt_ms: None,
+            player_hosted: false,
+            host_name: String::new(),
+            free_seats: 0,
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        if self.id.is_none() {
+            return if self.label.is_empty() { "Auto (Lowest Ping)".into() } else { self.label.clone() };
+        }
+        let base = if self.player_hosted {
+            let host = if !self.host_name.is_empty() {
+                self.host_name.as_str()
+            } else if !self.label.is_empty() {
+                self.label.as_str()
+            } else {
+                "Host"
+            };
+            format!("[Community: {host}]")
+        } else if !self.label.is_empty() {
+            self.label.clone()
+        } else {
+            self.id.clone().unwrap_or_default()
+        };
+        match self.rtt_ms {
+            Some(ms) => format!("{base} · {ms} ms"),
+            None => base,
+        }
+    }
+
+    pub fn preference(&self) -> (Option<String>, bool) {
+        // Auto never routes to community hosts; allow_community is true only on explicit community selection.
+        match &self.id {
+            None => (None, false),
+            Some(id) => (Some(id.clone()), self.player_hosted),
+        }
+    }
+}
+
+pub(crate) fn update_region_list(current: &mut Vec<RegionOption>, selected: &mut usize, next: Vec<RegionOption>) {
+    let prev_id = current.get(*selected).and_then(|r| r.id.clone());
+    *current = next;
+    *selected = prev_id
+        .and_then(|id| current.iter().position(|r| r.id.as_deref() == Some(id.as_str())))
+        .unwrap_or(0);
+}
+
+pub(crate) fn selected_region_preference(regions: &[RegionOption], selected: usize) -> (Option<String>, bool) {
+    regions.get(selected).map_or((None, false), RegionOption::preference)
+}
+
+pub(crate) fn region_dropdown_id(scope: &str) -> Id {
+    id(&[scope, "RegionDropdown"])
+}
+
+pub(crate) fn draw_outline(ui: &mut Ui<'_>, r: Rect, thickness: f32, color: [f32; 4]) {
+    let t = thickness.max(1.);
+    for edge in [
+        Rect::new(r.x, r.y, r.w, t),
+        Rect::new(r.x, r.bottom() - t, r.w, t),
+        Rect::new(r.x, r.y, t, r.h),
+        Rect::new(r.right() - t, r.y, t, r.h),
+    ] {
+        ui.fill(edge, color);
+    }
+}
+
+fn fit_region_style(ui: &Ui<'_>, text: &str, max_w: f32, base: Style) -> Style {
+    if max_w <= 0. || ui.text_width(text, &base) <= max_w {
+        return base;
+    }
+    for size in [18., 16., 14.] {
+        if size < base.size {
+            let candidate = base.size(size);
+            if ui.text_width(text, &candidate) <= max_w {
+                return candidate;
+            }
+        }
+    }
+    base.size(14.)
+}
+
+const REGION_DROPDOWN_MAX_VISIBLE_ROWS: usize = 8;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RegionDropdownLayout {
+    pub list_rect: Rect,
+    pub rows_rect: Rect,
+    pub pitch: f32,
+    pub max_scroll: f32,
+}
+
+pub(crate) fn region_dropdown_layout(
+    ui: &Ui<'_>,
+    field_rect: Rect,
+    row_count: usize,
+    expand_upwards: bool,
+) -> RegionDropdownLayout {
+    let pitch = dropdown_list::row_rect(field_rect, 0, 1, expand_upwards).h;
+    let gap = dropdown_list::list_rect(field_rect, 1, expand_upwards).h - pitch;
+    let margin = ui.px(8.);
+    let vp = ui.viewport();
+    let avail_list_h = if expand_upwards {
+        (field_rect.y - (vp.y + margin)).max(0.)
+    } else {
+        ((vp.bottom() - margin) - field_rect.bottom()).max(0.)
+    };
+    let avail_rows_h = (avail_list_h - gap).max(0.);
+    let desired_rows = row_count.min(REGION_DROPDOWN_MAX_VISIBLE_ROWS);
+    let fit_rows = if pitch > 0. { (avail_rows_h / pitch).floor() as usize } else { 0 };
+    let rows_h = if fit_rows > 0 {
+        desired_rows.min(fit_rows) as f32 * pitch
+    } else {
+        avail_rows_h.min(desired_rows as f32 * pitch)
+    };
+    let list_h = if rows_h > 0. { gap + rows_h } else { 0. };
+    let list_rect = if expand_upwards {
+        Rect::new(field_rect.x, field_rect.y - list_h, field_rect.w, list_h)
+    } else {
+        Rect::new(field_rect.x, field_rect.bottom(), field_rect.w, list_h)
+    };
+    let rows_rect = if expand_upwards {
+        Rect::new(list_rect.x, list_rect.y, list_rect.w, rows_h)
+    } else {
+        Rect::new(list_rect.x, list_rect.y + gap, list_rect.w, rows_h)
+    };
+    let content_h = row_count as f32 * pitch;
+    let max_scroll = (content_h - rows_h).max(0.);
+    RegionDropdownLayout { list_rect, rows_rect, pitch, max_scroll }
+}
+
+pub(crate) fn region_dropdown(
+    ui: &mut Ui<'_>,
+    scope: &str,
+    field_rect: Rect,
+    selected: &mut usize,
+    regions: &[RegionOption],
+    enabled: bool,
+    expand_upwards: bool,
+) -> bool {
+    let did = region_dropdown_id(scope);
+    if regions.is_empty() {
+        *selected = 0;
+        if ui.st.open_dropdown == Some(did) {
+            ui.st.open_dropdown = None;
+            ui.st.scroll.remove(&did);
+        }
+        return false;
+    }
+    if *selected >= regions.len() {
+        *selected = 0;
+    }
+    let can_open = enabled && !ui.pointer_blocked();
+    if !can_open && ui.st.open_dropdown == Some(did) {
+        ui.st.open_dropdown = None;
+        ui.st.scroll.remove(&did);
+    }
+    let open = can_open && ui.st.open_dropdown == Some(did);
+    let resp = ui.interact(did, field_rect, enabled);
+    let frame = if !enabled { 2 } else if open || resp.held { 1 } else if resp.hovered { 3 } else { 0 };
+    let has_art = ui.sheet("PANEL/DropdownButton_Large_Center").is_some()
+        && ui.sheet("PANEL/DropdownButton_Large_Left").is_some()
+        && ui.sheet("PANEL/DropdownButton_Large_Right").is_some();
+    if has_art {
+        ui.growable(
+            "PANEL/DropdownButton_Large_Left",
+            "PANEL/DropdownButton_Large_Center",
+            "PANEL/DropdownButton_Large_Right",
+            frame,
+            field_rect,
+            false,
+        );
+    } else {
+        let bg = if !enabled {
+            [0.08, 0.08, 0.08, 0.85]
+        } else if open || resp.held {
+            [0.16, 0.14, 0.12, 0.95]
+        } else if resp.hovered {
+            [0.14, 0.13, 0.12, 0.95]
+        } else {
+            [0.09, 0.08, 0.08, 0.92]
+        };
+        ui.fill(field_rect, bg);
+        draw_outline(ui, field_rect, ui.px(2.), [0.52, 0.44, 0.28, 0.9]);
+    }
+    let text_color = jsonc::color_of(Some(&ui.assets.var("FontColorLightGold"))).unwrap_or([1., 0.96, 0.89, 1.]);
+    let base_style = Style::new(Face::BlizzardGlobal, 20., text_color).align(HAlign::Center, VAlign::Center);
+    let (ml, mr) = if has_art { (ui.px(16.), ui.px(54.)) } else { (ui.px(12.), ui.px(28.)) };
+    let text_r = Rect::new(field_rect.x + ml, field_rect.y, (field_rect.w - ml - mr).max(0.), field_rect.h);
+    let labels: Vec<String> = regions.iter().map(RegionOption::display_label).collect();
+    if let Some(current) = labels.get(*selected) {
+        let st = fit_region_style(ui, current, text_r.w, base_style);
+        ui.push_clip(text_r);
+        ui.text(current, &st, text_r);
+        ui.pop_clip();
+    }
+    if resp.clicked && can_open {
+        if open {
+            ui.st.open_dropdown = None;
+            ui.st.scroll.remove(&did);
+        } else {
+            ui.st.open_dropdown = Some(did);
+            ui.st.scroll.insert(did, 0.);
+        }
+    }
+    let old = *selected;
+    if open && enabled && !ui.pointer_blocked() {
+        let layout = region_dropdown_layout(ui, field_rect, labels.len(), expand_upwards);
+        let list_r = layout.list_rect;
+        let rows_r = layout.rows_rect;
+        let pitch = layout.pitch;
+        let max_scroll = layout.max_scroll;
+        let mut scroll = ui.st.scroll.get(&did).copied().unwrap_or(0.).clamp(0., max_scroll);
+        if max_scroll > 0. && list_r.contains(ui.input.cursor) && ui.input.wheel != 0 {
+            scroll = (scroll - ui.input.wheel as f32 * pitch).clamp(0., max_scroll);
+        }
+        ui.st.scroll.insert(did, scroll);
+        let scrollbar_w = if max_scroll > 0. { ui.px(8.).max(4.) } else { 0. };
+        let scrollbar_pad = if max_scroll > 0. { ui.px(3.).max(2.) } else { 0. };
+        let track_r = Rect::new(
+            rows_r.right() - scrollbar_w - scrollbar_pad,
+            rows_r.y + scrollbar_pad,
+            scrollbar_w,
+            (rows_r.h - scrollbar_pad * 2.).max(0.),
+        );
+        let over_track = max_scroll > 0. && track_r.contains(ui.input.cursor);
+        let text_right_pad = ui.px(10.) + if max_scroll > 0. { scrollbar_w + scrollbar_pad * 2. } else { 0. };
+        let mut chosen = None;
+        std::mem::swap(&mut ui.list, &mut ui.top);
+        ui.push_clip(rows_r);
+        for (i, label) in labels.iter().enumerate() {
+            let ir = Rect::new(rows_r.x, rows_r.y + pitch * i as f32 - scroll, rows_r.w, pitch);
+            if ir.bottom() <= rows_r.y || ir.y >= rows_r.bottom() {
+                continue;
+            }
+            let vis_ir = ir.intersect(&rows_r);
+            let hov = !over_track && vis_ir.contains(ui.input.cursor);
+            let row_text_r = Rect::new(ir.x + ui.px(10.), ir.y, (ir.w - ui.px(10.) - text_right_pad).max(0.), ir.h);
+            let row_color = dropdown_list::text_color(ui, hov);
+            let st = fit_region_style(ui, label, row_text_r.w, base_style.color(row_color));
+            dropdown_list::draw_row(ui, ir, hov);
+            ui.push_clip(row_text_r);
+            ui.text(label, &st, row_text_r);
+            ui.pop_clip();
+            if hov && ui.input.pressed {
+                chosen = Some(i);
+            }
+        }
+        if max_scroll > 0. && track_r.h > 0. {
+            let content_h = labels.len() as f32 * pitch;
+            ui.fill(track_r, [0.05, 0.05, 0.05, 0.85]);
+            let thumb_h = (track_r.h * (rows_r.h / content_h)).clamp(ui.px(20.).min(track_r.h), track_r.h);
+            let frac = (scroll / max_scroll).clamp(0., 1.);
+            let thumb_y = track_r.y + (track_r.h - thumb_h) * frac;
+            let thumb_r = Rect::new(track_r.x + 1., thumb_y, (track_r.w - 2.).max(1.), thumb_h);
+            ui.fill(thumb_r, [0.68, 0.58, 0.36, 0.92]);
+        }
+        ui.pop_clip();
+        std::mem::swap(&mut ui.list, &mut ui.top);
+        if ui.input.pressed {
+            ui.consumed = true;
+            if over_track {
+                let frac = ((ui.input.cursor[1] - track_r.y) / track_r.h.max(1.)).clamp(0., 1.);
+                ui.st.scroll.insert(did, (frac * max_scroll).clamp(0., max_scroll));
+            } else {
+                if let Some(i) = chosen {
+                    *selected = i;
+                }
+                if !field_rect.contains(ui.input.cursor) {
+                    ui.st.open_dropdown = None;
+                    ui.st.scroll.remove(&did);
+                }
+            }
+        }
+        if list_r.contains(ui.input.cursor) {
+            ui.blocked = true;
+        }
+    }
+    *selected != old
+}
 
 /// MCP class order (Amazon = 0) and the installed class name keys.
 pub const CLASS_KEYS: [&str; 8] = ["Amazon", "Sorceress", "Necromancer", "Paladin", "Barbarian", "Druid", "Assassin", "Warlock"];
@@ -384,6 +683,213 @@ mod tests {
     fn hms_formats() {
         assert_eq!(hms(0), "0:00:00");
         assert_eq!(hms(3725), "1:02:05");
+    }
+
+    #[test]
+    fn region_option_labels_and_preferences() {
+        let auto = RegionOption::auto();
+        assert_eq!(auto.display_label(), "Auto (Lowest Ping)");
+        assert_eq!(auto.preference(), (None, false));
+
+        // Even if player_hosted or rtt_ms are set on an Auto entry (id: None), Auto never opts into community hosts.
+        let spoofed_auto = RegionOption {
+            id: None,
+            label: String::new(),
+            rtt_ms: Some(12),
+            player_hosted: true,
+            host_name: "Sneaky".into(),
+            free_seats: 8,
+        };
+        assert_eq!(spoofed_auto.display_label(), "Auto (Lowest Ping)");
+        assert_eq!(spoofed_auto.preference(), (None, false));
+
+        let custom_auto = RegionOption { id: None, label: "Auto".into(), ..Default::default() };
+        assert_eq!(custom_auto.display_label(), "Auto");
+        assert_eq!(custom_auto.preference(), (None, false));
+
+        let official_no_rtt = RegionOption {
+            id: Some("us-east".into()),
+            label: "US East".into(),
+            rtt_ms: None,
+            player_hosted: false,
+            host_name: String::new(),
+            free_seats: 64,
+        };
+        assert_eq!(official_no_rtt.display_label(), "US East");
+        assert_eq!(official_no_rtt.preference(), (Some("us-east".into()), false));
+
+        let official_with_rtt = RegionOption { rtt_ms: Some(38), ..official_no_rtt };
+        assert_eq!(official_with_rtt.display_label(), "US East · 38 ms");
+        assert_eq!(official_with_rtt.preference(), (Some("us-east".into()), false));
+
+        let community_no_rtt = RegionOption {
+            id: Some("node-7".into()),
+            label: "FallbackLabel".into(),
+            rtt_ms: None,
+            player_hosted: true,
+            host_name: "Alice".into(),
+            free_seats: 12,
+        };
+        assert_eq!(community_no_rtt.display_label(), "[Community: Alice]");
+        assert_eq!(community_no_rtt.preference(), (Some("node-7".into()), true));
+
+        let community_with_rtt = RegionOption { rtt_ms: Some(94), ..community_no_rtt };
+        assert_eq!(community_with_rtt.display_label(), "[Community: Alice] · 94 ms");
+        assert_eq!(community_with_rtt.preference(), (Some("node-7".into()), true));
+
+        let community_label_fallback = RegionOption {
+            id: Some("node-8".into()),
+            label: "BobNode".into(),
+            rtt_ms: Some(55),
+            player_hosted: true,
+            host_name: String::new(),
+            free_seats: 4,
+        };
+        assert_eq!(community_label_fallback.display_label(), "[Community: BobNode] · 55 ms");
+        assert_eq!(community_label_fallback.preference(), (Some("node-8".into()), true));
+    }
+
+    #[test]
+    fn region_dropdown_clears_and_emits_no_top_rows_when_disabled_blocked_or_empty() {
+        let (assets, mut fonts) = testing::installed();
+        let (w, h) = (1920, 1080);
+        let field = Rect::new(300., 500., 220., 36.);
+        let scope = "test/region-guard";
+        let did = region_dropdown_id(scope);
+        let regions = vec![
+            RegionOption::auto(),
+            RegionOption { id: Some("us-east".into()), label: "US East".into(), rtt_ms: Some(32), player_hosted: false, host_name: String::new(), free_seats: 10 },
+            RegionOption { id: Some("eu-west".into()), label: "EU West".into(), rtt_ms: Some(90), player_hosted: false, host_name: String::new(), free_seats: 10 },
+        ];
+        let row1_center = dropdown_list::row_rect(field, 1, regions.len(), false).center();
+        let press_row1 = crate::ui::Input { cursor: row1_center, down: true, pressed: true, dt: 1. / 60., ..Default::default() };
+
+        // Disabled dropdown clears open_dropdown, ignores clicks, and emits zero top quads.
+        let mut st = crate::ui::UiState::default();
+        st.open_dropdown = Some(did);
+        st.scroll.insert(did, 12.);
+        let mut selected = 0usize;
+        let mut ui = Ui::new(&assets, &mut fonts, &press_row1, &mut st, w, h);
+        let changed = region_dropdown(&mut ui, scope, field, &mut selected, &regions, false, false);
+        assert!(!changed);
+        assert_eq!(selected, 0);
+        assert!(ui.top.quads.is_empty(), "disabled dropdown must emit zero top-layer quads");
+        assert_eq!(ui.st.open_dropdown, None);
+
+        // Pointer-blocked dropdown clears open_dropdown, ignores clicks, and emits zero top quads.
+        st.open_dropdown = Some(did);
+        let mut ui = Ui::new(&assets, &mut fonts, &press_row1, &mut st, w, h);
+        let changed = ui.with_pointer_blocked(true, |ui| region_dropdown(ui, scope, field, &mut selected, &regions, true, false));
+        assert!(!changed);
+        assert_eq!(selected, 0);
+        assert!(ui.top.quads.is_empty(), "pointer-blocked dropdown must emit zero top-layer quads");
+        assert_eq!(ui.st.open_dropdown, None);
+
+        // Empty regions catalog clears open_dropdown and emits zero top quads.
+        st.open_dropdown = Some(did);
+        let mut ui = Ui::new(&assets, &mut fonts, &press_row1, &mut st, w, h);
+        let changed = region_dropdown(&mut ui, scope, field, &mut selected, &[], true, false);
+        assert!(!changed);
+        assert_eq!(selected, 0);
+        assert!(ui.top.quads.is_empty(), "empty catalog must emit zero top-layer quads");
+        assert_eq!(ui.st.open_dropdown, None);
+    }
+
+    #[test]
+    fn region_dropdown_33_rows_stays_in_viewport_and_scrolls_to_last_row() {
+        let (assets, mut fonts) = testing::installed();
+        let (w, h) = (1920, 1080);
+        let mut regions = vec![RegionOption::auto()];
+        for i in 1..=32 {
+            regions.push(RegionOption {
+                id: Some(format!("region-{i:02}")),
+                label: format!("Region {i:02}"),
+                rtt_ms: Some(20 + i as u16 * 3),
+                player_hosted: i % 5 == 0,
+                host_name: if i % 5 == 0 { format!("Host{i:02}") } else { String::new() },
+                free_seats: 16,
+            });
+        }
+        assert_eq!(regions.len(), 33);
+
+        let cases = [
+            ("test/lobby-up", Rect::new(600., 567., 182.5, 33.), true),
+            ("test/near-top-up", Rect::new(600., 120., 182.5, 33.), true),
+            ("test/play-down", Rect::new(820., 704., 248., 31.), false),
+            ("test/near-bottom-down", Rect::new(820., 920., 248., 31.), false),
+        ];
+
+        for (scope, field, up) in cases {
+            let did = region_dropdown_id(scope);
+            let mut st = crate::ui::UiState::default();
+            let mut selected = 5usize;
+
+            for input in testing::click(field.center()) {
+                let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, w, h);
+                region_dropdown(&mut ui, scope, field, &mut selected, &regions, true, up);
+            }
+            assert_eq!(st.open_dropdown, Some(did), "{scope}: clicking field opens dropdown");
+            assert_eq!(st.scroll.get(&did).copied(), Some(0.), "{scope}: opening resets scroll to 0");
+
+            let idle_in = testing::idle();
+            let layout = {
+                let mut ui = Ui::new(&assets, &mut fonts, &idle_in, &mut st, w, h);
+                let l = region_dropdown_layout(&ui, field, regions.len(), up);
+                region_dropdown(&mut ui, scope, field, &mut selected, &regions, true, up);
+                let margin = ui.px(8.);
+                if up {
+                    assert!(l.list_rect.y >= margin - 0.01, "{scope}: list top {} < margin {margin}", l.list_rect.y);
+                } else {
+                    assert!(l.list_rect.bottom() <= h as f32 - margin + 0.01, "{scope}: list bottom {} > {}", l.list_rect.bottom(), h as f32 - margin);
+                }
+                assert!(l.list_rect.y >= 0. && l.list_rect.bottom() <= h as f32, "{scope}: list out of viewport {:?}", l.list_rect);
+                let visible_rows = (l.rows_rect.h / l.pitch).round() as usize;
+                assert!(visible_rows <= REGION_DROPDOWN_MAX_VISIBLE_ROWS && l.max_scroll > 0., "{scope}: expected capped scrollable layout {l:?}");
+                assert!(!ui.top.quads.is_empty(), "{scope}: open dropdown should draw rows");
+                for q in &ui.top.quads {
+                    assert!(q.dst[1] >= -0.01 && q.dst[1] + q.dst[3] <= h as f32 + 0.01, "{scope}: quad out of viewport {:?}", q.dst);
+                }
+                l
+            };
+
+            // Row 0 (Auto) is at the top on open and selectable.
+            let row0_pt = [layout.rows_rect.x + 30., layout.rows_rect.y + layout.pitch * 0.5];
+            for input in testing::click(row0_pt) {
+                let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, w, h);
+                region_dropdown(&mut ui, scope, field, &mut selected, &regions, true, up);
+            }
+            assert_eq!(selected, 0, "{scope}: top row on open must select Auto (index 0)");
+            assert_eq!(st.open_dropdown, None);
+
+            // Re-open, wheel-scroll to the bottom, and select row 32.
+            for input in testing::click(field.center()) {
+                let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, w, h);
+                region_dropdown(&mut ui, scope, field, &mut selected, &regions, true, up);
+            }
+            let wheel_down = crate::ui::Input { cursor: layout.list_rect.center(), wheel: -40, dt: 1. / 60., ..Default::default() };
+            {
+                let mut ui = Ui::new(&assets, &mut fonts, &wheel_down, &mut st, w, h);
+                region_dropdown(&mut ui, scope, field, &mut selected, &regions, true, up);
+                for q in &ui.top.quads {
+                    assert!(q.dst[1] >= -0.01 && q.dst[1] + q.dst[3] <= h as f32 + 0.01, "{scope}: scrolled quad out of viewport {:?}", q.dst);
+                }
+            }
+            assert!((st.scroll.get(&did).copied().unwrap_or(0.) - layout.max_scroll).abs() < 0.01, "{scope}: wheel should scroll to max_scroll");
+            let last_row_pt = [layout.rows_rect.x + 30., layout.rows_rect.bottom() - layout.pitch * 0.5];
+            for input in testing::click(last_row_pt) {
+                let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, w, h);
+                region_dropdown(&mut ui, scope, field, &mut selected, &regions, true, up);
+            }
+            assert_eq!(selected, 32, "{scope}: scrolling down must reach row 32");
+            assert_eq!(st.open_dropdown, None);
+
+            // Re-opening resets scroll back to 0 so Auto is visible at top again.
+            for input in testing::click(field.center()) {
+                let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, w, h);
+                region_dropdown(&mut ui, scope, field, &mut selected, &regions, true, up);
+            }
+            assert_eq!(st.scroll.get(&did).copied(), Some(0.), "{scope}: reopen must reset scroll to 0");
+        }
     }
 
     /// Local research aid: writes installed layouts to `D2R_REALM_LAYOUT_DUMP` (a local directory, never
