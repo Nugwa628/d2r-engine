@@ -4,7 +4,7 @@
 //! InfoContainer `ClassTitle` and `ClassDescription`; InputContainer `NameLabel`, `InputBackground`
 //! (`FrontEnd_CharNameEntry`), `InputText` (`maxStringLength` 15, `alwaysAcceptsKeyInput`), `HardcoreCheckbox` and
 //! `LadderToggle` (`ToggleButtonWidget`); `ToMainMenu` `@UIBack`; `ToGame` `@UICreate`; the game version dropdown
-//! (`gameVersionNames` `@Classic`, `@Expansion`; `@RotWLong` hidden) opening upwards (`expandUpwards`).
+//! (`gameVersionNames` `@Classic`, `@Expansion`, and `@RotWLong` when `rotw_enabled` is true) opening upwards (`expandUpwards`).
 //! The class description keys are the classic ones (`strAmazonDesc` ... `strAssDesc`).
 //!
 //! Viewer-authored in place of the 3D figures (marked so on the wiki): each class area shows its installed class
@@ -49,6 +49,7 @@ pub struct NewCharacter {
     pub hardcore: bool,
     pub ladder: bool,
     pub expansion: bool,
+    pub rotw: bool,
 }
 
 /// Rollback switch for Character Create/Delete & Lobby Join-Game polish
@@ -104,7 +105,7 @@ pub struct CharacterCreate {
     pub name: TextInput,
     pub hardcore: bool,
     pub ladder: bool,
-    /// 0 Classic, 1 Expansion
+    /// 0 Classic, 1 Expansion, 2 Reign of the Warlock (when `rotw_enabled` is true)
     pub version: usize,
     /// the viewer-authored class names at the area feet (off when the host draws the 3D heroes)
     pub class_labels: bool,
@@ -112,6 +113,8 @@ pub struct CharacterCreate {
     pub validation_error: Option<String>,
     /// Offline TCP/IP creation: hides Ladder (offline characters are never Ladder).
     pub offline: bool,
+    /// Native 3.4 Reign of the Warlock creation: offers `@RotWLong` as version 2 and gates classes by version.
+    pub rotw_enabled: bool,
 }
 
 impl CharacterCreate {
@@ -140,22 +143,74 @@ impl Default for CharacterCreate {
             class_labels: true,
             validation_error: None,
             offline: false,
+            rotw_enabled: false,
         }
     }
 }
 
 impl CharacterCreate {
-    pub fn can_create(&self) -> bool {
-        if realm_polish_on() {
-            self.class.is_some() && validate_character_name(self.name.text()).is_ok()
+    /// Localization keys shown in the `GameVersionDropdown` for the current `rotw_enabled` flag.
+    pub fn version_keys(&self) -> &'static [&'static str] {
+        if self.rotw_enabled {
+            &["@Classic", "@Expansion", "@RotWLong"]
         } else {
-            self.class.is_some() && self.name.len() >= 2
+            &["@Classic", "@Expansion"]
+        }
+    }
+
+    /// Maximum selectable class ID for a game version index when `rotw_enabled` is true:
+    /// `0` Classic -> `0..=4` (Amazon..Barbarian),
+    /// `1` Expansion -> `0..=6` (Amazon..Assassin),
+    /// `2` Reign of the Warlock -> `0..=7` (Amazon..Warlock).
+    pub fn max_class_for_version(version: usize) -> u8 {
+        match version {
+            0 => 4,
+            1 => 6,
+            _ => 7,
+        }
+    }
+
+    /// Whether `class` is selectable for the current `rotw_enabled` flag and `version`.
+    pub fn class_allowed(&self, class: u8) -> bool {
+        if self.rotw_enabled {
+            class <= Self::max_class_for_version(self.version.min(2))
+        } else {
+            !(self.version >= 2 && class == 7)
+        }
+    }
+
+    /// Clamp `version` and clear `class` when incompatible with the current `rotw_enabled` flag / `version`.
+    pub fn clamp_version_and_class(&mut self) {
+        if !self.rotw_enabled {
+            if self.version >= 2 {
+                self.version = 1;
+                if self.class == Some(7) {
+                    self.class = None;
+                }
+            }
+        } else {
+            if self.version > 2 {
+                self.version = 2;
+            }
+            let max = Self::max_class_for_version(self.version);
+            if self.class.is_some_and(|c| c > max) {
+                self.class = None;
+            }
+        }
+    }
+
+    pub fn can_create(&self) -> bool {
+        let class_ok = self.class.is_some_and(|c| self.class_allowed(c));
+        if realm_polish_on() {
+            class_ok && validate_character_name(self.name.text()).is_ok()
+        } else {
+            class_ok && self.name.len() >= 2
         }
     }
 
     /// Exact human-readable reason why Create is currently disabled, if any.
     pub fn validation_hint(&self) -> Option<&'static str> {
-        if self.class.is_none() {
+        if !self.class.is_some_and(|c| self.class_allowed(c)) {
             return Some("Select a hero class first.");
         }
         validate_character_name(self.name.text()).err()
@@ -163,14 +218,25 @@ impl CharacterCreate {
 
     fn request(&self) -> Option<CreateEvent> {
         let class = self.class?;
+        let version = if self.rotw_enabled { self.version.min(2) } else { self.version.min(1) };
         let ladder = if self.offline { false } else { self.ladder };
-        self.can_create().then(|| CreateEvent::Create(NewCharacter { name: self.name.text().to_string(), class, hardcore: self.hardcore, ladder, expansion: self.version == 1 }))
+        self.can_create().then(|| {
+            CreateEvent::Create(NewCharacter {
+                name: self.name.text().to_string(),
+                class,
+                hardcore: self.hardcore,
+                ladder,
+                expansion: version >= 1,
+                rotw: self.rotw_enabled && version == 2,
+            })
+        })
     }
 
     pub fn draw(&mut self, ui: &mut Ui<'_>, l: &Layouts, busy: bool, keys: &[TextKey]) -> Option<CreateEvent> {
         let t: &Tree = &l.create;
         let mut out = None;
         let polish = realm_polish_on();
+        self.clamp_version_and_class();
         if self.offline {
             self.ladder = false;
         }
@@ -200,15 +266,15 @@ impl CharacterCreate {
         }
         let max_len = t.get("InputText").and_then(|n| n.num("maxStringLength")).unwrap_or(15.) as usize;
         self.name.max_chars = max_len;
-        let versions: Vec<String> = ["@Classic", "@Expansion"].iter().map(|k| ui.assets.text(k)).collect();
+        let versions: Vec<String> = self.version_keys().iter().map(|k| ui.assets.text(k)).collect();
         let class_title_style = t.get("ClassTitle").map(|n| n.style("style"));
-        let can_create = self.can_create();
         let hidden = if self.offline { HIDDEN_OFFLINE } else { HIDDEN };
         walk(ui, t, [0., 0.], hidden, |ui, _, n| {
             if n.kind == "HDCharacterSelectorWidget" {
                 let Some(class) = CLASS_KEYS.iter().position(|k| *k == n.name) else { return true };
+                let class_allowed = self.class_allowed(class as u8);
                 let r = tree::rect(ui, n, [0., 0.]);
-                let resp = ui.interact(id(&["frontend/create/class", &n.name]), r, !busy);
+                let resp = ui.interact(id(&["frontend/create/class", &n.name]), r, !busy && class_allowed);
                 if resp.clicked && self.class != Some(class as u8) {
                     // HYPOTHESIS (sounds.txt rows `cursor_<class>_select` / `_deselect`, classic index 17 to 26 and
                     // 4707 to 4710, redirected to the `_hd` rows; no layout names them): the chosen class's select
@@ -225,7 +291,9 @@ impl CharacterCreate {
                 if let (Some(mut st), true) = (class_title_style, self.class_labels) {
                     let chosen = self.class == Some(class as u8);
                     st.h = crate::text::HAlign::Center;
-                    if !(chosen || resp.hovered) {
+                    if !class_allowed {
+                        st.color = [st.color[0] * 0.30, st.color[1] * 0.30, st.color[2] * 0.30, st.color[3] * 0.6];
+                    } else if !(chosen || resp.hovered) {
                         st.color = [st.color[0] * 0.55, st.color[1] * 0.55, st.color[2] * 0.55, st.color[3]];
                     }
                     let label = ui.assets.text(&format!("@{}", CLASS_KEYS[class]));
@@ -292,7 +360,9 @@ impl CharacterCreate {
                     true
                 }
                 "GameVersionDropdown" => {
-                    tree::dropdown(ui, "frontend/create", n, [0., 0.], &mut self.version, &versions, !busy);
+                    if tree::dropdown(ui, "frontend/create", n, [0., 0.], &mut self.version, &versions, !busy) {
+                        self.clamp_version_and_class();
+                    }
                     true
                 }
                 "ToMainMenu" => {
@@ -302,7 +372,7 @@ impl CharacterCreate {
                     true
                 }
                 "ToGame" => {
-                    if tree::button(ui, "frontend/create", n, [0., 0.], !busy && can_create) {
+                    if tree::button(ui, "frontend/create", n, [0., 0.], !busy && self.can_create()) {
                         out = self.request();
                     }
                     true
@@ -344,7 +414,7 @@ mod tests {
         c.class = Some(1);
         assert!(!c.can_create());
         c.name.set_text("Ab");
-        assert_eq!(c.request(), Some(CreateEvent::Create(NewCharacter { name: "Ab".into(), class: 1, hardcore: false, ladder: false, expansion: true })));
+        assert_eq!(c.request(), Some(CreateEvent::Create(NewCharacter { name: "Ab".into(), class: 1, hardcore: false, ladder: false, expansion: true, rotw: false })));
     }
 
     #[test]
@@ -420,7 +490,7 @@ mod tests {
             let list = run(&mut screen, &mut st, &[idle()], &[], &mut fonts);
             dump(&format!("create-{}.png", class.to_ascii_lowercase()), &list, &fonts, w, h);
         }
-        assert_eq!(events, vec![CreateEvent::Create(NewCharacter { name: "Zephyra_x".into(), class: 1, hardcore: true, ladder: false, expansion: true })], "frame {}", png.display());
+        assert_eq!(events, vec![CreateEvent::Create(NewCharacter { name: "Zephyra_x".into(), class: 1, hardcore: true, ladder: false, expansion: true, rotw: false })], "frame {}", png.display());
         // the Sorceress's select cue, Hardcore on, Ladder on and off (its single `sound`), then Create (ToGame has no
         // sound)
         assert_eq!(sounds, vec!["cursor_sorceress_select_hd", "cursor_hardcore_flag_hd", "cursor_character_flag_hd", "cursor_character_flag_hd"]);
@@ -439,6 +509,131 @@ mod tests {
                 hardcore: true,
                 ladder: false,
                 expansion: true,
+                rotw: false,
+            }))
+        );
+    }
+
+    #[test]
+    fn rotw_disabled_offers_two_versions_and_clamps_when_turned_off() {
+        let mut c = CharacterCreate::default();
+        assert!(!c.rotw_enabled);
+        assert_eq!(c.version, 1);
+        assert_eq!(c.version_keys(), &["@Classic", "@Expansion"]);
+
+        // Switching off rotw_enabled while on version 2 clamps to Expansion (1) and clears Warlock (7).
+        c.rotw_enabled = true;
+        c.version = 2;
+        c.class = Some(7);
+        c.name.set_text("Ashveil");
+        c.rotw_enabled = false;
+        assert!(!c.can_create());
+        assert_eq!(c.request(), None);
+        c.clamp_version_and_class();
+        assert_eq!((c.version, c.class), (1, None));
+
+        // Non-Warlock class survives the clamp from version 2 -> 1 and emits expansion without rotw.
+        c.rotw_enabled = true;
+        c.version = 2;
+        c.class = Some(1);
+        c.rotw_enabled = false;
+        c.clamp_version_and_class();
+        assert_eq!((c.version, c.class), (1, Some(1)));
+        assert_eq!(
+            c.request(),
+            Some(CreateEvent::Create(NewCharacter {
+                name: "Ashveil".into(),
+                class: 1,
+                hardcore: false,
+                ladder: false,
+                expansion: true,
+                rotw: false,
+            }))
+        );
+    }
+
+    #[test]
+    fn rotw_enabled_offers_three_versions_gates_classes_and_emits_edition_flags() {
+        let mut c = CharacterCreate { rotw_enabled: true, version: 2, ..CharacterCreate::default() };
+        assert_eq!(c.version_keys(), &["@Classic", "@Expansion", "@RotWLong"]);
+        c.name.set_text("HeroName");
+
+        // Version 2 (Reign of the Warlock): classes 0..=7 allowed; emits expansion=true, rotw=true.
+        for class in 0..=7u8 {
+            assert!(c.class_allowed(class), "version 2 should allow class {class}");
+        }
+        c.class = Some(7);
+        assert_eq!(
+            c.request(),
+            Some(CreateEvent::Create(NewCharacter {
+                name: "HeroName".into(),
+                class: 7,
+                hardcore: false,
+                ladder: false,
+                expansion: true,
+                rotw: true,
+            }))
+        );
+        c.class = Some(1);
+        assert_eq!(
+            c.request(),
+            Some(CreateEvent::Create(NewCharacter {
+                name: "HeroName".into(),
+                class: 1,
+                hardcore: false,
+                ladder: false,
+                expansion: true,
+                rotw: true,
+            }))
+        );
+
+        // Switching 2 -> 1 (Expansion): clears Warlock (7), allows 0..=6, emits expansion=true, rotw=false.
+        c.class = Some(7);
+        c.version = 1;
+        assert!(!c.class_allowed(7));
+        assert!(!c.can_create());
+        c.clamp_version_and_class();
+        assert_eq!(c.class, None);
+        for class in 0..=6u8 {
+            assert!(c.class_allowed(class), "version 1 should allow class {class}");
+        }
+        c.class = Some(6);
+        assert_eq!(
+            c.request(),
+            Some(CreateEvent::Create(NewCharacter {
+                name: "HeroName".into(),
+                class: 6,
+                hardcore: false,
+                ladder: false,
+                expansion: true,
+                rotw: false,
+            }))
+        );
+
+        // Switching 1 -> 0 (Classic): clears Druid/Assassin/Warlock (>4), keeps 0..=4, emits expansion=false, rotw=false.
+        for dropped in [5u8, 6, 7] {
+            c.version = 2;
+            c.class = Some(dropped);
+            c.version = 0;
+            assert!(!c.class_allowed(dropped), "version 0 must block class {dropped}");
+            assert!(!c.can_create());
+            c.clamp_version_and_class();
+            assert_eq!(c.class, None);
+        }
+        c.version = 1;
+        c.class = Some(4);
+        c.version = 0;
+        c.clamp_version_and_class();
+        assert_eq!(c.class, Some(4));
+        assert_eq!(
+            c.request(),
+            Some(CreateEvent::Create(NewCharacter {
+                name: "HeroName".into(),
+                class: 4,
+                hardcore: false,
+                ladder: false,
+                expansion: false,
+                rotw: false,
             }))
         );
     }
