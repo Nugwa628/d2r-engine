@@ -204,13 +204,17 @@ const MAX_CANDIDATES: usize = 40;
 
 /// The buffer entries (rarity, flags) PickTile can return: a zero rarity sum always returns the first entry
 /// (no draw); a positive sum draws `1..=total`, which never lands on a zero-rarity entry.
-fn reachable_candidates(buffer: &[(i32, [u8; 25])]) -> impl Iterator<Item = &(i32, [u8; 25])> {
-    let total = buffer.iter().fold(0i32, |s, c| s.wrapping_add(c.0));
-    buffer.iter().enumerate().filter(move |&(i, c)| match total {
-        0 => i == 0,
-        t if t > 0 => c.0 > 0,
-        _ => true,
-    }).map(|(_, c)| c)
+/// Rejects negative rarities and signed `i32` sum overflow, matching the server picker.
+fn reachable_candidates(buffer: &[(i32, [u8; 25])]) -> Result<impl Iterator<Item = [u8; 25]> + '_> {
+    let total = buffer
+        .iter()
+        .try_fold(0_i32, |sum, &(rarity, _)| sum.checked_add(rarity).filter(|_| rarity >= 0))
+        .ok_or_else(|| cerr("invalid DT1 rarity sum"))?;
+    Ok(buffer
+        .iter()
+        .enumerate()
+        .filter(move |&(i, &(rarity, _))| if total == 0 { i == 0 } else { rarity > 0 })
+        .map(|(_, &(_, flags))| flags))
 }
 
 /// Immutable original tables shared by every piece.
@@ -522,7 +526,7 @@ impl Builder<'_, '_> {
                 candidates.push((name.clone(), i));
             }
         }
-        let distinct: BTreeSet<[u8; 25]> = reachable_candidates(&buffer).map(|(_, f)| *f).collect();
+        let distinct: BTreeSet<[u8; 25]> = reachable_candidates(&buffer)?.collect();
         let status = match distinct.len() {
             0 => Status::Unresolved,
             1 => Status::Invariant,
@@ -859,7 +863,7 @@ mod source_identity_tests {
 
     /// Collision of a 1x1 preset (Def 9, Dt1Mask 6 = LvlTypes 7 files 2 and 3, DS1 header listing `header`) whose floor cell has
     /// key (0, 3, 5); `cave/b.dt1` and `cave/c.dt1` hold `b` and `c`.
-    fn preset_collision(header: &str, b: &[u8], c: &[u8]) -> PieceCollision {
+    fn try_preset_collision(header: &str, b: &[u8], c: &[u8]) -> Result<PieceCollision> {
         let table = |s: &str| s.as_bytes().to_vec();
         let mut files = HashMap::new();
         files.insert(
@@ -880,7 +884,11 @@ mod source_identity_tests {
         let mut src = Files(files);
         let tables = CollisionTables::load(&mut src).unwrap();
         let layout = json!({"gridWidth": 1, "gridHeight": 1, "levelId": 40, "tiles": [{"def": 9, "fileIndex": 0, "x": 0, "y": 0}]});
-        piece_collision(&layout, 0, &PieceFloors::default(), &tables, &mut CollisionReader::new(&mut src)).unwrap()
+        piece_collision(&layout, 0, &PieceFloors::default(), &tables, &mut CollisionReader::new(&mut src))
+    }
+
+    fn preset_collision(header: &str, b: &[u8], c: &[u8]) -> PieceCollision {
+        try_preset_collision(header, b, c).unwrap()
     }
 
     fn lib_tile(lib: &str, index: u32) -> (String, u32) {
@@ -930,5 +938,19 @@ mod source_identity_tests {
         assert_eq!(r.candidates.len(), MAX_CANDIDATES);
         assert_eq!((r.candidates[0].clone(), r.candidates[39].clone()), (lib_tile(CAVE_B, 44), lib_tile(CAVE_B, 5)));
         assert_eq!((r.status, r.flags), (Status::Invariant, Some([0x00; 25])));
+    }
+
+    #[test]
+    fn negative_rarity_is_rejected() {
+        let b = dt1_with_tiles(&[(0, 3, 5, 1, 0x00), (0, 3, 5, -1, 0x01)]);
+        let err = try_preset_collision("", &b, &empty_dt1()).unwrap_err();
+        assert!(err.to_string().contains("invalid DT1 rarity sum"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rarity_sum_overflow_is_rejected() {
+        let b = dt1_with_tiles(&[(0, 3, 5, i32::MAX, 0x00), (0, 3, 5, 1, 0x01)]);
+        let err = try_preset_collision("", &b, &empty_dt1()).unwrap_err();
+        assert!(err.to_string().contains("invalid DT1 rarity sum"), "unexpected error: {err}");
     }
 }
