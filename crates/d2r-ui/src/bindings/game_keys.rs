@@ -369,7 +369,9 @@ impl GameKeys {
     /// The first and the last bound skill key names (Skill 1..16, Key 1), for the skill select help line
     /// `SkillSelectSkillBindingHelpText` (HYPOTHESIS: first .. last bound).
     pub fn skill_bind_range(&self, strings: &dyn Fn(&str) -> Option<String>) -> Option<(String, String)> {
-        let bound: Vec<Input> = (1..=16u8).filter_map(|n| self.inputs(GameCommand::Skill(n))[0]).collect();
+        let bound: Vec<Input> = (1..=16u8)
+            .filter_map(|n| self.inputs(GameCommand::Skill(n)).into_iter().flatten().next())
+            .collect();
         let name = |i: &Input| i.name_key().resolve(strings);
         Some((name(bound.first()?), name(bound.last()?)))
     }
@@ -610,6 +612,22 @@ mod tests {
         assert_eq!(g.label(GameCommand::Belt(2), &strings).as_deref(), Some("2"));
         assert_eq!(g.label(GameCommand::Skill(9), &strings), None);
         assert_eq!(g.skill_bind_range(&strings), Some(("F1".into(), "F8".into())));
+    }
+
+    #[test]
+    fn skill_bind_range_includes_slots_bound_only_on_key2() {
+        let strings = |_: &str| None;
+        let mut g = GameKeys::defaults();
+        g.set_inputs(GameCommand::Skill(1), [None, Some(Input::Key(0x51))]);
+        g.set_inputs(GameCommand::Skill(9), [None, Some(Input::Key(0x5A))]);
+        assert_eq!(g.skill_bind_range(&strings), Some(("Q".into(), "Z".into())));
+
+        for n in 1..=16u8 {
+            g.set_inputs(GameCommand::Skill(n), [None, None]);
+        }
+        assert_eq!(g.skill_bind_range(&strings), None);
+        g.set_inputs(GameCommand::Skill(12), [None, Some(Input::Key(0x74))]);
+        assert_eq!(g.skill_bind_range(&strings), Some(("F5".into(), "F5".into())));
     }
 
     #[test]

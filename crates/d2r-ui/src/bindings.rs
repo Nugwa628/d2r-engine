@@ -285,13 +285,28 @@ pub const COMMANDS: &[Command] = &[
     Command { id: "hireling", game_name: Some("Cfghireling"), name: "Mercenary Screen", kind: Kind::Press, legacy: Input::Key(0x4F), defaults: [None, None] },
     Command { id: "loot_filter", game_name: Some("LootFilterOpenHotkey"), name: "Loot Filter Screen", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
     Command { id: "show_items_unfiltered", game_name: Some("CfgShowItemsUnfiltered"), name: "Show Items (Unfiltered)", kind: Kind::Held, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "belt_show", game_name: Some("CfgBeltShow"), name: "Show Belt", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "belt1", game_name: Some("CfgBelt1"), name: "Use Belt 1", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "belt2", game_name: Some("CfgBelt2"), name: "Use Belt 2", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "belt3", game_name: Some("CfgBelt3"), name: "Use Belt 3", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "belt4", game_name: Some("CfgBelt4"), name: "Use Belt 4", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
 ];
 
 /// ui: commands that only a host (the connected client) uses: hidden from the viewer's own Controls list
 /// ([`key_rows_for`]). A file written before such a row existed gives the row its host default, and that input leaves
 /// the viewer-only rows (`game_name` None) that held it (HOST POLICY: the game's own default key wins over a viewer
 /// convenience key, so the list never names one key twice).
-pub const HOST_ROWS: [&str; 4] = ["party", "hireling", "loot_filter", "show_items_unfiltered"];
+pub const HOST_ROWS: [&str; 9] = [
+    "party",
+    "hireling",
+    "loot_filter",
+    "show_items_unfiltered",
+    "belt_show",
+    "belt1",
+    "belt2",
+    "belt3",
+    "belt4",
+];
 
 pub fn command(id: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|c| c.id == id)
@@ -516,11 +531,23 @@ impl Bindings {
                     }
                 }
             }
-            // ui: a host row the file does not have yet takes its default from the viewer-only rows
-            // ([`HOST_ROWS`] note); the rule below then keeps it.
+            // Missing host rows yield colliding slots to present gameplay/host rows, else strip viewer-only rows.
             let missing: Vec<usize> = (0..COMMANDS.len()).filter(|&ci| !present[ci] && HOST_ROWS.contains(&COMMANDS[ci].id)).collect();
             for ci in missing {
-                let own: Vec<Input> = b.slots[ci].iter().flatten().copied().collect();
+                let claimed: Vec<Input> = (0..COMMANDS.len())
+                    .filter(|&pi| present[pi] && (COMMANDS[pi].game_name.is_some() || HOST_ROWS.contains(&COMMANDS[pi].id)))
+                    .flat_map(|pi| b.slots[pi].iter().flatten().copied())
+                    .collect();
+                let mut own = Vec::new();
+                for x in b.slots[ci].iter_mut() {
+                    if let Some(i) = *x {
+                        if claimed.contains(&i) {
+                            *x = None;
+                        } else {
+                            own.push(i);
+                        }
+                    }
+                }
                 for oi in (0..COMMANDS.len()).filter(|&oi| present[oi] && COMMANDS[oi].game_name.is_none()) {
                     for x in b.slots[oi].iter_mut() {
                         if x.is_some_and(|i| own.contains(&i)) {
@@ -2302,5 +2329,87 @@ mod tests {
         assert!(skill_b.claims_skill_remap_with_mods(Input::Key(0x43), false, true));
         assert!(skill_b.claims_skill_remap(Input::CtrlKey(0x43), false));
         assert!(!skill_b.claims_skill_remap_with_mods(Input::Key(0x1b), false, true));
+    }
+
+    #[test]
+    fn belt_controls_appear_in_host_rows_in_game_order_and_skip_viewer() {
+        let host = key_rows_for(true);
+        let viewer = key_rows();
+        let all = all_key_rows();
+        let expected = [
+            ("belt_show", "CfgBeltShow"),
+            ("belt1", "CfgBelt1"),
+            ("belt2", "CfgBelt2"),
+            ("belt3", "CfgBelt3"),
+            ("belt4", "CfgBelt4"),
+        ];
+        let mut host_positions = Vec::new();
+        for (id, game_name) in expected {
+            let cmd = ci(id);
+            let game_pos = GAME_COMMANDS.iter().position(|&g| g == game_name).unwrap();
+            assert_eq!(all[game_pos], KeyRow::Cmd(cmd));
+            assert!(!viewer.contains(&KeyRow::Cmd(cmd)), "{id} must stay hidden from viewer");
+            assert_eq!(host.iter().filter(|&&r| r == KeyRow::Cmd(cmd)).count(), 1);
+            host_positions.push(host.iter().position(|&r| r == KeyRow::Cmd(cmd)).unwrap());
+            let mut b = Bindings::default();
+            assert!(b.unbound(cmd));
+            b.assign(cmd, 0, Input::Key(0xC0));
+            let out = b.remap(&phys(&[0xC0]));
+            assert_eq!(out.pressed, [0xC0]);
+            assert!(out.keys[0xC0] && !out.keys[0]);
+        }
+        for pair in host_positions.windows(2) {
+            assert_eq!(pair[1], pair[0] + 1, "belt rows stay contiguous in GAME_COMMANDS order");
+        }
+        let weapons_pos = host.iter().position(|&r| r == KeyRow::Cmd(ci("weapons"))).unwrap();
+        assert_eq!(*host_positions.last().unwrap() + 1, weapons_pos);
+    }
+
+    #[test]
+    fn from_json_over_populates_missing_belt_defaults_and_yields_on_gameplay_collision() {
+        let mut base = Bindings::default();
+        for n in 1..=8u16 {
+            base.assign(ci(&format!("skill{n}")), 0, Input::Key(0x6F + n));
+        }
+        base.assign(ci("belt_show"), 0, Input::Key(0xC0));
+        for n in 1..=4u16 {
+            base.assign(ci(&format!("belt{n}")), 0, Input::Key(0x30 + n));
+        }
+
+        let no_collision = serde_json::json!({
+            "bindings": {
+                "skill1": ["key:0x70", null],
+                "skill2": ["key:0x71", null],
+                "skill3": ["key:0x72", null],
+                "skill4": ["key:0x73", null],
+                "hud": ["key:0xc0", null]
+            }
+        });
+        let loaded = Bindings::from_json_over(&no_collision, base.clone());
+        assert_eq!(loaded.get(ci("belt_show"), 0), Some(Input::Key(0xC0)));
+        assert_eq!(loaded.get(ci("belt1"), 0), Some(Input::Key(0x31)));
+        assert_eq!(loaded.get(ci("belt2"), 0), Some(Input::Key(0x32)));
+        assert_eq!(loaded.get(ci("belt3"), 0), Some(Input::Key(0x33)));
+        assert_eq!(loaded.get(ci("belt4"), 0), Some(Input::Key(0x34)));
+        assert!(loaded.unbound(ci("hud")), "viewer-only row yields to missing host default");
+
+        let colliding = serde_json::json!({
+            "bindings": {
+                "skill1": ["key:0x31", null],
+                "skill2": ["key:0x71", null],
+                "skill3": ["key:0x72", null],
+                "skill4": ["key:0x73", null],
+                "hud": ["key:0x31", null]
+            }
+        });
+        let loaded = Bindings::from_json_over(&colliding, base);
+        assert_eq!(loaded.get(ci("skill1"), 0), Some(Input::Key(0x31)));
+        assert_eq!(loaded.get(ci("belt1"), 0), None, "belt1 yields when skill1 already claims 1");
+        assert!(loaded.unbound(ci("belt1")));
+        assert_eq!(loaded.get(ci("belt2"), 0), Some(Input::Key(0x32)));
+        assert_eq!(loaded.get(ci("belt3"), 0), Some(Input::Key(0x33)));
+        assert_eq!(loaded.get(ci("belt4"), 0), Some(Input::Key(0x34)));
+        assert_eq!(loaded.get(ci("belt_show"), 0), Some(Input::Key(0xC0)));
+        assert_eq!(loaded.get(ci("hud"), 0), Some(Input::Key(0x31)), "colliding default does not strip viewer row");
     }
 }

@@ -2060,7 +2060,7 @@ fn controls(ui: &mut Ui, o: &mut Options) {
 /// Right click on a key cell (not capturing): clears that binding. Called by the overlay with the
 /// cursor position of a right press.
 pub fn right_click(ui_scale: f32, w: f32, o: &mut Options, cursor: [f32; 2], off: f32, assets: &crate::assets::Assets) -> bool {
-    if page(assets, o.tab) != Page::KeyBindings || o.capture {
+    if page_in(assets, o.panel, o.tab) != Page::KeyBindings || o.capture {
         return false;
     }
     let r = rect_of(Some(&assets.var("OptionsPanelRect")));

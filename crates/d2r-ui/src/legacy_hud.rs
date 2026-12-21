@@ -1619,20 +1619,13 @@ fn draw_belt(
         }
     }
 
-    // Classic gold hotkey numbers `1..4` and closed column stack counts on row 0
+    // Classic gold hotkey labels and closed column stack counts on row 0
     if let Some(font) = font {
         let gold_rgba = [199.0 / 255.0, 179.0 / 255.0, 119.0 / 255.0, 1.0];
         let [_, lh] = font.measure_line("1");
         for col in 0..usize::from(BELT_COLUMNS) {
             let cell = layout.belt_cells[col];
-            let default_digit = match col {
-                0 => "1",
-                1 => "2",
-                2 => "3",
-                _ => "4",
-            };
-            let label = input.belt_hotkeys[col].unwrap_or(default_digit);
-            if !label.trim().is_empty() {
+            if let Some(label) = input.belt_hotkeys[col].filter(|k| !k.trim().is_empty()) {
                 draw_legacy_text_rgba(
                     list,
                     space,
@@ -2077,6 +2070,80 @@ mod tests {
         assert!((hlth_quads[1].src[3] - 20.0).abs() < 1e-3, "25% mana clips to 20px");
         assert!(frame.layout.stat_up.is_some());
         assert!(frame.layout.skill_up.is_some());
+    }
+
+    fn synthetic_belt_font() -> crate::legacy_assets::LegacyFontSheet {
+        use std::sync::Arc;
+        use d2r_legacy::ui_font::{ClassicBitmapFont, FontTable, FONT_TBL_HEADER_SIZE, FONT_TBL_MAGIC, FONT_TBL_RECORD_SIZE};
+
+        let mut tbl = Vec::with_capacity(FONT_TBL_HEADER_SIZE + 256 * FONT_TBL_RECORD_SIZE);
+        tbl.extend_from_slice(FONT_TBL_MAGIC);
+        tbl.extend_from_slice(&1u16.to_le_bytes());
+        tbl.extend_from_slice(&0u16.to_le_bytes());
+        tbl.push(10);
+        tbl.push(8);
+        tbl.extend_from_slice(&0u16.to_le_bytes());
+        for code in 0..256u16 {
+            let (w, h, g): (u8, u8, u16) = match code as u8 {
+                b' ' => (4, 10, 0),
+                b'1' => (5, 8, 1),
+                b'Q' => (7, 8, 2),
+                _ => (0, 0, 0),
+            };
+            tbl.extend_from_slice(&code.to_le_bytes());
+            tbl.extend_from_slice(&[0, w, h, 1, 0, 0]);
+            tbl.extend_from_slice(&g.to_le_bytes());
+            tbl.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let table = FontTable::parse(&tbl).unwrap();
+        let dc6 = Dc6 {
+            version: 6,
+            flags: 1,
+            encoding: 0,
+            termination: [0xEE; 4],
+            directions: 1,
+            frames_per_direction: 3,
+            frames: vec![
+                Dc6Frame { flip: false, width: 1, height: 1, offset_x: 0, offset_y: 0, pixels: vec![0] },
+                Dc6Frame { flip: false, width: 4, height: 8, offset_x: 0, offset_y: 8, pixels: vec![31; 32] },
+                Dc6Frame { flip: false, width: 6, height: 8, offset_x: 0, offset_y: 8, pixels: vec![31; 48] },
+            ],
+        };
+        let font = Arc::new(ClassicBitmapFont::from_parts(table, dc6));
+        let mut pal = Palette::grayscale();
+        pal.colors[31] = [255, 255, 255];
+        crate::legacy_assets::LegacyFontSheet::from_font(ClassicFontId::Font16, font, &pal)
+    }
+
+    #[test]
+    fn draw_belt_omits_unbound_hotkeys_and_renders_rebound_labels() {
+        let space = LegacyUiSpace::from_sizes((800, 600), (800, 600), LegacyAspectMode::Pillarbox4x3);
+        let assets = LegacyUiAssets::new();
+        assets.insert_font(ClassicFontId::Font16, synthetic_belt_font());
+
+        let unbound_input = LegacyHudInput {
+            belt_rows: 4,
+            belt_hotkeys: [None, Some("   "), Some(""), None],
+            ..Default::default()
+        };
+        let mut unbound_list = DrawList::new();
+        draw_legacy_hud(&mut unbound_list, &space, &assets, &EmptyFiles, &unbound_input);
+        let unbound_glyphs: Vec<_> = unbound_list.quads.iter().filter(|q| q.tex.sheet().is_some()).collect();
+        assert!(unbound_glyphs.is_empty(), "unbound and blank belt slots render no labels");
+
+        let rebound_input = LegacyHudInput {
+            belt_rows: 4,
+            belt_hotkeys: [Some("Q"), None, Some("1"), Some(" ")],
+            ..Default::default()
+        };
+        let mut rebound_list = DrawList::new();
+        let frame = draw_legacy_hud(&mut rebound_list, &space, &assets, &EmptyFiles, &rebound_input);
+        let rebound_glyphs: Vec<_> = rebound_list.quads.iter().filter(|q| q.tex.sheet().is_some()).collect();
+        assert_eq!(rebound_glyphs.len(), 2, "only non-empty bound belt columns emit glyph quads");
+        assert!((rebound_glyphs[0].dst[0] - (frame.layout.belt_cells[0].x + 2.0)).abs() < 1e-3);
+        assert!((rebound_glyphs[0].dst[2] - 6.0).abs() < 1e-3, "column 0 draws Q glyph");
+        assert!((rebound_glyphs[1].dst[0] - (frame.layout.belt_cells[2].x + 2.0)).abs() < 1e-3);
+        assert!((rebound_glyphs[1].dst[2] - 4.0).abs() < 1e-3, "column 2 draws 1 glyph");
     }
 
     #[test]
