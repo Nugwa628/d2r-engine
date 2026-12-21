@@ -254,11 +254,20 @@ impl Login {
                         out = Some(LoginEvent::RegisterInBrowser);
                     }
                 }
+                "Title" => {
+                    if let Some(title) = self.brand.title.as_deref() {
+                        let text = ui.assets.text(title);
+                        let r = tree::rect(ui, n, [0., 0.]);
+                        ui.text(&text, &n.style("style"), r);
+                    } else {
+                        tree::draw_static(ui, n, [0., 0.]);
+                    }
+                }
                 "Message" => self.draw_message(ui, n),
                 // `$StyleModalDialogDescription` asks for `options.lineWrap` (installed _profilehd.json): the line
                 // wraps at the rect width
                 "Instructions" => {
-                    if let Some(t) = n.str("text") {
+                    if let Some(t) = self.brand.instructions.as_deref().or_else(|| n.str("text")) {
                         let text = ui.assets.text(t);
                         super::wrapped_label(ui, n, [0., 0.], &text);
                     }
@@ -565,5 +574,28 @@ mod tests {
                 let _ = testing::dump("login-register-in-browser.png", &list, &fonts, w, h);
             }
         }
+    }
+
+    #[test]
+    fn brand_title_and_instructions_override_login_copy_cleanly() {
+        use crate::frontend::testing::{frames, idle, installed};
+        use crate::ui::UiState;
+        let (assets, mut fonts) = installed();
+        let t = layout(&assets).expect("login layout");
+        let mut st = UiState::default();
+        let mut plain = Login::default();
+        let mut branded = Login::default().with_brand(
+            FrontendBrand::default()
+                .with_title("Realm Online")
+                .with_instructions("To use an existing Realm Online account, enter the information below and click 'Log In'. Otherwise, click 'Create Account'."),
+        );
+        let q_plain = frames(&assets, &mut fonts, &mut st, &[idle()], 1920, 1080, |ui, _| {
+            plain.draw(ui, &t, &[]);
+        }).quads;
+        let q_branded = frames(&assets, &mut fonts, &mut st, &[idle()], 1920, 1080, |ui, _| {
+            branded.draw(ui, &t, &[]);
+        }).quads;
+        assert!(!q_branded.is_empty());
+        assert_ne!(q_plain.len(), q_branded.len(), "overridden title and instructions must change rendered glyph count");
     }
 }

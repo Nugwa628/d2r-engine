@@ -232,12 +232,17 @@ impl Panel {
     }
 }
 
-/// The optional backdrop, form panel and logo of the sign-in and account screens; the default configures none.
+/// The optional backdrop, form panel, logo and sign-in text overrides of the sign-in and account screens; the default
+/// configures none.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrontendBrand {
     pub backdrop: Option<Backdrop>,
     pub logo: Option<Logo>,
     pub panel: Option<Panel>,
+    /// Optional heading replacing the login layout's default `@strBattleNetLogin`.
+    pub title: Option<String>,
+    /// Optional subtitle replacing the login layout's default `@strEnterAccount`.
+    pub instructions: Option<String>,
 }
 
 impl FrontendBrand {
@@ -256,15 +261,31 @@ impl FrontendBrand {
         self
     }
 
-    /// Removes any configured form panel while keeping backdrop and logo intact.
+    /// Removes any configured form panel while keeping backdrop, logo and text overrides intact.
     pub fn without_panel(mut self) -> Self {
         self.panel = None;
         self
     }
 
-    /// No layer is configured.
+    /// Overrides the sign-in screen's heading text (literal text or `@Key`).
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    /// Overrides the sign-in screen's subtitle/instructions text (literal text or `@Key`).
+    pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.instructions = Some(instructions.into());
+        self
+    }
+
+    /// No layer or text override is configured.
     pub fn is_empty(&self) -> bool {
-        self.backdrop.is_none() && self.logo.is_none() && self.panel.is_none()
+        self.backdrop.is_none()
+            && self.logo.is_none()
+            && self.panel.is_none()
+            && self.title.is_none()
+            && self.instructions.is_none()
     }
 
     /// Reads every configured sprite and checks its geometry and the logo/panel placement; the first failure, for
