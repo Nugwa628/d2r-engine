@@ -924,7 +924,7 @@ pub fn maze_window(act: &Act, lid: i32) -> R<(MazeWindow, Rng)> {
             m.special_place(CRYPT, CRYPT_PREV)?;
             match lid {
                 18 => m.special_place(CRYPT, CRYPT_BONEBREAK)?,
-                19 => m.special_place(CRYPT, CRYPT_CHEST)?,
+                19 | 133 => m.special_place(CRYPT, CRYPT_CHEST)?,
                 21..=24 => m.special_place(CRYPT, CRYPT_NEXT)?,
                 _ => {}
             }
@@ -1400,6 +1400,18 @@ mod tests {
         47, 48, 49, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 74, 84, 85, 86, 87,
         88, 89, 92, 100, 101, 107, 113, 114, 115, 116, 118, 119, 122, 123, 125, 126, 127, 128, 129, 130, 133, 135,
     ];
+
+    /// Level 133 (Pandemonium 1, a type 4 crypt maze) places the chest room like the Crypt level 19.
+    #[test]
+    fn pandemonium_1_places_the_crypt_chest() {
+        let (_, t) = data();
+        let row = t.level(133).unwrap();
+        for (seed, diff) in [(3101u32, 0usize), (12345, 1), (1557, 2), (2027, 0)] {
+            let act = crate::generation::acts::act_create(&t, seed, diff, row.act as u8).unwrap();
+            let (w, _) = maze_window(&act, 133).unwrap_or_else(|e| panic!("seed {seed}/{diff}: {e}"));
+            assert!(w.rooms.iter().any(|r| (151..=154).contains(&r.def)), "seed {seed}/{diff}: no crypt chest room in {:?}", list(&w));
+        }
+    }
 
     /// The windows of every Acts II-V maze level on several map seeds and all difficulties
     /// (no IO). Invariants: the rooms do not overlap; outside the River of Flame they lie in
