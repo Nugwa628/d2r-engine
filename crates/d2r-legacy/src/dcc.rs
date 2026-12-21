@@ -292,6 +292,18 @@ fn split_dcc_axis(offset: usize, size: usize) -> Vec<usize> {
     out
 }
 
+/// The pixels of an "equal" cell of size `w x h`: the last frame's cell when it had the same size, else transparent.
+/// A frame box that starts or ends inside the 4 px grid gives its edge cells another size; copying the overlap there
+/// leaves stray pixels of the last pose at the edge of the sprite. SOURCE: Paul Siramy's DCC documentation and
+/// ds1edit `dcc_make_frames` ("either copy the frame cell or clear it").
+fn equal_cell(last: CachedCellPixels, w: usize, h: usize) -> CachedCellPixels {
+    if (last.w, last.h) == (w, h) {
+        last
+    } else {
+        CachedCellPixels { w, h, pixels: [0; 25] }
+    }
+}
+
 fn decode_direction(
     bytes: &[u8],
     start_byte: usize,
@@ -602,20 +614,18 @@ fn decode_direction(
                 }
                 cached_cells[cell.buf_idx] = block;
             } else {
-                // Equal cell: reuse previous frame's pixels for this buffer cell.
-                let prev = cached_cells[cell.buf_idx];
-                let copy_h = cell.h.min(prev.h);
-                let copy_w = cell.w.min(prev.w);
-                for y in 0..copy_h {
+                let block = equal_cell(cached_cells[cell.buf_idx], cell.w, cell.h);
+                for y in 0..cell.h {
                     let dst_y = (cell.y0 - fy0) + y;
                     let row_off = dst_y * fw;
-                    for x in 0..copy_w {
+                    for x in 0..cell.w {
                         let dst_x = (cell.x0 - fx0) + x;
                         if dst_y < fh && dst_x < fw {
-                            frame_pixels[row_off + dst_x] = prev.pixels[y * prev.w + x];
+                            frame_pixels[row_off + dst_x] = block.pixels[y * cell.w + x];
                         }
                     }
                 }
+                cached_cells[cell.buf_idx] = block;
             }
         }
 
@@ -647,4 +657,19 @@ fn decode_direction(
         box_height: dir_height as u32,
         frames: decoded_frames,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_equal_cell_of_another_size_is_transparent() {
+        let last = CachedCellPixels { w: 4, h: 4, pixels: [7; 25] };
+        assert_eq!(equal_cell(last, 4, 4).pixels, [7; 25]);
+        for (w, h) in [(5, 4), (4, 3), (2, 2)] {
+            let cell = equal_cell(last, w, h);
+            assert_eq!((cell.w, cell.h, cell.pixels), (w, h, [0; 25]));
+        }
+    }
 }
