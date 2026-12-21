@@ -14,7 +14,7 @@
         {
             "type": "TextBoxWidget", "name": "Title",
             "fields": {
-                "rect": { "x": -800, "y": -660, "width": 1600, "height": 100 },
+                "rect": { "x": -700, "y": -660, "width": 1400, "height": 100 },
                 "text": "@strBattleNetLogin",
                 "style": "$StyleModalDialogTitle",
             },
@@ -135,7 +135,7 @@
         {
             "type": "TextBoxWidget", "name": "Message",
             "fields": {
-                "rect": { "x": -800, "y": 600, "width": 1600, "height": 170 },
+                "rect": { "x": -680, "y": 585, "width": 1360, "height": 170 },
                 "style": "$StyleModalDialogDescription",
                 "errorColor": "$FontColorRed",
             },
