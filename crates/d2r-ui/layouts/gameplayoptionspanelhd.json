@@ -480,6 +480,59 @@
                                     "fields": {"optionId": "gameplay.automap_show_names"}
                                 }
                             ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row Diagnostics", "sourceName": "Row Automap",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "Diagnostics", "sourceName": "Automap",
+                                    "importFields": ["style"],
+                                    "fields": {"text": "Diagnostics"},
+                                    "children": [
+                                        {
+                                            "type": "ImageWidget", "name": "Divider",
+                                            "importFields": ["rect", "filename"],
+                                            "fields": {}
+                                        }
+                                    ]
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row PerfLog", "sourceName": "Row AutoGold",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "PerfLogText", "sourceName": "AutoGoldText",
+                                    "importFields": ["style"],
+                                    "fields": {"text": "Performance Log (perf-log.txt)"}
+                                },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "PerfLog", "sourceName": "AutoGold",
+                                    "importFields": ["rect", "sound", "focusIndicatorPadding", "focusIndicatorFilename", "filename", "tooltipStyle"],
+                                    "fields": {
+                                        "optionId": "gameplay.perf_log",
+                                        "tooltipString": "Write live frame timings and performance metrics to perf-log.txt without restarting."
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row NetworkLog", "sourceName": "Row AutoGold",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "NetworkLogText", "sourceName": "AutoGoldText",
+                                    "importFields": ["style"],
+                                    "fields": {"text": "Verbose Network Log (net-log.txt)"}
+                                },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "NetworkLog", "sourceName": "AutoGold",
+                                    "importFields": ["rect", "sound", "focusIndicatorPadding", "focusIndicatorFilename", "filename", "tooltipStyle"],
+                                    "fields": {
+                                        "optionId": "gameplay.network_log",
+                                        "tooltipString": "Write detailed network, RTT, and connection diagnostics to net-log.txt without restarting."
+                                    }
+                                }
+                            ]
                         }
                     ]
                 }

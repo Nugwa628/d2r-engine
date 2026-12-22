@@ -3504,6 +3504,131 @@ mod tests {
         o.set_hide_terror_zones(false);
         assert!(row_has_visible_conflict(&o, mod_ci, 0), "visible terror key reports conflict normally");
     }
+
+    #[test]
+    fn diagnostics_rows_layout_and_options_lifecycle() {
+        use store::gameplay::ids::{NETWORK_LOG, PERF_LOG};
+
+        let (_, text) = crate::assets::OWN_LAYOUTS.iter().find(|(n, _)| *n == GAMEPLAY).expect("gameplay layout");
+        let layout = jsonc::parse(text).expect("parses");
+
+        let header = jsonc::find(&layout, "Row Diagnostics").expect("Row Diagnostics");
+        assert_eq!(header["sourceName"], "Row Automap");
+        let heading = jsonc::find(header, "Diagnostics").expect("Diagnostics heading");
+        assert_eq!(heading["fields"]["text"], "Diagnostics");
+        assert!(jsonc::find(heading, "Divider").is_some());
+
+        let perf_row = jsonc::find(&layout, "Row PerfLog").expect("Row PerfLog");
+        let perf_text = jsonc::find(perf_row, "PerfLogText").expect("PerfLogText");
+        let perf_toggle = jsonc::find(perf_row, "PerfLog").expect("PerfLog toggle");
+        assert_eq!(perf_text["fields"]["text"], "Performance Log (perf-log.txt)");
+        assert_eq!(perf_toggle["type"], "ToggleButtonWidget");
+        assert_eq!(perf_toggle["fields"]["optionId"], PERF_LOG);
+        assert!(perf_toggle["fields"]["tooltipString"].as_str().unwrap().contains("perf-log.txt"));
+
+        let net_row = jsonc::find(&layout, "Row NetworkLog").expect("Row NetworkLog");
+        let net_text = jsonc::find(net_row, "NetworkLogText").expect("NetworkLogText");
+        let net_toggle = jsonc::find(net_row, "NetworkLog").expect("NetworkLog toggle");
+        assert_eq!(net_text["fields"]["text"], "Verbose Network Log (net-log.txt)");
+        assert_eq!(net_toggle["type"], "ToggleButtonWidget");
+        assert_eq!(net_toggle["fields"]["optionId"], NETWORK_LOG);
+        assert!(net_toggle["fields"]["tooltipString"].as_str().unwrap().contains("net-log.txt"));
+
+        let kept = listed(vec![
+            ("Row Diagnostics".into(), vec![("TextBoxWidget".into(), "Diagnostics".into(), serde_json::json!({ "$divider": {} }))]),
+            ("Row PerfLog".into(), vec![("ToggleButtonWidget".into(), "PerfLog".into(), perf_toggle["fields"].clone())]),
+            ("Row NetworkLog".into(), vec![("ToggleButtonWidget".into(), "NetworkLog".into(), net_toggle["fields"].clone())]),
+        ]);
+        let names: Vec<&str> = kept.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["Row Diagnostics", "Row PerfLog", "Row NetworkLog"]);
+
+        let (mut options, shared) = mem_options();
+        options.begin_edit();
+        assert!(!shared.read().unwrap().get_bool(PERF_LOG));
+        assert!(!shared.read().unwrap().get_bool(NETWORK_LOG));
+
+        {
+            let mut s = shared.write().unwrap();
+            s.set(PERF_LOG, Value::Bool(true));
+            s.set(NETWORK_LOG, Value::Bool(true));
+        }
+        assert!(options.dirty());
+        options.apply();
+        assert!(options.last_error.is_none());
+        assert!(!options.dirty());
+
+        options.defaults(Page::Gameplay);
+        assert!(!shared.read().unwrap().get_bool(PERF_LOG));
+        assert!(!shared.read().unwrap().get_bool(NETWORK_LOG));
+
+        options.discard();
+        assert!(shared.read().unwrap().get_bool(PERF_LOG));
+        assert!(shared.read().unwrap().get_bool(NETWORK_LOG));
+
+        options.defaults(Page::Gameplay);
+        options.reload();
+        assert!(options.last_error.is_none());
+        assert!(shared.read().unwrap().get_bool(PERF_LOG));
+        assert!(shared.read().unwrap().get_bool(NETWORK_LOG));
+    }
+
+    #[test]
+    fn diagnostics_checkbox_clicks_toggle_live_store() {
+        use crate::assets::{Assets, GameReader};
+        use crate::ui::{Input as FrameInput, UiState};
+        use store::gameplay::ids::{NETWORK_LOG, PERF_LOG};
+
+        let assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+        let mut fonts = crate::text::Fonts::new(&assets).unwrap();
+        let mut state = UiState::default();
+        let (mut options, shared) = mem_options();
+        options.begin_edit();
+
+        let row_click = |row_name: &str, options: &Options, state: &mut UiState, fonts: &mut crate::text::Fonts| -> ([f32; 2], f32) {
+            let input = FrameInput::default();
+            let ui = Ui::new(&assets, fonts, &input, state, 1920, 1080);
+            let rows = page_rows(&ui, options, GAMEPLAY);
+            let diag_idx = rows.iter().position(|(name, _)| name == "Row Diagnostics").expect("Row Diagnostics listed");
+            assert_eq!(rows[diag_idx + 1].0, "Row PerfLog");
+            assert_eq!(rows[diag_idx + 2].0, "Row NetworkLog");
+            assert!(rows[diag_idx].1[0].2.get("$divider").is_some());
+            assert_eq!(assets.text(rows[diag_idx].1[0].2["text"].as_str().unwrap()), "Diagnostics");
+            let index = rows.iter().position(|(name, _)| name == row_name).unwrap();
+            let panel = panel_rect(&ui);
+            let h = ui.px(num(Some(&assets.var("OptionsTableRowHeight"))).unwrap());
+            let column = |key: &str| ui.px(num(assets.var(key).get("width")).unwrap());
+            let x = panel.x + column("OptionsTableColumn1") + column("OptionsTableColumn2") * 0.5;
+            let offset = (index as f32 * h).min((rows.len() as f32 * h - panel.h).max(0.));
+            ([x, panel.y + (index as f32 + 0.5) * h - offset], offset)
+        };
+
+        let click_row = |row_name: &str, options: &mut Options, state: &mut UiState, fonts: &mut crate::text::Fonts| {
+            let (cursor, offset) = row_click(row_name, options, state, fonts);
+            state.scroll.insert(crate::ui::id(&[&format!("options/{GAMEPLAY}/scroll")]), offset);
+            for down in [true, false] {
+                let input = FrameInput { cursor, down, pressed: down, released: !down, dt: 1. / 60., wheel: 0 };
+                let mut ui = Ui::new(&assets, fonts, &input, state, 1920, 1080);
+                recording_page(&mut ui, options, GAMEPLAY);
+                let _ = ui.finish();
+            }
+        };
+
+        click_row("Row PerfLog", &mut options, &mut state, &mut fonts);
+        assert!(shared.read().unwrap().get_bool(PERF_LOG));
+        assert!(!shared.read().unwrap().get_bool(NETWORK_LOG));
+
+        click_row("Row NetworkLog", &mut options, &mut state, &mut fonts);
+        assert!(shared.read().unwrap().get_bool(PERF_LOG));
+        assert!(shared.read().unwrap().get_bool(NETWORK_LOG));
+
+        click_row("Row PerfLog", &mut options, &mut state, &mut fonts);
+        assert!(!shared.read().unwrap().get_bool(PERF_LOG));
+        assert!(shared.read().unwrap().get_bool(NETWORK_LOG));
+
+        click_row("Row NetworkLog", &mut options, &mut state, &mut fonts);
+        assert!(!shared.read().unwrap().get_bool(PERF_LOG));
+        assert!(!shared.read().unwrap().get_bool(NETWORK_LOG));
+    }
 }
 
 #[cfg(all(test, feature = "gpu"))]

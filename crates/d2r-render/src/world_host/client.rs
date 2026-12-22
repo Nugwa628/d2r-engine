@@ -48,7 +48,7 @@ use crate::standard_rock_component::AuthoredFrame;
 use crate::world_frame::{presented_bodies, PeerOverheadPixels};
 use crate::world_frame::{
     ExternalBodyFrame,
-    ClickEndpoint, MonsterInstall, Present, UnitFeed, UnitStage, WorldFrame, WorldFrameHost, WorldKind, WorldOpenOptions, WorldUnitCommand, WorldUnits,
+    ClickEndpoint, MonsterInstall, Present, UnitFeed, UnitStage, WorldFrame, WorldFrameHost, WorldFrameTelemetry, WorldKind, WorldOpenOptions, WorldUnitCommand, WorldUnits,
 };
 
 /// The local player's avatar and presented casts (`cast` notes).
@@ -388,6 +388,34 @@ pub fn connected_level_rects(root: &std::path::Path, seed: u32, difficulty: usiz
     let ids: Vec<i32> = levels.iter().map(|&l| i32::from(l)).collect();
     let rects = generator.level_rects(UserSeed::CommandLine(seed), difficulty, &ids).map_err(|e| e.to_string())?;
     rects.into_iter().map(|(l, r)| u16::try_from(l).map(|l| (l, r)).map_err(|e| e.to_string())).collect()
+}
+
+fn ms_to_us_saturating(ms: f64) -> u32 {
+    if ms.is_nan() || ms <= 0.0 {
+        return 0;
+    }
+    let us = (ms * 1000.0).round();
+    if !us.is_finite() || us >= u32::MAX as f64 { u32::MAX } else { us as u32 }
+}
+
+fn count_to_u32_saturating(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+fn telemetry_from_frame_stats(st: &scene::FrameStats, point_lights: usize) -> WorldFrameTelemetry {
+    WorldFrameTelemetry {
+        t_stream_us: ms_to_us_saturating(st.t_stream_ms),
+        t_stage_us: ms_to_us_saturating(st.t_stage_ms),
+        t_encode_us: ms_to_us_saturating(st.t_encode_ms),
+        t_submit_us: ms_to_us_saturating(st.t_submit_ms),
+        gpu_us: st.gpu_ms.map(ms_to_us_saturating),
+        model_draws: count_to_u32_saturating(st.model_draws),
+        foliage_draws: count_to_u32_saturating(st.foliage_draws),
+        particle_draws: count_to_u32_saturating(st.particle_draws),
+        point_lights: count_to_u32_saturating(point_lights),
+        onscreen_missing: count_to_u32_saturating(st.onscreen_missing),
+        uploads_pending: count_to_u32_saturating(st.uploads_pending),
+    }
 }
 
 /// (resources server-owned, local pool logged) for `D2R_CLIENT_SERVER_MANA`.
@@ -2402,7 +2430,8 @@ impl WorldFrameHost for WorldScene {
             self.cold_caches_released = true;
             Self::release_cold_caches();
         }
-        Ok(WorldFrame { frame: self.frame, settlement_sample, harrogath_scene, presented, visible: st.visible, missing: st.missing })
+        let telemetry = telemetry_from_frame_stats(&st, self.scene.light_sources.points.len());
+        Ok(WorldFrame { frame: self.frame, settlement_sample, harrogath_scene, presented, visible: st.visible, missing: st.missing, telemetry })
     }
 
     fn body_frame_stamp(&self) -> Option<ExternalBodyFrame> {
@@ -3914,6 +3943,61 @@ mod generic_avatar_cast_tests {
             Some(AvatarGenericClip { action: "stf_cast".into(), clip: "stf_cast".into(), mode: "SC".into(), fade_state: "State_Cast".into(), is_sequence: false })
         );
         assert_eq!(resolve_avatar_generic_clip(&skills, u32::MAX, false, || Some("1hs_cast".into())), None);
+    }
+
+    #[test]
+    fn telemetry_from_frame_stats_converts_and_saturates() {
+        use super::{scene, telemetry_from_frame_stats};
+        use crate::world_frame::WorldFrameTelemetry;
+
+        let stats = scene::FrameStats {
+            t_stream_ms: 0.25,
+            t_stage_ms: 1.4996,
+            t_encode_ms: 12.3454,
+            t_submit_ms: -2.0,
+            gpu_ms: Some(6.789),
+            model_draws: 140,
+            foliage_draws: 27,
+            particle_draws: 53,
+            onscreen_missing: 2,
+            uploads_pending: 8,
+            ..scene::FrameStats::default()
+        };
+        let t = telemetry_from_frame_stats(&stats, 19);
+        assert_eq!(
+            t,
+            WorldFrameTelemetry {
+                t_stream_us: 250,
+                t_stage_us: 1_500,
+                t_encode_us: 12_345,
+                t_submit_us: 0,
+                gpu_us: Some(6_789),
+                model_draws: 140,
+                foliage_draws: 27,
+                particle_draws: 53,
+                point_lights: 19,
+                onscreen_missing: 2,
+                uploads_pending: 8,
+            }
+        );
+
+        let extreme = scene::FrameStats {
+            t_stream_ms: f64::NAN,
+            t_stage_ms: f64::NEG_INFINITY,
+            t_encode_ms: f64::INFINITY,
+            t_submit_ms: 5_000_000.0,
+            gpu_ms: None,
+            model_draws: usize::MAX,
+            ..scene::FrameStats::default()
+        };
+        let t_extreme = telemetry_from_frame_stats(&extreme, usize::MAX);
+        assert_eq!(t_extreme.t_stream_us, 0);
+        assert_eq!(t_extreme.t_stage_us, 0);
+        assert_eq!(t_extreme.t_encode_us, u32::MAX);
+        assert_eq!(t_extreme.t_submit_us, u32::MAX);
+        assert_eq!(t_extreme.gpu_us, None);
+        assert_eq!(t_extreme.model_draws, u32::MAX);
+        assert_eq!(t_extreme.point_lights, u32::MAX);
     }
 }
 

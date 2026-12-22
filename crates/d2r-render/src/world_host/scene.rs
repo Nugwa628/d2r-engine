@@ -103,14 +103,29 @@ pub const TS_RING: usize = 4;
 /// GPU call may fail; `main` turns a panic of the frame thread after the loss into one FATAL line and
 /// the normal exit path (no retry: the run ends).
 pub static DEVICE_LOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static HEALTH_HOOK: std::sync::RwLock<Option<fn(&str)>> = std::sync::RwLock::new(None);
+#[cfg(test)]
+pub(crate) static HEALTH_HOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[derive(Default)]
 pub struct Health {
     pub events: Mutex<Vec<String>>,
 }
 impl Health {
+    /// Registers a process-wide callback invoked on every [`Health::mark`] message outside internal locks.
+    pub fn set_hook(hook: fn(&str)) {
+        *HEALTH_HOOK.write().unwrap_or_else(|p| p.into_inner()) = Some(hook);
+    }
+    /// Clears the process-wide [`Health::mark`] callback.
+    pub fn clear_hook() {
+        *HEALTH_HOOK.write().unwrap_or_else(|p| p.into_inner()) = None;
+    }
     pub fn mark(&self, s: String) {
         eprintln!("906HEALTH {s}");
-        self.events.lock().unwrap_or_else(|p| p.into_inner()).push(s);
+        self.events.lock().unwrap_or_else(|p| p.into_inner()).push(s.clone());
+        let hook = *HEALTH_HOOK.read().unwrap_or_else(|p| p.into_inner());
+        if let Some(hook) = hook {
+            hook(&s);
+        }
     }
     pub(super) fn install(dev: &Device) -> Arc<Self> {
         let health = Arc::new(Health::default());
@@ -8896,5 +8911,47 @@ mod particle_pair_cache_lifecycle_tests {
         assert!(!super::super::client::keep_device_caches_live());
         super::super::client::WorldScene::release_cold_caches();
         super::super::client::WorldScene::release_cold_caches();
+    }
+
+    #[test]
+    fn health_hook_invoked_on_mark_and_reentrant_safe() {
+        use std::sync::Mutex;
+        const PREFIX: &str = "health_hook_test:";
+        static CAPTURED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        struct ClearGuard;
+        impl Drop for ClearGuard {
+            fn drop(&mut self) {
+                super::Health::clear_hook();
+            }
+        }
+        fn record_and_clear(msg: &str) {
+            if !msg.starts_with(PREFIX) {
+                return;
+            }
+            CAPTURED.lock().unwrap_or_else(|p| p.into_inner()).push(msg.to_owned());
+            if msg == "health_hook_test:reentrant-clear" {
+                super::Health::clear_hook();
+            }
+        }
+
+        let _test_lock = super::HEALTH_HOOK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = ClearGuard;
+        CAPTURED.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        super::Health::set_hook(record_and_clear);
+
+        let health = super::Health::default();
+        health.mark("health_hook_test:uncaptured: test gpu error".to_owned());
+        assert_eq!(health.first().as_deref(), Some("health_hook_test:uncaptured: test gpu error"));
+        assert_eq!(
+            CAPTURED.lock().unwrap_or_else(|p| p.into_inner()).as_slice(),
+            &["health_hook_test:uncaptured: test gpu error"]
+        );
+
+        health.mark("health_hook_test:reentrant-clear".to_owned());
+        health.mark("health_hook_test:after-clear".to_owned());
+        assert_eq!(
+            CAPTURED.lock().unwrap_or_else(|p| p.into_inner()).as_slice(),
+            &["health_hook_test:uncaptured: test gpu error", "health_hook_test:reentrant-clear"]
+        );
     }
 }

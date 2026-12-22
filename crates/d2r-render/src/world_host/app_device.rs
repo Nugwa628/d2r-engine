@@ -615,6 +615,7 @@ mod tests {
 
     #[test]
     fn health_events_block_healthy_checks_once_marked() {
+        let _test_lock = super::super::scene::HEALTH_HOOK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let health = Health::default();
         assert_eq!(health.checked_events(), Ok(()));
         assert_eq!(health.first(), None);

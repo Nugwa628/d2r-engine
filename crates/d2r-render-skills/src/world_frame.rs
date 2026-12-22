@@ -168,6 +168,22 @@ pub struct HarrogathScene {
     pub body_owner: Option<(u32, u64)>,
 }
 
+/// Per-frame scene timing (microseconds) and draw, light, and streaming counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorldFrameTelemetry {
+    pub t_stream_us: u32,
+    pub t_stage_us: u32,
+    pub t_encode_us: u32,
+    pub t_submit_us: u32,
+    pub gpu_us: Option<u32>,
+    pub model_draws: u32,
+    pub foliage_draws: u32,
+    pub particle_draws: u32,
+    pub point_lights: u32,
+    pub onscreen_missing: u32,
+    pub uploads_pending: u32,
+}
+
 /// One world frame: its number, whether the present callback ran, the windows drawn and those still missing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WorldFrame {
@@ -179,6 +195,7 @@ pub struct WorldFrame {
     pub presented: bool,
     pub visible: usize,
     pub missing: usize,
+    pub telemetry: WorldFrameTelemetry,
 }
 
 /// The external-unit key of a server unit: `(spawn << 32) | server_id`, below the renderer's external bit
@@ -2197,5 +2214,40 @@ mod tests {
         w.stage(100.0, &ready, &flat, &mut store);
         let y_reenter = store.get(tkey).unwrap().pos[1];
         assert!((y_reenter - floor_y).abs() < 1e-3, "re-entering already-cleared chamber spawns Tyrael on floor, got {y_reenter}");
+    }
+
+    #[test]
+    fn world_frame_telemetry_defaults_and_eq() {
+        let def = WorldFrameTelemetry::default();
+        assert_eq!(def.t_stream_us, 0);
+        assert_eq!(def.t_stage_us, 0);
+        assert_eq!(def.t_encode_us, 0);
+        assert_eq!(def.t_submit_us, 0);
+        assert_eq!(def.gpu_us, None);
+        assert_eq!(def.model_draws, 0);
+        assert_eq!(def.foliage_draws, 0);
+        assert_eq!(def.particle_draws, 0);
+        assert_eq!(def.point_lights, 0);
+        assert_eq!(def.onscreen_missing, 0);
+        assert_eq!(def.uploads_pending, 0);
+        assert_eq!(WorldFrame::default().telemetry, def);
+
+        let a = WorldFrameTelemetry {
+            t_stream_us: 120,
+            t_stage_us: 450,
+            t_encode_us: 980,
+            t_submit_us: 75,
+            gpu_us: Some(3_250),
+            model_draws: 42,
+            foliage_draws: 11,
+            particle_draws: 9,
+            point_lights: 16,
+            onscreen_missing: 1,
+            uploads_pending: 3,
+        };
+        let b = a;
+        assert_eq!(a, b);
+        assert_ne!(a, def);
+        assert_ne!(a, WorldFrameTelemetry { gpu_us: None, ..a });
     }
 }
