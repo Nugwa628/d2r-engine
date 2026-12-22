@@ -122,6 +122,8 @@ pub mod ids {
     pub const SHOW_LIFE_ORB_TEXT: &str = "gameplay.show_life_orb_text";
     /// Always show Mana orb text (`bool`, default false; SOURCE `Row ShowManaOrbText`).
     pub const SHOW_MANA_ORB_TEXT: &str = "gameplay.show_mana_orb_text";
+    /// Continuous melee hold-to-attack toggle (`bool`, default true).
+    pub const CONTINUOUS_MELEE_ATTACK: &str = "gameplay.continuous_melee_attack";
 }
 
 /// Offline Difficulty Scaling range (STATIC validator + OFFICIAL patch 2.3) and default (STATIC registration getter).
@@ -373,6 +375,7 @@ pub fn defs() -> Vec<Def> {
         Def { id: ids::AUTO_GOLD_PICKUP, kind: Kind::Bool, default: json!(true), env: None },
         Def { id: ids::SHOW_LIFE_ORB_TEXT, kind: Kind::Bool, default: json!(false), env: None },
         Def { id: ids::SHOW_MANA_ORB_TEXT, kind: Kind::Bool, default: json!(false), env: None },
+        Def { id: ids::CONTINUOUS_MELEE_ATTACK, kind: Kind::Bool, default: json!(true), env: None },
     ]
 }
 
@@ -708,5 +711,51 @@ mod tests {
         s.reload().unwrap();
         assert_eq!(difficulty_scaling(&s), DifficultyScaling::Custom(8));
         assert!(!s.get_bool(AUTO));
+    }
+
+    #[test]
+    fn continuous_melee_attack_defaults_true_and_uses_store_lifecycle() {
+        use ids::{CAMERA_SHAKE, CONTINUOUS_MELEE_ATTACK as CMA};
+
+        let fresh = store(None, &[]);
+        assert_eq!((fresh.get(CMA), fresh.source(CMA)), (json!(true), Source::Default));
+        assert!(exports(&fresh).is_empty(), "live option exports nothing");
+
+        let mut s = store(
+            Some(r#"{"format":"d2rvs-options","version":2,"options":{"gameplay.camera_shake":false}}"#),
+            &[],
+        );
+        assert_eq!((s.get(CMA), s.source(CMA)), (json!(true), Source::Default));
+        assert!(!s.set(CMA, json!(0)), "only booleans are accepted");
+
+        assert!(s.set(CMA, json!(false)));
+        assert!(!s.get_bool(CMA));
+        s.reload().unwrap();
+        assert_eq!((s.get(CMA), s.source(CMA)), (json!(true), Source::Default));
+
+        assert!(s.set(CMA, json!(false)));
+        assert!(exports(&s).is_empty(), "live option exports nothing when stored false");
+        s.save().unwrap();
+        s.reload().unwrap();
+        assert_eq!((s.get(CMA), s.source(CMA)), (json!(false), Source::Stored));
+
+        let saved = s.snapshot();
+        assert!(s.set_default(CMA));
+        assert!(s.get_bool(CMA));
+        s.restore(&saved);
+        assert!(!s.get_bool(CMA));
+
+        let explicit_true = store(
+            Some(r#"{"format":"d2rvs-options","version":2,"options":{"gameplay.continuous_melee_attack":true}}"#),
+            &[],
+        );
+        assert_eq!((explicit_true.get(CMA), explicit_true.source(CMA)), (json!(true), Source::Stored));
+        assert!(exports(&explicit_true).is_empty(), "live option exports nothing when stored true");
+
+        assert!(s.set(CMA, json!(true)));
+        s.save().unwrap();
+        s.reload().unwrap();
+        assert_eq!((s.get(CMA), s.source(CMA)), (json!(true), Source::Default));
+        assert!(!s.get_bool(CAMERA_SHAKE));
     }
 }

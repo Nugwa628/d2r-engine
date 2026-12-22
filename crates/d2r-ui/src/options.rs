@@ -75,6 +75,11 @@ pub fn show_item_level() -> bool {
     store::get_bool(store::gameplay::ids::SHOW_ITEM_LEVEL).unwrap_or(true)
 }
 
+/// Live continuous melee attack preference. Without an installed store, use the Gameplay default.
+pub fn continuous_melee_attack() -> bool {
+    store::get_bool(store::gameplay::ids::CONTINUOUS_MELEE_ATTACK).unwrap_or(true)
+}
+
 /// Hover time before a `showAfterDelay` tooltip shows (HYPOTHESIS: the layouts name no time).
 pub const TIP_DELAY_S: f32 = 0.5;
 /// Label of the Reload Config button when the layout names a plain text (AUTHORED).
@@ -1051,6 +1056,7 @@ fn all_rows(ui: &Ui, o: &Options, file: &str) -> Rows {
             // Color Blind row, as the two controls sit together on the game's calibration panel
             let (strength, other): (Rows, Rows) = table_rows(ui, GAMEPLAY).into_iter().partition(|(name, _)| name == "Row ColorBlindStrength");
             let (item_level, other): (Rows, Rows) = other.into_iter().partition(|(name, _)| name == "Row ShowItemLevel");
+            let (continuous_melee, other): (Rows, Rows) = other.into_iter().partition(|(name, _)| name == "Row ContinuousMeleeAttack");
             let (scaling_auto, mut other): (Rows, Rows) = other.into_iter().partition(|(name, _)| name == "Row DifficultyScalingAuto");
             // Only the client has a separate unfiltered reveal action.
             if !o.client_hosted() {
@@ -1060,6 +1066,12 @@ fn all_rows(ui: &Ui, o: &Options, file: &str) -> Rows {
             if o.client_hosted() {
                 let after = rows.iter().position(|(name, _)| name == "Row ItemNameDisplayMode").map_or(rows.len(), |i| i + 1);
                 rows.splice(after..after, item_level);
+                let after_skills = rows
+                    .iter()
+                    .position(|(name, _)| name == "Row DisplayActiveSkillBindings")
+                    .or_else(|| rows.iter().position(|(name, _)| name == "Row AutoGold"))
+                    .map_or(rows.len(), |i| i + 1);
+                rows.splice(after_skills..after_skills, continuous_melee);
                 if store::gameplay::read_by_owner(store::gameplay::ids::OFFLINE_DIFFICULTY_SCALING) {
                     let before_scaling = rows.iter().position(|(name, _)| name == "Row OfflineDifficultyScaling").unwrap_or(rows.len());
                     rows.splice(before_scaling..before_scaling, scaling_auto);
@@ -2808,6 +2820,91 @@ mod tests {
         options.reload();
         assert!(options.last_error.is_none());
         assert!(!enabled());
+    }
+
+    #[test]
+    fn continuous_melee_attack_row_and_gameplay_lifecycle() {
+        let (_, text) = crate::assets::OWN_LAYOUTS.iter().find(|(n, _)| *n == GAMEPLAY).expect("gameplay layout");
+        let layout = jsonc::parse(text).expect("parses");
+        let row = jsonc::find(&layout, "Row ContinuousMeleeAttack").expect("Row ContinuousMeleeAttack");
+        let label = jsonc::find(row, "ContinuousMeleeAttackText").expect("ContinuousMeleeAttackText");
+        assert_eq!(label["fields"]["text"], "Continuous Melee Attack");
+        let toggle = jsonc::find(row, "ContinuousMeleeAttack").expect("ContinuousMeleeAttack toggle");
+        assert_eq!(toggle["type"], "ToggleButtonWidget");
+        assert_eq!(toggle["fields"]["optionId"], store::gameplay::ids::CONTINUOUS_MELEE_ATTACK);
+        assert!(toggle["fields"]["tooltipString"].as_str().is_some_and(|s| s.contains("Shift")));
+        assert!(continuous_melee_attack());
+
+        let (mut options, shared) = mem_options();
+        let id = store::gameplay::ids::CONTINUOUS_MELEE_ATTACK;
+        let enabled = || shared.read().unwrap().get_bool(id);
+        assert!(enabled());
+        options.begin_edit();
+
+        shared.write().unwrap().set(id, false.into());
+        assert!(options.dirty());
+        assert!(!enabled());
+        options.discard();
+        assert!(!options.dirty());
+        assert!(enabled());
+
+        shared.write().unwrap().set(id, false.into());
+        options.apply();
+        assert!(options.last_error.is_none());
+        assert!(!options.dirty());
+        assert!(!enabled());
+
+        options.defaults(Page::Gameplay);
+        assert!(options.dirty());
+        assert!(enabled());
+        options.discard();
+        assert!(!enabled());
+
+        options.defaults(Page::Gameplay);
+        options.reload();
+        assert!(options.last_error.is_none());
+        assert!(!enabled());
+    }
+
+    #[test]
+    fn continuous_melee_attack_checkbox_click_toggles_the_live_store() {
+        use crate::assets::{Assets, GameReader};
+        use crate::ui::{Input as FrameInput, UiState};
+
+        let assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+        let mut fonts = crate::text::Fonts::new(&assets).unwrap();
+        let mut state = UiState::default();
+        let (mut options, shared) = mem_options();
+        let id = store::gameplay::ids::CONTINUOUS_MELEE_ATTACK;
+        let (cursor, offset) = {
+            let input = FrameInput::default();
+            let ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+            assert!(!page_rows(&ui, &options, GAMEPLAY).iter().any(|(name, _)| name == "Row ContinuousMeleeAttack"));
+            options.set_host(Host { name: "test", option: |_| Support::Applies, command: |_| Support::Applies, keys: None });
+            options.begin_edit();
+            let rows = page_rows(&ui, &options, GAMEPLAY);
+            let index = rows.iter().position(|(name, _)| name == "Row ContinuousMeleeAttack").expect("listed row");
+            let widgets = &rows[index].1;
+            assert_eq!(assets.text(widgets[0].2["text"].as_str().unwrap()), "Continuous Melee Attack");
+            assert_eq!(widgets[1].2["optionId"], id);
+            assert!(!tip_text(&ui, &widgets[1].2).trim().is_empty());
+            let panel = panel_rect(&ui);
+            let h = ui.px(num(Some(&assets.var("OptionsTableRowHeight"))).unwrap());
+            let column = |key: &str| ui.px(num(assets.var(key).get("width")).unwrap());
+            let x = panel.x + column("OptionsTableColumn1") + column("OptionsTableColumn2") * 0.5;
+            let offset = (index as f32 * h).min((rows.len() as f32 * h - panel.h).max(0.));
+            ([x, panel.y + (index as f32 + 0.5) * h - offset], offset)
+        };
+        state.scroll.insert(crate::ui::id(&[&format!("options/{GAMEPLAY}/scroll")]), offset);
+        for expected in [false, true] {
+            for down in [true, false] {
+                let input = FrameInput { cursor, down, pressed: down, released: !down, dt: 1. / 60., wheel: 0 };
+                let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+                recording_page(&mut ui, &mut options, GAMEPLAY);
+                let _ = ui.finish();
+            }
+            assert_eq!(shared.read().unwrap().get_bool(id), expected);
+        }
     }
 
     #[test]

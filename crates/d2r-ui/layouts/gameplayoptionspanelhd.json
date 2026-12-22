@@ -175,6 +175,24 @@
                             ]
                         },
                         {
+                            "type": "TableRowWidget", "name": "Row ContinuousMeleeAttack", "sourceName": "Row AutoGold",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "ContinuousMeleeAttackText", "sourceName": "AutoGoldText",
+                                    "importFields": ["style"],
+                                    "fields": {"text": "Continuous Melee Attack"}
+                                },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "ContinuousMeleeAttack", "sourceName": "AutoGold",
+                                    "importFields": ["rect", "sound", "focusIndicatorPadding", "focusIndicatorFilename", "filename", "tooltipStyle"],
+                                    "fields": {
+                                        "optionId": "gameplay.continuous_melee_attack",
+                                        "tooltipString": "Hold attack to approach out-of-range targets and keep attacking. Hold right-click with a melee skill to walk toward the cursor and auto-attack nearby enemies (hold Shift to stand in place)."
+                                    }
+                                }
+                            ]
+                        },
+                        {
                             "type": "TableRowWidget", "name": "Row ShowLifeOrbText",
                             "children": [
                                 {
