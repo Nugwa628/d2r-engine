@@ -54,12 +54,9 @@ pub const WIDTH: u32 = 1920;
 pub const HEIGHT: u32 = 1080;
 /// 923: default output extent (= the packets' prepared extent).
 pub const NATIVE_EXTENT: [u32; 2] = [WIDTH, HEIGHT];
-/// 923: output extents the map domains admit: the retained packets re-derive
-/// to it (`renderer_prep::check_extent`: the native1080 aspect, <= 4096). The
-/// packet itself stays at its prepared extent; every resolution-dependent
-/// value is derived from the output extent by its owner (wiki "4K render path923").
+/// Validates a runtime output extent for streamed map domains (`1..=4096` per axis, any aspect ratio).
 pub fn check_output_extent(extent: [u32; 2]) -> Result<()> {
-    src::check_extent(NATIVE_EXTENT, extent).map_err(prep)
+    src::check_runtime_extent(extent).map_err(prep)
 }
 /// Authentic Scene40 witness: a development check of the pixel projection only
 /// (`D2R_TERRAIN_WITNESS=1`). No witness byte reaches the WGSL, the key or any
@@ -442,9 +439,7 @@ impl OriginalCamera {
     pub fn frame(&self, focus: [f32; 3], seconds: f32) -> AuthoredFrame {
         self.frame_at(focus, seconds, self.extent)
     }
-    /// 923: the same frame at an output extent (the setter writes its
-    /// `[w, h, 1/w, 1/h]` rows; the projection is aspect-only and the admitted
-    /// extents keep the native aspect, see [`check_output_extent`]).
+    /// Builds an authored frame at an explicit runtime output extent.
     pub fn frame_at(&self, focus: [f32; 3], seconds: f32, extent: [u32; 2]) -> AuthoredFrame {
         AuthoredFrame { width: extent[0], height: extent[1], seconds, view: self.view_at(focus), projection: self.projection }
     }
@@ -1591,19 +1586,39 @@ mod terrain_tests {
         let g = r.ground_footprint([2560., 0., 320.]).unwrap();
         assert!(g[0] < 2560. && g[2] > 2560. && g[1] < 320. && g[3] > 320.);
     }
-    /// 923: the admitted output extents and the setter rows at 4K. The
-    /// gameplay projection is aspect-only (FOV 2*atan(24/(2*zoom*400)), no
-    /// screen term), so a 16:9 extent keeps the native frame matrices.
     #[test]
     fn output_extent_frame_and_setter_rows() {
-        assert!(check_output_extent([3840, 2160]).is_ok() && check_output_extent([2560, 1440]).is_ok());
-        assert!(check_output_extent([2560, 1600]).is_err() && check_output_extent([7680, 4320]).is_err() && check_output_extent([0, 0]).is_err());
+        for ext in [
+            [1920, 1080],
+            [2560, 1440],
+            [3840, 2160],
+            [2560, 1600],
+            [1920, 1200],
+            [2560, 1369],
+            [1366, 768],
+            [1280, 960],
+            [3440, 1440],
+            [4096, 4096],
+        ] {
+            assert!(check_output_extent(ext).is_ok(), "expected output extent {ext:?} to be accepted");
+        }
+        for ext in [[0, 0], [0, 1080], [1920, 0], [4097, 1080], [1920, 4097], [5120, 1440], [5120, 2880], [7680, 4320]] {
+            assert!(check_output_extent(ext).is_err(), "expected output extent {ext:?} to be rejected");
+        }
         let c = OriginalCamera::gameplay([2300., 0., 220.]).unwrap().reversed_z().unwrap();
         let n = c.frame([2300., 0., 220.], 1.);
         let u = c.with_extent([3840, 2160]).unwrap().frame([2300., 0., 220.], 1.);
+        let w = c.with_extent([2560, 1600]).unwrap().frame([2300., 0., 220.], 1.);
+        let uw = c.with_extent([3440, 1440]).unwrap().frame([2300., 0., 220.], 1.);
         assert_eq!((n.width, n.height, u.width, u.height), (1920, 1080, 3840, 2160));
+        assert_eq!((w.width, w.height, uw.width, uw.height), (2560, 1600, 3440, 1440));
         assert_eq!((n.view, n.projection), (u.view, u.projection));
-        assert!(c.with_extent([2560, 1600]).is_err());
+        for ext in [[2560, 1369], [1366, 768], [1280, 960]] {
+            assert!(c.with_extent(ext).is_ok(), "expected with_extent({ext:?}) to be accepted");
+        }
+        for ext in [[0, 1080], [1920, 0], [5120, 1440], [5120, 2880], [4097, 1080], [1920, 4097]] {
+            assert!(c.with_extent(ext).is_err(), "expected with_extent({ext:?}) to be rejected");
+        }
         let rows = |f: &AuthoredFrame| {
             let mut k = bank_with_original_camera();
             for i in [0usize, 5, 10, 15] {
@@ -1613,11 +1628,13 @@ mod terrain_tests {
             [3usize, 17].map(|r| b[r * 1536..r * 1536 + 32].to_vec())
         };
         let want = |e: [u32; 2]| {
-            let v: Vec<u8> = src::viewport_row(e).iter().flat_map(|x| x.to_le_bytes()).collect();
+            let v: Vec<u8> = [e[0] as f32, e[1] as f32, 1. / e[0] as f32, 1. / e[1] as f32].iter().flat_map(|x| x.to_le_bytes()).collect();
             [v.repeat(2), v.repeat(2)]
         };
         assert_eq!(rows(&n), want([1920, 1080]));
         assert_eq!(rows(&u), want([3840, 2160]));
+        assert_eq!(rows(&w), want([2560, 1600]));
+        assert_eq!(rows(&uw), want([3440, 1440]));
     }
     /// grass_clutter: the setter writes CB3 rows 13..16 (P, read by vs_clutter_v) so that rows 5..8
     /// x rows 13..16 = rows 21..24, in both stages; zero rows there left every clutter vertex at

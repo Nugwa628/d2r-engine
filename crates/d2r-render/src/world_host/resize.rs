@@ -121,6 +121,21 @@ impl ResizeState {
     pub fn busy(&self) -> bool {
         self.work.is_some() || self.desired.is_some_and(|d| self.delivered != Some(d))
     }
+
+    /// Cancels any pending resize request and joins an in-flight worker thread.
+    pub fn finish(&mut self) {
+        self.desired = None;
+        self.delivered = None;
+        if let Some(work) = self.work.take() {
+            let _ = work.job.join();
+        }
+    }
+}
+
+impl Drop for ResizeState {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
 fn resolve_smaa_programs<T, E>(
@@ -527,5 +542,49 @@ mod tests {
         .expect("prepared programs");
         assert_eq!(prepare_calls, 1);
         assert_eq!(*fresh, 77);
+    }
+
+    #[test]
+    fn non_16_9_extents_validate_for_live_resize_and_finish_clears_state() {
+        let mut state = ResizeState::default();
+        let valid_outputs = [
+            [2560, 1600],
+            [1920, 1200],
+            [2560, 1369],
+            [1366, 768],
+            [1280, 960],
+            [3040, 1440],
+            [3440, 1440],
+            [3840, 2160],
+            [3861, 2172],
+            [3663, 2289],
+            [4095, 1940],
+        ];
+        for (idx, output) in valid_outputs.into_iter().enumerate() {
+            assert!(sr::check_output_extent(output).is_ok(), "output {output:?} should validate");
+            for scale in [50, 75, 100, 150] {
+                let render = super::super::extent::scaled_extent(output, scale, 4096);
+                assert!(
+                    u64::from(render[0]) * u64::from(render[1]) <= super::super::extent::RENDER_MAX_PIXELS,
+                    "render {render:?} from {output:?} @ {scale}% should fit PPR pixel budget"
+                );
+                assert!(sr::check_output_extent(render).is_ok(), "render {render:?} from {output:?} @ {scale}% should validate");
+            }
+            let req = ResizeRequest {
+                generation: idx as u64 + 1,
+                output,
+                resolution_scale: 100,
+                sr: None,
+                aa: AaMode::SmaaT2x,
+                ao: AoQuality::Off,
+            };
+            state.request(Some(req));
+            assert!(state.accepts(req) && state.busy());
+        }
+        state.finish();
+        assert!(!state.busy());
+        for invalid in [[0, 0], [3840, 2400], [4096, 2304], [4096, 4096], [5120, 1440], [5120, 2880]] {
+            assert!(sr::check_output_extent(invalid).is_err(), "invalid output {invalid:?} should be rejected");
+        }
     }
 }

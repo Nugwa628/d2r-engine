@@ -1565,6 +1565,13 @@ pub fn check_extent(source: [u32; 2], extent: [u32; 2]) -> Result<()> {
         "extent aspect differs from the packet aspect (projection re-derivation UNRESOLVED)",
     )
 }
+/// Validates a runtime render extent (1..=4096 per axis, any aspect ratio).
+pub fn check_runtime_extent(extent: [u32; 2]) -> Result<()> {
+    require(
+        extent.iter().all(|n| (1..=4096).contains(n)),
+        "runtime extent out of bounds (expected 1..=4096 per axis)",
+    )
+}
 /// Rewrites the derived viewport rows of one whole 28-root bank prepared at
 /// `source` to `extent`. The bank's current rows must equal the writer's
 /// formula at `source` (proves the field identity before replacing it).
@@ -1803,6 +1810,39 @@ mod extent_tests {
         q[28 + 3 * 1536 + 8] ^= 1;
         assert!(packet_at_extent(&q, Profile::SourceBank, [3840, 2160]).is_err());
         assert_eq!(viewport_row([1920, 1080]), [1920., 1080., (1f64 / 1920.) as f32, (1f64 / 1080.) as f32]);
+    }
+    #[test]
+    fn runtime_extent_allows_arbitrary_aspects_within_bounds_while_packet_helpers_stay_strict() {
+        for ext in [
+            [2560, 1600],
+            [1920, 1200],
+            [2560, 1369],
+            [1366, 768],
+            [1280, 960],
+            [1920, 1080],
+            [3840, 2160],
+            [3040, 1440],
+            [3440, 1440],
+            [4096, 4096],
+        ] {
+            assert!(check_runtime_extent(ext).is_ok(), "expected runtime extent {ext:?} to be accepted");
+        }
+        for ext in [[0, 1080], [1920, 0], [5120, 1440], [5120, 2880], [4097, 1080], [1920, 4097]] {
+            let err = check_runtime_extent(ext).unwrap_err().to_string();
+            assert!(err.contains("1..=4096"), "expected 1..=4096 in error for {ext:?}, got: {err}");
+        }
+        let p = packet(NATIVE_EXTENT);
+        let mut bank = vec![0u8; 28 * 1536];
+        for root in VIEWPORT_ROOTS {
+            for row in 0..2 {
+                bank[root * 1536 + row * 16..root * 1536 + row * 16 + 16].copy_from_slice(&viewport_bytes(NATIVE_EXTENT));
+            }
+        }
+        for ext in [[2560, 1600], [2560, 1369], [3440, 1440]] {
+            assert!(check_extent(NATIVE_EXTENT, ext).is_err(), "check_extent must reject {ext:?}");
+            assert!(packet_at_extent(&p, Profile::SourceBank, ext).is_err(), "packet_at_extent must reject {ext:?}");
+            assert!(bank_at_extent(&mut bank, NATIVE_EXTENT, ext).is_err(), "bank_at_extent must reject {ext:?}");
+        }
     }
     /// The pinned region packets (from_window_sources region-5): re-derivation at the
     /// native extent reproduces every file byte for byte, and 4K changes only

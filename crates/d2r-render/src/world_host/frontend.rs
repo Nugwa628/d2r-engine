@@ -1551,6 +1551,18 @@ pub struct LobbyFrame {
     pub capture_error: Option<String>,
 }
 
+#[derive(Default)]
+struct Resize {
+    want: Option<([u32; 2], bool)>,
+    generation: u64,
+    state: super::resize::ResizeState,
+    candidate: Option<Box<super::resize::ResizeReady>>,
+    rejected: Option<u64>,
+    kit_atmo_fog2: bool,
+    saved_gameplay_atmo: Option<std::sync::Arc<crate::map_atmosphere::AtmospherePrograms>>,
+    cached_frontend_atmo: Option<std::sync::Arc<crate::map_atmosphere::AtmospherePrograms>>,
+}
+
 /// The world host of the front-end stages: one scene, one source, every stage.
 pub struct FrontendScene {
     scene: Scene,
@@ -1590,6 +1602,7 @@ pub struct FrontendScene {
     open_warm: bool,
     /// Hide all heroes on the active stage (empty backdrop while no char selected or late look loads).
     hide_heroes: bool,
+    resize: Resize,
     // Last field: keep ownership through destruction of all preceding scene resources.
     scope: Option<StageScope>,
     app: Option<super::app_device::Borrowed>,
@@ -1999,8 +2012,10 @@ impl FrontendScene {
             }
         };
         println!("realm front-end scene ready {:.1} s: {}", t0.elapsed().as_secs_f32(), scene.receipt);
+        // Front-end stages always open and live-resize at native 100% scale (independent of in-game render scale).
+        scene.resolution_scale = super::extent::RESOLUTION_SCALE_DEFAULT;
         let now = Instant::now();
-        let mut s = Self { scene, src: Some(src), stages, active: 0, hero: None, frame: 0, started: now, last: now, seen: 0, spot_shadow, hero_fx: hero_fx::HeroFx::new(hero_fx_plan), resident_frame: None, stashed: vec![], isolate: Default::default(), view: 0, captures: None, lobby_schedule: Default::default(), members: None, warmed: vec![], idle: false, warming: false, open_warm: false, hide_heroes: false, scope: None, app: None };
+        let mut s = Self { scene, src: Some(src), stages, active: 0, hero: None, frame: 0, started: now, last: now, seen: 0, spot_shadow, hero_fx: hero_fx::HeroFx::new(hero_fx_plan), resident_frame: None, stashed: vec![], isolate: Default::default(), view: 0, captures: None, lobby_schedule: Default::default(), members: None, warmed: vec![], idle: false, warming: false, open_warm: false, hide_heroes: false, resize: Resize::default(), scope: None, app: None };
         s.warmed = vec![false; s.stages.len()];
         // The original oFrontEnd height-fog mode 2 (isolate; D2R_FE_FOG2=0 off), before the first frame.
         let warm = s.isolate.open(&mut s.scene).and_then(|()| {
@@ -2224,6 +2239,114 @@ impl FrontendScene {
     /// The output's presentation (SDR or the display HDR encoding) for `display_hdr::host_present`.
     pub fn presentation(&self) -> crate::display_hdr::Presentation {
         self.scene.display.display_presentation()
+    }
+
+    /// Drives live output resize for the front-end stage scene between frames (always at 100% render scale).
+    pub fn resize_output(
+        &mut self,
+        want: Option<[u32; 2]>,
+        configure: &mut dyn FnMut(&wgpu::Device, [u32; 2]) -> Result<(), String>,
+    ) -> crate::world_frame::ResizeOutput {
+        use super::resize::ResizePoll;
+        use crate::world_frame::ResizeOutput as Out;
+        const FRONTEND_SCALE: u32 = super::extent::RESOLUTION_SCALE_DEFAULT;
+        let current = super::extent::ext();
+        let target_output = want.filter(|w| !w.contains(&0)).unwrap_or(current);
+        let want_fog2 = self.isolate.fog2();
+        let want_key = (target_output != current).then_some((target_output, want_fog2));
+        let r = &mut self.resize;
+        if want_key != r.want {
+            r.want = want_key;
+            r.generation += 1;
+            r.candidate = None;
+        }
+        let Some((output, fog2)) = want_key else {
+            r.state.request(None);
+            let _ = self.scene.poll_resize(&mut r.state);
+            return Out::Idle;
+        };
+        if r.rejected == Some(r.generation) {
+            return Out::Idle;
+        }
+        if fog2 != r.kit_atmo_fog2 {
+            if let Some((_, _, atmo)) = self.scene.kit_inputs.as_mut() {
+                if fog2 {
+                    if r.cached_frontend_atmo.is_none() {
+                        match crate::map_atmosphere::AtmospherePrograms::prepare_frontend(
+                            &self.scene.args.root,
+                            &self.scene.dev.device.limits(),
+                        ) {
+                            Ok(programs) => r.cached_frontend_atmo = Some(programs),
+                            Err(error) => {
+                                let reason = format!("front-end atmosphere programs unavailable: {error}");
+                                eprintln!("realm live resize: generation {} to {output:?} refused: {reason}", r.generation);
+                                r.rejected = Some(r.generation);
+                                r.state.request(None);
+                                return Out::Rejected(reason);
+                            }
+                        }
+                    }
+                    if r.saved_gameplay_atmo.is_none() {
+                        r.saved_gameplay_atmo = Some(std::sync::Arc::clone(atmo));
+                    }
+                    *atmo = std::sync::Arc::clone(r.cached_frontend_atmo.as_ref().expect("prepared above"));
+                    r.kit_atmo_fog2 = true;
+                } else if let Some(gameplay) = r.saved_gameplay_atmo.as_ref() {
+                    *atmo = std::sync::Arc::clone(gameplay);
+                    r.kit_atmo_fog2 = false;
+                }
+            }
+        }
+        let request = self.scene.resize_request(r.generation, output, FRONTEND_SCALE);
+        if r.candidate.as_ref().is_some_and(|c| c.generation != r.generation || !self.scene.ready_resize(&r.state, c)) {
+            r.candidate = None;
+        }
+        r.state.request(Some(request));
+        if r.candidate.is_none() {
+            match self.scene.poll_resize(&mut r.state) {
+                ResizePoll::Idle | ResizePoll::Pending { .. } => return Out::Pending,
+                ResizePoll::Rejected { generation, reason } => {
+                    eprintln!("realm live resize: generation {generation} to {output:?} (scale {FRONTEND_SCALE}%) refused: {reason}");
+                    r.rejected = Some(r.generation);
+                    r.state.request(None);
+                    return Out::Rejected(reason);
+                }
+                ResizePoll::Ready(ready) => r.candidate = Some(ready),
+            }
+        }
+        let mut candidate = r.candidate.take().expect("prepared live resize candidate");
+        let output_changed = output != current;
+        let accepted = self.scene.with_resize_candidate(&r.state, &mut candidate, |device| {
+            if output_changed {
+                configure(device, output).map_err(Into::into)
+            } else {
+                Ok(())
+            }
+        });
+        match accepted {
+            Ok(None) => {
+                r.candidate = Some(candidate);
+                Out::Pending
+            }
+            Err(error) => {
+                let reason = error.to_string();
+                eprintln!("realm live resize: generation {} to {output:?} (scale {FRONTEND_SCALE}%) not applied: {reason}", r.generation);
+                r.rejected = Some(r.generation);
+                r.state.request(None);
+                Out::Rejected(reason)
+            }
+            Ok(Some(())) => {
+                let render = candidate.render;
+                let committed = self.scene.commit_resize(&mut r.state, candidate);
+                let active_fog2 = r.kit_atmo_fog2;
+                r.want = None;
+                self.captures = None;
+                self.lobby_schedule = Default::default();
+                self.isolate.reset_after_resize(active_fog2);
+                eprintln!("realm live resize: generation {} committed at frame {}: output {committed:?}, scene render {render:?} ({FRONTEND_SCALE}%)", r.generation, self.frame);
+                Out::Committed(committed)
+            }
+        }
     }
 
     /// One frame of the selected stage from its Camera3D.
@@ -2637,7 +2760,14 @@ impl FrontendScene {
     }
 
     fn shutdown_inner(&mut self) -> Result<(), String> {
+        self.resize.want = None;
+        self.resize.candidate = None;
+        self.resize.state.finish();
         self.scene.stop_worker_ingress();
+        if self.scene.sr.is_none() {
+            let out = super::extent::ext();
+            super::sr::live_scale_config(out, out);
+        }
         let source = self.src.take().map_or(Ok(()), |s| s.shutdown().map_err(|e| e.to_string()));
         let portraits = self.members.as_mut().map_or(Ok(()), |members| members.finish());
         let workers = self.scene.finish_workers();

@@ -62,6 +62,17 @@ pub struct Isolate {
 }
 
 impl Isolate {
+    /// Whether the active front-end atmosphere is oFrontEnd height-fog mode 2.
+    pub fn fog2(&self) -> bool {
+        self.fog2
+    }
+
+    /// Re-synchronizes isolation state after a live resize replaces `scene.atmosphere`.
+    pub fn reset_after_resize(&mut self, fog2: bool) {
+        self.other = None;
+        self.fog2 = fog2;
+    }
+
     /// The stage's own mode at the open: mode 2 unless `D2R_FE_FOG2=0`.
     pub fn open(&mut self, scene: &mut crate::world_host::scene::Scene) -> Result<(), String> {
         let on = stage_fog2();

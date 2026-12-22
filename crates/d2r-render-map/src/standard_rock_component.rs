@@ -305,12 +305,9 @@ impl AuthoredFrame {
         )?;
         self.validate_bank_matrices()
     }
-    /// 923: the map setter at any output extent the retained packets can be
-    /// re-derived to (`d2r_map::renderer_prep::check_extent`: the packets'
-    /// native1080 aspect). The setter writes the same `[w, h, 1/w, 1/h]` rows
-    /// as the packet writer. Rock diagnostics keep `validate` (native1080).
+    /// Validates a map frame at any runtime extent (`check_runtime_extent`, 1..=4096 per axis).
     pub fn validate_map_extent(&self) -> Result<()> {
-        d2r_map::renderer_prep::check_extent(d2r_map::renderer_prep::NATIVE_EXTENT, [self.width, self.height])
+        d2r_map::renderer_prep::check_runtime_extent([self.width, self.height])
             .map_err(|e| invalid(format!("map frame extent: {e}")))?;
         need(self.seconds.is_finite() && self.seconds >= 0., "map frame requires finite nonnegative time")?;
         self.validate_bank_matrices()
@@ -771,5 +768,46 @@ mod tests {
             patch_source_banks(&source, &frame, &[0; 144], &[0; 80], &[0; 1568], true)
                 .is_err()
         );
+    }
+    #[test]
+    fn map_extent_validation_accepts_arbitrary_aspects_and_rejects_out_of_bounds() {
+        let base = AuthoredFrame {
+            width: 1920,
+            height: 1080,
+            seconds: 0.,
+            view: d2r_animation::identity(),
+            projection: d2r_animation::identity(),
+        };
+        let mut source = vec![0; BANK_BYTES];
+        write_floats(&mut source, 0, &d2r_animation::identity()).unwrap();
+        for (width, height) in [
+            (2560, 1600),
+            (2560, 1369),
+            (1366, 768),
+            (1280, 960),
+            (3440, 1440),
+            (1920, 1080),
+            (3840, 2160),
+            (4096, 4096),
+        ] {
+            let f = AuthoredFrame { width, height, ..base.clone() };
+            assert!(f.validate_map_extent().is_ok(), "expected {width}x{height} to be accepted");
+            assert!(patch_map_bank45(&source, &f, &[0; 144], &[0; 80], &[0; 1568], false).is_ok());
+            if (width, height) != (1920, 1080) {
+                assert!(f.validate().is_err(), "diagnostic validate() must stay native1080");
+            }
+        }
+        for (width, height) in [
+            (0, 1080),
+            (1920, 0),
+            (0, 0),
+            (5120, 1440),
+            (5120, 2880),
+            (4097, 1080),
+            (1920, 4097),
+        ] {
+            let f = AuthoredFrame { width, height, ..base.clone() };
+            assert!(f.validate_map_extent().is_err(), "expected {width}x{height} to be rejected");
+        }
     }
 }

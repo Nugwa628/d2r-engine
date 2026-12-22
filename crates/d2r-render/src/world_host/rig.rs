@@ -121,6 +121,11 @@ pub fn fly_entry_pose(focus: [f32; 3]) -> FlyCamera {
     chase_pose(focus, CHASE_START, FlyCamera::original_pose(focus).yaw_deg)
 }
 
+fn live_aspect() -> f32 {
+    let ext = super::sr::scene_ext();
+    ext[0] as f32 / ext[1].max(1) as f32
+}
+
 impl Rig {
     pub fn vfov(&self) -> f32 {
         match self.mode {
@@ -247,7 +252,8 @@ impl Rig {
             let z = if seconds > 0. { zoom::viewer::step(seconds) } else { zoom::viewer::zoom() };
             crate::camera::foot_projection_mode(ext[0] as f32, ext[1] as f32, self.foot_distance, !self.orthographic(), z)
         } else {
-            let mut p = v::perspective(self.vfov(), DepthConvention::ReversedInfinite);
+            let aspect = ext[0] as f32 / ext[1].max(1) as f32;
+            let mut p = v::perspective_with_aspect(self.vfov(), aspect, DepthConvention::ReversedInfinite);
             // Reversed infinite far: (P22, P32) = (0, near), so the near plane is P[14] alone.
             debug_assert!(p[10] == 0. && p[14] == v::ORIGINAL_NEAR);
             p[14] = self.near();
@@ -267,7 +273,7 @@ impl Rig {
     }
     pub fn footprint(&self) -> [f32; 4] {
         let d = if let Mode::Gameplay(_) = self.mode { self.view_distance.max(2. * v::ORIGINAL_MODE1_DISTANCE) } else { self.view_distance.max(self.fly_min_distance) };
-        let mut fp = v::ground_footprint(&self.cam, self.vfov(), v::FALLBACK_FLOOR_Y, d);
+        let mut fp = v::ground_footprint_with_aspect(&self.cam, self.vfov(), live_aspect(), v::FALLBACK_FLOOR_Y, d);
         if self.orthographic() {
             // Union with the orthographic volume's ground footprint.
             let p = self.frame(0.).projection;
@@ -361,7 +367,17 @@ impl Rig {
             let mut area = [fp[0].min(fp[0] + dx) - grow, fp[1].min(fp[1] + dz) - grow, fp[2].max(fp[2] + dx) + grow, fp[3].max(fp[3] + dz) + grow];
             // In a free-fly turn the footprints the turn reaches
             // within TURN_LEAD_S are produced and classified Lookahead before they come on screen.
-            let sweep = if self.mode == Mode::Fly && !src.first_frame && turn_sweep_on() { turn_sweep(&self.cam, self.yaw_rate, &|c| fly_near_ground(v::ground_footprint(c, self.vfov(), v::FALLBACK_FLOOR_Y, self.view_distance.max(self.fly_min_distance)), c.eye)) } else { vec![] };
+            let aspect = live_aspect();
+            let sweep = if self.mode == Mode::Fly && !src.first_frame && turn_sweep_on() {
+                turn_sweep(&self.cam, self.yaw_rate, &|c| {
+                    fly_near_ground(
+                        v::ground_footprint_with_aspect(c, self.vfov(), aspect, v::FALLBACK_FLOOR_Y, self.view_distance.max(self.fly_min_distance)),
+                        c.eye,
+                    )
+                })
+            } else {
+                vec![]
+            };
             for (b, _) in &sweep {
                 area = [area[0].min(b[0]), area[1].min(b[1]), area[2].max(b[2]), area[3].max(b[3])];
             }
@@ -563,4 +579,74 @@ pub fn setup_generated_source(s: &mut Source, gpu_windows: usize, plan_stamped: 
         return Err("--generated: the seed produced no window (start catalogue empty)".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ExtentRestore([u32; 2]);
+    impl Drop for ExtentRestore {
+        fn drop(&mut self) {
+            super::super::extent::publish_extent(self.0);
+            super::super::extent::publish_scene_extent([0, 0]);
+        }
+    }
+
+    fn test_rig(mode: Mode, chase: Option<f32>) -> Rig {
+        let cam = match (mode, chase) {
+            (Mode::Fly, _) => FlyCamera { eye: [0., 80., -120.], yaw_deg: 0., pitch_deg: -35. },
+            (Mode::Gameplay(f), Some(d)) => chase_pose(f, d, 0.),
+            (Mode::Gameplay(f), None) => foot_pose(f, v::ORIGINAL_MODE1_DISTANCE),
+        };
+        Rig {
+            cam,
+            mode,
+            params: FlyParams::default(),
+            view_distance: 400.,
+            prev_eye: cam.eye,
+            velocity: [0., 0.],
+            generated_lead: None,
+            fly_min_distance: 400.,
+            chase,
+            chase_yaw: 0.,
+            fly_near: FLY_NEAR,
+            flyfeel: Default::default(),
+            foot_distance: v::ORIGINAL_MODE1_DISTANCE,
+            yaw_rate: 0.,
+            prev_yaw: cam.yaw_deg,
+        }
+    }
+
+    #[test]
+    fn fly_and_chase_projection_and_footprint_follow_live_aspect() {
+        let _restore = ExtentRestore(super::super::extent::ext());
+        super::super::extent::publish_scene_extent([0, 0]);
+        let fly = test_rig(Mode::Fly, None);
+        let chase = test_rig(Mode::Gameplay([0., 0., 0.]), Some(CHASE_START));
+        let extents = [[1280, 960], [2560, 1600], [1920, 1080], [2560, 1369], [3440, 1440]];
+
+        let mut prev_fly_w = 0.0f32;
+        let mut prev_chase_w = 0.0f32;
+        for ext in extents {
+            super::super::extent::publish_extent(ext);
+            let aspect = ext[0] as f32 / ext[1] as f32;
+            for rig in [&fly, &chase] {
+                let frame = rig.frame(0.);
+                assert_eq!([frame.width, frame.height], ext);
+                let p = frame.projection;
+                assert!((p[0] * aspect - p[5]).abs() < 1e-4, "{ext:?}: p00={} p11={} aspect={aspect}", p[0], p[5]);
+                assert_eq!(p[10], 0.);
+                assert_eq!(p[14], rig.near());
+            }
+            let fly_fp = fly.footprint();
+            let chase_fp = chase.footprint();
+            let fly_w = fly_fp[2] - fly_fp[0];
+            let chase_w = chase_fp[2] - chase_fp[0];
+            assert!(fly_w > prev_fly_w, "fly footprint width did not grow for {ext:?}: {fly_w} <= {prev_fly_w}");
+            assert!(chase_w > prev_chase_w, "chase footprint width did not grow for {ext:?}: {chase_w} <= {prev_chase_w}");
+            prev_fly_w = fly_w;
+            prev_chase_w = chase_w;
+        }
+    }
 }

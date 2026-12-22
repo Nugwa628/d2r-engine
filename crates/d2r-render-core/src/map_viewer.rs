@@ -114,10 +114,12 @@ pub fn look_to_original(eye: [f32; 3], forward: [f32; 3]) -> M4 {
     let y = cross(x, z);
     [x[0], y[0], z[0], 0., x[1], y[1], z[1], 0., x[2], y[2], z[2], 0., -dot(x, eye), -dot(y, eye), -dot(z, eye), 1.]
 }
-/// Row-vector LH perspective with the original 16:9 P00/P11 ratio and near plane.
-pub fn perspective(vfov_deg: f32, depth: DepthConvention) -> M4 {
+/// Row-vector LH perspective with an explicit aspect ratio (`width / height`) and original near plane.
+pub fn perspective_with_aspect(vfov_deg: f32, aspect: f32, depth: DepthConvention) -> M4 {
+    debug_assert!(aspect.is_finite() && aspect > 0.0);
+    let safe_aspect = if aspect.is_finite() && aspect > 0.0 { aspect.max(1e-6) } else { ORIGINAL_P11 / ORIGINAL_P00 };
     let p11 = if (vfov_deg - ORIGINAL_VFOV_DEG).abs() < 1e-6 { ORIGINAL_P11 } else { 1. / (vfov_deg.to_radians() * 0.5).tan() };
-    let p00 = p11 * (ORIGINAL_P00 / ORIGINAL_P11);
+    let p00 = p11 / safe_aspect;
     let n = ORIGINAL_NEAR;
     let (a, b) = match depth {
         DepthConvention::Forward => {
@@ -127,6 +129,10 @@ pub fn perspective(vfov_deg: f32, depth: DepthConvention) -> M4 {
         DepthConvention::ReversedInfinite => (0., n),
     };
     [p00, 0., 0., 0., 0., p11, 0., 0., 0., 0., a, 1., 0., 0., b, 0.]
+}
+/// Row-vector LH perspective with the original 16:9 P00/P11 ratio and near plane.
+pub fn perspective(vfov_deg: f32, depth: DepthConvention) -> M4 {
+    perspective_with_aspect(vfov_deg, ORIGINAL_P11 / ORIGINAL_P00, depth)
 }
 pub fn mul(a: &M4, b: &M4) -> M4 {
     let mut o = [0.; 16];
@@ -286,15 +292,15 @@ pub fn probe_floor(x: f32, z: f32, radius: f32, floor: &dyn Fn(f32, f32) -> Opti
     (h, known)
 }
 
-/// Ground footprint [xmin, zmin, xmax, zmax] of the camera frustum on the
-/// plane y = `ground`, rays clipped at `view_distance` from the eye, plus the
-/// eye's own ground point and `FOOTPRINT_MARGIN`.
-pub fn ground_footprint(cam: &FlyCamera, vfov_deg: f32, ground: f32, view_distance: f32) -> [f32; 4] {
+/// Ground footprint [xmin, zmin, xmax, zmax] for an explicit aspect ratio (`width / height`).
+pub fn ground_footprint_with_aspect(cam: &FlyCamera, vfov_deg: f32, aspect: f32, ground: f32, view_distance: f32) -> [f32; 4] {
+    debug_assert!(aspect.is_finite() && aspect > 0.0);
+    let safe_aspect = if aspect.is_finite() && aspect > 0.0 { aspect.max(1e-6) } else { ORIGINAL_P11 / ORIGINAL_P00 };
     let f = cam.forward();
     let r = cam.right();
     let u = cross(f, r);
     let ty = (vfov_deg.to_radians() * 0.5).tan();
-    let tx = ty * (ORIGINAL_P11 / ORIGINAL_P00);
+    let tx = ty * safe_aspect;
     let mut b = [cam.eye[0], cam.eye[2], cam.eye[0], cam.eye[2]];
     let n = 8;
     for i in 0..=n {
@@ -332,6 +338,10 @@ pub fn ground_footprint(cam: &FlyCamera, vfov_deg: f32, ground: f32, view_distan
         }
     }
     [b[0] - FOOTPRINT_MARGIN, b[1] - FOOTPRINT_MARGIN, b[2] + FOOTPRINT_MARGIN, b[3] + FOOTPRINT_MARGIN]
+}
+/// Ground footprint [xmin, zmin, xmax, zmax] of the camera frustum at the original 16:9 aspect.
+pub fn ground_footprint(cam: &FlyCamera, vfov_deg: f32, ground: f32, view_distance: f32) -> [f32; 4] {
+    ground_footprint_with_aspect(cam, vfov_deg, ORIGINAL_P11 / ORIGINAL_P00, ground, view_distance)
 }
 /// AUTHORED draw culling: height band assumed for a window's content (terrain
 /// at y=0 plus props/trees) when testing its box against the view frustum.

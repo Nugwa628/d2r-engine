@@ -39,6 +39,54 @@ fn map_viewer_original_projection_terms_are_retained() {
 }
 
 #[test]
+fn map_viewer_perspective_with_aspect_scales_p00_and_matches_16_9() {
+    let aspects = [
+        4.0_f32 / 3.0,
+        16.0_f32 / 10.0,
+        16.0_f32 / 9.0,
+        2560.0_f32 / 1369.0,
+        3440.0_f32 / 1440.0,
+    ];
+    for vfov in [ORIGINAL_VFOV_DEG, FREE_FLY_VFOV_DEG] {
+        for depth in [DepthConvention::Forward, DepthConvention::ReversedInfinite] {
+            let orig = perspective(vfov, depth);
+            assert_eq!(perspective_with_aspect(vfov, ORIGINAL_P11 / ORIGINAL_P00, depth), orig);
+            for aspect in aspects {
+                let p = perspective_with_aspect(vfov, aspect, depth);
+                assert_eq!(p[5], orig[5]);
+                assert_eq!(p[10], orig[10]);
+                assert_eq!(p[11], orig[11]);
+                assert_eq!(p[14], orig[14]);
+                assert!(approx(p[0] * aspect, p[5], 1e-4 * p[5].abs()), "vfov={vfov} aspect={aspect} p00={} p11={}", p[0], p[5]);
+            }
+        }
+    }
+}
+
+#[test]
+fn map_viewer_ground_footprint_with_aspect_scales_horizontally() {
+    let cam = FlyCamera { eye: [0., 100., 0.], yaw_deg: 0., pitch_deg: -45. };
+    let default_fp = ground_footprint(&cam, FREE_FLY_VFOV_DEG, FALLBACK_FLOOR_Y, 1000.);
+    let aspect_16_9 = ORIGINAL_P11 / ORIGINAL_P00;
+    assert_eq!(ground_footprint_with_aspect(&cam, FREE_FLY_VFOV_DEG, aspect_16_9, FALLBACK_FLOOR_Y, 1000.), default_fp);
+    let width_of = |aspect: f32| {
+        let fp = ground_footprint_with_aspect(&cam, FREE_FLY_VFOV_DEG, aspect, FALLBACK_FLOOR_Y, 1000.);
+        fp[2] - fp[0]
+    };
+    let w_4_3 = width_of(1280.0 / 960.0);
+    let w_16_10 = width_of(2560.0 / 1600.0);
+    let w_16_9 = width_of(1920.0 / 1080.0);
+    let w_max = width_of(2560.0 / 1369.0);
+    let w_19_9 = width_of(3040.0 / 1440.0);
+    let w_21_9 = width_of(3440.0 / 1440.0);
+    assert!(w_4_3 < w_16_10, "4:3 ({w_4_3}) < 16:10 ({w_16_10})");
+    assert!(w_16_10 < w_16_9, "16:10 ({w_16_10}) < 16:9 ({w_16_9})");
+    assert!(w_16_9 < w_max, "16:9 ({w_16_9}) < 2560x1369 ({w_max})");
+    assert!(w_max < w_19_9, "2560x1369 ({w_max}) < 19:9 ({w_19_9})");
+    assert!(w_19_9 < w_21_9, "19:9 ({w_19_9}) < 21:9 ({w_21_9})");
+}
+
+#[test]
 fn map_viewer_original_pose_matches_mode1_framing() {
     let focus = [2450., 0., 300.];
     let c = FlyCamera::original_pose(focus);

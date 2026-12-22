@@ -61,7 +61,7 @@ impl Mode {
         }
     }
     /// DLSS 2 per-axis ratios of the optimal-settings query (checked against the runtime's own
-    /// query when the device is open; GPU result of M1 for 2.3.5.0).
+    /// query when the device is open; GPU result of M1 for DLSS 2.3.5).
     fn ratio(self) -> f64 {
         match self {
             Mode::Quality => 2.0 / 3.0,
@@ -115,24 +115,44 @@ fn built_in() -> Option<&'static str> {
     None
 }
 
-/// Render size of `mode` for `out`: the DLSS 2 optimal size (round half up per axis), snapped to
-/// the exact output aspect when it is off by a pixel (HOST POLICY: the retained packets re-derive
-/// only to the exact native aspect, `renderer_prep::check_extent`; e.g. Balanced 4K 2227x1253 ->
-/// 2224x1251).
+/// Render size of `mode` for `out`: the DLSS 2 optimal size snapped to the output aspect.
 pub fn render_for(mode: Mode, out: [u32; 2]) -> [u32; 2] {
     let r = mode.ratio();
     snap_aspect([((out[0] as f64 * r) + 0.5).floor().max(1.0) as u32, ((out[1] as f64 * r) + 0.5).floor().max(1.0) as u32], out)
 }
-/// `raw` snapped to the exact aspect of `out` (nearest multiple of the reduced aspect), unchanged
-/// when it already has it (HOST POLICY: the packets re-derive only to the native aspect).
+/// Snaps `raw` to the aspect of `out` while staying non-zero, `<= out`, and `<= 4096`.
 pub fn snap_aspect(raw: [u32; 2], out: [u32; 2]) -> [u32; 2] {
-    if raw[0] as u64 * out[1] as u64 == raw[1] as u64 * out[0] as u64 {
+    if out[0] == 0 || out[1] == 0 {
+        return raw;
+    }
+    let max_w = out[0].min(4096);
+    let max_h = out[1].min(4096);
+    if raw[0] > 0
+        && raw[1] > 0
+        && raw[0] <= max_w
+        && raw[1] <= max_h
+        && u64::from(raw[0]) * u64::from(out[1]) == u64::from(raw[1]) * u64::from(out[0])
+    {
         return raw;
     }
     let g = gcd(out[0], out[1]);
     let (kw, kh) = (out[0] / g, out[1] / g);
-    let k = ((raw[0] as f64 / kw as f64) + 0.5).floor().max(1.0) as u32;
-    [k * kw, k * kh]
+    if kw <= 64 && kh <= 64 {
+        let k_max = g.min(max_w / kw).min(max_h / kh).max(1);
+        let k = (((f64::from(raw[0]) / f64::from(kw)) + 0.5).floor().max(1.0) as u32).clamp(1, k_max);
+        return [k * kw, k * kh];
+    }
+    if raw == out && out[0] <= 4096 && out[1] <= 4096 {
+        return out;
+    }
+    let cap_w = if out[1] > 4096 {
+        ((f64::from(out[0]) * 4096.0 / f64::from(out[1])).floor() as u32).clamp(1, max_w)
+    } else {
+        max_w
+    };
+    let w = raw[0].clamp(1, cap_w);
+    let h = ((f64::from(w) * f64::from(out[1]) / f64::from(out[0])).round() as u32).clamp(1, max_h);
+    [w, h]
 }
 fn gcd(a: u32, b: u32) -> u32 {
     if b == 0 { a } else { gcd(b, a % b) }
@@ -353,8 +373,17 @@ pub fn live_render_parked(mode: Mode, parked: &LiveNgx) -> Result<[u32; 2], Any>
 }
 
 pub fn check_output_extent(out: [u32; 2]) -> Result<(), Any> {
-    use d2r_map::renderer_prep::{check_extent, NATIVE_EXTENT};
-    check_extent(NATIVE_EXTENT, out).map_err(|e| e.into())
+    d2r_map::renderer_prep::check_runtime_extent(out)?;
+    if u64::from(out[0]) * u64::from(out[1]) > super::extent::RENDER_MAX_PIXELS {
+        return Err(format!(
+            "output extent {}x{} exceeds {} pixel PPR dispatch budget",
+            out[0],
+            out[1],
+            super::extent::RENDER_MAX_PIXELS
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// dlsskeys UI11: the live SR config (what `configure` decides at the start): mode, render size (`scene_ext`) and
@@ -1609,12 +1638,87 @@ mod tests {
     use super::*;
 
     #[test]
-    fn output_extents_follow_the_retained_packet() {
-        for extent in [[1920, 1080], [1600, 900], [1280, 720]] {
-            assert!(check_output_extent(extent).is_ok());
+    fn output_extents_follow_runtime_bounds_across_aspects() {
+        for extent in [
+            [2560, 1600],
+            [1920, 1200],
+            [2560, 1369],
+            [1366, 768],
+            [1280, 960],
+            [1920, 1080],
+            [3840, 2160],
+            [3861, 2172],
+            [3663, 2289],
+            [4095, 1940],
+            [3040, 1440],
+            [3440, 1440],
+            [1600, 900],
+            [1280, 720],
+            [1600, 1000],
+        ] {
+            assert!(check_output_extent(extent).is_ok(), "expected valid runtime extent {extent:?}");
         }
-        for extent in [[0, 0], [1600, 1000], [7680, 4320]] {
-            assert!(check_output_extent(extent).is_err());
+        for extent in [
+            [0, 0],
+            [0, 1080],
+            [1920, 0],
+            [3840, 2400],
+            [4096, 2304],
+            [4096, 4096],
+            [5120, 1440],
+            [5120, 2880],
+            [7680, 4320],
+            [4097, 2160],
+            [2160, 4097],
+        ] {
+            assert!(check_output_extent(extent).is_err(), "expected invalid runtime extent {extent:?}");
+        }
+    }
+
+    #[test]
+    fn snap_aspect_scales_monotonically_across_rational_and_coprime_outputs() {
+        let outputs = [
+            [2560, 1369],
+            [1366, 768],
+            [2560, 1600],
+            [3440, 1440],
+            [3040, 1440],
+            [1920, 1080],
+        ];
+        let fractions = [0.50f64, 0.58, 0.67, 0.75, 0.85, 1.00];
+        for out in outputs {
+            let mut prev = [0u32, 0u32];
+            for r in fractions {
+                let raw = [
+                    ((f64::from(out[0]) * r) + 0.5).floor().max(1.0) as u32,
+                    ((f64::from(out[1]) * r) + 0.5).floor().max(1.0) as u32,
+                ];
+                let snapped = snap_aspect(raw, out);
+                assert!(snapped[0] > 0 && snapped[1] > 0, "{out:?} @ {r}: {snapped:?}");
+                assert!(snapped[0] <= out[0] && snapped[1] <= out[1], "{out:?} @ {r}: {snapped:?} > {out:?}");
+                assert!(snapped[0] <= 4096 && snapped[1] <= 4096, "{out:?} @ {r}: {snapped:?}");
+                assert!(snapped[0] > prev[0] && snapped[1] > prev[1], "{out:?} @ {r}: non-monotonic {snapped:?} <= {prev:?}");
+                let expected_h = f64::from(snapped[0]) * f64::from(out[1]) / f64::from(out[0]);
+                assert!((f64::from(snapped[1]) - expected_h).abs() < 1.0, "{out:?} @ {r}: aspect err on {snapped:?}");
+                if (r - 1.0).abs() < 1e-9 {
+                    assert_eq!(snapped, out);
+                } else {
+                    assert!(snapped[0] < out[0] && snapped[1] < out[1], "{out:?} @ {r}: collapsed to native {snapped:?}");
+                }
+                prev = snapped;
+            }
+        }
+        let laptop_75 = snap_aspect([1025, 576], [1366, 768]);
+        assert_eq!(laptop_75, [1025, 576]);
+        let coprime_75 = snap_aspect([1920, 1027], [2560, 1369]);
+        assert_eq!(coprime_75, [1920, 1027]);
+        assert_eq!(snap_aspect([4000, 2250], [3840, 2160]), [3840, 2160]);
+        for out in [[2560, 1369], [1366, 768]] {
+            let up = render_for(Mode::UltraPerformance, out);
+            let perf = render_for(Mode::Performance, out);
+            let bal = render_for(Mode::Balanced, out);
+            let qual = render_for(Mode::Quality, out);
+            assert!(up[0] < perf[0] && perf[0] < bal[0] && bal[0] < qual[0] && qual[0] < out[0], "{out:?}: {up:?} {perf:?} {bal:?} {qual:?}");
         }
     }
 

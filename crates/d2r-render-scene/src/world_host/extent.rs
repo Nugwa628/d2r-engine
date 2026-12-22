@@ -46,6 +46,8 @@ pub const RENDER_MIN_WIDTH: u32 = 320;
 pub const RENDER_MIN_HEIGHT: u32 = 180;
 /// Maximum packet extent per axis supported by the world renderer.
 pub const RENDER_MAX_DIM: u32 = 4096;
+/// Maximum pixel count supported by PPR's 1D compute dispatch (`65535 * 128 = 8,388,480`).
+pub const RENDER_MAX_PIXELS: u64 = 65535 * 128;
 
 /// Clamps a render scale percentage into `50..=150`.
 pub fn clamp_resolution_scale(pct: u32) -> u32 {
@@ -88,15 +90,16 @@ fn gcd(a: u32, b: u32) -> u32 {
 }
 
 /// Computes the internal 3D render extent for `output` at `scale_pct` (`50..=150%`), clamped to
-/// `[320, 180]..=min(max_dim, 4096)` while preserving exact aspect ratios (including 16:9 packet
-/// extents and common non-16:9 aspect ratios).
+/// `[320, 180]..=min(max_dim, 4096)` and `<= RENDER_MAX_PIXELS` (`65535 * 128`) while preserving
+/// exact aspect ratios (including 16:9 packet extents and common non-16:9 aspect ratios).
 pub fn scaled_extent(output: [u32; 2], scale_pct: u32, max_dim: u32) -> [u32; 2] {
     if output[0] == 0 || output[1] == 0 {
         return output;
     }
     let scale = clamp_resolution_scale(scale_pct);
     let ceiling = max_dim.min(RENDER_MAX_DIM).max(RENDER_MIN_WIDTH);
-    if scale == RESOLUTION_SCALE_DEFAULT && output[0] <= ceiling && output[1] <= ceiling {
+    let pixels_ok = u64::from(output[0]) * u64::from(output[1]) <= RENDER_MAX_PIXELS;
+    if scale == RESOLUTION_SCALE_DEFAULT && output[0] <= ceiling && output[1] <= ceiling && pixels_ok {
         return output;
     }
     let raw_w = ((u64::from(output[0]) * u64::from(scale) + 50) / 100) as u32;
@@ -105,7 +108,11 @@ pub fn scaled_extent(output: [u32; 2], scale_pct: u32, max_dim: u32) -> [u32; 2]
     let (kw, kh) = (output[0] / g, output[1] / g);
     if kw <= 64 && kh <= 64 {
         let k_min = RENDER_MIN_WIDTH.div_ceil(kw).max(RENDER_MIN_HEIGHT.div_ceil(kh)).max(1);
-        let k_max = (ceiling / kw).min(ceiling / kh).max(1);
+        let mut k_pixel_max = (RENDER_MAX_PIXELS as f64 / (f64::from(kw) * f64::from(kh))).sqrt().floor().max(1.0) as u32;
+        while u64::from(k_pixel_max) * u64::from(kw) * u64::from(k_pixel_max) * u64::from(kh) > RENDER_MAX_PIXELS && k_pixel_max > 1 {
+            k_pixel_max -= 1;
+        }
+        let k_max = (ceiling / kw).min(ceiling / kh).min(k_pixel_max).max(1);
         if k_min <= k_max {
             let k_raw = ((f64::from(raw_w) / f64::from(kw)) + 0.5).floor().max(1.0) as u32;
             let k = k_raw.clamp(k_min, k_max);
@@ -119,6 +126,20 @@ pub fn scaled_extent(output: [u32; 2], scale_pct: u32, max_dim: u32) -> [u32; 2]
         let ratio = f64::from(ceiling) / f64::from(max_axis);
         w = ((f64::from(w) * ratio).floor() as u32).clamp(RENDER_MIN_WIDTH.min(ceiling), ceiling);
         h = ((f64::from(h) * ratio).floor() as u32).clamp(RENDER_MIN_HEIGHT.min(ceiling), ceiling);
+    }
+    if u64::from(w) * u64::from(h) > RENDER_MAX_PIXELS {
+        let ratio = (RENDER_MAX_PIXELS as f64 / (f64::from(w) * f64::from(h))).sqrt();
+        w = ((f64::from(w) * ratio).floor() as u32).clamp(1, ceiling);
+        h = ((f64::from(h) * ratio).floor() as u32).clamp(1, ceiling);
+        while u64::from(w) * u64::from(h) > RENDER_MAX_PIXELS {
+            if w >= h && w > 1 {
+                w -= 1;
+            } else if h > 1 {
+                h -= 1;
+            } else {
+                break;
+            }
+        }
     }
     [w, h]
 }
@@ -211,19 +232,30 @@ mod tests {
         assert_eq!(scaled_extent([1920, 1080], 10, 4096), [960, 540]);
         assert_eq!(scaled_extent([1920, 1080], 250, 4096), [2880, 1620]);
 
-        // 4K at 150% caps cleanly to max 4096 while maintaining exact 16:9 aspect.
+        // 4K at 150% caps cleanly to the PPR pixel budget while maintaining exact 16:9 aspect.
         let uhd_super = scaled_extent([3840, 2160], 150, 4096);
-        assert_eq!(uhd_super, [4096, 2304]);
+        assert_eq!(uhd_super, [3856, 2169]);
         assert_eq!(u64::from(uhd_super[0]) * 9, u64::from(uhd_super[1]) * 16);
+        assert!(u64::from(uhd_super[0]) * u64::from(uhd_super[1]) <= RENDER_MAX_PIXELS);
 
         // Minimum floor [320, 180].
         assert_eq!(scaled_extent([480, 270], 50, 4096), [320, 180]);
 
-        // Non-16:9 aspect ratios (16:10, 21:9, arbitrary) preserve aspect without stretching.
+        // Non-16:9 aspect ratios (16:10, 21:9, arbitrary) preserve aspect and respect pixel budget.
         assert_eq!(scaled_extent([2560, 1600], 50, 4096), [1280, 800]);
         assert_eq!(scaled_extent([2560, 1600], 75, 4096), [1920, 1200]);
         assert_eq!(scaled_extent([2560, 1600], 100, 4096), [2560, 1600]);
-        assert_eq!(scaled_extent([2560, 1600], 150, 4096), [3840, 2400]);
+        let wqxga_super = scaled_extent([2560, 1600], 150, 4096);
+        assert_eq!(wqxga_super, [3656, 2285]);
+        assert_eq!(u64::from(wqxga_super[0]) * 10, u64::from(wqxga_super[1]) * 16);
+        assert!(u64::from(wqxga_super[0]) * u64::from(wqxga_super[1]) <= RENDER_MAX_PIXELS);
+
+        // Coprime near-budget outputs clamp within RENDER_MAX_PIXELS under supersampling.
+        for output in [[3861, 2172], [3663, 2289]] {
+            let super_ext = scaled_extent(output, 150, 4096);
+            assert!(super_ext[0] <= RENDER_MAX_DIM && super_ext[1] <= RENDER_MAX_DIM);
+            assert!(u64::from(super_ext[0]) * u64::from(super_ext[1]) <= RENDER_MAX_PIXELS);
+        }
 
         assert_eq!(scaled_extent([3440, 1440], 50, 4096), [1720, 720]);
         assert_eq!(scaled_extent([3440, 1440], 75, 4096), [2580, 1080]);
