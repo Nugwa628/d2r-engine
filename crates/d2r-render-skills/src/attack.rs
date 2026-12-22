@@ -21,7 +21,7 @@
 //!
 //! Off switch: `D2R_CLIENT_ATTACK=0` (no Attack clip, no mode clock: the old rule).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use serde_json::Value;
@@ -162,8 +162,11 @@ pub struct ModeTables {
     pub anim: BTreeMap<u32, String>,
     /// skills.txt `seqtrans` and `seqnum` of every SQ (sequence) skill.
     pub seq: BTreeMap<u32, (String, u8)>,
+    /// skills.txt `UseAttackRate` = 1.
+    pub use_attack_rate: BTreeSet<u32>,
+    /// skills.txt `seqinput` of every held channel (`repeat` = 1): the sequence row it waits on while held.
+    pub seq_hold: BTreeMap<u32, u32>,
 }
-
 
 impl ModeTables {
     pub fn parse(animdata: Vec<u8>, plrtype: &[u8], skills: &[u8]) -> Self {
@@ -175,7 +178,15 @@ impl ModeTables {
             .filter(|r| r.get("anim").is_some_and(|a| a.trim() == "SQ"))
             .filter_map(|r| Some((r.get("*Id")?.parse().ok()?, (r.get("seqtrans")?.trim().to_owned(), r.get("seqnum")?.trim().parse().ok()?))))
             .collect();
-        Self { animdata: std::sync::Arc::new(animdata), tokens, anim, seq }
+        let id = |r: &BTreeMap<String, String>| r.get("*Id")?.parse::<u32>().ok();
+        let set = |r: &BTreeMap<String, String>, column: &str| r.get(column).is_some_and(|v| v == "1");
+        let use_attack_rate = rows.iter().filter(|r| set(r, "UseAttackRate")).filter_map(id).collect();
+        let seq_hold = rows
+            .iter()
+            .filter(|r| set(r, "repeat"))
+            .filter_map(|r| Some((id(r)?, r.get("seqinput")?.parse().ok().filter(|&row| row > 0)?)))
+            .collect();
+        Self { animdata: std::sync::Arc::new(animdata), tokens, anim, seq, use_attack_rate, seq_hold }
     }
 
     /// From the install (`<root>/.local/extracted`), through the same asset source the avatar load uses: the active
