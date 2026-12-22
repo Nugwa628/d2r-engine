@@ -223,6 +223,8 @@ pub struct Options {
     pub vram: Option<VramBar>,
     /// Row names and notes for the current page, updated on each draw. Excludes placeholder rows.
     pub listed: Vec<(String, Option<String>)>,
+    /// Hides Terrorized Zones rows in Online Game settings and Controls when true.
+    hide_terror_zones: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,7 +250,7 @@ impl Options {
             let (b, m, e) = read_bindings(&mut s);
             (b, m, s.snapshot(), e.or_else(|| s.last_error.clone()))
         };
-        let mut o = Options { store, npc_speech_only: false, panel: SETTINGS, host: None, tab: 0, applied, edit: saved.clone(), saved, edit_mods: saved_mods.clone(), saved_mods, selected: None, capture: false, sound_keys: Vec::new(), capture_mod: None, blink: 0., last_error: err, build: crate::credits::Build { ngx: false, ffmpeg: false, steam: false }, preview: false, see: None, keep: Vec::new(), bg_quad: None, vram: None, listed: Vec::new() };
+        let mut o = Options { store, npc_speech_only: false, panel: SETTINGS, host: None, tab: 0, applied, edit: saved.clone(), saved, edit_mods: saved_mods.clone(), saved_mods, selected: None, capture: false, sound_keys: Vec::new(), capture_mod: None, blink: 0., last_error: err, build: crate::credits::Build { ngx: false, ffmpeg: false, steam: false }, preview: false, see: None, keep: Vec::new(), bg_quad: None, vram: None, listed: Vec::new(), hide_terror_zones: false };
         o.tab = o.first_tab();
         o
     }
@@ -257,6 +259,18 @@ impl Options {
     pub fn restrict_to_npc_speech(&mut self) {
         self.npc_speech_only = true;
         self.tab = self.first_tab();
+    }
+
+    pub fn set_hide_terror_zones(&mut self, hide: bool) {
+        self.hide_terror_zones = hide;
+        if hide && self.selected.is_some_and(|(ci, _)| COMMANDS.get(ci).is_some_and(|c| c.id == "terror")) {
+            self.selected = None;
+            self.cancel_capture();
+        }
+    }
+
+    pub fn hide_terror_zones(&self) -> bool {
+        self.hide_terror_zones
     }
 
     /// The window draws `panel` ([`SETTINGS`]: the options; [`ONLINE_SETTINGS`]: the online game
@@ -1147,6 +1161,14 @@ fn all_rows(ui: &Ui, o: &Options, file: &str) -> Rows {
             }
             let tcpip = tcpip_rows(&rows);
             rows.extend(tcpip);
+            if o.hide_terror_zones {
+                rows.retain(|(name, _)| !matches!(
+                    name.as_str(),
+                    "Row DesecratedZonesEnabled"
+                        | "Row OfflineDesecratedZonesEnabled"
+                        | "Row OfflineNewGameSettingsEffectNote"
+                ));
+            }
             rows
         }
         _ => table_rows(ui, file),
@@ -1914,6 +1936,14 @@ pub fn command_name(ui: &Ui, ci: usize) -> String {
     c.game_name.and_then(|k| ui.assets.strings.get(k).cloned()).unwrap_or_else(|| c.name.to_string())
 }
 
+fn key_rows(o: &Options) -> Vec<KeyRow> {
+    let mut rows = bindings::key_rows_with_mods(o.host.is_some(), o.edit_mods.len());
+    if o.hide_terror_zones {
+        rows.retain(|row| !matches!(*row, KeyRow::Cmd(ci) if COMMANDS.get(ci).is_some_and(|c| c.id == "terror")));
+    }
+    rows
+}
+
 fn controls(ui: &mut Ui, o: &mut Options) {
     let panel = panel_rect(ui);
     let at = |ui: &Ui, r: &jsonc::LRect| [panel.x + ui.px(r.x), panel.y + ui.px(r.y)];
@@ -1954,7 +1984,7 @@ fn controls(ui: &mut Ui, o: &mut Options) {
     let cells = [rect_of(ui.assets.fields(KEYS, "PrimaryKeyButton").get("rect")), rect_of(ui.assets.fields(KEYS, "SecondaryKeyButton").get("rect"))];
     let key_text_x = [rect_of(ui.assets.fields(KEYS, "PrimaryKeyName").get("rect")).x, rect_of(ui.assets.fields(KEYS, "SecondaryKeyName").get("rect")).x];
     let (bar, sp) = scroll_bar(ui, KEYS, panel, "ScrollBarBackground", "ScrollBar");
-    let rows = bindings::key_rows_with_mods(o.host.is_some(), o.edit_mods.len());
+    let rows = key_rows(o);
     let content_h = item_h * rows.len() as f32;
     // while capturing, the overlay hands the wheel to the capture (its `Input.wheel` is 0 here)
     let off = ui.scroll("options/keys/scroll", &sp, view, content_h, bar);
@@ -2039,7 +2069,7 @@ fn controls(ui: &mut Ui, o: &mut Options) {
             let b = bindings::row_input(&o.edit, &o.edit_mods, ci, slot);
             let c = if is_sel {
                 selected_c
-            } else if all_unbound || !bindings::row_conflicts(&o.edit, &o.edit_mods, ci, slot).is_empty() {
+            } else if all_unbound || row_has_visible_conflict(o, ci, slot) {
                 allunbound_c
             } else if b.is_some() {
                 bound_c
@@ -2057,6 +2087,13 @@ fn controls(ui: &mut Ui, o: &mut Options) {
     ui.pop_clip();
 }
 
+/// Whether `(ci, slot)` conflicts with any visible Controls row.
+fn row_has_visible_conflict(o: &Options, ci: usize, slot: usize) -> bool {
+    bindings::row_conflicts(&o.edit, &o.edit_mods, ci, slot)
+        .into_iter()
+        .any(|(other_ci, _)| !o.hide_terror_zones || COMMANDS.get(other_ci).is_none_or(|c| c.id != "terror"))
+}
+
 /// Right click on a key cell (not capturing): clears that binding. Called by the overlay with the
 /// cursor position of a right press.
 pub fn right_click(ui_scale: f32, w: f32, o: &mut Options, cursor: [f32; 2], off: f32, assets: &crate::assets::Assets) -> bool {
@@ -2072,7 +2109,7 @@ pub fn right_click(ui_scale: f32, w: f32, o: &mut Options, cursor: [f32; 2], off
     }
     let item_h = rect_of(assets.fields(KEYS, "Template").get("rect")).h.max(1.) * ui_scale;
     let ri = ((cursor[1] - view.y + off) / item_h).floor();
-    let rows = bindings::key_rows_with_mods(o.host.is_some(), o.edit_mods.len());
+    let rows = key_rows(o);
     if ri < 0. || ri as usize >= rows.len() {
         return false;
     }
@@ -3270,6 +3307,105 @@ mod tests {
         o.start_capture(0, 0);
         o.unregister_mod_keybinds("beta");
         assert!(o.capturing() && o.selected == Some((0, 0)));
+    }
+
+    #[test]
+    fn hide_terror_zones_omits_online_game_and_keybind_rows() {
+        use crate::assets::{Assets, GameReader};
+        use crate::ui::{Input as FrameInput, UiState};
+
+        let assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+        let mut fonts = crate::text::Fonts::new(&assets).unwrap();
+        let mut state = UiState::default();
+        let (mut o, _) = mem_options();
+        o.set_host(Host { name: "test", option: |_| Support::Applies, command: |_| Support::Applies, keys: None });
+        assert!(!o.hide_terror_zones());
+
+        let terror_ci = COMMANDS.iter().position(|c| c.id == "terror").expect("terror command");
+        let record_ci = COMMANDS.iter().position(|c| c.id == "record").expect("record command");
+        let hidden_online = [
+            "Row DesecratedZonesEnabled",
+            "Row OfflineDesecratedZonesEnabled",
+            "Row OfflineNewGameSettingsEffectNote",
+        ];
+        let kept_online = [
+            "Row AllowBnetFriendsJoin",
+            "Row DifficultyScalingAuto",
+            "Row OfflineDifficultyScaling",
+            "Row TcpipPublic",
+            "Row TcpipPort",
+        ];
+
+        // Default (hide_terror_zones == false): OnlineGame and KeyBindings keep terror rows.
+        {
+            let input = FrameInput::default();
+            let ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+            let names: Vec<String> = page_rows(&ui, &o, ONLINE).into_iter().map(|(n, _)| n).collect();
+            for row in hidden_online.iter().chain(kept_online.iter()) {
+                assert!(names.iter().any(|n| n == row), "default OnlineGame should list {row}: {names:?}");
+            }
+            assert!(key_rows(&o).contains(&KeyRow::Cmd(terror_ci)));
+        }
+
+        // Hiding while terror is selected/capturing clears selection and cancels capture.
+        o.start_capture(terror_ci, 0);
+        assert!(o.capturing() && o.selected == Some((terror_ci, 0)));
+        o.set_hide_terror_zones(true);
+        assert!(o.hide_terror_zones());
+        assert!(!o.capturing() && o.selected.is_none());
+
+        // OnlineGame omits the three terror rows and keeps the remaining settings rows.
+        o.show_panel(ONLINE_SETTINGS);
+        {
+            let input = FrameInput::default();
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+            let _ = draw(&mut ui, &mut o, &[]);
+            let names: Vec<&str> = o.listed.iter().map(|(n, _)| n.as_str()).collect();
+            for row in hidden_online {
+                assert!(!names.contains(&row), "hidden OnlineGame must omit {row}: {names:?}");
+            }
+            for row in kept_online {
+                assert!(names.contains(&row), "hidden OnlineGame must keep {row}: {names:?}");
+            }
+        }
+
+        // KeyBindings omits terror and keeps right-click row indexing aligned on following rows.
+        let rows = key_rows(&o);
+        assert!(!rows.contains(&KeyRow::Cmd(terror_ci)));
+        let record_ri = rows.iter().position(|r| *r == KeyRow::Cmd(record_ci)).expect("record row");
+        o.show_panel(SETTINGS);
+        o.tab = (0..tab_count(&assets)).find(|&t| page(&assets, t) == Page::KeyBindings).expect("KeyBindings tab");
+        let (w, h) = (1920u32, 1080u32);
+        let scale = h as f32 / crate::ui::LAYOUT_HEIGHT;
+        let r = rect_of(Some(&assets.var("OptionsPanelRect")));
+        let panel = [w as f32 * 0.5 + r.x * scale, r.y * scale];
+        let lr = rect_of(assets.fields(KEYS, "BindingsList").get("rect"));
+        let view = Rect::new(panel[0] + lr.x * scale, panel[1] + lr.y * scale, lr.w * scale, lr.h * scale);
+        let item_h = rect_of(assets.fields(KEYS, "Template").get("rect")).h.max(1.) * scale;
+        let cell = rect_of(assets.fields(KEYS, "PrimaryKeyButton").get("rect"));
+        let off = (record_ri as f32 * item_h).max(0.);
+        let cursor = [view.x + (cell.x + cell.w * 0.5) * scale, view.y + (record_ri as f32 + 0.5) * item_h - off];
+        assert!(o.edit.get(record_ci, 0).is_some());
+        assert!(right_click(scale, w as f32, &mut o, cursor, off, &assets));
+        assert_eq!(o.selected, Some((record_ci, 0)));
+        assert_eq!(o.edit.get(record_ci, 0), None);
+
+        // A mod binding on T (0x54, default "terror" key) only reports a visible conflict when "terror" is shown.
+        let terror_key = o.edit.get(terror_ci, 0).expect("terror default key");
+        o.edit_mods.register_mod(
+            "demo",
+            [bindings::ModKeybindSpec {
+                mod_id: "demo".into(),
+                action_id: "ping".into(),
+                label: "Demo Ping".into(),
+                default_key: Some(terror_key),
+                default_secondary: None,
+            }],
+        );
+        let mod_ci = bindings::mod_row(0);
+        assert!(!row_has_visible_conflict(&o, mod_ci, 0), "hidden terror key must not trigger conflict highlighting");
+        o.set_hide_terror_zones(false);
+        assert!(row_has_visible_conflict(&o, mod_ci, 0), "visible terror key reports conflict normally");
     }
 }
 

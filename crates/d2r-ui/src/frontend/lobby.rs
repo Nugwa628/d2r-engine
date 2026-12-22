@@ -64,8 +64,9 @@ const HIDDEN_LOBBY: &[&str] = &[
 ];
 /// drawn by [`members::Members::draw`]
 const MEMBER_ARROWS: [&str; 4] = ["LargeLeftArrow", "SmallLeftArrow", "LargeRightArrow", "SmallRightArrow"];
-const CREATE_OPTIONS: [&str; 3] = ["AllowBnetFriendsJoinCheckbox", "ItemSpacingCheckbox", "DesecratedZonesCheckbox"];
+const CREATE_OPTIONS: [&str; 2] = ["AllowBnetFriendsJoinCheckbox", "ItemSpacingCheckbox"];
 const HIDDEN_CREATE: &[&str] = &[];
+const HIDDEN_CREATE_NO_TERROR_ZONES: &[&str] = &["DesecratedZonesCheckbox"];
 const HIDDEN_JOIN: &[&str] = &["GameListRedirector", "DesecratedCheckbox", "PlayerListScrollBar"];
 const GAMES_SCROLL: &str = "frontend/join/games";
 const PLAYERS_SCROLL: &str = "frontend/join/players";
@@ -214,8 +215,8 @@ pub struct Lobby {
     pub members: Members,
     /// the Join Game difficulty filter; None: the character's highest
     pub filter_difficulty: Option<usize>,
-    /// Create Game: Friends List Joining, Item Spacing, Terrorized (presentation only)
-    pub create_options: [bool; 3],
+    /// Create Game: Friends List Joining, Item Spacing (presentation only)
+    pub create_options: [bool; 2],
     pub regions: Vec<RegionOption>,
     pub selected_region: usize,
     reset_games_scroll: bool,
@@ -288,7 +289,7 @@ impl Default for Lobby {
             gem: false,
             members: Members::default(),
             filter_difficulty: None,
-            create_options: [true; 3],
+            create_options: [true; 2],
             regions: Vec::new(),
             selected_region: 0,
             reset_games_scroll: false,
@@ -392,8 +393,7 @@ impl Lobby {
         self.draw_with_zone_choice(ui, l, f, keys, None)
     }
 
-    /// None preserves the standalone lobby's presentation-only checkbox.
-    /// A bound preference survives switching to a locked difficulty.
+    /// Hides the Terrorized Zones checkbox when `zones` is `None`; a bound preference survives locked difficulties.
     pub fn draw_with_zone_choice(
         &mut self, ui: &mut Ui<'_>, l: &Layouts, f: &LobbyFrame<'_>, keys: &[TextKey],
         zones: Option<([bool; 3], &mut bool)>,
@@ -675,8 +675,9 @@ impl Lobby {
         let has_regions = !self.regions.is_empty();
         let region_did = region_dropdown_id(CREATE_REGION_SCOPE);
         let region_open = has_regions && !f.busy && !ui.pointer_blocked() && ui.st.open_dropdown == Some(region_did);
+        let hidden = if zones.is_some() { HIDDEN_CREATE } else { HIDDEN_CREATE_NO_TERROR_ZONES };
         ui.with_pointer_blocked(region_open, |ui| {
-            walk(ui, t, [0., 0.], HIDDEN_CREATE, |ui, _, n| match n.name.as_str() {
+            walk(ui, t, [0., 0.], hidden, |ui, _, n| match n.name.as_str() {
                 "GameNameInput" | "PasswordInput" | "DescriptionInput" => {
                     self.input(ui, n, TAB_CREATE, &CREATE_FIELDS, !f.busy);
                     true
@@ -721,16 +722,20 @@ impl Lobby {
                     self.level_difference = v.clamp(0, 99);
                     true
                 }
+                "DesecratedZonesCheckbox" => {
+                    if let Some((mask, preference)) = zones.as_mut() {
+                        let allowed = mask.get(usize::from(self.difficulty)) == Some(&true);
+                        if tree::toggle(ui, "frontend/create-game", n, [0., 0.], allowed && **preference, allowed && !f.busy) {
+                            **preference = !**preference;
+                            self.chat.focused = false;
+                        }
+                    }
+                    true
+                }
                 name if CREATE_OPTIONS.contains(&name) => {
                     let k = CREATE_OPTIONS.iter().position(|x| *x == name).unwrap_or(0);
-                    let (value, allowed) = match zones.as_mut() {
-                        Some((mask, preference)) if name == "DesecratedZonesCheckbox" => {
-                            (&mut **preference, mask.get(usize::from(self.difficulty)) == Some(&true))
-                        }
-                        _ => (&mut self.create_options[k], true),
-                    };
-                    if tree::toggle(ui, "frontend/create-game", n, [0., 0.], allowed && *value, allowed && !f.busy) {
-                        *value = !*value;
+                    if tree::toggle(ui, "frontend/create-game", n, [0., 0.], self.create_options[k], !f.busy) {
+                        self.create_options[k] = !self.create_options[k];
                         self.chat.focused = false;
                     }
                     true
@@ -1326,7 +1331,7 @@ mod tests {
         frames(&assets, &mut fonts, &mut st, &click(at), w, h, |ui, _| {
             let _ = lobby.draw(ui, &l, &frame, &[]);
         });
-        assert_eq!(lobby.create_options, [false, true, true]);
+        assert_eq!(lobby.create_options, [false, true]);
     }
 
     #[test]
@@ -1916,5 +1921,300 @@ mod tests {
         for q in &ui.list.quads {
             assert!(q.dst[0] >= row_rect.x - 1. && q.dst[0] + q.dst[2] <= row_rect.right() + 1., "row quad overflows row_rect: {:?}", q.dst);
         }
+    }
+
+    fn rects_overlap(a: Rect, b: Rect) -> bool {
+        let i = a.intersect(&b);
+        i.w > 0.5 && i.h > 0.5
+    }
+
+    fn label_screen_rect(ui: &Ui<'_>, n: &tree::Node, off: [f32; 2]) -> Rect {
+        let text = n.str("text").map(|t| ui.assets.text(t)).unwrap_or_default();
+        let style = n.style("style");
+        let mut r = tree::rect(ui, n, off);
+        if r.w == 0. {
+            r.w = ui.text_width(&text, &style).max(ui.px(10.));
+            r.x -= match style.h {
+                HAlign::Center => r.w * 0.5,
+                HAlign::Right => r.w,
+                HAlign::Left => 0.,
+            };
+        }
+        if r.h == 0. {
+            r.h = ui.px(style.size * 1.6);
+        }
+        r
+    }
+
+    fn quad_label(tex: &crate::draw::Tex) -> &str {
+        match tex {
+            crate::draw::Tex::White => "White",
+            crate::draw::Tex::Glyphs => "Glyphs",
+            crate::draw::Tex::Sheet(s) | crate::draw::Tex::SheetNearest(s) => s.name.as_str(),
+        }
+    }
+
+    #[test]
+    fn installed_lobby_create_hides_terror_zones_when_unbound() {
+        let (assets, mut fonts) = installed();
+        let l = Layouts::load(&assets).expect("installed realm layouts");
+        let (w, h) = (1920, 1080);
+        let me = CharacterRow { name: "Vexamara".into(), class: 1, level: 24, expansion: true, ..Default::default() };
+        let frame = LobbyFrame {
+            character: &me,
+            games: &[],
+            details: None,
+            max_difficulty: 2,
+            busy: false,
+            chat: ChatView::default(),
+            friends: FriendsView::default(),
+            ladder: LadderView::default(),
+            members: &[],
+            right_click: None,
+        };
+        let mut st = UiState::default();
+        let mut lobby = Lobby::open(TAB_CREATE);
+        lobby.game_name.set_text("tz-check");
+
+        let bg_sheet = l.create_game.get("Background").and_then(|n| n.str("filename")).and_then(|f| assets.sheet(f));
+        let is_bg = |q: &crate::draw::Quad| {
+            matches!((bg_sheet.as_ref(), q.tex.sheet()), (Some(bg), Some(s)) if std::sync::Arc::ptr_eq(bg, s))
+        };
+        let tz_idx = l.create_game.index("DesecratedZonesCheckbox").expect("DesecratedZonesCheckbox");
+        let tz_node = &l.create_game.nodes[tz_idx];
+        let tz_label_idx = l.create_game.index_in(tz_idx, "ToggleDescriptionText").expect("ToggleDescriptionText child");
+        let tz_label_node = &l.create_game.nodes[tz_label_idx];
+        let friends_node = l.create_game.get("AllowBnetFriendsJoinCheckbox").expect("AllowBnetFriendsJoinCheckbox");
+        let spacing_node = l.create_game.get("ItemSpacingCheckbox").expect("ItemSpacingCheckbox");
+        let create_btn = l.create_game.get("CreateGameButton").expect("CreateGameButton");
+
+        // Without regions, no panel widget quad or glyph intersects DesecratedZonesCheckbox or ToggleDescriptionText.
+        let (tz_rect, tz_label_rect, friends_rect, spacing_rect, region_label_rect, region_field_rect, create_btn_rect) = {
+            let input = idle();
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, w, h);
+            let tz_rect = tree::rect(&ui, tz_node, [0., 0.]);
+            let tz_label_rect = label_screen_rect(&ui, tz_label_node, [0., 0.]);
+            let friends_rect = tree::rect(&ui, friends_node, [0., 0.]);
+            let spacing_rect = tree::rect(&ui, spacing_node, [0., 0.]);
+            let (region_label_rect, region_field_rect) = create_region_rects(&ui, &l.create_game);
+            let create_btn_rect = tree::rect(&ui, create_btn, [0., 0.]);
+            let ev = lobby.draw_create(&mut ui, &l.create_game, &frame, None);
+            assert_eq!(ev, None);
+            for q in ui.list.quads.iter().filter(|q| !is_bg(q)) {
+                let qr = Rect::new(q.dst[0], q.dst[1], q.dst[2], q.dst[3]);
+                assert!(
+                    !rects_overlap(qr, tz_rect),
+                    "quad {qr:?} ({}) unexpectedly intersects hidden DesecratedZonesCheckbox {tz_rect:?}",
+                    quad_label(&q.tex),
+                );
+                assert!(
+                    !rects_overlap(qr, tz_label_rect),
+                    "quad {qr:?} ({}) unexpectedly intersects hidden ToggleDescriptionText {tz_label_rect:?}",
+                    quad_label(&q.tex),
+                );
+            }
+            (tz_rect, tz_label_rect, friends_rect, spacing_rect, region_label_rect, region_field_rect, create_btn_rect)
+        };
+
+        // With regions populated, DesecratedZonesCheckbox stays hidden and zero glyphs intersect its checkbox or label.
+        lobby.set_regions(vec![
+            RegionOption { id: Some("us-east".into()), label: "US East".into(), rtt_ms: Some(30), player_hosted: false, host_name: String::new(), free_seats: 20 },
+            RegionOption { id: Some("eu".into()), label: "Europe".into(), rtt_ms: Some(90), player_hosted: false, host_name: String::new(), free_seats: 20 },
+        ]);
+        {
+            let input = idle();
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, w, h);
+            let ev = lobby.draw_create(&mut ui, &l.create_game, &frame, None);
+            assert_eq!(ev, None);
+            for q in ui.list.quads.iter().filter(|q| !is_bg(q)) {
+                let qr = Rect::new(q.dst[0], q.dst[1], q.dst[2], q.dst[3]);
+                assert!(
+                    !rects_overlap(qr, tz_rect),
+                    "quad {qr:?} ({}) unexpectedly intersects hidden DesecratedZonesCheckbox {tz_rect:?}",
+                    quad_label(&q.tex),
+                );
+                let inside_region_field = qr.x >= region_field_rect.x - 0.5
+                    && qr.y >= region_field_rect.y - 0.5
+                    && qr.right() <= region_field_rect.right() + 0.5
+                    && qr.bottom() <= region_field_rect.bottom() + 0.5;
+                if matches!(q.tex, crate::draw::Tex::Glyphs) || !inside_region_field {
+                    assert!(
+                        !rects_overlap(qr, tz_label_rect),
+                        "quad {qr:?} ({}) unexpectedly intersects hidden ToggleDescriptionText {tz_label_rect:?}",
+                        quad_label(&q.tex),
+                    );
+                }
+            }
+        }
+
+        // Clicking DesecratedZonesCheckbox while unbound emits no event and leaves create_options untouched.
+        let before_options = lobby.create_options;
+        let mut click_ev = None;
+        frames(&assets, &mut fonts, &mut st, &click(tz_rect.center()), w, h, |ui, _| {
+            if let Some(ev) = lobby.draw(ui, &l, &frame, &[]) {
+                click_ev = Some(ev);
+            }
+        });
+        assert_eq!(click_ev, None);
+        assert_eq!(lobby.create_options, before_options);
+
+        // Remaining Create Game controls have non-overlapping rects and stay interactive.
+        let controls = [
+            ("AllowBnetFriendsJoinCheckbox", friends_rect),
+            ("ItemSpacingCheckbox", spacing_rect),
+            ("RegionLabel", region_label_rect),
+            ("RegionField", region_field_rect),
+            ("CreateGameButton", create_btn_rect),
+        ];
+        for i in 0..controls.len() {
+            for j in (i + 1)..controls.len() {
+                assert!(
+                    !rects_overlap(controls[i].1, controls[j].1),
+                    "{} ({:?}) overlaps {} ({:?})",
+                    controls[i].0,
+                    controls[i].1,
+                    controls[j].0,
+                    controls[j].1,
+                );
+            }
+        }
+        frames(&assets, &mut fonts, &mut st, &click(friends_rect.center()), w, h, |ui, _| {
+            let _ = lobby.draw(ui, &l, &frame, &[]);
+        });
+        frames(&assets, &mut fonts, &mut st, &click(spacing_rect.center()), w, h, |ui, _| {
+            let _ = lobby.draw(ui, &l, &frame, &[]);
+        });
+        assert_eq!(lobby.create_options, [false, false]);
+
+        frames(&assets, &mut fonts, &mut st, &click(region_field_rect.center()), w, h, |ui, _| {
+            let _ = lobby.draw(ui, &l, &frame, &[]);
+        });
+        assert_eq!(st.open_dropdown, Some(region_dropdown_id(CREATE_REGION_SCOPE)));
+        let row1 = super::super::dropdown_list::row_rect(region_field_rect, 1, lobby.regions.len(), true);
+        frames(&assets, &mut fonts, &mut st, &click(row1.center()), w, h, |ui, _| {
+            let _ = lobby.draw(ui, &l, &frame, &[]);
+        });
+        assert_eq!(lobby.selected_region, 1);
+
+        let mut created = None;
+        frames(&assets, &mut fonts, &mut st, &click(create_btn_rect.center()), w, h, |ui, _| {
+            if let Some(ev) = lobby.draw(ui, &l, &frame, &[]) {
+                created = Some(ev);
+            }
+        });
+        assert!(matches!(created, Some(LobbyEvent::Create(_))));
+
+        // Bound zones: draws checkbox + label and toggles on eligible difficulty (Normal), disabled on Nightmare.
+        let mut pref = true;
+        let mask = [true, false, true];
+        lobby.difficulty = 0;
+        {
+            let input = idle();
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, w, h);
+            let _ = lobby.draw_create(&mut ui, &l.create_game, &frame, Some((mask, &mut pref)));
+            let has_box = ui.list.quads.iter().any(|q| !is_bg(q) && !matches!(q.tex, crate::draw::Tex::Glyphs) && rects_overlap(Rect::new(q.dst[0], q.dst[1], q.dst[2], q.dst[3]), tz_rect));
+            let has_label = ui.list.quads.iter().any(|q| matches!(q.tex, crate::draw::Tex::Glyphs) && rects_overlap(Rect::new(q.dst[0], q.dst[1], q.dst[2], q.dst[3]), tz_label_rect));
+            assert!(has_box, "bound zones must draw DesecratedZonesCheckbox");
+            assert!(has_label, "bound zones must draw ToggleDescriptionText");
+        }
+        frames(&assets, &mut fonts, &mut st, &click(tz_rect.center()), w, h, |ui, _| {
+            let _ = lobby.draw_with_zone_choice(ui, &l, &frame, &[], Some((mask, &mut pref)));
+        });
+        assert!(!pref, "clicking bound DesecratedZonesCheckbox on eligible Normal toggles preference");
+
+        lobby.difficulty = 1;
+        frames(&assets, &mut fonts, &mut st, &click(tz_rect.center()), w, h, |ui, _| {
+            let _ = lobby.draw_with_zone_choice(ui, &l, &frame, &[], Some((mask, &mut pref)));
+        });
+        assert!(!pref, "ineligible Nightmare keeps DesecratedZonesCheckbox disabled");
+    }
+
+    #[test]
+    fn installed_lobby_join_hides_terror_zone_filter_and_indicator() {
+        let (assets, mut fonts) = installed();
+        let l = Layouts::load(&assets).expect("installed realm layouts");
+        let (w, h) = (1920, 1080);
+        let me = CharacterRow { name: "Vexamara".into(), class: 1, level: 24, expansion: true, ..Default::default() };
+        let games = vec![
+            GameRow { name: "cows-4".into(), players: 3, ..Default::default() },
+            GameRow { name: "baal-12".into(), players: 7, ..Default::default() },
+        ];
+        let details = GameDetailsRow {
+            name: "cows-4".into(),
+            elapsed_s: 120,
+            level_range: Some((10, 40)),
+            description: "normal cows".into(),
+            players: vec![("Vexamara".into(), 1, 24)],
+        };
+        let frame = LobbyFrame {
+            character: &me,
+            games: &games,
+            details: Some(&details),
+            max_difficulty: 2,
+            busy: false,
+            chat: ChatView::default(),
+            friends: FriendsView::default(),
+            ladder: LadderView::default(),
+            members: &[],
+            right_click: None,
+        };
+        let mut st = UiState::default();
+        let mut lobby = Lobby::open(TAB_JOIN);
+        lobby.selected = Some("cows-4".into());
+
+        let bg_sheet = l.join_game.get("Background").and_then(|n| n.str("filename")).and_then(|f| assets.sheet(f));
+        let is_bg = |q: &crate::draw::Quad| {
+            matches!((bg_sheet.as_ref(), q.tex.sheet()), (Some(bg), Some(s)) if std::sync::Arc::ptr_eq(bg, s))
+        };
+        let filter_idx = l.join_game.index("DesecratedCheckbox").expect("DesecratedCheckbox");
+        let filter_node = &l.join_game.nodes[filter_idx];
+        let filter_children: Vec<&tree::Node> = l.join_game.nodes[filter_idx + 1..]
+            .iter()
+            .take_while(|n| n.depth > filter_node.depth)
+            .collect();
+        let list_idx = l.join_game.index("GamesList").expect("GamesList");
+        let tpl_idx = l.join_game.index_in(list_idx, "Template").expect("Template");
+        let ind_idx = l.join_game.index_in(tpl_idx, "DesecratedIndicator").expect("DesecratedIndicator");
+        let ind_node = &l.join_game.nodes[ind_idx];
+        let ind_sheet = ind_node.str("filename").and_then(|f| assets.sheet(f));
+
+        let filter_rect = {
+            let input = idle();
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, w, h);
+            let filter_rect = tree::rect(&ui, filter_node, [0., 0.]);
+            let child_rects: Vec<Rect> = filter_children.iter().map(|c| label_screen_rect(&ui, c, [0., 0.])).collect();
+            let ev = lobby.draw_join(&mut ui, &l.join_game, &frame);
+            assert_eq!(ev, None);
+            for q in ui.list.quads.iter().filter(|q| !is_bg(q)) {
+                let qr = Rect::new(q.dst[0], q.dst[1], q.dst[2], q.dst[3]);
+                assert!(
+                    !rects_overlap(qr, filter_rect),
+                    "quad {qr:?} ({}) unexpectedly intersects hidden DesecratedCheckbox {filter_rect:?}",
+                    quad_label(&q.tex),
+                );
+                for cr in &child_rects {
+                    assert!(
+                        !rects_overlap(qr, *cr),
+                        "quad {qr:?} ({}) unexpectedly intersects hidden DesecratedCheckbox child {cr:?}",
+                        quad_label(&q.tex),
+                    );
+                }
+                if let (Some(sheet), Some(qsheet)) = (ind_sheet.as_ref(), q.tex.sheet()) {
+                    assert!(
+                        !std::sync::Arc::ptr_eq(sheet, qsheet),
+                        "DesecratedIndicator sprite must not be drawn in Join Game rows",
+                    );
+                }
+            }
+            filter_rect
+        };
+
+        let mut click_ev = None;
+        frames(&assets, &mut fonts, &mut st, &click(filter_rect.center()), w, h, |ui, _| {
+            if let Some(ev) = lobby.draw(ui, &l, &frame, &[]) {
+                click_ev = Some(ev);
+            }
+        });
+        assert_eq!(click_ev, None);
     }
 }
