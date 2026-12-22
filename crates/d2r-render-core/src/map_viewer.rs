@@ -727,20 +727,29 @@ impl HeightField {
     }
     /// Time to the first floor triangle along the view ray.
     pub fn ray_floor_t(&self, near: [f32; 3], ray: [f32; 3]) -> Option<f32> {
-        self.ray_floor_hit(near, ray).map(|(t, _)| t)
+        self.ray_floor_t_where(near, ray, |_| true)
+    }
+
+    /// Time to the first floor triangle along the view ray whose hit point satisfies `keep`.
+    pub fn ray_floor_t_where(&self, near: [f32; 3], ray: [f32; 3], keep: impl FnMut([f32; 3]) -> bool) -> Option<f32> {
+        self.ray_floor_hit_where(near, ray, keep).map(|(t, _)| t)
     }
 
     /// Retain the winning triangle for callers comparing two rays into the same field.
     pub fn ray_floor_hit(&self, near: [f32; 3], ray: [f32; 3]) -> Option<(f32, usize)> {
+        self.ray_floor_hit_where(near, ray, |_| true)
+    }
+
+    fn ray_floor_hit_where(&self, near: [f32; 3], ray: [f32; 3], keep: impl FnMut([f32; 3]) -> bool) -> Option<(f32, usize)> {
         static GRID_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let grid_on = *GRID_ON.get_or_init(|| {
             std::env::var("D2R_RAY_FLOOR_GRID").map_or(true, |v| v.trim() != "0")
                 && std::env::var("D2R_FAST_RAY_FLOOR").map_or(true, |v| v.trim() != "0")
         });
         if grid_on {
-            self.ray_floor_hit_grid(near, ray)
+            self.ray_floor_hit_grid_where(near, ray, keep)
         } else {
-            self.ray_floor_hit_brute(near, ray)
+            self.ray_floor_hit_brute_where(near, ray, keep)
         }
     }
 
@@ -765,6 +774,10 @@ impl HeightField {
     }
 
     fn ray_floor_hit_brute(&self, near: [f32; 3], ray: [f32; 3]) -> Option<(f32, usize)> {
+        self.ray_floor_hit_brute_where(near, ray, |_| true)
+    }
+
+    fn ray_floor_hit_brute_where(&self, near: [f32; 3], ray: [f32; 3], mut keep: impl FnMut([f32; 3]) -> bool) -> Option<(f32, usize)> {
         let [top, bottom] = [(self.y_range[1] - near[1]) / ray[1], (self.y_range[0] - near[1]) / ray[1]];
         let top = top.max(0.0);
         if !(bottom >= top) {
@@ -777,23 +790,42 @@ impl HeightField {
         if x_hi < self.bounds[0] || x_lo > self.bounds[2] || z_hi < self.bounds[1] || z_lo > self.bounds[3] {
             return None;
         }
-        self.tris
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &tri)| Self::ray_tri_hit(near, ray, tri).map(|t| (t, i)))
-            .min_by(|a, b| a.0.total_cmp(&b.0))
+        let mut best: Option<(f32, usize)> = None;
+        for (i, &tri) in self.tris.iter().enumerate() {
+            if let Some(t) = Self::ray_tri_hit(near, ray, tri) {
+                let is_better = match best {
+                    None => true,
+                    Some((bt, bi)) => match t.total_cmp(&bt) {
+                        std::cmp::Ordering::Less => true,
+                        std::cmp::Ordering::Equal => i < bi,
+                        std::cmp::Ordering::Greater => false,
+                    },
+                };
+                if is_better {
+                    let p: [f32; 3] = std::array::from_fn(|k| near[k] + t * ray[k]);
+                    if keep(p) {
+                        best = Some((t, i));
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn ray_floor_hit_grid(&self, near: [f32; 3], ray: [f32; 3]) -> Option<(f32, usize)> {
+        self.ray_floor_hit_grid_where(near, ray, |_| true)
     }
 
     /// loadperf (`D2R_RAY_FLOOR_GRID`) + (`D2R_FAST_RAY_FLOOR`): exact 2D-grid-accelerated
     /// floor raycast using `self.buckets` instead of scanning all `self.tris` (~32k triangles per window).
-    fn ray_floor_hit_grid(&self, near: [f32; 3], ray: [f32; 3]) -> Option<(f32, usize)> {
+    fn ray_floor_hit_grid_where(&self, near: [f32; 3], ray: [f32; 3], mut keep: impl FnMut([f32; 3]) -> bool) -> Option<(f32, usize)> {
         if ray[1].abs() < 1e-12 {
-            return self.ray_floor_hit_brute(near, ray);
+            return self.ray_floor_hit_brute_where(near, ray, keep);
         }
         let [top_raw, bottom] = [(self.y_range[1] - near[1]) / ray[1], (self.y_range[0] - near[1]) / ray[1]];
         let top = top_raw.max(0.0);
         if !top.is_finite() || !bottom.is_finite() {
-            return self.ray_floor_hit_brute(near, ray);
+            return self.ray_floor_hit_brute_where(near, ray, keep);
         }
         if bottom < top {
             return None;
@@ -832,14 +864,20 @@ impl HeightField {
             for &idx in self.bucket(cz * self.nx + cx) {
                 let i = idx as usize;
                 if let Some(t) = Self::ray_tri_hit(near, ray, self.tris[i]) {
-                    best = match best {
-                        None => Some((t, i)),
+                    let is_better = match best {
+                        None => true,
                         Some((bt, bi)) => match t.total_cmp(&bt) {
-                            std::cmp::Ordering::Less => Some((t, i)),
-                            std::cmp::Ordering::Equal if i < bi => Some((t, i)),
-                            _ => Some((bt, bi)),
+                            std::cmp::Ordering::Less => true,
+                            std::cmp::Ordering::Equal => i < bi,
+                            std::cmp::Ordering::Greater => false,
                         },
                     };
+                    if is_better {
+                        let p: [f32; 3] = std::array::from_fn(|k| near[k] + t * ray[k]);
+                        if keep(p) {
+                            best = Some((t, i));
+                        }
+                    }
                 }
             }
         };
@@ -928,41 +966,74 @@ pub struct FloorMap {
     pub fields: std::collections::BTreeMap<String, std::sync::Arc<HeightField>>,
 }
 impl FloorMap {
+    /// Planar floor height at `(x, z)`: highest collision or visual terrain hit, falling back to
+    /// [`Self::is_floor_model_field`] only where neither covers `(x, z)`.
     pub fn sample(&self, x: f32, z: f32) -> Option<f32> {
-        self.fields.values().filter_map(|f| f.sample(x, z)).reduce(f32::max)
+        let hit = |floor_model: bool| {
+            self.fields
+                .iter()
+                .filter(|(k, _)| Self::is_floor_model_field(k) == floor_model)
+                .filter_map(|(_, f)| f.sample(x, z))
+                .reduce(f32::max)
+        };
+        hit(false).or_else(|| hit(true))
     }
     /// The height where the original unit ground ray through the logical point (x, z) meets the
     /// highest floor ([`HeightField::unit_ray_height`], [`crate::unit_ray`]).
     ///
-    /// The original ray tests floor-category physics bodies only. So
-    /// where the ray meets a collision field ([`Self::is_collision_field`]: the `physics:` piece
-    /// fields and the Harrogath arrival platform fixture), the highest collision hit wins and the visual floor
-    /// models are not consulted; elsewhere the highest hit of any field. The visual fields stand in for terrain
-    /// collision, which the host does not read (HOST APPROXIMATION).
+    /// Resolved in 3-tier precedence (highest hit within the first matching tier wins):
+    /// 1. Collision fields ([`Self::is_collision_field`]: `physics:` piece fields and the
+    ///    Harrogath arrival platform fixture) — the original ray tests floor-category physics
+    ///    bodies only.
+    /// 2. Visual terrain fields (neither collision nor [`Self::is_floor_model_field`]), standing
+    ///    in for terrain collision, which the host does not read (HOST APPROXIMATION).
+    /// 3. Floor-model fallback fields ([`Self::is_floor_model_field`]: `floormodel:` static
+    ///    meshes) filling gaps where neither collision nor visual terrain covers the ground.
     pub fn unit_ray_height(&self, x: f32, z: f32) -> Option<f32> {
-        let hit = |collision: bool| {
-            self.fields.iter().filter(|(k, _)| !collision || Self::is_collision_field(k))
-                .filter_map(|(_, f)| f.unit_ray_height(x, z, crate::unit_ray::SHEAR)).reduce(f32::max)
+        let hit = |pred: fn(&str) -> bool| {
+            self.fields
+                .iter()
+                .filter(|(k, _)| pred(k))
+                .filter_map(|(_, f)| f.unit_ray_height(x, z, crate::unit_ray::SHEAR))
+                .reduce(f32::max)
         };
-        hit(true).or_else(|| hit(false))
+        hit(Self::is_collision_field)
+            .or_else(|| hit(|k| !Self::is_collision_field(k) && !Self::is_floor_model_field(k)))
+            .or_else(|| hit(Self::is_floor_model_field))
     }
-    /// The unit-ray height of the collision fields and of the visual
-    /// fields at (x, z) separately, with the keys of the fields that hit.
+    /// The unit-ray height of the collision fields and of the visual fields at (x, z) separately
+    /// (visual terrain before `floormodel:` fallback), with the keys of every field that hit.
     pub fn split_heights(&self, x: f32, z: f32) -> (Option<f32>, Option<f32>, Vec<String>) {
         let mut keys = Vec::new();
-        let (mut collision, mut visual) = (None::<f32>, None::<f32>);
+        let (mut collision, mut visual_terrain, mut floor_model) = (None::<f32>, None::<f32>, None::<f32>);
         for (k, f) in &self.fields {
             let Some(h) = f.unit_ray_height(x, z, crate::unit_ray::SHEAR) else { continue };
             keys.push(format!("{k}={h:.3}"));
-            let slot = if Self::is_collision_field(k) { &mut collision } else { &mut visual };
+            let slot = if Self::is_collision_field(k) {
+                &mut collision
+            } else if Self::is_floor_model_field(k) {
+                &mut floor_model
+            } else {
+                &mut visual_terrain
+            };
             *slot = Some(slot.map_or(h, |v| v.max(h)));
         }
-        (collision, visual, keys)
+        (collision, visual_terrain.or(floor_model), keys)
     }
     /// Fields built from original floor collision (`floor_physics` piece fields and the Harrogath
-    /// arrival platform's static floor fixture, `entry_floor`), not from drawn floor models.
+    /// arrival platform's static floor fixture, `entry_floor`), not from drawn visual terrain or
+    /// `floormodel:` floor meshes.
     pub fn is_collision_field(key: &str) -> bool {
         key.starts_with("physics:") || key == "harrogath-arrival-platform"
+    }
+    /// Fields built from walkable `floorModel: true` static meshes filling gaps where
+    /// neither collision (`physics:`) nor visual terrain covers the ground (e.g. cottage floorboards).
+    pub fn is_floor_model_field(key: &str) -> bool {
+        key.starts_with("floormodel:")
+    }
+    /// Whether the map holds any primary (collision or visual terrain) floor field, excluding Tier-3 `floormodel:` gap fields.
+    pub fn has_primary_floors(&self) -> bool {
+        self.fields.keys().any(|k| !Self::is_floor_model_field(k))
     }
     /// A unit's floor height at its logical point: the unit ray where the process hosts it
     /// ([`crate::unit_ray::on`]), else the planar [`Self::sample`]. Draw at

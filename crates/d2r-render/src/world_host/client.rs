@@ -111,15 +111,15 @@ pub(crate) fn panel_camera_height_target(local_hero_ground: Option<[f32; 2]>, fo
 }
 
 fn resolve_unit_floor(floor: &crate::map_viewer::FloorMap, x: f32, z: f32, floorless: bool) -> Option<f32> {
-    floor.unit_height(x, z).or_else(|| (floorless && floor.fields.is_empty()).then_some(0.0))
+    floor.unit_height(x, z).or_else(|| (floorless && !floor.has_primary_floors()).then_some(0.0))
 }
 
 fn resolve_terrain_unit_ground(terrain: &TerrainFrame, x: f32, z: f32, floorless: bool) -> Option<f32> {
-    terrain.unit_ground(x, z).or_else(|| (floorless && terrain.has_no_floors()).then_some(0.0))
+    terrain.unit_ground(x, z).or_else(|| (floorless && terrain.has_no_primary_floors()).then_some(0.0))
 }
 
 fn active_floorless_ground(latched: bool, floor: &crate::map_viewer::FloorMap) -> bool {
-    latched && floor.fields.is_empty()
+    latched && !floor.has_primary_floors()
 }
 
 fn next_floorless_ground(
@@ -2264,13 +2264,15 @@ impl WorldFrameHost for WorldScene {
         self.terrain_frame = TerrainFrame::record_with_support(
             &src.floor, &st.terrain_drawn_keys, *focus, st.onscreen_missing, presented, authored_support, focus_awaited,
         );
-        let focus_has_floor = self.terrain_frame.ground(focus[0], focus[1]).is_some()
-            || src.floor.unit_height(height_at[0], height_at[1]).is_some()
-            || src.floor.sample(height_at[0], height_at[1]).is_some();
+        let has_primary_floors = src.floor.has_primary_floors();
+        let focus_has_floor = self.terrain_frame.primary_ground(focus[0], focus[1]).is_some()
+            || (has_primary_floors
+                && (src.floor.unit_height(height_at[0], height_at[1]).is_some()
+                    || src.floor.sample(height_at[0], height_at[1]).is_some()));
         self.floorless_ground = next_floorless_ground(
             self.floorless_ground,
             &self.terrain_frame,
-            src.floor.fields.is_empty(),
+            !has_primary_floors,
             focus_has_floor,
             focus_awaited,
         );
@@ -3598,6 +3600,38 @@ mod floorless_ground_tests {
         assert_eq!(stage.held.get(&UnitHeld::NoGround), Some(&1));
         assert_eq!(units.units(&ground).len(), 1);
         assert!(units.pose_any(off_key, 1.0, &ground).is_none());
+    }
+
+    #[test]
+    fn model_only_world_with_partial_floor_models_keeps_floorless_fallback_until_primary_floor_arrives() {
+        let mut model_only = FloorMap::default();
+        model_only.fields.insert("floormodel:0".into(), flat_field(10.0, 10.0, 20.0, 2.5));
+        let drawn = ["0-0".to_owned()];
+
+        let on_prop = TerrainFrame::record_with_policy(&model_only, &drawn, [15.0, 15.0], 0, true, None, Floorless::Resident);
+        assert!(on_prop.resident());
+        assert!(on_prop.floorless_ground());
+        let floorless = next_floorless_ground(false, &on_prop, !model_only.has_primary_floors(), on_prop.primary_ground(15.0, 15.0).is_some(), false);
+        assert!(floorless);
+        assert!(active_floorless_ground(floorless, &model_only));
+
+        assert_eq!(resolve_unit_floor(&model_only, 15.0, 15.0, floorless), Some(2.5));
+        assert_eq!(resolve_unit_floor(&model_only, 100.0, 200.0, floorless), Some(0.0));
+        assert_eq!(resolve_terrain_unit_ground(&on_prop, 15.0, 15.0, floorless), Some(2.5));
+        assert_eq!(resolve_terrain_unit_ground(&on_prop, 100.0, 200.0, floorless), Some(0.0));
+
+        let mut with_terrain = FloorMap::default();
+        with_terrain.fields.insert("floormodel:0".into(), flat_field(10.0, 10.0, 20.0, 2.5));
+        with_terrain.fields.insert("0_0".into(), flat_field(0.0, 0.0, 10.0, 1.0));
+        assert!(!active_floorless_ground(floorless, &with_terrain));
+        assert_eq!(resolve_unit_floor(&with_terrain, 100.0, 200.0, true), None);
+        assert!(!next_floorless_ground(floorless, &on_prop, !with_terrain.has_primary_floors(), false, false));
+
+        let mut with_physics = model_only;
+        with_physics.fields.insert("physics:0".into(), flat_field(0.0, 0.0, 10.0, 4.0));
+        assert!(!active_floorless_ground(floorless, &with_physics));
+        assert_eq!(resolve_unit_floor(&with_physics, 100.0, 200.0, true), None);
+        assert!(!next_floorless_ground(floorless, &on_prop, !with_physics.has_primary_floors(), false, false));
     }
 }
 

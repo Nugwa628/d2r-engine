@@ -153,4 +153,164 @@ mod tests {
         let want = 10. / (1. - 0.25 * SHEAR);
         assert!((y - want).abs() < 1e-3, "{y} vs {want}");
     }
+
+    fn rect_tris(y: f32, x0: f32, z0: f32, x1: f32, z1: f32) -> [[[f32; 3]; 3]; 2] {
+        [
+            [[x0, y, z0], [x1, y, z0], [x0, y, z1]],
+            [[x1, y, z0], [x1, y, z1], [x0, y, z1]],
+        ]
+    }
+
+    fn ring(y: f32, outer: (f32, f32, f32, f32), hole: (f32, f32, f32, f32)) -> Arc<HeightField> {
+        let (ox0, oz0, ox1, oz1) = outer;
+        let (hx0, hz0, hx1, hz1) = hole;
+        let mut tris = Vec::with_capacity(8);
+        tris.extend(rect_tris(y, ox0, oz0, ox1, hz0));
+        tris.extend(rect_tris(y, ox0, hz1, ox1, oz1));
+        tris.extend(rect_tris(y, ox0, hz0, hx0, hz1));
+        tris.extend(rect_tris(y, hx1, hz0, ox1, hz1));
+        Arc::new(HeightField::from_triangles(tris).unwrap())
+    }
+
+    #[test]
+    fn is_floor_model_field_identifies_prefix() {
+        assert!(FloorMap::is_floor_model_field("floormodel:0"));
+        assert!(!FloorMap::is_floor_model_field("physics:0"));
+        assert!(!FloorMap::is_floor_model_field("0_0"));
+        assert!(!FloorMap::is_floor_model_field("harrogath-arrival-platform"));
+    }
+
+    #[test]
+    fn floor_model_fills_cutout_hole_and_yields_outside() {
+        let mut floor = FloorMap::default();
+        floor.fields.insert("physics:0".into(), ring(2.0, (0., 0., 100., 100.), (30., 30., 70., 70.)));
+        floor.fields.insert("0_0".into(), ring(1.0, (0., 0., 140., 140.), (30., 30., 70., 70.)));
+        floor.fields.insert("floormodel:0".into(), deck(0.5, 25., 25., 50.));
+
+        assert!((floor.unit_ray_height(45., 45.).unwrap() - 0.5).abs() < 1e-4);
+        assert!((floor.sample(45., 45.).unwrap() - 0.5).abs() < 1e-4);
+
+        floor.fields.insert("floormodel:1".into(), deck(0.8, 40., 40., 20.));
+        assert!((floor.unit_ray_height(45., 45.).unwrap() - 0.8).abs() < 1e-4);
+        assert!((floor.sample(45., 45.).unwrap() - 0.8).abs() < 1e-4);
+
+        assert!((floor.unit_ray_height(10., 10.).unwrap() - 2.0).abs() < 1e-4);
+        assert!((floor.sample(10., 10.).unwrap() - 2.0).abs() < 1e-4);
+
+        assert!((floor.unit_ray_height(115., 115.).unwrap() - 1.0).abs() < 1e-4);
+        assert!((floor.sample(115., 115.).unwrap() - 1.0).abs() < 1e-4);
+
+        assert_eq!(floor.unit_ray_height(-500., -500.), None);
+        assert_eq!(floor.sample(-500., -500.), None);
+    }
+
+    #[test]
+    fn floor_model_is_strictly_subordinate_even_when_higher() {
+        let mut floor = FloorMap::default();
+        floor.fields.insert("physics:0".into(), deck(2.0, 0., 0., 40.));
+        floor.fields.insert("0_0".into(), deck(1.0, 0., 0., 100.));
+        floor.fields.insert("floormodel:0".into(), deck(8.0, -50., -50., 200.));
+
+        // Over collision + visual terrain: Tier-1 collision wins over higher Tier-3 floor model.
+        assert!((floor.unit_ray_height(10., 10.).unwrap() - 2.0).abs() < 1e-4);
+        assert!((floor.sample(10., 10.).unwrap() - 2.0).abs() < 1e-4);
+
+        // Over visual terrain only: Tier-2 terrain wins over higher Tier-3 floor model.
+        assert!((floor.unit_ray_height(60., 60.).unwrap() - 1.0).abs() < 1e-4);
+        assert!((floor.sample(60., 60.).unwrap() - 1.0).abs() < 1e-4);
+
+        // Over collision only (no visual terrain): Tier-1 collision still wins over higher Tier-3.
+        let mut col_only = FloorMap::default();
+        col_only.fields.insert("physics:0".into(), deck(2.0, 0., 0., 40.));
+        col_only.fields.insert("floormodel:0".into(), deck(8.0, 0., 0., 40.));
+        assert!((col_only.unit_ray_height(10., 10.).unwrap() - 2.0).abs() < 1e-4);
+        assert!((col_only.sample(10., 10.).unwrap() - 2.0).abs() < 1e-4);
+
+        // Uncovered void outside all 3 tiers returns None.
+        assert_eq!(floor.unit_ray_height(-500., -500.), None);
+        assert_eq!(floor.sample(-500., -500.), None);
+    }
+
+    #[test]
+    fn split_heights_falls_back_to_floor_model_only_without_visual_terrain() {
+        let mut floor = FloorMap::default();
+        floor.fields.insert("physics:0".into(), ring(2.0, (0., 0., 100., 100.), (30., 30., 70., 70.)));
+        floor.fields.insert("0_0".into(), ring(1.0, (0., 0., 140., 140.), (30., 30., 70., 70.)));
+        floor.fields.insert("floormodel:0".into(), deck(8.0, 0., 0., 140.));
+
+        let (col, vis, keys) = floor.split_heights(45., 45.);
+        assert_eq!(col, None);
+        assert!((vis.unwrap() - 8.0).abs() < 1e-4);
+        assert_eq!(keys, vec!["floormodel:0=8.000".to_string()]);
+
+        let (col, vis, keys) = floor.split_heights(115., 115.);
+        assert_eq!(col, None);
+        assert!((vis.unwrap() - 1.0).abs() < 1e-4);
+        assert_eq!(keys, vec!["0_0=1.000".to_string(), "floormodel:0=8.000".to_string()]);
+
+        let (col, vis, keys) = floor.split_heights(10., 10.);
+        assert!((col.unwrap() - 2.0).abs() < 1e-4);
+        assert!((vis.unwrap() - 1.0).abs() < 1e-4);
+        assert_eq!(
+            keys,
+            vec!["0_0=1.000".to_string(), "floormodel:0=8.000".to_string(), "physics:0=2.000".to_string()]
+        );
+
+        assert_eq!(floor.split_heights(-500., -500.), (None, None, Vec::new()));
+    }
+
+    #[test]
+    fn has_primary_floors_excludes_floor_model_fields() {
+        let mut floor = FloorMap::default();
+        assert!(!floor.has_primary_floors());
+
+        floor.fields.insert("floormodel:0".into(), deck(0.5, 0., 0., 10.));
+        assert!(!floor.has_primary_floors());
+
+        floor.fields.insert("0_0".into(), deck(1.0, 0., 0., 10.));
+        assert!(floor.has_primary_floors());
+
+        floor.fields.remove("0_0");
+        assert!(!floor.has_primary_floors());
+
+        floor.fields.insert("physics:0".into(), deck(2.0, 0., 0., 10.));
+        assert!(floor.has_primary_floors());
+    }
+
+    #[test]
+    fn ray_floor_t_where_skips_rejected_closer_hit() {
+        let hf = HeightField::from_triangles(vec![
+            [[0., 2., 0.], [10., 2., 0.], [5., 2., 10.]],
+            [[10., 0., 0.], [20., 0., 0.], [15., 0., 10.]],
+        ])
+        .unwrap();
+        let near = [0., 3., 2.];
+        let ray = [5., -1., 0.];
+
+        let t_first = hf.ray_floor_t(near, ray).unwrap();
+        assert!((t_first - 1.0).abs() < 1e-4, "{t_first}");
+        assert!(((near[1] + t_first * ray[1]) - 2.0).abs() < 1e-4);
+
+        let t_filtered = hf.ray_floor_t_where(near, ray, |p| p[0] >= 10.0).unwrap();
+        assert!((t_filtered - 3.0).abs() < 1e-4, "{t_filtered}");
+        assert!(((near[1] + t_filtered * ray[1]) - 0.0).abs() < 1e-4);
+
+        assert_eq!(hf.ray_floor_t_where(near, ray, |p| p[0] >= 25.0), None);
+
+        let dda_hf = HeightField::from_triangles(vec![
+            [[0., 2., 0.], [40., 2., 0.], [20., 2., 40.]],
+            [[60., 0., 60.], [100., 0., 60.], [80., 0., 100.]],
+        ])
+        .unwrap();
+        let dda_near = [-10., 3., -10.];
+        let dda_ray = [30., -1., 30.];
+
+        let t_dda_first = dda_hf.ray_floor_t(dda_near, dda_ray).unwrap();
+        assert!((t_dda_first - 1.0).abs() < 1e-4, "{t_dda_first}");
+        assert!(((dda_near[1] + t_dda_first * dda_ray[1]) - 2.0).abs() < 1e-4);
+
+        let t_dda_filtered = dda_hf.ray_floor_t_where(dda_near, dda_ray, |p| p[0] >= 50.0).unwrap();
+        assert!((t_dda_filtered - 3.0).abs() < 1e-4, "{t_dda_filtered}");
+        assert!(((dda_near[1] + t_dda_filtered * dda_ray[1]) - 0.0).abs() < 1e-4);
+    }
 }

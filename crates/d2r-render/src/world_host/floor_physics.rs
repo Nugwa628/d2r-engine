@@ -29,7 +29,11 @@ use crate::map_viewer::{FloorMap, HeightField};
 
 /// The piece source's assembly lookup (`PieceSource::assembly`).
 pub type Lookup = Arc<dyn Fn(i64) -> Result<Option<Arc<AssembledPiece>>, String> + Send + Sync>;
-type Done = (u64, i64, Result<Option<(HeightField, [f32; 3])>, String>);
+
+enum Done {
+    Physics(u64, i64, Result<Option<(HeightField, [f32; 3])>, String>),
+    FloorModels(u64, i64, Result<Option<HeightField>, String>),
+}
 
 /// The highest point of every adopted field (piece, [x, y, z] plan HD), for the live and GPU checks.
 static HIGHEST: Mutex<Vec<(i64, [f32; 3])>> = Mutex::new(Vec::new());
@@ -58,9 +62,14 @@ fn highest(h: &HeightField) -> [f32; 3] {
 }
 
 const KEY: &str = "physics:";
+const FLOOR_MODEL_KEY: &str = "floormodel:";
 
 pub fn key(piece: i64) -> String {
     format!("{KEY}{piece}")
+}
+
+pub fn floor_model_key(piece: i64) -> String {
+    format!("{FLOOR_MODEL_KEY}{piece}")
 }
 
 /// The adopted floor-fixture fields of a floor map. The client's terrain frame adds them to its drawn windows, so the
@@ -68,6 +77,10 @@ pub fn key(piece: i64) -> String {
 /// takes the highest floor, the same rule as [`FloorMap::sample`].
 pub fn fields(source: &FloorMap) -> impl Iterator<Item = Arc<HeightField>> + '_ {
     source.fields.range(KEY.to_owned()..).take_while(|(k, _)| k.starts_with(KEY)).map(|(_, f)| f.clone())
+}
+
+pub fn floor_model_fields(source: &FloorMap) -> impl Iterator<Item = Arc<HeightField>> + '_ {
+    source.fields.range(FLOOR_MODEL_KEY.to_owned()..).take_while(|(k, _)| k.starts_with(FLOOR_MODEL_KEY)).map(|(_, f)| f.clone())
 }
 
 struct State {
@@ -88,6 +101,10 @@ struct State {
 
 pub(super) fn enabled() -> bool {
     std::env::var("D2R_FLOOR_PHYSICS").map_or(true, |v| v != "0")
+}
+
+pub(super) fn floor_model_enabled() -> bool {
+    std::env::var("D2R_FLOOR_MODEL_PHYSICS").map_or(true, |v| v != "0")
 }
 
 pub(super) struct Roots<'a>(pub(super) &'a ModelRoots);
@@ -115,6 +132,56 @@ impl State {
             t.clear();
         }
     }
+
+    fn evict_unwanted(&mut self, want: &BTreeSet<i64>, floor: &mut FloorMap) {
+        for p in self.have.iter().filter(|p| !want.contains(p)).copied().collect::<Vec<_>>() {
+            self.have.remove(&p);
+            floor.fields.remove(&key(p));
+            floor.fields.remove(&floor_model_key(p));
+            if let Ok(mut t) = HIGHEST.lock() {
+                t.retain(|e| e.0 != p);
+            }
+        }
+    }
+
+    fn adopt_ready(&mut self, floor: &mut FloorMap) {
+        while let Ok(done) = self.rx.try_recv() {
+            match done {
+                Done::Physics(epoch, p, res) => {
+                    if epoch != self.epoch || !self.have.contains(&p) {
+                        continue;
+                    }
+                    match res {
+                        Ok(Some((h, top))) => {
+                            println!("world floor physics (clientmove): piece {p}: {} floor triangles, y {:?}, x/z bounds {:?}, highest point {top:?}", h.triangle_count(), h.y_range, h.bounds);
+                            floor.fields.insert(key(p), Arc::new(h));
+                            if let Ok(mut t) = HIGHEST.lock() {
+                                t.retain(|e| e.0 != p);
+                                t.push((p, top));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => println!("world floor physics (clientmove): piece {p} WITHHELD ({e})"),
+                    }
+                }
+                Done::FloorModels(epoch, p, res) => {
+                    if epoch != self.epoch || !self.have.contains(&p) {
+                        continue;
+                    }
+                    match res {
+                        Ok(Some(h)) => {
+                            println!("world floor model gaps (clientmove): piece {p}: {} floor triangles, y {:?}, x/z bounds {:?}", h.triangle_count(), h.y_range, h.bounds);
+                            floor.fields.insert(floor_model_key(p), Arc::new(h));
+                        }
+                        Ok(None) => {
+                            floor.fields.remove(&floor_model_key(p));
+                        }
+                        Err(e) => println!("world floor model gaps (clientmove): piece {p} WITHHELD ({e})"),
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The floor field of one piece's static floor fixtures (None: the piece has none).
@@ -124,6 +191,43 @@ pub fn piece_field(a: &AssembledPiece, shared: &GroundShared, roots: &ModelRoots
         return Ok(None);
     }
     HeightField::from_triangles(s.triangles).map(Some)
+}
+
+fn build_physics_done(phys_surface: Result<&ground::GroundSurface, &str>) -> Result<Option<(HeightField, [f32; 3])>, String> {
+    let s = phys_surface.map_err(str::to_string)?;
+    if s.triangles.is_empty() {
+        return Err("no static floor fixture triangles".to_string());
+    }
+    let h = HeightField::from_triangles(s.triangles.clone())?;
+    let top = highest(&h);
+    Ok(Some((h, top)))
+}
+
+fn send_piece_fields_with(
+    epoch: u64,
+    p: i64,
+    floor_models_on: bool,
+    tx: &mpsc::Sender<Done>,
+    compute_physics: impl FnOnce() -> Result<ground::GroundSurface, String>,
+    compute_floor_models: impl FnOnce(Option<&ground::GroundSurface>) -> Result<ground::GroundSurface, String>,
+) {
+    let phys_surface = compute_physics();
+    let phys_res = build_physics_done(phys_surface.as_ref().map_err(String::as_str));
+    let _ = tx.send(Done::Physics(epoch, p, phys_res));
+    if !floor_models_on {
+        return;
+    }
+    let fm_res = match &phys_surface {
+        Err(e) => Err(format!("floor physics failed: {e}")),
+        Ok(s) => compute_floor_models((!s.triangles.is_empty()).then_some(s)).and_then(|fm| {
+            if fm.triangles.is_empty() {
+                Ok(None)
+            } else {
+                HeightField::from_triangles(fm.triangles).map(Some)
+            }
+        }),
+    };
+    let _ = tx.send(Done::FloorModels(epoch, p, fm_res));
 }
 
 /// The preset anchor of the ground reader (`map_particles::assembly_anchor`, which exists with the particle feature only).
@@ -185,13 +289,7 @@ pub fn sync(root: &Path, resident: &[i64], assembly: &Lookup, floor: &mut FloorM
             println!("world floor physics (clientmove): world {} resident pieces {:?}", s.epoch, want);
         }
     }
-    for p in s.have.iter().filter(|p| !want.contains(p)).copied().collect::<Vec<_>>() {
-        s.have.remove(&p);
-        floor.fields.remove(&key(p));
-        if let Ok(mut t) = HIGHEST.lock() {
-            t.retain(|e| e.0 != p);
-        }
-    }
+    s.evict_unwanted(&want, floor);
     for &p in want.difference(&s.have.clone()) {
         s.have.insert(p);
         let (tx, shared, roots, assembly, epoch) = (s.tx.clone(), s.shared.clone(), s.roots.clone(), assembly.clone(), s.epoch);
@@ -199,34 +297,26 @@ pub fn sync(root: &Path, resident: &[i64], assembly: &Lookup, floor: &mut FloorM
             .name(format!("floor-physics-{p}"))
             .spawn(move || {
                 // Act III bridge diagnostic: say why a piece adds no field (no assembly, or no floor triangles).
-                let r = assembly(p).and_then(|a| match a {
-                    None => Err("no assembly for this piece (nothing read)".to_string()),
-                    Some(a) => piece_field(&a, &shared, &roots).and_then(|h| h.ok_or_else(|| "no static floor fixture triangles".to_string())).map(Some),
-                }).map(|h| h.map(|h| {
-                    let top = highest(&h);
-                    (h, top)
-                }));
-                let _ = tx.send((epoch, p, r));
+                match assembly(p) {
+                    Err(e) => {
+                        let _ = tx.send(Done::Physics(epoch, p, Err(e)));
+                    }
+                    Ok(None) => {
+                        let _ = tx.send(Done::Physics(epoch, p, Err("no assembly for this piece (nothing read)".to_string())));
+                    }
+                    Ok(Some(a)) => send_piece_fields_with(
+                        epoch,
+                        p,
+                        floor_model_enabled(),
+                        &tx,
+                        || ground::planar_floor_physics(&a, &shared, &mut Roots(&roots)).map_err(|e| e.to_string()),
+                        |phys_opt| ground::planar_floor_model_gaps(&a, &shared, &mut Roots(&roots), phys_opt).map_err(|e| e.to_string()),
+                    ),
+                }
             })
             .ok();
     }
-    while let Ok((epoch, p, r)) = s.rx.try_recv() {
-        if epoch != s.epoch || !s.have.contains(&p) {
-            continue;
-        }
-        match r {
-            Ok(Some((h, top))) => {
-                println!("world floor physics (clientmove): piece {p}: {} floor triangles, y {:?}, x/z bounds {:?}, highest point {top:?}", h.triangle_count(), h.y_range, h.bounds);
-                floor.fields.insert(key(p), Arc::new(h));
-                if let Ok(mut t) = HIGHEST.lock() {
-                    t.retain(|e| e.0 != p);
-                    t.push((p, top));
-                }
-            }
-            Ok(None) => {}
-            Err(e) => println!("world floor physics (clientmove): piece {p} WITHHELD ({e})"),
-        }
-    }
+    s.adopt_ready(floor);
 }
 
 #[cfg(test)]
@@ -297,4 +387,190 @@ mod tests {
         assert_eq!(none.ground(15., 15.), None, "no drawn window: no fixture alone");
     }
 
+    fn raw_field(y: f32, at: [f32; 2]) -> HeightField {
+        let [x, z] = at;
+        HeightField::from_triangles(vec![
+            [[x, y, z], [x + 10., y, z], [x, y, z + 10.]],
+            [[x + 10., y, z], [x + 10., y, z + 10.], [x, y, z + 10.]],
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn floor_model_fields_are_disjoint_from_physics_fields() {
+        let mut floor = FloorMap::default();
+        let terrain = field(0., [0., 0.]);
+        let phys0 = field(4., [10., 10.]);
+        let phys2 = field(5., [20., 20.]);
+        let fm0 = field(1., [30., 30.]);
+        let fm2 = field(2., [40., 40.]);
+        floor.fields.insert("0_0".into(), terrain);
+        floor.fields.insert(key(0), phys0.clone());
+        floor.fields.insert(key(2), phys2.clone());
+        floor.fields.insert(floor_model_key(0), fm0.clone());
+        floor.fields.insert(floor_model_key(2), fm2.clone());
+
+        assert_eq!(floor_model_key(0), "floormodel:0");
+        assert!(FloorMap::is_floor_model_field(&floor_model_key(0)));
+        assert!(!FloorMap::is_floor_model_field(&key(0)));
+
+        let phys_list: Vec<_> = fields(&floor).collect();
+        assert_eq!(phys_list.len(), 2);
+        assert!(phys_list.iter().any(|f| Arc::ptr_eq(f, &phys0)));
+        assert!(phys_list.iter().any(|f| Arc::ptr_eq(f, &phys2)));
+
+        let fm_list: Vec<_> = floor_model_fields(&floor).collect();
+        assert_eq!(fm_list.len(), 2);
+        assert!(fm_list.iter().any(|f| Arc::ptr_eq(f, &fm0)));
+        assert!(fm_list.iter().any(|f| Arc::ptr_eq(f, &fm2)));
+    }
+
+    #[test]
+    fn floor_model_lifecycle_adopts_evicts_and_reopens_cleanly() {
+        let (tx, rx) = mpsc::channel();
+        let act1: Lookup = Arc::new(|_| Ok(None));
+        let mut s = State {
+            shared: Arc::new(GroundShared::new([0.; 3])),
+            roots: ModelRoots::endless(Path::new(".")),
+            world: Arc::downgrade(&act1),
+            epoch: 0,
+            have: [0].into(),
+            tx: tx.clone(),
+            rx,
+        };
+        let mut floor = FloorMap::default();
+
+        let phys = raw_field(4., [0., 0.]);
+        let top = highest(&phys);
+        let fm = raw_field(1., [20., 20.]);
+        tx.send(Done::Physics(0, 0, Ok(Some((phys, top))))).unwrap();
+        tx.send(Done::FloorModels(0, 0, Ok(Some(fm)))).unwrap();
+        s.adopt_ready(&mut floor);
+        assert!(floor.fields.contains_key(&key(0)));
+        assert!(floor.fields.contains_key(&floor_model_key(0)));
+        assert_eq!(floor.sample(25., 25.), Some(1.));
+
+        // Piece 0 leaves resident set: both physics:0 and floormodel:0 are evicted.
+        s.evict_unwanted(&BTreeSet::new(), &mut floor);
+        assert!(!s.have.contains(&0));
+        assert!(!floor.fields.contains_key(&key(0)));
+        assert!(!floor.fields.contains_key(&floor_model_key(0)));
+
+        // Reopen world: old-epoch results are dropped, new-epoch results adopt independently.
+        let act2: Lookup = Arc::new(|_| Ok(None));
+        s.follow_world(&act2);
+        assert!(s.have.is_empty());
+        assert_eq!(s.epoch, 1);
+        s.have.insert(0);
+        tx.send(Done::Physics(0, 0, Ok(Some((raw_field(8., [0., 0.]), [0., 8., 0.]))))).unwrap();
+        tx.send(Done::FloorModels(0, 0, Ok(Some(raw_field(9., [20., 20.]))))).unwrap();
+        s.adopt_ready(&mut floor);
+        assert!(!floor.fields.contains_key(&key(0)), "stale physics epoch dropped");
+        assert!(!floor.fields.contains_key(&floor_model_key(0)), "stale floor model epoch dropped");
+
+        tx.send(Done::Physics(1, 0, Err("no static floor fixture triangles".into()))).unwrap();
+        tx.send(Done::FloorModels(1, 0, Ok(Some(raw_field(2., [20., 20.]))))).unwrap();
+        s.adopt_ready(&mut floor);
+        assert!(!floor.fields.contains_key(&key(0)));
+        assert_eq!(floor.sample(25., 25.), Some(2.));
+
+        tx.send(Done::FloorModels(1, 0, Ok(None))).unwrap();
+        s.adopt_ready(&mut floor);
+        assert!(!floor.fields.contains_key(&floor_model_key(0)));
+    }
+
+    #[test]
+    fn physics_adopts_before_floor_models_and_survives_floor_model_error() {
+        let (tx, rx) = mpsc::channel();
+        let act: Lookup = Arc::new(|_| Ok(None));
+        let mut s = State {
+            shared: Arc::new(GroundShared::new([0.; 3])),
+            roots: ModelRoots::endless(Path::new(".")),
+            world: Arc::downgrade(&act),
+            epoch: 0,
+            have: [0].into(),
+            tx: tx.clone(),
+            rx,
+        };
+        let mut floor = FloorMap::default();
+
+        let phys = raw_field(4., [0., 0.]);
+        let top = highest(&phys);
+        tx.send(Done::Physics(0, 0, Ok(Some((phys, top))))).unwrap();
+        s.adopt_ready(&mut floor);
+        assert!(floor.fields.contains_key(&key(0)));
+        assert!(!floor.fields.contains_key(&floor_model_key(0)));
+        assert_eq!(floor.sample(5., 5.), Some(4.));
+
+        tx.send(Done::FloorModels(0, 0, Err("floor model parse failed".into()))).unwrap();
+        s.adopt_ready(&mut floor);
+        assert!(floor.fields.contains_key(&key(0)), "physics field remains after floor model error");
+        assert!(!floor.fields.contains_key(&floor_model_key(0)));
+        assert_eq!(floor.sample(5., 5.), Some(4.));
+    }
+
+    #[test]
+    fn worker_sends_physics_first_and_withholds_floor_models_on_physics_error() {
+        let tri = |y: f32, x: f32, z: f32| [[x, y, z], [x + 10., y, z], [x, y, z + 10.]];
+
+        let (tx, rx) = mpsc::channel();
+        let mut fm_called = false;
+        send_piece_fields_with(
+            3,
+            7,
+            true,
+            &tx,
+            || Err("corrupt physics mesh".into()),
+            |_| {
+                fm_called = true;
+                Ok(ground::GroundSurface { triangles: vec![tri(1., 20., 20.)], ..Default::default() })
+            },
+        );
+        assert!(!fm_called, "floor models must not run unfiltered when floor physics errors");
+        match rx.try_recv().unwrap() {
+            Done::Physics(3, 7, Err(e)) => assert_eq!(e, "corrupt physics mesh"),
+            _ => panic!("expected physics error"),
+        }
+        match rx.try_recv().unwrap() {
+            Done::FloorModels(3, 7, Err(e)) => assert!(e.contains("corrupt physics mesh")),
+            _ => panic!("expected floor model withheld error"),
+        }
+        assert!(rx.try_recv().is_err());
+
+        let (tx, rx) = mpsc::channel();
+        let mut saw_physics_in_channel = false;
+        let mut passed_some_physics = false;
+        send_piece_fields_with(
+            4,
+            9,
+            true,
+            &tx,
+            || Ok(ground::GroundSurface { triangles: vec![tri(4., 0., 0.)], ..Default::default() }),
+            |phys_opt| {
+                passed_some_physics = phys_opt.is_some();
+                saw_physics_in_channel = matches!(rx.try_recv(), Ok(Done::Physics(4, 9, Ok(Some(_)))));
+                Ok(ground::GroundSurface { triangles: vec![tri(1., 20., 20.)], ..Default::default() })
+            },
+        );
+        assert!(passed_some_physics);
+        assert!(saw_physics_in_channel, "Done::Physics must be sent before floor models run");
+        assert!(matches!(rx.try_recv(), Ok(Done::FloorModels(4, 9, Ok(Some(_))))));
+
+        let (tx, rx) = mpsc::channel();
+        let mut passed_none_on_empty = false;
+        send_piece_fields_with(
+            5,
+            11,
+            true,
+            &tx,
+            || Ok(ground::GroundSurface::default()),
+            |phys_opt| {
+                passed_none_on_empty = phys_opt.is_none();
+                Ok(ground::GroundSurface { triangles: vec![tri(1., 20., 20.)], ..Default::default() })
+            },
+        );
+        assert!(passed_none_on_empty);
+        assert!(matches!(rx.try_recv(), Ok(Done::Physics(5, 11, Err(_)))));
+        assert!(matches!(rx.try_recv(), Ok(Done::FloorModels(5, 11, Ok(Some(_))))));
+    }
 }

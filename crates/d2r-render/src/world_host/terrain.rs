@@ -30,6 +30,7 @@ pub(super) enum Floorless {
 #[derive(Default)]
 pub(super) struct TerrainFrame {
     floors: Vec<Arc<HeightField>>,
+    floor_models: Vec<Arc<HeightField>>,
     pub(super) associated_sample: Option<u64>,
     pub(super) visible_holes: Option<usize>,
     supports_focus: bool,
@@ -83,6 +84,7 @@ impl TerrainFrame {
         let mut frame = Self {
             associated_sample: None,
             floors: drawn.iter().filter_map(|key| source.fields.get(key).cloned()).collect(),
+            floor_models: Vec::new(),
             visible_holes: Some(onscreen_missing),
             supports_focus: false,
             resident: false,
@@ -94,6 +96,7 @@ impl TerrainFrame {
         // The resident pieces' floor fixtures (bridge decks) join the cursor ray and the ground
         if !drawn.is_empty() || !frame.floors.is_empty() {
             frame.floors.extend(super::floor_physics::fields(source));
+            frame.floor_models.extend(super::floor_physics::floor_model_fields(source));
         }
         frame.floorless(source, drawn, focus_xz, onscreen_missing, floorless);
         frame
@@ -125,23 +128,47 @@ impl TerrainFrame {
         }
         if on == Floorless::Resident {
             self.resident = true;
-            self.floorless_ground = with_fixtures.is_none() && source.fields.is_empty() && self.floors.is_empty();
+            self.floorless_ground = !source.has_primary_floors() && self.floors.is_empty();
         }
     }
 
-    pub(super) fn ground(&self, x: f32, z: f32) -> Option<f32> {
+    pub(super) fn primary_ground(&self, x: f32, z: f32) -> Option<f32> {
         self.floors.iter().filter_map(|floor| floor.sample(x, z)).reduce(f32::max)
+    }
+
+    fn floor_model_ground(&self, x: f32, z: f32) -> Option<f32> {
+        self.floor_models.iter().filter_map(|floor| floor.sample(x, z)).reduce(f32::max)
+    }
+
+    pub(super) fn ground(&self, x: f32, z: f32) -> Option<f32> {
+        self.primary_ground(x, z).or_else(|| self.floor_model_ground(x, z))
     }
 
     /// Use every floor in the completed frame, including streamed physics fixtures.
     /// Two distinct top fields or triangles at the same height leave attribution open.
     pub(super) fn body_support(&self, [x, _, z]: [f32; 3]) -> Option<(&Arc<HeightField>, u32, [f32; 3])> {
         if !self.resident || !x.is_finite() || !z.is_finite() { return None; }
-        let height = self.ground(x, z)?;
-        let mut top = self.floors.iter().filter(|f| f.sample(x, z) == Some(height));
+        let (fields, height) = match self.primary_ground(x, z) {
+            Some(h) => (&self.floors, h),
+            None => (&self.floor_models, self.floor_model_ground(x, z)?),
+        };
+        let mut top = fields.iter().filter(|f| f.sample(x, z) == Some(height));
         let floor = top.next()?;
         if top.any(|other| !Arc::ptr_eq(floor, other)) { return None; }
         Some((floor, floor.unique_triangle_at_height(x, z, height)?, [x, height, z]))
+    }
+
+    fn unit_ray_ground(&self, x: f32, z: f32) -> Option<f32> {
+        self.floors
+            .iter()
+            .filter_map(|floor| floor.unit_ray_height(x, z, crate::unit_ray::SHEAR))
+            .reduce(f32::max)
+            .or_else(|| {
+                self.floor_models
+                    .iter()
+                    .filter_map(|floor| floor.unit_ray_height(x, z, crate::unit_ray::SHEAR))
+                    .reduce(f32::max)
+            })
     }
 
     /// A unit's floor height at the logical point `(x, z)`: where its unit ray meets these floors
@@ -150,7 +177,7 @@ impl TerrainFrame {
         if !crate::unit_ray::on() {
             return self.ground(x, z);
         }
-        self.floors.iter().filter_map(|floor| floor.unit_ray_height(x, z, crate::unit_ray::SHEAR)).reduce(f32::max)
+        self.unit_ray_ground(x, z)
     }
 
     /// The logical ground point under a cursor ray: the first floor hit, taken back along the unit ray
@@ -159,7 +186,19 @@ impl TerrainFrame {
         if !self.resident() {
             return None;
         }
-        let t = self.floors.iter().filter_map(|floor| floor.ray_floor_t(near, ray)).min_by(f32::total_cmp)?;
+        let hit_primary = self.floors.iter().filter_map(|floor| floor.ray_floor_t(near, ray)).min_by(f32::total_cmp);
+        let hit_fm_uncovered = self
+            .floor_models
+            .iter()
+            .filter_map(|floor| floor.ray_floor_t_where(near, ray, |p| self.primary_ground(p[0], p[2]).is_none()))
+            .min_by(f32::total_cmp);
+        let t = match (hit_primary, hit_fm_uncovered) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            // Fallback to any floor-model hit when no primary or uncovered hit exists so cutout rims have no dead zone.
+            (None, None) => self.floor_models.iter().filter_map(|floor| floor.ray_floor_t(near, ray)).min_by(f32::total_cmp)?,
+        };
         Some(crate::unit_ray::plan(std::array::from_fn(|i| near[i] + t * ray[i])))
     }
 
@@ -169,9 +208,19 @@ impl TerrainFrame {
         &self, near: [f32; 3], ray: [f32; 3], platform: Option<&Arc<HeightField>>,
     ) -> Option<serde_json::Value> {
         if !self.resident() { return None; }
-        let hits: Vec<_> = self.floors.iter()
+        let mut hits: Vec<_> = self.floors.iter()
             .filter_map(|field| Some((field, field.ray_floor_t(near, ray)?)))
             .collect();
+        if hits.is_empty() {
+            hits = self.floor_models.iter()
+                .filter_map(|field| Some((field, field.ray_floor_t_where(near, ray, |p| self.primary_ground(p[0], p[2]).is_none())?)))
+                .collect();
+            if hits.is_empty() {
+                hits = self.floor_models.iter()
+                    .filter_map(|field| Some((field, field.ray_floor_t(near, ray)?)))
+                    .collect();
+            }
+        }
         let first = hits.iter().map(|(_, t)| *t).min_by(f32::total_cmp)?;
         let mut winners = Vec::new();
         for &(field, t) in &hits {
@@ -200,7 +249,7 @@ impl TerrainFrame {
         self.floorless_ground
     }
 
-    pub(super) fn has_no_floors(&self) -> bool {
+    pub(super) fn has_no_primary_floors(&self) -> bool {
         self.floors.is_empty()
     }
 }
@@ -336,5 +385,198 @@ mod floorless_tests {
         assert!(on_fixture.resident());
         assert_eq!(on_fixture.ground(off_floor[0], off_floor[1]), Some(6.));
         assert!(!on_fixture.floorless_ground());
+    }
+}
+
+#[cfg(test)]
+mod floor_model_tests {
+    use super::*;
+
+    fn quad_tris(x0: f32, z0: f32, x1: f32, z1: f32, y: f32) -> Vec<[[f32; 3]; 3]> {
+        vec![
+            [[x0, y, z0], [x1, y, z0], [x1, y, z1]],
+            [[x0, y, z0], [x1, y, z1], [x0, y, z1]],
+        ]
+    }
+
+    fn quad_field(x0: f32, z0: f32, x1: f32, z1: f32, y: f32) -> Arc<HeightField> {
+        Arc::new(HeightField::from_triangles(quad_tris(x0, z0, x1, z1, y)).unwrap())
+    }
+
+    #[test]
+    fn floor_model_fills_cottage_cutout_without_overriding_primary_terrain_or_physics() {
+        let mut source = FloorMap::default();
+        // Terrain covering [0, 60] x [0, 60] at y=0 with a cutout hole at [20, 40] x [20, 40].
+        let mut terrain_tris = Vec::new();
+        terrain_tris.extend(quad_tris(0., 0., 60., 20., 0.));
+        terrain_tris.extend(quad_tris(0., 40., 60., 60., 0.));
+        terrain_tris.extend(quad_tris(0., 20., 20., 40., 0.));
+        terrain_tris.extend(quad_tris(40., 20., 60., 40., 0.));
+        let terrain = Arc::new(HeightField::from_triangles(terrain_tris).unwrap());
+        let physics = quad_field(4., 4., 16., 16., 2.);
+        // Floor model fills the [20, 40]^2 cutout at y=1 and overlaps surrounding terrain/physics at y=5.
+        let mut fm_tris = quad_tris(18., 18., 42., 42., 1.);
+        fm_tris.extend(quad_tris(6., 6., 18., 18., 5.));
+        let floor_model = Arc::new(HeightField::from_triangles(fm_tris).unwrap());
+
+        source.fields.insert("0_0".into(), terrain.clone());
+        source.fields.insert("physics:0".into(), physics.clone());
+        source.fields.insert("floormodel:0".into(), floor_model.clone());
+
+        let drawn = ["0_0".to_owned()];
+        let frame = TerrainFrame::record(&source, &drawn, [5., 5.], 0, true);
+        assert!(frame.resident());
+        assert!(!frame.has_no_primary_floors());
+
+        // Inside the cutout hole (off the quad diagonal): all queries resolve on floormodel:0 at y=1.
+        assert_eq!(frame.ground(31., 29.), Some(1.));
+        assert_eq!(frame.unit_ground(31., 29.), Some(1.));
+        assert_eq!(frame.unit_ray_ground(31., 29.), Some(1.));
+        assert_eq!(frame.ray_ground([31., 20., 29.], [0., -1., 0.]), Some([31., 29.]));
+        assert_eq!(frame.ray_ground([20.5, 20., 29.], [1., -1., 0.]), Some([39.5, 29.]));
+        let (sup_field, _, sup_pos) = frame.body_support([31., 0., 29.]).expect("hole body_support");
+        assert!(Arc::ptr_eq(sup_field, &floor_model));
+        assert_eq!(sup_pos, [31., 1., 29.]);
+
+        // Over terrain where floormodel:0 seam lip overlaps at y=1 > terrain y=0: terrain strictly wins.
+        assert_eq!(frame.ground(19., 30.), Some(0.));
+        assert_eq!(frame.unit_ground(19., 30.), Some(0.));
+        assert_eq!(frame.unit_ray_ground(19., 30.), Some(0.));
+        assert_eq!(frame.ray_ground([14., 10., 30.], [0.5, -1., 0.]), Some([19., 30.]));
+        let (sup_field, _, sup_pos) = frame.body_support([19., 0., 30.]).expect("seam terrain body_support");
+        assert!(Arc::ptr_eq(sup_field, &terrain));
+        assert_eq!(sup_pos, [19., 0., 30.]);
+
+        // Over physics:0 (off the quad diagonal) where floormodel:0 overlaps at y=5 > physics y=2: physics strictly wins.
+        assert_eq!(frame.ground(11., 9.), Some(2.));
+        assert_eq!(frame.unit_ground(11., 9.), Some(2.));
+        assert_eq!(frame.unit_ray_ground(11., 9.), Some(2.));
+        assert_eq!(frame.ray_ground([11., 10., 9.], [0.5, -1., 0.]), Some([15., 9.]));
+        let (sup_field, _, sup_pos) = frame.body_support([11., 0., 9.]).expect("physics body_support");
+        assert!(Arc::ptr_eq(sup_field, &physics));
+        assert_eq!(sup_pos, [11., 2., 9.]);
+
+        // Uncovered void outside all fields: all return None.
+        assert_eq!(frame.ground(90., 90.), None);
+        assert_eq!(frame.unit_ground(90., 90.), None);
+        assert_eq!(frame.unit_ray_ground(90., 90.), None);
+        assert_eq!(frame.ray_ground([90., 20., 90.], [0., -1., 0.]), None);
+        assert!(frame.body_support([90., 0., 90.]).is_none());
+    }
+
+    #[test]
+    fn floor_model_preserves_residency_and_floorless_invariants() {
+        let mut source = FloorMap::default();
+        let floor_model = quad_field(20., 20., 40., 40., 1.);
+        source.fields.insert("floormodel:0".into(), floor_model);
+
+        let drawn = ["0_0".to_owned()];
+        // Without drawn terrain support at focus, supports_focus stays false so Floorless::Off is not resident.
+        let off = TerrainFrame::record_with_policy(&source, &drawn, [30., 30.], 0, true, None, Floorless::Off);
+        assert!(!off.resident());
+        assert!(!off.floorless_ground());
+        assert!(off.has_no_primary_floors());
+        assert_eq!(off.ground(30., 30.), Some(1.));
+
+        // Model-only map with partial floormodel:0 keeps floorless_ground on for both covered and uncovered focus.
+        let resident_on_prop = TerrainFrame::record_with_policy(&source, &drawn, [30., 30.], 0, true, None, Floorless::Resident);
+        assert!(resident_on_prop.resident());
+        assert!(resident_on_prop.floorless_ground());
+        assert!(resident_on_prop.has_no_primary_floors());
+        assert_eq!(resident_on_prop.ground(30., 30.), Some(1.));
+        assert_eq!(resident_on_prop.ground(5., 5.), None);
+
+        let resident_off_prop = TerrainFrame::record_with_policy(&source, &drawn, [5., 5.], 0, true, None, Floorless::Resident);
+        assert!(resident_off_prop.resident());
+        assert!(resident_off_prop.floorless_ground());
+        assert!(resident_off_prop.has_no_primary_floors());
+
+        // No drawn windows at all: floor models alone are not attached.
+        let unloaded = TerrainFrame::record_with_policy(&source, &[], [30., 30.], 0, true, None, Floorless::Resident);
+        assert!(!unloaded.resident());
+        assert!(!unloaded.floorless_ground());
+        assert!(unloaded.has_no_primary_floors());
+        assert_eq!(unloaded.ground(30., 30.), None);
+    }
+
+    #[test]
+    fn ray_ground_skips_closer_covered_floor_model_and_avoids_rim_dead_zone() {
+        let mut terrain_tris = Vec::new();
+        terrain_tris.extend(quad_tris(0., 0., 60., 20., 0.));
+        terrain_tris.extend(quad_tris(0., 40., 60., 60., 0.));
+        terrain_tris.extend(quad_tris(0., 20., 20., 40., 0.));
+        terrain_tris.extend(quad_tris(40., 20., 60., 40., 0.));
+        let terrain = Arc::new(HeightField::from_triangles(terrain_tris).unwrap());
+
+        // Closer covered floor-model triangle at (17, 5, 30) must not occlude the uncovered hole hit at (21, 1, 30).
+        let mut covered_source = FloorMap::default();
+        let mut fm_with_shelf = quad_tris(18., 18., 42., 42., 1.);
+        fm_with_shelf.extend(quad_tris(10., 25., 18., 35., 5.));
+        covered_source.fields.insert("0_0".into(), terrain.clone());
+        covered_source.fields.insert("floormodel:0".into(), Arc::new(HeightField::from_triangles(fm_with_shelf).unwrap()));
+        let covered_frame = TerrainFrame::record(&covered_source, &["0_0".to_owned()], [5., 5.], 0, true);
+        assert!(covered_frame.resident());
+        assert_eq!(covered_frame.ray_ground([12., 10., 30.], [1., -1., 0.]), Some(crate::unit_ray::plan([21., 1., 30.])));
+
+        // Oblique ray hitting the raised seam lip at (19.6, 1, 30) and passing into the cutout at y=0 has no dead zone.
+        let mut rim_source = FloorMap::default();
+        rim_source.fields.insert("0_0".into(), terrain);
+        rim_source.fields.insert("floormodel:0".into(), quad_field(18., 18., 42., 42., 1.));
+        let rim_frame = TerrainFrame::record(&rim_source, &["0_0".to_owned()], [5., 5.], 0, true);
+        assert!(rim_frame.resident());
+        let rim_hit = rim_frame.ray_ground([15.1, 10., 30.], [0.5, -1., 0.]).expect("rim hit");
+        let expected_rim = crate::unit_ray::plan([19.6, 1., 30.]);
+        assert!((rim_hit[0] - expected_rim[0]).abs() < 1e-4 && (rim_hit[1] - expected_rim[1]).abs() < 1e-4);
+
+        // Oblique ray that still reaches primary terrain behind the raised seam lip prefers primary terrain.
+        assert_eq!(rim_frame.ray_ground([14., 10., 30.], [0.5, -1., 0.]), Some(crate::unit_ray::plan([19., 0., 30.])));
+    }
+
+    #[test]
+    fn walk_surface_evidence_reports_cottage_hole_and_preserves_platform_hits() {
+        let mut source = FloorMap::default();
+        let mut terrain_tris = Vec::new();
+        terrain_tris.extend(quad_tris(0., 0., 60., 20., 0.));
+        terrain_tris.extend(quad_tris(0., 40., 60., 60., 0.));
+        terrain_tris.extend(quad_tris(0., 20., 20., 40., 0.));
+        terrain_tris.extend(quad_tris(40., 20., 60., 40., 0.));
+        let terrain = Arc::new(HeightField::from_triangles(terrain_tris).unwrap());
+        let platform = quad_field(4., 4., 16., 16., 2.);
+        let mut fm_tris = quad_tris(18., 18., 42., 42., 1.);
+        fm_tris.extend(quad_tris(4., 4., 16., 16., 5.));
+        let floor_model = Arc::new(HeightField::from_triangles(fm_tris).unwrap());
+
+        source.fields.insert("0_0".into(), terrain);
+        source.fields.insert("floormodel:0".into(), floor_model);
+
+        let frame = TerrainFrame::record_with_policy(
+            &source,
+            &["0_0".to_owned()],
+            [5., 5.],
+            0,
+            true,
+            Some(platform.clone()),
+            Floorless::Off,
+        );
+        assert!(frame.resident());
+
+        let hole = frame.walk_surface_evidence([31., 20., 29.], [0., -1., 0.], Some(&platform)).expect("hole evidence");
+        assert_eq!(hole["hit_plan_xyz"], serde_json::json!([31., 1., 29.]));
+        assert_eq!(hole["distinct_nearest_fields"], 1);
+        assert_eq!(hole["platform_in_completed_floors"], true);
+        assert_eq!(hole["platform_among_nearest"], false);
+
+        let rim = frame.walk_surface_evidence([15.1, 10., 30.], [0.5, -1., 0.], Some(&platform)).expect("rim evidence");
+        let rim_xyz = rim["hit_plan_xyz"].as_array().expect("rim xyz");
+        assert!((rim_xyz[0].as_f64().unwrap() - 19.6).abs() < 1e-4);
+        assert!((rim_xyz[1].as_f64().unwrap() - 1.0).abs() < 1e-4);
+        assert!((rim_xyz[2].as_f64().unwrap() - 30.0).abs() < 1e-4);
+
+        let on_platform = frame.walk_surface_evidence([11., 20., 9.], [0., -1., 0.], Some(&platform)).expect("platform evidence");
+        assert_eq!(on_platform["hit_plan_xyz"], serde_json::json!([11., 2., 9.]));
+        assert_eq!(on_platform["platform_in_completed_floors"], true);
+        assert_eq!(on_platform["platform_among_nearest"], true);
+
+        assert!(frame.walk_surface_evidence([90., 20., 90.], [0., -1., 0.], Some(&platform)).is_none());
     }
 }

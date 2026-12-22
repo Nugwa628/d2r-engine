@@ -15,8 +15,8 @@
 //!   topology group contribute. All terrain meshes of region-5 have one group.
 use super::{GroundError, Result};
 use d2r_assets::gr2::{Node, Reader};
-use d2r_assets::model::read_model;
-use std::collections::{BTreeSet, HashMap};
+use d2r_assets::model::{SourceModel, TopologyGroup, read_model, source_models};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// One terrain part: placement-independent source geometry.
 #[derive(Debug)]
@@ -105,6 +105,106 @@ pub fn read(bytes: &[u8]) -> Result<ModelGround> {
             render_layer: m.render_layer,
             positions: m.vertices.iter().map(|v| v.position).collect(),
             indices: m.indices[a..a + n].to_vec(),
+        });
+    }
+    Ok(ModelGround { parts })
+}
+
+pub(super) fn is_floor_model_group_technique(technique: Option<&str>) -> bool {
+    !matches!(technique, Some("TerrainMaterial" | "GrungeMaterial"))
+}
+
+pub(super) fn is_floor_model_techniques(techs: &BTreeSet<Option<String>>) -> bool {
+    techs.is_empty() || techs.iter().any(|t| is_floor_model_group_technique(t.as_deref()))
+}
+
+pub(super) fn shadow_proxy_only_meshes(models: &[SourceModel]) -> HashSet<String> {
+    let mut proxy = HashSet::new();
+    let mut non_proxy = HashSet::new();
+    for m in models {
+        let is_proxy = m.shadow_proxy.is_some_and(|v| v.is_finite() && v != 0.0);
+        for mesh in &m.meshes {
+            if is_proxy {
+                proxy.insert(mesh.clone());
+            } else {
+                non_proxy.insert(mesh.clone());
+            }
+        }
+    }
+    proxy.retain(|name| !non_proxy.contains(name));
+    proxy
+}
+
+pub(super) fn collect_floor_model_indices(groups: &[TopologyGroup], mesh_indices: &[u32]) -> Result<Vec<u32>> {
+    let mut indices = Vec::new();
+    for group in groups {
+        if !is_floor_model_group_technique(group.technique.as_deref()) {
+            continue;
+        }
+        let (a, n) = (group.first_index as usize, group.index_count as usize);
+        if n == 0 {
+            continue;
+        }
+        let Some(end) = a.checked_add(n) else {
+            return Err(GroundError("floor model group index range out of bounds".into()));
+        };
+        if end > mesh_indices.len() {
+            return Err(GroundError("floor model group index range out of bounds".into()));
+        }
+        indices.extend_from_slice(&mesh_indices[a..end]);
+    }
+    Ok(indices)
+}
+
+pub fn read_floor_model(bytes: &[u8]) -> Result<ModelGround> {
+    let mut r = g(Reader::new(bytes))?;
+    let root = r.root();
+    if !g(r.has(root, "Meshes"))? {
+        return Ok(ModelGround::default());
+    }
+    let shadow_proxy_only = if g(r.has(root, "Models"))? {
+        source_models(&mut r).map(|(_, models)| shadow_proxy_only_meshes(&models)).unwrap_or_default()
+    } else {
+        HashSet::new()
+    };
+    let f = g(r.find(root, "Meshes"))?;
+    let meshes = g(r.array(f))?;
+    let mut wanted: Vec<(String, usize)> = Vec::new();
+    for (i, node) in meshes.iter().enumerate() {
+        let f = g(r.find(*node, "Name"))?;
+        let name = g(r.string(f))?;
+        if shadow_proxy_only.contains(&name) {
+            continue;
+        }
+        let mut techs = BTreeSet::new();
+        if g(r.has(*node, "MaterialBindings"))? {
+            let f = g(r.find(*node, "MaterialBindings"))?;
+            for b in g(r.array(f))? {
+                let f = g(r.find(b, "Material"))?;
+                let m = g(r.object(f))?;
+                techs.insert(technique(&mut r, m)?);
+            }
+        }
+        if is_floor_model_techniques(&techs) {
+            wanted.push((name, i));
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(ModelGround::default());
+    }
+    let model = g(read_model(&mut r))?;
+    let mut parts = Vec::new();
+    for (name, i) in wanted {
+        let m = model.meshes.get(i).ok_or_else(|| GroundError("floor model mesh index out of range".into()))?;
+        let indices = collect_floor_model_indices(&m.groups, &m.indices)?;
+        if indices.is_empty() {
+            continue;
+        }
+        parts.push(TerrainPart {
+            name,
+            render_layer: m.render_layer,
+            positions: m.vertices.iter().map(|v| v.position).collect(),
+            indices,
         });
     }
     Ok(ModelGround { parts })
