@@ -122,6 +122,10 @@ pub mod ids {
     pub const SHOW_LIFE_ORB_TEXT: &str = "gameplay.show_life_orb_text";
     /// Always show Mana orb text (`bool`, default false; SOURCE `Row ShowManaOrbText`).
     pub const SHOW_MANA_ORB_TEXT: &str = "gameplay.show_mana_orb_text";
+    /// Write live frame timings and performance metrics to `perf-log.txt` (`D2R_PERF_LOG`).
+    pub const PERF_LOG: &str = "gameplay.perf_log";
+    /// Write detailed network, RTT, and connection diagnostics to `net-log.txt` (`D2R_NET_LOG`).
+    pub const NETWORK_LOG: &str = "gameplay.network_log";
 }
 
 /// Offline Difficulty Scaling range (STATIC validator + OFFICIAL patch 2.3) and default (STATIC registration getter).
@@ -373,6 +377,8 @@ pub fn defs() -> Vec<Def> {
         Def { id: ids::AUTO_GOLD_PICKUP, kind: Kind::Bool, default: json!(true), env: None },
         Def { id: ids::SHOW_LIFE_ORB_TEXT, kind: Kind::Bool, default: json!(false), env: None },
         Def { id: ids::SHOW_MANA_ORB_TEXT, kind: Kind::Bool, default: json!(false), env: None },
+        Def { id: ids::PERF_LOG, kind: Kind::Bool, default: json!(false), env: Some("D2R_PERF_LOG") },
+        Def { id: ids::NETWORK_LOG, kind: Kind::Bool, default: json!(false), env: Some("D2R_NET_LOG") },
     ]
 }
 
@@ -708,5 +714,45 @@ mod tests {
         s.reload().unwrap();
         assert_eq!(difficulty_scaling(&s), DifficultyScaling::Custom(8));
         assert!(!s.get_bool(AUTO));
+    }
+
+    #[test]
+    fn diagnostics_log_options_default_false_env_override_persist_and_reset() {
+        use ids::{NETWORK_LOG as NET, PERF_LOG as PERF};
+
+        let mut s = store(None, &[]);
+        assert!(!s.get_bool(PERF) && !s.get_bool(NET));
+        assert_eq!((s.source(PERF), s.source(NET)), (Source::Default, Source::Default));
+
+        let env_on = store(None, &[("D2R_PERF_LOG", "1"), ("D2R_NET_LOG", "true")]);
+        assert!(env_on.get_bool(PERF) && env_on.get_bool(NET));
+        assert_eq!((env_on.source(PERF), env_on.source(NET)), (Source::Env, Source::Env));
+
+        let env_off = store(
+            Some(r#"{"format":"d2rvs-options","version":2,"options":{"gameplay.perf_log":true,"gameplay.network_log":true}}"#),
+            &[("D2R_PERF_LOG", "0"), ("D2R_NET_LOG", "false")],
+        );
+        assert!(!env_off.get_bool(PERF) && !env_off.get_bool(NET));
+        assert_eq!((env_off.source(PERF), env_off.source(NET)), (Source::Env, Source::Env));
+
+        assert!(s.set(PERF, json!(true)));
+        assert!(s.set(NET, json!(true)));
+        assert!(exports(&s).is_empty(), "live diagnostics toggles export nothing");
+        s.save().unwrap();
+        let saved_doc = s.read_doc(DOC).unwrap().expect("options.json written");
+        let fresh = store(Some(&saved_doc), &[]);
+        assert!(fresh.get_bool(PERF) && fresh.get_bool(NET));
+        assert_eq!((fresh.source(PERF), fresh.source(NET)), (Source::Stored, Source::Stored));
+
+        s.reload().unwrap();
+        assert!(s.get_bool(PERF) && s.get_bool(NET));
+
+        assert!(s.set_default(PERF));
+        assert!(s.set_default(NET));
+        assert!(!s.get_bool(PERF) && !s.get_bool(NET));
+        s.save().unwrap();
+        s.reload().unwrap();
+        assert!(!s.get_bool(PERF) && !s.get_bool(NET));
+        assert_eq!((s.source(PERF), s.source(NET)), (Source::Default, Source::Default));
     }
 }
