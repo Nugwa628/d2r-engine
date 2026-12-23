@@ -1542,6 +1542,8 @@ pub const SERVE_WORKERS_ENV: &str = "D2R_TRANSLATOR_WORKERS";
 pub const SERVE_IDLE_SECS_ENV: &str = "D2R_TRANSLATOR_IDLE_SECS";
 /// The translator's worker mode: `serve <cache root>`.
 pub const SERVE_ARG: &str = "serve";
+/// The process id of a worker's parent (Linux): the worker ends with it.
+pub const SERVE_PARENT_ENV: &str = "D2R_TRANSLATOR_PARENT";
 /// The first word of a worker's answer line, before `ok` or `err`.
 pub const SERVE_ANSWER: &str = "serve-answer";
 
@@ -1810,47 +1812,26 @@ mod serve {
     }
 
     #[cfg(target_os = "linux")]
-    fn spawn_serve_child(cmd: Command) -> std::io::Result<Child> {
-        use std::os::unix::process::CommandExt;
+    fn spawn_serve_child(mut cmd: Command) -> std::io::Result<Child> {
         use std::sync::mpsc;
-
-        const PR_SET_PDEATHSIG: core::ffi::c_int = 1;
-        const SIGTERM: core::ffi::c_ulong = 15;
-
-        unsafe extern "C" {
-            fn prctl(option: core::ffi::c_int, ...) -> core::ffi::c_int;
-            fn getpid() -> core::ffi::c_int;
-            fn getppid() -> core::ffi::c_int;
-            fn _exit(status: core::ffi::c_int) -> !;
-        }
 
         type SpawnReq = (Command, mpsc::SyncSender<std::io::Result<Child>>);
         static SPAWNER: OnceLock<mpsc::Sender<SpawnReq>> = OnceLock::new();
         let tx = SPAWNER.get_or_init(|| {
             let (tx, rx) = mpsc::channel::<SpawnReq>();
-            // Dedicated process-lifetime thread so PR_SET_PDEATHSIG ignores transient caller thread exits.
+            // The kernel ties a parent-death signal to the starting thread, so this one lives as long as the process.
             let _ = std::thread::Builder::new()
                 .name("translator-spawner".into())
                 .spawn(move || {
-                    // SAFETY: getpid returns this process's TGID.
-                    let parent_pid = unsafe { getpid() };
                     while let Ok((mut cmd, reply)) = rx.recv() {
-                        // SAFETY: pre_exec only invokes async-signal-safe syscalls.
-                        unsafe {
-                            cmd.pre_exec(move || {
-                                if prctl(PR_SET_PDEATHSIG, SIGTERM, 0 as core::ffi::c_ulong, 0 as core::ffi::c_ulong, 0 as core::ffi::c_ulong) == 0
-                                    && getppid() != parent_pid
-                                {
-                                    _exit(1);
-                                }
-                                Ok(())
-                            });
-                        }
                         let _ = reply.send(cmd.spawn());
                     }
                 });
             tx
         });
+        // The worker asks for the signal itself: a `pre_exec` hook makes std fork(), which stops every thread of a
+        // client with gigabytes mapped for about 0.2 s.
+        cmd.env(super::SERVE_PARENT_ENV, std::process::id().to_string());
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         tx.send((cmd, reply_tx))
             .map_err(|_| std::io::Error::other("translator spawner thread stopped"))?;
