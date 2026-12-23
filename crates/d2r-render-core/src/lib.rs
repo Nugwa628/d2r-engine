@@ -196,12 +196,15 @@ pub fn block<F: std::future::Future>(f: F) -> F::Output {
     }
 }
 
+/// `Err(Error::Invalid(message))` unless `ok`. Inlined with the failure out of line: hot loops check per element.
+#[inline]
 pub fn need(ok: bool, message: &str) -> Result<()> {
-    if ok {
-        Ok(())
-    } else {
+    #[cold]
+    #[inline(never)]
+    fn fail(message: &str) -> Result<()> {
         Err(Error::Invalid(message.into()))
     }
+    if ok { Ok(()) } else { fail(message) }
 }
 
 /// Receipts and original-derived output always go to a new explicit directory.
