@@ -366,6 +366,69 @@ mod gpu {
         assert!(tint.unit_state_cb2(HERO_ID).is_none());
     }
 
+    #[test]
+    #[ignore = "requires a GPU and installed Sorceress assets (D2R_GAME_FILES)"]
+    fn equipment_colours_return_unchanged_after_whole_unit_states() {
+        use crate::map_actor::PlayerActor;
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::VULKAN };
+        let adapter = crate::block_on(wgpu::Instance::new(desc).request_adapter(&Default::default())).unwrap();
+        let (device, queue) = crate::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: adapter.features() - wgpu::Features::all_experimental_mask(),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        })).unwrap();
+        let mut src = d2r_assets::source::ExtractedFolder::new(d2r_assets::gamefiles::require().mirror()).unwrap();
+        let actor = PlayerActor::sorceress(&mut src).unwrap();
+        let pipeline = std::sync::Arc::new(StandardPipeline::new(&device, &crate::standard_translate::map_program().unwrap()).unwrap());
+        let ring = crate::map_terrain::BankRing::new(&device, 2, 1).unwrap();
+        let cb2 = vec![0u8; 0x150];
+        const HERO_ID: u32 = 9902;
+        let mut tint = Tint {
+            stage: StageState::Ready,
+            items: None,
+            tables: None,
+            transforms: vec![],
+            state_transforms: vec![1],
+            unit_state_cb2_list: vec![(11, 100, 108, cb2.clone())],
+            pipelines: Some([pipeline.clone(), pipeline]),
+            cb2: [(1, 2), (3, 4)].map(|c| (c, Some(cb2.clone()))).into(),
+            state_cb2: [(73, Some(cb2.clone()))].into(),
+            colours: Default::default(),
+            selectors: BTreeMap::new(),
+            note: String::new(),
+            receipt: json!({}),
+            ethereal: crate::equip::ethereal::Ethereal::new(std::path::PathBuf::new(), ITEM_KEY),
+        };
+        let worn = |colour: (u32, u32)| BTreeMap::from([(ARMOR_PARTS[0].0, (colour.0, colour.1, "test", "cap".to_owned()))]);
+        let mut body = BodyTints::default();
+        let mut colours = |live: Option<u8>, fade: bool, staged: bool, selectors: &BTreeMap<u32, Selector>| {
+            crate::shapeshift::set_player_states(&live.map(|s| ((0, HERO_ID), vec![s])).into_iter().collect::<Vec<_>>());
+            let item = ColourItem { unit_states: if fade { vec![159] } else { vec![] }, ..Default::default() };
+            tint.colours = std::sync::Arc::new([(HERO_ID, vec![("tors".to_owned(), item)])].into());
+            body.stage(HERO_ID, &actor, staged, &device, &queue, &mut tint, &ring, &|_| panic!("the actor is not bound"), selectors).unwrap();
+            let rows = body.receipt();
+            (rows.as_array().unwrap().iter().map(|r| r["colour"][1].as_u64().unwrap()).collect::<Vec<_>>(), body.is_empty())
+        };
+        let (a, b, bare) = (worn((1, 2)), worn((3, 4)), BTreeMap::new());
+        for (step, (live, fade, staged, selectors, expected)) in [
+            (None, false, true, &a, vec![2]),
+            (Some(11), false, true, &a, vec![108, 2]),
+            (Some(11), true, true, &a, vec![108, 2]),
+            (None, true, true, &a, vec![73, 2]),
+            (None, true, false, &a, vec![73, 2]),
+            (None, false, true, &a, vec![2]),
+            (Some(11), false, true, &b, vec![108, 2]),
+            (None, false, true, &b, vec![4]),
+            (None, true, true, &bare, vec![73, 4]),
+            (None, false, true, &bare, vec![]),
+        ].into_iter().enumerate() {
+            let empty = expected.is_empty();
+            assert_eq!(colours(live, fade, staged, selectors), (expected, empty), "step {step}");
+        }
+        crate::shapeshift::set_player_states(&[]);
+    }
+
     /// What the tint thread reads and translates.
     struct Tables {
         items: Items,
@@ -645,11 +708,13 @@ pub struct BodyTints {
     groups: Vec<((u32, u32), Vec<&'static str>, Option<BodyTint>, bool)>,
     /// loadperf Report 83: last staged selector snapshot for zero-alloc steady-state staging.
     cached_selectors: Option<BTreeMap<u32, crate::equip::tint::Selector>>,
+    /// The whole-unit state colour (shift, bound draw, staged this frame). `groups` stay bound but undrawn under it.
+    state: Option<(u32, Option<BodyTint>, bool)>,
 }
 
 impl BodyTints {
     pub(crate) fn is_empty(&self) -> bool {
-        self.groups.is_empty()
+        self.groups.is_empty() && self.state.is_none()
     }
 
     /// Stages every colour group of `selectors` (the unit's coloured composits) over `actor`, after its
@@ -669,11 +734,23 @@ impl BodyTints {
         selectors: &BTreeMap<u32, crate::equip::tint::Selector>,
     ) -> std::result::Result<(), String> {
         let fast = actor_tint_weapon_fast_on();
-        let has_state_tint = tint.unit_state_cb2(unit_id).is_some() || tint.player_state_shift(unit_id).is_some();
-        if fast && !has_state_tint && selectors.is_empty() && self.groups.is_empty() {
+        // The confirmed unit state's colour, else the player state fallback (Shadow Warrior / Fade 73, sigils).
+        let state = tint.unit_state_cb2(unit_id).or_else(|| {
+            let shift = tint.player_state_shift(unit_id)?;
+            Some((shift, tint.state_cb2(shift)?.clone()))
+        });
+        if let (true, Some((shift, cb2)), Some(body)) = (staged, &state, tint.body_pipeline()) {
+            return self.stage_state(actor, device, queue, body, ring, bank, *shift, cb2);
+        }
+        if staged {
+            self.state = None;
+        } else if let Some((.., now)) = &mut self.state {
+            *now = false;
+        }
+        if fast && selectors.is_empty() && self.groups.is_empty() {
             return Ok(());
         }
-        if fast && !has_state_tint && staged && self.cached_selectors.as_ref() == Some(selectors) && !self.groups.is_empty() {
+        if fast && staged && self.cached_selectors.as_ref() == Some(selectors) && !self.groups.is_empty() {
             let mut errors = Vec::new();
             for (colour, parts, slot, now_flag) in &mut self.groups {
                 let colour = *colour;
@@ -702,44 +779,6 @@ impl BodyTints {
             return Ok(());
         }
         let mut errors = Vec::new();
-        // Batch 16A: confirmed whole-unit chill/freeze/poison tint across ALL hero meshes including skin.
-        if let (Some((shift, cb2)), Some(body)) = (tint.unit_state_cb2(unit_id), tint.body_pipeline()) {
-            let colour = (u32::MAX, shift);
-            let mut slot = old.iter().position(|g| g.0 == colour).and_then(|i| old.swap_remove(i).2);
-            let apply = |b: &mut [u8]| crate::equip::tint::apply_tint_root16(b, &cb2);
-            let apply_r16 = |r16: &mut [u8]| crate::equip::tint::apply_tint_root16_slice(r16, &cb2);
-            let now = match actor.stage_body_tint(&mut slot, device, queue, body, ring, bank, &apply, &apply_r16, colour, &[], true) {
-                Ok(t) => t,
-                Err(e) => {
-                    errors.push(format!("unit state shift {shift}: {e}"));
-                    slot = None;
-                    false
-                }
-            };
-            self.groups.push((colour, Vec::new(), slot, now));
-            self.cached_selectors = None;
-            return if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) };
-        }
-        // Fallback for confirmed player state tints (incl. Shadow Warrior / Fade 73, or when D2R_HERO_STATE_SKIN_TINT=0).
-        if let Some(shift) = tint.player_state_shift(unit_id) {
-            let colour = (u32::MAX, shift);
-            let mut slot = old.iter().position(|g| g.0 == colour).and_then(|i| old.swap_remove(i).2);
-            let cb2 = tint.state_cb2(shift).cloned();
-            if let (Some(cb2), Some(body)) = (cb2, tint.body_pipeline()) {
-                let apply = |b: &mut [u8]| crate::equip::tint::apply_tint_root16(b, &cb2);
-                let now = match actor.stage_state_tint(&mut slot, device, queue, body, ring, bank, &apply, colour) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        errors.push(format!("state shift {shift}: {e}"));
-                        slot = None;
-                        false
-                    }
-                };
-                self.groups.push((colour, Vec::new(), slot, now));
-                self.cached_selectors = None;
-                return if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) };
-            }
-        }
         let mut all_ready = true;
         let split_rarm = actor.set.warlock_effects.is_some();
         let mut grouped: Vec<((u32, u32), Vec<&'static str>)> = Vec::new();
@@ -781,19 +820,57 @@ impl BodyTints {
         if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
     }
 
+    /// Stages the whole-unit state colour over all meshes, skin included. The equipment groups and their selectors
+    /// stay for the frame the state ends; a group bound over an earlier actor bind is released.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_state(
+        &mut self,
+        actor: &PlayerActor,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        body: &crate::map_standard::StandardPipeline,
+        ring: &BankRing,
+        bank: &dyn Fn(&[u8]) -> Result<Vec<u8>>,
+        shift: u32,
+        cb2: &[u8],
+    ) -> std::result::Result<(), String> {
+        for (.., slot, now) in &mut self.groups {
+            *now = false;
+            if slot.as_ref().is_some_and(|t| !t.bound_over(actor)) {
+                *slot = None;
+            }
+        }
+        let mut slot = self.state.take().filter(|s| s.0 == shift).and_then(|s| s.1);
+        let apply = |b: &mut [u8]| crate::equip::tint::apply_tint_root16(b, cb2);
+        let apply_r16 = |r16: &mut [u8]| crate::equip::tint::apply_tint_root16_slice(r16, cb2);
+        let staged = actor.stage_body_tint(&mut slot, device, queue, body, ring, bank, &apply, &apply_r16, (u32::MAX, shift), &[], true);
+        if staged.is_err() {
+            slot = None;
+        }
+        self.state = Some((shift, slot, *staged.as_ref().unwrap_or(&false)));
+        staged.map(|_| ()).map_err(|e| format!("unit state shift {shift}: {e}"))
+    }
+
+    /// Every colour draw with its staged flag, the state colour first.
+    fn draws(&self) -> impl Iterator<Item = (&Option<BodyTint>, bool)> {
+        self.state.iter().map(|s| (&s.1, s.2)).chain(self.groups.iter().map(|g| (&g.2, g.3)))
+    }
+
     /// Draws `actor` with the groups staged this frame (the plain record without any).
     pub fn record(&self, actor: &PlayerActor, pass: &mut wgpu::RenderPass<'_>) {
-        let live: Vec<&BodyTint> = self.groups.iter().filter(|g| g.3).filter_map(|g| g.2.as_ref()).collect();
+        let live: Vec<&BodyTint> = self.draws().filter(|d| d.1).filter_map(|d| d.0.as_ref()).collect();
         actor.record_tinted(pass, &live);
     }
 
     /// Groups that drew tinted this frame.
     pub fn tinted_now(&self) -> usize {
-        self.groups.iter().filter(|g| g.3 && g.2.as_ref().is_some_and(|t| !t.tinted.is_empty())).count()
+        self.draws().filter(|(t, now)| *now && t.as_ref().is_some_and(|t| !t.tinted.is_empty())).count()
     }
 
     pub fn receipt(&self) -> Value {
-        json!(self.groups.iter().map(|(c, p, b, now)| json!({"colour": c, "parts": p, "tintedThisFrame": now, "receipt": b.as_ref().map(|b| b.receipt.clone())})).collect::<Vec<_>>())
+        let row = |c: (u32, u32), p: &[&str], b: &Option<BodyTint>, now: bool| json!({"colour": c, "parts": p, "tintedThisFrame": now, "receipt": b.as_ref().map(|b| b.receipt.clone())});
+        json!(self.state.iter().map(|(shift, b, now)| row((u32::MAX, *shift), &[], b, *now))
+            .chain(self.groups.iter().map(|(c, p, b, now)| row(*c, p, b, *now))).collect::<Vec<_>>())
     }
 }
 

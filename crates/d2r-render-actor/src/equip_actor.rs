@@ -256,6 +256,13 @@ fn tint_skin_mode(primary_skin4: bool) -> TintSkinMode {
     }
 }
 
+impl BodyTint {
+    /// Whether the draw was bound over `actor`'s present bind and set.
+    pub fn bound_over(&self, actor: &PlayerActor) -> bool {
+        self.rebinds == actor.rebinds && self.set == std::sync::Arc::as_ptr(&actor.set) as usize
+    }
+}
+
 impl PlayerActor {
     /// Binds `ps_models_p` key 104 over `g`'s geometry: when `g.is_skin4()` is true, pairs
     /// `vs_models_v` key 4 with `pipeline.ps` and shares `g`'s raw28 VBs/IBs and per-mesh
@@ -289,7 +296,8 @@ impl PlayerActor {
     /// Stages the armor parts' colour draw after [`Self::stage_owned_terrain`] of this frame: binds it on the first
     /// frame (and after the actor bound again, a set swap or a new colour), then writes its root16 from this frame's
     /// bank (`bank`, the actor's) with the colour rows (`tint`: `equip_tint::apply_tint_root16`). Returns
-    /// whether the parts draw tinted this frame. `parts`: the UnitPart names the colour covers.
+    /// whether the parts draw tinted this frame. `parts`: the UnitPart names the colour covers; `full_body`: a
+    /// whole-unit state colour over every mesh instead (`parts` is empty).
     #[allow(clippy::too_many_arguments)]
     pub fn stage_body_tint(
         &self,
@@ -306,7 +314,6 @@ impl PlayerActor {
         full_body: bool,
     ) -> Result<bool> {
         let (Some(g), Some(_)) = (&self.gpu, self.staged) else { return Ok(false) };
-        let set = std::sync::Arc::as_ptr(&self.set) as usize;
         let warlock_rarm = !full_body
             && parts.contains(&"rarm")
             && self.set.warlock_effects.is_some()
@@ -318,8 +325,7 @@ impl PlayerActor {
         };
         let warlock_bound = warlock_tex.is_some();
         let fresh = slot.as_ref().is_some_and(|t| {
-            t.rebinds == self.rebinds
-                && t.set == set
+            t.bound_over(self)
                 && t.selector == selector
                 && t.parts == parts
                 && t.full_body == full_body
@@ -362,7 +368,11 @@ impl PlayerActor {
         }
         if !fresh {
             *slot = None;
-            let names = self.set.mesh_parts().ok_or_else(|| bad("no UnitPart residency of the set's meshes"))?;
+            let names = match self.set.mesh_parts() {
+                Some(names) => names,
+                None if full_body => vec![""; self.set.meshes.len()],
+                None => return Err(bad("no UnitPart residency of the set's meshes")),
+            };
             let views = self.views.as_ref().ok_or_else(|| bad("uploaded actor textures"))?;
             let gpu = self.bind_tint_geometry(g, device, pipeline, ring, &b, views, warlock_tex)?;
             let (tinted, untinted): (Vec<(usize, u32)>, Vec<(usize, u32)>) = if full_body {
@@ -377,60 +387,10 @@ impl PlayerActor {
             };
             let receipt = json!({"selector": selector, "parts": parts, "fullBody": full_body, "skin4": gpu.is_skin4(), "tintedDraws": tinted.len(), "otherDraws": untinted.len(),
                 "meshes": tinted.iter().map(|(m, f)| format!("{} {} @{f}", names[*m], self.set.meshes[*m].name)).collect::<Vec<_>>()});
+            let set = std::sync::Arc::as_ptr(&self.set) as usize;
             *slot = Some(BodyTint { gpu, rebinds: self.rebinds, set, selector, parts: parts.to_vec(), tinted, untinted, full_body, last_r16: None, warlock_bound, receipt });
         }
         let t = slot.as_mut().ok_or_else(|| bad("bound body tint"))?;
-        if b.len() >= 17 * 1536 {
-            let mut r16 = [0u8; 1536];
-            r16.copy_from_slice(&b[16 * 1536..17 * 1536]);
-            if !(actor_tint_weapon_fast_on() && t.last_r16.as_ref() == Some(&r16)) {
-                t.gpu.write_root16_slice(queue, &r16)?;
-                t.last_r16 = Some(r16);
-            }
-        } else {
-            t.gpu.write_root16(queue, &b)?;
-            t.last_r16 = None;
-        }
-        Ok(!t.tinted.is_empty())
-    }
-
-    /// Stages a full-body status tint (chill/freeze 108, poison 104) across ALL body draws of `self`
-    /// using `ps_models_p#104` with mask floor `1.0` (`max(t13, 1.0) == 1.0`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn stage_state_tint(
-        &self,
-        slot: &mut Option<BodyTint>,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        pipeline: &StandardPipeline,
-        ring: &BankRing,
-        bank: &dyn Fn(&[u8]) -> Result<Vec<u8>>,
-        tint: &dyn Fn(&mut [u8]) -> std::result::Result<(), String>,
-        selector: (u32, u32),
-    ) -> Result<bool> {
-        let (Some(g), Some(_)) = (&self.gpu, self.staged) else { return Ok(false) };
-        let set = std::sync::Arc::as_ptr(&self.set) as usize;
-        let mut b = match self.cached_bank() {
-            Some(cached) => cached.to_vec(),
-            None => bank(&g.source_bank)?,
-        };
-        tint(&mut b).map_err(bad)?;
-        let fresh = slot.as_ref().is_some_and(|t| {
-            t.rebinds == self.rebinds
-                && t.set == set
-                && t.selector == selector
-                && t.parts.is_empty()
-                && t.gpu.is_skin4() == g.is_skin4()
-        });
-        if !fresh {
-            *slot = None;
-            let views = self.views.as_ref().ok_or_else(|| bad("uploaded actor textures"))?;
-            let gpu = self.bind_tint_geometry(g, device, pipeline, ring, &b, views, None)?;
-            let tinted: Vec<(usize, u32)> = gpu.draws.iter().map(|d| (d.mesh, d.first)).collect();
-            let receipt = json!({"stateShift": selector.1, "skin4": gpu.is_skin4(), "tintedDraws": tinted.len()});
-            *slot = Some(BodyTint { gpu, rebinds: self.rebinds, set, selector, parts: Vec::new(), tinted, untinted: Vec::new(), full_body: true, last_r16: None, warlock_bound: false, receipt });
-        }
-        let t = slot.as_mut().ok_or_else(|| bad("bound state tint"))?;
         if b.len() >= 17 * 1536 {
             let mut r16 = [0u8; 1536];
             r16.copy_from_slice(&b[16 * 1536..17 * 1536]);
@@ -543,6 +503,96 @@ mod cold_tint_tests {
             let mut rows = Vec::new();
             gpuskin::palette_rows(&pose.skin, &source.palette, &mut rows).unwrap();
             assert_eq!(rows.len(), source.palette.len() * 48);
+        }
+    }
+
+    fn gpu() -> (wgpu::Device, wgpu::Queue) {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::VULKAN };
+        let adapter = crate::map_terrain::pollster_block(wgpu::Instance::new(desc).request_adapter(&Default::default())).unwrap();
+        crate::map_terrain::pollster_block(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: adapter.features() - wgpu::Features::all_experimental_mask(),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        })).unwrap()
+    }
+
+    /// A one-texel donor image (`layers`: 6 for the environment cube).
+    fn donor_image(device: &wgpu::Device, layers: u32) -> wgpu::TextureView {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: layers },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }).create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(if layers == 6 { wgpu::TextureViewDimension::Cube } else { wgpu::TextureViewDimension::D2 }),
+            ..Default::default()
+        })
+    }
+
+    /// A state colour's CB2 write: 0x120 colour bytes and the mask floor at 0x148.
+    fn colour(root16: &mut [u8], seed: u8) {
+        for (i, b) in root16[..0x120].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(seed);
+        }
+        root16[0x148..0x14C].copy_from_slice(&1f32.to_le_bytes());
+    }
+
+    #[test]
+    #[ignore = "requires a GPU and installed Sorceress assets (D2R_GAME_FILES)"]
+    fn state_tint_uploads_the_same_bytes_as_the_whole_bank_route() {
+        let (device, queue) = gpu();
+        let game = d2r_assets::gamefiles::require();
+        let mut src = d2r_assets::source::ExtractedFolder::new(game.mirror()).unwrap();
+        let mut actor = PlayerActor::sorceress(&mut src).unwrap();
+        let pipeline = StandardPipeline::new(&device, &crate::standard_translate::map_program().unwrap()).unwrap();
+        let ring = BankRing::new(&device, 2, 4).unwrap();
+        let bank_of = |n: u8| (0..BANK_BYTES).map(|i| (i as u8).wrapping_mul(7).wrapping_add(n)).collect::<Vec<u8>>();
+        let mut world = [0f32; 16];
+        for i in [0, 5, 10, 15] {
+            world[i] = 1.;
+        }
+        let source = actor_source_bank(&vec![0; BANK_BYTES], &world).unwrap();
+        let images = vec![(34, donor_image(&device, 6)), (35, donor_image(&device, 1)), (37, donor_image(&device, 1))];
+        let views = payload_views(&device, &queue, "state tint test", &actor.set.textures).unwrap();
+        actor.set_player([1., 0., 0.], true, 1. / 30.);
+        let mut bind = |actor: &mut PlayerActor| {
+            let pose = actor.set.pose_key(&actor.pose_key_now().unwrap()).unwrap();
+            actor.gpu = Some(ActorGpu::bind_views(&device, &pipeline, &ring, &pose, source.clone(), &bank_of(0), &images, &views).unwrap());
+            actor.rebinds += 1;
+        };
+        bind(&mut actor);
+        actor.donor_images = images.clone();
+        actor.views = Some(views.clone());
+        actor.staged = Some(0);
+        let mut slot = None;
+        let mut bound = None;
+        // (bank of the frame, state shift, the actor binds again first, the present draw is kept)
+        for (frame, (n, shift, rebind, kept)) in [
+            (1, 73, false, false), (1, 73, false, true), (2, 73, false, true), (2, 104, false, false),
+            (3, 104, false, true), (3, 104, true, false), (4, 104, false, true), (4, 73, false, false),
+        ].into_iter().enumerate() {
+            if rebind {
+                bind(&mut actor);
+            }
+            actor.last_bank = Some(bank_of(n));
+            let seed = shift as u8;
+            let whole = |b: &mut [u8]| { colour(&mut b[16 * 1536..17 * 1536], seed); Ok(()) };
+            let slice = |r: &mut [u8]| { colour(r, seed); Ok(()) };
+            let no_bank = |_: &[u8]| -> Result<Vec<u8>> { panic!("the staged bank is cached") };
+            assert!(actor.stage_body_tint(&mut slot, &device, &queue, &pipeline, &ring, &no_bank, &whole, &slice, (u32::MAX, shift), &[], true).unwrap());
+            let t = slot.as_ref().unwrap();
+            assert!(t.bound_over(&actor) && t.full_body && t.untinted.is_empty() && t.tinted.len() == t.gpu.draws.len());
+            assert_eq!(bound.as_ref() == Some(&t.gpu.root16), kept, "frame {frame}: bound draw");
+            bound = Some(t.gpu.root16.clone());
+            let mut reference = bank_of(n);
+            whole(&mut reference).unwrap();
+            let reference = crate::map_standard::steady_state_root16(&reference[16 * 1536..17 * 1536]);
+            assert_eq!(*t.gpu.root16_written.lock().unwrap(), reference, "frame {frame}: root 16 bytes");
         }
     }
 
