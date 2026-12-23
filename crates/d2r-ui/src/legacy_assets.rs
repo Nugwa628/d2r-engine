@@ -710,9 +710,15 @@ pub struct LegacyUiAssets {
     sd_layouts: RefCell<HashMap<String, Arc<Value>>>,
     /// Recorded load/parse failures for diagnostics.
     missing: RefCell<Vec<String>>,
+    /// The owning [`crate::assets::Assets`]' item read-ahead.
+    pub(crate) read_ahead: crate::read_ahead::ReadAhead,
 }
 
 impl LegacyUiAssets {
+    pub(crate) fn with_read_ahead(read_ahead: crate::read_ahead::ReadAhead) -> Self {
+        Self { read_ahead, ..Self::new() }
+    }
+
     /// Creates an empty lazy cache (defaults to Act 1 palette).
     pub fn new() -> Self {
         Self {
@@ -785,9 +791,11 @@ impl LegacyUiAssets {
         if let Some(cached) = self.raw_dc6.borrow().get(norm_path) {
             return cached.clone();
         }
-        let parsed = match files
-            .read(norm_path)
-            .and_then(|b| Dc6::parse(&b).map_err(|e| e.to_string()))
+        let bytes = match self.read_ahead.take(norm_path) {
+            Some(crate::read_ahead::Picture::Bytes(bytes)) => Ok(bytes),
+            _ => files.read(norm_path),
+        };
+        let parsed = match bytes.and_then(|b| Dc6::parse(&b).map_err(|e| e.to_string()))
         {
             Ok(dc6) => Some(Arc::new(dc6)),
             Err(e) => {
@@ -848,6 +856,11 @@ impl LegacyUiAssets {
                 .insert(key, Some(Arc::clone(&sprite)));
         }
         Some(sprite)
+    }
+
+    /// Whether the DC6 of `path` (normalized) was read before.
+    pub(crate) fn has_dc6(&self, path: &str) -> bool {
+        self.raw_dc6.borrow().contains_key(path)
     }
 
     /// Loads or returns a classic inventory/belt item icon (`data/global/items/<invfile>.dc6`).
