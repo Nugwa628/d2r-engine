@@ -24,6 +24,7 @@ const NOVA: u32 = 92;
 /// Bone Spear, never cast before the point where it is checked.
 const SPEAR: u32 = 84;
 const BOLT: &str = "data/hd/vfx/particles/missiles/firebolt/vfx_firebolt_trail.particles";
+const PILLAR: &str = "data/hd/vfx/particles/overlays/object/horadric_light/FX_Horadric_Light.particles";
 const ACT1: &str = "1";
 const ACT2: &str = "40";
 /// One world open, load or close may take this long; anything longer counts as a hang.
@@ -311,6 +312,28 @@ fn shared(c: &Client) {
     w.close();
 }
 
+/// A dropped item's light pillar, whose program is deferred until then.
+fn pillar(c: &Client) {
+    use d2r_render::ground_actors::{GroundItemHost, GroundItemInput, ground_key};
+    let mut w = c.open(ACT1);
+    w.ready();
+    let key = ground_key(1, 7).unwrap();
+    let item = GroundItemInput { code: "gld", table: None, ground_hd: w.at, dropped: true, arrival: 1, gold: Some(500), origin_hd: None };
+    w.host.ground_item_actors(&[(key, item)]);
+    GroundItemHost::loot_pillars(&mut w.host, &[key]);
+    let shown = |w: &mut World| w.host.stage_parts().unwrap().0.p_streamer.casts.iter().any(|fx| fx.report.program == PILLAR && fx.report.drawn_max > 0);
+    let end = Instant::now() + PATIENCE;
+    while !shown(&mut w) {
+        assert!(Instant::now() < end, "no pillar");
+        w.frame();
+    }
+    for _ in 0..120 {
+        w.frame();
+    }
+    assert_eq!(cast::first_use_waiting(), 0);
+    w.close();
+}
+
 /// The window closes: the world closes and the process ends, whatever still builds.
 fn quit(c: &Client) {
     let mut w = c.open(ACT1);
@@ -342,6 +365,7 @@ fn scenario() {
         "prepared" => prepared(&c),
         "loading" => loading(&c),
         "shared" => shared(&c),
+        "pillar" => pillar(&c),
         "quit" => quit(&c),
         "stop" => stopped(&c),
         other => panic!("scenario {other}"),
@@ -469,4 +493,11 @@ fn a_failed_effect_leaves_its_shader_pairs_to_the_next() {
     assert!(log.contains("cast effect a/broken WITHHELD"));
     assert!(log.lines().any(|l| l.contains("906 cast first use: 2 effects") && l.contains(BOLT)), "not one batch");
     assert!(!log.contains(&format!("cast effect {BOLT} WITHHELD")));
+}
+
+#[test]
+#[ignore = "needs the installed game, a GPU and the shader translator"]
+fn a_loot_pillar_reaches_the_gpu() {
+    let log = run("pillar", Duration::from_secs(150));
+    assert!(log.lines().any(|l| l.contains("906 cast first use") && l.contains(PILLAR)), "the pillar has no GPU records");
 }
