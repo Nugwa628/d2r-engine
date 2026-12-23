@@ -512,6 +512,23 @@ fn serve(root: &Path, own: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Ends this worker with the client that started it ([`rpc::SERVE_PARENT_ENV`]), also in the middle of a request.
+#[cfg(target_os = "linux")]
+fn end_with_parent() {
+    const PR_SET_PDEATHSIG: core::ffi::c_int = 1;
+    const SIGTERM: core::ffi::c_ulong = 15;
+    unsafe extern "C" {
+        fn prctl(option: core::ffi::c_int, ...) -> core::ffi::c_int;
+    }
+    let Some(parent) = std::env::var(rpc::SERVE_PARENT_ENV).ok().and_then(|p| p.parse::<u32>().ok()) else { return };
+    // SAFETY: PR_SET_PDEATHSIG only sets this process's own parent-death signal.
+    unsafe { prctl(PR_SET_PDEATHSIG, SIGTERM, 0 as core::ffi::c_ulong, 0 as core::ffi::c_ulong, 0 as core::ffi::c_ulong) };
+    // The client may have ended before the call above.
+    if std::os::unix::process::parent_id() != parent {
+        std::process::exit(1);
+    }
+}
+
 /// Every logged request of this PC without a result for this translator build, on a few worker
 /// threads. A request another process holds the lock of (the viewer's own call) is skipped.
 /// The viewer holds the write end of this process's standard input. When it ends
@@ -641,6 +658,10 @@ fn verify(root: &Path, own: &str) -> Result<(usize, usize), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(target_os = "linux")]
+    if args.get(1).is_some_and(|a| a == rpc::SERVE_ARG) {
+        end_with_parent();
+    }
     let code = match args.get(1).map(String::as_str) {
         Some("run") if args.len() == 4 => cache_id().and_then(|own| run(Path::new(&args[2]), Path::new(&args[3]), &own)).map(|outcome| {
             if outcome == RunOutcome::VoidOk {
