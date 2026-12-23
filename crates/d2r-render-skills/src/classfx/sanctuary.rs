@@ -158,7 +158,7 @@ impl Area {
         };
         let radius = source.radius[0] + (rank - 1) * source.radius[1];
         let plan = &source.missile;
-        let Some(effect) = cast::bound_effect(&plan.program) else {
+        let Some(effect) = cast::bound_now(&plan.program) else {
             return;
         };
         let center = [player[0], player[2]].map(|v| (v / HD_PER_SUBTILE).floor() as i32);

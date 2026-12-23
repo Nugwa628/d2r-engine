@@ -1278,8 +1278,10 @@ pub fn particles_cpu(
     if mp::cast::has_lazy_gpu() && p_gpu.late_idle() {
         let newly = mp::cast::take_lazy_gpu();
         if !newly.is_empty() {
-            if let Err(e) = p_gpu.add_immediate(device, queue, root, newly, &f.projection) {
-                eprintln!("map_particles: lazy GPU registration skipped ({e})");
+            if let Err(e) = p_gpu.add_lazy(device, queue, root, newly.clone(), &f.projection) {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| eprintln!("map_particles: first-use GPU build not started, tried again each frame ({e})"));
+                mp::cast::return_lazy_gpu(newly);
             } else {
                 schedule_lazy_cache_release();
             }

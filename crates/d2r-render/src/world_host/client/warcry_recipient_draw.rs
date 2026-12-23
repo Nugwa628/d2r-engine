@@ -4,7 +4,7 @@ use super::Scene;
 use crate::classfx::barbarian_warcries::{Assets, OverlayHeight, Pose, States};
 use crate::classfx::ring_presentation::RecipientFrame;
 use crate::map_external_units::with_external_units;
-use crate::map_particles::cast::bound_effect;
+use crate::map_particles::cast::bound_now;
 use crate::map_units::UnitMode;
 use crate::shapeshift::shape_key;
 use crate::world_frame::unit_overlay::OverlayPose;
@@ -134,7 +134,7 @@ impl RecipientDraw {
         };
         let ready = |program: &str| {
             scene.p_streamer.catalogue.effects.contains_key(program)
-                && bound_effect(program).is_some()
+                && bound_now(program).is_some()
         };
         let mut pending = PendingFrame::default();
         self.consumer.sync(

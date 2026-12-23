@@ -50,6 +50,7 @@ impl Drop for Stream {
         if cancel_enabled() {
             self.cancel.store(true, Ordering::Release);
         }
+        self.pending.iter().for_each(|k| super::super::cast::late_bind::settled(k));
     }
 }
 
@@ -434,6 +435,17 @@ impl Stream {
         true
     }
 
+    /// The builder ended: an effect it did not send has no records to wait for, or its build `failed`.
+    pub(super) fn settle_rest(&mut self, failed: bool) {
+        for key in std::mem::take(&mut self.pending) {
+            if failed {
+                super::super::cast::late_bind::gpu_failed(&key);
+            } else {
+                super::super::cast::late_bind::settled(&key);
+            }
+        }
+    }
+
     /// The effects that arrived since the last call (non-blocking).
     pub(super) fn take(&mut self) -> Vec<Chunk> {
         let mut out = Vec::new();
@@ -441,6 +453,7 @@ impl Stream {
             self.pending.remove(&c.0);
             match &c.1 {
                 Ok((pairs, records)) => {
+                    super::super::cast::late_bind::settled(&c.0);
                     self.got.0 += 1;
                     self.got.1 += records.len();
                     self.got.2 += pairs.len();
@@ -451,6 +464,7 @@ impl Stream {
                 Err(e) => {
                     self.got.3 += 1;
                     self.asked.remove(&c.0);
+                    super::super::cast::late_bind::gpu_failed(&c.0);
                     println!("906 particles: cast effect {} WITHHELD (cast stream: its build failed: {e}); its draws count as withheld", c.0);
                 }
             }

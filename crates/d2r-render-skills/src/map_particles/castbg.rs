@@ -503,7 +503,8 @@ impl Background {
                 super::castspawn::mark_taken();
             }
             // first: the rest's late build starts after the own class's one ended (its pairs number after those).
-            if self.first_done && !gpu.late_idle() {
+            // Any late build does: a first cast's effect may stream already, and both would number their pairs alike.
+            if (self.first_done && !gpu.late_idle()) || gpu.late_running() {
                 return false;
             }
             let Some(d) = self.queued.take() else { return false };

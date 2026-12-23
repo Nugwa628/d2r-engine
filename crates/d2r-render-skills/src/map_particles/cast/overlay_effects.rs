@@ -147,7 +147,10 @@ impl CastFx {
         let release = Release { time: 0., bone: String::new(), offset: [0.; 3] };
         let mut fx = Self::fx_of_unit(state, unit, &release, None, 0, 1)?;
         if mana_context {
-            fx.inst.set_update_context(UpdateContext::Update);
+            fx.then(|fx| {
+                fx.inst.set_update_context(UpdateContext::Update);
+                Ok(())
+            })?;
         }
         // Keep this attachment on its explicit owner and use the visual-only overlay clock.
         fx.overlay = true;

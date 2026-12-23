@@ -1932,6 +1932,14 @@ struct Deferred {
     started: std::time::Instant,
     /// The effects arrive one at a time; `None` = one build (off).
     stream: Option<stream::Stream>,
+    /// A late build ([`MapParticlesGpu::add_late`]): its pairs, for the builds after it to share.
+    late: Option<Arc<std::sync::OnceLock<NewPairs>>>,
+}
+/// The pairs a late build adds to [`Known`].
+type NewPairs = Vec<((String, String), (usize, ParticlePass, bool, bool))>;
+fn new_pairs(effects: &BTreeMap<String, Arc<ParticleEffect>>, base: usize, known: &Known) -> Result<NewPairs> {
+    let (unique, _) = late_unique(effects, base, known)?;
+    Ok(unique.into_iter().enumerate().map(|(i, rec)| (pair_key(rec), (base + i, particle_pass(rec), rec.billboard(), rec.files.contains_key("vertex-colors.d12")))).collect())
 }
 /// The particles GPU closes with its world while the streamed cast builder
 /// still runs (it did at every Bestiary check teardown, r9-r11: no summary line). Dropping the stream cancels the
@@ -2755,7 +2763,7 @@ impl MapParticlesGpu {
                 } else {
                     (crate::host_jobs::Builder::new().name("particles-casts".into()).spawn(move || build_deferred(&dev, &q, effects, jobs, to_build, known, compare, sh, ah)).map_err(|e| bad(format!("cast builder thread: {e}")))?, None)
                 };
-                Some(Deferred { keys: deferred_keys, job: Some(job), started: std::time::Instant::now(), stream })
+                Some(Deferred { keys: deferred_keys, job: Some(job), started: std::time::Instant::now(), stream, late: None })
             };
             let mut gpu = Self { liquid: super::liquid::Receiver::new(repo, compare), receipt, pairs: gpus, records, soft: None, lit, _sum: sum, _reveal: reveal, _add: add, sum_view, reveal_view, add_view, resolve, ring: None, cpu: RingCpu::default(), vb: None, groups: GroupTable::default(), groups_created: 0, zero: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("887 original instance zero (one for all slots, leak)"), contents: &d2r_shader::draw::uniform_bytes(0), usage: wgpu::BufferUsages::UNIFORM }), released: Vec::new(), zero_area_reported: BTreeSet::new(), refused_prev: BTreeSet::new(), refused_episodes: 0, frame_items: Vec::new(), extent, deferred, late: None, known, shared: shared, exposure: None, open: BTreeMap::new(), batches: Vec::new(), placed: Vec::new(), bstream: Vec::new(), bib: Vec::new(), gstream: None, gib: None, pcpu: Default::default(), transp: transp::Transp::prepare(device, catalogue, gameplay), class };
             // cast-stability 1212 HOOK (liquid ahead): the liquid programs of the hero's class and the shared effects,
@@ -2815,9 +2823,12 @@ impl MapParticlesGpu {
         if stream::enabled() && late_stream_on() && self.deferred.as_ref().is_none_or(|d| d.job.is_none()) {
             let late_keys: BTreeSet<String> = effects.keys().cloned().collect();
             let prepare_repo = repo.clone();
+            let shared_pairs = Arc::new(std::sync::OnceLock::new());
+            let pairs_out = shared_pairs.clone();
             let prepare: stream::LatePrepare = Box::new(move |cancel| {
                 super::castbg::background_thread();
                 let t = std::time::Instant::now();
+                let _ = pairs_out.set(new_pairs(&effects, base, &known)?);
                 if lazy_pairs_on() {
                     let (to_build, later, of_record) = late_pairs_lazy(&effects, &prepare_repo, base, &known)?;
                     println!(
@@ -2840,7 +2851,7 @@ impl MapParticlesGpu {
                 Ok((effects, jobs, to_build, bindings, BTreeMap::new()))
             });
             let (job, stream) = stream::start_late(device, queue, &repo, late_keys.clone(), prepare, compare, shared)?;
-            self.deferred = Some(Deferred { keys: late_keys, job: Some(job), started: std::time::Instant::now(), stream: Some(stream) });
+            self.deferred = Some(Deferred { keys: late_keys, job: Some(job), started: std::time::Instant::now(), stream: Some(stream), late: Some(shared_pairs) });
             return Ok(true);
         }
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2864,6 +2875,36 @@ impl MapParticlesGpu {
     /// [`Self::add_late`] numbers its pairs after every pair built so far.
     pub fn late_idle(&self) -> bool {
         self.late.is_none() && self.deferred.as_ref().is_none_or(|d| d.job.is_none() && d.stream.is_none())
+    }
+    /// Whether a late build still numbers its pairs from the end of the list, so another one must wait.
+    pub fn late_running(&self) -> bool {
+        self.late.is_some() || self.deferred.as_ref().is_some_and(|d| d.late.is_some() && (d.job.is_some() || d.stream.is_some()))
+    }
+    /// The effects of first casts, built on the late stream's threads. Caller must ensure [`Self::late_idle`].
+    pub fn add_lazy(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, repo: &Path, mut effects: BTreeMap<String, Arc<ParticleEffect>>, projection: &M4) -> Result<()> {
+        use super::cast::late_bind::settled;
+        effects.retain(|k, e| {
+            let new = !(0..e.records.len()).any(|r| self.records.contains(k, r));
+            if !new {
+                settled(k);
+            }
+            new
+        });
+        if effects.is_empty() {
+            return Ok(());
+        }
+        if super::liquid::ahead_on() && super::liquid::on()
+            && let Some(batch) = liquid_ahead::late_batch(&effects, super::castspawn::hero_class(), true)
+        {
+            self.liquid.ahead(batch);
+        }
+        if self.late_streams() {
+            return self.add_late(device, queue, repo, effects, projection).map(|_| ());
+        }
+        let keys: Vec<String> = effects.keys().cloned().collect();
+        let r = self.add_immediate(device, queue, repo, effects, projection);
+        keys.iter().for_each(|k| settled(k));
+        r
     }
     /// Synchronously build pipelines, textures, and records for a small batch of lazily bound
     /// effects so they draw on the same frame without withholding. Caller must ensure [`Self::late_idle`].
@@ -2893,19 +2934,7 @@ impl MapParticlesGpu {
         let bindings: BTreeMap<usize, ([Vec<BindingManifestEntry>; 2], bool)> = known.values()
             .filter_map(|v| self.pairs[v.0].as_ref().map(|g| (v.0, (g.bindings.clone(), g.lit))))
             .collect();
-        let new_known: Vec<((String, String), (usize, ParticlePass, bool, bool))> = {
-            let (unique, _) = late_unique(&effects, base, &known)?;
-            unique
-                .into_iter()
-                .enumerate()
-                .map(|(i, rec)| {
-                    (
-                        pair_key(rec),
-                        (base + i, particle_pass(rec), rec.billboard(), rec.files.contains_key("vertex-colors.d12")),
-                    )
-                })
-                .collect()
-        };
+        let new_known = new_pairs(&effects, base, &known)?;
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let (pairs, of_record) = late_pairs_until(&effects, repo, base, &known, &cancel)?;
         let jobs: Vec<((String, usize), usize)> = of_record.into_iter().collect();
@@ -2993,6 +3022,12 @@ impl MapParticlesGpu {
         // The last effects sent before the thread ended, then one summary line.
         if let Some(mut s) = d.stream.take() {
             absorb_chunks(&mut self.pairs, &mut self.records, self.lit.is_some(), self.soft.is_some(), s.take()); // clientsorc (late stream)
+            for (k, v) in d.late.take().and_then(|l| Arc::into_inner(l)?.into_inner()).into_iter().flatten() {
+                if self.pairs.get(v.0).is_some_and(|p| p.is_some()) {
+                    self.known.entry(k).or_insert(v);
+                }
+            }
+            s.settle_rest(out.is_err());
             match out {
                 Ok((_, _, images, ms, shared)) => {
                     self.absorb(shared);

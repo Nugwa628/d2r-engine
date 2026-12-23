@@ -409,7 +409,7 @@ pub(crate) fn release_local(skill: u32, born: u64, anchor: [f32; 3], trace_cast:
         refused("invalid_anchor");
         return None;
     }
-    if cast::bound_effect(&visual.plan.program).is_none() {
+    if !cast::effect_available(&visual.plan.program) {
         super::war_cry_trace::event(trace_cast, format_args!("release_refused reason=unbound_program program={}", visual.plan.program));
         return None;
     }
@@ -469,7 +469,7 @@ fn release_leap_dust(born: u64, anchor: [f32; 3], trace_cast: u64) -> Option<Loc
         return Some(release);
     }
     let Some((layer, life_s)) = DUST.lock().ok().and_then(|dust| dust.clone()) else { refused("missing_dust"); return Some(release) };
-    if cast::bound_effect(&layer.program).is_none() {
+    if !cast::effect_available(&layer.program) {
         super::war_cry_trace::event(trace_cast, format_args!("release_refused reason=unbound_program program={}", layer.program));
         return Some(release);
     }
@@ -499,7 +499,7 @@ pub fn release_other(skill: u32, born: u64, anchor: [f32; 3]) -> bool {
             return false;
         }
         let Some((layer, life_s)) = DUST.lock().ok().and_then(|dust| dust.clone()) else { return false };
-        if cast::bound_effect(&layer.program).is_none() {
+        if !cast::effect_available(&layer.program) {
             return false;
         }
         let unit = EffectUnit {
@@ -524,7 +524,7 @@ pub fn release_other(skill: u32, born: u64, anchor: [f32; 3]) -> bool {
     };
     let Some(visual) = visual else { return false };
     let Some(distances) = visual.local_distances.as_ref() else { return false };
-    if cast::bound_effect(&visual.plan.program).is_none() {
+    if !cast::effect_available(&visual.plan.program) {
         return false;
     }
     let plan = &visual.plan;

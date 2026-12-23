@@ -227,6 +227,27 @@ fn admit<T>(key: &str, bound: Result<T>) -> Result<Option<T>> {
     }
 }
 impl NativeEffect {
+    /// The placeholder of an effect whose program is still being bound: no layer, no record.
+    pub(super) fn pending() -> Self {
+        Self {
+            program: Arc::new(EffectProgram::empty()),
+            plans: Vec::new(),
+            configs: Vec::new(),
+            ribbons: Vec::new(),
+            ribbon_uv: Vec::new(),
+            effect: Arc::new(ParticleEffect { key: String::new(), bundle: PathBuf::new(), duration: 0.0, bounds: [0.0; 6], records: Vec::new(), geometry: Vec::new(), textures: Vec::new(), atlas_tiles: Vec::new(), direct_pvm: None }),
+            animated_mesh: None,
+            #[cfg(feature = "map-viewer")]
+            hammer_body112: None,
+            #[cfg(feature = "map-viewer")]
+            standard_bodies: None,
+            direct_pvm: true,
+            selfid: false,
+            pack_plans: Vec::new(),
+            light_renderers: Vec::new(),
+            static_light_range: 0.0,
+        }
+    }
     pub fn has_view_aligned_ribbon(&self) -> bool {
         self.ribbons.iter().any(|mode| *mode == Some(0))
     }
@@ -1054,7 +1075,7 @@ impl NativeSet {
             // A program the cast state bound from this same effect (same
             // `Arc<ParticleEffect>`, same installed bytes through GameFiles) is shared, not bound a second time on the
             // open thread (192 cast programs, about 2.7 s in the user's int log). D2R_NATIVE_SHARE=0: bound again.
-            if let Some(n) = share().then(|| super::cast::bound_effect(k)).flatten().filter(|n| Arc::ptr_eq(&n.effect, e)) {
+            if let Some(n) = share().then(|| super::cast::shared_effect(k)).flatten().filter(|n| Arc::ptr_eq(&n.effect, e)) {
                 shared += 1;
                 effects.insert(k.clone(), n);
                 continue;
@@ -1115,7 +1136,7 @@ impl NativeSet {
             return;
         }
         let bound = if let Some(n) = share()
-            .then(|| super::cast::bound_effect(key))
+            .then(|| super::cast::shared_effect(key))
             .flatten()
             .filter(|n| Arc::ptr_eq(&n.effect, &effect))
         {
