@@ -2644,8 +2644,7 @@ impl KindActors {
         crate::preskin::preskin(&jobs)
     }
 
-    /// The palettes `cow` rewrites for its next pose and belt space for them. None for a CPU-skinned unit and for a
-    /// corpse the ragdoll poses.
+    /// The palettes `cow` rewrites for its next pose and their belt space; None if CPU-skinned or ragdoll-posed.
     fn palettes_ahead(&self, cow: &Cow, mode: UnitMode, belt: &mut crate::upload::Belt) -> Option<crate::preskin::Ahead> {
         if cow.physics_driven || (crate::ragdoll::is_enabled() && matches!(mode, UnitMode::Death | UnitMode::Dead)) {
             return None;

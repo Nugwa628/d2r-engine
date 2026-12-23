@@ -1,12 +1,4 @@
-//! A unit's palette uploads packed off the frame thread, with the pose they come from.
-//!
-//! A moving unit rewrites its body, fur and slice-1 caster palettes every frame. The bytes depend only on the new
-//! pose, the pose written before and the unit's fixed buffer plans ([`BufferPlan`]), so the worker that poses the unit
-//! packs them too, straight into upload belt space reserved for it ([`crate::upload::Belt::reserve`]). The stage then
-//! only records the copies, at the points and in the order where it would have written the same bytes.
-//!
-//! A set is used only when the unit still holds the plans and the previous pose the job was given; otherwise, and for
-//! an unchanged pose or one that does not pack, the stage writes that set itself as before.
+//! Unit palette uploads packed by the pose worker into reserved belt space; the stage only records the copies.
 use crate::palette_pack::{BufferPlan, PREV};
 use crate::upload::{Region, Writer};
 use crate::Result;
@@ -39,8 +31,7 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// Adds `set` with its `buffers`; `previous` is the pose they hold as current (None for the body, whose previous
-    /// rows equal its current ones).
+    /// Adds `set`; `previous` is the pose its `buffers` hold (None for the body: previous rows equal current ones).
     pub fn add(&mut self, set: Set, buffers: &Arc<Vec<BufferPlan>>, previous: Option<&Skin>) {
         self.sets[set as usize] = Some(Planned { buffers: buffers.clone(), previous: previous.cloned() });
     }
@@ -100,8 +91,7 @@ impl Packed {
         self
     }
 
-    /// The writes of `set` in the order the serial writer makes them: (buffer index, buffer offset, packed bytes).
-    /// None when the set was not packed for exactly these `buffers` and `previous` pose.
+    /// The writes of `set` in serial order; None unless packed for exactly these `buffers` and `previous` pose.
     pub fn writes(&self, set: Set, buffers: &Arc<Vec<BufferPlan>>, previous: Option<&Skin>) -> Option<impl Iterator<Item = (usize, u64, Range<usize>)> + '_> {
         let mut at = self.starts[set as usize]?;
         let planned = self.plan.sets[set as usize].as_ref()?;
@@ -122,8 +112,7 @@ impl Packed {
         }))
     }
 
-    /// Records the copies of `set` to `targets` (one per buffer of the plan). False: nothing was recorded and the
-    /// caller writes the set itself.
+    /// Records the copies of `set` to `targets`, one per plan buffer; false = nothing recorded, the caller writes it.
     pub fn copy<'t>(&self, up: &mut Writer<'_>, set: Set, buffers: &Arc<Vec<BufferPlan>>, previous: Option<&Skin>, targets: impl Fn(usize) -> &'t wgpu::Buffer) -> bool {
         let (Some(region), Some(writes)) = (&self.region, self.writes(set, buffers, previous)) else { return false };
         for (i, offset, bytes) in writes {
@@ -265,8 +254,7 @@ mod tests {
         }
     }
 
-    /// A mixed crowd with spawns, deaths, held poses, a unit whose pose lacks bones and a job made stale before its
-    /// stage: every palette buffer holds the same bytes after every frame whether the workers packed it or not.
+    /// Every palette buffer holds the serial bytes after every frame of a mixed crowd with spawns, deaths and stale jobs.
     #[test]
     fn packed_ahead_crowd_uploads_the_serial_bytes() {
         let (device, queue) = device();

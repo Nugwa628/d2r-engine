@@ -76,8 +76,7 @@ pub fn post_on() -> bool {
     *ON.get_or_init(|| std::env::var("D2R_PRESKIN_POST").map_or(true, |v| v.trim() != "0"))
 }
 
-/// One posted job: caller key, the unit's kind set (shared), clip and time inside the clip, crossfade key, and the
-/// palettes to pack from the pose (None: the stage writes them).
+/// One posted job: caller key, shared kind set, clip and time in it, crossfade key, palettes to pack (None: stage writes).
 pub type OwnedJob<K> = (K, Arc<ActorSet>, &'static str, f32, Option<PoseKey>, Option<Ahead>);
 
 struct Posted<K> {

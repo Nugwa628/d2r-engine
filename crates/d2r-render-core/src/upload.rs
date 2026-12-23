@@ -53,8 +53,7 @@ impl Belt {
     pub fn new(device: &wgpu::Device) -> Self {
         Self { belt: wgpu::util::StagingBelt::new(device.clone(), CHUNK) }
     }
-    /// Belt space of `size` bytes for bytes made off the frame thread, copied later with [`Writer::copy`]. It must be
-    /// filled or dropped before the belt is finished.
+    /// Belt space to fill off the frame thread for [`Writer::copy`]; fill or drop it before the belt is finished.
     pub fn reserve(&mut self, size: u64) -> Option<Reserved> {
         let size = wgpu::BufferSize::new(size)?;
         let slice = self.belt.allocate(size, const { wgpu::BufferSize::new(wgpu::COPY_BUFFER_ALIGNMENT).unwrap() });
