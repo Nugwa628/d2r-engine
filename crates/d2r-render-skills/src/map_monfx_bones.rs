@@ -8,12 +8,12 @@
 //! The bone names per monstats kind are registered by the effect side at cast start ([`set_wanted`]);
 //! nothing is written for a kind without bones. Poses leave with their unit ([`retain`]).
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// monstats kind -> wanted bone names.
 static WANTED: Mutex<BTreeMap<String, Vec<String>>> = Mutex::new(BTreeMap::new());
 /// (monstats kind) -> resolved (bone name, skeleton index) (resolved on the first staged unit of the kind).
-static RESOLVED: Mutex<BTreeMap<String, Vec<(String, usize)>>> = Mutex::new(BTreeMap::new());
+static RESOLVED: Mutex<BTreeMap<String, Arc<[(String, usize)]>>> = Mutex::new(BTreeMap::new());
 /// (unit, bone) -> (world, stage frame).
 static POSES: Mutex<BTreeMap<(u64, String), ([f32; 16], u64)>> = Mutex::new(BTreeMap::new());
 /// (unit, bone) -> pose model matrix of the same drawn frame (orientation bones of the clip effects).
@@ -53,7 +53,7 @@ pub fn put(id: u64, monstats: &str, index: &dyn Fn(&str) -> Option<usize>, pose:
             Some(v) => v.clone(),
             None => {
                 let names = WANTED.lock().ok().and_then(|m| m.get(monstats).cloned()).unwrap_or_default();
-                let v: Vec<(String, usize)> = names.into_iter().filter_map(|n| index(&n).map(|i| (n, i))).collect();
+                let v: Arc<[(String, usize)]> = names.into_iter().filter_map(|n| index(&n).map(|i| (n, i))).collect();
                 r.insert(monstats.to_string(), v.clone());
                 v
             }
@@ -69,10 +69,10 @@ pub fn put(id: u64, monstats: &str, index: &dyn Fn(&str) -> Option<usize>, pose:
     }
     let frame = FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let (Ok(mut m), Ok(mut models)) = (POSES.lock(), MODELS.lock()) {
-        for (name, i) in resolved {
-            if let Some(b) = pose.get(i) {
+        for (name, i) in resolved.iter() {
+            if let Some(b) = pose.get(*i) {
                 m.insert((id, name.clone()), (d2r_animation::multiply(b, unit_world), frame));
-                models.insert((id, name), *b);
+                models.insert((id, name.clone()), *b);
             }
         }
     }

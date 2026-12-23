@@ -60,7 +60,8 @@ pub const DEPTH_BIAS: i32 = 64;
 
 /// Use the original previous-VP bank while SR or gameplay NR stages velocity.
 pub fn enabled() -> bool {
-    std::env::var("D2R_DLSS_SR_VELOCITY").as_deref() != Ok("0") && d2r_map::bank_template::viewer_previous_vp().is_some()
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_DLSS_SR_VELOCITY").as_deref() != Ok("0")) && d2r_map::bank_template::viewer_previous_vp().is_some()
 }
 
 thread_local! {
