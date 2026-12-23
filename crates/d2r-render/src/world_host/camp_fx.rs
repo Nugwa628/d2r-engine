@@ -1472,7 +1472,7 @@ impl CampModels {
             Ok(())
         } else if own_ring_on() {
             if self.ring.is_none() {
-                let windows = (self.worlds.len() as u32).max(1);
+                let windows = own_ring_windows(&self.worlds);
                 self.ring = Some(crate::map_terrain::BankRing::new(device, 3, windows)?);
                 println!("906 camp object models: own bank ring, {windows} windows x 3 frames (ring; D2R_CAMP_OWNRING=0 = shared model ring)");
             }
@@ -1526,6 +1526,13 @@ impl CampModels {
         }
         Ok(())
     }
+}
+/// Bank windows per frame of the camp models' own ring. With `shared_bank` the first instance of a model can stage
+/// the shared bank (one window) and every instance stages its root 0 (28 per window); without it an instance stages its
+/// whole bank (one window). One window per instance plus one per distinct model holds both cases.
+fn own_ring_windows(worlds: &[(usize, [f32; 16])]) -> u32 {
+    let models = worlds.iter().map(|w| w.0).collect::<std::collections::BTreeSet<_>>().len();
+    (worlds.len() + models).max(1) as u32
 }
 fn own_ring_on() -> bool {
     std::env::var("D2R_CAMP_OWNRING").map_or(true, |v| v != "0")
@@ -2186,6 +2193,19 @@ pub fn load_models(repo: &Path, units: &[PresetUnit]) -> Option<CampModels> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lone preset (the Staff of Kings chest of Maggot Lair level 3) needs a window for its shared bank and one for
+    /// its root; whole banks need one per instance.
+    #[test]
+    fn own_ring_holds_shared_banks_and_roots() {
+        let worlds = |models: &[usize]| models.iter().map(|&m| (m, [0f32; 16])).collect::<Vec<_>>();
+        assert_eq!(own_ring_windows(&[]), 1);
+        assert_eq!(own_ring_windows(&worlds(&[0])), 2);
+        for (case, models) in [(worlds(&[0, 1, 2]), 3), (worlds(&[0, 0, 0, 1]), 2), (worlds(&[0; 40]), 1)] {
+            let n = own_ring_windows(&case) as usize;
+            assert!(n >= models + case.len().div_ceil(28) && n >= case.len(), "{} instances: {n} windows", case.len());
+        }
+    }
 
     #[test]
     fn camp_models_fast_gate() {
