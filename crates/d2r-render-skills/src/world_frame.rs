@@ -182,6 +182,44 @@ pub struct WorldFrameTelemetry {
     pub point_lights: u32,
     pub onscreen_missing: u32,
     pub uploads_pending: u32,
+    /// Finer timings, only while the host's frame detail is on.
+    pub detail: Option<WorldFrameDetail>,
+}
+
+/// Names of [`WorldFrameDetail::phase_us`], in order.
+pub const PHASE_NAMES: [&str; 16] = ["demand", "poll", "facts_gen", "residency", "pump", "bind", "evict", "env", "stage", "enc_terrain_std", "enc_grass_refl", "enc_foliage", "enc_particles", "sub_collect", "submit", "complete"];
+
+/// Where one frame's time went (microseconds unless named otherwise).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorldFrameDetail {
+    /// Frame-thread phases ([`PHASE_NAMES`]).
+    pub phase_us: [u32; 16],
+    pub stage_terrain_us: u32,
+    pub stage_models_us: u32,
+    pub stage_hero_us: u32,
+    pub stage_camp_us: u32,
+    pub stage_monsters_us: u32,
+    /// Monsters staged, live and corpses.
+    pub monsters: u32,
+    pub monster_pose_us: u32,
+    pub monster_bank_us: u32,
+    pub monster_cold_us: u32,
+    pub monster_fur_us: u32,
+    pub enc_models_us: u32,
+    pub enc_shadow_us: u32,
+    pub enc_units_us: u32,
+    /// Particle selection can run on a worker beside the other phases.
+    pub particle_select_us: u32,
+    pub particle_update_us: u32,
+    pub particle_encode_us: u32,
+    /// GPU pass times of the newest finished GPU frame, a few frames old; None without timestamp queries.
+    pub gpu_shadow_us: Option<u32>,
+    pub gpu_standard_us: Option<u32>,
+    pub gpu_particles_us: Option<u32>,
+    pub gpu_ao_us: Option<u32>,
+    pub spot_lights: u32,
+    /// Most point lights in one screen tile; None when lights are not tiled.
+    pub max_tile_lights: Option<u32>,
 }
 
 /// One world frame: its number, whether the present callback ran, the windows drawn and those still missing.
@@ -2244,6 +2282,7 @@ mod tests {
             point_lights: 16,
             onscreen_missing: 1,
             uploads_pending: 3,
+            detail: None,
         };
         let b = a;
         assert_eq!(a, b);

@@ -46,6 +46,7 @@ pub mod overlay;
 pub mod panel_slots; // ui: side panel slot closure rules from the installed HD panel places
 pub mod pause;
 pub mod quest_log_panel;
+mod read_ahead;
 pub mod quest_speech_panel; // The Quest Log dialogue replay (questlogspeechpanelhd.json)
 pub mod quest_select; // Quest Log socket gems and the selected quest outline
 pub mod waypoints_panel; // ui: gameplay waypoint destination list (waypointspanel*hd.json)
