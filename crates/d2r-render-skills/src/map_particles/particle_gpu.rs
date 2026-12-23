@@ -456,6 +456,13 @@ pub(super) fn laps() -> String {
     format!("summed ms: sources {:.0}, callers {:.0}, cache load/prepare {:.0}, validate {:.0}", v[0], v[1], v[2], v[3])
 }
 pub(super) fn translate_pair(repo: &Path, rec: &ParticleRecord, index: usize, cache: Option<&Path>) -> TranslatedPair {
+    translate_pair_as(repo, rec, index, format!("map-particles/pair{index}"), cache)
+}
+/// The profile of a pair first used after the start: by content, so the caches hold it whatever is cast first.
+fn first_use_profile(rec: &ParticleRecord) -> String {
+    format!("map-particles/use-{}-{}", &rec.vs.2[..16], &rec.ps.2[..16])
+}
+fn translate_pair_as(repo: &Path, rec: &ParticleRecord, index: usize, profile: String, cache: Option<&Path>) -> TranslatedPair {
     let lap_start = std::time::Instant::now();
     let keep_lookup = pair_keep::particle_pairs_keep_on()
         .then(|| pair_keep::CpuPairLookup::from_record(rec, cache))
@@ -483,7 +490,6 @@ pub(super) fn translate_pair(repo: &Path, rec: &ParticleRecord, index: usize, ca
     let callers = (shader_caller(vs), shader_caller(ps));
     let lap_start = record_pair_lap(1, lap_start);
     if let (Ok(cv), Ok(cp)) = &callers {
-        let profile = format!("map-particles/pair{index}");
         let draw = d2r_shader_iridia::stage_link::DrawContract { revision: d2r_shader_iridia::stage_link::DRAW_REVISION.into(), topology: "triangle-list".into(), base_group: 0, base_binding: 127 };
         let target = crate::background_iridia::background_target();
         let cache = super::pair_cache::entry(cache, &profile, vs, ps, cv, cp, &draw, &target);
@@ -2178,10 +2184,10 @@ type LazyPairs = (BTreeMap<usize, ShaderPair>, BTreeMap<usize, pipes::Later>, BT
 fn late_pairs_lazy(effects: &BTreeMap<String, Arc<ParticleEffect>>, repo: &Path, base: usize, known: &Known) -> Result<LazyPairs> {
     let (unique, _) = late_unique(effects, base, known)?;
     let shas: Vec<(String, String)> = unique.iter().map(|rec| (rec.vs.2.clone(), rec.ps.2.clone())).collect();
-    late_pairs_from(effects, repo, base, base, known, super::castbg::take_prefetch_now(base, &shas))
+    late_pairs_from(effects, repo, base, |i, _| format!("map-particles/pair{i}"), known, super::castbg::take_prefetch_now(base, &shas))
 }
-/// [`late_pairs_lazy`] with the translations made `ahead`; pair `i` gets profile index `name + i`.
-fn late_pairs_from(effects: &BTreeMap<String, Arc<ParticleEffect>>, repo: &Path, base: usize, name: usize, known: &Known, mut ahead: BTreeMap<usize, TranslatedPair>) -> Result<LazyPairs> {
+/// [`late_pairs_lazy`] with the translations made `ahead`; `profile` names pair `i`.
+fn late_pairs_from(effects: &BTreeMap<String, Arc<ParticleEffect>>, repo: &Path, base: usize, profile: impl Fn(usize, &ParticleRecord) -> String, known: &Known, mut ahead: BTreeMap<usize, TranslatedPair>) -> Result<LazyPairs> {
     let (unique, of_record) = late_unique(effects, base, known)?;
     for ((key, r), &i) in &of_record {
         let rec = &effects[key].records[*r];
@@ -2210,8 +2216,8 @@ fn late_pairs_from(effects: &BTreeMap<String, Arc<ParticleEffect>>, repo: &Path,
                 later.insert(base + i, Box::new(move || Err(bad(e))));
             }
             None => {
-                let (repo, cache) = (repo.to_path_buf(), cache.clone());
-                later.insert(base + i, Box::new(move || late_pair(&rec, translate_pair(&repo, &rec, name + i, cache.as_deref()))));
+                let (repo, cache, profile) = (repo.to_path_buf(), cache.clone(), profile(base + i, &rec));
+                later.insert(base + i, Box::new(move || late_pair(&rec, translate_pair_as(&repo, &rec, base + i, profile, cache.as_deref()))));
             }
         }
     }

@@ -402,7 +402,9 @@ fn the_area_is_left() {
 #[test]
 #[ignore = "needs the installed game, a GPU and the shader translator"]
 fn the_act_changes() {
-    run("act", Duration::from_secs(300));
+    let log = run("act", Duration::from_secs(300));
+    let reused: Vec<u32> = log.lines().filter(|l| l.contains("906 cast stream keepdev:")).map(|l| l.split(", ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap()).collect();
+    assert!(reused.len() == 3 && reused[1..].iter().all(|&n| n > 0), "a first use threw away the cast textures kept for the next world: {reused:?}");
 }
 
 #[test]

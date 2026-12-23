@@ -6,7 +6,7 @@
 use super::super::cast::late_bind;
 use super::*;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 #[derive(Default)]
@@ -20,9 +20,6 @@ struct Lane {
     at: BTreeMap<usize, usize>,
     new: Arc<OnceLock<NewPairs>>,
 }
-
-/// Shader profile names are unique in the process; the starts number theirs from 0.
-static NAME: AtomicUsize = AtomicUsize::new(1 << 20);
 
 type Bindings = BTreeMap<usize, ([Vec<BindingManifestEntry>; 2], bool)>;
 
@@ -49,10 +46,8 @@ impl Build {
         let keep = super::super::castspawn::keep_device_on();
         let before: BTreeSet<String> = shared.images.keys().cloned().collect();
         let _share = imageshare::StartShareGuard::enter(keep);
-        let pairs = new_pairs(effects, base, &known)?;
-        let name = NAME.fetch_add(pairs.len(), Ordering::Relaxed);
-        let _ = new.set(pairs);
-        let (mut ready, mut later, of_record) = late_pairs_from(effects, &repo, base, name, &known, BTreeMap::new())?;
+        let _ = new.set(new_pairs(effects, base, &known)?);
+        let (mut ready, mut later, of_record) = late_pairs_from(effects, &repo, base, |_, rec| first_use_profile(rec), &known, BTreeMap::new())?;
         let first = late_first_use(&repo, effects, &of_record, base, later.len()).into_iter().map(|i| base + i).collect();
         let mut pool = (pipes::pipeline_threads() > 0 && !later.is_empty())
             .then(|| pipes::Pool::start(&device, compare, first, std::mem::take(&mut ready), std::mem::take(&mut later), true, pipes::pipeline_threads(), cancel.clone()));
