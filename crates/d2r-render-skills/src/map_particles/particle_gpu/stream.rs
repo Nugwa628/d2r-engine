@@ -210,21 +210,23 @@ pub(super) fn read_ahead(device: &wgpu::Device, effects: &[&Arc<ParticleEffect>]
 pub(super) type Built = (Vec<(usize, ShaderPairGpu)>, Vec<((String, usize), RecordGpu)>);
 
 /// One effect (`jobs`: its records and their pairs) under its own error scopes; also its ms in pipelines and in records.
+/// A failed effect leaves its new pairs in `spare`, for the next effect that uses them.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn build_effect(device: &wgpu::Device, queue: &wgpu::Queue, compare: wgpu::CompareFunction, key: &str, effect: &ParticleEffect, jobs: &[(usize, usize)], bind: &mut BTreeMap<usize, ([Vec<BindingManifestEntry>; 2], bool)>, mut pool: Option<&mut super::pipes::Pool>, to_build: &mut BTreeMap<usize, ShaderPair>, later: &mut BTreeMap<usize, super::pipes::Later>, shared: &mut SharedResources, ahead: &mut AheadImages, laps: &mut GpuTimings, cancel: &AtomicBool) -> (std::result::Result<Built, String>, (f64, f64)) {
+pub(super) fn build_effect(device: &wgpu::Device, queue: &wgpu::Queue, compare: wgpu::CompareFunction, key: &str, effect: &ParticleEffect, jobs: &[(usize, usize)], bind: &mut BTreeMap<usize, ([Vec<BindingManifestEntry>; 2], bool)>, mut pool: Option<&mut super::pipes::Pool>, to_build: &mut BTreeMap<usize, ShaderPair>, later: &mut BTreeMap<usize, super::pipes::Later>, spare: &mut BTreeMap<usize, ShaderPairGpu>, shared: &mut SharedResources, ahead: &mut AheadImages, laps: &mut GpuTimings, cancel: &AtomicBool) -> (std::result::Result<Built, String>, (f64, f64)) {
     let scopes = [device.push_error_scope(wgpu::ErrorFilter::Validation), device.push_error_scope(wgpu::ErrorFilter::OutOfMemory), device.push_error_scope(wgpu::ErrorFilter::Internal)];
     let mut split = (0.0f64, 0.0f64); // spawn: pipelines ms, records ms
+    let mut built = Vec::new();
     let r = (|| -> Result<_> {
         let p0 = std::time::Instant::now();
-        let mut built = Vec::new();
         for &(_, i) in jobs {
             if cancel.load(Ordering::Acquire) {
                 return Err(bad("cancelled: the particles GPU closed"));
             }
             // pipes: a worker's pair, else built here as before
-            let g = match pool.as_deref_mut() {
-                Some(pool) => pool.take(device, compare, i, laps).transpose()?,
-                None => match (to_build.remove(&i), later.remove(&i)) {
+            let g = match (spare.remove(&i), pool.as_deref_mut()) {
+                (Some(g), _) => Some(g),
+                (None, Some(pool)) => pool.take(device, compare, i, laps).transpose()?,
+                (None, None) => match (to_build.remove(&i), later.remove(&i)) {
                     (Some(p), _) => Some(pair_gpu(device, &p, compare, laps)?),
                     (None, Some(translate)) => Some(pair_gpu(device, &translate()?, compare, laps)?),
                     (None, None) => None,
@@ -246,13 +248,21 @@ pub(super) fn build_effect(device: &wgpu::Device, queue: &wgpu::Queue, compare: 
             records.push(((key.to_owned(), r), record_gpu(device, queue, effect, r, i, b, *lit, shared, ahead, laps)?));
         }
         split.1 = r0.elapsed().as_secs_f64() * 1e3;
-        Ok((built, records))
+        Ok(records)
     })();
     let errors = scopes.into_iter().rev().filter_map(|s| crate::map_terrain::pollster_block(s.pop())).map(|e| e.to_string()).collect::<Vec<_>>();
     let r = match r {
-        Err(e) => Err(format!("{e}; GPU scope cleanup={errors:?}")),
-        Ok(_) if !errors.is_empty() => Err(format!("GPU preparation errors: {errors:?}")),
-        Ok(x) => Ok(x),
+        Ok(records) if errors.is_empty() => Ok((built, records)),
+        r => {
+            built.iter().for_each(|(i, _)| _ = bind.remove(i));
+            if errors.is_empty() {
+                spare.extend(built);
+            }
+            Err(match r {
+                Err(e) => format!("{e}; GPU scope cleanup={errors:?}"),
+                Ok(_) => format!("GPU preparation errors: {errors:?}"),
+            })
+        }
     };
     (r, split)
 }
@@ -306,6 +316,7 @@ fn build(device: &wgpu::Device, queue: &wgpu::Queue, repo: &Path, effects: BTree
     });
     let mut laps = GpuTimings::default();
     let mut bind = known;
+    let mut spare = BTreeMap::new();
     let cancelled = || cancel.load(Ordering::Acquire);
     // The PNG textures of the gate's effects (own class and shared) read and decoded on up to 8
     // threads before the stream uses them one at a time (build 8: 385 files, read and decode about 1 s of a 1.7 s
@@ -324,7 +335,7 @@ fn build(device: &wgpu::Device, queue: &wgpu::Queue, repo: &Path, effects: BTree
         let Some(key) = key else { break };
         let Some(jobs) = by_key.remove(&key) else { continue };
         let (k0, b0, i0) = (std::time::Instant::now(), bytes(&shared), shared.images.len());
-        let (r, split) = build_effect(device, queue, compare, &key, &effects[&key], &jobs, &mut bind, pool.as_mut(), &mut to_build, &mut later, &mut shared, &mut ahead, &mut laps, &cancel);
+        let (r, split) = build_effect(device, queue, compare, &key, &effects[&key], &jobs, &mut bind, pool.as_mut(), &mut to_build, &mut later, &mut spare, &mut shared, &mut ahead, &mut laps, &cancel);
         let g = &mut groups[rank.get(&key).copied().unwrap_or(2)];
         let b1 = bytes(&shared);
         g.effects += 1;
