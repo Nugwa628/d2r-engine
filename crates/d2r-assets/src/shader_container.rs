@@ -180,6 +180,7 @@ impl OwnedShaderResource {
 }
 
 /// A resource's permutations compressed: equal DXBC containers once, in blocks that inflate independently.
+#[derive(Clone)]
 pub struct PackedShaderResource {
     pub symbols: Vec<Symbol>,
     /// Zlib blocks with their inflated length.
@@ -207,6 +208,9 @@ impl PackedShaderResource {
         let (mut shaders, mut permutations) = (Vec::new(), Vec::with_capacity(r.prm_header.count));
         let mut seen = std::collections::HashMap::<&[u8], u32>::new();
         for key in 0..r.prm_header.count as u32 {
+            if crate::stop::requested() {
+                return Err(bad(crate::stop::STOPPED));
+            }
             let Ok(code) = r.dxbc(key) else {
                 permutations.push(Self::INVALID);
                 continue;

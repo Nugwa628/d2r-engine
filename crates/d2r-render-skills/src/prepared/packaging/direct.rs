@@ -371,6 +371,13 @@ impl DirectSession {
     }
 
     fn pack_uber(&self) {
+        struct Done<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _done = Done(&self.packing);
         let t0 = std::time::Instant::now();
         let raw = lock(&self.uber).clone();
         if let Some(raw) = raw.filter(|u| u.is_raw()) {
@@ -384,8 +391,9 @@ impl DirectSession {
                     *lock(&self.uber) = None;
                 }
             }
+            drop(raw);
+            crate::workers::collect_current_thread();
         }
-        self.packing.store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// Release idle caches on the process-wide shared `DirectSession`, if initialized.

@@ -100,9 +100,11 @@ impl Uber {
     pub fn packed(&self) -> Result<Self> {
         let mut files = BTreeMap::new();
         for (f, r) in &self.files {
-            if let Resource::Raw(r) = r {
-                files.insert(f.clone(), Resource::Packed(PackedShaderResource::pack(r)?));
-            }
+            let packed = match r {
+                Resource::Raw(r) => PackedShaderResource::pack(r)?,
+                Resource::Packed(r) => r.clone(),
+            };
+            files.insert(f.clone(), Resource::Packed(packed));
         }
         Ok(Self { files })
     }
