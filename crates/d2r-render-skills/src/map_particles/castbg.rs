@@ -212,6 +212,25 @@ pub struct Background {
     changed: bool,
     /// early: installed by [`Self::early`] in `Scene::new`; the first frame's poll ends it.
     done: bool,
+    _unnumbered: Unnumbered,
+}
+
+/// Late loads whose builds have not numbered their pairs yet: a pair added before that voids their prefetch.
+static UNNUMBERED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct Unnumbered;
+impl Unnumbered {
+    fn new() -> Self {
+        UNNUMBERED.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for Unnumbered {
+    fn drop(&mut self) {
+        UNNUMBERED.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+pub(super) fn unnumbered() -> bool {
+    UNNUMBERED.load(Ordering::Acquire) != 0
 }
 
 /// clientload early (root 2026-11-29, item 3): a delivery already there when `Scene::new` has its particle
@@ -454,7 +473,7 @@ pub fn start_late(repo: &Path, late: bool) -> bool {
     }
     {
         let mut h = HANDOFF.lock().unwrap_or_else(|e| e.into_inner());
-        *h = Some(Background { rx, started: std::time::Instant::now(), pending: None, shown: 0, era, queued: None, pending_first: false, first_done: false, changed: false, done: false });
+        *h = Some(Background { rx, started: std::time::Instant::now(), pending: None, shown: 0, era, queued: None, pending_first: false, first_done: false, changed: false, done: false, _unnumbered: Unnumbered::new() });
     }
     true
 }
@@ -503,8 +522,7 @@ impl Background {
                 super::castspawn::mark_taken();
             }
             // first: the rest's late build starts after the own class's one ended (its pairs number after those).
-            // Any late build does: a first cast's effect may stream already, and both would number their pairs alike.
-            if (self.first_done && !gpu.late_idle()) || gpu.late_running() {
+            if self.first_done && !gpu.late_idle() {
                 return false;
             }
             let Some(d) = self.queued.take() else { return false };
@@ -763,6 +781,7 @@ pub fn retire_delivery() {
     PERCENT.store(IDLE, Ordering::Relaxed);
     FAILED.lock().unwrap_or_else(|e| e.into_inner()).take();
     super::castspawn::retire_wait();
+    super::cast::late_bind::retire();
 }
 /// Test only: forget the published numbering and stop a running prefetch.
 #[cfg(test)]

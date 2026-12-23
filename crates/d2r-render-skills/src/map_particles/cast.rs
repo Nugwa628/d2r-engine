@@ -860,9 +860,10 @@ struct LazyDirect {
         (crate::prepared::packaging::EffectSpec, crate::prepared::packaging::PackOptions, String),
     >,
     failed: Mutex<std::collections::HashMap<String, String>>,
-    /// Plans whose programs were all requested ([`late_bind::prefetch`]).
-    prefetched: Mutex<BTreeSet<u32>>,
+    /// Bound already, in this or an earlier world: the CPU programs depend on neither.
+    bound: Mutex<std::collections::HashMap<String, LateBound>>,
 }
+type LateBound = (Arc<ParticleEffect>, Arc<NativeEffect>);
 
 impl LazyDirect {
     fn has_spec(&self, program: &str) -> bool {
@@ -871,11 +872,18 @@ impl LazyDirect {
             && !self.failed.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&key)
     }
 
+    fn bound(&self, program: &str) -> Option<LateBound> {
+        self.bound.lock().unwrap_or_else(|p| p.into_inner()).get(&program.to_ascii_lowercase()).cloned()
+    }
+
     fn refusal(&self, program: &str) -> Option<String> {
         self.failed.lock().unwrap_or_else(|p| p.into_inner()).get(&program.to_ascii_lowercase()).cloned()
     }
 
-    fn bind_one(&self, program: &str) -> std::result::Result<(Arc<ParticleEffect>, Arc<NativeEffect>), String> {
+    fn bind_one(&self, program: &str) -> std::result::Result<LateBound, String> {
+        if let Some(b) = self.bound(program) {
+            return Ok(b);
+        }
         let key = program.to_ascii_lowercase();
         if let Some(err) = self.failed.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
             return Err(err.clone());
@@ -903,102 +911,16 @@ impl LazyDirect {
                     e.records.len(),
                     t0.elapsed().as_secs_f64() * 1e3
                 );
+                self.bound.lock().unwrap_or_else(|p| p.into_inner()).insert(key, (e.clone(), n.clone()));
                 Ok((e, n))
             }
+            Err(_) if d2r_assets::stop::requested() => Err(d2r_assets::stop::STOPPED.to_string()), // no verdict on the program
             Err(err) => {
                 self.failed.lock().unwrap_or_else(|p| p.into_inner()).insert(key, err.clone());
                 Err(err)
             }
         }
     }
-}
-
-static HAS_PENDING_CATALOGUE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static PENDING_CATALOGUE: Mutex<Vec<(String, Arc<ParticleEffect>)>> = Mutex::new(Vec::new());
-static HAS_PENDING_GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static PENDING_GPU: Mutex<BTreeMap<String, Arc<ParticleEffect>>> = Mutex::new(BTreeMap::new());
-static PREBOUND_CLASSES: Mutex<BTreeSet<u8>> = Mutex::new(BTreeSet::new());
-
-/// Enqueue a lazily bound `ParticleEffect` so the frame thread adds it to `ParticleStreamer::catalogue`
-/// and registers its GPU pipelines/records before the frame draws.
-pub fn enqueue_lazy_effect(key: String, effect: Arc<ParticleEffect>) {
-    PENDING_CATALOGUE.lock().unwrap_or_else(|p| p.into_inner()).push((key, effect));
-    HAS_PENDING_CATALOGUE.store(true, std::sync::atomic::Ordering::Release);
-}
-
-/// Absorb any lazily bound effects into `streamer.catalogue` and queue them for GPU registration.
-pub fn absorb_lazy_catalogue(streamer: &mut ParticleStreamer) {
-    if !HAS_PENDING_CATALOGUE.load(std::sync::atomic::Ordering::Acquire) {
-        return;
-    }
-    let items: Vec<(String, Arc<ParticleEffect>)> = {
-        let mut q = PENDING_CATALOGUE.lock().unwrap_or_else(|p| p.into_inner());
-        HAS_PENDING_CATALOGUE.store(false, std::sync::atomic::Ordering::Release);
-        std::mem::take(&mut *q)
-    };
-    if items.is_empty() {
-        return;
-    }
-    let mut effects = streamer.catalogue.effects.clone();
-    let mut for_gpu = PENDING_GPU.lock().unwrap_or_else(|p| p.into_inner());
-    for (k, e) in items {
-        if let Some(n) = streamer.native.as_mut() {
-            n.ensure_registered(&k, e.clone());
-        }
-        effects.entry(k.clone()).or_insert_with(|| e.clone());
-        for_gpu.entry(k).or_insert(e);
-    }
-    streamer.catalogue = Arc::new(Catalogue { effects });
-    if !for_gpu.is_empty() {
-        HAS_PENDING_GPU.store(true, std::sync::atomic::Ordering::Release);
-    }
-}
-
-/// Fast atomic check for pending lazily bound effects awaiting GPU pipeline registration.
-pub fn has_lazy_gpu() -> bool {
-    HAS_PENDING_GPU.load(std::sync::atomic::Ordering::Acquire)
-}
-
-/// The pending lazily bound effects for the next `MapParticlesGpu::add_lazy`: the ones a cast waits for first.
-pub fn take_lazy_gpu() -> BTreeMap<String, Arc<ParticleEffect>> {
-    if !HAS_PENDING_GPU.load(std::sync::atomic::Ordering::Acquire) {
-        return BTreeMap::new();
-    }
-    let mut g = PENDING_GPU.lock().unwrap_or_else(|p| p.into_inner());
-    let batch = late_bind::next_batch(&mut g);
-    HAS_PENDING_GPU.store(!g.is_empty(), std::sync::atomic::Ordering::Release);
-    batch
-}
-
-/// Put back effects whose GPU build could not start.
-pub fn return_lazy_gpu(effects: BTreeMap<String, Arc<ParticleEffect>>) {
-    PENDING_GPU.lock().unwrap_or_else(|p| p.into_inner()).extend(effects);
-    HAS_PENDING_GPU.store(true, std::sync::atomic::Ordering::Release);
-}
-
-/// Prebind an active hero class's skills in the background when cast state is already
-/// initialized in lazy direct mode and that class has not been prebound yet.
-pub fn prebind_hero_class_if_loaded(class_id: u8) {
-    if !lazy_bind_on() {
-        return;
-    }
-    let lazy = {
-        let Ok(g) = STATE.lock() else { return };
-        let Some(state) = g.as_ref() else { return };
-        state.lazy.clone()
-    };
-    let Some(lazy) = lazy else { return };
-    {
-        let mut seen = PREBOUND_CLASSES.lock().unwrap_or_else(|p| p.into_inner());
-        if !seen.insert(class_id) {
-            return;
-        }
-    }
-    let _ = std::thread::Builder::new().name("cast-prebind-class".into()).spawn(move || {
-        let Ok(code) = super::particle_gpu::classpre::hero_code(&lazy.repo, class_id) else { return };
-        let own: Vec<u32> = own_class(&lazy.repo, &code).into_iter().collect();
-        prewarm_skills(&own);
-    });
 }
 
 /// Start state of the module (filled by [`extend_catalogue`]): plan or missing link per admitted skill.
@@ -1023,11 +945,24 @@ impl State {
             || self.lazy.as_ref().is_some_and(|l| l.has_spec(program))
     }
 
+    /// The bound program: this world's, or one an earlier world bound.
+    fn bound(&mut self, program: &str) -> Option<Arc<NativeEffect>> {
+        let e = match self.effects.get(program) {
+            Some(e) => e.clone(),
+            None => {
+                let (_, e) = self.lazy.as_ref()?.bound(program)?;
+                self.effects.insert(program.to_owned(), e.clone());
+                e
+            }
+        };
+        late_bind::used(self.lazy.as_ref(), program, &e);
+        Some(e)
+    }
+
     /// `program` for a new effect; a deferred one is bound on the worker, never here.
     fn ensure_effect(&mut self, program: &str) -> Result<late_bind::Bound> {
-        if let Some(e) = self.effects.get(program) {
-            late_bind::retry_gpu(program, e);
-            return Ok(late_bind::Bound::Ready(e.clone()));
+        if let Some(e) = self.bound(program) {
+            return Ok(late_bind::Bound::Ready(e));
         }
         match self.lazy.as_ref().filter(|l| l.has_spec(program)) {
             Some(lazy) => Ok(late_bind::Bound::Late(late_bind::request(lazy, program, true))),
@@ -1921,22 +1856,26 @@ pub mod planswitch;
 pub mod census;
 /// The first use of a deferred program.
 pub(crate) mod late_bind;
-pub use late_bind::prewarm_skills;
+pub use late_bind::{
+    absorb_lazy_catalogue, enqueue_lazy_effect, enqueue_lazy_effect_of, first_use_waiting, has_lazy_gpu, pause_first_use,
+    prebind_hero_class_if_loaded, prewarm_epoch, prewarm_skills, world,
+};
 
 fn install_cast_state(s: State) {
     if let Ok(mut g) = STATE.lock() {
         holy_bolt_overlay::clear();
         *g = Some(s);
+        late_bind::installed();
     }
 }
 
 /// Share prepared immutable programs; waits for a deferred one, so never on the frame thread ([`bound_now`]).
 pub fn bound_effect(key: &str) -> Option<Arc<NativeEffect>> {
     let ticket = {
-        let g = STATE.lock().ok()?;
-        let state = g.as_ref()?;
-        if let Some(e) = state.effects.get(key) {
-            return Some(e.clone());
+        let mut g = STATE.lock().ok()?;
+        let state = g.as_mut()?;
+        if let Some(e) = state.bound(key) {
+            return Some(e);
         }
         late_bind::request(state.lazy.as_ref().filter(|l| l.has_spec(key))?, key, true)
     };
@@ -1945,9 +1884,9 @@ pub fn bound_effect(key: &str) -> Option<Arc<NativeEffect>> {
 
 /// The program `key` if it is bound; a deferred one is requested and arrives in a later frame.
 pub fn bound_now(key: &str) -> Option<Arc<NativeEffect>> {
-    let g = STATE.lock().ok()?;
-    let state = g.as_ref()?;
-    let bound = state.effects.get(key).cloned();
+    let mut g = STATE.lock().ok()?;
+    let state = g.as_mut()?;
+    let bound = state.bound(key);
     if bound.is_none() && let Some(lazy) = state.lazy.as_ref().filter(|l| l.has_spec(key)) {
         late_bind::request(lazy, key, true);
     }
@@ -2653,12 +2592,9 @@ fn build_phased_direct(
     } else if lazy_direct {
         let mut eager_skills: BTreeSet<u32> = BTreeSet::new();
         {
-            let mut seen = PREBOUND_CLASSES.lock().unwrap_or_else(|p| p.into_inner());
-            seen.clear();
             if let Some(id) = super::castspawn::hero_class_raw() {
                 if let Ok(code) = super::particle_gpu::classpre::hero_code(repo, id) {
                     eager_skills.extend(own_class(repo, &code));
-                    seen.insert(id);
                 }
             }
         }
@@ -2688,7 +2624,7 @@ fn build_phased_direct(
             legacy: legacy.to_path_buf(),
             specs: job_specs,
             failed: Mutex::new(std::collections::HashMap::new()),
-            prefetched: Mutex::new(BTreeSet::new()),
+            bound: Mutex::new(std::collections::HashMap::new()),
         }));
         lap("direct binds", &mut build_timings);
         println!(
@@ -2845,7 +2781,8 @@ pub struct CastFx {
     late: Option<Box<late_bind::Late>>,
     /// Since when the first tick waits for the program or its GPU records.
     held_since: Option<f64>,
-    sent_again: bool,
+    /// Its program arrived late: it runs ahead to its place on its path, unseen.
+    catch_up: bool,
     pub report: CastReport,
 }
 
@@ -3813,8 +3750,9 @@ impl CastFx {
     }
     /// aura-turn 1212 HOOK: simulated but not drawn: an owner's hide (`report.hidden`) or the aura turn of a
     /// tagged linked overlay (`super::aura_turn::tag_hidden`).
+    /// So is an effect that still catches up with its path.
     pub fn turn_hidden(&self) -> bool {
-        self.report.hidden || super::aura_turn::tag_hidden(self.aura_tag())
+        self.report.hidden || self.catch_up || super::aura_turn::tag_hidden(self.aura_tag())
     }
     /// ground-item-glitter probe (drharro, `D2R_ITEM_GLEAM_PROBE=1` only): the instance position and, per
     /// record drawn at the last tick, (record, sample position, scale, colour at 112, live word).
@@ -3864,7 +3802,7 @@ impl CastFx {
             standard_stage_at: None, motion: None, running_for_life: unit.running_for_life,
             light: unit.light, host_ints: unit.host_ints, unit_flight: None, nova_follow: None,
             other: None, fire_cast: None, curse_area: None,
-            culled: false, needs_repack: false, active_light_range, late, held_since: None, sent_again: false,
+            culled: false, needs_repack: false, active_light_range, late, held_since: None, catch_up: false,
         })
     }
 
@@ -3946,7 +3884,7 @@ impl CastFx {
             active_light_range,
             late,
             held_since: None,
-            sent_again: false,
+            catch_up: false,
             report,
         };
         fx.then(move |fx| {
@@ -4091,6 +4029,7 @@ impl CastFx {
 
     pub(crate) fn tick_cull_eligible(&self) -> bool {
         if !self.is_persistent()
+            || self.late.is_some()
             || self.report.finished
             || self.report.ended_by_cast
             || self.unit_flight.is_some()
@@ -4219,15 +4158,17 @@ impl CastFx {
         let (last, clipped) = ticks_due(elapsed, first);
         if clipped {
             self.report.clipped_frames += 1;
-            if self.report.clipped_frames == 1 && self.report.missile.0 == 0 {
+            if !self.catch_up && self.report.clipped_frames == 1 && self.report.missile.0 == 0 {
                 println!("906 cast {} catch-up cap: more than {MAX_TICKS_PER_FRAME} ticks due in one frame, the effect runs behind the viewer clock (AUTHORED cap)", self.report.skill);
             }
             // Drop unplayed stall time beyond the catch-up cap instead of replaying
             // the backlog at 8 ticks/frame (up to 16x real-time) across subsequent visible frames.
-            if super::castspawn::clock_clamp_on() && last > 0 {
+            // An effect whose program arrived late catches up with its path instead.
+            if !self.catch_up && super::castspawn::clock_clamp_on() && last > 0 {
                 self.start = Some(now - ((last - 1) as f64 / 60.0 + f64::from(self.release_delay_s)));
             }
         }
+        self.catch_up &= clipped;
         if last <= first {
             let repack_reentry = self.needs_repack && self.frames.is_empty() && first > 0 && !self.turn_hidden();
             let ribbon_check = !repack_reentry
@@ -4514,7 +4455,7 @@ impl CastFx {
     /// is shown: (program key, bound effect, instance, draw world = translate(anchor)). None
     /// before the first step and once finished or hidden (the light goes with the missile).
     pub fn light_input(&self) -> Option<(&str, &NativeEffect, &EffectInstance, M4)> {
-        (self.light && !self.report.finished && self.report.live_ticks > 0 && !self.turn_hidden())
+        (self.light && !self.report.finished && self.report.live_ticks > 0 && !self.turn_hidden() && !late_bind::undrawable(&self.key))
             .then(|| (self.key.as_str(), &*self.effect, &self.inst, translate(self.light_anchor())))
     }
 
@@ -4622,7 +4563,7 @@ impl CastFx {
     /// This frame's instance and its drawn records.
     pub fn draw(&mut self, catalogue: &Catalogue) -> Option<Vec<(ParticleInstance, Vec<(usize, ParticleFrame)>)>> {
         let Some(effect) = catalogue.effects.get(&self.key) else {
-            self.send_again();
+            self.missing();
             return None;
         };
         let anchor_world = translate(self.anchor);
@@ -4947,7 +4888,7 @@ fn caster_layer(state: &mut State, plan: &MissilePlan, cp: &CasterPlan, scale: f
             active_light_range,
             late,
             held_since: None,
-            sent_again: false,
+            catch_up: false,
         report,
     };
     // fire_cast_2: the spiral follows, the glowing ground stays at the cast start.
@@ -9054,7 +8995,7 @@ mod shape_frame_tests {
                 active_light_range: light_range,
                 late: None,
                 held_since: None,
-                sent_again: false,
+                catch_up: false,
                 report: CastReport::default(),
             }
         };

@@ -133,8 +133,8 @@ impl RecipientDraw {
             actors.pose(scene, owner).map(|pose| Pose { overlay_height: overlay_height(owner, assets), ..pose })
         };
         let ready = |program: &str| {
-            scene.p_streamer.catalogue.effects.contains_key(program)
-                && bound_now(program).is_some()
+            // First: a deferred program reaches the catalogue only once it was asked for.
+            bound_now(program).is_some() && scene.p_streamer.catalogue.effects.contains_key(program)
         };
         let mut pending = PendingFrame::default();
         self.consumer.sync(

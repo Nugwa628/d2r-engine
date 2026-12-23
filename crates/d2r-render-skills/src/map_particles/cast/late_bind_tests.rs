@@ -9,20 +9,18 @@ struct Reset(std::sync::MutexGuard<'static, ()>);
 impl Reset {
     fn take() -> Self {
         let g = Self(ONE.lock().unwrap_or_else(|p| p.into_inner()));
-        g.clear();
+        retire();
         g
-    }
-    fn clear(&self) {
-        COMING.lock().unwrap_or_else(|p| p.into_inner()).clear();
-        COMING_N.store(0, Ordering::Release);
-        FAILED.lock().unwrap_or_else(|p| p.into_inner()).clear();
-        ANY_FAILED.store(false, Ordering::Release);
     }
 }
 impl Drop for Reset {
     fn drop(&mut self) {
-        self.clear();
+        retire();
     }
+}
+
+fn expect(program: &str, urgent: bool) {
+    owner().expect(program, urgent);
 }
 
 const VIEW: M4 = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
@@ -79,6 +77,46 @@ fn a_moving_effect_stays_on_its_path() {
 }
 
 #[test]
+fn a_moving_effect_catches_up_with_its_path_unseen() {
+    let _one = Reset::take();
+    let (ticket, mut fx) = late("late/moving", 10.);
+    fx.step_at(&VIEW, 10.0).unwrap();
+    ticket.set(bound());
+    let mut now = 10.3; // 18 ticks behind, more than one frame may run
+    fx.step_at(&VIEW, now).unwrap();
+    assert!(fx.turn_hidden(), "not where it belongs yet");
+    while fx.turn_hidden() {
+        now += 1. / 60.;
+        assert!(now < 10.4, "still {} ticks", fx.report.live_ticks);
+        fx.step_at(&VIEW, now).unwrap();
+    }
+    assert!((f64::from(fx.position[2]) - (now - 10.0) * 10.).abs() < 0.2, "{:?} at {now}", fx.position);
+}
+
+#[test]
+fn no_light_shines_before_its_effect() {
+    let _one = Reset::take();
+    let (ticket, mut fx) = late("late/light", 10.);
+    fx.light = true;
+    ticket.set(bound());
+    fx.step_at(&VIEW, 10.0).unwrap();
+    fx.step_at(&VIEW, 10.05).unwrap();
+    assert!(fx.report.live_ticks > 0 && fx.light_input().is_none(), "its records are not on the GPU");
+    gpu_failed("late/light");
+    assert!(fx.light_input().is_none(), "nor will they be");
+    settled("late/light");
+    assert!(fx.light_input().is_some());
+}
+
+#[test]
+fn an_unbound_effect_is_stepped_off_screen() {
+    let _one = Reset::take();
+    let (_ticket, mut fx) = late("late/aura", 0.);
+    (fx.range_s, fx.overlay, fx.equipment) = (f32::INFINITY, true, true);
+    assert!(!fx.tick_cull_eligible());
+}
+
+#[test]
 fn nothing_waits_for_ever() {
     let _one = Reset::take();
     let (ticket, mut fx) = late("late/stuck", 0.);
@@ -105,27 +143,35 @@ fn a_failed_gpu_build_is_tried_again_by_later_casts_only_so_often() {
     let effect = NativeEffect::pending();
     for _ in 1..GPU_TRIES {
         gpu_failed("late/gpu");
-        assert!(!coming("late/gpu"));
-        retry_gpu("late/gpu", &effect);
+        assert!(!coming("late/gpu") && undrawable("late/gpu"));
+        assert!(!has_lazy_gpu() && owner().catalogue.is_empty(), "nothing retries it by itself");
+        used(None, "late/gpu", &effect);
         assert!(coming("late/gpu"));
+        assert_eq!(std::mem::take(&mut owner().catalogue).len(), 1);
     }
     gpu_failed("late/gpu");
-    retry_gpu("late/gpu", &effect);
-    assert!(!coming("late/gpu"));
-    PENDING_CATALOGUE.lock().unwrap().retain(|(k, _)| k != "late/gpu");
+    used(None, "late/gpu", &effect);
+    assert!(!coming("late/gpu") && owner().catalogue.is_empty());
+    retire();
+    assert!(!undrawable("late/gpu"), "a new world, or device, starts afresh");
 }
 
 #[test]
-fn waiting_casts_go_to_the_gpu_first() {
+fn a_cast_never_waits_for_effects_prepared_ahead() {
     let _one = Reset::take();
-    let effect = NativeEffect::pending().effect;
-    let mut pending: BTreeMap<String, Arc<ParticleEffect>> = (0..9).map(|i| (format!("q{i}"), effect.clone())).collect();
-    pending.keys().for_each(|k| expect(k, false));
-    expect("q7", true);
-    assert_eq!(next_batch(&mut pending).keys().collect::<Vec<_>>(), ["q7"]);
-    assert_eq!(next_batch(&mut pending).len(), QUIET_BATCH);
-    assert_eq!(next_batch(&mut pending).len(), QUIET_BATCH);
-    assert!(pending.is_empty());
+    let effect = NativeEffect::pending();
+    for i in 0..9 {
+        owner().submit(format!("q{i}"), effect.effect.clone(), false);
+    }
+    let sent = std::mem::take(&mut owner().catalogue);
+    owner().gpu.extend(sent);
+    assert!(take_gpu(true).is_empty());
+    assert_eq!(take_gpu(false).keys().collect::<Vec<_>>(), ["q0"], "one at a time");
+    // Bound already, still waiting for the GPU: the real cast moves it to the other lane.
+    used(None, "q7", &effect);
+    used(None, "q3", &effect);
+    assert_eq!(take_gpu(true).keys().collect::<Vec<_>>(), ["q3", "q7"]);
+    assert_eq!(take_gpu(false).len(), 1);
 }
 
 /// A lazy table that refuses every program (its session is never opened).
@@ -135,7 +181,7 @@ fn refusing(programs: &[&str]) -> Arc<LazyDirect> {
         legacy: PathBuf::new(),
         specs: Default::default(),
         failed: Mutex::new(programs.iter().map(|p| (p.to_string(), "refused".to_string())).collect()),
-        prefetched: Mutex::new(BTreeSet::new()),
+        bound: Default::default(),
     })
 }
 
@@ -147,6 +193,76 @@ fn the_worker_answers_every_request_and_leaves_nothing_behind() {
     for t in &tickets {
         assert!(t.wait().is_err());
     }
-    assert!(!coming("late/a") && !coming("late/b") && !coming("late/c"));
-    assert!(queue().jobs.is_empty());
+    assert_eq!(first_use_waiting(), 0);
+    assert!(owner().jobs.is_empty());
+}
+
+#[test]
+fn a_retired_world_answers_its_casts_and_passes_nothing_on() {
+    let _one = Reset::take();
+    let lazy = refusing(&[]);
+    let old = world();
+    owner().running = true; // the worker is busy with another program
+    let ticket = request(&lazy, "late/queued", true);
+    enqueue_lazy_effect("late/bound".into(), NativeEffect::pending().effect);
+    owner().prefetched.insert(47);
+    retire();
+    assert!(ticket.get().is_some_and(|r| r.is_err()));
+    let g = owner();
+    assert!(g.world != old && !g.installed && !g.running);
+    assert!(g.jobs.is_empty() && g.open.is_empty() && g.entries.is_empty() && g.catalogue.is_empty() && g.gpu.is_empty() && g.prefetched.is_empty());
+}
+
+#[test]
+fn a_program_bound_after_its_world_closed_goes_nowhere() {
+    let _one = Reset::take();
+    let lazy = refusing(&[]);
+    let old = world();
+    expect("late/gone", true);
+    retire();
+    let native = NativeEffect::pending();
+    deliver(old, &lazy, "late/gone", native.effect.clone(), Arc::new(native));
+    assert_eq!(first_use_waiting(), 0);
+    assert!(shared_effect("late/gone").is_none() && owner().catalogue.is_empty());
+    assert!(!enqueue_lazy_effect_of(old, "late/gone".into(), NativeEffect::pending().effect));
+    assert!(owner().catalogue.is_empty());
+}
+
+#[test]
+fn a_program_bound_in_an_earlier_world_is_only_built_again() {
+    let _one = Reset::take();
+    let lazy = refusing(&[]);
+    let native = Arc::new(NativeEffect::pending());
+    lazy.bound.lock().unwrap().insert("late/known".into(), (native.effect.clone(), native.clone()));
+    let mut state = State { plans: BTreeMap::new(), timelines: None, effects: BTreeMap::new(), announced: BTreeSet::new(), missiles: None, lazy: Some(lazy) };
+    assert!(matches!(state.ensure_effect("late/known"), Ok(Bound::Ready(_))));
+    assert!(coming("late/known"), "not on this world's GPU yet");
+    for _ in 0..64 {
+        state.ensure_effect("late/known").unwrap();
+    }
+    assert_eq!(owner().catalogue.len(), 1, "sent once");
+}
+
+#[test]
+fn a_gpu_stream_closed_with_its_world_leaves_no_cast_waiting() {
+    let _one = Reset::take();
+    expect("late/streaming", true);
+    drop(crate::map_particles::particle_gpu::stream::Stream::of(["late/streaming".to_string()].into()));
+    assert!(!coming("late/streaming"));
+}
+
+#[test]
+fn the_classic_picture_ends_waiting_casts_and_quiet_work() {
+    let _one = Reset::take();
+    let lazy = refusing(&[]);
+    owner().running = true;
+    let quiet = request(&lazy, "late/quiet", false);
+    let (_t, fx) = late("late/cast", 0.);
+    let (_u, mut aura) = late("late/worn", 0.);
+    aura.range_s = f32::INFINITY;
+    let mut casts = [fx, aura];
+    pause_first_use(&mut casts);
+    assert!(casts[0].report.finished && !casts[1].report.finished);
+    assert!(quiet.get().is_some_and(|r| r.is_err()) && !coming("late/quiet"));
+    owner().running = false;
 }

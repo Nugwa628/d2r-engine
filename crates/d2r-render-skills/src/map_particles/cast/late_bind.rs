@@ -2,13 +2,11 @@
 use super::*;
 use std::collections::VecDeque;
 use std::sync::Condvar;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Longest wait of a standing effect for its first drawable frame (AUTHORED); a moving one keeps to its path.
 const HOLD_S: f64 = 1.0;
-/// Effects without a cast waiting for them that go to the GPU stream at once, so a cast's own effect is next soon.
-const QUIET_BATCH: usize = 4;
-/// Attempts to build an effect whose GPU build failed (a lost shader translator, for example).
+/// GPU builds of an effect in one world before it counts as refused (a lost shader translator, for example).
 const GPU_TRIES: u8 = 3;
 
 type Bind = std::result::Result<Arc<NativeEffect>, String>;
@@ -27,7 +25,7 @@ impl Ticket {
         self.out.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
     fn set(&self, r: Bind) {
-        *self.out.lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
+        self.out.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(r);
         self.done.notify_all();
     }
     pub(super) fn wait(&self) -> Bind {
@@ -61,81 +59,246 @@ struct Job {
     urgent: bool,
 }
 
-struct Queue {
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    /// Requested, not drawable yet.
+    Coming,
+    Drawable,
+    Failed,
+}
+
+struct Entry {
+    stage: Stage,
+    /// A cast waits for it.
+    urgent: bool,
+    /// Failed GPU builds in this world.
+    tries: u8,
+}
+
+/// Everything a world has on its way to a first use. [`retire`] replaces it whole when the world, or its device, goes.
+struct FirstUse {
+    /// Counts the worlds of this process: work of an earlier one is dropped where it arrives.
+    world: u64,
+    /// The cast state of this world is installed (until then [`STATE`] may be the last world's).
+    installed: bool,
     jobs: VecDeque<Job>,
     /// Queued or being bound.
-    open: Vec<(usize, Arc<Ticket>)>,
+    open: Vec<(Arc<LazyDirect>, Arc<Ticket>)>,
     running: bool,
+    entries: BTreeMap<String, Entry>,
+    /// Plans whose programs were all requested ([`prefetch`]).
+    prefetched: BTreeSet<u32>,
+    /// The hero class prepared as a whole.
+    class: Option<u8>,
+    /// Bound effects for the streamer's catalogue, then those for the GPU.
+    catalogue: Vec<(String, Arc<ParticleEffect>)>,
+    gpu: BTreeMap<String, Arc<ParticleEffect>>,
 }
 
-static QUEUE: Mutex<Queue> = Mutex::new(Queue { jobs: VecDeque::new(), open: Vec::new(), running: false });
-
-/// Programs requested and not drawable yet (`true` = a cast waits), with their count for the per-step check.
-static COMING: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
-static COMING_N: AtomicUsize = AtomicUsize::new(0);
-/// Failed GPU builds per program.
-static FAILED: Mutex<BTreeMap<String, u8>> = Mutex::new(BTreeMap::new());
-static ANY_FAILED: AtomicBool = AtomicBool::new(false);
-
-fn queue() -> std::sync::MutexGuard<'static, Queue> {
-    QUEUE.lock().unwrap_or_else(|p| p.into_inner())
-}
-
-pub(super) fn expect(program: &str, urgent: bool) {
-    let mut g = COMING.lock().unwrap_or_else(|p| p.into_inner());
-    *g.entry(program.to_owned()).or_default() |= urgent;
-    COMING_N.store(g.len(), Ordering::Release);
-}
-
-/// `program` is drawable now, or will not be: nothing waits for it any longer.
-pub(crate) fn settled(program: &str) {
-    if COMING_N.load(Ordering::Acquire) == 0 {
-        return;
+impl FirstUse {
+    const fn new(world: u64) -> Self {
+        Self {
+            world, installed: false, jobs: VecDeque::new(), open: Vec::new(), running: false, entries: BTreeMap::new(),
+            prefetched: BTreeSet::new(), class: None, catalogue: Vec::new(), gpu: BTreeMap::new(),
+        }
     }
-    let mut g = COMING.lock().unwrap_or_else(|p| p.into_inner());
-    g.remove(program);
-    COMING_N.store(g.len(), Ordering::Release);
+
+    fn expect(&mut self, program: &str, urgent: bool) {
+        let e = self.entries.entry(program.to_owned()).or_insert(Entry { stage: Stage::Drawable, urgent: false, tries: 0 });
+        e.urgent = urgent || (e.urgent && e.stage == Stage::Coming);
+        e.stage = Stage::Coming;
+        self.count();
+    }
+
+    fn count(&self) {
+        UNDRAWABLE.store(self.entries.values().filter(|e| e.stage != Stage::Drawable).count(), Ordering::Release);
+    }
+
+    fn coming(&self, program: &str) -> bool {
+        self.entries.get(program).is_some_and(|e| e.stage == Stage::Coming)
+    }
+
+    fn forget(&mut self, program: &str) {
+        self.entries.remove(program);
+        self.count();
+    }
+
+    fn submit(&mut self, program: String, effect: Arc<ParticleEffect>, urgent: bool) {
+        self.expect(&program, urgent);
+        if !self.catalogue.iter().any(|(k, _)| *k == program) {
+            self.catalogue.push((program, effect));
+        }
+    }
+
+    fn push(&mut self, job: Job) {
+        let at = if job.urgent { self.jobs.iter().take_while(|j| j.urgent).count() } else { self.jobs.len() };
+        self.jobs.insert(at, job);
+    }
+
+    /// Nothing queued is bound any longer; the tickets to answer without the lock.
+    fn give_up(&mut self) -> Vec<Arc<Ticket>> {
+        self.running = false;
+        self.jobs.clear();
+        let open: Vec<_> = std::mem::take(&mut self.open).into_iter().map(|(_, t)| t).collect();
+        for t in &open {
+            self.entries.remove(&t.program);
+        }
+        self.count();
+        open
+    }
+}
+
+static OWNER: Mutex<FirstUse> = Mutex::new(FirstUse::new(1));
+/// Programs of [`OWNER`] that cannot be drawn, for the checks on every step.
+static UNDRAWABLE: AtomicUsize = AtomicUsize::new(0);
+/// Counts the installed cast states and the retired worlds ([`prewarm_epoch`]).
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn owner() -> std::sync::MutexGuard<'static, FirstUse> {
+    OWNER.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn refuse(tickets: Vec<Arc<Ticket>>, why: &str) {
+    for t in tickets {
+        t.set(Err(why.into()));
+    }
+}
+
+/// The world closed (an act change, character select, a new device, the end): nothing of it reaches the next one.
+pub(crate) fn retire() {
+    let mut old = {
+        let mut g = owner();
+        let next = FirstUse::new(g.world + 1);
+        let old = std::mem::replace(&mut *g, next);
+        g.count();
+        old
+    };
+    EPOCH.fetch_add(1, Ordering::AcqRel);
+    refuse(old.give_up(), "its world closed");
+}
+
+/// The cast state of this world is installed.
+pub(super) fn installed() {
+    owner().installed = true;
+    EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+/// The current world, for work that ends on a thread of its own ([`enqueue_lazy_effect_of`]).
+pub fn world() -> u64 {
+    owner().world
+}
+
+/// Changes when [`prewarm_skills`] has something new to work with.
+pub fn prewarm_epoch() -> u64 {
+    EPOCH.load(Ordering::Acquire)
+}
+
+/// `program` is drawable now.
+pub(crate) fn settled(program: &str) {
+    let mut g = owner();
+    if let Some(e) = g.entries.get_mut(program) {
+        e.stage = Stage::Drawable;
+        g.count();
+    }
+}
+
+/// The build of `program` ended with its GPU: a later cast sends it again.
+pub(crate) fn dropped(program: &str) {
+    let mut g = owner();
+    if g.coming(program) {
+        g.forget(program);
+    }
+}
+
+/// Programs requested and not drawable yet.
+pub fn first_use_waiting() -> usize {
+    owner().entries.values().filter(|e| e.stage == Stage::Coming).count()
 }
 
 fn coming(program: &str) -> bool {
-    COMING_N.load(Ordering::Acquire) != 0 && COMING.lock().unwrap_or_else(|p| p.into_inner()).contains_key(program)
+    UNDRAWABLE.load(Ordering::Acquire) != 0 && owner().coming(program)
 }
 
-/// The GPU build of `program` failed; its next cast may try again.
+/// Not on the GPU: still coming, or its build failed.
+pub(super) fn undrawable(program: &str) -> bool {
+    UNDRAWABLE.load(Ordering::Acquire) != 0 && owner().entries.get(program).is_some_and(|e| e.stage != Stage::Drawable)
+}
+
+/// The GPU build of `program` failed; its next cast may try again, [`GPU_TRIES`] times in a world.
 pub(crate) fn gpu_failed(program: &str) {
-    *FAILED.lock().unwrap_or_else(|p| p.into_inner()).entry(program.to_owned()).or_default() += 1;
-    ANY_FAILED.store(true, Ordering::Release);
-    settled(program);
+    let mut g = owner();
+    let e = g.entries.entry(program.to_owned()).or_insert(Entry { stage: Stage::Failed, urgent: false, tries: 0 });
+    e.stage = Stage::Failed;
+    e.tries = e.tries.saturating_add(1);
+    g.count();
 }
 
-/// Before a cast uses the bound `effect`: send it to the GPU again when its last build failed.
-pub(super) fn retry_gpu(program: &str, effect: &NativeEffect) {
-    if !ANY_FAILED.load(Ordering::Acquire) || coming(program) {
+/// A cast uses the bound `effect`: its GPU build goes first, or starts when this world has none.
+pub(super) fn used(lazy: Option<&Arc<LazyDirect>>, program: &str, effect: &NativeEffect) {
+    let mut g = owner();
+    let submit = match g.entries.get_mut(program) {
+        Some(e) if e.stage == Stage::Coming => {
+            e.urgent = true;
+            false
+        }
+        Some(e) => e.stage == Stage::Failed && e.tries < GPU_TRIES,
+        None => lazy.is_some_and(|l| l.bound(program).is_some()),
+    };
+    if submit {
+        g.submit(program.to_owned(), effect.effect.clone(), true);
+    }
+}
+
+/// Send a bound `effect` to the catalogue and the GPU of the current world.
+pub fn enqueue_lazy_effect(key: String, effect: Arc<ParticleEffect>) {
+    owner().submit(key, effect, true);
+}
+
+/// [`enqueue_lazy_effect`] for work begun in `world`; `false` when that world closed.
+pub fn enqueue_lazy_effect_of(world: u64, key: String, effect: Arc<ParticleEffect>) -> bool {
+    let mut g = owner();
+    let current = g.world == world;
+    if current {
+        g.submit(key, effect, true);
+    }
+    current
+}
+
+/// Absorb the bound effects into `streamer.catalogue` and queue them for the GPU.
+pub fn absorb_lazy_catalogue(streamer: &mut ParticleStreamer) {
+    let items = std::mem::take(&mut owner().catalogue);
+    if items.is_empty() {
         return;
     }
-    if FAILED.lock().unwrap_or_else(|p| p.into_inner()).get(program).is_some_and(|&n| n < GPU_TRIES) {
-        expect(program, true);
-        enqueue_lazy_effect(program.to_owned(), effect.effect.clone());
+    let mut effects = streamer.catalogue.effects.clone();
+    for (k, e) in &items {
+        if let Some(n) = streamer.native.as_mut() {
+            n.ensure_registered(k, e.clone());
+        }
+        effects.entry(k.clone()).or_insert_with(|| e.clone());
     }
+    streamer.catalogue = Arc::new(Catalogue { effects });
+    owner().gpu.extend(items);
 }
 
-/// The effects for the next GPU stream: those a cast waits for, else a few of the others.
-pub(super) fn next_batch(pending: &mut BTreeMap<String, Arc<ParticleEffect>>) -> BTreeMap<String, Arc<ParticleEffect>> {
-    let coming = COMING.lock().unwrap_or_else(|p| p.into_inner());
-    let quiet = |k: &String| coming.get(k) == Some(&false);
-    let mut keys: Vec<String> = pending.keys().filter(|k| !quiet(k)).cloned().collect();
-    if keys.is_empty() {
-        keys.extend(pending.keys().take(QUIET_BATCH).cloned());
-    }
-    keys.into_iter().filter_map(|k| pending.remove_entry(&k)).collect()
+/// Whether bound effects wait for the GPU.
+pub fn has_lazy_gpu() -> bool {
+    !owner().gpu.is_empty()
+}
+
+/// The next effects for the GPU: every one a cast waits for (`urgent`), or one of the others.
+pub(crate) fn take_gpu(urgent: bool) -> BTreeMap<String, Arc<ParticleEffect>> {
+    let mut g = owner();
+    let g = &mut *g;
+    let keys: Vec<String> = g.gpu.keys().filter(|k| g.entries.get(*k).is_none_or(|e| e.urgent) == urgent).take(if urgent { usize::MAX } else { 1 }).cloned().collect();
+    keys.into_iter().filter_map(|k| g.gpu.remove_entry(&k)).collect()
 }
 
 /// Bind `program` on the worker, before the other queued ones when a cast waits for it.
 pub(super) fn request(lazy: &Arc<LazyDirect>, program: &str, urgent: bool) -> Arc<Ticket> {
-    expect(program, urgent);
-    let id = Arc::as_ptr(lazy) as usize;
-    let mut q = queue();
-    if let Some((_, t)) = q.open.iter().find(|(l, t)| *l == id && t.program == program) {
+    let mut q = owner();
+    q.expect(program, urgent);
+    if let Some((_, t)) = q.open.iter().find(|(l, t)| Arc::ptr_eq(l, lazy) && t.program == program) {
         let t = t.clone();
         if urgent && let Some(i) = q.jobs.iter().position(|j| !j.urgent && Arc::ptr_eq(&j.ticket, &t)) {
             let mut job = q.jobs.remove(i).expect("position in range");
@@ -145,34 +308,34 @@ pub(super) fn request(lazy: &Arc<LazyDirect>, program: &str, urgent: bool) -> Ar
         return t;
     }
     let ticket = Arc::new(Ticket { program: program.to_owned(), out: Mutex::new(None), done: Condvar::new() });
-    q.open.push((id, ticket.clone()));
+    q.open.push((lazy.clone(), ticket.clone()));
     q.push(Job { lazy: lazy.clone(), ticket: ticket.clone(), urgent });
     if !q.running {
-        q.running = std::thread::Builder::new().name("cast-late-bind".into()).spawn(work).is_ok();
+        let world = q.world;
+        // A job of the world: its close waits for the program being bound, and the rest is refused.
+        q.running = crate::host_jobs::Builder::new().name("cast-late-bind".into()).spawn(move || work(world)).is_ok();
         if !q.running {
-            let left = std::mem::take(&mut q.jobs);
-            q.open.clear();
+            let left = q.give_up();
             drop(q);
-            for job in left {
-                settled(&job.ticket.program);
-                job.ticket.set(Err("the bind thread did not start".into()));
-            }
+            refuse(left, "the bind thread did not start");
         }
     }
     ticket
 }
 
-impl Queue {
-    fn push(&mut self, job: Job) {
-        let at = if job.urgent { self.jobs.iter().take_while(|j| j.urgent).count() } else { self.jobs.len() };
-        self.jobs.insert(at, job);
-    }
-}
-
-fn work() {
+fn work(world: u64) {
     loop {
         let job = {
-            let mut q = queue();
+            let mut q = owner();
+            if q.world != world {
+                break;
+            }
+            if d2r_assets::stop::requested() || crate::host_jobs::closing() {
+                let left = q.give_up();
+                drop(q);
+                refuse(left, d2r_assets::stop::STOPPED);
+                break;
+            }
             let Some(job) = q.jobs.pop_front() else {
                 q.running = false;
                 break;
@@ -180,52 +343,45 @@ fn work() {
             job
         };
         let program = &job.ticket.program;
-        let r = if d2r_assets::stop::requested() {
-            Err(d2r_assets::stop::STOPPED.to_string())
-        } else if !job.urgent && !current(&job.lazy) {
-            Err("its world closed".to_string())
-        } else {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.lazy.bind_one(program)))
-                .unwrap_or_else(|_| Err(format!("{program}: the bind panicked")))
-        };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.lazy.bind_one(program)))
+            .unwrap_or_else(|_| Err(format!("{program}: the bind panicked")));
         let out = match r {
-            Ok((effect, native)) => Ok(deliver(&job.lazy, program, effect, native)),
+            Ok((effect, native)) => Ok(deliver(world, &job.lazy, program, effect, native)),
             Err(e) => {
-                settled(program);
+                let mut g = owner();
+                if g.world == world {
+                    g.forget(program);
+                }
                 Err(e)
             }
         };
-        queue().open.retain(|(_, t)| !Arc::ptr_eq(t, &job.ticket));
+        owner().open.retain(|(_, t)| !Arc::ptr_eq(t, &job.ticket));
         job.ticket.set(out);
     }
     crate::workers::collect_current_thread();
 }
 
-fn current(lazy: &Arc<LazyDirect>) -> bool {
-    STATE.lock().is_ok_and(|g| g.as_ref().and_then(|s| s.lazy.as_ref()).is_some_and(|l| Arc::ptr_eq(l, lazy)))
-}
-
-/// Into the state it was requested from (a later world binds its own), then to the catalogue and the GPU.
-fn deliver(lazy: &Arc<LazyDirect>, program: &str, effect: Arc<ParticleEffect>, native: Arc<NativeEffect>) -> Arc<NativeEffect> {
+/// Into the state it was requested from, then to the catalogue and the GPU of its world while that is open.
+fn deliver(world: u64, lazy: &Arc<LazyDirect>, program: &str, effect: Arc<ParticleEffect>, native: Arc<NativeEffect>) -> Arc<NativeEffect> {
     let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(state) = g.as_mut().filter(|s| s.lazy.as_ref().is_some_and(|l| Arc::ptr_eq(l, lazy))) {
-        if let Some(bound) = state.effects.get(program) {
-            settled(program);
-            return bound.clone();
-        }
-        state.effects.insert(program.to_owned(), native.clone());
-        enqueue_lazy_effect(program.to_owned(), effect);
-    } else {
-        settled(program);
+        state.effects.entry(program.to_owned()).or_insert_with(|| native.clone());
+    }
+    let mut o = owner();
+    if o.world == world {
+        o.submit(program.to_owned(), effect, false);
     }
     native
 }
 
-/// Queue every unbound program of `plan`, once per plan, so its impact effects are ready when the missile ends.
+/// Request every program of `plan` this world has not, once per plan, so its impact effects are ready when the missile ends.
 pub(super) fn prefetch(state: &State, key: u32, plan: &MissilePlan) {
     let Some(lazy) = state.lazy.as_ref() else { return };
-    if !lazy.prefetched.lock().unwrap_or_else(|p| p.into_inner()).insert(key) {
-        return;
+    {
+        let mut g = owner();
+        if !g.installed || !g.prefetched.insert(key) {
+            return;
+        }
     }
     let caster = plan.caster.as_ref().map(|c| c.program.clone());
     for program in plan.bindings().map(|(_, p)| p.program.clone()).chain(caster) {
@@ -244,6 +400,52 @@ pub fn prewarm_skills(skills: &[u32]) {
             prefetch(state, *skill, plan);
         }
     }
+}
+
+/// Prepare every skill of the hero's class, once per world with deferred programs.
+pub fn prebind_hero_class_if_loaded(class_id: u8) {
+    if !lazy_bind_on() || super::super::castspawn::legacy_2d() || owner().class == Some(class_id) {
+        return;
+    }
+    let Some(lazy) = STATE.lock().ok().and_then(|g| g.as_ref()?.lazy.clone()) else { return };
+    let world = {
+        let mut g = owner();
+        if !g.installed {
+            return;
+        }
+        g.class = Some(class_id);
+        g.world
+    };
+    let _ = std::thread::Builder::new().name("cast-prebind-class".into()).spawn(move || {
+        let Ok(code) = super::super::particle_gpu::classpre::hero_code(&lazy.repo, class_id) else { return };
+        let own: Vec<u32> = own_class(&lazy.repo, &code).into_iter().collect();
+        if owner().world == world {
+            prewarm_skills(&own);
+        }
+    });
+}
+
+/// The classic picture is shown and the world gets no frames: casts still waiting end here, for their moment passes
+/// unseen, and nothing more is prepared ahead. What is bound or building belongs to this world and stays.
+pub fn pause_first_use(casts: &mut [CastFx]) {
+    for fx in casts.iter_mut().filter(|fx| fx.waiting() && !fx.is_persistent()) {
+        fx.report.finished = true;
+    }
+    let quiet: Vec<_> = {
+        let mut g = owner();
+        let g = &mut *g;
+        let (keep, quiet): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut g.jobs).into_iter().partition(|j| j.urgent);
+        g.jobs = keep;
+        for j in &quiet {
+            g.entries.remove(&j.ticket.program);
+            g.open.retain(|(_, t)| !Arc::ptr_eq(t, &j.ticket));
+        }
+        g.count();
+        (g.prefetched, g.class) = (BTreeSet::new(), None);
+        quiet.into_iter().map(|j| j.ticket).collect()
+    };
+    EPOCH.fetch_add(1, Ordering::AcqRel);
+    refuse(quiet, "the classic picture is shown");
 }
 
 /// The instance of a new effect: made now, or a placeholder until its program arrives.
@@ -290,6 +492,7 @@ impl CastFx {
             for f in late.then {
                 f(self)?;
             }
+            self.catch_up = !self.stands();
         }
         if self.late.is_none() && !coming(&self.key) {
             return Ok(true);
@@ -306,11 +509,18 @@ impl CastFx {
         self.overlay || (self.unit_flight.is_none() && self.speed_at(0.0) == 0.0 && self.path(0.0).0 == self.path(0.2).0)
     }
 
-    /// The catalogue of this world lacks the bound program (it went to the world before): send it again, once.
-    pub(super) fn send_again(&mut self) {
-        if self.late.is_none() && !std::mem::replace(&mut self.sent_again, true) {
-            expect(&self.key, true);
-            enqueue_lazy_effect(self.key.clone(), self.effect.effect.clone());
+    /// Not started, for its program is on its way.
+    fn waiting(&self) -> bool {
+        self.report.live_ticks == 0 && (self.late.is_some() || coming(&self.key))
+    }
+
+    /// The catalogue lacks the bound program: send it, unless it is on its way.
+    pub(super) fn missing(&self) {
+        if self.late.is_none() {
+            let mut g = owner();
+            if g.entries.get(&self.key).is_none_or(|e| e.stage == Stage::Drawable) {
+                g.submit(self.key.clone(), self.effect.effect.clone(), true);
+            }
         }
     }
 }

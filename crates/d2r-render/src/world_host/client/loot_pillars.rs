@@ -119,9 +119,10 @@ impl Pillars {
         }
         for (key, landing) in start {
             match self.spawn(s, landing.1) {
-                Ok(id) => {
+                Ok(Some(id)) => {
                     self.live.insert(key, (landing, id));
                 }
+                Ok(None) => break, // its program is on its way; the next frame asks again
                 Err(e) => {
                     self.refused = true;
                     eprintln!("Loot pillars withheld for this scene ({PROGRAM}): {e}");
@@ -131,15 +132,18 @@ impl Pillars {
         }
     }
 
-    fn spawn(&mut self, s: &mut ParticleStreamer, anchor: [f32; 3]) -> Result<u64, String> {
+    fn spawn(&mut self, s: &mut ParticleStreamer, anchor: [f32; 3]) -> Result<Option<u64>, String> {
         let effect = match &self.effect {
             Some(e) => e.clone(),
             None => {
                 // Overlay 182 is prepared under its exact definition path. GPU
                 // records are keyed by that string, even on case-insensitive CASC.
                 let e = if s.catalogue.effects.contains_key(PROGRAM) {
-                    crate::map_particles::cast::bound_effect(PROGRAM)
-                        .ok_or("overlay 182 missing its prepared native effect")?
+                    match crate::map_particles::cast::bound_now(PROGRAM) {
+                        Some(e) => e,
+                        None if crate::map_particles::cast::effect_available(PROGRAM) => return Ok(None),
+                        None => return Err("overlay 182 missing its prepared native effect".into()),
+                    }
                 } else {
                     // Standalone CPU streams have no world preparation pass.
                     let e = bind()?;
@@ -180,7 +184,7 @@ impl Pillars {
             .map_err(|e| e.to_string())?;
         let serial = fx.serial();
         s.casts.push(fx);
-        Ok(serial)
+        Ok(Some(serial))
     }
 }
 
@@ -320,7 +324,7 @@ mod tests {
         .unwrap();
         let mut p = Pillars::default();
         let at = [12., 3., 4.];
-        let serial = p.spawn(&mut s, at).unwrap();
+        let serial = p.spawn(&mut s, at).unwrap().expect("bound here, not deferred");
         p.live.insert(7, ((1, at), serial));
         let geometry = inspect_binding(p.effect.as_ref().unwrap());
         let mut per_record = vec![0usize; geometry.len()];

@@ -27,10 +27,10 @@ pub fn enabled() -> bool {
 }
 
 /// One streamed effect: its key, then the pairs first built for it and its records (or why it failed).
-pub(super) type Chunk = (String, std::result::Result<(Vec<(usize, ShaderPairGpu)>, Vec<((String, usize), RecordGpu)>), String>);
+pub(super) type Chunk = (String, std::result::Result<Built, String>);
 
 /// The frame side of a streamed build.
-pub(super) struct Stream {
+pub(crate) struct Stream {
     rx: mpsc::Receiver<Chunk>,
     want: Arc<Mutex<Vec<String>>>,
     /// Effects not arrived yet.
@@ -45,12 +45,20 @@ pub(super) struct Stream {
     cancel: Arc<AtomicBool>,
 }
 
+#[cfg(test)]
+impl Stream {
+    /// A stream of `pending` whose builder never answers.
+    pub(crate) fn of(pending: BTreeSet<String>) -> Self {
+        Self::open(pending).0
+    }
+}
+
 impl Drop for Stream {
     fn drop(&mut self) {
         if cancel_enabled() {
             self.cancel.store(true, Ordering::Release);
         }
-        self.pending.iter().for_each(|k| super::super::cast::late_bind::settled(k));
+        self.pending.iter().for_each(|k| super::super::cast::late_bind::dropped(k));
     }
 }
 
@@ -120,6 +128,135 @@ pub(super) fn start_late(device: &wgpu::Device, queue: &wgpu::Queue, repo: &Path
     Ok((job, Stream { rx, want, pending: keys, asked: BTreeMap::new(), got: (0, 0, 0, 0), cancel }))
 }
 
+/// The textures of `effects` read and decoded side by side, for a build that uses them one at a time.
+pub(super) fn read_ahead(device: &wgpu::Device, effects: &[&Arc<ParticleEffect>], shared: &SharedResources, laps: &mut GpuTimings, cancel: &AtomicBool) -> AheadImages {
+    let mut ahead = AheadImages::new();
+    if !decode_ahead_on() {
+        return ahead;
+    }
+    let stage_start = std::time::Instant::now();
+    // loadperf direct PVM: parallel CASC read + BCn header parse for direct gate textures
+    // (deduplicated by CASC MD5 content key so identical textures at different paths read/upload once).
+    let live_on_device = if cast_ahead_skip_live_on() {
+        super::imageshare::live_keys_on(device)
+    } else {
+        std::collections::HashSet::new()
+    };
+    let mut seen_bcn: BTreeSet<(String, u8)> = BTreeSet::new();
+    let mut bcn_jobs: Vec<(String, String, super::super::DirectTexMode, u8, std::path::PathBuf)> = Vec::new();
+    for e in effects {
+        let Some(direct) = &e.direct_pvm else { continue };
+        for (r, paths) in e.textures.iter().enumerate() {
+            let Some(tpl) = direct.templates.get(r) else { continue };
+            for (slot, p) in paths.iter().enumerate() {
+                let rel = p.to_string_lossy().replace('\\', "/");
+                let mode = tpl.tex_modes[slot];
+                let tag = super::direct_tex_mode_tag(mode);
+                let dedup_id = super::direct_bcn_identity(&rel);
+                let cache_key = format!("casc-bcn:{tag}:{dedup_id}");
+                if !shared.images.contains_key(&cache_key)
+                    && !live_on_device.contains(&cache_key)
+                    && seen_bcn.insert((dedup_id.clone(), tag))
+                {
+                    bcn_jobs.push((dedup_id, rel, mode, tag, direct.legacy.clone()));
+                }
+            }
+        }
+    }
+    if !bcn_jobs.is_empty() {
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8).min(bcn_jobs.len()).max(1);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let done = std::sync::Mutex::new(std::collections::HashMap::with_capacity(bcn_jobs.len()));
+        std::thread::scope(|sc| {
+            for _ in 0..threads {
+                sc.spawn(|| loop {
+                    if d2r_assets::stop::requested() || cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((dedup_id, rel, mode, tag, legacy)) = bcn_jobs.get(i) else { break };
+                    let Ok(bytes) = d2r_assets::gamefiles::read_under(legacy, rel) else { continue };
+                    let Ok(parsed) = crate::prepared::packaging::direct::parse_particle_texture(&bytes, *mode) else { continue };
+                    done.lock().unwrap_or_else(|p| p.into_inner()).insert((dedup_id.clone(), *tag), parsed);
+                });
+            }
+        });
+        laps.ahead_bcn = done.into_inner().unwrap_or_else(|p| p.into_inner());
+        println!("906 cast stream ahead: {} of {} direct BCn gate textures read from CASC side by side in {:.0} ms ({DECODE_AHEAD_ENV}=0: on demand)", laps.ahead_bcn.len(), bcn_jobs.len(), stage_start.elapsed().as_secs_f64() * 1e3);
+    }
+    let mut seen = BTreeSet::new();
+    let paths: Vec<&std::path::PathBuf> = effects
+        .iter()
+        .filter(|e| e.direct_pvm.is_none())
+        .flat_map(|e| e.textures.iter().flatten())
+        .filter(|p| p.extension().is_none_or(|x| x != "texture") && seen.insert(p.as_os_str()) && !super::pathkey::seen(p))
+        .collect();
+    if !paths.is_empty() {
+        let known_hashes: std::collections::HashSet<String> = shared.images.keys().cloned().collect();
+        ahead = super::decode_paths_parallel(&paths, &known_hashes);
+        println!(
+            "906 cast stream ahead: {} of {} gate textures read ({} decoded, {} skipped known/dup) side by side in {:.0} ms ({DECODE_AHEAD_ENV}=0: one at a time on the stream thread)",
+            ahead.len(),
+            paths.len(),
+            ahead.decoded_len(),
+            ahead.len().saturating_sub(ahead.decoded_len()),
+            stage_start.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    ahead
+}
+
+/// What one effect's build gives: its new pairs and its records.
+pub(super) type Built = (Vec<(usize, ShaderPairGpu)>, Vec<((String, usize), RecordGpu)>);
+
+/// One effect (`jobs`: its records and their pairs) under its own error scopes; also its ms in pipelines and in records.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_effect(device: &wgpu::Device, queue: &wgpu::Queue, compare: wgpu::CompareFunction, key: &str, effect: &ParticleEffect, jobs: &[(usize, usize)], bind: &mut BTreeMap<usize, ([Vec<BindingManifestEntry>; 2], bool)>, mut pool: Option<&mut super::pipes::Pool>, to_build: &mut BTreeMap<usize, ShaderPair>, later: &mut BTreeMap<usize, super::pipes::Later>, shared: &mut SharedResources, ahead: &mut AheadImages, laps: &mut GpuTimings, cancel: &AtomicBool) -> (std::result::Result<Built, String>, (f64, f64)) {
+    let scopes = [device.push_error_scope(wgpu::ErrorFilter::Validation), device.push_error_scope(wgpu::ErrorFilter::OutOfMemory), device.push_error_scope(wgpu::ErrorFilter::Internal)];
+    let mut split = (0.0f64, 0.0f64); // spawn: pipelines ms, records ms
+    let r = (|| -> Result<_> {
+        let p0 = std::time::Instant::now();
+        let mut built = Vec::new();
+        for &(_, i) in jobs {
+            if cancel.load(Ordering::Acquire) {
+                return Err(bad("cancelled: the particles GPU closed"));
+            }
+            // pipes: a worker's pair, else built here as before
+            let g = match pool.as_deref_mut() {
+                Some(pool) => pool.take(device, compare, i, laps).transpose()?,
+                None => match (to_build.remove(&i), later.remove(&i)) {
+                    (Some(p), _) => Some(pair_gpu(device, &p, compare, laps)?),
+                    (None, Some(translate)) => Some(pair_gpu(device, &translate()?, compare, laps)?),
+                    (None, None) => None,
+                },
+            };
+            if let Some(g) = g {
+                bind.insert(i, (g.bindings.clone(), g.lit));
+                built.push((i, g));
+            }
+        }
+        split.0 = p0.elapsed().as_secs_f64() * 1e3;
+        let r0 = std::time::Instant::now();
+        let mut records = Vec::new();
+        for &(r, i) in jobs {
+            if cancel.load(Ordering::Acquire) {
+                return Err(bad("cancelled: the particles GPU closed"));
+            }
+            let (b, lit) = bind.get(&i).ok_or_else(|| bad("cast record pair absent (its effect's build failed)"))?;
+            records.push(((key.to_owned(), r), record_gpu(device, queue, effect, r, i, b, *lit, shared, ahead, laps)?));
+        }
+        split.1 = r0.elapsed().as_secs_f64() * 1e3;
+        Ok((built, records))
+    })();
+    let errors = scopes.into_iter().rev().filter_map(|s| crate::map_terrain::pollster_block(s.pop())).map(|e| e.to_string()).collect::<Vec<_>>();
+    let r = match r {
+        Err(e) => Err(format!("{e}; GPU scope cleanup={errors:?}")),
+        Ok(_) if !errors.is_empty() => Err(format!("GPU preparation errors: {errors:?}")),
+        Ok(x) => Ok(x),
+    };
+    (r, split)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build(device: &wgpu::Device, queue: &wgpu::Queue, repo: &Path, effects: BTreeMap<String, Arc<ParticleEffect>>, jobs: Vec<((String, usize), usize)>, mut to_build: BTreeMap<usize, ShaderPair>, mut later: BTreeMap<usize, super::pipes::Later>, known: BTreeMap<usize, ([Vec<BindingManifestEntry>; 2], bool)>, compare: wgpu::CompareFunction, mut shared: SharedResources, mut ahead: AheadImages, tx: mpsc::Sender<Chunk>, want: Arc<Mutex<Vec<String>>>, cancel: Arc<AtomicBool>) -> DeferredOut {
     let t = std::time::Instant::now();
@@ -174,79 +311,9 @@ fn build(device: &wgpu::Device, queue: &wgpu::Queue, repo: &Path, effects: BTree
     // threads before the stream uses them one at a time (build 8: 385 files, read and decode about 1 s of a 1.7 s
     // gate on this one thread). Paths read before in this process are found by their key and skipped here.
     let mut ahead_left = false;
-    if ahead.is_empty() && decode_ahead_on() && !gate.is_empty() {
-        let stage_start = std::time::Instant::now();
-        // loadperf direct PVM: parallel CASC read + BCn header parse for direct gate textures
-        // (deduplicated by CASC MD5 content key so identical textures at different paths read/upload once).
-        let live_on_device = if cast_ahead_skip_live_on() {
-            super::imageshare::live_keys_on(device)
-        } else {
-            std::collections::HashSet::new()
-        };
-        let mut seen_bcn: BTreeSet<(String, u8)> = BTreeSet::new();
-        let mut bcn_jobs: Vec<(String, String, super::super::DirectTexMode, u8, std::path::PathBuf)> = Vec::new();
-        for k in &gate {
-            let Some(e) = effects.get(k) else { continue };
-            let Some(direct) = &e.direct_pvm else { continue };
-            for (r, paths) in e.textures.iter().enumerate() {
-                let Some(tpl) = direct.templates.get(r) else { continue };
-                for (slot, p) in paths.iter().enumerate() {
-                    let rel = p.to_string_lossy().replace('\\', "/");
-                    let mode = tpl.tex_modes[slot];
-                    let tag = super::direct_tex_mode_tag(mode);
-                    let dedup_id = super::direct_bcn_identity(&rel);
-                    let cache_key = format!("casc-bcn:{tag}:{dedup_id}");
-                    if !shared.images.contains_key(&cache_key)
-                        && !live_on_device.contains(&cache_key)
-                        && seen_bcn.insert((dedup_id.clone(), tag))
-                    {
-                        bcn_jobs.push((dedup_id, rel, mode, tag, direct.legacy.clone()));
-                    }
-                }
-            }
-        }
-        if !bcn_jobs.is_empty() {
-            let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8).min(bcn_jobs.len()).max(1);
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let done = std::sync::Mutex::new(std::collections::HashMap::with_capacity(bcn_jobs.len()));
-            std::thread::scope(|sc| {
-                for _ in 0..threads {
-                    sc.spawn(|| loop {
-                        if d2r_assets::stop::requested() || cancel.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some((dedup_id, rel, mode, tag, legacy)) = bcn_jobs.get(i) else { break };
-                        let Ok(bytes) = d2r_assets::gamefiles::read_under(legacy, rel) else { continue };
-                        let Ok(parsed) = crate::prepared::packaging::direct::parse_particle_texture(&bytes, *mode) else { continue };
-                        done.lock().unwrap_or_else(|p| p.into_inner()).insert((dedup_id.clone(), *tag), parsed);
-                    });
-                }
-            });
-            laps.ahead_bcn = done.into_inner().unwrap_or_else(|p| p.into_inner());
-            println!("906 cast stream ahead: {} of {} direct BCn gate textures read from CASC side by side in {:.0} ms ({DECODE_AHEAD_ENV}=0: on demand)", laps.ahead_bcn.len(), bcn_jobs.len(), stage_start.elapsed().as_secs_f64() * 1e3);
-        }
-        let mut seen = BTreeSet::new();
-        let paths: Vec<&std::path::PathBuf> = gate
-            .iter()
-            .filter_map(|k| effects.get(k))
-            .filter(|e| e.direct_pvm.is_none())
-            .flat_map(|e| e.textures.iter().flatten())
-            .filter(|p| p.extension().is_none_or(|x| x != "texture") && seen.insert(p.as_os_str()) && !super::pathkey::seen(p))
-            .collect();
-        if !paths.is_empty() {
-            let known_hashes: std::collections::HashSet<String> = shared.images.keys().cloned().collect();
-            ahead = super::decode_paths_parallel(&paths, &known_hashes);
-            ahead_left = !ahead.is_empty();
-            println!(
-                "906 cast stream ahead: {} of {} gate textures read ({} decoded, {} skipped known/dup) side by side in {:.0} ms ({DECODE_AHEAD_ENV}=0: one at a time on the stream thread)",
-                ahead.len(),
-                paths.len(),
-                ahead.decoded_len(),
-                ahead.len().saturating_sub(ahead.decoded_len()),
-                stage_start.elapsed().as_secs_f64() * 1e3
-            );
-        }
+    if ahead.is_empty() && !gate.is_empty() {
+        ahead = read_ahead(device, &gate.iter().filter_map(|k| effects.get(k)).collect::<Vec<_>>(), &shared, &mut laps, &cancel);
+        ahead_left = !ahead.is_empty();
     }
     loop {
         if d2r_assets::stop::requested() || cancelled() {
@@ -257,48 +324,7 @@ fn build(device: &wgpu::Device, queue: &wgpu::Queue, repo: &Path, effects: BTree
         let Some(key) = key else { break };
         let Some(jobs) = by_key.remove(&key) else { continue };
         let (k0, b0, i0) = (std::time::Instant::now(), bytes(&shared), shared.images.len());
-        let scopes = [device.push_error_scope(wgpu::ErrorFilter::Validation), device.push_error_scope(wgpu::ErrorFilter::OutOfMemory), device.push_error_scope(wgpu::ErrorFilter::Internal)];
-        let mut split = (0.0f64, 0.0f64); // spawn: pipelines ms, records ms
-        let r = (|| -> Result<_> {
-            let p0 = std::time::Instant::now();
-            let mut built = Vec::new();
-            for &(_, i) in &jobs {
-                if cancelled() {
-                    return Err(bad("cancelled: the particles GPU closed"));
-                }
-                // pipes: a worker's pair, else built here as before
-                let g = match pool.as_mut() {
-                    Some(pool) => pool.take(device, compare, i, &mut laps).transpose()?,
-                    None => match (to_build.remove(&i), later.remove(&i)) {
-                        (Some(p), _) => Some(pair_gpu(device, &p, compare, &mut laps)?),
-                        (None, Some(translate)) => Some(pair_gpu(device, &translate()?, compare, &mut laps)?),
-                        (None, None) => None,
-                    },
-                };
-                if let Some(g) = g {
-                    bind.insert(i, (g.bindings.clone(), g.lit));
-                    built.push((i, g));
-                }
-            }
-            split.0 = p0.elapsed().as_secs_f64() * 1e3;
-            let r0 = std::time::Instant::now();
-            let mut records = Vec::new();
-            for &(r, i) in &jobs {
-                if cancelled() {
-                    return Err(bad("cancelled: the particles GPU closed"));
-                }
-                let (b, lit) = bind.get(&i).ok_or_else(|| bad("cast record pair absent (its effect's build failed)"))?;
-                records.push(((key.clone(), r), record_gpu(device, queue, &effects[&key], r, i, b, *lit, &mut shared, &mut ahead, &mut laps)?));
-            }
-            split.1 = r0.elapsed().as_secs_f64() * 1e3;
-            Ok((built, records))
-        })();
-        let errors = scopes.into_iter().rev().filter_map(|s| crate::map_terrain::pollster_block(s.pop())).map(|e| e.to_string()).collect::<Vec<_>>();
-        let r = match r {
-            Err(e) => Err(format!("{e}; GPU scope cleanup={errors:?}")),
-            Ok(_) if !errors.is_empty() => Err(format!("GPU preparation errors: {errors:?}")),
-            Ok(x) => Ok(x),
-        };
+        let (r, split) = build_effect(device, queue, compare, &key, &effects[&key], &jobs, &mut bind, pool.as_mut(), &mut to_build, &mut later, &mut shared, &mut ahead, &mut laps, &cancel);
         let g = &mut groups[rank.get(&key).copied().unwrap_or(2)];
         let b1 = bytes(&shared);
         g.effects += 1;
@@ -422,6 +448,13 @@ fn bytes(shared: &SharedResources) -> (u64, u64) {
 }
 
 impl Stream {
+    /// The frame side for a builder of `pending`, and what that builder gets.
+    pub(super) fn open(pending: BTreeSet<String>) -> (Self, mpsc::Sender<Chunk>, Arc<AtomicBool>) {
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        (Self { rx, want: Default::default(), pending, asked: BTreeMap::new(), got: (0, 0, 0, 0), cancel: cancel.clone() }, tx, cancel)
+    }
+
     /// True while `key` has not arrived (it is drawn now: it goes first; the draw is withheld, not waited for).
     pub(super) fn ask(&mut self, key: &str) -> bool {
         if !self.pending.contains(key) {
