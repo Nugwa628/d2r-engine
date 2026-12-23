@@ -477,15 +477,22 @@ fn extend_catalogue_actor_ambient_direct(cat: &mut crate::map_particles::Catalog
     );
 }
 
-/// Programs of data-derived effects whose late bind was started (bound or refused, never retried).
-static ACTOR_AMBIENT_LATE: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+/// Programs of data-derived effects whose late bind was started in this world (bound or refused, not retried in it).
+static ACTOR_AMBIENT_LATE: Mutex<(u64, std::collections::BTreeSet<String>)> = Mutex::new((0, std::collections::BTreeSet::new()));
 
 /// Bind a data-derived ambient program that is not in the catalogue yet on a worker; the streamer absorbs it
 /// (`absorb_lazy_catalogue`) on a later frame, so the unit's effect starts then.
 fn bind_actor_ambient_late(spec_row: &'static crate::map_cows::ActorAmbientFxSpec, root: &std::path::Path) {
     let key = spec_row.program.to_ascii_lowercase();
-    if !ACTOR_AMBIENT_LATE.lock().unwrap_or_else(|e| e.into_inner()).insert(key) {
-        return;
+    let world = crate::map_particles::cast::world();
+    {
+        let mut late = ACTOR_AMBIENT_LATE.lock().unwrap_or_else(|e| e.into_inner());
+        if late.0 != world {
+            *late = (world, Default::default());
+        }
+        if !late.1.insert(key) {
+            return;
+        }
     }
     let legacy = root.join(".local/extracted");
     std::thread::spawn(move || {
@@ -495,7 +502,7 @@ fn bind_actor_ambient_late(spec_row: &'static crate::map_cows::ActorAmbientFxSpe
         match bound {
             Ok(effect) => {
                 println!("906 monster actor ambient fx {} bound on first use ({} template records)", spec_row.key, effect.records.len());
-                crate::map_particles::cast::enqueue_lazy_effect(spec_row.program.to_string(), effect);
+                crate::map_particles::cast::enqueue_lazy_effect_of(world, spec_row.program.to_string(), effect);
             }
             Err(e) => println!("906 monster actor ambient fx {} WITHHELD (direct: {e})", spec_row.key),
         }

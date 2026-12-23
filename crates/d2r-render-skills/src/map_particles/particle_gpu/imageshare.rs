@@ -95,6 +95,13 @@ impl AppImages {
         *self.images.lock().map_err(|_|"app cast-image retention poisoned")?=images;
         Ok(())
     }
+    fn add(&self, device: &wgpu::Device, images: Vec<Arc<ParticleImage>>) -> Result<(), String> {
+        if self.device != *device || images.iter().any(|i| i.device != *device) {
+            return Err("foreign device in app cast-image retention".into());
+        }
+        merge(&mut *self.images.lock().map_err(|_| "app cast-image retention poisoned")?, images);
+        Ok(())
+    }
     fn replace_start(&self, device:&wgpu::Device, images:Vec<Arc<ParticleImage>>)->Result<(),String>{
         if self.device!=*device || images.iter().any(|i|i.device!=*device){return Err("foreign device in app start-image retention".into());}
         *self.start_images.lock().map_err(|_|"app start-image retention poisoned")?=images;
@@ -108,6 +115,27 @@ pub(super) fn keep(_device:&wgpu::Device, images: Vec<Arc<ParticleImage>>) {
         return;
     }
     *KEPT.lock().unwrap_or_else(|p| p.into_inner()) = images;
+}
+fn merge(kept: &mut Vec<Arc<ParticleImage>>, images: Vec<Arc<ParticleImage>>) {
+    for i in images {
+        if !kept.iter().any(|k| Arc::ptr_eq(k, &i)) {
+            kept.push(i);
+        }
+    }
+}
+/// Keeps `images` of a first use beside those of the world's late cast stream, until the next world's stream.
+pub(super) fn keep_more(device: &wgpu::Device, images: Vec<Arc<ParticleImage>>) {
+    #[cfg(feature = "map-viewer")]
+    if let Some(app) = crate::host_jobs::app_images() {
+        if let Err(e) = app.add(device, images) {
+            crate::host_jobs::record_failure(e);
+        }
+        return;
+    }
+    let mut kept = KEPT.lock().unwrap_or_else(|p| p.into_inner());
+    if kept.first().is_none_or(|k| k.device == *device) {
+        merge(&mut kept, images);
+    }
 }
 /// Retain start-particle images for the next world: on `keepdev` (the app retention) when the host
 /// has one, else here until a new device or the next world's start images replace them (as [`keep`]).

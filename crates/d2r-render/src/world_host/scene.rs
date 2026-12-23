@@ -1200,12 +1200,23 @@ pub const NPH: usize = 16;
 fn schedule_lazy_cache_release() {
     use std::sync::atomic::{AtomicU64, Ordering};
     static GEN: AtomicU64 = AtomicU64::new(0);
-    let ticket = GEN.fetch_add(1, Ordering::AcqRel) + 1;
-    let _ = std::thread::Builder::new().name("lazy-cache-trim".into()).spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(5));
-        if GEN.load(Ordering::Acquire) != ticket || d2r_assets::stop::requested() {
-            return;
+    static WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    GEN.fetch_add(1, Ordering::AcqRel);
+    if WAITS.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("lazy-cache-trim".into()).spawn(move || {
+        loop {
+            let ticket = GEN.load(Ordering::Acquire);
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            if d2r_assets::stop::requested() {
+                return;
+            }
+            if GEN.load(Ordering::Acquire) == ticket {
+                break;
+            }
         }
+        WAITS.store(false, Ordering::Release);
         let pairs = crate::map_particles::pair_cache::release_memory();
         let actor = crate::actor_prepare_cache::release_memory();
         let direct = crate::prepared::packaging::direct::DirectSession::release_shared_idle();
@@ -1223,6 +1234,9 @@ fn schedule_lazy_cache_release() {
             crate::workers::trim_abandoned_and_purge();
         }
     });
+    if spawned.is_err() {
+        WAITS.store(false, Ordering::Release);
+    }
 }
 
 pub fn particles_select(p_streamer: &mut mp::ParticleStreamer, mut st: mp::ParticleFrameStats, env: &envm::MapEnvironment, root: &Path, f: &AuthoredFrame, now: f64, unit_at: Option<[f32; 3]>) -> (Vec<mp::ParticleDraw>, mp::ParticleFrameStats) {
@@ -1275,15 +1289,8 @@ pub fn particles_cpu(
         }
         None => particles_select(p_streamer, sync_stats.clone(), env, root, f, now, unit_at),
     };
-    if mp::cast::has_lazy_gpu() && p_gpu.late_idle() {
-        let newly = mp::cast::take_lazy_gpu();
-        if !newly.is_empty() {
-            if let Err(e) = p_gpu.add_immediate(device, queue, root, newly, &f.projection) {
-                eprintln!("map_particles: lazy GPU registration skipped ({e})");
-            } else {
-                schedule_lazy_cache_release();
-            }
-        }
+    if p_gpu.start_first_use(device, queue, root, &f.projection) {
+        schedule_lazy_cache_release();
     }
     let trace_start = Instant::now();
     if p_gpu.lit() {
@@ -3044,6 +3051,7 @@ impl Scene {
     }
 
     pub fn pause_for_legacy_2d(&mut self) -> usize {
+        mp::cast::pause_first_use(&mut self.p_streamer.casts);
         pause_uploads_for_legacy_2d(&mut self.uploads, &mut self.upload_started, &mut self.upload_progress_at)
     }
 
