@@ -213,6 +213,11 @@ pub fn push_frozen_death(unit: u64, monstats: &str, world: [f32; 3]) {
     }
 }
 
+/// Whether a frozen death waits for [`take_shatters`].
+pub(crate) fn pending() -> bool {
+    DEATHS.lock().is_ok_and(|q| !q.is_empty())
+}
+
 /// The missiles of the deaths noted since the last call: the icebreak class of the monster's Height, then the smoke.
 pub fn take_shatters() -> Vec<Shatter> {
     let deaths = match DEATHS.lock() {

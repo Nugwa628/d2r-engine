@@ -1920,7 +1920,12 @@ impl ParticleStreamer {
         if !self.casts.is_empty()
             || self.instances.range(cast::CAST_SERIAL_BASE..cast::CAST_SERIAL_BASE << 1).next().is_some()
             || crate::map_monster_missile::pending()
-            || crate::classfx::throw::pending()
+            || crate::classfx::throw::pending() // A queued potion throw
+            // Queued launches and impacts only the select drains: nothing else has to be alive for them.
+            || crate::classfx::double_throw::model_launches_pending()
+            || castapi::trap::monster_model_launches_pending()
+            || castapi::state::shatter::pending()
+            || castapi::amazon::pending_impacts()
             || crate::classfx::rabies_ticker_pending()
             || crate::classfx::war_cry_presentation::pending()
             || crate::classfx::ring_presentation::pending()

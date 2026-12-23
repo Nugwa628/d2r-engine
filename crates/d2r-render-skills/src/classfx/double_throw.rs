@@ -101,6 +101,11 @@ pub(crate) fn queue_travel(sound: &str, after_cast_s: f32) {
     }
 }
 
+/// Whether a model missile launch waits for [`take_model_launches`].
+pub(crate) fn model_launches_pending() -> bool {
+    MODEL_LAUNCHES.lock().is_ok_and(|q| !q.is_empty())
+}
+
 /// The thrown model missiles spawned since the last call.
 pub(crate) fn take_model_launches() -> Vec<ModelLaunch> {
     MODEL_LAUNCHES.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()

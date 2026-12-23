@@ -592,6 +592,44 @@ mod tests {
         ModelRow { missile: "raven1".into(), entity: "arrow".into(), model, position, orientation, scale, root_override, do_not_inherit_rotation: dnir, vel: 0, range: 0 }
     }
 
+    /// A normal bow shot spawns no cast effect, so its arrow wakes an idle streamer by itself, moves on every frame
+    /// and leaves the streamer idle again.
+    #[test]
+    fn a_lone_arrow_flies_without_any_other_effect() {
+        use crate::classfx::double_throw::{model_launches_pending, push_model_launch};
+        use crate::map_particles::{Catalogue, ParticleFrameStats, ParticleStreamer};
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clock = super::super::druid_state::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let name = "loneflighttest";
+        let test_row = ModelRow { missile: name.into(), model: name.into(), ..row() };
+        ROWS.lock().unwrap().get_or_insert_with(BTreeMap::new).insert(name.into(), test_row);
+        let mut s = ParticleStreamer::new(Arc::new(Catalogue { effects: BTreeMap::new() }), BTreeMap::new()).unwrap();
+        let id = glam::Mat4::IDENTITY.to_cols_array();
+        let mut frame = || {
+            s.select(0.0, &id, &id, &mut ParticleFrameStats::default());
+            assert!(s.casts.is_empty(), "no cast effect is alive");
+            worlds().iter().find(|(model, _)| model == name).map(|(_, w)| w[12])
+        };
+        // The cast clock is shared, so the flight is aged instead.
+        let age = |by: f64| {
+            for f in STATE.lock().unwrap().as_mut().unwrap().flights.iter_mut().filter(|f| f.row.missile == name) {
+                f.born -= by;
+            }
+        };
+        assert_eq!(frame(), None);
+        for _ in 0..3 {
+            assert!(push_model_launch(name, [0.0; 3], [1.0, 0.0, 0.0], 10.0, 60.0, 0.0));
+            let start = frame().expect("drawn on the frame of its launch");
+            assert!(!model_launches_pending(), "the queue is drained");
+            age(5.0);
+            let later = frame().expect("still flying");
+            assert!(later - start > 45.0, "10 world/s for 5 s: {start} -> {later}");
+            age(100.0);
+            assert_eq!(frame(), None, "ended, not frozen in the air");
+            assert!(!has_pending_or_active(), "the streamer may idle again");
+        }
+    }
+
     #[test]
     fn arrow_entity_is_a_model_missile() {
         let r = row();

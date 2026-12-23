@@ -281,6 +281,11 @@ pub fn push_monster_projectile(m: MonsterProjectile) {
     }
 }
 
+/// Whether a monster's model missile waits for [`take_monster_model_launches`].
+pub(crate) fn monster_model_launches_pending() -> bool {
+    !MONSTER_MODEL_LAUNCHES.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
 pub fn take_monster_model_launches() -> Vec<MonsterModelLaunch> {
     std::mem::take(&mut *MONSTER_MODEL_LAUNCHES.lock().unwrap_or_else(|e| e.into_inner()))
 }
