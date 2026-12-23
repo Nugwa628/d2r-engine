@@ -3,7 +3,7 @@
 //! belongs to this unit. Registering the parent as a kind would also affect
 //! ordinary monsters. The connected client already handles MonSounds.Init.
 
-use super::{EXT_CLIPS, EXT_PREFIX, KindClips, MissilePlan, Read};
+use super::{CLIPS, EXT_PREFIX, KindClips, MissilePlan, Read};
 use crate::map_external_units::{ExternalUnit, ExternalUnits, external_key};
 use crate::map_particles::cast::json_of;
 use crate::map_units::UnitMode;
@@ -194,18 +194,18 @@ pub(super) fn append_plans(read: Read<'_>, first: u32, plans: &mut Vec<(u32, Res
                         crate::map_monfx_bones::add_wanted_bone(arrival.monster, &event.bone);
                     }
                 }
-                EXT_CLIPS
+                CLIPS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(arrival.monster.to_owned(), clips);
+                    .insert_external(arrival.monster, clips);
                 plan
             })
             .map_err(|e| format!("{} arrival: {e}", arrival.monster));
         if plan.is_err() {
-            EXT_CLIPS
+            CLIPS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(arrival.monster);
+                .remove_external(arrival.monster);
         }
         plans.push((key, plan));
     }

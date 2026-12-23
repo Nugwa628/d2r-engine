@@ -19,7 +19,7 @@
 //! Monster effects lack an approval fixture and remain unapproved. The ShamanFire (160) and
 //! shafire1 references index source data only.
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
@@ -336,8 +336,6 @@ pub fn external_on() -> bool {
 pub fn is_clip_key(key: u32) -> bool {
     (CLIP_KEY_BASE..CLIP_KEY_BASE + 0x400).contains(&key)
 }
-/// The clips of [`EXTERNAL_CLIP_KINDS`] (external units only).
-static EXT_CLIPS: Mutex<BTreeMap<String, KindClips>> = Mutex::new(BTreeMap::new());
 /// monsters.json (lower-case monstats id -> HD dir), read with the plans.
 static HD_DIRS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 /// External monstats whose kind bones were added (once each).
@@ -436,8 +434,52 @@ pub struct ObjFxEvent {
 }
 /// clip -> (object-effect events, clip duration).
 pub type KindObjFxClips = BTreeMap<String, (Vec<ObjFxEvent>, f32)>;
-/// monstats -> its clips with effects.
-static CLIPS: Mutex<BTreeMap<String, KindClips>> = Mutex::new(BTreeMap::new());
+/// kind-map key -> its clips with effects.
+type ClipKinds = BTreeMap<String, KindClips>;
+static CLIPS: Mutex<ClipStore> = Mutex::new(ClipStore::new());
+
+/// The clips of every installed kind and the kind map built from them; every change drops the built map.
+struct ClipStore {
+    /// monstats -> its clips.
+    own: ClipKinds,
+    /// The clips of [`EXTERNAL_CLIP_KINDS`] (external units only).
+    external: ClipKinds,
+    /// [`Self::frame_kinds`]'s last result and its `external` argument.
+    built: Option<(bool, Arc<ClipKinds>)>,
+}
+
+impl ClipStore {
+    const fn new() -> Self {
+        Self { own: BTreeMap::new(), external: BTreeMap::new(), built: None }
+    }
+    fn insert(&mut self, monstats: &str, clips: KindClips) {
+        self.built = None;
+        self.own.insert(monstats.to_string(), clips);
+    }
+    fn insert_external(&mut self, monstats: &str, clips: KindClips) {
+        self.built = None;
+        self.external.insert(monstats.to_string(), clips);
+    }
+    fn remove_external(&mut self, monstats: &str) {
+        self.built = None;
+        self.external.remove(monstats);
+    }
+    /// The own kinds and, with `external`, the external-only kinds under [`EXT_PREFIX`].
+    fn frame_kinds(&mut self, external: bool) -> Arc<ClipKinds> {
+        if let Some((e, kinds)) = &self.built
+            && *e == external
+        {
+            return kinds.clone();
+        }
+        let mut kinds = self.own.clone();
+        if external {
+            kinds.extend(self.external.iter().map(|(k, c)| (format!("{EXT_PREFIX}{k}"), c.clone())));
+        }
+        let kinds = Arc::new(kinds);
+        self.built = Some((external, kinds.clone()));
+        kinds
+    }
+}
 /// monstats -> its clips with `SpawnObjectEffect` events (e.g. Mephisto `death` on `special2` / `attack2` on `special1`).
 static OBJFX_CLIPS: Mutex<BTreeMap<String, KindObjFxClips>> = Mutex::new(BTreeMap::new());
 /// Last drawn `(clip, seconds)` per unit for `SpawnObjectEffect` crossing checks.
@@ -693,14 +735,14 @@ pub fn clip_plans(read: Read, print: bool) -> Vec<(u32, std::result::Result<Miss
         }
         if ext {
             // External units add the bones to their own monstats at first sight.
-            if let Ok(mut g) = EXT_CLIPS.lock() {
-                g.insert(monstats.to_string(), clips);
+            if let Ok(mut g) = CLIPS.lock() {
+                g.insert_external(monstats, clips);
             }
             continue;
         }
         crate::map_monfx_bones::set_wanted(monstats, bones);
         if let Ok(mut g) = CLIPS.lock() {
-            g.insert(monstats.to_string(), clips);
+            g.insert(monstats, clips);
         }
     }
     // ancients-fx 1211: the object kinds after the monster kinds (their plan keys follow; shared programs once).
@@ -743,7 +785,7 @@ pub fn clip_plans(read: Read, print: bool) -> Vec<(u32, std::result::Result<Miss
             crate::map_monfx_bones::set_wanted(kind, bones);
             crate::map_monfx_bones::set_object_kind(definition, kind);
             if let Ok(mut g) = CLIPS.lock() {
-                g.insert(kind.to_string(), clips);
+                g.insert(kind, clips);
             }
         }
     }
@@ -1198,13 +1240,7 @@ pub fn clip_fx_frame(s: &mut super::super::ParticleStreamer, root: &std::path::P
             }
         }
     }
-    let Ok(mut kinds) = CLIPS.lock().map(|g| g.clone()) else { return };
-    // The external-only kinds under their prefix (external units only).
-    if external_on() {
-        if let Ok(g) = EXT_CLIPS.lock() {
-            kinds.extend(g.iter().map(|(k, c)| (format!("{EXT_PREFIX}{k}"), c.clone())));
-        }
-    }
+    let Ok(kinds) = CLIPS.lock().map(|mut g| g.frame_kinds(external_on())) else { return };
     if kinds.is_empty() {
         return;
     }
@@ -1408,10 +1444,11 @@ fn external_clips_from_store(
 /// (its own clip kind, else its external-only kind); None when the kind has no effects in that clip.
 pub fn played_events(monstats: &str, clip: &str) -> Option<(String, usize)> {
     let count = |c: &KindClips| c.get(clip).map(|(evs, dur)| evs.iter().filter(|e| e.time < dur - 1e-4).count()).filter(|n| *n > 0);
-    if let Some(n) = CLIPS.lock().ok()?.get(monstats).and_then(count) {
+    let store = CLIPS.lock().ok()?;
+    if let Some(n) = store.own.get(monstats).and_then(count) {
         return Some((monstats.to_string(), n));
     }
-    let n = EXT_CLIPS.lock().ok()?.get(monstats).and_then(count)?;
+    let n = store.external.get(monstats).and_then(count)?;
     Some((format!("{EXT_PREFIX}{monstats}"), n))
 }
 
@@ -1432,6 +1469,29 @@ mod tests {
     fn read_game(rel: &str) -> std::result::Result<Vec<u8>, String> {
         let root = std::env::var("D2R_ROOT").map(std::path::PathBuf::from).unwrap_or_else(|_| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."));
         d2r_assets::gamefiles::require().read_io(rel).map_err(|e| format!("{rel}: {e}"))
+    }
+
+    /// The frame's kind map is shared until a kind is added, replaced or removed, then holds that change.
+    #[test]
+    fn the_frame_kind_map_is_rebuilt_only_after_a_change() {
+        let kind = |clip: &str| KindClips::from([(clip.to_string(), (Vec::new(), 1.0))]);
+        let mut store = ClipStore::new();
+        store.insert("fallen1", kind("death"));
+        store.insert_external("andariel", kind("death"));
+        let first = store.frame_kinds(true);
+        assert_eq!(first.keys().collect::<Vec<_>>(), ["external:andariel", "fallen1"]);
+        assert!(Arc::ptr_eq(&first, &store.frame_kinds(true)), "no copy without a change");
+        store.insert("fallen1", kind("attack1"));
+        let replaced = store.frame_kinds(true);
+        assert!(replaced["fallen1"].contains_key("attack1") && !replaced["fallen1"].contains_key("death"), "same count, new clips");
+        assert!(first["fallen1"].contains_key("death"), "a frame keeps the map it took");
+        store.insert_external("andariel", kind("attack1"));
+        assert!(store.frame_kinds(true)["external:andariel"].contains_key("attack1"));
+        store.remove_external("andariel");
+        assert!(!store.frame_kinds(true).contains_key("external:andariel"));
+        store.insert_external("andariel", kind("death"));
+        assert_eq!(store.frame_kinds(false).keys().collect::<Vec<_>>(), ["fallen1"], "the external switch");
+        assert_eq!(store.frame_kinds(true).len(), 2);
     }
 
     /// The Fallen Shaman's attack2 flash (t 0.033) is crossed
@@ -1715,7 +1775,7 @@ mod tests {
         }
         let plans = clip_plans(&read_game, true);
         let ok: Vec<&MissilePlan> = plans.iter().filter_map(|(_, p)| p.as_ref().ok()).collect();
-        let g = CLIPS.lock().unwrap();
+        let g = &CLIPS.lock().unwrap().own;
         for (kind, stem, glow, glow_bone) in [
             ("object:curly", "curly", "ancientbarb2/vfx_ancientbarb2_glowon_.particles", "spine_01"),
             ("object:larry", "larry", "ancientbarb1/vfx_ancientbarb_glowon.particles", "spine_01"),
@@ -1752,7 +1812,7 @@ mod tests {
         let plans = clip_plans(&read_game, false);
         let ok: Vec<&MissilePlan> = plans.iter().filter_map(|(_, p)| p.as_ref().ok()).collect();
         assert_eq!(ok.len(), plans.len(), "{:?}", plans.iter().filter_map(|(_, p)| p.as_ref().err()).collect::<Vec<_>>());
-        let g = CLIPS.lock().unwrap();
+        let g = &CLIPS.lock().unwrap().own;
         let cast = &g["fallenshaman1"]["attack2"].0;
         assert!(cast.iter().any(|e| e.program.ends_with("vfx_fallenshaman1_attack1_cast.particles") && e.bone == "L_weapon_attach" && e.attach && (e.time - 0.0333).abs() < 1e-3), "{cast:?}");
         let rise = &g["fallen1"]["skill1"].0;
