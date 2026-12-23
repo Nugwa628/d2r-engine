@@ -4372,11 +4372,7 @@ impl CastFx {
             super::castapi::casteronly::tele_overlay_bit_on(),
         );
         let max_pool_w = if allow_parallel && crate::workers::steal_on() {
-            std::thread::available_parallelism()
-                .map_or(1, |n| n.get())
-                .saturating_sub(1)
-                .clamp(1, STEP_WORKERS)
-                .min(crate::workers::capacity() + 1)
+            crate::workers::cores().saturating_sub(1).clamp(1, STEP_WORKERS).min(crate::workers::capacity() + 1)
         } else {
             1
         };
@@ -6208,7 +6204,7 @@ fn step_all(casts: &mut [CastFx], catalogue: &Catalogue, view: &M4, projection: 
 }
 
 fn step_primary(casts: &mut [CastFx], catalogue: &Catalogue, view: &M4, projection: &M4, now: f64) -> Vec<Option<CastDrawn>> {
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, STEP_WORKERS);
+    let workers = crate::workers::cores().saturating_sub(1).clamp(1, STEP_WORKERS);
     // Heavy casts that can fan out their own tick run first only while total live casts cannot saturate the worker pool.
     let total_live = casts.iter().filter(|f| !f.report.finished && f.secondary_of.is_none() && !f.culled).count();
     let fan: Vec<bool> = casts
@@ -7193,7 +7189,7 @@ mod tests {
         }
         let serial_ms = t0.elapsed().as_secs_f64() * 1e3;
         let worst = per_tick.iter().cloned().fold(0.0, f64::max);
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, STEP_WORKERS);
+        let workers = crate::workers::cores().saturating_sub(1).clamp(1, STEP_WORKERS);
         let mut par: Vec<EffectInstance> = (0..64).map(|i| new(root_word_policy(&p.program, i))).collect();
         let t1 = std::time::Instant::now();
         for k in 0..ticks {

@@ -40,7 +40,7 @@ pub fn orb_par() -> bool {
 }
 
 fn participants(items: usize) -> usize {
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, PAR_MAX);
+    let cores = crate::workers::cores().saturating_sub(1).clamp(1, PAR_MAX);
     cores.min(crate::workers::capacity() + 1).min(items)
 }
 

@@ -1223,7 +1223,7 @@ impl NativeSet {
     }
     /// Advances sorted `(serial, target_frame)` pairs, optionally marking skipped sims culled.
     pub(crate) fn advance_sorted(&mut self, targets: &[(u64, usize)], mark_skipped_culled: bool) {
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, ADVANCE_WORKERS);
+        let workers = crate::workers::cores().saturating_sub(1).clamp(1, ADVANCE_WORKERS);
         let (catch_up, eye, view) = (self.cfg.catch_up, self.eye, self.view);
         let steal_on = crate::workers::steal_on();
         let evolve_par_on = d2r_particles::pvm::pvm_evolve_par_on();
@@ -1438,7 +1438,7 @@ impl NativeSet {
         let errors = std::sync::Mutex::new(adv_errors);
         let mut panicked = false;
         if small_raw.len() >= 4 {
-            let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, ADVANCE_WORKERS);
+            let workers = crate::workers::cores().saturating_sub(1).clamp(1, ADVANCE_WORKERS);
             let n = workers.min(crate::workers::capacity() + 1).min(small_raw.len());
             if n >= 2 {
                 let mut small_raw = small_raw;
@@ -2200,7 +2200,7 @@ mod tests {
         assert_eq!(serial.iter().map(|r| r.0).collect::<Vec<_>>(), (1..=n).collect::<Vec<_>>());
         assert_eq!(parallel.iter().map(|r| (r.0, r.1)).collect::<Vec<_>>(), serial.iter().map(|r| (r.0, r.1)).collect::<Vec<_>>());
         assert!(serial.iter().all(|r| r.2.is_none()), "the serial set does not pre-package");
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, ADVANCE_WORKERS);
+        let workers = crate::workers::cores().saturating_sub(1).clamp(1, ADVANCE_WORKERS);
         if crate::workers::steal_on() && workers.min(crate::workers::capacity() + 1) >= 2 {
             assert!(parallel.iter().all(|r| r.2 == Some(0)), "every instance is packaged (no records) by the parallel path");
         } else {

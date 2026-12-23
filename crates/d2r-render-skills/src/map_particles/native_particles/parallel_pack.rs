@@ -88,7 +88,7 @@ impl NativeEffect {
         let chunks = n.div_ceil(CHUNK);
         let chunk_slots: Vec<OnceLock<Result<Vec<(usize, usize, ParticleFrame)>>>> = (0..chunks).map(|_| OnceLock::new()).collect();
         let next = AtomicUsize::new(0);
-        let workers = std::thread::available_parallelism().map_or(1, |x| x.get()).saturating_sub(1).clamp(1, WORKERS);
+        let workers = crate::workers::cores().saturating_sub(1).clamp(1, WORKERS);
         let k = workers.min(crate::workers::capacity() + 1).min(chunks).max(1);
         let run = crate::workers::steal(k, &|| loop {
             let ch = next.fetch_add(1, Ordering::Relaxed);
@@ -170,7 +170,7 @@ impl NativeEffect {
         let slots: Vec<OnceLock<Result<ParticleFrame>>> = (0..n).map(|_| OnceLock::new()).collect();
         let next = AtomicUsize::new(0);
         let chunks = n.div_ceil(CHUNK);
-        let workers = std::thread::available_parallelism().map_or(1, |x| x.get()).saturating_sub(1).clamp(1, WORKERS);
+        let workers = crate::workers::cores().saturating_sub(1).clamp(1, WORKERS);
         let k = workers.min(crate::workers::capacity() + 1).min(chunks).max(1);
         let r = crate::workers::steal(k, &|| loop {
             let ch = next.fetch_add(1, Ordering::Relaxed);

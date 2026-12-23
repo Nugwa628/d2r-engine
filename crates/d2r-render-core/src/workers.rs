@@ -125,8 +125,14 @@ pub fn collect_all_and_trim() {
     d2r_assets::mem_hooks::trim_abandoned_and_purge();
 }
 
+/// The logical processors, asked once: on Linux `available_parallelism` reads the cgroup quota files on every call.
+pub fn cores() -> usize {
+    static CORES: OnceLock<usize> = OnceLock::new();
+    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
 fn pool() -> &'static Pool {
-    POOL.get_or_init(|| make_pool(std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, POOL_THREADS), "perf worker"))
+    POOL.get_or_init(|| make_pool(cores().saturating_sub(1).clamp(1, POOL_THREADS), "perf worker"))
 }
 
 /// cast-stability 1212: most threads of the stage pool ([`steal_stage`]). AUTHORED.
@@ -137,7 +143,7 @@ pub const STAGE_THREADS: usize = 3;
 /// one pool, whichever batch came second ran all its items inline (hold h1, Sorceress 1080p: the Hydra
 /// preskin on the pool moved `units_hydra` from 13.5 to 4.9 ms but `cast_step` from 1.7 to 7.1 ms).
 fn stage_pool() -> &'static Pool {
-    STAGE_POOL.get_or_init(|| make_pool(std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, STAGE_THREADS), "stage worker"))
+    STAGE_POOL.get_or_init(|| make_pool(cores().saturating_sub(1).clamp(1, STAGE_THREADS), "stage worker"))
 }
 
 /// Pool threads available to one [`steal_stage`] batch (the caller adds one more share).
@@ -429,6 +435,14 @@ impl Drop for Posted {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cores_is_the_processor_count_and_does_not_change() {
+        let asked = std::thread::available_parallelism().map_or(1, |n| n.get());
+        assert_eq!(cores(), asked);
+        assert_eq!(cores(), cores());
+    }
+
     #[test]
     fn particle_workers_remain_available_before_pose_ticket_join() {
         if capacity() == 0 {
