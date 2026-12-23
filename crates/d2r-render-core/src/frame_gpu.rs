@@ -76,6 +76,19 @@ pub fn split_on() -> bool {
 }
 pub const PASSES: usize = 18;
 const QUERIES: u32 = 2 * PASSES as u32;
+
+/// Query order of the passes: the live ones first, so a live-only frame resolves just that prefix.
+const QUERY_PASSES: [usize; PASSES] = [0, 2, 9, 4, 1, 3, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17];
+
+/// The begin query of `pass` within a frame's slot (its end query follows).
+fn query_of(pass: usize) -> u32 {
+    2 * QUERY_PASSES.iter().position(|&p| p == pass).unwrap_or(0) as u32
+}
+
+/// Passes timed this run: every pass for the CSV, else the live reader's four.
+fn timed_passes() -> &'static [usize] {
+    if trace::csv_enabled() { &QUERY_PASSES } else { &QUERY_PASSES[..trace::GPU_LIVE_PASSES.len()] }
+}
 /// Frames in flight.
 const RING: usize = 4;
 /// Resolve stride per slot (QUERY_RESOLVE_BUFFER_ALIGNMENT; 36 stamps = 288 bytes fit).
@@ -151,7 +164,10 @@ pub fn begin_frame(device: &wgpu::Device, queue: &wgpu::Queue, frame: u64) {
     let Some(st) = g.as_mut() else { return };
     let period = st.period;
     for s in st.slots.iter_mut().filter(|s| s.busy && s.ready.load(Ordering::Acquire)) {
-        let stamps: Option<Vec<u64>> = s.readback.slice(..).get_mapped_range().ok().map(|v| v.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect());
+        let stamps: Option<Vec<u64>> = s.readback.slice(..).get_mapped_range().ok().map(|v| {
+            let raw: Vec<u64> = v.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+            (0..PASSES).flat_map(|p| { let q = query_of(p) as usize; [raw[q], raw[q + 1]] }).collect()
+        });
         s.readback.unmap();
         s.ready.store(false, Ordering::Release);
         s.busy = false;
@@ -169,22 +185,23 @@ pub fn begin_frame(device: &wgpu::Device, queue: &wgpu::Queue, frame: u64) {
     }
 }
 
-fn mark(enc: &mut wgpu::CommandEncoder, st: &mut State, k: usize, q: u32) {
+fn mark(enc: &mut wgpu::CommandEncoder, st: &mut State, k: usize, pass: usize, end: bool) {
+    let q = query_of(pass) + end as u32;
     drop(enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some("1142 pass timestamp"),
         timestamp_writes: Some(wgpu::ComputePassTimestampWrites { query_set: &st.set, beginning_of_pass_write_index: None, end_of_pass_write_index: Some(k as u32 * QUERIES + q) }),
     }));
-    st.slots[k].written |= 1u64 << q;
+    st.slots[k].written |= 1u64 << (2 * pass + end as usize);
 }
 
 fn stamp(enc: &mut wgpu::CommandEncoder, pass: Pass, end: bool) {
     let Ok(mut g) = STATE.lock() else { return };
     let Some(st) = g.as_mut() else { return };
     let Some(k) = st.cur else { return };
-    if pass as usize >= NESTED_FROM && !split_on() {
+    if (pass as usize >= NESTED_FROM && !split_on()) || !timed_passes().contains(&(pass as usize)) {
         return;
     }
-    mark(enc, st, k, 2 * pass as u32 + end as u32);
+    mark(enc, st, k, pass as usize, end);
 }
 
 /// Timestamp before `pass` (record into the same encoder as the matching `end`).
@@ -207,13 +224,19 @@ pub fn resolve(enc: &mut wgpu::CommandEncoder) {
     let Some(st) = g.as_mut() else { return };
     let Some(k) = st.cur.take() else { return };
     let written = st.slots[k].written;
-    for q in (0..QUERIES).filter(|q| written & (1u64 << q) == 0) {
-        mark(enc, st, k, q);
+    let timed = timed_passes();
+    for &pass in timed {
+        for end in [false, true] {
+            if written & (1u64 << (2 * pass + end as usize)) == 0 {
+                mark(enc, st, k, pass, end);
+            }
+        }
     }
     st.slots[k].written = written;
     let base = k as u32 * QUERIES;
-    enc.resolve_query_set(&st.set, base..base + QUERIES, &st.resolve, STRIDE * k as u64);
-    enc.copy_buffer_to_buffer(&st.resolve, STRIDE * k as u64, &st.slots[k].readback, 0, BYTES);
+    let count = 2 * timed.len() as u32;
+    enc.resolve_query_set(&st.set, base..base + count, &st.resolve, STRIDE * k as u64);
+    enc.copy_buffer_to_buffer(&st.resolve, STRIDE * k as u64, &st.slots[k].readback, 0, u64::from(count) * 8);
     st.slots[k].busy = true;
     st.resolved = Some(k);
 }
@@ -242,6 +265,10 @@ mod tests {
         assert_eq!(trace::GPU_NESTED_FROM, NESTED_FROM);
         assert!(QUERIES <= 64, "written mask is a u64");
         assert!(BYTES <= STRIDE && STRIDE % wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT == 0);
+        let mut order = QUERY_PASSES;
+        order.sort_unstable();
+        assert_eq!(order, std::array::from_fn(|i| i), "every pass has one query pair");
+        assert_eq!(QUERY_PASSES[..4], trace::GPU_LIVE_PASSES);
     }
     #[test]
     fn ran_mask_needs_both_marks() {

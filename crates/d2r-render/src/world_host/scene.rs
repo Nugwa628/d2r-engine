@@ -5364,7 +5364,7 @@ impl Scene {
             .collect();
         self.vine_death_ahead.request(&self.args.root, standard_body_instances.iter().map(|&(set, _, _)| set));
         // Frame-thread wall time. The first stage can upload and bind, later poses can bind too.
-        let trace = crate::frame_trace::enabled();
+        let trace = crate::frame_trace::csv_enabled();
         let cached = self.standard_bodies.len();
         for (path, _, _) in &standard_body_instances {
             if !self.standard_bodies.iter().any(|(p, _)| p == path) {

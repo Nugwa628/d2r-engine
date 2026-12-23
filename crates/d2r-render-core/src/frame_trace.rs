@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// What a slot counts (ns slots are wall nanoseconds on the calling thread).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,6 +274,13 @@ const NAMES: [&str; SLOTS] = [
 const IS_NS: [bool; SLOTS] = [false, true, false, false, true, false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, false, false, false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, true, true, true, true, true, true, true, true, true, true, false, false, true, true, true, true, true, true, true, false, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, true, true, true, true, true, true, true, true, false];
 
 static ACC: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+/// Set by a host that reads the last closed frame itself (the client's performance log), with or without a CSV.
+static LIVE: AtomicBool = AtomicBool::new(false);
+static LAST: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+/// The passes read back in live mode, in the order of [`take_gpu_live`]: shadow, standard, particles, ambient occlusion.
+pub const GPU_LIVE_PASSES: [usize; 4] = [0, 2, 9, 4];
+/// Latest finished GPU frame of [`GPU_LIVE_PASSES`] as ns + 1 (0: none since the last take).
+static GPU_LIVE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Frames closed by `end_frame` (producers use it to tell a new frame from a repeated call).
 static FRAME: AtomicU64 = AtomicU64::new(0);
 static OUT: OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = OnceLock::new();
@@ -426,6 +433,14 @@ pub fn push_gpu(frame: u64, stamps: &[u64], ran: u32, period_ns: f32) {
         return;
     }
     let (ms, sum, span) = decode_gpu(stamps, ran, period_ns);
+    if live() {
+        for (slot, pass) in GPU_LIVE.iter().zip(GPU_LIVE_PASSES) {
+            slot.store(ms[pass].map_or(0, |v| (v * 1e6) as u64 + 1), Ordering::Relaxed);
+        }
+    }
+    if !csv_enabled() {
+        return;
+    }
     let mut row = format!("{frame}");
     for m in ms {
         match m {
@@ -469,8 +484,42 @@ fn out() -> &'static Option<Mutex<std::io::BufWriter<std::fs::File>>> {
 
 /// True when `D2R_FRAME_TRACE` names a writable CSV.
 #[inline]
-pub fn enabled() -> bool {
+pub fn csv_enabled() -> bool {
     out().is_some()
+}
+
+/// True while counters are collected: for the CSV or for a live reader.
+#[inline]
+pub fn enabled() -> bool {
+    live() || csv_enabled()
+}
+
+/// True while a live reader is attached ([`set_live`]).
+#[inline]
+pub fn live() -> bool {
+    LIVE.load(Ordering::Relaxed)
+}
+
+/// Turns live collection on or off; turning it on drops what an earlier collection left behind.
+pub fn set_live(on: bool) {
+    if on == live() {
+        return;
+    }
+    if on && !csv_enabled() {
+        ACC.iter().chain(&LAST).for_each(|a| a.store(0, Ordering::Relaxed));
+        GPU_LIVE.iter().for_each(|a| a.store(0, Ordering::Relaxed));
+    }
+    LIVE.store(on, Ordering::Relaxed);
+}
+
+/// The value of `slot` in the last frame closed while live (ns slots in ns).
+pub fn last(slot: Slot) -> u64 {
+    LAST[slot as usize].load(Ordering::Relaxed)
+}
+
+/// GPU ns of [`GPU_LIVE_PASSES`] from the newest GPU frame finished since the last call. GPU results lag a few frames.
+pub fn take_gpu_live() -> [Option<u64>; 4] {
+    std::array::from_fn(|i| GPU_LIVE[i].swap(0, Ordering::Relaxed).checked_sub(1))
 }
 
 #[inline]
@@ -515,9 +564,19 @@ fn slot_cells(values: impl Iterator<Item = u64>) -> String {
     cells
 }
 
-/// Writes the slots accumulated since the previous call as the row of `frame` and resets them.
+/// Closes `frame`: resets the slots, keeping them for [`last`] while live and writing a CSV row when the file is on.
 pub fn end_frame(frame: u64) {
-    let Some(w) = out() else { return };
+    if !enabled() {
+        return;
+    }
+    let values: [u64; SLOTS] = std::array::from_fn(|i| ACC[i].swap(0, Ordering::Relaxed));
+    if live() {
+        LAST.iter().zip(values).for_each(|(last, v)| last.store(v, Ordering::Relaxed));
+    }
+    let Some(w) = out() else {
+        FRAME.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
     // The frame thread is the one that closes the frames (its spans count as frame-thread spans).
     d2r_assets::hitch::mark_frame_thread();
     let interval = {
@@ -546,7 +605,7 @@ pub fn end_frame(frame: u64) {
         }
     }
     let mut row = format!("{frame}");
-    row.push_str(&slot_cells(ACC.iter().map(|a| a.swap(0, Ordering::Relaxed))));
+    row.push_str(&slot_cells(values.into_iter()));
     let gpu = GPU_DONE.lock().ok().and_then(|mut q| q.pop_front()).unwrap_or_else(gpu_empty);
     row.push(',');
     row.push_str(&gpu);
@@ -598,6 +657,28 @@ mod tests {
         assert_eq!(row[Slot::ParticleGpuDraws as usize], "3");
         assert_eq!(row[Slot::BankNs as usize], "2.5000");
         assert_eq!(row.len(), NAMES.len(), "one cell per header column");
+    }
+    #[test]
+    fn live_capture_keeps_the_last_frame_and_stays_empty_when_off() {
+        if csv_enabled() {
+            return;
+        }
+        add(Slot::CowUnits, 5);
+        end_frame(1);
+        assert_eq!(last(Slot::CowUnits), 0, "off: nothing is collected");
+        set_live(true);
+        add(Slot::CowUnits, 7);
+        add(Slot::CowPoseNs, 1_500);
+        end_frame(2);
+        assert_eq!((last(Slot::CowUnits), last(Slot::CowPoseNs)), (7, 1_500));
+        end_frame(3);
+        assert_eq!(last(Slot::CowUnits), 0, "each frame starts from zero");
+        let mut stamps = vec![0u64; 2 * GPU_PASSES.len()];
+        (stamps[0], stamps[1], stamps[18], stamps[19]) = (100, 300, 400, 900);
+        push_gpu(3, &stamps, 1 | 1 << 9, 1000.0);
+        assert_eq!(take_gpu_live(), [Some(200_000), None, Some(500_000), None]);
+        assert_eq!(take_gpu_live(), [None; 4], "a result is read once");
+        set_live(false);
     }
     #[test]
     fn gpu_columns_line_up() {

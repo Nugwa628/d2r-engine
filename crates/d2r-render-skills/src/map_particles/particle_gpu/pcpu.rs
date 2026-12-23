@@ -463,7 +463,7 @@ struct Times {
 /// Every 240 frames per mode while the frame trace or the A/B runs: one console line of medians.
 fn log(on: bool, t: Times) {
     static ACC: std::sync::Mutex<[Vec<Times>; 2]> = std::sync::Mutex::new([Vec::new(), Vec::new()]);
-    if !crate::frame_trace::enabled() {
+    if !crate::frame_trace::csv_enabled() {
         return;
     }
     let mut g = ACC.lock().unwrap_or_else(|p| p.into_inner());

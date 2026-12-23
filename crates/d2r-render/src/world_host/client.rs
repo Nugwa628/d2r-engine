@@ -48,7 +48,7 @@ use crate::standard_rock_component::AuthoredFrame;
 use crate::world_frame::{presented_bodies, PeerOverheadPixels};
 use crate::world_frame::{
     ExternalBodyFrame,
-    ClickEndpoint, MonsterInstall, Present, UnitFeed, UnitStage, WorldFrame, WorldFrameHost, WorldFrameTelemetry, WorldKind, WorldOpenOptions, WorldUnitCommand, WorldUnits,
+    ClickEndpoint, MonsterInstall, Present, UnitFeed, UnitStage, WorldFrame, WorldFrameHost, WorldFrameDetail, WorldFrameTelemetry, WorldKind, WorldOpenOptions, WorldUnitCommand, WorldUnits,
 };
 
 /// The local player's avatar and presented casts (`cast` notes).
@@ -402,7 +402,46 @@ fn count_to_u32_saturating(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-fn telemetry_from_frame_stats(st: &scene::FrameStats, point_lights: usize) -> WorldFrameTelemetry {
+const _: () = assert!(scene::NPH == crate::world_frame::PHASE_NAMES.len());
+
+/// Turns [`WorldFrameTelemetry::detail`] on or off; off costs one relaxed load per counter.
+pub fn set_frame_detail(on: bool) {
+    crate::frame_trace::set_live(on);
+}
+
+fn frame_detail(st: &scene::FrameStats, spot_lights: usize, max_tile_lights: Option<u32>) -> WorldFrameDetail {
+    use crate::frame_trace::{Slot, last};
+    let us = |slot| u32::try_from(last(slot).saturating_add(500) / 1000).unwrap_or(u32::MAX);
+    let [gpu_shadow_us, gpu_standard_us, gpu_particles_us, gpu_ao_us] =
+        crate::frame_trace::take_gpu_live().map(|ns| ns.map(|ns| u32::try_from(ns / 1000).unwrap_or(u32::MAX)));
+    WorldFrameDetail {
+        phase_us: st.phases.map(ms_to_us_saturating),
+        stage_terrain_us: us(Slot::StageTerrainNs),
+        stage_models_us: us(Slot::StageModelsNs),
+        stage_hero_us: us(Slot::StageActorNs),
+        stage_camp_us: us(Slot::UnitsCampNs),
+        stage_monsters_us: us(Slot::UnitsCowsNs),
+        monsters: u32::try_from(last(Slot::CowUnits)).unwrap_or(u32::MAX),
+        monster_pose_us: us(Slot::CowPoseNs),
+        monster_bank_us: us(Slot::CowBankNs),
+        monster_cold_us: us(Slot::CowColdNs),
+        monster_fur_us: us(Slot::CowFurNs),
+        enc_models_us: us(Slot::EncModelsNs),
+        enc_shadow_us: us(Slot::EncShadowNs),
+        enc_units_us: us(Slot::EncUnitsNs),
+        particle_select_us: us(Slot::ParticleSelectNs),
+        particle_update_us: us(Slot::ParticleGpuUpdateNs),
+        particle_encode_us: us(Slot::ParticleEncodeNs),
+        gpu_shadow_us,
+        gpu_standard_us,
+        gpu_particles_us,
+        gpu_ao_us,
+        spot_lights: count_to_u32_saturating(spot_lights),
+        max_tile_lights,
+    }
+}
+
+fn telemetry_from_frame_stats(st: &scene::FrameStats, point_lights: usize, detail: Option<WorldFrameDetail>) -> WorldFrameTelemetry {
     WorldFrameTelemetry {
         t_stream_us: ms_to_us_saturating(st.t_stream_ms),
         t_stage_us: ms_to_us_saturating(st.t_stage_ms),
@@ -415,6 +454,7 @@ fn telemetry_from_frame_stats(st: &scene::FrameStats, point_lights: usize) -> Wo
         point_lights: count_to_u32_saturating(point_lights),
         onscreen_missing: count_to_u32_saturating(st.onscreen_missing),
         uploads_pending: count_to_u32_saturating(st.uploads_pending),
+        detail,
     }
 }
 
@@ -2430,7 +2470,11 @@ impl WorldFrameHost for WorldScene {
             self.cold_caches_released = true;
             Self::release_cold_caches();
         }
-        let telemetry = telemetry_from_frame_stats(&st, self.scene.light_sources.points.len());
+        let detail = crate::frame_trace::live().then(|| {
+            let lights = &self.scene.light_sources;
+            frame_detail(&st, lights.active_spots().len() + lights.world_casters.len(), self.scene.light_tiles.as_ref().map(|t| t.max_points))
+        });
+        let telemetry = telemetry_from_frame_stats(&st, self.scene.light_sources.points.len(), detail);
         Ok(WorldFrame { frame: self.frame, settlement_sample, harrogath_scene, presented, visible: st.visible, missing: st.missing, telemetry })
     }
 
@@ -3963,7 +4007,7 @@ mod generic_avatar_cast_tests {
             uploads_pending: 8,
             ..scene::FrameStats::default()
         };
-        let t = telemetry_from_frame_stats(&stats, 19);
+        let t = telemetry_from_frame_stats(&stats, 19, None);
         assert_eq!(
             t,
             WorldFrameTelemetry {
@@ -3978,6 +4022,7 @@ mod generic_avatar_cast_tests {
                 point_lights: 19,
                 onscreen_missing: 2,
                 uploads_pending: 8,
+                detail: None,
             }
         );
 
@@ -3990,7 +4035,7 @@ mod generic_avatar_cast_tests {
             model_draws: usize::MAX,
             ..scene::FrameStats::default()
         };
-        let t_extreme = telemetry_from_frame_stats(&extreme, usize::MAX);
+        let t_extreme = telemetry_from_frame_stats(&extreme, usize::MAX, None);
         assert_eq!(t_extreme.t_stream_us, 0);
         assert_eq!(t_extreme.t_stage_us, 0);
         assert_eq!(t_extreme.t_encode_us, u32::MAX);
