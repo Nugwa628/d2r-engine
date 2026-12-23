@@ -467,8 +467,8 @@ pub struct Assets {
     raw_sheets: RefCell<HashMap<String, Option<Arc<Sheet>>>>,
     /// Cached resolved lower HUD layout + sheets (`D2R_UI_HUD_CACHE=0` off).
     pub(crate) lower_hud: RefCell<Option<Arc<crate::playtest_hud::LowerHudCache>>>,
-    /// Sheets read and decoded by the prefetch helper, moved into `sheets` at their first use.
-    prefetched: Arc<Mutex<HashMap<String, Arc<Sheet>>>>,
+    /// The prefetch helpers' sheets; a finished one moves into `sheets` at its first use.
+    prefetched: Arc<Mutex<Prefetched>>,
     pub strings: HashMap<String, String>,
     /// One parsed font per [`Face`] (`FontArc` shares its bytes: every [`crate::text::Fonts`] clones the handle).
     fonts: Vec<FontArc>,
@@ -480,6 +480,25 @@ pub struct Assets {
 }
 
 pub type SheetRef = Arc<Sheet>;
+
+#[derive(Default)]
+struct Prefetched {
+    done: HashMap<String, SheetRef>,
+    /// Keys a helper has taken and not delivered; false once it could not read one.
+    reading: HashMap<String, bool>,
+}
+
+/// What [`Assets::sheet_ready`] knows about a sheet without reading it.
+#[derive(Debug, Clone)]
+pub enum SheetState {
+    Ready(SheetRef),
+    /// A prefetch helper is on it.
+    Reading,
+    /// Read before and missing or unreadable.
+    Absent,
+    /// Nothing has asked for it.
+    Unread,
+}
 
 /// Font faces of the layouts: every `fontFace` value of the installed layouts and profiles (SOURCE scan of
 /// `data/global/ui/layouts/**`, frozen host 3.3.93847: BlizzardGlobal 69 uses in 36 files, Formal 76 in 18,
@@ -843,7 +862,7 @@ impl Assets {
             }
             return s.clone();
         }
-        if let Some(s) = self.prefetched.lock().unwrap_or_else(|e| e.into_inner()).remove(&key) {
+        if let Some(s) = self.prefetched.lock().unwrap_or_else(|e| e.into_inner()).done.remove(&key) {
             self.sheets.borrow_mut().insert(key, Some(s.clone()));
             if fast {
                 self.raw_sheets.borrow_mut().insert(name.to_string(), Some(s.clone()));
@@ -870,7 +889,27 @@ impl Assets {
     pub fn forget_sheet(&self, name: &str) -> Option<SheetRef> {
         self.raw_sheets.borrow_mut().clear();
         *self.lower_hud.borrow_mut() = None;
-        self.sheets.borrow_mut().remove(&sprite_path(name)).flatten()
+        let key = sprite_path(name);
+        self.prefetched.lock().unwrap_or_else(|e| e.into_inner()).done.remove(&key);
+        self.sheets.borrow_mut().remove(&key).flatten()
+    }
+
+    /// The sheet of the layout sprite `name` if it is in memory. Never reads or decodes.
+    pub fn sheet_ready(&self, name: &str) -> SheetState {
+        let key = sprite_path(name);
+        if let Some(held) = self.sheets.borrow().get(&key) {
+            return held.clone().map_or(SheetState::Absent, SheetState::Ready);
+        }
+        let mut prefetched = self.prefetched.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = prefetched.done.remove(&key) {
+            self.sheets.borrow_mut().insert(key, Some(s.clone()));
+            return SheetState::Ready(s);
+        }
+        match prefetched.reading.get(&key) {
+            Some(true) => SheetState::Reading,
+            Some(false) => SheetState::Absent,
+            None => SheetState::Unread,
+        }
     }
 
     /// Read and decode the sheets of the layout sprite `names` on a helper thread, so that their
@@ -880,16 +919,42 @@ impl Assets {
     /// finished yet, or failed to read, is read by the frame as before, which also records a failure.
     pub fn prefetch_sheets(&self, names: &[&str]) -> Option<std::thread::JoinHandle<()>> {
         let games = d2r_assets::gamefiles::active().filter(|_| self.files.reads_game_files())?;
-        let keys: Vec<String> = names.iter().map(|name| sprite_path(name))
-            .filter(|key| !self.sheets.borrow().contains_key(key)).collect();
+        self.prefetch_with(names, move |key| games.read(key).map_err(|e| e.0))
+    }
+
+    /// [`Assets::prefetch_sheets`] over `read`; a sheet held or already being read is not read again.
+    fn prefetch_with(&self, names: &[&str], read: impl Fn(&str) -> Result<Vec<u8>, String> + Send + 'static) -> Option<std::thread::JoinHandle<()>> {
+        let keys: Vec<String> = {
+            let mut prefetched = self.prefetched.lock().unwrap_or_else(|e| e.into_inner());
+            let sheets = self.sheets.borrow();
+            names.iter().map(|name| sprite_path(name))
+                .filter(|key| !sheets.contains_key(key) && !prefetched.done.contains_key(key))
+                .collect::<Vec<_>>().into_iter()
+                .filter(|key| !prefetched.reading.contains_key(key) && prefetched.reading.insert(key.clone(), true).is_none())
+                .collect()
+        };
         let into = self.prefetched.clone();
-        std::thread::Builder::new().name("ui sheet prefetch".into()).spawn(move || {
+        let taken = keys.clone();
+        let helper = std::thread::Builder::new().name("ui sheet prefetch".into()).spawn(move || {
             for key in keys {
-                if let Ok(sheet) = games.read(&key).map_err(|e| e.0).and_then(|bytes| Sheet::decode(&key, &bytes)) {
-                    into.lock().unwrap_or_else(|e| e.into_inner()).insert(key, Arc::new(sheet));
+                let sheet = read(&key).and_then(|bytes| Sheet::decode(&key, &bytes));
+                let mut prefetched = into.lock().unwrap_or_else(|e| e.into_inner());
+                match sheet {
+                    Ok(sheet) => {
+                        prefetched.reading.remove(&key);
+                        prefetched.done.insert(key, Arc::new(sheet));
+                    }
+                    Err(_) => {
+                        prefetched.reading.insert(key, false);
+                    }
                 }
             }
-        }).ok()
+        });
+        if helper.is_err() {
+            let mut prefetched = self.prefetched.lock().unwrap_or_else(|e| e.into_inner());
+            taken.iter().for_each(|key| { prefetched.reading.remove(key); });
+        }
+        helper.ok()
     }
 
     /// Inserts a sheet directly (tests).
@@ -1584,5 +1649,60 @@ text = "Injected Label"
             near(mode.classic_left_panel_anchor_x() * ref_size[0] - 320., want_left_x);
             near(mode.classic_right_panel_anchor_x() * ref_size[0], want_right_x);
         }
+    }
+}
+
+#[cfg(test)]
+mod ready_lookup_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn assets() -> Assets {
+        Assets::synthetic(Profile::default(), Vec::new(), HashMap::new())
+    }
+
+    /// A 2 x 2 RGBA8 `SpA1` strip of one frame.
+    fn sprite() -> Vec<u8> {
+        let mut b = d2r_assets::sprite::MAGIC.to_le_bytes().to_vec();
+        b.extend_from_slice(&31u16.to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        for v in [2u32, 2, 0, 1, 0, 0, 16, 4] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&[255; 16]);
+        b
+    }
+
+    #[test]
+    fn a_sheet_being_read_is_reported_without_waiting_for_it_and_is_read_once() {
+        let assets = assets();
+        let (release, held) = mpsc::channel::<()>();
+        let (reads_tx, reads) = mpsc::channel::<String>();
+        assert!(matches!(assets.sheet_ready("Loading/one"), SheetState::Unread));
+        let helper = assets.prefetch_with(&["Loading/one"], move |key| {
+            reads_tx.send(key.to_string()).unwrap();
+            held.recv().unwrap();
+            Ok(sprite())
+        }).expect("helper thread");
+        reads.recv().unwrap();
+        assert!(matches!(assets.sheet_ready("Loading/one"), SheetState::Reading), "the read is still held");
+        let again = assets.prefetch_with(&["Loading/one"], |key| panic!("{key} read twice")).expect("helper thread");
+        again.join().unwrap();
+        release.send(()).unwrap();
+        helper.join().unwrap();
+        assert!(matches!(assets.sheet_ready("Loading/one"), SheetState::Ready(s) if s.frames == 1));
+        assert!(assets.sheet("Loading/one").is_some(), "the draw takes the same sheet");
+        assert!(assets.missing.borrow().is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_sheet_is_absent_and_forgetting_drops_an_undrawn_one() {
+        let assets = assets();
+        assets.prefetch_with(&["Loading/gone"], |_| Err("no such file".into())).unwrap().join().unwrap();
+        assert!(matches!(assets.sheet_ready("Loading/gone"), SheetState::Absent));
+        assets.prefetch_with(&["Loading/gone"], |key| panic!("{key} read again")).unwrap().join().unwrap();
+        assets.prefetch_with(&["Loading/unused"], |_| Ok(sprite())).unwrap().join().unwrap();
+        assets.forget_sheet("Loading/unused");
+        assert!(matches!(assets.sheet_ready("Loading/unused"), SheetState::Unread));
     }
 }
