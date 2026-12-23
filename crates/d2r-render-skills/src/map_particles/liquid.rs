@@ -17,7 +17,7 @@ use crate::{Result, need};
 use d2r_particles::pvm::{EffectInstance, EffectProgram, capture};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[path = "liquid_billboard/vine_trace.rs"]
 mod vine_trace;
@@ -462,10 +462,11 @@ pub type AheadKeys = Box<dyn FnOnce() -> Vec<(String, Option<Arc<EffectProgram>>
 /// hit reactions, blood missiles) are loaded ahead on one worker thread, in the cast stream's order
 /// (`classpre::order`), instead of on the frame of their first sight. Same load call, same renderers,
 /// pipelines and textures; only the thread and the time change (AUTHORED host scheduling). The frame takes a
-/// program the worker finished, waits for the one it is loading, and loads any other inline as before.
+/// program the worker finished and never waits: a program seen before that goes to the worker next, and its liquid
+/// is drawn from the frame it arrives.
 /// Measured before: the first Corpse Explosion held one frame for 511 ms (cast-stability hold s0, 1080p, Necromancer:
 /// the liquid shader pair compiled and the renderer textures read on the frame thread).
-/// `D2R_LIQUID_AHEAD=0` restores the load on first sight only.
+/// `D2R_LIQUID_AHEAD=0` restores the load on first sight only, on the frame.
 pub const AHEAD_ENV: &str = "D2R_LIQUID_AHEAD";
 pub fn ahead_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -486,6 +487,8 @@ pub fn rest_on() -> bool {
 struct AheadState {
     claimed: std::collections::BTreeSet<String>,
     busy: Option<String>,
+    /// Shown already and not loaded: the worker takes these before its batch.
+    want: std::collections::VecDeque<(String, Arc<EffectProgram>)>,
     done: BTreeMap<String, (Renderers, f64)>,
     /// Programs loaded ahead, with liquid renderers, and the worker's load time (ms).
     loaded: usize,
@@ -495,7 +498,6 @@ struct AheadState {
 #[derive(Default)]
 struct Ahead {
     state: Mutex<AheadState>,
-    cv: Condvar,
     cancel: std::sync::atomic::AtomicBool,
 }
 
@@ -571,7 +573,10 @@ fn ahead_worker(ahead: Arc<Ahead>, device: wgpu::Device, queue: wgpu::Queue, ext
     use std::sync::atomic::Ordering;
     let t0 = std::time::Instant::now();
     println!("906 liquid ahead: worker over {} cast programs in this batch", keys.len());
-    for (key, direct) in keys {
+    let mut keys = keys.into_iter();
+    loop {
+        let wanted = ahead.state.lock().unwrap_or_else(|e| e.into_inner()).want.pop_front();
+        let Some((key, direct)) = wanted.map(|(k, p)| (k, Some(p))).or_else(|| keys.next()) else { break };
         if ahead.cancel.load(Ordering::Acquire) || crate::host_jobs::closing() {
             return;
         }
@@ -604,8 +609,6 @@ fn ahead_worker(ahead: Arc<Ahead>, device: wgpu::Device, queue: wgpu::Queue, ext
         st.with_liquid += usize::from(!loaded.is_empty());
         st.ms += ms;
         st.done.insert(key, (loaded, ms));
-        drop(st);
-        ahead.cv.notify_all();
     }
     let st = ahead.state.lock().unwrap_or_else(|e| e.into_inner());
     println!("906 liquid ahead (cast-stability 1212, {AHEAD_ENV}=0 off): {} liquid programs loaded on the worker in total, {:.0} ms of load in total, batch done {:.1} s after its start", st.with_liquid, st.ms, t0.elapsed().as_secs_f64());
@@ -639,10 +642,14 @@ impl Receiver {
     }
 
     fn start_ahead(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        if self.ahead_keys.is_empty() || self.ahead_job.as_ref().is_some_and(|job| !job.is_finished()) {
+        if self.ahead_job.as_ref().is_some_and(|job| !job.is_finished()) {
             return;
         }
-        let Some(keys) = self.ahead_keys.pop_front() else { return };
+        let keys = match self.ahead_keys.pop_front() {
+            Some(keys) => keys,
+            None if !self.ahead.state.lock().unwrap_or_else(|e| e.into_inner()).want.is_empty() => Box::new(Vec::new),
+            None => return,
+        };
         let (ahead, device, queue, extracted, repo, compare, textures) =
             (self.ahead.clone(), device.clone(), queue.clone(), self.extracted.clone(), self.repo.clone(), self.compare, self.textures.clone());
         match crate::host_jobs::Builder::new().name("liquid ahead".into()).spawn(move || ahead_worker(ahead, device, queue, extracted, repo, compare, textures, keys())) {
@@ -655,40 +662,30 @@ impl Receiver {
         self.frame.is_empty()
     }
 
-    fn load(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, key: &str, program: &EffectProgram) {
+    /// The program's liquid renderers are in `programs` (`false`: the worker still loads them).
+    fn load(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, key: &str, program: &Arc<EffectProgram>) -> bool {
         if self.programs.contains_key(key) {
-            return;
+            return true;
         }
         let t0 = std::time::Instant::now();
-        // cast-stability 1212 HOOK: a program the ahead worker finished (or is loading: wait for it); else claim it here.
-        let mut waited = false;
-        let ahead = {
+        let loaded = if liquid_renderers(program).is_empty() {
+            Vec::new()
+        } else if ahead_on() {
             let mut st = self.ahead.state.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(done) = st.done.remove(key) {
-                    break Some(done);
+            let Some((loaded, _)) = st.done.remove(key) else {
+                if !st.claimed.contains(key) && !st.want.iter().any(|(k, _)| k == key) {
+                    st.want.push_back((key.to_owned(), program.clone()));
                 }
-                if st.busy.as_deref() == Some(key) {
-                    waited = true;
-                    st = self.ahead.cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                    continue;
-                }
-                st.claimed.insert(key.to_owned());
-                break None;
-            }
-        };
-        let loaded = match ahead {
-            Some((loaded, ms)) => {
-                if waited {
-                    println!("906 liquid {key}: the frame waited {:.1} ms for the ahead worker ({ms:.0} ms load)", t0.elapsed().as_secs_f64() * 1e3);
-                }
-                loaded
-            }
-            None => load_renderers(device, queue, &self.extracted, &self.repo, self.compare, &self.textures, key, program, false),
+                return false;
+            };
+            loaded
+        } else {
+            load_renderers(device, queue, &self.extracted, &self.repo, self.compare, &self.textures, key, program, false)
         };
         self.stats.programs += 1;
         self.stats.load_ms += t0.elapsed().as_secs_f64() * 1e3;
         self.programs.insert(key.to_owned(), loaded);
+        true
     }
 
     /// This frame's draws: for every shown cast instance (key, live instance, draw world), every liquid renderer
@@ -712,7 +709,9 @@ impl Receiver {
         self.start_ahead(device, queue);
         let mut rows = std::mem::take(&mut self.rows);
         for (key, inst, world) in casts {
-            self.load(device, queue, key, &inst.program);
+            if !self.load(device, queue, key, &inst.program) {
+                continue;
+            }
             let renderers = self.programs[key].clone();
             let serial = vine_trace::begin(key);
             for r in renderers {
@@ -982,17 +981,26 @@ mod tests {
         };
         let mut receiver = Receiver::new(game.mirror(), wgpu::CompareFunction::LessEqual);
         receiver.extracted = game.mirror().to_path_buf();
-        receiver
-            .update(
-                device,
-                queue,
-                std::iter::once((KEY, &inst, ident())),
-                &translate([0., -1., -12.]),
-                &ident(),
-                Some(&lit),
-                3,
-            )
-            .unwrap();
+        // The worker loads the program after its first sight; no frame waits for it.
+        for frame in 0..1000 {
+            receiver
+                .update(
+                    device,
+                    queue,
+                    std::iter::once((KEY, &inst, ident())),
+                    &translate([0., -1., -12.]),
+                    &ident(),
+                    Some(&lit),
+                    3,
+                )
+                .unwrap();
+            if receiver.stats.programs > 0 {
+                assert!(frame > 0);
+                break;
+            }
+            assert!(receiver.frame.is_empty());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert_eq!(receiver.stats.refused, 0);
         let prepared: Vec<_> = receiver
             .frame
