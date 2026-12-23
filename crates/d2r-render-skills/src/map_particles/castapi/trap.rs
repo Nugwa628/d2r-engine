@@ -671,7 +671,8 @@ enum MonsterMissileSpec {
     Model { missile: String, speed_world_per_s: f32, range_s: f32 },
 }
 
-fn resolve_monster_missile(read: Read, tables: &MonsterTables, missile_name: &str, skill_name: &str, attack_scale: f32) -> Option<MonsterMissileSpec> {
+/// The spec's speed already holds the classic 75 % velocity scale ([`classic_subtiles_per_frame`]).
+fn resolve_monster_missile(read: Read, tables: &MonsterTables, missile_name: &str, skill_name: &str) -> Option<MonsterMissileSpec> {
     let key = (missile_name.to_ascii_lowercase(), skill_name.to_ascii_lowercase());
     {
         let g = MONSTER_MISSILES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -683,8 +684,7 @@ fn resolve_monster_missile(read: Read, tables: &MonsterTables, missile_name: &st
         let row = tables.missiles.get(&key.0)?;
         let vel = int(row, "Vel").unwrap_or(0);
         let range_frames = int(row, "Range").filter(|r| *r > 0).unwrap_or(35) as f32;
-        if let Ok(mut plan) = monster_plan_row(read, &tables.missiles_json, row, MONSTER_PACK_KEY_BASE, skill_name, range_frames) {
-            plan.speed_world_per_s *= attack_scale;
+        if let Ok(plan) = monster_plan_row(read, &tables.missiles_json, row, MONSTER_PACK_KEY_BASE, skill_name, range_frames) {
             return Some(MonsterMissileSpec::Particle(plan));
         }
         // Fallback: model-only missile (e.g. `arrow.json` -> cr_arrow*, skbowarrow*, raven1; `blowdart` -> blowgun).
@@ -692,7 +692,7 @@ fn resolve_monster_missile(read: Read, tables: &MonsterTables, missile_name: &st
         let def = json_of(read, &format!("data/hd/missiles/{entity}.json")).ok()?;
         if super::modelmissile::model_entity(&def).is_ok() {
             let sub = if vel > 0 { classic_subtiles_per_frame(vel) } else { 0.75 };
-            let speed_world_per_s = sub * attack_scale * 2.0 * CLASSIC_HZ;
+            let speed_world_per_s = sub * 2.0 * CLASSIC_HZ;
             return Some(MonsterMissileSpec::Model { missile: key.0.clone(), speed_world_per_s, range_s: range_frames / CLASSIC_HZ });
         }
         None
@@ -788,7 +788,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                     raw_mname
                 };
                 // Resolve the ranged attack release frame from animdata.d2 (e.g. Quill Rat SIA2HTH = 5 ticks),
-                // falling back to 4 ticks when offline; velocity * 0.75 per D2MOO Missiles.cpp.
+                // falling back to 4 ticks when offline.
                 let cof_mode = match monmode {
                     5 => "A2",
                     7 => "SC",
@@ -799,7 +799,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                     _ => "A1",
                 };
                 let delay_s = tables.action_ticks(&mon_lower, cof_mode).unwrap_or(4) as f32 / CLASSIC_HZ;
-                let Some(spec) = resolve_monster_missile(read, &tables, mname, "", 0.75) else { continue };
+                let Some(spec) = resolve_monster_missile(read, &tables, mname, "") else { continue };
                 match spec {
                     MonsterMissileSpec::Model { missile, speed_world_per_s, range_s } => {
                         models.push(MonsterModelLaunch { missile, origin, dir, speed: speed_world_per_s, life_s: range_s, delay_s });
@@ -874,7 +874,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                 };
                 let Some(mname) = pick_missile() else { continue };
                 let filter_name = if retail && skill == 188 { "VampireFirewall" } else { sk.name.as_str() };
-                let spec = resolve_monster_missile(read, &tables, &mname, filter_name, 1.0).or_else(|| {
+                let spec = resolve_monster_missile(read, &tables, &mname, filter_name).or_else(|| {
                     // When the server missile is a logic-only invisible carrier (e.g. Druid Vine skills 294/307/325:
                     // `plague vines` / `recycler delay` / `vine recycler delay` -> null), fall back to `cltmissile`/`cltmissilea`
                     // (e.g. `vine beast attack` -> `expansion_pod_attack_1` -> `vfx_vine_beast_attack1.particles`).
@@ -882,7 +882,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                     if clt.eq_ignore_ascii_case(&mname) {
                         return None;
                     }
-                    resolve_monster_missile(read, &tables, clt, filter_name, 1.0)
+                    resolve_monster_missile(read, &tables, clt, filter_name)
                 });
                 let Some(spec) = spec else { continue };
                 match spec {
@@ -1016,7 +1016,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         139 => {
                             let release_s = tables.action_ticks(&mon_lower, "A1").unwrap_or(0) as f32 / CLASSIC_HZ;
                             units.push(monster_straight_unit(&plan, origin, dir, release_s, format!("mon {} hoarfrost maker", c.monster)));
-                            let trail_plan = match resolve_monster_missile(read, &tables, "baal cold trail", &sk.name, 1.0) {
+                            let trail_plan = match resolve_monster_missile(read, &tables, "baal cold trail", &sk.name) {
                                 Some(MonsterMissileSpec::Particle(tp)) => tp,
                                 _ => plan.clone(),
                             };
@@ -1124,7 +1124,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         // flames (Range 36) along every cell crossing (`MISSMODE_SrvDo12_DiabWallMaker`).
                         102 | 153 => {
                             let release_s = tables.action_ticks(&mon_lower, "S3").unwrap_or(12) as f32 / CLASSIC_HZ;
-                            let maker_plan = match resolve_monster_missile(read, &tables, "diabwallmaker", &sk.name, 1.0) {
+                            let maker_plan = match resolve_monster_missile(read, &tables, "diabwallmaker", &sk.name) {
                                 Some(MonsterMissileSpec::Particle(mp)) => Some(mp),
                                 _ => None,
                             };
@@ -1191,11 +1191,11 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         // Diablogeddon (349, srvdofunc 124): Diablo Clone / Uber Diablo Armageddon rocks around caster.
                         124 if retail && skill == 349 => {
                             let release_s = tables.action_ticks(&mon_lower, "S3").unwrap_or(12) as f32 / CLASSIC_HZ;
-                            let exp_plan = match resolve_monster_missile(read, &tables, "diablogeddonexplosion", &sk.name, 1.0) {
+                            let exp_plan = match resolve_monster_missile(read, &tables, "diablogeddonexplosion", &sk.name) {
                                 Some(MonsterMissileSpec::Particle(ep)) => Some(ep),
                                 _ => None,
                             };
-                            let fire_plan = match resolve_monster_missile(read, &tables, "diablogeddonfire", &sk.name, 1.0) {
+                            let fire_plan = match resolve_monster_missile(read, &tables, "diablogeddonfire", &sk.name) {
                                 Some(MonsterMissileSpec::Particle(fp)) => Some(fp),
                                 _ => None,
                             };
@@ -1297,7 +1297,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                             // with `"Corpse Explosion"` skill filter) alongside `corpseexplosion` guts.
                             if retail && skill == 351 {
                                 if let Some(b_name) = sk.cltmissileb.as_deref()
-                                    && let Some(MonsterMissileSpec::Particle(bp)) = resolve_monster_missile(read, &tables, b_name, "Corpse Explosion", 1.0)
+                                    && let Some(MonsterMissileSpec::Particle(bp)) = resolve_monster_missile(read, &tables, b_name, "Corpse Explosion")
                                 {
                                     units.push(EffectUnit {
                                         missile: None,
@@ -1323,7 +1323,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                             // Baal Defense Curse (309) & Blood Mana (310): also emit `cltmissilec` (`cursecast`) on caster.
                             if retail && matches!(skill, 309 | 310) {
                                 if let Some(c_name) = sk.cltmissilec.as_deref()
-                                    && let Some(MonsterMissileSpec::Particle(cp)) = resolve_monster_missile(read, &tables, c_name, &sk.name, 1.0)
+                                    && let Some(MonsterMissileSpec::Particle(cp)) = resolve_monster_missile(read, &tables, c_name, &sk.name)
                                 {
                                     units.push(EffectUnit {
                                         missile: None,
@@ -1368,7 +1368,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 policies: Vec::new(),
                                 model_missile: false,
                             });
-                            if let Some(MonsterMissileSpec::Particle(lp)) = resolve_monster_missile(read, &tables, "baal taunt lightning trail", "Baal Taunt", 1.0) {
+                            if let Some(MonsterMissileSpec::Particle(lp)) = resolve_monster_missile(read, &tables, "baal taunt lightning trail", "Baal Taunt") {
                                 units.push(EffectUnit {
                                     missile: None,
                                     program: lp.program.clone(),
@@ -1398,7 +1398,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                             } else {
                                 0.0
                             };
-                            let exp_plan = match resolve_monster_missile(read, &tables, "blizzardexplode1", &sk.name, 1.0) {
+                            let exp_plan = match resolve_monster_missile(read, &tables, "blizzardexplode1", &sk.name) {
                                 Some(MonsterMissileSpec::Particle(ep)) => Some(ep),
                                 _ => None,
                             };
@@ -1474,7 +1474,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 policies: Vec::new(),
                                 model_missile: false,
                             });
-                            if let Some(MonsterMissileSpec::Particle(drop_plan)) = resolve_monster_missile(read, &tables, "vampiremeteor", &sk.name, 1.0) {
+                            if let Some(MonsterMissileSpec::Particle(drop_plan)) = resolve_monster_missile(read, &tables, "vampiremeteor", &sk.name) {
                                 units.push(EffectUnit {
                                     missile: None,
                                     program: drop_plan.program.clone(),
@@ -1543,7 +1543,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                     plan.explosion.as_deref()
                                 };
                                 if let Some(exp_name) = exp_row
-                                    && let Some(MonsterMissileSpec::Particle(ep)) = resolve_monster_missile(read, &tables, exp_name, &sk.name, 1.0)
+                                    && let Some(MonsterMissileSpec::Particle(ep)) = resolve_monster_missile(read, &tables, exp_name, &sk.name)
                                 {
                                     let max_dist = plan.speed_world_per_s * (plan.range_frames / CLASSIC_HZ);
                                     let travel_dist = len.clamp(2.0, max_dist);
@@ -2369,12 +2369,39 @@ mod tests {
             "blizzard1", "curseeffectred", "corpseexplosion",
             "frozenhorror arcticblast1", "goospit1", "goospit2", "willowisplightningbolt",
         ] {
-            let resolved = resolve_monster_missile(&read, &tables, missile, "", 1.0);
+            let resolved = resolve_monster_missile(&read, &tables, missile, "");
             assert!(
                 matches!(resolved, Some(MonsterMissileSpec::Particle(_))),
                 "expected CASC particle plan for {missile}, got {resolved:?}"
             );
         }
+    }
+
+    /// A monster missile flies at its missiles.txt velocity with the classic 75 % scale applied once, as a particle
+    /// program and as a model; a model row without a velocity keeps the 0.75 subtile fallback.
+    #[test]
+    fn monster_missile_speed_scales_velocity_once() {
+        let read = |p: &str| -> Result<Vec<u8>, String> {
+            let text = match p {
+                "data/global/excel/monstats.txt" => "Id\tBaseId\n",
+                "data/global/excel/skills.txt" => "skill\t*Id\n",
+                "data/global/excel/missiles.txt" => "Missile\t*ID\tVel\tRange\nspeedtestmodel\t0\t24\t40\nspeedtestparticle\t1\t24\t40\nspeedteststill\t2\t0\t40\n",
+                MISSILES_JSON => r#"{"speedtestmodel":"m","speedtestparticle":"p","speedteststill":"m"}"#,
+                "data/hd/missiles/m.json" => r#"{"entities":[{"components":[{"type":"ModelDefinitionComponent","filename":"m.model"}]}]}"#,
+                "data/hd/missiles/p.json" => r#"{"dependencies":{"particles":[{"path":"p.particles"}]},"entities":[{"components":[{"type":"VfxDefinitionComponent","filename":"p.particles"}]}]}"#,
+                _ => return Err(format!("{p} missing")),
+            };
+            Ok(text.as_bytes().to_vec())
+        };
+        let tables = MonsterTables::load(&read).unwrap();
+        let speed = |missile: &str| match resolve_monster_missile(&read, &tables, missile, "").unwrap() {
+            MonsterMissileSpec::Particle(p) => ("particle", p.speed_world_per_s),
+            MonsterMissileSpec::Model { speed_world_per_s, .. } => ("model", speed_world_per_s),
+        };
+        // Vel 24: 1.125 subtiles a frame, 2 world units a subtile, 25 frames a second.
+        assert_eq!(speed("speedtestmodel"), ("model", 56.25));
+        assert_eq!(speed("speedtestparticle"), ("particle", 56.25));
+        assert_eq!(speed("speedteststill"), ("model", 37.5));
     }
 
     /// druid-skills3 (user verdict 2026-12-11, Spirit of Barbs video: "it should only be one fireball"): Imp Fire
@@ -2400,7 +2427,7 @@ mod tests {
         for (i, (_, _, missile)) in chain.iter().enumerate() {
             assert_eq!(missile, &format!("impmiss2{}", i + 1));
         }
-        let resolved = resolve_monster_missile(&read, &tables, "impmiss21", "Imp Fire Missile", 1.0);
+        let resolved = resolve_monster_missile(&read, &tables, "impmiss21", "Imp Fire Missile");
         assert!(matches!(resolved, Some(MonsterMissileSpec::Particle(_))), "impmiss21: {resolved:?}");
     }
 
@@ -2443,7 +2470,7 @@ mod tests {
             "healing vortex", "imp teleport", "shout",
         ];
         for missile in required {
-            let resolved = resolve_monster_missile(&read, &tables, missile, "", 1.0);
+            let resolved = resolve_monster_missile(&read, &tables, missile, "");
             assert!(
                 matches!(resolved, Some(MonsterMissileSpec::Particle(_))),
                 "ord28/ord32: expected CASC particle plan for {missile}, got {resolved:?}"
@@ -2463,7 +2490,7 @@ mod tests {
 
         // BE5.andariel-spray-trails: verify `andariel_spell.particles` (`andarielspray`) runs with `native_axes: true`
         // (local `-Z` orientation via `scene.orientation_f_norm_float3`, never `+Z` fallback) across 4 headings.
-        let MonsterMissileSpec::Particle(spray_plan) = resolve_monster_missile(&read, &tables, "andarielspray", "AndrialSpray", 1.0).unwrap() else {
+        let MonsterMissileSpec::Particle(spray_plan) = resolve_monster_missile(&read, &tables, "andarielspray", "AndrialSpray").unwrap() else {
             panic!("andarielspray particle plan");
         };
         let raw = read(&spray_plan.program).expect("andariel_spell.particles");
@@ -2527,7 +2554,7 @@ mod tests {
         assert_eq!(super::super::inferno::inferno_range(1, inferno.param1, inferno.param2), 17);
         assert_eq!(super::super::inferno::inferno_range(6, inferno.param1, inferno.param2), 25);
         assert!(matches!(
-            resolve_monster_missile(&read, &tables, "infernoflame1", "Inferno", 1.0),
+            resolve_monster_missile(&read, &tables, "infernoflame1", "Inferno"),
             Some(MonsterMissileSpec::Particle(ref p)) if p.program.ends_with("vfx_flamethrower.particles")
         ));
 
@@ -2539,7 +2566,7 @@ mod tests {
             let missile = tables.chained_missile("shafire1", offset);
             assert_eq!(missile, format!("shafire{n}"));
             assert!(matches!(
-                resolve_monster_missile(&read, &tables, &missile, "ShamanFire", 1.0),
+                resolve_monster_missile(&read, &tables, &missile, "ShamanFire"),
                 Some(MonsterMissileSpec::Particle(ref p)) if p.program.ends_with("vfx_shaman_fireball_trail.particles")
             ));
         }
@@ -2557,7 +2584,7 @@ mod tests {
             let miss = tables.monstats.get(mon).and_then(|r| r.miss_a2.as_deref());
             assert_eq!(miss, Some(want), "{mon} MissA2");
             assert!(matches!(
-                resolve_monster_missile(&read, &tables, want, "", 0.75),
+                resolve_monster_missile(&read, &tables, want, ""),
                 Some(MonsterMissileSpec::Particle(ref p)) if p.program.ends_with("vfx_spikefiend_missile.particles")
             ));
         }
