@@ -1499,7 +1499,7 @@ struct Cow {
     /// Model-space bone worlds of the drawn pose for the attachment sockets (reset with `skinned`).
     pose_world: Option<Vec<[f32; 16]>>,
     /// Skin matrices of the drawn pose for the fur palette (reset with `skinned`).
-    pose_skin: Option<Vec<[f32; 16]>>,
+    pose_skin: Option<crate::palette_ahead::Skin>,
     /// The unit's own StandardHair state (fur shells), bound at its first staged frame.
     #[cfg(feature = "map-shadow")]
     hair: Option<crate::map_hair::HairGpu>,
@@ -2644,6 +2644,27 @@ impl KindActors {
         crate::preskin::preskin(&jobs)
     }
 
+    /// The palettes `cow` rewrites for its next pose and belt space for them. None for a CPU-skinned unit and for a
+    /// corpse the ragdoll poses.
+    fn palettes_ahead(&self, cow: &Cow, mode: UnitMode, belt: &mut crate::upload::Belt) -> Option<crate::preskin::Ahead> {
+        if cow.physics_driven || (crate::ragdoll::is_enabled() && matches!(mode, UnitMode::Death | UnitMode::Dead)) {
+            return None;
+        }
+        let mut plan = crate::palette_ahead::Plan::default();
+        cow.gpu.as_ref().filter(|g| g.is_skin4())?.plan_palettes(&mut plan);
+        #[cfg(feature = "map-shadow")]
+        {
+            if let Some(hair) = &cow.hair {
+                hair.plan_palettes(&mut plan);
+            }
+            if let Some(caster) = cow.caster.as_ref().filter(|_| cow.admitted && crate::map_actor_shadow::unit_casters::on()) {
+                self.casters.plan_palettes(caster, &mut plan);
+            }
+        }
+        let space = belt.reserve(plan.bytes() as u64)?;
+        Some(crate::preskin::Ahead { plan, space })
+    }
+
     /// Pose and stage this kind's units (`units`: per-unit staged snapshots).
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn stage(
@@ -2934,6 +2955,7 @@ impl KindActors {
                 let blend = self.fade_key(clip, t, fade);
                 let pose_now = |set: &ActorSet| match &blend { Some(k) => set.pose_matrices_key(k), None => set.pose_matrices(clip, t) };
                 let mut staged_pose: Option<d2r_animation::Pose> = None;
+                let mut palettes: Option<crate::palette_ahead::Packed> = None; // Of the pose the unit ends up with
                 let Some(key) = donor(pos, cow.donor.as_deref(), windows, terrain) else { return Ok(None) };
                 let world = self.world(facing, pos)?;
                 #[cfg(feature = "map-particles")]
@@ -3033,8 +3055,14 @@ impl KindActors {
                             // The crossfade pose (key-4 palettes or CPU skin): the exact preskinned job when present, else the former call.
                             let posted_fade = pre.remove(&id).filter(|p| p.is(clip, t, Some(k)));
                             if g.is_skin4() {
-                                let pose = match posted_fade { Some(p) => p.pose, None => self.set.pose_matrices_key(k)? };
-                                g.write_palettes(up, &self.set, &pose.skin)?;
+                                let pose = match posted_fade {
+                                    Some(p) => {
+                                        palettes = p.palettes;
+                                        p.pose
+                                    }
+                                    None => self.set.pose_matrices_key(k)?,
+                                };
+                                g.stage_palettes(up, &pose.skin, palettes.as_ref())?;
                                 staged_pose = Some(pose);
                             } else {
                                 match posted_fade.filter(|p| !p.raw.is_empty()) { // Empty = pose-only job
@@ -3054,8 +3082,14 @@ impl KindActors {
                             cow.pose_skin = None;
                         } else if cow.skinned != Some((clip, t.to_bits())) && g.is_skin4() {
                             // A key-4 unit rewrites its palettes only (the pose, posted or computed here).
-                            let pose = match pre.remove(&id).filter(|p| p.is(clip, t, None)) { Some(p) => p.pose, None => self.set.pose_matrices(clip, t)? };
-                            g.write_palettes(up, &self.set, &pose.skin)?;
+                            let pose = match pre.remove(&id).filter(|p| p.is(clip, t, None)) {
+                                Some(p) => {
+                                    palettes = p.palettes;
+                                    p.pose
+                                }
+                                None => self.set.pose_matrices(clip, t)?,
+                            };
+                            g.stage_palettes(up, &pose.skin, palettes.as_ref())?;
                             staged_pose = Some(pose);
                             cow.skinned = Some((clip, t.to_bits()));
                             cow.pose_world = None;
@@ -3106,15 +3140,16 @@ impl KindActors {
                                     (p, slp)
                                 });
                                 if g.is_skin4() {
-                                    g.write_palettes(up, &self.set, &ragdoll_pose.skin)?;
+                                    g.write_palettes(up, &ragdoll_pose.skin)?;
                                 } else {
                                     let mut raw = Vec::new();
                                     self.set.skin_from_matrices(&ragdoll_pose.skin, &mut raw)?;
                                     g.write_vertices_via(up, &raw)?;
                                 }
                                 cow.pose_world = Some(ragdoll_pose.world.clone());
-                                cow.pose_skin = Some(ragdoll_pose.skin.clone());
+                                cow.pose_skin = Some(Arc::new(ragdoll_pose.skin.clone()));
                                 staged_pose = Some(ragdoll_pose);
+                                palettes = None;
                                 cow.skinned = None;
                                 cow.physics_driven = true;
                                 cow.physics_sleeping_uploaded = is_sleeping;
@@ -3148,13 +3183,14 @@ impl KindActors {
                                 });
                                 if let Some(rp) = recoiled {
                                     if g.is_skin4() {
-                                        g.write_palettes(up, &self.set, &rp.skin)?;
+                                        g.write_palettes(up, &rp.skin)?;
                                     } else {
                                         let mut raw = Vec::new();
                                         self.set.skin_from_matrices(&rp.skin, &mut raw)?;
                                         g.write_vertices_via(up, &raw)?;
                                     }
                                     staged_pose = Some(rp);
+                                    palettes = None;
                                     cow.skinned = None;
                                     cow.pose_world = None;
                                     cow.pose_skin = None;
@@ -3166,13 +3202,14 @@ impl KindActors {
                                 cow.physics_driven = false;
                                 let normal_pose = pose_now(&self.set)?;
                                 if g.is_skin4() {
-                                    g.write_palettes(up, &self.set, &normal_pose.skin)?;
+                                    g.write_palettes(up, &normal_pose.skin)?;
                                 } else {
                                     let mut raw = Vec::new();
                                     self.set.skin_from_matrices(&normal_pose.skin, &mut raw)?;
                                     g.write_vertices_via(up, &raw)?;
                                 }
                                 staged_pose = Some(normal_pose);
+                                palettes = None;
                                 cow.skinned = Some((clip, t.to_bits()));
                                 cow.pose_world = None;
                                 cow.pose_skin = None;
@@ -3186,13 +3223,14 @@ impl KindActors {
                         cow.physics_was_gethit = false;
                         let normal_pose = pose_now(&self.set)?;
                         if g.is_skin4() {
-                            g.write_palettes(up, &self.set, &normal_pose.skin)?;
+                            g.write_palettes(up, &normal_pose.skin)?;
                         } else {
                             let mut raw = Vec::new();
                             self.set.skin_from_matrices(&normal_pose.skin, &mut raw)?;
                             g.write_vertices_via(up, &raw)?;
                         }
                         staged_pose = Some(normal_pose);
+                        palettes = None;
                         cow.skinned = Some((clip, t.to_bits()));
                         cow.pose_world = None;
                         cow.pose_skin = None;
@@ -3209,7 +3247,7 @@ impl KindActors {
                 if ((!slots.is_empty() || monfx) && cow.pose_world.is_none()) || ((fur || ambient_needs_skin) && cow.pose_skin.is_none()) {
                     let pose = match staged_pose.take() { Some(p) => p, None => pose_now(&self.set)? };
                     cow.pose_world = Some(pose.world);
-                    cow.pose_skin = Some(pose.skin);
+                    cow.pose_skin = Some(Arc::new(pose.skin));
                 }
                 let trace_start = { crate::frame_trace::add_since(crate::frame_trace::Slot::CowPoseNs, trace_start); std::time::Instant::now() };
                 tc = crate::crowd::add(crate::crowd::Part::PoseFallback, tc); // Crowd split (timing only)
@@ -3391,7 +3429,7 @@ impl KindActors {
                             }
                             _ => false,
                         };
-                        h.stage_donor(up, &b, split_root0.as_ref().map(|r| &r.0[..]), source_bank, skin, donor_staged) // draws HOOK (cut 11); hitch HOOK (crowd cut 1): root 0 of the unit
+                        h.stage_donor(up, &b, split_root0.as_ref().map(|r| &r.0[..]), source_bank, skin, palettes.as_ref(), donor_staged) // draws HOOK (cut 11); hitch HOOK (crowd cut 1): root 0 of the unit
                     })();
                     if let Err(e) = fur_r {
                         self.hair_note = format!("fur WITHHELD ({e:?})");
@@ -3407,8 +3445,7 @@ impl KindActors {
                     && let (Some(donor), Some(views)) = (cow.donor.as_deref(), self.views.as_deref())
                 {
                     if cow.pose_skin.is_none() {
-                        cow.pose_skin = staged_pose.take().map(|p| p.skin)
-                            .or_else(|| pose_now(&self.set).ok().map(|p| p.skin));
+                        cow.pose_skin = staged_pose.take().or_else(|| pose_now(&self.set).ok()).map(|p| Arc::new(p.skin));
                     }
                     if let Some(skin) = &cow.pose_skin {
                         let hair = cow.hair.as_mut().filter(|_| self.hair_note.is_empty());
@@ -3423,7 +3460,7 @@ impl KindActors {
                 #[cfg(feature = "map-shadow")]
                 if let Some((owner, root)) = hair.filter(|_| crate::map_velocity::enabled()) {
                     if cow.pose_skin.is_none() {
-                        cow.pose_skin = Some(match staged_pose.take() { Some(p) => p.skin, None => pose_now(&self.set)?.skin });
+                        cow.pose_skin = Some(Arc::new(match staged_pose.take() { Some(p) => p.skin, None => pose_now(&self.set)?.skin }));
                     }
                     let label = if self.monstats == "hellbovine" { "cow".to_string() } else { self.monstats.clone() };
                     if let (Some(v), Some(skin)) = (self.velocity_slot.ensure(&label, owner, root, &self.set, self.views.as_deref()), cow.pose_skin.as_ref()) {
@@ -3435,7 +3472,7 @@ impl KindActors {
                     && crate::map_actor::corpse_pick::fast_cursor_hits_on()
                     && let Some(pose) = staged_pose.take()
                 {
-                    cow.pose_skin = Some(pose.skin);
+                    cow.pose_skin = Some(Arc::new(pose.skin));
                 }
                 tc = crate::crowd::add(crate::crowd::Part::Velocity, tc); // Crowd split (timing only)
                 // The unit's slice-1 caster (category-1 shadowMask 8 & 0xC) from
@@ -3458,12 +3495,12 @@ impl KindActors {
                 #[cfg(feature = "map-shadow")]
                 if let Some((owner, root)) = hair.filter(|_| admitted && crate::map_actor_shadow::unit_casters::on()) {
                     if cow.pose_skin.is_none() {
-                        cow.pose_skin = match staged_pose.take() { Some(p) => Some(p.skin), None => pose_now(&self.set).ok().map(|p| p.skin) };
+                        cow.pose_skin = staged_pose.take().or_else(|| pose_now(&self.set).ok()).map(|p| Arc::new(p.skin));
                     }
                     if let Some(skin) = cow.pose_skin.as_ref() {
                         let root0: &[u8] = match &split_root0 { Some((r0, _)) => &r0[..], None => &b[..] };
                         self.casters.stage_unit(owner, root, &self.monstats, &self.set.casters, &self.set.hair, self.views.as_deref(),
-                            &mut cow.caster, root0, skin, up, renderer_frame);
+                            &mut cow.caster, root0, skin, palettes.as_ref(), up, renderer_frame);
                     }
                 }
                 // Keep the actual pose inputs through bank admission. A bind uses the single clip even
@@ -3532,7 +3569,7 @@ impl KindActors {
                                     cow.skinned,
                                     cow.physics_driven,
                                     &cw,
-                                    cow.pose_skin.as_deref(),
+                                    cow.pose_skin.as_ref().map(|s| &s[..]),
                                     &self.set.parts(),
                                     &self.ambient_specs,
                                     &self.ambient_part_indices,
@@ -3960,6 +3997,7 @@ impl Cows {
         });
         units.extend(external.into_iter().flatten());
         let view = self.view; // No job for a unit the frame will not stage
+        let mut belt = self.belt.as_mut();
         let jobs: Vec<crate::preskin::OwnedJob<UnitId>> = units
             .into_iter()
             .filter_map(|(ki, id, requested_mode, t, pos)| {
@@ -3978,7 +4016,10 @@ impl Cows {
                 let t = cow_clip_t_for(requested_mode, mode, t, d);
                 // Only a bound unit blends at its stage; a first bind takes the plain pose.
                 let blend = cow.and_then(|_| k.fade_key(clip, t, fades.get(&id).copied()));
-                preskin_wants(cow.and_then(|c| c.skinned), clip, t, blend.as_ref()).then(|| (id, k.set.clone(), clip, t, blend))
+                preskin_wants(cow.and_then(|c| c.skinned), clip, t, blend.as_ref()).then(|| {
+                    let ahead = cow.zip(belt.as_deref_mut()).and_then(|(cow, belt)| k.palettes_ahead(cow, requested_mode, belt));
+                    (id, k.set.clone(), clip, t, blend, ahead)
+                })
             })
             .collect();
         self.posted = Some(crate::preskin::post(jobs));

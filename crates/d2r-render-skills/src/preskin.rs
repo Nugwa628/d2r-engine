@@ -13,6 +13,8 @@
 //! threads per call instead (the draws a52d4f19 path).
 
 use crate::map_actor::{ActorSet, PoseKey};
+use crate::palette_ahead::{Packed, Plan};
+use crate::upload::Reserved;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// One unit's skin job: caller key, the unit's kind set, clip and time inside the clip, and its crossfade key (None: plain pose).
@@ -25,6 +27,14 @@ pub struct Done {
     fade: Option<PoseKey>,
     pub raw: Vec<Vec<u8>>,
     pub pose: d2r_animation::Pose,
+    /// The unit's palettes of `pose`, already in the upload belt (posted jobs with an [`Ahead`] only).
+    pub palettes: Option<Packed>,
+}
+
+/// The palettes a posted job packs after its pose, and the belt space they go to.
+pub struct Ahead {
+    pub plan: Plan,
+    pub space: Reserved,
 }
 
 impl Done {
@@ -56,7 +66,7 @@ fn one(set: &ActorSet, clip: &'static str, t: f32, fade: Option<&PoseKey>) -> Op
         (None, true) => set.pose_matrices(clip, t).ok()?,
         (None, false) => set.skin_into_key_with_pose(&PoseKey::plain(clip, t), &mut raw).ok()?,
     };
-    Some(Done { clip, t_bits: t.to_bits(), fade: fade.cloned(), raw, pose })
+    Some(Done { clip, t_bits: t.to_bits(), fade: fade.cloned(), raw, pose, palettes: None })
 }
 
 /// True unless `D2R_PRESKIN_POST=0` (draws cut 10: the jobs are posted to the pool before the frame's
@@ -66,13 +76,24 @@ pub fn post_on() -> bool {
     *ON.get_or_init(|| std::env::var("D2R_PRESKIN_POST").map_or(true, |v| v.trim() != "0"))
 }
 
-/// One posted job: caller key, the unit's kind set (shared), clip and time inside the clip, crossfade key.
-pub type OwnedJob<K> = (K, Arc<ActorSet>, &'static str, f32, Option<PoseKey>);
+/// One posted job: caller key, the unit's kind set (shared), clip and time inside the clip, crossfade key, and the
+/// palettes to pack from the pose (None: the stage writes them).
+pub type OwnedJob<K> = (K, Arc<ActorSet>, &'static str, f32, Option<PoseKey>, Option<Ahead>);
 
 struct Posted<K> {
-    jobs: Vec<OwnedJob<K>>,
+    jobs: Vec<PostedJob<K>>,
     next: std::sync::atomic::AtomicUsize,
     done: Mutex<Vec<(K, Done)>>,
+}
+
+/// An [`OwnedJob`] whose palette space is taken by the worker that claims it.
+struct PostedJob<K> {
+    key: K,
+    set: Arc<ActorSet>,
+    clip: &'static str,
+    t: f32,
+    fade: Option<PoseKey>,
+    ahead: Mutex<Option<Ahead>>,
 }
 
 /// draws cut 10: preskin jobs posted to the workers pool ([`post`]); [`PostedSkin::join`] returns
@@ -86,16 +107,26 @@ pub struct PostedSkin<K> {
 /// (the caller's sequential path runs, as with [`preskin`]).
 pub fn post<K: Copy + Send + Sync + Eq + std::hash::Hash + 'static>(jobs: Vec<OwnedJob<K>>) -> PostedSkin<K> {
     let n = jobs.len();
+    let jobs = jobs.into_iter().map(|(key, set, clip, t, fade, ahead)| PostedJob { key, set, clip, t, fade, ahead: Mutex::new(ahead) }).collect();
     let shared = Arc::new(Posted { jobs, next: std::sync::atomic::AtomicUsize::new(0), done: Mutex::new(Vec::with_capacity(n)) });
     if n < 2 {
         return PostedSkin { shared, ticket: None };
     }
     let s = shared.clone();
-    let work: Arc<dyn Fn() + Send + Sync> = Arc::new(move || loop {
-        let i = s.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Some(j) = s.jobs.get(i) else { break };
-        if let Some(d) = one(&j.1, j.2, j.3, j.4.as_ref()) {
-            s.done.lock().unwrap_or_else(|p| p.into_inner()).push((j.0, d));
+    let work: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let mut bytes = Vec::new();
+        loop {
+            let i = s.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(j) = s.jobs.get(i) else { break };
+            // Taken even when the pose fails: no reserved space outlives the join.
+            let ahead = j.ahead.lock().unwrap_or_else(|p| p.into_inner()).take();
+            if let Some(mut d) = one(&j.set, j.clip, j.t, j.fade.as_ref()) {
+                d.palettes = ahead.map(|a| {
+                    let packed = a.plan.pack(&d.pose.skin, &mut bytes);
+                    packed.at(a.space.fill(&bytes))
+                });
+                s.done.lock().unwrap_or_else(|p| p.into_inner()).push((j.key, d));
+            }
         }
     });
     PostedSkin { shared, ticket: Some(crate::workers::post(n, work)) }
@@ -160,7 +191,7 @@ mod tests {
     }
 
     fn done(clip: &'static str, t: f32, fade: Option<PoseKey>) -> Done {
-        Done { clip, t_bits: t.to_bits(), fade, raw: Vec::new(), pose: d2r_animation::Pose::default() }
+        Done { clip, t_bits: t.to_bits(), fade, raw: Vec::new(), pose: d2r_animation::Pose::default(), palettes: None }
     }
 
     #[test]

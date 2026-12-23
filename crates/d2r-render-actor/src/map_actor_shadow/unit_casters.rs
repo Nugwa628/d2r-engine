@@ -27,7 +27,10 @@ use super::CasterMesh;
 use super::secondary_shadow as secondary_shadows;
 use crate::map_hair::{HAIR_MAPS, HairMesh, PREVIOUS_ENTRY, RAW28};
 use crate::map_shadows as sh;
+use crate::palette_ahead::{Packed, Plan, Set, Skin};
+use crate::palette_pack::BufferPlan;
 use crate::precise_stage as ps;
+use crate::upload::Write as _;
 use crate::{Result, need};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -249,18 +252,10 @@ struct Mesh {
     hair: bool,
     draws: Vec<Draw>,
 }
-/// One uniform buffer in a unit's caster palette plan: one standalone palette or several
-/// 256-byte-aligned palettes packed within `[0, palette_pack::PREV)`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PaletteBufferPlan {
-    entries: Vec<(Vec<u32>, usize)>,
-    extent: usize,
-    size: usize,
-}
 /// Deduplicated and packed CB2 palette layout across a kind's caster and hair meshes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PalettePlan {
-    buffers: Vec<PaletteBufferPlan>,
+    buffers: Arc<Vec<BufferPlan>>,
     /// For each mesh in `KindGpu::meshes`: `(buffer_index, window_offset)`.
     mesh_slots: Vec<(usize, usize)>,
 }
@@ -287,7 +282,7 @@ pub struct Kind {
 /// The pose of the last palette write and whether that write had previous == current.
 #[derive(Default)]
 struct PaletteState {
-    last_skin: Option<Vec<[f32; 16]>>,
+    last_skin: Option<Skin>,
     settled: bool,
     /// The packed bytes of `last_skin` per plan buffer (what its current write put at offset 0); see `packed_for`.
     packed: Vec<Vec<u8>>,
@@ -349,7 +344,7 @@ impl PalettePlan {
                     unique_slot[ui] = (bi, base);
                     packed[ui] = true;
                 }
-                buffers.push(PaletteBufferPlan { entries, extent: pack.extent, size: pack.size });
+                buffers.push(BufferPlan { entries, extent: pack.extent, size: pack.size });
             } else if multipack_enabled
                 && let Some(mp) = crate::palette_pack::layout_multi(&lens)
             {
@@ -362,7 +357,7 @@ impl PalettePlan {
                         unique_slot[ui] = (bi, base);
                         packed[ui] = true;
                     }
-                    buffers.push(PaletteBufferPlan { entries, extent: bucket.extent, size: bucket.size });
+                    buffers.push(BufferPlan { entries, extent: bucket.extent, size: bucket.size });
                 }
             }
         }
@@ -371,13 +366,11 @@ impl PalettePlan {
                 continue;
             }
             let bi = buffers.len();
-            let extent = u.bones.len() * 48;
-            let entries = if u.bones.is_empty() { Vec::new() } else { vec![(u.bones.to_vec(), 0)] };
-            buffers.push(PaletteBufferPlan { entries, extent, size: crate::palette_pack::WINDOW });
+            buffers.push(BufferPlan::single(u.bones));
             unique_slot[ui] = (bi, 0);
         }
         let mesh_slots = mesh_to_unique.into_iter().map(|ui| unique_slot[ui]).collect();
-        Ok(Self { buffers, mesh_slots })
+        Ok(Self { buffers: Arc::new(buffers), mesh_slots })
     }
 }
 
@@ -496,7 +489,8 @@ impl Kind {
         Ok(Unit { cb0, palettes, vs, last_cb0: Box::new([0u8; 1536]), palette_state: PaletteState::default(), staged: 0 })
     }
 
-    /// Stages one unit's caster from the bank root 0 and the pose its body is staged with (`frame` = the renderer's
+    /// Stages one unit's caster from the bank root 0 and the pose its body is staged with (`ahead` = that pose's
+    /// palettes when a worker packed them, `frame` = the renderer's
     /// stage number, compared at record). Not ready (device part still being made, no textures): nothing staged.
     #[allow(clippy::too_many_arguments)]
     pub fn stage_unit(
@@ -509,8 +503,9 @@ impl Kind {
         views: Option<&[(String, wgpu::TextureView)]>,
         unit: &mut Option<Unit>,
         root0: &[u8],
-        skin: &[[f32; 16]],
-        up: &mut dyn crate::upload::Write,
+        skin: &Skin,
+        ahead: Option<&Packed>,
+        up: &mut crate::upload::Writer<'_>,
         frame: u64,
     ) {
         if !self.note.is_empty() {
@@ -542,10 +537,17 @@ impl Kind {
             }
         }
         let (Some(gpu), Some(u)) = (self.gpu.as_ref(), unit.as_mut()) else { return };
-        if let Err(e) = write_unit(gpu, u, root0, skin, up) {
+        if let Err(e) = write_unit(gpu, u, root0, skin, ahead, up) {
             return self.withhold(label, format!("stage: {e}"));
         }
         u.staged = frame;
+    }
+
+    /// Adds the unit's palette set to `plan` (its next pose is packed off the frame thread, [`crate::palette_ahead`]).
+    pub fn plan_palettes(&self, unit: &Unit, plan: &mut Plan) {
+        if let (true, Some(gpu), Some(last)) = (self.note.is_empty(), &self.gpu, &unit.palette_state.last_skin) {
+            plan.add(Set::Caster, &gpu.palette_plan.buffers, Some(last));
+        }
     }
 
     /// Records one staged unit into the open slice-1 pass. `hidden(mesh)`: the unit's body does not show that caster
@@ -638,40 +640,10 @@ impl Kind {
     }
 }
 
-/// Writes one mesh palette's rows directly into `dst[..bones.len() * 48]` in the
-/// [`crate::map_hair::palette_rows`] layout.
-fn write_palette_rows(pose: &[[f32; 16]], bones: &[u32], dst: &mut [u8]) -> Result<()> {
-    need(bones.len() <= PREVIOUS_ENTRY, "mesh palette fits 256 entries")?;
-    need(dst.len() == bones.len() * 48, "palette destination byte length")?;
-    let mut at = 0usize;
-    for &bone in bones {
-        let m = pose.get(bone as usize).ok_or_else(|| bad("palette bone outside the pose"))?;
-        for axis in 0..3 {
-            for row in 0..4 {
-                let v = m[row * 4 + axis];
-                need(v.is_finite(), "finite skin matrix")?;
-                dst[at..at + 4].copy_from_slice(&v.to_le_bytes());
-                at += 4;
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Packs all palette entries of one buffer plan for `pose` into `scratch[..plan.extent]`.
-fn pack_buffer_pose<'a>(
-    plan: &PaletteBufferPlan,
-    pose: &[[f32; 16]],
-    scratch: &'a mut [u8; crate::palette_pack::PREV],
-) -> Result<&'a [u8]> {
+fn pack_buffer_pose<'a>(plan: &BufferPlan, pose: &[[f32; 16]], scratch: &'a mut [u8; crate::palette_pack::PREV]) -> Result<&'a [u8]> {
     let slice = &mut scratch[..plan.extent];
-    if plan.entries.len() > 1 {
-        slice.fill(0);
-    }
-    for (bones, base) in &plan.entries {
-        let len = bones.len() * 48;
-        write_palette_rows(pose, bones, &mut slice[*base..*base + len])?;
-    }
+    plan.pack(pose, slice)?;
     Ok(slice)
 }
 
@@ -684,10 +656,10 @@ fn pack_buffer_pose<'a>(
 fn write_palettes(
     plan: &PalettePlan,
     state: &mut PaletteState,
-    skin: &[[f32; 16]],
+    skin: &Skin,
     mut write_buf: impl FnMut(usize, u64, &[u8]),
 ) -> Result<()> {
-    let same = state.last_skin.as_deref() == Some(skin);
+    let same = state.last_skin.as_ref().is_some_and(|last| Arc::ptr_eq(last, skin) || last == skin);
     if same && state.settled {
         return Ok(());
     }
@@ -710,7 +682,7 @@ fn write_palettes(
     let previous = state.last_skin.take();
     let mut packed = std::mem::take(&mut state.packed);
     state.settled = false;
-    if let Some(mut previous) = previous {
+    if let Some(previous) = previous {
         let cached = packed.len() == plan.buffers.len() && plan.buffers.iter().zip(&packed).all(|(buf, bytes)| bytes.len() == buf.extent);
         packed.resize_with(plan.buffers.len(), Vec::new);
         for (bi, buf) in plan.buffers.iter().enumerate() {
@@ -731,9 +703,7 @@ fn write_palettes(
                 write_buf(bi, prev_offset, prev);
             }
         }
-        previous.clear();
-        previous.extend_from_slice(skin);
-        state.last_skin = Some(previous);
+        state.last_skin = Some(skin.clone());
     } else {
         packed.resize_with(plan.buffers.len(), Vec::new);
         for (bi, buf) in plan.buffers.iter().enumerate() {
@@ -747,7 +717,7 @@ fn write_palettes(
             packed[bi].extend_from_slice(cur);
         }
         state.settled = true;
-        state.last_skin = Some(skin.to_vec());
+        state.last_skin = Some(skin.clone());
     }
     state.packed = packed;
     Ok(())
@@ -756,12 +726,17 @@ fn write_palettes(
 /// The unit's cb0 (bank root 0) and palettes (current pose, previous pose at entry 256), skipping writes whose
 /// bytes did not change: cb0 equal to the last written rows; palettes when the pose equals the last written pose
 /// and that write already had previous == current.
-fn write_unit(gpu: &KindGpu, u: &mut Unit, root0: &[u8], skin: &[[f32; 16]], up: &mut dyn crate::upload::Write) -> Result<()> {
+fn write_unit(gpu: &KindGpu, u: &mut Unit, root0: &[u8], skin: &Skin, ahead: Option<&Packed>, up: &mut crate::upload::Writer<'_>) -> Result<()> {
     need(root0.len() >= 1536, "bank root 0 of 1536 bytes")?;
     need(u.palettes.len() == gpu.palette_plan.buffers.len(), "unit caster palette buffers match plan")?;
     if u.staged == 0 || u.last_cb0[..] != root0[..1536] {
         up.write(&u.cb0, 0, &root0[..1536]);
         u.last_cb0.copy_from_slice(&root0[..1536]);
+    }
+    let buffers = &gpu.palette_plan.buffers;
+    if ahead.is_some_and(|p| p.copy(up, Set::Caster, buffers, u.palette_state.last_skin.as_ref(), |bi| &u.palettes[bi])) {
+        u.palette_state = PaletteState { last_skin: Some(skin.clone()), settled: false, packed: Vec::new() };
+        return Ok(());
     }
     write_palettes(&gpu.palette_plan, &mut u.palette_state, skin, |bi, offset, bytes| {
         up.write(&u.palettes[bi], offset, bytes);
@@ -1005,10 +980,8 @@ mod tests {
         raw
     }
 
-    fn make_pose(bones: usize, tag: f32) -> Vec<[f32; 16]> {
-        (0..bones)
-            .map(|b| std::array::from_fn(|k| tag * 100.0 + (b as f32) * 16.0 + (k as f32) * 0.25))
-            .collect()
+    fn make_pose(bones: usize, tag: f32) -> Skin {
+        Arc::new((0..bones).map(|b| std::array::from_fn(|k| tag * 100.0 + (b as f32) * 16.0 + (k as f32) * 0.25)).collect())
     }
 
     fn assert_windows_match(
@@ -1036,7 +1009,7 @@ mod tests {
         }
     }
 
-    fn run_write(plan: &PalettePlan, state: &mut PaletteState, bufs: &mut [Vec<u8>], pose: &[[f32; 16]]) -> Vec<(usize, u64, usize)> {
+    fn run_write(plan: &PalettePlan, state: &mut PaletteState, bufs: &mut [Vec<u8>], pose: &Skin) -> Vec<(usize, u64, usize)> {
         let mut writes = Vec::new();
         write_palettes(plan, state, pose, |bi, offset, bytes| {
             let off = offset as usize;
@@ -1196,7 +1169,7 @@ mod tests {
         assert!(write_palettes(&plan, &mut state, &short_pose, |_, _, _| {}).is_err());
         assert!(state.last_skin.is_none() && !state.settled);
         let mut nan_pose = make_pose(8, 1.0);
-        nan_pose[2][0] = f32::NAN;
+        Arc::make_mut(&mut nan_pose)[2][0] = f32::NAN;
         assert!(write_palettes(&plan, &mut state, &nan_pose, |_, _, _| {}).is_err());
         assert!(state.last_skin.is_none() && !state.settled);
     }
@@ -1280,7 +1253,7 @@ mod tests {
     }
 
     /// The pose sequence of a moving, settling, repeating and reversing unit.
-    fn sequence(bones: usize) -> Vec<Vec<[f32; 16]>> {
+    fn sequence(bones: usize) -> Vec<Skin> {
         let tags = [1.0, 1.0, 2.0, 3.0, 3.0, 3.0, 4.0, 3.0, 5.0, 5.0, 1.0];
         tags.iter().map(|&t| make_pose(bones, t)).collect()
     }
@@ -1294,7 +1267,7 @@ mod tests {
                 let got = collect_writes(|w| write_palettes(&plan, &mut state, pose, w)).unwrap();
                 let want = collect_writes(|w| reference_write_palettes(&plan, &mut last_skin, &mut settled, pose, w)).unwrap();
                 assert_eq!(got, want, "frame {frame}");
-                assert_eq!((state.last_skin.as_ref(), state.settled), (last_skin.as_ref(), settled), "state frame {frame}");
+                assert_eq!((state.last_skin.as_deref(), state.settled), (last_skin.as_ref(), settled), "state frame {frame}");
                 if let Some(packed) = state.packed_for(&plan) {
                     let mut scratch = [0u8; crate::palette_pack::PREV];
                     for (bi, buf) in plan.buffers.iter().enumerate() {
@@ -1305,6 +1278,33 @@ mod tests {
                     panic!("frame {frame}: a successful write keeps the packed cache");
                 }
             }
+        }
+    }
+
+    /// A moved pose packed ahead gives the writes of `write_palettes` in the same order; a held one is left to it.
+    #[test]
+    fn palettes_packed_ahead_are_the_writes_of_the_stage() {
+        for (plan, bones) in plans() {
+            let mut state = PaletteState::default();
+            let (mut bytes, mut moved) = (Vec::new(), 0);
+            for (frame, pose) in sequence(bones).iter().enumerate() {
+                let last = state.last_skin.clone();
+                let ahead = last.as_ref().map(|last| {
+                    let mut p = Plan::default();
+                    p.add(Set::Caster, &plan.buffers, Some(last));
+                    p.pack(pose, &mut bytes)
+                });
+                let got = ahead.as_ref().and_then(|p| p.writes(Set::Caster, &plan.buffers, last.as_ref())).map(|w| w.map(|(bi, at, r)| (bi, at, bytes[r].to_vec())).collect::<Vec<_>>());
+                let want = collect_writes(|w| write_palettes(&plan, &mut state, pose, w)).unwrap();
+                assert_eq!(got.is_some(), last.is_some_and(|l| l != *pose), "frame {frame}");
+                if let Some(got) = got {
+                    assert_eq!(got, want, "frame {frame}");
+                    assert!(!state.settled);
+                    state.packed.clear();
+                    moved += 1;
+                }
+            }
+            assert_eq!(moved, 6);
         }
     }
 

@@ -2268,6 +2268,8 @@ pub struct ActorGpu {
     /// The unit's per-mesh bone palette (CB2 of the key-4 VS) and the mesh's group 0;
     /// empty on the raw20 path.
     palettes: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
+    /// The distinct buffers of `palettes` and the rows each holds (None for a CPU-skinned actor).
+    palette_buffers: Option<(std::sync::Arc<Vec<crate::palette_pack::BufferPlan>>, Vec<wgpu::Buffer>)>,
     /// The bytes last written to `root16` (empty = unknown).
     root16_written: std::sync::Mutex<Vec<u8>>,
     /// Per-instance dynamic `CB4` ring and `t14` threshold pipelines for secondary-threshold groups.
@@ -2570,6 +2572,7 @@ impl ActorGpu {
             pipeline: pipeline.pipeline.clone(),
             highlight_pipeline: Some(pipeline.highlight[0].clone()),
             palettes: vec![],
+            palette_buffers: None,
             root16_written: Default::default(),
             threshold,
             receipt: json!({"draws": bound, "root0_from": "canonical setter over the donor bank with actor world rows", "lighting": "MapEnvironment::bank_unit (SH/day/exposure rows, view direction, character darkness), unit-light flag on"}),
@@ -5881,7 +5884,7 @@ impl PlayerActor {
                     self.set.pose_matrices_key(&pk)?
                 }
             };
-            self.gpu.as_ref().ok_or_else(|| bad("bound actor"))?.write_palettes(up, &self.set, &pm.skin)?;
+            self.gpu.as_ref().ok_or_else(|| bad("bound actor"))?.write_palettes(up, &pm.skin)?;
             if skin_worker_pose_on() {
                 worker_pose = Some(pm);
             }

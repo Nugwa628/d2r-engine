@@ -35,6 +35,8 @@
 use super::{bad, ActorGpu, ActorGroup, ActorSet, BoundDraws, BANK_BYTES};
 use crate::map_standard::{BindingKind, Reflected, StandardPipeline, StandardStage};
 use crate::map_terrain::BankRing;
+use crate::palette_ahead::{Packed, Plan, Set};
+use crate::palette_pack::BufferPlan;
 use crate::{need, Result};
 use serde_json::{json, Value};
 use std::sync::{Arc, OnceLock};
@@ -526,6 +528,8 @@ pub struct SetSkin {
     /// loadperf Report 86: multi-bucket packed palette layout when single-bucket `pack`
     /// overflows `PREV` (`D2R_PALETTE_MULTIPACK=0` off).
     multipack: Option<crate::palette_pack::MultiPack>,
+    /// The palette buffers of a unit bound packed, multipacked or with one buffer per mesh.
+    plans: [Arc<Vec<BufferPlan>>; 3],
 }
 impl SetSkin {
     fn new(device: &wgpu::Device, set: &ActorSet) -> Result<Self> {
@@ -549,7 +553,11 @@ impl SetSkin {
             None
         };
         println!("{}", crate::palette_pack::line(&set.entity, &lens, joints, pack.as_ref()));
-        Ok(Self { meshes, pack, multipack })
+        let bones = |mi: usize| meshes[mi].2.clone();
+        let packed = pack.iter().map(|p| BufferPlan { entries: p.bases.iter().enumerate().map(|(mi, &base)| (bones(mi), base)).collect(), extent: p.extent, size: p.size });
+        let buckets = multipack.iter().flat_map(|m| &m.buckets).map(|b| BufferPlan { entries: b.meshes.iter().map(|&(mi, base)| (bones(mi), base)).collect(), extent: b.extent, size: b.size });
+        let plans = [packed.collect(), buckets.collect(), meshes.iter().map(|m| BufferPlan::single(&m.2)).collect()].map(Arc::new);
+        Ok(Self { meshes, pack, multipack, plans })
     }
 }
 fn set_skin(device: &wgpu::Device, set: &ActorSet) -> Result<Arc<SetSkin>> {
@@ -605,71 +613,31 @@ impl ActorGpu {
         !self.palettes.is_empty()
     }
     /// Rewrites the used palette rows of every mesh for a new pose (current and previous = current).
-    pub fn write_palettes(&self, w: &mut dyn crate::upload::Write, set: &ActorSet, skin: &[[f32; 16]]) -> Result<()> {
-        let kind = set.skin4.get().and_then(|s| s.as_ref().ok()).ok_or_else(|| bad("gpuskin: kind meshes absent"))?;
-        need(kind.meshes.len() == self.palettes.len(), "gpuskin: one palette per bound mesh")?;
-        let multipack_on = crate::palette_pack::multipack_on();
-        // A unit bound with one packed palette buffer gets its current rows region twice
-        // (current at 0, previous = current at 12288): 2 writes per unit instead of 2 per mesh.
-        if let (Some(pack), Some((buf, _))) = (kind.pack.as_ref(), self.palettes.first()) {
-            if self.palettes.iter().all(|(b, _)| b == buf) {
-                if multipack_on {
-                    let mut stack = [0u8; crate::palette_pack::PREV];
-                    for ((.., palette), &base) in kind.meshes.iter().zip(&pack.bases) {
-                        palette_rows_into(skin, palette, &mut stack[base..base + palette.len() * 48])?;
-                    }
-                    let current = &stack[..pack.extent];
-                    w.write(buf, 0, current);
-                    w.write(buf, crate::palette_pack::PREV as u64, current);
-                    return Ok(());
-                }
-                let mut rows = Vec::new();
-                let mut all = Vec::with_capacity(kind.meshes.len());
-                for (.., palette) in &kind.meshes {
-                    palette_rows(skin, palette, &mut rows)?;
-                    all.push(std::mem::take(&mut rows));
-                }
-                let current = pack.current(all.iter().map(|r| &r[..]));
-                w.write(buf, 0, &current);
-                w.write(buf, crate::palette_pack::PREV as u64, &current);
-                return Ok(());
-            }
-        }
-        // loadperf Report 86: multi-bucket packed palettes (2 writes per bucket, 0 heap allocs).
-        if multipack_on
-            && let Some(mp) = kind.multipack.as_ref()
-            && mp.mesh_slot.len() == self.palettes.len()
-        {
-            let mut stack = [0u8; crate::palette_pack::PREV];
-            for bucket in &mp.buckets {
-                if bucket.extent == 0 {
-                    continue;
-                }
-                stack[..bucket.extent].fill(0);
-                let mut buf_opt: Option<&wgpu::Buffer> = None;
-                for &(mi, base) in &bucket.meshes {
-                    let palette = &kind.meshes[mi].2;
-                    palette_rows_into(skin, palette, &mut stack[base..base + palette.len() * 48])?;
-                    buf_opt = Some(&self.palettes[mi].0);
-                }
-                if let Some(buf) = buf_opt {
-                    let current = &stack[..bucket.extent];
-                    w.write(buf, 0, current);
-                    w.write(buf, crate::palette_pack::PREV as u64, current);
-                }
-            }
-            return Ok(());
-        }
-        let mut rows = Vec::new();
-        for ((buf, _), (.., palette)) in self.palettes.iter().zip(&kind.meshes) {
-            palette_rows(skin, palette, &mut rows)?;
-            if rows.is_empty() {
-                continue;
-            }
-            w.write(buf, 0, &rows);
-            w.write(buf, (crate::map_hair::PREVIOUS_ENTRY * 48) as u64, &rows);
+    pub fn write_palettes(&self, w: &mut dyn crate::upload::Write, skin: &[[f32; 16]]) -> Result<()> {
+        let (plans, buffers) = self.palette_buffers.as_ref().ok_or_else(|| bad("gpuskin: kind meshes absent"))?;
+        let mut stack = [0u8; crate::palette_pack::PREV];
+        for (plan, buf) in plans.iter().zip(buffers).filter(|(p, _)| p.extent != 0) {
+            let current = &mut stack[..plan.extent];
+            plan.pack(skin, current)?;
+            w.write(buf, 0, current);
+            w.write(buf, crate::palette_pack::PREV as u64, current);
         }
         Ok(())
+    }
+    /// [`Self::write_palettes`] from the bytes a worker packed for the same pose, else written here.
+    pub fn stage_palettes(&self, up: &mut crate::upload::Writer<'_>, skin: &[[f32; 16]], ahead: Option<&Packed>) -> Result<()> {
+        if let (Some(p), Some((plans, buffers))) = (ahead, &self.palette_buffers)
+            && p.copy(up, Set::Body, plans, None, |i| &buffers[i])
+        {
+            return Ok(());
+        }
+        self.write_palettes(up, skin)
+    }
+    /// Adds the body palettes to `plan` ([`crate::palette_ahead`]).
+    pub fn plan_palettes(&self, plan: &mut Plan) {
+        if let Some((plans, _)) = &self.palette_buffers {
+            plan.add(Set::Body, plans, None);
+        }
     }
 }
 
@@ -852,6 +820,11 @@ pub fn bind_unit_with_pipeline(
         let group0 = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("1142 key-4 actor mesh"), layout: &pipe.layout0, entries: &e0 });
         palettes.push((buf, group0));
     }
+    let palette_buffers = match (&packed, &multipacked) {
+        (Some((_, buf)), _) => (kind.plans[0].clone(), vec![buf.clone()]),
+        (None, Some((_, bufs))) => (kind.plans[1].clone(), bufs.clone()),
+        (None, None) => (kind.plans[2].clone(), palettes.iter().map(|p| p.0.clone()).collect()),
+    };
     let group0 = palettes.first().map(|p| p.1.clone()).ok_or_else(|| bad("gpuskin: no drawn mesh"))?;
     let mirrored = crate::map_standard::mirror_selector(&crate::map_standard::root0_world(&source_bank[..1536]));
     need(!mirrored, "actor world is not mirrored")?;
@@ -865,7 +838,8 @@ pub fn bind_unit_with_pipeline(
         pipeline: pipe.pipeline.clone(),
         highlight_pipeline: None,
         receipt: json!({"draws": bound, "skinning": "GPU, original vs_models_v key 4 (perf item 3c)", "root0_from": "canonical setter over the donor bank with actor world rows"}),
-        palettes: palettes,
+        palettes,
+        palette_buffers: Some(palette_buffers),
         root16_written: Default::default(),
         threshold: None,
     })
@@ -935,6 +909,7 @@ pub fn bind_variant_shared(
                     "sharedGeometry": true,
                 }),
                 palettes: primary.palettes.clone(),
+                palette_buffers: primary.palette_buffers.clone(),
                 root16_written: Default::default(),
                 threshold: None,
             });
@@ -980,6 +955,7 @@ pub fn bind_variant_shared(
             "sharedGeometry": true,
         }),
         palettes: Vec::new(),
+        palette_buffers: None,
         root16_written: Default::default(),
         threshold: None,
     })

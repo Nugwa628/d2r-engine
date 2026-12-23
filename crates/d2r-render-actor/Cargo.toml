@@ -52,6 +52,10 @@ d2r-map = { path = "../d2r-map" }
 d2r-ngx-nr = { path = "../d2r-ngx-nr", optional = true }
 d2r-ngx-sr = { path = "../d2r-ngx-sr", optional = true }
 
+[dev-dependencies]
+# The no-op backend keeps buffer contents: upload tests without a GPU.
+wgpu = { workspace = true, features = ["noop"] }
+
 [features]
 # Allows the crossing fixture to retain the authored start piece's render frame.
 hybrid-crossing-fixture = ["map-viewer", "d2r-render-display/hybrid-crossing-fixture"]

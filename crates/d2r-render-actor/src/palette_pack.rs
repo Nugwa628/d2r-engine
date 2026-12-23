@@ -50,6 +50,51 @@ pub fn joints_within(raw28: &[u8], palette_len: usize) -> bool {
     raw28.len() % 28 == 0 && raw28.chunks_exact(28).all(|r| r[12..16].iter().all(|&j| (j as usize) < palette_len))
 }
 
+/// One palette buffer of a unit: the mesh palettes whose rows it holds and their window bases.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BufferPlan {
+    pub entries: Vec<(Vec<u32>, usize)>,
+    /// End of the current rows (the previous rows start at [`PREV`]).
+    pub extent: usize,
+    pub size: usize,
+}
+
+impl BufferPlan {
+    /// The buffer of one mesh alone.
+    pub fn single(bones: &[u32]) -> Self {
+        let entries = if bones.is_empty() { Vec::new() } else { vec![(bones.to_vec(), 0)] };
+        Self { entries, extent: bones.len() * 48, size: WINDOW }
+    }
+
+    /// Writes the rows of `pose` into `dst` (`extent` bytes), zero between the meshes.
+    pub fn pack(&self, pose: &[[f32; 16]], dst: &mut [u8]) -> crate::Result<()> {
+        crate::need(dst.len() == self.extent, "palette destination byte length")?;
+        if self.entries.len() > 1 {
+            dst.fill(0);
+        }
+        for (bones, base) in &self.entries {
+            write_rows(pose, bones, &mut dst[*base..*base + bones.len() * 48])?;
+        }
+        Ok(())
+    }
+}
+
+/// One mesh palette's rows in the [`crate::map_hair::palette_rows`] layout.
+fn write_rows(pose: &[[f32; 16]], bones: &[u32], dst: &mut [u8]) -> crate::Result<()> {
+    crate::need(bones.len() <= crate::map_hair::PREVIOUS_ENTRY, "mesh palette fits 256 entries")?;
+    for (&bone, row) in bones.iter().zip(dst.chunks_exact_mut(48)) {
+        let m = pose.get(bone as usize).ok_or_else(|| crate::Error::Invalid("palette bone outside the pose".into()))?;
+        let mut finite = true;
+        for (i, out) in row.chunks_exact_mut(4).enumerate() {
+            let v = m[(i % 4) * 4 + i / 4];
+            finite &= v.is_finite();
+            out.copy_from_slice(&v.to_le_bytes());
+        }
+        crate::need(finite, "finite skin matrix")?;
+    }
+    Ok(())
+}
+
 /// The packed layout of one unit's mesh palettes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pack {

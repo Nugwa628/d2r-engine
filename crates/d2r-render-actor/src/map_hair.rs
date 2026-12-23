@@ -794,6 +794,11 @@ struct HairMeshGpu {
     vs_weighted: Option<wgpu::BindGroup>,
     draws: Vec<HairDraw>,
 }
+/// The skin matrices to write, and their shared copy when the caller has one.
+struct Pose<'a> {
+    skin: &'a [[f32; 16]],
+    shared: Option<&'a crate::palette_ahead::Skin>,
+}
 /// Frame-bank roots copied into the hair programs' static CBs: (binding name, bank root).
 pub const HAIR_ROOTS: [(&str, usize); 6] = [("VS CB0", 0), ("VS CB3", 3), ("PS CB0", 14), ("PS CB1", 15), ("PS CB3", 17), ("PS CB10", 24)];
 
@@ -1160,7 +1165,9 @@ pub struct HairGpu {
     _static: Vec<wgpu::Buffer>,
     /// The shared pipelines, samplers, reflectance volumes and zero images (kept alive).
     _shared: Arc<HairShared>,
-    previous: Option<Vec<[f32; 16]>>,
+    previous: Option<crate::palette_ahead::Skin>,
+    /// The rows of each mesh's palette buffer (`meshes` order).
+    palette_plans: Arc<Vec<crate::palette_pack::BufferPlan>>,
     root16: Vec<u8>,
     /// The bytes last written to the 6 root buffers, ps6 and ps2 (empty = unknown).
     written: [Vec<u8>; 8],
@@ -1397,6 +1404,7 @@ impl HairGpu {
             weighted_targets: None,
             weighted_reported: false,
             weighted_draws: 0,
+            palette_plans: Arc::new(gpu_meshes.iter().map(|m| crate::palette_pack::BufferPlan::single(&m.bones)).collect()),
             meshes: gpu_meshes,
             roots,
             ps6,
@@ -1418,7 +1426,7 @@ impl HairGpu {
     }
     /// Stage the original variant channels already packed in the actor's bank.
     pub fn stage_variant(&mut self, queue: &wgpu::Queue, bank: &[u8], source_bank: &[u8], skin: &[[f32; 16]]) -> Result<()> {
-        self.stage_bank(&mut crate::upload::Queued(queue), bank, None, source_bank, skin, false, true)
+        self.stage_bank(&mut crate::upload::Queued(queue), bank, None, source_bank, Some(Pose { skin, shared: None }), false, true)
     }
     /// `stage` into any write sink (the monster stage's belt).
     pub fn stage_via(&mut self, queue: &mut dyn crate::upload::Write, bank: &[u8], source_bank: &[u8], skin: &[[f32; 16]]) -> Result<()> {
@@ -1427,7 +1435,7 @@ impl HairGpu {
     /// [`Self::stage_via`] with root 0 taken from `root0` (the unit's
     /// own root 0) and the other roots from `bank` (the donor's shared frame bank); the same bytes per root.
     pub fn stage_via_root0(&mut self, queue: &mut dyn crate::upload::Write, bank: &[u8], root0: Option<&[u8]>, source_bank: &[u8], skin: &[[f32; 16]]) -> Result<()> {
-        self.stage_donor(queue, bank, root0, source_bank, skin, false)
+        self.stage_bank(queue, bank, root0, source_bank, Some(Pose { skin, shared: None }), false, false)
     }
     /// The donor root set this fur is bound to (None = its own root buffers).
     pub fn donor_roots_id(&self) -> Option<u64> {
@@ -1435,19 +1443,32 @@ impl HairGpu {
     }
     /// [`Self::stage_via_root0`]; `donor_staged` = the donor's root set holds this
     /// stage's `bank` roots ([`FurRoots::stage`]), so only root 0 of the bank roots is written here. A fur bound
-    /// to a donor root set takes only that donor's shared bank (`root0` given).
-    pub fn stage_donor(&mut self, queue: &mut dyn crate::upload::Write, bank: &[u8], root0: Option<&[u8]>, source_bank: &[u8], skin: &[[f32; 16]], donor_staged: bool) -> Result<()> {
-        self.stage_bank(queue, bank, root0, source_bank, skin, donor_staged, false)
+    /// to a donor root set takes only that donor's shared bank (`root0` given). `ahead`: the palettes of `skin` when
+    /// a worker packed them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_donor(&mut self, up: &mut crate::upload::Writer<'_>, bank: &[u8], root0: Option<&[u8]>, source_bank: &[u8], skin: &crate::palette_ahead::Skin, ahead: Option<&crate::palette_ahead::Packed>, donor_staged: bool) -> Result<()> {
+        let copied = ahead.is_some_and(|p| p.copy(up, crate::palette_ahead::Set::Fur, &self.palette_plans, self.previous.as_ref(), |i| &self.meshes[i].palette));
+        if copied {
+            self.previous = Some(skin.clone());
+            self.palette_held = false;
+        }
+        self.stage_bank(up, bank, root0, source_bank, (!copied).then_some(Pose { skin, shared: Some(skin) }), donor_staged, false)
+    }
+    /// Adds the fur palettes to `plan` ([`crate::palette_ahead`]).
+    pub fn plan_palettes(&self, plan: &mut crate::palette_ahead::Plan) {
+        if let (true, Some(previous)) = (crate::shared_bank::fur_rows_on(), &self.previous) {
+            plan.add(crate::palette_ahead::Set::Fur, &self.palette_plans, Some(previous));
+        }
     }
 
-    fn stage_bank(&mut self, queue: &mut dyn crate::upload::Write, bank: &[u8], root0: Option<&[u8]>, source_bank: &[u8], skin: &[[f32; 16]], donor_staged: bool, source_palette: bool) -> Result<()> {
+    fn stage_bank(&mut self, queue: &mut dyn crate::upload::Write, bank: &[u8], root0: Option<&[u8]>, source_bank: &[u8], pose: Option<Pose<'_>>, donor_staged: bool, source_palette: bool) -> Result<()> {
         need(bank.len() == crate::map_terrain::BANK_BYTES && source_bank.len() == crate::map_terrain::BANK_BYTES && root0.is_none_or(|r| r.len() == 1536), "whole28 banks")?;
         need(self.donor_roots.is_none() || root0.is_some(), "a fur bound to a donor root set staged with its donor's shared bank")?;
         let donor_staged = donor_staged && self.donor_roots.is_some();
         // A constant buffer whose bytes equal the bytes last written to it is not written
         // again (it holds them); D2R_FUR_UNCHANGED=0 writes every stage.
         let track = crate::shared_bank::fur_unchanged_on();
-        let [w0, w1, w2, w3, w4, w5, w6, w7] = &mut self.written;
+        let [w0, w1, w2, w3, w4, w5, w6, _] = &mut self.written;
         let mut written = [w0, w1, w2, w3, w4, w5];
         for (((_, r), buf), last) in HAIR_ROOTS.iter().zip(&self.roots).zip(written.iter_mut()).take(if donor_staged { 1 } else { HAIR_ROOTS.len() }) {
             let bytes = match (r, root0) {
@@ -1457,10 +1478,36 @@ impl HairGpu {
             crate::shared_bank::write_changed(queue, buf, last, bytes, track);
         }
         crate::shared_bank::write_changed(queue, &self.ps6, w6, &source_bank[20 * 1536..21 * 1536], track);
-        let mut previous = self.previous.take().unwrap_or_else(|| skin.to_vec());
         // Used palette rows only, the null-read report rebuilt only when its words change,
         // the previous-pose allocation reused; D2R_FUR_ROWS=0 off.
         let use_palette_rows = crate::shared_bank::fur_rows_on();
+        if let Some(pose) = pose {
+            self.write_palettes(queue, pose, use_palette_rows)?;
+        }
+        // PS CB2 follows the frame bank (player rows 18..20 may change with the profile).
+        let root16 = &bank[16 * 1536..17 * 1536];
+        self.root16 = hair_root16(root16);
+        if source_palette {
+            let n = TRANSFORMS_BYTES;
+            self.root16[..n].copy_from_slice(&root16[..n]);
+        }
+        crate::shared_bank::write_changed(queue, &self._static[0], &mut self.written[7], &self.root16, track); // _static[0] = ps2; hitch HOOK (crowd cut 3)
+        if use_palette_rows {
+            // The report is rebuilt only when its words change (same Value as null_reads).
+            let w = NullWords::read(bank, &self.root16);
+            if !self.reads.is_some_and(|r| r.same(&w)) {
+                self.last_reads = w.report();
+                self.reads = Some(w);
+            }
+        } else {
+            self.reads = None;
+            self.last_reads = null_reads(bank, &self.root16);
+        }
+        Ok(())
+    }
+    /// The palettes of `pose` and of the pose before it.
+    fn write_palettes(&mut self, queue: &mut dyn crate::upload::Write, Pose { skin, shared }: Pose<'_>, use_palette_rows: bool) -> Result<()> {
+        let mut previous = self.previous.take().unwrap_or_else(|| Arc::new(skin.to_vec()));
         // An unchanged pose (a corpse) keeps the palettes it holds; D2R_FUR_STILL=0 off.
         if crate::shared_bank::palette_write(&previous, skin, &mut self.palette_held, crate::shared_bank::fur_still_on()) {
             let mut rows = Vec::new();
@@ -1482,32 +1529,14 @@ impl HairGpu {
                 }
             }
         }
-        if use_palette_rows {
-            previous.clear();
-            previous.extend_from_slice(skin);
-            self.previous = Some(previous);
+        if let Some(shared) = shared {
+            previous = shared.clone();
         } else {
-            self.previous = Some(skin.to_vec());
+            let held = Arc::make_mut(&mut previous);
+            held.clear();
+            held.extend_from_slice(skin);
         }
-        // PS CB2 follows the frame bank (player rows 18..20 may change with the profile).
-        let root16 = &bank[16 * 1536..17 * 1536];
-        self.root16 = hair_root16(root16);
-        if source_palette {
-            let n = TRANSFORMS_BYTES;
-            self.root16[..n].copy_from_slice(&root16[..n]);
-        }
-        crate::shared_bank::write_changed(queue, &self._static[0], w7, &self.root16, track); // _static[0] = ps2; hitch HOOK (crowd cut 3)
-        if use_palette_rows {
-            // The report is rebuilt only when its words change (same Value as null_reads).
-            let w = NullWords::read(bank, &self.root16);
-            if !self.reads.is_some_and(|r| r.same(&w)) {
-                self.last_reads = w.report();
-                self.reads = Some(w);
-            }
-        } else {
-            self.reads = None;
-            self.last_reads = null_reads(bank, &self.root16);
-        }
+        self.previous = Some(previous);
         Ok(())
     }
     /// The weighted hair pass 0x2 and its resolve into `hdr`, after the host ASSAO
@@ -1655,7 +1684,7 @@ impl HairGpu {
 
     #[cold]
     pub(crate) fn bench_inputs(&self) -> Value {
-        json!({"retained_skin_sha256": self.previous.as_deref().map(crate::map_actor::bench_draw::matrices),
+        json!({"retained_skin_sha256": self.previous.as_ref().map(|p| crate::map_actor::bench_draw::matrices(p)),
             "root16_sha256": d2r_shader::sha256(&self.root16)})
     }
 

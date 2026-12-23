@@ -24,6 +24,8 @@ pub mod shared_bank; // hitch: crowd cut 1 (one frame bank per donor)
 #[cfg(feature = "map-shadow")]
 pub mod palette_pack; // hitch: crowd cut 4 (one key-4 palette buffer per unit)
 #[cfg(feature = "map-shadow")]
+pub mod palette_ahead; // The palettes of a posed unit packed on the pose worker
+#[cfg(feature = "map-shadow")]
 pub mod views_ahead;
 #[cfg(feature = "map-shadow")]
 pub mod actor_prepare_cache; // Player hair/skin preparations on disk (B12)

@@ -53,11 +53,39 @@ impl Belt {
     pub fn new(device: &wgpu::Device) -> Self {
         Self { belt: wgpu::util::StagingBelt::new(device.clone(), CHUNK) }
     }
+    /// Belt space of `size` bytes for bytes made off the frame thread, copied later with [`Writer::copy`]. It must be
+    /// filled or dropped before the belt is finished.
+    pub fn reserve(&mut self, size: u64) -> Option<Reserved> {
+        let size = wgpu::BufferSize::new(size)?;
+        let slice = self.belt.allocate(size, const { wgpu::BufferSize::new(wgpu::COPY_BUFFER_ALIGNMENT).unwrap() });
+        let region = Region { buffer: slice.buffer().clone(), offset: slice.offset() };
+        slice.get_mapped_range_mut().ok().map(|view| Reserved { view, region })
+    }
     /// Return the chunks closed by [`Writer::finish_deferred`] once the
     /// command buffer holding their copies was submitted (harmless when none is closed).
     pub fn recall(&mut self) {
         self.belt.recall();
     }
+}
+
+/// Mapped belt space not filled yet ([`Belt::reserve`]).
+pub struct Reserved {
+    view: wgpu::BufferViewMut,
+    region: Region,
+}
+
+impl Reserved {
+    /// Writes `bytes` (at most the reserved size) at the start of the space.
+    pub fn fill(mut self, bytes: &[u8]) -> Region {
+        self.view.slice(..bytes.len()).copy_from_slice(bytes);
+        self.region
+    }
+}
+
+/// Filled belt space, the source of [`Writer::copy`].
+pub struct Region {
+    buffer: wgpu::Buffer,
+    offset: u64,
 }
 
 /// One stage's writer: the open belt with its copy encoder, or the queue when off.
@@ -67,6 +95,14 @@ pub enum Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
+    /// Records the copy of `bytes` of `from` to `buf` at `offset` (lengths and offsets multiples of 4).
+    pub fn copy(&mut self, buf: &wgpu::Buffer, offset: u64, from: &Region, bytes: std::ops::Range<usize>) {
+        crate::crowd::WRITE_CALLS.fetch_add(1, Ordering::Relaxed); // Crowd split write count (timing only)
+        let Writer::Belt { encoder, writes, bytes: total, .. } = self else { unreachable!("belt space is reserved only while the belt is on") };
+        encoder.copy_buffer_to_buffer(&from.buffer, from.offset + bytes.start as u64, buf, offset, bytes.len() as u64);
+        *writes += 1;
+        *total += bytes.len() as u64;
+    }
     /// The belt writer when on (creating the belt in `slot` once), else the queue.
     pub fn open(slot: &'a mut Option<Belt>, device: &wgpu::Device, queue: &'a wgpu::Queue) -> Self {
         if !on() {
