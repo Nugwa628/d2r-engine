@@ -4,7 +4,8 @@
 //!
 //! - **Same loader, same resources.** The worker runs the install path for one kind: `KindActors::load_tier_body`
 //!   with the selectable set, from the host's installed-file reader and
-//!   `UnitKind::blank(monstats, token)` with the supplied entity path. The established pattern is
+//!   `UnitKind::blank(monstats, token)` with the supplied entity path. The blank kind takes its monstats2 component
+//!   lists ([`table_components`]), so its body variant is the install-time kind's. The established pattern is
 //!   `ranked_bodies.rs`, which loads raised-skeleton bodies the same way.
 //!   - One actor set per kind: skeleton, meshes, clips, attachments.
 //!   - Textures are uploaded once per kind: on the loader thread (warm-up below), else at its first staged unit.
@@ -168,11 +169,15 @@ pub(super) struct OnDemand {
 fn load_one(read: &Reader, monstats: &str, entity_path: &str) -> Loaded {
     let token = entity_path.rsplit('/').next().and_then(|name| name.strip_suffix(".json"))
         .filter(|token| !token.is_empty()).ok_or_else(|| format!("invalid entity path {entity_path}"))?;
-    let kind = UnitKind::blank(monstats, token);
+    let mut kind = UnitKind::blank(monstats, token);
     let entity = read(entity_path).and_then(|e| {
         let e = super::strip_valkyrie_vfx_shell(monstats, e);
         declared(&e)
     });
+    match table_components(read, &kind, entity.as_ref().ok()) {
+        Ok(components) => kind.components = components,
+        Err(why) => println!("906 monster kind {monstats} component lists not taken: {why}"),
+    }
     let (a, _) = KindActors::load_tier_body_at(read, kind, 0, true, entity_path.to_owned())?;
     let looks = match (entity, Tags::of_set(&a.set)) {
         (Ok(declared), Some(tags)) => Ok((declared, tags)),
@@ -180,6 +185,21 @@ fn load_one(read: &Reader, monstats: &str, entity_path: &str) -> Loaded {
         (_, None) => Err(format!("{monstats}: mesh part tags incomplete; plain body")),
     };
     Ok((a, looks, false))
+}
+
+/// The 16 monstats2 component lists of an on-demand kind, read as for an install-time kind
+/// ([`crate::map_monsters::kind_from_tables`]); every other field stays the blank kind's. They decide the body variant
+/// ([`crate::map_units::body_variant`]). A variant the entity declares no torso part for is refused, so the kind keeps
+/// `lit`.
+fn table_components(read: &dyn Fn(&str) -> Result<Vec<u8>, String>, kind: &UnitKind, declared: Option<&Declared>) -> Result<Vec<Vec<String>>, String> {
+    let text = |rel: &str| read(rel).map(|b| String::from_utf8_lossy(&b).into_owned());
+    let (monstats, monstats2) = (text("data/global/excel/monstats.txt")?, text("data/global/excel/monstats2.txt")?);
+    let (table, _) = crate::map_monsters::kind_from_tables(kind.clone(), &monstats, &monstats2);
+    let variant = crate::map_units::body_variant(&table);
+    if variant != "lit" && !declared.is_some_and(|d| d.body.contains(&("torso".to_owned(), variant.clone()))) {
+        return Err(format!("TRv body variant {variant} is no torso part of the entity, lit kept"));
+    }
+    Ok(table.components)
 }
 
 /// Compile-time check: a loaded kind crosses from the worker to the frame thread.
@@ -377,6 +397,31 @@ fn kind_gap(name: &str, error: &KindPrepareError) -> String {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    /// An on-demand kind takes its monstats2 lists through MonStatsEx: Blood Raven draws her TRv `hvy` body when her
+    /// entity declares it, and a kind that lists `lit` keeps it.
+    #[test]
+    fn on_demand_kinds_take_their_monstats2_lists() {
+        use crate::map_units::{body_variant, COMPONENT_RH};
+        let monstats = "Id\thcIdx\tBaseId\tMonStatsEx\nbloodraven\t267\tbloodraven\traven2\nskeleton1\t0\tskeleton1\tskeleton1\n";
+        let monstats2 = "Id\tHDv\tTRv\tRHv\nraven2\tbrv\thvy\tlit\nskeleton1\t\"cap,skp\"\t\"med,lit\"\taxe\n";
+        let read = |rel: &str| match rel {
+            "data/global/excel/monstats.txt" => Ok(monstats.as_bytes().to_vec()),
+            "data/global/excel/monstats2.txt" => Ok(monstats2.as_bytes().to_vec()),
+            _ => Err(format!("{rel} missing")),
+        };
+        let torso = |variant: &str| Declared { body: [("torso".to_owned(), variant.to_owned())].into(), ..Default::default() };
+        let raven = UnitKind::blank("bloodraven", "bloodraven");
+        let k = UnitKind { components: table_components(&read, &raven, Some(&torso("hvy"))).unwrap(), ..raven.clone() };
+        assert_eq!((body_variant(&k).as_str(), k.components[COMPONENT_RH].as_slice()), ("hvy", &["lit".to_owned()][..]));
+        assert!(table_components(&read, &raven, Some(&torso("lit"))).is_err(), "no such torso: lit kept");
+        assert!(table_components(&read, &raven, None).is_err(), "no declarations: lit kept");
+        let skeleton = UnitKind::blank("skeleton1", "skeleton1");
+        let k = UnitKind { components: table_components(&read, &skeleton, Some(&torso("lit"))).unwrap(), ..skeleton.clone() };
+        assert_eq!((body_variant(&k).as_str(), k.components[0].len()), ("lit", 2));
+        let none = |_: &str| Err::<Vec<u8>, String>("no storage".into());
+        assert!(table_components(&none, &raven, Some(&torso("hvy"))).is_err(), "no tables: blank lists kept");
+    }
 
     /// A kind that cannot be prepared is withheld and is no failure of the world that asked for it
     /// (its close stays clean, so the next world opens on the shared device).
