@@ -5,8 +5,9 @@ use super::super::item_gleam::GleamOwner;
 use crate::ground_actors::GroundItemActors;
 use crate::map_particles::{
     Catalogue, ParticleStreamer,
-    cast::{CastFx, Release},
+    cast::{self, CastFx, Release},
     castapi::EffectUnit,
+    castbg,
     native_particles::NativeEffect,
 };
 use crate::prepared::packaging::{
@@ -138,15 +139,20 @@ impl Pillars {
             None => {
                 // Overlay 182 is prepared under its exact definition path. GPU
                 // records are keyed by that string, even on case-insensitive CASC.
-                let e = if s.catalogue.effects.contains_key(PROGRAM) {
-                    match crate::map_particles::cast::bound_now(PROGRAM) {
-                        Some(e) => e,
-                        None if crate::map_particles::cast::effect_available(PROGRAM) => return Ok(None),
-                        None => return Err("overlay 182 missing its prepared native effect".into()),
+                let listed = s.catalogue.effects.contains_key(PROGRAM);
+                let e = if let Some(e) = cast::bound_now(PROGRAM) {
+                    if !listed {
+                        return Ok(None);
                     }
+                    e
+                } else if cast::effect_available(PROGRAM) || castbg::preparing().is_some() {
+                    return Ok(None);
+                } else if listed {
+                    return Err("overlay 182 missing its prepared native effect".into());
                 } else {
                     // Standalone CPU streams have no world preparation pass.
                     let e = bind()?;
+                    cast::enqueue_lazy_effect(PROGRAM.into(), e.effect.clone());
                     let mut effects = s.catalogue.effects.clone();
                     effects.insert(PROGRAM.into(), e.effect.clone());
                     s.catalogue = Arc::new(Catalogue { effects });

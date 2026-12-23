@@ -52,13 +52,14 @@ impl Build {
         let mut pool = (pipes::pipeline_threads() > 0 && !later.is_empty())
             .then(|| pipes::Pool::start(&device, compare, first, std::mem::take(&mut ready), std::mem::take(&mut later), true, pipes::pipeline_threads(), cancel.clone()));
         let mut laps = GpuTimings::default();
+        let mut spare = BTreeMap::new();
         let mut ahead = stream::read_ahead(&device, &effects.values().collect::<Vec<_>>(), &shared, &mut laps, cancel);
         for (key, effect) in effects {
             if d2r_assets::stop::requested() || cancel.load(Ordering::Acquire) {
                 break;
             }
             let jobs: Vec<(usize, usize)> = (0..effect.records.len()).map(|r| (r, of_record[&(key.clone(), r)])).collect();
-            let (r, _) = stream::build_effect(&device, &queue, compare, key, effect, &jobs, &mut bindings, pool.as_mut(), &mut ready, &mut later, &mut shared, &mut ahead, &mut laps, cancel);
+            let (r, _) = stream::build_effect(&device, &queue, compare, key, effect, &jobs, &mut bindings, pool.as_mut(), &mut ready, &mut later, &mut spare, &mut shared, &mut ahead, &mut laps, cancel);
             if tx.send((key.clone(), r)).is_err() {
                 break; // the particles GPU closed
             }
@@ -136,14 +137,18 @@ impl MapParticlesGpu {
             for (key, r) in l.stream.take() {
                 let Ok((mut built, mut records)) = r else { continue };
                 let first = self.pair_end();
-                for (n, (i, _)) in built.iter_mut().enumerate() {
-                    l.at.insert(*i, first + n);
-                    *i = first + n;
-                }
-                for (_, rg) in records.iter_mut().filter(|(_, rg)| rg.pair >= l.base) {
-                    rg.pair = l.at[&rg.pair];
-                }
-                if !absorb_chunks(&mut self.pairs, &mut self.records, self.lit.is_some(), self.soft.is_some(), vec![(key.clone(), Ok((built, records)))]) {
+                let numbers: Vec<usize> = built.iter().map(|(i, _)| *i).collect();
+                let used: Vec<usize> = records.iter().map(|(_, rg)| rg.pair).collect();
+                let Some((new, places)) = place(&numbers, &used, l.base, first, &l.at, |i| self.pairs.get(i).is_some_and(|p| p.is_some())) else {
+                    println!("906 particles: cast effect {key} WITHHELD (a shader pair it shares with a withheld effect is missing)");
+                    late_bind::gpu_failed(&key);
+                    continue;
+                };
+                built.iter_mut().for_each(|(i, _)| *i = new[i]);
+                records.iter_mut().zip(places).for_each(|((_, rg), i)| rg.pair = i);
+                if absorb_chunks(&mut self.pairs, &mut self.records, self.lit.is_some(), self.soft.is_some(), vec![(key.clone(), Ok((built, records)))]) {
+                    l.at.extend(new);
+                } else {
                     late_bind::gpu_failed(&key);
                 }
             }
@@ -170,5 +175,32 @@ impl MapParticlesGpu {
     fn pair_end(&self) -> usize {
         let late = self.late.as_ref().map(|l| l.end).into_iter().chain(self.deferred.as_ref().filter(|d| d.stream.is_some()).map(|d| d.end));
         late.fold(self.pairs.len(), usize::max)
+    }
+}
+
+/// Where an arrived effect's new pairs go, counted from `first`, and the place of each record's pair. `None`: a pair
+/// is neither among them nor `present`, as its own effect was withheld.
+fn place(built: &[usize], records: &[usize], base: usize, first: usize, at: &BTreeMap<usize, usize>, present: impl Fn(usize) -> bool) -> Option<(BTreeMap<usize, usize>, Vec<usize>)> {
+    let new: BTreeMap<usize, usize> = built.iter().enumerate().map(|(n, i)| (*i, first + n)).collect();
+    let of = |p: &usize| new.get(p).copied().or_else(|| if *p < base { Some(*p) } else { at.get(p).copied() }.filter(|i| present(*i)));
+    let places = records.iter().map(of).collect::<Option<Vec<_>>>()?;
+    Some((new, places))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_effect_whose_shared_pair_never_arrived_is_refused() {
+        let (base, none) = (4, BTreeMap::new());
+        let start = |i: usize| i < base;
+        // The effect that brought pair 4 was withheld: a second one with its own pair 5 cannot be placed.
+        assert_eq!(place(&[5], &[1, 4, 5], base, 6, &none, start), None);
+        assert_eq!(place(&[5], &[1, 5], base, 6, &none, start), Some((BTreeMap::from([(5, 6)]), vec![1, 6])));
+        // Pair 4 arrived at 6.
+        let at = BTreeMap::from([(4, 6)]);
+        assert_eq!(place(&[5], &[4, 5], base, 7, &at, |i| i < base || i == 6), Some((BTreeMap::from([(5, 7)]), vec![6, 7])));
+        assert_eq!(place(&[], &[4], base, 7, &at, start), None);
     }
 }

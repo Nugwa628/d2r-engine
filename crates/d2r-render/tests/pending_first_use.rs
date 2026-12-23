@@ -23,6 +23,8 @@ const NECROMANCER: u8 = 2;
 const NOVA: u32 = 92;
 /// Bone Spear, never cast before the point where it is checked.
 const SPEAR: u32 = 84;
+const BOLT: &str = "data/hd/vfx/particles/missiles/firebolt/vfx_firebolt_trail.particles";
+const PILLAR: &str = "data/hd/vfx/particles/overlays/object/horadric_light/FX_Horadric_Light.particles";
 const ACT1: &str = "1";
 const ACT2: &str = "40";
 /// One world open, load or close may take this long; anything longer counts as a hang.
@@ -274,8 +276,18 @@ fn loading(c: &Client) {
     cast::enqueue_lazy_effect("test/early".into(), effect);
     w.ready();
     println!("LOADED");
-    let e = some(&mut w);
-    let broken = ParticleEffect {
+    cast::enqueue_lazy_effect("test/broken".into(), broken(&some(&mut w)));
+    for _ in 0..300 {
+        w.frame();
+    }
+    assert_eq!(cast::first_use_waiting(), 0);
+    w.works(NOVA);
+    w.close();
+}
+
+/// `e` with textures that do not exist: its shader pairs build, its records do not.
+fn broken(e: &ParticleEffect) -> Arc<ParticleEffect> {
+    Arc::new(ParticleEffect {
         key: "test/broken".into(),
         bundle: e.bundle.clone(),
         duration: e.duration,
@@ -285,13 +297,40 @@ fn loading(c: &Client) {
         textures: e.textures.iter().map(|t| t.iter().map(|_| "/nowhere/missing.png".into()).collect()).collect(),
         atlas_tiles: e.atlas_tiles.clone(),
         direct_pvm: None,
-    };
-    cast::enqueue_lazy_effect("test/broken".into(), Arc::new(broken));
-    for _ in 0..300 {
+    })
+}
+
+/// Two effects of one batch share new shader pairs and the first to be built fails: the second still arrives.
+fn shared(c: &Client) {
+    let mut w = c.open(ACT1);
+    w.ready();
+    let bolt = cast::bound_effect(BOLT).expect("deferred, bound here");
+    cast::enqueue_lazy_effect("a/broken".into(), broken(&bolt.effect)); // built first: the lane goes by name
+    w.until("both are answered", |_| cast::first_use_waiting() == 0);
+    c.healthy();
+    w.works(NOVA);
+    w.close();
+}
+
+/// A dropped item's light pillar, whose program is deferred until then.
+fn pillar(c: &Client) {
+    use d2r_render::ground_actors::{GroundItemHost, GroundItemInput, ground_key};
+    let mut w = c.open(ACT1);
+    w.ready();
+    let key = ground_key(1, 7).unwrap();
+    let item = GroundItemInput { code: "gld", table: None, ground_hd: w.at, dropped: true, arrival: 1, gold: Some(500), origin_hd: None };
+    w.host.ground_item_actors(&[(key, item)]);
+    GroundItemHost::loot_pillars(&mut w.host, &[key]);
+    let shown = |w: &mut World| w.host.stage_parts().unwrap().0.p_streamer.casts.iter().any(|fx| fx.report.program == PILLAR && fx.report.drawn_max > 0);
+    let end = Instant::now() + PATIENCE;
+    while !shown(&mut w) {
+        assert!(Instant::now() < end, "no pillar");
+        w.frame();
+    }
+    for _ in 0..120 {
         w.frame();
     }
     assert_eq!(cast::first_use_waiting(), 0);
-    w.works(NOVA);
     w.close();
 }
 
@@ -325,6 +364,8 @@ fn scenario() {
         "menu" => menu(&c),
         "prepared" => prepared(&c),
         "loading" => loading(&c),
+        "shared" => shared(&c),
+        "pillar" => pillar(&c),
         "quit" => quit(&c),
         "stop" => stopped(&c),
         other => panic!("scenario {other}"),
@@ -443,4 +484,20 @@ fn an_early_or_broken_effect_disturbs_nothing() {
     assert!(!log.contains("numbering differs"), "the start lost its prefetched translations");
     let loaded = &log[log.find("LOADED").unwrap()..];
     assert_eq!(loaded.matches("cast effect test/broken WITHHELD").count(), 1);
+}
+
+#[test]
+#[ignore = "needs the installed game, a GPU and the shader translator"]
+fn a_failed_effect_leaves_its_shader_pairs_to_the_next() {
+    let log = run("shared", Duration::from_secs(150));
+    assert!(log.contains("cast effect a/broken WITHHELD"));
+    assert!(log.lines().any(|l| l.contains("906 cast first use: 2 effects") && l.contains(BOLT)), "not one batch");
+    assert!(!log.contains(&format!("cast effect {BOLT} WITHHELD")));
+}
+
+#[test]
+#[ignore = "needs the installed game, a GPU and the shader translator"]
+fn a_loot_pillar_reaches_the_gpu() {
+    let log = run("pillar", Duration::from_secs(150));
+    assert!(log.lines().any(|l| l.contains("906 cast first use") && l.contains(PILLAR)), "the pillar has no GPU records");
 }
