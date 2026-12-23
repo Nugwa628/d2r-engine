@@ -520,6 +520,8 @@ pub struct Receiver {
     // while a previous batch is running. One worker owns the single busy key at a time.
     ahead_keys: std::collections::VecDeque<AheadKeys>,
     ahead_job: Option<crate::host_jobs::Job<()>>,
+    /// The worker's thread did not start: programs load on their first sight.
+    no_worker: bool,
 }
 
 impl Drop for Receiver {
@@ -565,8 +567,23 @@ fn load_renderers(device: &wgpu::Device, queue: &wgpu::Queue, extracted: &Path, 
     loaded
 }
 
+/// [`load_renderers`] whose panic or GPU error refuses this program alone.
+#[allow(clippy::too_many_arguments)]
+fn checked_renderers(device: &wgpu::Device, queue: &wgpu::Queue, extracted: &Path, repo: &Path, compare: wgpu::CompareFunction, textures: &Mutex<LiquidTextureCache>, key: &str, program: &EffectProgram, ahead: bool) -> Renderers {
+    let scopes = [wgpu::ErrorFilter::Validation, wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal].map(|f| device.push_error_scope(f));
+    let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_renderers(device, queue, extracted, repo, compare, textures, key, program, ahead)));
+    let mut errors: Vec<String> = scopes.into_iter().rev().filter_map(|s| crate::map_terrain::pollster_block(s.pop())).map(|e| e.to_string()).collect();
+    match loaded {
+        Ok(l) if errors.is_empty() => return l,
+        Ok(_) => {}
+        Err(_) => errors.push("the load panicked".into()),
+    }
+    println!("906 liquid {key} REFUSED: {}", errors.join("; "));
+    liquid_renderers(program).into_iter().map(Err).collect()
+}
+
 /// cast-stability 1212: the ahead worker: every key in order that neither side claimed yet, through the program the
-/// casts draw: the bound cast program (`cast::bound_effect`), else the catalogue's direct program, else the
+/// casts draw: the catalogue's direct program, else the bound cast program (never waiting for one), else the
 /// installed file bound as `NativeEffect::load` binds it.
 #[allow(clippy::too_many_arguments)]
 fn ahead_worker(ahead: Arc<Ahead>, device: wgpu::Device, queue: wgpu::Queue, extracted: PathBuf, repo: PathBuf, compare: wgpu::CompareFunction, textures: Arc<Mutex<LiquidTextureCache>>, keys: Vec<(String, Option<Arc<EffectProgram>>)>) {
@@ -583,7 +600,7 @@ fn ahead_worker(ahead: Arc<Ahead>, device: wgpu::Device, queue: wgpu::Queue, ext
         if ahead.state.lock().unwrap_or_else(|e| e.into_inner()).claimed.contains(&key) {
             continue;
         }
-        let program = match super::cast::bound_effect(&key).map(|e| e.program.clone()).or(direct) {
+        let program = match direct.or_else(|| super::cast::shared_effect(&key).map(|e| e.program.clone())) {
             Some(p) => p,
             None => match d2r_assets::gamefiles::read_under(&extracted, &key).map_err(|e| e.to_string()).and_then(|b| EffectProgram::bind(&b).map_err(|e| format!("{e:?}"))) {
                 Ok(p) => Arc::new(p),
@@ -601,7 +618,7 @@ fn ahead_worker(ahead: Arc<Ahead>, device: wgpu::Device, queue: wgpu::Queue, ext
             st.busy = Some(key.clone());
         }
         let t = std::time::Instant::now();
-        let loaded = load_renderers(&device, &queue, &extracted, &repo, compare, &textures, &key, &program, true);
+        let loaded = checked_renderers(&device, &queue, &extracted, &repo, compare, &textures, &key, &program, true);
         let ms = t.elapsed().as_secs_f64() * 1e3;
         let mut st = ahead.state.lock().unwrap_or_else(|e| e.into_inner());
         st.busy = None;
@@ -629,6 +646,7 @@ impl Receiver {
             ahead: Default::default(),
             ahead_keys: Default::default(),
             ahead_job: None,
+            no_worker: false,
         }
     }
 
@@ -642,7 +660,7 @@ impl Receiver {
     }
 
     fn start_ahead(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        if self.ahead_job.as_ref().is_some_and(|job| !job.is_finished()) {
+        if self.no_worker || self.ahead_job.as_ref().is_some_and(|job| !job.is_finished()) {
             return;
         }
         let keys = match self.ahead_keys.pop_front() {
@@ -654,7 +672,10 @@ impl Receiver {
             (self.ahead.clone(), device.clone(), queue.clone(), self.extracted.clone(), self.repo.clone(), self.compare, self.textures.clone());
         match crate::host_jobs::Builder::new().name("liquid ahead".into()).spawn(move || ahead_worker(ahead, device, queue, extracted, repo, compare, textures, keys())) {
             Ok(job) => self.ahead_job = Some(job),
-            Err(e) => println!("906 liquid ahead: no worker ({e}); first-sight loads"),
+            Err(e) => {
+                self.no_worker = !crate::host_jobs::closing();
+                println!("906 liquid ahead: no worker ({e}); first-sight loads");
+            }
         }
     }
 
@@ -670,7 +691,7 @@ impl Receiver {
         let t0 = std::time::Instant::now();
         let loaded = if liquid_renderers(program).is_empty() {
             Vec::new()
-        } else if ahead_on() {
+        } else if ahead_on() && !self.no_worker {
             let mut st = self.ahead.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some((loaded, _)) = st.done.remove(key) else {
                 if !st.claimed.contains(key) && !st.want.iter().any(|(k, _)| k == key) {
@@ -680,7 +701,7 @@ impl Receiver {
             };
             loaded
         } else {
-            load_renderers(device, queue, &self.extracted, &self.repo, self.compare, &self.textures, key, program, false)
+            checked_renderers(device, queue, &self.extracted, &self.repo, self.compare, &self.textures, key, program, false)
         };
         self.stats.programs += 1;
         self.stats.load_ms += t0.elapsed().as_secs_f64() * 1e3;
@@ -818,6 +839,9 @@ impl Receiver {
             }
         }
         self.rows = rows;
+        if !self.ahead.state.lock().unwrap_or_else(|e| e.into_inner()).want.is_empty() {
+            self.start_ahead(device, queue); // a program first seen in this frame
+        }
         need(self.frame.len() == self.stats.renderers, "liquid frame bookkeeping")?;
         Ok(())
     }
