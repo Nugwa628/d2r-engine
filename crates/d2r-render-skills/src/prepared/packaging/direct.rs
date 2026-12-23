@@ -271,6 +271,7 @@ pub struct DirectSession {
     legacy: PathBuf,
     uber: Mutex<Option<Arc<Uber>>>,
     uber_init: Mutex<()>,
+    packing: std::sync::atomic::AtomicBool,
     files: Mutex<HashMap<String, Arc<[u8]>>>,
     models: Mutex<HashMap<String, Arc<Vec<mesh::Part>>>>,
     tangents: Mutex<HashMap<String, Arc<Vec<Vec<u8>>>>>,
@@ -324,6 +325,7 @@ impl DirectSession {
             legacy: legacy.to_path_buf(),
             uber: Mutex::new(Some(uber)),
             uber_init: Mutex::new(()),
+            packing: std::sync::atomic::AtomicBool::new(false),
             files: Mutex::new(HashMap::new()),
             models: Mutex::new(HashMap::new()),
             tangents: Mutex::new(HashMap::new()),
@@ -335,13 +337,19 @@ impl DirectSession {
         get_or_init_single_flight(&self.uber, &self.uber_init, || Self::load_uber(&self.legacy))
     }
 
-    /// Release the PopcornFX uber shader containers (~115 MiB) and cached model/file/tangent
-    /// buffers once startup particle binding finishes, keeping only lightweight `tex_meta` facts.
-    /// Any later late-FX bind transparently reloads `uber` and needed files on demand.
-    pub fn release_idle(&self) -> usize {
+    /// Release the cached model/file/tangent buffers once startup particle binding finishes, keeping the lightweight
+    /// `tex_meta` facts, and pack the uber shader containers (~115 MiB) on their own thread: a first cast after
+    /// this selects from the packed form instead of reading and parsing them again.
+    pub fn release_idle(self: &Arc<Self>) -> usize {
         let mut freed = 0usize;
-        if lock(&self.uber).take().is_some() {
-            freed += 115 << 20;
+        if lock(&self.uber).as_ref().is_some_and(|u| u.is_raw()) && !self.packing.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let session = Arc::clone(self);
+            let spawned = std::thread::Builder::new().name("uber-pack".into()).spawn(move || session.pack_uber());
+            if spawned.is_ok() {
+                freed += 109 << 20;
+            } else {
+                self.packing.store(false, std::sync::atomic::Ordering::Release);
+            }
         }
         {
             let mut f = lock(&self.files);
@@ -360,6 +368,24 @@ impl DirectSession {
             t.shrink_to_fit();
         }
         freed
+    }
+
+    fn pack_uber(&self) {
+        let t0 = std::time::Instant::now();
+        let raw = lock(&self.uber).clone();
+        if let Some(raw) = raw.filter(|u| u.is_raw()) {
+            match raw.packed() {
+                Ok(packed) => {
+                    println!("906 direct uber shaders packed to {:.1} MiB in {:.0} ms", packed.packed_bytes() as f64 / 1048576.0, t0.elapsed().as_secs_f64() * 1e3);
+                    *lock(&self.uber) = Some(Arc::new(packed));
+                }
+                Err(e) => {
+                    println!("906 direct uber shaders not packed ({}); the next bind reads them again", e.0);
+                    *lock(&self.uber) = None;
+                }
+            }
+        }
+        self.packing.store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// Release idle caches on the process-wide shared `DirectSession`, if initialized.
@@ -1766,6 +1792,7 @@ mod tests {
             legacy: PathBuf::new(),
             uber: Mutex::new(None),
             uber_init: Mutex::new(()),
+            packing: std::sync::atomic::AtomicBool::new(false),
             files: Mutex::new(HashMap::new()),
             models: Mutex::new(HashMap::new()),
             tangents: Mutex::new(HashMap::new()),
