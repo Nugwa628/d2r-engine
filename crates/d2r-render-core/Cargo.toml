@@ -51,6 +51,10 @@ d2r-ngx-sr = { path = "../d2r-ngx-sr", optional = true }
 [target.'cfg(not(windows))'.dependencies]
 wgpu = { workspace = true, optional = true, features = ["metal", "vulkan"] }
 
+# VK_EXT_memory_budget query (vram_tracking); the wgpu backend links the same crate.
+[target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]
+ash = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 wgpu = { workspace = true, optional = true, features = ["dx12"] }
 # terrain ring B2: the pinned SDK dxcompiler.dll called directly (DXIL of the terrain cache CS with

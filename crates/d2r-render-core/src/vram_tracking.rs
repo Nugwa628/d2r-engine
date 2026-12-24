@@ -3,7 +3,10 @@
 //! WDDM accounts per process for every API, so the same query serves the D3D12
 //! and the Vulkan backend. The adapter is matched by PCI vendor/device id (the
 //! values wgpu reports in `AdapterInfo`). Raw COM calls through the stable
-//! vtable slots; `None` when unavailable (other OS, no DXGI 1.4 adapter).
+//! vtable slots; `None` when unavailable (no DXGI 1.4 adapter).
+//!
+//! Linux: the same figures from Vulkan's `VK_EXT_memory_budget`, read on the physical device of the wgpu device
+//! last given to [`keep`]. `None` without such a device or without the extension.
 
 /// Bytes of the local (device) segment for this process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -21,8 +24,8 @@ pub fn query(vendor: u32, device: u32) -> Option<VideoMemory> {
     unsafe { imp::query(vendor, device) }
 }
 #[cfg(not(windows))]
-pub fn query(_vendor: u32, _device: u32) -> Option<VideoMemory> {
-    None
+pub fn query(vendor: u32, device: u32) -> Option<VideoMemory> {
+    kept_heaps(vendor, device).map(|h| h.local.0)
 }
 /// LUID high/low and dedicated capacity of the adapter serving the local DXGI query.
 #[cfg(windows)]
@@ -30,6 +33,86 @@ pub fn dedicated_adapter(vendor: u32, device: u32) -> Option<(u32, u32, u64)> {
     // SAFETY: same COM lifetime and matching adapter as query().
     unsafe { imp::query_details(vendor,device,0).map(|(_, id)|id) }
 }
+/// The device whose physical device the Linux budget query reads, with its PCI ids.
+#[cfg(not(windows))]
+static KEPT: std::sync::Mutex<Option<(u32, u32, wgpu::Device)>> = std::sync::Mutex::new(None);
+
+/// Keeps `device` for the budget query (Linux; DXGI needs no device). A later device replaces it.
+pub fn keep(device: &wgpu::Device, info: &wgpu::AdapterInfo) {
+    #[cfg(not(windows))]
+    {
+        *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = Some((info.vendor, info.device, device.clone()));
+    }
+    #[cfg(windows)]
+    let _ = (device, info);
+}
+
+/// Drops the kept device with its closed world.
+pub fn forget() {
+    #[cfg(not(windows))]
+    {
+        *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// The largest device-local and the largest other memory heap: (budget and usage of this process, heap size).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Heaps {
+    pub local: (VideoMemory, u64),
+    pub other: (VideoMemory, u64),
+}
+
+/// Picks [`Heaps`] from `(device local, size, budget, usage)` rows. `None` without a device-local budget.
+/// The largest device-local heap is used alone: a card without resizable BAR has a second, 256 MiB one.
+pub fn pick_heaps(rows: &[(bool, u64, u64, u64)]) -> Option<Heaps> {
+    let largest = |local: bool| {
+        rows.iter().filter(|r| r.0 == local).max_by_key(|r| r.1).map(|r| (VideoMemory { budget: r.2, usage: r.3 }, r.1))
+    };
+    let local = largest(true).filter(|(v, _)| v.budget > 0)?;
+    Some(Heaps { local, other: largest(false).unwrap_or((VideoMemory { budget: 0, usage: 0 }, 0)) })
+}
+
+#[cfg(not(windows))]
+fn kept_heaps(vendor: u32, device: u32) -> Option<Heaps> {
+    let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|k| (k.0, k.1) == (vendor, device)).map(|k| k.2.clone())?;
+    vulkan_heaps(&kept)
+}
+
+/// Whether the driver offers `VK_EXT_memory_budget`. The property query needs only that, not the extension enabled on
+/// the device: wgpu leaves it out on RADV, whose figures drift with imported dmabufs, which this program has none of.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+unsafe fn offered(hal: &wgpu::hal::vulkan::Device) -> bool {
+    // SAFETY: the caller's guard keeps the instance and the physical device alive.
+    unsafe { hal.shared_instance().raw_instance().enumerate_device_extension_properties(hal.raw_physical_device()) }
+        .is_ok_and(|all| all.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::memory_budget::NAME)))
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn vulkan_heaps(device: &wgpu::Device) -> Option<Heaps> {
+    use ash::vk;
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // SAFETY: the raw handles are borrowed while the hal device guard is alive; only an instance-level property
+    // query is made, on a physical device that offers the extension of the chained structure.
+    unsafe {
+        let hal = device.as_hal::<wgpu::hal::api::Vulkan>()?;
+        if hal.shared_instance().instance_api_version() < vk::API_VERSION_1_1 || !*SUPPORTED.get_or_init(|| offered(&hal)) {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        hal.shared_instance().raw_instance().get_physical_device_memory_properties2(hal.raw_physical_device(), &mut p2);
+        let memory = p2.memory_properties;
+        let rows: Vec<_> = memory.memory_heaps_as_slice().iter().enumerate()
+            .map(|(i, h)| (h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL), h.size, budget.heap_budget[i], budget.heap_usage[i]))
+            .collect();
+        pick_heaps(&rows)
+    }
+}
+#[cfg(target_vendor = "apple")]
+fn vulkan_heaps(_device: &wgpu::Device) -> Option<Heaps> {
+    None
+}
+
 #[cfg(not(windows))]
 pub fn dedicated_adapter(_vendor: u32, _device: u32) -> Option<(u32, u32, u64)> { None }
 
@@ -41,8 +124,8 @@ pub fn query_segments(vendor: u32, device: u32) -> Option<(VideoMemory, VideoMem
     unsafe { Some((imp::query_group(vendor, device, 0)?, imp::query_group(vendor, device, 1).unwrap_or(VideoMemory { budget: 0, usage: 0 }))) }
 }
 #[cfg(not(windows))]
-pub fn query_segments(_vendor: u32, _device: u32) -> Option<(VideoMemory, VideoMemory)> {
-    None
+pub fn query_segments(vendor: u32, device: u32) -> Option<(VideoMemory, VideoMemory)> {
+    kept_heaps(vendor, device).map(|h| (h.local.0, h.other.0))
 }
 
 /// perfb OP10: the device figures the game's Video options VRAM Usage bar reads (STATIC; public summary
@@ -159,12 +242,13 @@ pub fn luid_from_bytes(b: [u8; 8]) -> Option<(u32, u32)> {
     Some((u32::from_le_bytes(b[4..8].try_into().ok()?), u32::from_le_bytes(b[0..4].try_into().ok()?)))
 }
 #[cfg(not(all(windows, feature = "map-display")))]
-pub fn adapter_key(_device: &wgpu::Device, info: &wgpu::AdapterInfo) -> AdapterKey {
+pub fn adapter_key(device: &wgpu::Device, info: &wgpu::AdapterInfo) -> AdapterKey {
+    keep(device, info);
     AdapterKey { vendor: info.vendor, device: info.device, luid: None, uma: None }
 }
 
 /// The figures of the game's VRAM Usage bar for the adapter with this PCI vendor/device id, flag unresolved.
-/// `None` only when no DXGI adapter matches (other OS, no such adapter).
+/// `None` when no DXGI adapter matches or, on Linux, when the Vulkan budget is not available.
 pub fn query_bar(vendor: u32, device: u32) -> Option<BarMemory> {
     query_bar_for(AdapterKey { vendor, device, luid: None, uma: None })
 }
@@ -176,8 +260,8 @@ pub fn query_bar_for(key: AdapterKey) -> Option<BarMemory> {
     unsafe { imp::query_bar(key) }
 }
 #[cfg(not(windows))]
-pub fn query_bar_for(_key: AdapterKey) -> Option<BarMemory> {
-    None
+pub fn query_bar_for(key: AdapterKey) -> Option<BarMemory> {
+    kept_heaps(key.vendor, key.device).map(|h| bar_memory(h.local.1, h.other.1, Some(h.local.0)))
 }
 
 #[cfg(windows)]
@@ -320,6 +404,19 @@ mod imp {
 mod tests {
     use super::*;
     const M: u64 = 1 << 20;
+
+    /// The largest device-local heap gives the budget; a zero budget counts as no figures.
+    #[test]
+    fn the_largest_local_heap_is_the_budget() {
+        let small_bar = (true, 256 * M, 200 * M, 10 * M);
+        let vram = (true, 8_192 * M, 7_000 * M, 3_000 * M);
+        let system = (false, 32_000 * M, 30_000 * M, 500 * M);
+        let h = pick_heaps(&[small_bar, system, vram]).unwrap();
+        assert_eq!(h.local, (VideoMemory { budget: 7_000 * M, usage: 3_000 * M }, 8_192 * M));
+        assert_eq!(h.other, (VideoMemory { budget: 30_000 * M, usage: 500 * M }, 32_000 * M));
+        assert_eq!(pick_heaps(&[(true, 8_192 * M, 0, 0), system]), None);
+        assert_eq!(pick_heaps(&[system]), None);
+    }
 
     /// perfb OP10 (CPU, compile-only here): the game's getter keeps the OS budget and usage, and substitutes
     /// 9/10 of the dedicated memory with zero usage when the budget is 0.
