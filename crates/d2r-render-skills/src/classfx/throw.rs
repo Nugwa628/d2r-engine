@@ -1,5 +1,5 @@
 //! melee (ZIP 47d user report: a thrown Fulminating Potion played its throw sound, but no potion flew and no
-//! explosion sounded): the local hero's thrown potions of Throw (skill 2).
+//! explosion sounded): the items thrown by Throw (skill 2), potions and weapons.
 //!
 //! SOURCE (installed skills.txt row 2 Throw: anim TH, srvdofunc 3, cltdofunc 2, no missile of its own). The missile
 //! is the held item's weapons.txt `missiletype` (missiles.txt `*ID`).
@@ -29,11 +29,12 @@
 //!
 //! UNRESOLVED (listed in the policies): the lob arc (the classic missile flies flat; the HD arc height is client-side
 //! and not known: the potion flies straight at its launch height); the placement pattern of client hit functions 2
-//! (gas) and 3 (exploding potion) (every CltHitSubMissile is placed at the end point); a unit or wall contact before
-//! the aimed point (not traced: the flight always reaches the point); another player's throws (their hand items are
-//! not handed over). Off switch: `D2R_THROW_POTION=0`.
+//! (gas) and 3 (exploding potion) (every CltHitSubMissile is placed at the end point); a unit or wall contact of a
+//! potion before the aimed point (not traced: the flight always reaches the point). Off switch: `D2R_THROW_POTION=0`.
+//! A thrown weapon flies straight for its missiles.txt Range and ends at the first wall or monster.
 use super::{int, json_of, tsv_rows, Read};
 use crate::map_particles::cast::{self, MissilePlan, Release, MISSILES_JSON, MISSILES_TXT, SKILLS_TXT};
+use crate::map_particles::hitend::UnitFlight;
 use crate::map_particles::castapi::{self, unit_sub, CastInput, CastSkill, Fixed, Straight, EffectUnit};
 use d2r_game::missile_collision::{hit_result, EndKind, MissileRow};
 use d2r_game::skills::Tsv;
@@ -58,7 +59,7 @@ const SOURCES: &[&str] = &[
 
 pub struct Throw;
 
-/// Whether the potion throws are drawn (`D2R_THROW_POTION=0` off).
+/// Whether the throws are drawn (`D2R_THROW_POTION=0` off).
 pub fn on() -> bool {
     std::env::var(OFF_ENV).map_or(true, |v| v.trim() != "0")
 }
@@ -104,23 +105,26 @@ fn subtile_delta(origin: [f32; 3], target: [f32; 3]) -> (i32, i32) {
     (((target[0] - origin[0]) / 2.0).round() as i32, ((target[2] - origin[2]) / 2.0).round() as i32)
 }
 
-/// What the plan read: the thrown missile of each potion code, the collision rows, the model flights.
+/// What the plan read: the thrown missile of each potion and weapon code, the collision rows, the model flights.
 #[derive(Default)]
 struct Source {
     missile_of: BTreeMap<String, String>,
+    weapon_of: BTreeMap<String, String>,
     rows: BTreeMap<String, MissileRow>,
-    /// Classic velocity of each potion missile: missiles.txt Vel + lvl * VelLev / 8 (level 1, as every cast plan).
+    /// Classic velocity of each thrown missile: missiles.txt Vel + lvl * VelLev / 8 (level 1, as every cast plan).
     vel: BTreeMap<String, i32>,
-    /// Potion missiles whose HD definition is a model without a particle program (modelmissile).
+    /// Thrown missiles whose HD definition is a model without a particle program (modelmissile).
     model: BTreeMap<String, ()>,
 }
 static SOURCE: Mutex<Option<Arc<Source>>> = Mutex::new(None);
 
-/// One thrown potion of the local hero, drawn by cast on its frame (`CastFx::throw`).
+/// One thrown item, drawn by cast on its frame (`CastFx::throw`).
 #[derive(Clone, Debug)]
 pub(crate) struct ThrowLaunch {
     pub missile: String,
-    /// The hero's floor position at the throw, and the aimed point (world).
+    /// A weapon flies its Range; a potion ends at the aimed point.
+    pub weapon: bool,
+    /// The caster's floor position at the throw, and the aimed point (world).
     pub origin: [f32; 3],
     pub target: [f32; 3],
     /// Seconds from the frame that draws it to the missile creation (the release).
@@ -132,7 +136,7 @@ pub(crate) struct ThrowLaunch {
 }
 static THROWS: Mutex<Vec<ThrowLaunch>> = Mutex::new(Vec::new());
 
-fn queue(t: ThrowLaunch) -> bool {
+pub(super) fn queue(t: ThrowLaunch) -> bool {
     THROWS.lock().is_ok_and(|mut q| {
         let room = q.len() < 64;
         if room {
@@ -147,36 +151,46 @@ pub(crate) fn pending() -> bool {
     THROWS.lock().is_ok_and(|q| !q.is_empty())
 }
 
-/// The thrown potions queued since the last call.
+/// The thrown items queued since the last call.
 pub(crate) fn take_throws() -> Vec<ThrowLaunch> {
     THROWS.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
 }
 
-/// The thrown potion missile of the local hero's confirmed hand items (right arm first): (code, missile).
-fn held_potion(source: &Source) -> Result<(String, String), String> {
-    let arms = super::double_throw::arms();
+/// The missile a hand item throws, and whether the item is a weapon.
+fn thrown_by(source: &Source, code: &str) -> Option<(String, bool)> {
+    let weapon = source.weapon_of.get(code).map(|m| (m.clone(), true));
+    weapon.or_else(|| source.missile_of.get(code).map(|m| (m.clone(), false)))
+}
+
+/// The throwable item of the caster's hands (right arm first): (code, missile, weapon).
+fn held_item(source: &Source, arms: &[Option<String>; 2]) -> Result<(String, String, bool), String> {
     if arms.iter().all(Option::is_none) {
         return Err("no confirmed hand item".into());
     }
     arms.iter()
         .flatten()
-        .find_map(|code| source.missile_of.get(code).map(|m| (code.clone(), m.clone())))
-        .ok_or_else(|| format!("hand items {arms:?} are no throwing potion (Throw of other items not ported)"))
+        .find_map(|code| thrown_by(source, code).map(|(m, weapon)| (code.clone(), m, weapon)))
+        .ok_or_else(|| format!("hand items {arms:?} throw no missile (weapons.txt missiletype)"))
+}
+
+/// The missile of a throwing potion, for Double Throw.
+pub(super) fn potion_of(code: &str) -> Option<String> {
+    source().ok()?.missile_of.get(code).cloned()
 }
 
 fn source() -> Result<Arc<Source>, String> {
-    SOURCE.lock().ok().and_then(|s| s.clone()).ok_or_else(|| "Throw potion plan not loaded".into())
+    SOURCE.lock().ok().and_then(|s| s.clone()).ok_or_else(|| "Throw plan not loaded".into())
 }
 
-/// Queue the held potion's flight from `origin` to
+/// Queue the held item's flight from `origin` to
 /// `target`, created `delay_s` after now (the TH clip's classic action time). One console line.
 pub fn avatar_throw(origin: [f32; 3], target: [f32; 3], delay_s: f32, timing: &str) -> String {
     if !on() {
         return format!("906 throw: avatar throw off ({OFF_ENV}=0)");
     }
-    let r = source().and_then(|s| held_potion(&s)).and_then(|(code, missile)| {
+    let r = source().and_then(|s| held_item(&s, &super::double_throw::arms())).and_then(|(code, missile, weapon)| {
         let route = format!("avatar TH ({timing})");
-        if queue(ThrowLaunch { missile: missile.clone(), origin, target, delay_s: delay_s.max(0.), release_rel: None, route }) {
+        if queue(ThrowLaunch { missile: missile.clone(), weapon, origin, target, delay_s: delay_s.max(0.), release_rel: None, route }) {
             Ok(format!("906 throw: avatar throws {code} -> {missile} from {origin:?} to {target:?} in {delay_s:.3} s ({timing})"))
         } else {
             Err("throw queue full".into())
@@ -228,7 +242,7 @@ pub(crate) fn release(sorceress: Option<&Value>, clip: &str) -> Option<(Release,
     Some((first, note))
 }
 
-/// The units of one thrown potion (flight + range-end hit effects) and its hit event. A model flight is launched here
+/// The units of one thrown item (flight + range-end hit effects) and its hit event. A model flight is launched here
 /// (modelmissile, born at `now + delay`). `plan` is the packed Throw plan (key [`ID`]).
 pub(crate) fn units(plan: &MissilePlan, t: &ThrowLaunch, now: f64) -> Result<Vec<EffectUnit>, String> {
     let source = source()?;
@@ -240,17 +254,26 @@ pub(crate) fn units(plan: &MissilePlan, t: &ThrowLaunch, now: f64) -> Result<Vec
     let l = dwx.hypot(dwz);
     let dir = if l > 1e-4 { [dwx / l, 0.0, dwz / l] } else { [0.0, 0.0, 1.0] };
     let vel = source.vel.get(&t.missile).copied().unwrap_or(row.vel);
-    let frames = flight_frames(dx, dy, vel);
-    let life_s = frames as f32 / CLASSIC_HZ;
+    let frames = if t.weapon { row.range } else { flight_frames(dx, dy, vel) };
+    let mut life_s = frames as f32 / CLASSIC_HZ;
+    if let Some(grid) = castapi::collision().filter(|_| t.weapon) {
+        let contact = cast::trace_dirs(&grid, row, t.origin, &[dir]).into_iter().next();
+        life_s = cast::wall_range_s(contact.as_ref(), life_s);
+    }
     let speed = crate::map_monster_missile::speed_world_per_s(vel);
     let end = [t.origin[0] + dir[0] * speed * life_s, t.origin[1], t.origin[2] + dir[2] * speed * life_s];
     let mut units = Vec::new();
-    let flight_policy = format!(
+    let flight_policy = if t.weapon {
+        format!("Throw (SOURCE D2MOO SKILLS_SrvDo003_Throw, default missile creation): {} ({}) at Vel {vel} for Range {frames} frames, {life_s:.3} s to the wall or range end, {speed:.2} world/s; {OFF_ENV}=0 off", t.missile, t.route)
+    } else { format!(
         "Throw (SOURCE D2MOO SKILLS_SrvDo003_Throw -> SKILLS_CreateMissileFromOrigin flag 0x400): {} ({}) aimed {dx}, {dy} subtiles (distance {}) at Vel {vel} -> {frames} frames = {life_s:.3} s, {speed:.2} world/s, ends at {end:?}; flight height: launch height, straight (lob arc UNRESOLVED); unit / wall contact before the aimed point not traced; {OFF_ENV}=0 off",
         t.missile, t.route, subtile_distance(dx, dy).max(1)
-    );
+    ) };
     if source.model.contains_key(&t.missile) {
-        let launched = castapi::modelmissile::launch_thrown(&t.missile, t.origin, dir, speed, life_s, now + f64::from(t.delay_s));
+        let launched = {
+            let contact = t.weapon.then(|| UnitFlight::weapon(row, life_s, "Throw", ID)).flatten();
+            castapi::modelmissile::launch_weapon(&t.missile, t.origin, dir, speed, life_s, now + f64::from(t.delay_s), contact)
+        };
         println!("906 throw: flight {} model missile {} ({frames} frames, {life_s:.3} s); {flight_policy}", t.missile, if launched { "launched" } else { "NOT drawn (model missiles off or row not registered)" });
     } else if let Some(p) = flight_plan {
         let mut u = EffectUnit {
@@ -263,7 +286,7 @@ pub(crate) fn units(plan: &MissilePlan, t: &ThrowLaunch, now: f64) -> Result<Vec
             track: None,
             missile_frames: Some((frames.max(1) as f32, CLASSIC_HZ)),
             motion: Arc::new(Straight { dir, speed, range_s: life_s }),
-            running_for_life: false,
+            running_for_life: life_s < frames as f32 / CLASSIC_HZ,
             // the classic missile is removed at its range end (as the thrown weapons, double_throw)
             hide_at_end: true,
             light: true,
@@ -336,12 +359,12 @@ impl CastSkill for Throw {
     fn off_switch(&self) -> Option<(&'static str, &'static str)> {
         Some((OFF_ENV, "turned off by D2R_THROW_POTION=0"))
     }
-    /// The thrown potion's units come from the cast frame drain ([`take_throws`]).
+    /// The thrown item's units come from the cast frame drain ([`take_throws`]).
     fn units_later(&self) -> bool {
         true
     }
-    /// Plan: the first potion flight with an HD particle program (else the first hit program); subs (Unit): the other
-    /// potion flights and every range-end hit missile (CltHitSubMissile1-4, ExplosionMissile) whose program resolves.
+    /// Plan: the first thrown flight with an HD particle program (else the first hit program); subs (Unit): the other
+    /// flights and every range-end hit missile (CltHitSubMissile1-4, ExplosionMissile) whose program resolves.
     fn plan(&self, read: Read) -> Result<MissilePlan, String> {
         let skills = tsv_rows(&read(SKILLS_TXT)?);
         let s = skills.iter().find(|r| int(r, "*Id") == Some(ID as i32)).ok_or("skills.txt has no row 2")?;
@@ -353,12 +376,13 @@ impl CastSkill for Throw {
         let missiles = tsv_rows(&missile_bytes);
         let weapons = tsv_rows(&read(WEAPONS_TXT)?);
         let missile_of = potion_missiles(&weapons, &missiles);
-        if missile_of.is_empty() {
-            return Err("weapons.txt names no throwing potion (type tpot) with a missiletype".into());
+        let weapon_of = super::double_throw::missile_of(&weapons, &missiles);
+        if missile_of.is_empty() && weapon_of.is_empty() {
+            return Err("weapons.txt names no throwable item with a missiletype".into());
         }
         let map = json_of(read, MISSILES_JSON)?;
         let table = Tsv::parse(&missile_bytes);
-        let mut flights: Vec<String> = missile_of.values().cloned().collect();
+        let mut flights: Vec<String> = missile_of.values().chain(weapon_of.values()).cloned().collect();
         flights.sort_unstable();
         flights.dedup();
         let mut rows = BTreeMap::new();
@@ -403,34 +427,31 @@ impl CastSkill for Throw {
         }
         castapi::modelmissile::add_thrown_rows(model_rows);
         println!(
-            "906 throw plan: potions {:?}; flights {} particle / {} model; hit programs {:?}; {}",
-            missile_of, flight_plans.len(), model.len(), hit_plans.iter().map(|p| format!("{} -> {}", p.missile, p.program)).collect::<Vec<_>>(),
+            "906 throw plan: potions {:?}; {} weapons; flights {} particle / {} model; hit programs {:?}; {}",
+            missile_of, weapon_of.len(), flight_plans.len(), model.len(), hit_plans.iter().map(|p| format!("{} -> {}", p.missile, p.program)).collect::<Vec<_>>(),
             if notes.is_empty() { "all resolve".to_string() } else { notes.join("; ") }
         );
         let mut all = flight_plans.into_iter().chain(hit_plans);
-        let mut plan = all.next().ok_or_else(|| format!("no potion flight or hit program resolves ({})", notes.join("; ")))?;
+        let mut plan = all.next().ok_or_else(|| format!("no thrown flight or hit program resolves ({})", notes.join("; ")))?;
         plan.subs.extend(all.map(unit_sub));
-        *SOURCE.lock().map_err(|_| "Throw source lock poisoned")? = Some(Arc::new(Source { missile_of, rows, vel: vels, model }));
+        *SOURCE.lock().map_err(|_| "Throw source lock poisoned")? = Some(Arc::new(Source { missile_of, weapon_of, rows, vel: vels, model }));
         Ok(plan)
     }
-    /// The local hero's throw is queued for the frame drain (no units here); another player's throw is refused.
+    /// The throw is queued for the frame drain (no units here).
     fn spawn(&self, _plan: &MissilePlan, cast: &CastInput) -> Option<Result<Vec<EffectUnit>, String>> {
         Some((|| {
             if !on() {
                 return Err(format!("turned off by {OFF_ENV}=0"));
             }
             let caster = CONTEXT_CASTER.lock().ok().and_then(|c| *c).unwrap_or(None);
-            if !super::double_throw::local_caster(caster) {
-                return Err("Throw: another player's hand items are not handed over (no potion drawn)".into());
-            }
             let source = source()?;
-            let (code, missile) = held_potion(&source).map_err(|e| format!("Throw: {e}"))?;
+            let (code, missile, weapon) = held_item(&source, &super::double_throw::arms_of(caster)).map_err(|e| format!("Throw: {e}"))?;
             let delay_s = cast.release.time.max(0.);
-            let route = format!("local hero {:?} clip {} release {:.3} s", caster, cast.clip, delay_s);
-            if !queue(ThrowLaunch { missile: missile.clone(), origin: cast.origin, target: cast.target, delay_s, release_rel: cast.release_rel, route }) {
+            let route = format!("caster {:?} clip {} release {:.3} s", caster, cast.clip, delay_s);
+            if !queue(ThrowLaunch { missile: missile.clone(), weapon, origin: cast.origin, target: cast.target, delay_s, release_rel: cast.release_rel, route }) {
                 return Err("Throw: queue full".into());
             }
-            println!("906 throw: local hero throws {code} -> {missile} from {:?} to {:?} in {delay_s:.3} s (clip {})", cast.origin, cast.target, cast.clip);
+            println!("906 throw: caster {caster:?} throws {code} -> {missile} from {:?} to {:?} in {delay_s:.3} s (clip {})", cast.origin, cast.target, cast.clip);
             Ok(Vec::new())
         })())
     }
@@ -456,6 +477,17 @@ mod tests {
         assert_eq!(m.get("opl").map(String::as_str), Some("fulminatingpotion"));
         assert_eq!(m.get("gpl").map(String::as_str), Some("stranglinggaspotion"));
         assert!(!m.contains_key("7b8"), "thrown weapons are not potions");
+    }
+
+    #[test]
+    fn a_hand_item_throws_its_own_missile() {
+        let map = |cells: &[(&str, &str)]| cells.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>();
+        let source = Source { missile_of: map(&[("opl", "oilpotion")]), weapon_of: map(&[("jav", "javelin"), ("tax", "throwaxe")]), ..Default::default() };
+        let held = |right: &str, left: &str| held_item(&source, &[right, left].map(|c| (!c.is_empty()).then(|| c.to_string())));
+        assert_eq!(held("jav", "buc"), Ok(("jav".into(), "javelin".into(), true)));
+        assert_eq!(held("ssd", "tax"), Ok(("tax".into(), "throwaxe".into(), true)));
+        assert_eq!(held("opl", ""), Ok(("opl".into(), "oilpotion".into(), false)));
+        assert!(held("ssd", "buc").is_err() && held("", "").is_err());
     }
 
     #[test]
@@ -535,9 +567,12 @@ mod tests {
             Err(e) => println!("throw installed plan WITHHELD: {e}"),
         }
         let plan = plan.unwrap();
+        let source = source().unwrap();
+        let undrawn: Vec<_> = source.weapon_of.iter().filter(|(_, m)| !source.model.contains_key(*m) && !plan.all().iter().any(|p| &p.missile == *m)).collect();
+        assert!(!source.weapon_of.is_empty() && undrawn.is_empty(), "weapons without an HD flight: {undrawn:?}");
         // one queued throw 15 subtiles ahead -> 20 frames, then its hit event with the row's HitSound
         let _ = castapi::take_hit_events();
-        let t = ThrowLaunch { missile: "fulminatingpotion".into(), origin: [10.0, 0.0, 10.0], target: [40.0, 0.0, 10.0], delay_s: 0.5, release_rel: None, route: "test".into() };
+        let t = ThrowLaunch { missile: "fulminatingpotion".into(), weapon: false, origin: [10.0, 0.0, 10.0], target: [40.0, 0.0, 10.0], delay_s: 0.5, release_rel: None, route: "test".into() };
         let units = units(&plan, &t, 0.0).unwrap();
         println!("throw installed units: {:?}", units.iter().map(|u| (&u.label, &u.program, u.delay_s, u.life_s, u.anchor)).collect::<Vec<_>>());
         let hits = castapi::take_hit_events();

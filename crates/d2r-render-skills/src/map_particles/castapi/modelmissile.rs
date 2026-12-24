@@ -37,7 +37,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
-use super::super::cast::{hd_missile, int, json_of, tsv_rows, Read, MISSILES_JSON, MISSILES_TXT};
+use super::super::hitend::{push_unit_hit, UnitFlight, UnitHitEvent};
+use super::super::cast::{advance_contact, hd_missile, int, json_of, tsv_rows, Read, MISSILES_JSON, MISSILES_TXT};
 
 /// Off switch of the model missiles.
 pub const OFF_ENV_MODELMISSILE: &str = "D2R_MONFX_MODELMISSILE";
@@ -232,9 +233,14 @@ pub fn add_thrown_rows(rows: Vec<ModelRow>) {
     }
 }
 
+/// [`launch_weapon`] without a monster contact.
+pub fn launch_thrown(missile: &str, origin: [f32; 3], dir: [f32; 3], speed: f32, life_s: f32, born: f64) -> bool {
+    launch_weapon(missile, origin, dir, speed, life_s, born, None)
+}
+
 /// One thrown weapon flight of a model missile row, born at `born` (the
 /// cast clock; a later birth waits undrawn). False when the row is not a drawn model row (off, or not registered).
-pub fn launch_thrown(missile: &str, origin: [f32; 3], dir: [f32; 3], speed: f32, life_s: f32, born: f64) -> bool {
+pub(crate) fn launch_weapon(missile: &str, origin: [f32; 3], dir: [f32; 3], speed: f32, life_s: f32, born: f64, contact: Option<Box<UnitFlight>>) -> bool {
     if !modelmissile_on() {
         return false;
     }
@@ -243,7 +249,7 @@ pub fn launch_thrown(missile: &str, origin: [f32; 3], dir: [f32; 3], speed: f32,
     };
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let st = guard.get_or_insert_with(State::default);
-    push(st, Flight { row, origin, motion: FlightMotion::Straight { dir, speed }, life_s, born, shared: None });
+    push(st, Flight { row, origin, motion: FlightMotion::Straight { dir, speed }, life_s, born, shared: None, contact });
     true
 }
 
@@ -319,6 +325,7 @@ struct Flight {
     life_s: f32,
     born: f64,
     shared: Option<Arc<crate::map_monster_missile::FlightShared>>,
+    contact: Option<Box<UnitFlight>>,
 }
 
 struct PendingMotionLaunch {
@@ -415,7 +422,7 @@ pub fn launch(l: &crate::map_monster_missile::Launch, now: f64) -> bool {
     let Some(row) = lookup_row(&l.missile, false) else { return false };
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let st = guard.get_or_insert_with(State::default);
-    push(st, Flight { row, origin: l.origin, motion: FlightMotion::Straight { dir: l.dir, speed: l.speed_world_per_s }, life_s: l.life_s, born: now, shared: Some(l.shared.clone()) });
+    push(st, Flight { row, origin: l.origin, motion: FlightMotion::Straight { dir: l.dir, speed: l.speed_world_per_s }, life_s: l.life_s, born: now, shared: Some(l.shared.clone()), contact: None });
     true
 }
 
@@ -501,6 +508,7 @@ pub fn tick(now: f64) {
                 life_s: q.life_s,
                 born: now + f64::from(q.delay_s.max(0.0)),
                 shared: None,
+                contact: None,
             },
         );
     }
@@ -519,7 +527,7 @@ pub fn tick(now: f64) {
                 let speed = crate::map_monster_missile::speed_world_per_s(row.vel);
                 let life_s = row.range as f32 / MISSILE_HZ;
                 let dir = [u.facing.cos(), 0.0, u.facing.sin()];
-                push(st, Flight { row: row.clone(), origin: u.pos, motion: FlightMotion::Straight { dir, speed }, life_s, born: now, shared: None });
+                push(st, Flight { row: row.clone(), origin: u.pos, motion: FlightMotion::Straight { dir, speed }, life_s, born: now, shared: None, contact: None });
             }
         }
     }
@@ -527,11 +535,20 @@ pub fn tick(now: f64) {
         return;
     }
     let mut worlds = Vec::with_capacity(st.flights.len());
-    st.flights.retain(|f| {
+    st.flights.retain_mut(|f| {
         if now < f.born {
             return true;
         }
         let t = (now - f.born) as f32;
+        if let (Some(contact), FlightMotion::Straight { dir, speed }) = (f.contact.as_mut(), &f.motion) {
+            let at = |age: f32| std::array::from_fn(|j| f.origin[j] + dir[j] * speed * age.min(f.life_s));
+            for strike in advance_contact(contact, t.min(f.life_s), f.born, &at) {
+                if strike.removed {
+                    f.life_s = f.life_s.min(strike.age_s);
+                }
+                push_unit_hit(UnitHitEvent { skill_id: contact.skill_id, skill: contact.skill.clone(), missile: contact.row.name.clone(), strike, dir: *dir });
+            }
+        }
         if let FlightMotion::Effect(m) = &f.motion {
             m.advance_to(t);
         }

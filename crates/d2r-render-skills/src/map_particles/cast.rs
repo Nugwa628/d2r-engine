@@ -3499,7 +3499,7 @@ impl CastFx {
         Self::missile_layers(state, &plan, u, &release, &l.missile)
     }
 
-    /// One thrown potion of the local hero (`classfx::throw`): its
+    /// One thrown item (`classfx::throw`): its
     /// flight and range-end hit units, instances of the packed Throw plan (key 2), started `t.delay_s` from now.
     pub(crate) fn throw(t: &crate::classfx::throw::ThrowLaunch, now: f64) -> Result<Vec<Self>> {
         let mut guard = STATE.lock().map_err(|_| bad("cast state poisoned"))?;
@@ -3520,6 +3520,9 @@ impl CastFx {
                 let mut fx = Self::fx_of_unit(state, layer, &release, t.release_rel, i, count)?;
                 if out.len() > start { fx.secondary_of = Some(out[start].serial); }
                 fx.report.missile_row.clone_from(&missile);
+                if t.weapon && out.len() == start {
+                    fx.unit_flight = path_flight(state, &t.missile, (fx.range_s * CLASSIC_HZ).round() as i32, "Throw", crate::classfx::throw::ID);
+                }
                 out.push(fx);
             }
         }
@@ -5980,6 +5983,15 @@ fn lifecycle(casts: &mut [CastFx]) {
     super::castapi::publish_missiles(events, live);
 }
 
+/// Runs a model missile's monster contacts up to `age_s` (connected: visual only).
+pub(super) fn advance_contact(flight: &mut super::hitend::UnitFlight, age_s: f32, born: f64, at: &dyn Fn(f32) -> [f32; 3]) -> Vec<super::hitend::Strike> {
+    let spawn_frame = (born * CLASSIC_HZ as f64).floor().max(0.0) as u64;
+    if crate::map_player_hit::server_owned_resources() && sched::client_missile_hit_fx() {
+        return flight.advance(age_s, spawn_frame, &mut ExternalVisualUnits::snapshot(), at);
+    }
+    crate::map_units::with_units(|reg| flight.advance(age_s, spawn_frame, reg, at))
+}
+
 /// Visual-only `Units`
 /// adapter over `ExternalUnits` so straight player missiles (Fire/Cold/Ice/Exploding/Immolation/Freezing Arrow,
 /// Lightning Fury, etc.) stop at live hostile monster contact and spawn their original hit VFX without dealing any
@@ -6334,7 +6346,7 @@ pub(super) fn select(s: &mut ParticleStreamer, now: f64, view: &M4, projection: 
         }
     }
     for l in crate::classfx::double_throw::take_model_launches() {
-        if !super::castapi::modelmissile::launch_thrown(&l.missile, l.origin, l.dir, l.speed, l.life_s, now + f64::from(l.delay_s)) {
+        if !super::castapi::modelmissile::launch_weapon(&l.missile, l.origin, l.dir, l.speed, l.life_s, now + f64::from(l.delay_s), l.contact) {
             println!("906 double throw: thrown model missile {} not drawn (model missiles off or row not registered)", l.missile);
         }
     }

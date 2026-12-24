@@ -720,6 +720,11 @@ impl UnitFlight {
         let activate_frame = life_frames - row.activate;
         Self::new(row, Mode::Path { last: None, frame: life_frames, activate_frame }, skill, skill_id)
     }
+    /// The monster contact of a thrown weapon that flies `life_s` (None: hits off, or a row without one).
+    pub(crate) fn weapon(row: &MissileRow, life_s: f32, skill: &str, skill_id: u32) -> Option<Box<Self>> {
+        let frames = (life_s * FRAMES_PER_SECOND as f32).round() as i32;
+        (units_on(skill_id) && row.collide_type != 0).then(|| Box::new(Self::path(Arc::new(row.clone()), frames, skill, skill_id)))
+    }
     /// A path flight not yet advanced switches to the classic per-update
     /// unit test on `steps` (see [`UnitSteps`]). `D2R_CHARGED_CELLS=0` keeps the drawn-path sampling.
     /// Returns whether it switched.
@@ -1204,6 +1209,17 @@ mod tests {
         };
         assert_eq!(run(true), run(false));
         assert_eq!(store.get(server_key(9, 7105).unwrap()).unwrap().life, 0.75);
+    }
+
+    #[test]
+    fn thrown_weapon_ends_on_a_monster() {
+        let mut units = List(vec![TargetUnit::monster(7101, [20, 5], 2)], Vec::new(), false);
+        let mut f = UnitFlight::weapon(&bolt_row(), 2., "Throw", 2).expect("contact flight");
+        let hits = f.advance(2., 0, &mut units, &|age| [11. + 45. * age, 0., 11.]);
+        assert_eq!(hits.iter().map(|h| (h.unit, h.removed)).collect::<Vec<_>>(), [(7101, true)]);
+        assert!(hits[0].age_s < 1., "{}", hits[0].age_s);
+        let row = MissileRow { collide_type: 0, ..bolt_row() };
+        assert!(UnitFlight::weapon(&row, 2., "Throw", 2).is_none());
     }
 
     #[test]

@@ -204,6 +204,7 @@ impl OtherCasts {
         }
         self.done.retain(|id, _| players.iter().any(|p| p.id == *id));
         self.waiting.retain(|id, _| players.iter().any(|p| p.id == *id));
+        crate::classfx::double_throw::retain_other_worn(|id| players.iter().any(|p| p.id == id));
         let root = scene.args.root.clone();
         let cows = scene.cows.as_ref();
         let cows_clip_s = |monstats: &str, clip: &str| {
@@ -321,6 +322,7 @@ impl OtherCasts {
             // `avatar` only selects Diablo's own rules in cast; another player is never Diablo.
             let c = PendingCast { avatar: AvatarId::Sorceress, skill, origin: a.at, target, release_delay_s: 0. };
             println!("world other player {} cast serial {serial_n}: skill {skill} effect from {:?} to {:?} (pose clip {} at {:.3} of {:.3} s; the release follows the drawn clip time)", p.id, a.at, target, play.clip, play.t, play.duration);
+            crate::classfx::double_throw::set_other_worn(p.id, &p.worn);
             attach_other(streamer, &root, &Caster::other(p.id, actor, a.world, &play.clip, skill).joined_at(play.t), &c);
         }
         self.local = local;
