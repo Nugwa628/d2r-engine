@@ -802,9 +802,10 @@ fn format_classic(
 fn group_line(text: &StatText, members: &[u16], value: i64) -> Result<String, Why> {
     let rows: Vec<&StatTextRow> = members.iter().filter_map(|m| text.get(*m)).collect();
     let first = rows.first().ok_or(Why::NoRow)?;
+    // Mods leave the text of the other sign blank on some members.
+    let key = |r: &StatTextRow| if value < 0 { r.group_neg_key.clone() } else { r.group_pos_key.clone() };
     let same = |r: &&StatTextRow| {
-        (r.group_func, r.group_val, &r.group_pos_key, &r.group_neg_key, &r.group_str2_key)
-            == (first.group_func, first.group_val, &first.group_pos_key, &first.group_neg_key, &first.group_str2_key)
+        (r.group_func, r.group_val, key(r), &r.group_str2_key) == (first.group_func, first.group_val, key(first), &first.group_str2_key)
     };
     if !rows.iter().all(same) {
         return Err(Why::Template);
@@ -1826,6 +1827,14 @@ pois_perlevel\t233\t\t2\t3\tlevel\t33\t7\t2\tPois\tPois\tPerLvl\t\t\t\t\t\t
             snapshot(Some(&t), &property_lines_with_level(Some(&t), &SkillNames::default(), &group_src, Some(60))),
             ["All Resists +25%"]
         );
+        // One member without the text of negative values: positive ones still share their line.
+        let t = StatText::parse(&CLASSIC.replacen("AllRes\tAllRes", "AllRes\t", 1), &strs).unwrap();
+        let shown = |value| {
+            let source = StatSource::Lists { stats: vec![s(39, 0, value), s(45, 0, value)], complete: true };
+            snapshot(Some(&t), &property_lines_with_level(Some(&t), &SkillNames::default(), &source, Some(60)))
+        };
+        assert_eq!(shown(25), ["All Resists +25%"]);
+        assert!(shown(-25).iter().all(|line| line.starts_with('?')), "{:?}", shown(-25));
     }
 
     #[test]
