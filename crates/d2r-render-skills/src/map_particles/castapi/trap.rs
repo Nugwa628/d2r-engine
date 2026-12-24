@@ -1565,7 +1565,9 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                             } else {
                                 0.0
                             };
-                            units.push(monster_straight_unit(&plan, origin, dir, delay_s, format!("mon {} {}", c.monster, sk.name)));
+                            let mut unit = monster_straight_unit(&plan, origin, dir, delay_s, format!("mon {} {}", c.monster, sk.name));
+                            unit.missile = hits_monsters.then(|| plan.missile.clone());
+                            units.push(unit);
                             // Mephisto Skull Missile (334) and Baal Monster Spawn (286): emit their landing impact burst
                             // (`mephistoexplosion` / `baal spawn monsters exp`) on arrival.
                             if retail && matches!(skill, 286 | 334) && plan.speed_world_per_s > 0.0 {
@@ -1667,8 +1669,16 @@ fn start_monster_units(
     }
     let mut started = 0;
     let total = units.len();
+    let shot = match c.kind {
+        MonsterProjectileKind::SkillCast { skill, .. } if crate::classfx::amazon::is_friendly_or_trap(&c.monstats) => Some(skill),
+        _ => None,
+    };
     for unit in units {
-        if let Ok(fx) = super::super::cast::CastFx::equipment_fx(root_path, &s.catalogue, unit) {
+        let missile = unit.missile.clone();
+        if let Ok(mut fx) = super::super::cast::CastFx::equipment_fx(root_path, &s.catalogue, unit) {
+            if let Some((skill, missile)) = shot.zip(missile) {
+                fx.end_at_monsters(&missile, skill);
+            }
             s.casts.push(fx);
             started += 1;
         }

@@ -3530,6 +3530,11 @@ impl CastFx {
         Ok(out)
     }
 
+    /// The missile of a hireling or summon ends at the monster it hits.
+    pub(crate) fn end_at_monsters(&mut self, missile: &str, skill: u32) {
+        self.unit_flight = missile_row(missile).filter(|row| row.collide_kill).and_then(|row| super::hitend::UnitFlight::weapon(&row, self.range_s, "", skill, 0));
+    }
+
     /// The impact effects of a monster missile end: the end's hit result (client hit
     /// dispatcher) places the ExplosionMissile / client hit sub-missiles of the flight's plan at the flight's end
     /// position (launch height), facing the launch direction; the HitSound goes to sound. Rules:
