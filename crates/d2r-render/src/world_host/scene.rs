@@ -3067,6 +3067,70 @@ impl Scene {
         self.uploads.pending_count() > 0
     }
 
+    /// Releases the file caches of the window production once `settled` and unused for the idle time.
+    fn release_idle_sources(&mut self, frame: u64, settled: bool) {
+        if let Some(line) = d2r_map::generation::window_packets::source_cache_idle_tick(settled) {
+            println!("906 SRCCACHE frame {frame}: {line}");
+            self.events.push(json!({"frame":frame,"event":"srccache_release","line":line}));
+            let epoch = d2r_map::generation::window_packets::source_cache_use_epoch();
+            let monitor = crate::host_jobs::WorkerOwner::capture().monitor();
+            let _ = crate::host_jobs::Builder::new().name("srccache-trim".into()).spawn(move || {
+                let stopped = match monitor.as_ref() {
+                    Some(m) => m.wait(std::time::Duration::from_millis(200)),
+                    None => {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        false
+                    }
+                };
+                if stopped
+                    || crate::host_jobs::closing()
+                    || d2r_map::generation::window_packets::source_cache_use_epoch() != epoch
+                {
+                    return;
+                }
+                let grass = d2r_map::generation::window_packets::grass::release_idle_caches();
+                let producer = d2r_map::generation::window_producer::release_idle_caches();
+                let pairs = crate::map_particles::pair_cache::release_memory();
+                let actor = crate::actor_prepare_cache::release_memory();
+                let direct = crate::prepared::packaging::direct::DirectSession::release_shared_idle();
+                let gamefiles = d2r_assets::gamefiles::trim_mem_cache(16 << 20);
+                let total = grass + producer + pairs + actor + direct + gamefiles;
+                if total >= (1 << 20) {
+                    println!(
+                        "906 SRCCACHE idle release: {:.1} MiB (producer {:.1}, grass {:.1}, pairs {:.1}, actor {:.1}, direct {:.1}, gamefiles {:.1})",
+                        total as f64 / (1u64 << 20) as f64,
+                        producer as f64 / (1u64 << 20) as f64,
+                        grass as f64 / (1u64 << 20) as f64,
+                        pairs as f64 / (1u64 << 20) as f64,
+                        actor as f64 / (1u64 << 20) as f64,
+                        direct as f64 / (1u64 << 20) as f64,
+                        gamefiles as f64 / (1u64 << 20) as f64,
+                    );
+                }
+                d2r_assets::mem_hooks::request_worker_collect();
+                let stopped_after = match monitor.as_ref() {
+                    Some(m) => m.wait(std::time::Duration::from_millis(60)),
+                    None => {
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                        false
+                    }
+                };
+                if !stopped_after && !crate::host_jobs::closing() {
+                    crate::workers::trim_abandoned_and_purge();
+                }
+            });
+        }
+    }
+
+    /// The memory upkeep of [`Self::frame`] while the 2D view draws in its place: nothing waits for the HD windows
+    /// then, so the idle rules count from the last use alone.
+    pub fn idle_upkeep_for_legacy_2d(&mut self) {
+        if self.uploads.pending_count() == 0 {
+            self.uploads.queue().idle_tick(true);
+        }
+        self.release_idle_sources(0, true);
+    }
+
     pub fn pause_for_legacy_2d(&mut self) -> usize {
         mp::cast::pause_first_use(&mut self.p_streamer.casts);
         pause_uploads_for_legacy_2d(&mut self.uploads, &mut self.upload_started, &mut self.upload_progress_at)
@@ -4039,57 +4103,7 @@ impl Scene {
         // models) released once every desired window is bound (the near_set_bound rule, every frame)
         // and no production used them for D2R_SRCCACHE_IDLE_S (5 s); D2R_SRCCACHE_RELEASE=0 keeps them.
         let settled = !src.first_frame && !src.desired.is_empty() && src.desired.keys().all(|k| self.bound.contains_key(k) && src.gpu_only(k));
-        if let Some(line) = d2r_map::generation::window_packets::source_cache_idle_tick(settled) {
-            println!("906 SRCCACHE frame {frame}: {line}");
-            self.events.push(json!({"frame":frame,"event":"srccache_release","line":line}));
-            let epoch = d2r_map::generation::window_packets::source_cache_use_epoch();
-            let monitor = crate::host_jobs::WorkerOwner::capture().monitor();
-            let _ = crate::host_jobs::Builder::new().name("srccache-trim".into()).spawn(move || {
-                let stopped = match monitor.as_ref() {
-                    Some(m) => m.wait(std::time::Duration::from_millis(200)),
-                    None => {
-                        std::thread::sleep(std::time::Duration::from_millis(200));
-                        false
-                    }
-                };
-                if stopped
-                    || crate::host_jobs::closing()
-                    || d2r_map::generation::window_packets::source_cache_use_epoch() != epoch
-                {
-                    return;
-                }
-                let grass = d2r_map::generation::window_packets::grass::release_idle_caches();
-                let producer = d2r_map::generation::window_producer::release_idle_caches();
-                let pairs = crate::map_particles::pair_cache::release_memory();
-                let actor = crate::actor_prepare_cache::release_memory();
-                let direct = crate::prepared::packaging::direct::DirectSession::release_shared_idle();
-                let gamefiles = d2r_assets::gamefiles::trim_mem_cache(16 << 20);
-                let total = grass + producer + pairs + actor + direct + gamefiles;
-                if total >= (1 << 20) {
-                    println!(
-                        "906 SRCCACHE idle release: {:.1} MiB (producer {:.1}, grass {:.1}, pairs {:.1}, actor {:.1}, direct {:.1}, gamefiles {:.1})",
-                        total as f64 / (1u64 << 20) as f64,
-                        producer as f64 / (1u64 << 20) as f64,
-                        grass as f64 / (1u64 << 20) as f64,
-                        pairs as f64 / (1u64 << 20) as f64,
-                        actor as f64 / (1u64 << 20) as f64,
-                        direct as f64 / (1u64 << 20) as f64,
-                        gamefiles as f64 / (1u64 << 20) as f64,
-                    );
-                }
-                d2r_assets::mem_hooks::request_worker_collect();
-                let stopped_after = match monitor.as_ref() {
-                    Some(m) => m.wait(std::time::Duration::from_millis(60)),
-                    None => {
-                        std::thread::sleep(std::time::Duration::from_millis(60));
-                        false
-                    }
-                };
-                if !stopped_after && !crate::host_jobs::closing() {
-                    crate::workers::trim_abandoned_and_purge();
-                }
-            });
-        }
+        self.release_idle_sources(frame, settled);
         { let _h = d2r_assets::hitch::span("upload pump_first"); self.uploads.pump_first(&mut budget, &first)?; } // Span
         if loading {
             // More pump rounds per priming frame (PRIMING_POLL_ROUNDS, AUTHORED).
