@@ -719,7 +719,7 @@ pub fn bind_unit_with_pipeline(
     use wgpu::util::DeviceExt;
     need(on(), "gpuskin off (D2R_GPUSKIN=0)")?;
     need(first_bank.len() == BANK_BYTES && source_bank.len() == BANK_BYTES, "whole28 banks")?;
-    let kind = set_skin(device, set)?;
+    let kind = { let _h = d2r_assets::hitch::span("unit bind: skin"); set_skin(device, set)? };
     let meshes: Vec<(&str, &[ActorGroup])> = set.meshes.iter().map(|m| (m.name.as_str(), m.groups.as_slice())).collect();
     #[cfg(feature = "iridia-adapter")]
     let primary_at = if set
@@ -740,6 +740,7 @@ pub fn bind_unit_with_pipeline(
     #[cfg(not(feature = "iridia-adapter"))]
     let primary_at: Option<(Arc<StandardPipeline>, Arc<wgpu::RenderPipeline>)> = None;
     let primary_at_ref = primary_at.as_ref().map(|(s, p)| (s.as_ref(), p.as_ref(), None));
+    let draws_span = d2r_assets::hitch::span("unit bind: materials");
     let BoundDraws { source_buffer, root16, draws, bound } = super::bind_material_draws(
         device,
         pipeline,
@@ -756,6 +757,7 @@ pub fn bind_unit_with_pipeline(
         None,
         primary_at_ref,
     )?;
+    drop(draws_span);
     let ring_root = |r: u64| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &ring.buffer, offset: r * 1536, size: wgpu::BufferSize::new(1536) });
     let mut palettes = vec![];
     let mut rows = Vec::new();

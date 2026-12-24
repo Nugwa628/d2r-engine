@@ -1002,16 +1002,17 @@ impl WorldScene {
         let objects_source = match d2r_assets::source::ExtractedFolder::new(o.root.join(".local/extracted")) {
             Ok(s) => {
                 use crate::object_pick::actors::{RING_WINDOWS, ServerObjects};
-                scene.objects = Some(
-                    ServerObjects::new(RING_WINDOWS).with_bank_visibility(scene.camp_models_enabled),
-                );
+                let mut objects = ServerObjects::new(RING_WINDOWS).with_bank_visibility(scene.camp_models_enabled);
                 // Server ground items load from the same storage.
                 let mut ground = crate::ground_actors::GroundItemActors::new(crate::ground_actors::RING_WINDOWS);
-                // hitch-prewarm: new ground item kinds load on workers from their own storage reader.
+                // hitch-prewarm: new object and ground item kinds load on workers from their own storage reader.
                 let worker_root = o.root.join(".local/extracted");
-                ground.set_worker_source(std::sync::Arc::new(move || {
+                let worker_source: crate::ground_actors::WorkerSource = std::sync::Arc::new(move || {
                     d2r_assets::source::ExtractedFolder::new(&worker_root).ok().map(|s| Box::new(s) as Box<dyn d2r_assets::source::AssetSource + Send>)
-                }));
+                });
+                objects.set_worker_source(worker_source.clone());
+                ground.set_worker_source(worker_source);
+                scene.objects = Some(objects);
                 scene.ground_item_actors = Some(ground);
                 Some(s)
             }
@@ -2111,6 +2112,7 @@ impl WorldFrameHost for WorldScene {
         }
         if let (Some(o), Some(s)) = (scene.objects.as_mut(), objects_source.as_mut()) {
             let presets = scene.camp_models.as_ref().map(|c| c.presets.as_slice());
+            o.set_may_wait(!covered);
             for (key, why) in o.rebind(presets, s) {
                 println!("world server object {key:#x} WITHHELD ({why})");
             }

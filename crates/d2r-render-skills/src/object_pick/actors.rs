@@ -245,9 +245,18 @@ pub struct ServerObjects {
     last_rebind: Option<(u64, Option<Vec<PresetObject>>)>,
     /// loadperf Report 89: unit-ray hosting and floor fields of the last ground resolve.
     ground_snap: Option<(bool, Vec<(String, std::sync::Arc<crate::map_viewer::HeightField>)>)>,
+    /// The worker source of [`Self::set_worker_source`], the kinds on a worker, and whether objects may wait for them.
+    worker_source: Option<crate::ground_actors::WorkerSource>,
+    jobs: BTreeMap<String, KindJob>,
+    may_wait: bool,
     shared_frame: crate::shared_bank::Frame,
     sb_scratch: Vec<u8>,
 }
+
+/// Kinds a worker loads at the same time.
+const AHEAD_JOBS: usize = 4;
+
+type KindJob = crate::host_jobs::Job<Result<Kind, String>>;
 
 impl ServerObjects {
     /// `ring_windows`: bank windows of each kind's ring (one per staged instance part, HOST POLICY sizing).
@@ -267,6 +276,9 @@ impl ServerObjects {
             supplied_gen: 0,
             last_rebind: None,
             ground_snap: None,
+            worker_source: None,
+            jobs: BTreeMap::new(),
+            may_wait: false,
             shared_frame: Default::default(),
             sb_scratch: Vec::new(),
         }
@@ -305,6 +317,63 @@ impl ServerObjects {
         }
     }
 
+    /// New kinds load on workers with this source while objects may wait ([`Self::set_may_wait`]); `D2R_OBJECT_AHEAD=0`: off.
+    pub fn set_worker_source(&mut self, make: crate::ground_actors::WorkerSource) {
+        self.worker_source = std::env::var("D2R_OBJECT_AHEAD").map_or(true, |v| v.trim() != "0").then_some(make);
+    }
+
+    /// False under a loading screen: every object is loaded in the frame that asks for it, so none is missing when it lifts.
+    pub fn set_may_wait(&mut self, may_wait: bool) {
+        self.may_wait = may_wait;
+    }
+
+    /// Takes the kinds whose workers ended, or with `wait` that of `definition` too.
+    fn finish_kinds(&mut self, wait: Option<&str>) {
+        let done: Vec<String> = self.jobs.iter().filter(|(k, j)| j.is_finished() || wait == Some(k.as_str())).map(|(k, _)| k.clone()).collect();
+        for definition in done {
+            let Some(job) = self.jobs.remove(&definition) else { continue };
+            match job.join().unwrap_or_else(|_| Err(format!("{definition}: the object kind worker panicked"))) {
+                Ok(kind) => {
+                    self.kinds.insert(definition, kind);
+                }
+                Err(why) => {
+                    self.withheld.insert(definition, why);
+                }
+            }
+        }
+    }
+
+    /// Whether `definition` is on a worker, started here when it is new; without one it loads in [`Self::spawn`].
+    fn waits_for_kind(&mut self, definition: &str) -> bool {
+        if !self.may_wait {
+            self.finish_kinds(Some(definition));
+            return false;
+        }
+        if self.kinds.contains_key(definition) || self.withheld.contains_key(definition) {
+            return false;
+        }
+        let Some(make) = self.worker_source.clone() else { return false };
+        if self.jobs.contains_key(definition) || self.jobs.len() >= AHEAD_JOBS {
+            return true;
+        }
+        let path = definition.to_owned();
+        let job = crate::host_jobs::Builder::new().name("object kind".into()).spawn(move || {
+            let _span = d2r_assets::hitch::span(format!("object kind load {path}"));
+            let mut source = make().ok_or_else(|| format!("{path}: no worker asset source"))?;
+            load_kind(&path, &mut *source)
+        });
+        match job {
+            Ok(job) => {
+                self.jobs.insert(definition.to_owned(), job);
+                true
+            }
+            Err(e) => {
+                eprintln!("object kind {definition}: no worker ({e}); it loads on the frame thread");
+                false
+            }
+        }
+    }
+
     /// Binds the supplied objects against the regular path's preset objects (`None`: the regular path draws none) and
     /// spawns or despawns this set's instances to match (module notes). Returns the spawn refusals new since the last
     /// supply of each key.
@@ -314,6 +383,7 @@ impl ServerObjects {
         {
             return Vec::new();
         }
+        self.finish_kinds(None);
         let server: Vec<ServerObject> = self.supplied.iter().map(|(&key, s)| ServerObject { key, record: s.record, hd: s.ground_hd }).collect();
         for object in &server {
             self.door_catalog.prepare(source, object.record);
@@ -324,10 +394,15 @@ impl ServerObjects {
             self.placed.remove(&key);
         }
         let mut refusals = Vec::new();
+        let mut waiting = false;
         for key in self.binding.unbound.clone() {
             let s = self.supplied[&key].clone();
             let current = self.placed.get(&key).is_some_and(|p| p.kind == s.definition && p.ground_hd == s.ground_hd);
             if current || self.refused.contains_key(&key) {
+                continue;
+            }
+            if self.waits_for_kind(&s.definition) {
+                waiting = true;
                 continue;
             }
             if let Err(why) = self.spawn(key, &s.definition, s.ground_hd, source) {
@@ -335,7 +410,8 @@ impl ServerObjects {
                 refusals.push((key, why));
             }
         }
-        if pre_object_dirty_on() {
+        // A waiting object asks again next frame.
+        if pre_object_dirty_on() && !waiting {
             self.last_rebind = Some((self.supplied_gen, presets.map(<[PresetObject]>::to_vec)));
         }
         refusals
@@ -430,6 +506,7 @@ impl ServerObjects {
             return Err(why.clone());
         }
         if !self.kinds.contains_key(definition) {
+            let _span = d2r_assets::hitch::span(format!("object kind load {definition}"));
             match load_kind(definition, source) {
                 Ok(k) => {
                     self.kinds.insert(definition.to_owned(), k);
@@ -1436,5 +1513,29 @@ mod tests {
         set.supply(k1, None);
         assert!(set.rebind(Some(&presets), &mut src).is_empty());
         assert!(set.binding().bound.is_empty());
+    }
+    /// Under a loading screen an object's kind is settled in the frame that asks; in play it waits for the worker.
+    #[test]
+    fn a_new_kind_waits_for_its_worker_only_in_play() {
+        const KIND: &str = "data/hd/objects/none.json";
+        let (gate, open) = std::sync::mpsc::channel::<()>();
+        let open = std::sync::Mutex::new(open);
+        let mut set = ServerObjects::new(4);
+        set.set_worker_source(std::sync::Arc::new(move || {
+            let _ = open.lock().unwrap().recv();
+            Some(Box::new(Empty(0)))
+        }));
+        set.set_may_wait(true);
+        set.supply(1, Some((90, KIND, [10., 10.])));
+        assert!(set.rebind(None, &mut Empty(0)).is_empty());
+        assert!(set.rebind(None, &mut Empty(0)).is_empty(), "still on the worker");
+        assert_eq!(set.jobs.len(), 1);
+        drop(gate);
+        set.set_may_wait(false);
+        let refused = set.rebind(None, &mut Empty(0));
+        assert_eq!(refused.iter().map(|r| r.0).collect::<Vec<_>>(), [1], "the loading screen waits for the worker");
+        assert!(set.jobs.is_empty());
+        set.supply(2, Some((91, "data/hd/objects/none2.json", [20., 10.])));
+        assert_eq!(set.rebind(None, &mut Empty(0)).len(), 1, "no worker under the loading screen");
     }
 }
