@@ -7,7 +7,7 @@ use crate::map_particles::castapi::{
 };
 use crate::map_particles::diablo::{CLASSIC_HZ, heading_quat};
 use crate::map_particles::hitend::{CASTER, units_on};
-use crate::map_units::{D2Seed, UnitHitResult, apply_ratio, roll_damage256, with_units};
+use crate::map_units::{D2Seed, DamageTables, UnitHitResult, apply_ratio, roll_damage256, with_units};
 use d2r_game::missile_collision::{
     MissileRow, UnknownPolicy, aim_to_cell_q12, cell_of, mask_with_size, path_step,
     q16_to_world, step_q16, world_to_q16,
@@ -148,8 +148,6 @@ impl CastSkill for Hammer {
             let origin = launch.map(centre);
             let [x, z] = q16_to_world(origin);
             let anchor = [x, cast.origin[1], z];
-            // Connected d2r-client has no local stock collision grid or local damage tables
-            // (server owns collision and damage); trace the exact installed type-14 spiral unblocked.
             let (steps, damage) = if let Some(grid) = cast.grid.as_deref() {
                 let target = cell_of(world_to_q16(cast.target[0], cast.target[2]));
                 if launch.into_iter().zip(target).any(|(a, b)| a.abs_diff(b) >= 100)
@@ -157,17 +155,8 @@ impl CastSkill for Hammer {
                 {
                     return Err("Blessed Hammer source position or aim is outside the missile path".into());
                 }
-                let (rank, damage) = with_units(|reg| {
-                    let tables = reg.damage_tables()?;
-                    let skill = tables.skill(NAME)?;
-                    let range = skill.elem_range256(tables.level);
-                    (tables.level > 0 && skill.etype == "mag" && range[0] > 0 && range[0] <= range[1])
-                        .then_some((tables.level, range))
-                }).ok_or("Blessed Hammer installed damage unavailable")?;
-                // Do73 writes the projectile's two magic stats once, before the contact roll.
-                let aura = super::concentration_damage(super::selected_aura(), rank);
-                let percent = 100 + aura * source.concentration_eighths / 8;
-                let damage = damage.map(|endpoint| apply_ratio(endpoint, percent, 100));
+                let server_owned = crate::map_player_hit::server_owned_resources();
+                let damage = with_units(|reg| launch_damage(reg.damage_tables(), source.concentration_eighths, server_owned))?;
                 (trace(&source.row, grid, origin), damage)
             } else {
                 (trace_unblocked(&source.row, origin), [0, 0])
@@ -189,6 +178,22 @@ impl CastSkill for Hammer {
             Ok(vec![unit])
         })())
     }
+}
+
+/// The two magic stats Do73 writes once, before the contact roll. A connected client has no damage tables: the server owns the damage.
+fn launch_damage(tables: Option<&DamageTables>, concentration_eighths: i32, server_owned: bool) -> Result<[i32; 2], &'static str> {
+    if server_owned {
+        return Ok([0, 0]);
+    }
+    let (rank, damage) = tables.and_then(|tables| {
+        let skill = tables.skill(NAME)?;
+        let range = skill.elem_range256(tables.level);
+        (tables.level > 0 && skill.etype == "mag" && range[0] > 0 && range[0] <= range[1])
+            .then_some((tables.level, range))
+    }).ok_or("Blessed Hammer installed damage unavailable")?;
+    let aura = super::concentration_damage(super::selected_aura(), rank);
+    let percent = 100 + aura * concentration_eighths / 8;
+    Ok(damage.map(|endpoint| apply_ratio(endpoint, percent, 100)))
 }
 
 fn centre(cell: i64) -> i64 { (cell << 16) + 0x8000 }
@@ -378,4 +383,20 @@ impl EffectMotion for Motion {
     }
 
     fn live_range_s(&self) -> Option<f32> { Some(self.life) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::launch_damage;
+    use crate::map_units::{DamageTables, SkillDamageRow};
+
+    #[test]
+    fn connected_hammer_needs_no_local_damage_tables() {
+        let row = SkillDamageRow { skill: super::NAME.into(), etype: "mag".into(), e_min: 12, e_max: 16, hit_shift: 8, ..Default::default() };
+        let tables = DamageTables { level: 1, skills: vec![row], ..Default::default() };
+        assert_eq!(launch_damage(None, 4, true), Ok([0, 0]));
+        assert_eq!(launch_damage(Some(&tables), 4, true), Ok([0, 0]));
+        assert!(launch_damage(None, 4, false).is_err());
+        assert_eq!(launch_damage(Some(&tables), 4, false), Ok([12 << 8, 16 << 8]));
+    }
 }

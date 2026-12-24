@@ -2286,6 +2286,8 @@ fn class_timelines(read: Read, skills: &[BTreeMap<String, String>]) -> BTreeMap<
 
 // Use a private plan instance so parallel tests never replace the live catalogue.
 #[cfg(test)]
+mod connected_damage_tests;
+#[cfg(test)]
 pub(crate) fn installed_consume_state(read: Read) -> ClassState {
     let skills = tsv_rows(&read(SKILLS_TXT).unwrap());
     let states = tsv_rows(&read(STATES_TXT).unwrap());
