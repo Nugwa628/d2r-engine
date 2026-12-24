@@ -7,7 +7,7 @@ use d2r_particles::{decal::DecalSlots, decal_slots::{DecalNamespace, DecalTextur
 use d2r_particles::decal_ecs::{DecalDefinition, EcsDecal};
 use d2r_map::generation::piece_decals::PieceDecal;
 use crate::world_host::preset_decals as pdx;
-use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}};
+use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, sync::{Arc, OnceLock}};
 
 /// decal-receiver 1211 DIAGNOSTIC (not a render path, off by default): `D2R_DECAL_DIAG` is a comma list of
 /// rewrites of every particle decal record as it is appended, for GPU A/B runs that split the record geometry from
@@ -226,13 +226,24 @@ pub fn prepend(base: &ml::LightGrid, decals: &[[u8; 112]]) -> crate::Result<ml::
     Ok(out)
 }
 
+/// A pipeline made at its first use, or before that on a worker; whoever comes second waits for the first.
+type PipelineSlot = Arc<OnceLock<Result<dr::TerrainDecalPipeline, String>>>;
+
+fn build_pipeline(root: &Path, device: &wgpu::Device, terrain: &TerrainPipeline, shadow: Option<&ShadowTargets>, arrays: &DecalArrays,
+    grid: [wgpu::Buffer; 3], rewrite: impl FnOnce(String) -> Result<String, String>) -> Result<dr::TerrainDecalPipeline, String> {
+    let _span = d2r_assets::hitch::span("terrain decal pipeline");
+    let mut ps = dr::TerrainDecalProgram::prepare(root, shadow.is_some()).map_err(|e| e.to_string())?;
+    ps.pixel_wgsl = rewrite(ps.pixel_wgsl)?;
+    dr::TerrainDecalPipeline::new_order_with_grid(device, terrain, &ps, shadow, arrays, grid).map_err(|e| e.to_string())
+}
+
 pub struct TerrainReceiver {
     root: PathBuf,
     pub frame: FrameDecals,
     arrays: Option<DecalArrays>,
     grid: Option<[wgpu::Buffer; 3]>,
     uploaded: BTreeSet<(u8,u32)>,
-    pipelines: [Option<dr::TerrainDecalPipeline>; 2],
+    pipelines: [PipelineSlot; 2],
     /// decal-receiver 1211 diagnostics (`D2R_DECAL_DUMP`): prepare calls and the upload log.
     prepares: u64,
     uploads: Vec<serde_json::Value>,
@@ -240,7 +251,7 @@ pub struct TerrainReceiver {
 
 impl TerrainReceiver {
     pub fn new(root: &Path) -> Self {
-        Self { root: root.into(), frame: Default::default(), arrays: None, grid: None, uploaded: Default::default(), pipelines: [None, None],
+        Self { root: root.into(), frame: Default::default(), arrays: None, grid: None, uploaded: Default::default(), pipelines: Default::default(),
             prepares: 0, uploads: Vec::new() }
     }
 
@@ -307,13 +318,18 @@ impl TerrainReceiver {
         self.dump(shared);
         let arrays = self.arrays.as_ref().expect("decal arrays created above");
         let grid = self.grid.get_or_insert_with(|| dr::create_decal_grid(device)).clone();
-        let p = &mut self.pipelines[usize::from(shadow.is_some())];
-        if p.is_none() {
-            let mut ps = dr::TerrainDecalProgram::prepare(&self.root, shadow.is_some()).map_err(|e| e.to_string())?;
-            ps.pixel_wgsl = rewrite(ps.pixel_wgsl)?;
-            *p = Some(dr::TerrainDecalPipeline::new_order_with_grid(device, terrain, &ps, shadow, arrays, grid).map_err(|e| e.to_string())?);
-        }
-        Ok(p.as_ref().unwrap())
+        let made = self.pipelines[usize::from(shadow.is_some())].get_or_init(|| build_pipeline(&self.root, device, terrain, shadow, arrays, grid, rewrite));
+        made.as_ref().map_err(Clone::clone)
+    }
+
+    /// The work that makes the shadowed pipeline before its first decal, for a worker; `None` without shared arrays.
+    pub fn pipeline_ahead(&mut self, device: &wgpu::Device, terrain: &TerrainPipeline, shadow: &ShadowTargets) -> Option<impl FnOnce() + Send + 'static> {
+        let arrays = self.arrays.clone()?;
+        let grid = self.grid.get_or_insert_with(|| dr::create_decal_grid(device)).clone();
+        let (slot, root, device, terrain, shadow) = (self.pipelines[1].clone(), self.root.clone(), device.clone(), terrain.clone(), shadow.clone());
+        Some(move || {
+            let _ = slot.get_or_init(|| build_pipeline(&root, &device, &terrain, Some(&shadow), &arrays, grid, Ok));
+        })
     }
 
     /// receives_decals: [`FrameDecals::add_presets`]; freed slots are uploaded again on their next use.
@@ -335,13 +351,13 @@ impl TerrainReceiver {
 
     /// Shares a pre-allocated decal light grid across all pipelines built by this receiver.
     pub fn share_grid(&mut self, grid: [wgpu::Buffer; 3]) {
-        if self.grid.is_none() && self.pipelines.iter().all(Option::is_none) {
+        if self.grid.is_none() && self.pipelines.iter().all(|p| p.get().is_none()) {
             self.grid = Some(grid);
         }
     }
 
     pub fn pipeline(&self, shadows: bool) -> Option<&dr::TerrainDecalPipeline> {
-        self.pipelines[usize::from(shadows)].as_ref()
+        self.pipelines[usize::from(shadows)].get()?.as_ref().ok()
     }
 }
 

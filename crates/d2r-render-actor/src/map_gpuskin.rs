@@ -320,20 +320,28 @@ pub fn variant_pipeline(
 }
 
 #[cfg(all(feature = "map-shadow", feature = "iridia-adapter"))]
+fn cached_alpha_threshold(life: u64, variant: crate::standard_translate::StandardVariant) -> Option<(Arc<StandardPipeline>, Arc<wgpu::RenderPipeline>)> {
+    let guard = ALPHA_THRESHOLD_PIPELINE.lock().unwrap_or_else(|p| p.into_inner());
+    guard.as_ref().filter(|(l, v, _, _)| *l == life && *v == variant).map(|(_, _, at_std, at_pipe)| (Arc::clone(at_std), Arc::clone(at_pipe)))
+}
+
+#[cfg(all(feature = "map-shadow", feature = "iridia-adapter"))]
 fn alpha_threshold_pipeline(
     device: &wgpu::Device,
     standard: &StandardPipeline,
     pipe: &SkinPipeline,
 ) -> Result<(Arc<StandardPipeline>, Arc<wgpu::RenderPipeline>)> {
+    static BUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let life = LIFE.load(std::sync::atomic::Ordering::SeqCst);
     let variant = standard.variant();
-    if let Some((cached_life, cached_variant, at_std, at_pipe)) =
-        ALPHA_THRESHOLD_PIPELINE.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
-        && *cached_life == life
-        && *cached_variant == variant
-    {
-        return Ok((Arc::clone(at_std), Arc::clone(at_pipe)));
+    if let Some(hit) = cached_alpha_threshold(life, variant) {
+        return Ok(hit);
     }
+    let _build = BUILD.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(hit) = cached_alpha_threshold(life, variant) {
+        return Ok(hit);
+    }
+    let _span = d2r_assets::hitch::span("gpuskin alpha-threshold pipeline");
     let at_std = crate::map_standard::primary_threshold_pipeline(device, standard)?;
     let at_pipe = Arc::new(SkinPipeline::new_pipeline_with_layout0_module(
         device,
@@ -348,6 +356,28 @@ fn alpha_threshold_pipeline(
             Some((life, variant, Arc::clone(&at_std), Arc::clone(&at_pipe)));
     }
     Ok((at_std, at_pipe))
+}
+
+/// Makes the key-4 alpha-threshold pipeline on a worker, once per device life, as soon as the session pipeline exists:
+/// the first monster with cut-out textures took over 100 ms for it on the frame thread.
+#[cfg(all(feature = "map-shadow", feature = "iridia-adapter"))]
+pub fn start_alpha_ahead(device: &wgpu::Device, standard: &StandardPipeline) {
+    static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let life = LIFE.load(std::sync::atomic::Ordering::SeqCst);
+    if STARTED.load(std::sync::atomic::Ordering::Relaxed) == life || !on() {
+        return;
+    }
+    let Some(Ok(pipe)) = made() else { return };
+    STARTED.store(life, std::sync::atomic::Ordering::Relaxed);
+    let (device, standard) = (device.clone(), standard.clone());
+    let spawned = std::thread::Builder::new().name("gpuskin alpha ahead".into()).spawn(move || {
+        if let Err(e) = alpha_threshold_pipeline(&device, &standard, &pipe) {
+            println!("906 GPUSKIN alpha-threshold pipeline not made ahead ({e})");
+        }
+    });
+    if let Err(e) = spawned {
+        println!("906 GPUSKIN alpha-threshold worker not started ({e}); the pipeline is made at its first bind");
+    }
 }
 
 /// Makes the session pipeline from the inputs (one console line: on, or WITHHELD for the session).

@@ -4110,6 +4110,8 @@ impl Cows {
         // worker from the first stage, not at the first monster's bind on the frame thread. D2R_GPUSKIN_AHEAD=0 off.
         #[cfg(feature = "map-shadow")]
         crate::map_actor::gpuskin::start_ahead(device, pipeline, || self.kinds.iter().map(|k| k.set.clone()).collect());
+        #[cfg(all(feature = "map-shadow", feature = "iridia-adapter"))]
+        crate::map_actor::gpuskin::start_alpha_ahead(device, pipeline);
         // With the pipeline made before these kinds, their key-4 meshes on a worker (once per set).
         #[cfg(feature = "map-shadow")]
         if crate::map_actor::gpuskin::on() && self.kinds.iter().any(|k| !k.skin4_warmed) {

@@ -2620,6 +2620,24 @@ impl Scene {
             bg.early(device, queue, &args.root, &mut p_streamer, &mut p_gpu, &fact_frames.0.projection);
             bg
         });
+        let mut decals = super::decals::Decals::new(&args.root, pipeline.clone()).map(|mut d| {
+            if let Some(m) = &model_decals { d.share_model(m); }
+            d
+        });
+        if generated.is_some() {
+            let decal_pipeline = decals.as_mut().and_then(|d| d.pipeline_ahead(device, &shadow_targets));
+            let (device, standard) = (device.clone(), standard_pipeline.clone());
+            workers.spawner().spawn("first-use pipelines".into(), move |_| {
+                #[cfg(feature = "iridia-adapter")]
+                if let Err(e) = crate::map_standard::warm_threshold_pipelines(&device, &standard) {
+                    println!("906 threshold pipelines not made ahead ({e})");
+                }
+                if let Some(make) = decal_pipeline {
+                    make();
+                }
+                Ok(())
+            })?;
+        }
         let device_limits = device.limits(); // diablo startup: player program prewarm (B12)
         // Clear any transient previous-act warp lights and indoor weather mask state on scene open.
         super::warp_light::clear_state();
@@ -2655,10 +2673,7 @@ impl Scene {
             shadow_slice0_cache: sh::Slice0CacheState::default(),
             shadow_slice1_cache: sh::Slice1CacheState::default(),
             shadow_static_casters_gen: 0,
-            decals: super::decals::Decals::new(&args.root, pipeline.clone()).map(|mut d| {
-                if let Some(m) = &model_decals { d.share_model(m); }
-                d
-            }),
+            decals,
             model_decals,
             model_decals_logged: false,
             model_decals_traced: Default::default(),
@@ -7330,6 +7345,7 @@ impl Scene {
         r.uploads_pending = self.uploads.pending_count();
         r.cpu_scene_ms = ms(start.elapsed());
         mark!(15);
+        d2r_assets::hitch::record("scene frame outside its phases", r.cpu_scene_ms - r.phases.iter().sum::<f64>());
         crate::frame_trace::end_frame(frame); // perf trace row (D2R_FRAME_TRACE=<csv>; timing only)
         let _ = (lap, lap_c);
         self.support_submitted = support.and_then(|s| s.submitted(self, src, frame, r.onscreen_missing));

@@ -1572,6 +1572,7 @@ impl TerrainShadowProgram {
 
 // ------------------------------------------------------------ GPU --------
 /// Shared shadow array + views + samplers (one per device).
+#[derive(Clone)]
 pub struct ShadowTargets {
     pub texture: wgpu::Texture,
     pub slice_views: [wgpu::TextureView; 2],
