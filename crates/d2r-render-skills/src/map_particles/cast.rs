@@ -2915,6 +2915,10 @@ impl CastFx {
         if retail(c.skill) && c.skill == super::castapi::chainlightning::SKILL_CHAIN && !part.release() {
             super::castapi::units::note_press();
         }
+        if retail(c.skill) && c.skill == crate::classfx::amazon::ATTACK && caster.clip()?.is_some_and(|clip| !crate::classfx::amazon::shooting_clip(&clip)) {
+            *part = crate::runcast::Part::All;
+            return Ok(Vec::new());
+        }
         let mut out = Self::start_fx(repo, catalogue, caster, c, part)?;
         track_class_fx(&mut out, c.skill);
         // The ticker at the press, or at the release tick for a deferred own-unit skill.
@@ -6768,6 +6772,22 @@ mod tests {
             panic!("expected missing-program error");
         };
         assert!(format!("{err}").contains("fx/missing.particles not in the catalogue"), "{err}");
+    }
+
+    #[test]
+    fn melee_normal_attack_needs_no_release_point() {
+        let catalogue = Catalogue { effects: BTreeMap::new() };
+        let cast = PendingCast { avatar: AvatarId::Sorceress, skill: crate::classfx::amazon::ATTACK, origin: [0.0; 3], target: [4.0, 0.0, 0.0], release_delay_s: 0.0 };
+        for clip in ["stf_attack1", "1hs_attack1", "2ht_attack2", "hth_attack1", "ht1_attack1"] {
+            let caster = Caster {
+                actor: None, world: None, clip: Ok(Some(clip.into())), shaped_clip_s: Some(0.8), shaped_yaw: 0.0,
+                name: "Attack".into(), other: Some(1), joined: 0.0,
+            };
+            let mut part = crate::runcast::Part::Press;
+            assert!(CastFx::start_part(Path::new("."), &catalogue, &caster, &cast, &mut part).unwrap().is_empty(), "{clip}");
+            assert_eq!(part, crate::runcast::Part::All);
+        }
+        assert!(["bow_attack1", "xbw_attack1"].into_iter().all(crate::classfx::amazon::shooting_clip));
     }
 
     #[test]

@@ -115,7 +115,7 @@ pub(super) fn release(skill: u32, clip: &str, clip_s: f32) -> Option<(cast::Rele
         return None;
     }
     match skill {
-        ATTACK if clip.starts_with("bow_") || clip.starts_with("xbw_") => super::timing::mode_action("ama", "A1", "_attack1", clip, clip_s),
+        ATTACK if shooting_clip(clip) => super::timing::mode_action("ama", "A1", "_attack1", clip, clip_s),
         POWER_STRIKE | CHARGED_STRIKE | LIGHTNING_STRIKE => super::timing::mode_action("ama", "A1", "_attack1", clip, clip_s),
         INNER_SIGHT | SLOW_MISSILES | DECOY | VALKYRIE => super::timing::sc_action("ama", clip, clip_s),
         STRAFE => super::timing::mode_action("ama", "A1", "_sequence", clip, clip_s)
@@ -182,6 +182,11 @@ impl CastSkill for BasicBowAttack {
             Ok(Vec::new())
         })())
     }
+}
+
+/// Only bow and crossbow clips launch something in a normal attack. Melee clips name no release point.
+pub(crate) fn shooting_clip(clip: &str) -> bool {
+    clip.starts_with("bow_") || clip.starts_with("xbw_")
 }
 
 /// Guided Arrow (22), `cltdofunc` 18 `Skills_CltDoFunc_Ama_GuidedArrow` + missile client do 7
