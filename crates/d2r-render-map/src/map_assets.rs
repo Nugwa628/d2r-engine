@@ -35,6 +35,9 @@ pub const STAGING_CHUNKS: usize = 4;
 /// Vertex block alignment inside a model's vertex buffer.
 pub const VERTEX_ALIGN: u64 = 256;
 const ROW_ALIGN: u64 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64;
+/// Offset alignment of a texture copy in a staging chunk (`D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`): from any
+/// other offset, wgpu may first copy the texels to a buffer of their own.
+const PLACE_ALIGN: u64 = 512;
 const MAP_ALIGN: u64 = wgpu::MAP_ALIGNMENT;
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -289,13 +292,13 @@ impl Upload<'_> {
         }
         let mut r0 = 0usize;
         while r0 < rows {
-            let mut room = self.room(ROW_ALIGN)?;
+            let mut room = self.room(PLACE_ALIGN)?;
             if room < pitch {
                 self.flush()?;
-                room = self.room(ROW_ALIGN)?;
+                room = self.room(PLACE_ALIGN)?;
             }
             let n = ((room / pitch) as usize).min(rows - r0);
-            let at = align(self.used, ROW_ALIGN);
+            let at = align(self.used, PLACE_ALIGN);
             let chunk = self.chunk.clone().expect("open chunk");
             {
                 let mut view = chunk.slice(at..at + n as u64 * pitch).get_mapped_range_mut().map_err(|e| AssetError(format!("{STAGING_LABEL} mapping: {e}")))?;

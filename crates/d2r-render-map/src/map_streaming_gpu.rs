@@ -1343,7 +1343,9 @@ impl Store{
             }
             if let Some(page) = open {
                 let at = page.next;
-                page.next = align(at + copy.staging_bytes, 256)?;
+                // D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT: from any other offset, wgpu may first copy the
+                // texels to a buffer of their own.
+                page.next = align(at + copy.staging_bytes, 512)?;
                 shared = Some((page.allocation.clone(), at));
             }
         }
