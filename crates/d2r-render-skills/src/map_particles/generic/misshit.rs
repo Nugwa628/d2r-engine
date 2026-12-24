@@ -89,8 +89,8 @@ enum Op {
     Offset { child: usize, radius: i32 },
     /// sCreateFlyingRockDebris rocks: `count` flights toward random points around the contact.
     Rocks { child: usize, count: i32, speed: f32 },
-    /// One unit on each live hostile unit within `range` (world units), at most `limit`.
-    Fury { child: usize, range: f32, limit: usize },
+    /// One child toward each live hostile unit within `range` (world units), at most `limit`; `stops`: it ends on that unit (CollideKill).
+    Fury { child: usize, range: f32, limit: usize, stops: bool },
     /// An overlay on the target (at the contact) or on the owner (at the caster).
     Overlay { child: usize, owner: bool },
     /// One child picked from `children`; `gate` rolls limited by it must give 0 first.
@@ -113,6 +113,8 @@ struct Placed {
     pace: Pace,
     life_frames: Option<f32>,
     overlay: bool,
+    /// Flight distance (world units) after which the unit ends on its target.
+    reach: Option<f32>,
 }
 
 /// The planned programs of one layer, deduplicated by (kind, name).
@@ -351,9 +353,10 @@ fn ops_of(cx: &Ctx, func: u32, row: &Row, b: &mut Build) -> Result<(Vec<Op>, &'s
             if let Some(child) = s1 {
                 let range = if p1 > 0 { p1 } else { skill_calc(cx, "aurarangecalc")?.max(1) };
                 let limit = if p2 > 0 { p2 } else { skill_calc(cx, "calc1")?.max(1) };
-                ops.push(Op::Fury { child, range: 2.0 * range as f32, limit: limit as usize });
+                let stops = cx.named(row, "CltHitSubMissile1")?.is_some_and(|r| par(r, "CollideKill") == 1);
+                ops.push(Op::Fury { child, range: 2.0 * range as f32, limit: limit as usize, stops });
             }
-            "CltHitFuncLightningFury: CltHitSubMissile1 on hostile live units within cHitPar1 subtiles, nearest first (the order is HYPOTHESIS)"
+            "CltHitFuncLightningFury: CltHitSubMissile1 from the contact toward hostile live units within cHitPar1 subtiles, nearest first (the order is HYPOTHESIS)"
         }
         // Create8DirectionalClient: 8 compass launches of sub1 every cHitPar1, velocity Param1 << 7.
         28 => {
@@ -532,6 +535,9 @@ impl MissHit for Hits {
                     let launch = super::Launch { index: placed_index, anchor: p.at, dir: p.dir, delay_s: launch_delay_s };
                     placed_index += 1;
                     let mut spawned = h.spawn(l, plan, hit.cast, &launch)?;
+                    if let Some(reach) = p.reach {
+                        spawned = end_at(spawned, reach);
+                    }
                     if out.is_empty() && !spawned.is_empty() {
                         let first = spawned.iter().position(|u| u.is_visible()).unwrap_or(0);
                         spawned[first].policies.push(rule.policy.clone());
@@ -546,7 +552,11 @@ impl MissHit for Hits {
                 } else {
                     unit.light = false;
                 }
-                out.extend(child_plan.effect_units(unit, hit.cast.release_rel));
+                let units = child_plan.effect_units(unit, hit.cast.release_rel);
+                out.extend(match p.reach {
+                    Some(reach) => end_at(units, reach),
+                    None => units,
+                });
             }
         }
         Ok(out)
@@ -580,7 +590,7 @@ fn heading(v: [i32; 2], fallback: [f32; 3]) -> [f32; 3] {
 }
 
 fn stand(child: usize, at: [f32; 3], dir: [f32; 3]) -> Placed {
-    Placed { child, at, dir, pace: Pace::Row, life_frames: None, overlay: false }
+    Placed { child, at, dir, pace: Pace::Row, life_frames: None, overlay: false, reach: None }
 }
 
 /// The units one rule emits at a contact, in the reference creation order.
@@ -641,7 +651,18 @@ fn place(op: &Op, hit: &Hit, plans: &[MissilePlan], seed: &mut D2Seed) -> Vec<Pl
             }
             out
         }
-        Op::Fury { child, range, limit } => fury_places(hit.pos, &live_targets(), *range, *limit).into_iter().map(|at| stand(*child, at, hit.dir)).collect(),
+        Op::Fury { child, range, limit, stops } => fury_places(hit.pos, &live_targets(), *range, *limit)
+            .into_iter()
+            .map(|at| {
+                if plans[*child].speed_world_per_s <= 0.0 {
+                    return stand(*child, at, hit.dir);
+                }
+                let (dx, dz) = (at[0] - hit.pos[0], at[2] - hit.pos[2]);
+                let reach = dx.hypot(dz);
+                let dir = if reach > 1e-4 { [dx / reach, 0.0, dz / reach] } else { hit.dir };
+                Placed { reach: stops.then_some(reach), ..stand(*child, hit.pos, dir) }
+            })
+            .collect(),
         Op::Overlay { child, owner } => {
             let at = if *owner { hit.cast.origin } else { hit.pos };
             vec![Placed { overlay: true, ..stand(*child, at, hit.dir) }]
@@ -667,8 +688,45 @@ fn fury_places(at: [f32; 3], candidates: &[[f32; 3]], range: f32, limit: usize) 
     near.into_iter().take(limit).map(|(_, p)| p).collect()
 }
 
-/// Live hostile units of the viewer registries (the filters of the Lightning Fury split).
+/// `units` of one flight with everything past `reach` world units left out: the flight ends there and starts no later trail.
+fn end_at(mut units: Vec<EffectUnit>, reach: f32) -> Vec<EffectUnit> {
+    let arrival = |u: &EffectUnit| {
+        (0..=(u.life_s * CLASSIC_HZ).ceil() as u32).map(|f| f as f32 / CLASSIC_HZ).find(|t| {
+            let (p, _) = u.motion.path(*t);
+            p[0].hypot(p[2]) >= reach
+        })
+    };
+    let Some(end_s) = units.iter().filter(|u| u.motion.speed_at(0.0) > 0.0).filter_map(|u| Some(u.delay_s + arrival(u)?)).reduce(f32::min) else {
+        return units;
+    };
+    units.retain(|u| u.delay_s < end_s);
+    for u in units.iter_mut().filter(|u| u.motion.speed_at(0.0) > 0.0) {
+        u.life_s = u.life_s.min(end_s - u.delay_s);
+    }
+    units
+}
+
+thread_local! {
+    static CAST_TARGETS: std::cell::RefCell<Option<Vec<[f32; 3]>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with `targets` as the hostile units of the cast (a monster's enemies are not the player's).
+pub(crate) fn with_targets<R>(targets: &[[f32; 3]], f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Vec<[f32; 3]>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CAST_TARGETS.with(|t| *t.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(CAST_TARGETS.with(|t| t.borrow_mut().replace(targets.to_vec())));
+    f()
+}
+
+/// The targets of [`with_targets`], else the live hostile units of the viewer registries (the filters of the Lightning Fury split).
 fn live_targets() -> Vec<[f32; 3]> {
+    if let Some(targets) = CAST_TARGETS.with(|t| t.borrow().clone()) {
+        return targets;
+    }
     let mut v = Vec::new();
     crate::map_external_units::with_external_units(|store| {
         for (_, u) in store.iter() {
@@ -908,6 +966,27 @@ mod tests {
         assert!(fury_places(at, &all, 20.0, 9).len() == 3);
         let spikes = run(&[case(25, [40, 1, 0], ["subone", "", "", ""])]).unwrap();
         assert!(spikes.len() <= 1, "at most cHitPar2 spikes, none without live units");
+    }
+
+    #[test]
+    fn lightning_fury_children_fly_from_the_contact_to_the_cast_targets() {
+        let targets = [[21.0, 0.0, 31.0], [11.0, 0.0, 21.0], [21.0, 0.0, 400.0]];
+        let units = with_targets(&targets, || run(&[case(25, [40, 3, 0], ["flyer", "", "", ""])])).unwrap();
+        assert_eq!(units.len(), 2, "the third target is out of range");
+        for (u, dir) in units.iter().zip([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0]]) {
+            assert_eq!(u.anchor, [21.0, 0.0, 21.0]);
+            assert_eq!(u.motion.path(0.0).1, dir);
+        }
+        assert!(run(&[case(25, [40, 3, 0], ["flyer", "", "", ""])]).unwrap().is_empty(), "the targets end with their cast");
+    }
+
+    #[test]
+    fn a_flight_with_a_reach_ends_on_its_target() {
+        let units = with_targets(&[[21.0, 0.0, 26.0]], || run(&[case(25, [40, 1, 0], ["flyer", "", "", ""])])).unwrap();
+        let full = units[0].life_s;
+        let ended = end_at(units, 5.0);
+        let (at, _) = ended[0].motion.path(ended[0].life_s);
+        assert!(ended[0].life_s < full && at[2] >= 5.0 && at[2] < 6.0, "{at:?}");
     }
 
     #[test]

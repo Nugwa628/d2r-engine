@@ -214,6 +214,8 @@ pub struct MonsterProjectile {
     pub kind: MonsterProjectileKind,
     pub target: Option<u32>,
     pub aim_delta_xz: Option<[f32; 2]>,
+    /// Server ids of the enemies of an allied caster, whose cast may name only a sweep point; empty for other casters.
+    pub foes: Vec<u32>,
 }
 
 /// Model missile flight queued by a connected monster ranged attack (e.g. `cr_arrow1`, `skbowarrow1`, `raven1`, `blowgun`).
@@ -889,6 +891,23 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                     }
                     resolve_monster_missile(read, &tables, clt, filter_name)
                 });
+                let splits = tables.missiles.get(&mname.to_ascii_lowercase()).is_some_and(|m| int(m, "pCltHitFunc") == Some(25));
+                if !retail && (spec.is_none() || splits) && let Some(cast) = super::generic_cast(skill) {
+                    let mut foes: Vec<[f32; 3]> = c.foes.iter().filter_map(|id| live_server_pos(*id)).collect();
+                    if foes.is_empty() {
+                        foes.push(aim);
+                    }
+                    match generic_monster_units(&cast, origin, aim, dir, &foes) {
+                        Ok(found) if !found.is_empty() => {
+                            let (model, program): (Vec<_>, Vec<_>) = found.into_iter().partition(|u| u.model_missile);
+                            models.extend(model.into_iter().filter_map(model_launch));
+                            start_monster_units(s, root_path, &c, origin, aim, program, models);
+                            continue;
+                        }
+                        Ok(_) => {}
+                        Err(e) => line(0x10000 + skill, || format!("monster {} skill {skill} WITHHELD ({e})", c.monstats)),
+                    }
+                }
                 let Some(spec) = spec else { continue };
                 match spec {
                     MonsterMissileSpec::Model { missile, speed_world_per_s, range_s } => {
@@ -1580,24 +1599,64 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                 }
             }
         }
-        if !models.is_empty() {
-            MONSTER_MODEL_LAUNCHES.lock().unwrap_or_else(|e| e.into_inner()).extend(models);
+        start_monster_units(s, root_path, &c, origin, aim, units, models);
+    }
+}
+
+/// Most program units one monster cast starts.
+const GENERIC_UNIT_CAP: usize = 256;
+
+/// The units a modded monster skill's own rows place: its invisible carriers followed to what they spawn, aimed at `foes`.
+fn generic_monster_units(cast: &super::GenericCast, origin: [f32; 3], aim: [f32; 3], dir: [f32; 3], foes: &[[f32; 3]]) -> Result<Vec<EffectUnit>, String> {
+    let input = super::CastInput {
+        origin,
+        target: aim,
+        facing: dir,
+        release: crate::map_particles::cast::Release { time: 0.0, bone: String::new(), offset: [0.0; 3] },
+        release_rel: None,
+        clip: String::new(),
+        clip_s: 0.0,
+        caster: None,
+        grid: super::collision(),
+    };
+    let units = crate::map_particles::generic::with_targets(foes, || cast.spawn(&input))?;
+    if units.len() > GENERIC_UNIT_CAP {
+        return Err(format!("{} units, more than {GENERIC_UNIT_CAP}", units.len()));
+    }
+    Ok(units)
+}
+
+fn model_launch(u: EffectUnit) -> Option<MonsterModelLaunch> {
+    let (_, dir) = u.motion.path(0.0);
+    Some(MonsterModelLaunch { missile: u.missile?, origin: u.anchor, dir, speed: u.motion.speed_at(0.0), life_s: u.life_s, delay_s: u.delay_s })
+}
+
+fn start_monster_units(
+    s: &mut super::super::ParticleStreamer,
+    root_path: &std::path::Path,
+    c: &MonsterProjectile,
+    origin: [f32; 3],
+    aim: [f32; 3],
+    units: Vec<EffectUnit>,
+    models: Vec<MonsterModelLaunch>,
+) {
+    if !models.is_empty() {
+        MONSTER_MODEL_LAUNCHES.lock().unwrap_or_else(|e| e.into_inner()).extend(models);
+    }
+    let mut started = 0;
+    let total = units.len();
+    for unit in units {
+        if let Ok(fx) = super::super::cast::CastFx::equipment_fx(root_path, &s.catalogue, unit) {
+            s.casts.push(fx);
+            started += 1;
         }
-        let mut started = 0;
-        let total = units.len();
-        for unit in units {
-            if let Ok(fx) = super::super::cast::CastFx::equipment_fx(root_path, &s.catalogue, unit) {
-                s.casts.push(fx);
-                started += 1;
-            }
-        }
-        if started > 0 {
-            let log_key = match c.kind {
-                MonsterProjectileKind::SkillCast { skill, .. } => 0x10000 + skill,
-                MonsterProjectileKind::RangedAttack { monmode } => 0x20000 + u32::from(monmode),
-            };
-            line(log_key, || format!("monster {} ({}) {:?} ({:.1},{:.1})->({:.1},{:.1}): {started}/{total}", c.monster, c.monstats, c.kind, origin[0], origin[2], aim[0], aim[2]));
-        }
+    }
+    if started > 0 {
+        let log_key = match c.kind {
+            MonsterProjectileKind::SkillCast { skill, .. } => 0x10000 + skill,
+            MonsterProjectileKind::RangedAttack { monmode } => 0x20000 + u32::from(monmode),
+        };
+        line(log_key, || format!("monster {} ({}) {:?} ({:.1},{:.1})->({:.1},{:.1}): {started}/{total}", c.monster, c.monstats, c.kind, origin[0], origin[2], aim[0], aim[2]));
     }
 }
 
@@ -2032,6 +2091,18 @@ fn server_pos(id: u32) -> Option<[f32; 3]> {
             .filter_map(|(k, u)| crate::world_frame::server_unit(k).filter(|(sid, _)| *sid == id).map(|(_, g)| (g, u.pos)))
             .max_by_key(|(g, _)| *g)
             .map(|(_, p)| p)
+    })
+}
+
+/// [`server_pos`] of a unit that is still alive.
+fn live_server_pos(id: u32) -> Option<[f32; 3]> {
+    use crate::map_units::UnitMode;
+    crate::map_external_units::with_external_units(|s| {
+        s.iter()
+            .filter_map(|(k, u)| crate::world_frame::server_unit(k).filter(|(sid, _)| *sid == id).map(|(_, g)| (g, u)))
+            .max_by_key(|(g, _)| *g)
+            .filter(|(_, u)| u.life > 0.0 && !matches!(u.mode, UnitMode::Death | UnitMode::Dead))
+            .map(|(_, u)| u.pos)
     })
 }
 
@@ -2631,5 +2702,74 @@ mod tests {
         let units = trap_units(&TrapPlan::Bolt(plan), [0.0; 3], [10.0, 0.0, 0.0], "t");
         assert_eq!(units.len(), 1);
         assert_eq!(units[0].motion.scale_at(0.25), 1.5);
+    }
+
+    /// The active files with the package named by `D2R_MOD_DIR` mounted over them.
+    fn read_package(rel: &str) -> Result<Vec<u8>, String> {
+        let package = std::path::PathBuf::from(std::env::var_os("D2R_MOD_DIR").expect("set D2R_MOD_DIR"));
+        std::fs::read(package.join(rel)).or_else(|_| read_game(rel))
+    }
+
+    #[test]
+    fn a_modded_skill_with_invisible_carriers_draws_the_shots_they_split_into() {
+        let missiles = "Missile\t*ID\tCelFile\tVel\tRange\tpSrvDoFunc\tpCltDoFunc\tCltParam1\tCltParam2\tCltSubMissile1\tpCltHitFunc\tcHitPar1\tcHitPar2\tCltHitSubMissile1\tCollideKill\n\
+            spawner\t1\tnull\t\t8\t15\t19\t4\t8\tcarrier\t\t\t\t\t\n\
+            carrier\t2\tnull\t\t1\t1\t1\t\t\t\t25\t30\t1\tshot\t\n\
+            shot\t3\t\t32\t50\t1\t1\t\t\t\t\t\t\t\t1\n";
+        let files = BTreeMap::from([
+            (SKILLS_TXT.to_string(), "skill\t*Id\tsrvdofunc\tsrvmissile\tcltmissile\nsentry shot\t901\t\tspawner\tspawner\n".to_string()),
+            (MISSILES_TXT.to_string(), missiles.to_string()),
+            (MISSILES_JSON.to_string(), r#"{"spawner":"null","carrier":"null","shot":"shot"}"#.to_string()),
+            ("data/hd/missiles/null.json".to_string(), r#"{"entities":[]}"#.to_string()),
+            (
+                "data/hd/missiles/shot.json".to_string(),
+                r#"{"entities":[{"name":"root","components":[{"type":"VfxDefinitionComponent","filename":"data/hd/vfx/shot.particles"}]}]}"#.to_string(),
+            ),
+        ]);
+        let read = |rel: &str| files.get(rel).map(|v| v.clone().into_bytes()).ok_or(format!("{rel}: missing"));
+        let cast = super::super::GenericCast::resolve(&read, 901).unwrap();
+        let target = [0.0, 0.0, 20.0];
+        // A stationary shooter's cast names a sweep point, not the enemy its shots go to.
+        let units = generic_monster_units(&cast, [0.0; 3], [100.0, 0.0, 0.0], [1.0, 0.0, 0.0], &[target]).unwrap();
+        assert!(!units.is_empty());
+        for u in &units {
+            assert!(u.program.ends_with("shot.particles"));
+            let (at, dir) = u.motion.path(u.life_s);
+            assert!(dir[2] > 0.99 && (at[2] - 20.0).abs() < 2.0, "{at:?} {dir:?}");
+        }
+    }
+
+    /// Every skill of the package's stationary shooters places a visible unit that reaches its target.
+    #[test]
+    #[ignore = "needs a mod package: D2R_MOD_DIR, D2R_GAME, D2R_GAME_FILES"]
+    fn package_stationary_shooters_draw_their_shots() {
+        let read = |rel: &str| read_package(rel);
+        let tables = MonsterTables::load(&read).unwrap();
+        let (origin, aim, dir) = ([0.0; 3], [0.0, 0.0, 24.0], [0.0, 0.0, 1.0]);
+        let mut missing = Vec::new();
+        let mut checked = std::collections::BTreeSet::new();
+        for r in tsv_rows(&read("data/global/excel/monstats.txt").unwrap()).iter().filter(|r| r.get("AI").is_some_and(|a| a == "DesertTurret")) {
+            let Some((id, sk)) = r.get("Skill1").filter(|v| !v.is_empty()).and_then(|n| tables.skills.iter().find(|(_, s)| s.name.eq_ignore_ascii_case(n))) else { continue };
+            if !checked.insert(*id) {
+                continue;
+            }
+            let hand = [&sk.srvmissile, &sk.srvmissilea, &sk.cltmissile, &sk.cltmissilea]
+                .into_iter()
+                .flatten()
+                .any(|m| resolve_monster_missile(&read, &tables, m, &sk.name).is_some());
+            let units = super::super::GenericCast::resolve(&read, *id).and_then(|g| generic_monster_units(&g, origin, aim, dir, &[aim]));
+            let mut programs: BTreeMap<String, usize> = BTreeMap::new();
+            for u in units.iter().flatten() {
+                *programs.entry(u.program.rsplit('/').next().unwrap_or("").to_string()).or_default() += 1;
+            }
+            let ends = units.iter().flatten().map(|u| u.motion.path(u.life_s).0[2] + u.anchor[2]).fold(0.0f32, f32::max);
+            println!("{} {id} {}: hand {hand}, rows {:?}, farthest {ends:.1}, last {:.2}s", r["Id"], sk.name, units.as_ref().map(|_| &programs), units.iter().flatten().map(|u| u.delay_s + u.life_s).fold(0.0f32, f32::max));
+            let too_many = units.as_ref().is_err_and(|e| e.contains("more than"));
+            if !hand && !too_many && programs.is_empty() {
+                missing.push(sk.name.clone());
+            }
+        }
+        assert!(checked.len() > 1);
+        assert!(missing.is_empty(), "no visible shot: {missing:?}");
     }
 }

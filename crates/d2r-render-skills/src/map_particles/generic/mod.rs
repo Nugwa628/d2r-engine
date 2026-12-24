@@ -14,6 +14,7 @@ pub(crate) mod cltdo_b;
 pub(crate) mod create;
 pub(crate) mod lob;
 pub(crate) mod misshit;
+pub(crate) use misshit::with_targets;
 pub(crate) mod missdo;
 pub(crate) mod missdo_tail;
 #[cfg(test)]
