@@ -1605,6 +1605,8 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
 
 /// Most program units one monster cast starts.
 const GENERIC_UNIT_CAP: usize = 256;
+/// Most end-of-range steps followed after the first shots of a monster cast.
+const GENERIC_CHAIN_STEPS: usize = 8;
 
 /// The units a modded monster skill's own rows place: its invisible carriers followed to what they spawn, aimed at `foes`.
 fn generic_monster_units(cast: &super::GenericCast, origin: [f32; 3], aim: [f32; 3], dir: [f32; 3], foes: &[[f32; 3]]) -> Result<Vec<EffectUnit>, String> {
@@ -1619,11 +1621,23 @@ fn generic_monster_units(cast: &super::GenericCast, origin: [f32; 3], aim: [f32;
         caster: None,
         grid: super::collision(),
     };
-    let units = crate::map_particles::generic::with_targets(foes, || cast.spawn(&input))?;
-    if units.len() > GENERIC_UNIT_CAP {
-        return Err(format!("{} units, more than {GENERIC_UNIT_CAP}", units.len()));
-    }
-    Ok(units)
+    crate::map_particles::generic::with_targets(foes, || {
+        let mut units = cast.spawn(&input)?;
+        if units.len() > GENERIC_UNIT_CAP {
+            return Err(format!("{} units, more than {GENERIC_UNIT_CAP}", units.len()));
+        }
+        let mut newest = 0;
+        for _ in 0..GENERIC_CHAIN_STEPS {
+            // A step past the cap is left out; the shots before it still draw.
+            let Ok(next) = cast.ground_hits(&input, &units[newest..]) else { break };
+            if next.is_empty() || units.len() + next.len() > GENERIC_UNIT_CAP {
+                break;
+            }
+            newest = units.len();
+            units.extend(next);
+        }
+        Ok(units)
+    })
 }
 
 fn model_launch(u: EffectUnit) -> Option<MonsterModelLaunch> {
@@ -2736,6 +2750,33 @@ mod tests {
             assert!(u.program.ends_with("shot.particles"));
             let (at, dir) = u.motion.path(u.life_s);
             assert!(dir[2] > 0.99 && (at[2] - 20.0).abs() < 2.0, "{at:?} {dir:?}");
+        }
+    }
+
+    #[test]
+    fn a_chain_of_visible_missiles_is_followed_to_its_last_step() {
+        let missiles = "Missile\t*ID\tCelFile\tVel\tRange\tpSrvDoFunc\tpCltDoFunc\tpCltHitFunc\tcHitPar1\tcHitPar2\tCltHitSubMissile1\n\
+            step1\t1\t\t12\t10\t1\t1\t25\t25\t1\tstep2\n\
+            step2\t2\t\t12\t10\t1\t1\t25\t25\t1\tstep3\n\
+            step3\t3\t\t12\t10\t1\t1\t\t\t\t\n";
+        let files = BTreeMap::from([
+            (SKILLS_TXT.to_string(), "skill\t*Id\tsrvdofunc\tsrvmissile\tcltmissile\nsentry chain\t902\t\tstep1\tstep1\n".to_string()),
+            (MISSILES_TXT.to_string(), missiles.to_string()),
+            (MISSILES_JSON.to_string(), r#"{"step1":"shot","step2":"shot","step3":"shot"}"#.to_string()),
+            (
+                "data/hd/missiles/shot.json".to_string(),
+                r#"{"entities":[{"name":"root","components":[{"type":"VfxDefinitionComponent","filename":"data/hd/vfx/shot.particles"}]}]}"#.to_string(),
+            ),
+        ]);
+        let read = |rel: &str| files.get(rel).map(|v| v.clone().into_bytes()).ok_or(format!("{rel}: missing"));
+        let cast = super::super::GenericCast::resolve(&read, 902).unwrap();
+        let target = [0.0, 0.0, 40.0];
+        let units = generic_monster_units(&cast, [0.0; 3], target, [0.0, 0.0, 1.0], &[target]).unwrap();
+        let steps: Vec<_> = units.iter().filter_map(|u| u.missile.as_deref()).collect();
+        assert_eq!(steps, ["step1", "step2", "step3"]);
+        for (n, u) in units.iter().enumerate() {
+            let step = u.life_s * u.motion.speed_at(0.0);
+            assert!((u.anchor[2] - n as f32 * step).abs() < 0.5 && (u.delay_s - n as f32 * u.life_s).abs() < 0.05, "{n}: {:?} {}", u.anchor, u.delay_s);
         }
     }
 
