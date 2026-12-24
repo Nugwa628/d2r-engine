@@ -120,6 +120,10 @@ pub fn impact_host_pack(program: &str, cfg: &mut InstanceConfig) {
 pub trait Units {
     /// The live units now, as the classic find sees them (cell of the position, monstats2 SizeX).
     fn targets(&self) -> Vec<TargetUnit>;
+    /// The dead units still lying where the server killed them (`alive` false).
+    fn fallen(&self) -> Vec<TargetUnit> {
+        Vec::new()
+    }
     /// This bolt uses its own monster classification before collision response.
     fn holy_bolt_targets(&self) -> Vec<TargetUnit> {
         Vec::new()
@@ -168,6 +172,9 @@ impl Units for crate::map_units::UnitRegistry {
 /// `STATE_JUSTHIT` of the units (unit state shared by every missile: Frost Nova's NextHit / NextDelay), by unit
 /// id: the server frame it ends.
 static JUST_HIT: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new());
+
+/// How long a kill still stops a missile in flight, in 25 Hz ticks (AUTHORED).
+const FALLEN_TICKS: u32 = 10;
 
 /// One unit contact the classic handler ran on (the find took the unit).
 #[derive(Clone, Debug, PartialEq)]
@@ -268,6 +275,8 @@ pub struct UnitFlight {
     frame0: Option<u64>,
     pub ticks: u32,
     pub done: bool,
+    /// Units seen alive during this flight, with the last tick they were.
+    seen_alive: BTreeMap<u32, u32>,
     pub strikes: Vec<Strike>,
     /// Area-damage rows (`pSrvHitFunc` 1 Fire Ball, 13 Glacial Spike): the radius in sub-tiles
     /// ([`area_radius`]), `Err` when it cannot be computed (the area damage is then not dealt, and the reason
@@ -756,7 +765,16 @@ impl UnitFlight {
         if let Some(Err(e)) = &area_radius {
             println!("906 hitend {skill}: pSrvHitFunc {} area damage WITHHELD ({e})", row.srv_hit_func);
         }
-        Self { row, skill: skill.to_owned(), skill_id, contact_state, mode, frame0: None, ticks: 0, done: false, strikes: Vec::new(), area_radius }
+        Self { row, skill: skill.to_owned(), skill_id, contact_state, mode, frame0: None, ticks: 0, done: false, seen_alive: BTreeMap::new(), strikes: Vec::new(), area_radius }
+    }
+
+    /// The server's kill arrives before the drawn missile does: a unit that died during this flight, at most
+    /// [`FALLEN_TICKS`] ago, still stops it. A body that lay there before the flight never does.
+    fn add_fallen(&mut self, list: &mut Vec<TargetUnit>, units: &dyn Units) {
+        for u in list.iter() {
+            self.seen_alive.insert(u.id, self.ticks);
+        }
+        list.extend(units.fallen().into_iter().filter(|u| self.seen_alive.get(&u.id).is_some_and(|&t| self.ticks - t <= FALLEN_TICKS)).map(|u| TargetUnit { alive: true, ..u }));
     }
 
     /// `MISSMODE_SrvHit01_Fireball_ExplodingArrow_FreezingArrowExplosion` / `MISSMODE_SrvHit13_GlacialSpike_HellMeteorDown`
@@ -856,6 +874,9 @@ impl UnitFlight {
             && crate::classfx::holy_bolt::bolt_flight(self.skill_id, &self.row);
         while !self.done && self.ticks < due {
             let mut list = if holy_bolt { units.holy_bolt_targets() } else { units.targets() };
+            if self.row.collide_kill {
+                self.add_fallen(&mut list, units);
+            }
             if let Ok(j) = JUST_HIT.lock() {
                 for u in &mut list {
                     u.just_hit_until = j.get(&u.id).copied();
@@ -1248,6 +1269,40 @@ mod tests {
         assert_eq!(hits(true, 100), [(7201, false), (7202, false), (7203, false), (7204, false), (7205, true)]);
         let passed = (0..1000).filter(|_| !hits(true, 30)[0].1).count();
         assert!((200..400).contains(&passed), "{passed} of 1000 passed at 30%");
+    }
+
+    /// The server kills the target before the drawn arrow reaches it: the arrow ends at the body. The body does not
+    /// stop an arrow shot later, nor one that arrives long after the kill.
+    #[test]
+    fn a_kill_in_flight_stops_that_arrow_only() {
+        use crate::map_external_units::{ExternalUnit, ExternalUnits};
+        use crate::map_units::UnitMode;
+        use crate::world_frame::server_key;
+        let store = |mode, life| {
+            let mut store = ExternalUnits::default();
+            store.set(server_key(9, 7301).unwrap(), ExternalUnit {
+                monstats: "zombie1".into(), pos: [41., 0., 11.], facing: Some(0.), mode, clip_t: 0., life,
+                rh: None, sh: None, ghostly_mode: None, parts: None, color_shift: None,
+            });
+            store
+        };
+        let (living, body) = (store(UnitMode::Neutral, 1.), store(UnitMode::Death, 0.));
+        let mut alive = crate::map_particles::cast::visual_units_for_test(&living);
+        let mut dead = crate::map_particles::cast::visual_units_for_test(&body);
+        let row = MissileRow { last_collide: true, ..bolt_row() };
+        let at = |age: f32| [11. + 45. * age, 0., 11.];
+        // The arrow reaches the monster after 0.64 s.
+        for (name, dies_at, expected) in [("just before", 0.5, vec![(7301, true)]), ("long before", 0.1, vec![])] {
+            let mut f = UnitFlight::weapon(&row, 2., "Attack", 0, 0).unwrap();
+            let mut hits = f.advance(dies_at, 0, &mut alive, &at);
+            assert!(hits.is_empty(), "{name}");
+            for k in 1..=50 {
+                hits.extend(f.advance(dies_at + k as f32 / 25., 0, &mut dead, &at));
+            }
+            assert_eq!(hits.iter().map(|h| (h.unit, h.removed)).collect::<Vec<_>>(), expected, "{name}");
+            let mut later = UnitFlight::weapon(&row, 2., "Attack", 0, 0).unwrap();
+            assert!(later.advance(2., 0, &mut dead, &at).is_empty(), "a body on the ground");
+        }
     }
 
     #[test]
