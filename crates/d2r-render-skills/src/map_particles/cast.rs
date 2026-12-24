@@ -2767,6 +2767,8 @@ pub struct CastFx {
     host_ints: Vec<(String, f32, i32)>,
     /// Missile vs unit (monster registry); None = no unit test (overlays, wall-hit effects).
     unit_flight: Option<Box<super::hitend::UnitFlight>>,
+    /// Age (s) at which a unit hit removed the missile: it rests there, whatever its motion says.
+    hit_end_s: Option<f32>,
     /// Frost Nova / Nova ring missile that follows the moving caster (None = SOURCE placement).
     nova_follow: Option<(crate::runcast::NovaFollow, f32, crate::map_avatar::AvatarId)>,
     /// The fire cast overlay split (spiral follows, glowing ground stays).
@@ -3813,7 +3815,7 @@ impl CastFx {
             #[cfg(feature = "map-viewer")]
             revealed_missile: None,
             standard_stage_at: None, motion: None, running_for_life: unit.running_for_life,
-            light: unit.light, host_ints: unit.host_ints, unit_flight: None, nova_follow: None,
+            light: unit.light, host_ints: unit.host_ints, unit_flight: None, nova_follow: None, hit_end_s: None,
             other: None, fire_cast: None, curse_area: None,
             culled: false, needs_repack: false, active_light_range, late, held_since: None, catch_up: false,
         })
@@ -3887,7 +3889,7 @@ impl CastFx {
             light: u.light,
             host_ints: u.host_ints,
             unit_flight: None,
-                nova_follow: None,
+                nova_follow: None, hit_end_s: None,
                 other: None,
             fire_cast: None,
             curse_area,
@@ -3987,6 +3989,7 @@ impl CastFx {
         if let Some(m) = &self.table_motion {
             return m.path(t.min(self.range_s));
         }
+        let t = self.hit_end_s.map_or(t, |end| t.min(end));
         self.motion.as_ref().map_or(([0.0; 3], self.dir), |m| m.path(t))
     }
 
@@ -4282,6 +4285,7 @@ impl CastFx {
                 for st in strikes {
                     if st.removed && st.age_s < self.range_s {
                         self.range_s = st.age_s;
+                        self.hit_end_s = Some(st.age_s);
                         self.running_for_life = true;
                     }
                     let outcome = match (f.skill_id, st.dealt) {
@@ -4406,7 +4410,7 @@ impl CastFx {
             if let Some((name, v, ty)) = self.motion.as_ref().and_then(|m| m.host_float3_at(t)) {
                 self.inst.set_host_float3(name, v, ty).map_err(|e| bad(format!("{}: {}", self.key, e.0)))?;
             }
-            if self.overlay {
+            if self.overlay && self.hit_end_s.is_none() {
                 self.inst.set_effect_running(t < self.range_s);
             } else if self.running_for_life && t >= self.range_s && !self.inst.is_stopped() {
                 // The missile ends at its hit tick (soft stop; wins over the missile clock).
@@ -4893,7 +4897,7 @@ fn caster_layer(state: &mut State, plan: &MissilePlan, cp: &CasterPlan, scale: f
         light: true,
         host_ints: Vec::new(),
         unit_flight: None,
-                nova_follow: None,
+                nova_follow: None, hit_end_s: None,
                 other: None,
             fire_cast: None,
             curse_area: None,
@@ -9037,7 +9041,7 @@ mod shape_frame_tests {
                 light: light_range > 0.0,
                 host_ints: Vec::new(),
                 unit_flight: None,
-                nova_follow: None,
+                nova_follow: None, hit_end_s: None,
                 other: None,
                 fire_cast: None,
                 curse_area: None,
@@ -9106,6 +9110,15 @@ mod shape_frame_tests {
         assert!(stateful_equip_overlay.should_tick_in_frustum(&frustum));
         assert_eq!(offset_no_motion.cull_world_pos(), [15.0, 2.0, 17.0]);
         assert_eq!(offset_fixed_motion.cull_world_pos(), [15.0, 2.0, 17.0]);
+
+        // A unit hit after 0.2 s of a 0.5 s flight: the missile rests at the hit.
+        let mut hit = mk_fx(CAST_SERIAL_BASE + 11, [200.0, 0.0, 50.0], [0.0; 3], true, true, 0.2, false, 0.0,
+            Some(Arc::new(Straight { dir: [1.0, 0.0, 0.0], speed: 15.0, range_s: 0.5 })));
+        (hit.hit_end_s, hit.running_for_life) = (Some(0.2), true);
+        for k in 0..=24 {
+            hit.step_projected(&id, None, f64::from(k) / 60.0).unwrap();
+        }
+        assert!((hit.position[0] - 203.0).abs() < 1e-3 && hit.inst.is_stopped(), "{:?}", hit.position);
 
         let repacks = Arc::new(AtomicUsize::new(0));
         let follow = Arc::new(MovableFollow {
