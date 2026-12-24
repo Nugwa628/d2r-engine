@@ -756,6 +756,18 @@ fn units_for(
     out
 }
 
+fn death_plans(read: Read) -> Result<Arc<BTreeMap<String, MissilePlan>>, String> {
+    let mut g = PLANS.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(|| build_plans(read).map(Arc::new)).clone()
+}
+
+/// Builds the death plans with the cast plans, not at the first death on the frame thread.
+pub(crate) fn prepare(read: Read) {
+    if on() {
+        let _ = death_plans(read);
+    }
+}
+
 fn frame_inner(
     s: &mut super::super::ParticleStreamer,
     root_path: &std::path::Path,
@@ -769,10 +781,7 @@ fn frame_inner(
         return;
     }
     if !deaths.is_empty() {
-        let plans = {
-            let mut g = PLANS.lock().unwrap_or_else(|e| e.into_inner());
-            g.get_or_insert_with(|| build_plans(read).map(Arc::new)).clone()
-        };
+        let plans = death_plans(read);
         if let Ok(plans) = plans {
             let grid = if walkable.is_none() { super::collision() } else { None };
             let grid_walk = |x: f32, z: f32| match grid.as_deref() {

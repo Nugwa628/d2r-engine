@@ -473,6 +473,7 @@ pub fn tsv_rows(bytes: &[u8]) -> super::shared_tsv::Rows {
 }
 
 fn parse_tsv(bytes: &[u8]) -> Vec<BTreeMap<String, String>> {
+    let _span = d2r_assets::hitch::span("table parse");
     let text = String::from_utf8_lossy(bytes);
     let mut lines = text.lines();
     let Some(head) = lines.next() else { return vec![] };
@@ -2028,8 +2029,10 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
     lap("skill plans", &mut build_timings);
     if d2r_assets::gamefiles::active().is_some_and(|game| game.has_overlays()) {
         for id in read(SKILLS_TXT).map(|b| tsv_rows(&b)).unwrap_or_default().iter().filter_map(|r| int(r, "*Id").and_then(|i| u32::try_from(i).ok())) {
-            if retail(id) || plans.contains_key(&id) { continue; }
-            if let Some(gc) = super::castapi::generic_cast(id) { plans.insert(id, Ok(gc.pack_plan())); }
+            if retail(id) { continue; }
+            // Resolved here for the casts too: a presenter first asked for in play parses both tables on the frame thread.
+            let cast = super::castapi::generic_cast(id);
+            if let Some(gc) = cast.filter(|_| !plans.contains_key(&id)) { plans.insert(id, Ok(gc.pack_plan())); }
         }
     }
     lap("generic plans", &mut build_timings);
@@ -2071,6 +2074,8 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
     #[cfg(feature = "map-viewer")]
     if !crate::footprint::only() { plans.extend(overlay_effects::plans(&read)); }
     drop(pack_plans);
+    super::castapi::trap::prepare_monster_tables(&read);
+    lap("monster attack tables", &mut build_timings);
     // loadperf build 58: grab shared missiles Tsv while shared_tsv/TsvScope is still active.
     let missiles = read(MISSILES_TXT).ok().map(|b| Arc::new(d2r_game::skills::Tsv::parse(&b)));
     drop(shared_tsv); // The plans are built

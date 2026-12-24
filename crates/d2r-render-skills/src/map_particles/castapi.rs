@@ -560,7 +560,8 @@ fn withheld_reason(read: Read, skill: u32, err: &str) -> String {
     }
 }
 
-/// The presenters of the active game, resolved once per skill id until [`reset_generic`].
+/// The presenters of the active game, once per skill id and process: its overlays are mounted once, before any table is read,
+/// and the cast plans that resolve them are kept for the next world as well.
 static GENERIC: Mutex<BTreeMap<u32, (Presenter, Option<GenericCast>)>> = Mutex::new(BTreeMap::new());
 
 fn resolved(skill: u32) -> (Presenter, Option<GenericCast>) {
@@ -571,10 +572,10 @@ fn resolved(skill: u32) -> (Presenter, Option<GenericCast>) {
     if let Some(found) = GENERIC.lock().ok().and_then(|g| g.get(&skill).cloned()) {
         return found;
     }
-    let found = match d2r_assets::gamefiles::active() {
-        Some(game) => presenter_with(&|rel: &str| game.read(rel).map_err(|e| format!("{rel}: {e}")), skill, false),
-        None => (Presenter::Withheld(format!("skill {skill}: no game files are active")), None),
+    let Some(game) = d2r_assets::gamefiles::active() else {
+        return (Presenter::Withheld(format!("skill {skill}: no game files are active")), None);
     };
+    let found = presenter_with(&|rel: &str| game.read(rel).map_err(|e| format!("{rel}: {e}")), skill, false);
     if let Ok(mut g) = GENERIC.lock() {
         g.insert(skill, found.clone());
     }
@@ -591,11 +592,8 @@ pub fn generic_cast(skill: u32) -> Option<GenericCast> {
     resolved(skill).1
 }
 
-/// Forget the resolved presenters and the WITHHELD lines already said (world reset, overlay change).
-pub fn reset_generic() {
-    if let Ok(mut g) = GENERIC.lock() {
-        g.clear();
-    }
+/// Forget the WITHHELD lines already said (world reset).
+pub fn reset_withheld() {
     WITHHELD.clear();
 }
 
@@ -1365,9 +1363,9 @@ mod generic_host_tests {
         let skill = 4_000_001;
         assert_eq!(withhold_once(skill, "skill x: srvdofunc 17 not ported"), Some(withheld_text("skill x: srvdofunc 17 not ported")));
         assert_eq!(withhold_once(skill, "skill x: srvdofunc 17 not ported"), None);
-        reset_generic();
+        reset_withheld();
         assert!(withhold_once(skill, "again").is_some());
-        reset_generic();
+        reset_withheld();
     }
 
     const SHARED_MISSILES: &str = "Missile\t*ID\tVel\tRange\tpCltHitFunc\tcHitPar1\tcHitPar2\tcHitPar3\tCltHitSubMissile1\n\

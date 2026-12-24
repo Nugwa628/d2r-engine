@@ -747,19 +747,28 @@ fn monster_straight_unit(plan: &MissilePlan, origin: [f32; 3], dir: [f32; 3], de
     }
 }
 
+/// The monster attack tables, parsed once per process.
+fn monster_tables(read: Read) -> Result<Arc<MonsterTables>, String> {
+    let mut g = MONSTER_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(|| MonsterTables::load(read).map(Arc::new)).clone()
+}
+
+/// Parses the monster attack and death tables with the cast plans, not at first use on the frame thread.
+pub(crate) fn prepare_monster_tables(read: Read) {
+    if on() {
+        let _ = monster_tables(read);
+    }
+    super::andariel::prepare(read);
+    super::boss_deaths::prepare(read);
+    super::suicide::prepare(read);
+}
+
 fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: &std::path::Path, read: Read) {
     let items: Vec<MonsterProjectile> = std::mem::take(&mut *MONSTER_QUEUE.lock().unwrap_or_else(|e| e.into_inner()));
     if items.is_empty() || !on() {
         return;
     }
-    let tables = {
-        let mut g = MONSTER_TABLES.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = g.get_or_insert_with(|| MonsterTables::load(read).map(Arc::new));
-        match entry {
-            Ok(t) => t.clone(),
-            Err(_) => return,
-        }
-    };
+    let Ok(tables) = monster_tables(read) else { return };
     for c in items {
         let Some((origin, facing)) = monster_origin(server_pose(c.monster), c.origin_xz, c.target.and_then(server_pos)) else { continue };
         let aim = c
@@ -2153,7 +2162,8 @@ fn line(skill: u32, text: impl FnOnce() -> String) {
 pub fn trap_frame(s: &mut super::super::ParticleStreamer, root_path: &std::path::Path) {
     let legacy = root_path.join(crate::map_particles::cast::EXTRACTED);
     let read = |rel: &str| d2r_assets::gamefiles::read_under(&legacy, rel).map_err(|e| format!("{rel}: {e}"));
-    monster_projectiles_frame(s, root_path, &read);
+    { let _h = d2r_assets::hitch::span("monster shots"); monster_projectiles_frame(s, root_path, &read); }
+    let _h = d2r_assets::hitch::span("death effects and traps");
     super::andariel::frame(s, root_path, &read); // Andariel death control units
     super::boss_deaths::frame(s, root_path, &read); // Boss death control units
     super::suicide::frame(s, root_path, &read); // Suicide minion explosion units

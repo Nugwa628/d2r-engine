@@ -225,6 +225,18 @@ fn units(plans: &Plans, origin: [f32; 3], d: &Death) -> (Vec<(f32, EffectUnit)>,
     (out, missing)
 }
 
+fn death_plans(read: Read) -> Arc<Plans> {
+    let mut g = PLANS.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(|| Arc::new(plans(read).0)).clone()
+}
+
+/// Builds the death plans with the cast plans, not at the first death on the frame thread.
+pub(crate) fn prepare(read: Read) {
+    if on() {
+        let _ = death_plans(read);
+    }
+}
+
 /// Scene HOOK (`trap::trap_frame`), every frame: start queued deaths and due units.
 pub fn frame(s: &mut super::super::ParticleStreamer, root_path: &std::path::Path, read: Read) {
     let deaths: Vec<Death> = std::mem::take(&mut *QUEUE.lock().unwrap_or_else(|e| e.into_inner()));
@@ -233,10 +245,7 @@ pub fn frame(s: &mut super::super::ParticleStreamer, root_path: &std::path::Path
         return;
     }
     if !deaths.is_empty() {
-        let plans = {
-            let mut g = PLANS.lock().unwrap_or_else(|e| e.into_inner());
-            g.get_or_insert_with(|| Arc::new(plans(read).0)).clone()
-        };
+        let plans = death_plans(read);
         for d in deaths {
             let Some(origin) = super::andariel::server_pose(d.monster) else {
                 println!("andy suicide death {}: no server pose, explosion not started", d.monster);

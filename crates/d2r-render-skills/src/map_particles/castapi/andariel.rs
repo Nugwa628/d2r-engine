@@ -448,6 +448,18 @@ fn units(plans: &[MissilePlan], origin: [f32; 3], seed: u32, label: &str) -> Vec
     out
 }
 
+fn death_plans(read: Read) -> Result<Arc<Vec<MissilePlan>>, String> {
+    let mut g = PLANS.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(|| plans(read).map(Arc::new)).clone()
+}
+
+/// Builds the death plans with the cast plans, not at the first death on the frame thread.
+pub(crate) fn prepare(read: Read) {
+    if on() {
+        let _ = death_plans(read);
+    }
+}
+
 /// New deaths build their schedule; due units start.
 pub fn frame(s: &mut super::super::ParticleStreamer, root_path: &std::path::Path, read: Read) {
     let deaths: Vec<Death> = std::mem::take(&mut *QUEUE.lock().unwrap_or_else(|e| e.into_inner()));
@@ -456,10 +468,7 @@ pub fn frame(s: &mut super::super::ParticleStreamer, root_path: &std::path::Path
         return;
     }
     if !deaths.is_empty() {
-        let plans = {
-            let mut g = PLANS.lock().unwrap_or_else(|e| e.into_inner());
-            g.get_or_insert_with(|| plans(read).map(Arc::new)).clone()
-        };
+        let plans = death_plans(read);
         match plans {
             Ok(plans) => {
                 for d in deaths {

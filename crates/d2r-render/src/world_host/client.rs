@@ -644,7 +644,7 @@ impl WorldScene {
         crate::map_particles::cast::reset_druid();
         crate::map_particles::castapi::druid_state::set_server(server_druid);
         crate::map_particles::castapi::set_collision(None);
-        crate::map_particles::castapi::reset_generic();
+        crate::map_particles::castapi::reset_withheld();
         if let Some(class) = confirmed_class { cast::ahead(&o.root, class); }
         let mut acquired = app.map(|a|a.retirement_device());
         let mut world = Self::open_inner(o, &mut acquired, app).map_err(|error| {
@@ -1276,7 +1276,7 @@ fn release_world_caches() -> Result<(), String> {
     crate::map_particles::castapi::storm_server::reset();
     crate::map_particles::cast::reset_druid();
     crate::map_particles::castapi::set_collision(None);
-    crate::map_particles::castapi::reset_generic();
+    crate::map_particles::castapi::reset_withheld();
     let _ = d2r_map::generation::window_producer::release_idle_caches();
     WorldScene::release_cold_caches();
     hair
@@ -1736,6 +1736,12 @@ impl WorldFrameHost for WorldScene {
                 }
             }
         }
+        let mut lap_at = t_begin;
+        let mut lap = |part: &'static str| {
+            d2r_assets::hitch::record(part, lap_at.elapsed().as_secs_f64() * 1e3);
+            lap_at = Instant::now();
+        };
+        lap("world focus");
         let floor = |x: f32, z: f32| src.floor.sample(x, z);
         let floorless_ground = active_floorless_ground(self.floorless_ground, &src.floor);
         // The units' floor: where the unit ray of a logical point meets it (planar when off).
@@ -1747,6 +1753,7 @@ impl WorldFrameHost for WorldScene {
         scene.set_hero_ground(avatar_ground_leg_on().then(|| local_ground.avatar_leg(*local_hero)).flatten());
         player.motion = *motion;
         let local_hero_sample = equip.frame(scene, *local_hero, cast::hero_sample(*local_hero, scene.player_actor.is_some()));
+        lap("hero equipment");
         // The loading screen waits while the hero's avatar is not placed and dressed.
         crate::map_particles::castspawn::avatar(player.loading() || equip.settling(scene, *local_hero));
         // A shape-shifted player whose form kind is Ready leaves the human draw (other player list, the
@@ -1795,7 +1802,9 @@ impl WorldFrameHost for WorldScene {
             warcry.as_ref().is_some_and(|input| input.warlock.is_some() && input.local.is_some_and(|(player, _)| player == id))
                 && local_hero.is_some_and(|hero| hero.class == 7 && hero.player == id)
         });
+        lap("players");
         other_casts.frame_with_warlock(scene, others, &unit_floor, dt, warlock_local);
+        lap("player casts and world effects");
         let prior_targets = self.warlock_targets.before_stage(
             warcry.as_ref().and_then(|input| input.warlock), now, warlock::drawn_target,
         );
@@ -1830,6 +1839,7 @@ impl WorldFrameHost for WorldScene {
         src.anchor_focus = None; // no free fly
         let classes = rig.classes(src, rig::horizon(src, Some(&*scene), MARGIN_S));
         rig::ramp(src, scene, rig, &classes, *frame);
+        lap("camera and tile classes");
         let unit_now_s;
         {
             // monster unit feed: this frame's drawable server units into the external store the monster renderer
@@ -1849,6 +1859,7 @@ impl WorldFrameHost for WorldScene {
                     states.entry(monstats).or_insert_with(std::collections::BTreeMap::new).insert(entity_path, ready);
                 }
             }
+            lap("monster kinds");
             // Kinds and idle item models nothing near the hero needs leave through the dropper.
             if crate::map_cows::release::on() {
                 let memory = scene.kind_memory();
@@ -1874,6 +1885,7 @@ impl WorldFrameHost for WorldScene {
                     *r = KindReady::Loading;
                 }
             }
+            lap("release unused kinds");
             unit_now_s = self.unit_clock.sample(*fixed_dt, &scene.world_time, *started);
             let floor = &src.floor;
             let kind = |monstats: &str, entity_path: &str| {
@@ -1895,6 +1907,7 @@ impl WorldFrameHost for WorldScene {
                 let list = units.units(&|x, z| resolve_unit_floor(floor, x, z, floorless_ground));
                 crate::map_cows::companions::vines::client_frame(&mut read, list, dt);
             }
+            lap("unit feed");
             // The form kinds on demand, then the shaped players' form units (after the stage, which
             // removes every key it did not write); footprints (units) and clip effects (monfx) read them from the store.
             if let Some(c) = scene.cows.as_mut().or(cows_waiting.as_mut()) {
@@ -2230,6 +2243,7 @@ impl WorldFrameHost for WorldScene {
             presented = true;
             present(d, q, e, t);
         };
+        lap("forms, critters and objects");
         let t_scene = Instant::now(); // Phases
         let body_ticket = scene.cows.as_mut().and_then(|cows| cows.begin_external_body_frame(*frame));
         let mut inventory = presented_bodies::enabled().then(|| {
@@ -2270,6 +2284,7 @@ impl WorldFrameHost for WorldScene {
                 }
             });
         }
+        lap("scene frame");
         let t_after = Instant::now();
         let vp = v::mul(&f.view, &f.projection);
         let size = super::extent::ext();
@@ -2428,6 +2443,7 @@ impl WorldFrameHost for WorldScene {
                     expected.lease, expected.era);
             }
         }
+        lap("bounds and ground");
         let t_terrain = Instant::now();
         // Adopt the viewer's post-prime streaming policy once the completed frame has
         // drawn ground under the confirmed player and has no on-screen residency hole.
