@@ -338,27 +338,42 @@ mod tests {
         paths.sort();
         let (mut models, mut groups, mut errors, mut unparsed) = (vec![], 0usize, vec![], 0usize);
         let started = std::time::Instant::now();
-        for p in &paths {
+        let scan = |p: &str| {
             let bytes = g.read(p).unwrap_or_else(|e| panic!("{p}: {e:?}"));
             // The installed GR2 sections are compressed: the technique names are found by parsing, not by bytes.
-            let parsed = Reader::new(&bytes).and_then(|mut r| model::read_model(&mut r));
-            let Ok(m) = parsed else {
-                unparsed += 1;
-                println!("glass not a parsable model (skipped): {p}");
-                continue;
-            };
-            if !m.meshes.iter().any(|mesh| mesh.groups.iter().any(|g| g.technique.as_deref() == Some(GLASS))) {
-                continue;
+            let Ok(m) = Reader::new(&bytes).and_then(|mut r| model::read_model(&mut r)) else { return Err(()) };
+            let glass = m.meshes.iter().any(|mesh| mesh.groups.iter().any(|g| g.technique.as_deref() == Some(GLASS)));
+            Ok(glass.then(|| read_glass_groups(p, &bytes)))
+        };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || {
+            let mut done = vec![];
+            while let Some(p) = paths.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                done.push((p, scan(p)));
             }
-            match read_glass_groups(p, &bytes) {
-                Ok(v) if v.is_empty() => {}
-                Ok(v) => {
+            done
+        };
+        let mut scanned: Vec<_> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..std::thread::available_parallelism().map_or(1, |n| n.get().min(8))).map(|_| scope.spawn(&work)).collect();
+            workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+        });
+        scanned.sort_by_key(|(p, _)| *p);
+        assert_eq!(scanned.len(), paths.len());
+        for (p, result) in scanned {
+            match result {
+                Err(()) => {
+                    unparsed += 1;
+                    println!("glass not a parsable model (skipped): {p}");
+                }
+                Ok(None) => {}
+                Ok(Some(Ok(v))) if v.is_empty() => {}
+                Ok(Some(Ok(v))) => {
                     groups += v.len();
                     let keys: std::collections::BTreeSet<_> = v.iter().map(|g| (g.vs_key(), g.ps_key())).collect();
                     println!("glass model {p} groups {} keys {keys:?}", v.len());
                     models.push(p.clone());
                 }
-                Err(e) => errors.push(format!("{p}: {e:?}")),
+                Ok(Some(Err(e))) => errors.push(format!("{p}: {e:?}")),
             }
         }
         println!("glass scanned {} lod0 models ({unparsed} unparsable) in {:?}: {} GlassMaterial models, {groups} groups",
