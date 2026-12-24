@@ -4168,6 +4168,9 @@ impl CastFx {
         let start = *self.start.get_or_insert(now);
         let elapsed = (now - start) as f32 - self.release_delay_s;
         if elapsed < 0.0 {
+            if let Some(flight) = self.unit_flight.as_mut() {
+                watch_targets(flight, -elapsed);
+            }
             return Ok(());
         }
         let first = self.report.live_ticks;
@@ -5999,6 +6002,13 @@ pub(super) fn advance_contact(flight: &mut super::hitend::UnitFlight, age_s: f32
         return flight.advance(age_s, spawn_frame, &mut ExternalVisualUnits::snapshot(), at);
     }
     crate::map_units::with_units(|reg| flight.advance(age_s, spawn_frame, reg, at))
+}
+
+/// Lets a missile that waits for its release watch the living monsters (connected).
+pub(super) fn watch_targets(flight: &mut super::hitend::UnitFlight, wait_s: f32) {
+    if wait_s <= super::hitend::WATCH_S && crate::map_player_hit::server_owned_resources() && sched::client_missile_hit_fx() {
+        flight.watch(&ExternalVisualUnits::snapshot());
+    }
 }
 
 /// Visual-only `Units`

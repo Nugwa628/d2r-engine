@@ -175,6 +175,8 @@ static JUST_HIT: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new());
 
 /// How long a kill still stops a missile in flight, in 25 Hz ticks (AUTHORED).
 const FALLEN_TICKS: u32 = 10;
+/// How long before its release a missile already watches its targets: at close range the server's kill comes first.
+pub(crate) const WATCH_S: f32 = FALLEN_TICKS as f32 / FRAMES_PER_SECOND as f32;
 
 /// One unit contact the classic handler ran on (the find took the unit).
 #[derive(Clone, Debug, PartialEq)]
@@ -768,8 +770,15 @@ impl UnitFlight {
         Self { row, skill: skill.to_owned(), skill_id, contact_state, mode, frame0: None, ticks: 0, done: false, seen_alive: BTreeMap::new(), strikes: Vec::new(), area_radius }
     }
 
-    /// The server's kill arrives before the drawn missile does: a unit that died during this flight, at most
-    /// [`FALLEN_TICKS`] ago, still stops it. A body that lay there before the flight never does.
+    /// Notes the living units shortly before the release ([`WATCH_S`]).
+    pub(crate) fn watch(&mut self, units: &dyn Units) {
+        if self.row.collide_kill {
+            self.seen_alive.extend(units.targets().iter().map(|u| (u.id, 0)));
+        }
+    }
+
+    /// The server's kill arrives before the drawn missile does: a unit seen alive by this missile that died at most
+    /// [`FALLEN_TICKS`] ago still stops it. A body that lay there before never does.
     fn add_fallen(&mut self, list: &mut Vec<TargetUnit>, units: &dyn Units) {
         for u in list.iter() {
             self.seen_alive.insert(u.id, self.ticks);
@@ -1300,6 +1309,9 @@ mod tests {
                 hits.extend(f.advance(dies_at + k as f32 / 25., 0, &mut dead, &at));
             }
             assert_eq!(hits.iter().map(|h| (h.unit, h.removed)).collect::<Vec<_>>(), expected, "{name}");
+            let mut close = UnitFlight::weapon(&row, 2., "Attack", 0, 0).unwrap();
+            close.watch(&alive);
+            assert_eq!(close.advance(2., 0, &mut dead, &|_| [39., 0., 11.]).len(), 1, "killed before the release");
             let mut later = UnitFlight::weapon(&row, 2., "Attack", 0, 0).unwrap();
             assert!(later.advance(2., 0, &mut dead, &at).is_empty(), "a body on the ground");
         }

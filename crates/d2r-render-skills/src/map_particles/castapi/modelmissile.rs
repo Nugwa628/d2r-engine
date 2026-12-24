@@ -38,7 +38,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 
 use super::super::hitend::{push_unit_hit, UnitFlight, UnitHitEvent};
-use super::super::cast::{advance_contact, hd_missile, int, json_of, tsv_rows, Read, MISSILES_JSON, MISSILES_TXT};
+use super::super::cast::{advance_contact, watch_targets, hd_missile, int, json_of, tsv_rows, Read, MISSILES_JSON, MISSILES_TXT};
 
 /// Off switch of the model missiles.
 pub const OFF_ENV_MODELMISSILE: &str = "D2R_MONFX_MODELMISSILE";
@@ -532,6 +532,9 @@ pub fn tick(now: f64) {
     let mut worlds = Vec::with_capacity(st.flights.len());
     st.flights.retain_mut(|f| {
         if now < f.born {
+            if let Some(contact) = f.contact.as_mut() {
+                watch_targets(contact, (f.born - now) as f32);
+            }
             return true;
         }
         let t = (now - f.born) as f32;
