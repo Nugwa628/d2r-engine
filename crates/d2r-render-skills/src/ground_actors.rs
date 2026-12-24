@@ -566,7 +566,7 @@ fn load_kind_with(
         Some(Ok(t)) => (Some(t.clone()), None),
         Some(Err(why)) => (None, Some(why.clone())),
     };
-    (Ok(Kind { app, track, ring: None, worlds: Vec::new(), owners: Vec::new(), staged_ok: false, last_error: None }), drop_withheld)
+    (Ok(Kind { app, track, ring: None, worlds: Vec::new(), owners: Vec::new(), staged_ok: false, last_error: None, used: 0 }), drop_withheld)
 }
 
 fn load_track(src: &mut dyn AssetSource, rig: &(String, String)) -> Result<DropTrack, String> {
@@ -631,6 +631,32 @@ struct Kind {
     owners: Vec<u64>,
     staged_ok: bool,
     last_error: Option<String>,
+    /// The last [`GroundItemActors::release_idle`] look that saw an item of the kind (or its load).
+    used: u64,
+}
+
+/// Idle kinds that stay on the device for the next item of theirs (HOST POLICY: each holds about 4 MB of bank ring).
+pub const IDLE_KINDS_KEPT: usize = 16;
+/// Calls between two looks for idle kinds (HOST POLICY).
+const IDLE_CHECK_CALLS: u64 = 30;
+
+/// The GPU side of idle ground item kinds. Dropping it frees it and prints the line.
+pub struct ReleasedItems {
+    models: Vec<crate::map_actor::TakenModels>,
+    rings: Vec<BankRing>,
+    views: crate::views_ahead::RetiredViews,
+    mesh_bytes: u64,
+    left: usize,
+}
+
+impl Drop for ReleasedItems {
+    fn drop(&mut self) {
+        let count = self.models.len();
+        self.models.clear();
+        let bytes = self.mesh_bytes + self.rings.drain(..).map(|r| r.buffer.size()).sum::<u64>() + std::mem::take(&mut self.views).release();
+        println!("906 ground item kinds released: {count} idle, {:.1} MB of bank rings, textures and meshes freed, {} kinds stay on the device ({}=0 off)",
+            bytes as f64 / f64::from(1 << 20), self.left, crate::map_cows::release::KIND_UNLOAD_ENV);
+    }
 }
 
 /// Server ground items as a world-frame actor set (module notes).
@@ -653,6 +679,9 @@ pub struct GroundItemActors {
     worker_source: Option<WorkerSource>,
     /// hitch-prewarm: kind workers by entity path.
     jobs: BTreeMap<String, crate::host_jobs::Job<Loaded>>,
+    /// [`Self::release_idle`]: its calls, and its looks at the kinds.
+    idle_calls: u64,
+    looks: u64,
     shared_frame: crate::shared_bank::Frame,
     sb_scratch: Vec<u8>,
 }
@@ -676,6 +705,8 @@ impl GroundItemActors {
             realized_any: false,
             worker_source: None,
             jobs: BTreeMap::new(),
+            idle_calls: 0,
+            looks: 0,
             shared_frame: Default::default(),
             sb_scratch: Vec::new(),
         }
@@ -863,7 +894,8 @@ impl GroundItemActors {
             self.drop_withheld.insert(path.clone(), why);
         }
         match kind {
-            Ok(k) => {
+            Ok(mut k) => {
+                k.used = self.looks;
                 // One line per loaded kind (GPU run evidence of NET.world-ground-items).
                 eprintln!("ground kind {path}: loaded ({} pose rows, skinned Ground clip {:?})", k.app.models.raw20_vertex_streams().count(), k.app.connected_skin_duration);
                 self.kinds.insert(path, k);
@@ -874,6 +906,49 @@ impl GroundItemActors {
                 Some(why)
             }
         }
+    }
+
+    /// Takes the GPU side of the kinds without an item, but of the [`IDLE_KINDS_KEPT`] last used ones (none under
+    /// memory pressure). Their textures leave only under memory pressure: a dropped item that decodes them again
+    /// costs its frame about 10 ms. The caller drops the result off the frame thread.
+    pub fn release_idle(&mut self, pressed: bool, uploads: &crate::views_ahead::AheadViews) -> Option<ReleasedItems> {
+        let idle = self.idle(if pressed { 0 } else { IDLE_KINDS_KEPT }, |k| k.ring.is_some() || pressed && k.app.models.has_textures());
+        if idle.is_empty() {
+            return None;
+        }
+        let (mut models, mut rings, mut textures, mut mesh_bytes) = (vec![], vec![], vec![], 0);
+        for path in &idle {
+            let k = self.kinds.get_mut(path)?;
+            mesh_bytes += k.app.models.mesh_bytes();
+            if pressed {
+                textures.extend(k.app.models.texture_ids());
+            }
+            models.push(k.app.models.take_gpu(pressed));
+            rings.extend(k.ring.take());
+            k.staged_ok = false;
+        }
+        let left = self.kinds.values().filter(|k| k.ring.is_some()).count();
+        Some(ReleasedItems { models, rings, views: uploads.retire(&textures), mesh_bytes, left })
+    }
+
+    /// The kinds on the device (`resident`) without an item, oldest use first, without the last `keep`.
+    fn idle(&mut self, keep: usize, resident: impl Fn(&Kind) -> bool) -> Vec<String> {
+        self.idle_calls += 1;
+        if self.idle_calls % IDLE_CHECK_CALLS != 0 {
+            return vec![];
+        }
+        self.looks += 1;
+        for s in self.supplied.values() {
+            if let Some(Ok(path)) = &s.entity
+                && let Some(k) = self.kinds.get_mut(path)
+            {
+                k.used = self.looks;
+            }
+        }
+        let mut idle: Vec<_> = self.kinds.iter().filter(|(_, k)| k.used < self.looks && resident(k)).map(|(path, k)| (k.used, path.clone())).collect();
+        idle.sort();
+        idle.truncate(idle.len().saturating_sub(keep));
+        idle.into_iter().map(|(_, path)| path).collect()
     }
 
     fn finish_kinds(&mut self) -> usize {
@@ -1565,6 +1640,35 @@ mod tests {
         assert_eq!(set.withheld.len(), 1);
         set.sync(&[(2, input("gpb", 0.))], Instant::now());
         assert_eq!(set.realize(&mut src)[0].0, 2, "cached refusal for the new key");
+    }
+
+    /// Installed kinds: an item on the ground keeps its kind on the device, idle kinds leave oldest first.
+    #[test]
+    fn idle_item_kinds_leave_oldest_first() {
+        use d2r_assets::source::ExtractedFolder;
+        d2r_assets::gamefiles::require();
+        let mut set = GroundItemActors::new(RING_WINDOWS);
+        let mut src = ExtractedFolder::new(".").unwrap();
+        let mut place = |set: &mut GroundItemActors, codes: &[&'static str]| {
+            let list: Vec<_> = codes.iter().enumerate().map(|(i, &code)| (i as u64 + 1, input(code, 0.))).collect();
+            set.sync(&list, Instant::now());
+            assert_eq!(set.realize(&mut src), Vec::<(u64, String)>::new());
+        };
+        let look = |set: &mut GroundItemActors, keep: usize| {
+            set.idle_calls = IDLE_CHECK_CALLS - 1;
+            set.idle(keep, |_| true)
+        };
+        place(&mut set, &["ssd"]);
+        assert!(look(&mut set, 0).is_empty(), "its item lies on the ground");
+        place(&mut set, &["cap", "gpb"]);
+        assert!(look(&mut set, 1).is_empty(), "one idle kind may stay");
+        place(&mut set, &["cap"]);
+        let oldest = look(&mut set, 1);
+        assert!(oldest.len() == 1 && oldest[0].contains("sword"), "the sword was used before the gem: {oldest:?}");
+        assert_eq!(look(&mut set, 0).len(), 2, "under pressure only the cap on the ground stays");
+        set.idle_calls = IDLE_CHECK_CALLS - 1;
+        assert!(set.idle(0, |_| false).is_empty(), "nothing on the device");
+        assert!(set.idle(0, |_| true).is_empty(), "not a look");
     }
 
     /// hitch-prewarm: the kinds a worker loads equal the frame thread's (poses, tails, clips, drop tracks), the

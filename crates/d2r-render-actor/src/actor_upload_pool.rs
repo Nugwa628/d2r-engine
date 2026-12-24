@@ -47,6 +47,14 @@ type Rows = Vec<(String, Arc<Cell>)>;
 pub(super) struct Images(Arc<Rows>);
 
 impl Images {
+    /// Drops the set and returns the bytes of its images that no other set shares.
+    pub(super) fn release(self) -> u64 {
+        Arc::into_inner(self.0).into_iter().flatten()
+            .filter_map(|(_, cell)| Arc::into_inner(cell)?.ready.into_inner())
+            .map(|view| crate::gpumem::texture_bytes(view.texture()))
+            .sum()
+    }
+
     pub(super) fn views(&self) -> super::Views {
         self.0
             .iter()

@@ -319,6 +319,19 @@ pub fn held(kind: &str, unit: u64) -> bool {
     })
 }
 
+/// Whether the kind's fur is still being prepared.
+pub fn pending(kind: &str) -> bool {
+    with(|m| m.get(kind).is_some_and(|k| matches!(k.state, State::Pending)))
+}
+
+/// Takes the prepared fur of a kind the renderer gives back; a later load prepares it again.
+pub fn retire(kind: &str) -> Option<Arc<FurReady>> {
+    match with(|m| m.remove(kind))?.state {
+        State::Ready(f) => Some(f),
+        State::Pending | State::Failed => None,
+    }
+}
+
 /// The kind's prepared fur, once ready. Prints the kind's line the first time: preparation time and
 /// the held units with their delay (time from the first held frame to ready).
 pub fn ready(kind: &str) -> Option<Arc<FurReady>> {

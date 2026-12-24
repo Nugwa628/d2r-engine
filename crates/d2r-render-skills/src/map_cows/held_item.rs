@@ -183,6 +183,17 @@ fn load(read: &Read, set: &crate::map_actor::ActorSet, entity_path: &str, slot: 
     Ok((w, notes))
 }
 
+impl Held {
+    pub(super) fn loading(&self, monstats: &str) -> bool {
+        self.jobs.keys().any(|(kind, ..)| kind == monstats)
+    }
+
+    /// Forgets the adopted items of a kind the renderer gives back, so its next load asks for them again.
+    pub(super) fn forget(&mut self, monstats: &str) {
+        self.done.retain(|(kind, ..)| kind != monstats);
+    }
+}
+
 impl Cows {
     /// Starts the item loads `wants` names that are neither loading nor done.
     pub(super) fn request_held(&mut self, wants: Vec<Want>) {

@@ -2957,6 +2957,9 @@ pub struct ModelInstances {
 pub const ENTRY_STAGED: u8 = 1;
 /// [`ModelInstances::entry_states`]: the entry was intentionally hidden (layer mask 0).
 pub const ENTRY_HIDDEN: u8 = 2;
+/// The GPU side of the models of a [`ModelInstances`]; dropping it frees them.
+#[allow(clippy::type_complexity)]
+pub struct TakenModels(#[allow(dead_code)] Vec<(Option<ActorGpu>, Option<Vec<(String, wgpu::TextureView)>>, Option<Vec<(wgpu::Buffer, wgpu::Buffer)>>, glass::ModelGlass)>);
 pub struct InstancedModel {
     path: String,
     pose: ActorPose,
@@ -3687,6 +3690,32 @@ impl ModelInstances {
     /// Each model's texture set not uploaded yet (path, shared texture bytes), for an upload ahead.
     pub fn texture_sets(&self) -> Vec<(String, std::sync::Arc<ActorTexturePayload>)> {
         self.models.iter().filter(|m| m.views.is_none()).map(|m| (m.path.clone(), m.pose.textures.clone())).collect()
+    }
+    /// The payload id of each model's texture set.
+    pub fn texture_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.models.iter().map(|m| m.pose.textures.id())
+    }
+    /// The bytes of the models' vertex and index buffers.
+    pub fn mesh_bytes(&self) -> u64 {
+        self.models.iter().filter_map(|m| m.shared.as_ref().or(m.gpu.as_ref().map(|g| &g.vbs))).flatten()
+            .map(|(vb, ib)| vb.size() + ib.size()).sum()
+    }
+    /// Whether a model holds texture views.
+    pub fn has_textures(&self) -> bool {
+        self.models.iter().any(|m| m.views.is_some())
+    }
+    /// Takes the models' buffers and bindings out, with `textures` their texture views too; the next stage binds them
+    /// again (views are decoded again from the source files, some ms per model).
+    pub fn take_gpu(&mut self, textures: bool) -> TakenModels {
+        self.drawn_last_frame = 0;
+        self.bind_epoch = self.bind_epoch.wrapping_add(1);
+        TakenModels(self.models.iter_mut().map(|m| {
+            m.staged.clear();
+            m.staged_cb4.clear();
+            m.donor = None;
+            m.tail_id = None;
+            (m.gpu.take(), if textures { m.views.take() } else { None }, m.shared.take(), m.glass.unbind())
+        }).collect())
     }
     /// Draw every staged instance in the Standard props pass (after `stage` of the same frame).
     pub fn record(&self, pass: &mut wgpu::RenderPass<'_>) {

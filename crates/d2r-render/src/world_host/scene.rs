@@ -1781,6 +1781,7 @@ impl Scene {
 
     fn build(dev: Device, mut args: SceneArgs, fact_frames: (AuthoredFrame, AuthoredFrame), window_keys: &[String], workers: &mut SceneWorkers, render_workers: &b9::WorkerFailures, preload: Option<&mut super::frontend::fx::StagePreload>, app: Option<&super::app_device::Borrowed>) -> Result<Self, Any> {
         let frontend_scene = preload.is_some(); // Front-end stages run their own spot pass
+        crate::vram_tracking::keep(&dev.device, &dev.info);
         // arrow VRAM guard (AUTHORED host limits): GPU window cap from the local budget.
         let vram_budget = crate::vram_tracking::query(dev.info.vendor, dev.info.device).map(|v| v.budget);
         // L11perf (PF3): the estimate follows the planned terrain ring edge (5904 at 4K); the peek does not freeze it.
@@ -2981,6 +2982,11 @@ impl Scene {
     pub fn evict_for_upload(&mut self, key: &str, src: &Source) -> rt::Result<()> {
         self.evict(key, src);
         self.uploads.retire(key)
+    }
+    /// The last video memory figures with the headroom of the ground windows' budget check (None: no budget known).
+    pub fn kind_memory(&self) -> Option<crate::map_cows::release::Memory> {
+        let headroom = self.args.vram_headroom_mib << 20;
+        self.vram.filter(|_| headroom > 0).map(|(usage, budget)| crate::map_cows::release::Memory { usage, budget, headroom })
     }
     /// Residency counters for the run log (memory diagnosis).
     pub fn update_env_objects(&mut self) {

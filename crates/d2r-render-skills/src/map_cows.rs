@@ -85,6 +85,8 @@ pub mod held_item; // item 6
 pub mod appearance;
 // Unlisted server classes loaded on worker threads and adopted without a frame stall.
 mod on_demand;
+// Kinds no area near the hero needs are given back.
+pub mod release;
 mod kind_ahead; // The stage starters at the install
 mod npc_animation;
 mod state_bindings;
@@ -1545,6 +1547,8 @@ struct KindActors {
     dead_pick: std::sync::OnceLock<Option<crate::map_actor::corpse_pick::PickPose>>,
     monstats: String,
     entity: String,
+    /// The last request of the kind by a unit ([`release`]).
+    used: release::LastUse,
     set: Arc<ActorSet>,
     scale: [f32; 3],
     views: Option<Vec<(String, wgpu::TextureView)>>,
@@ -1761,6 +1765,8 @@ pub struct Cows {
     on_demand: Option<on_demand::OnDemand>,
     /// item 6: the hirelings' equipped item loads ([`held_item`]).
     held_items: held_item::Held,
+    /// Which areas need which kinds ([`release`]).
+    areas: release::Areas,
 }
 
 /// A monster stage at least this long prints
@@ -2517,6 +2523,7 @@ impl KindActors {
                 body_tier,
                 monstats: kind.monstats.clone(),
                 entity: entity_path,
+                used: Default::default(),
                 set: Arc::new(set),
                 scale,
                 views: None,
@@ -3917,6 +3924,7 @@ impl Cows {
             view_skipped: 0,
             on_demand: None,
             held_items: Default::default(), // item 6
+            areas: Default::default(),
         };
         (s, out)
     }
@@ -3933,7 +3941,8 @@ impl Cows {
         self.view = view::on().then(|| view::View::new(view, projection));
     }
 
-    fn push_kind(&mut self, kind: KindActors) {
+    fn push_kind(&mut self, mut kind: KindActors) {
+        kind.used = self.areas.loaded_now();
         let idx = self.kinds.len();
         if kind.body_tier == 0 {
             self.base_kind_index.entry(kind.monstats.clone()).or_insert(idx);

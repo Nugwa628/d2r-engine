@@ -430,6 +430,13 @@ pub fn kind_ahead_on() -> bool {
 /// Sets already handed to a [`warm_kinds`] worker: (device life, set address).
 static WARMED: std::sync::Mutex<Vec<(u64, usize)>> = std::sync::Mutex::new(Vec::new());
 
+/// Forgets `set` before its release (a later set can get the same address); the bytes of its shared meshes.
+pub fn retire_set(set: &Arc<ActorSet>) -> u64 {
+    let address = Arc::as_ptr(set) as usize;
+    WARMED.lock().unwrap_or_else(|p| p.into_inner()).retain(|(_, a)| *a != address);
+    set.skin4.get().and_then(|s| s.as_ref().ok()).map_or(0, |s| s.bytes())
+}
+
 /// The shared key-4 meshes of `sets` made on one worker thread when the session pipeline exists
 /// already. [`start_ahead`] returns before the kinds' meshes once the pipeline is made (the player's first bind
 /// makes it on the frame thread at the world open), so kinds installed up front made their meshes at their first
@@ -532,6 +539,9 @@ pub struct SetSkin {
     plans: [Arc<Vec<BufferPlan>>; 3],
 }
 impl SetSkin {
+    fn bytes(&self) -> u64 {
+        self.meshes.iter().map(|(vb, ib, _)| vb.size() + ib.size()).sum()
+    }
     fn new(device: &wgpu::Device, set: &ActorSet) -> Result<Self> {
         use wgpu::util::DeviceExt;
         let mut meshes = vec![];

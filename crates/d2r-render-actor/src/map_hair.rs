@@ -846,6 +846,11 @@ pub struct HairShared {
 }
 #[cfg(feature = "map-shadow")]
 impl HairShared {
+    /// The bytes of the reflectance volumes.
+    pub fn volume_bytes(&self) -> u64 {
+        self._volumes.iter().map(|(_, t)| crate::gpumem::texture_bytes(t)).sum()
+    }
+
     /// `reflectance`: (path, original DDS bytes) per distinct reflectance basename; `meshes` give the
     /// first material of each reflectance path (its packed96 feeds the mip compute).
     pub fn new(owner: &crate::precise_stage::PreciseOwner, root: &Path, programs: &ActorHairPrograms, meshes: &[HairMesh], reflectance: &[(String, Arc<[u8]>, &'static str)]) -> Result<Self> {

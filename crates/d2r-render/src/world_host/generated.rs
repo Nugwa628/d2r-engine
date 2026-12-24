@@ -243,9 +243,14 @@ pub(super) fn arrival_near(plan_origin_tiles: [i32; 2]) -> Option<[f32; 2]> {
     inside_levels(local, plan_levels()).then_some(local)
 }
 
+/// The map tile of plan HD point `p`.
+pub(super) fn tile_of(p: [f32; 2]) -> [i64; 2] {
+    p.map(|v| (v / HD_PER_TILE as f32).floor() as i64)
+}
+
 /// Whether plan HD point `p` lies in one of `levels` ((name, [offset x, offset z, size x, size z]) in tiles).
 fn inside_levels(p: [f32; 2], levels: &[(String, [i64; 4])]) -> bool {
-    let t = p.map(|v| (v / 10.).floor() as i64);
+    let t = tile_of(p);
     levels.iter().any(|(_, [x, z, w, h])| (*x..x + w).contains(&t[0]) && (*z..z + h).contains(&t[1]))
 }
 

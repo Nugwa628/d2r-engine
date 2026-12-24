@@ -17,7 +17,7 @@
 //! - **One request per kind.** Many units of a loading kind ask once. A kind that failed is WITHHELD with its reason
 //!   and is not retried in this renderer's life.
 //! - **Units come and go meanwhile.** Removal or id reuse before the load finishes does not cancel it: the kind is
-//!   shared and stays for later units. Which units draw is the supplier's store (`map_external_units`).
+//!   shared and stays for later units until no area near the hero needs it (`release`). Which units draw is the supplier's store (`map_external_units`).
 //! - **Ring.** Once the renderer's own bank ring exists it keeps its size. A late kind needing more banks per unit than
 //!   the ring was sized for is still drawn. When a frame fills the ring, its units wait in the existing ring admission
 //!   (living first, `admit`; counted in `skipped_ring_full`). Before the ring exists, the size follows the kinds.
@@ -146,6 +146,15 @@ pub enum KindState {
 }
 
 impl OnDemand {
+    /// Whether [`Cows::request`] loaded `monstats`, so it can load it again.
+    pub(super) fn reloads(&self, monstats: &str) -> bool {
+        self.sources.contains_key(monstats)
+    }
+
+    pub(super) fn forget(&mut self, monstats: &str) {
+        self.sources.remove(monstats);
+    }
+
     /// item 6: the installed reader, for the hirelings' item loads (`held_item`).
     pub(super) fn reader(&self) -> Arc<Reader> {
         self.read.clone()
@@ -245,6 +254,7 @@ impl Cows {
 
     /// Request the exact installed entity. A different path cannot borrow a kind, pending load or failure.
     pub fn request_resolved_kind(&mut self, monstats: &str, entity_path: &str) -> KindState {
+        self.mark_used(monstats);
         self.request(monstats, entity_path, true)
     }
 
@@ -285,6 +295,12 @@ impl Cows {
     /// Queue `monstats` at the back of the loader queue before any unit names it (module notes "Preload").
     /// The same identity checks as a unit's request; a kind that is loaded, loading, queued or withheld is left alone.
     pub fn preload_kind(&mut self, monstats: &str, entity_path: &str) -> KindState {
+        self.mark_used(monstats);
+        self.preload(monstats, entity_path)
+    }
+
+    /// [`Self::preload_kind`] for an area, which is no use of the kind.
+    pub(super) fn preload(&mut self, monstats: &str, entity_path: &str) -> KindState {
         if let Some(d) = self.on_demand.as_ref()
             && let Some(i) = d.queue.iter().position(|(m, _)| m == monstats)
         {

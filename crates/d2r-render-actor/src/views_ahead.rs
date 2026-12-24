@@ -28,6 +28,17 @@ struct Slots<V> {
 }
 
 impl<V: Clone> Slots<V> {
+    /// Takes the finished sets of the payloads `ids`; a set still uploading stays for [`Self::prune_retired`].
+    fn take(&mut self, ids: &[u64]) -> Vec<V> {
+        ids.iter().filter_map(|id| match self.sets.get(id)? {
+            Slot::Pending => None,
+            Slot::Ready { .. } => match self.sets.remove(id)? {
+                Slot::Ready { views, .. } => Some(views),
+                Slot::Pending => None,
+            },
+        }).collect()
+    }
+
     /// Called on new IDs. In-flight jobs and live consumers keep their own strong handles.
     fn prune_retired(&mut self) {
         self.sets.retain(|_, slot| match slot {
@@ -102,7 +113,23 @@ pub fn on() -> bool {
     std::env::var("D2R_TEXTURES_AHEAD").map_or(true, |v| v != "0")
 }
 
+/// Texture sets taken out of the cache for a release off the frame thread.
+#[derive(Default)]
+pub struct RetiredViews(Vec<Images>);
+
+impl RetiredViews {
+    /// Drops the sets and returns the bytes of the images no other set shares.
+    pub fn release(self) -> u64 {
+        self.0.into_iter().map(Images::release).sum()
+    }
+}
+
 impl AheadViews {
+    /// Takes the finished sets of the payloads `ids`, whose actors are gone.
+    pub fn retire(&self, ids: &[u64]) -> RetiredViews {
+        RetiredViews(self.slots.lock().unwrap_or_else(|e| e.into_inner()).take(ids))
+    }
+
     /// Registers a Scene's device or shares the live cache for that same device.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Arc<Self> {
         let mut owners = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -286,6 +313,18 @@ mod tests {
             assert_eq!(cache.ready(id), Some((1, first)));
             assert_eq!(cache.ready(id), Some((1, None)));
         }
+    }
+
+    #[test]
+    fn a_taken_set_is_uploaded_again_and_a_pending_one_stays() {
+        let mut cache = Slots::default();
+        let (done, pending) = (payload(), payload());
+        assert!(cache.reserve(done.id()) && cache.reserve(pending.id()));
+        cache.publish(&done, 1, None);
+        assert_eq!(cache.take(&[done.id(), pending.id()]), vec![1]);
+        assert_eq!(cache.take(&[done.id()]), Vec::<i32>::new());
+        assert!(cache.reserve(done.id()), "a later load uploads the set again");
+        assert!(!cache.reserve(pending.id()), "still uploading");
     }
 
     #[test]

@@ -50,6 +50,13 @@ pub fn forget() {
     *DEV.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+/// The bytes of every mip and layer of `texture`, without the allocator's alignment.
+pub fn texture_bytes(texture: &wgpu::Texture) -> u64 {
+    (0..texture.mip_level_count())
+        .map(|m| texture.format().theoretical_memory_footprint(texture.size().mip_level_size(m, texture.dimension())))
+        .sum()
+}
+
 /// Label with digit runs folded to `#`.
 pub fn owner(label: &str) -> String {
     let mut o = String::with_capacity(label.len());

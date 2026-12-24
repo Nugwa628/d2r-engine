@@ -483,6 +483,12 @@ impl Bodies {
         self.off = !appearance_on();
     }
 
+    /// Forgets a kind the renderer gives back.
+    pub fn forget(&mut self, monstats: &str) {
+        self.kinds.remove(monstats);
+        self.cache.retain(|_, (kind, ..)| kind != monstats);
+    }
+
     /// Whether a kind draws from a selectable set (every unit then needs a mask).
     pub fn selectable(&self, monstats: &str) -> bool {
         self.kinds.contains_key(monstats)

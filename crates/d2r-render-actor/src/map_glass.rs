@@ -224,6 +224,10 @@ impl ModelGlass {
         }
         Ok(Self { meshes, gpu: None })
     }
+    /// Takes the binding out; the next [`Self::bind`] makes it again.
+    pub(super) fn unbind(&mut self) -> Self {
+        Self { gpu: self.gpu.take(), ..Default::default() }
+    }
     /// Binds the glass groups with the inputs of the model's Standard bind (`gpu`), or drops them on failure.
     pub(super) fn bind(&mut self, device: &wgpu::Device, ring: &BankRing, lights: &[wgpu::Buffer; 3], gpu: &ActorGpu, donor_images: &[(u32, wgpu::TextureView)], views: &[(String, wgpu::TextureView)], path: &str) {
         use wgpu::util::DeviceExt;

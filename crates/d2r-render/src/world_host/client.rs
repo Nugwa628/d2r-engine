@@ -1304,6 +1304,7 @@ pub(super) fn release_device_caches() -> Result<(), String> {
     #[cfg(not(feature = "map-shadow"))]
     let hair = Ok(());
     crate::gpumem::forget(); // The memory report's device
+    crate::vram_tracking::forget();
     // The same for the caches that compare a view or hold one object per process: the grunge unit mask
     // (keyed by the scene depth view, which a same-plan reopen recreates with the same wgpu-core id, so the mask
     // drew into the closed instance's view: "Cannot get non-existent resource TextureViewId(1805,1)",
@@ -1846,6 +1847,22 @@ impl WorldFrameHost for WorldScene {
                         KindState::Withheld(_) => KindReady::Withheld,
                     };
                     states.entry(monstats).or_insert_with(std::collections::BTreeMap::new).insert(entity_path, ready);
+                }
+            }
+            // Kinds and idle item models nothing near the hero needs leave through the dropper.
+            if crate::map_cows::release::on() {
+                let memory = scene.kind_memory();
+                let tile = generated::tile_of(*focus);
+                if let Some(c) = scene.cows.as_mut().or(cows_waiting.as_mut())
+                    && let Some(released) = c.release_unused(tile, memory, Some(&scene.ahead_views))
+                {
+                    scene.dropper.drop_after_frame(*frame, released);
+                }
+                let pressed = scene.cows.as_ref().is_some_and(|c| c.memory_pressed());
+                if let Some(g) = scene.ground_item_actors.as_mut()
+                    && let Some(released) = g.release_idle(pressed, &scene.ahead_views)
+                {
+                    scene.dropper.drop_after_frame(*frame, released);
                 }
             }
             if scene.cows.is_none() && cows_waiting.as_ref().is_some_and(|c| !c.kind_names().is_empty()) {
@@ -3282,6 +3299,21 @@ impl WorldScene {
         use crate::map_cows::KindState;
         let Some(c) = self.scene.cows.as_mut().or(self.cows_waiting.as_mut()) else { return 0 };
         kinds.iter().filter(|(monstats, entity_path)| matches!(c.preload_kind(monstats, entity_path), KindState::Ready | KindState::Loading)).count()
+    }
+
+    /// The kinds the server can spawn in each level of the open plan, in the order of [`generated::plan_levels`].
+    /// The kinds near the hero load as he comes near (`preload`), the others are released
+    /// (`map_cows::release`). False with that switched off, without a monster renderer, or when `kinds` does not
+    /// match the plan: the caller then preloads every kind ([`Self::preload_kinds`]).
+    pub fn set_level_kinds(&mut self, kinds: Vec<Vec<(String, String)>>, preload: bool) -> bool {
+        use crate::map_cows::release::{on, LevelKinds};
+        let levels = generated::plan_levels();
+        let Some(c) = self.scene.cows.as_mut().or(self.cows_waiting.as_mut()) else { return false };
+        if !on() || levels.is_empty() || levels.len() != kinds.len() {
+            return false;
+        }
+        c.set_level_kinds(levels.iter().zip(kinds).map(|((_, rect), kinds)| LevelKinds { rect: *rect, kinds }).collect(), preload);
+        true
     }
 
     /// The state of each named kind in the monster renderer (`Cows::kind_state`), without requesting anything.
