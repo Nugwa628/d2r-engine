@@ -94,7 +94,7 @@ pub mod gold_drop;
 
 use crate::draw::Rect;
 pub use crate::inventory_layout::GridDims;
-use crate::inventory_layout::{ButtonLayout, ImageLayout, TextLayout};
+use crate::inventory_layout::{ButtonLayout, ImageLayout, SwapTabLayout, TextLayout};
 use crate::jsonc::LRect;
 use crate::ui::{Frames, Ui, id};
 
@@ -1078,6 +1078,13 @@ impl InventoryPanel {
         let mut target = None;
         let mut clicked_cell = None;
 
+        // The classic tab picture of weapon set II includes the arm slot's background, so it goes under the items.
+        if ui.mode.is_classic() {
+            for image in layout.swap.iter().flat_map(|swap| &swap.tabs).filter_map(|tab| tab.image(frame.weapon_set)) {
+                draw_image(ui, image, transform.point(image.at));
+            }
+        }
+
         // Bag grid: one hit cell per grid cell; items over them by footprint.
         let grid = &layout.grid;
         let cells = inventory.size;
@@ -1257,12 +1264,9 @@ impl InventoryPanel {
         // Expansion weapon swap tabs.
         if let Some(swap) = &layout.swap {
             for (side, tab) in swap.tabs.iter().enumerate() {
-                let image = match frame.weapon_set {
-                    Some(WeaponSet::One) => tab.set_one.as_ref(),
-                    Some(WeaponSet::Two) => Some(&tab.set_two),
-                    None => None,
-                };
-                if let Some(image) = image {
+                if !ui.mode.is_classic()
+                    && let Some(image) = tab.image(frame.weapon_set)
+                {
                     let p = transform.point(image.at);
                     draw_image(ui, image, p);
                 }
@@ -1476,6 +1480,16 @@ impl InventoryPanel {
         let Some((at, scale)) = self.socket_target(layout, inventory, item_id) else { return 0 };
         let transform = layout.transform_for_ui(ui);
         transform.paint(ui, |ui| draw_socket_area(ui, transform.origin, at, scale, pictures))
+    }
+}
+
+impl SwapTabLayout {
+    /// The picture shown while `set` is active.
+    fn image(&self, set: Option<WeaponSet>) -> Option<&ImageLayout> {
+        match set? {
+            WeaponSet::One => self.set_one.as_ref(),
+            WeaponSet::Two => Some(&self.set_two),
+        }
     }
 }
 
@@ -3392,6 +3406,32 @@ mod send_to_stash_tests {
         let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080).with_mode(mode);
         assert_eq!(panel.draw(&mut ui, &exp, &frame), None);
         assert!(ui.mark() > 10, "classic expansion panel draws tiles, silhouettes, swap overlays, and DC6 icon");
+    }
+
+    /// The Legacy picture of weapon set II includes the arm slots: a worn weapon is drawn after it.
+    #[test]
+    fn installed_classic_second_weapon_set_is_drawn_over_its_tab() {
+        use std::sync::Arc;
+        use crate::assets::{GameReader, UiMode};
+        use crate::draw::{Rect, Tex};
+
+        let assets = Assets::load(Box::new(GameReader::new().expect("the installed game files"))).unwrap();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut state = UiState::default();
+        let mode = UiMode::classic(Rect::new(240., 0., 1440., 1080.), UiMode::CLASSIC_REF_SIZE);
+        let layout = InventoryLayout::load_for(&assets, Variant::Expansion, mode).unwrap();
+        let items = [Item { id: 1, label: "Axe", size: [1, 3], location: Location::Equipment(body_loc::RIGHT_ARM), icon: Some("data/global/items/invhax.dc6") }];
+        let inv = Inventory { size: layout.grid.cells, equipment: &BODY_SLOTS, items: &items };
+        let frame = PanelFrame { inventory: &inv, gold: None, weapon_set: Some(WeaponSet::Two) };
+        let mut panel = InventoryPanel::default();
+        panel.set_open(true);
+        let input = Input::default();
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080).with_mode(mode);
+        panel.draw(&mut ui, &layout, &frame);
+        let tab = ui.sheet(&layout.swap.as_ref().unwrap().tabs[0].set_two.sheet).unwrap();
+        let axe = ui.item_icon("data/global/items/invhax.dc6").unwrap();
+        let last = |sheet: &crate::assets::SheetRef| ui.list.quads.iter().rposition(|q| matches!(&q.tex, Tex::Sheet(s) | Tex::SheetNearest(s) if Arc::ptr_eq(s, sheet))).expect("drawn");
+        assert!(last(&tab) < last(&axe));
     }
 
     #[test]
