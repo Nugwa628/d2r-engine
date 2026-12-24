@@ -393,31 +393,63 @@ impl VariationSite {
 /// expansion is typed; its rows, chains and components are shared by `Arc` with every
 /// piece that places the definition.
 #[derive(Clone, Default)]
-pub struct ExpansionCache(Arc<Mutex<HashMap<String, Arc<Expanded>>>>);
+pub struct ExpansionCache(Arc<Mutex<Expansions>>);
+
+/// The expansions with the world that last used each one.
+#[derive(Default)]
+struct Expansions {
+    world: u32,
+    map: HashMap<String, (Arc<Expanded>, u32)>,
+}
+
+impl Expansions {
+    /// Starts the next world; returns the expansions that neither the world before it nor a later one used.
+    fn next_world(&mut self) -> Vec<Arc<Expanded>> {
+        let last = self.world;
+        self.world += 1;
+        self.map.extract_if(|_, (_, used)| *used < last).map(|(_, (x, _))| x).collect()
+    }
+}
+
 impl ExpansionCache {
     /// The one cache of the process for the original data under `root` (definitions are immutable
     /// original data and the installed catalogue of a root does not change while the process runs). A second world
     /// of the process, or the world after the character select scene, finds the definitions the first one expanded
-    /// instead of reading, parsing and expanding the same files again.
+    /// instead of reading, parsing and expanding the same files again. Each call starts a world: definitions the
+    /// previous one did not use are dropped, so a session across the acts does not collect every definition.
     pub fn of_root(root: &std::path::Path) -> Self {
         static ROOTS: Mutex<Vec<(std::path::PathBuf, ExpansionCache)>> = Mutex::new(Vec::new());
         let mut roots = ROOTS.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((_, cache)) = roots.iter().find(|(r, _)| r == root) {
+            let old = cache.lock().next_world();
+            if !old.is_empty() {
+                let _ = std::thread::Builder::new().name("expansions-free".into()).spawn(move || drop(old));
+            }
             return cache.clone();
         }
         let cache = Self::default();
         roots.push((root.to_path_buf(), cache.clone()));
         cache
     }
+    fn lock(&self) -> std::sync::MutexGuard<'_, Expansions> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
     fn get(&self, name: &str) -> Option<Arc<Expanded>> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).get(name).cloned()
+        let mut g = self.lock();
+        let world = g.world;
+        g.map.get_mut(name).map(|(x, used)| {
+            *used = world;
+            x.clone()
+        })
     }
     fn insert(&self, name: String, x: Arc<Expanded>) -> Arc<Expanded> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).entry(name).or_insert(x).clone()
+        let mut g = self.lock();
+        let world = g.world;
+        g.map.entry(name).or_insert((x, world)).0.clone()
     }
     /// Definitions expanded so far.
     pub fn len(&self) -> usize {
-        self.0.lock().map(|m| m.len()).unwrap_or(0)
+        self.lock().map.len()
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -425,10 +457,10 @@ impl ExpansionCache {
     /// Approximate heap bytes of the cached expansions (rows, chains, components,
     /// biomes, issues; each shared allocation counted once).
     pub fn heap_bytes(&self) -> usize {
-        let m = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let g = self.lock();
         let mut seen: HashSet<usize> = HashSet::new();
         let mut n = 0;
-        for x in m.values() {
+        for (x, _) in g.map.values() {
             n += value_bytes(&x.biome) + x.issues.iter().map(value_bytes).sum::<usize>();
             n += x.rows.iter().map(|r| r.heap_bytes()).sum::<usize>() + x.ents.iter().map(|e| e.heap_bytes()).sum::<usize>();
             n += (x.rows.len() + x.ents.len()) * std::mem::size_of::<usize>() + x.row_class.len() * 4;
@@ -1334,6 +1366,23 @@ mod variation_tests {
         assert_eq!(select_weighted(&[1.0, 1.0], 0x40_0000), Some(0), "threshold 1.0 == running sum 1.0");
         assert_eq!(select_weighted(&[1.0, 1.0], 0x40_0001), Some(1));
         assert_eq!(select_weighted(&[1.0, 1.0], 0xff80_0000), Some(0), "only the low 23 bits count");
+    }
+
+    #[test]
+    fn a_new_world_keeps_the_expansions_of_the_world_before_it() {
+        let x = || {
+            Arc::new(Expanded {
+                rows: vec![], row_class: vec![], ents: vec![], biome: Arc::new(Value::Null), issues: Arc::from([]),
+                sources: vec![], variations: vec![], transform_sites: vec![],
+            })
+        };
+        let cache = ExpansionCache::default();
+        cache.insert("town".into(), x());
+        cache.insert("palace".into(), x());
+        assert!(cache.lock().next_world().is_empty(), "both were used by the world before");
+        assert!(cache.get("town").is_some());
+        assert_eq!(cache.lock().next_world().len(), 1, "the palace was not used");
+        assert!(cache.get("town").is_some() && cache.get("palace").is_none());
     }
 
     /// loadperf Report 74: `tile_definitions` collects unique catalogue cluster substitutions
