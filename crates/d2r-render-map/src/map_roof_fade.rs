@@ -14,7 +14,6 @@
 //! Draw-path use (the Standard passes) lives in the owners' files (hook notes). Here, nothing is drawn.
 //! Evidence class of the arithmetic: STATIC, with CPU tests against the item-5 reference vectors.
 use serde_json::Value;
-use std::collections::BTreeMap;
 
 /// Box-driven fade duration (the box writer stores 0.5).
 pub const FADE_SECONDS: f32 = 0.5;
@@ -195,32 +194,42 @@ pub fn pass_mask(mask: u64, material_flags: u32, fade: f32, keep_shadow: bool) -
     kept | LAYER_DEPTH | WEIGHTED_COLOR | GHOST_DITHER
 }
 
-/// The fade records of the placed FadeTarget entities, keyed by an entity key chosen by the host
-/// (window + entity id), each with its targetId.
+/// The fade records of the placed FadeTarget entities, each with its targetId. The host keeps the slot
+/// [`Self::place`] returns and reads the record by it.
 #[derive(Default)]
-pub struct FadeSet<K: Ord + Clone> {
-    pub records: BTreeMap<K, (String, FadeRecord)>,
+pub struct FadeSet {
+    slots: Vec<Option<(String, FadeRecord)>>,
+    free: Vec<usize>,
 }
-impl<K: Ord + Clone> FadeSet<K> {
+impl FadeSet {
     /// Emplace (default record) for a placed entity with a FadeTargetComponent.
-    pub fn place(&mut self, key: K, target_id: &str) {
-        self.records.entry(key).or_insert_with(|| (target_id.to_owned(), FadeRecord::default()));
+    pub fn place(&mut self, target_id: &str) -> usize {
+        self.insert(target_id, FadeRecord::default())
     }
     /// Emplace with an explicit starting channel-0 opacity (e.g. `0.0` when a window streams in while the hero is
     /// already inside its `VisualDataBox`).
-    pub fn place_with_fade(&mut self, key: K, target_id: &str, initial_ch0: f32) {
-        self.records.entry(key).or_insert_with(|| {
-            let mut r = FadeRecord::default();
-            r.snap_to(initial_ch0);
-            (target_id.to_owned(), r)
-        });
+    pub fn place_with_fade(&mut self, target_id: &str, initial_ch0: f32) -> usize {
+        let mut r = FadeRecord::default();
+        r.snap_to(initial_ch0);
+        self.insert(target_id, r)
     }
-    pub fn remove(&mut self, key: &K) {
-        self.records.remove(key);
+    fn insert(&mut self, target_id: &str, record: FadeRecord) -> usize {
+        let slot = self.free.pop().unwrap_or_else(|| {
+            self.slots.push(None);
+            self.slots.len() - 1
+        });
+        self.slots[slot] = Some((target_id.to_owned(), record));
+        slot
+    }
+    /// Frees the slot; a later [`Self::place`] may return it again.
+    pub fn remove(&mut self, slot: usize) {
+        if self.slots.get_mut(slot).is_some_and(|s| s.take().is_some()) {
+            self.free.push(slot);
+        }
     }
     /// One frame: the box writer from the INSIDE boxes' targetIds, then the tick.
     pub fn frame(&mut self, inside_target_ids: &[&str], dt: f32) {
-        for (id, r) in self.records.values_mut() {
+        for (id, r) in self.slots.iter_mut().flatten() {
             r.set_box_target(inside_target_ids.contains(&id.as_str()));
             r.tick(dt);
         }
@@ -228,17 +237,16 @@ impl<K: Ord + Clone> FadeSet<K> {
     /// Instant teleport transition: snap matching INSIDE targets to `0.0` (immediately faded so no opaque roof
     /// blocks the hero) and non-matching targets to `1.0` (restored cleanly without leaving vacated rooms open).
     pub fn snap_targets(&mut self, inside_target_ids: &[&str]) {
-        for (id, r) in self.records.values_mut() {
+        for (id, r) in self.slots.iter_mut().flatten() {
             let target = if inside_target_ids.contains(&id.as_str()) { 0. } else { 1. };
             r.snap_to(target);
         }
     }
-    pub fn get(&self, key: &K) -> Option<&FadeRecord> {
-        self.records.get(key).map(|(_, r)| r)
+    pub fn get(&self, slot: usize) -> Option<&FadeRecord> {
+        self.slots.get(slot)?.as_ref().map(|(_, r)| r)
     }
-    /// The entities whose instance fade is below 1 (they need the fading passes).
-    pub fn fading(&self) -> impl Iterator<Item = (&K, &FadeRecord)> {
-        self.records.iter().filter(|(_, (_, r))| r.fading()).map(|(k, (_, r))| (k, r))
+    pub fn target_id(&self, slot: usize) -> Option<&str> {
+        self.slots.get(slot)?.as_ref().map(|(id, _)| id.as_str())
     }
 }
 
@@ -351,35 +359,45 @@ mod tests {
         assert_eq!(box_target_id(&vis), fade_target_id(&roof));
         assert_eq!(ghost_shadows(&roof), Some(false));
         assert_eq!(fade_target_id(&vis), None);
-        let mut set = FadeSet::<(u32, u64)>::default();
-        set.place((7, 3792088387), "1870059252");
-        set.place((7, 1), "other");
+        let mut set = FadeSet::default();
+        let (roof, other) = (set.place("1870059252"), set.place("other"));
         set.frame(&["1870059252"], 0.25);
-        assert!(close(set.get(&(7, 3792088387)).unwrap().ch0, 0.5));
-        assert_eq!(set.get(&(7, 1)).unwrap().ch0, 1.);
-        assert_eq!(set.fading().count(), 1);
+        assert!(close(set.get(roof).unwrap().ch0, 0.5));
+        assert_eq!(set.get(other).unwrap().ch0, 1.);
+        assert!(!set.get(other).unwrap().fading());
+    }
+
+    #[test]
+    fn a_reused_slot_starts_with_a_fresh_record() {
+        let mut set = FadeSet::default();
+        let (a, b) = (set.place_with_fade("a", 0.), set.place("b"));
+        set.remove(a);
+        set.remove(a);
+        assert!(set.get(a).is_none() && set.target_id(b) == Some("b"));
+        assert_eq!(set.place("c"), a);
+        assert_eq!((set.target_id(a), set.get(a).unwrap().ch0), (Some("c"), 1.));
+        assert_ne!(set.place("d"), a, "a slot removed twice is handed out once");
     }
 
     #[test]
     fn teleport_snap_clears_roof_immediately_and_walking_out_restores_smoothly() {
-        let mut set = FadeSet::<u32>::default();
-        set.place(1, "cottage_a");
-        set.place(2, "cottage_b");
+        let mut set = FadeSet::default();
+        let (a, b) = (set.place("cottage_a"), set.place("cottage_b"));
         // Instant teleport into cottage_a: immediately faded even with zero dt.
         set.snap_targets(&["cottage_a"]);
-        assert_eq!(set.get(&1).unwrap().instance_fade(), 0.);
-        assert!(set.get(&1).unwrap().fading());
-        assert_eq!(set.get(&2).unwrap().instance_fade(), 1.);
+        assert_eq!(set.get(a).unwrap().instance_fade(), 0.);
+        assert!(set.get(a).unwrap().fading());
+        assert_eq!(set.get(b).unwrap().instance_fade(), 1.);
         // Window streaming in while hero is already inside cottage_a starts already faded.
-        set.place_with_fade(3, "cottage_a", 0.);
-        assert_eq!(set.get(&3).unwrap().instance_fade(), 0.);
+        let late = set.place_with_fade("cottage_a", 0.);
+        assert_eq!(set.get(late).unwrap().instance_fade(), 0.);
         // Walking back outside smoothly ramps back to 1.0 over 0.5 s and triggers the 0.4 s settle ramp.
         set.frame(&[], 0.25);
-        assert!(close(set.get(&1).unwrap().ch0, 0.5));
-        assert!(close(set.get(&3).unwrap().ch0, 0.5));
+        assert!(close(set.get(a).unwrap().ch0, 0.5));
+        assert!(close(set.get(late).unwrap().ch0, 0.5));
         set.frame(&[], 0.25);
-        assert_eq!(set.get(&1).unwrap().ch0, 1.);
-        assert!(close(set.get(&1).unwrap().ao_weight(), 0.25 / SETTLE_SECONDS));
+        assert_eq!(set.get(a).unwrap().ch0, 1.);
+        assert!(close(set.get(a).unwrap().ao_weight(), 0.25 / SETTLE_SECONDS));
         // Non-finite or negative dt never produces NaN or rewinds the ramp.
         let mut r = FadeRecord::default();
         r.set_box_target(true);

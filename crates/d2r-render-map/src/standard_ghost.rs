@@ -234,20 +234,48 @@ impl StandardPipeline {
     }
 }
 
-/// Per draw (slot) state of a window's ghost draws.
+/// Per draw (slot) state of a window's ghost draws. A draw keeps its slot once it has faded, so walls that start or
+/// stop fading later only add their own bind groups.
 pub(super) struct GhostState {
     rows: Arc<GhostRows>,
-    /// `mesh -> (fade, settle, sort group)`.
+    /// `mesh -> (fade, settle, sort group)` of the draws fading or settling now.
     values: BTreeMap<usize, (f32, f32, u32)>,
-    /// Draw indices with a private root 16 copy, in slot order.
+    /// Draw indices with a private root 16 copy, in slot order (the order they first faded in).
     slots: Vec<usize>,
     slot_of: BTreeMap<usize, usize>,
+    /// Room for every draw of the window that has a group 1 recipe.
     buffer: wgpu::Buffer,
     /// Standard layout group 1 per slot (the opaque rows of a settling draw).
     std_g1: Vec<Arc<wgpu::BindGroup>>,
     /// Weighted layout group 1 per slot.
     w_g1: Vec<wgpu::BindGroup>,
     dither: Option<DitherState>,
+}
+
+/// The draws (`(mesh, has a group 1 recipe)`, draw order) that need a slot for `values`. `None`: a fading draw has no
+/// recipe, so the fade rows cannot draw it and the window must keep the stand-in.
+fn draws_needing_slots(draws: impl Iterator<Item = (usize, bool)>, values: &BTreeMap<usize, (f32, f32, u32)>) -> Option<Vec<usize>> {
+    let mut need = vec![];
+    for (di, (mesh, recipe)) in draws.enumerate() {
+        match values.get(&mesh) {
+            Some(_) if recipe => need.push(di),
+            Some(v) if v.0 < 1.0 => return None,
+            _ => {}
+        }
+    }
+    Some(need)
+}
+
+/// Runs of neighbouring active slots as `first..end`, each one buffer write.
+fn active_runs(active: impl Iterator<Item = bool>) -> Vec<std::ops::Range<usize>> {
+    let mut runs: Vec<std::ops::Range<usize>> = vec![];
+    for (k, _) in active.enumerate().filter(|(_, a)| *a) {
+        match runs.last_mut() {
+            Some(r) if r.end == k => r.end = k + 1,
+            _ => runs.push(k..k + 1),
+        }
+    }
+    runs
 }
 
 struct DitherState {
@@ -300,58 +328,46 @@ impl StandardWindow {
             .filter(|(_, (f, s, _))| *f < 1.0 || *s < 1.0)
             .collect();
         if own.is_empty() {
-            return self.ghost.take().is_some();
+            return self.ghost.as_mut().is_some_and(|g| !std::mem::take(&mut g.values).is_empty());
         }
-        let slots: Vec<usize> = self
-            .draws
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| own.contains_key(&d.mesh) && d.recipe.is_some())
-            .map(|(di, _)| di)
-            .collect();
-        if let Some(g) = self.ghost.as_mut()
-            && g.slots == slots
-        {
-            if g.values == own {
-                return false;
-            }
-            g.values = own;
-            self.write_ghost();
-            return true;
+        if self.ghost.as_ref().is_some_and(|g| g.values == own) {
+            return false;
         }
-        self.ghost = None;
-        if slots.is_empty() {
+        let Some(need) = draws_needing_slots(self.draws.iter().map(|d| (d.mesh, d.recipe.is_some())), &own) else {
             eprintln!("906 ROOF_GHOST: fading draws without group 1 recipes; this window keeps the stand-in");
-            self.ghost_rows = None;
-            return true;
+            return self.withdraw_ghost();
+        };
+        let mut g = match self.ghost.take() {
+            Some(g) => g,
+            None => self.new_ghost(rows),
+        };
+        for di in need {
+            if !g.slot_of.contains_key(&di) && !self.add_ghost_slot(&mut g, di) {
+                eprintln!("906 ROOF_GHOST window draw {di}: the weighted PS binds a resource outside the draw's group 1; this window keeps the stand-in");
+                return self.withdraw_ghost();
+            }
         }
-        let (device, _, std_layout) = &self.gpu;
+        g.values = own;
+        self.ghost = Some(g);
+        self.write_ghost();
+        true
+    }
+    /// The window leaves the fade rows for good (the stand-in draws its fades from the next frame on).
+    fn withdraw_ghost(&mut self) -> bool {
+        self.ghost = None;
+        self.ghost_rows = None;
+        true
+    }
+    /// The window's ghost state without any slot.
+    fn new_ghost(&self, rows: Arc<GhostRows>) -> GhostState {
+        let device = &self.gpu.0;
+        let room = self.draws.iter().filter(|d| d.recipe.is_some()).count().max(1);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("roof-ghost root 16 copies (CB2[19].z fade, CB2[21].z settle)"),
-            size: (slots.len() * 1536) as u64,
+            size: (room * 1536) as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let mut std_g1 = Vec::with_capacity(slots.len());
-        let mut w_g1 = Vec::with_capacity(slots.len());
-        for (k, &di) in slots.iter().enumerate() {
-            let recipe = self.draws[di].recipe.as_ref().unwrap();
-            let at = (&buffer, (k * 1536) as u64);
-            let std_bindings: Vec<Reflected> = recipe.iter().map(|(b, r)| Reflected { group: 1, binding: *b, kind: match r {
-                G1Res::Buf(..) => BindingKind::Uniform { size: 0 },
-                G1Res::View(_) => BindingKind::Texture { cube: false },
-                G1Res::Sampler(_) => BindingKind::Sampler,
-            } }).collect();
-            let s = group1_from_recipe(device, std_layout, &std_bindings, recipe, at, None, &rows.samplers, None, "roof-ghost settling draw (opaque rows)");
-            let w = group1_from_recipe(device, &rows.g1_layout, &rows.g1_bindings, recipe, at, None, &rows.samplers, None, "roof-ghost weighted draw");
-            let (Some(s), Some(w)) = (s, w) else {
-                eprintln!("906 ROOF_GHOST window draw {di}: the weighted PS binds a resource outside the draw's group 1; this window keeps the stand-in");
-                self.ghost_rows = None;
-                return true;
-            };
-            std_g1.push(Arc::new(s));
-            w_g1.push(w);
-        }
         let dither = rows.dither.as_ref().zip(self.own.as_ref()).and_then(|(d, own)| {
             let bank = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("roof-ghost dither frame roots (CB3[37] camera, CB10[53] range)"),
@@ -370,33 +386,54 @@ impl StandardWindow {
                 e0.push(wgpu::BindGroupEntry { binding: r.binding, resource });
             }
             let g0 = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("roof-ghost dither window"), layout: &d.layouts[0], entries: &e0 });
-            let mut g1 = Vec::with_capacity(slots.len());
-            for (k, &di) in slots.iter().enumerate() {
-                let recipe = self.draws[di].recipe.as_ref().unwrap();
-                g1.push(group1_from_recipe(device, &d.layouts[1], &d.fragment, recipe, (&buffer, (k * 1536) as u64), Some(&bank), &rows.samplers,
-                    Some((&d.null_view, &d.zero)), "roof-ghost dither draw")?);
-            }
-            Some(DitherState { bank, g0, g1, staged: Default::default() })
+            Some(DitherState { bank, g0, g1: vec![], staged: Default::default() })
         });
-        let slot_of = slots.iter().enumerate().map(|(k, &di)| (di, k)).collect();
-        self.ghost = Some(GhostState { rows, values: own, slots, slot_of, buffer, std_g1, w_g1, dither });
-        self.write_ghost();
+        GhostState { rows, values: BTreeMap::new(), slots: vec![], slot_of: BTreeMap::new(), buffer, std_g1: vec![], w_g1: vec![], dither }
+    }
+    /// Gives draw `di` (with a recipe) the next slot. False: the weighted PS binds a resource outside its group 1.
+    fn add_ghost_slot(&self, g: &mut GhostState, di: usize) -> bool {
+        let (device, _, std_layout) = &self.gpu;
+        let Some(recipe) = self.draws[di].recipe.as_ref() else { return false };
+        let k = g.slots.len();
+        let at = (&g.buffer, (k * 1536) as u64);
+        let rows = &g.rows;
+        let std_bindings: Vec<Reflected> = recipe.iter().map(|(b, r)| Reflected { group: 1, binding: *b, kind: match r {
+            G1Res::Buf(..) => BindingKind::Uniform { size: 0 },
+            G1Res::View(_) => BindingKind::Texture { cube: false },
+            G1Res::Sampler(_) => BindingKind::Sampler,
+        } }).collect();
+        let s = group1_from_recipe(device, std_layout, &std_bindings, recipe, at, None, &rows.samplers, None, "roof-ghost settling draw (opaque rows)");
+        let w = group1_from_recipe(device, &rows.g1_layout, &rows.g1_bindings, recipe, at, None, &rows.samplers, None, "roof-ghost weighted draw");
+        let (Some(s), Some(w)) = (s, w) else { return false };
+        let dither = g.dither.as_ref().zip(rows.dither.as_ref()).and_then(|(st, d)| {
+            group1_from_recipe(device, &d.layouts[1], &d.fragment, recipe, at, Some(&st.bank), &rows.samplers, Some((&d.null_view, &d.zero)), "roof-ghost dither draw")
+        });
+        match (dither, g.dither.as_mut()) {
+            (Some(x), Some(st)) => st.g1.push(x),
+            // One draw the dither cannot bind withholds the window's dither row.
+            _ => g.dither = None,
+        }
+        g.std_g1.push(Arc::new(s));
+        g.w_g1.push(w);
+        g.slots.push(di);
+        g.slot_of.insert(di, k);
         true
     }
-    /// The ghost copies follow the current per-draw root 16 words (decal bit, light masks).
+    /// The ghost copies of the draws in use follow the current per-draw root 16 words (decal bit, light masks).
     pub(super) fn write_ghost(&self) {
         let Some(g) = &self.ghost else { return };
         let per = self.light_masks.as_deref().filter(|_| self.masks_bound);
-        let mut staged = Vec::with_capacity(g.slots.len() * 1536);
-        for &di in &g.slots {
-            let d = &self.draws[di];
-            let i = d.model;
-            let mut slot = compose_roots16(std::iter::once((self.facts.models[i].root16.as_slice(), per.and_then(|p| p[i]))), self.decal_bit);
-            let (fade, settle, _) = g.values.get(&d.mesh).copied().unwrap_or((1.0, 1.0, 0));
-            ghost_root16(&mut slot, fade, settle);
-            staged.extend_from_slice(&slot);
+        for run in active_runs(g.slots.iter().map(|&di| g.values.contains_key(&self.draws[di].mesh))) {
+            let mut staged = Vec::with_capacity(run.len() * 1536);
+            for &di in &g.slots[run.clone()] {
+                let d = &self.draws[di];
+                let (fade, settle, _) = g.values[&d.mesh];
+                let mut slot = compose_roots16(std::iter::once((self.facts.models[d.model].root16.as_slice(), per.and_then(|p| p[d.model]))), self.decal_bit);
+                ghost_root16(&mut slot, fade, settle);
+                staged.extend_from_slice(&slot);
+            }
+            crate::frame_upload::write(&self.gpu.1, &g.buffer, (run.start * 1536) as u64, &staged);
         }
-        self.gpu.1.write_buffer(&g.buffer, 0, &staged);
     }
     /// Draws in the layered fade pass (`fade < 1`).
     pub fn has_ghost(&self) -> bool {
@@ -421,7 +458,7 @@ impl StandardWindow {
             .enumerate()
             .filter_map(|(k, &di)| g.values.get(&self.draws[di].mesh).filter(|v| v.0 < 1.0).map(|v| (v.2, k, di)))
             .collect();
-        out.sort();
+        out.sort_unstable_by_key(|&(group, _, di)| (group, di)); // draw order, whatever order the slots were given in
         out
     }
     /// Fade rows 0x800000 and 0x1000000 in one pass (colour = the weighted targets, depth = the layer depth): per sort
@@ -519,6 +556,25 @@ impl StandardWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wall without a recipe must keep the stand-in even when no draw needs a slot; it would be invisible otherwise.
+    #[test]
+    fn a_fading_wall_without_a_recipe_keeps_the_stand_in() {
+        let draws = [(1, true), (2, false), (3, true)];
+        let need = |v: &[(usize, f32, f32)]| draws_needing_slots(draws.into_iter(), &v.iter().map(|&(m, f, s)| (m, (f, s, 0))).collect());
+        assert_eq!(need(&[(2, 0.5, 1.0)]), None);
+        assert_eq!(need(&[(1, 0.5, 1.0), (2, 0.5, 1.0)]), None);
+        assert_eq!(need(&[(3, 0.5, 1.0), (1, 1.0, 0.5)]), Some(vec![0, 2]));
+        // Settling draws are opaque: without a recipe they keep the window's shared root 16 copy.
+        assert_eq!(need(&[(2, 1.0, 0.5)]), Some(vec![]));
+    }
+
+    #[test]
+    fn neighbouring_active_slots_share_one_write() {
+        assert_eq!(active_runs([true, true, false, true, false].into_iter()), vec![0..2, 3..4]);
+        assert!(active_runs([false; 3].into_iter()).is_empty());
+    }
+
     #[test]
     fn ghost_words_sit_at_cb2_19z_and_21z() {
         assert_eq!(FADE_AT, 312);

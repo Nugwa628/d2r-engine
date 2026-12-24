@@ -636,14 +636,20 @@ pub fn standalone_wall_occludes(wall_pos: [f32; 3], focus: [f32; 3], eye: [f32; 
     along >= -8.0 && along <= 32.0 && lateral <= 22.0
 }
 
-/// Records key: (window key, entity, world text).
-type Key = (String, String, String);
+/// One fading entity of a bound window with its fade state.
+struct Placed {
+    entity: Entity,
+    /// Its record in [`RoofFade::set`].
+    slot: usize,
+    /// fade: the wall fade (stepped for `WallTransparencyComponent` entities only).
+    wall: WallFade,
+}
 
 #[derive(Default)]
 pub struct RoofFade {
-    set: FadeSet<Key>,
-    /// Per window: its fading entities (read once from the provenance when the window is bound).
-    windows: BTreeMap<String, BTreeMap<(String, String), Entity>>,
+    set: FadeSet,
+    /// Per window: its fading entities (read once from the provenance when the window is bound), in key order.
+    windows: BTreeMap<String, Vec<Placed>>,
     /// Per window: its `ChangeVisibilityOnDataEventComponent` entities (`popGroup > 0`).
     events: BTreeMap<String, BTreeMap<(String, String), DataEventEntity>>,
     /// Per window: draw candidates for hovered `LitVersion == 1` warp doorway highlighting.
@@ -653,8 +659,6 @@ pub struct RoofFade {
     /// Triggered named data events (e.g. `TalRashaDoorCreated` when `duriel_portal.json` spawns).
     triggered_events: BTreeSet<String>,
     said: BTreeSet<String>,
-    /// fade: per `WallTransparencyComponent` entity, its wall fade.
-    wall: BTreeMap<Key, WallFade>,
     /// Last focus position seen by [`Self::frame`] for teleport discontinuity detection.
     last_focus: Option<[f32; 3]>,
     /// INSIDE visual-box targetIds active on the prior frame (used so windows streaming in while the hero is
@@ -758,11 +762,10 @@ impl RoofFade {
             }
         }
         let mut fading = 0usize;
-        for (k, entities) in &self.windows {
-            for ((entity, world), e) in entities.iter().filter(|(_, e)| e.wall_transparency) {
-                let key = (k.clone(), entity.clone(), world.clone());
-                let st = self.wall.entry(key).or_insert(WallFade::OPAQUE);
-                let tile = e.wall_cell();
+        for entities in self.windows.values_mut() {
+            for p in entities.iter_mut().filter(|p| p.entity.wall_transparency) {
+                let tile = p.entity.wall_cell();
+                let st = &mut p.wall;
                 let cell = regions.and_then(|r| {
                     if subject_regions.len() == 1 {
                         r.cell(tile, player, region)
@@ -825,22 +828,16 @@ impl RoofFade {
         // Windows bound since the last frame: their fading entities; unbound ones drop their records.
         let gone: Vec<String> = self.windows.keys().filter(|k| !models.contains_key(*k)).cloned().collect();
         for k in gone {
-            if let Some(entities) = self.windows.remove(&k) {
-                for (entity, world) in entities.keys() {
-                    self.set.remove(&(k.clone(), entity.clone(), world.clone()));
-                }
+            for p in self.windows.remove(&k).into_iter().flatten() {
+                self.set.remove(p.slot);
             }
             self.events.remove(&k);
             self.warp_draws.remove(&k);
-            self.wall.retain(|key, _| key.0 != k);
         }
         let teleport = teleport_snap_on() && self.last_focus.is_some_and(|prev| is_teleport_jump(prev, focus, dt));
         self.last_focus = Some(focus);
-        let keys: Vec<String> = models.keys().cloned().collect();
-        for k in keys {
-            if self.windows.contains_key(&k) {
-                continue;
-            }
+        let new: Vec<String> = models.keys().filter(|k| !self.windows.contains_key(*k)).cloned().collect();
+        for k in new {
             let bank_draws = rows.get(&k).and_then(|r| r["provenance"]["bankDraws"].as_array());
             let entities = bank_draws.map(|d| entities(d)).unwrap_or_default();
             let evs = bank_draws.map(|d| data_events(d)).unwrap_or_default();
@@ -856,27 +853,25 @@ impl RoofFade {
                     }
                 }
             }
-            for ((entity, world), e) in &entities {
+            if !entities.is_empty() && self.said.insert(format!("window {k}")) {
+                let n: usize = entities.values().map(|e| e.meshes.len()).sum();
+                lines.push(format!("roof window {k}: {} fading entities, {n} draws (targets {:?})", entities.len(),
+                    entities.values().map(|e| e.target.as_str()).collect::<BTreeSet<_>>()));
+            }
+            let mut placed = Vec::with_capacity(entities.len());
+            for ((entity, world), e) in entities {
                 let target = if e.target.is_empty() {
-                    standalone_target(&k, entity, world)
+                    standalone_target(&k, &entity, &world)
                 } else {
                     e.target.clone()
                 };
                 // A window streaming in while the hero is already standing inside its VisualDataBox (e.g. after
                 // teleporting across the map) starts already faded instead of popping an opaque roof over the hero.
                 let already_inside = !e.target.is_empty() && inside.contains(&e.target.as_str()) && (teleport || self.prev_inside.contains(&e.target));
-                if already_inside {
-                    self.set.place_with_fade((k.clone(), entity.clone(), world.clone()), &target, 0.);
-                } else {
-                    self.set.place((k.clone(), entity.clone(), world.clone()), &target);
-                }
+                let slot = if already_inside { self.set.place_with_fade(&target, 0.) } else { self.set.place(&target) };
+                placed.push(Placed { entity: e, slot, wall: WallFade::OPAQUE });
             }
-            if !entities.is_empty() && self.said.insert(format!("window {k}")) {
-                let n: usize = entities.values().map(|e| e.meshes.len()).sum();
-                lines.push(format!("roof window {k}: {} fading entities, {n} draws (targets {:?})", entities.len(),
-                    entities.values().map(|e| e.target.as_str()).collect::<BTreeSet<_>>()));
-            }
-            self.windows.insert(k.clone(), entities);
+            self.windows.insert(k.clone(), placed);
             self.events.insert(k.clone(), evs);
             self.warp_draws.insert(k, wdraws);
         }
@@ -891,11 +886,9 @@ impl RoofFade {
         // Standalone `WallTransparencyComponent` entities (without a `VisualDataBox`, e.g. burning hut `cott7.json`)
         // activate whenever the wall lies in front of the hero (or an auxiliary subject) along the camera sightline.
         let mut active_standalone: Vec<String> = Vec::new();
-        for (k, entities) in self.windows.iter().filter(|_| !wall2) {
-            for ((entity, world), e) in entities {
-                if e.target.is_empty() && e.wall_transparency && self.standalone_occludes_any(e.pos, focus, eye) {
-                    active_standalone.push(standalone_target(k, entity, world));
-                }
+        for Placed { entity: e, slot, .. } in self.windows.values().filter(|_| !wall2).flatten() {
+            if e.target.is_empty() && e.wall_transparency && self.standalone_occludes_any(e.pos, focus, eye) {
+                active_standalone.extend(self.set.target_id(*slot).map(str::to_owned));
             }
         }
         let mut all_inside: Vec<&str> = Vec::with_capacity(inside.len() + active_standalone.len());
@@ -975,13 +968,13 @@ impl RoofFade {
             // `mesh -> (CB2[19].z fade, CB2[21].z settle, sort group = the entity)`.
             let ghost = ghost_on() && transparent_pass && models.get(k).is_some_and(|m| m.ghost_ready());
             let mut ghost_values: BTreeMap<usize, (f32, f32, u32)> = BTreeMap::new();
-            for (gid, ((entity, world), e)) in entities.iter().enumerate() {
-                let key = (k.clone(), entity.clone(), world.clone());
-                let settle = if wall2 && e.target.is_empty() { 1. } else { self.set.get(&key).map_or(1., |r| r.ao_weight()) };
-                let box_fade = if wall2 && e.target.is_empty() { 1. } else { self.set.get(&key).map_or(1., |r| r.instance_fade()) };
+            for (gid, Placed { entity: e, slot, wall }) in entities.iter().enumerate() {
+                let record = self.set.get(*slot).filter(|_| !(wall2 && e.target.is_empty()));
+                let settle = record.map_or(1., |r| r.ao_weight());
+                let box_fade = record.map_or(1., |r| r.instance_fade());
                 // fade: a wall entity's alpha is its Wall2 value; with a FadeTarget too, the lower of the two
                 // writers of the shared fade channel (HYPOTHESIS: the original's write order is UNRESOLVED).
-                let wall_fade = if wall2 && e.wall_transparency { self.wall.get(&key).map_or(1., |v| v.value) } else { 1. };
+                let wall_fade = if wall2 && e.wall_transparency { wall.value } else { 1. };
                 let fade = box_fade.min(wall_fade);
                 if let Some(alpha) = fading_colour(e, fade, wall2, transparent_pass) {
                     hidden.extend(e.meshes.iter().copied());
@@ -1071,6 +1064,13 @@ impl RoofFade {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn placed(entities: BTreeMap<(String, String), Entity>) -> Vec<Placed> {
+        entities.into_values().map(|entity| Placed { entity, slot: usize::MAX, wall: WallFade::OPAQUE }).collect()
+    }
+    fn walls(rf: &RoofFade) -> Vec<WallFade> {
+        rf.windows.values().flatten().filter(|p| p.entity.wall_transparency).map(|p| p.wall).collect()
+    }
 
     /// The draws of one placed fading entity group together; other draws are not records.
     #[test]
@@ -1188,20 +1188,20 @@ mod tests {
         assert_eq!(e[&("wall_a".to_owned(), w(1., 0.).to_string())].wall_cell(), [103, 206]);
         assert_eq!(e[&("wall_b".to_owned(), w(1045., 2065.).to_string())].wall_cell(), [104, 206]);
         let mut rf = RoofFade::default();
-        rf.windows.insert("w0".to_owned(), e);
-        let below = |rf: &RoofFade| rf.wall.values().filter(|v| v.value < 1.).count();
+        rf.windows.insert("w0".to_owned(), placed(e));
+        let below = |rf: &RoofFade| walls(rf).iter().filter(|v| v.value < 1.).count();
         // In front of the chamber (outside, south): nothing fades however close the hero stands.
         rf.step_walls(Some(&regions), [1045., 0., 2075.], 1.);
         assert_eq!(below(&rf), 0, "standing in front of a wall keeps every piece opaque");
         // Inside the chamber: all three pieces of the south wall fade together over 0.5 s to transparentWallAlpha.
         rf.step_walls(Some(&regions), [1045., 0., 2045.], 0.25);
         assert_eq!(below(&rf), 3, "the whole wall fades, not single elements");
-        assert!(rf.wall.values().all(|v| (v.value - 0.75).abs() < 1e-4 && v.target == 0.5));
+        assert!(walls(&rf).iter().all(|v| (v.value - 0.75).abs() < 1e-4 && v.target == 0.5));
         rf.step_walls(Some(&regions), [1045., 0., 2045.], 1.);
-        assert!(rf.wall.values().all(|v| (v.value - 0.5).abs() < 1e-6));
+        assert!(walls(&rf).iter().all(|v| (v.value - 0.5).abs() < 1e-6));
         // Leaving again: back to 1 over 0.5 s.
         rf.step_walls(Some(&regions), [1045., 0., 2075.], 0.25);
-        assert!(rf.wall.values().all(|v| v.target == 1. && (v.value - 0.75).abs() < 1e-4));
+        assert!(walls(&rf).iter().all(|v| v.target == 1. && (v.value - 0.75).abs() < 1e-4));
         rf.step_walls(Some(&regions), [1045., 0., 2075.], 1.);
         assert_eq!(below(&rf), 0);
         // Leaving the 20x20 occlusion window while faded also restores opacity instead of staying stuck faded.
@@ -1210,7 +1210,7 @@ mod tests {
         rf.step_walls(Some(&regions), [1045., 0., 1955.], 1.);
         assert_eq!(below(&rf), 0, "walls outside the 20x20 window return to opaque");
         // The roof (no WallTransparency) has no Wall2 state.
-        assert_eq!(rf.wall.len(), 3);
+        assert_eq!(walls(&rf).len(), 3);
     }
 
     #[test]
@@ -1322,30 +1322,29 @@ mod tests {
     #[test]
     fn roof_walk_enter_and_exit_fade_smoothly_and_settle() {
         let mut rf = RoofFade::default();
-        let key = ("w0".to_owned(), "roof01".to_owned(), "world0".to_owned());
-        rf.set.place(key.clone(), "1870059252");
+        let roof = rf.set.place("1870059252");
         let rows = BTreeMap::new();
         let mut models = BTreeMap::new();
         let mut alpha = BTreeMap::new();
         let mut casters = BTreeMap::new();
         // Start outside at [100, 0, 100].
         rf.frame(&rows, &[], [100., 0., 100.], [150., 60., 150.], 0.016, &mut models, &mut alpha, &mut casters);
-        assert_eq!(rf.set.get(&key).unwrap().instance_fade(), 1.0);
+        assert_eq!(rf.set.get(roof).unwrap().instance_fade(), 1.0);
         // Walk slowly under the roof (2 HD step in 0.1 s = 20 HD/s -> smooth 0.5 s ramp, NOT teleport).
         rf.frame(&rows, &["1870059252"], [102., 0., 100.], [152., 60., 150.], 0.1, &mut models, &mut alpha, &mut casters);
-        assert!((rf.set.get(&key).unwrap().instance_fade() - 0.8).abs() < 1e-4);
+        assert!((rf.set.get(roof).unwrap().instance_fade() - 0.8).abs() < 1e-4);
         rf.frame(&rows, &["1870059252"], [104., 0., 100.], [154., 60., 150.], 0.15, &mut models, &mut alpha, &mut casters);
-        assert!((rf.set.get(&key).unwrap().instance_fade() - 0.5).abs() < 1e-4);
+        assert!((rf.set.get(roof).unwrap().instance_fade() - 0.5).abs() < 1e-4);
         rf.frame(&rows, &["1870059252"], [106., 0., 100.], [156., 60., 150.], 0.25, &mut models, &mut alpha, &mut casters);
-        assert_eq!(rf.set.get(&key).unwrap().instance_fade(), 0.0);
+        assert_eq!(rf.set.get(roof).unwrap().instance_fade(), 0.0);
         // Walk back outside: smoothly restores over 0.5 s and runs the 0.4 s AO settle ramp.
         rf.frame(&rows, &[], [108., 0., 100.], [158., 60., 150.], 0.25, &mut models, &mut alpha, &mut casters);
-        assert!((rf.set.get(&key).unwrap().instance_fade() - 0.5).abs() < 1e-4);
+        assert!((rf.set.get(roof).unwrap().instance_fade() - 0.5).abs() < 1e-4);
         rf.frame(&rows, &[], [110., 0., 100.], [160., 60., 150.], 0.25, &mut models, &mut alpha, &mut casters);
-        assert_eq!(rf.set.get(&key).unwrap().instance_fade(), 1.0);
-        assert!(rf.set.get(&key).unwrap().ao_weight() < 1.0, "AO settle starts upon returning to opaque");
+        assert_eq!(rf.set.get(roof).unwrap().instance_fade(), 1.0);
+        assert!(rf.set.get(roof).unwrap().ao_weight() < 1.0, "AO settle starts upon returning to opaque");
         rf.frame(&rows, &[], [112., 0., 100.], [162., 60., 150.], 0.4, &mut models, &mut alpha, &mut casters);
-        assert_eq!(rf.set.get(&key).unwrap().ao_weight(), 1.0);
+        assert_eq!(rf.set.get(roof).unwrap().ao_weight(), 1.0);
     }
 
     #[test]
@@ -1356,28 +1355,25 @@ mod tests {
         assert!(is_teleport_jump([0., 0., 0.], [15.0, 0., 0.], 0.0), "zero-dt teleport jump");
 
         let mut rf = RoofFade::default();
-        let roof_a = ("w0".to_owned(), "roof_a".to_owned(), "world_a".to_owned());
-        let roof_b = ("w1".to_owned(), "roof_b".to_owned(), "world_b".to_owned());
-        rf.set.place(roof_a.clone(), "891859145");
-        rf.set.place(roof_b.clone(), "124612289");
+        let (roof_a, roof_b) = (rf.set.place("891859145"), rf.set.place("124612289"));
         let rows = BTreeMap::new();
         let mut models = BTreeMap::new();
         let mut alpha = BTreeMap::new();
         let mut casters = BTreeMap::new();
         // Hero starts outside in town.
         rf.frame(&rows, &[], [100., 0., 100.], [150., 60., 150.], 0.016, &mut models, &mut alpha, &mut casters);
-        assert_eq!(rf.set.get(&roof_a).unwrap().instance_fade(), 1.0);
+        assert_eq!(rf.set.get(roof_a).unwrap().instance_fade(), 1.0);
         // Teleport directly inside roof_a (even with dt = 0.0): roof immediately clears to 0.0.
         rf.frame(&rows, &["891859145"], [160., 0., 140.], [210., 60., 190.], 0.0, &mut models, &mut alpha, &mut casters);
-        assert_eq!(rf.set.get(&roof_a).unwrap().instance_fade(), 0.0, "teleported-into roof must not block hero");
-        assert_eq!(rf.set.get(&roof_b).unwrap().instance_fade(), 1.0, "unrelated roof stays opaque");
+        assert_eq!(rf.set.get(roof_a).unwrap().instance_fade(), 0.0, "teleported-into roof must not block hero");
+        assert_eq!(rf.set.get(roof_b).unwrap().instance_fade(), 1.0, "unrelated roof stays opaque");
         // Teleport directly from roof_a into roof_b: roof_a restores cleanly while roof_b clears immediately.
         rf.frame(&rows, &["124612289"], [320., 12., 260.], [370., 72., 310.], 0.016, &mut models, &mut alpha, &mut casters);
-        assert_eq!(rf.set.get(&roof_a).unwrap().instance_fade(), 1.0, "vacated roof restores cleanly");
-        assert_eq!(rf.set.get(&roof_b).unwrap().instance_fade(), 0.0, "destination roof clears immediately");
+        assert_eq!(rf.set.get(roof_a).unwrap().instance_fade(), 1.0, "vacated roof restores cleanly");
+        assert_eq!(rf.set.get(roof_b).unwrap().instance_fade(), 0.0, "destination roof clears immediately");
         // Walk back outside from roof_b: smoothly restores over 0.5 s.
         rf.frame(&rows, &[], [321., 12., 261.], [371., 72., 311.], 0.25, &mut models, &mut alpha, &mut casters);
-        assert!((rf.set.get(&roof_b).unwrap().instance_fade() - 0.5).abs() < 1e-4);
+        assert!((rf.set.get(roof_b).unwrap().instance_fade() - 0.5).abs() < 1e-4);
     }
 
     #[test]
@@ -1390,9 +1386,10 @@ mod tests {
             json!({"entity": "east_wall", "world": w(1065., 2045.), "wallTransparency": true}),
         ];
         let mut rf = RoofFade::default();
-        rf.windows.insert("w0".to_owned(), entities(&draws));
+        rf.windows.insert("w0".to_owned(), placed(entities(&draws)));
         let alpha_of = |rf: &RoofFade, name: &str| {
-            rf.wall.iter().find(|(k, _)| k.1 == name).map(|(_, v)| v.value).unwrap_or(1.0)
+            let at = entities(&draws).keys().position(|k| k.0 == name).unwrap();
+            rf.windows["w0"][at].wall.value
         };
         // Hero outside south of chamber: both south and east walls stay opaque.
         rf.step_walls(Some(&regions), [1045., 0., 2085.], 1.0);
