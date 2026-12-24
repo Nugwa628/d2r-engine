@@ -346,7 +346,10 @@ fn work(world: u64) {
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.lazy.bind_one(program)))
             .unwrap_or_else(|_| Err(format!("{program}: the bind panicked")));
         let out = match r {
-            Ok((effect, native)) => Ok(deliver(world, &job.lazy, program, effect, native)),
+            Ok((effect, native)) => {
+                super::super::cast_decals::read_textures_ahead(program, &native);
+                Ok(deliver(world, &job.lazy, program, effect, native))
+            }
             Err(e) => {
                 let mut g = owner();
                 if g.world == world {

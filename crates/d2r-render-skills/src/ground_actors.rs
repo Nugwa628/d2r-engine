@@ -126,10 +126,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// hitch-prewarm: `D2R_GROUND_AHEAD=1` loads kinds on a worker (module notes). Default to the frame
-/// thread, as before.
+/// Kinds load on a worker (module notes); `D2R_GROUND_AHEAD=0` loads them on the frame thread.
 pub fn ground_ahead_on() -> bool {
-    std::env::var("D2R_GROUND_AHEAD").is_ok_and(|v| v.trim() == "1")
+    std::env::var("D2R_GROUND_AHEAD").map_or(true, |v| v.trim() != "0")
 }
 
 /// hitch-prewarm: makes the asset source of a ground item kind worker.

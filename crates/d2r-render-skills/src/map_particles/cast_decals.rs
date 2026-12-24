@@ -113,6 +113,23 @@ fn renderers_of(key: &str, effect: &NativeEffect) -> Option<Arc<Vec<pd::DecalRen
         .clone()
 }
 
+/// Reads the decal textures of a just bound program on a worker, so its first decal finds them in the file cache.
+pub(super) fn read_textures_ahead(key: &str, effect: &NativeEffect) {
+    let Some(renderers) = renderers_of(key, effect) else { return };
+    let mut textures = d2r_particles::decal_slots::DecalTextures::new();
+    let _ = pd::bind_slots(&renderers, &mut textures);
+    let spawned = crate::host_jobs::Builder::new().name("decal textures ahead".into()).spawn(move || {
+        for (_, _, path) in &textures.requested {
+            if let (Some(game), Some(rel)) = (d2r_assets::gamefiles::active(), d2r_assets::gamefiles::normal(path)) {
+                let _ = game.read_io(&rel);
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        eprintln!("906 cast decal {key}: textures not read ahead ({e})");
+    }
+}
+
 /// Whether a routed cast still has a live decal sample (keeps the cast shown after its drawn records end).
 pub fn live(key: &str, effect: &NativeEffect, inst: &EffectInstance) -> bool {
     renderers_of(key, effect).is_some_and(|r| !pd::decal_samples(inst, &effect.plans, &r).is_empty())
