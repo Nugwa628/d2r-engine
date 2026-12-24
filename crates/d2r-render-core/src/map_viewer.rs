@@ -358,6 +358,23 @@ pub fn window_in_frustum(b: &[f32; 4], view: &M4, projection: &M4) -> bool {
     let planes: [&dyn Fn(&[f32; 4]) -> bool; 5] = [&|q| q[0] < -q[3], &|q| q[0] > q[3], &|q| q[1] < -q[3], &|q| q[1] > q[3], &|q| q[2] < 0.];
     !planes.iter().any(|out| c.iter().all(|q| out(q)))
 }
+/// Conservative AABB-vs-clip-frustum test (all eight corners outside one plane culls; non-finite stays visible).
+pub fn box_in_clip(b: &[[f32; 3]; 2], clip: &M4) -> bool {
+    let mut out = [true; 6];
+    for i in 0..8 {
+        let p = [b[i & 1][0], b[(i >> 1) & 1][1], b[(i >> 2) & 1][2]];
+        let c = transform([p[0], p[1], p[2], 1.], clip);
+        if !c.iter().all(|v| v.is_finite()) {
+            return true;
+        }
+        let w = c[3];
+        let tests = [c[0] >= -w, c[0] <= w, c[1] >= -w, c[1] <= w, c[2] >= 0., c[2] <= w];
+        for (o, t) in out.iter_mut().zip(tests) {
+            *o &= !t;
+        }
+    }
+    !out.iter().any(|o| *o)
+}
 pub fn hit(b: &[f32; 4], f: &[f32; 4]) -> bool {
     b[0] < f[2] && b[2] > f[0] && b[1] < f[3] && b[3] > f[1]
 }

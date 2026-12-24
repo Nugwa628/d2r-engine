@@ -11,6 +11,7 @@ use crate::map_foliage::{
     FRAME_ROOT_BYTES, ROOT_BYTES, SETTER_ROOTS,
 };
 use crate::map_bind_input_foliage::FoliageBindInput;
+use crate::map_foliage_cells as cells;
 use crate::map_streaming_gpu::UploadedWindow;
 use d2r_map::renderer_prep::PreparedToken;
 use d2r_shader_iridia::resource_contract::{CallerContract, RegisterClass, ResourceContractKind as K};
@@ -621,6 +622,16 @@ impl RootLayout {
     }
 }
 
+/// Neighbouring draws of a window, pre-recorded per camera pass (`map_foliage_cells`).
+struct Cell {
+    bounds: cells::SwayBox,
+    draws: usize,
+    oit: wgpu::RenderBundle,
+    /// Extra pass `i` (bush key 4 / key 1): (bundle, draws); None: no draw of the cell has it. Empty with
+    /// `D2R_FOLIAGE_BUNDLES=0` (direct recording).
+    extra: Vec<Option<(wgpu::RenderBundle, usize)>>,
+}
+
 pub struct FoliageWindowGpu {
     /// bank_template P3: the payload-free check of the window (the candidate, its draw byte
     /// views and textures are dropped after bind; the bytes live only on the GPU).
@@ -643,11 +654,12 @@ pub struct FoliageWindowGpu {
     /// Some draw binds PS t39 to the shadow array, so this
     /// window's PS b10 may carry the receiver rows.
     pub receives_shadow: bool,
-    /// 900: the window's draws pre-recorded once (see [`Self::build_bundle`]).
-    bundle: Option<wgpu::RenderBundle>,
-    /// Extra pass `i` (bush key 4 / key 1) pre-recorded once (bundle, draws);
-    /// None: switch off or not recordable (the direct recording then runs and reports).
-    extra_bundles: Vec<Option<(wgpu::RenderBundle, usize)>>,
+    /// The bounds and draws of every cell, taken by [`Self::build_bundles`].
+    cell_draws: Vec<(cells::SwayBox, Vec<usize>)>,
+    /// 900: the window's draws pre-recorded once (see [`Self::build_bundles`]).
+    cells: Vec<Cell>,
+    /// The view and wind of the last [`Self::write_grouped_frame`] (None: every cell is drawn).
+    view: Option<cells::FrameView>,
     /// The admitted caster draws pre-recorded once per view ring slot, after the gate.
     caster_bundles: Option<([wgpu::RenderBundle; CASTER_SLOTS], usize)>,
     /// 900c: the upload lease of the bound buffer ranges and textures (arena ranges
@@ -1179,8 +1191,9 @@ impl FoliageWindowGpu {
             zero_bound: zero_bound.into_iter().collect(),
             never_samplers: never_samplers.into_iter().collect(),
             receives_shadow,
-            bundle: None,
-            extra_bundles: vec![],
+            cell_draws: cells::cells(candidate.draws())?,
+            cells: vec![],
+            view: None,
             caster_bundles: None,
             _lease: input.source.clone(),
             draw0_resources: {
@@ -1222,7 +1235,7 @@ impl FoliageWindowGpu {
         if faces.is_empty() {
             return Ok(());
         }
-        if self.bundle.is_some() || self.draws.len() != faces.len() {
+        if !self.cells.is_empty() || self.draws.len() != faces.len() {
             return Err("region foliage requires one face per draw before bundle recording".into());
         }
         for (draw, &face) in self.draws.iter_mut().zip(faces) {
@@ -1231,30 +1244,43 @@ impl FoliageWindowGpu {
         Ok(())
     }
 
-    /// 900 (CPU frame pacing): records this window's draws once into a render
-    /// bundle for the OIT pass: the same pipeline, bind groups, buffers, draw
-    /// arguments and draw order as [`Self::record`] (every binding of a Foliage
-    /// draw is static; per-frame data reaches the GPU through the window's
-    /// frame-roots buffer). Executing it replaces per-frame re-validation of
-    /// every draw in `CommandEncoder::finish`. The bundle targets the
-    /// [`begin_oit_pass`] attachments: two Rgba16Float targets, read-only D32.
+    /// 900 (CPU frame pacing): records this window's draws once into render bundles, one per cell and camera pass:
+    /// the same pipelines, bind groups, buffers and draw arguments as the direct recording, in draw order within a
+    /// cell (every binding of a Foliage draw is static; per-frame data reaches the GPU through the window's
+    /// frame-roots buffer). Executing them replaces per-frame re-validation of every draw in
+    /// `CommandEncoder::finish`.
+    pub fn build_bundles(&mut self, device: &wgpu::Device, pipeline: &FoliagePipeline) -> Result<()> {
+        // The extra passes are attached before any window binds.
+        let passes = if bundles_on() {
+            [false, true].iter().filter_map(|k| pipeline.for_draw(*k).ok()).map(|p| p.extra().len()).max().unwrap_or(0)
+        } else {
+            0
+        };
+        self.cells = std::mem::take(&mut self.cell_draws)
+            .into_iter()
+            .map(|(bounds, members)| {
+                let oit = self.build_oit(device, pipeline, &members)?;
+                let extra = (0..passes).map(|i| self.build_extra(device, pipeline, i, &members)).collect::<Result<_>>()?;
+                Ok(Cell { bounds, draws: members.len(), oit, extra })
+            })
+            .collect::<Result<_>>()?;
+        Ok(())
+    }
+    /// The weighted draws `members` for the [`begin_oit_pass`] attachments: two Rgba16Float targets, read-only D32.
     ///
     /// foliage20 1124: the raw20 pipeline is set at the first stride-20 draw.
-    pub fn build_bundle(&mut self, device: &wgpu::Device, pipeline: &FoliagePipeline) -> Result<()> {
-        for d in &self.draws {
-            pipeline.for_draw(d.foliage20)?;
-        }
+    fn build_oit(&self, device: &wgpu::Device, pipeline: &FoliagePipeline, members: &[usize]) -> Result<wgpu::RenderBundle> {
         let state = f::pipeline_state();
         let formats = state.targets.clone().map(|t| Some(t.format));
         let mut e = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
-            label: Some("900 foliage window OIT draws (bundle)"),
+            label: Some("900 foliage OIT draws (bundle)"),
             color_formats: &formats,
             depth_stencil: Some(wgpu::RenderBundleDepthStencil { format: state.depth.format, depth_read_only: true, stencil_read_only: true }),
             sample_count: 1,
             multiview: None,
         });
         let mut kind = None;
-        for d in &self.draws {
+        for d in members.iter().map(|&i| &self.draws[i]) {
             if kind != Some((d.foliage20, d.face)) {
                 let p = pipeline.for_draw(d.foliage20)?;
                 e.set_pipeline(region_pipeline(&p.pipeline, p.region.as_ref(), d.face)?);
@@ -1267,19 +1293,13 @@ impl FoliageWindowGpu {
             e.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
             e.draw_indexed(0..d.index_count, 0, 0..1);
         }
-        self.bundle = Some(e.finish(&wgpu::RenderBundleDescriptor { label: Some("900 foliage window OIT draws (bundle)") }));
-        // The extra passes (attached before any window binds) recorded once as well.
-        if bundles_on() {
-            let passes = [false, true].iter().filter_map(|k| pipeline.for_draw(*k).ok()).map(|p| p.extra().len()).max().unwrap_or(0);
-            self.extra_bundles = (0..passes).map(|i| self.build_extra(device, pipeline, i).ok().flatten()).collect();
-        }
-        Ok(())
+        Ok(e.finish(&wgpu::RenderBundleDescriptor { label: Some("900 foliage OIT draws (bundle)") }))
     }
     /// [`Self::record_extra`] recorded into a render bundle: the same draws, order,
     /// pipelines, bind groups and buffers, for the Standard props pass attachments (HDR o0 + normal o1
     /// Rgba16Float, scene depth written, stencil untouched; as `map_standard::standard_bundle_encoder`).
-    /// Ok(None): no draw has the pass. Errors leave the direct recording (which reports them).
-    fn build_extra(&self, device: &wgpu::Device, pipeline: &FoliagePipeline, index: usize) -> Result<Option<(wgpu::RenderBundle, usize)>> {
+    /// Ok(None): no draw of `members` has the pass.
+    fn build_extra(&self, device: &wgpu::Device, pipeline: &FoliagePipeline, index: usize, members: &[usize]) -> Result<Option<(wgpu::RenderBundle, usize)>> {
         let mut e = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
             label: Some("draws foliage extra pass (bundle)"),
             color_formats: &crate::formats::opaque_formats().map(Some),
@@ -1289,7 +1309,7 @@ impl FoliageWindowGpu {
         });
         let mut bound = None;
         let mut n = 0;
-        for d in &self.draws {
+        for d in members.iter().map(|&i| &self.draws[i]) {
             let kp = pipeline.for_draw(d.foliage20)?;
             let Some(x) = kp.extra().get(index) else { continue };
             let groups = if x.shares_groups { &d.groups } else { d.extra.get(index).ok_or("draws: extra pass groups missing")? };
@@ -1357,11 +1377,10 @@ impl FoliageWindowGpu {
             }
         }
     }
-    /// The pre-recorded draws, when [`Self::build_bundle`] ran. Checks the
-    /// source association first (as [`Self::record`]).
-    pub fn bundle(&self) -> Result<Option<&wgpu::RenderBundle>> {
-        self.token.check().map_err(err)?;
-        Ok(self.bundle.as_ref())
+    /// The cells this frame's view can see.
+    fn visible_cells(&self) -> impl Iterator<Item = &Cell> {
+        let view = self.view.filter(|_| cells::cull_on());
+        self.cells.iter().filter(move |c| view.is_none_or(|v| c.bounds.visible(&v)))
     }
     pub fn write_frame(&self, queue: &wgpu::Queue, frame: &FrameBanks) -> Result<()> {
         if !matches!(self.layout, RootLayout::PerDraw) {
@@ -1378,21 +1397,24 @@ impl FoliageWindowGpu {
         Ok(())
     }
     /// Grouped layout: this frame's group roots (group-major, `SETTER_ROOTS[1..]` order).
-    pub fn write_grouped_frame(&self, queue: &wgpu::Queue, group_roots: &[u8]) -> Result<()> {
+    /// The camera passes are culled with the view and the wind of these bytes.
+    pub fn write_grouped_frame(&mut self, queue: &wgpu::Queue, group_roots: &[u8]) -> Result<()> {
         let RootLayout::Grouped { groups, .. } = &self.layout else { return Err("grouped frame needs the grouped root layout".into()) };
         if group_roots.len() as u64 != *groups as u64 * (SETTER_ROOTS.len() as u64 - 1) * ROOT_BYTES {
             return Err("grouped frame root bytes".into());
         }
         crate::frame_upload::write(queue, &self.frame_roots, self.draws.len() as u64 * ROOT_BYTES, group_roots);
+        self.view = cells::FrameView::of_group_roots(group_roots);
         Ok(())
     }
     /// Records every Foliage23 draw into an OIT pass begun with
-    /// [`begin_oit_pass`]. Returns the number of recorded draws.
+    /// [`begin_oit_pass`], without the cells out of view. Returns the number of recorded draws.
     pub fn record(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &FoliagePipeline) -> Result<usize> {
         self.token.check().map_err(err)?;
-        if let Some(b) = &self.bundle {
-            pass.execute_bundles(std::iter::once(b));
-            return Ok(self.draws.len());
+        if !self.cells.is_empty() {
+            let mut n = 0;
+            pass.execute_bundles(self.visible_cells().inspect(|c| n += c.draws).map(|c| &c.oit));
+            return Ok(n);
         }
         for d in &self.draws {
             pipeline.for_draw(d.foliage20)?;
@@ -1417,12 +1439,13 @@ impl FoliageWindowGpu {
         self.draws.len()
     }
     /// Records extra pass `index` of every draw whose kind has it, into a pass with
-    /// that pass's attachments (`map_foliage_opaque`). Returns recorded draws.
+    /// that pass's attachments (`map_foliage_opaque`), without the cells out of view. Returns recorded draws.
     pub fn record_extra(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &FoliagePipeline, index: usize) -> Result<usize> {
         self.token.check().map_err(err)?;
-        if let Some(Some((b, n))) = self.extra_bundles.get(index) {
-            pass.execute_bundles(std::iter::once(b));
-            return Ok(*n);
+        if self.cells.first().is_some_and(|c| index < c.extra.len()) {
+            let mut n = 0;
+            pass.execute_bundles(self.visible_cells().filter_map(|c| c.extra[index].as_ref()).inspect(|(_, k)| n += k).map(|(b, _)| b));
+            return Ok(n);
         }
         let mut bound = None;
         let mut n = 0;
@@ -1471,7 +1494,8 @@ impl FoliageWindowGpu {
     }
     /// light1124: records the admitted caster draws into a shadow slice pass (view ring slot
     /// `slot`, as `CasterWindow::record`). Returns recorded draws. The pass pipeline state is
-    /// left on the last variant: the caller binds its own pipeline again.
+    /// left on the last variant: the caller binds its own pipeline again. Never culled: the light's view is not the
+    /// camera's, and a plant out of view can cast into it.
     pub fn record_casters(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &FoliagePipeline, slot: u32) -> Result<usize> {
         if let Some((b, n)) = &self.caster_bundles {
             self.token.check().map_err(err)?;

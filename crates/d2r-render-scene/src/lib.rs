@@ -24,6 +24,9 @@ pub mod map_particle_decals;
 pub mod map_reflections;
 #[cfg(feature = "map-foliage")]
 pub mod map_foliage;
+/// Cells of a foliage window and the wind bound they are culled with.
+#[cfg(feature = "map-foliage")]
+pub mod map_foliage_cells;
 #[cfg(feature = "map-foliage")]
 pub mod map_foliage_gpu;
 // Original foliage key-4 prepass + key-1 opaque pass (switches build with map-foliage).

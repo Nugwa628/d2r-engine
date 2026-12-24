@@ -717,7 +717,7 @@ impl FoliageWindow {
         // 900: every draw binding is static (frame roots, unit-light roots and the
         // shared light buffers are rewritten in place), so the window's draws are recorded once.
         gpu.set_region_faces(faces).map_err(bad)?;
-        gpu.build_bundle(device, &shared.pipeline).map_err(bad)?;
+        gpu.build_bundles(device, &shared.pipeline).map_err(bad)?;
         gpu.write_grouped_root0(queue, &roots.root0_bytes()).map_err(bad)?;
         Ok(Self { draws: gpu.draw_count(), groups: roots.group_count(), gpu, roots, last_ordinal: 0, receiver: None })
     }

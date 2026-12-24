@@ -2568,23 +2568,7 @@ fn build_chunks(device: &wgpu::Device, pipe: &CasterPipeline, draws: &[CasterDra
         })
         .collect()
 }
-/// Conservative AABB-vs-clip-frustum test (all eight corners outside one plane culls; non-finite stays visible).
-pub fn box_in_clip(b: &[[f32; 3]; 2], clip: &M4) -> bool {
-    let mut out = [true; 6];
-    for i in 0..8 {
-        let p = [b[i & 1][0], b[(i >> 1) & 1][1], b[(i >> 2) & 1][2]];
-        let c = transform(p, clip);
-        if !c.iter().all(|v| v.is_finite()) {
-            return true;
-        }
-        let w = c[3];
-        let tests = [c[0] >= -w, c[0] <= w, c[1] >= -w, c[1] <= w, c[2] >= 0., c[2] <= w];
-        for (o, t) in out.iter_mut().zip(tests) {
-            *o &= !t;
-        }
-    }
-    !out.iter().any(|o| *o)
-}
+pub use crate::map_viewer::box_in_clip;
 
 /// Exact copy of the 878 terrain bind group layout entries (TerrainPipeline::new;
 /// proposed 878 hook: expose them). Groups built from equal entries are compatible,
