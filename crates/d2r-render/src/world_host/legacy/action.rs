@@ -11,6 +11,7 @@
 //! - **Sequences** (`anim` SQ) play the rows of [`sequence_frames`]. D2R's own sequences (24 Cleave, 25 Mirrored
 //!   Blades) are not in the classic tables, and some rows need a COF the held weapon lacks: the skill then plays its
 //!   `seqtrans` mode, or, when that is SQ itself, A1 for an attack-rate skill and SC for any other.
+//! - **Travel.** Whirlwind repeats its rows, and Charge its running rows, until the hero arrives.
 
 use super::LegacyHeroMode as M;
 use crate::attack::{cast_rate_pct, cof, ModeTables, ATTACK};
@@ -38,6 +39,8 @@ pub struct LegacyAction {
     /// The row a held channel (skills.txt `repeat` 1) waits on: `seqinput`.
     hold_row: Option<u32>,
     travels: bool,
+    /// The first rows, which repeat while the hero is still on the way.
+    travel_rows: Option<u32>,
 }
 
 impl LegacyAction {
@@ -78,7 +81,13 @@ impl LegacyAction {
                 let speed = trans_mode.and_then(|m| speed_of(m, family)).map_or(BASE_SPEED, |r| r.speed);
                 let rate = trans_mode.map_or(if uses_attack_rate { Rate::Attack } else { Rate::Base }, |m| mode_rate(m, uses_attack_rate));
                 let hold_row = tables.seq_hold.get(&skill).copied().filter(|&row| row < rows.len() as u32);
-                return Some(Self { skill, rows, step: step(speed, rate), hold_row, travels: matches!(seqnum, 4 | 10 | 13 | 14) });
+                let travel_rows = match seqnum {
+                    4 => Some(rows.iter().take_while(|(m, _)| *m == M::Run).count() as u32),
+                    10 => Some(rows.len() as u32),
+                    _ => None,
+                };
+                let travels = matches!(seqnum, 4 | 10 | 13 | 14);
+                return Some(Self { skill, rows, step: step(speed, rate), hold_row, travels, travel_rows });
             }
             trans_mode.unwrap_or(if uses_attack_rate { M::Attack } else { M::Cast })
         } else {
@@ -97,6 +106,7 @@ impl LegacyAction {
             step: step(record.speed, mode_rate(mode, uses_attack_rate)),
             hold_row: None,
             travels: false,
+            travel_rows: None,
         })
     }
 
@@ -123,10 +133,18 @@ impl LegacyAction {
         Some(self.rows[row.min(self.rows.len() - 1)])
     }
 
+    fn row_s(&self, row: u32) -> f32 {
+        row as f32 * BASE_SPEED as f32 / self.step as f32 / CLASSIC_HZ
+    }
+
     /// The time at which a held channel waits, if this skill is one.
     pub fn hold_s(&self) -> Option<f32> {
-        self.hold_row
-            .map(|row| row as f32 * BASE_SPEED as f32 / self.step as f32 / CLASSIC_HZ)
+        self.hold_row.map(|row| self.row_s(row))
+    }
+
+    /// The length of the first part that repeats while the hero is still on the way (Charge, Whirlwind).
+    pub fn travel_s(&self) -> Option<f32> {
+        self.travel_rows.map(|rows| self.row_s(rows))
     }
 
     /// The hero moves during this action (Charge, Whirlwind, Leap, Leap Attack): movement does not end it.
