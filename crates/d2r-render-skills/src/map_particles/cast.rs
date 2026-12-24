@@ -6357,7 +6357,9 @@ pub(super) fn select(s: &mut ParticleStreamer, now: f64, view: &M4, projection: 
         }
     }
     for l in super::castapi::trap::take_monster_model_launches() {
-        let _ = super::castapi::modelmissile::launch_thrown(&l.missile, l.origin, l.dir, l.speed, l.life_s, now + f64::from(l.delay_s));
+        if !super::castapi::modelmissile::launch_thrown(&l.missile, l.origin, l.dir, l.speed, l.life_s, now + f64::from(l.delay_s)) {
+            println!("906 monster model missile {} not drawn (model missiles off or row not registered)", l.missile);
+        }
     }
     super::castapi::modelmissile::tick(now);
     for e in crate::map_monster_missile::take_ends() {

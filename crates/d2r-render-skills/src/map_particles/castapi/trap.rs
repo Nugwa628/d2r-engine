@@ -697,9 +697,7 @@ fn resolve_monster_missile(read: Read, tables: &MonsterTables, missile_name: &st
             return Some(MonsterMissileSpec::Particle(plan));
         }
         // Fallback: model-only missile (e.g. `arrow.json` -> cr_arrow*, skbowarrow*, raven1; `blowdart` -> blowgun).
-        let entity = hd_missile(&tables.missiles_json, &key.0)?;
-        let def = json_of(read, &format!("data/hd/missiles/{entity}.json")).ok()?;
-        if super::modelmissile::model_entity(&def).is_ok() {
+        if super::modelmissile::register_row(read, &key.0).is_ok() {
             let sub = if vel > 0 { classic_subtiles_per_frame(vel) } else { 0.75 };
             let speed_world_per_s = sub * 2.0 * CLASSIC_HZ;
             return Some(MonsterMissileSpec::Model { missile: key.0.clone(), speed_world_per_s, range_s: range_frames / CLASSIC_HZ });
@@ -2486,6 +2484,7 @@ mod tests {
                 MISSILES_JSON => r#"{"speedtestmodel":"m","speedtestparticle":"p","speedteststill":"m"}"#,
                 "data/hd/missiles/m.json" => r#"{"entities":[{"components":[{"type":"ModelDefinitionComponent","filename":"m.model"}]}]}"#,
                 "data/hd/missiles/p.json" => r#"{"dependencies":{"particles":[{"path":"p.particles"}]},"entities":[{"components":[{"type":"VfxDefinitionComponent","filename":"p.particles"}]}]}"#,
+                "m.model" => "",
                 _ => return Err(format!("{p} missing")),
             };
             Ok(text.as_bytes().to_vec())
@@ -2499,6 +2498,7 @@ mod tests {
         assert_eq!(speed("speedtestmodel"), ("model", 56.25));
         assert_eq!(speed("speedtestparticle"), ("particle", 56.25));
         assert_eq!(speed("speedteststill"), ("model", 37.5));
+        assert!(super::super::modelmissile::is_registered("speedtestmodel"), "the scene can draw the launched model");
     }
 
     /// druid-skills3 (user verdict 2026-12-11, Spirit of Barbs video: "it should only be one fireball"): Imp Fire
