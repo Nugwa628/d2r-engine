@@ -374,6 +374,15 @@ impl NativeEffect {
         } else {
             None
         };
+        #[cfg(feature = "map-viewer")]
+        {
+            if hammer_body112.is_some() {
+                super::model_ahead::want(crate::classfx::blessed_hammer::BODY_LOD0);
+            }
+            for body in standard_bodies.iter().flat_map(|b| &b.bodies) {
+                super::model_ahead::want(body.set);
+            }
+        }
         let selfid = selfid_rows(&effect.key);
         let pack_plans = configs
             .iter()

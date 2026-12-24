@@ -1473,13 +1473,14 @@ pub struct Scene {
     pub cast_clock: f64, // diablo avatars (bounded block): play seconds for D2R_CAST
     /// Skull head cores (original undeadmissile models, recorded 168 core streams, reused world list).
     pub skull_cores: Option<(crate::map_actor::ModelInstances, mp::skull::CoreFrames, Vec<(usize, [f32; 16])>)>,
-    /// Model missiles: shared models (reloaded when the registered row generation advances), loaded generation, reused world list.
-    pub model_missiles: (Option<crate::map_actor::ModelInstances>, Option<u64>, Vec<(usize, [f32; 16])>),
+    /// Model missiles: shared models (loaded again when registered rows bring new ones), reused world list.
+    pub model_missiles: mp::model_ahead::MissileModels,
     pub hammer_body112: Option<Result<crate::map_actor::ModelInstances, String>>,
     /// The Standard model bodies of the Druid elemental programs, one model set
-    /// per installed model (loaded on its first cast).
+    /// per installed model (loaded ahead by `models_ahead`, else on its first cast).
     pub standard_bodies: Vec<(&'static str, Result<crate::map_actor::ModelInstances, String>)>,
     vine_death_ahead: mp::standard_body::VineDeathAhead,
+    models_ahead: mp::model_ahead::SetsAhead,
     /// Dedicated PopcornStencil mask pass and terrain cutout state (lazily initialized).
     stencil_mesh: mp::stencil_mesh::StencilMeshGpu,
     /// Static object models of the plan's DS1 objects (torches, stash, waypoint, flagpoles).
@@ -2758,10 +2759,11 @@ impl Scene {
             lava,
             glass,
             world_extra,
-            model_missiles: (None, None, Vec::new()),
+            model_missiles: Default::default(),
             hammer_body112: None,
             standard_bodies: Vec::new(),
             vine_death_ahead: Default::default(),
+            models_ahead: Default::default(),
             stencil_mesh: Default::default(),
             skull_cores: if args.live_orbs && std::env::var("D2R_SKULL_CORE").map_or(true, |v| v != "off") {
                 let load = || -> Result<_, Any> {
@@ -5252,32 +5254,11 @@ impl Scene {
             }
         }
         {
-            // Model missiles: shared models reloaded once per registered row generation, one instance per flight.
-            use crate::map_particles::castapi::modelmissile as mm;
-            let (models, loaded_gen, worlds) = &mut self.model_missiles;
-            let inst = mm::worlds();
-            let rows_gen = mm::rows_generation();
-            if !inst.is_empty() && *loaded_gen != Some(rows_gen) {
-                let paths = mm::model_paths();
-                *loaded_gen = Some(rows_gen);
-                if !paths.is_empty() {
-                    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-                    let load = || -> Result<_, Any> {
-                        let mut src = d2r_assets::source::ExtractedFolder::new(self.args.root.join(".local/extracted"))?;
-                        Ok(crate::map_actor::ModelInstances::load(&mut src, &refs)?)
-                    };
-                    match load() {
-                        Ok(m) => {
-                            println!("906 monfx model missiles: {} shared models {:?}", paths.len(), paths);
-                            *models = Some(m);
-                        }
-                        Err(e) => println!("906 monfx model missiles WITHHELD ({e})"),
-                    }
-                }
-            }
+            // Model missiles: shared models loaded on a worker, one instance per flight.
+            let inst = crate::map_particles::castapi::modelmissile::worlds();
+            self.model_missiles.update(&self.args.root, &self.ahead_views, &inst);
+            let mp::model_ahead::MissileModels { models, worlds, .. } = &mut self.model_missiles;
             if let Some(m) = models.as_mut() {
-                worlds.clear();
-                worlds.extend(inst.iter().filter_map(|(p, w)| m.index(p).map(|i| (i, *w))));
                 let env = &self.env;
                 let bank = |b: &[u8]| env.bank_unit(b, f, sm::STANDARD_UNIT_LIGHT);
                 if let Err(e) = m.stage_terrain(&device, &queue, &self.standard_pipeline, &mut self.ring_m, &bank, &self.bound_models, &self.bound, worlds) {
@@ -5379,16 +5360,11 @@ impl Scene {
         // The hammer body keeps its own model set; the other Standard bodies stage below.
         let (hammer_bodies, standard_body_instances): (Vec<_>, Vec<_>) = hammer_bodies.into_iter()
             .partition(|(path, _)| *path == crate::classfx::blessed_hammer::BODY_LOD0);
+        self.models_ahead.poll(&self.args.root, &self.ahead_views);
         if let Some((path, _)) = hammer_bodies.first() && self.hammer_body112.is_none() {
-            let load = || -> Result<_, Any> {
-                let mut src = d2r_assets::source::ExtractedFolder::new(self.args.root.join(".local/extracted"))?;
-                let mut models = crate::map_actor::ModelInstances::load(&mut src, &[*path])?;
-                models.apply_material_blocks(&mut src)?;
-                Ok(models)
-            };
-            self.hammer_body112 = Some(load().map_err(|e| {
+            let loaded = self.models_ahead.take(path).unwrap_or_else(|| mp::model_ahead::load(&self.args.root, path));
+            self.hammer_body112 = Some(loaded.map(|(models, ..)| models).inspect_err(|e| {
                 println!("906 Blessed Hammer Standard body WITHHELD ({e})");
-                e.to_string()
             }));
         }
         if let Some(Ok(models)) = self.hammer_body112.as_mut() {
@@ -5414,18 +5390,15 @@ impl Scene {
         let cached = self.standard_bodies.len();
         for (path, _, _) in &standard_body_instances {
             if !self.standard_bodies.iter().any(|(p, _)| p == path) {
-                let loaded = if let Some(ready) = self.vine_death_ahead.take(path) {
+                let ahead = self.models_ahead.take(path).or_else(|| self.vine_death_ahead.take(path).map(Ok));
+                let loaded = if let Some(ready) = ahead {
                     if trace {
-                        println!("906 standard-body CPU adopt {path} variants={} frame {frame}", ready.1);
+                        println!("906 standard-body CPU adopt {path} variants={} frame {frame}", ready.as_ref().map_or(0, |r| r.1));
                     }
-                    Ok(ready)
+                    ready
                 } else {
-                    let load = || -> Result<_, Any> {
-                        let mut src = d2r_assets::source::ExtractedFolder::new(self.args.root.join(".local/extracted"))?;
-                        Ok(mp::standard_body::load_set(&mut src, path)?)
-                    };
                     let start = trace.then(Instant::now);
-                    let loaded = load();
+                    let loaded = mp::model_ahead::load(&self.args.root, path);
                     if let Some(t) = start {
                         let elapsed = ms(t.elapsed());
                         let variants = loaded.as_ref().map_or(0, |(_, n, _)| *n);
@@ -5440,10 +5413,7 @@ impl Scene {
                         println!("906 standard-body {line}");
                     }
                     models
-                }).map_err(|e| {
-                    println!("906 standard-body {path} WITHHELD ({e})");
-                    e.to_string()
-                });
+                }).inspect_err(|e| println!("906 standard-body {path} WITHHELD ({e})"));
                 if models.is_ok() {
                     println!("906 standard-body {path}: model with its own material");
                 }
@@ -6356,7 +6326,7 @@ impl Scene {
                     if let Some((cores, _, _)) = &self.skull_cores {
                         cores.record(&mut pass); // Skull cores
                     }
-                    if let Some(m) = &self.model_missiles.0 {
+                    if let Some(m) = &self.model_missiles.models {
                         m.record(&mut pass); // Model missiles
                     }
                     if let Some(Ok(m)) = &self.hammer_body112 {
@@ -8794,7 +8764,7 @@ impl Scene {
             ahead_views, health, args, env, light_sources, camp, sanctuary, emitter_anchor,
             env_objects, light_bytes, light_tiles, light_tile_scratch, light_tiles_next, light_points, light_tile_writes, connected_hero, frontend, frontend_detail, warlock_outline: _, warlock_outline_withheld: _,
             others, player_actor, hide_avatar_dead, unit_at, cast_clock, skull_cores, model_missiles, hammer_body112, standard_bodies,
-            vine_death_ahead, stencil_mesh,
+            vine_death_ahead, models_ahead, stencil_mesh,
             camp_models, camp_models_enabled, hydra_heads, diab_prisons, cows, objects, ground_items, ground_item_actors,
             weapons, water_materials, water_deferred, water_job, lava, world_extra, pipeline, ring, standard_pipeline,
             ring_m, grass_dom, uploads, limits, display, atmosphere, smaa, assao,
@@ -8827,7 +8797,7 @@ impl Scene {
             })*};
         }
         // Retire the scene token before either drop path starts tearing down workers.
-        timed!(vine_death_ahead);
+        timed!(vine_death_ahead models_ahead);
         let par_drop = std::env::var("D2R_CLOSE_PAR_DROP").map_or(true, |v| v.trim() != "0");
         if par_drop {
             // loadperf Report 73: stop/drop worker threads first, then release the 4 heaviest

@@ -2071,6 +2071,8 @@ pub mod orbpar; // Exp-orb tick and packaging on the worker pool
 pub mod skull;
 pub mod live_skull;
 pub mod standard_body;
+#[cfg(feature = "map-viewer")]
+pub mod model_ahead;
 pub mod vfx;
 mod dynamic; // Server object effect instances outside the window lifecycle (world_host::object_fx)
 #[cfg(test)]

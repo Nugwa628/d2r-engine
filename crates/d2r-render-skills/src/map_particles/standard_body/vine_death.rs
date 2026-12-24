@@ -84,6 +84,10 @@ impl Default for VineDeathAhead {
 impl VineDeathAhead {
     /// Pass this frame's live Standard set keys after split_key, before the cache-miss loop.
     pub fn request<'a>(&mut self, root: &Path, live: impl Iterator<Item = &'a str>) {
+        if matches!(self.0, State::Armed) && crate::map_particles::model_ahead::wanted(|s| vine_clip(s) == Some(DEATH)) {
+            self.0 = State::Closed; // Its effect is bound: `model_ahead` loads the set
+            return;
+        }
         self.0.request(live, |scene| {
             let extracted = root.join(".local/extracted");
             host_jobs::Builder::new()
