@@ -216,6 +216,8 @@ pub struct MonsterProjectile {
     pub aim_delta_xz: Option<[f32; 2]>,
     /// Server ids of the enemies of an allied caster, whose cast may name only a sweep point; empty for other casters.
     pub foes: Vec<u32>,
+    /// Map-plan HD ground point the server gave the caster: the start of its shots while its body is not drawn.
+    pub origin_xz: Option<[f32; 2]>,
 }
 
 /// Model missile flight queued by a connected monster ranged attack (e.g. `cr_arrow1`, `skbowarrow1`, `raven1`, `blowgun`).
@@ -717,6 +719,11 @@ fn server_pose(id: u32) -> Option<([f32; 3], Option<f32>)> {
     })
 }
 
+/// The drawn pose of a caster, else its server point at the height of its target.
+fn monster_origin(drawn: Option<([f32; 3], Option<f32>)>, server_xz: Option<[f32; 2]>, target: Option<[f32; 3]>) -> Option<([f32; 3], Option<f32>)> {
+    drawn.or_else(|| server_xz.map(|p| ([p[0], target.map_or(0.0, |t| t[1]), p[1]], None)))
+}
+
 fn monster_straight_unit(plan: &MissilePlan, origin: [f32; 3], dir: [f32; 3], delay_s: f32, label: String) -> EffectUnit {
     let range_s = (plan.range_frames / CLASSIC_HZ).max(0.12);
     EffectUnit {
@@ -754,7 +761,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
         }
     };
     for c in items {
-        let Some((origin, facing)) = server_pose(c.monster) else { continue };
+        let Some((origin, facing)) = monster_origin(server_pose(c.monster), c.origin_xz, c.target.and_then(server_pos)) else { continue };
         let aim = c
             .target
             .and_then(server_pos)
@@ -2751,6 +2758,14 @@ mod tests {
             let (at, dir) = u.motion.path(u.life_s);
             assert!(dir[2] > 0.99 && (at[2] - 20.0).abs() < 2.0, "{at:?} {dir:?}");
         }
+    }
+
+    #[test]
+    fn a_caster_without_a_drawn_body_shoots_from_its_server_point() {
+        let drawn = ([1.0, 2.0, 3.0], Some(0.5));
+        assert_eq!(monster_origin(Some(drawn), Some([9.0, 9.0]), None), Some(drawn));
+        assert_eq!(monster_origin(None, Some([7.0, 8.0]), Some([0.0, 1.5, 0.0])), Some(([7.0, 1.5, 8.0], None)));
+        assert_eq!(monster_origin(None, None, None), None);
     }
 
     #[test]
