@@ -833,6 +833,10 @@ struct WindowState{
     /// Frame-thread polls that found the window locked by the upload thread.
     blocked:AtomicU64
 }
+/// An upload error ends the world, unless the world is closing, nobody waits for the window or its source was withdrawn.
+fn record_upload_error(owner:&UploadOwner,clients:&AtomicUsize,source_live:bool,cause:impl FnOnce()->String){
+    if !owner.closed()&&clients.load(Ordering::Acquire)!=0&&source_live{owner.fail(cause());}
+}
 impl Drop for WindowState{
     fn drop(&mut self){
         self.store.live_windows.fetch_sub(1,Ordering::AcqRel);
@@ -1855,7 +1859,7 @@ impl Store{
             }
             )();
             if let Err(e)=result{
-                job.owner_epoch.fail(format!("upload window {}: {e}",job.id));
+                record_upload_error(&job.owner_epoch,&job.clients,i.token.check().is_ok(),||format!("upload window {}: {e}",job.id));
                 i.error=Some(e.to_string());
             }
         }
@@ -2038,7 +2042,7 @@ impl UploadQueue{
             self.submit_stages(state, &mut inner, &mut budget)
         })();
         if let Err(error) = result {
-            if !state.owner_epoch.closed() && state.clients.load(Ordering::Acquire) != 0 && inner.token.check().is_ok() { state.owner_epoch.fail(format!("foreground upload window {}: {error}", state.id)); }
+            record_upload_error(&state.owner_epoch, &state.clients, inner.token.check().is_ok(), || format!("foreground upload window {}: {error}", state.id));
             inner.error = Some(error.to_string());
         }
     }

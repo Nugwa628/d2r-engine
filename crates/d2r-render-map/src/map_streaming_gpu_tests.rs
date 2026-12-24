@@ -21,6 +21,22 @@ fn retained_app_ledger_survives_different_scene_caps() {
     assert!(stage.for_retained_app(Limits { windows: 0, ..smaller_world }).is_err());
 }
 
+#[test]
+fn an_upload_cut_off_by_its_closing_world_is_no_failure() {
+    let end = |close: bool, clients: usize, source_live: bool| {
+        let host = crate::host_jobs::TestScope::begin();
+        let owner = crate::host_jobs::uploads();
+        if close { host.scope().seal(); }
+        record_upload_error(&owner, &AtomicUsize::new(clients), source_live, || "upload window 7: source ticket".into());
+        host.scope().seal();
+        host.scope().uploads_after_poll()
+    };
+    assert!(end(false, 1, true).unwrap_err().contains("upload window 7"), "a real error stays fatal");
+    assert_eq!(end(true, 1, true), Ok(()), "the world is closing");
+    assert_eq!(end(false, 0, true), Ok(()), "nobody waits for the window");
+    assert_eq!(end(false, 1, false), Ok(()), "the source was withdrawn");
+}
+
 fn descriptor(format:src::TextureFormat)->src::TextureDescriptor{
     src::TextureDescriptor{
         kind:3,width:7,height:5,layers:6,mips:3,source_format:77,format,dimension:src::ResourceDimension::Texture2d,view:src::TextureView::Cube,sample_count:1,sample_quality:0,resource_flags:0,most_detailed_mip:0,first_array_slice:0,array_size:Some(6),plane_slice:0,min_lod_clamp_bits:0
