@@ -6,6 +6,7 @@
 //! passes its stdout relay settle + exit code 3), and the scene's two direct uses of the watchdog statics are the
 //! functions [`heartbeat_beat`] and [`take_hold_credit_ms`]. Domain neutral: pure CPU, std + serde_json.
 
+use crate::map_viewer::{demand_tier, Class};
 use serde_json::Value;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -129,6 +130,16 @@ pub fn idle_evictions(mut idle: Vec<(String, u64)>, occupied: usize, keep: usize
 }
 pub fn vram_window_cap(budget: u64, est: u64) -> usize {
     ((budget.saturating_sub(VRAM_BASE_RESERVE) / est.max(1)) as usize).max(VRAM_WINDOWS_MIN)
+}
+/// Whether a window of demand `tier` may start its upload with `owned` upload owners. A window in view (tier 0) is
+/// held only by `view_cap` (the ledger and the descriptor heap), every other one by the budget's `cap`.
+pub fn window_admitted(tier: u8, owned: usize, cap: usize, view_cap: usize) -> bool {
+    owned < if tier == 0 { view_cap } else { cap }
+}
+/// Whether a bound window may lose its slot to a request. One in view keeps it while `held` windows are below
+/// `view_cap`: it would be admitted again at once.
+pub fn yields_slot(class: Option<(Class, u64)>, held: usize, view_cap: usize) -> bool {
+    held >= view_cap || class.is_none_or(|(c, rank)| demand_tier(c, rank) != 0)
 }
 /// Milliseconds since process start at the last frame's streaming step (0 = not armed).
 static FRAME_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
@@ -442,6 +453,50 @@ mod idle_keep_tests {
         assert_eq!(vram_window_est(Some("0")), VRAM_WINDOW_EST);
         assert_eq!(vram_window_est(Some("junk")), VRAM_WINDOW_EST);
         assert_eq!(vram_window_cap(budget as u64, vram_window_est(Some("768"))), 17);
+    }
+
+    /// Uploads that start for `wanted` (class, rank) in demand order, with the bound windows that yield their slot.
+    fn admit(wanted: &[(Class, u64)], cap: usize, view_cap: usize) -> Vec<(Class, u64)> {
+        let mut held: Vec<(Class, u64)> = Vec::new();
+        for &c in wanted {
+            let tier = demand_tier(c.0, c.1);
+            while held.len() >= cap {
+                let names: Vec<String> = (0..held.len()).map(|i| i.to_string()).collect();
+                let bound = names.iter().zip(&held).filter(|(_, h)| yields_slot(Some(**h), held.len(), view_cap)).map(|(n, h)| (n.as_str(), Some(*h), 0));
+                let Some(i) = crate::map_viewer::room_victim(bound, c).map(|n| n.parse::<usize>().unwrap()) else { break };
+                held.remove(i);
+            }
+            if window_admitted(tier, held.len(), cap, view_cap) {
+                held.push(c);
+            }
+        }
+        held
+    }
+
+    /// The hang of a small budget: seven windows in view, a cap of four, and a world that never appeared.
+    #[test]
+    fn windows_in_view_pass_the_budget_cap() {
+        let view: Vec<_> = (0..7).map(|i| (Class::Visible, i * 200)).collect();
+        let ring: Vec<_> = (0..60).map(|i| (Class::Ring, i)).collect();
+        let far_first: Vec<_> = view.iter().rev().copied().collect();
+        for (gib, cap) in [(2.5, 4), (3., 4), (4., 8), (16., 56)] {
+            assert_eq!(vram_window_cap((gib * (1u64 << 30) as f64) as u64, VRAM_WINDOW_EST), cap, "{gib} GiB");
+            for wanted in [[&view[..], &ring].concat(), [&far_first[..], &ring].concat(), [&ring[..], &view].concat()] {
+                let held = admit(&wanted, cap, 64);
+                assert!(view.iter().all(|v| held.contains(v)), "{gib} GiB: every window in view");
+                assert_eq!(held.len(), cap.max(view.len()), "{gib} GiB: the others only up to the cap");
+            }
+        }
+    }
+
+    #[test]
+    fn the_ledger_holds_windows_in_view_too() {
+        let view: Vec<_> = (0..80).map(|i| (Class::Visible, i * 200)).collect();
+        let held = admit(&view, 4, 64);
+        assert_eq!(held, view[..64], "the nearest ones");
+        assert!(window_admitted(0, 63, 4, 64) && !window_admitted(0, 64, 4, 64));
+        assert!(!window_admitted(1, 4, 4, 64), "lookahead stays under the budget cap");
+        assert!(!window_admitted(2, 4, 4, 64), "so does an off-screen footprint corner");
     }
 
     /// L11perf (PF3): the estimate follows the planned terrain ring edge, so the game-size

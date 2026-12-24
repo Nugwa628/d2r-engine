@@ -15,7 +15,7 @@
 //! and idle evictions of the scene run as for the VRAM cap. Rendering is unchanged; a window that does not
 //! fit stays unbound (a missing window) instead of a lost device. `D2R_DESCHEAP=0` turns it off.
 //! The heap counter comes from the authored wgpu-hal edit `shader_visible_views` (DX12 only).
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::OnceLock;
 
 /// AUTHORED host limit: share of the shader-visible heap that bound windows may plan to fill.
@@ -61,35 +61,32 @@ pub fn cap_for(used: u64, total: u64, bound: usize, base: usize, fraction: f64) 
     Some(bound.saturating_add(more).min(base).max(1))
 }
 
-static BASE_CAP: AtomicUsize = AtomicUsize::new(0);
-static BASE_IDLE: AtomicUsize = AtomicUsize::new(0);
 static LAST: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5]; // used, total, bound, cap, base
 static LOWERED: AtomicU64 = AtomicU64::new(0);
 
-/// scene.rs HOOK, once per streaming frame: sets `vram_cap` (bound + pending window cap) and `idle_keep`
-/// from the heap fill. The values at the first call are the bases (the VRAM guard's cap and idle keep).
-pub fn apply(vram_cap: &mut usize, idle_keep: &mut usize, bound: usize, headroom: usize) {
+/// scene.rs HOOK, once per streaming frame: `base` (the VRAM guard's current cap) and `ledger` (the upload ledger's
+/// windows), each lowered to what the heap still holds for `bound` bound windows.
+pub fn apply(base: usize, ledger: usize, bound: usize) -> (usize, usize) {
     if !on() {
-        return;
+        return (base, ledger);
     }
-    if BASE_CAP.load(Relaxed) == 0 {
-        BASE_CAP.store((*vram_cap).max(1), Relaxed);
-        BASE_IDLE.store(*idle_keep, Relaxed);
-    }
-    let (base, base_idle) = (BASE_CAP.load(Relaxed), BASE_IDLE.load(Relaxed));
     let (used, total) = views();
-    let cap = cap_for(used, total, bound, base, fraction()).unwrap_or(base);
+    let (cap, view_cap) = caps(used, total, bound, base, ledger, fraction());
     if cap < base && LOWERED.fetch_add(1, Relaxed) == 0 {
         println!(
             "906 DESCHEAP first cap below the VRAM cap: {bound} bound windows hold {used} of {total} shader-visible descriptors; window cap {cap} (VRAM cap {base}; AUTHORED {:.0} % of the heap, new windows at {NEW_WINDOW_MARGIN} x the mean; D2R_DESCHEAP=0 off)",
             fraction() * 100.0
         );
     }
-    *vram_cap = cap;
-    *idle_keep = base_idle.min(cap.saturating_sub(headroom));
     for (a, v) in LAST.iter().zip([used, total, bound as u64, cap as u64, base as u64]) {
         a.store(v, Relaxed);
     }
+    (cap, view_cap)
+}
+
+fn caps(used: u64, total: u64, bound: usize, base: usize, ledger: usize, fraction: f64) -> (usize, usize) {
+    let view_cap = cap_for(used, total, bound, ledger, fraction).unwrap_or(ledger);
+    (view_cap.min(base), view_cap)
 }
 
 pub fn line(t: f64, used: u64, total: u64, bound: u64, cap: u64, base: u64, lowered: u64, on: bool) -> String {
@@ -127,6 +124,10 @@ mod tests {
         // No estimate yet.
         assert_eq!(cap_for(0, 1_000_000, 0, 51, BUDGET_FRACTION), None);
         assert_eq!(cap_for(5, 0, 3, 51, BUDGET_FRACTION), None);
+        // Windows in view pass the budget's cap, never the heap's.
+        assert_eq!(caps(20_000, 1_000_000, 10, 4, 64, BUDGET_FRACTION), (4, 64));
+        assert_eq!(caps(840_000, 1_000_000, 24, 51, 64, BUDGET_FRACTION), (24, 24));
+        assert_eq!(caps(0, 0, 0, 4, 64, BUDGET_FRACTION), (4, 64));
         // Test share 0.3: 12 windows at 411k already exceed it.
         assert_eq!(cap_for(411_392, 1_000_000, 12, 51, 0.3), Some(12));
         let l = line(71.0, 411_392, 1_000_000, 12, 20, 51, 3, true);

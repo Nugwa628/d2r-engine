@@ -193,7 +193,7 @@ pub fn memory_hints() -> wgpu::MemoryHints {
 // world step 2 HOOK (monster): the host limits (upload ledger, VRAM guard, idle keep), the terrain ring order and
 // the frame watchdog live in the engine (crate::world_limits, moved unchanged with their tests); same names here.
 pub use crate::world_limits::{
-    LEDGER_ENTRIES_PER_WINDOW, upload_ledger_hint, window_resource_limit, VRAM_WINDOW_EST, vram_window_est, vram_window_est_at, VRAM_BASE_RESERVE, VRAM_WINDOWS_MIN, UPLOAD_STALL_S, FRAME_HANG_S, GPU_IDLE_KEEP_WINDOWS, GPU_IDLE_KEEP_HEADROOM, gpu_idle_keep, idle_evictions, vram_window_cap, heartbeat_waiting, FRAME_HOLD_S, WatchdogHold, TERRAIN_RING_MIN, TERRAIN_RING_MAX, terrain_ring_windows, TerrainDrawOrder, terrain_draw_order, eye_of,
+    LEDGER_ENTRIES_PER_WINDOW, upload_ledger_hint, window_resource_limit, VRAM_WINDOW_EST, vram_window_est, vram_window_est_at, VRAM_BASE_RESERVE, VRAM_WINDOWS_MIN, UPLOAD_STALL_S, FRAME_HANG_S, GPU_IDLE_KEEP_WINDOWS, GPU_IDLE_KEEP_HEADROOM, gpu_idle_keep, idle_evictions, vram_window_cap, window_admitted, yields_slot, heartbeat_waiting, FRAME_HOLD_S, WatchdogHold, TERRAIN_RING_MIN, TERRAIN_RING_MAX, terrain_ring_windows, TerrainDrawOrder, terrain_draw_order, eye_of,
 };
 
 pub struct SceneArgs {
@@ -1679,9 +1679,15 @@ pub struct Scene {
     pub vram_at: u64,
     pub vram_holds: u64,
     pub vram_evictions: u64,
-    /// arrow VRAM guard: bound + pending window cap from the local budget, holds at the
-    /// cap, and the last time a window bound or nothing was pending (upload stall check).
+    /// Upload owners allowed for windows not in view: `vram_base`, lowered by the descriptor heap (descheap).
     pub vram_cap: usize,
+    /// The cap from the current local budget at `window_est` bytes per window.
+    pub vram_base: usize,
+    /// Upload owners allowed for windows in view: the upload ledger, lowered by the descriptor heap only.
+    pub view_cap: usize,
+    pub window_est: u64,
+    /// The idle keep before the cap lowers it.
+    pub idle_wish: usize,
     pub vram_cap_holds: u64,
     /// arrow B5 (c): peak DXGI local usage seen (bytes) and peak count of GPU-anchored bound
     /// windows (the anchor's VRAM cost is the A/B of D2R_GPU_ANCHOR).
@@ -1792,13 +1798,12 @@ impl Scene {
         let estimated_cap = vram_budget
             .map_or(args.gpu_windows.max(VRAM_WINDOWS_MIN), |b| vram_window_cap(b, window_est))
             .min(gpu::MAX_UPLOAD_WINDOWS);
-        // An app device retains one physical ledger. Its current scene can admit fewer windows.
-        let ledger_windows = if app.is_some() { estimated_cap } else { args.gpu_windows.min(estimated_cap) };
+        // The ledger only counts, so it always covers MAX_UPLOAD_WINDOWS: an app device keeps it for the whole session.
         let requested_limits = gpu::Limits {
             destination_bytes: args.upload_dest_mib << 20,
             staging_bytes: 256 << 20,
-            resources: window_resource_limit(ledger_windows),
-            windows: estimated_cap,
+            resources: window_resource_limit(gpu::MAX_UPLOAD_WINDOWS),
+            windows: gpu::MAX_UPLOAD_WINDOWS,
             chunk_bytes: 4 << 20,
             batch_copies: upload_batch_copies(),
             copy_estimate_ns: 150_000,
@@ -1809,8 +1814,9 @@ impl Scene {
         };
         let vram_cap = estimated_cap.min(limits.windows);
         println!(
-            "906 VRAM guard (AUTHORED host limits): local budget {} -> at most {vram_cap} GPU upload owners including retirements (requested {}, so {} rule; estimate {:.2} GiB each{}, {:.0} GiB reserve; DXGI usage guard holds non-visible uploads); upload stall exit after {UPLOAD_STALL_S} s, frame watchdog {FRAME_HANG_S} s",
+            "906 VRAM guard (AUTHORED host limits): local budget {} -> at most {vram_cap} GPU upload owners including retirements, up to {} for windows in view (requested {}, so {} rule; estimate {:.2} GiB each{}, {:.0} GiB reserve; DXGI usage guard holds non-visible uploads); upload stall exit after {UPLOAD_STALL_S} s, frame watchdog {FRAME_HANG_S} s",
             vram_budget.map_or("unavailable".to_string(), |b| format!("{:.2} GiB", b as f64 / (1u64 << 30) as f64)),
+            limits.windows,
             args.gpu_windows,
             args.gpu_windows.min(vram_cap),
             window_est as f64 / (1u64 << 30) as f64,
@@ -1823,8 +1829,9 @@ impl Scene {
             },
             VRAM_BASE_RESERVE as f64 / (1u64 << 30) as f64
         );
-        args.gpu_windows = args.gpu_windows.min(vram_cap);
-        let idle_keep = gpu_idle_keep(std::env::var("D2R_GPU_IDLE_KEEP").ok().as_deref(), vram_cap);
+        args.gpu_windows = args.gpu_windows.min(limits.windows);
+        let idle_wish = gpu_idle_keep(std::env::var("D2R_GPU_IDLE_KEEP").ok().as_deref(), limits.windows);
+        let idle_keep = idle_wish.min(vram_cap.saturating_sub(GPU_IDLE_KEEP_HEADROOM));
         println!("906 GPU idle keep (AUTHORED host limit GPU_IDLE_KEEP_WINDOWS {GPU_IDLE_KEEP_WINDOWS}, env D2R_GPU_IDLE_KEEP): idle windows stay bound up to {idle_keep} bound+pending (cap {vram_cap} minus {GPU_IDLE_KEEP_HEADROOM}); evict after {} idle frames above it", args.evict_after);
         crate::world_limits::start_frame_watchdog_checked(super::scene_hooks::frame_hang)?; // world step 5d-2 HOOK (viewer: settle the stdout relay, exit 3)
         let health = match app { Some(a) => a.health(&dev)?, None => Health::install(&dev) };
@@ -2221,7 +2228,7 @@ impl Scene {
             Some(lease) => lease.uploads(&dev, limits, scope)?,
             None => unsafe { gpu::UploadQueue::new_scoped(device.clone(), queue.clone(), 1, health.clone(), limits, scope)? },
         };
-        let uploads = Uploads::new(queue_owner.for_attached_host()?, vram_cap)?;
+        let uploads = Uploads::new(queue_owner.for_attached_host()?, limits.windows)?;
         // loadperf build 57: fill the staging ring during Scene::new off the frame thread so
         // Frame 1 never stalls waiting on `prewarm_staging` (D2R_PREWARM_ASYNC=0: Frame 1 sync).
         if prewarm_async_on() {
@@ -2844,6 +2851,10 @@ impl Scene {
             vram_holds: 0,
             vram_evictions: 0,
             vram_cap,
+            vram_base: vram_cap,
+            view_cap: limits.windows,
+            window_est,
+            idle_wish,
             vram_cap_holds: 0,
             vram_peak: 0,
             anchor_bound_peak: 0,
@@ -3695,7 +3706,9 @@ impl Scene {
         let _ = nr_mode;
         let mut r = FrameStats::default();
         self.frame_now = frame;
-        crate::descheap::apply(&mut self.vram_cap, &mut self.idle_keep, self.bound.len(), GPU_IDLE_KEEP_HEADROOM);
+        (self.vram_cap, self.view_cap) = crate::descheap::apply(self.vram_base, self.limits.windows, self.bound.len());
+        self.idle_keep = self.idle_wish.min(self.vram_cap.saturating_sub(GPU_IDLE_KEEP_HEADROOM));
+        let active_cap = self.hybrid_gpu_cap();
         let mut lap = Instant::now();
         let mut lap_c = b9::thread_cycles();
         macro_rules! mark {
@@ -3849,7 +3862,7 @@ impl Scene {
         // 80-64 lost 37 frames of upload and was begun again 117 frames later). A pending upload whose
         // window was wanted within UPLOAD_KEEP_FRAMES keeps its progress while the window count has
         // room. D2R_UPLOAD_KEEP=0: off.
-        if upload_keep_on() && self.bound.len() + self.uploads.pending_count() < self.args.gpu_windows {
+        if upload_keep_on() && self.bound.len() + self.uploads.pending_count() < active_cap {
             for (k, &at) in &self.gpu_last_wanted {
                 if at + UPLOAD_KEEP_FRAMES >= frame && !class_of.contains_key(k) && self.uploads.is_owned(k) && !self.uploads.is_resident(k) && !self.bound.contains_key(k) {
                     if let Some(p) = src.prepared.get(k) {
@@ -3871,6 +3884,9 @@ impl Scene {
                 self.vram_bar = crate::vram_tracking::query_bar_for(key);
                 self.vram = self.vram_bar.filter(|b| b.os_budget).map(|b| (b.usage, b.budget));
                 self.vram_at = frame;
+                if let Some((_, budget)) = self.vram {
+                    self.vram_base = vram_window_cap(budget, self.window_est).min(self.limits.windows);
+                }
                 self.vram_peak = self.vram_peak.max(self.vram.map_or(0, |v| v.0));
                 self.anchor_bound_peak = self.anchor_bound_peak.max(self.bound.keys().filter(|k| src.gpu_anchored(k)).count());
                 if self.vram.is_some_and(|(u, b)| u + (self.args.vram_headroom_mib << 20) > b) {
@@ -3895,7 +3911,6 @@ impl Scene {
         if self.uploads.owned_count() >= self.vram_cap {
             self.uploads.reap_retired()?;
         }
-        let active_cap = self.args.gpu_windows.min(self.vram_cap);
         // loadperf build 14 (see `prime_wait_ms`): on the first priming frame the admission below is repeated
         // while visible start windows are still in preparation. Every window begins its upload when its preparation
         // ends; the upload threads work on the admitted windows meanwhile.
@@ -3926,7 +3941,9 @@ impl Scene {
             if self.upload_first.as_ref().is_some_and(|f| *f != k && !self.bound.contains_key(f) && !self.uploads.is_resident(f)) {
                 continue; // The shown stage's window uploads alone first
             }
+            let tier = crate::map_viewer::demand_tier(c.1, c.2);
             while self.uploads.resident_count() + self.uploads.pending_count() >= active_cap {
+                let held = self.uploads.resident_count() + self.uploads.pending_count();
                 // Victim: never velocity lookahead; prefer unwanted, then ring, then the
                 // all-yaw disc, least recently wanted first; only for a request of strictly
                 // higher priority. orbfly B5 (AUTHORED host policy): a Visible request
@@ -3938,7 +3955,7 @@ impl Scene {
                 // re-production (1-1.7 s). Merge: carried as a high offset on the last-wanted frame.
                 const GPU_ONLY_LATER: u64 = 1 << 48;
                 // arrow B5 (c): anchored windows are never GPU-evicted.
-                let bound_now = self.bound.keys().filter(|b| !src.gpu_anchored(b)).map(|b| (b.as_str(), class_of.get(b).copied(), self.gpu_last_wanted.get(b).copied().unwrap_or(0) + if src.gpu_only(b) { GPU_ONLY_LATER } else { 0 }));
+                let bound_now = self.bound.keys().filter(|b| !src.gpu_anchored(b) && yields_slot(class_of.get(*b).copied(), held, self.view_cap)).map(|b| (b.as_str(), class_of.get(b).copied(), self.gpu_last_wanted.get(b).copied().unwrap_or(0) + if src.gpu_only(b) { GPU_ONLY_LATER } else { 0 }));
                 let victim = crate::map_viewer::room_victim(bound_now, (c.1, c.2)).map(str::to_string);
                 let Some(vk) = victim else { break };
                 self.evict_for_upload(&vk, src)?;
@@ -3946,11 +3963,11 @@ impl Scene {
             }
             // arrow B: an off-screen footprint corner (Visible by the box, failing the draw test) is
             // held like a non-visible window by the DXGI guard and the window count.
-            if (over(self.uploads.pending_count()) || self.uploads.resident_count() + self.uploads.pending_count() >= active_cap) && crate::map_viewer::demand_tier(c.1, c.2) != 0 {
+            if (over(self.uploads.pending_count()) || self.uploads.resident_count() + self.uploads.pending_count() >= active_cap) && tier != 0 {
                 break;
             }
-            // arrow VRAM guard: the budget cap holds Visible windows too (a missing frame, never an over-commit).
-            if self.uploads.owned_count() >= self.vram_cap {
+            // A window in view passes the budget cap: the driver may page, but a world without its ground never opens.
+            if !window_admitted(tier, self.uploads.owned_count(), self.vram_cap, self.view_cap) {
                 self.vram_cap_holds += 1;
                 break;
             }
@@ -4178,13 +4195,14 @@ impl Scene {
                     continue;
                 }
                 if !self.uploads.is_owned(&k) {
+                    let tier = class_of.get(&k).map_or(u8::MAX, |c| crate::map_viewer::demand_tier(c.0, c.1));
                     // Make room using the same active and last-use ownership limits as normal admission.
                     while self.uploads.resident_count() + self.uploads.pending_count() >= active_cap {
                         let victim = self.bound.keys().filter(|b| !wanted.contains(*b) && !src.gpu_anchored(b)).min_by_key(|b| self.gpu_last_wanted.get(*b).copied().unwrap_or(0)).cloned();
                         let Some(vk) = victim else { break };
                         self.evict_for_upload(&vk, src)?;
                     }
-                    while self.uploads.owned_count() >= self.vram_cap && self.uploads.retiring_count() > 0 {
+                    while !window_admitted(tier, self.uploads.owned_count(), self.vram_cap, self.view_cap) && self.uploads.retiring_count() > 0 {
                         if e0.elapsed() > Duration::from_secs(40) {
                             return Err(format!("synchronous escalation: no retirement slot for {k} within 40 s").into());
                         }
@@ -4192,7 +4210,7 @@ impl Scene {
                         self.uploads.reap_retired()?;
                         std::thread::sleep(Duration::from_millis(1));
                     }
-                    if self.uploads.owned_count() >= self.vram_cap {
+                    if !window_admitted(tier, self.uploads.owned_count(), self.vram_cap, self.view_cap) {
                         self.vram_cap_holds += 1;
                         continue;
                     }
@@ -4242,7 +4260,7 @@ impl Scene {
                 if prewarm_async_on() {
                     let q = self.uploads.queue().clone();
                     let c = c.clone();
-                    let copies = self.args.gpu_windows;
+                    let copies = active_cap;
                     self.workers.spawner().spawn("prewarm-buffers".into(), move |_| {
                         let _ = q.prewarm_buffers(&[&c], copies, None);
                         let _ = q.prewarm_staging();
@@ -4250,7 +4268,7 @@ impl Scene {
                     })?;
                     self.events.push(json!({"frame":frame,"event":"prewarm","async":true}));
                 } else {
-                    let buffers = self.uploads.queue().prewarm_buffers(&[c], self.args.gpu_windows, None)?;
+                    let buffers = self.uploads.queue().prewarm_buffers(&[c], active_cap, None)?;
                     let staging = self.uploads.queue().prewarm_staging()?;
                     self.events.push(json!({"frame":frame,"event":"prewarm","buffers":buffers,"staging_bytes":staging}));
                 }
@@ -8777,7 +8795,7 @@ impl Scene {
             missing_open, missing_stage_frames, missing_intervals, upload_walls, upload_seeded, prime_waited, upload_first, facts_tx, facts_rx,
             extra_tx, extra_rx, extra_received, fact_frames, coverages, coverage_submissions, pending_gpu, gpu_times, events,
             gpu_evictions, cached_reuploads, refusals, submit_before_present, upload_keeps, bind_refused, evicted_ever, prewarmed,
-            vram, vram_bar, vram_key, vram_at, vram_holds, vram_evictions, vram_cap, vram_cap_holds,
+            vram, vram_bar, vram_key, vram_at, vram_holds, vram_evictions, vram_cap, vram_base, view_cap, window_est, idle_wish, vram_cap_holds,
             vram_peak, anchor_bound_peak, idle_keep, prime_no_draw, hole_last, visible_missing_last, upload_probe_print, upload_progress_at, shadow_unfitted_frames,
             terrain_ring_overflow_logged, ring_m_full_since, shadow_unfitted_since, near_set_done: _, copy_probe_tex, receipt, workers, roof: _, glass: _, roof_ghost: _, world_spot: _,
             model_decals: _, model_decals_logged: _, model_decals_traced: _, model_decals_boxed: _, // receives_decals / lightmask
@@ -8855,7 +8873,7 @@ impl Scene {
                 upload_seeded prime_waited upload_first facts_tx facts_rx extra_tx extra_rx
                 extra_received fact_frames coverages coverage_submissions pending_gpu gpu_times events gpu_evictions cached_reuploads
                 refusals submit_before_present upload_keeps bind_refused evicted_ever prewarmed vram vram_bar
-                vram_key vram_at vram_holds vram_evictions vram_cap vram_cap_holds vram_peak anchor_bound_peak
+                vram_key vram_at vram_holds vram_evictions vram_cap vram_base view_cap window_est idle_wish vram_cap_holds vram_peak anchor_bound_peak
                 idle_keep prime_no_draw hole_last visible_missing_last upload_probe_print upload_progress_at
                 shadow_unfitted_frames terrain_ring_overflow_logged ring_m_full_since shadow_unfitted_since
                 receipt dev
@@ -8882,7 +8900,7 @@ impl Scene {
             gpu_last_wanted upload_started missing_open missing_stage_frames missing_intervals upload_walls upload_seeded prime_waited upload_first facts_tx facts_rx
             extra_tx extra_rx extra_received fact_frames coverages coverage_submissions pending_gpu gpu_times events gpu_evictions cached_reuploads
             refusals submit_before_present upload_keeps bind_refused evicted_ever prewarmed vram vram_bar vram_key vram_at
-            vram_holds vram_evictions vram_cap vram_cap_holds vram_peak anchor_bound_peak idle_keep prime_no_draw hole_last visible_missing_last upload_probe_print
+            vram_holds vram_evictions vram_cap vram_base view_cap window_est idle_wish vram_cap_holds vram_peak anchor_bound_peak idle_keep prime_no_draw hole_last visible_missing_last upload_probe_print
             upload_progress_at shadow_unfitted_frames terrain_ring_overflow_logged ring_m_full_since shadow_unfitted_since receipt workers
         );
         reset_session_render_state(super::client::keep_device_caches_live());
