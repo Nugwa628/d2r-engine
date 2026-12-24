@@ -174,7 +174,7 @@ impl CastSkill for BasicBowAttack {
             let dir = floor_dir(cast.origin, cast.target).unwrap_or(cast.facing);
             let life_s = wall_life(cast, row.as_ref(), dir, *range as f32 / HZ);
             let delay = cast.release.time.max(0.0);
-            let launched = super::double_throw::push_model_launch(missile, cast.origin, dir, speed, life_s, delay);
+            let launched = super::double_throw::push_arrow_launch(row.as_ref(), "Attack", ATTACK, missile, cast.origin, dir, speed, life_s, delay);
             println!(
                 "906 amazon: Attack (0) {missile} ({}) from {:?} dir {:?}, {speed:.1} world/s, life {life_s:.3} s, release {delay:.3} s; launched={launched}",
                 cast.clip, cast.origin, dir
@@ -734,7 +734,7 @@ impl CastSkill for MultipleShot {
             for aim in &aims {
                 let dir = floor_dir(cast.origin, cell_centre_world(*aim, cast.origin[1])).unwrap_or(cast.facing);
                 let life_s = wall_life(cast, row.as_ref(), dir, *range as f32 / HZ);
-                if super::double_throw::push_model_launch(missile, cast.origin, dir, speed, life_s, delay) {
+                if super::double_throw::push_arrow_launch(row.as_ref(), "Multiple Shot", MULTIPLE_SHOT, missile, cast.origin, dir, speed, life_s, delay) {
                     launched += 1;
                 }
             }
@@ -1301,7 +1301,7 @@ impl CastSkill for Strafe {
                 let dir = floor_dir(cast.origin, aim).unwrap_or(cast.facing);
                 let life_s = wall_life(cast, row.as_ref(), dir, *range as f32 / HZ);
                 let delay = base_delay + i as f32 * step_s;
-                if super::double_throw::push_model_launch(missile, cast.origin, dir, speed, life_s, delay) {
+                if super::double_throw::push_arrow_launch(row.as_ref(), "Strafe", STRAFE, missile, cast.origin, dir, speed, life_s, delay) {
                     launched += 1;
                 }
                 if !travel.is_empty() {

@@ -720,10 +720,21 @@ impl UnitFlight {
         let activate_frame = life_frames - row.activate;
         Self::new(row, Mode::Path { last: None, frame: life_frames, activate_frame }, skill, skill_id)
     }
-    /// The monster contact of a thrown weapon that flies `life_s` (None: hits off, or a row without one).
-    pub(crate) fn weapon(row: &MissileRow, life_s: f32, skill: &str, skill_id: u32) -> Option<Box<Self>> {
+    /// The monster contact of a thrown weapon or arrow that flies `life_s` (None: hits off, or a row without one).
+    pub(crate) fn weapon(row: &MissileRow, life_s: f32, skill: &str, skill_id: u32, pierce: i32) -> Option<Box<Self>> {
         let frames = (life_s * FRAMES_PER_SECOND as f32).round() as i32;
-        (units_on(skill_id) && row.collide_type != 0).then(|| Box::new(Self::path(Arc::new(row.clone()), frames, skill, skill_id)))
+        (units_on(skill_id) && row.collide_type != 0).then(|| {
+            let mut flight = Self::path(Arc::new(row.clone()), frames, skill, skill_id);
+            flight.set_pierce(pierce);
+            Box::new(flight)
+        })
+    }
+    /// Rolls how many monsters the missile passes at the owner's `chance` percent. The server's own seed is not sent.
+    pub(crate) fn set_pierce(&mut self, chance: i32) {
+        static SEED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let seed = SEED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.contact_state.owner_has_pierce = chance > 0;
+        self.contact_state.pierce_index = d2r_game::missile_unit_hit::roll_pierce_index(chance.max(0), seed);
     }
     /// A path flight not yet advanced switches to the classic per-update
     /// unit test on `steps` (see [`UnitSteps`]). `D2R_CHARGED_CELLS=0` keeps the drawn-path sampling.
@@ -1214,12 +1225,29 @@ mod tests {
     #[test]
     fn thrown_weapon_ends_on_a_monster() {
         let mut units = List(vec![TargetUnit::monster(7101, [20, 5], 2)], Vec::new(), false);
-        let mut f = UnitFlight::weapon(&bolt_row(), 2., "Throw", 2).expect("contact flight");
+        let mut f = UnitFlight::weapon(&bolt_row(), 2., "Throw", 2, 0).expect("contact flight");
         let hits = f.advance(2., 0, &mut units, &|age| [11. + 45. * age, 0., 11.]);
         assert_eq!(hits.iter().map(|h| (h.unit, h.removed)).collect::<Vec<_>>(), [(7101, true)]);
         assert!(hits[0].age_s < 1., "{}", hits[0].age_s);
         let row = MissileRow { collide_type: 0, ..bolt_row() };
-        assert!(UnitFlight::weapon(&row, 2., "Throw", 2).is_none());
+        assert!(UnitFlight::weapon(&row, 2., "Throw", 2, 0).is_none());
+    }
+
+    /// A sure pierce passes four monsters; a row without `Pierce` ignores the owner's chance.
+    #[test]
+    fn pierce_carries_an_arrow_past_monsters() {
+        let hits = |pierce_row: bool, chance: i32| {
+            let monsters = (0..6).map(|k| TargetUnit::monster(7201 + k, [12 + 6 * i64::from(k), 5], 2)).collect();
+            let mut units = List(monsters, Vec::new(), true);
+            let row = MissileRow { pierce: pierce_row, last_collide: true, ..bolt_row() };
+            let mut f = UnitFlight::weapon(&row, 4., "Attack", 0, chance).expect("contact flight");
+            f.advance(4., 0, &mut units, &|age| [11. + 45. * age, 0., 11.]).iter().map(|h| (h.unit, h.removed)).collect::<Vec<_>>()
+        };
+        assert_eq!(hits(true, 0), [(7201, true)]);
+        assert_eq!(hits(false, 100), [(7201, true)]);
+        assert_eq!(hits(true, 100), [(7201, false), (7202, false), (7203, false), (7204, false), (7205, true)]);
+        let passed = (0..1000).filter(|_| !hits(true, 30)[0].1).count();
+        assert!((200..400).contains(&passed), "{passed} of 1000 passed at 30%");
     }
 
     #[test]

@@ -131,6 +131,8 @@ pub(crate) struct ThrowLaunch {
     pub delay_s: f32,
     /// Release bone offset from `origin` (TrackReleasePoint), when the route sampled it.
     pub release_rel: Option<[f32; 3]>,
+    /// The thrower's pierce chance (percent).
+    pub pierce: i32,
     /// The route ("avatar TH", "local hero ...").
     pub route: String,
 }
@@ -190,7 +192,7 @@ pub fn avatar_throw(origin: [f32; 3], target: [f32; 3], delay_s: f32, timing: &s
     }
     let r = source().and_then(|s| held_item(&s, &super::double_throw::arms())).and_then(|(code, missile, weapon)| {
         let route = format!("avatar TH ({timing})");
-        if queue(ThrowLaunch { missile: missile.clone(), weapon, origin, target, delay_s: delay_s.max(0.), release_rel: None, route }) {
+        if queue(ThrowLaunch { missile: missile.clone(), weapon, origin, target, delay_s: delay_s.max(0.), release_rel: None, pierce: super::double_throw::pierce_of(None, true), route }) {
             Ok(format!("906 throw: avatar throws {code} -> {missile} from {origin:?} to {target:?} in {delay_s:.3} s ({timing})"))
         } else {
             Err("throw queue full".into())
@@ -271,7 +273,7 @@ pub(crate) fn units(plan: &MissilePlan, t: &ThrowLaunch, now: f64) -> Result<Vec
     ) };
     if source.model.contains_key(&t.missile) {
         let launched = {
-            let contact = t.weapon.then(|| UnitFlight::weapon(row, life_s, "Throw", ID)).flatten();
+            let contact = t.weapon.then(|| UnitFlight::weapon(row, life_s, "Throw", ID, t.pierce)).flatten();
             castapi::modelmissile::launch_weapon(&t.missile, t.origin, dir, speed, life_s, now + f64::from(t.delay_s), contact)
         };
         println!("906 throw: flight {} model missile {} ({frames} frames, {life_s:.3} s); {flight_policy}", t.missile, if launched { "launched" } else { "NOT drawn (model missiles off or row not registered)" });
@@ -448,7 +450,7 @@ impl CastSkill for Throw {
             let (code, missile, weapon) = held_item(&source, &super::double_throw::arms_of(caster)).map_err(|e| format!("Throw: {e}"))?;
             let delay_s = cast.release.time.max(0.);
             let route = format!("caster {:?} clip {} release {:.3} s", caster, cast.clip, delay_s);
-            if !queue(ThrowLaunch { missile: missile.clone(), weapon, origin: cast.origin, target: cast.target, delay_s, release_rel: cast.release_rel, route }) {
+            if !queue(ThrowLaunch { missile: missile.clone(), weapon, origin: cast.origin, target: cast.target, delay_s, release_rel: cast.release_rel, pierce: super::double_throw::pierce_of(caster, true), route }) {
                 return Err("Throw: queue full".into());
             }
             println!("906 throw: caster {caster:?} throws {code} -> {missile} from {:?} to {:?} in {delay_s:.3} s (clip {})", cast.origin, cast.target, cast.clip);
@@ -572,7 +574,7 @@ mod tests {
         assert!(!source.weapon_of.is_empty() && undrawn.is_empty(), "weapons without an HD flight: {undrawn:?}");
         // one queued throw 15 subtiles ahead -> 20 frames, then its hit event with the row's HitSound
         let _ = castapi::take_hit_events();
-        let t = ThrowLaunch { missile: "fulminatingpotion".into(), weapon: false, origin: [10.0, 0.0, 10.0], target: [40.0, 0.0, 10.0], delay_s: 0.5, release_rel: None, route: "test".into() };
+        let t = ThrowLaunch { missile: "fulminatingpotion".into(), weapon: false, origin: [10.0, 0.0, 10.0], target: [40.0, 0.0, 10.0], delay_s: 0.5, release_rel: None, pierce: 0, route: "test".into() };
         let units = units(&plan, &t, 0.0).unwrap();
         println!("throw installed units: {:?}", units.iter().map(|u| (&u.label, &u.program, u.delay_s, u.life_s, u.anchor)).collect::<Vec<_>>());
         let hits = castapi::take_hit_events();

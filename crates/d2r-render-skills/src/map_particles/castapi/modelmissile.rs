@@ -233,11 +233,6 @@ pub fn add_thrown_rows(rows: Vec<ModelRow>) {
     }
 }
 
-/// [`launch_weapon`] without a monster contact.
-pub fn launch_thrown(missile: &str, origin: [f32; 3], dir: [f32; 3], speed: f32, life_s: f32, born: f64) -> bool {
-    launch_weapon(missile, origin, dir, speed, life_s, born, None)
-}
-
 /// One thrown weapon flight of a model missile row, born at `born` (the
 /// cast clock; a later birth waits undrawn). False when the row is not a drawn model row (off, or not registered).
 pub(crate) fn launch_weapon(missile: &str, origin: [f32; 3], dir: [f32; 3], speed: f32, life_s: f32, born: f64, contact: Option<Box<UnitFlight>>) -> bool {
