@@ -47,7 +47,7 @@ pub fn overlay_clock(read: Read<'_>, name: &str) -> Result<OverlayClock, String>
             let sprite = read(&format!("data/global/overlays/{file}.dcc"))?;
             let h = sprite
                 .get(..7)
-                .filter(|h| h[..3] == [0x74, 6, 1])
+                .filter(|h| h[..2] == [0x74, 6] && h[2] > 0) // signature, version, directions
                 .ok_or("invalid overlay DCC")?;
             u32::from_le_bytes(h[3..7].try_into().unwrap())
         }

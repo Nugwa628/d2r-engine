@@ -2029,7 +2029,7 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
     if d2r_assets::gamefiles::active().is_some_and(|game| game.has_overlays()) {
         for id in read(SKILLS_TXT).map(|b| tsv_rows(&b)).unwrap_or_default().iter().filter_map(|r| int(r, "*Id").and_then(|i| u32::try_from(i).ok())) {
             if retail(id) || plans.contains_key(&id) { continue; }
-            if let Some(gc) = super::castapi::generic_cast(id) { plans.insert(id, Ok(gc.pack_plan())); }
+            if let Some(p) = super::castapi::generic_pack_plan(id) { plans.insert(id, Ok(p)); }
         }
     }
     lap("generic plans", &mut build_timings);

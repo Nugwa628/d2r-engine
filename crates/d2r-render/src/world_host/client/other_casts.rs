@@ -26,6 +26,7 @@ use crate::map_avatar::{AvatarId, PendingCast};
 use crate::map_particles::cast::{attach_other, release_due_other, set_other_roots, Caster, CastFx, Release};
 use crate::map_particles::castapi::{self, modelmissile, CastInput, EffectUnit, GenericCast, Presenter};
 use crate::map_particles::ParticleStreamer;
+use crate::world_frame::unit_overlay::{table_rows, StagedOverlayOwner};
 use crate::world_frame::{OtherPlayer, OtherPlayerPose};
 use std::collections::BTreeMap;
 
@@ -63,6 +64,9 @@ pub fn start_generic(streamer: &mut ParticleStreamer, root: &std::path::Path, ca
     let mut units = cast.spawn(input)?;
     let contacts = cast.ground_hits(input, &units)?;
     units.extend(contacts);
+    if units.is_empty() {
+        return Ok(0); // No target in reach of a skill that only acts on targets
+    }
     start_generic_units(streamer, root, units)
 }
 
@@ -119,11 +123,13 @@ fn start_generic_units(streamer: &mut ParticleStreamer, root: &std::path::Path, 
 pub fn dispatch(streamer: &mut ParticleStreamer, root: &std::path::Path, skill: u32, input: impl FnOnce() -> CastInput) -> Handled {
     match castapi::presenter(skill) {
         Presenter::Retail => Handled::Retail,
+        Presenter::NoMissile => Handled::Done(None),
         Presenter::Withheld(_) => Handled::Done(castapi::withheld_line(skill)),
         Presenter::Generic => {
             let Some(cast) = castapi::generic_cast(skill) else { return Handled::Done(castapi::withheld_line(skill)) };
-            match start_generic(streamer, root, &cast, &input()) {
-                Ok(units) => Handled::Done(Some(format!("generic presenter: skill {skill} {} {units} units", cast.name()))),
+            let input = input();
+            match start_generic(streamer, root, &cast, &input) {
+                Ok(units) => Handled::Done(Some(format!("generic presenter: skill {skill} {} {units} units from {:?} to {:?}", cast.name(), input.origin, input.target))),
                 Err(e) => Handled::Done(castapi::withhold_once(skill, &format!("skill {skill} {}: {e}", cast.name()))),
             }
         }
@@ -143,6 +149,8 @@ pub struct OtherCasts {
     /// The local hero's unit id while its effects run (its root follows like an other player's).
     local: Option<u32>,
     pub(super) strikes: super::warlock::strikes::Tracks,
+    /// The skills.txt `castoverlay` rows of the casts begun since the last [`Self::take_cast_overlays`].
+    cast_overlays: Vec<(StagedOverlayOwner, u16)>,
 }
 
 /// What to do with one unit's pose this frame.
@@ -184,6 +192,15 @@ impl OtherCasts {
             return Step::Withhold;
         }
         Step::Wait
+    }
+
+    fn cast_overlay(&mut self, owner: StagedOverlayOwner, skill: u32) {
+        self.cast_overlays.extend(table_rows::skill_cast(skill).map(|row| (owner, row)));
+    }
+
+    /// The cast overlays to play, once.
+    pub(super) fn take_cast_overlays(&mut self) -> Vec<(StagedOverlayOwner, u16)> {
+        std::mem::take(&mut self.cast_overlays)
     }
 
     /// This frame's other players (plan HD, after `Scene::sample_others`).
@@ -281,6 +298,7 @@ impl OtherCasts {
                     origin[0], origin[1], origin[2], 1.0,
                 ];
                 if let Handled::Done(line) = dispatch(streamer, &root, skill, || cast_input(origin, target, &clip, clip_s, 0.)) {
+                    self.cast_overlay(StagedOverlayOwner::Other { id: p.id, generation: p.generation }, skill);
                     if let Some(line) = line {
                         println!("world other shaped player {} cast serial {serial_n}: {line}", p.id);
                     }
@@ -312,6 +330,7 @@ impl OtherCasts {
                 continue;
             }
             if let Handled::Done(line) = dispatch(streamer, &root, skill, || cast_input(a.at, target, &play.clip, play.duration, 0.)) {
+                self.cast_overlay(StagedOverlayOwner::Other { id: p.id, generation: p.generation }, skill);
                 if let Some(line) = line {
                     println!("world other player {} cast serial {serial_n}: {line}", p.id);
                 }
@@ -364,6 +383,7 @@ impl OtherCasts {
         let target = crate::unit_ray::feet(target_xz, y.unwrap_or(a.at[1]));
         if let Handled::Done(line) = dispatch(&mut scene.p_streamer, &root, skill, || cast_input(a.at, target, &clip, 0., release_delay_s)) {
             self.local = Some(id);
+            self.cast_overlay(StagedOverlayOwner::Local(id), skill);
             return line.map(|line| format!("local hero {id}: {line}"));
         }
         self.strikes.local(id, skill, actor.action_stamp());
@@ -406,6 +426,7 @@ impl OtherCasts {
         ];
         if let Handled::Done(line) = dispatch(&mut scene.p_streamer, &root, skill, || cast_input(origin, target, clip, clip_s, 0.)) {
             self.local = Some(id);
+            self.cast_overlay(StagedOverlayOwner::Local(id), skill);
             return line.map(|line| format!("local shaped hero {id}: {line}"));
         }
         let c = PendingCast { avatar: AvatarId::Sorceress, skill, origin, target, release_delay_s: 0. };

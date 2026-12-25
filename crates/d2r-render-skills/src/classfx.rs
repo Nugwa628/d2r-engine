@@ -2243,7 +2243,7 @@ fn resolve_class_plan(
     let resolved = if hard {
         cast::plan(r, id)
     } else {
-        crate::map_particles::castapi::GenericCast::resolve(r, id).map(|gc| gc.pack_plan())
+        crate::map_particles::castapi::resolve_pack_plan(r, id)
     };
     match resolved {
         Ok(mut p) => {
@@ -2287,6 +2287,8 @@ fn class_timelines(read: Read, skills: &[BTreeMap<String, String>]) -> BTreeMap<
 // Use a private plan instance so parallel tests never replace the live catalogue.
 #[cfg(test)]
 mod connected_damage_tests;
+#[cfg(test)]
+mod skill_effect_audit;
 #[cfg(test)]
 pub(crate) fn installed_consume_state(read: Read) -> ClassState {
     let skills = tsv_rows(&read(SKILLS_TXT).unwrap());

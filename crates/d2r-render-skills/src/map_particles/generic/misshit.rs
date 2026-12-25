@@ -176,14 +176,14 @@ fn par(row: &Row, column: &str) -> i32 {
 fn skill_calc(cx: &Ctx, column: &str) -> Result<i32, String> {
     let params: [i32; 8] = std::array::from_fn(|k| int(cx.skill, &format!("Param{}", k + 1)).unwrap_or(0));
     let formula = cx.skill.get(column).map(String::as_str).unwrap_or("");
-    d2r_game::missile_unit_hit::eval_skill_calc(formula, &params, cx.lvl as i32, &|_| Some(cx.lvl as i32)).map_err(|e| format!("skills.txt {column}: {e}"))
+    super::skill_calc(formula, &params, cx.lvl as i32).map_err(|e| format!("skills.txt {column}: {e}"))
 }
 
 /// A missile calc column (SHitCalc1, Range) of `row` at the skill level.
 fn missile_calc(cx: &Ctx, row: &Row, column: &str) -> Result<i32, String> {
     let params: [i32; 8] = std::array::from_fn(|k| int(cx.skill, &format!("Param{}", k + 1)).unwrap_or(0));
     let formula = row.get(column).map(String::as_str).unwrap_or("");
-    d2r_game::missile_unit_hit::eval_skill_calc(formula, &params, cx.lvl as i32, &|_| Some(cx.lvl as i32)).map_err(|e| format!("missiles.txt {column}: {e}"))
+    super::skill_calc(formula, &params, cx.lvl as i32).map_err(|e| format!("missiles.txt {column}: {e}"))
 }
 
 /// The row of missile id `id` (`*ID`).
@@ -1250,7 +1250,7 @@ mod tests {
         assert!(units[0].is_visible() && units[0].program.ends_with("spark.particles"));
 
         assert_eq!(super::super::plan(&read, 927, 1).unwrap_err(), "data/hd/missiles/null.json: no program");
-        assert_eq!(super::super::plan(&read, 928, 1).unwrap_err(), "data/hd/missiles/death_sentry.json: no program");
+        assert_eq!(super::super::plan(&read, 928, 1).unwrap_err(), "data/hd/missiles/null.json: no program");
     }
 
     #[test]

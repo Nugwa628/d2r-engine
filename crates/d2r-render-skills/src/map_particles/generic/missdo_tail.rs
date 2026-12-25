@@ -7,7 +7,6 @@ use crate::map_particles::castapi::druid::{cell_children, cell_free, col, erupti
 use crate::map_particles::castapi::firewall::{dir_q12, firewall_velocity};
 use crate::map_particles::castapi::{CastInput, EffectMotion, EffectUnit, Fixed};
 use crate::map_particles::diablo::CLASSIC_HZ;
-use d2r_game::missile_unit_hit::eval_skill_calc;
 use std::sync::Arc;
 
 const N_RANGE: usize = 0;
@@ -157,7 +156,7 @@ fn skill_params(cx: &Ctx) -> [i32; 8] {
 
 fn skill_calc(cx: &Ctx, column: &str) -> Result<i32, String> {
     let formula = cx.skill.get(column).map(String::as_str).unwrap_or("");
-    eval_skill_calc(formula, &skill_params(cx), cx.lvl as i32, &|_| Some(cx.lvl as i32)).map_err(|e| format!("skills.txt {column}: {e}"))
+    super::skill_calc(formula, &skill_params(cx), cx.lvl as i32).map_err(|e| format!("skills.txt {column}: {e}"))
 }
 
 /// The missile `Range`: an integer, or a skill formula (`par1+2`, `25+15*lvl`) at the cast level; a `skill('X'.lvl)` term reads that level too.
@@ -168,7 +167,7 @@ fn range_of(cx: &Ctx, row: &Row) -> Result<i32, String> {
     }
     match raw.parse::<i32>() {
         Ok(n) => Ok(n.max(1)),
-        Err(_) => eval_skill_calc(raw, &skill_params(cx), cx.lvl as i32, &|_| Some(cx.lvl as i32)).map(|n| n.max(1)).map_err(|e| format!("missile {} Range: {e}", name_of(row))),
+        Err(_) => super::skill_calc(raw, &skill_params(cx), cx.lvl as i32).map(|n| n.max(1)).map_err(|e| format!("missile {} Range: {e}", name_of(row))),
     }
 }
 

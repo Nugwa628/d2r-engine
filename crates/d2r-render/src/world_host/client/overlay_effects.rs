@@ -14,9 +14,11 @@ use crate::world_host::others::Others;
 
 struct FollowOverlay {
     origin: [f32; 3],
-    pose: Mutex<OverlayPose>,
+    pose: Arc<Mutex<OverlayPose>>,
     /// A held shrine overlay keeps the identity owner rotation ([`hold_fixed`]).
     fixed: bool,
+    /// The scale of the definition's entity.
+    scale: f32,
     /// aura-turn 1212: the owner and states.txt `aura` state of a linked hold (`map_particles::aura_turn`).
     aura: Option<crate::map_particles::aura_turn::AuraTag>,
 }
@@ -28,6 +30,8 @@ impl EffectMotion for FollowOverlay {
     }
 
     fn speed_at(&self, _t: f32) -> f32 { 0. }
+
+    fn scale_at(&self, _t: f32) -> f32 { self.scale }
 
     fn rotation_at(&self, _t: f32) -> Option<[f32; 4]> {
         self.fixed.then_some([0., 0., 0., 1.])
@@ -62,11 +66,25 @@ fn turn_unit(owner: StagedOverlayOwner) -> crate::map_particles::aura_turn::Unit
 fn hold_fixed(row: u16) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("D2R_SHRINE_HOLD_FIXED").map_or(true, |v| v.trim() != "0"))
-        && crate::world_frame::unit_overlay::HOLDS.iter().any(|asset| asset.id == row)
+        && crate::world_frame::unit_overlay::table_rows::is_held(row)
 }
 
+/// A started overlay: its owner's pose, shared by the programs of its definition.
+struct Running {
+    pose: Arc<Mutex<OverlayPose>>,
+    layers: Vec<u64>,
+    /// The unit a skill's cast overlay follows (`None`: the packet overlays, which their client owner moves).
+    cast: Option<StagedOverlayOwner>,
+}
+
+/// Frames a cast overlay waits for its caster's drawn pose.
+const CAST_WAIT: u8 = 30;
+
 #[derive(Default)]
-pub(super) struct OverlayEffects(BTreeMap<u64, Arc<FollowOverlay>>);
+pub(super) struct OverlayEffects {
+    running: BTreeMap<u64, Running>,
+    casts: Vec<(StagedOverlayOwner, u16, u8)>,
+}
 
 impl OverlayEffects {
     pub(super) fn frame(
@@ -74,14 +92,14 @@ impl OverlayEffects {
         players: &[OtherPlayer], units: &WorldUnits, unit_now_s: f64,
         floor: &dyn Fn(f32, f32) -> Option<f32>, update: Option<&mut OverlayUpdate<'_>>,
     ) {
-        self.0.retain(|&serial, _| live(&scene.p_streamer, serial));
-        let Some(update) = update else {
+        self.running.retain(|_, r| r.layers.iter().any(|&serial| live(&scene.p_streamer, serial)));
+        if update.is_none() {
             for fx in &mut scene.p_streamer.casts {
-                if self.0.contains_key(&fx.serial()) { fx.hard_kill(); }
+                if self.running.values().any(|r| r.cast.is_none() && r.layers.contains(&fx.serial())) { fx.hard_kill(); }
             }
-            self.0.clear();
-            return;
-        };
+            self.running.retain(|_, r| r.cast.is_some());
+            if self.running.is_empty() && self.casts.is_empty() { return; }
+        }
         let local = local.and_then(|hero| {
             if floor(hero.ground_hd[0], hero.ground_hd[1]).is_none() {
                 local_trace("no floor under the hero");
@@ -93,7 +111,14 @@ impl OverlayEffects {
             local_trace(if pose.is_some() { "posed" } else if sampled_local != Some(hero.player) { "hero not sampled" } else { "no pose" });
             pose.map(|pose| (hero.player, pose))
         });
-        update(&mut Host { own: self, streamer: &mut scene.p_streamer, local, players, others: scene.others.as_ref(), units, unit_now_s, floor });
+        let mut host = Host { own: self, streamer: &mut scene.p_streamer, local, players, others: scene.others.as_ref(), units, unit_now_s, floor };
+        host.casts();
+        if let Some(update) = update { update(&mut host); }
+    }
+
+    /// Play the one-shot overlay `row` of a cast on its caster from the next frame on.
+    pub(super) fn cast(&mut self, owner: StagedOverlayOwner, row: u16) {
+        self.casts.push((owner, row, CAST_WAIT));
     }
 }
 
@@ -140,6 +165,24 @@ struct Host<'a> {
     floor: &'a dyn Fn(f32, f32) -> Option<f32>,
 }
 
+impl Host<'_> {
+    fn casts(&mut self) {
+        let owned: Vec<_> = self.own.running.iter().filter_map(|(&serial, r)| Some((serial, r.cast?))).collect();
+        for (serial, owner) in owned {
+            if let Some(pose) = self.overlay_pose(owner) { self.follow_overlay(serial, pose); }
+        }
+        for (owner, row, wait) in std::mem::take(&mut self.own.casts) {
+            let Some(pose) = self.overlay_pose(owner) else {
+                if wait > 0 { self.own.casts.push((owner, row, wait - 1)); }
+                continue;
+            };
+            if let Some(running) = self.start_overlay(row, pose).and_then(|serial| self.own.running.get_mut(&serial)) {
+                running.cast = Some(owner);
+            }
+        }
+    }
+}
+
 impl StagedOverlays for Host<'_> {
     fn overlay_pose(&self, owner: StagedOverlayOwner) -> Option<OverlayPose> {
         // The owner's overlay height column (players Height2, monsters their monstats2 OverlayHeight).
@@ -170,7 +213,7 @@ impl StagedOverlays for Host<'_> {
     fn overlay_ready(&self, row: u16) -> bool { CastFx::unit_overlay_ready(&self.streamer.catalogue, row) }
 
     fn overlay_playing(&self, serial: u64) -> bool {
-        self.own.0.contains_key(&serial) && live(self.streamer, serial)
+        self.own.running.get(&serial).is_some_and(|r| r.layers.iter().any(|&layer| live(self.streamer, layer)))
     }
 
     fn start_overlay(&mut self, row: u16, pose: OverlayPose) -> Option<u64> {
@@ -179,9 +222,10 @@ impl StagedOverlays for Host<'_> {
 
     fn start_aura_overlay(&mut self, row: u16, pose: OverlayPose, aura: Option<(StagedOverlayOwner, u8)>) -> Option<u64> {
         let aura = aura.map(|(owner, state)| (turn_unit(owner), state));
-        let follow = Arc::new(FollowOverlay { origin: pose.at, pose: Mutex::new(pose), fixed: hold_fixed(row), aura });
-        let effect = match CastFx::overlay_effects(&self.streamer.catalogue, row, pose.at, follow.clone(), pose.unit) {
-            Ok(effect) => effect,
+        let shared = Arc::new(Mutex::new(pose));
+        let motion = |scale| -> Arc<dyn EffectMotion> { Arc::new(FollowOverlay { origin: pose.at, pose: shared.clone(), fixed: hold_fixed(row), scale, aura }) };
+        let effects = match CastFx::overlay_layers(&self.streamer.catalogue, row, pose.at, &motion, pose.unit) {
+            Ok(effects) => effects,
             Err(e) => {
                 // A refused 0x11 start names its reason.
                 static LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -191,22 +235,22 @@ impl StagedOverlays for Host<'_> {
                 return None;
             }
         };
-        let serial = effect.serial();
-        self.own.0.insert(serial, follow);
-        self.streamer.casts.push(effect);
+        let layers: Vec<u64> = effects.iter().map(CastFx::serial).collect();
+        let serial = *layers.first()?;
+        self.own.running.insert(serial, Running { pose: shared, layers, cast: None });
+        self.streamer.casts.extend(effects);
         Some(serial)
     }
 
     fn follow_overlay(&mut self, serial: u64, pose: OverlayPose) {
-        if let Some(follow) = self.own.0.get(&serial) {
-            *follow.pose.lock().unwrap_or_else(|e| e.into_inner()) = pose;
+        if let Some(running) = self.own.running.get(&serial) {
+            *running.pose.lock().unwrap_or_else(|e| e.into_inner()) = pose;
         }
     }
 
     fn cut_overlay(&mut self, serial: u64) {
-        if self.own.0.remove(&serial).is_some()
-            && let Some(fx) = self.streamer.casts.iter_mut().find(|fx| fx.serial() == serial)
-        {
+        let Some(running) = self.own.running.remove(&serial) else { return };
+        for fx in self.streamer.casts.iter_mut().filter(|fx| running.layers.contains(&fx.serial())) {
             fx.hard_kill();
         }
     }

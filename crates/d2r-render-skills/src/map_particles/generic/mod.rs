@@ -23,7 +23,7 @@ mod coverage_tests;
 pub(crate) use super::shared_tsv::Row;
 
 /// Deepest chain of sub-missiles one plan follows before it is a cycle.
-const MAX_PLAN_DEPTH: usize = 8;
+const MAX_PLAN_DEPTH: usize = 16;
 
 thread_local! {
     static PLANNING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -100,6 +100,13 @@ impl Tables {
     pub(crate) fn missile(&self, name: &str) -> Result<&Row, String> {
         self.missiles.iter().find(|r| r.get("Missile").is_some_and(|m| m.eq_ignore_ascii_case(name))).ok_or(format!("missiles.txt has no row {name}"))
     }
+}
+
+/// A skills.txt or missiles.txt formula at skill level `lvl`. The cast input carries no character stats, so a `stat(...)` term
+/// counts as 0: the skill without its bonuses.
+pub(crate) fn skill_calc(formula: &str, params: &[i32; 8], lvl: i32) -> Result<i32, String> {
+    use d2r_game::missile_unit_hit::{eval_skill_calc_env, SkillCalcEnv};
+    eval_skill_calc_env(formula, params, lvl, &SkillCalcEnv { skill: &|_| Some(lvl), stat: &|_, _| Some(0), edmn: None, edmx: None })
 }
 
 /// What a handler's `plan` sees: the tables and the skill row being resolved.
@@ -633,6 +640,31 @@ fn row_plans(plan: &MissilePlan) -> Vec<&MissilePlan> {
     out
 }
 
+fn names_missile(row: &Row, column: &str) -> bool {
+    row.get(column).is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Whether the client has no missile art to draw for `skill`: its row names no client missile, or only rows whose whole client chain is
+/// `CelFile` null. Its cast overlay and its states are then all it shows.
+pub(crate) fn draws_no_missile(read: Read, skill: u32) -> Result<bool, String> {
+    const CHAIN: [&str; 8] = ["CltSubMissile1", "CltSubMissile2", "CltSubMissile3", "CltHitSubMissile1", "CltHitSubMissile2", "CltHitSubMissile3", "CltHitSubMissile4", "ExplosionMissile"];
+    let tables = Tables::read(read)?;
+    let row = tables.skill(skill)?;
+    let named = |row: &Row, columns: &[&str]| -> Vec<String> { columns.iter().filter(|c| names_missile(row, c)).map(|c| row[*c].trim().to_ascii_lowercase()).collect() };
+    let (mut open, mut seen) = (named(row, &create::CLIENT_COLUMNS), BTreeSet::new());
+    while let Some(name) = open.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let missile = tables.missile(&name)?;
+        if !missile.get("CelFile").is_some_and(|c| c.trim().eq_ignore_ascii_case("null")) {
+            return Ok(false);
+        }
+        open.extend(named(missile, &CHAIN));
+    }
+    Ok(true)
+}
+
 /// Resolve skill `skill` at level `lvl`: cast (`cltdofunc`), creation (`srvdofunc`, optional when a `cltdofunc` layer plans a program) and every missile's client functions.
 pub(crate) fn plan(read: Read, skill: u32, lvl: u32) -> Result<GenericPlan, String> {
     let tables = Tables::read(read)?;
@@ -647,20 +679,44 @@ pub(crate) fn plan(read: Read, skill: u32, lvl: u32) -> Result<GenericPlan, Stri
     let first_layer_plan = |layers: &[Bound]| layers.iter().flat_map(|b| b.parts().1.plans.first()).next().cloned();
     let (create, base, client_only) = match creator_of(row).and_then(|create| create.plan(&cx).map(|base| (create, base))) {
         Ok((create, base)) => (create, base, false),
+        Err(_) if layers.is_empty() && names_missile(row, "cltmissile") => (&create::CLIENT_DEFAULT as &'static dyn Create, create::CLIENT_DEFAULT.plan(&cx)?, false),
         Err(e) if layers.is_empty() => return Err(e),
         Err(e) => {
             let base = first_layer_plan(&layers).ok_or(e)?;
             (&CLIENT_ONLY as &'static dyn Create, base, true)
         }
     };
+    finish(&cx, create, base, client_only, layers)
+}
+
+/// cltprgfunc of a periodic skill whose events drop its `cltmissileb` (the retail Armageddon).
+const EVENT_DROP_FUNC: i64 = 92;
+
+/// What a server skill event of `skill` draws: `Ok(None)` when its row names no program function for the event `param`.
+pub(crate) fn event_plan(read: Read, skill: u32, lvl: u32, param: u32) -> Result<Option<GenericPlan>, String> {
+    let tables = Tables::read(read)?;
+    let row = tables.skill(skill)?;
+    let column = format!("cltprgfunc{}", param + 1);
+    let Some(func) = int(row, &column).filter(|f| *f != 0) else { return Ok(None) };
+    if i64::from(func) != EVENT_DROP_FUNC || names_missile(row, "cltmissilea") || !names_missile(row, "cltmissileb") {
+        return Err(format!("{column} {func} not ported"));
+    }
+    let name = row.get("skill").map(String::as_str).unwrap_or("");
+    let cx = Ctx { read, tables: &tables, skill: row, id: skill, name, lvl };
+    let base = create::EVENT_DROP.plan(&cx)?;
+    finish(&cx, &create::EVENT_DROP, base, false, Vec::new()).map(Some)
+}
+
+/// Adds the client functions of every missile of `base` to `layers`; `Err` when nothing of the plan is visible.
+fn finish(cx: &Ctx, create: &'static dyn Create, base: MissilePlan, client_only: bool, mut layers: Vec<Bound>) -> Result<GenericPlan, String> {
     if !client_only {
         let mut seen = std::collections::BTreeSet::new();
         for p in row_plans(&base).into_iter().filter(|p| seen.insert(p.missile.to_ascii_lowercase())) {
-            layers.extend(missile_layers(&cx, &p.missile)?);
+            layers.extend(missile_layers(cx, &p.missile)?);
         }
     }
-    layers.extend(collect_always_explode_layers(&cx, &base, client_only, &layers));
-    let gp = GenericPlan { skill, name: name.to_string(), lvl, base, create, layers };
+    layers.extend(collect_always_explode_layers(cx, &base, client_only, &layers));
+    let gp = GenericPlan { skill: cx.id, name: cx.name.to_string(), lvl: cx.lvl, base, create, layers };
     if !gp.has_visible_presentation() {
         let entity = if gp.base.entity.is_empty() { "null" } else { gp.base.entity.as_str() };
         return Err(format!("data/hd/missiles/{entity}.json: no program"));
@@ -674,7 +730,7 @@ mod tests {
     use serde_json::json;
     use std::collections::BTreeMap;
 
-    const SKILLS: &str = "skill\t*Id\tsrvdofunc\tlob\tsrvmissile\tcltdofunc\tcltmissilea\tcltmissileb\tcastoverlay\tcalc1\n\
+    const SKILLS: &str = "skill\t*Id\tsrvdofunc\tlob\tsrvmissile\tcltdofunc\tcltmissilea\tcltmissileb\tcastoverlay\tcalc1\tcltprgfunc1\n\
         carrier_do\t951\t\t\tnulldo\t\t\t\t\t\n\
         carrier_hit\t952\t\t\tnullhit\t\t\t\t\t\n\
         carrier_cel\t953\t\t\tcelnull\t\t\t\t\t\n\
@@ -692,7 +748,9 @@ mod tests {
         model_fan\t965\t8\t\t\t17\tarrowbare\t\t\t3\n\
         always_exp\t966\t\t\tnullalwaysexp\t\t\t\t\t\n\
         static_exp\t967\t\t\tstaticalwaysexp\t\t\t\t\t\n\
-        gen_orb15\t968\t\t\torb15\t\t\t\t\t\n";
+        gen_orb15\t968\t\t\torb15\t\t\t\t\t\n\
+        event_drop\t969\t124\t\t\t\t\tnullalwaysexp\t\t\t92\n\
+        event_other\t970\t124\t\t\t\tspark\t\t\t\t25\n";
 
     const MISSILES: &str = "Missile\t*ID\tCelFile\tVel\tRange\tAccel\tpSrvDoFunc\tSubMissile1\tpSrvHitFunc\tHitSubMissile1\tExplosionMissile\tAlwaysExplode\tpCltDoFunc\tCltParam1\tCltParam2\tCltSubMissile1\tpCltHitFunc\tcHitPar1\tcHitPar2\tCltHitSubMissile1\n\
         spark\t1\t\t0\t12\t\t1\t\t\t\t\t\t\t\t\t\t\t\t\t\n\
@@ -760,6 +818,18 @@ mod tests {
     fn resolve(skill: u32) -> Result<GenericPlan, String> {
         let files = files();
         plan(&|rel| files.get(rel).cloned().ok_or(format!("{rel}: missing")), skill, 1)
+    }
+
+    #[test]
+    fn a_server_event_drops_the_program_missile_at_its_point() {
+        let files = files();
+        let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
+        let point = [30.0, 0.0, 20.0];
+        let units = event_plan(&read, 969, 1, 0).unwrap().expect("function 92").spawn(&create::fixture::cast(point, point)).unwrap();
+        assert_eq!(units.iter().map(|u| (u.program.as_str(), u.anchor[0])).collect::<Vec<_>>(), [("fx/burst.particles", 30.0)]);
+        assert!(event_plan(&read, 969, 1, 1).unwrap().is_none(), "no second program function");
+        assert!(event_plan(&read, 957, 1, 0).unwrap().is_none());
+        assert_eq!(event_plan(&read, 970, 1, 0).unwrap_err(), "cltprgfunc1 25 not ported");
     }
 
     #[test]

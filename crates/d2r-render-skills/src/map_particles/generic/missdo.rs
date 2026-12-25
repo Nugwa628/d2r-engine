@@ -59,7 +59,7 @@ pub(super) fn resolved(cx: &Ctx, row: &Row) -> Result<Row, String> {
     let mut out = row.clone();
     for column in ["Range", "Vel"] {
         let Some(formula) = row.get(column).filter(|v| !v.is_empty() && v.parse::<i32>().is_err()) else { continue };
-        let value = d2r_game::missile_unit_hit::eval_skill_calc(formula, &params, cx.lvl as i32, &|_| Some(cx.lvl as i32))
+        let value = super::skill_calc(formula, &params, cx.lvl as i32)
             .map_err(|e| format!("missile {}: {column} {formula:?}: {e}", row.get("Missile").map_or("", String::as_str)))?;
         out.insert(column.to_string(), value.to_string());
     }
@@ -81,7 +81,7 @@ fn aura_of(cx: &Ctx, clt: &[i32; 5]) -> Result<(i32, i32), String> {
     let params: [i32; 8] = std::array::from_fn(|k| int(cx.skill, &format!("Param{}", k + 1)).unwrap_or(0));
     let calc = |column: &str| {
         let formula = cx.skill.get(column).map_or("", String::as_str);
-        d2r_game::missile_unit_hit::eval_skill_calc(formula, &params, cx.lvl as i32, &|_| Some(cx.lvl as i32)).map(|v| v.max(1)).map_err(|e| format!("skills.txt {column}: {e}"))
+        super::skill_calc(formula, &params, cx.lvl as i32).map(|v| v.max(1)).map_err(|e| format!("skills.txt {column}: {e}"))
     };
     let every = if clt[0] > 0 { clt[0] } else { calc("calc4")? };
     let range = if clt[1] > 0 { clt[1] } else { calc("aurarangecalc")? };
@@ -882,6 +882,6 @@ mod tests {
         assert!(wall_units.iter().all(EffectUnit::is_visible));
         assert!(wall_units.iter().any(|u| u.program == "fx/spark"));
 
-        assert_eq!(super::super::plan(&read, 944, 1).unwrap_err(), "data/hd/missiles/death_sentry.json: no program");
+        assert_eq!(super::super::plan(&read, 944, 1).unwrap_err(), "data/hd/missiles/null.json: no program", "an empty child is skipped, the empty whole refused");
     }
 }

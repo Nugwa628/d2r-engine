@@ -9,8 +9,7 @@ use crate::map_particles::castapi::diabclip::clip_plan;
 use crate::map_particles::castapi::overlay_clock::overlay_clock;
 use crate::prepared::packaging::{SimulationHost, EffectSimulation};
 use crate::world_frame::unit_overlay::{
-    OverlayAsset, HOLDS, MANA_SHRINE_PROGRAM, OPEN_WOUNDS_BLOOD_ID, REDEEMED_GHOST_ID, all_assets,
-    mana_shrine_context_on,
+    OverlayAsset, MANA_SHRINE_PROGRAM, OPEN_WOUNDS_BLOOD_ID, REDEEMED_GHOST_ID, all_assets, mana_shrine_context_on, table_rows,
 };
 use d2r_particles::pvm::{EffectInstance, EffectProgram, InstanceConfig, SeedPolicy, UpdateContext};
 use std::sync::Arc;
@@ -24,16 +23,44 @@ fn connected_assets() -> impl Iterator<Item = &'static OverlayAsset> {
 }
 
 fn held_asset(asset: &OverlayAsset) -> bool {
-    HOLDS.contains(asset) || warlock_demon::ground_asset() == Some(asset)
+    table_rows::is_held(asset.id) || warlock_demon::ground_asset() == Some(asset)
 }
 
-fn key(id: u16) -> u32 { BASE + u32::from(id) }
+/// The plan key of layer `layer` of row `id`: a definition with several programs has one plan per program.
+fn key(id: u16, layer: usize) -> u32 { BASE + ((layer as u32) << 16) + u32::from(id) }
+
+/// Most programs one overlay definition names.
+const MAX_LAYERS: usize = 8;
+
+/// One plan per program of a row that the active tables add.
+fn table_plans(read: Read, asset: &OverlayAsset, overlays: &[crate::map_particles::shared_tsv::Row]) -> Result<Vec<MissilePlan>, String> {
+    let row = overlays.iter().find(|r| r.get("overlay").is_some_and(|n| n.eq_ignore_ascii_case(asset.name))).ok_or("missing overlay row")?;
+    let (definition, def) = crate::map_particles::entity_vfx::load_overlay_json(read, row.get("Character").map_or("", String::as_str), asset.name)?;
+    let programs = crate::map_particles::castapi::castoverlay::overlay_programs(&def, &definition, None)?;
+    if programs.len() > MAX_LAYERS {
+        return Err(format!("{definition}: {} programs, at most {MAX_LAYERS} are drawn", programs.len()));
+    }
+    let life = if held_asset(asset) { HOLD_S } else { overlay_clock(read, asset.name)?.owner_seconds() };
+    Ok(programs.into_iter().enumerate().map(|(layer, vfx)| {
+        let mut plan = clip_plan(key(asset.id, layer), asset.name, &vfx.program, life);
+        plan.entity = definition.clone();
+        plan.offset = vfx.offset;
+        plan.programs = vec![vfx];
+        plan
+    }).collect())
+}
 
 pub(super) fn plans(read: Read) -> Vec<(u32, Result<MissilePlan, String>)> {
     // The overlay.txt height terms of these rows (`barbarian_warcries`).
     crate::classfx::barbarian_warcries::install_shared_heights(read);
     let rows = read(OVERLAY_TXT).map(|bytes| tsv_rows(&bytes));
-    connected_assets().map(|asset| {
+    connected_assets().flat_map(|asset| {
+        if table_rows::from_tables(asset.id) {
+            return match rows.as_ref().map_err(Clone::clone).and_then(|rows| table_plans(read, asset, rows)) {
+                Ok(plans) => plans.into_iter().map(|plan| (plan.skill, Ok(plan))).collect(),
+                Err(e) => vec![(key(asset.id, 0), Err(e))],
+            };
+        }
         // item 8: a held shrine overlay ends by a hard kill when its state ends (its definition
         // sets `hardKillOnDestroy`); a one-shot row must not.
         let held = held_asset(asset);
@@ -52,7 +79,7 @@ pub(super) fn plans(read: Read) -> Vec<(u32, Result<MissilePlan, String>)> {
                     .unwrap_or(18)
                     .max(1);
                 let life = frames as f32 / crate::map_particles::diablo::CLASSIC_HZ;
-                let mut plan = clip_plan(key(asset.id), asset.name, &program, life);
+                let mut plan = clip_plan(key(asset.id, 0), asset.name, &program, life);
                 plan.entity = asset.definition.into();
                 plan.offset = offset;
                 return Ok(plan);
@@ -64,7 +91,7 @@ pub(super) fn plans(read: Read) -> Vec<(u32, Result<MissilePlan, String>)> {
                     return Err(format!("{}: unsupported open wounds blood definition", asset.definition));
                 }
                 // Replay period ~1.0s (25 frames) matching classic `STATES_CltActive85_OpenWounds` periodic blood spurts.
-                let mut plan = clip_plan(key(asset.id), asset.name, &program, 1.0);
+                let mut plan = clip_plan(key(asset.id, 0), asset.name, &program, 1.0);
                 plan.entity = asset.definition.into();
                 plan.offset = offset;
                 return Ok(plan);
@@ -90,38 +117,51 @@ pub(super) fn plans(read: Read) -> Vec<(u32, Result<MissilePlan, String>)> {
                 let wait_ms: f32 = row.get("LoopWaitTime").and_then(|v| v.trim().parse().ok()).ok_or("itemgleam: no LoopWaitTime")?;
                 crate::world_frame::unit_overlay::set_gleam_clock(life, wait_ms);
             }
-            let mut plan = clip_plan(key(asset.id), asset.name, &program, life);
+            let mut plan = clip_plan(key(asset.id, 0), asset.name, &program, life);
             plan.entity = asset.definition.into();
             plan.offset = offset;
             Ok(plan)
         })();
-        (key(asset.id), plan)
+        vec![(key(asset.id, 0), plan)]
     }).collect()
 }
 
-fn plan<'a>(state: &'a super::State, catalogue: &Catalogue, id: u16) -> Option<(&'a MissilePlan, &'static OverlayAsset)> {
+fn plans_of<'a>(state: &'a super::State, catalogue: &Catalogue, id: u16) -> Option<(Vec<&'a MissilePlan>, &'static OverlayAsset)> {
     let asset = connected_assets().find(|asset| asset.id == id)?;
-    let plan = state.plans.get(&key(id))?.as_ref().ok()?;
-    let ready = if state.lazy.is_some() {
+    let plans: Vec<_> = (0..MAX_LAYERS).map_while(|layer| state.plans.get(&key(id, layer))?.as_ref().ok()).collect();
+    let ready = |plan: &&MissilePlan| if state.lazy.is_some() {
         state.has_effect_or_lazy(&plan.program)
     } else {
         catalogue.effects.contains_key(&plan.program) && state.effects.contains_key(&plan.program)
     };
-    ready.then_some((plan, asset))
+    (!plans.is_empty() && plans.iter().all(ready)).then_some((plans, asset))
 }
 
 impl CastFx {
     pub fn unit_overlay_ready(catalogue: &Catalogue, id: u16) -> bool {
-        STATE.lock().ok().is_some_and(|state| state.as_ref().and_then(|s| plan(s, catalogue, id)).is_some())
+        STATE.lock().ok().is_some_and(|state| state.as_ref().and_then(|s| plans_of(s, catalogue, id)).is_some())
     }
 
     /// `unit`: the owner's overlay height column (move: the row's overlay.txt `Yoffset` + height term lifts the
     /// effect; off `D2R_OVERLAY_HEIGHT=0`).
     pub fn overlay_effects(catalogue: &Catalogue, id: u16, origin: [f32; 3], motion: Arc<dyn EffectMotion>,
         unit: crate::classfx::barbarian_warcries::OverlayHeight) -> crate::Result<Self> {
+        Self::overlay_layers(catalogue, id, origin, &|_| motion.clone(), unit)?.pop().ok_or_else(|| bad(format!("0x11 row {id} has no program")))
+    }
+
+    /// Every program of the row's definition; `motion` builds the owner motion of one program's entity scale.
+    pub fn overlay_layers(catalogue: &Catalogue, id: u16, origin: [f32; 3], motion: &dyn Fn(f32) -> Arc<dyn EffectMotion>,
+        unit: crate::classfx::barbarian_warcries::OverlayHeight) -> crate::Result<Vec<Self>> {
         let mut guard = STATE.lock().map_err(|_| bad("cast state poisoned"))?;
         let state = guard.as_mut().ok_or_else(|| bad("cast effects not loaded"))?;
-        let (plan, asset) = plan(state, catalogue, id).ok_or_else(|| bad(format!("0x11 row {id} not prepared")))?;
+        let (plans, asset) = plans_of(state, catalogue, id).ok_or_else(|| bad(format!("0x11 row {id} not prepared")))?;
+        let plans: Vec<MissilePlan> = plans.into_iter().cloned().collect();
+        plans.iter().enumerate().map(|(layer, plan)| Self::overlay_layer(state, plan, layer, asset, origin, motion, unit)).collect()
+    }
+
+    fn overlay_layer(state: &mut super::State, plan: &MissilePlan, layer: usize, asset: &OverlayAsset, origin: [f32; 3],
+        motion: &dyn Fn(f32) -> Arc<dyn EffectMotion>, unit: crate::classfx::barbarian_warcries::OverlayHeight) -> crate::Result<Self> {
+        let (id, vfx) = (table_rows::table_id(asset.id), plan.programs.first());
         let mut offset = plan.offset;
         let lift = crate::classfx::barbarian_warcries::shared_heights().map_or(0., |h| h.lift(&plan.program, unit));
         offset[1] += lift;
@@ -140,7 +180,8 @@ impl CastFx {
         let unit = EffectUnit {
             missile: None,
             program: plan.program.clone(), anchor: origin, delay_s: 0., life_s: live_life, offset,
-            track: None, missile_frames: None, motion, running_for_life: true, hide_at_end: false,
+            track: None, missile_frames: None, motion: motion(vfx.map_or(1., |vfx| vfx.scale)), running_for_life: true,
+            hide_at_end: !held && vfx.is_some_and(|vfx| vfx.hard_kill),
             light: true, label: asset.name.into(), host_ints: Vec::new(), seed: None, policies: Vec::new(), model_missile: false,
         };
         let mana_context = plan.program.replace('\\', "/").eq_ignore_ascii_case(MANA_SHRINE_PROGRAM) && mana_shrine_context_on();
@@ -163,7 +204,7 @@ impl CastFx {
             fx.report.aura = Some(aura_skill);
         }
         // S2C 0x11 one-shot overlays whose `overlay.txt` `StartSound` row is not emitted by `unit_overlays`.
-        if let Some((skill, missile, sound)) = overlay_hit_sound(id) {
+        if let Some((skill, missile, sound)) = overlay_hit_sound(id).filter(|_| layer == 0) {
             crate::map_particles::castapi::push_hit(crate::map_particles::castapi::HitEvent {
                 skill: skill.into(),
                 missile: missile.into(),
@@ -218,7 +259,7 @@ fn paladin_aura_skill_of_overlay(id: u16) -> Option<u32> {
 }
 
 pub(super) fn pack_host(plan: &MissilePlan, sim: &InstanceConfig) -> Option<SimulationHost> {
-    connected_assets().any(|asset| plan.skill == key(asset.id)).then(|| {
+    connected_assets().any(|asset| plan.skill & !(((MAX_LAYERS as u32) - 1) << 16) == key(asset.id, 0)).then(|| {
         if crate::map_particles::castapi::units::is_hit_program(&plan.program) {
             return crate::map_particles::castapi::units::impact_pack_host();
         }
