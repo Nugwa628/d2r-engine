@@ -699,7 +699,7 @@ fn resolve_monster_missile(read: Read, tables: &MonsterTables, missile_name: &st
             return Some(MonsterMissileSpec::Particle(plan));
         }
         // Fallback: model-only missile (e.g. `arrow.json` -> cr_arrow*, skbowarrow*, raven1; `blowdart` -> blowgun).
-        if super::modelmissile::register_row(read, &key.0).is_ok() {
+        if super::modelmissile::register_row(read, &key.0, row, &tables.missiles_json).is_ok() {
             let sub = if vel > 0 { classic_subtiles_per_frame(vel) } else { 0.75 };
             let speed_world_per_s = sub * 2.0 * CLASSIC_HZ;
             return Some(MonsterMissileSpec::Model { missile: key.0.clone(), speed_world_per_s, range_s: range_frames / CLASSIC_HZ });
@@ -2513,6 +2513,7 @@ mod tests {
             Ok(text.as_bytes().to_vec())
         };
         let tables = MonsterTables::load(&read).unwrap();
+        let read = |p: &str| if p.ends_with(".txt") || p == MISSILES_JSON { Err(format!("{p} read again for a shot")) } else { read(p) };
         let speed = |missile: &str| match resolve_monster_missile(&read, &tables, missile, "").unwrap() {
             MonsterMissileSpec::Particle(p) => ("particle", p.speed_world_per_s),
             MonsterMissileSpec::Model { speed_world_per_s, .. } => ("model", speed_world_per_s),

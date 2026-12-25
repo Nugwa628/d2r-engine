@@ -144,24 +144,26 @@ pub fn model_rows(read: Read, names: &[String]) -> Vec<(String, Result<ModelRow,
     names
         .iter()
         .map(|name| {
-            let r = (|| {
-                let row = txt.iter().find(|r| r.get("Missile").is_some_and(|m| m.eq_ignore_ascii_case(name))).ok_or("no missiles.txt row")?;
-                let entity = hd_missile(&map, name).ok_or("no missiles.json key")?;
-                let def = json_of(read, &format!("data/hd/missiles/{entity}.json"))?;
-                let (file, position, orientation, scale, root_override, dnir) = model_entity(&def)?;
-                let lod0 = format!("{}_lod0.model", file.trim_end_matches(".model"));
-                let model = if read(&file).is_ok() {
-                    file
-                } else if read(&lod0).is_ok() {
-                    lod0
-                } else {
-                    return Err(format!("{file}: model not readable (nor _lod0)"));
-                };
-                Ok(ModelRow { missile: name.to_ascii_lowercase(), entity, model, position, orientation, scale, root_override, do_not_inherit_rotation: dnir, vel: int(row, "Vel").unwrap_or(0), range: int(row, "Range").unwrap_or(0) })
-            })();
-            (name.clone(), r)
+            let row = txt.iter().find(|r| r.get("Missile").is_some_and(|m| m.eq_ignore_ascii_case(name)));
+            (name.clone(), row.ok_or_else(|| "no missiles.txt row".to_string()).and_then(|row| model_row(read, name, row, &map)))
         })
         .collect()
+}
+
+/// The model row of missile `name` from its missiles.txt `row` and the missiles.json `map`.
+fn model_row(read: Read, name: &str, row: &BTreeMap<String, String>, map: &Value) -> Result<ModelRow, String> {
+    let entity = hd_missile(map, name).ok_or("no missiles.json key")?;
+    let def = json_of(read, &format!("data/hd/missiles/{entity}.json"))?;
+    let (file, position, orientation, scale, root_override, dnir) = model_entity(&def)?;
+    let lod0 = format!("{}_lod0.model", file.trim_end_matches(".model"));
+    let model = if read(&file).is_ok() {
+        file
+    } else if read(&lod0).is_ok() {
+        lod0
+    } else {
+        return Err(format!("{file}: model not readable (nor _lod0)"));
+    };
+    Ok(ModelRow { missile: name.to_ascii_lowercase(), entity, model, position, orientation, scale, root_override, do_not_inherit_rotation: dnir, vel: int(row, "Vel").unwrap_or(0), range: int(row, "Range").unwrap_or(0) })
 }
 
 static ROWS: Mutex<Option<BTreeMap<String, ModelRow>>> = Mutex::new(None);
@@ -198,12 +200,9 @@ pub fn is_registered(missile: &str) -> bool {
     lookup_row(missile, false).is_some()
 }
 
-pub fn register_row(read: Read, missile: &str) -> Result<ModelRow, String> {
-    let key = missile.to_ascii_lowercase();
-    let row = model_rows(read, std::slice::from_ref(&key))
-        .pop()
-        .map(|(_, r)| r)
-        .unwrap_or_else(|| Err(format!("missile {missile}: not resolved")))?;
+/// Registers the model missile of an already parsed missiles.txt `row`: shots resolve on the frame thread.
+pub fn register_row(read: Read, missile: &str, row: &BTreeMap<String, String>, map: &Value) -> Result<ModelRow, String> {
+    let row = model_row(read, missile, row, map)?;
     add_thrown_rows(vec![row.clone()]);
     Ok(row)
 }
@@ -714,7 +713,8 @@ mod tests {
             ("data/hd/missiles/arrow/arrow_lod0.model".to_string(), b"model".to_vec()),
         ]);
         let read = |rel: &str| files.get(rel).cloned().ok_or_else(|| format!("{rel}: missing"));
-        let registered = register_row(&read, "RegArrow").unwrap();
+        let (rows, map) = (tsv_rows(missiles_txt.as_bytes()), json_of(&read, MISSILES_JSON).unwrap());
+        let registered = register_row(&read, "RegArrow", &rows[0], &map).unwrap();
         assert_eq!(registered.missile, "regarrow");
         assert_eq!(registered.model, "data/hd/missiles/arrow/arrow_lod0.model");
         assert!(is_registered("regarrow"));
@@ -722,7 +722,7 @@ mod tests {
         assert!(model_paths().contains(&registered.model));
         let files_no_model: BTreeMap<String, Vec<u8>> = files.into_iter().filter(|(k, _)| !k.ends_with(".model")).collect();
         let read_missing = |rel: &str| files_no_model.get(rel).cloned().ok_or_else(|| format!("{rel}: missing"));
-        assert!(register_row(&read_missing, "MissingModel").is_err());
+        assert!(register_row(&read_missing, "MissingModel", &rows[1], &map).is_err());
         assert!(!is_registered("missingmodel"));
     }
 

@@ -103,7 +103,7 @@ fn chain(cx: &Ctx, creation: Creation, column: &'static str, extra_vel: i32, col
         match cx.unit_plan(own) {
             Ok(unit) => plan.subs.push(SubPlan { role: SubRole::Unit, plan: unit }),
             Err(e) if is_zero_program_error(row, &e) => {
-                if try_register_model_missile(cx, own) {
+                if try_register_model_missile(cx, own, row) {
                     let unit = empty_row_plan_mode(cx, row, Creation::Single, 0, None, true).map_err(|err| format!("{c} {name}: {err}"))?;
                     plan.subs.push(SubPlan { role: SubRole::Unit, plan: unit });
                 } else if has_carrier_hooks(row) {
@@ -207,12 +207,12 @@ pub(crate) fn empty_row_plan(cx: &Ctx, m: &super::Row, creation: Creation, extra
     empty_row_plan_mode(cx, m, creation, extra_vel, range_override, false)
 }
 
-fn try_register_model_missile(cx: &Ctx, missile: &str) -> bool {
+fn try_register_model_missile(cx: &Ctx, missile: &str, row: &super::Row) -> bool {
     let Some(entity) = hd_missile(&cx.tables.map, missile) else { return false };
     if entity.eq_ignore_ascii_case("null") {
         return false;
     }
-    modelmissile::register_row(cx.read, missile).is_ok()
+    modelmissile::register_row(cx.read, missile, row, &cx.tables.map).is_ok()
 }
 
 pub(crate) fn row_plan_for_generic_at(
@@ -226,7 +226,7 @@ pub(crate) fn row_plan_for_generic_at(
         Ok(plan) => Ok(plan),
         Err(e) if is_zero_program_error(m, &e) => {
             let missile = m.get("Missile").map(String::as_str).unwrap_or("");
-            if try_register_model_missile(cx, missile) {
+            if try_register_model_missile(cx, missile, m) {
                 return empty_row_plan_mode(cx, m, creation, extra_vel, range_override, true);
             }
             if has_carrier_hooks(m) {
