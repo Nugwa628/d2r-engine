@@ -58,64 +58,65 @@ pub fn cast_input(origin: [f32; 3], target: [f32; 3], clip: &str, clip_s: f32, r
     CastInput { origin, target, facing, release, release_rel: None, clip: clip.into(), clip_s, caster: None, grid: castapi::collision() }
 }
 
+/// What a generic cast started, and why any of its units did not.
+#[derive(Debug, Default)]
+pub struct Started {
+    pub units: usize,
+    refused: std::collections::BTreeSet<String>,
+}
+
+impl Started {
+    pub fn refusal(&self) -> Option<String> {
+        (!self.refused.is_empty()).then(|| self.refused.iter().map(String::as_str).collect::<Vec<_>>().join("; "))
+    }
+}
+
 /// Every unit of one generic cast (the cast's units and their range-end contacts) as a live particle instance or queued model missile;
-/// all of them start or none do. Returns the unit count.
-pub fn start_generic(streamer: &mut ParticleStreamer, root: &std::path::Path, cast: &GenericCast, input: &CastInput) -> Result<usize, String> {
+/// a unit that cannot start leaves the others. `Err` when none starts.
+pub fn start_generic(streamer: &mut ParticleStreamer, root: &std::path::Path, cast: &GenericCast, input: &CastInput) -> Result<Started, String> {
     let mut units = cast.spawn(input)?;
     let contacts = cast.ground_hits(input, &units)?;
     units.extend(contacts);
     if units.is_empty() {
-        return Ok(0); // No target in reach of a skill that only acts on targets
+        return Ok(Started::default()); // No target in reach of a skill that only acts on targets
     }
     start_generic_units(streamer, root, units)
 }
 
-fn start_generic_units(streamer: &mut ParticleStreamer, root: &std::path::Path, units: Vec<EffectUnit>) -> Result<usize, String> {
+fn start_generic_units(streamer: &mut ParticleStreamer, root: &std::path::Path, units: Vec<EffectUnit>) -> Result<Started, String> {
     if units.is_empty() {
         return Err("the presenter spawned no unit".into());
     }
-    let total = units.len();
-    let mut particle_units = Vec::new();
-    let mut model_units = Vec::new();
+    let mut started = Started::default();
     for unit in units {
-        if !unit.is_visible() {
-            return Err(format!("unit {:?} has neither a particle program nor a model missile", unit.label));
-        }
-        if !unit.program.is_empty() {
-            particle_units.push(unit);
-        } else {
-            model_units.push(unit);
-        }
-    }
-    let mut verified_models = Vec::with_capacity(model_units.len());
-    if !model_units.is_empty() {
-        if !modelmissile::modelmissile_on() {
-            return Err(format!("model missiles off ({}=0)", modelmissile::OFF_ENV_MODELMISSILE));
-        }
-        for unit in model_units {
-            let missile = unit
-                .missile
-                .as_deref()
-                .filter(|m| !m.is_empty())
-                .ok_or_else(|| format!("model missile unit {:?} has no missile row", unit.label))?
-                .to_owned();
-            if !modelmissile::is_registered(&missile) {
-                return Err(format!("model missile {missile} is not registered"));
+        match start_generic_unit(streamer, root, unit) {
+            Ok(()) => started.units += 1,
+            Err(why) => {
+                started.refused.insert(why);
             }
-            verified_models.push((missile, unit));
         }
     }
-    let mut started = Vec::with_capacity(particle_units.len());
-    for unit in particle_units {
+    if started.units == 0 { Err(started.refusal().unwrap_or_default()) } else { Ok(started) }
+}
+
+fn start_generic_unit(streamer: &mut ParticleStreamer, root: &std::path::Path, unit: EffectUnit) -> Result<(), String> {
+    if !unit.is_visible() {
+        return Err(format!("unit {:?} has neither a particle program nor a model missile", unit.label));
+    }
+    if !unit.program.is_empty() {
         let program = unit.program.clone();
-        started.push(CastFx::equipment_fx(root, &streamer.catalogue, unit).map_err(|e| format!("{program}: {e}"))?);
+        let fx = CastFx::equipment_fx(root, &streamer.catalogue, unit).map_err(|e| format!("{program}: {e}"))?;
+        streamer.casts.push(fx);
+        return Ok(());
     }
-    streamer.casts.extend(started);
-    for (missile, unit) in verified_models {
-        let queued = modelmissile::queue_motion_launch(&missile, unit.anchor, unit.motion, unit.life_s, unit.delay_s);
-        debug_assert!(queued, "validated model missile {missile} failed to queue");
+    if !modelmissile::modelmissile_on() {
+        return Err(format!("model missiles off ({}=0)", modelmissile::OFF_ENV_MODELMISSILE));
     }
-    Ok(total)
+    let missile = unit.missile.as_deref().filter(|m| !m.is_empty()).ok_or_else(|| format!("model missile unit {:?} has no missile row", unit.label))?;
+    if !modelmissile::queue_motion_launch(missile, unit.anchor, unit.motion, unit.life_s, unit.delay_s) {
+        return Err(format!("model missile {missile} is not registered"));
+    }
+    Ok(())
 }
 
 /// The one dispatch order of a cast of `skill`: retail presenter, generic presenter, WITHHELD. `input` builds the cast only
@@ -129,7 +130,10 @@ pub fn dispatch(streamer: &mut ParticleStreamer, root: &std::path::Path, skill: 
             let Some(cast) = castapi::generic_cast(skill) else { return Handled::Done(castapi::withheld_line(skill)) };
             let input = input();
             match start_generic(streamer, root, &cast, &input) {
-                Ok(units) => Handled::Done(Some(format!("generic presenter: skill {skill} {} {units} units from {:?} to {:?}", cast.name(), input.origin, input.target))),
+                Ok(started) => {
+                    let refused = started.refusal().map(|why| format!("; not drawn: {why}")).unwrap_or_default();
+                    Handled::Done(Some(format!("generic presenter: skill {skill} {} {} units from {:?} to {:?}{refused}", cast.name(), started.units, input.origin, input.target)))
+                }
                 Err(e) => Handled::Done(castapi::withhold_once(skill, &format!("skill {skill} {}: {e}", cast.name()))),
             }
         }
@@ -489,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn start_generic_units_routes_pure_model_missiles_and_checks_atomically() {
+    fn start_generic_units_routes_model_missiles_and_drops_only_what_cannot_start() {
         let _guard = MODEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = modelmissile::drain_queued();
         let mut streamer = empty_streamer();
@@ -511,7 +515,7 @@ mod tests {
         assert_eq!(modelmissile::drain_queued(), 0);
 
         register_test_model("generic_registered_bolt");
-        let count = start_generic_units(
+        let started = start_generic_units(
             &mut streamer,
             root,
             vec![
@@ -520,11 +524,11 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(count, 2);
+        assert_eq!((started.units, started.refusal()), (2, None));
         assert!(streamer.casts.is_empty());
         assert_eq!(modelmissile::drain_queued(), 2);
 
-        let err = start_generic_units(
+        let started = start_generic_units(
             &mut streamer,
             root,
             vec![
@@ -532,10 +536,11 @@ mod tests {
                 test_unit("missing/test.particles", Some("missing_fx"), false),
             ],
         )
-        .unwrap_err();
-        assert!(err.contains("missing/test.particles"), "{err}");
+        .unwrap();
+        assert_eq!(started.units, 1);
+        assert!(started.refusal().unwrap().contains("missing/test.particles"));
         assert!(streamer.casts.is_empty());
-        assert_eq!(modelmissile::drain_queued(), 0);
+        assert_eq!(modelmissile::drain_queued(), 1);
     }
 }
 

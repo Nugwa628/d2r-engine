@@ -110,9 +110,30 @@ fn every_learnable_skill_names_what_it_draws() {
     });
     let found = found.into_inner().unwrap();
     let text = std::iter::once(HEAD).chain(found.values().map(|(line, _)| line.as_str())).collect::<Vec<_>>().join("\n");
-    for (key, refused) in crate::map_particles::cast::unit_overlay_plans_test(&read).into_iter().filter_map(|(key, plan)| Some((key, plan.err()?))) {
-        println!("unit overlay {key:x} not prepared: {refused}");
+    let packed: BTreeMap<u32, _> = super::class_plans(&read, false).into_iter().filter_map(|(id, plan)| Some((id, plan.ok()?))).collect();
+    for &(id, row) in &learnable {
+        let (Some(plan), Ok(cast)) = (packed.get(&id), crate::map_particles::castapi::resolve_pack_plan(&read, id)) else { continue };
+        let held: BTreeSet<&str> = plan.all().into_iter().map(|p| p.program.as_str()).collect();
+        let missing = cast.all().into_iter().filter(|p| !held.contains(p.program.as_str())).count();
+        assert_eq!(missing, 0, "skill {id} {}: programs its class plan does not pack", cell(row, "skill"));
     }
+    let mut plans: Vec<_> = learnable.iter().filter_map(|&(id, _)| crate::map_particles::castapi::resolve_pack_plan(&read, id).ok()).collect();
+    for (key, plan) in crate::map_particles::cast::unit_overlay_plans_test(&read) {
+        match plan {
+            Ok(plan) => plans.push(plan),
+            Err(refused) => println!("unit overlay {key:x} not prepared: {refused}"),
+        }
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| while let Some(plan) = plans.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                for (program, why) in crate::map_particles::cast::unbound_programs(std::path::Path::new("."), plan) {
+                    println!("not bound {} {}: {program}: {why}", plan.skill, plan.skill_name);
+                }
+            });
+        }
+    });
     println!("{} skills, {} active ones place no cast unit", found.len(), found.values().filter(|(_, undrawn)| *undrawn).count());
     match std::env::var_os("D2R_SKILL_AUDIT_OUT") {
         Some(path) => std::fs::write(path, text).unwrap(),

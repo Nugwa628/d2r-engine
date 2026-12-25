@@ -2319,6 +2319,41 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
     Some(State { plans, timelines, effects, announced: BTreeSet::new(), missiles, lazy: None })
 }
 
+fn direct_base_options() -> crate::prepared::packaging::PackOptions {
+    crate::prepared::packaging::PackOptions {
+        soft_all_records: true,
+        painted_meshes: true,
+        axial_quads: true,
+        default_mesh_adapter: true,
+        soft_billboards: super::castapi::druid::soft_billboard_on(),
+        light_receiver: true,
+        ..Default::default()
+    }
+}
+
+fn direct_options(p: &MissilePlan, spec: &crate::prepared::packaging::EffectSpec, opt: crate::prepared::packaging::PackOptions) -> crate::prepared::packaging::PackOptions {
+    let opt = missile_pack_options(spec, p, opt);
+    let opt = super::castapi::druid::armageddon_pack_options(p, spec, opt);
+    let opt = super::castapi::boss_deaths::catapult_pack_options(p, spec, opt);
+    #[cfg(feature = "map-viewer")]
+    let opt = super::castapi::revealed_missiles::fire_options(p, opt);
+    opt
+}
+
+/// The programs of `plan` that do not bind, each with the reason a cast would get.
+#[cfg(test)]
+pub(crate) fn unbound_programs(repo: &Path, plan: &MissilePlan) -> Vec<(String, String)> {
+    use crate::prepared::packaging::direct::{DirectSession, bind_direct_effect};
+    let legacy = repo.join(EXTRACTED);
+    let session = DirectSession::shared(&legacy).unwrap_or_else(|e| panic!("{}", e.0));
+    unique_bindings(std::slice::from_ref(plan)).into_iter().filter_map(|p| {
+        let spec = missile_pack_spec(&p);
+        let opt = direct_options(&p, &spec, direct_base_options());
+        let bound = bind_direct_effect(&session, &spec, &opt).map_err(|e| e.0).and_then(|e| NativeEffect::load(&legacy, e).map_err(|e| e.to_string()));
+        Some((p.program, bound.err()?))
+    }).collect()
+}
+
 /// Build cast plans directly in memory from `.particles`
 /// via `DirectSession` + `bind_direct_effect` + `NativeEffect::load` — zero 600-frame `.pack`
 /// bake, zero `<prepared>/cast-sorc*` disk writes, zero PNG conversions.
@@ -2368,24 +2403,12 @@ fn build_phased_direct(
     super::castbg::conversion_step(1, 1);
 
     let ok_plans: Vec<MissilePlan> = plans.values().filter_map(|p| p.as_ref().ok().cloned()).collect();
-    let base_opt = crate::prepared::packaging::PackOptions {
-        soft_all_records: true,
-        painted_meshes: true,
-        axial_quads: true,
-        default_mesh_adapter: true,
-        soft_billboards: super::castapi::druid::soft_billboard_on(),
-        light_receiver: true,
-        ..Default::default()
-    };
+    let base_opt = direct_base_options();
     let unique: Vec<MissilePlan> = unique_bindings(&ok_plans);
     let mut job_specs: std::collections::HashMap<String, (crate::prepared::packaging::EffectSpec, crate::prepared::packaging::PackOptions, String)> =
         std::collections::HashMap::new();
     for (spec, p) in pack_specs(&unique).into_iter().zip(&unique) {
-        let opt = missile_pack_options(&spec, p, base_opt.clone());
-        let opt = super::castapi::druid::armageddon_pack_options(p, &spec, opt);
-        let opt = super::castapi::boss_deaths::catapult_pack_options(p, &spec, opt);
-        #[cfg(feature = "map-viewer")]
-        let opt = super::castapi::revealed_missiles::fire_options(p, opt);
+        let opt = direct_options(p, &spec, base_opt.clone());
         job_specs.entry(p.program.to_ascii_lowercase()).or_insert((spec, opt, p.skill_name.clone()));
     }
     for p in &ok_plans {
@@ -3627,7 +3650,8 @@ impl CastFx {
         let mut guard = STATE.lock().map_err(|_| bad("cast state poisoned"))?;
         let state = Option::as_mut(&mut *guard).ok_or_else(|| bad("cast effects not loaded"))?;
         if !state.has_effect_or_lazy(&u.program) {
-            let e = catalogue.effects.get(&u.program).ok_or_else(|| bad(format!("{} not in the catalogue", u.program)))?;
+            let refusal = || state.lazy.as_ref().and_then(|l| l.refusal(&u.program)).unwrap_or_else(|| format!("{} not in the catalogue", u.program));
+            let e = catalogue.effects.get(&u.program).ok_or_else(|| bad(refusal()))?;
             let hitch_span = d2r_assets::hitch::span(format!("cast equipment effect load {}", u.program));
             // The program loaded off the frame thread at catalogue time (effect_preload), else inline.
             let n = Arc::new(match crate::effect_preload::take(&u.program) {

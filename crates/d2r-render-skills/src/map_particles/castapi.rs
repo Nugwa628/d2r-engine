@@ -632,7 +632,7 @@ pub fn generic_pack_plan(skill: u32) -> Option<MissilePlan> {
     joined_plans(cast, event)
 }
 
-fn joined_plans(cast: Option<MissilePlan>, event: Option<MissilePlan>) -> Option<MissilePlan> {
+pub(crate) fn joined_plans(cast: Option<MissilePlan>, event: Option<MissilePlan>) -> Option<MissilePlan> {
     match (cast, event) {
         (Some(mut cast), Some(event)) => {
             cast.subs.push(unit_sub(event));

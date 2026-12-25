@@ -2119,7 +2119,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
                 if let Err(e) = &plan {
                     lines.push((id, format!("{name} ({id}, {class}): WITHHELD (target state: {e})")));
                 }
-                out.push((id, plan));
+                out.push((id, plan.map(|p| if hard { p } else { with_missiles(r, id, p) })));
                 continue;
             }
         }
@@ -2135,7 +2135,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
                 if let Err(e) = &plan {
                     lines.push((id, format!("{name} ({id}, {class}): WITHHELD (state skill: {e})")));
                 }
-                out.push((id, plan));
+                out.push((id, plan.map(|p| if hard { p } else { with_missiles(r, id, p) })));
                 continue;
             }
         }
@@ -2219,6 +2219,12 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
 enum ClassPlanSource {
     Missile(MissilePlan),
     CasterOnly { plan: MissilePlan, missile_err: String },
+}
+
+/// The plan of a mod's state skill with the missiles the skill launches too, so both are packed.
+fn with_missiles(r: Read, id: u32, state: MissilePlan) -> MissilePlan {
+    let missiles = crate::map_particles::castapi::resolve_pack_plan(r, id).ok();
+    crate::map_particles::castapi::joined_plans(Some(state), missiles).expect("the state plan is present")
 }
 
 fn format_missile_target(p: &MissilePlan) -> String {
@@ -2642,6 +2648,27 @@ mod tests {
         // Non-retail skill with neither missile nor castoverlay stays withheld.
         let err = resolve_class_plan(&read, 913, "test_bare_melee", false, &Ok(None)).err().expect("expected bare melee to stay withheld");
         assert!(err.contains("no castoverlay"), "{err}");
+    }
+
+    #[test]
+    fn a_mod_state_skill_packs_the_missiles_it_launches_too() {
+        let entity = |program: &str| serde_json::json!({"entities": [{"name": "root", "components": [{"type": "VfxDefinitionComponent", "filename": program}]}]}).to_string();
+        let files: BTreeMap<&str, String> = BTreeMap::from([
+            (SKILLS_TXT, "skill\t*Id\tcharclass\tskilldesc\tanim\taurastate\tauralencalc\tcltmissile\ntest_state_bolt\t910\tama\tdesc\tSC\tteststate\t50\ttestbolt\n".into()),
+            (STATES_TXT, "state\toverlay1\nteststate\ttestaura\n".into()),
+            (OVERLAY_TXT, "overlay\tCharacter\ntestaura\tCommon\n".into()),
+            (crate::map_particles::cast::MISSILES_TXT, "Missile\tVel\tVelLev\tRange\ntestbolt\t16\t0\t30\n".into()),
+            (crate::map_particles::cast::MISSILES_JSON, serde_json::json!({"testbolt": "test_bolt"}).to_string()),
+            ("data/hd/missiles/test_bolt.json", entity("fx/test_bolt.particles")),
+            ("data/hd/overlays/common/testaura.json", entity("fx/test_aura.particles")),
+        ]);
+        let read = |rel: &str| files.get(rel).map(|v| v.clone().into_bytes()).ok_or_else(|| format!("{rel} absent"));
+        let rows = |table: &str| tsv_rows(&read(table).unwrap());
+        let (skills, states, overlays) = (rows(SKILLS_TXT), rows(STATES_TXT), rows(OVERLAY_TXT));
+        let state = plan_of_buff(&class_buff_plan(&read, 910, &skills[0], &states, &overlays, &Ok(None)).unwrap());
+        let plan = with_missiles(&read, 910, state);
+        let programs: Vec<&str> = plan.all().iter().map(|p| p.program.as_str()).filter(|p| !p.is_empty()).collect();
+        assert_eq!(programs, ["fx/test_aura.particles", "fx/test_bolt.particles"]);
     }
 
     #[test]
