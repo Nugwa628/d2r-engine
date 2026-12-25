@@ -218,6 +218,20 @@ pub struct MonsterProjectile {
     pub foes: Vec<u32>,
     /// Map-plan HD ground point the server gave the caster: the start of its shots while its body is not drawn.
     pub origin_xz: Option<[f32; 2]>,
+    /// The caster fights for the players.
+    pub allied: bool,
+}
+
+impl MonsterProjectile {
+    fn prey(&self) -> Prey {
+        if crate::classfx::amazon::is_friendly_or_trap(&self.monstats) {
+            Prey::Monsters
+        } else if self.allied {
+            Prey::Unknown
+        } else {
+            Prey::Defenders
+        }
+    }
 }
 
 /// Model missile flight queued by a connected monster ranged attack (e.g. `cr_arrow1`, `skbowarrow1`, `raven1`, `blowgun`).
@@ -229,8 +243,17 @@ pub struct MonsterModelLaunch {
     pub speed: f32,
     pub life_s: f32,
     pub delay_s: f32,
-    /// The shooter fights for the players: the missile ends at the monster it hits.
-    pub hits_monsters: bool,
+    pub prey: Prey,
+}
+
+/// Whom a server unit's missile ends at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prey {
+    Monsters,
+    /// The players and their minions.
+    Defenders,
+    /// A revived monster, whose targets are not told apart from its own side here.
+    Unknown,
 }
 
 static QUEUE: Mutex<Vec<TrapCast>> = Mutex::new(Vec::new());
@@ -757,6 +780,7 @@ fn monster_tables(read: Read) -> Result<Arc<MonsterTables>, String> {
 pub(crate) fn prepare_monster_tables(read: Read) {
     if on() {
         let _ = monster_tables(read);
+        crate::map_particles::defenders::note_sizes(read);
     }
     super::andariel::prepare(read);
     super::boss_deaths::prepare(read);
@@ -781,7 +805,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
         let len = dx.hypot(dz);
         let dir = if len > 1e-4 { [dx / len, 0.0, dz / len] } else { [0.0, 0.0, 1.0] };
         let mon_lower = c.monstats.to_ascii_lowercase();
-        let hits_monsters = crate::classfx::amazon::is_friendly_or_trap(&mon_lower);
+        let prey = c.prey();
         let mut units: Vec<EffectUnit> = Vec::new();
         let mut models: Vec<MonsterModelLaunch> = Vec::new();
         match c.kind {
@@ -826,14 +850,16 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                 let Some(spec) = resolve_monster_missile(read, &tables, mname, "") else { continue };
                 match spec {
                     MonsterMissileSpec::Model { missile, speed_world_per_s, range_s } => {
-                        models.push(MonsterModelLaunch { missile, origin, dir, speed: speed_world_per_s, life_s: range_s, delay_s, hits_monsters });
+                        models.push(MonsterModelLaunch { missile, origin, dir, speed: speed_world_per_s, life_s: range_s, delay_s, prey });
                     }
                     MonsterMissileSpec::Particle(mut plan) => {
                         if mon_lower.starts_with("catapult") && plan.speed_world_per_s <= 0.0 {
                             let sub = classic_subtiles_per_frame(12);
                             plan.speed_world_per_s = sub * 2.0 * CLASSIC_HZ;
                         }
-                        units.push(monster_straight_unit(&plan, origin, dir, delay_s, format!("mon {} {mname}", c.monster)));
+                        let mut unit = monster_straight_unit(&plan, origin, dir, delay_s, format!("mon {} {mname}", c.monster));
+                        unit.missile = Some(plan.missile.clone());
+                        units.push(unit);
                     }
                 }
             }
@@ -917,7 +943,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                     match generic_monster_units(&cast, origin, aim, dir, &foes) {
                         Ok(found) if !found.is_empty() => {
                             let (model, program): (Vec<_>, Vec<_>) = found.into_iter().partition(|u| u.model_missile);
-                            models.extend(model.into_iter().filter_map(|u| model_launch(u, hits_monsters)));
+                            models.extend(model.into_iter().filter_map(|u| model_launch(u, prey)));
                             start_monster_units(s, root_path, &c, origin, aim, program, models);
                             continue;
                         }
@@ -933,7 +959,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         } else {
                             0.0
                         };
-                        models.push(MonsterModelLaunch { missile, origin, dir, speed: speed_world_per_s, life_s: range_s, delay_s, hits_monsters });
+                        models.push(MonsterModelLaunch { missile, origin, dir, speed: speed_world_per_s, life_s: range_s, delay_s, prey });
                     }
                     MonsterMissileSpec::Particle(plan) => match sk.srvdofunc {
                         // Nova rings (PrimeIceNova 190, MephFrostNova 346, DiabFire 195, Baal Nova 316, Frost Nova 44, Nova 48, Poison Nova 92)
@@ -1575,7 +1601,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 0.0
                             };
                             let mut unit = monster_straight_unit(&plan, origin, dir, delay_s, format!("mon {} {}", c.monster, sk.name));
-                            unit.missile = hits_monsters.then(|| plan.missile.clone());
+                            unit.missile = Some(plan.missile.clone());
                             units.push(unit);
                             // Mephisto Skull Missile (334) and Baal Monster Spawn (286): emit their landing impact burst
                             // (`mephistoexplosion` / `baal spawn monsters exp`) on arrival.
@@ -1659,9 +1685,32 @@ fn generic_monster_units(cast: &super::GenericCast, origin: [f32; 3], aim: [f32;
     })
 }
 
-fn model_launch(u: EffectUnit, hits_monsters: bool) -> Option<MonsterModelLaunch> {
+fn model_launch(u: EffectUnit, prey: Prey) -> Option<MonsterModelLaunch> {
     let (_, dir) = u.motion.path(0.0);
-    Some(MonsterModelLaunch { missile: u.missile?, origin: u.anchor, dir, speed: u.motion.speed_at(0.0), life_s: u.life_s, delay_s: u.delay_s, hits_monsters })
+    Some(MonsterModelLaunch { missile: u.missile?, origin: u.anchor, dir, speed: u.motion.speed_at(0.0), life_s: u.life_s, delay_s: u.delay_s, prey })
+}
+
+/// The direction and speed of a motion that goes straight on; None for every other motion.
+fn straight_course(motion: &dyn EffectMotion, life_s: f32) -> Option<([f32; 3], f32)> {
+    let (_, dir) = motion.path(0.0);
+    let speed = motion.speed_at(0.0);
+    let (end, _) = motion.path(life_s);
+    let off = (0..3).map(|j| (end[j] - dir[j] * speed * life_s).abs()).fold(0.0, f32::max);
+    (speed > 0.0 && dir[1] == 0.0 && off < 0.05).then_some((dir, speed))
+}
+
+/// The flight time of a server unit's shot up to the first wall. Ground the plan does not know never stops it.
+fn wall_life(missile: &str, origin: [f32; 3], dir: [f32; 3], life_s: f32) -> f32 {
+    let Some((grid, row)) = super::collision().zip(crate::map_particles::cast::missile_row(missile)) else { return life_s };
+    wall_end(&grid, row, origin, dir, life_s)
+}
+
+fn wall_end(grid: &d2r_game::walkability::CollisionGrid, mut row: d2r_game::missile_collision::MissileRow, origin: [f32; 3], dir: [f32; 3], life_s: f32) -> f32 {
+    use d2r_game::missile_collision::{BlockCause, End};
+    row.range = (life_s * CLASSIC_HZ).round() as i32;
+    let contact = crate::map_particles::cast::trace_dirs(grid, &row, origin, &[dir]).into_iter().next();
+    let contact = contact.filter(|c| matches!(c.end, End::Barrier(b) if b.cause == BlockCause::Flags));
+    crate::map_particles::cast::wall_range_s(contact.as_ref(), life_s)
 }
 
 fn start_monster_units(
@@ -1671,22 +1720,39 @@ fn start_monster_units(
     origin: [f32; 3],
     aim: [f32; 3],
     units: Vec<EffectUnit>,
-    models: Vec<MonsterModelLaunch>,
+    mut models: Vec<MonsterModelLaunch>,
 ) {
+    for m in &mut models {
+        m.life_s = wall_life(&m.missile, m.origin, m.dir, m.life_s);
+    }
     if !models.is_empty() {
         MONSTER_MODEL_LAUNCHES.lock().unwrap_or_else(|e| e.into_inner()).extend(models);
     }
     let mut started = 0;
     let total = units.len();
-    let shot = match c.kind {
-        MonsterProjectileKind::SkillCast { skill, .. } if crate::classfx::amazon::is_friendly_or_trap(&c.monstats) => Some(skill),
-        _ => None,
+    let skill = match c.kind {
+        MonsterProjectileKind::SkillCast { skill, .. } => skill,
+        MonsterProjectileKind::RangedAttack { .. } => crate::classfx::amazon::ATTACK,
     };
-    for unit in units {
+    for mut unit in units {
         let missile = unit.missile.clone();
+        let course = straight_course(&*unit.motion, unit.life_s);
+        let mut walled = false;
+        if let Some((missile, (dir, _))) = missile.as_ref().zip(course) {
+            let life_s = wall_life(missile, unit.anchor, dir, unit.life_s);
+            walled = life_s < unit.life_s;
+            unit.life_s = life_s;
+        }
         if let Ok(mut fx) = super::super::cast::CastFx::equipment_fx(root_path, &s.catalogue, unit) {
-            if let Some((skill, missile)) = shot.zip(missile) {
-                fx.end_at_monsters(&missile, skill);
+            if walled {
+                fx.rest_at_end();
+            }
+            if let Some(missile) = missile {
+                match c.prey() {
+                    Prey::Monsters => fx.end_at_monsters(&missile, skill),
+                    Prey::Defenders => fx.end_at_defenders(&missile, course),
+                    Prey::Unknown => {}
+                }
             }
             s.casts.push(fx);
             started += 1;
@@ -2361,6 +2427,31 @@ mod tests {
         ] {
             assert!(MONSTER_PACK_MISSILES.contains(&want), "missing {want}");
         }
+    }
+
+    #[test]
+    fn a_shot_stops_at_a_wall_but_not_at_unknown_ground() {
+        let row = d2r_game::missile_collision::MissileRow { vel: 20, max_vel: 20, range: 10, collide_type: 3, collide_kill: true, size: 1, ..Default::default() };
+        let end = |flags: u16, known: u8| {
+            let (w, h) = (64u32, 16u32);
+            let mut grid = d2r_game::walkability::CollisionGrid { width: w, height: h, flags: vec![0; (w * h) as usize], known: vec![1; (w * h) as usize], sha256: String::new() };
+            for y in 0..h {
+                let at = (y * w + 20) as usize;
+                (grid.flags[at], grid.known[at]) = (flags, known);
+            }
+            wall_end(&grid, row.clone(), [11.0, 0.0, 11.0], [1.0, 0.0, 0.0], 1.2)
+        };
+        let wall = end(0x4, 1);
+        assert!((0.56..=0.68).contains(&wall), "29 units away at 46.9 units/s: {wall}");
+        assert_eq!(end(0, 1), 1.2, "open ground: the whole life, not the row's shorter range");
+        assert_eq!(end(0, 0), 1.2, "ground the plan does not know");
+    }
+
+    #[test]
+    fn only_straight_motions_have_a_course() {
+        let dir = [1.0, 0.0, 0.0];
+        assert_eq!(straight_course(&Straight { dir, speed: 30.0, range_s: 2.0 }, 2.0), Some((dir, 30.0)));
+        assert_eq!(straight_course(&Fixed { dir }, 2.0), None);
     }
 
     #[test]
