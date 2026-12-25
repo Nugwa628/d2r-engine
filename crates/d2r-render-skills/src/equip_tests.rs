@@ -652,4 +652,9 @@ fn a_generic_attack_with_several_variants_plays_its_first() {
     let Ok((label, clip, fallback)) = skill_action(&states, &plrmode(), 327, "A1", "ht2") else { panic!("no clip") };
     assert_eq!((label.as_str(), clip.as_str(), fallback), ("State_Attack1", "ht2_a", false));
     assert_eq!(skill_action(&states, &plrmode(), 327, "A1", "1hs").unwrap().1, "hth_a");
+    let one_bare_hand = json!({"states": [
+        {"_name": "State_Attack1", "modeId": 6, "skillIndex": -1, "animationBindings": {"hth": ["hth_a"], "ht2": ["ht2_a", "ht2_b"]}},
+    ]});
+    assert_eq!(skill_action_of(&one_bare_hand, &plrmode(), 327, false, "A1", "ht2").unwrap(), ("State_Attack1".into(), "ht2_a".into(), false));
+    assert_eq!(skill_action_of(&one_bare_hand, &plrmode(), 327, true, "A1", "ht2").unwrap(), ("State_Attack1".into(), "hth_a".into(), true), "a retail skill as before");
 }
