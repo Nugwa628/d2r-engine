@@ -804,8 +804,8 @@ impl EffectInstance {
             return false;
         }
         self.program.layers.iter().enumerate().any(|(i, lp)| {
-            lp.evolve().is_pure_parallel_evolve()
-                && self.pools[i].particles.len() >= PVM_EVOLVE_PAR_MIN
+            self.pools[i].particles.len() >= PVM_EVOLVE_PAR_MIN
+                && lp.evolve().is_pure_parallel_evolve()
                 && self.pools[i].particles.iter().filter(|p| !p.is_dead()).count() >= PVM_EVOLVE_PAR_MIN
         })
     }
