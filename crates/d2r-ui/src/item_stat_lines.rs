@@ -44,6 +44,7 @@
 //! the single lines.
 //!
 //! Rules here:
+//! - descfunc 23 (reanimate): the value and the monstats name of the param (`*hcIdx`).
 //! - Worded: descfunc 19 and 29 (through the existing [`format_value`]), 13 and 14 (charstats template +
 //!   [`format_value`]), 15, 16, 24, 27, 28 ([`sprintf`], `%d` / `%+d` / `%u` / `%s` in order, every value used).
 //! - Order: `descpriority` descending, then stat id ascending (= file order); a group line takes the highest member
@@ -79,7 +80,7 @@
 //! - descfunc 19 rows with param bits (including item_elemskill), and negative rows with distinct
 //!   templates whose signed behavior is still untraced. The hpregen sign is evidenced by Blizzard's Honor
 //!   and Malice listings and the installed ModStr2l / ModStr2w formats.
-//! - descfuncs 5, 11, 12, 22, 23 (value scaling / monster type / monstats names not traced).
+//! - descfuncs 5, 11, 12, 22 (value scaling / monster type not traced).
 //! - descfunc 24 argument order current / maximum (HYPOTHESIS: the classic "(current/max Charges)").
 //! - `descstr2` is joined with one space (HYPOTHESIS).
 //! - With an incomplete list, every group or pair member becomes `ListIncomplete` (its partner may follow).
@@ -90,12 +91,14 @@ use std::collections::{BTreeMap, HashMap};
 use crate::advanced_stats_panel::{ITEM_MODIFIERS, ITEMSTATCOST, format_value, strings_en};
 use crate::item_tooltip::{Line, Tint};
 use crate::skill_tree_panel::class_index;
+use d2r_assets::monster_catalog;
 
 pub const SKILLS: &str = "data/global/excel/skills.txt";
 pub const SKILLDESC: &str = "data/global/excel/skilldesc.txt";
 pub const PLAYERCLASS: &str = "data/global/excel/playerclass.txt";
 pub const CHARSTATS: &str = "data/global/excel/charstats.txt";
 pub const SKILL_STRINGS: &str = "data/local/lng/strings/skills.json";
+pub const MONSTER_STRINGS: &str = "data/local/lng/strings/monsters.json";
 
 /// Damage stat pairs whose combined wording is not traced (module note).
 pub const DAMAGE_PAIRS: [(u16, u16); 7] = [(17, 18), (21, 22), (23, 24), (48, 49), (50, 51), (52, 53), (54, 55)];
@@ -298,11 +301,13 @@ pub struct ClassStrings {
     pub only: Option<String>,
 }
 
-/// The names the skill descfuncs fill in. Empty (`Default`) = every skill line is unknown.
+/// The names the skill and monster descfuncs fill in. Empty (`Default`) = every such line is unknown.
 #[derive(Clone, Debug, Default)]
 pub struct SkillNames {
     skills: BTreeMap<u16, SkillName>,
     classes: Vec<ClassStrings>,
+    /// monstats.txt `*hcIdx` -> localized `NameStr`.
+    monsters: HashMap<u32, String>,
 }
 
 impl SkillNames {
@@ -322,7 +327,15 @@ impl SkillNames {
                 d2r_assets::item_catalog::insert_namespaced_strings(&mut strings, &rel, &bytes, d2r_assets::item_catalog::DEFAULT_LANGUAGE);
             }
         }
-        Self::parse(&text(SKILLS)?, &text(SKILLDESC)?, &text(PLAYERCLASS)?, &text(CHARSTATS)?, &strings)
+        let mut names = Self::parse(&text(SKILLS)?, &text(SKILLDESC)?, &text(PLAYERCLASS)?, &text(CHARSTATS)?, &strings)?;
+        if let (Ok(monstats), Ok(plain)) = (text(monster_catalog::MONSTATS), text(MONSTER_STRINGS)) {
+            let mut strings = strings_en(&plain).unwrap_or_default();
+            for (rel, bytes) in files.namespaced_strings().iter().filter_map(|rel| Some((rel, files.read(rel).ok()?))) {
+                d2r_assets::item_catalog::insert_namespaced_strings(&mut strings, rel, &bytes, d2r_assets::item_catalog::DEFAULT_LANGUAGE);
+            }
+            names.monsters = monster_names(&monstats, &strings);
+        }
+        Ok(names)
     }
 
     /// `strings`: `item-modifiers.json` and `skills.json` text by key. charstats rows follow the playerclass order
@@ -356,7 +369,7 @@ impl SkillNames {
                 only: text(cell(&r, cols[4])),
             })
             .collect();
-        Ok(Self { skills, classes })
+        Ok(Self { skills, classes, monsters: HashMap::new() })
     }
 
     pub fn skill(&self, id: u16) -> Option<&SkillName> {
@@ -366,6 +379,17 @@ impl SkillNames {
     pub fn class(&self, class: usize) -> Option<&ClassStrings> {
         self.classes.get(class)
     }
+
+    pub fn monster(&self, id: u32) -> Option<&str> {
+        self.monsters.get(&id).map(String::as_str)
+    }
+}
+
+fn monster_names(monstats_txt: &str, strings: &HashMap<String, String>) -> HashMap<u32, String> {
+    let (head, rows) = header(monstats_txt);
+    let col = |name: &str| head.iter().position(|h| *h == name);
+    let (Some(id), Some(name)) = (col("*hcIdx"), col("NameStr")) else { return HashMap::new() };
+    rows.filter_map(|r| Some((cell(&r, id).parse().ok()?, strings.get(cell(&r, name))?.clone()))).collect()
 }
 
 /// One value for [`sprintf`].
@@ -666,16 +690,14 @@ fn format_stat_lines_inner(
         if values.iter().any(|v| *v != Some(first)) {
             continue;
         }
-        match group_line(text, members, first) {
-            Ok(line) => {
-                for m in members {
-                    merged.remove(&(*m, 0));
-                }
-                let top = members.iter().map(|m| prio(*m)).max().unwrap_or(0);
-                let low = members.iter().copied().min().unwrap_or(0);
-                keyed.push((top, low, StatLine::Text { ids: members.clone(), text: line }));
+        // Without a group text the members keep their own lines.
+        if let Ok(line) = group_line(text, members, first) {
+            for m in members {
+                merged.remove(&(*m, 0));
             }
-            Err(why) => take(&mut merged, &mut keyed, why),
+            let top = members.iter().map(|m| prio(*m)).max().unwrap_or(0);
+            let low = members.iter().copied().min().unwrap_or(0);
+            keyed.push((top, low, StatLine::Text { ids: members.clone(), text: line }));
         }
     }
     // One stat's params in descending order (module note); the stable sort below keeps it.
@@ -952,7 +974,8 @@ fn line(text: &StatText, row: &StatTextRow, names: &SkillNames, param: u32, valu
     };
     match row.func {
         Some(f @ (1..=4 | 6..=9 | 20 | 21)) => {
-            if row.param_bits > 0 {
+            // A text that shows no number (`descval` 0) loses nothing without the param.
+            if row.param_bits > 0 && row.desc_val != Some(0) {
                 return Err(Why::ParamNotWorded);
             }
             format_classic(f, row.desc_val, template(true)?, int(value)?, &row.str2_key, row.str2.as_ref())
@@ -1030,6 +1053,14 @@ fn line(text: &StatText, row: &StatTextRow, names: &SkillNames, param: u32, valu
             sprintf(template(false)?, &[Arg::Int(value), Arg::Int(level), Arg::Str(skill_name(id)?)]).ok_or(Why::Template)
         }
         Some(16) => sprintf(template(false)?, &[Arg::Int(value), Arg::Str(skill_name(param)?)]).ok_or(Why::Template),
+        Some(23) => {
+            let monster = names.monster(param).ok_or(Why::NoName)?;
+            let tmpl = template(false)?;
+            if tmpl.contains("%0") {
+                return Ok(tmpl.replace("%0", &value.to_string()).replace("%1", monster).replace("%%", "%"));
+            }
+            sprintf(tmpl, &[Arg::Int(value), Arg::Str(monster)]).ok_or(Why::Template)
+        }
         Some(24) => {
             let (id, level) = (param >> 6, i64::from(param & 63));
             let (max, current) = ((value >> 8) & 0xFF, value & 0xFF);
@@ -1181,6 +1212,7 @@ item_hp_bytime\t270\t\t6\t\t59\t17\t\tLife\tLife\t\t\t\t\t\t\t
             "class\tStrAllSkills\tStrSkillTab1\tStrSkillTab2\tStrSkillTab3\tStrClassOnly\nAmazon\tAmaAll\t\t\t\tAmaOnly\nSorceress\tSorAll\tSorT1\tSorT2\t\tSorOnly\nExpansion\t\t\t\t\t\nDruid\t\t\t\t\t\n",
             strings,
         )
+        .map(|names| SkillNames { monsters: monster_names("Id\t*hcIdx\tNameStr\nskeleton\t0\tMissing\nzombie\t12\tFxZombie\n", &HashMap::from([("FxZombie".into(), "Zombie".into())])), ..names })
         .unwrap()
     }
 
@@ -1633,18 +1665,17 @@ other_base\t301\t\t2\t3\tvitality\t4\t19\tStr\tStr\tPerLvl\t\t\t\t\t
         assert_eq!(line(50), line(50), "min == max: one line");
     }
 
-    /// descfuncs 10, 22 and 23 are not worded (module note): never a blank or half-formatted line, the raw stat is kept.
+    /// descfuncs 10 and 22, and 23 without the monster's name, are not worded (module note): never a blank or half-formatted line, the raw stat is kept.
     #[test]
-    fn descfuncs_10_22_23_stay_unknown_never_blank() {
+    fn descfuncs_10_22_and_a_nameless_23_stay_unknown_never_blank() {
         let t = ranged_fixture();
         for (id, param, value, expected) in [
             (300, 0, 7, "?fx_ten 7 (Func(10))"),
             (300, 0, -7, "?fx_ten -7 (Func(10))"),
             (305, 0, 20, "?fx_montype 20 (Func(22))"),
             (305, 5, 20, "?fx_montype[5] 20 (Func(22))"),
-            (306, 0, 5, "?item_reanimate 5 (Func(23))"),
-            (306, 12, 5, "?item_reanimate[12] 5 (Func(23))"),
-            (306, 12, 3, "?item_reanimate[12] 3 (Func(23))"),
+            (306, 0, 5, "?item_reanimate 5 (NoName)"),
+            (306, 13, 5, "?item_reanimate[13] 5 (NoName)"),
         ] {
             for extended in [false, true] {
                 let out = ranged_line(&t, s(id, param, value), extended);
@@ -1653,7 +1684,25 @@ other_base\t301\t\t2\t3\tvitality\t4\t19\tStr\tStr\tPerLvl\t\t\t\t\t
             }
         }
         let src = StatSource::Lists { stats: vec![s(306, 12, 5), s(306, 12, 3)], complete: true };
-        assert_eq!(snapshot(Some(&t), &property_lines(Some(&t), &names(), &src)), ["?item_reanimate[12] 8 (Func(23))"], "equal (id, param) summed");
+        assert_eq!(snapshot(Some(&t), &property_lines(Some(&t), &names(), &src)), ["8% Reanimate as: Zombie"], "equal (id, param) summed");
+    }
+
+    #[test]
+    fn reanimate_takes_the_installed_positional_text() {
+        let mut t = ranged_fixture();
+        let row = t.rows.get_mut(&306).unwrap();
+        row.pos = Some("%0%% Reanimate as: %1".into());
+        assert_eq!(ranged_line(&t, s(306, 12, 5), true), ["5% Reanimate as: Zombie"]);
+    }
+
+    #[test]
+    fn a_text_without_a_number_ignores_the_param() {
+        let mut t = ranged_fixture();
+        let row = t.rows.get_mut(&300).unwrap();
+        (row.func, row.desc_val, row.param_bits, row.pos) = (Some(3), Some(0), 17, Some("Mega Impact".into()));
+        assert_eq!(ranged_line(&t, s(300, 9345, 25), true), ["Mega Impact"]);
+        t.rows.get_mut(&300).unwrap().desc_val = Some(1);
+        assert_eq!(ranged_line(&t, s(300, 9345, 25), true), ["?fx_ten[9345] 25 (ParamNotWorded)"]);
     }
 
     /// descfuncs 17 and 18: the by-time ops (6, 7) are untraced; without such an op the descfunc itself is not worded.
@@ -1692,7 +1741,7 @@ other_base\t301\t\t2\t3\tvitality\t4\t19\tStr\tStr\tPerLvl\t\t\t\t\t
                 "?fx_plain17 5 (Func(17))",
                 "?fx_plain18 5 (Func(18))",
                 "?fx_montype[1] 5 (Func(22))",
-                "?item_reanimate[1] 5 (Func(23))",
+                "?item_reanimate[1] 5 (NoName)",
             ]
         );
         assert!(out.iter().all(|l| !l.trim().is_empty()));
@@ -1834,7 +1883,7 @@ pois_perlevel\t233\t\t2\t3\tlevel\t33\t7\t2\tPois\tPois\tPerLvl\t\t\t\t\t\t
             snapshot(Some(&t), &property_lines_with_level(Some(&t), &SkillNames::default(), &source, Some(60)))
         };
         assert_eq!(shown(25), ["All Resists +25%"]);
-        assert!(shown(-25).iter().all(|line| line.starts_with('?')), "{:?}", shown(-25));
+        assert_eq!(shown(-25), ["Fire Resist -25%", "Poison Resist -25%"], "no shared text: each member keeps its own");
     }
 
     #[test]
