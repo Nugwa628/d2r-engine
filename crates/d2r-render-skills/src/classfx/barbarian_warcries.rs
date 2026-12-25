@@ -209,7 +209,7 @@ impl Emission {
 
 struct StateLayers {
     kind: State,
-    id: Option<u8>,
+    id: Option<u16>,
     /// aura-turn 1212: states.txt `aura` (Shout 26, Battle Orders 32, Battle Command 51): the lasting layers are the
     /// classic type 8 overlays that take the unit's aura turn (`map_particles::aura_turn`).
     aura: bool,
@@ -270,7 +270,7 @@ impl Assets {
     }
 
     /// Resolve a confirmed states.txt ID without deducing which cast caused it.
-    pub fn state_source(&self, id: u8) -> Option<(u32, State)> {
+    pub fn state_source(&self, id: u16) -> Option<(u32, State)> {
         self.profiles.iter().find_map(|(&skill, profile)| {
             let state = &profile.as_ref().ok()?.state;
             (state.id == Some(id)).then_some((skill, state.kind))
@@ -420,7 +420,7 @@ fn read_state(read: Read, states: &[Row], overlays: &[Row], skill: &Row, kind: S
             Err(error) => return Err(error),
         }
     }
-    let id = int(row, "*ID").and_then(|id| u8::try_from(id).ok());
+    let id = int(row, "*ID").and_then(|id| u16::try_from(id).ok());
     let onset = overlay(read, text(row, "castoverlay"), overlays)?.map(|layer| {
         let seconds = overlay_clock(read, &layer.overlay).map(|clock| clock.owner_seconds());
         (layer, seconds)
@@ -753,7 +753,7 @@ mod overlay_height_tests {
         let pose = Pose { world: [10., 0., 20.], heading: [1., 0., 0.], overlay_height: OverlayHeight::Player };
         let mut seen = Vec::new();
         for (skill, state, id, linked) in [
-            (138, State::Shout, 26u8, true),
+            (138, State::Shout, 26u16, true),
             (149, State::BattleOrders, 32, true),
             (155, State::BattleCommand, 51, true),
             (147, State::Frenzy, 94, false),

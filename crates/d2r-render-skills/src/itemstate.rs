@@ -119,7 +119,7 @@ impl Overlay {
 /// One item-granted state and its overlays.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ItemState {
-    pub state: u8,
+    pub state: u16,
     pub name: String,
     /// The items that grant it (`table: row name`).
     pub sources: Vec<String>,
@@ -209,7 +209,7 @@ pub fn item_states(read: Read) -> Result<Vec<ItemState>, String> {
             continue;
         }
         let Some((i, r)) = states.iter().enumerate().find(|(_, r)| cell(r, "state").eq_ignore_ascii_case(&name)) else { continue };
-        let Ok(state) = u8::try_from(i) else { continue };
+        let Ok(state) = u16::try_from(i) else { continue };
         let mut s = ItemState { state, name: cell(r, "state").to_string(), sources, cast: None, loops: Vec::new(), remove: None, missing: Vec::new() };
         if cell(r, "nooverlays") == "1" {
             out.push(s);
@@ -297,23 +297,23 @@ pub enum Slot {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
     /// Start `overlay` on the owner: `running_s` of isRunning (infinite for a loop), then to its own end.
-    Start { player: u32, state: u8, slot: Slot, overlay: Overlay, at: [f32; 3], yaw: f32, running_s: f32 },
+    Start { player: u32, state: u16, slot: Slot, overlay: Overlay, at: [f32; 3], yaw: f32, running_s: f32 },
     /// End a running loop: cut (hardKillOnDestroy) or a soft stop.
-    End { player: u32, state: u8, slot: Slot, cut: bool },
+    End { player: u32, state: u16, slot: Slot, cut: bool },
 }
 
 /// One player's held item states: state -> (seconds held, loops started).
 #[derive(Clone, Debug, Default)]
 pub struct Held {
-    pub states: BTreeMap<u8, (f32, bool)>,
+    pub states: BTreeMap<u16, (f32, bool)>,
     pub last: Option<OwnerPose>,
 }
 
 /// The lifecycle of one frame (module notes): `tracks` = last frame's held item states per player, `table` the item
 /// states, `states` this frame's player state sets, `owners` the drawn owners.
-pub fn plan_frame(tracks: &mut BTreeMap<u32, Held>, table: &[ItemState], states: &BTreeMap<u32, BTreeSet<u8>>, owners: &[OwnerPose], dt: f32) -> Vec<Act> {
+pub fn plan_frame(tracks: &mut BTreeMap<u32, Held>, table: &[ItemState], states: &BTreeMap<u32, BTreeSet<u16>>, owners: &[OwnerPose], dt: f32) -> Vec<Act> {
     let mut acts = Vec::new();
-    let by_state: BTreeMap<u8, &ItemState> = table.iter().map(|s| (s.state, s)).collect();
+    let by_state: BTreeMap<u16, &ItemState> = table.iter().map(|s| (s.state, s)).collect();
     let owner_of: BTreeMap<u32, OwnerPose> = owners.iter().map(|o| (o.id, *o)).collect();
     let end_loops = |acts: &mut Vec<Act>, player: u32, s: &ItemState, started: bool, cut_all: bool| {
         if started {
@@ -334,10 +334,10 @@ pub fn plan_frame(tracks: &mut BTreeMap<u32, Held>, table: &[ItemState], states:
         }
     }
     for o in owners {
-        let held_now: BTreeSet<u8> = states.get(&o.id).map(|s| s.iter().copied().filter(|st| by_state.contains_key(st)).collect()).unwrap_or_default();
+        let held_now: BTreeSet<u16> = states.get(&o.id).map(|s| s.iter().copied().filter(|st| by_state.contains_key(st)).collect()).unwrap_or_default();
         let h = tracks.entry(o.id).or_default();
         // Ended states: the loops stop, the removerlay plays once at the owner.
-        let ended: Vec<u8> = h.states.keys().copied().filter(|st| !held_now.contains(st)).collect();
+        let ended: Vec<u16> = h.states.keys().copied().filter(|st| !held_now.contains(st)).collect();
         for st in ended {
             let (_, started) = h.states.remove(&st).unwrap_or_default();
             let s = by_state[&st];
@@ -409,7 +409,7 @@ impl crate::map_particles::castapi::EffectMotion for Follow {
 }
 
 struct Live {
-    key: (u32, u8, Slot),
+    key: (u32, u16, Slot),
     serial: u64,
     follow: Arc<Follow>,
     hard_kill: bool,
@@ -505,7 +505,7 @@ pub fn owners(others: Option<&crate::world_host::others::Others>, local: Option<
 
 /// The item-state overlays of
 /// this frame's players (`states`: player id -> states) on their `owners`.
-pub fn frame(s: &mut crate::map_particles::ParticleStreamer, root: &std::path::Path, states: &BTreeMap<u32, BTreeSet<u8>>, owners: &[OwnerPose], dt: f32) {
+pub fn frame(s: &mut crate::map_particles::ParticleStreamer, root: &std::path::Path, states: &BTreeMap<u32, BTreeSet<u16>>, owners: &[OwnerPose], dt: f32) {
     if !on() {
         return;
     }
@@ -654,7 +654,7 @@ mod tests {
         ].into_iter().collect();
         let read = |p: &str| files.get(p).map(|s| s.as_bytes().to_vec()).ok_or_else(|| p.to_string());
         let t = item_states(&read).unwrap();
-        let names: Vec<(u8, &str)> = t.iter().map(|s| (s.state, s.name.as_str())).collect();
+        let names: Vec<(u16, &str)> = t.iter().map(|s| (s.state, s.name.as_str())).collect();
         assert_eq!(names, vec![(1, "fullsetgeneric"), (4, "hidden"), (2, "monsterset")]);
         let full = &t[0];
         assert!(full.cast.is_none() && full.remove.is_none());
@@ -728,7 +728,7 @@ mod tests {
         };
         let t = vec![ItemState { state: 77, name: "mixed".into(), sources: vec![], cast: None, loops: vec![mixed], remove: None, missing: vec![] }];
         let owner = [OwnerPose { id: 5, at: [0.0; 3], yaw: 0.0 }];
-        let st = |s: &[u8]| -> BTreeMap<u32, BTreeSet<u8>> { [(5u32, s.iter().copied().collect())].into_iter().collect() };
+        let st = |s: &[u16]| -> BTreeMap<u32, BTreeSet<u16>> { [(5u32, s.iter().copied().collect())].into_iter().collect() };
 
         let mut tracks = BTreeMap::new();
         assert_eq!(starts(&plan_frame(&mut tracks, &t, &st(&[77]), &owner, 0.04)), vec![(5, 77, Slot::Loop(0))]);
@@ -748,10 +748,10 @@ mod tests {
         ]
     }
 
-    fn starts(a: &[Act]) -> Vec<(u32, u8, Slot)> {
+    fn starts(a: &[Act]) -> Vec<(u32, u16, Slot)> {
         a.iter().filter_map(|a| match a { Act::Start { player, state, slot, .. } => Some((*player, *state, *slot)), _ => None }).collect()
     }
-    fn ends(a: &[Act]) -> Vec<(u32, u8, Slot, bool)> {
+    fn ends(a: &[Act]) -> Vec<(u32, u16, Slot, bool)> {
         a.iter().filter_map(|a| match a { Act::End { player, state, slot, cut } => Some((*player, *state, *slot, *cut)), _ => None }).collect()
     }
 
@@ -760,7 +760,7 @@ mod tests {
         let t = table();
         let mut tracks = BTreeMap::new();
         let owner = [OwnerPose { id: 7, at: [1.0, 0.0, 2.0], yaw: 0.0 }];
-        let st = |s: &[u8]| -> BTreeMap<u32, BTreeSet<u8>> { [(7u32, s.iter().copied().collect())].into_iter().collect() };
+        let st = |s: &[u16]| -> BTreeMap<u32, BTreeSet<u16>> { [(7u32, s.iter().copied().collect())].into_iter().collect() };
         // A state the table does not list (wolf 139) is ignored; the full-set state starts its loop at once.
         let a = plan_frame(&mut tracks, &t, &st(&[139, 175]), &owner, 1.0 / 60.0);
         assert_eq!(starts(&a), vec![(7, 175, Slot::Loop(0))]);
@@ -782,7 +782,7 @@ mod tests {
         let t = table();
         let mut tracks = BTreeMap::new();
         let owner = [OwnerPose { id: 3, at: [0.0; 3], yaw: 1.0 }];
-        let st = |s: &[u8]| -> BTreeMap<u32, BTreeSet<u8>> { [(3u32, s.iter().copied().collect())].into_iter().collect() };
+        let st = |s: &[u16]| -> BTreeMap<u32, BTreeSet<u16>> { [(3u32, s.iter().copied().collect())].into_iter().collect() };
         let a = plan_frame(&mut tracks, &t, &st(&[176]), &owner, 0.04);
         assert_eq!(starts(&a), vec![(3, 176, Slot::Cast)]);
         match &a[0] {
@@ -797,7 +797,7 @@ mod tests {
         }
         // The chain state: the cast first, the loop once the cast length passed, the removerlay at the end.
         let mut tracks = BTreeMap::new();
-        let st = |s: &[u8]| -> BTreeMap<u32, BTreeSet<u8>> { [(3u32, s.iter().copied().collect())].into_iter().collect() };
+        let st = |s: &[u16]| -> BTreeMap<u32, BTreeSet<u16>> { [(3u32, s.iter().copied().collect())].into_iter().collect() };
         assert_eq!(starts(&plan_frame(&mut tracks, &t, &st(&[99]), &owner, 0.1)), vec![(3, 99, Slot::Cast)]);
         assert!(plan_frame(&mut tracks, &t, &st(&[99]), &owner, 0.1).is_empty(), "0.1 s < 0.2 s");
         assert_eq!(starts(&plan_frame(&mut tracks, &t, &st(&[99]), &owner, 0.1)), vec![(3, 99, Slot::Loop(0))]);
@@ -811,7 +811,7 @@ mod tests {
         let t = table();
         let mut tracks = BTreeMap::new();
         let owner = [OwnerPose { id: 9, at: [0.0; 3], yaw: 0.0 }];
-        let st: BTreeMap<u32, BTreeSet<u8>> = [(9u32, [175u8, 176].into_iter().collect())].into_iter().collect();
+        let st: BTreeMap<u32, BTreeSet<u16>> = [(9u32, [175u16, 176].into_iter().collect())].into_iter().collect();
         let a = plan_frame(&mut tracks, &t, &st, &owner, 0.04);
         assert_eq!(starts(&a), vec![(9, 175, Slot::Loop(0)), (9, 176, Slot::Cast)]);
         // Not drawn this frame (out of view, or the form kind not Ready yet): its overlays are cut.
@@ -822,7 +822,7 @@ mod tests {
         let a = plan_frame(&mut tracks, &t, &st, &owner, 0.04);
         assert_eq!(starts(&a), vec![(9, 175, Slot::Loop(0)), (9, 176, Slot::Cast)]);
         // Players without item states never get a track.
-        let none: BTreeMap<u32, BTreeSet<u8>> = [(4u32, [139u8].into_iter().collect())].into_iter().collect();
+        let none: BTreeMap<u32, BTreeSet<u16>> = [(4u32, [139u16].into_iter().collect())].into_iter().collect();
         let mut tracks = BTreeMap::new();
         assert!(plan_frame(&mut tracks, &t, &none, &[OwnerPose { id: 4, at: [0.0; 3], yaw: 0.0 }], 0.04).is_empty());
         assert!(tracks.is_empty());
@@ -837,7 +837,7 @@ mod tests {
         let read = move |rel: &str| d2r_assets::gamefiles::read_under(&legacy, rel).map_err(|e| format!("{rel}: {e}"));
         let t = item_states(&read).unwrap();
         println!("{t:#?}");
-        let names: Vec<(u8, &str)> = t.iter().map(|s| (s.state, s.name.as_str())).collect();
+        let names: Vec<(u16, &str)> = t.iter().map(|s| (s.state, s.name.as_str())).collect();
         assert_eq!(names, vec![(175, "fullsetgeneric"), (176, "monsterset")]);
         let full = &t[0];
         assert_eq!(full.sources.len(), 6, "{:?}", full.sources);

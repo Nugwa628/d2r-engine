@@ -10,7 +10,7 @@ use crate::map_particles::castapi::{Fixed, EffectUnit, overlay_clock::overlay_cl
 /// The only supported player-state to skill pairs. Check the installed join during planning.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Hex {
-    state: u8,
+    state: u16,
     skill: u32,
 }
 
@@ -21,7 +21,7 @@ impl Hex {
         Self { state: 202, skill: 389 },
     ];
 
-    pub fn from_state(state: u8) -> Option<Self> {
+    pub fn from_state(state: u16) -> Option<Self> {
         Self::ALL.into_iter().find(|h| h.state == state && crate::skill_identity::retail(h.skill))
     }
 
@@ -29,7 +29,7 @@ impl Hex {
         Self::ALL.into_iter().find(|h| h.skill == skill && crate::skill_identity::retail(h.skill))
     }
 
-    pub fn state(self) -> u8 {
+    pub fn state(self) -> u16 {
         self.state
     }
 
@@ -216,7 +216,7 @@ mod tests {
 
     #[test]
     fn native_hex_state_and_skill_domains_are_exact() {
-        for state in 0..=u8::MAX {
+        for state in 0..=u16::from(u8::MAX) {
             let expected = match state {
                 198 => Some(385),
                 200 => Some(386),

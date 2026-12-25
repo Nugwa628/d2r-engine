@@ -21,7 +21,7 @@ pub fn set_confirmed(owners: impl IntoIterator<Item = (Owner, u64)>) {
 }
 
 /// The states.txt Meditation row (the aura turn's priority, `super::confirmed_auras`).
-pub(super) const STATE: u8 = 48;
+pub(super) const STATE: u16 = 48;
 
 /// The owners holding confirmed Meditation (the aura turn, `super::confirmed_auras`).
 pub(super) fn confirmed_owners() -> Vec<Owner> {

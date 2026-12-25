@@ -30,7 +30,7 @@ impl Recipient {
 }
 
 /// Connected player states with an installed recipient presentation.
-pub fn witnessed(unit_type: u8, state: u8) -> bool {
+pub fn witnessed(unit_type: u8, state: u16) -> bool {
     // 94 frenzy and 95 berserk (states.txt *ID on host 3.3.93847) join Shout 26, Battle Orders 32 and
     // Battle Command 51; the installed state rows resolve the drawing (`barbarian_warcries::Assets::state_source`).
     matches!((unit_type, state), (0, 26 | 32 | 51 | 94 | 95 | 158))
@@ -38,7 +38,7 @@ pub fn witnessed(unit_type: u8, state: u8) -> bool {
 
 /// [`witnessed`], plus Whirlwind 174 on other players. The local hero's Whirlwind overlay starts with its
 /// cast (`classfx` start release), so its state 174 is not drawn twice.
-pub fn witnessed_for(recipient: Recipient, state: u8) -> bool {
+pub fn witnessed_for(recipient: Recipient, state: u16) -> bool {
     witnessed(recipient.unit().0, state) || (state == 174 && matches!(recipient, Recipient::OtherPlayer { .. }))
         || (matches!(recipient, Recipient::Monster { .. }) && monster_state(state))
 }
@@ -46,7 +46,7 @@ pub fn witnessed_for(recipient: Recipient, state: u8) -> bool {
 /// The Barbarian buff & debuff states drawn on monsters/allies (states.txt *ID on host 3.3.93847):
 /// Shout 26, Battle Orders 32, Battle Command 51 (allied mercs & summons receiving Barbarian or Call to Arms warcries),
 /// plus Taunt 27, Terror 56 (Howl / Grim Ward), and Battle Cry 89. `D2R_BARB_MONSTER_STATES=0` leaves them out.
-pub fn monster_state(state: u8) -> bool {
+pub fn monster_state(state: u16) -> bool {
     matches!(state, 26 | 27 | 32 | 51 | 56 | 89) && monster_states_on()
 }
 
@@ -58,7 +58,7 @@ pub fn monster_states_on() -> bool {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Activation {
     pub recipient: Recipient,
-    pub state: u8,
+    pub state: u16,
     /// Stable through repeat sets and replacement baselines that keep the state.
     pub revision: u64,
 }
@@ -71,14 +71,14 @@ pub enum WarlockAction {
     BlastRemoved,
     WardApplied,
     ConsumeApplied,
-    HexApplied { state: u8 },
+    HexApplied { state: u16 },
     BindOpened { target: u64 },
 }
 
 impl WarlockAction {
     /// A shared application claim stays in the live snapshot until this layer
     /// leaves its exact recipient. Losing the claim retires the rendered layer.
-    pub fn applied_state(self) -> Option<u8> {
+    pub fn applied_state(self) -> Option<u16> {
         match self {
             Self::BlastApplied { .. } => Some(221),
             Self::WardApplied => Some(206),
@@ -128,7 +128,7 @@ pub struct Frame<'a> {
     pub warlock: Option<&'a [WarlockCommand]>,
 }
 
-type Key = (Recipient, u8);
+type Key = (Recipient, u16);
 
 impl Activation {
     fn key(self) -> Key {
@@ -137,12 +137,12 @@ impl Activation {
 }
 
 pub enum Update<'a> {
-    Set(u8),
-    Clear(u8),
-    Baseline(&'a [u8]),
+    Set(u16),
+    Clear(u16),
+    Baseline(&'a [u16]),
     /// A framed message with a trusted unit header failed strict decoding.
     /// The identified state, or the whole unit baseline, loses visual custody.
-    Withhold(Option<u8>),
+    Withhold(Option<u16>),
 }
 
 #[derive(Default)]
@@ -174,7 +174,7 @@ impl Feed {
         }
     }
 
-    fn set(&mut self, recipient: Recipient, state: u8) {
+    fn set(&mut self, recipient: Recipient, state: u16) {
         if witnessed_for(recipient, state) {
             self.active.entry((recipient, state)).or_insert_with(|| {
                 self.revision += 1;

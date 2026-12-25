@@ -293,7 +293,7 @@ impl Draw for InstalledDraw<'_> {
 
 /// `D2R_BARB_STATES_TRACE=1` prints why a confirmed state did or did not start its overlay.
 fn trace(activation: Activation, why: &str) {
-    static SEEN: std::sync::Mutex<std::collections::BTreeSet<(u8, String)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    static SEEN: std::sync::Mutex<std::collections::BTreeSet<(u16, String)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
     if std::env::var("D2R_BARB_STATES_TRACE").is_ok_and(|v| v == "1")
         && SEEN.lock().is_ok_and(|mut seen| seen.insert((activation.state, why.to_string())))
     {

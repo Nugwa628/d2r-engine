@@ -220,7 +220,7 @@ impl StagedOverlays for Host<'_> {
         self.start_aura_overlay(row, pose, None)
     }
 
-    fn start_aura_overlay(&mut self, row: u16, pose: OverlayPose, aura: Option<(StagedOverlayOwner, u8)>) -> Option<u64> {
+    fn start_aura_overlay(&mut self, row: u16, pose: OverlayPose, aura: Option<(StagedOverlayOwner, u16)>) -> Option<u64> {
         let aura = aura.map(|(owner, state)| (turn_unit(owner), state));
         let shared = Arc::new(Mutex::new(pose));
         let motion = |scale| -> Arc<dyn EffectMotion> { Arc::new(FollowOverlay { origin: pose.at, pose: shared.clone(), fixed: hold_fixed(row), scale, aura }) };

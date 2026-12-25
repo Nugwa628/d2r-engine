@@ -108,18 +108,18 @@ pub struct Mini {
     monsters: Vec<String>,
     /// the opened kinds that are shape forms (monstats -> states.txt disguise state): they walk through
     /// `shapeshift` as a shape-shifted player (the client's split + stage), not as a server monster.
-    shapes: BTreeMap<String, u8>,
+    shapes: BTreeMap<String, u16>,
     /// a forced mode of the active monster (the clip effect case: Death).
     forced: Option<crate::map_units::UnitMode>,
     /// the item-granted states of the drawn players (itemstate; as d2r-client's state sets).
-    items: BTreeMap<u32, std::collections::BTreeSet<u8>>,
+    items: BTreeMap<u32, std::collections::BTreeSet<u16>>,
     pub t0: Instant,
     /// (stage, seconds since t0) of the open.
     pub stages: Vec<(String, f64)>,
 }
 
 /// the external key of opened kind `i`: a shape form takes its shape-shifted player's key.
-fn key(shapes: &BTreeMap<String, u8>, i: usize, monstats: &str) -> u64 {
+fn key(shapes: &BTreeMap<String, u16>, i: usize, monstats: &str) -> u64 {
     if shapes.contains_key(monstats) {
         crate::shapeshift::shape_key(SHAPE_PLAYER + i as u32)
     } else {
@@ -289,7 +289,7 @@ impl Mini {
 
     /// the server state set of player `who` for itemstate (empty: none). [`AVATAR_PLAYER`] is
     /// the viewer avatar; a shape form's player is [`Self::monster_player`].
-    pub fn set_item_states(&mut self, who: u32, states: &[u8]) {
+    pub fn set_item_states(&mut self, who: u32, states: &[u16]) {
         if states.is_empty() {
             self.items.remove(&who);
         } else {

@@ -355,7 +355,7 @@ mod gpu {
         };
         const HERO_ID: u32 = 9901;
         // Cold and freeze states must produce full-body mask_floor=1.0 tint even when no gear is worn.
-        for state in [11u8, 1u8] {
+        for state in [11u16, 1] {
             crate::shapeshift::set_player_states(&[((0, HERO_ID), vec![state])]);
             let (shift, block) = tint.unit_state_cb2(HERO_ID).expect("whole-body cold/freeze tint");
             assert_eq!(shift, 108);
@@ -402,7 +402,7 @@ mod gpu {
         };
         let worn = |colour: (u32, u32)| BTreeMap::from([(ARMOR_PARTS[0].0, (colour.0, colour.1, "test", "cap".to_owned()))]);
         let mut body = BodyTints::default();
-        let mut colours = |live: Option<u8>, fade: bool, staged: bool, selectors: &BTreeMap<u32, Selector>| {
+        let mut colours = |live: Option<u16>, fade: bool, staged: bool, selectors: &BTreeMap<u32, Selector>| {
             crate::shapeshift::set_player_states(&live.map(|s| ((0, HERO_ID), vec![s])).into_iter().collect::<Vec<_>>());
             let item = ColourItem { unit_states: if fade { vec![159] } else { vec![] }, ..Default::default() };
             tint.colours = std::sync::Arc::new([(HERO_ID, vec![("tors".to_owned(), item)])].into());
@@ -652,7 +652,7 @@ mod gpu {
             let player_live = live_states.get(&id);
             let item_states = self.colours.get(&id);
             for (state_id, _pri, shift, cb2) in &self.unit_state_cb2_list {
-                let has_live = player_live.is_some_and(|s| u8::try_from(*state_id).is_ok_and(|b| s.contains(&b)));
+                let has_live = player_live.is_some_and(|s| u16::try_from(*state_id).is_ok_and(|b| s.contains(&b)));
                 let has_item = item_states.is_some_and(|list| list.iter().any(|(_, it)| it.unit_states.contains(state_id)));
                 if has_live || has_item {
                     return Some((*shift, cb2.clone()));

@@ -144,7 +144,7 @@ pub fn convert_mode(player_mode: u8, flags: u16) -> u8 {
 /// One gfxtype-1 disguise form.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Form {
-    pub state: u8,
+    pub state: u16,
     pub state_name: String,
     /// monstats Id of the gfxclass row.
     pub monstats: String,
@@ -186,7 +186,7 @@ impl Rewind {
 #[derive(Clone, Debug, Default)]
 pub struct Tables {
     /// Every disguise state in row order: (state, gfxtype, index into `forms` for gfxtype 1).
-    pub disguise: Vec<(u8, u8, Option<usize>)>,
+    pub disguise: Vec<(u16, u8, Option<usize>)>,
     pub forms: Vec<Form>,
     /// skills.txt `*Id` -> `anim` plrmode row.
     pub skill_anim: BTreeMap<u32, u8>,
@@ -235,7 +235,7 @@ impl Tables {
             if col(r, "disguise") != "1" {
                 continue;
             }
-            let Ok(state) = u8::try_from(i) else { continue };
+            let Ok(state) = u16::try_from(i) else { continue };
             let gfxtype: u8 = col(r, "gfxtype").parse().unwrap_or(0);
             let mut form = None;
             if gfxtype == 1 {
@@ -326,7 +326,7 @@ impl Tables {
     }
 
     /// ConvertMode on a state set: the form of the first disguise state the unit has, when that state is gfxtype 1.
-    pub fn form_of(&self, states: &BTreeSet<u8>) -> Option<&Form> {
+    pub fn form_of(&self, states: &BTreeSet<u16>) -> Option<&Form> {
         for (state, gfxtype, form) in &self.disguise {
             if !states.contains(state) {
                 continue;
@@ -392,7 +392,7 @@ struct LocalCast {
 #[derive(Default)]
 struct State {
     /// Player id -> states (d2r-client `unit_states`, unit type 0).
-    states: BTreeMap<u32, BTreeSet<u8>>,
+    states: BTreeMap<u32, BTreeSet<u16>>,
     tables: Option<Result<Tables, String>>,
     loading: Option<crate::host_jobs::Job<Result<Tables, String>>>,
     /// The forms of this frame (also the not yet Ready ones: their kinds are requested).
@@ -487,12 +487,12 @@ pub fn multi_hit_target(store: &crate::map_external_units::ExternalUnits, ground
 }
 
 /// d2r-client HOOK, once per frame: the state sets of the known units (`WireView::unit_states`); player rows only.
-pub fn set_player_states(units: &[((u8, u32), Vec<u8>)]) {
+pub fn set_player_states(units: &[((u8, u32), Vec<u16>)]) {
     with(|st| st.states = units.iter().filter(|((t, _), _)| *t == 0).map(|((_, id), s)| (*id, s.iter().copied().collect())).collect());
 }
 
 /// The player state sets of this frame (player id -> states).
-pub fn player_states() -> BTreeMap<u32, BTreeSet<u8>> {
+pub fn player_states() -> BTreeMap<u32, BTreeSet<u16>> {
     with(|st| st.states.clone())
 }
 
@@ -862,7 +862,7 @@ fn unit(st: &mut State, s: &Shaped, skill_anim: &BTreeMap<u32, u8>, rewinds: &BT
         t.facing = dz.atan2(dx);
     }
     t.last = s.ground_hd;
-    let states_vec: Vec<u8> = st.states.get(&s.id).map(|set| set.iter().copied().collect()).unwrap_or_default();
+    let states_vec: Vec<u16> = st.states.get(&s.id).map(|set| set.iter().copied().collect()).unwrap_or_default();
     let states_slice = states_vec.as_slice();
     let color_shift = if states_slice.iter().any(|st_id| matches!(*st_id, 1 | 11 | 44 | 90)) {
         Some(108)
@@ -929,7 +929,7 @@ pub fn report() -> serde_json::Value {
 /// The mini scene's hook (footprint mini, round 1317): one player `id` in `states` with `pose` at `ground_hd`;
 /// returns its external unit as [`split`] + [`stage`] would write it (None: not a Ready form).
 #[allow(clippy::too_many_arguments)]
-pub fn mini_unit(root: &std::path::Path, id: u32, states: &[u8], ground_hd: [f32; 2], pose: OtherPlayerPose, ready: &dyn Fn(&str) -> bool,
+pub fn mini_unit(root: &std::path::Path, id: u32, states: &[u16], ground_hd: [f32; 2], pose: OtherPlayerPose, ready: &dyn Fn(&str) -> bool,
     clip_s: &dyn Fn(&str, &str) -> Option<f32>, y: f32, dt: f32) -> Option<(u64, ExternalUnit)> {
     set_player_states(&[((0, id), states.to_vec())]);
     let p = OtherPlayer { id, generation: 0, class: 5, ground_hd, pose, worn: Vec::new(), corpse_of: None };
@@ -985,12 +985,22 @@ mod tests {
         assert_eq!(t.forms[0].monstats, "wolfy");
         assert_eq!(t.forms[0].flags, flags(&["NU", "WL"]));
         assert_eq!(t.skill_anim.get(&5), Some(&1));
-        let set = |s: &[u8]| s.iter().copied().collect::<BTreeSet<u8>>();
+        let set = |s: &[u16]| s.iter().copied().collect::<BTreeSet<u16>>();
         assert_eq!(t.form_of(&set(&[3])).map(|f| f.state), Some(3));
         assert_eq!(t.form_of(&set(&[2, 3])).map(|f| f.state), Some(3), "gfxtype 0 skipped");
         assert_eq!(t.form_of(&set(&[1, 3])), None, "gfxtype 2 first: the player draws");
         assert_eq!(t.form_of(&set(&[0])), None);
         assert_eq!(form_monstats(states, monstats), vec!["wolfy".to_string()]);
+    }
+
+    #[test]
+    fn a_form_on_a_state_row_above_254_is_kept() {
+        let mut states = "state\tdisguise\tgfxtype\tgfxclass\n".to_string();
+        (0..300).for_each(|i| states += &format!("s{i}\t0\t0\t0\n"));
+        states += "form\t1\t1\t7\n";
+        let t = Tables::parse(&states, "Id\t*hcIdx\nwolfy\t7\n", "Id\tmNU\nwolfy\t1\n", "Name\tCode\nNeutral\tNU\n", "skill\t*Id\tanim\n", None, None);
+        assert_eq!(t.form_of(&BTreeSet::from([300])).map(|f| f.state), Some(300));
+        assert_eq!(t.form_of(&BTreeSet::from([44])), None);
     }
 
     /// One animdata.d2 with the single record `name` (frames, speed 256, action event at `action`).
@@ -1167,7 +1177,7 @@ Attack1	A1
     fn installed_forms_and_form_kind_load() {
         let read = installed_read();
         let t = Tables::read(&read).unwrap();
-        let forms: Vec<(u8, &str, &str, &str)> = t.forms.iter().map(|f| (f.state, f.state_name.as_str(), f.monstats.as_str(), f.hd_dir.as_str())).collect();
+        let forms: Vec<(u16, &str, &str, &str)> = t.forms.iter().map(|f| (f.state, f.state_name.as_str(), f.monstats.as_str(), f.hd_dir.as_str())).collect();
         println!("SHAPE forms {forms:?} disguise {:?} notes {:?}", t.disguise, t.notes);
         assert!(forms.contains(&(139, "wolf", "wolf", "wolf")) && forms.contains(&(140, "bear", "bear", "bear")), "{forms:?}");
         for f in t.forms.iter().filter(|f| f.monstats == "wolf" || f.monstats == "bear") {
@@ -1217,7 +1227,7 @@ Attack1	A1
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let mut at = [0.0f32, 0.0];
-        let mut step = |pose: OtherPlayerPose, states: &[u8], dxz: [f32; 2]| {
+        let mut step = |pose: OtherPlayerPose, states: &[u16], dxz: [f32; 2]| {
             at = [at[0] + dxz[0], at[1] + dxz[1]];
             mini_unit(&root, 9, states, at, pose, &ready, &clip_s, 0.0, 1.0 / 60.0)
         };

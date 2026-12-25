@@ -193,7 +193,7 @@ impl StagedOverlays for LegacyOverlayTracker {
         &mut self,
         row: u16,
         pose: OverlayPose,
-        aura: Option<(StagedOverlayOwner, u8)>,
+        aura: Option<(StagedOverlayOwner, u16)>,
     ) -> Option<u64> {
         if !pose.at[0].is_finite() || !pose.at[2].is_finite() {
             return None;
