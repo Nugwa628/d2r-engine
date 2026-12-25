@@ -458,11 +458,8 @@ pub struct GenericCast {
 /// [`generic_pack_plan`] read through `read`; `Err` is the cast's own refusal.
 pub(crate) fn resolve_pack_plan(read: Read, skill: u32) -> std::result::Result<MissilePlan, String> {
     let cast = GenericCast::resolve(read, skill).map(|c| c.pack_plan());
-    let event = GenericCast::resolve_event(read, skill, 0).ok().flatten().map(|c| c.pack_plan());
-    match cast {
-        Ok(cast) => Ok(joined_plans(Some(cast), event).expect("the cast plan is present")),
-        Err(e) => event.ok_or(e),
-    }
+    let refusal = cast.as_ref().err().cloned().unwrap_or_default();
+    joined_plans(cast.ok().into_iter().chain(event_plans(|param| GenericCast::resolve_event(read, skill, param)))).ok_or(refusal)
 }
 
 impl GenericCast {
@@ -628,19 +625,22 @@ pub fn event_cast(skill: u32, param: u32) -> EventResult {
 
 /// Every program the casts and the server events of `skill` can place, as one plan; `None` when neither draws a missile.
 pub fn generic_pack_plan(skill: u32) -> Option<MissilePlan> {
-    let cast = generic_cast(skill).map(|c| c.pack_plan());
-    let event = event_cast(skill, 0).ok().flatten().map(|c| c.pack_plan());
-    joined_plans(cast, event)
+    joined_plans(generic_cast(skill).map(|c| c.pack_plan()).into_iter().chain(event_plans(|param| event_cast(skill, param))))
 }
 
-pub(crate) fn joined_plans(cast: Option<MissilePlan>, event: Option<MissilePlan>) -> Option<MissilePlan> {
-    match (cast, event) {
-        (Some(mut cast), Some(event)) => {
-            cast.subs.push(unit_sub(event));
-            Some(cast)
-        }
-        (cast, event) => cast.or(event),
-    }
+/// The server events of a skill: skills.txt `cltprgfunc1` .. `cltprgfunc3`.
+const EVENT_PARAMS: std::ops::Range<u32> = 0..3;
+
+fn event_plans(event: impl Fn(u32) -> EventResult) -> impl Iterator<Item = MissilePlan> {
+    EVENT_PARAMS.filter_map(move |param| event(param).ok().flatten()).map(|c| c.pack_plan())
+}
+
+/// One plan that packs the programs of all of `plans`.
+pub(crate) fn joined_plans(plans: impl IntoIterator<Item = MissilePlan>) -> Option<MissilePlan> {
+    plans.into_iter().reduce(|mut all, plan| {
+        all.subs.push(unit_sub(plan));
+        all
+    })
 }
 
 /// Forget the WITHHELD lines already said (world reset).

@@ -665,6 +665,11 @@ pub(crate) fn draws_no_missile(read: Read, skill: u32) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Whether the row asks for a flight that a straight `cltmissile` would misdraw: a lob, or a missile per charge.
+fn special_flight(row: &Row) -> bool {
+    ["lob", "progressive"].iter().any(|c| int(row, c) == Some(1))
+}
+
 /// Resolve skill `skill` at level `lvl`: cast (`cltdofunc`), creation (`srvdofunc`, optional when a `cltdofunc` layer plans a program) and every missile's client functions.
 pub(crate) fn plan(read: Read, skill: u32, lvl: u32) -> Result<GenericPlan, String> {
     let tables = Tables::read(read)?;
@@ -679,7 +684,7 @@ pub(crate) fn plan(read: Read, skill: u32, lvl: u32) -> Result<GenericPlan, Stri
     let first_layer_plan = |layers: &[Bound]| layers.iter().flat_map(|b| b.parts().1.plans.first()).next().cloned();
     let (create, base, client_only) = match creator_of(row).and_then(|create| create.plan(&cx).map(|base| (create, base))) {
         Ok((create, base)) => (create, base, false),
-        Err(_) if layers.is_empty() && names_missile(row, "cltmissile") => (&create::CLIENT_DEFAULT as &'static dyn Create, create::CLIENT_DEFAULT.plan(&cx)?, false),
+        Err(_) if layers.is_empty() && names_missile(row, "cltmissile") && !special_flight(row) => (&create::CLIENT_DEFAULT as &'static dyn Create, create::CLIENT_DEFAULT.plan(&cx)?, false),
         Err(e) if layers.is_empty() => return Err(e),
         Err(e) => {
             let base = first_layer_plan(&layers).ok_or(e)?;
@@ -730,7 +735,7 @@ mod tests {
     use serde_json::json;
     use std::collections::BTreeMap;
 
-    const SKILLS: &str = "skill\t*Id\tsrvdofunc\tlob\tsrvmissile\tcltdofunc\tcltmissilea\tcltmissileb\tcastoverlay\tcalc1\tcltprgfunc1\n\
+    const SKILLS: &str = "skill\t*Id\tsrvdofunc\tlob\tsrvmissile\tcltdofunc\tcltmissilea\tcltmissileb\tcastoverlay\tcalc1\tcltprgfunc1\tcltprgfunc3\tcltmissile\tprogressive\n\
         carrier_do\t951\t\t\tnulldo\t\t\t\t\t\n\
         carrier_hit\t952\t\t\tnullhit\t\t\t\t\t\n\
         carrier_cel\t953\t\t\tcelnull\t\t\t\t\t\n\
@@ -750,7 +755,11 @@ mod tests {
         static_exp\t967\t\t\tstaticalwaysexp\t\t\t\t\t\n\
         gen_orb15\t968\t\t\torb15\t\t\t\t\t\n\
         event_drop\t969\t124\t\t\t\t\tnullalwaysexp\t\t\t92\n\
-        event_other\t970\t124\t\t\t\tspark\t\t\t\t25\n";
+        event_other\t970\t124\t\t\t\tspark\t\t\t\t25\n\
+        event_third\t972\t124\t\t\t\t\tnullalwaysexp\t\t\t\t92\n\
+        client_flat\t973\t124\t\t\t\t\t\t\t\t\t\tsparkbolt\n\
+        charged\t974\t124\t\t\t\t\t\t\t\t\t\tsparkbolt\t1\n\
+        lob_refused\t975\t124\t1\t\t\t\t\t\t\t\t\tsparkbolt\n";
 
     const MISSILES: &str = "Missile\t*ID\tCelFile\tVel\tRange\tAccel\tpSrvDoFunc\tSubMissile1\tpSrvHitFunc\tHitSubMissile1\tExplosionMissile\tAlwaysExplode\tpCltDoFunc\tCltParam1\tCltParam2\tCltSubMissile1\tpCltHitFunc\tcHitPar1\tcHitPar2\tCltHitSubMissile1\n\
         spark\t1\t\t0\t12\t\t1\t\t\t\t\t\t\t\t\t\t\t\t\t\n\
@@ -830,6 +839,16 @@ mod tests {
         assert!(event_plan(&read, 969, 1, 1).unwrap().is_none(), "no second program function");
         assert!(event_plan(&read, 957, 1, 0).unwrap().is_none());
         assert_eq!(event_plan(&read, 970, 1, 0).unwrap_err(), "cltprgfunc1 25 not ported");
+        let packed = super::super::castapi::resolve_pack_plan(&read, 972).expect("the third event's program is packed too");
+        assert!(packed.all().iter().any(|p| p.program == "fx/burst.particles"));
+    }
+
+    #[test]
+    fn a_refused_lob_or_charged_missile_does_not_fly_flat() {
+        assert_eq!(resolve(973).unwrap().base.missile, "sparkbolt");
+        for skill in [974, 975] {
+            assert!(resolve(skill).is_err(), "skill {skill}");
+        }
     }
 
     #[test]
