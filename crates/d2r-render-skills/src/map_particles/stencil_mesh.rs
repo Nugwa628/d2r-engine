@@ -602,6 +602,12 @@ fn cached_program(
     bound
 }
 
+/// The started effects whose program draws a stencil mask, with that program.
+fn masked_effects(native: &super::native_particles::NativeSet, root: &Path) -> Vec<(Arc<super::native_particles::NativeEffect>, Arc<StencilProgram>)> {
+    let bound = |e: &Arc<super::native_particles::NativeEffect>| Some((e.clone(), cached_program(&e.effect.key, &e.program, Some(&e.plans), root)?));
+    native.started.iter().filter_map(bound).collect()
+}
+
 /// Fast check: whether any live cast or native map/object particle instance carries a stencil mask mesh.
 pub fn has_live(streamer: &super::ParticleStreamer, root: &Path) -> bool {
     if !on() {
@@ -614,13 +620,8 @@ pub fn has_live(streamer: &super::ParticleStreamer, root: &Path) -> bool {
         return true;
     }
     if let Some(native) = streamer.native.as_ref() {
-        let mut tested = std::collections::HashSet::new();
-        for sim in native.sims.values() {
-            let eff = sim.effect();
-            if tested.insert(Arc::as_ptr(eff)) && cached_program(&eff.effect.key, &eff.program, Some(&eff.plans), root).is_some() {
-                return true;
-            }
-        }
+        let masked = masked_effects(native, root);
+        return !masked.is_empty() && native.sims.values().any(|sim| masked.iter().any(|(e, _)| Arc::ptr_eq(e, sim.effect())));
     }
     false
 }
@@ -640,12 +641,12 @@ pub fn collect_samples(streamer: &super::ParticleStreamer, root: &Path) -> Vec<S
         }
     }
     if let Some(native) = streamer.native.as_ref() {
-        for sim in native.sims.values() {
-            let eff = sim.effect();
-            if let Some(prog) =
-                cached_program(&eff.effect.key, &eff.program, Some(&eff.plans), root)
-            {
-                prog.sample(&sim.inst, *sim.world(), &mut out);
+        let masked = masked_effects(native, root);
+        if !masked.is_empty() {
+            for sim in native.sims.values() {
+                if let Some((_, prog)) = masked.iter().find(|(e, _)| Arc::ptr_eq(e, sim.effect())) {
+                    prog.sample(&sim.inst, *sim.world(), &mut out);
+                }
             }
         }
     }
