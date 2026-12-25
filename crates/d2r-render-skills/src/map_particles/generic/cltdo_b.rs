@@ -111,7 +111,7 @@ struct Place {
 fn eval(cx: &Ctx, column: &str) -> Result<i32, String> {
     let formula = cx.skill.get(column).map(|v| v.trim().trim_matches('"')).unwrap_or("");
     let params: [i32; 8] = std::array::from_fn(|k| int(cx.skill, &format!("Param{}", k + 1)).unwrap_or(0));
-    d2r_game::missile_unit_hit::eval_skill_calc(formula, &params, cx.lvl as i32, &|_| Some(cx.lvl as i32)).map_err(|e| format!("skills.txt {} {column}: {e}", cx.name))
+    super::skill_calc(formula, &params, cx.lvl as i32).map_err(|e| format!("skills.txt {} {column}: {e}", cx.name))
 }
 
 /// The count a calc column gives: at least 1 and at most [`MAX_COUNT`], else an error.

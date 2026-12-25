@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::TAU;
 use std::time::Instant;
 
-use crate::world_frame::unit_overlay::{OverlayPose, StagedOverlayOwner, StagedOverlays, HOLDS};
+use crate::world_frame::unit_overlay::{table_rows, OverlayPose, StagedOverlayOwner, StagedOverlays};
 
 /// One active classic unit overlay submitted to `LegacyWorldView::render_and_present`.
 #[derive(Clone, Debug, PartialEq)]
@@ -198,13 +198,13 @@ impl StagedOverlays for LegacyOverlayTracker {
         if !pose.at[0].is_finite() || !pose.at[2].is_finite() {
             return None;
         }
-        let looping = aura.is_some() || HOLDS.iter().any(|asset| asset.id == row);
+        let looping = aura.is_some() || table_rows::is_held(row);
         let serial = self.next_serial;
         self.next_serial = self.next_serial.saturating_add(1);
         self.active.insert(
             serial,
             ActiveOverlay {
-                overlay_id: u32::from(row),
+                overlay_id: u32::from(table_rows::table_id(row)),
                 world_x: pose.at[0],
                 world_y: pose.at[2],
                 dir64: forward_to_dir64(pose.forward),

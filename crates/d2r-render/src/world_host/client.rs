@@ -1392,6 +1392,25 @@ mod terror_zone_tests {
     }
 }
 
+impl WorldScene {
+    /// A server skill event of a repurposed or mod-added skill: what its row's program function drops at the event's point.
+    fn generic_skill_event(&mut self, event: crate::world_frame::SkillEvent) -> Option<String> {
+        use crate::map_particles::castapi;
+        let withhold = |e: &str| castapi::withhold_once(event.skill, &format!("server event {} of skill {}: {e}", event.param, event.skill));
+        let cast = match castapi::event_cast(event.skill, event.param.into()) {
+            Ok(cast) => cast?,
+            Err(e) => return withhold(&e),
+        };
+        let Some(xz) = event.at_xz else { return withhold("its position is unknown") };
+        let p = act_to_plan_hd(xz, self.plan_origin_tiles);
+        let y = self.src.as_ref().and_then(|s| s.floor.unit_height(p[0], p[1])).unwrap_or(0.0);
+        let at = crate::unit_ray::feet(p, y);
+        let input = other_casts::cast_input(at, at, "", 0.0, 0.0);
+        let refusal = other_casts::start_event(&mut self.scene.p_streamer, &self.scene.args.root, &cast, &input).map_or_else(Some, |started| started.refusal());
+        refusal.and_then(|e| withhold(&e))
+    }
+}
+
 impl WorldFrameHost for WorldScene {
     fn set_terrorized(&mut self, confirmed: bool) {
         sync_terror_zone(self.scene.vis_event(), confirmed);
@@ -2187,6 +2206,9 @@ impl WorldFrameHost for WorldScene {
             }
         }
         player.frame(scene, *local_hero, rig.focus(), dt, &|x, z| resolve_unit_floor(&src.floor, x, z, floorless_ground)); // Avatar at the server position (LocalHero), sent casts
+        for (owner, row) in other_casts.take_cast_overlays() {
+            overlay_effects.cast(owner, row);
+        }
         overlay_effects.frame(scene, *local_hero, glow_local, others, units, unit_now_s, &|x, z| resolve_unit_floor(&src.floor, x, z, floorless_ground), update);
         let pending_warcries = if let Some(input) = &warcry {
             let local = input.local.filter(|&(id, _)| local_hero.is_some_and(|hero| {
@@ -3164,7 +3186,10 @@ impl WorldFrameHost for WorldScene {
                 ));
             }
         }
-        if !skill_retail || event.skill != storm::STORM_SKILL {
+        if !skill_retail {
+            return self.generic_skill_event(event);
+        }
+        if event.skill != storm::STORM_SKILL {
             return Some(format!("server skill event of skill {} not drawn (only Thunder Storm {} and Assassin MA releases are)", event.skill, storm::STORM_SKILL));
         }
         if !storm::on() {

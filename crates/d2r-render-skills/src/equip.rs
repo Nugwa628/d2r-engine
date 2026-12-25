@@ -216,6 +216,22 @@ fn binding(s: &Value, family: &str) -> Option<(String, bool)> {
     first(family).map(|c| (c, false)).or_else(|| first("hth").map(|c| (c, family != "hth")))
 }
 
+/// The generic state of `mode` in `family` ([`crate::locomotion::family_clip`]); a state that lists variants (claw attacks) plays its first.
+fn mode_action(states: &Value, plrmode: &[BTreeMap<String, String>], mode: &str, family: &str) -> Result<(String, String, bool), String> {
+    crate::locomotion::family_clip(states, plrmode, mode, family).or_else(|e| {
+        let id = plrmode.iter().position(|r| r.get("Code").map(|c| c.trim()) == Some(mode));
+        let state = states["states"].as_array().into_iter().flatten().find(|s| {
+            id.is_some_and(|id| s["modeId"].as_u64() == Some(id as u64)) && s["skillIndex"].as_i64().is_none_or(|i| i < 0) && s["stepIndex"].as_u64().is_none_or(|k| k == 0)
+        });
+        let (state, (clip, fallback)) = state.and_then(|s| Some((s, binding(s, family)?))).ok_or(e)?;
+        Ok((state_label(state), clip, fallback))
+    })
+}
+
+fn state_label(s: &Value) -> String {
+    s["_name"].as_str().filter(|n| !n.is_empty()).or_else(|| s["name"].as_str()).unwrap_or_default().to_string()
+}
+
 /// The (state label, clip, hth fallback) of skill `id` cast in plrmode `mode` with the weapon family `family`: the
 /// skill's own step-0 state, else the generic state of `mode` (module note).
 pub fn skill_action(states: &Value, plrmode: &[BTreeMap<String, String>], id: u32, mode: &str, family: &str) -> Result<(String, String, bool), String> {
@@ -223,12 +239,11 @@ pub fn skill_action(states: &Value, plrmode: &[BTreeMap<String, String>], id: u3
     let own: Vec<&Value> = list.iter().filter(|s| s["skillIndex"].as_i64() == Some(i64::from(id)) && s["stepIndex"].as_u64().is_none_or(|k| k == 0)).collect();
     if let [s] = own.as_slice() {
         if let Some((clip, fallback)) = binding(s, family) {
-            let label = s["_name"].as_str().filter(|n| !n.is_empty()).or_else(|| s["name"].as_str()).unwrap_or_default();
-            return Ok((label.to_string(), clip, fallback));
+            return Ok((state_label(s), clip, fallback));
         }
     }
     // A sequence skill (SQ) without its own state has no generic state (plrmode.txt has no SQ row): UNRESOLVED.
-    crate::locomotion::family_clip(states, plrmode, mode, family).map_err(|e| format!("skill {id} mode {mode}: {e}"))
+    mode_action(states, plrmode, mode, family).map_err(|e| format!("skill {id} mode {mode}: {e}"))
 }
 
 /// The action clips of one look: generic plrmode codes and the class's skills, each (state label, clip).
@@ -277,7 +292,7 @@ impl Actions {
 pub fn actions(states: &Value, plrmode: &[BTreeMap<String, String>], skills: &SkillModes, class_code: &str, family: &str) -> Actions {
     let mut out = Actions { mode_of: skills.mode_of.clone(), ..Default::default() };
     for m in ACTION_MODES {
-        match crate::locomotion::family_clip(states, plrmode, m, family) {
+        match mode_action(states, plrmode, m, family) {
             Ok((label, clip, fallback)) => {
                 if fallback {
                     out.notes.push(format!("mode {m}: no {family} clip, hth {clip} (HYPOTHESIS)"));

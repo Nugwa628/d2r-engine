@@ -8,7 +8,7 @@ use crate::map_particles::diablo::{classic_subtiles_per_frame, CLASSIC_HZ};
 use crate::skill_identity::retail;
 
 /// skills.txt client missile columns, in the order the generic creation falls back to them.
-const CLIENT_COLUMNS: [&str; 5] = ["cltmissile", "cltmissilea", "cltmissileb", "cltmissilec", "cltmissiled"];
+pub(super) const CLIENT_COLUMNS: [&str; 5] = ["cltmissile", "cltmissilea", "cltmissileb", "cltmissilec", "cltmissiled"];
 
 pub(crate) struct TableCreate;
 pub(crate) static TABLE_CREATE: TableCreate = TableCreate;
@@ -48,7 +48,7 @@ impl TableCreate {
                 }
                 let c = s.get("calc1").map(String::as_str).unwrap_or("");
                 let params = std::array::from_fn(|index| int(s, &format!("Param{}", index + 1)).unwrap_or(0));
-                let calc = d2r_game::missile_unit_hit::eval_skill_calc(c, &params, lvl, &|_| Some(lvl)).map_err(|error| format!("srvdofunc 22 calc1: {error}"))?;
+                let calc = super::skill_calc(c, &params, lvl).map_err(|error| format!("srvdofunc 22 calc1: {error}"))?;
                 Ok((Creation::Ring, "srvmissilea", calc))
             }
             f => Err(format!("srvdofunc {f} not ported (only the classic default creation and the ring 22 are)")),
@@ -73,6 +73,35 @@ impl Create for TableCreate {
 /// The default creation (srvdofunc 0) of a skill whose creation the caller has already classified: shared with the lob handler.
 pub(crate) fn single_plan(cx: &Ctx) -> Result<MissilePlan, String> {
     chain(cx, Creation::Single, "srvmissile", 0, Columns::WithClient)
+}
+
+/// The client's own creation of a skill without a `cltdofunc` whose `srvdofunc` runs on the server alone: its `cltmissile`.
+pub(crate) struct ClientDefault;
+pub(crate) static CLIENT_DEFAULT: ClientDefault = ClientDefault;
+
+impl Create for ClientDefault {
+    fn ids(&self) -> &'static [u32] {
+        &[]
+    }
+    fn plan(&self, cx: &Ctx) -> Result<MissilePlan, String> {
+        chain(cx, Creation::Single, "cltmissile", 0, Columns::WithClient)
+    }
+}
+
+/// cltprgfunc 92: each periodic server event of the skill drops its `cltmissileb` at the event's point.
+pub(crate) struct EventDrop;
+pub(crate) static EVENT_DROP: EventDrop = EventDrop;
+
+impl Create for EventDrop {
+    fn ids(&self) -> &'static [u32] {
+        &[]
+    }
+    fn plan(&self, cx: &Ctx) -> Result<MissilePlan, String> {
+        table_chain_with_options(cx, Creation::Single, "cltmissileb", 0, true)
+    }
+    fn launches(&self, _: &MissilePlan, cast: &CastInput) -> Result<Vec<Launch>, String> {
+        Ok(vec![Launch { index: 0, anchor: cast.target, dir: cast.facing, delay_s: 0.0 }])
+    }
 }
 
 static ENTRIES: Registry<dyn Create> = &[&TABLE_CREATE];
@@ -242,10 +271,11 @@ pub(crate) fn row_plan_for_generic(cx: &Ctx, m: &super::Row, creation: Creation,
     row_plan_for_generic_at(cx, m, creation, extra_vel, None)
 }
 
-#[allow(dead_code)]
+/// The plan of a sub-missile row; `None` when its installed definition holds no program, so the rest of the chain still plays.
 pub(crate) fn child_row_plan(cx: &Ctx, m: &super::Row, range_override: Option<i32>) -> Result<Option<MissilePlan>, String> {
     match row_plan_for_generic_at(cx, m, Creation::Single, 0, range_override) {
         Ok(plan) => Ok(Some(plan)),
+        Err(e) if e.ends_with(": no program") => Ok(None),
         Err(e) if is_zero_program_error(m, &e) && m.get("CelFile").is_some_and(|c| c.trim().eq_ignore_ascii_case("null")) => Ok(None),
         Err(e) => Err(e),
     }
@@ -303,7 +333,7 @@ fn table_chain_with_options(cx: &Ctx, creation: Creation, column: &str, extra_ve
             let lencalc = s.get("auralencalc").map(String::as_str).unwrap_or("");
             let length = d2r_game::missile_unit_hit::srv_hit13_length(
                 int(m, "sHitPar2").unwrap_or(0),
-                d2r_game::missile_unit_hit::eval_skill_calc(lencalc, &params, lvl, &|_| Some(lvl)),
+                super::skill_calc(lencalc, &params, lvl),
             );
             super::super::hitend::note_area_length(skill, super::super::hitend::AreaLength { freeze: etype == "frze", length });
             let tables = read("data/global/excel/monstats.txt").and_then(|ms| Ok((ms, read("data/global/excel/difficultylevels.txt")?)));
@@ -574,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn child_row_plan_skips_dead_null_but_keeps_broken_non_null_error() {
+    fn child_row_plan_skips_rows_without_a_program() {
         let mut files = files();
         let orig = String::from_utf8(files[MISSILES_TXT].clone()).unwrap();
         let mut lines: Vec<String> = orig.lines().enumerate().map(|(i, l)| if i == 0 { format!("CelFile\t{l}") } else { format!("\t{l}") }).collect();
@@ -584,7 +614,7 @@ mod tests {
         let tables = Tables::read(&read).unwrap();
         let cx = Ctx { read: &read, tables: &tables, skill: tables.skill(901).unwrap(), id: 901, name: "gen", lvl: 1 };
         assert!(child_row_plan(&cx, tables.missile("nullchild").unwrap(), Some(12)).unwrap().is_none());
-        assert_eq!(child_row_plan(&cx, tables.missile("deathstub").unwrap(), None).unwrap_err(), "data/hd/missiles/death_sentry.json: no program");
+        assert!(child_row_plan(&cx, tables.missile("deathstub").unwrap(), None).unwrap().is_none());
         let arrow = child_row_plan(&cx, tables.missile("GenArrow").unwrap(), Some(15)).unwrap().unwrap();
         assert!(arrow.model_missile && arrow.range_frames == 15.0);
     }
