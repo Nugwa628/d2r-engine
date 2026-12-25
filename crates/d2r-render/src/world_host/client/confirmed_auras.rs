@@ -47,18 +47,18 @@ use crate::world_frame::server_key;
 type Owner = (u8, u32, u32);
 type Pose = ([f32; 3], [f32; 3]);
 
-static CONFIRMED: Mutex<Vec<(Owner, u16, u8, u64)>> = Mutex::new(Vec::new());
+static CONFIRMED: Mutex<Vec<(Owner, u16, u16, u64)>> = Mutex::new(Vec::new());
 
 /// Complete latest snapshot from the connected presenter, with only its current hero and hireling:
 /// (owner, aura skill, aura state, activation).
-pub fn set_confirmed(owners: impl IntoIterator<Item = (Owner, u16, u8, u64)>) {
+pub fn set_confirmed(owners: impl IntoIterator<Item = (Owner, u16, u16, u64)>) {
     *CONFIRMED.lock().unwrap_or_else(|e| e.into_inner()) = owners.into_iter().collect();
 }
 
 /// One owner's next shown aura state (module note "Aura turn"); since aura-turn 1212 the shared law
 /// [`crate::map_particles::aura_turn::next_aura_turn`].
 #[cfg(test)]
-pub(super) fn turn(previous: Option<(u8, f64)>, held: &BTreeSet<u8>, now: f64) -> Option<(u8, f64)> {
+pub(super) fn turn(previous: Option<(u16, f64)>, held: &BTreeSet<u16>, now: f64) -> Option<(u16, f64)> {
     crate::map_particles::aura_turn::next_aura_turn(previous, held, now)
 }
 
@@ -82,7 +82,7 @@ impl AuraTurns {
         use crate::map_particles::aura_turn::{all_on, fed_states, feeding};
         self.clock += f64::from(dt.max(0.));
         let now = self.clock;
-        let mut held: BTreeMap<(u8, u32), BTreeSet<u8>> = fed_states();
+        let mut held: BTreeMap<(u8, u32), BTreeSet<u16>> = fed_states();
         for ((kind, id, _), _, state, _) in CONFIRMED.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             held.entry((*kind, *id)).or_default().insert(*state);
         }
@@ -102,7 +102,7 @@ impl AuraTurns {
 }
 
 /// Whether the overlays of aura `state` on `owner` are drawn this frame (module note "Aura turn").
-pub(super) fn shown(owner: Owner, state: u8) -> bool {
+pub(super) fn shown(owner: Owner, state: u16) -> bool {
     crate::map_particles::aura_turn::shown((owner.0, owner.1), state)
 }
 
@@ -124,7 +124,7 @@ impl EffectMotion for Follow {
 
 struct Effect {
     activation: u64,
-    state: u8,
+    state: u16,
     serials: Vec<u64>,
     follow: Arc<Follow>,
 }
@@ -171,7 +171,7 @@ impl AuraDraw {
             }),
             _ => None,
         };
-        let target: BTreeMap<(Owner, u16), (u64, u8, Pose)> = confirmed.into_iter()
+        let target: BTreeMap<(Owner, u16), (u64, u16, Pose)> = confirmed.into_iter()
             .filter_map(|(owner, skill, state, activation)| roster(owner).map(|pose| ((owner, skill), (activation, state, pose))))
             .collect();
 
@@ -248,7 +248,7 @@ mod tests {
 
     #[test]
     fn one_aura_state_is_shown_at_a_time_and_hands_over_after_two_seconds() {
-        let held = |states: &[u8]| states.iter().copied().collect::<BTreeSet<u8>>();
+        let held = |states: &[u16]| states.iter().copied().collect::<BTreeSet<u16>>();
         // the first held state is shown; it keeps the turn for 2 s, then the next higher id, wrapping to the lowest
         assert_eq!(turn(None, &held(&[48, 33]), 0.0), Some((33, 0.0)));
         assert_eq!(turn(Some((33, 0.0)), &held(&[33, 48]), 1.9), Some((33, 0.0)));

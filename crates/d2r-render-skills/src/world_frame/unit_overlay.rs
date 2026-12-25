@@ -42,7 +42,7 @@ pub trait StagedOverlays {
     fn start_overlay(&mut self, row: u16, pose: OverlayPose) -> Option<u64>;
     /// aura-turn 1212: start a held overlay of a states.txt `aura` state (`aura`: its owner and state), which then
     /// takes the owner's classic aura turn (`map_particles::aura_turn`). Default: an ordinary start.
-    fn start_aura_overlay(&mut self, row: u16, pose: OverlayPose, aura: Option<(StagedOverlayOwner, u8)>) -> Option<u64> {
+    fn start_aura_overlay(&mut self, row: u16, pose: OverlayPose, aura: Option<(StagedOverlayOwner, u16)>) -> Option<u64> {
         let _ = aura;
         self.start_overlay(row, pose)
     }

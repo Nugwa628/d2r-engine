@@ -34,14 +34,14 @@ use std::sync::Mutex;
 /// A unit: (unit type 0 player / 1 monster, server id).
 pub type Unit = (u8, u32);
 /// An overlay's turn tag: its unit and its aura state.
-pub type AuraTag = (Unit, u8);
+pub type AuraTag = (Unit, u16);
 
 /// The classic aura turn length: 50 overlay updates at the 25 Hz client frame (module notes).
 pub const AURA_TURN_S: f64 = 50.0 / 25.0;
 
-static FED: Mutex<BTreeMap<Unit, BTreeSet<u8>>> = Mutex::new(BTreeMap::new());
+static FED: Mutex<BTreeMap<Unit, BTreeSet<u16>>> = Mutex::new(BTreeMap::new());
 static FEEDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static SHOWN: Mutex<BTreeMap<Unit, u8>> = Mutex::new(BTreeMap::new());
+static SHOWN: Mutex<BTreeMap<Unit, u16>> = Mutex::new(BTreeMap::new());
 
 /// `D2R_AURA_TURNS=0`: no turn.
 pub fn turns_on() -> bool {
@@ -57,7 +57,7 @@ pub fn all_on() -> bool {
 
 /// The complete latest set of (unit, aura state) the connected client confirms (module notes). Replaces the last one.
 pub fn set_aura_states(states: impl IntoIterator<Item = AuraTag>) {
-    let mut fed: BTreeMap<Unit, BTreeSet<u8>> = BTreeMap::new();
+    let mut fed: BTreeMap<Unit, BTreeSet<u16>> = BTreeMap::new();
     for (unit, state) in states {
         fed.entry(unit).or_default().insert(state);
     }
@@ -72,7 +72,7 @@ pub fn feeding() -> bool {
 }
 
 /// The fed aura states (module notes), empty under `D2R_AURA_TURN_ALL=0`.
-pub fn fed_states() -> BTreeMap<Unit, BTreeSet<u8>> {
+pub fn fed_states() -> BTreeMap<Unit, BTreeSet<u16>> {
     if !all_on() {
         return BTreeMap::new();
     }
@@ -81,9 +81,9 @@ pub fn fed_states() -> BTreeMap<Unit, BTreeSet<u8>> {
 
 /// One unit's next shown aura state (module notes): `previous` (state, shown since), `held` the unit's aura states,
 /// `now` in seconds.
-pub fn next_aura_turn(previous: Option<(u8, f64)>, held: &BTreeSet<u8>, now: f64) -> Option<(u8, f64)> {
+pub fn next_aura_turn(previous: Option<(u16, f64)>, held: &BTreeSet<u16>, now: f64) -> Option<(u16, f64)> {
     let lowest = *held.first()?;
-    let next_after = |state: u8| held.range(state.saturating_add(1)..).next().copied().filter(|_| state < u8::MAX).unwrap_or(lowest);
+    let next_after = |state: u16| held.range(state.saturating_add(1)..).next().copied().filter(|_| state < u16::MAX).unwrap_or(lowest);
     Some(match previous {
         Some((state, since)) if held.contains(&state) && now - since < AURA_TURN_S => (state, since),
         Some((state, _)) => (next_after(state), now),
@@ -94,13 +94,13 @@ pub fn next_aura_turn(previous: Option<(u8, f64)>, held: &BTreeSet<u8>, now: f64
 /// The per-unit turns. One per world host; [`AuraTurns::frame`] once per frame before the aura draws.
 #[derive(Debug, Default)]
 pub struct AuraTurns {
-    turns: BTreeMap<Unit, (u8, f64)>,
+    turns: BTreeMap<Unit, (u16, f64)>,
 }
 
 impl AuraTurns {
     /// Advance every unit's turn to `now` (s) over `held`, and publish the shown states for [`shown`]. Returns the
     /// units whose shown state changed while they hold more than one aura state (for the console).
-    pub fn frame(&mut self, held: &BTreeMap<Unit, BTreeSet<u8>>, now: f64) -> Vec<(Unit, u8)> {
+    pub fn frame(&mut self, held: &BTreeMap<Unit, BTreeSet<u16>>, now: f64) -> Vec<(Unit, u16)> {
         let previous = std::mem::take(&mut self.turns);
         let mut changed = Vec::new();
         for (unit, states) in held {
@@ -115,13 +115,13 @@ impl AuraTurns {
         changed
     }
 
-    pub fn shown(&self) -> BTreeMap<Unit, u8> {
+    pub fn shown(&self) -> BTreeMap<Unit, u16> {
         self.turns.iter().map(|(unit, (state, _))| (*unit, *state)).collect()
     }
 }
 
 /// Whether the overlays of aura `state` on `unit` are drawn this frame. A unit without a turn draws everything.
-pub fn shown(unit: Unit, state: u8) -> bool {
+pub fn shown(unit: Unit, state: u16) -> bool {
     !turns_on() || SHOWN.lock().unwrap_or_else(|e| e.into_inner()).get(&unit).is_none_or(|&shown| shown == state)
 }
 
@@ -134,7 +134,7 @@ pub fn tag_hidden(tag: Option<AuraTag>) -> bool {
 mod tests {
     use super::*;
 
-    fn held(states: &[u8]) -> BTreeSet<u8> {
+    fn held(states: &[u16]) -> BTreeSet<u16> {
         states.iter().copied().collect()
     }
 

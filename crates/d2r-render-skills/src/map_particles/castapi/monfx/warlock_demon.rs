@@ -70,13 +70,13 @@ pub fn ground_asset() -> Option<&'static OverlayAsset> {
     (NATIVE.registered() && holds_on()).then_some(&GROUND)
 }
 
-fn ground_owner(state: u8, monster: &str) -> bool {
+fn ground_owner(state: u16, monster: &str) -> bool {
     state == 214 && ARRIVALS.iter().any(|a| a.monster == monster)
 }
 
 /// For a resolved monster state update, after checking the recipient generation.
 /// Reuse the linked hold's regular refresh, removal and retirement handling.
-pub fn confirmed_ground(state: u8, monster: &str) -> Option<OverlayAsset> {
+pub fn confirmed_ground(state: u16, monster: &str) -> Option<OverlayAsset> {
     if !ground_owner(state, monster) || !NATIVE.active() {
         return None;
     }
@@ -85,7 +85,7 @@ pub fn confirmed_ground(state: u8, monster: &str) -> Option<OverlayAsset> {
 
 /// Ground overlay (`warlockdemonground`, overlay 304) for a bound enemy demon
 /// holding state 207 (`bind_demon`) during an active native Warlock session.
-pub fn confirmed_bind_ground(state: u8) -> Option<OverlayAsset> {
+pub fn confirmed_bind_ground(state: u16) -> Option<OverlayAsset> {
     if state != 207 || !NATIVE.active() {
         return None;
     }

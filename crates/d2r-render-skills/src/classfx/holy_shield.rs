@@ -14,7 +14,7 @@ use std::sync::Mutex;
 
 pub const ID: u32 = 117;
 /// `states.txt` `*ID` of `holyshield`.
-pub const STATE_ID: u8 = 101;
+pub const STATE_ID: u16 = 101;
 #[cfg(feature = "map-viewer")]
 pub mod visual;
 const CLIP: &str = "1hs_cast";

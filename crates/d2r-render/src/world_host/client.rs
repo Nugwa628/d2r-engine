@@ -1972,8 +1972,8 @@ impl WorldFrameHost for WorldScene {
             });
             let players = crate::shapeshift::player_states();
             if crate::ragdoll::is_enabled() {
-                const STATE_HURRICANE: u8 = 144;
-                const STATE_WHIRLWIND: u8 = 174;
+                const STATE_HURRICANE: u16 = 144;
+                const STATE_WHIRLWIND: u16 = 174;
                 const SKILL_WHIRLWIND: u32 = 151;
                 const SKILL_HURRICANE: u32 = 250;
                 let hero_pos = if let Some(h) = *local_hero {

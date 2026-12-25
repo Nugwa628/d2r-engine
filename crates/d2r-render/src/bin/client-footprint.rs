@@ -738,7 +738,7 @@ mod imp {
             let (_, walk_ground, walk_rate) = motion(walk_mode, walk_pct);
             let count = |r: &serde_json::Value, f: &str| -> std::collections::BTreeMap<String, u64> { serde_json::from_value(r[f].clone()).unwrap_or_default() };
             // (case, monster, state steps (ms, states), walks, grabs (ms), expected overlay start, an end expected)
-            let cases: [(&str, Option<&str>, &[(u32, &[u8])], bool, &[u32], &str, bool); 3] = [
+            let cases: [(&str, Option<&str>, &[(u32, &[u16])], bool, &[u32], &str, bool); 3] = [
                 ("itemstate-avatar-fullsetgeneric", None, &[(0, &[175]), (1200, &[])], false, &[900, 1700], "aura_fanatic", true),
                 ("itemstate-vampire5-monsterset", Some("vampire5"), &[(0, &[176])], true, &[80, 320, 1400], "fire_cast_2", false),
                 ("itemstate-wolf-fullsetgeneric", Some("wolf"), &[(0, &[139, 175])], true, &[800], "aura_fanatic", false),
