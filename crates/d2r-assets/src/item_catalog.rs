@@ -769,7 +769,7 @@ fn stat_op_rows(t: &Tsv) -> Option<Vec<(u16, [String; 3])>> {
     Some(out)
 }
 
-/// Check the classic writer's table before interpreting its durability operands with the installed rule.
+/// The table adds stat 75 to the maximum durability as a percentage of the base maximum (`op` 1 or 13).
 pub fn has_durability_percent_rule(bytes: &[u8]) -> bool {
     durability_percent_rule(&Tsv::parse(bytes))
 }
@@ -777,7 +777,7 @@ pub fn has_durability_percent_rule(bytes: &[u8]) -> bool {
 fn durability_percent_rule(t: &Tsv) -> bool {
     const ROWS: [(u16, &str); 3] = [(73, "maxdurability"), (75, "item_maxdurability_percent"), (152, "item_indesctructible")];
     let id_col = if t.has("*ID") { "*ID" } else { "ID" };
-    let columns = [id_col, "Stat", "op", "op stat1", "op stat2", "op stat3", "Save Bits", "Save Param Bits", "ValShift", "Save Add"];
+    let columns = [id_col, "Stat", "op", "op stat1", "op stat2", "op stat3", "Save Param Bits", "ValShift"];
     let mut last_column = 0;
     for column in columns {
         let Some(&index) = t.cols.get(column) else { return false };
@@ -791,19 +791,17 @@ fn durability_percent_rule(t: &Tsv) -> bool {
         let targets = ["op stat1", "op stat2", "op stat3"].map(cell);
         if let Some(i) = ROWS.iter().position(|&(number, name)| id == Some(number) || cell("Stat") == name) {
             let (number, name) = ROWS[i];
-            let (bits, add) = [(8, 0), (7, 20), (1, 0)][i];
             let number_cell = |col| match cell(col) {
                 "" => Some(0),
                 value => value.parse::<i32>().ok(),
             };
             if seen[i] || id != Some(number) || cell("Stat") != name
                 || number_cell("Save Param Bits") != Some(0) || number_cell("ValShift") != Some(0)
-                || number_cell("Save Bits") != Some(bits) || number_cell("Save Add") != Some(add)
             {
                 return false;
             }
             if number == 75 {
-                if cell("op") != "13" || targets != ["maxdurability", "", ""] { return false; }
+                if !matches!(cell("op"), "1" | "13") || targets != ["maxdurability", "", ""] { return false; }
             } else if number_cell("op") != Some(0) || targets != ["", "", ""] {
                 return false;
             }
@@ -837,7 +835,7 @@ pub struct ItemCatalog {
     /// (`*ID`, `op stat1`..`op stat3`) of every itemstatcost.txt row ([`Self::stats_with_op_target`]).
     stat_ops: Option<Vec<(u16, [String; 3])>>,
     /// The installed, unlayered maximum durability op 13 and its save units.
-    pub durability_percent_op13: bool,
+    pub durability_percent: bool,
     /// The name formats and the `Hiquality` string ([`NAME_KEYS`]) that were found.
     name_strings: HashMap<String, String>,
     /// Files that could not be read (path, error). A missing optional file is listed and skipped.
@@ -958,7 +956,7 @@ impl ItemCatalog {
         let statcost = read(ITEMSTATCOST).map(|b| Tsv::parse(&b));
         let stat_defs = statcost.as_ref().map(stat_def_rows).unwrap_or_default();
         let stat_ops = statcost.as_ref().and_then(stat_op_rows);
-        let durability_percent_op13 = statcost.as_ref().is_some_and(durability_percent_rule);
+        let durability_percent = statcost.as_ref().is_some_and(durability_percent_rule);
         let stat_saves: HashMap<u16, StatSave> = statcost
             .as_ref()
             .map(|t| {
@@ -1356,7 +1354,7 @@ impl ItemCatalog {
             stat_saves,
             stat_defs,
             stat_ops,
-            durability_percent_op13,
+            durability_percent,
             name_strings,
             entries,
             missing,
@@ -2489,6 +2487,16 @@ mod tests {
         assert_eq!(cat.stats_with_op_target("item_extra_stack"), Some(vec![]));
         let plain = ItemCatalog::load(&tail_fixture("Code\nhelm\n"), DEFAULT_LANGUAGE);
         assert_eq!(plain.stats_with_op_target("maxdurability"), None, "no op stat columns");
+    }
+
+    #[test]
+    fn durability_percent_rule_takes_ops_1_and_13_at_any_width() {
+        let rule = |op: &str, target: &str, bits: u8, add: u8| has_durability_percent_rule(format!(
+            "Stat\t*ID\tSave Bits\tSave Add\tSave Param Bits\tValShift\top\top stat1\top stat2\top stat3\n\
+             maxdurability\t73\t{bits}\t{add}\t\t\t\t\t\t\nitem_maxdurability_percent\t75\t{bits}\t{add}\t\t\t{op}\t{target}\t\t\n\
+             item_indesctructible\t152\t1\t0\t\t\t\t\t\t\n").as_bytes());
+        assert!(rule("13", "maxdurability", 8, 20) && rule("1", "maxdurability", 10, 100));
+        assert!(!rule("4", "maxdurability", 8, 20) && !rule("1", "durability", 8, 20));
     }
 
     #[test]
