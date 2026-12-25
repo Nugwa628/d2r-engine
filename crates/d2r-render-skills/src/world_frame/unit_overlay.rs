@@ -331,7 +331,8 @@ pub const HOLDS: [OverlayAsset; 107] = [
 
 /// Whether shrine state overlays are drawn ([`HOLDS`]; `D2R_SHRINE_STATE_OVERLAYS=0` off).
 pub fn holds_on() -> bool {
-    std::env::var("D2R_SHRINE_STATE_OVERLAYS").map_or(true, |v| v.trim() != "0")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_SHRINE_STATE_OVERLAYS").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Ground item glitter uses overlay.txt row 70 `itemgleam` (Character `item`, 8 frames, AnimRate 16,
@@ -342,7 +343,8 @@ pub const ITEM_GLEAM: OverlayAsset = OverlayAsset { id: 70, name: "itemgleam", d
 
 /// Whether ground items gleam ([`ITEM_GLEAM`]; `D2R_ITEM_GLEAM=0` off).
 pub fn item_gleam_on() -> bool {
-    std::env::var("D2R_ITEM_GLEAM").map_or(true, |v| v.trim() != "0")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_ITEM_GLEAM").map_or(true, |v| v.trim() != "0"))
 }
 
 /// The gleam program (`FX_itemGleam.particles`, the definition's only VFX component).
@@ -424,10 +426,10 @@ pub fn npc_alert_on() -> bool {
 /// Every row the overlay host prepares: the one-shot rows, the held rows (with the NPC alert), the ground-item gleam and
 /// the rows of repurposed or mod-added skills ([`table_rows`]).
 pub fn all_assets() -> impl Iterator<Item = &'static OverlayAsset> {
-    let rows = OVERLAY_ASSETS.iter().chain(HOLDS.iter().filter(|_| holds_on()))
+    let rows = OVERLAY_ASSETS.iter().chain(holds_on().then_some(&HOLDS).into_iter().flatten())
         .chain(std::iter::once(&ITEM_GLEAM).filter(|_| item_gleam_on()));
     #[cfg(feature = "map-particles")]
-    let rows = rows.chain(table_rows::assets().filter(|_| holds_on()));
+    let rows = rows.chain(holds_on().then(table_rows::assets).into_iter().flatten());
     rows
 }
 
