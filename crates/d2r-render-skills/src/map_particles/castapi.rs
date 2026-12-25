@@ -90,7 +90,7 @@ pub mod firewall;
 pub(crate) mod revealed_missiles;
 pub mod blaze;
 pub mod inferno;
-pub use super::generic::flight;
+pub use super::generic::{flight, share};
 pub mod arctic_blast; // Arctic Blast 230 on the Inferno handlers
 pub mod druid; // Firestorm / Eruption / Cyclone Armor / Twister / Tornado / Armageddon / Hurricane
 pub mod meteor;
@@ -1046,6 +1046,10 @@ pub trait EffectMotion: Send + Sync {
     }
     /// The missile that would place this unit ended before: the unit never appears.
     fn gone(&self) -> bool {
+        false
+    }
+    /// Whether a missile that can still be stopped leaves this unit behind.
+    fn left_behind(&self) -> bool {
         false
     }
     /// True when this motion is stationary or externally updated with no stateful `advance_to` or self-ending lifecycle.

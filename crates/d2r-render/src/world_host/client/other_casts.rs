@@ -24,8 +24,7 @@
 
 use crate::map_avatar::{AvatarId, PendingCast};
 use crate::map_particles::cast::{attach_other, release_due_other, set_other_roots, Caster, CastFx, Release};
-use crate::map_particles::castapi::{self, flight, modelmissile, CastInput, EffectUnit, GenericCast, HitCast, Presenter};
-use crate::map_particles::hitend::UnitFlight;
+use crate::map_particles::castapi::{self, flight, modelmissile, share::{self, Shared}, CastInput, EffectUnit, GenericCast, HitCast, Presenter};
 use crate::map_particles::ParticleStreamer;
 use crate::world_frame::unit_overlay::{table_rows, StagedOverlayOwner};
 use crate::world_frame::{OtherPlayer, OtherPlayerPose};
@@ -155,9 +154,12 @@ fn start_generic_units(streamer: &mut ParticleStreamer, root: &std::path::Path, 
         return Err("the presenter spawned no unit".into());
     }
     let mut started = Started::default();
-    for unit in units {
+    let units = units.into_iter().map(|unit| {
         let contact = hits.and_then(|hits| flight::contact(hits, &unit));
-        match start_generic_unit(streamer, root, unit, contact) {
+        (unit, contact)
+    });
+    for unit in share::shared(units, CastFx::strict_owner) {
+        match start_generic_unit(streamer, root, unit) {
             Ok(()) => started.units += 1,
             Err(why) if empty_effect(&why) => started.units += 1,
             Err(why) => {
@@ -173,7 +175,7 @@ fn empty_effect(why: &str) -> bool {
     why.contains(d2r_particles::pvm::bind::NO_LAYERS)
 }
 
-fn start_generic_unit(streamer: &mut ParticleStreamer, root: &std::path::Path, unit: EffectUnit, contact: Option<Box<UnitFlight>>) -> Result<(), String> {
+fn start_generic_unit(streamer: &mut ParticleStreamer, root: &std::path::Path, Shared { unit, contact, copies }: Shared) -> Result<(), String> {
     if !unit.is_visible() {
         if let Some(contact) = contact {
             flight::launch_unseen(unit, contact);
@@ -185,6 +187,7 @@ fn start_generic_unit(streamer: &mut ParticleStreamer, root: &std::path::Path, u
         let program = unit.program.clone();
         let mut fx = CastFx::equipment_fx(root, &streamer.catalogue, unit).map_err(|e| format!("{program}: {e}"))?;
         fx.set_contact(contact);
+        fx.set_copies(&copies);
         streamer.casts.push(fx);
         return Ok(());
     }
