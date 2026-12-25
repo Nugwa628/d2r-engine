@@ -216,6 +216,43 @@ pub fn dispatch(streamer: &mut ParticleStreamer, root: &std::path::Path, skill: 
 /// How long a new cast waits for its unit's pose clip before its effect is withheld (s, AUTHORED).
 pub const WAIT_S: f32 = 2.0;
 
+/// Seconds between two shots of a held beam: two game frames.
+const BEAM_STEP_S: f32 = 0.08;
+/// Most shots of a held beam in one drawn frame.
+const BEAM_CATCH_UP: u32 = 8;
+/// How long a new beam waits for the input side to report its held button.
+const BEAM_GRACE_S: f32 = 0.3;
+
+/// The local hero's held beam: shot 0 is the cast itself.
+struct Beam {
+    skill: u32,
+    release_s: f32,
+    age_s: f32,
+    shots: u32,
+    held: bool,
+}
+
+impl Beam {
+    fn new(skill: u32, release_s: f32) -> Self {
+        Self { skill, release_s: release_s.max(0.0), age_s: 0.0, shots: 0, held: false }
+    }
+
+    /// The shots due after `dt` more seconds with the button `held`; `None` when the beam ends.
+    fn due(&mut self, held: bool, dt: f32) -> Option<u32> {
+        self.age_s += dt;
+        self.held |= held;
+        if !held && (self.held || self.age_s > BEAM_GRACE_S) {
+            return None;
+        }
+        let due = ((self.age_s - self.release_s) / BEAM_STEP_S).floor().max(0.0) as u32;
+        let n = if held { due.saturating_sub(self.shots).min(BEAM_CATCH_UP) } else { 0 };
+        if held {
+            self.shots = due;
+        }
+        Some(n)
+    }
+}
+
 /// The serials handled per drawn unit.
 #[derive(Default)]
 pub struct OtherCasts {
@@ -226,6 +263,7 @@ pub struct OtherCasts {
     /// The local hero's unit id while its effects run (its root follows like an other player's).
     local: Option<u32>,
     pub(super) strikes: super::warlock::strikes::Tracks,
+    beam: Option<Beam>,
     /// The skills.txt `castoverlay` rows of the casts begun since the last [`Self::take_cast_overlays`].
     cast_overlays: Vec<(StagedOverlayOwner, u16)>,
 }
@@ -273,6 +311,31 @@ impl OtherCasts {
 
     pub(super) fn cast_overlay(&mut self, owner: StagedOverlayOwner, skill: u32) {
         self.cast_overlays.extend(table_rows::skill_cast(skill).map(|row| (owner, row)));
+    }
+
+    /// The local hero cast `skill`: a held beam goes on until the button is up.
+    pub(super) fn begin_beam(&mut self, skill: u32, release_s: f32) {
+        self.beam = castapi::generic_cast(skill).filter(GenericCast::held_beam).map(|_| Beam::new(skill, release_s));
+    }
+
+    /// The shots of the held beam due this frame, from the hero at `at` toward the cursor.
+    pub(super) fn beam_frame(&mut self, scene: &mut crate::world_host::scene::Scene, at: [f32; 3], dt: f32) {
+        let Some(beam) = self.beam.as_mut() else { return };
+        let skill = beam.skill;
+        let held = castapi::cast_held().and_then(|h| h.skill) == Some(skill);
+        let (Some(shots), Some(cast)) = (beam.due(held, dt), castapi::generic_cast(skill)) else {
+            self.beam = None;
+            return;
+        };
+        let Some(aim) = castapi::inferno::cast_aim().filter(|_| shots > 0) else { return };
+        let root = scene.args.root.clone();
+        crate::classfx::double_throw::set_context_caster(None);
+        let input = cast_input(at, aim, "", 0.0, 0.0);
+        for _ in 0..shots {
+            if let Some(line) = start_generic(&mut scene.p_streamer, &root, &cast, &input).err().and_then(|e| castapi::withhold_once(skill, &format!("skill {skill} held: {e}"))) {
+                println!("{line}");
+            }
+        }
     }
 
     /// The cast overlays to play, once.
@@ -465,6 +528,7 @@ impl OtherCasts {
         if let Some(line) = dispatch(&mut scene.p_streamer, &root, skill, || cast_input(a.at, target, &clip, 0., release_delay_s)).done() {
             self.local = Some(id);
             self.cast_overlay(StagedOverlayOwner::Local(id), skill);
+            self.begin_beam(skill, release_delay_s);
             return line.map(|line| format!("local hero {id}: {line}"));
         }
         self.strikes.local(id, skill, actor.action_stamp());
@@ -553,6 +617,19 @@ mod tests {
             missile: missile.map(str::to_owned),
             model_missile,
         }
+    }
+
+    #[test]
+    fn a_held_beam_shoots_every_two_game_frames_until_the_button_is_up() {
+        let mut beam = Beam::new(9001, 0.2);
+        assert_eq!(beam.due(false, 0.1), Some(0), "the button is not reported yet");
+        assert_eq!(beam.due(true, 0.1), Some(0));
+        let shots: u32 = (0..50).map(|_| beam.due(true, 0.02).unwrap()).sum();
+        assert!((12..=13).contains(&shots), "{shots} shots in one second");
+        assert_eq!(beam.due(true, 60.0), Some(BEAM_CATCH_UP));
+        assert_eq!(beam.due(true, 0.0), Some(0), "a stall is not made up later");
+        assert_eq!(beam.due(false, 0.02), None);
+        assert_eq!(Beam::new(9001, 0.0).due(false, 1.0), None, "a tap shoots once");
     }
 
     fn register_test_model(missile: &str) {

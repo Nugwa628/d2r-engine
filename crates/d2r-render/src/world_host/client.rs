@@ -1825,6 +1825,9 @@ impl WorldFrameHost for WorldScene {
         });
         lap("players");
         other_casts.frame_with_warlock(scene, others, &unit_floor, dt, warlock_local);
+        if let Some([x, z]) = local_hero.map(|h| h.ground_hd) {
+            other_casts.beam_frame(scene, crate::unit_ray::feet([x, z], unit_floor(x, z).unwrap_or(0.0)), dt);
+        }
         lap("player casts and world effects");
         let prior_targets = self.warlock_targets.before_stage(
             warcry.as_ref().and_then(|input| input.warlock), now, warlock::drawn_target,
@@ -2904,6 +2907,7 @@ impl WorldFrameHost for WorldScene {
             let generic_presented = generic_handled_avatar_clip(&handled, self.scene.player_actor.is_some());
             if let Some(line) = handled.done() {
                 self.other_casts.cast_overlay(crate::world_frame::unit_overlay::StagedOverlayOwner::Local(h.player), cast.skill);
+                self.other_casts.begin_beam(cast.skill, release_s);
                 if let Some(line) = line {
                     println!("world player cast (generic) {line}");
                 }

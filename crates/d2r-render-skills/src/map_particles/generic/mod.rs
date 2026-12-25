@@ -720,6 +720,11 @@ pub(crate) fn plan(read: Read, skill: u32, lvl: u32) -> Result<GenericPlan, Stri
     finish(&cx, create, base, client_only, layers)
 }
 
+/// Whether the client repeats the cast of `plan` while its button is held.
+pub(crate) fn held_beam(plan: &GenericPlan) -> bool {
+    plan.layers.iter().any(|b| matches!(b, Bound::CltDo(_, l) if l.func == cltdo_a::BEAM && l.nums.first() == Some(&1)))
+}
+
 /// cltprgfunc of a periodic skill whose events drop its `cltmissileb` (the retail Armageddon).
 const EVENT_DROP_FUNC: i64 = 92;
 

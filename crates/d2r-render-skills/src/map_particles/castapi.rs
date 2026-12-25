@@ -511,6 +511,11 @@ impl GenericCast {
         self.plan.spawn_hit_visible(&generic::Hit { cast, missile, pos, dir, delay_s }).map(drop_repeats).map(generic::flight::finished)
     }
 
+    /// Whether the cast repeats while its button is held.
+    pub fn held_beam(&self) -> bool {
+        generic::held_beam(&self.plan)
+    }
+
     /// Whether a monster stops `missile`.
     pub(crate) fn stops_at_monsters(&self, missile: &str) -> bool {
         self.plan.strikes.contains_key(&missile.to_ascii_lowercase())

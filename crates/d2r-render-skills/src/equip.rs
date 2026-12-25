@@ -253,6 +253,10 @@ fn skill_action_of(states: &Value, plrmode: &[BTreeMap<String, String>], id: u32
     if !retail && let Some(own) = first_variant(states, plrmode, mode, family).filter(|(_, _, fallback)| !fallback) {
         return Ok(own);
     }
+    // A mod's sequence without its own state plays the cast clip, like the held streams of the classic sequence table.
+    if !retail && mode.eq_ignore_ascii_case("SQ") {
+        return skill_action_of(states, plrmode, id, retail, "SC", family);
+    }
     // A sequence skill (SQ) without its own state has no generic state (plrmode.txt has no SQ row): UNRESOLVED.
     mode_action(states, plrmode, mode, family).map_err(|e| format!("skill {id} mode {mode}: {e}"))
 }
