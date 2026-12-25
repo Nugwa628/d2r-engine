@@ -17,8 +17,14 @@ const DROP: u32 = 28;
 const CURSE: u32 = 30;
 /// Most missiles one fan or spray creates; a larger calc1 is refused, not clamped.
 const MAX_COUNT: i32 = 64;
-/// The missiles.txt row the curse function creates at the target; its pCltDoFunc 17 scatters the drops.
+/// The missiles.txt row the curse function creates at the target; its pCltDoFunc scatters the drops.
 const CURSE_CENTRE: &str = "cursecenter";
+/// The curse centre's own client function: it reads the missile and radius that the curse function stored on it.
+const CENTRE_FUNC: i32 = 17;
+/// Frames between two scatters of the curse centre.
+const SCATTER_STEP: i32 = 3;
+/// Most drops one curse places.
+const SCATTER_CAP: usize = 256;
 /// Clip prefix of a crossbow cast: the fan then shoots cltmissileb instead of cltmissilea.
 const CROSSBOW_CLIP: &str = "xbw_";
 
@@ -38,7 +44,15 @@ enum Shape {
     /// 24: `other` is the index of cltmissileb in `plans` (0 when it is the same row).
     Beam { other: usize },
     /// 30: `cast` = a cltmissilec flight from the caster, `area` = the cursecenter at the target.
-    Curse { cast: bool, area: bool },
+    Curse { cast: bool, area: bool, scatter: Option<Scatter> },
+}
+
+/// What the curse centre scatters: `plans[drop]` within `radius` cells, in each scatter of its first `frames` frames.
+#[derive(Clone, Copy)]
+struct Scatter {
+    drop: usize,
+    radius: i32,
+    frames: i32,
 }
 
 impl CltDo for CltDoA {
@@ -67,7 +81,7 @@ impl CltDo for CltDoA {
             Shape::Beam { other } => beam_units(layer, plan, cast, *other)?,
             Shape::Ring => ring_units(layer, plan, cast)?,
             Shape::Drop => fly(layer, plan, plan_at(layer, 0)?, cast, &launch(0, target_cell(cast), cast.facing), false)?,
-            Shape::Curse { cast: flies, area } => curse_units(layer, plan, cast, *flies, *area)?,
+            Shape::Curse { cast: flies, area, scatter } => curse_units(layer, plan, cast, *flies, *area, *scatter)?,
         };
         if let Some(first) = units.first_mut() {
             first.policies.push(rule(layer.func).to_string());
@@ -240,8 +254,19 @@ fn drop_plan(cx: &Ctx) -> Result<Layer, String> {
 /// 30: cltmissilec from the caster; cltmissilea names the drop that the cursecenter's client function scatters.
 fn curse_plan(cx: &Ctx) -> Result<Layer, String> {
     let (c, a) = (text(cx.skill, "cltmissilec"), text(cx.skill, "cltmissilea"));
-    let plans = if c.is_empty() { Vec::new() } else { vec![missile_plan(cx, c, 0)?] };
-    let mut layer = layer_of(cx, CURSE, plans, Shape::Curse { cast: !c.is_empty(), area: !a.is_empty() })?;
+    let mut plans = if c.is_empty() { Vec::new() } else { vec![missile_plan(cx, c, 0)?] };
+    let centre = cx.tables.missile(CURSE_CENTRE).ok().filter(|row| !a.is_empty() && int(row, "pCltDoFunc") == Some(CENTRE_FUNC));
+    let scatter = match centre {
+        Some(row) => {
+            plans.push(missile_plan(cx, a, 0)?);
+            Some(Scatter { drop: plans.len() - 1, radius: (calc(cx, "aurarangecalc")? - 3).max(2), frames: int(row, "CltParam1").unwrap_or(0) })
+        }
+        None => None,
+    };
+    let mut layer = layer_of(cx, CURSE, plans, Shape::Curse { cast: !c.is_empty(), area: !a.is_empty(), scatter })?;
+    if scatter.is_some() {
+        return Ok(layer);
+    }
     if !a.is_empty() {
         let centre = missile_layers(cx, CURSE_CENTRE)?;
         if !centre.iter().any(|b| matches!(b, Bound::MissDo(..))) {
@@ -374,12 +399,36 @@ fn beam_units(layer: &Layer, gp: &GenericPlan, cast: &CastInput, other: usize) -
     fly(layer, gp, mp, cast, &launch(0, cast.origin, dir), false)
 }
 
-fn curse_units(layer: &Layer, gp: &GenericPlan, cast: &CastInput, flies: bool, area: bool) -> Result<Vec<EffectUnit>, String> {
+/// The drops of a curse centre at `centre`: a cell of the disc takes one by a roll below half the radius, every second cell of a wide disc.
+fn scatter_units(layer: &Layer, gp: &GenericPlan, cast: &CastInput, scatter: Scatter, centre: [f32; 3]) -> Result<Vec<EffectUnit>, String> {
+    let mp = plan_at(layer, scatter.drop)?;
+    let r = scatter.radius;
+    let (chance, step) = if r > 4 { (r / 2, 2) } else { (r, 1) };
+    let mut seed = Seed { low: world_cell(centre)[0] as u32, high: PATH_HIGH_SEED };
+    let mut out = Vec::new();
+    for frame in (0..scatter.frames).step_by(SCATTER_STEP as usize) {
+        for y in (-r..=r).step_by(step) {
+            for x in (-r..=r).step_by(step) {
+                if x * x + y * y > r * r || seed.roll() % chance as u32 != 0 || out.len() >= SCATTER_CAP {
+                    continue;
+                }
+                let at = [centre[0] + (2 * x) as f32, centre[1], centre[2] + (2 * y) as f32];
+                let launch = Launch { delay_s: frame as f32 / CLASSIC_HZ, ..launch(out.len(), at, cast.facing) };
+                out.extend(fly(layer, gp, mp, cast, &launch, false)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn curse_units(layer: &Layer, gp: &GenericPlan, cast: &CastInput, flies: bool, area: bool, scatter: Option<Scatter>) -> Result<Vec<EffectUnit>, String> {
     let mut out = Vec::new();
     if flies {
         out.extend(fly(layer, gp, plan_at(layer, 0)?, cast, &launch(0, cast.origin, cast.facing), false)?);
     }
-    if area {
+    if let Some(scatter) = scatter {
+        out.extend(scatter_units(layer, gp, cast, scatter, target_cell(cast))?);
+    } else if area {
         let centre = layer.children.iter().find_map(|b| match b {
             Bound::MissDo(h, l) if l.missile.eq_ignore_ascii_case(CURSE_CENTRE) => Some((*h, l)),
             _ => None,
@@ -648,6 +697,29 @@ mod tests {
         assert_eq!(seen.len(), 2, "both missiles take turns");
     }
 
+    #[test]
+    fn curse_30_scatters_its_drop_over_the_radius_of_the_centre() {
+        let mut files = files(&[S { id: 9001, func: 30, a: "cursemark", c: "cursecast", ..S::default() }], Some("17"), false);
+        let skills = String::from_utf8(files[SKILLS_TXT].clone()).unwrap();
+        let skills: Vec<String> = skills.lines().zip(["aurarangecalc", "13"]).map(|(l, v)| format!("{l}\t{v}")).collect();
+        files.insert(SKILLS_TXT.into(), skills.join("\n").into_bytes());
+        let missiles = String::from_utf8(files[MISSILES_TXT].clone()).unwrap();
+        let missiles: Vec<String> = missiles.lines().map(|l| format!("{l}\t{}", if l.starts_with("Missile") { "CltParam1" } else if l.starts_with("cursecenter") { "7" } else { "" })).collect();
+        files.insert(MISSILES_TXT.into(), missiles.join("\n").into_bytes());
+        let units = resolve(&files, 9001, 1).unwrap().spawn(&cast("sc")).unwrap();
+        assert_eq!(of_program(&units, "cursecast").len(), 1);
+        let drops = of_program(&units, "cursemark");
+        assert!(drops.len() > 20 && drops.len() <= SCATTER_CAP, "{}", drops.len());
+        for u in &drops {
+            let (x, z) = (u.anchor[0] - 21.0, u.anchor[2] - 1.0);
+            assert!(x.hypot(z) <= 20.0 && x % 4.0 == 0.0, "{:?}", u.anchor);
+        }
+        let mut frames: Vec<u32> = drops.iter().map(|u| ((u.delay_s - 0.5) * 25.0).round() as u32).collect();
+        frames.dedup();
+        assert_eq!(frames, [0, 3, 6]);
+    }
+
+    #[test]
     fn drop_28_places_cltmissilea_at_the_target_cell_for_its_formula_range() {
         let s = S { id: 9001, func: 28, a: "centrerock", p2: "7", ..S::default() };
         let files = files(&[s], None, false);

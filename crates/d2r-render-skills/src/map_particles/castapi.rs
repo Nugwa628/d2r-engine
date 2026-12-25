@@ -670,8 +670,8 @@ pub fn generic_pack_plan(skill: u32) -> Option<MissilePlan> {
     joined_plans(generic_cast(skill).map(|c| c.pack_plan()).into_iter().chain(event_plans(|param| event_cast(skill, param))))
 }
 
-/// The server events of a skill: skills.txt `cltprgfunc1` .. `cltprgfunc3`.
-const EVENT_PARAMS: std::ops::Range<u32> = 0..3;
+/// The server events of a skill: none, or its charges.
+const EVENT_PARAMS: std::ops::RangeInclusive<u32> = 0..=3;
 
 fn event_plans(event: impl Fn(u32) -> EventResult) -> impl Iterator<Item = MissilePlan> {
     EVENT_PARAMS.filter_map(move |param| event(param).ok().flatten()).map(|c| c.pack_plan())

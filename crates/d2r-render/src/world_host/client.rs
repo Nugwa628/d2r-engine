@@ -1393,7 +1393,7 @@ mod terror_zone_tests {
 }
 
 impl WorldScene {
-    /// A server skill event of a repurposed or mod-added skill: what its row's program function drops at the event's point.
+    /// A server skill event of a repurposed or mod-added skill: what its row's program functions draw.
     fn generic_skill_event(&mut self, event: crate::world_frame::SkillEvent) -> Option<String> {
         use crate::map_particles::castapi;
         let withhold = |e: &str| castapi::withhold_once(event.skill, &format!("server event {} of skill {}: {e}", event.param, event.skill));
@@ -1405,7 +1405,9 @@ impl WorldScene {
         let p = act_to_plan_hd(xz, self.plan_origin_tiles);
         let y = self.src.as_ref().and_then(|s| s.floor.unit_height(p[0], p[1])).unwrap_or(0.0);
         let at = crate::unit_ray::feet(p, y);
-        let input = other_casts::cast_input(at, at, "", 0.0, 0.0);
+        let caster = self.local_hero.map(|h| h.ground_hd);
+        let from = caster.map_or(at, |p| crate::unit_ray::feet(p, self.src.as_ref().and_then(|s| s.floor.unit_height(p[0], p[1])).unwrap_or(y)));
+        let input = other_casts::cast_input(from, at, "", 0.0, 0.0);
         crate::classfx::double_throw::set_context_caster(None);
         let refusal = other_casts::start_event(&mut self.scene.p_streamer, &self.scene.args.root, &cast, &input).map_or_else(Some, |started| started.refusal());
         refusal.and_then(|e| withhold(&e))

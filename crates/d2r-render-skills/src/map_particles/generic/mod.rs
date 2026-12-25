@@ -726,19 +726,31 @@ pub(crate) fn held_beam(plan: &GenericPlan) -> bool {
 }
 
 /// cltprgfunc of a periodic skill whose events drop its `cltmissileb` (the retail Armageddon).
-const EVENT_DROP_FUNC: i64 = 92;
+const EVENT_DROP_FUNC: u32 = 92;
 
 /// What a server skill event of `skill` draws: `Ok(None)` when its row names no program function for the event `param`.
 pub(crate) fn event_plan(read: Read, skill: u32, lvl: u32, param: u32) -> Result<Option<GenericPlan>, String> {
     let tables = Tables::read(read)?;
     let row = tables.skill(skill)?;
-    let column = format!("cltprgfunc{}", param + 1);
-    let Some(func) = int(row, &column).filter(|f| *f != 0) else { return Ok(None) };
-    if i64::from(func) != EVENT_DROP_FUNC || names_missile(row, "cltmissilea") || !names_missile(row, "cltmissileb") {
-        return Err(format!("{column} {func} not ported"));
+    // A charge skill's event carries its charges: that column, and with `prgstack` the ones before it. Any other skill has one function.
+    let last = if int(row, "progressive") == Some(1) { param } else { 1 };
+    let first = if int(row, "prgstack") == Some(1) { 1 } else { last };
+    let funcs: Vec<u32> = (first..=last.min(3)).filter_map(|n| int(row, &format!("cltprgfunc{n}"))).filter_map(|f| u32::try_from(f).ok()).filter(|f| *f != 0).collect();
+    if funcs.is_empty() {
+        return Ok(None);
     }
     let name = row.get("skill").map(String::as_str).unwrap_or("");
     let cx = Ctx { read, tables: &tables, skill: row, id: skill, name, lvl };
+    if funcs != [EVENT_DROP_FUNC] || names_missile(row, "cltmissilea") || !names_missile(row, "cltmissileb") {
+        // The program functions share the table of the cast functions.
+        let mut layers = Vec::new();
+        for f in funcs {
+            let h = lookup(FuncKind::CltDo, f, cltdos(), |h| h.ids(), |h| h.refused()).map_err(|e| format!("cltprgfunc: {e}"))?;
+            layers.push(Bound::CltDo(h, h.plan(&cx, f)?));
+        }
+        let Some(base) = layers.iter().flat_map(|b| b.parts().1.plans.first()).next().cloned() else { return Ok(None) };
+        return finish(&cx, &CLIENT_ONLY, base, true, layers).map(Some);
+    }
     let base = create::EVENT_DROP.plan(&cx)?;
     finish(&cx, &create::EVENT_DROP, base, false, Vec::new()).map(Some)
 }
@@ -766,7 +778,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const SKILLS: &str = "skill\t*Id\tsrvdofunc\tlob\tsrvmissile\tcltdofunc\tcltmissilea\tcltmissileb\tcastoverlay\tcalc1\tcltprgfunc1\tcltprgfunc3\tcltmissile\tprogressive\n\
+    const SKILLS: &str = "skill\t*Id\tsrvdofunc\tlob\tsrvmissile\tcltdofunc\tcltmissilea\tcltmissileb\tcastoverlay\tcalc1\tcltprgfunc1\tcltprgfunc3\tcltmissile\tprogressive\tprgstack\n\
         carrier_do\t951\t\t\tnulldo\t\t\t\t\t\n\
         carrier_hit\t952\t\t\tnullhit\t\t\t\t\t\n\
         carrier_cel\t953\t\t\tcelnull\t\t\t\t\t\n\
@@ -786,8 +798,9 @@ mod tests {
         static_exp\t967\t\t\tstaticalwaysexp\t\t\t\t\t\n\
         gen_orb15\t968\t\t\torb15\t\t\t\t\t\n\
         event_drop\t969\t124\t\t\t\t\tnullalwaysexp\t\t\t92\n\
-        event_other\t970\t124\t\t\t\tspark\t\t\t\t25\n\
-        event_third\t972\t124\t\t\t\t\tnullalwaysexp\t\t\t\t92\n\
+        event_other\t970\t124\t\t\t\tspark\t\t\t\t28\n\
+        event_third\t972\t124\t\t\t\t\tnullalwaysexp\t\t\t\t92\t\t1\n\
+        event_stack\t976\t35\t\t\t\tsparkbolt\t\t\t\t25\t\t\t1\t1\n\
         client_flat\t973\t124\t\t\t\t\t\t\t\t\t\tsparkbolt\n\
         charged\t974\t124\t\t\t\t\t\t\t\t\t\tsparkbolt\t1\n\
         lob_refused\t975\t124\t1\t\t\t\t\t\t\t\t\tsparkbolt\n";
@@ -867,9 +880,16 @@ mod tests {
         let point = [30.0, 0.0, 20.0];
         let units = event_plan(&read, 969, 1, 0).unwrap().expect("function 92").spawn(&create::fixture::cast(point, point)).unwrap();
         assert_eq!(units.iter().map(|u| (u.program.as_str(), u.anchor[0])).collect::<Vec<_>>(), [("fx/burst.particles", 30.0)]);
-        assert!(event_plan(&read, 969, 1, 1).unwrap().is_none(), "no second program function");
+        assert!(event_plan(&read, 969, 1, 7).unwrap().is_some(), "only a charge skill picks its function by the event");
         assert!(event_plan(&read, 957, 1, 0).unwrap().is_none());
-        assert_eq!(event_plan(&read, 970, 1, 0).unwrap_err(), "cltprgfunc1 25 not ported");
+        let far = event_plan(&read, 970, 1, 0).unwrap().unwrap().spawn(&create::fixture::cast([0.0; 3], point)).unwrap();
+        assert_eq!(far.iter().map(|u| u.anchor).collect::<Vec<_>>(), [[31.0, 0.0, 21.0]]);
+        for (param, ring) in [(0, 0), (1, 64), (2, 64), (3, 64)] {
+            let plan = event_plan(&read, 976, 1, param).unwrap();
+            let units = plan.map_or_else(Vec::new, |p| p.spawn(&create::fixture::cast([4.0, 0.0, 4.0], point)).unwrap());
+            assert_eq!(units.len(), ring, "charges {param}");
+            assert!(units.iter().all(|u| u.anchor == [4.0, 0.0, 4.0]), "the ring starts at the caster");
+        }
         let packed = super::super::castapi::resolve_pack_plan(&read, 972).expect("the third event's program is packed too");
         assert!(packed.all().iter().any(|p| p.program == "fx/burst.particles"));
     }
