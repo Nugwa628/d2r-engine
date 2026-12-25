@@ -7,8 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 const STATES_TXT: &str = "data/global/excel/states.txt";
-/// Marks an asset whose row is already prepared for the other use (a one-shot of a held row, or the reverse).
-const OTHER_USE: u16 = 0x4000;
+/// Asset IDs of these rows: `TABLE | HELD (loops) | row ID`, apart from the listed rows (row IDs) and the made-up ones (0xFExx).
+const TABLE: u16 = 0x4000;
+const HELD: u16 = 0x2000;
 const SKILL_OVERLAYS: [&str; 8] = ["castoverlay", "srvoverlay", "tgtoverlay", "sumoverlay", "prgoverlay", "cltoverlaya", "cltoverlayb", "ItemCastOverlay"];
 const SKILL_STATES: [&str; 6] = ["aurastate", "auratargetstate", "passivestate", "State1", "State2", "State3"];
 const STATE_LOOPS: [&str; 2] = ["overlay1", "overlay2"];
@@ -59,25 +60,23 @@ impl TableRows {
                 held.extend(STATE_LOOPS.iter().filter_map(|c| cell(state, c)).flat_map(variants));
             }
         }
-        let asset = |i: usize, taken: bool| {
+        let row_id = |i: usize| cell(&overlays[i], "*ID").map_or(u16::try_from(i).ok(), |v| v.parse().ok()).filter(|&id| id < HELD);
+        let asset = |i: usize, kind: u16| {
             let row = &overlays[i];
-            let (id, name) = (cell(row, "*ID")?.parse::<u16>().ok().filter(|id| id & OTHER_USE == 0)?, cell(row, "overlay")?);
+            let (id, name) = (row_id(i)?, cell(row, "overlay")?);
             let definition = format!("data/hd/overlays/{}/{name}.json", cell(row, "Character")?);
-            Some(OverlayAsset { id: if taken { id | OTHER_USE } else { id }, name: name.to_owned().leak(), definition: definition.leak() })
+            Some(OverlayAsset { id: TABLE | kind | id, name: name.to_owned().leak(), definition: definition.leak() })
         };
-        let listed = |assets: &'static [OverlayAsset], i: usize| {
-            let row = &overlays[i];
-            cell(row, "*ID").and_then(|v| v.parse().ok()).zip(cell(row, "overlay")).and_then(|(id, name)| find(assets, id, name))
-        };
+        let listed = |assets: &'static [OverlayAsset], i: usize| row_id(i).zip(cell(&overlays[i], "overlay")).and_then(|(id, name)| find(assets, id, name));
         let mut out = Self::default();
         for &i in held.iter().filter(|&&i| listed(&HOLDS, i).is_none()) {
-            out.held.extend(asset(i, listed(&OVERLAY_ASSETS, i).is_some()));
+            out.held.extend(asset(i, HELD));
         }
         let mut once_ids: BTreeMap<usize, u16> = BTreeMap::new();
         for &i in &once {
             let row = match listed(&OVERLAY_ASSETS, i) {
                 Some(asset) => Some(asset.id),
-                None => asset(i, held.contains(&i) || listed(&HOLDS, i).is_some()).map(|asset| {
+                None => asset(i, 0).map(|asset| {
                     out.once.push(asset);
                     asset.id
                 }),
@@ -89,15 +88,12 @@ impl TableRows {
     }
 }
 
-/// The rows of the active tables; empty without a mounted overlay or while no game files are active.
+/// The rows of the active tables; empty while no game files are active or no overlay is mounted.
 fn rows() -> &'static TableRows {
     static NONE: TableRows = TableRows { once: Vec::new(), held: Vec::new(), casts: BTreeMap::new() };
     static ROWS: OnceLock<TableRows> = OnceLock::new();
-    let Some(game) = d2r_assets::gamefiles::active() else { return &NONE };
+    let Some(game) = d2r_assets::gamefiles::active().filter(|game| game.has_overlays()) else { return &NONE };
     ROWS.get_or_init(|| {
-        if !game.has_overlays() {
-            return TableRows::default();
-        }
         let read = |path: &str| game.read(path).map(|bytes| tsv_rows(&bytes)).map_err(|e| e.to_string());
         match (read(SKILLS_TXT), read(STATES_TXT), read(OVERLAY_TXT)) {
             (Ok(skills), Ok(states), Ok(overlays)) => TableRows::build(&skills, &states, &overlays, &d2r_assets::skill_identity::retail),
@@ -111,7 +107,7 @@ fn rows() -> &'static TableRows {
 
 /// The overlay.txt `*ID` of an asset ID.
 pub fn table_id(id: u16) -> u16 {
-    if id & 0x8000 == 0 { id & !OTHER_USE } else { id }
+    if from_tables(id) { id & !(TABLE | HELD) } else { id }
 }
 
 /// The one-shot asset of overlay.txt row `id` `name`.
@@ -131,12 +127,12 @@ pub fn skill_cast(skill: u32) -> Option<u16> {
 
 /// Whether the asset ID is one of the active tables' own rows.
 pub fn from_tables(id: u16) -> bool {
-    rows().once.iter().chain(&rows().held).any(|a| a.id == id)
+    id & 0xC000 == TABLE
 }
 
 /// Whether the asset ID loops until its state ends.
 pub fn is_held(id: u16) -> bool {
-    HOLDS.iter().chain(&rows().held).any(|a| a.id == id)
+    if from_tables(id) { id & HELD != 0 } else { HOLDS.iter().any(|a| a.id == id) }
 }
 
 /// Every asset of the active tables' own rows.
@@ -162,9 +158,23 @@ mod tests {
             shared|405|common|1\nstun|148|common|1\ncurse_hit|69|common|1\nmutedloop|406|common|1");
         let rows = TableRows::build(&skills, &states, &overlays, &|id| id < 100);
         let names = |assets: &[OverlayAsset]| assets.iter().map(|a| (a.name, a.id)).collect::<Vec<_>>();
-        assert_eq!(names(&rows.once), [("newcast", 402), ("newcast2", 403), ("gone", 404), ("shared", 405 | OTHER_USE)], "variants join; listed and retail-only rows do not");
-        assert_eq!(names(&rows.held), [("shared", 405), ("curse_hit", 69 | OTHER_USE)], "a listed one-shot row that a state loops gets its own asset");
-        assert_eq!(rows.casts, BTreeMap::from([(400, 402), (401, 69), (402, 405 | OTHER_USE)]), "cltdofunc 75 plays its own");
-        assert_eq!((table_id(405 | OTHER_USE), table_id(super::super::REDEEMED_GHOST_ID)), (405, super::super::REDEEMED_GHOST_ID));
+        assert_eq!(names(&rows.once), [("newcast", 402 | TABLE), ("newcast2", 403 | TABLE), ("gone", 404 | TABLE), ("shared", 405 | TABLE)], "variants join; listed and retail-only rows do not");
+        assert_eq!(names(&rows.held), [("shared", 405 | TABLE | HELD), ("curse_hit", 69 | TABLE | HELD)], "a listed one-shot row that a state loops gets its own asset");
+        assert_eq!(rows.casts, BTreeMap::from([(400, 402 | TABLE), (401, 69), (402, 405 | TABLE)]), "cltdofunc 75 plays its own");
+        assert!(rows.held.iter().all(|a| is_held(a.id)) && !rows.once.iter().any(|a| is_held(a.id)));
+        assert_eq!((table_id(405 | TABLE | HELD), table_id(super::super::REDEEMED_GHOST_ID)), (405, super::super::REDEEMED_GHOST_ID));
+    }
+
+    #[test]
+    fn a_row_that_reuses_a_listed_id_stays_apart() {
+        let skills = table("*Id|castoverlay|aurastate\n400|gleaming|\n401|holdnumber|\n402|nohit|");
+        let hold = HOLDS[0].id;
+        let overlays = table(&format!("overlay|*ID|Character|1ofN\ngleaming|70|common|1\nholdnumber|{hold}|common|1\nnohit|87|common|1"));
+        let rows = TableRows::build(&skills, &[], &overlays, &|_| false);
+        assert_eq!(rows.once.iter().map(|a| a.id).collect::<Vec<_>>(), [70 | TABLE, hold | TABLE, 87 | TABLE]);
+        assert!(rows.once.iter().all(|a| from_tables(a.id) && !is_held(a.id)), "a one-shot row ends by itself");
+        let classic = table("overlay|Character|1ofN\nfirst|common|1\nsecond|common|1");
+        let skills = table("*Id|castoverlay\n400|second");
+        assert_eq!(TableRows::build(&skills, &[], &classic, &|_| false).casts, BTreeMap::from([(400, 1 | TABLE)]), "no *ID column: the row's place");
     }
 }

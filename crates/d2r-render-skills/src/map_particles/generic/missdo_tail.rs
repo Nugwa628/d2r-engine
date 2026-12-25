@@ -354,7 +354,7 @@ impl MissDo for Tail {
             let first = units.iter().position(EffectUnit::is_visible).unwrap_or(0);
             units[first].policies.extend(notes);
         }
-        Ok(units)
+        Ok(super::flight::launched(units, &layer.missile))
     }
 }
 
@@ -852,7 +852,7 @@ mod tests {
         let func = int(row, "pCltDoFunc").unwrap() as u32;
         let layer = TAIL.plan(&cx, func, row)?;
         let base = create::table_plan(&read, 900, 1)?;
-        let gp = GenericPlan { skill: 900, name: "testskill".into(), lvl: 1, base, create: &create::TABLE_CREATE, layers: Vec::new() };
+        let gp = GenericPlan { skill: 900, name: "testskill".into(), lvl: 1, base, create: &create::TABLE_CREATE, layers: Vec::new(), strikes: Default::default() };
         let launch = Launch { index: 0, anchor, dir: [1.0, 0.0, 0.0], delay_s: 0.0 };
         let units = TAIL.spawn(&layer, &gp, &cast(), &launch)?;
         Ok((layer, units))

@@ -3,7 +3,7 @@
 //! plus a report on statue materials targeted by `AnimateMaterialProperty` fades.
 use super::{
     default_pair0_props, default_pair_ps, default_soft_glow_from, default_soft_pair, depetrify_program, omits_default_billboard_from,
-    renderer_props, COLOSSAL_DEPETRIFY, DEFAULT_BILLBOARD_FAMILY, DEFAULT_PS, DEFAULT_SOFT_PS, DEPETRIFY,
+    renderer_props, COLOSSAL_DEPETRIFY, DEFAULT_BILLBOARD_FAMILY, DEFAULT_PS, DEFAULT_SOFT_PS, DEPETRIFY, ORB_BURST,
 };
 use d2r_particles::pvm::EffectProgram;
 
@@ -35,8 +35,27 @@ fn soft_glow_switch_and_scope() {
         assert!(!depetrify_program(p));
         assert!(!default_soft_pair(p, true), "{p}: soft default pair is scoped to the depetrify programs");
     }
+    assert!(default_soft_pair(ORB_BURST, true) && !depetrify_program(ORB_BURST));
     assert_eq!((default_pair_ps(false), default_pair_ps(true)), (DEFAULT_PS, DEFAULT_SOFT_PS));
     assert_eq!(DEFAULT_SOFT_PS, DEFAULT_PS + 72, "SOFT_PARTICLES multiplier 72");
+}
+
+/// The orb burst's flat quads (`Glow`, `flash_Center`) take the pair with their own texture.
+#[test]
+#[ignore = "reads the installed orb burst (D2R_GAME_FILES)"]
+fn installed_orb_burst_quads_take_the_default_pair() {
+    let program = EffectProgram::bind(&installed_game().read(ORB_BURST).unwrap()).unwrap();
+    let mut soft = Vec::new();
+    for layer in 0..program.layers.len() {
+        for r in renderer_props(&program, layer).unwrap() {
+            if r.feature_set == DEFAULT_BILLBOARD_FAMILY && r.props.num("General.BillboardingMode") == 0 {
+                default_pair0_props(&r.props, true).unwrap();
+                soft.push(r.props.num("SoftParticles") != 0);
+            }
+        }
+    }
+    soft.sort();
+    assert_eq!(soft, [false, true]);
 }
 
 /// The declared registers `(kind, index)` of a DXBC blob's SHEX/SHDR program (the installed shaders carry no RDEF

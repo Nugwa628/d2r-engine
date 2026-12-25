@@ -530,7 +530,6 @@ static REFUSALS: Family = Family {
         (1, WEAPON),
         (2, WEAPON),
         (42, WEAPON),
-        (24, "channelled Inferno beam: needs the held-cast per-frame ticker and the inferno state, a one-shot cast cannot run it"),
         (32, TARGET_CLASS),
         (43, "the leap arc particle follows the unit's server path landing and the skill flag state machine (dynamic path state)"),
         (44, "the leap arc particle follows the unit's server path landing and the skill flag state machine (dynamic path state)"),
@@ -596,8 +595,8 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     /// Every distinct non-zero cltdofunc id of the installed skills table outside family A.
-    const TABLE_IDS: [u32; 70] = [
-        1, 2, 3, 5, 6, 16, 18, 21, 23, 24, 26, 27, 29, 31, 32, 33, 36, 37, 39, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 66, 68, 69, 70, 71, 72, 73, 74, 75, 76, 78, 79, 81, 83, 94, 95, 97, 98, 99, 100, 101,
+    const TABLE_IDS: [u32; 69] = [
+        1, 2, 3, 5, 6, 16, 18, 21, 23, 26, 27, 29, 31, 32, 33, 36, 37, 39, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 66, 68, 69, 70, 71, 72, 73, 74, 75, 76, 78, 79, 81, 83, 94, 95, 97, 98, 99, 100, 101,
         102, 103, 104, 105, 106, 108, 109, 113,
     ];
     const FAMILY_A: [u32; 5] = [17, 28, 19, 25, 30];
@@ -668,7 +667,6 @@ mod tests {
     fn lookup_names_the_reason_of_a_refused_id() {
         let all = || register().iter().copied();
         let err = |f| lookup(FuncKind::CltDo, f, all(), |h| h.ids(), |h| h.refused()).map(|_| ()).unwrap_err();
-        assert!(err(24).starts_with("cltdofunc 24 refused: channelled Inferno"));
         assert!(err(97).contains("D2R-native"));
         assert!(err(32).contains("monster size class"));
         for ported in [26, 33, 75, 83, 113] {

@@ -1383,7 +1383,7 @@ pub struct DruidState {
     pub meteors_xz: Vec<[f32; 2]>,
 }
 
-/// A server skill event (`0xA3`, `SUNITMSG_QueueSkillEvent`) of the local player
+/// A server skill event (`0xA3`, `SUNITMSG_QueueSkillEvent`) of a player
 /// ([`WorldFrameHost::skill_event`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SkillEvent {
@@ -1391,6 +1391,8 @@ pub struct SkillEvent {
     pub skill: u32,
     /// 0xA3 `param` byte (charge tier 1..=3).
     pub param: u8,
+    /// Another player that caused it, with its HD ground (x, z) (None: the local hero).
+    pub caster: Option<(u32, [f32; 2])>,
     /// The target unit's id (None: the event has none).
     pub target: Option<u32>,
     /// HD ground (x, z) of the target unit, else of the event's point (None: unknown).

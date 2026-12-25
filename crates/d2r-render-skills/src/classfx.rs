@@ -2224,7 +2224,7 @@ enum ClassPlanSource {
 /// The plan of a mod's state skill with the missiles the skill launches too, so both are packed.
 fn with_missiles(r: Read, id: u32, state: MissilePlan) -> MissilePlan {
     let missiles = crate::map_particles::castapi::resolve_pack_plan(r, id).ok();
-    crate::map_particles::castapi::joined_plans(Some(state), missiles).expect("the state plan is present")
+    crate::map_particles::castapi::joined_plans(std::iter::once(state).chain(missiles)).expect("the state plan is present")
 }
 
 fn format_missile_target(p: &MissilePlan) -> String {

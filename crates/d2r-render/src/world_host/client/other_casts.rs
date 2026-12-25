@@ -24,11 +24,13 @@
 
 use crate::map_avatar::{AvatarId, PendingCast};
 use crate::map_particles::cast::{attach_other, release_due_other, set_other_roots, Caster, CastFx, Release};
-use crate::map_particles::castapi::{self, modelmissile, CastInput, EffectUnit, GenericCast, Presenter};
+use crate::map_particles::castapi::{self, flight, modelmissile, CastInput, EffectUnit, GenericCast, HitCast, Presenter};
+use crate::map_particles::hitend::UnitFlight;
 use crate::map_particles::ParticleStreamer;
 use crate::world_frame::unit_overlay::{table_rows, StagedOverlayOwner};
 use crate::world_frame::{OtherPlayer, OtherPlayerPose};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Whether other players' casts draw their effects (`D2R_OTHER_CASTS=0` turns them off).
 pub fn on() -> bool {
@@ -45,8 +47,20 @@ pub fn local_on() -> bool {
 pub enum Handled {
     /// The id is retail: the caller runs the hand-coded presenter.
     Retail,
-    /// The generic presenter or the refusal answered; the line to print (`None`: that skill's WITHHELD line was already said).
-    Done(Option<String>),
+    /// The generic presenter drew it, or its cast overlay and states are all it shows; the line to print.
+    Shown(Option<String>),
+    /// Refused; the line to print (`None`: that skill's WITHHELD line was already said).
+    Withheld(Option<String>),
+}
+
+impl Handled {
+    /// The line to print of a cast that needs no hand-coded presenter; `None` for a retail id.
+    pub fn done(self) -> Option<Option<String>> {
+        match self {
+            Self::Retail => None,
+            Self::Shown(line) | Self::Withheld(line) => Some(line),
+        }
+    }
 }
 
 /// The generic presenter's input for a cast from `origin` at `target` (world), released `release_s` after the cast start.
@@ -78,7 +92,25 @@ pub fn start_generic(streamer: &mut ParticleStreamer, root: &std::path::Path, ca
     if units.is_empty() {
         return Ok(Started::default()); // No target in reach of a skill that only acts on targets
     }
-    start_generic_units(streamer, root, units)
+    start_generic_units(streamer, root, units, Some(&hit_cast(cast, input)))
+}
+
+/// The cast as its missiles carry it to the monsters they hit.
+fn hit_cast(cast: &GenericCast, input: &CastInput) -> Arc<HitCast> {
+    let release = Release { time: 0.0, ..input.release.clone() };
+    Arc::new(HitCast { cast: cast.clone(), input: CastInput { release, ..input.clone() } })
+}
+
+/// What the missiles of mod skills leave at the monsters that stopped them.
+fn start_strikes(streamer: &mut ParticleStreamer, root: &std::path::Path) {
+    for e in castapi::take_strikes() {
+        let Some(hits) = e.cast() else { continue };
+        let started = hits.cast.spawn_strike(&hits.input, &e.missile, e.strike.world, e.dir)
+            .and_then(|units| if units.is_empty() { Ok(Started::default()) } else { start_generic_units(streamer, root, thinned(units, EVENT_UNITS_PER_PROGRAM), Some(hits)) });
+        if let Some(line) = started.map_or_else(Some, |s| s.refusal()).and_then(|why| castapi::withhold_once(e.skill_id, &format!("skill {} hit of {}: {why}", e.skill_id, e.missile))) {
+            println!("{line}");
+        }
+    }
 }
 
 fn cast_units(cast: &GenericCast, input: &CastInput) -> Result<Vec<EffectUnit>, String> {
@@ -97,7 +129,7 @@ pub fn start_event(streamer: &mut ParticleStreamer, root: &std::path::Path, cast
     if units.is_empty() {
         return Ok(Started::default());
     }
-    start_generic_units(streamer, root, thinned(units, EVENT_UNITS_PER_PROGRAM))
+    start_generic_units(streamer, root, thinned(units, EVENT_UNITS_PER_PROGRAM), Some(&hit_cast(cast, input)))
 }
 
 /// At most `most` units of each program, evenly spread over the units it has.
@@ -118,14 +150,16 @@ fn thinned(units: Vec<EffectUnit>, most: usize) -> Vec<EffectUnit> {
         .collect()
 }
 
-fn start_generic_units(streamer: &mut ParticleStreamer, root: &std::path::Path, units: Vec<EffectUnit>) -> Result<Started, String> {
+fn start_generic_units(streamer: &mut ParticleStreamer, root: &std::path::Path, units: Vec<EffectUnit>, hits: Option<&Arc<HitCast>>) -> Result<Started, String> {
     if units.is_empty() {
         return Err("the presenter spawned no unit".into());
     }
     let mut started = Started::default();
     for unit in units {
-        match start_generic_unit(streamer, root, unit) {
+        let contact = hits.and_then(|hits| flight::contact(hits, &unit));
+        match start_generic_unit(streamer, root, unit, contact) {
             Ok(()) => started.units += 1,
+            Err(why) if empty_effect(&why) => started.units += 1,
             Err(why) => {
                 started.refused.insert(why);
             }
@@ -134,13 +168,23 @@ fn start_generic_units(streamer: &mut ParticleStreamer, root: &std::path::Path, 
     if started.units == 0 { Err(started.refusal().unwrap_or_default()) } else { Ok(started) }
 }
 
-fn start_generic_unit(streamer: &mut ParticleStreamer, root: &std::path::Path, unit: EffectUnit) -> Result<(), String> {
+/// Whether `why` names an effect file without layers: it has nothing to draw.
+fn empty_effect(why: &str) -> bool {
+    why.contains(d2r_particles::pvm::bind::NO_LAYERS)
+}
+
+fn start_generic_unit(streamer: &mut ParticleStreamer, root: &std::path::Path, unit: EffectUnit, contact: Option<Box<UnitFlight>>) -> Result<(), String> {
     if !unit.is_visible() {
+        if let Some(contact) = contact {
+            flight::launch_unseen(unit, contact);
+            return Ok(());
+        }
         return Err(format!("unit {:?} has neither a particle program nor a model missile", unit.label));
     }
     if !unit.program.is_empty() {
         let program = unit.program.clone();
-        let fx = CastFx::equipment_fx(root, &streamer.catalogue, unit).map_err(|e| format!("{program}: {e}"))?;
+        let mut fx = CastFx::equipment_fx(root, &streamer.catalogue, unit).map_err(|e| format!("{program}: {e}"))?;
+        fx.set_contact(contact);
         streamer.casts.push(fx);
         return Ok(());
     }
@@ -148,7 +192,7 @@ fn start_generic_unit(streamer: &mut ParticleStreamer, root: &std::path::Path, u
         return Err(format!("model missiles off ({}=0)", modelmissile::OFF_ENV_MODELMISSILE));
     }
     let missile = unit.missile.as_deref().filter(|m| !m.is_empty()).ok_or_else(|| format!("model missile unit {:?} has no missile row", unit.label))?;
-    if !modelmissile::queue_motion_launch(missile, unit.anchor, unit.motion, unit.life_s, unit.delay_s) {
+    if !modelmissile::queue_contact_launch(missile, unit.anchor, unit.motion, unit.life_s, unit.delay_s, contact) {
         return Err(format!("model missile {missile} is not registered"));
     }
     Ok(())
@@ -159,17 +203,17 @@ fn start_generic_unit(streamer: &mut ParticleStreamer, root: &std::path::Path, u
 pub fn dispatch(streamer: &mut ParticleStreamer, root: &std::path::Path, skill: u32, input: impl FnOnce() -> CastInput) -> Handled {
     match castapi::presenter(skill) {
         Presenter::Retail => Handled::Retail,
-        Presenter::NoMissile => Handled::Done(None),
-        Presenter::Withheld(_) => Handled::Done(castapi::withheld_line(skill)),
+        Presenter::NoMissile => Handled::Shown(None),
+        Presenter::Withheld(_) => Handled::Withheld(castapi::withheld_line(skill)),
         Presenter::Generic => {
-            let Some(cast) = castapi::generic_cast(skill) else { return Handled::Done(castapi::withheld_line(skill)) };
+            let Some(cast) = castapi::generic_cast(skill) else { return Handled::Withheld(castapi::withheld_line(skill)) };
             let input = input();
             match start_generic(streamer, root, &cast, &input) {
                 Ok(started) => {
                     let refused = started.refusal().map(|why| format!("; not drawn: {why}")).unwrap_or_default();
-                    Handled::Done(Some(format!("generic presenter: skill {skill} {} {} units from {:?} to {:?}{refused}", cast.name(), started.units, input.origin, input.target)))
+                    Handled::Shown(Some(format!("generic presenter: skill {skill} {} {} units from {:?} to {:?}{refused}", cast.name(), started.units, input.origin, input.target)))
                 }
-                Err(e) => Handled::Done(castapi::withhold_once(skill, &format!("skill {skill} {}: {e}", cast.name()))),
+                Err(e) => Handled::Withheld(castapi::withhold_once(skill, &format!("skill {skill} {}: {e}", cast.name()))),
             }
         }
     }
@@ -177,6 +221,43 @@ pub fn dispatch(streamer: &mut ParticleStreamer, root: &std::path::Path, skill: 
 
 /// How long a new cast waits for its unit's pose clip before its effect is withheld (s, AUTHORED).
 pub const WAIT_S: f32 = 2.0;
+
+/// Seconds between two shots of a held beam: two game frames.
+const BEAM_STEP_S: f32 = 0.08;
+/// Most shots of a held beam in one drawn frame.
+const BEAM_CATCH_UP: u32 = 8;
+/// How long a new beam waits for the input side to report its held button.
+const BEAM_GRACE_S: f32 = 0.3;
+
+/// The local hero's held beam: shot 0 is the cast itself.
+struct Beam {
+    skill: u32,
+    release_s: f32,
+    age_s: f32,
+    shots: u32,
+    held: bool,
+}
+
+impl Beam {
+    fn new(skill: u32, release_s: f32) -> Self {
+        Self { skill, release_s: release_s.max(0.0), age_s: 0.0, shots: 0, held: false }
+    }
+
+    /// The shots due after `dt` more seconds with the button `held`; `None` when the beam ends.
+    fn due(&mut self, held: bool, dt: f32) -> Option<u32> {
+        self.age_s += dt;
+        self.held |= held;
+        if !held && (self.held || self.age_s > BEAM_GRACE_S) {
+            return None;
+        }
+        let due = ((self.age_s - self.release_s) / BEAM_STEP_S).floor().max(0.0) as u32;
+        let n = if held { due.saturating_sub(self.shots).min(BEAM_CATCH_UP) } else { 0 };
+        if held {
+            self.shots = due;
+        }
+        Some(n)
+    }
+}
 
 /// The serials handled per drawn unit.
 #[derive(Default)]
@@ -188,6 +269,7 @@ pub struct OtherCasts {
     /// The local hero's unit id while its effects run (its root follows like an other player's).
     local: Option<u32>,
     pub(super) strikes: super::warlock::strikes::Tracks,
+    beam: Option<Beam>,
     /// The skills.txt `castoverlay` rows of the casts begun since the last [`Self::take_cast_overlays`].
     cast_overlays: Vec<(StagedOverlayOwner, u16)>,
 }
@@ -233,8 +315,33 @@ impl OtherCasts {
         Step::Wait
     }
 
-    fn cast_overlay(&mut self, owner: StagedOverlayOwner, skill: u32) {
+    pub(super) fn cast_overlay(&mut self, owner: StagedOverlayOwner, skill: u32) {
         self.cast_overlays.extend(table_rows::skill_cast(skill).map(|row| (owner, row)));
+    }
+
+    /// The local hero cast `skill`: a held beam goes on until the button is up.
+    pub(super) fn begin_beam(&mut self, skill: u32, release_s: f32) {
+        self.beam = castapi::generic_cast(skill).filter(GenericCast::held_beam).map(|_| Beam::new(skill, release_s));
+    }
+
+    /// The shots of the held beam due this frame, from the hero at `at` toward the cursor.
+    pub(super) fn beam_frame(&mut self, scene: &mut crate::world_host::scene::Scene, at: [f32; 3], dt: f32) {
+        let Some(beam) = self.beam.as_mut() else { return };
+        let skill = beam.skill;
+        let held = castapi::cast_held().and_then(|h| h.skill) == Some(skill);
+        let (Some(shots), Some(cast)) = (beam.due(held, dt), castapi::generic_cast(skill)) else {
+            self.beam = None;
+            return;
+        };
+        let Some(aim) = castapi::inferno::cast_aim().filter(|_| shots > 0) else { return };
+        let root = scene.args.root.clone();
+        crate::classfx::double_throw::set_context_caster(None);
+        let input = cast_input(at, aim, "", 0.0, 0.0);
+        for _ in 0..shots {
+            if let Some(line) = start_generic(&mut scene.p_streamer, &root, &cast, &input).err().and_then(|e| castapi::withhold_once(skill, &format!("skill {skill} held: {e}"))) {
+                println!("{line}");
+            }
+        }
     }
 
     /// The cast overlays to play, once.
@@ -252,6 +359,7 @@ impl OtherCasts {
         floor: &dyn Fn(f32, f32) -> Option<f32>, dt: f32, warlock_local: Option<u32>,
     ) {
         use crate::map_particles::castapi::druid_state as ds;
+        start_strikes(&mut scene.p_streamer, &scene.args.root.clone());
         let remote_on = on();
         // Confirmed local events can arrive without a sent cast or any remote casters.
         let warlock_local = warlock_local.filter(|_| local_on());
@@ -336,7 +444,8 @@ impl OtherCasts {
                     c_cos, 0.0, s, 0.0,
                     origin[0], origin[1], origin[2], 1.0,
                 ];
-                if let Handled::Done(line) = dispatch(streamer, &root, skill, || cast_input(origin, target, &clip, clip_s, 0.)) {
+                crate::classfx::double_throw::set_context_caster(Some(p.id));
+                if let Some(line) = dispatch(streamer, &root, skill, || cast_input(origin, target, &clip, clip_s, 0.)).done() {
                     self.cast_overlay(StagedOverlayOwner::Other { id: p.id, generation: p.generation }, skill);
                     if let Some(line) = line {
                         println!("world other shaped player {} cast serial {serial_n}: {line}", p.id);
@@ -368,7 +477,8 @@ impl OtherCasts {
             if confirmed_state {
                 continue;
             }
-            if let Handled::Done(line) = dispatch(streamer, &root, skill, || cast_input(a.at, target, &play.clip, play.duration, 0.)) {
+            crate::classfx::double_throw::set_context_caster(Some(p.id));
+            if let Some(line) = dispatch(streamer, &root, skill, || cast_input(a.at, target, &play.clip, play.duration, 0.)).done() {
                 self.cast_overlay(StagedOverlayOwner::Other { id: p.id, generation: p.generation }, skill);
                 if let Some(line) = line {
                     println!("world other player {} cast serial {serial_n}: {line}", p.id);
@@ -420,9 +530,11 @@ impl OtherCasts {
         let clip = actor.action()?.to_string();
         let t = actor.action_time().unwrap_or(0.);
         let target = crate::unit_ray::feet(target_xz, y.unwrap_or(a.at[1]));
-        if let Handled::Done(line) = dispatch(&mut scene.p_streamer, &root, skill, || cast_input(a.at, target, &clip, 0., release_delay_s)) {
+        crate::classfx::double_throw::set_context_caster(None);
+        if let Some(line) = dispatch(&mut scene.p_streamer, &root, skill, || cast_input(a.at, target, &clip, 0., release_delay_s)).done() {
             self.local = Some(id);
             self.cast_overlay(StagedOverlayOwner::Local(id), skill);
+            self.begin_beam(skill, release_delay_s);
             return line.map(|line| format!("local hero {id}: {line}"));
         }
         self.strikes.local(id, skill, actor.action_stamp());
@@ -463,7 +575,8 @@ impl OtherCasts {
             c_cos, 0.0, s, 0.0,
             origin[0], origin[1], origin[2], 1.0,
         ];
-        if let Handled::Done(line) = dispatch(&mut scene.p_streamer, &root, skill, || cast_input(origin, target, clip, clip_s, 0.)) {
+        crate::classfx::double_throw::set_context_caster(None);
+        if let Some(line) = dispatch(&mut scene.p_streamer, &root, skill, || cast_input(origin, target, clip, clip_s, 0.)).done() {
             self.local = Some(id);
             self.cast_overlay(StagedOverlayOwner::Local(id), skill);
             return line.map(|line| format!("local shaped hero {id}: {line}"));
@@ -512,6 +625,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_effect_file_without_layers_is_no_fault() {
+        assert!(empty_effect("fx/a.particles: render input: map_particles: direct bind: prepared 862: fx/a.particles: Error(\"no bound layers\")"));
+        assert!(!empty_effect("fx/a.particles: render input: map_particles: fx/a.particles not in the catalogue"));
+    }
+
+    #[test]
+    fn a_held_beam_shoots_every_two_game_frames_until_the_button_is_up() {
+        let mut beam = Beam::new(9001, 0.2);
+        assert_eq!(beam.due(false, 0.1), Some(0), "the button is not reported yet");
+        assert_eq!(beam.due(true, 0.1), Some(0));
+        let shots: u32 = (0..50).map(|_| beam.due(true, 0.02).unwrap()).sum();
+        assert!((12..=13).contains(&shots), "{shots} shots in one second");
+        assert_eq!(beam.due(true, 60.0), Some(BEAM_CATCH_UP));
+        assert_eq!(beam.due(true, 0.0), Some(0), "a stall is not made up later");
+        assert_eq!(beam.due(false, 0.02), None);
+        assert_eq!(Beam::new(9001, 0.0).due(false, 1.0), None, "a tap shoots once");
+    }
+
     fn register_test_model(missile: &str) {
         modelmissile::add_thrown_rows(vec![modelmissile::ModelRow {
             missile: missile.into(),
@@ -534,18 +666,18 @@ mod tests {
         let mut streamer = empty_streamer();
         let root = Path::new(".");
 
-        let err = start_generic_units(&mut streamer, root, Vec::new()).unwrap_err();
+        let err = start_generic_units(&mut streamer, root, Vec::new(), None).unwrap_err();
         assert!(err.contains("no unit"), "{err}");
 
-        let err = start_generic_units(&mut streamer, root, vec![test_unit("", Some("any"), false)]).unwrap_err();
+        let err = start_generic_units(&mut streamer, root, vec![test_unit("", Some("any"), false)], None).unwrap_err();
         assert!(err.contains("neither a particle program nor a model missile"), "{err}");
         assert_eq!(modelmissile::drain_queued(), 0);
 
-        let err = start_generic_units(&mut streamer, root, vec![test_unit("", None, true)]).unwrap_err();
+        let err = start_generic_units(&mut streamer, root, vec![test_unit("", None, true)], None).unwrap_err();
         assert!(err.contains("no missile row"), "{err}");
         assert_eq!(modelmissile::drain_queued(), 0);
 
-        let err = start_generic_units(&mut streamer, root, vec![test_unit("", Some("generic_unregistered_bolt"), true)]).unwrap_err();
+        let err = start_generic_units(&mut streamer, root, vec![test_unit("", Some("generic_unregistered_bolt"), true)], None).unwrap_err();
         assert!(err.contains("not registered"), "{err}");
         assert_eq!(modelmissile::drain_queued(), 0);
 
@@ -557,6 +689,7 @@ mod tests {
                 test_unit("", Some("generic_registered_bolt"), true),
                 test_unit("", Some("GENERIC_REGISTERED_BOLT"), true),
             ],
+            None,
         )
         .unwrap();
         assert_eq!((started.units, started.refusal()), (2, None));
@@ -570,6 +703,7 @@ mod tests {
                 test_unit("", Some("generic_registered_bolt"), true),
                 test_unit("missing/test.particles", Some("missing_fx"), false),
             ],
+            None,
         )
         .unwrap();
         assert_eq!(started.units, 1);

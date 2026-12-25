@@ -367,7 +367,7 @@ mod imp {
             if *id == 57 && a.hydra_server && result.is_ok() {
                 for (k, ms) in STORM_STRIKE_MS.iter().enumerate() {
                     let at_xz = [target[0] + 6.0 * k as f32, target[1] - 3.0 * k as f32];
-                    storm.push((*ms, d2r_render::world_frame::SkillEvent { skill: 57, param: 0, target: Some(0x7101 + k as u32), at_xz: Some(at_xz) }));
+                    storm.push((*ms, d2r_render::world_frame::SkillEvent { skill: 57, param: 0, caster: None, target: Some(0x7101 + k as u32), at_xz: Some(at_xz) }));
                 }
             }
             let mut storm_next = 0;

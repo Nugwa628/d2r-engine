@@ -1404,7 +1404,7 @@ mod terror_zone_tests {
 }
 
 impl WorldScene {
-    /// A server skill event of a repurposed or mod-added skill: what its row's program function drops at the event's point.
+    /// A server skill event of a repurposed or mod-added skill: what its row's program functions draw.
     fn generic_skill_event(&mut self, event: crate::world_frame::SkillEvent) -> Option<String> {
         use crate::map_particles::castapi;
         let withhold = |e: &str| castapi::withhold_once(event.skill, &format!("server event {} of skill {}: {e}", event.param, event.skill));
@@ -1416,7 +1416,10 @@ impl WorldScene {
         let p = act_to_plan_hd(xz, self.plan_origin_tiles);
         let y = self.src.as_ref().and_then(|s| s.floor.unit_height(p[0], p[1])).unwrap_or(0.0);
         let at = crate::unit_ray::feet(p, y);
-        let input = other_casts::cast_input(at, at, "", 0.0, 0.0);
+        let caster = event.caster.map(|(_, xz)| act_to_plan_hd(xz, self.plan_origin_tiles)).or(self.local_hero.map(|h| h.ground_hd));
+        let from = caster.map_or(at, |p| crate::unit_ray::feet(p, self.src.as_ref().and_then(|s| s.floor.unit_height(p[0], p[1])).unwrap_or(y)));
+        let input = other_casts::cast_input(from, at, "", 0.0, 0.0);
+        crate::classfx::double_throw::set_context_caster(event.caster.map(|(id, _)| id));
         let refusal = other_casts::start_event(&mut self.scene.p_streamer, &self.scene.args.root, &cast, &input).map_or_else(Some, |started| started.refusal());
         refusal.and_then(|e| withhold(&e))
     }
@@ -1835,6 +1838,9 @@ impl WorldFrameHost for WorldScene {
         });
         lap("players");
         other_casts.frame_with_warlock(scene, others, &unit_floor, dt, warlock_local);
+        if let Some([x, z]) = local_hero.map(|h| h.ground_hd) {
+            other_casts.beam_frame(scene, crate::unit_ray::feet([x, z], unit_floor(x, z).unwrap_or(0.0)), dt);
+        }
         lap("player casts and world effects");
         let prior_targets = self.warlock_targets.before_stage(
             warcry.as_ref().and_then(|input| input.warlock), now, warlock::drawn_target,
@@ -2909,11 +2915,17 @@ impl WorldFrameHost for WorldScene {
             };
             let release_s = avatar_timing.as_ref().map_or(0.0, |t| t.action_s);
             let root = self.scene.args.root.clone();
+            crate::classfx::double_throw::set_context_caster(None);
             let handled = other_casts::dispatch(&mut self.scene.p_streamer, &root, cast.skill, || other_casts::cast_input(origin, target, "", 0.0, release_s));
-            if let other_casts::Handled::Done(Some(line)) = &handled {
-                println!("world player cast (generic) {line}");
+            let generic_presented = generic_handled_avatar_clip(&handled, self.scene.player_actor.is_some());
+            if let Some(line) = handled.done() {
+                self.other_casts.cast_overlay(crate::world_frame::unit_overlay::StagedOverlayOwner::Local(h.player), cast.skill);
+                self.other_casts.begin_beam(cast.skill, release_s);
+                if let Some(line) = line {
+                    println!("world player cast (generic) {line}");
+                }
             }
-            if let Some(generic_presented) = generic_handled_avatar_clip(&handled, self.scene.player_actor.is_some()) {
+            if let Some(generic_presented) = generic_presented {
                 let outcome = self.scene.avatars().map_or(AvatarGenericClipOutcome::Unpresented, |a| {
                     play_avatar_generic_clip(a, cast.skill, target, avatar_timing.as_ref(), generic_presented)
                 });
@@ -3171,6 +3183,9 @@ impl WorldFrameHost for WorldScene {
     fn skill_event(&mut self, event: crate::world_frame::SkillEvent) -> Option<String> {
         use crate::map_particles::castapi::storm_server as storm;
         let skill_retail = d2r_assets::skill_identity::retail(event.skill);
+        if skill_retail && event.caster.is_some() {
+            return None;
+        }
         if skill_retail && let Some(xz) = event.at_xz {
             let p = act_to_plan_hd(xz, self.plan_origin_tiles);
             let y = self.src.as_ref().and_then(|s| s.floor.unit_height(p[0], p[1])).unwrap_or(0.0);
@@ -3843,7 +3858,8 @@ fn generic_handled_avatar_clip(handled: &other_casts::Handled, avatar_resident: 
     }
     match handled {
         other_casts::Handled::Retail => None,
-        other_casts::Handled::Done(line) => Some(line.as_deref().is_some_and(|l| l.starts_with("generic presenter:"))),
+        other_casts::Handled::Shown(_) => Some(true),
+        other_casts::Handled::Withheld(_) => Some(false),
     }
 }
 
@@ -3987,9 +4003,10 @@ mod generic_avatar_cast_tests {
 
     #[test]
     fn generic_handled_skips_retail_withheld_only_when_avatar_resident() {
-        let presented = other_casts::Handled::Done(Some("generic presenter: skill 51 Custom 3 units".into()));
-        let withheld = other_casts::Handled::Done(Some("906 cast WITHHELD (skill 51: unported)".into()));
-        let silent = other_casts::Handled::Done(None);
+        let presented = other_casts::Handled::Shown(Some("generic presenter: skill 51 Custom 3 units".into()));
+        let withheld = other_casts::Handled::Withheld(Some("906 cast WITHHELD (skill 51: unported)".into()));
+        let silent = other_casts::Handled::Withheld(None);
+        let no_missile = other_casts::Handled::Shown(None);
 
         assert_eq!(generic_handled_avatar_clip(&other_casts::Handled::Retail, true), None);
         assert_eq!(generic_handled_avatar_clip(&other_casts::Handled::Retail, false), None);
@@ -3997,6 +4014,7 @@ mod generic_avatar_cast_tests {
         assert_eq!(generic_handled_avatar_clip(&presented, true), Some(true));
         assert_eq!(generic_handled_avatar_clip(&withheld, true), Some(false));
         assert_eq!(generic_handled_avatar_clip(&silent, true), Some(false));
+        assert_eq!(generic_handled_avatar_clip(&no_missile, true), Some(true), "an aura or summon without missile art still plays the cast clip");
     }
 
     #[test]

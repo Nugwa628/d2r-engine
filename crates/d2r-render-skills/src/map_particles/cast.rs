@@ -1045,6 +1045,7 @@ fn pack_specs(plans: &[MissilePlan]) -> Vec<crate::prepared::packaging::EffectSp
                 || { #[cfg(feature = "map-viewer")] let sa = crate::footprint::screen_aligned(p.skill); #[cfg(not(feature = "map-viewer"))] let sa = false; sa },
             lit: p.program.eq_ignore_ascii_case(crate::classfx::paladin_aura::MEDITATION)
                 || super::castapi::state::dust::dust_program(&p.program)
+                || super::castapi::state::dust::lit_debris_program(&p.program)
                 || super::castapi::monfx::fastlit_clip_program(&p.program)
                 || { #[cfg(feature = "map-viewer")] let lit = crate::footprint::lit(p.skill, &p.program); #[cfg(not(feature = "map-viewer"))] let lit = false; lit },
             // BillboardingMode 4 capsules pack with the 6-vertex template under
@@ -3570,6 +3571,11 @@ impl CastFx {
         self.unit_flight = missile_row(missile).filter(|row| row.collide_kill).and_then(|row| super::hitend::UnitFlight::weapon(&row, self.range_s, "", skill, 0));
     }
 
+    /// The monster contact of a mod missile.
+    pub fn set_contact(&mut self, contact: Option<Box<super::hitend::UnitFlight>>) {
+        self.unit_flight = contact;
+    }
+
     /// A missile that a wall ends before its range stays at the wall.
     pub(crate) fn rest_at_end(&mut self) {
         (self.hit_end_s, self.running_for_life) = (Some(self.range_s), true);
@@ -3627,6 +3633,10 @@ impl CastFx {
             return Ok(Vec::new());
         }
         super::castapi::push_hit(super::castapi::HitEvent { skill: e.skill.clone(), missile: e.missile.clone(), after_cast_s: 0.0, world: e.strike.world, hit_sound: h.hit_sound.clone(), wall: false });
+        if e.cast.is_some() {
+            super::castapi::push_strike(e.clone());
+            return Ok(Vec::new());
+        }
         let mut guard = STATE.lock().map_err(|_| bad("cast state poisoned"))?;
         let state = Option::as_mut(&mut *guard).ok_or_else(|| bad("cast effects not loaded"))?;
         let plan = match state.plans.get(&e.skill_id) {
@@ -4037,6 +4047,11 @@ impl CastFx {
         self.motion.as_ref().map_or(([0.0; 3], self.dir), |m| m.path(t))
     }
 
+    /// Tells the missile's other programs and what it would leave later.
+    fn end_flight(&self, age_s: f32) {
+        self.motion.as_ref().and_then(|m| m.flight()).inspect(|end| end.strike(age_s));
+    }
+
     fn speed_at(&self, t: f32) -> f32 {
         self.table_motion.as_ref().or(self.motion.as_ref()).map_or(0.0, |m| m.speed_at(t))
     }
@@ -4189,6 +4204,11 @@ impl CastFx {
             return Ok(());
         }
         self.prepare_reentry(now);
+        // A contact found in the frame in which this one started still takes it back.
+        if self.motion.as_ref().is_some_and(|m| m.gone()) {
+            self.report.finished = true;
+            return Ok(());
+        }
         #[cfg(feature = "map-viewer")]
         if self.revealed_missile.as_ref().is_some_and(|reveal| !reveal.in_scope()) {
             self.report.finished = true;
@@ -4300,6 +4320,7 @@ impl CastFx {
             let age = ((last - 1) as f32 / 60.0).min(self.range_s);
             if let Some(end) = hostile.advance(age, start + f64::from(self.release_delay_s), now).filter(|end| *end < self.range_s) {
                 (self.range_s, self.hit_end_s, self.running_for_life) = (end, Some(end), true);
+                self.end_flight(end);
                 self.hostile = None;
             }
         }
@@ -4342,13 +4363,16 @@ impl CastFx {
                         self.hit_end_s = Some(st.age_s);
                         self.running_for_life = true;
                     }
+                    if st.removed {
+                        self.end_flight(st.age_s);
+                    }
                     let outcome = match (f.skill_id, st.dealt) {
                         (crate::classfx::holy_bolt::ID, true) => "magic damage resolved",
                         (_, true) => "took 1 damage",
                         (_, false) => "no damage",
                     };
                     self.report.policies.push(format!("unit hit: tick {} unit {} {outcome} (damage {}, removed {})", st.tick, st.unit, st.damaged, st.removed));
-                    super::hitend::push_unit_hit(super::hitend::UnitHitEvent { skill_id: f.skill_id, skill: f.skill.clone(), missile: f.row.name.clone(), strike: st, dir: self.dir });
+                    super::hitend::push_unit_hit(super::hitend::UnitHitEvent { skill_id: f.skill_id, skill: f.skill.clone(), missile: f.row.name.clone(), dir: if f.cast.is_some() { self.path(st.age_s).1 } else { self.dir }, strike: st, cast: f.cast.clone() });
                 }
             }
             self.unit_flight = Some(f);
@@ -5491,7 +5515,9 @@ fn end_scoped_state(s: &mut ParticleStreamer, skill: u32, owner: Option<u32>) ->
         }
     }
     let name = name?;
-    let instances = end_running(s.casts.iter_mut().filter(|f| matches(f.other)).map(|f| &mut f.report), &name);
+    // The launched missiles of a mod's skill are units of their own: a released charge ends its state and still flies.
+    let ends = |f: &CastFx| matches(f.other) && (retail(skill) || !f.equipment);
+    let instances = end_running(s.casts.iter_mut().filter(|f| ends(f)).map(|f| &mut f.report), &name);
     let storm = retail(skill) && skill == 57 && super::castapi::casteronly::reset_run();
     (instances + tickers > 0 || storm).then(|| {
         format!("906 cast {name}: the server ended its state: {instances} running instance(s) and {tickers} ticker(s) ended{}", if storm { ", Thunder Storm state clock down" } else { "" })
@@ -6447,6 +6473,7 @@ pub(super) fn select(s: &mut ParticleStreamer, now: f64, view: &M4, projection: 
     }
     super::defenders::tick(now);
     super::castapi::modelmissile::tick(now);
+    super::generic::flight::tick_unseen(now);
     for e in crate::map_monster_missile::take_ends() {
         match CastFx::monster_end_fx(&e) {
             Ok(v) => casts.extend(v),

@@ -135,24 +135,12 @@ fn params(layer: &Layer) -> Result<&Params, String> {
 fn run(layer: &Layer, own: &MissilePlan, plan: &GenericPlan, cast: &CastInput, launch: &Launch) -> Result<Vec<EffectUnit>, String> {
     let p = params(layer)?;
     let at = Frame { layer, own, plan, cast, launch, p };
-    if matches!(layer.func, 1 | 5 | 11) {
-        return Ok(place(own, cast, launch));
-    }
-    if layer.func == 20 {
-        return at.nova();
-    }
-    // Without CltSubMissile1 these do functions remove the missile client-side (MISSILE_RemoveClientSide): nothing is drawn.
-    let Some(sub) = p.sub[0].as_deref() else { return Ok(Vec::new()) };
-    match layer.func {
-        19 => at.frozen_orb(sub),
-        6 => at.fire_wall_maker(sub),
-        8 => at.lightning_trail(sub),
-        52 => at.wake_maker(sub),
-        9 => at.meteor_center(sub),
-        4 => at.poison_cloud(sub),
-        50 => at.volcano(sub),
-        f => Err(format!("pCltDoFunc {f} is not a missdo.rs id")),
-    }
+    let units = match layer.func {
+        1 | 5 | 11 => place(own, cast, launch),
+        20 => at.nova()?,
+        _ => at.with_children()?,
+    };
+    Ok(super::flight::launched(units, &own.missile))
 }
 
 /// One missile of this family at one launch: everything its do function needs to spawn.
@@ -235,6 +223,21 @@ fn ring_vector(dir: [f32; 3]) -> Result<[i32; 2], String> {
 }
 
 impl Frame<'_> {
+    fn with_children(&self) -> Result<Vec<EffectUnit>, String> {
+        // Without CltSubMissile1 these do functions remove the missile client-side (MISSILE_RemoveClientSide): nothing is drawn.
+        let Some(sub) = self.p.sub[0].as_deref() else { return Ok(Vec::new()) };
+        match self.layer.func {
+            19 => self.frozen_orb(sub),
+            6 => self.fire_wall_maker(sub),
+            8 => self.lightning_trail(sub),
+            52 => self.wake_maker(sub),
+            9 => self.meteor_center(sub),
+            4 => self.poison_cloud(sub),
+            50 => self.volcano(sub),
+            f => Err(format!("pCltDoFunc {f} is not a missdo.rs id")),
+        }
+    }
+
     /// The child `name` created through its own do function at `launch`; nothing for a child without an HD effect.
     fn child(&self, name: &str, launch: &Launch) -> Result<Vec<EffectUnit>, String> {
         let Some(plan) = self.layer.plans.iter().find(|p| p.missile.eq_ignore_ascii_case(name)) else { return Ok(Vec::new()) };
@@ -492,7 +495,7 @@ mod tests {
         let cx = Ctx { read: &read, tables: &tables, skill: tables.skill(901)?, id: 901, name: "gen", lvl: 1 };
         let base = child_plan(&cx, head)?.ok_or("head missile has no HD effect")?;
         let layers = missile_layers(&cx, head)?;
-        Ok(GenericPlan { skill: 901, name: "gen".into(), lvl: 1, base, create: &TABLE_CREATE, layers })
+        Ok(GenericPlan { skill: 901, name: "gen".into(), lvl: 1, base, create: &TABLE_CREATE, layers, strikes: Default::default() })
     }
 
     fn units_of(files: &Files, head: &str) -> Vec<EffectUnit> {

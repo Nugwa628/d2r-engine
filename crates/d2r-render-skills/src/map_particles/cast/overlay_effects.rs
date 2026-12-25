@@ -126,20 +126,24 @@ pub(super) fn plans(read: Read) -> Vec<(u32, Result<MissilePlan, String>)> {
     }).collect()
 }
 
-fn plans_of<'a>(state: &'a super::State, catalogue: &Catalogue, id: u16) -> Option<(Vec<&'a MissilePlan>, &'static OverlayAsset)> {
-    let asset = connected_assets().find(|asset| asset.id == id)?;
-    let plans: Vec<_> = (0..MAX_LAYERS).map_while(|layer| state.plans.get(&key(id, layer))?.as_ref().ok()).collect();
-    let ready = |plan: &&MissilePlan| if state.lazy.is_some() {
+fn layer_plans(state: &super::State, id: u16) -> impl Iterator<Item = &MissilePlan> {
+    (0..MAX_LAYERS).map_while(move |layer| state.plans.get(&key(id, layer))?.as_ref().ok())
+}
+
+/// The asset of row `id` once every program of its definition is there.
+fn ready_asset(state: &super::State, catalogue: &Catalogue, id: u16) -> Option<&'static OverlayAsset> {
+    let ready = |plan: &MissilePlan| if state.lazy.is_some() {
         state.has_effect_or_lazy(&plan.program)
     } else {
         catalogue.effects.contains_key(&plan.program) && state.effects.contains_key(&plan.program)
     };
-    (!plans.is_empty() && plans.iter().all(ready)).then_some((plans, asset))
+    layer_plans(state, id).next()?;
+    layer_plans(state, id).all(ready).then(|| connected_assets().find(|asset| asset.id == id))?
 }
 
 impl CastFx {
     pub fn unit_overlay_ready(catalogue: &Catalogue, id: u16) -> bool {
-        STATE.lock().ok().is_some_and(|state| state.as_ref().and_then(|s| plans_of(s, catalogue, id)).is_some())
+        STATE.lock().ok().is_some_and(|state| state.as_ref().and_then(|s| ready_asset(s, catalogue, id)).is_some())
     }
 
     /// `unit`: the owner's overlay height column (move: the row's overlay.txt `Yoffset` + height term lifts the
@@ -154,14 +158,14 @@ impl CastFx {
         unit: crate::classfx::barbarian_warcries::OverlayHeight) -> crate::Result<Vec<Self>> {
         let mut guard = STATE.lock().map_err(|_| bad("cast state poisoned"))?;
         let state = guard.as_mut().ok_or_else(|| bad("cast effects not loaded"))?;
-        let (plans, asset) = plans_of(state, catalogue, id).ok_or_else(|| bad(format!("0x11 row {id} not prepared")))?;
-        let plans: Vec<MissilePlan> = plans.into_iter().cloned().collect();
+        let asset = ready_asset(state, catalogue, id).ok_or_else(|| bad(format!("0x11 row {id} not prepared")))?;
+        let plans: Vec<MissilePlan> = layer_plans(state, id).cloned().collect();
         plans.iter().enumerate().map(|(layer, plan)| Self::overlay_layer(state, plan, layer, asset, origin, motion, unit)).collect()
     }
 
     fn overlay_layer(state: &mut super::State, plan: &MissilePlan, layer: usize, asset: &OverlayAsset, origin: [f32; 3],
         motion: &dyn Fn(f32) -> Arc<dyn EffectMotion>, unit: crate::classfx::barbarian_warcries::OverlayHeight) -> crate::Result<Self> {
-        let (id, vfx) = (table_rows::table_id(asset.id), plan.programs.first());
+        let (id, vfx) = (asset.id, plan.programs.first());
         let mut offset = plan.offset;
         let lift = crate::classfx::barbarian_warcries::shared_heights().map_or(0., |h| h.lift(&plan.program, unit));
         offset[1] += lift;

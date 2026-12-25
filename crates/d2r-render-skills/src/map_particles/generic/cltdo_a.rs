@@ -1,22 +1,30 @@
-//! cltdofunc 17 (fan), 19 (spray), 25 (ring), 28 (target drop) and 30 (curse): the client missiles of one cast.
+//! cltdofunc 17 (fan), 19 (spray), 24 (beam), 25 (ring), 28 (target drop) and 30 (curse): the client missiles of one cast.
 use super::{missile_layers, straight_units, Bound, CltDo, Ctx, GenericPlan, Launch, Layer, Registry, Row};
 use crate::classfx::amazon::{fan, strike_lanes_with_facing};
 use crate::classfx::charged_bolt_path;
 use crate::map_particles::cast::{int, Creation, MissilePlan};
-use crate::map_particles::castapi::chargedbolt::{cell_centre_world, charged_bolt_velocity, world_cell, ChargedPlan, LIFETIME_CAP};
+use crate::map_particles::castapi::chargedbolt::{cell_centre_world, charged_bolt_velocity, world_cell, ChargedPlan, Seed, LIFETIME_CAP, PATH_HIGH_SEED};
 use crate::map_particles::castapi::{CastInput, EffectUnit};
-use crate::map_particles::diablo::{ring_dir, RING_X};
+use crate::map_particles::diablo::{ring_dir, CLASSIC_HZ, RING_X};
 use std::sync::Arc;
 
 const FAN: u32 = 17;
 const SPRAY: u32 = 19;
+/// The channelled beam: one missile per call, repeated by the host while the button is held.
+pub(super) const BEAM: u32 = 24;
 const RING: u32 = 25;
 const DROP: u32 = 28;
 const CURSE: u32 = 30;
 /// Most missiles one fan or spray creates; a larger calc1 is refused, not clamped.
 const MAX_COUNT: i32 = 64;
-/// The missiles.txt row the curse function creates at the target; its pCltDoFunc 17 scatters the drops.
+/// The missiles.txt row the curse function creates at the target; its pCltDoFunc scatters the drops.
 const CURSE_CENTRE: &str = "cursecenter";
+/// The curse centre's own client function: it reads the missile and radius that the curse function stored on it.
+const CENTRE_FUNC: i32 = 17;
+/// Frames between two scatters of the curse centre.
+const SCATTER_STEP: i32 = 3;
+/// Most drops one curse places.
+const SCATTER_CAP: usize = 256;
 /// Clip prefix of a crossbow cast: the fan then shoots cltmissileb instead of cltmissilea.
 const CROSSBOW_CLIP: &str = "xbw_";
 
@@ -33,19 +41,30 @@ enum Shape {
     Spray { count: usize, size: u8 },
     Ring,
     Drop,
+    /// 24: `other` is the index of cltmissileb in `plans` (0 when it is the same row).
+    Beam { other: usize },
     /// 30: `cast` = a cltmissilec flight from the caster, `area` = the cursecenter at the target.
-    Curse { cast: bool, area: bool },
+    Curse { cast: bool, area: bool, scatter: Option<Scatter> },
+}
+
+/// What the curse centre scatters: `plans[drop]` within `radius` cells, in each scatter of its first `frames` frames.
+#[derive(Clone, Copy)]
+struct Scatter {
+    drop: usize,
+    radius: i32,
+    frames: i32,
 }
 
 impl CltDo for CltDoA {
     fn ids(&self) -> &'static [u32] {
-        &[FAN, SPRAY, RING, DROP, CURSE]
+        &[FAN, SPRAY, BEAM, RING, DROP, CURSE]
     }
 
     fn plan(&self, cx: &Ctx, func: u32) -> Result<Layer, String> {
         match func {
             FAN => fan_plan(cx),
             SPRAY => spray_plan(cx),
+            BEAM => beam_plan(cx),
             RING => ring_plan(cx),
             DROP => drop_plan(cx),
             CURSE => curse_plan(cx),
@@ -59,9 +78,10 @@ impl CltDo for CltDoA {
             Shape::Empty => Vec::new(),
             Shape::Fan { count, other } => fan_units(layer, plan, cast, *count, *other)?,
             Shape::Spray { count, size } => spray_units(layer, plan, cast, *count, *size)?,
+            Shape::Beam { other } => beam_units(layer, plan, cast, *other)?,
             Shape::Ring => ring_units(layer, plan, cast)?,
             Shape::Drop => fly(layer, plan, plan_at(layer, 0)?, cast, &launch(0, target_cell(cast), cast.facing), false)?,
-            Shape::Curse { cast: flies, area } => curse_units(layer, plan, cast, *flies, *area)?,
+            Shape::Curse { cast: flies, area, scatter } => curse_units(layer, plan, cast, *flies, *area, *scatter)?,
         };
         if let Some(first) = units.first_mut() {
             first.policies.push(rule(layer.func).to_string());
@@ -80,6 +100,7 @@ fn rule(func: u32) -> &'static str {
     match func {
         FAN => "cltdofunc 17 Ama_MultiShotArrows (legacy client reconstruction): calc1 missiles fan across the target by the perpendicular rule, cltmissilea or (crossbow clip, HYPOTHESIS) cltmissileb, from the caster root",
         SPRAY => "cltdofunc 19 Ama_LinearMissileSpray (legacy client reconstruction): calc1 cltmissilea created at the target and aimed at 2 * target - caster on the charged-bolt linear path",
+        BEAM => "cltdofunc 24 Inferno (legacy client reconstruction): one cltmissilea or cltmissileb from the caster toward the target, calc1 frames long",
         RING => "cltdofunc 25 Nova (legacy client reconstruction): the 64-entry ring of cltmissilea from the caster at Vel + VelLev * lvl / 8 + cltcalc1",
         DROP => "cltdofunc 28 (legacy client reconstruction): cltmissilea created at the target cell at the release, its Range the missile clock",
         _ => "cltdofunc 30 Curse (legacy client reconstruction): cltmissilec from the caster toward the target and the cursecenter (pCltDoFunc 17) at the target when cltmissilea names the drop",
@@ -189,6 +210,22 @@ fn spray_plan(cx: &Ctx) -> Result<Layer, String> {
     layer_of(cx, SPRAY, vec![missile_plan(cx, name, 0)?], Shape::Spray { count, size })
 }
 
+/// 24: cltmissilea or cltmissileb by an even roll; calc1 is its Range.
+fn beam_plan(cx: &Ctx) -> Result<Layer, String> {
+    let a = text(cx.skill, "cltmissilea");
+    if a.is_empty() {
+        return Err(format!("{}: cltdofunc 24 without cltmissilea", cx.name));
+    }
+    let b = Some(text(cx.skill, "cltmissileb")).filter(|b| !b.is_empty() && !b.eq_ignore_ascii_case(a));
+    let mut plans = std::iter::once(a).chain(b).map(|name| missile_plan(cx, name, 0)).collect::<Result<Vec<_>, _>>()?;
+    let frames = calc(cx, "calc1")?.max(1) as f32;
+    plans.iter_mut().for_each(|p| p.range_frames = frames);
+    let other = plans.len() - 1;
+    let mut layer = layer_of(cx, BEAM, plans, Shape::Beam { other })?;
+    layer.nums = vec![int(cx.skill, "repeat").unwrap_or(0).into()];
+    Ok(layer)
+}
+
 /// 25: the 64-missile ring of cltmissilea; cltcalc1 adds to its velocity.
 fn ring_plan(cx: &Ctx) -> Result<Layer, String> {
     let a = text(cx.skill, "cltmissilea");
@@ -217,8 +254,19 @@ fn drop_plan(cx: &Ctx) -> Result<Layer, String> {
 /// 30: cltmissilec from the caster; cltmissilea names the drop that the cursecenter's client function scatters.
 fn curse_plan(cx: &Ctx) -> Result<Layer, String> {
     let (c, a) = (text(cx.skill, "cltmissilec"), text(cx.skill, "cltmissilea"));
-    let plans = if c.is_empty() { Vec::new() } else { vec![missile_plan(cx, c, 0)?] };
-    let mut layer = layer_of(cx, CURSE, plans, Shape::Curse { cast: !c.is_empty(), area: !a.is_empty() })?;
+    let mut plans = if c.is_empty() { Vec::new() } else { vec![missile_plan(cx, c, 0)?] };
+    let centre = cx.tables.missile(CURSE_CENTRE).ok().filter(|row| !a.is_empty() && int(row, "pCltDoFunc") == Some(CENTRE_FUNC));
+    let scatter = match centre {
+        Some(row) => {
+            plans.push(missile_plan(cx, a, 0)?);
+            Some(Scatter { drop: plans.len() - 1, radius: (calc(cx, "aurarangecalc")? - 3).max(2), frames: int(row, "CltParam1").unwrap_or(0) })
+        }
+        None => None,
+    };
+    let mut layer = layer_of(cx, CURSE, plans, Shape::Curse { cast: !c.is_empty(), area: !a.is_empty(), scatter })?;
+    if scatter.is_some() {
+        return Ok(layer);
+    }
     if !a.is_empty() {
         let centre = missile_layers(cx, CURSE_CENTRE)?;
         if !centre.iter().any(|b| matches!(b, Bound::MissDo(..))) {
@@ -339,12 +387,48 @@ fn spray_units(layer: &Layer, gp: &GenericPlan, cast: &CastInput, count: usize, 
     Ok(out)
 }
 
-fn curse_units(layer: &Layer, gp: &GenericPlan, cast: &CastInput, flies: bool, area: bool) -> Result<Vec<EffectUnit>, String> {
+/// Which of the two missiles the next shot of a beam takes.
+fn beam_roll() -> bool {
+    static SEED: std::sync::Mutex<Seed> = std::sync::Mutex::new(Seed { low: 1, high: PATH_HIGH_SEED });
+    SEED.lock().unwrap_or_else(|e| e.into_inner()).roll() & 1 == 1
+}
+
+fn beam_units(layer: &Layer, gp: &GenericPlan, cast: &CastInput, other: usize) -> Result<Vec<EffectUnit>, String> {
+    let mp = plan_at(layer, if beam_roll() { other } else { 0 })?;
+    let dir = heading(cast.origin, cast.target).unwrap_or(cast.facing);
+    fly(layer, gp, mp, cast, &launch(0, cast.origin, dir), false)
+}
+
+/// The drops of a curse centre at `centre`: a cell of the disc takes one by a roll below half the radius, every second cell of a wide disc.
+fn scatter_units(layer: &Layer, gp: &GenericPlan, cast: &CastInput, scatter: Scatter, centre: [f32; 3]) -> Result<Vec<EffectUnit>, String> {
+    let mp = plan_at(layer, scatter.drop)?;
+    let r = scatter.radius;
+    let (chance, step) = if r > 4 { (r / 2, 2) } else { (r, 1) };
+    let mut seed = Seed { low: world_cell(centre)[0] as u32, high: PATH_HIGH_SEED };
+    let mut out = Vec::new();
+    for frame in (0..scatter.frames).step_by(SCATTER_STEP as usize) {
+        for y in (-r..=r).step_by(step) {
+            for x in (-r..=r).step_by(step) {
+                if x * x + y * y > r * r || seed.roll() % chance as u32 != 0 || out.len() >= SCATTER_CAP {
+                    continue;
+                }
+                let at = [centre[0] + (2 * x) as f32, centre[1], centre[2] + (2 * y) as f32];
+                let launch = Launch { delay_s: frame as f32 / CLASSIC_HZ, ..launch(out.len(), at, cast.facing) };
+                out.extend(fly(layer, gp, mp, cast, &launch, false)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn curse_units(layer: &Layer, gp: &GenericPlan, cast: &CastInput, flies: bool, area: bool, scatter: Option<Scatter>) -> Result<Vec<EffectUnit>, String> {
     let mut out = Vec::new();
     if flies {
         out.extend(fly(layer, gp, plan_at(layer, 0)?, cast, &launch(0, cast.origin, cast.facing), false)?);
     }
-    if area {
+    if let Some(scatter) = scatter {
+        out.extend(scatter_units(layer, gp, cast, scatter, target_cell(cast))?);
+    } else if area {
         let centre = layer.children.iter().find_map(|b| match b {
             Bound::MissDo(h, l) if l.missile.eq_ignore_ascii_case(CURSE_CENTRE) => Some((*h, l)),
             _ => None,
@@ -472,9 +556,9 @@ mod tests {
     }
 
     #[test]
-    fn registers_exactly_the_five_ids_without_audit_findings() {
+    fn registers_exactly_its_ids_without_audit_findings() {
         let (ids, refused) = coverage(FuncKind::CltDo);
-        for id in [17, 19, 25, 28, 30] {
+        for id in [17, 19, 24, 25, 28, 30] {
             assert!(ids.contains(&id), "{id}");
             assert!(refused.iter().all(|(r, _)| *r != id), "{id}");
         }
@@ -596,6 +680,43 @@ mod tests {
         let s = S { id: 9001, func: 25, a: "spraymark", ..S::default() };
         let files = files(&[s], None, false);
         assert!(resolve(&files, 9001, 1).unwrap_err().contains("no velocity"));
+    }
+
+    #[test]
+    fn beam_24_shoots_one_missile_at_the_target_for_calc1_frames() {
+        let s = S { id: 9001, srvdo: "19", srva: "fanarrow", func: 24, a: "fanarrow", b: "fanbolt", calc: "ln12/2", p1: "20", p2: "4", ..S::default() };
+        let gp = resolve(&files(&[s], None, false), 9001, 3).unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..32 {
+            let units = gp.spawn(&cast("sc")).unwrap();
+            assert_eq!(units.len(), 1);
+            assert_eq!(units[0].missile_frames, Some((14.0, 25.0)));
+            assert_eq!(units[0].motion.path(0.1).1, [1.0, 0.0, 0.0]);
+            seen.insert(units[0].program.clone());
+        }
+        assert_eq!(seen.len(), 2, "both missiles take turns");
+    }
+
+    #[test]
+    fn curse_30_scatters_its_drop_over_the_radius_of_the_centre() {
+        let mut files = files(&[S { id: 9001, func: 30, a: "cursemark", c: "cursecast", ..S::default() }], Some("17"), false);
+        let skills = String::from_utf8(files[SKILLS_TXT].clone()).unwrap();
+        let skills: Vec<String> = skills.lines().zip(["aurarangecalc", "13"]).map(|(l, v)| format!("{l}\t{v}")).collect();
+        files.insert(SKILLS_TXT.into(), skills.join("\n").into_bytes());
+        let missiles = String::from_utf8(files[MISSILES_TXT].clone()).unwrap();
+        let missiles: Vec<String> = missiles.lines().map(|l| format!("{l}\t{}", if l.starts_with("Missile") { "CltParam1" } else if l.starts_with("cursecenter") { "7" } else { "" })).collect();
+        files.insert(MISSILES_TXT.into(), missiles.join("\n").into_bytes());
+        let units = resolve(&files, 9001, 1).unwrap().spawn(&cast("sc")).unwrap();
+        assert_eq!(of_program(&units, "cursecast").len(), 1);
+        let drops = of_program(&units, "cursemark");
+        assert!(drops.len() > 20 && drops.len() <= SCATTER_CAP, "{}", drops.len());
+        for u in &drops {
+            let (x, z) = (u.anchor[0] - 21.0, u.anchor[2] - 1.0);
+            assert!(x.hypot(z) <= 20.0 && x % 4.0 == 0.0, "{:?}", u.anchor);
+        }
+        let mut frames: Vec<u32> = drops.iter().map(|u| ((u.delay_s - 0.5) * 25.0).round() as u32).collect();
+        frames.dedup();
+        assert_eq!(frames, [0, 3, 6]);
     }
 
     #[test]

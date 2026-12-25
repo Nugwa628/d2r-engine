@@ -6,12 +6,13 @@ use super::shared_tsv::Rows;
 use serde_json::Value;
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub(crate) mod cltdo_a;
 pub(crate) mod cltdo_b;
 pub(crate) mod create;
+pub mod flight;
 pub(crate) mod lob;
 pub(crate) mod misshit;
 pub(crate) use misshit::with_targets;
@@ -355,6 +356,8 @@ pub(crate) struct GenericPlan {
     pub(crate) base: MissilePlan,
     pub(crate) create: &'static dyn Create,
     pub(crate) layers: Vec<Bound>,
+    /// The missiles that a monster stops (lower case), with the `ExplosionMissile` that only a contact shows.
+    pub(crate) strikes: BTreeMap<String, Option<MissilePlan>>,
 }
 
 impl std::fmt::Debug for GenericPlan {
@@ -375,6 +378,7 @@ impl GenericPlan {
         }
         let mut out = self.base.all();
         walk(&self.layers, &mut out);
+        out.extend(self.strikes.values().flatten());
         out
     }
 
@@ -420,7 +424,12 @@ impl GenericPlan {
                 let (shift, dir) = u.motion.path(u.life_s);
                 let pos = [0, 1, 2].map(|i| u.anchor[i] + shift[i]);
                 let hit = Hit { cast, missile, pos, dir, delay_s: u.delay_s + u.life_s };
+                let first = out.len();
                 self.emit_hit(&hit, out, depth)?;
+                flight::at_range_end(&mut out[first..], &u);
+                if self.strikes.contains_key(&missile.to_ascii_lowercase()) {
+                    out.push(u);
+                }
             }
         }
         Ok(hit_base)
@@ -515,6 +524,11 @@ impl GenericPlan {
         Ok(out)
     }
 
+    /// The explosion of `missile` at a monster contact.
+    pub(crate) fn strike_explosion(&self, cast: &CastInput, missile: &str, pos: [f32; 3]) -> Vec<EffectUnit> {
+        self.strikes.get(&missile.to_ascii_lowercase()).and_then(Option::as_ref).map_or_else(Vec::new, |plan| explosion_units(plan, cast, pos, 0.0))
+    }
+
     pub(crate) fn motion_of(&self, missile: &str) -> Option<(&'static dyn MissDo, &Layer)> {
         fn walk<'a>(layers: &'a [Bound], missile: &str) -> Option<(&'static dyn MissDo, &'a Layer)> {
             for b in layers {
@@ -557,10 +571,8 @@ fn explosion_units(plan: &MissilePlan, cast: &CastInput, pos: [f32; 3], delay_s:
     plan.effect_units(unit, None)
 }
 
-fn always_explode_plan(cx: &Ctx, row: &Row) -> Option<MissilePlan> {
-    if int(row, "AlwaysExplode") != Some(1) {
-        return None;
-    }
+/// The drawn `ExplosionMissile` of `row`.
+fn explosion_of(cx: &Ctx, row: &Row) -> Option<MissilePlan> {
     let exp_name = row.get("ExplosionMissile").map(|s| s.trim()).filter(|s| !s.is_empty())?;
     let exp_row = cx.tables.missile(exp_name).ok()?;
     let resolved = missdo::resolved(cx, exp_row).ok()?;
@@ -570,7 +582,8 @@ fn always_explode_plan(cx: &Ctx, row: &Row) -> Option<MissilePlan> {
         .filter(MissilePlan::is_visible)
 }
 
-fn collect_always_explode_layers(cx: &Ctx, base: &MissilePlan, client_only: bool, layers: &[Bound]) -> Vec<Bound> {
+/// Every missile the plan names, each once.
+fn missile_names(base: &MissilePlan, client_only: bool, layers: &[Bound]) -> Vec<String> {
     fn walk(layers: &[Bound], names: &mut Vec<String>) {
         for b in layers {
             let l = b.parts().1;
@@ -590,19 +603,32 @@ fn collect_always_explode_layers(cx: &Ctx, base: &MissilePlan, client_only: bool
         names.push(base.missile.clone());
     }
     walk(layers, &mut names);
-    let mut out = Vec::new();
     let mut seen = BTreeSet::new();
+    names.retain(|name| seen.insert(name.to_ascii_lowercase()));
+    names
+}
+
+/// The missiles of `names` that a monster stops: a unit contact ends them (`CollideKill`, or server hit function 1 or 13).
+fn strikes(cx: &Ctx, names: &[String]) -> BTreeMap<String, Option<MissilePlan>> {
+    let stops = |row: &Row| {
+        matches!(int(row, "CollideType"), Some(1 | 2 | 3 | 5 | 8)) && (int(row, "CollideKill") == Some(1) || matches!(int(row, "pSrvHitFunc"), Some(1 | 13)))
+    };
+    names.iter().filter_map(|name| {
+        let row = cx.tables.missile(name).ok().filter(|row| stops(row))?;
+        let explosion = if int(row, "AlwaysExplode") == Some(1) { None } else { explosion_of(cx, row) };
+        Some((name.to_ascii_lowercase(), explosion))
+    }).collect()
+}
+
+fn always_explode_layers(cx: &Ctx, names: &[String]) -> Vec<Bound> {
+    let mut out = Vec::new();
     for name in names {
-        let key = name.to_ascii_lowercase();
-        if !seen.insert(key) {
-            continue;
-        }
-        let Ok(row) = cx.tables.missile(&name) else { continue };
+        let Ok(row) = cx.tables.missile(name) else { continue };
         if int(row, "AlwaysExplode") != Some(1) {
             continue;
         }
-        let mut layer = Layer::new(0, &name);
-        if let Some(exp) = always_explode_plan(cx, row) {
+        let mut layer = Layer::new(0, name);
+        if let Some(exp) = explosion_of(cx, row) {
             layer.plans.push(exp);
         }
         layer.data = Some(Arc::new(AlwaysExplodeTag));
@@ -665,6 +691,11 @@ pub(crate) fn draws_no_missile(read: Read, skill: u32) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Whether the row asks for a flight that a straight `cltmissile` would misdraw: a lob, or a missile per charge.
+fn special_flight(row: &Row) -> bool {
+    ["lob", "progressive"].iter().any(|c| int(row, c) == Some(1))
+}
+
 /// Resolve skill `skill` at level `lvl`: cast (`cltdofunc`), creation (`srvdofunc`, optional when a `cltdofunc` layer plans a program) and every missile's client functions.
 pub(crate) fn plan(read: Read, skill: u32, lvl: u32) -> Result<GenericPlan, String> {
     let tables = Tables::read(read)?;
@@ -679,7 +710,7 @@ pub(crate) fn plan(read: Read, skill: u32, lvl: u32) -> Result<GenericPlan, Stri
     let first_layer_plan = |layers: &[Bound]| layers.iter().flat_map(|b| b.parts().1.plans.first()).next().cloned();
     let (create, base, client_only) = match creator_of(row).and_then(|create| create.plan(&cx).map(|base| (create, base))) {
         Ok((create, base)) => (create, base, false),
-        Err(_) if layers.is_empty() && names_missile(row, "cltmissile") => (&create::CLIENT_DEFAULT as &'static dyn Create, create::CLIENT_DEFAULT.plan(&cx)?, false),
+        Err(_) if layers.is_empty() && names_missile(row, "cltmissile") && !special_flight(row) => (&create::CLIENT_DEFAULT as &'static dyn Create, create::CLIENT_DEFAULT.plan(&cx)?, false),
         Err(e) if layers.is_empty() => return Err(e),
         Err(e) => {
             let base = first_layer_plan(&layers).ok_or(e)?;
@@ -689,20 +720,37 @@ pub(crate) fn plan(read: Read, skill: u32, lvl: u32) -> Result<GenericPlan, Stri
     finish(&cx, create, base, client_only, layers)
 }
 
+/// Whether the client repeats the cast of `plan` while its button is held.
+pub(crate) fn held_beam(plan: &GenericPlan) -> bool {
+    plan.layers.iter().any(|b| matches!(b, Bound::CltDo(_, l) if l.func == cltdo_a::BEAM && l.nums.first() == Some(&1)))
+}
+
 /// cltprgfunc of a periodic skill whose events drop its `cltmissileb` (the retail Armageddon).
-const EVENT_DROP_FUNC: i64 = 92;
+const EVENT_DROP_FUNC: u32 = 92;
 
 /// What a server skill event of `skill` draws: `Ok(None)` when its row names no program function for the event `param`.
 pub(crate) fn event_plan(read: Read, skill: u32, lvl: u32, param: u32) -> Result<Option<GenericPlan>, String> {
     let tables = Tables::read(read)?;
     let row = tables.skill(skill)?;
-    let column = format!("cltprgfunc{}", param + 1);
-    let Some(func) = int(row, &column).filter(|f| *f != 0) else { return Ok(None) };
-    if i64::from(func) != EVENT_DROP_FUNC || names_missile(row, "cltmissilea") || !names_missile(row, "cltmissileb") {
-        return Err(format!("{column} {func} not ported"));
+    // A charge skill's event carries its charges: that column, and with `prgstack` the ones before it. Any other skill has one function.
+    let last = if int(row, "progressive") == Some(1) { param } else { 1 };
+    let first = if int(row, "prgstack") == Some(1) { 1 } else { last };
+    let funcs: Vec<u32> = (first..=last.min(3)).filter_map(|n| int(row, &format!("cltprgfunc{n}"))).filter_map(|f| u32::try_from(f).ok()).filter(|f| *f != 0).collect();
+    if funcs.is_empty() {
+        return Ok(None);
     }
     let name = row.get("skill").map(String::as_str).unwrap_or("");
     let cx = Ctx { read, tables: &tables, skill: row, id: skill, name, lvl };
+    if funcs != [EVENT_DROP_FUNC] || names_missile(row, "cltmissilea") || !names_missile(row, "cltmissileb") {
+        // The program functions share the table of the cast functions.
+        let mut layers = Vec::new();
+        for f in funcs {
+            let h = lookup(FuncKind::CltDo, f, cltdos(), |h| h.ids(), |h| h.refused()).map_err(|e| format!("cltprgfunc: {e}"))?;
+            layers.push(Bound::CltDo(h, h.plan(&cx, f)?));
+        }
+        let Some(base) = layers.iter().flat_map(|b| b.parts().1.plans.first()).next().cloned() else { return Ok(None) };
+        return finish(&cx, &CLIENT_ONLY, base, true, layers).map(Some);
+    }
     let base = create::EVENT_DROP.plan(&cx)?;
     finish(&cx, &create::EVENT_DROP, base, false, Vec::new()).map(Some)
 }
@@ -715,8 +763,9 @@ fn finish(cx: &Ctx, create: &'static dyn Create, base: MissilePlan, client_only:
             layers.extend(missile_layers(cx, &p.missile)?);
         }
     }
-    layers.extend(collect_always_explode_layers(cx, &base, client_only, &layers));
-    let gp = GenericPlan { skill: cx.id, name: cx.name.to_string(), lvl: cx.lvl, base, create, layers };
+    let names = missile_names(&base, client_only, &layers);
+    layers.extend(always_explode_layers(cx, &names));
+    let gp = GenericPlan { skill: cx.id, name: cx.name.to_string(), lvl: cx.lvl, base, create, layers, strikes: strikes(cx, &names) };
     if !gp.has_visible_presentation() {
         let entity = if gp.base.entity.is_empty() { "null" } else { gp.base.entity.as_str() };
         return Err(format!("data/hd/missiles/{entity}.json: no program"));
@@ -728,9 +777,8 @@ fn finish(cx: &Ctx, create: &'static dyn Create, base: MissilePlan, client_only:
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::collections::BTreeMap;
 
-    const SKILLS: &str = "skill\t*Id\tsrvdofunc\tlob\tsrvmissile\tcltdofunc\tcltmissilea\tcltmissileb\tcastoverlay\tcalc1\tcltprgfunc1\n\
+    const SKILLS: &str = "skill\t*Id\tsrvdofunc\tlob\tsrvmissile\tcltdofunc\tcltmissilea\tcltmissileb\tcastoverlay\tcalc1\tcltprgfunc1\tcltprgfunc3\tcltmissile\tprogressive\tprgstack\n\
         carrier_do\t951\t\t\tnulldo\t\t\t\t\t\n\
         carrier_hit\t952\t\t\tnullhit\t\t\t\t\t\n\
         carrier_cel\t953\t\t\tcelnull\t\t\t\t\t\n\
@@ -750,7 +798,12 @@ mod tests {
         static_exp\t967\t\t\tstaticalwaysexp\t\t\t\t\t\n\
         gen_orb15\t968\t\t\torb15\t\t\t\t\t\n\
         event_drop\t969\t124\t\t\t\t\tnullalwaysexp\t\t\t92\n\
-        event_other\t970\t124\t\t\t\tspark\t\t\t\t25\n";
+        event_other\t970\t124\t\t\t\tspark\t\t\t\t28\n\
+        event_third\t972\t124\t\t\t\t\tnullalwaysexp\t\t\t\t92\t\t1\n\
+        event_stack\t976\t35\t\t\t\tsparkbolt\t\t\t\t25\t\t\t1\t1\n\
+        client_flat\t973\t124\t\t\t\t\t\t\t\t\t\tsparkbolt\n\
+        charged\t974\t124\t\t\t\t\t\t\t\t\t\tsparkbolt\t1\n\
+        lob_refused\t975\t124\t1\t\t\t\t\t\t\t\t\tsparkbolt\n";
 
     const MISSILES: &str = "Missile\t*ID\tCelFile\tVel\tRange\tAccel\tpSrvDoFunc\tSubMissile1\tpSrvHitFunc\tHitSubMissile1\tExplosionMissile\tAlwaysExplode\tpCltDoFunc\tCltParam1\tCltParam2\tCltSubMissile1\tpCltHitFunc\tcHitPar1\tcHitPar2\tCltHitSubMissile1\n\
         spark\t1\t\t0\t12\t\t1\t\t\t\t\t\t\t\t\t\t\t\t\t\n\
@@ -827,9 +880,38 @@ mod tests {
         let point = [30.0, 0.0, 20.0];
         let units = event_plan(&read, 969, 1, 0).unwrap().expect("function 92").spawn(&create::fixture::cast(point, point)).unwrap();
         assert_eq!(units.iter().map(|u| (u.program.as_str(), u.anchor[0])).collect::<Vec<_>>(), [("fx/burst.particles", 30.0)]);
-        assert!(event_plan(&read, 969, 1, 1).unwrap().is_none(), "no second program function");
+        assert!(event_plan(&read, 969, 1, 7).unwrap().is_some(), "only a charge skill picks its function by the event");
         assert!(event_plan(&read, 957, 1, 0).unwrap().is_none());
-        assert_eq!(event_plan(&read, 970, 1, 0).unwrap_err(), "cltprgfunc1 25 not ported");
+        let far = event_plan(&read, 970, 1, 0).unwrap().unwrap().spawn(&create::fixture::cast([0.0; 3], point)).unwrap();
+        assert_eq!(far.iter().map(|u| u.anchor).collect::<Vec<_>>(), [[31.0, 0.0, 21.0]]);
+        for (param, ring) in [(0, 0), (1, 64), (2, 64), (3, 64)] {
+            let plan = event_plan(&read, 976, 1, param).unwrap();
+            let units = plan.map_or_else(Vec::new, |p| p.spawn(&create::fixture::cast([4.0, 0.0, 4.0], point)).unwrap());
+            assert_eq!(units.len(), ring, "charges {param}");
+            assert!(units.iter().all(|u| u.anchor == [4.0, 0.0, 4.0]), "the ring starts at the caster");
+        }
+        let packed = super::super::castapi::resolve_pack_plan(&read, 972).expect("the third event's program is packed too");
+        assert!(packed.all().iter().any(|p| p.program == "fx/burst.particles"));
+    }
+
+    #[test]
+    fn a_refused_lob_or_charged_missile_does_not_fly_flat() {
+        assert_eq!(resolve(973).unwrap().base.missile, "sparkbolt");
+        for skill in [974, 975] {
+            assert!(resolve(skill).is_err(), "skill {skill}");
+        }
+    }
+
+    #[test]
+    fn only_missiles_that_a_unit_removes_stop_at_monsters() {
+        const TABLE: &str = "Missile\t*ID\tCollideType\tCollideKill\tpSrvHitFunc\n\
+            killer\t1\t3\t1\t\nserver_hit\t2\t3\t\t13\nstays\t3\t3\t\t29\nwalls_only\t4\t6\t1\t\n";
+        let files = files();
+        let read = |rel: &str| if rel == MISSILES_TXT { Ok(TABLE.as_bytes().to_vec()) } else { files.get(rel).cloned().ok_or(format!("{rel}: missing")) };
+        let tables = Tables::read(&read).unwrap();
+        let cx = Ctx { read: &read, tables: &tables, skill: tables.skill(951).unwrap(), id: 951, name: "gen", lvl: 1 };
+        let names = ["killer", "server_hit", "stays", "walls_only"].map(String::from);
+        assert_eq!(strikes(&cx, &names).into_keys().collect::<Vec<_>>(), ["killer", "server_hit"]);
     }
 
     #[test]

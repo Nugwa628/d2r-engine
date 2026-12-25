@@ -1681,6 +1681,7 @@ fn generic_monster_units(cast: &super::GenericCast, origin: [f32; 3], aim: [f32;
             newest = units.len();
             units.extend(next);
         }
+        units.retain(EffectUnit::is_visible);
         Ok(units)
     })
 }
@@ -1691,7 +1692,7 @@ fn model_launch(u: EffectUnit, prey: Prey) -> Option<MonsterModelLaunch> {
 }
 
 /// The direction and speed of a motion that goes straight on; None for every other motion.
-fn straight_course(motion: &dyn EffectMotion, life_s: f32) -> Option<([f32; 3], f32)> {
+pub(crate) fn straight_course(motion: &dyn EffectMotion, life_s: f32) -> Option<([f32; 3], f32)> {
     let (_, dir) = motion.path(0.0);
     let speed = motion.speed_at(0.0);
     let (end, _) = motion.path(life_s);
@@ -1700,7 +1701,7 @@ fn straight_course(motion: &dyn EffectMotion, life_s: f32) -> Option<([f32; 3], 
 }
 
 /// The flight time of a server unit's shot up to the first wall. Ground the plan does not know never stops it.
-fn wall_life(missile: &str, origin: [f32; 3], dir: [f32; 3], life_s: f32) -> f32 {
+pub(crate) fn wall_life(missile: &str, origin: [f32; 3], dir: [f32; 3], life_s: f32) -> f32 {
     let Some((grid, row)) = super::collision().zip(crate::map_particles::cast::missile_row(missile)) else { return life_s };
     wall_end(&grid, row, origin, dir, life_s)
 }
