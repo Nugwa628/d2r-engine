@@ -250,6 +250,10 @@ impl<'a> Ui<'a> {
         self.assets.item_icon_for(self.mode, path)
     }
 
+    pub fn item_icon_or_sheet(&self, path: &str) -> Option<SheetRef> {
+        self.assets.item_icon_or_sheet_for(self.mode, path)
+    }
+
     /// Sheet frame 0 size in pixels.
     pub fn sheet_px(&self, name: &str) -> [f32; 2] {
         self.sheet_frame_px(name, 0)

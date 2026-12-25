@@ -1504,7 +1504,7 @@ pub(crate) fn draw_text(ui: &mut Ui<'_>, layout: &TextLayout, text: &str, area: 
 }
 
 pub(crate) fn resolve_item_icon(ui: &Ui<'_>, name: &str) -> Option<crate::assets::SheetRef> {
-    ui.item_icon(name).or_else(|| ui.sheet(name))
+    ui.item_icon_or_sheet(name)
 }
 
 /// Resolves button frames against the loaded sheet so 2/3-frame classic DC6 sheets never clamp hover onto disabled/pressed frames.

@@ -2135,7 +2135,10 @@ fn draw_lower_classic(ui: &mut Ui<'_>, hud_state: &LowerHud<'_>) -> HudEvents {
             let cell_local = belt.cell(slot);
             let cell = belt.cell_rect_raw(ui, slot);
             if let Some(icon) = hud_state.belt[i]
-                && let Some(s) = ui.item_icon(icon.sheet).or_else(|| ui.sheet(layout_name(icon.sheet)))
+                && let Some(s) = ui.item_icon_or_sheet(icon.sheet).or_else(|| {
+                    let trimmed = layout_name(icon.sheet);
+                    (trimmed != icon.sheet && !trimmed.starts_with("items/")).then(|| ui.sheet(trimmed)).flatten()
+                })
             {
                 let (fw, fh) = s.frame_size(icon.frame);
                 let dst = Rect::new(

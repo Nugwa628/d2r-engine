@@ -710,13 +710,17 @@ pub struct LegacyUiAssets {
     sd_layouts: RefCell<HashMap<String, Arc<Value>>>,
     /// Recorded load/parse failures for diagnostics.
     missing: RefCell<Vec<String>>,
-    /// The owning [`crate::assets::Assets`]' item read-ahead.
     pub(crate) read_ahead: crate::read_ahead::ReadAhead,
+    non_blocking_item_icons: Cell<bool>,
 }
 
 impl LegacyUiAssets {
     pub(crate) fn with_read_ahead(read_ahead: crate::read_ahead::ReadAhead) -> Self {
         Self { read_ahead, ..Self::new() }
+    }
+
+    pub(crate) fn set_non_blocking_item_icons(&self, on: bool) {
+        self.non_blocking_item_icons.set(on);
     }
 
     /// Creates an empty lazy cache (defaults to Act 1 palette).
@@ -863,10 +867,71 @@ impl LegacyUiAssets {
         self.raw_dc6.borrow().contains_key(path)
     }
 
+    fn load_item_dc6(&self, files: &dyn Files, norm_path: &str) -> Result<Option<Arc<Dc6>>, ()> {
+        if !self.non_blocking_item_icons.get() {
+            return Ok(self.load_dc6(files, norm_path));
+        }
+        if let Some(cached) = self.raw_dc6.borrow().get(norm_path) {
+            return Ok(cached.clone());
+        }
+        let reader = || {
+            let games = d2r_assets::gamefiles::active().filter(|_| files.reads_game_files())?;
+            Some(Box::new(move |key: &str| games.read(key).map_err(|e| e.0)) as crate::read_ahead::Reader)
+        };
+        match self.read_ahead.poll_or_request(norm_path, reader) {
+            crate::read_ahead::Poll::Ready(crate::read_ahead::Picture::Bytes(bytes)) => {
+                let parsed = match Dc6::parse(&bytes).map_err(|e| e.to_string()) {
+                    Ok(dc6) => Some(Arc::new(dc6)),
+                    Err(e) => {
+                        self.missing.borrow_mut().push(format!("legacy dc6 {norm_path}: {e}"));
+                        None
+                    }
+                };
+                self.raw_dc6.borrow_mut().insert(norm_path.to_owned(), parsed.clone());
+                Ok(parsed)
+            }
+            crate::read_ahead::Poll::Ready(crate::read_ahead::Picture::Sheet(_))
+            | crate::read_ahead::Poll::Unqueued => Ok(self.load_dc6(files, norm_path)),
+            crate::read_ahead::Poll::Pending => Err(()),
+            crate::read_ahead::Poll::Failed(e) => {
+                self.missing.borrow_mut().push(format!("legacy dc6 {norm_path}: {e}"));
+                self.raw_dc6.borrow_mut().insert(norm_path.to_owned(), None);
+                Ok(None)
+            }
+        }
+    }
+
     /// Loads or returns a classic inventory/belt item icon (`data/global/items/<invfile>.dc6`).
     pub fn item_sprite(&self, files: &dyn Files, invfile: &str) -> Option<Arc<LegacySprite>> {
         let path = paths::item_dc6_path(invfile);
-        self.sprite(files, &path)
+        if !self.non_blocking_item_icons.get() {
+            return self.sprite(files, &path);
+        }
+        let key = Self::normalize_path(&path);
+        if let Some(shared) = self.shared_sprites.borrow().get(&key) {
+            return shared.clone();
+        }
+        let act = self.active_act();
+        if let Some(per_act) = self.act_sprites.borrow().get(&(key.clone(), act)) {
+            return per_act.clone();
+        }
+        let dc6 = match self.load_item_dc6(files, &key) {
+            Ok(Some(dc6)) => dc6,
+            Err(()) => return None,
+            Ok(None) => {
+                self.shared_sprites.borrow_mut().insert(key, None);
+                return None;
+            }
+        };
+        let act_dependent = LegacySprite::dc6_uses_act_palette(&dc6);
+        let pal = self.palette(files, act);
+        let sprite = Arc::new(LegacySprite::from_dc6(key.clone(), &dc6, &pal));
+        if act_dependent {
+            self.act_sprites.borrow_mut().insert((key, act), Some(Arc::clone(&sprite)));
+        } else {
+            self.shared_sprites.borrow_mut().insert(key, Some(Arc::clone(&sprite)));
+        }
+        Some(sprite)
     }
 
     /// Loads or returns the classic class skill icon sheet (`0..=7` class, `8+` shared).

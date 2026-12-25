@@ -420,13 +420,7 @@ impl BeltPanel {
                 if ui.interact(id(&["belt_panel", key.as_str()]), cell, true).clicked {
                     event = Some(BeltEvent::Cell { slot, item_id: item.map(|i| i.id) });
                 }
-                if let Some(s) = item.and_then(|i| i.icon).and_then(|n| {
-                    if ui.mode.is_classic() {
-                        ui.item_icon(n).or_else(|| ui.sheet(n))
-                    } else {
-                        ui.sheet(n)
-                    }
-                }) {
+                if let Some(s) = item.and_then(|i| i.icon).and_then(|n| ui.item_icon_or_sheet(n)) {
                     ui.image_in(&s, 0, l.item_rect(ui, cell, &s), [1.; 4]);
                 }
             }

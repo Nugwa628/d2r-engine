@@ -29,9 +29,16 @@ struct State {
     queued: HashSet<String>,
     reading: Option<String>,
     done: HashMap<String, Picture>,
-    /// Keys of `done`, oldest first.
+    failed: HashMap<String, String>,
     order: VecDeque<String>,
     bytes: usize,
+}
+
+pub(crate) enum Poll {
+    Ready(Picture),
+    Pending,
+    Failed(String),
+    Unqueued,
 }
 
 struct Shared {
@@ -64,15 +71,24 @@ impl Shared {
             }));
             let mut state = self.lock();
             state.reading = None;
-            if let Ok(Ok(picture)) = picture {
-                state.bytes += picture.size();
-                state.order.push_back(key.clone());
-                state.done.insert(key, picture);
-                while state.bytes > self.budget {
-                    let Some(oldest) = state.order.pop_front() else { break };
-                    if let Some(dropped) = state.done.remove(&oldest) {
-                        state.bytes -= dropped.size();
+            match picture {
+                Ok(Ok(picture)) => {
+                    state.failed.remove(&key);
+                    state.bytes += picture.size();
+                    state.order.push_back(key.clone());
+                    state.done.insert(key, picture);
+                    while state.bytes > self.budget {
+                        let Some(oldest) = state.order.pop_front() else { break };
+                        if let Some(dropped) = state.done.remove(&oldest) {
+                            state.bytes -= dropped.size();
+                        }
                     }
+                }
+                Ok(Err(err)) => {
+                    state.failed.insert(key, err);
+                }
+                Err(_) => {
+                    state.failed.insert(key, "item picture read panicked".into());
                 }
             }
             self.finished.notify_all();
@@ -99,30 +115,76 @@ impl ReadAhead {
         ReadAhead { shared, jobs: Arc::default() }
     }
 
+    fn ensure_worker(&self, reader: impl FnOnce() -> Option<Reader>) -> Option<&mpsc::Sender<String>> {
+        if let Some(jobs) = self.jobs.get() {
+            return Some(jobs);
+        }
+        let read = reader()?;
+        let (tx, rx) = mpsc::channel();
+        let shared = self.shared.clone();
+        match std::thread::Builder::new().name("ui item read-ahead".into()).spawn(move || shared.work(rx, read)) {
+            Ok(_) => {
+                let _ = self.jobs.set(tx);
+                self.jobs.get()
+            }
+            Err(e) => {
+                eprintln!("906 ui WARNING item read-ahead thread: {e}");
+                None
+            }
+        }
+    }
+
     /// Queues new keys; `reader` makes the worker's file reader once, None where files cannot be read off thread.
     pub(crate) fn request(&self, keys: Vec<String>, reader: impl FnOnce() -> Option<Reader>) {
         if keys.is_empty() {
             return;
         }
-        if self.jobs.get().is_none() {
-            let Some(read) = reader() else { return };
-            let (tx, rx) = mpsc::channel();
-            let shared = self.shared.clone();
-            match std::thread::Builder::new().name("ui item read-ahead".into()).spawn(move || shared.work(rx, read)) {
-                Ok(_) => {
-                    let _ = self.jobs.set(tx);
-                }
-                Err(e) => return eprintln!("906 ui WARNING item read-ahead thread: {e}"),
-            }
-        }
-        let Some(jobs) = self.jobs.get() else { return };
+        let Some(jobs) = self.ensure_worker(reader) else { return };
         let mut state = self.shared.lock();
         for key in keys {
-            if state.done.contains_key(&key) || state.reading.as_ref() == Some(&key) || !state.queued.insert(key.clone()) {
+            if state.done.contains_key(&key)
+                || state.failed.contains_key(&key)
+                || state.reading.as_ref() == Some(&key)
+                || !state.queued.insert(key.clone())
+            {
                 continue;
             }
             let _ = jobs.send(key);
         }
+    }
+
+    pub(crate) fn poll_or_request(&self, key: &str, reader: impl FnOnce() -> Option<Reader>) -> Poll {
+        {
+            let mut state = self.shared.lock();
+            if let Some(picture) = state.done.remove(key) {
+                state.bytes -= picture.size();
+                state.order.retain(|k| k != key);
+                return Poll::Ready(picture);
+            }
+            if let Some(err) = state.failed.remove(key) {
+                return Poll::Failed(err);
+            }
+            if state.queued.contains(key) || state.reading.as_deref() == Some(key) {
+                return Poll::Pending;
+            }
+        }
+        let Some(jobs) = self.ensure_worker(reader) else { return Poll::Unqueued };
+        let mut state = self.shared.lock();
+        if let Some(picture) = state.done.remove(key) {
+            state.bytes -= picture.size();
+            state.order.retain(|k| k != key);
+            return Poll::Ready(picture);
+        }
+        if let Some(err) = state.failed.remove(key) {
+            return Poll::Failed(err);
+        }
+        if state.queued.contains(key) || state.reading.as_deref() == Some(key) {
+            return Poll::Pending;
+        }
+        let owned = key.to_owned();
+        state.queued.insert(owned.clone());
+        let _ = jobs.send(owned);
+        Poll::Pending
     }
 
     /// Hands over `key` for a draw, waiting if it is being read; None (and unqueued) means the caller reads it.
@@ -210,5 +272,23 @@ mod tests {
         ahead.request(vec!["p.sprite".into(), "g.dc6".into()], || Some(bad));
         ahead.wait_idle();
         assert!(ahead.take("p.sprite").is_none() && ahead.take("g.dc6").is_none());
+    }
+
+    #[test]
+    fn poll_or_request_never_blocks_and_reports_ready_or_failed() {
+        let ahead = ReadAhead::default();
+        let (read, reads, release) = held_reader();
+        assert!(matches!(ahead.poll_or_request("a.dc6", || Some(read)), Poll::Pending));
+        assert_eq!(reads.recv().unwrap(), "a.dc6");
+        assert!(matches!(ahead.poll_or_request("a.dc6", || None), Poll::Pending));
+        release.send(()).unwrap();
+        ahead.wait_idle();
+        assert!(matches!(ahead.poll_or_request("a.dc6", || None), Poll::Ready(Picture::Bytes(b)) if b.len() == 8));
+        assert!(matches!(ReadAhead::default().poll_or_request("x.dc6", || None), Poll::Unqueued));
+
+        let failing = ReadAhead::default();
+        assert!(matches!(failing.poll_or_request("missing.sprite", || Some(Box::new(|_: &str| Err("gone".into())) as Reader)), Poll::Pending));
+        failing.wait_idle();
+        assert!(matches!(failing.poll_or_request("missing.sprite", || None), Poll::Failed(e) if e == "gone"));
     }
 }

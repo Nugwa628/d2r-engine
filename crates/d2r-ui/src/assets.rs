@@ -14,11 +14,11 @@
 use crate::dc6_sheet::{self, BgrPalette};
 use crate::draw::Rect;
 use crate::jsonc::{self, Profile};
-use crate::read_ahead::{Picture, ReadAhead};
+use crate::read_ahead::{Picture, Poll, ReadAhead};
 use ab_glyph::FontArc;
 use d2_mod::{HookPoint, HookRegistry, LocalizationResolve, LocalizationResolvePayload};
 use serde_json::Value;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -475,9 +475,8 @@ pub struct Assets {
     fonts: Vec<FontArc>,
     /// The `fontLoadingInfo` font name drawing each face ([`Assets::font_name`]).
     font_names: [String; Face::COUNT],
-    /// Item pictures read before their first draw (shared with `legacy`).
     read_ahead: ReadAhead,
-    /// Lazily populated classic legacy 2D UI sprite, palette, font, and SD layout cache.
+    non_blocking_item_icons: Cell<bool>,
     legacy: crate::legacy_assets::LegacyUiAssets,
     pub missing: RefCell<Vec<String>>,
 }
@@ -698,6 +697,7 @@ impl Assets {
             fonts,
             font_names,
             read_ahead: read_ahead.clone(),
+            non_blocking_item_icons: Cell::new(false),
             legacy: crate::legacy_assets::LegacyUiAssets::with_read_ahead(read_ahead),
             missing: RefCell::new(missing),
         };
@@ -810,6 +810,11 @@ impl Assets {
         })
     }
 
+    pub fn set_non_blocking_item_icons(&self, on: bool) {
+        self.non_blocking_item_icons.set(on);
+        self.legacy.set_non_blocking_item_icons(on);
+    }
+
     pub fn sheet_for(&self, mode: UiMode, name: &str) -> Option<SheetRef> {
         match mode {
             UiMode::Hd => self.sheet(name),
@@ -817,22 +822,113 @@ impl Assets {
         }
     }
 
-    fn hd_item_icon(&self, path: &str) -> Option<SheetRef> {
-        if let Some(sheet_name) = crate::inventory::icon_sheet(path) {
-            self.sheet(sheet_name)
-        } else if path.starts_with("items/") {
-            self.sheet(path)
-        } else {
-            None
+    fn hd_item_sheet_name(path: &str) -> Option<&str> {
+        crate::inventory::icon_sheet(path).or_else(|| path.starts_with("items/").then_some(path))
+    }
+
+    fn item_sheet_state(&self, name: &str) -> Result<Option<SheetRef>, ()> {
+        if !self.non_blocking_item_icons.get() {
+            return Ok(self.sheet(name));
+        }
+        let fast = crate::playtest_hud::ui_hud_cache_on();
+        if fast && let Some(s) = self.raw_sheets.borrow().get(name) {
+            return Ok(s.clone());
+        }
+        let key = sprite_path(name);
+        if let Some(s) = self.sheets.borrow().get(&key) {
+            if fast {
+                self.raw_sheets.borrow_mut().insert(name.to_string(), s.clone());
+            }
+            return Ok(s.clone());
+        }
+        if let Some(s) = self.prefetched.lock().unwrap_or_else(|e| e.into_inner()).done.remove(&key) {
+            self.sheets.borrow_mut().insert(key, Some(s.clone()));
+            if fast {
+                self.raw_sheets.borrow_mut().insert(name.to_string(), Some(s.clone()));
+            }
+            return Ok(Some(s));
+        }
+        match self.read_ahead.poll_or_request(&key, || self.game_reader()) {
+            Poll::Ready(Picture::Sheet(s)) => {
+                self.sheets.borrow_mut().insert(key, Some(s.clone()));
+                if fast {
+                    self.raw_sheets.borrow_mut().insert(name.to_string(), Some(s.clone()));
+                }
+                Ok(Some(s))
+            }
+            Poll::Ready(Picture::Bytes(_)) | Poll::Unqueued => Ok(self.sheet(name)),
+            Poll::Pending => Err(()),
+            Poll::Failed(e) => {
+                self.missing.borrow_mut().push(format!("sprite {name}: {e}"));
+                self.sheets.borrow_mut().insert(key, None);
+                if fast {
+                    self.raw_sheets.borrow_mut().insert(name.to_string(), None);
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn item_dc6_sheet(&self, key: &str) -> Result<Option<SheetRef>, ()> {
+        if !self.non_blocking_item_icons.get() {
+            return Ok(self.dc6_sheet(key));
+        }
+        if let Some(s) = self.sheets.borrow().get(key) {
+            return Ok(s.clone());
+        }
+        match self.read_ahead.poll_or_request(key, || self.game_reader()) {
+            Poll::Ready(Picture::Bytes(bytes)) => {
+                let pal = self.units_palette();
+                let s = match dc6_sheet::decode_dc6_sheet(key, &bytes, pal) {
+                    Ok(s) => Some(Arc::new(s)),
+                    Err(e) => {
+                        self.missing.borrow_mut().push(format!("dc6 {key}: {e}"));
+                        None
+                    }
+                };
+                self.sheets.borrow_mut().insert(key.to_string(), s.clone());
+                Ok(s)
+            }
+            Poll::Ready(Picture::Sheet(_)) | Poll::Unqueued => Ok(self.dc6_sheet(key)),
+            Poll::Pending => Err(()),
+            Poll::Failed(e) => {
+                self.missing.borrow_mut().push(format!("dc6 {key}: {e}"));
+                self.sheets.borrow_mut().insert(key.to_string(), None);
+                Ok(None)
+            }
+        }
+    }
+
+    fn hd_item_icon_state(&self, path: &str) -> Result<Option<SheetRef>, ()> {
+        match Self::hd_item_sheet_name(path) {
+            Some(sheet_name) => self.item_sheet_state(sheet_name),
+            None => Ok(None),
+        }
+    }
+
+    fn item_icon_state(&self, mode: UiMode, path: &str) -> Result<Option<SheetRef>, ()> {
+        match mode {
+            UiMode::Hd => self.hd_item_icon_state(path),
+            UiMode::Classic { .. } => match classic_item_icon_path(path) {
+                Some(key) => match self.item_dc6_sheet(&key)? {
+                    Some(s) => Ok(Some(s)),
+                    None => self.hd_item_icon_state(path),
+                },
+                None => self.hd_item_icon_state(path),
+            },
         }
     }
 
     pub fn item_icon_for(&self, mode: UiMode, path: &str) -> Option<SheetRef> {
-        match mode {
-            UiMode::Hd => self.hd_item_icon(path),
-            UiMode::Classic { .. } => classic_item_icon_path(path)
-                .and_then(|key| self.dc6_sheet(&key))
-                .or_else(|| self.hd_item_icon(path)),
+        self.item_icon_state(mode, path).ok().flatten()
+    }
+
+    /// Resolves an item icon without falling back to a synchronous sheet read while the item icon is loading.
+    pub fn item_icon_or_sheet_for(&self, mode: UiMode, path: &str) -> Option<SheetRef> {
+        match self.item_icon_state(mode, path) {
+            Ok(Some(s)) => Some(s),
+            Err(()) => None,
+            Ok(None) => self.sheet_for(mode, path),
         }
     }
 
@@ -1109,6 +1205,7 @@ impl Assets {
             },
             font_names: Face::ALL.map(|f| f.name().to_string()),
             read_ahead: read_ahead.clone(),
+            non_blocking_item_icons: Cell::new(false),
             legacy: crate::legacy_assets::LegacyUiAssets::with_read_ahead(read_ahead),
             missing: RefCell::new(Vec::new()),
         }
