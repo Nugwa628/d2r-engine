@@ -614,9 +614,10 @@ pub fn has_live(streamer: &super::ParticleStreamer, root: &Path) -> bool {
         return true;
     }
     if let Some(native) = streamer.native.as_ref() {
+        let mut tested = std::collections::HashSet::new();
         for sim in native.sims.values() {
             let eff = sim.effect();
-            if cached_program(&eff.effect.key, &eff.program, Some(&eff.plans), root).is_some() {
+            if tested.insert(Arc::as_ptr(eff)) && cached_program(&eff.effect.key, &eff.program, Some(&eff.plans), root).is_some() {
                 return true;
             }
         }
