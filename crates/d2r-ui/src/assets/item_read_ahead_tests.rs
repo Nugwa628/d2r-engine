@@ -40,3 +40,38 @@ fn item_draws_take_what_was_read_ahead_in_hd_classic_and_legacy() {
     assert_eq!(assets.read_ahead.waiting(), (Vec::new(), 0));
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn non_blocking_item_icons_never_wait_or_negative_cache_while_loading() {
+    let assets = assets();
+    assets.set_non_blocking_item_icons(true);
+    let (reads_tx, reads_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let reader = move || Some(Box::new(move |key: &str| {
+        reads_tx.send(key.to_string()).unwrap();
+        let _ = release_rx.recv();
+        if key.contains("missing") {
+            Err("absent".into())
+        } else {
+            Ok(sprite())
+        }
+    }) as crate::read_ahead::Reader);
+    let key = sprite_path("items/misc/rune/eth_rune");
+    assets.read_ahead.request(vec![key.clone()], reader);
+    assert_eq!(reads_rx.recv().unwrap(), key);
+
+    assert!(assets.item_icon_for(UiMode::Hd, "items/misc/rune/eth_rune").is_none());
+    assert!(assets.item_icon_or_sheet_for(UiMode::Hd, "items/misc/rune/eth_rune").is_none());
+    assert!(assets.missing.borrow().is_empty(), "pending icon must not record missing or read synchronously");
+
+    release_tx.send(()).unwrap();
+    assets.read_ahead.wait_idle();
+    assert!(assets.item_icon_or_sheet_for(UiMode::Hd, "items/misc/rune/eth_rune").is_some());
+
+    let missing_key = sprite_path("items/misc/rune/missing_rune");
+    assets.read_ahead.request(vec![missing_key], || None);
+    release_tx.send(()).unwrap();
+    assets.read_ahead.wait_idle();
+    assert!(assets.item_icon_or_sheet_for(UiMode::Hd, "items/misc/rune/missing_rune").is_none());
+    assert_eq!(assets.missing.borrow().len(), 1);
+}

@@ -635,8 +635,11 @@ mod gpu {
             result.as_ref().map_err(|e| crate::Error::Invalid(e.clone()))
         }
 
-        /// Makes the [`Self::variant_skin`] pipeline on a worker once a colour-variant kind and the body pipeline are there;
-        /// a unit bound earlier waits for that build.
+        pub(crate) fn variant_skin_pending(&self) -> bool {
+            self.variant_skin_asked && self.variant_skin.get().is_none()
+        }
+
+        /// Makes the [`Self::variant_skin`] pipeline on a worker once a kind with actor shaders and the body pipeline are there.
         pub(crate) fn variant_skin_ahead(&mut self, device: &wgpu::Device, set: impl FnOnce() -> Option<std::sync::Arc<ActorSet>>) {
             if self.variant_skin_asked || !cold_ahead_on() {
                 return;

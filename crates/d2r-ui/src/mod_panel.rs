@@ -1185,7 +1185,7 @@ fn paint_row(ui: &mut Ui, ctx: &RowCtx, row: Option<&PanelRow>, style: &Style, t
         return;
     };
     let mut x = r.x + pad;
-    if let Some(sheet) = row.sprite.as_deref().and_then(|n| ui.sheet(n).or_else(|| ui.item_icon(n))) {
+    if let Some(sheet) = row.sprite.as_deref().and_then(|n| ui.item_icon_or_sheet(n)) {
         let side = (r.h - 2. * (r.h * 0.1).max(1.)).max(1.);
         ui.image_in(&sheet, 0, Rect::new(x, r.y + (r.h - side) * 0.5, side, side), [1.; 4]);
         x += side + pad * 0.5;

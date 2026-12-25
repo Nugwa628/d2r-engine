@@ -134,13 +134,19 @@ pub fn ground_ahead_on() -> bool {
 /// hitch-prewarm: makes the asset source of a ground item kind worker.
 pub type WorkerSource = Arc<dyn Fn() -> Option<Box<dyn AssetSource + Send>> + Send + Sync>;
 
-/// What a kind worker returns: the kind or why it is absent, the settled poses and drop tracks it made, and the drop
-/// clip refusal of the kind.
+type EntityId = (String, Option<&'static str>, Option<&'static str>);
+
 struct Loaded {
     kind: Result<Kind, String>,
     poses: BTreeMap<(String, String), M4>,
     tracks: BTreeMap<(String, String), Result<DropTrack, String>>,
     drop_withheld: Option<String>,
+}
+
+struct ResolvedLoaded {
+    items_json: Option<Arc<Result<Value, String>>>,
+    entity: Result<String, String>,
+    loaded: Option<Loaded>,
 }
 
 /// Kind workers running at once at most (HOST POLICY).
@@ -547,6 +553,52 @@ fn stage_pose_list(
     (worlds, owners)
 }
 
+fn resolve_entity_with(
+    items: &Result<Value, String>,
+    code: &str,
+    table: Option<&'static str>,
+    pile: Option<&'static str>,
+    source: &mut dyn AssetSource,
+) -> Result<String, String> {
+    let items = items.as_ref().map_err(Clone::clone)?;
+    let one;
+    let dirs: &[&str] = match table {
+        Some(d) => {
+            one = [d];
+            &one
+        }
+        None => &ITEM_DIRS,
+    };
+    let asset = match item_asset(items, code) {
+        Some(asset) => pile.unwrap_or(asset),
+        None => {
+            if code != "gld"
+                && let Some(fallback) = fallback_entity(dirs, &mut |p| source.read(p).is_ok())
+            {
+                return Ok(fallback);
+            }
+            return Err(format!("{code}: not in {ITEMS_JSON}"));
+        }
+    };
+    match entity_path(asset, dirs, &mut |p| source.read(p).is_ok()) {
+        Ok(path) => Ok(path),
+        Err(why) => {
+            if code != "gld"
+                && why.starts_with("no installed HD entity for asset ")
+                && let Some(fallback) = fallback_entity(dirs, &mut |p| source.read(p).is_ok())
+            {
+                return Ok(fallback);
+            }
+            Err(format!("{code}: {why}"))
+        }
+    }
+}
+
+fn read_items_json(source: &mut dyn AssetSource) -> Result<Value, String> {
+    let bytes = source.read(ITEMS_JSON).map_err(|e| format!("{ITEMS_JSON}: {e}"))?;
+    serde_json::from_slice(bytes.bytes()).map_err(|e| format!("{ITEMS_JSON}: {e}"))
+}
+
 /// One ground item kind from `source` (frame thread or a kind worker): the kind or why it is absent, and the drop
 /// clip refusal of the kind. `poses` and `tracks` are the caches of settled poses and drop tracks.
 fn load_kind_with(
@@ -661,9 +713,8 @@ impl Drop for ReleasedItems {
 /// Server ground items as a world-frame actor set (module notes).
 pub struct GroundItemActors {
     ring_windows: u32,
-    items_json: Option<Result<Value, String>>,
-    /// (code, table dir, gold pile asset) -> entity path or reason.
-    entities: BTreeMap<(String, Option<&'static str>, Option<&'static str>), Result<String, String>>,
+    items_json: Option<Arc<Result<Value, String>>>,
+    entities: BTreeMap<EntityId, Result<String, String>>,
     kinds: BTreeMap<String, Kind>,
     withheld: BTreeMap<String, String>,
     drop_withheld: BTreeMap<String, String>,
@@ -674,11 +725,9 @@ pub struct GroundItemActors {
     view: Option<View>,
     frame: u64,
     realized_any: bool,
-    /// hitch-prewarm: the worker source; `None` loads on the frame thread.
     worker_source: Option<WorkerSource>,
-    /// hitch-prewarm: kind workers by entity path.
     jobs: BTreeMap<String, crate::host_jobs::Job<Loaded>>,
-    /// [`Self::release_idle`]: its calls, and its looks at the kinds.
+    resolve_jobs: BTreeMap<EntityId, crate::host_jobs::Job<ResolvedLoaded>>,
     idle_calls: u64,
     looks: u64,
     shared_frame: crate::shared_bank::Frame,
@@ -704,6 +753,7 @@ impl GroundItemActors {
             realized_any: false,
             worker_source: None,
             jobs: BTreeMap::new(),
+            resolve_jobs: BTreeMap::new(),
             idle_calls: 0,
             looks: 0,
             shared_frame: Default::default(),
@@ -804,20 +854,33 @@ impl GroundItemActors {
             };
             let entity = match cached {
                 Some(e) => e,
-                None => {
-                    let e = match self.entities.get(&id).cloned() {
-                        Some(e) => e,
-                        None => {
-                            let e = self.resolve(&id.0, id.1, id.2, source);
-                            self.entities.insert(id, e.clone());
-                            e
+                None => match self.entities.get(&id).cloned() {
+                    Some(e) => {
+                        if let Some(s) = self.supplied.get_mut(&key) {
+                            s.entity = Some(e.clone());
                         }
-                    };
-                    if let Some(s) = self.supplied.get_mut(&key) {
-                        s.entity = Some(e.clone());
+                        e
                     }
-                    e
-                }
+                    None if self.worker_source.is_some() => {
+                        if let Some(why) = self.start_resolve(id)
+                            && let Some(s) = self.supplied.get_mut(&key)
+                            && !s.reported
+                        {
+                            s.entity = Some(Err(why.clone()));
+                            s.reported = true;
+                            out.push((key, why));
+                        }
+                        continue;
+                    }
+                    None => {
+                        let e = self.resolve(&id.0, id.1, id.2, source);
+                        self.entities.insert(id, e.clone());
+                        if let Some(s) = self.supplied.get_mut(&key) {
+                            s.entity = Some(e.clone());
+                        }
+                        e
+                    }
+                },
             };
             let refusal = match entity {
                 Err(why) => Some(why),
@@ -849,42 +912,8 @@ impl GroundItemActors {
     }
 
     fn resolve(&mut self, code: &str, table: Option<&'static str>, pile: Option<&'static str>, source: &mut dyn AssetSource) -> Result<String, String> {
-        let items = self.items_json.get_or_insert_with(|| {
-            let bytes = source.read(ITEMS_JSON).map_err(|e| format!("{ITEMS_JSON}: {e}"))?;
-            serde_json::from_slice(bytes.bytes()).map_err(|e| format!("{ITEMS_JSON}: {e}"))
-        });
-        let items = items.as_ref().map_err(Clone::clone)?;
-        let one;
-        let dirs: &[&str] = match table {
-            Some(d) => {
-                one = [d];
-                &one
-            }
-            None => &ITEM_DIRS,
-        };
-        let asset = match item_asset(items, code) {
-            Some(asset) => pile.unwrap_or(asset),
-            None => {
-                if code != "gld"
-                    && let Some(fallback) = fallback_entity(dirs, &mut |p| source.read(p).is_ok())
-                {
-                    return Ok(fallback);
-                }
-                return Err(format!("{code}: not in {ITEMS_JSON}"));
-            }
-        };
-        match entity_path(asset, dirs, &mut |p| source.read(p).is_ok()) {
-            Ok(path) => Ok(path),
-            Err(why) => {
-                if code != "gld"
-                    && why.starts_with("no installed HD entity for asset ")
-                    && let Some(fallback) = fallback_entity(dirs, &mut |p| source.read(p).is_ok())
-                {
-                    return Ok(fallback);
-                }
-                Err(format!("{code}: {why}"))
-            }
-        }
+        let items = self.items_json.get_or_insert_with(|| Arc::new(read_items_json(source)));
+        resolve_entity_with(items, code, table, pile, source)
     }
 
     /// The loaded kind (or its refusal) into the set; `Some(why)` for a refused kind.
@@ -971,12 +1000,100 @@ impl GroundItemActors {
                 loaded_count += 1;
             }
         }
+        let finished_res: Vec<_> = self.resolve_jobs.iter().filter(|(_, job)| job.is_finished()).map(|(id, _)| id.clone()).collect();
+        for id in finished_res {
+            let job = self.resolve_jobs.remove(&id).expect("finished resolve job still present");
+            let code = id.0.clone();
+            let resolved = job.join().unwrap_or_else(|_| ResolvedLoaded {
+                items_json: None,
+                entity: Err(format!("{code}: ground item resolve worker panicked")),
+                loaded: None,
+            });
+            if self.items_json.is_none()
+                && let Some(items) = resolved.items_json
+            {
+                self.items_json = Some(items);
+            }
+            if let (Ok(path), Some(loaded)) = (&resolved.entity, resolved.loaded) {
+                for (k, v) in loaded.poses {
+                    self.poses.entry(k).or_insert(v);
+                }
+                for (k, v) in loaded.tracks {
+                    self.tracks.entry(k).or_insert(v);
+                }
+                if !self.kinds.contains_key(path)
+                    && !self.withheld.contains_key(path)
+                    && self.adopt(path.clone(), (loaded.kind, loaded.drop_withheld)).is_none()
+                {
+                    loaded_count += 1;
+                }
+            }
+            self.entities.insert(id, resolved.entity);
+        }
         loaded_count
+    }
+
+    fn worker_slots_full(&self) -> bool {
+        self.jobs.len() + self.resolve_jobs.len() >= AHEAD_JOBS
+    }
+
+    fn start_resolve(&mut self, id: EntityId) -> Option<String> {
+        if self.worker_slots_full() || self.resolve_jobs.contains_key(&id) {
+            return None;
+        }
+        let make = self.worker_source.clone()?;
+        let known_paths: std::collections::BTreeSet<String> = self
+            .kinds
+            .keys()
+            .chain(self.withheld.keys())
+            .chain(self.jobs.keys())
+            .cloned()
+            .collect();
+        let (items_cached, mut poses, mut tracks) = (self.items_json.clone(), self.poses.clone(), self.tracks.clone());
+        let job_id = id.clone();
+        let spawned = crate::host_jobs::Builder::new().name(format!("ground item {}", id.0)).spawn(move || {
+            let _h = d2r_assets::hitch::span(format!("ground kind resolve {}", job_id.0));
+            let Some(mut source) = make() else {
+                return ResolvedLoaded {
+                    items_json: None,
+                    entity: Err(format!("{}: no worker asset source", job_id.0)),
+                    loaded: None,
+                };
+            };
+            let (items_out, items_ref) = match items_cached {
+                Some(items) => (None, items),
+                None => {
+                    let loaded = Arc::new(read_items_json(&mut *source));
+                    (Some(Arc::clone(&loaded)), loaded)
+                }
+            };
+            let entity = resolve_entity_with(&items_ref, &job_id.0, job_id.1, job_id.2, &mut *source);
+            let loaded = match &entity {
+                Ok(path) if !known_paths.contains(path) => {
+                    let _h = d2r_assets::hitch::span(format!("ground kind load {path}"));
+                    let (kind, drop_withheld) = load_kind_with(path, &mut *source, &mut poses, &mut tracks);
+                    Some(Loaded { kind, poses, tracks, drop_withheld })
+                }
+                _ => None,
+            };
+            ResolvedLoaded { items_json: items_out, entity, loaded }
+        });
+        match spawned {
+            Ok(job) => {
+                self.resolve_jobs.insert(id, job);
+                None
+            }
+            Err(e) => {
+                let why = format!("{}: ground item resolve worker: {e}", id.0);
+                self.entities.insert(id, Err(why.clone()));
+                Some(why)
+            }
+        }
     }
 
     /// Start at most one worker per kind. Only a spawn failure is reported immediately.
     fn start_kind(&mut self, path: &str) -> Option<String> {
-        if self.jobs.len() >= AHEAD_JOBS || self.jobs.contains_key(path) {
+        if self.worker_slots_full() || self.jobs.contains_key(path) {
             return None;
         }
         let make = self.worker_source.clone()?;
@@ -1597,8 +1714,6 @@ mod tests {
         assert_eq!(set.supplied[&1].entity, None);
     }
 
-    /// hitch-prewarm: with a worker source, a refused kind is reported once, after its worker returns, and the
-    /// frame thread only resolves the entity.
     #[test]
     fn worker_kinds_refuse_like_the_frame_thread() {
         let t0 = Instant::now();
@@ -1615,9 +1730,9 @@ mod tests {
         }
         assert!(refused[&k2].contains("not in"), "{refused:?}");
         assert!(refused[&k1].contains("perfect_saphire"), "{refused:?}");
-        assert!(set.jobs.is_empty(), "the worker was adopted");
+        assert!(set.jobs.is_empty() && set.resolve_jobs.is_empty(), "the workers were adopted");
         assert!(set.kinds.is_empty());
-        assert_eq!(src.reads.get("data/hd/items/misc/gem/perfect_saphire.json"), Some(&1), "the frame thread only resolves the entity");
+        assert!(src.reads.is_empty(), "the frame thread reads nothing when a worker source is set: {:?}", src.reads);
         assert_eq!(set.realize(&mut src), Vec::<(u64, String)>::new(), "each refusal once per key");
     }
 
@@ -1628,15 +1743,16 @@ mod tests {
         let mut src = fixture();
         set.sync(&[(1, input("gpb", 0.))], Instant::now());
         assert!(set.realize(&mut src).is_empty());
-        assert_eq!(set.jobs.len(), 1);
+        assert_eq!(set.resolve_jobs.len(), 1);
         set.sync(&[], Instant::now());
         let deadline = Instant::now() + Duration::from_secs(20);
-        while !set.jobs.is_empty() && Instant::now() < deadline {
+        while (!set.jobs.is_empty() || !set.resolve_jobs.is_empty()) && Instant::now() < deadline {
             assert!(set.realize(&mut src).is_empty(), "no refusal for a vanished key");
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!(set.jobs.is_empty());
+        assert!(set.jobs.is_empty() && set.resolve_jobs.is_empty());
         assert_eq!(set.withheld.len(), 1);
+        assert!(src.reads.is_empty(), "frame thread never touched storage: {:?}", src.reads);
         set.sync(&[(2, input("gpb", 0.))], Instant::now());
         assert_eq!(set.realize(&mut src)[0].0, 2, "cached refusal for the new key");
     }
@@ -1693,11 +1809,11 @@ mod tests {
         ahead.worker_source = Some(Arc::new(|| ExtractedFolder::new(".").ok().map(|s| Box::new(s) as Box<dyn AssetSource + Send>)));
         ahead.sync(&list, t0);
         ahead.realize(&mut source);
-        assert!(ahead.kinds.is_empty() && !ahead.jobs.is_empty(), "the first realize only starts workers");
+        assert!(ahead.kinds.is_empty() && (!ahead.jobs.is_empty() || !ahead.resolve_jobs.is_empty()), "the first realize only starts workers");
         ahead.resolve_ground(&|_, _| Some(0.), t0);
         assert!(ahead.supplied.values().all(|s| s.placed.is_none()), "items wait for their kind");
         let deadline = Instant::now() + Duration::from_secs(120);
-        while (!ahead.jobs.is_empty() || ahead.kinds.len() + ahead.withheld.len() < frame.kinds.len() + frame.withheld.len()) && Instant::now() < deadline {
+        while (!ahead.jobs.is_empty() || !ahead.resolve_jobs.is_empty() || ahead.kinds.len() + ahead.withheld.len() < frame.kinds.len() + frame.withheld.len()) && Instant::now() < deadline {
             ahead.realize(&mut source);
             std::thread::sleep(Duration::from_millis(5));
         }

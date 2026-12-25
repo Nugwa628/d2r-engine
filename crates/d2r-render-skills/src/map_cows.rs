@@ -2968,12 +2968,13 @@ impl KindActors {
                 crate::map_particles::castapi::monfx::stage_object_effects(id, &self.monstats, &self.set, clip, t, world);
                 cow.pick_world = world;
                 tc = crate::crowd::add(crate::crowd::Part::DonorWorld, tc); // Crowd split (timing only)
-                if cow.awaits_skin4 && crate::map_actor::gpuskin::rebind_ready(&self.set) {
+                let variant = self.palette.rows.as_deref().and_then(|rows| cold.variant_pipeline().map(|pipe| (rows, pipe)));
+                let variant_pending = variant.is_some() && cold.variant_skin_pending();
+                if cow.awaits_skin4 && !variant_pending && crate::map_actor::gpuskin::rebind_ready(&self.set) {
                     // The pipeline made on the worker is ready: bind through key 4.
                     cow.awaits_skin4 = false;
                     cow.gpu = None;
                 }
-                let variant = self.palette.rows.as_deref().and_then(|rows| cold.variant_pipeline().map(|pipe| (rows, pipe)));
                 let binding = cow.gpu.is_none() || cow.donor.as_deref() != Some(key.as_str()) || cow.variant_bound != variant.is_some();
                 if binding {
                     any_binding = true;
@@ -3014,7 +3015,7 @@ impl KindActors {
                     let views = self.views.as_ref().ok_or_else(|| crate::Error::Invalid("unit textures".into()))?;
                     let hitch_span = d2r_assets::hitch::span(format!("monster {} unit bind", self.monstats));
                     // The original key-4 GPU skin (map_gpuskin) when it binds; else the CPU skin + raw20 path.
-                    let pending = variant.is_none() && crate::map_actor::gpuskin::pending();
+                    let pending = if variant.is_some() { variant_pending } else { crate::map_actor::gpuskin::pending() };
                     let body_pipeline = variant.map_or(pipeline, |(_, pipe)| pipe);
                     cow.awaits_skin4 = pending;
                     let skin4 = if crate::map_actor::gpuskin::on() && !pending {
@@ -4149,7 +4150,7 @@ impl Cows {
         self.supply_warm(device, hair);
         // The key-8 pipeline once translated; per-frame tint count.
         { let _h = d2r_assets::hitch::span("monster cold ready"); self.cold.ready(device, pipeline); } // Span
-        self.cold.variant_skin_ahead(device, || self.kinds.iter().find(|k| k.palette.rows.is_some()).map(|k| k.set.clone()));
+        self.cold.variant_skin_ahead(device, || self.kinds.iter().find(|k| k.set.shaders.is_some()).map(|k| k.set.clone()));
         self.cold.begin_frame();
         ring.begin_frame(self.frame);
         self.appearance.begin_frame(); // This frame's unit masks
