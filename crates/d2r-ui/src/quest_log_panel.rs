@@ -69,7 +69,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::assets::Assets;
+use crate::assets::{Assets, UiMode};
 use crate::draw::Rect;
 use crate::jsonc::{self, LRect, Profile};
 use crate::style::{button_text, style_of};
@@ -750,15 +750,69 @@ impl QuestLogPanel {
         }
     }
 
+    fn classic_open_rect(mode: UiMode) -> Option<Rect> {
+        let UiMode::Classic { viewport, .. } = mode else {
+            return None;
+        };
+        let cscale = mode.scale();
+        let (w, h) = (320.0 * cscale, 432.0 * cscale);
+        if mode.is_classic_600p() {
+            Some(Rect::new(
+                viewport.x + mode.classic_left_panel_anchor_x() * viewport.w - w,
+                viewport.y + 0.5 * viewport.h - 240.0 * cscale,
+                w,
+                h,
+            ))
+        } else {
+            Some(Rect::new(viewport.x, viewport.y, w, h))
+        }
+    }
+
+    /// Output-pixel origin and uniform scale for `layout` in the current [`UiMode`].
+    pub fn placement(ui: &Ui<'_>, layout: &QuestLogLayout) -> ([f32; 2], f32) {
+        let Some(open) = Self::classic_open_rect(ui.mode) else {
+            return (
+                ui.anchored(layout.anchor, [layout.rect.x, layout.rect.y]),
+                ui.scale * layout.panel_scale,
+            );
+        };
+        let c = layout.click_catcher;
+        let (bx, by) = if c.w > 0. && c.h > 0. { (c.x, c.y) } else { (0., 0.) };
+        let mut bw = if c.w > 0. && c.h > 0. { c.w } else { layout.rect.w };
+        let mut bh = if c.w > 0. && c.h > 0. { c.h } else { layout.rect.h };
+        if let Some(bg) = &layout.background
+            && let Some(sh) = ui.assets.sheet(&bg.file)
+        {
+            bw = bw.max(bg.at[0] + sh.frame_w as f32 - bx);
+            bh = bh.max(bg.at[1] + sh.h as f32 - by);
+        }
+        if bw <= 0. {
+            bw = 1162.0;
+        }
+        if bh <= 0. {
+            bh = 1508.0;
+        }
+        let s = (open.w / bw).min(open.h / bh);
+        (
+            [
+                open.x + (open.w - bw * s) * 0.5 - bx * s,
+                open.y + (open.h - bh * s) * 0.5 - by * s,
+            ],
+            s,
+        )
+    }
+
     pub fn origin(ui: &Ui<'_>, layout: &QuestLogLayout) -> [f32; 2] {
-        ui.anchored(layout.anchor, [layout.rect.x, layout.rect.y])
+        Self::placement(ui, layout).0
     }
 
     /// The panel's mouse area (its `ClickCatcher`) in output pixels.
     pub fn bounds(ui: &Ui<'_>, layout: &QuestLogLayout) -> Rect {
-        let o = Self::origin(ui, layout);
+        if let Some(open) = Self::classic_open_rect(ui.mode) {
+            return open;
+        }
+        let (o, scale) = Self::placement(ui, layout);
         let c = layout.click_catcher;
-        let scale = ui.scale * layout.panel_scale;
         Rect::new(o[0] + c.x * scale, o[1] + c.y * scale, c.w * scale, c.h * scale)
     }
 
@@ -767,9 +821,14 @@ impl QuestLogPanel {
         if !self.open {
             return None;
         }
-        let o = Self::origin(ui, layout);
+        let prev_mode = ui.mode;
         let output_scale = ui.scale;
-        let s = output_scale * layout.panel_scale;
+        let (o, s) = Self::placement(ui, layout);
+        if let Some(open) = Self::classic_open_rect(prev_mode) {
+            // Keep HD sprite lookup inside the classic left-panel opening; 800borderframe supplies the outer frame.
+            ui.mode = UiMode::Hd;
+            ui.list.rect(open, [0.04, 0.03, 0.025, 1.0]);
+        }
         ui.scale = s;
         let px = |r: LRect| Rect::new(o[0] + r.x * s, o[1] + r.y * s, r.w * s, r.h * s);
         let at = |p: [f32; 2]| [o[0] + p[0] * s, o[1] + p[1] * s];
@@ -790,7 +849,7 @@ impl QuestLogPanel {
         if let Some(bg) = &layout.background {
             ui.image(&bg.file, bg.frame, at(bg.at), [1.; 4]);
         }
-        if let Some(h) = &layout.left_hinge {
+        if !prev_mode.is_classic() && let Some(h) = &layout.left_hinge {
             ui.image(&h.file, h.frame, at(h.at), [1.; 4]);
         }
         ui.interact(id(&["quest_log", "click_catcher"]), px(layout.click_catcher), true);
@@ -893,7 +952,12 @@ impl QuestLogPanel {
             }
             close_tip = c.tooltip.as_deref().map(|key| (r, key, &c.fields));
         }
-        ui.scale = output_scale;
+        ui.mode = prev_mode;
+        ui.scale = if prev_mode.is_classic() {
+            ui.h / crate::ui::LAYOUT_HEIGHT
+        } else {
+            output_scale
+        };
         if let Some((log_index, area, title)) = quest_tip {
             let style = crate::options::tip_style(ui, &Value::Null);
             ui.tooltip(id(&["quest_log", "quest_tip", &log_index.to_string()]), area, &title, &style);
@@ -902,6 +966,7 @@ impl QuestLogPanel {
             let style = crate::options::tip_style(ui, fields);
             ui.tooltip(id(&["quest_log", "close", "tip"]), area, &assets.text(key), &style);
         }
+        ui.scale = output_scale;
         if action == Some(QuestLogAction::Close) {
             self.open = false;
         }
