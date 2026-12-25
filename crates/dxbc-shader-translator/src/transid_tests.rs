@@ -222,7 +222,10 @@ fn compiled_build_inputs_match_the_checkout() {
     // packages while a local Cargo config points them at a fork checkout.
     for n in ["iridia", "iridia-dxbc", "naga", "primase-naga"] {
         assert!(
-            compiled.iter().any(|l| l.starts_with(&format!("package {n} ")) && (l.contains(" path ") || l.contains(" git+https://github.com/5andr0/"))),
+            compiled.iter().any(|l| {
+                l.starts_with(&format!("package {n} "))
+                    && [" path ", " git+https://github.com/5andr0/", " git+https://github.com/Nugwa628/wgpu"].iter().any(|s| l.contains(s))
+            }),
             "{n} is hashed as a fork git package or a local fork checkout"
         );
     }

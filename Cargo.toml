@@ -158,14 +158,14 @@ codegen-units = 16
 iridia = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
 iridia-dxbc = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
 iridia-ir = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
-naga = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
+naga = { git = "https://github.com/Nugwa628/wgpu", rev = "5948878bd9ca9cb1f7c51014af46771bc7190f62" }
 # Unmodified naga sibling: primase-naga asks crates.io for it, naga takes it from
 # the wgpu fork; pinning it here keeps one copy (same source as crates.io 30.0.1).
-naga-types = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
+naga-types = { git = "https://github.com/Nugwa628/wgpu", rev = "5948878bd9ca9cb1f7c51014af46771bc7190f62" }
 primase-naga = { git = "https://github.com/5andr0/primase-naga", rev = "daf648d48c185bffee2b619637166009022630a2" }
 rusty_alloc = { git = "https://github.com/5andr0/rusty_alloc", rev = "91567967d349808ababad4165b46fd09dfe8b673" }
-wgpu = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
-wgpu-core = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
-wgpu-hal = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
-wgpu-types = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
+wgpu = { git = "https://github.com/Nugwa628/wgpu", rev = "5948878bd9ca9cb1f7c51014af46771bc7190f62" }
+wgpu-core = { git = "https://github.com/Nugwa628/wgpu", rev = "5948878bd9ca9cb1f7c51014af46771bc7190f62" }
+wgpu-hal = { git = "https://github.com/Nugwa628/wgpu", rev = "5948878bd9ca9cb1f7c51014af46771bc7190f62" }
+wgpu-types = { git = "https://github.com/Nugwa628/wgpu", rev = "5948878bd9ca9cb1f7c51014af46771bc7190f62" }
 # END patched-crates
