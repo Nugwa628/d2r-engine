@@ -344,6 +344,7 @@ struct PendingMotionLaunch {
     motion: Arc<dyn super::EffectMotion>,
     life_s: f32,
     delay_s: f32,
+    contact: Option<Box<UnitFlight>>,
 }
 
 static PENDING_MOTION: Mutex<Vec<PendingMotionLaunch>> = Mutex::new(Vec::new());
@@ -372,6 +373,18 @@ pub fn queue_motion_launch(
     life_s: f32,
     delay_s: f32,
 ) -> bool {
+    queue_contact_launch(missile, origin, motion, life_s, delay_s, None)
+}
+
+/// [`queue_motion_launch`] of a missile that ends at the monster it hits.
+pub fn queue_contact_launch(
+    missile: &str,
+    origin: [f32; 3],
+    motion: Arc<dyn super::EffectMotion>,
+    life_s: f32,
+    delay_s: f32,
+    contact: Option<Box<UnitFlight>>,
+) -> bool {
     if !modelmissile_on() {
         return false;
     }
@@ -382,7 +395,7 @@ pub fn queue_motion_launch(
     if q.len() >= FLIGHT_CAP {
         q.remove(0);
     }
-    q.push(PendingMotionLaunch { row, origin, motion, life_s, delay_s: delay_s.max(0.0) });
+    q.push(PendingMotionLaunch { row, origin, motion, life_s, delay_s: delay_s.max(0.0), contact });
     HAS_PENDING_MOTION.store(true, Ordering::Release);
     true
 }
@@ -518,7 +531,7 @@ pub fn tick(now: f64) {
                 life_s: q.life_s,
                 born: now + f64::from(q.delay_s.max(0.0)),
                 shared: None,
-                contact: None,
+                contact: q.contact,
                 hostile: None,
             },
         );
@@ -547,6 +560,9 @@ pub fn tick(now: f64) {
     }
     let mut worlds = Vec::with_capacity(st.flights.len());
     st.flights.retain_mut(|f| {
+        if matches!(&f.motion, FlightMotion::Effect(m) if m.gone()) {
+            return false;
+        }
         if now < f.born {
             if let Some(contact) = f.contact.as_mut() {
                 watch_targets(contact, (f.born - now) as f32);
@@ -563,7 +579,7 @@ pub fn tick(now: f64) {
                 if strike.removed {
                     f.life_s = f.life_s.min(strike.age_s);
                 }
-                push_unit_hit(UnitHitEvent { skill_id: contact.skill_id, skill: contact.skill.clone(), missile: contact.row.name.clone(), strike, dir: *dir });
+                push_unit_hit(UnitHitEvent { skill_id: contact.skill_id, skill: contact.skill.clone(), missile: contact.row.name.clone(), strike, dir: *dir, cast: None });
             }
         }
         if let Some(end) = f.hostile.as_mut().and_then(|h| h.advance(t.min(f.life_s), f.born, now)) {
@@ -571,6 +587,9 @@ pub fn tick(now: f64) {
         }
         if let FlightMotion::Effect(m) = &f.motion {
             m.advance_to(t);
+            if let Some(end) = f.contact.as_mut().and_then(|contact| crate::map_particles::generic::flight::fly(contact, f.origin, &**m, t.min(f.life_s), f.born)) {
+                f.life_s = f.life_s.min(end);
+            }
         }
         let stop = f.shared.as_ref().and_then(|s| s.end_s())
             .or_else(|| match &f.motion {

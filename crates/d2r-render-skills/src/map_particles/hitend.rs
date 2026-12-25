@@ -284,6 +284,8 @@ pub struct UnitFlight {
     /// ([`area_radius`]), `Err` when it cannot be computed (the area damage is then not dealt, and the reason
     /// is printed once).
     pub area_radius: Option<Result<i32, String>>,
+    /// The mod cast this missile belongs to: its contact places that cast's own hit effects.
+    pub(crate) cast: Option<Arc<super::castapi::HitCast>>,
 }
 
 /// Area-damage radius per skill id, noted by cast `plan` from the installed skills.txt row
@@ -770,11 +772,12 @@ impl UnitFlight {
     fn new(row: Arc<MissileRow>, mode: Mode, skill: &str, skill_id: u32) -> Self {
         let contact_state = d2r_game::missile_unit_hit::MissileUnitState::new(&row, Some(CASTER));
         // Glacial Spike's SrvHit13 radius at the cast rank (the shared note is level 1).
-        let area_radius = d2r_game::missile_unit_hit::is_area_hit_func(row.srv_hit_func).then(|| crate::classfx::area_radius(skill_id).unwrap_or_else(|| area_radius(skill_id)));
+        let area = d2r_game::missile_unit_hit::is_area_hit_func(row.srv_hit_func) && (crate::skill_identity::retail(skill_id) || !super::cast::connected_hits());
+        let area_radius = area.then(|| crate::classfx::area_radius(skill_id).unwrap_or_else(|| area_radius(skill_id)));
         if let Some(Err(e)) = &area_radius {
             println!("906 hitend {skill}: pSrvHitFunc {} area damage WITHHELD ({e})", row.srv_hit_func);
         }
-        Self { row, skill: skill.to_owned(), skill_id, contact_state, mode, frame0: None, ticks: 0, done: false, seen_alive: BTreeMap::new(), strikes: Vec::new(), area_radius }
+        Self { row, skill: skill.to_owned(), skill_id, contact_state, mode, frame0: None, ticks: 0, done: false, seen_alive: BTreeMap::new(), strikes: Vec::new(), area_radius, cast: None }
     }
 
     /// Notes the living units shortly before the release ([`WATCH_S`]).
@@ -1115,6 +1118,14 @@ pub struct UnitHitEvent {
     pub strike: Strike,
     /// Facing of the hit effect (the missile direction).
     pub dir: [f32; 3],
+    /// The mod cast whose hit effects the contact places; None for the retail plans.
+    pub(crate) cast: Option<Arc<super::castapi::HitCast>>,
+}
+
+impl UnitHitEvent {
+    pub fn cast(&self) -> Option<&Arc<super::castapi::HitCast>> {
+        self.cast.as_ref()
+    }
 }
 static UNIT_HITS: Mutex<Vec<UnitHitEvent>> = Mutex::new(Vec::new());
 pub fn push_unit_hit(e: UnitHitEvent) {

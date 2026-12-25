@@ -90,6 +90,7 @@ pub mod firewall;
 pub(crate) mod revealed_missiles;
 pub mod blaze;
 pub mod inferno;
+pub use super::generic::flight;
 pub mod arctic_blast; // Arctic Blast 230 on the Inferno handlers
 pub mod druid; // Firestorm / Eruption / Cyclone Armor / Twister / Tornado / Armageddon / Hurricane
 pub mod meteor;
@@ -450,7 +451,7 @@ pub enum Presenter {
 }
 
 /// A repurposed or mod-added skill resolved through the generic presenter (skills.txt / missiles.txt function ids).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct GenericCast {
     plan: Arc<generic::GenericPlan>,
 }
@@ -502,19 +503,35 @@ impl GenericCast {
     /// Units of one cast: the `cltdofunc` units and the launches through their missiles' `pCltDoFunc`. A unit that two layers
     /// both place (a `cltdofunc` that spawns the `srvmissile` the creation also launches) is drawn once.
     pub fn spawn(&self, cast: &CastInput) -> std::result::Result<Vec<EffectUnit>, String> {
-        self.plan.spawn(cast).map(drop_repeats)
+        self.plan.spawn(cast).map(drop_repeats).map(generic::flight::finished)
     }
 
     /// Units of one contact of `missile` at `pos` flying along `dir`, `delay_s` after the cast start (the `pCltHitFunc` layers).
     pub fn spawn_hit(&self, cast: &CastInput, missile: &str, pos: [f32; 3], dir: [f32; 3], delay_s: f32) -> std::result::Result<Vec<EffectUnit>, String> {
-        self.plan.spawn_hit_visible(&generic::Hit { cast, missile, pos, dir, delay_s }).map(drop_repeats)
+        self.plan.spawn_hit_visible(&generic::Hit { cast, missile, pos, dir, delay_s }).map(drop_repeats).map(generic::flight::finished)
+    }
+
+    /// Whether a monster stops `missile`.
+    pub(crate) fn stops_at_monsters(&self, missile: &str) -> bool {
+        self.plan.strikes.contains_key(&missile.to_ascii_lowercase())
+    }
+
+    /// Units of `missile` stopped by a monster at `pos` now, with the range ends of what it leaves.
+    pub fn spawn_strike(&self, cast: &CastInput, missile: &str, pos: [f32; 3], dir: [f32; 3]) -> std::result::Result<Vec<EffectUnit>, String> {
+        let mut units = self.spawn_hit(cast, missile, pos, dir, 0.0)?;
+        units.extend(self.plan.strike_explosion(cast, missile, pos));
+        let ends = self.ground_hits(cast, &units)?;
+        units.extend(ends);
+        Ok(units)
     }
 
     /// The ground contacts of the moving or always-exploding missiles of `units`: each reaches the end of its Range (no wall or unit
     /// contact is traced here), and its `pCltHitFunc` / `AlwaysExplode` units follow. A unit contact calls [`Self::spawn_hit`] at the struck unit's point.
     pub fn ground_hits(&self, cast: &CastInput, units: &[EffectUnit]) -> std::result::Result<Vec<EffectUnit>, String> {
         let mut out = Vec::new();
-        for u in units.iter().filter(|u| u.missile_frames.is_some()) {
+        // An unseen missile's range end is placed with its flight; only a wall's is left for here.
+        let walled = |u: &EffectUnit| u.motion.flight().is_some_and(|end| end.age().is_finite());
+        for u in units.iter().filter(|u| u.missile_frames.is_some() && (u.is_visible() || walled(u))) {
             // Only the primary layer expanded from a logical missile retains `missile: Some(..)`.
             let Some(missile) = u.missile.as_deref() else { continue };
             if u.motion.speed_at(0.0) <= 0.0 && !self.plan.always_explodes(missile) {
@@ -522,10 +539,30 @@ impl GenericCast {
             }
             let (shift, dir) = u.motion.path(u.life_s);
             let pos = [0, 1, 2].map(|i| u.anchor[i] + shift[i]);
-            out.extend(self.spawn_hit(cast, missile, pos, dir, u.delay_s + u.life_s)?);
+            let mut hits = self.spawn_hit(cast, missile, pos, dir, u.delay_s + u.life_s)?;
+            generic::flight::at_range_end(&mut hits, u);
+            out.extend(hits);
         }
         Ok(out)
     }
+}
+
+/// The cast whose missile effects a monster contact places.
+#[derive(Debug)]
+pub struct HitCast {
+    pub cast: GenericCast,
+    pub input: CastInput,
+}
+
+/// Monster contacts of mod missiles whose effects are not placed yet.
+static STRIKES: Mutex<Vec<super::hitend::UnitHitEvent>> = Mutex::new(Vec::new());
+
+pub(crate) fn push_strike(e: super::hitend::UnitHitEvent) {
+    STRIKES.lock().unwrap_or_else(|e| e.into_inner()).push(e);
+}
+
+pub fn take_strikes() -> Vec<super::hitend::UnitHitEvent> {
+    std::mem::take(&mut *STRIKES.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// The units of `units` in order, each distinct start once: same missile row, program, anchor, delay, life, offset, path, scale, tracking and end behavior.
@@ -998,6 +1035,14 @@ pub trait EffectMotion: Send + Sync {
     fn ground_y(&self) -> Option<f32> {
         None
     }
+    /// The end shared by the programs of one mod missile ([`super::generic::flight`]). Default: none.
+    fn flight(&self) -> Option<&Arc<super::generic::flight::FlightEnd>> {
+        None
+    }
+    /// The missile that would place this unit ended before: the unit never appears.
+    fn gone(&self) -> bool {
+        false
+    }
     /// True when this motion is stationary or externally updated with no stateful `advance_to` or self-ending lifecycle.
     fn tick_cull_safe(&self) -> bool {
         false
@@ -1469,7 +1514,7 @@ mod generic_host_tests {
             base.subs.push(super::super::cast::SubPlan { role: SubRole::Unit, plan: flight(name) });
         }
         let layers = ["bolta", "boltb", "multi", "scaleddup"].into_iter().flat_map(|n| generic::missile_layers(&cx, n).unwrap()).collect();
-        GenericCast { plan: Arc::new(generic::GenericPlan { skill: 902, name: "mod_bolt".into(), lvl: GENERIC_LEVEL, base, create: &generic::create::TABLE_CREATE, layers }) }
+        GenericCast { plan: Arc::new(generic::GenericPlan { skill: 902, name: "mod_bolt".into(), lvl: GENERIC_LEVEL, base, create: &generic::create::TABLE_CREATE, layers, strikes: BTreeMap::new() }) }
     }
 
     fn placed(cast_fx: &GenericCast, missile: &str, anchor: [f32; 3]) -> Vec<EffectUnit> {

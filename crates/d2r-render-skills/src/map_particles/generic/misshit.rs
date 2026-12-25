@@ -876,7 +876,7 @@ mod tests {
         let id = 901 + index as u32;
         let cx = Ctx { read: &read, tables: &tables, skill: tables.skill(id)?, id, name: "gen", lvl: 1 };
         let missile = format!("case{index}");
-        let gp = GenericPlan { skill: id, name: "gen".into(), lvl: 1, base: cx.unit_plan(&missile)?, create: &TABLE_CREATE, layers: missile_layers(&cx, &missile)? };
+        let gp = GenericPlan { skill: id, name: "gen".into(), lvl: 1, base: cx.unit_plan(&missile)?, create: &TABLE_CREATE, strikes: Default::default(), layers: missile_layers(&cx, &missile)? };
         let cast = cast();
         gp.spawn_hit(&Hit { cast: &cast, missile: &missile, pos: [21.0, 0.0, 21.0], dir: [1.0, 0.0, 0.0], delay_s: 0.5 })
     }

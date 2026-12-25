@@ -75,6 +75,8 @@ pub fn state_skills() -> Vec<u32> {
 pub fn drain_queues() -> Vec<(&'static str, usize)> {
     let counts = [
         ("unit hits", crate::map_particles::hitend::take_unit_hits().len()),
+        ("mod missile hits", super::take_strikes().len()),
+        ("unseen missiles", crate::map_particles::generic::flight::clear_unseen()),
         ("cast life notes", super::take_life_events().len()),
         ("cast hit notes", super::take_hit_events().len()),
         ("summon notes", super::take_summon_events().len()),

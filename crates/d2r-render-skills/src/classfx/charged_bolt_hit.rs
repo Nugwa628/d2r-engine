@@ -182,6 +182,7 @@ mod tests {
             missile: "chargedbolt".into(),
             strike: Strike { tick: 12, age_s: 0.48, world: [101.0, 0.5, 201.0], cell: [50, 100], unit, damaged: true, dealt: true, removed: true, hit: hit_result(&r, EndKind::Unit), area: false, cold: None },
             dir: [0.0, 0.0, 1.0],
+            cast: None,
         }
     }
 

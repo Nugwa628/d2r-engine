@@ -1406,6 +1406,7 @@ impl WorldScene {
         let y = self.src.as_ref().and_then(|s| s.floor.unit_height(p[0], p[1])).unwrap_or(0.0);
         let at = crate::unit_ray::feet(p, y);
         let input = other_casts::cast_input(at, at, "", 0.0, 0.0);
+        crate::classfx::double_throw::set_context_caster(None);
         let refusal = other_casts::start_event(&mut self.scene.p_streamer, &self.scene.args.root, &cast, &input).map_or_else(Some, |started| started.refusal());
         refusal.and_then(|e| withhold(&e))
     }
@@ -2898,6 +2899,7 @@ impl WorldFrameHost for WorldScene {
             };
             let release_s = avatar_timing.as_ref().map_or(0.0, |t| t.action_s);
             let root = self.scene.args.root.clone();
+            crate::classfx::double_throw::set_context_caster(None);
             let handled = other_casts::dispatch(&mut self.scene.p_streamer, &root, cast.skill, || other_casts::cast_input(origin, target, "", 0.0, release_s));
             let generic_presented = generic_handled_avatar_clip(&handled, self.scene.player_actor.is_some());
             if let Some(line) = handled.done() {

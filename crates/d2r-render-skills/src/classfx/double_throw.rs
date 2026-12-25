@@ -194,7 +194,7 @@ pub(crate) fn local_caster(other: Option<u32>) -> bool {
 }
 
 /// The caster of the cast context about to spawn.
-pub(crate) fn set_context_caster(other: Option<u32>) {
+pub fn set_context_caster(other: Option<u32>) {
     if let Ok(mut c) = CONTEXT_CASTER.lock() {
         *c = Some(other);
     }
