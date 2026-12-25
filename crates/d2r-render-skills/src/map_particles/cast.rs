@@ -4049,7 +4049,7 @@ impl CastFx {
 
     /// Tells the missile's other programs and what it would leave later.
     fn end_flight(&self, age_s: f32) {
-        self.motion.as_ref().and_then(|m| m.flight()).inspect(|end| end.set(age_s));
+        self.motion.as_ref().and_then(|m| m.flight()).inspect(|end| end.strike(age_s));
     }
 
     fn speed_at(&self, t: f32) -> f32 {
@@ -4204,7 +4204,8 @@ impl CastFx {
             return Ok(());
         }
         self.prepare_reentry(now);
-        if self.report.live_ticks == 0 && self.motion.as_ref().is_some_and(|m| m.gone()) {
+        // A contact found in the frame in which this one started still takes it back.
+        if self.motion.as_ref().is_some_and(|m| m.gone()) {
             self.report.finished = true;
             return Ok(());
         }
@@ -4361,6 +4362,8 @@ impl CastFx {
                         self.range_s = st.age_s;
                         self.hit_end_s = Some(st.age_s);
                         self.running_for_life = true;
+                    }
+                    if st.removed {
                         self.end_flight(st.age_s);
                     }
                     let outcome = match (f.skill_id, st.dealt) {

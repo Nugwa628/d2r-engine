@@ -3,16 +3,16 @@
 use crate::map_particles::cast::{advance_contact, missile_row, watch_targets};
 use crate::map_particles::castapi::{EffectMotion, EffectUnit, HitCast, trap};
 use crate::map_particles::hitend::{UnitFlight, UnitHitEvent, UnitSteps, push_unit_hit};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// The age (s) at which a flight ended; infinite while it flies.
+/// The age (s) at which a flight ended, infinite while it flies, and whether a monster ended it.
 #[derive(Debug)]
-pub struct FlightEnd(AtomicU32);
+pub struct FlightEnd(AtomicU32, AtomicBool);
 
 impl FlightEnd {
     fn new() -> Arc<Self> {
-        Arc::new(Self(AtomicU32::new(f32::INFINITY.to_bits())))
+        Arc::new(Self(AtomicU32::new(f32::INFINITY.to_bits()), AtomicBool::new(false)))
     }
 
     pub fn age(&self) -> f32 {
@@ -21,6 +21,16 @@ impl FlightEnd {
 
     pub fn set(&self, age_s: f32) {
         self.0.store(self.age().min(age_s).to_bits(), Ordering::Relaxed);
+    }
+
+    /// A monster ended it at `age_s`: what it would leave at that very moment is left out too.
+    pub fn strike(&self, age_s: f32) {
+        self.set(age_s);
+        self.1.store(true, Ordering::Relaxed);
+    }
+
+    fn before(&self, born: f32) -> bool {
+        self.age() < born + if self.1.load(Ordering::Relaxed) { 1e-3 } else { -1e-3 }
     }
 }
 
@@ -43,7 +53,7 @@ impl EffectMotion for Flown {
         if self.born.is_none() { Some(&self.end) } else { self.inner.flight() }
     }
     fn gone(&self) -> bool {
-        self.born.is_some_and(|born| self.end.age() < born - 1e-3) || self.inner.gone()
+        self.born.is_some_and(|born| self.end.before(born)) || self.inner.gone()
     }
     fn speed_at(&self, t: f32) -> f32 {
         self.inner.speed_at(t)
@@ -171,7 +181,7 @@ pub(crate) fn fly(contact: &mut UnitFlight, origin: [f32; 3], motion: &dyn Effec
         let dir = motion.path(strike.age_s).1;
         if strike.removed {
             stopped = Some(strike.age_s);
-            motion.flight().inspect(|end| end.set(strike.age_s));
+            motion.flight().inspect(|end| end.strike(strike.age_s));
         }
         push_unit_hit(UnitHitEvent { skill_id: contact.skill_id, skill: contact.skill.clone(), missile: contact.row.name.clone(), strike, dir, cast: contact.cast.clone() });
     }
