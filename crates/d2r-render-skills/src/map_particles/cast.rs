@@ -4788,9 +4788,46 @@ fn facing_of(c: &PendingCast) -> [f32; 3] {
 /// The installed missiles.txt row `missile` (loaded with the cast plans), for hosts outside
 /// cast (diablo's DiabFire ring).
 pub fn missile_row(missile: &str) -> Option<MissileRow> {
-    let g = STATE.lock().ok()?;
-    let t = Option::as_ref(&*g)?.missiles.clone()?;
-    MissileRow::find(&t, missile)
+    static FOUND: RowCache = RowCache::new();
+    let t = Option::as_ref(&*STATE.lock().ok()?)?.missiles.clone()?;
+    FOUND.find(&t, missile)
+}
+
+/// The rows already searched in one loaded missiles.txt: a cast asks for the same row once per missile.
+struct RowCache(std::sync::Mutex<(Option<Arc<d2r_game::skills::Tsv>>, BTreeMap<String, Option<MissileRow>>)>);
+
+impl RowCache {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new((None, BTreeMap::new())))
+    }
+
+    fn find(&self, table: &Arc<d2r_game::skills::Tsv>, missile: &str) -> Option<MissileRow> {
+        let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !cache.0.as_ref().is_some_and(|t| Arc::ptr_eq(t, table)) {
+            *cache = (Some(table.clone()), BTreeMap::new());
+        }
+        if let Some(row) = cache.1.get(missile) {
+            return row.clone();
+        }
+        let row = MissileRow::find(table, missile);
+        cache.1.insert(missile.to_owned(), row.clone());
+        row
+    }
+}
+
+#[cfg(test)]
+mod row_cache_tests {
+    use super::*;
+
+    #[test]
+    fn a_found_row_is_kept_until_another_table_is_loaded() {
+        let table = |vel: i32| Arc::new(d2r_game::skills::Tsv::parse(format!("Missile\tVel\nbolt\t{vel}\n").as_bytes()));
+        let (cache, slow, fast) = (RowCache::new(), table(8), table(20));
+        for (t, vel) in [(&slow, 8), (&slow, 8), (&fast, 20), (&slow, 8)] {
+            assert_eq!(cache.find(t, "bolt").map(|row| row.vel), Some(vel));
+            assert!(cache.find(t, "other").is_none());
+        }
+    }
 }
 
 /// hitend: a path unit flight for missile row `missile` (None without the row, the switch or a unit test).

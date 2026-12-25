@@ -583,15 +583,8 @@ fn drop_repeats(units: Vec<EffectUnit>) -> Vec<EffectUnit> {
             (scale, track, u.hide_at_end, u.running_for_life, u.model_missile),
         )
     };
-    let mut seen = Vec::new();
-    units.into_iter().filter(|u| {
-        let k = key(u);
-        let fresh = !seen.contains(&k);
-        if fresh {
-            seen.push(k);
-        }
-        fresh
-    }).collect()
+    let mut seen = std::collections::BTreeSet::new();
+    units.into_iter().filter(|u| seen.insert(key(u))).collect()
 }
 
 /// Dispatch order of one skill id: retail hand-coded presenter, else the generic presenter, else the WITHHELD reason.
