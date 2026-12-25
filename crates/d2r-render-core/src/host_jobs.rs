@@ -127,7 +127,10 @@ impl Scope {
         self.0.uploads.seal();
         self.0.monitor.stop();
     }
-    pub fn uploads_after_poll(&self) -> Result<(), String> { self.0.uploads.after_poll() }
+    /// `poll`: one non-blocking poll of the device the uploads ran on; `Err` when the device is gone.
+    pub fn uploads_after_poll(&self, poll: impl Fn() -> Result<(), String>) -> Result<(), String> {
+        self.0.uploads.after_poll(upload_epoch::RETIRE_LIMIT, poll)
+    }
     pub fn leave(&self) {
         let _ = self.finish();
         let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -143,8 +146,6 @@ fn record(g: &Generation, cause: String) {
         .failures
         .push(cause);
 }
-/// The bound a checked retirement waits, after its device poll, for completion closures another poller took.
-pub const RETIRE_CALLBACK_SETTLE: std::time::Duration = upload_epoch::CALLBACK_SETTLE;
 pub fn uploads() -> upload_epoch::Owner {
     upload_epoch::Owner(current().map(|g| g.uploads.clone()))
 }
@@ -433,7 +434,7 @@ mod tests {
 
         // Device poll runs the receipt before uploads_after_poll(); zero open callbacks remain.
         receipt.complete();
-        assert_eq!(active.scope().uploads_after_poll(), Ok(()));
+        assert_eq!(active.scope().uploads_after_poll(|| Ok(())), Ok(()));
         active.leave();
     }
 
@@ -446,7 +447,7 @@ mod tests {
         drop(call_first);
 
         // Unsealed check immediately flags both active admission and open callback without waiting.
-        let unsealed_err = gen_first.scope().uploads_after_poll().unwrap_err();
+        let unsealed_err = gen_first.scope().uploads_after_poll(|| Ok(())).unwrap_err();
         assert!(
             unsealed_err.contains("upload admission still active")
                 && unsealed_err.contains("1 outgoing upload callbacks"),
@@ -456,7 +457,7 @@ mod tests {
         assert_eq!(gen_first.scope().finish(), Ok(()));
         receipt_first.complete();
         // Earlier failure from the unsealed check stays recorded on the first generation.
-        assert!(gen_first.scope().uploads_after_poll().is_err());
+        assert!(gen_first.scope().uploads_after_poll(|| Ok(())).is_err());
         gen_first.leave();
 
         // Second generation gets a distinct upload epoch with clean admission and zero callback leakage.
@@ -475,7 +476,7 @@ mod tests {
 
         assert_eq!(gen_second.scope().finish(), Ok(()));
         receipt_second.complete();
-        assert_eq!(gen_second.scope().uploads_after_poll(), Ok(()));
+        assert_eq!(gen_second.scope().uploads_after_poll(|| Ok(())), Ok(()));
         gen_second.leave();
     }
 
@@ -486,7 +487,7 @@ mod tests {
         let proof = uploads().start_proof().unwrap();
         drop(proof);
         assert_eq!(gen_proof.scope().finish(), Ok(()));
-        let proof_err = gen_proof.scope().uploads_after_poll().unwrap_err();
+        let proof_err = gen_proof.scope().uploads_after_poll(|| Ok(())).unwrap_err();
         assert!(proof_err.contains("actor mip proof delivery or execution failed"), "{proof_err}");
         drop(gen_proof);
 
@@ -498,7 +499,7 @@ mod tests {
             panic!("synthetic upload submit unwind");
         }));
         assert_eq!(gen_unwind.scope().finish(), Ok(()));
-        let unwind_err = gen_unwind.scope().uploads_after_poll().unwrap_err();
+        let unwind_err = gen_unwind.scope().uploads_after_poll(|| Ok(())).unwrap_err();
         assert!(unwind_err.contains("upload operation unwound"), "{unwind_err}");
         drop(gen_unwind);
 
@@ -507,14 +508,13 @@ mod tests {
         uploads().watch(|| Err("retained store health fault".into())).unwrap();
         assert_eq!(gen_watch.scope().finish(), Ok(()));
         assert_eq!(
-            gen_watch.scope().uploads_after_poll(),
+            gen_watch.scope().uploads_after_poll(|| Ok(())),
             Err("retained store health fault".into())
         );
     }
 
     #[test]
-    fn uploads_after_poll_reports_dropped_callback_after_settle_bound() {
-        // Runs in a thread-local TestScope so it does not hold ACTIVE_SCOPE_LOCK across RETIRE_CALLBACK_SETTLE.
+    fn uploads_after_poll_reports_dropped_callback() {
         let generation = TestScope::begin();
         let owner = uploads();
         let call = owner.enter().unwrap();
@@ -522,7 +522,7 @@ mod tests {
         drop(call);
         assert_eq!(generation.scope().finish(), Ok(()));
         drop(leaked_receipt);
-        let err = generation.scope().uploads_after_poll().unwrap_err();
+        let err = generation.scope().uploads_after_poll(|| Ok(())).unwrap_err();
         assert!(err.contains("1 outgoing upload callbacks unconfirmed"), "{err}");
     }
 

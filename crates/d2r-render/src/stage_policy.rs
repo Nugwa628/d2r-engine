@@ -53,7 +53,7 @@ impl HostScope {
         else { Err("Stage has no worker generation".into()) }
     }
     pub(crate) fn seal_jobs(&self) { if let Some(g) = &self.1 { g.seal(); } }
-    pub(crate) fn uploads_after_poll(&self) -> Result<(), String> { self.1.as_ref().map_or(Ok(()), |g| g.uploads_after_poll()) }
+    pub(crate) fn uploads_after_poll(&self, poll: impl Fn() -> Result<(), String>) -> Result<(), String> { self.1.as_ref().map_or(Ok(()), |g| g.uploads_after_poll(poll)) }
     pub(crate) fn finish_jobs(&self) -> Result<(), String> {
         let Some(g) = &self.1 else { return Ok(()) };
         g.seal();

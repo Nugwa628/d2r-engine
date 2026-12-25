@@ -27,6 +27,8 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::host_jobs::upload_epoch::{RETIRE_LIMIT, poll_until};
+
 /// Kept by the constructor as well as each worker owner so partial construction reports its joins.
 #[derive(Clone, Default)]
 pub struct WorkerFailures(Arc<Mutex<Vec<String>>>);
@@ -369,11 +371,11 @@ impl Dropper {
                         Gate::Flag(done) => done.load(std::sync::atomic::Ordering::Acquire),
                         Gate::Frame(f) => fd.load(std::sync::atomic::Ordering::Acquire) >= *f,
                     };
-                    let t0 = Instant::now();
-                    while !ready() && t0.elapsed().as_secs() < 10 {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                    if !ready() { timeout.record("900 dropper completion gate timed out".into()); }
+                    let waited = poll_until("the GPU work of a released object", RETIRE_LIMIT, |_| {
+                        if !ready() { std::thread::sleep(std::time::Duration::from_millis(1)); }
+                        Ok(ready())
+                    });
+                    if let Err(e) = waited { timeout.record(format!("900 dropper completion gate timed out: {e}")); }
                     drop(v);
                 }
             })?;

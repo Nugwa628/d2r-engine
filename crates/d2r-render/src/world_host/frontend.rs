@@ -1674,7 +1674,7 @@ impl FrontendScene {
                 let jobs = scope._host.finish_jobs();
                 let hair = super::client::release_device_caches();
                 let idle = acquired.as_ref().map_or(Ok(()), super::client::finish_render_device);
-                Err(super::scene_workers::failed(error, super::scene_workers::outcomes([fx, jobs, hair, idle, scope._host.uploads_after_poll()])))
+                Err(super::scene_workers::failed(error, super::scene_workers::outcomes([fx, jobs, hair, idle, scope._host.uploads_after_poll(|| acquired.as_ref().map_or(Ok(()), super::client::poll_render_device))])))
             }
         }
     }
@@ -2752,9 +2752,13 @@ impl FrontendScene {
         queue.on_submitted_work_done(move || { let _ = sent.send(()); });
         let idle = super::client::finish_render_device(&device);
         // Another thread's poll can take this closure and run it after the wait above returns.
-        let batch = received.recv_timeout(crate::host_jobs::RETIRE_CALLBACK_SETTLE)
-            .map_err(|e| format!("Stage queue completion missing after wait: {e}"));
-        let result=super::scene_workers::outcomes([previous, identity, registry, source, stage_route, shut, fx, jobs, hair, idle, batch, scope.as_ref().map_or(Ok(()), |s| s._host.uploads_after_poll())]);
+        use crate::host_jobs::upload_epoch::{RETIRE_LIMIT, poll_until};
+        let batch = poll_until("the Stage queue completion", RETIRE_LIMIT, |step| match received.recv_timeout(step) {
+            Ok(()) => Ok(true),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => super::client::poll_render_device(&device).map(|()| false),
+            Err(e) => Err(format!("Stage queue completion dropped without a run: {e}")),
+        });
+        let result=super::scene_workers::outcomes([previous, identity, registry, source, stage_route, shut, fx, jobs, hair, idle, batch, scope.as_ref().map_or(Ok(()), |s| s._host.uploads_after_poll(|| super::client::poll_render_device(&device)))]);
         drop(scope);
         match app {Some(a)=>a.finish(result),None=>result}
     }

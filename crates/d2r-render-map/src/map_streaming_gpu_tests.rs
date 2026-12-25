@@ -29,7 +29,7 @@ fn an_upload_cut_off_by_its_closing_world_is_no_failure() {
         if close { host.scope().seal(); }
         record_upload_error(&owner, &AtomicUsize::new(clients), source_live, || "upload window 7: source ticket".into());
         host.scope().seal();
-        host.scope().uploads_after_poll()
+        host.scope().uploads_after_poll(|| Ok(()))
     };
     assert!(end(false, 1, true).unwrap_err().contains("upload window 7"), "a real error stays fatal");
     assert_eq!(end(true, 1, true), Ok(()), "the world is closing");

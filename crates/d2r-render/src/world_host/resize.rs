@@ -354,7 +354,15 @@ impl Scene {
         };
         let _hold = crate::world_host::scene::WatchdogHold::new("live resize surface reconfiguration");
         let device = &self.dev.device;
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(Duration::from_secs(2)) })?;
+        match device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(Duration::from_secs(2)) }) {
+            Ok(_) => {}
+            // A busy card: the resize stays wanted and the next frame asks again.
+            Err(wgpu::PollError::Timeout) => {
+                eprintln!("live resize: the graphics card is still busy after 2 s; trying again with the next frame");
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        }
         let frame = self.grass_dom.as_ref().and_then(|domain| domain.frame_grass());
         let (bindings, host) = with_resize_error_scopes(device, "live resize grass bind preparation", || {
             let (Some(domain), Some(targets)) = (&self.grass_dom, &ready.grass) else {

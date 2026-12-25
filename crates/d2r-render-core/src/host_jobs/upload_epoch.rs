@@ -3,9 +3,35 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// How long a checked boundary waits, after its own device poll, for receipts that another thread's poll
-/// already took from the device but has not run yet. A receipt still open after this is reported.
-pub const CALLBACK_SETTLE: Duration = Duration::from_secs(2);
+/// How long a retirement keeps polling a device that still answers before it gives up. A slow card is not a fault.
+pub const RETIRE_LIMIT: Duration = Duration::from_secs(60);
+const NOTE_AFTER: Duration = Duration::from_secs(2);
+const NOTE_EVERY: Duration = Duration::from_secs(5);
+/// One wait between two device polls.
+const STEP: Duration = Duration::from_millis(20);
+
+/// Calls `step` (which waits at most the given time and polls the device) until it returns `Ok(true)`. A line after
+/// 2 s and then every 5 s; `Err` on the step's own error (a lost device) or after `limit`.
+pub fn poll_until(what: &str, limit: Duration, mut step: impl FnMut(Duration) -> Result<bool, String>) -> Result<(), String> {
+    let start = Instant::now();
+    let mut note = NOTE_AFTER;
+    loop {
+        if step(STEP)? {
+            if start.elapsed() >= NOTE_AFTER {
+                eprintln!("renderer retirement: {what} finished after {:.1} s", start.elapsed().as_secs_f64());
+            }
+            return Ok(());
+        }
+        let waited = start.elapsed();
+        if waited >= limit {
+            return Err(format!("{what} not finished after {} ms; the device reported no error", waited.as_millis()));
+        }
+        if waited >= note {
+            eprintln!("renderer retirement: still waiting for {what} after {:.0} s; the device reported no error", waited.as_secs_f64());
+            note = waited + NOTE_EVERY;
+        }
+    }
+}
 
 type Health = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
@@ -14,6 +40,8 @@ struct State {
     sealed: bool,
     calls: usize,
     callbacks: usize,
+    /// Receipts whose closure was dropped without a run: nothing can complete them.
+    dropped: usize,
     failures: BTreeSet<String>,
     health: Vec<Health>,
 }
@@ -34,22 +62,28 @@ impl Epoch {
         let s = self.lock();
         drop(self.idle.wait_while(s, |s| s.calls != 0).unwrap_or_else(|e| e.into_inner()));
     }
-    pub(super) fn after_poll(&self) -> Result<(), String> {
-        self.after_poll_within(CALLBACK_SETTLE)
-    }
     // wgpu hands a finished submission's closures to whichever thread polls first and runs them after that
     // poll has released the device. When a concurrent poller (the store worker, a frame loop) takes a receipt,
-    // this thread's waiting poll can return before the receipt runs, so the count is read after a bounded wait.
-    fn after_poll_within(&self, limit: Duration) -> Result<(), String> {
+    // this thread's waiting poll can return before the receipt runs, so it waits and goes on polling.
+    pub(super) fn after_poll(&self, limit: Duration, poll: impl Fn() -> Result<(), String>) -> Result<(), String> {
         let start = Instant::now();
         let s = self.lock();
         let open = s.callbacks;
-        let mut s = if open != 0 && s.sealed && s.calls == 0 {
-            self.idle.wait_timeout_while(s, limit, |s| s.callbacks != 0).unwrap_or_else(|e| e.into_inner()).0
+        let wait = open != 0 && s.sealed && s.calls == 0;
+        drop(s);
+        let waited = if wait {
+            poll_until(&format!("{open} outgoing upload callbacks"), limit, |step| {
+                let s = self.lock();
+                let s = self.idle.wait_timeout_while(s, step, |s| s.callbacks != s.dropped).unwrap_or_else(|e| e.into_inner()).0;
+                if s.callbacks == s.dropped { return Ok(true); }
+                drop(s);
+                poll().map(|()| false)
+            })
         } else {
-            s
+            Ok(())
         };
-        if open != 0 && s.callbacks == 0 {
+        let mut s = self.lock();
+        if wait && s.callbacks == 0 {
             eprintln!("upload epoch: {open} outgoing upload callbacks confirmed {} ms after device poll (run by another poller)",
                 start.elapsed().as_millis());
         }
@@ -58,7 +92,12 @@ impl Epoch {
         }
         if s.callbacks != 0 {
             let missing = s.callbacks;
-            s.failures.insert(format!("{missing} outgoing upload callbacks unconfirmed {} ms after device poll",
+            let cause = match (&waited, s.dropped) {
+                (_, dropped @ 1..) => format!(" ({dropped} dropped without a run)"),
+                (Err(e), _) => format!(" ({e})"),
+                _ => String::new(),
+            };
+            s.failures.insert(format!("{missing} outgoing upload callbacks unconfirmed {} ms after device poll{cause}",
                 start.elapsed().as_millis()));
         }
         let checks = s.health.clone();
@@ -155,11 +194,20 @@ impl Drop for Call<'_> {
 // or unwinding a submit leaves an outstanding receipt visible at the checked boundary.
 pub struct Callback(Owner);
 impl Callback {
-    pub fn complete(self) {
-        if let Some(e) = &self.0.0 {
+    pub fn complete(mut self) {
+        if let Some(e) = self.0.0.take() {
             let mut s = e.lock();
             s.callbacks -= 1;
-            if s.callbacks == 0 { e.idle.notify_all(); }
+            if s.callbacks == s.dropped { e.idle.notify_all(); }
+        }
+    }
+}
+impl Drop for Callback {
+    fn drop(&mut self) {
+        if let Some(e) = self.0.0.take() {
+            let mut s = e.lock();
+            s.dropped += 1;
+            if s.callbacks == s.dropped { e.idle.notify_all(); }
         }
     }
 }

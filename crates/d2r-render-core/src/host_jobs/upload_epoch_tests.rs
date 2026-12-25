@@ -3,6 +3,7 @@
 //! receipt it waits for has not run yet.
 use super::*;
 use std::sync::Barrier;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 type Closure = Box<dyn FnOnce() + Send>;
 
@@ -57,7 +58,7 @@ fn receipt_run_by_a_concurrent_poller_after_the_wait_is_confirmed() {
     device.poll();
     assert_eq!(epoch.lock().callbacks, 1, "the model must reproduce the open receipt after the retiring poll");
     checked.wait();
-    assert_eq!(epoch.after_poll_within(Duration::from_secs(5)), Ok(()));
+    assert_eq!(epoch.after_poll(Duration::from_secs(5), || Ok(())), Ok(()));
     other.join().unwrap();
 }
 
@@ -70,13 +71,13 @@ fn the_former_immediate_check_reports_the_same_order_as_a_fault() {
     epoch.wait_for_calls();
     let closures = device.take();
     device.poll();
-    let error = epoch.after_poll_within(Duration::ZERO).unwrap_err();
+    let error = epoch.after_poll(Duration::ZERO, || Ok(())).unwrap_err();
     assert!(error.starts_with("1 outgoing upload callbacks unconfirmed"), "{error}");
     for closure in closures { closure(); }
 }
 
 #[test]
-fn a_dropped_receipt_is_still_reported_after_the_bound() {
+fn a_dropped_receipt_is_reported_at_once_with_its_cause() {
     let (epoch, owner) = owner();
     let device = Finished::default();
     submit(&owner, &device);
@@ -84,9 +85,52 @@ fn a_dropped_receipt_is_still_reported_after_the_bound() {
     epoch.wait_for_calls();
     drop(device.take());
     let start = Instant::now();
-    let error = epoch.after_poll_within(Duration::from_millis(100)).unwrap_err();
-    assert!(start.elapsed() >= Duration::from_millis(100));
-    assert!(error.starts_with("1 outgoing upload callbacks unconfirmed"), "{error}");
+    let error = epoch.after_poll(Duration::from_secs(5), || Ok(())).unwrap_err();
+    assert!(start.elapsed() < Duration::from_secs(1), "nothing can complete it, so there is nothing to wait for");
+    assert!(error.starts_with("1 outgoing upload callbacks unconfirmed") && error.contains("1 dropped without a run"), "{error}");
+}
+
+#[test]
+fn a_slow_card_finishing_after_the_former_two_seconds_is_no_fault() {
+    let (epoch, owner) = owner();
+    let device = Finished::default();
+    submit(&owner, &device);
+    epoch.seal();
+    epoch.wait_for_calls();
+    // The card finishes after 2.3 s and only this thread polls: without its polls the receipt never runs.
+    let (start, polls) = (Instant::now(), AtomicUsize::new(0));
+    let poll = || {
+        polls.fetch_add(1, Ordering::Relaxed);
+        if start.elapsed() >= Duration::from_millis(2300) { device.poll(); }
+        Ok(())
+    };
+    assert_eq!(epoch.after_poll(RETIRE_LIMIT, poll), Ok(()));
+    assert!(start.elapsed() >= Duration::from_millis(2300) && polls.load(Ordering::Relaxed) > 10);
+}
+
+#[test]
+fn a_card_that_never_finishes_is_given_up_at_the_limit() {
+    let (epoch, owner) = owner();
+    let device = Finished::default();
+    submit(&owner, &device);
+    epoch.seal();
+    epoch.wait_for_calls();
+    let error = epoch.after_poll(Duration::from_millis(100), || Ok(())).unwrap_err();
+    assert!(error.contains("not finished after") && error.contains("the device reported no error"), "{error}");
+    assert!(RETIRE_LIMIT >= Duration::from_secs(30));
+}
+
+#[test]
+fn a_lost_device_ends_the_wait_at_once() {
+    let (epoch, owner) = owner();
+    let device = Finished::default();
+    submit(&owner, &device);
+    epoch.seal();
+    epoch.wait_for_calls();
+    let start = Instant::now();
+    let error = epoch.after_poll(RETIRE_LIMIT, || Err("device lost".into())).unwrap_err();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(error.contains("device lost"), "{error}");
 }
 
 #[test]
@@ -98,7 +142,7 @@ fn receipts_run_by_the_retiring_poll_need_no_wait() {
     epoch.wait_for_calls();
     device.poll();
     let start = Instant::now();
-    assert_eq!(epoch.after_poll_within(Duration::from_secs(5)), Ok(()));
+    assert_eq!(epoch.after_poll(Duration::from_secs(5), || Ok(())), Ok(()));
     assert!(start.elapsed() < Duration::from_secs(1));
 }
 
@@ -108,7 +152,7 @@ fn an_unsealed_epoch_is_reported_without_waiting_for_its_receipts() {
     let device = Finished::default();
     submit(&owner, &device);
     let start = Instant::now();
-    let error = epoch.after_poll_within(Duration::from_secs(5)).unwrap_err();
+    let error = epoch.after_poll(Duration::from_secs(5), || Ok(())).unwrap_err();
     assert!(start.elapsed() < Duration::from_secs(1));
     assert!(error.contains("upload admission still active") && error.contains("1 outgoing upload callbacks"), "{error}");
     device.poll();
@@ -123,5 +167,5 @@ fn a_failed_health_check_is_still_reported_after_settled_receipts() {
     epoch.seal();
     epoch.wait_for_calls();
     device.poll();
-    assert_eq!(epoch.after_poll_within(Duration::from_secs(5)), Err("store poll failed".into()));
+    assert_eq!(epoch.after_poll(Duration::from_secs(5), || Ok(())), Err("store poll failed".into()));
 }

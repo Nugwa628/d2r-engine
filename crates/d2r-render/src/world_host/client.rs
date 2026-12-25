@@ -656,7 +656,7 @@ impl WorldScene {
             let hair = release_world_caches();
             let plan = generated::close_plan();
             let idle = acquired.as_ref().map_or(Ok(()), finish_render_device);
-            super::scene_workers::failed(error, super::scene_workers::outcomes([jobs, hair, plan, idle, owner.uploads_after_poll()]))
+            super::scene_workers::failed(error, super::scene_workers::outcomes([jobs, hair, plan, idle, owner.uploads_after_poll(|| acquired.as_ref().map_or(Ok(()), poll_render_device))]))
         })?;
         world.entry = entry;
         world.host_scope = Some(owner);
@@ -1172,7 +1172,7 @@ impl WorldScene {
         let hair = release_world_caches();
         let forgot = generated::close_plan();
         let idle = finish_render_device(&device);
-        let result=super::scene_workers::outcomes([shut, workers, jobs, hair, forgot, idle, owner.as_ref().map_or(Ok(()), |g| g.uploads_after_poll())]);
+        let result=super::scene_workers::outcomes([shut, workers, jobs, hair, forgot, idle, owner.as_ref().map_or(Ok(()), |g| g.uploads_after_poll(|| poll_render_device(&device)))]);
         match app {Some(a)=>a.finish(result),None=>result}
     }
 }
@@ -1283,9 +1283,20 @@ fn release_world_caches() -> Result<(), String> {
     hair
 }
 
+/// Waits for all submitted work. A slow card gets [`RETIRE_LIMIT`](crate::host_jobs::upload_epoch::RETIRE_LIMIT) with log lines.
 pub(super) fn finish_render_device(device: &wgpu::Device) -> Result<(), String> {
-    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(30)) })
-        .map(|_| ()).map_err(|e| format!("renderer retirement device poll: {e:?}"))
+    use crate::host_jobs::upload_epoch::{RETIRE_LIMIT, poll_until};
+    poll_until("the graphics card's submitted work", RETIRE_LIMIT, |step| {
+        match device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(step) }) {
+            Ok(_) => Ok(true),
+            Err(wgpu::PollError::Timeout) => Ok(false),
+            Err(e) => Err(format!("{e:?}")),
+        }
+    }).map_err(|e| format!("renderer retirement device poll: {e}"))
+}
+
+pub(super) fn poll_render_device(device: &wgpu::Device) -> Result<(), String> {
+    device.poll(wgpu::PollType::Poll).map(|_| ()).map_err(|e| format!("renderer retirement device poll: {e:?}"))
 }
 
 pub(super) fn release_device_caches() -> Result<(), String> {

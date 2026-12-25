@@ -8192,21 +8192,15 @@ impl Scene {
     }
 
     fn drain_checked(&mut self) -> Result<(), String> {
-        let mut polled = Ok(());
-        let t0 = Instant::now();
-        while !self.coverages.iter().all(|c| c.0.completed() && c.1.completed()) && t0.elapsed() < Duration::from_secs(10) {
-            if let Err(e) = self.dev.device.poll(wgpu::PollType::Poll) {
-                polled = Err(format!("coverage poll: {e:?}"));
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        use crate::host_jobs::upload_epoch::{RETIRE_LIMIT, poll_until};
         // The render device finishes its submitted work before the scene is dropped
         // (bounded wait; a device that does not finish is reported, never killed).
-        let idle = self.dev.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(Duration::from_secs(30)) })
-            .map(|_| ()).map_err(|e| format!("render device final coverage poll: {e:?}"));
-        let covered = self.coverages.iter().all(|c| c.0.completed() && c.1.completed());
-        super::scene_workers::outcomes([polled, idle, covered.then_some(()).ok_or_else(|| "coverage callbacks incomplete".into())])
+        super::client::finish_render_device(&self.dev.device)?;
+        poll_until("the frame completion callbacks", RETIRE_LIMIT, |step| {
+            if self.coverages.iter().all(|c| c.0.completed() && c.1.completed()) { return Ok(true); }
+            std::thread::sleep(step.min(Duration::from_millis(1)));
+            super::client::poll_render_device(&self.dev.device).map(|()| false)
+        })
     }
 }
 
