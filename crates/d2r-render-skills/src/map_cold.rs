@@ -144,6 +144,29 @@ pub fn transform_block(transforms_json: &[u8], colorshift: u32) -> Result<(Vec<u
     Ok((out, row["name"].as_str().unwrap_or("").to_string()))
 }
 
+/// Softens high-luminance state shifts whose aggressive gamma (`w < 0.6`) flattens dark albedo into neon green.
+pub fn tune_state_transform(block: &mut [u8]) {
+    if block.len() != BLOCK_BYTES {
+        return;
+    }
+    let f = |at: usize| f32::from_le_bytes(block[at..at + 4].try_into().unwrap());
+    let adj_w = f(12);
+    let (tr, tg, tb, tw) = (f(80), f(84), f(88), f(92));
+    let tint_lum = 0.2126 * tr + 0.7152 * tg + 0.0722 * tb;
+    if adj_w < 0.6 && tw > 0.5 && tint_lum > 0.35 {
+        block[8..12].copy_from_slice(&(-0.15f32).to_le_bytes());
+        block[12..16].copy_from_slice(&0.85f32.to_le_bytes());
+        block[92..96].copy_from_slice(&0.80f32.to_le_bytes());
+    }
+}
+
+/// Packed state colour transform block tuned for whole-unit `mask_floor = 1.0` rendering.
+pub fn state_transform_block(transforms_json: &[u8], colorshift: u32) -> Result<(Vec<u8>, String), String> {
+    let (mut block, name) = transform_block(transforms_json, colorshift)?;
+    tune_state_transform(&mut block);
+    Ok((block, name))
+}
+
 /// Whether a colour shift above 128 (states.txt `bind_demon`, `bind_demon_underling` and the Warlock demon
 /// states, 130) draws the monster's own variant entry. Off: `D2R_COLOR_SHIFT_CUSTOM=0` (no tint above 128).
 pub fn custom_shift_on() -> bool {
@@ -443,7 +466,7 @@ mod gpu {
                 return s;
             }
             let block_facts = |transforms: &[u8], state: &str, (pri, shift): (i32, u32)| -> std::result::Result<(Vec<u8>, Value), String> {
-                let (block, name) = transform_block(transforms, shift)?;
+                let (block, name) = state_transform_block(transforms, shift)?;
                 let t = composed(&block)?;
                 let f: Vec<f32> = block.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
                 Ok((t, json!({"state": state, "colorpri": pri, "colorshift": shift, "transformIndex": shift - 1, "transform": name, "colorAdjustment": &f[0..4], "colorTint": &f[20..24]})))
@@ -501,7 +524,7 @@ mod gpu {
                     if !loaded_shifts.insert(shift) {
                         continue;
                     }
-                    if let Ok((block, _)) = transform_block(&transforms, shift)
+                    if let Ok((block, _)) = state_transform_block(&transforms, shift)
                         && let Ok(composed) = composed(&block)
                     {
                         out.push((shift, composed));
@@ -945,6 +968,53 @@ mod tests {
         let f: Vec<f32> = block.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         eprintln!("poison transform index 103 {name}: colorAdjustment {:?} colorTint {:?}", &f[0..4], &f[20..24]);
         assert_ne!(transform_block(&rd(TRANSFORMS_JSON), 108).unwrap().0, block, "poison and cold differ");
+    }
+
+    #[test]
+    fn state_transform_block_softens_poison_without_changing_cold_or_red() {
+        let mut list = vec![];
+        let v4 = |x: f32, y: f32, z: f32, w: f32| json!({"x": x, "y": y, "z": z, "w": w});
+        for i in 0..128 {
+            let mut r = json!({"name": format!("T{i}")});
+            for f in TRANSFORM_FIELDS {
+                r[f] = v4(0., 0., 0., 0.);
+            }
+            if i == 72 {
+                r["name"] = json!("ColorTransform_072");
+                r["colorAdjustment"] = v4(0., -1., -0.64, 1.0);
+                r["colorTint"] = v4(0., 0., 0., 0.1137255);
+            } else if i == 99 {
+                r["name"] = json!("ColorTransform_099");
+                r["colorAdjustment"] = v4(0., 1., 0., 0.62);
+                r["colorTint"] = v4(1., 0., 0., 1.0);
+            } else if i == 103 {
+                r["name"] = json!("ColorTransform_Poison");
+                r["colorAdjustment"] = v4(0., -0.5, -0.25, 0.3);
+                r["colorTint"] = v4(0.07450981, 0.9294118, 0., 1.0);
+            } else if i == 107 {
+                r["name"] = json!("ColorTransform_ColdFrozen");
+                r["colorAdjustment"] = v4(0., -1., 0.03, 0.3);
+                r["colorTint"] = v4(0., 0.03137255, 1., 1.0);
+            }
+            list.push(r);
+        }
+        let tj = serde_json::to_vec(&json!({"transforms": list})).unwrap();
+
+        let (raw_p, _) = transform_block(&tj, 104).unwrap();
+        let (tuned_p, name) = state_transform_block(&tj, 104).unwrap();
+        assert_eq!(name, "ColorTransform_Poison");
+        assert_ne!(raw_p, tuned_p);
+        let fp: Vec<f32> = tuned_p.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(&fp[0..4], &[0., -0.5, -0.15, 0.85]);
+        assert_eq!(&fp[20..24], &[0.07450981, 0.9294118, 0., 0.80]);
+
+        for unchanged in [73u32, 100, 108] {
+            assert_eq!(
+                state_transform_block(&tj, unchanged).unwrap().0,
+                transform_block(&tj, unchanged).unwrap().0,
+                "shift {unchanged} stays unchanged",
+            );
+        }
     }
 
     #[test]

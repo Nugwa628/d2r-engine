@@ -298,7 +298,7 @@ mod gpu {
             ) else {
                 continue;
             };
-            let Ok((block, _)) = crate::map_cold::transform_block(&transforms_bytes, shift) else { continue };
+            let Ok((block, _)) = crate::map_cold::state_transform_block(&transforms_bytes, shift) else { continue };
             let Ok(composed) = crate::map_cold::composed(&block) else { continue };
             let mut cb2 = vec![0u8; 0x150];
             cb2[..COLOUR_ROWS_BYTES].copy_from_slice(&composed[..COLOUR_ROWS_BYTES]);
@@ -613,7 +613,7 @@ mod gpu {
                 return None;
             }
             self.state_cb2.entry(shift).or_insert_with(|| {
-                let r = crate::map_cold::transform_block(transforms, shift)
+                let r = crate::map_cold::state_transform_block(transforms, shift)
                     .and_then(|(b, _)| crate::map_cold::composed(&b))
                     .map(|composed| {
                         let mut cb2 = vec![0u8; 0x150];
