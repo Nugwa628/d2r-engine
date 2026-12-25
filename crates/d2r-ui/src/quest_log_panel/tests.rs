@@ -378,3 +378,41 @@ fn installed_tal_rasha_symbol_hides_during_quest_speech_replay_and_classic_hides
     assert_eq!(count_symbol(false, &mut fonts, &mut state, &mut panel), 1);
     assert_eq!(count_symbol(true, &mut fonts, &mut state, &mut panel), 0);
 }
+
+#[test]
+fn classic_4x3_and_widescreen_place_quest_log_inside_left_border_opening() {
+    use crate::assets::UiMode;
+    use crate::text::Fonts;
+    use crate::ui::{Input, UiState};
+
+    let (assets, reader) = installed();
+    let layout = QuestLogLayout::load(&assets, Variant::Expansion).unwrap();
+    let names = QuestNames::load(|p| reader.read(p), DEFAULT_LANGUAGE).unwrap();
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let mut state = UiState::default();
+    let input = Input::default();
+
+    let mode_4x3 = UiMode::classic(Rect::new(240.0, 0.0, 1440.0, 1080.0), [800.0, 600.0]);
+    let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080).with_mode(mode_4x3);
+    let bounds = QuestLogPanel::bounds(&ui, &layout);
+    assert!((bounds.x - 384.0).abs() < 0.5 && (bounds.right() - 960.0).abs() < 0.5, "4:3 horizontal bounds: {bounds:?}");
+    assert!((bounds.y - 108.0).abs() < 0.5 && (bounds.bottom() - 885.6).abs() < 0.5, "4:3 vertical bounds: {bounds:?}");
+
+    let (origin, scale) = QuestLogPanel::placement(&ui, &layout);
+    assert!(origin[0] >= bounds.x - 0.5 && origin[1] >= bounds.y - 0.5, "origin inside opening: {origin:?} vs {bounds:?}");
+    assert!(origin[0] + layout.click_catcher.w * scale <= bounds.right() + 0.5);
+    assert!(origin[1] + layout.click_catcher.h * scale <= bounds.bottom() + 0.5);
+
+    let mut panel = QuestLogPanel::default();
+    panel.set_open(true);
+    let _ = panel.draw(&mut ui, &layout, &names, &QuestLogView::default());
+    assert_eq!(ui.mode, mode_4x3, "draw restores Classic mode");
+    let min_x = ui.list.quads.iter().map(|q| q.dst[0]).fold(f32::INFINITY, f32::min);
+    let max_x = ui.list.quads.iter().map(|q| q.dst[0] + q.dst[2]).fold(f32::NEG_INFINITY, f32::max);
+    assert!(min_x >= 383.5 && max_x <= 960.5, "no hinge or quad spills past 4:3 left opening: [{min_x}, {max_x}]");
+
+    let mode_ws = UiMode::classic(Rect::new(0.0, 0.0, 1920.0, 1080.0), [1066.0, 600.0]);
+    let ui_ws = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080).with_mode(mode_ws);
+    let bounds_ws = QuestLogPanel::bounds(&ui_ws, &layout);
+    assert!((bounds_ws.x - 144.0).abs() < 0.5 && (bounds_ws.right() - 720.0).abs() < 0.5, "widescreen left opening: {bounds_ws:?}");
+}

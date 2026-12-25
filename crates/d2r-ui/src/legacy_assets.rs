@@ -611,10 +611,10 @@ impl LegacyUiSpace {
         [self.viewport.dst_size.0 as f32, self.viewport.dst_size.1 as f32]
     }
 
-    /// Returns `true` when running at `640x480` classic resolution instead of `800x600`.
+    /// Returns `true` when running at `640x480` (or widescreen `853x480`) classic resolution instead of `800x600`.
     #[inline]
     pub fn is_640(&self) -> bool {
-        self.viewport.src_size.0 <= 640
+        self.viewport.src_size.1 <= 480
     }
 
     /// Output swapchain rectangle covering the active classic viewport (`[0..src_w, 0..src_h]`).

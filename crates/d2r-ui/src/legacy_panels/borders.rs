@@ -58,20 +58,19 @@ pub enum PanelSide {
 #[inline]
 pub fn panel_rect(space: &LegacyUiSpace, side: PanelSide) -> LegacyUiRect {
     let [cw, ch] = space.src_size();
-    let (x, y) = if cw <= 640.0 {
+    let (x, y) = if space.is_640() {
         let x = match side {
             PanelSide::Left => 0.0,
             PanelSide::Right => (cw - PANEL_W).max(0.0),
         };
         (x, 0.0)
     } else {
-        let cx = cw * 0.5;
-        let cy = ch * 0.5;
+        let half_base = CLASSIC_W * 0.5;
         let x = match side {
-            PanelSide::Left => cx - PANEL_W,
-            PanelSide::Right => cx,
+            PanelSide::Left => (half_base - PANEL_W).min((cw - PANEL_W).max(0.0)),
+            PanelSide::Right => (cw - half_base).max(half_base),
         };
-        (x, cy - 240.0)
+        (x, ch * 0.5 - 240.0)
     };
     LegacyUiRect::new(x, y, PANEL_W, PANEL_H)
 }
@@ -82,17 +81,21 @@ pub fn panel_rect(space: &LegacyUiSpace, side: PanelSide) -> LegacyUiRect {
 #[inline]
 pub fn side_frame_rect(space: &LegacyUiSpace, side: PanelSide) -> LegacyUiRect {
     let [cw, ch] = space.src_size();
-    let hud_top = if cw <= 640.0 {
+    let hud_top = if space.is_640() {
         (ch - 55.0).max(PANEL_H)
     } else {
         HUD_BAR_TOP_Y.min(ch)
     };
-    let half_w = cw * 0.5;
+    let frame_w = if space.is_640() {
+        PANEL_W.min(cw)
+    } else {
+        (CLASSIC_W * 0.5).min(cw * 0.5)
+    };
     let x = match side {
         PanelSide::Left => 0.0,
-        PanelSide::Right => half_w,
+        PanelSide::Right => (cw - frame_w).max(0.0),
     };
-    LegacyUiRect::new(x, 0.0, half_w, hud_top)
+    LegacyUiRect::new(x, 0.0, frame_w, hud_top)
 }
 
 /// Translates a panel-local `(x, y, w, h)` rect into classic canvas coordinates.
@@ -164,17 +167,18 @@ pub fn draw_border_frame(
     }
 
     if right_open {
+        let dx = (space.src_size()[0] - CLASSIC_W).max(0.0);
         if let Some(ref sp) = sprite {
-            draw_sprite_frame(list, space, sp, 5, [400.0, 0.0], white);
-            draw_sprite_frame(list, space, sp, 6, [544.0, 0.0], white);
-            draw_sprite_frame(list, space, sp, 7, [713.0, 256.0], white);
-            draw_sprite_frame(list, space, sp, 8, [400.0, 487.0], white);
-            draw_sprite_frame(list, space, sp, 9, [655.0, 487.0], white);
+            draw_sprite_frame(list, space, sp, 5, [400.0 + dx, 0.0], white);
+            draw_sprite_frame(list, space, sp, 6, [544.0 + dx, 0.0], white);
+            draw_sprite_frame(list, space, sp, 7, [713.0 + dx, 256.0], white);
+            draw_sprite_frame(list, space, sp, 8, [400.0 + dx, 487.0], white);
+            draw_sprite_frame(list, space, sp, 9, [655.0 + dx, 487.0], white);
         } else {
             let stone = [0.16, 0.14, 0.12, 0.96];
-            draw_solid_rect(list, space, LegacyUiRect::new(400.0, 0.0, 400.0, 60.0), stone);
-            draw_solid_rect(list, space, LegacyUiRect::new(720.0, 60.0, 80.0, 432.0), stone);
-            draw_solid_rect(list, space, LegacyUiRect::new(400.0, 492.0, 400.0, 53.0), stone);
+            draw_solid_rect(list, space, LegacyUiRect::new(400.0 + dx, 0.0, 400.0, 60.0), stone);
+            draw_solid_rect(list, space, LegacyUiRect::new(720.0 + dx, 60.0, 80.0, 432.0), stone);
+            draw_solid_rect(list, space, LegacyUiRect::new(400.0 + dx, 492.0, 400.0, 53.0), stone);
         }
         catchers.push(space.rect_to_screen(side_frame_rect(space, PanelSide::Right)));
     }

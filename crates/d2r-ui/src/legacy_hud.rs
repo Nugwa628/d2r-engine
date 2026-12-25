@@ -424,27 +424,30 @@ impl LegacyHudLayout {
     pub fn compute(space: &LegacyUiSpace, input: &LegacyHudInput<'_>) -> Self {
         let [src_w, src_h] = space.src_size();
         let is_640 = space.is_640();
+        let base_w: f32 = if is_640 { 640.0 } else { 800.0 };
+        let bar_w = base_w.min(src_w);
+        let bar_x = ((src_w - bar_w) * 0.5).max(0.0);
         let panel_y = src_h - HUD_HEIGHT;
-        let panel = LegacyUiRect::new(0.0, panel_y, src_w, HUD_HEIGHT);
+        let panel = LegacyUiRect::new(bar_x, panel_y, bar_w, HUD_HEIGHT);
         let bottom_bar_cover =
-            LegacyUiRect::new(0.0, panel_y + HUD_BAR_TOP_OFFSET, src_w, HUD_HEIGHT - HUD_BAR_TOP_OFFSET);
+            LegacyUiRect::new(bar_x, panel_y + HUD_BAR_TOP_OFFSET, bar_w, HUD_HEIGHT - HUD_BAR_TOP_OFFSET);
 
         let bg_tiles: Vec<(usize, [f32; 2])> = if is_640 {
             BG_640_OFFSETS
                 .iter()
                 .enumerate()
-                .map(|(i, &x)| (i, [x, src_h]))
+                .map(|(i, &x)| (i, [bar_x + x, src_h]))
                 .collect()
         } else {
             BG_800_OFFSETS
                 .iter()
                 .enumerate()
-                .map(|(i, &x)| (i, [x, src_h]))
+                .map(|(i, &x)| (i, [bar_x + x, src_h]))
                 .collect()
         };
 
-        // Left section (width 165, anchored at x = 0)
-        let left_x = 0.0;
+        // Left section (width 165, anchored to left edge of centered HUD bar)
+        let left_x = bar_x;
         let life_globe = LegacyUiRect::new(left_x + 29.0, panel_y + 11.0, GLOBE_SIZE, GLOBE_SIZE);
         let life_overlay_pos = [life_globe.x - 1.0, life_globe.y];
         let life_value_pos = [life_globe.x + 36.0, life_globe.y - 2.0];
@@ -455,8 +458,8 @@ impl LegacyHudLayout {
             SKILL_BUTTON_SIZE,
         );
 
-        // Right section (width 165, anchored at right edge)
-        let right_x = src_w - SIDE_SECTION_W;
+        // Right section (width 165, anchored to right edge of centered HUD bar)
+        let right_x = bar_x + bar_w - SIDE_SECTION_W;
         let mana_globe = LegacyUiRect::new(right_x + 54.0, panel_y + 11.0, GLOBE_SIZE, GLOBE_SIZE);
         let mana_overlay_pos = [mana_globe.x + 1.0, mana_globe.y - 4.0];
         let mana_value_pos = [mana_globe.x + 31.0, mana_globe.y - 2.0];
@@ -467,8 +470,8 @@ impl LegacyHudLayout {
             SKILL_BUTTON_SIZE,
         );
 
-        // Middle section (width 310, horizontally centered)
-        let mid_x = (src_w - MIDDLE_SECTION_W) * 0.5;
+        // Middle section (width 310, horizontally centered inside the HUD bar)
+        let mid_x = bar_x + (bar_w - MIDDLE_SECTION_W) * 0.5;
         let exp_bar = LegacyUiRect::new(mid_x + 11.0, panel_y + 65.0, 119.0, 2.0);
         let exp_hit = LegacyUiRect::new(exp_bar.x - 2.0, exp_bar.y - 4.0, exp_bar.w + 4.0, exp_bar.h + 6.0);
         let run_button = LegacyUiRect::new(mid_x + 10.0, panel_y + 74.0, 16.0, 20.0);
@@ -500,9 +503,9 @@ impl LegacyHudLayout {
         // Level-up StatUp, SkillUp, QuestAlert buttons (`level.dc6` 30x30)
         let stat_up = (input.stat_points > 0).then(|| {
             let (mut x, y) = if is_640 {
-                (43.0, panel_y - 40.0)
+                (bar_x + 43.0, panel_y - 40.0)
             } else {
-                (206.0, panel_y + 66.0)
+                (bar_x + 206.0, panel_y + 66.0)
             };
             if input.left_panel_open {
                 x += 320.0;
@@ -511,9 +514,9 @@ impl LegacyHudLayout {
         });
         let skill_up = (input.skill_points > 0).then(|| {
             let (mut x, y) = if is_640 {
-                (570.0, panel_y - 40.0)
+                (bar_x + 570.0, panel_y - 40.0)
             } else {
-                (563.0, panel_y + 66.0)
+                (bar_x + 563.0, panel_y + 66.0)
             };
             if input.right_panel_open {
                 x -= 320.0;
@@ -521,7 +524,7 @@ impl LegacyHudLayout {
             LegacyUiRect::new(x, y, 30.0, 30.0)
         });
         let quest_alert = input.new_quest.then(|| {
-            let mut x = 43.0;
+            let mut x = bar_x + 43.0;
             let y = if is_640 {
                 panel_y - 95.0
             } else {
@@ -574,7 +577,7 @@ impl LegacyHudLayout {
 
         // Classic Skill Speedbar / Skill Select flyout (`skillselect.json`)
         let skill_select_tiles = match input.skill_select_open {
-            Some(side) => place_skill_select_tiles(side, input.skill_select_choices, src_w, src_h),
+            Some(side) => place_skill_select_tiles_in(side, input.skill_select_choices, bar_x, bar_w, src_h),
             None => Vec::new(),
         };
 
@@ -814,6 +817,16 @@ pub fn place_skill_select_tiles(
     src_w: f32,
     src_h: f32,
 ) -> Vec<LegacySkillTilePlacement> {
+    place_skill_select_tiles_in(side, choices, 0.0, src_w, src_h)
+}
+
+fn place_skill_select_tiles_in(
+    side: Side,
+    choices: &[LegacySkillChoice<'_>],
+    bar_x: f32,
+    bar_w: f32,
+    src_h: f32,
+) -> Vec<LegacySkillTilePlacement> {
     let mut rows: Vec<Vec<usize>> = vec![Vec::new(); SKILL_SELECT_GROUPS.len()];
     for (idx, c) in choices.iter().enumerate() {
         if let Some(group) = SKILL_SELECT_GROUPS
@@ -831,7 +844,7 @@ pub fn place_skill_select_tiles(
 
     let bottom_y = src_h + SKILL_SELECT_Y_OFFSET;
     let tile = SKILL_BUTTON_SIZE;
-    let margin = SKILL_SELECT_MARGIN_X.min((src_w - tile).max(0.0));
+    let margin = SKILL_SELECT_MARGIN_X.min((bar_w - tile).max(0.0));
     let n_rows = rows.len();
     let mut out = Vec::new();
 
@@ -841,18 +854,18 @@ pub fn place_skill_select_tiles(
         for (c_idx, &choice_idx) in row.iter().enumerate() {
             let x = match side {
                 Side::Left => {
-                    let start_x = if margin + row_w <= src_w {
-                        margin
+                    let start_x = if margin + row_w <= bar_w {
+                        bar_x + margin
                     } else {
-                        (src_w - row_w).max(0.0)
+                        bar_x + (bar_w - row_w).max(0.0)
                     };
                     start_x + (c_idx as f32) * tile
                 }
                 Side::Right => {
-                    let end_x = if src_w - margin - row_w >= 0.0 {
-                        src_w - margin
+                    let end_x = if bar_w - margin - row_w >= 0.0 {
+                        bar_x + bar_w - margin
                     } else {
-                        row_w.min(src_w)
+                        bar_x + row_w.min(bar_w)
                     };
                     end_x - ((c_idx + 1) as f32) * tile
                 }
@@ -2144,6 +2157,32 @@ mod tests {
         assert!((rebound_glyphs[0].dst[2] - 6.0).abs() < 1e-3, "column 0 draws Q glyph");
         assert!((rebound_glyphs[1].dst[0] - (frame.layout.belt_cells[2].x + 2.0)).abs() < 1e-3);
         assert!((rebound_glyphs[1].dst[2] - 4.0).abs() < 1e-3, "column 2 draws 1 glyph");
+    }
+
+    #[test]
+    fn widescreen_hud_centers_800_and_640_bars_with_orbs_and_tiles_aligned() {
+        let space_600 = LegacyUiSpace::from_sizes((1066, 600), (1920, 1080), LegacyAspectMode::WidescreenFit);
+        let lay_600 = LegacyHudLayout::compute(&space_600, &LegacyHudInput::default());
+        assert!(!lay_600.is_640);
+        assert_eq!(lay_600.panel.x, 133.0);
+        assert_eq!(lay_600.panel.w, 800.0);
+        assert_eq!(lay_600.bottom_bar_cover.x, 133.0);
+        assert_eq!(lay_600.bottom_bar_cover.w, 800.0);
+        assert_eq!(lay_600.bg_tiles[0], (0, [133.0, 600.0]));
+        assert_eq!(lay_600.bg_tiles[5], (5, [133.0 + 683.0, 600.0]));
+        assert_eq!(lay_600.life_globe.x, 133.0 + 29.0);
+        assert_eq!(lay_600.right_skill.x, 133.0 + 800.0 - SIDE_SECTION_W);
+        assert_eq!(lay_600.mana_globe.x, lay_600.right_skill.x + 54.0);
+        assert!(!lay_600.covers_legacy([40.0, 580.0]));
+        assert!(!lay_600.covers_legacy([1020.0, 580.0]));
+
+        let space_480 = LegacyUiSpace::from_sizes((853, 480), (1920, 1080), LegacyAspectMode::WidescreenFit);
+        let lay_480 = LegacyHudLayout::compute(&space_480, &LegacyHudInput::default());
+        assert!(lay_480.is_640);
+        assert_eq!(lay_480.panel.x, 106.5);
+        assert_eq!(lay_480.panel.w, 640.0);
+        assert_eq!(lay_480.bg_tiles.len(), 5);
+        assert_eq!(lay_480.bg_tiles[0], (0, [106.5, 480.0]));
     }
 
     #[test]
