@@ -317,10 +317,17 @@ const FIRE_PROGRAMS: [&str; 50] = [
 /// Whether `fire_lights` admits the Light layers of a live instance of this program (camp fires, river braziers,
 /// realm front-end fires). drharro: `object_fx::object_lights` leaves these keys to it.
 pub(crate) fn camp_fire_program(key: &str) -> bool {
-    static FIRES: std::sync::LazyLock<std::collections::HashSet<&str>> = std::sync::LazyLock::new(|| FIRE_PROGRAMS.into());
-    FIRES.contains(key)
+    fires().contains(key)
         || (river_lights::is_brazier_program(key) && river_lights::enabled())
         || super::frontend::fx::is_fire_program(key)
+}
+/// Whether [`camp_fire_program`] can accept this program in any level or front end.
+fn may_be_fire_program(key: &str) -> bool {
+    fires().contains(key) || river_lights::is_brazier_program(key) || super::frontend::fx::LIGHT_PROGRAMS.contains(&key)
+}
+fn fires() -> &'static std::collections::HashSet<&'static str> {
+    static FIRES: std::sync::LazyLock<std::collections::HashSet<&str>> = std::sync::LazyLock::new(|| FIRE_PROGRAMS.into());
+    &FIRES
 }
 /// Frustum-cull off-screen fire, light-only lantern, and dynamic object light sims
 /// against `view * projection` (conservative 64-unit radius) and parallelize from >= 2 visible sims.
@@ -631,7 +638,7 @@ impl Camp {
         let cap = crate::map_particle_lights::grid_point_cap();
         let cull_clip = clip.filter(|_| light_cull_fast_on());
         let mut fires: Vec<(u64, usize, &crate::map_particles::ParticleInstance)> = Vec::new();
-        for (serial, inst) in &s.instances {
+        for inst in s.light_watches.fires.live(&s.instances, |i| may_be_fire_program(&i.key)) {
             if !camp_fire_program(&inst.key) {
                 continue;
             }
@@ -640,7 +647,7 @@ impl Camp {
             {
                 continue;
             }
-            fires.push((*serial, crate::map_particles::placement_frame(now, inst.spawned), inst));
+            fires.push((inst.serial, crate::map_particles::placement_frame(now, inst.spawned), inst));
         }
         // Advance visible camp fire sims in parallel on workers::steal before sampling their
         // GeometryLight layers, instead of stepping torches/bonfires serially on the main thread during `env`

@@ -1745,10 +1745,10 @@ pub fn object_lights_culled(
     let cull_clip = clip.filter(|_| super::camp::light_cull_fast_on());
     let mut lit_sims = Vec::new();
     let mut said = Vec::new();
-    for (serial, inst) in &s.instances {
+    for inst in s.light_watches.objects.live(&s.instances, |i| i.entity_id & 0xF000_0000_0000_0000 == DYN_ID) {
         // Camp fire programs keep their one admission (camp::fire_lights admits by program key) when the camp
         // path is on; without a camp anchor it is off, and this path admits them.
-        if inst.entity_id & 0xF000_0000_0000_0000 != DYN_ID || (camp_on && super::camp::camp_fire_program(&inst.key)) {
+        if camp_on && super::camp::camp_fire_program(&inst.key) {
             continue;
         }
         if let Some(c) = cull_clip
@@ -1777,7 +1777,7 @@ pub fn object_lights_culled(
                 _ => continue,
             }
         };
-        lit_sims.push((*serial, crate::map_particles::placement_frame(now, inst.spawned), inst, renderers));
+        lit_sims.push((inst.serial, crate::map_particles::placement_frame(now, inst.spawned), inst, renderers));
     }
     // Advance visible dynamic object light sims in parallel (`D2R_FIRE_LIGHTS_PARALLEL=0`: serial).
     static PAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
