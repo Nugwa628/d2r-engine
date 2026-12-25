@@ -27,6 +27,11 @@ pub(crate) fn dust_program(program: &str) -> bool {
     on() && file.strip_suffix(".particles").unwrap_or(&file) == DUST_STEM
 }
 
+/// The shards of a burst potion: `FastLit` atlas quads on white base textures, so unlit they drew as white specks.
+pub(crate) fn lit_debris_program(program: &str) -> bool {
+    program.eq_ignore_ascii_case(crate::prepared::packaging::POTION_SHARDS)
+}
+
 /// The cast pack params part (an own cache key per setting).
 pub(crate) fn params() -> &'static str {
     if on() { " dust-sa-lit" } else { "" }
@@ -41,6 +46,8 @@ mod tests {
         assert!(dust_program("data/hd/vfx/particles/overlays/common/dust/vfx_dust.particles"));
         assert!(dust_program("DATA/HD/VFX/PARTICLES/OVERLAYS/COMMON/DUST/VFX_DUST.PARTICLES"));
         assert!(!dust_program("data/hd/vfx/particles/overlays/common/dust/vfx_dust_small.particles"));
+        let shards = crate::prepared::packaging::POTION_SHARDS;
+        assert!(lit_debris_program(shards) && !dust_program(shards));
         assert!(!dust_program("data/hd/vfx/particles/footprints/fx_hardpathdirt_footprint.particles"));
     }
 

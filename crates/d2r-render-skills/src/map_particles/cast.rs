@@ -1045,6 +1045,7 @@ fn pack_specs(plans: &[MissilePlan]) -> Vec<crate::prepared::packaging::EffectSp
                 || { #[cfg(feature = "map-viewer")] let sa = crate::footprint::screen_aligned(p.skill); #[cfg(not(feature = "map-viewer"))] let sa = false; sa },
             lit: p.program.eq_ignore_ascii_case(crate::classfx::paladin_aura::MEDITATION)
                 || super::castapi::state::dust::dust_program(&p.program)
+                || super::castapi::state::dust::lit_debris_program(&p.program)
                 || super::castapi::monfx::fastlit_clip_program(&p.program)
                 || { #[cfg(feature = "map-viewer")] let lit = crate::footprint::lit(p.skill, &p.program); #[cfg(not(feature = "map-viewer"))] let lit = false; lit },
             // BillboardingMode 4 capsules pack with the 6-vertex template under

@@ -393,6 +393,8 @@ pub fn omit_liquid_ribbon_from(value: Option<&str>) -> bool {
 pub const DEFAULT_BILLBOARD_FAMILY: &str = "vfx/Library/PopcornFXCore/Materials/Default_Billboard.pkma";
 /// The poison hit program whose Default_Billboard flash was omitted first.
 const POISON_HIT: &str = "data/hd/vfx/particles/overlays/common/poisonhit/fx_poison_hit.particles";
+/// The shards of a burst potion: their `sphere` layer is a marker with the debug texture.
+pub const POTION_SHARDS: &str = "data/hd/vfx/particles/missiles/potion_explode_debris_01/vfx_potion_explode_debris_01.particles";
 /// ancients-fx 1211: the Ancients' statue depetrify program (`curly/larry/moe` `_special0` SpawnVFX).
 pub const DEPETRIFY: &str = "data/hd/vfx/particles/character/enemy/ancientbarb1/fx_ancientbarb_depetrify_anyaver.particles";
 /// ancients-fx 1211: omit the depetrify program's `Glow` renderer (Default_Billboard with SoftParticles and
@@ -412,7 +414,7 @@ pub const OMIT_DEPETRIFY_GLOW_ENV: &str = "D2R_OMIT_DEPETRIFY_GLOW";
 /// `depetrify` is on). ancients-bloom 1212: the colossal copy [`COLOSSAL_DEPETRIFY`] follows the same rule.
 pub fn omits_unported_default_billboard(feature_set: &str, source: &str, depetrify: bool) -> bool {
     feature_set == DEFAULT_BILLBOARD_FAMILY
-        && (source.eq_ignore_ascii_case(POISON_HIT) || depetrify && depetrify_program(source))
+        && (source.eq_ignore_ascii_case(POISON_HIT) || source.eq_ignore_ascii_case(POTION_SHARDS) || depetrify && depetrify_program(source))
 }
 
 /// ancients-bloom 1212: the colossal statue's copy of the depetrify program (same Default_Billboard `Glow`).
@@ -449,10 +451,12 @@ pub const DEFAULT_SOFT_GLOW_ENV: &str = "D2R_DEFAULT_SOFT_GLOW";
 pub fn default_soft_glow_from(value: Option<&str>) -> bool {
     value.map_or(true, |v| v.trim() != "0")
 }
+/// The burst of the `frozenorbexplode` missile row: its `Glow` and `flash_Center` drew as white squares on the Uber binding.
+pub const ORB_BURST: &str = "data/hd/vfx/particles/missiles/ice_icefrozenorbexplode/fx_ice_frozenorbexplode.particles";
 /// ancients-bloom 1212: programs whose mode-0 Default_Billboard renderers take the default pair with SoftParticles
-/// admitted (scope: the depetrify programs, while `on`).
+/// admitted (scope: the depetrify programs and the orb burst, while `on`).
 pub fn default_soft_pair(source: &str, on: bool) -> bool {
-    on && depetrify_program(source)
+    on && (depetrify_program(source) || source.eq_ignore_ascii_case(ORB_BURST))
 }
 /// ancients-bloom 1212: the omission of the unported Default_Billboard renderer `props` of `feature_set` in `source`
 /// under the process switches; `pair_mode0` = [`PackOptions::default_billboard_mode0`] of the pack.

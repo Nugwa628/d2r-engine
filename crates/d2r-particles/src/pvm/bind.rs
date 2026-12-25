@@ -709,7 +709,7 @@ pub(crate) fn render_field(model: &Model, cache: &Object, lp: &LayerProgram, ind
         _ => (String::new(), native),
     }
 }
-// The installed Color.Color (Semantic 106) and Light.Color (Semantic 100) inputs can use a cyclic
+// The installed Color.Color (Semantic 106), Light.Color and Diffuse.Color (Semantic 100) inputs can use a cyclic
 // three-word RGB pattern in a 32-byte source slot (`[R, G, B, R, G, B, R, G]`). Their declared value
 // is still four words (`FieldType == 34`, `FieldStorageSize == 16`, `FieldFlags == 5`).
 fn cyclic_color_input(model: &Model, cache: &Object, index: usize) -> bool {
@@ -720,11 +720,14 @@ fn cyclic_color_input(model: &Model, cache: &Object, index: usize) -> bool {
         .filter(|input| input.uint("IndexInStorage").map(|i| i as usize) == Some(index));
     let Some(input) = select.next() else { return false };
     let color_field = (input.uint("Semantic") == Some(106) && input.string("AdditionalFieldName") == "Color.Color")
-        || (input.uint("Semantic") == Some(100) && input.string("AdditionalFieldName") == "Light.Color");
+        || (input.uint("Semantic") == Some(100) && matches!(input.string("AdditionalFieldName"), "Light.Color" | "Diffuse.Color"));
     color_field
         && input.int("AdditionalFieldType") == Some(34)
         && select.next().is_none()
 }
+
+/// The refusal of an effect file without layers: the game ships some empty ones, and they draw nothing.
+pub const NO_LAYERS: &str = "no bound layers";
 
 /// probe `storedConstant`.
 pub(crate) fn stored_constant(model: &Model, cache: &Object, index: usize) -> Result<Option<[u32; 4]>> {
@@ -877,7 +880,7 @@ impl EffectProgram {
             layers.push(lp);
         }
         if layers.is_empty() {
-            return fail("no bound layers");
+            return fail(NO_LAYERS);
         }
         let mut routes = Vec::new();
         for (g, (name, targets)) in events.iter().enumerate() {

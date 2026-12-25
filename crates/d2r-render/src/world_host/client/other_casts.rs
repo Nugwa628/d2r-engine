@@ -159,12 +159,18 @@ fn start_generic_units(streamer: &mut ParticleStreamer, root: &std::path::Path, 
         let contact = hits.and_then(|hits| flight::contact(hits, &unit));
         match start_generic_unit(streamer, root, unit, contact) {
             Ok(()) => started.units += 1,
+            Err(why) if empty_effect(&why) => started.units += 1,
             Err(why) => {
                 started.refused.insert(why);
             }
         }
     }
     if started.units == 0 { Err(started.refusal().unwrap_or_default()) } else { Ok(started) }
+}
+
+/// Whether `why` names an effect file without layers: it has nothing to draw.
+fn empty_effect(why: &str) -> bool {
+    why.contains(d2r_particles::pvm::bind::NO_LAYERS)
 }
 
 fn start_generic_unit(streamer: &mut ParticleStreamer, root: &std::path::Path, unit: EffectUnit, contact: Option<Box<UnitFlight>>) -> Result<(), String> {
@@ -617,6 +623,12 @@ mod tests {
             missile: missile.map(str::to_owned),
             model_missile,
         }
+    }
+
+    #[test]
+    fn an_effect_file_without_layers_is_no_fault() {
+        assert!(empty_effect("fx/a.particles: render input: map_particles: direct bind: prepared 862: fx/a.particles: Error(\"no bound layers\")"));
+        assert!(!empty_effect("fx/a.particles: render input: map_particles: fx/a.particles not in the catalogue"));
     }
 
     #[test]

@@ -331,6 +331,7 @@ fn unported_default_billboard_omission_rule() {
     const COLOSSAL: &str = "data/hd/vfx/particles/character/enemy/colossal1/fx_colossal_depetrify_anyaver.particles";
     for on in [true, false] {
         assert!(omits_unported_default_billboard(DEFAULT_BILLBOARD_FAMILY, POISON, on));
+        assert!(omits_unported_default_billboard(DEFAULT_BILLBOARD_FAMILY, super::POTION_SHARDS, on));
         assert_eq!(omits_unported_default_billboard(DEFAULT_BILLBOARD_FAMILY, DEPETRIFY, on), on);
         assert_eq!(omits_unported_default_billboard(DEFAULT_BILLBOARD_FAMILY, &DEPETRIFY.to_ascii_uppercase(), on), on);
         assert!(!omits_unported_default_billboard("vfx/materials/Diablo_Uber.pkma", DEPETRIFY, on));

@@ -581,6 +581,8 @@ fn cyclic_light_color_constant_binds_and_rejects_unrelated_fields() {
     assert_eq!(ok_light, Some([rgb[0], rgb[1], rgb[2], rgb[0]]));
     let ok_color = build(106, "Color.Color", 34).expect("Color.Color cyclic RGB must bind");
     assert_eq!(ok_color, Some([rgb[0], rgb[1], rgb[2], rgb[0]]));
+    let ok_diffuse = build(100, "Diffuse.Color", 34).expect("Diffuse.Color cyclic RGB must bind");
+    assert_eq!(ok_diffuse, Some([rgb[0], rgb[1], rgb[2], rgb[0]]));
     assert!(build(100, "Other.Field", 34).is_err(), "unrelated semantic/name must still fail");
     assert!(build(100, "Light.Color", 33).is_err(), "wrong field type must still fail");
 }
