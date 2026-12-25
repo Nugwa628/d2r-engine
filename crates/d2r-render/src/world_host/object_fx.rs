@@ -1743,29 +1743,7 @@ pub fn object_lights_culled(
     }
     let Some(n) = s.native.as_mut() else { return 0 };
     let cull_clip = clip.filter(|_| super::camp::light_cull_fast_on());
-    // Advance visible dynamic object light sims in parallel (`D2R_FIRE_LIGHTS_PARALLEL=0`: serial).
-    static PAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *PAR.get_or_init(|| std::env::var("D2R_FIRE_LIGHTS_PARALLEL").map_or(true, |v| v.trim() != "0")) {
-        let mut targets: std::collections::BTreeMap<u64, usize> = std::collections::BTreeMap::new();
-        for (serial, inst) in &s.instances {
-            if inst.entity_id & 0xF000_0000_0000_0000 != DYN_ID || (camp_on && super::camp::camp_fire_program(&inst.key)) {
-                continue;
-            }
-            if let Some(c) = cull_clip
-                && !super::camp::light_in_view([inst.world[12], inst.world[13], inst.world[14]], super::camp::LIGHT_CULL_RADIUS, c)
-            {
-                continue;
-            }
-            if n.effects.get(&inst.key).and_then(|e| cached_renderers(&inst.key, e)).is_some_and(|r| !r.is_empty()) {
-                targets.insert(*serial, crate::map_particles::placement_frame(now, inst.spawned));
-            }
-        }
-        let par_min = if cull_clip.is_some() { 2 } else { crate::map_particles::native_particles::ADVANCE_PARALLEL_FROM };
-        if targets.len() >= par_min {
-            n.advance_all(&targets);
-        }
-    }
-    let mut admitted = 0;
+    let mut lit_sims = Vec::new();
     let mut said = Vec::new();
     for (serial, inst) in &s.instances {
         // Camp fire programs keep their one admission (camp::fire_lights admits by program key) when the camp
@@ -1799,8 +1777,20 @@ pub fn object_lights_culled(
                 _ => continue,
             }
         };
-        n.advance(*serial, crate::map_particles::placement_frame(now, inst.spawned));
-        let Some(sim) = n.sims.get(serial) else { continue };
+        lit_sims.push((*serial, crate::map_particles::placement_frame(now, inst.spawned), inst, renderers));
+    }
+    // Advance visible dynamic object light sims in parallel (`D2R_FIRE_LIGHTS_PARALLEL=0`: serial).
+    static PAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *PAR.get_or_init(|| std::env::var("D2R_FIRE_LIGHTS_PARALLEL").map_or(true, |v| v.trim() != "0")) {
+        let par_min = if cull_clip.is_some() { 2 } else { crate::map_particles::native_particles::ADVANCE_PARALLEL_FROM };
+        if lit_sims.len() >= par_min {
+            n.advance_all(&lit_sims.iter().map(|(serial, frame, ..)| (*serial, *frame)).collect());
+        }
+    }
+    let mut admitted = 0;
+    for (serial, frame, inst, renderers) in lit_sims {
+        n.advance(serial, frame);
+        let Some(sim) = n.sims.get(&serial) else { continue };
         let Some(e) = n.effects.get(&inst.key) else { continue };
         let samples = light_samples(&sim.inst, &e.plans, &renderers, &inst.world);
         let (lit, over, _) = admit(sources, &format!("objfx light #{serial}"), &samples);

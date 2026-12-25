@@ -317,8 +317,9 @@ const FIRE_PROGRAMS: [&str; 50] = [
 /// Whether `fire_lights` admits the Light layers of a live instance of this program (camp fires, river braziers,
 /// realm front-end fires). drharro: `object_fx::object_lights` leaves these keys to it.
 pub(crate) fn camp_fire_program(key: &str) -> bool {
-    FIRE_PROGRAMS.contains(&key)
-        || (river_lights::enabled() && river_lights::is_brazier_program(key))
+    static FIRES: std::sync::LazyLock<std::collections::HashSet<&str>> = std::sync::LazyLock::new(|| FIRE_PROGRAMS.into());
+    FIRES.contains(key)
+        || (river_lights::is_brazier_program(key) && river_lights::enabled())
         || super::frontend::fx::is_fire_program(key)
 }
 /// Frustum-cull off-screen fire, light-only lantern, and dynamic object light sims
@@ -629,30 +630,7 @@ impl Camp {
         let Some(n) = s.native.as_mut() else { return };
         let cap = crate::map_particle_lights::grid_point_cap();
         let cull_clip = clip.filter(|_| light_cull_fast_on());
-        // Advance visible camp fire sims in parallel on workers::steal before sampling their
-        // GeometryLight layers, instead of stepping torches/bonfires serially on the main thread during `env`
-        // (`D2R_FIRE_LIGHTS_PARALLEL=0`: serial).
-        static PAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *PAR.get_or_init(|| std::env::var("D2R_FIRE_LIGHTS_PARALLEL").map_or(true, |v| v.trim() != "0")) {
-            let mut targets: BTreeMap<u64, usize> = BTreeMap::new();
-            for (serial, inst) in &s.instances {
-                if !camp_fire_program(&inst.key) {
-                    continue;
-                }
-                if let Some(c) = cull_clip
-                    && !light_in_view([inst.world[12], inst.world[13], inst.world[14]], LIGHT_CULL_RADIUS, c)
-                {
-                    continue;
-                }
-                targets.insert(*serial, crate::map_particles::placement_frame(now, inst.spawned));
-            }
-            let par_min = if cull_clip.is_some() { 2 } else { crate::map_particles::native_particles::ADVANCE_PARALLEL_FROM };
-            if targets.len() >= par_min {
-                n.advance_all(&targets);
-            }
-        }
-        let mut over = 0usize;
-        let (mut vm_total, mut vm_sims) = (0f64, 0usize);
+        let mut fires: Vec<(u64, usize, &crate::map_particles::ParticleInstance)> = Vec::new();
         for (serial, inst) in &s.instances {
             if !camp_fire_program(&inst.key) {
                 continue;
@@ -662,8 +640,23 @@ impl Camp {
             {
                 continue;
             }
-            n.advance(*serial, crate::map_particles::placement_frame(now, inst.spawned));
-            let Some(sim) = n.sims.get(serial) else { continue };
+            fires.push((*serial, crate::map_particles::placement_frame(now, inst.spawned), inst));
+        }
+        // Advance visible camp fire sims in parallel on workers::steal before sampling their
+        // GeometryLight layers, instead of stepping torches/bonfires serially on the main thread during `env`
+        // (`D2R_FIRE_LIGHTS_PARALLEL=0`: serial).
+        static PAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *PAR.get_or_init(|| std::env::var("D2R_FIRE_LIGHTS_PARALLEL").map_or(true, |v| v.trim() != "0")) {
+            let par_min = if cull_clip.is_some() { 2 } else { crate::map_particles::native_particles::ADVANCE_PARALLEL_FROM };
+            if fires.len() >= par_min {
+                n.advance_all(&fires.iter().map(|&(serial, frame, _)| (serial, frame)).collect());
+            }
+        }
+        let mut over = 0usize;
+        let (mut vm_total, mut vm_sims) = (0f64, 0usize);
+        for (serial, frame, inst) in fires {
+            n.advance(serial, frame);
+            let Some(sim) = n.sims.get(&serial) else { continue };
             vm_total += sim.tick_ms;
             vm_sims += 1;
             let Some(renderers) = self.fire_renderers(&inst.key, n) else { continue };

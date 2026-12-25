@@ -2,9 +2,17 @@
 //! Reject only a radius AABB wholly outside one homogeneous view clip plane.
 //! This preserves contributions while keeping off-screen source records out of the finite grid.
 
-pub fn enabled() -> bool {
+fn river_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_RIVER_LIGHTS").as_deref() != Ok("0"))
+}
+
+fn in_river() -> bool {
     crate::world_host::generated::plan_area().is_some_and(|(act, level)| act == 3 && matches!(level, 107 | 108))
-        && std::env::var("D2R_RIVER_LIGHTS").as_deref() != Ok("0")
+}
+
+pub fn enabled() -> bool {
+    river_on() && in_river()
 }
 
 /// View-frustum point-light culling and camera-axis proximity sorting across ALL Acts I–V
@@ -12,15 +20,11 @@ pub fn enabled() -> bool {
 /// so off-screen rooms never crowd out on-screen lights past `MAX_POINTS = 64`.
 /// Off: `D2R_VISIBLE_LIGHTS=0` (reverts to Act IV `107 | 108` only via [`enabled`]).
 pub fn visible_cull_enabled() -> bool {
-    if std::env::var("D2R_VISIBLE_LIGHTS").is_ok_and(|v| v.trim() == "0") {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ALL.get_or_init(|| std::env::var("D2R_VISIBLE_LIGHTS").map_or(true, |v| v.trim() != "0")) {
         return enabled();
     }
-    if crate::world_host::generated::plan_area().is_some_and(|(act, level)| act == 3 && matches!(level, 107 | 108))
-        && std::env::var("D2R_RIVER_LIGHTS").as_deref() == Ok("0")
-    {
-        return false;
-    }
-    true
+    river_on() || !in_river()
 }
 
 /// Squared view-space distance from `position` to the camera look axis (the hero sits on the look axis in
