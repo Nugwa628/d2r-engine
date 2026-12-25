@@ -74,13 +74,48 @@ impl Started {
 /// Every unit of one generic cast (the cast's units and their range-end contacts) as a live particle instance or queued model missile;
 /// a unit that cannot start leaves the others. `Err` when none starts.
 pub fn start_generic(streamer: &mut ParticleStreamer, root: &std::path::Path, cast: &GenericCast, input: &CastInput) -> Result<Started, String> {
-    let mut units = cast.spawn(input)?;
-    let contacts = cast.ground_hits(input, &units)?;
-    units.extend(contacts);
+    let units = cast_units(cast, input)?;
     if units.is_empty() {
         return Ok(Started::default()); // No target in reach of a skill that only acts on targets
     }
     start_generic_units(streamer, root, units)
+}
+
+fn cast_units(cast: &GenericCast, input: &CastInput) -> Result<Vec<EffectUnit>, String> {
+    let mut units = cast.spawn(input)?;
+    let contacts = cast.ground_hits(input, &units)?;
+    units.extend(contacts);
+    Ok(units)
+}
+
+/// Most units one server event places of one program: these events repeat while a state lasts, and a mod's rows can ask for thousands.
+const EVENT_UNITS_PER_PROGRAM: usize = 256;
+
+/// [`start_generic`] for a repeating server event, thinned to [`EVENT_UNITS_PER_PROGRAM`].
+pub fn start_event(streamer: &mut ParticleStreamer, root: &std::path::Path, cast: &GenericCast, input: &CastInput) -> Result<Started, String> {
+    let units = cast_units(cast, input)?;
+    if units.is_empty() {
+        return Ok(Started::default());
+    }
+    start_generic_units(streamer, root, thinned(units, EVENT_UNITS_PER_PROGRAM))
+}
+
+/// At most `most` units of each program, evenly spread over the units it has.
+fn thinned(units: Vec<EffectUnit>, most: usize) -> Vec<EffectUnit> {
+    let mut total = std::collections::BTreeMap::<String, usize>::new();
+    for unit in &units {
+        *total.entry(unit.program.clone()).or_default() += 1;
+    }
+    let mut seen = std::collections::BTreeMap::<String, usize>::new();
+    units
+        .into_iter()
+        .filter(|unit| {
+            let (n, i) = (total[&unit.program], seen.entry(unit.program.clone()).or_default());
+            let keep = n <= most || *i * most / n != (*i + 1) * most / n;
+            *i += 1;
+            keep
+        })
+        .collect()
 }
 
 fn start_generic_units(streamer: &mut ParticleStreamer, root: &std::path::Path, units: Vec<EffectUnit>) -> Result<Started, String> {
@@ -542,5 +577,14 @@ mod tests {
         assert!(streamer.casts.is_empty());
         assert_eq!(modelmissile::drain_queued(), 1);
     }
-}
 
+    #[test]
+    fn a_repeating_event_is_thinned_evenly_per_program() {
+        let ring = |program: &str, n: usize| (0..n).map(|i| EffectUnit { delay_s: i as f32, ..test_unit(program, None, false) }).collect::<Vec<_>>();
+        let kept = thinned([ring("a", 1600), ring("b", 10)].concat(), 256);
+        let of = |p: &str| kept.iter().filter(|u| u.program == p).map(|u| u.delay_s as usize).collect::<Vec<_>>();
+        let (a, b) = (of("a"), of("b"));
+        assert_eq!((a.len(), b), (256, (0..10).collect::<Vec<_>>()));
+        assert!(a.windows(2).all(|w| (6..=7).contains(&(w[1] - w[0]))), "{a:?}");
+    }
+}

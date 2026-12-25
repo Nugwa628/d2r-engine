@@ -1405,7 +1405,7 @@ impl WorldScene {
         let y = self.src.as_ref().and_then(|s| s.floor.unit_height(p[0], p[1])).unwrap_or(0.0);
         let at = crate::unit_ray::feet(p, y);
         let input = other_casts::cast_input(at, at, "", 0.0, 0.0);
-        let refusal = other_casts::start_generic(&mut self.scene.p_streamer, &self.scene.args.root, &cast, &input).map_or_else(Some, |started| started.refusal());
+        let refusal = other_casts::start_event(&mut self.scene.p_streamer, &self.scene.args.root, &cast, &input).map_or_else(Some, |started| started.refusal());
         refusal.and_then(|e| withhold(&e))
     }
 }

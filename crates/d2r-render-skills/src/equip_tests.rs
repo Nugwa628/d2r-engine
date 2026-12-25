@@ -643,3 +643,13 @@ fn own_units_swaps_when_alternategfx_absent_from_items_json() {
 
     assert!(resident_avatar_key(&items, &[("bad".into(), "rarm".into())]).is_some());
 }
+
+#[test]
+fn a_generic_attack_with_several_variants_plays_its_first() {
+    let states = json!({"states": [
+        {"_name": "State_Attack1", "modeId": 6, "skillIndex": -1, "animationBindings": {"hth": ["hth_a", "hth_b"], "ht2": ["ht2_a", "ht2_b"]}},
+    ]});
+    let Ok((label, clip, fallback)) = skill_action(&states, &plrmode(), 327, "A1", "ht2") else { panic!("no clip") };
+    assert_eq!((label.as_str(), clip.as_str(), fallback), ("State_Attack1", "ht2_a", false));
+    assert_eq!(skill_action(&states, &plrmode(), 327, "A1", "1hs").unwrap().1, "hth_a");
+}
