@@ -5512,7 +5512,9 @@ fn end_scoped_state(s: &mut ParticleStreamer, skill: u32, owner: Option<u32>) ->
         }
     }
     let name = name?;
-    let instances = end_running(s.casts.iter_mut().filter(|f| matches(f.other)).map(|f| &mut f.report), &name);
+    // The launched missiles of a mod's skill are units of their own: a released charge ends its state and still flies.
+    let ends = |f: &CastFx| matches(f.other) && (retail(skill) || !f.equipment);
+    let instances = end_running(s.casts.iter_mut().filter(|f| ends(f)).map(|f| &mut f.report), &name);
     let storm = retail(skill) && skill == 57 && super::castapi::casteronly::reset_run();
     (instances + tickers > 0 || storm).then(|| {
         format!("906 cast {name}: the server ended its state: {instances} running instance(s) and {tickers} ticker(s) ended{}", if storm { ", Thunder Storm state clock down" } else { "" })
