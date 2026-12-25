@@ -115,6 +115,7 @@ pub struct CharacterCreate {
     pub offline: bool,
     /// Native 3.4 Reign of the Warlock creation: offers `@RotWLong` as version 2 and gates classes by version.
     pub rotw_enabled: bool,
+    pub classic_enabled: bool,
 }
 
 impl CharacterCreate {
@@ -144,17 +145,18 @@ impl Default for CharacterCreate {
             validation_error: None,
             offline: false,
             rotw_enabled: false,
+            classic_enabled: true,
         }
     }
 }
 
 impl CharacterCreate {
-    /// Localization keys shown in the `GameVersionDropdown` for the current `rotw_enabled` flag.
     pub fn version_keys(&self) -> &'static [&'static str] {
-        if self.rotw_enabled {
-            &["@Classic", "@Expansion", "@RotWLong"]
-        } else {
-            &["@Classic", "@Expansion"]
+        match (self.classic_enabled, self.rotw_enabled) {
+            (true, true) => &["@Classic", "@Expansion", "@RotWLong"],
+            (true, false) => &["@Classic", "@Expansion"],
+            (false, true) => &["@Expansion", "@RotWLong"],
+            (false, false) => &["@Expansion"],
         }
     }
 
@@ -179,8 +181,10 @@ impl CharacterCreate {
         }
     }
 
-    /// Clamp `version` and clear `class` when incompatible with the current `rotw_enabled` flag / `version`.
     pub fn clamp_version_and_class(&mut self) {
+        if !self.classic_enabled && self.version == 0 {
+            self.version = 1;
+        }
         if !self.rotw_enabled {
             if self.version >= 2 {
                 self.version = 1;
@@ -218,7 +222,9 @@ impl CharacterCreate {
 
     fn request(&self) -> Option<CreateEvent> {
         let class = self.class?;
-        let version = if self.rotw_enabled { self.version.min(2) } else { self.version.min(1) };
+        let min_version = usize::from(!self.classic_enabled);
+        let max_version = if self.rotw_enabled { 2 } else { 1 };
+        let version = self.version.clamp(min_version, max_version);
         let ladder = if self.offline { false } else { self.ladder };
         self.can_create().then(|| {
             CreateEvent::Create(NewCharacter {
@@ -360,7 +366,10 @@ impl CharacterCreate {
                     true
                 }
                 "GameVersionDropdown" => {
-                    if tree::dropdown(ui, "frontend/create", n, [0., 0.], &mut self.version, &versions, !busy) {
+                    let min_version = usize::from(!self.classic_enabled);
+                    let mut idx = self.version.saturating_sub(min_version).min(versions.len().saturating_sub(1));
+                    if tree::dropdown(ui, "frontend/create", n, [0., 0.], &mut idx, &versions, !busy && versions.len() > 1) {
+                        self.version = idx + min_version;
                         self.clamp_version_and_class();
                     }
                     true
@@ -415,6 +424,39 @@ mod tests {
         assert!(!c.can_create());
         c.name.set_text("Ab");
         assert_eq!(c.request(), Some(CreateEvent::Create(NewCharacter { name: "Ab".into(), class: 1, hardcore: false, ladder: false, expansion: true, rotw: false })));
+    }
+
+    #[test]
+    fn disabling_classic_hides_classic_version_and_clamps_request_to_expansion() {
+        let mut c = CharacterCreate {
+            classic_enabled: false,
+            rotw_enabled: false,
+            version: 0,
+            class: Some(1),
+            ..CharacterCreate::default()
+        };
+        c.name.set_text("Hero");
+        assert_eq!(c.version_keys(), &["@Expansion"]);
+        c.clamp_version_and_class();
+        assert_eq!(c.version, 1);
+        assert_eq!(
+            c.request(),
+            Some(CreateEvent::Create(NewCharacter {
+                name: "Hero".into(),
+                class: 1,
+                hardcore: false,
+                ladder: false,
+                expansion: true,
+                rotw: false,
+            }))
+        );
+        c.version = 0;
+        assert!(matches!(c.request(), Some(CreateEvent::Create(n)) if n.expansion && !n.rotw));
+
+        c.rotw_enabled = true;
+        assert_eq!(c.version_keys(), &["@Expansion", "@RotWLong"]);
+        c.version = 2;
+        assert!(matches!(c.request(), Some(CreateEvent::Create(n)) if n.expansion && n.rotw));
     }
 
     #[test]
