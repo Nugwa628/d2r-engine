@@ -1134,6 +1134,21 @@ mod tests {
             LegacyUiRect::new(320.0, 0.0, 320.0, 432.0)
         );
 
+        // Widescreen 1066x600 and 853x480 anchor left/right panels and stone borders to outer edges.
+        let space_wide_600 =
+            LegacyUiSpace::from_sizes((1066, 600), (1920, 1080), LegacyAspectMode::WidescreenFit);
+        assert!(!space_wide_600.is_640());
+        assert_eq!(panel_rect(&space_wide_600, PanelSide::Left), LegacyUiRect::new(80.0, 60.0, 320.0, 432.0));
+        assert_eq!(panel_rect(&space_wide_600, PanelSide::Right), LegacyUiRect::new(666.0, 60.0, 320.0, 432.0));
+        assert_eq!(side_frame_rect(&space_wide_600, PanelSide::Left), LegacyUiRect::new(0.0, 0.0, 400.0, HUD_BAR_TOP_Y));
+        assert_eq!(side_frame_rect(&space_wide_600, PanelSide::Right), LegacyUiRect::new(666.0, 0.0, 400.0, HUD_BAR_TOP_Y));
+
+        let space_wide_480 =
+            LegacyUiSpace::from_sizes((853, 480), (1920, 1080), LegacyAspectMode::WidescreenFit);
+        assert!(space_wide_480.is_640());
+        assert_eq!(panel_rect(&space_wide_480, PanelSide::Left), LegacyUiRect::new(0.0, 0.0, 320.0, 432.0));
+        assert_eq!(panel_rect(&space_wide_480, PanelSide::Right), LegacyUiRect::new(533.0, 0.0, 320.0, 432.0));
+
         // Open Drop Gold modal blocks underlying panel clicks and catches its own Confirm button
         let space = space_800();
         let assets = LegacyUiAssets::new();
