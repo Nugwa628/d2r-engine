@@ -80,7 +80,6 @@ pub(super) fn set_word(bank: &mut [u8], index: usize, v: u32) {
 }
 
 pub fn can_batch_draw(
-    behind_caster: bool,
     pass: super::weighted::ParticlePass,
     billboard_pair: bool,
     batch_on: bool,
@@ -90,8 +89,7 @@ pub fn can_batch_draw(
     shared_vb: &[u8],
     shared_ib: &[u8],
 ) -> bool {
-    !behind_caster
-        && pass != super::weighted::ParticlePass::Opaque
+    pass != super::weighted::ParticlePass::Opaque
         && billboard_pair
         && batch_on
         && batchable(bank, stream, custom_geometry, shared_vb, shared_ib)
@@ -220,11 +218,15 @@ pub enum Kind {
     Ribbon,
 }
 
+/// The key bits of a batch: draws behind the caster test another depth, so they never join the others.
+pub fn pass_key(pass: super::weighted::ParticlePass, level: u8, behind_caster: bool) -> u8 {
+    pass as u8 | level << 4 | u8::from(behind_caster) << 7
+}
+
 /// The kind of batch a record draw can join (`own`: the draw's own vertices), `None`: it draws on its own. Ribbon node
 /// segments are no billboard pair and never lit.
 #[allow(clippy::too_many_arguments)]
 pub fn classify(
-    behind_caster: bool,
     pass: super::weighted::ParticlePass,
     billboard_pair: bool,
     lit: bool,
@@ -235,9 +237,9 @@ pub fn classify(
     shared_vb: &[u8],
     shared_ib: &[u8],
 ) -> Option<Kind> {
-    if can_batch_draw(behind_caster, pass, billboard_pair, batch_on, own.is_some(), bank, stream, shared_vb, shared_ib) {
+    if can_batch_draw(pass, billboard_pair, batch_on, own.is_some(), bank, stream, shared_vb, shared_ib) {
         Some(Kind::Quad)
-    } else if !behind_caster && pass != super::weighted::ParticlePass::Opaque && !lit && batch_on && super::ribbon_batch::on() && super::ribbon_batch::batchable(bank, stream, own) {
+    } else if pass != super::weighted::ParticlePass::Opaque && !lit && batch_on && super::ribbon_batch::on() && super::ribbon_batch::batchable(bank, stream, own) {
         Some(Kind::Ribbon)
     } else {
         None
@@ -709,17 +711,19 @@ mod tests {
     }
 
     #[test]
-    fn non_batchable_separation_invariants_reject_opaque_caster_mesh_and_over_limit() {
+    fn non_batchable_separation_invariants_reject_opaque_mesh_and_over_limit() {
         use super::super::weighted::ParticlePass;
         let (vb, ib) = quad();
         let (bank, stream) = (record_bank(), record_stream(1, &tr_of(1)));
-        assert!(can_batch_draw(false, ParticlePass::Weighted, true, true, false, &bank, &stream, &vb, &ib));
-        assert!(can_batch_draw(false, ParticlePass::Additive, true, true, false, &bank, &stream, &vb, &ib));
-        assert!(!can_batch_draw(false, ParticlePass::Opaque, true, true, false, &bank, &stream, &vb, &ib), "opaque pass is depth-writing and order-dependent");
-        assert!(!can_batch_draw(true, ParticlePass::Weighted, true, true, false, &bank, &stream, &vb, &ib), "behind_caster splits render passes");
-        assert!(!can_batch_draw(false, ParticlePass::Weighted, false, true, false, &bank, &stream, &vb, &ib), "non-billboard mesh pair must not batch");
-        assert!(!can_batch_draw(false, ParticlePass::Weighted, true, false, false, &bank, &stream, &vb, &ib), "D2R_BATCH=0 disables batching");
-        assert!(!can_batch_draw(false, ParticlePass::Weighted, true, true, true, &bank, &stream, &vb, &ib), "custom geometry must not batch");
+        assert!(can_batch_draw(ParticlePass::Weighted, true, true, false, &bank, &stream, &vb, &ib));
+        assert!(can_batch_draw(ParticlePass::Additive, true, true, false, &bank, &stream, &vb, &ib));
+        assert!(!can_batch_draw(ParticlePass::Opaque, true, true, false, &bank, &stream, &vb, &ib), "opaque pass is depth-writing and order-dependent");
+        assert!(!can_batch_draw(ParticlePass::Weighted, false, true, false, &bank, &stream, &vb, &ib), "non-billboard mesh pair must not batch");
+        assert!(!can_batch_draw(ParticlePass::Weighted, true, false, false, &bank, &stream, &vb, &ib), "D2R_BATCH=0 disables batching");
+        assert!(!can_batch_draw(ParticlePass::Weighted, true, true, true, &bank, &stream, &vb, &ib), "custom geometry must not batch");
+
+        let keys = [(0, false), (0, true), (1, false), (2, false)].map(|(level, behind)| [ParticlePass::Weighted, ParticlePass::Additive].map(|pass| pass_key(pass, level, behind)));
+        assert_eq!(keys.iter().flatten().collect::<std::collections::BTreeSet<_>>().len(), 8, "another blend, level or depth is another batch");
 
         let mut soft_other = bank.clone();
         soft_other[1280 + 84] ^= 0x80;

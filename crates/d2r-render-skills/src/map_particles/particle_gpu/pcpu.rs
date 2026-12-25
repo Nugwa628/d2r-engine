@@ -320,7 +320,6 @@ fn prepare_into(
     }
     let (svb, sib) = &effect.geometry[d.record];
     let batch = super::super::batch::classify(
-        job.behind_caster,
         pass,
         job.pair.billboard,
         lit,
@@ -430,7 +429,6 @@ fn prepare(cx: &Cx, job: &Job, camera: &mut Option<(u64, ExportCamera)>, local_e
     }
     let (svb, sib) = &effect.geometry[d.record];
     let batch = super::super::batch::classify(
-        job.behind_caster,
         pass,
         job.pair.billboard,
         lit,
@@ -978,11 +976,11 @@ impl MapParticlesGpu {
             st.lit_draws += lit as usize;
             st.bend_draws += bend as usize;
             if let Some(kind) = batch {
-                let pass_lvl = pass as u8
-                    | self.transp.as_ref().map_or(0, |t| {
-                        let r = self.records.key_by_id(p.record_id);
-                        t.level(&r.0, r.1, false, pass)
-                    }) << 4;
+                let level = self.transp.as_ref().map_or(0, |t| {
+                    let r = self.records.key_by_id(p.record_id);
+                    t.level(&r.0, r.1, p.behind_caster, pass)
+                });
+                let pass_lvl = super::super::batch::pass_key(pass, level, p.behind_caster);
                 let cross = cross_instance && kind == Kind::Quad;
                 let scope = if cross { 0 } else { d.instance };
                 let existing = match last_open {
@@ -1028,7 +1026,7 @@ impl MapParticlesGpu {
                             cross_instance: cross,
                             members: vec![PendingSlabMember { ci, slot, record_id: p.record_id, atlas_tile, bend_corners, own: custom_vb.take() }],
                         });
-                        self.frame_items.push(Item { instance: d.instance, pass, behind_caster: false, record_id: p.record_id, group_id, ring: usize::MAX, vb: None, batch: None });
+                        self.frame_items.push(Item { instance: d.instance, pass, behind_caster: p.behind_caster, record_id: p.record_id, group_id, ring: usize::MAX, vb: None, batch: None });
                         bi
                     }
                 };
@@ -1238,7 +1236,7 @@ impl MapParticlesGpu {
         st.bend_draws += bend as usize;
         if let Some(kind) = batch {
             let cross_instance = cross_instance && kind == Kind::Quad;
-            self.join(d.instance, record_id, group_id, pass, lit, kind, cross_instance, bank_hash, mv, PendingMember { bank, stream, record_id, atlas_tile, bend_corners, own: custom_vb });
+            self.join(d.instance, record_id, group_id, pass, behind_caster, lit, kind, cross_instance, bank_hash, mv, PendingMember { bank, stream, record_id, atlas_tile, bend_corners, own: custom_vb });
             return Ok(());
         }
         let mat_vb = if custom_vb.is_none() && (atlas_tile.is_some() || bend_corners.is_some()) {
