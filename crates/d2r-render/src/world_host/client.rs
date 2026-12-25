@@ -2899,10 +2899,14 @@ impl WorldFrameHost for WorldScene {
             let release_s = avatar_timing.as_ref().map_or(0.0, |t| t.action_s);
             let root = self.scene.args.root.clone();
             let handled = other_casts::dispatch(&mut self.scene.p_streamer, &root, cast.skill, || other_casts::cast_input(origin, target, "", 0.0, release_s));
-            if let other_casts::Handled::Done(Some(line)) = &handled {
-                println!("world player cast (generic) {line}");
+            let generic_presented = generic_handled_avatar_clip(&handled, self.scene.player_actor.is_some());
+            if let Some(line) = handled.done() {
+                self.other_casts.cast_overlay(crate::world_frame::unit_overlay::StagedOverlayOwner::Local(h.player), cast.skill);
+                if let Some(line) = line {
+                    println!("world player cast (generic) {line}");
+                }
             }
-            if let Some(generic_presented) = generic_handled_avatar_clip(&handled, self.scene.player_actor.is_some()) {
+            if let Some(generic_presented) = generic_presented {
                 let outcome = self.scene.avatars().map_or(AvatarGenericClipOutcome::Unpresented, |a| {
                     play_avatar_generic_clip(a, cast.skill, target, avatar_timing.as_ref(), generic_presented)
                 });
@@ -3832,7 +3836,8 @@ fn generic_handled_avatar_clip(handled: &other_casts::Handled, avatar_resident: 
     }
     match handled {
         other_casts::Handled::Retail => None,
-        other_casts::Handled::Done(line) => Some(line.as_deref().is_some_and(|l| l.starts_with("generic presenter:"))),
+        other_casts::Handled::Shown(_) => Some(true),
+        other_casts::Handled::Withheld(_) => Some(false),
     }
 }
 
@@ -3976,9 +3981,10 @@ mod generic_avatar_cast_tests {
 
     #[test]
     fn generic_handled_skips_retail_withheld_only_when_avatar_resident() {
-        let presented = other_casts::Handled::Done(Some("generic presenter: skill 51 Custom 3 units".into()));
-        let withheld = other_casts::Handled::Done(Some("906 cast WITHHELD (skill 51: unported)".into()));
-        let silent = other_casts::Handled::Done(None);
+        let presented = other_casts::Handled::Shown(Some("generic presenter: skill 51 Custom 3 units".into()));
+        let withheld = other_casts::Handled::Withheld(Some("906 cast WITHHELD (skill 51: unported)".into()));
+        let silent = other_casts::Handled::Withheld(None);
+        let no_missile = other_casts::Handled::Shown(None);
 
         assert_eq!(generic_handled_avatar_clip(&other_casts::Handled::Retail, true), None);
         assert_eq!(generic_handled_avatar_clip(&other_casts::Handled::Retail, false), None);
@@ -3986,6 +3992,7 @@ mod generic_avatar_cast_tests {
         assert_eq!(generic_handled_avatar_clip(&presented, true), Some(true));
         assert_eq!(generic_handled_avatar_clip(&withheld, true), Some(false));
         assert_eq!(generic_handled_avatar_clip(&silent, true), Some(false));
+        assert_eq!(generic_handled_avatar_clip(&no_missile, true), Some(true), "an aura or summon without missile art still plays the cast clip");
     }
 
     #[test]

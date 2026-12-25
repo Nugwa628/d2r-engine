@@ -45,8 +45,20 @@ pub fn local_on() -> bool {
 pub enum Handled {
     /// The id is retail: the caller runs the hand-coded presenter.
     Retail,
-    /// The generic presenter or the refusal answered; the line to print (`None`: that skill's WITHHELD line was already said).
-    Done(Option<String>),
+    /// The generic presenter drew it, or its cast overlay and states are all it shows; the line to print.
+    Shown(Option<String>),
+    /// Refused; the line to print (`None`: that skill's WITHHELD line was already said).
+    Withheld(Option<String>),
+}
+
+impl Handled {
+    /// The line to print of a cast that needs no hand-coded presenter; `None` for a retail id.
+    pub fn done(self) -> Option<Option<String>> {
+        match self {
+            Self::Retail => None,
+            Self::Shown(line) | Self::Withheld(line) => Some(line),
+        }
+    }
 }
 
 /// The generic presenter's input for a cast from `origin` at `target` (world), released `release_s` after the cast start.
@@ -159,17 +171,17 @@ fn start_generic_unit(streamer: &mut ParticleStreamer, root: &std::path::Path, u
 pub fn dispatch(streamer: &mut ParticleStreamer, root: &std::path::Path, skill: u32, input: impl FnOnce() -> CastInput) -> Handled {
     match castapi::presenter(skill) {
         Presenter::Retail => Handled::Retail,
-        Presenter::NoMissile => Handled::Done(None),
-        Presenter::Withheld(_) => Handled::Done(castapi::withheld_line(skill)),
+        Presenter::NoMissile => Handled::Shown(None),
+        Presenter::Withheld(_) => Handled::Withheld(castapi::withheld_line(skill)),
         Presenter::Generic => {
-            let Some(cast) = castapi::generic_cast(skill) else { return Handled::Done(castapi::withheld_line(skill)) };
+            let Some(cast) = castapi::generic_cast(skill) else { return Handled::Withheld(castapi::withheld_line(skill)) };
             let input = input();
             match start_generic(streamer, root, &cast, &input) {
                 Ok(started) => {
                     let refused = started.refusal().map(|why| format!("; not drawn: {why}")).unwrap_or_default();
-                    Handled::Done(Some(format!("generic presenter: skill {skill} {} {} units from {:?} to {:?}{refused}", cast.name(), started.units, input.origin, input.target)))
+                    Handled::Shown(Some(format!("generic presenter: skill {skill} {} {} units from {:?} to {:?}{refused}", cast.name(), started.units, input.origin, input.target)))
                 }
-                Err(e) => Handled::Done(castapi::withhold_once(skill, &format!("skill {skill} {}: {e}", cast.name()))),
+                Err(e) => Handled::Withheld(castapi::withhold_once(skill, &format!("skill {skill} {}: {e}", cast.name()))),
             }
         }
     }
@@ -233,7 +245,7 @@ impl OtherCasts {
         Step::Wait
     }
 
-    fn cast_overlay(&mut self, owner: StagedOverlayOwner, skill: u32) {
+    pub(super) fn cast_overlay(&mut self, owner: StagedOverlayOwner, skill: u32) {
         self.cast_overlays.extend(table_rows::skill_cast(skill).map(|row| (owner, row)));
     }
 
@@ -336,7 +348,7 @@ impl OtherCasts {
                     c_cos, 0.0, s, 0.0,
                     origin[0], origin[1], origin[2], 1.0,
                 ];
-                if let Handled::Done(line) = dispatch(streamer, &root, skill, || cast_input(origin, target, &clip, clip_s, 0.)) {
+                if let Some(line) = dispatch(streamer, &root, skill, || cast_input(origin, target, &clip, clip_s, 0.)).done() {
                     self.cast_overlay(StagedOverlayOwner::Other { id: p.id, generation: p.generation }, skill);
                     if let Some(line) = line {
                         println!("world other shaped player {} cast serial {serial_n}: {line}", p.id);
@@ -368,7 +380,7 @@ impl OtherCasts {
             if confirmed_state {
                 continue;
             }
-            if let Handled::Done(line) = dispatch(streamer, &root, skill, || cast_input(a.at, target, &play.clip, play.duration, 0.)) {
+            if let Some(line) = dispatch(streamer, &root, skill, || cast_input(a.at, target, &play.clip, play.duration, 0.)).done() {
                 self.cast_overlay(StagedOverlayOwner::Other { id: p.id, generation: p.generation }, skill);
                 if let Some(line) = line {
                     println!("world other player {} cast serial {serial_n}: {line}", p.id);
@@ -420,7 +432,7 @@ impl OtherCasts {
         let clip = actor.action()?.to_string();
         let t = actor.action_time().unwrap_or(0.);
         let target = crate::unit_ray::feet(target_xz, y.unwrap_or(a.at[1]));
-        if let Handled::Done(line) = dispatch(&mut scene.p_streamer, &root, skill, || cast_input(a.at, target, &clip, 0., release_delay_s)) {
+        if let Some(line) = dispatch(&mut scene.p_streamer, &root, skill, || cast_input(a.at, target, &clip, 0., release_delay_s)).done() {
             self.local = Some(id);
             self.cast_overlay(StagedOverlayOwner::Local(id), skill);
             return line.map(|line| format!("local hero {id}: {line}"));
@@ -463,7 +475,7 @@ impl OtherCasts {
             c_cos, 0.0, s, 0.0,
             origin[0], origin[1], origin[2], 1.0,
         ];
-        if let Handled::Done(line) = dispatch(&mut scene.p_streamer, &root, skill, || cast_input(origin, target, clip, clip_s, 0.)) {
+        if let Some(line) = dispatch(&mut scene.p_streamer, &root, skill, || cast_input(origin, target, clip, clip_s, 0.)).done() {
             self.local = Some(id);
             self.cast_overlay(StagedOverlayOwner::Local(id), skill);
             return line.map(|line| format!("local shaped hero {id}: {line}"));
