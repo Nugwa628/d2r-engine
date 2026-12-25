@@ -1597,6 +1597,22 @@ impl WorldFrameHost for WorldScene {
         self.unit_stage.clone()
     }
 
+    fn allow_late_end(&mut self, allowed: bool) {
+        self.scene.late_end_allowed = allowed;
+    }
+    fn end_open(&self) -> bool {
+        self.scene.end_open()
+    }
+    fn hand_over(&mut self, ui: wgpu::CommandEncoder, after: Box<dyn FnOnce(&wgpu::Queue) + Send>) -> Result<(), String> {
+        self.scene.hand_over(Some(ui), Some(after))
+    }
+    fn settle_end(&mut self) -> Result<(), String> {
+        self.scene.settle().map(|_| ())
+    }
+    fn late_after_ms(&self) -> f32 {
+        self.scene.late_present_ms
+    }
+
     /// [`super::resize`] driven like the viewer's WM1 window controller
     /// (`map-viewer/window_resize.rs`): one request per wanted extent, a refused generation is not retried, a
     /// prepared candidate waits for a quiet queue, and the surface is restored when its reconfiguration fails.
@@ -1613,6 +1629,11 @@ impl WorldFrameHost for WorldScene {
         let target_output = want.filter(|w| !w.contains(&0)).unwrap_or(current);
         let scale_changed = self.scene.sr.is_none() && desired_scale != current_scale;
         let want_pair = (target_output != current || scale_changed).then_some((target_output, desired_scale));
+        if want_pair.is_some()
+            && let Err(e) = self.scene.settle()
+        {
+            return Out::Rejected(e);
+        }
         let r = &mut self.resize;
         if want_pair != r.want {
             r.want = want_pair;

@@ -28,6 +28,7 @@ use std::collections::BTreeMap;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 use crate::timeline as tl;
+use super::frame_end::{After, Ended, Ticket};
 
 /// True unless `D2R_SEGMENT_SUBMIT=0` (feature ON by default, off switch).
 pub fn enabled() -> bool {
@@ -44,6 +45,8 @@ enum Msg {
     Done(u64, wgpu::CommandBuffer, b9::FinishTiming, (u64, usize)), // + (frame, segment tag) (timeline)
     /// Reply once every segment with a sequence number below the target has been submitted.
     Flush(u64, mpsc::Sender<b9::FinishTiming>),
+    /// Once every segment below the target has been submitted: run the closure, then finish the ticket.
+    End(u64, Option<After>, Ticket),
 }
 
 /// The submitter's ordering state (pure, for tests): finished segments wait here until every
@@ -107,7 +110,7 @@ fn fin_slot(idx: usize) -> crate::frame_trace::Slot {
         TAG_SEG1A0 | TAG_SEG1A0P => Slot::FinSeg1a0Ns,
         TAG_SEG1A1 => Slot::FinSeg1a1Ns,
         TAG_UPLOAD | TAG_BELT => Slot::FinUploadNs,
-        TAG_DISPLAY => Slot::FinDisplayNs,
+        TAG_DISPLAY | TAG_UI => Slot::FinDisplayNs,
         TAG_SMAA => Slot::FinSmaaNs,
         i => [Slot::FinSeg0Ns, Slot::FinSeg1Ns, Slot::FinSeg2Ns, Slot::FinSeg3Ns, Slot::FinSeg4Ns][i.min(4)],
     }
@@ -168,6 +171,8 @@ pub const TAG_BELT: usize = 15;
 pub const TAG_DISPLAY: usize = 12;
 /// Trace tag of the SMAA / final segment.
 pub const TAG_SMAA: usize = 13;
+/// Trace tag of the host's UI segment ([`SegmentQueue::end`]).
+pub const TAG_UI: usize = 16;
 /// The display chain is pushed as segments of its own, so the frame's last encoder
 /// (frame-end stamp, present copy, resolve) that the frame thread finishes is small, and the chain's finish runs on
 /// finisher threads; same commands, same order, one queue. `D2R_SPLIT_FINAL`: 2 = display, then SMAA and final,
@@ -244,6 +249,8 @@ struct Submitter {
     waiting: Vec<(u64, mpsc::Sender<b9::FinishTiming>)>,
     timing: b9::FinishTiming,
     tags: BTreeMap<u64, usize>,
+    index: Option<wgpu::SubmissionIndex>,
+    ending: Option<(u64, Option<After>, Ticket)>,
 }
 
 impl Submitter {
@@ -254,6 +261,8 @@ impl Submitter {
             waiting: Vec::new(),
             timing: b9::FinishTiming::default(),
             tags: BTreeMap::new(),
+            index: None,
+            ending: None,
         }
     }
 
@@ -278,6 +287,7 @@ impl Submitter {
                         let trace_start = Instant::now();
                         tl::ev_at(frame, "submit_begin", run.len() as i64);
                         let index = self.queue.submit(run);
+                        self.index = Some(index.clone());
                         let last = self.order.next() - 1; // Tag of the run's last segment
                         tl::ev_at(frame, "submit_end", self.tags.get(&last).map_or(-1, |t| *t as i64));
                         if OBSERVE && let Some(sender) = &observer
@@ -290,8 +300,17 @@ impl Submitter {
                     }
                 }
                 Msg::Flush(target, reply) => self.waiting.push((target, reply)),
+                Msg::End(target, after, ticket) => self.ending = Some((target, after, ticket)),
             }
             let next = self.order.next();
+            if let Some((_, after, ticket)) = self.ending.take_if(|(target, ..)| *target <= next) {
+                let t0 = Instant::now();
+                if let Some(after) = after {
+                    after(&self.queue);
+                }
+                let timing = std::mem::take(&mut self.timing);
+                ticket.finish(Ended { index: self.index.clone(), timing, after_ms: t0.elapsed().as_secs_f32() * 1e3 });
+            }
             if self.waiting.iter().any(|(t, _)| *t <= next) {
                 if OBSERVE { drop(observer.take()); }
                 for (_, reply) in self.waiting.extract_if(.., |(t, _)| *t <= next) {
@@ -454,6 +473,26 @@ impl SegmentQueue {
                 Ok(Vec::new())
             }
         }
+    }
+    /// Whether segments are submitted on the submit thread ([`Self::end`] needs it).
+    pub fn early(&self) -> bool {
+        matches!(self.inner, Inner::Early(_))
+    }
+    /// Ends the frame without waiting for its segments: once they are submitted, the submit thread runs `after` and
+    /// finishes the pending frame ([`super::frame_end`]).
+    pub(crate) fn end(&mut self, after: Option<After>) -> Result<(), String> {
+        self.flush_belt();
+        crate::frame_upload::pause();
+        let Inner::Early(e) = &mut self.inner else { return Err("frame end: segments are not submitted early".into()) };
+        e.observing = None;
+        e.frame_base = e.next;
+        e.tagged = 0;
+        let sender = e.to_submitter.as_ref().ok_or("segment queue closed")?;
+        sender.send(Msg::End(e.next, after, Ticket::open())).map_err(|_| "segment submitter exited before the frame end".to_string())
+    }
+    /// The timing of a frame ended with [`Self::end`].
+    pub(crate) fn set_last_timing(&mut self, timing: b9::FinishTiming) {
+        self.last = timing;
     }
     /// True parks the extra finisher threads (in-run A/B off block); false
     /// wakes them.

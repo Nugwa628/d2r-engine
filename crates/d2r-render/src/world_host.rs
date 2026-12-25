@@ -13,6 +13,7 @@ pub use d2r_render_skills::world_host::*;
 /// submit: early in-order segment submits (binder 900 segments).
 #[cfg(all(feature = "map-traversal", feature = "map-shadow"))]
 pub mod submit;
+pub mod frame_end;
 /// order: AlphaThreshold programs first in the prewarm order.
 pub mod order;
 /// refusals: per-item refusals and their receipt.

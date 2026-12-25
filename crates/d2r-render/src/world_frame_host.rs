@@ -123,6 +123,26 @@ pub trait WorldFrameHost {
     fn hide_warcry_recipients(&mut self) {}
     fn reset_warcry_recipients(&mut self) {}
 
+    /// Lets the next frame return with its last commands open ([`Self::end_open`]). The caller then gives them to
+    /// [`Self::hand_over`] together with its UI commands and its present. Default: every frame ends in `frame`.
+    fn allow_late_end(&mut self, _allowed: bool) {}
+    /// Whether the last frame still waits for [`Self::hand_over`].
+    fn end_open(&self) -> bool {
+        false
+    }
+    /// Submits the open frame, then `ui`, then runs `after`, all on the submit thread and in that order.
+    fn hand_over(&mut self, _ui: wgpu::CommandEncoder, _after: Box<dyn FnOnce(&wgpu::Queue) + Send>) -> Result<(), String> {
+        Err("this world host ends its frames itself".into())
+    }
+    /// Ends an open frame and waits until a handed-over one is presented.
+    fn settle_end(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    /// How long the last handed-over `after` ran, in ms.
+    fn late_after_ms(&self) -> f32 {
+        0.0
+    }
+
     /// What the display chain presents (`MapDisplay::display_presentation()` of the current
     /// chain). Read it after open and after every chain rebuild, and configure the surface from
     /// `display_hdr::host_surface(caps, display, presentation)`. The host asks for linear with
