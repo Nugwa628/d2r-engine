@@ -4149,6 +4149,7 @@ impl Cows {
         self.supply_warm(device, hair);
         // The key-8 pipeline once translated; per-frame tint count.
         { let _h = d2r_assets::hitch::span("monster cold ready"); self.cold.ready(device, pipeline); } // Span
+        self.cold.variant_skin_ahead(device, || self.kinds.iter().find(|k| k.palette.rows.is_some()).map(|k| k.set.clone()));
         self.cold.begin_frame();
         ring.begin_frame(self.frame);
         self.appearance.begin_frame(); // This frame's unit masks

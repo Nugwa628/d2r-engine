@@ -402,13 +402,21 @@ mod gpu {
         v.map_or(true, |v| v.trim() != "0")
     }
 
+    fn variant_skin_build(device: &wgpu::Device, body: &StandardPipeline, set: &ActorSet) -> Result<crate::map_actor::gpuskin::SkinPipeline, String> {
+        use crate::map_actor::gpuskin::{key4_stage, SkinPipeline};
+        let shaders = set.shaders.as_ref().ok_or("missing actor shaders")?;
+        let stage = key4_stage(shaders, &device.limits()).map_err(|e| format!("variant vertex stage: {e:?}"))?;
+        SkinPipeline::new(device, &body.actor_layouts().0[1], &body.ps, &stage).map_err(|e| format!("variant skin pipeline: {e:?}"))
+    }
+
     /// The cows' cold colour shift: the key-8 program (translated on a thread at load), its pipeline
     /// (lights and samplers shared with the Standard pipeline) and the composed transforms.
     pub struct ColdBodies {
         program: Option<std::sync::mpsc::Receiver<Result<(StandardProgram, Value), String>>>,
         compile: Option<std::sync::mpsc::Receiver<Result<(StandardPipeline, Value), String>>>,
         pipeline: Option<StandardPipeline>,
-        variant_skin: std::sync::OnceLock<Result<crate::map_actor::gpuskin::SkinPipeline, String>>,
+        variant_skin: std::sync::Arc<std::sync::OnceLock<Result<crate::map_actor::gpuskin::SkinPipeline, String>>>,
+        variant_skin_asked: bool,
         /// Composed transforms by colorshift (cold / freeze 108; order3: poison 104).
         transforms: BTreeMap<u32, Vec<u8>>,
         /// The states' colour rows (order3); the cold row is cleared with `D2R_COLD_TINT=0`.
@@ -426,7 +434,7 @@ mod gpu {
     impl ColdBodies {
         /// Reads the state rows and the transforms (original data), and starts the translation.
         pub fn new(read: &dyn Fn(&str) -> std::result::Result<Vec<u8>, String>) -> Self {
-            let mut s = Self { program: None, compile: None, pipeline: None, variant_skin: Default::default(), transforms: BTreeMap::new(), states: ColourStates::default(), poison_shift: None, note: String::new(), errors: 0, tinted_last_frame: 0,
+            let mut s = Self { program: None, compile: None, pipeline: None, variant_skin: Default::default(), variant_skin_asked: false, transforms: BTreeMap::new(), states: ColourStates::default(), poison_shift: None, note: String::new(), errors: 0, tinted_last_frame: 0,
                 item_program: None, item_compile: None, item_pipeline: None, item_note: String::new() };
             let (cold_on, poison_on) = (cold_tint_on(), poison_look_on());
             if !cold_on && !poison_on && !cfg!(feature = "map-viewer") && !variant_enabled(std::env::var("D2R_VARIANT_COLOR").ok().as_deref()) {
@@ -621,15 +629,27 @@ mod gpu {
         }
 
         pub(crate) fn variant_skin(&self, device: &wgpu::Device, set: &ActorSet) -> crate::Result<&crate::map_actor::gpuskin::SkinPipeline> {
-            use crate::map_actor::gpuskin::{key4_stage, SkinPipeline};
             let body = self.pipeline.as_ref().ok_or_else(|| crate::Error::Invalid("variant pipeline pending".into()))?;
-            let shaders = set.shaders.as_ref().ok_or_else(|| crate::Error::Invalid("missing actor shaders".into()))?;
-            let result = self.variant_skin.get_or_init(|| {
-                let stage = key4_stage(shaders, &device.limits()).map_err(|e| format!("variant vertex stage: {e:?}"))?;
-                SkinPipeline::new(device, &body.actor_layouts().0[1], &body.ps, &stage)
-                    .map_err(|e| format!("variant skin pipeline: {e:?}"))
-            });
+            let _span = d2r_assets::hitch::span("monster variant skin pipeline");
+            let result = self.variant_skin.get_or_init(|| variant_skin_build(device, body, set));
             result.as_ref().map_err(|e| crate::Error::Invalid(e.clone()))
+        }
+
+        /// Makes the [`Self::variant_skin`] pipeline on a worker once a colour-variant kind and the body pipeline are there;
+        /// a unit bound earlier waits for that build.
+        pub(crate) fn variant_skin_ahead(&mut self, device: &wgpu::Device, set: impl FnOnce() -> Option<std::sync::Arc<ActorSet>>) {
+            if self.variant_skin_asked || !cold_ahead_on() {
+                return;
+            }
+            let Some((body, set)) = self.pipeline.as_ref().and_then(|p| Some((p.clone(), set()?))) else { return };
+            self.variant_skin_asked = true;
+            let (slot, device) = (self.variant_skin.clone(), device.clone());
+            let spawned = crate::host_jobs::Builder::new().name("variant skin pipe".into()).spawn(move || {
+                let _ = slot.get_or_init(|| variant_skin_build(&device, &body, &set));
+            });
+            if let Err(e) = spawned {
+                println!("906 variant skin worker not started ({e}); the pipeline is made at its first bind");
+            }
         }
 
         pub(crate) fn state_rows(&self, shift: u32) -> Option<&[u8]> {
