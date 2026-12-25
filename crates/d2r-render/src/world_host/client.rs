@@ -1405,10 +1405,10 @@ impl WorldScene {
         let p = act_to_plan_hd(xz, self.plan_origin_tiles);
         let y = self.src.as_ref().and_then(|s| s.floor.unit_height(p[0], p[1])).unwrap_or(0.0);
         let at = crate::unit_ray::feet(p, y);
-        let caster = self.local_hero.map(|h| h.ground_hd);
+        let caster = event.caster.map(|(_, xz)| act_to_plan_hd(xz, self.plan_origin_tiles)).or(self.local_hero.map(|h| h.ground_hd));
         let from = caster.map_or(at, |p| crate::unit_ray::feet(p, self.src.as_ref().and_then(|s| s.floor.unit_height(p[0], p[1])).unwrap_or(y)));
         let input = other_casts::cast_input(from, at, "", 0.0, 0.0);
-        crate::classfx::double_throw::set_context_caster(None);
+        crate::classfx::double_throw::set_context_caster(event.caster.map(|(id, _)| id));
         let refusal = other_casts::start_event(&mut self.scene.p_streamer, &self.scene.args.root, &cast, &input).map_or_else(Some, |started| started.refusal());
         refusal.and_then(|e| withhold(&e))
     }
@@ -3172,6 +3172,9 @@ impl WorldFrameHost for WorldScene {
     fn skill_event(&mut self, event: crate::world_frame::SkillEvent) -> Option<String> {
         use crate::map_particles::castapi::storm_server as storm;
         let skill_retail = d2r_assets::skill_identity::retail(event.skill);
+        if skill_retail && event.caster.is_some() {
+            return None;
+        }
         if skill_retail && let Some(xz) = event.at_xz {
             let p = act_to_plan_hd(xz, self.plan_origin_tiles);
             let y = self.src.as_ref().and_then(|s| s.floor.unit_height(p[0], p[1])).unwrap_or(0.0);
