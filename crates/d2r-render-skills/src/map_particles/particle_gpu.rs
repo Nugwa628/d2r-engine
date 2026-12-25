@@ -3087,11 +3087,11 @@ impl MapParticlesGpu {
             });
         }
         let (svb, sib) = &streamer.catalogue.effects[&inst.key].geometry[d.record];
-        if let Some(kind) = super::batch::classify(behind_caster, pass, billboard_pair, lit, super::batch::on(), &bank[..], &stream[..], custom_vb.as_deref(), svb, sib) {
+        if let Some(kind) = super::batch::classify(pass, billboard_pair, lit, super::batch::on(), &bank[..], &stream[..], custom_vb.as_deref(), svb, sib) {
             let cross_instance = kind == super::batch::Kind::Quad && super::batch::cross_instance_on() && !crate::classfx::war_cry_trace::enabled();
             let bank_hash = super::batch::bank_hash(&bank[..]);
             let member = PendingMember { bank, stream, record_id, atlas_tile, bend_corners, own: custom_vb.take() };
-            self.join(d.instance, record_id, group_id, pass, lit, kind, cross_instance, bank_hash, camera.model_view, member);
+            self.join(d.instance, record_id, group_id, pass, behind_caster, lit, kind, cross_instance, bank_hash, camera.model_view, member);
             return Ok(());
         }
         let shared = &streamer.catalogue.effects[&inst.key].geometry[d.record].0;
@@ -3110,9 +3110,10 @@ impl MapParticlesGpu {
         Ok(())
     }
     #[allow(clippy::too_many_arguments)]
-    fn join(&mut self, instance: u64, record_id: usize, group_id: usize, pass: ParticlePass, lit: bool, kind: super::batch::Kind, cross_instance: bool, bank_hash: u64, mv: M4, member: PendingMember) {
+    fn join(&mut self, instance: u64, record_id: usize, group_id: usize, pass: ParticlePass, behind_caster: bool, lit: bool, kind: super::batch::Kind, cross_instance: bool, bank_hash: u64, mv: M4, member: PendingMember) {
         let rkey = self.records.key_by_id(record_id);
-        let pass_lvl = pass as u8 | self.transp.as_ref().map_or(0, |t| t.level(&rkey.0, rkey.1, false, pass)) << 4;
+        let level = self.transp.as_ref().map_or(0, |t| t.level(&rkey.0, rkey.1, behind_caster, pass));
+        let pass_lvl = super::batch::pass_key(pass, level, behind_caster);
         let scope = if cross_instance { 0 } else { instance };
         let key = (scope, group_id, pass_lvl, bank_hash, kind);
         if let Some(&i) = self.open.get(&key) {
@@ -3124,7 +3125,7 @@ impl MapParticlesGpu {
         }
         self.open.insert(key, self.batches.len());
         self.batches.push(Pending { item: self.frame_items.len(), record_id, mv, kind, lit, cross_instance, members: vec![member] });
-        self.frame_items.push(Item { instance, pass, behind_caster: false, record_id, group_id, ring: usize::MAX, vb: None, batch: None });
+        self.frame_items.push(Item { instance, pass, behind_caster, record_id, group_id, ring: usize::MAX, vb: None, batch: None });
     }
     /// Places one built batch: its bank page and vertices in the frame ring, its SoA stream and indices in the batch rings.
     pub(super) fn place_batch(&mut self, item: usize, members: usize, built: &super::batch::BatchScratch, st: &mut ParticleGpuStats) {
@@ -3795,7 +3796,11 @@ impl MapParticlesGpu {
         ts: Option<wgpu::RenderPassTimestampWrites<'_>>,
         st: &mut ParticleGpuStats,
     ) -> Result<()> {
-        let mut remaining = items;
+        let mut items = items.to_vec();
+        if kind != ParticlePass::Opaque {
+            items.sort_by_key(|i| i.behind_caster); // Order-independent blends: one pass for each depth
+        }
+        let mut remaining = &items[..];
         let mut liquid_done = kind != ParticlePass::Weighted;
         loop {
             let use_caster = |i: &Item| i.behind_caster && caster.is_some();

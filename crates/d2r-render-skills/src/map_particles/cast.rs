@@ -2761,6 +2761,8 @@ pub struct CastFx {
     key: String,
     inst: EffectInstance,
     curse_area: Option<CurseAreaFx>,
+    /// The other places this simulation is drawn at: instance serial, offset from the anchor.
+    copies: Vec<(u64, [f32; 3])>,
     bone_spear: Option<Box<crate::classfx::bone_spear::FlightSource>>,
     /// Unit start (cast origin floor); simulation space origin.
     anchor: [f32; 3],
@@ -3571,6 +3573,17 @@ impl CastFx {
         self.unit_flight = missile_row(missile).filter(|row| row.collide_kill).and_then(|row| super::hitend::UnitFlight::weapon(&row, self.range_s, "", skill, 0));
     }
 
+    /// Whether each instance of `program` runs as a source owner of its own.
+    pub fn strict_owner(program: &str) -> bool {
+        crate::classfx::necro_curse::area_profile(program).is_ok_and(|profile| profile.is_some())
+    }
+
+    /// Draws this simulation at each of `offsets` from its anchor as well.
+    pub fn set_copies(&mut self, offsets: &[[f32; 3]]) {
+        let first = CAST_COUNTER.fetch_add(offsets.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.copies = (first..).map(|n| CAST_SERIAL_BASE + n % (CAST_SERIAL_BASE - 1)).zip(offsets.iter().copied()).collect();
+    }
+
     /// The monster contact of a mod missile.
     pub fn set_contact(&mut self, contact: Option<Box<super::hitend::UnitFlight>>) {
         self.unit_flight = contact;
@@ -3870,7 +3883,7 @@ impl CastFx {
             revealed_missile: None,
             standard_stage_at: None, motion: None, running_for_life: unit.running_for_life,
             light: unit.light, host_ints: unit.host_ints, unit_flight: None, nova_follow: None, hit_end_s: None, hostile: None,
-            other: None, fire_cast: None, curse_area: None,
+            other: None, fire_cast: None, curse_area: None, copies: Vec::new(),
             culled: false, needs_repack: false, active_light_range, late, held_since: None, catch_up: false,
         })
     }
@@ -3947,6 +3960,7 @@ impl CastFx {
                 other: None,
             fire_cast: None,
             curse_area,
+            copies: Vec::new(),
             bone_spear: None,
             culled: false,
             needs_repack: false,
@@ -4750,10 +4764,17 @@ impl CastFx {
             out.push((inst, spiral));
             out.push((ginst, ground));
         } else {
+            out.extend(self.copies.iter().map(|&(serial, offset)| (copied(&inst, serial, offset), recs.clone())));
             out.push((inst, recs));
         }
         Some(out)
     }
+}
+
+/// `inst` drawn once more, `offset` away.
+fn copied(inst: &ParticleInstance, serial: u64, offset: [f32; 3]) -> ParticleInstance {
+    let world_bounds = std::array::from_fn(|i| inst.world_bounds[i] + offset[i % 3]);
+    ParticleInstance { serial, entity_id: serial - CAST_SERIAL_BASE, world: mat(&inst.world, &translate(offset)), world_bounds, ..inst.clone() }
 }
 
 /// castapi: what a skill's `spawn` sees of the cast `c` (release point from the cast clip, release bone offset).
@@ -4979,6 +5000,7 @@ fn caster_layer(state: &mut State, plan: &MissilePlan, cp: &CasterPlan, scale: f
                 other: None,
             fire_cast: None,
             curse_area: None,
+            copies: Vec::new(),
             bone_spear: None,
             culled: false,
             needs_repack: false,
@@ -9131,6 +9153,7 @@ mod shape_frame_tests {
                 other: None,
                 fire_cast: None,
                 curse_area: None,
+                copies: Vec::new(),
                 bone_spear: None,
                 culled: false,
                 needs_repack: false,

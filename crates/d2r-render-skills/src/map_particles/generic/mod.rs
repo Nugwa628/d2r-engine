@@ -13,6 +13,7 @@ pub(crate) mod cltdo_a;
 pub(crate) mod cltdo_b;
 pub(crate) mod create;
 pub mod flight;
+pub mod share;
 pub(crate) mod lob;
 pub(crate) mod misshit;
 pub(crate) use misshit::with_targets;

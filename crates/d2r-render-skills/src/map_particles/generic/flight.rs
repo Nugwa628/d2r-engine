@@ -55,6 +55,9 @@ impl EffectMotion for Flown {
     fn gone(&self) -> bool {
         self.born.is_some_and(|born| self.end.before(born)) || self.inner.gone()
     }
+    fn left_behind(&self) -> bool {
+        self.born.is_some() || self.inner.left_behind()
+    }
     fn speed_at(&self, t: f32) -> f32 {
         self.inner.speed_at(t)
     }
