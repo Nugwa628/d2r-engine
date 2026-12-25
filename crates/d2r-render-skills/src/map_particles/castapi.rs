@@ -428,7 +428,7 @@ pub fn castable(skill: u32) -> std::result::Result<(), String> {
 fn castable_from(presenter: Presenter, skill: u32) -> std::result::Result<(), String> {
     match presenter {
         Presenter::Retail => super::cast::status(skill),
-        Presenter::Generic => Ok(()),
+        Presenter::Generic | Presenter::NoMissile => Ok(()),
         Presenter::Withheld(reason) => Err(reason),
     }
 }
@@ -443,6 +443,8 @@ pub enum Presenter {
     Retail,
     /// A repurposed or mod-added id whose function ids all resolve: [`generic_cast`] draws it.
     Generic,
+    /// A repurposed or mod-added skill whose rows name no missile art: its cast overlay and its states are all it shows.
+    NoMissile,
     /// Neither draws it; the reason names the skill row and the unported or refused function ids, or the missing overlay row.
     Withheld(String),
 }
@@ -453,10 +455,25 @@ pub struct GenericCast {
     plan: Arc<generic::GenericPlan>,
 }
 
+/// [`generic_pack_plan`] read through `read`; `Err` is the cast's own refusal.
+pub(crate) fn resolve_pack_plan(read: Read, skill: u32) -> std::result::Result<MissilePlan, String> {
+    let cast = GenericCast::resolve(read, skill).map(|c| c.pack_plan());
+    let event = GenericCast::resolve_event(read, skill, 0).ok().flatten().map(|c| c.pack_plan());
+    match cast {
+        Ok(cast) => Ok(joined_plans(Some(cast), event).expect("the cast plan is present")),
+        Err(e) => event.ok_or(e),
+    }
+}
+
 impl GenericCast {
     /// Resolve `skill`: creation, `cltdofunc` and every missile's client functions; `Err` names the first unported or refused id.
     pub fn resolve(read: Read, skill: u32) -> std::result::Result<Self, String> {
         generic::plan(read, skill, GENERIC_LEVEL).map(|plan| Self { plan: Arc::new(plan) })
+    }
+
+    /// What the server skill event `param` of `skill` draws; `Ok(None)` when its row names nothing for it.
+    pub fn resolve_event(read: Read, skill: u32, param: u32) -> std::result::Result<Option<Self>, String> {
+        Ok(generic::event_plan(read, skill, GENERIC_LEVEL, param)?.map(|plan| Self { plan: Arc::new(plan) }))
     }
 
     pub fn skill(&self) -> u32 {
@@ -546,6 +563,7 @@ fn presenter_with(read: Read, skill: u32, retail: bool) -> (Presenter, Option<Ge
     }
     match GenericCast::resolve(read, skill) {
         Ok(cast) => (Presenter::Generic, Some(cast)),
+        Err(_) if generic::draws_no_missile(read, skill) == Ok(true) => (Presenter::NoMissile, None),
         Err(e) => (Presenter::Withheld(withheld_reason(read, skill, &e)), None),
     }
 }
@@ -590,6 +608,39 @@ pub fn presenter(skill: u32) -> Presenter {
 /// The generic presenter of `skill`: `Some` exactly when [`presenter`] is [`Presenter::Generic`].
 pub fn generic_cast(skill: u32) -> Option<GenericCast> {
     resolved(skill).1
+}
+
+type EventResult = std::result::Result<Option<GenericCast>, String>;
+static EVENTS: Mutex<BTreeMap<(u32, u32), EventResult>> = Mutex::new(BTreeMap::new());
+
+/// [`GenericCast::resolve_event`] of the active game, resolved once per skill id and event and process.
+pub fn event_cast(skill: u32, param: u32) -> EventResult {
+    if let Some(found) = EVENTS.lock().ok().and_then(|g| g.get(&(skill, param)).cloned()) {
+        return found;
+    }
+    let game = d2r_assets::gamefiles::active().ok_or_else(|| format!("skill {skill}: no game files are active"))?;
+    let found = GenericCast::resolve_event(&|rel: &str| game.read(rel).map_err(|e| format!("{rel}: {e}")), skill, param);
+    if let Ok(mut g) = EVENTS.lock() {
+        g.insert((skill, param), found.clone());
+    }
+    found
+}
+
+/// Every program the casts and the server events of `skill` can place, as one plan; `None` when neither draws a missile.
+pub fn generic_pack_plan(skill: u32) -> Option<MissilePlan> {
+    let cast = generic_cast(skill).map(|c| c.pack_plan());
+    let event = event_cast(skill, 0).ok().flatten().map(|c| c.pack_plan());
+    joined_plans(cast, event)
+}
+
+pub(crate) fn joined_plans(cast: Option<MissilePlan>, event: Option<MissilePlan>) -> Option<MissilePlan> {
+    match (cast, event) {
+        (Some(mut cast), Some(event)) => {
+            cast.subs.push(unit_sub(event));
+            Some(cast)
+        }
+        (cast, event) => cast.or(event),
+    }
 }
 
 /// Forget the WITHHELD lines already said (world reset).
@@ -1275,11 +1326,12 @@ mod generic_host_tests {
     use super::super::cast::{MISSILES_JSON, MISSILES_TXT, SKILLS_TXT};
     use serde_json::json;
 
-    const SKILLS: &str = "skill\t*Id\tsrvdofunc\tsrvmissile\tcltdofunc\n\
-        retail_bolt\t901\t\tgenbolt\t\n\
-        mod_bolt\t902\t\tgenbolt\t\n\
-        mod_unported\t903\t17\t\t\n\
-        mod_unknown_cast\t904\t\tgenbolt\t4242\n";
+    const SKILLS: &str = "skill\t*Id\tsrvdofunc\tsrvmissile\tcltdofunc\tcltmissilea\n\
+        retail_bolt\t901\t\tgenbolt\t\t\n\
+        mod_bolt\t902\t\tgenbolt\t\t\n\
+        mod_unported\t903\t17\t\t\tgenbolt\n\
+        mod_unknown_cast\t904\t\tgenbolt\t4242\tgenbolt\n\
+        mod_summon\t905\t17\t\t\t\n";
     const MISSILES: &str = "Missile\t*ID\tVel\tRange\tpCltHitFunc\tcHitPar1\tcHitPar2\tcHitPar3\tCltHitSubMissile1\n\
         genbolt\t300\t12\t30\t1\t3\t1\t0\tsubone\n\
         subone\t301\t\t20\t\t\t\t\t\n";
@@ -1337,6 +1389,13 @@ mod generic_host_tests {
         assert!(hits.iter().all(|u| u.program.ends_with("test/subone.particles") && (u.delay_s - (units[0].delay_s + units[0].life_s)).abs() < 1e-4));
         let packed: Vec<String> = generic.pack_plan().all().iter().map(|p| p.program.clone()).collect();
         assert!(packed.iter().any(|p| p.ends_with("genbolt.particles")) && packed.iter().any(|p| p.ends_with("subone.particles")), "{packed:?}");
+    }
+
+    #[test]
+    fn a_skill_without_client_missile_art_is_castable_and_draws_none() {
+        let (presenter, cast) = presented(905, false);
+        assert_eq!((&presenter, cast.is_none()), (&Presenter::NoMissile, true));
+        assert_eq!(castable_from(presenter, 905), Ok(()));
     }
 
     #[test]

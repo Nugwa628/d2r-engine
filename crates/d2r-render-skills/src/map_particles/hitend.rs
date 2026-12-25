@@ -747,6 +747,13 @@ impl UnitFlight {
         self.contact_state.owner_has_pierce = chance > 0;
         self.contact_state.pierce_index = d2r_game::missile_unit_hit::roll_pierce_index(chance.max(0), seed);
     }
+    /// [`Self::set_pierce`] at the known chance of the casting player (`Caster::other`).
+    pub(crate) fn set_caster_pierce(&mut self, caster: Option<u32>) {
+        use crate::classfx::double_throw::{ID, pierce_of};
+        if self.row.pierce {
+            self.set_pierce(pierce_of(caster, self.skill_id == ID && crate::skill_identity::retail(ID)));
+        }
+    }
     /// A path flight not yet advanced switches to the classic per-update
     /// unit test on `steps` (see [`UnitSteps`]). `D2R_CHARGED_CELLS=0` keeps the drawn-path sampling.
     /// Returns whether it switched.
@@ -1315,6 +1322,21 @@ mod tests {
             let mut later = UnitFlight::weapon(&row, 2., "Attack", 0, 0).unwrap();
             assert!(later.advance(2., 0, &mut dead, &at).is_empty(), "a body on the ground");
         }
+    }
+
+    #[test]
+    fn a_skill_arrow_takes_the_known_pierce_chance_of_its_caster() {
+        let hits = |pierce: bool, chance: i32| {
+            crate::classfx::double_throw::set_pierce(Some(93_001), chance, 0);
+            let mut units = List(vec![TargetUnit::monster(9301, [20, 5], 2), TargetUnit::monster(9302, [30, 5], 2)], Vec::new(), false);
+            let row = MissileRow { name: "firearrow".into(), pierce, ..bolt_row() };
+            let mut f = UnitFlight::straight(Arc::new(row), open_grid(64, 64), [11.0, 0.0, 11.0], [1.0, 0.0, 0.0], "Fire Arrow", 7);
+            f.set_caster_pierce(Some(93_001));
+            (1..=60).flat_map(|k| f.advance(k as f32 / 25.0, 0, &mut units, &floor)).map(|h| (h.unit, h.removed)).collect::<Vec<_>>()
+        };
+        assert_eq!(hits(true, 0), [(9301, true)]);
+        assert_eq!(hits(true, 100), [(9301, false), (9302, false)]);
+        assert_eq!(hits(false, 100), [(9301, true)], "the row allows no pierce");
     }
 
     #[test]

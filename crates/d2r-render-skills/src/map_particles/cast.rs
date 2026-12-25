@@ -2030,9 +2030,9 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
     if d2r_assets::gamefiles::active().is_some_and(|game| game.has_overlays()) {
         for id in read(SKILLS_TXT).map(|b| tsv_rows(&b)).unwrap_or_default().iter().filter_map(|r| int(r, "*Id").and_then(|i| u32::try_from(i).ok())) {
             if retail(id) { continue; }
-            // Resolved here for the casts too: a presenter first asked for in play parses both tables on the frame thread.
-            let cast = super::castapi::generic_cast(id);
-            if let Some(gc) = cast.filter(|_| !plans.contains_key(&id)) { plans.insert(id, Ok(gc.pack_plan())); }
+            // Resolved here for the casts and server events too: a presenter first asked for in play parses both tables on the frame thread.
+            let plan = super::castapi::generic_pack_plan(id);
+            if let Some(p) = plan.filter(|_| !plans.contains_key(&id)) { plans.insert(id, Ok(p)); }
         }
     }
     lap("generic plans", &mut build_timings);
@@ -2324,6 +2324,41 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
     Some(State { plans, timelines, effects, announced: BTreeSet::new(), missiles, lazy: None })
 }
 
+fn direct_base_options() -> crate::prepared::packaging::PackOptions {
+    crate::prepared::packaging::PackOptions {
+        soft_all_records: true,
+        painted_meshes: true,
+        axial_quads: true,
+        default_mesh_adapter: true,
+        soft_billboards: super::castapi::druid::soft_billboard_on(),
+        light_receiver: true,
+        ..Default::default()
+    }
+}
+
+fn direct_options(p: &MissilePlan, spec: &crate::prepared::packaging::EffectSpec, opt: crate::prepared::packaging::PackOptions) -> crate::prepared::packaging::PackOptions {
+    let opt = missile_pack_options(spec, p, opt);
+    let opt = super::castapi::druid::armageddon_pack_options(p, spec, opt);
+    let opt = super::castapi::boss_deaths::catapult_pack_options(p, spec, opt);
+    #[cfg(feature = "map-viewer")]
+    let opt = super::castapi::revealed_missiles::fire_options(p, opt);
+    opt
+}
+
+/// The programs of `plan` that do not bind, each with the reason a cast would get.
+#[cfg(test)]
+pub(crate) fn unbound_programs(repo: &Path, plan: &MissilePlan) -> Vec<(String, String)> {
+    use crate::prepared::packaging::direct::{DirectSession, bind_direct_effect};
+    let legacy = repo.join(EXTRACTED);
+    let session = DirectSession::shared(&legacy).unwrap_or_else(|e| panic!("{}", e.0));
+    unique_bindings(std::slice::from_ref(plan)).into_iter().filter_map(|p| {
+        let spec = missile_pack_spec(&p);
+        let opt = direct_options(&p, &spec, direct_base_options());
+        let bound = bind_direct_effect(&session, &spec, &opt).map_err(|e| e.0).and_then(|e| NativeEffect::load(&legacy, e).map_err(|e| e.to_string()));
+        Some((p.program, bound.err()?))
+    }).collect()
+}
+
 /// Build cast plans directly in memory from `.particles`
 /// via `DirectSession` + `bind_direct_effect` + `NativeEffect::load` — zero 600-frame `.pack`
 /// bake, zero `<prepared>/cast-sorc*` disk writes, zero PNG conversions.
@@ -2373,24 +2408,12 @@ fn build_phased_direct(
     super::castbg::conversion_step(1, 1);
 
     let ok_plans: Vec<MissilePlan> = plans.values().filter_map(|p| p.as_ref().ok().cloned()).collect();
-    let base_opt = crate::prepared::packaging::PackOptions {
-        soft_all_records: true,
-        painted_meshes: true,
-        axial_quads: true,
-        default_mesh_adapter: true,
-        soft_billboards: super::castapi::druid::soft_billboard_on(),
-        light_receiver: true,
-        ..Default::default()
-    };
+    let base_opt = direct_base_options();
     let unique: Vec<MissilePlan> = unique_bindings(&ok_plans);
     let mut job_specs: std::collections::HashMap<String, (crate::prepared::packaging::EffectSpec, crate::prepared::packaging::PackOptions, String)> =
         std::collections::HashMap::new();
     for (spec, p) in pack_specs(&unique).into_iter().zip(&unique) {
-        let opt = missile_pack_options(&spec, p, base_opt.clone());
-        let opt = super::castapi::druid::armageddon_pack_options(p, &spec, opt);
-        let opt = super::castapi::boss_deaths::catapult_pack_options(p, &spec, opt);
-        #[cfg(feature = "map-viewer")]
-        let opt = super::castapi::revealed_missiles::fire_options(p, opt);
+        let opt = direct_options(p, &spec, base_opt.clone());
         job_specs.entry(p.program.to_ascii_lowercase()).or_insert((spec, opt, p.skill_name.clone()));
     }
     for p in &ok_plans {
@@ -2774,6 +2797,8 @@ pub struct CastFx {
     unit_flight: Option<Box<super::hitend::UnitFlight>>,
     /// Age (s) at which a unit hit removed the missile: it rests there, whatever its motion says.
     hit_end_s: Option<f32>,
+    /// A monster's missile vs the players and their minions.
+    hostile: Option<Box<super::defenders::HostileFlight>>,
     /// Frost Nova / Nova ring missile that follows the moving caster (None = SOURCE placement).
     nova_follow: Option<(crate::runcast::NovaFollow, f32, crate::map_avatar::AvatarId)>,
     /// The fire cast overlay split (spiral follows, glowing ground stays).
@@ -3191,6 +3216,9 @@ impl CastFx {
                     }
                     _ => None,
                 };
+                if let Some(flight) = &mut fx.unit_flight {
+                    flight.set_caster_pierce(caster.other);
+                }
                 fx.nova_follow = crate::runcast::nova_follow(c.skill, c.origin, c.avatar)
                     .filter(|_| caster.other.is_none()).map(|n| (n, plan.range_s(), c.avatar));
                 out.push(fx);
@@ -3542,6 +3570,16 @@ impl CastFx {
         self.unit_flight = missile_row(missile).filter(|row| row.collide_kill).and_then(|row| super::hitend::UnitFlight::weapon(&row, self.range_s, "", skill, 0));
     }
 
+    /// A missile that a wall ends before its range stays at the wall.
+    pub(crate) fn rest_at_end(&mut self) {
+        (self.hit_end_s, self.running_for_life) = (Some(self.range_s), true);
+    }
+
+    /// The missile of a monster on a straight `course` (direction, speed) ends at the player or minion it touches.
+    pub(crate) fn end_at_defenders(&mut self, missile: &str, course: Option<([f32; 3], f32)>) {
+        self.hostile = missile_row(missile).zip(course).and_then(|(row, (dir, speed))| super::defenders::HostileFlight::new(&row, self.anchor, dir, speed, self.range_s));
+    }
+
     /// The impact effects of a monster missile end: the end's hit result (client hit
     /// dispatcher) places the ExplosionMissile / client hit sub-missiles of the flight's plan at the flight's end
     /// position (launch height), facing the launch direction; the HitSound goes to sound. Rules:
@@ -3632,7 +3670,8 @@ impl CastFx {
         let mut guard = STATE.lock().map_err(|_| bad("cast state poisoned"))?;
         let state = Option::as_mut(&mut *guard).ok_or_else(|| bad("cast effects not loaded"))?;
         if !state.has_effect_or_lazy(&u.program) {
-            let e = catalogue.effects.get(&u.program).ok_or_else(|| bad(format!("{} not in the catalogue", u.program)))?;
+            let refusal = || state.lazy.as_ref().and_then(|l| l.refusal(&u.program)).unwrap_or_else(|| format!("{} not in the catalogue", u.program));
+            let e = catalogue.effects.get(&u.program).ok_or_else(|| bad(refusal()))?;
             let hitch_span = d2r_assets::hitch::span(format!("cast equipment effect load {}", u.program));
             // The program loaded off the frame thread at catalogue time (effect_preload), else inline.
             let n = Arc::new(match crate::effect_preload::take(&u.program) {
@@ -3820,7 +3859,7 @@ impl CastFx {
             #[cfg(feature = "map-viewer")]
             revealed_missile: None,
             standard_stage_at: None, motion: None, running_for_life: unit.running_for_life,
-            light: unit.light, host_ints: unit.host_ints, unit_flight: None, nova_follow: None, hit_end_s: None,
+            light: unit.light, host_ints: unit.host_ints, unit_flight: None, nova_follow: None, hit_end_s: None, hostile: None,
             other: None, fire_cast: None, curse_area: None,
             culled: false, needs_repack: false, active_light_range, late, held_since: None, catch_up: false,
         })
@@ -3894,7 +3933,7 @@ impl CastFx {
             light: u.light,
             host_ints: u.host_ints,
             unit_flight: None,
-                nova_follow: None, hit_end_s: None,
+                nova_follow: None, hit_end_s: None, hostile: None,
                 other: None,
             fire_cast: None,
             curse_area,
@@ -3980,8 +4019,8 @@ impl CastFx {
         } else {
             path_flight(state, &fx.report.missile_row, (fx.range_s * CLASSIC_HZ).round() as i32, &plan.skill_name, c.skill)
         };
-        if let Some(flight) = fx.unit_flight.as_mut().filter(|_| c.skill == crate::classfx::double_throw::ID && retail(c.skill)) {
-            flight.set_pierce(crate::classfx::double_throw::pierce_of(crate::classfx::double_throw::context_caster(), true));
+        if let Some(flight) = fx.unit_flight.as_mut() {
+            flight.set_caster_pierce(crate::classfx::double_throw::context_caster());
         }
         // A motion with committed path updates tests units per update.
         if let (Some(f), Some(steps)) = (fx.unit_flight.as_mut(), fx.motion.as_ref().and_then(|m| m.unit_steps())) {
@@ -4179,6 +4218,9 @@ impl CastFx {
             if let Some(flight) = self.unit_flight.as_mut() {
                 watch_targets(flight, -elapsed);
             }
+            if let Some(hostile) = self.hostile.as_mut() {
+                hostile.wait(-elapsed);
+            }
             return Ok(());
         }
         let first = self.report.live_ticks;
@@ -4252,6 +4294,13 @@ impl CastFx {
                 if let Some(f) = self.unit_flight.as_mut() {
                     f.shift_q16(shift);
                 }
+            }
+        }
+        if !self.report.finished && let Some(hostile) = self.hostile.as_mut() {
+            let age = ((last - 1) as f32 / 60.0).min(self.range_s);
+            if let Some(end) = hostile.advance(age, start + f64::from(self.release_delay_s), now).filter(|end| *end < self.range_s) {
+                (self.range_s, self.hit_end_s, self.running_for_life) = (end, Some(end), true);
+                self.hostile = None;
             }
         }
         // Missile vs unit up to the last tick due now; a removing hit ends the missile at its hit
@@ -4902,7 +4951,7 @@ fn caster_layer(state: &mut State, plan: &MissilePlan, cp: &CasterPlan, scale: f
         light: true,
         host_ints: Vec::new(),
         unit_flight: None,
-                nova_follow: None, hit_end_s: None,
+                nova_follow: None, hit_end_s: None, hostile: None,
                 other: None,
             fire_cast: None,
             curse_area: None,
@@ -6004,10 +6053,15 @@ fn lifecycle(casts: &mut [CastFx]) {
     super::castapi::publish_missiles(events, live);
 }
 
+/// Drawn missiles end at the units they touch in the connected client.
+pub(super) fn connected_hits() -> bool {
+    crate::map_player_hit::server_owned_resources() && sched::client_missile_hit_fx()
+}
+
 /// Runs a model missile's monster contacts up to `age_s` (connected: visual only).
 pub(super) fn advance_contact(flight: &mut super::hitend::UnitFlight, age_s: f32, born: f64, at: &dyn Fn(f32) -> [f32; 3]) -> Vec<super::hitend::Strike> {
     let spawn_frame = (born * CLASSIC_HZ as f64).floor().max(0.0) as u64;
-    if crate::map_player_hit::server_owned_resources() && sched::client_missile_hit_fx() {
+    if connected_hits() {
         return flight.advance(age_s, spawn_frame, &mut ExternalVisualUnits::snapshot(), at);
     }
     crate::map_units::with_units(|reg| flight.advance(age_s, spawn_frame, reg, at))
@@ -6015,7 +6069,7 @@ pub(super) fn advance_contact(flight: &mut super::hitend::UnitFlight, age_s: f32
 
 /// Lets a missile that waits for its release watch the living monsters (connected).
 pub(super) fn watch_targets(flight: &mut super::hitend::UnitFlight, wait_s: f32) {
-    if wait_s <= super::hitend::WATCH_S && crate::map_player_hit::server_owned_resources() && sched::client_missile_hit_fx() {
+    if wait_s <= super::hitend::WATCH_S && connected_hits() {
         flight.watch(&ExternalVisualUnits::snapshot());
     }
 }
@@ -6387,11 +6441,11 @@ pub(super) fn select(s: &mut ParticleStreamer, now: f64, view: &M4, projection: 
         }
     }
     for l in super::castapi::trap::take_monster_model_launches() {
-        let contact = missile_row(&l.missile).filter(|_| l.hits_monsters).and_then(|row| super::hitend::UnitFlight::weapon(&row, l.life_s, "Attack", crate::classfx::amazon::ATTACK, 0));
-        if !super::castapi::modelmissile::launch_weapon(&l.missile, l.origin, l.dir, l.speed, l.life_s, now + f64::from(l.delay_s), contact) {
+        if !super::castapi::modelmissile::launch_monster_shot(&l, now) {
             println!("906 monster model missile {} not drawn (model missiles off or row not registered)", l.missile);
         }
     }
+    super::defenders::tick(now);
     super::castapi::modelmissile::tick(now);
     for e in crate::map_monster_missile::take_ends() {
         match CastFx::monster_end_fx(&e) {
@@ -9046,7 +9100,7 @@ mod shape_frame_tests {
                 light: light_range > 0.0,
                 host_ints: Vec::new(),
                 unit_flight: None,
-                nova_follow: None, hit_end_s: None,
+                nova_follow: None, hit_end_s: None, hostile: None,
                 other: None,
                 fire_cast: None,
                 curse_area: None,

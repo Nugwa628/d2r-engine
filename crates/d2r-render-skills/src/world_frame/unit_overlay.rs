@@ -1,5 +1,8 @@
 //! Connected one-shot overlay seam. The client owns packet custody and assignment identity.
 
+#[cfg(feature = "map-particles")]
+pub mod table_rows;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OverlayPose {
     pub at: [f32; 3],
@@ -418,10 +421,14 @@ pub fn npc_alert_on() -> bool {
     std::env::var("D2R_NPC_ALERT").map_or(true, |v| v.trim() != "0")
 }
 
-/// Every row the overlay host prepares: the one-shot rows, the held rows (with the NPC alert) and the ground-item gleam.
+/// Every row the overlay host prepares: the one-shot rows, the held rows (with the NPC alert), the ground-item gleam and
+/// the rows of repurposed or mod-added skills ([`table_rows`]).
 pub fn all_assets() -> impl Iterator<Item = &'static OverlayAsset> {
-    OVERLAY_ASSETS.iter().chain(HOLDS.iter().filter(|_| holds_on()))
-        .chain(std::iter::once(&ITEM_GLEAM).filter(|_| item_gleam_on()))
+    let rows = OVERLAY_ASSETS.iter().chain(HOLDS.iter().filter(|_| holds_on()))
+        .chain(std::iter::once(&ITEM_GLEAM).filter(|_| item_gleam_on()));
+    #[cfg(feature = "map-particles")]
+    let rows = rows.chain(table_rows::assets().filter(|_| holds_on()));
+    rows
 }
 
 #[cfg(test)]
