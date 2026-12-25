@@ -510,22 +510,36 @@ pub struct Viewer {
 pub struct StatViewer<'a> {
     pub level: Option<u32>,
     pub attributes: Option<&'a BTreeMap<u16, u32>>,
+    pub totals: Option<&'a [(u16, i32)]>,
 }
 
 impl<'a> StatViewer<'a> {
     pub fn from_level(level: Option<u32>) -> Self {
-        Self { level, attributes: None }
+        Self { level, attributes: None, totals: None }
     }
 
     pub fn with_attributes(level: Option<u32>, attributes: &'a BTreeMap<u16, u32>) -> Self {
-        Self { level, attributes: Some(attributes) }
+        Self { level, attributes: Some(attributes), totals: None }
+    }
+
+    pub fn with_totals(mut self, totals: &'a [(u16, i32)]) -> Self {
+        if !totals.is_empty() {
+            self.totals = Some(totals);
+        }
+        self
     }
 
     pub fn stat_value(&self, id: u16) -> Option<u32> {
         if id == STAT_LEVEL {
             return self.level.or_else(|| self.attributes.and_then(|attrs| attrs.get(&id).copied()));
         }
-        self.attributes.and_then(|attrs| attrs.get(&id).copied())
+        if let Some(totals) = self.totals {
+            if let Some(&(_, value)) = totals.iter().find(|&&(stat, _)| stat == id) {
+                return Some(value.max(0) as u32);
+            }
+            return Some(self.attributes.and_then(|attrs| attrs.get(&id).copied()).unwrap_or(0));
+        }
+        self.attributes.map(|attrs| attrs.get(&id).copied().unwrap_or(0))
     }
 }
 
@@ -633,13 +647,17 @@ fn format_stat_lines_inner(
             keyed.push((prio(a).max(prio(b)), a, StatLine::Text { ids: vec![a, b], text: line }));
             continue;
         }
-        if (socketed || extended) && complete && let (Some(min), Some(max)) = (va, vb)
-            && let Some(line) = socket_pair(text, a, min, max)
-        {
-            merged.remove(&(a, 0));
-            merged.remove(&(b, 0));
-            keyed.push((prio(a).max(prio(b)), a, StatLine::Text { ids: vec![a, b], text: line }));
-            continue;
+        if (socketed || extended) && complete && (a, b) != (17, 18) && let (Some(min), Some(max)) = (va, vb) {
+            match socket_pair(text, a, min, max) {
+                PairLine::Combined(line) => {
+                    merged.remove(&(a, 0));
+                    merged.remove(&(b, 0));
+                    keyed.push((prio(a).max(prio(b)), a, StatLine::Text { ids: vec![a, b], text: line }));
+                    continue;
+                }
+                PairLine::Separate => continue,
+                PairLine::MissingTemplate => {}
+            }
         }
         let why = match (va, vb) {
             (Some(_), Some(_)) => Why::DamagePair,
@@ -730,20 +748,40 @@ const SOCKET_TEMPLATES: [&str; 11] = [
     "strModColdDamageRange", "strModPoisonDamage", "strModPoisonDamageRange",
 ];
 
-fn socket_pair(text: &StatText, id: u16, min: i64, max: i64) -> Option<String> {
-    if min <= 0 || max < min { return None; }
+enum PairLine {
+    Combined(String),
+    Separate,
+    MissingTemplate,
+}
+
+fn socket_pair(text: &StatText, id: u16, min: i64, max: i64) -> PairLine {
+    if min <= 0 || max <= 0 {
+        return PairLine::Separate;
+    }
     let (single, range) = match id {
-        21 | 23 => (None, "strModMinDamageRange"),
+        21 | 23 => {
+            if min >= max {
+                return PairLine::Separate;
+            }
+            (None, "strModMinDamageRange")
+        }
         48 => (Some("strModFireDamage"), "strModFireDamageRange"),
         50 => (Some("strModLightningDamage"), "strModLightningDamageRange"),
         52 => (Some("strModMagicDamage"), "strModMagicDamageRange"),
         54 => (Some("strModColdDamage"), "strModColdDamageRange"),
-        _ => return None,
+        _ => return PairLine::MissingTemplate,
     };
-    if min == max && let Some(single) = single {
-        return sprintf(text.socket_damage.get(single)?, &[Arg::Int(min)]);
+    if max < min {
+        return PairLine::Separate;
     }
-    sprintf(text.socket_damage.get(range)?, &[Arg::Int(min), Arg::Int(max)])
+    if min == max && let Some(single) = single {
+        return text.socket_damage.get(single)
+            .and_then(|t| sprintf(t, &[Arg::Int(min)]))
+            .map_or(PairLine::MissingTemplate, PairLine::Combined);
+    }
+    text.socket_damage.get(range)
+        .and_then(|t| sprintf(t, &[Arg::Int(min), Arg::Int(max)]))
+        .map_or(PairLine::MissingTemplate, PairLine::Combined)
 }
 
 fn socket_poison(text: &StatText, stats: &BTreeMap<(u16, u32), i64>, count: usize) -> Option<String> {
@@ -1937,6 +1975,49 @@ item_howl\t112\t\t\t\t\t10\t5\t2\tPlainFlee\tPlainFlee\t\t\t\t\t\t
             snapshot(Some(&text), &stat_lines_with_viewer(&text, &SkillNames::default(), &[s(112, 0, i64::MAX)], true, level_only)),
             [format!("?item_howl {} (Range)", i64::MAX)]
         );
+        let empty_attrs = BTreeMap::new();
+        let zero_viewer = StatViewer::with_attributes(Some(50), &empty_attrs);
+        assert_eq!(
+            snapshot(Some(&text), &property_lines_with_viewer(Some(&text), &SkillNames::default(), &StatSource::Lists { stats: vec![s(353, 0, 15)], complete: true }, zero_viewer)),
+            ["Pool Scaling 0%"]
+        );
+        let totals = [(350u16, 512i32)];
+        let totals_viewer = StatViewer::with_attributes(Some(50), &empty_attrs).with_totals(&totals);
+        assert_eq!(
+            snapshot(Some(&text), &property_lines_with_viewer(Some(&text), &SkillNames::default(), &StatSource::Lists { stats: vec![s(353, 0, 15)], complete: true }, totals_viewer)),
+            ["Pool Scaling 30%"]
+        );
+    }
+
+    #[test]
+    fn damage_pairs_with_min_not_below_max_fall_back_to_separate_or_single_lines() {
+        const TABLE: &str = "Stat\t*ID\tSave Param Bits\top\tdescpriority\tdescfunc\tdescval\tdescstrpos\tdescstrneg\tdescstr2\tdgrp\tdgrpfunc\tdgrpstrpos\tdgrpstrneg\tdgrpstr2\n\
+            mindamage\t21\t\t\t127\t1\t1\tMinDmg\tMinDmg\t\t\t\t\t\t\n\
+            maxdamage\t22\t\t\t126\t1\t1\tMaxDmg\tMaxDmg\t\t\t\t\t\t\n\
+            coldmindam\t54\t\t\t96\t1\t1\tColdMin\tColdMin\t\t\t\t\t\t\n\
+            coldmaxdam\t55\t\t\t95\t1\t1\tColdMax\tColdMax\t\t\t\t\t\t\n";
+        let strs: HashMap<String, String> = [
+            ("MinDmg", "to Minimum Damage"),
+            ("MaxDmg", "to Maximum Damage"),
+            ("ColdMin", "to Minimum Cold Damage"),
+            ("ColdMax", "to Maximum Cold Damage"),
+            ("strModMinDamageRange", "Adds %d-%d Damage"),
+            ("strModColdDamage", "Adds %d Cold Damage"),
+            ("strModColdDamageRange", "Adds %d-%d Cold Damage"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let text = StatText::parse(TABLE, &strs).unwrap();
+        let lines = |stats: Vec<StatValue>| {
+            snapshot(Some(&text), &property_lines_with_level(Some(&text), &SkillNames::default(), &StatSource::Lists { stats, complete: true }, Some(99)))
+        };
+        assert_eq!(lines(vec![s(21, 0, 93), s(22, 0, 2)]), ["+93 to Minimum Damage", "+2 to Maximum Damage"]);
+        assert_eq!(lines(vec![s(21, 0, 20), s(22, 0, 20)]), ["+20 to Minimum Damage", "+20 to Maximum Damage"]);
+        assert_eq!(lines(vec![s(21, 0, 5), s(22, 0, 12)]), ["Adds 5-12 Damage"]);
+        assert_eq!(lines(vec![s(54, 0, 600), s(55, 0, 587)]), ["+600 to Minimum Cold Damage", "+587 to Maximum Cold Damage"]);
+        assert_eq!(lines(vec![s(54, 0, 50), s(55, 0, 50)]), ["Adds 50 Cold Damage"]);
+        assert_eq!(lines(vec![s(54, 0, 10), s(55, 0, 25)]), ["Adds 10-25 Cold Damage"]);
     }
 
     #[test]
