@@ -79,7 +79,8 @@ pub fn impact_policy(program: &str) -> String {
 
 /// Programs that receive a real horizontal terrain ground-plane `scene.intersect` collider.
 pub fn ground_contact_program(program: &str) -> bool {
-    super::castapi::monfx::ground_contact_clip_program(program)
+    // Without a ground every shard of a burst potion hits at once and stays in the middle: 75 white quads on one spot.
+    super::castapi::monfx::ground_contact_clip_program(program) || program.eq_ignore_ascii_case(crate::prepared::packaging::POTION_SHARDS)
 }
 
 /// Configures the simulation-space ground plane `y = world_ground_y - anchor_y` for programs

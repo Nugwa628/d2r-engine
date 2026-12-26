@@ -48,6 +48,7 @@ mod tests {
         assert!(!dust_program("data/hd/vfx/particles/overlays/common/dust/vfx_dust_small.particles"));
         let shards = crate::prepared::packaging::POTION_SHARDS;
         assert!(lit_debris_program(shards) && !dust_program(shards));
+        assert!(crate::map_particles::hitend::ground_contact_program(shards));
         assert!(!dust_program("data/hd/vfx/particles/footprints/fx_hardpathdirt_footprint.particles"));
     }
 
