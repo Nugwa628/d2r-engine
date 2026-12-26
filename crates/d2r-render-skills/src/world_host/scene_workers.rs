@@ -107,9 +107,14 @@ impl Drop for SceneWorkers {
     }
 }
 
-/// All cleanup expressions are evaluated, even if an earlier cleanup failed.
+/// All cleanup expressions are evaluated, even if an earlier cleanup failed. Repeats of an error are left out.
 pub fn outcomes<const N: usize>(checks: [Result<(), String>; N]) -> Result<(), String> {
-    let errors: Vec<_> = checks.into_iter().filter_map(Result::err).collect();
+    let mut errors: Vec<String> = Vec::new();
+    for e in checks.into_iter().filter_map(Result::err) {
+        if !errors.contains(&e) {
+            errors.push(e);
+        }
+    }
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
 }
 
@@ -303,6 +308,7 @@ mod tests {
             outcomes([Ok(()), Err("first".into()), Ok(()), Err("second".into())]),
             Err("first; second".into())
         );
+        assert_eq!(outcomes([Err("same".into()), Err("same".into())]), Err("same".into()));
         assert_eq!(failed("cause", Ok(())), "cause");
         assert_eq!(failed("cause", Err("cleanup".into())), "cause; cleanup");
     }

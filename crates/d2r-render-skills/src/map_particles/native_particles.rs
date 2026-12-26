@@ -1060,7 +1060,7 @@ impl Drop for NativeSet {
         }
         // The instances first (each holds its effect), so the map below holds the last references.
         self.sims.clear();
-        let effects = std::mem::take(&mut self.effects);
+        let effects = (std::mem::take(&mut self.effects), std::mem::take(&mut self.started));
         if let Err(e) = std::thread::Builder::new().name("particle-set-free".into()).spawn(move || drop(effects)) {
             eprintln!("particle set freed in place ({e})");
         }
