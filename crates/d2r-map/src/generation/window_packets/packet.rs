@@ -1337,7 +1337,7 @@ impl WarmPool {
     }
 
     /// Runs `f(0..total)` across the bounded worker pool plus the calling thread (work-helping:
-    /// deadlock-free even under nested/concurrent callers).
+    /// deadlock-free even under nested/concurrent callers). A task's panic reaches the caller once all tasks ended.
     pub(in crate::generation) fn for_each<F>(&self, total: usize, f: F)
     where
         F: Fn(usize) + Send + Sync + 'static,
@@ -1354,6 +1354,7 @@ impl WarmPool {
             remaining: std::sync::atomic::AtomicUsize,
             total: usize,
             done: (std::sync::Mutex<bool>, std::sync::Condvar),
+            panic: std::sync::Mutex<Option<Box<dyn std::any::Any + Send>>>,
             f: F,
         }
         impl<F: Fn(usize)> Batch<F> {
@@ -1363,7 +1364,9 @@ impl WarmPool {
                     if i >= self.total {
                         break;
                     }
-                    (self.f)(i);
+                    if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.f)(i))) {
+                        self.panic.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(p);
+                    }
                     if self.remaining.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
                         let mut g = self.done.0.lock().unwrap_or_else(|p| p.into_inner());
                         *g = true;
@@ -1377,6 +1380,7 @@ impl WarmPool {
             remaining: std::sync::atomic::AtomicUsize::new(total),
             total,
             done: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+            panic: std::sync::Mutex::new(None),
             f,
         });
         let helpers = self.workers.min(total - 1);
@@ -1393,6 +1397,11 @@ impl WarmPool {
         let mut g = batch.done.0.lock().unwrap_or_else(|p| p.into_inner());
         while !*g {
             g = batch.done.1.wait(g).unwrap_or_else(|p| p.into_inner());
+        }
+        drop(g);
+        let panic = batch.panic.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(p) = panic {
+            std::panic::resume_unwind(p);
         }
     }
 }
@@ -1763,6 +1772,20 @@ mod at_default_tests {
 
     /// loadperf Report 86: bounded prewarm pool visits every index exactly once even under
     /// concurrent multi-window callers.
+    #[test]
+    fn warm_pool_task_panic_reaches_the_caller_after_all_tasks() {
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = ran.clone();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::warm_pool_for_each(64, move |i| {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                assert!(i % 8 != 3, "task {i}");
+            })
+        }));
+        assert!(r.unwrap_err().downcast_ref::<String>().is_some_and(|m| m.starts_with("task ")));
+        assert_eq!(ran.load(std::sync::atomic::Ordering::Relaxed), 64);
+    }
+
     #[test]
     fn warm_pool_for_each_exact_coverage() {
         use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
