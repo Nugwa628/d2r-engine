@@ -91,7 +91,7 @@ pub fn start_generic(streamer: &mut ParticleStreamer, root: &std::path::Path, ca
     if units.is_empty() {
         return Ok(Started::default()); // No target in reach of a skill that only acts on targets
     }
-    start_generic_units(streamer, root, units, Some(&hit_cast(cast, input)))
+    start_generic_units(streamer, root, whole_rings(units, CAST_UNITS_PER_PROGRAM), Some(&hit_cast(cast, input)))
 }
 
 /// The cast as its missiles carry it to the monsters they hit.
@@ -147,6 +147,27 @@ fn thinned(units: Vec<EffectUnit>, most: usize) -> Vec<EffectUnit> {
             keep
         })
         .collect()
+}
+
+/// Units of one program a single cast may start: repeated casts of a larger one overload the CPU.
+const CAST_UNITS_PER_PROGRAM: usize = 512;
+
+/// At most `most` units of each program: whole rings (units born together at one place), so each one kept stays closed.
+fn whole_rings(mut units: Vec<EffectUnit>, most: usize) -> Vec<EffectUnit> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let birth = |u: &EffectUnit| (u.delay_s.to_bits(), u.anchor.map(f32::to_bits));
+    let mut total = BTreeMap::<String, usize>::new();
+    for unit in &units {
+        *total.entry(unit.program.clone()).or_default() += 1;
+    }
+    for (program, total) in total.into_iter().filter(|(_, total)| *total > most) {
+        let mut seen = BTreeSet::new();
+        let rings: Vec<_> = units.iter().filter(|u| u.program == program).map(birth).filter(|ring| seen.insert(*ring)).collect();
+        let (n, keep) = (rings.len(), (rings.len() * most / total).max(1));
+        let kept: BTreeSet<_> = rings.into_iter().enumerate().filter(|(i, _)| i * keep / n != (i + 1) * keep / n).map(|(_, ring)| ring).collect();
+        units.retain(|u| u.program != program || kept.contains(&birth(u)));
+    }
+    units
 }
 
 fn start_generic_units(streamer: &mut ParticleStreamer, root: &std::path::Path, units: Vec<EffectUnit>, hits: Option<&Arc<HitCast>>) -> Result<Started, String> {
@@ -713,6 +734,19 @@ mod tests {
         assert!(started.refusal().unwrap().contains("missing/test.particles"));
         assert!(streamer.casts.is_empty());
         assert_eq!(modelmissile::drain_queued(), 1);
+    }
+
+    #[test]
+    fn a_large_cast_keeps_whole_rings() {
+        let ring = |at: f32, n: usize| (0..n).map(move |_| EffectUnit { delay_s: at, ..test_unit("fire", None, false) });
+        let one = || std::iter::once(test_unit("pillar", None, false));
+        let kept = whole_rings((0..25).flat_map(|i| ring(i as f32, 64)).chain(one()).collect(), 256);
+        let mut rings = std::collections::BTreeMap::<u32, usize>::new();
+        kept.iter().filter(|u| u.program == "fire").for_each(|u| *rings.entry(u.delay_s as u32).or_default() += 1);
+        assert_eq!(rings.values().copied().collect::<Vec<_>>(), [64; 4]);
+        assert_eq!(kept.len(), 257);
+        assert_eq!(whole_rings(ring(0.0, 300).collect(), 256).len(), 300, "one ring is never broken up");
+        assert_eq!(whole_rings(ring(0.0, 64).chain(one()).collect(), 256).len(), 65);
     }
 
     #[test]

@@ -424,7 +424,40 @@ pub fn clamp_frame_dt_value(dt: f32, covered: bool, on: bool) -> f32 {
 }
 
 pub fn clamp_frame_dt(dt: f32, covered: bool) -> f32 {
-    clamp_frame_dt_value(dt, covered, clock_clamp_on())
+    let clamped = clamp_frame_dt_value(dt, covered, clock_clamp_on());
+    SLOW.lock().unwrap_or_else(|e| e.into_inner()).note(dt, clamped, covered);
+    clamped
+}
+
+/// Frames in a row over [`MAX_LIVE_DT`] that count as a slow computer, not as a hitch (AUTHORED).
+const SLOW_FRAMES: u32 = 3;
+/// Most time (s) one slow frame gives the cast clock (AUTHORED).
+const MAX_SLOW_DT: f32 = 1.0;
+
+/// While frames stay slow, the time the clamp takes away goes to the cast clock: effects that outlive their missiles pile up
+/// and make the frames slower still.
+struct Slow {
+    frames: u32,
+    lost_s: f32,
+}
+
+static SLOW: std::sync::Mutex<Slow> = std::sync::Mutex::new(Slow { frames: 0, lost_s: 0.0 });
+
+impl Slow {
+    fn note(&mut self, raw: f32, clamped: f32, covered: bool) {
+        self.frames = if !covered && raw.is_finite() && raw > clamped { self.frames.saturating_add(1) } else { 0 };
+        self.lost_s = if self.frames > SLOW_FRAMES { raw.min(MAX_SLOW_DT) - clamped } else { 0.0 };
+    }
+}
+
+/// Whether frames stay slow.
+pub(super) fn slow() -> bool {
+    SLOW.lock().is_ok_and(|s| s.frames > SLOW_FRAMES)
+}
+
+/// The time (s) this slow frame lost to the clamp, once.
+pub(super) fn take_lost_s() -> f32 {
+    SLOW.lock().map_or(0.0, |mut s| std::mem::take(&mut s.lost_s))
 }
 
 /// Seconds since the gate was armed (the client's log line and its safety limit).
@@ -929,6 +962,19 @@ mod tests {
         assert_eq!(progress(), 0.75);
         stream_open(s, "test");
         assert_eq!(progress(), 1.0);
+    }
+
+    #[test]
+    fn only_frames_that_stay_slow_give_their_lost_time_back() {
+        let mut slow = Slow { frames: 0, lost_s: 0.0 };
+        let mut lost = |raw: f32, covered: bool| {
+            slow.note(raw, clamp_frame_dt_value(raw, covered, true), covered);
+            slow.lost_s
+        };
+        assert_eq!([2.0, 0.3, 0.3].map(|raw| lost(raw, false)), [0.0; 3], "a hitch");
+        assert!((lost(0.3, false) - 0.2).abs() < 1e-6 && (lost(5.0, false) - 0.9).abs() < 1e-6);
+        assert_eq!(lost(0.05, false), 0.0);
+        assert_eq!([0.3; 6].map(|raw| lost(raw, true)), [0.0; 6], "behind the loading screen");
     }
 
     /// Slow frames behind the loading screen or after a hitch or Alt-Tab must not accumulate enough clock debt
