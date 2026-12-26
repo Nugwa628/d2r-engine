@@ -60,8 +60,7 @@ impl Belt {
         let region = Region { buffer: slice.buffer().clone(), offset: slice.offset() };
         slice.get_mapped_range_mut().ok().map(|view| Reserved { view, region })
     }
-    /// Return the chunks closed by [`Writer::finish_deferred`] once the
-    /// command buffer holding their copies was submitted (harmless when none is closed).
+    /// Return the closed chunks (harmless when none is closed).
     pub fn recall(&mut self) {
         self.belt.recall();
     }
@@ -128,11 +127,16 @@ impl<'a> Writer<'a> {
 
     /// As [`Self::finish`] without the submit: the chunks are closed and the copy
     /// encoder is returned (None when no write was made, or when off) for the caller to submit before every reader;
-    /// the caller recalls the chunks ([`Belt::recall`]) after that submit.
+    /// the chunks come back by themselves after that submit.
     pub fn finish_deferred(self) -> Option<wgpu::CommandEncoder> {
         match self {
             Writer::Belt { belt, encoder, writes, bytes } => {
-                belt.belt.finish();
+                if writes > 0 {
+                    belt.belt.finish_and_recall_on_submit(&encoder);
+                } else {
+                    belt.belt.finish();
+                    belt.belt.recall();
+                }
                 (writes > 0).then(|| {
                     WRITES.fetch_add(writes, Ordering::Relaxed);
                     BYTES.fetch_add(bytes, Ordering::Relaxed);

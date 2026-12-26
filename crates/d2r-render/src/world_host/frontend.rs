@@ -2228,6 +2228,7 @@ impl FrontendScene {
         for (s, i) in self.stashed.drain(..) {
             self.scene.p_streamer.instances.insert(s, i);
         }
+        self.scene.p_streamer.light_watches = Default::default();
     }
 
     /// The scene's instance, device and queue (a window presenting the stage makes its surface and UI renderer on

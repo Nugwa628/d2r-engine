@@ -1045,6 +1045,8 @@ pub struct NativeSet {
     same_tick_reuse: bool,
     /// Effect keys left out because their program is unported: never parsed again, never reported again.
     unported: BTreeSet<String>,
+    /// Every effect that ever started a simulation, once each.
+    pub(crate) started: Vec<Arc<NativeEffect>>,
 }
 /// A closing scene hands its effect programs and recordings to a thread that frees them. They are plain
 /// memory (bound programs, recorded frames, file bytes; no device object), and freeing the set of the character
@@ -1133,7 +1135,7 @@ impl NativeSet {
             println!("906 nativeshare: {shared} of {} catalogue programs shared with the cast state's binding (D2R_NATIVE_SHARE=0: bound again)", effects.len());
         }
         let report = NativeReport { seed_source: "HOST POLICY root word = FNV-1a32(source#entity@x,z) (887r A.3); native child rule parentWord+RandomSeedModifier+111 (887r A.1)".into(), slot_rule: format!("{:?}", cfg.slot_rule), ..Default::default() };
-        Ok(Self { cfg, effects, sims: BTreeMap::new(), report, eye: None, view: None, parallel: std::env::var("D2R_PARTICLE_PARALLEL").map_or(true, |v| v != "0"), last_select_tick: None, advancing_streak: 0, same_tick_reuse: false, unported })
+        Ok(Self { cfg, effects, sims: BTreeMap::new(), report, eye: None, view: None, parallel: std::env::var("D2R_PARTICLE_PARALLEL").map_or(true, |v| v != "0"), last_select_tick: None, advancing_streak: 0, same_tick_reuse: false, unported, started: Vec::new() })
     }
     /// Bind and register a lazily-loaded catalogue effect into `self.effects` if not already bound.
     pub fn ensure_registered(&mut self, key: &str, effect: Arc<ParticleEffect>) {
@@ -1206,6 +1208,9 @@ impl NativeSet {
         match made {
             Ok(inst) => {
                 let active_light_range = effect.static_light_range;
+                if !self.started.iter().any(|e| Arc::ptr_eq(e, &effect)) {
+                    self.started.push(effect.clone());
+                }
                 self.sims.insert(instance.serial, NativeSim { inst, effect, world: instance.world, world_inv: inverse(&instance.world).ok(), source_scene_view, game_view, current: None, last_ribbon_camera: None, tick_ms: 0.0, trace_epoch: u64::MAX, trace_ns: 0, culled: false, frame_offset: 0, active_light_range });
                 self.report.started += 1;
                 self.report.max_active = self.report.max_active.max(self.sims.len());
@@ -2026,6 +2031,7 @@ mod tests {
             advancing_streak: 0,
             same_tick_reuse: false,
             unported: BTreeSet::new(),
+            started: Vec::new(),
         };
         set.sims.insert(1, mk_sim(plain.clone(), [0.0, 0.0, 50.0]));
         set.sims.insert(2, mk_sim(plain, [200.0, 0.0, 50.0]));
@@ -2074,6 +2080,7 @@ mod tests {
             advancing_streak: 0,
             same_tick_reuse: false,
             unported: BTreeSet::new(),
+            started: Vec::new(),
         };
 
         // Enter reuse mode on a repeated 60 Hz tick, then stay in reuse across 15 advancing ticks (61-119 FPS).
@@ -2133,6 +2140,7 @@ mod tests {
             advancing_streak: 0,
             same_tick_reuse: false,
             unported: BTreeSet::new(),
+            started: Vec::new(),
         }
     }
 

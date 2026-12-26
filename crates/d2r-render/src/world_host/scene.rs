@@ -1339,6 +1339,119 @@ use world_time::WorldTime;
 
 pub const PHASES: [&str; NPH] = ["demand", "poll", "facts+gen", "residency", "pump", "bind", "evict+esc", "env", "stage", "enc_terrain_std", "enc_grass_refl", "enc_foliage", "enc_particles", "sub_collect", "submit", "complete"];
 
+/// A frame ended late: recorded, its after-submit duties not run. `encoder`: its last commands until
+/// [`Scene::hand_over`] takes them.
+struct LateEnd {
+    frame: u64,
+    encoder: Option<wgpu::CommandEncoder>,
+    coverage: t::TerrainCoverage,
+    model_coverage: sm::StandardCoverage,
+    ts_slot: Option<usize>,
+}
+
+/// What the duties after a frame's last submit use, apart from the frame itself.
+struct FrameEnd<'a> {
+    late_end: &'a mut Option<LateEnd>,
+    late_present_ms: &'a mut f32,
+    finisher: &'a mut super::submit::SegmentQueue,
+    queue: &'a wgpu::Queue,
+    grass_dom: &'a Option<Arc<gr::GrassDomain>>,
+    dropper: &'a b9::Dropper,
+    frames_done: &'a Arc<std::sync::atomic::AtomicU64>,
+    ts: &'a Option<Timestamps>,
+    pending_gpu: &'a mut BTreeMap<u64, usize>,
+    coverages: &'a mut std::collections::VecDeque<(t::TerrainCoverage, sm::StandardCoverage)>,
+    coverage_submissions: &'a mut std::collections::VecDeque<wgpu::SubmissionIndex>,
+}
+
+/// [`FrameEnd`] of a scene of which other fields may be lent out.
+macro_rules! frame_end {
+    ($s:ident) => {
+        FrameEnd {
+            late_end: &mut $s.late_end,
+            late_present_ms: &mut $s.late_present_ms,
+            finisher: &mut $s.finisher,
+            queue: &$s.dev.queue,
+            grass_dom: &$s.grass_dom,
+            dropper: &$s.dropper,
+            frames_done: &$s.frames_done,
+            ts: &$s.ts,
+            pending_gpu: &mut $s.pending_gpu,
+            coverages: &mut $s.coverages,
+            coverage_submissions: &mut $s.coverage_submissions,
+        }
+    };
+}
+
+impl FrameEnd<'_> {
+    fn hand_over(&mut self, ui: Option<wgpu::CommandEncoder>, after: Option<super::frame_end::After>) -> Result<(), String> {
+        let encoder = self.late_end.as_mut().and_then(|l| l.encoder.take()).ok_or("frame end: no open frame to hand over")?;
+        self.finisher.push_tag(encoder, super::submit::TAG_UI);
+        if let Some(ui) = ui {
+            self.finisher.push_tag(ui, super::submit::TAG_UI);
+        }
+        self.finisher.end(after)
+    }
+    fn settle(mut self) -> Result<bool, String> {
+        if self.late_end.as_ref().is_some_and(|l| l.encoder.is_some()) {
+            self.hand_over(None, None)?;
+        }
+        let Some(late) = self.late_end.take() else { return Ok(false) };
+        let ended = super::frame_end::take().ok_or("frame end: the handed-over frame has no result")??;
+        self.finisher.set_last_timing(ended.timing);
+        *self.late_present_ms = ended.after_ms;
+        let index = ended.index.ok_or("frame end: nothing was submitted")?;
+        self.after_submit(late.frame, late.coverage, late.model_coverage, late.ts_slot, index);
+        Ok(true)
+    }
+    /// The duties after a frame's last submit.
+    fn after_submit(self, frame: u64, coverage: t::TerrainCoverage, model_coverage: sm::StandardCoverage, ts_slot: Option<usize>, submission: wgpu::SubmissionIndex) {
+        let queue = self.queue;
+        crate::frame_gpu::after_submit();
+        // 908-int3: the grass pool's host duties (as in the 878 host): re-map returned staging
+        // after the submit, and trim retained device resources while this process is over the
+        // pool's video-memory budget fraction. The viewer never called them, so every returned
+        // grass input/record set of another shape stayed allocated (per-processed-window device
+        // creep with generated windows). Trim every GRASS_TRIM_FRAMES frames (AUTHORED cadence;
+        // the host uses 120 for its pinned route), released on the dropper after completion.
+        if let Some(gd) = self.grass_dom {
+            gd.grass_pool.after_submit();
+            if frame % GRASS_TRIM_FRAMES == 0 {
+                // Without a pool prewarm (shapes vary per generated window) one trim step frees a
+                // single excess staging buffer; drain the excess (and, while over budget, the
+                // retained destination sets) completely each time (bounded loop).
+                for _ in 0..4096 {
+                    let t = gd.grass_pool.trim_step();
+                    if t.0.is_empty() && t.1.is_empty() && t.2.is_empty() {
+                        break;
+                    }
+                    self.dropper.drop_after_frame(frame, t);
+                }
+            }
+        }
+        {
+            let (fd, done) = (self.frames_done.clone(), frame);
+            queue.on_submitted_work_done(move || {
+                fd.fetch_max(done, Ordering::Release);
+            });
+        }
+        coverage.on_submitted(queue);
+        model_coverage.on_submitted(queue);
+        if let (Some(ts), Some(s)) = (self.ts, ts_slot) {
+            let ready = ts.ready[s].clone();
+            ready.store(false, Ordering::Release);
+            ts.readback[s].slice(..).map_async(wgpu::MapMode::Read, move |res| {
+                if res.is_ok() {
+                    ready.store(true, Ordering::Release)
+                }
+            });
+            self.pending_gpu.insert(frame, s);
+        }
+        self.coverages.push_back((coverage, model_coverage));
+        self.coverage_submissions.push_back(submission);
+    }
+}
+
 pub struct Timestamps {
     pub set: wgpu::QuerySet,
     pub resolve: wgpu::Buffer,
@@ -1652,6 +1765,11 @@ pub struct Scene {
     pub fact_frames: (AuthoredFrame, AuthoredFrame),
     pub coverages: std::collections::VecDeque<(t::TerrainCoverage, sm::StandardCoverage)>,
     pub coverage_submissions: std::collections::VecDeque<wgpu::SubmissionIndex>,
+    /// The host lets the next frame end late: it calls [`Self::hand_over`] or [`Self::settle`] after it.
+    pub late_end_allowed: bool,
+    late_end: Option<LateEnd>,
+    /// Time of the last handed-over present on the submit thread.
+    pub late_present_ms: f32,
     pub pending_gpu: BTreeMap<u64, usize>,
     pub gpu_times: BTreeMap<u64, f64>,
     pub events: Vec<Value>,
@@ -1779,11 +1897,12 @@ impl Scene {
         self.lava.finish();
         self.world_extra.finish();
         self.binder.finish();
+        let settled = self.settle().map(|_| ());
         self.finisher.finish();
         producers_stopped();
         let drained = self.drain_checked(); // Drive callbacks before joining frame-gated releases.
         self.dropper.finish();
-        super::scene_workers::outcomes([sources, drained, self.render_workers.result()])
+        super::scene_workers::outcomes([sources, settled, drained, self.render_workers.result()])
     }
 
     fn build(dev: Device, mut args: SceneArgs, fact_frames: (AuthoredFrame, AuthoredFrame), window_keys: &[String], workers: &mut SceneWorkers, render_workers: &b9::WorkerFailures, preload: Option<&mut super::frontend::fx::StagePreload>, app: Option<&super::app_device::Borrowed>) -> Result<Self, Any> {
@@ -2850,6 +2969,9 @@ impl Scene {
             fact_frames,
             coverages: Default::default(),
             coverage_submissions: Default::default(),
+            late_end_allowed: false,
+            late_end: None,
+            late_present_ms: 0.0,
             pending_gpu: BTreeMap::new(),
             gpu_times: BTreeMap::new(),
             events: start_events,
@@ -4332,6 +4454,7 @@ impl Scene {
         r.t_stream_ms = ms(start.elapsed());
         mark!(6);
         if self.prime_no_draw {
+            self.settle()?;
             // Host duties of a frame without its passes (grass staging re-map, the
             // dropper's frame completion), then return.
             if let Some(gd) = &self.grass_dom {
@@ -4606,6 +4729,7 @@ impl Scene {
             let (device, queue) = (&device, &queue);
             let unit_at = self.unit_at;
             chain_job = Some(jobs.spawn("906 particles", move || {
+                let _lane = super::frame_end::Lane::enter();
                 early_particles::chain(ps, stats, bound, env, root, device, queue, f, now, atmosphere_exposure, unit_at, hammer_tx, go_rx)
             })?);
             (pending_hammer_rx, pending_go_tx) = (need_hammer_recv.then_some(hammer_rx), Some(go_tx));
@@ -4613,7 +4737,10 @@ impl Scene {
         } else if select_early {
             let (ps, stats, env, root) = (ps.take().expect("particle streamer slot"), sync_stats.clone(), &self.env, self.args.root.as_path());
             let unit_at = self.unit_at;
-            Some(jobs.spawn("906 select", move || (particles_select(&mut *ps, stats, env, root, f, now, unit_at), ps))?)
+            Some(jobs.spawn("906 select", move || {
+                let _lane = super::frame_end::Lane::enter();
+                (particles_select(&mut *ps, stats, env, root, f, now, unit_at), ps)
+            })?)
         } else {
             None
         };
@@ -5524,6 +5651,14 @@ impl Scene {
         crate::frame_trace::add_since(crate::frame_trace::Slot::StageUnitsNs, t_units);
         r.t_stage_ms = ms(t_stage.elapsed());
         mark!(8);
+        let t_settle = Instant::now();
+        if frame_end!(self).settle()? {
+            crate::frame_trace::add_since(crate::frame_trace::Slot::CollectWaitNs, t_settle);
+            let ft = self.finisher.last_timing();
+            r.fin = [ft.queue_ms, ft.wall_ms, ft.cycles as f64 / cycles_per_ms()];
+            r.submit_ms += ms(t_settle.elapsed());
+        }
+        mark!(13);
         let t_enc = Instant::now();
         // Encode.
         // The monster stage's upload copy encoder is the frame's first encoder, so its copies
@@ -5599,6 +5734,7 @@ impl Scene {
             let sync_stats = &sync_stats;
             let selected_particles = selected_particles.take();
             Some(jobs.spawn("906 particles", move || {
+                let _lane = super::frame_end::Lane::enter();
                 let belt = crate::frame_upload::worker_belt_on(); // cast-stability 1212 HOOK: the worker's own belt
                 if belt {
                     crate::frame_upload::begin_worker(device, 1 << 20);
@@ -7152,9 +7288,7 @@ impl Scene {
             let collected_scene_segments = !commands.is_empty();
             let command = queue.submit(commands);
             if body.is_some() { caller_submission = body_submission::Submission::caller(collected_scene_segments, command); }
-            if let Some(c) = self.cows.as_mut() { c.recall_upload(); }
-            if let Some(a) = self.player_actor.as_mut() { a.active_actor_mut().recall_upload(); }
-            if let Some(a) = self.connected_hero.actor_mut() { a.recall_upload(); }
+            self.confirm_actor_uploads();
             r.submit_ms = ms(p0.elapsed());
             true
         } else {
@@ -7198,111 +7332,78 @@ impl Scene {
         r.drawn = coverage.recorded_draws;
         r.t_encode_ms = ms(t_enc.elapsed());
         mark!(12);
-        let p0 = Instant::now();
-        let mut commands = Vec::new();
-        // bundles HOOK cut 8: the frame encoder is finished before the wait for the segment submits (only its
-        // submit must follow them; the submission order is unchanged). D2R_FINAL_FIRST=0: after the wait.
-        let (finished, encoder) = if !early && crate::timeline::final_first() && !super::submit::ab_off("final", frame) {
-            let _ = crate::timeline::hal_take();
-            let tf = Instant::now();
-            let c = encoder.finish();
-            crate::frame_trace::add_since(crate::frame_trace::Slot::FinalFinishNs, tf);
-            crate::timeline::ev_hal(frame, "final_finish", 1, crate::timeline::hal_take());
-            (Some(c), None)
+        let late = self.late_end_allowed && !early && self.finisher.early() && !super::submit::ab_off("frame_end", frame)
+            && body.is_none() && support.is_none() && war_cry_frame.is_none() && shadow_readback.is_none()
+            && contact_readback.is_none() && bench.is_none() && self.bench_pass.is_none();
+        if late {
+            self.finisher.flush_belt();
+            crate::frame_upload::pause();
+            self.confirm_actor_uploads(); // Their segment is queued ahead of the next frame's
+            self.late_end = Some(LateEnd { frame, encoder: Some(encoder), coverage, model_coverage, ts_slot });
         } else {
-            (None, Some(encoder))
-        };
-        if !early {
-            let tw = Instant::now();
-            commands = WorkerColour::collect(worker.as_mut(), &mut self.finisher, ||
-                Self::body_output_scope(frame, self.support_lease, &self.display.output))?;
-            crate::frame_trace::add_since(crate::frame_trace::Slot::CollectWaitNs, tw);
-            let ft = self.finisher.last_timing();
-            crate::frame_trace::add(crate::frame_trace::Slot::FinQueueNs, (ft.queue_ms * 1e6) as u64);
-            r.fin = [ft.queue_ms, ft.wall_ms, ft.cycles as f64 / cycles_per_ms()];
-        }
-        // collect_checked returns all scene buffers in caller-submit mode and none after a worker flush.
-        // Test the collection before appending the final encoder, which can contain display work alone.
-        let collected_scene_segments = !commands.is_empty();
-        mark!(13);
-        let trace_start = Instant::now();
-        if let Some(encoder) = encoder {
-            let _ = crate::timeline::hal_take();
-            let tf = Instant::now();
-            commands.push(encoder.finish());
-            crate::frame_trace::add_since(crate::frame_trace::Slot::FinalFinishNs, tf);
-            crate::timeline::ev_hal(frame, "final_finish", 0, crate::timeline::hal_take());
-        }
-        commands.extend(finished); // bundles HOOK cut 8
-        let command = queue.submit(commands);
-        let coverage_submission = command.clone();
-        if let (Some(t), Some(sample)) = (&self.bench_pass, pass_trace.or(grass_trace)) {
-            t.submit(sample);
-        }
-        if let Some(trace) = war_cry_frame {
-            trace.submitted(frame);
-        }
-        if !early && body.is_some() {
-            caller_submission = body_submission::Submission::caller(collected_scene_segments, command);
-        }
-        if let Some(c) = self.cows.as_mut() { c.recall_upload(); }
-        if let Some(a) = self.player_actor.as_mut() { a.active_actor_mut().recall_upload(); }
-        if let Some(a) = self.connected_hero.actor_mut() { a.recall_upload(); }
-        if let Some(readback) = shadow_readback {
-            readback.finish(&device)?;
-        }
-        crate::timeline::ev("final_submit_end", 0);
-        crate::frame_trace::add_since(crate::frame_trace::Slot::QueueSubmitNs, trace_start);
-        let trace_start = Instant::now();
-        gpu_trace::after_submit();
-        // 908-int3: the grass pool's host duties (as in the 878 host): re-map returned staging
-        // after the submit, and trim retained device resources while this process is over the
-        // pool's video-memory budget fraction. The viewer never called them, so every returned
-        // grass input/record set of another shape stayed allocated (per-processed-window device
-        // creep with generated windows). Trim every GRASS_TRIM_FRAMES frames (AUTHORED cadence;
-        // the host uses 120 for its pinned route), released on the dropper after completion.
-        if let Some(gd) = &self.grass_dom {
-            gd.grass_pool.after_submit();
-            if frame % GRASS_TRIM_FRAMES == 0 {
-                // Without a pool prewarm (shapes vary per generated window) one trim step frees a
-                // single excess staging buffer; drain the excess (and, while over budget, the
-                // retained destination sets) completely each time (bounded loop).
-                for _ in 0..4096 {
-                    let t = gd.grass_pool.trim_step();
-                    if t.0.is_empty() && t.1.is_empty() && t.2.is_empty() {
-                        break;
-                    }
-                    self.dropper.drop_after_frame(frame, t);
-                }
+            let p0 = Instant::now();
+            let mut commands = Vec::new();
+            // bundles HOOK cut 8: the frame encoder is finished before the wait for the segment submits (only its
+            // submit must follow them; the submission order is unchanged). D2R_FINAL_FIRST=0: after the wait.
+            let (finished, encoder) = if !early && crate::timeline::final_first() && !super::submit::ab_off("final", frame) {
+                let _ = crate::timeline::hal_take();
+                let tf = Instant::now();
+                let c = encoder.finish();
+                crate::frame_trace::add_since(crate::frame_trace::Slot::FinalFinishNs, tf);
+                crate::timeline::ev_hal(frame, "final_finish", 1, crate::timeline::hal_take());
+                (Some(c), None)
+            } else {
+                (None, Some(encoder))
+            };
+            if !early {
+                let tw = Instant::now();
+                commands = WorkerColour::collect(worker.as_mut(), &mut self.finisher, ||
+                    Self::body_output_scope(frame, self.support_lease, &self.display.output))?;
+                crate::frame_trace::add_since(crate::frame_trace::Slot::CollectWaitNs, tw);
+                let ft = self.finisher.last_timing();
+                crate::frame_trace::add(crate::frame_trace::Slot::FinQueueNs, (ft.queue_ms * 1e6) as u64);
+                r.fin = [ft.queue_ms, ft.wall_ms, ft.cycles as f64 / cycles_per_ms()];
             }
+            // collect_checked returns all scene buffers in caller-submit mode and none after a worker flush.
+            // Test the collection before appending the final encoder, which can contain display work alone.
+            let collected_scene_segments = !commands.is_empty();
+            mark!(13);
+            let trace_start = Instant::now();
+            if let Some(encoder) = encoder {
+                let _ = crate::timeline::hal_take();
+                let tf = Instant::now();
+                commands.push(encoder.finish());
+                crate::frame_trace::add_since(crate::frame_trace::Slot::FinalFinishNs, tf);
+                crate::timeline::ev_hal(frame, "final_finish", 0, crate::timeline::hal_take());
+            }
+            commands.extend(finished); // bundles HOOK cut 8
+            let command = queue.submit(commands);
+            let coverage_submission = command.clone();
+            if let (Some(t), Some(sample)) = (&self.bench_pass, pass_trace.or(grass_trace)) {
+                t.submit(sample);
+            }
+            if let Some(trace) = war_cry_frame {
+                trace.submitted(frame);
+            }
+            if !early && body.is_some() {
+                caller_submission = body_submission::Submission::caller(collected_scene_segments, command);
+            }
+            self.confirm_actor_uploads();
+            if let Some(readback) = shadow_readback {
+                readback.finish(&device)?;
+            }
+            crate::timeline::ev("final_submit_end", 0);
+            crate::frame_trace::add_since(crate::frame_trace::Slot::QueueSubmitNs, trace_start);
+            let trace_start = Instant::now();
+            frame_end!(self).after_submit(frame, coverage, model_coverage, ts_slot, coverage_submission);
+            crate::frame_trace::add_since(crate::frame_trace::Slot::AfterSubmitNs, trace_start);
+            r.submit_ms += ms(p0.elapsed()); // Plus the early submit
         }
-        {
-            let (fd, done) = (self.frames_done.clone(), frame);
-            queue.on_submitted_work_done(move || {
-                fd.fetch_max(done, Ordering::Release);
-            });
-        }
-        coverage.on_submitted(&queue);
-        model_coverage.on_submitted(&queue);
-        r.submit_ms += ms(p0.elapsed()); // Plus the early submit
-        if let (Some(ts), Some(s)) = (&self.ts, ts_slot) {
-            let ready = ts.ready[s].clone();
-            ready.store(false, Ordering::Release);
-            ts.readback[s].slice(..).map_async(wgpu::MapMode::Read, move |res| {
-                if res.is_ok() {
-                    ready.store(true, Ordering::Release)
-                }
-            });
-            self.pending_gpu.insert(frame, s);
-        }
-        self.coverages.push_back((coverage, model_coverage));
-        self.coverage_submissions.push_back(coverage_submission);
-        crate::frame_trace::add_since(crate::frame_trace::Slot::AfterSubmitNs, trace_start);
         r.t_submit_ms = r.submit_ms;
         mark!(14);
         let w0 = Instant::now();
         let mut note_at = Duration::from_secs(5);
-        while self.coverages.len() > 2 {
+        while self.coverages.len() + usize::from(self.late_end.is_some()) > 2 {
             if self.coverages.front().is_some_and(|c| c.0.completed() && c.1.completed()) {
                 self.coverages.pop_front();
                 self.coverage_submissions.pop_front();
@@ -8186,6 +8287,27 @@ impl Scene {
         };
         Ok(bytes)
     }
+    /// The actors' taken upload encoders are submitted, or queued ahead of every later one.
+    fn confirm_actor_uploads(&mut self) {
+        if let Some(c) = self.cows.as_mut() { c.recall_upload(); }
+        if let Some(a) = self.player_actor.as_mut() { a.active_actor_mut().recall_upload(); }
+        if let Some(a) = self.connected_hero.actor_mut() { a.recall_upload(); }
+    }
+    /// Whether the last frame ended late and still waits for [`Self::hand_over`].
+    pub fn end_open(&self) -> bool {
+        self.late_end.as_ref().is_some_and(|l| l.encoder.is_some())
+    }
+    /// Gives the frame's last commands, the host's UI and `after` (the present) to the submit thread. The next
+    /// frame waits for them before its first commands.
+    pub fn hand_over(&mut self, ui: Option<wgpu::CommandEncoder>, after: Option<super::frame_end::After>) -> Result<(), String> {
+        frame_end!(self).hand_over(ui, after)
+    }
+    /// Waits for a frame that ended late (an open one is handed over without a UI) and runs its after-submit
+    /// duties. False without one.
+    pub fn settle(&mut self) -> Result<bool, String> {
+        frame_end!(self).settle()
+    }
+
     /// Waits for in-flight frames before teardown.
     pub fn drain(&mut self) {
         if let Err(e) = self.drain_checked() { println!("906 exit: {e}"); }
@@ -8193,14 +8315,15 @@ impl Scene {
 
     fn drain_checked(&mut self) -> Result<(), String> {
         use crate::host_jobs::upload_epoch::{RETIRE_LIMIT, poll_until};
+        let settled = self.settle().map(|_| ());
         // The render device finishes its submitted work before the scene is dropped
         // (bounded wait; a device that does not finish is reported, never killed).
-        super::client::finish_render_device(&self.dev.device)?;
-        poll_until("the frame completion callbacks", RETIRE_LIMIT, |step| {
+        let drained = super::client::finish_render_device(&self.dev.device).and_then(|()| poll_until("the frame completion callbacks", RETIRE_LIMIT, |step| {
             if self.coverages.iter().all(|c| c.0.completed() && c.1.completed()) { return Ok(true); }
             std::thread::sleep(step.min(Duration::from_millis(1)));
             super::client::poll_render_device(&self.dev.device).map(|()| false)
-        })
+        }));
+        super::scene_workers::outcomes([settled, drained])
     }
 }
 
@@ -8787,7 +8910,7 @@ impl Scene {
             binder, instance_models, finisher, dropper, frames_done, bind_inflight, evict_gen, frame_now,
             clock_base, world_time, world_dt, pair_rx, pipes, foliage_kind_refused, gpu_last_wanted, upload_started,
             missing_open, missing_stage_frames, missing_intervals, upload_walls, upload_seeded, prime_waited, upload_first, facts_tx, facts_rx,
-            extra_tx, extra_rx, extra_received, fact_frames, coverages, coverage_submissions, pending_gpu, gpu_times, events,
+            extra_tx, extra_rx, extra_received, fact_frames, coverages, coverage_submissions, late_end_allowed: _, late_end: _, late_present_ms: _, pending_gpu, gpu_times, events,
             gpu_evictions, cached_reuploads, refusals, submit_before_present, upload_keeps, bind_refused, evicted_ever, prewarmed,
             vram, vram_bar, vram_key, vram_at, vram_holds, vram_evictions, vram_cap, vram_base, view_cap, window_est, idle_wish, vram_cap_holds,
             vram_peak, anchor_bound_peak, idle_keep, prime_no_draw, hole_last, visible_missing_last, upload_probe_print, upload_progress_at, shadow_unfitted_frames,

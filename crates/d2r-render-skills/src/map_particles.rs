@@ -1559,13 +1559,14 @@ pub struct ParticleStreamer {
     vis_map_scratch: Vec<(u64, usize)>,
     tick_targets_scratch: Vec<(u64, usize)>,
     last_draw_count: usize,
+    pub light_watches: watch::LightWatches,
 }
 impl ParticleStreamer {
     pub fn new(catalogue: Arc<Catalogue>, placements: BTreeMap<WindowKey, Vec<VfxPlacement>>) -> Result<Self> {
         for p in placements.values().flatten() {
             need(catalogue.effects.contains_key(&p.effect_key()), "placement without loaded original effect")?;
         }
-        Ok(Self { catalogue, placements, instances: BTreeMap::new(), by_window: BTreeMap::new(), bench: bench_placements::Trace::requested(), serial: 0, #[cfg(test)] live: None, owners: BTreeMap::new(), native: None, orbs: None, orbs_run: true, diablo: None, skulls: Vec::new(), casts: Vec::new(), skulls_live: None, #[cfg(feature = "map-viewer")] footprints: Default::default(), vis_map_scratch: Vec::new(), tick_targets_scratch: Vec::new(), last_draw_count: 0 })
+        Ok(Self { catalogue, placements, instances: BTreeMap::new(), by_window: BTreeMap::new(), bench: bench_placements::Trace::requested(), serial: 0, #[cfg(test)] live: None, owners: BTreeMap::new(), native: None, orbs: None, orbs_run: true, diablo: None, skulls: Vec::new(), casts: Vec::new(), skulls_live: None, #[cfg(feature = "map-viewer")] footprints: Default::default(), vis_map_scratch: Vec::new(), tick_targets_scratch: Vec::new(), last_draw_count: 0, light_watches: Default::default() })
     }
     /// Add object-attached effects (objects-domain hook, `object_effects`).
     pub fn add_objects(&mut self, objects: Vec<ObjectEffect>) -> Result<()> {
@@ -2076,6 +2077,7 @@ pub mod standard_body;
 pub mod model_ahead;
 pub mod vfx;
 mod dynamic; // Server object effect instances outside the window lifecycle (world_host::object_fx)
+pub mod watch;
 #[cfg(test)]
 pub mod particle_probe;
 #[cfg(all(test, feature = "map-viewer"))]
