@@ -1354,6 +1354,7 @@ struct FrameEnd<'a> {
     late_end: &'a mut Option<LateEnd>,
     late_present_ms: &'a mut f32,
     finisher: &'a mut super::submit::SegmentQueue,
+    device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
     grass_dom: &'a Option<Arc<gr::GrassDomain>>,
     dropper: &'a b9::Dropper,
@@ -1371,6 +1372,7 @@ macro_rules! frame_end {
             late_end: &mut $s.late_end,
             late_present_ms: &mut $s.late_present_ms,
             finisher: &mut $s.finisher,
+            device: &$s.dev.device,
             queue: &$s.dev.queue,
             grass_dom: &$s.grass_dom,
             dropper: &$s.dropper,
@@ -1404,6 +1406,10 @@ impl FrameEnd<'_> {
         self.finisher.finish();
         let done = self.frames_done.clone();
         self.queue.on_submitted_work_done(move || done.store(u64::MAX, Ordering::Release));
+        // The callback only runs inside a poll, and no later frame polls.
+        if let Err(e) = super::client::finish_render_device(self.device) {
+            eprintln!("frame end: {e}");
+        }
     }
     fn settle_inner(&mut self) -> Result<bool, String> {
         if self.late_end.as_ref().is_some_and(|l| l.encoder.is_some())
@@ -1418,7 +1424,7 @@ impl FrameEnd<'_> {
         let ended = self.finisher.note(ended)?;
         self.finisher.set_last_timing(ended.timing);
         *self.late_present_ms = ended.after_ms;
-        let index = ended.index.ok_or("frame end: nothing was submitted")?;
+        let index = self.finisher.note(ended.index.ok_or_else(|| "frame end: nothing was submitted".to_string()))?;
         self.after_submit(late.frame, late.coverage, late.model_coverage, late.ts_slot, index);
         Ok(true)
     }
@@ -8318,7 +8324,12 @@ impl Scene {
     /// Gives the frame's last commands, the host's UI and `after` (the present) to the submit thread. The next
     /// frame waits for them before its first commands.
     pub fn hand_over(&mut self, ui: Option<wgpu::CommandEncoder>, after: Option<super::frame_end::After>) -> Result<(), String> {
-        frame_end!(self).hand_over(ui, after)
+        let mut end = frame_end!(self);
+        let handed = end.hand_over(ui, after);
+        if handed.is_err() {
+            end.retire_lost();
+        }
+        handed
     }
     /// Waits for a frame that ended late (an open one is handed over without a UI) and runs its after-submit
     /// duties. False without one.
