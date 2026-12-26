@@ -900,7 +900,7 @@ impl EffectInstance {
             self.tick_with_scene_side(base_dt, frame as f32 / 60.0, source_scene_side, pool_run)?;
             self.effect_age = (frame + 1) as f32 / 60.0;
         }
-        self.frame += 1;
+        self.frame += ((dt * 60.0).round() as u64).max(1);
         Ok(())
     }
     fn tick_context(&mut self,dt:f32)->Result<(),RuntimeError> {

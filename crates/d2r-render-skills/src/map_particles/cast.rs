@@ -4258,7 +4258,8 @@ impl CastFx {
             return Ok(());
         }
         let first = self.report.live_ticks;
-        let (last, clipped) = ticks_due(elapsed, first);
+        let fixed_steps = self.curse_area.is_some() || self.bone_spear.is_some();
+        let (last, clipped, stride) = if super::castspawn::slow() && !fixed_steps && !self.catch_up { slow_ticks_due(elapsed, first) } else { let (last, clipped) = ticks_due(elapsed, first); (last, clipped, 1) };
         if clipped {
             self.report.clipped_frames += 1;
             if !self.catch_up && self.report.clipped_frames == 1 && self.report.missile.0 == 0 {
@@ -4447,7 +4448,8 @@ impl CastFx {
         };
         let mut last_disp = [0.0f32; 3];
         let mut have_last_disp = false;
-        for k in first..last {
+        for k in (first..last).step_by(stride) {
+            let step_s = stride.min(last - k) as f32 / 60.0;
             if let Some(CurseAreaFx::Live(owner)) = self.curse_area.as_mut() {
                 let projection = projection.ok_or_else(|| bad("curse area needs the current world projection"))?;
                 owner.tick(&mut self.inst, view, projection).map_err(|error| bad(error.0))?;
@@ -4509,9 +4511,9 @@ impl CastFx {
                 self.inst.stop_effect();
             }
             let tick_res = if max_pool_w > 1 && self.inst.has_large_parallel_layer() {
-                self.inst.tick_frame_with_pool(1.0 / 60.0, &pool_run)
+                self.inst.tick_frame_with_pool(step_s, &pool_run)
             } else {
-                self.inst.tick_frame(1.0 / 60.0)
+                self.inst.tick_frame(step_s)
             };
             tick_res.map_err(|e| bad(format!("{}: {}", self.key, e.0)))?;
         }
@@ -4812,6 +4814,21 @@ impl RowCache {
         let row = MissileRow::find(table, missile);
         cache.1.insert(missile.to_owned(), row.clone());
         row
+    }
+}
+
+#[cfg(test)]
+mod slow_step_tests {
+    use super::*;
+
+    #[test]
+    fn slow_frames_run_every_due_tick_in_few_steps() {
+        assert_eq!(slow_ticks_due(0.5, 1), (31, false, 8));
+        for (elapsed, done) in [(0.1, 0), (0.35, 4), (1.0, 7), (2.0, 200)] {
+            let (last, _, stride) = slow_ticks_due(elapsed, done);
+            assert!((done..last).step_by(stride).count() <= SLOW_STEPS);
+            assert_eq!(last, ticks_due(elapsed, last.max(done)).0.max(done));
+        }
     }
 }
 
@@ -5463,6 +5480,15 @@ pub fn ticks_due(elapsed: f32, done: usize) -> (usize, bool) {
     (target.min(done + MAX_TICKS_PER_FRAME), target > done + MAX_TICKS_PER_FRAME)
 }
 
+/// Most steps an effect takes in one frame while frames stay slow (AUTHORED).
+const SLOW_STEPS: usize = 4;
+
+/// [`ticks_due`] while frames stay slow: every tick due, in at most [`SLOW_STEPS`] steps of the returned number of ticks.
+fn slow_ticks_due(elapsed: f32, done: usize) -> (usize, bool, usize) {
+    let target = ((elapsed.max(0.0) * 60.0 + 1e-4).floor() as usize + 1).max(done);
+    (target, false, (target - done).div_ceil(SLOW_STEPS).max(1))
+}
+
 /// The cast clock (s): the viewer's frame dt summed (wall time interactively; the fixed step under OFFLINE
 /// recording and --script-dt). The cast effects step by it, so they play at the same speed at any frame rate.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -5480,7 +5506,7 @@ static CAST_CLOCK: Mutex<Option<CastClock>> = Mutex::new(None);
 /// Advance the cast clock by this frame's dt.
 pub fn advance_clock(dt: f32) {
     if let Ok(mut c) = CAST_CLOCK.lock() {
-        c.get_or_insert_with(CastClock::default).advance(dt);
+        c.get_or_insert_with(CastClock::default).advance(dt + super::castspawn::take_lost_s());
     }
 }
 
