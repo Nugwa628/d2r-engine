@@ -1393,11 +1393,29 @@ impl FrameEnd<'_> {
         self.finisher.end(after)
     }
     fn settle(mut self) -> Result<bool, String> {
-        if self.late_end.as_ref().is_some_and(|l| l.encoder.is_some()) {
-            self.hand_over(None, None)?;
+        let settled = self.settle_inner();
+        if settled.is_err() {
+            self.retire_lost();
         }
-        let Some(late) = self.late_end.take() else { return Ok(false) };
-        let ended = super::frame_end::take().ok_or("frame end: the handed-over frame has no result")??;
+        settled
+    }
+    /// After a lost worker nothing more is submitted: every frame counts as done once the queue is, so releases that wait for one end.
+    fn retire_lost(&mut self) {
+        self.finisher.finish();
+        let done = self.frames_done.clone();
+        self.queue.on_submitted_work_done(move || done.store(u64::MAX, Ordering::Release));
+    }
+    fn settle_inner(&mut self) -> Result<bool, String> {
+        if self.late_end.as_ref().is_some_and(|l| l.encoder.is_some())
+            && let Err(e) = self.hand_over(None, None)
+        {
+            *self.late_end = None;
+            let _ = super::frame_end::take();
+            return Err(e);
+        }
+        let Some(late) = self.late_end.take() else { return self.finisher.check().map(|()| false) };
+        let ended = super::frame_end::take().unwrap_or_else(|| Err("frame end: the handed-over frame has no result".into()));
+        let ended = self.finisher.note(ended)?;
         self.finisher.set_last_timing(ended.timing);
         *self.late_present_ms = ended.after_ms;
         let index = ended.index.ok_or("frame end: nothing was submitted")?;
@@ -1405,7 +1423,7 @@ impl FrameEnd<'_> {
         Ok(true)
     }
     /// The duties after a frame's last submit.
-    fn after_submit(self, frame: u64, coverage: t::TerrainCoverage, model_coverage: sm::StandardCoverage, ts_slot: Option<usize>, submission: wgpu::SubmissionIndex) {
+    fn after_submit(&mut self, frame: u64, coverage: t::TerrainCoverage, model_coverage: sm::StandardCoverage, ts_slot: Option<usize>, submission: wgpu::SubmissionIndex) {
         let queue = self.queue;
         crate::frame_gpu::after_submit();
         // 908-int3: the grass pool's host duties (as in the 878 host): re-map returned staging

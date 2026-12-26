@@ -179,6 +179,10 @@ pub fn guard_stats() -> (u64, f64) {
     (GUARD_WAITS.load(Ordering::Relaxed), GUARD_NS.load(Ordering::Relaxed) as f64 / 1e6)
 }
 
+/// The pending frame is process-wide: its tests take turns.
+#[cfg(test)]
+pub(super) static TEST_TURN: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,9 +191,9 @@ mod tests {
         Ended { index: None, timing: Default::default(), after_ms }
     }
 
-    // One test: the pending frame is process-wide.
     #[test]
     fn only_marked_threads_wait_and_a_lost_submit_thread_fails_the_wait() {
+        let _turn = TEST_TURN.lock().unwrap_or_else(|p| p.into_inner());
         assert!(take().is_none());
         before_queue_use();
 

@@ -328,6 +328,8 @@ impl Submitter {
 pub struct SegmentQueue {
     inner: Inner,
     last: b9::FinishTiming,
+    /// The first loss of a worker. No frame ends after it.
+    failed: Option<String>,
 }
 
 impl SegmentQueue {
@@ -341,7 +343,7 @@ impl SegmentQueue {
         let n = n + extra_finishers();
         if !enabled() {
             println!("906 submit: OFF (D2R_SEGMENT_SUBMIT=0): one submit at the frame end");
-            return Ok(Self { inner: Inner::Former(b9::Finisher::try_start(n, failures)?), last: b9::FinishTiming::default() });
+            return Ok(Self { inner: Inner::Former(b9::Finisher::try_start(n, failures)?), last: b9::FinishTiming::default(), failed: None });
         }
         println!("906 submit: segments submitted early and in order on a submitter thread (D2R_SEGMENT_SUBMIT=0 off)");
         let (jobs_tx, jobs_rx) = mpsc::channel::<(u64, Instant, wgpu::CommandEncoder, usize, u64)>(); // draws HOOK; bundles HOOK: + frame
@@ -394,7 +396,7 @@ impl SegmentQueue {
                 }
             })?;
         pool.submitter = Some(submitter);
-        Ok(Self { inner: Inner::Early(pool), last: b9::FinishTiming::default() })
+        Ok(Self { inner: Inner::Early(pool), last: b9::FinishTiming::default(), failed: None })
     }
     /// Finishes `encoder` (a completed segment) in the background; with the switch on it is also
     /// submitted as soon as every earlier segment is.
@@ -410,6 +412,7 @@ impl SegmentQueue {
                         e.next += 1;
                     } else {
                         e.observing = None;
+                        self.failed.get_or_insert_with(|| "the segment finishers stopped".into());
                     }
                 }
             }
@@ -439,6 +442,7 @@ impl SegmentQueue {
                         e.tagged += 1;
                     } else {
                         e.observing = None;
+                        self.failed.get_or_insert_with(|| "the segment finishers stopped".into());
                     }
                 }
             }
@@ -454,6 +458,22 @@ impl SegmentQueue {
         // Writes after the collect go to `queue.write_buffer` (they land before the caller's own submit).
         self.flush_belt();
         crate::frame_upload::pause();
+        self.check()?;
+        let collected = self.collect_inner();
+        self.note(collected)
+    }
+
+    /// The failure that ended this queue's work, if any.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        self.failed.clone().map_or(Ok(()), Err)
+    }
+
+    /// Keeps the first failure for [`Self::check`].
+    pub(crate) fn note<T>(&mut self, result: Result<T, String>) -> Result<T, String> {
+        result.map_err(|e| self.failed.get_or_insert(e).clone())
+    }
+
+    fn collect_inner(&mut self) -> Result<Vec<wgpu::CommandBuffer>, String> {
         match &mut self.inner {
             Inner::Former(f) => {
                 let c = f.collect_checked()?;
@@ -474,15 +494,21 @@ impl SegmentQueue {
             }
         }
     }
-    /// Whether segments are submitted on the submit thread ([`Self::end`] needs it).
+    /// Whether segments are submitted on the submit thread ([`Self::end`] needs it) and none of its workers is lost.
     pub fn early(&self) -> bool {
-        matches!(self.inner, Inner::Early(_))
+        matches!(self.inner, Inner::Early(_)) && self.failed.is_none()
     }
     /// Ends the frame without waiting for its segments: once they are submitted, the submit thread runs `after` and
     /// finishes the pending frame ([`super::frame_end`]).
     pub(crate) fn end(&mut self, after: Option<After>) -> Result<(), String> {
         self.flush_belt();
         crate::frame_upload::pause();
+        self.check()?;
+        let ended = self.end_inner(after);
+        self.note(ended)
+    }
+
+    fn end_inner(&mut self, after: Option<After>) -> Result<(), String> {
         let Inner::Early(e) = &mut self.inner else { return Err("frame end: segments are not submitted early".into()) };
         e.observing = None;
         e.frame_base = e.next;
@@ -555,7 +581,56 @@ fn set_thread_priority_highest() {}
 
 #[cfg(test)]
 mod submit_tests {
-    use super::InOrder;
+    use super::{InOrder, Inner, Msg, SegmentQueue, b9};
+
+    fn noop_device() -> (wgpu::Device, wgpu::Queue) {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::NOOP;
+        desc.backend_options.noop.enable = true;
+        let block = crate::map_terrain::pollster_block;
+        block(async { wgpu::Instance::new(desc).request_adapter(&Default::default()).await.unwrap().request_device(&Default::default()).await.unwrap() })
+    }
+
+    /// Every call after the loss reports it; nothing is dropped in silence.
+    fn assert_lost(queue: &mut SegmentQueue, device: &wgpu::Device) {
+        assert!(!queue.early(), "no later frame ends late");
+        let first = queue.check().unwrap_err();
+        queue.push(device.create_command_encoder(&Default::default()));
+        assert_eq!(queue.end(Some(Box::new(|_| panic!("a present after the loss")))).unwrap_err(), first);
+        assert_eq!(queue.collect_checked().unwrap_err(), first);
+    }
+
+    #[test]
+    fn a_lost_submit_thread_fails_every_later_frame() {
+        let _turn = super::super::frame_end::TEST_TURN.lock().unwrap_or_else(|p| p.into_inner());
+        let (device, wgpu_queue) = noop_device();
+        let failures = b9::WorkerFailures::default();
+        let mut queue = SegmentQueue::try_start(2, &wgpu_queue, failures.clone()).unwrap();
+        for lost in [false, true] {
+            queue.push(device.create_command_encoder(&Default::default()));
+            queue.end(Some(Box::new(move |_| assert!(!lost, "the present failed")))).unwrap();
+            let ended = super::super::frame_end::take().unwrap();
+            assert_eq!(ended.is_err(), lost);
+            assert_eq!(queue.note(ended).is_err(), lost);
+        }
+        assert_lost(&mut queue, &device);
+        queue.finish();
+        assert!(failures.result().unwrap_err().contains("segment submitter"));
+    }
+
+    #[test]
+    fn a_lost_finisher_fails_every_later_frame() {
+        let _turn = super::super::frame_end::TEST_TURN.lock().unwrap_or_else(|p| p.into_inner());
+        let (device, wgpu_queue) = noop_device();
+        let mut queue = SegmentQueue::try_start(2, &wgpu_queue, Default::default()).unwrap();
+        let Inner::Early(early) = &queue.inner else { panic!("segments are submitted early") };
+        early.to_submitter.as_ref().unwrap().send(Msg::FinisherFailed).unwrap();
+        queue.push(device.create_command_encoder(&Default::default()));
+        let ended = queue.end(None).and_then(|()| super::super::frame_end::take().unwrap().map(|_| ()));
+        assert!(queue.note(ended).is_err());
+        let _ = super::super::frame_end::take();
+        assert_lost(&mut queue, &device);
+    }
 
     #[test]
     fn segments_are_handed_out_in_recording_order_only() {
