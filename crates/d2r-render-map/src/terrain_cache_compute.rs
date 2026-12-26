@@ -648,6 +648,8 @@ pub struct TerrainCacheGpu {
     layouts: [wgpu::BindGroupLayout; 3],
     samplers: Vec<wgpu::Sampler>,
     errors: Arc<Mutex<Vec<String>>>,
+    /// Set by the device-lost callback of an own device.
+    lost: Arc<std::sync::atomic::AtomicBool>,
     /// A device shared with the scene (no uncaptured-error handler of ours); each
     /// call captures its own errors in thread-local error scopes instead.
     scoped: bool,
@@ -728,8 +730,11 @@ impl TerrainCacheGpu {
         let errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let sink = errors.clone();
         device.on_uncaptured_error(Arc::new(move |e| sink.lock().unwrap().push(e.to_string())));
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = lost.clone();
+        device.set_device_lost_callback(move |_, _| flag.store(true, std::sync::atomic::Ordering::Release));
         let compiler_desc = json!(compiler_desc);
-        Self::from_device(repo, device, queue, adapter.get_info(), compiler, format, &limits, None, errors, compiler_desc)
+        Self::from_device(repo, device, queue, adapter.get_info(), compiler, format, &limits, None, errors, compiler_desc).map(|gpu| Self { lost, ..gpu })
     }
 
     /// The producer on an existing device and queue (the scene device), with the
@@ -815,7 +820,17 @@ impl TerrainCacheGpu {
                 return Err(format!("null SRV errors: {e:?}"));
             }
         }
-        Ok(Self { device, queue, pipeline, layouts, samplers, errors, scoped, resident: false, slots: (Mutex::new(0), std::sync::Condvar::new()), reuse: Mutex::new(Vec::new()), base_cache: Mutex::new(None), ring: UploadRing::default(), callers: Default::default(), null_view, inflight, compiler, format, payload_sha256, prepared, info })
+        Ok(Self { device, queue, pipeline, layouts, samplers, errors, lost: Default::default(), scoped, resident: false, slots: (Mutex::new(0), std::sync::Condvar::new()), reuse: Mutex::new(Vec::new()), base_cache: Mutex::new(None), ring: UploadRing::default(), callers: Default::default(), null_view, inflight, compiler, format, payload_sha256, prepared, info })
+    }
+
+    /// False once the device is lost, reported an error or a call panicked.
+    fn healthy(&self) -> bool {
+        self.device.poll(wgpu::PollType::Poll).is_ok()
+            && !self.lost.load(std::sync::atomic::Ordering::Acquire)
+            && self.errors.lock().is_ok_and(|e| e.is_empty())
+            && !self.slots.0.is_poisoned()
+            && !self.reuse.is_poisoned()
+            && !self.base_cache.is_poisoned()
     }
 
     /// Validation errors reported by the device so far.
@@ -2082,6 +2097,10 @@ impl GpuTerrainCompute {
     }
     pub fn devices(&self) -> usize {
         self.gpus.len()
+    }
+    /// Whether another world may use these devices.
+    pub fn healthy(&self) -> bool {
+        !self.busy.is_poisoned() && self.gpus.iter().all(TerrainCacheGpu::healthy)
     }
     /// Validation errors of every device.
     pub fn errors(&self) -> Vec<String> {

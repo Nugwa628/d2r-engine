@@ -122,7 +122,6 @@ pub const STAGE_NAMES: [&str; 12] = ["hood", "floors", "stamps", "packet", "seri
 /// `produce` (scheduling facts for the receipt; never part of a window's bytes).
 static STAGES: OnceLock<Mutex<BTreeMap<WindowKey, [f64; 11]>>> = OnceLock::new();
 /// The runtime producer's compute pool (stats for the receipt).
-static COMPUTE: OnceLock<Arc<GpuTerrainCompute>> = OnceLock::new();
 /// prep B12 W4: start-up laps of the generated source (name, instant), in order.
 static START_LAPS: Mutex<Vec<(&'static str, Instant)>> = Mutex::new(Vec::new());
 /// prep B12 W4: records start-up lap `name` now.
@@ -518,7 +517,7 @@ pub fn forward_places_in(e: &WindowEngine, technique: &str) -> Result<Vec<d2r_ma
 
 /// The compact Bestiary uses the same compute device as the world.
 pub fn terrain_compute() -> Result<Arc<dyn d2r_map::generation::window_producer::TerrainCompute>, String> {
-    LAZY_COMPUTE.get().cloned().map(|compute| compute as _)
+    current_compute().map(|compute| compute as _)
         .ok_or_else(|| "Chaos preview needs the terrain compute service".to_owned())
 }
 
@@ -1380,15 +1379,15 @@ impl Generated {
         for (i, name) in STAGE_NAMES.iter().enumerate() {
             m.insert(name.to_string(), json!((self.stage_samples.iter().map(|s| s[i]).sum::<f64>() / n * 10.).round() / 10.));
         }
-        json!({"samples":self.stage_samples.len(),"mean_ms":m,"compute":COMPUTE.get().map(|c| c.stats())})
+        json!({"samples":self.stage_samples.len(),"mean_ms":m,"compute":current_gpu_compute().map(|c| c.stats())})
     }
     /// Compute devices' allocator (allocated, reserved) bytes.
     pub fn compute_alloc(&self) -> (u64, u64) {
-        COMPUTE.get().map_or((0, 0), |c| c.allocator_bytes())
+        current_gpu_compute().map_or((0, 0), |c| c.allocator_bytes())
     }
     /// arrow A0: compute devices' allocator bytes / allocations by resource label.
     pub fn compute_labels(&self) -> BTreeMap<String, (u64, usize)> {
-        COMPUTE.get().map(|c| c.allocator_labels()).unwrap_or_default()
+        current_gpu_compute().map(|c| c.allocator_labels()).unwrap_or_default()
     }
     pub fn stats(&self) -> Value {
         let content = self.world.content().stats().ok();
@@ -1632,37 +1631,64 @@ struct LazyCompute {
     root: PathBuf,
     started: Instant,
     /// The setup thread: (result, setup wall ms on the thread).
-    job: Mutex<Option<JoinHandle<(Result<GpuTerrainCompute, String>, f64)>>>,
+    job: Mutex<Option<mpsc::Receiver<(Result<GpuTerrainCompute, String>, f64)>>>,
     cell: OnceLock<Result<Arc<GpuTerrainCompute>, String>>,
     /// (setup ms on its thread, ms the first user waited, joined at ms after `started`, first user)
     joined: Mutex<Option<(f64, f64, f64, &'static str)>>,
 }
-static LAZY_COMPUTE: OnceLock<Arc<LazyCompute>> = OnceLock::new();
+static LAZY_COMPUTE: Mutex<Option<Arc<LazyCompute>>> = Mutex::new(None);
+/// A setup that takes longer never comes back (a driver or window system call that hangs).
+const COMPUTE_SETUP_LIMIT: Duration = Duration::from_secs(60);
+
+fn current_compute() -> Option<Arc<LazyCompute>> {
+    LAZY_COMPUTE.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+fn current_gpu_compute() -> Option<Arc<GpuTerrainCompute>> {
+    current_compute()?.cell.get()?.as_ref().ok().cloned()
+}
 
 /// Start (or reuse) the process-wide lazy terrain compute setup thread early
 /// (e.g. at the start of `FrontendScene::open_scoped` so device creation overlaps `StageState::build`
 /// and is already warm when the world opens after character select).
 pub(crate) fn shared_lazy_compute(root: &Path) -> Arc<dyn TerrainCompute> {
-    LAZY_COMPUTE.get_or_init(|| Arc::new(LazyCompute::start(root))).clone()
+    shared_compute(root)
+}
+
+/// The process's terrain compute: every world uses the same device until it fails or the root changes.
+fn shared_compute(root: &Path) -> Arc<LazyCompute> {
+    let mut current = LAZY_COMPUTE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(c) = current.as_ref().filter(|c| c.usable(root)) {
+        eprintln!("906 terrain compute: the existing device is used again");
+        return c.clone();
+    }
+    current.insert(Arc::new(LazyCompute::start(root))).clone()
 }
 
 impl LazyCompute {
     fn start(root: &Path) -> Self {
         let r0 = root.to_path_buf();
         let root = r0.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
         let job = std::thread::Builder::new()
             .name("terrain-compute-setup".into())
             .spawn(move || {
+                #[cfg(feature = "compute-setup-faults")]
+                setup_fault();
                 let t = Instant::now();
                 let r = GpuTerrainCompute::new(&root).map_err(|e| e.to_string());
                 lap("terrain compute ready on its thread (device, lift, pipeline)");
                 let ms = t.elapsed().as_secs_f64() * 1e3;
                 eprintln!("906 terrain compute setup (thread): {ms:.0} ms");
-                (r, ms)
+                let _ = tx.send((r, ms));
             })
+            .map(|_| rx)
             .map_err(|e| eprintln!("906 terrain compute setup thread not started ({e}); set up at the first dispatch"))
             .ok();
         Self { root: r0, started: Instant::now(), job: Mutex::new(job), cell: OnceLock::new(), joined: Mutex::new(None) }
+    }
+    /// Still being set up, or set up and working.
+    fn usable(&self, root: &Path) -> bool {
+        self.root == root && self.cell.get().is_none_or(|c| c.as_ref().is_ok_and(|c| c.healthy()))
     }
     fn get(&self, who: &'static str) -> Result<&Arc<GpuTerrainCompute>, String> {
         self.cell
@@ -1670,7 +1696,7 @@ impl LazyCompute {
                 let w = Instant::now();
                 let job = self.job.lock().ok().and_then(|mut j| j.take());
                 let (r, mut setup_ms) = match job {
-                    Some(j) => j.join().unwrap_or_else(|_| (Err("terrain compute setup panicked".into()), 0.0)),
+                    Some(j) => setup_result(&j, COMPUTE_SETUP_LIMIT),
                     None => (Err("terrain compute setup thread not started".into()), 0.0),
                 };
                 let r = match r {
@@ -1690,17 +1716,32 @@ impl LazyCompute {
                 if let Ok(mut j) = self.joined.lock() {
                     *j = Some((setup_ms, waited, at, who));
                 }
-                r.map(|c| {
-                    let c = Arc::new(c);
-                    let _ = COMPUTE.set(c.clone());
-                    c
-                })
+                r.map(Arc::new)
             })
             .as_ref()
             .map_err(Clone::clone)
     }
     fn ready(&self) -> Result<&Arc<GpuTerrainCompute>, String> {
         self.get("producer start (D2R_LAZY_COMPUTE=0)")
+    }
+}
+fn setup_result<T>(job: &mpsc::Receiver<(Result<T, String>, f64)>, limit: Duration) -> (Result<T, String>, f64) {
+    use mpsc::RecvTimeoutError::{Disconnected, Timeout};
+    job.recv_timeout(limit).unwrap_or_else(|e| match e {
+        Timeout => (Err(format!("the graphics setup for the terrain did not finish within {} s", limit.as_secs())), limit.as_secs_f64() * 1e3),
+        Disconnected => (Err("terrain compute setup panicked".into()), 0.0),
+    })
+}
+/// `D2R_COMPUTE_SETUP_FAULT=N`: the first N setups never finish.
+#[cfg(feature = "compute-setup-faults")]
+fn setup_fault() {
+    static SETUPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = SETUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if std::env::var("D2R_COMPUTE_SETUP_FAULT").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|hang| n < hang) {
+        eprintln!("906 terrain compute setup {n}: hangs on request");
+        loop {
+            std::thread::park();
+        }
     }
 }
 impl d2r_map::generation::window_producer::TerrainCompute for LazyCompute {
@@ -1738,7 +1779,7 @@ impl d2r_map::generation::window_producer::TerrainCompute for LazyCompute {
 /// label, devices, setup ms on its thread (`setupMs`; the wall time of the setup, not a wait)
 /// and the ms the first dispatch waited for it (`waitMs`, what the start actually paid).
 pub fn compute_setup_facts() -> Value {
-    let Some(l) = LAZY_COMPUTE.get() else { return Value::Null };
+    let Some(l) = current_compute() else { return Value::Null };
     let c = l.get("receipt");
     let j = l.joined.lock().ok().and_then(|j| *j);
     let mut v = json!({"route": if std::env::var("D2R_LAZY_COMPUTE").map_or(true, |v| v != "0") { "thread (W1c)" } else { "before the inputs" },
@@ -1761,9 +1802,8 @@ pub fn runtime_producer(root: &Path, max_pieces: usize, plan: Option<&PlanArg>, 
     // 0 and the CPU stages of the start windows run meanwhile. D2R_LAZY_COMPUTE=0 sets it up
     // here first, as before (comparison).
     let lazy = std::env::var("D2R_LAZY_COMPUTE").map_or(true, |v| v != "0");
-    let compute = Arc::new(LazyCompute::start(root));
+    let compute = shared_compute(root);
     let _ = PLAN_ROOT.set(root.to_path_buf());
-    let _ = LAZY_COMPUTE.set(compute.clone());
     if !lazy {
         compute.ready()?;
     }
@@ -2061,6 +2101,27 @@ fn bridge_window(key: WindowKey, row: &Value) -> Result<GeneratedWindow, Any> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terrain_setup_that_hangs_or_panics_ends_as_an_error() {
+        let (tx, rx) = mpsc::sync_channel::<(Result<u8, String>, f64)>(1);
+        assert!(setup_result(&rx, Duration::from_millis(20)).0.unwrap_err().contains("did not finish"));
+        tx.send((Ok(7), 1.)).unwrap();
+        assert_eq!(setup_result(&rx, Duration::from_millis(20)).0, Ok(7));
+        drop(tx);
+        assert!(setup_result(&rx, Duration::from_secs(60)).0.unwrap_err().contains("panicked"));
+    }
+
+    #[test]
+    fn terrain_compute_is_replaced_after_a_failed_setup_or_another_root() {
+        let compute = |cell: Option<Result<Arc<GpuTerrainCompute>, String>>| LazyCompute {
+            root: "a".into(), started: Instant::now(), job: Mutex::new(None),
+            cell: cell.map_or_else(OnceLock::new, OnceLock::from), joined: Mutex::new(None),
+        };
+        assert!(compute(None).usable(Path::new("a")));
+        assert!(!compute(None).usable(Path::new("b")));
+        assert!(!compute(Some(Err("no device".into()))).usable(Path::new("a")));
+    }
 
     /// A standing demand with the draw test and the hero's point: on-screen windows by their distance
     /// from the hero, off-screen ones after every on-screen one; without both, the distance from the centre.
