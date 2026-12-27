@@ -1117,14 +1117,23 @@ fn valid_normal_path(
 
 /// Convert the source transparency enum to the material selector.
 fn source_transparency_mode(p: &RendererProperties) -> u32 {
-    const MODES: [u32; 4] = [1, 0, 3, 2];
+    fn selector(value: u32, unknown: u32) -> u32 {
+        use d2r_particles::pvm::bind::ids::BasicRendererProperties::ETransparentType::*;
+        match value {
+            Additive => 1,
+            AdditiveNoAlpha => 0,
+            AlphaBlend => 3,
+            PremultipliedAlpha => 2,
+            _ => unknown,
+        }
+    }
     if source_bool(p.num("Transparency")) != 0 {
         let v = p.num("Transparency.Type");
-        return if v < 4 { MODES[v as usize] } else { 4 };
+        return selector(v, 4);
     }
     if source_bool(p.num("Transparent")) != 0 {
         let v = p.num("Transparent.Type");
-        return if v < 4 { MODES[v as usize] } else { 1 };
+        return selector(v, 1);
     }
     if source_bool(p.num("Opaque")) != 0 {
         return 1;
@@ -1262,10 +1271,11 @@ fn renderer_props(program: &EffectProgram, li: usize) -> Result<Vec<CLayerCompil
         let (mut numeric, mut strings) = (BTreeMap::new(), BTreeMap::new());
         for u in rr.links("Properties") {
             let o = model.object(u).ok_or_else(|| bad("renderer property"))?;
-            let name = o.string("PropertyName").to_owned();
-            let b = o.bytes("PropertyValueNumeric");
+            let property = d2r_particles::pvm::bind::CLayerCompileCacheRendererProperty::read(o);
+            let name = property.PropertyName.to_owned();
+            let b = property.PropertyValueNumeric;
             numeric.insert(name.clone(), b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect());
-            let s = o.string("PropertyValueStr");
+            let s = property.PropertyValueStr;
             if !s.is_empty() {
                 strings.insert(name, s.to_owned());
             }

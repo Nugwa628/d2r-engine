@@ -398,3 +398,46 @@ fn installed_sandmaggot_mound_lit() {
     }
     assert_eq!(lit, 4);
 }
+
+/// Report actual source assignments separately from renderer admission.
+/// A shader permutation alone cannot establish that a normal map is used.
+#[test]
+#[ignore = "scans installed particle assets"]
+fn installed_uber_normal_map_assignments() {
+    let game = d2r_assets::gamefiles::init_from_env().unwrap().unwrap();
+    let mut counts = (0, 0, 0, 0);
+    let mut maps = std::collections::BTreeMap::new();
+    let needle = b"Lit.NormalMap";
+    for path in game.paths().filter(|p| p.ends_with(".particles")) {
+        let bytes = game.read(path).unwrap();
+        counts.0 += 1;
+        if !bytes.windows(needle.len()).any(|w| w == needle) {
+            continue;
+        }
+        let Ok(program) = EffectProgram::bind(&bytes) else {
+            counts.1 += 1;
+            continue;
+        };
+        for li in 0..program.layers.len() {
+            for r in renderer_props(&program, li).unwrap() {
+                if !r.feature_set.eq_ignore_ascii_case("vfx/materials/Diablo_Uber.pkma")
+                    || (r.props.num("FastLit") == 0 && r.props.num("FullLit") == 0) {
+                    continue;
+                }
+                let normal = r.props.path("Lit.NormalMap");
+                if normal.is_empty() { continue; }
+                counts.2 += 1;
+                let usable = *maps.entry(normal.clone()).or_insert_with(|| {
+                    super::valid_normal_path(normal.clone(), |p| {
+                        d2r_assets::texture::read_texture(&game.read(p).ok()?).ok()
+                    }).is_some()
+                });
+                counts.3 += usize::from(usable);
+                eprintln!("Uber {path} layer {li} renderer {} class {} normal {normal} usable {usable}", r.ri, r.class);
+            }
+        }
+    }
+    eprintln!("scanned {} programs, {} unbound candidates, {} assignments, {} usable, {} unique images",
+        counts.0, counts.1, counts.2, counts.3, maps.len());
+    assert!(counts.0 > 0);
+}

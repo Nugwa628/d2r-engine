@@ -65,10 +65,10 @@ impl Program {
             })
     }
 }
-/// Bound projection of a CLayerCompileCacheRendererParticleInput.
-#[doc(alias = "CLayerCompileCacheRendererParticleInput")]
+/// Compiled stream metadata retained after the source fields are released.
+/// The storage index and shader register are distinct number spaces.
 #[derive(Clone, Debug)]
-pub struct RendererInput {
+pub struct CLayerCompileCacheRendererParticleInput {
     /// Semantic, interpreted in the context of the renderer class.
     pub semantic: u32,
     /// IndexInStorage of the source field.
@@ -77,7 +77,45 @@ pub struct RendererInput {
     /// AdditionalFieldName, empty for built-in inputs.
     #[doc(alias = "AdditionalFieldName")]
     pub name: String,
+    /// Preserve omitted, unknown and signed AdditionalFieldType values.
+    #[doc(alias = "AdditionalFieldType")]
+    pub additional_field_type: Option<i32>,
 }
+pub use CLayerCompileCacheRendererParticleInput as RendererInput;
+
+impl CLayerCompileCacheRendererParticleInput {
+    fn read(s: &Object) -> Self {
+        Self {
+            semantic: s.uint("Semantic").unwrap_or(Input_Position),
+            storage: s.uint("IndexInStorage").unwrap_or(0),
+            name: s.string("AdditionalFieldName").to_owned(),
+            additional_field_type: s.int("AdditionalFieldType"),
+        }
+    }
+}
+
+/// Borrowed view of the five serialized fields. Numeric payloads are little-endian
+/// bytes so that an omitted value stays distinguishable from a stored zero.
+#[allow(non_snake_case)]
+pub struct CLayerCompileCacheRendererProperty<'a> {
+    pub PropertyName: &'a str,
+    pub PropertyType: Option<i32>,
+    pub PropertyValueNumeric: &'a [u8],
+    pub PropertyValueStr: &'a str,
+    pub PropertySemantic: Option<i32>,
+}
+impl<'a> CLayerCompileCacheRendererProperty<'a> {
+    pub fn read(o: &'a Object) -> Self {
+        Self {
+            PropertyName: o.string("PropertyName"),
+            PropertyType: o.int("PropertyType"),
+            PropertyValueNumeric: o.bytes("PropertyValueNumeric"),
+            PropertyValueStr: o.string("PropertyValueStr"),
+            PropertySemantic: o.int("PropertySemantic"),
+        }
+    }
+}
+
 /// Bound subset of a CLayerCompileCacheRenderer.
 #[doc(alias = "CLayerCompileCacheRenderer")]
 #[derive(Clone, Debug, Default)]
@@ -401,11 +439,7 @@ fn renderer(model: &Model, r: &Object) -> Renderer {
     }
     for uid in r.links("Streams") {
         let Some(s) = model.object(uid).filter(|o| o.kind == "CLayerCompileCacheRendererParticleInput") else { continue };
-        out.inputs.push(RendererInput {
-            semantic: s.uint("Semantic").unwrap_or(Input_Position),
-            storage: s.uint("IndexInStorage").unwrap_or(0),
-            name: s.string("AdditionalFieldName").to_owned(),
-        });
+        out.inputs.push(RendererInput::read(s));
     }
     out
 }
@@ -1160,6 +1194,26 @@ mod cached_i4_tests {
 
     fn field(name: &'static str, kind: &'static str, bytes: &[u8], text: &str) -> Field {
         Field::new(name, kind, bytes, text, Vec::new())
+    }
+
+    #[test]
+    fn renderer_input_keeps_unknown_and_missing_field_types_distinct() {
+        let mut input = Object {
+            uid: 1,
+            kind: "CLayerCompileCacheRendererParticleInput".into(),
+            fields: vec![
+                field("Semantic", "uint", &106u32.to_le_bytes(), ""),
+                field("IndexInStorage", "uint", &9u32.to_le_bytes(), ""),
+                field("AdditionalFieldName", "string", &[], "Color.Color"),
+            ],
+        };
+        assert_eq!(RendererInput::read(&input).additional_field_type, None);
+        for id in [-1, 0, 34, 900] {
+            input.fields.push(field("AdditionalFieldType", "int", &i32::to_le_bytes(id), ""));
+            let v = RendererInput::read(&input);
+            assert_eq!((v.semantic, v.storage, v.name.as_str(), v.additional_field_type), (106, 9, "Color.Color", Some(id)));
+            input.fields.pop();
+        }
     }
 
     fn attr(ty: u32) -> Object {

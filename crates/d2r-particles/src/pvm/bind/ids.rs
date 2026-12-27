@@ -69,3 +69,12 @@ pub mod ERibbonMode {
     pub const RibbonMode_NormalAxisAligned: u32 = 1;
     pub const RibbonMode_SideAxisAligned: u32 = 2;
 }
+
+pub mod BasicRendererProperties {
+    pub mod ETransparentType {
+        pub const Additive: u32 = 0;
+        pub const AdditiveNoAlpha: u32 = 1;
+        pub const AlphaBlend: u32 = 2;
+        pub const PremultipliedAlpha: u32 = 3;
+    }
+}

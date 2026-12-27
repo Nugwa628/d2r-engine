@@ -4907,6 +4907,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn pass_state_tracker_deduplicates_and_invalidates_on_pipeline_or_offset_change() {
         let mut st = PassStateTracker::default();
@@ -4995,6 +4996,7 @@ mod tests {
         let uber = Uber::new(&|path| Ok(Arc::from(game.read(path)?))).unwrap();
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::DX12;
+        desc.backend_options.dx12 = crate::precise_stage::dx12::compiler_options();
         let instance = wgpu::Instance::new(desc);
         let adapter = crate::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
