@@ -1,5 +1,9 @@
 //! Bounds-checked original IR/CBEM reader. Normalized opcode numbers match the frozen decoder.
+pub(crate) mod symbols;
+
 use crate::{Error, Result};
+use symbols::{CBEM::EOpcode as cbem, IR::EOpcode as ir};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instruction {
     pub offset: usize,
@@ -34,16 +38,18 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Instruction>> {
         let offset = c.offset;
         let raw = c.read(1)? as u8;
         let opcode = match raw {
-            0x69 => 0x43,
-            0x6a => 0x44,
-            0x6c => 0x4b,
-            0x6d => 0x4c,
-            0x6e => 0x4d,
-            0x77 => 0x4f,
-            0x78 => 0x50,
-            0x79 => 0x51,
-            0x7a => 0x52,
-            0x7b => 0x53,
+            cbem::Opcode_ExternalLoad => ir::Opcode_LoadExternal,
+            cbem::Opcode_ExternalStore => ir::Opcode_StoreToExternal,
+            cbem::Opcode_TypeConverter => ir::Opcode_TypeConverter,
+            cbem::Opcode_GenericNativeVectorConstructor => {
+                ir::Opcode_GenericNativeVectorConstructor
+            }
+            cbem::Opcode_VectorSwizzler => ir::Opcode_VectorSwizzler,
+            cbem::Opcode_MathFunc1 => ir::Opcode_MathFunc1,
+            cbem::Opcode_MathFunc2 => ir::Opcode_MathFunc2,
+            cbem::Opcode_MathFunc3 => ir::Opcode_MathFunc3,
+            cbem::Opcode_Select => ir::Opcode_Select,
+            cbem::Opcode_FunctionCall => ir::Opcode_FunctionCall,
             x => x,
         };
         let mut i = Instruction {
@@ -53,41 +59,44 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Instruction>> {
             extra: Vec::new(),
         };
         let n = match opcode {
-            0x42 | 0x7d => 0,
-            0x7c => {
+            ir::Opcode_NOP | cbem::Opcode_FunctionEpilog => 0,
+            cbem::Opcode_FunctionProlog => {
                 c.read(1)?;
                 0
             }
-            0x43 | 0x44 => {
+            ir::Opcode_LoadExternal | ir::Opcode_StoreToExternal => {
                 i.operands.push(c.read(4)?);
                 i.operands.push(c.read(2)?);
                 0
             }
-            0x6b => {
+            cbem::Opcode_ExternalClear => {
                 i.operands.push(c.read(2)?);
                 0
             }
-            0x4a | 0x4b | 0x6f => 2,
-            0x71..=0x74 => 3,
-            0x52 | 0x75 => 4,
-            0x76 => 5,
-            0x4e | 0x50 | 0x70 => {
+            ir::Opcode_Reinterpret | ir::Opcode_TypeConverter | cbem::Opcode_Broadcast => 2,
+            cbem::Opcode_MathOpAdd
+            | cbem::Opcode_MathOpSub
+            | cbem::Opcode_MathOpMul
+            | cbem::Opcode_MathOpDiv => 3,
+            ir::Opcode_Select | cbem::Opcode_Madd => 4,
+            cbem::Opcode_IDivMulInv => 5,
+            ir::Opcode_MathOp | ir::Opcode_MathFunc2 | cbem::Opcode_MathOp => {
                 i.operands.push(c.read(1)?);
                 3
             }
-            0x4f => {
+            ir::Opcode_MathFunc1 => {
                 i.operands.push(c.read(1)?);
                 2
             }
-            0x51 => {
+            ir::Opcode_MathFunc3 => {
                 i.operands.push(c.read(1)?);
                 4
             }
-            0x4d => {
+            ir::Opcode_VectorSwizzler => {
                 i.operands.push(c.read(3)?);
                 2
             }
-            0x4c => {
+            ir::Opcode_GenericNativeVectorConstructor => {
                 let argc = c.read(1)?;
                 i.operands.extend([argc, c.read(4)?]);
                 for _ in 0..=argc {
@@ -95,7 +104,7 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Instruction>> {
                 }
                 0
             }
-            0x53 => {
+            ir::Opcode_FunctionCall => {
                 let flags = c.read(1)?;
                 let object = (c.read(2)? as i16 as i32) as u32;
                 let function = c.read(2)?;
@@ -115,4 +124,56 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Instruction>> {
         out.push(i);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cbem_aliases_decode_as_ir_with_identical_operands() {
+        // Raw byte values pin both instruction sets independently of the symbolic constants.
+        for (cbem, ir, width) in [
+            (0x69, 0x43, 6),
+            (0x6a, 0x44, 6),
+            (0x6c, 0x4b, 8),
+            (0x6d, 0x4c, 9),
+            (0x6e, 0x4d, 11),
+            (0x77, 0x4f, 9),
+            (0x78, 0x50, 13),
+            (0x79, 0x51, 17),
+            (0x7a, 0x52, 16),
+            (0x7b, 0x53, 10),
+        ] {
+            let mut raw = vec![0; width + 1];
+            raw[0] = cbem;
+            assert!(decode(&raw[..width]).is_err());
+            raw.push(0x42);
+            let decoded = decode(&raw).unwrap();
+            assert_eq!(decoded.len(), 2);
+            assert_eq!(decoded[0].opcode, ir);
+            assert_eq!(decoded[1].offset, width + 1);
+            raw[0] = ir;
+            assert_eq!(decoded, decode(&raw).unwrap());
+        }
+    }
+
+    #[test]
+    fn specialized_arithmetic_and_unhandled_ir_keep_their_original_meaning() {
+        for (opcode, op) in [
+            (0x71, symbols::IR::SOp_MathOp::EOp::Op_Add),
+            (0x72, symbols::IR::SOp_MathOp::EOp::Op_Sub),
+            (0x73, symbols::IR::SOp_MathOp::EOp::Op_Mul),
+            (0x74, symbols::IR::SOp_MathOp::EOp::Op_Div),
+        ] {
+            let mut bytes = [0; 13];
+            bytes[0] = opcode;
+            let decoded = decode(&bytes).unwrap();
+            assert_eq!(decoded[0].opcode - cbem::Opcode_MathOpAdd, op);
+            assert_eq!(decoded[0].operands.len(), 3);
+        }
+        for raw in 0x45..=0x49 {
+            assert!(decode(&[raw]).unwrap_err().0.contains("unsupported opcode"));
+        }
+    }
 }

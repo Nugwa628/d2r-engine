@@ -3,6 +3,7 @@
 use super::bind::{LayerProgram, Program};
 use super::funcs;
 use super::runtime::Particle;
+use crate::bytecode::symbols::{CBEM::EOpcode as cbem, IR::EOpcode as ir};
 
 pub const REG_VOID: u32 = 0xFFFF_FFFF;
 pub mod bank {
@@ -642,8 +643,8 @@ pub fn run(ins: &[Ins], r: &mut Run) -> VmResult<()> {
 
 fn step(ins: &Ins, r: &mut Run) -> VmResult<()> {
     match ins.op {
-        0x42 => Ok(()),
-        0x43 => {
+        ir::Opcode_NOP => Ok(()),
+        ir::Opcode_LoadExternal => {
             // LoadExternal
             let dst = ins.o[0];
             let byte_slot = ins.o[1] as u16;
@@ -664,7 +665,7 @@ fn step(ins: &Ins, r: &mut Run) -> VmResult<()> {
             }
             r.write_masked_decoded(d, v)
         }
-        0x44 => {
+        ir::Opcode_StoreToExternal => {
             let slot = r.ext_slot(ins.o[1] as u16) as usize;
             if slot >= r.ext.len() {
                 return fatal("IR: StoreToExternal slot out of bounds");
@@ -673,7 +674,7 @@ fn step(ins: &Ins, r: &mut Run) -> VmResult<()> {
             r.ext[slot] = v;
             Ok(())
         }
-        0x6B => {
+        cbem::Opcode_ExternalClear => {
             if ins.argc != 1 {
                 return fatal("CBEM: ExternalClear operand count");
             }
@@ -684,8 +685,8 @@ fn step(ins: &Ins, r: &mut Run) -> VmResult<()> {
             r.ext[slot] = Rv::scalar(0.0);
             Ok(())
         }
-        0x4A | 0x4B => exec_move(ins, r),
-        0x4C => {
+        ir::Opcode_Reinterpret | ir::Opcode_TypeConverter => exec_move(ins, r),
+        ir::Opcode_GenericNativeVectorConstructor => {
             // VecCtor
             let argc = ins.o[0] as u8;
             let dst = ins.o[1];
@@ -720,7 +721,7 @@ fn step(ins: &Ins, r: &mut Run) -> VmResult<()> {
             }
             r.write_masked_decoded(d, v)
         }
-        0x4D => {
+        ir::Opcode_VectorSwizzler => {
             // VecSwizzle
             let m = ins.o[0];
             let dst = ins.o[1];
@@ -750,20 +751,20 @@ fn step(ins: &Ins, r: &mut Run) -> VmResult<()> {
             }
             r.write_masked_decoded(d, out)
         }
-        0x4E | 0x70 => {
+        ir::Opcode_MathOp | cbem::Opcode_MathOp => {
             let op = ins.o[0] as u8;
             binary(r, op, ins.o[1], ins.o[2], ins.o[3])
         }
-        0x71..=0x74 => {
+        cbem::Opcode_MathOpAdd..=cbem::Opcode_MathOpDiv => {
             if ins.argc != 3 {
                 return fatal("CBEM: MathOp* operand count");
             }
-            binary(r, ins.op - 0x71, ins.o[0], ins.o[1], ins.o[2])
+            binary(r, ins.op - cbem::Opcode_MathOpAdd, ins.o[0], ins.o[1], ins.o[2])
         }
-        0x4F => math_func1(ins, r),
-        0x50 => math_func2(ins, r),
-        0x51 => math_func3(ins, r),
-        0x52 => {
+        ir::Opcode_MathFunc1 => math_func1(ins, r),
+        ir::Opcode_MathFunc2 => math_func2(ins, r),
+        ir::Opcode_MathFunc3 => math_func3(ins, r),
+        ir::Opcode_Select => {
             // Select: operands[3]=cond, [2]=true, [1]=false
             let dst = ins.o[0];
             let d = decode_reg(dst);
@@ -778,8 +779,8 @@ fn step(ins: &Ins, r: &mut Run) -> VmResult<()> {
             }
             r.write_masked_decoded(d, out)
         }
-        0x53 => funcs::call(ins, r),
-        0x6F => {
+        ir::Opcode_FunctionCall => funcs::call(ins, r),
+        cbem::Opcode_Broadcast => {
             if ins.argc != 2 {
                 return fatal("CBEM: Broadcast operand count");
             }
@@ -793,7 +794,7 @@ fn step(ins: &Ins, r: &mut Run) -> VmResult<()> {
             }
             r.write_masked_decoded(d, v)
         }
-        0x75 => {
+        cbem::Opcode_Madd => {
             if ins.argc != 4 {
                 return fatal("CBEM: Madd operand count");
             }
@@ -809,7 +810,7 @@ fn step(ins: &Ins, r: &mut Run) -> VmResult<()> {
             }
             r.write_masked_decoded(d, out)
         }
-        0x76 => {
+        cbem::Opcode_IDivMulInv => {
             if ins.argc != 5 {
                 return fatal("CBEM: IDivMulInv operand count");
             }
@@ -835,11 +836,11 @@ fn step(ins: &Ins, r: &mut Run) -> VmResult<()> {
             }
             r.write_masked_decoded(d, out)
         }
-        0x7C => {
+        cbem::Opcode_FunctionProlog => {
             r.s.function_depth += 1;
             Ok(())
         }
-        0x7D => {
+        cbem::Opcode_FunctionEpilog => {
             if r.s.function_depth == 0 {
                 return fatal("CBEM: FunctionEpilog without matching Prolog");
             }
@@ -854,7 +855,7 @@ fn exec_move(ins: &Ins, r: &mut Run) -> VmResult<()> {
     let dst = ins.o[0];
     let d = decode_reg(dst);
     let dc = components(d.bank);
-    let convert = ins.op == 0x4B;
+    let convert = ins.op == ir::Opcode_TypeConverter;
     let dfam = family(d.bank);
     let mut v = r.read(ins.o[1])?;
     if !convert {
@@ -882,6 +883,7 @@ fn exec_move(ins: &Ins, r: &mut Run) -> VmResult<()> {
 
 /// `applyMathOp` + `B::writeDst`.
 fn binary(r: &mut Run, op: u8, dst: u32, s0: u32, s1: u32) -> VmResult<()> {
+    use crate::bytecode::symbols::IR::SOp_MathOp::EOp;
     let d = decode_reg(dst);
     let c = components(d.bank);
     let int_op = integral(d.bank);
@@ -892,19 +894,19 @@ fn binary(r: &mut Run, op: u8, dst: u32, s0: u32, s1: u32) -> VmResult<()> {
         if !int_op {
             let (av, bv) = (a.f(i), b.f(i));
             let v = match op {
-                0 => av + bv,
-                1 => av - bv,
-                2 => av * bv,
-                3 => av / bv,
-                4 => crate::pvm::libm::fmodf(av, bv),
-                5 => -av,
-                12..=17 => {
+                EOp::Op_Add => av + bv,
+                EOp::Op_Sub => av - bv,
+                EOp::Op_Mul => av * bv,
+                EOp::Op_Div => av / bv,
+                EOp::Op_Mod => crate::pvm::libm::fmodf(av, bv),
+                EOp::Op_Neg => -av,
+                EOp::Op_Cmp_Lower..=EOp::Op_Cmp_NotEqual => {
                     let t = match op {
-                        12 => av < bv,
-                        13 => av <= bv,
-                        14 => av > bv,
-                        15 => av >= bv,
-                        16 => av == bv,
+                        EOp::Op_Cmp_Lower => av < bv,
+                        EOp::Op_Cmp_LowerOrEqual => av <= bv,
+                        EOp::Op_Cmp_Greater => av > bv,
+                        EOp::Op_Cmp_GreaterOrEqual => av >= bv,
+                        EOp::Op_Cmp_Equal => av == bv,
                         _ => av != bv,
                     };
                     out.seti(i, t as i32);
@@ -916,36 +918,36 @@ fn binary(r: &mut Run, op: u8, dst: u32, s0: u32, s1: u32) -> VmResult<()> {
         } else {
             let (av, bv) = (a.i(i), b.i(i));
             let v = match op {
-                0 => av.wrapping_add(bv),
-                1 => av.wrapping_sub(bv),
-                2 => av.wrapping_mul(bv),
-                3 => {
+                EOp::Op_Add => av.wrapping_add(bv),
+                EOp::Op_Sub => av.wrapping_sub(bv),
+                EOp::Op_Mul => av.wrapping_mul(bv),
+                EOp::Op_Div => {
                     if bv == 0 {
                         0
                     } else {
                         av.wrapping_div(bv)
                     }
                 }
-                4 => {
+                EOp::Op_Mod => {
                     if bv == 0 {
                         0
                     } else {
                         av.wrapping_rem(bv)
                     }
                 }
-                5 => av.wrapping_neg(),
-                6 => av.wrapping_shl((bv & 31) as u32),
-                7 => av >> (bv & 31),
-                8 => av & bv,
-                9 => av | bv,
-                10 => av ^ bv,
-                11 => !av,
-                12 => (av < bv) as i32,
-                13 => (av <= bv) as i32,
-                14 => (av > bv) as i32,
-                15 => (av >= bv) as i32,
-                16 => (av == bv) as i32,
-                17 => (av != bv) as i32,
+                EOp::Op_Neg => av.wrapping_neg(),
+                EOp::Op_Bitwise_ShiftLeft => av.wrapping_shl((bv & 31) as u32),
+                EOp::Op_Bitwise_ShiftRight => av >> (bv & 31),
+                EOp::Op_Bitwise_And => av & bv,
+                EOp::Op_Bitwise_Or => av | bv,
+                EOp::Op_Bitwise_Xor => av ^ bv,
+                EOp::Op_Bitwise_Not => !av,
+                EOp::Op_Cmp_Lower => (av < bv) as i32,
+                EOp::Op_Cmp_LowerOrEqual => (av <= bv) as i32,
+                EOp::Op_Cmp_Greater => (av > bv) as i32,
+                EOp::Op_Cmp_GreaterOrEqual => (av >= bv) as i32,
+                EOp::Op_Cmp_Equal => (av == bv) as i32,
+                EOp::Op_Cmp_NotEqual => (av != bv) as i32,
                 _ => return fatal(format!("IR: MathOp sub-id {op} not implemented (reference: warn + no-op)")),
             };
             out.seti(i, v);
@@ -955,6 +957,7 @@ fn binary(r: &mut Run, op: u8, dst: u32, s0: u32, s1: u32) -> VmResult<()> {
 }
 
 fn math_func1(ins: &Ins, r: &mut Run) -> VmResult<()> {
+    use crate::bytecode::symbols::IR::SOp_MathFunc::EFunc;
     use crate::pvm::libm as m;
     let f = ins.o[0] as u8;
     let dst = ins.o[1];
@@ -970,11 +973,11 @@ fn math_func1(ins: &Ins, r: &mut Run) -> VmResult<()> {
         acc.sqrt()
     };
     match f {
-        3 | 34 => {
+        EFunc::Func_Length | EFunc::Func_FastLength => {
             out.setf(0, length(&a));
             return r.write_masked_decoded(d, out);
         }
-        4 | 35 => {
+        EFunc::Func_Normalize | EFunc::Func_FastNormalize => {
             let len = length(&a);
             let inv = if len > 1e-12 { 1.0 / len } else { 0.0 };
             for i in 0..dc as usize {
@@ -982,7 +985,7 @@ fn math_func1(ins: &Ins, r: &mut Run) -> VmResult<()> {
             }
             return r.write_masked_decoded(d, out);
         }
-        7 | 38 => {
+        EFunc::Func_SinCos | EFunc::Func_FastSinCos => {
             for i in 0..dc as usize {
                 let si = i / 2;
                 let x = if si < a.n as usize { a.f(si) } else { 0.0 };
@@ -991,8 +994,8 @@ fn math_func1(ins: &Ins, r: &mut Run) -> VmResult<()> {
             }
             return r.write_masked_decoded(d, out);
         }
-        49 | 50 => {
-            let any = f == 50;
+        EFunc::Func_All | EFunc::Func_Any => {
+            let any = f == EFunc::Func_Any;
             let mut res = !any;
             for i in 0..a.n as usize {
                 if any && a.f(i) != 0.0 {
@@ -1012,27 +1015,27 @@ fn math_func1(ins: &Ins, r: &mut Run) -> VmResult<()> {
     for i in 0..dc as usize {
         let x = a.f(i);
         let v = match f {
-            0 | 31 => m::engine_sqrt(x),
-            1 | 32 => m::engine_rsqrt(x),
-            2 | 33 => m::cbrtf(x),
-            5 | 36 => m::sinf(x),
-            6 | 37 => m::cosf(x),
-            8 | 39 => m::tanf(x),
-            9 | 40 => m::asinf(x),
-            10 | 41 => m::acosf(x),
-            11 | 42 => m::atanf(x),
-            13 | 44 => m::engine_exp(x),
-            14 | 45 => m::engine_exp2(x),
-            15 | 46 => m::logf(x),
-            16 | 47 => m::log2f(x),
-            17 | 48 => m::engine_rcp(x),
-            18 => x.abs(),
-            19 => ((x > 0.0) as i32 - (x < 0.0) as i32) as f32,
-            20 => m::ceilf(x),
-            21 => m::floorf(x),
-            22 => x - m::floorf(x),
-            23 => x - m::truncf(x),
-            24 => {
+            EFunc::Func_Sqrt | EFunc::Func_FastSqrt => m::engine_sqrt(x),
+            EFunc::Func_Rsqrt | EFunc::Func_FastRsqrt => m::engine_rsqrt(x),
+            EFunc::Func_Cbrt | EFunc::Func_FastCbrt => m::cbrtf(x),
+            EFunc::Func_Sin | EFunc::Func_FastSin => m::sinf(x),
+            EFunc::Func_Cos | EFunc::Func_FastCos => m::cosf(x),
+            EFunc::Func_Tan | EFunc::Func_FastTan => m::tanf(x),
+            EFunc::Func_ArcSin | EFunc::Func_FastArcSin => m::asinf(x),
+            EFunc::Func_ArcCos | EFunc::Func_FastArcCos => m::acosf(x),
+            EFunc::Func_ArcTan | EFunc::Func_FastArcTan => m::atanf(x),
+            EFunc::Func_Exp | EFunc::Func_FastExp => m::engine_exp(x),
+            EFunc::Func_Exp2 | EFunc::Func_FastExp2 => m::engine_exp2(x),
+            EFunc::Func_Log | EFunc::Func_FastLog => m::logf(x),
+            EFunc::Func_Log2 | EFunc::Func_FastLog2 => m::log2f(x),
+            EFunc::Func_Rcp | EFunc::Func_FastRcp => m::engine_rcp(x),
+            EFunc::Func_Abs => x.abs(),
+            EFunc::Func_Sign => ((x > 0.0) as i32 - (x < 0.0) as i32) as f32,
+            EFunc::Func_Ceil => m::ceilf(x),
+            EFunc::Func_Floor => m::floorf(x),
+            EFunc::Func_Frac => x - m::floorf(x),
+            EFunc::Func_FracSign => x - m::truncf(x),
+            EFunc::Func_Saturate => {
                 if x < 0.0 {
                     0.0
                 } else if x > 1.0 {
@@ -1041,8 +1044,8 @@ fn math_func1(ins: &Ins, r: &mut Run) -> VmResult<()> {
                     x
                 }
             }
-            51 => (x.is_finite() as i32) as f32,
-            52 => (x.is_infinite() as i32) as f32,
+            EFunc::Func_IsFinite => (x.is_finite() as i32) as f32,
+            EFunc::Func_IsInfinite => (x.is_infinite() as i32) as f32,
             _ => return fatal(format!("IR: MathFunc1 sub-id {f} not implemented (reference: warn + no-op)")),
         };
         out.setf(i, v);
@@ -1051,6 +1054,7 @@ fn math_func1(ins: &Ins, r: &mut Run) -> VmResult<()> {
 }
 
 fn math_func2(ins: &Ins, r: &mut Run) -> VmResult<()> {
+    use crate::bytecode::symbols::IR::SOp_MathFunc::EFunc;
     let f = ins.o[0] as u8;
     let dst = ins.o[1];
     let d = decode_reg(dst);
@@ -1061,36 +1065,36 @@ fn math_func2(ins: &Ins, r: &mut Run) -> VmResult<()> {
     for i in 0..dc as usize {
         let (x, y) = (a.f(i), b.f(i));
         let v = match f {
-            12 | 43 => crate::pvm::libm::atan2f(x, y),
-            25 => {
+            EFunc::Func_ArcTan2 | EFunc::Func_FastArcTan2 => crate::pvm::libm::atan2f(x, y),
+            EFunc::Func_Step => {
                 if y < x {
                     0.0
                 } else {
                     1.0
                 }
             }
-            26 => {
+            EFunc::Func_Discretize => {
                 if y != 0.0 {
                     crate::pvm::libm::truncf(x / y) * y
                 } else {
                     0.0
                 }
             }
-            27 => {
+            EFunc::Func_Min => {
                 if x < y {
                     x
                 } else {
                     y
                 }
             }
-            28 => {
+            EFunc::Func_Max => {
                 if x > y {
                     x
                 } else {
                     y
                 }
             }
-            29 => {
+            EFunc::Func_Dot => {
                 let mut acc = 0f32;
                 let mut j = 0;
                 while j < a.n as usize && j < b.n as usize {
@@ -1101,7 +1105,7 @@ fn math_func2(ins: &Ins, r: &mut Run) -> VmResult<()> {
                 out.setf(0, acc);
                 return r.write_masked_decoded(d, out);
             }
-            30 => {
+            EFunc::Func_Cross => {
                 out.n = 3;
                 out.setf(0, a.f(1) * b.f(2) - a.f(2) * b.f(1));
                 out.setf(1, a.f(2) * b.f(0) - a.f(0) * b.f(2));
@@ -1116,6 +1120,7 @@ fn math_func2(ins: &Ins, r: &mut Run) -> VmResult<()> {
 }
 
 fn math_func3(ins: &Ins, r: &mut Run) -> VmResult<()> {
+    use crate::bytecode::symbols::IR::SOp_MathFunc3::EFunc;
     let f = ins.o[0] as u8;
     let dst = ins.o[1];
     let d = decode_reg(dst);
@@ -1127,9 +1132,9 @@ fn math_func3(ins: &Ins, r: &mut Run) -> VmResult<()> {
     for i in 0..dc as usize {
         let (x, y, z) = (a.f(i), b.f(i), c.f(i));
         match f {
-            0 => out.setf(i, x + (y - x) * z),
-            1 => out.setf(i, if x < y { y } else if x > z { z } else { x }),
-            2 => out.seti(i, (x >= y && x <= z) as i32),
+            EFunc::Func_Lerp => out.setf(i, x + (y - x) * z),
+            EFunc::Func_Clamp => out.setf(i, if x < y { y } else if x > z { z } else { x }),
+            EFunc::Func_Within => out.seti(i, (x >= y && x <= z) as i32),
             _ => return fatal("IR: MathFunc3 sub-id not implemented"),
         }
     }

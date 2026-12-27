@@ -8,13 +8,68 @@
 //!   the multiplier being the product of the value counts of the earlier SYM records;
 //! * with P the PRM[ start, `record = P + u32(P+0x14) + u32(P + u32(P+0x10) + 4*key)`;
 //! * the BTCD payload is `record + u32(record+0x14) .. record + u32(record+0x18)`: a 56-byte
-//!   prefix (u32 +48 = DXBC length) followed by the complete DXBC container.
+//!   [`pmDxShaderCode`] prefix (u32 +48 = DXBC length) followed by the complete DXBC container.
 //!
 //! Only the form measured there is accepted (one SHMD holding one indexed PRM[); every other
 //! header form is a format error, not guessed.
 use crate::{Error, Result};
 
 const PREFIX: usize = 56;
+
+/// Decoded BTCD payload. Field names follow the shader format. The final
+/// `bcRelArray<char>` is resolved to the validated DXBC slice without copying.
+/// A bit identifies a register in this stage. Masks alone cannot distinguish
+/// permutations, sampler settings or resource dimensions.
+#[allow(non_camel_case_types, non_snake_case)]
+#[derive(Clone, Copy)]
+pub struct pmDxShaderCode<'a> {
+    pub version: u32,
+    pub rwResourceUseMask: u64,
+    /// t0..t63 in word zero, t64..t127 in word one.
+    pub resourceUseMask: [u64; 2],
+    pub samplerUseMask: u64,
+    pub cbUseMask: u64,
+    pub code: &'a [u8],
+}
+
+impl<'a> pmDxShaderCode<'a> {
+    fn decode(prefix: &[u8], code: &'a [u8]) -> Result<Self> {
+        let version = u32_at(prefix, 0)?;
+        if version != 3 {
+            return Err(bad(&format!("unsupported pmDxShaderCode version {version}")));
+        }
+        // Only the inline layout is known. m_data at +52 points to +56.
+        if u32_at(prefix, 52)? != 4 {
+            return Err(bad("unsupported pmDxShaderCode relative offset"));
+        }
+        // The offset check above also proves that the entire prefix is present.
+        let word = |at: usize| u64::from_le_bytes(prefix[at..at + 8].try_into().unwrap());
+        Ok(Self {
+            version,
+            rwResourceUseMask: word(8),
+            resourceUseMask: [word(16), word(24)],
+            samplerUseMask: word(32),
+            cbUseMask: word(40),
+            code,
+        })
+    }
+
+    pub fn uses_srv(&self, slot: u32) -> bool {
+        slot < 128 && self.resourceUseMask[(slot / 64) as usize] & (1 << (slot % 64)) != 0
+    }
+
+    pub fn uses_uav(&self, slot: u32) -> bool {
+        slot < 64 && self.rwResourceUseMask & (1 << slot) != 0
+    }
+
+    pub fn uses_sampler(&self, slot: u32) -> bool {
+        slot < 64 && self.samplerUseMask & (1 << slot) != 0
+    }
+
+    pub fn uses_cb(&self, slot: u32) -> bool {
+        slot < 64 && self.cbUseMask & (1 << slot) != 0
+    }
+}
 
 fn bad(s: &str) -> Error {
     Error(format!("shader resource: {s}"))
@@ -121,7 +176,13 @@ impl<'a> ShaderResource<'a> {
 
     /// Complete DXBC container of permutation `key` (original PRM[ table selection).
     pub fn dxbc(&self, key: u32) -> Result<&'a [u8]> {
-        dxbc_of(self.data, self.prm, self.prm_header, key)
+        Ok(btcd(self.data, self.prm, self.prm_header, key)?.1)
+    }
+
+    /// Read versioned binding metadata and the same DXBC returned by [`Self::dxbc`].
+    pub fn shader_code(&self, key: u32) -> Result<pmDxShaderCode<'a>> {
+        let (prefix, code) = btcd(self.data, self.prm, self.prm_header, key)?;
+        pmDxShaderCode::decode(prefix, code)
     }
 }
 
@@ -135,7 +196,7 @@ fn key_of(symbols: &[Symbol], request: &[(&str, &str)]) -> Result<u32> {
     Ok(key)
 }
 
-fn dxbc_of<'a>(d: &'a [u8], p: usize, h: Header, key: u32) -> Result<&'a [u8]> {
+fn btcd(d: &[u8], p: usize, h: Header, key: u32) -> Result<(&[u8], &[u8])> {
     if key as usize >= h.count {
         return Err(bad(&format!("permutation {key} outside 0..{}", h.count)));
     }
@@ -152,7 +213,7 @@ fn dxbc_of<'a>(d: &'a [u8], p: usize, h: Header, key: u32) -> Result<&'a [u8]> {
     if code.len() != len || code.len() < 32 || &code[..4] != b"DXBC" || u32_at(code, 24)? as usize != len {
         return Err(bad("DXBC span"));
     }
-    Ok(code)
+    Ok((&d[a..a + PREFIX], code))
 }
 
 /// Owned, pre-parsed `ShaderResource` backed by `Arc<[u8]>` so repeated permutation lookups
@@ -175,7 +236,13 @@ impl OwnedShaderResource {
     }
 
     pub fn dxbc(&self, key: u32) -> Result<&[u8]> {
-        dxbc_of(&self.data, self.prm, self.prm_header, key)
+        Ok(btcd(&self.data, self.prm, self.prm_header, key)?.1)
+    }
+
+    /// Read versioned binding metadata and the same DXBC returned by [`Self::dxbc`].
+    pub fn shader_code(&self, key: u32) -> Result<pmDxShaderCode<'_>> {
+        let (prefix, code) = btcd(&self.data, self.prm, self.prm_header, key)?;
+        pmDxShaderCode::decode(prefix, code)
     }
 }
 
@@ -322,6 +389,112 @@ mod packed_tests {
 
 #[cfg(test)]
 mod storage_tests {
+    use super::{OwnedShaderResource, ShaderResource};
+
+    fn fixture(prefix: [u32; 14]) -> Vec<u8> {
+        fn chunk(tag: &[u8; 4], bytes: &[u8]) -> Vec<u8> {
+            let payload = if tag == b"PRM[" { 32 } else { 28 };
+            let mut out = tag.to_vec();
+            for value in [0, 1, 0, 28, payload, payload + bytes.len() as u32] {
+                out.extend(value.to_le_bytes());
+            }
+            out.resize(payload as usize, 0);
+            out.extend_from_slice(bytes);
+            out
+        }
+        let mut d = Vec::new();
+        for word in prefix {
+            d.extend(word.to_le_bytes());
+        }
+        let mut code = [0; 32];
+        code[..4].copy_from_slice(b"DXBC");
+        code[24] = 32;
+        d.extend(code);
+        chunk(b"SHAD", &chunk(b"SHMD", &chunk(b"PRM[", &chunk(b"BTCD", &d))))
+    }
+
+    #[test]
+    fn shader_code_decodes_stage_registers_and_borrows_original_code() {
+        let mut prefix = [0; 14];
+        prefix[0] = 3;
+        prefix[1] = u32::MAX; // alignment gap
+        prefix[3] = 1 << 31;
+        prefix[8] = 1 << 3;
+        prefix[10] = 1 << 10;
+        prefix[12] = 32;
+        prefix[13] = 4;
+        for slot in 0..128u32 {
+            let mut row = prefix;
+            row[4 + (slot / 32) as usize] = 1 << (slot % 32);
+            let data = fixture(row);
+            let resource = ShaderResource::parse(&data).unwrap();
+            let shader = resource.shader_code(0).unwrap();
+            assert_eq!(shader.version, 3);
+            assert!(std::ptr::eq(shader.code, resource.dxbc(0).unwrap()));
+            for index in 0..=128 {
+                assert_eq!(shader.uses_srv(index), index == slot);
+                assert_eq!(shader.uses_uav(index), index == 63);
+                assert_eq!(shader.uses_sampler(index), index == 3);
+                assert_eq!(shader.uses_cb(index), index == 10);
+            }
+            let owned = OwnedShaderResource::parse(data.into()).unwrap();
+            let shader = owned.shader_code(0).unwrap();
+            assert!(shader.uses_srv(slot));
+            assert!(std::ptr::eq(shader.code, owned.dxbc(0).unwrap()));
+            assert!(owned.shader_code(1).is_err());
+        }
+    }
+
+    #[test]
+    fn unknown_binding_layout_does_not_change_dxbc_access() {
+        for (version, offset) in [(0, 0), (4, 4), (3, 0), (3, u32::MAX)] {
+            let mut prefix = [0; 14];
+            prefix[0] = version;
+            prefix[12] = 32;
+            prefix[13] = offset;
+            let data = fixture(prefix);
+            let r = ShaderResource::parse(&data).unwrap();
+            assert!(r.shader_code(0).is_err());
+            assert_eq!(r.dxbc(0).unwrap().len(), 32);
+        }
+        let mut prefix = [0; 14];
+        prefix[0] = 3;
+        prefix[12] = 33;
+        prefix[13] = 4;
+        let wrong_length = fixture(prefix);
+        let r = ShaderResource::parse(&wrong_length).unwrap();
+        assert!(r.shader_code(0).is_err());
+        assert!(r.dxbc(0).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires installed D2R shaders"]
+    fn installed_uber_normal_map_adds_only_srv_twenty() {
+        crate::gamefiles::require();
+        let game = crate::gamefiles::active().unwrap();
+        for (family, expected) in [("billboard", 1536), ("mesh", 512)] {
+            let data = game.read(&format!("data/hd/shaders/ps_popcorn_uber_{family}_p.bin")).unwrap();
+            let ps = ShaderResource::parse(&data).unwrap();
+            let step = ps.key(&[("POPCORN_LIGHTING", "1")]).unwrap();
+            assert_eq!(ps.key(&[("POPCORN_LIGHTING", "2")]).unwrap(), 2 * step);
+            let mut checked = 0;
+            for key in (0..ps.permutation_count() as u32).filter(|k| k / step % 3 == 1) {
+                let lit = ps.shader_code(key).unwrap();
+                let normal = ps.shader_code(key + step).unwrap();
+                assert!(!lit.uses_srv(20));
+                assert!(normal.uses_srv(20) && normal.uses_sampler(0));
+                let mut expected_resources = lit.resourceUseMask;
+                expected_resources[0] |= 1 << 20;
+                assert_eq!(normal.resourceUseMask, expected_resources);
+                assert_eq!(normal.rwResourceUseMask, lit.rwResourceUseMask);
+                assert_eq!(normal.cbUseMask, lit.cbUseMask);
+                assert_eq!(normal.samplerUseMask, lit.samplerUseMask);
+                checked += 1;
+            }
+            assert_eq!(checked, expected);
+        }
+    }
+
     /// CPU test against the installed storage (needs D2R_GAME_FILES + CascLib): the DXBC
     /// containers the renderer used to read from captured files are the original PRM[
     /// selections of the installed resources.
