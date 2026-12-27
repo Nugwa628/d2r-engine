@@ -16,11 +16,19 @@
 //!   the other slot) already uses clears it there; a command with both slots empty shows "None" in
 //!   `allUnboundColor` red (SOURCE colour, keybindingmenuhd.json).
 //! - Defaults: today's keys (no F keys; the F1-F8 / F9 aliases stay as hidden pass-through keys).
+//! - Host documents ([`Bindings::to_json_changed`], [`Bindings::from_json_host`]): a host (the connected client) saves only
+//!   the rows the user changed, stamped with [`DEFAULTS_REVISION`]; every row in the document is explicit and wins over
+//!   the host's defaults (also an explicit unbind `[null, null]`), and every other row takes the defaults minus the
+//!   inputs an explicit row holds. A document of an older revision counts a row equal to that revision's default as
+//!   untouched (HOST POLICY). The viewer's full-dump format ([`Bindings::to_json`]) is unchanged.
 //! - Gamepad: [`PadBindings`] (two inputs per command, conflicts per [`PadContext`]) is saved under `pad_bindings`.
 use serde_json::{json, Value};
 
 /// The original game commands and key file for the standalone client (semantic lookup).
 pub mod game_keys;
+
+/// Host documents: the defaults revision the document was written against (absent = 0: a full dump, every row).
+pub const DEFAULTS_REVISION: &str = "defaults_revision";
 
 /// The key bindings document (in the options storage, `d2r_options`; file `keybindings1192.json`).
 pub const DOC: &str = "keybindings.json";
@@ -290,13 +298,38 @@ pub const COMMANDS: &[Command] = &[
     Command { id: "belt2", game_name: Some("CfgBelt2"), name: "Use Belt 2", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
     Command { id: "belt3", game_name: Some("CfgBelt3"), name: "Use Belt 3", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
     Command { id: "belt4", game_name: Some("CfgBelt4"), name: "Use Belt 4", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    // ui: the game's own commands that only a host (the connected client) carries out; hidden from the viewer
+    // ([`HOST_ROWS`]). Names are AUTHORED English fallbacks (the list shows the installed `Cfg*` strings).
+    Command { id: "character", game_name: Some("CfgCharacter"), name: "Character Screen", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "inventory", game_name: Some("CfgInventory"), name: "Inventory Screen", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "message_log", game_name: Some("CfgMessageLog"), name: "Message Log", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "quest_log", game_name: Some("CfgQuestLog"), name: "Quest Log", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "skill_tree", game_name: Some("CfgSkillTree"), name: "Skill Tree", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "skill_pick", game_name: Some("CfgSkillPick"), name: "Skill Select", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "chat", game_name: Some("CfgChat"), name: "Chat", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "run", game_name: Some("CfgRun"), name: "Run", kind: Kind::Held, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "run_lock", game_name: Some("CfgRunLock"), name: "Toggle Run / Walk", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "stand_still", game_name: Some("CfgStandStill"), name: "Stand Still", kind: Kind::Held, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "force_move", game_name: Some("CfgForceMove"), name: "Force Move", kind: Kind::Held, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "show_items", game_name: Some("CfgShowItems"), name: "Show Items", kind: Kind::Held, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "say0", game_name: Some("CfgSay0"), name: "Phrase 1", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "say1", game_name: Some("CfgSay1"), name: "Phrase 2", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "say2", game_name: Some("CfgSay2"), name: "Phrase 3", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "say3", game_name: Some("CfgSay3"), name: "Phrase 4", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "say4", game_name: Some("CfgSay4"), name: "Phrase 5", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "say5", game_name: Some("CfgSay5"), name: "Phrase 6", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "say6", game_name: Some("CfgSay6"), name: "Phrase 7", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "say7", game_name: Some("CfgSay7X"), name: "Phrase 8", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "clear_screen", game_name: Some("CfgClearScreen"), name: "Clear Screen", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "minimap", game_name: Some("CfgToggleminimap"), name: "Toggle Mini Map", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "toggle_renderer", game_name: Some("CfgToggleRenderer"), name: "Legacy Toggle", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
 ];
 
 /// ui: commands that only a host (the connected client) uses: hidden from the viewer's own Controls list
 /// ([`key_rows_for`]). A file written before such a row existed gives the row its host default, and that input leaves
 /// the viewer-only rows (`game_name` None) that held it (HOST POLICY: the game's own default key wins over a viewer
 /// convenience key, so the list never names one key twice).
-pub const HOST_ROWS: [&str; 9] = [
+pub const HOST_ROWS: &[&str] = &[
     "party",
     "hireling",
     "loot_filter",
@@ -306,6 +339,29 @@ pub const HOST_ROWS: [&str; 9] = [
     "belt2",
     "belt3",
     "belt4",
+    "character",
+    "inventory",
+    "message_log",
+    "quest_log",
+    "skill_tree",
+    "skill_pick",
+    "chat",
+    "run",
+    "run_lock",
+    "stand_still",
+    "force_move",
+    "show_items",
+    "say0",
+    "say1",
+    "say2",
+    "say3",
+    "say4",
+    "say5",
+    "say6",
+    "say7",
+    "clear_screen",
+    "minimap",
+    "toggle_renderer",
 ];
 
 pub fn command(id: &str) -> Option<&'static Command> {
@@ -579,6 +635,95 @@ impl Bindings {
     /// [`Self::from_text`] over another product's defaults (unreadable text = `base`).
     pub fn from_text_over(text: &str, base: Bindings) -> Self {
         serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(text)).map(|v| Bindings::from_json_over(&v, base.clone())).unwrap_or(base)
+    }
+
+    /// A host document: only the rows that differ from `defaults` (explicit rows, `[null, null]` = unbound),
+    /// stamped `defaults_revision: revision`; same `ui` / `version` keys as [`Self::to_json`].
+    pub fn to_json_changed(&self, defaults: &Bindings, revision: u32) -> Value {
+        let mut m = serde_json::Map::new();
+        for ((c, s), d) in COMMANDS.iter().zip(&self.slots).zip(&defaults.slots) {
+            if s != d {
+                m.insert(c.id.into(), json!([s[0].map(|i| i.token()), s[1].map(|i| i.token())]));
+            }
+        }
+        json!({
+            "ui": "key bindings (Key 1, Key 2) of the d2rvs viewer",
+            "version": 1,
+            DEFAULTS_REVISION: revision,
+            "bindings": Value::Object(m),
+        })
+    }
+
+    /// A host document over `defaults`. Explicit rows = rows in the document; for a document older than
+    /// `revision` (its `defaults_revision`, absent = 0) whose `previous` defaults are known, a row equal to that
+    /// row of `previous` — or whose only difference from `previous` is a slot cleared because another explicit row
+    /// in the document now holds that key — counts as untouched (old documents saved every row). Explicit rows keep
+    /// exactly their slots; every other row takes `defaults` minus the inputs any explicit row holds. Unknown rows
+    /// are ignored.
+    pub fn from_json_host(v: &Value, defaults: &Bindings, revision: u32, previous: fn(u32) -> Option<Bindings>) -> Bindings {
+        let Some(rows) = v.get("bindings").and_then(Value::as_object) else { return defaults.clone() };
+        let doc_rev = v.get(DEFAULTS_REVISION).and_then(Value::as_u64).map_or(0, |r| u32::try_from(r).unwrap_or(u32::MAX));
+        let prev = if doc_rev < revision { previous(doc_rev) } else { None };
+        fn parse_slot(v: Option<&Value>) -> Option<Option<Input>> {
+            match v? {
+                Value::Null => Some(None),
+                Value::String(s) => Input::from_token(s).map(Some),
+                _ => None,
+            }
+        }
+        let mut saved: Vec<Option<[Option<Input>; 2]>> = vec![None; COMMANDS.len()];
+        for (ci, c) in COMMANDS.iter().enumerate() {
+            let Some(Value::Array(a)) = rows.get(c.id) else { continue };
+            if a.len() != 2 {
+                continue;
+            }
+            if let (Some(s0), Some(s1)) = (parse_slot(a.first()), parse_slot(a.get(1))) {
+                saved[ci] = Some([s0, s1]);
+            }
+        }
+        let added_inputs: Vec<Input> = if let Some(ref p) = prev {
+            saved
+                .iter()
+                .enumerate()
+                .filter_map(|(ci, s)| s.map(|slots| (ci, slots)))
+                .flat_map(|(ci, slots)| {
+                    let prev_slots = p.slots.get(ci).copied().unwrap_or([None, None]);
+                    (0..2).filter_map(move |slot| slots[slot].filter(|&i| prev_slots[slot] != Some(i)))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut b = defaults.clone();
+        let mut explicit = vec![false; COMMANDS.len()];
+        for (ci, slots) in saved.into_iter().enumerate().filter_map(|(ci, s)| s.map(|slots| (ci, slots))) {
+            if let Some(ref p) = prev {
+                let prev_slots = p.slots.get(ci).copied().unwrap_or([None, None]);
+                let untouched_or_displaced = (0..2).all(|slot| {
+                    slots[slot] == prev_slots[slot]
+                        || (slots[slot].is_none() && prev_slots[slot].is_some_and(|old| added_inputs.contains(&old)))
+                });
+                if untouched_or_displaced {
+                    continue;
+                }
+            }
+            b.slots[ci] = slots;
+            explicit[ci] = true;
+        }
+        let claimed: Vec<Input> = b.slots.iter().zip(&explicit).filter(|(_, e)| **e).flat_map(|(s, _)| s.iter().flatten().copied()).collect();
+        for (s, _) in b.slots.iter_mut().zip(&explicit).filter(|(_, e)| !**e) {
+            for x in s.iter_mut().filter(|x| x.is_some_and(|i| claimed.contains(&i))) {
+                *x = None;
+            }
+        }
+        b
+    }
+
+    /// [`Self::from_json_host`] of the text (BOM stripped; unreadable text = `defaults`).
+    pub fn from_text_host(text: &str, defaults: &Bindings, revision: u32, previous: fn(u32) -> Option<Bindings>) -> Bindings {
+        serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(text))
+            .map(|v| Bindings::from_json_host(&v, defaults, revision, previous))
+            .unwrap_or_else(|_| defaults.clone())
     }
 
     pub fn to_text(&self) -> String {
@@ -1111,18 +1256,30 @@ pub const fn as_mod_row(row: usize) -> Option<usize> {
 
 /// The bindings document: the stock bindings plus a `mod_bindings` key when a mod key was changed.
 pub fn document_json(stock: &Bindings, mods: &ModBindings) -> Value {
-    let mut v = stock.to_json();
+    with_mod_overrides(stock.to_json(), mods)
+}
+
+fn with_mod_overrides(mut v: Value, mods: &ModBindings) -> Value {
     if let (Some(m), Some(o)) = (v.as_object_mut(), mods.overrides_json()) {
         m.insert(MOD_DOC_KEY.into(), o);
     }
     v
 }
 
-/// [`document_json`] as the file text.
-pub fn document_text(stock: &Bindings, mods: &ModBindings) -> String {
-    let mut s = serde_json::to_string_pretty(&document_json(stock, mods)).unwrap_or_default();
+fn pretty_text(v: &Value) -> String {
+    let mut s = serde_json::to_string_pretty(v).unwrap_or_default();
     s.push('\n');
     s
+}
+
+/// [`document_json`] as the file text.
+pub fn document_text(stock: &Bindings, mods: &ModBindings) -> String {
+    pretty_text(&document_json(stock, mods))
+}
+
+/// [`document_text`] for a host: [`Bindings::to_json_changed`] plus `mod_bindings`.
+pub fn host_document_text(stock: &Bindings, mods: &ModBindings, defaults: &Bindings, revision: u32) -> String {
+    pretty_text(&with_mod_overrides(stock.to_json_changed(defaults, revision), mods))
 }
 
 /// One of the two bindings of a Controls row (stock command or mod row, [`mod_row`]).
@@ -1631,20 +1788,20 @@ mod tests {
         }
         let at = |id: &str| rows.iter().position(|r| *r == KeyRow::Cmd(COMMANDS.iter().position(|c| c.id == id).unwrap())).unwrap();
         // cleanup STATIC order: Character first, groups split by one spacer, Zoom / Legacy Toggle last
-        assert_eq!(rows[0], KeyRow::Missing("CfgCharacter"));
+        assert_eq!(rows[0], KeyRow::Cmd(COMMANDS.iter().position(|c| c.id == "character").unwrap()));
         assert_eq!(rows[9], KeyRow::Spacer);
         assert_eq!(at("skill1"), 12);
         assert_eq!(at("skill9"), 20);
         assert_eq!(at("skill16"), 27);
         assert!(at("weapons") < at("fly_forward") && at("fly_forward") < at("automap") && at("automap") < at("zoom"));
-        assert_eq!(rows[GAME_COMMANDS.len() - 1], KeyRow::Missing("CfgToggleRenderer"));
+        assert_eq!(rows[GAME_COMMANDS.len() - 1], KeyRow::Cmd(COMMANDS.iter().position(|c| c.id == "toggle_renderer").unwrap()));
         assert_eq!(at("zoom"), GAME_COMMANDS.len() - 2);
         assert_eq!(GAME_COMMANDS.iter().filter(|g| **g != SPACER).count(), 67, "65 rows + the two byte-3 rows");
         assert_eq!(GAME_COMMANDS.iter().filter(|g| **g == SPACER).count(), 7);
         assert!(!GAME_COMMANDS.iter().any(|g| ["CfgMiniMap", "CfgSnapshot", "CfgBelt5", "CfgSay7"].contains(g)), "not on the game's page");
         assert_eq!(&rows[GAME_COMMANDS.len()..GAME_COMMANDS.len() + 2], &[KeyRow::Spacer, KeyRow::Viewer]);
         assert!(at("avatar") > GAME_COMMANDS.len());
-        assert!(rows.contains(&KeyRow::Missing("CfgRun")) && rows.contains(&KeyRow::Missing("CfgRunLock")));
+        assert!(rows.contains(&KeyRow::Missing("CfgHelp")) && rows.contains(&KeyRow::Missing("CfgOpenCube")));
     }
 
     /// The Controls list omits unsupported commands; no spacer at the top or
@@ -2411,5 +2568,174 @@ mod tests {
         assert_eq!(loaded.get(ci("belt4"), 0), Some(Input::Key(0x34)));
         assert_eq!(loaded.get(ci("belt_show"), 0), Some(Input::Key(0xC0)));
         assert_eq!(loaded.get(ci("hud"), 0), Some(Input::Key(0x31)), "colliding default does not strip viewer row");
+    }
+
+    const HOST_ONLY_NEW: [&str; 23] = [
+        "character", "inventory", "message_log", "quest_log", "skill_tree", "skill_pick", "chat", "run", "run_lock", "stand_still",
+        "force_move", "show_items", "say0", "say1", "say2", "say3", "say4", "say5", "say6", "say7", "clear_screen", "minimap",
+        "toggle_renderer",
+    ];
+
+    fn row(id: &str) -> usize {
+        COMMANDS.iter().position(|c| c.id == id).unwrap_or_else(|| panic!("no row {id}"))
+    }
+
+    #[test]
+    fn viewer_rows_and_document_are_unchanged() {
+        const OLD_HOST_ROWS: [&str; 9] =
+            ["party", "hireling", "loot_filter", "show_items_unfiltered", "belt_show", "belt1", "belt2", "belt3", "belt4"];
+        let mut expected: Vec<KeyRow> = Vec::new();
+        for r in all_key_rows() {
+            match r {
+                KeyRow::Missing(_) => {}
+                KeyRow::Cmd(ci) if OLD_HOST_ROWS.contains(&COMMANDS[ci].id) || HOST_ONLY_NEW.contains(&COMMANDS[ci].id) => {}
+                KeyRow::Spacer if expected.last().is_none_or(|l| *l == KeyRow::Spacer) => {}
+                r => expected.push(r),
+            }
+        }
+        while expected.last() == Some(&KeyRow::Spacer) {
+            expected.pop();
+        }
+        assert_eq!(key_rows(), expected);
+        assert_eq!(expected.first(), Some(&KeyRow::Cmd(row("skill1"))));
+        assert_eq!(expected.last(), Some(&KeyRow::Cmd(row("reset"))));
+        for id in HOST_ONLY_NEW {
+            assert!(!key_rows().contains(&KeyRow::Cmd(row(id))), "{id} is hidden from the viewer");
+            assert!(key_rows_for(true).contains(&KeyRow::Cmd(row(id))), "{id} is listed for a host");
+            assert!(HOST_ROWS.contains(&id));
+        }
+        assert!(!HOST_ROWS.iter().any(|id| id.starts_with("fly_")), "the viewer uses the fly rows");
+        // the new rows sit after belt4 and keep every older index
+        assert_eq!(row("belt4") + 1, row("character"));
+        assert_eq!(row("toggle_renderer"), COMMANDS.len() - 1);
+        let b = Bindings::default();
+        for id in HOST_ONLY_NEW {
+            assert_eq!(b.slots[row(id)], [None, None], "{id}");
+            assert_eq!(COMMANDS[row(id)].defaults, [None, None], "{id}");
+        }
+        let all: Vec<usize> = (0x08..0xFF).collect();
+        let r = b.remap(&phys(&all));
+        let plain = Bindings::from_json(&b.to_json()).remap(&phys(&all));
+        assert_eq!((r.pressed, r.keys), (plain.pressed, plain.keys));
+        assert!(Bindings::from_json(&b.to_json()) == b && Bindings::from_text(&b.to_text()) == b);
+        assert_eq!(b.to_json()["version"], 1);
+        assert_eq!(b.to_json().as_object().unwrap().len(), 3, "ui, version, bindings");
+        assert!(b.to_json().get(DEFAULTS_REVISION).is_none(), "the viewer document has no revision");
+    }
+
+    #[test]
+    fn host_document_writes_only_changed_rows() {
+        let key = |vk: u16| Some(Input::Key(vk));
+        let mut defaults = Bindings::default();
+        defaults.slots[row("character")] = [key(0x41), key(0x43)];
+        defaults.slots[row("run")] = [key(0x11), None];
+        let mut b = defaults.clone();
+        b.slots[row("character")] = [key(0xDE), None];
+        b.slots[row("run")] = [None, None];
+        b.slots[row("say0")] = [key(0x70), Some(Input::Mouse(5))];
+        let v = b.to_json_changed(&defaults, 3);
+        assert_eq!(v[DEFAULTS_REVISION], 3);
+        assert_eq!(v["version"], 1);
+        assert_eq!(v["ui"], b.to_json()["ui"]);
+        let rows = v["bindings"].as_object().unwrap();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows["character"], json!(["key:0xde", null]));
+        assert_eq!(rows["run"], json!([null, null]), "an unbind is written");
+        assert_eq!(rows["say0"], json!(["key:0x70", "mouse:5"]));
+        assert!(!rows.contains_key("inventory"), "untouched rows are left out");
+        assert_eq!(Bindings::from_json_host(&v, &defaults, 3, |_| None), b);
+        let text = host_document_text(&b, &ModBindings::default(), &defaults, 3);
+        assert_eq!(Bindings::from_text_host(&text, &defaults, 3, |_| None), b);
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), v, "no mod rows, same document");
+        let none = defaults.to_json_changed(&defaults, 3);
+        assert!(none["bindings"].as_object().unwrap().is_empty());
+        assert_eq!(Bindings::from_json_host(&none, &defaults, 3, |_| None), defaults);
+        // a BOM in front of the text is stripped
+        assert_eq!(Bindings::from_text_host(&format!("\u{feff}{text}"), &defaults, 3, |_| None), b);
+    }
+
+    #[test]
+    fn host_document_upgrade_treats_rows_at_the_old_default_as_untouched() {
+        let key = |vk: u16| Some(Input::Key(vk));
+        let (inv, chr, qst, say, run, chat) = (row("inventory"), row("character"), row("quest_log"), row("say0"), row("run"), row("chat"));
+        let mut old = Bindings::default();
+        old.slots[inv] = [key(0x49), key(0x42)];
+        old.slots[chr] = [key(0x41), None];
+        old.slots[qst] = [key(0x51), None];
+        let previous: fn(u32) -> Option<Bindings> = |rev| {
+            (rev == 0).then(|| {
+                let mut p = Bindings::default();
+                p.slots[row("inventory")] = [Some(Input::Key(0x49)), Some(Input::Key(0x42))];
+                p.slots[row("character")] = [Some(Input::Key(0x41)), None];
+                p.slots[row("quest_log")] = [Some(Input::Key(0x51)), None];
+                p
+            })
+        };
+        // revision 1 defaults: Inventory moved to Y, Character gained C, Phrase 1 takes Num 0 + the user's X, Chat takes Q
+        let mut new = Bindings::default();
+        new.slots[inv] = [key(0x59), None];
+        new.slots[chr] = [key(0x41), key(0x43)];
+        new.slots[qst] = [key(0x51), None];
+        new.slots[say] = [key(0x60), key(0x58)];
+        new.slots[chat] = [key(0x0D), key(0x42)];
+        new.slots[run] = [key(0x11), None];
+        // a full dump written at revision 0 (no `defaults_revision`): Inventory at the old default, Character changed
+        // to X and Quest Log unbound by the user, the new rows absent
+        let mut doc = old.to_json();
+        doc["bindings"]["character"] = json!(["key:0x58", null]);
+        doc["bindings"]["quest_log"] = json!([null, null]);
+        let b = Bindings::from_json_host(&doc, &new, 1, previous);
+        assert_eq!(b.slots[inv], [key(0x59), None], "present at the old default: the new default");
+        assert_eq!(b.slots[chr], [key(0x58), None], "a changed row is kept exactly");
+        assert_eq!(b.slots[qst], [None, None], "an explicit unbind is kept");
+        assert_eq!(b.slots[say], [key(0x60), None], "an absent row loses an input an explicit row holds (secondary)");
+        assert_eq!(b.slots[chat], [key(0x0D), key(0x42)], "an untouched row (Inventory at the old default) claims nothing");
+        assert_eq!(b.slots[run], [key(0x11), None]);
+        let mut doc2 = old.to_json();
+        doc2["bindings"]["character"] = json!(["key:0x0d", "key:0x62"]);
+        let b = Bindings::from_json_host(&doc2, &new, 1, previous);
+        assert_eq!(b.slots[chat], [None, key(0x42)], "primary slot cleared, secondary stays in place");
+        // the explicit unbind frees nothing
+        let mut doc3 = old.to_json();
+        doc3["bindings"]["quest_log"] = json!([null, null]);
+        let b = Bindings::from_json_host(&doc3, &new, 1, previous);
+        assert_eq!((b.slots[qst], b.slots[say]), ([None, None], [key(0x60), key(0x58)]));
+        // a document at the current revision or newer: every present row is explicit, no upgrade
+        for rev in [1u32, 2] {
+            let mut cur = old.to_json();
+            cur[DEFAULTS_REVISION] = json!(rev);
+            let b = Bindings::from_json_host(&cur, &new, 1, previous);
+            assert_eq!(b.slots[inv], [key(0x49), key(0x42)], "revision {rev}");
+            assert_eq!(b.slots[say], [None, None], "revision {rev}: Phrase 1 is a present row too");
+            assert_eq!(b.slots[chat], [None, None], "the full dump lists Chat itself: an explicit empty row");
+        }
+        // an unknown previous revision: every present row is explicit
+        let b = Bindings::from_json_host(&old.to_json(), &new, 1, |_| None);
+        assert_eq!(b.slots[inv], [key(0x49), key(0x42)]);
+        assert_eq!(b.slots[chr], [key(0x41), None]);
+        // junk, a non-object and a document without rows are the defaults
+        for text in ["not json", "[]", "{}", r#"{"bindings": 3}"#, ""] {
+            assert_eq!(Bindings::from_text_host(text, &new, 1, previous), new, "{text:?}");
+        }
+        // a row whose slot was only auto-displaced when the user bound that key elsewhere in rev 0 counts as untouched
+        // (so its surviving old default slot does not steal a new rev-1 default like Run = Ctrl)
+        let mut doc_displaced = old.clone();
+        doc_displaced.assign(row("skill1"), 0, Input::Key(0x51)); // displaces fly_down's Q -> fly_down = [Ctrl, None]
+        let b = Bindings::from_json_host(&doc_displaced.to_json(), &new, 1, previous);
+        assert_eq!(b.slots[row("skill1")], [key(0x51), None]);
+        assert_eq!(b.slots[run], [key(0x11), None], "displaced fly_down [Ctrl, None] does not steal Run = Ctrl");
+        // corrupted tokens, wrong types, and missing slots fall back to defaults instead of turning into explicit unbinds
+        for bad in [
+            r#"{"defaults_revision": 1, "bindings": {"inventory": ["key:bogus", null]}}"#,
+            r#"{"defaults_revision": 1, "bindings": {"inventory": [123, null]}}"#,
+            r#"{"defaults_revision": 1, "bindings": {"inventory": []}}"#,
+            r#"{"defaults_revision": 1, "bindings": {"inventory": ["key:0x49"]}}"#,
+        ] {
+            let b = Bindings::from_text_host(bad, &new, 1, previous);
+            assert_eq!(b.slots[inv], new.slots[inv], "corrupted row keeps default: {bad}");
+        }
+        // unknown rows are ignored
+        let b = Bindings::from_text_host(r#"{"bindings": {"no_such_row": ["key:0x41", null]}}"#, &new, 1, |_| None);
+        assert_eq!(b, new);
     }
 }

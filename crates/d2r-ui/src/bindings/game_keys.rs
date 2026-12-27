@@ -13,8 +13,12 @@
 //!   Key 1 (primary, index 0 here) and slot 0 as Key 2 (HYPOTHESIS for the Controls column order).
 //! - Command ids: the measured key file records with the game's command index table (Character 0, Inventory 1, Quest
 //!   Log 4, AutoMap 7, Skill Tree 12, Skill Pick 13, Skill 1-8 = 14-21, Show Belt 22, Belt 1-4 =
-//!   23-26, Clear Screen 38, Select Previous / Next Skill 39 / 40, Swap Weapons 44, Skill 9-16 = 46-53, Zoom 57). Other ids of a key file
-//!   are kept by id ([`GameKeys::by_id`]) and not named here.
+//!   23-26, Clear Screen 38, Select Previous / Next Skill 39 / 40, Swap Weapons 44, Skill 9-16 = 46-53, Zoom 57). The
+//!   ids without a [`GameCommand`] that a host dispatches are listed in [`KEY_FILE_ROWS`]: Message Log 3 (SOURCE, the
+//!   client's message log toggle), Run 34 / Run Lock 35 / Stand Still 36 / Force Move 59 / Move 63-66 (MEASURED key
+//!   file, SOURCE in the client's movement input), Show Items 37 (MEASURED), Phrases 27-33 / 55 (CfgSay*n* = id 27 + n,
+//!   CfgSay7X = 55, HYPOTHESIS: the default keys Num *n*). Other ids of a key file are kept by id
+//!   ([`GameKeys::by_id`]) and not named here.
 //! - Defaults ([`GameKeys::defaults`]): Character A + C, Inventory I + B, Quest Log Q, Skill Tree T, Skill Pick S, Skill 1-8
 //!   F1-F8, Skill 9-16 unbound, Show Belt ` (the ~ key), Belt 1-4 = 1-4, wheel up / down = previous / next skill,
 //!   Swap Weapons W, Clear Screen Space (`asd.key` id 38 = 0x20, slot 1), AutoMap Tab (+ 0x100), Zoom F. Evidence: MEASURED `asd.key` (written while Settings.json
@@ -50,9 +54,39 @@ use serde_json::Value;
 
 use super::{Bindings, Input, COMMANDS};
 
-/// ui: Controls rows (`Cfg*` string keys) of key file command ids that have no [`GameCommand`]: Party
-/// Screen (id 2) and Mercenary Screen (id 54), MEASURED in the default key file (module notes).
-pub const KEY_FILE_ROWS: [(u32, &str); 2] = [(2, "CfgParty"), (54, "Cfghireling")];
+/// ui: Controls rows (`Cfg*` string keys) of key file command ids that have no [`GameCommand`]: Party Screen (2),
+/// Mercenary Screen (54), Message Log (3), Phrases CfgSay0..6 (27-33) and CfgSay7X (55), Run (34), Run Lock (35),
+/// Stand Still (36), Show Items (37), Force Move (59) and Move Up / Right / Down / Left (63-66); evidence in the
+/// module notes.
+pub const KEY_FILE_ROWS: &[(u32, &str)] = &[
+    (2, "CfgParty"),
+    (54, "Cfghireling"),
+    (3, "CfgMessageLog"),
+    (27, "CfgSay0"),
+    (28, "CfgSay1"),
+    (29, "CfgSay2"),
+    (30, "CfgSay3"),
+    (31, "CfgSay4"),
+    (32, "CfgSay5"),
+    (33, "CfgSay6"),
+    (55, "CfgSay7X"),
+    (34, "CfgRun"),
+    (35, "CfgRunLock"),
+    (36, "CfgStandStill"),
+    (37, "CfgShowItems"),
+    (59, "CfgForceMove"),
+    (63, "CfgMoveUp"),
+    (64, "CfgMoveRight"),
+    (65, "CfgMoveDown"),
+    (66, "CfgMoveLeft"),
+];
+
+/// The key file command id of a Controls row's `Cfg*` name: a [`GameCommand`] id, else a [`KEY_FILE_ROWS`] entry.
+pub fn key_file_id(game_name: &str) -> Option<u32> {
+    GameCommand::from_game_name(game_name)
+        .and_then(GameCommand::id)
+        .or_else(|| KEY_FILE_ROWS.iter().find(|(_, g)| *g == game_name).map(|(id, _)| *id))
+}
 
 /// The key code of an unbound slot in the key file.
 pub const UNBOUND: u16 = 0xffff;
@@ -260,6 +294,21 @@ impl GameKeys {
         // The Party and Mercenary presenters dispatch these two installed commands by id.
         by_id.insert(2, [k(u16::from(b'P')), None]);
         by_id.insert(54, [k(u16::from(b'O')), None]);
+        // Named so an explicit unbind is never mistaken for a missing record: Message Log, Phrases, the movement
+        // modifiers, Show Items and the Move rows (Run Lock keeps Key 2 empty: the client never dispatched it).
+        by_id.insert(3, [k(0x4D), None]);
+        for n in 0..=6u16 {
+            by_id.insert(27 + u32::from(n), [k(0x60 + n), None]);
+        }
+        by_id.insert(55, [k(0x67), None]);
+        by_id.insert(34, [k(0x11), None]);
+        by_id.insert(35, [k(0x52), None]);
+        by_id.insert(36, [k(0x10), None]);
+        by_id.insert(37, [k(0x12), Some(Input::Mouse(4))]);
+        by_id.insert(59, [k(0x45), None]);
+        for id in 63..=66 {
+            by_id.insert(id, [None, None]);
+        }
         GameKeys { by_id, notes: vec!["defaults: original (measured key file, public control guides)".into()] }
     }
 
@@ -283,8 +332,7 @@ impl GameKeys {
             if *slots == c.defaults {
                 continue;
             }
-            let by_id = KEY_FILE_ROWS.iter().find(|(_, g)| *g == name).map(|(id, _)| *id);
-            if let Some(id) = GameCommand::from_game_name(name).and_then(GameCommand::id).or(by_id) {
+            if let Some(id) = key_file_id(name) {
                 self.by_id.insert(id, *slots);
                 self.notes.push(format!("override: {name} from the Controls tab"));
             }
@@ -330,6 +378,21 @@ impl GameKeys {
         self.by_id.insert(id, keys);
     }
 
+    /// Clears `inputs` from every command id except `keep` (the ids a Controls row set explicitly); returns what was
+    /// cleared (id, input) for the notes.
+    pub fn yield_inputs(&mut self, inputs: &[Input], keep: &[u32]) -> Vec<(u32, Input)> {
+        let mut cleared = Vec::new();
+        for (id, keys) in self.by_id.iter_mut().filter(|(id, _)| !keep.contains(id)) {
+            for x in keys.iter_mut() {
+                if let Some(i) = x.filter(|i| inputs.contains(i)) {
+                    *x = None;
+                    cleared.push((*id, i));
+                }
+            }
+        }
+        cleared
+    }
+
     /// Includes both key-file slots, also for commands without a GameCommand variant.
     pub fn uses_input(&self, input: Input) -> bool {
         self.by_id.values().any(|pair| pair.contains(&Some(input)))
@@ -346,7 +409,7 @@ impl GameKeys {
     }
 
     /// The keys of a command id when a layer named it (a key file record, also an unbound one);
-    /// `None` when no layer did, so the caller can apply its own measured default (`ground_labels` Show Items).
+    /// `None` when no layer did, so the caller can apply its own default.
     pub fn bound_id(&self, id: u32) -> Option<[Option<Input>; 2]> {
         self.by_id.get(&id).copied()
     }
@@ -695,5 +758,57 @@ mod tests {
         assert_eq!(r.inputs(GameCommand::SkillTree)[0], Some(Input::Key(0x54)));
         assert!(r.notes.iter().any(|n| n.contains("UNRESOLVED")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn game_keys_defaults_name_every_dispatched_id() {
+        let k = |vk: u16| Some(Input::Key(vk));
+        let d = GameKeys::defaults();
+        assert_eq!(d.by_id(3), [k(0x4D), None]);
+        for n in 0..=6u32 {
+            assert_eq!(d.by_id(27 + n), [k(0x60 + n as u16), None], "CfgSay{n}");
+        }
+        assert_eq!(d.by_id(55), [k(0x67), None]);
+        assert_eq!(d.by_id(34), [k(0x11), None]);
+        assert_eq!(d.by_id(35), [k(0x52), None]);
+        assert_eq!(d.by_id(36), [k(0x10), None]);
+        assert_eq!(d.by_id(37), [k(0x12), Some(Input::Mouse(4))]);
+        assert_eq!(d.by_id(59), [k(0x45), None]);
+        for id in 63..=66 {
+            assert_eq!(d.bound_id(id), Some([None, None]), "move {id} is named, so an unbind is not a missing record");
+        }
+        for (id, name) in KEY_FILE_ROWS {
+            assert_eq!(key_file_id(name), Some(*id), "{name}");
+            assert!(d.bound_id(*id).is_some(), "{name} has a default record");
+        }
+        for c in GameCommand::all() {
+            assert_eq!(key_file_id(&c.game_name()), c.id(), "{}", c.game_name());
+        }
+        assert_eq!(key_file_id("CfgHelp"), None);
+        let mut ids: Vec<u32> = KEY_FILE_ROWS.iter().map(|(id, _)| *id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), KEY_FILE_ROWS.len(), "one row per id");
+        // every Controls row with a game name that a host reads resolves to the id it is listed under
+        for c in COMMANDS.iter().filter(|c| ["message_log", "run", "run_lock", "stand_still", "show_items", "force_move", "say0", "say7"].contains(&c.id)) {
+            assert!(key_file_id(c.game_name.unwrap()).is_some(), "{}", c.id);
+        }
+    }
+
+    #[test]
+    fn yield_inputs_clears_across_slots_and_skips_the_kept_ids() {
+        let mut keys = GameKeys::defaults();
+        let (e, alt, mouse4) = (Input::Key(0x45), Input::Key(0x12), Input::Mouse(4));
+        keys.set_by_id(60, [Some(Input::Key(0x70)), Some(e)]);
+        let mut cleared = keys.yield_inputs(&[e, mouse4], &[37]);
+        cleared.sort();
+        assert_eq!(cleared, vec![(59, e), (60, e)], "37 keeps Mouse 4");
+        assert_eq!(keys.by_id(59), [None, None]);
+        assert_eq!(keys.by_id(60), [Some(Input::Key(0x70)), None]);
+        assert_eq!(keys.by_id(37), [Some(alt), Some(mouse4)]);
+        assert!(keys.yield_inputs(&[Input::Key(0x7F)], &[]).is_empty());
+        let cleared = keys.yield_inputs(&[mouse4], &[]);
+        assert_eq!(cleared, vec![(37, mouse4)]);
+        assert_eq!(keys.by_id(37), [Some(alt), None], "slot positions are kept");
     }
 }

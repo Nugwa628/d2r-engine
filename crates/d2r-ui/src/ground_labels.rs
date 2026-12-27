@@ -63,7 +63,7 @@ use serde_json::Value;
 
 use crate::assets::Assets;
 use crate::bindings::game_keys::GameKeys;
-use crate::bindings::Input;
+use crate::bindings::{Input, VK_CTRLS, VK_SHIFTS};
 use crate::draw::Rect;
 use crate::item_tooltip::{self, Line, Look, Tint};
 use crate::jsonc::{color_of, num};
@@ -72,13 +72,12 @@ use crate::ui::Ui;
 
 /// The key file command id of Show Items (MEASURED, module note).
 pub const SHOW_ITEMS_COMMAND: u32 = 37;
-/// The original Show Items keys when no key file names command 37: Alt (0x12, `asd.key` slot 1) and 0x101 (slot 0;
-/// mouse button 4, HYPOTHESIS).
+/// The original Show Items keys ([`GameKeys::defaults`] names command 37 with them): Alt (0x12, `asd.key` slot 1) and
+/// 0x101 (slot 0; mouse button 4, HYPOTHESIS).
 pub const SHOW_ITEMS_DEFAULT: [Option<Input>; 2] = [Some(Input::Key(0x12)), Some(Input::Mouse(4))];
-/// The Show Items keys: the key file's command 37 when a layer named it (an unbound record stays unbound), else
-/// [`SHOW_ITEMS_DEFAULT`].
+/// The Show Items keys: the key file's command 37 (the defaults name it, so an unbound record stays unbound).
 pub fn show_items_keys(keys: &GameKeys) -> [Option<Input>; 2] {
-    keys.bound_id(SHOW_ITEMS_COMMAND).unwrap_or(SHOW_ITEMS_DEFAULT)
+    keys.by_id(SHOW_ITEMS_COMMAND)
 }
 
 /// The `Settings.json` key of the Item Label Display option (MEASURED on this host).
@@ -146,17 +145,34 @@ pub fn unfiltered_mode() -> LabelMode {
 pub struct ShowItemsKeys {
     down: BTreeSet<u16>,
     press_counts: BTreeMap<u16, u32>,
+    shift_press_counts: BTreeMap<u16, u32>,
+    ctrl_press_counts: BTreeMap<u16, u32>,
     mouse_down: BTreeSet<u8>,
     mouse_press_counts: BTreeMap<u8, u32>,
 }
 
 impl ShowItemsKeys {
+    fn shift_down(&self) -> bool {
+        self.down.iter().any(|vk| VK_SHIFTS.contains(vk))
+    }
+
+    fn ctrl_down(&self) -> bool {
+        self.down.iter().any(|vk| VK_CTRLS.contains(vk))
+    }
+
     /// A key event of virtual key `vk`; a repeat of a held key is no new press.
     pub fn key(&mut self, vk: u16, down: bool) {
         if !down {
             self.down.remove(&vk);
         } else if self.down.insert(vk) {
             *self.press_counts.entry(vk).or_insert(0) += 1;
+            let shift = self.shift_down();
+            let ctrl = self.ctrl_down();
+            if shift && !ctrl && !VK_SHIFTS.contains(&vk) {
+                *self.shift_press_counts.entry(vk).or_insert(0) += 1;
+            } else if ctrl && !shift && !VK_CTRLS.contains(&vk) {
+                *self.ctrl_press_counts.entry(vk).or_insert(0) += 1;
+            }
         }
     }
 
@@ -173,6 +189,8 @@ impl ShowItemsKeys {
     pub fn clear(&mut self) {
         self.down.clear();
         self.press_counts.clear();
+        self.shift_press_counts.clear();
+        self.ctrl_press_counts.clear();
         self.mouse_down.clear();
         self.mouse_press_counts.clear();
     }
@@ -198,11 +216,21 @@ impl ShowItemsKeys {
     fn take_counts(&mut self, bound: [Option<Input>; 2]) -> (bool, u32) {
         let mut held = false;
         let mut presses = 0u32;
+        let shift = self.shift_down();
+        let ctrl = self.ctrl_down();
         for input in bound.into_iter().flatten() {
             match input {
                 Input::Key(vk) => {
                     held |= self.down.contains(&vk);
                     presses = presses.saturating_add(self.press_counts.get(&vk).copied().unwrap_or(0));
+                }
+                Input::ShiftKey(vk) => {
+                    held |= self.down.contains(&vk) && shift && !ctrl;
+                    presses = presses.saturating_add(self.shift_press_counts.get(&vk).copied().unwrap_or(0));
+                }
+                Input::CtrlKey(vk) => {
+                    held |= self.down.contains(&vk) && ctrl && !shift;
+                    presses = presses.saturating_add(self.ctrl_press_counts.get(&vk).copied().unwrap_or(0));
                 }
                 Input::Mouse(b) => {
                     held |= self.mouse_down.contains(&b);
@@ -212,6 +240,8 @@ impl ShowItemsKeys {
             }
         }
         self.press_counts.clear();
+        self.shift_press_counts.clear();
+        self.ctrl_press_counts.clear();
         self.mouse_press_counts.clear();
         (held, presses)
     }
@@ -669,14 +699,17 @@ mod tests {
         assert_eq!(LabelMode::from_settings_json(b"{}"), LabelMode::Hold);
         assert_eq!(LabelMode::from_settings_json(b"not json"), LabelMode::Hold);
 
-        // The Show Items keys: the measured default without a key file, else the key file's record (also unbound).
+        // The Show Items keys: the defaults name command 37, else the key file's record (also unbound).
         use crate::bindings::game_keys::parse_key_file;
+        assert_eq!(GameKeys::defaults().by_id(SHOW_ITEMS_COMMAND), SHOW_ITEMS_DEFAULT);
         assert_eq!(show_items_keys(&GameKeys::defaults()), SHOW_ITEMS_DEFAULT);
         let file = |code: u16| {
             let mut b = 0x25u16.to_le_bytes().to_vec();
-            b.extend(37u32.to_le_bytes());
-            b.extend(code.to_le_bytes());
-            b.extend(1u32.to_le_bytes());
+            for (code, slot) in [(code, 1u32), (0xffff, 0)] {
+                b.extend(37u32.to_le_bytes());
+                b.extend(code.to_le_bytes());
+                b.extend(slot.to_le_bytes());
+            }
             let mut k = GameKeys::defaults();
             k.apply_key_file(&parse_key_file(&b).unwrap());
             k
@@ -699,6 +732,22 @@ mod tests {
         keys.clear();
         assert_eq!(keys.take(alt), (false, false), "focus loss");
         assert_eq!(keys.take([None, Some(Input::Mouse(4))]), (false, false), "mouse bindings are not wired");
+        // Shift and Ctrl chord bindings require their modifier to be held and do not fire on plain key presses.
+        let shift_q = [Some(Input::ShiftKey(0x51)), None];
+        let ctrl_q = [Some(Input::CtrlKey(0x51)), None];
+        keys.key(0x51, true);
+        assert_eq!(keys.take(shift_q), (false, false), "plain Q does not fire Shift+Q");
+        assert_eq!(keys.take(ctrl_q), (false, false), "plain Q does not fire Ctrl+Q");
+        keys.key(0x51, false);
+        keys.key(0x10, true);
+        keys.key(0x51, true);
+        assert_eq!(keys.take(shift_q), (true, true), "Shift+Q fires Shift chord");
+        assert_eq!(keys.take(ctrl_q), (false, false), "Shift+Q does not fire Ctrl chord");
+        keys.clear();
+        keys.key(0x11, true);
+        keys.key(0x51, true);
+        assert_eq!(keys.take(ctrl_q), (true, true), "Ctrl+Q fires Ctrl chord");
+        keys.clear();
 
         let mut hold = ShowItems::new(LabelMode::Hold);
         assert_eq!([hold.update(true, true), hold.update(true, false), hold.update(false, false)], [true, true, false]);

@@ -96,7 +96,7 @@ fn installed_loot_controls_keyboard_mouse_apply_and_cancel() {
         name: "test",
         option: |_| Support::Applies,
         command: |_| Support::Applies,
-        keys: Some(HostKeys { doc: DOC, defaults: Bindings::default }),
+        keys: Some(HostKeys { doc: DOC, defaults: Bindings::default, revision: 0, previous: options::no_previous }),
     };
     menu.options.set_host(host);
     menu.open(Screen::Options);

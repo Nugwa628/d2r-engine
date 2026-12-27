@@ -169,6 +169,15 @@ pub struct HostKeys {
     pub doc: &'static str,
     /// the host's defaults (missing file, missing rows, the page's reset)
     pub defaults: fn() -> Bindings,
+    /// the defaults revision ([`bindings::DEFAULTS_REVISION`]); 0 = a full-dump document of the viewer format
+    pub revision: u32,
+    /// the host's defaults of an older revision, for upgrading documents written then (None: unknown)
+    pub previous: fn(u32) -> Option<Bindings>,
+}
+
+/// [`HostKeys::previous`] of a host that has no older defaults.
+pub fn no_previous(_: u32) -> Option<Bindings> {
+    None
 }
 
 impl Host {
@@ -459,7 +468,7 @@ impl Options {
                 // The bindings reach the store's RAM copy even when the options document is not written, so
                 // every window over the store keeps applying what this window shows
                 let options = s.save();
-                let keys = s.write_doc(self.host_keys().map_or(bindings::DOC, |k| k.doc), &bindings::document_text(&self.saved, &self.saved_mods));
+                let keys = s.write_doc(self.host_keys().map_or(bindings::DOC, |k| k.doc), &self.bindings_text());
                 options.and(keys)
             }
             Err(_) => Err("options store unavailable".into()),
@@ -468,6 +477,14 @@ impl Options {
             eprintln!("906 ui WARNING settings not saved: {e}");
         }
         self.last_error = r.err();
+    }
+
+    /// The key bindings document text of the saved bindings: sparse over the host's defaults for a revisioned host.
+    fn bindings_text(&self) -> String {
+        match self.host_keys().filter(|k| k.revision > 0) {
+            Some(k) => bindings::host_document_text(&self.saved, &self.saved_mods, &(k.defaults)(), k.revision),
+            None => bindings::document_text(&self.saved, &self.saved_mods),
+        }
     }
 
     /// Reload Config: reads the options document and the key bindings document again into RAM. An
@@ -657,19 +674,26 @@ fn read_bindings(s: &mut store::Store) -> (Bindings, ModBindings, Option<String>
 
 /// [`read_bindings`] of a host's own document over its defaults ([`Host::keys`]).
 fn read_bindings_of(s: &mut store::Store, keys: Option<HostKeys>) -> (Bindings, ModBindings, Option<String>) {
-    let (doc, base) = keys.map_or((bindings::DOC, Bindings::default()), |k| (k.doc, (k.defaults)()));
-    bindings_of(s.held_doc(doc), base)
+    let doc = keys.map_or(bindings::DOC, |k| k.doc);
+    bindings_of(s.held_doc(doc), keys)
 }
 
 /// Reload Config: [`read_bindings_of`] from the storage again ([`store::Store::reload_doc`]).
 fn reload_bindings_of(s: &mut store::Store, keys: Option<HostKeys>) -> (Bindings, ModBindings, Option<String>) {
-    let (doc, base) = keys.map_or((bindings::DOC, Bindings::default()), |k| (k.doc, (k.defaults)()));
-    bindings_of(s.reload_doc(doc), base)
+    let doc = keys.map_or(bindings::DOC, |k| k.doc);
+    bindings_of(s.reload_doc(doc), keys)
 }
 
-fn bindings_of(text: Result<Option<String>, String>, base: Bindings) -> (Bindings, ModBindings, Option<String>) {
+fn bindings_of(text: Result<Option<String>, String>, keys: Option<HostKeys>) -> (Bindings, ModBindings, Option<String>) {
+    let base = keys.map_or_else(Bindings::default, |k| (k.defaults)());
     match text {
-        Ok(Some(t)) => (Bindings::from_text_over(&t, base), ModBindings::from_text(&t), None),
+        Ok(Some(t)) => {
+            let b = match keys.filter(|k| k.revision > 0) {
+                Some(k) => Bindings::from_text_host(&t, &base, k.revision, k.previous),
+                None => Bindings::from_text_over(&t, base),
+            };
+            (b, ModBindings::from_text(&t), None)
+        }
         Ok(None) => (base, ModBindings::default(), None),
         Err(e) => (base, ModBindings::default(), Some(e)),
     }
@@ -2607,7 +2631,7 @@ mod tests {
             name: "test",
             option: |_| Support::Applies,
             command: |_| Support::Applies,
-            keys: Some(HostKeys { doc: DOC, defaults }),
+            keys: Some(HostKeys { doc: DOC, defaults, revision: 0, previous: no_previous }),
         };
         let open = row("loot_filter");
         let reveal = row("show_items_unfiltered");
@@ -2666,6 +2690,117 @@ mod tests {
         reopened.discard();
         assert_eq!(modes(), ("toggle".into(), "timed".into(), false));
         assert!(!reopened.dirty());
+    }
+
+    mod revisioned_host {
+        use super::*;
+
+        const DOC: &str = "revisioned-host-keys.json";
+
+        fn row(id: &str) -> usize {
+            COMMANDS.iter().position(|c| c.id == id).unwrap()
+        }
+        fn defaults_r0() -> Bindings {
+            let mut keys = Bindings::default();
+            keys.assign(row("skill4"), 0, Input::Key(0x59));
+            keys
+        }
+        fn defaults_r1() -> Bindings {
+            let mut keys = Bindings::default();
+            keys.assign(row("skill4"), 0, Input::Key(0x55));
+            keys
+        }
+        fn previous(revision: u32) -> Option<Bindings> {
+            (revision == 0).then(defaults_r0)
+        }
+        fn host(revision: u32) -> Host {
+            Host {
+                name: "test",
+                option: |_| Support::Applies,
+                command: |_| Support::Applies,
+                keys: Some(HostKeys { doc: DOC, defaults: defaults_r1, revision, previous }),
+            }
+        }
+        fn doc(shared: &store::Shared) -> serde_json::Value {
+            serde_json::from_str(&shared.read().unwrap().read_doc(DOC).unwrap().unwrap()).unwrap()
+        }
+
+        #[test]
+        fn a_revisioned_host_writes_a_sparse_document_and_round_trips() {
+            let (mut o, shared) = mem_options();
+            let slash = Input::Key(0xdc);
+            let record = row("record");
+            let skill = row("skill4");
+            o.set_host(host(1));
+            o.begin_edit();
+            o.start_capture(record, 1);
+            o.capture_key(slash);
+            o.apply();
+            assert!(o.last_error.is_none());
+            let v = doc(&shared);
+            assert_eq!(v[bindings::DEFAULTS_REVISION], 1);
+            let rows = v["bindings"].as_object().unwrap();
+            assert_eq!(rows.keys().collect::<Vec<_>>(), ["record"], "only the changed row is written");
+
+            o.reload();
+            assert!(o.last_error.is_none());
+            assert_eq!((o.bindings().get(record, 1), o.bindings().get(skill, 0)), (Some(slash), Some(Input::Key(0x55))));
+            assert!(!o.dirty());
+
+            o.start_capture(record, 1);
+            o.capture_key(Input::Key(0x70));
+            o.discard();
+            assert_eq!(o.edit.get(record, 1), Some(slash));
+            assert!(!o.dirty());
+
+            o.defaults(Page::KeyBindings);
+            assert_eq!(o.edit.get(skill, 0), Some(Input::Key(0x55)));
+            o.apply();
+            let v = doc(&shared);
+            assert_eq!(v[bindings::DEFAULTS_REVISION], 1);
+            assert!(v["bindings"].as_object().unwrap().is_empty(), "a reset writes no rows");
+            o.reload();
+            assert_eq!(o.bindings().get(record, 1), Bindings::default().get(record, 1));
+        }
+
+        #[test]
+        fn a_revision_zero_host_still_writes_the_full_dump() {
+            let (mut o, shared) = mem_options();
+            o.set_host(host(0));
+            o.begin_edit();
+            o.start_capture(row("record"), 1);
+            o.capture_key(Input::Key(0xdc));
+            o.apply();
+            let v = doc(&shared);
+            assert!(v.get(bindings::DEFAULTS_REVISION).is_none());
+            assert_eq!(v["bindings"].as_object().unwrap().len(), COMMANDS.len());
+        }
+
+        #[test]
+        fn an_unstamped_full_dump_migrates_on_set_host_and_on_reload() {
+            let slash = Input::Key(0xdc);
+            let (record, skill) = (row("record"), row("skill4"));
+            let mut old = defaults_r0();
+            old.assign(record, 1, slash);
+            let text = old.to_text();
+            assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap().get(bindings::DEFAULTS_REVISION).is_none());
+
+            let (mut o, shared) = mem_options();
+            shared.write().unwrap().write_doc(DOC, &text).unwrap();
+            o.set_host(host(1));
+            assert!(o.last_error.is_none());
+            assert_eq!(o.bindings().get(skill, 0), Some(Input::Key(0x55)), "an untouched old default takes the new default");
+            assert_eq!(o.bindings().get(record, 1), Some(slash), "a changed row stays explicit");
+
+            let (mut p, shared) = mem_options();
+            p.set_host(host(1));
+            shared.write().unwrap().write_doc(DOC, &text).unwrap();
+            p.reload();
+            assert!(p.last_error.is_none());
+            assert_eq!(p.bindings().get(skill, 0), Some(Input::Key(0x55)));
+            assert_eq!(p.bindings().get(record, 1), Some(slash));
+            assert_eq!(p.edit.get(skill, 0), Some(Input::Key(0x55)));
+        }
     }
 
     #[test]
