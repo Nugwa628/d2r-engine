@@ -21,7 +21,7 @@
 //! rule and `ParticleSource` here; the probe process path moved to the reference-test
 //! module `particle_probe` (the product runs `native_particles`).
 use super::*;
-use d2r_particles::pvm::bind::ids::{EBaseTypeID::BaseType_Int2, EBillboardMode::*, ERendererInput::*, ERibbonMode::*};
+use d2r_particles::pvm::bind::ids::{EBaseTypeID::BaseType_Int2, EBillboardMode::*, ERendererInput::{self, *}, ERibbonMode};
 use serde_json::Value;
 
 pub const ACT2_GUSTS: &str = "data/hd/vfx/particles/env/ui/fx_uifrontendact2_gusts_30x30.particles";
@@ -296,7 +296,7 @@ impl RecordPackPlan {
             }
             has_any = true;
             let slot = inp.slot.filter(|s| (*s as usize) < layer_ext_count);
-            let is_identity = inp.native_type == BaseType_Int2 && matches!(inp.semantic, Input_Ribbon_SelfID | Input_Ribbon_ParentID);
+            let is_identity = inp.native_type == BaseType_Int2 && matches!(inp.semantic, ERendererInput::Input_Ribbon_SelfID | ERendererInput::Input_Ribbon_ParentID);
             let src = match (slot, inp.constant) {
                 (Some(s), _) => PackInputSource::Slot(s),
                 (None, Some(k)) => PackInputSource::Const(k),
@@ -1036,7 +1036,7 @@ pub fn ribbon_segments(points: &[RibbonPoint], renderer: u64, mode: u32, camera:
         let sem = |s: u64| rows.iter().rev().find(|r| r.resolved && r.name.is_empty() && r.semantic == s).map(|r| fwords(&r.words));
         let (Some(p0), Some(p1)) = (sem(u64::from(Input_Position)), sem(u64::from(Input_SizeScale))) else { continue };
         let axis = sem(u64::from(Input_Ribbon_Axis)).map(|a| [a[0], a[1], a[2]]);
-        if mode != RibbonMode_ViewposAligned && axis.is_none() {
+        if mode != ERibbonMode::RibbonMode_ViewposAligned && axis.is_none() {
             continue;
         }
         let u = rows.iter().rev().find(|r| r.resolved && r.name == "CustomTextureU.TextureU").map(|r| fwords(&r.words)[0]);
@@ -1057,9 +1057,9 @@ pub fn ribbon_segments(points: &[RibbonPoint], renderer: u64, mode: u32, camera:
             }
             let right = bnorm(delta);
             let up = match (mode, a.axis) {
-                (RibbonMode_ViewposAligned, _) => bnorm(bcross(right, std::array::from_fn(|k| a.pos[k] - camera[k]))),
-                (RibbonMode_NormalAxisAligned, Some(x)) => bnorm(bcross(x, right)),
-                (RibbonMode_SideAxisAligned, Some(x)) => bnorm(x),
+                (ERibbonMode::RibbonMode_ViewposAligned, _) => bnorm(bcross(right, std::array::from_fn(|k| a.pos[k] - camera[k]))),
+                (ERibbonMode::RibbonMode_NormalAxisAligned, Some(x)) => bnorm(bcross(x, right)),
+                (ERibbonMode::RibbonMode_SideAxisAligned, Some(x)) => bnorm(x),
                 _ => return Err(bad(format!("ribbon billboarding mode {mode} outside source-modes-v1 (0, 1, 2)"))),
             };
             if 0.0 + up[0] * up[0] + up[1] * up[1] + up[2] * up[2] < 0.5 {

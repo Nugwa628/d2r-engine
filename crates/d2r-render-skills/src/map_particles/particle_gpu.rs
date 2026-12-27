@@ -4987,12 +4987,69 @@ mod tests {
         assert_eq!(got, vec![1, 3, 2, 0], "weighted items group by (pair, is_batch, group_id, record_id)");
     }
 
+    fn blood_boil_inputs() -> (crate::prepared::packaging::EffectSpec, crate::prepared::packaging::PackOptions) {
+        use crate::classfx::warlock_fire::{BLOOD_BOIL, skill};
+        use crate::prepared::packaging::PackOptions;
+        let game = d2r_assets::gamefiles::require();
+        use crate::map_particles::cast::{missile_pack_options, missile_pack_spec};
+        let plan = skill(BLOOD_BOIL).unwrap().plan(&|p| game.read(p).map_err(|e| e.to_string())).unwrap();
+        let spec = missile_pack_spec(&plan);
+        let opt = missile_pack_options(&spec, &plan, PackOptions {
+            soft_all_records: true, painted_meshes: true, axial_quads: true,
+            default_mesh_adapter: true, omit_liquid: true, liquid_receiver: true,
+            ..Default::default()
+        });
+        (spec, opt)
+    }
+
+    #[test]
+    #[ignore = "packs installed Blood Boil assets in a fresh cache"]
+    fn installed_uber_normal_pack_matches_direct() {
+        use crate::prepared::packaging::{self, direct::{DirectSession, bind_direct_effect}};
+        use d2r_assets::prepared::{Cache, Inputs, InstalledGame, Mode, Outputs, Preparer};
+        struct BloodBoil(packaging::EffectSpec, packaging::PackOptions);
+        impl Preparer for BloodBoil {
+            fn kind(&self) -> String { "blood-boil-test".into() }
+            fn version(&self) -> u32 { 1 }
+            fn prepare(&self, input: &Inputs, out: &mut Outputs) -> d2r_assets::Result<()> {
+                let session = packaging::Session::new(input, "blood-boil")?;
+                packaging::pack_with(&session, &self.0, &self.1, out)?;
+                session.write_textures(out)
+            }
+        }
+        let (spec, opt) = blood_boil_inputs();
+        let game = d2r_assets::gamefiles::require();
+        let direct = bind_direct_effect(&DirectSession::new(game.mirror()).unwrap(), &spec, &opt).unwrap();
+        let key = spec.key.clone();
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("uber-normal-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let cache = Cache::open(&dir, Mode::On).unwrap();
+        let entry = cache.ensure(&BloodBoil(spec, opt), &InstalledGame).unwrap();
+        let packed = ParticleEffect::load(&key, &entry.path(&format!("bundles/fx-{key}")), &entry.dir).unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for (rec, paths) in packed.records.iter().zip(&packed.textures) {
+            if !rec.files.contains_key("uber-normal.d12") {
+                assert_eq!(paths.len(), 10);
+                continue;
+            }
+            assert_eq!(paths.len(), 11);
+            let image = std::fs::read(&paths[10]).unwrap();
+            let index = direct.records.iter().enumerate().position(|(i, r)| direct.textures[i].len() == 11
+                && r.vs.2 == rec.vs.2 && r.ps.2 == rec.ps.2).unwrap();
+            assert_eq!(image, game.read(direct.textures[index][10].to_str().unwrap()).unwrap());
+            seen.insert(paths[10].clone());
+        }
+        assert_eq!(seen.len(), 1, "both splash layers share a single original texture");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(windows)]
     #[test]
     #[ignore = "DX12 hardware, installed shader packages, translator and GPU lock"]
     fn installed_uber_normal_pipelines_dx12() {
         use crate::prepared::shaders::{Features, Uber};
-        let game = d2r_assets::gamefiles::init_from_env().unwrap().unwrap();
+        let game = d2r_assets::gamefiles::require();
         let uber = Uber::new(&|path| Ok(Arc::from(game.read(path)?))).unwrap();
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::DX12;
@@ -5050,16 +5107,8 @@ mod tests {
 
         // An actual cast also exercises per-layer admission, camera basis,
         // native texture upload and the reflected material sampler.
-        use crate::classfx::warlock_fire::{BLOOD_BOIL, skill};
-        use crate::prepared::packaging::{PackOptions, direct::{DirectSession, bind_direct_effect}};
-        use crate::map_particles::cast::{missile_pack_options, missile_pack_spec};
-        let plan = skill(BLOOD_BOIL).unwrap().plan(&|p| game.read(p).map_err(|e| e.to_string())).unwrap();
-        let spec = missile_pack_spec(&plan);
-        let mut opt = missile_pack_options(&spec, &plan, PackOptions {
-            soft_all_records: true, painted_meshes: true, axial_quads: true,
-            default_mesh_adapter: true, omit_liquid: true, liquid_receiver: true,
-            ..Default::default()
-        });
+        use crate::prepared::packaging::direct::{DirectSession, bind_direct_effect};
+        let (spec, mut opt) = blood_boil_inputs();
         let session = DirectSession::new(game.mirror()).unwrap();
         let effect = bind_direct_effect(&session, &spec, &opt).unwrap();
         opt.normal_mapped_atlas = false;
