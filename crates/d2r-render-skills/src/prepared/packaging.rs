@@ -633,7 +633,9 @@ impl PackSwitches {
         let stencil = if self.omit_stencil { " omit-stencil" } else { "" };
         let liqrib = if self.omit_liquid_ribbon { " omit-liqrib" } else { "" };
         let color0 = if self.dmesh_color0 { " dmesh-color0" } else { "" };
-        format!("{turb}{soft}{necro}{liq}{mips}{stencil}{liqrib}{color0} render-host-v1")
+        // Whole-pack cache hits bypass the per-effect reuse signature. Rebuild
+        // older packs once to resolve optional Uber normal maps.
+        format!("{turb}{soft}{necro}{liq}{mips}{stencil}{liqrib}{color0} render-host-v1 uber-normal-v1")
     }
     /// [`pack_params`] of these values.
     pub fn pack_params(&self) -> String {
@@ -661,6 +663,9 @@ pub struct PackOptions {
     /// SOFT_PARTICLES=1 (the original binder reads SoftnessDistance for every SoftParticles renderer), as the fastlit
     /// branch and the soft ribbons do. A soft pair the uber set cannot select keeps the hard pair (pack note).
     pub soft_billboards: bool,
+    /// Admit screen-aligned Uber atlas renderers with a resolved normal map
+    /// independently of other, potentially unsupported lit layers in a cast.
+    pub normal_mapped_atlas: bool,
     /// The original animated-model owner already supplied an entity model.
     pub context_mesh_override: bool,
     /// Caller simulation instead of `EffectInstance::new(program, spec.sim)`.
@@ -770,6 +775,7 @@ pub fn job_sig(spec: &EffectSpec, opt: &PackOptions) -> Option<String> {
     let PackOptions {
         uber_fresnel_bools,
         soft_billboards,
+        normal_mapped_atlas,
         context_mesh_override,
         host,
         default_billboard_mode2,
@@ -808,8 +814,8 @@ pub fn job_sig(spec: &EffectSpec, opt: &PackOptions) -> Option<String> {
         h.update(val.as_bytes());
         h.update(b"\n");
     };
-    if *lit {
-        field("uber_normal_binding", "1");
+    if *lit || *normal_mapped_atlas {
+        field("uber_normal_binding", if *normal_mapped_atlas { "atlas" } else { "1" });
     }
     field("key", key);
     field("source", &source.to_ascii_lowercase());
@@ -1088,15 +1094,27 @@ fn source_bool(w: u32) -> u32 {
 }
 /// Only a loaded image carrying both alpha and green can supply the
 /// Uber normal. BC5 lacks the alpha used by this shader.
-fn uber_normal_map(
-    renderer: &Renderer, lit: bool, capsule: bool, load: impl FnOnce(&str) -> Option<d2r_assets::texture::Texture>,
-) -> Option<String> {
-    if !lit || capsule || renderer.default_pair || renderer.dmesh.is_some() || renderer.ribbon.is_some()
-        || !renderer.feature_set.eq_ignore_ascii_case("vfx/materials/Diablo_Uber.pkma")
+fn resolve_uber_normal(
+    r: &mut Renderer, spec: &EffectSpec, opt: &PackOptions,
+    load: impl FnOnce(&str) -> Option<d2r_assets::texture::Texture>,
+) {
+    use d2r_particles::pvm::bind::ids::EBillboardMode::BillboardMode_ScreenAligned;
+    let atlas = opt.normal_mapped_atlas && r.class == 0 && r.quad && r.atlas.is_some()
+        && r.convert.mode == BillboardMode_ScreenAligned && !r.convert.displacement
+        && r.props.num("CorrectDeformation") == 0;
+    if !(spec.lit || atlas) || r.withheld || r.omitted || r.default_pair
+        || r.dmesh.is_some() || r.ribbon.is_some()
+        || (r.quad && r.convert.axis_camera && r.convert.mode == 4)
+        || (r.props.num("FastLit") == 0 && r.props.num("FullLit") == 0)
+        || !r.feature_set.eq_ignore_ascii_case("vfx/materials/Diablo_Uber.pkma")
     {
-        return None;
+        return;
     }
-    valid_normal_path(renderer.props.path("Lit.NormalMap"), load)
+    r.normal_map = valid_normal_path(r.props.path("Lit.NormalMap"), load);
+    // Mode zero needs the current camera basis for the normal and tangent.
+    if atlas && r.normal_map.is_some() {
+        r.convert.screen_aligned = true;
+    }
 }
 
 fn valid_normal_path(
@@ -1118,12 +1136,12 @@ fn valid_normal_path(
 /// Convert the source transparency enum to the material selector.
 fn source_transparency_mode(p: &RendererProperties) -> u32 {
     fn selector(value: u32, unknown: u32) -> u32 {
-        use d2r_particles::pvm::bind::ids::BasicRendererProperties::ETransparentType::*;
+        use d2r_particles::pvm::bind::ids::BasicRendererProperties::ETransparentType;
         match value {
-            Additive => 1,
-            AdditiveNoAlpha => 0,
-            AlphaBlend => 3,
-            PremultipliedAlpha => 2,
+            ETransparentType::Additive => 1,
+            ETransparentType::AdditiveNoAlpha => 0,
+            ETransparentType::AlphaBlend => 3,
+            ETransparentType::PremultipliedAlpha => 2,
             _ => unknown,
         }
     }
@@ -1190,6 +1208,7 @@ struct Renderer {
     feature_set: String,
     class: u32,
     textures: [String; 10],
+    normal_map: Option<String>,
     convert: ConversionConfig,
     /// The Default-mesh adapter binding (`PackOptions::default_mesh_adapter`).
     dmesh: Option<(crate::map_particles::default_mesh::Bound, [(Vec<u8>, Selected); 2])>,
@@ -1689,8 +1708,11 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
                 // standard_mesh_material.py material words and mode.
                 (ps, physical, source_mode) = (b.words, b.physical, Some(b.mode));
             }
-            renderers.push(Renderer { withheld, omitted, default_pair, ribbon, layer: li, renderer: ri, props, geometry, quad, additive, atlas, shaders, ps, physical, source_mode, selector, feature_set, class, textures, convert, dmesh, water_tint });
+            renderers.push(Renderer { withheld, omitted, default_pair, ribbon, layer: li, renderer: ri, props, geometry, quad, additive, atlas, shaders, ps, physical, source_mode, selector, feature_set, class, textures, convert, dmesh, water_tint, normal_map: None });
         }
+    }
+    for r in &mut renderers {
+        resolve_uber_normal(r, spec, opt, |path| d2r_assets::texture::read_texture(&s.game(path).ok()?).ok());
     }
     // ---- capture simulation: every live particle of every packaged renderer, frame by frame.
     let _lod = d2r_particles::pvm::lod::fixed_scope();
@@ -1836,7 +1858,6 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
     let mut omitted = Vec::new();
     let frames = spec.frames;
     for (r, slot) in renderers.iter().zip(&slots) {
-        let normal_map = std::cell::OnceCell::new();
         let lit_mesh = r.dmesh.as_ref().is_some_and(|(b, _)| b.ps.contains_key("POPCORN_LIGHTING"));
         let tangents = if lit_mesh {
             let mesh = r.props.path("General.Mesh");
@@ -1965,13 +1986,11 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
                     sp.extend_from_slice(&w.to_le_bytes());
                 }
                 out.put(&format!("{folder}/samplers.d12"), sp)?;
-                let lit = spec.lit && (r.props.num("FastLit") != 0 || r.props.num("FullLit") != 0);
+                let lit = r.normal_map.is_some() || (spec.lit && (r.props.num("FastLit") != 0 || r.props.num("FullLit") != 0));
                 let capsule = r.quad && r.convert.axis_camera && r.convert.mode == 4;
                 let plain_billboard = r.quad && r.atlas.is_none() && r.ribbon.is_none();
                 let lit_plain_billboard = lit && plain_billboard && !capsule;
-                let normal = normal_map.get_or_init(|| uber_normal_map(r, lit, capsule, |path| {
-                    d2r_assets::texture::read_texture(&s.game(path).ok()?).ok()
-                }));
+                let normal = &r.normal_map;
                 let lighting = if normal.is_some() { "2" } else { "1" };
                 let meditation_fog = (r.layer, r.renderer) == (4, 0)
                     && spec.source.eq_ignore_ascii_case(crate::classfx::paladin_aura::MEDITATION)
@@ -2714,14 +2733,14 @@ mod props_tests {
 mod packkey_tests {
     /// With none of the switches set, the pvm and off-switch tokens are empty and the shared pack
     /// tokens are exactly the default-ON pack revisions (paladin packrev; lit-mesh-maggot,
-    /// omit-liq, nat-mips, omit-stencil, omit-liqrib, dmesh-color0), so the cast entry and the Bestiary package keys of the default configuration are
-    /// unchanged. The default configuration is decided by the readers' own decision functions with every variable
+    /// omit-liq, nat-mips, omit-stencil, omit-liqrib, dmesh-color0) and the shared format version.
+    /// The default configuration is decided by the readers' own decision functions with every variable
     /// unset, so the process environment (a set switch, a cleared `D2R_*`) does not change the verdict. Each switch
     /// set to its non-default value changes exactly its own token.
     #[test]
     fn pack_switch_tokens_are_empty_by_default() {
         use super::PackSwitches as S;
-        const DEFAULT_REV: &str = " turb-native soft-ribbon lit-mesh-maggot omit-liq nat-mips omit-stencil omit-liqrib dmesh-color0 render-host-v1";
+        const DEFAULT_REV: &str = " turb-native soft-ribbon lit-mesh-maggot omit-liq nat-mips omit-stencil omit-liqrib dmesh-color0 render-host-v1 uber-normal-v1";
         let d = S::defaults();
         assert_eq!(d.pvm_params(), "");
         assert_eq!(d.flight_tag(), "");
@@ -2746,7 +2765,7 @@ mod packkey_tests {
         for (name, value, rest, pvm) in cases {
             // pvm tokens sit between the off-switch tokens and the pack revision tokens.
             let want = if pvm.is_empty() { rest.to_string() } else { format!("{pvm}{rest}") };
-            assert_eq!(set(name, value), format!("{want} render-host-v1"), "{name}={value}");
+            assert_eq!(set(name, value), format!("{want} render-host-v1 uber-normal-v1"), "{name}={value}");
         }
         // The cast entry names the tokens of the switches in effect and no pvm token the process did not switch on.
         let live = S::from_env();

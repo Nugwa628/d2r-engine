@@ -139,7 +139,8 @@ impl Uber {
         };
         Ok([one(fam[0])?, one(fam[1])?])
     }
-    /// soft / package feature decode: the symbols of each selected index, later families overwriting.
+    /// Decode mixed-radix features. Pixel lighting is authoritative even when
+    /// the selections arrive in reverse order. A lone vertex stage still works.
     pub fn decode(&self, selected: &[Selected]) -> Result<Features> {
         let mut out = Features::new();
         for s in selected {
@@ -147,7 +148,10 @@ impl Uber {
             let mut idx = s.index;
             for sym in r.symbols() {
                 let n = sym.values.len().max(1) as u32;
-                out.insert(sym.name.clone(), sym.values.get((idx % n) as usize).cloned().unwrap_or_default());
+                let vertex_lighting = sym.name == "POPCORN_LIGHTING" && s.family == BILLBOARD[0];
+                if !vertex_lighting || !out.contains_key(&sym.name) {
+                    out.insert(sym.name.clone(), sym.values.get((idx % n) as usize).cloned().unwrap_or_default());
+                }
                 idx /= n;
             }
         }
@@ -192,6 +196,8 @@ mod tests {
             assert_eq!(plain[0].0, normal[0].0);
             assert_ne!(plain[1].1.sha256, normal[1].1.sha256);
             let decoded = uber.decode(&[normal[0].1.clone(), normal[1].1.clone()]).unwrap();
+            let reversed = uber.decode(&[normal[1].1.clone(), normal[0].1.clone()]).unwrap();
+            assert_eq!(reversed["POPCORN_LIGHTING"], "2");
             assert_eq!(decoded["POPCORN_LIGHTING"], "2");
             assert_eq!(decoded["SOFT_PARTICLES"], "1");
             assert_eq!(uber.select(&decoded, billboard).unwrap(), normal);

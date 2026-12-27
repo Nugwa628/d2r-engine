@@ -1106,7 +1106,7 @@ pub fn missile_pack_options(spec: &crate::prepared::packaging::EffectSpec, p: &M
         || (!omit_standard_mesh
             && is_smithhole_program(&spec.source)
             && std::env::var("D2R_STANDARD_MESH_ALBEDO").map_or(true, |v| v.trim() != "0"));
-    crate::prepared::packaging::PackOptions { host: Some(host), omit_standard_mesh, omit_liquid, default_billboard_mode2, default_billboard_mode0, cinematic_fastlit_billboards, decal_receiver, standard_mesh_albedo, ..opt }
+    crate::prepared::packaging::PackOptions { host: Some(host), normal_mapped_atlas: true, omit_standard_mesh, omit_liquid, default_billboard_mode2, default_billboard_mode0, cinematic_fastlit_billboards, decal_receiver, standard_mesh_albedo, ..opt }
 }
 
 fn is_smithhole_program(source: &str) -> bool {
@@ -7126,10 +7126,10 @@ mod tests {
                 renderers: vec![Renderer {
                     class: 0,
                     inputs: vec![
-                        RendererInput { semantic: 0, storage: 0, name: String::new() },
-                        RendererInput { semantic: 100, storage: 1, name: "Light.Color".into() },
-                        RendererInput { semantic: 101, storage: 2, name: "Light.Power".into() },
-                        RendererInput { semantic: 102, storage: 3, name: "LightAttenuation.Range".into() },
+                        RendererInput { semantic: 0, storage: 0, name: String::new(), additional_field_type: None },
+                        RendererInput { semantic: 100, storage: 1, name: "Light.Color".into(), additional_field_type: None },
+                        RendererInput { semantic: 101, storage: 2, name: "Light.Power".into(), additional_field_type: None },
+                        RendererInput { semantic: 102, storage: 3, name: "LightAttenuation.Range".into(), additional_field_type: None },
                     ],
                     model: None,
                 }],

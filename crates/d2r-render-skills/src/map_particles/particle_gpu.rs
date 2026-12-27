@@ -4907,7 +4907,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     #[test]
     fn pass_state_tracker_deduplicates_and_invalidates_on_pipeline_or_offset_change() {
         let mut st = PassStateTracker::default();
@@ -4988,6 +4987,7 @@ mod tests {
         assert_eq!(got, vec![1, 3, 2, 0], "weighted items group by (pair, is_batch, group_id, record_id)");
     }
 
+    #[cfg(windows)]
     #[test]
     #[ignore = "DX12 hardware, installed shader packages, translator and GPU lock"]
     fn installed_uber_normal_pipelines_dx12() {
@@ -5006,7 +5006,8 @@ mod tests {
         })).unwrap();
         let info = adapter.get_info();
         assert!(matches!(info.device_type, wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu));
-        let (device, _queue) = crate::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let (device, queue) = crate::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::TEXTURE_COMPRESSION_BC,
             required_limits: adapter.limits(), ..Default::default()
         })).unwrap();
         for billboard in [true, false] {
@@ -5046,6 +5047,48 @@ mod tests {
             assert!(gpu.soft && gpu.bindings[1].iter().any(|b| b.class == RegisterClass::ShaderResource && b.register == 20));
             eprintln!("{}: {} {} + {} {} ready", info.name, v.family, v.index, p.family, p.index);
         }
+
+        // An actual cast also exercises per-layer admission, camera basis,
+        // native texture upload and the reflected material sampler.
+        use crate::classfx::warlock_fire::{BLOOD_BOIL, skill};
+        use crate::prepared::packaging::{PackOptions, direct::{DirectSession, bind_direct_effect}};
+        use crate::map_particles::cast::{missile_pack_options, missile_pack_spec};
+        let plan = skill(BLOOD_BOIL).unwrap().plan(&|p| game.read(p).map_err(|e| e.to_string())).unwrap();
+        let spec = missile_pack_spec(&plan);
+        let mut opt = missile_pack_options(&spec, &plan, PackOptions {
+            soft_all_records: true, painted_meshes: true, axial_quads: true,
+            default_mesh_adapter: true, omit_liquid: true, liquid_receiver: true,
+            ..Default::default()
+        });
+        let session = DirectSession::new(game.mirror()).unwrap();
+        let effect = bind_direct_effect(&session, &spec, &opt).unwrap();
+        opt.normal_mapped_atlas = false;
+        let old = bind_direct_effect(&session, &spec, &opt).unwrap();
+        assert_eq!(effect.records.len(), old.records.len());
+        let mut mapped = Vec::new();
+        let mut shared = SharedResources::default();
+        for (i, rec) in effect.records.iter().enumerate() {
+            let tpl = &effect.direct_pvm.as_ref().unwrap().templates[i];
+            let layer = tpl.convert.layer;
+            if !matches!(layer, 16 | 18) {
+                assert_eq!(rec.vs, old.records[i].vs);
+                assert_eq!(rec.ps, old.records[i].ps);
+                assert_eq!(effect.textures[i], old.textures[i]);
+                continue;
+            }
+            assert!(tpl.convert.screen_aligned && rec.billboard());
+            assert!(effect.textures[i][10].ends_with("t_fx_fluid_blood_tile_n.texture"));
+            assert_ne!(rec.ps.2, old.records[i].ps.2);
+            let pair = late_pair(rec, translate_pair(Path::new("."), rec, i, None)).unwrap();
+            assert!(pair.lit);
+            let mut timings = GpuTimings::default();
+            let gpu = pair_gpu(&device, &pair, wgpu::CompareFunction::GreaterEqual, &mut timings).unwrap();
+            assert!(gpu.bindings[1].iter().any(|b| b.class == RegisterClass::ShaderResource && b.register == 20));
+            let _record = record_gpu(&device, &queue, &effect, i, 0, &gpu.bindings, true, &mut shared, &mut AheadImages::default(), &mut timings).unwrap();
+            mapped.push(layer);
+        }
+        assert_eq!(mapped, [16, 18]);
+        eprintln!("Blood Boil layers {mapped:?} bound on DX12, {} records checked", effect.records.len());
     }
 
     /// Every vs_popcorn_mesh_v VERTEX_DISPLACEMENT variant the Default Mesh adapter selects (COLORS and
