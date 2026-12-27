@@ -811,6 +811,31 @@ pub struct DirectTemplate {
     pub vertex_count: usize,
 }
 
+impl DirectTemplate {
+    /// t20 is an optional additional image with its original material view.
+    fn texture_mode(&self, slot: usize) -> DirectTexMode {
+        if slot == 10 { DirectTexMode::NativeSourceView } else { self.tex_modes[slot] }
+    }
+}
+
+fn uber_normal_path(bytes: &[u8]) -> Result<&str> {
+    let path = std::str::from_utf8(bytes.strip_prefix(b"D2NRM001").ok_or_else(|| bad("normal map version"))?).map_err(bad)?;
+    need(path.starts_with("textures/") && path.ends_with(".texture")
+        && path.split('/').all(|c| !matches!(c, "" | "." | "..") && !c.contains([':', '\\', '\0'])),
+        "invalid normal map path")?;
+    Ok(path)
+}
+
+#[cfg(test)]
+#[test]
+fn normal_sidecar_requires_versioned_relative_texture() {
+    assert_eq!(uber_normal_path(b"D2NRM001textures/spell/normal.texture").unwrap(), "textures/spell/normal.texture");
+    for invalid in ["", "D2NRM002textures/a.texture", "D2NRM001textures/../a.texture",
+        "D2NRM001textures/..\\a.texture", "D2NRM001textures/a.png"] {
+        assert!(uber_normal_path(invalid.as_bytes()).is_err());
+    }
+}
+
 /// loadperf direct PVM: immutable in-memory program and per-renderer template list built directly from
 /// `.particles` without a 600-frame `.pack` bake.
 pub struct DirectEffect {
@@ -1014,6 +1039,9 @@ impl ParticleEffect {
                 paths.push(if p.is_absolute() { p } else { repo.join(p) });
             }
             need(o == tb.len(), "texture list trailing data")?;
+            if let Some(normal) = rec.files.get("uber-normal.d12") {
+                paths.push(repo.join(uber_normal_path(normal)?));
+            }
             // A node record's quad in the original vertex order with the original triangles.
             let index = enchant::node_geometry(&rec, &mut vertex);
             geometry.push((Arc::<[u8]>::from(vertex), index.map_or_else(|| Arc::<[u8]>::from(mesh.indices32.bytes()), Arc::<[u8]>::from)));

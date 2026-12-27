@@ -708,7 +708,7 @@ fn bind_direct_program(
     let mut omitted_decal = false;
     let mut omitted_light = false;
     for li in 0..program.layers.len() {
-        for Source { ri, rid: _, class, feature_set, props } in renderer_props(&program, li)? {
+        for CLayerCompileCacheRenderer { ri, rid: _, class, feature_set, props } in renderer_props(&program, li)? {
             if opt.decal_receiver && feature_set.eq_ignore_ascii_case("vfx/materials/Diablo_Decal.pkma") {
                 omitted_decal = true;
                 continue;
@@ -1179,6 +1179,10 @@ fn bind_direct_program(
             let capsule = r.quad && r.convert.axis_camera && r.convert.mode == 4;
             let plain_billboard = r.quad && r.atlas.is_none() && r.ribbon.is_none();
             let lit_plain_billboard = lit && plain_billboard && !capsule;
+            let normal = uber_normal_map(r, lit, capsule, |path| {
+                d2r_assets::texture::read_texture(&s.game(path).ok()?).ok()
+            });
+            let lighting = if normal.is_some() { "2" } else { "1" };
             let meditation_fog = (r.layer, r.renderer) == (4, 0)
                 && spec.source.eq_ignore_ascii_case(crate::classfx::paladin_aura::MEDITATION)
                 && r.convert.mode == 0
@@ -1236,7 +1240,7 @@ fn bind_direct_program(
                     } else {
                         need(f.len() == 2 && f.contains_key("POPCORN_BLEND") && f.contains_key("POPCORN_BLEND_MASK"), "Knight fire lit billboard feature set")?;
                     }
-                    f.insert("POPCORN_LIGHTING".into(), "1".into());
+                    f.insert("POPCORN_LIGHTING".into(), lighting.into());
                 }
                 let uber = s.uber()?;
                 let soft_bb = opt.soft_billboards && spec.soft_ps && !lit_plain_billboard && r.props.num("SoftParticles") != 0;
@@ -1343,7 +1347,7 @@ fn bind_direct_program(
                 if !lit_plain_billboard {
                     let uber = s.uber()?;
                     let mut f = uber.decode(&shaders.iter().map(|x| x.1.clone()).collect::<Vec<_>>())?;
-                    f.insert("POPCORN_LIGHTING".into(), "1".into());
+                    f.insert("POPCORN_LIGHTING".into(), lighting.into());
                     let sel = uber.select(&f, r.atlas.is_some())?;
                     shaders[0] = sel[0].clone();
                     ps_blob = sel[1].0.clone();
@@ -1453,7 +1457,10 @@ fn bind_direct_program(
                 Some(ix) => Arc::<[u8]>::from(ix),
                 None => Arc::<[u8]>::from(indices_u32_le(&g.indices)),
             };
-            let tex_paths: Vec<PathBuf> = tex.iter().map(PathBuf::from).collect();
+            let mut tex_paths: Vec<PathBuf> = tex.iter().map(PathBuf::from).collect();
+            if let Some(path) = normal {
+                tex_paths.push(PathBuf::from(path));
+            }
 
             let mut convert = r.convert.clone();
             convert.particle = 0;
@@ -1654,6 +1661,19 @@ mod tests {
             out.extend_from_slice(bytes);
         }
         out
+    }
+
+    #[test]
+    fn uber_normal_requires_loaded_alpha_and_green() {
+        let path = "data/hd/vfx/textures/test.texture".to_string();
+        assert_eq!(valid_normal_path(String::new(), |_| unreachable!()), None);
+        assert_eq!(valid_normal_path(WHITE.into(), |_| unreachable!()), None);
+        assert_eq!(valid_normal_path(path.clone(), |_| None), None);
+        for (tag, len, ok) in [(61, 16, true), (62, 16, true), (65, 16, false), (61, 3, false)] {
+            let bytes = synthetic_texture(tag, 4, 4, &[(4, 4, vec![0; len])]);
+            let resolved = valid_normal_path(path.clone(), |_| d2r_assets::texture::read_texture(&bytes).ok());
+            assert_eq!(resolved.is_some(), ok, "tag {tag}, length {len}");
+        }
     }
 
     #[test]

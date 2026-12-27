@@ -161,7 +161,7 @@ pub fn shader_caller(source: &SourceShader) -> Result<CallerContract> {
                 need(row["kind"] == serde_json::json!({"buffer":"raw"}) && row["count"] == 1, "actual raw t4 declaration retained even without RDEF")?;
                 (RegisterClass::ShaderResource, 32 + r, K::RawBuffer { view: BufferView { source_first_element: 0, source_num_elements: 128, source_stride_bytes: 4, source_resource_bytes: 512 } })
             }
-            Some("shader_resource") if (!vertex && ((10..20).contains(&r) || r == 38)) || (vertex && r == 18) || (displacement_t13 && r == 13) => (RegisterClass::ShaderResource, if r == 38 { 76 } else { 32 + r }, K::Texture { dimension: "d2".into(), arrayed: false, multisampled: false, sample: "float".into() }),
+            Some("shader_resource") if (!vertex && ((10..20).contains(&r) || (lit && r == 20) || r == 38)) || (vertex && r == 18) || (displacement_t13 && r == 13) => (RegisterClass::ShaderResource, if r == 38 { 76 } else { 32 + r }, K::Texture { dimension: "d2".into(), arrayed: false, multisampled: false, sample: "float".into() }),
             Some("sampler") if (!vertex && [0, 1, 3, 5, 6, 7, 8, 9, 10].contains(&r)) || (vertex && r == 0) => (RegisterClass::Sampler, 64 + r, K::Sampler { comparison: false }),
             _ => return Err(bad(format!("unsupported actual source binding stage={:?} class={} register={r}", source.identity().stage, d["class"]))),
         };
@@ -686,7 +686,7 @@ fn read_bcn_parallel(catalogue: &Catalogue) -> AheadBcn {
             let Some(tpl) = direct.templates.get(r) else { continue };
             for (slot, p) in paths.iter().enumerate() {
                 let rel = p.to_string_lossy().replace('\\', "/");
-                let mode = tpl.tex_modes[slot];
+                let mode = tpl.texture_mode(slot);
                 let tag = direct_tex_mode_tag(mode);
                 let dedup_id = direct_bcn_identity(&rel);
                 if !live_keys.is_empty() && live_keys.contains(&format!("casc-bcn:{tag}:{dedup_id}")) {
@@ -1630,6 +1630,10 @@ fn stored_image(device: &wgpu::Device, queue: &wgpu::Queue, rec: &ParticleRecord
 }
 
 fn material_texture_slot(rec: &ParticleRecord, stage: usize, register: u32) -> Result<usize> {
+    if stage == 1 && register == 20 {
+        need(rec.files.contains_key("source-lit.d12"), "t20 requires a lit particle material")?;
+        return Ok(10);
+    }
     need((10..20).contains(&register), "original particle texture table; absent soft t38 not invented")?;
     if stage == 0 && register == 13 {
         need(displacement_t13_vs(&rec.vs.2) && rec.files.contains_key("vertex-displacement.d12"), "vertex t13 requires the original VertexDisplacement record")?;
@@ -1803,9 +1807,10 @@ fn record_gpu(device: &wgpu::Device, queue: &wgpu::Queue, effect: &ParticleEffec
                     RegisterClass::ShaderResource if matches!(b.resource, K::Texture { .. }) && b.register != 38 && !(lit && b.register >= 34) => {
                         let slot = material_texture_slot(rec, stage, b.register)?;
                         // The accepted orb's stored levels and source view (default_mesh).
-                        let path = &effect.textures[r][slot];
+                        let path = effect.textures[r].get(slot)
+                            .ok_or_else(|| bad(format!("missing particle texture t{}", b.register)))?;
                         let image = if let Some(direct) = &effect.direct_pvm {
-                            let mode = direct.templates.get(r).map_or(super::DirectTexMode::ParticleUnorm1024, |t| t.tex_modes[slot]);
+                            let mode = direct.templates.get(r).map_or(super::DirectTexMode::ParticleUnorm1024, |t| t.texture_mode(slot));
                             direct_bcn_image(device, queue, &direct.legacy, path, mode, shared, laps)?
                         } else if path.extension().is_some_and(|ext| ext == "texture") {
                             native_material_image(device, queue, path, shared)?

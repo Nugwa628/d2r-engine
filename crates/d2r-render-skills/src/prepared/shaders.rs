@@ -52,6 +52,14 @@ impl Resource {
             Self::Packed(r) => r.dxbc(key),
         }
     }
+    /// Whether the permutation's binding metadata marks shader resource `srv` and sampler `sampler` as used.
+    fn uses_srv_and_sampler(&self, key: u32, srv: u32, sampler: u32) -> Result<bool> {
+        let uses = |s: d2r_assets::shader_container::pmDxShaderCode<'_>| s.uses_srv(srv) && s.uses_sampler(sampler);
+        match self {
+            Self::Raw(r) => r.shader_code(key).map(uses),
+            Self::Packed(r) => r.with_shader_code(key, uses),
+        }
+    }
 }
 
 /// Shader resources by family (`data/hd/shaders/<family>.bin`), loaded and parsed once per session.
@@ -120,8 +128,11 @@ impl Uber {
         let fam = if billboard { BILLBOARD } else { MESH };
         let one = |family: &str| -> Result<(Vec<u8>, Selected)> {
             let r = self.resource(family)?;
-            let req: Vec<(&str, &str)> = r.symbols().iter().map(|s| (s.name.as_str(), features.get(&s.name).map_or("0", |v| v.as_str()))).collect();
+            let req: Vec<(&str, &str)> = r.symbols().iter().map(|s| (s.name.as_str(), stage_value(features, &s.name, family == fam[0]))).collect();
             let key = r.key(&req)?;
+            if family == fam[1] && features.get("POPCORN_LIGHTING").is_some_and(|v| v == "2") && !r.uses_srv_and_sampler(key, 20, 0)? {
+                return Err(Error(format!("{family} key {key} lacks the normal map binding")));
+            }
             let b = r.dxbc(key)?;
             let sha = d2r_assets::prepared::sha256_hex(&b);
             Ok((b, Selected { family: family.into(), index: key, sha256: sha }))
@@ -141,5 +152,50 @@ impl Uber {
             }
         }
         Ok(out)
+    }
+}
+
+/// The PS lighting value is authoritative on decode. A normal-mapped billboard
+/// uses the same lit VS as a plain lit billboard. Mesh VS has no lighting key.
+fn stage_value<'a>(features: &'a Features, name: &str, vertex: bool) -> &'a str {
+    let value = features.get(name).map_or("0", String::as_str);
+    if vertex && name == "POPCORN_LIGHTING" && value == "2" { "1" } else { value }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lighting_only_projects_level_two_for_the_vertex_stage() {
+        let mut f = Features::new();
+        for (ps, vs) in [("0", "0"), ("1", "1"), ("2", "1"), ("3", "3")] {
+            f.insert("POPCORN_LIGHTING".into(), ps.into());
+            assert_eq!(stage_value(&f, "POPCORN_LIGHTING", true), vs);
+            assert_eq!(stage_value(&f, "POPCORN_LIGHTING", false), ps);
+            f.insert("UV_MODE".into(), ps.into());
+            assert_eq!(stage_value(&f, "UV_MODE", true), ps);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires installed game files"]
+    fn installed_normal_mapped_uber_round_trip() {
+        let game = d2r_assets::gamefiles::init_from_env().unwrap().unwrap();
+        let uber = Uber::new(&|path| Ok(Arc::from(game.read(path)?))).unwrap();
+        let packed = uber.packed().unwrap();
+        for billboard in [true, false] {
+            let mut f = Features::from([("POPCORN_LIGHTING".into(), "1".into()), ("SOFT_PARTICLES".into(), "1".into())]);
+            let plain = uber.select(&f, billboard).unwrap();
+            f.insert("POPCORN_LIGHTING".into(), "2".into());
+            let normal = uber.select(&f, billboard).unwrap();
+            assert_eq!(plain[0].0, normal[0].0);
+            assert_ne!(plain[1].1.sha256, normal[1].1.sha256);
+            let decoded = uber.decode(&[normal[0].1.clone(), normal[1].1.clone()]).unwrap();
+            assert_eq!(decoded["POPCORN_LIGHTING"], "2");
+            assert_eq!(decoded["SOFT_PARTICLES"], "1");
+            assert_eq!(uber.select(&decoded, billboard).unwrap(), normal);
+            assert_eq!(packed.select(&decoded, billboard).unwrap(), normal, "packed resources select the same normal-mapped pair");
+        }
     }
 }

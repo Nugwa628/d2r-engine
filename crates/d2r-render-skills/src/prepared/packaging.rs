@@ -95,7 +95,7 @@ pub struct EffectSpec {
     pub soft_ps: bool,
     /// sidecar.py: `screen-aligned.d12` also for atlas quads in mode 0 (HOST packaging adaptation).
     pub atlas_screen_aligned: bool,
-    /// lighting_enabled.py + litside_c.py: original POPCORN_LIGHTING=1 VS and PS for FastLit/FullLit renderers and
+    /// lighting_enabled.py + litside_c.py: original lit VS and PS for FastLit/FullLit renderers and
     /// their `source-lit.d12` material words.
     pub lit: bool,
     /// package.py: quad records of `General.BillboardingMode` 4 (original capsule billboards, six-vertex
@@ -460,13 +460,13 @@ pub fn default_soft_pair(source: &str, on: bool) -> bool {
 }
 /// ancients-bloom 1212: the omission of the unported Default_Billboard renderer `props` of `feature_set` in `source`
 /// under the process switches; `pair_mode0` = [`PackOptions::default_billboard_mode0`] of the pack.
-fn omits_default_billboard(feature_set: &str, source: &str, props: &Props, pair_mode0: bool) -> bool {
+fn omits_default_billboard(feature_set: &str, source: &str, props: &RendererProperties, pair_mode0: bool) -> bool {
     omits_default_billboard_from(feature_set, source, props, omit_depetrify_glow_on(), pair_mode0 && default_soft_glow_on())
 }
 /// The decision of [`omits_default_billboard`]: the depetrify Glow is omitted when `omit` is on and the soft
 /// default pair does not take it (`soft_pair` off: switch off or a pack without the mode-0 default pair; or a renderer
 /// outside the soft orb set), so the Glow never falls back to the white Uber square.
-fn omits_default_billboard_from(feature_set: &str, source: &str, props: &Props, omit: bool, soft_pair: bool) -> bool {
+fn omits_default_billboard_from(feature_set: &str, source: &str, props: &RendererProperties, omit: bool, soft_pair: bool) -> bool {
     if !omits_unported_default_billboard(feature_set, source, omit) {
         return false;
     }
@@ -808,6 +808,9 @@ pub fn job_sig(spec: &EffectSpec, opt: &PackOptions) -> Option<String> {
         h.update(val.as_bytes());
         h.update(b"\n");
     };
+    if *lit {
+        field("uber_normal_binding", "1");
+    }
     field("key", key);
     field("source", &source.to_ascii_lowercase());
     field("frames", &frames.to_string());
@@ -1061,11 +1064,11 @@ impl<'i, 'a> Session<'i, 'a> {
 }
 
 /// Numeric/string view of one source renderer (owned_builder `props` / `num` / `path`).
-struct Props {
+struct RendererProperties {
     numeric: BTreeMap<String, Vec<u32>>,
     strings: BTreeMap<String, String>,
 }
-impl Props {
+impl RendererProperties {
     /// `num(name, default)`: present -> first numeric word (0 when the payload is omitted); absent -> default.
     fn num_or(&self, name: &str, default: u32) -> u32 {
         self.numeric.get(name).map_or(default, |w| w.first().copied().unwrap_or(0))
@@ -1083,8 +1086,37 @@ impl Props {
 fn source_bool(w: u32) -> u32 {
     (w & 0xff != 0) as u32
 }
-/// tools/particle_material.py `source_transparency_mode`.
-fn source_transparency_mode(p: &Props) -> u32 {
+/// Only a loaded image carrying both alpha and green can supply the
+/// Uber normal. BC5 lacks the alpha used by this shader.
+fn uber_normal_map(
+    renderer: &Renderer, lit: bool, capsule: bool, load: impl FnOnce(&str) -> Option<d2r_assets::texture::Texture>,
+) -> Option<String> {
+    if !lit || capsule || renderer.default_pair || renderer.dmesh.is_some() || renderer.ribbon.is_some()
+        || !renderer.feature_set.eq_ignore_ascii_case("vfx/materials/Diablo_Uber.pkma")
+    {
+        return None;
+    }
+    valid_normal_path(renderer.props.path("Lit.NormalMap"), load)
+}
+
+fn valid_normal_path(
+    path: String, load: impl FnOnce(&str) -> Option<d2r_assets::texture::Texture>,
+) -> Option<String> {
+    use d2r_assets::texture::SourceViewFormat;
+    if path.is_empty() || !path.ends_with(".texture") || path == WHITE {
+        return None;
+    }
+    let image = load(&path)?;
+    match image.source_view_format().ok()? {
+        SourceViewFormat::Rgba8Unorm => Some(path),
+        SourceViewFormat::Bc3RgbaUnorm | SourceViewFormat::Bc3RgbaUnormSrgb
+            if image.width % 4 == 0 && image.height % 4 == 0 => Some(path),
+        _ => None,
+    }
+}
+
+/// Convert the source transparency enum to the material selector.
+fn source_transparency_mode(p: &RendererProperties) -> u32 {
     const MODES: [u32; 4] = [1, 0, 3, 2];
     if source_bool(p.num("Transparency")) != 0 {
         let v = p.num("Transparency.Type");
@@ -1113,7 +1145,7 @@ fn material_alpha_selector(feature_set: &str, kind: u32) -> Option<u32> {
     None
 }
 /// tools/particle_sampler.py `source_addresses` (num with the listed defaults).
-fn source_addresses(p: &Props) -> [u32; 8] {
+fn source_addresses(p: &RendererProperties) -> [u32; 8] {
     const PROPS: [(&str, u32); 6] = [("Blend.BaseSample", 1), ("Blend.BlendSample", 1), ("BlendMask.Sample", 1), ("AlphaMask.Sample", 1), ("AlphaRemap.Sample", 0), ("GradientRemap.Sample", 0)];
     let mut a = [1, 0, 0, 0, 0, 0, 0, 3];
     for (i, (n, d)) in PROPS.iter().enumerate() {
@@ -1136,7 +1168,7 @@ struct Renderer {
     ribbon: Option<u32>,
     layer: usize,
     renderer: u64,
-    props: Props,
+    props: RendererProperties,
     geometry: Vec<mesh::Part>,
     quad: bool,
     additive: bool,
@@ -1208,19 +1240,19 @@ struct Slot {
     enabled: bool,
 }
 
-/// One source renderer of a layer (owned_builder `renderer`, `props`).
-struct Source {
+/// Projection of CLayerCompileCacheRenderer with its index and object ID.
+struct CLayerCompileCacheRenderer {
     ri: u64,
     rid: u32,
     class: u32,
     feature_set: String,
-    props: Props,
+    props: RendererProperties,
 }
-fn is_light_only_renderer(props: &Props) -> bool {
+fn is_light_only_renderer(props: &RendererProperties) -> bool {
     props.num("GeometryLight") != 0 && props.num("Decal") & 0xff == 0
 }
 
-fn renderer_props(program: &EffectProgram, li: usize) -> Result<Vec<Source>> {
+fn renderer_props(program: &EffectProgram, li: usize) -> Result<Vec<CLayerCompileCacheRenderer>> {
     let model = program.model();
     let uid = &program.layers[li].source_uid;
     let Some(cache) = model.objects.iter().find(|o| o.uid_is(uid)) else { return Err(bad("layer cache object")) };
@@ -1239,7 +1271,7 @@ fn renderer_props(program: &EffectProgram, li: usize) -> Result<Vec<Source>> {
             }
         }
         let class = rr.bytes("RendererClass").get(..4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
-        out.push(Source { ri: ri as u64, rid, class, feature_set: rr.string("FeatureSetPath").to_owned(), props: Props { numeric, strings } });
+        out.push(CLayerCompileCacheRenderer { ri: ri as u64, rid, class, feature_set: rr.string("FeatureSetPath").to_owned(), props: RendererProperties { numeric, strings } });
     }
     Ok(out)
 }
@@ -1250,7 +1282,7 @@ pub fn pack(s: &Session, spec: &EffectSpec, out: &mut Outputs) -> Result<usize> 
 }
 
 /// The restore_birth property assertions of a Default_Billboard mode-2 renderer.
-fn default_pair_props(p: &Props) -> Result<()> {
+fn default_pair_props(p: &RendererProperties) -> Result<()> {
     let on = |k: &str| p.numeric.get(k).is_some_and(|w| w.first().copied().unwrap_or(0) != 0);
     need(on("Diffuse") && on("MonsterFade"), "Default_Billboard mode 2: Diffuse and MonsterFade required (restore_birth)")?;
     for k in ["Lit", "LegacyLit", "SoftParticles", "Atlas", "AlphaRemap", "Emissive", "TransformUVs"] {
@@ -1265,7 +1297,7 @@ pub const DEFAULT_PAIR0: &str = "default-pair-mode0-v1";
 /// shrinepair: the orb Default set of a mode-0 Default_Billboard renderer ([`PackOptions::default_billboard_mode0`]);
 /// Err names the first property outside it. ancients-bloom 1212: `soft` admits SoftParticles (the record then takes
 /// the soft PS [`DEFAULT_SOFT_PS`] and `source-soft11.d12`); only for [`default_soft_pair`] programs.
-fn default_pair0_props(p: &Props, soft: bool) -> std::result::Result<(), String> {
+fn default_pair0_props(p: &RendererProperties, soft: bool) -> std::result::Result<(), String> {
     let on = |k: &str| p.numeric.get(k).is_some_and(|w| w.first().copied().unwrap_or(0) & 0xff != 0);
     for k in ["Diffuse", "MonsterFade", "Transparent"] {
         if !on(k) {
@@ -1319,7 +1351,7 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
     let mut omitted_liquid = false;
     let mut omitted_light = false;
     for li in 0..program.layers.len() {
-        for Source { ri, rid, class, feature_set, props } in renderer_props(&program, li)? {
+        for CLayerCompileCacheRenderer { ri, rid, class, feature_set, props } in renderer_props(&program, li)? {
             if arach_spurt && feature_set == "vfx/materials/Diablo_Liquid.pkma" {
                 notes.push(format!("Omitted renderer {li}/{ri} ({feature_set}): original Arachnid liquid geometry and material receiver unavailable"));
                 omitted_liquid = true;
@@ -1926,6 +1958,10 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
                 let capsule = r.quad && r.convert.axis_camera && r.convert.mode == 4;
                 let plain_billboard = r.quad && r.atlas.is_none() && r.ribbon.is_none();
                 let lit_plain_billboard = lit && plain_billboard && !capsule;
+                let normal = uber_normal_map(r, lit, capsule, |path| {
+                    d2r_assets::texture::read_texture(&s.game(path).ok()?).ok()
+                });
+                let lighting = if normal.is_some() { "2" } else { "1" };
                 let meditation_fog = (r.layer, r.renderer) == (4, 0)
                     && spec.source.eq_ignore_ascii_case(crate::classfx::paladin_aura::MEDITATION)
                     && r.convert.mode == 0 && r.props.num("SoftParticles") != 0;
@@ -1975,7 +2011,7 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
                         } else {
                             need(f.len() == 2 && f.contains_key("POPCORN_BLEND") && f.contains_key("POPCORN_BLEND_MASK"), "Knight fire lit billboard feature set")?;
                         }
-                        f.insert("POPCORN_LIGHTING".into(), "1".into());
+                        f.insert("POPCORN_LIGHTING".into(), lighting.into());
                     }
                     // The unlit branch
                     // never inserted SOFT_PARTICLES, so billboard-source.d12 (which the reader prefers over the soft
@@ -2116,9 +2152,9 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
                 } else if lit {
                     need(!(r.quad && r.convert.mode == 1) || (arach_spurt && source_fastlit), "lit billboarding mode 1 quad: bent normals not ported (UNRESOLVED)")?;
                     if !lit_plain_billboard {
-                        // lighting_enabled.py: POPCORN_LIGHTING=1 VS and PS (from the soft selection).
+                        // Re-select from the soft pair, preserving independent VS and PS lighting.
                         let mut f = s.uber.decode(&shaders.iter().map(|x| x.1.clone()).collect::<Vec<_>>())?;
-                        f.insert("POPCORN_LIGHTING".into(), "1".into());
+                        f.insert("POPCORN_LIGHTING".into(), lighting.into());
                         let sel = s.uber.select(&f, r.atlas.is_some())?;
                         shaders[0] = sel[0].clone();
                         ps_blob = sel[1].0.clone();
@@ -2170,6 +2206,11 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
                     t.extend_from_slice(p.as_bytes());
                 }
                 out.put(&format!("{folder}/textures.d12"), t)?;
+                if let Some(path) = normal {
+                    let mut data = b"D2NRM001".to_vec();
+                    data.extend_from_slice(s.native_texture_shared(&path)?.as_bytes());
+                    out.put(&format!("{folder}/uber-normal.d12"), data)?;
+                }
                 if opt.default_mesh_adapter && crate::map_particles::default_mesh::stored_levels_program(&spec.source) {
                     // Native05 (accepted07) source view tags and stored texture levels of the
                     // accepted Energy Shield orb's records; level 0 is the packed PNG (same decoder, same 1024 cap).
