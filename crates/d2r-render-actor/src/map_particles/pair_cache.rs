@@ -1002,20 +1002,63 @@ fn join_prewarm(dir: &Path) {
     }
 }
 
-fn ensure_bundle_loaded(dir: &Path) {
-    join_prewarm(dir);
-    {
-        let g = BUNDLE.read().unwrap_or_else(|p| p.into_inner());
-        if g.as_ref().is_some_and(|s| s.dir == dir) {
-            return;
-        }
-    }
-    let state = BundleState::new(dir.to_path_buf());
-    let mut g = BUNDLE.write().unwrap_or_else(|p| p.into_inner());
-    if g.as_ref().is_some_and(|s| s.dir == dir) {
+// Keep disk I/O outside the cache lock. Only cold loads need the second lock.
+fn load_bundle_once<T>(
+    slot: &RwLock<Option<T>>, loading: &Mutex<()>, matches: impl Fn(&T) -> bool, load: impl FnOnce() -> T,
+) {
+    let present = || slot.read().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(&matches);
+    if present() {
         return;
     }
-    *g = Some(state);
+    let _loading = loading.lock().unwrap_or_else(|p| p.into_inner());
+    if present() {
+        return;
+    }
+    let state = load();
+    let previous = slot.write().unwrap_or_else(|p| p.into_inner()).replace(state);
+    drop(previous);
+}
+
+fn load_bundle_for_dir(dir: &Path) {
+    static LOADING: Mutex<()> = Mutex::new(());
+    load_bundle_once(&BUNDLE, &LOADING, |s| s.dir == dir, || BundleState::new(dir.to_path_buf()));
+}
+
+fn ensure_bundle_loaded(dir: &Path) {
+    // The prewarm job enters load_bundle_for_dir itself. Join it before taking any load lock.
+    join_prewarm(dir);
+    load_bundle_for_dir(dir);
+}
+
+#[test]
+fn concurrent_bundle_reload_after_eviction() {
+    use std::sync::Barrier;
+    const N: usize = 24;
+    let slot = RwLock::new(None);
+    let loading = Mutex::new(());
+    let calls = AtomicUsize::new(0);
+    for round in 1..=2 {
+        let ready = Barrier::new(N);
+        std::thread::scope(|s| {
+            for _ in 0..N {
+                s.spawn(|| {
+                    ready.wait();
+                    load_bundle_once(&slot, &loading, |&key| key == 17, || {
+                        calls.fetch_add(1, Relaxed);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        17
+                    });
+                    assert_eq!(*slot.read().unwrap(), Some(17));
+                });
+            }
+        });
+        assert_eq!(calls.load(Relaxed), round);
+        load_bundle_once(&slot, &loading, |&key| key == 17, || panic!("unexpected warm read"));
+        assert_eq!(slot.write().unwrap().take(), Some(17));
+    }
+    load_bundle_once(&slot, &loading, |_| false, || 17);
+    load_bundle_once(&slot, &loading, |&key| key == 19, || 19);
+    assert_eq!(*slot.read().unwrap(), Some(19));
 }
 
 /// Atomically persist any newly stored or migrated `pairs` entries into `bundle.zstb`.
@@ -1184,11 +1227,7 @@ pub fn enable(dir: PathBuf) -> (usize, u64, usize) {
                 if let Ok(h) = std::thread::Builder::new()
                     .name("pairs-prewarm".into())
                     .spawn(move || {
-                        let state = BundleState::new(d2.clone());
-                        let mut g = BUNDLE.write().unwrap_or_else(|p| p.into_inner());
-                        if g.as_ref().is_none_or(|s| s.dir != d2) {
-                            *g = Some(state);
-                        }
+                        load_bundle_for_dir(&d2);
                     })
                 {
                     *slot = Some((bg_dir, h));
