@@ -21,6 +21,7 @@
 //! rule and `ParticleSource` here; the probe process path moved to the reference-test
 //! module `particle_probe` (the product runs `native_particles`).
 use super::*;
+use d2r_particles::pvm::bind::ids::{EBaseTypeID::BaseType_Int2, EBillboardMode::*, ERendererInput::*, ERibbonMode::*};
 use serde_json::Value;
 
 pub const ACT2_GUSTS: &str = "data/hd/vfx/particles/env/ui/fx_uifrontendact2_gusts_30x30.particles";
@@ -91,7 +92,7 @@ pub fn screen_size2d_on() -> bool {
 }
 
 /// The semantic-2 `Enabled` gate of the converted rows (`D2R_PARTICLE_SEM2_ENABLED=0` off), read once.
-fn sem2_gate_on() -> bool {
+fn enabled_input_gate_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("D2R_PARTICLE_SEM2_ENABLED").is_none_or(|v| v != "0"))
 }
@@ -206,8 +207,8 @@ impl PackInputSource {
             PackInputSource::Const(k) => Some(k),
             PackInputSource::IdentitySelfId { semantic } => {
                 let id = if let Some((s, pa)) = identity {
-                    if semantic == 9 { s } else { pa }
-                } else if semantic == 9 {
+                    if semantic == Input_Ribbon_SelfID { s } else { pa }
+                } else if semantic == Input_Ribbon_SelfID {
                     self_id
                 } else {
                     parent_self_id
@@ -216,7 +217,7 @@ impl PackInputSource {
             }
             PackInputSource::IdentityOptional { semantic } => {
                 let (s, pa) = identity?;
-                let id = if semantic == 9 { s } else { pa };
+                let id = if semantic == Input_Ribbon_SelfID { s } else { pa };
                 Some([id as u32, (id >> 32) as u32, 0, 0])
             }
             PackInputSource::Unresolved => None,
@@ -252,7 +253,7 @@ pub(super) struct RecordPackPlan {
     has_any: bool,
     has_always_unresolved: bool,
     needs_source_identity: bool,
-    sem2_sources: Vec<PackInputSource>,
+    enabled_sources: Vec<PackInputSource>,
     sem: [Option<PackInputSource>; 16],
     raw_template: [u8; 256],
     bound_fields: Vec<BoundRawField>,
@@ -283,7 +284,7 @@ impl RecordPackPlan {
         let mut has_any = false;
         let mut has_always_unresolved = false;
         let mut needs_source_identity = false;
-        let mut sem2_sources: Vec<PackInputSource> = Vec::new();
+        let mut enabled_sources: Vec<PackInputSource> = Vec::new();
         let mut sem: [Option<PackInputSource>; 16] = [None; 16];
         let mut named_last: Vec<(&str, PackInputSource)> = Vec::new();
         let mut db_color: Option<PackInputSource> = None;
@@ -295,7 +296,7 @@ impl RecordPackPlan {
             }
             has_any = true;
             let slot = inp.slot.filter(|s| (*s as usize) < layer_ext_count);
-            let is_identity = inp.native_type == 26 && (inp.semantic == 9 || inp.semantic == 10);
+            let is_identity = inp.native_type == BaseType_Int2 && matches!(inp.semantic, Input_Ribbon_SelfID | Input_Ribbon_ParentID);
             let src = match (slot, inp.constant) {
                 (Some(s), _) => PackInputSource::Slot(s),
                 (None, Some(k)) => PackInputSource::Const(k),
@@ -309,8 +310,8 @@ impl RecordPackPlan {
                     PackInputSource::Unresolved
                 }
             };
-            if inp.name.is_empty() && inp.semantic == 2 {
-                sem2_sources.push(src);
+            if inp.name.is_empty() && inp.semantic == Input_Enabled {
+                enabled_sources.push(src);
             }
             if matches!(src, PackInputSource::Unresolved) {
                 continue;
@@ -396,14 +397,14 @@ impl RecordPackPlan {
             }
         }
         bound_fields.shrink_to_fit();
-        sem2_sources.shrink_to_fit();
+        enabled_sources.shrink_to_fit();
 
         Self {
             layer_ext_count,
             has_any,
             has_always_unresolved,
             needs_source_identity,
-            sem2_sources,
+            enabled_sources,
             sem,
             raw_template,
             bound_fields,
@@ -470,17 +471,17 @@ pub(super) fn pack_particle_frame(
     }
 
     let all_resolved = !plan.has_always_unresolved && (!plan.needs_source_identity || identity.is_some());
-    let sem2_off = !plan.sem2_sources.is_empty()
-        && sem2_gate_on()
+    let disabled_by_input = !plan.enabled_sources.is_empty()
+        && enabled_input_gate_on()
         && plan
-            .sem2_sources
+            .enabled_sources
             .iter()
             .any(|s| s.words_or_zero(ext, identity, self_id, parent_self_id)[0] == 0);
-    let ok = plan.has_any && all_resolved && !sem2_off;
+    let ok = plan.has_any && all_resolved && !disabled_by_input;
 
-    let size2d = if c.size2d && (c.plane5 || (c.mode == 0 && c.screen_aligned && c.screen_size2d)) {
+    let size2d = if c.size2d && (c.plane5 || (c.mode == BillboardMode_ScreenAligned && c.screen_aligned && c.screen_size2d)) {
         let size = if ok {
-            read_f4(plan.sem[7]).ok_or_else(|| bad("billboard missing source Size2D"))?
+            read_f4(plan.sem[Input_Billboard_SizeScale2 as usize]).ok_or_else(|| bad("billboard missing source Size2D"))?
         } else {
             [0.; 4]
         };
@@ -503,30 +504,30 @@ pub(super) fn pack_particle_frame(
     let mut sample = [0u8; SAMPLE];
     let mut enabled = false;
     if ok {
-        let pos = read_f4(plan.sem[0]).unwrap_or([0.; 4]);
-        let mut size = size2d.or_else(|| read_f4(plan.sem[1])).unwrap_or([1., 1., 1., 0.]);
-        let mut rotation = read_f4(plan.sem[14]).unwrap_or([0., 0., 0., 1.]);
+        let pos = read_f4(plan.sem[Input_Position as usize]).unwrap_or([0.; 4]);
+        let mut size = size2d.or_else(|| read_f4(plan.sem[Input_SizeScale as usize])).unwrap_or([1., 1., 1., 0.]);
+        let mut rotation = read_f4(plan.sem[Input_Mesh_Orientation as usize]).unwrap_or([0., 0., 0., 1.]);
         if pos.iter().chain(&size).chain(&rotation).all(|x| x.is_finite() && x.abs() < 1e5) {
             enabled = true;
             if !c.mesh {
-                let axis0 = read_f4(plan.sem[4]).map(|a| [a[0], a[1], a[2]]).unwrap_or([0., 1., 0.]);
-                let axis1 = read_f4(plan.sem[5]).map(|a| [a[0], a[1], a[2]]).unwrap_or([0.; 3]);
+                let axis0 = read_f4(plan.sem[Input_Billboard_Axis0 as usize]).map(|a| [a[0], a[1], a[2]]).unwrap_or([0., 1., 0.]);
+                let axis1 = read_f4(plan.sem[Input_Billboard_Axis1 as usize]).map(|a| [a[0], a[1], a[2]]).unwrap_or([0.; 3]);
                 let toward = bnorm([3. - pos[0], 2. - pos[1], -8. - pos[2]]);
                 let mut right = bnorm(bcross([0., 1., 0.], toward));
                 let mut up = bnorm(bcross(toward, right));
                 let sx = size[0];
                 let mut sy = if c.size2d { size[1] } else { size[0] };
                 let x = bcross(axis0, axis1);
-                if c.mode == 5 && x[0] * x[0] + x[1] * x[1] + x[2] * x[2] > 1e-8 {
+                if c.mode == BillboardMode_PlaneAligned && x[0] * x[0] + x[1] * x[1] + x[2] * x[2] > 1e-8 {
                     right = bnorm(x);
                     up = bcross(axis1, right);
                     sy *= (0.0 + up[0] * up[0] + up[1] * up[1] + up[2] * up[2]).sqrt();
                     up = bnorm(up);
-                } else if [2, 3, 4].contains(&c.mode) && axis0[0] * axis0[0] + axis0[1] * axis0[1] + axis0[2] * axis0[2] > 1e-8 {
+                } else if is_axis_aligned(c.mode) && axis0[0] * axis0[0] + axis0[1] * axis0[1] + axis0[2] * axis0[2] > 1e-8 {
                     up = bnorm(axis0);
                     right = bnorm(bcross(up, toward));
                 }
-                let a = read_f4(plan.sem[6]).map(|w| w[0]).unwrap_or(0.);
+                let a = read_f4(plan.sem[Input_Billboard_Rotation as usize]).map(|w| w[0]).unwrap_or(0.);
                 let (co, si) = (a.cos(), a.sin());
                 let (r, u) = (right, up);
                 right = std::array::from_fn(|i| co * r[i] - si * u[i]);
@@ -581,7 +582,7 @@ pub(super) fn pack_particle_frame(
 
     let mut side: BTreeMap<&'static str, SharedBytes> = BTreeMap::new();
     let angle = if c.screen_aligned || c.plane5 {
-        read_f4(plan.sem[6]).map(|w| w[0]).unwrap_or(0.)
+        read_f4(plan.sem[Input_Billboard_Rotation as usize]).map(|w| w[0]).unwrap_or(0.)
     } else {
         0.
     };
@@ -589,8 +590,8 @@ pub(super) fn pack_particle_frame(
         side.insert("screen-aligned.d12", SharedBytes::from((angle as f32).to_le_bytes()));
     }
     if c.plane5 {
-        let a = read_f4(plan.sem[4]).unwrap_or([0.; 4]);
-        let b = read_f4(plan.sem[5]).unwrap_or([0.; 4]);
+        let a = read_f4(plan.sem[Input_Billboard_Axis0 as usize]).unwrap_or([0.; 4]);
+        let b = read_f4(plan.sem[Input_Billboard_Axis1 as usize]).unwrap_or([0.; 4]);
         side.insert(
             "source-plane5.d12",
             [a[0], a[1], a[2], b[0], b[1], b[2], angle]
@@ -609,7 +610,7 @@ pub(super) fn pack_particle_frame(
         side.insert("atlas.d12", atlas_frame.iter().flat_map(|x| x.to_le_bytes()).collect());
     }
     if c.axis_camera {
-        let a = read_f4(plan.sem[4]).unwrap_or([0.; 4]);
+        let a = read_f4(plan.sem[Input_Billboard_Axis0 as usize]).unwrap_or([0.; 4]);
         side.insert("axis-camera.d12", a[..3].iter().flat_map(|x| (*x as f32).to_le_bytes()).collect());
     }
     Ok(Some(ParticleFrame { sample, side }))
@@ -634,14 +635,14 @@ fn convert_rows_fast(c: &ConversionConfig, all: &[InputRow]) -> Result<(Vec<u8>,
     let mut has_any = false;
     let mut all_resolved = true;
     // int-z23 merge: drharro Batch 23 semantic-2 `Enabled` gate (see `convert_rows_legacy`), same rule here.
-    let mut sem2_off = false;
+    let mut disabled_by_input = false;
     for i in all {
         if i.renderer != Some(c.renderer) {
             continue;
         }
         has_any = true;
-        if i.name.is_empty() && i.semantic == 2 && i.words[0] == 0 {
-            sem2_off = true;
+        if i.name.is_empty() && i.semantic == u64::from(Input_Enabled) && i.words[0] == 0 {
+            disabled_by_input = true;
         }
         if !i.resolved {
             all_resolved = false;
@@ -679,14 +680,14 @@ fn convert_rows_fast(c: &ConversionConfig, all: &[InputRow]) -> Result<(Vec<u8>,
         }
         None
     };
-    let angle = sem[6].map(|w| w[0]).unwrap_or(0.);
+    let angle = sem[Input_Billboard_Rotation as usize].map(|w| w[0]).unwrap_or(0.);
     let mut side: Vec<(&'static str, Vec<u8>)> = Vec::new();
     if c.screen_aligned {
         side.push(("screen-aligned.d12", (angle as f32).to_le_bytes().to_vec()));
     }
     if c.plane5 {
-        let a = sem[4].unwrap_or([0.; 4]);
-        let b = sem[5].unwrap_or([0.; 4]);
+        let a = sem[Input_Billboard_Axis0 as usize].unwrap_or([0.; 4]);
+        let b = sem[Input_Billboard_Axis1 as usize].unwrap_or([0.; 4]);
         side.push(("source-plane5.d12", [a[0], a[1], a[2], b[0], b[1], b[2], angle].iter().flat_map(|x| (*x as f32).to_le_bytes()).collect()));
     }
     if c.displacement {
@@ -702,11 +703,11 @@ fn convert_rows_fast(c: &ConversionConfig, all: &[InputRow]) -> Result<(Vec<u8>,
     }
     let mut atlas_frame = [0f32; 9];
     let mut sample = [0u8; SAMPLE];
-    let sem2_gate_on = sem2_gate_on();
-    let ok = has_any && all_resolved && !(sem2_gate_on && sem2_off);
-    let size2d = if c.size2d && (c.plane5 || (c.mode == 0 && c.screen_aligned && c.screen_size2d)) {
+    let enabled_input_gate_on = enabled_input_gate_on();
+    let ok = has_any && all_resolved && !(enabled_input_gate_on && disabled_by_input);
+    let size2d = if c.size2d && (c.plane5 || (c.mode == BillboardMode_ScreenAligned && c.screen_aligned && c.screen_size2d)) {
         let size = if ok {
-            sem[7].ok_or_else(|| bad("billboard missing source Size2D"))?
+            sem[Input_Billboard_SizeScale2 as usize].ok_or_else(|| bad("billboard missing source Size2D"))?
         } else {
             [0.; 4]
         };
@@ -724,9 +725,9 @@ fn convert_rows_fast(c: &ConversionConfig, all: &[InputRow]) -> Result<(Vec<u8>,
             atlas_frame[..8].copy_from_slice(&corners);
             atlas_frame[8] = id as f32;
         }
-        let pos = sem[0].unwrap_or([0.; 4]);
-        let mut size = size2d.or(sem[1]).unwrap_or([1., 1., 1., 0.]);
-        let mut rotation = sem[14].unwrap_or([0., 0., 0., 1.]);
+        let pos = sem[Input_Position as usize].unwrap_or([0.; 4]);
+        let mut size = size2d.or(sem[Input_SizeScale as usize]).unwrap_or([1., 1., 1., 0.]);
+        let mut rotation = sem[Input_Mesh_Orientation as usize].unwrap_or([0., 0., 0., 1.]);
         let mut raw = [0u8; 256];
         if c.default_mesh {
             let mut named_map = BTreeMap::<&str, [f64; 4]>::new();
@@ -766,24 +767,24 @@ fn convert_rows_fast(c: &ConversionConfig, all: &[InputRow]) -> Result<(Vec<u8>,
             sample[48..304].copy_from_slice(&raw);
             sample[304..308].copy_from_slice(&1u32.to_le_bytes());
         } else if pos.iter().chain(&size).chain(&rotation).all(|x| x.is_finite() && x.abs() < 1e5) {
-            let axis0 = sem[4].map(|a| [a[0], a[1], a[2]]).unwrap_or([0., 1., 0.]);
-            let axis1 = sem[5].map(|a| [a[0], a[1], a[2]]).unwrap_or([0.; 3]);
+            let axis0 = sem[Input_Billboard_Axis0 as usize].map(|a| [a[0], a[1], a[2]]).unwrap_or([0., 1., 0.]);
+            let axis1 = sem[Input_Billboard_Axis1 as usize].map(|a| [a[0], a[1], a[2]]).unwrap_or([0.; 3]);
             let toward = bnorm([3. - pos[0], 2. - pos[1], -8. - pos[2]]);
             let mut right = bnorm(bcross([0., 1., 0.], toward));
             let mut up = bnorm(bcross(toward, right));
             let sx = size[0];
             let mut sy = if c.size2d { size[1] } else { size[0] };
             let x = bcross(axis0, axis1);
-            if c.mode == 5 && x[0] * x[0] + x[1] * x[1] + x[2] * x[2] > 1e-8 {
+            if c.mode == BillboardMode_PlaneAligned && x[0] * x[0] + x[1] * x[1] + x[2] * x[2] > 1e-8 {
                 right = bnorm(x);
                 up = bcross(axis1, right);
                 sy *= (0.0 + up[0] * up[0] + up[1] * up[1] + up[2] * up[2]).sqrt();
                 up = bnorm(up);
-            } else if [2, 3, 4].contains(&c.mode) && axis0[0] * axis0[0] + axis0[1] * axis0[1] + axis0[2] * axis0[2] > 1e-8 {
+            } else if is_axis_aligned(c.mode) && axis0[0] * axis0[0] + axis0[1] * axis0[1] + axis0[2] * axis0[2] > 1e-8 {
                 up = bnorm(axis0);
                 right = bnorm(bcross(up, toward));
             }
-            let a = sem[6].map(|w| w[0]).unwrap_or(0.);
+            let a = sem[Input_Billboard_Rotation as usize].map(|w| w[0]).unwrap_or(0.);
             let (co, si) = (a.cos(), a.sin());
             let (r, u) = (right, up);
             right = std::array::from_fn(|i| co * r[i] - si * u[i]);
@@ -801,7 +802,7 @@ fn convert_rows_fast(c: &ConversionConfig, all: &[InputRow]) -> Result<(Vec<u8>,
         side.push(("atlas.d12", atlas_frame.iter().flat_map(|x| x.to_le_bytes()).collect()));
     }
     if c.axis_camera {
-        let a = sem[4].unwrap_or([0.; 4]);
+        let a = sem[Input_Billboard_Axis0 as usize].unwrap_or([0.; 4]);
         side.push(("axis-camera.d12", a[..3].iter().flat_map(|x| (*x as f32).to_le_bytes()).collect()));
     }
     if c.default_billboard {
@@ -828,14 +829,14 @@ fn convert_rows_legacy(c: &ConversionConfig, all: &[InputRow]) -> Result<(Vec<u8
             sem_side.insert(i.semantic, fwords(&i.words));
         }
     }
-    let angle = sem_side.get(&6).map(|w| w[0]).unwrap_or(0.);
+    let angle = sem_side.get(&u64::from(Input_Billboard_Rotation)).map(|w| w[0]).unwrap_or(0.);
     let mut side: Vec<(&'static str, Vec<u8>)> = Vec::new();
     if c.screen_aligned {
         side.push(("screen-aligned.d12", (angle as f32).to_le_bytes().to_vec()));
     }
     if c.plane5 {
-        let a = sem_side.get(&4).copied().unwrap_or([0.; 4]);
-        let b = sem_side.get(&5).copied().unwrap_or([0.; 4]);
+        let a = sem_side.get(&u64::from(Input_Billboard_Axis0)).copied().unwrap_or([0.; 4]);
+        let b = sem_side.get(&u64::from(Input_Billboard_Axis1)).copied().unwrap_or([0.; 4]);
         side.push(("source-plane5.d12", [a[0], a[1], a[2], b[0], b[1], b[2], angle].iter().flat_map(|x| (*x as f32).to_le_bytes()).collect()));
     }
     // owned_builder per-frame sample.
@@ -860,21 +861,21 @@ fn convert_rows_legacy(c: &ConversionConfig, all: &[InputRow]) -> Result<(Vec<u8
     // `vfx_shrine_health_water.model` (crimson) and `vfx_shrine_mana_water.model` (blue) toggled by
     // `__a_Health` -> semantic 2; ignoring semantic 2 caused the disabled blue mana pool to overdraw
     // the crimson health pool! Rollback: `D2R_PARTICLE_SEM2_ENABLED=0`.
-    let sem2_gate_on = sem2_gate_on();
-    let sem2_enabled = !sem2_gate_on
-        || !inputs.iter().any(|i| i.name.is_empty() && i.semantic == 2 && i.words[0] == 0);
-    let ok = !inputs.is_empty() && inputs.iter().all(|i| i.resolved) && sem2_enabled;
+    let enabled_input_gate_on = enabled_input_gate_on();
+    let enabled_by_input = !enabled_input_gate_on
+        || !inputs.iter().any(|i| i.name.is_empty() && i.semantic == u64::from(Input_Enabled) && i.words[0] == 0);
+    let ok = !inputs.is_empty() && inputs.iter().all(|i| i.resolved) && enabled_by_input;
     let size2d = if c.size2d && c.plane5 {
         let size = if ok {
-            *sem_side.get(&7).ok_or_else(|| bad("billboard missing source Size2D"))?
+            *sem_side.get(&u64::from(Input_Billboard_SizeScale2)).ok_or_else(|| bad("billboard missing source Size2D"))?
         } else {
             [0.; 4]
         };
         side.push((PLANE5_SIZE2D, size[..2].iter().flat_map(|v| (*v as f32).to_le_bytes()).collect()));
         Some(size)
-    } else if c.size2d && c.mode == 0 && c.screen_aligned && c.screen_size2d {
+    } else if c.size2d && c.mode == BillboardMode_ScreenAligned && c.screen_aligned && c.screen_size2d {
         if ok {
-            sem_side.get(&7).copied()
+            sem_side.get(&u64::from(Input_Billboard_SizeScale2)).copied()
         } else {
             Some([0.; 4])
         }
@@ -897,9 +898,9 @@ fn convert_rows_legacy(c: &ConversionConfig, all: &[InputRow]) -> Result<(Vec<u8
             atlas_frame[..8].copy_from_slice(&corners);
             atlas_frame[8] = id as f32;
         }
-        let pos = sem.get(&0).copied().unwrap_or([0.; 4]);
-        let mut size = size2d.or_else(|| sem.get(&1).copied()).unwrap_or([1., 1., 1., 0.]);
-        let mut rotation = sem.get(&14).copied().unwrap_or([0., 0., 0., 1.]);
+        let pos = sem.get(&u64::from(Input_Position)).copied().unwrap_or([0.; 4]);
+        let mut size = size2d.or_else(|| sem.get(&u64::from(Input_SizeScale)).copied()).unwrap_or([1., 1., 1., 0.]);
+        let mut rotation = sem.get(&u64::from(Input_Mesh_Orientation)).copied().unwrap_or([0., 0., 0., 1.]);
         let mut raw = [0u8; 256];
         for (off, count, name) in FIELDS {
             let default: [f64; 4] = if name.contains("UVScale") { [1., 1., 0., 0.] } else if ["Color.Color", "Blend.BaseContribution", "MonsterFade.Fade", "Exposure.ExposureMultiplier"].contains(&name) { [1.; 4] } else { [0.; 4] };
@@ -932,24 +933,24 @@ fn convert_rows_legacy(c: &ConversionConfig, all: &[InputRow]) -> Result<(Vec<u8
             sample[304..308].copy_from_slice(&1u32.to_le_bytes());
         } else if pos.iter().chain(&size).chain(&rotation).all(|x| x.is_finite() && x.abs() < 1e5) {
             // isQuad, not ribbon (the placed records): fixed inspection-camera billboard expansion.
-            let axis0 = sem.get(&4).map(|a| [a[0], a[1], a[2]]).unwrap_or([0., 1., 0.]);
-            let axis1 = sem.get(&5).map(|a| [a[0], a[1], a[2]]).unwrap_or([0.; 3]);
+            let axis0 = sem.get(&u64::from(Input_Billboard_Axis0)).map(|a| [a[0], a[1], a[2]]).unwrap_or([0., 1., 0.]);
+            let axis1 = sem.get(&u64::from(Input_Billboard_Axis1)).map(|a| [a[0], a[1], a[2]]).unwrap_or([0.; 3]);
             let toward = bnorm([3. - pos[0], 2. - pos[1], -8. - pos[2]]);
             let mut right = bnorm(bcross([0., 1., 0.], toward));
             let mut up = bnorm(bcross(toward, right));
             let sx = size[0];
             let mut sy = if c.size2d { size[1] } else { size[0] };
             let x = bcross(axis0, axis1);
-            if c.mode == 5 && x[0] * x[0] + x[1] * x[1] + x[2] * x[2] > 1e-8 {
+            if c.mode == BillboardMode_PlaneAligned && x[0] * x[0] + x[1] * x[1] + x[2] * x[2] > 1e-8 {
                 right = bnorm(x);
                 up = bcross(axis1, right);
                 sy *= (0.0 + up[0] * up[0] + up[1] * up[1] + up[2] * up[2]).sqrt();
                 up = bnorm(up);
-            } else if [2, 3, 4].contains(&c.mode) && axis0[0] * axis0[0] + axis0[1] * axis0[1] + axis0[2] * axis0[2] > 1e-8 {
+            } else if is_axis_aligned(c.mode) && axis0[0] * axis0[0] + axis0[1] * axis0[1] + axis0[2] * axis0[2] > 1e-8 {
                 up = bnorm(axis0);
                 right = bnorm(bcross(up, toward));
             }
-            let a = sem.get(&6).map(|w| w[0]).unwrap_or(0.);
+            let a = sem.get(&u64::from(Input_Billboard_Rotation)).map(|w| w[0]).unwrap_or(0.);
             let (co, si) = (a.cos(), a.sin());
             let (r, u) = (right, up);
             right = std::array::from_fn(|i| co * r[i] - si * u[i]);
@@ -967,7 +968,7 @@ fn convert_rows_legacy(c: &ConversionConfig, all: &[InputRow]) -> Result<(Vec<u8
         side.push(("atlas.d12", atlas_frame.iter().flat_map(|x| x.to_le_bytes()).collect()));
     }
     if c.axis_camera {
-        let a = sem_side.get(&4).copied().unwrap_or([0.; 4]);
+        let a = sem_side.get(&u64::from(Input_Billboard_Axis0)).copied().unwrap_or([0.; 4]);
         side.push(("axis-camera.d12", a[..3].iter().flat_map(|x| (*x as f32).to_le_bytes()).collect()));
     }
     if c.default_billboard {
@@ -998,6 +999,10 @@ pub struct RibbonSeg {
 }
 /// A live particle of a ribbon renderer: (selfId, parentSelfId, its input rows), in captureFrame order.
 pub type RibbonPoint<'r, 'a> = (u64, u64, &'r [InputRow<'a>]);
+fn is_ribbon_identity(semantic: u64) -> bool {
+    semantic == u64::from(Input_Ribbon_SelfID) || semantic == u64::from(Input_Ribbon_ParentID)
+}
+
 /// The ribbon segments of renderer `renderer` in one frame, in the compact `live-segments-v1` slot order
 /// (sorted by the endpoint selfIds). source_ribbon_segments.py `segment_frames` with
 /// `ribbon_mode_policy='source-modes-v1'`:
@@ -1024,14 +1029,14 @@ pub fn ribbon_segments(points: &[RibbonPoint], renderer: u64, mode: u32, camera:
     let mut groups: BTreeMap<u64, Vec<P>> = BTreeMap::new();
     for (i, (id, parent, rows)) in points.iter().enumerate() {
         let rows: Vec<&InputRow> = rows.iter().filter(|r| r.renderer == Some(renderer)).collect();
-        if rows.iter().any(|r| !r.resolved && r.semantic != 9 && r.semantic != 10) {
+        if rows.iter().any(|r| !r.resolved && !is_ribbon_identity(r.semantic)) {
             continue;
         }
         // Python dicts: the last row of a semantic/name wins; unresolved rows carry no words.
         let sem = |s: u64| rows.iter().rev().find(|r| r.resolved && r.name.is_empty() && r.semantic == s).map(|r| fwords(&r.words));
-        let (Some(p0), Some(p1)) = (sem(0), sem(1)) else { continue };
-        let axis = sem(8).map(|a| [a[0], a[1], a[2]]);
-        if mode != 0 && axis.is_none() {
+        let (Some(p0), Some(p1)) = (sem(u64::from(Input_Position)), sem(u64::from(Input_SizeScale))) else { continue };
+        let axis = sem(u64::from(Input_Ribbon_Axis)).map(|a| [a[0], a[1], a[2]]);
+        if mode != RibbonMode_ViewposAligned && axis.is_none() {
             continue;
         }
         let u = rows.iter().rev().find(|r| r.resolved && r.name == "CustomTextureU.TextureU").map(|r| fwords(&r.words)[0]);
@@ -1052,9 +1057,9 @@ pub fn ribbon_segments(points: &[RibbonPoint], renderer: u64, mode: u32, camera:
             }
             let right = bnorm(delta);
             let up = match (mode, a.axis) {
-                (0, _) => bnorm(bcross(right, std::array::from_fn(|k| a.pos[k] - camera[k]))),
-                (1, Some(x)) => bnorm(bcross(x, right)),
-                (2, Some(x)) => bnorm(x),
+                (RibbonMode_ViewposAligned, _) => bnorm(bcross(right, std::array::from_fn(|k| a.pos[k] - camera[k]))),
+                (RibbonMode_NormalAxisAligned, Some(x)) => bnorm(bcross(x, right)),
+                (RibbonMode_SideAxisAligned, Some(x)) => bnorm(x),
                 _ => return Err(bad(format!("ribbon billboarding mode {mode} outside source-modes-v1 (0, 1, 2)"))),
             };
             if 0.0 + up[0] * up[0] + up[1] * up[1] + up[2] * up[2] < 0.5 {
@@ -1076,7 +1081,7 @@ pub fn ribbon_segments(points: &[RibbonPoint], renderer: u64, mode: u32, camera:
 pub fn convert_ribbon(c: &ConversionConfig, rows: &[InputRow], seg: Option<&RibbonSeg>) -> Result<(Vec<u8>, Vec<(&'static str, Vec<u8>)>)> {
     need(c.atlas.is_none() && !c.screen_aligned && !c.plane5 && !c.axis_camera && !c.default_billboard && !c.displacement, "ribbon record with a quad sidecar")?;
     let Some(seg) = seg else { return convert_rows(c, &[]) };
-    let own: Vec<InputRow> = rows.iter().filter(|r| r.semantic != 9 && r.semantic != 10).map(|r| InputRow { name: r.name, ..*r }).collect();
+    let own: Vec<InputRow> = rows.iter().filter(|r| !is_ribbon_identity(r.semantic)).map(|r| InputRow { name: r.name, ..*r }).collect();
     // The mesh sample keeps the source transform; owned_builder then replaces it (same finite check).
     let (mut sample, side) = convert_rows(&ConversionConfig { mesh: true, ..c.clone() }, &own)?;
     if sample[304..308] == [0; 4] {
@@ -1136,7 +1141,7 @@ pub fn live_configs(objects: &BTreeMap<String, BTreeMap<String, Value>>, first_f
 /// The 168 restore rule's record selection: feature set `Default_Billboard.pkma` and billboarding mode 2.
 /// Also a mode-0 record packed with the default pair (effect.json `defaultBillboard`).
 pub fn uses_default_billboard(rec: &Value, mode: u32) -> bool {
-    (rec["featureSetPath"].as_str().is_some_and(|p| p.ends_with("Default_Billboard.pkma")) && mode == 2)
+    (rec["featureSetPath"].as_str().is_some_and(|p| p.ends_with("Default_Billboard.pkma")) && mode == BillboardMode_AxisAligned)
         || rec["defaultBillboard"].as_str() == Some(crate::prepared::packaging::DEFAULT_PAIR0)
 }
 /// Parse a capture's object rows (`kind == object`) into uid -> field name -> field.
@@ -1273,6 +1278,18 @@ mod tests {
     }
 
     #[test]
+    fn renderer_ids_distinguish_axes_and_ribbon_identity() {
+        for mode in 0..=6 {
+            assert_eq!(is_axis_aligned(mode), (2..=4).contains(&mode));
+        }
+        assert!(!is_axis_aligned(u32::MAX));
+        for semantic in 0..=14 {
+            assert_eq!(is_ribbon_identity(semantic), matches!(semantic, 9 | 10));
+        }
+        assert!(!is_ribbon_identity((1 << 32) + 9));
+    }
+
+    #[test]
     fn convert_fast_gate_and_matches_legacy_exact() {
         assert!(convert_fast_for(None));
         assert!(convert_fast_for(Some("1")));
@@ -1328,7 +1345,7 @@ mod tests {
             rv([1.0, 0.0, 0.0, 0.0]),            // 3: axis1
             rv([0.4, 0.0, 0.0, 0.0]),            // 4: angle
             rv([0.6, 1.2, 0.0, 0.0]),            // 5: size2d
-            rv([0.0, 0.0, 0.0, 1.0]),            // 6: rot
+            rv([0.0, 1.0, 0.0, 0.0]),            // 6: non-identity mesh rotation
             rv([0.9, 0.8, 0.7, 0.5]),            // 7: Color.Color
             rv([3.0, 0.0, 0.0, 0.0]),            // 8: Atlas.TextureID
             rv([0.2, 0.3, 0.4, 1.0]),            // 9: Diffuse.Color (first)
@@ -1357,6 +1374,7 @@ mod tests {
                 inp(0, 5, "", Some(3), None),
                 inp(0, 6, "", Some(4), None),
                 inp(0, 7, "", Some(5), None),
+                inp(0, 12, "", None, Some(f4([1.0, 0.0, 0.0, 0.0]))),
                 inp(0, 14, "", Some(6), None),
                 inp(0, 0, "Color.Color", Some(7), None),
                 inp(0, 0, "Atlas.TextureID", Some(8), None),
@@ -1420,6 +1438,17 @@ mod tests {
             let got = pack_particle_frame(&c, &plan, &ext, None, 1, 0, false).unwrap().unwrap();
             assert_eq!(&got.sample[..], &want_sample[..], "sample mismatch mode={mode} mesh={mesh} dm={default_mesh}");
             assert_eq!(got.side, want_side_map, "side mismatch mode={mode} mesh={mesh} dm={default_mesh}");
+
+            if mesh {
+                // Read the D2R quaternion from semantic 14 even when a distinct
+                // quaternion is present at semantic 12.
+                let orientation: [f32; 4] = std::array::from_fn(|i| {
+                    let offset = 32 + 4 * i;
+                    f32::from_le_bytes(got.sample[offset..offset + 4].try_into().unwrap())
+                });
+                assert_eq!(orientation, [0.0, 1.0, 0.0, 0.0]);
+                assert_eq!(&convert_rows_legacy(&c, &rows).unwrap().0[32..48], &got.sample[32..48]);
+            }
 
             // Empty frame parity.
             let (empty_sample, empty_side) = convert_rows_fast(&c, &[]).unwrap();

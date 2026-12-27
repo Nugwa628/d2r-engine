@@ -2,6 +2,9 @@
 //! exact port of the reference `EffectBinder` (baked layer graph, programs, renderers, samplers,
 //! events, attribute defaults, external canonicalisation) plus the probe's `D2RSourceDefaults::install`
 //! (D2R_SOURCE_INTEGER_DEFAULTS + stored render-field constants).
+pub mod ids;
+
+use ids::{EBaseTypeID::*, ERendererClass::Renderer_Billboard, ERendererInput::Input_Position, field_flags};
 use super::asset::{Model, Object};
 use super::funcs::{self, FnKind};
 use super::vm::Ins;
@@ -62,15 +65,26 @@ impl Program {
             })
     }
 }
+/// Bound projection of a CLayerCompileCacheRendererParticleInput.
+#[doc(alias = "CLayerCompileCacheRendererParticleInput")]
 #[derive(Clone, Debug)]
 pub struct RendererInput {
+    /// Semantic, interpreted in the context of the renderer class.
     pub semantic: u32,
+    /// IndexInStorage of the source field.
+    #[doc(alias = "IndexInStorage")]
     pub storage: u32,
+    /// AdditionalFieldName, empty for built-in inputs.
+    #[doc(alias = "AdditionalFieldName")]
     pub name: String,
 }
+/// Bound subset of a CLayerCompileCacheRenderer.
+#[doc(alias = "CLayerCompileCacheRenderer")]
 #[derive(Clone, Debug, Default)]
 pub struct Renderer {
+    #[doc(alias = "RendererClass")]
     pub class: i32,
+    #[doc(alias = "Streams")]
     pub inputs: Vec<RendererInput>,
     /// A GeometryMesh renderer (model renderer of `vvCreateAnimatedModelInstance_SI`); true = it
     /// draws the context model (empty `General.Mesh`, HYPOTHESIS for the native flag).
@@ -371,7 +385,7 @@ fn program_from_blob(model: &Model, blob: &Object) -> Result<Program> {
 }
 
 fn renderer(model: &Model, r: &Object) -> Renderer {
-    let mut out = Renderer { class: r.int("RendererClass").unwrap_or(0), inputs: Vec::new(), model: None };
+    let mut out = Renderer { class: r.int("RendererClass").unwrap_or(Renderer_Billboard), ..Default::default() };
     // Model renderers (GeometryMesh on) and whether General.Mesh is empty.
     let (mut geometry_mesh, mut mesh_path) = (false, String::new());
     for uid in r.links("Properties") {
@@ -387,7 +401,11 @@ fn renderer(model: &Model, r: &Object) -> Renderer {
     }
     for uid in r.links("Streams") {
         let Some(s) = model.object(uid).filter(|o| o.kind == "CLayerCompileCacheRendererParticleInput") else { continue };
-        out.inputs.push(RendererInput { semantic: s.uint("Semantic").unwrap_or(0), storage: s.uint("IndexInStorage").unwrap_or(0), name: s.string("AdditionalFieldName").to_owned() });
+        out.inputs.push(RendererInput {
+            semantic: s.uint("Semantic").unwrap_or(Input_Position),
+            storage: s.uint("IndexInStorage").unwrap_or(0),
+            name: s.string("AdditionalFieldName").to_owned(),
+        });
     }
     out
 }
@@ -465,9 +483,9 @@ fn payload(model: &Model, ev: &Object) -> Vec<PayloadElement> {
             let mut e = PayloadElement::default();
             if let Some(pl) = model.object(u).filter(|o| o.kind == "CLayerCompileCacheEventPayload") {
                 let t = pl.uint("PayloadType").unwrap_or(0);
-                if (31..=34).contains(&t) {
-                    e.width = (t - 30) as u8;
-                } else if t == 36 {
+                if (BaseType_Float..=BaseType_Float4).contains(&t) {
+                    e.width = (t - BaseType_Float + 1) as u8;
+                } else if t == BaseType_Quaternion {
                     e.width = 4;
                 }
                 e.name_id = funcs::payload_name_id(pl.string("PayloadName"));
@@ -655,10 +673,10 @@ fn cached_i4_default(
         return fail("Integer attribute type mismatch");
     }
     let value = words16(raw);
-    if (25..=28).contains(&native_type) {
+    if (BaseType_I32..=BaseType_Int4).contains(&native_type) {
         return Ok(value);
     }
-    if native_type != 1 || attr.field("AttrDefaultValueF4").is_some() || !matches!(value, [0 | 1, 0, 0, 0]) {
+    if native_type != BaseType_Bool || attr.field("AttrDefaultValueF4").is_some() || !matches!(value, [0 | 1, 0, 0, 0]) {
         return fail("Integer attribute type mismatch");
     }
     let Some(name) = attr.string("AttrName").strip_prefix("__a_").filter(|s| !s.is_empty()) else {
@@ -671,7 +689,7 @@ fn cached_i4_default(
         return fail("Missing boolean attribute declaration");
     };
     if declarations.next().is_some()
-        || decl.int("ExportedType") != Some(1)
+        || decl.int("ExportedType") != Some(BaseType_Bool as i32)
         || decl.bytes("DefaultValueB4") != [value[0] as u8, 0, 0, 0]
     {
         return fail("Boolean attribute declaration mismatch");
@@ -722,7 +740,7 @@ fn cyclic_color_input(model: &Model, cache: &Object, index: usize) -> bool {
     let color_field = (input.uint("Semantic") == Some(106) && input.string("AdditionalFieldName") == "Color.Color")
         || (input.uint("Semantic") == Some(100) && matches!(input.string("AdditionalFieldName"), "Light.Color" | "Diffuse.Color"));
     color_field
-        && input.int("AdditionalFieldType") == Some(34)
+        && input.int("AdditionalFieldType") == Some(BaseType_Float4 as i32)
         && select.next().is_none()
 }
 
@@ -733,7 +751,7 @@ pub const NO_LAYERS: &str = "no bound layers";
 pub(crate) fn stored_constant(model: &Model, cache: &Object, index: usize) -> Result<Option<[u32; 4]>> {
     let Some(f) = storage_field(model, cache, index) else { return Ok(None) };
     let Some(flags) = u32f(f, "FieldFlags") else { return Ok(None) };
-    if flags & 4 == 0 {
+    if flags & field_flags::Constant == 0 {
         return Ok(None);
     }
     let slot = u32f(f, "FieldConstantSlot").unwrap_or(0) as usize;
@@ -749,9 +767,9 @@ pub(crate) fn stored_constant(model: &Model, cache: &Object, index: usize) -> Re
     }
     let w = |i: usize| u32::from_le_bytes(data[off + 4 * i..off + 4 * i + 4].try_into().unwrap());
     if (width..8).any(|i| w(i) != w(i % width)) {
-        let cyclic_color = flags == 5
+        let cyclic_color = flags == (field_flags::Used | field_flags::Constant)
             && u32f(f, "FieldStorageSize") == Some(16)
-            && u32f(f, "FieldType") == Some(34)
+            && u32f(f, "FieldType") == Some(BaseType_Float4)
             && (3..8).all(|i| w(i) == w(i % 3))
             && cyclic_color_input(model, cache, index);
         if !cyclic_color {
@@ -909,12 +927,12 @@ impl EffectProgram {
                 // PopcornFX omits `ExportedType` when it equals the default
                 // scalar float type (`31`, observed on 541 `env/`/`items/`/`overlays/` declarations
                 // including `rain.particles`, `snow.particles`, and `Fade` attributes).
-                let ty = u32f(o, "ExportedType").unwrap_or(31);
+                let ty = u32f(o, "ExportedType").unwrap_or(BaseType_Float);
                 let name = o.string("ExportedName");
                 if name.is_empty() {
                     continue;
                 }
-                if bool_defaults && (1..=4).contains(&ty) {
+                if bool_defaults && (BaseType_Bool..=BaseType_Bool4).contains(&ty) {
                     let raw = o.field("DefaultValueB1")
                         .or_else(|| o.field("DefaultValueB2"))
                         .or_else(|| o.field("DefaultValueB3"))
@@ -928,7 +946,7 @@ impl EffectProgram {
                         }
                         decl_defaults_map.insert(format!("__a_{name}"), (ty, v));
                     }
-                } else if decl_defaults && (25..=28).contains(&ty) {
+                } else if decl_defaults && (BaseType_I32..=BaseType_Int4).contains(&ty) {
                     let raw = o.field("DefaultValueI1")
                         .or_else(|| o.field("DefaultValueI2"))
                         .or_else(|| o.field("DefaultValueI3"))
@@ -940,7 +958,7 @@ impl EffectProgram {
                         }
                         decl_defaults_map.insert(format!("__a_{name}"), (ty, v));
                     }
-                } else if decl_defaults && (31..=34).contains(&ty) {
+                } else if decl_defaults && (BaseType_Float..=BaseType_Float4).contains(&ty) {
                     let raw = o.field("DefaultValueF1")
                         .or_else(|| o.field("DefaultValueF2"))
                         .or_else(|| o.field("DefaultValueF3"))
