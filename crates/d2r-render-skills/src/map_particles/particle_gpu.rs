@@ -4987,6 +4987,65 @@ mod tests {
         assert_eq!(got, vec![1, 3, 2, 0], "weighted items group by (pair, is_batch, group_id, record_id)");
     }
 
+    #[test]
+    #[ignore = "DX12 hardware, installed shader packages, translator and GPU lock"]
+    fn installed_uber_normal_pipelines_dx12() {
+        use crate::prepared::shaders::{Features, Uber};
+        let game = d2r_assets::gamefiles::init_from_env().unwrap().unwrap();
+        let uber = Uber::new(&|path| Ok(Arc::from(game.read(path)?))).unwrap();
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::DX12;
+        let instance = wgpu::Instance::new(desc);
+        let adapter = crate::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        })).unwrap();
+        let info = adapter.get_info();
+        assert!(matches!(info.device_type, wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu));
+        let (device, _queue) = crate::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(), ..Default::default()
+        })).unwrap();
+        for billboard in [true, false] {
+            let f = Features::from([("POPCORN_LIGHTING".into(), "2".into()), ("SOFT_PARTICLES".into(), "1".into())]);
+            let [(vs, v), (ps, p)] = uber.select(&f, billboard).unwrap();
+            let folder = PathBuf::from("prepared/uber");
+            let mut files = BTreeMap::new();
+            let name = if billboard { "billboard-source.d12" } else { "mesh-preview.d12" };
+            let mut bytes = if billboard { b"D2NVB101".to_vec() } else { b"D2ICE001".to_vec() };
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            if !billboard { bytes.extend_from_slice(&60f32.to_le_bytes()); }
+            bytes.extend_from_slice(&(vs.len() as u32).to_le_bytes());
+            let vo = bytes.len();
+            bytes.extend_from_slice(&vs);
+            bytes.extend_from_slice(&(ps.len() as u32).to_le_bytes());
+            let po = bytes.len();
+            bytes.extend_from_slice(&ps);
+            let bytes: Arc<[u8]> = bytes.into();
+            files.insert(name.to_string(), bytes.clone());
+            let mut rec = ParticleRecord {
+                part: 0, additive: false, frames: 1, container: folder.join(name), folder,
+                vs: (vo, vs.len(), v.sha256), ps: (po, ps.len(), p.sha256),
+                material: [0; 112], physical: 0, store: Default::default(), files, container_bytes: Some(bytes),
+            };
+            assert!(material_texture_slot(&rec, 1, 20).is_err());
+            let mut lit = b"D2LIT001".to_vec();
+            for word in [0u32, 3, 0, 0] {
+                lit.extend_from_slice(&word.to_le_bytes());
+            }
+            rec.files.insert("source-lit.d12".to_string(), lit.into());
+            assert_eq!(material_texture_slot(&rec, 1, 20).unwrap(), 10);
+            assert!(material_texture_slot(&rec, 0, 20).is_err());
+            let translated = translate_pair(Path::new("."), &rec, billboard as usize, None);
+            let pair = late_pair(&rec, translated).unwrap();
+            assert!(pair.lit && pair.billboard == billboard);
+            let gpu = pair_gpu(&device, &pair, wgpu::CompareFunction::GreaterEqual, &mut GpuTimings::default()).unwrap();
+            assert!(gpu.soft && gpu.bindings[1].iter().any(|b| b.class == RegisterClass::ShaderResource && b.register == 20));
+            eprintln!("{}: {} {} + {} {} ready", info.name, v.family, v.index, p.family, p.index);
+        }
+    }
+
     /// Every vs_popcorn_mesh_v VERTEX_DISPLACEMENT variant the Default Mesh adapter selects (COLORS and
     /// VERTEX_ALPHA, FRESNEL 0, no skinning) reads the displacement map at vertex t13, so each one must be
     /// accepted by the vertex t13 rule.

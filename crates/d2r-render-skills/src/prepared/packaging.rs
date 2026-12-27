@@ -1826,6 +1826,7 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
     let mut omitted = Vec::new();
     let frames = spec.frames;
     for (r, slot) in renderers.iter().zip(&slots) {
+        let normal_map = std::cell::OnceCell::new();
         let lit_mesh = r.dmesh.as_ref().is_some_and(|(b, _)| b.ps.contains_key("POPCORN_LIGHTING"));
         let tangents = if lit_mesh {
             let mesh = r.props.path("General.Mesh");
@@ -1958,9 +1959,9 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
                 let capsule = r.quad && r.convert.axis_camera && r.convert.mode == 4;
                 let plain_billboard = r.quad && r.atlas.is_none() && r.ribbon.is_none();
                 let lit_plain_billboard = lit && plain_billboard && !capsule;
-                let normal = uber_normal_map(r, lit, capsule, |path| {
+                let normal = normal_map.get_or_init(|| uber_normal_map(r, lit, capsule, |path| {
                     d2r_assets::texture::read_texture(&s.game(path).ok()?).ok()
-                });
+                }));
                 let lighting = if normal.is_some() { "2" } else { "1" };
                 let meditation_fog = (r.layer, r.renderer) == (4, 0)
                     && spec.source.eq_ignore_ascii_case(crate::classfx::paladin_aura::MEDITATION)
@@ -2208,7 +2209,7 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
                 out.put(&format!("{folder}/textures.d12"), t)?;
                 if let Some(path) = normal {
                     let mut data = b"D2NRM001".to_vec();
-                    data.extend_from_slice(s.native_texture_shared(&path)?.as_bytes());
+                    data.extend_from_slice(s.native_texture_shared(path)?.as_bytes());
                     out.put(&format!("{folder}/uber-normal.d12"), data)?;
                 }
                 if opt.default_mesh_adapter && crate::map_particles::default_mesh::stored_levels_program(&spec.source) {

@@ -1086,6 +1086,7 @@ fn bind_direct_program(
     let frames = 1usize;
 
     for (r, base_tex_modes) in &renderers {
+        let normal_map = std::cell::OnceCell::new();
         let lit_mesh = r.dmesh.as_ref().is_some_and(|(b, _)| b.ps.contains_key("POPCORN_LIGHTING"));
         let tangents = if lit_mesh {
             let mesh = r.props.path("General.Mesh");
@@ -1179,9 +1180,9 @@ fn bind_direct_program(
             let capsule = r.quad && r.convert.axis_camera && r.convert.mode == 4;
             let plain_billboard = r.quad && r.atlas.is_none() && r.ribbon.is_none();
             let lit_plain_billboard = lit && plain_billboard && !capsule;
-            let normal = uber_normal_map(r, lit, capsule, |path| {
+            let normal = normal_map.get_or_init(|| uber_normal_map(r, lit, capsule, |path| {
                 d2r_assets::texture::read_texture(&s.game(path).ok()?).ok()
-            });
+            }));
             let lighting = if normal.is_some() { "2" } else { "1" };
             let meditation_fog = (r.layer, r.renderer) == (4, 0)
                 && spec.source.eq_ignore_ascii_case(crate::classfx::paladin_aura::MEDITATION)
