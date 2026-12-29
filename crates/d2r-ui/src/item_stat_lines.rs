@@ -99,6 +99,7 @@ pub const PLAYERCLASS: &str = "data/global/excel/playerclass.txt";
 pub const CHARSTATS: &str = "data/global/excel/charstats.txt";
 pub const SKILL_STRINGS: &str = "data/local/lng/strings/skills.json";
 pub const MONSTER_STRINGS: &str = "data/local/lng/strings/monsters.json";
+pub const RUNE_STRINGS: &str = "data/local/lng/strings/item-runes.json";
 
 /// Damage stat pairs whose combined wording is not traced (module note).
 pub const DAMAGE_PAIRS: [(u16, u16); 7] = [(17, 18), (21, 22), (23, 24), (48, 49), (50, 51), (52, 53), (54, 55)];
@@ -315,6 +316,7 @@ impl SkillNames {
         let text = |p: &str| read(p).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| format!("{p}: {e}"));
         let mut strings = strings_en(&text(ITEM_MODIFIERS)?).map_err(|e| format!("{ITEM_MODIFIERS}: {e}"))?;
         strings.extend(strings_en(&text(SKILL_STRINGS)?).map_err(|e| format!("{SKILL_STRINGS}: {e}"))?);
+        add_runeword_strings(&mut strings, &text);
         let mut names = Self::parse(&text(SKILLS)?, &text(SKILLDESC)?, &text(PLAYERCLASS)?, &text(CHARSTATS)?, &strings)?;
         if let Ok(monstats) = text(monster_catalog::MONSTATS) {
             let monster_strings = load_monster_strings(&read);
@@ -327,6 +329,7 @@ impl SkillNames {
         let text = |p: &str| files.read(p).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| format!("{p}: {e}"));
         let mut strings = strings_en(&text(ITEM_MODIFIERS)?).map_err(|e| format!("{ITEM_MODIFIERS}: {e}"))?;
         strings.extend(strings_en(&text(SKILL_STRINGS)?).map_err(|e| format!("{SKILL_STRINGS}: {e}"))?);
+        add_runeword_strings(&mut strings, &text);
         for rel in files.namespaced_strings() {
             if let Ok(bytes) = files.read(&rel) {
                 d2r_assets::item_catalog::insert_namespaced_strings(&mut strings, &rel, &bytes, d2r_assets::item_catalog::DEFAULT_LANGUAGE);
@@ -387,6 +390,15 @@ impl SkillNames {
 
     pub fn monster(&self, id: u32) -> Option<&str> {
         self.monsters.get(&id).map(String::as_str)
+    }
+}
+
+/// Some skilldesc rows name a runeword string key; an optional runes table must not make other skill names unavailable.
+fn add_runeword_strings(strings: &mut HashMap<String, String>, text: &impl Fn(&str) -> Result<String, String>) {
+    if let Ok(runes) = text(RUNE_STRINGS).and_then(|s| strings_en(&s)) {
+        for (key, name) in runes {
+            strings.entry(key).or_insert(name);
+        }
     }
 }
 
@@ -669,7 +681,15 @@ fn format_stat_lines_inner(
                 PairLine::Combined(line) => {
                     merged.remove(&(a, 0));
                     merged.remove(&(b, 0));
-                    keyed.push((prio(a).max(prio(b)), a, StatLine::Text { ids: vec![a, b], text: line }));
+                    // A weapon can grant the same physical range to both grips: one line, all contributing IDs.
+                    let mut ids = vec![a, b];
+                    if a == 21 && merged.get(&(23, 0)) == Some(&min) && merged.get(&(24, 0)) == Some(&max) {
+                        merged.remove(&(23, 0));
+                        merged.remove(&(24, 0));
+                        ids.extend([23, 24]);
+                    }
+                    let priority = ids.iter().copied().map(prio).max().unwrap_or_default();
+                    keyed.push((priority, a, StatLine::Text { ids, text: line }));
                     continue;
                 }
                 PairLine::Separate => continue,
@@ -2078,6 +2098,73 @@ item_howl\t112\t\t\t\t\t10\t5\t2\tPlainFlee\tPlainFlee\t\t\t\t\t\t
         assert_eq!(lines(vec![s(54, 0, 600), s(55, 0, 587)]), ["+600 to Minimum Cold Damage", "+587 to Maximum Cold Damage"]);
         assert_eq!(lines(vec![s(54, 0, 50), s(55, 0, 50)]), ["Adds 50 Cold Damage"]);
         assert_eq!(lines(vec![s(54, 0, 10), s(55, 0, 25)]), ["Adds 10-25 Cold Damage"]);
+    }
+
+    #[test]
+    fn matching_one_and_two_handed_physical_ranges_share_one_line() {
+        const TABLE: &str = "Stat\t*ID\tSave Param Bits\top\tdescpriority\tdescfunc\tdescval\tdescstrpos\tdescstrneg\tdescstr2\tdgrp\tdgrpfunc\tdgrpstrpos\tdgrpstrneg\tdgrpstr2\n\
+            mindamage\t21\t\t\t127\t1\t1\tMinDmg\tMinDmg\t\t\t\t\t\t\n\
+            maxdamage\t22\t\t\t126\t1\t1\tMaxDmg\tMaxDmg\t\t\t\t\t\t\n\
+            secondary_mindamage\t23\t\t\t125\t1\t1\tMinDmg\tMinDmg\t\t\t\t\t\t\n\
+            secondary_maxdamage\t24\t\t\t124\t1\t1\tMaxDmg\tMaxDmg\t\t\t\t\t\t\n";
+        let strs: HashMap<String, String> =
+            [("MinDmg", "to Minimum Damage"), ("MaxDmg", "to Maximum Damage"), ("strModMinDamageRange", "Adds %d-%d Damage")]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+        let text = StatText::parse(TABLE, &strs).unwrap();
+        let lines = |stats: Vec<StatValue>, complete| {
+            property_lines_with_level(Some(&text), &SkillNames::default(), &StatSource::Lists { stats, complete }, Some(99))
+        };
+        let both = lines(vec![s(21, 0, 3), s(22, 0, 5), s(23, 0, 3), s(24, 0, 5)], true);
+        assert_eq!(both, [StatLine::Text { ids: vec![21, 22, 23, 24], text: "Adds 3-5 Damage".into() }]);
+        let differing = snapshot(Some(&text), &lines(vec![s(21, 0, 3), s(22, 0, 5), s(23, 0, 3), s(24, 0, 7)], true));
+        assert_eq!(differing, ["Adds 3-5 Damage", "Adds 3-7 Damage"]);
+        let only_one_hand = snapshot(Some(&text), &lines(vec![s(21, 0, 3), s(22, 0, 5)], true));
+        assert_eq!(only_one_hand, ["Adds 3-5 Damage"]);
+        let only_two_hand = snapshot(Some(&text), &lines(vec![s(23, 0, 3), s(24, 0, 5)], true));
+        assert_eq!(only_two_hand, ["Adds 3-5 Damage"]);
+        assert!(!lines(vec![s(21, 0, 3), s(22, 0, 5), s(23, 0, 3), s(24, 0, 5)], false).iter().any(|l| matches!(l, StatLine::Text { .. })));
+        let non_increasing = snapshot(Some(&text), &lines(vec![s(21, 0, 20), s(22, 0, 20), s(23, 0, 20), s(24, 0, 20)], true));
+        assert_eq!(
+            non_increasing,
+            ["+20 to Minimum Damage", "+20 to Maximum Damage", "+20 to Minimum Damage", "+20 to Maximum Damage"]
+        );
+        let mixed = snapshot(Some(&text), &lines(vec![s(21, 0, 3), s(22, 0, 5), s(23, 0, 93), s(24, 0, 2)], true));
+        assert_eq!(mixed, ["Adds 3-5 Damage", "+93 to Minimum Damage", "+2 to Maximum Damage"]);
+    }
+
+    #[test]
+    fn skill_names_load_falls_back_to_runeword_strings_and_keeps_monster_names() {
+        let load = |runes: Option<&[u8]>, skilldesc: &[u8]| {
+            let mut files: HashMap<&str, Vec<u8>> = HashMap::from([
+                (ITEM_MODIFIERS, br#"[{"Key":"SkShared","enUS":"Modifier Name"}]"#.to_vec()),
+                (SKILL_STRINGS, br#"[]"#.to_vec()),
+                (SKILLS, b"*Id\tcharclass\tskilldesc\n7\t\tword_skill\n8\t\tshared_skill\n".to_vec()),
+                (SKILLDESC, skilldesc.to_vec()),
+                (PLAYERCLASS, b"Code\n".to_vec()),
+                (CHARSTATS, b"StrAllSkills\tStrSkillTab1\tStrSkillTab2\tStrSkillTab3\tStrClassOnly\n".to_vec()),
+                (monster_catalog::MONSTATS, b"Id\thcIdx\tNameStr\nzombie\t1\tZombie\n".to_vec()),
+                (MONSTER_STRINGS, br#"[{"Key":"Zombie","enUS":"Zombie"}]"#.to_vec()),
+            ]);
+            if let Some(runes) = runes {
+                files.insert(RUNE_STRINGS, runes.to_vec());
+            }
+            SkillNames::load(|p| files.get(p).cloned().ok_or_else(|| "missing".into())).unwrap()
+        };
+        let skilldesc = b"skilldesc\tstr name\nword_skill\tRunewordName\nshared_skill\tSkShared\n";
+        let runes = br#"[{"Key":"RunewordName","enUS":"Rune Word"},{"Key":"SkShared","enUS":"Runes Table Name"}]"#;
+        let names = load(Some(runes), skilldesc);
+        assert_eq!(names.skill(7).and_then(|s| s.name.as_deref()), Some("Rune Word"));
+        assert_eq!(names.skill(8).and_then(|s| s.name.as_deref()), Some("Modifier Name"));
+        assert_eq!(names.monster(1), Some("Zombie"));
+        let without = load(None, skilldesc);
+        assert_eq!(without.skill(7).and_then(|s| s.name.as_deref()), None);
+        assert_eq!(without.skill(8).and_then(|s| s.name.as_deref()), Some("Modifier Name"));
+        assert_eq!(without.monster(1), Some("Zombie"));
+        let malformed = load(Some(b"not json"), skilldesc);
+        assert_eq!(malformed.skill(8).and_then(|s| s.name.as_deref()), Some("Modifier Name"));
+        assert_eq!(malformed.monster(1), Some("Zombie"));
     }
 
     #[test]
