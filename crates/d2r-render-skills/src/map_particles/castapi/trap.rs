@@ -237,6 +237,7 @@ impl MonsterProjectile {
 /// Model missile flight queued by a connected monster ranged attack (e.g. `cr_arrow1`, `skbowarrow1`, `raven1`, `blowgun`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MonsterModelLaunch {
+    pub owner_id: u32,
     pub missile: String,
     pub origin: [f32; 3],
     pub dir: [f32; 3],
@@ -850,7 +851,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                 let Some(spec) = resolve_monster_missile(read, &tables, mname, "") else { continue };
                 match spec {
                     MonsterMissileSpec::Model { missile, speed_world_per_s, range_s } => {
-                        models.push(MonsterModelLaunch { missile, origin, dir, speed: speed_world_per_s, life_s: range_s, delay_s, prey });
+                        models.push(MonsterModelLaunch { owner_id: c.monster, missile, origin, dir, speed: speed_world_per_s, life_s: range_s, delay_s, prey });
                     }
                     MonsterMissileSpec::Particle(mut plan) => {
                         if mon_lower.starts_with("catapult") && plan.speed_world_per_s <= 0.0 {
@@ -943,7 +944,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                     match generic_monster_units(&cast, origin, aim, dir, &foes) {
                         Ok(found) if !found.is_empty() => {
                             let (model, program): (Vec<_>, Vec<_>) = found.into_iter().partition(|u| u.model_missile);
-                            models.extend(model.into_iter().filter_map(|u| model_launch(u, prey)));
+                            models.extend(model.into_iter().filter_map(|u| model_launch(u, prey, c.monster)));
                             start_monster_units(s, root_path, &c, origin, aim, program, models);
                             continue;
                         }
@@ -959,7 +960,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         } else {
                             0.0
                         };
-                        models.push(MonsterModelLaunch { missile, origin, dir, speed: speed_world_per_s, life_s: range_s, delay_s, prey });
+                        models.push(MonsterModelLaunch { owner_id: c.monster, missile, origin, dir, speed: speed_world_per_s, life_s: range_s, delay_s, prey });
                     }
                     MonsterMissileSpec::Particle(plan) => match sk.srvdofunc {
                         // Nova rings (PrimeIceNova 190, MephFrostNova 346, DiabFire 195, Baal Nova 316, Frost Nova 44, Nova 48, Poison Nova 92)
@@ -1686,9 +1687,9 @@ fn generic_monster_units(cast: &super::GenericCast, origin: [f32; 3], aim: [f32;
     })
 }
 
-fn model_launch(u: EffectUnit, prey: Prey) -> Option<MonsterModelLaunch> {
+fn model_launch(u: EffectUnit, prey: Prey, owner_id: u32) -> Option<MonsterModelLaunch> {
     let (_, dir) = u.motion.path(0.0);
-    Some(MonsterModelLaunch { missile: u.missile?, origin: u.anchor, dir, speed: u.motion.speed_at(0.0), life_s: u.life_s, delay_s: u.delay_s, prey })
+    Some(MonsterModelLaunch { owner_id, missile: u.missile?, origin: u.anchor, dir, speed: u.motion.speed_at(0.0), life_s: u.life_s, delay_s: u.delay_s, prey })
 }
 
 /// The direction and speed of a motion that goes straight on; None for every other motion.
@@ -1750,7 +1751,7 @@ fn start_monster_units(
             }
             if let Some(missile) = missile {
                 match c.prey() {
-                    Prey::Monsters => fx.end_at_monsters(&missile, skill),
+                    Prey::Monsters => fx.end_at_monsters(&missile, skill, c.monster),
                     Prey::Defenders => fx.end_at_defenders(&missile, course),
                     Prey::Unknown => {}
                 }

@@ -67,6 +67,9 @@ impl EffectMotion for Flown {
     fn advance_to(&self, age: f32) {
         self.inner.advance_to(age);
     }
+    fn update_outcome_born(&self, born_s: f64) {
+        self.inner.update_outcome_born(born_s);
+    }
     fn rotation_at(&self, t: f32) -> Option<[f32; 4]> {
         self.inner.rotation_at(t)
     }
@@ -164,12 +167,41 @@ pub(crate) fn finished(mut units: Vec<EffectUnit>) -> Vec<EffectUnit> {
     units
 }
 
+fn bind_unit_outcome(flight: &mut UnitFlight, unit: &EffectUnit) {
+    if flight.has_outcome() || !crate::map_particles::outcomes::is_active() {
+        return;
+    }
+    let Some(owner) = crate::map_particles::cast::player_owner(crate::classfx::double_throw::context_caster()) else {
+        return;
+    };
+    let (dir_hd, speed_hd_per_s) = match trap::straight_course(&*unit.motion, unit.life_s) {
+        Some((dir, speed)) => ([dir[0], dir[2]], speed),
+        None => {
+            let d = unit.motion.path(0.0).1;
+            ([d[0], d[2]], 0.0)
+        }
+    };
+    let base_s = crate::map_particles::outcomes::current_clock().unwrap_or_else(|| crate::map_particles::cast::clock(0.0));
+    let born_s = base_s + f64::from(unit.delay_s.max(0.0));
+    flight.bind_outcome(crate::map_particles::outcomes::FlightMeta {
+        owner,
+        skill_id: u16::try_from(flight.skill_id).unwrap_or(0),
+        missile_id: u16::try_from(flight.row.id).unwrap_or(0),
+        origin_hd: [unit.anchor[0], unit.anchor[2]],
+        dir_hd,
+        speed_hd_per_s,
+        born_s,
+        life_s: unit.life_s.max(0.0),
+    });
+}
+
 /// The monster contact of a unit's missile; None when a monster does not stop it.
 pub fn contact(hits: &Arc<HitCast>, unit: &EffectUnit) -> Option<Box<UnitFlight>> {
     let missile = unit.missile.as_deref().filter(|missile| hits.cast.stops_at_monsters(missile))?;
     let mut flight = UnitFlight::weapon(&missile_row(missile)?, unit.life_s, hits.cast.name(), hits.cast.skill(), 0)?;
     flight.set_caster_pierce(crate::classfx::double_throw::context_caster());
     flight.cast = Some(hits.clone());
+    bind_unit_outcome(&mut flight, unit);
     Some(flight)
 }
 
@@ -186,7 +218,9 @@ pub(crate) fn fly(contact: &mut UnitFlight, origin: [f32; 3], motion: &dyn Effec
             stopped = Some(strike.age_s);
             motion.flight().inspect(|end| end.strike(strike.age_s));
         }
-        push_unit_hit(UnitHitEvent { skill_id: contact.skill_id, skill: contact.skill.clone(), missile: contact.row.name.clone(), strike, dir, cast: contact.cast.clone() });
+        if strike.hit.client_dispatch {
+            push_unit_hit(UnitHitEvent { skill_id: contact.skill_id, skill: contact.skill.clone(), missile: contact.row.name.clone(), strike, dir, cast: contact.cast.clone() });
+        }
     }
     stopped
 }
@@ -202,7 +236,8 @@ static UNSEEN: Mutex<Vec<Unseen>> = Mutex::new(Vec::new());
 /// Most unseen missiles in the air.
 const UNSEEN_CAP: usize = 512;
 
-pub fn launch_unseen(unit: EffectUnit, contact: Box<UnitFlight>) {
+pub fn launch_unseen(unit: EffectUnit, mut contact: Box<UnitFlight>) {
+    bind_unit_outcome(&mut contact, &unit);
     let mut list = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
     if list.len() < UNSEEN_CAP {
         list.push(Unseen { contact, unit, born: None });
@@ -216,7 +251,11 @@ pub(crate) fn clear_unseen() -> usize {
 pub(crate) fn tick_unseen(now: f64) {
     let mut list = std::mem::take(&mut *UNSEEN.lock().unwrap_or_else(|e| e.into_inner()));
     list.retain_mut(|Unseen { contact, unit, born }| {
+        let is_new = born.is_none();
         let born = *born.get_or_insert(now + f64::from(unit.delay_s));
+        if is_new {
+            contact.update_outcome_born(born);
+        }
         if unit.motion.gone() {
             return false;
         }
@@ -233,3 +272,96 @@ pub(crate) fn tick_unseen(now: f64) {
 #[cfg(test)]
 #[path = "flight_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::*;
+    use crate::map_particles::castapi::Straight;
+    use crate::map_particles::hitend::take_unit_hits;
+    use crate::map_particles::outcomes::{
+        self, ClientOutcomeEvent, FLAG_STOPPED, OWNER_MONSTER, OWNER_PLAYER, OwnerRef,
+    };
+
+    #[test]
+    fn tick_unseen_silent_stop_strikes_flight_end_without_hit_event() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                outcomes::set_active(false);
+                clear_unseen();
+            }
+        }
+        let _mm_lock = crate::map_particles::castapi::modelmissile::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = outcomes::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = Reset;
+        clear_unseen();
+        outcomes::set_active(true);
+        outcomes::set_local_player(Some(66));
+        crate::classfx::double_throw::set_context_caster(None);
+        let owner = OwnerRef { kind: OWNER_PLAYER, id: 66 };
+        let target = OwnerRef { kind: OWNER_MONSTER, id: 801 };
+
+        let end = FlightEnd::new();
+        let unit = EffectUnit {
+            program: String::new(),
+            anchor: [10.0, 0.0, 10.0],
+            delay_s: 0.0,
+            life_s: 2.0,
+            offset: [0.0; 3],
+            track: None,
+            missile_frames: Some((50.0, 25.0)),
+            motion: Arc::new(Flown {
+                inner: Arc::new(Straight { dir: [1.0, 0.0, 0.0], speed: 40.0, range_s: 2.0 }),
+                end: end.clone(),
+                born: None,
+            }),
+            running_for_life: false,
+            hide_at_end: false,
+            light: false,
+            label: "unseen_outcome".into(),
+            host_ints: Vec::new(),
+            seed: None,
+            policies: Vec::new(),
+            missile: Some("outcome_unseen_carrier".into()),
+            model_missile: false,
+        };
+        let row = d2r_game::missile_collision::MissileRow {
+            name: "outcome_unseen_carrier".into(),
+            id: 77,
+            vel: 20,
+            max_vel: 20,
+            range: 50,
+            collide_type: 3,
+            collide_kill: true,
+            ..Default::default()
+        };
+        let contact = UnitFlight::weapon(&row, 2.0, "Carrier", 500, 0).expect("contact");
+        let _ = take_unit_hits();
+        launch_unseen(unit, contact);
+        tick_unseen(400.0);
+        outcomes::push_events_at(
+            400.0,
+            &[
+                ClientOutcomeEvent::Launch {
+                    guid: 9401,
+                    owner,
+                    skill_id: 500,
+                    missile_id: 77,
+                    origin_hd: [10.0, 10.0],
+                    dir_hd: [1.0, 0.0],
+                    pierce_budget: 0,
+                },
+                ClientOutcomeEvent::Contact {
+                    guid: 9401,
+                    target,
+                    cell_hd: [20.0, 10.0],
+                    flags: FLAG_STOPPED,
+                },
+            ],
+        );
+        tick_unseen(400.3);
+        assert!((end.age() - 0.25).abs() < 0.02, "unseen FlightEnd must be struck: {}", end.age());
+        let hits: Vec<_> = take_unit_hits().into_iter().filter(|e| e.missile == "outcome_unseen_carrier").collect();
+        assert!(hits.is_empty(), "silent unseen stop must not emit UnitHitEvent: {hits:?}");
+    }
+}

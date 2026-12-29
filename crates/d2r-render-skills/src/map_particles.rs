@@ -1944,6 +1944,9 @@ impl ParticleStreamer {
         // Sorceress cast missiles (live original programs).
         // skills: cast effects step by the cast clock (viewer dt), not by the frame counter.
         let cast_now = cast::clock(now);
+        if outcomes::is_active() {
+            outcomes::tick(cast_now);
+        }
         // Also when monster missile launches / ends wait (path Seam B); without it they waited for
         // the player's first cast and were drawn late (Andariel's first spray, observed on GPU).
         if !self.casts.is_empty()
@@ -2073,6 +2076,7 @@ pub mod castapi; // castapi: one file per castable skill (registry)
 pub(crate) mod generic; // generic: data-driven skill / missile presenter registries
 pub mod aura_turn; // aura-turn 1212: the classic aura turn for every tagged aura overlay (D2R_AURA_TURN_ALL=0 off)
 pub mod defenders; // Whom a monster's missile hits: players and their minions
+pub mod outcomes;
 pub mod hitend; // hitend: missile end at a hit, hit-effect host profiles
 pub mod enchant; // enchant: Enchant spiral, pvm update context on vfx_enchant (cast hook)
 pub mod shrinepair;

@@ -76,3 +76,31 @@ fn one_report_ends_one_javelin() {
 fn missiles_that_pass_through_are_not_followed() {
     assert!(HostileFlight::new(&MissileRow { collide_kill: false, ..javelin() }, [0.0; 3], [1.0, 0.0, 0.0], 45.0, 2.0).is_none());
 }
+
+#[test]
+fn load_sizes_resolves_monstats_ex_and_filters_non_attackable() {
+    let monstats2 = b"Id\tSizeX\tisAtt\nfallen1\t2\t1\nquillrat1\t1\t1\nnpc1\t2\t0\n";
+    let monstats = b"Id\tMonStatsEx\nfallen2\tFallen1\nquillrat6\tquillrat1\ntownfolk\tnpc1\nExpansion\t\n";
+    let read_both = |p: &str| match p {
+        "data/global/excel/monstats2.txt" => Ok(monstats2.to_vec()),
+        "data/global/excel/monstats.txt" => Ok(monstats.to_vec()),
+        _ => Err("missing".into()),
+    };
+    let mut b = Book { sizes: load_sizes(&read_both).expect("sizes"), ..Default::default() };
+    assert_eq!(b.attackable_size("fallen1"), Some(2));
+    assert_eq!(b.attackable_size("fallen2"), Some(2));
+    assert_eq!(b.attackable_size("FALLEN2"), Some(2));
+    assert_eq!(b.attackable_size("quillrat6"), Some(1));
+    assert_eq!(b.attackable_size("npc1"), None);
+    assert_eq!(b.attackable_size("townfolk"), None);
+    assert_eq!(b.attackable_size("expansion"), None);
+
+    let read_only_ms2 = |p: &str| match p {
+        "data/global/excel/monstats2.txt" => Ok(monstats2.to_vec()),
+        _ => Err("missing".into()),
+    };
+    b.sizes = load_sizes(&read_only_ms2).expect("fallback sizes");
+    assert_eq!(b.attackable_size("fallen1"), Some(2));
+    assert_eq!(b.attackable_size("fallen2"), None);
+    assert_eq!(b.attackable_size("npc1"), None);
+}

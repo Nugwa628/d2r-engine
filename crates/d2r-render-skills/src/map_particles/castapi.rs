@@ -962,6 +962,7 @@ pub trait EffectMotion: Send + Sync {
     }
     /// Advance a live path before the renderer and any generic collision consumer sample it.
     fn advance_to(&self, _age: f32) {}
+    fn update_outcome_born(&self, _born_s: f64) {}
     /// Full owner rotation (quaternion x, y, z, w) at age `t` for bone-attached units; None = the heading of `path`.
     fn rotation_at(&self, _t: f32) -> Option<[f32; 4]> {
         None
@@ -1104,6 +1105,9 @@ impl EffectMotion for Scaled {
     }
     fn advance_to(&self, age: f32) {
         self.inner.advance_to(age)
+    }
+    fn update_outcome_born(&self, born_s: f64) {
+        self.inner.update_outcome_born(born_s)
     }
     fn rotation_at(&self, t: f32) -> Option<[f32; 4]> {
         self.inner.rotation_at(t)

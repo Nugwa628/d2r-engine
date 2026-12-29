@@ -63,28 +63,30 @@ pub(crate) struct ModelLaunch {
     pub delay_s: f32,
     /// Ends the flight at the first monster (thrown weapons).
     pub contact: Option<Box<UnitFlight>>,
+    pub caster: Option<u32>,
 }
 static MODEL_LAUNCHES: Mutex<Vec<ModelLaunch>> = Mutex::new(Vec::new());
 
 /// Queue one model missile launch of another skill (Multiple Shot arrows, javelins) on the
 /// same frame clock. `delay_s` counts from the frame that takes the queue (the cast's attach). False when full.
 pub(crate) fn push_model_launch(missile: &str, origin: [f32; 3], dir: [f32; 3], speed: f32, life_s: f32, delay_s: f32) -> bool {
-    push_contact_launch(missile, origin, dir, speed, life_s, delay_s, None)
+    push_contact_launch(missile, origin, dir, speed, life_s, delay_s, None, context_caster())
 }
 
 /// [`push_model_launch`] of an arrow or bolt: it ends at the monster it hits unless the caster's pierce carries it on.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn push_arrow_launch(row: Option<&MissileRow>, skill: &str, skill_id: u32, missile: &str, origin: [f32; 3], dir: [f32; 3], speed: f32, life_s: f32, delay_s: f32) -> bool {
-    let contact = row.and_then(|row| UnitFlight::weapon(row, life_s, skill, skill_id, pierce_of(context_caster(), false)));
-    push_contact_launch(missile, origin, dir, speed, life_s, delay_s, contact)
+    let caster = context_caster();
+    let contact = row.and_then(|row| UnitFlight::weapon(row, life_s, skill, skill_id, pierce_of(caster, false)));
+    push_contact_launch(missile, origin, dir, speed, life_s, delay_s, contact, caster)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_contact_launch(missile: &str, origin: [f32; 3], dir: [f32; 3], speed: f32, life_s: f32, delay_s: f32, contact: Option<Box<UnitFlight>>) -> bool {
+fn push_contact_launch(missile: &str, origin: [f32; 3], dir: [f32; 3], speed: f32, life_s: f32, delay_s: f32, contact: Option<Box<UnitFlight>>, caster: Option<u32>) -> bool {
     MODEL_LAUNCHES.lock().is_ok_and(|mut q| {
         let room = q.len() < 256;
         if room {
-            q.push(ModelLaunch { missile: missile.to_string(), origin, dir, speed, life_s, delay_s, contact });
+            q.push(ModelLaunch { missile: missile.to_string(), origin, dir, speed, life_s, delay_s, contact, caster });
         }
         room
     })
@@ -426,7 +428,7 @@ impl CastSkill for DoubleThrow {
                     let delay_s = cast.release.time.max(0.) + release.time - first;
                     let release_rel = hand_rels.get(k).copied().flatten().or(cast.release_rel);
                     let route = format!("Double Throw {}", release.bone);
-                    launched += usize::from(super::throw::queue(super::throw::ThrowLaunch { missile, weapon: false, origin: cast.origin, target: cast.target, delay_s, release_rel, pierce: 0, route }));
+                    launched += usize::from(super::throw::queue(super::throw::ThrowLaunch { missile, weapon: false, origin: cast.origin, target: cast.target, delay_s, release_rel, pierce: 0, caster, route }));
                     continue;
                 }
                 let Some(missile) = source.missile_of.get(code) else {
@@ -446,7 +448,7 @@ impl CastSkill for DoubleThrow {
                     let delay_s = cast.release.time.max(0.) + release.time - first;
                     let contact = source.rows.get(missile).and_then(|row| UnitFlight::weapon(row, life_s, "Double Throw", ID, pierce_of(caster, true)));
                     if let Ok(mut q) = MODEL_LAUNCHES.lock() {
-                        q.push(ModelLaunch { missile: missile.clone(), origin: cast.origin, dir, speed, life_s, delay_s, contact });
+                        q.push(ModelLaunch { missile: missile.clone(), origin: cast.origin, dir, speed, life_s, delay_s, contact, caster });
                         launched += 1;
                     }
                     // Model-missile hands (throwing knives, javelins) emit no CastFx unit, so queue their

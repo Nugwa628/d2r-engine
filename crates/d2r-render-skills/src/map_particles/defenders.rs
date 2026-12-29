@@ -21,7 +21,7 @@ const SAME_HIT_S: f64 = 0.06;
 /// How close, in sub-tiles, a missile must pass for a report to end it (AUTHORED).
 const CLOSE: f32 = 4.0;
 /// `color_shift` of a revived monster.
-const REVIVED: u32 = 73;
+pub(crate) const REVIVED: u32 = 73;
 
 /// A player unit at the place the server has it, in the HD ground of the level plan.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,15 +71,60 @@ pub fn struck(player: bool, id: u32) {
     }
 }
 
+fn load_sizes(read: Read) -> Option<BTreeMap<String, u8>> {
+    let text = read("data/global/excel/monstats2.txt").ok()?;
+    let mut ex: BTreeMap<String, Option<u8>> = BTreeMap::new();
+    let mut sizes: BTreeMap<String, u8> = BTreeMap::new();
+    for r in super::cast::tsv_rows(&text).iter() {
+        let Some(id) = r.get("Id").map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let size = if r.get("isAtt").is_some_and(|v| v.trim() == "1") {
+            r.get("SizeX").and_then(|v| v.trim().parse::<u8>().ok())
+        } else {
+            None
+        };
+        ex.insert(id.clone(), size);
+        if let Some(s) = size {
+            sizes.insert(id, s);
+        }
+    }
+    if let Ok(monstats) = read("data/global/excel/monstats.txt") {
+        for r in super::cast::tsv_rows(&monstats).iter() {
+            let Some(id) = r.get("Id").map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            let Some(ex_id) = r.get("MonStatsEx").map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            if let Some(&size) = ex.get(&ex_id) {
+                match size {
+                    Some(s) => {
+                        sizes.insert(id, s);
+                    }
+                    None => {
+                        sizes.remove(&id);
+                    }
+                }
+            }
+        }
+    }
+    Some(sizes)
+}
+
 /// Reads who can be attacked, and how large it is.
 pub(crate) fn note_sizes(read: Read) {
-    let Ok(text) = read("data/global/excel/monstats2.txt") else { return };
-    let sizes = super::cast::tsv_rows(&text)
-        .iter()
-        .filter(|r| r.get("isAtt").is_some_and(|v| v.trim() == "1"))
-        .filter_map(|r| Some((r.get("Id")?.trim().to_ascii_lowercase(), r.get("SizeX")?.trim().parse().ok()?)))
-        .collect();
-    with_book(|b| b.sizes = sizes);
+    if let Some(sizes) = load_sizes(read) {
+        with_book(|b| b.sizes = sizes);
+    }
+}
+
+pub(crate) fn sizes_loaded() -> bool {
+    with_book(|b| !b.sizes.is_empty())
+}
+
+pub(crate) fn attackable_size(monstats: &str) -> Option<u8> {
+    with_book(|b| b.attackable_size(monstats))
 }
 
 fn cell(xz: [f32; 2]) -> [i64; 2] {
@@ -87,6 +132,10 @@ fn cell(xz: [f32; 2]) -> [i64; 2] {
 }
 
 impl Book {
+    fn attackable_size(&self, monstats: &str) -> Option<u8> {
+        self.sizes.get(&monstats.trim().to_ascii_lowercase()).copied()
+    }
+
     fn collect(&self, store: &crate::map_external_units::ExternalUnits) -> Vec<TargetUnit> {
         let players = self.players.iter().map(|p| TargetUnit { alive: p.alive, hostile_to_owner: true, ..TargetUnit::player(p.id | PLAYER_BIT, cell(p.ground_hd)) });
         let minions = store.iter().filter_map(|(key, u)| {
