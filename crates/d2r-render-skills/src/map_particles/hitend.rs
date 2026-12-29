@@ -287,6 +287,15 @@ pub struct UnitFlight {
     pub area_radius: Option<Result<i32, String>>,
     /// The mod cast this missile belongs to: its contact places that cast's own hit effects.
     pub(crate) cast: Option<Arc<super::castapi::HitCast>>,
+    outcome: Option<super::outcomes::FlightHandle>,
+}
+
+impl Drop for UnitFlight {
+    fn drop(&mut self) {
+        if let Some(handle) = self.outcome.take() {
+            super::outcomes::unregister_flight(handle);
+        }
+    }
 }
 
 /// Area-damage radius per skill id, noted by cast `plan` from the installed skills.txt row
@@ -701,6 +710,10 @@ pub fn units_on(skill_id: u32) -> bool {
         && std::env::var("D2R_CAST_UNITS").map_or(true, |v| v != "0")
 }
 
+pub(crate) fn tracks_missile_row(row: &MissileRow) -> bool {
+    row.vel != 0 && row.collide_type != 0 && (row.collide_kill || row.to_hit || row.srv_hit_func > 0)
+}
+
 impl UnitFlight {
     /// A straight missile from `origin` along the floor direction `dir` (the start and aim of `trace_dirs`).
     pub fn straight(row: Arc<MissileRow>, grid: Arc<CollisionGrid>, origin: [f32; 3], dir: [f32; 3], skill: &str, skill_id: u32) -> Self {
@@ -752,10 +765,32 @@ impl UnitFlight {
     }
     /// [`Self::set_pierce`] at the known chance of the casting player (`Caster::other`).
     pub(crate) fn set_caster_pierce(&mut self, caster: Option<u32>) {
-        use crate::classfx::double_throw::{ID, pierce_of};
+        use crate::classfx::{double_throw, throw};
         if self.row.pierce {
-            self.set_pierce(pierce_of(caster, self.skill_id == ID && crate::skill_identity::retail(ID)));
+            let thrown = matches!(self.skill_id, double_throw::ID | throw::ID)
+                && crate::skill_identity::retail(self.skill_id);
+            self.set_pierce(double_throw::pierce_of(caster, thrown));
         }
+    }
+
+    pub(crate) fn bind_outcome(&mut self, meta: super::outcomes::FlightMeta) {
+        if let Some(old) = self.outcome.take() {
+            super::outcomes::unregister_flight(old);
+        }
+        if !tracks_missile_row(&self.row) {
+            return;
+        }
+        self.outcome = super::outcomes::register_flight(meta);
+    }
+
+    pub(crate) fn update_outcome_born(&self, born_s: f64) {
+        if let Some(handle) = self.outcome {
+            super::outcomes::update_born(handle, born_s);
+        }
+    }
+
+    pub(crate) fn has_outcome(&self) -> bool {
+        self.outcome.is_some()
     }
     /// A path flight not yet advanced switches to the classic per-update
     /// unit test on `steps` (see [`UnitSteps`]). `D2R_CHARGED_CELLS=0` keeps the drawn-path sampling.
@@ -778,12 +813,12 @@ impl UnitFlight {
         if let Some(Err(e)) = &area_radius {
             println!("906 hitend {skill}: pSrvHitFunc {} area damage WITHHELD ({e})", row.srv_hit_func);
         }
-        Self { row, skill: skill.to_owned(), skill_id, contact_state, mode, frame0: None, ticks: 0, done: false, seen_alive: BTreeMap::new(), strikes: Vec::new(), area_radius, cast: None }
+        Self { row, skill: skill.to_owned(), skill_id, contact_state, mode, frame0: None, ticks: 0, done: false, seen_alive: BTreeMap::new(), strikes: Vec::new(), area_radius, cast: None, outcome: None }
     }
 
     /// Notes the living units shortly before the release ([`WATCH_S`]).
     pub(crate) fn watch(&mut self, units: &dyn Units) {
-        if self.row.collide_kill {
+        if self.outcome.is_none() && self.row.collide_kill {
             self.seen_alive.extend(units.targets().iter().map(|u| (u.id, 0)));
         }
     }
@@ -889,6 +924,111 @@ impl UnitFlight {
     ) -> Vec<Strike> {
         let frame0 = *self.frame0.get_or_insert(spawn_frame);
         let due = (age_s.max(0.0) * FRAMES_PER_SECOND as f32 + 1e-4).floor() as u32;
+        if let Some(handle) = self.outcome {
+            if self.done {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            for d in super::outcomes::poll(handle, age_s, pos_at) {
+                let pos_hd = resolve_outcome_pos(&d, units);
+                let y = pos_at(d.age_s)[1];
+                let world = [pos_hd[0], y, pos_hd[1]];
+                let cell = cell_of(world_to_q16(pos_hd[0], pos_hd[1]));
+                let tick = (d.age_s.max(0.0) * FRAMES_PER_SECOND as f32).round() as u32;
+                let mut hit = if d.wall {
+                    let mut h = hit_result(
+                        &self.row,
+                        if !self.row.client_col && self.row.always_explode {
+                            EndKind::RangeEnd
+                        } else {
+                            EndKind::Barrier
+                        },
+                    );
+                    h.kind = EndKind::Barrier;
+                    h.server_hit_func = None;
+                    h.server_hit_sub_missiles.clear();
+                    h
+                } else {
+                    hit_result(&self.row, EndKind::Unit)
+                };
+                let dispatch = if d.wall { hit.client_dispatch } else { d.landed || d.explode };
+                hit.removed = d.stopped;
+                hit.owner_stop_end_event = d.stopped;
+                hit.client_dispatch = dispatch;
+                if !dispatch {
+                    hit.client_hit_func = None;
+                    hit.client_hit_sub_missiles.clear();
+                    hit.explosion = None;
+                    hit.hit_sound = None;
+                }
+                let s = Strike {
+                    tick,
+                    age_s: d.age_s,
+                    world,
+                    cell,
+                    unit: d.target.map_or(0, |t| t.id),
+                    damaged: d.landed,
+                    dealt: false,
+                    removed: d.stopped,
+                    hit,
+                    area: false,
+                    cold: None,
+                };
+                self.strikes.push(s.clone());
+                out.push(s);
+                if d.stopped {
+                    self.done = true;
+                    break;
+                }
+            }
+            if !self.done && due > self.ticks {
+                let step = (due - self.ticks) as i32;
+                self.ticks = due;
+                let (ended, range_end) = match &mut self.mode {
+                    Mode::Tracer { tracer, .. } => {
+                        tracer.tick = due;
+                        tracer.frame -= step;
+                        let done = tracer.frame <= 0;
+                        (done, done)
+                    }
+                    Mode::Path { frame, .. } => {
+                        *frame -= step;
+                        let done = *frame <= 0;
+                        (done, done)
+                    }
+                    Mode::Steps { steps, .. } => (steps.due_after(due) >= steps.life, false),
+                };
+                if range_end
+                    && self.row.always_explode
+                    && crate::skill_identity::retail(self.skill_id)
+                    && matches!(self.skill_id, 16 | 27 | 31)
+                {
+                    let hit = hit_result(&self.row, EndKind::RangeEnd);
+                    if hit.client_dispatch {
+                        let end_pos = pos_at(age_s.max(0.0));
+                        let at_cell = cell_of(world_to_q16(end_pos[0], end_pos[2]));
+                        let world = [(2 * at_cell[0] + 1) as f32, end_pos[1], (2 * at_cell[1] + 1) as f32];
+                        let s = Strike {
+                            tick: self.ticks,
+                            age_s: self.ticks as f32 / FRAMES_PER_SECOND as f32,
+                            world,
+                            cell: at_cell,
+                            unit: 0,
+                            damaged: false,
+                            dealt: false,
+                            removed: true,
+                            hit,
+                            area: false,
+                            cold: None,
+                        };
+                        self.strikes.push(s.clone());
+                        out.push(s);
+                    }
+                }
+                self.done |= ended;
+            }
+            return out;
+        }
         let mut out = Vec::new();
         let holy_bolt = crate::skill_identity::retail(self.skill_id)
             && crate::classfx::holy_bolt::bolt_flight(self.skill_id, &self.row);
@@ -1068,6 +1208,39 @@ impl UnitFlight {
         }
         out
     }
+}
+
+fn resolve_outcome_pos(due: &super::outcomes::DueOutcome, units: &dyn Units) -> [f32; 2] {
+    let Some(target) = due.target else {
+        return due.pos_hd;
+    };
+    if target.kind == super::outcomes::OWNER_MONSTER {
+        let ext = crate::map_external_units::with_external_units(|store| {
+            store.iter().find_map(|(key, u)| {
+                ((key & 0xFFFF_FFFF) as u32 == target.id
+                    && u.pos[0].is_finite()
+                    && u.pos[2].is_finite())
+                    .then_some([u.pos[0], u.pos[2]])
+            })
+        });
+        if let Some(pos) = ext {
+            return pos;
+        }
+    }
+    let want_kind = if target.kind == super::outcomes::OWNER_PLAYER {
+        UnitType::Player
+    } else {
+        UnitType::Monster
+    };
+    for u in units.targets().into_iter().chain(units.fallen()) {
+        if u.kind == want_kind
+            && (u.id == target.id
+                || (want_kind == UnitType::Player && (u.id & 0x7FFF_FFFF) == target.id))
+        {
+            return [(2 * u.cell[0] + 1) as f32, (2 * u.cell[1] + 1) as f32];
+        }
+    }
+    due.pos_hd
 }
 
 /// A ring of straight table missiles from `origin` (diablo DiabFire 195: 64 `diabfire` missiles of
@@ -1952,5 +2125,362 @@ Normal	1	1
         impact_host_pack(monfx::FALLEN_BLOODARC, &mut arc_cfg);
         assert!(arc_cfg.no_scene_hit);
         assert_eq!(arc_cfg.scene_collider, None);
+    }
+
+    #[test]
+    fn outcome_bound_pierce_flight_never_stops_locally_when_server_pierces() {
+        use super::super::outcomes::{
+            self, ClientOutcomeEvent, FlightMeta, OwnerRef, FLAG_LANDED, FLAG_PIERCED, FLAG_STOPPED, OWNER_MONSTER,
+            OWNER_PLAYER,
+        };
+        let _lock = outcomes::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        outcomes::set_active(true);
+        let origin = [11.0f32, 11.0];
+        let dir = [1.0f32, 0.0];
+        let speed = 40.0f32;
+        let row = MissileRow { pierce: true, last_collide: true, ..bolt_row() };
+        let mut units = List(
+            vec![TargetUnit::monster(9801, [15, 5], 2), TargetUnit::monster(9802, [25, 5], 2)],
+            Vec::new(),
+            true,
+        );
+        let pos = |age: f32| [origin[0] + dir[0] * speed * age, 2.0, origin[1] + dir[1] * speed * age];
+        for trial in 0..8u32 {
+            let t0 = 100.0 + f64::from(trial) * 2.0;
+            let guid = 8800 + trial;
+            let mut f = UnitFlight::weapon(&row, 2.0, "Attack", 0, 50).unwrap();
+            f.bind_outcome(FlightMeta {
+                owner: OwnerRef { kind: OWNER_PLAYER, id: 5 },
+                skill_id: 0,
+                missile_id: 6,
+                origin_hd: origin,
+                dir_hd: dir,
+                speed_hd_per_s: speed,
+                born_s: t0,
+                life_s: 2.0,
+            });
+            assert!(f.has_outcome());
+            outcomes::push_events_at(
+                t0,
+                &[
+                    ClientOutcomeEvent::Launch {
+                        guid,
+                        owner: OwnerRef { kind: OWNER_PLAYER, id: 5 },
+                        skill_id: 0,
+                        missile_id: 6,
+                        origin_hd: origin,
+                        dir_hd: dir,
+                        pierce_budget: 2,
+                    },
+                    ClientOutcomeEvent::Contact {
+                        guid,
+                        target: OwnerRef { kind: OWNER_MONSTER, id: 9801 },
+                        cell_hd: [31.0, 11.0],
+                        flags: FLAG_LANDED | FLAG_PIERCED,
+                    },
+                    ClientOutcomeEvent::Contact {
+                        guid,
+                        target: OwnerRef { kind: OWNER_MONSTER, id: 9802 },
+                        cell_hd: [51.0, 11.0],
+                        flags: FLAG_STOPPED | FLAG_LANDED,
+                    },
+                ],
+            );
+            let mid = f.advance(0.60, 0, &mut units, &pos);
+            assert_eq!(mid.len(), 1, "trial {trial}: {mid:?}");
+            assert!(!mid[0].removed && mid[0].damaged && mid[0].hit.client_dispatch && !f.done);
+            let end = f.advance(1.10, 0, &mut units, &pos);
+            assert_eq!(end.len(), 1, "trial {trial}: {end:?}");
+            assert!(end[0].removed && end[0].damaged && end[0].hit.client_dispatch && f.done);
+        }
+        outcomes::set_active(false);
+    }
+
+    #[test]
+    fn outcome_bound_flight_honors_drifted_hit_silent_miss_and_always_explode_miss() {
+        use super::super::outcomes::{
+            self, ClientOutcomeEvent, FlightMeta, OwnerRef, FLAG_EXPLODE, FLAG_LANDED, FLAG_STOPPED, OWNER_MONSTER,
+            OWNER_PLAYER,
+        };
+        let _lock = outcomes::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        outcomes::set_active(true);
+        let origin = [11.0f32, 11.0];
+        let dir = [1.0f32, 0.0];
+        let speed = 40.0f32;
+        let pos = |age: f32| [origin[0] + dir[0] * speed * age, 2.0, origin[1] + dir[1] * speed * age];
+        let mut drifted = List(vec![TargetUnit::monster(9901, [20, 18], 2)], Vec::new(), true);
+        let mut f_hit = UnitFlight::weapon(&bolt_row(), 2.0, "Attack", 0, 0).unwrap();
+        f_hit.bind_outcome(FlightMeta {
+            owner: OwnerRef { kind: OWNER_PLAYER, id: 1 },
+            skill_id: 0,
+            missile_id: 6,
+            origin_hd: origin,
+            dir_hd: dir,
+            speed_hd_per_s: speed,
+            born_s: 200.0,
+            life_s: 2.0,
+        });
+        outcomes::push_events_at(
+            200.0,
+            &[
+                ClientOutcomeEvent::Launch {
+                    guid: 9901,
+                    owner: OwnerRef { kind: OWNER_PLAYER, id: 1 },
+                    skill_id: 0,
+                    missile_id: 6,
+                    origin_hd: origin,
+                    dir_hd: dir,
+                    pierce_budget: 0,
+                },
+                ClientOutcomeEvent::Contact {
+                    guid: 9901,
+                    target: OwnerRef { kind: OWNER_MONSTER, id: 9901 },
+                    cell_hd: [41.0, 11.0],
+                    flags: FLAG_STOPPED | FLAG_LANDED,
+                },
+            ],
+        );
+        let s_hit = f_hit.advance(0.80, 0, &mut drifted, &pos);
+        assert_eq!(s_hit.len(), 1);
+        assert!(s_hit[0].removed && s_hit[0].damaged && s_hit[0].hit.client_dispatch && f_hit.done);
+        assert_eq!(s_hit[0].world, [41.0, 2.0, 37.0]);
+
+        let mut f_miss = UnitFlight::weapon(&bolt_row(), 2.0, "Attack", 0, 0).unwrap();
+        f_miss.bind_outcome(FlightMeta {
+            owner: OwnerRef { kind: OWNER_PLAYER, id: 1 },
+            skill_id: 0,
+            missile_id: 6,
+            origin_hd: origin,
+            dir_hd: dir,
+            speed_hd_per_s: speed,
+            born_s: 205.0,
+            life_s: 2.0,
+        });
+        outcomes::push_events_at(
+            205.0,
+            &[
+                ClientOutcomeEvent::Launch {
+                    guid: 9902,
+                    owner: OwnerRef { kind: OWNER_PLAYER, id: 1 },
+                    skill_id: 0,
+                    missile_id: 6,
+                    origin_hd: origin,
+                    dir_hd: dir,
+                    pierce_budget: 0,
+                },
+                ClientOutcomeEvent::Contact {
+                    guid: 9902,
+                    target: OwnerRef { kind: OWNER_MONSTER, id: 9901 },
+                    cell_hd: [41.0, 11.0],
+                    flags: FLAG_STOPPED,
+                },
+            ],
+        );
+        let s_miss = f_miss.advance(0.80, 0, &mut drifted, &pos);
+        assert_eq!(s_miss.len(), 1);
+        assert!(s_miss[0].removed && !s_miss[0].damaged && !s_miss[0].hit.client_dispatch && f_miss.done);
+        assert!(s_miss[0].hit.explosion.is_none() && s_miss[0].hit.hit_sound.is_none());
+
+        let exp_row = MissileRow { always_explode: true, ..bolt_row() };
+        let mut f_exp = UnitFlight::weapon(&exp_row, 2.0, "Exploding Arrow", 16, 0).unwrap();
+        f_exp.bind_outcome(FlightMeta {
+            owner: OwnerRef { kind: OWNER_PLAYER, id: 1 },
+            skill_id: 16,
+            missile_id: 6,
+            origin_hd: origin,
+            dir_hd: dir,
+            speed_hd_per_s: speed,
+            born_s: 210.0,
+            life_s: 2.0,
+        });
+        outcomes::push_events_at(
+            210.0,
+            &[
+                ClientOutcomeEvent::Launch {
+                    guid: 9903,
+                    owner: OwnerRef { kind: OWNER_PLAYER, id: 1 },
+                    skill_id: 16,
+                    missile_id: 6,
+                    origin_hd: origin,
+                    dir_hd: dir,
+                    pierce_budget: 0,
+                },
+                ClientOutcomeEvent::Contact {
+                    guid: 9903,
+                    target: OwnerRef { kind: OWNER_MONSTER, id: 9901 },
+                    cell_hd: [41.0, 11.0],
+                    flags: FLAG_STOPPED | FLAG_EXPLODE,
+                },
+            ],
+        );
+        let s_exp = f_exp.advance(0.80, 0, &mut drifted, &pos);
+        assert_eq!(s_exp.len(), 1);
+        assert!(s_exp[0].removed && !s_exp[0].damaged && s_exp[0].hit.client_dispatch && f_exp.done);
+        assert!(s_exp[0].hit.explosion.is_some());
+
+        let mut f_range = UnitFlight::weapon(&exp_row, 1.0, "Exploding Arrow", 16, 0).unwrap();
+        f_range.bind_outcome(FlightMeta {
+            owner: OwnerRef { kind: OWNER_PLAYER, id: 1 },
+            skill_id: 16,
+            missile_id: 6,
+            origin_hd: origin,
+            dir_hd: dir,
+            speed_hd_per_s: speed,
+            born_s: 215.0,
+            life_s: 1.0,
+        });
+        let s_range = f_range.advance(1.0, 0, &mut drifted, &pos);
+        assert_eq!(s_range.len(), 1);
+        assert!(s_range[0].removed && s_range[0].hit.client_dispatch && s_range[0].hit.kind == EndKind::RangeEnd && f_range.done);
+
+        let plain_arrow = MissileRow { client_col: false, always_explode: false, ..bolt_row() };
+        let mut f_wall = UnitFlight::weapon(&plain_arrow, 2.0, "Attack", 0, 0).unwrap();
+        f_wall.bind_outcome(FlightMeta {
+            owner: OwnerRef { kind: OWNER_PLAYER, id: 1 },
+            skill_id: 0,
+            missile_id: 6,
+            origin_hd: origin,
+            dir_hd: dir,
+            speed_hd_per_s: speed,
+            born_s: 220.0,
+            life_s: 2.0,
+        });
+        outcomes::push_events_at(
+            220.0,
+            &[
+                ClientOutcomeEvent::Launch {
+                    guid: 9904,
+                    owner: OwnerRef { kind: OWNER_PLAYER, id: 1 },
+                    skill_id: 0,
+                    missile_id: 6,
+                    origin_hd: origin,
+                    dir_hd: dir,
+                    pierce_budget: 0,
+                },
+                ClientOutcomeEvent::RetireWall { guid: 9904, cell_hd: [31.0, 11.0] },
+            ],
+        );
+        let s_wall = f_wall.advance(0.60, 0, &mut drifted, &pos);
+        assert_eq!(s_wall.len(), 1);
+        assert!(s_wall[0].removed && !s_wall[0].damaged && !s_wall[0].hit.client_dispatch && f_wall.done);
+        outcomes::set_active(false);
+    }
+
+    #[test]
+    fn untracked_stationary_and_passthrough_rows_do_not_bind_outcomes_and_keep_local_hits() {
+        use super::super::outcomes::{self, FlightMeta, OwnerRef, OWNER_PLAYER};
+        let _lock = outcomes::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        outcomes::set_active(true);
+        let meta = FlightMeta {
+            owner: OwnerRef { kind: OWNER_PLAYER, id: 2 },
+            skill_id: 44,
+            missile_id: 12,
+            origin_hd: [11.0, 11.0],
+            dir_hd: [1.0, 0.0],
+            speed_hd_per_s: 40.0,
+            born_s: 240.0,
+            life_s: 1.0,
+        };
+        let stationary = MissileRow { vel: 0, max_vel: 0, ..bolt_row() };
+        assert!(!tracks_missile_row(&stationary));
+        let mut f_stat = UnitFlight::weapon(&stationary, 1.0, "Fire Wall", 51, 0).unwrap();
+        f_stat.bind_outcome(meta);
+        assert!(!f_stat.has_outcome());
+
+        let passthrough = nova_row();
+        assert!(!tracks_missile_row(&passthrough));
+        let mut f_nova = UnitFlight::straight(Arc::new(passthrough), open_grid(64, 64), [11.0, 0.0, 11.0], [1.0, 0.0, 0.0], "Frost Nova", 44);
+        f_nova.bind_outcome(meta);
+        assert!(!f_nova.has_outcome());
+        let mut units = List(vec![TargetUnit::monster(9501, [12, 5], 2)], Vec::new(), true);
+        let hits = f_nova.advance(0.6, 0, &mut units, &floor);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].hit.client_dispatch && !hits[0].removed);
+
+        let to_hit_only = MissileRow { collide_kill: false, to_hit: true, srv_hit_func: 0, ..bolt_row() };
+        let srv_hit_only = MissileRow { collide_kill: false, to_hit: false, srv_hit_func: 1, ..bolt_row() };
+        assert!(tracks_missile_row(&to_hit_only));
+        assert!(tracks_missile_row(&srv_hit_only));
+        let mut f_th = UnitFlight::weapon(&to_hit_only, 1.0, "Attack", 0, 0).unwrap();
+        f_th.bind_outcome(meta);
+        assert!(f_th.has_outcome());
+        outcomes::set_active(false);
+    }
+
+    #[test]
+    fn retire_wall_dispatches_vfx_for_client_col_or_always_explode_only() {
+        use super::super::outcomes::{self, ClientOutcomeEvent, FlightMeta, OwnerRef, OWNER_PLAYER};
+        let _lock = outcomes::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        outcomes::set_active(true);
+        let origin = [11.0f32, 11.0];
+        let dir = [1.0f32, 0.0];
+        let speed = 40.0f32;
+        let pos = |age: f32| [origin[0] + dir[0] * speed * age, 2.0, origin[1] + dir[1] * speed * age];
+        let mut units = List(Vec::new(), Vec::new(), true);
+        let cases = [
+            (9951u32, 260.0, MissileRow { client_col: true, always_explode: false, ..bolt_row() }, true),
+            (9952u32, 262.0, MissileRow { client_col: false, always_explode: true, ..bolt_row() }, true),
+            (9953u32, 264.0, MissileRow { client_col: false, always_explode: false, ..bolt_row() }, false),
+        ];
+        for (guid, t0, row, expect_vfx) in cases {
+            let mut f = UnitFlight::weapon(&row, 2.0, "Test", 36, 0).unwrap();
+            f.bind_outcome(FlightMeta {
+                owner: OwnerRef { kind: OWNER_PLAYER, id: 3 },
+                skill_id: 36,
+                missile_id: 10,
+                origin_hd: origin,
+                dir_hd: dir,
+                speed_hd_per_s: speed,
+                born_s: t0,
+                life_s: 2.0,
+            });
+            outcomes::push_events_at(
+                t0,
+                &[
+                    ClientOutcomeEvent::Launch {
+                        guid,
+                        owner: OwnerRef { kind: OWNER_PLAYER, id: 3 },
+                        skill_id: 36,
+                        missile_id: 10,
+                        origin_hd: origin,
+                        dir_hd: dir,
+                        pierce_budget: 0,
+                    },
+                    ClientOutcomeEvent::RetireWall { guid, cell_hd: [31.0, 11.0] },
+                ],
+            );
+            let s = f.advance(0.60, 0, &mut units, &pos);
+            assert_eq!(s.len(), 1);
+            assert!(s[0].removed && s[0].hit.kind == EndKind::Barrier && f.done);
+            assert_eq!(s[0].hit.client_dispatch, expect_vfx);
+            assert_eq!(s[0].hit.explosion.is_some(), expect_vfx);
+            assert_eq!(s[0].hit.hit_sound.is_some(), expect_vfx);
+        }
+        outcomes::set_active(false);
+    }
+
+    #[test]
+    fn set_caster_pierce_applies_thrown_mastery_for_throw_skill_2() {
+        crate::classfx::double_throw::set_pierce(Some(93_002), 0, 100);
+        let mut units = List(
+            vec![TargetUnit::monster(9401, [20, 5], 2), TargetUnit::monster(9402, [30, 5], 2)],
+            Vec::new(),
+            false,
+        );
+        let row = MissileRow { name: "throwaxe".into(), pierce: true, ..bolt_row() };
+        let mut f = UnitFlight::straight(
+            Arc::new(row),
+            open_grid(64, 64),
+            [11.0, 0.0, 11.0],
+            [1.0, 0.0, 0.0],
+            "Throw",
+            crate::classfx::throw::ID,
+        );
+        f.set_caster_pierce(Some(93_002));
+        let hits: Vec<_> = (1..=60)
+            .flat_map(|k| f.advance(k as f32 / 25.0, 0, &mut units, &floor))
+            .map(|h| (h.unit, h.removed))
+            .collect();
+        assert_eq!(hits, [(9401, false), (9402, false)]);
     }
 }

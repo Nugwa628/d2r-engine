@@ -235,17 +235,58 @@ pub fn add_thrown_rows(rows: Vec<ModelRow>) {
 
 /// One thrown weapon flight of a model missile row, born at `born` (the
 /// cast clock; a later birth waits undrawn). False when the row is not a drawn model row (off, or not registered).
-pub(crate) fn launch_weapon(missile: &str, origin: [f32; 3], dir: [f32; 3], speed: f32, life_s: f32, born: f64, contact: Option<Box<UnitFlight>>) -> bool {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_weapon(
+    missile: &str,
+    origin: [f32; 3],
+    dir: [f32; 3],
+    speed: f32,
+    life_s: f32,
+    born: f64,
+    mut contact: Option<Box<UnitFlight>>,
+    caster: Option<u32>,
+) -> bool {
+    if let Some(flight) = contact.as_mut()
+        && !flight.has_outcome()
+        && super::super::outcomes::is_active()
+        && let Some(owner) = super::super::cast::player_owner(caster)
+    {
+        flight.bind_outcome(super::super::outcomes::FlightMeta {
+            owner,
+            skill_id: u16::try_from(flight.skill_id).unwrap_or(0),
+            missile_id: u16::try_from(flight.row.id).unwrap_or(0),
+            origin_hd: [origin[0], origin[2]],
+            dir_hd: [dir[0], dir[2]],
+            speed_hd_per_s: speed,
+            born_s: born,
+            life_s: life_s.max(0.0),
+        });
+    }
     launch_flight(missile, origin, dir, speed, life_s, born, contact, None)
 }
 
 /// A server unit's shot, which ends at whom it hits.
 pub(crate) fn launch_monster_shot(l: &super::trap::MonsterModelLaunch, now: f64) -> bool {
     use super::trap::Prey;
+    let born = now + f64::from(l.delay_s);
     let row = crate::map_particles::cast::missile_row(&l.missile);
-    let contact = row.as_ref().filter(|_| l.prey == Prey::Monsters).and_then(|row| UnitFlight::weapon(row, l.life_s, "Attack", crate::classfx::amazon::ATTACK, 0));
+    let mut contact = row.as_ref().filter(|_| l.prey == Prey::Monsters).and_then(|row| UnitFlight::weapon(row, l.life_s, "Attack", crate::classfx::amazon::ATTACK, 0));
+    if let Some(flight) = contact.as_mut()
+        && super::super::outcomes::is_active()
+    {
+        flight.bind_outcome(super::super::outcomes::FlightMeta {
+            owner: super::super::outcomes::OwnerRef { kind: super::super::outcomes::OWNER_MONSTER, id: l.owner_id },
+            skill_id: u16::try_from(flight.skill_id).unwrap_or(0),
+            missile_id: u16::try_from(flight.row.id).unwrap_or(0),
+            origin_hd: [l.origin[0], l.origin[2]],
+            dir_hd: [l.dir[0], l.dir[2]],
+            speed_hd_per_s: l.speed,
+            born_s: born,
+            life_s: l.life_s.max(0.0),
+        });
+    }
     let hostile = row.as_ref().filter(|_| l.prey == Prey::Defenders).and_then(|row| HostileFlight::new(row, l.origin, l.dir, l.speed, l.life_s));
-    launch_flight(&l.missile, l.origin, l.dir, l.speed, l.life_s, now + f64::from(l.delay_s), contact, hostile)
+    launch_flight(&l.missile, l.origin, l.dir, l.speed, l.life_s, born, contact, hostile)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -383,7 +424,7 @@ pub fn queue_contact_launch(
     motion: Arc<dyn super::EffectMotion>,
     life_s: f32,
     delay_s: f32,
-    contact: Option<Box<UnitFlight>>,
+    mut contact: Option<Box<UnitFlight>>,
 ) -> bool {
     if !modelmissile_on() {
         return false;
@@ -391,11 +432,36 @@ pub fn queue_contact_launch(
     let Some(row) = lookup_row(missile, false) else {
         return false;
     };
+    let delay_s = delay_s.max(0.0);
+    if let Some(flight) = contact.as_mut()
+        && !flight.has_outcome()
+        && super::super::outcomes::is_active()
+        && let Some(owner) = super::super::cast::player_owner(crate::classfx::double_throw::context_caster())
+    {
+        let (dir_hd, speed_hd_per_s) = match super::trap::straight_course(&*motion, life_s) {
+            Some((dir, speed)) => ([dir[0], dir[2]], speed),
+            None => {
+                let d = motion.path(0.0).1;
+                ([d[0], d[2]], 0.0)
+            }
+        };
+        let born_s = super::super::outcomes::current_clock().unwrap_or_else(|| super::super::cast::clock(0.0)) + f64::from(delay_s);
+        flight.bind_outcome(super::super::outcomes::FlightMeta {
+            owner,
+            skill_id: u16::try_from(flight.skill_id).unwrap_or(0),
+            missile_id: u16::try_from(flight.row.id).unwrap_or(0),
+            origin_hd: [origin[0], origin[2]],
+            dir_hd,
+            speed_hd_per_s,
+            born_s,
+            life_s: life_s.max(0.0),
+        });
+    }
     let mut q = PENDING_MOTION.lock().unwrap_or_else(|e| e.into_inner());
     if q.len() >= FLIGHT_CAP {
         q.remove(0);
     }
-    q.push(PendingMotionLaunch { row, origin, motion, life_s, delay_s: delay_s.max(0.0), contact });
+    q.push(PendingMotionLaunch { row, origin, motion, life_s, delay_s, contact });
     HAS_PENDING_MOTION.store(true, Ordering::Release);
     true
 }
@@ -522,6 +588,10 @@ pub fn tick(now: f64) {
     }
     let st = guard.get_or_insert_with(State::default);
     for q in queued {
+        let born = now + f64::from(q.delay_s.max(0.0));
+        if let Some(contact) = q.contact.as_ref() {
+            contact.update_outcome_born(born);
+        }
         push(
             st,
             Flight {
@@ -529,7 +599,7 @@ pub fn tick(now: f64) {
                 origin: q.origin,
                 motion: FlightMotion::Effect(q.motion),
                 life_s: q.life_s,
-                born: now + f64::from(q.delay_s.max(0.0)),
+                born,
                 shared: None,
                 contact: q.contact,
                 hostile: None,
@@ -579,7 +649,9 @@ pub fn tick(now: f64) {
                 if strike.removed {
                     f.life_s = f.life_s.min(strike.age_s);
                 }
-                push_unit_hit(UnitHitEvent { skill_id: contact.skill_id, skill: contact.skill.clone(), missile: contact.row.name.clone(), strike, dir: *dir, cast: None });
+                if strike.hit.client_dispatch {
+                    push_unit_hit(UnitHitEvent { skill_id: contact.skill_id, skill: contact.skill.clone(), missile: contact.row.name.clone(), strike, dir: *dir, cast: None });
+                }
             }
         }
         if let Some(end) = f.hostile.as_mut().and_then(|h| h.advance(t.min(f.life_s), f.born, now)) {
@@ -906,6 +978,120 @@ mod tests {
         tick(10.8);
         assert!(!has_pending_or_active(), "clears once last flight expires");
         assert!(worlds().is_empty());
+    }
+
+    #[test]
+    fn modelmissile_bound_to_outcomes_truncates_on_stop_and_continues_on_pierce() {
+        use crate::map_particles::hitend::take_unit_hits;
+        use crate::map_particles::outcomes::{
+            self, ClientOutcomeEvent, FLAG_LANDED, FLAG_PIERCED, FLAG_STOPPED, OWNER_MONSTER, OWNER_PLAYER, OwnerRef,
+        };
+
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                outcomes::set_active(false);
+                clear_for_test();
+            }
+        }
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _outcomes = outcomes::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = Reset;
+        clear_for_test();
+        outcomes::set_active(true);
+        outcomes::set_local_player(Some(88));
+        let owner = OwnerRef { kind: OWNER_PLAYER, id: 88 };
+        let target = OwnerRef { kind: OWNER_MONSTER, id: 601 };
+
+        let mut r = row();
+        r.missile = "outcome_model_arrow".into();
+        r.model = "data/hd/missiles/outcome_test/arrow.model".into();
+        add_thrown_rows(vec![r.clone()]);
+        let mrow = d2r_game::missile_collision::MissileRow {
+            name: "outcome_model_arrow".into(),
+            id: 6,
+            vel: 20,
+            max_vel: 20,
+            range: 50,
+            collide_type: 3,
+            collide_kill: true,
+            pierce: true,
+            hit_sound: "arrow_hit".into(),
+            ..Default::default()
+        };
+
+        // Arrow 1: pierces first monster at x=20 (0.25 s), then silently misses at x=30 (0.5 s).
+        let _ = take_unit_hits();
+        let contact1 = UnitFlight::weapon(&mrow, 2.0, "Attack", 0, 0);
+        assert!(launch_weapon("outcome_model_arrow", [10.0, 0.0, 10.0], [1.0, 0.0, 0.0], 40.0, 2.0, 200.0, contact1, None));
+        outcomes::push_events_at(
+            200.0,
+            &[
+                ClientOutcomeEvent::Launch {
+                    guid: 9201,
+                    owner,
+                    skill_id: 0,
+                    missile_id: 6,
+                    origin_hd: [10.0, 10.0],
+                    dir_hd: [1.0, 0.0],
+                    pierce_budget: 1,
+                },
+                ClientOutcomeEvent::Contact {
+                    guid: 9201,
+                    target,
+                    cell_hd: [20.0, 10.0],
+                    flags: FLAG_PIERCED | FLAG_LANDED,
+                },
+            ],
+        );
+        tick(200.3);
+        assert_eq!(worlds().iter().filter(|(p, _)| p == &r.model).count(), 1, "pierced arrow must keep flying");
+        let pierce_hits: Vec<_> = take_unit_hits().into_iter().filter(|e| e.missile == "outcome_model_arrow").collect();
+        assert_eq!(pierce_hits.len(), 1);
+        assert!(!pierce_hits[0].strike.removed && pierce_hits[0].strike.hit.client_dispatch);
+
+        outcomes::push_events_at(
+            200.45,
+            &[ClientOutcomeEvent::Contact {
+                guid: 9201,
+                target: OwnerRef { kind: OWNER_MONSTER, id: 602 },
+                cell_hd: [30.0, 10.0],
+                flags: FLAG_STOPPED,
+            }],
+        );
+        tick(200.55);
+        assert!(worlds().iter().all(|(p, _)| p != &r.model), "silent STOPPED must truncate life_s");
+        let miss_hits: Vec<_> = take_unit_hits().into_iter().filter(|e| e.missile == "outcome_model_arrow").collect();
+        assert!(miss_hits.is_empty(), "silent STOPPED must not emit UnitHitEvent: {miss_hits:?}");
+
+        // Arrow 2: STOPPED | LANDED truncates life_s and emits UnitHitEvent.
+        let contact2 = UnitFlight::weapon(&mrow, 2.0, "Attack", 0, 0);
+        assert!(launch_weapon("outcome_model_arrow", [10.0, 0.0, 10.0], [1.0, 0.0, 0.0], 40.0, 2.0, 201.0, contact2, None));
+        outcomes::push_events_at(
+            201.0,
+            &[
+                ClientOutcomeEvent::Launch {
+                    guid: 9202,
+                    owner,
+                    skill_id: 0,
+                    missile_id: 6,
+                    origin_hd: [10.0, 10.0],
+                    dir_hd: [1.0, 0.0],
+                    pierce_budget: 0,
+                },
+                ClientOutcomeEvent::Contact {
+                    guid: 9202,
+                    target,
+                    cell_hd: [20.0, 10.0],
+                    flags: FLAG_STOPPED | FLAG_LANDED,
+                },
+            ],
+        );
+        tick(201.3);
+        assert!(worlds().iter().all(|(p, _)| p != &r.model), "landed stop must prune arrow");
+        let stop_hits: Vec<_> = take_unit_hits().into_iter().filter(|e| e.missile == "outcome_model_arrow").collect();
+        assert_eq!(stop_hits.len(), 1);
+        assert!(stop_hits[0].strike.removed && stop_hits[0].strike.hit.client_dispatch);
     }
 
     fn read(rel: &str) -> std::result::Result<Vec<u8>, String> {

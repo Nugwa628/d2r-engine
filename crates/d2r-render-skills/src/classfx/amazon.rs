@@ -225,7 +225,91 @@ struct GuidedArrowMotion {
     source: Arc<GuidedArrowSource>,
     grid: Option<Arc<d2r_game::walkability::CollisionGrid>>,
     launch: [f32; 3],
+    outcome: Option<crate::map_particles::outcomes::FlightHandle>,
     motion: Mutex<GuidedFlight>,
+}
+
+impl Drop for GuidedArrowMotion {
+    fn drop(&mut self) {
+        if let Some(handle) = self.outcome.take() {
+            crate::map_particles::outcomes::unregister_flight(handle);
+        }
+    }
+}
+
+fn ext_hostile_size(u: &crate::map_external_units::ExternalUnit) -> Option<u32> {
+    if !u.mode.live()
+        || u.life <= 0.0
+        || u.color_shift == Some(crate::map_particles::defenders::REVIVED)
+        || is_friendly_or_trap(&u.monstats)
+    {
+        return None;
+    }
+    if crate::map_particles::defenders::sizes_loaded() {
+        crate::map_particles::defenders::attackable_size(&u.monstats).map(u32::from)
+    } else {
+        Some(2)
+    }
+}
+
+fn sample_guided(samples: &[GuidedSample], time: f32) -> ([f32; 3], [f32; 3]) {
+    let last = samples.len().saturating_sub(1);
+    let tick = (time * HZ).clamp(0.0, last as f32);
+    let i = tick.floor() as usize;
+    let sample = samples[i];
+    let next = samples[(i + 1).min(last)];
+    let delta = std::array::from_fn(|j| sample.delta[j] + (next.delta[j] - sample.delta[j]) * tick.fract());
+    (delta, sample.heading)
+}
+
+fn emit_guided_impact(
+    source: &GuidedArrowSource,
+    floor: [f32; 3],
+    dir: [f32; 3],
+    target: Option<crate::map_units::UnitId>,
+    wall: bool,
+) {
+    if let Some(impact) = &source.impact {
+        let clock = cast::clock(0.0);
+        let unit = EffectUnit {
+            missile: None,
+            program: impact.program.clone(),
+            anchor: floor,
+            delay_s: 0.0,
+            life_s: impact.range_s(),
+            offset: impact.offset,
+            track: None,
+            missile_frames: Some((impact.range_frames, HZ)),
+            motion: Arc::new(crate::map_particles::castapi::Fixed { dir }),
+            running_for_life: true,
+            hide_at_end: false,
+            light: true,
+            label: "Guided Arrow impact".into(),
+            host_ints: Vec::new(),
+            seed: None,
+            policies: Vec::new(),
+            model_missile: false,
+        };
+        super::ring_presentation::enqueue(super::ring_presentation::Presentation {
+            skill: GUIDED_ARROW,
+            name: "Guided Arrow",
+            missile: Some("teethexplode"),
+            event: "guided arrow impact",
+            clock: (clock * f64::from(HZ)) as u64,
+            target,
+            units: vec![unit],
+        });
+    }
+    if !source.row.hit_sound.is_empty() {
+        crate::map_particles::castapi::push_hit(crate::map_particles::castapi::HitEvent {
+            skill: "Guided Arrow".into(),
+            missile: source.flight.missile.clone(),
+            after_cast_s: 0.0,
+            world: floor,
+            hit_sound: Some(source.row.hit_sound.clone()),
+            wall,
+        });
+    }
 }
 
 /// Advances `tracer` one 25 Hz tick: on the local collision grid when present (`grid.width > 0 && grid.height > 0`),
@@ -297,13 +381,7 @@ fn guided_footprint_delta(a: [i64; 2], b: [i64; 2], missile: u8, target: u32) ->
 impl crate::map_particles::castapi::EffectMotion for GuidedArrowMotion {
     fn path(&self, time: f32) -> ([f32; 3], [f32; 3]) {
         let motion = self.motion.lock().unwrap_or_else(|p| p.into_inner());
-        let last = motion.samples.len().saturating_sub(1);
-        let tick = (time * HZ).clamp(0.0, last as f32);
-        let i = tick.floor() as usize;
-        let sample = motion.samples[i];
-        let next = motion.samples[(i + 1).min(last)];
-        let delta = std::array::from_fn(|j| sample.delta[j] + (next.delta[j] - sample.delta[j]) * tick.fract());
-        (delta, sample.heading)
+        sample_guided(&motion.samples, time)
     }
 
     fn speed_at(&self, _time: f32) -> f32 {
@@ -314,139 +392,142 @@ impl crate::map_particles::castapi::EffectMotion for GuidedArrowMotion {
         self.motion.lock().ok()?.ended
     }
 
+    fn update_outcome_born(&self, born_s: f64) {
+        if let Some(handle) = self.outcome {
+            crate::map_particles::outcomes::update_born(handle, born_s);
+        }
+    }
+
     fn advance_to(&self, age: f32) {
         use d2r_game::missile_collision::{End, TickOutcome, UnitHit, UnitQuery, aim_to_cell_q12, cell_of, q16_to_world, world_to_q16};
         let due = (age * HZ + 1e-6).floor().max(0.0) as u32;
         let Ok(mut flight) = self.motion.lock() else {
             return;
         };
-        if flight.ended.is_some() || flight.tracer.tick >= due {
+        if flight.ended.is_some() || (self.outcome.is_none() && flight.tracer.tick >= due) {
             return;
         }
         let reaim_ticks = self.source.reaim_ticks.max(1);
         let radius = self.source.acquire_radius_hd;
-        crate::map_units::with_units(|registry| {
-            while flight.tracer.tick < due {
-                let cur_world = q16_to_world(flight.tracer.pos);
-                let mut target_info = flight.target.and_then(|id| {
-                    let u = registry.unit(id)?;
-                    u.targetable().then(|| (id as u32, cell_of(world_to_q16(u.pos[0], u.pos[2])), u.size[0]))
-                });
-                if target_info.is_none() {
-                    target_info = flight.ext_target.and_then(|key| {
-                        crate::map_external_units::with_external_units(|store| {
-                            let u = store.get(key)?;
-                            (u.mode.live() && u.life > 0.0 && !is_friendly_or_trap(&u.monstats))
-                                .then(|| ((key & 0xFFFF_FFFF) as u32, cell_of(world_to_q16(u.pos[0], u.pos[2])), 2u32))
-                        })
+        let mut outcome_end: Option<f32> = None;
+        if flight.tracer.tick < due {
+            crate::map_units::with_units(|registry| {
+                while flight.tracer.tick < due {
+                    let cur_world = q16_to_world(flight.tracer.pos);
+                    let mut target_info = flight.target.and_then(|id| {
+                        let u = registry.unit(id)?;
+                        u.targetable().then(|| (id as u32, cell_of(world_to_q16(u.pos[0], u.pos[2])), u.size[0]))
                     });
-                }
-                // Ground-cast / lost-target acquisition on re-aim ticks within Param2 (15 subtiles = 30 HD).
-                if target_info.is_none() && flight.tracer.frame > 0 && flight.tracer.frame % reaim_ticks == 0 {
-                    if let Some((id, pos, size)) = registry
-                        .units()
-                        .iter()
-                        .filter(|u| u.targetable() && !crate::corpse::in_town(registry, u.pos))
-                        .filter_map(|u| {
-                            let d = (u.pos[0] - cur_world[0]).hypot(u.pos[2] - cur_world[1]);
-                            (d <= radius).then_some((d, u.id, u.pos, u.size[0]))
-                        })
-                        .min_by(|a, b| a.0.total_cmp(&b.0))
-                        .map(|(_, id, pos, size)| (id, pos, size))
-                    {
-                        flight.target = Some(id);
-                        target_info = Some((id as u32, cell_of(world_to_q16(pos[0], pos[2])), size));
-                    } else if let Some((key, pos)) = crate::map_external_units::with_external_units(|store| {
-                        store
+                    if target_info.is_none() {
+                        target_info = flight.ext_target.and_then(|key| {
+                            crate::map_external_units::with_external_units(|store| {
+                                let u = store.get(key)?;
+                                let size = ext_hostile_size(u)?;
+                                Some(((key & 0xFFFF_FFFF) as u32, cell_of(world_to_q16(u.pos[0], u.pos[2])), size))
+                            })
+                        });
+                    }
+                    // Ground-cast / lost-target acquisition on re-aim ticks within Param2 (15 subtiles = 30 HD).
+                    if target_info.is_none() && flight.tracer.frame > 0 && flight.tracer.frame % reaim_ticks == 0 {
+                        if let Some((id, pos, size)) = registry
+                            .units()
                             .iter()
-                            .filter(|(_, u)| u.mode.live() && u.life > 0.0 && !is_friendly_or_trap(&u.monstats))
-                            .filter_map(|(key, u)| {
+                            .filter(|u| u.targetable() && !crate::corpse::in_town(registry, u.pos))
+                            .filter_map(|u| {
                                 let d = (u.pos[0] - cur_world[0]).hypot(u.pos[2] - cur_world[1]);
-                                (d <= radius).then_some((d, key, u.pos))
+                                (d <= radius).then_some((d, u.id, u.pos, u.size[0]))
                             })
                             .min_by(|a, b| a.0.total_cmp(&b.0))
-                            .map(|(_, key, pos)| (key, pos))
-                    }) {
-                        flight.ext_target = Some(key);
-                        target_info = Some(((key & 0xFFFF_FFFF) as u32, cell_of(world_to_q16(pos[0], pos[2])), 2u32));
-                    }
-                }
-                let tracer = &mut flight.tracer;
-                if let Some((_, cell, size)) = target_info {
-                    let [x, z] = guided_footprint_delta(cell_of(tracer.pos), cell, tracer.size, size);
-                    let distance = (x.max(z) + x.min(z) / 2) as i32;
-                    if tracer.frame > 0 && tracer.frame % reaim_ticks == 0 && (1..=24).contains(&distance) {
-                        let next_dir = aim_to_cell_q12(tracer.pos, cell);
-                        if next_dir != [0; 2] {
-                            tracer.dir_q12 = next_dir;
+                            .map(|(_, id, pos, size)| (id, pos, size))
+                        {
+                            flight.target = Some(id);
+                            target_info = Some((id as u32, cell_of(world_to_q16(pos[0], pos[2])), size));
+                        } else if let Some((key, pos, size)) = crate::map_external_units::with_external_units(|store| {
+                            store
+                                .iter()
+                                .filter_map(|(key, u)| {
+                                    let size = ext_hostile_size(u)?;
+                                    let d = (u.pos[0] - cur_world[0]).hypot(u.pos[2] - cur_world[1]);
+                                    (d <= radius).then_some((d, key, u.pos, size))
+                                })
+                                .min_by(|a, b| a.0.total_cmp(&b.0))
+                                .map(|(_, key, pos, size)| (key, pos, size))
+                        }) {
+                            flight.ext_target = Some(key);
+                            target_info = Some(((key & 0xFFFF_FFFF) as u32, cell_of(world_to_q16(pos[0], pos[2])), size));
                         }
                     }
-                }
-                let mut contact = |query: UnitQuery| {
-                    let (id, cell, size) = target_info?;
-                    (guided_footprint_delta(query.cell, cell, query.size, size) == [0; 2])
-                        .then_some(UnitHit { cell: query.cell, unit: id })
-                };
-                let end = tick_guided(tracer, self.grid.as_deref(), Some(&mut contact));
-                let [x, z] = q16_to_world(tracer.pos);
-                let dir = guided_heading(tracer.dir_q12);
-                flight.samples.push(GuidedSample {
-                    delta: [x - self.launch[0], 0.0, z - self.launch[2]],
-                    heading: dir,
-                });
-                let TickOutcome::Ended(end) = end else {
-                    continue;
-                };
-                flight.ended = Some(end.tick as f32 / HZ);
-                let floor = [x, self.launch[1], z];
-                let hit_unit = matches!(end.end, End::Unit(_));
-                let hit_wall = matches!(end.end, End::Barrier(_));
-                if (hit_unit || hit_wall || self.source.row.always_explode) && !crate::corpse::in_town(registry, floor) {
-                    if let Some(impact) = &self.source.impact {
-                        let clock = cast::clock(0.0);
-                        let unit = EffectUnit {
-                            missile: None,
-                            program: impact.program.clone(),
-                            anchor: floor,
-                            delay_s: 0.0,
-                            life_s: impact.range_s(),
-                            offset: impact.offset,
-                            track: None,
-                            missile_frames: Some((impact.range_frames, HZ)),
-                            motion: Arc::new(crate::map_particles::castapi::Fixed { dir }),
-                            running_for_life: true,
-                            hide_at_end: false,
-                            light: true,
-                            label: "Guided Arrow impact".into(),
-                            host_ints: Vec::new(),
-                            seed: None,
-                            policies: Vec::new(),
-                            model_missile: false,
+                    let tracer = &mut flight.tracer;
+                    if let Some((_, cell, size)) = target_info {
+                        let [x, z] = guided_footprint_delta(cell_of(tracer.pos), cell, tracer.size, size);
+                        let distance = (x.max(z) + x.min(z) / 2) as i32;
+                        if tracer.frame > 0 && tracer.frame % reaim_ticks == 0 && (1..=24).contains(&distance) {
+                            let next_dir = aim_to_cell_q12(tracer.pos, cell);
+                            if next_dir != [0; 2] {
+                                tracer.dir_q12 = next_dir;
+                            }
+                        }
+                    }
+                    let end = if self.outcome.is_some() {
+                        tick_guided(tracer, self.grid.as_deref(), None)
+                    } else {
+                        let mut contact = |query: UnitQuery| {
+                            let (id, cell, size) = target_info?;
+                            (guided_footprint_delta(query.cell, cell, query.size, size) == [0; 2])
+                                .then_some(UnitHit { cell: query.cell, unit: id })
                         };
-                        super::ring_presentation::enqueue(super::ring_presentation::Presentation {
-                            skill: GUIDED_ARROW,
-                            name: "Guided Arrow",
-                            missile: Some("teethexplode"),
-                            event: "guided arrow impact",
-                            clock: (clock * f64::from(HZ)) as u64,
-                            target: flight.target,
-                            units: vec![unit],
-                        });
+                        tick_guided(tracer, self.grid.as_deref(), Some(&mut contact))
+                    };
+                    let [x, z] = q16_to_world(tracer.pos);
+                    let dir = guided_heading(tracer.dir_q12);
+                    flight.samples.push(GuidedSample {
+                        delta: [x - self.launch[0], 0.0, z - self.launch[2]],
+                        heading: dir,
+                    });
+                    let TickOutcome::Ended(end) = end else {
+                        continue;
+                    };
+                    if self.outcome.is_some() {
+                        outcome_end = Some(end.tick as f32 / HZ);
+                        break;
                     }
-                    if !self.source.row.hit_sound.is_empty() {
-                        crate::map_particles::castapi::push_hit(crate::map_particles::castapi::HitEvent {
-                            skill: "Guided Arrow".into(),
-                            missile: self.source.flight.missile.clone(),
-                            after_cast_s: 0.0,
-                            world: floor,
-                            hit_sound: Some(self.source.row.hit_sound.clone()),
-                            wall: hit_wall,
-                        });
+                    flight.ended = Some(end.tick as f32 / HZ);
+                    let floor = [x, self.launch[1], z];
+                    let hit_unit = matches!(end.end, End::Unit(_));
+                    let hit_wall = matches!(end.end, End::Barrier(_));
+                    if (hit_unit || hit_wall || self.source.row.always_explode) && !crate::corpse::in_town(registry, floor) {
+                        emit_guided_impact(&self.source, floor, dir, flight.target, hit_wall);
                     }
+                    break;
                 }
-                break;
+            });
+        }
+        if let Some(handle) = self.outcome {
+            let launch = self.launch;
+            let samples = &flight.samples;
+            let pos_at = |t: f32| {
+                let (delta, _) = sample_guided(samples, t);
+                [launch[0] + delta[0], launch[1] + delta[1], launch[2] + delta[2]]
+            };
+            for due_out in crate::map_particles::outcomes::poll(handle, age, &pos_at) {
+                let floor = [due_out.pos_hd[0], launch[1], due_out.pos_hd[1]];
+                let (_, dir) = sample_guided(&flight.samples, due_out.age_s);
+                if (due_out.landed || due_out.explode)
+                    && !crate::map_units::with_units(|registry| crate::corpse::in_town(registry, floor))
+                {
+                    emit_guided_impact(&self.source, floor, dir, flight.target, due_out.wall);
+                }
+                if due_out.stopped {
+                    flight.ended = Some(due_out.age_s);
+                    break;
+                }
             }
-        });
+            if flight.ended.is_none()
+                && let Some(end_s) = outcome_end
+            {
+                flight.ended = Some(end_s);
+            }
+        }
     }
 }
 
@@ -509,7 +590,7 @@ impl CastSkill for GuidedArrow {
                 crate::map_external_units::with_external_units(|store| {
                     store
                         .iter()
-                        .filter(|(_, u)| u.mode.live() && u.life > 0.0 && !is_friendly_or_trap(&u.monstats))
+                        .filter(|(_, u)| ext_hostile_size(u).is_some())
                         .filter_map(|(key, u)| {
                             let d = (u.pos[0] - cast.target[0]).hypot(u.pos[2] - cast.target[2]);
                             (d <= 8.0).then_some((d, key, u.pos))
@@ -539,10 +620,30 @@ impl CastSkill for GuidedArrow {
                 UnknownPolicy::Block
             };
             let tracer = MissileTracer::new(&source.row, from, dir, None, unknown);
+            let outcome = if crate::map_particles::outcomes::is_active()
+                && crate::map_particles::hitend::tracks_missile_row(&source.row)
+            {
+                cast::player_owner(super::double_throw::context_caster()).and_then(|owner| {
+                    let base_s = crate::map_particles::outcomes::current_clock().unwrap_or_else(|| cast::clock(0.0));
+                    crate::map_particles::outcomes::register_flight(crate::map_particles::outcomes::FlightMeta {
+                        owner,
+                        skill_id: GUIDED_ARROW as u16,
+                        missile_id: u16::try_from(source.row.id).unwrap_or(0),
+                        origin_hd: [cast.origin[0], cast.origin[2]],
+                        dir_hd: [init_heading[0], init_heading[2]],
+                        speed_hd_per_s: 0.0,
+                        born_s: base_s + f64::from(unit.delay_s.max(0.0)),
+                        life_s: unit.life_s.max(0.0),
+                    })
+                })
+            } else {
+                None
+            };
             unit.motion = Arc::new(GuidedArrowMotion {
                 source: source.clone(),
                 grid,
                 launch: cast.origin,
+                outcome,
                 motion: Mutex::new(GuidedFlight {
                     tracer,
                     samples: vec![GuidedSample { delta: [0.0; 3], heading: init_heading }],
@@ -717,8 +818,8 @@ impl CastSkill for MultipleShot {
             let src = SHOT.lock().ok().and_then(|s| s.clone()).ok_or("Multiple Shot source unavailable")?;
             let level = level(MULTIPLE_SHOT);
             let count = multiple_count(src.p1, src.p2, level);
-            // weapon class 1 (bow) shoots cltmissilea, any other class cltmissileb; fall back to clip prefix when local arms are empty.
-            let arms = super::double_throw::arms();
+            // weapon class 1 (bow) shoots cltmissilea, any other class cltmissileb; fall back to clip prefix when arms are empty.
+            let arms = super::double_throw::arms_of(super::double_throw::context_caster());
             let bow = arms
                 .iter()
                 .flatten()
@@ -1258,7 +1359,7 @@ impl CastSkill for Strafe {
             let src = STRAFE_SRC.lock().ok().and_then(|s| s.clone()).ok_or("Strafe source unavailable")?;
             let level = level(STRAFE);
             let (min_a, max_a) = strafe_bounds(src.p3, src.p4, level);
-            let arms = super::double_throw::arms();
+            let arms = super::double_throw::arms_of(super::double_throw::context_caster());
             let bow = arms
                 .iter()
                 .flatten()
@@ -1273,6 +1374,7 @@ impl CastSkill for Strafe {
                 for (_, u) in store.iter() {
                     if matches!(u.mode, crate::map_units::UnitMode::Death | crate::map_units::UnitMode::Dead)
                         || u.life <= 0.0
+                        || u.color_shift == Some(crate::map_particles::defenders::REVIVED)
                         || is_friendly_or_trap(&u.monstats)
                     {
                         continue;
@@ -1679,6 +1781,182 @@ mod tests {
         assert_eq!(hops[2], ([14.0, 0.0, 0.0], [6.0, 0.0, 0.0]));
         // Solo target: no self-hop.
         assert!(lightning_chain_hops([0.0, 0.0, 0.0], &[(10, [0.0, 0.0, 0.0])], 40.0, 3).is_empty());
+    }
+
+    #[test]
+    fn guided_arrow_bound_to_outcomes_defers_stop_to_server_contact() {
+        use crate::map_particles::castapi::EffectMotion;
+        use crate::map_particles::outcomes::{
+            self, ClientOutcomeEvent, FLAG_LANDED, FLAG_STOPPED, FlightMeta, OWNER_MONSTER, OWNER_PLAYER, OwnerRef,
+        };
+        use d2r_game::missile_collision::{MissileTracer, UnknownPolicy, aim_to_cell_q12, cell_of, world_to_q16};
+
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                outcomes::set_active(false);
+            }
+        }
+        let _mm_lock = crate::map_particles::castapi::modelmissile::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = outcomes::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = Reset;
+        outcomes::set_active(true);
+        outcomes::set_local_player(Some(99));
+        let owner = OwnerRef { kind: OWNER_PLAYER, id: 99 };
+        let target = OwnerRef { kind: OWNER_MONSTER, id: 700 };
+
+        let row = MissileRow {
+            name: "guidedarrow".into(),
+            id: 22,
+            vel: 24,
+            max_vel: 24,
+            range: 60,
+            collide_type: 3,
+            collide_kill: true,
+            size: 1,
+            hit_sound: "arrow_hit".into(),
+            ..Default::default()
+        };
+        let source = Arc::new(GuidedArrowSource {
+            flight: empty_plan(GUIDED_ARROW, "Guided Arrow", "guidedarrow"),
+            impact: None,
+            row: row.clone(),
+            reaim_ticks: 5,
+            acquire_radius_hd: 30.0,
+        });
+        let launch = [10.0, 0.0, 10.0];
+        let from = world_to_q16(launch[0], launch[2]);
+        let dir_q12 = aim_to_cell_q12(from, cell_of(world_to_q16(50.0, 10.0)));
+        let heading = guided_heading(dir_q12);
+        let make_motion = |born_s: f64| -> GuidedArrowMotion {
+            let handle = outcomes::register_flight(FlightMeta {
+                owner,
+                skill_id: GUIDED_ARROW as u16,
+                missile_id: row.id as u16,
+                origin_hd: [launch[0], launch[2]],
+                dir_hd: [heading[0], heading[2]],
+                speed_hd_per_s: 0.0,
+                born_s,
+                life_s: 2.4,
+            });
+            GuidedArrowMotion {
+                source: source.clone(),
+                grid: None,
+                launch,
+                outcome: handle,
+                motion: Mutex::new(GuidedFlight {
+                    tracer: MissileTracer::new(&row, from, dir_q12, None, UnknownPolicy::UseFlags),
+                    samples: vec![GuidedSample { delta: [0.0; 3], heading }],
+                    target: None,
+                    ext_target: None,
+                    ended: None,
+                }),
+            }
+        };
+
+        // 1. Does not stop locally while outcomes is active, then stops with HitSound on STOPPED | LANDED.
+        let _ = crate::map_particles::castapi::take_hit_events();
+        let motion = make_motion(300.0);
+        outcomes::push_events_at(
+            300.0,
+            &[ClientOutcomeEvent::Launch {
+                guid: 9301,
+                owner,
+                skill_id: GUIDED_ARROW as u16,
+                missile_id: 22,
+                origin_hd: [10.0, 10.0],
+                dir_hd: [1.0, 0.0],
+                pierce_budget: 0,
+            }],
+        );
+        motion.advance_to(0.4);
+        assert_eq!(motion.end_s(), None, "must not stop locally when outcomes is active");
+
+        let (delta, _) = motion.path(0.4);
+        let cur_hd = [launch[0] + delta[0], launch[2] + delta[2]];
+        outcomes::push_events_at(
+            300.4,
+            &[ClientOutcomeEvent::Contact {
+                guid: 9301,
+                target,
+                cell_hd: cur_hd,
+                flags: FLAG_STOPPED | FLAG_LANDED,
+            }],
+        );
+        motion.advance_to(0.44);
+        assert!(motion.end_s().is_some(), "must stop on Contact(STOPPED)");
+        let sounds: Vec<_> = crate::map_particles::castapi::take_hit_events()
+            .into_iter()
+            .filter(|e| e.skill == "Guided Arrow")
+            .collect();
+        assert_eq!(sounds.len(), 1);
+
+        // 2. Silent STOPPED (!LANDED && !EXPLODE) stops without emitting HitSound.
+        let silent = make_motion(301.0);
+        outcomes::push_events_at(
+            301.0,
+            &[ClientOutcomeEvent::Launch {
+                guid: 9302,
+                owner,
+                skill_id: GUIDED_ARROW as u16,
+                missile_id: 22,
+                origin_hd: [10.0, 10.0],
+                dir_hd: [1.0, 0.0],
+                pierce_budget: 0,
+            }],
+        );
+        silent.advance_to(0.2);
+        let (sdelta, _) = silent.path(0.2);
+        outcomes::push_events_at(
+            301.2,
+            &[ClientOutcomeEvent::Contact {
+                guid: 9302,
+                target,
+                cell_hd: [launch[0] + sdelta[0], launch[2] + sdelta[2]],
+                flags: FLAG_STOPPED,
+            }],
+        );
+        silent.advance_to(0.24);
+        assert!(silent.end_s().is_some(), "must stop on silent Contact(STOPPED)");
+        let silent_sounds: Vec<_> = crate::map_particles::castapi::take_hit_events()
+            .into_iter()
+            .filter(|e| e.skill == "Guided Arrow")
+            .collect();
+        assert!(silent_sounds.is_empty(), "silent stop must not emit HitSound: {silent_sounds:?}");
+
+        // 3. Rebased born_s after an idle gap binds via EffectMotion::update_outcome_born.
+        let delayed = make_motion(302.0);
+        outcomes::push_events_at(
+            310.0,
+            &[ClientOutcomeEvent::Launch {
+                guid: 9303,
+                owner,
+                skill_id: GUIDED_ARROW as u16,
+                missile_id: 22,
+                origin_hd: [10.0, 10.0],
+                dir_hd: [1.0, 0.0],
+                pierce_budget: 0,
+            }],
+        );
+        delayed.update_outcome_born(310.02);
+        delayed.advance_to(0.2);
+        let (ddelta, _) = delayed.path(0.2);
+        outcomes::push_events_at(
+            310.22,
+            &[ClientOutcomeEvent::Contact {
+                guid: 9303,
+                target,
+                cell_hd: [launch[0] + ddelta[0], launch[2] + ddelta[2]],
+                flags: FLAG_STOPPED | FLAG_LANDED,
+            }],
+        );
+        delayed.advance_to(0.24);
+        assert!(delayed.end_s().is_some(), "rebased GuidedArrowMotion must bind and stop");
+        let rebased_sounds: Vec<_> = crate::map_particles::castapi::take_hit_events()
+            .into_iter()
+            .filter(|e| e.skill == "Guided Arrow")
+            .collect();
+        assert_eq!(rebased_sounds.len(), 1);
     }
 }
 

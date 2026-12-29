@@ -562,6 +562,9 @@ fn catalogue_plan(read: Read, skill: u32) -> std::result::Result<MissilePlan, St
 
 /// The chain of `skill` from the installed tables; `Err` names the first missing link.
 pub fn plan(read: Read, skill: u32) -> std::result::Result<MissilePlan, String> {
+    if !super::defenders::sizes_loaded() {
+        super::defenders::note_sizes(read);
+    }
     super::generic::create::table_plan(read, skill, SKILL_LEVEL)
 }
 
@@ -2076,6 +2079,9 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
     if !crate::footprint::only() { plans.extend(overlay_effects::plans(&read)); }
     drop(pack_plans);
     super::castapi::trap::prepare_monster_tables(&read);
+    if !super::defenders::sizes_loaded() {
+        super::defenders::note_sizes(&read);
+    }
     lap("monster attack tables", &mut build_timings);
     // loadperf build 58: grab shared missiles Tsv while shared_tsv/TsvScope is still active.
     let missiles = read(MISSILES_TXT).ok().map(|b| Arc::new(d2r_game::skills::Tsv::parse(&b)));
@@ -3222,6 +3228,7 @@ impl CastFx {
                 if let Some(flight) = &mut fx.unit_flight {
                     flight.set_caster_pierce(caster.other);
                 }
+                fx.bind_flight_outcome(player_owner(caster.other), None);
                 fx.nova_follow = crate::runcast::nova_follow(c.skill, c.origin, c.avatar)
                     .filter(|_| caster.other.is_none()).map(|n| (n, plan.range_s(), c.avatar));
                 out.push(fx);
@@ -3248,6 +3255,7 @@ impl CastFx {
                 let mut fx = Self::table_fx(state, &sp.plan, unit, sdir, &release, release_rel, base + j, count)?;
                 if layer != 0 { fx.secondary_of = Some(out[start].serial); } else {
                     fx.unit_flight = path_flight(state, &sp.plan.missile, sp.plan.range_frames.round() as i32, &plan.skill_name, c.skill);
+                    fx.bind_flight_outcome(player_owner(caster.other), None);
                 }
                 out.push(fx);
             }
@@ -3256,6 +3264,7 @@ impl CastFx {
         if orb {
             if let Some(fx) = out.first_mut() {
                 fx.unit_flight = path_flight(state, &plan.missile, plan.range_frames.round() as i32, &plan.skill_name, c.skill);
+                fx.bind_flight_outcome(player_owner(caster.other), None);
             }
         }
         // collide wall hits: client hit sub-missiles, then the explosion at the contact; the hit event for sound.
@@ -3561,6 +3570,7 @@ impl CastFx {
                 if t.weapon && out.len() == start {
                     fx.unit_flight = path_flight(state, &t.missile, (fx.range_s * CLASSIC_HZ).round() as i32, "Throw", crate::classfx::throw::ID);
                     if let Some(flight) = &mut fx.unit_flight { flight.set_pierce(t.pierce); }
+                    fx.bind_flight_outcome(player_owner(t.caster), Some(now));
                 }
                 out.push(fx);
             }
@@ -3569,8 +3579,36 @@ impl CastFx {
     }
 
     /// The missile of a hireling or summon ends at the monster it hits.
-    pub(crate) fn end_at_monsters(&mut self, missile: &str, skill: u32) {
+    pub(crate) fn end_at_monsters(&mut self, missile: &str, skill: u32, owner_id: u32) {
         self.unit_flight = missile_row(missile).filter(|row| row.collide_kill).and_then(|row| super::hitend::UnitFlight::weapon(&row, self.range_s, "", skill, 0));
+        self.bind_flight_outcome(Some(super::outcomes::OwnerRef { kind: super::outcomes::OWNER_MONSTER, id: owner_id }), None);
+    }
+
+    fn bind_flight_outcome(&mut self, owner: Option<super::outcomes::OwnerRef>, born_base_s: Option<f64>) {
+        if !super::outcomes::is_active() {
+            return;
+        }
+        let Some(owner) = owner else { return };
+        let Some(flight) = self.unit_flight.as_mut() else { return };
+        if flight.has_outcome() {
+            return;
+        }
+        let motion = self.table_motion.as_deref().or(self.motion.as_deref());
+        let (dir_hd, speed_hd_per_s) = motion_dir_speed(motion, self.dir, self.range_s);
+        let base_s = born_base_s
+            .or(self.start)
+            .or_else(super::outcomes::current_clock)
+            .unwrap_or_else(|| clock(0.0));
+        flight.bind_outcome(super::outcomes::FlightMeta {
+            owner,
+            skill_id: u16::try_from(flight.skill_id).unwrap_or(0),
+            missile_id: u16::try_from(flight.row.id).unwrap_or(0),
+            origin_hd: [self.anchor[0], self.anchor[2]],
+            dir_hd,
+            speed_hd_per_s,
+            born_s: base_s + f64::from(self.release_delay_s),
+            life_s: self.range_s.max(0.0),
+        });
     }
 
     /// Whether each instance of `program` runs as a source owner of its own.
@@ -3587,6 +3625,7 @@ impl CastFx {
     /// The monster contact of a mod missile.
     pub fn set_contact(&mut self, contact: Option<Box<super::hitend::UnitFlight>>) {
         self.unit_flight = contact;
+        self.bind_flight_outcome(player_owner(crate::classfx::double_throw::context_caster()), None);
     }
 
     /// A missile that a wall ends before its range stays at the wall.
@@ -4002,7 +4041,7 @@ impl CastFx {
         let count = units.len();
         let mut out = Vec::with_capacity(count + 1);
         for (i, u) in units.into_iter().enumerate() {
-            out.extend(Self::skill_layers(state, c, plan, cast, u, i, count)?);
+            out.extend(Self::skill_layers(state, c, plan, cast, u, i, count, caster.other, None)?);
         }
         if overlay {
             out.extend(caster_fx(state, plan, c, caster.other, caster.clip_duration(&cast.clip)?, &cast.clip, count)?);
@@ -4010,9 +4049,20 @@ impl CastFx {
         Ok(out)
     }
 
-    fn skill_layers(state: &mut State, c: &PendingCast, plan: &MissilePlan, cast: &super::castapi::CastInput, u: EffectUnit, i: usize, count: usize) -> Result<Vec<Self>> {
+    #[allow(clippy::too_many_arguments)]
+    fn skill_layers(
+        state: &mut State,
+        c: &PendingCast,
+        plan: &MissilePlan,
+        cast: &super::castapi::CastInput,
+        u: EffectUnit,
+        i: usize,
+        count: usize,
+        caster_other: Option<u32>,
+        born_base_s: Option<f64>,
+    ) -> Result<Vec<Self>> {
         let mut layers = plan.units_for_program(u, cast.release_rel).into_iter();
-        let first = Self::skill_unit(state, c, plan, cast, layers.next().expect("one primary unit"), i, count)?;
+        let first = Self::skill_unit_for(state, c, plan, cast, layers.next().expect("one primary unit"), i, count, caster_other, born_base_s)?;
         let mut effects = vec![first];
         for layer in layers {
             let mut fx = Self::fx_of_unit(state, layer, &cast.release, cast.release_rel, i, count)?;
@@ -4024,9 +4074,25 @@ impl CastFx {
         Ok(effects)
     }
 
+    #[cfg(test)]
+    fn skill_unit(state: &mut State, c: &PendingCast, plan: &MissilePlan, cast: &super::castapi::CastInput, u: super::castapi::EffectUnit, i: usize, count: usize) -> Result<Self> {
+        Self::skill_unit_for(state, c, plan, cast, u, i, count, crate::classfx::double_throw::context_caster(), None)
+    }
+
     /// One castapi skill unit (cast start units and ticker units, tick): the instance, its missiles.txt
     /// row and its unit test along the drawn path.
-    fn skill_unit(state: &mut State, c: &PendingCast, plan: &MissilePlan, cast: &super::castapi::CastInput, u: super::castapi::EffectUnit, i: usize, count: usize) -> Result<Self> {
+    #[allow(clippy::too_many_arguments)]
+    fn skill_unit_for(
+        state: &mut State,
+        c: &PendingCast,
+        plan: &MissilePlan,
+        cast: &super::castapi::CastInput,
+        u: super::castapi::EffectUnit,
+        i: usize,
+        count: usize,
+        caster_other: Option<u32>,
+        born_base_s: Option<f64>,
+    ) -> Result<Self> {
         let mut fx = Self::fx_of_unit(state, u, &cast.release, cast.release_rel, i, count)?;
         if fx.range_s.is_infinite() && crate::classfx::is_aura(c.skill) {
             fx.report.aura = Some(c.skill);
@@ -4044,12 +4110,13 @@ impl CastFx {
             path_flight(state, &fx.report.missile_row, (fx.range_s * CLASSIC_HZ).round() as i32, &plan.skill_name, c.skill)
         };
         if let Some(flight) = fx.unit_flight.as_mut() {
-            flight.set_caster_pierce(crate::classfx::double_throw::context_caster());
+            flight.set_caster_pierce(caster_other);
         }
         // A motion with committed path updates tests units per update.
         if let (Some(f), Some(steps)) = (fx.unit_flight.as_mut(), fx.motion.as_ref().and_then(|m| m.unit_steps())) {
             f.use_steps(steps);
         }
+        fx.bind_flight_outcome(player_owner(caster_other), born_base_s);
         Ok(fx)
     }
 
@@ -4184,10 +4251,24 @@ impl CastFx {
         false
     }
 
+    fn sync_outcome_born(&self) {
+        let Some(start) = self.start else { return };
+        let born = start + f64::from(self.release_delay_s);
+        if let Some(flight) = self.unit_flight.as_ref() {
+            flight.update_outcome_born(born);
+        }
+        if let Some(motion) = self.motion.as_ref() {
+            motion.update_outcome_born(born);
+        }
+    }
+
     fn cull_offscreen(&mut self, now: f64) {
         self.culled = true;
         self.frames.clear();
-        self.start.get_or_insert(now);
+        if self.start.is_none() {
+            self.start = Some(now);
+            self.sync_outcome_born();
+        }
     }
 
     fn prepare_reentry(&mut self, now: f64) {
@@ -4204,6 +4285,7 @@ impl CastFx {
                 if last.saturating_sub(self.report.live_ticks) > cap {
                     let target_last = self.report.live_ticks + cap;
                     self.start = Some(now - ((target_last - 1) as f64 / 60.0 + f64::from(self.release_delay_s)));
+                    self.sync_outcome_born();
                 }
             }
         }
@@ -4217,6 +4299,7 @@ impl CastFx {
         if self.report.finished {
             return Ok(());
         }
+        let prev_start = self.start;
         self.prepare_reentry(now);
         // A contact found in the frame in which this one started still takes it back.
         if self.motion.as_ref().is_some_and(|m| m.gone()) {
@@ -4244,9 +4327,15 @@ impl CastFx {
             self.running_for_life |= !self.overlay;
         }
         if !self.first_use_ready(now)? {
+            if self.start != prev_start {
+                self.sync_outcome_born();
+            }
             return Ok(());
         }
         let start = *self.start.get_or_insert(now);
+        if self.start != prev_start {
+            self.sync_outcome_born();
+        }
         let elapsed = (now - start) as f32 - self.release_delay_s;
         if elapsed < 0.0 {
             if let Some(flight) = self.unit_flight.as_mut() {
@@ -4269,7 +4358,9 @@ impl CastFx {
             // the backlog at 8 ticks/frame (up to 16x real-time) across subsequent visible frames.
             // An effect whose program arrived late catches up with its path instead.
             if !self.catch_up && super::castspawn::clock_clamp_on() && last > 0 {
-                self.start = Some(now - ((last - 1) as f64 / 60.0 + f64::from(self.release_delay_s)));
+                let clamped = now - ((last - 1) as f64 / 60.0 + f64::from(self.release_delay_s));
+                self.start = Some(clamped);
+                self.sync_outcome_born();
             }
         }
         self.catch_up &= clipped;
@@ -4373,8 +4464,8 @@ impl CastFx {
                     }
                 }
                 for st in strikes {
-                    if st.removed && st.age_s < self.range_s {
-                        self.range_s = st.age_s;
+                    if st.removed && st.age_s <= self.range_s {
+                        self.range_s = self.range_s.min(st.age_s);
                         self.hit_end_s = Some(st.age_s);
                         self.running_for_life = true;
                     }
@@ -4387,7 +4478,9 @@ impl CastFx {
                         (_, false) => "no damage",
                     };
                     self.report.policies.push(format!("unit hit: tick {} unit {} {outcome} (damage {}, removed {})", st.tick, st.unit, st.damaged, st.removed));
-                    super::hitend::push_unit_hit(super::hitend::UnitHitEvent { skill_id: f.skill_id, skill: f.skill.clone(), missile: f.row.name.clone(), dir: if f.cast.is_some() { self.path(st.age_s).1 } else { self.dir }, strike: st, cast: f.cast.clone() });
+                    if st.hit.client_dispatch {
+                        super::hitend::push_unit_hit(super::hitend::UnitHitEvent { skill_id: f.skill_id, skill: f.skill.clone(), missile: f.row.name.clone(), dir: if f.cast.is_some() { self.path(st.age_s).1 } else { self.dir }, strike: st, cast: f.cast.clone() });
+                    }
                 }
             }
             self.unit_flight = Some(f);
@@ -5839,7 +5932,7 @@ pub(super) fn run_tickers(casts: &mut Vec<CastFx>, now: f64, idle_oak: Option<u6
         let n = units.len();
         for (i, u) in units.into_iter().enumerate() {
             let life = super::castapi::LifeEvent { skill: t.skill, missile: String::new(), program: u.program.clone(), after_cast_s: u.delay_s.max(0.0) /* sound counts from when it takes the event: this frame */, life_s: u.life_s, world: u.anchor, live_end: u.motion.live_range_s().is_some() };
-            match CastFx::skill_layers(state, &t.pending, &t.plan, &t.cast, u, i, n) {
+            match CastFx::skill_layers(state, &t.pending, &t.plan, &t.cast, u, i, n, t.other, Some(now)) {
                 Ok(mut effects) => {
                     for fx in &mut effects { fx.other = t.other; }
                     track_class_fx(&mut effects, t.skill);
@@ -6164,6 +6257,25 @@ fn lifecycle(casts: &mut [CastFx]) {
     super::castapi::publish_missiles(events, live);
 }
 
+/// Resolves a player caster (`None` = local player) into an outcome owner reference.
+pub(crate) fn player_owner(caster: Option<u32>) -> Option<super::outcomes::OwnerRef> {
+    let id = caster.or_else(super::outcomes::local_player)?;
+    Some(super::outcomes::OwnerRef { kind: super::outcomes::OWNER_PLAYER, id })
+}
+
+fn motion_dir_speed(motion: Option<&dyn EffectMotion>, fallback_dir: [f32; 3], life_s: f32) -> ([f32; 2], f32) {
+    if let Some(m) = motion {
+        if let Some((dir, speed)) = super::castapi::trap::straight_course(m, life_s) {
+            return ([dir[0], dir[2]], speed);
+        }
+        let d = m.path(0.0).1;
+        if d[0].hypot(d[2]) > 1e-6 {
+            return ([d[0], d[2]], 0.0);
+        }
+    }
+    ([fallback_dir[0], fallback_dir[2]], 0.0)
+}
+
 /// Drawn missiles end at the units they touch in the connected client.
 pub(super) fn connected_hits() -> bool {
     crate::map_player_hit::server_owned_resources() && sched::client_missile_hit_fx()
@@ -6208,22 +6320,35 @@ impl ExternalVisualUnits {
     }
 
     fn targets_of(store: &crate::map_external_units::ExternalUnits) -> Vec<d2r_game::missile_unit_hit::TargetUnit> {
+        Self::targets_of_with(store, super::defenders::sizes_loaded(), super::defenders::attackable_size)
+    }
+
+    fn targets_of_with(
+        store: &crate::map_external_units::ExternalUnits,
+        sizes_loaded: bool,
+        size_of: impl Fn(&str) -> Option<u8>,
+    ) -> Vec<d2r_game::missile_unit_hit::TargetUnit> {
         use d2r_game::missile_collision::{cell_of, world_to_q16};
         use d2r_game::missile_unit_hit::TargetUnit;
         let mut targets = Vec::new();
-        {
-            for (key, unit) in store.iter() {
-                if !unit.pos[0].is_finite()
-                    || !unit.pos[2].is_finite()
-                    || crate::classfx::amazon::is_friendly_or_trap(&unit.monstats)
-                {
-                    continue;
-                }
-                let id = (key & 0xFFFF_FFFF) as u32;
-                let cell = cell_of(world_to_q16(unit.pos[0], unit.pos[2]));
-                let alive = unit.mode.live() && unit.life > 0.0;
-                targets.push(TargetUnit { alive, ..TargetUnit::monster(id, cell, 2) });
+        for (key, unit) in store.iter() {
+            if !unit.pos[0].is_finite()
+                || !unit.pos[2].is_finite()
+                || unit.color_shift == Some(super::defenders::REVIVED)
+                || crate::classfx::amazon::is_friendly_or_trap(&unit.monstats)
+            {
+                continue;
             }
+            let size = if sizes_loaded {
+                let Some(s) = size_of(&unit.monstats) else { continue; };
+                s
+            } else {
+                2
+            };
+            let id = (key & 0xFFFF_FFFF) as u32;
+            let cell = cell_of(world_to_q16(unit.pos[0], unit.pos[2]));
+            let alive = unit.mode.live() && unit.life > 0.0;
+            targets.push(TargetUnit { alive, ..TargetUnit::monster(id, cell, size) });
         }
         targets
     }
@@ -6541,7 +6666,7 @@ pub(super) fn select(s: &mut ParticleStreamer, now: f64, view: &M4, projection: 
         }
     }
     for l in crate::classfx::double_throw::take_model_launches() {
-        if !super::castapi::modelmissile::launch_weapon(&l.missile, l.origin, l.dir, l.speed, l.life_s, now + f64::from(l.delay_s), l.contact) {
+        if !super::castapi::modelmissile::launch_weapon(&l.missile, l.origin, l.dir, l.speed, l.life_s, now + f64::from(l.delay_s), l.contact, l.caster) {
             println!("906 double throw: thrown model missile {} not drawn (model missiles off or row not registered)", l.missile);
         }
     }
@@ -6557,6 +6682,7 @@ pub(super) fn select(s: &mut ParticleStreamer, now: f64, view: &M4, projection: 
         }
     }
     super::defenders::tick(now);
+    super::outcomes::tick(now);
     super::castapi::modelmissile::tick(now);
     super::generic::flight::tick_unseen(now);
     for e in crate::map_monster_missile::take_ends() {
@@ -9321,6 +9447,8 @@ mod shape_frame_tests {
         streamer.casts.push(fx_proj);
 
         // Initial on-screen tick via cast::select / step_all.
+        let _mm_lock = crate::map_particles::castapi::modelmissile::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _outcomes_lock = crate::map_particles::outcomes::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut stats = ParticleFrameStats::default();
         let mut out = Vec::new();
         select(&mut streamer, 0.0, &id, &ortho_vp, &frustum, &mut stats, &mut out);
@@ -9378,6 +9506,313 @@ mod shape_frame_tests {
         let mut stats = ParticleFrameStats::default();
         select(&mut streamer, 10.010, &id, &ortho_vp, &frustum, &mut stats, &mut out);
         assert_eq!(repacks.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn external_visual_units_respects_sizes_skips_unattackable_and_revived() {
+        use super::ExternalVisualUnits;
+        use crate::map_external_units::{ExternalUnit, ExternalUnits};
+        use crate::map_units::UnitMode;
+        use crate::world_frame::server_key;
+        use std::collections::BTreeMap;
+
+        let mut store = ExternalUnits::default();
+        let add = |store: &mut ExternalUnits, id: u32, monstats: &str, x: f32, color_shift: Option<u32>| {
+            assert!(store.set(
+                server_key(9, id).unwrap(),
+                ExternalUnit {
+                    monstats: monstats.into(),
+                    pos: [x, 0.0, 10.0],
+                    facing: Some(0.0),
+                    mode: UnitMode::Neutral,
+                    clip_t: 0.0,
+                    life: 1.0,
+                    rh: None,
+                    sh: None,
+                    ghostly_mode: None,
+                    parts: None,
+                    color_shift,
+                },
+            ));
+        };
+        add(&mut store, 101, "smallmon", 10.0, None);
+        add(&mut store, 102, "bigboss", 20.0, None);
+        add(&mut store, 103, "townnpc", 30.0, None);
+        add(&mut store, 104, "smallmon", 40.0, Some(crate::map_particles::defenders::REVIVED));
+        add(&mut store, 105, "roguehire", 50.0, None);
+
+        let with_sizes = ExternalVisualUnits::targets_of_with(&store, true, |m| match m {
+            "smallmon" => Some(1),
+            "bigboss" => Some(3),
+            _ => None,
+        });
+        let by_id: BTreeMap<u32, u8> = with_sizes.iter().map(|t| (t.id, t.size)).collect();
+        assert_eq!(by_id, BTreeMap::from([(101, 1), (102, 3)]));
+
+        let fallback = ExternalVisualUnits::targets_of_with(&store, false, |_| None);
+        let fallback_ids: BTreeMap<u32, u8> = fallback.iter().map(|t| (t.id, t.size)).collect();
+        assert_eq!(fallback_ids, BTreeMap::from([(101, 2), (102, 2), (103, 2)]));
+    }
+
+    #[test]
+    fn cast_fx_bound_to_outcomes_handles_landed_silent_stop_and_pierce() {
+        use super::{CAST_SERIAL_BASE, CastFx, CastReport, player_owner};
+        use crate::map_particles::castapi::Straight;
+        use crate::map_particles::hitend::{UnitFlight, take_unit_hits};
+        use crate::map_particles::native_particles::NativeEffect;
+        use crate::map_particles::outcomes::{
+            self, ClientOutcomeEvent, FLAG_LANDED, FLAG_PIERCED, FLAG_STOPPED, OWNER_MONSTER, OWNER_PLAYER, OwnerRef,
+        };
+        use d2r_particles::pvm::{EffectInstance, InstanceConfig};
+        use std::sync::Arc;
+
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                outcomes::set_active(false);
+            }
+        }
+        let _mm_lock = crate::map_particles::castapi::modelmissile::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = outcomes::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = Reset;
+        outcomes::set_active(true);
+        outcomes::set_local_player(Some(77));
+        let owner = OwnerRef { kind: OWNER_PLAYER, id: 77 };
+        let target = OwnerRef { kind: OWNER_MONSTER, id: 500 };
+
+        let row = d2r_game::missile_collision::MissileRow {
+            name: "outcome_cast_arrow".into(),
+            id: 6,
+            vel: 20,
+            max_vel: 20,
+            range: 50,
+            collide_type: 3,
+            collide_kill: true,
+            pierce: true,
+            explosion_missile: "fireexplode".into(),
+            hit_sound: "arrow_hit".into(),
+            ..Default::default()
+        };
+        let id = glam::Mat4::IDENTITY.to_cols_array();
+
+        let make_fx = |serial: u64| -> CastFx {
+            let effect = NativeEffect::synthetic(0.0);
+            let inst = EffectInstance::new(effect.program.clone(), InstanceConfig::default()).unwrap();
+            let mut fx = CastFx {
+                effect,
+                key: "synthetic/outcome_cast.particles".into(),
+                inst,
+                anchor: [10.0, 0.0, 10.0],
+                dir: [1.0, 0.0, 0.0],
+                table_motion: None,
+                secondary_of: None,
+                range_s: 2.0,
+                offset: [0.0; 3],
+                track: None,
+                release_delay_s: 0.0,
+                start: Some(100.0),
+                position: [10.0, 0.0, 10.0],
+                frames: Vec::new(),
+                serial,
+                overlay: false,
+                equipment: false,
+                #[cfg(feature = "map-viewer")]
+                revealed_missile: None,
+                standard_stage_at: None,
+                motion: Some(Arc::new(Straight { dir: [1.0, 0.0, 0.0], speed: 40.0, range_s: 2.0 })),
+                running_for_life: false,
+                hide_at_end: false,
+                light: false,
+                host_ints: Vec::new(),
+                unit_flight: UnitFlight::weapon(&row, 2.0, "Exploding Arrow", 16, 0),
+                nova_follow: None,
+                hit_end_s: None,
+                hostile: None,
+                other: None,
+                fire_cast: None,
+                curse_area: None,
+                copies: Vec::new(),
+                bone_spear: None,
+                culled: false,
+                needs_repack: false,
+                active_light_range: 0.0,
+                late: None,
+                held_since: None,
+                catch_up: false,
+                report: CastReport::default(),
+            };
+            fx.bind_flight_outcome(player_owner(None), Some(100.0));
+            fx
+        };
+
+        // 1. STOPPED | LANDED stops cleanly and emits UnitHitEvent.
+        let _ = take_unit_hits();
+        let mut landed = make_fx(CAST_SERIAL_BASE + 901);
+        outcomes::push_events_at(
+            100.0,
+            &[
+                ClientOutcomeEvent::Launch {
+                    guid: 9101,
+                    owner,
+                    skill_id: 16,
+                    missile_id: 6,
+                    origin_hd: [10.0, 10.0],
+                    dir_hd: [1.0, 0.0],
+                    pierce_budget: 0,
+                },
+                ClientOutcomeEvent::Contact {
+                    guid: 9101,
+                    target,
+                    cell_hd: [20.0, 10.0],
+                    flags: FLAG_STOPPED | FLAG_LANDED,
+                },
+            ],
+        );
+        for k in 0..=20 {
+            landed.step_projected(&id, None, 100.0 + f64::from(k) / 60.0).unwrap();
+        }
+        assert!(landed.hit_end_s.is_some_and(|t| (t - 0.25).abs() < 0.02), "{:?}", landed.hit_end_s);
+        let hits: Vec<_> = take_unit_hits().into_iter().filter(|e| e.missile == "outcome_cast_arrow").collect();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].strike.removed && hits[0].strike.hit.client_dispatch);
+
+        // 2. STOPPED without LANDED stops silently with no UnitHitEvent.
+        let mut missed = make_fx(CAST_SERIAL_BASE + 902);
+        outcomes::push_events_at(
+            100.0,
+            &[
+                ClientOutcomeEvent::Launch {
+                    guid: 9102,
+                    owner,
+                    skill_id: 16,
+                    missile_id: 6,
+                    origin_hd: [10.0, 10.0],
+                    dir_hd: [1.0, 0.0],
+                    pierce_budget: 0,
+                },
+                ClientOutcomeEvent::Contact {
+                    guid: 9102,
+                    target,
+                    cell_hd: [20.0, 10.0],
+                    flags: FLAG_STOPPED,
+                },
+            ],
+        );
+        for k in 0..=20 {
+            missed.step_projected(&id, None, 100.0 + f64::from(k) / 60.0).unwrap();
+        }
+        assert!(missed.hit_end_s.is_some_and(|t| (t - 0.25).abs() < 0.02), "{:?}", missed.hit_end_s);
+        let miss_hits: Vec<_> = take_unit_hits().into_iter().filter(|e| e.missile == "outcome_cast_arrow").collect();
+        assert!(miss_hits.is_empty(), "silent stop must not emit UnitHitEvent: {miss_hits:?}");
+
+        // 3. PIERCED | LANDED keeps flying through and emits the piercing UnitHitEvent.
+        let mut pierced = make_fx(CAST_SERIAL_BASE + 903);
+        outcomes::push_events_at(
+            100.0,
+            &[
+                ClientOutcomeEvent::Launch {
+                    guid: 9103,
+                    owner,
+                    skill_id: 16,
+                    missile_id: 6,
+                    origin_hd: [10.0, 10.0],
+                    dir_hd: [1.0, 0.0],
+                    pierce_budget: 1,
+                },
+                ClientOutcomeEvent::Contact {
+                    guid: 9103,
+                    target,
+                    cell_hd: [20.0, 10.0],
+                    flags: FLAG_PIERCED | FLAG_LANDED,
+                },
+            ],
+        );
+        for k in 0..=24 {
+            pierced.step_projected(&id, None, 100.0 + f64::from(k) / 60.0).unwrap();
+        }
+        assert_eq!(pierced.hit_end_s, None);
+        assert!((pierced.range_s - 2.0).abs() < 1e-4);
+        assert!(!pierced.unit_flight.as_ref().unwrap().done);
+        let pierce_hits: Vec<_> = take_unit_hits().into_iter().filter(|e| e.missile == "outcome_cast_arrow").collect();
+        assert_eq!(pierce_hits.len(), 1);
+        assert!(!pierce_hits[0].strike.removed && pierce_hits[0].strike.hit.client_dispatch);
+    }
+
+    #[test]
+    fn cast_fx_syncs_motion_outcome_born_on_init_cull_and_reentry() {
+        use super::{CAST_SERIAL_BASE, CastFx, CastReport};
+        use crate::map_particles::castapi::EffectMotion;
+        use crate::map_particles::native_particles::NativeEffect;
+        use d2r_particles::pvm::{EffectInstance, InstanceConfig};
+        use std::sync::{Arc, Mutex};
+
+        struct BornSpy(Arc<Mutex<Vec<f64>>>);
+        impl EffectMotion for BornSpy {
+            fn path(&self, _t: f32) -> ([f32; 3], [f32; 3]) {
+                ([0.0; 3], [1.0, 0.0, 0.0])
+            }
+            fn speed_at(&self, _t: f32) -> f32 {
+                0.0
+            }
+            fn update_outcome_born(&self, born_s: f64) {
+                self.0.lock().unwrap().push(born_s);
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let effect = NativeEffect::synthetic(0.0);
+        let inst = EffectInstance::new(effect.program.clone(), InstanceConfig::default()).unwrap();
+        let mut fx = CastFx {
+            effect,
+            key: "synthetic/born_spy.particles".into(),
+            inst,
+            anchor: [10.0, 0.0, 10.0],
+            dir: [1.0, 0.0, 0.0],
+            table_motion: None,
+            secondary_of: None,
+            range_s: 1e31,
+            offset: [0.0; 3],
+            track: None,
+            release_delay_s: 0.25,
+            start: None,
+            position: [10.0, 0.0, 10.0],
+            frames: Vec::new(),
+            serial: CAST_SERIAL_BASE + 950,
+            overlay: false,
+            equipment: false,
+            #[cfg(feature = "map-viewer")]
+            revealed_missile: None,
+            standard_stage_at: None,
+            motion: Some(Arc::new(BornSpy(log.clone()))),
+            running_for_life: false,
+            hide_at_end: false,
+            light: false,
+            host_ints: Vec::new(),
+            unit_flight: None,
+            nova_follow: None,
+            hit_end_s: None,
+            hostile: None,
+            other: None,
+            fire_cast: None,
+            curse_area: None,
+            copies: Vec::new(),
+            bone_spear: None,
+            culled: false,
+            needs_repack: false,
+            active_light_range: 0.0,
+            late: None,
+            held_since: None,
+            catch_up: false,
+            report: CastReport::default(),
+        };
+
+        fx.cull_offscreen(50.0);
+        assert_eq!(*log.lock().unwrap(), vec![50.25]);
+        let id = glam::Mat4::IDENTITY.to_cols_array();
+        fx.step_projected(&id, None, 60.0).unwrap();
+        let entries = log.lock().unwrap();
+        assert!(entries.len() >= 2, "reentry shift must sync motion born_s: {entries:?}");
+        assert!((*entries.last().unwrap() - 60.0).abs() < 0.2, "got {entries:?}");
     }
 }
 

@@ -612,7 +612,10 @@ fn missile_names(base: &MissilePlan, client_only: bool, layers: &[Bound]) -> Vec
 /// The missiles of `names` that a monster stops: a unit contact ends them (`CollideKill`, or server hit function 1 or 13).
 fn strikes(cx: &Ctx, names: &[String]) -> BTreeMap<String, Option<MissilePlan>> {
     let stops = |row: &Row| {
-        matches!(int(row, "CollideType"), Some(1 | 2 | 3 | 5 | 8)) && (int(row, "CollideKill") == Some(1) || matches!(int(row, "pSrvHitFunc"), Some(1 | 13)))
+        matches!(int(row, "CollideType"), Some(1 | 2 | 3 | 5 | 8))
+            && (int(row, "CollideKill") == Some(1)
+                || int(row, "ToHit") == Some(1)
+                || matches!(int(row, "pSrvHitFunc"), Some(1 | 13)))
     };
     names.iter().filter_map(|name| {
         let row = cx.tables.missile(name).ok().filter(|row| stops(row))?;
@@ -905,14 +908,14 @@ mod tests {
 
     #[test]
     fn only_missiles_that_a_unit_removes_stop_at_monsters() {
-        const TABLE: &str = "Missile\t*ID\tCollideType\tCollideKill\tpSrvHitFunc\n\
-            killer\t1\t3\t1\t\nserver_hit\t2\t3\t\t13\nstays\t3\t3\t\t29\nwalls_only\t4\t6\t1\t\n";
+        const TABLE: &str = "Missile\t*ID\tCollideType\tCollideKill\tToHit\tpSrvHitFunc\n\
+            killer\t1\t3\t1\t\t\nserver_hit\t2\t3\t\t\t13\nto_hit_only\t5\t3\t\t1\t\nstays\t3\t3\t\t\t29\nwalls_only\t4\t6\t1\t\t\n";
         let files = files();
         let read = |rel: &str| if rel == MISSILES_TXT { Ok(TABLE.as_bytes().to_vec()) } else { files.get(rel).cloned().ok_or(format!("{rel}: missing")) };
         let tables = Tables::read(&read).unwrap();
         let cx = Ctx { read: &read, tables: &tables, skill: tables.skill(951).unwrap(), id: 951, name: "gen", lvl: 1 };
-        let names = ["killer", "server_hit", "stays", "walls_only"].map(String::from);
-        assert_eq!(strikes(&cx, &names).into_keys().collect::<Vec<_>>(), ["killer", "server_hit"]);
+        let names = ["killer", "server_hit", "to_hit_only", "stays", "walls_only"].map(String::from);
+        assert_eq!(strikes(&cx, &names).into_keys().collect::<Vec<_>>(), ["killer", "server_hit", "to_hit_only"]);
     }
 
     #[test]
