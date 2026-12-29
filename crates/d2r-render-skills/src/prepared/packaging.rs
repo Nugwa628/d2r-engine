@@ -2363,7 +2363,10 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
             hi[i] = hi[i].max(p[i] as f64 + r.min(50.));
         }
     }
-    need(!effect_records.is_empty() || omitted_light, "no renderable mesh/billboard samples")?;
+    need(
+        has_effect_pack_output(effect_records.len(), opt.omit_standard_mesh, omitted.len(), omitted_light),
+        "no renderable mesh/billboard samples",
+    )?;
     let mut e = b"D2FXSC01".to_vec();
     e.extend_from_slice(&(effect_records.len() as u32).to_le_bytes());
     e.extend_from_slice(&((frames as f64 / 60.) as f32).to_le_bytes());
@@ -2436,6 +2439,10 @@ pub fn texture_workers(items: usize) -> usize {
 pub fn times() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("D2R_PACK_TIMES").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn has_effect_pack_output(effect_records: usize, omit_standard_mesh: bool, omitted_standard: usize, omitted_light: bool) -> bool {
+    effect_records > 0 || (omit_standard_mesh && omitted_standard > 0) || omitted_light
 }
 
 /// SHA-1 hex (texture names of the 862 builder: `sha1(lower path)[:16]`).
@@ -2845,6 +2852,110 @@ mod wristmove_tests {
         assert_ne!(a.sim_input(), follow("x", &still, native).sim_input());
         // A host that states no input (the trait default) always runs.
         assert!(super::EffectFlight { sim: InstanceConfig::default(), velocity: [0.0; 3], q: [0.0, 0.0, 0.0, 1.0], range_s: None }.sim_input().is_none());
+    }
+}
+
+#[cfg(test)]
+mod standard_mesh_cpack_tests {
+    use super::{has_effect_pack_output, pack_with, EffectFlight, EffectSpec, PackOptions, Session, SimulationHost};
+    use crate::map_particles::ParticleEffect;
+    use d2r_assets::prepared::{Cache, Inputs, InstalledGame, Mode, Outputs, Preparer};
+    use d2r_particles::pvm::{InstanceConfig, SeedPolicy, SlotRule};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn pure_standard_mesh_omitted_guard_admits_zero_record_pack() {
+        assert!(!has_effect_pack_output(0, false, 0, false));
+        assert!(!has_effect_pack_output(0, false, 1, false));
+        assert!(!has_effect_pack_output(0, true, 0, false));
+        assert!(has_effect_pack_output(0, true, 1, false));
+        assert!(has_effect_pack_output(1, false, 0, false));
+        assert!(has_effect_pack_output(0, false, 0, true));
+    }
+
+    struct StandardOnlyPack(&'static str, &'static str);
+    impl Preparer for StandardOnlyPack {
+        fn kind(&self) -> String {
+            "standard-only-cpack-test".into()
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn label(&self) -> String {
+            format!("Pure Standard mesh cpack test ({})", self.0)
+        }
+        fn params(&self) -> Vec<u8> {
+            self.1.as_bytes().to_vec()
+        }
+        fn prepare(&self, input: &Inputs, out: &mut Outputs) -> d2r_assets::Result<()> {
+            let session = Session::new(input, "standard_only_test")?;
+            let spec = EffectSpec {
+                key: self.0.to_owned(),
+                source: self.1.to_owned(),
+                frames: 4,
+                sim: InstanceConfig {
+                    seed: SeedPolicy::Native { root_word: 0 },
+                    slot_rule: SlotRule::ReferenceAddsSlot,
+                    ..Default::default()
+                },
+                soft_ps: true,
+                atlas_screen_aligned: false,
+                lit: false,
+                withhold_capsule_quads: false,
+            };
+            let flight = EffectFlight {
+                sim: spec.sim.clone(),
+                velocity: [0.0, 0.0, 15.0],
+                q: [0.0, 0.0, 0.0, 1.0],
+                range_s: Some(1.0),
+            };
+            let opt = PackOptions {
+                host: Some(SimulationHost(Arc::new(flight))),
+                soft_all_records: true,
+                painted_meshes: true,
+                axial_quads: true,
+                default_mesh_adapter: true,
+                omit_standard_mesh: true,
+                ..Default::default()
+            };
+            let draws = pack_with(&session, &spec, &opt, out)?;
+            assert_eq!(draws, 0, "{}: pure Standard mesh program packs 0 draws", self.1);
+            session.write_textures(out)
+        }
+    }
+
+    #[test]
+    fn installed_cpack_accepts_pure_standard_mesh_omitted_programs() {
+        let Some(_game) = d2r_assets::gamefiles::active()
+            .or_else(|| d2r_assets::gamefiles::init_from_env().ok().flatten())
+        else {
+            return;
+        };
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let scratch = std::env::temp_dir().join(format!("cpack-std-only-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let pack = StandardOnlyPack("mslopl", "data/hd/vfx/particles/missiles/mslopl/vfx_mslopl.particles");
+        let entry = Cache::open(&scratch.join("cache"), Mode::On)
+            .unwrap()
+            .ensure(&pack, &InstalledGame)
+            .unwrap();
+        let meta: serde_json::Value =
+            serde_json::from_slice(&entry.read("bundles/fx-mslopl/effect.json").unwrap()).unwrap();
+        assert_eq!(meta["draws"], 0);
+        assert_eq!(meta["renderedDraws"], 0);
+        assert!(meta["omittedUnsupported149"].as_array().is_some_and(|a| !a.is_empty()), "{meta}");
+        let load_root = scratch.join("load");
+        for name in entry.files.keys() {
+            let dst = load_root.join(name);
+            std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+            std::fs::write(&dst, entry.read(name).unwrap()).unwrap();
+        }
+        let effect = ParticleEffect::load(pack.1, &load_root.join("bundles/fx-mslopl"), &load_root).unwrap();
+        assert!(effect.records.is_empty());
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }
 

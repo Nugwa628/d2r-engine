@@ -4,7 +4,7 @@ use crate::map_particles::cast::{aim_q12, hd_missile, int, q16_world, step_q16, 
 use crate::map_particles::castapi::chargedbolt::{world_cell, Seed, PATH_HIGH_SEED};
 use crate::map_particles::castapi::druid::cell_children;
 use crate::map_particles::castapi::meteor::MeteorFall;
-use crate::map_particles::castapi::{CastInput, EffectMotion, EffectUnit, Fixed};
+use crate::map_particles::castapi::{CastInput, EffectMotion, EffectUnit, Fixed, Straight};
 use crate::map_particles::diablo::{ring_dir, CLASSIC_HZ, RING_X, RING_Y};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -44,12 +44,16 @@ impl MissDo for Motion {
     }
 
     fn spawn(&self, layer: &Layer, plan: &GenericPlan, cast: &CastInput, launch: &Launch) -> Result<Vec<EffectUnit>, String> {
+        self.spawn_along(layer, plan, cast, launch, Vec::new())
+    }
+
+    fn spawn_along(&self, layer: &Layer, plan: &GenericPlan, cast: &CastInput, launch: &Launch, base: Vec<EffectUnit>) -> Result<Vec<EffectUnit>, String> {
         let own = plan
             .plans()
             .into_iter()
             .find(|p| p.missile.eq_ignore_ascii_case(&layer.missile))
             .ok_or_else(|| format!("pCltDoFunc {} missile {} has no plan", layer.func, layer.missile))?;
-        run(layer, own, plan, cast, launch)
+        run_with_base(layer, own, plan, cast, launch, (!base.is_empty()).then_some(base))
     }
 }
 
@@ -132,13 +136,20 @@ fn params(layer: &Layer) -> Result<&Params, String> {
     layer.data.as_deref().and_then(|d| d.downcast_ref::<Params>()).ok_or_else(|| format!("pCltDoFunc {} layer of {} carries no parameters", layer.func, layer.missile))
 }
 
-fn run(layer: &Layer, own: &MissilePlan, plan: &GenericPlan, cast: &CastInput, launch: &Launch) -> Result<Vec<EffectUnit>, String> {
+fn run_with_base(
+    layer: &Layer,
+    own: &MissilePlan,
+    plan: &GenericPlan,
+    cast: &CastInput,
+    launch: &Launch,
+    base: Option<Vec<EffectUnit>>,
+) -> Result<Vec<EffectUnit>, String> {
     let p = params(layer)?;
     let at = Frame { layer, own, plan, cast, launch, p };
     let units = match layer.func {
-        1 | 5 | 11 => place(own, cast, launch),
+        1 | 5 | 11 => base.unwrap_or_else(|| place(own, cast, launch)),
         20 => at.nova()?,
-        _ => at.with_children()?,
+        _ => at.with_children(base)?,
     };
     Ok(super::flight::launched(units, &own.missile))
 }
@@ -223,17 +234,17 @@ fn ring_vector(dir: [f32; 3]) -> Result<[i32; 2], String> {
 }
 
 impl Frame<'_> {
-    fn with_children(&self) -> Result<Vec<EffectUnit>, String> {
+    fn with_children(&self, base: Option<Vec<EffectUnit>>) -> Result<Vec<EffectUnit>, String> {
         // Without CltSubMissile1 these do functions remove the missile client-side (MISSILE_RemoveClientSide): nothing is drawn.
         let Some(sub) = self.p.sub[0].as_deref() else { return Ok(Vec::new()) };
         match self.layer.func {
-            19 => self.frozen_orb(sub),
-            6 => self.fire_wall_maker(sub),
-            8 => self.lightning_trail(sub),
-            52 => self.wake_maker(sub),
-            9 => self.meteor_center(sub),
-            4 => self.poison_cloud(sub),
-            50 => self.volcano(sub),
+            19 => self.frozen_orb(sub, base),
+            6 => self.fire_wall_maker(sub, base),
+            8 => self.lightning_trail(sub, base),
+            52 => self.wake_maker(sub, base),
+            9 => self.meteor_center(sub, base),
+            4 => self.poison_cloud(sub, base),
+            50 => self.volcano(sub, base),
             f => Err(format!("pCltDoFunc {f} is not a missdo.rs id")),
         }
     }
@@ -246,7 +257,7 @@ impl Frame<'_> {
             _ => None,
         });
         match bound {
-            Some((_, l)) if IDS.contains(&l.func) => run(l, plan, self.plan, self.cast, launch),
+            Some((_, l)) if IDS.contains(&l.func) => run_with_base(l, plan, self.plan, self.cast, launch, None),
             Some((h, l)) => h.spawn(l, self.plan, self.cast, launch),
             None => Ok(place_at(plan, self.cast, launch.anchor, launch.dir, launch.delay_s)),
         }
@@ -257,8 +268,52 @@ impl Frame<'_> {
         self.child(name, &Launch { index: frame, anchor, dir, delay_s: self.launch.delay_s + frame as f32 / CLASSIC_HZ })
     }
 
+    /// Moving child launched from `anchor` along `dir` with flight duration clamped to `travel_s` so it impacts at its target.
+    fn child_to(&self, plan: &MissilePlan, frame: usize, anchor: [f32; 3], dir: [f32; 3], travel_s: f32) -> Result<Vec<EffectUnit>, String> {
+        let launch = Launch { index: frame, anchor, dir, delay_s: self.launch.delay_s + frame as f32 / CLASSIC_HZ };
+        let bound = self.layer.children.iter().find_map(|b| match b {
+            Bound::MissDo(h, l) if l.missile.eq_ignore_ascii_case(&plan.missile) => Some((*h, l)),
+            _ => None,
+        });
+        if plan.accel == 0 {
+            let mut unit = EffectUnit::missile(plan, self.cast, anchor, dir, launch.delay_s);
+            unit.life_s = travel_s;
+            unit.missile_frames = Some(((travel_s * CLASSIC_HZ).max(1.0), CLASSIC_HZ));
+            unit.motion = Arc::new(Straight { dir, speed: plan.speed_world_per_s, range_s: travel_s });
+            let base = plan.effect_units(unit, self.cast.release_rel);
+            return match bound {
+                Some((_, l)) if IDS.contains(&l.func) => run_with_base(l, plan, self.plan, self.cast, &launch, Some(base)),
+                Some((h, l)) => h.spawn_along(l, self.plan, self.cast, &launch, base),
+                None => Ok(base),
+            };
+        }
+        let mut units = match bound {
+            Some((_, l)) if IDS.contains(&l.func) => run_with_base(l, plan, self.plan, self.cast, &launch, None)?,
+            Some((h, l)) => h.spawn(l, self.plan, self.cast, &launch)?,
+            None => place_at(plan, self.cast, anchor, dir, launch.delay_s),
+        };
+        let end_delay = self.cast.release.time.max(0.0) + launch.delay_s + travel_s;
+        units.retain(|u| u.delay_s <= end_delay + 1e-4);
+        for u in &mut units {
+            if u.missile.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&plan.missile)) || (u.missile.is_none() && u.missile_frames.is_some()) {
+                u.life_s = u.life_s.min(travel_s);
+            }
+        }
+        Ok(units)
+    }
+
     fn frames(&self) -> usize {
         self.own.range_frames.max(0.0) as usize
+    }
+
+    /// Cap periodic emissions to `out.first().life_s` when following a pre-built trajectory (e.g. after wall stops).
+    fn frames_for(&self, out: &[EffectUnit], has_base: bool) -> usize {
+        let base = self.frames();
+        if !has_base {
+            return base;
+        }
+        let Some(u) = out.first() else { return base };
+        base.min((u.life_s.max(0.0) * CLASSIC_HZ + 1e-4).floor() as usize)
     }
 
     /// The seed of the unit's RNG: HOST POLICY (target cell x, 666 + launch index), the missile seed is UNRESOLVED.
@@ -278,14 +333,37 @@ impl Frame<'_> {
             .collect())
     }
 
+    fn cell_steps_for(&self, out: &[EffectUnit], has_base: bool, frames: usize) -> Result<Vec<(usize, [f32; 3])>, String> {
+        if !has_base {
+            return self.cell_steps();
+        }
+        let Some(u) = out.first() else { return Ok(Vec::new()) };
+        if frames == 0 {
+            return Ok(Vec::new());
+        }
+        let mut positions = Vec::with_capacity(frames + 1);
+        for frame in 0..=frames {
+            let moved = u.motion.path(frame as f32 / CLASSIC_HZ).0;
+            positions.push(start_q16(add(u.anchor, moved)));
+        }
+        let origin = positions[0];
+        Ok(cell_children(&positions, frames)
+            .into_iter()
+            .map(|(k, q)| (k as usize, add(u.anchor, q16_world(q, origin))))
+            .collect())
+    }
+
     /// pCltDoFunc 19 `MISSILE_CltDoFn19_FrozenOrb`: every CltParam1 frames CltSubMissile1 toward spread-table entry i, i += CltParam2 (64 entries).
-    fn frozen_orb(&self, sub: &str) -> Result<Vec<EffectUnit>, String> {
-        let mut out = place(self.own, self.cast, self.launch);
+    fn frozen_orb(&self, sub: &str, base: Option<Vec<EffectUnit>>) -> Result<Vec<EffectUnit>, String> {
+        let has_base = base.is_some();
+        let mut out = base.unwrap_or_else(|| place(self.own, self.cast, self.launch));
         let interval = self.p.clt[0].max(1) as usize;
         let mut index = SPIRAL_FIRST_INDEX;
-        for frame in (0..self.frames()).filter(|f| f % interval == 0) {
+        let frames = self.frames_for(&out, has_base);
+        let anchor = out.first().map_or(self.launch.anchor, |u| u.anchor);
+        for frame in (0..frames).filter(|f| f % interval == 0) {
             let moved = out.first().map_or([0.0; 3], |u| u.motion.path(frame as f32 / CLASSIC_HZ).0);
-            out.extend(self.child_at(sub, frame, add(self.launch.anchor, moved), ring_dir(index))?);
+            out.extend(self.child_at(sub, frame, add(anchor, moved), ring_dir(index))?);
             index = (index as i32 + self.p.clt[1]).rem_euclid(RING_X.len() as i32) as usize;
         }
         Ok(out)
@@ -323,11 +401,13 @@ impl Frame<'_> {
     }
 
     /// pCltDoFunc 6 `MISSILE_CltDoFn06_FireWallMaker`: after each cell change one child of CltSubMissile1..3 (roll % 3 or % 2), lit only when CltParam1 > 0 and a second roll % CltParam1 == 0.
-    fn fire_wall_maker(&self, first: &str) -> Result<Vec<EffectUnit>, String> {
-        let mut out = place(self.own, self.cast, self.launch);
+    fn fire_wall_maker(&self, first: &str, base: Option<Vec<EffectUnit>>) -> Result<Vec<EffectUnit>, String> {
+        let has_base = base.is_some();
+        let mut out = base.unwrap_or_else(|| place(self.own, self.cast, self.launch));
+        let frames = self.frames_for(&out, has_base);
         let (second, third) = (self.p.sub[1].as_deref(), self.p.sub[2].as_deref());
         let mut seed = self.seed();
-        for (k, at) in self.cell_steps()? {
+        for (k, at) in self.cell_steps_for(&out, has_base, frames)? {
             let pick = match (second, third) {
                 (Some(s), Some(t)) => match seed.roll() % 3 {
                     0 => s,
@@ -338,7 +418,8 @@ impl Frame<'_> {
                 _ => first,
             };
             let lit = self.p.clt[0] > 0 && seed.roll() % self.p.clt[0] as u32 == 0;
-            let mut units = self.child_at(pick, k + 1, at, self.launch.dir)?;
+            let dir = if has_base { out.first().map_or(self.launch.dir, |u| u.motion.path(k as f32 / CLASSIC_HZ).1) } else { self.launch.dir };
+            let mut units = self.child_at(pick, k + 1, at, dir)?;
             units.iter_mut().for_each(|u| u.light &= lit);
             out.extend(units);
         }
@@ -346,21 +427,31 @@ impl Frame<'_> {
     }
 
     /// pCltDoFunc 8 `MISSILE_CltDoFn08_LightningTrail`: after each cell change, while elapsed >= InitSteps, CltSubMissile1 at the missile.
-    fn lightning_trail(&self, sub: &str) -> Result<Vec<EffectUnit>, String> {
-        let mut out = place(self.own, self.cast, self.launch);
-        for (k, at) in self.cell_steps()?.into_iter().filter(|(k, _)| *k as i32 >= self.p.init_steps) {
-            out.extend(self.child_at(sub, k + 1, at, self.launch.dir)?);
+    fn lightning_trail(&self, sub: &str, base: Option<Vec<EffectUnit>>) -> Result<Vec<EffectUnit>, String> {
+        let has_base = base.is_some();
+        let mut out = base.unwrap_or_else(|| place(self.own, self.cast, self.launch));
+        let frames = self.frames_for(&out, has_base);
+        for (k, at) in self.cell_steps_for(&out, has_base, frames)?.into_iter().filter(|(k, _)| *k as i32 >= self.p.init_steps) {
+            let dir = if has_base { out.first().map_or(self.launch.dir, |u| u.motion.path(k as f32 / CLASSIC_HZ).1) } else { self.launch.dir };
+            out.extend(self.child_at(sub, k + 1, at, dir)?);
         }
         Ok(out)
     }
 
     /// pCltDoFunc 52 `MISSILE_CltDoFn52_WakeMaker`: after each cell change two CltSubMissile1, toward the stored target vector and its opposite.
-    fn wake_maker(&self, sub: &str) -> Result<Vec<EffectUnit>, String> {
-        let mut out = place(self.own, self.cast, self.launch);
+    fn wake_maker(&self, sub: &str, base: Option<Vec<EffectUnit>>) -> Result<Vec<EffectUnit>, String> {
+        let has_base = base.is_some();
+        let mut out = base.unwrap_or_else(|| place(self.own, self.cast, self.launch));
+        let frames = self.frames_for(&out, has_base);
         // HYPOTHESIS: the stored target vector is the launch heading (the server's target delta is not carried).
-        let forward = heading(self.launch.dir)?;
-        let back = forward.map(|c| -c);
-        for (k, at) in self.cell_steps()? {
+        let base_forward = heading(self.launch.dir)?;
+        for (k, at) in self.cell_steps_for(&out, has_base, frames)? {
+            let forward = if has_base {
+                out.first().and_then(|u| heading(u.motion.path(k as f32 / CLASSIC_HZ).1).ok()).unwrap_or(base_forward)
+            } else {
+                base_forward
+            };
+            let back = forward.map(|c| -c);
             out.extend(self.child_at(sub, k + 1, at, forward)?);
             out.extend(self.child_at(sub, k + 1, at, back)?);
         }
@@ -368,12 +459,13 @@ impl Frame<'_> {
     }
 
     /// pCltDoFunc 9 `MISSILE_CltDoFn09_MeteorCenter`: at elapsed 0 CltSubMissile1 (and 2) start shifted (-z x frames, 0, xy x frames) and move (z, 0, -xy) per frame.
-    fn meteor_center(&self, first: &str) -> Result<Vec<EffectUnit>, String> {
-        let mut out = place(self.own, self.cast, self.launch);
+    fn meteor_center(&self, first: &str, base: Option<Vec<EffectUnit>>) -> Result<Vec<EffectUnit>, String> {
+        let mut out = base.unwrap_or_else(|| place(self.own, self.cast, self.launch));
+        let anchor = out.first().map_or(self.launch.anchor, |u| u.anchor);
         let frames = self.p.clt[0].max(1) as i64;
         let (xy, z) = (self.p.clt[1].max(1) as i64, self.p.clt[2].max(1) as i64);
         let fall = MeteorFall::from_payload([-z * frames * 2048, 0, xy * frames * 2048], [z * 2048, 0, -xy * 2048], frames as u32);
-        let start = add(self.launch.anchor, fall.start);
+        let start = add(anchor, fall.start);
         for name in std::iter::once(first).chain(self.p.sub[1].as_deref()) {
             let Some(plan) = self.layer.plans.iter().find(|p| p.missile.eq_ignore_ascii_case(name)) else { continue };
             let mut unit = EffectUnit::missile(plan, self.cast, start, fall.path(0.0).1, self.launch.delay_s);
@@ -384,15 +476,18 @@ impl Frame<'_> {
     }
 
     /// pCltDoFunc 4 `MISSILE_CltDoFn04_PoisonCloud` / `MISSILE_SpawnRandomScatter`: at elapsed 0 and then by a 1-in-CltParam1 roll, CltParam2 children at random offsets of CltParam3 subtiles.
-    fn poison_cloud(&self, sub: &str) -> Result<Vec<EffectUnit>, String> {
-        let mut out = place(self.own, self.cast, self.launch);
+    fn poison_cloud(&self, sub: &str, base: Option<Vec<EffectUnit>>) -> Result<Vec<EffectUnit>, String> {
+        let has_base = base.is_some();
+        let mut out = base.unwrap_or_else(|| place(self.own, self.cast, self.launch));
         let (interval, count, radius) = (self.p.clt[0], self.p.clt[1], self.p.clt[2]);
         let mut seed = self.seed();
-        for frame in 0..self.frames() {
+        let frames = self.frames_for(&out, has_base);
+        let anchor = out.first().map_or(self.launch.anchor, |u| u.anchor);
+        for frame in 0..frames {
             if frame != 0 && interval > 1 && seed.roll() % interval as u32 != 0 {
                 continue;
             }
-            let centre = add(self.launch.anchor, out.first().map_or([0.0; 3], |u| u.motion.path(frame as f32 / CLASSIC_HZ).0));
+            let centre = add(anchor, out.first().map_or([0.0; 3], |u| u.motion.path(frame as f32 / CLASSIC_HZ).0));
             for _ in 0..count.max(0) {
                 let offset = |seed: &mut Seed| {
                     let r = if radius > 0 { (seed.roll() % (2 * radius) as u32) as i32 } else { 0 };
@@ -407,18 +502,31 @@ impl Frame<'_> {
         Ok(out)
     }
 
-    /// pCltDoFunc 50 `MISSILE_CltDoFn50_Volcano`: while CltParam3 < elapsed < CltParam4, every interval a CltSubMissile1 at a seeded offset within the aura range.
-    fn volcano(&self, sub: &str) -> Result<Vec<EffectUnit>, String> {
-        let mut out = place(self.own, self.cast, self.launch);
+    /// pCltDoFunc 50 `MISSILE_CltDoFn50_Volcano`: while CltParam3 < elapsed < CltParam4, every interval launch CltSubMissile1 from the volcano to a seeded target within the aura range.
+    fn volcano(&self, sub: &str, base: Option<Vec<EffectUnit>>) -> Result<Vec<EffectUnit>, String> {
+        let has_base = base.is_some();
+        let mut out = base.unwrap_or_else(|| place(self.own, self.cast, self.launch));
         let ((every, range), (after, before)) = (self.p.aura, (self.p.clt[2], self.p.clt[3]));
+        let frames = self.frames_for(&out, has_base);
+        let base_anchor = out.first().map_or(self.launch.anchor, |u| u.anchor);
+        let sub_plan = self.layer.plans.iter().find(|p| p.missile.eq_ignore_ascii_case(sub));
         let mut low = self.seed().low;
-        for frame in (0..self.frames() as i32).filter(|e| *e > after && *e < before && e % every == 0) {
+        for frame in (0..frames as i32).filter(|e| *e > after && *e < before && e % every == 0) {
             let mut seed = Seed { low, high: PATH_HIGH_SEED };
             let span = (2 * range + 1) as u32;
             let (dx, dy) = ((seed.roll() % span) as i32 - range, (seed.roll() % span) as i32 - range);
             low = seed.low;
-            let at = add(self.launch.anchor, [dx as f32 * SUBTILE, 0.0, dy as f32 * SUBTILE]);
-            out.extend(self.child_at(sub, frame as usize, at, self.launch.dir)?);
+            let origin = add(base_anchor, out.first().map_or([0.0; 3], |u| u.motion.path(frame as f32 / CLASSIC_HZ).0));
+            let offset = [dx as f32 * SUBTILE, 0.0, dy as f32 * SUBTILE];
+            let target = add(origin, offset);
+            if let Some(sp) = sub_plan.filter(|p| p.vel > 0 && p.speed_world_per_s > 0.0) {
+                let dist = offset[0].hypot(offset[2]);
+                let dir = if dist > 1e-4 { [offset[0] / dist, 0.0, offset[2] / dist] } else { self.launch.dir };
+                let travel_s = (dist / sp.speed_world_per_s).min(sp.range_s());
+                out.extend(self.child_to(sp, frame as usize, origin, dir, travel_s)?);
+            } else {
+                out.extend(self.child_at(sub, frame as usize, target, self.launch.dir)?);
+            }
         }
         Ok(out)
     }
@@ -803,12 +911,14 @@ mod tests {
         let files = files(&[VOLCANO, DEBRIS], &[]);
         let units = units_of(&files, "volcano");
         let debris = named(&units, "debris");
+        let end = |d: &EffectUnit| add(d.anchor, d.motion.path(d.life_s).0);
         assert_eq!(debris.len(), 62);
         assert!(near(debris[0].delay_s, 4.0 / 25.0) && near(debris[61].delay_s, 126.0 / 25.0));
-        assert!(debris.iter().all(|d| [0, 2].iter().all(|a| (d.anchor[*a] - 100.0).abs() <= 28.0 + 1e-3)));
+        assert!(debris.iter().all(|d| near3(d.anchor, [100.0, 0.0, 100.0])));
+        assert!(debris.iter().all(|d| [0, 2].iter().all(|a| (end(d)[*a] - 100.0).abs() <= 28.0 + 1e-3)));
         let again = units_of(&files, "volcano");
-        assert!(named(&again, "debris").iter().zip(&debris).all(|(a, b)| near3(a.anchor, b.anchor)));
-        assert!(debris.windows(2).any(|w| !near3(w[0].anchor, w[1].anchor)), "the offsets are seeded, not constant");
+        assert!(named(&again, "debris").iter().zip(&debris).all(|(a, b)| near3(end(a), end(b))));
+        assert!(debris.windows(2).any(|w| !near3(end(w[0]), end(w[1]))), "the targets are seeded, not constant");
     }
 
     #[test]
@@ -816,8 +926,98 @@ mod tests {
         let bare: Vec<_> = with(VOLCANO, "CltParam1", "0").into_iter().map(|(k, v)| if k == "CltParam2" { (k, "0") } else { (k, v) }).collect();
         let units = units_of(&files(&[&bare, DEBRIS], &[]), "volcano");
         let debris = named(&units, "debris");
+        let end = |d: &EffectUnit| add(d.anchor, d.motion.path(d.life_s).0);
         assert_eq!(debris.len(), 62, "calc4 = 2");
-        assert!(debris.iter().all(|d| [0, 2].iter().all(|a| (d.anchor[*a] - 100.0).abs() <= 8.0 + 1e-3)), "aurarangecalc = 4");
+        assert!(debris.iter().all(|d| near3(d.anchor, [100.0, 0.0, 100.0])));
+        assert!(debris.iter().all(|d| [0, 2].iter().all(|a| (end(d)[*a] - 100.0).abs() <= 8.0 + 1e-3)), "aurarangecalc = 4");
+    }
+
+    #[test]
+    fn id50_moving_delivery_child_lands_hitfunc55_impacts_inside_aura_range() {
+        let skills = "skill\t*Id\tsrvdofunc\tcltdofunc\tcltmissilea\tcalc4\taurarangecalc\n\
+            shower\t945\t8\t28\tvolc_center\t2\t6\n\
+            shower_vis\t946\t8\t28\tvolc_vis\t2\t6\n";
+        let missiles = "Missile\t*ID\tCelFile\tVel\tRange\tpCltDoFunc\tCltParam1\tCltParam2\tCltParam3\tCltParam4\tCltSubMissile1\tpCltHitFunc\tCltHitSubMissile1\n\
+            volc_center\t1\tnull\t0\t50\t50\t2\t6\t2\t46\tinvis_rock\t\t\n\
+            invis_rock\t2\tnull\t14\t16\t1\t\t\t\t\t\t55\trock_boom\n\
+            volc_vis\t3\tnull\t0\t50\t50\t2\t6\t2\t46\tvis_rock\t\t\n\
+            vis_rock\t4\t\t14\t16\t1\t\t\t\t\t\t55\trock_boom\n\
+            rock_boom\t5\t\t0\t12\t\t\t\t\t\t\t\t\n";
+        let empty = json!({"entities": []}).to_string().into_bytes();
+        let files = BTreeMap::from([
+            (SKILLS_TXT.to_string(), skills.as_bytes().to_vec()),
+            (MISSILES_TXT.to_string(), missiles.as_bytes().to_vec()),
+            (
+                MISSILES_JSON.to_string(),
+                json!({"volc_center": "null", "invis_rock": "null", "volc_vis": "null", "vis_rock": "e_vis", "rock_boom": "e_boom"}).to_string().into_bytes(),
+            ),
+            ("data/hd/missiles/null.json".to_string(), empty),
+            ("data/hd/missiles/e_vis.json".to_string(), entity("vis_rock", &[])),
+            ("data/hd/missiles/e_boom.json".to_string(), entity("rock_boom", &[])),
+        ]);
+        let read = |rel: &str| files.get(rel).cloned().ok_or_else(|| format!("{rel}: missing"));
+        let mut c = cast();
+        c.target = [100.0, 0.0, 100.0];
+        c.facing = [1.0, 0.0, 0.0];
+        let center = [101.0, 0.0, 101.0];
+
+        let gc = crate::map_particles::castapi::GenericCast::resolve_at(&read, 945, 1).unwrap();
+        let units = gc.spawn(&c).unwrap();
+        let booms = named(&units, "rock_boom");
+        assert_eq!(booms.len(), 21);
+        for b in &booms {
+            assert!((b.anchor[0] - center[0]).abs() <= 12.0 + 1e-3, "x drifted outside [-6,+6] subtiles: {:?}", b.anchor);
+            assert!((b.anchor[2] - center[2]).abs() <= 12.0 + 1e-3, "z drifted outside [-6,+6] subtiles: {:?}", b.anchor);
+        }
+        assert!(booms.iter().any(|b| b.anchor[0] < center[0]), "impacts scatter west of anchor, not shifted east");
+        assert!(booms.iter().any(|b| b.anchor[0] > center[0]), "impacts scatter east of anchor");
+
+        let gc_vis = crate::map_particles::castapi::GenericCast::resolve_at(&read, 946, 1).unwrap();
+        let vis_units = gc_vis.spawn(&c).unwrap();
+        let rocks = named(&vis_units, "vis_rock");
+        assert_eq!(rocks.len(), 21);
+        assert!(rocks.iter().all(|r| near3(r.anchor, center)));
+        let hits = gc_vis.ground_hits(&c, &vis_units).unwrap();
+        let vis_booms = named(&hits, "rock_boom");
+        assert_eq!(vis_booms.len(), 21);
+        for b in &vis_booms {
+            assert!((b.anchor[0] - center[0]).abs() <= 12.0 + 1e-3, "visible delivery x outside [-6,+6] subtiles: {:?}", b.anchor);
+            assert!((b.anchor[2] - center[2]).abs() <= 12.0 + 1e-3, "visible delivery z outside [-6,+6] subtiles: {:?}", b.anchor);
+        }
+    }
+
+    #[test]
+    fn spawn_along_preserves_custom_path_and_caps_children_to_shortened_life() {
+        struct Bend;
+        impl EffectMotion for Bend {
+            fn path(&self, t: f32) -> ([f32; 3], [f32; 3]) {
+                ([t * 20.0, 0.0, t * 10.0], [0.8944, 0.0, 0.4472])
+            }
+            fn speed_at(&self, _: f32) -> f32 {
+                22.36
+            }
+        }
+        let orb_files = files(&[ORB, BOLT], &[]);
+        let gp_orb = plan_of(&orb_files, "orb").unwrap();
+        let (h_orb, l_orb) = gp_orb.motion_of("orb").unwrap();
+        let c = cast();
+        let launch = Launch { index: 0, anchor: c.origin, dir: c.facing, delay_s: 0.0 };
+        let mut base = EffectUnit::missile(&gp_orb.base, &c, c.origin, c.facing, 0.0);
+        base.life_s = 6.0 / CLASSIC_HZ;
+        base.motion = Arc::new(Bend);
+        let units = h_orb.spawn_along(l_orb, &gp_orb, &c, &launch, vec![base]).unwrap();
+        let bolts = named(&units, "bolt");
+        assert_eq!(bolts.len(), 6, "shortened life_s caps periodic emissions");
+        assert!(near3(bolts[4].anchor, add(c.origin, Bend.path(4.0 / CLASSIC_HZ).0)), "children sample the custom motion");
+
+        let files_straight = files(&[BOLT], &[]);
+        let gp_bolt = plan_of(&files_straight, "bolt").unwrap();
+        let (h_bolt, l_bolt) = gp_bolt.motion_of("bolt").unwrap();
+        let mut base1 = EffectUnit::missile(&gp_bolt.base, &c, c.origin, c.facing, 0.0);
+        base1.motion = Arc::new(Bend);
+        let units1 = h_bolt.spawn_along(l_bolt, &gp_bolt, &c, &launch, vec![base1]).unwrap();
+        assert_eq!(units1.len(), 1);
+        assert!(near3(units1[0].motion.path(0.5).0, Bend.path(0.5).0), "pCltDoFunc 1 preserves pre-built motion");
     }
 
     #[test]

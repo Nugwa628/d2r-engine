@@ -195,10 +195,19 @@ fn bind_unit_outcome(flight: &mut UnitFlight, unit: &EffectUnit) {
     });
 }
 
-/// The monster contact of a unit's missile; None when a monster does not stop it.
+/// The monster contact of a colliding missile (stops at monsters or pierces with contact effects).
 pub fn contact(hits: &Arc<HitCast>, unit: &EffectUnit) -> Option<Box<UnitFlight>> {
-    let missile = unit.missile.as_deref().filter(|missile| hits.cast.stops_at_monsters(missile))?;
-    let mut flight = UnitFlight::weapon(&missile_row(missile)?, unit.life_s, hits.cast.name(), hits.cast.skill(), 0)?;
+    let missile = unit.missile.as_deref().filter(|missile| hits.cast.tracks_monsters(missile))?;
+    contact_with_row(hits, unit, missile_row(missile)?)
+}
+
+pub(crate) fn contact_with_row(hits: &Arc<HitCast>, unit: &EffectUnit, mut row: d2r_game::missile_collision::MissileRow) -> Option<Box<UnitFlight>> {
+    let missile = unit.missile.as_deref().filter(|missile| hits.cast.tracks_monsters(missile))?;
+    // Enforce LastCollide on piercing projectiles so each monster is not re-hit every overlapping frame.
+    if !hits.cast.stops_at_monsters(missile) {
+        row.last_collide = true;
+    }
+    let mut flight = UnitFlight::weapon(&row, unit.life_s, hits.cast.name(), hits.cast.skill(), 0)?;
     flight.set_caster_pierce(crate::classfx::double_throw::context_caster());
     flight.cast = Some(hits.clone());
     bind_unit_outcome(&mut flight, unit);
@@ -207,12 +216,27 @@ pub fn contact(hits: &Arc<HitCast>, unit: &EffectUnit) -> Option<Box<UnitFlight>
 
 /// Flies `contact` up to `age_s` along `motion`; the age at which a monster stopped it.
 pub(crate) fn fly(contact: &mut UnitFlight, origin: [f32; 3], motion: &dyn EffectMotion, age_s: f32, born: f64) -> Option<f32> {
+    fly_against(contact, origin, motion, age_s, born, advance_contact)
+}
+
+pub(crate) fn fly_against(
+    contact: &mut UnitFlight,
+    origin: [f32; 3],
+    motion: &dyn EffectMotion,
+    age_s: f32,
+    born: f64,
+    advance: impl FnOnce(&mut UnitFlight, f32, f64, &dyn Fn(f32) -> [f32; 3]) -> Vec<crate::map_particles::hitend::Strike>,
+) -> Option<f32> {
     let at = |age: f32| {
         let (shift, _) = motion.path(age);
         std::array::from_fn(|j| origin[j] + shift[j])
     };
+    let mut prior: std::collections::BTreeSet<u32> = contact.strikes.iter().filter(|s| !s.removed && !s.area).map(|s| s.unit).collect();
     let mut stopped = None;
-    for strike in advance_contact(contact, age_s, born, &at) {
+    for strike in advance(contact, age_s, born, &at) {
+        if !strike.removed && !strike.area && !prior.insert(strike.unit) {
+            continue;
+        }
         let dir = motion.path(strike.age_s).1;
         if strike.removed {
             stopped = Some(strike.age_s);
@@ -363,5 +387,105 @@ mod outcome_tests {
         assert!((end.age() - 0.25).abs() < 0.02, "unseen FlightEnd must be struck: {}", end.age());
         let hits: Vec<_> = take_unit_hits().into_iter().filter(|e| e.missile == "outcome_unseen_carrier").collect();
         assert!(hits.is_empty(), "silent unseen stop must not emit UnitHitEvent: {hits:?}");
+    }
+}
+
+#[cfg(test)]
+mod piercing_tests {
+    use super::*;
+    use crate::map_particles::cast::{Release, MISSILES_JSON, MISSILES_TXT, SKILLS_TXT};
+    use crate::map_particles::castapi::{CastInput, GenericCast};
+    use crate::map_particles::hitend::{take_unit_hits, Units};
+    use d2r_game::missile_collision::MissileRow;
+    use d2r_game::missile_unit_hit::TargetUnit;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    struct DummyUnits(Vec<TargetUnit>);
+    impl Units for DummyUnits {
+        fn targets(&self) -> Vec<TargetUnit> {
+            self.0.clone()
+        }
+        fn damage(&mut self, _: u32, _: &str, _: &str) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn piercing_contact_emits_once_per_monster_keeps_flying_and_preserves_range_end() {
+        const SKILL_ID: u32 = 98_765;
+        let skills = format!("skill\t*Id\tsrvmissile\npiercer\t{SKILL_ID}\tpiercebolt\n");
+        let missiles = "Missile\t*ID\tVel\tRange\tCollideType\tCollideKill\tLastCollide\tAlwaysExplode\tExplosionMissile\tHitSound\tpCltDoFunc\n\
+            piercebolt\t401\t10\t30\t3\t0\t0\t1\tburst\thit_snd\t1\n\
+            burst\t402\t0\t10\t0\t0\t0\t0\t\t\t\n";
+        let vfx = |fx: &str| json!({"entities": [{"name": "r", "components": [{"type": "VfxDefinitionComponent", "filename": fx}]}]}).to_string().into_bytes();
+        let files = BTreeMap::from([
+            (SKILLS_TXT.to_string(), skills.into_bytes()),
+            (MISSILES_TXT.to_string(), missiles.as_bytes().to_vec()),
+            (MISSILES_JSON.to_string(), json!({"piercebolt": "e_pb", "burst": "e_burst"}).to_string().into_bytes()),
+            ("data/hd/missiles/e_pb.json".to_string(), vfx("fx/pierce.particles")),
+            ("data/hd/missiles/e_burst.json".to_string(), vfx("fx/burst.particles")),
+        ]);
+        let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
+        let cast_fx = GenericCast::resolve(&read, SKILL_ID).unwrap();
+        assert!(cast_fx.tracks_monsters("piercebolt"));
+        assert!(!cast_fx.stops_at_monsters("piercebolt"));
+
+        let input = CastInput {
+            origin: [0.0; 3],
+            target: [40.0, 0.0, 0.0],
+            facing: [1.0, 0.0, 0.0],
+            release: Release { time: 0.0, bone: String::new(), offset: [0.0; 3] },
+            release_rel: None,
+            clip: String::new(),
+            clip_s: 0.5,
+            caster: None,
+            grid: None,
+        };
+        let spawned = cast_fx.spawn(&input).unwrap();
+        assert_eq!(spawned.len(), 1);
+        let range_hits = cast_fx.ground_hits(&input, &spawned).unwrap();
+        assert_eq!(range_hits.len(), 1, "AlwaysExplode keeps its range-end explosion");
+
+        let hits = Arc::new(HitCast { cast: cast_fx.clone(), input: input.clone() });
+        let row = MissileRow {
+            name: "piercebolt".into(),
+            id: 401,
+            vel: 10,
+            max_vel: 10,
+            range: 30,
+            collide_type: 3,
+            collide_kill: false,
+            last_collide: false,
+            size: 2,
+            always_explode: true,
+            explosion_missile: "burst".into(),
+            hit_sound: "hit_snd".into(),
+            ..Default::default()
+        };
+        let mut flight = contact_with_row(&hits, &spawned[0], row).expect("piercing contact tracked");
+        assert!(flight.row.last_collide, "piercing contact enforces per-monster LastCollide debounce");
+
+        let mut units = DummyUnits(vec![TargetUnit::monster(101, [3, 0], 2), TargetUnit::monster(202, [8, 0], 2)]);
+        let _ = take_unit_hits();
+        for step in 1..=25 {
+            let age = step as f32 / 25.0;
+            let stopped = fly_against(&mut flight, spawned[0].anchor, &*spawned[0].motion, age, 0.0, |f, a, _, at| {
+                f.advance(a, 0, &mut units, at)
+            });
+            assert_eq!(stopped, None, "piercing missile must keep flying at step {step}");
+        }
+        assert!(spawned[0].motion.flight().unwrap().age().is_infinite());
+        assert!(!range_hits[0].motion.gone(), "range-end explosion survives piercing monster contacts");
+
+        let events: Vec<_> = take_unit_hits().into_iter().filter(|e| e.skill_id == SKILL_ID).collect();
+        let hit_ids: Vec<u32> = events.iter().map(|e| e.strike.unit).collect();
+        assert_eq!(hit_ids, vec![101, 202], "each monster along the path is hit once, not every frame");
+        assert!(events.iter().all(|e| !e.strike.removed && e.strike.hit.hit_sound.as_deref() == Some("hit_snd")));
+        for e in &events {
+            let fx = cast_fx.spawn_strike(&input, &e.missile, e.strike.world, e.dir).unwrap();
+            assert_eq!(fx.len(), 1, "single contact explosion without duplication");
+            assert_eq!(fx[0].program, "fx/burst.particles");
+        }
     }
 }

@@ -34,7 +34,7 @@ mod vine_death;
 pub use vine_death::VineDeathAhead;
 
 /// The routed programs (installed paths, compared without case).
-pub const PROGRAMS: [&str; 24] = [
+pub const PROGRAMS: [&str; 31] = [
     "data/hd/vfx/particles/missiles/expansion_molten_boulder_roll/vfx_expansion_molten_boulder_roll.particles",
     "data/hd/vfx/particles/missiles/expansion_volcano_base/vfx_expansion_volcano_base.particles",
     "data/hd/vfx/particles/missiles/expansion_volcano_rock/vfx_expansion_volcano_rock.particles",
@@ -59,6 +59,13 @@ pub const PROGRAMS: [&str; 24] = [
     "data/hd/vfx/particles/missiles/expansion_fire_spikes/vfx_expansion_fire_spikes.particles",
     "data/hd/vfx/particles/missiles/expansion_fire_spikes_ground/vfx_expansion_fire_spikes_ground.particles",
     "data/hd/vfx/particles/missiles/expansion_molten_fragment_d/vfx_expansion_molten_fragment_d.particles",
+    "data/hd/vfx/particles/missiles/mslopl/vfx_mslopl.particles",
+    "data/hd/vfx/particles/missiles/mslopm/vfx_mslopm.particles",
+    "data/hd/vfx/particles/missiles/mslops/vfx_mslops.particles",
+    "data/hd/vfx/particles/missiles/mslgpl/vfx_mslgpl.particles",
+    "data/hd/vfx/particles/missiles/mslgpm/vfx_mslgpm.particles",
+    "data/hd/vfx/particles/missiles/mslgps/vfx_mslgps.particles",
+    "data/hd/vfx/particles/missiles/panther_pot_orange/vfx_panther_pot_orange.particles",
 ];
 const STANDARD: &str = "Diablo_Standard_Mesh.pkma";
 
@@ -74,7 +81,7 @@ pub fn routed(source: &str) -> bool {
 
 /// Cache-key token of the cast entry.
 pub fn params() -> &'static str {
-    if on() { " standard-body-stencil" } else { "" }
+    if on() { " standard-body-stencil-v2" } else { "" }
 }
 
 fn intern(path: String) -> &'static str {
@@ -626,6 +633,101 @@ mod tests {
             assert!(max_poses > 0, "{program_path}: expected live Standard model poses across 40 ticks");
         }
     }
+
+    #[test]
+    fn installed_throwing_potion_programs_bind_pbr_and_simulate() {
+        use crate::map_particles::cast::new_instance;
+        use crate::prepared::packaging::{direct::DirectSession, EffectSpec, PackOptions};
+        use d2r_particles::pvm::{InstanceConfig, SeedPolicy, SlotRule};
+        let Some(game) = d2r_assets::gamefiles::active()
+            .or_else(|| d2r_assets::gamefiles::init_from_env().ok().flatten())
+        else {
+            return;
+        };
+        let mut src = d2r_assets::source::ExtractedFolder::new(game.mirror()).unwrap();
+        let session = DirectSession::shared(std::path::Path::new(".")).expect("direct session");
+        let opt = PackOptions {
+            soft_all_records: true,
+            painted_meshes: true,
+            axial_quads: true,
+            default_mesh_adapter: true,
+            omit_standard_mesh: true,
+            ..Default::default()
+        };
+        for (program_path, expected_model) in [
+            ("data/hd/vfx/particles/missiles/mslopl/vfx_mslopl.particles", "oil_potion_lod0.model"),
+            ("data/hd/vfx/particles/missiles/mslopm/vfx_mslopm.particles", "exploding_potion_lod0.model"),
+            ("data/hd/vfx/particles/missiles/mslops/vfx_mslops.particles", "fulminating_potion_lod0.model"),
+            ("data/hd/vfx/particles/missiles/mslgpl/vfx_mslgpl.particles", "strangling_gas_potion_lod0.model"),
+            ("data/hd/vfx/particles/missiles/mslgpm/vfx_mslgpm.particles", "choking_gas_potion_lod0.model"),
+            ("data/hd/vfx/particles/missiles/mslgps/vfx_mslgps.particles", "rancid_gas_potion_lod0.model"),
+            ("data/hd/vfx/particles/missiles/panther_pot_orange/vfx_panther_pot_orange.particles", "fx_mesh_panther_pot_orange_lod0.model"),
+        ] {
+            assert!(routed(program_path), "{program_path} must be routed");
+            let spec = EffectSpec {
+                key: format!("test_{program_path}"),
+                source: program_path.to_owned(),
+                frames: 1,
+                sim: InstanceConfig {
+                    seed: SeedPolicy::Native { root_word: 0 },
+                    slot_rule: SlotRule::ReferenceAddsSlot,
+                    ..Default::default()
+                },
+                soft_ps: true,
+                atlas_screen_aligned: false,
+                lit: false,
+                withhold_capsule_quads: false,
+            };
+            let eff = crate::prepared::packaging::direct::bind_direct_effect_in(&session, &spec, &opt, None, "cast")
+                .unwrap_or_else(|e| panic!("bind_direct_effect_in failed for {program_path}: {}", e.0));
+            assert!(eff.records.is_empty(), "{program_path}: pure Standard mesh program packs 0 records");
+            let direct = eff.direct_pvm.as_ref().expect("direct_pvm");
+            let mut bodies = Bodies::find(
+                &direct.program,
+                |li, ri| direct.templates.iter().any(|t| t.convert.layer == li && t.convert.renderer == ri as u64),
+                |p| game.contains(p),
+            )
+            .unwrap_or_else(|e| panic!("Bodies::find failed for {program_path}: {e}"))
+            .unwrap_or_else(|| panic!("Bodies::find returned None for {program_path}"));
+            let anim_notes = bodies.animate(|p| game.read(p).ok());
+            assert!(anim_notes.is_empty(), "{program_path}: anim_notes {anim_notes:?}");
+            assert_eq!(bodies.bodies.len(), 1, "{program_path}: expected 1 Standard body");
+            let b = &bodies.bodies[0];
+            assert!(b.model.ends_with(expected_model), "{program_path}: resolved {} expected *{expected_model}", b.model);
+            let (models, variants, lines) = load_set(&mut src, b.set)
+                .unwrap_or_else(|e| panic!("{program_path} {}: {e}", b.set));
+            assert_eq!(variants, 1, "{program_path}: static potion model");
+            assert!(!lines.iter().any(|l| l.contains("WITHHELD")), "{program_path}: {lines:?}");
+            let i = models.index(b.model).unwrap();
+            let mut meshes_checked = 0usize;
+            for mesh in models.drawable_meshes(i) {
+                meshes_checked += 1;
+                for g in &mesh.groups {
+                    for usage in ["AlbedoTexture", "NormalTexture", "ORMTexture"] {
+                        let t = &g.maps[usage];
+                        assert!(game.read(t).is_ok(), "{program_path} {usage} missing: {t}");
+                    }
+                }
+            }
+            assert!(meshes_checked > 0, "{program_path}: expected drawable meshes");
+            let mut inst = new_instance(direct.program.clone(), spec.sim.clone())
+                .unwrap_or_else(|e| panic!("new_instance failed for {program_path}: {}", e.0));
+            let mut max_alive = 0usize;
+            let mut max_poses = 0usize;
+            for f in 0..20 {
+                let t = f as f32 / 60.0;
+                inst.set_owner_velocity([0.0, 0.0, 15.0]);
+                inst.set_owner_pose([0.0, 0.0, 15.0 * t], [0.0, 0.0, 0.0, 1.0]);
+                inst.tick_frame(1.0 / 60.0).unwrap_or_else(|e| panic!("{program_path} tick {f} failed: {}", e.0));
+                let alive: usize = (0..inst.layer_count()).map(|l| inst.alive(l)).sum();
+                max_alive = max_alive.max(alive);
+                max_poses = max_poses.max(bodies.poses(&inst).len());
+            }
+            println!("throwing-potion {program_path} -> {} lines={lines:?} max_alive={max_alive} max_poses={max_poses}", b.model);
+            assert!(max_alive > 0, "{program_path}: expected live particles");
+            assert!(max_poses > 0, "{program_path}: expected live Standard model poses");
+        }
+    }
 }
 
 #[cfg(all(test, feature = "map-viewer"))]
@@ -671,6 +773,22 @@ mod anim_tests {
 #[cfg(test)]
 mod pose_tests {
     use super::*;
+
+    #[test]
+    fn throwing_potion_programs_route_through_standard_body() {
+        for program in [
+            "data/hd/vfx/particles/missiles/mslopl/vfx_mslopl.particles",
+            "data/hd/vfx/particles/missiles/mslopm/vfx_mslopm.particles",
+            "data/hd/vfx/particles/missiles/mslops/vfx_mslops.particles",
+            "data/hd/vfx/particles/missiles/mslgpl/vfx_mslgpl.particles",
+            "data/hd/vfx/particles/missiles/mslgpm/vfx_mslgpm.particles",
+            "data/hd/vfx/particles/missiles/mslgps/vfx_mslgps.particles",
+            "data/hd/vfx/particles/missiles/panther_pot_orange/vfx_panther_pot_orange.particles",
+        ] {
+            assert!(routed(program), "{program} must route through PBR standard_body");
+        }
+        assert_eq!(params(), " standard-body-stencil-v2");
+    }
 
     #[test]
     fn zero_scale_or_zero_orientation_poses_are_not_staged() {

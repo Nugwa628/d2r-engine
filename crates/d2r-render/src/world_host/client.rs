@@ -650,6 +650,7 @@ impl WorldScene {
         crate::map_particles::castapi::druid_state::set_server(server_druid);
         crate::map_particles::castapi::set_collision(None);
         crate::map_particles::castapi::reset_withheld();
+        crate::world_frame::clear_local_skill_levels();
         if let Some(class) = confirmed_class { cast::ahead(&o.root, class); }
         let mut acquired = app.map(|a|a.retirement_device());
         let mut world = Self::open_inner(o, &mut acquired, app).map_err(|error| {
@@ -1289,6 +1290,7 @@ fn release_world_caches() -> Result<(), String> {
     crate::map_particles::cast::reset_druid();
     crate::map_particles::castapi::set_collision(None);
     crate::map_particles::castapi::reset_withheld();
+    crate::world_frame::clear_local_skill_levels();
     let keep_biome = super::next_map_warm::pinned_biome();
     let _ = d2r_map::generation::window_producer::release_idle_caches_except(keep_biome.as_deref());
     WorldScene::release_cold_caches();
@@ -1415,12 +1417,21 @@ mod terror_zone_tests {
     }
 }
 
+fn generic_event_level(skill: u32, caster: Option<(u32, [f32; 2])>) -> u32 {
+    if caster.is_none() {
+        other_casts::local_cast_level(skill)
+    } else {
+        1
+    }
+}
+
 impl WorldScene {
     /// A server skill event of a repurposed or mod-added skill: what its row's program functions draw.
     fn generic_skill_event(&mut self, event: crate::world_frame::SkillEvent) -> Option<String> {
         use crate::map_particles::castapi;
         let withhold = |e: &str| castapi::withhold_once(event.skill, &format!("server event {} of skill {}: {e}", event.param, event.skill));
-        let cast = match castapi::event_cast(event.skill, event.param.into()) {
+        let level = generic_event_level(event.skill, event.caster);
+        let cast = match castapi::event_cast_at(event.skill, level, event.param.into()) {
             Ok(cast) => cast?,
             Err(e) => return withhold(&e),
         };
@@ -2861,12 +2872,7 @@ impl WorldFrameHost for WorldScene {
                 return Ok(());
             }
         }
-        // melee (Root: A1 / IAS scaling): Attack of a hero drawn by the other player path spans the classic attack
-        // cycle of its class and weapon family at the noted attack rate (`ModeTables::attack_timing`). Kept out
-        // of `release_delay_s`, which times the cast effects of SC skills. Off: `D2R_ATTACK_SCALE=0`.
-        // Root item 2: every attack-rate skill (skills.txt `anim` A1, A2, TH, KK: Bash, Stun, Zeal, Power Strike, the
-        // bow skills, the javelin throws, Kick) takes the same law under its own mode (`skill_attack_timing`);
-        // `D2R_ATTACK_SKILLS=0` keeps it to Attack.
+        // Attack-rate skills (A1/A2/TH/KK) use classic IAS timing when no SC spell timing applies.
         let attack_timing = self.local_hero.filter(|_| other_timing.is_none()).and_then(|h| {
             let family = self.scene.others.as_ref().and_then(|o| o.look(h.player)).map(|(_, fam, _)| fam).unwrap_or("hth");
             self.player.attack_timing(h.class, cast.skill, family)
@@ -2879,8 +2885,7 @@ impl WorldFrameHost for WorldScene {
             &floor,
         ) {
             war_cry_trace::event(trace_cast, format_args!("equip_result={r:?}"));
-            // The cast effects of a hero of any class drawn by the
-            // other player path, through the other players' entry (`other_casts::OtherCasts::local`).
+            // Local hero cast effects routed through the other-player presentation entry.
             if let (Ok(()), Some(h)) = (&r, self.local_hero) {
                 if let Some((write, resident)) = spin.filter(|(w, _)| skill_retail && cast.skill == 151
                     && w.owner.player == h.player && Some(w.owner) == self.whirlwind_owner)
@@ -2889,7 +2894,7 @@ impl WorldFrameHost for WorldScene {
                     actors.bind_spin(write, resident);
                 }
                 let y = floor(target_xz[0], target_xz[1]);
-                let release_delay_s = other_timing.as_ref().map_or(0.0, |t| t.action_s);
+                let release_delay_s = local_release_delay_s(other_timing.as_ref(), attack_timing.as_ref());
                 self.scene.join_particles()?;
                 if let Some(line) = self.other_casts.local(&mut self.scene, h.player, cast.skill, target_xz, y, release_delay_s) {
                     println!("world player cast (clientsorc) {line}");
@@ -2953,18 +2958,20 @@ impl WorldFrameHost for WorldScene {
                     .spell_timing(h.class, cast.skill, family, fcr)
                     .or_else(|| self.player.attack_timing(h.class, cast.skill, family))
                     .or(other_timing)
+                    .or(attack_timing)
             } else {
-                other_timing
+                other_timing.or(attack_timing)
             };
             let release_s = avatar_timing.as_ref().map_or(0.0, |t| t.action_s);
             let root = self.scene.args.root.clone();
             crate::classfx::double_throw::set_context_caster(None);
             self.scene.join_particles()?;
-            let handled = other_casts::dispatch(&mut self.scene.p_streamer, &root, cast.skill, || other_casts::cast_input(origin, target, "", 0.0, release_s));
+            let level = other_casts::local_cast_level(cast.skill);
+            let handled = other_casts::dispatch_at(&mut self.scene.p_streamer, &root, cast.skill, level, || other_casts::cast_input(origin, target, "", 0.0, release_s));
             let generic_presented = generic_handled_avatar_clip(&handled, self.scene.player_actor.is_some());
             if let Some(line) = handled.done() {
                 self.other_casts.cast_overlay(crate::world_frame::unit_overlay::StagedOverlayOwner::Local(h.player), cast.skill);
-                self.other_casts.begin_beam(cast.skill, release_s);
+                self.other_casts.begin_beam(cast.skill, level, release_s);
                 if let Some(line) = line {
                     println!("world player cast (generic) {line}");
                 }
@@ -3909,6 +3916,13 @@ enum AvatarClipTiming {
     Unscaled,
 }
 
+fn local_release_delay_s(
+    other_timing: Option<&crate::attack::SpellTiming>,
+    attack_timing: Option<&crate::attack::SpellTiming>,
+) -> f32 {
+    other_timing.or(attack_timing).map_or(0.0, |t| t.action_s)
+}
+
 fn should_arm_unpresented_clock(outcome: AvatarGenericClipOutcome, skill: u32, attack_on: bool) -> bool {
     outcome == AvatarGenericClipOutcome::Unpresented && attack_on && skill != u32::MAX
 }
@@ -4028,8 +4042,9 @@ fn play_avatar_generic_clip(
 #[cfg(test)]
 mod generic_avatar_cast_tests {
     use super::{
-        generic_handled_avatar_clip, other_casts, resolve_avatar_generic_clip, select_avatar_clip_timing,
-        should_arm_unpresented_clock, AvatarClipTiming, AvatarGenericClip, AvatarGenericClipOutcome,
+        generic_event_level, generic_handled_avatar_clip, local_release_delay_s, other_casts, resolve_avatar_generic_clip,
+        select_avatar_clip_timing, should_arm_unpresented_clock, AvatarClipTiming, AvatarGenericClip,
+        AvatarGenericClipOutcome,
     };
     use crate::attack::SpellTiming;
     use crate::map_actor::{ActionStep, StepLength};
@@ -4208,6 +4223,29 @@ mod generic_avatar_cast_tests {
         assert_eq!(t_extreme.gpu_us, None);
         assert_eq!(t_extreme.model_draws, u32::MAX);
         assert_eq!(t_extreme.point_lights, u32::MAX);
+    }
+
+    #[test]
+    fn local_release_delay_falls_back_to_attack_timing_when_spell_timing_is_absent() {
+        let spell = SpellTiming { action_s: 0.24, ..timing(None) };
+        let attack = SpellTiming { action_ticks: 8, cycle_ticks: 16, action_s: 0.32, cycle_s: 0.64, ..timing(None) };
+        assert!((local_release_delay_s(Some(&spell), None) - 0.24).abs() < 1e-6);
+        assert!((local_release_delay_s(Some(&spell), Some(&attack)) - 0.24).abs() < 1e-6);
+        assert!((local_release_delay_s(None, Some(&attack)) - 0.32).abs() < 1e-6);
+        assert_eq!(local_release_delay_s(None, None), 0.0);
+    }
+
+    #[test]
+    fn generic_event_level_uses_noted_level_only_for_local_events() {
+        const SKILL: u32 = 90_403;
+        crate::world_frame::note_local_skill_level(SKILL, None);
+        assert_eq!(generic_event_level(SKILL, None), 1);
+        crate::world_frame::note_local_skill_level(SKILL, Some(0));
+        assert_eq!(generic_event_level(SKILL, None), 1);
+        crate::world_frame::note_local_skill_level(SKILL, Some(17));
+        assert_eq!(generic_event_level(SKILL, None), 17);
+        assert_eq!(generic_event_level(SKILL, Some((42, [10.0, 20.0]))), 1);
+        crate::world_frame::note_local_skill_level(SKILL, None);
     }
 }
 

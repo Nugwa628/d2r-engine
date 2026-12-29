@@ -936,7 +936,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                     resolve_monster_missile(read, &tables, clt, filter_name)
                 });
                 let splits = tables.missiles.get(&mname.to_ascii_lowercase()).is_some_and(|m| int(m, "pCltHitFunc") == Some(25));
-                if !retail && (spec.is_none() || splits) && let Some(cast) = super::generic_cast(skill) {
+                if !retail && (spec.is_none() || splits) && let Some(cast) = super::generic_cast_at(skill, monster_skill_level(level)) {
                     let mut foes: Vec<[f32; 3]> = c.foes.iter().filter_map(|id| live_server_pos(*id)).collect();
                     if foes.is_empty() {
                         foes.push(aim);
@@ -1653,6 +1653,10 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
 const GENERIC_UNIT_CAP: usize = 256;
 /// Most end-of-range steps followed after the first shots of a monster cast.
 const GENERIC_CHAIN_STEPS: usize = 8;
+
+fn monster_skill_level(level: u8) -> u32 {
+    u32::from(level).max(1)
+}
 
 /// The units a modded monster skill's own rows place: its invisible carriers followed to what they spawn, aimed at `foes`.
 fn generic_monster_units(cast: &super::GenericCast, origin: [f32; 3], aim: [f32; 3], dir: [f32; 3], foes: &[[f32; 3]]) -> Result<Vec<EffectUnit>, String> {
@@ -2910,6 +2914,34 @@ mod tests {
             let step = u.life_s * u.motion.speed_at(0.0);
             assert!((u.anchor[2] - n as f32 * step).abs() < 0.5 && (u.delay_s - n as f32 * u.life_s).abs() < 0.05, "{n}: {:?} {}", u.anchor, u.delay_s);
         }
+    }
+
+    #[test]
+    fn monster_generic_skill_cast_uses_clamped_level() {
+        assert_eq!(monster_skill_level(0), 1);
+        assert_eq!(monster_skill_level(1), 1);
+        assert_eq!(monster_skill_level(15), 15);
+        let missiles = "Missile\t*ID\tVel\tRange\tpSrvDoFunc\tpCltDoFunc\nscaling_shot\t1\t16\t5+2*lvl\t1\t1\n";
+        let files = BTreeMap::from([
+            (SKILLS_TXT.to_string(), "skill\t*Id\tsrvdofunc\tsrvmissile\tcltmissile\nscale shot\t903\t\tscaling_shot\tscaling_shot\n".to_string()),
+            (MISSILES_TXT.to_string(), missiles.to_string()),
+            (MISSILES_JSON.to_string(), r#"{"scaling_shot":"shot"}"#.to_string()),
+            (
+                "data/hd/missiles/shot.json".to_string(),
+                r#"{"entities":[{"name":"root","components":[{"type":"VfxDefinitionComponent","filename":"data/hd/vfx/shot.particles"}]}]}"#.to_string(),
+            ),
+        ]);
+        let read = |rel: &str| files.get(rel).map(|v| v.clone().into_bytes()).ok_or(format!("{rel}: missing"));
+        let target = [0.0, 0.0, 30.0];
+        let c0 = super::super::GenericCast::resolve_at(&read, 903, monster_skill_level(0)).unwrap();
+        let c1 = super::super::GenericCast::resolve_at(&read, 903, monster_skill_level(1)).unwrap();
+        let c15 = super::super::GenericCast::resolve_at(&read, 903, monster_skill_level(15)).unwrap();
+        let u0 = generic_monster_units(&c0, [0.0; 3], target, [0.0, 0.0, 1.0], &[target]).unwrap();
+        let u1 = generic_monster_units(&c1, [0.0; 3], target, [0.0, 0.0, 1.0], &[target]).unwrap();
+        let u15 = generic_monster_units(&c15, [0.0; 3], target, [0.0, 0.0, 1.0], &[target]).unwrap();
+        assert_eq!(u0[0].missile_frames, Some((7.0, 25.0)));
+        assert_eq!(u1[0].missile_frames, Some((7.0, 25.0)));
+        assert_eq!(u15[0].missile_frames, Some((35.0, 25.0)));
     }
 
     /// Every skill of the package's stationary shooters places a visible unit that reaches its target.

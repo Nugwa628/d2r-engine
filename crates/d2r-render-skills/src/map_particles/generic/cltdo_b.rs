@@ -1,7 +1,8 @@
 //! cltdofunc family B: the client do slots outside family A, from the client SKILLS function table (slot index = cltdofunc).
 use super::{missile_layers, straight_units, Bound, CltDo, Ctx, GenericPlan, Launch, Layer, Registry, Row};
+use crate::classfx::charged_bolt_path;
 use crate::map_particles::cast::{int, Creation, MissilePlan};
-use crate::map_particles::castapi::chargedbolt::{cell_centre_world, charged_bolt_velocity, inner_positions, particle_seed, waypoints, world_cell, ChargedLane, ChargedMotion, Seed, LIFETIME_CAP, PATH_HIGH_SEED};
+use crate::map_particles::castapi::chargedbolt::{cell_centre_world, charged_bolt_velocity, inner_positions, particle_seed, waypoints, world_cell, ChargedLane, Seed, LIFETIME_CAP, PATH_HIGH_SEED};
 use crate::map_particles::castapi::druid;
 use crate::map_particles::castapi::{CastInput, EffectUnit};
 use crate::map_particles::diablo::{ring_dir, CLASSIC_HZ, RING_X};
@@ -94,6 +95,7 @@ struct Cfg {
     step_frames: i32,
     /// Ring plans (first ring, second ring).
     rings: Vec<usize>,
+    size: u8,
 }
 
 /// One created unit: plan index, world anchor, heading and delay after the release.
@@ -152,7 +154,7 @@ fn override_vel(param: i32) -> i32 {
 
 impl Kind {
     fn configure(self, cx: &Ctx, layer: &mut Layer) -> Result<Cfg, String> {
-        let mut cfg = Cfg { kind: self, slot: [None; 4], extra: None, count: 0, radius: 0, spacing: 1, step_frames: 1, rings: Vec::new() };
+        let mut cfg = Cfg { kind: self, slot: [None; 4], extra: None, count: 0, radius: 0, spacing: 1, step_frames: 1, rings: Vec::new(), size: 1 };
         match self {
             Self::Spread { lead } => {
                 layer.plans.push(druid::spread_plan(cx.read, cx.id, lead, layer.func as i32)?);
@@ -176,6 +178,11 @@ impl Kind {
             cfg.slot[slot] = add_slot(cx, layer, slot, required)?;
         }
         match self {
+            Self::Lanes { .. } => {
+                if let Some(name) = cx.skill.get("cltmissilea").map(|v| v.trim()).filter(|v| !v.is_empty()) {
+                    cfg.size = int(cx.tables.missile(name)?, "Size").unwrap_or(1).clamp(0, 255) as u8;
+                }
+            }
             Self::AtTarget { overlay: true, .. } => {
                 if let Some(name) = cx.skill.get("prgoverlay").map(|v| v.trim()).filter(|v| !v.is_empty()) {
                     layer.plans.push(cx.overlay_plan(name)?);
@@ -400,29 +407,45 @@ fn motion_of<'a>(layer: &'a Layer, missile: &str) -> Option<(&'static dyn super:
     })
 }
 
-fn lane_units(mp: &MissilePlan, cast: &CastInput, count: usize, random: bool) -> Vec<EffectUnit> {
+fn lane_units(layer: &Layer, plan: &GenericPlan, mp: &MissilePlan, cast: &CastInput, count: usize, random: bool, size: u8) -> Result<Vec<EffectUnit>, String> {
     let (o, t) = (world_cell(cast.origin), world_cell(cast.target));
     let anchor = cell_centre_world(o, cast.origin[1]);
     let lifetime = (mp.range_frames.max(0.0) as u32).min(LIFETIME_CAP);
     let stored = charged_bolt_velocity(mp.vel);
-    (0..count)
-        .flat_map(|n| {
-            let mut seed = Seed { low: (t[0] as u32).wrapping_add(n as u32), high: PATH_HIGH_SEED };
-            // SetMissilePathRandom keeps a lane straight when the first roll % 100 <= 19.
-            if random && seed.roll() % 100 <= 0x13 {
-                return straight_units(mp, cast, &Launch { index: n, anchor: cast.origin, dir: cast.facing, delay_s: 0.0 });
+    let motion = motion_of(layer, &mp.missile);
+    let mut out = Vec::new();
+    let mut curved = Vec::new();
+    for n in 0..count {
+        let mut seed = Seed { low: (t[0] as u32).wrapping_add(n as u32), high: PATH_HIGH_SEED };
+        // SetMissilePathRandom keeps a lane straight when the first roll % 100 <= 19.
+        if random && seed.roll() % 100 <= 0x13 {
+            let launch = Launch { index: n, anchor: cast.origin, dir: cast.facing, delay_s: 0.0 };
+            match motion {
+                Some((h, l)) => out.extend(h.spawn(l, plan, cast, &launch)?),
+                None => out.extend(straight_units(mp, cast, &launch)),
             }
-            let path = waypoints(o, t, seed, lifetime);
-            let positions = inner_positions(o, &path.points, stored, lifetime as usize).into_iter().map(|(p, _)| p).collect();
-            let lane = ChargedLane { lane: n, origin_cell: o, target_cell: t, path, positions, lifetime_ticks: lifetime };
-            let mut unit = EffectUnit::missile(mp, cast, anchor, cast.facing, 0.0);
-            unit.life_s = lane.life_s();
-            unit.missile_frames = Some((lifetime as f32, CLASSIC_HZ));
-            unit.seed = Some(particle_seed(n));
-            unit.motion = Arc::new(ChargedMotion::new(lane, anchor, cast.target));
-            mp.effect_units(unit, cast.release_rel)
-        })
-        .collect()
+            continue;
+        }
+        let path = waypoints(o, t, seed, lifetime);
+        let positions = inner_positions(o, &path.points, stored, lifetime as usize).into_iter().map(|(p, _)| p).collect();
+        curved.push(ChargedLane { lane: n, origin_cell: o, target_cell: t, path, positions, lifetime_ticks: lifetime });
+    }
+    charged_bolt_path::wall_stops(&mut curved, size);
+    for lane in curved {
+        let n = lane.lane;
+        let mut unit = EffectUnit::missile(mp, cast, anchor, cast.facing, 0.0);
+        unit.life_s = lane.life_s();
+        unit.missile_frames = Some((lifetime as f32, CLASSIC_HZ));
+        unit.seed = Some(particle_seed(n));
+        unit.motion = charged_bolt_path::motion(lane, anchor, cast.target, stored);
+        let base = mp.effect_units(unit, cast.release_rel);
+        let launch = Launch { index: n, anchor, dir: cast.facing, delay_s: 0.0 };
+        match motion {
+            Some((h, l)) => out.extend(h.spawn_along(l, plan, cast, &launch, base)?),
+            None => out.extend(base),
+        }
+    }
+    Ok(out)
 }
 
 impl CltDo for Family {
@@ -448,7 +471,7 @@ impl CltDo for Family {
         let cfg = layer.data.as_ref().and_then(|d| d.downcast_ref::<Cfg>()).ok_or_else(|| format!("cltdofunc {}: layer carries no plan", layer.func))?;
         match cfg.kind {
             Kind::Spread { .. } => return druid::spawn_spread(&layer.plans[0], cast),
-            Kind::Lanes { random } => return Ok(lane_units(&layer.plans[cfg.slot_plan(0)?], cast, cfg.count as usize, random)),
+            Kind::Lanes { random } => return lane_units(layer, plan, &layer.plans[cfg.slot_plan(0)?], cast, cfg.count as usize, random, cfg.size),
             _ => {}
         }
         let mut out = Vec::new();
@@ -640,7 +663,7 @@ mod tests {
     }
 
     fn cfg(kind: Kind) -> Cfg {
-        Cfg { kind, slot: [Some(0), Some(1), None, None], extra: Some(2), count: 3, radius: 4, spacing: 2, step_frames: 5, rings: Vec::new() }
+        Cfg { kind, slot: [Some(0), Some(1), None, None], extra: Some(2), count: 3, radius: 4, spacing: 2, step_frames: 5, rings: Vec::new(), size: 1 }
     }
 
     #[test]
@@ -866,5 +889,30 @@ mod tests {
         assert_eq!(units.len(), 1);
         assert_eq!(units[0].program, "fx/burst.particles");
         assert_eq!(super::super::plan(&read, 819, 1).unwrap_err(), "data/hd/missiles/null.json: no program");
+    }
+
+    #[test]
+    fn lanes_23_composes_with_pcltdofunc19_submissiles() {
+        let skills = "skill\t*Id\tsrvdofunc\tcltdofunc\tcltmissilea\tcalc1\n\
+            lane_orb\t820\t8\t23\tlane_bolt\t12\n";
+        let missiles = "Missile\t*ID\tVel\tRange\tSize\tpCltDoFunc\tCltParam1\tCltParam2\tCltSubMissile1\n\
+            lane_bolt\t1\t20\t25\t1\t19\t5\t7\tlane_shard\n\
+            lane_shard\t2\t12\t10\t1\t1\t\t\t\n";
+        let vfx = |fx: &str| json!({"entities": [{"name": "r", "components": [{"type": "VfxDefinitionComponent", "filename": fx}]}]}).to_string().into_bytes();
+        let files = BTreeMap::from([
+            (SKILLS_TXT.to_string(), skills.as_bytes().to_vec()),
+            (MISSILES_TXT.to_string(), missiles.as_bytes().to_vec()),
+            (MISSILES_JSON.to_string(), json!({"lane_bolt": "e_bolt", "lane_shard": "e_shard"}).to_string().into_bytes()),
+            ("data/hd/missiles/e_bolt.json".to_string(), vfx("fx/bolt.particles")),
+            ("data/hd/missiles/e_shard.json".to_string(), vfx("fx/shard.particles")),
+        ]);
+        let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
+        let cast_fx = crate::map_particles::castapi::GenericCast::resolve_at(&read, 820, 1).unwrap();
+        let units = cast_fx.spawn(&cast()).unwrap();
+        let bolts: Vec<&EffectUnit> = units.iter().filter(|u| u.program == "fx/bolt.particles").collect();
+        let shards: Vec<&EffectUnit> = units.iter().filter(|u| u.program == "fx/shard.particles").collect();
+        assert!(bolts.len() >= 10, "distinct zigzag lanes: {}", bolts.len());
+        assert!(shards.len() > bolts.len(), "periodic sub-missiles emitted along lanes: {} shards for {} bolts", shards.len(), bolts.len());
+        assert!(shards.iter().any(|s| (s.anchor[2] - 101.0).abs() > 1.0), "sub-missiles follow off-axis zigzag lanes");
     }
 }

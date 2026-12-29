@@ -40,14 +40,14 @@ fn switch_on(name: &str) -> bool {
     std::env::var(name).map_or(true, |value| value.trim() != "0")
 }
 
-/// Wall contact is on: the lane and the installed rows are on and the switch is not 0.
+/// Wall contact is on: the lane is on and the switch is not 0.
 pub(crate) fn walls_on() -> bool {
-    super::on() && super::charged_bolt::installed() && switch_on(WALL_ENV)
+    super::on() && switch_on(WALL_ENV)
 }
 
 /// Per-segment heading is on.
 pub(crate) fn heading_on() -> bool {
-    super::on() && super::charged_bolt::installed() && switch_on(HEADING_ENV)
+    super::on() && switch_on(HEADING_ENV)
 }
 
 /// One bolt stopped by the map.
@@ -93,7 +93,7 @@ pub(crate) fn wall_stops(lanes: &mut [ChargedLane], size: u8) -> Vec<WallStop> {
         return Vec::new();
     }
     let Some(grid) = crate::map_particles::castapi::collision() else { return Vec::new() };
-    let Some(test_mask) = super::charged_bolt::move_test_mask() else { return Vec::new() };
+    let test_mask = super::charged_bolt::move_test_mask().unwrap_or_else(|| d2r_game::missile_collision::move_test_mask(3));
     let stops: Vec<WallStop> = lanes.iter_mut().filter_map(|lane| wall_stop(lane, &grid, size, test_mask)).collect();
     if super::sweep_on() {
         println!("{}", wall_receipt(lanes.len(), &stops, test_mask));
@@ -347,5 +347,21 @@ mod tests {
             }
         }
         assert!(turns > 22, "the heading turns along the bolts: {turns}");
+    }
+
+    #[test]
+    fn motion_uses_segment_headings_without_retail_skill38_installed() {
+        let p = plan(6);
+        let (origin, target) = ([21.0, 0.0, 101.0], [81.0, 0.0, 121.0]);
+        let anchor = crate::map_particles::castapi::chargedbolt::cell_centre_world(crate::map_particles::castapi::chargedbolt::world_cell(origin), 0.0);
+        let turns: usize = lanes(&p, origin, target)
+            .into_iter()
+            .map(|lane| {
+                let m = motion(lane, anchor, target, p.stored_vel);
+                let initial = m.path(0.0).1;
+                (1..=40).filter(|&k| m.path(k as f32 / 25.0).1 != initial).count()
+            })
+            .sum();
+        assert!(turns > 0, "generic charged-bolt paths turn per segment even when skill 38 is not installed");
     }
 }

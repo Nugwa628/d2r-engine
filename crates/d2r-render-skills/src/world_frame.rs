@@ -1429,14 +1429,36 @@ pub struct PlayerCast {
     pub target_xz: [f32; 2],
 }
 
-/// The confirmed effective level (hard points + reported bonus) of a local cast of `skill`, noted at the
-/// send. The warcry rings' do func 25 velocity adder (`cltcalc1`, Howl `ln12-par1`) reads it; None: the level-1 speed.
+static LOCAL_SKILL_LEVELS: std::sync::Mutex<std::collections::BTreeMap<u32, u8>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Notes the confirmed effective level (hard points + bonuses) of a local cast of `skill`.
 pub fn note_local_skill_level(skill: u32, level: Option<u8>) {
+    if let Ok(mut levels) = LOCAL_SKILL_LEVELS.lock() {
+        match level {
+            Some(level) => {
+                levels.insert(skill, level);
+            }
+            None => {
+                levels.remove(&skill);
+            }
+        }
+    }
     #[cfg(feature = "map-particles")]
     crate::classfx::war_cry_presentation::note_local_level(skill, level);
     #[cfg(feature = "map-shadow")]
     crate::shapeshift::note_local_level(skill, level);
-    let _ = (skill, level);
+}
+
+/// Returns the last noted effective level of a local cast of `skill`, if any.
+pub fn local_skill_level(skill: u32) -> Option<u8> {
+    LOCAL_SKILL_LEVELS.lock().ok().and_then(|levels| levels.get(&skill).copied())
+}
+
+/// Clears all noted local skill levels (called on world open/leave).
+pub fn clear_local_skill_levels() {
+    if let Ok(mut levels) = LOCAL_SKILL_LEVELS.lock() {
+        levels.clear();
+    }
 }
 
 /// Record the typed unit target `(unit_type, unit_id)` of a local Enchant (52) cast (`None` = self/ground).
@@ -2291,5 +2313,20 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, def);
         assert_ne!(a, WorldFrameTelemetry { gpu_us: None, ..a });
+    }
+
+    #[test]
+    fn local_skill_level_tracks_noted_updates_and_clears() {
+        const SKILL: u32 = 90_401;
+        note_local_skill_level(SKILL, None);
+        assert_eq!(local_skill_level(SKILL), None);
+        note_local_skill_level(SKILL, Some(1));
+        assert_eq!(local_skill_level(SKILL), Some(1));
+        note_local_skill_level(SKILL, Some(18));
+        assert_eq!(local_skill_level(SKILL), Some(18));
+        note_local_skill_level(SKILL, Some(0));
+        assert_eq!(local_skill_level(SKILL), Some(0));
+        note_local_skill_level(SKILL, None);
+        assert_eq!(local_skill_level(SKILL), None);
     }
 }
