@@ -788,6 +788,10 @@ pub(crate) fn prepare_monster_tables(read: Read) {
     super::suicide::prepare(read);
 }
 
+fn requires_explicit_target_point(srvdofunc: i32) -> bool {
+    srvdofunc == 43
+}
+
 fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: &std::path::Path, read: Read) {
     let items: Vec<MonsterProjectile> = std::mem::take(&mut *MONSTER_QUEUE.lock().unwrap_or_else(|e| e.into_inner()));
     if items.is_empty() || !on() {
@@ -872,6 +876,9 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                     continue;
                 }
                 let Some(sk) = tables.skills.get(&skill) else { continue };
+                if requires_explicit_target_point(sk.srvdofunc) && c.target.is_none() && c.aim_delta_xz.is_none() {
+                    continue;
+                }
                 let chain_offset = tables.monstats.get(&mon_lower).map_or(0, |m| m.chain_offset);
                 let pick_missile = || -> Option<String> {
                     // druid-skills3: srvdofunc 132 (`SKILLS_SrvDo132_ImpFireMissile`, D2MOO SkillDruid.cpp, public legacy
@@ -938,6 +945,9 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                 let splits = tables.missiles.get(&mname.to_ascii_lowercase()).is_some_and(|m| int(m, "pCltHitFunc") == Some(25));
                 if !retail && (spec.is_none() || splits) && let Some(cast) = super::generic_cast_at(skill, monster_skill_level(level)) {
                     let mut foes: Vec<[f32; 3]> = c.foes.iter().filter_map(|id| live_server_pos(*id)).collect();
+                    if prey == Prey::Defenders {
+                        foes.extend(crate::map_particles::defenders::live_positions(origin[1], &c.foes));
+                    }
                     if foes.is_empty() {
                         foes.push(aim);
                     }
@@ -2976,5 +2986,13 @@ mod tests {
         }
         assert!(checked.len() > 1);
         assert!(missing.is_empty(), "no visible shot: {missing:?}");
+    }
+
+    #[test]
+    fn only_target_point_area_casts_skip_missing_target_point() {
+        assert!(requires_explicit_target_point(43));
+        assert!(!requires_explicit_target_point(140));
+        assert!(!requires_explicit_target_point(141));
+        assert!(!requires_explicit_target_point(22));
     }
 }

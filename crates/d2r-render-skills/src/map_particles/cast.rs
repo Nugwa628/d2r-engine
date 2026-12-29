@@ -1024,6 +1024,29 @@ pub fn apply(avatars: &mut Avatars) {
     }
 }
 
+fn missile_atlas_screen_aligned(skill: u32, program: &str, overlay: bool) -> bool {
+    overlay
+        || program.eq_ignore_ascii_case(crate::classfx::paladin_aura::MEDITATION)
+        || super::castapi::state::atlas_screen_aligned(program)
+        || super::castapi::state::dust::dust_program(program)
+        || crate::classfx::assassin::fireblast_screen_aligned(program)
+        || program.eq_ignore_ascii_case("data/hd/vfx/particles/missiles/revive/revive.particles")
+        || {
+            #[cfg(feature = "map-viewer")]
+            let sa = crate::footprint::screen_aligned(skill);
+            #[cfg(not(feature = "map-viewer"))]
+            let sa = {
+                let _ = skill;
+                false
+            };
+            sa
+        }
+}
+
+fn caster_atlas_screen_aligned(program: &str, overlay: bool) -> bool {
+    overlay || super::castapi::state::atlas_screen_aligned(program)
+}
+
 fn pack_specs(plans: &[MissilePlan]) -> Vec<crate::prepared::packaging::EffectSpec> {
     plans
         .iter()
@@ -1040,12 +1063,7 @@ fn pack_specs(plans: &[MissilePlan]) -> Vec<crate::prepared::packaging::EffectSp
                 sim
             },
             soft_ps: true,
-            atlas_screen_aligned: p.program.eq_ignore_ascii_case(crate::classfx::paladin_aura::MEDITATION)
-                || super::castapi::state::atlas_screen_aligned(&p.program)
-                || super::castapi::state::dust::dust_program(&p.program)
-                || crate::classfx::assassin::fireblast_screen_aligned(&p.program)
-                || p.program.eq_ignore_ascii_case("data/hd/vfx/particles/missiles/revive/revive.particles")
-                || { #[cfg(feature = "map-viewer")] let sa = crate::footprint::screen_aligned(p.skill); #[cfg(not(feature = "map-viewer"))] let sa = false; sa },
+            atlas_screen_aligned: missile_atlas_screen_aligned(p.skill, &p.program, d2r_assets::gamefiles::is_overlay(&p.program)),
             lit: p.program.eq_ignore_ascii_case(crate::classfx::paladin_aura::MEDITATION)
                 || super::castapi::state::dust::dust_program(&p.program)
                 || super::castapi::state::dust::lit_debris_program(&p.program)
@@ -1135,11 +1153,9 @@ fn missile_i4_bool(source: &str) -> bool {
     ].iter().any(|program| source.eq_ignore_ascii_case(program))
 }
 
-/// Cache-key token for a prepared entry that packs `source` through
-/// [`missile_pack_options`] under its own key (Bestiary gameplay missiles, Bestiary Diablo).
-/// Include only switches and binder revisions affecting this program. The
-/// aggregate cast entry accounts for its own plans separately.
-pub fn missile_pack_params(source: &str) -> String {
+const OVERLAY_ATLAS_SA_PARAMS: &str = " overlay-atlas-sa-v1";
+
+fn missile_pack_params_for(source: &str, is_overlay: bool) -> String {
     let mut key = String::new();
     if source.eq_ignore_ascii_case(crate::prepared::packaging::SUICIDE_CORPSE) {
         key.push_str(crate::classfx::corpse_explosion::liquid_params74());
@@ -1153,7 +1169,18 @@ pub fn missile_pack_params(source: &str) -> String {
     if super::shrinepair::pair(source) {
         key.push_str(super::shrinepair::params());
     }
+    if is_overlay {
+        key.push_str(OVERLAY_ATLAS_SA_PARAMS);
+    }
     key
+}
+
+/// Cache-key token for a prepared entry that packs `source` through
+/// [`missile_pack_options`] under its own key (Bestiary gameplay missiles, Bestiary Diablo).
+/// Include only switches and binder revisions affecting this program. The
+/// aggregate cast entry accounts for its own plans separately.
+pub fn missile_pack_params(source: &str) -> String {
+    missile_pack_params_for(source, d2r_assets::gamefiles::is_overlay(source))
 }
 
 /// True when a `.particles` program holds a Shape sampler object.
@@ -1233,6 +1260,47 @@ mod cast_key_tests {
         assert_eq!(entry.version(), CastSorc(vec![39]).version());
     }
 
+    #[test]
+    fn overlay_programs_enable_atlas_screen_aligned_without_changing_retail_defaults() {
+        let generic = "data/hd/vfx/particles/missiles/custom_turret/custom_turret.particles";
+        let retail_sa = "data/hd/vfx/particles/missiles/ice_IceFreezeExplodeCenter/fx_ice_freeze_explode_center.particles";
+        assert!(!super::missile_atlas_screen_aligned(39, generic, false));
+        assert!(super::missile_atlas_screen_aligned(39, generic, true));
+        assert!(super::missile_atlas_screen_aligned(39, retail_sa, false));
+        assert!(!super::caster_atlas_screen_aligned(generic, false));
+        assert!(super::caster_atlas_screen_aligned(generic, true));
+        assert!(super::caster_atlas_screen_aligned(retail_sa, false));
+
+        let plan = super::MissilePlan {
+            skill: 39,
+            skill_name: "Custom".into(),
+            creation: super::Creation::Single,
+            missile: "custom".into(),
+            vel: 0,
+            subtiles_per_frame: 0.0,
+            speed_world_per_s: 0.0,
+            range_frames: 25.0,
+            accel: 0,
+            light: None,
+            explosion: None,
+            always_explode: false,
+            entity: String::new(),
+            programs: Vec::new(),
+            program: generic.into(),
+            offset: [0.0; 3],
+            track_transition: None,
+            subs: Vec::new(),
+            caster: None,
+            caster_withheld: None,
+            model_missile: false,
+        };
+        assert!(!super::missile_pack_spec(&plan).atlas_screen_aligned);
+        assert!(!super::missile_pack_params_for(generic, false).contains("overlay-atlas-sa-v1"));
+        assert!(super::missile_pack_params_for(generic, true).contains("overlay-atlas-sa-v1"));
+        let sa_plan = super::MissilePlan { program: retail_sa.into(), ..plan };
+        assert!(super::missile_pack_spec(&sa_plan).atlas_screen_aligned);
+    }
+
     #[cfg(feature = "map-viewer")]
     #[test]
     fn cast_key_world_preload_rejects_the_old_cloud_report() {
@@ -1262,7 +1330,7 @@ pub fn caster_spec(c: &CasterPlan) -> crate::prepared::packaging::EffectSpec {
         frames: 600,
         sim: InstanceConfig { seed: SeedPolicy::Reference, slot_rule: SlotRule::ReferenceAddsSlot, allow_reference_stubs: true, ..Default::default() },
         soft_ps: true,
-        atlas_screen_aligned: super::castapi::state::atlas_screen_aligned(&c.program),
+        atlas_screen_aligned: caster_atlas_screen_aligned(&c.program, d2r_assets::gamefiles::is_overlay(&c.program)),
         lit: false,
         withhold_capsule_quads: true,
     }
@@ -1521,7 +1589,7 @@ impl d2r_assets::prepared::Preparer for CastSorc {
         let revealed = None;
         let shape = shape + &cast_plan_params(&self.0, crate::classfx::on(), revealed);
         let shape = if d2r_assets::gamefiles::active().is_some_and(|game| game.has_overlays()) {
-            shape + " entity-programs-v1"
+            format!("{shape} entity-programs-v1{OVERLAY_ATLAS_SA_PARAMS}")
         } else {
             shape
         };

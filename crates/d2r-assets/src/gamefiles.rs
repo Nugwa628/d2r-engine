@@ -436,6 +436,11 @@ impl GameFiles {
         self.overlays.get().is_some()
     }
 
+    /// Whether `rel` is supplied by a mounted asset overlay.
+    pub fn is_overlay(&self, rel: &str) -> bool {
+        self.overlay(rel).is_some()
+    }
+
     pub(crate) fn overlay(&self, rel: &str) -> Option<(&str, &OverlayFile)> {
         let files = self.overlays.get()?;
         let rel = rel.get(..5).filter(|p| p.eq_ignore_ascii_case("data:")).map_or(rel, |_| &rel[5..]);
@@ -857,6 +862,11 @@ pub fn trim_mem_cache(target_bytes: usize) -> usize {
     active().map_or(0, |g| g.trim_mem_cache(target_bytes))
 }
 
+/// Whether `rel` is supplied by a mounted asset overlay on the active `GameFiles`.
+pub fn is_overlay(rel: &str) -> bool {
+    active().is_some_and(|g| g.is_overlay(rel))
+}
+
 /// Ordered extraction roots: the mirror alone when GameFiles is active, else the legacy roots
 /// (relative to `repo`, kept when they exist).
 pub fn roots(repo: &Path, legacy: &[&str]) -> Vec<PathBuf> {
@@ -1172,6 +1182,25 @@ mod overlay_tests {
         assert_eq!(paths, ["data/ui/base.bin", "data/ui/new.bin"]);
         assert_eq!(g.stats().absent, 0);
         assert!(g.mount_overlays(&roots).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn is_overlay_distinguishes_mounted_overlay_files_from_base_storage() {
+        let g = session();
+        assert!(!g.is_overlay("data/ui/base.bin"));
+        assert!(!g.is_overlay("data/ui/new.bin"));
+        let dir = std::env::temp_dir().join(format!("asset-is-overlay-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let r = root(dir.join("files"), 0, 0, 0);
+        fs::create_dir_all(&r.dir).unwrap();
+        fs::write(r.dir.join("New.bin"), b"added").unwrap();
+        g.mount_overlays(&[r]).unwrap();
+        assert!(g.is_overlay("data/ui/new.bin"));
+        assert!(g.is_overlay(r"DATA\Ui\NEW.BIN"));
+        assert!(g.is_overlay("data:/data/ui/new.bin"));
+        assert!(!g.is_overlay("data/ui/base.bin"));
+        assert!(!g.is_overlay("data/ui/absent.bin"));
         fs::remove_dir_all(dir).unwrap();
     }
 
