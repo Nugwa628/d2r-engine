@@ -76,3 +76,38 @@ fn one_report_ends_one_javelin() {
 fn missiles_that_pass_through_are_not_followed() {
     assert!(HostileFlight::new(&MissileRow { collide_kill: false, ..javelin() }, [0.0; 3], [1.0, 0.0, 0.0], 45.0, 2.0).is_none());
 }
+
+#[test]
+fn live_positions_exposes_alive_players_and_deduplicated_friendly_minions() {
+    use crate::map_external_units::ExternalUnit;
+    use crate::map_units::UnitMode;
+    let b = book(&[(1, [12.0, 34.0], true), (2, [50.0, 60.0], false), (3, [f32::NAN, 10.0], true)]);
+    let mut store = ExternalUnits::default();
+    let unit = |monstats: &str, pos: [f32; 3], alive: bool, color_shift: Option<u32>| ExternalUnit {
+        monstats: monstats.into(),
+        pos,
+        facing: Some(0.0),
+        mode: if alive { UnitMode::Neutral } else { UnitMode::Dead },
+        clip_t: 0.0,
+        life: if alive { 1.0 } else { 0.0 },
+        rh: None,
+        sh: None,
+        ghostly_mode: None,
+        parts: None,
+        color_shift,
+    };
+    store.set(10, unit("valkyrie", [20.0, 1.5, 22.0], true, None));
+    store.set(11, unit("valkyrie", [24.0, 1.5, 26.0], true, None));
+    store.set(12, unit("fallen1", [30.0, 1.5, 32.0], true, Some(REVIVED)));
+    store.set(13, unit("fallen1", [34.0, 1.5, 36.0], true, None));
+    store.set(14, unit("valkyrie", [38.0, 1.5, 40.0], false, None));
+
+    let positions = b.live_positions(&store, 1.5, &[11]);
+    assert!(positions.contains(&[12.0, 1.5, 34.0]), "alive player included: {positions:?}");
+    assert!(positions.contains(&[20.0, 1.5, 22.0]), "alive minion included: {positions:?}");
+    assert!(positions.contains(&[30.0, 1.5, 32.0]), "alive revived monster included: {positions:?}");
+    assert!(!positions.contains(&[24.0, 1.5, 26.0]), "already-listed minion skipped: {positions:?}");
+    assert!(!positions.contains(&[34.0, 1.5, 36.0]), "hostile monster excluded: {positions:?}");
+    assert!(!positions.contains(&[38.0, 1.5, 40.0]), "dead minion excluded: {positions:?}");
+    assert_eq!(positions.len(), 3);
+}

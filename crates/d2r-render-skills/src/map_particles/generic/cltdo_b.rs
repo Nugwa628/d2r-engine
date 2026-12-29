@@ -277,6 +277,27 @@ impl Cfg {
         self.slot[slot].ok_or_else(|| format!("{:?}: cltmissile slot {slot} not planned", self.kind))
     }
 
+    fn area_targets(&self, cast: &CastInput) -> Vec<[f32; 3]> {
+        if self.count <= 0 {
+            return Vec::new();
+        }
+        let o = cast.origin;
+        let base = [cast.target[0], o[1], cast.target[2]];
+        if self.count == 1 || self.radius < 2 {
+            return vec![base];
+        }
+        let mut seed = seed_of(cast);
+        let mut out = Vec::new();
+        for p in scatter_points(cast, &mut seed, base, self.radius, self.count) {
+            // Classic spawns only more than 2 subtiles from the caster (squared distance >= 4).
+            let d = [(p[0] - o[0]) / SUBTILE, (p[2] - o[2]) / SUBTILE];
+            if d[0] * d[0] + d[1] * d[1] >= 4.0 {
+                out.push(p);
+            }
+        }
+        out
+    }
+
     fn places(&self, cast: &CastInput) -> Result<Vec<Place>, String> {
         let at = |plan: usize, anchor: [f32; 3], dir: [f32; 3], delay_s: f32| Place { plan, anchor, dir, delay_s };
         let (o, t) = (cast.origin, cast.target);
@@ -285,7 +306,7 @@ impl Cfg {
         let rel_sub = [((t[0] - o[0]) / SUBTILE).round() as i32, ((t[2] - o[2]) / SUBTILE).round() as i32];
         let mut seed = seed_of(cast);
         Ok(match self.kind {
-            Kind::Inert | Kind::Spread { .. } | Kind::Lanes { .. } => Vec::new(),
+            Kind::Inert | Kind::Spread { .. } | Kind::Lanes { .. } | Kind::Area => Vec::new(),
             Kind::AtTarget { slots, .. } => {
                 let mut out: Vec<Place> = slots.iter().filter_map(|&s| self.slot[s]).map(|p| at(p, t, face, 0.0)).collect();
                 out.extend(self.extra.map(|p| at(p, t, face, 0.0)));
@@ -302,19 +323,6 @@ impl Cfg {
             Kind::FireWall => {
                 let (maker, sub) = (self.slot_plan(0)?, self.extra.ok_or("fire wall sub-missile not planned")?);
                 vec![at(maker, t, [face[2], 0.0, -face[0]], 0.0), at(maker, t, [-face[2], 0.0, face[0]], 0.0), at(sub, t, face, 0.0)]
-            }
-            Kind::Area => {
-                let plan = self.slot_plan(0)?;
-                let base = [t[0], o[1], t[2]];
-                let mut out = Vec::new();
-                for p in scatter_points(cast, &mut seed, base, self.radius, self.count) {
-                    // Classic spawns only more than 2 subtiles from the caster (squared distance >= 4).
-                    let d = [(p[0] - o[0]) / SUBTILE, (p[2] - o[2]) / SUBTILE];
-                    if d[0] * d[0] + d[1] * d[1] >= 4.0 {
-                        out.push(at(plan, p, face, 0.0));
-                    }
-                }
-                out
             }
             Kind::Ring => {
                 let table = |k: usize| norm(SPRAY_X[k] as f32, SPRAY_Z[k] as f32, face);
@@ -425,6 +433,43 @@ fn lane_units(mp: &MissilePlan, cast: &CastInput, count: usize, random: bool) ->
         .collect()
 }
 
+fn area_units(layer: &Layer, cfg: &Cfg, plan: &GenericPlan, cast: &CastInput) -> Result<Vec<EffectUnit>, String> {
+    let mp = &layer.plans[cfg.slot_plan(0)?];
+    let mut out = Vec::new();
+    for (index, target) in cfg.area_targets(cast).into_iter().enumerate() {
+        let dx = target[0] - cast.origin[0];
+        let dz = target[2] - cast.origin[2];
+        let dist_world = dx.hypot(dz);
+        let dir = norm(dx, dz, cast.facing);
+        if mp.vel <= 0 || dist_world <= 1e-4 {
+            let mut stationary = mp.clone();
+            if dist_world <= 1e-4 && mp.vel > 0 {
+                stationary.vel = 0;
+                stationary.subtiles_per_frame = 0.0;
+                stationary.speed_world_per_s = 0.0;
+                stationary.range_frames = 1.0;
+            }
+            let launch = Launch { index, anchor: target, dir, delay_s: 0.0 };
+            out.extend(straight_units(&stationary, cast, &launch));
+            continue;
+        }
+        let stored_vel = ((i64::from(mp.vel) << 8) * 75 / 100).max(1) as f32;
+        let dist_subtiles = dist_world / SUBTILE;
+        let frames = ((dist_subtiles * 65536.0) / (16.0 * stored_vel)).max(1.0);
+        let life_s = frames / CLASSIC_HZ;
+        let mut lob = mp.clone();
+        lob.range_frames = frames;
+        // Scale speed by distance/life_s so clamped 1-frame lobs still land at `target`.
+        lob.speed_world_per_s = dist_world / life_s;
+        let launch = Launch { index, anchor: cast.origin, dir, delay_s: 0.0 };
+        match motion_of(layer, &mp.missile) {
+            Some((h, l)) if !matches!(l.func, 1 | 5 | 11) => out.extend(h.spawn(l, plan, cast, &launch)?),
+            _ => out.extend(straight_units(&lob, cast, &launch)),
+        }
+    }
+    Ok(out)
+}
+
 impl CltDo for Family {
     fn ids(&self) -> &'static [u32] {
         self.ids
@@ -449,6 +494,7 @@ impl CltDo for Family {
         match cfg.kind {
             Kind::Spread { .. } => return druid::spawn_spread(&layer.plans[0], cast),
             Kind::Lanes { random } => return Ok(lane_units(&layer.plans[cfg.slot_plan(0)?], cast, cfg.count as usize, random)),
+            Kind::Area => return area_units(layer, cfg, plan, cast),
             _ => {}
         }
         let mut out = Vec::new();
@@ -717,14 +763,82 @@ mod tests {
     #[test]
     fn area_points_are_seeded_inside_the_radius_and_clear_of_the_caster() {
         let c = cfg(Kind::Area);
-        let (a, b) = (c.places(&cast()).unwrap(), c.places(&cast()).unwrap());
+        let (a, b) = (c.area_targets(&cast()), c.area_targets(&cast()));
         assert_eq!(a, b);
         assert!(a.len() <= 3);
         for p in &a {
-            assert!((p.anchor[0] - 120.0).abs() <= 4.0 * SUBTILE && (p.anchor[2] - 100.0).abs() <= 4.0 * SUBTILE);
-            let d = [(p.anchor[0] - 100.0) / SUBTILE, (p.anchor[2] - 100.0) / SUBTILE];
+            assert!((p[0] - 120.0).abs() <= 4.0 * SUBTILE && (p[2] - 100.0).abs() <= 4.0 * SUBTILE);
+            let d = [(p[0] - 100.0) / SUBTILE, (p[2] - 100.0) / SUBTILE];
             assert!(d[0] * d[0] + d[1] * d[1] >= 4.0);
         }
+    }
+
+    #[test]
+    fn area_lob_scatters_from_origin_and_lands_hit44_child_at_target_point() {
+        let skills = "skill\t*Id\tsrvdofunc\tcltdofunc\tcltmissilea\tprgcalc1\taurarangecalc\n\
+            area_multi\t820\t60\t5\tair_carrier\t3\t20\n\
+            area_single\t821\t60\t5\tair_carrier\t1\t20\n\
+            area_small_r\t822\t60\t5\tair_carrier\t3\t1\n\
+            area_zero_vel\t823\t60\t5\tstatic_carrier\t1\t20\n";
+        let missiles = "Missile\t*ID\tCelFile\tVel\tRange\tpCltDoFunc\tpCltHitFunc\tCltHitSubMissile1\n\
+            air_carrier\t1\tnull\t24\t40\t1\t44\tground_unit\n\
+            static_carrier\t2\tnull\t0\t10\t1\t44\tground_unit\n\
+            ground_unit\t3\t\t0\t200\t1\t\t\n";
+        let vfx = json!({"entities": [{"name": "entity_root", "components": [{"type": "VfxDefinitionComponent", "filename": "fx/ground_unit.particles"}]}]}).to_string().into_bytes();
+        let empty = json!({"entities": []}).to_string().into_bytes();
+        let files = BTreeMap::from([
+            (SKILLS_TXT.to_string(), skills.as_bytes().to_vec()),
+            (MISSILES_TXT.to_string(), missiles.as_bytes().to_vec()),
+            (
+                MISSILES_JSON.to_string(),
+                json!({"air_carrier": "null", "static_carrier": "null", "ground_unit": "ent_ground"}).to_string().into_bytes(),
+            ),
+            ("data/hd/missiles/ent_ground.json".to_string(), vfx),
+            ("data/hd/missiles/null.json".to_string(), empty),
+        ]);
+        let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
+        let c = cast();
+
+        // Multi-point scatter: each hit-44 child spawns at its scattered landing point `p`.
+        let gp = super::super::plan(&read, 820, 1).unwrap();
+        let expected_cfg = Cfg { kind: Kind::Area, slot: [Some(0), None, None, None], extra: None, count: 3, radius: 20, spacing: 1, step_frames: 1, rings: Vec::new() };
+        let expected_pts = expected_cfg.area_targets(&c);
+        assert!(!expected_pts.is_empty());
+        let units = gp.spawn(&c).unwrap();
+        assert_eq!(units.len(), expected_pts.len());
+        let stored_vel = ((24i64 << 8) * 75 / 100) as f32;
+        for (u, &p) in units.iter().zip(&expected_pts) {
+            assert_eq!(u.program, "fx/ground_unit.particles");
+            assert!((u.anchor[0] - p[0]).abs() < 1e-3 && (u.anchor[2] - p[2]).abs() < 1e-3, "expected child at {p:?}, got {:?}", u.anchor);
+            let dist_sub = (p[0] - c.origin[0]).hypot(p[2] - c.origin[2]) / SUBTILE;
+            let expected_delay = ((dist_sub * 65536.0) / (16.0 * stored_vel)).max(1.0) / CLASSIC_HZ;
+            assert!((u.delay_s - expected_delay).abs() < 1e-4, "expected lob delay {expected_delay}, got {}", u.delay_s);
+        }
+
+        // Single-point branch (count == 1 or radius < 2): lands directly at cast.target.
+        for id in [821, 822] {
+            let units = super::super::plan(&read, id, 1).unwrap().spawn(&c).unwrap();
+            assert_eq!(units.len(), 1);
+            assert!((units[0].anchor[0] - c.target[0]).abs() < 1e-3 && (units[0].anchor[2] - c.target[2]).abs() < 1e-3);
+            let expected_delay = ((10.0 * 65536.0) / (16.0 * stored_vel)).max(1.0) / CLASSIC_HZ;
+            assert!((units[0].delay_s - expected_delay).abs() < 1e-4);
+        }
+
+        // Edge cases: zero velocity, coincident origin == target, and count == 0 produce finite results.
+        let zvel = super::super::plan(&read, 823, 1).unwrap().spawn(&c).unwrap();
+        assert_eq!(zvel.len(), 1);
+        assert_eq!(zvel[0].anchor, c.target);
+        assert!(zvel[0].delay_s.is_finite());
+
+        let mut at_origin = c.clone();
+        at_origin.target = at_origin.origin;
+        let same = super::super::plan(&read, 821, 1).unwrap().spawn(&at_origin).unwrap();
+        assert_eq!(same.len(), 1);
+        assert_eq!(same[0].anchor, at_origin.origin);
+        assert!(same[0].anchor.iter().all(|v| v.is_finite()) && same[0].delay_s.is_finite());
+
+        let zero_cfg = Cfg { kind: Kind::Area, slot: [Some(0), None, None, None], extra: None, count: 0, radius: 20, spacing: 1, step_frames: 1, rings: Vec::new() };
+        assert!(zero_cfg.area_targets(&c).is_empty());
     }
 
     #[test]

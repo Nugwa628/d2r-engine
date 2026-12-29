@@ -461,6 +461,12 @@ pub struct LegacySkillCastDef {
     pub clt_do_func: u16,
     /// `cltcalc1..3` raw formula strings.
     pub clt_calc: [String; 3],
+    /// `prgcalc1` raw formula string (used by `cltdofunc = 5` missile count).
+    pub prg_calc1: String,
+    /// `aurarangecalc` raw formula string (used by `cltdofunc = 5` scatter radius).
+    pub aura_range_calc: String,
+    /// `Param1..Param8` numeric skill parameters.
+    pub params: [i32; 8],
     /// `srvmissile` server missile name (fallback when `cltmissile` is empty).
     pub srv_missile: Option<String>,
 }
@@ -527,6 +533,18 @@ impl LegacySkillCastTable {
         let c_calc1 = find(&["cltcalc1"]);
         let c_calc2 = find(&["cltcalc2"]);
         let c_calc3 = find(&["cltcalc3"]);
+        let c_prg_calc1 = find(&["prgcalc1"]);
+        let c_aura_range = find(&["aurarangecalc"]);
+        let c_params = [
+            find(&["Param1"]),
+            find(&["Param2"]),
+            find(&["Param3"]),
+            find(&["Param4"]),
+            find(&["Param5"]),
+            find(&["Param6"]),
+            find(&["Param7"]),
+            find(&["Param8"]),
+        ];
         let c_srv = find(&["srvmissile"]);
 
         let mut table = Self::default();
@@ -562,6 +580,9 @@ impl LegacySkillCastTable {
                     cell(c_calc2).to_owned(),
                     cell(c_calc3).to_owned(),
                 ],
+                prg_calc1: cell(c_prg_calc1).to_owned(),
+                aura_range_calc: cell(c_aura_range).to_owned(),
+                params: std::array::from_fn(|k| cell(c_params[k]).parse::<i32>().unwrap_or(0)),
                 srv_missile: parse_opt_name(cell(c_srv)),
             };
             let idx = table.defs.len();
@@ -729,6 +750,13 @@ pub enum MissileMotionKind {
     VolcanoController {
         radius_subtiles: f32,
         spawn_interval: u16,
+    },
+    /// Parabolic lob trajectory from `start` to `landing` over `flight_ticks` ticks.
+    Lob {
+        start: [f32; 2],
+        landing: [f32; 2],
+        flight_ticks: u32,
+        peak_height_px: f32,
     },
 }
 
@@ -1059,6 +1087,87 @@ impl LegacyMissileSim {
 
         // Dispatch on classic `skills.txt` `cltdofunc` families.
         match skill.clt_do_func {
+            // Lobbed area/single-target missiles (`SKILLS_CreateMissilesAroundTarget`, dwFlags 0x420).
+            5 => {
+                let Some(m_name) = skill
+                    .clt_missile_a
+                    .as_deref()
+                    .or_else(|| skill.primary_missile_name())
+                else {
+                    return Vec::new();
+                };
+                let Some(def) = missiles.get_by_name(m_name) else {
+                    return Vec::new();
+                };
+                let count = if skill.prg_calc1.trim().is_empty() {
+                    1
+                } else {
+                    eval_legacy_skill_calc(&skill.prg_calc1, &skill.params, i32::from(level))
+                };
+                if count <= 0 {
+                    return Vec::new();
+                }
+                let radius =
+                    eval_legacy_skill_calc(&skill.aura_range_calc, &skill.params, i32::from(level))
+                        .max(0);
+                let mut targets = Vec::new();
+                if count == 1 || radius < 2 {
+                    targets.push(target);
+                } else {
+                    let span = u64::try_from(radius * 2).unwrap_or(1).max(1);
+                    for _ in 0..count.min(128) {
+                        let ox = (self.next_u64() % span) as i32 - radius;
+                        let oy = (self.next_u64() % span) as i32 - radius;
+                        let p = [target[0] + ox as f32, target[1] + oy as f32];
+                        let dcx = p[0] - caster[0];
+                        let dcy = p[1] - caster[1];
+                        if dcx * dcx + dcy * dcy >= 4.0 {
+                            targets.push(p);
+                        }
+                    }
+                }
+                let stored_vel_fp = def.stored_vel_fp();
+                let mut out = Vec::with_capacity(targets.len());
+                for p in targets {
+                    let dx = p[0] - caster[0];
+                    let dy = p[1] - caster[1];
+                    let dist_subtiles = dx.hypot(dy);
+                    let dir = if dist_subtiles > 1e-5 {
+                        [dx / dist_subtiles, dy / dist_subtiles]
+                    } else {
+                        aim_dir
+                    };
+                    let (start, flight_ticks, peak_height_px) =
+                        if stored_vel_fp <= 0 || dist_subtiles <= 1e-5 {
+                            (p, 1u32, 0.0)
+                        } else {
+                            let frames =
+                                ((dist_subtiles * 65536.0) / (16.0 * stored_vel_fp as f32)).max(1.0);
+                            let ticks = (frames.round() as u32).max(1);
+                            let peak = (dist_subtiles * 4.5).clamp(24.0, 96.0);
+                            (caster, ticks, peak)
+                        };
+                    let motion = MissileMotionKind::Lob {
+                        start,
+                        landing: p,
+                        flight_ticks,
+                        peak_height_px,
+                    };
+                    if let Some(id) = self.spawn_with_motion(
+                        missiles,
+                        def,
+                        start,
+                        dir,
+                        0.0,
+                        level,
+                        motion,
+                        Some(flight_ticks),
+                    ) {
+                        out.push(id);
+                    }
+                }
+                out
+            }
             // Multiple Shot / Teeth / Strafe fan spread.
             17 | 20 => {
                 let Some(m_name) = skill.primary_missile_name() else {
@@ -1779,6 +1888,18 @@ impl LegacyMissileSim {
                         }
                     }
                 }
+                MissileMotionKind::Lob {
+                    start,
+                    landing,
+                    flight_ticks,
+                    peak_height_px,
+                } => {
+                    let total = (*flight_ticks).max(1) as f32;
+                    let progress = (inst.age_ticks as f32 / total).clamp(0.0, 1.0);
+                    inst.subtile[0] = start[0] + (landing[0] - start[0]) * progress;
+                    inst.subtile[1] = start[1] + (landing[1] - start[1]) * progress;
+                    inst.height_px = 4.0 * *peak_height_px * progress * (1.0 - progress);
+                }
             }
 
             if inst.age_ticks >= inst.range_ticks {
@@ -1790,6 +1911,7 @@ impl LegacyMissileSim {
                         MissileMotionKind::MeteorController { .. }
                             | MissileMotionKind::FrozenOrbCore { .. }
                             | MissileMotionKind::FohDelay { .. }
+                            | MissileMotionKind::Lob { .. }
                     )
                     || def.clt_hit_sub_missiles.iter().any(Option::is_some);
                 if should_explode_on_end && !inst.hit_triggered {
@@ -2219,6 +2341,20 @@ impl LegacyMissileSim {
                 };
                 if let Some(name) = chosen {
                     if let Some(id) = self.spawn_missile_by_name(missiles, name, pos, pos, lvl) {
+                        spawned.push(id);
+                    }
+                }
+                return spawned;
+            }
+            // Ground landing spawn (e.g. lobbed carrier): CltHitSubMissile1 at landing position.
+            44 => {
+                if let Some(name) = def.clt_hit_sub_missiles[0].as_deref() {
+                    if let Some(id) = self.spawn_missile_by_name(missiles, name, pos, pos, lvl) {
+                        spawned.push(id);
+                    }
+                }
+                if let Some(expl) = def.explosion_missile.as_deref() {
+                    if let Some(id) = self.spawn_missile_by_name(missiles, expl, pos, pos, lvl) {
                         spawned.push(id);
                     }
                 }
@@ -2775,4 +2911,339 @@ fn parse_range_expr(raw: &str) -> (u16, u16) {
         })
         .unwrap_or(0);
     (base, per_lvl)
+}
+
+fn eval_legacy_skill_calc(formula: &str, params: &[i32; 8], lvl: i32) -> i32 {
+    struct Parser<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+        params: &'a [i32; 8],
+        lvl: i32,
+    }
+    impl<'a> Parser<'a> {
+        fn skip_ws(&mut self) {
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+                self.pos += 1;
+            }
+        }
+        fn peek(&mut self) -> Option<u8> {
+            self.skip_ws();
+            self.bytes.get(self.pos).copied()
+        }
+        fn parse_expr(&mut self) -> i32 {
+            let mut acc = self.parse_term();
+            loop {
+                match self.peek() {
+                    Some(b'+') => {
+                        self.pos += 1;
+                        acc = acc.saturating_add(self.parse_term());
+                    }
+                    Some(b'-') => {
+                        self.pos += 1;
+                        acc = acc.saturating_sub(self.parse_term());
+                    }
+                    _ => break,
+                }
+            }
+            acc
+        }
+        fn parse_term(&mut self) -> i32 {
+            let mut acc = self.parse_unary();
+            loop {
+                match self.peek() {
+                    Some(b'*') => {
+                        self.pos += 1;
+                        acc = acc.saturating_mul(self.parse_unary());
+                    }
+                    Some(b'/') => {
+                        self.pos += 1;
+                        let rhs = self.parse_unary();
+                        acc = if rhs == 0 { 0 } else { acc / rhs };
+                    }
+                    _ => break,
+                }
+            }
+            acc
+        }
+        fn parse_unary(&mut self) -> i32 {
+            match self.peek() {
+                Some(b'-') => {
+                    self.pos += 1;
+                    self.parse_unary().saturating_neg()
+                }
+                Some(b'+') => {
+                    self.pos += 1;
+                    self.parse_unary()
+                }
+                _ => self.parse_primary(),
+            }
+        }
+        fn skip_parens(&mut self) {
+            if self.peek() != Some(b'(') {
+                return;
+            }
+            self.pos += 1;
+            let mut depth = 1usize;
+            while self.pos < self.bytes.len() && depth > 0 {
+                match self.bytes[self.pos] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                self.pos += 1;
+            }
+        }
+        fn parse_primary(&mut self) -> i32 {
+            match self.peek() {
+                Some(b'(') => {
+                    self.pos += 1;
+                    let v = self.parse_expr();
+                    if self.peek() == Some(b')') {
+                        self.pos += 1;
+                    }
+                    v
+                }
+                Some(b) if b.is_ascii_digit() => {
+                    let start = self.pos;
+                    while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                        self.pos += 1;
+                    }
+                    std::str::from_utf8(&self.bytes[start..self.pos])
+                        .ok()
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .unwrap_or(0)
+                }
+                Some(b) if b.is_ascii_alphabetic() || b == b'_' => {
+                    let start = self.pos;
+                    while self.pos < self.bytes.len()
+                        && (self.bytes[self.pos].is_ascii_alphanumeric()
+                            || self.bytes[self.pos] == b'_')
+                    {
+                        self.pos += 1;
+                    }
+                    let ident = std::str::from_utf8(&self.bytes[start..self.pos])
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if self.peek() == Some(b'(') {
+                        if ident == "min" || ident == "max" {
+                            self.pos += 1;
+                            let a = self.parse_expr();
+                            let b = if self.peek() == Some(b',') {
+                                self.pos += 1;
+                                self.parse_expr()
+                            } else {
+                                a
+                            };
+                            if self.peek() == Some(b')') {
+                                self.pos += 1;
+                            }
+                            return if ident == "min" { a.min(b) } else { a.max(b) };
+                        }
+                        self.skip_parens();
+                        return 0;
+                    }
+                    let linear = |a: usize, b: usize| {
+                        self.params[a]
+                            .saturating_add((self.lvl - 1).saturating_mul(self.params[b]))
+                    };
+                    match ident.as_str() {
+                        "lvl" | "blvl" | "ulvl" => self.lvl,
+                        "par1" => self.params[0],
+                        "par2" => self.params[1],
+                        "par3" => self.params[2],
+                        "par4" => self.params[3],
+                        "par5" => self.params[4],
+                        "par6" => self.params[5],
+                        "par7" => self.params[6],
+                        "par8" => self.params[7],
+                        "ln12" => linear(0, 1),
+                        "ln34" => linear(2, 3),
+                        "ln56" => linear(4, 5),
+                        "ln78" => linear(6, 7),
+                        _ => 0,
+                    }
+                }
+                _ => 0,
+            }
+        }
+    }
+    let trimmed = formula.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let mut p = Parser {
+        bytes: trimmed.as_bytes(),
+        pos: 0,
+        params,
+        lvl: lvl.max(1),
+    };
+    p.parse_expr()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn area_fixture() -> (LegacyMissileTable, LegacySkillCastTable) {
+        let missiles = concat!(
+            "Missile\t*ID\tpCltDoFunc\tpCltHitFunc\tVel\tMaxVel\tAccel\tRange\tLevRange\tCelFile\tAnimLen\tAnimSpeed\tNumDirections\tCltHitSubMissile1\n",
+            "air_carrier\t1\t1\t44\t24\t24\t0\t40\t0\tnull\t1\t16\t1\tground_unit\n",
+            "static_carrier\t2\t1\t44\t0\t0\t0\t10\t0\tnull\t1\t16\t1\tground_unit\n",
+            "ground_unit\t3\t1\t0\t0\t0\t0\t200\t0\tgroundsprite\t8\t16\t1\t\n",
+        );
+        let skills = concat!(
+            "skill\t*Id\tcharclass\tcltdofunc\tcltmissilea\tprgcalc1\taurarangecalc\tParam1\tParam2\n",
+            "area_single\t501\tass\t5\tair_carrier\t1\t20\t\t\n",
+            "area_multi\t502\tass\t5\tair_carrier\tpar1\tpar2\t3\t20\n",
+            "area_small_r\t503\tass\t5\tair_carrier\t3\t1\t\t\n",
+            "area_zero_count\t504\tass\t5\tair_carrier\t0\t20\t\t\n",
+            "area_zero_vel\t505\tass\t5\tstatic_carrier\t1\t20\t\t\n",
+        );
+        (
+            LegacyMissileTable::from_tsv(missiles),
+            LegacySkillCastTable::from_tsv(skills),
+        )
+    }
+
+    #[test]
+    fn cltdofunc_5_single_point_lobs_and_spawns_hit44_at_target() {
+        let (missiles, skills) = area_fixture();
+        let caster = [10.0, 10.0];
+        let target = [20.0, 10.0];
+        for skill_id in [501u16, 503u16] {
+            let mut sim = LegacyMissileSim::new(7);
+            let ids = sim.cast_skill(
+                &skills,
+                &missiles,
+                SkillCastRequest {
+                    skill_id,
+                    caster_subtile: caster,
+                    target_subtile: target,
+                    skill_level: 1,
+                    dir64: None,
+                },
+            );
+            assert_eq!(ids.len(), 1);
+            let inst = sim.get(ids[0]).unwrap();
+            assert_eq!(inst.subtile, caster);
+            let expected_ticks = (((10.0 * 65536.0) / (16.0 * 4608.0_f32)).max(1.0).round() as u32).max(1);
+            assert_eq!(inst.range_ticks, expected_ticks);
+            assert!(matches!(inst.motion, MissileMotionKind::Lob { landing, .. } if landing == target));
+
+            // Mid-flight rises in a parabolic arc above ground.
+            for _ in 0..(expected_ticks / 2) {
+                sim.step_tick(&missiles);
+            }
+            assert!(sim.get(ids[0]).unwrap().height_px > 0.0);
+
+            // Remaining ticks complete flight and spawn CltHitSubMissile1 right at `target`.
+            for _ in (expected_ticks / 2)..expected_ticks {
+                sim.step_tick(&missiles);
+            }
+            assert!(sim.get(ids[0]).is_none(), "carrier expired at landing");
+            assert_eq!(sim.active_count(), 1);
+            let child = &sim.instances()[0];
+            assert_eq!(child.missile_id, 3);
+            assert!((child.subtile[0] - target[0]).abs() < 1e-4 && (child.subtile[1] - target[1]).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn cltdofunc_5_multi_point_scatters_and_lands_children_at_scattered_points() {
+        let (missiles, skills) = area_fixture();
+        let caster = [10.0, 10.0];
+        let target = [30.0, 10.0];
+        let mut sim = LegacyMissileSim::new(42);
+        let ids = sim.cast_skill(
+            &skills,
+            &missiles,
+            SkillCastRequest {
+                skill_id: 502,
+                caster_subtile: caster,
+                target_subtile: target,
+                skill_level: 1,
+                dir64: None,
+            },
+        );
+        assert!(!ids.is_empty() && ids.len() <= 3);
+        let mut landings = Vec::new();
+        let mut max_ticks = 0u32;
+        for id in &ids {
+            let inst = sim.get(*id).unwrap();
+            assert_eq!(inst.subtile, caster);
+            let MissileMotionKind::Lob { landing, flight_ticks, .. } = inst.motion else {
+                panic!("expected Lob motion");
+            };
+            assert!((landing[0] - target[0]).abs() <= 20.0 && (landing[1] - target[1]).abs() <= 20.0);
+            let dcx = landing[0] - caster[0];
+            let dcy = landing[1] - caster[1];
+            assert!(dcx * dcx + dcy * dcy >= 4.0, "must skip within 2 subtiles of caster");
+            let dist = dcx.hypot(dcy);
+            let expected_ticks = (((dist * 65536.0) / (16.0 * 4608.0_f32)).max(1.0).round() as u32).max(1);
+            assert_eq!(flight_ticks, expected_ticks);
+            landings.push(landing);
+            max_ticks = max_ticks.max(flight_ticks);
+        }
+        for _ in 0..max_ticks {
+            sim.step_tick(&missiles);
+        }
+        assert_eq!(sim.active_count(), landings.len());
+        for landing in &landings {
+            assert!(sim.instances().iter().any(|m| {
+                m.missile_id == 3
+                    && (m.subtile[0] - landing[0]).abs() < 1e-4
+                    && (m.subtile[1] - landing[1]).abs() < 1e-4
+            }));
+        }
+    }
+
+    #[test]
+    fn cltdofunc_5_guards_zero_count_zero_velocity_and_coincident_target() {
+        let (missiles, skills) = area_fixture();
+        let mut sim = LegacyMissileSim::new(9);
+        assert!(sim
+            .cast_skill(
+                &skills,
+                &missiles,
+                SkillCastRequest {
+                    skill_id: 504,
+                    caster_subtile: [10.0, 10.0],
+                    target_subtile: [20.0, 10.0],
+                    skill_level: 1,
+                    dir64: None,
+                },
+            )
+            .is_empty());
+
+        for (skill_id, target) in [(505u16, [20.0, 10.0]), (501u16, [10.0, 10.0])] {
+            let mut s = LegacyMissileSim::new(9);
+            let ids = s.cast_skill(
+                &skills,
+                &missiles,
+                SkillCastRequest {
+                    skill_id,
+                    caster_subtile: [10.0, 10.0],
+                    target_subtile: target,
+                    skill_level: 1,
+                    dir64: None,
+                },
+            );
+            assert_eq!(ids.len(), 1);
+            s.step_tick(&missiles);
+            assert_eq!(s.active_count(), 1);
+            let child = &s.instances()[0];
+            assert_eq!(child.missile_id, 3);
+            assert_eq!(child.subtile, target);
+            assert!(child.subtile[0].is_finite() && child.subtile[1].is_finite());
+        }
+    }
+
+    #[test]
+    fn legacy_skill_calc_evaluates_params_and_formulas() {
+        let p = [3, 2, 10, 5, 0, 0, 0, 0];
+        assert_eq!(eval_legacy_skill_calc("par1 + (lvl - 1) * par2", &p, 4), 9);
+        assert_eq!(eval_legacy_skill_calc("min(ln12, par3)", &p, 8), 10);
+        assert_eq!(eval_legacy_skill_calc("par1 + lvl / par2 + skill('other'.blvl) / 3", &p, 6), 6);
+        assert_eq!(eval_legacy_skill_calc("", &p, 1), 0);
+    }
 }

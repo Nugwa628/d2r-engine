@@ -100,6 +100,27 @@ impl Book {
         players.chain(minions).collect()
     }
 
+    fn live_positions(&self, store: &crate::map_external_units::ExternalUnits, y: f32, skip_monsters: &[u32]) -> Vec<[f32; 3]> {
+        let players = self
+            .players
+            .iter()
+            .filter(|p| p.alive && p.ground_hd[0].is_finite() && p.ground_hd[1].is_finite())
+            .map(|p| [p.ground_hd[0], y, p.ground_hd[1]]);
+        let minions = store.iter().filter_map(|(key, u)| {
+            let id = (key & 0xFFFF_FFFF) as u32;
+            if skip_monsters.contains(&id)
+                || !u.pos[0].is_finite()
+                || !u.pos[2].is_finite()
+                || !(is_friendly_or_trap(&u.monstats) || u.color_shift == Some(REVIVED))
+                || !(u.mode.live() && u.life > 0.0)
+            {
+                return None;
+            }
+            Some(u.pos)
+        });
+        players.chain(minions).collect()
+    }
+
     fn book_reports(&mut self, now: f64) {
         self.reports.retain(|r| now - r.1 <= MATCH_S);
         self.seen.retain(|r| now - r.1 <= SAME_HIT_S);
@@ -126,6 +147,11 @@ impl Book {
             self.contacts.push((unit, now));
         }
     }
+}
+
+/// Live world positions of players and friendly minions, excluding monster ids in `skip_monsters`.
+pub(crate) fn live_positions(y: f32, skip_monsters: &[u32]) -> Vec<[f32; 3]> {
+    with_book(|b| crate::map_external_units::with_external_units(|store| b.live_positions(store, y, skip_monsters)))
 }
 
 /// Collects this frame's targets and reports, before the missiles move.

@@ -937,6 +937,9 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                 let splits = tables.missiles.get(&mname.to_ascii_lowercase()).is_some_and(|m| int(m, "pCltHitFunc") == Some(25));
                 if !retail && (spec.is_none() || splits) && let Some(cast) = super::generic_cast(skill) {
                     let mut foes: Vec<[f32; 3]> = c.foes.iter().filter_map(|id| live_server_pos(*id)).collect();
+                    if prey == Prey::Defenders {
+                        foes.extend(crate::map_particles::defenders::live_positions(origin[1], &c.foes));
+                    }
                     if foes.is_empty() {
                         foes.push(aim);
                     }
