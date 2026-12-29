@@ -12,7 +12,7 @@ const TABLE: u16 = 0x4000;
 const HELD: u16 = 0x2000;
 const SKILL_OVERLAYS: [&str; 8] = ["castoverlay", "srvoverlay", "tgtoverlay", "sumoverlay", "prgoverlay", "cltoverlaya", "cltoverlayb", "ItemCastOverlay"];
 const SKILL_STATES: [&str; 6] = ["aurastate", "auratargetstate", "passivestate", "State1", "State2", "State3"];
-const STATE_LOOPS: [&str; 2] = ["overlay1", "overlay2"];
+const STATE_LOOPS: [&str; 4] = ["overlay1", "overlay2", "overlay3", "overlay4"];
 
 /// The cltdofunc that draws the skill's cast overlay itself (75, screen shake).
 const CLIENT_PLAYS_CAST_OVERLAY: &str = "75";
@@ -176,5 +176,42 @@ mod tests {
         let classic = table("overlay|Character|1ofN\nfirst|common|1\nsecond|common|1");
         let skills = table("*Id|castoverlay\n400|second");
         assert_eq!(TableRows::build(&skills, &[], &classic, &|_| false).casts, BTreeMap::from([(400, 1 | TABLE)]), "no *ID column: the row's place");
+    }
+
+    #[test]
+    fn state_overlay3_and_overlay4_join_held_layers_unless_nooverlays() {
+        let skills = table("*Id|aurastate|auratargetstate\n7|retail_four|\n400|four_layers|suppressed_four");
+        let states = table(
+            "state|overlay1|overlay2|overlay3|overlay4|nooverlays\n\
+            retail_four|||retail_three|retail_four|\n\
+            four_layers|layer_one|layer_two|layer_three|layer_four|\n\
+            suppressed_four|||muted_three|muted_four|1",
+        );
+        let overlays = table(
+            "overlay|*ID|Character|1ofN\n\
+            retail_three|410|common|1\n\
+            retail_four|411|common|1\n\
+            layer_one|412|common|1\n\
+            layer_two|413|common|1\n\
+            layer_three|414|common|2\n\
+            layer_three_b|415|common|1\n\
+            layer_four|416|common|1\n\
+            muted_three|417|common|1\n\
+            muted_four|418|common|1",
+        );
+        let rows = TableRows::build(&skills, &states, &overlays, &|id| id < 100);
+        let names: Vec<(&str, u16)> = rows.held.iter().map(|a| (a.name, a.id)).collect();
+        assert_eq!(
+            names,
+            [
+                ("layer_one", 412 | TABLE | HELD),
+                ("layer_two", 413 | TABLE | HELD),
+                ("layer_three", 414 | TABLE | HELD),
+                ("layer_three_b", 415 | TABLE | HELD),
+                ("layer_four", 416 | TABLE | HELD),
+            ]
+        );
+        assert!(rows.held.iter().all(|a| is_held(a.id)));
+        assert!(rows.once.is_empty());
     }
 }

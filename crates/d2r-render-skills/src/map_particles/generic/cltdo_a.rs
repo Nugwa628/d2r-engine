@@ -83,8 +83,8 @@ impl CltDo for CltDoA {
             Shape::Drop => fly(layer, plan, plan_at(layer, 0)?, cast, &launch(0, target_cell(cast), cast.facing), false)?,
             Shape::Curse { cast: flies, area, scatter } => curse_units(layer, plan, cast, *flies, *area, *scatter)?,
         };
-        if let Some(first) = units.first_mut() {
-            first.policies.push(rule(layer.func).to_string());
+        if let Some(i) = units.iter().position(EffectUnit::is_visible).or_else(|| (!units.is_empty()).then_some(0)) {
+            units[i].policies.push(rule(layer.func).to_string());
         }
         Ok(units)
     }
@@ -295,13 +295,16 @@ fn heading(from: [f32; 3], to: [f32; 3]) -> Option<[f32; 3]> {
     (n > 1e-4).then(|| [dx / n, 0.0, dz / n])
 }
 
+fn motion_of<'a>(layer: &'a Layer, missile: &str) -> Option<(&'static dyn super::MissDo, &'a Layer)> {
+    layer.children.iter().find_map(|b| match b {
+        Bound::MissDo(h, l) if l.missile.eq_ignore_ascii_case(missile) => Some((*h, l)),
+        _ => None,
+    })
+}
+
 /// The units of one launch of `mp`: its registered pCltDoFunc layer, else the plain flight (`table` keeps an Accel ring step).
 fn fly(layer: &Layer, gp: &GenericPlan, mp: &MissilePlan, cast: &CastInput, launch: &Launch, table: bool) -> Result<Vec<EffectUnit>, String> {
-    let child = layer.children.iter().find_map(|b| match b {
-        Bound::MissDo(h, l) if l.missile.eq_ignore_ascii_case(&mp.missile) => Some((*h, l)),
-        _ => None,
-    });
-    if let Some((h, l)) = child {
+    if let Some((h, l)) = motion_of(layer, &mp.missile) {
         return h.spawn(l, gp, cast, launch);
     }
     if table && mp.accel != 0 {
@@ -333,7 +336,6 @@ fn spray_units(layer: &Layer, gp: &GenericPlan, cast: &CastInput, count: usize, 
     let mp = plan_at(layer, 0)?;
     let (origin, target) = (world_cell(cast.origin), world_cell(cast.target));
     let anchor = target_cell(cast);
-    let has_motion = layer.children.iter().any(|b| matches!(b, Bound::MissDo(_, l) if l.missile.eq_ignore_ascii_case(&mp.missile)));
     let cp = ChargedPlan {
         skill_name: mp.skill_name.clone(),
         level: gp.lvl as i32,
@@ -352,7 +354,7 @@ fn spray_units(layer: &Layer, gp: &GenericPlan, cast: &CastInput, count: usize, 
     let Some(aim_cell) = lanes.first().map(|l| l.target_cell) else { return Ok(Vec::new()) };
     let aim = cell_centre_world(aim_cell, cast.target[1]);
     let dir = heading(anchor, aim).unwrap_or(cast.facing);
-    if mp.vel <= 0 || has_motion {
+    if mp.vel <= 0 {
         let mut out = Vec::new();
         for i in 0..count {
             out.extend(fly(layer, gp, mp, cast, &launch(i, anchor, dir), false)?);
@@ -360,6 +362,7 @@ fn spray_units(layer: &Layer, gp: &GenericPlan, cast: &CastInput, count: usize, 
         return Ok(out);
     }
     charged_bolt_path::wall_stops(&mut lanes, size);
+    let motion = motion_of(layer, &mp.missile);
     let mut out = Vec::new();
     for lane in lanes {
         let n = lane.lane;
@@ -382,7 +385,11 @@ fn spray_units(layer: &Layer, gp: &GenericPlan, cast: &CastInput, count: usize, 
             policies: Vec::new(),
             model_missile: mp.model_missile,
         };
-        out.extend(mp.effect_units(unit, cast.release_rel));
+        let base_units = mp.effect_units(unit, cast.release_rel);
+        match motion {
+            Some((h, l)) => out.extend(h.spawn_along(l, gp, cast, &launch(n, anchor, dir), base_units)?),
+            None => out.extend(base_units),
+        }
     }
     Ok(out)
 }
@@ -792,5 +799,33 @@ mod tests {
         assert!(resolve(&absent, 9001, 1).unwrap_err().contains("cursecenter"));
         let inert = files(&[s], Some(""), false);
         assert!(resolve(&inert, 9001, 1).unwrap_err().contains("no pCltDoFunc"));
+    }
+
+    #[test]
+    fn spray_19_composes_charged_bolt_lanes_with_pcltdofunc19_submissiles() {
+        let skills = "skill\t*Id\tsrvdofunc\tcltdofunc\tcltmissilea\tcalc1\n\
+            quake_spray\t9050\t8\t19\tquake_bolt\t48\n";
+        let missiles = "Missile\t*ID\tVel\tRange\tSize\tpCltDoFunc\tCltParam1\tCltParam2\tCltSubMissile1\n\
+            quake_bolt\t1\t32\t50\t1\t19\t5\t11\tquake_sub\n\
+            quake_sub\t2\t12\t10\t1\t1\t\t\t\n";
+        let files = BTreeMap::from([
+            (SKILLS_TXT.to_string(), skills.as_bytes().to_vec()),
+            (MISSILES_TXT.to_string(), missiles.as_bytes().to_vec()),
+            (MISSILES_JSON.to_string(), json!({"quake_bolt": "quake_bolt", "quake_sub": "quake_sub"}).to_string().into_bytes()),
+            ("data/hd/missiles/quake_bolt.json".to_string(), entity(&[("quake_bolt", None)]).into_bytes()),
+            ("data/hd/missiles/quake_sub.json".to_string(), entity(&[("quake_sub", None)]).into_bytes()),
+        ]);
+        let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
+        let cast_fx = crate::map_particles::castapi::GenericCast::resolve_at(&read, 9050, 1).unwrap();
+        let units = cast_fx.spawn(&cast("sc")).unwrap();
+        let bolts = of_program(&units, "quake_bolt");
+        let subs = of_program(&units, "quake_sub");
+        assert!(bolts.len() >= 20, "distinct zigzag lanes survive drop_repeats: {}", bolts.len());
+        let mut distinct_z: Vec<i32> = bolts.iter().map(|u| (u.motion.path(u.life_s).0[2] * 10.0).round() as i32).collect();
+        distinct_z.sort_unstable();
+        distinct_z.dedup();
+        assert!(distinct_z.len() > 5, "bolts fan out non-collinearly: {distinct_z:?}");
+        assert!(subs.iter().any(|s| (s.anchor[2] - 1.0).abs() > 1.0), "sub-missiles spawn off the straight axis along zigzag lanes");
+        assert!(subs.len() > bolts.len() * 2, "each lane emits periodic sub-missiles: {} subs for {} bolts", subs.len(), bolts.len());
     }
 }

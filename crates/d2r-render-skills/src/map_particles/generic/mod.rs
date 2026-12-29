@@ -244,6 +244,43 @@ impl Create for ClientOnly {
     }
 }
 
+/// Single-missile creation from `srvmissile` when a skill's `srvdofunc` is server-only.
+struct SingleSrvCreate;
+static SINGLE_SRV_CREATE: SingleSrvCreate = SingleSrvCreate;
+
+impl Create for SingleSrvCreate {
+    fn ids(&self) -> &'static [u32] {
+        &[]
+    }
+    fn plan(&self, cx: &Ctx) -> Result<MissilePlan, String> {
+        create::single_plan(cx)
+    }
+}
+
+/// Stationary `cltmissilea` fallback anchored at the cast target for corpse-targeted skills.
+struct TargetClientDefault;
+static TARGET_CLIENT_DEFAULT: TargetClientDefault = TargetClientDefault;
+
+impl Create for TargetClientDefault {
+    fn ids(&self) -> &'static [u32] {
+        &[]
+    }
+    fn plan(&self, cx: &Ctx) -> Result<MissilePlan, String> {
+        create::CLIENT_DEFAULT.plan(cx)
+    }
+    fn launches(&self, _: &MissilePlan, cast: &CastInput) -> Result<Vec<Launch>, String> {
+        Ok(vec![Launch { index: 0, anchor: cast.target, dir: cast.facing, delay_s: 0.0 }])
+    }
+    fn units(&self, plan: &MissilePlan, cast: &CastInput, launch: &Launch) -> Result<Vec<EffectUnit>, String> {
+        if plan.vel <= 0 {
+            let mut unit = EffectUnit::ground(plan, cast, launch.anchor, launch.delay_s, plan.range_s());
+            unit.motion = Arc::new(super::castapi::Fixed { dir: launch.dir });
+            return Ok(plan.effect_units(unit, cast.release_rel));
+        }
+        Ok(straight_units(plan, cast, launch))
+    }
+}
+
 /// cltdofunc: client effects of the cast itself (extra overlays, ground effects, child missiles).
 pub(crate) trait CltDo: Sync {
     fn ids(&self) -> &'static [u32];
@@ -262,6 +299,9 @@ pub(crate) trait MissDo: Sync {
     }
     fn plan(&self, cx: &Ctx, func: u32, missile: &Row) -> Result<Layer, String>;
     fn spawn(&self, layer: &Layer, plan: &GenericPlan, cast: &CastInput, launch: &Launch) -> Result<Vec<EffectUnit>, String>;
+    fn spawn_along(&self, layer: &Layer, plan: &GenericPlan, cast: &CastInput, launch: &Launch, _base: Vec<EffectUnit>) -> Result<Vec<EffectUnit>, String> {
+        self.spawn(layer, plan, cast, launch)
+    }
 }
 
 /// pCltHitFunc: hit spawns and overlays of one missile row, called per contact.
@@ -311,10 +351,41 @@ fn func_of(row: &Row, kind: FuncKind) -> Result<Option<u32>, String> {
     }
 }
 
+fn trimmed<'a>(row: &'a Row, column: &str) -> &'a str {
+    row.get(column).map(|v| v.trim()).unwrap_or("")
+}
+
+fn spray19_base_creator(row: &Row, spray_empty: bool) -> Option<&'static dyn Create> {
+    let srv = trimmed(row, "srvmissile");
+    let clt = trimmed(row, "cltmissile");
+    let a = trimmed(row, "cltmissilea");
+    let (base, is_srv) = if !srv.is_empty() {
+        (srv, true)
+    } else if !clt.is_empty() {
+        (clt, false)
+    } else {
+        return None;
+    };
+    let distinct = !a.is_empty() && !base.eq_ignore_ascii_case(a);
+    if !distinct && !spray_empty {
+        return None;
+    }
+    if int(row, "lob") == Some(1) {
+        return creates().find(|h| h.lob());
+    }
+    if special_flight(row) {
+        return None;
+    }
+    Some(if is_srv { &SINGLE_SRV_CREATE } else { &create::CLIENT_DEFAULT })
+}
+
 pub(crate) fn creator_of(skill: &Row) -> Result<&'static dyn Create, String> {
     let func = func_of(skill, FuncKind::SrvDo)?.unwrap_or(0);
     let clt = func_of(skill, FuncKind::CltDo)?;
     let has_srv = skill.get("srvmissile").is_some_and(|v| !v.trim().is_empty());
+    if func != 22 && clt == Some(19) && let Some(create) = spray19_base_creator(skill, false) {
+        return Ok(create);
+    }
     let default_srv = func == 0 || (func != 22 && has_srv && matches!(clt, None | Some(83)));
     if default_srv && int(skill, "lob") == Some(1) {
         return creates().find(|h| h.lob()).ok_or_else(|| "lob missile creation (SKILLS_CreateMissileFromOrigin) not ported".to_string());
@@ -349,6 +420,13 @@ pub(crate) fn audit() -> Vec<String> {
     out
 }
 
+/// How a colliding missile responds to a monster contact.
+#[derive(Clone, Debug)]
+pub(crate) struct StrikeSpec {
+    pub(crate) removes_on_hit: bool,
+    pub(crate) explosion: Option<MissilePlan>,
+}
+
 /// A skill resolved through the registries: its creation plan and every handler layer.
 pub(crate) struct GenericPlan {
     pub(crate) skill: u32,
@@ -357,8 +435,8 @@ pub(crate) struct GenericPlan {
     pub(crate) base: MissilePlan,
     pub(crate) create: &'static dyn Create,
     pub(crate) layers: Vec<Bound>,
-    /// The missiles that a monster stops (lower case), with the `ExplosionMissile` that only a contact shows.
-    pub(crate) strikes: BTreeMap<String, Option<MissilePlan>>,
+    /// Colliding missiles (lower case) that stop at monsters or emit contact effects while piercing.
+    pub(crate) strikes: BTreeMap<String, StrikeSpec>,
 }
 
 impl std::fmt::Debug for GenericPlan {
@@ -379,7 +457,7 @@ impl GenericPlan {
         }
         let mut out = self.base.all();
         walk(&self.layers, &mut out);
-        out.extend(self.strikes.values().flatten());
+        out.extend(self.strikes.values().filter_map(|s| s.explosion.as_ref()));
         out
     }
 
@@ -458,6 +536,13 @@ impl GenericPlan {
         let mut out = Vec::new();
         for b in &self.layers {
             if let Bound::CltDo(h, l) = b {
+                let skip_lob_dup = self.create.lob()
+                    && l.func == 72
+                    && !l.plans.is_empty()
+                    && l.plans.iter().all(|p| p.missile.eq_ignore_ascii_case(&self.base.missile));
+                if skip_lob_dup {
+                    continue;
+                }
                 let _ = self.emit_visible(cast, h.spawn(l, self, cast)?, &mut out, 0)?;
             }
         }
@@ -527,7 +612,10 @@ impl GenericPlan {
 
     /// The explosion of `missile` at a monster contact.
     pub(crate) fn strike_explosion(&self, cast: &CastInput, missile: &str, pos: [f32; 3]) -> Vec<EffectUnit> {
-        self.strikes.get(&missile.to_ascii_lowercase()).and_then(Option::as_ref).map_or_else(Vec::new, |plan| explosion_units(plan, cast, pos, 0.0))
+        self.strikes
+            .get(&missile.to_ascii_lowercase())
+            .and_then(|spec| spec.explosion.as_ref())
+            .map_or_else(Vec::new, |plan| explosion_units(plan, cast, pos, 0.0))
     }
 
     pub(crate) fn motion_of(&self, missile: &str) -> Option<(&'static dyn MissDo, &Layer)> {
@@ -609,16 +697,29 @@ fn missile_names(base: &MissilePlan, client_only: bool, layers: &[Bound]) -> Vec
     names
 }
 
-/// The missiles of `names` that a monster stops: a unit contact ends them (`CollideKill`, or server hit function 1 or 13).
-fn strikes(cx: &Ctx, names: &[String]) -> BTreeMap<String, Option<MissilePlan>> {
-    let stops = |row: &Row| {
-        matches!(int(row, "CollideType"), Some(1 | 2 | 3 | 5 | 8)) && (int(row, "CollideKill") == Some(1) || matches!(int(row, "pSrvHitFunc"), Some(1 | 13)))
+/// Colliding missiles of `names` that stop at monsters or emit contact effects while piercing.
+fn strikes(cx: &Ctx, names: &[String]) -> BTreeMap<String, StrikeSpec> {
+    let collides = |row: &Row| matches!(int(row, "CollideType"), Some(1 | 2 | 3 | 5 | 8));
+    let removes = |row: &Row| int(row, "CollideKill") == Some(1) || matches!(int(row, "pSrvHitFunc"), Some(1 | 13));
+    let has_contact_fx = |row: &Row| {
+        names_missile(row, "ExplosionMissile")
+            || int(row, "pCltHitFunc").is_some_and(|f| f > 0)
+            || names_missile(row, "ProgOverlay")
+            || names_missile(row, "HitSound")
     };
-    names.iter().filter_map(|name| {
-        let row = cx.tables.missile(name).ok().filter(|row| stops(row))?;
-        let explosion = if int(row, "AlwaysExplode") == Some(1) { None } else { explosion_of(cx, row) };
-        Some((name.to_ascii_lowercase(), explosion))
-    }).collect()
+    names
+        .iter()
+        .filter_map(|name| {
+            let row = cx.tables.missile(name).ok().filter(|row| collides(row))?;
+            let removes_on_hit = removes(row);
+            if !removes_on_hit && !has_contact_fx(row) {
+                return None;
+            }
+            // AlwaysExplode rows already emit their ExplosionMissile via ALWAYS_EXPLODE_HIT on contact and range end.
+            let explosion = if int(row, "AlwaysExplode") == Some(1) { None } else { explosion_of(cx, row) };
+            Some((name.to_ascii_lowercase(), StrikeSpec { removes_on_hit, explosion }))
+        })
+        .collect()
 }
 
 fn always_explode_layers(cx: &Ctx, names: &[String]) -> Vec<Bound> {
@@ -675,6 +776,8 @@ fn names_missile(row: &Row, column: &str) -> bool {
 /// `CelFile` null. Its cast overlay and its states are then all it shows.
 pub(crate) fn draws_no_missile(read: Read, skill: u32) -> Result<bool, String> {
     const CHAIN: [&str; 8] = ["CltSubMissile1", "CltSubMissile2", "CltSubMissile3", "CltHitSubMissile1", "CltHitSubMissile2", "CltHitSubMissile3", "CltHitSubMissile4", "ExplosionMissile"];
+    const CLT_SUB: [&str; 3] = ["CltSubMissile1", "CltSubMissile2", "CltSubMissile3"];
+    const SRV_SUB: [&str; 3] = ["SubMissile1", "SubMissile2", "SubMissile3"];
     let tables = Tables::read(read)?;
     let row = tables.skill(skill)?;
     let named = |row: &Row, columns: &[&str]| -> Vec<String> { columns.iter().filter(|c| names_missile(row, c)).map(|c| row[*c].trim().to_ascii_lowercase()).collect() };
@@ -688,6 +791,9 @@ pub(crate) fn draws_no_missile(read: Read, skill: u32) -> Result<bool, String> {
             return Ok(false);
         }
         open.extend(named(missile, &CHAIN));
+        if int(missile, "pCltDoFunc") == Some(69) && CLT_SUB.iter().all(|c| !names_missile(missile, c)) {
+            open.extend(named(missile, &SRV_SUB));
+        }
     }
     Ok(true)
 }
@@ -697,6 +803,17 @@ fn special_flight(row: &Row) -> bool {
     ["lob", "progressive"].iter().any(|c| int(row, c) == Some(1))
 }
 
+fn stationary_client_a(cx: &Ctx) -> bool {
+    let name = trimmed(cx.skill, "cltmissilea");
+    if name.is_empty() || names_missile(cx.skill, "srvmissile") || names_missile(cx.skill, "cltmissile") || special_flight(cx.skill) {
+        return false;
+    }
+    let Ok(m) = cx.tables.missile(name) else { return false };
+    let Ok(resolved) = missdo::resolved(cx, m) else { return false };
+    let vel = int(&resolved, "Vel").unwrap_or(0) + cx.lvl as i32 * int(&resolved, "VelLev").unwrap_or(0) / 8;
+    vel <= 0
+}
+
 /// Resolve skill `skill` at level `lvl`: cast (`cltdofunc`), creation (`srvdofunc`, optional when a `cltdofunc` layer plans a program) and every missile's client functions.
 pub(crate) fn plan(read: Read, skill: u32, lvl: u32) -> Result<GenericPlan, String> {
     let tables = Tables::read(read)?;
@@ -704,18 +821,41 @@ pub(crate) fn plan(read: Read, skill: u32, lvl: u32) -> Result<GenericPlan, Stri
     let name = row.get("skill").map(String::as_str).unwrap_or("");
     let cx = Ctx { read, tables: &tables, skill: row, id: skill, name, lvl };
     let mut layers = Vec::new();
-    if let Some(f) = func_of(row, FuncKind::CltDo)? {
+    let clt_func = func_of(row, FuncKind::CltDo)?;
+    if let Some(f) = clt_func {
         let h = lookup(FuncKind::CltDo, f, cltdos(), |h| h.ids(), |h| h.refused())?;
         layers.push(Bound::CltDo(h, h.plan(&cx, f)?));
     }
     let first_layer_plan = |layers: &[Bound]| layers.iter().flat_map(|b| b.parts().1.plans.first()).next().cloned();
-    let (create, base, client_only) = match creator_of(row).and_then(|create| create.plan(&cx).map(|base| (create, base))) {
-        Ok((create, base)) => (create, base, false),
-        Err(_) if layers.is_empty() && names_missile(row, "cltmissile") && !special_flight(row) => (&create::CLIENT_DEFAULT as &'static dyn Create, create::CLIENT_DEFAULT.plan(&cx)?, false),
-        Err(e) if layers.is_empty() => return Err(e),
-        Err(e) => {
-            let base = first_layer_plan(&layers).ok_or(e)?;
-            (&CLIENT_ONLY as &'static dyn Create, base, true)
+    let srv_func = func_of(row, FuncKind::SrvDo)?.unwrap_or(0);
+    let spray19 = clt_func == Some(19) && srv_func != 22;
+    let (create, base, client_only) = if spray19 {
+        let spray_empty = first_layer_plan(&layers).is_none();
+        match spray19_base_creator(row, spray_empty) {
+            Some(create) => (create, create.plan(&cx)?, false),
+            None => match first_layer_plan(&layers) {
+                Some(base) => (&CLIENT_ONLY as &'static dyn Create, base, true),
+                None => {
+                    let create = creator_of(row)?;
+                    (create, create.plan(&cx)?, false)
+                }
+            },
+        }
+    } else {
+        match creator_of(row).and_then(|create| create.plan(&cx).map(|base| (create, base))) {
+            Ok((create, base)) => (create, base, false),
+            Err(_) if layers.is_empty() && names_missile(row, "cltmissile") && !special_flight(row) => {
+                (&create::CLIENT_DEFAULT as &'static dyn Create, create::CLIENT_DEFAULT.plan(&cx)?, false)
+            }
+            Err(_) if layers.is_empty() && stationary_client_a(&cx) => {
+                let create: &'static dyn Create = if int(row, "TargetCorpse") == Some(1) { &TARGET_CLIENT_DEFAULT } else { &create::CLIENT_DEFAULT };
+                (create, create.plan(&cx)?, false)
+            }
+            Err(e) if layers.is_empty() => return Err(e),
+            Err(e) => {
+                let base = first_layer_plan(&layers).ok_or(e)?;
+                (&CLIENT_ONLY as &'static dyn Create, base, true)
+            }
         }
     };
     finish(&cx, create, base, client_only, layers)
@@ -1112,5 +1252,133 @@ mod tests {
         let leaf_hits = gp.spawn_hit_visible(&Hit { cast: &c, missile: "d_leaf", pos: [0.0; 3], dir: [0.0, 0.0, 1.0], delay_s: 0.2 }).unwrap();
         assert_eq!(leaf_hits.len(), 1);
         assert_eq!(leaf_hits[0].program, "fx/spark.particles");
+    }
+
+    #[test]
+    fn piercing_colliding_missiles_with_contact_fx_are_tracked_without_stopping() {
+        const TABLE: &str = "Missile\t*ID\tCollideType\tCollideKill\tpSrvHitFunc\tExplosionMissile\tAlwaysExplode\tpCltHitFunc\tProgOverlay\tHitSound\n\
+            killer\t1\t3\t1\t\t\t\t\t\t\n\
+            pierce_exp\t2\t3\t0\t\tburst\t0\t\t\t\n\
+            pierce_ae\t3\t3\t0\t\tburst\t1\t\t\t\n\
+            pierce_hit\t4\t3\t0\t\t\t0\t3\t\t\n\
+            pierce_ovl\t5\t3\t0\t\t\t0\t\tstomp_dust\t\n\
+            pierce_snd\t6\t3\t0\t\t\t0\t\t\thit_snd\n\
+            pierce_bare\t7\t3\t0\t29\t\t0\t\t\t\n\
+            walls_exp\t8\t6\t0\t\tburst\t0\t\t\t\n\
+            burst\t14\t0\t0\t\t\t0\t\t\t\n";
+        let files = files();
+        let read = |rel: &str| if rel == MISSILES_TXT { Ok(TABLE.as_bytes().to_vec()) } else { files.get(rel).cloned().ok_or(format!("{rel}: missing")) };
+        let tables = Tables::read(&read).unwrap();
+        let cx = Ctx { read: &read, tables: &tables, skill: tables.skill(951).unwrap(), id: 951, name: "gen", lvl: 1 };
+        let names = ["killer", "pierce_exp", "pierce_ae", "pierce_hit", "pierce_ovl", "pierce_snd", "pierce_bare", "walls_exp"].map(String::from);
+        let found = strikes(&cx, &names);
+        assert!(found["killer"].removes_on_hit);
+        for name in ["pierce_exp", "pierce_ae", "pierce_hit", "pierce_ovl", "pierce_snd"] {
+            assert!(!found[name].removes_on_hit, "{name} should pierce");
+        }
+        assert!(found["pierce_exp"].explosion.is_some());
+        assert!(found["pierce_ae"].explosion.is_none());
+        assert!(!found.contains_key("pierce_bare"));
+        assert!(!found.contains_key("walls_exp"));
+    }
+
+    #[test]
+    fn cltdofunc_72_with_lob_emits_one_lobbed_projectile_and_non_lob_still_runs() {
+        let mut files = files();
+        let skills = "skill\t*Id\tsrvdofunc\tlob\tsrvmissile\tcltdofunc\tcltmissilea\n\
+            lob_72\t977\t0\t1\tsparkbolt\t72\tsparkbolt\n\
+            flat_72\t978\t11\t0\t\t72\tsparkbolt\n";
+        files.insert(SKILLS_TXT.to_string(), skills.as_bytes().to_vec());
+        let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
+        let c = create::fixture::cast([0.0; 3], [0.0, 0.0, 28.0]);
+        let lob_gp = plan(&read, 977, 1).unwrap();
+        assert!(lob_gp.create.lob());
+        let lob_units = lob_gp.spawn(&c).unwrap();
+        assert_eq!(lob_units.len(), 1, "lob=1 + cltdofunc=72 skips duplicate straight flight");
+        assert_eq!(lob_units[0].missile_frames, Some((18.0, 25.0)));
+
+        let flat_gp = plan(&read, 978, 1).unwrap();
+        assert!(!flat_gp.create.lob());
+        let flat_units = flat_gp.spawn(&c).unwrap();
+        assert_eq!(flat_units.len(), 1, "lob=0 keeps cltdofunc=72 active");
+        assert_eq!(flat_units[0].missile_frames, Some((20.0, 25.0)));
+    }
+
+    #[test]
+    fn cltdofunc_19_preserves_distinct_base_when_calc1_zero_and_avoids_double_fire() {
+        let mut files = files();
+        let skills = "skill\t*Id\tsrvdofunc\tsrvmissile\tcltmissile\tcltdofunc\tcltmissilea\tcalc1\n\
+            spray_zero\t979\t11\tsparkbolt\tsparkbolt\t19\tburst\t0\n\
+            spray_both\t980\t11\tsparkbolt\tsparkbolt\t19\tburst\t3\n\
+            spray_empty_base\t981\t11\t\t\t19\tburst\t3\n\
+            spray_same_clt\t982\t11\t\tburst\t19\tburst\t3\n";
+        files.insert(SKILLS_TXT.to_string(), skills.as_bytes().to_vec());
+        let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
+        let c = create::fixture::cast([0.0; 3], [0.0, 0.0, 40.0]);
+
+        let zero_units = plan(&read, 979, 1).unwrap().spawn(&c).unwrap();
+        assert_eq!(zero_units.len(), 1);
+        assert_eq!(zero_units[0].program, "fx/spark.particles");
+
+        let both_units = plan(&read, 980, 1).unwrap().spawn(&c).unwrap();
+        assert_eq!(both_units.iter().filter(|u| u.program == "fx/spark.particles").count(), 1);
+        assert_eq!(both_units.iter().filter(|u| u.program == "fx/burst.particles").count(), 3);
+
+        for id in [981, 982] {
+            let units = plan(&read, id, 1).unwrap().spawn(&c).unwrap();
+            assert_eq!(units.len(), 3, "skill {id} must not double-fire when calc1 > 0");
+            assert!(units.iter().all(|u| u.program == "fx/burst.particles"));
+        }
+    }
+
+    #[test]
+    fn cltdofunc_0_falls_back_to_stationary_cltmissilea_and_keeps_moving_refused() {
+        let mut files = files();
+        let skills = "skill\t*Id\tsrvdofunc\tTargetCorpse\tsrvmissile\tcltmissile\tcltdofunc\tcltmissilea\n\
+            corpse_burst\t983\t58\t1\t\t\t\tburst\n\
+            moving_refused\t984\t17\t\t\t\t\tsparkbolt\n";
+        files.insert(SKILLS_TXT.to_string(), skills.as_bytes().to_vec());
+        let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
+        let target = [18.0, 0.0, 24.0];
+        let c = create::fixture::cast([0.0; 3], target);
+
+        let gp = plan(&read, 983, 1).unwrap();
+        let units = gp.spawn(&c).unwrap();
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].program, "fx/burst.particles");
+        assert_eq!(units[0].anchor, target);
+
+        let err = plan(&read, 984, 1).unwrap_err();
+        assert!(err.contains("srvdofunc 17"), "{err}");
+    }
+
+    #[test]
+    fn draws_no_missile_traverses_submissiles_for_p_clt_do_func_69() {
+        let mut files = files();
+        let skills = "skill\t*Id\tcltmissilea\n\
+            ce_visible\t985\tce_vis\n\
+            ce_hidden\t986\tce_hid\n";
+        let missiles = "Missile\t*ID\tCelFile\tpCltDoFunc\tSubMissile1\tCltSubMissile1\n\
+            spark\t1\t\t\t\t\n\
+            nullbare\t2\tnull\t\t\t\n\
+            ce_vis\t3\tnull\t69\tspark\t\n\
+            ce_hid\t4\tnull\t69\tnullbare\t\n";
+        files.insert(SKILLS_TXT.to_string(), skills.as_bytes().to_vec());
+        files.insert(MISSILES_TXT.to_string(), missiles.as_bytes().to_vec());
+        let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
+        assert_eq!(draws_no_missile(&read, 985), Ok(false));
+        assert_eq!(draws_no_missile(&read, 986), Ok(true));
+    }
+
+    #[test]
+    fn missdo_spawn_along_defaults_to_spawn() {
+        let gp = resolve(951).unwrap();
+        let (h, l) = gp.motion_of("nulldo").expect("nulldo has pCltDoFunc 19");
+        let c = create::fixture::cast([0.0; 3], [0.0, 0.0, 40.0]);
+        let launch = Launch { index: 0, anchor: c.origin, dir: c.facing, delay_s: 0.0 };
+        let plain = h.spawn(l, &gp, &c, &launch).unwrap();
+        let along = h.spawn_along(l, &gp, &c, &launch, Vec::new()).unwrap();
+        assert_eq!(along.len(), plain.len());
+        assert_eq!(along.iter().map(|u| &u.program).collect::<Vec<_>>(), plain.iter().map(|u| &u.program).collect::<Vec<_>>());
     }
 }

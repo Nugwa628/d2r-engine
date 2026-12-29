@@ -222,15 +222,25 @@ fn start_generic_unit(streamer: &mut ParticleStreamer, root: &std::path::Path, S
     Ok(())
 }
 
-/// The one dispatch order of a cast of `skill`: retail presenter, generic presenter, WITHHELD. `input` builds the cast only
-/// when the generic presenter runs.
-pub fn dispatch(streamer: &mut ParticleStreamer, root: &std::path::Path, skill: u32, input: impl FnOnce() -> CastInput) -> Handled {
-    match castapi::presenter(skill) {
+pub(super) fn local_cast_level(skill: u32) -> u32 {
+    u32::from(crate::world_frame::local_skill_level(skill).unwrap_or(1)).max(1)
+}
+
+fn dispatch_with(
+    streamer: &mut ParticleStreamer,
+    root: &std::path::Path,
+    skill: u32,
+    level: u32,
+    presenter: Presenter,
+    resolve: impl FnOnce(u32, u32) -> Option<GenericCast>,
+    input: impl FnOnce() -> CastInput,
+) -> Handled {
+    match presenter {
         Presenter::Retail => Handled::Retail,
         Presenter::NoMissile => Handled::Shown(None),
         Presenter::Withheld(_) => Handled::Withheld(castapi::withheld_line(skill)),
         Presenter::Generic => {
-            let Some(cast) = castapi::generic_cast(skill) else { return Handled::Withheld(castapi::withheld_line(skill)) };
+            let Some(cast) = resolve(skill, level.max(1)) else { return Handled::Withheld(castapi::withheld_line(skill)) };
             let input = input();
             match start_generic(streamer, root, &cast, &input) {
                 Ok(started) => {
@@ -241,6 +251,16 @@ pub fn dispatch(streamer: &mut ParticleStreamer, root: &std::path::Path, skill: 
             }
         }
     }
+}
+
+/// Dispatches `skill` at `level` (clamped to at least 1): retail presenter, generic presenter, or WITHHELD.
+pub fn dispatch_at(streamer: &mut ParticleStreamer, root: &std::path::Path, skill: u32, level: u32, input: impl FnOnce() -> CastInput) -> Handled {
+    dispatch_with(streamer, root, skill, level, castapi::presenter(skill), castapi::generic_cast_at, input)
+}
+
+/// Dispatches `skill` at level 1: retail presenter, generic presenter, or WITHHELD.
+pub fn dispatch(streamer: &mut ParticleStreamer, root: &std::path::Path, skill: u32, input: impl FnOnce() -> CastInput) -> Handled {
+    dispatch_at(streamer, root, skill, 1, input)
 }
 
 /// How long a new cast waits for its unit's pose clip before its effect is withheld (s, AUTHORED).
@@ -256,6 +276,7 @@ const BEAM_GRACE_S: f32 = 0.3;
 /// The local hero's held beam: shot 0 is the cast itself.
 struct Beam {
     skill: u32,
+    level: u32,
     release_s: f32,
     age_s: f32,
     shots: u32,
@@ -263,8 +284,8 @@ struct Beam {
 }
 
 impl Beam {
-    fn new(skill: u32, release_s: f32) -> Self {
-        Self { skill, release_s: release_s.max(0.0), age_s: 0.0, shots: 0, held: false }
+    fn new(skill: u32, level: u32, release_s: f32) -> Self {
+        Self { skill, level: level.max(1), release_s: release_s.max(0.0), age_s: 0.0, shots: 0, held: false }
     }
 
     /// The shots due after `dt` more seconds with the button `held`; `None` when the beam ends.
@@ -343,17 +364,18 @@ impl OtherCasts {
         self.cast_overlays.extend(table_rows::skill_cast(skill).map(|row| (owner, row)));
     }
 
-    /// The local hero cast `skill`: a held beam goes on until the button is up.
-    pub(super) fn begin_beam(&mut self, skill: u32, release_s: f32) {
-        self.beam = castapi::generic_cast(skill).filter(GenericCast::held_beam).map(|_| Beam::new(skill, release_s));
+    /// The local hero cast `skill` at `level`: a held beam goes on until the button is up.
+    pub(super) fn begin_beam(&mut self, skill: u32, level: u32, release_s: f32) {
+        let level = level.max(1);
+        self.beam = castapi::generic_cast_at(skill, level).filter(GenericCast::held_beam).map(|_| Beam::new(skill, level, release_s));
     }
 
     /// The shots of the held beam due this frame, from the hero at `at` toward the cursor.
     pub(super) fn beam_frame(&mut self, scene: &mut crate::world_host::scene::Scene, at: [f32; 3], dt: f32) {
         let Some(beam) = self.beam.as_mut() else { return };
-        let skill = beam.skill;
+        let (skill, level) = (beam.skill, beam.level);
         let held = castapi::cast_held().and_then(|h| h.skill) == Some(skill);
-        let (Some(shots), Some(cast)) = (beam.due(held, dt), castapi::generic_cast(skill)) else {
+        let (Some(shots), Some(cast)) = (beam.due(held, dt), castapi::generic_cast_at(skill, level)) else {
             self.beam = None;
             return;
         };
@@ -555,10 +577,11 @@ impl OtherCasts {
         let t = actor.action_time().unwrap_or(0.);
         let target = crate::unit_ray::feet(target_xz, y.unwrap_or(a.at[1]));
         crate::classfx::double_throw::set_context_caster(None);
-        if let Some(line) = dispatch(&mut scene.p_streamer, &root, skill, || cast_input(a.at, target, &clip, 0., release_delay_s)).done() {
+        let level = local_cast_level(skill);
+        if let Some(line) = dispatch_at(&mut scene.p_streamer, &root, skill, level, || cast_input(a.at, target, &clip, 0., release_delay_s)).done() {
             self.local = Some(id);
             self.cast_overlay(StagedOverlayOwner::Local(id), skill);
-            self.begin_beam(skill, release_delay_s);
+            self.begin_beam(skill, level, release_delay_s);
             return line.map(|line| format!("local hero {id}: {line}"));
         }
         self.strikes.local(id, skill, actor.action_stamp());
@@ -600,7 +623,8 @@ impl OtherCasts {
             origin[0], origin[1], origin[2], 1.0,
         ];
         crate::classfx::double_throw::set_context_caster(None);
-        if let Some(line) = dispatch(&mut scene.p_streamer, &root, skill, || cast_input(origin, target, clip, clip_s, 0.)).done() {
+        let level = local_cast_level(skill);
+        if let Some(line) = dispatch_at(&mut scene.p_streamer, &root, skill, level, || cast_input(origin, target, clip, clip_s, 0.)).done() {
             self.local = Some(id);
             self.cast_overlay(StagedOverlayOwner::Local(id), skill);
             return line.map(|line| format!("local shaped hero {id}: {line}"));
@@ -657,7 +681,9 @@ mod tests {
 
     #[test]
     fn a_held_beam_shoots_every_two_game_frames_until_the_button_is_up() {
-        let mut beam = Beam::new(9001, 0.2);
+        let mut beam = Beam::new(9001, 12, 0.2);
+        assert_eq!(beam.level, 12);
+        assert_eq!(Beam::new(9001, 0, 0.2).level, 1);
         assert_eq!(beam.due(false, 0.1), Some(0), "the button is not reported yet");
         assert_eq!(beam.due(true, 0.1), Some(0));
         let shots: u32 = (0..50).map(|_| beam.due(true, 0.02).unwrap()).sum();
@@ -665,7 +691,7 @@ mod tests {
         assert_eq!(beam.due(true, 60.0), Some(BEAM_CATCH_UP));
         assert_eq!(beam.due(true, 0.0), Some(0), "a stall is not made up later");
         assert_eq!(beam.due(false, 0.02), None);
-        assert_eq!(Beam::new(9001, 0.0).due(false, 1.0), None, "a tap shoots once");
+        assert_eq!(Beam::new(9001, 1, 0.0).due(false, 1.0), None, "a tap shoots once");
     }
 
     fn register_test_model(missile: &str) {
@@ -757,5 +783,59 @@ mod tests {
         let (a, b) = (of("a"), of("b"));
         assert_eq!((a.len(), b), (256, (0..10).collect::<Vec<_>>()));
         assert!(a.windows(2).all(|w| (6..=7).contains(&(w[1] - w[0]))), "{a:?}");
+    }
+
+    #[test]
+    fn local_cast_level_reads_noted_world_frame_level_and_clamps_to_one() {
+        const SKILL: u32 = 90_402;
+        crate::world_frame::note_local_skill_level(SKILL, None);
+        assert_eq!(local_cast_level(SKILL), 1);
+        crate::world_frame::note_local_skill_level(SKILL, Some(0));
+        assert_eq!(local_cast_level(SKILL), 1);
+        crate::world_frame::note_local_skill_level(SKILL, Some(14));
+        assert_eq!(local_cast_level(SKILL), 14);
+        crate::world_frame::note_local_skill_level(SKILL, None);
+        assert_eq!(local_cast_level(SKILL), 1);
+    }
+
+    #[test]
+    fn dispatch_with_forwards_clamped_level_to_generic_cast_resolver() {
+        let _guard = MODEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = modelmissile::drain_queued();
+        let files = BTreeMap::from([
+            ("data/global/excel/skills.txt".to_string(), "skill\t*Id\tsrvmissile\nscale_bolt\t906\tscale_model\n".to_string()),
+            ("data/global/excel/missiles.txt".to_string(), "Missile\t*ID\tVel\tRange\tpCltDoFunc\nscale_model\t320\t12\t5+2*lvl\t1\n".to_string()),
+            ("data/hd/missiles/missiles.json".to_string(), r#"{"scale_model":"scale_model_ent"}"#.to_string()),
+            (
+                "data/hd/missiles/scale_model_ent.json".to_string(),
+                r#"{"entities":[{"name":"root","components":[{"type":"ModelDefinitionComponent","filename":"data/hd/missiles/scale_model/scale_model_lod0.model"}]}]}"#.to_string(),
+            ),
+            ("data/hd/missiles/scale_model/scale_model_lod0.model".to_string(), "mdl".to_string()),
+        ]);
+        let read = |rel: &str| files.get(rel).map(|s| s.clone().into_bytes()).ok_or(format!("{rel}: missing"));
+        let mut streamer = empty_streamer();
+        let root = Path::new(".");
+        let mut seen_levels = Vec::new();
+        let mut seen_ranges = Vec::new();
+        for requested in [0u32, 1, 20] {
+            let handled = dispatch_with(
+                &mut streamer,
+                root,
+                906,
+                requested,
+                Presenter::Generic,
+                |skill, lvl| {
+                    seen_levels.push((skill, lvl));
+                    let cast = GenericCast::resolve_at(&read, skill, lvl).unwrap();
+                    seen_ranges.push(cast.pack_plan().range_frames);
+                    Some(cast)
+                },
+                || cast_input([0.0; 3], [0.0, 0.0, 20.0], "", 0.0, 0.32),
+            );
+            assert!(matches!(handled, Handled::Shown(Some(_))), "{handled:?}");
+        }
+        assert_eq!(seen_levels, vec![(906, 1), (906, 1), (906, 20)]);
+        assert_eq!(seen_ranges, vec![7.0, 7.0, 45.0]);
+        assert_eq!(modelmissile::drain_queued(), 3);
     }
 }

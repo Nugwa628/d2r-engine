@@ -466,12 +466,22 @@ pub(crate) fn resolve_pack_plan(read: Read, skill: u32) -> std::result::Result<M
 impl GenericCast {
     /// Resolve `skill`: creation, `cltdofunc` and every missile's client functions; `Err` names the first unported or refused id.
     pub fn resolve(read: Read, skill: u32) -> std::result::Result<Self, String> {
-        generic::plan(read, skill, GENERIC_LEVEL).map(|plan| Self { plan: Arc::new(plan) })
+        Self::resolve_at(read, skill, GENERIC_LEVEL)
+    }
+
+    /// Resolve `skill` at `level` (clamped to at least 1).
+    pub fn resolve_at(read: Read, skill: u32, level: u32) -> std::result::Result<Self, String> {
+        generic::plan(read, skill, level.max(1)).map(|plan| Self { plan: Arc::new(plan) })
     }
 
     /// What the server skill event `param` of `skill` draws; `Ok(None)` when its row names nothing for it.
     pub fn resolve_event(read: Read, skill: u32, param: u32) -> std::result::Result<Option<Self>, String> {
-        Ok(generic::event_plan(read, skill, GENERIC_LEVEL, param)?.map(|plan| Self { plan: Arc::new(plan) }))
+        Self::resolve_event_at(read, skill, GENERIC_LEVEL, param)
+    }
+
+    /// What the server skill event `param` of `skill` draws at `level` (clamped to at least 1).
+    pub fn resolve_event_at(read: Read, skill: u32, level: u32, param: u32) -> std::result::Result<Option<Self>, String> {
+        Ok(generic::event_plan(read, skill, level.max(1), param)?.map(|plan| Self { plan: Arc::new(plan) }))
     }
 
     pub fn skill(&self) -> u32 {
@@ -516,12 +526,17 @@ impl GenericCast {
         generic::held_beam(&self.plan)
     }
 
-    /// Whether a monster stops `missile`.
+    /// Whether a monster contact ends `missile` (`CollideKill == 1 || pSrvHitFunc ∈ {1, 13}`).
     pub(crate) fn stops_at_monsters(&self, missile: &str) -> bool {
+        self.plan.strikes.get(&missile.to_ascii_lowercase()).is_some_and(|spec| spec.removes_on_hit)
+    }
+
+    /// Whether `missile` tests monster contacts (stops at monsters or pierces with contact effects).
+    pub(crate) fn tracks_monsters(&self, missile: &str) -> bool {
         self.plan.strikes.contains_key(&missile.to_ascii_lowercase())
     }
 
-    /// Units of `missile` stopped by a monster at `pos` now, with the range ends of what it leaves.
+    /// Units of `missile` on a monster contact at `pos` now, with the range ends of what it leaves.
     pub fn spawn_strike(&self, cast: &CastInput, missile: &str, pos: [f32; 3], dir: [f32; 3]) -> std::result::Result<Vec<EffectUnit>, String> {
         let mut units = self.spawn_hit(cast, missile, pos, dir, 0.0)?;
         units.extend(self.plan.strike_explosion(cast, missile, pos));
@@ -587,17 +602,20 @@ fn drop_repeats(units: Vec<EffectUnit>) -> Vec<EffectUnit> {
     units.into_iter().filter(|u| seen.insert(key(u))).collect()
 }
 
-/// Dispatch order of one skill id: retail hand-coded presenter, else the generic presenter, else the WITHHELD reason.
-/// `retail` is the skill-identity verdict; `read` reads the active tables.
-fn presenter_with(read: Read, skill: u32, retail: bool) -> (Presenter, Option<GenericCast>) {
+/// Dispatch order of one skill id at `level`: retail hand-coded presenter, else the generic presenter, else the WITHHELD reason.
+fn presenter_with_at(read: Read, skill: u32, level: u32, retail: bool) -> (Presenter, Option<GenericCast>) {
     if retail {
         return (Presenter::Retail, None);
     }
-    match GenericCast::resolve(read, skill) {
+    match GenericCast::resolve_at(read, skill, level) {
         Ok(cast) => (Presenter::Generic, Some(cast)),
         Err(_) if generic::draws_no_missile(read, skill) == Ok(true) => (Presenter::NoMissile, None),
         Err(e) => (Presenter::Withheld(withheld_reason(read, skill, &e)), None),
     }
+}
+
+fn presenter_with(read: Read, skill: u32, retail: bool) -> (Presenter, Option<GenericCast>) {
+    presenter_with_at(read, skill, GENERIC_LEVEL, retail)
 }
 
 /// The WITHHELD reason of a refused skill: its skills.txt row name and the error that names the function id, or the missing row.
@@ -610,36 +628,76 @@ fn withheld_reason(read: Read, skill: u32, err: &str) -> String {
     }
 }
 
-/// The presenters of the active game, once per skill id and process: its overlays are mounted once, before any table is read,
-/// and the cast plans that resolve them are kept for the next world as well.
-static GENERIC: Mutex<BTreeMap<u32, (Presenter, Option<GenericCast>)>> = Mutex::new(BTreeMap::new());
+/// The presenters of the active game, cached per `(skill, level)` for the process lifetime.
+static GENERIC: Mutex<BTreeMap<(u32, u32), (Presenter, Option<GenericCast>)>> = Mutex::new(BTreeMap::new());
+/// Cached raw game-file bytes per relative path so level-aware resolution avoids repeated disk reads.
+static GENERIC_ASSETS: Mutex<BTreeMap<String, Vec<u8>>> = Mutex::new(BTreeMap::new());
 
-fn resolved(skill: u32) -> (Presenter, Option<GenericCast>) {
+fn read_cached_in(
+    assets: &Mutex<BTreeMap<String, Vec<u8>>>,
+    rel: &str,
+    load: impl FnOnce(&str) -> std::result::Result<Vec<u8>, String>,
+) -> std::result::Result<Vec<u8>, String> {
+    if let Some(bytes) = assets.lock().ok().and_then(|a| a.get(rel).cloned()) {
+        return Ok(bytes);
+    }
+    let bytes = load(rel)?;
+    if let Ok(mut a) = assets.lock() {
+        a.insert(rel.to_string(), bytes.clone());
+    }
+    Ok(bytes)
+}
+
+fn resolved_at_in(
+    cache: &Mutex<BTreeMap<(u32, u32), (Presenter, Option<GenericCast>)>>,
+    skill: u32,
+    level: u32,
+    read: Read,
+) -> (Presenter, Option<GenericCast>) {
+    let level = level.max(1);
+    if let Some(found) = cache.lock().ok().and_then(|g| g.get(&(skill, level)).cloned()) {
+        return found;
+    }
+    let found = presenter_with_at(read, skill, level, false);
+    if let Ok(mut g) = cache.lock() {
+        g.insert((skill, level), found.clone());
+    }
+    found
+}
+
+fn resolved_at(skill: u32, level: u32) -> (Presenter, Option<GenericCast>) {
     let retail = d2r_assets::skill_identity::retail(skill);
     if retail {
         return (Presenter::Retail, None);
     }
-    if let Some(found) = GENERIC.lock().ok().and_then(|g| g.get(&skill).cloned()) {
+    let level = level.max(1);
+    if let Some(found) = GENERIC.lock().ok().and_then(|g| g.get(&(skill, level)).cloned()) {
         return found;
     }
     let Some(game) = d2r_assets::gamefiles::active() else {
         return (Presenter::Withheld(format!("skill {skill}: no game files are active")), None);
     };
-    let found = presenter_with(&|rel: &str| game.read(rel).map_err(|e| format!("{rel}: {e}")), skill, false);
-    if let Ok(mut g) = GENERIC.lock() {
-        g.insert(skill, found.clone());
-    }
-    found
+    resolved_at_in(
+        &GENERIC,
+        skill,
+        level,
+        &|rel: &str| read_cached_in(&GENERIC_ASSETS, rel, |p| game.read(p).map_err(|e| format!("{p}: {e}"))),
+    )
 }
 
 /// Which presenter draws `skill` now (the live path of the casts and of [`castable`]).
 pub fn presenter(skill: u32) -> Presenter {
-    resolved(skill).0
+    resolved_at(skill, GENERIC_LEVEL).0
 }
 
 /// The generic presenter of `skill`: `Some` exactly when [`presenter`] is [`Presenter::Generic`].
 pub fn generic_cast(skill: u32) -> Option<GenericCast> {
-    resolved(skill).1
+    generic_cast_at(skill, GENERIC_LEVEL)
+}
+
+/// The generic presenter of `skill` resolved at `level` (clamped to at least 1).
+pub fn generic_cast_at(skill: u32, level: u32) -> Option<GenericCast> {
+    resolved_at(skill, level).1
 }
 
 type EventResult = std::result::Result<Option<GenericCast>, String>;
@@ -651,7 +709,7 @@ pub fn event_cast(skill: u32, param: u32) -> EventResult {
         return found;
     }
     let game = d2r_assets::gamefiles::active().ok_or_else(|| format!("skill {skill}: no game files are active"))?;
-    let found = GenericCast::resolve_event(&|rel: &str| game.read(rel).map_err(|e| format!("{rel}: {e}")), skill, param);
+    let found = GenericCast::resolve_event(&|rel: &str| read_cached_in(&GENERIC_ASSETS, rel, |p| game.read(p).map_err(|e| format!("{p}: {e}"))), skill, param);
     if let Ok(mut g) = EVENTS.lock() {
         g.insert((skill, param), found.clone());
     }
@@ -1609,5 +1667,70 @@ mod generic_host_tests {
         let kept = drop_repeats(vec![non_model.clone(), model.clone(), model, non_model]);
         assert_eq!(kept.len(), 2);
         assert_ne!(kept[0].model_missile, kept[1].model_missile);
+    }
+
+    #[test]
+    fn level_aware_generic_cast_scales_formula_range_and_caches_per_level() {
+        let mut files = files();
+        let skills = "skill\t*Id\tsrvmissile\nscale_skill\t906\tscalebolt\n";
+        let missiles = "Missile\t*ID\tVel\tRange\tpCltDoFunc\nscalebolt\t320\t12\t5+2*lvl\t1\n";
+        files.insert(SKILLS_TXT.to_string(), skills.as_bytes().to_vec());
+        files.insert(MISSILES_TXT.to_string(), missiles.as_bytes().to_vec());
+        files.insert(MISSILES_JSON.to_string(), json!({"scalebolt": "ent_genbolt"}).to_string().into_bytes());
+
+        let cache: Mutex<BTreeMap<(u32, u32), (Presenter, Option<GenericCast>)>> = Mutex::new(BTreeMap::new());
+        let assets: Mutex<BTreeMap<String, Vec<u8>>> = Mutex::new(BTreeMap::new());
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let read = |rel: &str| {
+            read_cached_in(&assets, rel, |p| {
+                reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                files.get(p).cloned().ok_or(format!("{p}: missing"))
+            })
+        };
+
+        let (_, c0) = resolved_at_in(&cache, 906, 0, &read);
+        let after_first = reads.load(std::sync::atomic::Ordering::Relaxed);
+        let (_, c1) = resolved_at_in(&cache, 906, 1, &read);
+        let (_, c20) = resolved_at_in(&cache, 906, 20, &read);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), after_first, "asset bytes cached across levels");
+
+        let (c0, c1, c20) = (c0.unwrap(), c1.unwrap(), c20.unwrap());
+        assert_eq!(c0.pack_plan().range_frames, 7.0);
+        assert_eq!(c1.pack_plan().range_frames, 7.0);
+        assert_eq!(c20.pack_plan().range_frames, 45.0);
+        assert_eq!(c1.spawn(&cast()).unwrap()[0].missile_frames, Some((7.0, 25.0)));
+        assert_eq!(c20.spawn(&cast()).unwrap()[0].missile_frames, Some((45.0, 25.0)));
+        assert_eq!(cache.lock().unwrap().len(), 2, "level 0 and 1 share (906, 1); level 20 has (906, 20)");
+    }
+
+    #[test]
+    fn piercing_strike_emits_contact_explosion_for_both_always_explode_modes() {
+        let mut files = files();
+        let skills = "skill\t*Id\tsrvmissile\np_no_ae\t907\tpbolt0\np_ae\t908\tpbolt1\n";
+        let missiles = "Missile\t*ID\tVel\tRange\tCollideType\tCollideKill\tAlwaysExplode\tExplosionMissile\tpCltDoFunc\n\
+            pbolt0\t321\t12\t20\t3\t0\t0\tsubone\t1\n\
+            pbolt1\t322\t12\t20\t3\t0\t1\tsubone\t1\n\
+            subone\t301\t0\t12\t0\t0\t0\t\t\n";
+        files.insert(SKILLS_TXT.to_string(), skills.as_bytes().to_vec());
+        files.insert(MISSILES_TXT.to_string(), missiles.as_bytes().to_vec());
+        files.insert(MISSILES_JSON.to_string(), json!({"pbolt0": "ent_genbolt", "pbolt1": "ent_genbolt", "subone": "ent_subone"}).to_string().into_bytes());
+        let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
+        let input = cast();
+
+        let no_ae = GenericCast::resolve(&read, 907).unwrap();
+        assert!(no_ae.tracks_monsters("pbolt0") && !no_ae.stops_at_monsters("pbolt0"));
+        let strike0 = no_ae.spawn_strike(&input, "pbolt0", [10.0, 0.0, 0.0], [1.0, 0.0, 0.0]).unwrap();
+        assert_eq!(strike0.len(), 1);
+        assert!(strike0[0].program.ends_with("test/subone.particles"));
+        let spawned0 = no_ae.spawn(&input).unwrap();
+        assert!(no_ae.ground_hits(&input, &spawned0).unwrap().is_empty());
+
+        let with_ae = GenericCast::resolve(&read, 908).unwrap();
+        assert!(with_ae.tracks_monsters("pbolt1") && !with_ae.stops_at_monsters("pbolt1"));
+        let strike1 = with_ae.spawn_strike(&input, "pbolt1", [10.0, 0.0, 0.0], [1.0, 0.0, 0.0]).unwrap();
+        assert_eq!(strike1.len(), 1, "AlwaysExplode piercing contact emits explosion once");
+        assert!(strike1[0].program.ends_with("test/subone.particles"));
+        let spawned1 = with_ae.spawn(&input).unwrap();
+        assert_eq!(with_ae.ground_hits(&input, &spawned1).unwrap().len(), 1, "AlwaysExplode keeps range-end explosion");
     }
 }

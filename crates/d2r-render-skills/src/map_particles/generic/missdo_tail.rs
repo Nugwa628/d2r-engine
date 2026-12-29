@@ -270,7 +270,12 @@ fn shape_of(cx: &Ctx, func: u32, row: &Row, n: &[i64]) -> Result<Shape, String> 
         }
         51 => Ok(centre(Op::Recycler, &["CltSubMissile1", "CltSubMissile2"], false)),
         67 => Ok(centre(Op::Timed, &["CltSubMissile1", "CltSubMissile2", "CltSubMissile3"], false)),
-        69 => Ok(centre(Op::Burst, &["CltSubMissile1", "CltSubMissile2", "CltSubMissile3"], false)),
+        69 => {
+            const CLT: [&str; 3] = ["CltSubMissile1", "CltSubMissile2", "CltSubMissile3"];
+            const SRV: [&str; 3] = ["SubMissile1", "SubMissile2", "SubMissile3"];
+            let cols = if CLT.iter().any(|c| slot(row, c).is_some()) { &CLT } else { &SRV };
+            Ok(centre(Op::Burst, cols, false))
+        }
         13 => {
             let (radius, interval) = (skill_calc(cx, "calc1")?, skill_calc(cx, "calc2")?);
             if radius < 2 || interval < 1 {
@@ -606,7 +611,7 @@ impl Run<'_> {
         for kid in self.data.kids.iter().flatten() {
             units.extend(self.emit(kid, self.site(self.at(cell), 0))?);
         }
-        let notes = vec!["pCltDoFunc 69 stationary burst (corpse-explosion style): own unit and any CltSubMissile1..3 at anchor for Range frames (HYPOTHESIS)".into()];
+        let notes = vec!["pCltDoFunc 69 stationary burst (corpse-explosion style): own unit and any CltSubMissile1..3 (or SubMissile1..3 fallback) at anchor for Range frames (HYPOTHESIS)".into()];
         Ok((units, notes))
     }
 
@@ -1071,6 +1076,69 @@ mod tests {
         assert!(!carrier_units[0].is_visible() && carrier_units[0].missile.as_deref() == Some("carrier"));
         assert!(carrier_units[1].is_visible() && carrier_units[1].label.ends_with("guts"));
         let err = run(&[BASE, burst], &[("burst", 0, 1.0)], "burst").err().expect("expected orphan empty burst to fail");
+        assert!(err.contains(": no program"), "{err}");
+    }
+
+    #[test]
+    fn stationary_burst_69_falls_back_to_sub_missiles_only_when_clt_sub_missiles_empty() {
+        let skills = "skill\t*Id\tsrvmissile\n\
+            srv_burst\t953\tburst_srv\n\
+            clt_burst\t954\tburst_clt\n\
+            clt2_burst\t955\tburst_clt2\n\
+            empty_burst\t956\tburst_empty\n";
+        let missiles = "Missile\t*ID\tCelFile\tpCltDoFunc\tVel\tRange\tCltSubMissile1\tCltSubMissile2\tCltSubMissile3\tSubMissile1\tSubMissile2\tSubMissile3\n\
+            burst_srv\t1\tnull\t69\t0\t12\t\t\t\tsrv_a\t\tsrv_c\n\
+            burst_clt\t2\tnull\t69\t0\t12\tclt_a\t\t\tsrv_a\tsrv_b\tsrv_c\n\
+            burst_clt2\t3\tnull\t69\t0\t12\t\tclt_b\t\tsrv_a\tsrv_b\tsrv_c\n\
+            burst_empty\t4\tnull\t69\t0\t12\t\t\t\t\t\t\n\
+            srv_a\t5\t\t\t0\t8\t\t\t\t\t\t\n\
+            srv_b\t6\t\t\t0\t8\t\t\t\t\t\t\n\
+            srv_c\t7\t\t\t0\t8\t\t\t\t\t\t\n\
+            clt_a\t8\t\t\t0\t8\t\t\t\t\t\t\n\
+            clt_b\t9\t\t\t0\t8\t\t\t\t\t\t\n";
+        let vfx = |fx: &str| json!({"entities": [{"name": "e0", "components": [{"type": "VfxDefinitionComponent", "filename": fx}]}]}).to_string().into_bytes();
+        let empty = json!({"entities": []}).to_string().into_bytes();
+        let files = BTreeMap::from([
+            (SKILLS_TXT.to_string(), skills.as_bytes().to_vec()),
+            (MISSILES_TXT.to_string(), missiles.as_bytes().to_vec()),
+            (
+                MISSILES_JSON.to_string(),
+                json!({
+                    "burst_srv": "null",
+                    "burst_clt": "null",
+                    "burst_clt2": "null",
+                    "burst_empty": "null",
+                    "srv_a": "ent_srv_a",
+                    "srv_b": "ent_srv_b",
+                    "srv_c": "ent_srv_c",
+                    "clt_a": "ent_clt_a",
+                    "clt_b": "ent_clt_b"
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            ("data/hd/missiles/ent_srv_a.json".to_string(), vfx("data/hd/vfx/srv_a.particles")),
+            ("data/hd/missiles/ent_srv_b.json".to_string(), vfx("data/hd/vfx/srv_b.particles")),
+            ("data/hd/missiles/ent_srv_c.json".to_string(), vfx("data/hd/vfx/srv_c.particles")),
+            ("data/hd/missiles/ent_clt_a.json".to_string(), vfx("data/hd/vfx/clt_a.particles")),
+            ("data/hd/missiles/ent_clt_b.json".to_string(), vfx("data/hd/vfx/clt_b.particles")),
+            ("data/hd/missiles/null.json".to_string(), empty),
+        ]);
+        let read = |rel: &str| files.get(rel).cloned().ok_or_else(|| format!("{rel}: missing"));
+
+        let srv_units = super::super::plan(&read, 953, 1).unwrap().spawn(&cast()).unwrap();
+        let srv_progs: Vec<&str> = srv_units.iter().map(|u| u.program.as_str()).collect();
+        assert_eq!(srv_progs, ["data/hd/vfx/srv_a.particles", "data/hd/vfx/srv_c.particles"]);
+
+        let clt_units = super::super::plan(&read, 954, 1).unwrap().spawn(&cast()).unwrap();
+        let clt_progs: Vec<&str> = clt_units.iter().map(|u| u.program.as_str()).collect();
+        assert_eq!(clt_progs, ["data/hd/vfx/clt_a.particles"]);
+
+        let clt2_units = super::super::plan(&read, 955, 1).unwrap().spawn(&cast()).unwrap();
+        let clt2_progs: Vec<&str> = clt2_units.iter().map(|u| u.program.as_str()).collect();
+        assert_eq!(clt2_progs, ["data/hd/vfx/clt_b.particles"]);
+
+        let err = super::super::plan(&read, 956, 1).err().expect("empty CltSubMissile and SubMissile carrier must fail");
         assert!(err.contains(": no program"), "{err}");
     }
 
