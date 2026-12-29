@@ -914,8 +914,9 @@ pub mod zoom {
             state: ZoomState,
             last_s: Option<f32>,
             origin: Option<Instant>,
+            override_zoom: Option<f32>,
         }
-        static V: Mutex<V> = Mutex::new(V { state: ZoomState { t: 0., target: 0., level: super::TRANSITION_S, adjusted: false, press_s: None }, last_s: None, origin: None });
+        static V: Mutex<V> = Mutex::new(V { state: ZoomState { t: 0., target: 0., level: super::TRANSITION_S, adjusted: false, press_s: None }, last_s: None, origin: None, override_zoom: None });
 
         pub fn enabled() -> bool {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -946,17 +947,21 @@ pub mod zoom {
             let mut v = V.lock().unwrap_or_else(|e| e.into_inner());
             let dt = v.last_s.map_or(0., |l| (seconds - l).max(0.));
             v.last_s = Some(seconds);
-            v.state.step(dt)
+            let z = v.state.step(dt);
+            v.override_zoom.unwrap_or(z)
         }
-        /// The current zoom value without stepping.
         pub fn zoom() -> f32 {
-            V.lock().unwrap_or_else(|e| e.into_inner()).state.zoom()
+            let v = V.lock().unwrap_or_else(|e| e.into_inner());
+            v.override_zoom.unwrap_or_else(|| v.state.zoom())
         }
-        /// Reset zoom cleanly to 1.0x on Save & Exit / rejoin so zoom never leaks across games.
+        pub fn set_override(zoom: Option<f32>) {
+            V.lock().unwrap_or_else(|e| e.into_inner()).override_zoom = zoom.filter(|z| z.is_finite() && *z > 0.0);
+        }
         pub fn reset() {
             let mut v = V.lock().unwrap_or_else(|e| e.into_inner());
             v.state = ZoomState::default();
             v.last_s = None;
+            v.override_zoom = None;
         }
         /// Tests: press / release at explicit wall times.
         pub fn press_at(now_s: f64) {

@@ -4784,6 +4784,25 @@ impl Cows {
     pub fn clip_seconds(&self, monstats: &str, clip: &str) -> Option<f32> {
         self.base_kind_idx(monstats).and_then(|i| self.kinds[i].set.duration(clip).ok())
     }
+
+    pub fn kind_inspection(&self, monstats: &str) -> Option<Value> {
+        let k = &self.kinds[self.base_kind_idx(monstats)?];
+        let mut info = k.set.stage_inspection();
+        if let Some(obj) = info.as_object_mut() {
+            obj.insert("monstats".into(), json!(k.monstats));
+            obj.insert("root_scale".into(), json!(k.scale));
+            obj.insert("drawn_last_frame".into(), json!(k.drawn_last_frame));
+            obj.insert("skipped_no_donor".into(), json!(k.skipped_no_donor));
+            obj.insert("dropped".into(), json!(k.dropped));
+            obj.insert("hair_note".into(), json!(k.hair_note));
+            obj.insert("weapon_note".into(), json!(k.weapon_note));
+            obj.insert("weapon_unmatched".into(), json!(k.weapon_unmatched));
+            obj.insert("attachment_withheld".into(), json!(k.attachment_withheld));
+            obj.insert("weapons_loaded".into(), json!(k.weapons.len()));
+            obj.insert("palette".into(), k.palette.receipt.clone());
+        }
+        Some(info)
+    }
 }
 
 /// The drawn time of a unit's clip (the former inline expression of `stage`): the corpse holds

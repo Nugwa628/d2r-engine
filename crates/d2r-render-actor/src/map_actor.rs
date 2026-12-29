@@ -1755,6 +1755,54 @@ impl ActorSet {
     pub fn mesh_count(&self) -> usize {
         self.meshes.len()
     }
+    pub fn bound_bone_count(&self) -> usize {
+        let mut used = std::collections::BTreeSet::new();
+        for mesh in self.meshes.iter() {
+            used.extend(mesh.palette.iter().copied());
+        }
+        used.len()
+    }
+    pub fn stage_inspection(&self) -> Value {
+        let clips: std::collections::BTreeMap<String, f32> = self.clips_now().iter().map(|(n, a)| (n.clone(), a.duration)).collect();
+        let meshes: Vec<Value> = self.meshes.iter().map(|m| json!({
+            "name": m.name,
+            "vertices": m.vertices.len(),
+            "triangles": m.indices.len() / 3,
+            "palette_bones": m.palette.len(),
+            "groups": m.groups.len(),
+            "materials": m.groups.iter().map(|g| json!({
+                "material": g.material_name,
+                "first_index": g.first_index,
+                "index_count": g.index_count,
+                "maps": g.maps,
+            })).collect::<Vec<_>>(),
+        })).collect();
+        let textures: Vec<Value> = self.textures.metadata().iter().map(|t| json!({
+            "path": t.path,
+            "width": t.width,
+            "height": t.height,
+            "mip_count": t.mip_count,
+            "format": format!("{:?}", t.format),
+        })).collect();
+        json!({
+            "entity": self.entity,
+            "variant": self.variant,
+            "lod": self.lod,
+            "state_machine": self.state_machine,
+            "skeleton_bones": self.skeleton.bones.len(),
+            "bound_bones": self.bound_bone_count(),
+            "mesh_count": self.meshes.len(),
+            "meshes": meshes,
+            "texture_count": textures.len(),
+            "textures": textures,
+            "clips": clips,
+            "hair_meshes": self.hair.len(),
+            "skin_groups": self.skin.len(),
+            "caster_meshes": self.casters.len(),
+            "withheld_groups": self.withheld,
+            "caster_withheld": self.caster_withheld,
+        })
+    }
     /// The source triangle list of body mesh `index`, in the vertex order of [`Self::skin`].
     pub fn mesh_indices(&self, index: usize) -> Option<&[u32]> {
         self.meshes.get(index).map(|mesh| mesh.indices.as_slice())

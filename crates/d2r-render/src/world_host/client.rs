@@ -3477,6 +3477,22 @@ impl WorldScene {
     pub fn monster_stage_counts(&self) -> (usize, usize) {
         self.scene.cows.as_ref().map_or((0, 0), |c| (c.drawn_last_frame, c.binds_last.1))
     }
+
+    pub fn set_deterministic_unit_clock(&mut self, on: bool) {
+        self.unit_clock = if on { UnitClock::BenchWorld } else { UnitClock::Wall };
+    }
+
+    pub fn clip_seconds(&self, monstats: &str, clip: &str) -> Option<f32> {
+        self.scene.cows.as_ref()?.clip_seconds(monstats, clip)
+    }
+
+    pub fn kind_inspection(&self, monstats: &str) -> Option<serde_json::Value> {
+        self.scene.cows.as_ref()?.kind_inspection(monstats)
+    }
+
+    pub fn cows_receipt(&self) -> Option<serde_json::Value> {
+        self.scene.cows.as_ref().map(|c| c.receipt())
+    }
 }
 
 impl crate::object_pick::actors::ServerObjectHost for WorldScene {
