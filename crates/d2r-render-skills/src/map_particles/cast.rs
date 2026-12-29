@@ -1150,11 +1150,9 @@ fn missile_i4_bool(source: &str) -> bool {
     ].iter().any(|program| source.eq_ignore_ascii_case(program))
 }
 
-/// Cache-key token for a prepared entry that packs `source` through
-/// [`missile_pack_options`] under its own key (Bestiary gameplay missiles, Bestiary Diablo).
-/// Include only switches and binder revisions affecting this program. The
-/// aggregate cast entry accounts for its own plans separately.
-pub fn missile_pack_params(source: &str) -> String {
+const OVERLAY_ATLAS_SA_PARAMS: &str = " overlay-atlas-sa-v1";
+
+fn missile_pack_params_for(source: &str, is_overlay: bool) -> String {
     let mut key = String::new();
     if source.eq_ignore_ascii_case(crate::prepared::packaging::SUICIDE_CORPSE) {
         key.push_str(crate::classfx::corpse_explosion::liquid_params74());
@@ -1168,7 +1166,18 @@ pub fn missile_pack_params(source: &str) -> String {
     if super::shrinepair::pair(source) {
         key.push_str(super::shrinepair::params());
     }
+    if is_overlay {
+        key.push_str(OVERLAY_ATLAS_SA_PARAMS);
+    }
     key
+}
+
+/// Cache-key token for a prepared entry that packs `source` through
+/// [`missile_pack_options`] under its own key (Bestiary gameplay missiles, Bestiary Diablo).
+/// Include only switches and binder revisions affecting this program. The
+/// aggregate cast entry accounts for its own plans separately.
+pub fn missile_pack_params(source: &str) -> String {
+    missile_pack_params_for(source, d2r_assets::gamefiles::is_overlay(source))
 }
 
 /// True when a `.particles` program holds a Shape sampler object.
@@ -1283,6 +1292,8 @@ mod cast_key_tests {
             model_missile: false,
         };
         assert!(!super::missile_pack_spec(&plan).atlas_screen_aligned);
+        assert!(!super::missile_pack_params_for(generic, false).contains("overlay-atlas-sa-v1"));
+        assert!(super::missile_pack_params_for(generic, true).contains("overlay-atlas-sa-v1"));
         let sa_plan = super::MissilePlan { program: retail_sa.into(), ..plan };
         assert!(super::missile_pack_spec(&sa_plan).atlas_screen_aligned);
     }
@@ -1575,7 +1586,7 @@ impl d2r_assets::prepared::Preparer for CastSorc {
         let revealed = None;
         let shape = shape + &cast_plan_params(&self.0, crate::classfx::on(), revealed);
         let shape = if d2r_assets::gamefiles::active().is_some_and(|game| game.has_overlays()) {
-            shape + " entity-programs-v1"
+            format!("{shape} entity-programs-v1{OVERLAY_ATLAS_SA_PARAMS}")
         } else {
             shape
         };

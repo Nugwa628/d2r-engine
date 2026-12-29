@@ -1114,7 +1114,7 @@ impl LegacyMissileSim {
                 if count == 1 || radius < 2 {
                     targets.push(target);
                 } else {
-                    let span = u64::try_from(radius * 2).unwrap_or(1).max(1);
+                    let span = u64::from(radius as u32).saturating_mul(2).max(1);
                     for _ in 0..count.min(128) {
                         let ox = (self.next_u64() % span) as i32 - radius;
                         let oy = (self.next_u64() % span) as i32 - radius;
@@ -2958,7 +2958,7 @@ fn eval_legacy_skill_calc(formula: &str, params: &[i32; 8], lvl: i32) -> i32 {
                     Some(b'/') => {
                         self.pos += 1;
                         let rhs = self.parse_unary();
-                        acc = if rhs == 0 { 0 } else { acc / rhs };
+                        acc = if rhs == 0 { 0 } else { acc.saturating_div(rhs) };
                     }
                     _ => break,
                 }

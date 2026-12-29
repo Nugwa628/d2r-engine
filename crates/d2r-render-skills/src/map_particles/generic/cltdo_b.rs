@@ -458,6 +458,7 @@ fn area_units(layer: &Layer, cfg: &Cfg, plan: &GenericPlan, cast: &CastInput) ->
         let frames = ((dist_subtiles * 65536.0) / (16.0 * stored_vel)).max(1.0);
         let life_s = frames / CLASSIC_HZ;
         let mut lob = mp.clone();
+        lob.accel = 0;
         lob.range_frames = frames;
         // Scale speed by distance/life_s so clamped 1-frame lobs still land at `target`.
         lob.speed_world_per_s = dist_world / life_s;
