@@ -231,10 +231,15 @@ pub(crate) fn fly_against(
         let (shift, _) = motion.path(age);
         std::array::from_fn(|j| origin[j] + shift[j])
     };
-    let mut prior: std::collections::BTreeSet<u32> = contact.strikes.iter().filter(|s| !s.removed && !s.area).map(|s| s.unit).collect();
+    let use_local_dedup = !contact.has_outcome();
+    let mut prior: std::collections::BTreeSet<u32> = if use_local_dedup {
+        contact.strikes.iter().filter(|s| !s.removed && !s.area && s.hit.client_dispatch).map(|s| s.unit).collect()
+    } else {
+        std::collections::BTreeSet::new()
+    };
     let mut stopped = None;
     for strike in advance(contact, age_s, born, &at) {
-        if !strike.removed && !strike.area && !prior.insert(strike.unit) {
+        if use_local_dedup && !strike.removed && !strike.area && strike.hit.client_dispatch && !prior.insert(strike.unit) {
             continue;
         }
         let dir = motion.path(strike.age_s).1;
@@ -303,7 +308,7 @@ mod outcome_tests {
     use crate::map_particles::castapi::Straight;
     use crate::map_particles::hitend::take_unit_hits;
     use crate::map_particles::outcomes::{
-        self, ClientOutcomeEvent, FLAG_STOPPED, OWNER_MONSTER, OWNER_PLAYER, OwnerRef,
+        self, ClientOutcomeEvent, FLAG_EXPLODE, FLAG_LANDED, FLAG_STOPPED, OWNER_MONSTER, OWNER_PLAYER, OwnerRef,
     };
 
     #[test]
@@ -387,6 +392,108 @@ mod outcome_tests {
         assert!((end.age() - 0.25).abs() < 0.02, "unseen FlightEnd must be struck: {}", end.age());
         let hits: Vec<_> = take_unit_hits().into_iter().filter(|e| e.missile == "outcome_unseen_carrier").collect();
         assert!(hits.is_empty(), "silent unseen stop must not emit UnitHitEvent: {hits:?}");
+    }
+
+    #[test]
+    fn outcome_bound_piercing_flight_does_not_dedup_after_silent_miss_or_repeat_contacts() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                outcomes::set_active(false);
+                clear_unseen();
+            }
+        }
+        let _mm_lock = crate::map_particles::castapi::modelmissile::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = outcomes::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = Reset;
+        clear_unseen();
+        outcomes::set_active(true);
+        outcomes::set_local_player(Some(67));
+        crate::classfx::double_throw::set_context_caster(None);
+        let owner = OwnerRef { kind: OWNER_PLAYER, id: 67 };
+        let target = OwnerRef { kind: OWNER_MONSTER, id: 802 };
+
+        let end = FlightEnd::new();
+        let unit = EffectUnit {
+            program: String::new(),
+            anchor: [10.0, 0.0, 10.0],
+            delay_s: 0.0,
+            life_s: 2.0,
+            offset: [0.0; 3],
+            track: None,
+            missile_frames: Some((50.0, 25.0)),
+            motion: Arc::new(Flown {
+                inner: Arc::new(Straight { dir: [1.0, 0.0, 0.0], speed: 40.0, range_s: 2.0 }),
+                end: end.clone(),
+                born: None,
+            }),
+            running_for_life: false,
+            hide_at_end: false,
+            light: false,
+            label: "unseen_pierce_outcome".into(),
+            host_ints: Vec::new(),
+            seed: None,
+            policies: Vec::new(),
+            missile: Some("outcome_pierce_tohit".into()),
+            model_missile: false,
+        };
+        let row = d2r_game::missile_collision::MissileRow {
+            name: "outcome_pierce_tohit".into(),
+            id: 78,
+            vel: 20,
+            max_vel: 20,
+            range: 50,
+            collide_type: 3,
+            collide_kill: false,
+            to_hit: true,
+            ..Default::default()
+        };
+        let contact = UnitFlight::weapon(&row, 2.0, "Piercer", 501, 0).expect("contact");
+        let _ = take_unit_hits();
+        launch_unseen(unit, contact);
+        tick_unseen(500.0);
+        outcomes::push_events_at(
+            500.0,
+            &[
+                ClientOutcomeEvent::Launch {
+                    guid: 9402,
+                    owner,
+                    skill_id: 501,
+                    missile_id: 78,
+                    origin_hd: [10.0, 10.0],
+                    dir_hd: [1.0, 0.0],
+                    pierce_budget: 0,
+                },
+                ClientOutcomeEvent::Contact {
+                    guid: 9402,
+                    target,
+                    cell_hd: [14.0, 10.0],
+                    flags: 0,
+                },
+                ClientOutcomeEvent::Contact {
+                    guid: 9402,
+                    target,
+                    cell_hd: [22.0, 10.0],
+                    flags: FLAG_LANDED,
+                },
+                ClientOutcomeEvent::Contact {
+                    guid: 9402,
+                    target,
+                    cell_hd: [30.0, 10.0],
+                    flags: FLAG_EXPLODE,
+                },
+            ],
+        );
+        tick_unseen(500.2);
+        assert!(end.age().is_infinite(), "silent miss on piercing missile must not stop flight");
+        let after_miss: Vec<_> = take_unit_hits().into_iter().filter(|e| e.missile == "outcome_pierce_tohit").collect();
+        assert!(after_miss.is_empty(), "silent miss must not emit UnitHitEvent: {after_miss:?}");
+
+        tick_unseen(500.6);
+        assert!(end.age().is_infinite(), "piercing contacts without FLAG_STOPPED must keep flying");
+        let hits: Vec<_> = take_unit_hits().into_iter().filter(|e| e.missile == "outcome_pierce_tohit").collect();
+        assert_eq!(hits.len(), 2, "both FLAG_LANDED and FLAG_EXPLODE contacts on the same target must dispatch: {hits:?}");
+        assert!(hits.iter().all(|e| e.strike.unit == target.id && !e.strike.removed));
     }
 }
 

@@ -526,12 +526,12 @@ impl GenericCast {
         generic::held_beam(&self.plan)
     }
 
-    /// Whether a monster contact ends `missile` (`CollideKill == 1 || ToHit == 1 || pSrvHitFunc ∈ {1, 13}`).
+    /// Whether a monster contact ends `missile` (`CollideKill == 1 || pSrvHitFunc ∈ {1, 13}`).
     pub(crate) fn stops_at_monsters(&self, missile: &str) -> bool {
         self.plan.strikes.get(&missile.to_ascii_lowercase()).is_some_and(|spec| spec.removes_on_hit)
     }
 
-    /// Whether `missile` tests monster contacts (stops at monsters or pierces with contact effects).
+    /// Whether `missile` tests monster contacts (stops at monsters, rolls `ToHit`, or pierces with contact effects).
     pub(crate) fn tracks_monsters(&self, missile: &str) -> bool {
         self.plan.strikes.contains_key(&missile.to_ascii_lowercase())
     }

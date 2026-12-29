@@ -701,10 +701,9 @@ fn missile_names(base: &MissilePlan, client_only: bool, layers: &[Bound]) -> Vec
 fn strikes(cx: &Ctx, names: &[String]) -> BTreeMap<String, StrikeSpec> {
     let collides = |row: &Row| matches!(int(row, "CollideType"), Some(1 | 2 | 3 | 5 | 8));
     let removes = |row: &Row| {
-        int(row, "CollideKill") == Some(1)
-            || int(row, "ToHit") == Some(1)
-            || matches!(int(row, "pSrvHitFunc"), Some(1 | 13))
+        int(row, "CollideKill") == Some(1) || matches!(int(row, "pSrvHitFunc"), Some(1 | 13))
     };
+    let tracks_to_hit = |row: &Row| int(row, "ToHit") == Some(1);
     let has_contact_fx = |row: &Row| {
         names_missile(row, "ExplosionMissile")
             || int(row, "pCltHitFunc").is_some_and(|f| f > 0)
@@ -716,7 +715,7 @@ fn strikes(cx: &Ctx, names: &[String]) -> BTreeMap<String, StrikeSpec> {
         .filter_map(|name| {
             let row = cx.tables.missile(name).ok().filter(|row| collides(row))?;
             let removes_on_hit = removes(row);
-            if !removes_on_hit && !has_contact_fx(row) {
+            if !removes_on_hit && !tracks_to_hit(row) && !has_contact_fx(row) {
                 return None;
             }
             // AlwaysExplode rows already emit their ExplosionMissile via ALWAYS_EXPLODE_HIT on contact and range end.
@@ -1056,7 +1055,11 @@ mod tests {
         let tables = Tables::read(&read).unwrap();
         let cx = Ctx { read: &read, tables: &tables, skill: tables.skill(951).unwrap(), id: 951, name: "gen", lvl: 1 };
         let names = ["killer", "server_hit", "to_hit_only", "stays", "walls_only"].map(String::from);
-        assert_eq!(strikes(&cx, &names).into_keys().collect::<Vec<_>>(), ["killer", "server_hit", "to_hit_only"]);
+        let found = strikes(&cx, &names);
+        assert_eq!(found.keys().map(String::as_str).collect::<Vec<_>>(), ["killer", "server_hit", "to_hit_only"]);
+        assert!(found["killer"].removes_on_hit);
+        assert!(found["server_hit"].removes_on_hit);
+        assert!(!found["to_hit_only"].removes_on_hit, "CollideKill=0 ToHit=1 pierces rather than stopping");
     }
 
     #[test]
