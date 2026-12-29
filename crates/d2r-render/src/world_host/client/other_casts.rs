@@ -231,16 +231,17 @@ fn dispatch_with(
     root: &std::path::Path,
     skill: u32,
     level: u32,
-    presenter: Presenter,
-    resolve: impl FnOnce(u32, u32) -> Option<GenericCast>,
+    resolve: impl FnOnce(u32, u32) -> (Presenter, Option<GenericCast>),
     input: impl FnOnce() -> CastInput,
 ) -> Handled {
+    let level = level.max(1);
+    let (presenter, cast) = resolve(skill, level);
     match presenter {
         Presenter::Retail => Handled::Retail,
         Presenter::NoMissile => Handled::Shown(None),
-        Presenter::Withheld(_) => Handled::Withheld(castapi::withheld_line(skill)),
+        Presenter::Withheld(reason) => Handled::Withheld(castapi::withhold_once(skill, &reason)),
         Presenter::Generic => {
-            let Some(cast) = resolve(skill, level.max(1)) else { return Handled::Withheld(castapi::withheld_line(skill)) };
+            let Some(cast) = cast else { return Handled::Withheld(castapi::withhold_once(skill, &format!("skill {skill}: missing generic cast at level {level}"))) };
             let input = input();
             match start_generic(streamer, root, &cast, &input) {
                 Ok(started) => {
@@ -255,7 +256,7 @@ fn dispatch_with(
 
 /// Dispatches `skill` at `level` (clamped to at least 1): retail presenter, generic presenter, or WITHHELD.
 pub fn dispatch_at(streamer: &mut ParticleStreamer, root: &std::path::Path, skill: u32, level: u32, input: impl FnOnce() -> CastInput) -> Handled {
-    dispatch_with(streamer, root, skill, level, castapi::presenter(skill), castapi::generic_cast_at, input)
+    dispatch_with(streamer, root, skill, level, castapi::resolved_generic_at, input)
 }
 
 /// Dispatches `skill` at level 1: retail presenter, generic presenter, or WITHHELD.
@@ -823,12 +824,11 @@ mod tests {
                 root,
                 906,
                 requested,
-                Presenter::Generic,
                 |skill, lvl| {
                     seen_levels.push((skill, lvl));
                     let cast = GenericCast::resolve_at(&read, skill, lvl).unwrap();
                     seen_ranges.push(cast.pack_plan().range_frames);
-                    Some(cast)
+                    (Presenter::Generic, Some(cast))
                 },
                 || cast_input([0.0; 3], [0.0, 0.0, 20.0], "", 0.0, 0.32),
             );
@@ -837,5 +837,17 @@ mod tests {
         assert_eq!(seen_levels, vec![(906, 1), (906, 1), (906, 20)]);
         assert_eq!(seen_ranges, vec![7.0, 7.0, 45.0]);
         assert_eq!(modelmissile::drain_queued(), 3);
+
+        // Withheld at requested level emits its level-specific WITHHELD line directly without gating on level 1.
+        castapi::reset_withheld();
+        let withheld = dispatch_with(
+            &mut streamer,
+            root,
+            90_403,
+            20,
+            |skill, lvl| (Presenter::Withheld(format!("skill {skill} level {lvl}: count overflow")), None),
+            || cast_input([0.0; 3], [0.0, 0.0, 20.0], "", 0.0, 0.32),
+        );
+        assert!(matches!(withheld, Handled::Withheld(Some(ref s)) if s.contains("level 20")), "{withheld:?}");
     }
 }

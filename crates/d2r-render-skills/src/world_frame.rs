@@ -1453,6 +1453,13 @@ pub fn local_skill_level(skill: u32) -> Option<u8> {
     LOCAL_SKILL_LEVELS.lock().ok().and_then(|levels| levels.get(&skill).copied())
 }
 
+/// Clears all noted local skill levels (called on world open/leave).
+pub fn clear_local_skill_levels() {
+    if let Ok(mut levels) = LOCAL_SKILL_LEVELS.lock() {
+        levels.clear();
+    }
+}
+
 /// Record the typed unit target `(unit_type, unit_id)` of a local Enchant (52) cast (`None` = self/ground).
 pub fn note_enchant_target(target: Option<(u8, u32)>) {
     #[cfg(feature = "map-particles")]

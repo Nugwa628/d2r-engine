@@ -645,6 +645,7 @@ impl WorldScene {
         crate::map_particles::castapi::druid_state::set_server(server_druid);
         crate::map_particles::castapi::set_collision(None);
         crate::map_particles::castapi::reset_withheld();
+        crate::world_frame::clear_local_skill_levels();
         if let Some(class) = confirmed_class { cast::ahead(&o.root, class); }
         let mut acquired = app.map(|a|a.retirement_device());
         let mut world = Self::open_inner(o, &mut acquired, app).map_err(|error| {
@@ -1278,6 +1279,7 @@ fn release_world_caches() -> Result<(), String> {
     crate::map_particles::cast::reset_druid();
     crate::map_particles::castapi::set_collision(None);
     crate::map_particles::castapi::reset_withheld();
+    crate::world_frame::clear_local_skill_levels();
     let _ = d2r_map::generation::window_producer::release_idle_caches();
     WorldScene::release_cold_caches();
     hair
@@ -1411,32 +1413,13 @@ fn generic_event_level(skill: u32, caster: Option<(u32, [f32; 2])>) -> u32 {
     }
 }
 
-fn resolve_generic_event(skill: u32, level: u32, param: u32) -> Result<Option<crate::map_particles::castapi::GenericCast>, String> {
-    use crate::map_particles::castapi::{self, GenericCast};
-    let level = level.max(1);
-    if level <= 1 {
-        return castapi::event_cast(skill, param);
-    }
-    type EventCache = std::collections::BTreeMap<(u32, u32, u32), Result<Option<GenericCast>, String>>;
-    static EVENTS_AT: std::sync::Mutex<EventCache> = std::sync::Mutex::new(std::collections::BTreeMap::new());
-    if let Some(found) = EVENTS_AT.lock().ok().and_then(|g| g.get(&(skill, level, param)).cloned()) {
-        return found;
-    }
-    let game = d2r_assets::gamefiles::active().ok_or_else(|| format!("skill {skill}: no game files are active"))?;
-    let found = GenericCast::resolve_event_at(&|rel: &str| game.read(rel).map_err(|e| format!("{rel}: {e}")), skill, level, param);
-    if let Ok(mut g) = EVENTS_AT.lock() {
-        g.insert((skill, level, param), found.clone());
-    }
-    found
-}
-
 impl WorldScene {
     /// A server skill event of a repurposed or mod-added skill: what its row's program functions draw.
     fn generic_skill_event(&mut self, event: crate::world_frame::SkillEvent) -> Option<String> {
         use crate::map_particles::castapi;
         let withhold = |e: &str| castapi::withhold_once(event.skill, &format!("server event {} of skill {}: {e}", event.param, event.skill));
         let level = generic_event_level(event.skill, event.caster);
-        let cast = match resolve_generic_event(event.skill, level, event.param.into()) {
+        let cast = match castapi::event_cast_at(event.skill, level, event.param.into()) {
             Ok(cast) => cast?,
             Err(e) => return withhold(&e),
         };

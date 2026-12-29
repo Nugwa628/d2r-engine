@@ -687,7 +687,17 @@ fn resolved_at(skill: u32, level: u32) -> (Presenter, Option<GenericCast>) {
 
 /// Which presenter draws `skill` now (the live path of the casts and of [`castable`]).
 pub fn presenter(skill: u32) -> Presenter {
-    resolved_at(skill, GENERIC_LEVEL).0
+    presenter_at(skill, GENERIC_LEVEL)
+}
+
+/// Which presenter draws `skill` resolved at `level` (clamped to at least 1).
+pub fn presenter_at(skill: u32, level: u32) -> Presenter {
+    resolved_at(skill, level).0
+}
+
+/// Presenter and resolved generic cast for `skill` at `level` (clamped to at least 1), resolved once.
+pub fn resolved_generic_at(skill: u32, level: u32) -> (Presenter, Option<GenericCast>) {
+    resolved_at(skill, level)
 }
 
 /// The generic presenter of `skill`: `Some` exactly when [`presenter`] is [`Presenter::Generic`].
@@ -701,19 +711,30 @@ pub fn generic_cast_at(skill: u32, level: u32) -> Option<GenericCast> {
 }
 
 type EventResult = std::result::Result<Option<GenericCast>, String>;
-static EVENTS: Mutex<BTreeMap<(u32, u32), EventResult>> = Mutex::new(BTreeMap::new());
+static EVENTS: Mutex<BTreeMap<(u32, u32, u32), EventResult>> = Mutex::new(BTreeMap::new());
 
-/// [`GenericCast::resolve_event`] of the active game, resolved once per skill id and event and process.
-pub fn event_cast(skill: u32, param: u32) -> EventResult {
-    if let Some(found) = EVENTS.lock().ok().and_then(|g| g.get(&(skill, param)).cloned()) {
+/// [`GenericCast::resolve_event_at`] of the active game, resolved once per `(skill, level, param)` and process.
+pub fn event_cast_at(skill: u32, level: u32, param: u32) -> EventResult {
+    let level = level.max(1);
+    if let Some(found) = EVENTS.lock().ok().and_then(|g| g.get(&(skill, level, param)).cloned()) {
         return found;
     }
     let game = d2r_assets::gamefiles::active().ok_or_else(|| format!("skill {skill}: no game files are active"))?;
-    let found = GenericCast::resolve_event(&|rel: &str| read_cached_in(&GENERIC_ASSETS, rel, |p| game.read(p).map_err(|e| format!("{p}: {e}"))), skill, param);
+    let found = GenericCast::resolve_event_at(
+        &|rel: &str| read_cached_in(&GENERIC_ASSETS, rel, |p| game.read(p).map_err(|e| format!("{p}: {e}"))),
+        skill,
+        level,
+        param,
+    );
     if let Ok(mut g) = EVENTS.lock() {
-        g.insert((skill, param), found.clone());
+        g.insert((skill, level, param), found.clone());
     }
     found
+}
+
+/// [`GenericCast::resolve_event`] of the active game at level 1, resolved once per skill id and event and process.
+pub fn event_cast(skill: u32, param: u32) -> EventResult {
+    event_cast_at(skill, GENERIC_LEVEL, param)
 }
 
 /// Every program the casts and the server events of `skill` can place, as one plan; `None` when neither draws a missile.
@@ -765,7 +786,12 @@ fn withheld_text(reason: &str) -> String {
 
 /// The one console line of a withheld skill: `Some` the first time a cast of `skill` is withheld, `None` after (and for a skill a presenter draws).
 pub fn withheld_line(skill: u32) -> Option<String> {
-    match presenter(skill) {
+    withheld_line_at(skill, GENERIC_LEVEL)
+}
+
+/// [`withheld_line`] resolved at `level` (clamped to at least 1).
+pub fn withheld_line_at(skill: u32, level: u32) -> Option<String> {
+    match presenter_at(skill, level) {
         Presenter::Withheld(reason) => withhold_once(skill, &reason),
         _ => None,
     }
