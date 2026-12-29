@@ -208,6 +208,15 @@ pub fn worker_stats() -> (u64, u64, u64) {
 pub fn pause_worker() {
     ON_WORKER.with(|w| w.set(false));
 }
+/// Discards any uncommitted particle-worker staging belt and copy encoder after an aborted frame.
+pub fn discard_worker() {
+    ON_WORKER.with(|w| w.set(false));
+    if let Some(mut u) = WORKER.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        drop(u.encoder.take());
+        u.belt.finish();
+        drop(u);
+    }
+}
 /// cast-stability 1212: the copy encoder of the particle worker's writes since the last call (any thread; `None`
 /// without writes). Its chunks return to the belt once its command buffer is submitted.
 pub fn take_worker() -> Option<wgpu::CommandEncoder> {
@@ -304,8 +313,11 @@ pub fn command_prewarm_config() -> (usize, u32) {
 mod tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn release_is_idempotent_and_clears_worker_flag() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         ON_WORKER.with(|w| w.set(true));
         release();
         assert!(!ON_WORKER.with(|w| w.get()));
@@ -318,6 +330,47 @@ mod tests {
         uninstall();
         assert_eq!(stats(), (0, 0));
         assert_eq!(worker_stats(), (0, 0, 0));
+    }
+
+    #[test]
+    fn discard_worker_cleans_uncommitted_state_and_allows_fresh_frame() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        release();
+        ON_WORKER.with(|w| w.set(true));
+        discard_worker();
+        assert!(!ON_WORKER.with(|w| w.get()));
+        assert_eq!(worker_stats(), (0, 0, 0));
+        assert!(take_worker().is_none());
+
+        let device_and_queue = crate::block_on(async {
+            let mut noop = wgpu::InstanceDescriptor::new_without_display_handle();
+            noop.backends = wgpu::Backends::NOOP;
+            noop.backend_options.noop.enable = true;
+            let adapter = wgpu::Instance::new(noop).request_adapter(&Default::default()).await.ok()?;
+            adapter.request_device(&Default::default()).await.ok()
+        });
+        let Some((device, queue)) = device_and_queue else { return };
+        let target = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("discard_worker test target"),
+            size: 64,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        begin_worker(&device, 1024);
+        write(&queue, &target, 0, &[1, 2, 3, 4]);
+        assert_eq!(worker_stats(), (1, 4, 4));
+        discard_worker();
+        assert!(!ON_WORKER.with(|w| w.get()));
+        assert_eq!(worker_stats(), (0, 0, 0));
+        assert!(take_worker().is_none());
+
+        begin_worker(&device, 1024);
+        write(&queue, &target, 0, &[5, 6, 7, 8]);
+        pause_worker();
+        assert_eq!(worker_stats(), (1, 4, 4));
+        assert!(take_worker().is_some());
+        release();
     }
 
     #[test]

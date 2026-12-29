@@ -166,7 +166,8 @@ fn check_gpu_records(host: &mut FrontendScene) -> Result<(), String> {
     let stage = &host.stages[host.active];
     let camera = stage.camera.frame(stage.t, stage.near, host.started.elapsed().as_secs_f32());
     let scene = &mut host.scene;
-    let streamer = &mut scene.p_streamer;
+    let _ = scene.join_particles();
+    let streamer = &mut *scene.p_streamer;
     let mut errors = Vec::new();
     for live in &host.hero_fx.warlock.live {
         let cast = streamer.casts.iter_mut().find(|c| c.serial() == live.serial).ok_or("missing cast")?;

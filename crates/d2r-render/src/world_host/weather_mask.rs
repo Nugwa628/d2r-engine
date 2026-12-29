@@ -141,14 +141,11 @@ fn is_weather_instance(serial: u64, key: &str) -> bool {
     serial >= RAIN_SERIAL_BASE && (key == RAIN_PROGRAM || key == SNOW_PROGRAM)
 }
 
-/// Applies smooth indoor-roof intensity attenuation to any active weather instance in `p_streamer`
-/// right after `mp::rain::frame_hook_at` and before `p_streamer.select`.
-/// Returns `true` when weather draws should be suppressed for this frame.
-pub fn before_select(p_streamer: &mut ParticleStreamer, env: &MapEnvironment, now: f64) -> bool {
+/// Applies indoor-roof weather attenuation using a pre-sampled `MapEnvironment::indoor_roof_fade()`.
+pub(crate) fn before_select_with(p_streamer: &mut ParticleStreamer, indoor_roof_fade: f32, now: f64) -> bool {
     if !on() {
         return false;
     }
-    let indoor = env.indoor_roof_fade();
     let Ok(mut st) = STATE.lock() else { return false };
     let active_serial = p_streamer
         .instances
@@ -157,19 +154,29 @@ pub fn before_select(p_streamer: &mut ParticleStreamer, env: &MapEnvironment, no
         .map(|(&serial, _)| serial);
     let Some(serial) = active_serial else {
         st.tracked_serial = None;
-        st.step_visibility(indoor, now);
+        st.step_visibility(indoor_roof_fade, now);
         return st.should_suppress_draws();
     };
     if let Some(sim) = p_streamer.native.as_mut().and_then(|n| n.sims.get_mut(&serial)) {
         let current = sim.inst.host_float(INTENSITY_ATTR).unwrap_or(0.0);
-        let effective = st.resolve_intensity(serial, current, indoor, now);
+        let effective = st.resolve_intensity(serial, current, indoor_roof_fade, now);
         if (effective - current).abs() > 1e-6 {
             let _ = sim.inst.set_host_float(INTENSITY_ATTR, effective);
         }
     } else {
-        st.step_visibility(indoor, now);
+        st.step_visibility(indoor_roof_fade, now);
     }
     st.should_suppress_draws()
+}
+
+/// Applies smooth indoor-roof intensity attenuation to any active weather instance in `p_streamer`
+/// right after `mp::rain::frame_hook_at` and before `p_streamer.select`.
+/// Returns `true` when weather draws should be suppressed for this frame.
+pub fn before_select(p_streamer: &mut ParticleStreamer, env: &MapEnvironment, now: f64) -> bool {
+    if !on() {
+        return false;
+    }
+    before_select_with(p_streamer, env.indoor_roof_fade(), now)
 }
 
 /// Removes active sky-weather particle draws while the hero is fully inside an enclosed roof.

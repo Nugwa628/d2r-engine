@@ -413,10 +413,30 @@ fn terrain_base_lazy_on() -> bool {
 pub struct LazyTerrainBase {
     inner: Arc<LazyTerrainBaseInner>,
 }
+struct LazyAttempt {
+    result: Mutex<Option<std::result::Result<Arc<terrain_cache::BasePacket>, String>>>,
+    done: std::sync::Condvar,
+}
+impl LazyAttempt {
+    fn new() -> Self {
+        Self { result: Mutex::new(None), done: std::sync::Condvar::new() }
+    }
+    fn finish(&self, outcome: std::result::Result<Arc<terrain_cache::BasePacket>, String>) {
+        let mut g = self.result.lock().unwrap_or_else(|p| p.into_inner());
+        *g = Some(outcome);
+        self.done.notify_all();
+    }
+    fn wait(&self) -> std::result::Result<Arc<terrain_cache::BasePacket>, String> {
+        let mut g = self.result.lock().unwrap_or_else(|p| p.into_inner());
+        while g.is_none() {
+            g = self.done.wait(g).unwrap_or_else(|p| p.into_inner());
+        }
+        g.as_ref().unwrap().clone()
+    }
+}
 struct LazyTerrainBaseState {
-    packet: Option<std::result::Result<Arc<terrain_cache::BasePacket>, String>>,
-    /// Preserves a fallback `unique-base:` identity across `release_idle()` reloads so
-    /// re-produced windows keep identical packet names even without a stable source key.
+    packet: Option<Arc<terrain_cache::BasePacket>>,
+    in_flight: Option<Arc<LazyAttempt>>,
     fallback_identity: Option<Arc<str>>,
 }
 struct LazyTerrainBaseInner {
@@ -428,34 +448,89 @@ impl LazyTerrainBase {
         Self {
             inner: Arc::new(LazyTerrainBaseInner {
                 repo: repo.to_path_buf(),
-                state: Mutex::new(LazyTerrainBaseState { packet: None, fallback_identity: None }),
+                state: Mutex::new(LazyTerrainBaseState { packet: None, in_flight: None, fallback_identity: None }),
             }),
         }
     }
-    pub(crate) fn get(&self) -> Result<Arc<terrain_cache::BasePacket>> {
+    pub fn get(&self) -> Result<Arc<terrain_cache::BasePacket>> {
         self.get_with(|| terrain_base_packet(&self.inner.repo, d2r_assets::gamefiles::active()))
     }
+    pub fn insert_prewarmed(&self, base: Arc<terrain_cache::BasePacket>) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.packet.is_some() {
+            return;
+        }
+        if base.identity().starts_with(terrain_cache::UNIQUE_BASE) && state.fallback_identity.is_none() {
+            state.fallback_identity = Some(Arc::from(base.identity()));
+        }
+        state.packet = Some(base);
+    }
     fn get_with(&self, load: impl FnOnce() -> Result<(Arc<[u8]>, Arc<str>)>) -> Result<Arc<terrain_cache::BasePacket>> {
-        let fallback = {
-            let state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(res) = state.packet.as_ref() {
-                return res.clone().map_err(ProducerError::Failed);
+        enum Action {
+            Hit(Arc<terrain_cache::BasePacket>),
+            Wait(Arc<LazyAttempt>),
+            Load(Arc<LazyAttempt>, Option<Arc<str>>),
+        }
+        let action = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(base) = state.packet.as_ref() {
+                Action::Hit(base.clone())
+            } else if let Some(attempt) = state.in_flight.as_ref() {
+                Action::Wait(attempt.clone())
+            } else {
+                let attempt = Arc::new(LazyAttempt::new());
+                state.in_flight = Some(attempt.clone());
+                Action::Load(attempt, state.fallback_identity.clone())
             }
-            state.fallback_identity.clone()
         };
+        let (attempt, fallback) = match action {
+            Action::Hit(base) => return Ok(base),
+            Action::Wait(attempt) => return attempt.wait().map_err(ProducerError::Failed),
+            Action::Load(attempt, fallback) => (attempt, fallback),
+        };
+        struct InFlightGuard<'a> {
+            inner: &'a LazyTerrainBaseInner,
+            attempt: &'a Arc<LazyAttempt>,
+            completed: bool,
+        }
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                if !self.completed {
+                    {
+                        let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+                        if state.in_flight.as_ref().is_some_and(|a| Arc::ptr_eq(a, self.attempt)) {
+                            state.in_flight = None;
+                        }
+                    }
+                    self.attempt.finish(Err("terrain base load panicked".to_owned()));
+                }
+            }
+        }
+        let mut guard = InFlightGuard { inner: &self.inner, attempt: &attempt, completed: false };
         let built = (|| {
             let (bytes, identity) = load().map_err(|e| e.to_string())?;
             let resolved = if identity.is_empty() { fallback.unwrap_or(identity) } else { identity };
             terrain_cache::BasePacket::parse_named(bytes, resolved).map(Arc::new).map_err(|e| e.to_string())
         })();
-        let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-        let res = state.packet.get_or_insert(built).clone();
-        if let Ok(ref base) = res {
-            if base.identity().starts_with(terrain_cache::UNIQUE_BASE) && state.fallback_identity.is_none() {
-                state.fallback_identity = Some(Arc::from(base.identity()));
+        let outcome = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.in_flight.as_ref().is_some_and(|a| Arc::ptr_eq(a, &attempt)) {
+                state.in_flight = None;
             }
-        }
-        res.map_err(ProducerError::Failed)
+            match built {
+                Ok(base) => {
+                    let cached = state.packet.get_or_insert(base).clone();
+                    if cached.identity().starts_with(terrain_cache::UNIQUE_BASE) && state.fallback_identity.is_none() {
+                        state.fallback_identity = Some(Arc::from(cached.identity()));
+                    }
+                    Ok(cached)
+                }
+                Err(e) => Err(e),
+            }
+        };
+        attempt.finish(outcome.clone());
+        guard.completed = true;
+        outcome.map_err(ProducerError::Failed)
     }
     pub(crate) fn release_idle(&self) -> usize {
         self.inner
@@ -464,7 +539,6 @@ impl LazyTerrainBase {
             .unwrap_or_else(|p| p.into_inner())
             .packet
             .take()
-            .and_then(|r| r.ok())
             .map_or(0, |b| b.byte_len())
     }
 }
@@ -520,16 +594,23 @@ fn pipeline17_table_cache() -> &'static Mutex<std::collections::HashMap<(std::pa
 /// and direct grass template tails) once window production has settled or on world close.
 /// All released tables reload lazily on demand if another window is produced later.
 pub fn release_idle_caches() -> usize {
+    release_idle_caches_except(None)
+}
+
+pub fn release_idle_caches_except(keep_biome: Option<&str>) -> usize {
     let tables: Vec<SharedPipeline17Tables> = pipeline17_table_cache()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .values()
         .cloned()
         .collect();
-    let mut freed = crate::terrain_packet::release_direct_packet_cache();
+    let keep_act1 = keep_biome.is_some_and(|b| b == crate::terrain_packet::ACT1_OUTDOORS);
+    let mut freed = crate::terrain_packet::release_direct_packet_cache_except(keep_biome);
     for t in &tables {
-        freed += t.terrain_base.release_idle();
-        freed += t.terrain_bases.release_idle();
+        if !keep_act1 {
+            freed += t.terrain_base.release_idle();
+        }
+        freed += t.terrain_bases.release_idle_except(keep_biome);
         freed += t.masks.release_idle();
         freed += t.window_grass.release_idle();
     }
@@ -885,9 +966,17 @@ pub struct WindowEngine {
 
 type PieceFrame = Option<[i64; 2]>;
 
+pub struct PrewarmedPlan {
+    pub piece0: Arc<PieceData>,
+    pub stamps: Arc<StampSet>,
+    pub hood0: Option<Arc<Neighbourhood>>,
+}
+
 struct EngineCache {
     pieces: SingleFlight<(PieceFrame, i64), PieceData>,
     hoods: SingleFlight<(PieceFrame, i64, u16), Neighbourhood>,
+    prewarmed_piece0: Option<Arc<PieceData>>,
+    prewarmed_hood0: Option<Arc<Neighbourhood>>,
     sources: Mutex<Vec<Box<dyn AssetSource + Send>>>,
     /// Definition expansions shared by every piece assembly of this engine (928; immutable
     /// original data, the same result one reader reused across pieces gives).
@@ -1027,6 +1116,8 @@ impl WindowEngine {
             cache: Arc::new(EngineCache {
                 pieces: SingleFlight::new(cfg.max_pieces.max(3)),
                 hoods: SingleFlight::new(cfg.max_neighbourhoods),
+                prewarmed_piece0: None,
+                prewarmed_hood0: None,
                 sources: Mutex::new(Vec::new()),
                 expansions,
                 variation: std::sync::OnceLock::new(),
@@ -1034,6 +1125,37 @@ impl WindowEngine {
                 plan_piece_hit: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    pub fn with_prewarmed_plan(
+        inputs: ProducerInputs,
+        cfg: EngineConfig,
+        expansions: ExpansionCache,
+        piece0: Arc<PieceData>,
+        hood0: Option<Arc<Neighbourhood>>,
+        stamp_set: Option<Arc<StampSet>>,
+    ) -> Self {
+        if let Some(stamps) = stamp_set.or_else(|| hood0.as_ref().map(|h| h.stamps.clone())) {
+            let _ = piece0.plan_stamps.set(Ok(stamps));
+        }
+        let engine = Self {
+            inputs,
+            cache: Arc::new(EngineCache {
+                pieces: SingleFlight::new(cfg.max_pieces.max(3)),
+                hoods: SingleFlight::new(cfg.max_neighbourhoods),
+                prewarmed_piece0: Some(piece0.clone()),
+                prewarmed_hood0: hood0,
+                sources: Mutex::new(Vec::new()),
+                expansions,
+                variation: std::sync::OnceLock::new(),
+                special: std::sync::OnceLock::new(),
+                plan_piece_hit: std::sync::OnceLock::new(),
+            }),
+        };
+        if let Some(k) = engine.plan_piece_key(0) {
+            Self::plan_piece_insert(k, piece0);
+        }
+        engine
     }
 
     /// An immutable projection with the same cache and original input budget.
@@ -1061,6 +1183,12 @@ impl WindowEngine {
     pub fn residency(&self) -> (Vec<i64>, Vec<i64>, u64, u64) {
         let mut p: Vec<_> = self.cache.pieces.resident().into_iter().map(|(_, piece)| piece).collect();
         let mut h: Vec<_> = self.cache.hoods.resident().into_iter().map(|(_, piece, _)| piece).collect();
+        if self.cache.prewarmed_piece0.is_some() && !p.contains(&0) {
+            p.push(0);
+        }
+        if self.cache.prewarmed_hood0.is_some() && !h.contains(&0) {
+            h.push(0);
+        }
         p.sort_unstable();
         h.sort_unstable();
         (p, h, self.cache.pieces.evicted(), self.cache.hoods.evicted())
@@ -1098,8 +1226,8 @@ impl WindowEngine {
         if todo.len() < 4 { Vec::new() } else { todo }
     }
     /// Expands `todo` on this thread and up to `threads - 1` more.
-    fn preexpand_run(&self, todo: &[String]) {
-        if todo.is_empty() {
+    fn preexpand_run_cancellable(&self, todo: &[String], cancel: Option<&std::sync::atomic::AtomicBool>) {
+        if todo.is_empty() || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
             return;
         }
         let t = Instant::now();
@@ -1109,6 +1237,9 @@ impl WindowEngine {
             let _ = self.with_source(|src| {
                 let mut draws = self.cache.variation.get_or_init(|| variation_factory(self.inputs.source.clone())).as_ref().map(|f| f());
                 while let Some(name) = todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                        break;
+                    }
                     super::assembly::expand_into(name, &self.inputs.assembly.catalog, src, &self.cache.expansions, draws.as_deref_mut());
                 }
                 Ok(())
@@ -1137,29 +1268,46 @@ impl WindowEngine {
 
     /// Generated + assembled piece `i` with its floors (cached, single flight).
     pub fn piece(&self, i: i64) -> Result<Arc<PieceData>> {
+        if i == 0 && self.piece_frame().is_none() {
+            if let Some(hit) = &self.cache.prewarmed_piece0 {
+                return Ok(hit.clone());
+            }
+        }
+        if let Some(hit) = self.cache.pieces.get_built((self.piece_frame(), i)) {
+            return Ok(hit);
+        }
         self.with_source(|src| self.piece_with(i, src))
     }
     /// The piece record of piece `i` with the stone preset floor variant picks in its layout: the input of both the
     /// assembly ([`Self::piece`]) and the collision gate ([`Self::piece_gate`]). `log`: print the picks line.
     fn annotated_record(&self, i: i64, src: &mut dyn AssetSource, log: bool) -> std::result::Result<PieceRecord, String> {
+        self.annotated_record_cancellable(i, src, log, log, None)?
+            .ok_or_else(|| "piece record build cancelled".to_owned())
+    }
+    fn annotated_record_cancellable(
+        &self,
+        i: i64,
+        src: &mut dyn AssetSource,
+        log: bool,
+        preexpand: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> std::result::Result<Option<PieceRecord>, String> {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Ok(None);
+        }
         let inputs = &self.inputs;
         let mut record = match &inputs.pieces {
             PieceProvider::Corridor => select_piece(&inputs.layout, &inputs.world, i)?,
             PieceProvider::Plan(p) => p.record(i)?,
             PieceProvider::Hybrid(p) => p.piece_record(i)?,
         };
-        // The piece build (`log`) expands the layout's preset definitions on worker threads
-        // while this thread annotates the layout; the scope ends when both are done. The tile definitions are read
-        // from the layout before the annotation; a definition the annotation adds is expanded by the assembly.
-        let todo = if log { self.preexpand_todo(&record.layout) } else { Vec::new() };
+        let todo = if preexpand { self.preexpand_todo(&record.layout) } else { Vec::new() };
         std::thread::scope(|scope| -> std::result::Result<(), String> {
             if !todo.is_empty() {
                 let todo = &todo;
-                let _ = std::thread::Builder::new().name("definitions".into()).spawn_scoped(scope, move || self.preexpand_run(todo));
+                let _ = std::thread::Builder::new().name("definitions".into()).spawn_scoped(scope, move || self.preexpand_run_cancellable(todo, cancel));
             }
-            // Preset floor variant picks into the layout before the assembly and the
-            // collision gate read it, so both take the same pick (D2R_SPECIAL_TILES=0: none).
-            if super::special_tiles::enabled() {
+            if super::special_tiles::enabled() && !cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
                 let tables = self
                     .cache
                     .special
@@ -1177,7 +1325,6 @@ impl WindowEngine {
                     &make_src,
                     super::special_tiles::BorderPolicy::default(),
                 );
-                // The reader's parsed files are freed off this thread (0.06 s of the start piece in profiling).
                 if let Err(e) = std::thread::Builder::new().name("pick reader drop".into()).spawn(move || drop(pr)) {
                     eprintln!("906 pick reader drop: no thread ({e}); freed by the spawn error");
                 }
@@ -1191,7 +1338,10 @@ impl WindowEngine {
             }
             Ok(())
         })?;
-        Ok(record)
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Ok(None);
+        }
+        Ok(Some(record))
     }
 
 }
@@ -1232,6 +1382,16 @@ impl WindowEngine {
             None
         }
     }
+    fn plan_piece_insert(k: PlanPieceKey, piece: Arc<PieceData>) {
+        let mut lru = plan_piece_cache().lock().unwrap_or_else(|p| p.into_inner());
+        lru.retain(|(ek, _)| ek != &k);
+        lru.insert(0, (k, piece));
+        lru.truncate(4);
+    }
+    fn plan_piece_peek(k: &PlanPieceKey) -> Option<Arc<PieceData>> {
+        let lru = plan_piece_cache().lock().unwrap_or_else(|p| p.into_inner());
+        lru.iter().find(|(ek, _)| ek == k).map(|(_, p)| p.clone())
+    }
     fn plan_piece_get(k: &PlanPieceKey) -> Option<Arc<PieceData>> {
         let mut lru = plan_piece_cache().lock().unwrap_or_else(|p| p.into_inner());
         let pos = lru.iter().position(|(ek, _)| ek == k)?;
@@ -1251,8 +1411,184 @@ impl WindowEngine {
             Some(hit)
         }).clone()
     }
-    fn piece_with(&self, i: i64, src: &mut dyn AssetSource) -> Result<Arc<PieceData>> {
+    fn build_piece_data(
+        &self,
+        i: i64,
+        src: &mut dyn AssetSource,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        run_coincident: bool,
+    ) -> std::result::Result<Option<PieceData>, String> {
+        let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+        if cancelled() {
+            return Ok(None);
+        }
         let inputs = &self.inputs;
+        let Some(mut record) = self.annotated_record_cancellable(i, &mut *src, run_coincident, true, cancel)? else {
+            return Ok(None);
+        };
+        if cancelled() {
+            return Ok(None);
+        }
+        let hybrid = matches!(inputs.pieces, PieceProvider::Hybrid(_));
+        let cell = hybrid.then(|| super::hybrid::Cell::from_engine_index(i));
+        let assemble = |record: &PieceRecord, src: &mut dyn AssetSource| -> std::result::Result<Option<(Arc<super::assembly::AssembledPiece>, Duration)>, String> {
+            if cancelled() {
+                return Ok(None);
+            }
+            let mut reader = DefinitionReader::with_cache(&mut *src, self.cache.expansions.clone());
+            if let Some(f) = self.cache.variation.get_or_init(|| variation_factory(inputs.source.clone())) {
+                reader.set_variation_draw_source(f());
+            }
+            let source = super::assembly::AssemblyInputs { catalog: &inputs.assembly.catalog, presets: &inputs.assembly.presets };
+            let started = Instant::now();
+            let layout = match cell {
+                Some(cell) => super::hybrid::translated_layout(&record.layout, cell)?,
+                None => super::assembly::join_piece(&record.layout, record.index),
+            };
+            self.preexpand_run_cancellable(&self.preexpand_todo(&layout), cancel);
+            if cancelled() {
+                return Ok(None);
+            }
+            let doc = super::assembly::assemble_typed(&layout, ORIGIN_TILE, &source, &mut reader).map_err(|e| e.to_string())?;
+            let time = started.elapsed();
+            let doc = Arc::new(doc);
+            if run_coincident && !hybrid {
+                let count = move |doc: &AssembledPiece| {
+                    let c = coincident_placements(doc, COINCIDENT_TOLERANCE);
+                    eprintln!(
+                        "906 COINCIDENT placements piece {i}: {} pairs (slot+slot {}, slot+fixed {}, fixed+fixed {}) of {} placements",
+                        c["pairs"], c["slotSlot"], c["slotFixed"], c["fixedFixed"], c["placements"]
+                    );
+                    if let Ok(mut m) = COINCIDENT.lock() {
+                        m.insert(i, c);
+                    }
+                };
+                let beside = !std::env::var("D2R_COINCIDENT_BESIDE").is_ok_and(|v| v.trim() == "0");
+                let job = doc.clone();
+                if !beside || std::thread::Builder::new().name("coincident placements".into()).spawn(move || count(&job)).is_err() {
+                    count(&doc);
+                }
+            }
+            Ok(Some((doc, time)))
+        };
+        let floors_of = |layout: &serde_json::Value| {
+            if cancelled() {
+                return Ok(None);
+            }
+            let t = Instant::now();
+            let make_src = || (inputs.source)().map_err(|e| super::floors::FloorError(e.to_string()));
+            let f = super::floors::piece_floors_par(
+                layout,
+                if cell.is_some() { 0 } else { i },
+                ORIGIN_TILE,
+                &inputs.floors,
+                &make_src,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok::<_, String>(Some((f, t.elapsed())))
+        };
+        let (assembled, floored) = if piece_floors_parallel() {
+            std::thread::scope(|scope| {
+                let layout = &record.layout;
+                let job = std::thread::Builder::new().name("piece floors".into()).spawn_scoped(scope, || {
+                    floors_of(layout)
+                });
+                let assembled = assemble(&record, &mut *src);
+                let floored = match job {
+                    Ok(job) => job.join().unwrap_or_else(|_| Err("piece floors thread panicked".into())),
+                    Err(_) => floors_of(layout),
+                };
+                (assembled, floored)
+            })
+        } else {
+            let assembled = assemble(&record, &mut *src);
+            let floored = floors_of(&record.layout);
+            (assembled, floored)
+        };
+        let Some((doc, assembly_time)) = assembled? else {
+            return Ok(None);
+        };
+        let Some((f, floors_time)) = floored? else {
+            return Ok(None);
+        };
+        if cancelled() {
+            return Ok(None);
+        }
+        record.assembly = Some(doc);
+        record.assembly_time = assembly_time;
+        let mut floors = terrain_cache::floor_lookup(&f.combined);
+        let mut biomes = f.tile_biomes;
+        if let Some(cell) = cell {
+            let [dx, dz] = cell.tile_origin()?;
+            floors = floors.into_iter().map(|([x, z], value)| ([x + dx, z + dz], value)).collect();
+            biomes = biomes.into_iter().map(|([x, z], value)| ([x + dx, z + dz], value)).collect();
+        }
+        Ok(Some(PieceData {
+            plan_stamps: Default::default(),
+            floors,
+            floor_records: f.combined.len(),
+            floor_unresolved: f.unresolved.len(),
+            floors_time,
+            biomes,
+            record,
+        }))
+    }
+    pub fn prewarm_plan_cancellable(
+        &self,
+        build_hood: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<PrewarmedPlan>> {
+        if !matches!(&self.inputs.pieces, PieceProvider::Plan(_)) {
+            return Err(fail("prewarm_plan_cancellable requires PieceProvider::Plan"));
+        }
+        let cancelled = || cancel.load(std::sync::atomic::Ordering::Relaxed);
+        if cancelled() {
+            return Ok(None);
+        }
+        let piece0 = if let Some(hit) = &self.cache.prewarmed_piece0 {
+            hit.clone()
+        } else if let Some(hit) = self.cache.pieces.get_built((None, 0)) {
+            hit
+        } else if let Some(hit) = self.plan_piece_key(0).as_ref().and_then(Self::plan_piece_peek) {
+            hit
+        } else {
+            let Some(built) = self.with_source(|src| {
+                self.build_piece_data(0, src, Some(cancel), false).map_err(ProducerError::Failed)
+            })? else {
+                return Ok(None);
+            };
+            Arc::new(built)
+        };
+        if cancelled() {
+            return Ok(None);
+        }
+        let stamps = piece0.joined_stamps(self.inputs.anchor).map_err(fail)?;
+        if cancelled() {
+            return Ok(None);
+        }
+        let hood0 = if build_hood {
+            if let Some(hit) = &self.cache.prewarmed_hood0 {
+                Some(hit.clone())
+            } else {
+                let hood = self.with_source(|src| {
+                    self.build_neighbourhood(0, std::slice::from_ref(&piece0), src).map_err(ProducerError::Failed)
+                })?;
+                if cancelled() {
+                    return Ok(None);
+                }
+                Some(Arc::new(hood))
+            }
+        } else {
+            None
+        };
+        Ok(Some(PrewarmedPlan { piece0, stamps, hood0 }))
+    }
+    fn piece_with(&self, i: i64, src: &mut dyn AssetSource) -> Result<Arc<PieceData>> {
+        if i == 0 && self.piece_frame().is_none() {
+            if let Some(hit) = &self.cache.prewarmed_piece0 {
+                return Ok(hit.clone());
+            }
+        }
         if let Some(hit) = self.cache.pieces.get_built((self.piece_frame(), i)) {
             return Ok(hit);
         }
@@ -1264,109 +1600,12 @@ impl WindowEngine {
         }
         let built = self.cache.pieces
             .get_or_build((self.piece_frame(), i), || {
-                let mut record = self.annotated_record(i, &mut *src, true)?;
-                let hybrid = matches!(inputs.pieces, PieceProvider::Hybrid(_));
-                let cell = hybrid.then(|| super::hybrid::Cell::from_engine_index(i));
-                // The assembly of the record's layout (the record is not changed until both parts are done).
-                let assemble = |record: &PieceRecord, src: &mut dyn AssetSource| -> std::result::Result<(Arc<super::assembly::AssembledPiece>, Duration), String> {
-                    let mut reader = DefinitionReader::with_cache(&mut *src, self.cache.expansions.clone());
-                    if let Some(f) = self.cache.variation.get_or_init(|| variation_factory(inputs.source.clone())) {
-                        reader.set_variation_draw_source(f());
-                    }
-                    let source = super::assembly::AssemblyInputs { catalog: &inputs.assembly.catalog, presets: &inputs.assembly.presets };
-                    let started = Instant::now();
-                    let layout = match cell {
-                        Some(cell) => super::hybrid::translated_layout(&record.layout, cell)?,
-                        // `world::assemble_piece`: the joined piece
-                        None => super::assembly::join_piece(&record.layout, record.index),
-                    };
-                    // What the early expansion beside the annotation did not cover (usually nothing).
-                    self.preexpand_run(&self.preexpand_todo(&layout));
-                    let doc = super::assembly::assemble_typed(&layout, ORIGIN_TILE, &source, &mut reader).map_err(|e| e.to_string())?;
-                    let time = started.elapsed();
-                    let doc = Arc::new(doc);
-                    if !hybrid {
-                        // The coincident-placement count is a diagnostic (a log line and the COINCIDENT
-                        // record); it took 0.13 s of the start piece's build on the opening thread. It runs on its own
-                        // thread now. D2R_COINCIDENT_BESIDE=0: here, as before.
-                        let count = move |doc: &AssembledPiece| {
-                            let c = coincident_placements(doc, COINCIDENT_TOLERANCE);
-                            eprintln!(
-                                "906 COINCIDENT placements piece {i}: {} pairs (slot+slot {}, slot+fixed {}, fixed+fixed {}) of {} placements",
-                                c["pairs"], c["slotSlot"], c["slotFixed"], c["fixedFixed"], c["placements"]
-                            );
-                            if let Ok(mut m) = COINCIDENT.lock() {
-                                m.insert(i, c);
-                            }
-                        };
-                        let beside = !std::env::var("D2R_COINCIDENT_BESIDE").is_ok_and(|v| v.trim() == "0");
-                        let job = doc.clone();
-                        if !beside || std::thread::Builder::new().name("coincident placements".into()).spawn(move || count(&job)).is_err() {
-                            count(&doc);
-                        }
-                    }
-                    Ok((doc, time))
-                };
-                let floors_of = |layout: &serde_json::Value| {
-                    let t = Instant::now();
-                    let make_src = || (inputs.source)().map_err(|e| super::floors::FloorError(e.to_string()));
-                    let f = super::floors::piece_floors_par(
-                        layout,
-                        if cell.is_some() { 0 } else { i },
-                        ORIGIN_TILE,
-                        &inputs.floors,
-                        &make_src,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    Ok::<_, String>((f, t.elapsed()))
-                };
-                // The floors read only the record's layout, so they are built on a second thread (with
-                // its own asset source) beside the assembly. D2R_PIECE_FLOORS_PAR=0: after the assembly, as before.
-                let (assembled, floored) = if piece_floors_parallel() {
-                    std::thread::scope(|scope| {
-                        let layout = &record.layout;
-                        let job = std::thread::Builder::new().name("piece floors".into()).spawn_scoped(scope, || {
-                            floors_of(layout)
-                        });
-                        let assembled = assemble(&record, &mut *src);
-                        let floored = match job {
-                            Ok(job) => job.join().unwrap_or_else(|_| Err("piece floors thread panicked".into())),
-                            Err(_) => floors_of(layout),
-                        };
-                        (assembled, floored)
-                    })
-                } else {
-                    let assembled = assemble(&record, &mut *src);
-                    let floored = floors_of(&record.layout);
-                    (assembled, floored)
-                };
-                let (doc, assembly_time) = assembled?;
-                record.assembly = Some(doc);
-                record.assembly_time = assembly_time;
-                let (f, floors_time) = floored?;
-                let mut floors = terrain_cache::floor_lookup(&f.combined);
-                let mut biomes = f.tile_biomes;
-                if let Some(cell) = cell {
-                    let [dx, dz] = cell.tile_origin()?;
-                    floors = floors.into_iter().map(|([x, z], value)| ([x + dx, z + dz], value)).collect();
-                    biomes = biomes.into_iter().map(|([x, z], value)| ([x + dx, z + dz], value)).collect();
-                }
-                Ok(PieceData {
-                    plan_stamps: Default::default(),
-                    floors,
-                    floor_records: f.combined.len(),
-                    floor_unresolved: f.unresolved.len(),
-                    floors_time,
-                    biomes,
-                    record,
-                })
+                self.build_piece_data(i, &mut *src, None, true)?
+                    .ok_or_else(|| "piece build cancelled".to_owned())
             })
             .map_err(ProducerError::Failed)?;
         if let Some(k) = plan_key {
-            let mut lru = plan_piece_cache().lock().unwrap_or_else(|p| p.into_inner());
-            lru.retain(|(ek, _)| ek != &k);
-            lru.insert(0, (k, built.clone()));
-            lru.truncate(4);
+            Self::plan_piece_insert(k, built.clone());
         }
         Ok(built)
     }
@@ -1389,6 +1628,11 @@ impl WindowEngine {
             return Ok(gate);
         }
         self.with_source(|src| {
+            if i == 0 {
+                if let Some(hit) = &self.cache.prewarmed_piece0 {
+                    return self.gate_of(&hit.record.layout, i, &mut *src);
+                }
+            }
             if let Some(ref k) = self.plan_piece_key(i) {
                 if let Some(hit) = self.plan_piece_hit(k) {
                     return self.gate_of(&hit.record.layout, i, &mut *src);
@@ -1409,12 +1653,16 @@ impl WindowEngine {
             return Err(fail("wall2 regions: hybrid pieces are not supported"));
         }
         self.with_source(|src| {
-            let layout = match self.plan_piece_key(i).and_then(|k| self.plan_piece_hit(&k)) {
-                Some(hit) => hit.record.layout.clone(),
-                None if self.cache.pieces.get_built((None, i)).is_none() => {
-                    self.annotated_record(i, &mut *src, false).map_err(ProducerError::Failed)?.layout
+            let layout = if i == 0 && self.cache.prewarmed_piece0.is_some() {
+                self.cache.prewarmed_piece0.as_ref().unwrap().record.layout.clone()
+            } else {
+                match self.plan_piece_key(i).and_then(|k| self.plan_piece_hit(&k)) {
+                    Some(hit) => hit.record.layout.clone(),
+                    None if self.cache.pieces.get_built((None, i)).is_none() => {
+                        self.annotated_record(i, &mut *src, false).map_err(ProducerError::Failed)?.layout
+                    }
+                    None => self.piece_with(i, &mut *src)?.record.layout.clone(),
                 }
-                None => self.piece_with(i, &mut *src)?.record.layout.clone(),
             };
             let tables = super::collision::CollisionTables::load(&mut *src).map_err(|e| fail(e.0))?;
             let mut cr = super::collision::CollisionReader::new(&mut *src);
@@ -1443,7 +1691,108 @@ impl WindowEngine {
 
     /// Scene + stamps of pieces `centre-1..=centre+1` (cached, single flight).
     pub fn neighbourhood(&self, centre: i64) -> Result<Arc<Neighbourhood>> {
+        if centre == 0 && self.piece_frame().is_none() {
+            if let Some(hit) = &self.cache.prewarmed_hood0 {
+                return Ok(hit.clone());
+            }
+        }
         self.with_source(|src| self.neighbourhood_with(centre, None, src))
+    }
+    fn build_neighbourhood(
+        &self,
+        centre: i64,
+        pieces: &[Arc<PieceData>],
+        src: &mut dyn AssetSource,
+    ) -> std::result::Result<Neighbourhood, String> {
+        let t = Instant::now();
+        let docs = pieces
+            .iter()
+            .map(|p| p.record.assembly.as_deref().ok_or_else(|| format!("piece {} not assembled", p.record.index)))
+            .collect::<std::result::Result<Vec<&AssembledPiece>, String>>()?;
+        let scene = if hood_lazy_terrain() {
+            WindowScene::from_pieces_lazy(self.inputs.window.catalog.clone(), &docs)
+        } else {
+            WindowScene::from_pieces(self.inputs.window.catalog.clone(), &docs)
+        }
+        .map_err(|e| e.to_string());
+        let stamps = if centre == 0 && matches!(&self.inputs.pieces, PieceProvider::Plan(p) if p.plan.act == 0 || opening::opening_all_acts()) {
+            pieces[0].joined_stamps(self.inputs.anchor)?
+        } else if centre == 0 && matches!(&self.inputs.pieces, PieceProvider::Plan(_)) {
+            if let Some(Ok(cached)) = pieces[0].plan_stamps.get() {
+                cached.clone()
+            } else {
+                Arc::new(StampSet::from_pieces(&docs, ORIGIN_TILE, self.inputs.anchor, 0).map_err(|e| e.to_string())?)
+            }
+        } else {
+            Arc::new(StampSet::from_pieces(&docs, ORIGIN_TILE, self.inputs.anchor, 0).map_err(|e| e.to_string())?)
+        };
+        let mut window_inputs = self.inputs.window.clone();
+        if matches!(&self.inputs.pieces, PieceProvider::Plan(_)) && !super::window_packets::window_grass_on() {
+            let biomes: std::collections::BTreeSet<&str> = pieces[0].biomes.values().map(AsRef::as_ref).collect();
+            if biomes.contains("act4_lava") && biomes.iter().all(|b| matches!(*b, "act4_lava" | "act4_diab")) {
+                let lava = src.read("data/hd/env/biome/act4_lava.json").map_err(|e| e.to_string())?;
+                let bridge = biomes.contains("act4_diab").then(|| src.read("data/hd/env/biome/act4_diab.json")).transpose().map_err(|e| e.to_string())?;
+                if let Some(grass) = window_inputs.grass.with_lava_biomes(lava.bytes(), bridge.as_ref().map(|b| b.bytes())).map_err(|e| e.to_string())? {
+                    Arc::make_mut(&mut window_inputs).grass = Arc::new(grass);
+                }
+            } else if matches!(&self.inputs.pieces, PieceProvider::Plan(p) if p.plan.act != 0) && plan_grass_on()
+                && biomes.iter().any(|b| *b != "act1_outdoors") {
+                let bytes = biomes.iter().map(|b| src.read(&format!("data/hd/env/biome/{b}.json")).map(|r| r.bytes().to_vec()))
+                    .collect::<std::result::Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+                let mut chosen = None;
+                'primary: for (i, primary) in bytes.iter().enumerate() {
+                    let mut grass = None;
+                    for (j, other) in bytes.iter().enumerate() {
+                        let o = (i != j).then_some(other.as_slice());
+                        match window_inputs.grass.with_lava_biomes(primary, o).map_err(|e| e.to_string())? {
+                            Some(g) => if grass.is_none() { grass = Some(g) },
+                            None => continue 'primary,
+                        }
+                    }
+                    chosen = grass.map(|g| (i, g));
+                    break;
+                }
+                let names: Vec<&str> = biomes.iter().copied().collect();
+                match chosen {
+                    Some((i, grass)) => {
+                        eprintln!("906 GRASS plan biomes {names:?}: frame grass table from {}", names[i]);
+                        Arc::make_mut(&mut window_inputs).grass = Arc::new(grass);
+                    }
+                    None => {
+                        let mut tiles: std::collections::BTreeMap<&str, usize> = Default::default();
+                        for b in pieces[0].biomes.values() {
+                            *tiles.entry(b.as_ref()).or_default() += 1;
+                        }
+                        let i = (0..names.len()).max_by_key(|&i| (tiles.get(names[i]).copied().unwrap_or(0), std::cmp::Reverse(i))).unwrap_or(0);
+                        if let Some(grass) = window_inputs.grass.with_lava_biomes(&bytes[i], None).map_err(|e| e.to_string())? {
+                            eprintln!("906 GRASS plan biomes {names:?} ({tiles:?} tiles): grass rows differ, frame grass table from {} (HYPOTHESIS: most tiles)", names[i]);
+                            Arc::make_mut(&mut window_inputs).grass = Arc::new(grass);
+                        }
+                    }
+                }
+            }
+        }
+        if matches!(&self.inputs.pieces, PieceProvider::Plan(p) if (p.plan.act,p.plan.level)==(3,107))
+            && std::env::var("D2R_RIVER_IBL").as_deref() != Ok("legacy") && !window_ibl_on() {
+            let biomes = docs.iter().flat_map(|d| d.biomes.iter())
+                .filter(|b| b["source"].as_str().is_some_and(|s| s.contains("/preset/")))
+                .filter_map(|b| b["biomeFilename"].as_str());
+            let base = window_inputs.base.river_ibl(biomes, &mut |p| src.read(p)
+                .map(|b| b.bytes().to_vec()).map_err(|e| super::window_packets::WindowError(e.to_string())))
+                .map_err(|e| e.to_string())?;
+            Arc::make_mut(&mut window_inputs).base = Arc::new(base);
+        }
+        Ok(Neighbourhood {
+            window_inputs,
+            centre,
+            pieces: pieces
+                .iter()
+                .map(|p| (p.record.index, p.record.layout_seed, p.record.attempt, p.record.layout_sha256.clone()))
+                .collect(),
+            scene,
+            stamps,
+            build_time: t.elapsed(),
+        })
     }
     fn neighbourhood_with(&self, centre: i64, window_mask: Option<u16>, src: &mut dyn AssetSource) -> Result<Arc<Neighbourhood>> {
         let cell = super::hybrid::Cell::from_engine_index(centre);
@@ -1452,10 +1801,13 @@ impl WindowEngine {
             (PieceProvider::Hybrid(p), None) => p.neighbour_mask(cell).map_err(fail)?,
             _ => 0,
         };
+        if centre == 0 && mask == 0 && self.piece_frame().is_none() {
+            if let Some(hit) = &self.cache.prewarmed_hood0 {
+                return Ok(hit.clone());
+            }
+        }
         self.cache.hoods
             .get_or_build((self.piece_frame(), centre, mask), || {
-                // A plan is piece 0 alone (its empty neighbours would overlap a plan wider
-                // than 64 tiles under the corridor's 64-tile translation).
                 let indices = match &self.inputs.pieces {
                     PieceProvider::Plan(_) => vec![centre],
                     PieceProvider::Corridor => (centre - 1..=centre + 1).collect(),
@@ -1465,102 +1817,7 @@ impl WindowEngine {
                 let pieces = indices.into_iter()
                     .map(|i| self.piece_with(i, &mut *src).map_err(|e| e.to_string()))
                     .collect::<std::result::Result<Vec<_>, String>>()?;
-                let t = Instant::now();
-                let docs = pieces
-                    .iter()
-                    .map(|p| p.record.assembly.as_deref().ok_or_else(|| format!("piece {} not assembled", p.record.index)))
-                    .collect::<std::result::Result<Vec<&AssembledPiece>, String>>()?;
-                let scene = if hood_lazy_terrain() {
-                    WindowScene::from_pieces_lazy(self.inputs.window.catalog.clone(), &docs)
-                } else {
-                    WindowScene::from_pieces(self.inputs.window.catalog.clone(), &docs)
-                }
-                .map_err(|e| e.to_string());
-                let stamps = if centre == 0 && matches!(&self.inputs.pieces, PieceProvider::Plan(p) if p.plan.act == 0 || opening::opening_all_acts()) {
-                    pieces[0].joined_stamps(self.inputs.anchor)?
-                } else {
-                    Arc::new(StampSet::from_pieces(&docs, ORIGIN_TILE, self.inputs.anchor, 0).map_err(|e| e.to_string())?)
-                };
-                // Frame grass takes its constants from the first resident window.
-                // Check the whole plan, including the Diablo bridge presets.
-                let mut window_inputs = self.inputs.window.clone();
-                // With per-window grass (`D2R_WINDOW_GRASS`, default on) every window takes its own biome's
-                // table, atlas and wind in `stage_with`; the plan-wide choice below is the former path.
-                if matches!(&self.inputs.pieces, PieceProvider::Plan(_)) && !super::window_packets::window_grass_on() {
-                    let biomes: std::collections::BTreeSet<&str> = pieces[0].biomes.values().map(AsRef::as_ref).collect();
-                    if biomes.contains("act4_lava") && biomes.iter().all(|b| matches!(*b, "act4_lava" | "act4_diab")) {
-                        let lava = src.read("data/hd/env/biome/act4_lava.json").map_err(|e| e.to_string())?;
-                        let bridge = biomes.contains("act4_diab").then(|| src.read("data/hd/env/biome/act4_diab.json")).transpose().map_err(|e| e.to_string())?;
-                        if let Some(grass) = window_inputs.grass.with_lava_biomes(lava.bytes(), bridge.as_ref().map(|b| b.bytes())).map_err(|e| e.to_string())? {
-                            Arc::make_mut(&mut window_inputs).grass = Arc::new(grass);
-                        }
-                    } else if matches!(&self.inputs.pieces, PieceProvider::Plan(p) if p.plan.act != 0) && plan_grass_on()
-                        && biomes.iter().any(|b| *b != "act1_outdoors") {
-                        // Act IV: the frame grass table is the plan's own biome(s), not
-                        // act1_outdoors (the Pandemonium Fortress took Act I per-layer densities on act4_mesa /
-                        // act4_fort layer indices). One table serves the plan when every grass row addressable by
-                        // the other biomes is identical (the River of Flame rule above); otherwise it is unchanged
-                        // and the plan is logged.
-                        let bytes = biomes.iter().map(|b| src.read(&format!("data/hd/env/biome/{b}.json")).map(|r| r.bytes().to_vec()))
-                            .collect::<std::result::Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
-                        let mut chosen = None;
-                        'primary: for (i, primary) in bytes.iter().enumerate() {
-                            let mut grass = None;
-                            for (j, other) in bytes.iter().enumerate() {
-                                let o = (i != j).then_some(other.as_slice());
-                                match window_inputs.grass.with_lava_biomes(primary, o).map_err(|e| e.to_string())? {
-                                    Some(g) => if grass.is_none() { grass = Some(g) },
-                                    None => continue 'primary,
-                                }
-                            }
-                            chosen = grass.map(|g| (i, g));
-                            break;
-                        }
-                        let names: Vec<&str> = biomes.iter().copied().collect();
-                        match chosen {
-                            Some((i, grass)) => {
-                                eprintln!("906 GRASS plan biomes {names:?}: frame grass table from {}", names[i]);
-                                Arc::make_mut(&mut window_inputs).grass = Arc::new(grass);
-                            }
-                            None => {
-                                // HYPOTHESIS (one frame table, the original uploads the tile's own biome block): the
-                                // biome with the most plan tiles. The act1_outdoors table it replaces is wrong for
-                                // every tile (Act IV town: act4_fort / act4_mesa differ only in GrassAlphaThreshold of
-                                // layers 2 and 7; both have GrassDensity 0 on every layer).
-                                let mut tiles: std::collections::BTreeMap<&str, usize> = Default::default();
-                                for b in pieces[0].biomes.values() {
-                                    *tiles.entry(b.as_ref()).or_default() += 1;
-                                }
-                                let i = (0..names.len()).max_by_key(|&i| (tiles.get(names[i]).copied().unwrap_or(0), std::cmp::Reverse(i))).unwrap_or(0);
-                                if let Some(grass) = window_inputs.grass.with_lava_biomes(&bytes[i], None).map_err(|e| e.to_string())? {
-                                    eprintln!("906 GRASS plan biomes {names:?} ({tiles:?} tiles): grass rows differ, frame grass table from {} (HYPOTHESIS: most tiles)", names[i]);
-                                    Arc::make_mut(&mut window_inputs).grass = Arc::new(grass);
-                                }
-                            }
-                        }
-                    }
-                }
-                if matches!(&self.inputs.pieces, PieceProvider::Plan(p) if (p.plan.act,p.plan.level)==(3,107))
-                    && std::env::var("D2R_RIVER_IBL").as_deref() != Ok("legacy") && !window_ibl_on() {
-                    let biomes = docs.iter().flat_map(|d| d.biomes.iter())
-                        .filter(|b| b["source"].as_str().is_some_and(|s| s.contains("/preset/")))
-                        .filter_map(|b| b["biomeFilename"].as_str());
-                    let base = window_inputs.base.river_ibl(biomes, &mut |p| src.read(p)
-                        .map(|b| b.bytes().to_vec()).map_err(|e| super::window_packets::WindowError(e.to_string())))
-                        .map_err(|e| e.to_string())?;
-                    Arc::make_mut(&mut window_inputs).base = Arc::new(base);
-                }
-                Ok(Neighbourhood {
-                    window_inputs,
-                    centre,
-                    pieces: pieces
-                        .iter()
-                        .map(|p| (p.record.index, p.record.layout_seed, p.record.attempt, p.record.layout_sha256.clone()))
-                        .collect(),
-                    scene,
-                    stamps,
-                    build_time: t.elapsed(),
-                })
+                self.build_neighbourhood(centre, &pieces, src)
             })
             .map_err(ProducerError::Failed)
     }
@@ -2241,6 +2498,85 @@ mod coincident_tests {
         let second = lazy.get_with(|| Ok((minimal_base(), std::sync::Arc::from("")))).unwrap();
         assert_eq!(second.identity(), first.identity(), "fallback base identity must stay identical across release_idle");
     }
+
+    #[test]
+    fn lazy_terrain_base_singleflights_concurrent_callers() {
+        use super::super::terrain_cache::{HEADER_BYTES, MAGIC, RING_DIMENSION};
+        use std::sync::{Arc, Barrier, atomic::{AtomicUsize, Ordering}};
+        let minimal_base = || -> Arc<[u8]> {
+            let mut raw = vec![0u8; HEADER_BYTES];
+            raw[..8].copy_from_slice(MAGIC);
+            raw[8..12].copy_from_slice(&RING_DIMENSION.to_le_bytes());
+            raw[12..16].copy_from_slice(&RING_DIMENSION.to_le_bytes());
+            raw.extend_from_slice(&1u32.to_le_bytes());
+            for v in [10u32, 2, 2, 1, 1, 0] {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            raw.extend_from_slice(&16u32.to_le_bytes());
+            raw.extend_from_slice(&[9u8; 16]);
+            raw.into()
+        };
+
+        let lazy = super::LazyTerrainBase::new(std::path::Path::new("."));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(4));
+        let mut results = Vec::new();
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let lazy = lazy.clone();
+                    let calls = calls.clone();
+                    let barrier = barrier.clone();
+                    s.spawn(move || {
+                        barrier.wait();
+                        lazy.get_with(|| {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                            Ok((minimal_base(), Arc::from("src-act1")))
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect();
+            for h in handles {
+                results.push(h.join().unwrap());
+            }
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "concurrent callers must singleflight load()");
+        for r in &results[1..] {
+            assert!(Arc::ptr_eq(&results[0], r), "all callers must receive the same Arc<BasePacket>");
+        }
+
+        let retryable = super::LazyTerrainBase::new(std::path::Path::new("."));
+        assert!(retryable.get_with(|| Err(super::fail("transient failure"))).is_err());
+        let recovered = retryable.get_with(|| Ok((minimal_base(), Arc::from("src-retry")))).unwrap();
+        assert_eq!(recovered.identity(), "src-retry");
+
+        let panicking = super::LazyTerrainBase::new(std::path::Path::new("."));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (panic_tx, panic_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let p1 = panicking.clone();
+            let leader = s.spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = p1.get_with(|| {
+                        let _ = entered_tx.send(());
+                        let _ = panic_rx.recv();
+                        panic!("simulated load panic");
+                    });
+                }))
+            });
+            entered_rx.recv().unwrap();
+            let p2 = panicking.clone();
+            let waiter = s.spawn(move || p2.get_with(|| Ok((minimal_base(), Arc::from("waiter-must-not-run")))));
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let _ = panic_tx.send(());
+            assert!(leader.join().unwrap().is_err());
+            assert!(waiter.join().unwrap().is_err(), "waiter must unblock with Err when leader panics");
+        });
+        let after_panic = panicking.get_with(|| Ok((minimal_base(), Arc::from("src-after-panic")))).unwrap();
+        assert_eq!(after_panic.identity(), "src-after-panic");
+    }
 }
 
 /// arrow probe (ignored, needs D2R_GAME_FILES): parts and material techniques of the
@@ -2354,5 +2690,200 @@ mod packet_name_source_tests {
         ] {
             assert!(!block.contains(banned), "terrain block still contains {banned}");
         }
+    }
+}
+
+#[cfg(test)]
+mod prewarm_plan_cache_tests {
+    use super::*;
+    use d2r_assets::source::{AssetBytes, AssetSource};
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicBool;
+
+    struct MemSource(HashMap<String, Vec<u8>>);
+    impl AssetSource for MemSource {
+        fn read(&mut self, path: &str) -> d2r_assets::Result<AssetBytes> {
+            let key = path.replace('\\', "/").to_ascii_lowercase();
+            self.0
+                .get(&key)
+                .map(|b| AssetBytes::new(key, b.clone()))
+                .ok_or_else(|| d2r_assets::Error(format!("missing test asset {path}")))
+        }
+    }
+
+    struct DummyMasks;
+    impl MaskChains for DummyMasks {
+        fn chain(&self, path: &str) -> super::super::terrain_cache::Result<Arc<super::super::terrain_cache::mips::Chain>> {
+            Err(super::super::terrain_cache::TerrainCacheError(format!("unused test mask {path}")))
+        }
+    }
+
+    struct DummyCompute;
+    impl TerrainCompute for DummyCompute {
+        fn compute(&self, _packet: &[u8]) -> Result<super::super::window_packets::RingOutputs> {
+            Err(ProducerError::Unresolved("unused test compute".into()))
+        }
+        fn label(&self) -> String {
+            "test-dummy".into()
+        }
+    }
+
+    fn mem_files() -> HashMap<String, Vec<u8>> {
+        let mut files = HashMap::new();
+        let mut lvltypes = String::from("Id\tAct");
+        for i in 1..=32 {
+            lvltypes.push_str(&format!("\tFile {i}"));
+        }
+        lvltypes.push_str("\n2\t1");
+        for _ in 1..=32 {
+            lvltypes.push('\t');
+        }
+        lvltypes.push('\n');
+        files.insert("data/global/excel/lvltypes.txt".into(), lvltypes.into_bytes());
+        files.insert(
+            "data/global/excel/lvlprest.txt".into(),
+            b"Def\tFiles\tSizeX\tSizeY\tDt1Mask\tKillEdge\tFillBlanks\tAutoMap\tLevelId\tScan\tFile1\tFile2\tFile3\tFile4\tFile5\tFile6\n"
+                .to_vec(),
+        );
+        files.insert(
+            "data/global/excel/lvlsub.txt".into(),
+            b"Type\tFile\tBordType\tGridSize\tDt1Mask\n".to_vec(),
+        );
+        files.insert("data/global/excel/objpreset.txt".into(), b"Act\tIndex\tObjectClass\n".to_vec());
+        files.insert("data/global/excel/objects.txt".into(), b"Class\t*ID\n".to_vec());
+        files.insert("data/global/excel/levels.txt".into(), b"Id\tLevelType\n".to_vec());
+        files.insert("data/global/excel/lvlwarp.txt".into(), b"Id\tLitVersion\n".to_vec());
+        files.insert(
+            super::super::floors::ACT1_OUTDOOR_BIOME.into(),
+            br#"{"terrainDataUltra":{"terrainLayers":[]}}"#.to_vec(),
+        );
+        files
+    }
+
+    fn test_plan_inputs(seed: u32, sha: &str) -> ProducerInputs {
+        let files = mem_files();
+        let mut src = MemSource(files.clone());
+        let layout = Arc::new(LayoutTables::load(&mut src).unwrap());
+        let floors = Arc::new(FloorTables::load(&mut src).unwrap());
+        let mat_dir = std::env::temp_dir().join(format!(
+            "d2r-map-prewarm-plan-cache-test-{}-{seed}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&mat_dir).unwrap();
+        let mut rt = b"D2GRRUN1".to_vec();
+        rt.extend_from_slice(&[0u8; 16]);
+        std::fs::write(mat_dir.join("runtime-grass.d12"), &rt).unwrap();
+        std::fs::write(mat_dir.join("source-wind.d12"), &[]).unwrap();
+        let biome = br#"{"terrainDataUltra":{"terrainLayers":[]}}"#;
+        let grass = Arc::new(super::super::window_packets::GrassTemplate::load_biome_bytes(biome, &mat_dir).unwrap());
+        let _ = std::fs::remove_dir_all(&mat_dir);
+        let base = Arc::new(
+            super::super::window_packets::BasePacket::from_parts(
+                vec![0u8; super::super::window_packets::packet::CB_BYTES],
+                Vec::new(),
+                0,
+            )
+            .unwrap(),
+        );
+        let window = Arc::new(WindowInputs {
+            catalog: Arc::new(super::super::window_packets::SourceCatalog::import_only(
+                Path::new("."),
+                [0.0; 3],
+                super::super::model_import::ModelRoots(Vec::new()),
+            )),
+            base,
+            grass,
+            camera: super::super::window_packets::Camera::source_fixture(),
+        });
+        let mut plan = crate::placement::MapPlan::single(1, 0, [8, 8], vec![seed]).unwrap();
+        plan.seed = seed;
+        plan.pieces.clear();
+        let mut plan_pieces = PlanPieces::new(plan, &layout).unwrap();
+        plan_pieces.layout_sha256 = sha.to_owned();
+        let files_arc = Arc::new(files);
+        let source: SourceFactory = Arc::new(move || Ok(Box::new(MemSource((*files_arc).clone()))));
+        ProducerInputs {
+            world: WorldConfig::default(),
+            layout,
+            assembly: Arc::new(AssemblyShared {
+                catalog: InstalledCatalog::default(),
+                presets: PresetFiles::default(),
+            }),
+            floors,
+            terrain_base: LazyTerrainBase::new(Path::new(".")),
+            terrain_bases: Default::default(),
+            masks: Arc::new(DummyMasks),
+            window,
+            anchor: [0.0; 3],
+            compute: Arc::new(DummyCompute),
+            source,
+            pieces: PieceProvider::Plan(Arc::new(plan_pieces)),
+        }
+    }
+
+    #[test]
+    fn with_prewarmed_plan_populates_plan_piece_cache_with_4_slot_lru_cap() {
+        let cancel = AtomicBool::new(false);
+        let tag = format!("test-prewarm-lru-{}", std::process::id());
+        let shas: Vec<String> = (0..5).map(|i| format!("{tag}-{i}")).collect();
+
+        let inputs0 = test_plan_inputs(100, &shas[0]);
+        let bg = WindowEngine::with_expansions(inputs0.clone(), EngineConfig::default(), ExpansionCache::default());
+        let key0 = bg.plan_piece_key(0).expect("plan_piece_cache should be enabled");
+        assert!(WindowEngine::plan_piece_peek(&key0).is_none());
+
+        let prewarmed0 = bg.prewarm_plan_cancellable(false, &cancel).unwrap().expect("prewarmed plan");
+        assert!(
+            WindowEngine::plan_piece_peek(&key0).is_none(),
+            "background prewarm_plan_cancellable must not mutate plan_piece_cache"
+        );
+
+        let _adopted0 = WindowEngine::with_prewarmed_plan(
+            inputs0.clone(),
+            EngineConfig::default(),
+            ExpansionCache::default(),
+            prewarmed0.piece0.clone(),
+            prewarmed0.hood0.clone(),
+            Some(prewarmed0.stamps.clone()),
+        );
+        let cached0 = WindowEngine::plan_piece_peek(&key0).expect("with_prewarmed_plan must populate plan_piece_cache");
+        assert!(Arc::ptr_eq(&cached0, &prewarmed0.piece0));
+
+        let reopened0 = WindowEngine::with_expansions(inputs0, EngineConfig::default(), ExpansionCache::default());
+        assert!(Arc::ptr_eq(&reopened0.piece(0).unwrap(), &prewarmed0.piece0));
+
+        let mut kept = Vec::new();
+        for (i, sha) in shas.iter().enumerate().skip(1) {
+            let inputs = test_plan_inputs(100 + i as u32, sha);
+            let bg_i = WindowEngine::with_expansions(inputs.clone(), EngineConfig::default(), ExpansionCache::default());
+            let key_i = bg_i.plan_piece_key(0).unwrap();
+            let pre = bg_i.prewarm_plan_cancellable(false, &cancel).unwrap().unwrap();
+            assert!(WindowEngine::plan_piece_peek(&key_i).is_none());
+            let _adopted = WindowEngine::with_prewarmed_plan(
+                inputs,
+                EngineConfig::default(),
+                ExpansionCache::default(),
+                pre.piece0.clone(),
+                pre.hood0.clone(),
+                Some(pre.stamps.clone()),
+            );
+            kept.push((key_i, pre.piece0));
+        }
+
+        let cache_len = plan_piece_cache().lock().unwrap().len();
+        assert_eq!(cache_len, 4, "plan_piece_cache must retain its 4-slot LRU cap");
+        assert!(
+            WindowEngine::plan_piece_peek(&key0).is_none(),
+            "oldest adopted plan must be evicted past 4-slot cap"
+        );
+        for (k, piece) in &kept {
+            let hit = WindowEngine::plan_piece_peek(k).expect("4 most recent adopted plans must remain cached");
+            assert!(Arc::ptr_eq(&hit, piece));
+        }
+
+        plan_piece_cache()
+            .lock()
+            .unwrap()
+            .retain(|(ek, _)| !ek.0.starts_with(&tag));
     }
 }

@@ -44,6 +44,8 @@ pub mod rof;
 #[cfg(feature = "map-viewer")]
 pub mod generated;
 #[cfg(feature = "map-viewer")]
+pub mod next_map_warm;
+#[cfg(feature = "map-viewer")]
 mod walk_grid_observation;
 #[cfg(feature = "map-viewer")]
 pub mod walk_pick_context;

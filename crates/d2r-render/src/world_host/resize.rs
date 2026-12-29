@@ -170,12 +170,16 @@ impl Scene {
             && self.assao.quality == request.ao
     }
 
-    pub fn poll_resize(&self, state: &mut ResizeState) -> ResizePoll {
+    pub fn poll_resize(&mut self, state: &mut ResizeState) -> ResizePoll {
         let desired = state.desired;
         if state.work.as_ref().is_some_and(|work| work.job.is_finished()) {
             let work = state.work.take().unwrap();
             let inputs = work.job.join();
             if state.accepts(work.request) {
+                if let Err(error) = self.join_particles() {
+                    state.delivered = desired;
+                    return ResizePoll::Rejected { generation: work.request.generation, reason: error };
+                }
                 let candidate = match inputs {
                     Ok(Ok(inputs)) => self.build_resize(work.request, work.render, work.ngx, inputs),
                     Ok(Err(error)) => Err(error.into()),
@@ -388,6 +392,7 @@ impl Scene {
     /// Installs a checked candidate after the surface was configured. Publishes the new output extent
     /// (`extent::publish_extent`), which every per-frame reader of `ext()` / `scene_ext()` follows.
     pub fn commit_resize(&mut self, state: &mut ResizeState, ready: Box<ResizeReady>) -> [u32; 2] {
+        let _ = self.join_particles();
         debug_assert!(self.ready_resize(state, &ready));
         let ResizeReady {
             output, render, request, mut sr, render_scaler, smaa_programs, hdr, hdr_view, hdr_pair, normal, depth,

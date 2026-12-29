@@ -397,27 +397,35 @@ impl Screen {
     }
 }
 
-/// The viewer's per-frame hook (before `ParticleStreamer::select`): the dominant profile of the environment's
-/// current contexts names the wanted effect; off with `D2R_VIS_SCREEN=0`. Prints a line when the
-/// dominant profile's effect changes, and the start / end / refusal lines.
-pub fn frame_hook(s: &mut ParticleStreamer, env: &crate::map_environment::MapEnvironment, view: &M4, now: f64, repo: &Path) {
+/// Per-frame vis hook taking a pre-computed `MapEnvironment::dominant_profile()` snapshot.
+pub fn frame_hook_with(s: &mut ParticleStreamer, dominant: Option<(&str, f64)>, view: &M4, now: f64, repo: &Path) {
     static STATE: std::sync::Mutex<Option<(Screen, ProfileVfx, Option<(String, Option<String>)>)>> = std::sync::Mutex::new(None);
     if !on() {
         return;
     }
     let Ok(mut g) = STATE.lock() else { return };
     let (screen, vfx, last) = g.get_or_insert_with(Default::default);
-    let dominant = env.dominant_profile();
-    let want = dominant.as_ref().and_then(|(p, _)| vfx.get(repo, p));
-    let key = dominant.as_ref().map(|(p, _)| (p.clone(), want.clone()));
+    let want = dominant.and_then(|(p, _)| vfx.get(repo, p));
+    let key = dominant.map(|(p, _)| (p.to_owned(), want.clone()));
     if &key != last {
-        let (p, w) = dominant.as_ref().map_or(("none", 0.0), |(p, w)| (p.as_str(), *w));
+        let (p, w) = dominant.unwrap_or(("none", 0.0));
         println!("906 vis dominant profile {p} weight A {w:.3} -> screenspaceVfx {}", want.as_deref().unwrap_or("none"));
         *last = key;
     }
     for l in screen.frame(s, want.as_deref(), view, now) {
         println!("{l}");
     }
+}
+
+/// The viewer's per-frame hook (before `ParticleStreamer::select`): the dominant profile of the environment's
+/// current contexts names the wanted effect; off with `D2R_VIS_SCREEN=0`. Prints a line when the
+/// dominant profile's effect changes, and the start / end / refusal lines.
+pub fn frame_hook(s: &mut ParticleStreamer, env: &crate::map_environment::MapEnvironment, view: &M4, now: f64, repo: &Path) {
+    if !on() {
+        return;
+    }
+    let dominant = env.dominant_profile();
+    frame_hook_with(s, dominant.as_ref().map(|(p, w)| (p.as_str(), *w)), view, now, repo);
 }
 
 fn stop(s: &mut ParticleStreamer, serial: u64) {

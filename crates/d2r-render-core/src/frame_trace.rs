@@ -174,8 +174,10 @@ pub enum Slot {
     FinSmaaNs,
     /// Particle GPU draws left after batching (`ParticleDraws` counts the draw list before it).
     ParticleGpuDraws,
+    /// Wall time the frame thread waited to join the particle worker.
+    ParticleJoinWaitNs,
 }
-const SLOTS: usize = 93;
+const SLOTS: usize = 94;
 const NAMES: [&str; SLOTS] = [
     "bank_builds",
     "bank_ms",
@@ -270,8 +272,9 @@ const NAMES: [&str; SLOTS] = [
     "fin_queue_ms",
     "fin_smaa_ms",
     "p_gpu_draws",
+    "p_join_wait_ms",
 ];
-const IS_NS: [bool; SLOTS] = [false, true, false, false, true, false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, false, false, false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, true, true, true, true, true, true, true, true, true, true, false, false, true, true, true, true, true, true, true, false, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, true, true, true, true, true, true, true, true, false];
+const IS_NS: [bool; SLOTS] = [false, true, false, false, true, false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, false, false, false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, true, true, true, true, true, true, true, true, true, true, false, false, true, true, true, true, true, true, true, false, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, true, true, true, true, true, true, true, true, false, true];
 
 static ACC: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 /// Set by a host that reads the last closed frame itself (the client's performance log), with or without a CSV.
@@ -636,8 +639,10 @@ mod tests {
     use super::*;
     #[test]
     fn names_cover_every_slot() {
-        assert_eq!(Slot::ParticleGpuDraws as usize + 1, SLOTS);
+        assert_eq!(Slot::ParticleJoinWaitNs as usize + 1, SLOTS);
         assert_eq!(NAMES.len(), IS_NS.len());
+        assert_eq!(NAMES[Slot::ParticleJoinWaitNs as usize], "p_join_wait_ms");
+        assert!(IS_NS[Slot::ParticleJoinWaitNs as usize]);
         assert!(NAMES.iter().zip(IS_NS).all(|(n, ns)| n.ends_with("_ms") == ns));
     }
     #[test]

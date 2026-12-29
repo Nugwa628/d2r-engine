@@ -409,7 +409,7 @@ pub fn set_frame_detail(on: bool) {
     crate::frame_trace::set_live(on);
 }
 
-fn frame_detail(st: &scene::FrameStats, spot_lights: usize, max_tile_lights: Option<u32>) -> WorldFrameDetail {
+fn frame_detail(st: &scene::FrameStats, spot_lights: usize, max_tile_lights: Option<u32>, particle_wait_us: u64) -> WorldFrameDetail {
     use crate::frame_trace::{Slot, last};
     let us = |slot| u32::try_from(last(slot).saturating_add(500) / 1000).unwrap_or(u32::MAX);
     let [gpu_shadow_us, gpu_standard_us, gpu_particles_us, gpu_ao_us] =
@@ -432,6 +432,7 @@ fn frame_detail(st: &scene::FrameStats, spot_lights: usize, max_tile_lights: Opt
         particle_select_us: us(Slot::ParticleSelectNs),
         particle_update_us: us(Slot::ParticleGpuUpdateNs),
         particle_encode_us: us(Slot::ParticleEncodeNs),
+        particle_wait_us,
         gpu_shadow_us,
         gpu_standard_us,
         gpu_particles_us,
@@ -525,6 +526,10 @@ impl WorldScene {
     /// retired-resource pools, device bytes by label on the render and compute devices), for the frame-bench census.
     pub fn mem_status(&self) -> String {
         self.src.as_ref().map_or_else(|| "no source".to_string(), |s| self.scene.mem_status(s))
+    }
+
+    pub fn memory_pressed(&self, prev: bool) -> bool {
+        self.scene.memory_pressed(prev)
     }
     /// Release startup/build-time CPU caches (decompressed shader pair & actor bundles,
     /// PopcornFX uber containers, cold CASC read entries, uncompressed grass templates, WGSL memo)
@@ -710,6 +715,7 @@ impl WorldScene {
     /// of this world, for a host that runs the viewer's headless stage child loop itself (`d2r-bestiary-view::stage`,
     /// viewer main.rs `headless` with `Child`). `None` after the source was shut down.
     pub fn stage_parts(&mut self) -> Option<(&mut Scene, &mut Source, &mut Rig)> {
+        self.scene.join_particles_latch();
         Some((&mut self.scene, self.src.as_mut()?, &mut self.rig))
     }
 
@@ -1127,6 +1133,10 @@ impl WorldScene {
         #[cfg(windows)]
         wgpu_hal::dx12::flush_dxil_bundle1204();
         crate::map_particles::pair_cache::flush_bundle();
+        let joined = super::scene_workers::outcomes([
+            self.scene.take_pending_particle_error().map_or(Ok(()), Err),
+            self.scene.join_particles(),
+        ]);
         self.reset_warcry_recipients();
         let app=self.app.take();
         let owner = self.host_scope.take();
@@ -1168,11 +1178,12 @@ impl WorldScene {
         // (the same wgpu-core id), so the pool handed the closed device's textures to the new display chain
         // (wgpu-core "Cannot get TextureViewId(20,2), found other resource TextureViewId(20,1)" at
         // `MapDisplay::new`, client-casts --reopen, 2026-11-28). Drop them with their device.
+        let joined = world_jobs_outcome(joined, app.is_some());
         let jobs = world_jobs_outcome(owner.as_ref().map_or(Ok(()), |g| g.finish_jobs()), app.is_some());
         let hair = release_world_caches();
         let forgot = generated::close_plan();
         let idle = finish_render_device(&device);
-        let result=super::scene_workers::outcomes([shut, workers, jobs, hair, forgot, idle, owner.as_ref().map_or(Ok(()), |g| g.uploads_after_poll(|| poll_render_device(&device)))]);
+        let result=super::scene_workers::outcomes([joined, shut, workers, jobs, hair, forgot, idle, owner.as_ref().map_or(Ok(()), |g| g.uploads_after_poll(|| poll_render_device(&device)))]);
         match app {Some(a)=>a.finish(result),None=>result}
     }
 }
@@ -1278,7 +1289,8 @@ fn release_world_caches() -> Result<(), String> {
     crate::map_particles::cast::reset_druid();
     crate::map_particles::castapi::set_collision(None);
     crate::map_particles::castapi::reset_withheld();
-    let _ = d2r_map::generation::window_producer::release_idle_caches();
+    let keep_biome = super::next_map_warm::pinned_biome();
+    let _ = d2r_map::generation::window_producer::release_idle_caches_except(keep_biome.as_deref());
     WorldScene::release_cold_caches();
     hair
 }
@@ -1420,7 +1432,9 @@ impl WorldScene {
         let from = caster.map_or(at, |p| crate::unit_ray::feet(p, self.src.as_ref().and_then(|s| s.floor.unit_height(p[0], p[1])).unwrap_or(y)));
         let input = other_casts::cast_input(from, at, "", 0.0, 0.0);
         crate::classfx::double_throw::set_context_caster(event.caster.map(|(id, _)| id));
-        let refusal = other_casts::start_event(&mut self.scene.p_streamer, &self.scene.args.root, &cast, &input).map_or_else(Some, |started| started.refusal());
+        self.scene.join_particles_latch();
+        let Some(ps) = self.scene.p_streamer.as_mut() else { return None };
+        let refusal = other_casts::start_event(ps, &self.scene.args.root, &cast, &input).map_or_else(Some, |started| started.refusal());
         refusal.and_then(|e| withhold(&e))
     }
 }
@@ -1557,6 +1571,7 @@ impl WorldFrameHost for WorldScene {
         let origin = self.plan_origin_tiles;
         for command in &mut commands {
             if matches!(command, WorldUnitCommand::Reset) {
+                self.scene.join_particles_latch();
                 self.warlock_draw.clear_openings(&mut self.scene);
                 self.pending_local_leap = None;
                 self.local_whirlwind_active = None;
@@ -1708,6 +1723,7 @@ impl WorldFrameHost for WorldScene {
     }
 
     fn hide_warcry_recipients(&mut self) {
+        self.scene.join_particles_latch();
         self.other_casts.strikes.clear();
         self.warlock_targets.reset();
         self.warlock_draw.clear_openings(&mut self.scene);
@@ -1715,6 +1731,7 @@ impl WorldFrameHost for WorldScene {
     }
 
     fn reset_warcry_recipients(&mut self) {
+        self.scene.join_particles_latch();
         self.other_casts.strikes.clear();
         self.warlock_targets.reset();
         self.warlock_draw.clear_openings(&mut self.scene);
@@ -1747,6 +1764,9 @@ impl WorldFrameHost for WorldScene {
         self.view_pending = Default::default();
         let Self { scene, src, rig, frame, started, last, fixed_dt, local_hero, focus, units, ambient_critters, unit_stage, overlay_effects, warcry_recipients, meditation, auras, aura_turns, local_war_cry_owner, pending_local_leap, local_whirlwind_active, local_held_whirlwind, cows_waiting, objects_source, object_bounds, ground_bounds, loot_pillars, player, motion, others, equip, local_ground, other_casts, revealed_missiles, walk_collision, walk_grid_evidence, plan_origin_tiles, view_projection, .. } = self;
         let src = src.as_mut().ok_or("world: closed")?;
+        let joined = scene.join_particles();
+        let latched = scene.take_pending_particle_error().map_or(Ok(()), Err);
+        super::scene_workers::outcomes([latched, joined])?;
         if let Some(waypoint) = &mut self.harrogath_waypoint {
             waypoint.revalidate(src, scene);
         }
@@ -2567,7 +2587,7 @@ impl WorldFrameHost for WorldScene {
         }
         let detail = crate::frame_trace::live().then(|| {
             let lights = &self.scene.light_sources;
-            frame_detail(&st, lights.active_spots().len() + lights.world_casters.len(), self.scene.light_tiles.as_ref().map(|t| t.max_points))
+            frame_detail(&st, lights.active_spots().len() + lights.world_casters.len(), self.scene.light_tiles.as_ref().map(|t| t.max_points), self.scene.last_particle_wait_us)
         });
         let telemetry = telemetry_from_frame_stats(&st, self.scene.light_sources.points.len(), detail);
         Ok(WorldFrame { frame: self.frame, settlement_sample, harrogath_scene, presented, visible: st.visible, missing: st.missing, telemetry })
@@ -2834,6 +2854,7 @@ impl WorldFrameHost for WorldScene {
             ) {
                 println!("world player cast (shapeshift) skill {}: {} {} ({clip_s:.3} s)", cast.skill, monstats, clip);
                 let y = floor(target_xz[0], target_xz[1]);
+                self.scene.join_particles()?;
                 if let Some(line) = self.other_casts.local_shaped(&mut self.scene, h.player, cast.skill, origin, facing, &clip, clip_s, target_xz, y) {
                     println!("world player cast (clientsorc) {line}");
                 }
@@ -2869,6 +2890,7 @@ impl WorldFrameHost for WorldScene {
                 }
                 let y = floor(target_xz[0], target_xz[1]);
                 let release_delay_s = other_timing.as_ref().map_or(0.0, |t| t.action_s);
+                self.scene.join_particles()?;
                 if let Some(line) = self.other_casts.local(&mut self.scene, h.player, cast.skill, target_xz, y, release_delay_s) {
                     println!("world player cast (clientsorc) {line}");
                 }
@@ -2937,6 +2959,7 @@ impl WorldFrameHost for WorldScene {
             let release_s = avatar_timing.as_ref().map_or(0.0, |t| t.action_s);
             let root = self.scene.args.root.clone();
             crate::classfx::double_throw::set_context_caster(None);
+            self.scene.join_particles()?;
             let handled = other_casts::dispatch(&mut self.scene.p_streamer, &root, cast.skill, || other_casts::cast_input(origin, target, "", 0.0, release_s));
             let generic_presented = generic_handled_avatar_clip(&handled, self.scene.player_actor.is_some());
             if let Some(line) = handled.done() {
@@ -3160,8 +3183,14 @@ impl WorldFrameHost for WorldScene {
                 state.meteors_xz[i] = plan;
             }
         }
-        for (player, skill) in ds::replace(states) {
-            let _ = crate::map_particles::cast::end_druid(&mut self.scene.p_streamer, player, skill);
+        let ended = ds::replace(states);
+        if !ended.is_empty() {
+            self.scene.join_particles_latch();
+            if let Some(ps) = self.scene.p_streamer.as_mut() {
+                for (player, skill) in ended {
+                    let _ = crate::map_particles::cast::end_druid(ps, player, skill);
+                }
+            }
         }
     }
 
@@ -3174,7 +3203,9 @@ impl WorldFrameHost for WorldScene {
         {
             crate::ragdoll::notify_clear_sustained_vortex(h.player, skill);
         }
-        crate::map_particles::cast::end_state(&mut self.scene.p_streamer, skill)
+        self.scene.join_particles_latch();
+        let ps = self.scene.p_streamer.as_mut()?;
+        crate::map_particles::cast::end_state(ps, skill)
     }
 
     /// The held cast, reported to the viewer's held channel by `cast::Player::frame`.
@@ -3191,12 +3222,14 @@ impl WorldFrameHost for WorldScene {
             wall.first_point_xz = wall.first_point_xz.map(plan);
             self.revealed_missiles.push(wall, &self.walk_collision);
         } else {
-            // The connected client clears missile reveals at unload, before the next act reset.
+            self.scene.join_particles_latch();
             self.warlock_targets.reset();
             self.warlock_draw.clear_openings(&mut self.scene);
-            self.loot_pillars.clear(&mut self.scene.p_streamer);
             self.revealed_missiles.clear();
-            self.scene.p_streamer.casts.retain(|fx| !fx.is_revealed_missile());
+            if let Some(ps) = self.scene.p_streamer.as_mut() {
+                self.loot_pillars.clear(ps);
+                ps.casts.retain(|fx| !fx.is_revealed_missile());
+            }
         }
     }
 
@@ -3212,16 +3245,18 @@ impl WorldFrameHost for WorldScene {
             let y = self.src.as_ref().and_then(|s| s.floor.unit_height(p[0], p[1])).unwrap_or(0.0);
             let world_at = crate::unit_ray::feet(p, y);
             if let Some(units) = crate::classfx::assassin::ma_release_units(event.skill, event.param, world_at) {
+                self.scene.join_particles_latch();
+                let ps = self.scene.p_streamer.as_mut()?;
                 let total = units.len();
                 let mut started = 0usize;
                 for unit in units {
                     match crate::map_particles::cast::CastFx::equipment_fx(
                         &self.scene.args.root,
-                        &self.scene.p_streamer.catalogue,
+                        &ps.catalogue,
                         unit,
                     ) {
                         Ok(fx) => {
-                            self.scene.p_streamer.casts.push(fx);
+                            ps.casts.push(fx);
                             started += 1;
                         }
                         Err(e) => eprintln!("world assassin MA release skill {} param {} unit err: {e}", event.skill, event.param),
@@ -3268,8 +3303,13 @@ impl WorldFrameHost for WorldScene {
 
     /// The scene and the rig focus for the client's Bestiary render view (as the viewer's frame hook).
     fn bestiary_scene(&mut self) -> Option<(&mut Scene, [f32; 3])> {
+        self.scene.join_particles_latch();
         let focus = self.rig.focus();
         Some((&mut self.scene, focus))
+    }
+
+    fn memory_pressed(&self, prev: bool) -> bool {
+        self.scene.memory_pressed(prev)
     }
 }
 

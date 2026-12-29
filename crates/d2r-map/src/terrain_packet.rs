@@ -292,12 +292,24 @@ static DIRECT_PACKET_CACHE: std::sync::OnceLock<std::sync::Mutex<DirectPackets>>
 /// Release cached process-wide direct terrain base packets (~42 MiB per biome) when window
 /// production is idle or on world close. Rebuilds lazily from CASC on demand.
 pub fn release_direct_packet_cache() -> usize {
+    release_direct_packet_cache_except(None)
+}
+
+pub fn release_direct_packet_cache_except(keep: Option<&str>) -> usize {
     let Some(map) = DIRECT_PACKET_CACHE.get() else {
         return 0;
     };
+    let keep_lc = keep.map(str::to_ascii_lowercase);
     let mut g = map.lock().unwrap_or_else(|p| p.into_inner());
-    let freed: usize = g.values().map(|(bytes, _)| bytes.len()).sum();
-    g.clear();
+    let mut freed = 0usize;
+    g.retain(|(stem, _), (bytes, _)| {
+        if keep_lc.as_deref() == Some(stem.as_str()) {
+            true
+        } else {
+            freed += bytes.len();
+            false
+        }
+    });
     g.shrink_to_fit();
     freed
 }
@@ -470,12 +482,32 @@ impl BiomeBases {
         v.sort();
         v
     }
+    pub fn insert_prewarmed(&self, stem: &str, base: Arc<crate::generation::terrain_cache::BasePacket>) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.cache.contains_key(stem) {
+            return;
+        }
+        if base.identity().starts_with(crate::generation::terrain_cache::UNIQUE_BASE) {
+            state.fallback_ids.entry(Arc::from(stem)).or_insert_with(|| Arc::from(base.identity()));
+        }
+        state.cache.insert(Arc::from(stem), base);
+    }
     /// Release cached biome base packets (~42 MiB each) when window production is idle.
     /// Rebuilds lazily on demand if another window of that biome is produced later.
     pub fn release_idle(&self) -> usize {
+        self.release_idle_except(None)
+    }
+    pub fn release_idle_except(&self, keep: Option<&str>) -> usize {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let freed: usize = state.cache.values().map(|b| b.byte_len()).sum();
-        state.cache.clear();
+        let mut freed = 0usize;
+        state.cache.retain(|stem, base| {
+            if keep.is_some_and(|k| stem.as_ref() == k) {
+                true
+            } else {
+                freed += base.byte_len();
+                false
+            }
+        });
         state.cache.shrink_to_fit();
         freed
     }
@@ -753,5 +785,47 @@ mod source_identity_tests {
             .load_with("act2_desert", || Ok((minimal_base(), Arc::from(""), "test")))
             .unwrap();
         assert_eq!(second.identity(), first.identity(), "fallback biome base identity must stay identical across release_idle");
+    }
+
+    #[test]
+    fn biome_bases_release_idle_except_keeps_only_pinned_biome() {
+        use crate::generation::terrain_cache::{BasePacket, HEADER_BYTES, MAGIC, RING_DIMENSION};
+        let minimal_base = |fill: u8| -> Arc<[u8]> {
+            let mut raw = vec![0u8; HEADER_BYTES];
+            raw[..8].copy_from_slice(MAGIC);
+            raw[8..12].copy_from_slice(&RING_DIMENSION.to_le_bytes());
+            raw[12..16].copy_from_slice(&RING_DIMENSION.to_le_bytes());
+            raw.extend_from_slice(&1u32.to_le_bytes());
+            for v in [10u32, 2, 2, 1, 1, 0] {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            raw.extend_from_slice(&16u32.to_le_bytes());
+            raw.extend_from_slice(&[fill; 16]);
+            raw.into()
+        };
+        let bases = BiomeBases::default();
+        let desert = bases
+            .load_with("act2_desert", || Ok((minimal_base(1), Arc::from("src-desert"), "test")))
+            .unwrap();
+        let jungle = bases
+            .load_with("act3_jungle", || Ok((minimal_base(2), Arc::from("src-jungle"), "test")))
+            .unwrap();
+        let lava_first = Arc::new(BasePacket::parse_named(minimal_base(3), Arc::from("src-lava")).unwrap());
+        let lava_dup = Arc::new(BasePacket::parse_named(minimal_base(4), Arc::from("src-lava-dup")).unwrap());
+        bases.insert_prewarmed("act4_lava", lava_first.clone());
+        bases.insert_prewarmed("act4_lava", lava_dup);
+        let lava_hit = bases.load_with("act4_lava", || panic!("prewarmed biome must hit cache")).unwrap();
+        assert!(Arc::ptr_eq(&lava_hit, &lava_first), "insert_prewarmed must not overwrite an existing entry");
+        assert_eq!(bases.resident(), vec![Arc::from("act2_desert"), Arc::from("act3_jungle"), Arc::from("act4_lava")]);
+
+        let freed = bases.release_idle_except(Some("act2_desert"));
+        assert_eq!(freed, jungle.byte_len() + lava_first.byte_len());
+        assert_eq!(bases.resident(), vec![Arc::from("act2_desert")]);
+        let desert_hit = bases.load_with("act2_desert", || panic!("pinned biome must stay resident")).unwrap();
+        assert!(Arc::ptr_eq(&desert_hit, &desert));
+
+        let freed_rest = bases.release_idle();
+        assert_eq!(freed_rest, desert.byte_len());
+        assert!(bases.resident().is_empty());
     }
 }

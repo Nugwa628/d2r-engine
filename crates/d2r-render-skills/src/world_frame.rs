@@ -212,6 +212,7 @@ pub struct WorldFrameDetail {
     pub particle_select_us: u32,
     pub particle_update_us: u32,
     pub particle_encode_us: u32,
+    pub particle_wait_us: u64,
     /// GPU pass times of the newest finished GPU frame, a few frames old; None without timestamp queries.
     pub gpu_shadow_us: Option<u32>,
     pub gpu_standard_us: Option<u32>,

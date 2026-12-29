@@ -39,9 +39,12 @@ pub fn enabled() -> bool {
 pub(super) mod observation;
 use observation::{Run, WorkerScope};
 
+type FinishJob = (u64, Instant, wgpu::CommandEncoder, usize, u64);
+
 enum Msg {
     Observe(mpsc::Sender<Run>),
     FinisherFailed,
+    Empty(u64),
     Done(u64, wgpu::CommandBuffer, b9::FinishTiming, (u64, usize)), // + (frame, segment tag) (timeline)
     /// Reply once every segment with a sequence number below the target has been submitted.
     Flush(u64, mpsc::Sender<b9::FinishTiming>),
@@ -80,7 +83,7 @@ impl<T> InOrder<T> {
 struct Early {
     failures: b9::WorkerFailures,
     observing: Option<Arc<WorkerScope>>,
-    jobs: Option<mpsc::Sender<(u64, Instant, wgpu::CommandEncoder, usize, u64)>>, // + segment index in the frame; bundles HOOK: + frame
+    jobs: Option<mpsc::Sender<FinishJob>>,
     to_submitter: Option<mpsc::Sender<Msg>>,
     threads: Vec<std::thread::JoinHandle<()>>,
     submitter: Option<std::thread::JoinHandle<()>>,
@@ -112,6 +115,7 @@ fn fin_slot(idx: usize) -> crate::frame_trace::Slot {
         TAG_UPLOAD | TAG_BELT => Slot::FinUploadNs,
         TAG_DISPLAY | TAG_UI => Slot::FinDisplayNs,
         TAG_SMAA => Slot::FinSmaaNs,
+        TAG_HAIR | TAG_PARTICLES => Slot::FinSeg4Ns,
         i => [Slot::FinSeg0Ns, Slot::FinSeg1Ns, Slot::FinSeg2Ns, Slot::FinSeg3Ns, Slot::FinSeg4Ns][i.min(4)],
     }
 }
@@ -173,6 +177,10 @@ pub const TAG_DISPLAY: usize = 12;
 pub const TAG_SMAA: usize = 13;
 /// Trace tag of the host's UI segment ([`SegmentQueue::end`]).
 pub const TAG_UI: usize = 16;
+/// Trace tag of the hair / weighted transparency segment split ahead of late particles.
+pub const TAG_HAIR: usize = 17;
+/// Trace tag of the late particle segment ([`SegmentQueue::reserve`]).
+pub const TAG_PARTICLES: usize = 18;
 /// The display chain is pushed as segments of its own, so the frame's last encoder
 /// (frame-end stamp, present copy, resolve) that the frame thread finishes is small, and the chain's finish runs on
 /// finisher threads; same commands, same order, one queue. `D2R_SPLIT_FINAL`: 2 = display, then SMAA and final,
@@ -245,10 +253,10 @@ enum SubmitMode {
 
 struct Submitter {
     queue: wgpu::Queue,
-    order: InOrder<wgpu::CommandBuffer>,
+    order: InOrder<Option<wgpu::CommandBuffer>>,
     waiting: Vec<(u64, mpsc::Sender<b9::FinishTiming>)>,
     timing: b9::FinishTiming,
-    tags: BTreeMap<u64, usize>,
+    tags: BTreeMap<u64, (u64, usize)>,
     index: Option<wgpu::SubmissionIndex>,
     ending: Option<(u64, Option<After>, Ticket)>,
 }
@@ -266,6 +274,36 @@ impl Submitter {
         }
     }
 
+    fn submit_run<const OBSERVE: bool>(
+        &mut self,
+        first: u64,
+        run: Vec<Option<wgpu::CommandBuffer>>,
+        fallback_frame: u64,
+        observer: &mut Option<mpsc::Sender<Run>>,
+    ) {
+        if run.is_empty() {
+            return;
+        }
+        let last = self.order.next() - 1;
+        let bufs: Vec<wgpu::CommandBuffer> = run.into_iter().flatten().collect();
+        if !bufs.is_empty() {
+            let (frame, last_tag) = self.tags.range(..=last).next_back().map_or((fallback_frame, -1), |(_, &(f, t))| (f, t as i64));
+            let trace_start = Instant::now();
+            tl::ev_at(frame, "submit_begin", bufs.len() as i64);
+            let index = self.queue.submit(bufs);
+            self.index = Some(index.clone());
+            tl::ev_at(frame, "submit_end", last_tag);
+            if OBSERVE
+                && let Some(sender) = observer.as_ref()
+                && sender.send(Run { segments: first..self.order.next(), index }).is_err()
+            {
+                *observer = None;
+            }
+            crate::frame_trace::add_since(crate::frame_trace::Slot::SubmitEarlyNs, trace_start);
+        }
+        self.tags.retain(|s, _| *s > last);
+    }
+
     // One receive loop per mode. The ordinary specialization has no observer
     // branch or channel send on a submitted run. An arm changes mode in FIFO
     // order before its first job can finish. A flush keeps the ordering state.
@@ -276,28 +314,19 @@ impl Submitter {
             match m {
                 Msg::FinisherFailed => return SubmitMode::Stopped,
                 Msg::Observe(sender) => return SubmitMode::Observed(sender),
+                Msg::Empty(seq) => {
+                    let first = if OBSERVE { self.order.next() } else { 0 };
+                    let run = self.order.add(seq, None);
+                    self.submit_run::<OBSERVE>(first, run, 0, &mut observer);
+                }
                 Msg::Done(seq, commands, t, (frame, idx)) => {
-                    self.tags.insert(seq, idx);
+                    self.tags.insert(seq, (frame, idx));
                     self.timing.queue_ms = self.timing.queue_ms.max(t.queue_ms);
                     self.timing.wall_ms = self.timing.wall_ms.max(t.wall_ms);
                     self.timing.cycles = self.timing.cycles.max(t.cycles);
                     let first = if OBSERVE { self.order.next() } else { 0 };
-                    let run = self.order.add(seq, commands);
-                    if !run.is_empty() {
-                        let trace_start = Instant::now();
-                        tl::ev_at(frame, "submit_begin", run.len() as i64);
-                        let index = self.queue.submit(run);
-                        self.index = Some(index.clone());
-                        let last = self.order.next() - 1; // Tag of the run's last segment
-                        tl::ev_at(frame, "submit_end", self.tags.get(&last).map_or(-1, |t| *t as i64));
-                        if OBSERVE && let Some(sender) = &observer
-                            && sender.send(Run { segments: first..self.order.next(), index }).is_err()
-                        {
-                            observer = None;
-                        }
-                        self.tags.retain(|s, _| *s > last);
-                        crate::frame_trace::add_since(crate::frame_trace::Slot::SubmitEarlyNs, trace_start);
-                    }
+                    let run = self.order.add(seq, Some(commands));
+                    self.submit_run::<OBSERVE>(first, run, frame, &mut observer);
                 }
                 Msg::Flush(target, reply) => self.waiting.push((target, reply)),
                 Msg::End(target, after, ticket) => self.ending = Some((target, after, ticket)),
@@ -324,6 +353,50 @@ impl Submitter {
     }
 }
 
+/// A pre-allocated sequence slot on [`SegmentQueue`] that a worker fills via [`Self::submit`] or [`Self::skip`].
+pub(crate) struct ReservedSegment {
+    seq: u64,
+    tag: usize,
+    frame: u64,
+    jobs: Option<mpsc::Sender<FinishJob>>,
+    to_submitter: Option<mpsc::Sender<Msg>>,
+}
+
+impl ReservedSegment {
+    pub(crate) fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub(crate) fn submit(mut self, encoder: wgpu::CommandEncoder) {
+        let jobs = self.jobs.take();
+        let to_submitter = self.to_submitter.take();
+        tl::ev_at(self.frame, "push", self.tag as i64);
+        if let Some(tx) = jobs {
+            if tx.send((self.seq, Instant::now(), encoder, self.tag, self.frame)).is_err() {
+                if let Some(sub) = to_submitter {
+                    let _ = sub.send(Msg::FinisherFailed);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn skip(mut self) {
+        let _ = self.jobs.take();
+        if let Some(sub) = self.to_submitter.take() {
+            let _ = sub.send(Msg::Empty(self.seq));
+        }
+    }
+}
+
+impl Drop for ReservedSegment {
+    fn drop(&mut self) {
+        let _ = self.jobs.take();
+        if let Some(sub) = self.to_submitter.take() {
+            let _ = sub.send(Msg::FinisherFailed);
+        }
+    }
+}
+
 /// Same calls as [`b9::Finisher`]: `push`, `collect`, `last_timing`.
 pub struct SegmentQueue {
     inner: Inner,
@@ -346,7 +419,7 @@ impl SegmentQueue {
             return Ok(Self { inner: Inner::Former(b9::Finisher::try_start(n, failures)?), last: b9::FinishTiming::default(), failed: None });
         }
         println!("906 submit: segments submitted early and in order on a submitter thread (D2R_SEGMENT_SUBMIT=0 off)");
-        let (jobs_tx, jobs_rx) = mpsc::channel::<(u64, Instant, wgpu::CommandEncoder, usize, u64)>(); // draws HOOK; bundles HOOK: + frame
+        let (jobs_tx, jobs_rx) = mpsc::channel::<FinishJob>();
         let jobs_rx = Arc::new(Mutex::new(jobs_rx));
         let (sub_tx, sub_rx) = mpsc::channel::<Msg>();
         let mut pool = Early { failures, observing: None, jobs: Some(jobs_tx), to_submitter: Some(sub_tx.clone()), threads: Vec::with_capacity(n), submitter: None, base, next: 0, frame_base: 0, tagged: 0 };
@@ -423,6 +496,28 @@ impl SegmentQueue {
     pub fn push_tag(&mut self, encoder: wgpu::CommandEncoder, tag: usize) {
         self.flush_belt();
         self.push_tag_raw(encoder, tag);
+    }
+    /// Reserves the next in-order sequence slot for an asynchronous encoder filled off the frame thread.
+    pub(crate) fn reserve(&mut self, tag: usize) -> Result<ReservedSegment, String> {
+        self.check()?;
+        self.flush_belt();
+        self.check()?;
+        let Inner::Early(e) = &mut self.inner else {
+            return Err("reserve: segments are not submitted early".into());
+        };
+        let jobs = e.jobs.clone().ok_or_else(|| "segment queue closed".to_string())?;
+        let to_submitter = e.to_submitter.clone().ok_or_else(|| "segment queue closed".to_string())?;
+        let seq = e.next;
+        e.next += 1;
+        e.tagged += 1;
+        tl::ev("reserve", tag as i64);
+        Ok(ReservedSegment {
+            seq,
+            tag,
+            frame: tl::frame(),
+            jobs: Some(jobs),
+            to_submitter: Some(to_submitter),
+        })
     }
     /// The frame-thread belt's copies staged since the last push (`frame_upload::take_encoder`), pushed as a
     /// segment of their own ahead of the next one.
@@ -501,20 +596,25 @@ impl SegmentQueue {
     /// Ends the frame without waiting for its segments: once they are submitted, the submit thread runs `after` and
     /// finishes the pending frame ([`super::frame_end`]).
     pub(crate) fn end(&mut self, after: Option<After>) -> Result<(), String> {
+        self.end_for(super::frame_end::next_frame_seq(), after)
+    }
+
+    /// As [`Self::end`], binding the frame-end ticket to `frame_seq`.
+    pub(crate) fn end_for(&mut self, frame_seq: u64, after: Option<After>) -> Result<(), String> {
         self.flush_belt();
         crate::frame_upload::pause();
         self.check()?;
-        let ended = self.end_inner(after);
+        let ended = self.end_inner(frame_seq, after);
         self.note(ended)
     }
 
-    fn end_inner(&mut self, after: Option<After>) -> Result<(), String> {
+    fn end_inner(&mut self, frame_seq: u64, after: Option<After>) -> Result<(), String> {
         let Inner::Early(e) = &mut self.inner else { return Err("frame end: segments are not submitted early".into()) };
         e.observing = None;
         e.frame_base = e.next;
         e.tagged = 0;
         let sender = e.to_submitter.as_ref().ok_or("segment queue closed")?;
-        sender.send(Msg::End(e.next, after, Ticket::open())).map_err(|_| "segment submitter exited before the frame end".to_string())
+        sender.send(Msg::End(e.next, after, Ticket::open_for(frame_seq))).map_err(|_| "segment submitter exited before the frame end".to_string())
     }
     /// The timing of a frame ended with [`Self::end`].
     pub(crate) fn set_last_timing(&mut self, timing: b9::FinishTiming) {
@@ -649,5 +749,63 @@ mod submit_tests {
         // Only the parse; the process environment is shared by the tests, so it is not changed here.
         let off = |v: &str| v.trim() != "0";
         assert!(!off("0") && off("1") && off(""));
+    }
+
+    #[test]
+    fn reserved_segments_submit_in_strict_seq_order_and_skip_advances_order() {
+        let _turn = super::super::frame_end::TEST_TURN.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = super::super::frame_end::take();
+
+        let mut o: InOrder<Option<&str>> = InOrder::default();
+        assert!(o.add(2, Some("display")).is_empty());
+        assert!(o.add(1, None).is_empty());
+        assert_eq!(o.add(0, Some("hair")), vec![Some("hair"), None, Some("display")]);
+        assert_eq!(o.next(), 3);
+        assert_eq!(o.add(3, None), vec![None]);
+        assert_eq!(o.next(), 4);
+
+        let (device, wgpu_queue) = noop_device();
+        let mut queue = SegmentQueue::try_start(2, &wgpu_queue, Default::default()).unwrap();
+        let r0 = queue.reserve(super::TAG_HAIR).unwrap();
+        let r1 = queue.reserve(super::TAG_PARTICLES).unwrap();
+        assert_eq!((r0.seq(), r1.seq()), (0, 1));
+        queue.push(device.create_command_encoder(&Default::default()));
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        queue.end(Some(Box::new(move |_| {
+            done_tx.send(()).unwrap();
+        }))).unwrap();
+
+        assert!(done_rx.recv_timeout(std::time::Duration::from_millis(50)).is_err(), "frame end waits for reserved slots");
+        r1.skip();
+        assert!(done_rx.recv_timeout(std::time::Duration::from_millis(50)).is_err(), "skipping seq 1 must still wait for seq 0");
+        r0.submit(device.create_command_encoder(&Default::default()));
+
+        done_rx.recv_timeout(std::time::Duration::from_secs(2)).expect("frame end runs once seq 0 submits and seq 1 skips");
+        let ended = super::super::frame_end::take().unwrap().unwrap();
+        assert!(ended.index.is_some());
+
+        let r2 = queue.reserve(super::TAG_PARTICLES).unwrap();
+        r2.skip();
+        assert!(queue.collect_checked().unwrap().is_empty());
+        queue.finish();
+    }
+
+    #[test]
+    fn dropped_unfilled_reserved_segment_fails_frame_end_without_deadlock() {
+        let _turn = super::super::frame_end::TEST_TURN.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = super::super::frame_end::take();
+        let (device, wgpu_queue) = noop_device();
+        let mut queue = SegmentQueue::try_start(2, &wgpu_queue, Default::default()).unwrap();
+        let reserved = queue.reserve(super::TAG_PARTICLES).unwrap();
+        queue.push(device.create_command_encoder(&Default::default()));
+        queue.end(Some(Box::new(|_| panic!("after must not run when a reserved segment is dropped")))).unwrap();
+
+        drop(reserved);
+        let ended = super::super::frame_end::take().unwrap();
+        assert!(ended.is_err());
+        assert!(queue.note(ended).is_err());
+        assert_lost(&mut queue, &device);
+        queue.finish();
     }
 }

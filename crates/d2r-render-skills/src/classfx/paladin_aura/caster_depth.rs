@@ -33,6 +33,7 @@ const DEPTH_SHADER: &str = r#"
 }
 "#;
 
+#[derive(Clone)]
 pub struct CasterDepth {
     scene: TextureView,
     before: Texture,

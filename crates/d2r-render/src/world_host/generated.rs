@@ -1795,12 +1795,146 @@ pub fn compute_setup_facts() -> Value {
     v
 }
 
+pub(crate) struct JoinedSeedMeta {
+    level_start_hd: Option<[f32; 2]>,
+    first_centre_tiles: [f32; 2],
+    pub(crate) joined_levels: Vec<d2r_map::generation::seed_world::JoinedLevel>,
+}
+
+pub(crate) struct SeedPlanMeta {
+    pub plan_levels: Vec<(String, [i64; 4])>,
+    pub act_offset: Option<([i32; 2], bool)>,
+    pub seed_facts: Value,
+    pub joined: Option<JoinedSeedMeta>,
+}
+
+pub(crate) fn shared_expansions(root: &Path) -> d2r_map::generation::assembly::ExpansionCache {
+    if std::env::var("D2R_EXPANSIONS_SHARED").is_ok_and(|v| v.trim() == "0") {
+        Default::default()
+    } else {
+        d2r_map::generation::assembly::ExpansionCache::of_root(root)
+    }
+}
+
+pub(crate) fn plan_engine_config(max_pieces: usize) -> EngineConfig {
+    EngineConfig { max_pieces: max_pieces.max(3), max_neighbourhoods: 3 }
+}
+
+pub(crate) fn build_seed_plan(
+    root: &Path,
+    seed: u32,
+    difficulty: usize,
+    level: &str,
+    source: d2r_map::generation::window_producer::SourceFactory,
+) -> Result<(d2r_map::placement::MapPlan, SeedPlanMeta), String> {
+    use d2r_map::generation::seed_pairing::UserSeed;
+    use d2r_map::generation::seed_world::{PlanOptions, SeedGenerator, level_ref, level_refs};
+    let opts = PlanOptions { variation: d2r_map::generation::window_producer::variation_factory(source) };
+    if level.contains('+') {
+        let ids = level_refs(level).ok_or_else(|| format!("--level {level}: unknown level name or id"))?;
+        let t = Instant::now();
+        let mut g = SeedGenerator::open(root).map_err(|e| e.to_string())?;
+        let j = g.joined_plan(UserSeed::CommandLine(seed), difficulty, &ids, &opts).map_err(|e| e.to_string())?;
+        let first_centre_tiles = j.level_centre_tiles(ids[0]).ok_or("joined plan lacks its first level")?;
+        let level_start_hd = j.level_start_hd(ids[0]);
+        let plan_levels = j
+            .levels
+            .iter()
+            .map(|l| (l.name.to_string(), [l.offset_tiles[0] as i64, l.offset_tiles[1] as i64, l.size_tiles[0] as i64, l.size_tiles[1] as i64]))
+            .collect();
+        let seed_facts = json!({
+            "mapSeed": seed,
+            "difficulty": difficulty,
+            "levels": j.levels.iter().map(|l| json!({"level":l.level,"name":l.name,"originTiles":l.origin_tiles,"sizeTiles":l.size_tiles,"offsetTiles":l.offset_tiles})).collect::<Vec<_>>(),
+            "planSizeCells": j.plan.size_cells,
+            "playStartHd": [first_centre_tiles[0] * 10., first_centre_tiles[1] * 10.],
+            "seedPlanMs": t.elapsed().as_secs_f64() * 1e3,
+        });
+        let lv: Vec<_> = j.levels.iter().map(|l| (l.origin_tiles, l.offset_tiles)).collect();
+        let act_offset = crate::map_grass::grass_frame::joined_offset(&lv);
+        let meta = SeedPlanMeta {
+            plan_levels,
+            act_offset,
+            seed_facts,
+            joined: Some(JoinedSeedMeta { level_start_hd, first_centre_tiles, joined_levels: j.levels }),
+        };
+        Ok((j.plan, meta))
+    } else {
+        let id = level_ref(level).ok_or_else(|| format!("--level {level}: unknown level name or id"))?;
+        let t = Instant::now();
+        let mut g = SeedGenerator::open(root).map_err(|e| e.to_string())?;
+        let p = g.act1_level_plan(UserSeed::CommandLine(seed), difficulty, id, &opts).map_err(|e| e.to_string())?;
+        let mut seed_facts = p.facts_json();
+        seed_facts["seedPlanMs"] = json!(t.elapsed().as_secs_f64() * 1e3);
+        let plan_levels = vec![(p.level.name.to_string(), [0, 0, p.level.size_tiles[0] as i64, p.level.size_tiles[1] as i64])];
+        let meta = SeedPlanMeta {
+            plan_levels,
+            act_offset: Some((p.level.origin_tiles, true)),
+            seed_facts,
+            joined: None,
+        };
+        Ok((p.plan, meta))
+    }
+}
+
+fn apply_seed_plan_globals(
+    root: &Path,
+    plan: &d2r_map::placement::MapPlan,
+    meta: &mut SeedPlanMeta,
+) -> Result<(), String> {
+    use crate::map_grass::grass_frame as gf;
+    if let Some(joined) = &meta.joined {
+        let c = joined.first_centre_tiles;
+        println!(
+            "906 play start: {}",
+            match joined.level_start_hd {
+                Some(s) => format!("[{:.0},{:.0}] original type-0 level point of the first level (towns preset special tile, main 30 sub 0)", s[0], s[1]),
+                None => format!("[{:.0},{:.0}] level centre (fallback: no single type-0 level point)", c[0] * 10., c[1] * 10.),
+            }
+        );
+        if crate::world_host::rof::start().is_some() {
+            let g = d2r_map::generation::seed_world::SeedGenerator::open(root).map_err(|e| e.to_string())?;
+            let j = d2r_map::generation::seed_world::JoinedPlan {
+                plan: plan.clone(),
+                levels: joined.joined_levels.clone(),
+            };
+            if let Some(s) = crate::world_host::rof::play_start_joined(root, g.tables(), &j) {
+                play_start_set(s);
+            }
+        }
+        play_start_set(joined.level_start_hd.unwrap_or([c[0] * 10., c[1] * 10.]));
+        plan_levels_set(meta.plan_levels.clone());
+        println!("906 seed plan (joined): {}", meta.seed_facts);
+        match meta.act_offset {
+            Some((d, same)) => {
+                gf::set_act_offset_tiles(d);
+                if !same {
+                    println!("906 grass frame: WARNING the joined levels disagree on act - plan tiles; the first level's {d:?} is used");
+                }
+            }
+            None => gf::clear_act_offset(),
+        }
+        println!("906 {}", gf::status());
+    } else {
+        plan_levels_set(meta.plan_levels.clone());
+        if crate::world_host::rof::start().is_some() {
+            let g = d2r_map::generation::seed_world::SeedGenerator::open(root).map_err(|e| e.to_string())?;
+            if let Some(s) = crate::world_host::rof::play_start(root, g.tables(), plan) {
+                play_start_set(s);
+                meta.seed_facts["playStartHd"] = json!(s);
+            }
+        }
+        println!("906 seed plan: {}", meta.seed_facts);
+        if let Some((d, _)) = meta.act_offset {
+            gf::set_act_offset_tiles(d);
+        }
+        println!("906 {}", gf::status());
+    }
+    Ok(())
+}
+
 pub fn runtime_producer(root: &Path, max_pieces: usize, plan: Option<&PlanArg>, requested_start: Option<[f64; 2]>) -> Result<(Producer, PieceSource, Value), Any> {
     lap("runtime producer: start");
-    // prep B12 W1c: the terrain compute (second device, lift, pipeline) is set up on its own
-    // thread from here and joined at the first dispatch, so inputs, plan, piece 0, neighbourhood
-    // 0 and the CPU stages of the start windows run meanwhile. D2R_LAZY_COMPUTE=0 sets it up
-    // here first, as before (comparison).
     let lazy = std::env::var("D2R_LAZY_COMPUTE").map_or(true, |v| v != "0");
     let compute = shared_compute(root);
     let _ = PLAN_ROOT.set(root.to_path_buf());
@@ -1812,13 +1946,11 @@ pub fn runtime_producer(root: &Path, max_pieces: usize, plan: Option<&PlanArg>, 
     lap("producer inputs (pipeline17)");
     let mut plan_json = Value::Null;
     let mut seed_facts = Value::Null;
-    // Only a seed plan knows its act tiles; any other plan (or none) keeps the plan frame.
+    let mut prewarmed_plan = None;
     crate::map_grass::grass_frame::clear_act_offset();
     if let Some(PlanArg::Hybrid(path, journal)) = plan {
         let spec: d2r_map::generation::hybrid::Spec = serde_json::from_slice(&std::fs::read(path)?)?;
         let runtime = Arc::new(d2r_map::generation::hybrid::Runtime::open_at(root, &spec, journal, requested_start)?);
-        // Qualify a bounded slice of a walk that started in the central chart.
-        // The journal still validates the spawn and the live threshold stays at its default.
         #[cfg(feature = "hybrid-crossing-fixture")]
         let runtime = if std::env::var_os("D2R_HYBRID_FIXTURE_START_FRAME").is_some() {
             let initial = spec.pieces.iter().find(|piece| piece.id == spec.start_piece)
@@ -1838,90 +1970,60 @@ pub fn runtime_producer(root: &Path, max_pieces: usize, plan: Option<&PlanArg>, 
         plan_json = serde_json::to_value(&spec)?;
         inputs.pieces = d2r_map::generation::window_producer::PieceProvider::Hybrid(runtime);
     } else if let Some(arg) = plan {
-        let plan = match arg {
-            PlanArg::File(p) => serde_json::from_slice::<d2r_map::placement::MapPlan>(&std::fs::read(p)?)?,
-            PlanArg::Hybrid(..) => unreachable!("hybrid uses the sparse source"),
-            PlanArg::Piece(spec, seed) => d2r_map::placement::standalone_plan(&inputs.layout, spec, *seed).map_err(|e| e.to_string())?,
-            PlanArg::Seed { seed, difficulty, level } if level.contains('+') => {
-                use d2r_map::generation::seed_world::{PlanOptions, SeedGenerator, level_refs};
-                let ids = level_refs(level).ok_or_else(|| format!("--level {level}: unknown level name or id"))?;
-                let t = Instant::now();
-                let mut g = SeedGenerator::open(root).map_err(|e| e.to_string())?;
-                let opts = PlanOptions { variation: d2r_map::generation::window_producer::variation_factory(inputs.source.clone()) };
-                let j = g.joined_plan(d2r_map::generation::seed_pairing::UserSeed::CommandLine(*seed), *difficulty, &ids, &opts).map_err(|e| e.to_string())?;
-                let c = j.level_centre_tiles(ids[0]).ok_or("joined plan lacks its first level")?;
-                // The original town start = the level's type-0 level point (coldplains bb602293:
-                // DRLG_PresetMapScan / LevelPointFind, function [C], type 0 as the Act I start [I]); else the centre.
-                let start = j.level_start_hd(ids[0]);
-                println!("906 play start: {}", match start { Some(s) => format!("[{:.0},{:.0}] original type-0 level point of the first level (towns preset special tile, main 30 sub 0)", s[0], s[1]), None => format!("[{:.0},{:.0}] level centre (fallback: no single type-0 level point)", c[0] * 10., c[1] * 10.) });
-                // A harness entrance start inside the joined plan (the first set start wins).
-                if let Some(s) = crate::world_host::rof::play_start_joined(root, g.tables(), &j) {
-                    play_start_set(s);
-                }
-                play_start_set(start.unwrap_or([c[0] * 10., c[1] * 10.]));
-                plan_levels_set(j.levels.iter().map(|l| (l.name.to_string(), [l.offset_tiles[0] as i64, l.offset_tiles[1] as i64, l.size_tiles[0] as i64, l.size_tiles[1] as i64])).collect());
-                seed_facts = json!({"mapSeed":seed,"difficulty":difficulty,"levels":j.levels.iter().map(|l| json!({"level":l.level,"name":l.name,"originTiles":l.origin_tiles,"sizeTiles":l.size_tiles,"offsetTiles":l.offset_tiles})).collect::<Vec<_>>(),
-                    "planSizeCells":j.plan.size_cells,"playStartHd":[c[0] * 10., c[1] * 10.],"seedPlanMs":t.elapsed().as_secs_f64() * 1e3});
-                println!("906 seed plan (joined): {seed_facts}");
-                // The act-tile offset of the joined plan: terrain composite and grass/Clutter frame.
-                {
-                    use crate::map_grass::grass_frame as gf;
-                    let lv: Vec<_> = j.levels.iter().map(|l| (l.origin_tiles, l.offset_tiles)).collect();
-                    match gf::joined_offset(&lv) {
-                        Some((d, same)) => {
-                            gf::set_act_offset_tiles(d);
-                            if !same {
-                                println!("906 grass frame: WARNING the joined levels disagree on act - plan tiles; the first level's {d:?} is used");
-                            }
-                        }
-                        None => gf::clear_act_offset(),
-                    }
-                    println!("906 {}", gf::status());
-                }
-                j.plan
-            }
+        match arg {
             PlanArg::Seed { seed, difficulty, level } => {
-                use d2r_map::generation::seed_world::{PlanOptions, SeedGenerator, level_ref};
-                let id = level_ref(level).ok_or_else(|| format!("--level {level}: unknown level name or id"))?;
-                let t = Instant::now();
-                let mut g = SeedGenerator::open(root).map_err(|e| e.to_string())?;
-                let opts = PlanOptions { variation: d2r_map::generation::window_producer::variation_factory(inputs.source.clone()) };
-                let p = g
-                    .act1_level_plan(d2r_map::generation::seed_pairing::UserSeed::CommandLine(*seed), *difficulty, id, &opts)
-                    .map_err(|e| e.to_string())?;
-                seed_facts = p.facts_json();
-                seed_facts["seedPlanMs"] = json!(t.elapsed().as_secs_f64() * 1e3);
-                // The one level of a single-level plan, so its levels.txt spawn list applies.
-                plan_levels_set(vec![(p.level.name.to_string(), [0, 0, p.level.size_tiles[0] as i64, p.level.size_tiles[1] as i64])]);
-                // Resolve the requested entrance or star from the generated level.
-                if let Some(s) = crate::world_host::rof::play_start(root, g.tables(), &p.plan) {
-                    play_start_set(s);
-                    seed_facts["playStartHd"] = json!(s);
+                let key = super::next_map_warm::NextMapKey::from_parts(root, *seed, *difficulty, level, inputs.anchor);
+                if let Some(mut prewarmed) = super::next_map_warm::take_or_join(&key) {
+                    apply_seed_plan_globals(root, &prewarmed.plan_pieces.plan, &mut prewarmed.seed_meta)?;
+                    seed_facts = prewarmed.seed_meta.seed_facts;
+                    plan_json = prewarmed.plan_json;
+                    d2r_map::generation::world::set_plan_tiles(prewarmed.plan_pieces.tiles)?;
+                    inputs.pieces = d2r_map::generation::window_producer::PieceProvider::Plan(prewarmed.plan_pieces);
+                    if let Some((stem, base)) = prewarmed.biome {
+                        if stem.as_ref() == d2r_map::terrain_packet::ACT1_OUTDOORS {
+                            inputs.terrain_base.insert_prewarmed(base);
+                        } else {
+                            inputs.terrain_bases.insert_prewarmed(&stem, base);
+                        }
+                    }
+                    prewarmed_plan = Some(prewarmed.plan);
+                } else {
+                    let (built_plan, mut meta) = build_seed_plan(root, *seed, *difficulty, level, inputs.source.clone())?;
+                    apply_seed_plan_globals(root, &built_plan, &mut meta)?;
+                    seed_facts = meta.seed_facts;
+                    plan_json = serde_json::to_value(&built_plan)?;
+                    inputs = inputs.with_plan(built_plan).map_err(|e| e.to_string())?;
+                    if let d2r_map::generation::window_producer::PieceProvider::Plan(p) = &inputs.pieces {
+                        d2r_map::generation::world::set_plan_tiles(p.tiles)?;
+                    }
                 }
-                println!("906 seed plan: {seed_facts}");
-                // A single-level plan starts at its level's act origin (terrain composite and grass/Clutter frame).
-                crate::map_grass::grass_frame::set_act_offset_tiles(p.level.origin_tiles);
-                println!("906 {}", crate::map_grass::grass_frame::status());
-                p.plan
             }
-        };
-        plan_json = serde_json::to_value(&plan)?;
-        inputs = inputs.with_plan(plan).map_err(|e| e.to_string())?;
-        if let d2r_map::generation::window_producer::PieceProvider::Plan(p) = &inputs.pieces {
-            // Plan mode: piece 0 = the whole plan, no corridor strip (window_piece & co).
-            d2r_map::generation::world::set_plan_tiles(p.tiles)?;
+            PlanArg::File(p) => {
+                let plan = serde_json::from_slice::<d2r_map::placement::MapPlan>(&std::fs::read(p)?)?;
+                plan_json = serde_json::to_value(&plan)?;
+                inputs = inputs.with_plan(plan).map_err(|e| e.to_string())?;
+                if let d2r_map::generation::window_producer::PieceProvider::Plan(p) = &inputs.pieces {
+                    d2r_map::generation::world::set_plan_tiles(p.tiles)?;
+                }
+            }
+            PlanArg::Hybrid(..) => unreachable!("hybrid uses the sparse source"),
+            PlanArg::Piece(spec, seed) => {
+                let plan = d2r_map::placement::standalone_plan(&inputs.layout, spec, *seed).map_err(|e| e.to_string())?;
+                plan_json = serde_json::to_value(&plan)?;
+                inputs = inputs.with_plan(plan).map_err(|e| e.to_string())?;
+                if let d2r_map::generation::window_producer::PieceProvider::Plan(p) = &inputs.pieces {
+                    d2r_map::generation::world::set_plan_tiles(p.tiles)?;
+                }
+            }
         }
     }
     lap("seed plan + engine");
-    // Definition expansions are kept for the process (per original-data root), so a later world, or the
-    // world after the character select scene, does not parse and expand the same definitions again.
-    // D2R_EXPANSIONS_SHARED=0: per engine, as before.
-    let expansions = if std::env::var("D2R_EXPANSIONS_SHARED").is_ok_and(|v| v.trim() == "0") {
-        Default::default()
-    } else {
-        d2r_map::generation::assembly::ExpansionCache::of_root(root)
+    let expansions = shared_expansions(root);
+    let cfg = plan_engine_config(max_pieces);
+    let engine = match prewarmed_plan {
+        Some(p) => Arc::new(WindowEngine::with_prewarmed_plan(inputs, cfg, expansions, p.piece0, p.hood0, Some(p.stamps))),
+        None => Arc::new(WindowEngine::with_expansions(inputs, cfg, expansions)),
     };
-    let engine = Arc::new(WindowEngine::with_expansions(inputs, EngineConfig { max_pieces: max_pieces.max(3), max_neighbourhoods: 3 }, expansions));
     // The compute facts (label, devices, setup and wait ms) are in the receipt's
     // generated.compute_setup once joined (compute_setup_facts); here only the route.
     let facts = json!({"terrainCompute":"908 terrain cache CS (GPU); device facts in generated.compute_setup","computeSetup":if lazy { "thread from the producer start, joined at the first dispatch (W1c)" } else { "before the inputs (D2R_LAZY_COMPUTE=0)" },

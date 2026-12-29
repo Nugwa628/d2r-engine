@@ -587,6 +587,7 @@ impl super::WorldScene {
     /// A clean slate between batch skills: the viewer reset key's cast side (`castapi::reset`, AUTHORED test
     /// feature, the game has no such key) ends every running cast instance, ticker and state. One console line.
     pub fn reset_casts(&mut self) -> String {
+        let _ = self.scene.join_particles();
         let line = mp::castapi::reset::reset_casts(&mut self.scene.p_streamer).line();
         mp::castapi::hydra::server::reset();
         mp::castapi::storm_server::reset();

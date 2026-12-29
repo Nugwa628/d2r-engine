@@ -185,13 +185,59 @@ pub fn begin_frame(device: &wgpu::Device, queue: &wgpu::Queue, frame: u64) {
     }
 }
 
-fn mark(enc: &mut wgpu::CommandEncoder, st: &mut State, k: usize, pass: usize, end: bool) {
-    let q = query_of(pass) + end as u32;
+/// Pre-reserved begin/end timestamp pair that a worker writes directly without locking `STATE`.
+#[derive(Clone)]
+pub struct ReservedPassStamp {
+    set: wgpu::QuerySet,
+    begin_idx: u32,
+    end_idx: u32,
+}
+
+impl ReservedPassStamp {
+    #[inline]
+    pub fn begin(&self, enc: &mut wgpu::CommandEncoder) {
+        write_mark(enc, &self.set, self.begin_idx);
+    }
+
+    #[inline]
+    pub fn end(&self, enc: &mut wgpu::CommandEncoder) {
+        write_mark(enc, &self.set, self.end_idx);
+    }
+}
+
+fn write_mark(enc: &mut wgpu::CommandEncoder, set: &wgpu::QuerySet, index: u32) {
     drop(enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some("1142 pass timestamp"),
-        timestamp_writes: Some(wgpu::ComputePassTimestampWrites { query_set: &st.set, beginning_of_pass_write_index: None, end_of_pass_write_index: Some(k as u32 * QUERIES + q) }),
+        timestamp_writes: Some(wgpu::ComputePassTimestampWrites { query_set: set, beginning_of_pass_write_index: None, end_of_pass_write_index: Some(index) }),
     }));
+}
+
+fn mark(enc: &mut wgpu::CommandEncoder, st: &mut State, k: usize, pass: usize, end: bool) {
+    let q = query_of(pass) + end as u32;
+    write_mark(enc, &st.set, k as u32 * QUERIES + q);
     st.slots[k].written |= 1u64 << (2 * pass + end as usize);
+}
+
+fn reserve_bits(pass: Pass) -> u64 {
+    0b11u64 << (2 * pass as usize)
+}
+
+fn query_pair(slot: usize, pass: Pass) -> (u32, u32) {
+    let base = slot as u32 * QUERIES + query_of(pass as usize);
+    (base, base + 1)
+}
+
+/// Reserves `pass` in the active frame slot and marks its begin/end bits written ahead of `resolve`.
+pub fn reserve_pass(pass: Pass) -> Option<ReservedPassStamp> {
+    let mut g = STATE.lock().ok()?;
+    let st = g.as_mut()?;
+    let k = st.cur?;
+    if (pass as usize >= NESTED_FROM && !split_on()) || !timed_passes().contains(&(pass as usize)) {
+        return None;
+    }
+    let (begin_idx, end_idx) = query_pair(k, pass);
+    st.slots[k].written |= reserve_bits(pass);
+    Some(ReservedPassStamp { set: st.set.clone(), begin_idx, end_idx })
 }
 
 fn stamp(enc: &mut wgpu::CommandEncoder, pass: Pass, end: bool) {
@@ -275,5 +321,84 @@ mod tests {
         // pass 0 both, pass 1 begin only, pass 12 both.
         let written = 0b11 | 0b0100 | 0b11 << 24;
         assert_eq!(ran_mask(written), 1 | 1 << 12);
+    }
+
+    #[test]
+    fn reserve_pass_marks_written_before_resolve_and_matches_ran_mask() {
+        let slot_idx = 2;
+        let expected_bits = reserve_bits(Pass::Particles);
+        assert_eq!(expected_bits, 0b11u64 << (2 * Pass::Particles as usize));
+        assert_eq!(ran_mask(expected_bits), 1 << (Pass::Particles as usize));
+        let expected_pair = query_pair(slot_idx, Pass::Particles);
+        assert_eq!(expected_pair, (slot_idx as u32 * QUERIES + query_of(Pass::Particles as usize), slot_idx as u32 * QUERIES + query_of(Pass::Particles as usize) + 1));
+
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                release();
+            }
+        }
+        let _reset = Reset;
+        release();
+        assert!(reserve_pass(Pass::Particles).is_none());
+
+        let device_and_queue = crate::block_on(async {
+            let mut noop = wgpu::InstanceDescriptor::new_without_display_handle();
+            noop.backends = wgpu::Backends::NOOP;
+            noop.backend_options.noop.enable = true;
+            let adapter = match wgpu::Instance::new(noop).request_adapter(&Default::default()).await {
+                Ok(a) => Ok(a),
+                Err(_) => wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle())
+                    .request_adapter(&Default::default())
+                    .await,
+            };
+            let Ok(adapter) = adapter else { return None };
+            if !adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+                return None;
+            }
+            adapter
+                .request_device(&wgpu::DeviceDescriptor { required_features: wgpu::Features::TIMESTAMP_QUERY, ..Default::default() })
+                .await
+                .ok()
+        });
+        let Some((device, queue)) = device_and_queue else { return };
+
+        let set = device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("test ts"), ty: wgpu::QueryType::Timestamp, count: QUERIES * RING as u32 });
+        let resolve_buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("test resolve"), size: STRIDE * RING as u64, usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+        let slots = (0..RING)
+            .map(|_| Slot {
+                readback: device.create_buffer(&wgpu::BufferDescriptor { label: Some("test readback"), size: BYTES, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
+                ready: Arc::new(AtomicBool::new(false)),
+                busy: false,
+                frame: 7,
+                written: 0,
+            })
+            .collect();
+        *STATE.lock().unwrap() = Some(State { set, resolve: resolve_buf, slots, period: queue.get_timestamp_period(), next: 3, cur: Some(slot_idx), resolved: None });
+
+        let stamp = reserve_pass(Pass::Particles).expect("Particles is always in timed_passes");
+        assert_eq!((stamp.begin_idx, stamp.end_idx), expected_pair);
+
+        {
+            let guard = STATE.lock().unwrap();
+            let st = guard.as_ref().unwrap();
+            assert_eq!(st.slots[slot_idx].written, expected_bits);
+            assert_eq!(ran_mask(st.slots[slot_idx].written), 1 << (Pass::Particles as usize));
+            let mut worker_enc = device.create_command_encoder(&Default::default());
+            stamp.begin(&mut worker_enc);
+            stamp.end(&mut worker_enc);
+            let _ = worker_enc.finish();
+        }
+
+        let mut resolve_enc = device.create_command_encoder(&Default::default());
+        resolve(&mut resolve_enc);
+        let _ = resolve_enc.finish();
+
+        let guard = STATE.lock().unwrap();
+        let st = guard.as_ref().unwrap();
+        assert_eq!(st.cur, None);
+        assert_eq!(st.resolved, Some(slot_idx));
+        assert_eq!(st.slots[slot_idx].written, expected_bits);
+        assert_eq!(ran_mask(st.slots[slot_idx].written), 1 << (Pass::Particles as usize));
     }
 }

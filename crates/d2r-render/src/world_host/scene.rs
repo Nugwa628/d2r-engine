@@ -1343,6 +1343,7 @@ pub const PHASES: [&str; NPH] = ["demand", "poll", "facts+gen", "residency", "pu
 /// [`Scene::hand_over`] takes them.
 struct LateEnd {
     frame: u64,
+    frame_seq: u64,
     encoder: Option<wgpu::CommandEncoder>,
     coverage: t::TerrainCoverage,
     model_coverage: sm::StandardCoverage,
@@ -1387,12 +1388,16 @@ macro_rules! frame_end {
 
 impl FrameEnd<'_> {
     fn hand_over(&mut self, ui: Option<wgpu::CommandEncoder>, after: Option<super::frame_end::After>) -> Result<(), String> {
-        let encoder = self.late_end.as_mut().and_then(|l| l.encoder.take()).ok_or("frame end: no open frame to hand over")?;
+        let (frame_seq, encoder) = self
+            .late_end
+            .as_mut()
+            .and_then(|l| Some((l.frame_seq, l.encoder.take()?)))
+            .ok_or("frame end: no open frame to hand over")?;
         self.finisher.push_tag(encoder, super::submit::TAG_UI);
         if let Some(ui) = ui {
             self.finisher.push_tag(ui, super::submit::TAG_UI);
         }
-        self.finisher.end(after)
+        self.finisher.end_for(frame_seq, after)
     }
     fn settle(mut self) -> Result<bool, String> {
         let settled = self.settle_inner();
@@ -1581,7 +1586,7 @@ pub struct Scene {
     /// Map anchor of the HD AudioEmitterComponents (independent of D2R_CAMP).
     pub emitter_anchor: Option<[f64; 3]>,
     pub env_objects: super::campfire::EnvObjects, // EnvEffect object modes (period of day, ClientFn table)
-    pub light_bytes: Option<crate::map_lights::LightGrid>,
+    pub light_bytes: Option<Arc<crate::map_lights::LightGrid>>,
     /// The per-tile lists the scene light buffers hold, and the tiled frames so far (log at 1 and 200).
     pub light_tiles: Option<crate::map_lights::TiledLights>,
     /// Reusable scratch and double-buffer for `tile_into` (zero 655 KiB alloc/memset per frame).
@@ -1702,8 +1707,13 @@ pub struct Scene {
     pub census: Option<rp::PlaneCensus>,
     pub generated: Option<GeneratedWorld>,
     pub refl_gpu: Option<refl::MapReflections>,
-    pub p_streamer: mp::ParticleStreamer,
-    pub p_gpu: mp::particle_gpu::MapParticlesGpu,
+    pub p_streamer: early_particles::ParticleSlot<mp::ParticleStreamer>,
+    pub p_gpu: early_particles::ParticleSlot<mp::particle_gpu::MapParticlesGpu>,
+    // Declared ahead of `finisher` so plain drops join the particle worker before SegmentQueue closes.
+    particle_worker: early_particles::LateParticleWorker,
+    pending_particle_error: Option<String>,
+    pub last_particle_wait_us: u64,
+    last_particle_draws: usize,
     /// Particle frame-ring draws this frame / ring capacity / shared bind groups (SCENE line).
     pub p_slots: [u64; 3],
     /// The cast effects converted after the first frame, until they arrived.
@@ -1900,13 +1910,16 @@ impl Scene {
     }
 
     pub(super) fn stop_worker_ingress(&mut self) {
+        self.join_particles_latch();
         self.lava.seal();
         self.glass.seal();
         self.world_extra.seal();
         self.water_job.seal();
         self.water_deferred.take();
         if let Some(g) = self.generated.as_mut() { g.scene.stop_piece_ingress(); }
-        self.p_streamer.footprints.jobs.cancel();
+        if let Some(ps) = self.p_streamer.as_mut() {
+            ps.footprints.jobs.cancel();
+        }
         self.workers.close_inputs();
     }
 
@@ -1917,11 +1930,13 @@ impl Scene {
     pub(super) fn finish_workers_with(&mut self, producers_stopped: impl FnOnce()) -> Result<(), String> {
         self.stop_worker_ingress();
         let pieces = self.generated.as_mut().map_or(Ok(()), |g| g.scene.finish_piece_worker());
-        let sources = super::scene_workers::outcomes([pieces, self.workers.finish(), self.p_streamer.footprints.jobs.finish(), self.water_job.finish()]);
+        let footprints = self.p_streamer.as_mut().map_or(Ok(()), |ps| ps.footprints.jobs.finish());
+        let sources = super::scene_workers::outcomes([pieces, self.workers.finish(), footprints, self.water_job.finish()]);
         self.lava.finish();
         self.world_extra.finish();
         self.binder.finish();
         let settled = self.settle().map(|_| ());
+        self.particle_worker.finish();
         self.finisher.finish();
         producers_stopped();
         let drained = self.drain_checked(); // Drive callbacks before joining frame-gated releases.
@@ -2833,8 +2848,12 @@ impl Scene {
             census: None,
             generated,
             refl_gpu: None,
-            p_streamer,
-            p_gpu,
+            p_streamer: early_particles::ParticleSlot::new(p_streamer),
+            p_gpu: early_particles::ParticleSlot::new(p_gpu),
+            particle_worker: early_particles::LateParticleWorker::new(),
+            pending_particle_error: None,
+            last_particle_wait_us: 0,
+            last_particle_draws: 0,
             p_slots: [0; 3],
             castbg,
             p_lit_images: false,
@@ -3162,11 +3181,17 @@ impl Scene {
         let headroom = self.args.vram_headroom_mib << 20;
         self.vram.filter(|_| headroom > 0).map(|(usage, budget)| crate::map_cows::release::Memory { usage, budget, headroom })
     }
+    pub(crate) fn memory_pressed(&self, prev: bool) -> bool {
+        self.cows.as_ref().is_some_and(|c| c.memory_pressed())
+            || crate::map_cows::release::pressed(prev, self.kind_memory())
+    }
     /// Residency counters for the run log (memory diagnosis).
     pub fn update_env_objects(&mut self) {
+        self.join_particles_latch();
+        let Some(ps) = self.p_streamer.as_mut() else { return };
         // EnvEffect objects (RogueBonfire) follow the period of day, written live into ObjectState.
         for s in self.env_objects.step(&self.env.clock, self.world_dt) {
-            let sims = self.p_streamer.set_object_state(s.program, s.mode);
+            let sims = ps.set_object_state(s.program, s.mode);
             if let Some(g) = self.generated.as_mut() {
                 g.camp_fx.set_object_state(s.program, s.mode);
             }
@@ -3180,12 +3205,14 @@ impl Scene {
     }
 
     pub fn step_background(&mut self, dt: f64) {
+        self.join_particles_latch();
         self.step_world_time(dt);
         if self.world_dt == 0. { return; }
         self.env.clock.advance(self.world_dt);
         self.update_env_objects();
-        self.p_streamer.advance_placements(self.world_time.seconds);
-        if self.camp.fire_lights_enabled() && let Some(n) = &self.p_streamer.native {
+        let Some(ps) = self.p_streamer.as_mut() else { return };
+        ps.advance_placements(self.world_time.seconds);
+        if self.camp.fire_lights_enabled() && let Some(n) = &ps.native {
             self.camp.light_only_lights(self.world_time.seconds, n, &mut self.light_sources);
         }
     }
@@ -3295,7 +3322,10 @@ impl Scene {
     }
 
     pub fn pause_for_legacy_2d(&mut self) -> usize {
-        mp::cast::pause_first_use(&mut self.p_streamer.casts);
+        self.join_particles_latch();
+        if let Some(ps) = self.p_streamer.as_mut() {
+            mp::cast::pause_first_use(&mut ps.casts);
+        }
         pause_uploads_for_legacy_2d(&mut self.uploads, &mut self.upload_started, &mut self.upload_progress_at)
     }
 
@@ -3342,6 +3372,7 @@ impl Scene {
     }
 
     pub fn shift_hybrid_origin(&mut self, delta: [f32; 2]) {
+        self.join_particles_latch();
         if let Some(avatars) = &mut self.player_actor {
             avatars.active_actor_mut().translate_root_xz(delta);
         }
@@ -3350,17 +3381,19 @@ impl Scene {
             at[0] += dx;
             at[2] += dz;
         }
-        if let Some(orbs) = &mut self.p_streamer.orbs {
-            for orb in &mut orbs.orbs {
-                orb.anchor[0] += dx;
-                orb.anchor[2] += dz;
-                orb.position[0] += dx;
-                orb.position[2] += dz;
+        if let Some(ps) = self.p_streamer.as_mut() {
+            if let Some(orbs) = &mut ps.orbs {
+                for orb in &mut orbs.orbs {
+                    orb.anchor[0] += dx;
+                    orb.anchor[2] += dz;
+                    orb.position[0] += dx;
+                    orb.position[2] += dz;
+                }
             }
-        }
-        for skull in &mut self.p_streamer.skulls {
-            skull.position[0] += dx;
-            skull.position[2] += dz;
+            for skull in &mut ps.skulls {
+                skull.position[0] += dx;
+                skull.position[2] += dz;
+            }
         }
         self.smaa.translate_history_xz(delta);
         if let Some(sr) = &mut self.sr { sr.request_reset(); }
@@ -3377,7 +3410,8 @@ impl Scene {
     }
 
     pub fn tick_live_orbs(&mut self, view: &[f32; 16], frame: &mp::experience_orbs::TimelineFrame) {
-        if let Some(orbs) = &mut self.p_streamer.orbs {
+        self.join_particles_latch();
+        if let Some(orbs) = self.p_streamer.as_mut().and_then(|ps| ps.orbs.as_mut()) {
             if let Err(e) = orbs.step_frame(view, frame) {
                 if orbs.report.errors.len() < 16 {
                     orbs.report.errors.push(e.to_string());
@@ -3387,15 +3421,22 @@ impl Scene {
     }
     /// The skull program `key` is loaded (else its orbs keep the walk-in pickup).
     pub fn skull_ready(&self, key: &str) -> bool {
-        self.p_streamer.catalogue.effects.contains_key(key)
+        self.p_streamer.as_ref().is_some_and(|ps| ps.catalogue.effects.contains_key(key))
     }
     /// This tick's flying skulls (consumed by the next `frame`; buffer reused).
     pub fn set_skulls(&mut self, d: &[mp::skull::SkullDraw]) {
-        self.p_streamer.skulls.clear();
-        self.p_streamer.skulls.extend_from_slice(d);
+        self.join_particles_latch();
+        if let Some(ps) = self.p_streamer.as_mut() {
+            ps.skulls.clear();
+            ps.skulls.extend_from_slice(d);
+        }
     }
     // diablo player actor (bounded block): this tick's player (y = sampled terrain floor) for the next `frame`.
     pub fn set_player(&mut self, at: [f32; 3], running: bool, dt: f32) {
+        self.join_particles_latch();
+        if !self.p_streamer.is_present() {
+            return;
+        }
         self.unit_at = Some(at);
         #[cfg(feature = "map-audio")]
         { let _h = d2r_assets::hitch::span("sound tick"); super::scene_hooks::sound_tick(at, dt); } // Sound clock + level ambience; hitch HOOK: span
@@ -3487,6 +3528,10 @@ impl Scene {
     /// monster cast overlays, stun overlays, missile sounds). Only the hero footprints read the avatar (others
     /// actors get theirs from `footprint::units`).
     fn world_fx(&mut self, dt: f32) {
+        self.join_particles_latch();
+        if !self.p_streamer.is_present() {
+            return;
+        }
         { let _h = d2r_assets::hitch::span("monster torch flames"); super::scene_hooks::item_fx_frame(&mut self.p_streamer, &self.args.root); } // monster HOOK (torch: Fallen torch flames start / hard kill); hitch HOOK: span
         { let _h = d2r_assets::hitch::span("monfx clip effects"); crate::map_particles::castapi::monfx::clip_fx_frame(&mut self.p_streamer, &self.args.root); } // Monster clip effects (shaman cast flash, Fallen rise, death sprays)
         let footsteps = std::mem::take(&mut self.avatar_footsteps);
@@ -3636,7 +3681,11 @@ impl Scene {
     }
     // diablo player actor (bounded block)
     pub fn player_receipt(&self) -> Option<Value> {
-        self.player_actor.as_ref().map(|a| json!({"active": a.active_actor().receipt(), "avatars": a.receipt(), "flame_circle": self.p_streamer.diablo_report().and_then(|r| serde_json::to_value(&r).ok())}))
+        self.player_actor.as_ref().map(|a| json!({
+            "active": a.active_actor().receipt(),
+            "avatars": a.receipt(),
+            "flame_circle": self.p_streamer.as_ref().and_then(|ps| ps.diablo_report()).and_then(|r| serde_json::to_value(&r).ok()),
+        }))
     }
     /// Skull core receipt (None = not loaded / withheld).
     pub fn camp_models_receipt(&self) -> Option<Value> {
@@ -3646,7 +3695,7 @@ impl Scene {
         self.skull_cores.as_ref().map(|(c, _, _)| c.receipt())
     }
     pub fn orbs_report(&self) -> mp::experience_orbs::OrbReport {
-        self.p_streamer.orbs_report()
+        self.p_streamer.as_ref().map_or_else(Default::default, |ps| ps.orbs_report())
     }
     /// The GPU state of one window for the 906 WHERE line.
     pub fn window_state(&self, k: &str) -> &'static str {
@@ -3853,6 +3902,9 @@ impl Scene {
             crate::frame_upload::begin_frame(&self.dev.device, 1 << 20);
         }
         let r = self.frame_body(src, classes, f, focus, draw_test, frame, escalate, nr_mode, present);
+        if r.is_err() {
+            self.join_particles_latch();
+        }
         if belt {
             // A frame that returned before its collect: its staged copies still go ahead of the next segment.
             if let Some(e) = crate::frame_upload::take_encoder() {
@@ -3876,6 +3928,16 @@ impl Scene {
         nr_mode: super::gameplay_nr::Mode,
         present: &mut dyn FnMut(&wgpu::Device, &wgpu::Queue, &mut wgpu::CommandEncoder, &wgpu::Texture, super::gameplay_nr::SceneInputs<'_>),
     ) -> Result<FrameStats, Any> {
+        let joined_prev_late = self.particle_worker.is_in_flight();
+        let joined = self.join_particles();
+        if let Some(e) = self.pending_particle_error.take() {
+            return Err(e.into());
+        }
+        joined?;
+        if !self.p_streamer.is_present() || !self.p_gpu.is_present() {
+            return Err("906 particles state unavailable after earlier worker failure".into());
+        }
+        let frame_seq = super::frame_end::next_frame_seq();
         self.body_submitted = None;
         let body_request = self.body_request.take();
         let body_owner = self.body_frame_owner.take();
@@ -4723,51 +4785,59 @@ impl Scene {
         // receiver patch) is built once per frame and reused by grass, PPR and particles (the same
         // pure function of the same inputs: identical bytes, one 43 KB setter run instead of up to four).
         let mut frame_banks: BTreeMap<String, Arc<Vec<u8>>> = BTreeMap::new();
-        // Selection can overlap the unit stage after the placed lights have sampled the current tick.
         let select_early = crate::timeline::particle_overlap() && self.castbg.is_none() && early_select() && !super::submit::ab_off("early", frame);
         let skulls = if self.skull_cores.is_some() { self.p_streamer.skulls.clone() } else { vec![] };
-        // The particle streamer is lent through this slot inside the frame scope
-        // (select worker, chained particle worker or this thread); one scope now runs from the select to the
-        // particle join after the hair pass (the former select scope and bundles overlap scope).
         let chain = select_early && early_particles::on(crate::frame_trace::frame_epoch());
-        let mut ps: Option<&mut mp::ParticleStreamer> = Some(&mut self.p_streamer);
-        let (particles, mut selected_particles, mut encoder, t_enc, ts_slot, mut worker, fitted_record) = std::thread::scope(|scope| -> Result<_, Any> {
-        // The scope's workers run on persistent threads; a thread per job with
-        // D2R_FRAME_WORKER=0. `jobs.spawn` replaces the three `spawn_scoped(scope, ..)` below.
-        crate::frameworker::scope(scope, |jobs| -> Result<_, Any> {
-        // When no active cast carries a Blessed Hammer or Druid standard body,
-        // `standard_bodies` is provably empty (select never spawns new casts), so skip blocking
-        // the main thread on `pending_hammer_rx.recv()` inside `UnitsWaterNs` (`D2R_HAMMER_SKIP_WAIT=0`: always wait).
+        let has_live_ground_aura = crate::classfx::paladin_aura::connected_depth_on()
+            && self.p_streamer.casts.iter().any(|c| c.is_live_ground_aura());
         static HAMMER_SKIP_WAIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let hammer_skip_wait = *HAMMER_SKIP_WAIT.get_or_init(|| std::env::var("D2R_HAMMER_SKIP_WAIT").map_or(true, |v| v.trim() != "0"));
         let need_hammer_recv = !hammer_skip_wait
-            || ps.as_deref().is_some_and(|ps| {
-                ps.casts.iter().any(mp::cast::CastFx::has_hammer_body112)
-                    || mp::stencil_mesh::has_live(ps, &self.args.root)
-            });
-        let (mut chain_job, mut pending_hammer_rx, mut pending_go_tx) = (None, None, None);
-        let selection_job = if chain {
-            let (hammer_tx, hammer_rx) = std::sync::mpsc::channel();
-            let (go_tx, go_rx) = std::sync::mpsc::channel();
-            let (ps, stats, bound, env, root) = (ps.take().expect("particle streamer slot"), sync_stats.clone(), &self.bound, &self.env, self.args.root.as_path());
-            let (device, queue) = (&device, &queue);
-            let unit_at = self.unit_at;
-            chain_job = Some(jobs.spawn("906 particles", move || {
-                let _lane = super::frame_end::Lane::enter();
-                early_particles::chain(ps, stats, bound, env, root, device, queue, f, now, atmosphere_exposure, unit_at, hammer_tx, go_rx)
-            })?);
-            (pending_hammer_rx, pending_go_tx) = (need_hammer_recv.then_some(hammer_rx), Some(go_tx));
-            None
+            || self.p_streamer.casts.iter().any(mp::cast::CastFx::has_hammer_body112)
+            || mp::stencil_mesh::has_live(&self.p_streamer, &self.args.root);
+        let dominant_profile = (select_early || crate::timeline::particle_overlap())
+            .then(|| mp::vis::on().then(|| self.env.dominant_profile()).flatten())
+            .flatten();
+        let indoor_roof_fade = if super::weather_mask::on() { self.env.indoor_roof_fade() } else { 0.0 };
+        let (mut pending_hammer_rx, mut pending_go_tx, mut pending_enc_tx) = (None, None, None);
+        let mut select_only_active = false;
+        if chain {
+            let inputs = early_particles::SelectInputs {
+                dominant_profile: dominant_profile.clone(),
+                indoor_roof_fade,
+                root: self.args.root.clone(),
+                f: f.clone(),
+                now,
+                atmosphere_exposure,
+                unit_at: self.unit_at,
+                sync_stats: sync_stats.clone(),
+                device: device.clone(),
+                queue: queue.clone(),
+                frame_seq,
+                frame,
+            };
+            let (hammer_rx, go_tx, enc_tx) = self.particle_worker.start_chained(&mut self.p_streamer, inputs)?;
+            pending_hammer_rx = need_hammer_recv.then_some(hammer_rx);
+            pending_go_tx = Some(go_tx);
+            pending_enc_tx = Some(enc_tx);
         } else if select_early {
-            let (ps, stats, env, root) = (ps.take().expect("particle streamer slot"), sync_stats.clone(), &self.env, self.args.root.as_path());
-            let unit_at = self.unit_at;
-            Some(jobs.spawn("906 select", move || {
-                let _lane = super::frame_end::Lane::enter();
-                (particles_select(&mut *ps, stats, env, root, f, now, unit_at), ps)
-            })?)
-        } else {
-            None
-        };
+            let inputs = early_particles::SelectInputs {
+                dominant_profile: dominant_profile.clone(),
+                indoor_roof_fade,
+                root: self.args.root.clone(),
+                f: f.clone(),
+                now,
+                atmosphere_exposure,
+                unit_at: self.unit_at,
+                sync_stats: sync_stats.clone(),
+                device: device.clone(),
+                queue: queue.clone(),
+                frame_seq,
+                frame,
+            };
+            self.particle_worker.start_select_only(&mut self.p_streamer, inputs)?;
+            select_only_active = true;
+        }
         envlap!("particle worker start");
         // The world spot maps and receiver rows of this frame; the casting spots enter the grid.
         if let Some(mut ws) = self.world_spot.take() {
@@ -4807,7 +4877,7 @@ impl Scene {
             // The scene passes and the lit particles read per-tile lists
             // (CB10[13].zw = 32, 20 from the setter); D2R_PARTICLE_TILES=0 keeps the particles' one cell.
             let planes = super::submit::tile_planes() && !super::submit::ab_off("planes", frame);
-            let data = (self.light_bytes.as_ref() != Some(&grid)).then_some(grid.data.as_slice());
+            let data = (self.light_bytes.as_deref() != Some(&grid)).then_some(grid.data.as_slice());
             let mut sets = Vec::with_capacity(5);
             crate::map_lights::push_unique_light_set(&mut sets, self.pipeline.lights.each_ref(), false);
             crate::map_lights::push_unique_light_set(&mut sets, self.standard_pipeline.lights.each_ref(), false);
@@ -4903,9 +4973,11 @@ impl Scene {
                 let [frames, rows, bytes] = std::mem::take(&mut self.light_tile_writes);
                 println!("perf TILES frame {}: {} point lights, at most {} in a tile, {:.2} per tile on average (one cell: {} for every pixel); since the last line: {frames} frames wrote lights, {rows} changed tile rows, {bytes} list bytes (all consumers)", self.light_points, grid.points(), t.max_points, t.sum_points as f32 / crate::map_lights::TILE_COUNT as f32, grid.points());
             }
-            self.light_bytes = Some(grid);
+            if data.is_some() || self.light_bytes.is_none() {
+                self.light_bytes = Some(Arc::new(grid));
+            }
         } else {
-            let changed = self.light_bytes.as_ref() != Some(&grid);
+            let changed = self.light_bytes.as_deref() != Some(&grid);
             let mut sets = Vec::with_capacity(4);
             crate::map_lights::push_unique_light_set(&mut sets, self.pipeline.lights.each_ref(), false);
             crate::map_lights::push_unique_light_set(&mut sets, self.standard_pipeline.lights.each_ref(), false);
@@ -4925,7 +4997,7 @@ impl Scene {
                 t::write_light_buffers(&queue, &[s[0].clone(), s[1].clone(), s[2].clone()], &grid.count, &grid.grid, &grid.data)?;
             }
             if changed {
-                self.light_bytes = Some(grid);
+                self.light_bytes = Some(Arc::new(grid));
             }
         }
         if model_base_written && let Some(d) = &mut self.decals {
@@ -4938,7 +5010,6 @@ impl Scene {
             eprintln!("906 envsplit frame {frame}: env phase parts over 1 ms: {}", parts.join(", "));
         }
         mark!(7);
-        let mut particle_gpu_slot = Some((&mut self.p_gpu, &mut self.p_lit_images)); // Lent to the particle worker
         let trace_start = Instant::now();
         // The hidden Chaos capture keeps its original specular response under
         // the orbit camera. This anchor exists only in a Bestiary child scene.
@@ -5055,7 +5126,7 @@ impl Scene {
                     }
                 }
                 let decals_active = *decal_grid.get_or_insert_with(|| self.decals.as_mut().is_some_and(|d|
-                    d.stage(&device, &queue, light.as_ref().map(|_| &self.shadow_targets), self.light_bytes.as_ref().expect("uploaded light grid"),
+                    d.stage(&device, &queue, light.as_ref().map(|_| &self.shadow_targets), self.light_bytes.as_deref().expect("uploaded light grid"),
                         &self.light_sources, f, &unjittered_projection, frame)));
                 let off = match (bank, &light) {
                     (Some(mut b), Some(l)) => {
@@ -5094,7 +5165,7 @@ impl Scene {
         }
         if let (Some(m), Some(plan)) = (self.model_decals.as_mut(), model_plan)
             && crate::model_decals::finish_decal_stage(&mut m.dirty, plan, decal_grid == Some(true))
-            && let Some(base) = self.light_bytes.as_ref()
+            && let Some(base) = self.light_bytes.as_deref()
         {
             if crate::map_lights::tiles() {
                 if let Some(tiled) = self.light_tiles.as_ref() {
@@ -5129,10 +5200,30 @@ impl Scene {
         }
         r.terrain_drawn_keys = drawn.iter().map(|(k, _)| k.clone()).collect();
         if let Some(tx) = pending_go_tx.take() {
-            // The particle inputs are final here (drawn windows, their banks, light grid).
-            let (pg, pl) = particle_gpu_slot.take().expect("particle GPU slot");
-            crate::timeline::ev("early_go", 0); // timing only
-            let _ = tx.send(early_particles::Go { p_gpu: pg, p_lit_images: pl, drawn: &drawn, frame_banks: &frame_banks, light: self.light_bytes.as_ref() });
+            let (lit_images, first_bank, light_grid) = if self.p_gpu.lit() {
+                if let Some((k, w)) = drawn.first().map(|(k, _)| (k, &self.bound[k])).or_else(|| self.bound.iter().next()) {
+                    let images = if !self.p_lit_images { Some(w.lit_images()?) } else { None };
+                    let bank = match frame_banks.get(k) {
+                        Some(b) => Arc::clone(b),
+                        None => Arc::new(self.env.bank(w.original_bank(), f)?),
+                    };
+                    (images, Some(bank), self.light_bytes.clone())
+                } else {
+                    (None, None, None)
+                }
+            } else {
+                (None, None, None)
+            };
+            crate::timeline::ev("early_go", 0);
+            if let Err(mpsc::SendError(go)) = tx.send(early_particles::UpdateGo {
+                p_gpu: self.p_gpu.take(),
+                p_lit_images: self.p_lit_images,
+                lit_images,
+                first_bank,
+                light_grid,
+            }) {
+                self.p_gpu.put(go.p_gpu);
+            }
         }
         self.ring.flush(&queue);
         crate::frame_trace::add_since(crate::frame_trace::Slot::StageTerrainNs, trace_start);
@@ -5492,35 +5583,27 @@ impl Scene {
                 Some((&self.dev.owner, &self.args.root)), ghost.as_ref()); // own bank ring, not ring_m; fur as the player hair
         }
         let trace_start = { crate::frame_trace::add_since(crate::frame_trace::Slot::UnitsCowsNs, trace_start); Instant::now() };
-        // The scope ends here; the join waits for the select if it is still running.
-        let mut selected_particles = match selection_job {
-            Some(j) => {
-                let (s, returned_streamer) = j.join().map_err(|_| "906 select worker panicked")?;
-                ps = Some(returned_streamer);
-                Some(s)
-            }
-            None => None,
+        let mut selected_particles = if select_only_active {
+            self.join_select_only()?
+        } else {
+            None
         };
-        let _ = (&drawn_models, t_units, trace_start); // Former scope results, now locals
-        // With the chained worker, its Hammer casts of the completed select step
-        // (received where this thread joined the select before; an ended worker reports at the particle join).
+        let _ = (&drawn_models, t_units, trace_start);
         let (hammer_bodies, stencil_samples): early_particles::EarlyBodies = if let Some(rx) = pending_hammer_rx.take() {
             rx.recv().unwrap_or_default()
         } else if chain {
             (Vec::new(), Vec::new())
         } else {
-            let ps = ps.as_deref_mut().expect("particle streamer slot");
-            if (ps.casts.iter().any(mp::cast::CastFx::has_hammer_body112)
-                || mp::stencil_mesh::has_live(ps, &self.args.root))
+            if (self.p_streamer.casts.iter().any(mp::cast::CastFx::has_hammer_body112)
+                || mp::stencil_mesh::has_live(&self.p_streamer, &self.args.root))
                 && selected_particles.is_none()
             {
-                // The body, stencil mask and shell must use the same completed simulation step even without the select worker.
-                selected_particles = Some(particles_select(ps, sync_stats.clone(), &self.env,
+                selected_particles = Some(particles_select(&mut self.p_streamer, sync_stats.clone(), &self.env,
                     &self.args.root, f, now, self.unit_at));
             }
             (
-                ps.casts.iter().flat_map(mp::cast::CastFx::standard_bodies).collect(),
-                mp::stencil_mesh::collect_samples(ps, &self.args.root),
+                self.p_streamer.casts.iter().flat_map(mp::cast::CastFx::standard_bodies).collect(),
+                mp::stencil_mesh::collect_samples(&self.p_streamer, &self.args.root),
             )
         };
         // The hammer body keeps its own model set; the other Standard bodies stage below.
@@ -5724,20 +5807,12 @@ impl Scene {
             ts.next = (s + 1) % TS_RING;
             Some(s)
         });
-        // bundles cut 2 HOOK: the particle CPU work runs on a scoped worker while this thread
-        // encodes the static segments 0-3 and the hair pass (it touches only the particle streamer,
-        // the particle GPU state and immutable frame inputs; its queue writes are read by segment 4
-        // only). The scope ends after the hair pass; `particles` is None on the inline path.
         let overlap = crate::timeline::particle_overlap() && self.castbg.is_none();
-        // Gate CasterDepth on ANY drawn actor (local hero, other
-        // players, mercenaries, summons/companions, monsters) and ANY live `EnableAuraStencil` ground aura so auras on
-        // hirelings, allies, summons and monsters draw underneath their feet just like the local Paladin.
         let has_actor = self.player_actor.is_some()
             || self.connected_hero.actor_mut().is_some()
             || self.others.is_some()
             || self.cows.is_some();
-        let any_actor_aura = crate::classfx::paladin_aura::connected_depth_on()
-            && ps.as_ref().is_some_and(|ps| ps.casts.iter().any(|c| c.is_live_ground_aura()));
+        let any_actor_aura = has_live_ground_aura;
         if (crate::classfx::paladin_aura::uses_caster_depth(crate::classfx::paladin_aura::caster_depth_aura())
             || any_actor_aura)
             && has_actor
@@ -5747,31 +5822,42 @@ impl Scene {
         } else {
             self.caster_depth = None;
         }
-        let particle_job = if let Some(h) = chain_job.take() {
-            Some(h) // The chained worker started at the select
-        } else if overlap {
-            let ps = ps.take().expect("particle streamer slot"); // Slots
-            let (pg, pl) = particle_gpu_slot.take().expect("particle GPU slot");
-            let (bound, env, root, light) = (&self.bound, &self.env, self.args.root.as_path(), self.light_bytes.as_ref());
-            let (drawn, frame_banks, device, queue) = (&drawn, &frame_banks, &device, &queue);
-            let unit_at = self.unit_at;
-            let sync_stats = &sync_stats;
-            let selected_particles = selected_particles.take();
-            Some(jobs.spawn("906 particles", move || {
-                let _lane = super::frame_end::Lane::enter();
-                let belt = crate::frame_upload::worker_belt_on(); // cast-stability 1212 HOOK: the worker's own belt
-                if belt {
-                    crate::frame_upload::begin_worker(device, 1 << 20);
+        if pending_enc_tx.is_none() && overlap {
+            let (lit_images, first_bank, light_grid) = if self.p_gpu.lit() {
+                if let Some((k, w)) = drawn.first().map(|(k, _)| (k, &self.bound[k])).or_else(|| self.bound.iter().next()) {
+                    let images = if !self.p_lit_images { Some(w.lit_images()?) } else { None };
+                    let bank = match frame_banks.get(k) {
+                        Some(b) => Arc::clone(b),
+                        None => Arc::new(self.env.bank(w.original_bank(), f)?),
+                    };
+                    (images, Some(bank), self.light_bytes.clone())
+                } else {
+                    (None, None, None)
                 }
-                let out = particles_cpu(ps, pg, pl, bound, env, root, drawn, frame_banks, light, device, queue, f, now, atmosphere_exposure, unit_at, sync_stats, selected_particles).map_err(|e| e.to_string());
-                if belt {
-                    crate::frame_upload::pause_worker();
-                }
-                out
-            })?)
-        } else {
-            None
-        };
+            } else {
+                (None, None, None)
+            };
+            let inputs = early_particles::UpdateOnlyInputs {
+                dominant_profile,
+                indoor_roof_fade,
+                root: self.args.root.clone(),
+                f: f.clone(),
+                now,
+                atmosphere_exposure,
+                unit_at: self.unit_at,
+                sync_stats: sync_stats.clone(),
+                selected: selected_particles.take(),
+                p_lit_images: self.p_lit_images,
+                lit_images,
+                first_bank,
+                light_grid,
+                device: device.clone(),
+                queue: queue.clone(),
+                frame_seq,
+                frame,
+            };
+            pending_enc_tx = Some(self.particle_worker.start_update_only(&mut self.p_streamer, &mut self.p_gpu, inputs)?);
+        }
         // Foliage keys and per-frame staging (moved here from the foliage section,
         // unchanged): the foliage key-4 prepass and key-1 opaque pass record in the Standard props pass.
         // Moved before the shadow slices (queue writes only), so the foliage casters
@@ -7057,138 +7143,177 @@ impl Scene {
             }
         }
         gpu_trace::end(&mut encoder, gpu_trace::Pass::Hair);
-        let t_join = Instant::now();
-        let joined = particle_job.map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
-        // cast-stability 1212 HOOK: the particle worker's belt copies, as a segment ahead of the particle segment
-        // (every reader of the buffers it wrote is recorded after this join).
-        if let Some(e) = crate::frame_upload::take_worker() {
-            self.finisher.push_tag(e, super::submit::TAG_BELT);
-        }
-        crate::timeline::ev("particles_join", t_join.elapsed().as_micros() as i64);
-        Ok((joined, selected_particles, encoder, t_enc, ts_slot, worker, fitted_record))
-        })})?; // bundles cut 2 HOOK: end of the particle overlap scope (perfb early_particles: it starts at the select)
-        use crate::frame_gpu as gpu_trace; // The use above is inside the scope
-        mark!(11);
+        static PROBE_N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let copy_probe = *PROBE_N.get_or_init(|| std::env::var("D2R_COPY_PROBE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+        let warlock_outline_inactive = !(crate::warlock_gpu::outline_enabled()
+            && !self.warlock_outline_withheld
+            && self.frontend.as_ref().is_some_and(|fe| fe.warlock_outline_info().is_some()));
+        let late_ptc = pending_enc_tx.is_some()
+            && early_particles::LateEligibility {
+                late_switch: early_particles::late_on(frame),
+                late_end_allowed: self.late_end_allowed,
+                early_submit: self.sr.is_some() || self.submit_before_present,
+                finisher_early: self.finisher.early(),
+                frame_end_ab_off: super::submit::ab_off("frame_end", frame),
+                warlock_outline_inactive,
+                copy_probe_zero: copy_probe == 0,
+                body_none: body.is_none(),
+                support_none: support.is_none(),
+                bench_none: bench.is_none(),
+                bench_pass_none: self.bench_pass.is_none(),
+                pass_trace_none: pass_trace.is_none(),
+                grass_trace_none: grass_trace.is_none(),
+                war_cry_trace_off: !crate::classfx::war_cry_trace::enabled(),
+                shadow_readback_none: !shadow_trace::shadow_trace_enabled(),
+                contact_readback_none: contact_readback.is_none(),
+            }
+            .eligible();
         let war_cry_frame;
-        gpu_trace::begin(&mut encoder, gpu_trace::Pass::Particles);
-        {
-            // 887/899: spawn/despawn with the bound windows, native simulation, cull, draw (depth read-only).
-            // bundles cut 2 HOOK: the CPU part (particles_cpu) ran on the worker, or runs here.
-            let (draws, st, mut gst) = match particles {
-                Some(r) => r.map_err(Any::from)?,
-                None => {
-                    // Cast effects converted after the first frame arrive here (one poll per frame).
-                    let streams = self.p_gpu.late_streams();
-                    if let Some(bg) = self.castbg.as_mut().filter(|_| !mp::castbg::hold(src.first_frame, streams)) { // A warm late install waits for the first presented frame
-                        if bg.poll(&device, &queue, &self.args.root, &mut self.p_streamer, &mut self.p_gpu, &f.projection, self.player_actor.as_mut()) {
-                            self.castbg = None;
+        let particles_late;
+        if late_ptc {
+            let enc_tx = pending_enc_tx.take().expect("late particle encode channel");
+            self.finisher.push_tag(
+                std::mem::replace(&mut encoder, device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("906 frame segment") })),
+                super::submit::TAG_HAIR,
+            );
+            let belt_slot = self.finisher.reserve(super::submit::TAG_BELT)?;
+            let ptc_slot = self.finisher.reserve(super::submit::TAG_PARTICLES)?;
+            let ts_particles = gpu_trace::reserve_pass(gpu_trace::Pass::Particles);
+            let (hdr, hdr_v) = hdr_now(&self.hdr, &self.hdr_v);
+            let hair_did_flip = HAIR_DID_FLIP.load(std::sync::atomic::Ordering::Relaxed);
+            let _ = enc_tx.send(early_particles::EncodeGo::Late(early_particles::LateEncode {
+                belt_slot,
+                ptc_slot,
+                hdr,
+                hdr_v,
+                depth_v: self.depth_v.clone(),
+                caster_depth: self.caster_depth.clone(),
+                ts_particles,
+                hair_did_flip,
+            }));
+            mark!(11);
+            war_cry_frame = None;
+            r.particle_draws = self.last_particle_draws;
+            particles_late = true;
+        } else {
+            if let Some(enc_tx) = pending_enc_tx.take() {
+                let _ = enc_tx.send(early_particles::EncodeGo::Sync);
+            }
+            let particles = self.join_particles_sync()?;
+            if particles.is_some()
+                && let Some(e) = crate::frame_upload::take_worker()
+            {
+                self.finisher.push_tag(e, super::submit::TAG_BELT);
+            }
+            mark!(11);
+            gpu_trace::begin(&mut encoder, gpu_trace::Pass::Particles);
+            {
+                let (draws, st, mut gst) = match particles {
+                    Some(r) => r,
+                    None => {
+                        if !joined_prev_late {
+                            self.last_particle_wait_us = 0;
                         }
+                        let streams = self.p_gpu.late_streams();
+                        if let Some(bg) = self.castbg.as_mut().filter(|_| !mp::castbg::hold(src.first_frame, streams)) {
+                            if bg.poll(&device, &queue, &self.args.root, &mut self.p_streamer, &mut self.p_gpu, &f.projection, self.player_actor.as_mut()) {
+                                self.castbg = None;
+                            }
+                        }
+                        particles_cpu(&mut self.p_streamer, &mut self.p_gpu, &mut self.p_lit_images, &self.bound, &self.env, &self.args.root, &drawn, &frame_banks, self.light_bytes.as_deref(), &device, &queue, f, now, atmosphere_exposure, self.unit_at, &sync_stats, selected_particles.take())?
                     }
-                    particles_cpu(&mut self.p_streamer, &mut self.p_gpu, &mut self.p_lit_images, &self.bound, &self.env, &self.args.root, &drawn, &frame_banks, self.light_bytes.as_ref(), &device, &queue, f, now, atmosphere_exposure, self.unit_at, &sync_stats, selected_particles.take())?
+                };
+                self.p_slots = [gst.slots_live as u64, gst.ring_cap as u64, gst.groups as u64];
+                let released = self.p_gpu.take_released();
+                if !released.is_empty() {
+                    self.dropper.drop_after_frame(frame, released);
                 }
-            };
-            // The slots of
-            // instances that ended this frame (casts, orbs, despawned windows) are handed over by
-            // `update` and must be dropped by the host (900e). The viewer never took them, so every
-            // ended effect kept its bank, stream, instance-zero buffer, bind groups and per-slot VB for
-            // the whole session. Released on the dropper thread once this frame's GPU work completed,
-            // as map-traversal does.
-            self.p_slots = [gst.slots_live as u64, gst.ring_cap as u64, gst.groups as u64]; // perf (b)
-            let released = self.p_gpu.take_released();
-            if !released.is_empty() {
-                self.dropper.drop_after_frame(frame, released);
+                {
+                    use crate::frame_trace::{Slot, add};
+                    add(Slot::ParticleDraws, draws.len() as u64);
+                    add(Slot::ParticleGpuDraws, gst.slots_live as u64);
+                    add(Slot::ParticleExportNs, (gst.export_ms * 1e6) as u64);
+                    add(Slot::ParticleWriteNs, (gst.write_ms * 1e6) as u64);
+                    add(Slot::ParticleBendDraws, gst.bend_draws as u64);
+                    add(Slot::ParticleVbWrites, gst.atlas_vb_writes as u64);
+                    add(Slot::ParticleLitDraws, gst.lit_draws as u64);
+                }
+                self.refusals.count("particle_draw", gst.refused_draws as u64, gst.refused_episodes, frame);
+                let trace_start = Instant::now();
+                let (hdr, hdr_v) = hdr_now(&self.hdr, &self.hdr_v);
+                if crate::classfx::war_cry_trace::enabled() {
+                    let live = self.p_streamer.casts.iter().map(|fx| (fx.serial(), fx.report.war_cry_trace_cast));
+                    gst.war_cry_frame = crate::classfx::war_cry_trace::Frame::collect(live, draws.iter().map(|d| d.instance));
+                }
+                bench_targets!(encoder, "pre_particles_hdr" => &hdr, "pre_particles_depth" => self.depth_v.texture());
+                self.p_gpu.encode_with_caster_depth(&mut encoder, &hdr, &hdr_v, &self.depth_v, self.caster_depth.as_ref(), None, &mut gst)?;
+                bench_targets!(encoder, "post_particles_hdr" => &hdr_now(&self.hdr, &self.hdr_v).0);
+                crate::frame_trace::add_since(crate::frame_trace::Slot::ParticleEncodeNs, trace_start);
+                war_cry_frame = gst.war_cry_frame.take();
+                self.last_particle_draws = st.draws;
+                r.particle_draws = st.draws;
+                self.dropper.drop_after_frame(frame, draws);
             }
             {
-                // The particle GPU stats of this update.
-                use crate::frame_trace::{Slot, add};
-                add(Slot::ParticleDraws, draws.len() as u64);
-                add(Slot::ParticleGpuDraws, gst.slots_live as u64);
-                add(Slot::ParticleExportNs, (gst.export_ms * 1e6) as u64);
-                add(Slot::ParticleWriteNs, (gst.write_ms * 1e6) as u64);
-                add(Slot::ParticleBendDraws, gst.bend_draws as u64);
-                add(Slot::ParticleVbWrites, gst.atlas_vb_writes as u64);
-                add(Slot::ParticleLitDraws, gst.lit_draws as u64);
+                let flips = crate::hdr_pair::finish_frame(&mut encoder); // HDR_PAIR FINISH
+                OTHER_FLIPS.store(flips - HAIR_DID_FLIP.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+                static LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+                if crate::hdr_pair::views().is_some() && LAST.swap(flips, std::sync::atomic::Ordering::Relaxed) != flips {
+                    println!("906 frame {frame}: HDR_PINGPONG {flips} flips ({})", if flips % 2 == 1 { "one copy back into o0" } else { "no copy" });
+                }
             }
-            self.refusals.count("particle_draw", gst.refused_draws as u64, gst.refused_episodes, frame); // B10b sites 6/7/9
-            let trace_start = Instant::now();
-            let (hdr, hdr_v) = hdr_now(&self.hdr, &self.hdr_v);
-            if crate::classfx::war_cry_trace::enabled() {
-                let live = self.p_streamer.casts.iter().map(|fx| (fx.serial(), fx.report.war_cry_trace_cast));
-                gst.war_cry_frame = crate::classfx::war_cry_trace::Frame::collect(live, draws.iter().map(|d| d.instance));
-            }
-            bench_targets!(encoder, "pre_particles_hdr" => &hdr, "pre_particles_depth" => self.depth_v.texture());
-            self.p_gpu.encode_with_caster_depth(&mut encoder, &hdr, &hdr_v, &self.depth_v, self.caster_depth.as_ref(), None, &mut gst)?;
-            bench_targets!(encoder, "post_particles_hdr" => &hdr_now(&self.hdr, &self.hdr_v).0);
-            crate::frame_trace::add_since(crate::frame_trace::Slot::ParticleEncodeNs, trace_start);
-            war_cry_frame = gst.war_cry_frame.take();
-            r.particle_draws = st.draws;
-            // The draw list (live frames per instance) is freed on the dropper thread, not on the frame thread.
-            self.dropper.drop_after_frame(frame, draws);
+            gpu_trace::end(&mut encoder, gpu_trace::Pass::Particles);
+            particles_late = false;
         }
-        // Odd flips copy pair target 1 back into o0 (timed in the particle slot),
-        // so everything below reads the fixed `self.hdr`.
-        {
-            let flips = crate::hdr_pair::finish_frame(&mut encoder); // HDR_PAIR FINISH
-            OTHER_FLIPS.store(flips - HAIR_DID_FLIP.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
-            static LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
-            if crate::hdr_pair::views().is_some() && LAST.swap(flips, std::sync::atomic::Ordering::Relaxed) != flips {
-                println!("906 frame {frame}: HDR_PINGPONG {flips} flips ({})", if flips % 2 == 1 { "one copy back into o0" } else { "no copy" });
-            }
-        }
-        gpu_trace::end(&mut encoder, gpu_trace::Pass::Particles);
-        if crate::warlock_gpu::outline_enabled() && !self.warlock_outline_withheld {
-            if let Some(fe) = self.frontend.as_ref() {
-                if let Some((def, state)) = fe.warlock_outline_info() {
-                    let needs_init = self
-                        .warlock_outline
-                        .as_ref()
-                        .is_none_or(|p| p.hdr_format() != self.hdr.format());
-                    if needs_init {
-                        match crate::warlock_gpu::WarlockOutlinePass::new(
-                            &self.dev.owner,
-                            &self.args.root,
-                            &self.standard_pipeline,
-                            self.hdr.format(),
-                            def,
-                        ) {
-                            Ok(pass) => self.warlock_outline = Some(pass),
-                            Err(e) => {
-                                println!("warlock outline WITHHELD ({e})");
+        if !particles_late {
+            if crate::warlock_gpu::outline_enabled() && !self.warlock_outline_withheld {
+                if let Some(fe) = self.frontend.as_ref() {
+                    if let Some((def, state)) = fe.warlock_outline_info() {
+                        let needs_init = self
+                            .warlock_outline
+                            .as_ref()
+                            .is_none_or(|p| p.hdr_format() != self.hdr.format());
+                        if needs_init {
+                            match crate::warlock_gpu::WarlockOutlinePass::new(
+                                &self.dev.owner,
+                                &self.args.root,
+                                &self.standard_pipeline,
+                                self.hdr.format(),
+                                def,
+                            ) {
+                                Ok(pass) => self.warlock_outline = Some(pass),
+                                Err(e) => {
+                                    println!("warlock outline WITHHELD ({e})");
+                                    self.warlock_outline_withheld = true;
+                                }
+                            }
+                        }
+                        if let Some(outline) = self.warlock_outline.as_mut() {
+                            if let Err(e) = outline.encode(
+                                &device,
+                                &queue,
+                                &mut encoder,
+                                &self.hdr,
+                                &self.hdr_v,
+                                &self.depth_v,
+                                f.seconds,
+                                0.0,
+                                def,
+                                Some(state),
+                                |pass, pipe, ps_group| fe.record_warlock_outline(pass, pipe, ps_group),
+                            ) {
+                                println!("warlock outline encode WITHHELD ({e})");
                                 self.warlock_outline_withheld = true;
                             }
                         }
                     }
-                    if let Some(outline) = self.warlock_outline.as_mut() {
-                        if let Err(e) = outline.encode(
-                            &device,
-                            &queue,
-                            &mut encoder,
-                            &self.hdr,
-                            &self.hdr_v,
-                            &self.depth_v,
-                            f.seconds,
-                            0.0,
-                            def,
-                            Some(state),
-                            |pass, pipe, ps_group| fe.record_warlock_outline(pass, pipe, ps_group),
-                        ) {
-                            println!("warlock outline encode WITHHELD ({e})");
-                            self.warlock_outline_withheld = true;
-                        }
-                    }
                 }
             }
-        }
-        // `D2R_COPY_PROBE=N` times N HDR copies into a scratch
-        // texture (no effect on the image; off by default).
-        {
-            static PROBE_N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-            let n = *PROBE_N.get_or_init(|| std::env::var("D2R_COPY_PROBE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
-            if n > 0 {
+            if copy_probe > 0 {
                 let hdr_size = self.hdr.size();
                 let hdr_format = self.hdr.format();
                 if self.copy_probe_tex.as_ref().is_none_or(|t| t.size() != hdr_size || t.format() != hdr_format) {
-                    println!("906 COPY_PROBE {n} HDR copies per frame (diagnostic, timed as gpu_probe_ms)");
+                    println!("906 COPY_PROBE {copy_probe} HDR copies per frame (diagnostic, timed as gpu_probe_ms)");
                     self.copy_probe_tex = Some(device.create_texture(&wgpu::TextureDescriptor {
                         label: Some("perf HDR copy probe"),
                         size: hdr_size,
@@ -7202,14 +7327,14 @@ impl Scene {
                 }
                 if let Some(t) = self.copy_probe_tex.as_ref() {
                     gpu_trace::begin(&mut encoder, gpu_trace::Pass::Probe);
-                    for _ in 0..n {
+                    for _ in 0..copy_probe {
                         encoder.copy_texture_to_texture(self.hdr.as_image_copy(), t.as_image_copy(), hdr_size);
                     }
                     gpu_trace::end(&mut encoder, gpu_trace::Pass::Probe);
                 }
             }
+            self.finisher.push(std::mem::replace(&mut encoder, device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("906 frame segment") })));
         }
-        self.finisher.push(std::mem::replace(&mut encoder, device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("906 frame segment") }))); // segment 4 = particles (908-int5)
         // SR between the scene (render size) and the display chain (output size): the
         // inputs segment, one submit of segments 0-4, the NGX evaluation on the queue, then the
         // display chain reads the SR output.
@@ -7359,11 +7484,15 @@ impl Scene {
         let late = self.late_end_allowed && !early && self.finisher.early() && !super::submit::ab_off("frame_end", frame)
             && body.is_none() && support.is_none() && war_cry_frame.is_none() && shadow_readback.is_none()
             && contact_readback.is_none() && bench.is_none() && self.bench_pass.is_none();
+        if particles_late && !late {
+            self.join_particles()?;
+        }
+        debug_assert!(!particles_late || late || !self.finisher.early());
         if late {
             self.finisher.flush_belt();
             crate::frame_upload::pause();
-            self.confirm_actor_uploads(); // Their segment is queued ahead of the next frame's
-            self.late_end = Some(LateEnd { frame, encoder: Some(encoder), coverage, model_coverage, ts_slot });
+            self.confirm_actor_uploads();
+            self.late_end = Some(LateEnd { frame, frame_seq, encoder: Some(encoder), coverage, model_coverage, ts_slot });
         } else {
             let p0 = Instant::now();
             let mut commands = Vec::new();
@@ -8331,10 +8460,154 @@ impl Scene {
         }
         handed
     }
+    pub(crate) fn join_particles_latch(&mut self) {
+        let res = self.join_particles();
+        early_particles::latch_particle_error(&mut self.pending_particle_error, res);
+    }
+
+    pub(crate) fn take_pending_particle_error(&mut self) -> Option<String> {
+        self.pending_particle_error.take()
+    }
+
+    pub fn join_particles(&mut self) -> Result<(), String> {
+        let Some(flight) = self.particle_worker.take_in_flight() else {
+            return Ok(());
+        };
+        let t_wait = Instant::now();
+        match flight {
+            early_particles::InFlight::Select(rx) => {
+                let done = match rx.recv() {
+                    Ok(done) => done,
+                    Err(_) => {
+                        crate::frame_upload::discard_worker();
+                        return Err("906 particles worker exited before returning streamer".to_string());
+                    }
+                };
+                self.p_streamer.put(done.p_streamer);
+                done.error.map_or(Ok(()), Err)
+            }
+            early_particles::InFlight::Late(rx) => {
+                let done = match rx.recv() {
+                    Ok(done) => done,
+                    Err(_) => {
+                        crate::frame_upload::discard_worker();
+                        return Err("906 particles worker exited before returning state".to_string());
+                    }
+                };
+                let wait_ns = t_wait.elapsed().as_nanos() as u64;
+                crate::frame_trace::add(crate::frame_trace::Slot::ParticleJoinWaitNs, wait_ns);
+                self.last_particle_wait_us = wait_ns.saturating_add(500) / 1000;
+                crate::timeline::ev("particles_join", (wait_ns / 1000) as i64);
+                self.p_streamer.put(done.p_streamer);
+                if let Some(pg) = done.p_gpu {
+                    self.p_gpu.put(pg);
+                }
+                if let Some(pl) = done.p_lit_images {
+                    self.p_lit_images = pl;
+                }
+                if done.encoded_late {
+                    let gst = &done.gst;
+                    self.p_slots = [gst.slots_live as u64, gst.ring_cap as u64, gst.groups as u64];
+                    if let Some(released) = done.released
+                        && !released.is_empty()
+                    {
+                        self.dropper.drop_after_frame(done.frame, released);
+                    }
+                    {
+                        use crate::frame_trace::{Slot, add};
+                        add(Slot::ParticleDraws, done.draws.len() as u64);
+                        add(Slot::ParticleGpuDraws, gst.slots_live as u64);
+                        add(Slot::ParticleExportNs, (gst.export_ms * 1e6) as u64);
+                        add(Slot::ParticleWriteNs, (gst.write_ms * 1e6) as u64);
+                        add(Slot::ParticleBendDraws, gst.bend_draws as u64);
+                        add(Slot::ParticleVbWrites, gst.atlas_vb_writes as u64);
+                        add(Slot::ParticleLitDraws, gst.lit_draws as u64);
+                        add(Slot::ParticleEncodeNs, done.encode_ns);
+                    }
+                    self.refusals.count("particle_draw", gst.refused_draws as u64, gst.refused_episodes, done.frame);
+                    self.last_particle_draws = done.st.draws;
+                    if !done.draws.is_empty() {
+                        self.dropper.drop_after_frame(done.frame, done.draws);
+                    }
+                } else {
+                    crate::frame_upload::discard_worker();
+                    if let Some(released) = done.released
+                        && !released.is_empty()
+                    {
+                        self.dropper.drop_after_frame(done.frame, released);
+                    }
+                    if !done.draws.is_empty() {
+                        self.dropper.drop_after_frame(done.frame, done.draws);
+                    }
+                }
+                done.error.map_or(Ok(()), Err)
+            }
+        }
+    }
+
+    fn join_select_only(&mut self) -> Result<Option<(Vec<mp::ParticleDraw>, mp::ParticleFrameStats)>, String> {
+        let Some(flight) = self.particle_worker.take_in_flight() else {
+            return Ok(None);
+        };
+        let early_particles::InFlight::Select(rx) = flight else {
+            return Err("906 particles: unexpected late job during select join".into());
+        };
+        let done = rx.recv().map_err(|_| "906 select worker exited before returning streamer".to_string())?;
+        self.p_streamer.put(done.p_streamer);
+        if let Some(err) = done.error {
+            return Err(err);
+        }
+        Ok(done.selected)
+    }
+
+    fn join_particles_sync(&mut self) -> Result<Option<(Vec<mp::ParticleDraw>, mp::ParticleFrameStats, mp::particle_gpu::ParticleGpuStats)>, String> {
+        let Some(flight) = self.particle_worker.take_in_flight() else {
+            return Ok(None);
+        };
+        let early_particles::InFlight::Late(rx) = flight else {
+            crate::frame_upload::discard_worker();
+            return Err("906 particles: unexpected select job during sync join".into());
+        };
+        let t_wait = Instant::now();
+        let done = match rx.recv() {
+            Ok(done) => done,
+            Err(_) => {
+                crate::frame_upload::discard_worker();
+                return Err("906 particles worker exited before returning state".to_string());
+            }
+        };
+        let wait_ns = t_wait.elapsed().as_nanos() as u64;
+        crate::frame_trace::add(crate::frame_trace::Slot::ParticleJoinWaitNs, wait_ns);
+        self.last_particle_wait_us = wait_ns.saturating_add(500) / 1000;
+        crate::timeline::ev("particles_join", (wait_ns / 1000) as i64);
+        self.p_streamer.put(done.p_streamer);
+        if let Some(pg) = done.p_gpu {
+            self.p_gpu.put(pg);
+        }
+        if let Some(pl) = done.p_lit_images {
+            self.p_lit_images = pl;
+        }
+        if let Some(err) = done.error {
+            if !done.encoded_late {
+                crate::frame_upload::discard_worker();
+            }
+            return Err(err);
+        }
+        Ok(Some((done.draws, done.st, done.gst)))
+    }
+
     /// Waits for a frame that ended late (an open one is handed over without a UI) and runs its after-submit
     /// duties. False without one.
     pub fn settle(&mut self) -> Result<bool, String> {
-        frame_end!(self).settle()
+        let joined = self.join_particles();
+        let latched = self.pending_particle_error.take().map_or(Ok(()), Err);
+        let particle = super::scene_workers::outcomes([latched, joined]);
+        let settled = frame_end!(self).settle();
+        match (particle, settled) {
+            (Ok(()), res) => res,
+            (Err(e), Ok(_)) => Err(e),
+            (Err(e), Err(e2)) => Err(format!("{e}; {e2}")),
+        }
     }
 
     /// Waits for in-flight frames before teardown.
@@ -8915,7 +9188,9 @@ impl Scene {
     /// Drops the closed
     /// scene field by field in declaration order (the order a plain drop uses) and names the fields that took 20 ms
     /// or more. Timing only; `D2R_CLOSE_LAPS=0` drops it in one piece.
-    pub(crate) fn drop_timed(self) -> String {
+    pub(crate) fn drop_timed(mut self) -> String {
+        self.join_particles_latch();
+        self.particle_worker.finish();
         let t0 = std::time::Instant::now();
         let mut slow: Vec<String> = Vec::new();
         let Scene {
@@ -8933,7 +9208,7 @@ impl Scene {
             atmo_env, caster_pipe, preview_alpha, caster_warm, caster_warm_sent, caster_warm_checked, caster_warm_rx, shadow_targets,
             shadow_static_slice0, shadow_slice0_cache: _, shadow_slice1_cache: _, shadow_static_casters_gen: _, decals,
             terrain_shadow, depth_policy, bestiary_key_off, bound_casters, bound_alpha, caster_bounds, bounds_rx, refl_programs,
-            census_job, census, generated, refl_gpu, p_streamer, p_gpu, p_slots, castbg,
+            census_job, census, generated, refl_gpu, p_streamer, p_gpu, particle_worker, pending_particle_error: _, last_particle_wait_us: _, last_particle_draws: _, p_slots, castbg,
             p_lit_images, hdr, hdr_v, normal_v, depth_v, caster_depth, sr, render_scaler, resolution_scale: _, smaa_programs, kit_inputs,
             display_bloom, ts, bound, resident_keys, bound_models, bound_grass, grass_released, bound_foliage, foliage_shared,
             binder, instance_models, finisher, dropper, frames_done, bind_inflight, evict_gen, frame_now,
@@ -8968,7 +9243,7 @@ impl Scene {
             // `D2R_CLOSE_PAR_DROP=0`: sequential drop, as before.
             timed!(
                 support_lease support_request support_submitted body_request body_frame_owner body_submitted
-                render_workers ahead_views finisher dropper workers water_job census_job castbg caster_warm
+                render_workers ahead_views particle_worker finisher dropper workers water_job census_job castbg caster_warm
             );
             let mut par_slow: Vec<String> = Vec::new();
             let (s_a, s_b, s_c, s_d) = std::thread::scope(|s| {
@@ -9039,7 +9314,7 @@ impl Scene {
             weapons water_materials water_deferred water_job lava world_extra pipeline ring standard_pipeline ring_m grass_dom
             uploads limits display atmosphere smaa assao atmo_env caster_pipe preview_alpha caster_warm
             caster_warm_sent caster_warm_checked caster_warm_rx shadow_targets shadow_static_slice0 decals terrain_shadow depth_policy bestiary_key_off bound_casters bound_alpha caster_bounds
-            bounds_rx refl_programs census_job census generated refl_gpu p_streamer p_gpu p_slots castbg
+            bounds_rx refl_programs census_job census generated refl_gpu p_streamer p_gpu particle_worker p_slots castbg
             p_lit_images hdr hdr_v normal_v depth_v caster_depth copy_probe_tex sr render_scaler smaa_programs kit_inputs display_bloom ts
             bound resident_keys bound_models bound_grass grass_released bound_foliage foliage_shared binder instance_models finisher dropper
             frames_done bind_inflight evict_gen frame_now clock_base world_time world_dt pair_rx pipes foliage_kind_refused

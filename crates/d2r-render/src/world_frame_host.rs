@@ -336,6 +336,9 @@ pub trait WorldFrameHost {
     fn bestiary_scene(&mut self) -> Option<(&mut crate::world_host::scene::Scene, [f32; 3])> {
         None
     }
+    fn memory_pressed(&self, _prev: bool) -> bool {
+        false
+    }
 }
 
 /// A world frame host with server objects, as one trait object: what the client's `open_host` returns
