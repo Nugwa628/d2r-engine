@@ -51,8 +51,8 @@ pub(super) fn start(look: &Look, actor: &mut PlayerActor, skill: u32, target_hd:
         .and_then(|(r, tables)| crate::attack::other_timing(&tables, class, skill, &look.family, r));
     let note = super::equip::apply_timing(actor, skill, &clip, d, timing.as_ref());
     let rate = match (rates, &timing) {
-        (Some(r), Some(_)) => format!("at {} FCR / attack rate {}%{note}", r.fcr, r.attack_rate_pct),
-        (Some(r), None) => format!("at the clip's own rate (no classic timing at {} FCR / attack rate {}%)", r.fcr, r.attack_rate_pct),
+        (Some(r), Some(_)) => format!("at {} FCR / attack rate {}%{note}", r.fcr, r.attack.attack_pct()),
+        (Some(r), None) => format!("at the clip's own rate (no classic timing at {} FCR / attack rate {}%)", r.fcr, r.attack.attack_pct()),
         (None, _) => "at the clip's own rate (rates unknown)".to_owned(),
     };
     let line = format!("skill {skill}: {state} {clip} ({} family, {d:.3} s {rate}), yaw {:.3}", look.family, actor.yaw());

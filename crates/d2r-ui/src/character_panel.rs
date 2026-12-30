@@ -50,6 +50,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use crate::character_tooltips;
 use crate::assets::{Assets, UiMode};
 use crate::draw::Rect;
 use crate::inventory_layout::{GridImageLayout, PanelBackground, PanelTransform};
@@ -150,6 +151,34 @@ fn value_box_tooltip_target(path: &str) -> Option<(&'static str, &'static str)> 
         }
         _ => None,
     }
+}
+
+/// The tooltip computed from the sheet for a value box; it replaces the description tooltip.
+pub(crate) fn computed_value_tip(path: &str, sheet: &CharacterSheet<'_>, base_value_format: Option<&str>) -> Option<String> {
+    let tips = &sheet.tooltips;
+    let base_value = |current: Option<u32>, base: Option<u32>| {
+        charsheet_base_value_tip_on().then_some(())?;
+        character_tooltips::base_value_tooltip(current?, base?, base_value_format)
+    };
+    let text = match path {
+        "ArmorClass" => tips.defense,
+        "FireText" => tips.fire_resist,
+        "ColdText" => tips.cold_resist,
+        "LightningText" => tips.lightning_resist,
+        "PoisonText" => tips.poison_resist,
+        "MaxHP" => return base_value(sheet.life[1], tips.base_max_life),
+        "MaxMana" => return base_value(sheet.mana[1], tips.base_max_mana),
+        "MaxStamina" => return base_value(sheet.stamina[1], tips.base_max_stamina),
+        other => match other.rsplit_once("/Rating/") {
+            Some(("LeftSkillStats", "AttackRatingStat" | "AttackRatingStatTop" | "AttackRatingStatBottom")) => tips.left_attack_rating,
+            Some(("RightSkillStats", "AttackRatingStat" | "AttackRatingStatTop" | "AttackRatingStatBottom")) => tips.right_attack_rating,
+            _ => {
+                let a = Attribute::ALL.iter().find(|a| a.value_box() == other)?;
+                return base_value(sheet.attribute_totals[*a as usize], sheet.attributes[*a as usize]);
+            }
+        },
+    };
+    text.filter(|t| !t.is_empty()).map(str::to_string)
 }
 
 fn classic_title_tooltip_key(path: &str) -> Option<&'static str> {
@@ -272,6 +301,22 @@ impl SkillStats<'_> {
     }
 }
 
+/// Hover texts and base figures only the host can compute ([`crate::character_tooltips`]); `None` shows no computed tip.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CharacterSheetTooltips<'a> {
+    pub left_attack_rating: Option<&'a str>,
+    pub right_attack_rating: Option<&'a str>,
+    pub defense: Option<&'a str>,
+    pub fire_resist: Option<&'a str>,
+    pub cold_resist: Option<&'a str>,
+    pub lightning_resist: Option<&'a str>,
+    pub poison_resist: Option<&'a str>,
+    /// Maximum life, mana and stamina before item and skill bonuses.
+    pub base_max_life: Option<u32>,
+    pub base_max_mana: Option<u32>,
+    pub base_max_stamina: Option<u32>,
+}
+
 /// What the product knows about the character. `None` stays visible as the installed blank value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CharacterSheet<'a> {
@@ -305,6 +350,7 @@ pub struct CharacterSheet<'a> {
     pub damage_resists: [Option<i32>; 3],
     pub left: SkillStats<'a>,
     pub right: SkillStats<'a>,
+    pub tooltips: CharacterSheetTooltips<'a>,
 }
 
 /// At maximum level, retail shows "/ 0" on the HUD, "of 0" on the panel and a full panel bar.
@@ -596,12 +642,22 @@ pub fn format_string(format: &str, args: &[String]) -> String {
             continue;
         }
         let mut spec = String::from('%');
+        let signed = chars.next_if_eq(&'+').is_some();
+        if signed {
+            spec.push('+');
+        }
         while let Some(&d) = chars.peek().filter(|d| d.is_ascii_digit()) {
             spec.push(d);
             chars.next();
         }
         match chars.next() {
-            Some('d' | 'i' | 'u' | 's') => out.push_str(args.next().map_or("", String::as_str)),
+            Some('d' | 'i' | 'u' | 's') => {
+                let arg = args.next().map_or("", String::as_str);
+                if signed && !arg.is_empty() && !arg.starts_with('-') {
+                    out.push('+');
+                }
+                out.push_str(arg);
+            }
             Some(o) => {
                 out.push_str(&spec);
                 out.push(o);
@@ -1070,6 +1126,7 @@ impl CharacterPanel {
         let mut action = None;
         let mut tips: Vec<(String, Rect, String, Value)> = Vec::new();
         let mut value_tips: Vec<(String, Rect, String, Value)> = Vec::new();
+        let mut computed_tips: Vec<(String, Rect, String, Value)> = Vec::new();
         let value_tips_on = charsheet_value_tips_on();
         let level_up = sheet.stat_points.is_some_and(|p| p > 0);
         for w in &layout.widgets {
@@ -1140,23 +1197,15 @@ impl CharacterPanel {
                         } else {
                             draw_text(ui, &shown, style, w.leading[0], alt.map(|a| (a, w.leading[1])), r);
                         }
-                        // In retail, an attribute raised by items (drawn blue) shows
-                        // "Base Value: %d" (`TooltipBaseValue`, ui.json 11191) with the published base on its value.
-                        let boosted_base = Attribute::ALL.iter().find(|a| a.value_box() == w.base_path()).and_then(|&a| {
-                            match (sheet.attributes[a as usize], sheet.attribute_totals[a as usize]) {
-                                (Some(base), Some(total)) if total > base => Some(base),
-                                _ => None,
-                            }
-                        });
-                        if value_tips_on && charsheet_base_value_tip_on() && r.w > 0. && r.h > 0.
-                            && let Some(base) = boosted_base
-                            && let Some((sibling_path, _)) = value_box_tooltip_target(w.base_path())
-                        {
-                            let format = assets.text("@TooltipBaseValue");
-                            if !format.is_empty() && !format.starts_with('@') {
-                                let fields = layout.widget(sibling_path).map_or(Value::Null, |s| s.fields.clone());
-                                value_tips.push((format!("{}/ValueTip", w.path), r, format_string(&format, &[base.to_string()]), fields));
-                            }
+                        let base_value_format = assets.text("@TooltipBaseValue");
+                        let computed = (value_tips_on && r.w > 0. && r.h > 0.)
+                            .then(|| computed_value_tip(w.base_path(), sheet, Some(&base_value_format)))
+                            .flatten();
+                        if let Some(tip) = computed {
+                            let fields = value_box_tooltip_target(w.base_path())
+                                .and_then(|(sibling_path, _)| layout.widget(sibling_path))
+                                .map_or(Value::Null, |s| s.fields.clone());
+                            computed_tips.push((format!("{}/ValueTip", w.path), r, tip, fields));
                         } else if value_tips_on && r.w > 0. && r.h > 0.
                             && let Some((sibling_path, fallback_key)) = value_box_tooltip_target(w.base_path())
                         {
@@ -1249,16 +1298,19 @@ impl CharacterPanel {
             }
         }
         ui.scale = output_scale;
-        let declared_hit = tips.iter().any(|(_, r, _, _)| r.contains(ui.input.cursor));
-        for (path, r, t, fields) in tips {
+        // A computed value tip wins over a title box overlapping it; descriptions on values yield to titles.
+        let cursor = ui.input.cursor;
+        let hit = |list: &[(String, Rect, String, Value)]| list.iter().any(|(_, r, _, _)| r.contains(cursor));
+        let computed_hit = hit(&computed_tips);
+        if computed_hit {
+            tips.clear();
+            value_tips.clear();
+        } else if hit(&tips) {
+            value_tips.clear();
+        }
+        for (path, r, t, fields) in computed_tips.into_iter().chain(tips).chain(value_tips) {
             let style = crate::options::tip_style(ui, &fields);
             ui.tooltip(id(&["character_panel", &path, "tip"]), r, &t, &style);
-        }
-        if !declared_hit {
-            for (path, r, t, fields) in value_tips {
-                let style = crate::options::tip_style(ui, &fields);
-                ui.tooltip(id(&["character_panel", &path, "tip"]), r, &t, &style);
-            }
         }
         self.pointer.finish(ui, pointer_before);
         if action == Some(PanelAction::Close) {
@@ -1852,6 +1904,7 @@ mod tests {
             damage_resists: [None; 3],
             left: SkillStats { skill: Some("B. Hammer"), damage: Measured::One([826, 837]), rating_row: Some(false), ..Default::default() },
             right: SkillStats { skill: Some("Attack"), damage: Measured::Two([4, 8], [2, 3]), rating: Measured::Two(30, 60), ..Default::default() },
+            tooltips: Default::default(),
         };
         let incomplete = CharacterSheet {
             attributes: [None, Some(61), Some(145), Some(0)],
@@ -2134,6 +2187,90 @@ mod tests {
         let expected = ui.text_width(&text, &style.font) + pl + pr;
         assert!((raised_w - expected).abs() < 0.5, "raised box {raised_w} fits {text:?} ({expected})");
         assert!((plain_w - expected).abs() > 1., "an unraised value keeps the description ({plain_w})");
+    }
+
+    fn sheet_with_computed_tips() -> CharacterSheet<'static> {
+        CharacterSheet {
+            attributes: [Some(100); 4],
+            attribute_totals: [Some(100); 4],
+            life: [Some(900), Some(900)],
+            mana: [Some(300), Some(300)],
+            stamina: [Some(200), Some(200)],
+            defense: Some(500),
+            resistances: [Some(75); 4],
+            left: SkillStats { skill: Some("Attack"), rating: Measured::One(1234), ..Default::default() },
+            right: SkillStats { skill: Some("Attack"), rating: Measured::One(1234), ..Default::default() },
+            tooltips: CharacterSheetTooltips {
+                left_attack_rating: Some("left rating tip"),
+                right_attack_rating: Some("right rating tip"),
+                defense: Some("defense tip"),
+                fire_resist: Some("fire tip"),
+                cold_resist: Some("cold tip"),
+                lightning_resist: Some("lightning tip"),
+                poison_resist: Some("poison tip"),
+                base_max_life: Some(800),
+                base_max_mana: Some(250),
+                base_max_stamina: Some(150),
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn computed_value_tips_by_box() {
+        let sheet = sheet_with_computed_tips();
+        let tip = |path| computed_value_tip(path, &sheet, None);
+        assert_eq!(tip("LeftSkillStats/Rating/AttackRatingStat").as_deref(), Some("left rating tip"));
+        assert_eq!(tip("RightSkillStats/Rating/AttackRatingStatBottom").as_deref(), Some("right rating tip"));
+        assert_eq!(tip("ArmorClass").as_deref(), Some("defense tip"));
+        assert_eq!(tip("PoisonText").as_deref(), Some("poison tip"));
+        assert_eq!(tip("MaxHP").as_deref(), Some("Base Value: 800"));
+        assert_eq!(tip("MaxMana").as_deref(), Some("Base Value: 250"));
+        assert_eq!(tip("MaxStamina").as_deref(), Some("Base Value: 150"));
+        assert_eq!(tip("CurrentHP"), None);
+        assert_eq!(tip("StrengthStat"), None, "an unraised attribute");
+        assert_eq!(computed_value_tip("ArmorClass", &CharacterSheet::default(), None), None);
+    }
+
+    #[test]
+    fn installed_value_boxes_show_computed_tooltips() {
+        use crate::assets::GameReader;
+        use crate::draw::Tex;
+        use crate::text::Fonts;
+        use crate::ui::{Input, UiState};
+
+        let reader = GameReader::new().expect("the installed game files");
+        let assets = Assets::load(Box::new(reader)).unwrap();
+        let layout = CharacterPanelLayout::load(&assets).unwrap();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut panel = CharacterPanel::default();
+        panel.set_open(true);
+        let sheet = sheet_with_computed_tips();
+        let s = 1080. / 2160. * layout.panel_scale;
+        let mut state = UiState::default();
+        let origin = {
+            let input = Input::default();
+            let ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+            CharacterPanel::origin(&ui, &layout)
+        };
+        for path in [
+            "LeftSkillStats/Rating/AttackRatingStat", "RightSkillStats/Rating/AttackRatingStat", "ArmorClass",
+            "FireText", "ColdText", "LightningText", "PoisonText", "MaxHP", "MaxMana", "MaxStamina",
+        ] {
+            let w = layout.widget(path).unwrap_or_else(|| panic!("missing {path}"));
+            let target = Rect::new(origin[0] + w.rect.x * s, origin[1] + w.rect.y * s, w.rect.w * s, w.rect.h * s);
+            let input = Input { cursor: target.center(), ..Input::default() };
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+            assert_eq!(panel.draw(&mut ui, &layout, &sheet), None);
+            let text = computed_value_tip(path, &sheet, Some(&assets.text("@TooltipBaseValue"))).expect("a tip");
+            let fields = value_box_tooltip_target(path).and_then(|(p, _)| layout.widget(p)).map_or(Value::Null, |t| t.fields.clone());
+            let style = crate::options::tip_style(&ui, &fields);
+            let [pl, _, pr, _] = style.padding.map(|p| ui.px(p));
+            let expected = text.split('\n').map(|l| ui.text_width(l, &style.font)).fold(0f32, f32::max) + pl + pr;
+            let widths: Vec<f32> = ui.top.quads.iter().filter(|q| matches!(q.tex, Tex::White)).map(|q| q.dst[2]).collect();
+            assert_eq!(widths.len(), 1, "one tooltip box on {path}");
+            assert!((widths[0] - expected).abs() < 0.5, "{path}: box {} fits {text:?} ({expected})", widths[0]);
+        }
     }
 
     #[test]

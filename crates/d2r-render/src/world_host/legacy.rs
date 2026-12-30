@@ -3693,7 +3693,7 @@ kit\tshie\tkit\t0\t0\t0\t0\t0\t0\tflpkit
             &[], &[(R, "ssd")], &[(R, "jav")], &[(R, "spr")], &[(R, "gsd")], &[(R, "sst")], &[(R, "lbw")], &[(R, "lxb")],
             &[(R, "ssd"), (L, "ssd")], &[(R, "tax"), (L, "tax")], &[(R, "ktr")], &[(R, "ktr"), (L, "ktr")],
         ];
-        let rates = CastRates { fcr: 30, attack_rate_pct: 120 };
+        let rates = CastRates { fcr: 30, attack: crate::attack::AttackRates { attack: 120, ..Default::default() } };
         let (mut own, mut substituted, mut timed) = (0, 0, 0);
         for class in 0..7u8 {
             let token = hero_class_token(class);
@@ -3763,7 +3763,7 @@ kit\tshie\tkit\t0\t0\t0\t0\t0\t0\tflpkit
         let mut index = String::new();
         for (i, &(name, class, skill, worn)) in cases.iter().enumerate() {
             let worn = gear(worn);
-            let action = view.player_action(class, &worn, skill, CastRates { fcr: 0, attack_rate_pct: 100 }).unwrap_or_else(|| panic!("{name}"));
+            let action = view.player_action(class, &worn, skill, CastRates { fcr: 0, attack: Default::default() }).unwrap_or_else(|| panic!("{name}"));
             let plan = view.resolve_player_plan(class, &worn, "", &[], &[], &[], true, &pl2);
             let mut scene = LegacyScene { ambient_light: 31, ..Default::default() };
             let mut labels = Vec::new();

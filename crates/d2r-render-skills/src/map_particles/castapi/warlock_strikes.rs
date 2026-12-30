@@ -356,7 +356,7 @@ mod tests {
             }
             assert_eq!(actions.for_skill(CLEAVE).unwrap().1, format!("{family}_skill4_A1"));
             assert!(timing.spell_timing(7, CLEAVE, family, Some(0)).is_none());
-            assert!(timing.skill_attack_timing_at(7, CLEAVE, family, 100).is_none());
+            assert!(timing.skill_attack_timing_at(7, CLEAVE, family, Default::default()).unwrap().source.starts_with("weapon sequence 24"));
             for (variant, at) in [(1, first), (2, second)] {
                 let clip = format!("{family}_skill4_A{variant}");
                 let Some(Cue::Sweep { step, fx }) = book.cue(CLEAVE, &clip) else { panic!("{clip}") };

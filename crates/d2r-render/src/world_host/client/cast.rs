@@ -373,7 +373,7 @@ impl Player {
         let timing = modes
             .filter(|_| crate::attack::attack_scale_on())
             .zip(crate::attack::local_attack_rate())
-            .and_then(|(m, rate)| m.mode_timing(SORCERESS, mode, family, rate));
+            .and_then(|(m, rates)| m.mode_timing(SORCERESS, mode, family, rates.attack_pct()));
         let Some(timing) = timing.filter(|t| d.is_finite() && d > 0.0 && t.cycle_s > 0.0) else {
             return Ok(format!("{label} {clip} ({family} family, {d:.3} s, unscaled)"));
         };
@@ -497,7 +497,7 @@ impl Player {
                             let timing = self.modes.as_ref()
                                 .filter(|_| crate::attack::attack_scale_on())
                                 .zip(crate::attack::local_attack_rate())
-                                .and_then(|(m, rate)| m.mode_timing(SORCERESS, mode, family, rate));
+                                .and_then(|(m, rates)| m.mode_timing(SORCERESS, mode, family, rates.attack_pct()));
                             let (delay_s, how) = match timing {
                                 Some(t) => (t.action_s, format!("classic TH action {:.3} s of {:.3} s: {}", t.action_s, t.cycle_s, t.source)),
                                 None => match crate::attack::avatar_mode_clip(mode, family).and_then(|(_, clip)| crate::runcast::release_s(&clip).map(|r| (clip, r))) {

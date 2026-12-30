@@ -1265,8 +1265,7 @@ pub enum OtherPlayerPose {
 pub struct CastRates {
     /// The total faster cast rate (stat 105), before the diminishing (`attack::cast_rate_pct` applies it).
     pub fcr: u32,
-    /// The attack mode rate percent: clamp(attackrate + diminished IAS - weapon speed, 15, 175).
-    pub attack_rate_pct: u32,
+    pub attack: crate::attack::AttackRates,
 }
 
 /// Output-pixel geometry from the staged body of a remote player in one resident frame.

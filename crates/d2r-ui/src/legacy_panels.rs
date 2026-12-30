@@ -454,6 +454,10 @@ pub fn draw_legacy_panels(
         }
     }
 
+    if let Some(LegacyLeftPanel::Character(ref f)) = frame.left {
+        character::draw_character_tooltip(list, space, assets, files, f, &panel_input);
+    }
+
     // Classic Drop / Stash / Trade Gold modal above panels
     if let Some(ref modal) = frame.gold_modal {
         let (rect, hit) = social_merc::draw_gold_modal(list, space, assets, files, modal, input);
@@ -960,6 +964,68 @@ mod tests {
         );
         assert_eq!(hit, Some(LegacyPanelsHit::SkillTreeNode { skill_id: 97 }));
         assert_eq!(hover.map(|h| h.skill_id), Some(97));
+    }
+
+    #[test]
+    fn character_value_boxes_show_computed_tooltips() {
+        use crate::character_panel::{CharacterSheetTooltips, SkillStats};
+        let space = space_800();
+        let assets = LegacyUiAssets::new();
+        let left = panel_rect(&space, PanelSide::Left);
+        let sheet = CharacterSheet {
+            attributes: [Some(40), Some(30), Some(50), Some(15)],
+            attribute_totals: [Some(45), Some(30), Some(50), Some(15)],
+            life: [Some(90), Some(120)],
+            mana: [Some(40), Some(60)],
+            stamina: [Some(80), Some(100)],
+            tooltips: CharacterSheetTooltips {
+                left_attack_rating: Some("left rating tip"),
+                right_attack_rating: Some("right rating tip"),
+                defense: Some("defense tip\nsecond line"),
+                fire_resist: Some("fire tip"),
+                cold_resist: Some("cold tip"),
+                lightning_resist: Some("lightning tip"),
+                poison_resist: Some("poison tip"),
+                base_max_life: Some(100),
+                base_max_mana: Some(50),
+                base_max_stamina: Some(100),
+            },
+            ..Default::default()
+        };
+        let at = |x: f32, y: f32| Some([left.x + x, left.y + y]);
+        let tip = |sheet: &CharacterSheet<'_>, cursor| character::hovered_value_tip(left, sheet, cursor).map(|(_, t)| t);
+        for (x, y, text) in [
+            (95.0, 90.0, "Base Value: 40"),
+            (290.0, 155.0, "left rating tip"),
+            (290.0, 177.0, "right rating tip"),
+            (290.0, 200.0, "defense tip\nsecond line"),
+            (252.0, 263.0, "Base Value: 100"),
+            (252.0, 300.0, "Base Value: 50"),
+            (290.0, 340.0, "fire tip"),
+            (290.0, 364.0, "cold tip"),
+            (290.0, 388.0, "lightning tip"),
+            (290.0, 412.0, "poison tip"),
+        ] {
+            assert_eq!(tip(&sheet, at(x, y)).as_deref(), Some(text), "at {x},{y}");
+        }
+        assert_eq!(tip(&sheet, at(95.0, 150.0)), None, "an unraised attribute");
+        assert_eq!(tip(&sheet, at(252.0, 239.0)), None, "unbuffed stamina");
+        assert_eq!(tip(&sheet, at(10.0, 10.0)), None);
+        assert_eq!(tip(&sheet, None), None);
+        let hidden = CharacterSheet { left: SkillStats { rating_row: Some(false), ..Default::default() }, ..sheet };
+        assert_eq!(tip(&hidden, at(290.0, 155.0)), None, "a hidden rating box");
+
+        let draw = |cursor| {
+            let frame = LegacyPanelsFrame {
+                left: Some(LegacyLeftPanel::Character(LegacyCharacterFrame { sheet, can_spend: [false; 4] })),
+                ..Default::default()
+            };
+            let input = LegacyPanelInput { cursor_legacy: cursor, ..Default::default() };
+            let mut list = DrawList::new();
+            draw_legacy_panels(&mut list, &space, &assets, &EmptyFiles, &frame, &input);
+            list.quads.len()
+        };
+        assert!(draw(at(290.0, 200.0)) > draw(at(10.0, 10.0)), "the hovered box draws a tooltip");
     }
 
     #[test]

@@ -175,6 +175,44 @@ pub(crate) fn tsv(bytes: &[u8]) -> Vec<BTreeMap<String, String>> {
     lines.map(|l| head.iter().zip(l.split('\t')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect()).collect()
 }
 
+/// AnimData speed of a sequence without its own `<token>SQ<family>` record (the server's default record).
+pub const SEQUENCE_DEFAULT_SPEED: u32 = 256;
+/// Subtracted from the attack rate of a `UseAttackRate` sequence.
+pub const SEQUENCE_ATTACK_RATE_PENALTY: i32 = 30;
+
+/// The AnimData record that sets a player sequence's speed, whatever its `seqtrans` draws.
+pub fn sequence_cof(token: &str, family: &str) -> String {
+    cof(token, "SQ", family)
+}
+
+/// A unit's animation rates, unclamped: the server subtracts the sequence penalty before clamping to 15..=175.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttackRates {
+    /// attackrate (stat 68) + diminished IAS - weapon speed.
+    pub attack: i32,
+    /// `other_animrate` (stat 69), 100 when unmodified.
+    pub other_anim: i32,
+}
+
+impl Default for AttackRates {
+    fn default() -> Self {
+        Self { attack: 100, other_anim: 100 }
+    }
+}
+
+impl AttackRates {
+    /// The attack mode rate percent.
+    pub fn attack_pct(self) -> u32 {
+        self.attack.clamp(15, 175).unsigned_abs()
+    }
+}
+
+/// Non-cast sequence rate percent: `UseAttackRate` follows the attack rate - 30, else stat 69.
+pub fn sequence_rate_pct(rates: AttackRates, use_attack_rate: bool) -> u32 {
+    let rate = if use_attack_rate { rates.attack.saturating_sub(SEQUENCE_ATTACK_RATE_PENALTY) } else { rates.other_anim };
+    rate.clamp(15, 175).unsigned_abs()
+}
+
 /// The installed inputs of the mode clock: AnimData, the plrtype tokens by classic class id (the playerclass order
 /// without the "Expansion" row) and the skills.txt `anim` of every row.
 #[derive(Clone, Debug, Default)]
@@ -265,13 +303,17 @@ impl ModeTables {
         })
     }
 
+    /// AnimData speed of `token`'s sequence in `family` ([`SEQUENCE_DEFAULT_SPEED`] without a record).
+    pub fn sequence_speed(&self, token: &str, family: &str) -> u32 {
+        read_animdata(&self.animdata, &sequence_cof(token, family)).map_or(SEQUENCE_DEFAULT_SPEED, |r| r.speed)
+    }
+
     /// A sequence skill whose `seqtrans` is SC (Lightning 49, Chain Lightning 53: seqnum 12) runs its
-    /// sequence points at the cast rate of its SC record.
+    /// sequence points at the cast rate over its sequence speed ([`Self::sequence_speed`]).
     ///
     /// SOURCE (D2MOO, legacy code reconstruction of 1.14d, commit 2eef3a65): `SequenceTbls.cpp` lists the player
     /// sequence 12 with 19 points and its event at point 7 (pose map 0,1,3,4,5,7,8,9,9,9,9,10,9,9,9,10,11,12,13 of the
-    /// SC frames); `Units.cpp` steps a sequence mode by the Q8 increment of the `seqtrans` mode
-    /// (speed x cast rate / 100) and ends it when the counter reaches `points << 8`, so the cycle is
+    /// SC frames); a sequence mode steps by the Q8 increment speed x cast rate / 100 and ends it when the counter reaches `points << 8`, so the cycle is
     /// `ceil(points x 256 / step)` game frames, without the `- 1` of an ordinary mode. This reproduces the public
     /// Lightning / Chain Lightning breakpoint table of the Sorceress (0:19, 7:18, 15:17, 23:16, 35:15, 52:14, 78:13,
     /// 117:12, 194:11; public documentation, Almar's Guides and Icy Veins). Other `seqtrans` values (Inferno,
@@ -283,10 +325,9 @@ impl ModeTables {
         }
         let seqnum = (*seqnum)?;
         let (points, event) = cast_sequence_rows(seqnum)?;
-        let cof = cof(token, trans, family);
-        let record = read_animdata(&self.animdata, &cof).ok()?;
+        let speed = self.sequence_speed(token, family);
         let rate = u64::from(cast_rate_pct(fcr.unwrap_or_default()));
-        let step = (u64::from(record.speed) * rate / 100).min(i16::MAX as u64) as u32;
+        let step = (u64::from(speed) * rate / 100).min(i16::MAX as u64) as u32;
         if step == 0 {
             return None;
         }
@@ -301,8 +342,8 @@ impl ModeTables {
             cycle_ticks,
             action_s: action_ticks as f32 / CLASSIC_HZ,
             cycle_s: cycle_ticks as f32 / CLASSIC_HZ,
-            source: format!("sequence {seqnum} ({points} points, event {event}) at the speed of AnimData {cof} at {fcr}, rate {rate}%, step {step}"),
-            hd_rate: Some(step as f32 / record.speed as f32),
+            source: format!("sequence {seqnum} ({points} points, event {event}) speed {speed} of {} at {fcr}, rate {rate}%, step {step}", sequence_cof(token, family)),
+            hd_rate: Some(step as f32 / speed as f32),
         })
     }
 
@@ -320,7 +361,7 @@ impl ModeTables {
         let mut mode = self.anim.get(&skill).map(String::as_str).ok_or(format!("skill {skill}: no skills.txt anim"))?;
         // A sequence has no record of its own: its timed rows, else the record of its `seqtrans` mode.
         if mode.eq_ignore_ascii_case("SQ") {
-            let timed = |f: &str| self.cast_sequence_timing(token, skill, f, None).or_else(|| self.sequence_timing(class, skill, f, 100));
+            let timed = |f: &str| self.cast_sequence_timing(token, skill, f, None).or_else(|| self.sequence_timing(class, skill, f, AttackRates::default()));
             if let Some(t) = timed(family) {
                 return Ok((t.cycle_s, t.source));
             }
@@ -361,13 +402,14 @@ impl ModeTables {
         }
         let token = self.tokens.get(usize::from(class))?;
         let mut mode = self.anim.get(&skill).map(String::as_str).unwrap_or("A1");
-        let ias_rate = {
+        let rates = {
             let ias_pos = ias.unwrap_or(0).max(0) as u64;
             let eias = (120 * ias_pos) / (120 + ias_pos);
-            (100 + eias).clamp(15, 175)
+            AttackRates { attack: 100 + eias as i32, other_anim: local_attack_rate().map_or(100, |r| r.other_anim) }
         };
+        let ias_rate = u64::from(rates.attack_pct());
         if mode.eq_ignore_ascii_case("SQ") {
-            let timed = |f: &str| self.sequence_timing(class, skill, f, ias_rate as u32);
+            let timed = |f: &str| self.sequence_timing(class, skill, f, rates);
             if let Some(t) = timed(family).or_else(|| (family != "hth").then(|| timed("hth")).flatten()) {
                 return Some(if exact_end_tick { t.cycle_ticks + 1 } else { t.cycle_ticks });
             }
@@ -402,23 +444,17 @@ pub fn attack_skills_on() -> bool {
     *ON.get_or_init(|| std::env::var("D2R_ATTACK_SKILLS").map_or(true, |v| v.trim() != "0"))
 }
 
-/// melee: the local hero's attack animation rate percent (classic `UNITS_UpdateAttackAnimRateAndVelocity`:
-/// clamp(attackrate + diminished IAS - weapon speed, 15, 175)), noted by the client from its confirmed stats and arm
-/// weapons (d2r-client `cast_sounds::hero_anim_context_for_class`). 0 = unknown.
-static LOCAL_ATTACK_RATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The local hero's rates, noted by the client (`cast_sounds::hero_anim_context_for_class`).
+static LOCAL_ATTACK_RATE: std::sync::RwLock<Option<AttackRates>> = std::sync::RwLock::new(None);
 
-/// Client hook: the local hero's attack rate percent (None: unknown, nothing is scaled).
-pub fn note_local_attack_rate(rate_pct: Option<u32>) {
-    let v = rate_pct.filter(|r| (15..=175).contains(r)).unwrap_or(0);
-    LOCAL_ATTACK_RATE.store(v, std::sync::atomic::Ordering::Relaxed);
+/// Client hook: the local hero's rates (None: unknown, nothing is scaled).
+pub fn note_local_attack_rate(rates: Option<AttackRates>) {
+    *LOCAL_ATTACK_RATE.write().unwrap_or_else(|p| p.into_inner()) = rates;
 }
 
-/// The noted local attack rate percent (None before the client knows it).
-pub fn local_attack_rate() -> Option<u32> {
-    match LOCAL_ATTACK_RATE.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => None,
-        r => Some(r),
-    }
+/// The noted local rates (None before the client knows them).
+pub fn local_attack_rate() -> Option<AttackRates> {
+    *LOCAL_ATTACK_RATE.read().unwrap_or_else(|p| p.into_inner())
 }
 
 /// The installed mode tables, shared with the other player path once the host loaded them
@@ -450,7 +486,7 @@ pub fn other_rates_on() -> bool {
 pub fn other_timing(tables: &ModeTables, class: u8, skill: u32, family: &str, rates: crate::world_frame::CastRates) -> Option<SpellTiming> {
     tables.spell_timing_with_fallback(class, skill, family, Some(rates.fcr)).or_else(|| {
         (attack_scale_on() && ((crate::skill_identity::retail(skill) && skill == ATTACK) || attack_skills_on()))
-            .then(|| tables.skill_attack_timing_at(class, skill, family, rates.attack_rate_pct))
+            .then(|| tables.skill_attack_timing_at(class, skill, family, rates.attack))
             .flatten()
     })
 }
@@ -491,14 +527,14 @@ impl ModeTables {
         self.skill_attack_timing_at(class, skill, family, local_attack_rate()?)
     }
 
-    /// [`Self::skill_attack_timing`] at a given attack rate percent (no switch, no noted rate).
-    pub fn skill_attack_timing_at(&self, class: u8, skill: u32, family: &str, rate_pct: u32) -> Option<SpellTiming> {
+    /// [`Self::skill_attack_timing`] at given rates (no switch, no noted rate).
+    pub fn skill_attack_timing_at(&self, class: u8, skill: u32, family: &str, rates: AttackRates) -> Option<SpellTiming> {
         let mode = if crate::skill_identity::retail(skill) && skill == ATTACK { ATTACK_MODE } else { self.anim.get(&skill)?.trim() };
         let use_attack_rate = self.use_attack_rate.contains(&skill);
         if mode == "SQ" {
             if let Some(t) = self
-                .sequence_timing(class, skill, family, rate_pct)
-                .or_else(|| (family != "hth").then(|| self.sequence_timing(class, skill, "hth", rate_pct)).flatten())
+                .sequence_timing(class, skill, family, rates)
+                .or_else(|| (family != "hth").then(|| self.sequence_timing(class, skill, "hth", rates)).flatten())
             {
                 return Some(t);
             }
@@ -510,7 +546,7 @@ impl ModeTables {
                 return None;
             }
             let fallbacks = crate::equip::fallback_modes(record_mode, true);
-            return self.record_timing(class, record_mode, fallbacks, family, rate_pct);
+            return self.record_timing(class, record_mode, fallbacks, family, rates.attack_pct());
         }
         let attack_mode = matches!(mode, "A1" | "A2" | "TH" | "KK")
             || (matches!(mode, "S1" | "S2" | "S3" | "S4") && use_attack_rate);
@@ -518,7 +554,7 @@ impl ModeTables {
             return None;
         }
         let fallbacks = crate::equip::fallback_modes(mode, use_attack_rate);
-        self.record_timing(class, mode, fallbacks, family, rate_pct)
+        self.record_timing(class, mode, fallbacks, family, rates.attack_pct())
     }
 
     pub fn mode_timing(&self, class: u8, mode: &str, family: &str, rate_pct: u32) -> Option<SpellTiming> {
@@ -546,27 +582,49 @@ impl ModeTables {
         rate_timing(record.frames, event, record.speed, rate_pct, format!("AnimData {cof}{note} {} frames speed {}", record.frames, record.speed))
     }
 
-    /// melee (SQ): a sequence skill whose `seqtrans` uses the attack rate (A1, A2, TH, KK) runs its
-    /// sequence rows ([`sequence_rows`]) at the speed of its `seqtrans` record, under the same attack-rate law. The
-    /// first event row is the action. Whirlwind, Leap and Leap Attack (movement-driven sequences) and the cast-rate
-    /// sequences (`seqtrans` SC: Inferno, Lightning, Chain Lightning) are not timed here. HYPOTHESIS until compared
-    /// with a retail capture (the rows are a retail data read).
-    /// Off: `D2R_SEQ_SKILLS=0`.
-    pub fn sequence_timing(&self, class: u8, skill: u32, family: &str, rate_pct: u32) -> Option<SpellTiming> {
+    /// Server-law sequence timing (Warlock weapon rows step A1 at the full rate); `D2R_SEQ_SKILLS=0` turns it off.
+    pub fn sequence_timing(&self, class: u8, skill: u32, family: &str, rates: AttackRates) -> Option<SpellTiming> {
         if std::env::var("D2R_SEQ_SKILLS").is_ok_and(|v| v.trim() == "0") {
             return None;
         }
         let (trans, seqnum) = self.seq.get(&skill)?;
-        let trans = trans.as_str();
-        if !matches!(trans, "A1" | "A2" | "TH" | "KK") {
+        if trans == "SC" {
             return None;
         }
         let seqnum = (*seqnum)?;
-        let (rows, event) = sequence_rows(seqnum, family)?;
         let token = self.tokens.get(usize::from(class))?;
-        let cof = cof(token, trans, family);
-        let record = read_animdata(&self.animdata, &cof).ok()?;
-        rate_timing(rows, event, record.speed, rate_pct, format!("sequence {seqnum} {rows} rows, speed {} of {cof}", record.speed))
+        if let Some((rows, event)) = weapon_sequence_rows(seqnum, family) {
+            let cof = cof(token, ATTACK_MODE, family);
+            let speed = read_animdata(&self.animdata, &cof).map_or(SEQUENCE_DEFAULT_SPEED, |r| r.speed);
+            return rate_timing(rows, Some(event), speed, rates.attack_pct(), format!("weapon sequence {seqnum} {rows} rows, speed {speed} of {cof}"));
+        }
+        let (rows, event) = sequence_rows(seqnum, family)?;
+        let speed = self.sequence_speed(token, family);
+        let rate = sequence_rate_pct(rates, self.use_attack_rate.contains(&skill));
+        rate_timing(rows, event, speed, rate, format!("sequence {seqnum} {rows} rows, speed {speed} of {}", sequence_cof(token, family)))
+    }
+}
+
+/// (rows, action row) of the Warlock weapon sequences 24 (Cleave) and 25 (Mirrored Blades).
+pub fn weapon_sequence_rows(seqnum: u8, family: &str) -> Option<(u32, u32)> {
+    let f = family.to_ascii_lowercase();
+    match seqnum {
+        24 => Some(match f.as_str() {
+            "1ht" | "1hs" => (16, 9),
+            "2ht" => (20, 10),
+            "2hs" => (18, 10),
+            "stf" => (22, 10),
+            _ => (19, 12),
+        }),
+        25 => Some(match f.as_str() {
+            "1ht" | "1hs" | "1js" | "1jt" | "1ss" | "1st" => (16, 10),
+            "2ht" => (21, 11),
+            "2hs" => (19, 12),
+            "bow" | "xbw" => (18, 11),
+            "stf" => (17, 8),
+            _ => (17, 12),
+        }),
+        _ => None,
     }
 }
 
@@ -967,7 +1025,7 @@ mod tests {
         for &(class, label, table) in PUBLIC_FCR {
             let skill = skill_of[usize::from(class)];
             for (fcr, frames) in breakpoint_cases(table) {
-                let rates = CastRates { fcr, attack_rate_pct: 100 };
+                let rates = CastRates { fcr, attack: at(100) };
                 let t = other_timing(&tables, class, skill, "hth", rates).expect("cast timing");
                 if t.cycle_ticks != frames || t.hd_rate.is_none() {
                     failures.push(format!("{label} {fcr}% FCR: {} frames, public {frames} ({})", t.cycle_ticks, t.source));
@@ -975,7 +1033,7 @@ mod tests {
             }
         }
         for (fcr, frames) in breakpoint_cases(PUBLIC_LIGHTNING) {
-            let t = other_timing(&tables, 1, 53, "1hs", CastRates { fcr, attack_rate_pct: 100 }).expect("Chain Lightning");
+            let t = other_timing(&tables, 1, 53, "1hs", CastRates { fcr, attack: at(100) }).expect("Chain Lightning");
             if t.cycle_ticks != frames {
                 failures.push(format!("Chain Lightning {fcr}% FCR: {} frames, public {frames}", t.cycle_ticks));
             }
@@ -983,10 +1041,10 @@ mod tests {
         // Attack (0) and the A1 skills Sacrifice (96) and Zeal (106) of a sword Paladin at rising attack rates.
         for skill in [ATTACK, 96, 106] {
             let mut last = u32::MAX;
-            for rate in [15u32, 60, 100, 120, 150, 175] {
-                let rates = CastRates { fcr: 200, attack_rate_pct: rate };
+            for rate in [15, 60, 100, 120, 150, 175] {
+                let rates = CastRates { fcr: 200, attack: at(rate) };
                 let t = other_timing(&tables, 3, skill, "1hs", rates).expect("attack timing");
-                let local = tables.skill_attack_timing_at(3, skill, "1hs", rate).expect("local law");
+                let local = tables.skill_attack_timing_at(3, skill, "1hs", at(rate)).expect("local law");
                 if (t.action_ticks, t.cycle_ticks, &t.source) != (local.action_ticks, local.cycle_ticks, &local.source) || t.hd_rate.is_some() {
                     failures.push(format!("skill {skill} at {rate}%: {t:?} differs from the local law {local:?}"));
                 }
@@ -995,7 +1053,7 @@ mod tests {
             }
         }
         // A family without its own SC record falls back to hth, as for the local hero.
-        let bow = other_timing(&tables, 0, 8, "bow", CastRates { fcr: 0, attack_rate_pct: 100 }).map(|t| (t.cycle_ticks, t.source));
+        let bow = other_timing(&tables, 0, 8, "bow", CastRates { fcr: 0, attack: at(100) }).map(|t| (t.cycle_ticks, t.source));
         assert_eq!(bow, tables.spell_timing_with_fallback(0, 8, "bow", Some(0)).map(|t| (t.cycle_ticks, t.source)));
         assert!(failures.is_empty(), "{failures:#?}");
     }
@@ -1072,52 +1130,119 @@ Double Swing	133	SQ
         bin[4 + 320 + 16 + 10] = 1; // SOTH1HT attack event at frame 10
         let t = ModeTables::parse(bin, PLRTYPE.as_bytes(), ROWS.as_bytes());
         // Bash (A1) with a two-handed sword at rate 100: 18 frames -> 17 ticks, action 8; the same as Attack.
-        let bash = t.skill_attack_timing_at(4, 126, "2hs", 100).unwrap();
+        let bash = t.skill_attack_timing_at(4, 126, "2hs", at(100)).unwrap();
         assert_eq!((bash.action_ticks, bash.cycle_ticks), (8, 17));
-        assert_eq!(t.skill_attack_timing_at(4, 0, "2hs", 100).unwrap().cycle_ticks, 17);
+        assert_eq!(t.skill_attack_timing_at(4, 0, "2hs", at(100)).unwrap().cycle_ticks, 17);
         // Kick (KK) at rate 150: step 384 -> ceil(3072 / 384) = 8 -> 7 ticks, action ceil(1536 / 384) = 4.
-        let kick = t.skill_attack_timing_at(4, 1, "1hs", 150).unwrap();
+        let kick = t.skill_attack_timing_at(4, 1, "1hs", at(150)).unwrap();
         assert_eq!((kick.action_ticks, kick.cycle_ticks), (4, 7));
         // Throw (TH) of the Sorceress with a potion (1ht): 20 frames -> 19 ticks, action 10.
-        let throw = t.skill_attack_timing_at(1, 2, "1ht", 100).unwrap();
+        let throw = t.skill_attack_timing_at(1, 2, "1ht", at(100)).unwrap();
         assert_eq!((throw.action_ticks, throw.cycle_ticks), (10, 19));
-        assert!(t.skill_attack_timing_at(1, 36, "1ht", 100).is_none(), "SC keeps the FCR law");
-        assert!(t.skill_attack_timing_at(4, 133, "2hs", 100).is_none(), "SQ without seqtrans / seqnum columns: not timed");
-        assert!(t.skill_attack_timing_at(4, 126, "bow", 100).is_none(), "no BAA1BOW record: unscaled");
+        assert!(t.skill_attack_timing_at(1, 36, "1ht", at(100)).is_none(), "SC keeps the FCR law");
+        assert!(t.skill_attack_timing_at(4, 133, "2hs", at(100)).is_none(), "SQ without seqtrans / seqnum columns: not timed");
+        assert!(t.skill_attack_timing_at(4, 126, "bow", at(100)).is_none(), "no BAA1BOW record: unscaled");
     }
 
-    /// SQ: a sequence skill with an attack-rate `seqtrans` runs its sequence rows at the speed of the
-    /// `seqtrans` record. Cast-rate and movement sequences stay untimed.
+    /// SQ: rows at the `SQ` record speed; only `UseAttackRate` follows the attack rate, at rate - 30.
     #[test]
-    fn sequence_skills_run_their_rows_at_the_seqtrans_speed() {
-        const ROWS: &str = "skill	*Id	anim	seqtrans	seqnum
+    fn sequence_skills_run_their_rows_at_the_sequence_speed() {
+        const ROWS: &str = "skill	*Id	anim	seqtrans	seqnum	UseAttackRate
 Inferno	41	SQ	SC	6
-Frenzy	147	SQ	A1	11
+Frenzy	147	SQ	A1	11	1
 Whirlwind	151	SQ	A1	10
 Double Throw	140	SQ	TH	15
 Fists of Fire	259	SQ	A1	16
 Jab	10	SQ	A1	1
 ";
-        let t = ModeTables::parse(animdata(&[("BAA11SS", 14, 256), ("AMA12HT", 18, 208)]), PLRTYPE.as_bytes(), ROWS.as_bytes());
+        let t = ModeTables::parse(animdata(&[("BAA11SS", 14, 384), ("AMSQ2HT", 18, 208)]), PLRTYPE.as_bytes(), ROWS.as_bytes());
         assert_eq!(t.seq.get(&147), Some(&("A1".to_owned(), Some(11))));
-        // Frenzy with two swords at rate 100: 17 rows -> 16 ticks, action on row 4.
-        let f = t.skill_attack_timing_at(4, 147, "1ss", 100).unwrap();
+        // Frenzy with two swords at attack rate 130: 17 rows -> 16 ticks, action on row 4.
+        let f = t.skill_attack_timing_at(4, 147, "1ss", at(130)).unwrap();
         assert_eq!((f.action_ticks, f.cycle_ticks), (4, 16));
         assert!(f.source.contains("sequence 11 17 rows"), "{}", f.source);
-        // At rate 150: step 384 -> ceil(4352 / 384) = 12 -> 11 ticks, action ceil(1024 / 384) = 3.
-        let fast = t.skill_attack_timing_at(4, 147, "1ss", 150).unwrap();
+        // At 180: step 384 -> ceil(4352 / 384) = 12 -> 11 ticks, action ceil(1024 / 384) = 3.
+        let fast = t.skill_attack_timing_at(4, 147, "1ss", at(180)).unwrap();
         assert_eq!((fast.action_ticks, fast.cycle_ticks), (3, 11));
-        // Jab with a spear (Amazon A1 speed 208): 21 rows, step 208 -> ceil(5376 / 208) = 26 -> 25 ticks, no event row.
-        let jab = t.skill_attack_timing_at(0, 10, "2ht", 100).unwrap();
+        // Jab with a spear (its SQ record speed 208, no UseAttackRate): 21 rows, step 208 -> ceil(5376 / 208) = 26 -> 25 ticks, no event row.
+        let jab = t.skill_attack_timing_at(0, 10, "2ht", at(150)).unwrap();
         assert_eq!((jab.action_ticks, jab.cycle_ticks), (0, 25));
-        assert!(t.skill_attack_timing_at(0, 10, "bow", 100).is_none(), "Jab has no bow table");
-        assert!(t.skill_attack_timing_at(1, 41, "stf", 100).is_none(), "Inferno: seqtrans SC keeps the cast law");
-        assert!(t.skill_attack_timing_at(4, 151, "1ss", 100).is_none(), "Whirlwind: movement-driven");
+        assert!(t.sequence_timing(0, 10, "bow", at(100)).is_none(), "Jab has no bow table");
+        assert!(t.skill_attack_timing_at(1, 41, "stf", at(100)).is_none(), "Inferno: seqtrans SC keeps the cast law");
+        assert!(t.skill_attack_timing_at(4, 151, "1ss", at(100)).is_none(), "Whirlwind: movement-driven");
         assert_eq!(sequence_rows(16, "ht2"), Some((16, Some(6))));
         assert_eq!(sequence_rows(16, "1hs"), None);
         assert_eq!(sequence_rows(15, "1js"), Some((12, Some(5))), "uniform table: any weapon");
-        // Double Throw (seqtrans TH) with two throwing axes: no BATH1JT record in this fixture -> untimed.
-        assert!(t.skill_attack_timing_at(4, 140, "1jt", 100).is_none());
+        // Double Throw without an SQ record: the default speed 256, 12 rows -> 11 ticks.
+        assert_eq!(t.skill_attack_timing_at(4, 140, "1jt", at(100)).map(|x| (x.action_ticks, x.cycle_ticks)), Some((5, 11)));
+    }
+
+    /// Claw sequence 16 ends after the server's strikes and, at the exact end tick, with the server's swing.
+    #[test]
+    fn claw_sequence_does_not_repeat_before_the_server_strikes() {
+        let skills = "skill\t*Id\tanim\tseqtrans\tseqnum\tUseAttackRate\nClawSequence\t259\tSQ\tA1\t16\t1\n";
+        let t = ModeTables::parse(animdata(&[("AIA1HT1", 13, 384), ("AIA1HT2", 13, 384)]), PLRTYPE.as_bytes(), skills.as_bytes());
+        // (attack rate, family, server first strike, last strike, swing end)
+        let server = [
+            (70, "ht1", 16, 16, 31), (100, "ht1", 9, 9, 18), (130, "ht1", 6, 6, 12), (175, "ht1", 5, 5, 9),
+            (70, "ht2", 16, 26, 41), (100, "ht2", 9, 15, 23), (130, "ht2", 6, 10, 16), (175, "ht2", 5, 7, 12),
+        ];
+        let got: Vec<_> = server.iter().map(|&(rate, family, ..)| {
+            let x = t.skill_attack_timing_at(6, 259, family, at(rate)).unwrap();
+            (rate, family, x.action_ticks, x.cycle_ticks)
+        }).collect();
+        let want: Vec<_> = server.iter().map(|&(rate, family, first, _, end)| (rate, family, first, end - 1)).collect();
+        assert_eq!(got, want, "(rate, family, action tick, cycle ticks)");
+        for ((rate, family, _, cycle), (.., last, _)) in got.into_iter().zip(server) {
+            assert!(cycle >= last, "{family} at {rate}: repeat tick {cycle}, last strike {last}");
+        }
+    }
+
+    fn at(attack: i32) -> AttackRates {
+        AttackRates { attack, ..Default::default() }
+    }
+
+    #[test]
+    fn sequence_penalty_comes_off_the_unclamped_attack_rate() {
+        assert_eq!(sequence_rate_pct(at(200), true), 170);
+        assert_eq!(sequence_rate_pct(at(230), true), 175);
+        assert_eq!(at(200).attack_pct(), 175);
+        let skills = "skill\t*Id\tanim\tseqtrans\tseqnum\tUseAttackRate\nClawSequence\t259\tSQ\tA1\t16\t1\nSwing\t300\tA1\t\t\t1\n";
+        let t = ModeTables::parse(animdata(&[("AIA1HT1", 13, 256)]), PLRTYPE.as_bytes(), skills.as_bytes());
+        let cycle = |skill, rate| t.skill_attack_timing_at(6, skill, "ht1", at(rate)).unwrap().cycle_ticks;
+        // 12 rows at step 435 (170%) -> 8 - 1; the clamped-first 145% would give 9 - 1.
+        assert_eq!(cycle(259, 200), 7);
+        assert_eq!(cycle(300, 200), cycle(300, 175), "a plain attack stays clamped at 175");
+    }
+
+    #[test]
+    fn sequences_without_use_attack_rate_follow_other_animrate() {
+        let skills = "skill\t*Id\tanim\tseqtrans\tseqnum\tUseAttackRate\nPlain\t260\tSQ\tA1\t16\t\n";
+        let t = ModeTables::parse(animdata(&[]), PLRTYPE.as_bytes(), skills.as_bytes());
+        let cycle = |rates| t.skill_attack_timing_at(6, 260, "ht1", rates).unwrap().cycle_ticks;
+        assert_eq!(cycle(AttackRates::default()), 11);
+        assert_eq!(cycle(AttackRates { attack: 175, other_anim: 50 }), 23);
+        assert_eq!(sequence_rate_pct(AttackRates { attack: 100, other_anim: 0 }, false), 15);
+    }
+
+    #[test]
+    fn sequence_speed_comes_from_the_sq_record_and_warlock_rows_from_a1() {
+        let skills = "skill\t*Id\tanim\tseqtrans\tseqnum\tUseAttackRate\nClaws\t259\tSQ\tA1\t16\t1\nPlain\t260\tSQ\tA1\t16\t\nCleave\t400\tSQ\tA1\t24\t1\nMirror\t401\tSQ\tA1\t25\t\n";
+        let t = ModeTables::parse(animdata(&[("AISQHT1", 12, 128), ("AIA1HT1", 13, 384), ("DZA11HS", 16, 208)]), PLRTYPE.as_bytes(), skills.as_bytes());
+        let timed = |class, skill, family, rate| t.skill_attack_timing_at(class, skill, family, at(rate)).map(|x| (x.action_ticks, x.cycle_ticks));
+        assert_eq!(timed(6, 259, "ht1", 130), Some((12, 23)), "SQ record speed 128");
+        for rate in [70, 100, 175] {
+            assert_eq!(timed(6, 260, "ht1", rate), Some((12, 23)), "no UseAttackRate: rate {rate} ignored");
+            assert_eq!(timed(6, 260, "hth", rate), Some((6, 11)), "no SQ record: 256");
+        }
+        assert_eq!(sequence_rate_pct(at(20), true), 15);
+        assert_eq!(sequence_rate_pct(at(175), true), 145);
+        // Warlock: the A1 speed (208 here) at the full rate, with or without UseAttackRate.
+        for skill in [400, 401] {
+            let action = if skill == 400 { (9u32 * 256).div_ceil(208) } else { (10u32 * 256).div_ceil(208) };
+            assert_eq!(timed(5, skill, "1hs", 100), Some((action, (16u32 * 256).div_ceil(208) - 1)), "{skill}");
+        }
+        assert_eq!(timed(5, 400, "stf", 100), Some((10, 21)), "22 rows, no A1 record: 256");
     }
 
     /// Installed `skills.txt` (`D2R_GAME_FILES`): every SQ skill's `seqtrans` / `seqnum` and its timing at rate 100
@@ -1129,13 +1254,13 @@ Jab	10	SQ	A1	1
         for (skill, (trans, seqnum)) in &t.seq {
             let timed: Vec<_> = [(0u8, "2ht"), (0, "1ht"), (4, "1ss"), (4, "2hs"), (4, "1jt"), (6, "ht2"), (6, "ht1"), (6, "hth")]
                 .iter()
-                .filter_map(|&(class, fam)| t.skill_attack_timing_at(class, *skill, fam, 100).map(|x| format!("class {class} {fam} {}/{} ({})", x.action_ticks, x.cycle_ticks, x.source)))
+                .filter_map(|&(class, fam)| t.skill_attack_timing_at(class, *skill, fam, at(100)).map(|x| format!("class {class} {fam} {}/{} ({})", x.action_ticks, x.cycle_ticks, x.source)))
                 .collect();
             println!("seq installed skill {skill}: seqtrans {trans} seqnum {seqnum:?}: {timed:?}");
         }
         assert_eq!(t.seq.get(&147).map(|(a, n)| (a.as_str(), *n)), Some(("A1", Some(11))), "Frenzy");
-        let frenzy = t.skill_attack_timing_at(4, 147, "1ss", 100).expect("Frenzy 1ss timed");
-        assert_eq!(frenzy.cycle_ticks, 16, "{}", frenzy.source);
+        let frenzy = t.skill_attack_timing_at(4, 147, "1ss", at(100)).expect("Frenzy 1ss timed");
+        assert_eq!(frenzy.cycle_ticks, 24, "UseAttackRate: rate 100 - 30: {}", frenzy.source);
     }
 
     /// Installed tables (the game files): the Sorceress Attack lengths of every family at rate 100.
@@ -1217,15 +1342,15 @@ Jab	10	SQ	A1	1
         assert!(t.mode_timing(4, "S3", "hth", 100).is_none(), "S3 is timed per skill only");
         assert_eq!(cycle(t.mode_timing(6, "TH", "hth", 100)), Some(12), "no AITHHTH: falls back to AIA1HTH");
         assert_eq!(cycle(t.mode_timing(6, "KK", "hth", 100)), Some(12), "no AIKKHTH: falls back to AIA1HTH");
-        assert!(t.skill_attack_timing_at(6, 83, "hth", 100).is_none(), "missing TH without UseAttackRate resolves to SC, not A1");
-        assert_eq!(cycle(t.skill_attack_timing_at(6, 87, "hth", 100)), Some(12), "missing TH with UseAttackRate falls back to A1");
-        assert_eq!(cycle(t.skill_attack_timing_at(4, 80, "hth", 100)), Some(15), "untimed attack-rate SQ falls back to A1");
-        assert!(t.skill_attack_timing_at(4, 81, "hth", 100).is_none(), "SQ without UseAttackRate falls back to SC (not attack-rate)");
-        assert_eq!(cycle(t.skill_attack_timing_at(4, 86, "bow", 100)), Some(16), "sequence timing falls back to hth");
-        let s3 = t.skill_attack_timing_at(4, 84, "hth", 100).unwrap();
+        assert!(t.skill_attack_timing_at(6, 83, "hth", at(100)).is_none(), "missing TH without UseAttackRate resolves to SC, not A1");
+        assert_eq!(cycle(t.skill_attack_timing_at(6, 87, "hth", at(100))), Some(12), "missing TH with UseAttackRate falls back to A1");
+        assert_eq!(cycle(t.skill_attack_timing_at(4, 80, "hth", at(100))), Some(15), "untimed attack-rate SQ falls back to A1");
+        assert!(t.skill_attack_timing_at(4, 81, "hth", at(100)).is_none(), "SQ without UseAttackRate falls back to SC (not attack-rate)");
+        assert_eq!(cycle(t.skill_attack_timing_at(4, 86, "bow", at(100))), Some(24), "UseAttackRate rows at rate - 30, default speed");
+        let s3 = t.skill_attack_timing_at(4, 84, "hth", at(100)).unwrap();
         assert_eq!((s3.action_ticks, s3.cycle_ticks), (6, 15));
         assert!(s3.source.contains("fallback A1"), "{}", s3.source);
-        assert!(t.skill_attack_timing_at(4, 85, "hth", 100).is_none(), "S3 without UseAttackRate");
+        assert!(t.skill_attack_timing_at(4, 85, "hth", at(100)).is_none(), "S3 without UseAttackRate");
     }
 
     #[test]
@@ -1236,8 +1361,8 @@ Jab	10	SQ	A1	1
         assert_eq!(cycle(4, 81, "hth"), Some(13), "SQ without it: SC");
         assert_eq!(t.action_cycle_ticks(4, 81, "hth", None, Some(100), false), Some(13), "SC fallback ignores IAS");
         assert!(t.action_cycle_ticks(4, 81, "hth", Some(105), None, false).unwrap() < 13, "SC fallback scales with FCR");
-        assert_eq!(cycle(4, 86, "hth"), Some(16), "attack-rate sequence rows");
-        assert_eq!(t.action_cycle_ticks(4, 86, "hth", None, Some(100), true), Some(12), "rows at IAS");
+        assert_eq!(cycle(4, 86, "hth"), Some(24), "attack-rate sequence rows");
+        assert_eq!(t.action_cycle_ticks(4, 86, "hth", None, Some(100), true), Some(14), "rows at IAS");
         assert_eq!(cycle(4, 82, "bow"), Some(15), "no BAA2: A1");
         assert_eq!(cycle(4, 84, "hth"), Some(15), "no BAS3HTH: A1");
         assert_eq!(cycle(4, 85, "hth"), Some(13), "no BAS3HTH: SC");
@@ -1253,6 +1378,6 @@ Jab	10	SQ	A1	1
             assert_eq!(t.mode_s(6, skill, "hth").map(|r| r.0), Ok(13.0 / 25.0), "{skill}");
         }
         assert_eq!(t.mode_s(1, 69, "hth").map(|r| r.0), Ok(14.0 / 25.0), "the SC record");
-        assert!(t.mode_s(6, 70, "hth").is_err());
+        assert_eq!(t.mode_s(6, 70, "hth").map(|r| r.0), Ok(11.0 / 25.0), "rows need no transition mode");
     }
 }
