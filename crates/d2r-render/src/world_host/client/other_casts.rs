@@ -26,7 +26,7 @@ use crate::map_avatar::{AvatarId, PendingCast};
 use crate::map_particles::cast::{attach_other, release_due_other, set_other_roots, Caster, CastFx, Release};
 use crate::map_particles::castapi::{self, flight, modelmissile, share::{self, Shared}, CastInput, EffectUnit, GenericCast, HitCast, Presenter};
 use crate::map_particles::ParticleStreamer;
-use crate::world_frame::unit_overlay::{table_rows, StagedOverlayOwner};
+use crate::world_frame::unit_overlay::{table_rows::{self, SkillOverlays}, StagedOverlayOwner};
 use crate::world_frame::{OtherPlayer, OtherPlayerPose};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -48,6 +48,15 @@ fn is_retail_cyclone_armor(skill: u32) -> bool {
 
 fn cyclone_armor_of(skill: u32, retail: bool) -> bool {
     retail && skill == crate::map_particles::castapi::druid::CYCLONE_ARMOR
+}
+
+/// Whether a cast of `skill` binds the client spin: retail Whirlwind, or a repurposed row with `cltstopfunc` 1.
+pub(super) fn binds_spin(skill: u32, retail: bool) -> bool {
+    spin_skill(skill, retail, table_rows::skill_overlays(skill))
+}
+
+fn spin_skill(skill: u32, retail: bool, rows: SkillOverlays) -> bool {
+    if retail { skill == 151 } else { rows.stops_spin }
 }
 
 /// What is left of a local cast after the dispatch.
@@ -338,7 +347,12 @@ pub struct OtherCasts {
     beam: Option<Beam>,
     /// The skills.txt `castoverlay` rows of the casts begun since the last [`Self::take_cast_overlays`].
     cast_overlays: Vec<(StagedOverlayOwner, u16)>,
+    /// The skills.txt `tgtoverlay` rows and their places since the last [`Self::take_target_overlays`].
+    target_overlays: Vec<([f32; 3], u16)>,
 }
+
+/// World distance within which a cast's target is the caster itself.
+const OWN_TARGET: f32 = 0.5;
 
 /// What to do with one unit's pose this frame.
 #[derive(Debug, PartialEq)]
@@ -381,8 +395,50 @@ impl OtherCasts {
         Step::Wait
     }
 
-    pub(super) fn cast_overlay(&mut self, owner: StagedOverlayOwner, skill: u32) {
-        self.cast_overlays.extend(table_rows::skill_cast(skill).map(|row| (owner, row)));
+    pub(super) fn cast_overlay(&mut self, owner: StagedOverlayOwner, skill: u32, origin: [f32; 3], target: [f32; 3]) {
+        let shaped = matches!(owner, StagedOverlayOwner::Local(id) | StagedOverlayOwner::Other { id, .. } if crate::shapeshift::is_shaped(id));
+        self.queue_overlays(owner, table_rows::skill_overlays(skill), shaped, origin, target);
+    }
+
+    fn queue_overlays(&mut self, owner: StagedOverlayOwner, rows: SkillOverlays, shaped: bool, origin: [f32; 3], target: [f32; 3]) {
+        self.cast_overlays.extend(rows.on_cast(shaped).map(|row| (owner, row)));
+        self.queue_target(rows.target, origin, target);
+    }
+
+    fn queue_item_overlays(&mut self, owner: StagedOverlayOwner, rows: SkillOverlays, origin: [f32; 3], target: [f32; 3]) {
+        self.cast_overlays.extend(rows.item.map(|row| (owner, row)));
+        self.queue_target(rows.target, origin, target);
+    }
+
+    fn queue_target(&mut self, row: Option<u16>, origin: [f32; 3], target: [f32; 3]) {
+        let apart = (target[0] - origin[0]).hypot(target[2] - origin[2]) > OWN_TARGET;
+        self.target_overlays.extend(row.filter(|_| apart).map(|row| (target, row)));
+    }
+
+    /// The target overlays to play, once.
+    pub(super) fn take_target_overlays(&mut self) -> Vec<([f32; 3], u16)> {
+        std::mem::take(&mut self.target_overlays)
+    }
+
+    /// An item-effect cast of `owner`: `ItemCastOverlay`, `tgtoverlay` and the `ItemCltEffect` missiles; one line.
+    pub fn item_cast(
+        &mut self, scene: &mut crate::world_host::scene::Scene, owner: StagedOverlayOwner, skill: u32, level: u32,
+        origin: [f32; 3], target: [f32; 3],
+    ) -> Option<String> {
+        self.queue_item_overlays(owner, table_rows::skill_overlays(skill), origin, target);
+        let cast = match castapi::item_cast_at(skill, level) {
+            Ok(cast) => cast?,
+            Err(why) => return castapi::withhold_once(skill, &why),
+        };
+        let root = scene.args.root.clone();
+        crate::classfx::double_throw::set_context_caster(None);
+        match start_generic(&mut scene.p_streamer, &root, &cast, &cast_input(origin, target, "", 0.0, 0.0)) {
+            Ok(started) => {
+                let refused = started.refusal().map(|why| format!("; not drawn: {why}")).unwrap_or_default();
+                Some(format!("skill {skill} {} {} units from {origin:?} to {target:?}{refused}", cast.name(), started.units))
+            }
+            Err(e) => castapi::withhold_once(skill, &format!("skill {skill} {} item cast: {e}", cast.name())),
+        }
     }
 
     /// The local hero cast `skill` at `level`: a held beam goes on until the button is up.
@@ -513,7 +569,7 @@ impl OtherCasts {
                 ];
                 crate::classfx::double_throw::set_context_caster(Some(p.id));
                 if let Some(line) = dispatch(streamer, &root, skill, || cast_input(origin, target, &clip, clip_s, 0.)).done() {
-                    self.cast_overlay(StagedOverlayOwner::Other { id: p.id, generation: p.generation }, skill);
+                    self.cast_overlay(StagedOverlayOwner::Other { id: p.id, generation: p.generation }, skill, origin, target);
                     if let Some(line) = line {
                         println!("world other shaped player {} cast serial {serial_n}: {line}", p.id);
                     }
@@ -546,7 +602,7 @@ impl OtherCasts {
             }
             crate::classfx::double_throw::set_context_caster(Some(p.id));
             if let Some(line) = dispatch(streamer, &root, skill, || cast_input(a.at, target, &play.clip, play.duration, 0.)).done() {
-                self.cast_overlay(StagedOverlayOwner::Other { id: p.id, generation: p.generation }, skill);
+                self.cast_overlay(StagedOverlayOwner::Other { id: p.id, generation: p.generation }, skill, a.at, target);
                 if let Some(line) = line {
                     println!("world other player {} cast serial {serial_n}: {line}", p.id);
                 }
@@ -569,12 +625,13 @@ impl OtherCasts {
         });
     }
     /// The generic half of a local cast (overlay and beam) needs no clip.
-    fn local_step<'a>(&mut self, id: u32, skill: u32, level: u32, release_s: f32, handled: Handled, clip: Option<&'a str>) -> LocalStep<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn local_step<'a>(&mut self, id: u32, skill: u32, level: u32, release_s: f32, handled: Handled, clip: Option<&'a str>, [origin, target]: [[f32; 3]; 2]) -> LocalStep<'a> {
         let Some(line) = handled.done() else {
             return clip.filter(|c| !c.is_empty()).map_or(LocalStep::NoClip, LocalStep::Attach);
         };
         self.local = Some(id);
-        self.cast_overlay(StagedOverlayOwner::Local(id), skill);
+        self.cast_overlay(StagedOverlayOwner::Local(id), skill, origin, target);
         self.begin_beam(skill, level, release_s);
         LocalStep::Done(line.map(|line| format!("local hero {id}: {line}")))
     }
@@ -609,7 +666,7 @@ impl OtherCasts {
         crate::classfx::double_throw::set_context_caster(None);
         let level = local_cast_level(skill);
         let handled = dispatch_at(&mut scene.p_streamer, &root, skill, level, || cast_input(a.at, target, clip.as_deref().unwrap_or(""), 0., release_delay_s));
-        let clip = match self.local_step(id, skill, level, release_delay_s, handled, clip.as_deref()) {
+        let clip = match self.local_step(id, skill, level, release_delay_s, handled, clip.as_deref(), [a.at, target]) {
             LocalStep::Done(line) => return line,
             LocalStep::NoClip => return None,
             LocalStep::Attach(clip) => clip,
@@ -656,7 +713,7 @@ impl OtherCasts {
         let level = local_cast_level(skill);
         if let Some(line) = dispatch_at(&mut scene.p_streamer, &root, skill, level, || cast_input(origin, target, clip, clip_s, 0.)).done() {
             self.local = Some(id);
-            self.cast_overlay(StagedOverlayOwner::Local(id), skill);
+            self.cast_overlay(StagedOverlayOwner::Local(id), skill, origin, target);
             return line.map(|line| format!("local shaped hero {id}: {line}"));
         }
         let c = PendingCast { avatar: AvatarId::Sorceress, skill, origin, target, release_delay_s: 0. };
@@ -712,16 +769,42 @@ mod tests {
     }
 
     #[test]
+    fn cast_and_item_cast_queue_their_own_overlays() {
+        let rows = SkillOverlays { cast: Some(1), item: Some(2), target: Some(3), start: Some(4), revert: Some(5), stops_spin: false };
+        let owner = StagedOverlayOwner::Monster { id: 9, spawn: 1 };
+        let (origin, target) = ([0.0; 3], [4.0, 0.0, 0.0]);
+        let mut casts = OtherCasts::default();
+        casts.queue_overlays(owner, rows, false, origin, target);
+        assert_eq!(casts.take_cast_overlays(), [(owner, 1), (owner, 4)]);
+        assert_eq!(casts.take_target_overlays(), [(target, 3)]);
+        casts.queue_overlays(owner, rows, true, origin, origin);
+        assert_eq!(casts.take_cast_overlays(), [(owner, 1), (owner, 5)]);
+        assert!(casts.take_target_overlays().is_empty(), "a cast on the caster has no separate target");
+        casts.queue_item_overlays(owner, rows, origin, target);
+        assert_eq!(casts.take_cast_overlays(), [(owner, 2)], "an item cast plays no start overlay");
+        assert_eq!(casts.take_target_overlays(), [(target, 3)]);
+    }
+
+    #[test]
+    fn the_spin_binds_to_retail_whirlwind_and_to_rows_with_a_stop_function() {
+        let stops = SkillOverlays { stops_spin: true, ..Default::default() };
+        assert!(spin_skill(151, true, SkillOverlays::default()));
+        assert!(!spin_skill(27, true, stops), "retail ids keep the retail rule");
+        assert!(spin_skill(27, false, stops));
+        assert!(!spin_skill(151, false, SkillOverlays::default()), "a repurposed 151 without cltstopfunc");
+    }
+
+    #[test]
     fn a_local_cast_without_a_clip_still_presents_its_generic_effects() {
         let mut casts = OtherCasts::default();
-        let step = casts.local_step(7, 9001, 1, 0.0, Handled::Shown(Some("drawn".into())), None);
+        let step = casts.local_step(7, 9001, 1, 0.0, Handled::Shown(Some("drawn".into())), None, [[0.0; 3]; 2]);
         assert_eq!(step, LocalStep::Done(Some("local hero 7: drawn".into())));
         assert_eq!(casts.local, Some(7));
         let mut casts = OtherCasts::default();
-        assert_eq!(casts.local_step(7, 9001, 1, 0.0, Handled::Retail, None), LocalStep::NoClip);
-        assert_eq!(casts.local_step(7, 9001, 1, 0.0, Handled::Retail, Some("")), LocalStep::NoClip);
+        assert_eq!(casts.local_step(7, 9001, 1, 0.0, Handled::Retail, None, [[0.0; 3]; 2]), LocalStep::NoClip);
+        assert_eq!(casts.local_step(7, 9001, 1, 0.0, Handled::Retail, Some(""), [[0.0; 3]; 2]), LocalStep::NoClip);
         assert_eq!(casts.local, None);
-        assert_eq!(casts.local_step(7, 9001, 1, 0.0, Handled::Retail, Some("cast")), LocalStep::Attach("cast"));
+        assert_eq!(casts.local_step(7, 9001, 1, 0.0, Handled::Retail, Some("cast"), [[0.0; 3]; 2]), LocalStep::Attach("cast"));
     }
 
     #[test]

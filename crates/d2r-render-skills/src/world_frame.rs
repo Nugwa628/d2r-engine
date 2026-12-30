@@ -1429,6 +1429,18 @@ pub struct PlayerCast {
     pub target_xz: [f32; 2],
 }
 
+/// One item-effect cast (0x99 / 0x9A) of any unit ([`WorldFrameHost::item_cast`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ItemCast {
+    pub caster: unit_overlay::StagedOverlayOwner,
+    pub skill: u32,
+    pub level: u32,
+    /// Act HD (x, z) of the caster, converted like [`PlayerCast::target_xz`].
+    pub origin_xz: [f32; 2],
+    /// Act HD (x, z) of the target; `origin_xz` for a cast on the caster.
+    pub target_xz: [f32; 2],
+}
+
 static LOCAL_SKILL_LEVELS: std::sync::Mutex<std::collections::BTreeMap<u32, u8>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Notes the confirmed effective level (hard points + bonuses) of a local cast of `skill`.

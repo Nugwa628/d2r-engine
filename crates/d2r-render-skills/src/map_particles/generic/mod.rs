@@ -817,14 +817,32 @@ fn stationary_client_a(cx: &Ctx) -> bool {
     vel <= 0
 }
 
+/// The client do function of a cast: an item-effect cast takes `ItemCltEffect` (> 1) when a handler is registered for it.
+fn client_do_func(row: &Row, item: bool) -> Result<Option<u32>, String> {
+    let own = int(row, "ItemCltEffect").filter(|&f| item && f > 1).map(|f| f as u32);
+    match own.filter(|&f| lookup(FuncKind::CltDo, f, cltdos(), |h| h.ids(), |h| h.refused()).is_ok()) {
+        Some(f) => Ok(Some(f)),
+        None => func_of(row, FuncKind::CltDo),
+    }
+}
+
 /// Resolve skill `skill` at level `lvl`: cast (`cltdofunc`), creation (`srvdofunc`, optional when a `cltdofunc` layer plans a program) and every missile's client functions.
 pub(crate) fn plan(read: Read, skill: u32, lvl: u32) -> Result<GenericPlan, String> {
+    plan_as(read, skill, lvl, false)
+}
+
+/// [`plan`] of an item-effect cast (0x99 / 0x9A with an item effect).
+pub(crate) fn item_plan(read: Read, skill: u32, lvl: u32) -> Result<GenericPlan, String> {
+    plan_as(read, skill, lvl, true)
+}
+
+fn plan_as(read: Read, skill: u32, lvl: u32, item: bool) -> Result<GenericPlan, String> {
     let tables = Tables::read(read)?;
     let row = tables.skill(skill)?;
     let name = row.get("skill").map(String::as_str).unwrap_or("");
     let cx = Ctx { read, tables: &tables, skill: row, id: skill, name, lvl };
     let mut layers = Vec::new();
-    let clt_func = func_of(row, FuncKind::CltDo)?;
+    let clt_func = client_do_func(row, item)?;
     if let Some(f) = clt_func {
         let h = lookup(FuncKind::CltDo, f, cltdos(), |h| h.ids(), |h| h.refused())?;
         layers.push(Bound::CltDo(h, h.plan(&cx, f)?));
@@ -1015,6 +1033,16 @@ mod tests {
     fn resolve(skill: u32) -> Result<GenericPlan, String> {
         let files = files();
         plan(&|rel| files.get(rel).cloned().ok_or(format!("{rel}: missing")), skill, 1)
+    }
+
+    #[test]
+    fn item_casts_take_a_registered_item_client_effect() {
+        let row = |item: &str| Row::from([("cltdofunc".to_string(), "25".to_string()), ("ItemCltEffect".to_string(), item.to_string())]);
+        assert_eq!(client_do_func(&row("17"), true), Ok(Some(17)));
+        assert_eq!(client_do_func(&row("17"), false), Ok(Some(25)), "ordinary casts ignore ItemCltEffect");
+        for none in ["10", "1", ""] {
+            assert_eq!(client_do_func(&row(none), true), Ok(Some(25)), "{none:?}: the row's own function");
+        }
     }
 
     #[test]

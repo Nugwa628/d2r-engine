@@ -655,8 +655,8 @@ fn a_generic_attack_with_several_variants_plays_its_first() {
     let one_bare_hand = json!({"states": [
         {"_name": "State_Attack1", "modeId": 6, "skillIndex": -1, "animationBindings": {"hth": ["hth_a"], "ht2": ["ht2_a", "ht2_b"]}},
     ]});
-    assert_eq!(skill_action_of(&one_bare_hand, &plrmode(), 327, false, "A1", "ht2").unwrap(), ("State_Attack1".into(), "ht2_a".into(), false));
-    assert_eq!(skill_action_of(&one_bare_hand, &plrmode(), 327, true, "A1", "ht2").unwrap(), ("State_Attack1".into(), "hth_a".into(), true), "a retail skill as before");
+    assert_eq!(skill_action_of(&one_bare_hand, &plrmode(), 327, RowIdentity::Changed, "A1", "ht2").unwrap(), ("State_Attack1".into(), "ht2_a".into(), false));
+    assert_eq!(skill_action_of(&one_bare_hand, &plrmode(), 327, RowIdentity::Retail, "A1", "ht2").unwrap(), ("State_Attack1".into(), "hth_a".into(), true), "a retail skill as before");
 }
 
 fn row_of(cells: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -742,10 +742,10 @@ fn a_repurposed_skill_ignores_the_stale_states_of_the_retail_row() {
         stale("Stale_First", 0),
         stale("Stale_Follow_Up", 1),
     ]});
-    assert_eq!(skill_action_of(&states, &plrmode(), 30, false, "SC", "1ht").unwrap(), ("State_Cast".into(), "1ht_cast".into(), false));
-    assert_eq!(skill_action_of(&states, &plrmode(), 30, true, "SC", "1ht").unwrap().0, "Stale_First", "the retail row keeps its states");
+    assert_eq!(skill_action_of(&states, &plrmode(), 30, RowIdentity::Changed, "SC", "1ht").unwrap(), ("State_Cast".into(), "1ht_cast".into(), false));
+    assert_eq!(skill_action_of(&states, &plrmode(), 30, RowIdentity::Retail, "SC", "1ht").unwrap().0, "Stale_First", "the retail row keeps its states");
     let skills = SkillModes::from_rows(&[row_of(&[("*Id", "30"), ("charclass", ""), ("anim", "SC")])]);
-    let a = actions_of(&states, &plrmode(), &skills, "ama", "1ht", &|_| false);
+    let a = actions_of(&states, &plrmode(), &skills, "ama", "1ht", &|_| RowIdentity::Changed);
     assert_eq!(a.for_skill(30), Some(&("State_Cast".to_string(), "1ht_cast".to_string())));
     assert!(a.steps.is_empty(), "stale steps are no steps: {:?}", a.steps);
 }
@@ -757,7 +757,7 @@ fn the_seqtrans_fallback_does_not_pick_up_a_stale_state() {
         {"_name": "Stale_Shape_Change", "modeId": 9, "skillIndex": 30, "stepIndex": 0, "animationBindings": {"hth": ["hth_transformation"]}},
     ]});
     let skills = SkillModes::from_rows(&[row_of(&[("*Id", "30"), ("charclass", ""), ("anim", "SQ"), ("seqtrans", "SC")])]);
-    let a = actions_of(&states, &plrmode(), &skills, "ama", "hth", &|_| false);
+    let a = actions_of(&states, &plrmode(), &skills, "ama", "hth", &|_| RowIdentity::Changed);
     assert_eq!(a.for_skill(30), Some(&("State_Cast".to_string(), "hth_cast".to_string())));
 }
 
@@ -767,8 +767,8 @@ fn a_changed_row_binds_no_state_without_a_resolved_mode_id() {
         {"_name": "State_Cast", "modeId": 9, "skillIndex": -1, "animationBindings": {"hth": ["hth_cast"]}},
         {"_name": "No_Mode_Id", "skillIndex": 30, "stepIndex": 0, "animationBindings": {"hth": ["hth_stale"]}},
     ]});
-    assert!(skill_action_of(&states, &plrmode(), 30, false, "XX", "hth").is_err(), "neither the mode nor the state has a mode id");
-    assert_eq!(skill_action_of(&states, &plrmode(), 30, false, "SC", "hth").unwrap().0, "State_Cast", "a state without a mode id");
+    assert!(skill_action_of(&states, &plrmode(), 30, RowIdentity::Changed, "XX", "hth").is_err(), "neither the mode nor the state has a mode id");
+    assert_eq!(skill_action_of(&states, &plrmode(), 30, RowIdentity::Changed, "SC", "hth").unwrap().0, "State_Cast", "a state without a mode id");
 }
 
 #[test]
@@ -776,7 +776,7 @@ fn steps_that_start_later_are_all_kept() {
     let step = |skill: i64, i: u64| json!({"_name": format!("Step_{i}"), "modeId": 17, "skillIndex": skill, "stepIndex": i, "animationBindings": {"hth": [format!("hth_step{i}")]}});
     let states = json!({"states": [step(93, 3), step(93, 1), step(93, 2), step(94, 1), step(94, 3)]});
     let rows = [row_of(&[("*Id", "93"), ("charclass", ""), ("anim", "SQ")]), row_of(&[("*Id", "94"), ("charclass", ""), ("anim", "SQ")])];
-    let a = actions_of(&states, &plrmode(), &SkillModes::from_rows(&rows), "ass", "hth", &|_| false);
+    let a = actions_of(&states, &plrmode(), &SkillModes::from_rows(&rows), "ass", "hth", &|_| RowIdentity::Changed);
     let clips: Vec<&str> = a.steps.get(&93).into_iter().flatten().map(|s| s.1.as_str()).collect();
     assert_eq!(clips, ["hth_step1", "hth_step2", "hth_step3"]);
     assert_eq!(a.for_skill(93).map(|c| c.1.as_str()), Some("hth_step1"));
@@ -785,9 +785,9 @@ fn steps_that_start_later_are_all_kept() {
 
 #[test]
 fn a_changed_classless_sequence_binds_its_own_state() {
-    let own = skill_action_of(&sequence_states(), &plrmode(), 65, false, "SQ", "ht2");
+    let own = skill_action_of(&sequence_states(), &plrmode(), 65, RowIdentity::Changed, "SQ", "ht2");
     assert_eq!(own.unwrap(), ("Innate_Sequence".into(), "ht2_sequence".into(), false));
-    let a = actions_of(&sequence_states(), &plrmode(), &SkillModes::from_rows(&sequence_rows()), "ass", "ht2", &|_| false);
+    let a = actions_of(&sequence_states(), &plrmode(), &SkillModes::from_rows(&sequence_rows()), "ass", "ht2", &|_| RowIdentity::Changed);
     assert_eq!(a.for_skill(65).map(|c| c.1.as_str()), Some("ht2_sequence"));
 }
 
@@ -811,7 +811,7 @@ fn a_mode_without_a_family_binding_plays_its_fallback_mode() {
         row_of(&[("*Id", "104"), ("charclass", "bar"), ("anim", "S3"), ("passive", "1")]),
     ];
     for retail in [true, false] {
-        let a = actions_of(&attack_only_states(), &plrmode(), &SkillModes::from_rows(&rows), "bar", "bow", &|_| retail);
+        let a = actions_of(&attack_only_states(), &plrmode(), &SkillModes::from_rows(&rows), "bar", "bow", &|_| if retail { RowIdentity::Retail } else { RowIdentity::Changed });
         assert!(!a.modes.contains_key("A2") && !a.modes.contains_key("S3"));
         let clip = |id| a.for_skill(id).map(|c| c.1.as_str());
         assert_eq!(clip(100), Some("bow_attack1"));
@@ -831,8 +831,122 @@ fn a_mode_without_a_family_binding_plays_its_fallback_mode() {
 fn a_sequence_without_a_transition_mode_follows_use_attack_rate() {
     let sq = |id: &str, trans: &str, rate: &str| row_of(&[("*Id", id), ("charclass", "bar"), ("anim", "SQ"), ("seqtrans", trans), ("UseAttackRate", rate)]);
     let rows = [sq("110", "SQ", "1"), sq("111", "", "1"), sq("112", "SQ", "0"), sq("113", "", "")];
-    let a = actions_of(&attack_only_states(), &plrmode(), &SkillModes::from_rows(&rows), "bar", "hth", &|_| false);
+    let a = actions_of(&attack_only_states(), &plrmode(), &SkillModes::from_rows(&rows), "bar", "hth", &|_| RowIdentity::Changed);
     for (id, clip) in [(110, "hth_attack1"), (111, "hth_attack1"), (112, "hth_cast"), (113, "hth_cast")] {
         assert_eq!(a.for_skill(id).map(|c| c.1.as_str()), Some(clip), "{id}");
+    }
+}
+
+/// (id, renamed `skill`, `anim`, the installed state of the id) of every audited collision.
+const COLLISIONS: [(i64, &str, &str, &str); 28] = [
+    (15, "Shunpo", "A1", "PoisonJavelin_Seq"),
+    (19, "Black Lotus Strike", "A1", "Impale_Seq"),
+    (20, "Death Blossom", "A1", "LightningBolt_Seq"),
+    (24, "OHMAN", "A1", "ChargedStrike_Seq"),
+    (25, "Hypnotoad Prince", "SC", "PlagueJavelin_Seq"),
+    (26, "Mon Engage Frenzy Mode", "SC", "Strafe_FirstAttack"),
+    (30, "Rain of Bombs", "SC", "Fend_FirstAttack"),
+    (34, "Item Superbeast", "SC", "LightningStrike_Seq"),
+    (35, "Mon Binding Circle", "SC", "LightningFury_Seq"),
+    (41, "Mon Fire Barrier", "SC", "Inferno_Start"),
+    (53, "Snake Poison", "SC", "SKILL_CHAINLIGHTNING"),
+    (106, "Wraithverge Attack", "SC", "Zeal_FirstAttack"),
+    (131, "Hireling Vindicate", "SC", "SKILL_FINDHEART"),
+    (142, "Firebolt Nova", "SC", "SKILL_FINDITEM"),
+    (147, "Item Thunderfury", "SC", "SKILL_FRENZY"),
+    (223, "Poison Flash Proc", "SC", "Transformation_werewolf"),
+    (228, "Catapult Spike Ball", "SQ", "Transformation"),
+    (230, "Cry Help", "SQ", "ArcticBlast_Start"),
+    (254, "fenris rage", "A1", "Skill_TigerStrike"),
+    (255, "Baal Tentacle", "S2", "Skill_DragonTalon_FirstAttack"),
+    (259, "MegademonInferno", "SQ", "Skill_FistsOfFire"),
+    (260, "EvilHutSpawner", "SQ", "Skill_DragonClaw"),
+    (265, "VineCycler", "SQ", "Skill_CobraStrike"),
+    (266, "BearSmite", "S1", "Skill_BladeFury_Start"),
+    (269, "Baal Teleport", "SQ", "Skill_ClawsOfThunder"),
+    (270, "Imp Teleport", "SQ", "Skill_DragonTail"),
+    (274, "MephistoMissile", "SC", "Skill_BladesOfIce"),
+    (275, "DoomKnightMissile", "SC", "Skill_DragonFlight_Start"),
+];
+
+#[test]
+fn a_renamed_row_takes_no_installed_state_even_of_its_own_plrmode() {
+    let p = plrmode();
+    for (id, name, anim, installed) in COLLISIONS {
+        let mode = mode_id(&p, anim).unwrap();
+        let state = |label: &str, clip: &str| json!({"_name": label, "modeId": mode, "skillIndex": id, "stepIndex": 0, "animationBindings": {"hth": [clip]}});
+        let stale = json!({"states": [state(installed, "stale")]});
+        let row = RowIdentity::Renamed(name);
+        assert!(own_states(&stale, &p, id as u32, row, anim).is_empty(), "{id} {name}: {installed}");
+        let authored = json!({"states": [state(installed, "stale"), state(&format!("Authored_{name}"), "own")]});
+        assert_eq!(skill_action_of(&authored, &p, id as u32, row, anim, "hth").unwrap().1, "own", "{id} {name}");
+        assert_eq!(skill_action_of(&stale, &p, id as u32, RowIdentity::Retail, anim, "hth").unwrap().1, "stale", "{id}: the installed row");
+    }
+}
+
+#[test]
+fn a_retuned_row_keeps_the_installed_states() {
+    let states = json!({"states": [{"_name": "SKILL_LEAP_LAND", "modeId": 17, "skillIndex": 143, "stepIndex": 0, "animationBindings": {"hth": ["leap"]}}]});
+    assert_eq!(skill_action_of(&states, &plrmode(), 143, RowIdentity::Changed, "SQ", "hth").unwrap().1, "leap");
+}
+
+#[test]
+fn renamed_rows_compare_the_skill_name_by_id() {
+    let base = b"skill\t*Id\nFend\t30\nLeap Attack\t143\n";
+    let active = b"skill\t*Id\nRain of Bombs\t30\nleap attack\t143\nNew Row\t900\n";
+    assert_eq!(renamed_rows(active, base), BTreeMap::from([(30, "Rain of Bombs".to_string())]));
+}
+
+#[test]
+fn a_sequence_whose_state_lacks_the_family_plays_its_seqtrans() {
+    let states = json!({"states": [
+        {"_name": "State_Cast", "modeId": 9, "skillIndex": -1, "animationBindings": {"hth": ["hth_cast"]}},
+        {"_name": "State_Attack1", "modeId": 6, "skillIndex": -1, "animationBindings": {"hth": ["hth_attack1"], "1ht": ["1ht_attack1"]}},
+        {"_name": "Authored_Enfilade", "modeId": 17, "skillIndex": 309, "stepIndex": 0, "animationBindings": {"2hs": ["2hs_attack1"]}},
+    ]});
+    let sq = |trans: &str, rate: &str| SkillModes::from_rows(&[row_of(&[("*Id", "309"), ("charclass", "ama"), ("anim", "SQ"), ("seqtrans", trans), ("UseAttackRate", rate)])]);
+    for (trans, rate, clip) in [("A1", "", "1ht_attack1"), ("SQ", "1", "1ht_attack1"), ("SQ", "", "hth_cast")] {
+        let a = actions_of(&states, &plrmode(), &sq(trans, rate), "ama", "1ht", &|_| RowIdentity::Renamed("Enfilade"));
+        assert_eq!(a.for_skill(309).map(|c| c.1.as_str()), Some(clip), "{trans} {rate}");
+    }
+}
+
+/// `D2R_TEST_MOD_DIR` (a mod's folder holding `data/`) over `D2R_TEST_BASE_DIR` (the installed game's extract).
+#[test]
+fn mod_data_binds_no_stale_state_and_withholds_no_audited_skill() {
+    let (Some(active), Some(base)) = (std::env::var_os("D2R_TEST_MOD_DIR"), std::env::var_os("D2R_TEST_BASE_DIR")) else {
+        eprintln!("skipped: D2R_TEST_MOD_DIR / D2R_TEST_BASE_DIR unset");
+        return;
+    };
+    let (active, base) = (std::path::PathBuf::from(active), std::path::PathBuf::from(base));
+    let read = |dir: &std::path::Path, rel: &str| std::fs::read(dir.join(rel)).unwrap_or_else(|e| panic!("{}: {e}", dir.join(rel).display()));
+    const SKILLS: &str = "data/global/excel/skills.txt";
+    let skills_txt = read(&active, SKILLS);
+    let renames: &'static BTreeMap<u32, String> = Box::leak(Box::new(renamed_rows(&skills_txt, &read(&base, SKILLS))));
+    let row = move |id: u32| renames.get(&id).map_or(RowIdentity::Changed, |n| RowIdentity::Renamed(n));
+    let rows = crate::attack::tsv(&skills_txt);
+    let skills = SkillModes::from_rows(&rows);
+    let p = crate::attack::tsv(&read(&base, "data/global/excel/plrmode.txt"));
+    let timing = crate::attack::ModeTables::parse(read(&active, "data/global/animdata.d2"), &read(&base, "data/global/excel/plrtype.txt"), &skills_txt);
+    for (id, name, ..) in COLLISIONS {
+        assert_eq!(renames.get(&(id as u32)).map(String::as_str), Some(name), "{id}");
+    }
+    assert!(!renames.contains_key(&143), "a retuned row, not a renamed one");
+    let id_of = |skill: &str| rows.iter().find(|r| r.get("skill").is_some_and(|s| s == skill)).and_then(|r| r["*Id"].parse::<u32>().ok()).unwrap_or_else(|| panic!("{skill}"));
+    let audited = ["Blood Hatred", "Angel of Death", "Enfilade", "Exorcism", "Left Hand Swing"].map(id_of);
+    let classes = [("ama", "amazon"), ("sor", "sorceress"), ("nec", "necromancer"), ("pal", "paladin"), ("bar", "barbarian"), ("dru", "druid"), ("ass", "assassin")];
+    for (class, (code, folder)) in classes.into_iter().enumerate() {
+        let states: Value = serde_json::from_slice(&read(&active, &format!("data/hd/character/player/{folder}/{folder}_state_machine.json"))).unwrap();
+        for (id, name, anim, _) in COLLISIONS {
+            let bound: Vec<String> = own_states(&states, &p, id as u32, row(id as u32), anim).iter().map(|s| state_label(s.1)).collect();
+            assert!(bound.is_empty(), "{folder} {id} {name}: {bound:?}");
+        }
+        for family in ["hth", "bow", "xbw", "stf", "1hs", "1ht", "2hs", "2ht", "1js", "1jt", "1ss", "1st", "ht1", "ht2"] {
+            let a = actions_of(&states, &p, &skills, code, family, &row);
+            for id in audited {
+                assert!(a.for_skill(id).is_some(), "{code} {family} skill {id} withheld: {:?}", a.notes);
+                timing.mode_s(class as u8, id, family).unwrap_or_else(|e| panic!("{code} {family} skill {id}: {e}"));
+            }
+        }
     }
 }

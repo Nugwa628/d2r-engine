@@ -24,8 +24,32 @@ type Row = BTreeMap<String, String>;
 pub struct TableRows {
     once: Vec<OverlayAsset>,
     held: Vec<OverlayAsset>,
-    /// Skill ID -> the one-shot asset ID of its `castoverlay`.
-    casts: BTreeMap<u32, u16>,
+    skills: BTreeMap<u32, SkillOverlays>,
+}
+
+/// The one-shot asset IDs one skill's client casts play.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkillOverlays {
+    /// `castoverlay` of an ordinary cast.
+    pub cast: Option<u16>,
+    /// The caster overlay of an item-effect cast: `ItemCastOverlay`, else `castoverlay`.
+    pub item: Option<u16>,
+    /// `tgtoverlay`, on the cast's target.
+    pub target: Option<u16>,
+    /// `prgoverlay` of `cltstfunc` 15, `cltoverlaya` of `cltstfunc` 45.
+    pub start: Option<u16>,
+    /// `cltoverlayb` of `cltstfunc` 45, instead of `start` when the form is already taken.
+    pub revert: Option<u16>,
+    /// `cltstopfunc` 1: the skill ends a client spin.
+    pub stops_spin: bool,
+}
+
+impl SkillOverlays {
+    /// The caster's overlays at the start of a cast; `shaped`: the caster already has the toggled form.
+    pub fn on_cast(&self, shaped: bool) -> impl Iterator<Item = u16> {
+        let start = if shaped && self.revert.is_some() { self.revert } else { self.start };
+        self.cast.into_iter().chain(start.filter(|&row| Some(row) != self.cast))
+    }
 }
 
 fn cell<'a>(row: &'a Row, column: &str) -> Option<&'a str> {
@@ -46,12 +70,27 @@ impl TableRows {
             let n = first.and_then(|i| cell(&overlays[i], "1ofN")?.parse::<usize>().ok()).unwrap_or(1).max(1);
             first.into_iter().flat_map(move |i| i..i + n).filter(|&i| i < overlays.len())
         };
-        let (mut once, mut held, mut cast_rows) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+        let (mut once, mut held, mut skill_rows) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
         for skill in skills.iter() {
-            let Some(id) = cell(skill, "*Id").and_then(|v| v.parse().ok()).filter(|&id| !retail(id)) else { continue };
+            let Some(id) = cell(skill, "*Id").and_then(|v| v.parse::<u32>().ok()) else { continue };
+            let row_of = |column: &str| cell(skill, column).and_then(|name| variants(name).next());
+            let own = if cell(skill, "cltdofunc") == Some(CLIENT_PLAYS_CAST_OVERLAY) { None } else { row_of("castoverlay") };
+            let item = row_of("ItemCastOverlay").or(own);
+            // Item casts of retail skills have no hand-coded presenter, so their item overlay comes from here too.
+            if retail(id) {
+                if cell(skill, "ItemCastOverlay").is_some() || cell(skill, "ItemCltEffect").is_some() {
+                    once.extend(item);
+                    skill_rows.push((id, [None, item, None, None, None], false));
+                }
+                continue;
+            }
             once.extend(SKILL_OVERLAYS.iter().filter_map(|c| cell(skill, c)).flat_map(variants));
-            let own = cell(skill, "castoverlay").filter(|_| cell(skill, "cltdofunc") != Some(CLIENT_PLAYS_CAST_OVERLAY));
-            cast_rows.extend(own.and_then(|name| variants(name).next()).map(|row| (id, row)));
+            let (start, revert) = match cell(skill, "cltstfunc") {
+                Some("15") => (row_of("prgoverlay"), None),
+                Some("45") => (row_of("cltoverlaya"), row_of("cltoverlayb")),
+                _ => (None, None),
+            };
+            skill_rows.push((id, [own, item, row_of("tgtoverlay"), start, revert], cell(skill, "cltstopfunc") == Some("1")));
             for state in SKILL_STATES.iter().filter_map(|c| by_state.get(&cell(skill, c)?.to_ascii_lowercase())) {
                 if cell(state, "nooverlays") == Some("1") {
                     continue;
@@ -83,14 +122,17 @@ impl TableRows {
             };
             once_ids.extend(row.map(|id| (i, id)));
         }
-        out.casts = cast_rows.into_iter().filter_map(|(skill, row)| Some((skill, *once_ids.get(&row)?))).collect();
+        out.skills = skill_rows.into_iter().map(|(skill, rows, stops_spin)| {
+            let [cast, item, target, start, revert] = rows.map(|row| row.and_then(|row| once_ids.get(&row).copied()));
+            (skill, SkillOverlays { cast, item, target, start, revert, stops_spin })
+        }).filter(|(_, rows)| *rows != SkillOverlays::default()).collect();
         out
     }
 }
 
 /// The rows of the active tables; empty while no game files are active or no overlay is mounted.
 fn rows() -> &'static TableRows {
-    static NONE: TableRows = TableRows { once: Vec::new(), held: Vec::new(), casts: BTreeMap::new() };
+    static NONE: TableRows = TableRows { once: Vec::new(), held: Vec::new(), skills: BTreeMap::new() };
     static ROWS: OnceLock<TableRows> = OnceLock::new();
     let Some(game) = d2r_assets::gamefiles::active().filter(|game| game.has_overlays()) else { return &NONE };
     ROWS.get_or_init(|| {
@@ -120,9 +162,9 @@ pub fn held_asset(id: u16, name: &str) -> Option<&'static OverlayAsset> {
     find(&HOLDS, id, name).or_else(|| find(&rows().held, id, name))
 }
 
-/// The one-shot asset ID of the `castoverlay` of a repurposed or mod-added skill.
-pub fn skill_cast(skill: u32) -> Option<u16> {
-    rows().casts.get(&skill).copied()
+/// The cast overlays of `skill`: every column of a repurposed or mod-added skill, only the item overlay of a retail one.
+pub fn skill_overlays(skill: u32) -> SkillOverlays {
+    rows().skills.get(&skill).copied().unwrap_or_default()
 }
 
 /// Whether the asset ID is one of the active tables' own rows.
@@ -160,7 +202,7 @@ mod tests {
         let names = |assets: &[OverlayAsset]| assets.iter().map(|a| (a.name, a.id)).collect::<Vec<_>>();
         assert_eq!(names(&rows.once), [("newcast", 402 | TABLE), ("newcast2", 403 | TABLE), ("gone", 404 | TABLE), ("shared", 405 | TABLE)], "variants join; listed and retail-only rows do not");
         assert_eq!(names(&rows.held), [("shared", 405 | TABLE | HELD), ("curse_hit", 69 | TABLE | HELD)], "a listed one-shot row that a state loops gets its own asset");
-        assert_eq!(rows.casts, BTreeMap::from([(400, 402 | TABLE), (401, 69), (402, 405 | TABLE)]), "cltdofunc 75 plays its own");
+        assert_eq!(casts(&rows), BTreeMap::from([(400, 402 | TABLE), (401, 69), (402, 405 | TABLE)]), "cltdofunc 75 plays its own");
         assert!(rows.held.iter().all(|a| is_held(a.id)) && !rows.once.iter().any(|a| is_held(a.id)));
         assert_eq!((table_id(405 | TABLE | HELD), table_id(super::super::REDEEMED_GHOST_ID)), (405, super::super::REDEEMED_GHOST_ID));
     }
@@ -175,7 +217,76 @@ mod tests {
         assert!(rows.once.iter().all(|a| from_tables(a.id) && !is_held(a.id)), "a one-shot row ends by itself");
         let classic = table("overlay|Character|1ofN\nfirst|common|1\nsecond|common|1");
         let skills = table("*Id|castoverlay\n400|second");
-        assert_eq!(TableRows::build(&skills, &[], &classic, &|_| false).casts, BTreeMap::from([(400, 1 | TABLE)]), "no *ID column: the row's place");
+        assert_eq!(casts(&TableRows::build(&skills, &[], &classic, &|_| false)), BTreeMap::from([(400, 1 | TABLE)]), "no *ID column: the row's place");
+    }
+
+    fn casts(rows: &TableRows) -> BTreeMap<u32, u16> {
+        rows.skills.iter().filter_map(|(&id, s)| Some((id, s.cast?))).collect()
+    }
+
+    #[test]
+    fn item_target_start_and_stop_columns_resolve_per_skill() {
+        let skills = table(
+            "*Id|castoverlay|ItemCastOverlay|ItemCltEffect|tgtoverlay|srvoverlay|cltstfunc|cltoverlaya|cltoverlayb|prgoverlay|cltstopfunc\n\
+             7|retail|retailitem|||||||| \n\
+             8|retail||10|||||||\n\
+             9|retail|||tgt||45|into|undo||1\n\
+             400|cast|item||tgt|srv|||||\n\
+             401|cast||||||into|undo||\n\
+             402|cast||||||||prg|\n\
+             403|||||| 45|into|undo||\n\
+             404|||||| 15|||prg|\n\
+             405||||||31||||1",
+        );
+        let overlays = table("overlay|*ID|Character\nretail|1|common\nretailitem|2|common\ncast|3|common\nitem|4|common\ntgt|5|common\nsrv|6|common\ninto|7|common\nundo|8|common\nprg|9|common");
+        let rows = TableRows::build(&skills, &[], &overlays, &|id| id < 100);
+        let of = |id| rows.skills.get(&id).copied().unwrap_or_default();
+        let id = |n: u16| Some(TABLE | n);
+        assert_eq!(of(7), SkillOverlays { item: id(2), ..Default::default() }, "retail: the item overlay only");
+        assert_eq!(of(8), SkillOverlays { item: id(1), ..Default::default() }, "retail item effect: castoverlay fallback");
+        assert_eq!(of(9), SkillOverlays::default(), "an ordinary retail skill keeps its hand-coded presenter");
+        assert_eq!(of(400), SkillOverlays { cast: id(3), item: id(4), target: id(5), ..Default::default() });
+        assert!(rows.once.iter().any(|a| a.name == "srv"), "the server's 0x11 srvoverlay has its asset");
+        assert_eq!(of(400).on_cast(false).collect::<Vec<_>>(), [TABLE | 3], "srvoverlay is not replayed by the cast");
+        assert_eq!(of(401), SkillOverlays { cast: id(3), item: id(3), ..Default::default() }, "cltoverlaya without cltstfunc 45 is not a cast overlay");
+        assert_eq!(of(402), SkillOverlays { cast: id(3), item: id(3), ..Default::default() });
+        assert_eq!(of(403).on_cast(false).collect::<Vec<_>>(), [TABLE | 7]);
+        assert_eq!(of(403).on_cast(true).collect::<Vec<_>>(), [TABLE | 8]);
+        assert_eq!(of(404).on_cast(false).collect::<Vec<_>>(), [TABLE | 9]);
+        assert!(of(405).stops_spin && !of(404).stops_spin);
+    }
+
+    #[test]
+    fn mod_tables_resolve_every_named_client_overlay() {
+        let Ok(mod_dir) = std::env::var("D2R_TEST_MOD_DIR") else { return };
+        let dir = std::path::PathBuf::from(mod_dir).join("data/global/excel");
+        let read = |name: &str| std::fs::read(dir.join(name)).ok().map(|bytes| tsv_rows(&bytes));
+        let (Some(skills), Some(states), Some(overlays)) = (read("skills.txt"), read("states.txt"), read("overlay.txt")) else { return };
+        let rows = TableRows::build(&skills, &states, &overlays, &|_| false);
+        let mounted: BTreeSet<String> = overlays.iter().filter(|r| cell(r, "Character").is_some())
+            .filter_map(|r| Some(cell(r, "overlay")?.to_ascii_lowercase())).collect();
+        let named = |skill: &Row, column: &str| cell(skill, column).is_some_and(|n| mounted.contains(&n.to_ascii_lowercase()));
+        let mut seen = [0usize; 5];
+        for skill in skills.iter() {
+            let Some(id) = cell(skill, "*Id").and_then(|v| v.parse::<u32>().ok()) else { continue };
+            let got = rows.skills.get(&id).copied().unwrap_or_default();
+            let start = cell(skill, "cltstfunc");
+            for (i, (want, have)) in [
+                (named(skill, "ItemCastOverlay"), got.item),
+                (named(skill, "tgtoverlay"), got.target),
+                (start == Some("45") && named(skill, "cltoverlaya"), got.start),
+                (start == Some("45") && named(skill, "cltoverlayb"), got.revert),
+                (start == Some("15") && named(skill, "prgoverlay"), got.start),
+            ].into_iter().enumerate() {
+                if want {
+                    assert!(have.is_some(), "skill {id} column {i}");
+                    seen[i] += 1;
+                }
+            }
+            assert_eq!(got.stops_spin, cell(skill, "cltstopfunc") == Some("1"), "skill {id}");
+        }
+        println!("mod overlays: item {} target {} into {} undo {} inferno {}", seen[0], seen[1], seen[2], seen[3], seen[4]);
+        assert!(seen[0] >= 90 && seen[1] >= 3 && seen[2] >= 1 && seen[3] >= 1, "{seen:?}");
     }
 
     #[test]

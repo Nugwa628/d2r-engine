@@ -29,6 +29,7 @@ use crate::{Error, Result, need};
 use d2r_assets::source::AssetSource;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use crate::equip::{ACTION_MODES, RowIdentity, sequence_action_mode};
 
 fn bad(s: impl ToString) -> Error {
     Error::Invalid(format!("map avatar: {}", s.to_string()))
@@ -357,17 +358,16 @@ fn icon_of(skills: &[BTreeMap<String, String>], desc: &[BTreeMap<String, String>
 /// The skill's cast clip: its own HD state (skillIndex == id, lowest stepIndex) with a HTH
 /// binding, else the generic state of `mode`. Returns (state, clip).
 pub fn skill_clip(states: &Value, id: u32, mode: &str) -> std::result::Result<(String, String), String> {
-    skill_clip_of(states, id, d2r_assets::skill_identity::retail(id), mode)
+    skill_clip_of(states, id, RowIdentity::of(id), mode)
 }
 
-fn skill_clip_of(states: &Value, id: u32, retail: bool, mode: &str) -> std::result::Result<(String, String), String> {
+fn skill_clip_of(states: &Value, id: u32, row: RowIdentity, mode: &str) -> std::result::Result<(String, String), String> {
     let list = states["states"].as_array().ok_or("state machine has no states")?;
     let hth = |s: &Value| s["animationBindings"]["hth"].as_array().and_then(|c| c.first()).and_then(|c| c.as_str()).filter(|c| !c.is_empty()).map(String::from);
-    // A changed row keeps only its plrmode's own states: the retail row's others are stale.
     let step = |s: &Value| s["stepIndex"].as_u64().unwrap_or(0);
     let own: Vec<&Value> = list
         .iter()
-        .filter(|s| s["skillIndex"].as_i64() == Some(i64::from(id)) && (retail || plr_mode_id(mode).is_some_and(|m| s["modeId"].as_u64() == Some(m))))
+        .filter(|s| s["skillIndex"].as_i64() == Some(i64::from(id)) && row.owns(s, plr_mode_id(mode)))
         .collect();
     if let Some(first) = own.iter().map(|s| step(s)).min() {
         let mut lowest = own.iter().filter(|s| step(s) == first);
@@ -430,15 +430,12 @@ impl SkillRow {
 
     /// The plrmode a cast presents (a sequence: its `seqtrans`, else A1 / SC by the attack rate); None = no cast mode.
     pub fn action_mode(&self) -> Option<&str> {
-        const ACTION: [&str; 9] = ["A1", "A2", "SC", "TH", "KK", "S1", "S2", "S3", "S4"];
         let mode = match self.mode.as_str() {
             _ if self.passive => return None,
-            "SQ" if ACTION.contains(&self.seqtrans.as_str()) => &self.seqtrans,
-            "SQ" if self.use_attack_rate => "A1",
-            "SQ" => "SC",
+            "SQ" => sequence_action_mode(&self.seqtrans, self.use_attack_rate),
             m => m,
         };
-        ACTION.contains(&mode).then_some(mode)
+        ACTION_MODES.contains(&mode).then_some(mode)
     }
 }
 
@@ -482,7 +479,8 @@ pub fn skill_sequence(states: &Value, timelines: &Value, skill: &BTreeMap<String
     let name = |s: &Value| s["_name"].as_str().unwrap_or_default().to_string();
     let hth = |s: &Value| s["animationBindings"]["hth"].as_array().filter(|c| c.len() == 1).and_then(|c| c[0].as_str()).map(String::from).ok_or(format!("state {} has no single HTH clip", name(s)));
     let mut notes = Vec::new();
-    let mut own: Vec<&Value> = list.iter().filter(|s| s["skillIndex"].as_i64() == Some(id as i64)).collect();
+    let (row, mode_id) = (RowIdentity::of(id), skill.get("anim").and_then(|m| plr_mode_id(m.trim())));
+    let mut own: Vec<&Value> = list.iter().filter(|s| s["skillIndex"].as_i64() == Some(id as i64) && row.owns(s, mode_id)).collect();
     own.sort_by_key(|s| s["stepIndex"].as_u64().unwrap_or(u64::MAX));
     if own.len() >= 2 {
         let mut steps = Vec::new();
@@ -578,7 +576,8 @@ pub fn sorceress_sequences_on() -> bool {
 /// state (HYPOTHESIS: the game enters the skill's own state; its clip binding is empty), else the
 /// clip's state `clip_state`.
 pub fn skill_fade_state(states: &Value, id: u32, clip_state: &str) -> String {
-    let own: Vec<&Value> = states["states"].as_array().into_iter().flatten().filter(|s| s["skillIndex"].as_i64() == Some(id as i64) && s["stepIndex"].as_u64() == Some(0)).collect();
+    let row = RowIdentity::of(id);
+    let own: Vec<&Value> = states["states"].as_array().into_iter().flatten().filter(|s| s["skillIndex"].as_i64() == Some(id as i64) && s["stepIndex"].as_u64() == Some(0) && row.names(s)).collect();
     match own.as_slice() {
         [s] => s["_name"].as_str().unwrap_or(clip_state).to_string(),
         _ => clip_state.to_string(),
@@ -1336,9 +1335,20 @@ mod tests {
             {"name": "B", "_name": "Old_Second", "modeId": 7, "skillIndex": 9, "stepIndex": 2, "animationBindings": {"hth": ["late"]}},
             {"name": "A", "_name": "Old_First", "modeId": 7, "skillIndex": 9, "stepIndex": 1, "animationBindings": {"hth": ["first", "other"]}}
         ]));
-        assert_eq!(skill_clip_of(&sm, 9, true, "SC").unwrap(), ("Old_First".into(), "first".into()));
-        assert_eq!(skill_clip_of(&sm, 9, false, "SC").unwrap(), ("State_Cast".into(), "cast".into()), "a changed row drops the A1 states");
-        assert_eq!(skill_clip_of(&sm, 9, false, "A1").unwrap(), ("Old_First".into(), "first".into()));
+        assert_eq!(skill_clip_of(&sm, 9, RowIdentity::Retail, "SC").unwrap(), ("Old_First".into(), "first".into()));
+        assert_eq!(skill_clip_of(&sm, 9, RowIdentity::Changed, "SC").unwrap(), ("State_Cast".into(), "cast".into()), "a changed row drops the A1 states");
+        assert_eq!(skill_clip_of(&sm, 9, RowIdentity::Changed, "A1").unwrap(), ("Old_First".into(), "first".into()));
+    }
+
+    #[test]
+    fn a_renamed_row_takes_only_states_naming_it() {
+        let sm = states(json!([
+            {"name": "State_Cast", "_name": "Cast", "modeId": 10, "skillIndex": -1, "stepIndex": 0, "animationBindings": {"hth": ["cast"]}},
+            {"name": "A", "_name": "SKILL_FINDITEM", "modeId": 10, "skillIndex": 9, "stepIndex": 0, "animationBindings": {"hth": ["stale"]}},
+        ]));
+        assert_eq!(skill_clip_of(&sm, 9, RowIdentity::Changed, "SC").unwrap().1, "stale");
+        assert_eq!(skill_clip_of(&sm, 9, RowIdentity::Renamed("Firebolt Nova"), "SC").unwrap().1, "cast");
+        assert_eq!(skill_clip_of(&sm, 9, RowIdentity::Renamed("Find Item"), "SC").unwrap().1, "stale");
     }
 
     #[test]

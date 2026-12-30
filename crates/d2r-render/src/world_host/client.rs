@@ -2278,6 +2278,9 @@ impl WorldFrameHost for WorldScene {
         for (owner, row) in other_casts.take_cast_overlays() {
             overlay_effects.cast(owner, row);
         }
+        for (at, row) in other_casts.take_target_overlays() {
+            overlay_effects.cast_at(at, row);
+        }
         overlay_effects.frame(scene, *local_hero, glow_local, others, units, unit_now_s, &|x, z| resolve_unit_floor(&src.floor, x, z, floorless_ground), update);
         let pending_warcries = if let Some(input) = &warcry {
             let local = input.local.filter(|&(id, _)| local_hero.is_some_and(|hero| {
@@ -2746,6 +2749,19 @@ impl WorldFrameHost for WorldScene {
         self.player_cast_with_fcr(cast, None, false, None)
     }
 
+    fn item_cast(&mut self, cast: crate::world_frame::ItemCast) -> Result<(), String> {
+        let floorless_ground = self.src.as_ref().is_some_and(|s| active_floorless_ground(self.floorless_ground, &s.floor));
+        let [origin, target] = [cast.origin_xz, cast.target_xz].map(|at| {
+            let at = act_to_plan_hd(at, self.plan_origin_tiles);
+            crate::unit_ray::feet(at, resolve_terrain_unit_ground(&self.terrain_frame, at[0], at[1], floorless_ground).unwrap_or(0.0))
+        });
+        self.scene.join_particles()?;
+        if let Some(line) = self.other_casts.item_cast(&mut self.scene, cast.caster, cast.skill, cast.level, origin, target) {
+            println!("world item cast {line}");
+        }
+        Ok(())
+    }
+
     fn set_local_war_cry_owner(&mut self, owner: Option<crate::world_frame::LocalWarCryOwner>) {
         if self.local_war_cry_owner != owner {
             if let (Some(old), Some(actors)) = (self.local_war_cry_owner, self.scene.others.as_mut()) {
@@ -2887,7 +2903,7 @@ impl WorldFrameHost for WorldScene {
             war_cry_trace::event(trace_cast, format_args!("equip_result={r:?}"));
             // Local hero cast effects routed through the other-player presentation entry; a failed clip keeps them.
             if let Some(h) = self.local_hero {
-                if let Some((write, resident)) = spin.filter(|(w, _)| r.is_ok() && skill_retail && cast.skill == 151
+                if let Some((write, resident)) = spin.filter(|(w, _)| r.is_ok() && other_casts::binds_spin(cast.skill, skill_retail)
                     && w.owner.player == h.player && Some(w.owner) == self.whirlwind_owner)
                     && let Some(actors) = self.scene.others.as_mut()
                 {
@@ -2970,7 +2986,7 @@ impl WorldFrameHost for WorldScene {
             let handled = other_casts::dispatch_at(&mut self.scene.p_streamer, &root, cast.skill, level, || other_casts::cast_input(origin, target, "", 0.0, release_s));
             let generic_presented = generic_handled_avatar_clip(&handled, self.scene.player_actor.is_some());
             if let Some(line) = handled.done() {
-                self.other_casts.cast_overlay(crate::world_frame::unit_overlay::StagedOverlayOwner::Local(h.player), cast.skill);
+                self.other_casts.cast_overlay(crate::world_frame::unit_overlay::StagedOverlayOwner::Local(h.player), cast.skill, origin, target);
                 self.other_casts.begin_beam(cast.skill, level, release_s);
                 if let Some(line) = line {
                     println!("world player cast (generic) {line}");

@@ -474,6 +474,11 @@ impl GenericCast {
         generic::plan(read, skill, level.max(1)).map(|plan| Self { plan: Arc::new(plan) })
     }
 
+    /// [`Self::resolve_at`] for an item-effect cast: `ItemCltEffect` takes the place of `cltdofunc`.
+    pub fn resolve_item_at(read: Read, skill: u32, level: u32) -> std::result::Result<Self, String> {
+        generic::item_plan(read, skill, level.max(1)).map(|plan| Self { plan: Arc::new(plan) })
+    }
+
     /// What the server skill event `param` of `skill` draws; `Ok(None)` when its row names nothing for it.
     pub fn resolve_event(read: Read, skill: u32, param: u32) -> std::result::Result<Option<Self>, String> {
         Self::resolve_event_at(read, skill, GENERIC_LEVEL, param)
@@ -626,6 +631,31 @@ fn withheld_reason(read: Read, skill: u32, err: &str) -> String {
         None if err.starts_with("skills.txt has no row") => format!("skill {skill} has no skills.txt row (its overlay is not mounted)"),
         None => format!("skill {skill}: {err}"),
     }
+}
+
+type ItemResult = std::result::Result<Option<GenericCast>, String>;
+static ITEMS: Mutex<BTreeMap<(u32, u32), ItemResult>> = Mutex::new(BTreeMap::new());
+
+fn item_cast_in(read: Read, skill: u32, level: u32) -> ItemResult {
+    match GenericCast::resolve_item_at(read, skill, level) {
+        Ok(cast) => Ok(Some(cast)),
+        Err(_) if generic::draws_no_missile(read, skill) == Ok(true) => Ok(None),
+        Err(e) => Err(withheld_reason(read, skill, &e)),
+    }
+}
+
+/// The missiles of an item-effect cast of any skill, retail ones too; `Ok(None)` when it has none. Resolved once per `(skill, level)`.
+pub fn item_cast_at(skill: u32, level: u32) -> ItemResult {
+    let level = level.max(1);
+    if let Some(found) = ITEMS.lock().ok().and_then(|g| g.get(&(skill, level)).cloned()) {
+        return found;
+    }
+    let game = d2r_assets::gamefiles::active().ok_or_else(|| format!("skill {skill}: no game files are active"))?;
+    let found = item_cast_in(&|rel: &str| read_cached_in(&GENERIC_ASSETS, rel, |p| game.read(p).map_err(|e| format!("{p}: {e}"))), skill, level);
+    if let Ok(mut g) = ITEMS.lock() {
+        g.insert((skill, level), found.clone());
+    }
+    found
 }
 
 /// The presenters of the active game, cached per `(skill, level)` for the process lifetime.

@@ -167,7 +167,7 @@ pub fn mode_ticks(animdata: &[u8], token: &str, mode: &str, family: &str) -> Res
     Ok(((r.frames * 256).div_ceil(r.speed), cof))
 }
 
-fn tsv(bytes: &[u8]) -> Vec<BTreeMap<String, String>> {
+pub(crate) fn tsv(bytes: &[u8]) -> Vec<BTreeMap<String, String>> {
     let text = String::from_utf8_lossy(bytes);
     let mut lines = text.lines();
     let Some(head) = lines.next() else { return vec![] };
@@ -338,11 +338,8 @@ impl ModeTables {
 
     /// The record mode of an untimed sequence: its `seqtrans`, else A1 with `UseAttackRate`, else SC.
     fn sequence_record_mode(&self, skill: u32) -> &str {
-        match self.seq.get(&skill) {
-            Some((trans, _)) if !trans.is_empty() && trans != "SQ" => trans,
-            _ if self.use_attack_rate.contains(&skill) => "A1",
-            _ => "SC",
-        }
+        let trans = self.seq.get(&skill).map_or("", |(trans, _)| trans.as_str());
+        crate::equip::sequence_action_mode(trans, self.use_attack_rate.contains(&skill))
     }
 
     /// Classic 25 Hz animation cycle length in game ticks for
@@ -706,6 +703,12 @@ mod tests {
 
     /// The mode clock of an unpresented Attack: AnimData frames x 256 / speed game frames; a family without its own
     /// record takes HTH; the class token follows the playerclass order without the "Expansion" row.
+    #[test]
+    fn a_sequence_record_mode_is_an_action_mode() {
+        let t = ModeTables::parse(vec![], b"Token\n", b"*Id\tanim\tseqtrans\tUseAttackRate\n1\tSQ\tA1\t\n2\tSQ\tSQ\t1\n3\tSQ\tNU\t\n4\tSQ\txx\t1\n");
+        assert_eq!([1, 2, 3, 4].map(|id| t.sequence_record_mode(id)), ["A1", "A1", "SC", "A1"]);
+    }
+
     #[test]
     fn attack_mode_length_from_animdata() {
         let t = ModeTables::parse(animdata(&[("SOA1HTH", 16, 256), ("SOA11HS", 20, 256), ("AIA1HTH", 13, 208)]), PLRTYPE.as_bytes(), SKILLS.as_bytes());

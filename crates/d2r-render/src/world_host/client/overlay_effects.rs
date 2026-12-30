@@ -75,6 +75,8 @@ struct Running {
     layers: Vec<u64>,
     /// The unit a skill's cast overlay follows (`None`: the packet overlays, which their client owner moves).
     cast: Option<StagedOverlayOwner>,
+    /// A cast overlay at a fixed place.
+    placed: bool,
 }
 
 /// Frames a cast overlay waits for its caster's drawn pose.
@@ -84,6 +86,8 @@ const CAST_WAIT: u8 = 30;
 pub(super) struct OverlayEffects {
     running: BTreeMap<u64, Running>,
     casts: Vec<(StagedOverlayOwner, u16, u8)>,
+    /// One-shot overlays at a fixed place (a cast's target).
+    placed: Vec<([f32; 3], u16)>,
 }
 
 impl OverlayEffects {
@@ -95,10 +99,10 @@ impl OverlayEffects {
         self.running.retain(|_, r| r.layers.iter().any(|&serial| live(&scene.p_streamer, serial)));
         if update.is_none() {
             for fx in &mut scene.p_streamer.casts {
-                if self.running.values().any(|r| r.cast.is_none() && r.layers.contains(&fx.serial())) { fx.hard_kill(); }
+                if self.running.values().any(|r| r.cast.is_none() && !r.placed && r.layers.contains(&fx.serial())) { fx.hard_kill(); }
             }
-            self.running.retain(|_, r| r.cast.is_some());
-            if self.running.is_empty() && self.casts.is_empty() { return; }
+            self.running.retain(|_, r| r.cast.is_some() || r.placed);
+            if self.running.is_empty() && self.casts.is_empty() && self.placed.is_empty() { return; }
         }
         let local = local.and_then(|hero| {
             if floor(hero.ground_hd[0], hero.ground_hd[1]).is_none() {
@@ -119,6 +123,11 @@ impl OverlayEffects {
     /// Play the one-shot overlay `row` of a cast on its caster from the next frame on.
     pub(super) fn cast(&mut self, owner: StagedOverlayOwner, row: u16) {
         self.casts.push((owner, row, CAST_WAIT));
+    }
+
+    /// Play the one-shot overlay `row` at `at` from the next frame on.
+    pub(super) fn cast_at(&mut self, at: [f32; 3], row: u16) {
+        self.placed.push((at, row));
     }
 }
 
@@ -167,6 +176,13 @@ struct Host<'a> {
 
 impl Host<'_> {
     fn casts(&mut self) {
+        for (at, row) in std::mem::take(&mut self.own.placed) {
+            let Some(pose) = OverlayPose::new(at, 0., true) else { continue };
+            // A `cast` tag without an owner to follow: it must survive frames without a 0x11 update.
+            if let Some(running) = self.start_overlay(row, pose).and_then(|serial| self.own.running.get_mut(&serial)) {
+                running.placed = true;
+            }
+        }
         let owned: Vec<_> = self.own.running.iter().filter_map(|(&serial, r)| Some((serial, r.cast?))).collect();
         for (serial, owner) in owned {
             if let Some(pose) = self.overlay_pose(owner) { self.follow_overlay(serial, pose); }
@@ -237,7 +253,7 @@ impl StagedOverlays for Host<'_> {
         };
         let layers: Vec<u64> = effects.iter().map(CastFx::serial).collect();
         let serial = *layers.first()?;
-        self.own.running.insert(serial, Running { pose: shared, layers, cast: None });
+        self.own.running.insert(serial, Running { pose: shared, layers, cast: None, placed: false });
         self.streamer.casts.extend(effects);
         Some(serial)
     }

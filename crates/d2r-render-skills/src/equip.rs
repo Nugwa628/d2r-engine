@@ -7,7 +7,7 @@
 //!
 //! - **Skill action clips** ([`skill_action`]): skills.txt `anim` is the plrmode of a skill (SC, A1, A2, S1..S4,
 //!   TH, KK, SQ). The clip is the skill's own state of the class state machine (`skillIndex` = the skill row, its
-//!   first step; a changed row takes only states of its own plrmode) when it has one, else the generic state of
+//!   first step; a changed row takes only states of its own plrmode, a renamed one only those that name it) when it has one, else the generic state of
 //!   that plrmode, of `seqtrans` for a sequence (`locomotion::family_clip`), in both cases the binding of the
 //!   weapon family (`animationBindings[<family>]`). SOURCE: the installed state machines. A state without a binding
 //!   of the family plays its `hth` binding (HYPOTHESIS, noted per look; the original fallback is UNRESOLVED). A
@@ -168,6 +168,69 @@ pub(crate) fn fallback_modes(mode: &str, use_attack_rate: bool) -> &'static [&'s
     }
 }
 
+/// The plrmode of a sequence without a usable own state: its `seqtrans`, else A1 with `UseAttackRate`, else SC.
+pub(crate) fn sequence_action_mode(seqtrans: &str, use_attack_rate: bool) -> &str {
+    if ACTION_MODES.contains(&seqtrans) { seqtrans } else if use_attack_rate { "A1" } else { "SC" }
+}
+
+/// Which of a state machine's `skillIndex` states belong to a skills.txt row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowIdentity<'a> {
+    Retail,
+    Changed,
+    /// Another skill than the installed row of this id, by its `skill` name.
+    Renamed(&'a str),
+}
+
+impl RowIdentity<'static> {
+    pub(crate) fn of(id: u32) -> Self {
+        if d2r_assets::skill_identity::retail(id) {
+            return Self::Retail;
+        }
+        mounted_renames().get(&id).map_or(Self::Changed, |name| Self::Renamed(name))
+    }
+}
+
+impl RowIdentity<'_> {
+    /// The installed states of a renamed row's id present the old skill; authored ones name the new skill.
+    pub(crate) fn names(self, state: &Value) -> bool {
+        let squash = |s: &str| s.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+        match self {
+            Self::Renamed(name) => squash(&state_label(state)).contains(&squash(name)),
+            _ => true,
+        }
+    }
+
+    pub(crate) fn owns(self, state: &Value, mode_id: Option<u64>) -> bool {
+        self == Self::Retail || (mode_id.is_some() && state["modeId"].as_u64() == mode_id && self.names(state))
+    }
+}
+
+/// The rows of `active` skills.txt whose `skill` name differs from the row of the same id in `base`: id -> new name.
+pub(crate) fn renamed_rows(active: &[u8], base: &[u8]) -> BTreeMap<u32, String> {
+    let names = |bytes: &[u8]| -> BTreeMap<u32, String> {
+        crate::attack::tsv(bytes).iter().filter_map(|r| Some((r.get("*Id")?.parse().ok()?, r.get("skill")?.clone()))).collect()
+    };
+    let base = names(base);
+    names(active).into_iter().filter(|(id, name)| base.get(id).is_some_and(|b| !b.eq_ignore_ascii_case(name))).collect()
+}
+
+fn mounted_renames() -> &'static BTreeMap<u32, String> {
+    static NONE: BTreeMap<u32, String> = BTreeMap::new();
+    static RENAMES: std::sync::OnceLock<BTreeMap<u32, String>> = std::sync::OnceLock::new();
+    let Some(gf) = d2r_assets::gamefiles::active().filter(|gf| gf.has_overlays()) else { return &NONE };
+    RENAMES.get_or_init(|| {
+        const SKILLS: &str = "data/global/excel/skills.txt";
+        match gf.read(SKILLS).and_then(|active| Ok(renamed_rows(&active, &gf.read_base(SKILLS)?))) {
+            Ok(rows) => rows,
+            Err(e) => {
+                eprintln!("equip: renamed skill rows UNRESOLVED ({e}): changed rows match states by plrmode only");
+                BTreeMap::new()
+            }
+        }
+    })
+}
+
 /// The right-hand weapon and the shield of a worn list for the Sorceress avatar (`Held`): the first weapon in
 /// `rarm`, else in `larm`; the first shield in either arm. Codes the install does not know are left out.
 pub fn hands(items: &Items, worn: &[(String, String)]) -> (Option<String>, Option<String>) {
@@ -219,8 +282,7 @@ impl SkillModes {
                 use_attack_rate.insert(id);
             }
             if mode == "SQ" {
-                let trans = get("seqtrans");
-                let next = if ACTION_MODES.contains(&trans) { trans } else if attack_rate { "A1" } else { "SC" };
+                let next = sequence_action_mode(get("seqtrans"), attack_rate);
                 sequence_mode.insert(id, next.to_string());
             }
             if !get("charclass").is_empty() {
@@ -252,11 +314,11 @@ fn mode_id(plrmode: &[BTreeMap<String, String>], mode: &str) -> Option<u64> {
     plrmode.iter().position(|r| r.get("Code").map(|c| c.trim()) == Some(mode)).map(|i| i as u64)
 }
 
-/// The states of skill `id` in stepIndex order; a changed row keeps only those of its plrmode, the retail row's others are stale.
-fn own_states<'a>(states: &'a Value, plrmode: &[BTreeMap<String, String>], id: u32, retail: bool, mode: &str) -> Vec<(u64, &'a Value)> {
+/// The states of skill `id` in stepIndex order, those its row [`RowIdentity::owns`].
+fn own_states<'a>(states: &'a Value, plrmode: &[BTreeMap<String, String>], id: u32, row: RowIdentity, mode: &str) -> Vec<(u64, &'a Value)> {
     let want = mode_id(plrmode, mode);
     let mut own: Vec<(u64, &Value)> = states["states"].as_array().into_iter().flatten()
-        .filter(|s| s["skillIndex"].as_i64() == Some(i64::from(id)) && (retail || matches!((want, s["modeId"].as_u64()), (Some(want), Some(have)) if want == have)))
+        .filter(|s| s["skillIndex"].as_i64() == Some(i64::from(id)) && row.owns(s, want))
         .map(|s| (s["stepIndex"].as_u64().unwrap_or(0), s))
         .collect();
     own.sort_by_key(|(step, _)| *step);
@@ -285,19 +347,19 @@ fn state_label(s: &Value) -> String {
 /// The (state label, clip, hth fallback) of skill `id` cast in plrmode `mode` with the weapon family `family`: the
 /// skill's own first-step state, else the generic state of `mode` (module note).
 pub fn skill_action(states: &Value, plrmode: &[BTreeMap<String, String>], id: u32, mode: &str, family: &str) -> Result<(String, String, bool), String> {
-    skill_action_of(states, plrmode, id, d2r_assets::skill_identity::retail(id), mode, family)
+    skill_action_of(states, plrmode, id, RowIdentity::of(id), mode, family)
 }
 
-fn skill_action_of(states: &Value, plrmode: &[BTreeMap<String, String>], id: u32, retail: bool, mode: &str, family: &str) -> Result<(String, String, bool), String> {
+fn skill_action_of(states: &Value, plrmode: &[BTreeMap<String, String>], id: u32, row: RowIdentity, mode: &str, family: &str) -> Result<(String, String, bool), String> {
     states["states"].as_array().ok_or("state machine has no states")?;
-    let own = own_states(states, plrmode, id, retail, mode);
+    let own = own_states(states, plrmode, id, row, mode);
     if let [(step, s), rest @ ..] = own.as_slice()
         && rest.first().is_none_or(|(next, _)| next != step)
         && let Some((clip, fallback)) = binding(s, family)
     {
         return Ok((state_label(s), clip, fallback));
     }
-    generic_action(states, plrmode, retail, mode, family).map_err(|e| format!("skill {id} mode {mode}: {e}"))
+    generic_action(states, plrmode, row == RowIdentity::Retail, mode, family).map_err(|e| format!("skill {id} mode {mode}: {e}"))
 }
 
 /// The generic state of `mode` for a skill without a usable own state.
@@ -368,10 +430,10 @@ impl Actions {
 
 /// The action clips of one class in `family`: its `charclass` skills and every skill its machine has a state for.
 pub fn actions(states: &Value, plrmode: &[BTreeMap<String, String>], skills: &SkillModes, class_code: &str, family: &str) -> Actions {
-    actions_of(states, plrmode, skills, class_code, family, &d2r_assets::skill_identity::retail)
+    actions_of(states, plrmode, skills, class_code, family, &RowIdentity::of)
 }
 
-fn actions_of(states: &Value, plrmode: &[BTreeMap<String, String>], skills: &SkillModes, class_code: &str, family: &str, retail: &dyn Fn(u32) -> bool) -> Actions {
+fn actions_of(states: &Value, plrmode: &[BTreeMap<String, String>], skills: &SkillModes, class_code: &str, family: &str, row_of: &dyn Fn(u32) -> RowIdentity<'static>) -> Actions {
     let mut out = Actions {
         mode_of: skills.mode_of.clone(),
         sequence_mode: skills.sequence_mode.clone(),
@@ -398,9 +460,10 @@ fn actions_of(states: &Value, plrmode: &[BTreeMap<String, String>], skills: &Ski
     let mut seen = BTreeSet::new();
     for id in class_skills.chain(state_skills) {
         let Some(mode) = skills.mode_of.get(&id).filter(|_| seen.insert(id)) else { continue };
-        let retail = retail(id);
+        let row = row_of(id);
+        let retail = row == RowIdentity::Retail;
         // A sequence whose own state is not usable plays its `seqtrans` mode.
-        let (mut played, mut resolved) = (mode.as_str(), skill_action_of(states, plrmode, id, retail, mode, family));
+        let (mut played, mut resolved) = (mode.as_str(), skill_action_of(states, plrmode, id, row, mode, family));
         if let (Err(_), Some(next)) = (&resolved, skills.sequence_mode.get(&id)) {
             (played, resolved) = (next.as_str(), generic_action(states, plrmode, retail, next, family));
         }
@@ -426,7 +489,7 @@ fn actions_of(states: &Value, plrmode: &[BTreeMap<String, String>], skills: &Ski
             }
             Err(e) => out.notes.push(format!("skill {id} withheld ({e})")),
         }
-        if let Some(steps) = skill_steps(&own_states(states, plrmode, id, retail, mode), family) {
+        if let Some(steps) = skill_steps(&own_states(states, plrmode, id, row, mode), family) {
             out.steps.insert(id, steps);
         }
     }

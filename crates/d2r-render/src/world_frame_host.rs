@@ -244,6 +244,10 @@ pub trait WorldFrameHost {
     fn player_cast(&mut self, cast: PlayerCast) -> Result<(), String> {
         Err(format!("skill {}: this world host draws no player", cast.skill))
     }
+    /// An item-effect cast: its caster and target overlays and its missiles, without a cast clip. Default: nothing.
+    fn item_cast(&mut self, _cast: crate::world_frame::ItemCast) -> Result<(), String> {
+        Ok(())
+    }
     /// The player's avatar still plays a cast clip (the original client takes no new cast click
     /// until its cast mode ends). Default: false.
     fn player_busy(&self) -> bool {
