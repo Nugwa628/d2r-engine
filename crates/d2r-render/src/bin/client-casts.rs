@@ -497,8 +497,9 @@ mod imp {
             host.set_fixed_dt(Some(1.0 / HZ as f32));
             for &ias in &a.attack_ias {
                 let diminished = if ias > 0 { 120 * ias / (120 + ias) } else { 0 };
-                let rate = (100 - speed + diminished).clamp(15, 175) as u32;
-                d2r_render::attack::note_local_attack_rate(Some(rate));
+                let rates = d2r_render::attack::AttackRates { attack: (100 - speed + diminished) as i32, ..Default::default() };
+                d2r_render::attack::note_local_attack_rate(Some(rates));
+                let rate = rates.attack_pct();
                 let mode = if a.attack_skill == d2r_render::attack::THROW { d2r_render::attack::THROW_MODE } else { d2r_render::attack::ATTACK_MODE };
                 let timing = modes.mode_timing(SORCERESS, mode, family, rate);
                 let gap_ms = timing.as_ref().map_or(800, |t| u64::from(t.cycle_ticks) * 40);

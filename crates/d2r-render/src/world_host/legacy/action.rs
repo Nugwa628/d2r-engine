@@ -66,7 +66,7 @@ impl LegacyAction {
         let step = |speed: u32, rate: Rate| {
             let pct = match rate {
                 Rate::Cast => cast_rate_pct(rates.fcr),
-                Rate::Attack => rates.attack_rate_pct.clamp(15, 175),
+                Rate::Attack => rates.attack.attack_pct(),
                 Rate::Base => 100,
             };
             (speed * pct / 100).max(1)
@@ -266,6 +266,7 @@ pub(super) fn sequence_frames(seqnum: u8, family: &str) -> Option<Vec<(M, u16)>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attack::AttackRates;
     use d2r_legacy::anim_data::{AnimDataRecord, AnimDataTable, ANIM_DATA_FLAGS_LEN};
 
     /// Cells copied from Median XL 2012's skills.txt.
@@ -311,7 +312,8 @@ mod tests {
             let name = cof(token, mode, wc);
             ANIMS.iter().any(|a| a.0 == name)
         };
-        LegacyAction::resolve(&tables(), token, family, skill, CastRates { fcr, attack_rate_pct }, &has)
+        let attack = AttackRates { attack: attack_rate_pct as i32, ..Default::default() };
+        LegacyAction::resolve(&tables(), token, family, skill, CastRates { fcr, attack }, &has)
     }
 
     fn mode(token: &str, family: &str, skill: u32) -> M {
@@ -391,7 +393,7 @@ mod tests {
         }
         let skills = b"*Id\tanim\tseqtrans\tseqnum\n500\tSQ\t\t16\n501\tSQ\tA1\t\n";
         let tables = ModeTables::parse(anims.to_bytes(), b"Player Class\tToken\nAmazon\tAM\n", skills);
-        let play = |skill| LegacyAction::resolve(&tables, "ai", "ht2", skill, CastRates { fcr: 0, attack_rate_pct: 100 }, &|_, _| true).unwrap();
+        let play = |skill| LegacyAction::resolve(&tables, "ai", "ht2", skill, CastRates { fcr: 0, attack: AttackRates::default() }, &|_, _| true).unwrap();
         assert_eq!((play(500).mode(), play(500).rows().len()), (M::Attack2, 16), "rows without a transition mode");
         assert_eq!(play(501).mode(), M::Attack, "a transition mode without rows");
     }
