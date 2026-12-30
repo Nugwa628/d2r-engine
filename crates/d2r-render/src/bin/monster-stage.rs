@@ -319,8 +319,8 @@ mod imp {
                 "--settle" => a.settle = val.trim().parse().map_err(|e| format!("--settle: {e}"))?,
                 "--vfx-warmup" => {
                     let s: f32 = val.trim().parse().map_err(|e| format!("--vfx-warmup: {e}"))?;
-                    if !s.is_finite() || s < 0.0 {
-                        return Err("--vfx-warmup must be a non-negative finite number".into());
+                    if !s.is_finite() || s < 0.0 || s > MAX_VFX_WARMUP_S {
+                        return Err(format!("--vfx-warmup must be within 0..={MAX_VFX_WARMUP_S} seconds"));
                     }
                     a.vfx_warmup = s;
                 }
@@ -989,18 +989,42 @@ mod imp {
         Ok((true, t0.elapsed().as_secs_f64()))
     }
 
+    const MAX_VFX_WARMUP_S: f32 = 60.0;
+    const VFX_STEP_HZ: f32 = 30.0;
+    const VFX_STEP_S: f32 = 1.0 / VFX_STEP_HZ;
+
+    fn vfx_step_plan(duration_s: f32) -> (u32, f32) {
+        let clamped = if duration_s.is_finite() { duration_s.clamp(0.0, MAX_VFX_WARMUP_S) } else { 0.0 };
+        let full_steps = (clamped * VFX_STEP_HZ).floor() as u32;
+        let rem = (clamped - (full_steps as f32) / VFX_STEP_HZ).max(0.0);
+        (full_steps, if rem > 1e-6 { rem } else { 0.0 })
+    }
+
+    fn corpse_drop_outcome(saw_live_before_corpse: bool, clean_on_corpse: bool) -> (&'static str, Option<bool>) {
+        if !clean_on_corpse {
+            ("failed", Some(false))
+        } else if saw_live_before_corpse {
+            ("verified", Some(true))
+        } else {
+            ("inconclusive", None)
+        }
+    }
+
     fn step_vfx_duration(
         host: &mut WorldScene,
         present: &mut impl FnMut(&wgpu::Device, &wgpu::Queue, &mut wgpu::CommandEncoder, &wgpu::Texture),
         duration_s: f32,
     ) -> Result<(), String> {
-        const STEP_S: f32 = 1.0 / 30.0;
-        let mut rem = duration_s.max(0.0);
-        while rem > 1e-6 {
-            let step = rem.min(STEP_S);
-            host.set_fixed_dt(Some(step));
+        let (full_steps, rem) = vfx_step_plan(duration_s);
+        if full_steps > 0 {
+            host.set_fixed_dt(Some(VFX_STEP_S));
+            for _ in 0..full_steps {
+                host.frame(present)?;
+            }
+        }
+        if rem > 0.0 {
+            host.set_fixed_dt(Some(rem));
             host.frame(present)?;
-            rem -= step;
         }
         Ok(())
     }
@@ -1263,6 +1287,8 @@ mod imp {
         let mut vfx_living_snap: Option<Value> = None;
         let mut vfx_corpse_snap: Option<Value> = None;
         let mut vfx_corpse_drop_verified: Option<bool> = None;
+        let mut vfx_corpse_drop_status: Option<&'static str> = None;
+        let mut vfx_saw_live_before_corpse = false;
         if a.vfx {
             let (ready, wait_s) = wait_vfx_ready(&mut host, &mut present, 20.0)?;
             vfx_bind_wait_s = wait_s;
@@ -1287,6 +1313,11 @@ mod imp {
             step_vfx_duration(&mut host, &mut present, a.vfx_warmup)?;
             let warmed_snap = host.vfx_report();
             log_vfx_snapshot("post-warmup", &warmed_snap);
+            if warmed_snap["live_ambient_slots"].as_u64().unwrap_or(0) > 0
+                || warmed_snap["active_cast_count"].as_u64().unwrap_or(0) > 0
+            {
+                vfx_saw_live_before_corpse = true;
+            }
             vfx_living_snap = Some(warmed_snap);
         }
 
@@ -1429,10 +1460,18 @@ mod imp {
                         let live_amb = dd_snap["live_ambient_slots"].as_u64().unwrap_or(0);
                         let live_casts = dd_snap["active_cast_count"].as_u64().unwrap_or(0);
                         let clean = live_amb == 0 && live_casts == 0;
-                        vfx_corpse_drop_verified = Some(vfx_corpse_drop_verified.unwrap_or(true) && clean);
+                        let (status, verified) = corpse_drop_outcome(vfx_saw_live_before_corpse, clean);
+                        if vfx_corpse_drop_verified != Some(false) {
+                            vfx_corpse_drop_verified = verified;
+                            vfx_corpse_drop_status = Some(status);
+                        }
                         if !clean {
                             errors.push(format!(
                                 "DD_d{dir64}: corpse still had living VFX (live_ambient_slots={live_amb}, active_cast_count={live_casts})"
+                            ));
+                        } else if !vfx_saw_live_before_corpse {
+                            warnings.push(format!(
+                                "DD_d{dir64}: corpse VFX drop inconclusive (no living VFX observed prior to DD)"
                             ));
                         }
                         vfx_corpse_snap = Some(dd_snap);
@@ -1447,6 +1486,12 @@ mod imp {
                                 let _ = wait_vfx_ready(&mut host, &mut present, 20.0)?;
                             }
                             step_vfx_duration(&mut host, &mut present, a.vfx_warmup)?;
+                            let live_snap = host.vfx_report();
+                            if live_snap["live_ambient_slots"].as_u64().unwrap_or(0) > 0
+                                || live_snap["active_cast_count"].as_u64().unwrap_or(0) > 0
+                            {
+                                vfx_saw_live_before_corpse = true;
+                            }
                             last_vfx_dead = false;
                             last_vfx_facing = Some(dir64);
                         }
@@ -1600,6 +1645,7 @@ mod imp {
                 "bind_wait_s": vfx_bind_wait_s,
                 "ready_after_wait": vfx_ready_after_wait,
                 "corpse_drop_verified": vfx_corpse_drop_verified,
+                "corpse_drop_status": vfx_corpse_drop_status,
                 "initial": vfx_initial_snap,
                 "living": vfx_living_snap,
                 "corpse_dd": vfx_corpse_snap,
@@ -1775,6 +1821,22 @@ mod imp {
                 ["--monster", "firewizard1", "--vfx-warmup", "NaN"].into_iter().map(String::from)
             )
             .is_err());
+            assert!(parse_args_from(
+                ["--monster", "firewizard1", "--vfx-warmup", "1048576"].into_iter().map(String::from)
+            )
+            .is_err());
+            assert!(parse_args_from(
+                ["--monster", "firewizard1", "--vfx-warmup", "60.0"].into_iter().map(String::from)
+            )
+            .is_ok());
+
+            assert_eq!(vfx_step_plan(0.0), (0, 0.0));
+            assert_eq!(vfx_step_plan(1.5).0, 45);
+            assert_eq!(vfx_step_plan(1_048_576.0).0, 1800);
+            assert_eq!(corpse_drop_outcome(true, true), ("verified", Some(true)));
+            assert_eq!(corpse_drop_outcome(false, true), ("inconclusive", None));
+            assert_eq!(corpse_drop_outcome(false, false), ("failed", Some(false)));
+            assert_eq!(corpse_drop_outcome(true, false), ("failed", Some(false)));
         }
     }
 }

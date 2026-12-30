@@ -74,22 +74,48 @@ fn component_local_transform(components: &[serde_json::Value]) -> [f32; 16] {
     d2r_animation::compose(&tr).unwrap_or_else(|_| d2r_animation::identity())
 }
 
+fn fnv1a64(s: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn sanitize_key_part(s: &str) -> String {
+    let out: String = s
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '_' })
+        .collect();
+    if out.is_empty() { "unnamed".to_owned() } else { out }
+}
+
+fn slot_key(canonical: &str, entity_idx: usize, name: &str, kind: &str) -> String {
+    let stem = canonical.rsplit('/').next().unwrap_or(canonical).trim_end_matches(".json");
+    format!(
+        "ambient-{}-{:016x}-e{entity_idx}-{}-{kind}",
+        sanitize_key_part(stem),
+        fnv1a64(canonical),
+        sanitize_key_part(name),
+    )
+}
+
 /// Every effect entity of an entity definition, in file order: an object effect (`ObjectEffectDefinitionComponent`)
 /// draws the entity's own `ModelDefinitionComponent` as its context mesh; a plain `VfxDefinitionComponent` has none.
 pub fn derive(entity_path: &str, entity: &[u8]) -> Result<Vec<DerivedAmbientFx>, String> {
     let bytes = entity.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(entity);
     let doc: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| format!("{entity_path}: {e}"))?;
     let canonical = canonical_entity_path(entity_path);
-    let stem = canonical.rsplit('/').next().unwrap_or(&canonical).trim_end_matches(".json");
     let context_override = context_override_for(&canonical);
     let mut out = Vec::new();
-    for e in doc["entities"].as_array().into_iter().flatten() {
+    for (entity_idx, e) in doc["entities"].as_array().into_iter().flatten().enumerate() {
         let (Some(name), Some(components)) = (e["name"].as_str(), e["components"].as_array()) else { continue };
         let target_bone = component_target_bone(components);
         let local = component_local_transform(components);
         if let Some(program) = component_file(components, "ObjectEffectDefinitionComponent") {
             out.push(DerivedAmbientFx {
-                key: format!("ambient-{stem}-{name}-objfx"),
+                key: slot_key(&canonical, entity_idx, name, "objfx"),
                 part_entity: name.to_owned(),
                 program,
                 context_model: component_file(components, "ModelDefinitionComponent"),
@@ -100,7 +126,7 @@ pub fn derive(entity_path: &str, entity: &[u8]) -> Result<Vec<DerivedAmbientFx>,
         }
         if let Some(program) = component_file(components, "VfxDefinitionComponent") {
             out.push(DerivedAmbientFx {
-                key: format!("ambient-{stem}-{name}-vfx"),
+                key: slot_key(&canonical, entity_idx, name, "vfx"),
                 part_entity: name.to_owned(),
                 program,
                 context_model: None,
@@ -345,5 +371,28 @@ mod tests {
         assert_eq!(register_entity("data/hd/character/enemy/firegolem.json", &raw), 0);
         assert_eq!(register_entity("data/hd/character/enemy/necromage.json", &raw), 0);
         assert!(actor_ambient_specs("data/hd/character/enemy/firegolem.json").is_empty());
+    }
+
+    #[test]
+    fn same_stem_across_directories_and_duplicate_entity_names_get_unique_keys() {
+        let enemy_raw = entity_json(&[
+            ("vfx_aura", None, None, Some("data/hd/vfx/particles/custom/enemy_aura.particles")),
+            ("vfx_aura", None, None, Some("data/hd/vfx/particles/custom/enemy_aura_2.particles")),
+        ]);
+        let npc_raw = entity_json(&[
+            ("vfx_aura", None, None, Some("data/hd/vfx/particles/custom/npc_aura.particles")),
+        ]);
+        assert_eq!(register_entity("data/hd/character/enemy/custom_shared_stem.json", &enemy_raw), 2);
+        assert_eq!(register_entity("data/hd/character/npc/custom_shared_stem.json", &npc_raw), 1);
+
+        let enemy_specs = actor_ambient_specs("data/hd/character/enemy/custom_shared_stem.json");
+        let npc_specs = actor_ambient_specs("data/hd/character/npc/custom_shared_stem.json");
+        assert_eq!(enemy_specs.len(), 2);
+        assert_eq!(npc_specs.len(), 1);
+        let keys: std::collections::BTreeSet<&str> = [enemy_specs[0].key, enemy_specs[1].key, npc_specs[0].key].into_iter().collect();
+        assert_eq!(keys.len(), 3);
+        assert_eq!(registered_for_key(enemy_specs[0].key).map(|s| s.program), Some("data/hd/vfx/particles/custom/enemy_aura.particles"));
+        assert_eq!(registered_for_key(enemy_specs[1].key).map(|s| s.program), Some("data/hd/vfx/particles/custom/enemy_aura_2.particles"));
+        assert_eq!(registered_for_key(npc_specs[0].key).map(|s| s.program), Some("data/hd/vfx/particles/custom/npc_aura.particles"));
     }
 }
