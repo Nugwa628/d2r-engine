@@ -3493,6 +3493,124 @@ impl WorldScene {
     pub fn cows_receipt(&self) -> Option<serde_json::Value> {
         self.scene.cows.as_ref().map(|c| c.receipt())
     }
+
+    pub fn vfx_ready(&self) -> bool {
+        if self.scene.castbg.is_some()
+            || crate::map_particles::cast::has_lazy_gpu()
+            || self.scene.p_gpu.as_ref().is_some_and(|g| !g.late_idle())
+        {
+            return false;
+        }
+        let snap = super::item_fx::actor_ambient_fx_snapshot();
+        if snap.pending_binds > 0 {
+            return false;
+        }
+        snap.slots.iter().all(|slot| {
+            slot.serial.is_some()
+                || matches!(slot.late_bind, Some(super::item_fx::AmbientBindState::Withheld(_)))
+        })
+    }
+
+    pub fn vfx_report(&self) -> serde_json::Value {
+        use super::item_fx::AmbientBindState;
+        let snap = super::item_fx::actor_ambient_fx_snapshot();
+        let castbg_active = self.scene.castbg.is_some();
+        let lazy_gpu_pending = crate::map_particles::cast::has_lazy_gpu();
+        let gpu_late_idle = self.scene.p_gpu.as_ref().is_none_or(|g| g.late_idle());
+        let streamer = self.scene.p_streamer.as_ref();
+        let slots: Vec<serde_json::Value> = snap
+            .slots
+            .iter()
+            .map(|slot| {
+                let in_catalogue = streamer
+                    .is_some_and(|s| s.catalogue.effects.contains_key(&slot.program));
+                let template_records = streamer
+                    .and_then(|s| s.catalogue.effects.get(&slot.program))
+                    .map(|e| e.records.len());
+                let live_cast = slot
+                    .serial
+                    .and_then(|ser| streamer.and_then(|s| s.casts.iter().find(|c| c.serial() == ser)));
+                let (bind_state, withheld_reason, late_records) = match &slot.late_bind {
+                    Some(AmbientBindState::Pending) => ("pending", None, None),
+                    Some(AmbientBindState::Bound(n)) => ("bound", None, Some(*n)),
+                    Some(AmbientBindState::Withheld(why)) => ("withheld", Some(why.as_str()), None),
+                    None if in_catalogue => ("catalogue", None, template_records),
+                    None => ("unrequested", None, None),
+                };
+                let (live_records, live_ticks, drawn_max, finished, errors) = match live_cast {
+                    Some(fx) => (
+                        fx.probe().1.len(),
+                        fx.report.live_ticks,
+                        fx.report.drawn_max,
+                        fx.report.finished,
+                        fx.report.errors.clone(),
+                    ),
+                    None => (0, 0, 0, false, Vec::new()),
+                };
+                serde_json::json!({
+                    "unit": slot.unit,
+                    "slot_key": slot.slot_key,
+                    "part_entity": slot.part_entity,
+                    "target_bone": slot.target_bone,
+                    "program": slot.program,
+                    "object_context": slot.object_context,
+                    "world_pos": slot.world_pos,
+                    "in_catalogue": in_catalogue,
+                    "bind_state": bind_state,
+                    "withheld_reason": withheld_reason,
+                    "template_records": template_records.or(late_records),
+                    "started": slot.serial.is_some(),
+                    "serial": slot.serial,
+                    "live_ticks": live_ticks,
+                    "drawn_max": drawn_max,
+                    "live_records": live_records,
+                    "finished": finished,
+                    "errors": errors,
+                })
+            })
+            .collect();
+        let active_casts: Vec<serde_json::Value> = streamer
+            .map(|s| {
+                s.casts
+                    .iter()
+                    .filter(|c| !c.report.finished)
+                    .map(|c| {
+                        let (pos, rows) = c.probe();
+                        serde_json::json!({
+                            "serial": c.serial(),
+                            "label": c.report.skill,
+                            "program": c.report.program,
+                            "position": pos,
+                            "live_ticks": c.report.live_ticks,
+                            "drawn_max": c.report.drawn_max,
+                            "live_records": rows.len(),
+                            "visible": c.report.visible,
+                            "errors": c.report.errors,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let live_ambient_slots = snap.slots.iter().filter(|s| s.serial.is_some()).count();
+        serde_json::json!({
+            "on": snap.on,
+            "engine_host": snap.engine_host,
+            "ready": self.vfx_ready(),
+            "castbg_active": castbg_active,
+            "lazy_gpu_pending": lazy_gpu_pending,
+            "gpu_late_idle": gpu_late_idle,
+            "pending_binds": snap.pending_binds,
+            "started_total": snap.started,
+            "hard_kills_total": snap.hard_kills,
+            "start_retries_total": snap.start_retries,
+            "posed_ambient_slots": snap.slots.len(),
+            "live_ambient_slots": live_ambient_slots,
+            "active_cast_count": active_casts.len(),
+            "last_particle_draws": self.scene.last_particle_draws(),
+            "slots": slots,
+            "active_casts": active_casts,
+        })
+    }
 }
 
 impl crate::object_pick::actors::ServerObjectHost for WorldScene {

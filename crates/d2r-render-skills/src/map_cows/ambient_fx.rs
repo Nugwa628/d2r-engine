@@ -10,14 +10,19 @@ use std::sync::Mutex;
 /// Retail entities whose effect programs name the default sphere and therefore bind the authored context mesh.
 pub const CONTEXT_OVERRIDE_ENTITIES: [&str; 2] = ["data/hd/character/npc/tyrael2.json", "data/hd/character/npc/malachai.json"];
 
+// Retail entities whose persistent bone-attached effects are owned by dedicated companion drivers.
+pub const COMPANION_DRIVER_ENTITIES: [&str; 2] = ["data/hd/character/enemy/firegolem.json", "data/hd/character/enemy/necromage.json"];
+
 /// One ambient effect derived from an entity definition (owned form of [`ActorAmbientFxSpec`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DerivedAmbientFx {
     pub key: String,
     pub part_entity: String,
     pub program: String,
     pub context_model: Option<String>,
     pub context_override: bool,
+    pub target_bone: Option<String>,
+    pub local: [f32; 16],
 }
 
 /// Lowercase `/` path with the Tyrael variants folded onto the one entity that carries their wings.
@@ -44,6 +49,31 @@ pub fn component_file(components: &[serde_json::Value], kind: &str) -> Option<St
         .map(str::to_owned)
 }
 
+fn component_target_bone(components: &[serde_json::Value]) -> Option<String> {
+    components
+        .iter()
+        .find(|c| c["type"] == "EntityAttachmentDefinitionComponent")
+        .and_then(|c| c["targetbone"].as_str())
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(str::to_owned)
+}
+
+fn component_local_transform(components: &[serde_json::Value]) -> [f32; 16] {
+    let Some(t) = components.iter().find(|c| c["type"] == "TransformDefinitionComponent") else {
+        return d2r_animation::identity();
+    };
+    let f = |k: &str, a: &str, d: f64| t[k][a].as_f64().unwrap_or(d) as f32;
+    let s = [f("scale", "x", 1.), f("scale", "y", 1.), f("scale", "z", 1.)];
+    let tr = d2r_animation::Transform {
+        flags: 0,
+        translation: [f("position", "x", 0.), f("position", "y", 0.), f("position", "z", 0.)],
+        rotation: [f("orientation", "x", 0.), f("orientation", "y", 0.), f("orientation", "z", 0.), f("orientation", "w", 1.)],
+        scale: [s[0], 0., 0., 0., s[1], 0., 0., 0., s[2]],
+    };
+    d2r_animation::compose(&tr).unwrap_or_else(|_| d2r_animation::identity())
+}
+
 /// Every effect entity of an entity definition, in file order: an object effect (`ObjectEffectDefinitionComponent`)
 /// draws the entity's own `ModelDefinitionComponent` as its context mesh; a plain `VfxDefinitionComponent` has none.
 pub fn derive(entity_path: &str, entity: &[u8]) -> Result<Vec<DerivedAmbientFx>, String> {
@@ -55,6 +85,8 @@ pub fn derive(entity_path: &str, entity: &[u8]) -> Result<Vec<DerivedAmbientFx>,
     let mut out = Vec::new();
     for e in doc["entities"].as_array().into_iter().flatten() {
         let (Some(name), Some(components)) = (e["name"].as_str(), e["components"].as_array()) else { continue };
+        let target_bone = component_target_bone(components);
+        let local = component_local_transform(components);
         if let Some(program) = component_file(components, "ObjectEffectDefinitionComponent") {
             out.push(DerivedAmbientFx {
                 key: format!("ambient-{stem}-{name}-objfx"),
@@ -62,10 +94,20 @@ pub fn derive(entity_path: &str, entity: &[u8]) -> Result<Vec<DerivedAmbientFx>,
                 program,
                 context_model: component_file(components, "ModelDefinitionComponent"),
                 context_override,
+                target_bone: target_bone.clone(),
+                local,
             });
         }
         if let Some(program) = component_file(components, "VfxDefinitionComponent") {
-            out.push(DerivedAmbientFx { key: format!("ambient-{stem}-{name}-vfx"), part_entity: name.to_owned(), program, context_model: None, context_override });
+            out.push(DerivedAmbientFx {
+                key: format!("ambient-{stem}-{name}-vfx"),
+                part_entity: name.to_owned(),
+                program,
+                context_model: None,
+                context_override,
+                target_bone,
+                local,
+            });
         }
     }
     Ok(out)
@@ -82,7 +124,9 @@ static REGISTRY: Mutex<BTreeMap<String, &'static [ActorAmbientFxSpec]>> = Mutex:
 /// registered before are left alone. Returns the number of specs now held for the path.
 pub fn register_entity(entity_path: &str, entity: &[u8]) -> usize {
     let canonical = canonical_entity_path(entity_path);
-    if super::ACTOR_AMBIENT_FX.iter().any(|s| s.entity_path == canonical) {
+    if super::ACTOR_AMBIENT_FX.iter().any(|s| s.entity_path == canonical)
+        || COMPANION_DRIVER_ENTITIES.contains(&canonical.as_str())
+    {
         return 0;
     }
     let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
@@ -103,6 +147,8 @@ pub fn register_entity(entity_path: &str, entity: &[u8]) -> usize {
             program: leak(d.program),
             context_model: d.context_model.map(leak),
             context_override: d.context_override,
+            target_bone: d.target_bone.map(leak),
+            local: d.local,
         })
         .collect();
     let n = specs.len();
@@ -120,6 +166,12 @@ pub fn registered_specs(canonical_path: &str) -> Vec<&'static ActorAmbientFxSpec
 pub fn all_registered() -> Vec<&'static ActorAmbientFxSpec> {
     let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     registry.values().flat_map(|s| s.iter()).collect()
+}
+
+/// The registered effect with unique slot key `key`, if any.
+pub fn registered_for_key(key: &str) -> Option<&'static ActorAmbientFxSpec> {
+    let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    registry.values().flat_map(|s| s.iter()).find(|s| s.key == key)
 }
 
 /// The registered effect that runs `program`, if any.
@@ -253,5 +305,45 @@ mod tests {
     fn invalid_entity_registers_nothing() {
         assert_eq!(register_entity("data/hd/character/enemy/broken_entity.json", b"{"), 0);
         assert!(actor_ambient_specs("data/hd/character/enemy/broken_entity.json").is_empty());
+    }
+
+    #[test]
+    fn derives_bone_attachments_local_transforms_and_duplicate_programs() {
+        let doc = json!({
+            "entities": [
+                {
+                    "name": "vfx_wrist_l",
+                    "components": [
+                        {"type": "VfxDefinitionComponent", "filename": "data/hd/vfx/particles/custom/wrist.particles"},
+                        {"type": "EntityAttachmentDefinitionComponent", "targetbone": "L_Wrist"},
+                        {"type": "TransformDefinitionComponent", "position": {"x": 0.0, "y": 1.5, "z": 0.0}}
+                    ]
+                },
+                {
+                    "name": "vfx_wrist_r",
+                    "components": [
+                        {"type": "VfxDefinitionComponent", "filename": "data/hd/vfx/particles/custom/wrist.particles"},
+                        {"type": "EntityAttachmentDefinitionComponent", "targetbone": "R_Wrist"}
+                    ]
+                }
+            ]
+        });
+        let raw = serde_json::to_vec(&doc).unwrap();
+        let d = derive("data/hd/character/enemy/custom_dual_wrist.json", &raw).unwrap();
+        assert_eq!(d.len(), 2);
+        assert_ne!(d[0].key, d[1].key);
+        assert_eq!(d[0].program, d[1].program);
+        assert_eq!(d[0].target_bone.as_deref(), Some("L_Wrist"));
+        assert_eq!(d[1].target_bone.as_deref(), Some("R_Wrist"));
+        assert!((d[0].local[13] - 1.5).abs() < 1e-5);
+        assert_eq!(d[1].local, d2r_animation::identity());
+    }
+
+    #[test]
+    fn companion_driver_entities_are_skipped_by_ambient_registry() {
+        let raw = entity_json(&[("vfx_head", None, None, Some("data/hd/vfx/particles/custom/head.particles"))]);
+        assert_eq!(register_entity("data/hd/character/enemy/firegolem.json", &raw), 0);
+        assert_eq!(register_entity("data/hd/character/enemy/necromage.json", &raw), 0);
+        assert!(actor_ambient_specs("data/hd/character/enemy/firegolem.json").is_empty());
     }
 }

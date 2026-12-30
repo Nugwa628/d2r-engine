@@ -777,6 +777,13 @@ impl crate::map_particles::castapi::EffectMotion for ItemFxFollow {
 /// driven by drawn units. `ACTOR_AMBIENT_FX` holds the retail rows (`tyrael1/2/3`, `malachai`/Hadriel,
 /// `willowisp1..7`, Izual, Druid spirits); every other loaded kind derives its rows ([`ambient_fx`]).
 /// `D2R_ACTOR_AMBIENT_FX=0` disables them.
+pub const IDENTITY_MAT4: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+];
+
 #[derive(Clone, Copy, Debug)]
 pub struct ActorAmbientFxSpec {
     pub key: &'static str,
@@ -785,6 +792,8 @@ pub struct ActorAmbientFxSpec {
     pub program: &'static str,
     pub context_model: Option<&'static str>,
     pub context_override: bool,
+    pub target_bone: Option<&'static str>,
+    pub local: [f32; 16],
 }
 
 pub const ACTOR_AMBIENT_FX: [ActorAmbientFxSpec; 13] = [
@@ -795,6 +804,8 @@ pub const ACTOR_AMBIENT_FX: [ActorAmbientFxSpec; 13] = [
         program: "data/hd/vfx/particles/character/npc/tyrael1/vfx_tyrael_wings.particles",
         context_model: Some("data/hd/character/npc/tyrael1/wings.model"),
         context_override: true,
+        target_bone: None,
+        local: IDENTITY_MAT4,
     },
     ActorAmbientFxSpec {
         key: "1204tyraelwingsshell",
@@ -803,6 +814,8 @@ pub const ACTOR_AMBIENT_FX: [ActorAmbientFxSpec; 13] = [
         program: "data/hd/vfx/particles/character/npc/tyrael1/vfx_tyrael_wings_shell.particles",
         context_model: Some("data/hd/character/npc/tyrael1/Wing_Shell.model"),
         context_override: true,
+        target_bone: None,
+        local: IDENTITY_MAT4,
     },
     ActorAmbientFxSpec {
         key: "1204malachaiwings",
@@ -811,6 +824,8 @@ pub const ACTOR_AMBIENT_FX: [ActorAmbientFxSpec; 13] = [
         program: "data/hd/vfx/particles/character/npc/malachai/vfx_malachai_wing_objFX.particles",
         context_model: Some("data/hd/character/npc/malachai/wings.model"),
         context_override: true,
+        target_bone: None,
+        local: IDENTITY_MAT4,
     },
     ActorAmbientFxSpec {
         key: "1204malachaiwingsshell",
@@ -819,6 +834,8 @@ pub const ACTOR_AMBIENT_FX: [ActorAmbientFxSpec; 13] = [
         program: "data/hd/vfx/particles/character/npc/malachai/vfx_malachai_wingShell_objFX.particles",
         context_model: Some("data/hd/character/npc/malachai/vfxshell.model"),
         context_override: true,
+        target_bone: None,
+        local: IDENTITY_MAT4,
     },
     ActorAmbientFxSpec {
         key: "1204willowispobjfx",
@@ -827,6 +844,8 @@ pub const ACTOR_AMBIENT_FX: [ActorAmbientFxSpec; 13] = [
         program: "data/hd/vfx/particles/character/enemy/willowisp1/vfx_willowisp1_objectFX.particles",
         context_model: Some("data/hd/character/enemy/willowisp1/torso.model"),
         context_override: false,
+        target_bone: None,
+        local: IDENTITY_MAT4,
     },
     ActorAmbientFxSpec {
         key: "1204willowispneutral",
@@ -835,6 +854,8 @@ pub const ACTOR_AMBIENT_FX: [ActorAmbientFxSpec; 13] = [
         program: "data/hd/vfx/particles/character/enemy/willowisp1/vfx_willowisp1_neutral.particles",
         context_model: None,
         context_override: false,
+        target_bone: None,
+        local: IDENTITY_MAT4,
     },
     // druid-skills3 (CL1.skill-226/236/246): the Druid spirits (Oak Sage, Heart of Wolverine and Spirit of Barbs share
     // the installed spiritofbarbs.json): entity `vfx_entity_objectFX` = ModelDefinitionComponent VFXshell.model
@@ -848,6 +869,8 @@ pub const ACTOR_AMBIENT_FX: [ActorAmbientFxSpec; 13] = [
         program: "data/hd/vfx/particles/character/enemy/spiritofbarbs/vfx_spiritofbarbs_objecfx.particles",
         context_model: Some("data/hd/character/enemy/spiritofbarbs/VFXshell.model"),
         context_override: false,
+        target_bone: None,
+        local: IDENTITY_MAT4,
     },
     // Izual's spirit NPC (`izualghost.json`) hides all 6 body and wing entities on VFX layer 0x40000000
     // and draws them exclusively through `ObjectEffectDefinitionComponent` (`Diablo_Uber_Mesh.pkma`).
@@ -858,6 +881,8 @@ pub const ACTOR_AMBIENT_FX: [ActorAmbientFxSpec; 13] = [
         program: "data/hd/vfx/particles/character/npc/izualghost/vfx_izualghost_objFX.particles",
         context_model: Some("data/hd/character/npc/izualghost/torso.model"),
         context_override: false,
+        target_bone: None,
+        local: IDENTITY_MAT4,
     },
     ActorAmbientFxSpec {
         key: "izualghosttorsoshell",
@@ -866,6 +891,8 @@ pub const ACTOR_AMBIENT_FX: [ActorAmbientFxSpec; 13] = [
         program: "data/hd/vfx/particles/character/npc/izualghost/vfx_izualghost_shell_objFX.particles",
         context_model: Some("data/hd/character/npc/izualghost/torso.model"),
         context_override: false,
+        target_bone: None,
+        local: IDENTITY_MAT4,
     },
     ActorAmbientFxSpec {
         key: "izualghosttopwings",
@@ -874,6 +901,8 @@ pub const ACTOR_AMBIENT_FX: [ActorAmbientFxSpec; 13] = [
         program: "data/hd/vfx/particles/character/npc/izualghost/vfx_izualghost_topWings_objFX.particles",
         context_model: Some("data/hd/character/npc/izualghost/topWings.model"),
         context_override: false,
+        target_bone: None,
+        local: IDENTITY_MAT4,
     },
     ActorAmbientFxSpec {
         key: "izualghostbottomwings",
@@ -882,6 +911,8 @@ pub const ACTOR_AMBIENT_FX: [ActorAmbientFxSpec; 13] = [
         program: "data/hd/vfx/particles/character/npc/izualghost/vfx_izualghost_bottomWings_objFX.particles",
         context_model: Some("data/hd/character/npc/izualghost/bottomWings.model"),
         context_override: false,
+        target_bone: None,
+        local: IDENTITY_MAT4,
     },
     ActorAmbientFxSpec {
         key: "izualghosttopwingsshell",
@@ -890,6 +921,8 @@ pub const ACTOR_AMBIENT_FX: [ActorAmbientFxSpec; 13] = [
         program: "data/hd/vfx/particles/character/npc/izualghost/vfx_izualghost_topWingsShell_objFX.particles",
         context_model: Some("data/hd/character/npc/izualghost/topWing_Vfx.model"),
         context_override: false,
+        target_bone: None,
+        local: IDENTITY_MAT4,
     },
     ActorAmbientFxSpec {
         key: "izualghostbottomwingsshell",
@@ -898,6 +931,8 @@ pub const ACTOR_AMBIENT_FX: [ActorAmbientFxSpec; 13] = [
         program: "data/hd/vfx/particles/character/npc/izualghost/vfx_izualghost_bottomWingsShell_objFX.particles",
         context_model: Some("data/hd/character/npc/izualghost/bottomWings_Vfx.model"),
         context_override: false,
+        target_bone: None,
+        local: IDENTITY_MAT4,
     },
 ];
 
@@ -941,6 +976,9 @@ pub fn actor_ambient_specs(entity_path: &str) -> Vec<&'static ActorAmbientFxSpec
 /// Live per-frame world & posed context meshes of an ambient actor effect.
 #[derive(Clone, Debug)]
 pub struct ActorAmbientFxPose {
+    pub program: String,
+    pub part_entity: String,
+    pub target_bone: Option<String>,
     pub world: [f32; 16],
     pub object_context: bool,
     pub posed: Option<Arc<Vec<Vec<([f32; 3], [f32; 3])>>>>,
@@ -954,8 +992,8 @@ pub fn actor_ambient_fx_poses() -> Vec<((UnitId, String), ActorAmbientFxPose)> {
     ACTOR_AMBIENT_FX_POSES.lock().map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
 }
 
-pub fn actor_ambient_fx_pose(unit: UnitId, program: &str) -> Option<ActorAmbientFxPose> {
-    ACTOR_AMBIENT_FX_POSES.lock().ok()?.get(&(unit, program.to_string())).cloned()
+pub fn actor_ambient_fx_pose(unit: UnitId, slot_key: &str) -> Option<ActorAmbientFxPose> {
+    ACTOR_AMBIENT_FX_POSES.lock().ok()?.get(&(unit, slot_key.to_string())).cloned()
 }
 
 pub fn retain_actor_ambient_fx_poses(keep: &dyn Fn(UnitId) -> bool) {
@@ -964,11 +1002,9 @@ pub fn retain_actor_ambient_fx_poses(keep: &dyn Fn(UnitId) -> bool) {
     }
 }
 
-/// Live `EffectMotion` for an actor ambient effect (`tyrael2` wings, `malachai` wings, `willowisp1/3`).
-/// Follows the actor's drawn world and, for `ObjectEffectDefinitionComponent`s, feeds posed context mesh
-/// vertices ONLY to mesh records whose vertex count matches a posed part mesh (never collapsing billboard records).
 pub struct ActorAmbientFxFollow {
     pub unit: UnitId,
+    pub slot_key: String,
     pub program: String,
     pub anchor: [f32; 3],
     pub object_context: bool,
@@ -977,11 +1013,12 @@ pub struct ActorAmbientFxFollow {
 }
 
 impl ActorAmbientFxFollow {
-    pub fn new(unit: UnitId, program: &str, pose: &ActorAmbientFxPose, mesh_records: Vec<bool>) -> Self {
+    pub fn new(unit: UnitId, slot_key: &str, pose: &ActorAmbientFxPose, mesh_records: Vec<bool>) -> Self {
         let at = [pose.world[12], pose.world[13], pose.world[14]];
         Self {
             unit,
-            program: program.to_string(),
+            slot_key: slot_key.to_string(),
+            program: pose.program.clone(),
             anchor: at,
             object_context: pose.object_context,
             mesh_records,
@@ -990,7 +1027,7 @@ impl ActorAmbientFxFollow {
     }
     fn now(&self) -> ([f32; 3], [f32; 4], Option<Arc<Vec<Vec<([f32; 3], [f32; 3])>>>>) {
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(p) = actor_ambient_fx_pose(self.unit, &self.program) {
+        if let Some(p) = actor_ambient_fx_pose(self.unit, &self.slot_key) {
             *last = ([p.world[12], p.world[13], p.world[14]], rotation_of(&p.world), p.posed);
         }
         last.clone()
@@ -1579,6 +1616,7 @@ struct KindActors {
     /// Precomputed ambient actor effect specs matching `entity` (never changes after load).
     ambient_specs: Vec<&'static ActorAmbientFxSpec>,
     ambient_part_indices: Vec<Vec<usize>>,
+    ambient_bone_indices: Vec<Option<usize>>,
     /// Staged units whose RH / SH code had no loaded attachment, and units whose code is a WITHHELD attachment.
     weapon_unmatched: u64,
     attachment_withheld: u64,
@@ -2463,6 +2501,23 @@ impl KindActors {
                     .collect()
             })
             .collect();
+        let ambient_bone_indices: Vec<Option<usize>> = ambient_specs
+            .iter()
+            .map(|spec| {
+                spec.target_bone.and_then(|bone| {
+                    set.bone_index(bone).or_else(|| {
+                        let norm = bone.replace(' ', "_");
+                        let names = set.bone_names();
+                        let mut matches = names
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, name)| name.eq_ignore_ascii_case(bone) || name.eq_ignore_ascii_case(&norm));
+                        let (index, _) = matches.next()?;
+                        matches.next().is_none().then_some(index)
+                    })
+                })
+            })
+            .collect();
         let default_attachments = installed_default_attachments(read, &kind.monstats, &weapons);
         // Each drawn unit stages one more bank per model of each slot's attachment (the largest item counts).
         let slot_max = |slot: usize| weapons.iter().filter(|w| w.slot == slot).map(|w| w.model_paths.len() as u32).max().unwrap_or(0);
@@ -2543,6 +2598,7 @@ impl KindActors {
                 weapon_note: notes.join("; "),
                 ambient_specs,
                 ambient_part_indices,
+                ambient_bone_indices,
                 weapon_unmatched: 0,
                 attachment_withheld: 0,
                 banks_per_unit,
@@ -3581,11 +3637,24 @@ impl KindActors {
                                     &self.ambient_specs,
                                     &self.ambient_part_indices,
                                 );
-                                for (spec, posed) in self.ambient_specs.iter().zip(posed_list) {
+                                for (si, (spec, posed)) in self.ambient_specs.iter().zip(posed_list).enumerate() {
+                                    let bone_world = self
+                                        .ambient_bone_indices
+                                        .get(si)
+                                        .copied()
+                                        .flatten()
+                                        .and_then(|bi| cow.pose_world.as_ref()?.get(bi).copied());
+                                    let fx_world = match bone_world {
+                                        Some(bw) => d2r_animation::multiply(&spec.local, &d2r_animation::multiply(&bw, &cw)),
+                                        None => d2r_animation::multiply(&spec.local, &cw),
+                                    };
                                     ambient_fx_poses.push((
-                                        (id, spec.program.to_string()),
+                                        (id, spec.key.to_string()),
                                         ActorAmbientFxPose {
-                                            world: cw,
+                                            program: spec.program.to_string(),
+                                            part_entity: spec.part_entity.to_string(),
+                                            target_bone: spec.target_bone.map(str::to_string),
+                                            world: fx_world,
                                             object_context: spec.context_model.is_some(),
                                             posed,
                                             frame: fx_frame,
@@ -5114,12 +5183,15 @@ mod tests {
         let root = Mat4::from_scale_rotation_translation(Vec3::splat(0.9), Quat::from_rotation_y(std::f32::consts::FRAC_PI_4), anchor);
         let vertex = root.transform_point3(Vec3::new(1., 4., -2.));
         let pose = ActorAmbientFxPose {
+            program: "test-shell".into(),
+            part_entity: "entity_shell".into(),
+            target_bone: None,
             world: root.to_cols_array(),
             object_context: true,
             posed: Some(Arc::new(vec![vec![(vertex.to_array(), Vec3::Y.to_array()); 5]])),
             frame: 1,
         };
-        let follow = ActorAmbientFxFollow::new(1, "test-shell", &pose, vec![false, false, true]);
+        let follow = ActorAmbientFxFollow::new(1, "test-shell-slot", &pose, vec![false, false, true]);
         let offset = Vec3::new(0.2, -0.4, 1.);
         let scale = Vec3::new(2., 0.75, 1.5);
         let rotation = Quat::from_rotation_y(-0.6);
@@ -6404,12 +6476,15 @@ mod tests {
             10.0, 32.0, 20.0, 1.0,
         ];
         let initial_pose = ActorAmbientFxPose {
+            program: program.into(),
+            part_entity: "entity_wings".into(),
+            target_bone: None,
             world: initial_world,
             object_context: true,
             posed: Some(Arc::new(vec![vec![([10.0, 32.0, 20.0], [0.0, 1.0, 0.0])]])),
             frame: 1,
         };
-        let follow = ActorAmbientFxFollow::new(unit_id, program, &initial_pose, vec![false, true]);
+        let follow = ActorAmbientFxFollow::new(unit_id, "1204tyraelwings", &initial_pose, vec![false, true]);
 
         // Update Tyrael's live descending pose to floor Y=2.0.
         let mut descended = initial_world;
@@ -6417,8 +6492,11 @@ mod tests {
         {
             let mut m = ACTOR_AMBIENT_FX_POSES.lock().unwrap();
             m.insert(
-                (unit_id, program.to_string()),
+                (unit_id, "1204tyraelwings".to_string()),
                 ActorAmbientFxPose {
+                    program: program.into(),
+                    part_entity: "entity_wings".into(),
+                    target_bone: None,
                     world: descended,
                     object_context: true,
                     posed: Some(Arc::new(vec![vec![([10.0, 2.0, 20.0], [0.0, 1.0, 0.0])]])),

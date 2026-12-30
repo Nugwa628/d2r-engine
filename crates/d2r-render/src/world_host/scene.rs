@@ -3724,6 +3724,9 @@ impl Scene {
         let rows: Vec<String> = all.iter().map(|(n, (b, c))| format!("{n}={:.1}M/{c}", *b as f64 / (1u64 << 20) as f64)).collect();
         format!("{} labels {:.2} GiB: {}", all.len(), total as f64 / (1u64 << 30) as f64, rows.join(" ; "))
     }
+    pub(crate) fn last_particle_draws(&self) -> usize {
+        self.last_particle_draws
+    }
     pub fn diag(&self) -> String {
         let keeps = self.upload_keeps;
         let a = self.uploads.queue().alloc_stats();

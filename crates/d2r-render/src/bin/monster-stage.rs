@@ -81,6 +81,8 @@ mod imp {
         offset: [f32; 2],
         settle: u32,
         allow_missing_clips: bool,
+        vfx: bool,
+        vfx_warmup: f32,
         out: PathBuf,
     }
 
@@ -136,6 +138,8 @@ mod imp {
            --offset <dx,dz>           HD offset from level plan start (default: 0,0)\n\
            --settle <frames>          Initial settle frames after residency (default: 20)\n\
            --allow-missing-clips      Warn instead of failing when a requested mode clip is missing\n\
+           --vfx                      Enable live monster/actor ambient VFX particles\n\
+           --vfx-warmup <seconds>     VFX simulation warmup duration before capture (default: 1.5)\n\
            --out <dir>                Output directory for PNGs and report.json (default: monster-stage-out)"
     }
 
@@ -263,6 +267,8 @@ mod imp {
             offset: [0.0, 0.0],
             settle: 20,
             allow_missing_clips: false,
+            vfx: false,
+            vfx_warmup: 1.5,
             out: PathBuf::from("monster-stage-out"),
         };
         let mut raw_facings: Option<String> = None;
@@ -279,6 +285,10 @@ mod imp {
                 }
                 "--allow-missing-clips" => {
                     a.allow_missing_clips = true;
+                    continue;
+                }
+                "--vfx" => {
+                    a.vfx = true;
                     continue;
                 }
                 _ => {}
@@ -307,6 +317,13 @@ mod imp {
                 "--backend" => a.backend = val.trim().to_ascii_lowercase(),
                 "--offset" => a.offset = parse_offset(&val)?,
                 "--settle" => a.settle = val.trim().parse().map_err(|e| format!("--settle: {e}"))?,
+                "--vfx-warmup" => {
+                    let s: f32 = val.trim().parse().map_err(|e| format!("--vfx-warmup: {e}"))?;
+                    if !s.is_finite() || s < 0.0 {
+                        return Err("--vfx-warmup must be a non-negative finite number".into());
+                    }
+                    a.vfx_warmup = s;
+                }
                 "--out" => a.out = PathBuf::from(val),
                 _ => return Err(format!("unknown option {k:?} (use --help for usage)")),
             }
@@ -946,6 +963,96 @@ mod imp {
         [x0, y0, x1, y1]
     }
 
+    fn wait_vfx_ready(
+        host: &mut WorldScene,
+        present: &mut impl FnMut(&wgpu::Device, &wgpu::Queue, &mut wgpu::CommandEncoder, &wgpu::Texture),
+        timeout_s: f64,
+    ) -> Result<(bool, f64), String> {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs_f64(timeout_s.max(1.0));
+        host.set_fixed_dt(Some(1.0 / 30.0));
+        // Always step at least two frames so late-bind requests enqueue and absorb into the catalogue.
+        for _ in 0..2 {
+            host.frame(present)?;
+        }
+        while !host.vfx_ready() {
+            if Instant::now() >= deadline {
+                return Ok((false, t0.elapsed().as_secs_f64()));
+            }
+            let ft = Instant::now();
+            host.frame(present)?;
+            let elapsed = ft.elapsed();
+            if elapsed < Duration::from_millis(8) {
+                std::thread::sleep(Duration::from_millis(8) - elapsed);
+            }
+        }
+        Ok((true, t0.elapsed().as_secs_f64()))
+    }
+
+    fn step_vfx_duration(
+        host: &mut WorldScene,
+        present: &mut impl FnMut(&wgpu::Device, &wgpu::Queue, &mut wgpu::CommandEncoder, &wgpu::Texture),
+        duration_s: f32,
+    ) -> Result<(), String> {
+        const STEP_S: f32 = 1.0 / 30.0;
+        let mut rem = duration_s.max(0.0);
+        while rem > 1e-6 {
+            let step = rem.min(STEP_S);
+            host.set_fixed_dt(Some(step));
+            host.frame(present)?;
+            rem -= step;
+        }
+        Ok(())
+    }
+
+    fn log_vfx_snapshot(tag: &str, snap: &Value) {
+        println!(
+            "MONSTER_STAGE vfx [{tag}]: ready={} castbg={} lazy_gpu={} gpu_idle={} pending_binds={} ambient={}/{} casts={} particle_draws={}",
+            snap["ready"].as_bool().unwrap_or(false),
+            snap["castbg_active"].as_bool().unwrap_or(false),
+            snap["lazy_gpu_pending"].as_bool().unwrap_or(false),
+            snap["gpu_late_idle"].as_bool().unwrap_or(false),
+            snap["pending_binds"].as_u64().unwrap_or(0),
+            snap["live_ambient_slots"].as_u64().unwrap_or(0),
+            snap["posed_ambient_slots"].as_u64().unwrap_or(0),
+            snap["active_cast_count"].as_u64().unwrap_or(0),
+            snap["last_particle_draws"].as_u64().unwrap_or(0),
+        );
+        if let Some(slots) = snap["slots"].as_array() {
+            for s in slots {
+                println!(
+                    "  ambient slot={} part={} bone={:?} state={} started={} records={:?} live_ticks={} drawn_max={} live_recs={} withheld={:?} program={}",
+                    s["slot_key"].as_str().unwrap_or(""),
+                    s["part_entity"].as_str().unwrap_or(""),
+                    s["target_bone"].as_str(),
+                    s["bind_state"].as_str().unwrap_or(""),
+                    s["started"].as_bool().unwrap_or(false),
+                    s["template_records"].as_u64(),
+                    s["live_ticks"].as_u64().unwrap_or(0),
+                    s["drawn_max"].as_u64().unwrap_or(0),
+                    s["live_records"].as_u64().unwrap_or(0),
+                    s["withheld_reason"].as_str(),
+                    s["program"].as_str().unwrap_or(""),
+                );
+            }
+        }
+        if let Some(casts) = snap["active_casts"].as_array() {
+            for c in casts {
+                let label = c["label"].as_str().unwrap_or("");
+                if !label.starts_with("Actor ambient fx") {
+                    println!(
+                        "  active cast={} live_ticks={} drawn_max={} live_recs={} program={}",
+                        label,
+                        c["live_ticks"].as_u64().unwrap_or(0),
+                        c["drawn_max"].as_u64().unwrap_or(0),
+                        c["live_records"].as_u64().unwrap_or(0),
+                        c["program"].as_str().unwrap_or(""),
+                    );
+                }
+            }
+        }
+    }
+
     pub fn run() -> Result<i32, String> {
         let Some(a) = parse_args_from(std::env::args().skip(1))? else {
             return Ok(0);
@@ -1011,6 +1118,13 @@ mod imp {
             }
             info
         });
+
+        if a.vfx {
+            let enabled = d2r_render::world_host::item_fx::use_engine_item_fx();
+            if !enabled {
+                warnings.push("--vfx requested but D2R_CLIENT_ITEM_FX=0 disabled hostless engine item/actor FX".into());
+            }
+        }
 
         let world_root = std::env::var_os("D2R_CLIENT_WORLD_ROOT")
             .map(PathBuf::from)
@@ -1143,6 +1257,39 @@ mod imp {
             host.frame(&mut present)?;
         }
 
+        let mut vfx_bind_wait_s = 0.0f64;
+        let mut vfx_ready_after_wait = false;
+        let mut vfx_initial_snap: Option<Value> = None;
+        let mut vfx_living_snap: Option<Value> = None;
+        let mut vfx_corpse_snap: Option<Value> = None;
+        let mut vfx_corpse_drop_verified: Option<bool> = None;
+        if a.vfx {
+            let (ready, wait_s) = wait_vfx_ready(&mut host, &mut present, 20.0)?;
+            vfx_bind_wait_s = wait_s;
+            vfx_ready_after_wait = ready;
+            if !ready {
+                warnings.push(format!("vfx did not finish binding all ambient/cast programs within {wait_s:.2}s"));
+            }
+            let init_snap = host.vfx_report();
+            log_vfx_snapshot("post-bind", &init_snap);
+            if let Some(slots) = init_snap["slots"].as_array() {
+                for s in slots {
+                    if let Some(why) = s["withheld_reason"].as_str() {
+                        warnings.push(format!(
+                            "ambient fx {} ({}) withheld: {why}",
+                            s["part_entity"].as_str().unwrap_or(""),
+                            s["program"].as_str().unwrap_or("")
+                        ));
+                    }
+                }
+            }
+            vfx_initial_snap = Some(init_snap);
+            step_vfx_duration(&mut host, &mut present, a.vfx_warmup)?;
+            let warmed_snap = host.vfx_report();
+            log_vfx_snapshot("post-warmup", &warmed_snap);
+            vfx_living_snap = Some(warmed_snap);
+        }
+
         let target_inspection = host
             .kind_inspection(&target.monstats)
             .ok_or_else(|| format!("missing Cows kind inspection for {}", target.monstats))?;
@@ -1228,41 +1375,99 @@ mod imp {
         let target_key = server_key(GENERATION, TARGET_SERVER_ID).ok_or("invalid target server key")?;
         let mut frames_report = Vec::new();
         let mut mode_token = 10u64;
+        let mut last_vfx_facing: Option<u8> = a.vfx.then_some(a.facings[0]);
+        let mut last_vfx_dead = false;
 
         for (tok, monmode, mode, dur_s, fallback) in &mode_plan {
             let samples_s = resolve_sample_times_s(*mode, *dur_s, a.times.as_deref());
             for &dir64 in &a.facings {
                 let facing = facing_of_dir64(dir64);
-                mode_token += 1;
-                let mut cmds = vec![
-                    WorldUnitCommand::Reset,
-                    WorldUnitCommand::Spawn(make_unit(
+                let build_cmds = |m_mode: u8, m_tok: u64, with_reset: bool| -> Vec<WorldUnitCommand> {
+                    let mut cmds = Vec::with_capacity(3);
+                    if with_reset {
+                        cmds.push(WorldUnitCommand::Reset);
+                    }
+                    cmds.push(WorldUnitCommand::Spawn(make_unit(
                         TARGET_SERVER_ID,
                         &target,
-                        *monmode,
+                        m_mode,
                         target_xz,
                         facing,
-                        mode_token,
-                    )),
-                ];
-                if let (Some(cmp), Some(cxz)) = (&compare, compare_xz) {
-                    cmds.push(WorldUnitCommand::Spawn(make_unit(
-                        COMPARE_SERVER_ID,
-                        cmp,
-                        *monmode,
-                        cxz,
-                        facing,
-                        mode_token,
+                        m_tok,
                     )));
+                    if let (Some(cmp), Some(cxz)) = (&compare, compare_xz) {
+                        cmds.push(WorldUnitCommand::Spawn(make_unit(
+                            COMPARE_SERVER_ID,
+                            cmp,
+                            m_mode,
+                            cxz,
+                            facing,
+                            m_tok,
+                        )));
+                    }
+                    cmds
+                };
+                if a.vfx {
+                    if *mode == UnitMode::Dead {
+                        mode_token += 1;
+                        host.feed_units(build_cmds(*monmode, mode_token, false));
+                        // Drain ambient hard_kill and any fading transient clip FX from the preceding mode.
+                        step_vfx_duration(&mut host, &mut present, 0.25)?;
+                        let mut drained_s = 0.25f32;
+                        while drained_s < 4.0 {
+                            let snap = host.vfx_report();
+                            let live_amb = snap["live_ambient_slots"].as_u64().unwrap_or(0);
+                            let live_casts = snap["active_cast_count"].as_u64().unwrap_or(0);
+                            if live_amb == 0 && live_casts == 0 {
+                                break;
+                            }
+                            step_vfx_duration(&mut host, &mut present, 0.1)?;
+                            drained_s += 0.1;
+                        }
+                        let dd_snap = host.vfx_report();
+                        log_vfx_snapshot(&format!("DD_d{dir64}"), &dd_snap);
+                        let live_amb = dd_snap["live_ambient_slots"].as_u64().unwrap_or(0);
+                        let live_casts = dd_snap["active_cast_count"].as_u64().unwrap_or(0);
+                        let clean = live_amb == 0 && live_casts == 0;
+                        vfx_corpse_drop_verified = Some(vfx_corpse_drop_verified.unwrap_or(true) && clean);
+                        if !clean {
+                            errors.push(format!(
+                                "DD_d{dir64}: corpse still had living VFX (live_ambient_slots={live_amb}, active_cast_count={live_casts})"
+                            ));
+                        }
+                        vfx_corpse_snap = Some(dd_snap);
+                        last_vfx_dead = true;
+                        last_vfx_facing = Some(dir64);
+                    } else {
+                        let need_rewarm = last_vfx_dead || last_vfx_facing != Some(dir64);
+                        if need_rewarm {
+                            mode_token += 1;
+                            host.feed_units(build_cmds(1, mode_token, false));
+                            if last_vfx_dead {
+                                let _ = wait_vfx_ready(&mut host, &mut present, 20.0)?;
+                            }
+                            step_vfx_duration(&mut host, &mut present, a.vfx_warmup)?;
+                            last_vfx_dead = false;
+                            last_vfx_facing = Some(dir64);
+                        }
+                        mode_token += 1;
+                        host.feed_units(build_cmds(*monmode, mode_token, false));
+                    }
+                } else {
+                    mode_token += 1;
+                    host.feed_units(build_cmds(*monmode, mode_token, true));
                 }
-                host.feed_units(cmds);
                 let mut cur_t = 0.0f32;
                 for &sample_s in &samples_s {
                     let frame_t0 = Instant::now();
                     let delta = (sample_s - cur_t).max(0.0);
                     if delta > 1e-6 {
-                        host.set_fixed_dt(Some(delta));
-                        host.frame(&mut present)?;
+                        if a.vfx {
+                            step_vfx_duration(&mut host, &mut present, delta)?;
+                        } else {
+                            host.set_fixed_dt(Some(delta));
+                            host.frame(&mut present)?;
+                        }
                         cur_t = sample_s;
                     }
                     // Freeze unit clock at exact target instant so shadows and post-processing settle cleanly.
@@ -1283,6 +1488,19 @@ mod imp {
                     let target_bbox = bounds.iter().find(|(k, _)| *k == target_key).map(|(_, b)| *b);
                     let frame_stats = luma_stats(w, h, &rgb, None);
                     let bbox_stats = target_bbox.map(|b| luma_stats(w, h, &rgb, Some(bbox_to_rect(b, [w, h]))));
+                    let frame_vfx = a.vfx.then(|| host.vfx_report());
+                    if let Some(fv) = &frame_vfx
+                        && *mode != UnitMode::Dead
+                    {
+                        let live_now = fv["live_ambient_slots"].as_u64().unwrap_or(0);
+                        let best_live = vfx_living_snap
+                            .as_ref()
+                            .and_then(|s| s["live_ambient_slots"].as_u64())
+                            .unwrap_or(0);
+                        if live_now >= best_live {
+                            vfx_living_snap = Some(fv.clone());
+                        }
+                    }
                     let mut frame_errors = Vec::new();
                     if stage.drawn < expected_units {
                         frame_errors.push(format!("expected >= {expected_units} drawn units, got {}", stage.drawn));
@@ -1333,6 +1551,12 @@ mod imp {
                             "stddev": s.stddev,
                             "nonzero_ratio": s.nonzero_ratio,
                         })),
+                        "vfx": frame_vfx.map(|fv| json!({
+                            "live_ambient_slots": fv["live_ambient_slots"],
+                            "posed_ambient_slots": fv["posed_ambient_slots"],
+                            "active_cast_count": fv["active_cast_count"],
+                            "last_particle_draws": fv["last_particle_draws"],
+                        })),
                         "errors": frame_errors,
                     }));
                 }
@@ -1366,8 +1590,20 @@ mod imp {
                 "compare_xz": compare_xz,
                 "modes": a.modes,
                 "facings_dir64": a.facings,
+                "vfx": a.vfx,
+                "vfx_warmup_s": a.vfx_warmup,
                 "overlays_mounted": mounted_summary,
             },
+            "ambient_fx": json!({
+                "enabled": a.vfx,
+                "warmup_s": a.vfx_warmup,
+                "bind_wait_s": vfx_bind_wait_s,
+                "ready_after_wait": vfx_ready_after_wait,
+                "corpse_drop_verified": vfx_corpse_drop_verified,
+                "initial": vfx_initial_snap,
+                "living": vfx_living_snap,
+                "corpse_dd": vfx_corpse_snap,
+            }),
             "target": {
                 "query": target.query,
                 "monstats": target.monstats,
@@ -1505,6 +1741,40 @@ mod imp {
             assert_eq!(args.overlays.len(), 2);
             assert_eq!(args.overlays[0].prefix, None);
             assert_eq!(args.overlays[1].prefix.as_deref(), Some("data"));
+            assert!(!args.vfx);
+            assert!((args.vfx_warmup - 1.5).abs() < 1e-6);
+        }
+
+        #[test]
+        fn parses_vfx_flags_and_validates_warmup() {
+            let args = parse_args_from(
+                ["--monster", "firewizard1", "--vfx", "--vfx-warmup", "2.25"]
+                    .into_iter()
+                    .map(String::from),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(args.vfx);
+            assert!((args.vfx_warmup - 2.25).abs() < 1e-6);
+
+            let zero = parse_args_from(
+                ["--monster", "firewizard1", "--vfx", "--vfx-warmup", "0"]
+                    .into_iter()
+                    .map(String::from),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(zero.vfx);
+            assert_eq!(zero.vfx_warmup, 0.0);
+
+            assert!(parse_args_from(
+                ["--monster", "firewizard1", "--vfx-warmup", "-0.5"].into_iter().map(String::from)
+            )
+            .is_err());
+            assert!(parse_args_from(
+                ["--monster", "firewizard1", "--vfx-warmup", "NaN"].into_iter().map(String::from)
+            )
+            .is_err());
         }
     }
 }

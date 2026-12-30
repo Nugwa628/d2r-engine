@@ -477,11 +477,16 @@ fn extend_catalogue_actor_ambient_direct(cat: &mut crate::map_particles::Catalog
     );
 }
 
-/// Programs of data-derived effects whose late bind was started in this world (bound or refused, not retried in it).
-static ACTOR_AMBIENT_LATE: Mutex<(u64, std::collections::BTreeSet<String>)> = Mutex::new((0, std::collections::BTreeSet::new()));
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AmbientBindState {
+    Pending,
+    Bound(usize),
+    Withheld(String),
+}
 
-/// Bind a data-derived ambient program that is not in the catalogue yet on a worker; the streamer absorbs it
-/// (`absorb_lazy_catalogue`) on a later frame, so the unit's effect starts then.
+static ACTOR_AMBIENT_LATE: Mutex<(u64, std::collections::BTreeMap<String, AmbientBindState>)> =
+    Mutex::new((0, std::collections::BTreeMap::new()));
+
 fn bind_actor_ambient_late(spec_row: &'static crate::map_cows::ActorAmbientFxSpec, root: &std::path::Path) {
     let key = spec_row.program.to_ascii_lowercase();
     let world = crate::map_particles::cast::world();
@@ -490,21 +495,31 @@ fn bind_actor_ambient_late(spec_row: &'static crate::map_cows::ActorAmbientFxSpe
         if late.0 != world {
             *late = (world, Default::default());
         }
-        if !late.1.insert(key) {
+        if late.1.contains_key(&key) {
             return;
         }
+        late.1.insert(key.clone(), AmbientBindState::Pending);
     }
     let legacy = root.join(".local/extracted");
     std::thread::spawn(move || {
         let bound = crate::prepared::packaging::direct::DirectSession::shared(&legacy)
             .map_err(|e| e.0)
             .and_then(|session| bind_ambient_direct(&session, spec_row).map_err(|e| e.0));
-        match bound {
+        let outcome = match bound {
             Ok(effect) => {
-                println!("906 monster actor ambient fx {} bound on first use ({} template records)", spec_row.key, effect.records.len());
+                let records = effect.records.len();
+                println!("906 monster actor ambient fx {} bound on first use ({records} template records)", spec_row.key);
                 crate::map_particles::cast::enqueue_lazy_effect_of(world, spec_row.program.to_string(), effect);
+                AmbientBindState::Bound(records)
             }
-            Err(e) => println!("906 monster actor ambient fx {} WITHHELD (direct: {e})", spec_row.key),
+            Err(e) => {
+                println!("906 monster actor ambient fx {} WITHHELD (direct: {e})", spec_row.key);
+                AmbientBindState::Withheld(e)
+            }
+        };
+        let mut late = ACTOR_AMBIENT_LATE.lock().unwrap_or_else(|e| e.into_inner());
+        if late.0 == world {
+            late.1.insert(key, outcome);
         }
     });
 }
@@ -558,6 +573,71 @@ pub fn extend_catalogue_actor_ambient(cat: &mut crate::map_particles::Catalogue,
 static ACTOR_AMBIENT_FX_LIVE: Mutex<Vec<((u64, String), u64)>> = Mutex::new(Vec::new());
 static ACTOR_AMBIENT_FX_COUNTS: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
 
+#[derive(Clone, Debug)]
+pub struct ActorAmbientFxSlotSnapshot {
+    pub unit: u64,
+    pub slot_key: String,
+    pub part_entity: String,
+    pub target_bone: Option<String>,
+    pub program: String,
+    pub object_context: bool,
+    pub world_pos: [f32; 3],
+    pub serial: Option<u64>,
+    pub late_bind: Option<AmbientBindState>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActorAmbientFxSnapshot {
+    pub on: bool,
+    pub engine_host: bool,
+    pub started: u64,
+    pub hard_kills: u64,
+    pub start_retries: u64,
+    pub pending_binds: usize,
+    pub slots: Vec<ActorAmbientFxSlotSnapshot>,
+}
+
+pub fn actor_ambient_fx_snapshot() -> ActorAmbientFxSnapshot {
+    let poses = crate::map_cows::actor_ambient_fx_poses();
+    let live = ACTOR_AMBIENT_FX_LIVE.lock().map(|l| l.clone()).unwrap_or_default();
+    let counts = ACTOR_AMBIENT_FX_COUNTS.lock().map(|c| *c).unwrap_or_default();
+    let world = crate::map_particles::cast::world();
+    let late_map = ACTOR_AMBIENT_LATE
+        .lock()
+        .ok()
+        .filter(|g| g.0 == world)
+        .map(|g| g.1.clone())
+        .unwrap_or_default();
+    let pending_binds = late_map.values().filter(|s| matches!(s, AmbientBindState::Pending)).count();
+    let slots = poses
+        .into_iter()
+        .map(|((unit, slot_key), pose)| {
+            let serial = live.iter().find(|((u, k), _)| *u == unit && *k == slot_key).map(|(_, s)| *s);
+            let late_bind = late_map.get(&pose.program.to_ascii_lowercase()).cloned();
+            ActorAmbientFxSlotSnapshot {
+                unit,
+                slot_key,
+                part_entity: pose.part_entity,
+                target_bone: pose.target_bone,
+                program: pose.program,
+                object_context: pose.object_context,
+                world_pos: [pose.world[12], pose.world[13], pose.world[14]],
+                serial,
+                late_bind,
+            }
+        })
+        .collect();
+    ActorAmbientFxSnapshot {
+        on: crate::map_cows::actor_ambient_fx_on(),
+        engine_host: engine_item_fx_on(),
+        started: counts.0,
+        hard_kills: counts.1,
+        start_retries: counts.2,
+        pending_binds,
+        slots,
+    }
+}
+
 pub fn actor_ambient_fx_frame(s: &mut crate::map_particles::ParticleStreamer, root: &std::path::Path) {
     use crate::map_cows as mc;
     if !mc::actor_ambient_fx_on() {
@@ -568,9 +648,9 @@ pub fn actor_ambient_fx_frame(s: &mut crate::map_particles::ParticleStreamer, ro
     let poses = mc::actor_ambient_fx_poses();
     let Ok(mut live) = ACTOR_AMBIENT_FX_LIVE.lock() else { return };
     let mut counts = ACTOR_AMBIENT_FX_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
-    live.retain(|((unit, program), serial)| {
+    live.retain(|((unit, slot_key), serial)| {
         let in_streamer = s.casts.iter().any(|f| f.serial() == *serial);
-        let still_posed = exists(*unit) && in_streamer && poses.iter().any(|((u, p), _)| *u == *unit && p == program);
+        let still_posed = exists(*unit) && in_streamer && poses.iter().any(|((u, k), _)| *u == *unit && k == slot_key);
         if still_posed {
             return true;
         }
@@ -580,12 +660,14 @@ pub fn actor_ambient_fx_frame(s: &mut crate::map_particles::ParticleStreamer, ro
         }
         false
     });
-    for ((unit, program), pose) in poses {
-        if live.iter().any(|(k, _)| k.0 == unit && k.1 == program) {
+    for ((unit, slot_key), pose) in poses {
+        if live.iter().any(|(k, _)| k.0 == unit && k.1 == slot_key) {
             continue;
         }
-        let Some(eff) = s.catalogue.effects.get(&program) else {
-            if let Some(spec_row) = mc::ambient_fx::registered_for_program(&program) {
+        let Some(eff) = s.catalogue.effects.get(&pose.program) else {
+            if let Some(spec_row) = mc::ambient_fx::registered_for_key(&slot_key)
+                .or_else(|| mc::ambient_fx::registered_for_program(&pose.program))
+            {
                 bind_actor_ambient_late(spec_row, root);
             }
             continue;
@@ -603,10 +685,10 @@ pub fn actor_ambient_fx_frame(s: &mut crate::map_particles::ParticleStreamer, ro
             }
             None => Vec::new(),
         };
-        let motion = Arc::new(mc::ActorAmbientFxFollow::new(unit, &program, &pose, mesh_records));
+        let motion = Arc::new(mc::ActorAmbientFxFollow::new(unit, &slot_key, &pose, mesh_records));
         let u = crate::map_particles::castapi::EffectUnit {
             missile: None,
-            program: program.clone(),
+            program: pose.program.clone(),
             anchor: motion.anchor,
             delay_s: 0.0,
             life_s: f32::MAX,
@@ -617,7 +699,7 @@ pub fn actor_ambient_fx_frame(s: &mut crate::map_particles::ParticleStreamer, ro
             running_for_life: false,
             hide_at_end: false,
             light: true,
-            label: format!("Actor ambient fx ({program}, unit {unit})"),
+            label: format!("Actor ambient fx ({} / {}, unit {unit})", pose.part_entity, pose.program),
             host_ints: Vec::new(),
             seed: None,
             policies: vec!["actorfx: SOURCE entity ObjectEffectDefinitionComponent / VfxDefinitionComponent; D2R_ACTOR_AMBIENT_FX=0 off".into()],
@@ -625,20 +707,22 @@ pub fn actor_ambient_fx_frame(s: &mut crate::map_particles::ParticleStreamer, ro
         };
         match crate::map_particles::cast::CastFx::equipment_fx(root, &s.catalogue, u) {
             Ok(fx) => {
-                if counts.0 < 8 {
+                if counts.0 < 24 {
                     println!(
-                        "906 monster actor ambient fx started: unit {unit} {} at {:?}",
-                        program.rsplit('/').next().unwrap_or(&program),
+                        "906 monster actor ambient fx started: unit {unit} {} ({}) bone={:?} at {:?}",
+                        pose.part_entity,
+                        pose.program.rsplit('/').next().unwrap_or(&pose.program),
+                        pose.target_bone,
                         [pose.world[12], pose.world[13], pose.world[14]]
                     );
                 }
                 counts.0 += 1;
-                live.push(((unit, program), fx.serial()));
+                live.push(((unit, slot_key), fx.serial()));
                 s.casts.push(fx);
             }
             Err(e) => {
-                if counts.2 < 4 {
-                    println!("906 monster actor ambient fx {program} not started yet ({e}); retried each frame");
+                if counts.2 < 8 {
+                    println!("906 monster actor ambient fx {} ({}) not started yet ({e}); retried each frame", pose.part_entity, pose.program);
                 }
                 counts.2 += 1;
             }
