@@ -1538,11 +1538,19 @@ mod imp {
                         && *mode != UnitMode::Dead
                     {
                         let live_now = fv["live_ambient_slots"].as_u64().unwrap_or(0);
+                        let casts_now = fv["active_cast_count"].as_u64().unwrap_or(0);
+                        if live_now > 0 || casts_now > 0 {
+                            vfx_saw_live_before_corpse = true;
+                        }
                         let best_live = vfx_living_snap
                             .as_ref()
                             .and_then(|s| s["live_ambient_slots"].as_u64())
                             .unwrap_or(0);
-                        if live_now >= best_live {
+                        let best_casts = vfx_living_snap
+                            .as_ref()
+                            .and_then(|s| s["active_cast_count"].as_u64())
+                            .unwrap_or(0);
+                        if (live_now, casts_now) >= (best_live, best_casts) {
                             vfx_living_snap = Some(fv.clone());
                         }
                     }
