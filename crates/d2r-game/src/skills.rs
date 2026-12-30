@@ -462,7 +462,7 @@ impl Catalogue {
 
     /// English name of `s` (via skilldesc `str name`), else its internal name.
     pub fn display_name(&self, s: &SkillRow) -> String {
-        self.desc.get(&s.skilldesc).and_then(|(_, k)| self.names.get(k)).filter(|_| !s.charclass.is_empty()).cloned().unwrap_or_else(|| s.name.clone())
+        self.desc.get(&s.skilldesc).and_then(|(_, k)| self.names.get(k)).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| s.name.clone())
     }
 }
 
@@ -775,8 +775,12 @@ mod tests {
         diablo\t243\tDiabLight\tDiabFire\tDiabWall\tPrimeFirewall\t\t\t\t\n";
 
     fn cat() -> Catalogue {
+        cat_named(&[("skillname47", "Fire Ball")])
+    }
+
+    fn cat_named(names: &[(&str, &str)]) -> Catalogue {
         let sheets = jsonc(PROFILE).unwrap()["SkillIconFilenames"].as_array().unwrap().iter().map(|v| layout_sprite_path(v.as_str().unwrap())).collect();
-        let names = [("skillname47".to_string(), "Fire Ball".to_string())].into_iter().collect();
+        let names = names.iter().map(|&(k, v)| (k.to_string(), v.to_string())).collect();
         Catalogue::from_tables(&Tsv::parse(SKILLS.as_bytes()), &Tsv::parse(DESC.as_bytes()), &Tsv::parse(CLASSES.as_bytes()), sheets, names).unwrap()
     }
 
@@ -793,6 +797,20 @@ mod tests {
         let i = c.source_icon(c.by_id(47).unwrap()).unwrap();
         assert_eq!((i.sheet.as_str(), i.frame, i.source), ("data/hd/global/ui/spells/sorceress/soskillicon.sprite", 22, IconSource::Source));
         assert_eq!(c.display_name(c.by_id(47).unwrap()), "Fire Ball");
+    }
+
+    #[test]
+    fn classless_skill_uses_its_localized_name() {
+        let c = cat_named(&[("skillname225", "Firestorm")]);
+        assert_eq!(c.display_name(c.by_id(197).unwrap()), "Firestorm");
+    }
+
+    #[test]
+    fn display_name_falls_back_to_internal_name() {
+        let c = cat_named(&[("skillname225", "")]);
+        for (id, internal) in [(193, "DiabLight"), (421, "Tainted Fire Bolt"), (197, "DiabWall")] {
+            assert_eq!(c.display_name(c.by_id(id).unwrap()), internal);
+        }
     }
 
     #[test]

@@ -10,7 +10,8 @@
 //!   first step; a changed row takes only states of its own plrmode) when it has one, else the generic state of
 //!   that plrmode, of `seqtrans` for a sequence (`locomotion::family_clip`), in both cases the binding of the
 //!   weapon family (`animationBindings[<family>]`). SOURCE: the installed state machines. A state without a binding
-//!   of the family plays its `hth` binding (HYPOTHESIS, noted per look; the original fallback is UNRESOLVED).
+//!   of the family plays its `hth` binding (HYPOTHESIS, noted per look; the original fallback is UNRESOLVED). A
+//!   plrmode with no binding at all plays the clip of [`fallback_modes`] (HYPOTHESIS).
 //! - **Helm** ([`helm`]): the helm unit (items.json asset of the item's gfx code) is attached in composit slot 0 at
 //!   the hero's head socket ([`HEAD_SOCKET`]) with the item's `OverrideAttachmentTransformComponent` row of the
 //!   class, else the hero's `DefaultAttachmentTransformComponent` slot 0 (the hand slots' order, `attachment`).
@@ -157,6 +158,16 @@ pub const HEAD_SOCKETS: [&str; 2] = ["helmet", "head_attach"];
 /// The generic plrmode codes a look prepares besides locomotion (attacks, casts, skills, throw, kick).
 pub const ACTION_MODES: [&str; 9] = ["A1", "A2", "SC", "S1", "S2", "S3", "S4", "TH", "KK"];
 
+/// The plrmodes played instead of `mode`, in order, when a class has no state or record for it (HYPOTHESIS).
+pub(crate) fn fallback_modes(mode: &str, use_attack_rate: bool) -> &'static [&'static str] {
+    match mode {
+        "A2" => &["A1", "SC"],
+        "S1" | "S2" | "S3" | "S4" | "TH" | "KK" if use_attack_rate => &["A1", "SC"],
+        "S1" | "S2" | "S3" | "S4" | "TH" | "KK" => &["SC", "A1"],
+        _ => &[],
+    }
+}
+
 /// The right-hand weapon and the shield of a worn list for the Sorceress avatar (`Held`): the first weapon in
 /// `rarm`, else in `larm`; the first shield in either arm. Codes the install does not know are left out.
 pub fn hands(items: &Items, worn: &[(String, String)]) -> (Option<String>, Option<String>) {
@@ -181,14 +192,17 @@ pub struct SkillModes {
     pub mode_of: std::sync::Arc<BTreeMap<u32, String>>,
     /// Passive rows: a state that names one is no action.
     pub passive: BTreeSet<u32>,
-    /// The generic mode of every active sequence (`anim` SQ): its `seqtrans` action mode, else SC.
+    /// The generic mode of every active sequence (`anim` SQ): its `seqtrans` action mode, else A1 with `UseAttackRate`, else SC.
     pub sequence_mode: std::sync::Arc<BTreeMap<u32, String>>,
+    /// Rows with `UseAttackRate` = 1.
+    pub use_attack_rate: std::sync::Arc<BTreeSet<u32>>,
 }
 
 impl SkillModes {
     pub fn from_rows(rows: &[BTreeMap<String, String>]) -> Self {
         let mut out = Self::default();
         let (mut mode_of, mut sequence_mode) = (BTreeMap::new(), BTreeMap::new());
+        let mut use_attack_rate = BTreeSet::new();
         for r in rows {
             let get = |k: &str| r.get(k).map_or("", |v| v.trim());
             let (Ok(id), mode) = (get("*Id").parse::<u32>(), get("anim")) else { continue };
@@ -200,9 +214,14 @@ impl SkillModes {
                 out.passive.insert(id);
                 continue;
             }
+            let attack_rate = get("UseAttackRate") == "1";
+            if attack_rate {
+                use_attack_rate.insert(id);
+            }
             if mode == "SQ" {
                 let trans = get("seqtrans");
-                sequence_mode.insert(id, if ACTION_MODES.contains(&trans) { trans } else { "SC" }.to_string());
+                let next = if ACTION_MODES.contains(&trans) { trans } else if attack_rate { "A1" } else { "SC" };
+                sequence_mode.insert(id, next.to_string());
             }
             if !get("charclass").is_empty() {
                 out.by_class.entry(get("charclass").to_string()).or_default().push(SkillMode { id, mode: mode.to_string() });
@@ -210,6 +229,7 @@ impl SkillModes {
         }
         out.mode_of = std::sync::Arc::new(mode_of);
         out.sequence_mode = std::sync::Arc::new(sequence_mode);
+        out.use_attack_rate = std::sync::Arc::new(use_attack_rate);
         out
     }
 }
@@ -299,6 +319,10 @@ pub struct Actions {
     pub mode_of: std::sync::Arc<BTreeMap<u32, String>>,
     /// [`SkillModes::sequence_mode`].
     pub sequence_mode: std::sync::Arc<BTreeMap<u32, String>>,
+    /// [`SkillModes::use_attack_rate`].
+    pub use_attack_rate: std::sync::Arc<BTreeSet<u32>>,
+    /// [`SkillModes::passive`].
+    pub passive: std::sync::Arc<BTreeSet<u32>>,
     /// The installed steps (stepIndex order, each (state label, clip)) of a skill whose own states have
     /// more than one step (Barbarian Leap 132: windup, air, land; Leap Attack 143: windup, air, land, land without
     /// a target).
@@ -327,9 +351,18 @@ impl Actions {
         dropped
     }
 
-    /// The (state label, clip) of skill `id`: its own entry, else the generic entry of its skills.txt mode (a sequence: `seqtrans`).
+    /// The (state label, clip) of skill `id`: its own entry, else the generic entry of its skills.txt mode (a sequence:
+    /// `seqtrans`) or of that mode's [`fallback_modes`]; a passive row has no generic entry.
     pub fn for_skill(&self, id: u32) -> Option<&(String, String)> {
-        self.skills.get(&id).or_else(|| self.modes.get(self.sequence_mode.get(&id).or_else(|| self.mode_of.get(&id))?))
+        if let Some(own) = self.skills.get(&id) {
+            return Some(own);
+        }
+        if self.passive.contains(&id) {
+            return None;
+        }
+        let mode = self.sequence_mode.get(&id).or_else(|| self.mode_of.get(&id))?;
+        let fallbacks = fallback_modes(mode, self.use_attack_rate.contains(&id));
+        std::iter::once(mode.as_str()).chain(fallbacks.iter().copied()).find_map(|m| self.modes.get(m))
     }
 }
 
@@ -339,7 +372,13 @@ pub fn actions(states: &Value, plrmode: &[BTreeMap<String, String>], skills: &Sk
 }
 
 fn actions_of(states: &Value, plrmode: &[BTreeMap<String, String>], skills: &SkillModes, class_code: &str, family: &str, retail: &dyn Fn(u32) -> bool) -> Actions {
-    let mut out = Actions { mode_of: skills.mode_of.clone(), sequence_mode: skills.sequence_mode.clone(), ..Default::default() };
+    let mut out = Actions {
+        mode_of: skills.mode_of.clone(),
+        sequence_mode: skills.sequence_mode.clone(),
+        use_attack_rate: skills.use_attack_rate.clone(),
+        passive: std::sync::Arc::new(skills.passive.clone()),
+        ..Default::default()
+    };
     for m in ACTION_MODES {
         match mode_action(states, plrmode, m, family) {
             Ok((label, clip, fallback)) => {
@@ -361,9 +400,18 @@ fn actions_of(states: &Value, plrmode: &[BTreeMap<String, String>], skills: &Ski
         let Some(mode) = skills.mode_of.get(&id).filter(|_| seen.insert(id)) else { continue };
         let retail = retail(id);
         // A sequence whose own state is not usable plays its `seqtrans` mode.
-        let (mut played, mut resolved) = (mode, skill_action_of(states, plrmode, id, retail, mode, family));
+        let (mut played, mut resolved) = (mode.as_str(), skill_action_of(states, plrmode, id, retail, mode, family));
         if let (Err(_), Some(next)) = (&resolved, skills.sequence_mode.get(&id)) {
-            (played, resolved) = (next, generic_action(states, plrmode, retail, next, family));
+            (played, resolved) = (next.as_str(), generic_action(states, plrmode, retail, next, family));
+        }
+        if resolved.is_err() {
+            let hit = fallback_modes(played, skills.use_attack_rate.contains(&id))
+                .iter()
+                .find_map(|&m| generic_action(states, plrmode, retail, m, family).ok().map(|a| (m, a)));
+            if let Some((next, action)) = hit {
+                out.notes.push(format!("skill {id}: no {played} state, plays {next} (HYPOTHESIS)"));
+                (played, resolved) = (next, Ok(action));
+            }
         }
         match resolved {
             Ok((label, clip, fallback)) => {

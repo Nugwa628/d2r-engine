@@ -158,8 +158,8 @@ fn registry() -> Option<Arc<Registry>> {
     REGISTRY.lock().ok().and_then(|r| r.clone())
 }
 
-/// The single clip bound to `class` in state `mode` (`name` or `_name`) of a state machine; a name shared
-/// by several states selects the generic one (skillIndex < 0). None = no single binding (UNRESOLVED).
+/// The first clip bound to `class` in state `mode` (`name` or `_name`) of a state machine; a name shared
+/// by several states selects the generic one (skillIndex < 0). None = no binding (UNRESOLVED).
 pub fn clip_in(states: &Value, class: WeaponClass, mode: &str) -> Option<String> {
     let list = states["states"].as_array()?;
     let hits: Vec<&Value> = list.iter().filter(|s| s["name"] == mode || s["_name"] == mode).collect();
@@ -173,7 +173,7 @@ pub fn clip_in(states: &Value, class: WeaponClass, mode: &str) -> Option<String>
             }
         }
     };
-    s["animationBindings"][class.token()].as_array().filter(|c| c.len() == 1).and_then(|c| c[0].as_str()).map(String::from)
+    s["animationBindings"][class.token()].as_array().filter(|c| !c.is_empty()).and_then(|c| c[0].as_str()).filter(|c| !c.is_empty()).map(String::from)
 }
 
 /// The seam (runcast and every clip user): the body clip of state `mode` ("Neutral", "Walk", "Run",
@@ -192,7 +192,7 @@ pub fn view_as_hth(states: &Value, class: WeaponClass) -> Value {
             let b = s["animationBindings"][class.token()].clone();
             if let Some(m) = s["animationBindings"].as_object_mut() {
                 m.clear();
-                if b.as_array().is_some_and(|c| c.len() == 1) {
+                if b.as_array().is_some_and(|c| !c.is_empty()) {
                     m.insert("hth".into(), b);
                 }
             }
@@ -242,11 +242,13 @@ pub fn preload_clips(source: &mut dyn AssetSource, states: &Value, timelines: &V
     loaded
 }
 
-/// Clips of one class: Neutral, Run, Hit, every active Sorceress skill clip and its
+/// Clips of one class: Neutral, Run, Hit, the action modes, every active Sorceress skill clip and its
 /// sequence steps.
 fn class_clips(states: &Value, timelines: &Value, sor: &[BTreeMap<String, String>], class: WeaponClass) -> Vec<String> {
     let view = view_as_hth(states, class);
-    let mut out: Vec<String> = ["State_Neutral", "State_Run", "State_Hit"].iter().filter_map(|m| clip_in(states, class, m)).collect();
+    // The action modes too: a skill of another class plays its mode's generic state.
+    let generic = ["State_Neutral", "State_Run", "State_Hit", "State_Cast", "State_Attack1", "State_Attack2", "State_Throw", "State_Kick", "State_Skill1", "State_Skill2", "State_Skill3", "State_Skill4"];
+    let mut out: Vec<String> = generic.iter().filter_map(|m| clip_in(states, class, m)).collect();
     for r in sor {
         if r.get("passive").is_some_and(|v| v.trim() == "1") {
             continue;
@@ -1907,12 +1909,14 @@ mod tests {
     fn view_moves_class_bindings_into_hth() {
         let sm = serde_json::json!({"states": [
             {"name": "State_Cast", "_name": "Cast", "skillIndex": -1, "animationBindings": {"hth": ["hth_cast"], "stf": ["stf_cast"]}},
+            {"name": "State_Attack1", "_name": "Attack1", "skillIndex": -1, "animationBindings": {"1hs": ["1hs_attack1", "1hs_attack1_v2"]}},
             {"name": "AnimationState001", "_name": "SKILL_X", "skillIndex": 230, "animationBindings": {"hth": ["hth_cast"], "1hs": ["1hs_cast"]}}]});
         let v = view_as_hth(&sm, WeaponClass::Stf);
         assert_eq!(v["states"][0]["animationBindings"], serde_json::json!({"hth": ["stf_cast"]}));
-        assert_eq!(v["states"][1]["animationBindings"], serde_json::json!({}), "no stf binding: no hth entry (never the hth clip)");
+        assert_eq!(v["states"][2]["animationBindings"], serde_json::json!({}), "no stf binding: no hth entry (never the hth clip)");
         assert_eq!(clip_in(&sm, WeaponClass::Stf, "Cast").as_deref(), Some("stf_cast"));
         assert_eq!(clip_in(&sm, WeaponClass::Stf, "State_Cast").as_deref(), Some("stf_cast"));
+        assert_eq!(clip_in(&sm, WeaponClass::OneHs, "State_Attack1").as_deref(), Some("1hs_attack1"));
         assert_eq!(clip_in(&sm, WeaponClass::Bow, "Cast"), None);
         assert_eq!(set_index("short_staff"), Some(6));
         assert_eq!(set_index("2"), Some(2));

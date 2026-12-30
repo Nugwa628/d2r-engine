@@ -41,6 +41,26 @@ pub fn local_on() -> bool {
     std::env::var("D2R_LOCAL_CASTS").map_or(true, |v| v.trim() != "0")
 }
 
+/// State 151 HOLDS draws the installed game's Cyclone Armor; a repurposed id keeps its cast effects.
+fn is_retail_cyclone_armor(skill: u32) -> bool {
+    cyclone_armor_of(skill, d2r_assets::skill_identity::retail(skill))
+}
+
+fn cyclone_armor_of(skill: u32, retail: bool) -> bool {
+    retail && skill == crate::map_particles::castapi::druid::CYCLONE_ARMOR
+}
+
+/// What is left of a local cast after the dispatch.
+#[derive(Debug, PartialEq)]
+enum LocalStep<'a> {
+    /// The generic presenter handled it; the line to print.
+    Done(Option<String>),
+    /// The retail attach path is due on the drawn clip.
+    Attach(&'a str),
+    /// The retail attach path needs a playing clip and there is none.
+    NoClip,
+}
+
 /// What [`dispatch`] did with a cast.
 #[derive(Debug, PartialEq)]
 pub enum Handled {
@@ -463,7 +483,7 @@ impl OtherCasts {
             let serial = serial.filter(|_| {
                 (is_ring || is_landing || !confirmed_state)
                     && !crate::classfx::barbarian_warcries::other_state_cast(skill) // State 174 draws it
-                    && skill != crate::map_particles::castapi::druid::CYCLONE_ARMOR // State 151 HOLDS draws Cyclone Armor
+                    && !is_retail_cyclone_armor(skill)
             });
             let anchor = serial.and_then(|_| others.cast_anchor(p.id));
             let play = anchor.as_ref().and_then(|a| a.cast.clone()).filter(|k| Some(k.serial) == serial && k.skill == skill);
@@ -548,8 +568,19 @@ impl OtherCasts {
             Some((actor, a.world, actor.action().map(str::to_string), a.cast.map(|k| k.t)))
         });
     }
+    /// The generic half of a local cast (overlay and beam) needs no clip.
+    fn local_step<'a>(&mut self, id: u32, skill: u32, level: u32, release_s: f32, handled: Handled, clip: Option<&'a str>) -> LocalStep<'a> {
+        let Some(line) = handled.done() else {
+            return clip.filter(|c| !c.is_empty()).map_or(LocalStep::NoClip, LocalStep::Attach);
+        };
+        self.local = Some(id);
+        self.cast_overlay(StagedOverlayOwner::Local(id), skill);
+        self.begin_beam(skill, level, release_s);
+        LocalStep::Done(line.map(|line| format!("local hero {id}: {line}")))
+    }
+
     /// A sent cast of the local hero `id` drawn by the other player path, right after `Others::action`
-    /// started its clip: the caster overlay now, the missiles at the clip's release time (wall clock from the clip
+    /// (`clip_started`: it plays this cast's clip): the caster overlay now, the missiles at the clip's release time (wall clock from the clip
     /// start; the release closure of [`Self::frame`] serves it like an other player's). `target_xz` is plan HD, `y` its
     /// floor height (None: the hero's height). One line; None when off or the unit is not drawn.
     pub fn local(
@@ -560,10 +591,9 @@ impl OtherCasts {
         target_xz: [f32; 2],
         y: Option<f32>,
         release_delay_s: f32,
+        clip_started: bool,
     ) -> Option<String> {
-        if !local_on() || crate::classfx::barbarian_warcries::confirmed_cast(skill)
-            || skill == crate::map_particles::castapi::druid::CYCLONE_ARMOR
-        {
+        if !local_on() || crate::classfx::barbarian_warcries::confirmed_cast(skill) || is_retail_cyclone_armor(skill) {
             return None;
         }
         // Howl and Battle Cry draw their client ring through the local warcry release instead.
@@ -573,18 +603,19 @@ impl OtherCasts {
         let root = scene.args.root.clone();
         let others = scene.others.as_ref()?;
         let a = others.cast_anchor(id)?;
-        let actor = others.actor(id)?;
-        let clip = actor.action()?.to_string();
-        let t = actor.action_time().unwrap_or(0.);
+        let actor = others.actor(id);
+        let clip = actor.filter(|_| clip_started).and_then(|actor| actor.action()).map(str::to_string);
         let target = crate::unit_ray::feet(target_xz, y.unwrap_or(a.at[1]));
         crate::classfx::double_throw::set_context_caster(None);
         let level = local_cast_level(skill);
-        if let Some(line) = dispatch_at(&mut scene.p_streamer, &root, skill, level, || cast_input(a.at, target, &clip, 0., release_delay_s)).done() {
-            self.local = Some(id);
-            self.cast_overlay(StagedOverlayOwner::Local(id), skill);
-            self.begin_beam(skill, level, release_delay_s);
-            return line.map(|line| format!("local hero {id}: {line}"));
-        }
+        let handled = dispatch_at(&mut scene.p_streamer, &root, skill, level, || cast_input(a.at, target, clip.as_deref().unwrap_or(""), 0., release_delay_s));
+        let clip = match self.local_step(id, skill, level, release_delay_s, handled, clip.as_deref()) {
+            LocalStep::Done(line) => return line,
+            LocalStep::NoClip => return None,
+            LocalStep::Attach(clip) => clip,
+        };
+        let actor = actor?;
+        let t = actor.action_time().unwrap_or(0.);
         self.strikes.local(id, skill, actor.action_stamp());
         let c = PendingCast { avatar: AvatarId::Sorceress, skill, origin: a.at, target, release_delay_s };
         crate::classfx::double_throw::set_local(id); // The local hero's own thrown weapons and their TravelSound
@@ -609,9 +640,7 @@ impl OtherCasts {
         target_xz: [f32; 2],
         y: Option<f32>,
     ) -> Option<String> {
-        if !local_on() || crate::classfx::barbarian_warcries::confirmed_cast(skill)
-            || skill == crate::map_particles::castapi::druid::CYCLONE_ARMOR
-        {
+        if !local_on() || crate::classfx::barbarian_warcries::confirmed_cast(skill) || is_retail_cyclone_armor(skill) {
             return None;
         }
         let root = scene.args.root.clone();
@@ -672,6 +701,27 @@ mod tests {
             missile: missile.map(str::to_owned),
             model_missile,
         }
+    }
+
+    #[test]
+    fn only_the_retail_row_is_cyclone_armor() {
+        let id = crate::map_particles::castapi::druid::CYCLONE_ARMOR;
+        assert!(cyclone_armor_of(id, true));
+        assert!(!cyclone_armor_of(id, false), "a repurposed id keeps its cast effects");
+        assert!(!cyclone_armor_of(id + 1, true));
+    }
+
+    #[test]
+    fn a_local_cast_without_a_clip_still_presents_its_generic_effects() {
+        let mut casts = OtherCasts::default();
+        let step = casts.local_step(7, 9001, 1, 0.0, Handled::Shown(Some("drawn".into())), None);
+        assert_eq!(step, LocalStep::Done(Some("local hero 7: drawn".into())));
+        assert_eq!(casts.local, Some(7));
+        let mut casts = OtherCasts::default();
+        assert_eq!(casts.local_step(7, 9001, 1, 0.0, Handled::Retail, None), LocalStep::NoClip);
+        assert_eq!(casts.local_step(7, 9001, 1, 0.0, Handled::Retail, Some("")), LocalStep::NoClip);
+        assert_eq!(casts.local, None);
+        assert_eq!(casts.local_step(7, 9001, 1, 0.0, Handled::Retail, Some("cast")), LocalStep::Attach("cast"));
     }
 
     #[test]

@@ -135,6 +135,28 @@ pub fn cof(token: &str, mode: &str, family: &str) -> String {
     format!("{}{}{}", token.to_ascii_uppercase(), mode.to_ascii_uppercase(), family.to_ascii_uppercase())
 }
 
+/// `lookup(mode, family)`, else `hth`, else the same pair per fallback mode: (value, fallback mode, hth taken).
+fn with_fallbacks<T>(mode: &str, family: &str, fallbacks: &[&'static str], lookup: impl Fn(&str, &str) -> Result<T, String>) -> Result<(T, Option<&'static str>, bool), String> {
+    let in_family = |m: &str| match lookup(m, family) {
+        Ok(v) => Ok((v, false)),
+        Err(e) if family != "hth" => lookup(m, "hth").map(|v| (v, true)).map_err(|h| format!("{e}; {h}")),
+        Err(e) => Err(e),
+    };
+    match in_family(mode) {
+        Ok((v, hth)) => Ok((v, None, hth)),
+        Err(e) => fallbacks.iter().find_map(|&m| in_family(m).ok().map(|(v, hth)| (v, Some(m), hth))).ok_or(e),
+    }
+}
+
+/// The source-line suffix of a [`with_fallbacks`] hit.
+fn fallback_note(mode: &str, family: &str, fallback: Option<&str>, hth: bool) -> String {
+    let mut note = fallback.map_or_else(String::new, |fb| format!(" (no {mode} record, fallback {fb}, HYPOTHESIS)"));
+    if hth {
+        note += &format!(" (no {family} record, HYPOTHESIS)");
+    }
+    note
+}
+
 /// Game frames of a non-run player mode at rate 100 (module note): `ceil(frames x 256 / speed)`.
 pub fn mode_ticks(animdata: &[u8], token: &str, mode: &str, family: &str) -> Result<(u32, String), String> {
     let cof = cof(token, mode, family);
@@ -292,10 +314,10 @@ impl ModeTables {
     }
 
     /// The mode length of `skill` cast by classic class `class` with weapon family `family`: (seconds, source line).
-    /// A family without its own record takes the HTH record (HYPOTHESIS, named in the line).
+    /// A missing record takes HTH, then [`crate::equip::fallback_modes`] (HYPOTHESIS, named in the line).
     pub fn mode_s(&self, class: u8, skill: u32, family: &str) -> Result<(f32, String), String> {
         let token = self.tokens.get(usize::from(class)).ok_or(format!("class {class}: no plrtype token"))?;
-        let mut mode = self.anim.get(&skill).ok_or(format!("skill {skill}: no skills.txt anim"))?;
+        let mut mode = self.anim.get(&skill).map(String::as_str).ok_or(format!("skill {skill}: no skills.txt anim"))?;
         // A sequence has no record of its own: its timed rows, else the record of its `seqtrans` mode.
         if mode.eq_ignore_ascii_case("SQ") {
             let timed = |f: &str| self.cast_sequence_timing(token, skill, f, None).or_else(|| self.sequence_timing(class, skill, f, 100));
@@ -305,20 +327,22 @@ impl ModeTables {
             if family != "hth" && let Some(t) = timed("hth") {
                 return Ok((t.cycle_s, format!("{} (no {family} sequence, HYPOTHESIS)", t.source)));
             }
-            if let Some((trans, _)) = self.seq.get(&skill).filter(|(trans, _)| !trans.is_empty() && trans != "SQ") {
-                mode = trans;
-            }
+            mode = self.sequence_record_mode(skill);
         }
-        let (ticks, cof) = match mode_ticks(&self.animdata, token, mode, family) {
-            Ok(t) => t,
-            Err(e) if family != "hth" => {
-                let (t, c) = mode_ticks(&self.animdata, token, mode, "hth").map_err(|h| format!("{e}; {h}"))?;
-                (t, format!("{c} (no {family} record, HYPOTHESIS)"))
-            }
-            Err(e) => return Err(e),
-        };
+        let fallbacks = crate::equip::fallback_modes(mode, self.use_attack_rate.contains(&skill));
+        let ((ticks, cof), fallback, hth) = with_fallbacks(mode, family, fallbacks, |m, f| mode_ticks(&self.animdata, token, m, f))?;
         let s = ticks as f32 / CLASSIC_HZ;
-        Ok((s, format!("AnimData {cof}: {ticks} game frames at rate 100 ({s:.3} s)")))
+        let note = fallback_note(mode, family, fallback, hth);
+        Ok((s, format!("AnimData {cof}{note}: {ticks} game frames at rate 100 ({s:.3} s)")))
+    }
+
+    /// The record mode of an untimed sequence: its `seqtrans`, else A1 with `UseAttackRate`, else SC.
+    fn sequence_record_mode(&self, skill: u32) -> &str {
+        match self.seq.get(&skill) {
+            Some((trans, _)) if !trans.is_empty() && trans != "SQ" => trans,
+            _ if self.use_attack_rate.contains(&skill) => "A1",
+            _ => "SC",
+        }
     }
 
     /// Classic 25 Hz animation cycle length in game ticks for
@@ -339,14 +363,27 @@ impl ModeTables {
             return Some(if exact_end_tick { timing.cycle_ticks + 1 } else { timing.cycle_ticks });
         }
         let token = self.tokens.get(usize::from(class))?;
-        let mode = self.anim.get(&skill).map(String::as_str).unwrap_or("A1");
-        let cof = cof(token, mode, family);
-        let record = read_animdata(&self.animdata, &cof)
-            .or_else(|_| read_animdata(&self.animdata, &self::cof(token, mode, "hth")))
-            .ok()?;
-        let ias_pos = ias.unwrap_or(0).max(0) as u64;
-        let eias = (120 * ias_pos) / (120 + ias_pos);
-        let rate = (100 + eias).clamp(15, 175);
+        let mut mode = self.anim.get(&skill).map(String::as_str).unwrap_or("A1");
+        let ias_rate = {
+            let ias_pos = ias.unwrap_or(0).max(0) as u64;
+            let eias = (120 * ias_pos) / (120 + ias_pos);
+            (100 + eias).clamp(15, 175)
+        };
+        if mode.eq_ignore_ascii_case("SQ") {
+            let timed = |f: &str| self.sequence_timing(class, skill, f, ias_rate as u32);
+            if let Some(t) = timed(family).or_else(|| (family != "hth").then(|| timed("hth")).flatten()) {
+                return Some(if exact_end_tick { t.cycle_ticks + 1 } else { t.cycle_ticks });
+            }
+            mode = self.sequence_record_mode(skill);
+        }
+        let fallbacks = crate::equip::fallback_modes(mode, self.use_attack_rate.contains(&skill));
+        let (record, fallback, _) = with_fallbacks(mode, family, fallbacks, |m, f| read_animdata(&self.animdata, &cof(token, m, f))).ok()?;
+        let resolved_mode = fallback.unwrap_or(mode);
+        let rate = if resolved_mode.eq_ignore_ascii_case("SC") {
+            u64::from(cast_rate_pct(fcr.unwrap_or_default()))
+        } else {
+            ias_rate
+        };
         let step = (u64::from(record.speed) * rate / 100).clamp(1, i16::MAX as u64) as u32;
         let ticks = record.frames.checked_mul(256)?.div_ceil(step).max(1);
         Some(if exact_end_tick { ticks } else { ticks.saturating_sub(1).max(1) })
@@ -429,7 +466,7 @@ impl ModeTables {
     /// sets the step to `rate x AnimData speed / 100`; the mode ends at `UNITS_IsAtEndOfFrameCycle` (the next step
     /// reaches `frames << 8`), so the cycle is `ceil(frames x 256 / step) - 1` game frames, as for SC
     /// ([`Self::spell_timing`]). The action tick is the first AnimData event (tag 1 attack, 2 missile, 4 skill).
-    /// A family without its own `<token>A1<family>` record gives None (no HTH fallback: the clip stays unscaled).
+    /// A family without its own `<token>A1<family>` record takes HTH; without that too: None, the clip stays unscaled.
     pub fn attack_timing(&self, class: u8, skill: u32, family: &str, rate_pct: u32) -> Option<SpellTiming> {
         if !crate::skill_identity::retail(skill) || skill != ATTACK {
             return None;
@@ -448,7 +485,7 @@ impl ModeTables {
     /// melee: the classic attack cycle of skill `skill` when its skills.txt
     /// `anim` uses the attack rate (A1, A2, TH, KK: D2MOO `gaPlayerModesAnimModulators` bCanUseAttackRate), for `class`
     /// holding the COF weapon class `family` at the noted local attack rate. None: scaling off, the rate unknown, a mode
-    /// outside those four (SC casts keep FCR, SQ sequences their own rows), or no own AnimData record.
+    /// outside those four and S1..S4 with `UseAttackRate` (SC casts keep FCR, SQ their own rows), or no AnimData record.
     /// `D2R_ATTACK_SKILLS=0`: only Attack (skill 0) scales, as before.
     pub fn skill_attack_timing(&self, class: u8, skill: u32, family: &str) -> Option<SpellTiming> {
         if !attack_scale_on() || (!(crate::skill_identity::retail(skill) && skill == ATTACK) && !attack_skills_on()) {
@@ -460,21 +497,56 @@ impl ModeTables {
     /// [`Self::skill_attack_timing`] at a given attack rate percent (no switch, no noted rate).
     pub fn skill_attack_timing_at(&self, class: u8, skill: u32, family: &str, rate_pct: u32) -> Option<SpellTiming> {
         let mode = if crate::skill_identity::retail(skill) && skill == ATTACK { ATTACK_MODE } else { self.anim.get(&skill)?.trim() };
+        let use_attack_rate = self.use_attack_rate.contains(&skill);
         if mode == "SQ" {
-            return self.sequence_timing(class, skill, family, rate_pct);
+            if let Some(t) = self
+                .sequence_timing(class, skill, family, rate_pct)
+                .or_else(|| (family != "hth").then(|| self.sequence_timing(class, skill, "hth", rate_pct)).flatten())
+            {
+                return Some(t);
+            }
+            if !use_attack_rate {
+                return None;
+            }
+            let record_mode = self.sequence_record_mode(skill);
+            if !matches!(record_mode, "A1" | "A2" | "TH" | "KK" | "S1" | "S2" | "S3" | "S4") {
+                return None;
+            }
+            let fallbacks = crate::equip::fallback_modes(record_mode, true);
+            return self.record_timing(class, record_mode, fallbacks, family, rate_pct);
         }
-        self.mode_timing(class, mode, family, rate_pct)
+        let attack_mode = matches!(mode, "A1" | "A2" | "TH" | "KK")
+            || (matches!(mode, "S1" | "S2" | "S3" | "S4") && use_attack_rate);
+        if !attack_mode {
+            return None;
+        }
+        let fallbacks = crate::equip::fallback_modes(mode, use_attack_rate);
+        self.record_timing(class, mode, fallbacks, family, rate_pct)
     }
 
     pub fn mode_timing(&self, class: u8, mode: &str, family: &str, rate_pct: u32) -> Option<SpellTiming> {
         if !matches!(mode, "A1" | "A2" | "TH" | "KK") {
             return None;
         }
+        let fallbacks = crate::equip::fallback_modes(mode, true);
+        self.record_timing(class, mode, fallbacks, family, rate_pct)
+    }
+
+    /// The attack-rate law over the AnimData record of `mode`, resolved by [`with_fallbacks`].
+    /// Returns `None` when the effective resolved fallback mode is `SC` (cast-rate, not attack-rate).
+    fn record_timing(&self, class: u8, mode: &str, fallbacks: &[&'static str], family: &str, rate_pct: u32) -> Option<SpellTiming> {
         let token = self.tokens.get(usize::from(class))?;
-        let cof = cof(token, mode, family);
-        let record = read_animdata(&self.animdata, &cof).ok()?;
+        let lookup = |m: &str, f: &str| {
+            let cof = cof(token, m, f);
+            read_animdata(&self.animdata, &cof).map(|r| (r, cof))
+        };
+        let ((record, cof), fallback, hth) = with_fallbacks(mode, family, fallbacks, lookup).ok()?;
+        if fallback.unwrap_or(mode).eq_ignore_ascii_case("SC") {
+            return None;
+        }
         let event = record.events.iter().find(|&&(frame, tag)| matches!(tag, 1 | 2 | 4) && frame > 0 && frame < record.frames).map(|&(frame, _)| frame);
-        rate_timing(record.frames, event, record.speed, rate_pct, format!("AnimData {cof} {} frames speed {}", record.frames, record.speed))
+        let note = fallback_note(mode, family, fallback, hth);
+        rate_timing(record.frames, event, record.speed, rate_pct, format!("AnimData {cof}{note} {} frames speed {}", record.frames, record.speed))
     }
 
     /// melee (SQ): a sequence skill whose `seqtrans` uses the attack rate (A1, A2, TH, KK) runs its
@@ -644,7 +716,7 @@ mod tests {
         assert_eq!(s, 16.0 / 25.0);
         assert!(line.contains("no stf record"), "{line}");
         assert_eq!(t.mode_s(6, 0, "hth").unwrap().0, 16.0 / 25.0, "13 x 256 / 208 = 16 game frames (ceil)");
-        assert!(t.mode_s(1, 1, "hth").is_err(), "no SOKKHTH record");
+        assert_eq!(t.mode_s(1, 1, "hth").unwrap().0, 16.0 / 25.0, "no SOKKHTH or SOSCHTH record: A1");
         assert!(t.mode_s(1, 99, "hth").is_err());
     }
 
@@ -1097,6 +1169,77 @@ Jab	10	SQ	A1	1
         assert_eq!(s, 13.0 / 25.0, "an unlisted sequence plays its seqtrans record: {line}");
         assert_eq!(t.mode_s(1, 49, "hth").unwrap().0, 19.0 / 25.0, "a cast sequence runs its points at the cast rate");
         assert!(t.mode_s(6, 230, "hth").is_err(), "a held channel has no length");
+    }
+
+    const FALLBACK_SKILLS: &str = "skill\t*Id\tanim\tseqtrans\tseqnum\tUseAttackRate\n\
+        Swing Sequence\t80\tSQ\tSQ\t\t1\nCast Channel\t81\tSQ\tSQ\t\t\nSecond Swing\t82\tA2\t\t\t1\n\
+        Thrown\t83\tTH\t\t\t\nThird Special\t84\tS3\t\t\t1\nPlain Special\t85\tS3\t\t\t\nRows\t86\tSQ\tA1\t11\t1\n\
+        Thrown Attack\t87\tTH\t\t\t1\n";
+
+    fn fallback_tables() -> ModeTables {
+        let mut bin = animdata(&[
+            ("BAA1HTH", 16, 256), ("BASCHTH", 14, 256), ("DZA1HTH", 19, 256), ("DZSCHTH", 15, 256),
+            ("DZA1BOW", 20, 256), ("AIA1HTH", 13, 256), ("AISCHTH", 18, 256),
+        ]);
+        for i in 0..7 {
+            bin[4 + i * 160 + 16 + 6] = 1;
+        }
+        ModeTables::parse(bin, PLRTYPE.as_bytes(), FALLBACK_SKILLS.as_bytes())
+    }
+
+    #[test]
+    fn mode_length_falls_back_to_another_mode() {
+        let t = fallback_tables();
+        let ticks = |class, skill, family| t.mode_s(class, skill, family).map(|r| (r.0 * 25.0).round() as u32);
+        assert_eq!(ticks(4, 80, "hth"), Ok(16), "SQ with UseAttackRate plays A1");
+        assert_eq!(ticks(4, 81, "hth"), Ok(14), "SQ without it plays SC");
+        assert_eq!(ticks(4, 82, "hth"), Ok(16), "no BAA2HTH");
+        assert_eq!(ticks(4, 82, "bow"), Ok(16), "no BAA2BOW");
+        assert_eq!(ticks(5, 82, "hth"), Ok(19), "no DZA2HTH");
+        assert_eq!(ticks(5, 82, "bow"), Ok(20), "no DZA2BOW: A1 of the family");
+        assert_eq!(ticks(6, 83, "hth"), Ok(18), "no AITHHTH: SC first without UseAttackRate");
+        assert_eq!(ticks(4, 84, "hth"), Ok(16), "no BAS3HTH: A1 first with UseAttackRate");
+        assert_eq!(ticks(4, 85, "hth"), Ok(14), "no BAS3HTH: SC first");
+        let line = t.mode_s(4, 82, "bow").unwrap().1;
+        assert!(line.contains("fallback A1") && line.contains("no bow record"), "{line}");
+    }
+
+    #[test]
+    fn attack_rate_timing_falls_back_to_hth_and_a1() {
+        let t = fallback_tables();
+        let cycle = |x: Option<SpellTiming>| x.map(|x| x.cycle_ticks);
+        assert_eq!(cycle(t.mode_timing(4, "A1", "bow", 100)), Some(15), "no BAA1BOW: hth");
+        assert_eq!(cycle(t.mode_timing(4, "A2", "xbw", 100)), Some(15), "no BAA2: A1 hth");
+        assert_eq!(cycle(t.mode_timing(5, "A2", "bow", 100)), Some(19), "no DZA2: A1 of the family");
+        assert!(t.mode_timing(4, "S3", "hth", 100).is_none(), "S3 is timed per skill only");
+        assert_eq!(cycle(t.mode_timing(6, "TH", "hth", 100)), Some(12), "no AITHHTH: falls back to AIA1HTH");
+        assert_eq!(cycle(t.mode_timing(6, "KK", "hth", 100)), Some(12), "no AIKKHTH: falls back to AIA1HTH");
+        assert!(t.skill_attack_timing_at(6, 83, "hth", 100).is_none(), "missing TH without UseAttackRate resolves to SC, not A1");
+        assert_eq!(cycle(t.skill_attack_timing_at(6, 87, "hth", 100)), Some(12), "missing TH with UseAttackRate falls back to A1");
+        assert_eq!(cycle(t.skill_attack_timing_at(4, 80, "hth", 100)), Some(15), "untimed attack-rate SQ falls back to A1");
+        assert!(t.skill_attack_timing_at(4, 81, "hth", 100).is_none(), "SQ without UseAttackRate falls back to SC (not attack-rate)");
+        assert_eq!(cycle(t.skill_attack_timing_at(4, 86, "bow", 100)), Some(16), "sequence timing falls back to hth");
+        let s3 = t.skill_attack_timing_at(4, 84, "hth", 100).unwrap();
+        assert_eq!((s3.action_ticks, s3.cycle_ticks), (6, 15));
+        assert!(s3.source.contains("fallback A1"), "{}", s3.source);
+        assert!(t.skill_attack_timing_at(4, 85, "hth", 100).is_none(), "S3 without UseAttackRate");
+    }
+
+    #[test]
+    fn action_cycle_resolves_sequences_and_missing_records() {
+        let t = fallback_tables();
+        let cycle = |class, skill, family| t.action_cycle_ticks(class, skill, family, None, None, false);
+        assert_eq!(cycle(4, 80, "hth"), Some(15), "SQ with UseAttackRate: A1");
+        assert_eq!(cycle(4, 81, "hth"), Some(13), "SQ without it: SC");
+        assert_eq!(t.action_cycle_ticks(4, 81, "hth", None, Some(100), false), Some(13), "SC fallback ignores IAS");
+        assert!(t.action_cycle_ticks(4, 81, "hth", Some(105), None, false).unwrap() < 13, "SC fallback scales with FCR");
+        assert_eq!(cycle(4, 86, "hth"), Some(16), "attack-rate sequence rows");
+        assert_eq!(t.action_cycle_ticks(4, 86, "hth", None, Some(100), true), Some(12), "rows at IAS");
+        assert_eq!(cycle(4, 82, "bow"), Some(15), "no BAA2: A1");
+        assert_eq!(cycle(4, 84, "hth"), Some(15), "no BAS3HTH: A1");
+        assert_eq!(cycle(4, 85, "hth"), Some(13), "no BAS3HTH: SC");
+        assert_eq!(t.action_cycle_ticks(4, 85, "hth", None, Some(100), false), Some(13), "S3 -> SC fallback ignores IAS");
+        assert!(t.action_cycle_ticks(4, 85, "hth", Some(105), None, false).unwrap() < 13, "S3 -> SC fallback scales with FCR");
     }
 
     #[test]

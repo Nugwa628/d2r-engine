@@ -290,6 +290,8 @@ pub struct Avatars {
     pending: Vec<(PendingCast, Option<u64>)>,
     flame_circle_release_s: Option<f32>,
     log: Vec<String>,
+    /// Every skills.txt row, for casts of skills outside the avatar's list.
+    rows: BTreeMap<u32, SkillRow>,
     /// cast: missing item of a withheld skill (printed instead of "cast not implemented").
     withheld: BTreeMap<(AvatarId, u32), String>,
     /// diabskills: DiabRun velocity (classic units) of the installed row; None = not castable.
@@ -352,19 +354,35 @@ fn icon_of(skills: &[BTreeMap<String, String>], desc: &[BTreeMap<String, String>
     Ok(SkillIcon { sprite: sprite.into(), frame, from_skill: id })
 }
 
-/// The skill's cast clip: its own HD state (skillIndex == id, stepIndex 0) with a HTH
+/// The skill's cast clip: its own HD state (skillIndex == id, lowest stepIndex) with a HTH
 /// binding, else the generic state of `mode`. Returns (state, clip).
 pub fn skill_clip(states: &Value, id: u32, mode: &str) -> std::result::Result<(String, String), String> {
+    skill_clip_of(states, id, d2r_assets::skill_identity::retail(id), mode)
+}
+
+fn skill_clip_of(states: &Value, id: u32, retail: bool, mode: &str) -> std::result::Result<(String, String), String> {
     let list = states["states"].as_array().ok_or("state machine has no states")?;
-    let hth = |s: &Value| s["animationBindings"]["hth"].as_array().filter(|c| c.len() == 1).and_then(|c| c[0].as_str()).map(String::from);
-    let own: Vec<&Value> = list.iter().filter(|s| s["skillIndex"].as_i64() == Some(id as i64) && s["stepIndex"].as_u64() == Some(0)).collect();
-    if let [s] = own.as_slice() {
-        if let Some(c) = hth(s) {
+    let hth = |s: &Value| s["animationBindings"]["hth"].as_array().and_then(|c| c.first()).and_then(|c| c.as_str()).filter(|c| !c.is_empty()).map(String::from);
+    // A changed row keeps only its plrmode's own states: the retail row's others are stale.
+    let step = |s: &Value| s["stepIndex"].as_u64().unwrap_or(0);
+    let own: Vec<&Value> = list
+        .iter()
+        .filter(|s| s["skillIndex"].as_i64() == Some(i64::from(id)) && (retail || plr_mode_id(mode).is_some_and(|m| s["modeId"].as_u64() == Some(m))))
+        .collect();
+    if let Some(first) = own.iter().map(|s| step(s)).min() {
+        let mut lowest = own.iter().filter(|s| step(s) == first);
+        if let (Some(s), None) = (lowest.next(), lowest.next())
+            && let Some(c) = hth(s)
+        {
             return Ok((s["_name"].as_str().unwrap_or_default().into(), c));
         }
     }
     let generic = match mode {
+        "A1" => "Attack1",
+        "A2" => "Attack2",
         "SC" => "Cast",
+        "TH" => "Throw",
+        "KK" => "Kick",
         "S1" => "Skill1",
         "S2" => "Skill2",
         "S3" => "Skill3",
@@ -373,9 +391,79 @@ pub fn skill_clip(states: &Value, id: u32, mode: &str) -> std::result::Result<(S
     };
     let g: Vec<&Value> = list.iter().filter(|s| s["_name"] == generic && s["skillIndex"].as_i64().is_none_or(|i| i < 0)).collect();
     match g.as_slice() {
-        [s] => hth(s).map(|c| (s["name"].as_str().unwrap_or_default().into(), c)).ok_or(format!("state {generic} has no single HTH clip")),
+        [s] => hth(s).map(|c| (s["name"].as_str().unwrap_or_default().into(), c)).ok_or(format!("state {generic} has no HTH clip")),
         _ => Err(format!("{} generic states '{generic}'", g.len())),
     }
+}
+
+/// The state-machine `modeId` (plrmode.txt row) of a player mode a skill can name.
+fn plr_mode_id(mode: &str) -> Option<u64> {
+    Some(match mode {
+        "A1" => 7,
+        "A2" => 8,
+        "SC" => 10,
+        "TH" => 11,
+        "KK" => 12,
+        "S1" => 13,
+        "S2" => 14,
+        "S3" => 15,
+        "S4" => 16,
+        "SQ" => 18,
+        _ => return None,
+    })
+}
+
+/// The presentation columns of one skills.txt row (any class).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SkillRow {
+    pub mode: String,
+    pub seqtrans: String,
+    pub passive: bool,
+    pub use_attack_rate: bool,
+}
+
+impl SkillRow {
+    pub fn from_row(r: &BTreeMap<String, String>) -> Self {
+        let get = |k: &str| r.get(k).map_or("", |v| v.trim());
+        Self { mode: get("anim").into(), seqtrans: get("seqtrans").into(), passive: get("passive") == "1", use_attack_rate: get("UseAttackRate") == "1" }
+    }
+
+    /// The plrmode a cast presents (a sequence: its `seqtrans`, else A1 / SC by the attack rate); None = no cast mode.
+    pub fn action_mode(&self) -> Option<&str> {
+        const ACTION: [&str; 9] = ["A1", "A2", "SC", "TH", "KK", "S1", "S2", "S3", "S4"];
+        let mode = match self.mode.as_str() {
+            _ if self.passive => return None,
+            "SQ" if ACTION.contains(&self.seqtrans.as_str()) => &self.seqtrans,
+            "SQ" if self.use_attack_rate => "A1",
+            "SQ" => "SC",
+            m => m,
+        };
+        ACTION.contains(&mode).then_some(mode)
+    }
+}
+
+/// The generic Sorceress states that present plrmode `mode`, in preference order.
+pub fn mode_states(mode: &str) -> &'static [&'static str] {
+    match mode {
+        "A1" => &["State_Attack1", "State_Cast"],
+        "A2" => &["State_Attack2", "State_Attack1", "State_Cast"],
+        "TH" => &["State_Throw", "State_Attack1", "State_Cast"],
+        "KK" => &["State_Kick", "State_Attack1", "State_Cast"],
+        "S1" => &["State_Skill1", "State_Attack1", "State_Cast"],
+        "S2" => &["State_Skill2", "State_Attack1", "State_Cast"],
+        "S3" => &["State_Skill3", "State_Attack1", "State_Cast"],
+        "S4" => &["State_Skill4", "State_Attack1", "State_Cast"],
+        "SC" => &["State_Cast"],
+        _ => &[],
+    }
+}
+
+/// The (state, clip) of `mode`: the first state of [`mode_states`] with a `loaded` clip, else the clip of an SC skill of `skills`.
+pub fn generic_mode_clip(skills: &[SkillEntry], mode: &str, loaded: impl Fn(&str) -> Option<String>) -> Option<(String, String)> {
+    mode_states(mode)
+        .iter()
+        .find_map(|state| loaded(state).map(|clip| (state.to_string(), clip)))
+        .or_else(|| skills.iter().find(|s| !s.passive && s.mode == "SC").and_then(|s| s.clip.clone()))
 }
 
 /// The original step sequence of a skill cast whose first clip is `step0`, from the
@@ -729,7 +817,8 @@ impl Avatars {
             .flatten();
         avatars.insert(AvatarId::Diablo, Avatar { chest_height: bone_height(&actor, "chest")?, actor, skills: list, walk_velocity: number(m, "Velocity")?, run_velocity: number(m, "Run")? });
 
-        Ok(Self { avatars, flame_circle_release_s, active: AvatarId::Sorceress, pending: Vec::new(), log: Vec::new(), withheld, diablo_run_velocity: diab_run_velocity, charge: None, diablo_run_strike: diab_run_strike, recast: None })
+        let rows = skills.iter().filter_map(|r| Some((r.get("*Id")?.trim().parse().ok()?, SkillRow::from_row(r)))).collect();
+        Ok(Self { avatars, rows, flame_circle_release_s, active: AvatarId::Sorceress, pending: Vec::new(), log: Vec::new(), withheld, diablo_run_velocity: diab_run_velocity, charge: None, diablo_run_strike: diab_run_strike, recast: None })
     }
     /// Drives the DiabRun charge. From the start of
     /// the sequence's held run step until the walk ends, calls `walk(cast point on the first call, speed)`,
@@ -820,6 +909,33 @@ impl Avatars {
     }
     pub fn skills(&self, id: AvatarId) -> &[SkillEntry] {
         &self.avatars[&id].skills
+    }
+    pub fn skill_row(&self, skill: u32) -> Option<&SkillRow> {
+        self.rows.get(&skill)
+    }
+    /// The cast entry of a skill outside the Sorceress list (another class, a monster or item skill): its mode's clip in the held weapon class.
+    fn foreign_entry(&mut self, skill: u32) -> Option<SkillEntry> {
+        let a = &self.avatars[&AvatarId::Sorceress];
+        if self.active != AvatarId::Sorceress || a.skills.first().is_none_or(|s| s.class != "sor") {
+            return None;
+        }
+        let row = self.rows.get(&skill)?;
+        let mode = row.action_mode()?.to_string();
+        let class = crate::weaponcast::weapon_class();
+        let (state, clip) = generic_mode_clip(&a.skills, &mode, |s| crate::weaponcast::clip_for(class, s).filter(|c| a.actor.set().has_clip(c)))?;
+        #[cfg(feature = "map-particles")]
+        let status = crate::map_particles::cast::status(skill);
+        #[cfg(not(feature = "map-particles"))]
+        let status: std::result::Result<(), String> = Err("cast not implemented".into());
+        let cast = match status {
+            Ok(()) => CastState::Partial,
+            Err(why) => {
+                self.withheld.insert((AvatarId::Sorceress, skill), why);
+                CastState::NotStarted
+            }
+        };
+        let fade_state = Some(state.clone());
+        Some(SkillEntry { id: skill, name: format!("{skill}"), class: String::new(), icon: None, passive: false, mode, clip: Some((state, clip)), fade_state, sequence: None, cast, note: Vec::new() })
     }
     pub fn active_actor(&self) -> &PlayerActor {
         &self.avatars[&self.active].actor
@@ -1000,7 +1116,8 @@ impl Avatars {
 
     pub fn cast_with_timing(&mut self, skill: u32, origin: [f32; 3], target: [f32; 3], timing: Option<crate::attack::SpellTiming>, held_fire_bolt: bool) -> CastOutcome {
         let avatar = self.active;
-        let Some(entry) = self.avatars[&avatar].skills.iter().find(|s| s.id == skill).cloned() else {
+        let listed = self.avatars[&avatar].skills.iter().find(|s| s.id == skill).cloned();
+        let Some(entry) = listed.or_else(|| self.foreign_entry(skill)) else {
             let reason = format!("skill {skill} is not in the {} list", avatar.name());
             self.say(format!("906 skill {skill} WITHHELD ({reason})"));
             return CastOutcome::Withheld { reason, clip: None };
@@ -1201,6 +1318,47 @@ mod tests {
         assert_eq!(skill_clip(&sm, 193, "SC").unwrap(), ("State_Cast".into(), "cast_start".into()));
         assert!(skill_clip(&sm, 194, "S2").is_err(), "no Skill2 state in this fixture");
         assert!(skill_clip(&sm, 1, "xx").is_err());
+    }
+
+    #[test]
+    fn skill_clip_resolves_attack_throw_and_kick_modes() {
+        let generic = |name: &str, clip: &str| json!({"name": format!("State_{name}"), "_name": name, "skillIndex": -1, "stepIndex": 0, "animationBindings": {"hth": [clip]}});
+        let sm = states(json!([generic("Attack1", "attack1"), generic("Attack2", "attack2"), generic("Throw", "throw"), generic("Kick", "kick")]));
+        for (mode, state, clip) in [("A1", "State_Attack1", "attack1"), ("A2", "State_Attack2", "attack2"), ("TH", "State_Throw", "throw"), ("KK", "State_Kick", "kick")] {
+            assert_eq!(skill_clip(&sm, 9, mode).unwrap(), (state.to_string(), clip.to_string()), "{mode}");
+        }
+    }
+
+    #[test]
+    fn skill_clip_takes_the_lowest_step_and_variants_and_skips_stale_states() {
+        let sm = states(json!([
+            {"name": "State_Cast", "_name": "Cast", "modeId": 10, "skillIndex": -1, "stepIndex": 0, "animationBindings": {"hth": ["cast"]}},
+            {"name": "B", "_name": "Old_Second", "modeId": 7, "skillIndex": 9, "stepIndex": 2, "animationBindings": {"hth": ["late"]}},
+            {"name": "A", "_name": "Old_First", "modeId": 7, "skillIndex": 9, "stepIndex": 1, "animationBindings": {"hth": ["first", "other"]}}
+        ]));
+        assert_eq!(skill_clip_of(&sm, 9, true, "SC").unwrap(), ("Old_First".into(), "first".into()));
+        assert_eq!(skill_clip_of(&sm, 9, false, "SC").unwrap(), ("State_Cast".into(), "cast".into()), "a changed row drops the A1 states");
+        assert_eq!(skill_clip_of(&sm, 9, false, "A1").unwrap(), ("Old_First".into(), "first".into()));
+    }
+
+    #[test]
+    fn a_skill_row_presents_its_action_mode() {
+        let row = |kv: &[(&str, &str)]| SkillRow::from_row(&kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+        assert_eq!(row(&[("anim", "KK")]).action_mode(), Some("KK"));
+        assert_eq!(row(&[("anim", "SQ"), ("seqtrans", "A1")]).action_mode(), Some("A1"));
+        assert_eq!(row(&[("anim", "SQ"), ("seqtrans", "SQ"), ("UseAttackRate", "1")]).action_mode(), Some("A1"));
+        assert_eq!(row(&[("anim", "SQ"), ("seqtrans", "SQ")]).action_mode(), Some("SC"));
+        assert_eq!(row(&[("anim", "A1"), ("passive", "1")]).action_mode(), None);
+        assert_eq!(row(&[("anim", "")]).action_mode(), None);
+    }
+
+    #[test]
+    fn a_missing_mode_clip_falls_back_to_attack_then_cast() {
+        let only = |have: &'static str| move |state: &str| (state == have).then(|| have.to_string());
+        let pick = |mode: &str, have: &'static str| generic_mode_clip(&[], mode, only(have)).map(|c| c.0);
+        assert_eq!(pick("A2", "State_Attack1").as_deref(), Some("State_Attack1"));
+        assert_eq!(pick("S3", "State_Cast").as_deref(), Some("State_Cast"));
+        assert_eq!(pick("SC", "State_Attack1"), None);
     }
 
     /// The step rules of `skill_sequence` on fixtures shaped like the installed Diablo

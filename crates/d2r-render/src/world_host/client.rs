@@ -2885,9 +2885,9 @@ impl WorldFrameHost for WorldScene {
             &floor,
         ) {
             war_cry_trace::event(trace_cast, format_args!("equip_result={r:?}"));
-            // Local hero cast effects routed through the other-player presentation entry.
-            if let (Ok(()), Some(h)) = (&r, self.local_hero) {
-                if let Some((write, resident)) = spin.filter(|(w, _)| skill_retail && cast.skill == 151
+            // Local hero cast effects routed through the other-player presentation entry; a failed clip keeps them.
+            if let Some(h) = self.local_hero {
+                if let Some((write, resident)) = spin.filter(|(w, _)| r.is_ok() && skill_retail && cast.skill == 151
                     && w.owner.player == h.player && Some(w.owner) == self.whirlwind_owner)
                     && let Some(actors) = self.scene.others.as_mut()
                 {
@@ -2896,10 +2896,10 @@ impl WorldFrameHost for WorldScene {
                 let y = floor(target_xz[0], target_xz[1]);
                 let release_delay_s = local_release_delay_s(other_timing.as_ref(), attack_timing.as_ref());
                 self.scene.join_particles()?;
-                if let Some(line) = self.other_casts.local(&mut self.scene, h.player, cast.skill, target_xz, y, release_delay_s) {
+                if let Some(line) = self.other_casts.local(&mut self.scene, h.player, cast.skill, target_xz, y, release_delay_s, r.is_ok()) {
                     println!("world player cast (clientsorc) {line}");
                 }
-                let owner = war_cry.filter(|owner| Some(*owner) == self.local_war_cry_owner && owner.player == h.player);
+                let owner = war_cry.filter(|owner| r.is_ok() && Some(*owner) == self.local_war_cry_owner && owner.player == h.player);
                 if ring_skill && other_casts::local_on() {
                     if let (Some(owner), Some(actors)) = (owner, self.scene.others.as_mut()) {
                         actors.arm_local_war_cry(owner, cast.skill, trace_cast);
@@ -2928,7 +2928,7 @@ impl WorldFrameHost for WorldScene {
             }
             // User bug 2310: no clip presents it, so the classic mode length holds the cast gate.
             if r.is_err() && crate::attack::on() {
-                self.player.unpresented(cast.skill);
+                self.player.unpresented(cast.skill, equipped_family(&self.scene, self.local_hero));
             }
             return r;
         }
@@ -2981,7 +2981,7 @@ impl WorldFrameHost for WorldScene {
                     play_avatar_generic_clip(a, cast.skill, target, avatar_timing.as_ref(), generic_presented)
                 });
                 if should_arm_unpresented_clock(outcome, cast.skill, crate::attack::on()) {
-                    self.player.unpresented(cast.skill);
+                    self.player.unpresented(cast.skill, equipped_family(&self.scene, self.local_hero));
                 }
                 return Ok(());
             }
@@ -4050,6 +4050,12 @@ enum AvatarClipTiming {
     Unscaled,
 }
 
+/// The weapon family the drawn local hero holds (None: not drawn by the other player path).
+fn equipped_family(scene: &scene::Scene, hero: Option<crate::world_frame::LocalHero>) -> Option<&str> {
+    let look = scene.others.as_ref()?.look(hero?.player)?;
+    Some(look.1)
+}
+
 fn local_release_delay_s(
     other_timing: Option<&crate::attack::SpellTiming>,
     attack_timing: Option<&crate::attack::SpellTiming>,
@@ -4074,27 +4080,31 @@ fn generic_handled_avatar_clip(handled: &other_casts::Handled, avatar_resident: 
 
 fn resolve_avatar_generic_clip(
     skills: &[crate::map_avatar::SkillEntry],
+    row: Option<&crate::map_avatar::SkillRow>,
     skill: u32,
     generic_presented: bool,
-    fallback_cast_clip: impl FnOnce() -> Option<String>,
+    loaded_clip: impl Fn(&str) -> Option<String>,
 ) -> Option<AvatarGenericClip> {
-    if let Some(entry) = skills.iter().find(|s| s.id == skill) {
-        if entry.passive {
-            return None;
-        }
-        let (state, clip) = entry.clip.as_ref()?;
+    let entry = skills.iter().find(|s| s.id == skill);
+    if entry.is_some_and(|e| e.passive) || row.is_some_and(|r| r.passive) {
+        return None;
+    }
+    if let Some(entry) = entry
+        && let Some((state, clip)) = entry.clip.as_ref()
+    {
         let is_sequence = entry.sequence.is_some();
         let action = if is_sequence { crate::map_avatar::sequence_name(entry.id) } else { clip.clone() };
         let fade_state = entry.fade_state.as_deref().unwrap_or(state).to_string();
         return Some(AvatarGenericClip { action, clip: clip.clone(), mode: entry.mode.clone(), fade_state, is_sequence });
     }
-    if !generic_presented {
-        return None;
-    }
-    let clip = fallback_cast_clip().or_else(|| {
-        skills.iter().find(|s| !s.passive && s.mode == "SC").and_then(|s| s.clip.as_ref().map(|(_, c)| c.clone()))
-    })?;
-    Some(AvatarGenericClip { action: clip.clone(), clip, mode: "SC".to_string(), fade_state: "State_Cast".to_string(), is_sequence: false })
+    // A row without a cast mode animates only when the presenter drew something for it.
+    let mode = match row.and_then(crate::map_avatar::SkillRow::action_mode) {
+        Some(mode) => mode,
+        None if entry.is_none() && generic_presented => "SC",
+        None => return None,
+    };
+    let (fade_state, clip) = crate::map_avatar::generic_mode_clip(skills, mode, loaded_clip)?;
+    Some(AvatarGenericClip { action: clip.clone(), clip, mode: mode.to_string(), fade_state, is_sequence: false })
 }
 
 fn select_avatar_clip_timing(
@@ -4136,9 +4146,9 @@ fn play_avatar_generic_clip(
     if avatars.busy() {
         return AvatarGenericClipOutcome::Busy;
     }
-    let resolved = resolve_avatar_generic_clip(avatars.skills(avatars.active()), skill, generic_presented, || {
-        crate::weaponcast::clip_for(crate::weaponcast::weapon_class(), "State_Cast")
-            .filter(|c| avatars.active_actor().set().has_clip(c))
+    let class = crate::weaponcast::weapon_class();
+    let resolved = resolve_avatar_generic_clip(avatars.skills(avatars.active()), avatars.skill_row(skill), skill, generic_presented, |state| {
+        crate::weaponcast::clip_for(class, state).filter(|c| avatars.active_actor().set().has_clip(c))
     });
     let Some(resolved) = resolved else {
         return AvatarGenericClipOutcome::Unpresented;
@@ -4182,7 +4192,7 @@ mod generic_avatar_cast_tests {
     };
     use crate::attack::SpellTiming;
     use crate::map_actor::{ActionStep, StepLength};
-    use crate::map_avatar::{CastState, SkillEntry};
+    use crate::map_avatar::{CastState, SkillEntry, SkillRow};
 
     fn entry(id: u32, mode: &str, clip: Option<(&str, &str)>, fade_state: Option<&str>, sequence: bool, passive: bool) -> SkillEntry {
         SkillEntry {
@@ -4276,12 +4286,14 @@ mod generic_avatar_cast_tests {
             entry(54, "", None, None, false, false),
         ];
 
+        let none = |_: &str| None::<String>;
+        let cast = |clip: &'static str| move |state: &str| (state == "State_Cast").then(|| clip.to_string());
         assert_eq!(
-            resolve_avatar_generic_clip(&skills, 51, true, || None),
+            resolve_avatar_generic_clip(&skills, None, 51, true, none),
             Some(AvatarGenericClip { action: "stf_cast".into(), clip: "stf_cast".into(), mode: "SC".into(), fade_state: "State_Cast".into(), is_sequence: false })
         );
         assert_eq!(
-            resolve_avatar_generic_clip(&skills, 52, false, || None),
+            resolve_avatar_generic_clip(&skills, None, 52, false, none),
             Some(AvatarGenericClip {
                 action: crate::map_avatar::sequence_name(52),
                 clip: "stf_cast".into(),
@@ -4290,17 +4302,33 @@ mod generic_avatar_cast_tests {
                 is_sequence: true,
             })
         );
-        assert_eq!(resolve_avatar_generic_clip(&skills, 53, true, || Some("stf_cast".into())), None);
-        assert_eq!(resolve_avatar_generic_clip(&skills, 54, true, || Some("stf_cast".into())), None);
+        assert_eq!(resolve_avatar_generic_clip(&skills, None, 53, true, cast("stf_cast")), None);
+        assert_eq!(resolve_avatar_generic_clip(&skills, None, 54, true, cast("stf_cast")), None);
         assert_eq!(
-            resolve_avatar_generic_clip(&skills, 400, true, || Some("1hs_cast".into())),
+            resolve_avatar_generic_clip(&skills, None, 400, true, cast("1hs_cast")),
             Some(AvatarGenericClip { action: "1hs_cast".into(), clip: "1hs_cast".into(), mode: "SC".into(), fade_state: "State_Cast".into(), is_sequence: false })
         );
         assert_eq!(
-            resolve_avatar_generic_clip(&skills, 400, true, || None),
+            resolve_avatar_generic_clip(&skills, None, 400, true, none),
             Some(AvatarGenericClip { action: "stf_cast".into(), clip: "stf_cast".into(), mode: "SC".into(), fade_state: "State_Cast".into(), is_sequence: false })
         );
-        assert_eq!(resolve_avatar_generic_clip(&skills, u32::MAX, false, || Some("1hs_cast".into())), None);
+        assert_eq!(resolve_avatar_generic_clip(&skills, None, u32::MAX, false, cast("1hs_cast")), None);
+    }
+
+    #[test]
+    fn a_skill_outside_the_avatar_list_plays_its_row_mode_even_without_effects() {
+        let skills = vec![entry(51, "SC", Some(("State_Cast", "stf_cast")), None, false, false)];
+        let row = |mode: &str, seqtrans: &str, passive: bool| SkillRow { mode: mode.into(), seqtrans: seqtrans.into(), passive, use_attack_rate: false };
+        let loaded = |state: &str| Some(format!("clip_{state}"));
+        for (mode, trans, played, state) in [("A1", "", "A1", "State_Attack1"), ("A2", "", "A2", "State_Attack2"), ("TH", "", "TH", "State_Throw"), ("SQ", "A1", "A1", "State_Attack1")] {
+            for presented in [true, false] {
+                let got = resolve_avatar_generic_clip(&skills, Some(&row(mode, trans, false)), 400, presented, loaded).expect("a cast clip");
+                assert_eq!((got.mode.as_str(), got.fade_state.as_str()), (played, state), "{mode} presented={presented}");
+                assert_eq!(got.clip, format!("clip_{state}"));
+            }
+        }
+        assert_eq!(resolve_avatar_generic_clip(&skills, Some(&row("A1", "", true)), 400, true, loaded), None);
+        assert_eq!(resolve_avatar_generic_clip(&skills, Some(&row("", "", false)), 400, false, loaded), None);
     }
 
     #[test]

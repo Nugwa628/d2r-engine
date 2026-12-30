@@ -288,15 +288,23 @@ impl Player {
     /// A cast sent for the local hero that no clip presents (the avatar lacks the skill, or the other
     /// player path has no clip of it): the hero stays busy for the skill's classic mode length (`attack`), so
     /// the client's held gate does not send the next command before the server's mode ends.
-    pub(super) fn unpresented(&mut self, skill: u32) {
+    /// `equipped`: the weapon family of the drawn hero, when known.
+    pub(super) fn unpresented(&mut self, skill: u32, equipped: Option<&str>) {
+        self.unpresented_with(skill, equipped, crate::attack::on());
+    }
+
+    fn unpresented_with(&mut self, skill: u32, equipped: Option<&str>, attack_on: bool) {
+        if !attack_on {
+            return;
+        }
         let (Some(t), Some(class)) = (self.modes.as_ref(), self.class) else { return };
-        let family = if class == SORCERESS { crate::weaponcast::weapon_class().token() } else { "hth" };
+        let family = equipped.unwrap_or_else(|| if class == SORCERESS { crate::weaponcast::weapon_class().token() } else { "hth" });
         match t.mode_s(class, skill, family) {
             Ok((s, line)) => {
                 self.clock.start(s);
                 if !self.clock_logged.contains(&skill) {
                     self.clock_logged.push(skill);
-                    let other = if class == SORCERESS { "" } else { ", family hth for the other player path: HYPOTHESIS" };
+                    let other = if class == SORCERESS || equipped.is_some() { "" } else { ", family hth for the other player path: HYPOTHESIS" };
                     println!("world player cast {skill} unpresented: the cast gate holds its classic mode ({line}{other}; D2R_CLIENT_ATTACK=0 off)");
                 }
             }
@@ -509,26 +517,33 @@ impl Player {
                     Err((true, _)) => {}
                     Err((false, why)) => {
                         println!("world player cast {} not presented ({why})", c.skill);
-                        self.unpresented(c.skill);
+                        self.unpresented(c.skill, None);
                     }
                 }
+                continue;
+            }
+            // The Attack and Throw off switches hold for the row's mode clip too.
+            let switched_off = retail_skill && match c.skill {
+                crate::attack::ATTACK => !crate::attack::on(),
+                crate::attack::THROW => !crate::attack::on() || !avatar_throw_on(),
+                _ => false,
+            };
+            if switched_off {
+                println!("world player cast {} not presented (switched off)", c.skill);
+                self.unpresented(c.skill, None);
                 continue;
             }
             // ord26 addendum + Round 53 addendum: apply AnimData SC FCR cast timing systemically to ALL
             // Sorceress SC caster skills (`ClassicSpellPose`, e.g. 12 frames = 480 ms @ 10% FCR), never waiting
             // for unscaled HD clips or longer cast-overlay particle effects.
-            let timing = self.spell_timing(
-                self.class.unwrap_or(SORCERESS),
-                c.skill,
-                crate::weaponcast::weapon_class().token(),
-                fcr,
-            );
+            let (class, family) = (self.class.unwrap_or(SORCERESS), crate::weaponcast::weapon_class().token());
+            let timing = self.spell_timing(class, c.skill, family, fcr).or_else(|| self.attack_timing(class, c.skill, family));
             match a.cast_with_timing(c.skill, at, target, timing, held_fire_bolt) {
                 CastOutcome::Started { .. } => {}
                 CastOutcome::Withheld { reason, clip } => {
                     println!("world player cast {} not presented ({reason})", c.skill);
                     if clip.is_none() && reason != "a cast clip is playing" {
-                        self.unpresented(c.skill);
+                        self.unpresented(c.skill, None);
                     }
                 }
             }
@@ -642,8 +657,33 @@ mod tests {
         let tables = crate::attack::ModeTables::parse(animdata(&[("AIA1HTH", 13, 256)]), plrtype.as_bytes(), skills.as_bytes());
         let mut player = Player { class: Some(6), modes: Some(tables), ..Default::default() };
         assert!(!player.busy());
-        player.unpresented(65);
+        player.unpresented(65, None);
         assert!(player.busy(), "the mode clock runs");
         assert_eq!(player.clock_logged, vec![65]);
+    }
+
+    /// A family with its own AnimData record only: the equipped one resolves, the bare hands one does not.
+    #[test]
+    fn an_unpresented_cast_uses_the_equipped_family() {
+        let plrtype = "Name\tToken\nAmazon\tAM\nSorceress\tSO\nNecromancer\tNE\nPaladin\tPA\nBarbarian\tBA\n";
+        let skills = "skill\t*Id\tanim\nSwing\t70\tA2\n";
+        let tables = crate::attack::ModeTables::parse(animdata(&[("BAA21HS", 13, 256)]), plrtype.as_bytes(), skills.as_bytes());
+        let mut player = Player { class: Some(4), modes: Some(tables), ..Default::default() };
+        player.unpresented(70, None);
+        assert!(!player.busy(), "no BAA2HTH record");
+        player.unpresented(70, Some("1hs"));
+        assert!(player.busy(), "BAA21HS runs the mode clock");
+    }
+
+    /// With D2R_CLIENT_ATTACK=0, unpresented never starts the mode clock even when mode tables are loaded.
+    #[test]
+    fn an_unpresented_cast_respects_the_attack_off_switch() {
+        let plrtype = "Name\tToken\nAmazon\tAM\nSorceress\tSO\n";
+        let skills = "skill\t*Id\tanim\nAttack\t0\tA1\n";
+        let tables = crate::attack::ModeTables::parse(animdata(&[("SOA1HTH", 13, 256)]), plrtype.as_bytes(), skills.as_bytes());
+        let mut player = Player { class: Some(SORCERESS), modes: Some(tables), ..Default::default() };
+        player.unpresented_with(0, Some("hth"), false);
+        assert!(!player.busy(), "attack off must not start the unpresented mode clock");
+        assert!(player.clock_logged.is_empty());
     }
 }

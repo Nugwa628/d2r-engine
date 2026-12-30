@@ -15,6 +15,32 @@ const N_P2: usize = 2;
 const N_P3: usize = 3;
 const N_P4: usize = 4;
 const N_INIT: usize = 6;
+/// Upper bound on total spider spawns across nested `pCltDoFunc=15` sub-missile chains.
+const MAX_SPIDER_SPAWNS: usize = 256;
+
+/// Upper bound on total spawns expanded by a `pCltDoFunc=15` spider missile chain.
+fn spider_spawn_count(cx: &Ctx, row: &Row, seen: &mut std::collections::BTreeSet<String>) -> Result<usize, String> {
+    let key = name_of(row).to_ascii_lowercase();
+    if !seen.insert(key.clone()) {
+        return Ok(1);
+    }
+    let range = range_of(cx, row)?;
+    let every = int(row, "CltParam1").unwrap_or(0).max(1);
+    let steps = if range > every { ((range - 1) / every) as usize } else { 0 };
+    let per_step = match slot(row, "CltSubMissile1") {
+        Some(sub) if !sub.eq_ignore_ascii_case(&name_of(row)) => {
+            let child = cx.tables.missile(&sub)?;
+            if func_of(child, FuncKind::MissDo)? == Some(15) {
+                spider_spawn_count(cx, child, seen)?
+            } else {
+                1
+            }
+        }
+        _ => 1,
+    };
+    seen.remove(&key);
+    Ok(1usize.saturating_add(steps.saturating_mul(per_step)))
+}
 
 /// Frames since creation: `GetRemainingFrames` ascends (InitSteps gating and the recorded Blizzard events agree).
 const FRAME_NOTE: &str = "frame counter = frames since creation (GetRemainingFrames; the recorded Blizzard events and the InitSteps gating agree, HYPOTHESIS)";
@@ -24,12 +50,11 @@ const NO_LIVE: &str = "no live units in the viewer";
 pub(crate) struct Tail;
 pub(crate) static TAIL: Tail = Tail;
 
-const IDS: &[u32] = &[2, 3, 7, 10, 13, 16, 18, 23, 25, 28, 30, 37, 43, 45, 46, 47, 48, 49, 51, 53, 60, 63, 67, 68, 69];
+const IDS: &[u32] = &[2, 3, 7, 10, 13, 15, 16, 18, 23, 25, 28, 30, 37, 43, 45, 46, 47, 48, 49, 51, 53, 60, 63, 67, 68, 69];
 
 const HARD_IDS: &str = "spawns hard-coded retail missile ids, which are not columns of the installed table";
 
 const REFUSED: &[(u32, &str)] = &[
-    (15, "MISSILE_CltDoFn15_FingerMageSpider counts down the TargetX stored by the creating skill and nudges toward a live target unit"),
     (17, "MISSILE_CltDoFn17_CurseCenter reads the stream missile and stream range stored on the unit by the creating curse skill"),
     (21, "MISSILE_CltDoFn21_BrDeathControl runs on the dying owner unit with a unit-seed offset and a speed-tier timer kept in TargetX"),
     (22, "MISSILE_CltDoFn22_BrDeathLightningBolt turns the TargetX/TargetY delta stored by its control missile"),
@@ -99,6 +124,7 @@ enum Op {
     Timed,
     Cross,
     Orbit { every: i32 },
+    Spider { every: i32, own_copies: bool },
 }
 
 /// One sub-missile row: a plain unit (flight or standing), or the handler and hit layer it brings, by index into `Layer::children`.
@@ -251,6 +277,17 @@ fn shape_of(cx: &Ctx, func: u32, row: &Row, n: &[i64]) -> Result<Shape, String> 
         7 => Ok(body("MISSILE_CltDoFn07_Homing recalculates its path toward the confirmed target unit only; without live units it is the basic missile")),
         23 => Ok(body("MISSILE_CltDoFn23_DenOfEvilLight re-arms its clock to frame 500 below frame 100 until the server removes it; the viewer holds the Range")),
         37 => Ok(body("MISSILE_CltDoFn37_DiabloAppears adds a screen shake at frame 150 and a sound at frame 50; the unit itself is the basic missile")),
+        15 => {
+            let sub = slot(row, "CltSubMissile1");
+            // A row naming itself is drawn as copies of its own unit, so planning never recurses.
+            let own_copies = sub.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&name_of(row)));
+            let total = spider_spawn_count(cx, row, &mut std::collections::BTreeSet::new())?;
+            if total > MAX_SPIDER_SPAWNS {
+                return Err(format!("pCltDoFunc 15 {}: spawn expansion ({total}) exceeds cap ({MAX_SPIDER_SPAWNS})", name_of(row)));
+            }
+            let every = (n[N_P1] as i32).max(1);
+            Ok(Shape { op: Op::Spider { every, own_copies }, kids: vec![sub.filter(|_| !own_copies)], own_required: true, falling: false })
+        }
         43 => Ok(Shape { op: Op::Follow, kids: Vec::new(), own_required: true, falling: false }),
         3 => trail(Pick::First, false, 0, false, &["CltSubMissile1"], false),
         18 => trail(Pick::First, true, n[N_INIT] as i32, false, &["CltSubMissile1"], true),
@@ -549,7 +586,35 @@ impl Run<'_> {
             Op::Timed => self.timed(),
             Op::Cross => self.cross(),
             Op::Orbit { every } => self.orbit(*every),
+            Op::Spider { every, own_copies } => self.spider(*every, *own_copies),
         }
+    }
+
+    fn spider(&self, every: i32, own_copies: bool) -> Result<(Vec<EffectUnit>, Vec<String>), String> {
+        let own = self.own_plan()?;
+        let (l, cell) = snapped(self.launch);
+        let mut units = own_units(own, self.cast, &l);
+        let range = own.range_frames as i32;
+        let path = flight_cells(cell, aim_of(l.dir), range.max(0) as usize, firewall_velocity(own.vel));
+        for f in (every..range).step_by(every as usize) {
+            if units.len() >= MAX_SPIDER_SPAWNS {
+                break;
+            }
+            let site = Site { at: world(path[f as usize], l.anchor[1]), dir: l.dir, heading: l.dir, delay_s: l.delay_s + secs(f), lit: true };
+            if let Some(kid) = self.kid(0) {
+                let emitted = self.emit(kid, site)?;
+                let rem = MAX_SPIDER_SPAWNS.saturating_sub(units.len());
+                units.extend(emitted.into_iter().take(rem));
+            } else if own_copies && own.is_visible() {
+                let delay_s = self.cast.release.time.max(0.0) + site.delay_s;
+                let mut u = EffectUnit::ground(own, self.cast, site.at, delay_s, secs((2 * every).min(range - f)));
+                u.motion = Arc::new(Fixed { dir: l.dir });
+                let rem = MAX_SPIDER_SPAWNS.saturating_sub(units.len());
+                units.extend(own.effect_units(u, None).into_iter().take(rem));
+            }
+        }
+        let notes = vec![format!("pCltDoFunc 15 MISSILE_CltDoFn15_FingerMageSpider: straight flight with CltSubMissile1 every max(CltParam1, 1) = {every} frames, a self-named one as a short standing copy (HYPOTHESIS); CltParam2..5 and the nudge toward a live target are not carried: {NO_LIVE}")];
+        Ok((units, notes))
     }
 
     fn trail(&self, pick: Pick, inherit: bool, gate: i32, mirror: bool) -> Result<(Vec<EffectUnit>, Vec<String>), String> {
@@ -886,20 +951,20 @@ mod tests {
         for id in IDS {
             assert!(ids.contains(id), "{id}");
         }
-        assert!(refused.iter().any(|(id, _)| *id == 15));
+        assert!(refused.iter().any(|(id, _)| *id == 17));
         assert!(missdo::register().iter().all(|h| h.ids().iter().all(|id| !IDS.contains(id))));
     }
 
     #[test]
     fn a_refused_function_reports_its_reason() {
-        let rows = [BASE, "spider\t2\t15\t\t6\t10\t\t\t\t\t\t\t\t"];
+        let rows = [BASE, "curse\t2\t17\t\t6\t10\t\t\t\t\t\t\t\t"];
         let files = fixture(&rows, &[]);
         let read = |rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing"));
         let tables = Tables::read(&read).unwrap();
         let cx = Ctx { read: &read, tables: &tables, skill: tables.skill(900).unwrap(), id: 900, name: "testskill", lvl: 1 };
-        let e = missile_layers(&cx, "spider").unwrap_err();
-        assert!(e.starts_with("missile spider: pCltDoFunc 15 refused: MISSILE_CltDoFn15"), "{e}");
-        assert!(TAIL.plan(&cx, 15, tables.missile("spider").unwrap()).is_err());
+        let e = missile_layers(&cx, "curse").unwrap_err();
+        assert!(e.starts_with("missile curse: pCltDoFunc 17 refused: MISSILE_CltDoFn17"), "{e}");
+        assert!(TAIL.plan(&cx, 17, tables.missile("curse").unwrap()).is_err());
     }
 
     #[test]

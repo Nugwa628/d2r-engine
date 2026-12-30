@@ -40,7 +40,7 @@ fn registry_has_no_duplicate_or_contradicting_ids() {
 #[test]
 fn table_creation_covers_the_classic_ids() {
     let (ids, _) = coverage(FuncKind::SrvDo);
-    assert!(ids.contains(&0) && ids.contains(&22));
+    assert!([0, 22, 35, 124].iter().all(|id| ids.contains(id)));
 }
 
 #[test]
@@ -299,4 +299,99 @@ fn every_mod_missile_skill_is_ported_or_accounted_for() {
     let overlap: Vec<&Outcome> = table.keys().filter(|o| matches!(o, Outcome::Refused(k, id, _) if coverage(*k).0.contains(id))).collect();
     assert!(overlap.is_empty(), "refusal of a family-ported id: {overlap:#?}");
     assert_eq!(audit(), Vec::<String>::new());
+}
+
+const GAP_SKILLS: &str = "skill\t*Id\tsrvdofunc\tlob\tprogressive\tcltdofunc\tsrvmissilea\tcltmissilea\tcltmissileb\n\
+    periodic_idol\t921\t124\t\t\t\tidol\t\tidol\n\
+    periodic_idol_client\t922\t124\t\t\t\t\t\tidol\n\
+    periodic_idol_lob\t923\t124\t1\t\t\tidol\t\t\n\
+    spider_self\t924\t101\t\t\t57\t\tspider_missile\t\n\
+    spider_trail\t925\t101\t\t\t57\t\tspider_dropper\t\n\
+    charge_nova\t926\t35\t\t1\t\tcharge_bolt\tcharge_bolt\t\n\
+    charge_nova_server\t927\t35\t\t1\t\tcharge_bolt\t\t\n\
+    charge_nova_lob\t928\t35\t1\t1\t\tcharge_bolt\tcharge_bolt\t\n\
+    spider_server\t929\t35\t\t\t\t\tspider_missile\t\n\
+    spider_chain\t930\t35\t\t\t\t\tspider_a\t\n";
+const GAP_MISSILES: &str = "Missile\t*ID\tCelFile\tVel\tRange\tpCltDoFunc\tCltParam1\tCltSubMissile1\tpCltHitFunc\tCltHitSubMissile1\n\
+    idol\t1\tnull\t0\t1\t1\t\t\t30\tcreator_bolt\n\
+    creator_bolt\t2\t\t12\t20\t1\t\t\t\t\n\
+    spider_missile\t3\t\t6\t80\t15\t3\tspider_missile\t\t\n\
+    spider_dropper\t4\t\t6\t80\t15\t3\tweb\t\t\n\
+    web\t5\t\t0\t10\t1\t\t\t\t\n\
+    charge_bolt\t6\t\t10\t45\t1\t\t\t\t\n\
+    spider_a\t7\t\t6\t80\t15\t1\tspider_b\t\t\n\
+    spider_b\t8\t\t6\t80\t15\t1\tweb\t\t\n";
+
+fn gap_plan(skill: u32) -> Result<GenericPlan, String> {
+    let entity = |name: &str| json!({"entities": [{"name": "root", "components": [{"type": "VfxDefinitionComponent", "filename": format!("data/hd/vfx/particles/test/{name}.particles")}]}]}).to_string().into_bytes();
+    let names = ["creator_bolt", "spider_missile", "spider_dropper", "web", "charge_bolt", "spider_a", "spider_b"];
+    let map: serde_json::Map<_, _> = names.iter().map(|n| (n.to_string(), json!(n))).collect();
+    let mut files = BTreeMap::from([
+        (SKILLS_TXT.to_string(), GAP_SKILLS.as_bytes().to_vec()),
+        (MISSILES_TXT.to_string(), GAP_MISSILES.as_bytes().to_vec()),
+        (MISSILES_JSON.to_string(), serde_json::Value::Object(map).to_string().into_bytes()),
+    ]);
+    files.extend(names.iter().map(|n| (format!("data/hd/missiles/{n}.json"), entity(n))));
+    plan(&|rel: &str| files.get(rel).cloned().ok_or(format!("{rel}: missing")), skill, 1)
+}
+
+fn gap_units(skill: u32) -> Vec<EffectUnit> {
+    let cast = CastInput {
+        origin: [101.0, 0.0, 101.0],
+        target: [141.0, 0.0, 101.0],
+        facing: [1.0, 0.0, 0.0],
+        release: crate::map_particles::cast::Release { time: 0.2, bone: String::new(), offset: [0.0; 3] },
+        release_rel: None,
+        clip: String::new(),
+        clip_s: 1.0,
+        caster: None,
+        grid: None,
+    };
+    let units = gap_plan(skill).unwrap().spawn(&cast).unwrap();
+    assert!(units.iter().any(EffectUnit::is_visible), "skill {skill}");
+    units
+}
+
+fn count(units: &[EffectUnit], missile: &str) -> usize {
+    units.iter().filter(|u| u.is_visible() && u.missile.as_deref() == Some(missile)).count()
+}
+
+#[test]
+fn a_periodic_idol_shows_what_it_creates() {
+    for skill in [921, 922] {
+        assert!(count(&gap_units(skill), "creator_bolt") > 0, "skill {skill}");
+    }
+    assert!(gap_plan(923).unwrap_err().contains("lob"));
+}
+
+#[test]
+fn a_self_naming_spider_missile_flies_with_bounded_copies() {
+    for skill in [924, 929] {
+        let units = gap_units(skill);
+        assert_eq!(count(&units, "spider_missile"), 1 + 26, "the flight and one copy every 3 of 80 frames, skill {skill}");
+        assert!(units.iter().any(|u| u.motion.speed_at(0.0) > 0.0));
+    }
+}
+
+#[test]
+fn a_spider_missile_drops_its_sub_missile_periodically() {
+    let units = gap_units(925);
+    assert_eq!((count(&units, "spider_dropper"), count(&units, "web")), (1, 26));
+}
+
+#[test]
+fn a_charge_launch_without_cltdofunc_flies_along_the_facing() {
+    for skill in [926, 927] {
+        let units = gap_units(skill);
+        assert_eq!(count(&units, "charge_bolt"), 1, "skill {skill}");
+        let (shift, _) = units[0].motion.path(1.0);
+        assert!(shift[0] > 0.0 && shift[2].abs() < 1e-3, "{shift:?}");
+    }
+    assert!(gap_plan(928).unwrap_err().contains("lob"));
+}
+
+#[test]
+fn a_multiplicative_spider_chain_is_rejected_during_planning() {
+    let err = gap_plan(930).unwrap_err();
+    assert!(err.contains("exceeds cap"), "{err}");
 }

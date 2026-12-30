@@ -790,3 +790,49 @@ fn a_changed_classless_sequence_binds_its_own_state() {
     let a = actions_of(&sequence_states(), &plrmode(), &SkillModes::from_rows(&sequence_rows()), "ass", "ht2", &|_| false);
     assert_eq!(a.for_skill(65).map(|c| c.1.as_str()), Some("ht2_sequence"));
 }
+
+fn attack_only_states() -> Value {
+    json!({"states": [
+        {"_name": "State_Cast", "modeId": 9, "skillIndex": -1, "animationBindings": {"hth": ["hth_cast"]}},
+        {"_name": "State_Attack1", "modeId": 6, "skillIndex": -1, "animationBindings": {"hth": ["hth_attack1"], "bow": ["bow_attack1"]}},
+        {"_name": "State_Attack2", "modeId": 7, "skillIndex": -1, "animationBindings": {"1hs": ["1hs_attack2"]}},
+        {"_name": "State_Special3", "modeId": 14, "skillIndex": -1, "animationBindings": {"1js": ["1js_special3"]}},
+    ]})
+}
+
+#[test]
+fn a_mode_without_a_family_binding_plays_its_fallback_mode() {
+    let skill = |id: &str, anim: &str, rate: &str| row_of(&[("*Id", id), ("charclass", "bar"), ("anim", anim), ("UseAttackRate", rate)]);
+    let rows = [
+        skill("100", "A2", "1"),
+        skill("101", "S3", "1"),
+        skill("102", "S3", ""),
+        skill("103", "WL", ""),
+        row_of(&[("*Id", "104"), ("charclass", "bar"), ("anim", "S3"), ("passive", "1")]),
+    ];
+    for retail in [true, false] {
+        let a = actions_of(&attack_only_states(), &plrmode(), &SkillModes::from_rows(&rows), "bar", "bow", &|_| retail);
+        assert!(!a.modes.contains_key("A2") && !a.modes.contains_key("S3"));
+        let clip = |id| a.for_skill(id).map(|c| c.1.as_str());
+        assert_eq!(clip(100), Some("bow_attack1"));
+        assert_eq!(clip(101), Some("bow_attack1"), "A1 first with UseAttackRate");
+        assert_eq!(clip(102), Some("hth_cast"), "SC first without it");
+        assert_eq!(clip(103), None, "not an action mode");
+        assert_eq!(clip(104), None, "passive");
+        assert!(a.notes.iter().all(|n| !n.starts_with("skill 10") || n.starts_with("skill 103") || !n.contains("withheld")), "{:?}", a.notes);
+    }
+    let public = actions(&attack_only_states(), &plrmode(), &SkillModes::from_rows(&rows), "bar", "hth");
+    assert_eq!(public.for_skill(100).map(|c| c.1.as_str()), Some("hth_attack1"));
+    assert_eq!(public.for_skill(101).map(|c| c.1.as_str()), Some("hth_attack1"));
+    assert!(public.for_skill(104).is_none());
+}
+
+#[test]
+fn a_sequence_without_a_transition_mode_follows_use_attack_rate() {
+    let sq = |id: &str, trans: &str, rate: &str| row_of(&[("*Id", id), ("charclass", "bar"), ("anim", "SQ"), ("seqtrans", trans), ("UseAttackRate", rate)]);
+    let rows = [sq("110", "SQ", "1"), sq("111", "", "1"), sq("112", "SQ", "0"), sq("113", "", "")];
+    let a = actions_of(&attack_only_states(), &plrmode(), &SkillModes::from_rows(&rows), "bar", "hth", &|_| false);
+    for (id, clip) in [(110, "hth_attack1"), (111, "hth_attack1"), (112, "hth_cast"), (113, "hth_cast")] {
+        assert_eq!(a.for_skill(id).map(|c| c.1.as_str()), Some(clip), "{id}");
+    }
+}

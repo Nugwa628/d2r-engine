@@ -1,4 +1,4 @@
-//! srvdofunc creation stage: the classic default missile (0) and the nova ring (22).
+//! srvdofunc creation stage: the default missile (0), nova ring (22), charge launch (35) and periodic aura idol (124).
 use super::{Create, Ctx, Launch, Registry, Tables};
 use crate::map_particles::castapi::{modelmissile, CastInput};
 use crate::map_particles::cast::{
@@ -51,6 +51,17 @@ impl TableCreate {
                 let calc = super::skill_calc(c, &params, lvl).map_err(|error| format!("srvdofunc 22 calc1: {error}"))?;
                 Ok((Creation::Ring, "srvmissilea", calc))
             }
+            // Without a cltdofunc these rows keep their missiles in the lettered columns.
+            f @ (35 | 124) if int(s, "cltdofunc").unwrap_or(0) == 0 => {
+                if int(s, "lob") == Some(1) {
+                    return Err(format!("srvdofunc {f} lob missile creation not ported"));
+                }
+                if f == 124 && int(s, "progressive") == Some(1) {
+                    return Err("srvdofunc 124 on a progressive skill (charge-dependent missile) not ported".into());
+                }
+                let client = f == 35 && s.get("cltmissilea").is_some_and(|v| !v.trim().is_empty());
+                Ok((Creation::Single, if client { "cltmissilea" } else { "srvmissilea" }, 0))
+            }
             f => Err(format!("srvdofunc {f} not ported (only the classic default creation and the ring 22 are)")),
         }
     }
@@ -63,7 +74,7 @@ impl TableCreate {
 
 impl Create for TableCreate {
     fn ids(&self) -> &'static [u32] {
-        &[0, 22]
+        &[0, 22, 35, 124]
     }
     fn plan(&self, cx: &Ctx) -> Result<MissilePlan, String> {
         Self::resolve(cx, Columns::WithClient)
