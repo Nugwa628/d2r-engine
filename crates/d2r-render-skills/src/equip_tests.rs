@@ -717,6 +717,7 @@ fn a_sequence_without_a_usable_state_plays_its_seqtrans_mode() {
     assert_eq!(clip(151), Some("hth_attack1"), "a state without this family");
     assert_eq!(clip(67), Some("hth_cast"), "a sequence without a transition mode casts");
     assert!(!a.skills.contains_key(&92), "a passive row with a state is not an action");
+    assert!(a.for_skill(92).is_none(), "a passive sequence has no generic clip either");
     assert!(a.notes.iter().all(|n| !n.starts_with("skill ")), "{:?}", a.notes);
 }
 
@@ -758,4 +759,34 @@ fn the_seqtrans_fallback_does_not_pick_up_a_stale_state() {
     let skills = SkillModes::from_rows(&[row_of(&[("*Id", "30"), ("charclass", ""), ("anim", "SQ"), ("seqtrans", "SC")])]);
     let a = actions_of(&states, &plrmode(), &skills, "ama", "hth", &|_| false);
     assert_eq!(a.for_skill(30), Some(&("State_Cast".to_string(), "hth_cast".to_string())));
+}
+
+#[test]
+fn a_changed_row_binds_no_state_without_a_resolved_mode_id() {
+    let states = json!({"states": [
+        {"_name": "State_Cast", "modeId": 9, "skillIndex": -1, "animationBindings": {"hth": ["hth_cast"]}},
+        {"_name": "No_Mode_Id", "skillIndex": 30, "stepIndex": 0, "animationBindings": {"hth": ["hth_stale"]}},
+    ]});
+    assert!(skill_action_of(&states, &plrmode(), 30, false, "XX", "hth").is_err(), "neither the mode nor the state has a mode id");
+    assert_eq!(skill_action_of(&states, &plrmode(), 30, false, "SC", "hth").unwrap().0, "State_Cast", "a state without a mode id");
+}
+
+#[test]
+fn steps_that_start_later_are_all_kept() {
+    let step = |skill: i64, i: u64| json!({"_name": format!("Step_{i}"), "modeId": 17, "skillIndex": skill, "stepIndex": i, "animationBindings": {"hth": [format!("hth_step{i}")]}});
+    let states = json!({"states": [step(93, 3), step(93, 1), step(93, 2), step(94, 1), step(94, 3)]});
+    let rows = [row_of(&[("*Id", "93"), ("charclass", ""), ("anim", "SQ")]), row_of(&[("*Id", "94"), ("charclass", ""), ("anim", "SQ")])];
+    let a = actions_of(&states, &plrmode(), &SkillModes::from_rows(&rows), "ass", "hth", &|_| false);
+    let clips: Vec<&str> = a.steps.get(&93).into_iter().flatten().map(|s| s.1.as_str()).collect();
+    assert_eq!(clips, ["hth_step1", "hth_step2", "hth_step3"]);
+    assert_eq!(a.for_skill(93).map(|c| c.1.as_str()), Some("hth_step1"));
+    assert!(!a.steps.contains_key(&94), "a gap in the steps");
+}
+
+#[test]
+fn a_changed_classless_sequence_binds_its_own_state() {
+    let own = skill_action_of(&sequence_states(), &plrmode(), 65, false, "SQ", "ht2");
+    assert_eq!(own.unwrap(), ("Innate_Sequence".into(), "ht2_sequence".into(), false));
+    let a = actions_of(&sequence_states(), &plrmode(), &SkillModes::from_rows(&sequence_rows()), "ass", "ht2", &|_| false);
+    assert_eq!(a.for_skill(65).map(|c| c.1.as_str()), Some("ht2_sequence"));
 }

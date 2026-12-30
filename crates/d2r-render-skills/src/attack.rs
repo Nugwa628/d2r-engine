@@ -160,8 +160,8 @@ pub struct ModeTables {
     pub animdata: std::sync::Arc<Vec<u8>>,
     pub tokens: Vec<String>,
     pub anim: BTreeMap<u32, String>,
-    /// skills.txt `seqtrans` and `seqnum` of every SQ (sequence) skill.
-    pub seq: BTreeMap<u32, (String, u8)>,
+    /// skills.txt `seqtrans` of every SQ (sequence) skill, and its `seqnum` when it is a number.
+    pub seq: BTreeMap<u32, (String, Option<u8>)>,
     /// skills.txt `UseAttackRate` = 1.
     pub use_attack_rate: BTreeSet<u32>,
     /// skills.txt `seqinput` of every held channel (`repeat` = 1): the sequence row it waits on while held.
@@ -176,7 +176,7 @@ impl ModeTables {
         let seq = rows
             .iter()
             .filter(|r| r.get("anim").is_some_and(|a| a.trim() == "SQ"))
-            .filter_map(|r| Some((r.get("*Id")?.parse().ok()?, (r.get("seqtrans")?.trim().to_owned(), r.get("seqnum")?.trim().parse().ok()?))))
+            .filter_map(|r| Some((r.get("*Id")?.parse().ok()?, (r.get("seqtrans")?.trim().to_owned(), r.get("seqnum").and_then(|n| n.trim().parse().ok())))))
             .collect();
         let id = |r: &BTreeMap<String, String>| r.get("*Id")?.parse::<u32>().ok();
         let set = |r: &BTreeMap<String, String>, column: &str| r.get(column).is_some_and(|v| v == "1");
@@ -259,7 +259,8 @@ impl ModeTables {
         if trans != "SC" {
             return None;
         }
-        let (points, event) = cast_sequence_rows(*seqnum)?;
+        let seqnum = (*seqnum)?;
+        let (points, event) = cast_sequence_rows(seqnum)?;
         let cof = cof(token, trans, family);
         let record = read_animdata(&self.animdata, &cof).ok()?;
         let rate = u64::from(cast_rate_pct(fcr.unwrap_or_default()));
@@ -304,7 +305,7 @@ impl ModeTables {
             if family != "hth" && let Some(t) = timed("hth") {
                 return Ok((t.cycle_s, format!("{} (no {family} sequence, HYPOTHESIS)", t.source)));
             }
-            if let Some((trans, _)) = self.seq.get(&skill).filter(|(trans, _)| trans != "SQ") {
+            if let Some((trans, _)) = self.seq.get(&skill).filter(|(trans, _)| !trans.is_empty() && trans != "SQ") {
                 mode = trans;
             }
         }
@@ -491,7 +492,8 @@ impl ModeTables {
         if !matches!(trans, "A1" | "A2" | "TH" | "KK") {
             return None;
         }
-        let (rows, event) = sequence_rows(*seqnum, family)?;
+        let seqnum = (*seqnum)?;
+        let (rows, event) = sequence_rows(seqnum, family)?;
         let token = self.tokens.get(usize::from(class))?;
         let cof = cof(token, trans, family);
         let record = read_animdata(&self.animdata, &cof).ok()?;
@@ -858,7 +860,7 @@ mod tests {
             }
         }
         for skill in [49u32, 53] {
-            assert_eq!(tables.seq.get(&skill), Some(&("SC".to_string(), 12)), "installed skills.txt seqtrans/seqnum of {skill}");
+            assert_eq!(tables.seq.get(&skill), Some(&("SC".to_string(), Some(12))), "installed skills.txt seqtrans/seqnum of {skill}");
             for (fcr, frames) in breakpoint_cases(PUBLIC_LIGHTNING) {
                 for family in ["hth", "1hs", "stf"] {
                     let t = tables.spell_timing_with_fallback(1, skill, family, Some(fcr)).expect("sequence timing");
@@ -1022,7 +1024,7 @@ Fists of Fire	259	SQ	A1	16
 Jab	10	SQ	A1	1
 ";
         let t = ModeTables::parse(animdata(&[("BAA11SS", 14, 256), ("AMA12HT", 18, 208)]), PLRTYPE.as_bytes(), ROWS.as_bytes());
-        assert_eq!(t.seq.get(&147), Some(&("A1".to_owned(), 11)));
+        assert_eq!(t.seq.get(&147), Some(&("A1".to_owned(), Some(11))));
         // Frenzy with two swords at rate 100: 17 rows -> 16 ticks, action on row 4.
         let f = t.skill_attack_timing_at(4, 147, "1ss", 100).unwrap();
         assert_eq!((f.action_ticks, f.cycle_ticks), (4, 16));
@@ -1054,9 +1056,9 @@ Jab	10	SQ	A1	1
                 .iter()
                 .filter_map(|&(class, fam)| t.skill_attack_timing_at(class, *skill, fam, 100).map(|x| format!("class {class} {fam} {}/{} ({})", x.action_ticks, x.cycle_ticks, x.source)))
                 .collect();
-            println!("seq installed skill {skill}: seqtrans {trans} seqnum {seqnum}: {timed:?}");
+            println!("seq installed skill {skill}: seqtrans {trans} seqnum {seqnum:?}: {timed:?}");
         }
-        assert_eq!(t.seq.get(&147).map(|(a, n)| (a.as_str(), *n)), Some(("A1", 11)), "Frenzy");
+        assert_eq!(t.seq.get(&147).map(|(a, n)| (a.as_str(), *n)), Some(("A1", Some(11))), "Frenzy");
         let frenzy = t.skill_attack_timing_at(4, 147, "1ss", 100).expect("Frenzy 1ss timed");
         assert_eq!(frenzy.cycle_ticks, 16, "{}", frenzy.source);
     }
@@ -1095,5 +1097,16 @@ Jab	10	SQ	A1	1
         assert_eq!(s, 13.0 / 25.0, "an unlisted sequence plays its seqtrans record: {line}");
         assert_eq!(t.mode_s(1, 49, "hth").unwrap().0, 19.0 / 25.0, "a cast sequence runs its points at the cast rate");
         assert!(t.mode_s(6, 230, "hth").is_err(), "a held channel has no length");
+    }
+
+    #[test]
+    fn a_sequence_without_a_seqnum_keeps_its_seqtrans() {
+        let skills = "skill\t*Id\tanim\tseqtrans\tseqnum\nBlank Rows\t67\tSQ\tA1\t\nBad Rows\t68\tSQ\tA1\tx\nBlank Cast\t69\tSQ\tSC\t\nNo Transition\t70\tSQ\t\t16\n";
+        let t = ModeTables::parse(animdata(&[("AIA1HTH", 13, 256), ("SOSCHTH", 14, 256)]), PLRTYPE.as_bytes(), skills.as_bytes());
+        for skill in [67, 68] {
+            assert_eq!(t.mode_s(6, skill, "hth").map(|r| r.0), Ok(13.0 / 25.0), "{skill}");
+        }
+        assert_eq!(t.mode_s(1, 69, "hth").map(|r| r.0), Ok(14.0 / 25.0), "the SC record");
+        assert!(t.mode_s(6, 70, "hth").is_err());
     }
 }

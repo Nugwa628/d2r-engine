@@ -73,7 +73,7 @@ impl LegacyAction {
         };
 
         let mode = if anim == "SQ" {
-            let (trans, seqnum) = tables.seq.get(&skill).map_or(("SQ", 0), |(t, n)| (t.as_str(), *n));
+            let (trans, seqnum) = tables.seq.get(&skill).map_or(("SQ", 0), |(t, n)| (t.as_str(), n.unwrap_or(0)));
             let trans_mode = action_mode(trans);
             if let Some(rows) = sequence_frames(seqnum, family)
                 && rows.iter().all(|(m, _)| has_cof(m.code(), family))
@@ -381,6 +381,19 @@ mod tests {
         // A claw sequence with a sword, or a two-weapon sequence with one: the `seqtrans` mode.
         check("ai", "1hs", 326, &[M::Attack], 15);
         check("ba", "1hs", 352, &[M::Attack], 16);
+    }
+
+    #[test]
+    fn a_sequence_uses_whichever_of_seqtrans_and_seqnum_it_has() {
+        let mut anims = AnimDataTable::new();
+        for &(name, frames_per_dir, anim_speed) in ANIMS {
+            anims.insert(AnimDataRecord { cof_name: name.into(), frames_per_dir, anim_speed, frame_flags: [0; ANIM_DATA_FLAGS_LEN] });
+        }
+        let skills = b"*Id\tanim\tseqtrans\tseqnum\n500\tSQ\t\t16\n501\tSQ\tA1\t\n";
+        let tables = ModeTables::parse(anims.to_bytes(), b"Player Class\tToken\nAmazon\tAM\n", skills);
+        let play = |skill| LegacyAction::resolve(&tables, "ai", "ht2", skill, CastRates { fcr: 0, attack_rate_pct: 100 }, &|_, _| true).unwrap();
+        assert_eq!((play(500).mode(), play(500).rows().len()), (M::Attack2, 16), "rows without a transition mode");
+        assert_eq!(play(501).mode(), M::Attack, "a transition mode without rows");
     }
 
     #[test]

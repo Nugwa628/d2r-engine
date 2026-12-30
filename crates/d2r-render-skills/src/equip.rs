@@ -181,7 +181,7 @@ pub struct SkillModes {
     pub mode_of: std::sync::Arc<BTreeMap<u32, String>>,
     /// Passive rows: a state that names one is no action.
     pub passive: BTreeSet<u32>,
-    /// The generic mode of every sequence (`anim` SQ): its `seqtrans` action mode, else SC.
+    /// The generic mode of every active sequence (`anim` SQ): its `seqtrans` action mode, else SC.
     pub sequence_mode: std::sync::Arc<BTreeMap<u32, String>>,
 }
 
@@ -196,13 +196,15 @@ impl SkillModes {
                 continue;
             }
             mode_of.insert(id, mode.to_string());
+            if get("passive") == "1" {
+                out.passive.insert(id);
+                continue;
+            }
             if mode == "SQ" {
                 let trans = get("seqtrans");
                 sequence_mode.insert(id, if ACTION_MODES.contains(&trans) { trans } else { "SC" }.to_string());
             }
-            if get("passive") == "1" {
-                out.passive.insert(id);
-            } else if !get("charclass").is_empty() {
+            if !get("charclass").is_empty() {
                 out.by_class.entry(get("charclass").to_string()).or_default().push(SkillMode { id, mode: mode.to_string() });
             }
         }
@@ -232,9 +234,9 @@ fn mode_id(plrmode: &[BTreeMap<String, String>], mode: &str) -> Option<u64> {
 
 /// The states of skill `id` in stepIndex order; a changed row keeps only those of its plrmode, the retail row's others are stale.
 fn own_states<'a>(states: &'a Value, plrmode: &[BTreeMap<String, String>], id: u32, retail: bool, mode: &str) -> Vec<(u64, &'a Value)> {
-    let mode = mode_id(plrmode, mode);
+    let want = mode_id(plrmode, mode);
     let mut own: Vec<(u64, &Value)> = states["states"].as_array().into_iter().flatten()
-        .filter(|s| s["skillIndex"].as_i64() == Some(i64::from(id)) && (retail || s["modeId"].as_u64() == mode))
+        .filter(|s| s["skillIndex"].as_i64() == Some(i64::from(id)) && (retail || matches!((want, s["modeId"].as_u64()), (Some(want), Some(have)) if want == have)))
         .map(|s| (s["stepIndex"].as_u64().unwrap_or(0), s))
         .collect();
     own.sort_by_key(|(step, _)| *step);
@@ -383,13 +385,14 @@ fn actions_of(states: &Value, plrmode: &[BTreeMap<String, String>], skills: &Ski
     out
 }
 
-/// The (state label, clip) of every step of a skill's [`own_states`], when it has more than one step
-/// and every step binds a clip in `family` (else its `hth` clip); None otherwise.
+/// The (state label, clip) of every step of a skill's [`own_states`], when it has more than one step, their indices
+/// are contiguous and every step binds a clip in `family` (else its `hth` clip); None otherwise.
 fn skill_steps(own: &[(u64, &Value)], family: &str) -> Option<Vec<(String, String)>> {
     if own.len() < 2 {
         return None;
     }
-    if own.iter().enumerate().any(|(k, (i, _))| *i != k as u64) {
+    let first = own[0].0;
+    if own.iter().zip(first..).any(|((step, _), want)| *step != want) {
         return None;
     }
     own.iter().map(|(_, s)| {
