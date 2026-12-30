@@ -6,11 +6,11 @@
 //! family of `COMPOSIT_GetWeaponClassCode`). This module adds what the connected world needs beyond that:
 //!
 //! - **Skill action clips** ([`skill_action`]): skills.txt `anim` is the plrmode of a skill (SC, A1, A2, S1..S4,
-//!   TH, KK, SQ). The clip is the skill's own state of the class state machine (`skillIndex` = the skill row, step 0)
-//!   when it has one, else the generic state of that plrmode (`locomotion::family_clip`), in both cases the
-//!   binding of the weapon family (`animationBindings[<family>]`). SOURCE: the installed state machines. A state
-//!   without a binding of the family plays its `hth` binding (HYPOTHESIS, noted per look; the original fallback is
-//!   UNRESOLVED).
+//!   TH, KK, SQ). The clip is the skill's own state of the class state machine (`skillIndex` = the skill row, its
+//!   first step; a changed row takes only states of its own plrmode) when it has one, else the generic state of
+//!   that plrmode, of `seqtrans` for a sequence (`locomotion::family_clip`), in both cases the binding of the
+//!   weapon family (`animationBindings[<family>]`). SOURCE: the installed state machines. A state without a binding
+//!   of the family plays its `hth` binding (HYPOTHESIS, noted per look; the original fallback is UNRESOLVED).
 //! - **Helm** ([`helm`]): the helm unit (items.json asset of the item's gfx code) is attached in composit slot 0 at
 //!   the hero's head socket ([`HEAD_SOCKET`]) with the item's `OverrideAttachmentTransformComponent` row of the
 //!   class, else the hero's `DefaultAttachmentTransformComponent` slot 0 (the hand slots' order, `attachment`).
@@ -25,7 +25,7 @@
 //!
 //! Off switch: `D2R_CLIENT_EQUIP=0` (the local hero is drawn bare as before; other players keep their looks).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
@@ -179,12 +179,16 @@ pub struct SkillMode {
 pub struct SkillModes {
     pub by_class: BTreeMap<String, Vec<SkillMode>>,
     pub mode_of: std::sync::Arc<BTreeMap<u32, String>>,
+    /// Passive rows: a state that names one is no action.
+    pub passive: BTreeSet<u32>,
+    /// The generic mode of every sequence (`anim` SQ): its `seqtrans` action mode, else SC.
+    pub sequence_mode: std::sync::Arc<BTreeMap<u32, String>>,
 }
 
 impl SkillModes {
     pub fn from_rows(rows: &[BTreeMap<String, String>]) -> Self {
         let mut out = Self::default();
-        let mut mode_of = BTreeMap::new();
+        let (mut mode_of, mut sequence_mode) = (BTreeMap::new(), BTreeMap::new());
         for r in rows {
             let get = |k: &str| r.get(k).map_or("", |v| v.trim());
             let (Ok(id), mode) = (get("*Id").parse::<u32>(), get("anim")) else { continue };
@@ -192,12 +196,18 @@ impl SkillModes {
                 continue;
             }
             mode_of.insert(id, mode.to_string());
-            if get("passive") == "1" || get("charclass").is_empty() {
-                continue;
+            if mode == "SQ" {
+                let trans = get("seqtrans");
+                sequence_mode.insert(id, if ACTION_MODES.contains(&trans) { trans } else { "SC" }.to_string());
             }
-            out.by_class.entry(get("charclass").to_string()).or_default().push(SkillMode { id, mode: mode.to_string() });
+            if get("passive") == "1" {
+                out.passive.insert(id);
+            } else if !get("charclass").is_empty() {
+                out.by_class.entry(get("charclass").to_string()).or_default().push(SkillMode { id, mode: mode.to_string() });
+            }
         }
         out.mode_of = std::sync::Arc::new(mode_of);
+        out.sequence_mode = std::sync::Arc::new(sequence_mode);
         out
     }
 }
@@ -216,9 +226,24 @@ fn binding(s: &Value, family: &str) -> Option<(String, bool)> {
     first(family).map(|c| (c, false)).or_else(|| first("hth").map(|c| (c, family != "hth")))
 }
 
+fn mode_id(plrmode: &[BTreeMap<String, String>], mode: &str) -> Option<u64> {
+    plrmode.iter().position(|r| r.get("Code").map(|c| c.trim()) == Some(mode)).map(|i| i as u64)
+}
+
+/// The states of skill `id` in stepIndex order; a changed row keeps only those of its plrmode, the retail row's others are stale.
+fn own_states<'a>(states: &'a Value, plrmode: &[BTreeMap<String, String>], id: u32, retail: bool, mode: &str) -> Vec<(u64, &'a Value)> {
+    let mode = mode_id(plrmode, mode);
+    let mut own: Vec<(u64, &Value)> = states["states"].as_array().into_iter().flatten()
+        .filter(|s| s["skillIndex"].as_i64() == Some(i64::from(id)) && (retail || s["modeId"].as_u64() == mode))
+        .map(|s| (s["stepIndex"].as_u64().unwrap_or(0), s))
+        .collect();
+    own.sort_by_key(|(step, _)| *step);
+    own
+}
+
 /// The generic state of `mode` and the first clip it lists for `family`, else for `hth`.
 fn first_variant(states: &Value, plrmode: &[BTreeMap<String, String>], mode: &str, family: &str) -> Option<(String, String, bool)> {
-    let id = plrmode.iter().position(|r| r.get("Code").map(|c| c.trim()) == Some(mode))? as u64;
+    let id = mode_id(plrmode, mode)?;
     let state = states["states"].as_array()?.iter().find(|s| {
         s["modeId"].as_u64() == Some(id) && s["skillIndex"].as_i64().is_none_or(|i| i < 0) && s["stepIndex"].as_u64().is_none_or(|k| k == 0)
     })?;
@@ -236,29 +261,30 @@ fn state_label(s: &Value) -> String {
 }
 
 /// The (state label, clip, hth fallback) of skill `id` cast in plrmode `mode` with the weapon family `family`: the
-/// skill's own step-0 state, else the generic state of `mode` (module note).
+/// skill's own first-step state, else the generic state of `mode` (module note).
 pub fn skill_action(states: &Value, plrmode: &[BTreeMap<String, String>], id: u32, mode: &str, family: &str) -> Result<(String, String, bool), String> {
     skill_action_of(states, plrmode, id, d2r_assets::skill_identity::retail(id), mode, family)
 }
 
 fn skill_action_of(states: &Value, plrmode: &[BTreeMap<String, String>], id: u32, retail: bool, mode: &str, family: &str) -> Result<(String, String, bool), String> {
-    let list = states["states"].as_array().ok_or("state machine has no states")?;
-    let own: Vec<&Value> = list.iter().filter(|s| s["skillIndex"].as_i64() == Some(i64::from(id)) && s["stepIndex"].as_u64().is_none_or(|k| k == 0)).collect();
-    if let [s] = own.as_slice() {
-        if let Some((clip, fallback)) = binding(s, family) {
-            return Ok((state_label(s), clip, fallback));
-        }
+    states["states"].as_array().ok_or("state machine has no states")?;
+    let own = own_states(states, plrmode, id, retail, mode);
+    if let [(step, s), rest @ ..] = own.as_slice()
+        && rest.first().is_none_or(|(next, _)| next != step)
+        && let Some((clip, fallback)) = binding(s, family)
+    {
+        return Ok((state_label(s), clip, fallback));
     }
+    generic_action(states, plrmode, retail, mode, family).map_err(|e| format!("skill {id} mode {mode}: {e}"))
+}
+
+/// The generic state of `mode` for a skill without a usable own state.
+fn generic_action(states: &Value, plrmode: &[BTreeMap<String, String>], retail: bool, mode: &str, family: &str) -> Result<(String, String, bool), String> {
     // A mod's own skill plays a variant of its weapon rather than the single bare-hand clip.
     if !retail && let Some(own) = first_variant(states, plrmode, mode, family).filter(|(_, _, fallback)| !fallback) {
         return Ok(own);
     }
-    // A mod's sequence without its own state plays the cast clip, like the held streams of the classic sequence table.
-    if !retail && mode.eq_ignore_ascii_case("SQ") {
-        return skill_action_of(states, plrmode, id, retail, "SC", family);
-    }
-    // A sequence skill (SQ) without its own state has no generic state (plrmode.txt has no SQ row): UNRESOLVED.
-    mode_action(states, plrmode, mode, family).map_err(|e| format!("skill {id} mode {mode}: {e}"))
+    mode_action(states, plrmode, mode, family)
 }
 
 /// The action clips of one look: generic plrmode codes and the class's skills, each (state label, clip).
@@ -269,6 +295,8 @@ pub struct Actions {
     pub notes: Vec<String>,
     /// skills.txt `anim` of every row (a skill of another class: item charges, oskills).
     pub mode_of: std::sync::Arc<BTreeMap<u32, String>>,
+    /// [`SkillModes::sequence_mode`].
+    pub sequence_mode: std::sync::Arc<BTreeMap<u32, String>>,
     /// The installed steps (stepIndex order, each (state label, clip)) of a skill whose own states have
     /// more than one step (Barbarian Leap 132: windup, air, land; Leap Attack 143: windup, air, land, land without
     /// a target).
@@ -297,15 +325,19 @@ impl Actions {
         dropped
     }
 
-    /// The (state label, clip) of skill `id`: its own entry, else the generic entry of its skills.txt mode.
+    /// The (state label, clip) of skill `id`: its own entry, else the generic entry of its skills.txt mode (a sequence: `seqtrans`).
     pub fn for_skill(&self, id: u32) -> Option<&(String, String)> {
-        self.skills.get(&id).or_else(|| self.mode_of.get(&id).and_then(|m| self.modes.get(m)))
+        self.skills.get(&id).or_else(|| self.modes.get(self.sequence_mode.get(&id).or_else(|| self.mode_of.get(&id))?))
     }
 }
 
-/// The action clips of a class (`charclass` code) in `family`.
+/// The action clips of one class in `family`: its `charclass` skills and every skill its machine has a state for.
 pub fn actions(states: &Value, plrmode: &[BTreeMap<String, String>], skills: &SkillModes, class_code: &str, family: &str) -> Actions {
-    let mut out = Actions { mode_of: skills.mode_of.clone(), ..Default::default() };
+    actions_of(states, plrmode, skills, class_code, family, &d2r_assets::skill_identity::retail)
+}
+
+fn actions_of(states: &Value, plrmode: &[BTreeMap<String, String>], skills: &SkillModes, class_code: &str, family: &str, retail: &dyn Fn(u32) -> bool) -> Actions {
+    let mut out = Actions { mode_of: skills.mode_of.clone(), sequence_mode: skills.sequence_mode.clone(), ..Default::default() };
     for m in ACTION_MODES {
         match mode_action(states, plrmode, m, family) {
             Ok((label, clip, fallback)) => {
@@ -317,37 +349,46 @@ pub fn actions(states: &Value, plrmode: &[BTreeMap<String, String>], skills: &Sk
             Err(e) => out.notes.push(format!("mode {m} withheld ({e})")),
         }
     }
-    for s in skills.by_class.get(class_code).into_iter().flatten() {
-        match skill_action(states, plrmode, s.id, &s.mode, family) {
+    let class_skills = skills.by_class.get(class_code).into_iter().flatten().map(|s| s.id);
+    // Innate skills and oskills: the machine's state serves them whatever the row's `charclass`.
+    let state_skills = states["states"].as_array().into_iter().flatten()
+        .filter_map(|s| s["skillIndex"].as_u64().and_then(|i| u32::try_from(i).ok()))
+        .filter(|id| !skills.passive.contains(id));
+    let mut seen = BTreeSet::new();
+    for id in class_skills.chain(state_skills) {
+        let Some(mode) = skills.mode_of.get(&id).filter(|_| seen.insert(id)) else { continue };
+        let retail = retail(id);
+        // A sequence whose own state is not usable plays its `seqtrans` mode.
+        let (mut played, mut resolved) = (mode, skill_action_of(states, plrmode, id, retail, mode, family));
+        if let (Err(_), Some(next)) = (&resolved, skills.sequence_mode.get(&id)) {
+            (played, resolved) = (next, generic_action(states, plrmode, retail, next, family));
+        }
+        match resolved {
             Ok((label, clip, fallback)) => {
                 // Generic states are already listed; only skill-own clips are kept per skill.
-                if out.modes.get(&s.mode).is_some_and(|(_, c)| *c == clip) {
+                if out.modes.get(played).is_some_and(|(_, c)| *c == clip) {
                     continue;
                 }
                 if fallback {
-                    out.notes.push(format!("skill {}: no {family} clip, hth {clip} (HYPOTHESIS)", s.id));
+                    out.notes.push(format!("skill {id}: no {family} clip, hth {clip} (HYPOTHESIS)"));
                 }
-                out.skills.insert(s.id, (label, clip));
+                out.skills.insert(id, (label, clip));
             }
-            Err(e) => out.notes.push(format!("skill {} withheld ({e})", s.id)),
+            Err(e) => out.notes.push(format!("skill {id} withheld ({e})")),
         }
-        if let Some(steps) = skill_steps(states, s.id, family) {
-            out.steps.insert(s.id, steps);
+        if let Some(steps) = skill_steps(&own_states(states, plrmode, id, retail, mode), family) {
+            out.steps.insert(id, steps);
         }
     }
     out
 }
 
-/// The (state label, clip) of every own step of skill `id` in stepIndex order, when the skill has more than
-/// one step and every step binds a clip in `family` (else its `hth` clip); None otherwise.
-pub fn skill_steps(states: &Value, id: u32, family: &str) -> Option<Vec<(String, String)>> {
-    let mut own: Vec<(u64, &Value)> = states["states"].as_array()?.iter()
-        .filter(|s| s["skillIndex"].as_i64() == Some(i64::from(id)))
-        .map(|s| (s["stepIndex"].as_u64().unwrap_or(0), s)).collect();
+/// The (state label, clip) of every step of a skill's [`own_states`], when it has more than one step
+/// and every step binds a clip in `family` (else its `hth` clip); None otherwise.
+fn skill_steps(own: &[(u64, &Value)], family: &str) -> Option<Vec<(String, String)>> {
     if own.len() < 2 {
         return None;
     }
-    own.sort_by_key(|(i, _)| *i);
     if own.iter().enumerate().any(|(k, (i, _))| *i != k as u64) {
         return None;
     }

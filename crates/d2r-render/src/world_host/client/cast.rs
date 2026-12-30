@@ -620,4 +620,30 @@ mod tests {
         assert_eq!(hero_sample(Some(necro), true), Some(necro));
         assert_eq!(hero_sample(None, true), None);
     }
+
+    fn animdata(records: &[(&str, u32, u32)]) -> Vec<u8> {
+        let mut out = (records.len() as u32).to_le_bytes().to_vec();
+        for (name, frames, speed) in records {
+            let mut r = vec![0u8; 160];
+            r[..name.len()].copy_from_slice(name.as_bytes());
+            r[8..12].copy_from_slice(&frames.to_le_bytes());
+            r[12..16].copy_from_slice(&speed.to_le_bytes());
+            out.extend(r);
+        }
+        out.extend(std::iter::repeat_n(0u8, 255 * 4));
+        out
+    }
+
+    /// An unpresented sequence skill of the Assassin (anim SQ, no AnimData record of its own) starts its mode clock.
+    #[test]
+    fn an_unpresented_assassin_sequence_holds_the_cast_gate() {
+        let plrtype = "Name\tToken\nAmazon\tAM\nSorceress\tSO\nNecromancer\tNE\nPaladin\tPA\nBarbarian\tBA\nExpansion\t\nDruid\tDZ\nAssassin\tAI\n";
+        let skills = "skill\t*Id\tanim\tseqtrans\tseqnum\nInnate Sequence\t65\tSQ\tA1\t16\n";
+        let tables = crate::attack::ModeTables::parse(animdata(&[("AIA1HTH", 13, 256)]), plrtype.as_bytes(), skills.as_bytes());
+        let mut player = Player { class: Some(6), modes: Some(tables), ..Default::default() };
+        assert!(!player.busy());
+        player.unpresented(65);
+        assert!(player.busy(), "the mode clock runs");
+        assert_eq!(player.clock_logged, vec![65]);
+    }
 }

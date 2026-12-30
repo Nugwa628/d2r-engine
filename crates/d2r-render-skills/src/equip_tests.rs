@@ -658,3 +658,104 @@ fn a_generic_attack_with_several_variants_plays_its_first() {
     assert_eq!(skill_action_of(&one_bare_hand, &plrmode(), 327, false, "A1", "ht2").unwrap(), ("State_Attack1".into(), "ht2_a".into(), false));
     assert_eq!(skill_action_of(&one_bare_hand, &plrmode(), 327, true, "A1", "ht2").unwrap(), ("State_Attack1".into(), "hth_a".into(), true), "a retail skill as before");
 }
+
+fn row_of(cells: &[(&str, &str)]) -> BTreeMap<String, String> {
+    cells.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+fn sequence_rows() -> Vec<BTreeMap<String, String>> {
+    let sq = |id: &str, class: &str, trans: &str, passive: &str| row_of(&[("*Id", id), ("charclass", class), ("anim", "SQ"), ("seqtrans", trans), ("passive", passive)]);
+    vec![
+        row_of(&[("*Id", "328"), ("charclass", "ass"), ("anim", "SC")]),
+        sq("65", "", "A1", ""),
+        sq("151", "bar", "A1", ""),
+        sq("152", "nec", "A1", ""),
+        sq("66", "", "A1", ""),
+        sq("67", "", "SQ", ""),
+        sq("92", "", "A1", "1"),
+        sq("93", "", "A1", ""),
+    ]
+}
+
+fn sequence_states() -> Value {
+    let own = |name: &str, skill: i64, step: u64, bindings: Value| json!({"_name": name, "modeId": 17, "skillIndex": skill, "stepIndex": step, "animationBindings": bindings});
+    json!({"states": [
+        {"_name": "State_Cast", "modeId": 9, "skillIndex": -1, "animationBindings": {"hth": ["hth_cast"], "ht1": ["ht1_cast"], "ht2": ["ht2_cast"]}},
+        {"_name": "State_Attack1", "modeId": 6, "skillIndex": -1, "animationBindings": {"hth": ["hth_attack1"], "ht1": ["ht1_attack1"], "ht2": ["ht2_attack1"]}},
+        own("Innate_Sequence", 65, 0, json!({"hth": ["ht2_cast"], "ht1": ["ht1_attack1", "ht1_attack2"], "ht2": ["ht2_sequence"]})),
+        own("Cross_Class_Sequence", 151, 0, json!({"ht1": ["ht1_whirlwind"], "ht2": ["ht2_whirlwind"]})),
+        own("Passive_State", 92, 0, json!({"hth": ["hth_passive"]})),
+        own("Later_Step_Sequence", 93, 1, json!({"hth": ["hth_later"]})),
+    ]})
+}
+
+#[test]
+fn a_classless_skill_with_its_own_state_plays_it_in_every_family() {
+    let skills = SkillModes::from_rows(&sequence_rows());
+    for (family, clip) in [("ht2", "ht2_sequence"), ("ht1", "ht1_attack1"), ("hth", "ht2_cast")] {
+        let a = actions(&sequence_states(), &plrmode(), &skills, "ass", family);
+        assert_eq!(a.for_skill(65), Some(&("Innate_Sequence".to_string(), clip.to_string())), "{family}");
+    }
+}
+
+#[test]
+fn a_skill_of_another_class_with_an_own_state_plays_it() {
+    let skills = SkillModes::from_rows(&sequence_rows());
+    assert!(skills.by_class.get("ass").is_some_and(|v| v.iter().all(|s| s.id != 151)));
+    for (family, clip) in [("ht2", "ht2_whirlwind"), ("ht1", "ht1_whirlwind")] {
+        let a = actions(&sequence_states(), &plrmode(), &skills, "ass", family);
+        assert_eq!(a.for_skill(151).map(|c| c.1.as_str()), Some(clip), "{family}");
+    }
+}
+
+#[test]
+fn a_sequence_without_a_usable_state_plays_its_seqtrans_mode() {
+    let a = actions(&sequence_states(), &plrmode(), &SkillModes::from_rows(&sequence_rows()), "ass", "hth");
+    let clip = |id| a.for_skill(id).map(|c| c.1.as_str());
+    assert_eq!(clip(66), Some("hth_attack1"), "classless, no state");
+    assert_eq!(clip(152), Some("hth_attack1"), "another class, no state");
+    assert_eq!(clip(151), Some("hth_attack1"), "a state without this family");
+    assert_eq!(clip(67), Some("hth_cast"), "a sequence without a transition mode casts");
+    assert!(!a.skills.contains_key(&92), "a passive row with a state is not an action");
+    assert!(a.notes.iter().all(|n| !n.starts_with("skill ")), "{:?}", a.notes);
+}
+
+#[test]
+fn a_state_at_a_later_step_only_is_the_skills_clip() {
+    let a = actions(&sequence_states(), &plrmode(), &SkillModes::from_rows(&sequence_rows()), "ass", "hth");
+    assert_eq!(a.for_skill(93), Some(&("Later_Step_Sequence".to_string(), "hth_later".to_string())));
+}
+
+#[test]
+fn a_sequence_with_a_state_is_resolved_only_once() {
+    let a = actions(&sequence_states(), &plrmode(), &SkillModes::from_rows(&sequence_rows()), "ass", "stf");
+    assert_eq!(a.notes.iter().filter(|n| n.starts_with("skill 65:")).count(), 1, "{:?}", a.notes);
+    assert_eq!(a.for_skill(65).map(|c| c.1.as_str()), Some("ht2_cast"), "a family without a binding takes hth");
+}
+
+#[test]
+fn a_repurposed_skill_ignores_the_stale_states_of_the_retail_row() {
+    let stale = |name: &str, step: u64| json!({"_name": name, "modeId": 17, "skillIndex": 30, "stepIndex": step, "animationBindings": {"1ht": ["1ht_attack1"]}});
+    let states = json!({"states": [
+        {"_name": "State_Cast", "modeId": 9, "skillIndex": -1, "animationBindings": {"hth": ["hth_cast"], "1ht": ["1ht_cast"]}},
+        stale("Stale_First", 0),
+        stale("Stale_Follow_Up", 1),
+    ]});
+    assert_eq!(skill_action_of(&states, &plrmode(), 30, false, "SC", "1ht").unwrap(), ("State_Cast".into(), "1ht_cast".into(), false));
+    assert_eq!(skill_action_of(&states, &plrmode(), 30, true, "SC", "1ht").unwrap().0, "Stale_First", "the retail row keeps its states");
+    let skills = SkillModes::from_rows(&[row_of(&[("*Id", "30"), ("charclass", ""), ("anim", "SC")])]);
+    let a = actions_of(&states, &plrmode(), &skills, "ama", "1ht", &|_| false);
+    assert_eq!(a.for_skill(30), Some(&("State_Cast".to_string(), "1ht_cast".to_string())));
+    assert!(a.steps.is_empty(), "stale steps are no steps: {:?}", a.steps);
+}
+
+#[test]
+fn the_seqtrans_fallback_does_not_pick_up_a_stale_state() {
+    let states = json!({"states": [
+        {"_name": "State_Cast", "modeId": 9, "skillIndex": -1, "animationBindings": {"hth": ["hth_cast"]}},
+        {"_name": "Stale_Shape_Change", "modeId": 9, "skillIndex": 30, "stepIndex": 0, "animationBindings": {"hth": ["hth_transformation"]}},
+    ]});
+    let skills = SkillModes::from_rows(&[row_of(&[("*Id", "30"), ("charclass", ""), ("anim", "SQ"), ("seqtrans", "SC")])]);
+    let a = actions_of(&states, &plrmode(), &skills, "ama", "hth", &|_| false);
+    assert_eq!(a.for_skill(30), Some(&("State_Cast".to_string(), "hth_cast".to_string())));
+}

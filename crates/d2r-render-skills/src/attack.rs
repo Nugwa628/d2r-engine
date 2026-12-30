@@ -294,7 +294,20 @@ impl ModeTables {
     /// A family without its own record takes the HTH record (HYPOTHESIS, named in the line).
     pub fn mode_s(&self, class: u8, skill: u32, family: &str) -> Result<(f32, String), String> {
         let token = self.tokens.get(usize::from(class)).ok_or(format!("class {class}: no plrtype token"))?;
-        let mode = self.anim.get(&skill).ok_or(format!("skill {skill}: no skills.txt anim"))?;
+        let mut mode = self.anim.get(&skill).ok_or(format!("skill {skill}: no skills.txt anim"))?;
+        // A sequence has no record of its own: its timed rows, else the record of its `seqtrans` mode.
+        if mode.eq_ignore_ascii_case("SQ") {
+            let timed = |f: &str| self.cast_sequence_timing(token, skill, f, None).or_else(|| self.sequence_timing(class, skill, f, 100));
+            if let Some(t) = timed(family) {
+                return Ok((t.cycle_s, t.source));
+            }
+            if family != "hth" && let Some(t) = timed("hth") {
+                return Ok((t.cycle_s, format!("{} (no {family} sequence, HYPOTHESIS)", t.source)));
+            }
+            if let Some((trans, _)) = self.seq.get(&skill).filter(|(trans, _)| trans != "SQ") {
+                mode = trans;
+            }
+        }
         let (ticks, cof) = match mode_ticks(&self.animdata, token, mode, family) {
             Ok(t) => t,
             Err(e) if family != "hth" => {
@@ -1060,5 +1073,27 @@ Jab	10	SQ	A1	1
             }
         }
         assert_eq!(t.mode_s(1, ATTACK, "hth").unwrap().0, 16.0 / 25.0, "SOA1HTH 16 frames at 256");
+    }
+
+    const SEQUENCE_SKILLS: &str = "skill\t*Id\tanim\tseqtrans\tseqnum\nInnate Sequence\t65\tSQ\tA1\t16\nUnknown Rows\t66\tSQ\tA1\t99\nHeld Channel\t230\tSQ\tSQ\t\nCast Sequence\t49\tSQ\tSC\t12\n";
+
+    /// A sequence skill (anim SQ) has no AnimData record of its own: its length comes from its `seqtrans` record.
+    #[test]
+    fn sequence_mode_length_follows_its_sequence_rows() {
+        let t = ModeTables::parse(
+            animdata(&[("AIA1HTH", 13, 256), ("AIA1HT1", 13, 256), ("AIA1HT2", 13, 256), ("SOSCHTH", 14, 256)]),
+            PLRTYPE.as_bytes(),
+            SEQUENCE_SKILLS.as_bytes(),
+        );
+        for (family, ticks) in [("hth", 11), ("ht1", 11), ("ht2", 15)] {
+            let (s, line) = t.mode_s(6, 65, family).unwrap_or_else(|e| panic!("{family}: {e}"));
+            assert_eq!(s, ticks as f32 / 25.0, "{family}: {line}");
+        }
+        let (s, line) = t.mode_s(6, 65, "stf").unwrap();
+        assert_eq!(s, 11.0 / 25.0, "a family without a record takes hth: {line}");
+        let (s, line) = t.mode_s(6, 66, "hth").unwrap();
+        assert_eq!(s, 13.0 / 25.0, "an unlisted sequence plays its seqtrans record: {line}");
+        assert_eq!(t.mode_s(1, 49, "hth").unwrap().0, 19.0 / 25.0, "a cast sequence runs its points at the cast rate");
+        assert!(t.mode_s(6, 230, "hth").is_err(), "a held channel has no length");
     }
 }
