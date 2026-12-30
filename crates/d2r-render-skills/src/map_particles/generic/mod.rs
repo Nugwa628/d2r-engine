@@ -818,7 +818,7 @@ fn stationary_client_a(cx: &Ctx) -> bool {
 }
 
 /// The client do function of a cast: an item-effect cast takes `ItemCltEffect` (> 1) when a handler is registered for it.
-fn client_do_func(row: &Row, item: bool) -> Result<Option<u32>, String> {
+pub(crate) fn client_do_func(row: &Row, item: bool) -> Result<Option<u32>, String> {
     let own = int(row, "ItemCltEffect").filter(|&f| item && f > 1).map(|f| f as u32);
     match own.filter(|&f| lookup(FuncKind::CltDo, f, cltdos(), |h| h.ids(), |h| h.refused()).is_ok()) {
         Some(f) => Ok(Some(f)),
@@ -1033,6 +1033,34 @@ mod tests {
     fn resolve(skill: u32) -> Result<GenericPlan, String> {
         let files = files();
         plan(&|rel| files.get(rel).cloned().ok_or(format!("{rel}: missing")), skill, 1)
+    }
+
+    #[test]
+    fn an_item_cast_shows_a_handler_drawn_cast_overlay_once() {
+        use crate::world_frame::unit_overlay::table_rows::TableRows;
+        let mut files = files();
+        let sheet = String::from_utf8(files[SKILLS_TXT].clone()).unwrap();
+        let overlays = "overlay\tFilename\tAnimRate\tCharacter\nstomp_dust\tstompdust\t256\tcommon\nother_dust\totherdust\t256\tcommon\n";
+        files.insert("data/global/excel/overlay.txt".into(), overlays.as_bytes().to_vec());
+        let read = |path: &str| files.get(path).cloned().ok_or(format!("no file {path}"));
+        let base = tsv_rows(sheet.as_bytes()).iter().find(|r| r["skill"] == "ovl_collide").unwrap().clone();
+        // (cltdofunc, ItemCltEffect, ItemCastOverlay) -> the table's item overlay.
+        for (own, effect, item, table) in [
+            ("75", "", "", None),
+            ("75", "", "stomp_dust", None),
+            ("75", "", "other_dust", Some("other_dust")),
+            ("75", "10", "stomp_dust", None),
+            ("17", "75", "", None),
+            ("75", "17", "", Some("stomp_dust")),
+            ("", "", "", Some("stomp_dust")),
+        ] {
+            let mut row = base.clone();
+            row.extend([("cltdofunc", own), ("ItemCltEffect", effect), ("ItemCastOverlay", item)].map(|(k, v)| (k.to_string(), v.to_string())));
+            let rows = TableRows::build(&[row], &[], &tsv_rows(overlays.as_bytes()), &|_| false);
+            assert_eq!(rows.item_name(959), table, "cltdofunc {own:?} ItemCltEffect {effect:?} ItemCastOverlay {item:?}");
+        }
+        let units = item_plan(&read, 959, 1).unwrap().spawn(&create::fixture::cast([0.0; 3], [0.0, 0.0, 8.0])).unwrap();
+        assert_eq!(units.iter().filter(|u| u.program == "fx/stomp_dust.particles").count(), 1, "the handler draws it once");
     }
 
     #[test]

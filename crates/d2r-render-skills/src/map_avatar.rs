@@ -1347,8 +1347,9 @@ mod tests {
             {"name": "A", "_name": "SKILL_FINDITEM", "modeId": 10, "skillIndex": 9, "stepIndex": 0, "animationBindings": {"hth": ["stale"]}},
         ]));
         assert_eq!(skill_clip_of(&sm, 9, RowIdentity::Changed, "SC").unwrap().1, "stale");
-        assert_eq!(skill_clip_of(&sm, 9, RowIdentity::Renamed("Firebolt Nova"), "SC").unwrap().1, "cast");
-        assert_eq!(skill_clip_of(&sm, 9, RowIdentity::Renamed("Find Item"), "SC").unwrap().1, "stale");
+        let renamed = |name: &str| crate::equip::RenamedRow { name: name.into(), ..Default::default() };
+        assert_eq!(skill_clip_of(&sm, 9, RowIdentity::Renamed(&renamed("Firebolt Nova")), "SC").unwrap().1, "cast");
+        assert_eq!(skill_clip_of(&sm, 9, RowIdentity::Renamed(&renamed("Find Item")), "SC").unwrap().1, "stale");
     }
 
     #[test]

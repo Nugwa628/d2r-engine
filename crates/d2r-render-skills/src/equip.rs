@@ -179,7 +179,14 @@ pub(crate) enum RowIdentity<'a> {
     Retail,
     Changed,
     /// Another skill than the installed row of this id, by its `skill` name.
-    Renamed(&'a str),
+    Renamed(&'a RenamedRow),
+}
+
+/// A renamed row's new `skill` name and the labels of its id's states in the installed machines.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct RenamedRow {
+    pub name: String,
+    pub installed: BTreeSet<String>,
 }
 
 impl RowIdentity<'static> {
@@ -187,18 +194,21 @@ impl RowIdentity<'static> {
         if d2r_assets::skill_identity::retail(id) {
             return Self::Retail;
         }
-        mounted_renames().get(&id).map_or(Self::Changed, |name| Self::Renamed(name))
+        mounted_renames().get(&id).map_or(Self::Changed, Self::Renamed)
     }
 }
 
 impl RowIdentity<'_> {
-    /// The installed states of a renamed row's id present the old skill; authored ones name the new skill.
+    /// A renamed row owns only authored states: none the installed machines hold, and labelled with the whole new name.
     pub(crate) fn names(self, state: &Value) -> bool {
+        let Self::Renamed(row) = self else { return true };
         let squash = |s: &str| s.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
-        match self {
-            Self::Renamed(name) => squash(&state_label(state)).contains(&squash(name)),
-            _ => true,
-        }
+        let (label, name) = (state_label(state), squash(&row.name));
+        !name.is_empty()
+            && !row.installed.contains(&label)
+            && std::iter::once(0)
+                .chain(label.match_indices(|c: char| !c.is_ascii_alphanumeric()).map(|(at, sep)| at + sep.len()))
+                .any(|start| squash(&label[start..]) == name)
     }
 
     pub(crate) fn owns(self, state: &Value, mode_id: Option<u64>) -> bool {
@@ -215,14 +225,37 @@ pub(crate) fn renamed_rows(active: &[u8], base: &[u8]) -> BTreeMap<u32, String> 
     names(active).into_iter().filter(|(id, name)| base.get(id).is_some_and(|b| !b.eq_ignore_ascii_case(name))).collect()
 }
 
-fn mounted_renames() -> &'static BTreeMap<u32, String> {
-    static NONE: BTreeMap<u32, String> = BTreeMap::new();
-    static RENAMES: std::sync::OnceLock<BTreeMap<u32, String>> = std::sync::OnceLock::new();
+/// The class folders of the installed player state machines.
+const PLAYER_FOLDERS: [&str; 8] = ["amazon", "sorceress", "necromancer", "paladin", "barbarian", "druid", "assassin", "warlock"];
+
+/// The renamed rows with their installed state labels; `installed` reads a file of the installed game.
+pub(crate) fn renamed_states(renames: BTreeMap<u32, String>, installed: impl Fn(&str) -> Result<Vec<u8>, String>) -> BTreeMap<u32, RenamedRow> {
+    let mut rows: BTreeMap<u32, RenamedRow> = renames.into_iter().map(|(id, name)| (id, RenamedRow { name, installed: BTreeSet::new() })).collect();
+    for folder in PLAYER_FOLDERS {
+        let path = format!("data/hd/character/player/{folder}/{folder}_state_machine.json");
+        let machine = installed(&path).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()));
+        match machine {
+            Ok(machine) => {
+                for s in machine["states"].as_array().into_iter().flatten() {
+                    if let Some(row) = s["skillIndex"].as_u64().and_then(|id| u32::try_from(id).ok()).and_then(|id| rows.get_mut(&id)) {
+                        row.installed.insert(state_label(s));
+                    }
+                }
+            }
+            Err(e) => eprintln!("equip: installed states of {path} UNRESOLVED ({e}): renamed rows match them by name only"),
+        }
+    }
+    rows
+}
+
+fn mounted_renames() -> &'static BTreeMap<u32, RenamedRow> {
+    static NONE: BTreeMap<u32, RenamedRow> = BTreeMap::new();
+    static RENAMES: std::sync::OnceLock<BTreeMap<u32, RenamedRow>> = std::sync::OnceLock::new();
     let Some(gf) = d2r_assets::gamefiles::active().filter(|gf| gf.has_overlays()) else { return &NONE };
     RENAMES.get_or_init(|| {
         const SKILLS: &str = "data/global/excel/skills.txt";
         match gf.read(SKILLS).and_then(|active| Ok(renamed_rows(&active, &gf.read_base(SKILLS)?))) {
-            Ok(rows) => rows,
+            Ok(rows) => renamed_states(rows, |path| gf.read_base(path).map_err(|e| e.to_string())),
             Err(e) => {
                 eprintln!("equip: renamed skill rows UNRESOLVED ({e}): changed rows match states by plrmode only");
                 BTreeMap::new()

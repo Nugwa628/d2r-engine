@@ -837,6 +837,10 @@ fn a_sequence_without_a_transition_mode_follows_use_attack_rate() {
     }
 }
 
+fn renamed(name: &str) -> RowIdentity<'static> {
+    RowIdentity::Renamed(Box::leak(Box::new(RenamedRow { name: name.into(), ..Default::default() })))
+}
+
 /// (id, renamed `skill`, `anim`, the installed state of the id) of every audited collision.
 const COLLISIONS: [(i64, &str, &str, &str); 28] = [
     (15, "Shunpo", "A1", "PoisonJavelin_Seq"),
@@ -876,7 +880,7 @@ fn a_renamed_row_takes_no_installed_state_even_of_its_own_plrmode() {
         let mode = mode_id(&p, anim).unwrap();
         let state = |label: &str, clip: &str| json!({"_name": label, "modeId": mode, "skillIndex": id, "stepIndex": 0, "animationBindings": {"hth": [clip]}});
         let stale = json!({"states": [state(installed, "stale")]});
-        let row = RowIdentity::Renamed(name);
+        let row = renamed(name);
         assert!(own_states(&stale, &p, id as u32, row, anim).is_empty(), "{id} {name}: {installed}");
         let authored = json!({"states": [state(installed, "stale"), state(&format!("Authored_{name}"), "own")]});
         assert_eq!(skill_action_of(&authored, &p, id as u32, row, anim, "hth").unwrap().1, "own", "{id} {name}");
@@ -906,7 +910,7 @@ fn a_sequence_whose_state_lacks_the_family_plays_its_seqtrans() {
     ]});
     let sq = |trans: &str, rate: &str| SkillModes::from_rows(&[row_of(&[("*Id", "309"), ("charclass", "ama"), ("anim", "SQ"), ("seqtrans", trans), ("UseAttackRate", rate)])]);
     for (trans, rate, clip) in [("A1", "", "1ht_attack1"), ("SQ", "1", "1ht_attack1"), ("SQ", "", "hth_cast")] {
-        let a = actions_of(&states, &plrmode(), &sq(trans, rate), "ama", "1ht", &|_| RowIdentity::Renamed("Enfilade"));
+        let a = actions_of(&states, &plrmode(), &sq(trans, rate), "ama", "1ht", &|_| renamed("Enfilade"));
         assert_eq!(a.for_skill(309).map(|c| c.1.as_str()), Some(clip), "{trans} {rate}");
     }
 }
@@ -922,18 +926,20 @@ fn mod_data_binds_no_stale_state_and_withholds_no_audited_skill() {
     let read = |dir: &std::path::Path, rel: &str| std::fs::read(dir.join(rel)).unwrap_or_else(|e| panic!("{}: {e}", dir.join(rel).display()));
     const SKILLS: &str = "data/global/excel/skills.txt";
     let skills_txt = read(&active, SKILLS);
-    let renames: &'static BTreeMap<u32, String> = Box::leak(Box::new(renamed_rows(&skills_txt, &read(&base, SKILLS))));
-    let row = move |id: u32| renames.get(&id).map_or(RowIdentity::Changed, |n| RowIdentity::Renamed(n));
+    let rows_renamed = renamed_states(renamed_rows(&skills_txt, &read(&base, SKILLS)), |path| std::fs::read(base.join(path)).map_err(|e| e.to_string()));
+    let renames: &'static BTreeMap<u32, RenamedRow> = Box::leak(Box::new(rows_renamed));
+    let row = move |id: u32| renames.get(&id).map_or(RowIdentity::Changed, RowIdentity::Renamed);
     let rows = crate::attack::tsv(&skills_txt);
     let skills = SkillModes::from_rows(&rows);
     let p = crate::attack::tsv(&read(&base, "data/global/excel/plrmode.txt"));
     let timing = crate::attack::ModeTables::parse(read(&active, "data/global/animdata.d2"), &read(&base, "data/global/excel/plrtype.txt"), &skills_txt);
     for (id, name, ..) in COLLISIONS {
-        assert_eq!(renames.get(&(id as u32)).map(String::as_str), Some(name), "{id}");
+        assert_eq!(renames.get(&(id as u32)).map(|r| r.name.as_str()), Some(name), "{id}");
     }
     assert!(!renames.contains_key(&143), "a retuned row, not a renamed one");
     let id_of = |skill: &str| rows.iter().find(|r| r.get("skill").is_some_and(|s| s == skill)).and_then(|r| r["*Id"].parse::<u32>().ok()).unwrap_or_else(|| panic!("{skill}"));
     let audited = ["Blood Hatred", "Angel of Death", "Enfilade", "Exorcism", "Left Hand Swing"].map(id_of);
+    let mut authored: BTreeSet<u32> = [27, 65, 68, 177, 309, 326, 352, 462, 672, 724, 821, 844, 924, 1036].into();
     let classes = [("ama", "amazon"), ("sor", "sorceress"), ("nec", "necromancer"), ("pal", "paladin"), ("bar", "barbarian"), ("dru", "druid"), ("ass", "assassin")];
     for (class, (code, folder)) in classes.into_iter().enumerate() {
         let states: Value = serde_json::from_slice(&read(&active, &format!("data/hd/character/player/{folder}/{folder}_state_machine.json"))).unwrap();
@@ -941,6 +947,10 @@ fn mod_data_binds_no_stale_state_and_withholds_no_audited_skill() {
             let bound: Vec<String> = own_states(&states, &p, id as u32, row(id as u32), anim).iter().map(|s| state_label(s.1)).collect();
             assert!(bound.is_empty(), "{folder} {id} {name}: {bound:?}");
         }
+        authored.retain(|&id| {
+            let anim = skills.mode_of.get(&id).map_or("", String::as_str);
+            own_states(&states, &p, id, row(id), anim).is_empty()
+        });
         for family in ["hth", "bow", "xbw", "stf", "1hs", "1ht", "2hs", "2ht", "1js", "1jt", "1ss", "1st", "ht1", "ht2"] {
             let a = actions_of(&states, &p, &skills, code, family, &row);
             for id in audited {
@@ -949,4 +959,26 @@ fn mod_data_binds_no_stale_state_and_withholds_no_audited_skill() {
             }
         }
     }
+    assert!(authored.is_empty(), "authored states no longer bound: {authored:?}");
+}
+
+#[test]
+fn a_renamed_row_matches_only_the_whole_new_name() {
+    let states = json!({"states": [
+        {"_name": "SKILL_FINDITEM", "modeId": 9, "skillIndex": 142, "stepIndex": 0, "animationBindings": {"hth": ["stale"]}},
+        {"_name": "!!!", "modeId": 9, "skillIndex": 142, "stepIndex": 0, "animationBindings": {"hth": ["junk"]}},
+    ]});
+    for name in ["Item", "Find", "!!!", "", "\u{706b}"] {
+        assert!(own_states(&states, &plrmode(), 142, renamed(name), "SC").is_empty(), "{name:?}");
+    }
+}
+
+#[test]
+fn a_renamed_row_takes_no_installed_state_even_when_its_label_ends_in_the_new_name() {
+    let state = |label: &str| json!({"_name": label, "modeId": 9, "skillIndex": 223, "stepIndex": 0, "animationBindings": {"hth": ["clip"]}});
+    let installed = serde_json::to_vec(&json!({"states": [state("Transformation_werewolf")]})).unwrap();
+    let rows = renamed_states(BTreeMap::from([(223, "Werewolf".to_string())]), |_| Ok(installed.clone()));
+    let row = RowIdentity::Renamed(&rows[&223]);
+    assert!(!row.names(&state("Transformation_werewolf")));
+    assert!(row.names(&state("Authored_Werewolf")));
 }

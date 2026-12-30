@@ -401,18 +401,23 @@ impl OtherCasts {
     }
 
     fn queue_overlays(&mut self, owner: StagedOverlayOwner, rows: SkillOverlays, shaped: bool, origin: [f32; 3], target: [f32; 3]) {
-        self.cast_overlays.extend(rows.on_cast(shaped).map(|row| (owner, row)));
-        self.queue_target(rows.target, origin, target);
+        self.queue(owner, rows.on_cast(shaped), rows.target, origin, target);
     }
 
     fn queue_item_overlays(&mut self, owner: StagedOverlayOwner, rows: SkillOverlays, origin: [f32; 3], target: [f32; 3]) {
-        self.cast_overlays.extend(rows.item.map(|row| (owner, row)));
-        self.queue_target(rows.target, origin, target);
+        self.queue(owner, rows.item, rows.target, origin, target);
     }
 
-    fn queue_target(&mut self, row: Option<u16>, origin: [f32; 3], target: [f32; 3]) {
-        let apart = (target[0] - origin[0]).hypot(target[2] - origin[2]) > OWN_TARGET;
-        self.target_overlays.extend(row.filter(|_| apart).map(|row| (target, row)));
+    /// A self-targeted `tgtoverlay` follows the caster, once per overlay row.
+    fn queue(&mut self, owner: StagedOverlayOwner, caster: impl IntoIterator<Item = u16>, on_target: Option<u16>, origin: [f32; 3], target: [f32; 3]) {
+        let first = self.cast_overlays.len();
+        self.cast_overlays.extend(caster.into_iter().map(|row| (owner, row)));
+        let Some(row) = on_target else { return };
+        if (target[0] - origin[0]).hypot(target[2] - origin[2]) > OWN_TARGET {
+            self.target_overlays.push((target, row));
+        } else if !self.cast_overlays[first..].contains(&(owner, row)) {
+            self.cast_overlays.push((owner, row));
+        }
     }
 
     /// The target overlays to play, once.
@@ -778,11 +783,36 @@ mod tests {
         assert_eq!(casts.take_cast_overlays(), [(owner, 1), (owner, 4)]);
         assert_eq!(casts.take_target_overlays(), [(target, 3)]);
         casts.queue_overlays(owner, rows, true, origin, origin);
-        assert_eq!(casts.take_cast_overlays(), [(owner, 1), (owner, 5)]);
-        assert!(casts.take_target_overlays().is_empty(), "a cast on the caster has no separate target");
+        assert_eq!(casts.take_cast_overlays(), [(owner, 1), (owner, 5), (owner, 3)]);
+        assert!(casts.take_target_overlays().is_empty(), "a self-target overlay follows the caster");
         casts.queue_item_overlays(owner, rows, origin, target);
         assert_eq!(casts.take_cast_overlays(), [(owner, 2)], "an item cast plays no start overlay");
         assert_eq!(casts.take_target_overlays(), [(target, 3)]);
+    }
+
+    #[test]
+    fn a_self_targeted_tgtoverlay_is_dropped_only_when_the_caster_already_plays_it() {
+        let owner = StagedOverlayOwner::Local(9);
+        let at = [2.0, 0.0, 2.0];
+        for (cast, item, target, want) in [
+            (Some(1), Some(1), 3, vec![1, 3]),
+            (None, None, 3, vec![3]),
+            (Some(3), Some(3), 3, vec![3]),
+        ] {
+            let rows = SkillOverlays { cast, item, target: Some(target), ..Default::default() };
+            let want: Vec<_> = want.into_iter().map(|row| (owner, row)).collect();
+            let mut casts = OtherCasts::default();
+            casts.queue_overlays(owner, rows, false, at, at);
+            assert_eq!(casts.take_cast_overlays(), want);
+            casts.queue_item_overlays(owner, rows, at, at);
+            assert_eq!(casts.take_cast_overlays(), want);
+            assert!(casts.take_target_overlays().is_empty());
+        }
+        let rows = SkillOverlays { cast: Some(3), target: Some(3), ..Default::default() };
+        let mut casts = OtherCasts::default();
+        casts.queue_overlays(owner, rows, false, at, [9.0, 0.0, 2.0]);
+        assert_eq!(casts.take_cast_overlays(), [(owner, 3)]);
+        assert_eq!(casts.take_target_overlays(), [([9.0, 0.0, 2.0], 3)], "another place keeps its own copy");
     }
 
     #[test]

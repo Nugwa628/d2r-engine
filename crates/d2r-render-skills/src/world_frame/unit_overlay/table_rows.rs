@@ -3,6 +3,7 @@
 use super::{OverlayAsset, HOLDS, OVERLAY_ASSETS};
 use crate::map_particles::cast::{tsv_rows, SKILLS_TXT};
 use crate::map_particles::castapi::castoverlay::OVERLAY_TXT;
+use crate::map_particles::generic::client_do_func;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -15,7 +16,7 @@ const SKILL_STATES: [&str; 6] = ["aurastate", "auratargetstate", "passivestate",
 const STATE_LOOPS: [&str; 4] = ["overlay1", "overlay2", "overlay3", "overlay4"];
 
 /// The cltdofunc that draws the skill's cast overlay itself (75, screen shake).
-const CLIENT_PLAYS_CAST_OVERLAY: &str = "75";
+const CLIENT_PLAYS_CAST_OVERLAY: u32 = 75;
 
 type Row = BTreeMap<String, String>;
 
@@ -61,7 +62,7 @@ fn find(assets: &'static [OverlayAsset], id: u16, name: &str) -> Option<&'static
 }
 
 impl TableRows {
-    fn build(skills: &[Row], states: &[Row], overlays: &[Row], retail: &dyn Fn(u32) -> bool) -> Self {
+    pub(crate) fn build(skills: &[Row], states: &[Row], overlays: &[Row], retail: &dyn Fn(u32) -> bool) -> Self {
         let by_name: BTreeMap<String, usize> = overlays.iter().enumerate().rev()
             .filter_map(|(i, r)| Some((cell(r, "overlay")?.to_ascii_lowercase(), i))).collect();
         let by_state: BTreeMap<String, &Row> = states.iter().rev().filter_map(|r| Some((cell(r, "state")?.to_ascii_lowercase(), r))).collect();
@@ -74,8 +75,11 @@ impl TableRows {
         for skill in skills.iter() {
             let Some(id) = cell(skill, "*Id").and_then(|v| v.parse::<u32>().ok()) else { continue };
             let row_of = |column: &str| cell(skill, column).and_then(|name| variants(name).next());
-            let own = if cell(skill, "cltdofunc") == Some(CLIENT_PLAYS_CAST_OVERLAY) { None } else { row_of("castoverlay") };
-            let item = row_of("ItemCastOverlay").or(own);
+            let cast_row = row_of("castoverlay");
+            let own = cast_row.filter(|_| cell(skill, "cltdofunc").and_then(|v| v.parse().ok()) != Some(CLIENT_PLAYS_CAST_OVERLAY));
+            // The item cast's effective client function may draw `castoverlay` itself.
+            let drawn = cast_row.filter(|_| client_do_func(skill, true) == Ok(Some(CLIENT_PLAYS_CAST_OVERLAY)));
+            let item = row_of("ItemCastOverlay").or(cast_row).filter(|&row| Some(row) != drawn);
             // Item casts of retail skills have no hand-coded presenter, so their item overlay comes from here too.
             if retail(id) {
                 if cell(skill, "ItemCastOverlay").is_some() || cell(skill, "ItemCltEffect").is_some() {
@@ -127,6 +131,15 @@ impl TableRows {
             (skill, SkillOverlays { cast, item, target, start, revert, stops_spin })
         }).filter(|(_, rows)| *rows != SkillOverlays::default()).collect();
         out
+    }
+}
+
+#[cfg(test)]
+impl TableRows {
+    /// The name of the item overlay row of `skill`.
+    pub(crate) fn item_name(&self, skill: u32) -> Option<&str> {
+        let id = self.skills.get(&skill)?.item?;
+        self.once.iter().find(|a| a.id == id).map(|a| a.name)
     }
 }
 
@@ -271,8 +284,11 @@ mod tests {
             let Some(id) = cell(skill, "*Id").and_then(|v| v.parse::<u32>().ok()) else { continue };
             let got = rows.skills.get(&id).copied().unwrap_or_default();
             let start = cell(skill, "cltstfunc");
+            let handler_drawn = client_do_func(skill, true) == Ok(Some(CLIENT_PLAYS_CAST_OVERLAY))
+                && cell(skill, "ItemCastOverlay").zip(cell(skill, "castoverlay")).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+            assert!(!handler_drawn || got.item.is_none(), "skill {id}: the handler's overlay twice");
             for (i, (want, have)) in [
-                (named(skill, "ItemCastOverlay"), got.item),
+                (named(skill, "ItemCastOverlay") && !handler_drawn, got.item),
                 (named(skill, "tgtoverlay"), got.target),
                 (start == Some("45") && named(skill, "cltoverlaya"), got.start),
                 (start == Some("45") && named(skill, "cltoverlayb"), got.revert),
