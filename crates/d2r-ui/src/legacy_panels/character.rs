@@ -1,8 +1,11 @@
 //! Classic `800x600` Character Sheet (`characterstatspanel.json`, `invchar6.dc6` frames `0..4`).
 
 use crate::assets::Files;
-use crate::character_panel::{grouped_thousands, Attribute, CharacterSheet, Measured};
+use crate::character_panel::{computed_value_tip, grouped_thousands, Attribute, CharacterSheet, Measured};
 use crate::draw::DrawList;
+use crate::legacy_overlay::{
+    draw_legacy_tooltip, LegacyTooltipFrame, LegacyTooltipLine, LegacyTooltipPlacement,
+};
 use crate::legacy_assets::{
     draw_sprite_frame, paths, ClassicFontId, ClassicTextColor, LegacyTextAlign, LegacyUiAssets,
     LegacyUiRect, LegacyUiSpace,
@@ -75,6 +78,68 @@ fn format_rating(m: Measured<u32>) -> String {
         Measured::One(v) => v.to_string(),
         Measured::Two(a, b) => format!("{a}\n{b}"),
     }
+}
+
+/// The classic value boxes with a computed tooltip, as `(layout path, panel-local x, y, w, h)`.
+const VALUE_TIP_BOXES: [(&str, [f32; 4]); 14] = [
+    ("StrengthStat", [75.0, 83.0, 40.0, 17.0]),
+    ("DexStat", [75.0, 145.0, 40.0, 17.0]),
+    ("VitalityStat", [75.0, 231.0, 40.0, 17.0]),
+    ("EnergyStat", [75.0, 292.0, 40.0, 17.0]),
+    ("LeftSkillStats/Rating/AttackRatingStat", [271.0, 145.0, 40.0, 20.0]),
+    ("RightSkillStats/Rating/AttackRatingStat", [271.0, 167.0, 40.0, 20.0]),
+    ("ArmorClass", [272.0, 191.0, 37.0, 20.0]),
+    ("MaxStamina", [232.0, 229.0, 40.0, 20.0]),
+    ("MaxHP", [232.0, 253.0, 40.0, 20.0]),
+    ("MaxMana", [232.0, 290.0, 40.0, 20.0]),
+    ("FireText", [271.0, 330.0, 42.0, 19.0]),
+    ("ColdText", [271.0, 354.0, 42.0, 19.0]),
+    ("LightningText", [271.0, 378.0, 42.0, 19.0]),
+    ("PoisonText", [271.0, 402.0, 42.0, 19.0]),
+];
+
+/// The value box under the cursor and its tooltip text.
+pub fn hovered_value_tip(
+    panel: LegacyUiRect,
+    sheet: &CharacterSheet<'_>,
+    cursor: Option<[f32; 2]>,
+) -> Option<(LegacyUiRect, String)> {
+    let cursor = cursor?;
+    let (path, rect) = VALUE_TIP_BOXES.iter().find_map(|&(path, [x, y, w, h])| {
+        let rect = local_rect([panel.x, panel.y], x, y, w, h);
+        rect.contains(cursor).then_some((path, rect))
+    })?;
+    let hidden = (path.starts_with("Left") && sheet.left.rating_row == Some(false))
+        || (path.starts_with("Right") && sheet.right.rating_row == Some(false));
+    if hidden {
+        return None;
+    }
+    computed_value_tip(path, sheet, None).map(|text| (rect, text))
+}
+
+/// Draws the hovered value's tooltip; call after every side panel so none covers it.
+pub fn draw_character_tooltip(
+    list: &mut DrawList,
+    space: &LegacyUiSpace,
+    assets: &LegacyUiAssets,
+    files: &dyn Files,
+    frame: &LegacyCharacterFrame<'_>,
+    input: &LegacyPanelInput,
+) -> Option<LegacyUiRect> {
+    let panel = panel_rect(space, PanelSide::Left);
+    let (anchor_legacy, text) = hovered_value_tip(panel, &frame.sheet, input.cursor_legacy)?;
+    let lines: Vec<_> = text
+        .split('\n')
+        .map(|line| LegacyTooltipLine::new(line, ClassicTextColor::White))
+        .collect();
+    let tooltip = LegacyTooltipFrame {
+        lines: &lines,
+        anchor_legacy,
+        placement: LegacyTooltipPlacement::AboveAnchor,
+        use_9slice_border: false,
+        font: ClassicFontId::Font16,
+    };
+    draw_legacy_tooltip(list, space, assets, files, &tooltip)
 }
 
 /// Draws the authentic classic Character Sheet on the left `320x432` panel (`invchar6.dc6` f0..3)

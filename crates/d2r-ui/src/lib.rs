@@ -12,6 +12,7 @@ pub mod advanced_stats_panel;
 pub mod bindings;
 pub mod belt_panel;
 pub mod character_panel;
+pub mod character_tooltips;
 pub mod chronicle;
 pub mod item_tooltip;
 pub mod item_stat_lines; // classes: item tooltip property lines from decoded stat lists
