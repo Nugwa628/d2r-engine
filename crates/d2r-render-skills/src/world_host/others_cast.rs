@@ -111,7 +111,7 @@ mod tests {
     use crate::locomotion::{HeroMotion, Locomotion as L};
 
     fn cast(serial: u32) -> OtherPlayerPose {
-        OtherPlayerPose::Cast { skill: 36, serial, target_hd: Some([1., 0.]), stand: HeroMotion { mode: L::Neutral, rate: 1. }, rates: None }
+        OtherPlayerPose::Cast { level: None, skill: 36, serial, target_hd: Some([1., 0.]), stand: HeroMotion { mode: L::Neutral, rate: 1. }, rates: None }
     }
 
     #[test]
@@ -152,7 +152,7 @@ mod tests {
         };
         let standing = frame(&|_, _, _| OtherPlayerPose::Loco(stand));
         o.sample(&standing, &floor, 0.016);
-        let casting = |serial: u32| frame(&|_, skill, to| OtherPlayerPose::Cast { skill, serial, target_hd: Some(to), stand, rates: None });
+        let casting = |serial: u32| frame(&|_, skill, to| OtherPlayerPose::Cast { level: None, skill, serial, target_hd: Some(to), stand, rates: None });
         o.sample(&casting(1), &floor, 0.016);
         for (id, _, _, skill, to) in &units {
             let a = o.cast_anchor(*id).expect("drawn");
@@ -188,7 +188,7 @@ mod tests {
         }
         assert!(units.iter().all(|(id, ..)| !o.acting(*id) && o.cast_anchor(*id).unwrap().cast.is_none()), "the clips ended");
         // an unknown skill is a note, not a panic
-        o.sample(&frame(&|_, _, to| OtherPlayerPose::Cast { skill: 9_999, serial: 3, target_hd: Some(to), stand, rates: None }), &floor, 0.016);
+        o.sample(&frame(&|_, _, to| OtherPlayerPose::Cast { level: None, skill: 9_999, serial: 3, target_hd: Some(to), stand, rates: None }), &floor, 0.016);
         assert!(o.cast_anchor(7).unwrap().cast.is_none());
     }
 }

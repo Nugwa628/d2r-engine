@@ -2629,6 +2629,26 @@ impl Scene {
                 let programs = Arc::new(crate::map_draw::OriginalPrograms::load(&root).map_err(|e| e.to_string())?);
                 #[cfg(feature = "map-scene")]
                 let mut pair_sent = [false; 2];
+                // Deliver the primary before starting any optional tile material work.
+                // Both admission paths share one scene-local sender. Its last drop
+                // closes the receiver before SceneWorkers finishes joining children.
+                let deliver = {
+                    #[cfg(feature = "map-scene")]
+                    let (requests, dev, queue, domain, gate) = (gr::secondary::Requests::default(),
+                        dev_w.clone(), queue_w.clone(), grass_w.clone(), submission_gate.clone());
+                    Arc::new(move |_workers: &super::scene_workers::Spawner, done: &mpsc::Sender<ExtraMsg>,
+                        k: String, w: Window, src: RendererPrepared, grass: ExtraGrass| {
+                        #[cfg(feature = "map-scene")]
+                        let job = grass.as_ref().and_then(|r| r.as_ref().ok()).and_then(|g| requests.prepare(g, &src));
+                        if done.send(ExtraMsg::Grass(k, w, grass)).is_err() { return false; }
+                        #[cfg(feature = "map-scene")]
+                        if let (Some(job), Some(d)) = (job, &domain) {
+                            requests.enqueue(_workers, &dev, &queue, d, &gate, job);
+                        }
+                        drop(src);
+                        true
+                    })
+                };
                 // 878c: grass placement/atlas prebuilt off the frame thread.
                 let grass_of = move |src: &RendererPrepared| -> ExtraGrass {
                     let grass = grass_on.then(|| {
@@ -2652,12 +2672,12 @@ impl Scene {
                 let (grass_inline, grass_tx) = if foliage_facts_early() {
                     let (tx, rx) = mpsc::channel::<(String, Window, RendererPrepared)>();
                     let done = extra_done_tx.clone();
+                    let deliver = deliver.clone();
                     _children
-                        .spawn("906 grass facts (early)".into(), move |_| {
+                        .spawn("906 grass facts (early)".into(), move |children| {
                             while let Ok((k, w, src)) = rx.recv() {
                                 let grass = grass_of(&src);
-                                drop(src);
-                                if done.send(ExtraMsg::Grass(k, w, grass)).is_err() {
+                                if !deliver(children, &done, k, w, src, grass) {
                                     break;
                                 }
                             }
@@ -2741,8 +2761,7 @@ impl Scene {
                         (None, Some(g)) => g(&src),
                         (None, None) => None,
                     };
-                    drop(src);
-                    if extra_done_tx.send(ExtraMsg::Foliage(k.clone(), w.clone(), foliage)).is_err() || extra_done_tx.send(ExtraMsg::Grass(k, w, grass)).is_err() {
+                    if extra_done_tx.send(ExtraMsg::Foliage(k.clone(), w.clone(), foliage)).is_err() || !deliver(_children, &extra_done_tx, k, w, src, grass) {
                         break;
                     }
                 }
@@ -3164,8 +3183,11 @@ impl Scene {
         }
         self.dropper.drop_after_frame(f, (self.bound.remove(k), self.bound_models.remove(k), removed_caster, removed_alpha));
         self.dropper.drop_after_frame(f, self.grass_dom.as_ref().and_then(|d| d.height.as_ref()).and_then(|h| h.remove_terrain(k))); // grass B1
-        if let Some(g) = self.bound_grass.remove(k) {
-            self.dropper.drop_after_frame(f, g);
+        if let Some(mut g) = self.bound_grass.remove(k) {
+            // Remove the source with its terrain. A deferred destructor must
+            // never unregister a later occupant of this key.
+            let retired = g.detach_frame();
+            self.dropper.drop_after_frame(f, (g, retired));
             if self.grass_released.remove(k) {
                 // bank_template P3: a payload-less window is re-produced before it binds again.
                 if let Some((c, p)) = src.prepared.get(k).and_then(|c| Some((c, c.prepared.as_ref()?))) {

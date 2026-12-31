@@ -28,6 +28,9 @@ pub mod height;
 pub mod grass_frame; // grassref hook: grass/Clutter game world frame (own file)
 #[path = "map_grass_frame.rs"]
 pub mod frame_grass;
+#[cfg(feature = "map-scene")]
+#[path = "map_grass_secondary.rs"]
+pub(crate) mod secondary;
 
 #[path = "town_grass_density.rs"]
 mod town_grass_density;
@@ -117,15 +120,22 @@ impl AtlasShare {
         self.counts[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(e.0.clone())
     }
-    /// Registers a fully uploaded atlas; false when another window registered the key first.
-    fn register(&self, key: &str, t: &wgpu::Texture) -> bool {
-        let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        if m.contains_key(key) {
-            return false;
-        }
-        m.insert(key.to_string(), (t.clone(), 1));
-        self.counts[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        true
+    /// Publish this submitted texture or acquire the existing one under
+    /// the same lock. Return the duplicate to the pool outside the lock.
+    fn publish(&self, key: &str, fresh: wgpu::Texture, pool: &pl::GrassPool) -> wgpu::Texture {
+        let winner = {
+            let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((texture, holds)) = m.get_mut(key) else {
+                m.insert(key.to_owned(), (fresh.clone(), 1));
+                self.counts[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return fresh;
+            };
+            *holds += 1;
+            self.counts[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            texture.clone()
+        };
+        pool.give_texture(fresh);
+        winner
     }
     /// The texture once its last window released it.
     fn release(&self, key: &str) -> Option<wgpu::Texture> {
@@ -242,7 +252,15 @@ pub struct GrassFacts {
     biome: String,
     /// Window-independent GPU objects (placement inputs/records and the atlas),
     /// created on the facts worker (878c) and taken by the frame-thread bind.
-    prebuilt: std::sync::Mutex<Option<(pl::WindowPlacement, wgpu::Texture, Vec<pl::PendingTextureCopy>, Option<AtlasLease>)>>,
+    prebuilt: Mutex<Option<Prebuilt>>,
+}
+
+struct Prebuilt {
+    placement: pl::WindowPlacement,
+    atlas: wgpu::Texture,
+    lease: Option<AtlasLease>,
+    #[cfg(feature = "map-scene")]
+    pending: Option<Box<secondary::Pending>>,
 }
 impl GrassFacts {
     fn window_constants(&self) -> Result<[Vec<u8>; 4]> {
@@ -311,41 +329,77 @@ impl GrassFacts {
         // ExecuteCommandLists / command list Reset; the frame before showed 16-23 ms
         // completion latency for a 2.2-2.7 ms frame). Same bytes, same order.
         let staged = placement.take_pending();
-        let pieces: Vec<_> = staged.iter().chain(copies.iter()).flat_map(|c| c.pieces(PREBUILD_CHUNK_BYTES).into_iter().map(move |p| (c, p))).collect();
-        let mut at = 0;
-        while at < pieces.len() {
-            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("900c grass prebuild staged copies") });
-            let mut bytes = 0u64;
-            while at < pieces.len() && (bytes == 0 || bytes + pieces[at].1 .3 <= PREBUILD_CHUNK_BYTES) {
-                let (c, (layer, y0, y1, b)) = pieces[at];
-                c.encode_rows(&mut enc, layer, y0, y1);
-                bytes += b;
-                at += 1;
-            }
-            let commands = enc.finish();
-            let done = {
-                let _submission = gate.map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()));
-                queue.submit([commands]);
-                crate::submit_log::submitted(queue, "grass_prebuild", bytes);
-                (at < pieces.len()).then(|| {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    // wgpu can flush pending writes while registering the callback.
-                    queue.on_submitted_work_done(move || {
-                        let _ = tx.send(());
-                    });
-                    rx
-                })
-            };
-            if let Some(done) = done {
-                wait_submitted(device, done);
-            }
-        }
+        // An existing share is already acquired. Balance it even on submission failure.
+        let hold = || AtlasLease { key: key.clone(), share: d.atlas_share.clone(), pool: d.grass_pool.clone() };
+        let mut lease = shared.is_some().then(hold);
+        submit_grass_copies(device, queue, gate, &staged, &copies, || true)?;
         drop((staged, copies));
-        // Registered only after its copies were submitted (later windows sample it after them).
-        let key = (shared.is_some() || d.atlas_share.register(&key, &atlas)).then(|| AtlasLease { key, share: d.atlas_share.clone(), pool: d.grass_pool.clone() });
-        *self.prebuilt.lock().map_err(|_| bad("prebuilt poisoned"))? = Some((placement, atlas, vec![], key));
+        let atlas = if lease.is_some() { atlas } else {
+            let texture = d.atlas_share.publish(&key, atlas, &d.grass_pool);
+            lease = Some(hold());
+            texture
+        };
+        *self.prebuilt.lock().map_err(|_| bad("prebuilt poisoned"))? = Some(Prebuilt {
+            placement, atlas, lease,
+            #[cfg(feature = "map-scene")]
+            pending: None,
+        });
         Ok(t0.elapsed().as_secs_f64() * 1e3)
     }
+}
+fn submit_grass_copies(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    gate: Option<&Mutex<()>>,
+    staged: &[pl::PendingTextureCopy],
+    copies: &[pl::PendingTextureCopy],
+    wanted: impl Fn() -> bool,
+) -> Result<()> {
+    let pieces: Vec<_> = staged
+        .iter()
+        .chain(copies.iter())
+        .flat_map(|c| {
+            c.pieces(PREBUILD_CHUNK_BYTES)
+                .into_iter()
+                .map(move |p| (c, p))
+        })
+        .collect();
+    let mut at = 0;
+    while at < pieces.len() {
+        if !wanted() {
+            return Err(bad("grass prebuild cancelled"));
+        }
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("900c grass prebuild staged copies"),
+        });
+        let mut bytes = 0u64;
+        while at < pieces.len() && (bytes == 0 || bytes + pieces[at].1.3 <= PREBUILD_CHUNK_BYTES) {
+            let (c, (layer, y0, y1, b)) = pieces[at];
+            c.encode_rows(&mut enc, layer, y0, y1);
+            bytes += b;
+            at += 1;
+        }
+        let commands = enc.finish();
+        let done = {
+            let _submission = gate.map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()));
+            if queue.submit([commands]).is_none() {
+                return Err(bad("grass prebuild submission refused"));
+            }
+            crate::submit_log::submitted(queue, "grass_prebuild", bytes);
+            (at < pieces.len()).then(|| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                // wgpu can flush pending writes while registering the callback.
+                queue.on_submitted_work_done(move || {
+                    let _ = tx.send(());
+                });
+                rx
+            })
+        };
+        if let Some(done) = done {
+            wait_submitted(device, done);
+        }
+    }
+    Ok(())
 }
 /// 900e: staging bytes per grass prebuild submission (~1-2 ms of upload copy).
 pub const PREBUILD_CHUNK_BYTES: u64 = 16 << 20;
@@ -451,9 +505,7 @@ pub fn grass_facts_for_biome(source: &RendererPrepared, biome: Option<&str>) -> 
 
 impl Drop for GrassWindow {
     fn drop(&mut self) {
-        if let Some((frame, key)) = &self.frame_grass {
-            frame.unregister(key);
-        }
+        let _retired = self.detach_frame();
         if let Some(pool) = &self.grass_pool {
             // A shared atlas returns through its lease (dropped with the window).
             if self.atlas_lease.is_none() {
@@ -517,6 +569,62 @@ impl GrassOwners {
     }
 }
 
+/// Consume a registration on eviction. A deferred drop then has no key
+/// left with which to remove the next occupant of this slot.
+struct FrameRegistration<R, T> {
+    owner: Arc<R>,
+    key: Option<String>,
+    remove: fn(&R, &str) -> Option<T>,
+}
+impl<R, T> FrameRegistration<R, T> {
+    fn new(owner: Arc<R>, key: String, remove: fn(&R, &str) -> Option<T>) -> Self {
+        Self {
+            owner,
+            key: Some(key),
+            remove,
+        }
+    }
+    fn detach(&mut self) -> Option<T> {
+        (self.remove)(&self.owner, &self.key.take()?)
+    }
+}
+impl<R, T> Drop for FrameRegistration<R, T> {
+    fn drop(&mut self) {
+        drop(self.detach());
+    }
+}
+
+#[test]
+fn late_grass_release_preserves_same_key_replacement() {
+    use std::collections::HashMap;
+    type Owners = Mutex<HashMap<String, Arc<u8>>>;
+    fn remove(owners: &Owners, key: &str) -> Option<Arc<u8>> {
+        owners.lock().unwrap().remove(key)
+    }
+    let owners = Arc::new(Owners::default());
+    let bind = |tag| {
+        let key = "64-128".to_owned();
+        let lease = Arc::new(tag);
+        let held = Arc::downgrade(&lease);
+        assert!(owners.lock().unwrap().insert(key.clone(), lease).is_none());
+        (FrameRegistration::new(owners.clone(), key, remove), held)
+    };
+    let (mut old, first) = bind(1u8);
+    let retired = old.detach().unwrap();
+    let (replacement, second) = bind(2u8);
+    assert!(first.upgrade().is_some());
+    // Drop the exact pair sent to the completion worker after re-entry.
+    std::thread::spawn(move || drop((old, retired)))
+        .join()
+        .unwrap();
+    assert!(first.upgrade().is_none());
+    assert_eq!(owners.lock().unwrap().get("64-128").map(|v| **v), Some(2));
+    assert!(second.upgrade().is_some());
+    drop(replacement);
+    assert!(owners.lock().unwrap().is_empty());
+    assert!(second.upgrade().is_none());
+}
+
 /// One window's grass GPU state.
 pub struct GrassWindow {
     consts: [Vec<u8>; 4],
@@ -536,12 +644,18 @@ pub struct GrassWindow {
     /// its strip probe (records below -100 for the status line).
     height: Option<(Arc<height::HeightDraw>, Option<(height::HeightSquare, Arc<height::StripProbe>)>)>,
     /// grass B2: the frame this window feeds (ring, atlas, base views) and its key.
-    frame_grass: Option<(Arc<frame_grass::FrameGrass>, String)>,
+    frame_grass: Option<FrameRegistration<frame_grass::FrameGrass, frame_grass::FrameWindow>>,
     /// grass_clutter: this window's Clutter placement and draw state.
     #[cfg(feature = "map-scene")]
     grass_clutter: Option<(Arc<crate::map_clutter_draw::ClutterDomain>, crate::map_clutter_draw::ClutterWindowState)>,
 }
 impl GrassWindow {
+    /// Stop contributing immediately but let the caller retain the old ring
+    /// views and material leases through its GPU completion gate.
+    pub(crate) fn detach_frame(&mut self) -> Option<frame_grass::FrameWindow> {
+        self.frame_grass.as_mut()?.detach()
+    }
+
     /// The lighting views over the domain's current targets. Ok(false)
     /// when already bound on them.
     pub fn rebind_targets(&mut self, device: &wgpu::Device, d: &GrassDomain) -> Result<bool> {
@@ -581,8 +695,16 @@ impl GrassWindow {
         }
         let prebuilt = facts.prebuilt.lock().map_err(|_| bad("prebuilt poisoned"))?.take();
         let grass_pool = prebuilt.is_some().then(|| d.grass_pool.clone());
+        #[cfg(feature = "map-scene")]
+        let mut pending = None;
         let (placement, atlas, copies, atlas_lease) = match prebuilt {
-            Some(p) => p,
+            Some(p) => {
+                #[cfg(feature = "map-scene")]
+                {
+                    pending = p.pending.filter(|m| m.matches(source, generated_row));
+                }
+                (p.placement, p.atlas, vec![], p.lease)
+            }
             None => (
                 pl::WindowPlacement::new(device, queue, &d.placement, &facts.inputs, &consts).map_err(bad)?,
                 gd::upload_atlas(device, queue, source.grass().map_err(bad)?.atlas()).map_err(bad)?,
@@ -640,6 +762,10 @@ impl GrassWindow {
             let cells = cb10_47_origin(&consts[0]).map(|v| (v / frame_grass::CELL).round() as i32);
             f.register(source.key(), frame_grass::FrameWindow { cells, ring, town_density: facts.town_density.clone(), atlas: atlas.clone(), base: gd::uploaded_base_views(uploaded, source).map_err(bad)?,
                 #[cfg(feature = "map-scene")]
+                secondary: None,
+                #[cfg(feature = "map-scene")]
+                pending,
+                #[cfg(feature = "map-scene")]
                 tile_biomes: GrassOwners::from_row(frame_grass::mixed_enabled(), source.key(), generated_row),
                 grass_cb11: facts.inputs.constants[2].clone(),
                 #[cfg(feature = "map-scene")]
@@ -647,7 +773,7 @@ impl GrassWindow {
                 #[cfg(feature = "map-scene")]
                 clutter,
             });
-            Some((f, source.key().to_string()))
+            Some(FrameRegistration::new(f, source.key().to_string(), frame_grass::FrameGrass::remove_window))
         } else {
             None
         };

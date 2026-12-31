@@ -128,6 +128,14 @@ pub(super) fn start_late(device: &wgpu::Device, queue: &wgpu::Queue, repo: &Path
     Ok((job, Stream { rx, want, pending: keys, asked: BTreeMap::new(), got: (0, 0, 0, 0), cancel }))
 }
 
+/// Resolve every recorded path before checking the resident image cache.
+pub(super) fn read_ahead_slots<'a>(
+    tpl: &'a super::super::DirectTemplate,
+    paths: &'a [std::path::PathBuf],
+) -> impl Iterator<Item = (&'a std::path::PathBuf, super::super::DirectTexMode)> {
+    paths.iter().enumerate().map(move |(slot, path)| (path, tpl.texture_mode(slot)))
+}
+
 /// The textures of `effects` read and decoded side by side, for a build that uses them one at a time.
 pub(super) fn read_ahead(device: &wgpu::Device, effects: &[&Arc<ParticleEffect>], shared: &SharedResources, laps: &mut GpuTimings, cancel: &AtomicBool) -> AheadImages {
     let mut ahead = AheadImages::new();
@@ -148,9 +156,8 @@ pub(super) fn read_ahead(device: &wgpu::Device, effects: &[&Arc<ParticleEffect>]
         let Some(direct) = &e.direct_pvm else { continue };
         for (r, paths) in e.textures.iter().enumerate() {
             let Some(tpl) = direct.templates.get(r) else { continue };
-            for (slot, p) in paths.iter().enumerate() {
+            for (p, mode) in read_ahead_slots(tpl, paths) {
                 let rel = p.to_string_lossy().replace('\\', "/");
-                let mode = tpl.tex_modes[slot];
                 let tag = super::direct_tex_mode_tag(mode);
                 let dedup_id = super::direct_bcn_identity(&rel);
                 let cache_key = format!("casc-bcn:{tag}:{dedup_id}");

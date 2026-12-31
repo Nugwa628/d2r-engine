@@ -326,6 +326,10 @@ pub struct FrameWindow {
     /// Only mixed windows need a per-cell terrain material lookup.
     #[cfg(feature = "map-scene")]
     pub(super) tile_biomes: super::GrassOwners,
+    #[cfg(feature = "map-scene")]
+    pub(super) secondary: Option<super::secondary::Material>,
+    #[cfg(feature = "map-scene")]
+    pub(super) pending: Option<Box<super::secondary::Pending>>,
     pub(super) town_density: Option<super::town_grass_density::TownDensity>,
     /// Window origin in cells (CB10[47].zw / 10 of its packet constants).
     pub cells: [i32; 2],
@@ -342,6 +346,11 @@ pub struct FrameWindow {
     pub clutter: Option<Arc<crate::map_clutter_draw::ClutterDomain>>,
 }
 impl FrameWindow {
+    #[cfg(feature = "map-scene")]
+    fn owns_atlas(&self, atlas: &wgpu::Texture) -> bool {
+        &self.atlas == atlas || self.secondary.as_ref().is_some_and(|m| &m.atlas == atlas)
+    }
+
     fn holds(&self, c: [i32; 2]) -> bool {
         (0..2).all(|i| c[i] >= self.cells[i] && c[i] < self.cells[i] + RING)
     }
@@ -377,6 +386,8 @@ pub struct FrameGrass {
     ring: FrameRing,
     #[cfg(feature = "map-scene")]
     materials: Mutex<materials::Materials>,
+    #[cfg(feature = "map-scene")]
+    pub(super) donor_changed: std::sync::atomic::AtomicBool,
     windows: Mutex<HashMap<String, FrameWindow>>,
     host: Mutex<Option<(String, gd::WindowGrass)>>,
     square: Mutex<Option<h::HeightSquare>>,
@@ -467,6 +478,8 @@ impl FrameGrass {
             ring: frame_ring,
             #[cfg(feature = "map-scene")]
             materials: Default::default(),
+            #[cfg(feature = "map-scene")]
+            donor_changed: Default::default(),
             windows: Mutex::default(),
             host: Mutex::default(),
             square: Mutex::default(),
@@ -481,31 +494,53 @@ impl FrameGrass {
     }
     pub fn register(&self, key: &str, w: FrameWindow) {
         if let Ok(mut m) = self.windows.lock() {
-            let replaced = m.insert(key.to_string(), w).is_some();
+            #[cfg(feature = "map-scene")]
+            if w.pending.is_some() {
+                self.donor_changed.store(true, std::sync::atomic::Ordering::Release);
+            }
+            let replaced = m.insert(key.to_string(), w);
             #[cfg(feature = "map-scene")]
             if mixed_enabled() {
-                self.materials.lock().unwrap().origin = None;
+                let mut state = self.materials.lock().unwrap();
+                state.origin = None;
+                if let Some(old) = &replaced
+                    && state.atlases.iter().any(|(_, t)| old.owns_atlas(t) && !m.values().any(|w| w.owns_atlas(t))) {
+                    *state = Default::default();
+                }
             }
-            if replaced {
+            if replaced.is_some() {
                 *self.host.lock().unwrap() = None;
             }
         }
     }
     /// The window left: its ring is no longer a copy source and its draw set is dropped.
     pub fn unregister(&self, key: &str) {
+        drop(self.remove_window(key));
+    }
+    pub(super) fn remove_window(&self, key: &str) -> Option<FrameWindow> {
         #[cfg(feature = "map-scene")]
         let mut retired = false;
+        // Hold both leases until all dependent bindings have been invalidated.
+        #[allow(unused_mut)]
+        let mut old;
         if let Ok(mut m) = self.windows.lock() {
-            let _old = m.remove(key);
+            old = m.remove(key);
+            // Cancel demand now, even when GPU retirement of this window is deferred.
             #[cfg(feature = "map-scene")]
-            if let Some(old) = _old.filter(|_| mixed_enabled()) {
+            if let Some(window) = old.as_mut() {
+                window.pending = None;
+            }
+            #[cfg(feature = "map-scene")]
+            if let Some(old) = old.as_ref().filter(|_| mixed_enabled()) {
                 let mut materials = self.materials.lock().unwrap();
                 materials.origin = None;
-                if materials.atlases.iter().any(|(_, t)| t == &old.atlas) && !m.values().any(|w| w.atlas == old.atlas) {
+                if materials.atlases.iter().any(|(_, t)| old.owns_atlas(t) && !m.values().any(|w| w.owns_atlas(t))) {
                     *materials = Default::default();
                     retired = true;
                 }
             }
+        } else {
+            return None;
         }
         #[cfg(not(feature = "map-scene"))]
         let retired = false;
@@ -514,6 +549,7 @@ impl FrameGrass {
                 *host = None;
             }
         }
+        old
     }
     /// Device bytes the frame adds (ring pair; the records are the shared buffer).
     pub fn resident_bytes(&self) -> u64 {
@@ -620,16 +656,28 @@ impl FrameGrass {
         let mut rows: [Option<Arc<[u8]>>; 4] = Default::default();
         let (copied, missing, host_key, host_cb11, town_density, _pending) = {
             let mut all_town = true;
-            let windows = self.windows.lock().map_err(|_| bad("windows poisoned"))?;
+            #[allow(unused_mut)]
+            let mut windows = self.windows.lock().map_err(|_| bad("windows poisoned"))?;
             let host_key = ring_host(origin, windows.iter().map(|(k, w)| (k.as_str(), w.cells))).map(str::to_owned);
             let mut atlases: Vec<(u32, wgpu::Texture)> = Vec::new();
             #[cfg(feature = "map-scene")]
             if mixed_enabled() && !matches!(gd::lit_mode(), gd::LitMode::Replay) {
                 let mut state = self.materials.lock().map_err(|_| bad("materials poisoned"))?;
+                if self.donor_changed.load(std::sync::atomic::Ordering::Relaxed)
+                    && self.donor_changed.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    for window in windows.values_mut() {
+                        if window.secondary.is_none()
+                            && let Some(material) = window.pending.as_deref().and_then(super::secondary::Pending::ready)
+                        {
+                            window.secondary = Some(material);
+                            state.origin = None;
+                        }
+                    }
+                }
                 if state.origin != Some(origin) {
                     let plan = host_key.as_ref()
                         .filter(|key| materials::crossing_material(&windows[*key].biome) && windows[*key].tile_biomes.verified(&windows[*key].biome))
-                        .and_then(|_| materials::Plan::resolve(origin, &windows, &self.ring.textures[1], &state.slots));
+                        .and_then(|k| materials::Plan::resolve(origin, &windows, &self.ring.textures[1], &state.slots, windows[k].biome == super::secondary::SIEGE));
                     state.cached = None;
                     if let Some(plan) = plan {
                         let domains = plan.domains();

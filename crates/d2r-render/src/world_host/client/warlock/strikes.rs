@@ -375,6 +375,7 @@ mod tests {
             .unwrap();
         tracks.local(8, 388, stamp(&actors, 8));
         players[1].pose = OtherPlayerPose::Cast {
+            level: None,
             skill: 391,
             serial: 41,
             target_hd: Some([20., 64.]),

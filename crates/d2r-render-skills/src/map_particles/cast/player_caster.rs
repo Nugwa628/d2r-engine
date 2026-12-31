@@ -30,10 +30,14 @@ pub struct Caster<'a> {
     pub name: String,
     /// None: the local avatar. Some(unit id): another player's drawn unit.
     pub other: Option<u32>,
+    local: bool,
+    peer_level: Option<u8>,
     /// Another player's unit: the clip time (s) its cast pose had reached when the effect started (the pose can join
     /// a clip that began on an earlier frame). The wall-clock release rule counts from the clip start, i.e. this much
     /// before now. 0 for the local avatar.
     pub joined: f32,
+    /// Drawn clip time when a missing peer aim became available.
+    pub(super) aim_join: Option<f32>,
 }
 
 impl<'a> Caster<'a> {
@@ -49,25 +53,54 @@ impl<'a> Caster<'a> {
             shaped_yaw: actor.yaw(),
             name: entry.map_or_else(|| c.skill.to_string(), |e| e.name.clone()),
             other: None,
+            local: true,
+            peer_level: None,
             joined: 0.0,
+            aim_join: None,
         }
     }
 
     /// Another player's drawn unit `id` casting `skill`: its actor, its model-to-world transform (`world`, from
     /// `Others::cast_anchor`) and the clip its cast pose plays (`clip`).
     pub fn other(id: u32, actor: &'a crate::map_actor::PlayerActor, world: [f32; 16], clip: &str, skill: u32) -> Self {
-        Self { actor: Some(actor), world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: None, shaped_yaw: actor.yaw(), name: skill_name(skill), other: Some(id), joined: 0.0 }
+        Self { actor: Some(actor), world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: None, shaped_yaw: actor.yaw(), name: skill_name(skill), other: Some(id), local: false, peer_level: None, joined: 0.0, aim_join: None }
     }
 
     /// A shape-shifted player `id` casting `skill` while drawn through `Cows` (`shapeshift`).
     pub fn shaped(id: u32, world: [f32; 16], clip: &str, clip_s: f32, yaw: f32, skill: u32) -> Self {
-        Self { actor: None, world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: Some(clip_s.max(0.04)), shaped_yaw: yaw, name: skill_name(skill), other: Some(id), joined: 0.0 }
+        Self { actor: None, world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: Some(clip_s.max(0.04)), shaped_yaw: yaw, name: skill_name(skill), other: Some(id), local: false, peer_level: None, joined: 0.0, aim_join: None }
+    }
+
+    /// Only a live negotiated session can supply the rank for this opening.
+    pub fn with_mirrored_level(mut self, level: Option<u8>) -> Self {
+        self.peer_level = level.filter(|&rank| rank != 0 && super::super::castapi::warlock_flights_enabled());
+        self
+    }
+
+    /// The connected hero uses the same drawn actor path as peers.
+    pub fn local_player(mut self) -> Self {
+        self.local = true;
+        self
+    }
+
+    pub(super) fn owner(&self) -> crate::map_particles::castapi::CastOwner {
+        use crate::map_particles::castapi::CastOwner;
+        match self.other {
+            None => CastOwner::Avatar,
+            Some(id) if self.local => CastOwner::Local(id),
+            Some(id) => CastOwner::Peer(id, self.peer_level),
+        }
     }
 
     /// The clip time `t` (s) the other unit's cast pose had reached when its effect starts ([`Self::joined`]).
     pub fn joined_at(mut self, t: f32) -> Self {
         self.joined = if t.is_finite() { t.max(0.0) } else { 0.0 };
         self
+    }
+
+    pub fn joined_after_aim(mut self, t: f32) -> Self {
+        self.aim_join = Some(t);
+        self.joined_at(t)
     }
 
     pub(super) fn clip(&self) -> Result<Option<String>> {
@@ -129,6 +162,7 @@ pub fn attach_other(s: &mut ParticleStreamer, repo: &Path, caster: &Caster, c: &
 /// One other player's cast waiting for its release tick.
 struct OtherWait {
     id: u32,
+    local: bool,
     cast: PendingCast,
     press_t: f64,
     release_s: f32,
@@ -137,8 +171,116 @@ struct OtherWait {
 
 /// Other players' casts waiting for their release tick (frame thread).
 static OTHER_WAITS: Mutex<Vec<OtherWait>> = Mutex::new(Vec::new());
-/// The drawn other units of this frame: id -> (root, model-to-world transform), for the overlays that follow them.
-static OTHER_ROOTS: Mutex<BTreeMap<u32, ([f32; 3], [f32; 16])>> = Mutex::new(BTreeMap::new());
+/// Roots from a single host lifetime. Losing the host invalidates its tracked
+/// assignments even before the next host publishes its first frame.
+#[derive(Default)]
+pub struct RootPublisher(Arc<()>);
+
+impl RootPublisher {
+    /// A missing generation admits a transform for ordinary overlays only.
+    pub fn publish(&self, roots: impl IntoIterator<Item = (u32, Option<u32>, [f32; 3], [f32; 16])>) {
+        publish_roots(Some(&self.0), roots);
+    }
+}
+
+struct DrawnRoot {
+    at: [f32; 3],
+    world: [f32; 16],
+    generation: Option<u32>,
+    // Allocated only for an assignment a motion has actually captured.
+    identity: Option<Arc<()>>,
+}
+
+struct RootFrame {
+    source: Option<std::sync::Weak<()>>,
+    current: BTreeMap<u32, DrawnRoot>,
+}
+
+static OTHER_ROOTS: Mutex<RootFrame> = Mutex::new(RootFrame::empty());
+
+/// One continuously drawn assignment. A motion never retains an actor or a frame.
+#[derive(Clone, Debug)]
+pub(crate) struct TrackedRoot {
+    id: u32,
+    identity: Arc<()>,
+}
+
+impl TrackedRoot {
+    pub(crate) fn capture(id: u32) -> Option<Self> {
+        OTHER_ROOTS.lock().ok()?.capture(id)
+    }
+
+    pub(crate) fn position(&self) -> Option<[f32; 3]> {
+        OTHER_ROOTS.lock().ok()?.position(self)
+    }
+}
+
+impl RootFrame {
+    const fn empty() -> Self {
+        Self { source: None, current: BTreeMap::new() }
+    }
+
+    fn live(&self) -> bool {
+        self.source.as_ref().is_none_or(|source| source.strong_count() > 0)
+    }
+
+    fn capture(&mut self, id: u32) -> Option<TrackedRoot> {
+        if !self.live() {
+            return None;
+        }
+        let root = self.current.get_mut(&id)?;
+        root.generation?;
+        let identity = root.identity.get_or_insert_with(|| Arc::new(()));
+        Some(TrackedRoot { id, identity: identity.clone() })
+    }
+
+    fn position(&self, track: &TrackedRoot) -> Option<[f32; 3]> {
+        let root = self.current.get(&track.id)?;
+        (self.live() && Arc::ptr_eq(root.identity.as_ref()?, &track.identity)).then_some(root.at)
+    }
+
+    fn replace(&mut self, source: Option<&Arc<()>>, mut next: BTreeMap<u32, DrawnRoot>) {
+        let source = source.map(Arc::downgrade);
+        let same_host = match (&self.source, &source) {
+            (Some(old), Some(new)) => old.ptr_eq(new),
+            (None, None) => true,
+            _ => false,
+        };
+        if same_host {
+            for (id, root) in &mut next {
+                if let Some(old) = self.current.get_mut(id)
+                    && old.generation == root.generation
+                {
+                    root.identity = old.identity.take();
+                }
+            }
+        }
+        *self = Self { source, current: next };
+    }
+}
+
+fn drawn_roots(roots: impl IntoIterator<Item = (u32, Option<u32>, [f32; 3], [f32; 16])>) -> BTreeMap<u32, DrawnRoot> {
+    let mut next = BTreeMap::new();
+    for (id, generation, at, world) in roots {
+        // Shaped transforms override the human pose. Conflicting assignments
+        // still supply the final overlay transform but cannot own a tether.
+        let generation = generation.filter(|_| at.into_iter().all(f32::is_finite));
+        let root = DrawnRoot { at, world, generation, identity: None };
+        if let Some(old) = next.insert(id, root)
+            && old.generation != generation
+        {
+            next.get_mut(&id).unwrap().generation = None;
+        }
+    }
+    next
+}
+
+fn publish_roots(source: Option<&Arc<()>>, roots: impl IntoIterator<Item = (u32, Option<u32>, [f32; 3], [f32; 16])>) {
+    let next = drawn_roots(roots);
+    if let Ok(mut frame) = OTHER_ROOTS.lock() {
+        frame.replace(source, next);
+    }
+}
 
 /// Off switch of the clip-time release of other players' casts: `0` keeps the wall-clock rule (shifted by the joined
 /// clip time) only.
@@ -161,23 +303,22 @@ pub fn release_due(now: f64, press_t: f64, release_s: f32, drawn_t: Option<f32>)
 }
 
 /// cast hook (`attach_part`, a deferred press of another player's cast).
-pub(super) fn wait(id: u32, cast: PendingCast, press_t: f64, release_s: f32, clip: String) {
+pub(super) fn wait(id: u32, local: bool, cast: PendingCast, press_t: f64, release_s: f32, clip: String) {
     if let Ok(mut g) = OTHER_WAITS.lock() {
-        g.push(OtherWait { id, cast, press_t, release_s, clip });
+        g.push(OtherWait { id, local, cast, press_t, release_s, clip });
     }
 }
 
 /// Host, every frame: the drawn other units (id, root, model-to-world transform).
 pub fn set_other_roots(roots: impl IntoIterator<Item = (u32, [f32; 3], [f32; 16])>) {
-    if let Ok(mut g) = OTHER_ROOTS.lock() {
-        *g = roots.into_iter().map(|(id, at, world)| (id, (at, world))).collect();
-    }
+    // Standalone callers have no assignment feed. A gap still breaks continuity.
+    publish_roots(None, roots.into_iter().map(|(id, at, world)| (id, Some(0), at, world)));
 }
 
 /// Current world root position of another player / non-Sorceress local hero `id` (for tickers like
 /// Armageddon 249 and Hurricane 250 to follow the caster as they move).
 pub(super) fn other_root_pos(id: u32) -> Option<[f32; 3]> {
-    OTHER_ROOTS.lock().ok()?.get(&id).map(|(at, _)| *at)
+    OTHER_ROOTS.lock().ok()?.current.get(&id).map(|root| root.at)
 }
 
 /// Drops the waiting casts, noted roots, and active caster-overlay retention of other players (world change, harness reset).
@@ -187,7 +328,7 @@ pub fn clear_other() {
         g.clear();
     }
     if let Ok(mut g) = OTHER_ROOTS.lock() {
-        g.clear();
+        *g = RootFrame::empty();
     }
 }
 
@@ -197,7 +338,7 @@ pub fn clear_other() {
 /// overlay keeps its anchor and heading.
 pub(super) fn other_follow(id: u32, fire: Option<&crate::runcast::FireCast>, current: [f32; 3]) -> (Option<[f32; 3]>, Option<[f32; 3]>) {
     use crate::runcast::{follow_rule, overlay_follow_on, overlay_turn_on, turn_rule};
-    let noted = OTHER_ROOTS.lock().ok().and_then(|g| g.get(&id).copied());
+    let noted = OTHER_ROOTS.lock().ok().and_then(|g| g.current.get(&id).map(|root| (root.at, root.world)));
     let Some((at, w)) = noted else { return (None, None) };
     let f = crate::map_actor::MODEL_FORWARD;
     let forward: [f32; 3] = std::array::from_fn(|c| f[0] * w[c] + f[1] * w[4 + c] + f[2] * w[8 + c]);
@@ -256,7 +397,9 @@ pub fn release_due_other<'a>(s: &mut ParticleStreamer, repo: &Path, unit: impl F
         let part = crate::runcast::Part::Release { shift_s };
         println!("906 cast {name} other player {} release at {} {:.3} s (release time {:.3} s), from {:?}", w.id,
             if drawn_t.is_some() { "drawn clip time" } else { "wall clock since the clip start" }, drawn_t.map_or(now - w.press_t, |t| t as f64), w.release_s, c.origin);
-        attach_part(s, repo, &Caster::other(w.id, actor, world, &w.clip, c.skill), &c, part, now);
+        let mut caster = Caster::other(w.id, actor, world, &w.clip, c.skill);
+        caster.local = w.local;
+        attach_part(s, repo, &caster, &c, part, now);
     }
 }
 
@@ -393,6 +536,62 @@ pub fn other_cast_rate(faster_cast_rate: u32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample(id: u32, generation: u32, x: f32) -> (u32, Option<u32>, [f32; 3], [f32; 16]) {
+        (id, Some(generation), [x, 1., 2.], glam::Mat4::IDENTITY.to_cols_array())
+    }
+
+    #[test]
+    fn tracked_root_follows_only_one_continuous_assignment() {
+        let mut frame = RootFrame::empty();
+        assert!(frame.capture(9).is_none());
+        let local = sample(8, 0, 0.);
+        frame.replace(None, drawn_roots([local, sample(9, 3, 10.)]));
+        let observer = frame.capture(8).unwrap();
+        let link = frame.capture(9).unwrap();
+        let cloud = frame.capture(9).unwrap();
+        frame.replace(None, drawn_roots([sample(8, 0, 1.), sample(9, 3, 11.), sample(9, 3, 12.)]));
+        assert_eq!(frame.position(&observer), Some([1., 1., 2.]));
+        assert_eq!(frame.position(&link), Some([12., 1., 2.]));
+        assert_eq!(frame.position(&cloud), frame.position(&link));
+
+        // New assignment in the same frame, then a later return of the old number.
+        frame.replace(None, drawn_roots([local, sample(9, 4, 20.)]));
+        assert_eq!(frame.position(&link), None);
+        let fresh = frame.capture(9).unwrap();
+        assert_eq!(frame.position(&fresh), Some([20., 1., 2.]));
+        frame.replace(None, drawn_roots([local]));
+        frame.replace(None, drawn_roots([local, sample(9, 4, 21.)]));
+        assert_eq!(frame.position(&fresh), None);
+        frame.replace(None, drawn_roots([local, sample(9, 3, 22.)]));
+        assert_eq!(frame.position(&cloud), None);
+        assert_eq!(frame.position(&observer), Some(local.2));
+    }
+
+    #[test]
+    fn tracked_root_rejects_ambiguous_frames_and_session_reuse() {
+        let mut frame = RootFrame::empty();
+        let first = RootPublisher::default();
+        let second = RootPublisher::default();
+        let actor = sample(9, 3, 10.);
+        frame.replace(Some(&first.0), drawn_roots([actor]));
+        let old = frame.capture(9).unwrap();
+        frame.replace(Some(&second.0), drawn_roots([actor]));
+        assert_eq!(frame.position(&old), None);
+        let current = frame.capture(9).unwrap();
+        drop(second);
+        assert_eq!(frame.position(&current), None);
+        assert!(frame.capture(9).is_none());
+        frame.replace(None, drawn_roots([actor]));
+        let active = frame.capture(9).unwrap();
+        frame = RootFrame::empty();
+        frame.replace(None, drawn_roots([actor]));
+        assert_eq!(frame.position(&active), None);
+        frame.replace(None, drawn_roots([actor, sample(9, 4, 12.)]));
+        assert!(frame.capture(9).is_none());
+        frame.replace(None, drawn_roots([sample(9, 4, f32::NAN)]));
+        assert!(frame.capture(9).is_none());
+    }
 
     /// The release of another player's cast follows its drawn clip clock: a pose that joined the clip 0.2 s in
     /// releases when the drawn clip time reaches the release time, not `release_s` after the effect start; without a

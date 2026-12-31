@@ -72,7 +72,7 @@ fn start_peer(host: &mut OtherCasts, actors: &mut Others, rows: &mut [OtherPlaye
     let serial = 41;
     assert_eq!(host.step(9, Some(serial), false, 0.), Step::Wait);
     rows[1].pose =
-        OtherPlayerPose::Cast { skill, serial, target_hd: Some(rows[0].ground_hd), stand: stand(), rates: None };
+        OtherPlayerPose::Cast { level: None, skill, serial, target_hd: Some(rows[0].ground_hd), stand: stand(), rates: None };
     actors.sample(rows, &floor, 0.);
     let play = actors.cast_anchor(9).unwrap().cast.unwrap();
     assert_eq!((play.serial, play.skill), (serial, skill));

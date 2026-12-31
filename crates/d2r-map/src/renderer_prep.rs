@@ -808,6 +808,47 @@ impl RendererPrepared {
             .get(index)
             .ok_or(Error::Invalid("packet role"))
     }
+    /// Catalogue data of this demand, including its sparse terrain owners.
+    pub fn grass_source_row(&self) -> Result<&Value> {
+        self.check()?;
+        let life = &self.inner.life;
+        Ok(life.ready.for_demand(&life.ticket)?.row())
+    }
+
+    /// A queued donor request must not pin the packet while another upload runs.
+    /// This grants only the same checked material operation while the source lives.
+    pub fn deferred_grass_tile(&self) -> GrassTileSource {
+        GrassTileSource(Arc::downgrade(&self.inner))
+    }
+
+    /// Only secondary owners from this packet can supply a material. The
+    /// returned atlas views have the same lifetime checks as primary views.
+    pub fn grass_tile_material(&self, stem: &str) -> Result<Option<(Arc<[u8]>, Arc<Texture>)>> {
+        let row = self.grass_source_row()?;
+        let owners =
+            crate::grass::biomes::WindowBiomes::from_provenance(&row["provenance"]["grassBiomes"])?;
+        if !owners.stems().skip(1).any(|s| s == stem) {
+            return Ok(None);
+        }
+        let mut host = vec![0; crate::clutter_table::CB11_BYTES];
+        self.grass()?.constants()[2].read_exact_at(0, &mut host)?;
+        let Some((table, meta)) =
+            crate::generation::window_packets::grass::GrassTemplate::tile_material(
+                owners.primary(),
+                stem,
+                &host,
+            )
+        else {
+            return Ok(None);
+        };
+        let cursor = Cursor {
+            input: Input::Original(&meta),
+            at: 0,
+            life: self.inner.life.clone(),
+        };
+        Ok(Some((table, grass_atlas(cursor, &meta)?)))
+    }
+
     pub fn grass(&self) -> Result<&Grass> {
         self.check()?;
         Ok(&self.inner.grass)
@@ -827,6 +868,21 @@ impl RendererPrepared {
         }
     }
 }
+/// Weak access to one prepared window's checked grass tile material.
+pub struct GrassTileSource(Weak<Bundle>);
+impl GrassTileSource {
+    /// Once the bundle is gone this queued read can never succeed.
+    /// A live bundle still needs the checks in read at the time of use.
+    pub fn expired(&self) -> bool {
+        self.0.strong_count() == 0
+    }
+
+    pub fn read(self, stem: &str) -> Result<Option<(Arc<[u8]>, Arc<Texture>)>> {
+        let Some(inner) = self.0.upgrade() else { return Ok(None) };
+        RendererPrepared { inner }.grass_tile_material(stem)
+    }
+}
+
 /// bank_template P3 (S1): what a GPU window needs from its source after bind, without the payload.
 ///
 /// A [`RendererPrepared`], every [`ByteView`] and the `Life` they share reach the window's
@@ -1305,6 +1361,45 @@ fn words_of<'a>(chunks: impl Iterator<Item = &'a [u8]>, mut each: impl FnMut(u32
     }
     require(held == 0, "word view coverage")
 }
+fn grass_atlas(mut c: Cursor<'_>, meta: &Snapshot) -> Result<Arc<Texture>> {
+    let width = c.u32()?;
+    let height = c.u32()?;
+    let mips = c.u32()?;
+    let layers = c.u32()?;
+    require(
+        width != 0
+            && height != 0
+            && width <= 4096
+            && height <= 4096
+            && mips != 0
+            && mips <= 13
+            && layers == 10,
+        "grass atlas shape",
+    )?;
+    let atlas_start = c.at;
+    let mut subs = Vec::new();
+    for _ in 0..layers {
+        for mip in 0..mips {
+            let n = c.u32()?;
+            let expected = u64::from((width >> mip).max(1)) * u64::from((height >> mip).max(1)) * 4;
+            require(
+                u64::from(n) == expected,
+                "grass atlas original mip footprint",
+            )?;
+            subs.push(c.view(expected)?);
+        }
+    }
+    let atlas_len = c.at.saturating_sub(atlas_start);
+    c.finish()?;
+    let declaration = grass_atlas_decl(meta, atlas_start, atlas_len, width, height, layers, mips, &subs)?;
+    Ok(Arc::new(Texture {
+        descriptor: descriptor(&declaration)?,
+        declaration,
+        subresources: subs,
+        reserved_asset: false,
+    }))
+}
+
 fn grass(life: Arc<Life>, empty_terrain: bool) -> Result<Grass> {
     let graph = life.ready.for_demand(&life.ticket)?;
     let raw = graph.original(1)?;
@@ -1401,42 +1496,7 @@ fn grass(life: Arc<Life>, empty_terrain: bool) -> Result<Grass> {
     )?;
     let triangles = c.view(u64::from(triangle_count) * 24)?;
     finite(&triangles)?;
-    let width = c.u32()?;
-    let height = c.u32()?;
-    let mips = c.u32()?;
-    let layers = c.u32()?;
-    require(
-        width != 0
-            && height != 0
-            && width <= 4096
-            && height <= 4096
-            && mips != 0
-            && mips <= 13
-            && layers == 10,
-        "grass atlas shape",
-    )?;
-    let atlas_start = c.at;
-    let mut subs = Vec::new();
-    for _ in 0..layers {
-        for mip in 0..mips {
-            let n = c.u32()?;
-            let expected = u64::from((width >> mip).max(1)) * u64::from((height >> mip).max(1)) * 4;
-            require(
-                u64::from(n) == expected,
-                "grass atlas original mip footprint",
-            )?;
-            subs.push(c.view(expected)?);
-        }
-    }
-    let atlas_len = c.at.saturating_sub(atlas_start);
-    c.finish()?;
-    let declaration = grass_atlas_decl(meta, atlas_start, atlas_len, width, height, layers, mips, &subs)?;
-    let atlas = Arc::new(Texture {
-        descriptor: descriptor(&declaration)?,
-        declaration,
-        subresources: subs,
-        reserved_asset: false,
-    });
+    let atlas = grass_atlas(c, meta)?;
     let source_wind = graph.original(2)?;
     let mut w = Cursor {
         input: Input::Original(source_wind),

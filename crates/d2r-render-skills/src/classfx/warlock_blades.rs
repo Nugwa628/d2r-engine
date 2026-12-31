@@ -40,17 +40,26 @@ use crate::map_particles::castapi::castoverlay::{overlay_program, OVERLAY_TXT};
 use crate::map_particles::castapi::diabclip::{clip_fx, clip_plan};
 use crate::map_particles::castapi::meteor_indicator::{root_rotation, Root};
 use crate::map_particles::castapi::{
+    CastOwner,
     push_hit, unit_sub, CastInput, CastSkill, EffectMotion, EffectUnit, Fixed, HitEvent,
 };
 use crate::map_particles::diablo::CLASSIC_HZ;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, atomic::{AtomicU8, Ordering}};
 
 pub const ECHOING_STRIKE: u32 = 388;
 pub const BLADE_WARP: u32 = 390;
 pub const CLEAVE: u32 = 391;
 pub const MIRRORED_BLADES: u32 = 392;
+
+// Only the local Echoing Strike presentation reads this input. An unknown
+// rank supplies no extra blades. The skill-level cache stores effective ranks.
+static ECHO_SYNERGY: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn note_echo_synergy(hard: Option<u8>) {
+    ECHO_SYNERGY.store(hard.unwrap_or(0), Ordering::Relaxed);
+}
 
 const OFF_ENV: &str = "D2R_WARLOCK_BLADES";
 const ROOT: [f32; 4] = [0.0, 0.3826834, 0.0, 0.9238795];
@@ -88,6 +97,7 @@ struct WarpConfig {
 #[derive(Clone, Debug)]
 struct CleaveSweep {
     program: String,
+    follows_root: bool,
     time: f32,
     duration: f32,
 }
@@ -372,6 +382,15 @@ impl CastSkill for EchoingStrikeFx {
     }
 
     fn spawn(&self, plan: &MissilePlan, cast: &CastInput) -> Option<Result<Vec<EffectUnit>, String>> {
+        self.spawn_for(plan, cast, CastOwner::Avatar)
+    }
+
+    fn spawn_for(
+        &self,
+        plan: &MissilePlan,
+        cast: &CastInput,
+        owner: CastOwner,
+    ) -> Option<Result<Vec<EffectUnit>, String>> {
         if !cast.origin.into_iter().all(f32::is_finite) || !cast.target.into_iter().all(f32::is_finite) {
             return Some(Err("invalid Echoing Strike coordinates".into()));
         }
@@ -382,8 +401,13 @@ impl CastSkill for EchoingStrikeFx {
         let total_frames = plan.range_frames * 2.0;
         let speed = plan.speed_world_per_s;
         let track = plan.track_transition.zip(cast.release_rel);
-        let mb_blvl = local_level_opt(MIRRORED_BLADES).unwrap_or(0);
-        let count = echo_attack_count(mb_blvl);
+        // Peer casts do not carry hard points in Mirrored Blades. Show
+        // the base blade without borrowing the observer's bonus.
+        let count = if owner.is_local() {
+            echo_attack_count(i32::from(ECHO_SYNERGY.load(Ordering::Relaxed)))
+        } else {
+            1
+        };
         let center = (count as f32 - 1.0) * 0.5;
 
         let mut units = Vec::with_capacity(count);
@@ -523,7 +547,9 @@ impl CastSkill for BladeWarpFx {
             offset: plan.offset,
             track,
             missile_frames: Some((travel_frames, CLASSIC_HZ)),
-            motion: Arc::new(WarpFlight { dir, speed, travel_s }),
+            // The one-tick lifetime schedules the arrival. Stop motion sooner
+            // when the aimed point is closer than one velocity step.
+            motion: Arc::new(WarpFlight { dir, speed, travel_s: dist / speed }),
             running_for_life: true,
             hide_at_end: true,
             light: true,
@@ -594,6 +620,8 @@ fn load_cleave_sweeps(read: Read) -> Result<CleaveConfig, String> {
                 by_clip.insert(
                     clip.to_owned(),
                     CleaveSweep {
+                        follows_root: fx.kind == "SpawnVFX" && fx.bone == "root" && fx.translation_offset == [0.; 3]
+                            && cleave_attached(&timelines["timelines"][clip]),
                         program: fx.program,
                         time: fx.time,
                         duration: duration.max(0.4),
@@ -608,6 +636,36 @@ fn load_cleave_sweeps(read: Read) -> Result<CleaveConfig, String> {
         .cloned()
         .ok_or("no Warlock Cleave SpawnVFX clips in combined.timelines")?;
     Ok(CleaveConfig { by_clip, default_sweep })
+}
+
+fn cleave_attached(timeline: &Value) -> bool {
+    let Some(events) = timeline["animationEvents"].as_array() else { return false };
+    let mut effects = events.iter().filter(|e| e["type"] == "SpawnVFX");
+    let Some(params) = effects.next().and_then(|e| e["eventParams"].as_array()) else { return false };
+    effects.next().is_none() && params.iter().any(|p| p["parameterName"] == "attachToEntity" && p["value"] == true)
+}
+
+// The sweep is its own program, separate from the caster overlay. Follow only
+// the drawn assignment at spawn and keep the last position on loss of its root.
+struct CleaveMotion {
+    root: crate::map_particles::cast::player_caster::TrackedRoot,
+    origin: [f32; 3],
+    dir: [f32; 3],
+    last: std::sync::Mutex<[f32; 3]>,
+}
+
+impl EffectMotion for CleaveMotion {
+    fn path(&self, _t: f32) -> ([f32; 3], [f32; 3]) {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = self.root.position() {
+            *last = std::array::from_fn(|i| at[i] - self.origin[i]);
+        }
+        (*last, self.dir)
+    }
+
+    fn speed_at(&self, _t: f32) -> f32 {
+        0.
+    }
 }
 
 struct CleaveFx;
@@ -671,15 +729,35 @@ impl CastSkill for CleaveFx {
         Ok(plan)
     }
 
-    fn spawn(&self, _plan: &MissilePlan, cast: &CastInput) -> Option<Result<Vec<EffectUnit>, String>> {
+    fn spawn(&self, plan: &MissilePlan, cast: &CastInput) -> Option<Result<Vec<EffectUnit>, String>> {
+        self.spawn_for(plan, cast, CastOwner::Avatar)
+    }
+
+    fn spawn_for(
+        &self,
+        _plan: &MissilePlan,
+        cast: &CastInput,
+        owner: CastOwner,
+    ) -> Option<Result<Vec<EffectUnit>, String>> {
         if !cast.origin.into_iter().all(f32::is_finite) {
             return Some(Err("invalid Cleave origin".into()));
         }
         let Some(cfg) = CLEAVE_CONFIG.get() else {
             return Some(Err("Cleave config not loaded".into()));
         };
-        let sweep = cfg.by_clip.get(&cast.clip).unwrap_or(&cfg.default_sweep);
+        let binding = cfg.by_clip.get(&cast.clip);
+        let sweep = binding.unwrap_or(&cfg.default_sweep);
         let (dir, _) = horizontal_dir(cast.origin, cast.target, cast.facing);
+        let root = match owner {
+            CastOwner::Local(id) | CastOwner::Peer(id, _) if binding.is_some_and(|s| s.follows_root) => {
+                crate::map_particles::cast::player_caster::TrackedRoot::capture(id)
+            }
+            _ => None,
+        };
+        let motion: Arc<dyn EffectMotion> = match root {
+            Some(root) => Arc::new(CleaveMotion { root, origin: cast.origin, dir, last: Default::default() }),
+            None => Arc::new(Fixed { dir }),
+        };
         let _arc_slices = cleave_arc_slices(local_level_opt(CLEAVE).unwrap_or(1));
         let delay_s = cast.release.time.max(0.0);
 
@@ -692,7 +770,7 @@ impl CastSkill for CleaveFx {
             offset: [0.0; 3],
             track: None,
             missile_frames: None,
-            motion: Arc::new(Fixed { dir }),
+            motion,
             running_for_life: true,
             hide_at_end: false,
             light: true,
@@ -840,6 +918,15 @@ impl CastSkill for MirroredBladesFx {
     }
 
     fn spawn(&self, plan: &MissilePlan, cast: &CastInput) -> Option<Result<Vec<EffectUnit>, String>> {
+        self.spawn_for(plan, cast, CastOwner::Avatar)
+    }
+
+    fn spawn_for(
+        &self,
+        plan: &MissilePlan,
+        cast: &CastInput,
+        owner: CastOwner,
+    ) -> Option<Result<Vec<EffectUnit>, String>> {
         if !cast.origin.into_iter().all(f32::is_finite) || !cast.target.into_iter().all(f32::is_finite) {
             return Some(Err("invalid Mirrored Blades coordinates".into()));
         }
@@ -854,8 +941,13 @@ impl CastSkill for MirroredBladesFx {
                 cast.origin[2] + dir[2] * MIRRORED_MELEE_FORWARD_DIST,
             ]
         };
-        let level = local_level_opt(MIRRORED_BLADES).unwrap_or(1);
-        let count = mirrored_attack_count(level);
+        let level = match owner {
+            CastOwner::Peer(_, level) => level.map(i32::from),
+            CastOwner::Local(_) | CastOwner::Avatar => local_level_opt(MIRRORED_BLADES),
+        };
+        // Missing rank preserves only the base presentation. The server owns
+        // the number of successful swings and projectile launches.
+        let count = mirrored_attack_count(level.unwrap_or(1));
         let release_s = cast.release.time.max(0.0);
         let life_s = plan.range_s().max(0.4);
 
@@ -916,6 +1008,133 @@ mod tests {
             release_rel: None,
             caster: None,
             grid: None,
+        }
+    }
+
+    #[test]
+    #[ignore = "installed Cleave timelines and an isolated connected root publisher"]
+    fn installed_cleave_sweeps_follow_one_drawn_assignment() {
+        use crate::map_particles::cast::player_caster::RootPublisher;
+        let cleave = skill(CLEAVE).unwrap();
+        let plan = cleave.plan(&read).unwrap();
+        let timelines = json_of(&read, WARLOCK_TIMELINES).unwrap();
+        let publisher = RootPublisher::default();
+        let root = |id, generation, at| (id, Some(generation), at, glam::Mat4::IDENTITY.to_cols_array());
+        for family in ["1hs", "1ht", "2hs", "2ht", "stf"] {
+            for attack in [1, 2] {
+                let clip = format!("{family}_skill4_A{attack}");
+                let (effects, duration) = clip_fx(&timelines, &clip).unwrap();
+                let [sweep] = effects.as_slice() else { panic!("expected one sweep for {clip}") };
+                assert_eq!((sweep.kind.as_str(), sweep.bone.as_str()), ("SpawnVFX", "root"));
+                assert!(sweep.played() && sweep.translation_offset == [0.; 3]);
+                let marker = release(CLEAVE, &clip, duration).unwrap().0;
+                assert_eq!(marker.time, sweep.time);
+                let mut input = test_cast([2., 3., 4.], [6., 3., 4.], &clip, marker.time);
+                input.clip_s = duration;
+                input.release = marker;
+                let local = |at| root(8, 0, at);
+                let peer = |at| root(9, 3, at);
+                publisher.publish([local(input.origin), peer(input.origin)]);
+                let spawn = |owner| {
+                    let mut units = cleave.spawn_for(&plan, &input, owner).unwrap().unwrap();
+                    assert_eq!(units.len(), 1);
+                    let u = units.pop().unwrap();
+                    assert_eq!(u.program, sweep.program);
+                    assert_eq!(u.delay_s, sweep.time);
+                    assert_eq!(u.motion.path(0.).0, [0.; 3]);
+                    u
+                };
+                let own = spawn(CastOwner::Local(8));
+                let other = spawn(CastOwner::Peer(9, None));
+                let viewer = spawn(CastOwner::Avatar);
+                publisher.publish([local([6., 3., 4.]), peer([2., 4., 7.])]);
+                assert_eq!(own.motion.path(0.05).0, [4., 0., 0.]);
+                assert_eq!(other.motion.path(0.05).0, [0., 1., 3.]);
+                assert_eq!(viewer.motion.path(0.05).0, [0.; 3]);
+                // A missing root and a same-frame reassignment both break continuity.
+                publisher.publish([root(9, 4, [90.; 3])]);
+                publisher.publish([local([88.; 3]), peer([99.; 3])]);
+                assert_eq!(own.motion.path(0.1).0, [4., 0., 0.]);
+                assert_eq!(other.motion.path(0.1).0, [0., 1., 3.]);
+            }
+        }
+        publisher.publish(std::iter::empty());
+    }
+
+    static LEVEL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn mirrored_blades_do_not_borrow_the_observers_rank() {
+        let _level_lock = LEVEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let plan = clip_plan(MIRRORED_BLADES, "Mirrored Blades", MIRRORED_OVERLAY_PROGRAMS[0], 0.6);
+        let cast = test_cast([0.; 3], [3., 0., 0.], "1hs_MirroredBlades_A1", 0.3);
+        let count = |owner| MIRRORED_BLADES_FX.spawn_for(&plan, &cast, owner).unwrap().unwrap().len();
+        let previous = crate::classfx::war_cry_presentation::local_level(MIRRORED_BLADES);
+        crate::world_frame::note_local_skill_level(MIRRORED_BLADES, Some(15));
+        let local = count(CastOwner::Local(8));
+        let remote = count(CastOwner::Peer(9, None));
+        let ranks = [1, 4, 5, 10, 14, 15, 20].map(|level| count(CastOwner::Peer(9, Some(level))));
+        let echo = clip_plan(ECHOING_STRIKE, "Echoing Strike", "", 0.8);
+        let fan = |owner| ECHOING_STRIKE_FX.spawn_for(&echo, &cast, owner).unwrap().unwrap().len();
+        let hard = ECHO_SYNERGY.load(Ordering::Relaxed);
+        crate::world_frame::note_echo_synergy(Some(10));
+        let after_echo = count(CastOwner::Local(8));
+        crate::world_frame::note_local_skill_level(MIRRORED_BLADES, Some(1));
+        let after_mirror = fan(CastOwner::Local(8));
+        let peer = count(CastOwner::Peer(9, Some(15)));
+        let peer_fan = fan(CastOwner::Peer(9, Some(15)));
+        crate::world_frame::note_echo_synergy(None);
+        let unknown = fan(CastOwner::Local(8));
+        crate::world_frame::note_echo_synergy(Some(hard));
+        crate::world_frame::note_local_skill_level(MIRRORED_BLADES, previous);
+        assert_eq!(ranks, [2, 2, 3, 4, 4, 5, 5]);
+        assert_eq!((after_echo, after_mirror), (5, 3));
+        assert_eq!((peer, peer_fan, unknown), (5, 1, 1));
+        assert_eq!(local, 5);
+        assert_eq!(remote, 2, "an unknown peer rank only supports the base overlays");
+    }
+
+    #[test]
+    #[ignore = "installed Blade Warp program and one isolated sound queue"]
+    fn installed_blade_warp_stops_at_its_burst_even_inside_one_tick() {
+        use crate::map_particles::castapi::take_hit_events;
+        let warp = skill(BLADE_WARP).unwrap();
+        let plan = warp.plan(&read).unwrap();
+        let timelines = json_of(&read, WARLOCK_TIMELINES).unwrap();
+        let clip = "1hs_cast";
+        let marker = cast::clip_release(&timelines, clip).unwrap();
+        let speed = plan.speed_world_per_s;
+        let tick = 1. / CLASSIC_HZ;
+        let step = speed * tick;
+        assert!(step > 2. && step < 4.);
+        let origin = [14., 3., 20.];
+        assert!(take_hit_events().is_empty());
+        for owner in [CastOwner::Local(8), CastOwner::Peer(9, None)] {
+            for dx in [4., speed * plan.range_s() + 2., 2.] {
+                let mut input = test_cast(origin, [origin[0] + dx, origin[1], origin[2]], clip, marker.time);
+                input.release = marker.clone();
+                let units = warp.spawn_for(&plan, &input, owner).unwrap().unwrap();
+                let [flight, burst] = units.as_slice() else { panic!("expected one flight and one arrival") };
+                let distance = dx.min(speed * plan.range_s());
+                let duration = (distance / speed).max(tick);
+                assert_eq!(flight.delay_s, marker.time);
+                assert!((flight.life_s - duration).abs() < 1e-5);
+                assert!((burst.delay_s - marker.time - duration).abs() < 1e-5);
+                assert_eq!(burst.anchor, [origin[0] + distance, origin[1], origin[2]]);
+                let events = take_hit_events();
+                let [sound] = events.as_slice() else { panic!("expected one arrival cue") };
+                assert_eq!(sound.world, burst.anchor);
+                assert_eq!(sound.after_cast_s, burst.delay_s);
+                for t in [0., tick * 0.25, 2. / 60., duration, duration + tick] {
+                    let delta = flight.motion.path(t).0;
+                    let want = (speed * t).min(distance);
+                    assert!((delta[0] - want).abs() < 1e-4, "{owner:?} dx={dx} t={t} displacement={delta:?}");
+                    assert_eq!([delta[1], delta[2]], [0., 0.]);
+                }
+                if dx < step {
+                    assert_eq!(flight.motion.speed_at(2. / 60.), 0.);
+                }
+            }
         }
     }
 
@@ -1010,6 +1229,7 @@ mod tests {
     #[test]
     #[ignore = "requires installed D2R 3.4 game files (D2R_GAME_FILES)"]
     fn installed_warlock_blade_skills_plan_bind_and_spawn_original_programs() {
+        let _level_lock = LEVEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for (id, expected_suffix, expects_caster) in [
             (ECHOING_STRIKE, "/vfx_soaringstrike_missile.particles", true),
             (BLADE_WARP, "/vfx_bladedance_missile.particles", true),
@@ -1041,20 +1261,26 @@ mod tests {
         // Echoing Strike scales boomerang copies from Mirrored Blades level.
         let echo_skill = skill(ECHOING_STRIKE).unwrap();
         let echo_plan = echo_skill.plan(&read).unwrap();
-        crate::classfx::war_cry_presentation::note_local_level(MIRRORED_BLADES, Some(0));
+        crate::world_frame::note_echo_synergy(Some(0));
         let e1 = echo_skill
             .spawn(&echo_plan, &test_cast([0.0; 3], [20.0, 0.0, 0.0], "1hs_cast", 0.3))
             .unwrap()
             .unwrap();
         assert_eq!(e1.len(), 1);
         assert!((e1[0].life_s - 1.6).abs() < 1e-4);
-        crate::classfx::war_cry_presentation::note_local_level(MIRRORED_BLADES, Some(15));
+        crate::world_frame::note_echo_synergy(Some(15));
         let e4 = echo_skill
             .spawn(&echo_plan, &test_cast([0.0; 3], [20.0, 0.0, 0.0], "1hs_cast", 0.3))
             .unwrap()
             .unwrap();
         assert_eq!(e4.len(), 4);
-        crate::classfx::war_cry_presentation::note_local_level(MIRRORED_BLADES, None);
+        let cast = test_cast([0.0; 3], [20.0, 0.0, 0.0], "1hs_cast", 0.3);
+        // Even the same numeric ID must not inherit the viewer's synergy on rejoin.
+        for (owner, expected) in [(CastOwner::Local(8), 4), (CastOwner::Peer(8, None), 1)] {
+            let blades = echo_skill.spawn_for(&echo_plan, &cast, owner).unwrap().unwrap();
+            assert_eq!(blades.len(), expected);
+        }
+        crate::world_frame::note_echo_synergy(None);
 
         // Blade Warp spawns flight blade + arrival explosion at target.
         let warp_skill = skill(BLADE_WARP).unwrap();

@@ -178,6 +178,76 @@ type BiomeGrassKey = (String, u8);
 static BIOME_GRASS: OnceLock<Mutex<std::collections::HashMap<BiomeGrassKey, std::result::Result<Arc<GrassTemplate>, String>>>> = OnceLock::new();
 
 impl GrassTemplate {
+    /// Resolve a material identified by the checked tile owner list. Reuse
+    /// the producer's template and its original shared atlas tail. An idle
+    /// eviction can be serviced by the same direct provider at this tier.
+    pub(crate) fn tile_material(
+        primary: &str,
+        secondary: &str,
+        source: &[u8],
+    ) -> Option<(Arc<[u8]>, crate::snapshot::Snapshot)> {
+        use crate::authority::MAX_BYTES;
+        use crate::grass::biomes::single_biome_rows;
+        use crate::snapshot::Snapshot;
+        if !window_grass_on() {
+            return None;
+        }
+        let detail = crate::model_detail::settings().environment_detail;
+        let cached = |stem: &str| {
+            BIOME_GRASS
+                .get()?
+                .lock()
+                .ok()?
+                .get(&(stem.to_owned(), detail))
+                .cloned()
+        };
+        let installed = |stem: &str| {
+            if !grass_direct_on() || !stem.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                return None;
+            }
+            d2r_assets::gamefiles::active()?
+                .read(&format!("data/hd/env/biome/{stem}.json"))
+                .ok()
+        };
+        let range = C2 - crate::clutter_table::CB11_BYTES..C2;
+        // A cold primary needs just its authored rows. Keep its GPU atlas and
+        // avoid decoding another copy of all ten slices to validate this packet.
+        let rows = match cached(primary) {
+            Some(t) => *single_biome_rows(&t.ok()?.layer_tables[range.clone()]).ok()?,
+            None => {
+                let layers = Self::biome_layers(&installed(primary)?, detail).ok()?;
+                *single_biome_rows(&Self::layer_tables(&layers).ok()?[range.clone()]).ok()?
+            }
+        };
+        if single_biome_rows(source).ok()? != &rows {
+            return None;
+        }
+        let other = match cached(secondary) {
+            Some(t) => t.ok()?,
+            None => Arc::new(
+                Self::load_direct_biome_bytes(secondary, &installed(secondary)?, detail)?.ok()?,
+            ),
+        };
+        let cb11 = &other.layer_tables[range];
+        single_biome_rows(cb11).ok()?;
+        let tail = other.tail_arc().ok()?;
+        let packet = if Snapshot::grass_composite_sha_on() {
+            use sha2::{Digest, Sha256};
+            Snapshot::from_segments_hashed(
+                "grass tile atlas",
+                Arc::from([]),
+                tail,
+                Sha256::digest([]).into(),
+                other.tail_identity(),
+                MAX_BYTES,
+            )
+        } else {
+            Snapshot::from_segments("grass tile atlas", Arc::from([]), tail, MAX_BYTES)
+        }
+        .ok()?;
+        Some((Arc::from(cb11), packet))
+    }
+
     /// The grass template of biome `stem` (`data/hd/env/biome/{stem}.json`): its grass rows at this template's
     /// Environment Detail, its atlas and wind from the provider's material folder. Shared per (stem, tier) in the
     /// process. Err (UNRESOLVED) when no provider or material exists: the caller reports it and keeps its template.
@@ -255,9 +325,76 @@ pub fn grass_direct_on() -> bool {
 pub type DirectGrassParts = (Arc<[u8]>, Arc<[u8]>, Arc<[u8]>);
 
 static DIRECT_GRASS_CACHE: Mutex<Option<std::result::Result<DirectGrassParts, String>>> = Mutex::new(None);
-static DIRECT_BIOME_GRASS_CACHE: std::sync::OnceLock<
-    Mutex<std::collections::HashMap<String, std::result::Result<DirectGrassParts, String>>>,
-> = std::sync::OnceLock::new();
+type DirectResult = std::result::Result<DirectGrassParts, String>;
+type DirectCache = Mutex<std::collections::HashMap<String, Arc<OnceLock<DirectResult>>>>;
+static DIRECT_BIOME_GRASS_CACHE: OnceLock<DirectCache> = OnceLock::new();
+
+// A producer and the grass facts worker may request the same missing
+// template concurrently. Only the matching stem shares this decode.
+fn direct_cached(
+    cache: &DirectCache,
+    key: String,
+    build: impl FnOnce() -> DirectResult,
+) -> DirectResult {
+    let cell = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(key)
+        .or_default()
+        .clone();
+    cell.get_or_init(build).clone()
+}
+
+fn release_direct(cache: &DirectCache) -> usize {
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bytes = 0;
+    g.retain(|_, cell| {
+        // Keep the initialization cell visible to arrivals during a decode.
+        if Arc::strong_count(cell) > 1 {
+            return true;
+        }
+        if let Some(Ok((c, t, w))) = cell.get() {
+            bytes += c.len() + t.len() + w.len();
+        }
+        false
+    });
+    g.shrink_to_fit();
+    bytes
+}
+
+#[test]
+fn overlapping_windows_share_a_single_grass_decode() {
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let cache = DirectCache::default();
+    let count = AtomicUsize::new(0);
+    let start = Barrier::new(4);
+    let parts = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    direct_cached(&cache, "expansion_ruins".to_owned(), || {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        assert_eq!(release_direct(&cache), 0);
+                        Ok((Arc::from([1]), Arc::from([2, 3]), Arc::from([4])))
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    assert!(parts.iter().all(|p| Arc::ptr_eq(&parts[0].1, &p.1)));
+    assert_eq!(release_direct(&cache), 4);
+    assert!(cache.lock().unwrap().is_empty());
+}
 
 fn direct_grass_parts() -> Option<Result<DirectGrassParts>> {
     if !grass_direct_on() {
@@ -281,14 +418,7 @@ pub fn release_idle_caches() -> usize {
         freed += c.len() + t.len() + w.len();
     }
     if let Some(cache) = DIRECT_BIOME_GRASS_CACHE.get() {
-        let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
-        for v in g.values() {
-            if let Ok((c, t, w)) = v {
-                freed += c.len() + t.len() + w.len();
-            }
-        }
-        g.clear();
-        g.shrink_to_fit();
+        freed += release_direct(cache);
     }
     if let Some(cache) = BIOME_GRASS.get() {
         let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -318,14 +448,9 @@ pub fn direct_biome_grass_parts(stem: &str) -> Option<Result<DirectGrassParts>> 
         return direct_grass_parts();
     }
     let gf = d2r_assets::gamefiles::active()?;
-    let cache = DIRECT_BIOME_GRASS_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return Some(hit.clone().map_err(super::WindowError));
-    }
-    let built = build_direct_biome_parts(gf, &key);
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = guard.entry(key).or_insert(built);
-    Some(entry.clone().map_err(super::WindowError))
+    let cache = DIRECT_BIOME_GRASS_CACHE.get_or_init(DirectCache::default);
+    let parts = direct_cached(cache, key.clone(), || build_direct_biome_parts(gf, &key));
+    Some(parts.map_err(super::WindowError))
 }
 
 /// Revision of [`GrassTemplate`] construction: the biome layer tables, codes, runtime tail and

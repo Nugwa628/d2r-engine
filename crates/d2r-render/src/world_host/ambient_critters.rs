@@ -2072,6 +2072,7 @@ bunny\tcreature_rat_1\t\t\t\n";
 
     #[test]
     fn reset_session_drains_cues_and_focus_idempotently() {
+        let _g = CUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         *FOCUS.lock().unwrap_or_else(|e| e.into_inner()) = [42.0, 99.0];
         *NEAREST_TRAMPLEABLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(("rat".into(), [10.0, 20.0]));
         queue_sound("critter_test_cue", [45.0, 100.0]);

@@ -3006,6 +3006,27 @@ fn release_schedule(c: &PendingCast, hd_marker_s: f32) -> f32 {
     }
 }
 
+fn unit_schedule(
+    c: &PendingCast, part: &crate::runcast::Part, owner: super::castapi::CastOwner,
+    aim_join: Option<f32>, marker_s: f32, clip_s: f32,
+) -> Option<(f32, f32)> {
+    let delay = crate::runcast::delay(release_schedule(c, marker_s), part);
+    use crate::classfx::{warlock_blades::BLADE_WARP, warlock_eldritch::{ABYSS, MIASMA_CHAINS}};
+    // The bone has already been sampled at the authored marker. Only the
+    // remaining wait and overlay lifetime depend on when the aim arrived.
+    if let Some(t) = aim_join
+        && matches!(owner, super::castapi::CastOwner::Peer(..))
+        && matches!(c.skill, BLADE_WARP | MIASMA_CHAINS | ABYSS)
+        && matches!(part, crate::runcast::Part::All)
+    {
+        if !clip_s.is_finite() || !(0.0..clip_s).contains(&t) {
+            return None;
+        }
+        return Some(((delay - t).max(0.), clip_s - t));
+    }
+    Some((delay, clip_s))
+}
+
 /// A deferred ticker starts at the same release as its units. Subtracting elapsed
 /// time from the HD marker instead can make Chain Lightning wait a second time.
 /// Press-time tickers retain their own timeline, and the bone still uses the HD marker.
@@ -3094,7 +3115,9 @@ impl CastFx {
                 // The unit count is known at the release only; 1 keeps the overlay out of the missile-0 finish line.
                 return caster_fx(state, &plan, c, caster.other, cast.clip_s, &cast.clip, 1);
             }
-            cast.release.time = crate::runcast::delay(release_schedule(c, cast.release.time), part); // Release - time since the press (All: the same bits)
+            (cast.release.time, cast.clip_s) = unit_schedule(
+                c, part, caster.owner(), caster.aim_join, cast.release.time, cast.clip_s,
+            ).ok_or_else(|| bad("peer cast clip expired before aim"))?;
             // Another player's cast charges nothing locally.
             let cost = if caster.other.is_none() && action_projectile && (part.release() || crate::classfx::action_projectile_ticker(c.skill)) {
                 // With server-owned resources the local charge changes nothing, so
@@ -3108,7 +3131,7 @@ impl CastFx {
             } else {
                 None
             };
-            if let Some(units) = k.spawn(&plan, &cast) {
+            if let Some(units) = k.spawn_for(&plan, &cast, caster.owner()) {
                 if !part.release() {
                     *part = crate::runcast::Part::All; // Other castapi units are built at the press
                 }
@@ -5565,6 +5588,16 @@ fn attach_part(s: &mut ParticleStreamer, repo: &Path, caster: &Caster, c: &Pendi
     attach_stamped_part(s, repo, caster, c, part, now, None);
 }
 
+fn publish_cast_life(owner: super::castapi::CastOwner, life: super::castapi::LifeEvent) {
+    if life.skill == crate::classfx::warlock_eldritch::MIASMA_CHAINS
+        && life.missile == "miasmachains"
+        && !matches!(owner, super::castapi::CastOwner::Avatar)
+    {
+        crate::classfx::warlock_eldritch::chain_maker_travel(&life);
+    }
+    super::castapi::push_life(life);
+}
+
 fn attach_stamped_part(
     s: &mut ParticleStreamer, repo: &Path, caster: &Caster, c: &PendingCast,
     mut part: crate::runcast::Part, now: f64, action_stamp: Option<u64>,
@@ -5584,7 +5617,7 @@ fn attach_stamped_part(
                 match caster.other {
                     // Another player's release tick waits in its own queue (`release_due_other`).
                     // The press time is the clip start: the pose may have joined the clip `joined` s in.
-                    Some(id) => player_caster::wait(id, c.clone(), now - caster.joined as f64, release_s, caster.clip.clone().ok().flatten().unwrap_or_default()),
+                    Some(id) => player_caster::wait(id, caster.owner().is_local(), c.clone(), now - caster.joined as f64, release_s, caster.clip.clone().ok().flatten().unwrap_or_default()),
                     None => crate::runcast::wait_for_action(c.clone(), now, release_s, action_stamp),
                 }
                 println!("906 cast {name} run + cast: missile plan at the release tick, {release_s:.3} s after the press");
@@ -5622,7 +5655,7 @@ fn attach_stamped_part(
             for f in all.iter().filter(|f| !f.overlay && f.secondary_of.is_none() && f.report.aura.is_none()) {
                 let missile = if f.report.missile_row == f.report.skill { String::new() } else { f.report.missile_row.clone() };
                 crate::classfx::double_throw::push_travel(c.skill, caster.other, &missile, f.release_delay_s); // The local thrown weapon's TravelSound
-                super::castapi::push_life(super::castapi::LifeEvent { skill: c.skill, missile, program: f.key.clone(), after_cast_s: f.release_delay_s, life_s: f.range_s, world: f.anchor, live_end: f.motion.as_ref().is_some_and(|m| m.live_range_s().is_some()) });
+                publish_cast_life(caster.owner(), super::castapi::LifeEvent { skill: c.skill, missile, program: f.key.clone(), after_cast_s: f.release_delay_s, life_s: f.range_s, world: f.anchor, live_end: f.motion.as_ref().is_some_and(|m| m.live_range_s().is_some()) });
             }
             // Frozen Armor ends its running state at the paid release, not at the press.
             let ends_now = crate::classfx::ends_running_now(c.skill, &part);
@@ -7203,16 +7236,9 @@ mod tests {
         assert!(CastFx::monster_missile_with_state(&mut state, &make_launch(crate::map_monster_missile::plan_key(999))).is_err());
 
         let catalogue = Catalogue { effects: BTreeMap::new() };
-        let caster = Caster {
-            actor: None,
-            world: None,
-            clip: Ok(Some("cast".into())),
-            shaped_clip_s: Some(0.5),
-            shaped_yaw: 0.0,
-            name: "Carrier Cast".into(),
-            other: Some(1),
-            joined: 0.0,
-        };
+        let mut caster = Caster::shaped(1, [0.0; 16], "cast", 0.5, 0.0, 500);
+        caster.world = None;
+        caster.name = "Carrier Cast".into();
         let cast = PendingCast {
             avatar: AvatarId::Sorceress,
             skill: 500,
@@ -7238,10 +7264,9 @@ mod tests {
         let catalogue = Catalogue { effects: BTreeMap::new() };
         let cast = PendingCast { avatar: AvatarId::Sorceress, skill: crate::classfx::amazon::ATTACK, origin: [0.0; 3], target: [4.0, 0.0, 0.0], release_delay_s: 0.0 };
         for clip in ["stf_attack1", "1hs_attack1", "2ht_attack2", "hth_attack1", "ht1_attack1"] {
-            let caster = Caster {
-                actor: None, world: None, clip: Ok(Some(clip.into())), shaped_clip_s: Some(0.8), shaped_yaw: 0.0,
-                name: "Attack".into(), other: Some(1), joined: 0.0,
-            };
+            let mut caster = Caster::shaped(1, [0.0; 16], clip, 0.8, 0.0, crate::classfx::amazon::ATTACK);
+            caster.world = None;
+            caster.name = "Attack".into();
             let mut part = crate::runcast::Part::Press;
             assert!(CastFx::start_part(Path::new("."), &catalogue, &caster, &cast, &mut part).unwrap().is_empty(), "{clip}");
             assert_eq!(part, crate::runcast::Part::All);
@@ -8070,6 +8095,115 @@ mod tests {
         // SrvHit13's freeze length (glacialspike EType frze, sHitPar2 0, auralencalc at level 1, Blizzard blvl 1).
         assert_eq!(super::super::hitend::area_length(55), Some(super::super::hitend::AreaLength { freeze: true, length: Ok(51) }));
     }
+    #[test]
+    #[ignore = "installed Warlock programs and isolated cast audio queues"]
+    fn installed_connected_chain_audio_uses_maker_release() {
+        use super::super::castapi::{self, CastInput, CastOwner, LifeEvent};
+        use crate::classfx::warlock_eldritch::{self as fx, ABYSS, MIASMA_CHAINS};
+        let files = d2r_assets::gamefiles::require();
+        let read = |path: &str| files.read(path).map_err(|e| e.to_string());
+        castapi::register_warlock_flights(|| true);
+        let rows = tsv_rows(&read(MISSILES_TXT).unwrap());
+        let row = |id| rows.iter().find(|r| int(r, "*ID") == Some(id)).unwrap();
+        let maker = row(711);
+        assert_eq!(maker["SubMissile1"], row(712)["Missile"]);
+        assert_eq!(row(712)["HitSubMissile1"], row(713)["Missile"]);
+        assert_eq!(row(713)["SubMissile1"], row(696)["Missile"]);
+        assert_eq!(int(maker, "Vel"), Some(0));
+        assert_eq!(int(maker, "Range"), Some(1));
+        assert!(!maker["TravelSound"].is_empty() && row(713)["TravelSound"].is_empty());
+        for id in [711, 712, 713, 696, 709, 715] {
+            assert!(row(id)["HitSound"].is_empty(), "{id}");
+        }
+        let timelines = json_of(&read, "data/hd/character/player/warlock/animation/combined.timelines").unwrap();
+        let clip = "hth_cast";
+        let mut input = CastInput {
+            origin: [4., 1., 6.], target: [4., 2., 14.], facing: [0., 0., 1.],
+            clip: clip.into(), clip_s: 0.6, release: clip_release(&timelines, clip).unwrap(),
+            release_rel: None, caster: None, grid: None,
+        };
+        assert!(castapi::take_hit_events().is_empty() && castapi::take_life_events().is_empty());
+        for id in [ABYSS, MIASMA_CHAINS] {
+            let skill = fx::skill(id).unwrap();
+            let plan = skill.plan(&read).unwrap();
+            input.caster = plan.caster.clone();
+            for owner in [CastOwner::Avatar, CastOwner::Local(8), CastOwner::Peer(9, None)] {
+                let units = skill.spawn_for(&plan, &input, owner).unwrap().unwrap();
+                let [main, child] = units.as_slice() else { panic!("expected two authored programs") };
+                assert_eq!(main.delay_s, input.release.time);
+                assert!(child.delay_s > main.delay_s);
+                let hits = castapi::take_hit_events();
+                if id == MIASMA_CHAINS && owner == CastOwner::Avatar {
+                    let [hit] = hits.as_slice() else { panic!("missing standalone cue") };
+                    assert_eq!(hit.hit_sound.as_ref(), Some(&maker["TravelSound"]));
+                    assert_eq!(hit.after_cast_s, child.delay_s);
+                } else {
+                    assert!(hits.is_empty(), "{id} {owner:?} claimed contact {hits:?}");
+                }
+                // A failed build never reaches the attached unit's travel queue.
+                assert!(castapi::take_life_events().is_empty());
+                for unit in &units {
+                    let p = plan.all().into_iter().find(|p| p.program == unit.program).unwrap();
+                    publish_cast_life(owner, LifeEvent {
+                        skill: id, missile: p.missile.clone(), program: unit.program.clone(),
+                        world: unit.anchor, after_cast_s: unit.delay_s, life_s: unit.life_s, live_end: false,
+                    });
+                }
+                let notes = castapi::take_life_events();
+                let ids: &[i32] = match (id, owner) {
+                    (ABYSS, _) => &[709, 715],
+                    (_, CastOwner::Avatar) => &[712, 696],
+                    _ => &[711, 712, 696],
+                };
+                assert_eq!(notes.len(), ids.len());
+                for (note, &row_id) in notes.iter().zip(ids) {
+                    assert_eq!(note.missile, row(row_id)["Missile"]);
+                    assert_eq!(note.skill, id);
+                    if row_id == 711 {
+                        assert_eq!(note.world, input.origin);
+                        assert_eq!(note.after_cast_s, main.delay_s);
+                        assert_eq!(note.life_s, 1. / CLASSIC_HZ);
+                        assert!(note.program.is_empty() && !note.live_end);
+                    } else {
+                        let unit = if matches!(row_id, 709 | 712) { main } else { child };
+                        assert_eq!((note.after_cast_s, note.life_s), (unit.delay_s, unit.life_s));
+                        assert_eq!(note.program, unit.program);
+                    }
+                }
+                assert!(castapi::take_hit_events().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_peer_aim_preserves_the_drawn_release_and_clip_end() {
+        use super::super::castapi::CastOwner::{Avatar, Local, Peer};
+        use crate::classfx::{warlock_blades::{BLADE_WARP, CLEAVE}, warlock_eldritch::{ABYSS, MIASMA_CHAINS}};
+        use crate::runcast::Part;
+        let schedule = |skill, owner, joined, part, action| {
+            let cast = PendingCast {
+                avatar: AvatarId::Sorceress, skill, origin: [0.; 3], target: [2.; 3], release_delay_s: action,
+            };
+            unit_schedule(&cast, &part, owner, joined, 0.375, 0.625)
+        };
+        let peer = Peer(9, None);
+        let full = Some((0.375, 0.625));
+        for skill in [BLADE_WARP, MIASMA_CHAINS, ABYSS] {
+            assert!(crate::classfx::action_projectile_class(skill).is_none());
+            assert_eq!(schedule(skill, peer, None, Part::All, 0.), full);
+            assert_eq!(schedule(skill, peer, Some(0.), Part::All, 0.), full);
+            assert_eq!(schedule(skill, Local(8), Some(0.25), Part::All, 0.125), Some((0.125, 0.625)));
+            assert_eq!(schedule(skill, Avatar, Some(0.25), Part::All, 0.), full);
+            assert_eq!(schedule(skill, peer, Some(0.25), Part::All, 0.), Some((0.125, 0.375)));
+            assert_eq!(schedule(skill, peer, Some(0.375), Part::All, 0.), Some((0., 0.25)));
+            assert_eq!(schedule(skill, peer, Some(0.5), Part::All, 0.), Some((0., 0.125)));
+            for t in [0.625, 0.75, f32::NAN, f32::INFINITY, -0.25] {
+                assert!(schedule(skill, peer, Some(t), Part::All, 0.).is_none());
+            }
+        }
+        assert_eq!(schedule(CLEAVE, peer, Some(0.25), Part::All, 0.), full);
+    }
+
     #[test]
     fn fire_bolt_deferred_schedule_uses_classic_action_with_the_hd_marker_as_fallback() {
         let hd = 0.333333343;

@@ -124,6 +124,22 @@ pub mod curse_client;
 pub mod bone_spirit;
 pub mod amazon;
 
+/// The source of a cast. Both connected variants use a drawn player actor.
+/// A unit ID alone cannot distinguish the local hero across sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CastOwner {
+    Avatar,
+    Local(u32),
+    /// Drawn player ID and the effective level of this cast when known.
+    Peer(u32, Option<u8>),
+}
+
+impl CastOwner {
+    pub fn is_local(self) -> bool {
+        !matches!(self, Self::Peer(..))
+    }
+}
+
 /// One castable skill. Only [`id`](Self::id) and [`sources`](Self::sources) are required; every other method
 /// has the table-chain default.
 pub trait CastSkill: Send + Sync {
@@ -154,6 +170,15 @@ pub trait CastSkill: Send + Sync {
     /// refuses this cast with the reason (one console line).
     fn spawn(&self, _plan: &MissilePlan, _cast: &CastInput) -> Option<std::result::Result<Vec<EffectUnit>, String>> {
         None
+    }
+    /// Supply ownership from the cast dispatch, independent of the caster overlay.
+    fn spawn_for(
+        &self,
+        plan: &MissilePlan,
+        cast: &CastInput,
+        _owner: CastOwner,
+    ) -> Option<std::result::Result<Vec<EffectUnit>, String>> {
+        self.spawn(plan, cast)
     }
     /// `Some(label)`: a new cast of this skill ends every running instance of the same skill first (state overlays:
     /// a recast replaces the running one). The label names the source or says AUTHORED / HYPOTHESIS; it is printed

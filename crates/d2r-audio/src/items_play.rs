@@ -33,6 +33,12 @@ pub enum Played {
     Silent { sound: String, why: String },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DelayOwner {
+    Item(u32),
+    LocalAction,
+}
+
 /// Item sound player: item tables, the sounds bank and the cue gate, playing into an optional mixer.
 pub struct ItemPlayer {
     pub tables: ItemTables,
@@ -44,8 +50,8 @@ pub struct ItemPlayer {
     /// Decoded clips by file path: shared between voices (one copy per sample).
     clips: HashMap<String, Arc<Clip>>,
     buses: HashMap<String, Option<usize>>,
-    /// Delayed cues: due time, cue, and the server item whose event scheduled it (None: a local or resolved cue).
-    queue: Vec<(f64, ItemCue, Option<u32>)>,
+    /// Due time, cue and optional cancellation scope.
+    queue: Vec<(f64, ItemCue, Option<DelayOwner>)>,
     queue_3d: Vec<(f64, String, [f32; 3], [f32; 3])>,
     clock: f64,
 }
@@ -90,7 +96,7 @@ impl ItemPlayer {
         match self.tables.sounds(code, quality) {
             Ok(s) => {
                 let cues = self.gate.server_event(item, &s, ev);
-                self.schedule_for(Some(item), cues)
+                self.schedule_for(Some(DelayOwner::Item(item)), cues)
             }
             Err(e) => vec![Played::Silent { sound: format!("item {code}"), why: e }],
         }
@@ -117,8 +123,17 @@ impl ItemPlayer {
         self.schedule_for(None, cues)
     }
 
-    /// [`Self::schedule`] for the cues of a server `item` event, so [`Self::cancel_delayed`] can drop them.
-    fn schedule_for(&mut self, item: Option<u32>, cues: Vec<ItemCue>) -> Vec<Played> {
+    /// Queue a cue that belongs to the local player's current life.
+    pub fn schedule_local_action(&mut self, cue: ItemCue) -> Vec<Played> {
+        self.schedule_for(Some(DelayOwner::LocalAction), vec![cue])
+    }
+
+    /// Retire pending actions without touching released voices or independent cues.
+    pub fn retire_local_actions(&mut self) {
+        self.queue.retain(|(_, _, owner)| *owner != Some(DelayOwner::LocalAction));
+    }
+
+    fn schedule_for(&mut self, owner: Option<DelayOwner>, cues: Vec<ItemCue>) -> Vec<Played> {
         cues.into_iter()
             .map(|c| {
                 if c.delay_ticks == 0 {
@@ -126,7 +141,7 @@ impl ItemPlayer {
                 } else {
                     let due = self.clock + c.delay_ticks as f64 / DROP_TICK_HZ;
                     let p = Played::Delayed { sound: c.sound.clone(), ticks: c.delay_ticks };
-                    self.queue.push((due, c, item));
+                    self.queue.push((due, c, owner));
                     p
                 }
             })
@@ -151,7 +166,7 @@ impl ItemPlayer {
     /// taken off the ground before that frame (Auto-Gold picks a pile up as it lands) never reaches it. The classic
     /// client's handling of a removed unit's pending frame sound was not read: HYPOTHESIS.
     pub fn cancel_delayed(&mut self, item: u32) -> Vec<String> {
-        let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.queue).into_iter().partition(|(_, _, i)| *i == Some(item));
+        let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.queue).into_iter().partition(|(_, _, i)| *i == Some(DelayOwner::Item(item)));
         self.queue = keep;
         gone.into_iter().map(|(_, c, _)| c.sound).collect()
     }

@@ -815,7 +815,14 @@ impl Others {
             // The look's action clips arrived (a second set over the same meshes and textures): the unit
             // takes it while it walks, runs or stands and plays no action, so no clip is cut.
             if let (Some((have, actor)), Some(LookState::Ready(full))) = (unit.actor.as_mut(), self.looks.get(&request)) {
-                if full.actions_ready && !Arc::ptr_eq(have, full) && have.key == full.key && matches!(p.pose, OtherPlayerPose::Loco(_)) && actor.action().is_none() {
+                // A stationary Warlock peer can hold its cast pose through the whole load.
+                // Retry a withheld or new serial, preserving a cast consumed before a swap.
+                let pending_cast = !have.actions_ready && p.class == 7 && p.generation != 0 && p.corpse_of.is_none()
+                    && matches!(p.pose, OtherPlayerPose::Cast { .. })
+                    && (!unit.cast_consumed || cast::starts(p.pose, unit.pose));
+                if full.actions_ready && !Arc::ptr_eq(have, full) && have.key == full.key
+                    && (matches!(p.pose, OtherPlayerPose::Loco(_)) || pending_cast) && actor.action().is_none()
+                {
                     if fast_weapon_swap_on()
                         && Arc::ptr_eq(&have.set.textures, &full.set.textures)
                         && swap_actor_same_body(actor, full)
@@ -1510,6 +1517,7 @@ mod tests {
         let mut p = OtherPlayer {
             id: 9, generation: 1, class: 7, ground_hd: [20., 24.], worn: flail.clone(), corpse_of: None,
             pose: OtherPlayerPose::Cast {
+                level: None,
                 skill: 392, serial: 1, target_hd: Some([28., 24.]), rates: None,
                 stand: crate::locomotion::HeroMotion { mode: Locomotion::Neutral, rate: 1. },
             },
@@ -1529,9 +1537,68 @@ mod tests {
         actors.looks.insert(old.clone(), LookState::Loading);
         p.worn = flail;
         assert_eq!(sample(&mut actors, &p).as_ref(), Some(&played));
+        // The replacement arrives in two stages. Neither may replay the bow serial.
+        actors.looks.insert(old.clone(), LookState::Ready(first.clone()));
+        assert!(sample(&mut actors, &p).is_none());
         actors.looks.insert(old, LookState::Ready(loader.actions(&first).unwrap()));
         assert!(sample(&mut actors, &p).is_none());
         assert_eq!(actors.look(p.id).unwrap().1, "1hs");
+        if let OtherPlayerPose::Cast { serial, .. } = &mut p.pose {
+            *serial = 2;
+        }
+        assert_eq!(sample(&mut actors, &p).unwrap().serial, 2);
+    }
+
+    #[test]
+    #[ignore = "installed Warlock locomotion and action clips, serial CPU batch"]
+    fn installed_stationary_peer_uses_ready_actions_without_a_weapon_change() {
+        let root = PathBuf::from(std::env::var_os("D2R_ROOT").expect("D2R_ROOT"));
+        d2r_assets::gamefiles::init_from_env().expect("installed game data");
+        let mut loader = Loader::open(&root).unwrap();
+        let worn = vec![("sbw".into(), "rarm".into())];
+        let first = loader.load_loco(7, &worn).0.unwrap();
+        assert!(!first.actions_ready);
+        let full = loader.actions(&first).unwrap();
+        let key = request_key(7, &worn);
+        let mut actors = Others::new(root);
+        actors.looks.insert(key.clone(), LookState::Ready(first));
+        let floor = |_: f32, _: f32| Some(3.);
+        let stand = crate::locomotion::HeroMotion { mode: Locomotion::Neutral, rate: 1. };
+        let cast = |serial, level| OtherPlayerPose::Cast {
+            skill: 392, serial, level: Some(level), target_hd: Some([28., 24.]), rates: None, stand,
+        };
+        let peer = |id| OtherPlayer {
+            id, generation: 1, class: 7, ground_hd: [20., 24.], worn: worn.clone(),
+            corpse_of: None, pose: cast(1, 5),
+        };
+        let mut rows = [peer(9), peer(10), peer(11), peer(12)];
+        actors.sample(&rows, &floor, 0.016);
+        for p in &rows {
+            assert!(actors.cast_anchor(p.id).unwrap().cast.is_none());
+        }
+        // Keep one stationary cast, cancel another, replace one assignment and
+        // supersede the last cast before the original look's actions are ready.
+        rows[1].pose = OtherPlayerPose::Loco(stand);
+        rows[2].generation += 1;
+        rows[2].pose = OtherPlayerPose::Loco(stand);
+        rows[3].pose = cast(2, 15);
+        actors.looks.insert(key, LookState::Ready(full));
+        actors.sample(&rows, &floor, 0.016);
+        for id in [10, 11] {
+            assert!(actors.cast_anchor(id).unwrap().cast.is_none());
+        }
+        let current = |a: &Others, id| {
+            let play = a.cast_anchor(id).unwrap().cast.expect("ready unchanged look must play the current cast");
+            assert_eq!(play.clip, "bow_skill3_A1");
+            (play.serial, a.actor(id).unwrap().action_serial().unwrap())
+        };
+        let started = [9, 12].map(|id| current(&actors, id));
+        assert_eq!([started[0].0, started[1].0], [1, 2]);
+        actors.sample(&rows, &floor, 0.016);
+        assert_eq!([9, 12].map(|id| current(&actors, id)), started);
+        rows[2].pose = cast(2, 1);
+        actors.sample(&rows, &floor, 0.016);
+        assert_eq!(current(&actors, 11).0, 2);
     }
 
     #[test]

@@ -5275,6 +5275,41 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires installed particle programs and material textures"]
+    fn installed_streamed_blood_boil_keeps_native_normal() {
+        use crate::map_particles::DirectTexMode;
+        use crate::prepared::packaging::direct::{DirectSession, bind_direct_effect};
+
+        let game = d2r_assets::gamefiles::require();
+        let session = DirectSession::new(game.mirror()).unwrap();
+        let (spec, opt) = blood_boil_inputs();
+        let effect = bind_direct_effect(&session, &spec, &opt).unwrap();
+        let direct = effect.direct_pvm.as_ref().unwrap();
+        assert_eq!(effect.textures.len(), direct.templates.len());
+
+        let mut mapped = Vec::new();
+        let mut ordinary = 0;
+        for (paths, tpl) in effect.textures.iter().zip(&direct.templates) {
+            let slots: Vec<_> = stream::read_ahead_slots(tpl, paths).collect();
+            assert_eq!(slots.len(), paths.len());
+            for (i, &mode) in tpl.tex_modes.iter().enumerate() {
+                assert_eq!(slots[i], (&paths[i], mode));
+            }
+            if matches!(tpl.convert.layer, 16 | 18) {
+                assert_eq!(slots.len(), 11);
+                assert_eq!(slots[10], (&paths[10], DirectTexMode::NativeSourceView));
+                assert!(paths[10].ends_with("t_fx_fluid_blood_tile_n.texture"));
+                mapped.push(tpl.convert.layer);
+            } else {
+                assert_eq!(slots.len(), 10);
+                ordinary += 1;
+            }
+        }
+        assert!(ordinary > 0);
+        assert_eq!(mapped, [16, 18]);
+    }
+
+    #[test]
     #[ignore = "packs installed Blood Boil assets in a fresh cache"]
     fn installed_uber_normal_pack_matches_direct() {
         use crate::prepared::packaging::{self, direct::{DirectSession, bind_direct_effect}};

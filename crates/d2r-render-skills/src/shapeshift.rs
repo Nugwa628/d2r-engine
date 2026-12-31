@@ -709,7 +709,7 @@ pub fn split(
         if let Some(h) = local.filter(|h| !others.iter().any(|p| p.id == h.player)) {
             let stand = motion.unwrap_or(HeroMotion { mode: Default::default(), rate: 1.0 });
             let pose = match st.local_casts.get(&h.player).copied() {
-                Some(lc) => OtherPlayerPose::Cast { skill: lc.skill, serial: lc.serial, target_hd: Some(lc.target_hd), stand, rates: None },
+                Some(lc) => OtherPlayerPose::Cast { level: None, skill: lc.skill, serial: lc.serial, target_hd: Some(lc.target_hd), stand, rates: None },
                 None => OtherPlayerPose::Loco(stand),
             };
             players.push((h.player, h.ground_hd, pose));
@@ -722,7 +722,7 @@ pub fn split(
             && matches!(entry.2, OtherPlayerPose::Loco(_))
         {
             let stand = motion.unwrap_or(HeroMotion { mode: Default::default(), rate: 1.0 });
-            entry.2 = OtherPlayerPose::Cast { skill: lc.skill, serial: lc.serial, target_hd: Some(lc.target_hd), stand, rates: None };
+            entry.2 = OtherPlayerPose::Cast { level: None, skill: lc.skill, serial: lc.serial, target_hd: Some(lc.target_hd), stand, rates: None };
         }
         let mut out_ids = BTreeSet::new();
         for (id, ground_hd, pose) in players {
@@ -1080,7 +1080,7 @@ Attack1	A1
             if let Some(l) = level {
                 st.levels.insert((9, 248), l);
             }
-            let s = Shaped { id: 9, ground_hd: [0.0; 2], pose: OtherPlayerPose::Cast { skill: 248, serial, target_hd: None, stand, rates: None }, form: t.forms[0].clone(), was_facing: None };
+            let s = Shaped { id: 9, ground_hd: [0.0; 2], pose: OtherPlayerPose::Cast { level: None, skill: 248, serial, target_hd: None, stand, rates: None }, form: t.forms[0].clone(), was_facing: None };
             let mut clips = Vec::new();
             loop {
                 let u = unit(&mut st, &s, &t.skill_anim, &t.rewinds, &clip_s, 0.0, 1.0, target(clips.len()));
@@ -1107,7 +1107,7 @@ Attack1	A1
         // A large frame-hitch dt spanning multiple rollback intervals consumes all covered rewinds without overshooting.
         let mut st = State::default();
         st.levels.insert((9, 248), 5);
-        let s = Shaped { id: 9, ground_hd: [0.0; 2], pose: OtherPlayerPose::Cast { skill: 248, serial: 99, target_hd: None, stand, rates: None }, form: t.forms[0].clone(), was_facing: None };
+        let s = Shaped { id: 9, ground_hd: [0.0; 2], pose: OtherPlayerPose::Cast { level: None, skill: 248, serial: 99, target_hd: None, stand, rates: None }, form: t.forms[0].clone(), was_facing: None };
         let u0 = unit(&mut st, &s, &t.skill_anim, &t.rewinds, &clip_s, 0.0, 1.0, Some(true));
         assert_eq!((u0.mode, u0.clip_t), (UnitMode::Attack1, 0.0));
         // Jump dt = 17.0 (past 7 -> rewind #1 to 12 -> rewind #2 to 7 -> rewind #3 to 2): 3 rewinds consumed, 1 left.
@@ -1240,7 +1240,7 @@ Attack1	A1
         let fury = table(&skills).into_iter().find(|r| col(r, "skill") == "Fury").and_then(|r| col(&r, "*Id").parse::<u32>().ok()).unwrap();
         let stand = HeroMotion { mode: Locomotion::Neutral, rate: 1.0 };
         // The unit stands at (0.1, 0.1) after the two moves: the target lies along -X.
-        let cast = OtherPlayerPose::Cast { skill: fury, serial: 1, target_hd: Some([-5.0, 0.1]), stand, rates: None };
+        let cast = OtherPlayerPose::Cast { level: None, skill: fury, serial: 1, target_hd: Some([-5.0, 0.1]), stand, rates: None };
         let u = step(cast, &[139], [0.0; 2]).unwrap().1;
         assert_eq!(u.mode, UnitMode::Attack1, "Fury A1 in the wolf");
         assert!((u.facing.unwrap().abs() - std::f32::consts::PI).abs() < 1e-3, "faces its target (-X)");
@@ -1263,7 +1263,7 @@ Attack1	A1
         assert!((frames as f32 / 60.0 - span(1)).abs() < 0.05);
         // Level 5 from the cast packet: five strikes.
         note_cast_level(9, fury, 5);
-        let cast5 = OtherPlayerPose::Cast { skill: fury, serial: 2, target_hd: Some([-5.0, 0.1]), stand, rates: None };
+        let cast5 = OtherPlayerPose::Cast { level: None, skill: fury, serial: 2, target_hd: Some([-5.0, 0.1]), stand, rates: None };
         let mut frames5 = 0;
         while step(cast5, &[139], [0.0; 2]).unwrap().1.mode == UnitMode::Attack1 {
             frames5 += 1;

@@ -69,6 +69,7 @@ fn installed_mirrored_blades_attack_roles_follow_the_equipped_pose() {
         actors.sample(&players, &floor, 0.);
         actors.action_timed(8, SKILL, None, None).unwrap();
         players[1].pose = OtherPlayerPose::Cast {
+            level: None,
             skill: SKILL,
             serial,
             target_hd: Some([28., 24.]),
@@ -224,6 +225,7 @@ fn installed_peer_swap_does_not_repeat_a_consumed_cast() {
         std::thread::sleep(Duration::from_millis(25));
     }
     let cast = |serial| OtherPlayerPose::Cast {
+        level: None,
         skill: SKILL,
         serial,
         target_hd: Some([28., 24.]),

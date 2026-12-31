@@ -4,7 +4,8 @@ use super::super::cast::{
     MISSILES_JSON, MISSILES_TXT, MissilePlan, Read, SKILLS_TXT, explosion_plan, int, json_of,
     tsv_rows,
 };
-use super::super::diablo::{CLASSIC_HZ, heading_quat};
+use super::super::diablo::CLASSIC_HZ;
+use crate::classfx::warlock_eldritch::ROOT as ABYSS_ROOT;
 use crate::map_monster_missile::plan_key;
 use crate::world_frame::unit_overlay::OverlayAsset;
 use d2r_particles::pvm::EffectInstance;
@@ -42,6 +43,10 @@ pub fn stationary_reveal(native_warlock: bool, missile: u16, first: [i32; 2], re
             TRAIL => true,
             _ => false,
         }
+}
+
+pub(crate) fn reveal_rotation(id: u16) -> Option<[f32; 4]> {
+    (id == ABYSS).then_some(ABYSS_ROOT)
 }
 
 type Row = BTreeMap<String, String>;
@@ -130,6 +135,9 @@ fn ground(read: Read, id: u16, key: u32) -> Result<MissilePlan, String> {
     if plan.entity != entity || program != plan.program || offset != [0.; 3] || plan.offset != offset || hard {
         return Err(format!("unexpected ground entity for {id}"));
     }
+    if id == ABYSS && super::meteor_indicator::root_rotation(&def) != Some(ABYSS_ROOT) {
+        return Err("unexpected Abyss vortex root rotation".into());
+    }
     plan.range_frames = frames as f32;
     plan.skill_name = format!("revealed {name}");
     Ok(plan)
@@ -183,10 +191,10 @@ pub(crate) fn prime_reveal(id: u16, remaining_s: f32, instance: &mut EffectInsta
         }
     }
     // Keep the program's own radius. The reveal does not carry the owner's
-    // Enhanced Entropy rank. The fixed reveal host faces +Z at local zero.
+    // Enhanced Entropy rank. Use the same entity root as the visible ticks.
     for _ in 0..prior_ticks(remaining_s) {
         instance.set_owner_velocity([0.; 3]);
-        instance.set_owner_pose([0.; 3], heading_quat([0., 0., 1.]));
+        instance.set_owner_pose([0.; 3], ABYSS_ROOT);
         instance.tick_frame(1. / 60.).map_err(|e| e.0)?;
     }
     Ok(())
@@ -204,6 +212,112 @@ mod tests {
 
     fn bind(read: Read, program: &str) -> EffectProgram {
         EffectProgram::bind(&read(program).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn installed_abyss_cast_and_reveal_keep_one_authored_root() {
+        use super::super::{CastInput, CastOwner, meteor_indicator::root_rotation, revealed_missiles};
+        use crate::classfx::warlock_eldritch as fx;
+
+        let game = d2r_assets::gamefiles::require();
+        let read = |path: &str| game.read(path).map_err(|e| e.to_string());
+        let k = fx::skill(fx::ABYSS).unwrap();
+        let plan = k.plan(&read).unwrap();
+        let reveal = ground(&read, ABYSS, plan_key(i32::from(ABYSS))).unwrap();
+        assert_eq!(reveal.program, plan.program);
+        assert!(reveal.subs.is_empty() && reveal.explosion.is_none());
+        let def = json_of(&read, &format!("data/hd/missiles/{}.json", plan.entity)).unwrap();
+        let root = root_rotation(&def).unwrap();
+        let timelines = json_of(&read, "data/hd/character/player/warlock/animation/combined.timelines").unwrap();
+        let cast = CastInput {
+            origin: [12., 0., 4.],
+            target: [12., 0., 14.],
+            facing: [0., 0., 1.],
+            clip: "hth_cast".into(),
+            clip_s: 0.6,
+            release: clip_release(&timelines, "hth_cast").unwrap(),
+            release_rel: None,
+            caster: None,
+            grid: None,
+        };
+        let rows = tsv_rows(&read(MISSILES_TXT).unwrap());
+        for owner in [CastOwner::Local(8), CastOwner::Peer(9, None)] {
+            let units = k.spawn_for(&plan, &cast, owner).unwrap().unwrap();
+            assert_eq!(units.len(), 2);
+            let mut start = cast.release.time;
+            for (unit, id) in units.iter().zip([ABYSS, 715]) {
+                let row = row(&rows, "*ID", id).unwrap();
+                let p = plan.all().into_iter().find(|p| p.program == unit.program).unwrap();
+                assert_eq!(p.missile, row["Missile"]);
+                assert!(!row["TravelSound"].is_empty());
+                assert!(row.get("HitSound").is_none_or(String::is_empty));
+                assert_eq!((unit.anchor, unit.delay_s), (cast.target, start));
+                assert_eq!(unit.life_s, if id == ABYSS { 2. } else { 1. / CLASSIC_HZ });
+                assert_eq!(unit.motion.rotation_at(0.), Some(root));
+                start += unit.life_s;
+            }
+        }
+        for remaining in [2., 0.5, 0.02] {
+            let unit = revealed_missiles::unit(ABYSS, &reveal, cast.target, remaining, (0, 9), true).unwrap();
+            assert_eq!(unit.life_s, remaining);
+            assert_eq!(unit.missile_frames, Some((plan.range_frames, CLASSIC_HZ)));
+            for t in [0., remaining] {
+                assert_eq!(unit.motion.rotation_at(t), Some(root));
+            }
+        }
+    }
+
+    #[test]
+    fn installed_abyss_late_reveal_matches_authored_particle_ticks() {
+        let game = d2r_assets::gamefiles::require();
+        let read = |path: &str| game.read(path).map_err(|e| e.to_string());
+        let plan = ground(&read, ABYSS, plan_key(i32::from(ABYSS))).unwrap();
+        let def = json_of(&read, &format!("data/hd/missiles/{}.json", plan.entity)).unwrap();
+        let root = super::super::meteor_indicator::root_rotation(&def).unwrap();
+        let program = std::sync::Arc::new(bind(&read, &plan.program));
+        let make = || new_instance(program.clone(), missile_instance_config(1, 1, plan.range_frames)).unwrap();
+        let mut reference = make();
+        let mut late = make();
+        prime_reveal(ABYSS, 0.5, &mut late).unwrap();
+        for _ in 0..90 {
+            reference.set_owner_velocity([0.; 3]);
+            reference.set_owner_pose([0.; 3], root);
+            reference.tick_frame(1. / 60.).unwrap();
+        }
+        assert_eq!(late.frame, reference.frame);
+        assert_eq!(late.spawned_totals, reference.spawned_totals);
+        assert!(reference.spawned_totals.iter().any(|&count| count > 0));
+        for (i, (a, b)) in late.pools.iter().zip(&reference.pools).enumerate() {
+            assert!(a.ext == b.ext, "external values differ at layer {i}");
+            assert_eq!(a.particles.len(), b.particles.len());
+            for (j, (p, q)) in a.particles.iter().zip(&b.particles).enumerate() {
+                assert!(p.regs == q.regs, "registers differ at layer {i} slot {j}");
+            }
+        }
+    }
+
+    #[test]
+    fn installed_abyss_reveal_requires_the_hd_root() {
+        let game = d2r_assets::gamefiles::require();
+        let read = |path: &str| -> Result<Vec<u8>, String> {
+            let bytes = game.read(path).map_err(|e| e.to_string())?;
+            if !path.eq_ignore_ascii_case("data/hd/missiles/abyss_meteor_target_indicator.json") {
+                return Ok(bytes);
+            }
+            let mut def: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            for entity in def["entities"].as_array_mut().unwrap() {
+                if let Some(components) = entity["components"].as_array_mut() {
+                    for c in components {
+                        if c["type"] == "UnitRootComponent" {
+                            c["rotationOverride"] = serde_json::Value::Null;
+                        }
+                    }
+                }
+            }
+            Ok(serde_json::to_vec(&def).unwrap())
+        };
+        assert!(ground(&read, ABYSS, plan_key(i32::from(ABYSS))).is_err());
+        ground(&read, TRAIL, plan_key(i32::from(TRAIL))).unwrap();
     }
 
     #[test]

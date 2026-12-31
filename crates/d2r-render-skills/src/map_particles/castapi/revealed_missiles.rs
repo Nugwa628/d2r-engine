@@ -132,7 +132,7 @@ pub(crate) fn unit(
         missile: None,
         program: plan.program.clone(), anchor, delay_s: 0.0, life_s, offset: plan.offset,
         track: None, missile_frames: Some((frames, CLASSIC_HZ)),
-        motion: match sigils::rotation(plan.skill) {
+        motion: match sigils::rotation(plan.skill).or_else(|| warlock_fire::reveal_rotation(missile)) {
             Some(q) => Arc::new(Root { dir, q: Some(q) }),
             None => Arc::new(Fixed { dir }),
         },

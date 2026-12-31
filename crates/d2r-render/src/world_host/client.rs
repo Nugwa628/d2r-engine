@@ -1790,6 +1790,7 @@ impl WorldFrameHost for WorldScene {
 
     fn reset_warcry_recipients(&mut self) {
         self.scene.join_particles_latch();
+        self.other_casts.reset_tracked_roots();
         self.other_casts.strikes.clear();
         self.warlock_targets.reset();
         self.warlock_draw.clear_openings(&mut self.scene);

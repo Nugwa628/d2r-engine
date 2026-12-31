@@ -160,7 +160,7 @@ naga = { git = "https://github.com/Nugwa628/wgpu", rev = "a495fa1788e28c151d2afb
 # Keep Naga 31 and its types on the same revision. Primase still uses its own 30.x types.
 naga-types = { git = "https://github.com/Nugwa628/wgpu", rev = "a495fa1788e28c151d2afbdea0f7ebf3c36b12a0" }
 primase-naga = { git = "https://github.com/5andr0/primase-naga", rev = "daf648d48c185bffee2b619637166009022630a2" }
-rusty_alloc = { git = "https://github.com/5andr0/rusty_alloc", rev = "91567967d349808ababad4165b46fd09dfe8b673" }
+rusty_alloc = { git = "https://github.com/5andr0/rusty_alloc", rev = "222ecd6b39b00195f931338d57ab9e701b1fa1d6" }
 wgpu = { git = "https://github.com/Nugwa628/wgpu", rev = "a495fa1788e28c151d2afbdea0f7ebf3c36b12a0" }
 wgpu-core = { git = "https://github.com/Nugwa628/wgpu", rev = "a495fa1788e28c151d2afbdea0f7ebf3c36b12a0" }
 wgpu-hal = { git = "https://github.com/Nugwa628/wgpu", rev = "a495fa1788e28c151d2afbdea0f7ebf3c36b12a0" }
