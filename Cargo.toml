@@ -156,13 +156,13 @@ codegen-units = 16
 iridia = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
 iridia-dxbc = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
 iridia-ir = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
-naga = { git = "https://github.com/5andr0/wgpu", rev = "553ac1dcd05339119c3c476cb191b6827ab9d1e4" }
+naga = { git = "https://github.com/Nugwa628/wgpu", rev = "a495fa1788e28c151d2afbdea0f7ebf3c36b12a0" }
 # Keep Naga 31 and its types on the same revision. Primase still uses its own 30.x types.
-naga-types = { git = "https://github.com/5andr0/wgpu", rev = "553ac1dcd05339119c3c476cb191b6827ab9d1e4" }
+naga-types = { git = "https://github.com/Nugwa628/wgpu", rev = "a495fa1788e28c151d2afbdea0f7ebf3c36b12a0" }
 primase-naga = { git = "https://github.com/5andr0/primase-naga", rev = "daf648d48c185bffee2b619637166009022630a2" }
 rusty_alloc = { git = "https://github.com/5andr0/rusty_alloc", rev = "91567967d349808ababad4165b46fd09dfe8b673" }
-wgpu = { git = "https://github.com/5andr0/wgpu", rev = "553ac1dcd05339119c3c476cb191b6827ab9d1e4" }
-wgpu-core = { git = "https://github.com/5andr0/wgpu", rev = "553ac1dcd05339119c3c476cb191b6827ab9d1e4" }
-wgpu-hal = { git = "https://github.com/5andr0/wgpu", rev = "553ac1dcd05339119c3c476cb191b6827ab9d1e4" }
-wgpu-types = { git = "https://github.com/5andr0/wgpu", rev = "553ac1dcd05339119c3c476cb191b6827ab9d1e4" }
+wgpu = { git = "https://github.com/Nugwa628/wgpu", rev = "a495fa1788e28c151d2afbdea0f7ebf3c36b12a0" }
+wgpu-core = { git = "https://github.com/Nugwa628/wgpu", rev = "a495fa1788e28c151d2afbdea0f7ebf3c36b12a0" }
+wgpu-hal = { git = "https://github.com/Nugwa628/wgpu", rev = "a495fa1788e28c151d2afbdea0f7ebf3c36b12a0" }
+wgpu-types = { git = "https://github.com/Nugwa628/wgpu", rev = "a495fa1788e28c151d2afbdea0f7ebf3c36b12a0" }
 # END patched-crates
