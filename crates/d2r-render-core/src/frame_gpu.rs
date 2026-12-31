@@ -335,6 +335,11 @@ pub fn end(enc: &mut wgpu::CommandEncoder, pass: Pass) {
     stamp(enc, pass, true);
 }
 
+/// The query prefix to resolve: without a nested mark, the nested pairs need no filler passes.
+fn resolved_passes(written: u64, timed: &[usize]) -> &[usize] {
+    if written >> (2 * NESTED_FROM) == 0 { &timed[..timed.len().min(NESTED_FROM)] } else { timed }
+}
+
 /// Writes the marks of passes that did not run (so every query is written before the resolve; the
 /// mask keeps them out of the results), then resolves this frame's slot into its readback buffer.
 /// `enc` must be submitted after every other command buffer of the frame.
@@ -343,7 +348,7 @@ pub fn resolve(enc: &mut wgpu::CommandEncoder) {
     let Some(st) = g.as_mut() else { return };
     let Some(k) = st.cur.take() else { return };
     let written = st.slots[k].written;
-    let timed = timed_passes();
+    let timed = resolved_passes(written, timed_passes());
     for &pass in timed {
         for end in [false, true] {
             if written & (1u64 << (2 * pass + end as usize)) == 0 {
@@ -400,6 +405,14 @@ mod tests {
         assert_eq!(lit - vis, 4);
         assert_eq!(reserve_pair(&mut written, last, Pass::GrassVisibility), None);
         assert_eq!(ran_mask(written), (1 << Pass::GrassVisibility as usize) | (1 << Pass::GrassLighting as usize));
+    }
+    #[test]
+    fn nested_pairs_are_resolved_only_when_one_was_written() {
+        let outer = reserve_bits(Pass::Particles);
+        assert_eq!(resolved_passes(outer, &QUERY_PASSES), &QUERY_PASSES[..NESTED_FROM]);
+        assert!(QUERY_PASSES[..NESTED_FROM].iter().all(|&p| p < NESTED_FROM));
+        assert_eq!(resolved_passes(outer | reserve_bits(Pass::GrassDraw), &QUERY_PASSES), &QUERY_PASSES[..]);
+        assert_eq!(resolved_passes(outer, &QUERY_PASSES[..4]), &QUERY_PASSES[..4]);
     }
     #[test]
     fn ran_mask_needs_both_marks() {
