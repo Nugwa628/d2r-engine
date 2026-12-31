@@ -377,7 +377,7 @@ mod imp {
                 // the cast marker on: the connected client draws these overlays from the server's 0xA7/0xA8 facts
                 // through the same recipient drawer. Off with D2R_BARB_SIM_STATES=0.
                 let sim = sim_state(*id).filter(|_| cast_at.elapsed() >= Duration::from_millis(SIM_STATE_AT_MS));
-                let active: Vec<Activation> = sim.map(|state| Activation { recipient: Recipient::Local { id: ME, assignment: 1 }, state, revision: 1 }).into_iter().collect();
+                let active: Vec<Activation> = sim.map(|state| Activation { recipient: Recipient::Local { id: ME, assignment: 1 }, state: state.into(), revision: 1 }).into_iter().collect();
                 host.frame_with_warcry_recipients(&mut *present, None, Some(RecipientFrame { active: &active, local: Some((ME, 1)), peers_current: true, warlock: None }), None)?;
                 busy_seen |= host.player_busy();
                 let spin_since = *spin_clock.get_or_insert_with(Instant::now);
