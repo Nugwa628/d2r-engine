@@ -438,6 +438,10 @@ impl LazyTerrainBase {
     pub fn get(&self) -> Result<Arc<terrain_cache::BasePacket>> {
         self.get_with(|| terrain_base_packet(&self.inner.repo, d2r_assets::gamefiles::active()))
     }
+    /// For next-map warming: a failed load stays out of the shared slot, so the foreground can still load.
+    pub fn get_speculative(&self) -> Result<Arc<terrain_cache::BasePacket>> {
+        self.get_speculative_with(|| terrain_base_packet(&self.inner.repo, d2r_assets::gamefiles::active()))
+    }
     pub fn insert_prewarmed(&self, base: Arc<terrain_cache::BasePacket>) {
         let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
         let identity: Arc<str> = Arc::from(base.identity());
@@ -462,6 +466,25 @@ impl LazyTerrainBase {
             Ok(Arc::new(base))
         });
         res.clone().map_err(ProducerError::Failed)
+    }
+    fn get_speculative_with(&self, load: impl FnOnce() -> Result<(Arc<[u8]>, Arc<str>)>) -> Result<Arc<terrain_cache::BasePacket>> {
+        {
+            let state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(Ok(base)) = state.packet.get() {
+                return Ok(base.clone());
+            }
+        }
+        let (bytes, identity) = load()?;
+        let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(Ok(base)) = state.packet.get() {
+            return Ok(base.clone());
+        }
+        let resolved = if identity.is_empty() { state.fallback_identity.clone().unwrap_or(identity) } else { identity };
+        let base = terrain_cache::BasePacket::parse_named(bytes, resolved).map_err(|e| ProducerError::Failed(e.to_string()))?;
+        if base.identity().starts_with(terrain_cache::UNIQUE_BASE) && state.fallback_identity.is_none() {
+            state.fallback_identity = Some(Arc::from(base.identity()));
+        }
+        Ok(Arc::new(base))
     }
     pub(crate) fn release_idle(&self) -> usize {
         // Detach a pending load as well. Existing callers can finish on the old slot,

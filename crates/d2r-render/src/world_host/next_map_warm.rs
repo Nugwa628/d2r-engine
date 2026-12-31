@@ -653,9 +653,9 @@ fn build_prewarmed(
             d2r_map::terrain_packet::Form::Rgba8 => 192 * 1024 * 1024,
         };
         if plan_bytes.saturating_add(expected_base) <= budget {
-            // Use an isolated BiomeBases for non-Act1 biomes so Stage E never contends on the active world's mutex.
+            // Isolated loads for every biome: warming never contends on or poisons the active world's slot.
             let loaded = if stem.as_ref() == d2r_map::terrain_packet::ACT1_OUTDOORS {
-                inputs.terrain_base.get().map_err(|e| e.to_string())
+                inputs.terrain_base.get_speculative().map_err(|e| e.to_string())
             } else {
                 d2r_map::terrain_packet::BiomeBases::default()
                     .get(&stem)

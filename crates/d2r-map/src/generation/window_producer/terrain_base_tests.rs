@@ -152,3 +152,32 @@ fn panicking_lazy_base_owner_leaves_slot_retryable() {
         ));
     });
 }
+
+#[test]
+fn speculative_failure_does_not_poison_foreground_recovery() {
+    let lazy = LazyTerrainBase::new(Path::new("."));
+    let err = lazy
+        .get_speculative_with(|| Err(ProducerError::Failed("transient preload error".into())))
+        .unwrap_err();
+    assert!(err.to_string().contains("transient preload error"));
+
+    // Without calling release_idle(), foreground generation must still load cleanly.
+    let fg = lazy.get_with(|| Ok(packet("foreground", 7))).unwrap();
+    assert_eq!(fg.identity(), "foreground");
+
+    // Once loaded, speculative preload reuses the resident base without reloading.
+    let reused = lazy
+        .get_speculative_with(|| panic!("unexpected speculative reload"))
+        .unwrap();
+    assert!(Arc::ptr_eq(&fg, &reused));
+
+    // After release_idle(), a speculative load succeeds and insert_prewarmed populates the shared slot.
+    assert_eq!(lazy.release_idle(), fg.byte_len());
+    let prewarmed = lazy.get_speculative_with(|| Ok(packet("warm", 9))).unwrap();
+    assert_eq!(prewarmed.identity(), "warm");
+    lazy.insert_prewarmed(prewarmed.clone());
+    let adopted = lazy
+        .get_with(|| panic!("foreground should reuse prewarmed base"))
+        .unwrap();
+    assert!(Arc::ptr_eq(&prewarmed, &adopted));
+}
