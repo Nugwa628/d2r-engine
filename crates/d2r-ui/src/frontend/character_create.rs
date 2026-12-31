@@ -275,7 +275,13 @@ impl CharacterCreate {
         let versions: Vec<String> = self.version_keys().iter().map(|k| ui.assets.text(k)).collect();
         let class_title_style = t.get("ClassTitle").map(|n| n.style("style"));
         let hidden = if self.offline { HIDDEN_OFFLINE } else { HIDDEN };
-        walk(ui, t, [0., 0.], hidden, |ui, _, n| {
+        let version_id = id(&["frontend/create", "GameVersionDropdown"]);
+        let version_enabled = !busy && versions.len() > 1 && t.get("GameVersionDropdown").is_some();
+        if !version_enabled && ui.st.open_dropdown == Some(version_id) {
+            ui.st.open_dropdown = None;
+        }
+        let version_dropdown_open = !ui.pointer_blocked() && ui.st.open_dropdown == Some(version_id);
+        let mut widget = |ui: &mut Ui<'_>, n: &tree::Node| {
             if n.kind == "HDCharacterSelectorWidget" {
                 let Some(class) = CLASS_KEYS.iter().position(|k| *k == n.name) else { return true };
                 let class_allowed = self.class_allowed(class as u8);
@@ -368,7 +374,7 @@ impl CharacterCreate {
                 "GameVersionDropdown" => {
                     let min_version = usize::from(!self.classic_enabled);
                     let mut idx = self.version.saturating_sub(min_version).min(versions.len().saturating_sub(1));
-                    if tree::dropdown(ui, "frontend/create", n, [0., 0.], &mut idx, &versions, !busy && versions.len() > 1) {
+                    if tree::dropdown(ui, "frontend/create", n, [0., 0.], &mut idx, &versions, version_enabled) {
                         self.version = idx + min_version;
                         self.clamp_version_and_class();
                     }
@@ -387,6 +393,14 @@ impl CharacterCreate {
                     true
                 }
                 _ => false,
+            }
+        };
+        walk(ui, t, [0., 0.], hidden, |ui, _, n| {
+            // the open list is drawn over widgets walked before it; the dropdown itself must not be wrapped
+            if version_dropdown_open && n.name != "GameVersionDropdown" {
+                ui.with_pointer_blocked(true, |ui| widget(ui, n))
+            } else {
+                widget(ui, n)
             }
         });
         out
@@ -536,6 +550,73 @@ mod tests {
         // the Sorceress's select cue, Hardcore on, Ladder on and off (its single `sound`), then Create (ToGame has no
         // sound)
         assert_eq!(sounds, vec!["cursor_sorceress_select_hd", "cursor_hardcore_flag_hd", "cursor_character_flag_hd", "cursor_character_flag_hd"]);
+    }
+
+    /// Installed files: the open version list lies over the Druid area; no pointer input on it reaches the form below.
+    #[test]
+    fn installed_open_version_list_does_not_click_through() {
+        use super::super::dropdown_list::{list_rect, row_rect};
+        use crate::ui::Input;
+        let (assets, mut fonts) = installed();
+        let l = Layouts::load(&assets).expect("installed realm layouts");
+        let (w, h) = (1280, 720);
+        let mut st = UiState::default();
+        let (field, druid) = {
+            let mut measure = UiState::default();
+            let input = idle();
+            let ui = Ui::new(&assets, &mut fonts, &input, &mut measure, w, h);
+            (tree::rect(&ui, l.create.get("GameVersionDropdown").unwrap(), [0.; 2]), tree::rect(&ui, l.create.get("Druid").unwrap(), [0.; 2]))
+        };
+        let expansion = row_rect(field, 1, 3, true).center();
+        assert!(druid.contains(expansion), "the Expansion row {expansion:?} lies over Druid {druid:?}");
+        let did = id(&["frontend/create", "GameVersionDropdown"]);
+        let mut run = |screen: &mut CharacterCreate, st: &mut UiState, busy: bool, inputs: &[Input]| {
+            let mut sounds = Vec::new();
+            frames(&assets, &mut fonts, st, inputs, w, h, |ui, _| {
+                screen.draw(ui, &l, busy, &[]);
+                sounds.extend(ui.sounds.iter().cloned());
+            });
+            sounds
+        };
+        let mut screen = CharacterCreate { class: Some(4), version: 2, rotw_enabled: true, ..CharacterCreate::default() };
+
+        run(&mut screen, &mut st, false, &click(field.center()));
+        assert_eq!(st.open_dropdown, Some(did));
+        let sounds = run(&mut screen, &mut st, false, &click(expansion));
+        assert_eq!((screen.version, screen.class, sounds), (1, Some(4), Vec::<String>::new()));
+        assert_eq!(st.open_dropdown, None);
+
+        run(&mut screen, &mut st, false, &click(field.center()));
+        run(&mut screen, &mut st, false, &[Input { cursor: expansion, ..idle() }]);
+        assert_ne!(st.hovered, Some(id(&["frontend/create/class", "Druid"])), "a row must not hover the area below");
+        run(&mut screen, &mut st, false, &click(field.center()));
+        run(&mut screen, &mut st, false, &click(field.center()));
+        run(&mut screen, &mut st, false, &click(field.center()));
+        assert_eq!((screen.version, screen.class, st.open_dropdown), (1, Some(4), None));
+
+        let list = list_rect(field, 3, true);
+        let outside = [[0.1, 0.1], [0.9, 0.1], [0.1, 0.5], [0.9, 0.5], [0.5, 0.1]]
+            .map(|[fx, fy]| [druid.x + druid.w * fx, druid.y + druid.h * fy])
+            .into_iter()
+            .find(|&p| !list.contains(p) && !field.contains(p))
+            .expect("a Druid point outside the list");
+        run(&mut screen, &mut st, false, &click(field.center()));
+        let sounds = run(&mut screen, &mut st, false, &click(outside));
+        assert_eq!((screen.class, st.open_dropdown, sounds), (Some(4), None, Vec::<String>::new()));
+
+        let sounds = run(&mut screen, &mut st, false, &click(outside));
+        assert_eq!(screen.class, Some(5));
+        assert_eq!(sounds, vec!["cursor_barbarian_deselect_hd", "cursor_druid_select_hd"]);
+
+        st.open_dropdown = Some(did);
+        run(&mut screen, &mut st, true, &[idle()]);
+        assert_eq!(st.open_dropdown, None, "a disabled dropdown keeps no open list");
+
+        (screen.classic_enabled, screen.rotw_enabled) = (false, false);
+        screen.class = Some(4);
+        st.open_dropdown = Some(did);
+        run(&mut screen, &mut st, false, &click(outside));
+        assert_eq!((screen.class, st.open_dropdown), (Some(5), None), "a one-version dropdown blocks nothing");
     }
 
     #[test]
