@@ -567,8 +567,11 @@ impl OtherCasts {
                 _ => (0, None, None, None),
             };
             // Use this assignment's own serial. A later cast may already be queued on the feed.
-            let mirrored = level.filter(|_| skill == crate::classfx::warlock_blades::MIRRORED_BLADES
-                && p.generation != 0 && p.corpse_of.is_none());
+            let mirrored = level.filter(|_| matches!(
+                skill,
+                crate::classfx::warlock_blades::MIRRORED_BLADES
+                    | crate::classfx::warlock_fire::APOCALYPSE
+            ) && p.generation != 0 && p.corpse_of.is_none());
             let is_ring = crate::classfx::war_cry_presentation::local_ring_skill(skill);
             let is_landing = crate::classfx::war_cry_presentation::landing_ring_skill(skill);
             let confirmed_state = crate::classfx::barbarian_warcries::confirmed_cast(skill);

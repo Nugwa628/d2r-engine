@@ -22,7 +22,7 @@ use crate::map_particles::castapi::castoverlay::{overlay_program, OVERLAY_TXT};
 use crate::map_particles::castapi::diabclip::clip_plan;
 use crate::map_particles::castapi::firewall::{range_expr, source_program, WORLD_PER_SUBTILE};
 use crate::map_particles::castapi::meteor_indicator::{root_rotation, Root};
-use crate::map_particles::castapi::{unit_sub, CastInput, CastSkill, EffectMotion, EffectUnit, Fixed};
+use crate::map_particles::castapi::{unit_sub, CastInput, CastOwner, CastSkill, EffectMotion, EffectUnit, Fixed};
 use crate::map_particles::diablo::{ring_dir, CLASSIC_HZ, RING_X};
 use crate::map_units::UnitMode;
 use std::collections::BTreeMap;
@@ -36,6 +36,7 @@ pub const APOCALYPSE: u32 = 401;
 
 const OFF_ENV: &str = "D2R_WARLOCK_FIRE";
 const ROOT: [f32; 4] = [0.0, 0.3826834, 0.0, 0.9238795];
+const MISSILE_RADIUS_ATTR: &str = "__a_MissileRadius";
 const WARLOCK_DEMONS: [&str; 3] = ["wargoatman", "warbighead", "warputriddefiler"];
 
 static BLOOD_BOIL_FX: BloodBoilFx = BloodBoilFx;
@@ -124,6 +125,50 @@ pub(crate) fn dm(level: i32, a: i32, b: i32) -> i32 {
 /// Ring of Fire missile count from installed `calc2 = ((lvl>=10)?32:16)`.
 pub(crate) fn ring_missile_count(level: i32) -> usize {
     if level >= 10 { 32 } else { 16 }
+}
+
+/// Apocalypse pentagram radius in subtiles from installed `aurarangecalc` (13 / 15 / 17 at ranks 1-9 / 10-19 / 20+).
+pub(crate) fn apocalypse_radius(level: i32) -> i32 {
+    if level >= 20 {
+        17
+    } else if level >= 10 {
+        15
+    } else {
+        13
+    }
+}
+
+/// Apocalypse `__a_MissileRadius` host float (2 * R in particle space -> 26 / 30 / 34).
+pub(crate) fn apocalypse_missile_radius(level: i32) -> f32 {
+    (apocalypse_radius(level) * 2) as f32
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ApocalypseMotion {
+    root: Root,
+    missile_radius: f32,
+}
+
+impl EffectMotion for ApocalypseMotion {
+    fn path(&self, t: f32) -> ([f32; 3], [f32; 3]) {
+        self.root.path(t)
+    }
+
+    fn speed_at(&self, t: f32) -> f32 {
+        self.root.speed_at(t)
+    }
+
+    fn rotation_at(&self, t: f32) -> Option<[f32; 4]> {
+        self.root.rotation_at(t)
+    }
+
+    fn host_float_at(&self, _t: f32) -> Option<(&'static str, f32)> {
+        Some((MISSILE_RADIUS_ATTR, self.missile_radius))
+    }
+
+    fn tick_cull_safe(&self) -> bool {
+        self.root.tick_cull_safe()
+    }
 }
 
 /// Decelerating straight flight interpolated across 25 Hz classic step distances.
@@ -526,9 +571,22 @@ impl CastSkill for ApocalypseFx {
     }
 
     fn spawn(&self, plan: &MissilePlan, cast: &CastInput) -> Option<Result<Vec<EffectUnit>, String>> {
+        self.spawn_for(plan, cast, CastOwner::Avatar)
+    }
+
+    fn spawn_for(
+        &self,
+        plan: &MissilePlan,
+        cast: &CastInput,
+        owner: CastOwner,
+    ) -> Option<Result<Vec<EffectUnit>, String>> {
         if !cast.target.into_iter().all(f32::is_finite) {
             return Some(Err("invalid Apocalypse target".into()));
         }
+        let level = match owner {
+            CastOwner::Peer(_, level) => level.map(i32::from).unwrap_or(1).max(1),
+            CastOwner::Local(_) | CastOwner::Avatar => local_level(APOCALYPSE),
+        };
         let release_s = cast.release.time.max(0.0);
         let unit = EffectUnit {
             missile: None,
@@ -539,9 +597,12 @@ impl CastSkill for ApocalypseFx {
             offset: plan.offset,
             track: None,
             missile_frames: Some((plan.range_frames, CLASSIC_HZ)),
-            motion: Arc::new(Root {
-                dir: [0.0, 0.0, 1.0],
-                q: Some(ROOT),
+            motion: Arc::new(ApocalypseMotion {
+                root: Root {
+                    dir: [0.0, 0.0, 1.0],
+                    q: Some(ROOT),
+                },
+                missile_radius: apocalypse_missile_radius(level),
             }),
             running_for_life: true,
             hide_at_end: false,
@@ -805,6 +866,49 @@ mod tests {
     }
 
     #[test]
+    fn apocalypse_missile_radius_scales_across_rank_tiers() {
+        for (level, radius, attr) in [
+            (0, 13, 26.0),
+            (1, 13, 26.0),
+            (9, 13, 26.0),
+            (10, 15, 30.0),
+            (19, 15, 30.0),
+            (20, 17, 34.0),
+            (30, 17, 34.0),
+        ] {
+            assert_eq!(apocalypse_radius(level), radius, "rank {level}");
+            assert_eq!(apocalypse_missile_radius(level), attr, "rank {level}");
+        }
+
+        let plan = clip_plan(APOCALYPSE, "Apocalypse", "vfx_chaos_apocalypse_pentagram.particles", 2.0);
+        let cast = test_cast([0.0; 3], [14.0, 1.0, 18.0]);
+        let previous = crate::world_frame::local_skill_level(APOCALYPSE);
+        let spawn_attr = |owner| {
+            let units = APOCALYPSE_FX.spawn_for(&plan, &cast, owner).unwrap().unwrap();
+            assert_eq!(units.len(), 1);
+            assert_eq!(units[0].motion.rotation_at(0.0), Some(ROOT));
+            units[0].motion.host_float_at(0.0)
+        };
+
+        let mut local_vals = Vec::new();
+        for (lvl, expected) in [(1u8, 26.0), (10, 30.0), (20, 34.0)] {
+            crate::world_frame::note_local_skill_level(APOCALYPSE, Some(lvl));
+            let attr = spawn_attr(CastOwner::Local(8));
+            assert_eq!(attr, Some((MISSILE_RADIUS_ATTR, expected)));
+            local_vals.push(attr.unwrap().1);
+        }
+        assert_eq!(local_vals, vec![26.0, 30.0, 34.0]);
+
+        // Peer casts use their own reported level and never inherit the local observer's rank.
+        assert_eq!(spawn_attr(CastOwner::Peer(9, None)), Some((MISSILE_RADIUS_ATTR, 26.0)));
+        assert_eq!(spawn_attr(CastOwner::Peer(9, Some(9))), Some((MISSILE_RADIUS_ATTR, 26.0)));
+        assert_eq!(spawn_attr(CastOwner::Peer(9, Some(10))), Some((MISSILE_RADIUS_ATTR, 30.0)));
+        assert_eq!(spawn_attr(CastOwner::Peer(9, Some(20))), Some((MISSILE_RADIUS_ATTR, 34.0)));
+
+        crate::world_frame::note_local_skill_level(APOCALYPSE, previous);
+    }
+
+    #[test]
     #[ignore = "requires installed D2R 3.4 game files (D2R_GAME_FILES)"]
     fn installed_fire_warlock_skills_plan_bind_and_spawn_original_programs() {
         for (id, expected_prog, expects_decal) in [
@@ -858,13 +962,18 @@ mod tests {
         assert!(trails >= 25, "expected ground trail fires, got {trails}");
         crate::classfx::war_cry_presentation::note_local_level(FLAME_WAVE, None);
 
-        // Apocalypse spawns the 50-frame (2.0 s) target pentagram at cast.target.
+        // Apocalypse spawns the 50-frame (2.0 s) target pentagram at cast.target with rank-scaled __a_MissileRadius.
         let apoc_skill = skill(APOCALYPSE).unwrap();
         let apoc_plan = apoc_skill.plan(&read).unwrap();
-        let au = apoc_skill.spawn(&apoc_plan, &test_cast([0.0; 3], [14.0, 1.0, 18.0])).unwrap().unwrap();
-        assert_eq!(au.len(), 1);
-        assert_eq!(au[0].anchor, [14.0, 1.0, 18.0]);
-        assert!((au[0].life_s - 2.0).abs() < 1e-4);
+        for (lvl, expected) in [(1u8, 26.0), (10, 30.0), (20, 34.0)] {
+            crate::world_frame::note_local_skill_level(APOCALYPSE, Some(lvl));
+            let au = apoc_skill.spawn(&apoc_plan, &test_cast([0.0; 3], [14.0, 1.0, 18.0])).unwrap().unwrap();
+            assert_eq!(au.len(), 1);
+            assert_eq!(au[0].anchor, [14.0, 1.0, 18.0]);
+            assert!((au[0].life_s - 2.0).abs() < 1e-4);
+            assert_eq!(au[0].motion.host_float_at(0.0), Some((MISSILE_RADIUS_ATTR, expected)));
+        }
+        crate::world_frame::note_local_skill_level(APOCALYPSE, None);
 
         // Sigil: Rancor replaces running and scales duration with level.
         let sigil_skill = skill(SIGIL_RANCOR).unwrap();

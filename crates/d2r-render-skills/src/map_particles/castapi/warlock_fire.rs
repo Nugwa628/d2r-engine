@@ -517,7 +517,15 @@ mod tests {
         ] {
             let (_, path, _, _) = entity_program(&read, &map, &m(id)["Missile"], "").unwrap();
             assert!(path.ends_with(source));
-            bind(&read, &path);
+            let program = std::sync::Arc::new(bind(&read, &path));
+            if id == 722 {
+                let mut inst = new_instance(program, missile_instance_config(1, 1, 50.0)).unwrap();
+                assert_eq!(inst.host_attribute_type("__a_MissileRadius"), Some(31));
+                for r in [26.0f32, 30.0, 34.0] {
+                    inst.set_host_float("__a_MissileRadius", r).unwrap();
+                    assert_eq!(inst.host_float("__a_MissileRadius"), Some(r));
+                }
+            }
         }
         let (_, dummy, _, _) = entity_program(&read, &map, &m(714)["Missile"], "").unwrap();
         assert!(
