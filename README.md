@@ -96,6 +96,10 @@ repository. A local copy is kept outside Git. It is no build or runtime input. S
 
 See [CREDITS.md](CREDITS.md) for actual use, pinned licence evidence and documented-reference percentages.
 
+### Classic Warlock
+
+Special thanks to **Legbreak** ([CaptainLegbreak](https://github.com/CaptainLegbreak)) for the Warlock / Reign of the Warlock backport reference work ([Iblis-2R](https://github.com/CaptainLegbreak/Iblis-2R) / [Iblis-2R-Debug](https://github.com/CaptainLegbreak/Iblis-2R-Debug)) that the classic Warlock work builds on. `Iblis-2R` and `Iblis-2R-Debug` are used strictly as a read-only reference for Reign of the Warlock rules, formulas, timing, and UI behavior; no Iblis-2R code is included.
+
 ## Licence
 
 Copyright (C) 2026 the d2r-engine contributors
