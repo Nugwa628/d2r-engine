@@ -177,7 +177,7 @@ fn gpu_original_placement_readback() {
         let last = run == 5;
         if last { e.copy_buffer_to_buffer(&w.counter, 0, &rc, 0, 32); e.copy_buffer_to_buffer(&w.args, 0, &ra, 0, 16); e.copy_buffer_to_buffer(&w.records, 0, &rr, 0, plan.record_bytes); }
         let t = std::time::Instant::now();
-        let sub = queue.submit([e.finish()]);
+        let sub = queue.submit([e.finish()]).expect("GPU test submission failed");
         let bufs: Vec<&wgpu::Buffer> = if last { vec![&rq, &rc, &ra, &rr] } else { vec![&rq] };
         let (tx, rx) = std::sync::mpsc::channel();
         for b in &bufs { let tx = tx.clone(); b.slice(..).map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); }); }
@@ -223,7 +223,7 @@ fn grasspool_dest_cap_on_warp() {
     let adapter = pollster_block(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::LowPower, force_fallback_adapter: true, compatible_surface: None, apply_limit_buckets: false })).unwrap();
     assert_eq!(adapter.get_info().device_type, wgpu::DeviceType::Cpu, "WARP only");
     let (device, _queue) = pollster_block(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
-    let td = |w: u32, f: wgpu::TextureFormat| wgpu::TextureDescriptor { label: Some("grasspool test"), size: wgpu::Extent3d { width: w, height: w, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: f, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] };
+    let td = |w: u32, f: wgpu::TextureFormat| wgpu::TextureDescriptor { label: Some("grasspool test"), size: wgpu::Extent3d { width: w, height: w, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: f, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] };
     // One window set: two textures of key A (as t35 / t36), one of key B (as t41).
     let (a, b) = (td(64, wgpu::TextureFormat::Rgba32Float), td(64, wgpu::TextureFormat::R32Float));
     let pool = GrassPool::default();
@@ -318,7 +318,7 @@ fn a5ring_ring_binding_ab() {
     let mut ring = vec![];
     for t in ring_inputs.textures.iter_mut().filter(|t| matches!(t.slot, 35 | 36)) {
         let format = input_format(t);
-        let tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("a5ring ring"), size: wgpu::Extent3d { width: t.width, height: t.height, depth_or_array_layers: 1 }, mip_level_count: 2, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+        let tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("a5ring ring"), size: wgpu::Extent3d { width: t.width, height: t.height, depth_or_array_layers: 1 }, mip_level_count: 2, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] });
         let px = input_texel_bytes(t);
         let write = |mip: u32, w: u32, h: u32, b: &[u8]| queue.write_texture(wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: mip, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All }, b, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * px), rows_per_image: Some(h) }, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
         write(0, t.width, t.height, &input_upload_texels(t));
@@ -331,7 +331,7 @@ fn a5ring_ring_binding_ab() {
     let b = WindowPlacement::new(&device, &queue, &pipe, &ring_inputs, &constants).unwrap();
     assert!(b.needs_ring());
     let (t35, t36) = (&ring.iter().find(|r| r.0 == 35).unwrap().1, &ring.iter().find(|r| r.0 == 36).unwrap().1);
-    let other = device.create_texture(&wgpu::TextureDescriptor { label: Some("a5ring other"), size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] });
+    let other = device.create_texture(&wgpu::TextureDescriptor { label: Some("a5ring other"), size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING, texture_binding_view_dimension: None, view_formats: &[] });
     assert!(b.bind_ring(&device, &pipe, &other, t36).is_err(), "wrong extent refused");
     assert!(b.needs_ring(), "a refused bind leaves the inputs unbound");
     b.bind_ring(&device, &pipe, t35, t36).unwrap();
@@ -345,7 +345,7 @@ fn a5ring_ring_binding_ab() {
         w.record(&pipe, &mut e);
         e.copy_buffer_to_buffer(&w.counter, 0, &rc, 0, 32);
         e.copy_buffer_to_buffer(&w.records, 0, &rr, 0, plan.record_bytes);
-        let sub = queue.submit([e.finish()]);
+        let sub = queue.submit([e.finish()]).expect("GPU test submission failed");
         let (tx, rx) = std::sync::mpsc::channel();
         for buf in [&rc, &rr] { let tx = tx.clone(); buf.slice(..).map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); }); }
         device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: Some(std::time::Duration::from_secs(600)) }).unwrap();
@@ -435,7 +435,7 @@ fn a5ring_origin_ab() {
                 rot[d..d + px].copy_from_slice(&t.texels[s..s + px]);
             }
         }
-        let tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("a5ring ring"), size: wgpu::Extent3d { width: t.width, height: t.height, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: input_format(t), usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+        let tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("a5ring ring"), size: wgpu::Extent3d { width: t.width, height: t.height, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: input_format(t), usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] });
         queue.write_texture(wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All }, &rot, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(t.width * px as u32), rows_per_image: Some(t.height) }, wgpu::Extent3d { width: t.width, height: t.height, depth_or_array_layers: 1 });
         ring.push((t.slot, tex));
         t.texels = Arc::from(Vec::<u8>::new());
@@ -449,7 +449,7 @@ fn a5ring_origin_ab() {
         w.record(&pipe, &mut e);
         e.copy_buffer_to_buffer(&w.counter, 0, &rc, 0, 32);
         e.copy_buffer_to_buffer(&w.records, 0, &rr, 0, plan.record_bytes);
-        let sub = queue.submit([e.finish()]);
+        let sub = queue.submit([e.finish()]).expect("GPU test submission failed");
         let (tx, rx) = std::sync::mpsc::channel();
         for buf in [&rc, &rr] { let tx = tx.clone(); buf.slice(..).map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); }); }
         device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: Some(std::time::Duration::from_secs(600)) }).unwrap();

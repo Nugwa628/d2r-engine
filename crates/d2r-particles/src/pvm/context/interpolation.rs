@@ -138,7 +138,93 @@ fn point_selected(
         "source point output",
     )
 }
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn normalize(q: [f32; 4], guard: f32) -> ContextResult<[f32; 4]> {
+    let [x, y, z, w] = m::finite(q, "interpolated quaternion")?;
+    let n = (z * z + x * x) + (w * w + y * y);
+    need(
+        n.is_finite() && n > 0.,
+        "source zero/nonfinite interpolated quaternion norm",
+    )?;
+    let r = unsafe {
+        use std::arch::aarch64::*;
+        vget_lane_f32(vrsqrte_f32(vdup_n_f32(n)), 0)
+    };
+    let u = (n * r) * r;
+    let masked = f32::from_bits(u.to_bits() & if n != 0. && n != guard { u32::MAX } else { 0 });
+    let s = (r * 0.5) * (3.0 - masked);
+    m::finite(q.map(|v| s * v), "source normalized quaternion")
+}
+#[cfg(target_arch = "aarch64")]
+fn point_selected(
+    previous: Pose,
+    current: Pose,
+    input: [f32; 3],
+    interval: f32,
+    b8: f32,
+    c8: f32,
+    guard: f32,
+    mask: PointMask,
+) -> ContextResult<[f32; 3]> {
+    let forward19 = matches!(mask, PointMask::Forward19);
+    need(
+        guard.to_bits() == 0x7f800000,
+        "uncharacterized source numeric profile",
+    )?;
+    let r = if interval > f32::from_bits(0x2b8cbccc) {
+        1.0 / interval
+    } else {
+        0.0
+    };
+    let alpha_b = r * b8;
+    let alpha_c = r * c8;
+    need(
+        alpha_b.is_finite() && alpha_c.is_finite(),
+        "source alpha overflow unsupported",
+    )?;
+    let p = previous.q;
+    let c = current.q;
+    let dot = (p[2] * c[2] + p[0] * c[0]) + (p[3] * c[3] + p[1] * c[1]);
+    need(
+        dot.is_finite(),
+        "source hemisphere dot overflow unsupported",
+    )?;
+    let short = if dot.to_bits() >> 31 != 0 {
+        p.map(|v| f32::from_bits(v.to_bits() ^ 0x80000000))
+    } else {
+        p
+    };
+    let alpha = match mask {
+        PointMask::Inverse107 => alpha_b,
+        PointMask::Forward19 | PointMask::Inverse67 => alpha_c,
+    };
+    let raw = std::array::from_fn(|i| (short[i] - c[i]) * alpha + c[i]);
+    let enter_raw = normalize(raw, guard)?;
+    let leave_raw = normalize(raw, guard)?;
+    let enter = if forward19 { [0., 0., 0., 1.] } else { enter_raw };
+    let inverse = m::inverse_point(enter)?;
+    let leave = if forward19 { leave_raw } else { [0., 0., 0., 1.] };
+    let qout = product(inverse, leave);
+    m::finite(qout, "source interpolated product")?;
+    let t: [f32; 3] =
+        std::array::from_fn(|i| (previous.t[i] - current.t[i]) * alpha + current.t[i]);
+    m::finite(t, "source interpolated translation")?;
+    let rotated = if forward19 {
+        [0.; 3]
+    } else {
+        m::rotate_point(qout, t)?
+    };
+    m::finite(rotated, "source inverse translation")?;
+    let rotated_input = m::rotate_point(qout, input)?;
+    m::finite(
+        std::array::from_fn(|i| {
+            let leave = f32::from_bits(t[i].to_bits() & if forward19 { u32::MAX } else { 0 });
+            rotated_input[i] + (leave - rotated[i])
+        }),
+        "source point output",
+    )
+}
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn point_selected(
     _: Pose,
     _: Pose,
@@ -197,5 +283,16 @@ pub(super) fn product(inverse:[f32;4],leave:[f32;4])->[f32;4] {
         v
     }
 }
-#[cfg(not(target_arch="x86_64"))]
+#[cfg(target_arch = "aarch64")]
+pub(super) fn product(inverse: [f32; 4], leave: [f32; 4]) -> [f32; 4] {
+    let [x, y, z, w] = inverse;
+    let [lx, ly, lz, lw] = leave;
+    [
+        w * lx + x * lw + y * lz - z * ly,
+        w * ly - x * lz + y * lw + z * lx,
+        w * lz + x * ly - y * lx + z * lw,
+        w * lw - x * lx - y * ly - z * lz,
+    ]
+}
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(super) fn product(_:[f32;4],_:[f32;4])->[f32;4] {unreachable!("source SSE admission precedes product")}

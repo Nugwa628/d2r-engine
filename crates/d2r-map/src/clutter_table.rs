@@ -18,6 +18,8 @@
 //! (the game's unique model list order was not traced; the order is not visible on screen).
 use serde_json::Value;
 
+pub mod frame;
+
 pub type Result<T> = std::result::Result<T, String>;
 
 /// CB11 bytes (the shared grass/clutter table, `map_grass_placement::CB_BYTES[2]`).

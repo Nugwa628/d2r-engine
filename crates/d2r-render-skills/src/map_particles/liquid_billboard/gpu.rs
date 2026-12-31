@@ -253,6 +253,7 @@ impl LiquidPipeline {
                     dimension: wgpu::TextureDimension::D2,
                     format,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 },
                 wgpu::util::TextureDataOrder::LayerMajor,
@@ -279,6 +280,7 @@ impl LiquidPipeline {
                 dimension: wgpu::TextureDimension::D3,
                 format: wgpu::TextureFormat::Rgba16Float,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             })
             .create_view(&Default::default());

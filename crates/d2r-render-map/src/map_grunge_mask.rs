@@ -298,6 +298,7 @@ fn build(device: &wgpu::Device, depth_view: &wgpu::TextureView) -> Result<Gpu, S
             dimension: wgpu::TextureDimension::D2,
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         })
     };
@@ -541,6 +542,7 @@ fn capture(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
                 dimension: wgpu::TextureDimension::D2,
                 format: BEFORE_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             })
         };

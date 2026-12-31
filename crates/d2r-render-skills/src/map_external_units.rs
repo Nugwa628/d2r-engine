@@ -203,6 +203,8 @@ pub struct ExternalUnits {
     state_flags: BTreeMap<u64, u8>,
     /// The skill-bound clip a unit draws in its mode by supplier key (`sq_state`).
     clips: BTreeMap<u64, &'static str>,
+    /// Position and facing of the fed units that are not drawn (loading or missing body), by supplier key.
+    undrawn: BTreeMap<u64, ([f32; 3], Option<f32>)>,
 }
 
 impl ExternalUnits {
@@ -230,6 +232,7 @@ impl ExternalUnits {
         self.fades.clear();
         self.state_flags.clear();
         self.clips.clear();
+        self.undrawn.clear();
         if !self.units.is_empty() {
             self.units.clear();
             self.revision += 1;
@@ -237,6 +240,14 @@ impl ExternalUnits {
     }
     pub fn get(&self, key: u64) -> Option<&ExternalUnit> {
         self.units.get(&key)
+    }
+    /// Replaces the poses of the fed units that are not drawn.
+    pub fn set_undrawn(&mut self, undrawn: BTreeMap<u64, ([f32; 3], Option<f32>)>) {
+        self.undrawn = undrawn;
+    }
+    /// Position and facing of every fed unit, drawn or not.
+    pub fn poses(&self) -> impl Iterator<Item = (u64, ([f32; 3], Option<f32>))> {
+        self.units.iter().map(|(k, u)| (*k, (u.pos, u.facing))).chain(self.undrawn.iter().map(|(k, pose)| (*k, *pose)))
     }
     /// Record server-confirmed state flags for an external unit.
     pub fn set_state_flags(&mut self, key: u64, flags: u8) {
@@ -307,6 +318,7 @@ static EXTERNAL: Mutex<ExternalUnits> = Mutex::new(ExternalUnits {
     fades: BTreeMap::new(),
     state_flags: BTreeMap::new(),
     clips: BTreeMap::new(),
+    undrawn: BTreeMap::new(),
 });
 
 /// Read server-confirmed state flags for a renderer id.

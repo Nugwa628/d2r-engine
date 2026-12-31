@@ -32,13 +32,20 @@ use std::sync::Mutex;
 mod vine_death;
 #[cfg(feature = "map-viewer")]
 pub use vine_death::VineDeathAhead;
+#[cfg(feature = "map-viewer")]
+pub(super) mod rock_ahead;
+#[cfg(feature = "map-viewer")]
+pub use rock_ahead::RockAhead;
+
+const ARMAGEDDON_PROGRAM: &str =
+    "data/hd/vfx/particles/missiles/expansion_armageddon_rock/fx_armageddon_rock.particles";
 
 /// The routed programs (installed paths, compared without case).
 pub const PROGRAMS: [&str; 31] = [
     "data/hd/vfx/particles/missiles/expansion_molten_boulder_roll/vfx_expansion_molten_boulder_roll.particles",
     "data/hd/vfx/particles/missiles/expansion_volcano_base/vfx_expansion_volcano_base.particles",
     "data/hd/vfx/particles/missiles/expansion_volcano_rock/vfx_expansion_volcano_rock.particles",
-    "data/hd/vfx/particles/missiles/expansion_armageddon_rock/fx_armageddon_rock.particles",
+    ARMAGEDDON_PROGRAM,
     "data/hd/vfx/particles/character/enemy/nihlathakboss/vfx_nihlathakboss_death_eruption_crack.particles",
     "data/hd/vfx/particles/missiles/expansion_ice_cave_eruption/ice_cave_eruption.particles",
     "data/hd/vfx/particles/missiles/korlic_coldfissure/vfx_korlic_coldfissure.particles",

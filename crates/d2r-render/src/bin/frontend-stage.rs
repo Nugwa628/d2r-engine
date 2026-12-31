@@ -195,6 +195,7 @@ mod imp {
                         dimension: wgpu::TextureDimension::D2,
                         format: UI_TARGET,
                         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+                        texture_binding_view_dimension: None,
                         view_formats: &[],
                     }));
                 }
@@ -411,6 +412,7 @@ mod imp {
             dimension: wgpu::TextureDimension::D2,
             format: UI_TARGET,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let view = stand_in.create_view(&Default::default());
@@ -458,6 +460,7 @@ mod imp {
             dimension: wgpu::TextureDimension::D2,
             format: UI_TARGET,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         })
     }

@@ -4,8 +4,8 @@
 //! (src0 < src1) for each component"; true gives 0xFFFFFFFF, otherwise 0x00000000;
 //! "Denorms are flushed before comparison; original source registers are untouched";
 //! "+0 equals -0"; "Comparison with NaN returns false". D3D11.3 Functional Specification
-//! 3.1.3.1 ("Comparisons ignore the sign of 0"; LT with a NaN operand returns FALSE) and
-//! 3.1.3.2 (denorms flushed to sign-preserved zero on input of float math).
+//! section 3.1.3, item 1 ("Comparisons ignore the sign of 0"; LT with a NaN operand returns FALSE) and
+//! item 2 (denorms flushed to sign-preserved zero on input of float math).
 //! These are CPU tests of the documented contract and of the actual lifted IR only.
 //! No GPU/DXC/Vulkan result is claimed.
 use crate::precision_carrier::prepare_spirv;
@@ -532,7 +532,7 @@ fn compare_carrier_refuses_dropped_or_altered_correspondence() {
     assert!(crate::compare_carrier::join(a.receipt(), &m, a.emission_report(), a.import_report()).is_err());
     let mut m = a.imported_module().clone();
     let f = owned(&mut m, j.imported.owner);
-    let naga::Expression::As { expr: select, .. } = f.expressions[j.operands[0].1.expression] else { panic!() };
+    let naga::Expression::Bitcast { expr: select, .. } = f.expressions[j.operands[0].1.expression] else { panic!() };
     let naga::Expression::Select { reject, .. } = f.expressions[select] else { panic!() };
     f.expressions[select] = naga::Expression::Select { condition: reject, accept: reject, reject };
     assert!(crate::compare_carrier::join(a.receipt(), &m, a.emission_report(), a.import_report()).is_err());
@@ -622,4 +622,24 @@ fn compare_hlsl_consumer_isolates_ordered_less_per_lane() {
     // A consumer that cannot preserve the control refuses instead of dropping it.
     assert!(hlsl(naga::back::hlsl::ShaderModel::V5_1, true).is_err());
     assert!(hlsl(naga::back::hlsl::ShaderModel::V6_0, false).is_err());
+}
+
+#[test]
+fn stock_bitcast_distinguishes_numeric_casts_and_destination_lanes() {
+    use naga::{Expression, Scalar, Type, TypeInner, VectorSize};
+    let mut m = naga::Module::default();
+    let mut f = naga::Function::default();
+    let h = f.expressions.append(Expression::Literal(naga::Literal::U32(1)), naga::Span::UNDEFINED);
+    let numeric = Expression::As { expr: h, target: Scalar::F32 };
+    assert!(crate::compare_carrier::stock_bitcast(&m, &numeric, Scalar::F32).is_none());
+    for (inner, expected) in [
+        (TypeInner::Scalar(Scalar::F32), Some(h)),
+        (TypeInner::Vector { size: VectorSize::Quad, scalar: Scalar::F32 }, Some(h)),
+        (TypeInner::Scalar(Scalar::U32), None),
+        (TypeInner::Vector { size: VectorSize::Bi, scalar: Scalar::F16 }, None),
+    ] {
+        let ty = m.types.insert(Type { name: None, inner }, naga::Span::UNDEFINED);
+        let bits = Expression::Bitcast { expr: h, ty };
+        assert_eq!(crate::compare_carrier::stock_bitcast(&m, &bits, Scalar::F32), expected);
+    }
 }

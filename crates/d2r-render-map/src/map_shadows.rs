@@ -1593,6 +1593,7 @@ impl ShadowTargets {
             dimension: wgpu::TextureDimension::D2,
             format: SHADOW_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let slice = |i: u32| {
@@ -1625,6 +1626,7 @@ impl ShadowTargets {
             dimension: wgpu::TextureDimension::D2,
             format: SHADOW_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor {

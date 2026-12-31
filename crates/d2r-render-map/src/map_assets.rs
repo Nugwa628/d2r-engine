@@ -327,8 +327,7 @@ impl Upload<'_> {
         chunk.unmap();
         let encoder = self.encoder.take();
         let index = self.pool.queue.submit(encoder.map(|e| e.finish()));
-        self.submits += 1;
-        self.pool.submits.fetch_add(1, Ordering::Relaxed);
+        // Even a rejected submit leaves the chunk unmapped. Return it through the same callback.
         let ready = self.pool.ready.clone();
         let back = chunk.clone();
         chunk.map_async(wgpu::MapMode::Write, .., move |r| {
@@ -337,6 +336,9 @@ impl Upload<'_> {
             }
         });
         self.used = 0;
+        let index = index.ok_or_else(|| AssetError(format!("{STAGING_LABEL}: upload submission failed")))?;
+        self.submits += 1;
+        self.pool.submits.fetch_add(1, Ordering::Relaxed);
         Ok(Some(index))
     }
     fn finish(mut self) -> Result<(u32, u32)> {
@@ -515,6 +517,7 @@ impl MapAssets {
             dimension: wgpu::TextureDimension::D2,
             format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let (ckey, ckey_source) = match self.catalog.content_key(path) {

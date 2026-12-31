@@ -428,6 +428,8 @@ struct Unit {
     ready: bool,
     /// The last cast started on the actor (skill, serial, clip, clip duration s).
     cast: Option<(u32, u32, String, f32)>,
+    /// Whether the last cast pose started its clip, even if its actor was since replaced.
+    cast_consumed: bool,
     local_war_cry: Option<war_cry::ReleaseMarker>,
     fitted_assignment: Option<u64>,
     spin: whirlwind::FittedSpin,
@@ -738,12 +740,15 @@ impl Others {
         let yaws: BTreeMap<u32, f32> = self.units.iter().filter_map(|(id, u)| u.actor.as_ref().map(|(_, a)| (*id, a.yaw()))).collect();
         for p in players {
             let request = self.request(p.class, &p.worn);
-            let unit = self.units.entry(p.id).or_insert_with(|| Unit { generation: p.generation, request: request.clone(), corpse_of: p.corpse_of, actor: None, pose: None, ready: false, cast: None, local_war_cry: None, fitted_assignment: None, spin: Default::default(), leap_land: None, leap_arc: None });
+            let unit = self.units.entry(p.id).or_insert_with(|| Unit { generation: p.generation, request: request.clone(), corpse_of: p.corpse_of, actor: None, pose: None, ready: false, cast: None, cast_consumed: false, local_war_cry: None, fitted_assignment: None, spin: Default::default(), leap_land: None, leap_arc: None });
             // A changed look (an item swap) keeps the drawn actor until the new look finished loading.
             let swap = !matches!(self.looks.get(&request), Some(LookState::Loading)) || unit.actor.is_none();
             if unit.generation != p.generation {
-                *unit = Unit { generation: p.generation, request: request.clone(), corpse_of: p.corpse_of, actor: None, pose: None, ready: false, cast: None, local_war_cry: None, fitted_assignment: None, spin: Default::default(), leap_land: None, leap_arc: None };
+                *unit = Unit { generation: p.generation, request: request.clone(), corpse_of: p.corpse_of, actor: None, pose: None, ready: false, cast: None, cast_consumed: false, local_war_cry: None, fitted_assignment: None, spin: Default::default(), leap_land: None, leap_arc: None };
             } else if unit.request != request && swap {
+                // A look change drops the actor's clip and anchor, but must not replay a peer's
+                // stationary cast. Allow a previously withheld cast to try the new family.
+                let consumed = unit.pose.filter(|p| unit.cast_consumed && matches!(p, OtherPlayerPose::Cast { .. }));
                 // When the hero body (class + armor variants + helm) is
                 // unchanged and the new look shares the same body meshes/textures, update the existing actor's clips
                 // and held items in place instead of rebuilding PlayerActor (hair, shadow caster, light, GPU views).
@@ -757,7 +762,7 @@ impl Others {
                             *have = next.clone();
                             unit.request = request.clone();
                             unit.corpse_of = p.corpse_of;
-                            unit.pose = None;
+                            unit.pose = consumed;
                             unit.cast = None;
                             unit.local_war_cry = None;
                             unit.fitted_assignment = None;
@@ -770,7 +775,7 @@ impl Others {
                         false
                     };
                 if !swapped_in_place {
-                    *unit = Unit { generation: p.generation, request: request.clone(), corpse_of: p.corpse_of, actor: None, pose: None, ready: false, cast: None, local_war_cry: None, fitted_assignment: None, spin: Default::default(), leap_land: None, leap_arc: None };
+                    *unit = Unit { generation: p.generation, request: request.clone(), corpse_of: p.corpse_of, actor: None, pose: consumed, ready: false, cast: None, cast_consumed: consumed.is_some(), local_war_cry: None, fitted_assignment: None, spin: Default::default(), leap_land: None, leap_arc: None };
                 }
             }
             let spin_owner = spin_owner.filter(|s| s.player == p.id && unit.request == request);
@@ -853,6 +858,7 @@ impl Others {
                             unit.cast = None;
                         }
                     }
+                    unit.cast_consumed = unit.cast.is_some();
                 }
             }
             unit.pose = Some(p.pose);
@@ -1482,6 +1488,51 @@ fn decode_worn_resilient(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "installed Warlock locomotion and action clips, serial CPU batch"]
+    fn installed_peer_swap_retries_only_the_withheld_cast() {
+        let root = PathBuf::from(std::env::var_os("D2R_ROOT").expect("D2R_ROOT"));
+        d2r_assets::gamefiles::init_from_env().expect("installed game data");
+        let mut loader = Loader::open(&root).unwrap();
+        let flail = vec![("fla".into(), "rarm".into())];
+        let bow = vec![("sbw".into(), "rarm".into())];
+        let first = loader.load_loco(7, &flail).0.unwrap();
+        assert!(!first.actions_ready);
+        let full = loader.load(7, &bow).0.unwrap();
+        assert!(full.actions_ready);
+        let old = request_key(7, &flail);
+        let new = request_key(7, &bow);
+        let mut actors = Others::new(root);
+        actors.looks.insert(old.clone(), LookState::Ready(first.clone()));
+        actors.looks.insert(new.clone(), LookState::Loading);
+        let floor = |_: f32, _: f32| Some(3.);
+        let mut p = OtherPlayer {
+            id: 9, generation: 1, class: 7, ground_hd: [20., 24.], worn: flail.clone(), corpse_of: None,
+            pose: OtherPlayerPose::Cast {
+                skill: 392, serial: 1, target_hd: Some([28., 24.]), rates: None,
+                stand: crate::locomotion::HeroMotion { mode: Locomotion::Neutral, rate: 1. },
+            },
+        };
+        let sample = |a: &mut Others, p: &OtherPlayer| {
+            a.sample(std::slice::from_ref(p), &floor, 0.);
+            a.cast_anchor(p.id).unwrap().cast
+        };
+        // Present only real first-stage clips until the new family is ready.
+        assert!(sample(&mut actors, &p).is_none());
+        p.worn = bow;
+        assert!(sample(&mut actors, &p).is_none());
+        actors.looks.insert(new, LookState::Ready(full));
+        let played = sample(&mut actors, &p).unwrap();
+        assert_eq!((played.serial, played.clip.as_str()), (1, "bow_skill3_A1"));
+        // Pending replacement keeps the playing actor. The eventual swap drops its anchor.
+        actors.looks.insert(old.clone(), LookState::Loading);
+        p.worn = flail;
+        assert_eq!(sample(&mut actors, &p).as_ref(), Some(&played));
+        actors.looks.insert(old, LookState::Ready(loader.actions(&first).unwrap()));
+        assert!(sample(&mut actors, &p).is_none());
+        assert_eq!(actors.look(p.id).unwrap().1, "1hs");
+    }
 
     #[test]
     fn request_keys_ignore_the_worn_order() {

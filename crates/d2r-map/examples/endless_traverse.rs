@@ -27,16 +27,22 @@ struct Pmc {
     pagefile: usize,
     peak_pagefile: usize,
 }
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentProcess() -> isize;
     fn K32GetProcessMemoryInfo(p: isize, c: *mut Pmc, cb: u32) -> i32;
 }
 fn memory() -> (usize, usize, usize) {
-    let mut c = Pmc { cb: std::mem::size_of::<Pmc>() as u32, ..Default::default() };
-    // SAFETY: documented Win32 call writing into a correctly sized struct.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    (c.ws, c.peak_ws, c.pagefile)
+    #[cfg(windows)]
+    {
+        let mut c = Pmc { cb: std::mem::size_of::<Pmc>() as u32, ..Default::default() };
+        // SAFETY: documented Win32 call writing into a correctly sized struct.
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+        (c.ws, c.peak_ws, c.pagefile)
+    }
+    #[cfg(not(windows))]
+    (0, 0, 0)
 }
 fn pct(v: &mut Vec<f64>, p: f64) -> f64 {
     if v.is_empty() {

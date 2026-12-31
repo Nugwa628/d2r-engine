@@ -58,6 +58,15 @@ pub enum Pass {
     GrassDraw,
     /// Nested in `Grass`: the Clutter key 4 prepass + key 1 opaque pass (perf item 1).
     Clutter,
+    /// Full-screen lighting mode records these inside GrassDraw on the render passes themselves.
+    GrassVisibility,
+    GrassMask,
+    GrassLighting,
+    /// Optional in-pass pairs. Exclude all four from gpu_sum_ms like the grass breakdown.
+    StandardProps,
+    StandardAlpha,
+    StandardFoliage,
+    StandardActors,
 }
 
 /// The first nested pass (columns from here on are not summed, `frame_trace::GPU_NESTED_FROM`).
@@ -74,11 +83,11 @@ pub fn split_on() -> bool {
         on
     })
 }
-pub const PASSES: usize = 18;
+pub const PASSES: usize = Pass::StandardActors as usize + 1;
 const QUERIES: u32 = 2 * PASSES as u32;
 
 /// Query order of the passes: the live ones first, so a live-only frame resolves just that prefix.
-const QUERY_PASSES: [usize; PASSES] = [0, 2, 9, 4, 1, 3, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17];
+const QUERY_PASSES: [usize; PASSES] = [0, 2, 9, 4, 1, 3, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24];
 
 /// The begin query of `pass` within a frame's slot (its end query follows).
 fn query_of(pass: usize) -> u32 {
@@ -91,7 +100,7 @@ fn timed_passes() -> &'static [usize] {
 }
 /// Frames in flight.
 const RING: usize = 4;
-/// Resolve stride per slot (QUERY_RESOLVE_BUFFER_ALIGNMENT; 36 stamps = 288 bytes fit).
+/// Resolve stride per slot, aligned to QUERY_RESOLVE_BUFFER_ALIGNMENT.
 const STRIDE: u64 = 512;
 const BYTES: u64 = QUERIES as u64 * 8;
 
@@ -106,6 +115,7 @@ struct Slot {
 }
 
 struct State {
+    in_pass: bool,
     set: wgpu::QuerySet,
     resolve: wgpu::Buffer,
     slots: Vec<Slot>,
@@ -143,13 +153,76 @@ fn make(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<State> {
             })
             .collect();
         println!("perf GPU pass timestamps on ({PASSES} passes, {RING} frames in flight)");
-        Some(State { set, resolve, slots, period: queue.get_timestamp_period(), next: 0, cur: None, resolved: None })
+        Some(State { in_pass: device.features().contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES), set, resolve, slots, period: queue.get_timestamp_period(), next: 0, cur: None, resolved: None })
     }
 }
 
 /// Which begin / end pair each pass recorded (bit p = both marks written).
 fn ran_mask(written: u64) -> u32 {
     (0..PASSES).filter(|p| written >> (2 * p) & 3 == 3).fold(0, |m, p| m | 1 << p)
+}
+
+/// One begin/end pair on an existing render pass. No extra commands or pass boundaries.
+pub struct RenderStamps {
+    set: wgpu::QuerySet,
+    first: u32,
+}
+
+impl RenderStamps {
+    pub fn writes(&self) -> wgpu::RenderPassTimestampWrites<'_> {
+        wgpu::RenderPassTimestampWrites {
+            query_set: &self.set,
+            beginning_of_pass_write_index: Some(self.first),
+            end_of_pass_write_index: Some(self.first + 1),
+        }
+    }
+}
+
+fn reserve_pair(written: &mut u64, slot: usize, pass: Pass) -> Option<u32> {
+    let pair = reserve_bits(pass);
+    if *written & pair != 0 {
+        return None;
+    }
+    *written |= pair;
+    Some(query_pair(slot, pass).0)
+}
+
+/// Only call immediately before encoding the corresponding pass. An absent mask stays untimed.
+pub fn grass_stamps(pass: Pass) -> Option<RenderStamps> {
+    if !split_on() || !timed_passes().contains(&(pass as usize)) || !matches!(pass, Pass::GrassVisibility | Pass::GrassMask | Pass::GrassLighting) {
+        return None;
+    }
+    let mut g = STATE.lock().ok()?;
+    let st = g.as_mut()?;
+    let k = st.cur?;
+    let first = reserve_pair(&mut st.slots[k].written, k, pass)?;
+    Some(RenderStamps { set: st.set.clone(), first })
+}
+
+/// Insert the two timestamps directly in the existing draws. In a split
+/// segment, the two passes can have separate encoders but must stay in
+/// submission order. No extra attachment loads or render passes are needed.
+pub fn standard_begin(pass: &mut wgpu::RenderPass<'_>, stage: Pass) -> Option<RenderStamps> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("D2R_STANDARD_TIMINGS").as_deref() == Ok("1")) {
+        return None;
+    }
+    let stamps = {
+        let mut g = STATE.lock().ok()?;
+        let st = g.as_mut()?;
+        if !st.in_pass || !timed_passes().contains(&(stage as usize)) { return None; }
+        let k = st.cur?;
+        let first = reserve_pair(&mut st.slots[k].written, k, stage)?;
+        RenderStamps { set: st.set.clone(), first }
+    };
+    pass.write_timestamp(&stamps.set, stamps.first);
+    Some(stamps)
+}
+
+pub fn standard_end(pass: &mut wgpu::RenderPass<'_>, stamps: Option<RenderStamps>) {
+    if let Some(s) = stamps {
+        pass.write_timestamp(&s.set, s.first + 1);
+    }
 }
 
 /// Collects finished frames and opens a slot for `frame` (not timed when every slot is in flight).
@@ -306,7 +379,8 @@ mod tests {
     use super::*;
     #[test]
     fn passes_match_trace_columns_and_fit_the_masks() {
-        assert_eq!(Pass::Clutter as usize + 1, PASSES);
+        assert_eq!(&trace::GPU_PASSES[Pass::GrassVisibility as usize..=Pass::GrassLighting as usize], &["grass_visibility", "grass_mask", "grass_lighting"]);
+        assert_eq!(&trace::GPU_PASSES[Pass::StandardProps as usize..], &["standard_props", "standard_alpha", "standard_foliage", "standard_actors"]);
         assert_eq!(trace::GPU_PASSES.len(), PASSES);
         assert_eq!(trace::GPU_NESTED_FROM, NESTED_FROM);
         assert!(QUERIES <= 64, "written mask is a u64");
@@ -315,6 +389,17 @@ mod tests {
         order.sort_unstable();
         assert_eq!(order, std::array::from_fn(|i| i), "every pass has one query pair");
         assert_eq!(QUERY_PASSES[..4], trace::GPU_LIVE_PASSES);
+    }
+    #[test]
+    fn grass_pairs_are_slot_relative_and_allow_an_absent_mask() {
+        let mut written = 0;
+        let last = RING - 1;
+        let vis = reserve_pair(&mut written, last, Pass::GrassVisibility).unwrap();
+        let lit = reserve_pair(&mut written, last, Pass::GrassLighting).unwrap();
+        assert_eq!(lit + 2, last as u32 * QUERIES + 2 * Pass::StandardProps as u32);
+        assert_eq!(lit - vis, 4);
+        assert_eq!(reserve_pair(&mut written, last, Pass::GrassVisibility), None);
+        assert_eq!(ran_mask(written), (1 << Pass::GrassVisibility as usize) | (1 << Pass::GrassLighting as usize));
     }
     #[test]
     fn ran_mask_needs_both_marks() {
@@ -374,7 +459,7 @@ mod tests {
                 written: 0,
             })
             .collect();
-        *STATE.lock().unwrap() = Some(State { set, resolve: resolve_buf, slots, period: queue.get_timestamp_period(), next: 3, cur: Some(slot_idx), resolved: None });
+        *STATE.lock().unwrap() = Some(State { set, resolve: resolve_buf, slots, period: queue.get_timestamp_period(), in_pass: false, next: 3, cur: Some(slot_idx), resolved: None });
 
         let stamp = reserve_pass(Pass::Particles).expect("Particles is always in timed_passes");
         assert_eq!((stamp.begin_idx, stamp.end_idx), expected_pair);

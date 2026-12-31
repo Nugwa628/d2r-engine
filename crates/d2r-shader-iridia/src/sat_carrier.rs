@@ -45,7 +45,7 @@ pub(crate) fn stock_add_sat_graph(m: &naga::Module, f: &naga::Function, s: Handl
     if !f32_lanes(m, f, c).is_some_and(|v| SAT_MEASURED_ADDENDS.contains(&v)) || uses(f, s) != 1 {
         return false;
     }
-    let Some((rb, _)) = f.expressions.iter().find(|(_, e)| matches!(e, E::As { expr, kind: naga::ScalarKind::Uint, convert: None } if *expr == s)) else { return false };
+    let Some((rb, _)) = f.expressions.iter().find(|(_, e)| crate::compare_carrier::stock_bitcast(m, e, naga::Scalar::U32) == Some(s)) else { return false };
     let lit = |h| stock_u32(m, f, h);
     let cmp = |h: Handle<E>, op: naga::BinaryOperator, v: u32| matches!(f.expressions[h], E::Binary { op: o, left, right } if o == op && left == rb && lit(right) == Some(v));
     let Some((r3, _)) = f.expressions.iter().find(|(_, e)| matches!(**e, E::Select { condition, accept, reject }

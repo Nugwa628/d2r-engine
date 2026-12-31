@@ -1234,6 +1234,7 @@ impl MapAtmosphere {
                 dimension: wgpu::TextureDimension::D2,
                 format,
                 usage,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             })
         };
@@ -1247,6 +1248,7 @@ impl MapAtmosphere {
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::R32Float,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             })
         } else {
@@ -1260,6 +1262,7 @@ impl MapAtmosphere {
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::R32Float,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 },
                 crate::rt_pool::Class::LinearDepth,

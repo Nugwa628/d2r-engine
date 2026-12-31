@@ -466,9 +466,10 @@ fn compose_roots16<'a>(roots16: impl Iterator<Item = (&'a [u8], Option<u32>)>, d
     gated_roots16(roots16, decal_on, None)
 }
 
-// Equal donor CB2 values may diverge when the frame opens the decal gate.
-fn root16_alias_key<'a>(root: &'a [u8], receivers: Option<&[bool]>, i: usize) -> (&'a [u8], bool) {
-    (root, receivers.is_none_or(|rows| rows[i]))
+// Aliases share a fixed PS CB2 offset. The rows must remain interchangeable
+// both with the placement masks applied and with the decal gate toggled.
+fn root16_alias_key(root: &[u8], receiver: bool, mask: Option<u32>) -> (&[u8], bool, Option<u32>) {
+    (root, receiver, mask.map(|bits| bits & (2 | 16)))
 }
 
 // A decal-only receiver can restrict bit 16 without changing the donor's unit-light decision.
@@ -1593,16 +1594,16 @@ pub fn std_chunk_cull_on() -> bool {
     *ON.get_or_init(|| std::env::var(STD_CHUNK_CULL_ENV).map_or(true, |v| v.trim() != "0"))
 }
 
-struct StandardChunk {
+struct StandardChunk<B = wgpu::RenderBundle> {
     bounds: [[f32; 3]; 2],
     draws: usize,
     members: Vec<usize>,
     has_hidden: bool,
     has_floor: bool,
-    bundle: wgpu::RenderBundle,
-    depth_bundle: Option<wgpu::RenderBundle>,
-    non_floor_depth_bundle: Option<wgpu::RenderBundle>,
-    floor_depth_bundle: Option<wgpu::RenderBundle>,
+    bundle: B,
+    depth_bundle: Option<B>,
+    non_floor_depth_bundle: Option<B>,
+    floor_depth_bundle: Option<B>,
     non_floor_draws: usize,
     floor_draws: usize,
 }
@@ -2196,7 +2197,7 @@ impl StandardWindow {
         ring: &BankRing,
     ) -> Result<Self> {
         let input = Arc::new(StandardBindInput::from_packet(uploaded, window, source, facts)?);
-        Self::bind_roots(device, queue, pipeline, input, Roots::Ring(ring), None, None)
+        Self::bind_roots(device, queue, pipeline, input, Roots::Ring(ring), None, None, None)
     }
     /// 900 (CPU frame pacing): as [`Self::bind`], but the frame-root groups
     /// live in the window's own buffer (one whole bank per group at
@@ -2255,7 +2256,26 @@ impl StandardWindow {
 
     pub fn bind_own_shadows_with_bounds(device: &wgpu::Device, queue: &wgpu::Queue, pipeline: &StandardPipeline,
         input: Arc<StandardBindInput>, shadows: Option<StandardShadows<'_>>, bounds: Option<&[[[f32; 3]; 2]]>) -> Result<Self> {
-        let w = Self::bind_roots(device, queue, pipeline, input, Roots::Own, shadows, None)?;
+        let w = Self::bind_roots(device, queue, pipeline, input, Roots::Own, shadows, None, None)?;
+        Self::own_bundles(w, device, pipeline, bounds)
+    }
+
+    /// The caster rules are in packet order. Capture placement masks before sharing
+    /// any constant-buffer offsets, including rows skipped by the Standard pass.
+    pub fn bind_own_with_placements(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipeline: &StandardPipeline,
+        input: Arc<StandardBindInput>,
+        shadows: Option<StandardShadows<'_>>,
+        bounds: Option<&[[[f32; 3]; 2]]>,
+        rules: &[crate::map_shadows::CasterRule],
+    ) -> Result<Self> {
+        let masks: Vec<_> = input.facts.models.iter().map(|m| {
+            m.mesh.checked_sub(1).and_then(|i| rules.get(i)).and_then(|rule| rule.light_mask)
+        }).collect();
+        let mut w = Self::bind_roots(device, queue, pipeline, input, Roots::Own, shadows, None, Some(&masks))?;
+        w.light_masks = Some(masks);
         Self::own_bundles(w, device, pipeline, bounds)
     }
 
@@ -2265,7 +2285,7 @@ impl StandardWindow {
         input: Arc<StandardBindInput>, shadows: StandardShadows<'_>, receivers: Vec<bool>) -> Result<Self> {
         need(pipeline.decal_arrays.is_some() && receivers.len() == input.facts.models.len(),
             "Standard decal arrays and one receiver decision per admitted draw")?;
-        let w = Self::bind_roots(device, queue, pipeline, input, Roots::Own, Some(shadows), Some(receivers))?;
+        let w = Self::bind_roots(device, queue, pipeline, input, Roots::Own, Some(shadows), Some(receivers), None)?;
         Self::own_bundles(w, device, pipeline, None)
     }
 
@@ -2385,8 +2405,9 @@ impl StandardWindow {
         w.depth_bundle = record_depth(&all);
         Ok(w)
     }
+    #[allow(clippy::too_many_arguments)]
     fn bind_roots(device: &wgpu::Device, queue: &wgpu::Queue, pipeline: &StandardPipeline, input: Arc<StandardBindInput>, roots: Roots<'_>,
-        shadows: Option<StandardShadows<'_>>, decal_receivers: Option<Vec<bool>>) -> Result<Self> {
+        shadows: Option<StandardShadows<'_>>, decal_receivers: Option<Vec<bool>>, light_masks: Option<&[Option<u32>]>) -> Result<Self> {
         need(pipeline.fragment_bindings.iter().any(|r| r.binding == 71) == shadows.is_some(),
             "shadow program and both physical shadow arrays belong to the same Standard window")?;
         let shadow_quality = shadows.as_ref().map(|s| s.quality);
@@ -2453,7 +2474,9 @@ impl StandardWindow {
             need(m.root16.len() == 1536, "admitted root 16")?;
             staged16.extend_from_slice(&m.root16);
             let r16_alias = if dedup_g1 && has_r16_b2 {
-                *root16_first.entry(root16_alias_key(&m.root16, decal_receivers.as_deref(), i)).or_insert(i)
+                let receiver = decal_receivers.as_ref().is_none_or(|rows| rows[i]);
+                let key = root16_alias_key(&m.root16, receiver, light_masks.and_then(|rows| rows[i]));
+                *root16_first.entry(key).or_insert(i)
             } else {
                 i
             };
@@ -2629,20 +2652,9 @@ impl StandardWindow {
     pub fn set_decal_bit(&mut self, queue: &wgpu::Queue, on: bool) {
         self.set_roots16(queue, on, self.masks_bound);
     }
-    /// Whether the placement masks are installed.
-    pub fn has_light_masks(&self) -> bool {
-        self.light_masks.is_some()
-    }
-    /// Installs each admitted draw's placement `model.lightMask` from the window's caster
-    /// rules (packet order: draw `mesh - 1`, the producer's `bankDraws`). Returns the (mask, draws) census.
-    pub fn install_light_masks(&mut self, rules: &[crate::map_shadows::CasterRule]) -> BTreeMap<Option<u32>, usize> {
-        let masks: Vec<Option<u32>> = self.facts.models.iter().map(|m| rules.get(m.mesh - 1).and_then(|r| r.light_mask)).collect();
-        let mut census = BTreeMap::new();
-        for m in &masks {
-            *census.entry(*m).or_insert(0) += 1;
-        }
-        self.light_masks = Some(masks);
-        census
+    /// Whether the current per-draw flags use the placement masks.
+    pub fn masks_bound(&self) -> bool {
+        self.masks_bound
     }
     /// receives_decals / lightmask: rewrites the per-draw root 16 copies (PS CB2) when the decal gate
     /// (decal receiver windows only) or the use of the placement masks changes; each word is [`draw_flags`].
@@ -3315,6 +3327,11 @@ impl StandardWindow {
             return;
         }
         self.floor_models = own_floor;
+        self.rebuild_floor_depth();
+    }
+
+    /// The subsets also need fresh bundles when the group layout or pipeline changes.
+    fn rebuild_floor_depth(&mut self) {
         let can_bundle = self.own.is_some() && self.depth.is_some();
         if !self.chunks.is_empty() {
             for c in &mut self.chunks {
@@ -3759,14 +3776,34 @@ mod standard_tests {
         assert!(s.iter().enumerate().all(|(i, b)| (320..324).contains(&(i % 1536)) || *b == 5));
     }
     #[test]
+    fn root16_aliases_match_staged_unit_light_and_decal_flags() {
+        let mut donor = vec![0u8; 1536];
+        donor[320] = 2;
+        let masks = [Some(19), Some(1), Some(17), Some(3), Some(0x113), None];
+        let key = |i: usize| root16_alias_key(&donor, true, masks[i]);
+        let mut first = std::collections::HashMap::new();
+        let alias = (0..masks.len()).map(|i| *first.entry(key(i)).or_insert(i)).collect::<Vec<_>>();
+        assert_eq!(alias, [0, 1, 2, 3, 0, 5]);
+        for on in [false, true] {
+            let staged = compose_roots16(masks.iter().map(|&mask| (donor.as_slice(), mask)), on);
+            let flags = |i: usize| staged[i * 1536 + 320];
+            assert_eq!(flags(0), if on { 18 } else { 2 });
+            assert_eq!(flags(1), 0);
+            for (i, &row) in alias.iter().enumerate() {
+                assert_eq!(flags(i), flags(row));
+            }
+        }
+    }
+
+    #[test]
     fn stage_receiver_splits_cb2_aliases_and_preserves_donor_lighting() {
         let mut donor = vec![0x5a; 1536];
         donor[320..324].copy_from_slice(&0x103u32.to_le_bytes());
         let receivers = [false, true, true];
-        let key = |i| root16_alias_key(&donor, Some(&receivers), i);
+        let key = |i: usize| root16_alias_key(&donor, receivers[i], None);
         assert_ne!(key(0), key(1));
         assert_eq!(key(1), key(2));
-        assert_eq!(root16_alias_key(&donor, None, 0), root16_alias_key(&donor, None, 1));
+        assert_eq!(key(1), root16_alias_key(&donor, true, None));
         let stage = |on| gated_roots16([(donor.as_slice(), None); 3].into_iter(), on, Some(&receivers));
         let mut expected = donor.repeat(3);
         assert_eq!(stage(false), expected);

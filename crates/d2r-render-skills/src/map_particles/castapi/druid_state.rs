@@ -141,6 +141,18 @@ pub fn owners() -> Vec<(u32, u32, Option<u32>)> {
     lock(&HELD).iter().map(|a| (a.player, a.skill, a.remote_generation)).collect()
 }
 
+/// Only for the initial bind of a confirmed ticker, before any drain.
+/// Unknown or contended state has no speculative lead.
+#[cfg(feature = "map-viewer")]
+pub(in crate::map_particles) fn no_pending_rock(player: u32) -> bool {
+    connected() && HELD.try_lock().is_ok_and(|held| {
+        // Every caster uses the same scene model. Another owner's point
+        // can also demand that model immediately.
+        held.iter().any(|a| a.player == player && a.skill == ARMAGEDDON && a.remote_generation.is_none())
+            && held.iter().filter(|a| a.skill == ARMAGEDDON).all(|a| a.meteors_xz.is_empty())
+    })
+}
+
 pub fn take_meteors(player: u32) -> Vec<[f32; 2]> {
     if !crate::skill_identity::retail(ARMAGEDDON) {
         return Vec::new();
@@ -220,6 +232,34 @@ mod tests {
         assert!(ticker_done(250, None, 260, 260));
         reset();
         assert!(owners().is_empty());
+        set_server(false);
+    }
+
+    #[cfg(feature = "map-viewer")]
+    #[test]
+    fn rock_lead_needs_an_active_assignment_without_any_queued_points() {
+        let _g = lock(&TEST_LOCK);
+        reset();
+        set_server(true);
+        set_local(Some(3));
+        assert!(!no_pending_rock(3));
+        replace(vec![state(3, 250, 1)]);
+        assert!(!no_pending_rock(3));
+        let a = state(3, 249, 2);
+        let mut other = state(7, 249, 4);
+        replace(vec![a.clone(), other.clone()]);
+        assert!(no_pending_rock(3));
+        assert!(!no_pending_rock(7), "remote reveal");
+        other.meteors_xz.push([3., 4.]);
+        replace(vec![a.clone(), other]);
+        assert!(!no_pending_rock(3), "another owner has an immediate draw");
+        let mut batch = a.clone();
+        batch.meteors_xz.push([1., 2.]);
+        replace(vec![batch]);
+        replace(vec![a]);
+        assert!(!no_pending_rock(3), "previous frame still has a queued event");
+        assert_eq!(take_meteors(3), vec![[1., 2.]], "cue consumed a point");
+        reset();
         set_server(false);
     }
 

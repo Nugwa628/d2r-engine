@@ -475,7 +475,7 @@ impl Renderer {
     pub fn composite_rgba_with(device: &wgpu::Device, queue: &wgpu::Queue, rgba: &[u8], w: u32, h: u32,
         encode: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView)) -> Result<Vec<u8>, String> {
         let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-        let tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("ui composite"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC, view_formats: &[] });
+        let tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("ui composite"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC, texture_binding_view_dimension: None, view_formats: &[] });
         queue.write_texture(tex.as_image_copy(), rgba, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) }, size);
         let row = (w * 4).div_ceil(256) * 256;
         let buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("ui readback"), size: row as u64 * h as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
@@ -574,7 +574,7 @@ fn make_texture(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindG
 /// initialises unwritten texels before they are read).
 fn new_texture(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, w: u32, h: u32, keep: Option<Arc<crate::assets::Sheet>>) -> Texture {
     let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-    let tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("ui sprite"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+    let tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("ui sprite"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] });
     let view = tex.create_view(&Default::default());
     let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("ui sprite"),

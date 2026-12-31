@@ -192,6 +192,7 @@ impl StandardPipeline {
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 });
                 let zero = device.create_buffer(&wgpu::BufferDescriptor { label: Some("roof-ghost dither zero root"), size: 1536, usage: wgpu::BufferUsages::UNIFORM, mapped_at_creation: false });

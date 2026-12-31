@@ -1807,6 +1807,18 @@ pub struct Cows {
     areas: release::Areas,
 }
 
+/// Body masks are indexed by colour mesh, whereas shadow and velocity receive
+/// only admitted casters followed by the separate list of hair meshes.
+#[cfg(feature = "map-shadow")]
+fn unit_caster_hidden(mi: usize, draw_meshes: &[usize], mask: Option<&appearance::Mask>) -> bool {
+    let Some(mask) = mask else { return false };
+    if let Some(&draw) = draw_meshes.get(mi) {
+        mask.draws.iter().any(|&(mesh, _)| mesh == draw)
+    } else {
+        mask.hair.get(mi - draw_meshes.len()).copied().unwrap_or(false)
+    }
+}
+
 /// A monster stage at least this long prints
 /// one line with its first binds and first texture uploads (AUTHORED threshold, diagnostics only).
 pub const SLOW_STAGE_MS: f64 = 50.0;
@@ -4655,17 +4667,16 @@ impl Cows {
         for k in &mut self.kinds {
             k.casters.begin_record();
             let Some(body) = k.casters.body_meshes() else { continue };
+            let draw_meshes = k.set.caster_draw_meshes();
+            debug_assert_eq!(body, draw_meshes.len());
             let default_mask = if k.body_tier == 0 { looks.default_mask(&k.monstats) } else { None };
             for (id, c) in &k.cows {
                 let (Some(_), Some(u)) = (c.staged, c.caster.as_ref()) else { continue };
                 if u.staged() != stage {
                     continue;
                 }
-                // The caster meshes parallel the drawn meshes, then the fur meshes.
                 let mask = default_mask.map(|dm| looks.mask_for(dm, *id));
-                let skip: &[(usize, u32)] = mask.map_or(&[], |m| m.draws.as_slice());
-                let fur: &[bool] = mask.map_or(&[], |m| m.hair.as_slice());
-                let hidden = |mi: usize| if mi < body { skip.iter().any(|(m, _)| *m == mi) } else { fur.get(mi - body).copied().unwrap_or(false) };
+                let hidden = |mi| unit_caster_hidden(mi, draw_meshes, mask);
                 n += k.casters.record_unit(queue, pass, fit, u, &hidden, &mut last_pipe);
             }
         }
@@ -4732,9 +4743,15 @@ impl Cows {
     #[cfg(feature = "map-shadow")]
     pub fn record_velocity(&mut self, pass: &mut wgpu::RenderPass<'_>) -> usize {
         let mut n = 0;
+        let looks = &self.appearance;
         for k in &mut self.kinds {
             let shared = k.velocity_slot.get();
-            n += k.cows.values_mut().map(|c| c.velocity_slot.record(shared, pass)).sum::<usize>();
+            let draw_meshes = k.set.caster_draw_meshes();
+            let default_mask = if k.body_tier == 0 { looks.default_mask(&k.monstats) } else { None };
+            for (id, c) in &mut k.cows {
+                let mask = default_mask.map(|dm| looks.mask_for(dm, *id));
+                n += c.velocity_slot.record_filtered(shared, pass, |mi| unit_caster_hidden(mi, draw_meshes, mask));
+            }
         }
         n
     }
@@ -5173,6 +5190,22 @@ mod variant_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "map-shadow")]
+    #[test]
+    fn caster_mask_uses_colour_mesh_indices_and_separate_hair_indices() {
+        let mask = appearance::Mask {
+            draws: vec![(0, 0), (2, 0), (2, 3)],
+            hair: vec![true, false],
+            ..Default::default()
+        };
+        // The first colour mesh has no caster. One hidden mesh has two groups.
+        let hidden = |mi| unit_caster_hidden(mi, &[1, 2, 4], Some(&mask));
+        assert_eq!([0, 1, 2, 3, 4].map(hidden), [false, true, false, true, false]);
+        assert!(unit_caster_hidden(0, &[], Some(&mask)));
+        assert!(!unit_caster_hidden(0, &[2], None));
+        assert!(!unit_caster_hidden(1, &[2], None));
+    }
 
     #[test]
     fn ambient_indexed_draws_reconstruct_posed_world_vertices() {

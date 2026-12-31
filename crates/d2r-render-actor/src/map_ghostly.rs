@@ -230,7 +230,7 @@ mod gpu {
             let (device, queue) = (owner.device(), owner.queue());
             let (vs,fs,source)=resolve_wgsl().map_err(Error::Invalid)?;
             let targets=WeightedTargets::with_retained_reveal(device,queue,extent,(&vs,&fs,&source))?;
-            let depth=device.create_texture(&wgpu::TextureDescriptor { label:Some("Ghostly layer depth"),size:wgpu::Extent3d {width:extent[0],height:extent[1],depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:crate::map_terrain::scene_depth_format(),usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::COPY_DST,view_formats:&[] });
+            let depth=device.create_texture(&wgpu::TextureDescriptor { label:Some("Ghostly layer depth"),size:wgpu::Extent3d {width:extent[0],height:extent[1],depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:crate::map_terrain::scene_depth_format(),usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::COPY_DST,texture_binding_view_dimension: None, view_formats:&[] });
             let depth_view=depth.create_view(&Default::default());
             Ok(Self { weighted: targets, depth, depth_view })
         }

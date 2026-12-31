@@ -4,6 +4,99 @@ use crate::map_particles::{floats, ident, translate};
 mod vine_identity;
 mod vine_pod;
 
+#[test]
+fn screen_distortion_uses_rotation_and_mask_stream_without_color_map() {
+    let mut rows = [particle(0), particle(1)];
+    for (i, p) in rows.iter_mut().enumerate() {
+        p.position = [1., 2., 3.];
+        p.size = 2.;
+        p.axis0 = [if i == 0 { 0. } else { std::f32::consts::FRAC_PI_2 }, 0., 0.];
+        p.mask_distort = [2., 3., 4., i as f32, 0.5 + i as f32];
+    }
+    let material = LiquidMaterial([0; MATERIAL_BYTES / 4], 0, true);
+    let packet = LiquidPacket::build(&rows, &ident(), &ident(), &ident(), &material).unwrap().unwrap();
+    assert_eq!(packet.vertices.len(), 8);
+    assert_eq!(packet.vertices[0].position, [-1., 0., 3.]);
+    assert_eq!(packet.vertices[0].normal, [0., 0., 1.]);
+    assert_eq!(packet.vertices[0].tangent, [1., 0., 0., 1.]);
+    assert!((packet.vertices[4].position[0] - 3.).abs() < 1e-5);
+    assert!(packet.vertices[4].position[1].abs() < 1e-5);
+    assert!((packet.vertices[4].tangent[1] - 1.).abs() < 1e-5);
+    assert_eq!(&packet.material[30..33], &[0, 2, 2]);
+    assert_eq!(packet.material[51], 0);
+    assert_eq!(&packet.material[58..60], &[0, 0]);
+    for (i, row) in rows.iter().enumerate() {
+        let uv = (packet.material[41] as usize + i) * 16;
+        let intensity = packet.material[57] as usize + i * 4;
+        assert_eq!(floats::<4>(&packet.stream[..], uv).unwrap(), row.mask_distort[..4]);
+        assert_eq!(floats::<1>(&packet.stream[..], intensity).unwrap(), [row.mask_distort[4]]);
+    }
+    assert!(packet.stream[STREAM_BYTES_UV..].iter().all(|&b| b == 0));
+}
+
+#[test]
+#[ignore = "reads the installed Sand Maggot spit and translates the scene liquid shader pair"]
+fn installed_sand_maggot_spit_screen_distortion() {
+    use crate::map_particles::liquid::Renderer;
+    use d2r_particles::pvm::{EffectProgram, capture};
+    use d2r_shader_iridia::resource_contract::{RegisterClass as R, ResourceContractKind as K};
+    let path = source::MAGGOT_SPIT_PROGRAM;
+    let game = d2r_assets::gamefiles::require();
+    let mut assets = d2r_assets::source::ExtractedFolder::new(game.mirror()).unwrap();
+    let program = EffectProgram::bind(&game.read(path).unwrap()).unwrap();
+    let plans = capture::plan(&program).unwrap();
+    let inputs = &plans[9].inputs;
+    assert!(!inputs.iter().any(|p| p.renderer == 0 && p.semantic == 4));
+    let rotation = inputs.iter().find(|p| p.renderer == 0 && p.semantic == 6).unwrap();
+    assert_eq!(rotation.native_type, 31);
+    assert!(LiquidSources::load_renderer(&mut assets, path, 9, 0, LightAbi::OneCell).is_err());
+    let s = LiquidSources::load_renderer(&mut assets, path, 9, 0, LightAbi::Scene).unwrap();
+    assert_eq!(s.at, (9, 0));
+    assert_eq!(s.mode, 0);
+    assert!(!s.size2d && s.uv && s.ribbon.is_none());
+    assert_eq!(s.registers, [10, 11, 12, 13, 16]);
+    assert!(s.textures[1].0.ends_with("T_FX_BloodDroplet_Mono.texture"));
+    assert!(s.textures[4].0.ends_with("T_FX_goopy_distortion_02.texture"));
+    assert_eq!(s.material[1], 3);
+    assert_eq!(s.material[22], 0.1f32.to_bits());
+    assert_eq!(s.material[26], 1);
+    assert!(s.full_resolution_material_at(3, 3).is_err());
+    for quality in [4, 5] {
+        assert!(s.full_resolution_material_at(quality, 3).is_ok());
+    }
+    Renderer::bind_source(&plans, &s).unwrap();
+    for semantic in [6, 113, 114] {
+        let mut missing = plans.clone();
+        missing[9].inputs.retain(|p| p.renderer != 0 || p.semantic != semantic);
+        assert!(Renderer::bind_source(&missing, &s).is_err());
+    }
+    for (stage, key) in s.shaders.iter().zip([1, 2]) {
+        let bytes = game.read(&stage.path).unwrap();
+        let shader = d2r_assets::shader_container::ShaderResource::parse(&bytes).unwrap();
+        let code = shader.dxbc(key).unwrap();
+        assert_eq!(stage.offset, (code.as_ptr() as usize - bytes.as_ptr() as usize) as u64);
+        assert_eq!(stage.byte_count, code.len() as u64);
+    }
+    let vs = s.prepared.vertex.binding_layout().unwrap();
+    assert!(vs.resources.iter().any(|r| r.register == 4 && r.physical_binding_required
+        && matches!(&r.resource, K::RawBuffer { view } if view.source_resource_bytes == STREAM_BYTES_UV as u64)));
+    let ps = s.prepared.fragment.binding_layout().unwrap();
+    let registers = |class: R| {
+        let mut regs: Vec<_> = ps.resources.iter()
+            .filter(|r| r.class == class && r.physical_binding_required)
+            .map(|r| r.register).collect();
+        regs.sort_unstable();
+        regs
+    };
+    assert_eq!(registers(R::Sampler), [0, 1, 4]);
+    assert_eq!(registers(R::ShaderResource), [4, 5, 8, 10, 11, 12, 13, 16, 34, 37, 45, 46, 47, 48]);
+    for (reg, stride) in [(4, 4), (5, 1024)] {
+        assert!(ps.resources.iter().any(|r| r.register == reg && r.physical_binding_required
+            && matches!(&r.resource, K::StructuredBuffer { stride_bytes, view }
+                if *stride_bytes == stride && view.source_num_elements == crate::map_lights::TILE_COUNT as u64)));
+    }
+}
+
 /// Separate from the CPU vine_pod filter. Validate the installed shader pair, texture
 /// uploads and VS bind groups on the world device. Scene lighting and pixels need a cast.
 #[cfg(feature = "map-viewer")]
@@ -53,7 +146,7 @@ fn installed_liquid_dissolve_gpu() {
             rows.len()
         );
     }
-    let submission = world.queue.submit([]);
+    let submission = world.queue.submit([]).expect("GPU test submission failed");
     world
         .device
         .poll(wgpu::PollType::Wait {

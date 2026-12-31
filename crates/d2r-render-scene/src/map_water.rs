@@ -592,6 +592,7 @@ fn run_fluid(device: &wgpu::Device, queue: &wgpu::Queue, programs: &WaterProgram
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba32Float,
         usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     });
     // Initial field: the component's explicit fill55 transport poison, not a wave substitute.
@@ -1324,6 +1325,7 @@ impl WaterPass {
                 dimension: wgpu::TextureDimension::D2,
                 format: hdr.format(),
                 usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             }, crate::rt_pool::Class::HdrCopy);
             let view = texture.create_view(&Default::default());

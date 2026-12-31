@@ -86,7 +86,7 @@ impl CacheIdentity {
             iridia_version: "0.5.0".into(),
             decoder_version: "0.5.0+d2r-wrist648-lifter22".into(),
             iridia_naga_version: "30.0.1".into(),
-            stock_naga_version: "30.0.1".into(),
+            stock_naga_version: "31.0.0".into(),
             precision_receipt_revision: iridia::precision::RECEIPT_REVISION,
             precision_policy_revision: iridia::precision::POLICY_REVISION,
             program_version: iridia::PROGRAM_VERSION,
@@ -114,7 +114,7 @@ impl CacheIdentity {
             || self.iridia_version != "0.5.0"
             || self.decoder_version != "0.5.0+d2r-wrist648-lifter22"
             || self.iridia_naga_version != "30.0.1"
-            || self.stock_naga_version != "30.0.1"
+            || self.stock_naga_version != "31.0.0"
             || self.precision_receipt_revision != iridia::precision::RECEIPT_REVISION
             || self.precision_policy_revision != iridia::precision::POLICY_REVISION
             || self.program_version != iridia::PROGRAM_VERSION
@@ -504,6 +504,15 @@ mod precision_contract_tests {
         )
         .unwrap();
         c.validate_current().unwrap();
+        assert_eq!(c.iridia_naga_version, "30.0.1");
+        assert_eq!(c.stock_naga_version, "31.0.0");
+        let mut stale = c.clone();
+        stale.stock_naga_version = c.iridia_naga_version.clone();
+        assert_ne!(stale.key().unwrap(), c.key().unwrap());
+        assert!(stale.validate_current().is_err());
+        let mut swapped = c.clone();
+        swapped.iridia_naga_version = c.stock_naga_version.clone();
+        assert!(swapped.validate_current().is_err());
         assert_eq!(
             (
                 c.program_version,

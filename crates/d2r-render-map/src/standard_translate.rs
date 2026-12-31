@@ -448,3 +448,9 @@ pub fn viewer_program(root: &std::path::Path, stage_export: &std::path::Path) ->
 #[cfg(test)]
 #[path = "standard_translate_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod threshold_tests;
+
+#[cfg(test)]
+mod route_tests;

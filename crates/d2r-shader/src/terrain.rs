@@ -339,7 +339,7 @@ pub fn inspect(s: &TerrainSources) -> Result<TypedTerrain, ShaderError> {
 /// Static original-program key, intentionally independent of frame/domain data.
 /// Domain coordinate production and the actual bound uploads are not attested.
 pub fn composed_vertex_key(s: &TerrainSources) -> Result<String, ShaderError> {
-    let key = serde_json::json!({"schema":1,"profile":PROFILE,"revision":REVISION,"stages":s.identities(),"target":"composed-vertex-wgsl-naga30","naga":crate::NAGA_VERSION,"geometry":GeometryAbi::exact()});
+    let key = serde_json::json!({"schema":1,"profile":PROFILE,"revision":REVISION,"stages":s.identities(),"target":"composed-vertex-wgsl-naga31","naga":crate::NAGA_VERSION,"geometry":GeometryAbi::exact()});
     Ok(sha256(
         &serde_json::to_vec(&key).map_err(|e| ShaderError::Invalid(e.to_string()))?,
     ))

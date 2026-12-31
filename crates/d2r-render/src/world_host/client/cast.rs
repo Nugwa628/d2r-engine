@@ -627,6 +627,65 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "installed GameFiles and DX12, run alone in a fresh process with avatar preload enabled"]
+    fn installed_cold_world_adopts_sorceress_avatar() {
+        use crate::world_frame::{WorldFrameHost, WorldOpenOptions};
+        use crate::world_host::{client::WorldScene, generated};
+        use std::time::{Duration, Instant};
+
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| -> Result<(), String> {
+                // Intentionally do not call gamefiles::require or prepare the avatar here.
+                assert!(d2r_assets::gamefiles::active().is_none());
+                assert!(std::env::var_os("D2R_GAME_FILES").is_some_and(|p| !p.is_empty()));
+                assert!(AHEAD.lock().unwrap().is_none());
+                let root = std::env::var_os("D2R_CLIENT_WORLD_ROOT").map_or_else(|| PathBuf::from("."), PathBuf::from);
+                assert!(!root.join(".local/extracted").try_exists().unwrap());
+                let mut host = WorldScene::open_with_avatar(
+                    WorldOpenOptions {
+                        root: root.clone(),
+                        extent: [1920, 1080],
+                        backend: "dx12".into(),
+                        seed: 518106277,
+                        level: "1".into(),
+                        difficulty: "0".into(),
+                    },
+                    Some(SORCERESS),
+                )?;
+                let result = (|| -> Result<(), String> {
+                    if d2r_assets::gamefiles::active().is_none()
+                        || !AHEAD.lock().unwrap().as_ref().is_some_and(|(r, c, ..)| r == &root && *c == SORCERESS)
+                    {
+                        return Err("missing installed game files or queued Sorceress avatar".into());
+                    }
+                    let at = host.plan_to_act_hd(generated::plan_start().ok_or("no plan start")?);
+                    host.set_focus(at);
+                    host.set_local_hero(Some(LocalHero { player: 1, class: SORCERESS, ground_hd: at }));
+                    let end = Instant::now() + Duration::from_secs(90);
+                    while Instant::now() < end {
+                        let frame = host.frame(&mut |_, _, _, _| {})?;
+                        if !frame.presented || host.player.loading() {
+                            continue;
+                        }
+                        // player_ready() can also mean the fallback hero was drawn.
+                        let avatar = host.scene.player_actor.as_ref().ok_or("Sorceress avatar was withheld")?;
+                        if avatar.active() != crate::map_avatar::AvatarId::Sorceress || AHEAD.lock().unwrap().is_some() {
+                            return Err("queued avatar was not adopted".into());
+                        }
+                        return Ok(());
+                    }
+                    Err("timed out waiting for the local Sorceress".into())
+                })();
+                result.and(host.close())
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
     fn the_hero_sample_skips_only_a_drawn_sorceress() {
         let sorc = LocalHero { player: 1, class: SORCERESS, ground_hd: [1.0, 2.0] };
         let necro = LocalHero { class: 2, ..sorc };

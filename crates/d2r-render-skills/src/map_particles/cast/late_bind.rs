@@ -419,13 +419,22 @@ pub fn prebind_hero_class_if_loaded(class_id: u8) {
         g.class = Some(class_id);
         g.world
     };
-    let _ = std::thread::Builder::new().name("cast-prebind-class".into()).spawn(move || {
+    let spawned = crate::host_jobs::Builder::new().name("cast-prebind-class".into()).spawn(move || {
+        if crate::host_jobs::closing() || owner().world != world {
+            return;
+        }
         let Ok(code) = super::super::particle_gpu::classpre::hero_code(&lazy.repo, class_id) else { return };
         let own: Vec<u32> = own_class(&lazy.repo, &code).into_iter().collect();
-        if owner().world == world {
+        if !crate::host_jobs::closing() && owner().world == world {
             prewarm_skills(&own);
         }
     });
+    if spawned.is_err() {
+        let mut g = owner();
+        if g.world == world && g.class == Some(class_id) {
+            g.class = None;
+        }
+    }
 }
 
 /// The classic picture is shown and the world gets no frames: casts still waiting end here, for their moment passes

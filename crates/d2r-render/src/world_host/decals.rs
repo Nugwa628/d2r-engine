@@ -151,7 +151,7 @@ impl Decals {
     }
 
     /// The work that makes the shadowed decal pipeline before the first decal, for a worker.
-    pub fn pipeline_ahead(&mut self, device: &wgpu::Device, shadow: &ShadowTargets) -> Option<impl FnOnce() + Send + 'static> {
+    pub fn pipeline_ahead(&self, device: &wgpu::Device, shadow: &ShadowTargets) -> Option<impl FnOnce() + Send + 'static> {
         self.receiver.pipeline_ahead(device, &self.terrain, shadow)
     }
 

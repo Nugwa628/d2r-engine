@@ -8,6 +8,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::Path};
 
+pub(crate) const WGSL_TARGET: &str = "wgsl-validated-naga31";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CacheIdentity {
     pub schema: u32,
@@ -161,7 +163,7 @@ impl CacheIdentity {
             descriptor_remap_revision: crate::compiler::descriptor_remap_revision(profile).into(),
             converter_revision: CONVERTER_REVISION.into(),
             naga_version: NAGA_VERSION.into(),
-            target: "wgsl-validated-naga30".into(),
+            target: WGSL_TARGET.into(),
             options: options.clone(),
             typed_buffer_views: Vec::new(),
             null_srv_fixture: None,
@@ -199,7 +201,7 @@ impl CacheIdentity {
             descriptor_remap_revision: crate::compiler::COMPUTE_REMAP_REVISION.into(),
             converter_revision: CONVERTER_REVISION.into(),
             naga_version: NAGA_VERSION.into(),
-            target: "wgsl-validated-naga30".into(),
+            target: WGSL_TARGET.into(),
             options: ConversionOptions {
                 r32_uint_bindings: vec![],
                 draw_base_instance: None,
@@ -241,7 +243,7 @@ impl CacheIdentity {
             descriptor_remap_revision: crate::compiler::COMPUTE_REMAP_REVISION.into(),
             converter_revision: CONVERTER_REVISION.into(),
             naga_version: NAGA_VERSION.into(),
-            target: "wgsl-validated-naga30".into(),
+            target: WGSL_TARGET.into(),
             options: ConversionOptions {
                 r32_uint_bindings: vec![],
                 draw_base_instance: None,
@@ -275,7 +277,7 @@ impl CacheIdentity {
         if self.schema != 1
             || self.converter_revision != CONVERTER_REVISION
             || self.naga_version != NAGA_VERSION
-            || self.target != "wgsl-validated-naga30"
+            || self.target != WGSL_TARGET
         {
             return Err(ShaderError::Unsupported(
                 "cache schema/converter/target version".into(),

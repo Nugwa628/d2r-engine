@@ -195,7 +195,36 @@ pub fn module(device: &wgpu::Device, mut desc: wgpu::ShaderModuleDescriptor) -> 
         }
         return module;
     }
+    #[cfg(target_vendor = "apple")]
+    if device.adapter_info().backend == wgpu::Backend::Metal {
+        if let wgpu::ShaderSource::Naga(module) = &mut desc.source {
+            // Leave unsupported input intact so the MSL writer refuses it.
+            if module.has_arithmetic_controls() {
+                let _ = lower_metal_arithmetic_controls(module.to_mut());
+            }
+        }
+    }
     module_new(device, desc, unchecked())
+}
+
+/// naga's MSL writer refuses a module that still carries arithmetic controls, and Metal has no
+/// SPIR-V or DXIL precise carrier. Drop those controls and, on a vertex stage, mark the position
+/// output invariant for the depth-prepass and color links. This does not
+/// preserve the original arithmetic or guarantee cross-backend parity.
+pub fn lower_metal_arithmetic_controls(module: &mut naga::Module) -> Result<(), &'static str> {
+    if !module.has_arithmetic_controls() {
+        return Ok(());
+    }
+    if module.entry_points.iter().any(|e| e.stage == naga::ShaderStage::Vertex) {
+        invariant_vertex_position(module)?;
+    }
+    for (_, function) in module.functions.iter_mut() {
+        function.expression_controls.clear();
+    }
+    for entry in &mut module.entry_points {
+        entry.function.expression_controls.clear();
+    }
+    Ok(())
 }
 
 fn module_new(
@@ -336,6 +365,152 @@ mod tests {
         }
         assert!(position.is_some());
         assert_eq!(invariant, position);
+    }
+
+    fn controlled_vertex() -> naga::Module {
+        let src = "@vertex fn main(@location(0) p: vec4f) -> @builtin(position) vec4f { return p * 2.0 + 1.0; }";
+        let mut ir = naga::front::wgsl::parse_str(src).unwrap();
+        let function = &mut ir.entry_points[0].function;
+        let handle = function
+            .expressions
+            .iter()
+            .find(|(_, expression)| matches!(expression, naga::Expression::Binary { op: naga::BinaryOperator::Add, .. }))
+            .map(|(handle, _)| handle)
+            .unwrap();
+        function.expression_controls.insert(handle, naga::ArithmeticControl::NoContraction);
+        ir
+    }
+
+    fn msl(ir: &naga::Module) -> Result<String, naga::back::msl::Error> {
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(ir)
+        .unwrap();
+        let mut out = String::new();
+        let options = naga::back::msl::Options { lang_version: (2, 4), ..Default::default() };
+        let pipeline = naga::back::msl::PipelineOptions::default();
+        naga::back::msl::Writer::new(&mut out).write(ir, &info, &options, &pipeline)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn metal_lowering_preserves_controls_when_position_cannot_be_marked() {
+        let mut ir = controlled_vertex();
+        ir.entry_points[0].function.result = None;
+        assert!(lower_metal_arithmetic_controls(&mut ir).is_err());
+        assert!(ir.has_arithmetic_controls());
+    }
+
+    #[test]
+    fn metal_lowering_lets_msl_emit_an_invariant_vertex_position() {
+        let mut ir = controlled_vertex();
+        assert!(ir.has_arithmetic_controls());
+        assert!(matches!(msl(&ir), Err(naga::back::msl::Error::UnsupportedArithmeticControls)));
+        lower_metal_arithmetic_controls(&mut ir).unwrap();
+        assert!(!ir.has_arithmetic_controls());
+        let text = msl(&ir).expect("lowered Metal vertex module");
+        assert!(text.contains("invariant"), "{text}");
+        lower_metal_arithmetic_controls(&mut ir).unwrap();
+        assert_eq!(msl(&ir).unwrap(), text);
+    }
+
+    #[test]
+    fn metal_lowering_clears_fragment_controls_without_a_position_output() {
+        let src = "@fragment fn main(@location(0) p: vec4f) -> @location(0) vec4f { return p + p; }";
+        let mut ir = naga::front::wgsl::parse_str(src).unwrap();
+        let function = &mut ir.entry_points[0].function;
+        let handle = function
+            .expressions
+            .iter()
+            .find(|(_, expression)| matches!(expression, naga::Expression::Binary { op: naga::BinaryOperator::Add, .. }))
+            .map(|(handle, _)| handle)
+            .unwrap();
+        function.expression_controls.insert(handle, naga::ArithmeticControl::NoContraction);
+        assert!(matches!(msl(&ir), Err(naga::back::msl::Error::UnsupportedArithmeticControls)));
+        lower_metal_arithmetic_controls(&mut ir).unwrap();
+        assert!(!ir.has_arithmetic_controls());
+        let text = msl(&ir).expect("lowered Metal fragment module");
+        assert!(!text.contains("invariant"), "{text}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_device_creates_a_pipeline_from_a_controlled_vertex_module() {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::METAL;
+        let instance = wgpu::Instance::new(desc);
+        let adapter = crate::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        }))
+        .expect("Metal adapter");
+        assert_eq!(adapter.get_info().backend, wgpu::Backend::Metal);
+        let (device, _queue) = crate::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("metal precise lowering"),
+            ..Default::default()
+        }))
+        .expect("Metal device");
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let vs = module(
+            &device,
+            wgpu::ShaderModuleDescriptor {
+                label: Some("controlled vertex"),
+                source: wgpu::ShaderSource::Naga(Cow::Owned(controlled_vertex())),
+            },
+        );
+        let fs_src = "@fragment fn main() -> @location(0) vec4f { return vec4f(1.0); }";
+        let fs = module(
+            &device,
+            wgpu::ShaderModuleDescriptor {
+                label: Some("plain fragment"),
+                source: wgpu::ShaderSource::Wgsl(fs_src.into()),
+            },
+        );
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("metal precise lowering"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        let _pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("metal precise lowering"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &vs,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 16,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x4,
+                        offset: 0,
+                        shader_location: 0,
+                    }],
+                })],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &fs,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let err = crate::block_on(scope.pop());
+        assert!(err.is_none(), "Metal rejected the lowered controlled vertex module: {err:?}");
     }
 
     #[test]

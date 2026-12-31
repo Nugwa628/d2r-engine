@@ -49,10 +49,25 @@ pub(crate) fn stock_u32(m: &naga::Module, f: &naga::Function, h: naga::Handle<na
     }
 }
 
+/// Stock Naga records the destination type on a bitcast. An arithmetic cast
+/// or a packed 16-bit reinterpretation cannot carry the original 32-bit lanes.
+pub(crate) fn stock_bitcast(
+    m: &naga::Module,
+    e: &naga::Expression,
+    target: naga::Scalar,
+) -> Option<naga::Handle<naga::Expression>> {
+    let naga::Expression::Bitcast { expr, ty } = *e else { return None };
+    match m.types.get_handle(ty).ok()?.inner {
+        naga::TypeInner::Scalar(s) | naga::TypeInner::Vector { scalar: s, .. }
+            if s == target && s.width == 4 => Some(expr),
+        _ => None,
+    }
+}
+
 /// The imported operand is exactly the integer denormal flush of some f32 value.
 fn stock_flushed(m: &naga::Module, f: &naga::Function, h: naga::Handle<naga::Expression>) -> bool {
     use naga::Expression as E;
-    let E::As { expr: select, kind: naga::ScalarKind::Float, convert: None } = f.expressions[h] else {
+    let Some(select) = crate::compare_carrier::stock_bitcast(m, &f.expressions[h], naga::Scalar::F32) else {
         return false;
     };
     let E::Select { condition, accept, reject: bits } = f.expressions[select] else { return false };
@@ -90,6 +105,7 @@ fn stock_mask_only(m: &naga::Module, f: &naga::Function, producer: naga::Handle<
             E::Binary { left, right, .. } if left == producer || right == producer => return false,
             E::Unary { expr, .. }
             | E::As { expr, .. }
+            | E::Bitcast { expr, .. }
             | E::Relational { argument: expr, .. }
             | E::Swizzle { vector: expr, .. }
             | E::AccessIndex { base: expr, .. }

@@ -223,7 +223,7 @@ impl ToRgba8 {
         }
         let size = wgpu::Extent3d { width: src.width(), height: src.height(), depth_or_array_layers: 1 };
         if self.targets.as_ref().is_none_or(|t| t.size != size) {
-            let tex = |label, format, usage| device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] });
+            let tex = |label, format, usage| device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, texture_binding_view_dimension: None, view_formats: &[] });
             let out = tex("op4 capture rgba8", wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING);
             let out_view = out.create_view(&Default::default());
             self.targets = Some(Targets {
@@ -304,7 +304,7 @@ impl FramePresenter {
             frame
         } else {
             if self.staging.as_ref().is_none_or(|t| t.size() != size || t.format() != frame.format()) {
-                self.staging = Some(device.create_texture(&wgpu::TextureDescriptor { label: Some("op4 present frame copy"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: frame.format(), usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }));
+                self.staging = Some(device.create_texture(&wgpu::TextureDescriptor { label: Some("op4 present frame copy"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: frame.format(), usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING, texture_binding_view_dimension: None, view_formats: &[] }));
             }
             let staging = self.staging.as_ref().expect("staging set above");
             enc.copy_texture_to_texture(frame.as_image_copy(), staging.as_image_copy(), size);

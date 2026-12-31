@@ -150,7 +150,7 @@ pub(super) fn read_ahead(device: &wgpu::Device, effects: &[&Arc<ParticleEffect>]
             let Some(tpl) = direct.templates.get(r) else { continue };
             for (slot, p) in paths.iter().enumerate() {
                 let rel = p.to_string_lossy().replace('\\', "/");
-                let mode = tpl.texture_mode(slot);
+                let mode = tpl.tex_modes[slot];
                 let tag = super::direct_tex_mode_tag(mode);
                 let dedup_id = super::direct_bcn_identity(&rel);
                 let cache_key = format!("casc-bcn:{tag}:{dedup_id}");

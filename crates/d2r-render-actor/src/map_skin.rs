@@ -252,6 +252,7 @@ pub(crate) fn render_lookup(device: &wgpu::Device, queue: &wgpu::Queue, s: &d2r_
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     });
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -720,7 +721,7 @@ impl SkinGpu {
             let format = if key.1 { wgpu::TextureFormat::Depth32Float } else { wgpu::TextureFormat::Rgba16Float };
             let usage = wgpu::TextureUsages::TEXTURE_BINDING | if key.1 { wgpu::TextureUsages::RENDER_ATTACHMENT } else { wgpu::TextureUsages::COPY_DST };
             let size = wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: layers };
-            let t = device.create_texture(&wgpu::TextureDescriptor { label: Some("1138 skin null-SRV zero image"), size, mip_level_count: 1, sample_count: 1, dimension: tdim, format, usage, view_formats: &[] });
+            let t = device.create_texture(&wgpu::TextureDescriptor { label: Some("1138 skin null-SRV zero image"), size, mip_level_count: 1, sample_count: 1, dimension: tdim, format, usage, texture_binding_view_dimension: None, view_formats: &[] });
             if !key.1 {
                 queue.write_texture(t.as_image_copy(), &vec![0u8; 8 * layers as usize], wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: Some(1) }, size);
             }

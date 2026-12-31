@@ -999,6 +999,7 @@ impl MapDisplay {
                 dimension,
                 format,
                 usage,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             })
         };
@@ -1019,7 +1020,7 @@ impl MapDisplay {
             wgpu::TextureFormat::Rgba16Float,
             wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
         );
-        let bloom_scene = crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some("885 bloom scene (additive destination)"), size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: d2, format: input.format() /* A copy of the input */, usage: rt | wgpu::TextureUsages::COPY_DST, view_formats: &[] }, crate::rt_pool::Class::HdrCopy);
+        let bloom_scene = crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some("885 bloom scene (additive destination)"), size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: d2, format: input.format() /* A copy of the input */, usage: rt | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] }, crate::rt_pool::Class::HdrCopy);
         // Pyramid sizes come from the validated original schedule: bloom[i] is draw i's destination.
         let bloom: Vec<wgpu::Texture> = inputs.plan.bloom.iter().take(7).map(|d| make("885 original R11G11B10 bloom level", (d.viewport.0, d.viewport.1, 1), d2, r11, rt)).collect();
         let output = make(if frame_presentation.chain_ready() { "885 original display RGBA16F linear scRGB (perf OP4)" } else { "885 original display RGBA8" }, (w, h, 1), d2, output_format,
@@ -1138,7 +1139,7 @@ impl MapDisplay {
         // Vignette mask: depends only on the extent and the installed texture, so
         // the callback (clear FE60 to white, draw create_vignette) runs once.
         let no_vignette = no_vignette();
-        {
+        let vignette_submission = {
             let mut e = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("1124 vignette mask") });
             let colors = [Some(wgpu::RenderPassColorAttachment {
                 view: &mask_view,
@@ -1157,13 +1158,14 @@ impl MapDisplay {
                 pass.draw(0..6, 0..1);
             }
             drop(pass);
-            queue.submit([e.finish()]);
-        }
+            queue.submit([e.finish()])
+        };
         laps.push(("views, bind groups, LUT dispatch 9x9x9 and vignette pass recorded + submitted", lt.elapsed().as_secs_f64() * 1e3));
         lt = std::time::Instant::now();
         if let Some(e) = crate::map_display::block(scope.pop()) {
             return Err(bad(format!("original display shader/pipeline validation: {e}")));
         }
+        vignette_submission.ok_or_else(|| bad("vignette submission failed"))?;
         laps.push(("validation scope pop (waits for the device)", lt.elapsed().as_secs_f64() * 1e3));
 
         let receipt = serde_json::json!({
@@ -1343,7 +1345,7 @@ impl MapDisplay {
                 size: wgpu::Extent3d { width: draw.viewport.0, height: draw.viewport.1, depth_or_array_layers: 1 },
                 mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rg11b10Ufloat,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT, texture_binding_view_dimension: None, view_formats: &[],
             }).create_view(&Default::default())
         }).collect();
         let source = target.create_view(&Default::default());

@@ -35,13 +35,27 @@ pub fn dedicated_adapter(vendor: u32, device: u32) -> Option<(u32, u32, u64)> {
 }
 /// The device whose physical device the Linux budget query reads, with its PCI ids.
 #[cfg(not(windows))]
-static KEPT: std::sync::Mutex<Option<(u32, u32, wgpu::Device)>> = std::sync::Mutex::new(None);
+struct KeptDevice {
+    ids: (u32, u32),
+    device: wgpu::Device,
+    // Extension support is per physical device, not process-wide.
+    supports_budget: std::sync::OnceLock<bool>,
+}
+#[cfg(not(windows))]
+static KEPT: std::sync::Mutex<Option<std::sync::Arc<KeptDevice>>> = std::sync::Mutex::new(None);
 
 /// Keeps `device` for the budget query (Linux; DXGI needs no device). A later device replaces it.
 pub fn keep(device: &wgpu::Device, info: &wgpu::AdapterInfo) {
     #[cfg(not(windows))]
     {
-        *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = Some((info.vendor, info.device, device.clone()));
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.as_ref().is_none_or(|k| k.device != *device) {
+            *kept = Some(std::sync::Arc::new(KeptDevice {
+                ids: (info.vendor, info.device),
+                device: device.clone(),
+                supports_budget: std::sync::OnceLock::new(),
+            }));
+        }
     }
     #[cfg(windows)]
     let _ = (device, info);
@@ -74,8 +88,8 @@ pub fn pick_heaps(rows: &[(bool, u64, u64, u64)]) -> Option<Heaps> {
 
 #[cfg(not(windows))]
 fn kept_heaps(vendor: u32, device: u32) -> Option<Heaps> {
-    let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|k| (k.0, k.1) == (vendor, device)).map(|k| k.2.clone())?;
-    vulkan_heaps(&kept)
+    let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|k| k.ids == (vendor, device)).cloned()?;
+    vulkan_heaps(&kept.device, &kept.supports_budget)
 }
 
 /// Whether the driver offers `VK_EXT_memory_budget`. The property query needs only that, not the extension enabled on
@@ -88,14 +102,13 @@ unsafe fn offered(hal: &wgpu::hal::vulkan::Device) -> bool {
 }
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
-fn vulkan_heaps(device: &wgpu::Device) -> Option<Heaps> {
+fn vulkan_heaps(device: &wgpu::Device, supported: &std::sync::OnceLock<bool>) -> Option<Heaps> {
     use ash::vk;
-    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // SAFETY: the raw handles are borrowed while the hal device guard is alive; only an instance-level property
     // query is made, on a physical device that offers the extension of the chained structure.
     unsafe {
         let hal = device.as_hal::<wgpu::hal::api::Vulkan>()?;
-        if hal.shared_instance().instance_api_version() < vk::API_VERSION_1_1 || !*SUPPORTED.get_or_init(|| offered(&hal)) {
+        if hal.shared_instance().instance_api_version() < vk::API_VERSION_1_1 || !*supported.get_or_init(|| offered(&hal)) {
             return None;
         }
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
@@ -108,8 +121,8 @@ fn vulkan_heaps(device: &wgpu::Device) -> Option<Heaps> {
         pick_heaps(&rows)
     }
 }
-#[cfg(target_vendor = "apple")]
-fn vulkan_heaps(_device: &wgpu::Device) -> Option<Heaps> {
+#[cfg(all(not(windows), any(not(unix), target_vendor = "apple")))]
+fn vulkan_heaps(_device: &wgpu::Device, _supported: &std::sync::OnceLock<bool>) -> Option<Heaps> {
     None
 }
 

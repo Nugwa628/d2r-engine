@@ -188,6 +188,7 @@ fn draw_route(
             dimension: wgpu::TextureDimension::D2,
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         })
     };
@@ -248,7 +249,9 @@ fn draw_route(
             extent,
         );
     }
-    let sub = queue.submit([enc.finish()]);
+    let Some(sub) = queue.submit([enc.finish()]) else {
+        return Err(format!("draw submission failed: {:?}", pop(s)));
+    };
     let rx: Vec<_> = read.iter().map(|(b, _)| { let (tx, rx) = std::sync::mpsc::channel(); b.slice(..).map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); }); rx }).collect();
     device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: Some(std::time::Duration::from_secs(60)) }).map_err(|e| e.to_string())?;
     let mut out: Vec<Vec<u8>> = Vec::new();
@@ -428,6 +431,7 @@ fn variant(words: &[u32], drop_fc2: bool, drop_default: bool, drop_modes: bool) 
     out
 }
 
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 #[ignore = "requires D2R_PRECISE_VS under D2R_MAP_FIXTURE_ROOT, D2R_PRECISE_FIXTURE and D2R_PRECISE_OUT"]
 fn gpu_vulkan_carrier_separators() {
@@ -490,7 +494,7 @@ fn cpu_dx12_plan_foliage_vs() {
     opts.experimental_arithmetic_control_out_results = true;
     let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(payload.imported_module().unwrap()).unwrap();
     let mut text67 = String::new();
-    let pipe = naga::back::hlsl::PipelineOptions { entry_point: Some((naga::ShaderStage::Vertex, "main".into())) };
+    let pipe = naga::back::hlsl::PipelineOptions { entry_point: Some((naga::ShaderStage::Vertex, "main".into())), multisampled: false };
     let refusals = {
         let mut w = naga::back::hlsl::Writer::new(&mut text67, &opts, &pipe);
         w.set_experimental_arithmetic_control_inline_isolated(true);
@@ -546,6 +550,7 @@ fn gpu_dx12_foliage_vs() {
 
 #[test]
 #[ignore = "requires D2R_PRECISE_VS under D2R_MAP_FIXTURE_ROOT, D2R_PRECISE_FIXTURE and D2R_PRECISE_OUT"]
+#[cfg(not(target_vendor = "apple"))]
 fn gpu_vulkan_foliage_vs() {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::VULKAN;
@@ -570,6 +575,7 @@ fn gpu_vulkan_foliage_vs() {
 /// mechanics and the payload words. A: imported module with controls removed as naga IR + WGSL
 /// capture (fully reflected); B: the same module written by `plan_companion` (passthrough) + the
 /// companion capture; C: the payload words + companion. Controls-removed modules are diagnostic.
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 #[ignore = "requires D2R_PRECISE_VS under D2R_MAP_FIXTURE_ROOT, D2R_PRECISE_FIXTURE and D2R_PRECISE_OUT"]
 fn gpu_vulkan_route_separators() {
@@ -793,7 +799,7 @@ fn draw_route_particle(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, 
                 #[cfg(not(feature = "map-particles"))]
                 let px: (u32, u32, Vec<u8>) = return Err(format!("{} needs map-particles", path.display()));
                 let px = RoutePixels { width: px.0, height: px.1, rgba: px.2 };
-                let tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("919 original PNG"), size: wgpu::Extent3d { width: px.width, height: px.height, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+                let tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("919 original PNG"), size: wgpu::Extent3d { width: px.width, height: px.height, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] });
                 queue.write_texture(tex.as_image_copy(), &px.rgba, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(px.width * 4), rows_per_image: Some(px.height) }, tex.size());
                 views.push(((group, e.binding), tex.create_view(&Default::default())));
             } else if !(row.is_some_and(|x| matches!(x.resource, K::ConstantBuffer { .. } | K::RawBuffer { .. } | K::Sampler { .. })) || e.binding == 127) {
@@ -836,7 +842,7 @@ fn draw_route_particle(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, 
     let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("919 VFX76"), contents: &data.vb, usage: wgpu::BufferUsages::VERTEX });
     let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("919 indices"), contents: &data.ib, usage: wgpu::BufferUsages::INDEX });
     let extent = wgpu::Extent3d { width: SW, height: SH, depth_or_array_layers: 1 };
-    let tex = |format, label| device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size: extent, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[] });
+    let tex = |format, label| device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size: extent, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, texture_binding_view_dimension: None, view_formats: &[] });
     let colors: Vec<Option<wgpu::Texture>> = formats.iter().map(|f| f.map(|f| tex(f, "919 target"))).collect();
     let depth = tex(wgpu::TextureFormat::Depth32Float, "919 depth");
     let cviews: Vec<Option<wgpu::TextureView>> = colors.iter().map(|t| t.as_ref().map(|t| t.create_view(&Default::default()))).collect();
@@ -865,7 +871,9 @@ fn draw_route_particle(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, 
         enc.copy_texture_to_buffer(t.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(SW * bpp), rows_per_image: Some(SH) } }, extent);
         reads.push(buf);
     }
-    let sub = queue.submit([enc.finish()]);
+    let Some(sub) = queue.submit([enc.finish()]) else {
+        return Err(format!("draw submission failed: {:?}", pop(s)));
+    };
     let rx: Vec<_> = reads.iter().map(|b| { let (tx, rx) = std::sync::mpsc::channel(); b.slice(..).map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); }); rx }).collect();
     device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: Some(std::time::Duration::from_secs(60)) }).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
@@ -1097,7 +1105,7 @@ fn synthetic_resource(device: &wgpu::Device, queue: &wgpu::Queue, e: &wgpu::Bind
             }
             let extent = wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: size.2 };
             let usage = wgpu::TextureUsages::TEXTURE_BINDING | if depth { wgpu::TextureUsages::RENDER_ATTACHMENT } else { wgpu::TextureUsages::COPY_DST };
-            let tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("919 synthetic texture"), size: extent, mip_level_count: 1, sample_count: 1, dimension, format, usage, view_formats: &[] });
+            let tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("919 synthetic texture"), size: extent, mip_level_count: 1, sample_count: 1, dimension, format, usage, texture_binding_view_dimension: None, view_formats: &[] });
             if depth {
                 let mut enc = device.create_command_encoder(&Default::default());
                 for layer in 0..size.2 {
@@ -1110,7 +1118,7 @@ fn synthetic_resource(device: &wgpu::Device, queue: &wgpu::Queue, e: &wgpu::Bind
                         ..Default::default()
                     });
                 }
-                queue.submit([enc.finish()]);
+                queue.submit([enc.finish()]).ok_or("synthetic depth submission failed")?;
             } else {
                 let texels = (size.0 * size.1 * size.2) as usize;
                 let data: Vec<u8> = match format {
@@ -1223,7 +1231,7 @@ fn draw_synthetic(
     }
     let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("919 synthetic vertices"), contents: &vdata, usage: wgpu::BufferUsages::VERTEX });
     let extent = wgpu::Extent3d { width: SW, height: SH, depth_or_array_layers: 1 };
-    let tex = |format, label| device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size: extent, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[] });
+    let tex = |format, label| device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size: extent, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, texture_binding_view_dimension: None, view_formats: &[] });
     let colors: Vec<Option<wgpu::Texture>> = formats.iter().map(|f| f.map(|f| tex(f, "919 target"))).collect();
     let depth = tex(wgpu::TextureFormat::Depth32Float, "919 depth");
     let views: Vec<Option<wgpu::TextureView>> = colors.iter().map(|t| t.as_ref().map(|t| t.create_view(&Default::default()))).collect();
@@ -1256,7 +1264,9 @@ fn draw_synthetic(
         enc.copy_texture_to_buffer(t.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(SW * bpp), rows_per_image: Some(SH) } }, extent);
         reads.push(buf);
     }
-    let sub = queue.submit([enc.finish()]);
+    let Some(sub) = queue.submit([enc.finish()]) else {
+        return Err(format!("draw submission failed: {:?}", pop(s)));
+    };
     let rx: Vec<_> = reads.iter().map(|b| { let (tx, rx) = std::sync::mpsc::channel(); b.slice(..).map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); }); rx }).collect();
     device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: Some(std::time::Duration::from_secs(60)) }).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
@@ -1580,6 +1590,7 @@ fn run_backend_routes(pt: PreciseOwner, nir: PreciseOwner, tag: &str) -> Value {
         "adapter": format!("{:?}", nir.adapter_info()), "modes": [pt.mode(), nir.mode()],
         "naga_ir_device_features": format!("{:?}", nir.device().features()),
         "naga_ir_passthrough_feature": nir.device().features().contains(wgpu::Features::PASSTHROUGH_SHADERS)});
+    #[cfg(not(target_vendor = "apple"))]
     if let PreciseOwner::Vulkan(o) = &nir {
         report["naga_ir_enabled_extensions"] = json!(o.enabled_extensions);
     }
@@ -1601,7 +1612,16 @@ fn run_backend_routes(pt: PreciseOwner, nir: PreciseOwner, tag: &str) -> Value {
         std::fs::write(out.join(format!("GPU-{tag}.partial.private.json")), serde_json::to_string_pretty(&rows).unwrap()).unwrap();
     }
     for case in &raw {
-        if matches!(pt, PreciseOwner::Vulkan(_)) {
+        if {
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                matches!(pt, PreciseOwner::Vulkan(_))
+            }
+            #[cfg(target_vendor = "apple")]
+            {
+                false
+            }
+        } {
             let row = run_raw(&pt, &nir, case);
             println!("{}", serde_json::to_string(&row).unwrap());
             rows.push(row);
@@ -1638,6 +1658,7 @@ fn run_backend_routes(pt: PreciseOwner, nir: PreciseOwner, tag: &str) -> Value {
     report
 }
 
+#[cfg(not(target_vendor = "apple"))]
 fn vulkan_owners() -> (PreciseOwner, PreciseOwner) {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::VULKAN;
@@ -1749,7 +1770,7 @@ fn gpu_routes() {
     std::fs::write(out.join("GPU-standard668-cross.private.json"), serde_json::to_string_pretty(&json!({"visibility": "private", "publish": false, "draft": true, "standard668_vs_naga_ir_dx12_vs_vulkan": cross})).unwrap()).unwrap();
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_vendor = "apple")))]
 #[test]
 #[ignore = "requires D2R precise shader fixtures and Vulkan"]
 fn gpu_routes() {

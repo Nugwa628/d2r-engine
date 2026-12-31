@@ -22,8 +22,16 @@ fn require_fp() -> AxisResult<()> {
         need(value & 0x6000 == 0 && value & 0x1f80 == 0x1f80,
             "source SceneCtx needs round-nearest/masked-exception FP")
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    Err(RuntimeError("the verified SceneCtx arithmetic requires x86-64".into()))
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut fpcr = 0u64;
+        unsafe {
+            std::arch::asm!("mrs {v}, fpcr", v = out(reg) fpcr, options(nomem, nostack, preserves_flags));
+        }
+        need(fpcr & 0x00c0_0000 == 0, "source SceneCtx needs round-nearest/masked-exception FP")
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    Err(RuntimeError("the verified SceneCtx arithmetic requires x86-64 or aarch64".into()))
 }
 
 pub(super) fn write_axis(ins: &Ins, run: &mut Run, side: [f32; 3]) -> VmResult<()> {

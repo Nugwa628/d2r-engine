@@ -102,6 +102,8 @@ pub(crate) fn owned(owner: &PreciseOwner) -> PreciseOwner {
         }),
         #[cfg(all(feature = "iridia-adapter", windows))]
         PreciseOwner::Dx12(o) => PreciseOwner::Dx12(o.clone()),
+        #[cfg(target_vendor = "apple")]
+        PreciseOwner::Metal(o) => PreciseOwner::Metal(o.clone()),
     }
 }
 

@@ -48,6 +48,8 @@
 //! (`WindowInputs::endless`, `generation::model_import`) over the original files in
 //! `.local/extracted`; a window without stamps has no mask array
 //! (`terrain_cache` refuses it); everything listed as unresolved by the stage modules.
+#[cfg(test)]
+mod biome_tests;
 mod cache;
 mod compute;
 pub mod opening;
@@ -413,30 +415,11 @@ fn terrain_base_lazy_on() -> bool {
 pub struct LazyTerrainBase {
     inner: Arc<LazyTerrainBaseInner>,
 }
-struct LazyAttempt {
-    result: Mutex<Option<std::result::Result<Arc<terrain_cache::BasePacket>, String>>>,
-    done: std::sync::Condvar,
-}
-impl LazyAttempt {
-    fn new() -> Self {
-        Self { result: Mutex::new(None), done: std::sync::Condvar::new() }
-    }
-    fn finish(&self, outcome: std::result::Result<Arc<terrain_cache::BasePacket>, String>) {
-        let mut g = self.result.lock().unwrap_or_else(|p| p.into_inner());
-        *g = Some(outcome);
-        self.done.notify_all();
-    }
-    fn wait(&self) -> std::result::Result<Arc<terrain_cache::BasePacket>, String> {
-        let mut g = self.result.lock().unwrap_or_else(|p| p.into_inner());
-        while g.is_none() {
-            g = self.done.wait(g).unwrap_or_else(|p| p.into_inner());
-        }
-        g.as_ref().unwrap().clone()
-    }
-}
+type TerrainBaseSlot = std::sync::OnceLock<std::result::Result<Arc<terrain_cache::BasePacket>, String>>;
 struct LazyTerrainBaseState {
-    packet: Option<Arc<terrain_cache::BasePacket>>,
-    in_flight: Option<Arc<LazyAttempt>>,
+    packet: Arc<TerrainBaseSlot>,
+    /// Preserves a fallback `unique-base:` identity across `release_idle()` reloads so
+    /// re-produced windows keep identical packet names even without a stable source key.
     fallback_identity: Option<Arc<str>>,
 }
 struct LazyTerrainBaseInner {
@@ -448,7 +431,7 @@ impl LazyTerrainBase {
         Self {
             inner: Arc::new(LazyTerrainBaseInner {
                 repo: repo.to_path_buf(),
-                state: Mutex::new(LazyTerrainBaseState { packet: None, in_flight: None, fallback_identity: None }),
+                state: Mutex::new(LazyTerrainBaseState { packet: Arc::default(), fallback_identity: None }),
             }),
         }
     }
@@ -457,91 +440,43 @@ impl LazyTerrainBase {
     }
     pub fn insert_prewarmed(&self, base: Arc<terrain_cache::BasePacket>) {
         let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.packet.is_some() {
-            return;
+        let identity: Arc<str> = Arc::from(base.identity());
+        if state.packet.set(Ok(base)).is_ok() && identity.starts_with(terrain_cache::UNIQUE_BASE) && state.fallback_identity.is_none() {
+            state.fallback_identity = Some(identity);
         }
-        if base.identity().starts_with(terrain_cache::UNIQUE_BASE) && state.fallback_identity.is_none() {
-            state.fallback_identity = Some(Arc::from(base.identity()));
-        }
-        state.packet = Some(base);
     }
     fn get_with(&self, load: impl FnOnce() -> Result<(Arc<[u8]>, Arc<str>)>) -> Result<Arc<terrain_cache::BasePacket>> {
-        enum Action {
-            Hit(Arc<terrain_cache::BasePacket>),
-            Wait(Arc<LazyAttempt>),
-            Load(Arc<LazyAttempt>, Option<Arc<str>>),
-        }
-        let action = {
-            let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(base) = state.packet.as_ref() {
-                Action::Hit(base.clone())
-            } else if let Some(attempt) = state.in_flight.as_ref() {
-                Action::Wait(attempt.clone())
-            } else {
-                let attempt = Arc::new(LazyAttempt::new());
-                state.in_flight = Some(attempt.clone());
-                Action::Load(attempt, state.fallback_identity.clone())
-            }
-        };
-        let (attempt, fallback) = match action {
-            Action::Hit(base) => return Ok(base),
-            Action::Wait(attempt) => return attempt.wait().map_err(ProducerError::Failed),
-            Action::Load(attempt, fallback) => (attempt, fallback),
-        };
-        struct InFlightGuard<'a> {
-            inner: &'a LazyTerrainBaseInner,
-            attempt: &'a Arc<LazyAttempt>,
-            completed: bool,
-        }
-        impl Drop for InFlightGuard<'_> {
-            fn drop(&mut self) {
-                if !self.completed {
-                    {
-                        let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-                        if state.in_flight.as_ref().is_some_and(|a| Arc::ptr_eq(a, self.attempt)) {
-                            state.in_flight = None;
-                        }
-                    }
-                    self.attempt.finish(Err("terrain base load panicked".to_owned()));
-                }
-            }
-        }
-        let mut guard = InFlightGuard { inner: &self.inner, attempt: &attempt, completed: false };
-        let built = (|| {
+        // Never hold the state lock while waiting for another window or reading assets.
+        // A panic leaves the slot uninitialized. Returned errors live until idle release.
+        let slot = self.inner.state.lock().unwrap_or_else(|p| p.into_inner()).packet.clone();
+        let res = slot.get_or_init(|| {
             let (bytes, identity) = load().map_err(|e| e.to_string())?;
-            let resolved = if identity.is_empty() { fallback.unwrap_or(identity) } else { identity };
-            terrain_cache::BasePacket::parse_named(bytes, resolved).map(Arc::new).map_err(|e| e.to_string())
-        })();
-        let outcome = {
+            // A retiring load and its successor must pick the same unnamed identity,
+            // whichever finishes first. Parsing only checks the packet header and ranges.
             let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.in_flight.as_ref().is_some_and(|a| Arc::ptr_eq(a, &attempt)) {
-                state.in_flight = None;
+            let resolved = if identity.is_empty() { state.fallback_identity.clone().unwrap_or(identity) } else { identity };
+            let base = terrain_cache::BasePacket::parse_named(bytes, resolved).map_err(|e| e.to_string())?;
+            if base.identity().starts_with(terrain_cache::UNIQUE_BASE) && state.fallback_identity.is_none() {
+                state.fallback_identity = Some(Arc::from(base.identity()));
             }
-            match built {
-                Ok(base) => {
-                    let cached = state.packet.get_or_insert(base).clone();
-                    if cached.identity().starts_with(terrain_cache::UNIQUE_BASE) && state.fallback_identity.is_none() {
-                        state.fallback_identity = Some(Arc::from(cached.identity()));
-                    }
-                    Ok(cached)
-                }
-                Err(e) => Err(e),
-            }
-        };
-        attempt.finish(outcome.clone());
-        guard.completed = true;
-        outcome.map_err(ProducerError::Failed)
+            Ok(Arc::new(base))
+        });
+        res.clone().map_err(ProducerError::Failed)
     }
     pub(crate) fn release_idle(&self) -> usize {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .packet
-            .take()
-            .map_or(0, |b| b.byte_len())
+        // Detach a pending load as well. Existing callers can finish on the old slot,
+        // but the result cannot repopulate the cache after retirement.
+        let retired = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut state.packet)
+        };
+        retired.get().and_then(|r| r.as_ref().ok()).map_or(0, |b| b.byte_len())
     }
 }
+
+#[cfg(test)]
+#[path = "window_producer/terrain_base_tests.rs"]
+mod terrain_base_tests;
 
 /// Immutable inputs shared by every window (load once, share via `Arc`).
 #[derive(Clone)]
@@ -997,6 +932,9 @@ pub struct StagedWindow {
     pub packet: RingPacket,
     /// mixed: the window's other biomes ([`MixedPart`]); empty for a one-biome window.
     pub mixed: Vec<MixedPart>,
+    /// Runtime catalogue provenance for the exact mixed composite. Single-biome
+    /// windows have no extra metadata. These are logical indices, before rotation.
+    pub grass_biomes: Option<serde_json::Value>,
     /// The window's own grass template and bank IBL ([`WindowInputs`] of its biome); `None` keeps the
     /// neighbourhood's inputs (act1_outdoors windows, room-less windows, switches off).
     pub inputs: Option<Arc<WindowInputs>>,
@@ -1960,7 +1898,12 @@ impl WindowEngine {
         }).collect::<Result<Vec<_>>>()?;
         super::floor_dump::dump([key.x, key.z], &packet, floor_unresolved); // grassref hook: CB7 floor words probe, off unless D2R_FLOOR_DUMP
         timing.packet = t.elapsed();
-        Ok(Some(StagedWindow { key, piece, neighbourhood: hood, packet, mixed, inputs, stamp_block: block, floor_unresolved, timing }))
+        // Keep the ownership chosen by this composite alongside the generated
+        // row. Re-querying the active plan at bind can see a different overlay.
+        let grass_biomes = crate::grass::biomes::WindowBiomes::provenance(
+            primary_stem, mixed.iter().map(|m| (m.stem.as_ref(), m.tiles.as_slice())),
+        );
+        Ok(Some(StagedWindow { key, piece, neighbourhood: hood, packet, mixed, grass_biomes, inputs, stamp_block: block, floor_unresolved, timing }))
     }
 
     /// All stages for window `key`. Deterministic per key.
@@ -1976,7 +1919,7 @@ impl WindowEngine {
     fn produce_with<P: BuildPacket + Send>(&self, key: WindowKey) -> Result<WindowOutcome<P>> {
         let started = Instant::now();
         let Some(staged) = self.stage(key)? else { return Ok(WindowOutcome::Outside(key)) };
-        let StagedWindow { piece, neighbourhood: hood, packet, mixed, inputs, floor_unresolved, mut timing, .. } = staged;
+        let StagedWindow { piece, neighbourhood: hood, packet, mixed, grass_biomes, inputs, floor_unresolved, mut timing, .. } = staged;
         let window_inputs = inputs.unwrap_or_else(|| hood.window_inputs.clone());
         if d2r_assets::stop::requested() {
             return Err(fail(d2r_assets::stop::STOPPED)); // start: the viewer is leaving (stop file)
@@ -2220,6 +2163,9 @@ impl WindowEngine {
         // "fadeTarget" / "ghostShadows" on the bank draws of a fading
         // entity (FadeTargetComponent), from this window's scene. Runtime provenance only.
         let mut provenance = provenance;
+        if let Some(owners) = grass_biomes {
+            provenance["grassBiomes"] = owners;
+        }
         if let Some(draws) = provenance["bankDraws"].as_array_mut() {
             for (row, d) in draws.iter_mut().zip(&data.bank_stats.receipts) {
                 if let Some((target, ghost, wall_transparency)) = scene.fade_target(&d.entity, &d.world) {
@@ -2549,33 +2495,9 @@ mod coincident_tests {
 
         let retryable = super::LazyTerrainBase::new(std::path::Path::new("."));
         assert!(retryable.get_with(|| Err(super::fail("transient failure"))).is_err());
+        retryable.release_idle();
         let recovered = retryable.get_with(|| Ok((minimal_base(), Arc::from("src-retry")))).unwrap();
         assert_eq!(recovered.identity(), "src-retry");
-
-        let panicking = super::LazyTerrainBase::new(std::path::Path::new("."));
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (panic_tx, panic_rx) = std::sync::mpsc::channel();
-        std::thread::scope(|s| {
-            let p1 = panicking.clone();
-            let leader = s.spawn(move || {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _ = p1.get_with(|| {
-                        let _ = entered_tx.send(());
-                        let _ = panic_rx.recv();
-                        panic!("simulated load panic");
-                    });
-                }))
-            });
-            entered_rx.recv().unwrap();
-            let p2 = panicking.clone();
-            let waiter = s.spawn(move || p2.get_with(|| Ok((minimal_base(), Arc::from("waiter-must-not-run")))));
-            std::thread::sleep(std::time::Duration::from_millis(15));
-            let _ = panic_tx.send(());
-            assert!(leader.join().unwrap().is_err());
-            assert!(waiter.join().unwrap().is_err(), "waiter must unblock with Err when leader panics");
-        });
-        let after_panic = panicking.get_with(|| Ok((minimal_base(), Arc::from("src-after-panic")))).unwrap();
-        assert_eq!(after_panic.identity(), "src-after-panic");
     }
 }
 

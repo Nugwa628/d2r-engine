@@ -459,6 +459,7 @@ pub fn typed_null_zero_descriptor() -> wgpu::TextureDescriptor<'static> {
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba32Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     }
 }

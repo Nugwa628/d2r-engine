@@ -97,7 +97,7 @@ mod imp {
             ..Default::default()
         };
         let mut text = String::new();
-        hlsl::Writer::new(&mut text, &options, &hlsl::PipelineOptions { entry_point: None })
+        hlsl::Writer::new(&mut text, &options, &hlsl::PipelineOptions { entry_point: None, multisampled: false })
             .write(&module, &info, None)
             .map_err(|e| format!("naga hlsl: {e:?}"))?;
         std::fs::write(out.join("terrain-cache-cs-908.host.hlsl"), text.as_bytes())?;

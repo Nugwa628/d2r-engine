@@ -45,6 +45,16 @@ pub fn memory_hints_from(env: Option<&str>) -> wgpu::MemoryHints {
 /// unavailable on a device without it (moved from the viewer's `open_device`).
 pub const GHOSTLY_BLEND: wgpu::Features = wgpu::Features::FLOAT32_BLENDABLE;
 
+/// Windows and Linux world hosts require a discrete GPU. Apple Silicon reports its unified-memory
+/// GPUs as [`wgpu::DeviceType::IntegratedGpu`], so macOS accepts that type as well.
+pub fn world_gpu_accepted(device_type: wgpu::DeviceType) -> bool {
+    match device_type {
+        wgpu::DeviceType::DiscreteGpu => true,
+        wgpu::DeviceType::IntegratedGpu => cfg!(target_os = "macos"),
+        _ => false,
+    }
+}
+
 #[cfg(all(feature = "map-scene", feature = "map-shadow", feature = "map-reflections", feature = "map-display"))]
 pub use open::*;
 
@@ -84,7 +94,8 @@ mod open {
     }
 
     /// The host's device recipe: `backend` "vulkan" opens Vulkan through `vulkan_owner` (device label
-    /// `vulkan_label`); any other value opens the pinned-SDK DX12 precise owner (`warp`: WARP dry run).
+    /// `vulkan_label`); "metal" opens the Apple Metal owner; any other value opens the pinned-SDK DX12
+    /// precise owner (`warp`: WARP dry run).
     pub fn open_world_device(
         backend: &str,
         warp: bool,
@@ -93,22 +104,52 @@ mod open {
     ) -> Result<WorldDevice, String> {
         let features = required_features();
         let limits = limits();
-        let (instance, adapter, owner) = if backend == "vulkan" {
+        let (instance, adapter, owner) = if backend == "metal" {
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                let _ = (warp, vulkan_label, vulkan_owner);
+                return Err(format!("unsupported world backend {backend:?}, expected dx12 or vulkan"));
+            }
+            #[cfg(target_vendor = "apple")]
+            {
+                let _ = (warp, vulkan_label, vulkan_owner);
+                let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+                desc.backends = wgpu::Backends::METAL;
+                let instance = wgpu::Instance::new(desc);
+                let adapter = t::pollster_block(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None, apply_limit_buckets: false })).map_err(|e| e.to_string())?;
+                let o = ps::MetalPreciseOwner::open(&adapter, wgpu::DeviceDescriptor { label: Some("world Metal owner"), required_features: features | (adapter.features() & GHOSTLY_BLEND), required_limits: limits, memory_hints: memory_hints(), ..Default::default() }, ps::PreciseMode::NagaIr).map_err(|e| e.to_string())?;
+                (instance, adapter, ps::PreciseOwner::Metal(o))
+            }
+        } else if backend == "vulkan" {
             ps::VulkanPreciseOwner::require_support().map_err(|e| e.to_string())?;
             let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
             desc.backends = wgpu::Backends::VULKAN;
             let instance = wgpu::Instance::new(desc);
             let adapter = t::pollster_block(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None, apply_limit_buckets: false })).map_err(|e| e.to_string())?;
             let o = vulkan_owner(&adapter, wgpu::DeviceDescriptor { label: Some(vulkan_label), required_features: features | (adapter.features() & GHOSTLY_BLEND), required_limits: limits, memory_hints: memory_hints(), ..Default::default() })?;
-            (instance, adapter, ps::PreciseOwner::Vulkan(o))
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                (instance, adapter, ps::PreciseOwner::Vulkan(o))
+            }
+            #[cfg(target_vendor = "apple")]
+            {
+                let _ = (instance, adapter, o);
+                return Err("Vulkan world backend is unavailable on Apple targets".into());
+            }
         } else {
             #[cfg(not(windows))]
             {
                 let _ = warp;
-                return Err(format!("unsupported world backend {backend:?}, expected vulkan"));
+                return Err(format!("unsupported world backend {backend:?}, expected metal or vulkan"));
             }
             #[cfg(windows)]
             {
+                // The DX12 backend supports in-pass timestamps. Keep the ordinary
+                // device request unchanged unless a Standard breakdown is requested.
+                let features = if std::env::var("D2R_STANDARD_TIMINGS").as_deref() == Ok("1")
+                    && std::env::var_os("D2R_FRAME_TRACE").is_some() {
+                    features | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
+                } else { features };
                 let o = ps::dx12::Dx12PreciseOwner::open_with_memory(features | GHOSTLY_BLEND, limits, crate::timeline::instance_flags(), warp, /* bundles HOOK cut 5 */ ps::PreciseMode::NagaIr, memory_hints()).map_err(|e| e.to_string())?;
                 (o.instance.clone(), o.adapter.clone(), ps::PreciseOwner::Dx12(o))
             }
@@ -140,5 +181,17 @@ mod tests {
         assert_eq!(block(memory_hints_from(Some("junk"))), Some((16 << 20, 16 << 20)));
         assert_eq!(block(memory_hints_from(Some("64"))), Some((64 << 20, 64 << 20)));
         assert!(matches!(memory_hints_from(Some("0")), wgpu::MemoryHints::Performance));
+    }
+
+    #[test]
+    fn world_gpu_accepts_discrete_everywhere_and_integrated_on_macos() {
+        assert!(world_gpu_accepted(wgpu::DeviceType::DiscreteGpu));
+        assert_eq!(
+            world_gpu_accepted(wgpu::DeviceType::IntegratedGpu),
+            cfg!(target_os = "macos")
+        );
+        assert!(!world_gpu_accepted(wgpu::DeviceType::Cpu));
+        assert!(!world_gpu_accepted(wgpu::DeviceType::VirtualGpu));
+        assert!(!world_gpu_accepted(wgpu::DeviceType::Other));
     }
 }

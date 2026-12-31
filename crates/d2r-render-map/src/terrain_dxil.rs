@@ -166,7 +166,7 @@ pub fn terrain_hlsl(wgsl: &str, entry: &str, format: RingFormat, shader_model: h
     let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).map_err(|e| format!("validation: {e:?}"))?;
     let (module, info) = naga::back::pipeline_constants::process_overrides(&module, &info, Some((naga::ShaderStage::Compute, entry)), &Default::default()).map_err(|e| format!("overrides: {e:?}"))?;
     let options = hal_hlsl_options(&layout_entries(format), shader_model, limits)?;
-    let pipeline = hlsl::PipelineOptions { entry_point: Some((naga::ShaderStage::Compute, entry.to_string())) };
+    let pipeline = hlsl::PipelineOptions { entry_point: Some((naga::ShaderStage::Compute, entry.to_string())), multisampled: false };
     let mut text = String::new();
     let mut writer = hlsl::Writer::new(&mut text, &options, &pipeline);
     writer.set_experimental_arithmetic_control_inline_isolated(options.experimental_arithmetic_control_out_results);

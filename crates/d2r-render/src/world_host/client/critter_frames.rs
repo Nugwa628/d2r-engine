@@ -249,3 +249,4 @@ fn critter_take_off_frames() {
 
 include!("loot_pillar_frames.rs");
 include!("crystal_sword_frames.rs");
+include!("lantern_frames.rs");

@@ -509,6 +509,10 @@ mod cold_tint_tests {
     fn gpu() -> (wgpu::Device, wgpu::Queue) {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::VULKAN };
+        #[cfg(windows)]
+        {
+            desc.backend_options.dx12 = crate::precise_stage::dx12::compiler_options();
+        }
         let adapter = crate::map_terrain::pollster_block(wgpu::Instance::new(desc).request_adapter(&Default::default())).unwrap();
         crate::map_terrain::pollster_block(adapter.request_device(&wgpu::DeviceDescriptor {
             required_features: adapter.features() - wgpu::Features::all_experimental_mask(),
@@ -527,6 +531,7 @@ mod cold_tint_tests {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         }).create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(if layers == 6 { wgpu::TextureViewDimension::Cube } else { wgpu::TextureViewDimension::D2 }),

@@ -132,6 +132,19 @@ fn receiver_shadows(kit: &BinderKit) -> Option<crate::map_standard::StandardShad
     kit.receiver.as_ref().map(|r| r.shadows())
 }
 
+/// Resolve the same placement rules for packet, prebound and asset-backed draws.
+fn bind_standard_window(
+    kit: &BinderKit,
+    input: Arc<StandardBindInput>,
+    bounds: Option<&[[[f32; 3]; 2]]>,
+) -> crate::Result<StandardWindow> {
+    let rules = kit.casters.gate.rules(&input.window.key)?;
+    let pipeline = kit.receiver.as_ref().map_or(kit.standard.as_ref(), |r| r.pipeline.as_ref());
+    StandardWindow::bind_own_with_placements(
+        &kit.device, &kit.queue, pipeline, input, receiver_shadows(kit), bounds, &rules,
+    )
+}
+
 /// Standard props + shadow casters (+ AlphaThreshold) from a prepared Standard input.
 fn bind_standard_input(
     kit: &BinderKit,
@@ -142,11 +155,7 @@ fn bind_standard_input(
     alpha_input: Option<Arc<AlphaThresholdBindInput>>,
     bounds: &Arc<Vec<[[f32; 3]; 2]>>,
 ) -> crate::Result<(StandardWindow, CasterWindow)> {
-    let mw = match &kit.receiver {
-        // The prop shadow receiver pipeline with the directional shadow array.
-        Some(r) => StandardWindow::bind_own_shadows_with_bounds(&kit.device, &kit.queue, &r.pipeline, standard.clone(), Some(r.shadows()), Some(bounds.as_slice()))?,
-        None => StandardWindow::bind_own_input_with_bounds(&kit.device, &kit.queue, &kit.standard, standard.clone(), Some(bounds.as_slice()))?,
-    };
+    let mw = bind_standard_window(kit, standard.clone(), Some(bounds.as_slice()))?;
     let casters_input = Arc::new(CasterBindInput::from_standard(&standard));
     let cw = CasterWindow::bind_input(&kit.device, &kit.queue, &kit.casters, casters_input, mw.facts(), bounds)?;
     if let (Some(p), Some(input)) = (alpha, alpha_input) {
@@ -202,14 +211,8 @@ impl Binder {
                         BindJob::Standard { key, window, source, uploaded, facts, bounds } => {
                             let result = (|| -> crate::Result<(StandardWindow, CasterWindow)> {
                                 let bounds = bounds.filter(|b| b.len() == facts.models.len());
-                                let mw = match &kit.receiver {
-                                    // The prop shadow receiver pipeline with the directional shadow array.
-                                    Some(r) => {
-                                        let input = Arc::new(StandardBindInput::from_packet(&uploaded, &window, &source, facts)?);
-                                        StandardWindow::bind_own_shadows_with_bounds(&kit.device, &kit.queue, &r.pipeline, input, Some(r.shadows()), bounds.as_deref().map(|b| b.as_slice()))?
-                                    }
-                                    None => StandardWindow::bind_own_with_bounds(&kit.device, &kit.queue, &kit.standard, &uploaded, &window, &source, facts, bounds.as_deref().map(|b| b.as_slice()))?,
-                                };
+                                let input = Arc::new(StandardBindInput::from_packet(&uploaded, &window, &source, facts)?);
+                                let mw = bind_standard_window(&kit, input, bounds.as_deref().map(|b| b.as_slice()))?;
                                 let cw = match &bounds {
                                     Some(b) => CasterWindow::bind_with_bounds(&kit.device, &kit.queue, &kit.casters, &uploaded, &window, &source, mw.facts(), b)?,
                                     None => CasterWindow::bind(&kit.device, &kit.queue, &kit.casters, &uploaded, &window, &source, mw.facts())?,

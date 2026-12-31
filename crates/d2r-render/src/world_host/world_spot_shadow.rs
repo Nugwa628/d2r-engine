@@ -186,6 +186,7 @@ impl WorldSpotShadows {
         let backend = match dev.owner.backend() {
             wgpu::Backend::Dx12 => "dx12",
             wgpu::Backend::Vulkan => "vulkan",
+            wgpu::Backend::Metal => "metal",
             b => return Err(format!("no original spot caster program for {b:?}")),
         };
         let programs = sh::CasterPrograms::prepare_spot(root, backend).map_err(err)?;

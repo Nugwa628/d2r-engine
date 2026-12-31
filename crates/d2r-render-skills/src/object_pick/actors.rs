@@ -383,6 +383,9 @@ impl ServerObjects {
         {
             return Vec::new();
         }
+        // A partial rebind already changes the binding and placements. If
+        // presets revert while a kind is pending, the old key is no longer valid.
+        self.last_rebind = None;
         self.finish_kinds(None);
         let server: Vec<ServerObject> = self.supplied.iter().map(|(&key, s)| ServerObject { key, record: s.record, hd: s.ground_hd }).collect();
         for object in &server {
@@ -402,6 +405,8 @@ impl ServerObjects {
                 continue;
             }
             if self.waits_for_kind(&s.definition) {
+                // A definition or position can change while its key stays the same.
+                self.placed.remove(&key);
                 waiting = true;
                 continue;
             }
@@ -1514,6 +1519,30 @@ mod tests {
         assert!(set.rebind(Some(&presets), &mut src).is_empty());
         assert!(set.binding().bound.is_empty());
     }
+    #[test]
+    fn returning_to_a_preset_while_a_kind_is_pending_restores_its_binding() {
+        let (gate, open) = std::sync::mpsc::channel::<()>();
+        let open = std::sync::Mutex::new(open);
+        let mut set = ServerObjects::new(4);
+        set.worker_source = Some(std::sync::Arc::new(move || {
+            let _ = open.lock().unwrap().recv();
+            Some(Box::new(Empty(0)))
+        }));
+        let presets = [PresetObject { index: 4, record: 267, hd: [200, 400] }];
+        set.set_may_wait(true);
+        set.supply(9, Some((267, "data/hd/objects/chests/bank.json", [200., 400.])));
+        let mut src = Empty(0);
+        assert!(set.rebind(Some(&presets), &mut src).is_empty());
+        assert_eq!(set.binding().bound, [(9, 4)]);
+        assert!(set.rebind(None, &mut src).is_empty());
+        assert_eq!(set.jobs.len(), 1);
+        assert!(set.binding().bound.is_empty());
+        assert!(set.rebind(Some(&presets), &mut src).is_empty());
+        assert_eq!(set.binding().bound, [(9, 4)]);
+        drop(gate);
+        set.finish_kinds(Some("data/hd/objects/chests/bank.json"));
+    }
+
     /// Under a loading screen an object's kind is settled in the frame that asks; in play it waits for the worker.
     #[test]
     fn a_new_kind_waits_for_its_worker_only_in_play() {

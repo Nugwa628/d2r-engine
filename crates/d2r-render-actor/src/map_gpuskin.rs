@@ -327,12 +327,12 @@ fn cached_alpha_threshold(life: u64, variant: crate::standard_translate::Standar
 
 #[cfg(all(feature = "map-shadow", feature = "iridia-adapter"))]
 fn alpha_threshold_pipeline(
+    life: u64,
     device: &wgpu::Device,
     standard: &StandardPipeline,
     pipe: &SkinPipeline,
 ) -> Result<(Arc<StandardPipeline>, Arc<wgpu::RenderPipeline>)> {
     static BUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let life = LIFE.load(std::sync::atomic::Ordering::SeqCst);
     let variant = standard.variant();
     if let Some(hit) = cached_alpha_threshold(life, variant) {
         return Ok(hit);
@@ -351,8 +351,9 @@ fn alpha_threshold_pipeline(
         (&pipe.vs_module, &pipe.vs_entry),
         "actor key 4 alpha-threshold (original vs_models_v-4 + ps_models_p ALPHA_THRESHOLD=1)",
     )?);
+    let mut slot = ALPHA_THRESHOLD_PIPELINE.lock().unwrap_or_else(|p| p.into_inner());
     if LIFE.load(std::sync::atomic::Ordering::SeqCst) == life {
-        *ALPHA_THRESHOLD_PIPELINE.lock().unwrap_or_else(|p| p.into_inner()) =
+        *slot =
             Some((life, variant, Arc::clone(&at_std), Arc::clone(&at_pipe)));
     }
     Ok((at_std, at_pipe))
@@ -370,8 +371,13 @@ pub fn start_alpha_ahead(device: &wgpu::Device, standard: &StandardPipeline) {
     let Some(Ok(pipe)) = made() else { return };
     STARTED.store(life, std::sync::atomic::Ordering::Relaxed);
     let (device, standard) = (device.clone(), standard.clone());
-    let spawned = std::thread::Builder::new().name("gpuskin alpha ahead".into()).spawn(move || {
-        if let Err(e) = alpha_threshold_pipeline(&device, &standard, &pipe) {
+    // A worker belongs to the device life that supplied its layouts. Never
+    // relabel them with a later generation if the worker starts during close.
+    let spawned = crate::host_jobs::Builder::new().name("gpuskin alpha ahead".into()).spawn(move || {
+        if crate::host_jobs::closing() || LIFE.load(std::sync::atomic::Ordering::SeqCst) != life {
+            return;
+        }
+        if let Err(e) = alpha_threshold_pipeline(life, &device, &standard, &pipe) {
             println!("906 GPUSKIN alpha-threshold pipeline not made ahead ({e})");
         }
     });
@@ -727,7 +733,7 @@ pub fn bind_unit_with_pipeline(
         .iter()
         .any(|m| m.groups.iter().any(|g| g.threshold.as_ref().is_some_and(|t| t.alpha_threshold == 1)))
     {
-        match alpha_threshold_pipeline(device, pipeline, &pipe) {
+        match alpha_threshold_pipeline(LIFE.load(std::sync::atomic::Ordering::SeqCst), device, pipeline, &pipe) {
             Ok(pair) => Some(pair),
             Err(e) => {
                 eprintln!("gpuskin primary alpha-threshold fallback for {}: {e}", set.entity);

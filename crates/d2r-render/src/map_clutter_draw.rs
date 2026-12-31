@@ -30,6 +30,11 @@ use d2r_shader_iridia::resource_contract::{CallerContract, RegisterClass, Resour
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod blend;
+mod combined;
+pub use combined::CombinedClutter;
+use combined::DrawRange;
+
 fn bad(s: impl ToString) -> Error {
     Error::Invalid(format!("map clutter draw: {}", s.to_string()))
 }
@@ -361,6 +366,7 @@ fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, bytes
         dimension: wgpu::TextureDimension::D2,
         format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     });
     let mut total = 0u64;
@@ -763,7 +769,7 @@ impl ClutterDraw {
     /// The window's bind groups over its records and the region Foliage window's draw-0
     /// resources. Bindings the Foliage draw lacks bind the shared zero resource of the declared
     /// type (textures), the host sampler of the register, or a zero root (CBs).
-    fn bind(&self, device: &wgpu::Device, records: &wgpu::Buffer, src: &[DrawResource], zero: &g::ZeroResources, samplers: &g::HostSamplers, zero_root: &wgpu::Buffer, weighted: bool, tb: Option<&TBlendWindow>) -> Result<ClutterBinding> {
+    fn bind(&self, device: &wgpu::Device, records: &wgpu::Buffer, src: &[DrawResource], zero: &g::ZeroResources, samplers: &g::HostSamplers, zero_root: &wgpu::Buffer, weighted: bool, tb: Option<&TBlendWindow>, range: Option<DrawRange>) -> Result<ClutterBinding> {
         // By (stage, class, register): the region Foliage pair numbers its bindings differently
         // (GPU hold P5: a comparison sampler binding received a non-comparison sampler).
         let find = |stage: u32, class: RegisterClass, register: u32| src.iter().find(|(s, c, r, _)| *s == stage && *c == class && *r == register).map(|(_, _, _, res)| res);
@@ -794,7 +800,7 @@ impl ClutterDraw {
                         for r in contract.resources.iter().filter(|r| r.group == gi && !matches!(r.resource, K::UnreadDeclaration { .. })) {
                             let tbw = tb.filter(|_| tblend && stage == 1);
                             let res = match (&r.resource, r.class) {
-                                (K::ConstantBuffer { .. }, _) if r.register == 10 && tbw.is_some() => tbw.unwrap().cb10.as_entire_binding(),
+                                (K::ConstantBuffer { .. }, _) if weighted && r.register == 10 && tbw.is_some() => tbw.unwrap().cb10.as_entire_binding(),
                                 (K::Texture { .. }, RegisterClass::ShaderResource) if r.register == 35 && tbw.is_some() => wgpu::BindingResource::TextureView(&tbw.unwrap().t35),
                                 (K::Texture { .. }, RegisterClass::ShaderResource) if r.register == 41 && tbw.is_some() => wgpu::BindingResource::TextureView(&tbw.unwrap().t41),
                                 (K::Sampler { comparison: false }, _) if tblend && stage == 1 && r.register == 3 => wgpu::BindingResource::Sampler(&point),
@@ -805,7 +811,10 @@ impl ClutterDraw {
                                     Some(b) => b.resource(),
                                     None => zero_root.as_entire_binding(),
                                 },
-                                (K::StructuredBuffer { .. }, _) if stage == 0 && r.register == 4 => records.as_entire_binding(),
+                                (K::StructuredBuffer { .. }, _) if stage == 0 && r.register == 4 => match range {
+                                    Some(view) => view.binding(records),
+                                    None => records.as_entire_binding(),
+                                },
                                 (K::Texture { .. }, RegisterClass::ShaderResource) if stage == 1 && r.register == 39 && shadow.is_some() => {
                                     trace.lock().unwrap().insert("t39=probe shadow array".into());
                                     wgpu::BindingResource::TextureView(&shadow.unwrap().array)
@@ -895,7 +904,7 @@ impl ClutterDraw {
         if !probe.is_empty() {
             eprintln!("CLUTPROBE bind (weighted {weighted}, probe {probe:?}): {:?}", trace.lock().unwrap());
         }
-        Ok(ClutterBinding { groups, extra_groups, source: src.first().map(|(_, _, _, r)| r.clone()), tblend: tb.is_some() })
+        Ok(ClutterBinding { groups, extra_groups, source: src.first().map(|(_, _, _, r)| r.clone()), tblend: tb.is_some(), first_draw: range.map_or(0, |r| r.first_draw) })
     }
 
     /// Records the window's draws into the open OIT pass (indirect, instance count from the
@@ -915,7 +924,7 @@ impl ClutterDraw {
             }
             pass.set_vertex_buffer(0, p.vertices.slice(..));
             pass.set_index_buffer(p.indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed_indirect(args, n as u64 * crate::map_clutter::ARGS_BYTES);
+            pass.draw_indexed_indirect(args, (b.first_draw + n) as u64 * crate::map_clutter::ARGS_BYTES);
             drawn += 1;
         }
         drawn
@@ -942,7 +951,7 @@ impl ClutterDraw {
                 }
                 pass.set_vertex_buffer(0, p.vertices.slice(..));
                 pass.set_index_buffer(p.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed_indirect(args, n as u64 * crate::map_clutter::ARGS_BYTES);
+                pass.draw_indexed_indirect(args, (b.first_draw + n) as u64 * crate::map_clutter::ARGS_BYTES);
                 drawn += 1;
             }
         }
@@ -1432,6 +1441,7 @@ pub fn sampler_choice(comparison: bool, register: u32, stage: u32, foliage: Opti
 /// One window's Clutter bind groups (per draw, per group) and the Foliage draw-0 resource it was
 /// built from (rebuilt when the window's Foliage binding changes).
 pub struct ClutterBinding {
+    first_draw: usize,
     groups: Vec<Option<Vec<wgpu::BindGroup>>>,
     /// Per extra pass, per draw (None: the pass has no pipeline for the draw's kind).
     extra_groups: [Vec<Option<Vec<wgpu::BindGroup>>>; EXTRA_PASSES],
@@ -1816,6 +1826,10 @@ impl ClutterDomain {
         if self.draw.draws() == 0 {
             return Ok(None);
         }
+        self.bind_layout(device, grass, w, records(&self.table), &self.draw.arg_rows())
+    }
+
+    fn bind_layout(&self, device: &wgpu::Device, grass: &crate::map_grass_placement::PlacementPipeline, w: &crate::map_grass_placement::WindowPlacement, elements: u64, rows: &[ct::frame::ArgRow]) -> Result<Option<ClutterWindowState>> {
         let tblend = match (self.tblend_rows, w.input_view(grass, 35), w.input_view(grass, 41)) {
             (Some(_), Some(t35), Some(t41)) => {
                 let buffer = |label, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: u64::from(tr::ROOT_BYTES), usage, mapped_at_creation: false });
@@ -1831,7 +1845,7 @@ impl ClutterDomain {
             }
             _ => None,
         };
-        let state = self.placement.bind(device, grass, w, records(&self.table), &self.draw.arg_rows())?.map(|place| ClutterWindowState { place, binding: Default::default(), terrain: Default::default(), tblend });
+        let state = self.placement.bind(device, grass, w, elements, rows)?.map(|place| ClutterWindowState { place, draw: Default::default(), tblend });
         let n = if state.is_some() { &self.probe.bound } else { &self.probe.unbound };
         if n.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
             println!("clutter window {}", if state.is_some() { "bound" } else { "NOT bound (grass t36/t41 inputs not bound yet; no retry)" });
@@ -1848,8 +1862,14 @@ impl ClutterDomain {
         if cb10.len() < 48 * 16 {
             return;
         }
-        let mut o = vec![0u8; tr::ROOT_BYTES as usize];
+        Self::write_overlay(queue, tb, cb10, d, None, [(0, rows)], &mut vec![0; tr::ROOT_BYTES as usize]);
+    }
+
+    fn write_overlay(queue: &wgpu::Queue, tb: &TBlendWindow, cb10: &[u8], d: Option<[f32; 2]>, cells: Option<&[u8; 96]>, biomes: impl IntoIterator<Item = (u8, [[f32; 4]; 4])>, o: &mut [u8]) {
         o[3 * 16..13 * 16].copy_from_slice(&cb10[3 * 16..13 * 16]);
+        if let Some(cells) = cells {
+            o[7 * 16..13 * 16].copy_from_slice(cells);
+        }
         o[47 * 16..48 * 16].copy_from_slice(&cb10[47 * 16..48 * 16]);
         if let Some([dx, dz]) = d {
             for (row, delta) in [(3usize, [dx, dz]), (47, [dx, dz])] {
@@ -1868,21 +1888,10 @@ impl ClutterDomain {
             }
         }
         o[52 * 16 + 12..52 * 16 + 16].copy_from_slice(&1u32.to_le_bytes());
-        let mut rows = rows;
-        if let Some(r) = diag_rows() {
-            for row in rows.iter_mut().skip(1) {
-                *row = r;
-            }
-        }
-        for (m, row) in rows.iter().enumerate() {
-            for (c, v) in row.iter().enumerate() {
-                let at = (69 + m) * 16 + c * 4;
-                o[at..at + 4].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        queue.write_buffer(&tb.overlay, 0, &o);
+        combined::write_blend_rows(o, biomes, diag_rows());
+        queue.write_buffer(&tb.overlay, 0, o);
         if !tb.rows_set.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            let words: Vec<u32> = cb10[7 * 16..13 * 16].chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            let words: Vec<u32> = o[7 * 16..13 * 16].chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
             let mut slots = std::collections::BTreeMap::<u32, u32>::new();
             for cell in 0..324u32 {
                 let word = words[(cell >> 6) as usize * 4 + ((cell >> 4) & 3) as usize];
@@ -1895,36 +1904,37 @@ impl ClutterDomain {
     /// The window's placement dispatch (right after its grass placement: same CBs, same t41).
     pub fn record_place(&self, encoder: &mut wgpu::CommandEncoder, w: &ClutterWindowState) {
         self.placement.record(encoder, &w.place);
-        // g8: this frame's Clutter PS CB10 = Foliage draw 0's CB10 + the terrain-blend rows.
+        // Refresh the previously selected donor. A mixed frame can also select
+        // a new donor after placement and before the first foliage pass.
         if let Some(tb) = &w.tblend {
-            use std::sync::atomic::Ordering::Relaxed;
-            let source = tb.source.lock().ok().and_then(|s| s.clone());
-            match source {
-                Some((buffer, offset, size)) if tb.rows_set.load(Relaxed) && buffer.usage().contains(wgpu::BufferUsages::COPY_SRC) => {
-                    encoder.copy_buffer_to_buffer(&buffer, offset, &tb.cb10, 0, size.min(tb.cb10.size()));
-                    for (at, n) in TBLEND_RANGES {
-                        encoder.copy_buffer_to_buffer(&tb.overlay, at, &tb.cb10, at, n);
-                    }
-                    if !tb.primed.swap(true, Relaxed) {
-                        println!("clutter tblend primed (Foliage draw-0 CB10 {size} B + rows 3, 7..12, 47, 52.w, 69..84)");
-                    }
-                }
-                Some((buffer, ..)) if !buffer.usage().contains(wgpu::BufferUsages::COPY_SRC) => {
-                    static NOTE: std::sync::Once = std::sync::Once::new();
-                    NOTE.call_once(|| println!("clutter tblend WITHHELD: Foliage draw-0 CB10 buffer has no COPY_SRC"));
-                }
-                _ => {}
-            }
+            tb.refresh(encoder);
         }
         self.probe.place(encoder, &w.place);
         crate::clutter_rec_dump::place(encoder, &w.place);
     }
     /// The window's draws into the open Foliage OIT pass.
     pub fn record_draw(&self, device: &wgpu::Device, pass: &mut wgpu::RenderPass<'_>, w: &ClutterWindowState, foliage: &g::FoliageWindowGpu, zero: &g::ZeroResources, samplers: &g::HostSamplers) -> Result<usize> {
-        let mut slot = w.binding.lock().map_err(|_| bad("binding poisoned"))?;
-        let tb = w.tblend_bind(foliage);
+        self.record_foliage(device, pass, w, &w.draw, foliage, zero, samplers, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_foliage(&self, device: &wgpu::Device, pass: &mut wgpu::RenderPass<'_>, w: &ClutterWindowState, draw: &WindowDraw, foliage: &g::FoliageWindowGpu, zero: &g::ZeroResources, samplers: &g::HostSamplers, which: Option<usize>) -> Result<usize> {
+        let mut slot = draw.binding.lock().map_err(|_| bad("binding poisoned"))?;
+        let tb = w.tblend.as_ref().and_then(|tb| {
+            let ready = tb.select(blend::donor(foliage));
+            #[cfg(test)]
+            if draw.range.is_some() {
+                tb.check_live_donor(ready);
+            }
+            ready.then_some(tb)
+        });
         if !slot.as_ref().is_some_and(|b| b.built_from(foliage) && b.tblend == tb.is_some()) {
-            *slot = Some(self.draw.bind(device, &w.place.records, &foliage.draw0_resources, zero, samplers, &self.zero_root, true, tb)?);
+            *slot = Some(self.draw.bind(device, &w.place.records, &foliage.draw0_resources, zero, samplers, &self.zero_root, true, tb, draw.range)?);
+        }
+        if let Some(which) = which {
+            let draws = self.draw.record_extra(pass, slot.as_ref().unwrap(), &w.place.args, which);
+            self.probe.extra(draws);
+            return Ok(draws);
         }
         let n = self.draw.record(pass, slot.as_ref().unwrap(), &w.place.args);
         let calls = self.probe.draw_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1940,19 +1950,17 @@ impl ClutterDomain {
     /// The window's draws of one extra original pass (`PREPASS` / `OPAQUE`)
     /// into an open pass over the HDR + normal targets and the scene depth (after its placement this frame).
     pub fn record_extra(&self, device: &wgpu::Device, pass: &mut wgpu::RenderPass<'_>, w: &ClutterWindowState, foliage: &g::FoliageWindowGpu, zero: &g::ZeroResources, samplers: &g::HostSamplers, which: usize) -> Result<usize> {
-        let mut slot = w.binding.lock().map_err(|_| bad("binding poisoned"))?;
-        let tb = w.tblend_bind(foliage);
-        if !slot.as_ref().is_some_and(|b| b.built_from(foliage) && b.tblend == tb.is_some()) {
-            *slot = Some(self.draw.bind(device, &w.place.records, &foliage.draw0_resources, zero, samplers, &self.zero_root, true, tb)?);
-        }
-        let draws = self.draw.record_extra(pass, slot.as_ref().unwrap(), &w.place.args, which);
-        self.probe.extra(draws);
-        Ok(draws)
+        self.record_foliage(device, pass, w, &w.draw, foliage, zero, samplers, Some(which))
     }
 
     /// If the window has no Foliage draws, bind the Standard environment supplied by its
     /// terrain packet. Both depth and opaque shading consume the same staged camera roots.
     pub fn record_terrain_extra(&self, cache: &ClutterDomains, pass: &mut wgpu::RenderPass<'_>, w: &ClutterWindowState, frame: &ClutterTerrainFrame<'_>, which: usize) -> Result<usize> {
+        self.record_terrain_at(cache, pass, w, &w.draw, frame, which, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_terrain_at(&self, cache: &ClutterDomains, pass: &mut wgpu::RenderPass<'_>, w: &ClutterWindowState, draw: &WindowDraw, frame: &ClutterTerrainFrame<'_>, which: usize, overlay: Option<&[u8]>) -> Result<usize> {
         if !self.draw.types.iter().flat_map(|t| t.parts.iter()).any(|p| self.draw.extra_pipe(p, which).is_some()) {
             return Ok(0);
         }
@@ -1960,7 +1968,7 @@ impl ClutterDomain {
         if frame.bank.len() as u64 != root_size * 28 {
             return Err(bad("terrain donor bank must contain 28 roots"));
         }
-        let mut slot = w.terrain.lock().map_err(|_| bad("terrain binding poisoned"))?;
+        let mut slot = draw.terrain.lock().map_err(|_| bad("terrain binding poisoned"))?;
         if !slot.as_ref().is_some_and(|s| s.images == frame.images) {
             use g::BoundResource as B;
             use RegisterClass as C;
@@ -1980,12 +1988,20 @@ impl ClutterDomain {
             src.extend([4, 5, 8].into_iter().zip(&frame.standard.lights).map(|(r, buffer)| (1, C::ShaderResource, r, B::Buffer { buffer: buffer.clone(), offset: 0, size: buffer.size() })));
             src.extend([0, 1].map(|r| (1, C::Sampler, r, B::Sampler { sampler: frame.standard.sampler(r as usize).clone(), comparison: false })));
             src.extend(frame.images.iter().map(|(r, view)| (1, C::ShaderResource, *r, B::View { view: view.clone(), zero: false })));
-            let groups = self.draw.bind(frame.device, &w.place.records, &src, &shared.zero, &shared.samplers, &self.zero_root, false, None)?;
+            let tb = overlay.and(w.tblend.as_ref());
+            let groups = self.draw.bind(frame.device, &w.place.records, &src, &shared.zero, &shared.samplers, &self.zero_root, false, tb, draw.range)?;
             *slot = Some(TerrainBinding { groups, roots, images: frame.images.to_vec(), ordinal: None });
         }
         let terrain = slot.as_mut().expect("terrain bind groups prepared");
         if terrain.ordinal != Some(frame.ordinal) {
             frame.queue.write_buffer(&terrain.roots, 0, frame.bank);
+            // The terrain donor supplies its own PS CB10 at root 14 + 10.
+            // Preserve all other roots and the donor's lighting constants.
+            if let Some(bytes) = overlay {
+                for (offset, size) in TBLEND_RANGES {
+                    frame.queue.write_buffer(&terrain.roots, 24 * root_size + offset, &bytes[offset as usize..(offset + size) as usize]);
+                }
+            }
             terrain.ordinal = Some(frame.ordinal);
         }
         let draws = self.draw.record_extra(pass, &terrain.groups, &w.place.args, which);
@@ -2003,30 +2019,16 @@ impl ClutterDomain {
 /// One grass window's Clutter: its placement state and its draw bind groups.
 pub struct ClutterWindowState {
     pub place: crate::map_clutter::ClutterWindow,
-    binding: std::sync::Mutex<Option<ClutterBinding>>,
-    terrain: Mutex<Option<TerrainBinding>>,
+    draw: WindowDraw,
     /// g8: terrain-blend inputs (None: switch off or the grass inputs lack t35 / t41).
     tblend: Option<TBlendWindow>,
 }
-impl ClutterWindowState {
-    /// g8: records the Foliage draw-0 PS CB10 as the overlay source and returns the inputs once a
-    /// frame has copied them (before that the binding keeps the borrowed CB10 and an empty band).
-    fn tblend_bind(&self, foliage: &g::FoliageWindowGpu) -> Option<&TBlendWindow> {
-        let tb = self.tblend.as_ref()?;
-        let cb10 = foliage.draw0_resources.iter().find_map(|(s, c, r, res)| match res {
-            g::BoundResource::Buffer { buffer, offset, size } if *s == 1 && *c == RegisterClass::ConstantBuffer && *r == 10 => Some((buffer.clone(), *offset, *size)),
-            _ => None,
-        });
-        if let Ok(mut source) = tb.source.lock() {
-            if source.as_ref().map(|(b, o, _)| (b, *o)) != cb10.as_ref().map(|(b, o, _)| (b, *o)) {
-                *source = cb10;
-                tb.primed.store(false, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        tb.primed.load(std::sync::atomic::Ordering::Relaxed).then_some(tb)
-    }
+#[derive(Default)]
+struct WindowDraw {
+    range: Option<DrawRange>,
+    binding: Mutex<Option<ClutterBinding>>,
+    terrain: Mutex<Option<TerrainBinding>>,
 }
-
 #[cfg(test)]
 mod clutter_weighted_depth_tests {
     use super::clutter_weighted_state;

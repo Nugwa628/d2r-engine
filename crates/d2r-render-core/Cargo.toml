@@ -13,7 +13,7 @@ autobenches = false
 [dependencies]
 wgpu = { workspace = true, optional = true }
 # bundles D1: the patched wgpu-hal's per-thread hal call timing (timeline, timing only).
-wgpu-hal = { version = "=30.0.1", default-features = false, optional = true }
+wgpu-hal = { version = "=31.0.0", default-features = false, optional = true }
 naga.workspace = true
 # profiling Part O: sink for wgpu-hal / wgpu-core log lines (names a failing D3D12 allocation).
 log = "0.4"

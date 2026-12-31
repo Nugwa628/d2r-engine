@@ -485,6 +485,12 @@ pub struct Entry {
     pub seconds: f64,
 }
 impl Entry {
+    /// Compact entries have virtual paths. Consumers that also enumerate
+    /// folders must use the output manifest and [`Entry::read`] for these.
+    pub fn is_bundled(&self) -> bool {
+        mem_entries().read().is_ok_and(|entries| entries.contains_key(&self.dir))
+    }
+
     pub fn path(&self, name: &str) -> PathBuf {
         self.dir.join(name)
     }
@@ -1829,6 +1835,11 @@ static READY: std::sync::OnceLock<BTreeMap<String, Entry>> = std::sync::OnceLock
 /// Publishes the entries prepared at start for consumers in any crate (once per process).
 pub fn install(entries: &[Entry]) -> Result<()> {
     READY.set(entries.iter().map(|e| (e.kind.clone(), e.clone())).collect()).map_err(|_| Error("prepared: entries already installed".into()))
+}
+/// True once the immutable installation has been published, even when
+/// some conversions failed or no entries were requested.
+pub fn installed() -> bool {
+    READY.get().is_some()
 }
 /// Entry `kind` prepared at start; `None` when the cache is off or the kind was not prepared
 /// (the consumer then uses its labelled legacy path).

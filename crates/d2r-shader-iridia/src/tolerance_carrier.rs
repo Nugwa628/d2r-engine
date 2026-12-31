@@ -48,13 +48,13 @@ pub(crate) fn stock_tolerance_graph(m: &naga::Module, f: &naga::Function, op: To
             return false;
         }
     }
-    let E::As { expr: bits, kind: naga::ScalarKind::Float, convert: None } = f.expressions[x] else { return false };
+    let Some(bits) = crate::compare_carrier::stock_bitcast(m, &f.expressions[x], naga::Scalar::F32) else { return false };
     let and = |h: Handle<E>, of: Handle<E>, mask: u32| matches!(f.expressions[h], E::Binary { op: naga::BinaryOperator::And, left, right } if left == of && lit(right) == Some(mask));
     let eq = |h: Handle<E>, of: &dyn Fn(Handle<E>) -> bool, value: u32| matches!(f.expressions[h], E::Binary { op: naga::BinaryOperator::Equal, left, right } if of(left) && lit(right) == Some(value));
     if uses(f, r) != 1 || uses(f, x) != 1 {
         return false;
     }
-    let Some((rb, _)) = f.expressions.iter().find(|(_, e)| matches!(e, E::As { expr, kind: naga::ScalarKind::Uint, convert: None } if *expr == r)) else { return false };
+    let Some((rb, _)) = f.expressions.iter().find(|(_, e)| crate::compare_carrier::stock_bitcast(m, e, naga::Scalar::U32) == Some(r)) else { return false };
     let Some((rflush, _)) = f.expressions.iter().find(|(_, e)| matches!(**e, E::Select { condition, accept, reject }
         if reject == rb && and(accept, rb, TOL_SIGN_MASK) && eq(condition, &|h| and(h, rb, TOL_EXPONENT_MASK), 0))) else { return false };
     if uses(f, rb) != 3 || uses(f, rflush) != 1 {

@@ -463,6 +463,60 @@ impl Drop for GrassWindow {
     }
 }
 
+/// Only the runtime terrain producer omits the secondary tile lists to mean
+/// "all cells use the primary". Missing provenance cannot make that promise.
+#[cfg(any(feature = "map-scene", test))]
+#[derive(Debug)]
+pub(crate) enum GrassOwners {
+    Unknown,
+    Single,
+    Mixed(Box<d2r_map::grass::biomes::WindowBiomes>),
+}
+
+#[cfg(any(feature = "map-scene", test))]
+impl GrassOwners {
+    fn from_row(enabled: bool, key: &str, row: Option<&serde_json::Value>) -> Self {
+        let Some(row) = row.filter(|_| enabled) else { return Self::Unknown };
+        let provenance = &row["provenance"];
+        if row["storageSchema"].as_str() != Some(d2r_map::generation::stream_source::ROW_SCHEMA)
+            || provenance["producer"] != "d2r-map generation::window_producer (908)"
+            || provenance["window"].as_str() != Some(key)
+        {
+            return Self::Unknown;
+        }
+        // Check the grass input carried by this row, never a later plan overlay.
+        let Some(label) = provenance["grassInput"].as_str().filter(|s| !s.is_empty()) else { return Self::Unknown };
+        let Some(inputs) = row["inputs"].as_array() else { return Self::Unknown };
+        let mut grass = inputs.iter().filter(|i| i["role"] == "grass-input");
+        if grass.next().and_then(|i| i["reference"]["path"].as_str()) != Some(label) || grass.next().is_some() {
+            return Self::Unknown;
+        }
+        match provenance.get("grassBiomes") {
+            None => Self::Single,
+            Some(data) => d2r_map::grass::biomes::WindowBiomes::from_provenance(data).map_or(Self::Unknown, Self::Mixed),
+        }
+    }
+
+    pub(crate) fn verified(&self, biome: &str) -> bool {
+        match self {
+            Self::Unknown => false,
+            Self::Single => !biome.is_empty(),
+            Self::Mixed(owners) => owners.primary() == biome,
+        }
+    }
+
+    pub(crate) fn stem<'a>(&'a self, biome: &'a str, cell: [i32; 2]) -> Option<&'a str> {
+        if !self.verified(biome) {
+            return None;
+        }
+        match self {
+            Self::Unknown => None,
+            Self::Single => cell.into_iter().all(|i| (0..d2r_map::generation::terrain_cache::RING_TILES).contains(&i64::from(i))).then_some(biome),
+            Self::Mixed(owners) => owners.stem(cell),
+        }
+    }
+}
+
 /// One window's grass GPU state.
 pub struct GrassWindow {
     consts: [Vec<u8>; 4],
@@ -510,6 +564,12 @@ impl GrassWindow {
     }
 
     pub fn bind(device: &wgpu::Device, queue: &wgpu::Queue, d: &GrassDomain, facts: &Arc<GrassFacts>, source: &RendererPrepared, uploaded: &crate::map_streaming_gpu::UploadedWindow) -> Result<Self> {
+        Self::bind_with_biomes(device, queue, d, facts, source, uploaded, None)
+    }
+
+    pub(crate) fn bind_with_biomes(device: &wgpu::Device, queue: &wgpu::Queue, d: &GrassDomain, facts: &Arc<GrassFacts>, source: &RendererPrepared, uploaded: &crate::map_streaming_gpu::UploadedWindow, generated_row: Option<&serde_json::Value>) -> Result<Self> {
+        #[cfg(not(feature = "map-scene"))]
+        let _ = generated_row;
         #[allow(unused_mut)]
         let mut consts = facts.window_constants()?;
         // grass_clutter: the Clutter rows of the shared grass/clutter CB11 (rows the grass CS never reads).
@@ -579,6 +639,8 @@ impl GrassWindow {
             };
             let cells = cb10_47_origin(&consts[0]).map(|v| (v / frame_grass::CELL).round() as i32);
             f.register(source.key(), frame_grass::FrameWindow { cells, ring, town_density: facts.town_density.clone(), atlas: atlas.clone(), base: gd::uploaded_base_views(uploaded, source).map_err(bad)?,
+                #[cfg(feature = "map-scene")]
+                tile_biomes: GrassOwners::from_row(frame_grass::mixed_enabled(), source.key(), generated_row),
                 grass_cb11: facts.inputs.constants[2].clone(),
                 #[cfg(feature = "map-scene")]
                 biome: facts.biome.clone(),
@@ -725,6 +787,60 @@ fn ab_dump(device: &wgpu::Device, queue: &wgpu::Queue, d: &GrassDomain, placemen
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join(format!("{key}.json")), serde_json::to_vec_pretty(&report).unwrap_or_default());
     }) { crate::host_jobs::record_failure(format!("grass AB readback worker refused: {e}")); }
+}
+
+#[cfg(test)]
+mod grass_owner_tests {
+    use super::GrassOwners;
+    use serde_json::{Value, json};
+
+    fn row() -> Value {
+        let label = d2r_map::generation::stream_source::content_label(&[17; 32]);
+        json!({
+            "storageSchema": d2r_map::generation::stream_source::ROW_SCHEMA,
+            "inputs": [{"role":"grass-input", "reference":{"path":label}}],
+            "provenance": {"producer":"d2r-map generation::window_producer (908)", "window":"16-32", "grassInput":label}
+        })
+    }
+
+    #[test]
+    fn single_requires_the_generated_row_for_this_window_and_grass_input() {
+        let data = row();
+        let single = GrassOwners::from_row(true, "16-32", Some(&data));
+        assert!(matches!(single, GrassOwners::Single));
+        assert_eq!(single.stem("expansion_town", [17, 17]), Some("expansion_town"));
+        assert_eq!(single.stem("expansion_town", [18, 0]), None);
+        assert_eq!(single.stem("", [0, 0]), None);
+        assert!(matches!(GrassOwners::from_row(true, "16-32", None), GrassOwners::Unknown));
+        assert!(matches!(GrassOwners::from_row(true, "0-0", Some(&data)), GrassOwners::Unknown));
+        for path in ["/storageSchema", "/provenance", "/provenance/producer", "/provenance/window", "/provenance/grassInput", "/inputs/0/reference/path"] {
+            let mut bad = data.clone();
+            *bad.pointer_mut(path).unwrap() = Value::Null;
+            let owners = GrassOwners::from_row(true, "16-32", Some(&bad));
+            assert!(!owners.verified("expansion_town"), "{path}");
+            assert_eq!(owners.stem("expansion_town", [0, 0]), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn malformed_or_disabled_ownership_only_withholds_mixing() {
+        let mut data = row();
+        data["provenance"]["grassBiomes"] = json!({"primary":"expansion_town", "parts":[["expansion_siege", [1, 323]]]});
+        let mixed = GrassOwners::from_row(true, "16-32", Some(&data));
+        assert_eq!(mixed.stem("expansion_town", [0, 0]), Some("expansion_town"));
+        assert_eq!(mixed.stem("expansion_town", [17, 17]), Some("expansion_siege"));
+        assert_eq!(mixed.stem("expansion_siege", [1, 0]), None);
+        assert!(!mixed.verified("expansion_siege"));
+        assert!(matches!(GrassOwners::from_row(false, "16-32", Some(&data)), GrassOwners::Unknown));
+        for invalid in [Value::Null, json!({}), json!({"primary":"expansion_town", "parts":[["expansion_siege", [1, 1]]]})] {
+            data["provenance"]["grassBiomes"] = invalid;
+            for enabled in [false, true] {
+                let owners = GrassOwners::from_row(enabled, "16-32", Some(&data));
+                assert!(matches!(owners, GrassOwners::Unknown));
+                assert_eq!(owners.stem("expansion_town", [0, 0]), None);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

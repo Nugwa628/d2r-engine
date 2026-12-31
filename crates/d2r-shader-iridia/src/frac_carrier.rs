@@ -34,6 +34,7 @@ pub(crate) fn uses(f: &naga::Function, h: Handle<E>) -> usize {
             E::Binary { left, right, .. } => [left, right].iter().filter(|x| **x == h).count(),
             E::Unary { expr, .. }
             | E::As { expr, .. }
+            | E::Bitcast { expr, .. }
             | E::Relational { argument: expr, .. }
             | E::Swizzle { vector: expr, .. }
             | E::AccessIndex { base: expr, .. }
@@ -70,7 +71,7 @@ pub(crate) fn stock_frac_graph(m: &naga::Module, f: &naga::Function, d: Handle<E
     if !matches!(f.expressions[fl], E::Math { fun: naga::MathFunction::Floor, arg, arg1: None, arg2: None, arg3: None } if arg == x) {
         return false;
     }
-    let E::As { expr: select, kind: naga::ScalarKind::Float, convert: None } = f.expressions[x] else { return false };
+    let Some(select) = crate::compare_carrier::stock_bitcast(m, &f.expressions[x], naga::Scalar::F32) else { return false };
     let E::Select { condition: zero_test, accept: signed_zero, reject: bits } = f.expressions[select] else { return false };
     // The flushed bits are the raw u32 register read.
     let E::Binary { op: naga::BinaryOperator::Equal, left: exponent, right: zero } = f.expressions[zero_test] else { return false };
@@ -81,7 +82,7 @@ pub(crate) fn stock_frac_graph(m: &naga::Module, f: &naga::Function, d: Handle<E
     if uses(f, d) != 1 || uses(f, fl) != 1 {
         return false;
     }
-    let Some((db, _)) = f.expressions.iter().find(|(_, e)| matches!(e, E::As { expr, kind: naga::ScalarKind::Uint, convert: None } if *expr == d)) else {
+    let Some((db, _)) = f.expressions.iter().find(|(_, e)| crate::compare_carrier::stock_bitcast(m, e, naga::Scalar::U32) == Some(d)) else {
         return false;
     };
     // The NSZ sign mask.

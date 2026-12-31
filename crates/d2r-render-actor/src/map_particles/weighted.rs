@@ -64,6 +64,26 @@ pub struct WeightedResolve {
     additive_groups: Option<AdditiveResolveGroups>,
 }
 
+fn resolve_ps<'a>(
+    device: &'a wgpu::Device,
+    g1: &'a wgpu::BindGroupLayout,
+    sampler: &'a wgpu::Sampler,
+) -> impl Fn(&str, &wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView) -> wgpu::BindGroup + 'a {
+    move |group_label: &str, t10: &wgpu::TextureView, t11: &wgpu::TextureView, t12: &wgpu::TextureView, t13: &wgpu::TextureView| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(group_label),
+            layout: g1,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 42, resource: wgpu::BindingResource::TextureView(t10) },
+                wgpu::BindGroupEntry { binding: 43, resource: wgpu::BindingResource::TextureView(t11) },
+                wgpu::BindGroupEntry { binding: 44, resource: wgpu::BindingResource::TextureView(t12) },
+                wgpu::BindGroupEntry { binding: 45, resource: wgpu::BindingResource::TextureView(t13) },
+                wgpu::BindGroupEntry { binding: 64, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        })
+    }
+}
+
 impl WeightedResolve {
     pub fn prepare(device: &wgpu::Device, queue: &wgpu::Queue, program: &crate::actor_resolve::OriginalResolveProgram, label: &str, sum: &wgpu::TextureView, reveal: &wgpu::TextureView) -> Result<Self> {
         Self::prepare_at(device, queue, program.wgsl(), label, sum, reveal, [WIDTH, HEIGHT])
@@ -119,9 +139,9 @@ impl WeightedResolve {
             multiview_mask: None,
             cache: None,
         });
-        let base = crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some("original resolve t10 separate pre-resolve HDR copy"), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: crate::formats::hdr_format(), usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] }, crate::rt_pool::Class::HdrCopy);
+        let base = crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some("original resolve t10 separate pre-resolve HDR copy"), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: crate::formats::hdr_format(), usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] }, crate::rt_pool::Class::HdrCopy);
         let one_by_one = |tex_label: &str, bytes: &[u8; 8]| {
-            let t = device.create_texture(&wgpu::TextureDescriptor { label: Some(tex_label), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+            let t = device.create_texture(&wgpu::TextureDescriptor { label: Some(tex_label), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] });
             queue.write_texture(t.as_image_copy(), bytes, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: Some(1) }, t.size());
             t
         };
@@ -134,49 +154,66 @@ impl WeightedResolve {
         let base_view = base.create_view(&Default::default());
         let zero_view = zero.create_view(&Default::default());
         let white_view = white.create_view(&Default::default());
-        let make_ps = |group_label: &str, t10: &wgpu::TextureView, t11: &wgpu::TextureView, t12: &wgpu::TextureView, t13: &wgpu::TextureView| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(group_label),
-                layout: &g1,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 42, resource: wgpu::BindingResource::TextureView(t10) },
-                    wgpu::BindGroupEntry { binding: 43, resource: wgpu::BindingResource::TextureView(t11) },
-                    wgpu::BindGroupEntry { binding: 44, resource: wgpu::BindingResource::TextureView(t12) },
-                    wgpu::BindGroupEntry { binding: 45, resource: wgpu::BindingResource::TextureView(t13) },
-                    wgpu::BindGroupEntry { binding: 64, resource: wgpu::BindingResource::Sampler(&sampler) },
-                ],
-            })
-        };
+        let make_ps = resolve_ps(device, &g1, &sampler);
         let a = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("original resolve VS group"), layout: &g0, entries: &[wgpu::BindGroupEntry { binding: 3, resource: uniform.as_entire_binding() }] });
         let b = make_ps("original resolve PS group", &base_view, sum, reveal, &zero_view);
-        // The same group with t10 = each HDR pair target (no copy).
-        let pair = if use_registered_pair { crate::hdr_pair::views_gen() } else { None }
-            .filter(|_| extent == [base.width(), base.height()]);
-        let hdr_views = pair.as_ref().map(|(pv, pair_generation)| {
-            ([
-                make_ps("original resolve t10 = HDR pair target", &pv[0], sum, reveal, &zero_view),
-                make_ps("original resolve t10 = HDR pair target", &pv[1], sum, reveal, &zero_view),
-            ], *pair_generation)
+        let additive_groups = additive.map(|add_view| AdditiveResolveGroups {
+            weighted_and_add: make_ps("original resolve PS group (weighted + additive)", &base_view, sum, reveal, add_view),
+            weighted_and_add_pair: None,
+            add_only: make_ps("original resolve PS group (additive only)", &base_view, &zero_view, &white_view, add_view),
+            add_only_pair: None,
         });
-        let additive_groups = additive.map(|add_view| {
-            let weighted_and_add = make_ps("original resolve PS group (weighted + additive)", &base_view, sum, reveal, add_view);
-            let weighted_and_add_pair = pair.as_ref().map(|(pv, pair_generation)| {
-                ([
-                    make_ps("original resolve HDR pair (weighted + additive)", &pv[0], sum, reveal, add_view),
-                    make_ps("original resolve HDR pair (weighted + additive)", &pv[1], sum, reveal, add_view),
-                ], *pair_generation)
-            });
-            let add_only = make_ps("original resolve PS group (additive only)", &base_view, &zero_view, &white_view, add_view);
-            let add_only_pair = pair.as_ref().map(|(pv, pair_generation)| {
-                ([
-                    make_ps("original resolve HDR pair (additive only)", &pv[0], &zero_view, &white_view, add_view),
-                    make_ps("original resolve HDR pair (additive only)", &pv[1], &zero_view, &white_view, add_view),
-                ], *pair_generation)
-            });
-            AdditiveResolveGroups { weighted_and_add, weighted_and_add_pair, add_only, add_only_pair }
-        });
-        Ok(Self { pipeline, groups: [a, b], base, _zero: zero, _white: white, _uniform: uniform, _sampler: sampler, quad, extent, hdr_views, additive_groups })
+        drop(make_ps);
+        let mut resolve = Self { pipeline, groups: [a, b], base, _zero: zero, _white: white, _uniform: uniform, _sampler: sampler, quad, extent, hdr_views: None, additive_groups };
+        if use_registered_pair && let Some((views, generation)) = crate::hdr_pair::views_gen() {
+            resolve.bind_pair(device, &g1, &views, generation, sum, reveal, additive, &zero_view, &white_view);
+        }
+        Ok(resolve)
     }
+
+    /// The scene can install its HDR targets after a worker built the resolve.
+    /// Only bind the pair owned by this scene, never a preview or a prior scene.
+    pub fn attach_scene_pair(
+        &mut self, device: &wgpu::Device, hdr: &wgpu::Texture,
+        sum: &wgpu::TextureView, reveal: &wgpu::TextureView, additive: &wgpu::TextureView,
+    ) {
+        let Some((views, generation)) = crate::hdr_pair::views_gen() else { return };
+        if views[0].texture() != hdr || self.additive_groups.is_none()
+            || self.hdr_views.as_ref().is_some_and(|(_, g)| *g == generation)
+        {
+            return;
+        }
+        let zero = self._zero.create_view(&Default::default());
+        let white = self._white.create_view(&Default::default());
+        self.bind_pair(device, &self.pipeline.get_bind_group_layout(1), &views, generation, sum, reveal, Some(additive), &zero, &white);
+    }
+
+    fn bind_pair(
+        &mut self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout,
+        views: &[wgpu::TextureView; 2], generation: u64,
+        sum: &wgpu::TextureView, reveal: &wgpu::TextureView, additive: Option<&wgpu::TextureView>,
+        zero: &wgpu::TextureView, white: &wgpu::TextureView,
+    ) {
+        // A full-screen flip is valid only for matching targets. The fallback
+        // copy texture always has self.extent, so checking it alone is insufficient.
+        if !views.iter().all(|v| {
+            let t = v.texture();
+            t.size() == self.base.size() && t.format() == self.base.format()
+                && t.sample_count() == 1 && t.mip_level_count() == 1
+        }) {
+            return;
+        }
+        let make_ps = resolve_ps(device, layout, &self._sampler);
+        let pair = |label: &str, a: &wgpu::TextureView, b: &wgpu::TextureView, c: &wgpu::TextureView| {
+            (views.each_ref().map(|view| make_ps(label, view, a, b, c)), generation)
+        };
+        self.hdr_views = Some(pair("original resolve t10 = HDR pair target", sum, reveal, zero));
+        if let (Some(groups), Some(add)) = (&mut self.additive_groups, additive) {
+            groups.weighted_and_add_pair = Some(pair("original resolve HDR pair (weighted + additive)", sum, reveal, add));
+            groups.add_only_pair = Some(pair("original resolve HDR pair (additive only)", zero, white, add));
+        }
+    }
+
     pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, hdr: &wgpu::Texture, view: &wgpu::TextureView) -> Result<()> {
         self.encode_with_options(encoder, hdr, view, true, false, None)
     }

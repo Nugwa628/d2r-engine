@@ -93,6 +93,7 @@ pub fn scene_target(device: &wgpu::Device, format: wgpu::TextureFormat, label: &
         dimension: wgpu::TextureDimension::D2,
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING | if label.starts_with("906 HDR o0") && crate::hdr_pair::on() { wgpu::TextureUsages::COPY_DST } else { wgpu::TextureUsages::empty() },
+        texture_binding_view_dimension: None,
         view_formats: &[],
     })
 } // Live Video settings (DLSS SR, AA, AO, Perspective) between two frames, scene/live.rs
@@ -1622,6 +1623,7 @@ pub struct Scene {
     /// per installed model (loaded ahead by `models_ahead`, else on its first cast).
     pub standard_bodies: Vec<(&'static str, Result<crate::map_actor::ModelInstances, String>)>,
     vine_death_ahead: mp::standard_body::VineDeathAhead,
+    rock_ahead: mp::standard_body::RockAhead,
     models_ahead: mp::model_ahead::SetsAhead,
     /// Dedicated PopcornStencil mask pass and terrain cutout state (lazily initialized).
     stencil_mesh: mp::stencil_mesh::StencilMeshGpu,
@@ -1920,6 +1922,7 @@ impl Scene {
         if let Some(ps) = self.p_streamer.as_mut() {
             ps.footprints.jobs.cancel();
         }
+        self.rock_ahead.cancel();
         self.workers.close_inputs();
     }
 
@@ -2513,7 +2516,10 @@ impl Scene {
                     None
                 }
                 Some((Ok(core), own, waited)) if core.extent() == ext => match core.finish(device, &depth_v, &fact_frames.0.projection) {
-                    Ok(g) => {
+                    Ok(mut g) => {
+                        if std::env::var("D2R_PARTICLE_RESOLVE_REBIND").map_or(true, |v| v.trim() != "0") {
+                            g.attach_scene_pair(device, &hdr);
+                        }
                         println!("{}", super::particles::route_line("GPU core from the prewarm thread, soft depth added in Scene::new", own, waited));
                         Some(g)
                     }
@@ -2940,6 +2946,7 @@ impl Scene {
             hammer_body112: None,
             standard_bodies: Vec::new(),
             vine_death_ahead: Default::default(),
+            rock_ahead: Default::default(),
             models_ahead: Default::default(),
             stencil_mesh: Default::default(),
             skull_cores: if args.live_orbs && std::env::var("D2R_SKULL_CORE").map_or(true, |v| v != "off") {
@@ -4791,6 +4798,9 @@ impl Scene {
         let select_early = crate::timeline::particle_overlap() && self.castbg.is_none() && early_select() && !super::submit::ab_off("early", frame);
         let skulls = if self.skull_cores.is_some() { self.p_streamer.skulls.clone() } else { vec![] };
         let chain = select_early && early_particles::on(crate::frame_trace::frame_epoch());
+        if let Some(ps) = self.p_streamer.as_mut() {
+            self.rock_ahead.request(&self.args.root, ps, frame);
+        }
         let has_live_ground_aura = crate::classfx::paladin_aura::connected_depth_on()
             && self.p_streamer.casts.iter().any(|c| c.is_live_ground_aura());
         static HAMMER_SKIP_WAIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -5255,22 +5265,24 @@ impl Scene {
                 // Each draw's placement `model.lightMask` (from the window's caster rules,
                 // the producer's `bankDraws`) gives its unit light and decal gate bits (D2R_MODEL_LIGHTMASK=0 off).
                 let masks = sm::lightmask_on() && !crate::grass_probe::on("nolightmask");
-                if masks && !m.has_light_masks() {
+                if masks && !m.masks_bound() && crate::model_decals::trace() {
                     let rules = self.caster_pipe.gate.rules(k).map(|r| r.into_owned()).unwrap_or_default();
-                    let census = m.install_light_masks(&rules);
-                    if crate::model_decals::trace() {
-                        println!("1210 lightmask window {k}: rules {} draws {:?}", rules.len(), census);
-                        // The draws without the unit light bit (mask & 2 == 0): source and the NDC of their AABB centre.
-                        if let Some(bounds) = self.caster_bounds.get(k) {
-                            for (i, (mesh, standard, mask)) in m.draw_masks().into_iter().enumerate() {
-                                let (Some(mask), Some(b)) = (mask, bounds.get(i)) else { continue };
-                                if mask & 2 != 0 { continue; }
-                                let c = std::array::from_fn(|a| (b[0][a] + b[1][a]) * 0.5);
-                                let r = rules.get(mesh - 1);
-                                println!("1210 no-unit-light draw window {k} mesh {mesh} std {standard} mask {mask} {} {} aabb {:?} ndc {:?}",
-                                    r.map_or("", |r| r.source.as_str()), r.map_or("", |r| r.part.as_str()), b,
-                                    crate::world_host::preset_decals::ndc(c, &f.view, &f.projection));
-                            }
+                    let draws = m.draw_masks();
+                    let mut census = BTreeMap::new();
+                    for &(_, _, mask) in &draws {
+                        *census.entry(mask).or_insert(0usize) += 1;
+                    }
+                    println!("1210 lightmask window {k}: rules {} draws {:?}", rules.len(), census);
+                    // The draws without the unit light bit (mask & 2 == 0): source and the NDC of their AABB centre.
+                    if let Some(bounds) = self.caster_bounds.get(k) {
+                        for (i, (mesh, standard, mask)) in draws.into_iter().enumerate() {
+                            let (Some(mask), Some(b)) = (mask, bounds.get(i)) else { continue };
+                            if mask & 2 != 0 { continue; }
+                            let c = std::array::from_fn(|a| (b[0][a] + b[1][a]) * 0.5);
+                            let r = rules.get(mesh - 1);
+                            println!("1210 no-unit-light draw window {k} mesh {mesh} std {standard} mask {mask} {} {} aabb {:?} ndc {:?}",
+                                r.map_or("", |r| r.source.as_str()), r.map_or("", |r| r.part.as_str()), b,
+                                crate::world_host::preset_decals::ndc(c, &f.view, &f.projection));
                         }
                     }
                 }
@@ -5642,7 +5654,7 @@ impl Scene {
         let cached = self.standard_bodies.len();
         for (path, _, _) in &standard_body_instances {
             if !self.standard_bodies.iter().any(|(p, _)| p == path) {
-                let ahead = self.models_ahead.take(path).or_else(|| self.vine_death_ahead.take(path).map(Ok));
+                let ahead = self.models_ahead.take(path).or_else(|| self.vine_death_ahead.take(path).or_else(|| self.rock_ahead.take(path)).map(Ok));
                 let loaded = if let Some(ready) = ahead {
                     if trace {
                         println!("906 standard-body CPU adopt {path} variants={} frame {frame}", ready.as_ref().map_or(0, |r| r.1));
@@ -6440,6 +6452,7 @@ impl Scene {
             }).forget_lifetime(); // The pass may end early below (split)
             // Split segment 1 at two Standard-pass boundaries (same draws, same
             // order, Load / Store attachments) so the three encoders finish on three finisher threads.
+            let timing = gpu_trace::standard_begin(&mut pass, gpu_trace::Pass::StandardProps);
             let split = super::submit::split_seg();
             let draw_start = Instant::now();
             pass.set_pipeline(&self.standard_pipeline.pipeline);
@@ -6482,9 +6495,11 @@ impl Scene {
             if !extra_early {
                 self.world_extra.record(&mut pass); // Else drawn before the D0 capture (above)
             }
+            gpu_trace::standard_end(&mut pass, timing);
             // parts 2b: AlphaThreshold original key 4 (depth, colour untouched) of every window,
             // then key 1 (depth EQUAL, no write) of every window. atorder: key 4 ran before the
             // terrain unless D2R_AT_ORDER=0.
+            let timing = gpu_trace::standard_begin(&mut pass, gpu_trace::Pass::StandardAlpha);
             let at_cull = at::at_cull_on();
             if !at_first {
                 let floor_only = should_record_at_floor_only_in_standard(at_early, at_prepass_dedup_on());
@@ -6510,6 +6525,7 @@ impl Scene {
                     if let Some(trace) = &mut bench { trace.alpha_colour.push((k.clone(), recorded)); }
                 }
             }
+            gpu_trace::standard_end(&mut pass, timing);
             crate::frame_trace::add_since(crate::frame_trace::Slot::EncModelsNs, draw_start);
             if split {
                 // Part 1a (terrain + Standard models + AlphaThreshold) goes to a finisher now.
@@ -6525,6 +6541,7 @@ impl Scene {
                 }).forget_lifetime();
             }
             let draw_start = Instant::now();
+            let timing = gpu_trace::standard_begin(&mut pass, gpu_trace::Pass::StandardFoliage);
             // Original foliage key 4 (depth) of every drawn foliage window, then key 1
             // (opaque colour, depth EQUAL), before grass and ASSAO (D2R_FOLIAGE_OPAQUE=0 off).
             #[cfg(feature = "map-scene")]
@@ -6562,6 +6579,7 @@ impl Scene {
                     }
                 }
             }
+            gpu_trace::standard_end(&mut pass, timing);
             crate::frame_trace::add_since(crate::frame_trace::Slot::EncFoliageOpaqueNs, draw_start);
             if split {
                 // Part 1b (foliage key 4 / key 1) goes to a finisher now; units and the terrain colour
@@ -6649,6 +6667,7 @@ impl Scene {
                 if let Some(depth) = &self.caster_depth { depth.before_player(&mut encoder); }
                 pass = continue_units(&mut encoder);
             }
+            let timing = gpu_trace::standard_begin(&mut pass, gpu_trace::Pass::StandardActors);
             if !self.hide_avatar_dead && let Some(a) = &self.player_actor {
                 let capture = bench_scene_trace::capture(&mut bench, "avatar");
                 match &self.others {
@@ -6703,6 +6722,7 @@ impl Scene {
             if let Some(c) = &self.cows {
                 c.record(&mut pass); // Hell Bovines, mercs, summons & monsters
             }
+            gpu_trace::standard_end(&mut pass, timing);
             if let Some(depth) = &self.caster_depth {
                 drop(pass);
                 depth.after_player(&mut encoder);
@@ -6808,6 +6828,9 @@ impl Scene {
                         None => self.env.bank(self.bound[&k].original_bank(), f)?.into(),
                     };
                     gd.record_frame(&device, &queue, &mut encoder, player, &bank, light.as_ref().map(|l| &l.receiver), f.seconds, &self.hdr_v, &self.depth_v, None)?;
+                    let donor = staged_clutter_donor(fg.host_key().as_deref(), &foliage_keys, &foliage_caster_keys, true)
+                        .and_then(|k| self.bound_foliage.get(k));
+                    fg.prepare_clutter_blend(&mut encoder, donor)?;
                     if let Some(trace) = &mut grass_trace {
                         trace.grass_inputs(&mut encoder, gd, &fg);
                     }
@@ -6851,9 +6874,8 @@ impl Scene {
             let record = |pass: &mut wgpu::RenderPass<'_>, which| -> crate::Result<usize> {
                 if let Some(fg) = &frame_grass {
                     let key = fg.host_key();
-                    let foliage = key.as_ref().and_then(|k| bf.get(k)).or_else(|| {
-                        matches!(which, PREPASS | OPAQUE).then(|| foliage_keys.iter().find_map(|k| bf.get(k))).flatten()
-                    });
+                    let foliage = staged_clutter_donor(key.as_deref(), &foliage_keys, &foliage_caster_keys, matches!(which, PREPASS | OPAQUE))
+                        .and_then(|k| bf.get(k));
                     if let (Some(w), Some(fs)) = (foliage, &self.foliage_shared) {
                         fg.record_clutter_extra(gdom, &device, pass, w, fs, which)
                     } else {
@@ -7027,7 +7049,7 @@ impl Scene {
             if crate::map_grass::frame_grass::trace() {
                 let host = self.grass_dom.as_ref().and_then(|g| g.frame_grass()).and_then(|fg| fg.host_key());
                 eprintln!("grass scene frame {frame} s {:.4} models {} foliage {} host {host:?} host_foliage_bound {} host_staged {}", f.seconds, drawn_models.len(), foliage_keys.len(),
-                    host.as_ref().is_some_and(|k| self.bound_foliage.contains_key(k)), host.as_ref().is_some_and(|k| foliage_keys.contains(k)));
+                    host.as_ref().is_some_and(|k| self.bound_foliage.contains_key(k)), staged_clutter_donor(host.as_deref(), &foliage_keys, &foliage_caster_keys, false).is_some());
             }
             let list: Vec<&fo::FoliageWindow> = foliage_keys.iter().map(|k| &self.bound_foliage[k]).collect();
             if !list.is_empty() {
@@ -7042,7 +7064,8 @@ impl Scene {
                     // In frame mode the frame square's Clutter draws once, with the
                     // host window's Foliage resources (else the first listed window's); the windows bind none.
                     if let Some(fg) = gdom.frame_grass() {
-                        let foliage = fg.host_key().and_then(|k| bf.get(&k)).or_else(|| clutter_keys.iter().find_map(|k| bf.get(k)));
+                        let foliage = staged_clutter_donor(fg.host_key().as_deref(), clutter_keys, &foliage_caster_keys, true)
+                            .and_then(|k| bf.get(k));
                         return foliage.map_or(Ok(0), |w| fg.record_clutter(gdom, &device, pass, w, fs));
                     }
                     clutter_keys.iter().filter_map(|k| Some(bg.get(k)?.record_clutter(gdom, &device, pass, bf.get(k)?, fs))).sum()
@@ -7325,6 +7348,7 @@ impl Scene {
                         dimension: wgpu::TextureDimension::D2,
                         format: hdr_format,
                         usage: wgpu::TextureUsages::COPY_DST,
+                        texture_binding_view_dimension: None,
                         view_formats: &[],
                     }));
                 }
@@ -7358,7 +7382,7 @@ impl Scene {
             let ft = self.finisher.last_timing();
             r.fin = [ft.queue_ms, ft.wall_ms, ft.cycles as f64 / cycles_per_ms()];
             let collected_scene_segments = !commands.is_empty();
-            let command = queue.submit(commands);
+            let command = queue.submit(commands).ok_or("pre-SR scene submission failed")?;
             if body.is_some() { caller_submission = body_submission::Submission::caller(collected_scene_segments, command); }
             if let Some(c) = self.cows.as_mut() { c.recall_upload(); }
             if let Some(a) = self.player_actor.as_mut() { a.active_actor_mut().recall_upload(); }
@@ -7438,7 +7462,7 @@ impl Scene {
             let ft = self.finisher.last_timing();
             r.fin = [ft.queue_ms, ft.wall_ms, ft.cycles as f64 / cycles_per_ms()];
             let collected_scene_segments = !commands.is_empty();
-            let command = queue.submit(commands);
+            let command = queue.submit(commands).ok_or("pre-present scene submission failed")?;
             if body.is_some() { caller_submission = body_submission::Submission::caller(collected_scene_segments, command); }
             self.confirm_actor_uploads();
             r.submit_ms = ms(p0.elapsed());
@@ -7533,7 +7557,7 @@ impl Scene {
                 crate::timeline::ev_hal(frame, "final_finish", 0, crate::timeline::hal_take());
             }
             commands.extend(finished); // bundles HOOK cut 8
-            let command = queue.submit(commands);
+            let command = queue.submit(commands).ok_or("final frame submission failed")?;
             let coverage_submission = command.clone();
             if let (Some(t), Some(sample)) = (&self.bench_pass, pass_trace.or(grass_trace)) {
                 t.submit(sample);
@@ -8196,7 +8220,8 @@ impl Scene {
                 let Some(Some(Ok(gf))) = src.prepared.get(&w.key).map(|c| c.grass.clone()) else { continue };
                 let Some((_, source, resident)) = self.uploads.resident(&w.key) else { continue };
                 let t_grass = Instant::now();
-                let gw = match gr::GrassWindow::bind(&device, &queue, gd, &gf, source, resident) {
+                let generated_row = src.generated.as_ref().and_then(|_| src.rows.get(&w.key)).map(Arc::as_ref);
+                let gw = match gr::GrassWindow::bind_with_biomes(&device, &queue, gd, &gf, source, resident, generated_row) {
                     Ok(gw) => gw,
                     Err(e) => {
                         // B10b site 24: the window's grass is refused (prepared grass dropped: counted as
@@ -8415,7 +8440,7 @@ impl Scene {
             wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(texture.height()) } },
             texture.size(),
         );
-        self.dev.queue.submit([e.finish()]);
+        self.dev.queue.submit([e.finish()]).ok_or("display readback submission failed")?;
         let done = Arc::new(AtomicBool::new(false));
         let d2 = done.clone();
         buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
@@ -8914,8 +8939,31 @@ mod stall_tests {
     }
 }
 
+/// Only successfully staged foliage has this frame's lighting and wind.
+/// A bound but refused window can retain a previous frame's constants.
+#[cfg(feature = "map-scene")]
+fn staged_clutter_donor<'a>(host: Option<&str>, visible: &'a [String], casters: &'a [String], allow_fallback: bool) -> Option<&'a str> {
+    host.and_then(|key| visible.iter().chain(casters).find(|k| k.as_str() == key))
+        .or_else(|| if allow_fallback { visible.first() } else { None })
+        .map(String::as_str)
+}
+
 #[cfg(test)]
 pub mod pairthread_tests {
+    #[cfg(feature = "map-scene")]
+    #[test]
+    fn clutter_donor_requires_successful_staging_and_keeps_terrain_fallback() {
+        use super::staged_clutter_donor as select;
+        let visible = ["first".into(), "second".into()];
+        let casters = ["shadow".into()];
+        assert_eq!(select(Some("second"), &visible, &casters, true), Some("second"));
+        assert_eq!(select(Some("shadow"), &visible, &casters, true), Some("shadow"));
+        assert_eq!(select(Some("refused"), &visible, &casters, true), Some("first"));
+        assert_eq!(select(Some("refused"), &visible, &casters, false), None);
+        assert_eq!(select(Some("refused"), &[], &casters, true), None);
+        assert_eq!(select(None, &[], &casters, true), None);
+    }
+
     #[test]
     fn the_pair_thread_is_on_unless_switched_off() {
         assert!(super::pair_thread_on(None));
@@ -9204,7 +9252,7 @@ impl Scene {
             ahead_views, health, args, env, light_sources, camp, sanctuary, emitter_anchor,
             env_objects, light_bytes, light_tiles, light_tile_scratch, light_tiles_next, light_points, light_tile_writes, connected_hero, frontend, frontend_detail, warlock_outline: _, warlock_outline_withheld: _,
             others, player_actor, hide_avatar_dead, unit_at, cast_clock, skull_cores, model_missiles, hammer_body112, standard_bodies,
-            vine_death_ahead, models_ahead, stencil_mesh,
+            vine_death_ahead, rock_ahead, models_ahead, stencil_mesh,
             camp_models, camp_models_enabled, hydra_heads, diab_prisons, cows, objects, ground_items, ground_item_actors,
             weapons, water_materials, water_deferred, water_job, lava, world_extra, pipeline, ring, standard_pipeline,
             ring_m, grass_dom, uploads, limits, display, atmosphere, smaa, assao,
@@ -9237,7 +9285,7 @@ impl Scene {
             })*};
         }
         // Retire the scene token before either drop path starts tearing down workers.
-        timed!(vine_death_ahead models_ahead);
+        timed!(vine_death_ahead rock_ahead models_ahead);
         let par_drop = std::env::var("D2R_CLOSE_PAR_DROP").map_or(true, |v| v.trim() != "0");
         if par_drop {
             // loadperf Report 73: stop/drop worker threads first, then release the 4 heaviest

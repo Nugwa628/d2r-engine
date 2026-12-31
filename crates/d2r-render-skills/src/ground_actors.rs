@@ -728,10 +728,11 @@ pub struct GroundItemActors {
     worker_source: Option<WorkerSource>,
     jobs: BTreeMap<String, crate::host_jobs::Job<Loaded>>,
     resolve_jobs: BTreeMap<EntityId, crate::host_jobs::Job<ResolvedLoaded>>,
-    idle_calls: u64,
-    looks: u64,
     shared_frame: crate::shared_bank::Frame,
     sb_scratch: Vec<u8>,
+    /// [`Self::release_idle`]: its calls, and its looks at the kinds.
+    idle_calls: u64,
+    looks: u64,
 }
 
 impl GroundItemActors {
@@ -754,10 +755,10 @@ impl GroundItemActors {
             worker_source: None,
             jobs: BTreeMap::new(),
             resolve_jobs: BTreeMap::new(),
-            idle_calls: 0,
-            looks: 0,
             shared_frame: Default::default(),
             sb_scratch: Vec::new(),
+            idle_calls: 0,
+            looks: 0,
         }
     }
 

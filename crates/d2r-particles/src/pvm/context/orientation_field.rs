@@ -144,7 +144,27 @@ fn refined_root(n: f32, masked: bool) -> ContextResult<f32> {
     need(value.is_finite(), "source orientation root overflow")?;
     Ok(value)
 }
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn refined_root(n: f32, masked: bool) -> ContextResult<f32> {
+    need(
+        n.is_finite() && n > 0.,
+        "source orientation degenerate/nonfinite normalization unsupported",
+    )?;
+    let r = unsafe {
+        use std::arch::aarch64::*;
+        vget_lane_f32(vrsqrte_f32(vdup_n_f32(n)), 0)
+    };
+    let product = (n * r) * r;
+    let term = if masked && (n == 0. || n == f32::INFINITY) {
+        0.
+    } else {
+        product
+    };
+    let value = (r * 0.5) * (3. - term);
+    need(value.is_finite(), "source orientation root overflow")?;
+    Ok(value)
+}
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn refined_root(_: f32, _: bool) -> ContextResult<f32> {
     Err(ContextError(
         "source orientation needs characterized x86_64 SSE profile".into(),

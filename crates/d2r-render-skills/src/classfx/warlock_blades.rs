@@ -888,6 +888,9 @@ impl CastSkill for MirroredBladesFx {
 }
 
 #[cfg(test)]
+mod attachment_clocks;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use d2r_particles::pvm::EffectProgram;

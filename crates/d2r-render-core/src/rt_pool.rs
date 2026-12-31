@@ -195,7 +195,7 @@ pub fn release() {
 mod tests {
     use super::*;
     fn desc(format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::TextureDescriptor<'static> {
-        wgpu::TextureDescriptor { label: Some("t"), size: wgpu::Extent3d { width: 64, height: 32, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] }
+        wgpu::TextureDescriptor { label: Some("t"), size: wgpu::Extent3d { width: 64, height: 32, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, texture_binding_view_dimension: None, view_formats: &[] }
     }
     /// Every member descriptor of the viewer table fits its class; others are refused.
     #[test]

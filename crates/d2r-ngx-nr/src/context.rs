@@ -304,6 +304,7 @@ fn nr_texture(device: &wgpu::Device, label: &str, w: u32, h: u32, format: wgpu::
         dimension: wgpu::TextureDimension::D2,
         format,
         usage,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     })
 }

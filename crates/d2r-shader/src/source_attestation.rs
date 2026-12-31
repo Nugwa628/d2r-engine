@@ -95,7 +95,7 @@ fn common(i: &CacheIdentity) -> Result<(), ShaderError> {
     if i.schema != 1
         || i.converter_revision != crate::CONVERTER_REVISION
         || i.naga_version != crate::NAGA_VERSION
-        || i.target != "wgsl-validated-naga30"
+        || i.target != crate::cache::WGSL_TARGET
         || i.compiler.version != "vkd3d-shader 2.1"
         || i.compiler.declared_upstream_archive_sha256 != compiler::VKD3D_SOURCE_ARCHIVE_SHA256
     {

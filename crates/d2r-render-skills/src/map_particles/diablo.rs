@@ -160,7 +160,7 @@ impl DiabloFx {
             };
             missiles.push(Missile { inst: EffectInstance::new(effect.program.clone(), cfg).map_err(|e| bad(e.0))?, position: anchor, frames: Vec::new() });
         }
-        let withheld = std::fs::read(e.bundle.join("effect.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).map(|v| v["withheld1121"].clone()).unwrap_or_default();
+        let withheld = super::pack::read_file(&e.bundle.join("effect.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).map(|v| v["withheld1121"].clone()).unwrap_or_default();
         let speed = classic_subtiles_per_frame(DIABFIRE_VEL) * 2.0 * CLASSIC_HZ;
         let report = DiabloFxReport {
             skill: "Flame Circle (DiabFire 195)".into(),

@@ -16,10 +16,7 @@ fn flush_select(m: &naga::Module, f: &naga::Function, sel: Handle<E>) -> Option<
 /// True when the imported controlled Less is exactly the admitted max graph's comparison.
 pub(crate) fn stock_max_graph(m: &naga::Module, f: &naga::Function, less: Handle<E>) -> bool {
     let E::Binary { op: naga::BinaryOperator::Less, left: x1, right: x0 } = f.expressions[less] else { return false };
-    let flushed = |x| match f.expressions[x] {
-        E::As { expr, kind: naga::ScalarKind::Float, convert: None } => Some(expr),
-        _ => None,
-    };
+    let flushed = |x| crate::compare_carrier::stock_bitcast(m, &f.expressions[x], naga::Scalar::F32);
     let (Some(s1), Some(s0)) = (flushed(x1), flushed(x0)) else { return false };
     let (Some(b1), Some(b0)) = (flush_select(m, f, s1), flush_select(m, f, s0)) else { return false };
     if uses(f, less) != 1 || uses(f, x0) != 1 || uses(f, x1) != 1 {

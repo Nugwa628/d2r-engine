@@ -514,16 +514,8 @@ fn analyze_with_interface(m: &naga::Module, f: &naga::Function, seeds: &[Seed], 
                         .map(|p| v.get(*p as usize).cloned().flatten())
                         .collect()
                 }
-                E::As {
-                    expr,
-                    convert: None,
-                    ..
-                } => self.val(expr)?,
-                E::As {
-                    expr,
-                    convert: Some(_),
-                    ..
-                } => {
+                E::Bitcast { expr, .. } if n != 0 && n == self.widths[&expr.index()] => self.val(expr)?,
+                E::As { expr, .. } => {
                     if tagged(&self.val(expr)?) {
                         return Err("ExactMoveNumericalConvertUnsupported".into());
                     }
@@ -785,11 +777,7 @@ fn analyze_with_interface(m: &naga::Module, f: &naga::Function, seeds: &[Seed], 
             E::Splat { size, value } => {
                 vec![global(m, *value, depth + 1)?[0].clone(); *size as usize]
             }
-            E::As {
-                expr,
-                convert: None,
-                ..
-            } => global(m, *expr, depth + 1)?,
+            E::Bitcast { expr, .. } => global(m, *expr, depth + 1)?,
             e => return Err(format!("ExactMoveConstantUnsupported: {e:?}")),
         })
     }

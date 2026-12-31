@@ -1982,15 +1982,19 @@ fn terrain_warm_beside_for(v: Option<&str>) -> bool {
     !v.is_some_and(|s| s.trim() == "0")
 }
 
+/// Parallel workers hold one of these per placement until the ordered merge.
+/// The final entity and world already encode the receipt key. Carry only the
+/// metadata here to keep these temporary vectors compact.
 struct BuiltPlacement {
     place: Place,
     owner: [i64; 2],
-    floor_key: Option<(String, [u64; 16])>,
-    data_event: Option<((String, [u64; 16]), (i64, Option<Arc<str>>, bool))>,
-    fade: Option<((String, [u64; 16]), (Arc<str>, Option<bool>, bool))>,
-    wall_link: Option<((String, [u64; 16]), [i64; 2])>,
+    is_floor: bool,
+    data_event: Option<(i64, Option<Arc<str>>, bool)>,
+    fade: Option<(Arc<str>, Option<bool>, bool)>,
+    wall_link: Option<[i64; 2]>,
 }
 
+#[derive(Default)]
 struct BuiltPlacements {
     places: Vec<Place>,
     owners: HashMap<[i64; 2], Vec<usize>>,
@@ -1998,6 +2002,30 @@ struct BuiltPlacements {
     floor_model: HashSet<(String, [u64; 16])>,
     data_event: HashMap<(String, [u64; 16]), (i64, Option<Arc<str>>, bool)>,
     wall_link: HashMap<(String, [u64; 16]), [i64; 2]>,
+}
+
+impl BuiltPlacements {
+    fn push(&mut self, built: BuiltPlacement) -> [i64; 2] {
+        // A bare wall link does not qualify a placement for the receipt maps.
+        // Construct one owned key per insertion, including duplicates in scene order.
+        if built.is_floor || built.data_event.is_some() || built.fade.is_some() {
+            let key = || fade_key(&built.place.entity, &built.place.world);
+            if built.is_floor {
+                self.floor_model.insert(key());
+            }
+            if let Some(v) = built.data_event {
+                self.data_event.insert(key(), v);
+            }
+            if let Some(v) = built.fade {
+                self.fade.insert(key(), v);
+            }
+            if let Some(v) = built.wall_link {
+                self.wall_link.insert(key(), v);
+            }
+        }
+        self.places.push(built.place);
+        built.owner
+    }
 }
 
 fn parse_data_event(ev: &Value) -> Option<(i64, Option<Arc<str>>, bool)> {
@@ -2091,24 +2119,13 @@ fn build_placement(
     } else {
         None
     };
-    let (floor_key, data_event, fade, wall_link) = if is_floor || ev_val.is_some() || fade_val.is_some() {
-        let fkey = fade_key(&entity, &world);
-        (
-            is_floor.then(|| fkey.clone()),
-            ev_val.map(|v| (fkey.clone(), v)),
-            fade_val.map(|v| (fkey.clone(), v)),
-            link.map(|l| (fkey, l)),
-        )
-    } else {
-        (None, None, None, None)
-    };
     Ok(BuiltPlacement {
         place: Place { model, visible, world, entity, shadow_mask, light_mask },
         owner,
-        floor_key,
-        data_event,
-        fade,
-        wall_link,
+        is_floor,
+        data_event: ev_val,
+        fade: fade_val,
+        wall_link: link,
     })
 }
 
@@ -2265,24 +2282,13 @@ fn build_placement_cached(
         None
     };
     let link = wall_link_of(wall_local, preset, &p.placement.value);
-    let (floor_key, data_event, fade, wall_link) = if is_floor || ev_val.is_some() || fade_val.is_some() {
-        let fkey = fade_key(&entity, &world);
-        (
-            is_floor.then(|| fkey.clone()),
-            ev_val.map(|v| (fkey.clone(), v)),
-            fade_val.map(|v| (fkey.clone(), v)),
-            link.map(|l| (fkey, l)),
-        )
-    } else {
-        (None, None, None, None)
-    };
     Ok(BuiltPlacement {
         place: Place { model, visible, world, entity, shadow_mask, light_mask },
         owner,
-        floor_key,
-        data_event,
-        fade,
-        wall_link,
+        is_floor,
+        data_event: ev_val,
+        fade: fade_val,
+        wall_link: link,
     })
 }
 
@@ -2303,12 +2309,7 @@ fn build_all_placements_with(
     const PAR_MIN: usize = 2_048;
     let total_placements: usize = assemblies.iter().map(|d| d.placements.len()).sum();
     let total_ground: usize = assemblies.iter().map(|d| d.room_ground.len()).sum();
-    let mut places = Vec::with_capacity(total_placements + total_ground);
-    let mut owners: HashMap<[i64; 2], Vec<usize>> = HashMap::new();
-    let mut fade: HashMap<(String, [u64; 16]), (Arc<str>, Option<bool>, bool)> = HashMap::new();
-    let mut floor_model: HashSet<(String, [u64; 16])> = HashSet::new();
-    let mut data_event: HashMap<(String, [u64; 16]), (i64, Option<Arc<str>>, bool)> = HashMap::new();
-    let mut wall_link: HashMap<(String, [u64; 16]), [i64; 2]> = HashMap::new();
+    let mut out = BuiltPlacements { places: Vec::with_capacity(total_placements + total_ground), ..Default::default() };
     let data_event_on = std::env::var("D2R_DATA_EVENT_VIS").map_or(true, |v| v.trim() != "0");
     let wall_transparency_on = std::env::var_os("D2R_WALL_TRANSPARENCY").map_or(true, |v| v != "0");
     // Map each preset instance (`Arc::as_ptr(placement)`)
@@ -2352,31 +2353,19 @@ fn build_all_placements_with(
         .collect();
     let mut run_owner: Option<[i64; 2]> = None;
     let mut run_start: usize = 0;
-    let mut push_built = |places: &mut Vec<Place>, built: BuiltPlacement| {
-        if let Some(k) = built.floor_key {
-            floor_model.insert(k);
-        }
-        if let Some((k, v)) = built.data_event {
-            data_event.insert(k, v);
-        }
-        if let Some((k, v)) = built.fade {
-            fade.insert(k, v);
-        }
-        if let Some((k, v)) = built.wall_link {
-            wall_link.insert(k, v);
-        }
+    let mut push_built = |built: BuiltPlacement| {
+        let index = out.places.len();
+        let owner = out.push(built);
         if row_cache {
-            if run_owner != Some(built.owner) {
+            if run_owner != Some(owner) {
                 if let Some(prev) = run_owner {
-                    owners.entry(prev).or_default().extend(run_start..places.len());
+                    out.owners.entry(prev).or_default().extend(run_start..index);
                 }
-                run_owner = Some(built.owner);
-                run_start = places.len();
+                run_owner = Some(owner);
+                run_start = index;
             }
-            places.push(built.place);
         } else {
-            owners.entry(built.owner).or_default().push(places.len());
-            places.push(built.place);
+            out.owners.entry(owner).or_default().push(index);
         }
     };
     // Placement order of a multi-piece scene = the joined region assembly's order:
@@ -2438,14 +2427,14 @@ fn build_all_placements_with(
             });
             for chunk in chunks {
                 for built in chunk? {
-                    push_built(&mut places, built);
+                    push_built(built);
                 }
             }
             drop(push_built);
             if let Some(prev) = run_owner {
-                owners.entry(prev).or_default().extend(run_start..places.len());
+                out.owners.entry(prev).or_default().extend(run_start..out.places.len());
             }
-            return Ok(BuiltPlacements { places, owners, fade, floor_model, data_event, wall_link });
+            return Ok(out);
         }
     }
     let mut cache: PtrHashMap<usize, CachedModelRow> = PtrHashMap::default();
@@ -2462,14 +2451,14 @@ fn build_all_placements_with(
             } else {
                 build_placement(p, preset, anchor, pt, wall_transparency_on, data_event_on)?
             };
-            push_built(&mut places, built);
+            push_built(built);
         }
     }
     drop(push_built);
     if let Some(prev) = run_owner {
-        owners.entry(prev).or_default().extend(run_start..places.len());
+        out.owners.entry(prev).or_default().extend(run_start..out.places.len());
     }
-    Ok(BuiltPlacements { places, owners, fade, floor_model, data_event, wall_link })
+    Ok(out)
 }
 
 impl WindowScene {
@@ -3226,6 +3215,119 @@ mod scene_placements_par_tests {
     use super::*;
     use serde_json::json;
 
+    /// Isolate the placement transform and merge from file reads, assembly and GPU work.
+    /// Reuse the same preset rows, chunk boundaries and owner insertion for both layouts.
+    #[test]
+    #[ignore = "CPU placement comparison with installed game data (D2R_GAME_FILES)"]
+    fn installed_placement_prepare_and_merge() {
+        use crate::generation::{
+            assembly::{AssemblyInputs, DefinitionReader, InstalledCatalog, PresetFiles, Roots, assemble_typed},
+            seed_pairing::UserSeed, seed_world::{PlanOptions, SeedGenerator}, window_packets::PRESET_ANCHOR, world::ORIGIN_TILE,
+        };
+        use std::{mem::size_of, time::Instant};
+
+        // Independent pre-keyed reference. Each optional index entry carries its own key.
+        type Key = (String, [u64; 16]);
+        type Keyed = (
+            Place, [i64; 2], Option<Key>, Option<(Key, (i64, Option<Arc<str>>, bool))>,
+            Option<(Key, (Arc<str>, Option<bool>, bool))>, Option<(Key, [i64; 2])>,
+        );
+        fn keyed(b: BuiltPlacement) -> Keyed {
+            if !b.is_floor && b.data_event.is_none() && b.fade.is_none() {
+                return (b.place, b.owner, None, None, None, None);
+            }
+            let k = fade_key(&b.place.entity, &b.place.world);
+            (b.place, b.owner, b.is_floor.then(|| k.clone()), b.data_event.map(|v| (k.clone(), v)),
+                b.fade.map(|v| (k.clone(), v)), b.wall_link.map(|v| (k, v)))
+        }
+        fn insert(out: &mut BuiltPlacements, (place, owner, floor, event, fade, link): Keyed) -> [i64; 2] {
+            if let Some(k) = floor { out.floor_model.insert(k); }
+            if let Some((k, v)) = event { out.data_event.insert(k, v); }
+            if let Some((k, v)) = fade { out.fade.insert(k, v); }
+            if let Some((k, v)) = link { out.wall_link.insert(k, v); }
+            out.places.push(place);
+            owner
+        }
+        fn run<T: Send>(
+            rows: &[Placement], expected: &BuiltPlacements, label: &str,
+            pack: impl Fn(BuiltPlacement) -> T + Sync, push: impl Fn(&mut BuiltPlacements, T) -> [i64; 2],
+        ) {
+            let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+            let mut out = BuiltPlacements { places: Vec::with_capacity(rows.len()), ..Default::default() };
+            let start = Instant::now();
+            let chunks: Vec<Vec<T>> = std::thread::scope(|s| {
+                let pack = &pack;
+                let jobs: Vec<_> = rows.chunks(rows.len().div_ceil(workers)).map(|chunk| {
+                    s.spawn(move || {
+                        let (mut cache, mut last) = (PtrHashMap::default(), None);
+                        chunk.iter().map(|p| {
+                            pack(build_placement_cached(p, true, PRESET_ANCHOR, None, true, true, &mut cache, &mut last).unwrap())
+                        }).collect::<Vec<_>>()
+                    })
+                }).collect();
+                jobs.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let ready = Instant::now();
+            for (i, row) in chunks.into_iter().flatten().enumerate() {
+                let owner = push(&mut out, row);
+                out.owners.entry(owner).or_default().push(i);
+            }
+            let merged = Instant::now();
+            assert_eq!(out.owners, expected.owners);
+            assert_eq!(out.floor_model, expected.floor_model);
+            assert_eq!(out.data_event, expected.data_event);
+            assert_eq!(out.fade, expected.fade);
+            assert_eq!(out.wall_link, expected.wall_link);
+            assert_eq!(out.places.len(), expected.places.len());
+            for (a, b) in out.places.iter().zip(&expected.places) {
+                let facts = |p: &Place| (p.visible, p.shadow_mask, p.light_mask, p.world.map(|r| r.map(f64::to_bits)));
+                assert_eq!((&a.entity, &a.model, facts(a)), (&b.entity, &b.model, facts(b)));
+            }
+            eprintln!("{label} workers={workers} rows={} scratch_bytes={} prepare_us={} merge_us={}",
+                rows.len(), rows.len() * size_of::<T>(), (ready - start).as_micros(), (merged - ready).as_micros());
+        }
+
+        let files = d2r_assets::gamefiles::require();
+        let mut generator = SeedGenerator::open(files.mirror()).unwrap();
+        let plan = generator.level_plan(UserSeed::CommandLine(3), 0, 83, &PlanOptions::default()).unwrap().plan;
+        let layout = serde_json::to_value(plan.to_layout(generator.tables()).unwrap()).unwrap();
+        let inputs = AssemblyInputs {
+            catalog: &InstalledCatalog::from_paths(files.paths().map(str::to_owned)),
+            presets: &PresetFiles::from_lvlprest_txt(&String::from_utf8_lossy(&files.read("data/global/excel/lvlprest.txt").unwrap())).unwrap(),
+        };
+        let mut source = Roots::layout(files.mirror()).unwrap();
+        let doc = assemble_typed(&layout, ORIGIN_TILE, &inputs, &mut DefinitionReader::new(&mut source)).unwrap();
+        let serial = |p: &Placement| build_placement(p, true, PRESET_ANCHOR, None, true, true).unwrap();
+        let presets: Vec<_> = doc.placements.into_iter().filter(|p| p.placement.is_preset()).collect();
+        let (heavy, empty): (Vec<_>, Vec<_>) = presets.iter().cloned().partition(|p| {
+            let b = serial(p);
+            b.is_floor || b.fade.is_some() || b.data_event.is_some()
+        });
+        for (case, input) in [("mixed", presets), ("metadata", heavy), ("empty", empty)] {
+            assert!(!input.is_empty(), "missing {case} preset rows");
+            // Repeat smaller groups in order to exercise the parallel path with equal row counts.
+            let rows: Vec<_> = input.iter().cycle().take(16_384).cloned().collect();
+            let mut expected = BuiltPlacements::default();
+            for (i, p) in rows.iter().enumerate() {
+                let owner = insert(&mut expected, keyed(serial(p)));
+                expected.owners.entry(owner).or_default().push(i);
+            }
+            eprintln!("Travincal {case} source_rows={} floor={} fade={} events={} links={} first pair warmup",
+                input.len(), expected.floor_model.len(), expected.fade.len(), expected.data_event.len(), expected.wall_link.len());
+            for round in 0..5 {
+                let reference = || run(&rows, &expected, "keyed", keyed, insert);
+                let compact = || run(&rows, &expected, "compact", std::convert::identity, BuiltPlacements::push);
+                if round % 2 == 0 {
+                    reference();
+                    compact();
+                } else {
+                    compact();
+                    reference();
+                }
+            }
+        }
+    }
+
     #[test]
     fn scene_placements_par_gate_and_terrain_warm_gate() {
         assert!(scene_placements_par_for(None));
@@ -3235,6 +3337,55 @@ mod scene_placements_par_tests {
         assert!(terrain_warm_beside_for(None));
         assert!(terrain_warm_beside_for(Some("1")));
         assert!(!terrain_warm_beside_for(Some("0")));
+    }
+
+    #[test]
+    fn compact_placement_merge_uses_final_transform_and_last_matching_metadata() {
+        use std::mem::size_of;
+
+        // The entire scratch payload beyond Place fits in less than one extra world matrix.
+        let scratch = size_of::<BuiltPlacement>();
+        eprintln!("scene worker output: {scratch} bytes per placement, including {} bytes for Place", size_of::<Place>());
+        assert!(scratch < size_of::<Place>() + size_of::<Mat>());
+
+        let row = |target: &str, group: i64, x: i64| json!({
+            "resolvedModel": "data/hd/env/model/door.model",
+            "placement": {"kind": "preset", "originTiles": [10, 30]},
+            "offsetWorld": [80, 0, 160],
+            "model": {"visibleLayers": 1},
+            "components": [
+                {"type": "ModelDefinitionComponent", "floorModel": true, "ghostShadows": false},
+                {"type": "ChangeVisibilityOnDataEventComponent", "popGroup": group, "visibleOnEvent": true},
+                {"type": "FadeTargetComponent", "targetId": target},
+                {"type": "WallTransparencyComponent", "wallTileLocalCoord": {"x": x, "y": 2}}
+            ],
+            "transformChain": [{"entity": "door", "transform": {
+                "position": {"x": 1.5, "y": 2.0, "z": 4.0},
+                "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
+                "scale": {"x": 1.0, "y": 1.0, "z": 1.0}
+            }}]
+        });
+        let mut plain = row("plain", 1, 0);
+        plain["components"] = json!([]);
+        plain["offsetWorld"] = json!([240, 0, 160]);
+        let mut doc = AssembledPiece::from_json(&json!({
+            "placements": [row("first", 3, 5), plain, row("last", 7, 9)], "roomGround": []
+        })).unwrap();
+        // Put the matching receipts in different worker chunks.
+        let last = doc.placements.pop().unwrap();
+        let filler = doc.placements[1].clone();
+        doc.placements.resize(2047, filler);
+        doc.placements.push(last);
+        let walls = std::env::var_os("D2R_WALL_TRANSPARENCY").map_or(true, |v| v != "0");
+        let events = std::env::var("D2R_DATA_EVENT_VIS").map_or(true, |v| v.trim() != "0");
+        for (parallel, cached) in [(false, false), (true, false), (false, true), (true, true)] {
+            let built = build_all_placements_with(&[&doc], [12.5, -3.25, 44.0], parallel, cached).unwrap();
+            let key = fade_key("door", &built.places[0].world);
+            assert_eq!(built.floor_model, HashSet::from([key.clone()]));
+            assert_eq!(built.fade, HashMap::from([(key.clone(), (Arc::from("last"), Some(false), walls))]));
+            assert_eq!(built.wall_link.get(&key).copied(), walls.then_some([19, 32]));
+            assert_eq!(built.data_event.get(&key), events.then_some(&(7, None, true)));
+        }
     }
 
     #[test]

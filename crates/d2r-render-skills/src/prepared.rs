@@ -166,9 +166,20 @@ fn ensure_each_in(repo: &std::path::Path, cache: &d2r_assets::prepared::Cache) -
 /// Prepared bundle `fx-<key>` of an installed entry: (bundle folder, root for its relative paths).
 /// `None` when preparation is off or the entry is not installed (callers use the legacy package path).
 pub fn bundle(kind: &str, bundle_dir_name: &str) -> Option<(PathBuf, PathBuf)> {
-    let e = d2r_assets::prepared::get(kind)?;
+    entry_bundle(d2r_assets::prepared::get(kind)?, bundle_dir_name)
+}
+
+pub(crate) fn entry_bundle(e: &d2r_assets::prepared::Entry, bundle_dir_name: &str) -> Option<(PathBuf, PathBuf)> {
+    if matches!(bundle_dir_name, "" | "." | "..") || bundle_dir_name.contains(['/', '\\', ':']) {
+        return None;
+    }
     let b = e.dir.join("bundles").join(bundle_dir_name);
-    b.join("effect.d12").is_file().then(|| (b, e.dir.clone()))
+    let present = if e.is_bundled() {
+        e.files.contains_key(&format!("bundles/{bundle_dir_name}/effect.d12"))
+    } else {
+        b.join("effect.d12").is_file()
+    };
+    present.then(|| (b, e.dir.clone()))
 }
 
 /// Exp-orb bundles (package + soft chain): probe capture settings.

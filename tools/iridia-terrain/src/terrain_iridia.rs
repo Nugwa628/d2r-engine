@@ -195,7 +195,7 @@ pub fn prepare_prefix(s: &Sources) -> Result<PreparedPrefix, ShaderError> {
     .validate(&m)
     .map_err(|e| bad(e.to_string()))?;
     let compiler_identity = json!({"adapter_revision":REVISION,"iridia":"0.5.0",
-        "dxbc_lifter_version":iridia_dxbc::LIFTER_VERSION,"stock_naga":"30.0.1",
+        "dxbc_lifter_version":iridia_dxbc::LIFTER_VERSION,"stock_naga":"31.0.0",
         "locked_package_graph_sha256":sha256(include_bytes!("../Cargo.lock")),
         "sampling51_revision":sample_lod::SAMPLE_LOD_REVISION,
         "resource52_revision":resource_contract::RESOURCE_REVISION,

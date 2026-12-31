@@ -99,7 +99,16 @@ version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09ec2f926cc3060f09db9ebc5b52823d85268d24bb917e472c0c4bea35780a7d"
 dependencies = [
- "bit-vec",
+ "bit-vec 0.9.1",
+]
+
+[[package]]
+name = "bit-set"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "56d87354e4229f54a44f7bf2435906a4656dba36026ab6eaca629a2c436a691c"
+dependencies = [
+ "bit-vec 0.10.2",
 ]
 
 [[package]]
@@ -107,6 +116,12 @@ name = "bit-vec"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b71798fca2c1fe1086445a7258a4bc81e6e49dcd24c8d0dd9a1e57395b603f51"
+
+[[package]]
+name = "bit-vec"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72503af1e72be411d74ca45cd6b309878fcb35354e252fc2a3a8bda3a97082a0"
 
 [[package]]
 name = "bitflags"
@@ -228,6 +243,15 @@ checksum = "4356eba6976435498d05a311ee9fc486da3bc81c200d3f0d7dd9703b41913f92"
 dependencies = [
  "bytes",
  "memchr",
+]
+
+[[package]]
+name = "concurrent-queue"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
+dependencies = [
+ "crossbeam-utils",
 ]
 
 [[package]]
@@ -1451,6 +1475,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
+name = "macro_rules_attribute"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b3ae8f6d608c795738406608304d30a2dfbdc8e58e44f7ba43236da5208ded3c"
+dependencies = [
+ "macro_rules_attribute-proc_macro",
+ "pastey",
+]
+
+[[package]]
+name = "macro_rules_attribute-proc_macro"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
+
+[[package]]
 name = "matroska-demuxer"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1521,11 +1561,11 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "naga"
-version = "30.0.1"
-source = "git+https://github.com/Nugwa628/wgpu?rev=d35a7f303aad2bc110fe9075eaa2050814c55af7#d35a7f303aad2bc110fe9075eaa2050814c55af7"
+version = "31.0.0"
+source = "git+https://github.com/5andr0/wgpu?rev=553ac1dcd05339119c3c476cb191b6827ab9d1e4#553ac1dcd05339119c3c476cb191b6827ab9d1e4"
 dependencies = [
  "arrayvec",
- "bit-set",
+ "bit-set 0.11.1",
  "bitflags 2.13.2",
  "cfg-if",
  "cfg_aliases",
@@ -1535,7 +1575,7 @@ dependencies = [
  "indexmap",
  "libm",
  "log",
- "naga-types",
+ "naga-types 31.0.0",
  "num-traits",
  "once_cell",
  "petgraph",
@@ -1547,13 +1587,25 @@ dependencies = [
 
 [[package]]
 name = "naga-types"
-version = "30.0.1"
-source = "git+https://github.com/Nugwa628/wgpu?rev=d35a7f303aad2bc110fe9075eaa2050814c55af7#d35a7f303aad2bc110fe9075eaa2050814c55af7"
+version = "30.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14474170feb673cfb18b3565111a9869797cc1d290fb9ec969c53f5e1e231c6d"
 dependencies = [
  "hashbrown 0.17.1",
  "indexmap",
  "rustc-hash",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "naga-types"
+version = "31.0.0"
+source = "git+https://github.com/5andr0/wgpu?rev=553ac1dcd05339119c3c476cb191b6827ab9d1e4#553ac1dcd05339119c3c476cb191b6827ab9d1e4"
+dependencies = [
+ "bytemuck",
+ "hashbrown 0.17.1",
+ "indexmap",
+ "rustc-hash",
 ]
 
 [[package]]
@@ -1900,6 +1952,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "pastey"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a28d003a040eac4d70a6c40185593e79451f27a6e870dcdfb90b53fa7b2083b"
+
+[[package]]
 name = "petgraph"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1972,7 +2030,7 @@ version = "30.0.1"
 source = "git+https://github.com/5andr0/primase-naga?rev=daf648d48c185bffee2b619637166009022630a2#daf648d48c185bffee2b619637166009022630a2"
 dependencies = [
  "arrayvec",
- "bit-set",
+ "bit-set 0.10.0",
  "bitflags 2.13.2",
  "cfg-if",
  "cfg_aliases",
@@ -1982,7 +2040,7 @@ dependencies = [
  "indexmap",
  "libm",
  "log",
- "naga-types",
+ "naga-types 30.0.2",
  "num-traits",
  "once_cell",
  "petgraph",
@@ -2733,21 +2791,20 @@ dependencies = [
 
 [[package]]
 name = "wgpu"
-version = "30.0.1"
-source = "git+https://github.com/Nugwa628/wgpu?rev=d35a7f303aad2bc110fe9075eaa2050814c55af7#d35a7f303aad2bc110fe9075eaa2050814c55af7"
+version = "31.0.0"
+source = "git+https://github.com/5andr0/wgpu?rev=553ac1dcd05339119c3c476cb191b6827ab9d1e4#553ac1dcd05339119c3c476cb191b6827ab9d1e4"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.2",
  "bytemuck",
  "cfg-if",
  "cfg_aliases",
+ "concurrent-queue",
  "document-features",
  "hashbrown 0.17.1",
  "js-sys",
  "log",
  "naga",
- "parking_lot",
- "portable-atomic",
  "profiling",
  "raw-window-handle",
  "smallvec",
@@ -2757,17 +2814,18 @@ dependencies = [
  "web-sys",
  "wgpu-core",
  "wgpu-hal",
+ "wgpu-sync",
  "wgpu-types",
 ]
 
 [[package]]
 name = "wgpu-core"
-version = "30.0.1"
-source = "git+https://github.com/Nugwa628/wgpu?rev=d35a7f303aad2bc110fe9075eaa2050814c55af7#d35a7f303aad2bc110fe9075eaa2050814c55af7"
+version = "31.0.0"
+source = "git+https://github.com/5andr0/wgpu?rev=553ac1dcd05339119c3c476cb191b6827ab9d1e4#553ac1dcd05339119c3c476cb191b6827ab9d1e4"
 dependencies = [
  "arrayvec",
- "bit-set",
- "bit-vec",
+ "bit-set 0.11.1",
+ "bit-vec 0.10.2",
  "bitflags 2.13.2",
  "bytemuck",
  "cfg_aliases",
@@ -2776,47 +2834,56 @@ dependencies = [
  "indexmap",
  "log",
  "naga",
- "naga-types",
- "once_cell",
- "parking_lot",
- "portable-atomic",
+ "naga-types 31.0.0",
+ "num-traits",
  "profiling",
  "raw-window-handle",
  "rustc-hash",
+ "scopeguard",
  "smallvec",
  "thiserror 2.0.21",
  "wgpu-core-deps-apple",
- "wgpu-core-deps-windows-linux-android",
+ "wgpu-core-deps-linux-android-bsd",
+ "wgpu-core-deps-windows",
  "wgpu-hal",
  "wgpu-naga-bridge",
+ "wgpu-sync",
  "wgpu-types",
 ]
 
 [[package]]
 name = "wgpu-core-deps-apple"
-version = "30.0.1"
-source = "git+https://github.com/Nugwa628/wgpu?rev=d35a7f303aad2bc110fe9075eaa2050814c55af7#d35a7f303aad2bc110fe9075eaa2050814c55af7"
+version = "31.0.0"
+source = "git+https://github.com/5andr0/wgpu?rev=553ac1dcd05339119c3c476cb191b6827ab9d1e4#553ac1dcd05339119c3c476cb191b6827ab9d1e4"
 dependencies = [
  "wgpu-hal",
 ]
 
 [[package]]
-name = "wgpu-core-deps-windows-linux-android"
-version = "30.0.1"
-source = "git+https://github.com/Nugwa628/wgpu?rev=d35a7f303aad2bc110fe9075eaa2050814c55af7#d35a7f303aad2bc110fe9075eaa2050814c55af7"
+name = "wgpu-core-deps-linux-android-bsd"
+version = "31.0.0"
+source = "git+https://github.com/5andr0/wgpu?rev=553ac1dcd05339119c3c476cb191b6827ab9d1e4#553ac1dcd05339119c3c476cb191b6827ab9d1e4"
+dependencies = [
+ "wgpu-hal",
+]
+
+[[package]]
+name = "wgpu-core-deps-windows"
+version = "31.0.0"
+source = "git+https://github.com/5andr0/wgpu?rev=553ac1dcd05339119c3c476cb191b6827ab9d1e4#553ac1dcd05339119c3c476cb191b6827ab9d1e4"
 dependencies = [
  "wgpu-hal",
 ]
 
 [[package]]
 name = "wgpu-hal"
-version = "30.0.1"
-source = "git+https://github.com/Nugwa628/wgpu?rev=d35a7f303aad2bc110fe9075eaa2050814c55af7#d35a7f303aad2bc110fe9075eaa2050814c55af7"
+version = "31.0.0"
+source = "git+https://github.com/5andr0/wgpu?rev=553ac1dcd05339119c3c476cb191b6827ab9d1e4#553ac1dcd05339119c3c476cb191b6827ab9d1e4"
 dependencies = [
  "android_system_properties",
  "arrayvec",
  "ash",
- "bit-set",
+ "bit-set 0.11.1",
  "bitflags 2.13.2",
  "block2",
  "bytemuck",
@@ -2828,29 +2895,27 @@ dependencies = [
  "libloading 0.8.9",
  "log",
  "naga",
- "naga-types",
+ "naga-types 31.0.0",
  "objc2",
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation",
  "objc2-metal",
  "objc2-quartz-core",
- "once_cell",
  "ordered-float",
- "parking_lot",
- "portable-atomic",
- "portable-atomic-util",
  "profiling",
  "range-alloc",
  "raw-window-handle",
  "raw-window-metal",
  "renderdoc-sys",
+ "scopeguard",
  "sha2 0.10.9",
  "smallvec",
  "static_assertions",
  "structured-zstd",
  "thiserror 2.0.21",
  "wgpu-naga-bridge",
+ "wgpu-sync",
  "wgpu-types",
  "windows",
  "windows-core",
@@ -2858,23 +2923,37 @@ dependencies = [
 
 [[package]]
 name = "wgpu-naga-bridge"
-version = "30.0.1"
-source = "git+https://github.com/Nugwa628/wgpu?rev=d35a7f303aad2bc110fe9075eaa2050814c55af7#d35a7f303aad2bc110fe9075eaa2050814c55af7"
+version = "31.0.0"
+source = "git+https://github.com/5andr0/wgpu?rev=553ac1dcd05339119c3c476cb191b6827ab9d1e4#553ac1dcd05339119c3c476cb191b6827ab9d1e4"
 dependencies = [
  "naga",
  "wgpu-types",
 ]
 
 [[package]]
+name = "wgpu-sync"
+version = "31.0.0"
+source = "git+https://github.com/5andr0/wgpu?rev=553ac1dcd05339119c3c476cb191b6827ab9d1e4#553ac1dcd05339119c3c476cb191b6827ab9d1e4"
+dependencies = [
+ "cfg-if",
+ "lock_api",
+ "once_cell",
+ "parking_lot",
+ "portable-atomic",
+ "portable-atomic-util",
+]
+
+[[package]]
 name = "wgpu-types"
-version = "30.0.1"
-source = "git+https://github.com/Nugwa628/wgpu?rev=d35a7f303aad2bc110fe9075eaa2050814c55af7#d35a7f303aad2bc110fe9075eaa2050814c55af7"
+version = "31.0.0"
+source = "git+https://github.com/5andr0/wgpu?rev=553ac1dcd05339119c3c476cb191b6827ab9d1e4#553ac1dcd05339119c3c476cb191b6827ab9d1e4"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
  "js-sys",
  "log",
- "naga-types",
+ "macro_rules_attribute",
+ "naga-types 31.0.0",
  "raw-window-handle",
  "static_assertions",
  "web-sys",

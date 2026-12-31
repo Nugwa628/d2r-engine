@@ -4,7 +4,7 @@ use crate::map_particles::castapi::{self, MissileEventKind};
 use crate::map_player_hit as player;
 use crate::map_units::{D2Seed, UnitEventKind, UnitKind, UnitRegistry, with_units};
 use crate::prepared::packaging;
-use d2r_assets::prepared::{Cache, ExtractedRoots, Inputs, Mode, Outputs, Preparer};
+use d2r_assets::prepared::{Cache, InstalledGame, Inputs, Mode, Outputs, Preparer};
 use d2r_game::missile_collision::mask::MISSILE_BARRIER;
 use d2r_game::walkability::CollisionGrid;
 
@@ -31,7 +31,13 @@ impl Preparer for HammerPack {
             default_mesh_adapter: true, variant_seeds: variant_seeds(), ..Default::default()
         };
         let spec = missile_pack_spec(&self.0);
-        packaging::pack_with(&session, &spec, &missile_pack_options(&spec, &self.0, options), out)?;
+        // This isolated cast pack is outside the installed core catalogue. Publish the
+        // actual files that the cast loader opens, including small aura bundles.
+        let mut files = Outputs::default();
+        packaging::pack_with(&session, &spec, &missile_pack_options(&spec, &self.0, options), &mut files)?;
+        for (name, data) in files.into_files() {
+            out.put_streamed(&name, data)?;
+        }
         Ok(())
     }
 }
@@ -54,7 +60,7 @@ fn installed_blessed_hammer_ordinary_release_spiral_contacts_and_retires() {
     let mut native = BTreeMap::new();
     for plan in plans.values() {
         let plan = plan.as_ref().unwrap();
-        let entry = cache.ensure(&HammerPack(plan.clone()), &ExtractedRoots(vec![extracted.clone()])).unwrap();
+        let entry = cache.ensure(&HammerPack(plan.clone()), &InstalledGame).unwrap();
         let key = plan.program.clone();
         let effect = ParticleEffect::load(&key, &entry.path(&format!("bundles/fx-{}", plan.bundle_key())), &entry.path("")).unwrap();
         if plan.skill == ID {

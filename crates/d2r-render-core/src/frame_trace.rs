@@ -304,7 +304,7 @@ pub fn mark(what: impl Into<String>) {
 }
 
 /// GPU pass names, in timestamp order of the pairs (`frame_gpu::Pass` has the same order).
-pub const GPU_PASSES: [&str; 18] = ["shadow", "terrain", "standard", "grass", "assao", "ppr", "water", "foliage", "hair", "particles", "display", "smaa", "nr", "terrain_colour", "probe", "grass_place", "grass_draw", "clutter"];
+pub const GPU_PASSES: [&str; 25] = ["shadow", "terrain", "standard", "grass", "assao", "ppr", "water", "foliage", "hair", "particles", "display", "smaa", "nr", "terrain_colour", "probe", "grass_place", "grass_draw", "clutter", "grass_visibility", "grass_mask", "grass_lighting", "standard_props", "standard_alpha", "standard_foliage", "standard_actors"];
 /// Columns from this index on are nested inside an earlier pass (perf grass split) and stay out of the sum.
 pub const GPU_NESTED_FROM: usize = 15;
 /// Finished GPU frames waiting for a row (formatted columns without the leading comma).

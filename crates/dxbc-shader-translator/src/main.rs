@@ -522,9 +522,9 @@ fn end_with_parent() {
     }
     let Some(parent) = std::env::var(rpc::SERVE_PARENT_ENV).ok().and_then(|p| p.parse::<u32>().ok()) else { return };
     // SAFETY: PR_SET_PDEATHSIG only sets this process's own parent-death signal.
-    unsafe { prctl(PR_SET_PDEATHSIG, SIGTERM, 0 as core::ffi::c_ulong, 0 as core::ffi::c_ulong, 0 as core::ffi::c_ulong) };
+    let status = unsafe { prctl(PR_SET_PDEATHSIG, SIGTERM, 0 as core::ffi::c_ulong, 0 as core::ffi::c_ulong, 0 as core::ffi::c_ulong) };
     // The client may have ended before the call above.
-    if std::os::unix::process::parent_id() != parent {
+    if status != 0 || std::os::unix::process::parent_id() != parent {
         std::process::exit(1);
     }
 }

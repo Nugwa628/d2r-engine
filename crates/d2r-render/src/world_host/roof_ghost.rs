@@ -36,6 +36,7 @@ impl RoofGhost {
                 dimension: wgpu::TextureDimension::D2,
                 format: crate::map_terrain::scene_depth_format(),
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             });
             let depth_view = depth.create_view(&Default::default());

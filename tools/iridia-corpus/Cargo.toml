@@ -19,5 +19,5 @@ debug = 0
 # without these lines its Cargo.lock names the crates.io packages. Bump the revs together with the engine's
 # block (Cargo.toml, BEGIN patched-crates).
 [patch.crates-io]
-naga = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
-naga-types = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
+naga = { git = "https://github.com/5andr0/wgpu", rev = "553ac1dcd05339119c3c476cb191b6827ab9d1e4" }
+naga-types = { git = "https://github.com/5andr0/wgpu", rev = "553ac1dcd05339119c3c476cb191b6827ab9d1e4" }

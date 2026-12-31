@@ -736,8 +736,8 @@ fn resolve_monster_missile(read: Read, tables: &MonsterTables, missile_name: &st
 
 fn server_pose(id: u32) -> Option<([f32; 3], Option<f32>)> {
     crate::map_external_units::with_external_units(|s| {
-        s.iter()
-            .filter_map(|(k, u)| crate::world_frame::server_unit(k).filter(|(sid, _)| *sid == id).map(|(_, g)| (g, (u.pos, u.facing))))
+        s.poses()
+            .filter_map(|(k, pose)| crate::world_frame::server_unit(k).filter(|(sid, _)| *sid == id).map(|(_, g)| (g, pose)))
             .max_by_key(|(g, _)| *g)
             .map(|(_, p)| p)
     })
@@ -2207,14 +2207,9 @@ fn resolve_trap_aim(
         })
 }
 
-/// The external unit position of a server id (latest generation).
+/// The position of a server id (latest generation).
 fn server_pos(id: u32) -> Option<[f32; 3]> {
-    crate::map_external_units::with_external_units(|s| {
-        s.iter()
-            .filter_map(|(k, u)| crate::world_frame::server_unit(k).filter(|(sid, _)| *sid == id).map(|(_, g)| (g, u.pos)))
-            .max_by_key(|(g, _)| *g)
-            .map(|(_, p)| p)
-    })
+    server_pose(id).map(|(pos, _)| pos)
 }
 
 /// [`server_pos`] of a unit that is still alive.
@@ -2600,6 +2595,26 @@ mod tests {
                 "expected CASC particle plan for {missile}, got {resolved:?}"
             );
         }
+    }
+
+    /// A monster missile that is a plain model is registered for drawing when it is resolved.
+    #[test]
+    fn a_monster_model_missile_is_registered() {
+        let read = |p: &str| -> Result<Vec<u8>, String> {
+            let text = match p {
+                "data/global/excel/monstats.txt" => "Id\tBaseId\n",
+                "data/global/excel/skills.txt" => "skill\t*Id\n",
+                "data/global/excel/missiles.txt" => "Missile\t*ID\tVel\tRange\ntestjavelin\t0\t24\t40\n",
+                MISSILES_JSON => r#"{"testjavelin":"m"}"#,
+                "data/hd/missiles/m.json" => r#"{"entities":[{"components":[{"type":"ModelDefinitionComponent","filename":"m.model"}]}]}"#,
+                "m.model" => "",
+                _ => return Err(format!("{p} missing")),
+            };
+            Ok(text.as_bytes().to_vec())
+        };
+        let tables = MonsterTables::load(&read).unwrap();
+        assert!(matches!(resolve_monster_missile(&read, &tables, "testjavelin", ""), Some(MonsterMissileSpec::Model { .. })));
+        assert!(super::super::modelmissile::is_registered("testjavelin"), "the scene can draw the launched model");
     }
 
     /// A monster missile flies at its missiles.txt velocity with the classic 75 % scale applied once, as a particle

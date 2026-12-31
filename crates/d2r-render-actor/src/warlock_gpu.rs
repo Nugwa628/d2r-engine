@@ -897,6 +897,7 @@ impl WarlockOutlinePass {
             dimension: wgpu::TextureDimension::D2,
             format: r11,
             usage,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let rt_b = device.create_texture(&wgpu::TextureDescriptor {
@@ -907,6 +908,7 @@ impl WarlockOutlinePass {
             dimension: wgpu::TextureDimension::D2,
             format: r11,
             usage,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let rt_a_view = rt_a.create_view(&Default::default());
@@ -920,6 +922,7 @@ impl WarlockOutlinePass {
                 dimension: wgpu::TextureDimension::D2,
                 format: hdr_format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             });
             let view = tex.create_view(&Default::default());

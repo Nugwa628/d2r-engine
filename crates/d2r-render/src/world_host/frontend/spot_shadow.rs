@@ -107,6 +107,7 @@ impl SpotShadows {
         let backend = match owner.backend() {
             wgpu::Backend::Dx12 => "dx12",
             wgpu::Backend::Vulkan => "vulkan",
+            wgpu::Backend::Metal => "metal",
             b => return Err(format!("no original spot caster program for {b:?}")),
         };
         let depth = sh::depth_policy();
@@ -121,6 +122,7 @@ impl SpotShadows {
             dimension: wgpu::TextureDimension::D2,
             format: sh::SHADOW_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let spot_view = maps.create_view(&wgpu::TextureViewDescriptor {

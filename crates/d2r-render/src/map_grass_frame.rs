@@ -38,6 +38,27 @@ use crate::{Error, Result};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+#[path = "map_grass_frame/selector_copy.rs"]
+mod selector_copy;
+use selector_copy::SelectorCopy;
+#[cfg(all(test, feature = "map-scene"))]
+#[path = "map_grass_frame/ring_readback.rs"]
+mod ring_readback;
+#[cfg(all(test, feature = "map-scene"))]
+#[path = "map_grass_frame/placement_check.rs"]
+mod placement_check;
+#[cfg(all(test, feature = "map-scene"))]
+#[path = "map_grass_frame/force.rs"]
+mod force;
+#[cfg(feature = "map-scene")]
+#[path = "map_grass_frame/materials.rs"]
+mod materials;
+
+pub(crate) fn mixed_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(feature = "map-scene") && std::env::var("D2R_GRASS_MIXED").map_or(true, |v| v != "0"))
+}
+
 /// `D2R_GRASS_TRACE=1` logs one `grass trace` line per frame with the frame
 /// placement's inputs (clock row, wind, host window, ring copies, square, Clutter domain, CB digests).
 pub fn trace() -> bool {
@@ -146,9 +167,30 @@ pub struct FrameRing {
     zero: wgpu::Texture,
     block: u32,
     /// Per slot (z * 18 + x): the cell and current source of its layer block.
-    held: Mutex<Vec<Option<([i32; 2], wgpu::Texture)>>>,
+    held: Mutex<Vec<Option<([i32; 2], wgpu::Texture, u8)>>>,
+    transfer: std::sync::OnceLock<SelectorCopy>,
+    invalidate: std::sync::atomic::AtomicBool,
     /// (blocks copied, zero blocks written) since start.
     pub counts: Mutex<[u64; 2]>,
+}
+
+/// Physical slots, shared by grass and clutter placement. A zero layer texel
+/// alone still selects material zero, which can produce real instances.
+#[derive(Default)]
+struct PendingCells([u32; 12]);
+
+impl PendingCells {
+    fn mark(&mut self, slot: usize) {
+        self.0[slot / 32] |= 1 << (slot % 32);
+    }
+
+    #[cfg(any(feature = "map-scene", test))]
+    fn apply(&self, cb10: &mut [u8]) {
+        for (dst, bits) in cb10[4 * 16..7 * 16].chunks_exact_mut(4).zip(self.0) {
+            let existing = u32::from_le_bytes(dst[..].try_into().unwrap());
+            dst.copy_from_slice(&(existing | bits).to_le_bytes());
+        }
+    }
 }
 
 impl FrameRing {
@@ -158,7 +200,11 @@ impl FrameRing {
             return Err(bad(format!("ring extent {extent:?}")));
         }
         let block = extent[0] / RING as u32;
-        let tex = |label, w| {
+        let tex = |label, w, selectors| {
+            let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC;
+            if selectors && mixed_enabled() && SelectorCopy::supported(device, format) {
+                usage |= wgpu::TextureUsages::STORAGE_BINDING;
+            }
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d { width: w, height: w, depth_or_array_layers: 1 },
@@ -166,12 +212,21 @@ impl FrameRing {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+                usage,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             })
         };
         // New textures are zero-initialized: every slot starts as a zero block.
-        Ok(Self { textures: [tex("grass frame ring t35", extent[0]), tex("grass frame ring t36", extent[0])], zero: tex("grass frame zero block", block), block, held: Mutex::new(vec![None; (RING * RING) as usize]), counts: Mutex::new([0; 2]) })
+        Ok(Self {
+            textures: [tex("grass frame ring t35", extent[0], false), tex("grass frame ring t36", extent[0], true)],
+            zero: tex("grass frame zero block", block, false),
+            block,
+            held: Mutex::new(vec![None; (RING * RING) as usize]),
+            transfer: Default::default(),
+            invalidate: Default::default(),
+            counts: Mutex::new([0; 2]),
+        })
     }
     pub fn textures(&self) -> &[wgpu::Texture; 2] {
         &self.textures
@@ -194,7 +249,14 @@ impl FrameRing {
     /// Fills the slots for the square at `origin`; `source(c)` gives a bound window ring pair that
     /// holds cell c. Returns (blocks copied now, cells without a source).
     pub fn update(&self, encoder: &mut wgpu::CommandEncoder, origin: [i32; 2], mut source: impl FnMut([i32; 2]) -> Option<[wgpu::Texture; 2]>) -> Result<[u32; 2]> {
+        self.update_slots(None, encoder, origin, |c, _| source(c).map(|textures| (textures, 0))).map(|(counts, _)| counts)
+    }
+
+    fn update_slots(&self, device: Option<&wgpu::Device>, encoder: &mut wgpu::CommandEncoder, origin: [i32; 2], mut source: impl FnMut([i32; 2], usize) -> Option<([wgpu::Texture; 2], u8)>) -> Result<([u32; 2], PendingCells)> {
+        let mut pending = PendingCells::default();
         let mut held = self.held.lock().map_err(|_| bad("ring poisoned"))?;
+        let reset = self.invalidate.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let mut transfers: Vec<(wgpu::Texture, Vec<(u32, u32, u8)>)> = Vec::new();
         let (mut copied, mut missing, mut zeroed) = (0u32, 0u32, 0u32);
         let b = self.block;
         let extent = wgpu::Extent3d { width: b, height: b, depth_or_array_layers: 1 };
@@ -203,20 +265,31 @@ impl FrameRing {
                 let c = Self::cell(origin, [sx, sz]);
                 let slot = (sz * RING + sx) as usize;
                 let (x, y) = (sx as u32 * b, sz as u32 * b);
-                let src = source(c).filter(|s| s.iter().zip(&self.textures).all(|(a, d)| a.format() == d.format() && a.width() == d.width() && a.height() == d.height()));
+                let src = source(c, slot).filter(|(s, _)| s.iter().zip(&self.textures).all(|(a, d)| a.format() == d.format() && a.width() == d.width() && a.height() == d.height()));
                 match src {
-                    Some(s) => {
-                        if !held[slot].as_ref().is_some_and(|(cell, layer)| *cell == c && *layer == s[1]) {
-                            for (a, d) in s.iter().zip(&self.textures) {
-                                encoder.copy_texture_to_texture(at(a, x, y), at(d, x, y), extent);
+                    Some((s, selector)) => {
+                        let same = held[slot].as_ref().filter(|(cell, layer, _)| *cell == c && *layer == s[1]);
+                        if !same.is_some_and(|(_, _, last)| *last == selector) {
+                            if same.is_none() {
+                                encoder.copy_texture_to_texture(at(&s[0], x, y), at(&self.textures[0], x, y), extent);
                             }
-                            held[slot] = Some((c, s[1].clone()));
+                            if selector == 0 {
+                                encoder.copy_texture_to_texture(at(&s[1], x, y), at(&self.textures[1], x, y), extent);
+                            } else {
+                                let i = transfers.iter().position(|(t, _)| *t == s[1]).unwrap_or_else(|| {
+                                    transfers.push((s[1].clone(), Vec::new()));
+                                    transfers.len() - 1
+                                });
+                                transfers[i].1.push((sx as u32, sz as u32, selector));
+                            }
+                            held[slot] = Some((c, s[1].clone(), selector));
                             copied += 1;
                         }
                     }
                     None => {
                         missing += 1;
-                        if held[slot].is_some() {
+                        pending.mark(slot);
+                        if reset || held[slot].is_some() {
                             for d in &self.textures {
                                 encoder.copy_texture_to_texture(at(&self.zero, 0, 0), at(d, x, y), extent);
                             }
@@ -227,11 +300,20 @@ impl FrameRing {
                 }
             }
         }
+        for (src, blocks) in transfers {
+            let device = device.expect("nonzero material slots require the transfer device");
+            let copy = self.transfer.get_or_init(|| SelectorCopy::new(device));
+            if let Err(e) = copy.record(device, encoder, &src, &self.textures[1], &blocks) {
+                held.fill(None);
+                self.invalidate.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Err(e);
+            }
+        }
         if let Ok(mut n) = self.counts.lock() {
             n[0] += u64::from(copied);
             n[1] += u64::from(zeroed);
         }
-        Ok([copied, missing])
+        Ok(([copied, missing], pending))
     }
 }
 
@@ -241,6 +323,9 @@ fn at(t: &wgpu::Texture, x: u32, y: u32) -> wgpu::TexelCopyTextureInfo<'_> {
 
 /// A bound grass window as the frame sees it.
 pub struct FrameWindow {
+    /// Only mixed windows need a per-cell terrain material lookup.
+    #[cfg(feature = "map-scene")]
+    pub(super) tile_biomes: super::GrassOwners,
     pub(super) town_density: Option<super::town_grass_density::TownDensity>,
     /// Window origin in cells (CB10[47].zw / 10 of its packet constants).
     pub cells: [i32; 2],
@@ -262,12 +347,36 @@ impl FrameWindow {
     }
 }
 
+/// Prefer the window that supplies the centre cell. While it streams in, keep
+/// drawing the nearest part of the ring that still has terrain. Break ties by
+/// the same key order as the texture copy, independent of bind order.
+fn ring_host<'a>(origin: [i32; 2], windows: impl Iterator<Item = (&'a str, [i32; 2])>) -> Option<&'a str> {
+    windows.filter_map(|(key, cells)| {
+        let mut distance = 0;
+        for axis in 0..2 {
+            let start = i64::from(cells[axis]) - i64::from(origin[axis]);
+            let end = start + i64::from(RING);
+            if start >= i64::from(RING) || end <= 0 {
+                return None;
+            }
+            let centre = i64::from(RING / 2);
+            let delta = centre - centre.clamp(start, end - 1);
+            distance += delta * delta;
+        }
+        Some((distance, key))
+    }).min().map(|(_, key)| key)
+}
+
 /// The frame's grass state: one placement, the frame ring, one draw set.
 pub struct FrameGrass {
+    #[cfg(all(test, feature = "map-scene"))]
+    lit_probe: Mutex<placement_check::LitProbe>,
     placement: pl::WindowPlacement,
     template: [Vec<u8>; 4],
     wind: [f32; 8],
     ring: FrameRing,
+    #[cfg(feature = "map-scene")]
+    materials: Mutex<materials::Materials>,
     windows: Mutex<HashMap<String, FrameWindow>>,
     host: Mutex<Option<(String, gd::WindowGrass)>>,
     square: Mutex<Option<h::HeightSquare>>,
@@ -295,6 +404,31 @@ impl PreparedFrameGrassBinding<'_> {
 }
 
 impl FrameGrass {
+    #[cfg(all(test, feature = "map-scene"))]
+    pub(crate) fn mixed_ring_ready(&self) -> bool {
+        self.materials.lock().unwrap().combined.is_some()
+    }
+
+    #[cfg(all(test, feature = "map-scene"))]
+    pub(crate) fn complete_ring(&self) -> bool {
+        self.ring.held.lock().unwrap().iter().all(Option::is_some)
+    }
+
+    /// Attribute resident layer blocks to the source texture actually copied into the ring.
+    #[cfg(all(test, feature = "map-scene"))]
+    pub(crate) fn biome_coverage(&self) -> (Option<String>, std::collections::BTreeMap<String, usize>) {
+        let windows = self.windows.lock().unwrap();
+        let held = self.ring.held.lock().unwrap();
+        let host = self.host_key.lock().unwrap().as_ref().and_then(|k| windows.get(k)).map(|w| w.biome.clone());
+        let mut counts = std::collections::BTreeMap::new();
+        for (cell, source, _) in held.iter().flatten() {
+            if let Some(window) = windows.values().find(|w| w.holds(*cell) && w.ring[1] == *source) {
+                *counts.entry(window.biome.clone()).or_default() += 1;
+            }
+        }
+        (host, counts)
+    }
+
     /// Prepare the active host's lighting group within the caller's wgpu error scopes.
     pub fn prepare_host_binding(
         &self,
@@ -331,10 +465,14 @@ impl FrameGrass {
             template,
             wind,
             ring: frame_ring,
+            #[cfg(feature = "map-scene")]
+            materials: Default::default(),
             windows: Mutex::default(),
             host: Mutex::default(),
             square: Mutex::default(),
             probe,
+            #[cfg(all(test, feature = "map-scene"))]
+            lit_probe: Mutex::default(),
             status: Mutex::new("grass frame waiting for the first frame".into()),
             #[cfg(feature = "map-scene")]
             clutter: Default::default(),
@@ -343,16 +481,36 @@ impl FrameGrass {
     }
     pub fn register(&self, key: &str, w: FrameWindow) {
         if let Ok(mut m) = self.windows.lock() {
-            m.insert(key.to_string(), w);
+            let replaced = m.insert(key.to_string(), w).is_some();
+            #[cfg(feature = "map-scene")]
+            if mixed_enabled() {
+                self.materials.lock().unwrap().origin = None;
+            }
+            if replaced {
+                *self.host.lock().unwrap() = None;
+            }
         }
     }
     /// The window left: its ring is no longer a copy source and its draw set is dropped.
     pub fn unregister(&self, key: &str) {
+        #[cfg(feature = "map-scene")]
+        let mut retired = false;
         if let Ok(mut m) = self.windows.lock() {
-            m.remove(key);
+            let _old = m.remove(key);
+            #[cfg(feature = "map-scene")]
+            if let Some(old) = _old.filter(|_| mixed_enabled()) {
+                let mut materials = self.materials.lock().unwrap();
+                materials.origin = None;
+                if materials.atlases.iter().any(|(_, t)| t == &old.atlas) && !m.values().any(|w| w.atlas == old.atlas) {
+                    *materials = Default::default();
+                    retired = true;
+                }
+            }
         }
+        #[cfg(not(feature = "map-scene"))]
+        let retired = false;
         if let Ok(mut host) = self.host.lock() {
-            if host.as_ref().is_some_and(|(k, _)| k == key) {
+            if retired || host.as_ref().is_some_and(|(k, _)| k == key) {
                 *host = None;
             }
         }
@@ -364,15 +522,20 @@ impl FrameGrass {
     pub fn status(&self) -> String {
         self.status.lock().map(|s| s.clone()).unwrap_or_default()
     }
-    /// The key of the bound window holding the player's cell for `player` (first by
-    /// key order): the window whose bank and draw set the frame uses.
+    /// Use the same resident window for both the lighting bank and the draw set.
     pub fn host_for(&self, player: [f32; 3]) -> Option<String> {
-        let pc = ring_origin([player[0], player[2]]).map(|v| v + RING / 2);
+        let origin = ring_origin([player[0], player[2]]);
         let windows = self.windows.lock().ok()?;
-        let mut hosts: Vec<_> = windows.iter().filter(|(_, w)| w.holds(pc)).map(|(k, _)| k.clone()).collect();
-        hosts.sort();
-        hosts.into_iter().next()
+        ring_host(origin, windows.iter().map(|(k, w)| (k.as_str(), w.cells))).map(str::to_owned)
     }
+    #[cfg(feature = "map-scene")]
+    pub(crate) fn prepare_clutter_blend(&self, encoder: &mut wgpu::CommandEncoder, donor: Option<&crate::map_foliage_stream::FoliageWindow>) -> Result<()> {
+        if let Some(c) = self.materials.lock().map_err(|_| bad("materials poisoned"))?.combined.as_ref() {
+            c.prepare_foliage_blend(encoder, donor.map(|w| &w.gpu));
+        }
+        Ok(())
+    }
+
     /// The key of the window whose draw set the last frame used.
     pub fn host_key(&self) -> Option<String> {
         self.host_key.lock().ok().and_then(|k| k.clone())
@@ -389,6 +552,10 @@ impl FrameGrass {
         if crate::grass_probe::on("noclutter") {
             return Ok(0); // 1208 probe (diagnostics, OFF by default)
         }
+        #[cfg(feature = "map-scene")]
+        if let Some(c) = self.materials.lock().map_err(|_| bad("materials poisoned"))?.combined.as_ref() {
+            return c.record_draw(device, pass, &foliage.gpu, &shared.zero, &shared.samplers);
+        }
         match self.clutter.lock().map_err(|_| bad("clutter poisoned"))?.as_ref() {
             Some((c, Some(w))) => c.record_draw(device, pass, w, &foliage.gpu, &shared.zero, &shared.samplers),
             _ => Ok(0),
@@ -400,6 +567,10 @@ impl FrameGrass {
         if crate::grass_probe::on("noclutter") {
             return Ok(0); // 1208 probe (diagnostics, OFF by default)
         }
+        #[cfg(feature = "map-scene")]
+        if let Some(c) = self.materials.lock().map_err(|_| bad("materials poisoned"))?.combined.as_ref() {
+            return c.record_extra(device, pass, &foliage.gpu, &shared.zero, &shared.samplers, which);
+        }
         match self.clutter.lock().map_err(|_| bad("clutter poisoned"))?.as_ref() {
             Some((c, Some(w))) => c.record_extra(device, pass, w, &foliage.gpu, &shared.zero, &shared.samplers, which),
             _ => Ok(0),
@@ -410,6 +581,9 @@ impl FrameGrass {
         if crate::grass_probe::on("noclutter") {
             return Ok(0); // 1208 probe (diagnostics, OFF by default)
         }
+        if let Some(c) = self.materials.lock().map_err(|_| bad("materials poisoned"))?.combined.as_ref() {
+            return c.record_terrain_extra(&d.grass_clutter, pass, frame, which);
+        }
         match self.clutter.lock().map_err(|_| bad("clutter poisoned"))?.as_ref() {
             Some((domain, Some(window))) => domain.record_terrain_extra(&d.grass_clutter, pass, window, frame, which),
             _ => Ok(0),
@@ -418,6 +592,9 @@ impl FrameGrass {
     /// Device bytes of the frame's own Clutter buffers.
     #[cfg(feature = "map-scene")]
     pub fn clutter_bytes(&self) -> u64 {
+        if let Some(c) = self.materials.lock().unwrap().combined.as_ref() {
+            return c.bytes();
+        }
         self.clutter.lock().ok().and_then(|s| s.as_ref().and_then(|(_, w)| w.as_ref().map(|w| w.place.bytes()))).unwrap_or(0)
     }
     /// One frame: frame ring, constants, height pass, placement, strip probe, draw set.
@@ -433,36 +610,85 @@ impl FrameGrass {
         }
         let origin = ring_origin([player[0], player[2]]);
         let term = row47_term(player[1], bank_view_row2(bank));
-        let pc = ring_origin([player[0], player[2]]).map(|v| v + RING / 2);
         #[cfg(feature = "map-scene")]
         let mut clutter_sources = std::collections::BTreeMap::new();
         #[cfg(feature = "map-scene")]
         let mut host_clutter = None;
-        let (copied, missing, host_key, host_cb11, town_density) = {
+        let mut selectors = [0u8; 324];
+        let mut rebuild = false;
+        #[cfg(feature = "map-scene")]
+        let mut rows: [Option<Arc<[u8]>>; 4] = Default::default();
+        let (copied, missing, host_key, host_cb11, town_density, _pending) = {
             let mut all_town = true;
             let windows = self.windows.lock().map_err(|_| bad("windows poisoned"))?;
-            let [copied, missing] = self.ring.update(encoder, origin, |c| {
+            let host_key = ring_host(origin, windows.iter().map(|(k, w)| (k.as_str(), w.cells))).map(str::to_owned);
+            let mut atlases: Vec<(u32, wgpu::Texture)> = Vec::new();
+            #[cfg(feature = "map-scene")]
+            if mixed_enabled() && !matches!(gd::lit_mode(), gd::LitMode::Replay) {
+                let mut state = self.materials.lock().map_err(|_| bad("materials poisoned"))?;
+                if state.origin != Some(origin) {
+                    let plan = host_key.as_ref()
+                        .filter(|key| materials::crossing_material(&windows[*key].biome) && windows[*key].tile_biomes.verified(&windows[*key].biome))
+                        .and_then(|_| materials::Plan::resolve(origin, &windows, &self.ring.textures[1], &state.slots));
+                    state.cached = None;
+                    if let Some(plan) = plan {
+                        let domains = plan.domains();
+                        if !state.combined.as_ref().is_some_and(|c| c.matches(&domains)) {
+                            state.combined = crate::map_clutter_draw::CombinedClutter::bind(device, &d.placement, &self.placement, &domains)
+                                .unwrap_or_else(|e| { if trace() { eprintln!("grass mixed frame unavailable: {e}"); } None });
+                        }
+                        if state.combined.is_some() {
+                            rebuild = !plan.same_atlases(&state);
+                            let mut cached = Box::new(materials::Cached { selectors: plan.selectors, rows: Default::default() });
+                            for (slot, w) in &plan.materials {
+                                cached.rows[*slot as usize] = Some(w.grass_cb11.clone());
+                            }
+                            state.cached = Some(cached);
+                            if rebuild {
+                                state.atlases = plan.materials.iter().map(|(i, w)| (u32::from(*i), w.atlas.clone())).collect();
+                                state.slots = plan.slots;
+                            }
+                        }
+                    }
+                    if state.cached.is_none() && !state.atlases.is_empty() {
+                        *state = Default::default();
+                        rebuild = true;
+                    }
+                    state.origin = Some(origin);
+                }
+                if let Some(cached) = &state.cached {
+                    selectors = cached.selectors;
+                    rows.clone_from(&cached.rows);
+                    if rebuild || self.host.lock().map_err(|_| bad("host poisoned"))?.as_ref().map(|(key, _)| key) != host_key.as_ref() {
+                        atlases.clone_from(&state.atlases);
+                    }
+                }
+            }
+            let ([copied, missing], pending) = self.ring.update_slots(Some(device), encoder, origin, |c, index| {
                 let (_, window) = windows.iter().filter(|(_, w)| w.holds(c)).min_by_key(|(key, _)| *key)?;
                 all_town &= window.town_density.is_some();
                 #[cfg(feature = "map-scene")]
                 if !clutter_sources.contains_key(&window.biome) {
                     clutter_sources.insert(window.biome.clone(), window.clutter.clone());
                 }
-                Some(window.ring.clone())
+                Some((window.ring.clone(), selectors[index]))
             })?;
-            let mut hosts: Vec<_> = windows.iter().filter(|(_, w)| w.holds(pc)).map(|(k, _)| k.clone()).collect();
-            hosts.sort();
-            let host_key = hosts.into_iter().next();
             #[cfg(feature = "map-scene")]
             {
                 host_clutter = host_key.as_ref().and_then(|k| windows[k].clutter.clone());
             }
             let mut host = self.host.lock().map_err(|_| bad("host poisoned"))?;
             match &host_key {
-                Some(k) if host.as_ref().map(|(hk, _)| hk) != Some(k) => {
+                Some(k) if rebuild || host.as_ref().map(|(hk, _)| hk) != Some(k) => {
                     let w = &windows[k];
                     // The receiving draw set of the windows.
-                    *host = Some((k.clone(), gd::WindowGrass::new_receiving(device, &d.draw, &self.placement, &w.atlas, &w.base, &d.targets(), d.shadow.as_ref()).map_err(bad)?));
+                    let draw = if atlases.is_empty() {
+                        gd::WindowGrass::new_receiving(device, &d.draw, &self.placement, &w.atlas, &w.base, &d.targets(), d.shadow.as_ref())
+                    } else {
+                        let slots: Vec<_> = atlases.iter().map(|(slot, texture)| (*slot, texture)).collect();
+                        gd::WindowGrass::new_receiving_slots(device, &d.draw, &self.placement, &slots, &w.base, &d.targets(), d.shadow.as_ref())
+                    }.map_err(bad)?;
+                    *host = Some((k.clone(), draw));
                 }
                 None => *host = None,
                 _ => {}
@@ -477,7 +703,7 @@ impl FrameGrass {
             let host_cb11 = host_key.as_ref().map(|k| windows[k].grass_cb11.clone());
             let host_rows = host_key.as_ref().and_then(|k| windows[k].town_density.as_ref());
             let rows = super::town_grass_density::frame_rows(all_town, host_rows);
-            (copied, missing, host_key, host_cb11, rows)
+            (copied, missing, host_key, host_cb11, rows, pending)
         };
         let fw = |at: usize| f32::from_le_bytes(bank[at..at + 4].try_into().unwrap());
         let r3 = 3 * ROOT;
@@ -489,9 +715,24 @@ impl FrameGrass {
             rows.write(&mut cbs[2])?;
         }
         #[cfg(feature = "map-scene")]
+        let active = self.materials.lock().map_err(|_| bad("materials poisoned"))?;
+        #[cfg(feature = "map-scene")]
         let mut clutter = self.clutter.lock().map_err(|_| bad("clutter poisoned"))?;
         #[cfg(feature = "map-scene")]
-        {
+        if let Some(combined) = &active.combined {
+            *clutter = None;
+            d2r_map::grass::biomes::pack_cb11(&mut cbs[2], rows.iter().enumerate()
+                .filter_map(|(i, r)| r.as_deref().map(|b| (i as u8, b)))).map_err(|e| bad(e.to_string()))?;
+            combined.write(&mut cbs[2])?;
+            #[cfg(test)]
+            let _pending = if self.lit_probe.lock().unwrap().mask_all {
+                let mut all = PendingCells::default();
+                for slot in 0..(RING * RING) as usize { all.mark(slot); }
+                all
+            } else { _pending };
+            _pending.apply(&mut cbs[0]);
+            if trace() { eprintln!("grass mixed selectors {:?}", active.slots); }
+        } else {
             // Frigid Highlands grass/clutter popping across biome seam:
             // when the 200-HD ring overlaps windows from >1 biome, selecting `None` wiped out ALL tall
             // grass/clutter across the entire screen and popped it back in a few steps later. Keep the
@@ -560,13 +801,18 @@ impl FrameGrass {
         }
         // The Clutter placement over the same square, constants and t41 (grass_clutter order).
         #[cfg(feature = "map-scene")]
-        if let Some((c, Some(w))) = clutter.as_ref() {
+        if let Some(combined) = &active.combined {
+            combined.set_frame_rows(queue, &cbs[0], fd, &selectors)?;
+            combined.record_place(device, queue, encoder, fd);
+        } else if let Some((c, Some(w))) = clutter.as_ref() {
             c.set_frame_rows(queue, w, &cbs[0], fd); // g8 (D2R_CLUTTER_TBLEND, off by default)
             c.record_place(encoder, w);
             if let Some(d) = fd {
                 super::grass_frame::shared(device).record_clutter(device, queue, encoder, &w.place.records, &w.place.counter, d);
             }
         }
+        #[cfg(feature = "map-scene")]
+        drop((active, clutter));
         self.probe.record(hp, encoder);
         crate::frame_gpu::end(encoder, crate::frame_gpu::Pass::GrassPlace);
         // 1208 probe (diagnostics, OFF by default): `nograss` skips the blade draw.
@@ -583,9 +829,16 @@ impl FrameGrass {
             };
             draw.write_bank(queue, bank).map_err(bad)?;
             crate::frame_gpu::begin(encoder, crate::frame_gpu::Pass::GrassDraw);
+            #[cfg(all(test, feature = "map-scene"))]
+            let lit = self.lit_probe.lock().unwrap().begin(device, encoder, hdr.texture());
             // The lighting program once over the screen (D2R_GRASS_LIT), else the blade replay.
             if !draw.record_full(&d.draw, &self.placement, device, queue, encoder, hdr, depth, &d.targets()) {
                 draw.record(&d.draw, &self.placement, encoder, hdr, depth, &d.targets(), ts.map(|(q, b)| (q, b + 2)));
+            }
+            #[cfg(all(test, feature = "map-scene"))]
+            if let Some(pair) = lit {
+                pair.copy(encoder, hdr.texture(), 1);
+                self.lit_probe.lock().unwrap().pair = Some(pair);
             }
             crate::frame_gpu::end(encoder, crate::frame_gpu::Pass::GrassDraw);
         }
@@ -639,6 +892,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pending_physical_cells_preserve_authored_rows_and_clear_on_rebuild() {
+        let mut template = [0x55; 128];
+        template[64..112].fill(0);
+        template[111] = 0x80;
+        for i in 0..(RING * RING) as usize {
+            let mut mask = PendingCells::default();
+            mask.mark(i);
+            let mut cb = template;
+            mask.apply(&mut cb);
+            let mut expected = template;
+            expected[64 + i / 8] |= 1 << (i % 8);
+            assert_eq!(cb, expected);
+            let mut next = template;
+            PendingCells::default().apply(&mut next);
+            assert_eq!(next, template);
+        }
+    }
+
+    #[test]
     fn frame_mode_is_the_default() {
         // Unset = frame mode; only "0" returns to the per-window form.
         assert!(parse_switch(None));
@@ -646,6 +918,24 @@ mod tests {
         assert!(parse_switch(Some("")));
         assert!(!parse_switch(Some("0")));
         assert!(!parse_switch(Some(" 0 ")));
+    }
+
+    #[test]
+    fn ring_host_keeps_resident_grass_during_a_centre_miss() {
+        let origin = [295, 139];
+        let town = ("town", [305, 139]); // eight columns on the ring, 144 blocks
+        let far = ("far", [279, 139]);
+        let outside = ("outside", [313, 139]);
+        let siege = ("siege", [287, 139]);
+        let mut windows = vec![outside];
+        assert_eq!(ring_host(origin, windows.iter().copied()), None);
+        windows.extend([far, town]);
+        assert_eq!(ring_host(origin, windows.iter().copied()), Some("town"));
+        windows.push(siege);
+        assert_eq!(ring_host(origin, windows.iter().copied()), Some("siege"));
+        windows.push(("first", origin));
+        assert_eq!(ring_host(origin, windows.into_iter().rev()), Some("first"));
+        assert_eq!(ring_host([-9, -9], [("past", [-27, -9]), ("next", [-9, 9])].into_iter()), None);
     }
 
     #[test]
@@ -827,7 +1117,7 @@ mod ab_tests {
                     }
                 }
                 let size = wgpu::Extent3d { width: t.width, height: t.height, depth_or_array_layers: 1 };
-                let tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("b2 window ring"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: pl::input_format(t), usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC, view_formats: &[] });
+                let tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("b2 window ring"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: pl::input_format(t), usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC, texture_binding_view_dimension: None, view_formats: &[] });
                 queue.write_texture(wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All }, &rot, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(t.width * px as u32), rows_per_image: Some(t.height) }, size);
                 texs.push(tex);
                 bytes.push(rot);
@@ -862,7 +1152,7 @@ mod ab_tests {
             w.record(&pipe, &mut e);
             e.copy_buffer_to_buffer(&w.counter, 0, &rc, 0, 32);
             e.copy_buffer_to_buffer(&w.records, 0, &rr, 0, plan.record_bytes);
-            let sub = queue.submit([e.finish()]);
+            let sub = queue.submit([e.finish()]).expect("GPU test submission failed");
             let (tx, rx) = std::sync::mpsc::channel();
             for buf in [&rc, &rr] {
                 let tx = tx.clone();
@@ -886,7 +1176,7 @@ mod ab_tests {
             let rb = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (row * w) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
             let mut e = device.create_command_encoder(&Default::default());
             e.copy_texture_to_buffer(t.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &rb, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row as u32), rows_per_image: Some(w as u32) } }, t.size());
-            let sub = queue.submit([e.finish()]);
+            let sub = queue.submit([e.finish()]).expect("GPU test submission failed");
             rb.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
             device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: Some(std::time::Duration::from_secs(600)) }).unwrap();
             let got = rb.slice(..).get_mapped_range().unwrap();

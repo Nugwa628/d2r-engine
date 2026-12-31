@@ -133,7 +133,9 @@ fn map(
     encoder: wgpu::CommandEncoder,
     buffer: &wgpu::Buffer,
 ) -> Result<Vec<u8>> {
-    let submission = queue.submit([encoder.finish()]);
+    let submission = queue
+        .submit([encoder.finish()])
+        .ok_or("terrain readback submission failed")?;
     let (tx, rx) = std::sync::mpsc::channel();
     buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
         let _ = tx.send(r);
@@ -203,6 +205,7 @@ pub fn execute(
             usage: wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         for c in copies.iter().filter(|c| c.slot == slot) {
@@ -628,6 +631,7 @@ fn raster(
                 dimension: wgpu::TextureDimension::D2,
                 format: *f,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             })
         })

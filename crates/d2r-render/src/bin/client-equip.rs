@@ -70,6 +70,7 @@ mod imp {
     /// detach and the main thread's TLS destructors; `exit` keeps std::process::exit (ExitProcess, the r5 path).
     pub const EXIT_ENV: &str = "D2R_EQUIP_EXIT";
 
+    #[cfg(windows)]
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcess() -> *mut core::ffi::c_void;
@@ -92,9 +93,12 @@ mod imp {
         if mode.trim() == "exit" {
             std::process::exit(code);
         }
-        // SAFETY: the pseudo handle of the own process; TerminateProcess does not return on success.
-        unsafe {
-            TerminateProcess(GetCurrentProcess(), code as u32);
+        #[cfg(windows)]
+        {
+            // SAFETY: the pseudo handle of the own process; TerminateProcess does not return on success.
+            unsafe {
+                TerminateProcess(GetCurrentProcess(), code as u32);
+            }
         }
         std::process::exit(code)
     }

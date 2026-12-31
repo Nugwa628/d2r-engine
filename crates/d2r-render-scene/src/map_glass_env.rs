@@ -19,12 +19,13 @@
 //! Memory: one vertex / index buffer per mesh and one b4 buffer per group (shared by every placement of the model),
 //! one view per map path; per bound placement one source bank and one root-16 buffer. Off: `D2R_GLASS_ENV=0`.
 use crate::map_actor::glass::{GlassDraw, GlassMaterialGpu, GlassSource};
-use crate::map_actor::{TERRAIN_DONOR, TerrainWindows, actor_source_bank, donor_inputs, donor};
-use crate::map_lava::{box_culled, lava_cull_extent_on, upload, water_lava_fast_on, xz_culled};
+use crate::map_actor::{TERRAIN_DONOR, TerrainWindows, actor_source_bank, donor_inputs, donor, upload_textures_at};
+use crate::map_lava::{box_culled, lava_cull_extent_on, water_lava_fast_on, xz_culled};
 use crate::map_standard::{StandardPipeline, StandardWindow, mirror_selector, steady_state_root16};
 use crate::map_terrain::{BANK_BYTES, BankRing};
 use crate::map_water::f32_world;
 use crate::{Error, Result, need};
+use d2r_assets::texture::{TextureQuality, read_texture};
 use d2r_map::generation::window_packets::glass as gl;
 use d2r_map::generation::window_packets::water_materials::ForwardPlace;
 use serde_json::{Value, json};
@@ -36,6 +37,19 @@ fn bad(e: impl ToString) -> Error {
     Error::Invalid(format!("glass env: {}", e.to_string()))
 }
 type Read<'a> = dyn FnMut(&str) -> Result<Vec<u8>> + 'a;
+
+#[cfg(test)]
+mod texture_tests;
+
+// Environment glass uses the same individual material maps and sampler bias as item
+// glass. The donor cubemap and lighting LUT are separate resources.
+fn upload_map(
+    device: &wgpu::Device, queue: &wgpu::Queue, read: &mut Read<'_>, path: &str, quality: TextureQuality,
+) -> Result<wgpu::TextureView> {
+    let texture = read_texture(&read(path)?)?;
+    let mut views = upload_textures_at(device, queue, &[(path.to_owned(), texture)], quality)?;
+    views.pop().map(|(_, view)| view).ok_or_else(|| bad(format!("missing view for {path}")))
+}
 
 /// Whether the map environment glass loads (`D2R_GLASS_ENV=0`: not loaded; the object and item glass stays).
 pub fn glass_env_on() -> bool {
@@ -136,7 +150,7 @@ impl GlassEnv {
                 'group: for (g, maps) in &mesh.groups {
                     let mut images = vec![];
                     for (slot, p) in maps {
-                        let v = views.entry(p.clone()).or_insert_with(|| match upload(device, queue, read, std::slice::from_ref(p), false) {
+                        let v = views.entry(p.clone()).or_insert_with(|| match upload_map(device, queue, read, p, TextureQuality::startup()) {
                             Ok(v) => Some(v),
                             Err(e) => {
                                 withheld.push(format!("texture {p}: {e}"));

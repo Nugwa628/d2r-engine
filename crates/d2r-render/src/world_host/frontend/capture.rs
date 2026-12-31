@@ -226,6 +226,7 @@ impl Captures {
                 dimension: wgpu::TextureDimension::D2,
                 format: self.format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             });
             let tv = texture.create_view(&Default::default());
@@ -258,6 +259,7 @@ impl Captures {
                     dimension: wgpu::TextureDimension::D2,
                     format: self.format,
                     usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 }));
             }

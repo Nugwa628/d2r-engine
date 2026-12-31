@@ -2,11 +2,11 @@
 //!
 //! Programs are the compiler's linked pairs for the original VS b39b1faa with the visibility PS
 //! e76a442e and the lighting PS 332a05da, prepared with the source `triangle-strip` topology
-//! (compiler 122d949d) and pinned by SHA-256. State follows the reference host
-//! (`source_grass_shade45.h`) and [`crate::map_grass`]: strip, no cull, depth clip on; visibility
-//! writes R32Uint IDs + RG32Float UV with LessEqual depth writes; lighting replays the same indirect
-//! draw with Equal depth and no writes into HDR + grass normal. Both draws consume the placement
-//! runtime's records and indirect arguments.
+//! (compiler 122d949d) and pinned by SHA-256. Visibility uses a two-sided
+//! strip with strict Greater depth writes. It stores a record ID and blade UV.
+//! Full-screen lighting selects the winning record's biome and uses the same
+//! terrain layer in that biome's atlas. Single-biome replay mode instead
+//! repeats the indirect draw with Equal depth and depth writes disabled.
 //!
 //! Carriers (documented, not math changes): typed-NULL views are shared zero texels (root-accepted:
 //! D3D reads of a null SRV return 0). A comparison sampler whose only textures are typed NULL uses
@@ -15,6 +15,9 @@
 use crate::map_grass::{admit_strip, Dxbc, REFERENCE_HOST_INDIRECT};
 use crate::map_grass_placement::WindowPlacement;
 use std::num::NonZeroU64;
+
+#[cfg(test)]
+mod atlas_tests;
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -99,7 +102,7 @@ impl Carriers {
         for k in [SlotKind::FloatArray, SlotKind::DepthCube, SlotKind::FloatCube, SlotKind::Float2d, SlotKind::DepthArray, SlotKind::Float3d] {
             let depth = matches!(k, SlotKind::DepthCube | SlotKind::DepthArray);
             let layers = if matches!(k, SlotKind::DepthCube | SlotKind::FloatCube) { 6 } else { 1 };
-            let t = device.create_texture(&TextureDescriptor { label: Some("grass typed-NULL zero texel"), size: Extent3d { width: 1, height: 1, depth_or_array_layers: layers }, mip_level_count: 1, sample_count: 1, dimension: if k == SlotKind::Float3d { TextureDimension::D3 } else { TextureDimension::D2 }, format: if depth { TextureFormat::Depth32Float } else { TextureFormat::Rgba32Float }, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[] });
+            let t = device.create_texture(&TextureDescriptor { label: Some("grass typed-NULL zero texel"), size: Extent3d { width: 1, height: 1, depth_or_array_layers: layers }, mip_level_count: 1, sample_count: 1, dimension: if k == SlotKind::Float3d { TextureDimension::D3 } else { TextureDimension::D2 }, format: if depth { TextureFormat::Depth32Float } else { TextureFormat::Rgba32Float }, usage: TextureUsages::TEXTURE_BINDING, texture_binding_view_dimension: None, view_formats: &[] });
             views.push((k, t.create_view(&TextureViewDescriptor { dimension: Some(view_dim(k)), ..Default::default() })));
             textures.push(t);
         }
@@ -292,13 +295,13 @@ impl GrassDraw {
 pub struct GrassTargets { /** perf sprint: HOST depth mask of the blade pixels (`LitMode::Mask` only). */ pub depth_mask: Option<wgpu::TextureView>, pub ids: wgpu::TextureView, pub uv: wgpu::TextureView, /** None = the original's set (no grass normal target). */ pub normal: Option<wgpu::TextureView>, _t: Vec<wgpu::Texture>, /** Identity of this set (a live resize makes a new one). */ pub target_generation: u64 }
 impl GrassTargets {
     pub fn new(device: &wgpu::Device, extent: [u32; 2]) -> Self {
-        let mk = |format, label, class: Option<crate::rt_pool::Class>| { let d = wgpu::TextureDescriptor { label: Some(label), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC, view_formats: &[] }; match class { Some(c) => crate::rt_pool::texture(device, &d, c), None => device.create_texture(&d) } };
+        let mk = |format, label, class: Option<crate::rt_pool::Class>| { let d = wgpu::TextureDescriptor { label: Some(label), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC, texture_binding_view_dimension: None, view_formats: &[] }; match class { Some(c) => crate::rt_pool::texture(device, &d, c), None => device.create_texture(&d) } };
         // The normal target is written by the lighting pass and read by no pass.
         let mut t = vec![mk(wgpu::TextureFormat::R32Uint, "grass IDs", None), mk(crate::formats::grass_uv_format(), "grass UV", None)];
         if crate::formats::grass_normal_target() { t.push(mk(wgpu::TextureFormat::Rgba16Float, "grass normal", Some(crate::rt_pool::Class::OitSum))); }
         let v = |i: usize| t[i].create_view(&Default::default());
         static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let depth_mask = (lit_mode() == LitMode::Mask).then(|| device.create_texture(&wgpu::TextureDescriptor { label: Some("grass HOST ID mask"), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: MASK_FORMAT, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[] }).create_view(&Default::default()));
+        let depth_mask = (lit_mode() == LitMode::Mask).then(|| device.create_texture(&wgpu::TextureDescriptor { label: Some("grass HOST ID mask"), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: MASK_FORMAT, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, texture_binding_view_dimension: None, view_formats: &[] }).create_view(&Default::default()));
         Self { depth_mask, ids: v(0), uv: v(1), normal: (t.len() > 2).then(|| v(2)), _t: t, target_generation: GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
     }
 }
@@ -307,7 +310,7 @@ impl GrassTargets {
 pub fn upload_atlas(device: &wgpu::Device, queue: &wgpu::Queue, atlas: &d2r_map::renderer_prep::Texture) -> Result<wgpu::Texture> {
     let d = atlas.descriptor();
     if d.format != d2r_map::renderer_prep::TextureFormat::Rgba8Srgb || d.layers != 10 || atlas.subresources().len() as u32 != d.layers * d.mips { return Err("grass atlas shape".into()); }
-    let t = device.create_texture(&wgpu::TextureDescriptor { label: Some("grass original atlas"), size: wgpu::Extent3d { width: d.width, height: d.height, depth_or_array_layers: d.layers }, mip_level_count: d.mips, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8UnormSrgb, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+    let t = device.create_texture(&wgpu::TextureDescriptor { label: Some("grass original atlas"), size: wgpu::Extent3d { width: d.width, height: d.height, depth_or_array_layers: d.layers }, mip_level_count: d.mips, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8UnormSrgb, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] });
     for layer in 0..d.layers {
         for mip in 0..d.mips {
             let v = &atlas.subresources()[(layer * d.mips + mip) as usize];
@@ -331,7 +334,7 @@ pub fn upload_atlas_deferred(device: &wgpu::Device, atlas: &d2r_map::renderer_pr
 pub fn atlas_desc(atlas: &d2r_map::renderer_prep::Texture) -> Result<wgpu::TextureDescriptor<'static>> {
     let d = atlas.descriptor();
     if d.format != d2r_map::renderer_prep::TextureFormat::Rgba8Srgb || d.layers != 10 || atlas.subresources().len() as u32 != d.layers * d.mips { return Err("grass atlas shape".into()); }
-    Ok(wgpu::TextureDescriptor { label: Some("grass original atlas"), size: wgpu::Extent3d { width: d.width, height: d.height, depth_or_array_layers: d.layers }, mip_level_count: d.mips, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8UnormSrgb, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] })
+    Ok(wgpu::TextureDescriptor { label: Some("grass original atlas"), size: wgpu::Extent3d { width: d.width, height: d.height, depth_or_array_layers: d.layers }, mip_level_count: d.mips, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8UnormSrgb, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] })
 }
 /// 900: as [`upload_atlas_deferred`]; with a pool the texture and the staging
 /// are recycled (every layer and mip is rewritten by the staged copies).
@@ -394,23 +397,56 @@ pub fn uploaded_ring_textures(uploaded: &crate::map_streaming_gpu::UploadedWindo
     Ok([find(35)?, find(36)?])
 }
 
-/// Per-window draw state: its own current bank copy and bind groups over the placement buffers.
-pub struct WindowGrass { bank: wgpu::Buffer, vis_groups: [wgpu::BindGroup; 4], lit_groups: [wgpu::BindGroup; 4], _samplers: Vec<wgpu::Sampler>, receives_shadow: bool, live: LitViews, /** The HOST ID mask group of a target set (`GrassTargets::target_generation`). */ mask: std::sync::Mutex<Option<(u64, wgpu::BindGroup)>> }
+/// Both original programs compare the record's u32 at byte 92 with the first
+/// word of a constant buffer (VS CB4, lighting PS CB2). PS CB4 is the shared
+/// grass table and must remain the same for every selector.
+fn selector_bytes(slot: u32) -> [u8; 256] {
+    let mut bytes = [0; 256];
+    bytes[..4].copy_from_slice(&slot.to_le_bytes());
+    bytes
+}
+
+fn check_slots<T>(slots: &[(u32, T)]) -> Result<()> {
+    if slots.is_empty() || slots.iter().any(|(s, _)| *s as usize >= d2r_map::clutter_table::MAX_BIOMES) {
+        return Err("grass needs at least one valid biome slot in 0..4".into());
+    }
+    // Strict Greater depth makes draw order observable for tied blade depths.
+    if slots.windows(2).any(|p| p[0].0 >= p[1].0) {
+        return Err("grass biome slots must be unique and increasing".into());
+    }
+    Ok(())
+}
+
+struct SlotBindings {
+    atlas_v: wgpu::TextureView,
+    vis_groups: [wgpu::BindGroup; 4],
+    lit_groups: [wgpu::BindGroup; 4],
+}
+
+/// One shared bank, placement and set of targets across every active atlas.
+pub struct WindowGrass {
+    bank: wgpu::Buffer,
+    slots: Box<[SlotBindings]>,
+    comparison: Vec<wgpu::Sampler>,
+    live: LitViews,
+    /// The HOST ID mask group of a target set (`GrassTargets::target_generation`).
+    mask: std::sync::Mutex<Option<(u64, wgpu::BindGroup)>>,
+}
 
 /// What the lighting views group binds besides the shared targets (a live DLSS SR switch makes
 /// the group again over the new targets, [`WindowGrass::rebind_targets`]).
-struct LitViews { atlas_v: wgpu::TextureView, base: Vec<(u32, wgpu::TextureView)>, shadow: Option<ShadowReceiver>, targets_gen: u64 }
+struct LitViews { base: Vec<(u32, wgpu::TextureView)>, shadow: Option<ShadowReceiver>, targets_gen: u64 }
 
-/// A lighting group prepared for one existing grass draw and a candidate target set.
+/// All lighting groups for one existing grass draw and a candidate target set.
 pub struct PreparedGrassBinding {
-    group: wgpu::BindGroup,
+    groups: Box<[wgpu::BindGroup]>,
     targets_gen: u64,
 }
 
-fn lit_views_group(device: &wgpu::Device, draw: &GrassDraw, targets: &GrassTargets, v: &LitViews, comparison: &[wgpu::Sampler]) -> wgpu::BindGroup {
+fn lit_views_group(device: &wgpu::Device, draw: &GrassDraw, targets: &GrassTargets, atlas_v: &wgpu::TextureView, v: &LitViews, comparison: &[wgpu::Sampler]) -> wgpu::BindGroup {
     use wgpu::*;
     let linear = |b: u32| BindingResource::Sampler(&draw.linear.iter().find(|(x, _)| *x == b).unwrap().1);
-    let mut e3 = vec![BindGroupEntry { binding: 10, resource: BindingResource::TextureView(&targets.ids) }, BindGroupEntry { binding: 11, resource: BindingResource::TextureView(&targets.uv) }, BindGroupEntry { binding: 12, resource: BindingResource::TextureView(&v.atlas_v) }];
+    let mut e3 = vec![BindGroupEntry { binding: 10, resource: BindingResource::TextureView(&targets.ids) }, BindGroupEntry { binding: 11, resource: BindingResource::TextureView(&targets.uv) }, BindGroupEntry { binding: 12, resource: BindingResource::TextureView(atlas_v) }];
     for s in LIT_BASE_SLOTS {
         let view = match &v.shadow { Some(r) if s == 39 => &r.array, _ => v.base.iter().find(|(b, _)| *b == s).map(|(_, v)| v).unwrap_or_else(|| draw.carriers.view(lighting_slot_kind(s).unwrap())) };
         e3.push(BindGroupEntry { binding: s, resource: BindingResource::TextureView(view) });
@@ -427,29 +463,93 @@ impl WindowGrass {
     }
     /// As [`Self::new`]; `shadow` binds t39 and s6 to the shared shadow array and sampler.
     pub fn new_receiving(device: &wgpu::Device, draw: &GrassDraw, placement: &WindowPlacement, atlas: &wgpu::Texture, base: &[(u32, wgpu::TextureView)], targets: &GrassTargets, shadow: Option<&ShadowReceiver>) -> Result<Self> {
+        Self::build(device, draw, placement, &[(0, atlas)], base, targets, shadow)
+    }
+
+    /// Build once per validated set of active slots. Sparse slot numbers must match
+    /// the frame's packed grass table, placement records and atlas slice mappings.
+    /// The caller keeps each atlas resident for this draw's lifetime.
+    pub fn new_receiving_slots(
+        device: &wgpu::Device,
+        draw: &GrassDraw,
+        placement: &WindowPlacement,
+        slots: &[(u32, &wgpu::Texture)],
+        base: &[(u32, wgpu::TextureView)],
+        targets: &GrassTargets,
+        shadow: Option<&ShadowReceiver>,
+    ) -> Result<Self> {
+        check_slots(slots)?;
+        if draw.full.is_none() {
+            return Err("grass biome slots require full-screen lighting".into());
+        }
+        Self::build(device, draw, placement, slots, base, targets, shadow)
+    }
+
+    fn build(
+        device: &wgpu::Device,
+        draw: &GrassDraw,
+        placement: &WindowPlacement,
+        slots: &[(u32, &wgpu::Texture)],
+        base: &[(u32, wgpu::TextureView)],
+        targets: &GrassTargets,
+        shadow: Option<&ShadowReceiver>,
+    ) -> Result<Self> {
+        use wgpu::util::DeviceExt;
         use wgpu::*;
         for (s, _) in base { if lighting_slot_kind(*s).is_none() || (30..=32).contains(s) || (shadow.is_some() && *s == 39) { return Err(format!("t{s} is not a Bank45 base view slot")); } }
         let nulls: Vec<u32> = LIT_BASE_SLOTS.iter().copied().filter(|s| !base.iter().any(|(b, _)| b == s) && !(shadow.is_some() && *s == 39)).collect();
         if shadow.is_some() { receiver_nulls_allowed(&nulls)?; }
         let bank = device.create_buffer(&BufferDescriptor { label: Some("grass current Bank45"), size: BANK_BYTES, usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST, mapped_at_creation: false });
         let slice = |root: u64| BindingResource::Buffer(BufferBinding { buffer: &bank, offset: root * 1536, size: NonZeroU64::new(1536) });
-        let atlas_v = atlas.create_view(&TextureViewDescriptor { dimension: Some(TextureViewDimension::D2Array), ..Default::default() });
         let comparison: Vec<Sampler> = [70u32, 71].iter().map(|b| match (b, shadow) { (70, Some(r)) => Ok(r.s6.clone()), _ => comparison_function(*b, &nulls).map(|c| host_sampler(device, b - 64, Some(c))) }).collect::<Result<_>>()?;
-        let g0 = |l| device.create_bind_group(&BindGroupDescriptor { label: Some("grass VS banks"), layout: l, entries: &[BindGroupEntry { binding: 3, resource: slice(3) }, BindGroupEntry { binding: 4, resource: draw.biome.as_entire_binding() }] });
         let g1 = |l| device.create_bind_group(&BindGroupDescriptor { label: Some("grass VS records"), layout: l, entries: &[BindGroupEntry { binding: 0, resource: draw.draw_base.as_entire_binding() }, BindGroupEntry { binding: 4, resource: placement.records.as_entire_binding() }] });
         let linear = |b: u32| BindingResource::Sampler(&draw.linear.iter().find(|(x, _)| *x == b).unwrap().1);
-        let vis_groups = [g0(&draw.vis_layouts[0]), g1(&draw.vis_layouts[1]),
-            device.create_bind_group(&BindGroupDescriptor { label: Some("grass visibility CB"), layout: &draw.vis_layouts[2], entries: &[BindGroupEntry { binding: 4, resource: placement.grass_constants().as_entire_binding() }] }),
-            device.create_bind_group(&BindGroupDescriptor { label: Some("grass visibility atlas"), layout: &draw.vis_layouts[3], entries: &[BindGroupEntry { binding: 10, resource: BindingResource::TextureView(&atlas_v) }, BindGroupEntry { binding: 65, resource: linear(65) }] })];
-        let mut e2: Vec<BindGroupEntry> = LIT_BANK_CBS.iter().map(|(r, root)| BindGroupEntry { binding: *r, resource: slice(*root) }).collect();
-        e2.extend([BindGroupEntry { binding: 2, resource: draw.biome.as_entire_binding() }, BindGroupEntry { binding: 4, resource: placement.grass_constants().as_entire_binding() }, BindGroupEntry { binding: 27, resource: placement.records.as_entire_binding() }]);
-        e2.extend(draw.light_grid.iter().map(|(b, buf)| BindGroupEntry { binding: *b, resource: buf.as_entire_binding() }));
-        // The lighting views group from kept views (lit_views_group; same entries as before).
-        let live = LitViews { atlas_v: atlas_v.clone(), base: base.to_vec(), shadow: shadow.map(|r| ShadowReceiver { array: r.array.clone(), s6: r.s6.clone() }), targets_gen: targets.target_generation };
-        let lit_groups = [g0(&draw.lit_layouts[0]), g1(&draw.lit_layouts[1]),
-            device.create_bind_group(&BindGroupDescriptor { label: Some("grass lighting CBs/buffers"), layout: &draw.lit_layouts[2], entries: &e2 }),
-            lit_views_group(device, draw, targets, &live, &comparison)];
-        Ok(Self { bank, vis_groups, lit_groups, _samplers: comparison, receives_shadow: shadow.is_some(), live, mask: std::sync::Mutex::new(None) })
+        let live = LitViews { base: base.to_vec(), shadow: shadow.cloned(), targets_gen: targets.target_generation };
+        let vis_records = g1(&draw.vis_layouts[1]);
+        let lit_records = g1(&draw.lit_layouts[1]);
+        let vis_constants = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("grass visibility CB"),
+            layout: &draw.vis_layouts[2],
+            entries: &[BindGroupEntry { binding: 4, resource: placement.grass_constants().as_entire_binding() }],
+        });
+        let mut bindings = Vec::with_capacity(slots.len());
+        for &(slot, atlas) in slots {
+            let biome = if slot == 0 {
+                draw.biome.clone()
+            } else {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("grass biome selector"),
+                    contents: &selector_bytes(slot),
+                    usage: BufferUsages::UNIFORM,
+                })
+            };
+            let atlas_v = atlas.create_view(&TextureViewDescriptor { dimension: Some(TextureViewDimension::D2Array), ..Default::default() });
+            let g0 = |l| device.create_bind_group(&BindGroupDescriptor { label: Some("grass VS banks"), layout: l, entries: &[BindGroupEntry { binding: 3, resource: slice(3) }, BindGroupEntry { binding: 4, resource: biome.as_entire_binding() }] });
+            let vis_groups = [
+                g0(&draw.vis_layouts[0]),
+                vis_records.clone(),
+                vis_constants.clone(),
+                device.create_bind_group(&BindGroupDescriptor {
+                    label: Some("grass visibility atlas"),
+                    layout: &draw.vis_layouts[3],
+                    entries: &[
+                        BindGroupEntry { binding: 10, resource: BindingResource::TextureView(&atlas_v) },
+                        BindGroupEntry { binding: 65, resource: linear(65) },
+                    ],
+                }),
+            ];
+            let mut e2: Vec<BindGroupEntry> = LIT_BANK_CBS.iter().map(|(r, root)| BindGroupEntry { binding: *r, resource: slice(*root) }).collect();
+            e2.extend([BindGroupEntry { binding: 2, resource: biome.as_entire_binding() }, BindGroupEntry { binding: 4, resource: placement.grass_constants().as_entire_binding() }, BindGroupEntry { binding: 27, resource: placement.records.as_entire_binding() }]);
+            e2.extend(draw.light_grid.iter().map(|(b, buf)| BindGroupEntry { binding: *b, resource: buf.as_entire_binding() }));
+            let lit_groups = [
+                g0(&draw.lit_layouts[0]),
+                lit_records.clone(),
+                device.create_bind_group(&BindGroupDescriptor { label: Some("grass lighting CBs/buffers"), layout: &draw.lit_layouts[2], entries: &e2 }),
+                lit_views_group(device, draw, targets, &atlas_v, &live, &comparison),
+            ];
+            bindings.push(SlotBindings { atlas_v, vis_groups, lit_groups });
+        }
+        Ok(Self { bank, slots: bindings.into_boxed_slice(), comparison, live, mask: std::sync::Mutex::new(None) })
     }
     /// The lighting views group again over `targets`. Ok(false) when it
     /// was built on them already.
@@ -461,7 +561,7 @@ impl WindowGrass {
         Ok(true)
     }
 
-    /// Allocate only the extent-dependent group, leaving the old draw intact.
+    /// Allocate only the extent-dependent groups, leaving the old draw intact.
     /// The caller checks wgpu error scopes before installing a WM1 candidate.
     pub fn prepare_binding(
         &self,
@@ -473,26 +573,33 @@ impl WindowGrass {
             return None;
         }
         Some(PreparedGrassBinding {
-            group: lit_views_group(device, draw, targets, &self.live, &self._samplers),
+            groups: self.slots.iter().map(|slot| {
+                lit_views_group(device, draw, targets, &slot.atlas_v, &self.live, &self.comparison)
+            }).collect(),
             targets_gen: targets.target_generation,
         })
     }
 
     /// Install the checked group on the draw that prepared it.
     pub fn install_binding(&mut self, prepared: PreparedGrassBinding) {
-        self.lit_groups[3] = prepared.group;
+        assert_eq!(self.slots.len(), prepared.groups.len());
+        for (slot, group) in self.slots.iter_mut().zip(prepared.groups.into_vec()) {
+            slot.lit_groups[3] = group;
+        }
+        // The mask group holds the old ID texture even when no draw follows.
+        *self.mask.get_mut().unwrap() = None;
         self.live.targets_gen = prepared.targets_gen;
     }
 
     /// True when t39/s6 are the shared shadow array and sampler (the receiver rows may be written).
-    pub fn receives_shadow(&self) -> bool { self.receives_shadow }
+    pub fn receives_shadow(&self) -> bool { self.live.shadow.is_some() }
     /// The current frame's Bank45 bytes (the same setter output the terrain draw uses).
     pub fn write_bank(&self, queue: &wgpu::Queue, bank: &[u8]) -> Result<()> {
         if bank.len() as u64 != BANK_BYTES { return Err("whole28 source bank".into()); }
         crate::frame_upload::write(queue, &self.bank, 0, bank);
         Ok(())
     }
-    /// perf sprint: visibility by the blades, then the lighting program once over the screen
+    /// Visibility by the blades, then one full-screen lighting draw per slot
     /// ([`LitMode::Full`] / [`LitMode::Mask`]). The ID target is cleared to the reserved
     /// record (index = capacity, biome word all ones, written here), which the program discards.
     /// Returns false (nothing recorded) in replay mode.
@@ -511,10 +618,13 @@ impl WindowGrass {
                 LoadOp::Clear(Color::TRANSPARENT)
             };
             let colors = [att(&targets.ids, LoadOp::Clear(Color { r: f64::from(reserved), g: 0.0, b: 0.0, a: 0.0 })), att(&targets.uv, uv_load)];
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor { label: Some("grass original visibility"), color_attachments: &colors, depth_stencil_attachment: Some(RenderPassDepthStencilAttachment { view: depth, depth_ops: Some(Operations { load: LoadOp::Load, store: StoreOp::Store }), stencil_ops: None }), ..Default::default() });
+            let stamps = crate::frame_gpu::grass_stamps(crate::frame_gpu::Pass::GrassVisibility);
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor { label: Some("grass original visibility"), color_attachments: &colors, depth_stencil_attachment: Some(RenderPassDepthStencilAttachment { view: depth, depth_ops: Some(Operations { load: LoadOp::Load, store: StoreOp::Store }), stencil_ops: None }), timestamp_writes: stamps.as_ref().map(|s| s.writes()), ..Default::default() });
             pass.set_pipeline(&draw.vis);
-            for (i, g) in self.vis_groups.iter().enumerate() { pass.set_bind_group(i as u32, g, &[]); }
-            pass.draw_indirect(&placement.args, 0);
+            for slot in &self.slots {
+                for (i, g) in slot.vis_groups.iter().enumerate() { pass.set_bind_group(i as u32, g, &[]); }
+                pass.draw_indirect(&placement.args, 0);
+            }
         }
         let mask = match (&full.mask, &targets.depth_mask) {
             (Some((pipe, layout, ubo)), Some(view)) => {
@@ -522,7 +632,7 @@ impl WindowGrass {
                 crate::frame_upload::write(queue, ubo, 0, bytemuck::cast_slice(&word));
                 // The group (ids view + word buffer) is made once per target set.
                 let make = || device.create_bind_group(&BindGroupDescriptor { label: Some("grass mask"), layout, entries: &[BindGroupEntry { binding: 0, resource: BindingResource::TextureView(&targets.ids) }, BindGroupEntry { binding: 1, resource: ubo.as_entire_binding() }] });
-                let g = if crate::map_grass_placement::grass_cb_skip() {
+                let g = if self.slots.len() > 1 || crate::map_grass_placement::grass_cb_skip() {
                     let mut c = self.mask.lock().unwrap_or_else(|p| p.into_inner());
                     match c.as_ref().filter(|(target_generation, _)| *target_generation == targets.target_generation) {
                         Some((_, g)) => g.clone(),
@@ -535,7 +645,8 @@ impl WindowGrass {
                 } else {
                     make()
                 };
-                let mut pass = encoder.begin_render_pass(&RenderPassDescriptor { label: Some("grass HOST ID mask"), color_attachments: &[], depth_stencil_attachment: Some(RenderPassDepthStencilAttachment { view, depth_ops: Some(Operations { load: LoadOp::Clear(0.0), store: StoreOp::Store }), stencil_ops: None }), ..Default::default() });
+                let stamps = crate::frame_gpu::grass_stamps(crate::frame_gpu::Pass::GrassMask);
+                let mut pass = encoder.begin_render_pass(&RenderPassDescriptor { label: Some("grass HOST ID mask"), color_attachments: &[], depth_stencil_attachment: Some(RenderPassDepthStencilAttachment { view, depth_ops: Some(Operations { load: LoadOp::Clear(0.0), store: StoreOp::Store }), stencil_ops: None }), timestamp_writes: stamps.as_ref().map(|s| s.writes()), ..Default::default() });
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, &g, &[]);
                 pass.draw(0..3, 0..1);
@@ -545,10 +656,13 @@ impl WindowGrass {
         };
         {
             let colors = [att(hdr, LoadOp::Load), targets.normal.as_ref().and_then(|n| att(n, LoadOp::Clear(Color::TRANSPARENT)))];
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor { label: Some("grass original lighting, full-screen"), color_attachments: &colors, depth_stencil_attachment: mask.map(|view| RenderPassDepthStencilAttachment { view, depth_ops: None, stencil_ops: None }), ..Default::default() });
+            let stamps = crate::frame_gpu::grass_stamps(crate::frame_gpu::Pass::GrassLighting);
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor { label: Some("grass original lighting, full-screen"), color_attachments: &colors, depth_stencil_attachment: mask.map(|view| RenderPassDepthStencilAttachment { view, depth_ops: None, stencil_ops: None }), timestamp_writes: stamps.as_ref().map(|s| s.writes()), ..Default::default() });
             pass.set_pipeline(&full.lit);
-            for (i, g) in self.lit_groups.iter().enumerate() { pass.set_bind_group(i as u32, g, &[]); }
-            pass.draw(0..3, 0..1);
+            for slot in &self.slots {
+                for (i, g) in slot.lit_groups.iter().enumerate() { pass.set_bind_group(i as u32, g, &[]); }
+                pass.draw(0..3, 0..1);
+            }
         }
         true
     }
@@ -562,15 +676,19 @@ impl WindowGrass {
             let colors = [att(&targets.ids, LoadOp::Clear(Color::TRANSPARENT)), att(&targets.uv, LoadOp::Clear(Color::TRANSPARENT))];
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor { label: Some("grass original visibility"), color_attachments: &colors, depth_stencil_attachment: Some(RenderPassDepthStencilAttachment { view: depth, depth_ops: Some(Operations { load: LoadOp::Load, store: StoreOp::Store }), stencil_ops: None }), timestamp_writes: tsw(0), ..Default::default() });
             pass.set_pipeline(&draw.vis);
-            for (i, g) in self.vis_groups.iter().enumerate() { pass.set_bind_group(i as u32, g, &[]); }
-            pass.draw_indirect(&placement.args, 0);
+            for slot in &self.slots {
+                for (i, g) in slot.vis_groups.iter().enumerate() { pass.set_bind_group(i as u32, g, &[]); }
+                pass.draw_indirect(&placement.args, 0);
+            }
         }
         {
             let colors = [att(hdr, LoadOp::Load), targets.normal.as_ref().and_then(|n| att(n, LoadOp::Clear(Color::TRANSPARENT)))];
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor { label: Some("grass original lighting"), color_attachments: &colors, depth_stencil_attachment: Some(RenderPassDepthStencilAttachment { view: depth, depth_ops: None, stencil_ops: None }), timestamp_writes: tsw(2), ..Default::default() });
             pass.set_pipeline(&draw.lit);
-            for (i, g) in self.lit_groups.iter().enumerate() { pass.set_bind_group(i as u32, g, &[]); }
-            pass.draw_indirect(&placement.args, 0);
+            for slot in &self.slots {
+                for (i, g) in slot.lit_groups.iter().enumerate() { pass.set_bind_group(i as u32, g, &[]); }
+                pass.draw_indirect(&placement.args, 0);
+            }
         }
     }
 }
@@ -578,6 +696,46 @@ impl WindowGrass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grass_slots_accept_sparse_selectors_and_reject_invalid_draw_orders() {
+        // Atlas identity does not determine the selector. Two materials may
+        // use the same atlas with different grass rows.
+        assert!(check_slots(&[(1, "shared"), (3, "shared")]).is_ok());
+        assert!(check_slots(&[(3, ())]).is_ok());
+        assert!(check_slots(&[(0, ()), (1, ()), (2, ()), (3, ())]).is_ok());
+        assert!(check_slots::<()>(&[]).is_err());
+        assert!(check_slots(&[(1, ()), (1, ())]).is_err());
+        assert!(check_slots(&[(3, ()), (2, ())]).is_err());
+        assert!(check_slots(&[(0, ()), (4, ())]).is_err());
+        assert!(check_slots(&[(u32::MAX, ())]).is_err());
+        for slot in 0..4 {
+            let bytes = selector_bytes(slot);
+            assert_eq!(bytes.len(), 256);
+            assert_eq!(&bytes[..4], &slot.to_le_bytes());
+            assert!(bytes[4..].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    fn grass_slot_bindings_match_installed_visibility_and_lighting_declarations() {
+        use crate::map_draw::Program;
+        use crate::map_grass::{Declaration::*, ResourceDimension::*};
+        let p = crate::map_draw::OriginalPrograms::load(d2r_assets::gamefiles::require().mirror()).unwrap();
+        let declarations = |role| Dxbc::from_original(p.get(role).unwrap()).unwrap().declarations;
+        let vs = declarations(Program::GrassVertex);
+        let vis = declarations(Program::GrassVisibilityPixel);
+        let lit = declarations(Program::GrassLightingPixel);
+        assert!(vs.contains(&ConstantBuffer { register: 4, vectors: 1 }));
+        assert!(lit.contains(&ConstantBuffer { register: 2, vectors: 1 }));
+        assert!(vs.contains(&Resource { register: 4, dimension: Structured { stride: 160 } }));
+        assert!(lit.contains(&Resource { register: 7, dimension: Structured { stride: 160 } }));
+        assert!(vis.contains(&Resource { register: 10, dimension: Texture2dArray }));
+        assert!(lit.contains(&Resource { register: 12, dimension: Texture2dArray }));
+        for ps in [&vis, &lit] {
+            assert!(ps.contains(&ConstantBuffer { register: 4, vectors: 3521 }));
+        }
+    }
     #[test]
     fn receiver_allows_only_the_spot_slot_null() {
         assert!(receiver_nulls_allowed(&[40]).is_ok());

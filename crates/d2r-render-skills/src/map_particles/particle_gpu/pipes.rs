@@ -349,26 +349,103 @@ pub(super) fn build_start(device: &wgpu::Device, pairs: &[ShaderPair], now: &BTr
     if threads < 2 {
         return Ok(BTreeMap::new());
     }
+    let pending = now.iter().filter_map(|&i| pairs.get(i).map(|p| (i, p))).collect();
+    build_scoped(device, pending, compare, threads, Batch::Startup(laps))
+}
+
+// A whole class can be registered synchronously on the frame worker. Only
+// compile already-translated pairs here. Texture uploads and record binding
+// stay on the caller in their original order.
+fn immediate_threads(count: usize, requested: usize, startup: usize, cores: usize) -> usize {
+    if count < 8 || cores < 8 {
+        return 0;
+    }
+    match requested.min(startup).min(4) {
+        0 | 1 => 0,
+        n => n,
+    }
+}
+
+pub(super) fn build_immediate(
+    device: &wgpu::Device,
+    pairs: &BTreeMap<usize, ShaderPair>,
+    compare: wgpu::CompareFunction,
+    owner: &crate::host_jobs::WorkerOwner,
+) -> Result<BTreeMap<usize, ShaderPairGpu>> {
+    if pairs.len() < 8 {
+        return Ok(BTreeMap::new());
+    }
+    let requested = std::env::var("D2R_IMMEDIATE_PIPE_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(4);
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let threads = immediate_threads(pairs.len(), requested, start_threads(), cores);
+    if threads < 2 {
+        return Ok(BTreeMap::new());
+    }
+    let pending = pairs.iter().map(|(&i, p)| (i, p)).collect();
+    guard_immediate(|| build_scoped(device, pending, compare, threads, Batch::Immediate(owner)))
+}
+
+// pair_gpu has its own unwind guard. Also contain an unexpected failure
+// opening or closing a worker's GPU error scopes after all siblings join.
+fn guard_immediate<T>(batch: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(batch)).unwrap_or_else(|_| {
+        crate::host_jobs::record_panic("immediate particle pipeline worker");
+        Err(bad("immediate particle pipeline worker panicked"))
+    })
+}
+
+enum Batch<'a> {
+    Startup(&'a mut GpuTimings),
+    Immediate(&'a crate::host_jobs::WorkerOwner),
+}
+
+fn ordered_pairs<T>(
+    done: BTreeMap<usize, std::result::Result<T, String>>,
+    stopped: bool,
+) -> Result<BTreeMap<usize, T>> {
+    let mut out = BTreeMap::new();
+    for (i, r) in done {
+        out.insert(i, r.map_err(bad)?);
+    }
+    need(!stopped, d2r_assets::stop::STOPPED)?;
+    Ok(out)
+}
+
+fn build_scoped(
+    device: &wgpu::Device,
+    pending: VecDeque<(usize, &ShaderPair)>,
+    compare: wgpu::CompareFunction,
+    threads: usize,
+    batch: Batch<'_>,
+) -> Result<BTreeMap<usize, ShaderPairGpu>> {
+    let (prefix, owner) = match &batch {
+        Batch::Startup(_) => ("particles-start", None),
+        Batch::Immediate(owner) => ("particles-immediate", Some(*owner)),
+    };
+    let count = pending.len();
     let t0 = std::time::Instant::now();
-    let queue: Mutex<VecDeque<usize>> = Mutex::new(now.iter().copied().filter(|&i| i < pairs.len()).collect());
+    let queue = Mutex::new(pending);
     let done: Mutex<BTreeMap<usize, Built>> = Mutex::new(BTreeMap::new());
     let stats: Mutex<Stats> = Mutex::new(Stats::default());
     let mut started = 0;
     std::thread::scope(|scope| {
         for n in 0..threads {
             let (queue, done, stats) = (&queue, &done, &stats);
-            let spawned = std::thread::Builder::new().name(format!("particles-start-{n}")).spawn_scoped(scope, move || loop {
-                if d2r_assets::stop::requested() {
+            let spawned = std::thread::Builder::new().name(format!("{prefix}-{n}")).spawn_scoped(scope, move || loop {
+                if d2r_assets::stop::requested() || owner.is_some_and(|o| o.closed()) {
                     break;
                 }
-                let Some(i) = lock(queue).pop_front() else { break };
+                let Some((i, pair)) = lock(queue).pop_front() else { break };
                 let b0 = std::time::Instant::now();
                 let scopes = [device.push_error_scope(wgpu::ErrorFilter::Validation), device.push_error_scope(wgpu::ErrorFilter::OutOfMemory), device.push_error_scope(wgpu::ErrorFilter::Internal)];
                 let mut l = GpuTimings::default();
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pair_gpu(device, &pairs[i], compare, &mut l)));
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pair_gpu(device, pair, compare, &mut l)));
                 let errors = scopes.into_iter().rev().filter_map(|sc| crate::map_terrain::pollster_block(sc.pop())).map(|e| e.to_string()).collect::<Vec<_>>();
                 let r: Built = match r {
-                    Err(_) => { crate::host_jobs::record_panic("start pair build"); Err(format!("start: the pair's build panicked; GPU scope cleanup={errors:?}")) },
+                    Err(_) => { crate::host_jobs::record_panic(prefix); Err(format!("{prefix}: the pair's build panicked; GPU scope cleanup={errors:?}")) },
                     Ok(Err(e)) => Err(format!("{e}; GPU scope cleanup={errors:?}")),
                     Ok(Ok(_)) if !errors.is_empty() => Err(format!("GPU preparation errors: {errors:?}")),
                     Ok(Ok(g)) => Ok(g),
@@ -386,38 +463,103 @@ pub(super) fn build_start(device: &wgpu::Device, pairs: &[ShaderPair], now: &BTr
                     }
                     st.last = t0.elapsed().as_secs_f64() * 1e3;
                 }
+                if owner.is_some() && r.is_err() {
+                    // FIFO guarantees all earlier indices were already claimed.
+                    // Keep their outcomes, but skip further speculative compiles.
+                    lock(queue).clear();
+                }
                 lock(done).insert(i, r);
             });
             started += spawned.is_ok() as usize;
         }
     });
-    let st = stats.into_inner().unwrap_or_else(|p| p.into_inner());
-    // the core's split keeps its meaning: the pipelines lap is the wall time the workers took (their sum is in the line)
-    laps.validate += st.validate;
-    laps.modules += st.modules;
-    laps.pipelines += st.last;
     let done = done.into_inner().unwrap_or_else(|p| p.into_inner());
-    println!(
-        "906 particles start: {} of {} start pairs built by {started} worker threads in {:.0} ms (busy {:.0} ms: validate {:.0}, modules {:.0}, pipelines {:.0}; {} failed); the prewarm thread builds the rest ({START_ENV}=0: every pair there, as before)",
-        st.built,
-        now.len(),
-        st.last,
-        st.busy,
-        st.validate,
-        st.modules,
-        st.pipelines,
-        st.failed
-    );
-    let mut out = BTreeMap::new();
-    for (i, r) in done {
-        out.insert(i, r.map_err(bad)?);
+    if let Batch::Startup(laps) = batch {
+        let st = stats.into_inner().unwrap_or_else(|p| p.into_inner());
+        // the core's split keeps its meaning: the pipelines lap is the wall time the workers took (their sum is in the line)
+        laps.validate += st.validate;
+        laps.modules += st.modules;
+        laps.pipelines += st.last;
+        println!(
+            "906 particles start: {} of {} start pairs built by {started} worker threads in {:.0} ms (busy {:.0} ms: validate {:.0}, modules {:.0}, pipelines {:.0}; {} failed); the prewarm thread builds the rest ({START_ENV}=0: every pair there, as before)",
+            st.built,
+            count,
+            st.last,
+            st.busy,
+            st.validate,
+            st.modules,
+            st.pipelines,
+            st.failed
+        );
     }
-    Ok(out)
+    ordered_pairs(done, owner.is_some_and(|o| d2r_assets::stop::requested() || o.closed()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn immediate_pipeline_budget_keeps_small_batches_and_small_hosts_serial() {
+        for args in [
+            (7, 4, 6, 16),
+            (8, 4, 6, 7),
+            (38, 0, 6, 16),
+            (38, 1, 6, 16),
+            (38, 4, 1, 16),
+            (38, 4, 0, 16),
+        ] {
+            assert_eq!(immediate_threads(args.0, args.1, args.2, args.3), 0);
+        }
+        assert_eq!(immediate_threads(8, 4, 6, 8), 4);
+        assert_eq!(immediate_threads(38, 2, 6, 16), 2);
+        assert_eq!(immediate_threads(38, 4, 3, 16), 3);
+        assert_eq!(immediate_threads(38, 64, 64, 64), 4);
+    }
+
+    #[test]
+    fn immediate_pipeline_results_keep_global_indices_and_first_failure() {
+        let mut done = BTreeMap::from([(65, Ok(4)), (61, Ok(0))]);
+        assert_eq!(
+            ordered_pairs(done.clone(), false).unwrap(),
+            BTreeMap::from([(61, 0), (65, 4)])
+        );
+        done.insert(64, Err("later shader".into()));
+        done.insert(62, Err("earlier shader".into()));
+        let failure = ordered_pairs(done, false).unwrap_err().to_string();
+        assert!(failure.contains("earlier shader") && !failure.contains("later shader"));
+    }
+
+    #[test]
+    fn immediate_pipeline_spawn_fallback_is_distinct_from_stop() {
+        let none = BTreeMap::<usize, std::result::Result<u8, String>>::new();
+        assert!(ordered_pairs(none.clone(), false).unwrap().is_empty());
+        assert!(ordered_pairs(none, true).is_err());
+        let partial = BTreeMap::from([(61, Ok(1))]);
+        assert!(ordered_pairs(partial, true).is_err());
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn immediate_pipeline_worker_panic_joins_siblings_and_marks_the_caller() {
+        let jobs = crate::host_jobs::TestScope::begin();
+        let joined = std::sync::atomic::AtomicBool::new(false);
+        let result = guard_immediate(|| {
+            std::thread::scope(|s| {
+                s.spawn(|| joined.store(true, Ordering::Release));
+                s.spawn(|| panic!("simulated scope cleanup failure"));
+            });
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(joined.load(Ordering::Acquire));
+        assert!(
+            jobs.scope()
+                .finish()
+                .unwrap_err()
+                .contains("immediate particle pipeline worker")
+        );
+    }
 
     /// A worker takes the pairs in queue order; one that may not translate takes none of the pairs that
     /// are still to translate and leaves them in their order.

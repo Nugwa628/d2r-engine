@@ -223,23 +223,11 @@ pub fn pass_key(pass: super::weighted::ParticlePass, level: u8, behind_caster: b
     pass as u8 | level << 4 | u8::from(behind_caster) << 7
 }
 
-/// The kind of batch a record draw can join (`own`: the draw's own vertices), `None`: it draws on its own. Ribbon node
-/// segments are no billboard pair and never lit.
-#[allow(clippy::too_many_arguments)]
-pub fn classify(
-    pass: super::weighted::ParticlePass,
-    billboard_pair: bool,
-    lit: bool,
-    batch_on: bool,
-    bank: &[u8],
-    stream: &[u8],
-    own: Option<&[u8]>,
-    shared_vb: &[u8],
-    shared_ib: &[u8],
-) -> Option<Kind> {
-    if can_batch_draw(pass, billboard_pair, batch_on, own.is_some(), bank, stream, shared_vb, shared_ib) {
+/// The kind of batch a record draw can join (`own`: the draw's own vertices), `None`: it draws on its own.
+pub fn classify(bank: &[u8], stream: &[u8], own: Option<&[u8]>, shared_vb: &[u8], shared_ib: &[u8]) -> Option<Kind> {
+    if batchable(bank, stream, own.is_some(), shared_vb, shared_ib) {
         Some(Kind::Quad)
-    } else if pass != super::weighted::ParticlePass::Opaque && !lit && batch_on && super::ribbon_batch::on() && super::ribbon_batch::batchable(bank, stream, own) {
+    } else if super::ribbon_batch::on() && super::ribbon_batch::batchable(bank, stream, own) {
         Some(Kind::Ribbon)
     } else {
         None
@@ -255,7 +243,19 @@ pub fn same_bank(kind: Kind, a: &[u8], b: &[u8]) -> bool {
     }
 }
 
-/// The quad transform of a record (stream bytes 0..64, written by `export_frame_at`).
+/// One batch of `kind` (`members` = (bank, stream) of each, `own` = the members' own vertices of a ribbon batch) over the
+/// record's shared quad geometry: (bank, structure-of-arrays stream, vertices, indices).
+#[cfg(test)]
+pub fn build_kind(kind: Kind, members: &[(&[u8], &[u8])], own: &[Vec<u8>], shared: Option<(&[u8], &[u8])>, mv: &M4) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> {
+    match kind {
+        Kind::Quad => {
+            let (vb, ib) = shared.ok_or_else(|| super::bad("shared quad of the batch"))?;
+            build(members, vb, ib, mv)
+        }
+        Kind::Ribbon => super::ribbon_batch::build(members, own),
+    }
+}
+
 fn transform(stream: &[u8]) -> M4 {
     std::array::from_fn(|i| f32::from_le_bytes(stream[4 * i..4 * i + 4].try_into().unwrap()))
 }
@@ -300,7 +300,7 @@ impl BatchScratch {
         self.bank.capacity() + self.soa.capacity() + self.vertices.capacity() + self.indices.capacity()
     }
 
-    pub(super) fn clear(&mut self) {
+    fn clear(&mut self) {
         self.bank.clear();
         self.soa.clear();
         self.vertices.clear();

@@ -229,8 +229,8 @@ pub fn prepend(base: &ml::LightGrid, decals: &[[u8; 112]]) -> crate::Result<ml::
 /// A pipeline made at its first use, or before that on a worker; whoever comes second waits for the first.
 type PipelineSlot = Arc<OnceLock<Result<dr::TerrainDecalPipeline, String>>>;
 
-fn build_pipeline(root: &Path, device: &wgpu::Device, terrain: &TerrainPipeline, shadow: Option<&ShadowTargets>, arrays: &DecalArrays,
-    grid: [wgpu::Buffer; 3], rewrite: impl FnOnce(String) -> Result<String, String>) -> Result<dr::TerrainDecalPipeline, String> {
+fn build_pipeline(root: &Path, device: &wgpu::Device, terrain: &TerrainPipeline, shadow: Option<&ShadowTargets>, arrays: &DecalArrays, grid: [wgpu::Buffer; 3],
+    rewrite: impl FnOnce(String) -> Result<String, String>) -> Result<dr::TerrainDecalPipeline, String> {
     let _span = d2r_assets::hitch::span("terrain decal pipeline");
     let mut ps = dr::TerrainDecalProgram::prepare(root, shadow.is_some()).map_err(|e| e.to_string())?;
     ps.pixel_wgsl = rewrite(ps.pixel_wgsl)?;
@@ -323,9 +323,9 @@ impl TerrainReceiver {
     }
 
     /// The work that makes the shadowed pipeline before its first decal, for a worker; `None` without shared arrays.
-    pub fn pipeline_ahead(&mut self, device: &wgpu::Device, terrain: &TerrainPipeline, shadow: &ShadowTargets) -> Option<impl FnOnce() + Send + 'static> {
+    pub fn pipeline_ahead(&self, device: &wgpu::Device, terrain: &TerrainPipeline, shadow: &ShadowTargets) -> Option<impl FnOnce() + Send + 'static> {
         let arrays = self.arrays.clone()?;
-        let grid = self.grid.get_or_insert_with(|| dr::create_decal_grid(device)).clone();
+        let grid = self.grid.clone()?;
         let (slot, root, device, terrain, shadow) = (self.pipelines[1].clone(), self.root.clone(), device.clone(), terrain.clone(), shadow.clone());
         Some(move || {
             let _ = slot.get_or_init(|| build_pipeline(&root, &device, &terrain, Some(&shadow), &arrays, grid, Ok));
@@ -351,7 +351,7 @@ impl TerrainReceiver {
 
     /// Shares a pre-allocated decal light grid across all pipelines built by this receiver.
     pub fn share_grid(&mut self, grid: [wgpu::Buffer; 3]) {
-        if self.grid.is_none() && self.pipelines.iter().all(|p| p.get().is_none()) {
+        if self.grid.is_none() && self.pipelines.iter().all(|slot| slot.get().is_none()) {
             self.grid = Some(grid);
         }
     }

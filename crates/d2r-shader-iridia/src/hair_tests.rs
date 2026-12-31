@@ -104,7 +104,7 @@ fn hair_ps_depth_sample_l_level0_admission() {
                     match &f.expressions[h] {
                         E::Literal(L::I32(0) | L::U32(0)) => true,
                         E::Literal(L::F32(x)) => x.to_bits() == 0,
-                        E::As { expr, .. } => level0(m, f, *expr),
+                        E::As { expr, .. } | E::Bitcast { expr, .. } => level0(m, f, *expr),
                         E::Constant(c) => matches!(m.global_expressions[m.constants[*c].init], E::Literal(L::I32(0) | L::U32(0))) || matches!(m.global_expressions[m.constants[*c].init], E::Literal(L::F32(x)) if x.to_bits() == 0),
                         _ => false,
                     }

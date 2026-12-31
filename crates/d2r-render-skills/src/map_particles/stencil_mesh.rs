@@ -996,6 +996,7 @@ fn upload_texture(
             dimension: wgpu::TextureDimension::D2,
             format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         },
         wgpu::util::TextureDataOrder::LayerMajor,
@@ -1213,6 +1214,7 @@ impl HoleTargets {
             dimension: wgpu::TextureDimension::D2,
             format: MASK_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let mask_ds_view = mask_tex.create_view(&Default::default());
@@ -1233,6 +1235,7 @@ impl HoleTargets {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::R32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let saved_v = saved_tex.create_view(&Default::default());

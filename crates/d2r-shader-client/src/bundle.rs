@@ -36,9 +36,13 @@ use structured_zstd::encoding::{CompressionLevel, compress_slice_to_vec};
 pub const BUNDLE_ENV: &str = "D2R_TRANSLATED_BUNDLE";
 /// Kill-switch: `D2R_SHADER_MEM_CACHE=0` disables the in-memory decoded shader cache.
 pub const MEM_CACHE_ENV: &str = "D2R_SHADER_MEM_CACHE";
-/// Byte budget in MiB for the in-memory decoded shader cache (default 256; 0 disables).
+/// Byte budget in MiB for the in-memory decoded shader cache (default 16; max 64; 0 disables).
 pub const MEM_CACHE_MB_ENV: &str = "D2R_SHADER_MEM_CACHE_MB";
-const DEFAULT_MEM_CACHE_MB: usize = 256;
+const DEFAULT_MEM_CACHE_MB: usize = 16;
+const MAX_MEM_CACHE_MB: usize = 64;
+// Bound lookup overhead separately, even for tiny responses or unusually long cache paths.
+const MAX_MEM_CACHE_ENTRIES: usize = 1024;
+const MAX_MEM_CACHE_PATH_BYTES: usize = 4096;
 
 pub const DATA_FILE: &str = "bundle.bin";
 pub const INDEX_FILE: &str = "bundle.idx";
@@ -300,6 +304,8 @@ pub fn contains(dir: &Path, key_hex: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct MemCacheKey {
     dir: PathBuf,
+    stamp: (u64, SystemTime),
+    flags: u32,
     key: [u8; 32],
     offset: u64,
     comp_len: u32,
@@ -336,7 +342,7 @@ impl ByteLruCache {
 
     fn insert(&mut self, key: MemCacheKey, val: Arc<[u8]>) -> (usize, u64) {
         let len = val.len();
-        if self.budget == 0 || len > self.budget {
+        if len == 0 || len > self.budget || key.dir.as_os_str().len() > MAX_MEM_CACHE_PATH_BYTES {
             return (self.bytes, 0);
         }
         if let Some((old_tick, old_val)) = self.map.remove(&key) {
@@ -344,7 +350,7 @@ impl ByteLruCache {
             self.bytes = self.bytes.saturating_sub(old_val.len());
         }
         let mut evicted = 0u64;
-        while self.bytes.saturating_add(len) > self.budget {
+        while self.map.len() >= MAX_MEM_CACHE_ENTRIES || self.bytes.saturating_add(len) > self.budget {
             let Some((_, oldest_key)) = self.lru.pop_first() else { break };
             if let Some((_, old_val)) = self.map.remove(&oldest_key) {
                 self.bytes = self.bytes.saturating_sub(old_val.len());
@@ -377,7 +383,7 @@ fn parse_mem_cache_budget_bytes(enabled: Option<&OsStr>, mb: Option<&OsStr>) -> 
         .and_then(|v| v.to_str())
         .and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(DEFAULT_MEM_CACHE_MB);
-    mib.saturating_mul(1024 * 1024)
+    mib.min(MAX_MEM_CACHE_MB) * 1024 * 1024
 }
 
 fn mem_cache() -> Option<&'static Mutex<ByteLruCache>> {
@@ -417,21 +423,29 @@ fn get_shared_with(
 ) -> std::io::Result<Option<Arc<[u8]>>> {
     let Some(key) = decode_key(key_hex) else { return Ok(None) };
     let Some(entry) = lookup_entry(dir, &key) else { return Ok(None) };
-    let mem_key = MemCacheKey {
-        dir: dir.to_path_buf(),
-        key,
-        offset: entry.offset,
-        comp_len: entry.comp_len,
-        raw_len: entry.raw_len,
-    };
-    if let Some(cache) = cache {
+    let data_path = dir.join(DATA_FILE);
+    // The index can survive a removed or truncated data file. Reuse an immutable
+    // response only for a matching data generation, or do the normal disk read.
+    let cached = cache.and_then(|cache| {
+        let (size, modified) = file_stamp(&data_path)?;
+        let mem_key = MemCacheKey {
+            dir: dir.to_path_buf(),
+            stamp: (size, modified?),
+            flags: entry.flags,
+            key,
+            offset: entry.offset,
+            comp_len: entry.comp_len,
+            raw_len: entry.raw_len,
+        };
+        Some((cache, mem_key))
+    });
+    if let Some((cache, mem_key)) = &cached {
         let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(hit) = guard.get(&mem_key) {
+        if let Some(hit) = guard.get(mem_key) {
             counters.mem_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(Some(hit));
         }
     }
-    let data_path = dir.join(DATA_FILE);
     let mut f = match File::open(&data_path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -476,7 +490,7 @@ fn get_shared_with(
     BUNDLE_DECOMPRESSED_BYTES.fetch_add(u64::from(entry.raw_len), Ordering::Relaxed);
     BUNDLE_DECOMPRESS_NS.fetch_add(ns, Ordering::Relaxed);
     let shared: Arc<[u8]> = Arc::from(decoded);
-    if let Some(cache) = cache {
+    if let Some((cache, mem_key)) = cached {
         let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
         let (cur_bytes, evicted) = guard.insert(mem_key, Arc::clone(&shared));
         counters.mem_bytes.store(cur_bytes as u64, Ordering::Relaxed);
@@ -910,6 +924,8 @@ mod tests {
     fn byte_lru_cache_cap_eviction_and_oversized() {
         let mk = |n: u8, len: u32| MemCacheKey {
             dir: PathBuf::from("d"),
+            stamp: (100, SystemTime::UNIX_EPOCH),
+            flags: 0,
             key: [n; 32],
             offset: u64::from(n) * 100,
             comp_len: len,
@@ -937,17 +953,60 @@ mod tests {
         assert!(lru.get(&k1).is_some(), "recently used k1 must remain");
         assert!(lru.get(&k3).is_some(), "newly inserted k3 must remain");
         assert_eq!(lru.bytes(), 80);
+
+        let mut many = ByteLruCache::new(1 << 20);
+        for n in 0..=MAX_MEM_CACHE_ENTRIES {
+            let mut k = mk(1, 1);
+            k.offset = n as u64;
+            many.insert(k, Arc::from([1u8]));
+        }
+        assert_eq!(many.len(), MAX_MEM_CACHE_ENTRIES);
+        assert_eq!(many.bytes(), MAX_MEM_CACHE_ENTRIES);
+        assert!(many.get(&MemCacheKey { offset: 0, ..mk(1, 1) }).is_none());
+        assert_eq!(many.insert(mk(3, 0), Arc::from([])), (MAX_MEM_CACHE_ENTRIES, 0));
+    }
+
+    #[test]
+    fn mem_cache_respects_truncated_or_removed_bundle_with_intact_index() {
+        let dir = scratch("mem-replaced");
+        let key = key_hex(9487);
+        let payload = br#"{"ok":{"shader":"cached"}}"#;
+        put(&dir, &key, payload).unwrap();
+        let data = dir.join(DATA_FILE);
+        let cache = Mutex::new(ByteLruCache::new(4096));
+        let disk = AtomicU64::new(0);
+        let hits = AtomicU64::new(0);
+        let bytes = AtomicU64::new(0);
+        let evictions = AtomicU64::new(0);
+        let counters = ReadCounters {
+            bundle_hits: &disk,
+            mem_hits: &hits,
+            mem_bytes: &bytes,
+            mem_evictions: &evictions,
+        };
+        let read = || get_shared_with(&dir, &key, Some(&cache), &counters).unwrap();
+        assert_eq!(read().as_deref(), Some(payload.as_slice()));
+        assert_eq!(read().as_deref(), Some(payload.as_slice()));
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        std::fs::write(&data, DATA_MAGIC).unwrap();
+        assert!(read().is_none());
+        std::fs::remove_file(&data).unwrap();
+        assert!(read().is_none());
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn mem_cache_opt_out_and_env_parsing() {
-        assert_eq!(parse_mem_cache_budget_bytes(None, None), 256 * 1024 * 1024);
-        assert_eq!(parse_mem_cache_budget_bytes(Some(OsStr::new("1")), None), 256 * 1024 * 1024);
+        assert_eq!(parse_mem_cache_budget_bytes(None, None), 16 * 1024 * 1024);
+        assert_eq!(parse_mem_cache_budget_bytes(Some(OsStr::new("1")), None), 16 * 1024 * 1024);
         assert_eq!(parse_mem_cache_budget_bytes(Some(OsStr::new("0")), None), 0);
         assert_eq!(parse_mem_cache_budget_bytes(Some(OsStr::new(" 0 ")), Some(OsStr::new("512"))), 0);
         assert_eq!(parse_mem_cache_budget_bytes(None, Some(OsStr::new("0"))), 0);
         assert_eq!(parse_mem_cache_budget_bytes(None, Some(OsStr::new("64"))), 64 * 1024 * 1024);
-        assert_eq!(parse_mem_cache_budget_bytes(None, Some(OsStr::new("invalid"))), 256 * 1024 * 1024);
+        assert_eq!(parse_mem_cache_budget_bytes(None, Some(OsStr::new("invalid"))), 16 * 1024 * 1024);
+
+        assert_eq!(parse_mem_cache_budget_bytes(None, Some(OsStr::new("9999"))), 64 * 1024 * 1024);
 
         let dir = scratch("mem-opt-out");
         let k = key_hex(4242);
@@ -1031,7 +1090,8 @@ mod tests {
             "MEM_CACHE_BENCH payload={} KiB disk_decompress={miss_us:.1} us mem_hit_avg={hit_us:.2} us speedup={speedup:.1}x",
             payload.len() / 1024
         );
-        assert!(hit_us < miss_us, "RAM hit ({hit_us:.2} us) must be faster than disk decompress ({miss_us:.1} us)");
+        // The Arc identity and exact disk/memory counts above test reuse deterministically.
+        // Leave wall-time ratios diagnostic so scheduler noise cannot fail a correct read.
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

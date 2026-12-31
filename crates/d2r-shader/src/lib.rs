@@ -80,7 +80,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub const CONVERTER_REVISION: &str = "d2r-shader192-buffer-draw-int-tri-actor-null-v3";
-pub const NAGA_VERSION: &str = "30.0.1";
+pub const NAGA_VERSION: &str = "31.0.0";
 
 #[derive(Debug, Error)]
 pub enum ShaderError {

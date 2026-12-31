@@ -22,7 +22,7 @@ retained-standard = []
 iridia = "=0.5.0"
 iridia-dxbc = "=0.5.0"
 iridia_naga = { package = "primase-naga", version = "=30.0.1", features = ["wgsl-in", "spv-in", "spv-out"] }
-naga = { version = "=30.0.1", features = ["wgsl-in", "spv-in", "spv-out"] }
+naga = { version = "=31.0.0", features = ["wgsl-in", "spv-in", "spv-out"] }
 serde = { version = "=1.0.229", features = ["derive", "rc"] }
 serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
 sha2 = "=0.10.9"
@@ -37,7 +37,7 @@ syn = "=2.0.119"
 debug = 0
 
 [dev-dependencies]
-naga = { version = "=30.0.1", features = ["hlsl-out"] }
+naga = { version = "=31.0.0", features = ["hlsl-out"] }
 
 [dev-dependencies.dxbc-reader]
 version="=0.5.2"
@@ -50,6 +50,6 @@ version="=0.5.2"
 iridia = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
 iridia-dxbc = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
 iridia-ir = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
-naga = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
-naga-types = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
+naga = { git = "https://github.com/5andr0/wgpu", rev = "553ac1dcd05339119c3c476cb191b6827ab9d1e4" }
+naga-types = { git = "https://github.com/5andr0/wgpu", rev = "553ac1dcd05339119c3c476cb191b6827ab9d1e4" }
 primase-naga = { git = "https://github.com/5andr0/primase-naga", rev = "daf648d48c185bffee2b619637166009022630a2" }

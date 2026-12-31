@@ -227,7 +227,7 @@ fn validate_contents(pair: &Value, data: &BTreeMap<String, Vec<u8>>) -> Result<V
             id["iridia_version"] == "0.5.0"
                 && id["decoder_version"] == "0.5.0"
                 && id["iridia_naga_version"] == "30.0.1"
-                && id["stock_naga_version"] == "30.0.1"
+                && id["stock_naga_version"] == "31.0.0"
                 && id["adapter_revision"] == "d2r-iridia50-source-boundary-v1",
             "Unknown Iridia converter revision",
         )?;

@@ -1,5 +1,7 @@
 //! Retained pre-height grass adapter constants. Neutral forcing, wind and height
 //! are intermediate fixture semantics, not a completed source grass runtime.
+pub mod biomes;
+
 use crate::inputs::Error;
 use serde_json::Value;
 type Result<T> = std::result::Result<T, Error>;

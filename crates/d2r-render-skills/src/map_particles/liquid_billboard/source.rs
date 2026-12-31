@@ -19,6 +19,8 @@ const VINE_DEATH_PROGRAM: &str =
     "data/hd/vfx/particles/missiles/expansion_pod_death_1/vfx_vine_beast_death.particles";
 const BAAL_MOUTHFLUIDS_PROGRAM: &str =
     "data/hd/vfx/particles/character/enemy/baalcrab/baal_mouthfluids.particles";
+pub(super) const MAGGOT_SPIT_PROGRAM: &str =
+    "data/hd/vfx/particles/missiles/sand_maggot_goo_spit/sand_maggot_goo_spit.particles";
 const DISSOLVE_VS: &str = "2800ccefd5ddf98cb24a2becdfc2931f11b23437905334f4699b0fed992f412f";
 const DISSOLVE_PS: &str = "554917329a0cb9b2be24196f3a9916291977cf1c7f4bd0585ce6d7009ef6aa06";
 const TEXTURE_PROPERTIES: [&str; 4] = [
@@ -60,7 +62,7 @@ pub struct LiquidSources {
     pub textures: Vec<(String, Texture)>,
     pub prepared: PreparedGraphics,
     pub(super) material: [u32; MATERIAL_BYTES / 4],
-    /// liquid: authored `General.BillboardingMode` (0 screen color, opt-in only; 2 Duriel; 3 the monster sprays; 5 plane aligned).
+    /// liquid: authored `General.BillboardingMode` (0 screen aligned, 2 Duriel, 3 monster sprays, 5 plane aligned).
     pub mode: u32,
     /// Mode 5 only: `General.EnableSize2D` (the quad takes the Size2D half extents instead of the scalar Size).
     pub size2d: bool,
@@ -84,7 +86,7 @@ impl LiquidMaterial {
     pub fn words(&self) -> &[u32; MATERIAL_BYTES / 4] {
         &self.0
     }
-    /// liquid: the authored billboarding mode (2, 3 or 5).
+    /// liquid: the authored billboarding mode (0, 2, 3 or 5).
     pub fn mode(&self) -> u32 {
         self.1
     }
@@ -256,6 +258,10 @@ impl LiquidSources {
             properties.get(name).map(|p| p.bytes("PropertyValueNumeric")).and_then(|b| b.get(..4)).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
         };
         let mode = word("General.BillboardingMode");
+        // The spit droplets are screen aligned, but use the scene grid and a
+        // distortion mask, not the one-cell color-map material.
+        let screen_uv = abi == LightAbi::Scene && !ribbon && mode == 0
+            && (layer, renderer_index) == (9, 0) && program_path.eq_ignore_ascii_case(MAGGOT_SPIT_PROGRAM);
         if ribbon {
             // Ribbon geometry with the node chain of the Uber ribbon node path (modes 0, 1, 2).
             need(word("GeometryRibbon") != 0, "liquid ribbon renderer without ribbon geometry")?;
@@ -263,12 +269,17 @@ impl LiquidSources {
         } else {
             // liquid: billboard geometry with an expansion ported from the native billboarder (modes 2, 3 and 5).
             need(word("GeometryBillboard") != 0, "liquid renderer without billboard geometry: UNRESOLVED (receiver ports billboards)")?;
-            need(matches!(mode, 2 | 3 | 5) || (screen_color && mode == 0), &format!("liquid billboarding mode {mode}: UNRESOLVED (receiver ports modes 2, 3 and 5)"))?;
+            need(matches!(mode, 2 | 3 | 5) || screen_uv || (screen_color && mode == 0), &format!("liquid billboarding mode {mode}: UNRESOLVED (unsupported billboard request)"))?;
         }
         let size2d = !ribbon && mode == 5 && word("General.EnableSize2D") != 0;
         // The common Type conversion is ported for Transparent.Type 2 (native material mode 3) only.
         need(word("Transparent.Type") == 2, &format!("liquid Transparent.Type {}: UNRESOLVED (receiver ports type 2)", word("Transparent.Type")))?;
         let mut on: Vec<&str> = FEATURES.iter().filter(|(p, _)| word(p) != 0).map(|(_, s)| *s).collect();
+        if screen_uv {
+            need(on == ["UV_DISTORTION"] && word("General.EnableSize2D") == 0 && word("NormalBend") == 0
+                && word("CorrectDeformation") == 0 && word("Liquid.LiquidBaseOp") == 0,
+                "unexpected screen distortion liquid flags")?;
+        }
         if duriel {
             need(!ribbon && mode == 2 && on.is_empty(), "unexpected Duriel death gush renderer flags")?;
         }

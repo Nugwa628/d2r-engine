@@ -330,7 +330,7 @@ impl XrSession {
                     .ok_or_else(|| Error::Unavailable("null swapchain image".into()))?
                     .clone();
                 let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-                let hal = unsafe { wgpu::hal::dx12::Device::texture_from_raw(res, format, wgpu::TextureDimension::D2, size, 1, 1) };
+                let hal = unsafe { wgpu::hal::dx12::Device::texture_from_raw(res, format, wgpu::TextureDimension::D2, size, 1, 1, None) };
                 let desc = wgpu::TextureDescriptor {
                     label: Some(if e == 0 { "vr left eye" } else { "vr right eye" }),
                     size,
@@ -339,10 +339,12 @@ impl XrSession {
                     dimension: wgpu::TextureDimension::D2,
                     format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 };
                 // OpenXR D3D12 colour images are in RENDER_TARGET state while the application holds them.
-                textures.push(unsafe { device.create_texture_from_hal::<Dx12>(hal, &desc, wgpu::TextureUses::COLOR_TARGET) });
+                // The swapchain does not guarantee initialized pixel contents on first use.
+                textures.push(unsafe { device.create_texture_from_hal::<Dx12>(hal, &desc, wgpu::TextureUses::COLOR_TARGET, false) });
             }
             eyes.push(Eye { swapchain, textures, acquired: None, released: false, fit: None });
         }

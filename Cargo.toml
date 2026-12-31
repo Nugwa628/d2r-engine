@@ -58,7 +58,7 @@ thiserror = "=2.0.21"
 toml = { version = "=1.2.3", default-features = false, features = ["std", "serde", "parse", "display"] }
 # Shared 3-tier mod runtime from d2-proto (default-features = false here so CPU-only engine crates
 # do not pull wasmi unless they enable the `wasm` feature; d2-mod enables wasmi's `portable-dispatch`).
-d2-mod = { git = "https://github.com/5andr0/d2-proto", rev = "7dbefddda9def047cd8961cf660ab73b82fbe02c", default-features = false }
+d2-mod = { git = "https://github.com/5andr0/d2-proto", rev = "dafc5b624252d76d9c900bddbc7b21590e0dc463", default-features = false }
 sha2 = "=0.10.9"
 byteorder = "=1.5.0"
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
@@ -97,9 +97,9 @@ structured-zstd = { version = "=0.4.4", default-features = false, features = [
 twox-hash = { version = "=2.1.5", default-features = false, features = ["std", "xxhash3_64"] }
 glam = { version = "=0.33.12", features = ["bytemuck"] }
 libloading = "=0.8.9"
-naga = { version = "=30.0.1", features = ["spv-in", "spv-out", "wgsl-in", "wgsl-out", "msl-out", "hlsl-out"] }
+naga = { version = "=31.0.0", features = ["spv-in", "spv-out", "wgsl-in", "wgsl-out", "msl-out", "hlsl-out"] }
 # Windows defaults to DX12. The renderer, UI and XR add their other backends per target.
-wgpu = { version = "=30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "counters"] }
+wgpu = { version = "=31.0.0", default-features = false, features = ["std", "wgsl", "counters"] }
 ash = { version = "=0.38.0", default-features = false, features = ["std"] }
 bytemuck = { version = "=1.25.2", features = ["derive"] }
 png = "=0.18.1"
@@ -145,10 +145,8 @@ codegen-units = 256
 [profile.fastrelease.package."*"]
 codegen-units = 16
 
-# Patched graphics/shader crates: the `d2r` branches of our forks, pinned by rev. Each branch is the
-# upstream release (wgpu/naga v30.0.1, iridia v0.5.0, primase-naga 30.0.1, rusty_alloc 2.7.0) plus one
-# commit per authored edit set; provenance in tools/iridia-source-bootstrap/NOTICES.md. One rev per fork:
-# all crates of a fork come from the same commit, so Cargo resolves one copy of each.
+# Pin the combined wgpu main revision and the other graphics forks by commit.
+# Keep the patch source consistent for all workspaces. See tools/iridia-source-bootstrap/NOTICES.md.
 # To edit a fork, point the crates of the whole fork at a local checkout in the local Cargo config
 # (d2\.cargo\config.toml, [patch.crates-io]; a config patch overrides this block). Bumping a rev
 # changes this block, and with it the translator identity (d2r-render lift::patched_crates_block).
@@ -158,14 +156,13 @@ codegen-units = 16
 iridia = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
 iridia-dxbc = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
 iridia-ir = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
-naga = { git = "https://github.com/Nugwa628/wgpu", rev = "d35a7f303aad2bc110fe9075eaa2050814c55af7" }
-# Unmodified naga sibling: primase-naga asks crates.io for it, naga takes it from
-# the wgpu fork; pinning it here keeps one copy (same source as crates.io 30.0.1).
-naga-types = { git = "https://github.com/Nugwa628/wgpu", rev = "d35a7f303aad2bc110fe9075eaa2050814c55af7" }
+naga = { git = "https://github.com/5andr0/wgpu", rev = "553ac1dcd05339119c3c476cb191b6827ab9d1e4" }
+# Keep Naga 31 and its types on the same revision. Primase still uses its own 30.x types.
+naga-types = { git = "https://github.com/5andr0/wgpu", rev = "553ac1dcd05339119c3c476cb191b6827ab9d1e4" }
 primase-naga = { git = "https://github.com/5andr0/primase-naga", rev = "daf648d48c185bffee2b619637166009022630a2" }
 rusty_alloc = { git = "https://github.com/5andr0/rusty_alloc", rev = "91567967d349808ababad4165b46fd09dfe8b673" }
-wgpu = { git = "https://github.com/Nugwa628/wgpu", rev = "d35a7f303aad2bc110fe9075eaa2050814c55af7" }
-wgpu-core = { git = "https://github.com/Nugwa628/wgpu", rev = "d35a7f303aad2bc110fe9075eaa2050814c55af7" }
-wgpu-hal = { git = "https://github.com/Nugwa628/wgpu", rev = "d35a7f303aad2bc110fe9075eaa2050814c55af7" }
-wgpu-types = { git = "https://github.com/Nugwa628/wgpu", rev = "d35a7f303aad2bc110fe9075eaa2050814c55af7" }
+wgpu = { git = "https://github.com/5andr0/wgpu", rev = "553ac1dcd05339119c3c476cb191b6827ab9d1e4" }
+wgpu-core = { git = "https://github.com/5andr0/wgpu", rev = "553ac1dcd05339119c3c476cb191b6827ab9d1e4" }
+wgpu-hal = { git = "https://github.com/5andr0/wgpu", rev = "553ac1dcd05339119c3c476cb191b6827ab9d1e4" }
+wgpu-types = { git = "https://github.com/5andr0/wgpu", rev = "553ac1dcd05339119c3c476cb191b6827ab9d1e4" }
 # END patched-crates

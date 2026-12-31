@@ -843,6 +843,9 @@ fn bind_direct_program(
                             )
                             .map_err(bad)?;
                         }
+                        if !quad && !is_ribbon {
+                            bind_weighted_mesh_depth(&mut b, &props, spec, opt);
+                        }
                         let vs = select(&s.game_cached(&format!("data/hd/shaders/{}.bin", FAMILIES[0]))?, FAMILIES[0], &b.vs)?;
                         let ps = select(&s.game_cached(&format!("data/hd/shaders/{}.bin", FAMILIES[1]))?, FAMILIES[1], &b.ps)?;
                         Some((b, [vs, ps]))
@@ -917,11 +920,7 @@ fn bind_direct_program(
             for (ix, n) in [(7, "AlphaMask.AlphaOnly"), (8, "BlendMask.Invert"), (9, "AlphaMask.Invert")] {
                 ps[ix] = source_bool(props.num(n));
             }
-            if opt.uber_fresnel_bools && feature_set.ends_with("/Diablo_Uber_Mesh.pkma") {
-                for ix in 13..=15 {
-                    ps[ix] = source_bool(ps[ix]);
-                }
-            }
+            opt.apply_uber_mesh_fresnel(&mut ps, &feature_set, uber_mesh_fresnel_on());
             let physical = source_bool(props.num("Exposure")) & source_bool(props.num("Exposure.PhysicalExposure"));
             ps[3] = physical;
             match selector {
@@ -1112,9 +1111,9 @@ fn bind_direct_program(
             let mut tex = r.textures.clone();
             let mut tex_modes = *base_tex_modes;
 
-            if r.props.num("SoftParticles") != 0 && (r.quad || opt.soft_all_records) && r.ribbon.is_none() {
-                let d = *r.props.words("SoftParticles.SoftnessDistance")?.first().ok_or_else(|| bad("SoftnessDistance payload"))?;
-                files.insert("source-soft11.d12".into(), Arc::from([&b"D2SOFT11"[..], &d.to_le_bytes()].concat()));
+            let soft_distance = r.props.soft_distance();
+            if let Some(d) = soft_distance.filter(|_| (r.quad || opt.soft_all_records) && r.ribbon.is_none()) {
+                files.insert("source-soft11.d12".into(), Arc::from(soft_sidecar(d)));
             }
             if r.convert.screen_aligned && r.convert.mode == 1 {
                 files.insert("billboard-mode.d12".into(), Arc::from([&b"D2BMOD01"[..], &1u32.to_le_bytes()].concat()));
@@ -1188,7 +1187,7 @@ fn bind_direct_program(
             let meditation_fog = (r.layer, r.renderer) == (4, 0)
                 && spec.source.eq_ignore_ascii_case(crate::classfx::paladin_aura::MEDITATION)
                 && r.convert.mode == 0
-                && r.props.num("SoftParticles") != 0;
+                && soft_distance.is_some();
             // Plane-aligned (mode 5) FastLit Uber billboards have original vertex normal/tangent
             // generation in `plane_lit::corners` for every `source-plane5.d12` + `source-lit.d12` draw.
             let plane5_fastlit = r.convert.mode == 5 && r.convert.plane5;
@@ -1203,7 +1202,7 @@ fn bind_direct_program(
             }
             let pair = if r.default_pair {
                 // ancients-bloom 1212: SoftParticles default-pair records take the soft PS.
-                Some([s.shader_at("vs_popcorn_default_v", 37)?, s.shader_at("ps_popcorn_default_p", default_pair_ps(r.props.num("SoftParticles") != 0))?])
+                Some([s.shader_at("vs_popcorn_default_v", 37)?, s.shader_at("ps_popcorn_default_p", default_pair_ps(soft_distance.is_some()))?])
             } else {
                 None
             };
@@ -1228,7 +1227,7 @@ fn bind_direct_program(
                 }
                 if lit_plain_billboard {
                     if source_fastlit {
-                        if spec.soft_ps && r.props.num("SoftParticles") != 0 {
+                        if spec.soft_ps && soft_distance.is_some() {
                             f.insert("SOFT_PARTICLES".into(), "1".into());
                         }
                         if r.convert.mode == 1 {
@@ -1245,7 +1244,7 @@ fn bind_direct_program(
                     f.insert("POPCORN_LIGHTING".into(), lighting.into());
                 }
                 let uber = s.uber()?;
-                let soft_bb = opt.soft_billboards && spec.soft_ps && !lit_plain_billboard && r.props.num("SoftParticles") != 0;
+                let soft_bb = opt.soft_billboards && spec.soft_ps && !lit_plain_billboard && soft_distance.is_some();
                 let soft_sel = if soft_bb {
                     let mut fs = f.clone();
                     fs.insert("SOFT_PARTICLES".into(), "1".into());
@@ -1269,7 +1268,7 @@ fn bind_direct_program(
                 }
             }
             let mut ribbon_soft_put = false;
-            let soft_ribbon_requested = spec.soft_ps && soft_ribbon_on() && r.props.num("SoftParticles") != 0;
+            let soft_ribbon_requested = spec.soft_ps && soft_ribbon_on() && soft_distance.is_some();
             if r.ribbon.is_some() {
                 let uber = s.uber()?;
                 let lit = spec.lit && (r.props.num("FastLit") != 0 || r.props.num("FullLit") != 0);
@@ -1311,15 +1310,14 @@ fn bind_direct_program(
                     files.insert(crate::map_particles::atlasribbon::RIBBON_ATLAS.into(), Arc::from(v));
                     soft_put |= soft;
                 }
-                if soft_put {
-                    let d = *r.props.words("SoftParticles.SoftnessDistance")?.first().ok_or_else(|| bad("SoftnessDistance payload"))?;
-                    files.insert("source-soft11.d12".into(), Arc::from([&b"D2SOFT11"[..], &d.to_le_bytes()].concat()));
+                if let Some(d) = soft_distance.filter(|_| soft_put) {
+                    files.insert("source-soft11.d12".into(), Arc::from(soft_sidecar(d)));
                 }
                 ribbon_soft_put = soft_put;
             }
             let mut ps_blob = shaders[1].0.clone();
             let additive = r.additive || r.default_pair;
-            if spec.soft_ps && !source_fastlit && r.props.num("SoftParticles") != 0 && !r.default_pair {
+            if let Some(d) = soft_distance.filter(|_| spec.soft_ps && !source_fastlit && !r.default_pair) {
                 if r.ribbon.is_none() {
                     let uber = s.uber()?;
                     let mut f = uber.decode(&shaders.iter().map(|x| x.1.clone()).collect::<Vec<_>>())?;
@@ -1336,8 +1334,7 @@ fn bind_direct_program(
                             if sel[0].1.sha256 == shaders[0].1.sha256 {
                                 ps_blob = sel[1].0.clone();
                                 shaders[1].1 = sel[1].1.clone();
-                                let d = *r.props.words("SoftParticles.SoftnessDistance")?.first().ok_or_else(|| bad("SoftnessDistance payload"))?;
-                                files.insert("source-soft11.d12".into(), Arc::from([&b"D2SOFT11"[..], &d.to_le_bytes()].concat()));
+                                files.insert("source-soft11.d12".into(), Arc::from(soft_sidecar(d)));
                             }
                         }
                     }

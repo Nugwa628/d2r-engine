@@ -464,24 +464,7 @@ fn first_use_profile(rec: &ParticleRecord) -> String {
 }
 fn translate_pair_as(repo: &Path, rec: &ParticleRecord, index: usize, profile: String, cache: Option<&Path>) -> TranslatedPair {
     let lap_start = std::time::Instant::now();
-    let keep_lookup = pair_keep::particle_pairs_keep_on()
-        .then(|| pair_keep::CpuPairLookup::from_record(rec, cache))
-        .flatten();
-    if let Some(lookup) = &keep_lookup
-        && let Some(cached) = pair_keep::cpu_pair_get(lookup)
-    {
-        let ms = lap_start.elapsed().as_secs_f64() * 1e3;
-        record_pair_lap(0, lap_start);
-        return TranslatedPair {
-            index,
-            vs: Ok(cached.vs),
-            ps: Ok(cached.ps),
-            callers: Some((Ok(cached.callers.0), Ok(cached.callers.1))),
-            prepared: Some(Ok(cached.prepared)),
-            validated: Some(Ok(())),
-            ms,
-        };
-    }
+    let mut keep_lookup = None;
     let (vs, ps) = shader_sources(repo, rec);
     let lap_start = record_pair_lap(0, lap_start);
     let mut t = TranslatedPair { index, vs, ps, callers: None, prepared: None, validated: None, ms: 0. };
@@ -492,7 +475,19 @@ fn translate_pair_as(repo: &Path, rec: &ParticleRecord, index: usize, profile: S
     if let (Ok(cv), Ok(cp)) = &callers {
         let draw = d2r_shader_iridia::stage_link::DrawContract { revision: d2r_shader_iridia::stage_link::DRAW_REVISION.into(), topology: "triangle-list".into(), base_group: 0, base_binding: 127 };
         let target = crate::background_iridia::background_target();
-        let cache = super::pair_cache::entry(cache, &profile, vs, ps, cv, cp, &draw, &target);
+        let entry = super::pair_cache::entry(cache, &profile, vs, ps, cv, cp, &draw, &target);
+        if pair_keep::particle_pairs_keep_on() && let Some(e) = &entry {
+            keep_lookup = pair_keep::CpuPairLookup::from_authenticated(rec, cache, e.preparation_key());
+            if let Some(prepared) = keep_lookup.as_ref().and_then(pair_keep::cpu_pair_get) {
+                t.prepared = Some(Ok(prepared));
+                t.validated = Some(Ok(()));
+                t.callers = Some(callers);
+                t.ms = started.elapsed().as_secs_f64() * 1e3;
+                record_pair_lap(2, lap_start);
+                return t;
+            }
+        }
+        let cache = entry;
         t.prepared = Some(match cache.as_ref().and_then(|c| c.load(&profile, vs, ps)) {
             Some(p) => {
                 t.validated = Some(Ok(()));
@@ -517,17 +512,9 @@ fn translate_pair_as(repo: &Path, rec: &ParticleRecord, index: usize, profile: S
     if let Some(lookup) = keep_lookup
         && !d2r_assets::stop::requested()
         && matches!(t.validated, Some(Ok(())))
-        && let (Ok(vs), Ok(ps), Some((Ok(cv), Ok(cp))), Some(Ok(prepared))) = (&t.vs, &t.ps, &t.callers, &t.prepared)
+        && let Some(Ok(prepared)) = &t.prepared
     {
-        pair_keep::cpu_pair_put(
-            lookup,
-            pair_keep::CachedCpuPair {
-                vs: vs.clone(),
-                ps: ps.clone(),
-                callers: (cv.clone(), cp.clone()),
-                prepared: Arc::clone(prepared),
-            },
-        );
+        pair_keep::cpu_pair_put(lookup, Arc::clone(prepared));
     }
     t
 }
@@ -752,7 +739,7 @@ fn decode_paths_parallel(jobs: &[&std::path::PathBuf], known: &std::collections:
                     done.lock().unwrap_or_else(|p| p.into_inner()).by_path.insert(path.as_os_str().to_os_string(), (k.clone(), *ext));
                     continue;
                 }
-                let Ok(bytes) = std::fs::read(path) else { continue };
+                let Ok(bytes) = super::pack::read_image(path) else { continue };
                 let memo_key = memo.is_some();
                 let k = match memo {
                     Some((k, _)) => k,
@@ -965,7 +952,7 @@ impl SoftDepth {
         init_bytes[8..12].copy_from_slice(&far.to_le_bytes());
         init_bytes[12..16].copy_from_slice(&(if reversed { 1.0f32 } else { 0.0f32 }).to_le_bytes());
         let pbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("soft-depth P33/P43/far/reversed"), contents: &init_bytes, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST }); // Far follows the zoom
-        let texture = crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some("887 absolute linear depth t38 (SourceLinearDepth45 HOST)"), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::R32Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }, crate::rt_pool::Class::LinearDepth);
+        let texture = crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some("887 absolute linear depth t38 (SourceLinearDepth45 HOST)"), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::R32Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, texture_binding_view_dimension: None, view_formats: &[] }, crate::rt_pool::Class::LinearDepth);
         let view = texture.create_view(&Default::default());
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("SourceLinearDepth45 HOST/887"), source: wgpu::ShaderSource::Wgsl(SOFT_DEPTH.into()) });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1295,20 +1282,264 @@ struct Item {
     /// batch: index into `placed` (a batch of N quads of one renderer).
     batch: Option<usize>,
 }
+/// Ribbon segments are never folded into billboard batches. The model page,
+/// instance, pipeline, resource group and transparency level must all agree.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RibbonKey {
+    instance: u64,
+    group: usize,
+    pair: usize,
+    pass: u8,
+    level: u8,
+}
+
+struct PendingRibbon {
+    item: usize,
+    bank: Vec<u8>,
+    streams: Vec<[u8; STREAM]>,
+    vertices: Vec<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct RibbonQueue {
+    open: BTreeMap<RibbonKey, usize>,
+    draws: Vec<PendingRibbon>,
+}
+impl RibbonQueue {
+    fn clear(&mut self) {
+        self.open.clear();
+        self.draws.clear();
+    }
+    /// Returns true only for the first segment in a new item.
+    fn push(
+        &mut self,
+        key: RibbonKey,
+        item: usize,
+        bank: &[u8; BANK],
+        stream: &[u8; STREAM],
+        vertices: Vec<u8>,
+    ) -> bool {
+        if let Some(&idx) = self.open.get(&key) {
+            let draw = &mut self.draws[idx];
+            if draw.streams.len() < crate::prepared::packaging::DRAW_LIMIT
+                && super::batch::same_bank(super::batch::Kind::Ribbon, &draw.bank, bank)
+            {
+                draw.streams.push(*stream);
+                draw.vertices.push(vertices);
+                return false;
+            }
+        }
+        self.open.insert(key, self.draws.len());
+        self.draws.push(PendingRibbon {
+            item,
+            bank: bank.to_vec(),
+            streams: vec![*stream],
+            vertices: vec![vertices],
+        });
+        true
+    }
+
+    /// The direct stream ring must hold a matching slot for every bank up
+    /// to the first multi-draw batch. Finish these before any push_batch.
+    fn place_singles(&mut self, cpu: &mut RingCpu, items: &mut [Item], st: &mut ParticleGpuStats) {
+        self.open.clear();
+        self.draws.retain(|d| {
+            if d.streams.len() != 1 {
+                return true;
+            }
+            let item = &mut items[d.item];
+            (item.ring, item.vb) = cpu.push(&d.bank, &d.streams[0], Some(&d.vertices[0]));
+            st.atlas_vb_writes += 1;
+            st.bank_bytes_written += BANK + STREAM;
+            false
+        });
+    }
+}
+impl MapParticlesGpu {
+    #[allow(clippy::too_many_arguments)]
+    fn queue_ribbon(
+        &mut self,
+        instance: u64,
+        record_id: usize,
+        group_id: usize,
+        pass: ParticlePass,
+        behind: bool,
+        lit: bool,
+        bank: &[u8; BANK],
+        stream: &[u8; STREAM],
+        own: &mut Option<Vec<u8>>,
+    ) -> bool {
+        if own.is_none()
+            || lit
+            || pass == ParticlePass::Opaque
+            || !super::ribbon_batch::on()
+            || !super::ribbon_batch::batchable(bank, stream, own.as_deref())
+            || !super::batch::on()
+        {
+            return false;
+        }
+        let r = self.records.key_by_id(record_id);
+        let level = self
+            .transp
+            .as_ref()
+            .map_or(0, |t| t.level(&r.0, r.1, behind, pass));
+        let key = RibbonKey {
+            instance,
+            group: group_id,
+            pair: self.records.get_by_id(record_id).pair,
+            pass: super::batch::pass_key(pass, level, behind),
+            level,
+        };
+        if self.ribbons.push(
+            key,
+            self.frame_items.len(),
+            bank,
+            stream,
+            own.take().unwrap(),
+        ) {
+            self.frame_items.push(Item {
+                instance,
+                pass,
+                behind_caster: behind,
+                record_id,
+                group_id,
+                ring: usize::MAX,
+                vb: None,
+                batch: None,
+            });
+        }
+        true
+    }
+    fn finish_ribbons(&mut self, st: &mut ParticleGpuStats) {
+        let mut draws = std::mem::take(&mut self.ribbons.draws);
+        for d in draws.drain(..) {
+            let members: Vec<(&[u8], &[u8])> =
+                d.streams.iter().map(|s| (&d.bank[..], &s[..])).collect();
+            match super::ribbon_batch::build(&members, &d.vertices) {
+                Ok((bank, soa, vertices, indices)) => self.place_batch(
+                    d.item,
+                    members.len(),
+                    &super::batch::BatchScratch {
+                        bank,
+                        soa,
+                        vertices,
+                        indices,
+                    },
+                    st,
+                ),
+                Err(e) => {
+                    st.refused_draws += members.len();
+                    println!(
+                        "particles: ribbon batch of {} segments refused ({e})",
+                        members.len()
+                    );
+                }
+            }
+        }
+        self.ribbons.draws = draws;
+    }
+}
+
+#[cfg(test)]
+mod ribbon_queue_tests {
+    use super::*;
+    #[test]
+    fn ribbon_queue_rejects_cross_instance_model_material_and_level_merges() {
+        let mut queue = RibbonQueue::default();
+        let k = RibbonKey {
+            instance: 1,
+            pair: 2,
+            pass: 3,
+            group: 4,
+            level: 5,
+        };
+        let bank = [0u8; BANK];
+        let stream = [0u8; STREAM];
+        assert!(queue.push(k, 0, &bank, &stream, vec![1]));
+        assert!(!queue.push(k, 1, &bank, &stream, vec![2]));
+        for (i, key) in [
+            RibbonKey { instance: 2, ..k },
+            RibbonKey { pair: 3, ..k },
+            RibbonKey { pass: 4, ..k },
+            RibbonKey { group: 5, ..k },
+            RibbonKey { level: 6, ..k },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(queue.push(key, i + 1, &bank, &stream, vec![3]));
+        }
+        let mut model = bank;
+        model[80] = 1;
+        assert!(super::super::batch::same_draw(&bank, &model));
+        assert!(queue.push(k, 6, &model, &stream, vec![4]));
+        let mut material = model;
+        material[1280] = 123;
+        assert!(queue.push(k, 7, &material, &stream, vec![5]));
+        assert_eq!(queue.draws.len(), 8);
+        assert_eq!(queue.draws[0].vertices, [vec![1], vec![2]]);
+        queue.clear();
+        assert!(queue.push(k, 0, &bank, &stream, vec![6]));
+    }
+
+    #[test]
+    fn ribbon_singleton_keeps_own_vertices_before_quad_batches() {
+        let mut q = RibbonQueue::default();
+        let key = RibbonKey {
+            instance: 1,
+            pair: 0,
+            group: 0,
+            pass: 0,
+            level: 0,
+        };
+        let mut cpu = RingCpu::default();
+        let mut stats = ParticleGpuStats::default();
+        let mut items = [1, 2].map(|instance| Item {
+            instance,
+            pass: ParticlePass::Weighted,
+            behind_caster: false,
+            record_id: 0,
+            group_id: 0,
+            ring: usize::MAX,
+            vb: None,
+            batch: None,
+        });
+        let bank = [42u8; BANK];
+        let stream = [17u8; STREAM];
+        cpu.push(&bank, &stream, None);
+        assert!(q.push(key, 0, &bank, &stream, vec![1]));
+        assert!(!q.push(key, 1, &bank, &stream, vec![2]));
+        assert!(q.push(
+            RibbonKey { instance: 2, ..key },
+            1,
+            &bank,
+            &stream,
+            vec![3; 304]
+        ));
+        q.place_singles(&mut cpu, &mut items, &mut stats);
+        assert_eq!(items[0].ring, usize::MAX);
+        assert_eq!((items[1].ring, items[1].vb), (1, Some((0, 304))));
+        assert_eq!(&cpu.stream_bytes()[STREAM..], &stream);
+        assert_eq!(&cpu.vb[..], &[3u8; 304]);
+        assert_eq!(q.draws.len(), 1);
+        assert_eq!(q.draws[0].item, 0);
+        let (quad, _) = cpu.push_batch(&bank, &[0u8; 304]);
+        assert_eq!(quad, 2);
+        assert_eq!(cpu.stream_bytes().len(), 2 * STREAM);
+    }
+}
+
 struct PendingMember {
     bank: Box<[u8; BANK]>,
     stream: Box<[u8; STREAM]>,
     record_id: usize,
     atlas_tile: Option<[u8; 32]>,
     bend_corners: Option<[d2r_particles::normal_bend::Corner; 4]>,
-    /// A ribbon member's own vertices.
-    own: Option<Vec<u8>>,
 }
 struct Pending {
     item: usize,
     record_id: usize,
     mv: M4,
-    kind: super::batch::Kind,
     lit: bool,
     cross_instance: bool,
     members: Vec<PendingMember>,
@@ -1318,14 +1549,6 @@ struct Placed {
     ib: (u64, u32),
     group: Option<wgpu::BindGroup>,
     group_key: Option<(usize, u64)>,
-}
-/// batch: whether two records of one kind can share a batch draw: quad members carry their own shared quad, ribbon
-/// members need the same pipeline.
-fn same_geometry(records: &RecordTable, kind: super::batch::Kind, a: usize, b: usize) -> bool {
-    match kind {
-        super::batch::Kind::Quad => true,
-        super::batch::Kind::Ribbon => a == b || records.get_by_id(a).pair == records.get_by_id(b).pair,
-    }
 }
 /// 900e: GPU buffers retired by `update` (ring growth), dropped by the host after the frame.
 pub struct ReleasedBuffers(Vec<wgpu::Buffer>);
@@ -1614,6 +1837,7 @@ fn stored_image(device: &wgpu::Device, queue: &wgpu::Queue, rec: &ParticleRecord
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        texture_binding_view_dimension: None,
         view_formats: if srgb { &[wgpu::TextureFormat::Rgba8UnormSrgb] } else { &[] },
     });
     for (m, l) in levels.iter().enumerate() {
@@ -1722,6 +1946,7 @@ fn direct_bcn_image(
             dimension: wgpu::TextureDimension::D2,
             format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         },
         wgpu::util::TextureDataOrder::LayerMajor,
@@ -1755,7 +1980,7 @@ fn native_material_image(
     if let Some(image) = shared.images.get(&key) {
         return Ok(image.clone());
     }
-    let source = d2r_assets::texture::read_texture(&std::fs::read(path)?)?;
+    let source = d2r_assets::texture::read_texture(&super::pack::read_image(path)?)?;
     let dxgi = source.source_view_format()?.dxgi_format();
     let format = native_material_wgpu_format(dxgi)
         .ok_or_else(|| bad(format!("{}: unsupported native mesh material DXGI {dxgi}", path.display())))?;
@@ -1767,7 +1992,7 @@ fn native_material_image(
     let texture = device.create_texture_with_data(queue, &wgpu::TextureDescriptor {
         label: path.to_str(), size: wgpu::Extent3d { width: source.width, height: source.height, depth_or_array_layers: 1 },
         mip_level_count: levels, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+        usage: wgpu::TextureUsages::TEXTURE_BINDING, texture_binding_view_dimension: None, view_formats: &[],
     }, wgpu::util::TextureDataOrder::LayerMajor, &blocks);
     let image = Arc::new(ParticleImage {
         view: texture.create_view(&Default::default()), view_key: view_key(format, levels), _texture: texture, device: device.clone(),
@@ -1845,7 +2070,7 @@ fn record_gpu(device: &wgpu::Device, queue: &wgpu::Queue, effect: &ParticleEffec
                                         (k, None, None)
                                     } else {
                                         let fresh_start = std::time::Instant::now();
-                                        let bytes = std::fs::read(path)?;
+                                        let bytes = super::pack::read_image(path)?;
                                         laps.fresh.0 += 1;
                                         laps.fresh.1 += fresh_start.elapsed().as_secs_f64() * 1e3;
                                         (k, None, Some(bytes))
@@ -1866,7 +2091,7 @@ fn record_gpu(device: &wgpu::Device, queue: &wgpu::Queue, effect: &ParticleEffec
                                     }
                                     None => {
                                         let fresh_start = std::time::Instant::now();
-                                        let bytes = std::fs::read(path)?;
+                                        let bytes = super::pack::read_image(path)?;
                                         let k = hash(&bytes);
                                         laps.fresh.0 += 1;
                                         laps.fresh.1 += fresh_start.elapsed().as_secs_f64() * 1e3;
@@ -1898,7 +2123,7 @@ fn record_gpu(device: &wgpu::Device, queue: &wgpu::Queue, effect: &ParticleEffec
                                     (None, None) => unreachable!("a path is decoded ahead, read here or found by its key (pathkey)"),
                                 };
                                 laps.decode += lap(&mut lt);
-                                let t = device.create_texture(&wgpu::TextureDescriptor { label: Some("887 shared original single-mip PNG"), size: wgpu::Extent3d { width: px.width, height: px.height, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+                                let t = device.create_texture(&wgpu::TextureDescriptor { label: Some("887 shared original single-mip PNG"), size: wgpu::Extent3d { width: px.width, height: px.height, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] });
                                 queue.write_texture(t.as_image_copy(), &px.rgba, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(px.width * 4), rows_per_image: Some(px.height) }, t.size());
                                 let i = Arc::new(ParticleImage { view: t.create_view(&Default::default()), view_key: view_key(t.format(), t.mip_level_count()), _texture: t, device: device.clone() });
                                 imageshare::register(&k, &i);
@@ -1988,7 +2213,17 @@ impl Drop for Deferred {
 const DEFERRED_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// The cast effects' pairs and records, on their thread (own error scopes).
 #[allow(clippy::too_many_arguments)]
-fn build_deferred(device: &wgpu::Device, queue: &wgpu::Queue, effects: BTreeMap<String, Arc<ParticleEffect>>, jobs: Vec<((String, usize), usize)>, to_build: BTreeMap<usize, ShaderPair>, known: BTreeMap<usize, ([Vec<BindingManifestEntry>; 2], bool)>, compare: wgpu::CompareFunction, mut shared: SharedResources, mut ahead: AheadImages) -> DeferredOut {
+fn build_deferred(device: &wgpu::Device, queue: &wgpu::Queue, effects: BTreeMap<String, Arc<ParticleEffect>>, jobs: Vec<((String, usize), usize)>, to_build: BTreeMap<usize, ShaderPair>, known: BTreeMap<usize, ([Vec<BindingManifestEntry>; 2], bool)>, compare: wgpu::CompareFunction, shared: SharedResources, ahead: AheadImages) -> DeferredOut {
+    build_registration(device, queue, effects, jobs, to_build, known, compare, shared, ahead, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_registration(device: &wgpu::Device, queue: &wgpu::Queue, effects: BTreeMap<String, Arc<ParticleEffect>>, jobs: Vec<((String, usize), usize)>, to_build: BTreeMap<usize, ShaderPair>, known: BTreeMap<usize, ([Vec<BindingManifestEntry>; 2], bool)>, compare: wgpu::CompareFunction, mut shared: SharedResources, mut ahead: AheadImages, immediate: Option<&crate::host_jobs::WorkerOwner>) -> DeferredOut {
+    let mut prepared = match immediate {
+        Some(owner) => pipes::build_immediate(device, &to_build, compare, owner).map_err(|e| e.to_string())?,
+        None => BTreeMap::new(),
+    };
+    let stopped = || immediate.is_some_and(|o| d2r_assets::stop::requested() || o.closed());
     let t = std::time::Instant::now();
     let n0 = shared.images.len();
     let scopes = [device.push_error_scope(wgpu::ErrorFilter::Validation), device.push_error_scope(wgpu::ErrorFilter::OutOfMemory), device.push_error_scope(wgpu::ErrorFilter::Internal)];
@@ -1997,12 +2232,17 @@ fn build_deferred(device: &wgpu::Device, queue: &wgpu::Queue, effects: BTreeMap<
         let mut bind = known;
         let mut built = Vec::new();
         for (i, p) in &to_build {
-            let g = pair_gpu(device, p, compare, &mut laps)?;
+            need(!stopped(), d2r_assets::stop::STOPPED)?;
+            let g = match prepared.remove(i) {
+                Some(gpu) => gpu,
+                None => pair_gpu(device, p, compare, &mut laps)?,
+            };
             bind.insert(*i, (g.bindings.clone(), g.lit));
             built.push((*i, g));
         }
         let mut records = BTreeMap::new();
         for ((key, r), pair) in jobs {
+            need(!stopped(), d2r_assets::stop::STOPPED)?;
             let (b, lit) = bind.get(&pair).ok_or_else(|| bad("cast record pair absent"))?;
             let rg = record_gpu(device, queue, &effects[&key], r, pair, b, *lit, &mut shared, &mut ahead, &mut laps)?;
             records.insert((key, r), rg);
@@ -2373,8 +2613,9 @@ pub struct MapParticlesGpu {
     exposure: Option<f32>,
     /// batch: open batches by (instance, shared group id, pass), this frame's batches and placed batches, their SoA
     /// stream and index bytes, and the stream / index rings (buffer, capacity).
-    open: BTreeMap<(u64, usize, u8, u64, super::batch::Kind), usize>,
+    open: BTreeMap<(u64, usize, u8, u64), usize>,
     batches: Vec<Pending>,
+    ribbons: RibbonQueue,
     placed: Vec<Placed>,
     bstream: Vec<u8>,
     bib: Vec<u8>,
@@ -2410,7 +2651,7 @@ impl LitResources {
         let env = device.create_buffer(&wgpu::BufferDescriptor { label: Some("887c lit environment PS CB0/CB1/CB10"), size: LIT_ENV_BYTES, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         // T4 / t5 hold the 32 x 20 tiles; the one-cell pack uses their first row.
         let lights = [buf("887c light grid t4", crate::map_lights::TILED_T4_BYTES), buf("887c light grid t5", crate::map_lights::TILED_T5_BYTES), buf("887c light grid t8", T8_ELEMENTS * 16)];
-        let zero = device.create_texture(&wgpu::TextureDescriptor { label: Some("887c unobserved light volume (zero)"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D3, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+        let zero = device.create_texture(&wgpu::TextureDescriptor { label: Some("887c unobserved light volume (zero)"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D3, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] });
         queue.write_texture(zero.as_image_copy(), &[0u8; 8], wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: Some(1) }, zero.size());
         let zero3d = zero.create_view(&Default::default());
         let volume_sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("887c unobserved volume sampler s4"), ..Default::default() });
@@ -2564,7 +2805,7 @@ impl MapParticlesGpu {
         need(extent[0] > 0 && extent[1] > 0, "particle target extent must be nonzero")?;
         let (resolve_vs, resolve_fs, _) = resolve_wgsl(repo)?;
         let soft = self.soft.as_ref().map(|_| SoftDepth::prepare(device, depth, projection, extent)).transpose()?;
-        let texture = |name, class| crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some(name), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }, class);
+        let texture = |name, class| crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some(name), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, texture_binding_view_dimension: None, view_formats: &[] }, class);
         let sum = texture("887 original OIT accumulation", crate::rt_pool::Class::OitSum);
         let reveal = texture("887 original OIT revealage", crate::rt_pool::Class::OitReveal);
         let (add, add_view) = additive_target(device, extent);
@@ -2575,6 +2816,11 @@ impl MapParticlesGpu {
         )?;
         let transp = self.transp.as_ref().map(|t| t.targets(device, depth, extent));
         Ok(PreparedParticleResize { soft, sum, reveal, add, sum_view, reveal_view, add_view, resolve, extent, transp })
+    }
+
+    /// Hand off a prewarmed particle core to its scene after the HDR pair is registered.
+    pub fn attach_scene_pair(&mut self, device: &wgpu::Device, hdr: &wgpu::Texture) {
+        self.resolve.attach_scene_pair(device, hdr, &self.sum_view, &self.reveal_view, &self.add_view);
     }
 
     /// Install after the scene validates the generation and quiesces its old frame.
@@ -2727,7 +2973,7 @@ impl MapParticlesGpu {
                 (gpus, records, shared, needs_soft, any_lit, gpu_pairs_done)
             };
             let lit = if any_lit { Some(LitResources::prepare(device, queue)) } else { None };
-            let texture = |name, class| crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some(name), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }, class);
+            let texture = |name, class| crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some(name), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, texture_binding_view_dimension: None, view_formats: &[] }, class);
             let sum = texture("887 original OIT accumulation", crate::rt_pool::Class::OitSum);
             let reveal = if gameplay {
                 texture("887 original OIT revealage", crate::rt_pool::Class::OitReveal)
@@ -2737,7 +2983,7 @@ impl MapParticlesGpu {
                     size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
                     mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::Rgba16Float,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, texture_binding_view_dimension: None, view_formats: &[],
                 })
             };
             let (add, add_view) = additive_target(device, extent);
@@ -2795,7 +3041,7 @@ impl MapParticlesGpu {
                 };
                 Some(Deferred { keys: deferred_keys, job: Some(job), started: std::time::Instant::now(), stream, late: None, end: gpus.len() })
             };
-            let mut gpu = Self { liquid: super::liquid::Receiver::new(repo, compare), receipt, pairs: gpus, records, soft: None, lit, _sum: sum, _reveal: reveal, _add: add, sum_view, reveal_view, add_view, resolve, ring: None, cpu: RingCpu::default(), vb: None, groups: GroupTable::default(), groups_created: 0, zero: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("887 original instance zero (one for all slots, leak)"), contents: &d2r_shader::draw::uniform_bytes(0), usage: wgpu::BufferUsages::UNIFORM }), released: Vec::new(), zero_area_reported: BTreeSet::new(), refused_prev: BTreeSet::new(), refused_episodes: 0, frame_items: Vec::new(), extent, deferred, first_use: Default::default(), late: None, known, shared: shared, exposure: None, open: BTreeMap::new(), batches: Vec::new(), placed: Vec::new(), bstream: Vec::new(), bib: Vec::new(), gstream: None, gib: None, pcpu: Default::default(), transp: transp::Transp::prepare(device, catalogue, gameplay), class };
+            let mut gpu = Self { liquid: super::liquid::Receiver::new(repo, compare), receipt, pairs: gpus, records, soft: None, lit, _sum: sum, _reveal: reveal, _add: add, sum_view, reveal_view, add_view, resolve, ring: None, cpu: RingCpu::default(), vb: None, groups: GroupTable::default(), groups_created: 0, zero: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("887 original instance zero (one for all slots, leak)"), contents: &d2r_shader::draw::uniform_bytes(0), usage: wgpu::BufferUsages::UNIFORM }), released: Vec::new(), zero_area_reported: BTreeSet::new(), refused_prev: BTreeSet::new(), refused_episodes: 0, frame_items: Vec::new(), extent, deferred, first_use: Default::default(), late: None, known, shared: shared, exposure: None, open: BTreeMap::new(), batches: Vec::new(), ribbons: RibbonQueue::default(), placed: Vec::new(), bstream: Vec::new(), bib: Vec::new(), gstream: None, gib: None, pcpu: Default::default(), transp: transp::Transp::prepare(device, catalogue, gameplay), class };
             // cast-stability 1212 HOOK (liquid ahead): the liquid programs of the hero's class and the shared effects,
             // in the cast stream's order (classpre::order), computed and loaded on the receiver's worker.
             if super::liquid::ahead_on() {
@@ -2906,6 +3152,86 @@ impl MapParticlesGpu {
     /// [`Self::add_late`] numbers its pairs after every pair built so far.
     pub fn late_idle(&self) -> bool {
         self.late.is_none() && self.deferred.as_ref().is_none_or(|d| d.job.is_none() && d.stream.is_none())
+    }
+    /// Synchronously build pipelines, textures, and records for a small batch of lazily bound
+    /// effects so they draw on the same frame without withholding. Caller must ensure [`Self::late_idle`].
+    pub fn add_immediate(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        repo: &Path,
+        effects: BTreeMap<String, Arc<ParticleEffect>>,
+        projection: &M4,
+    ) -> Result<()> {
+        if effects.is_empty() {
+            return Ok(());
+        }
+        need(self.late_idle(), "add_immediate requires idle late builder")?;
+        let owner = crate::host_jobs::WorkerOwner::capture();
+        need(!d2r_assets::stop::requested() && !owner.closed(), d2r_assets::stop::STOPPED)?;
+        let compare = crate::map_terrain::depth_convention(projection)?.compare();
+        if super::liquid::ahead_on() && super::liquid::on()
+            && let Some(batch) = liquid_ahead::late_batch(&effects, super::castspawn::hero_class(), super::liquid::rest_on())
+        {
+            self.liquid.ahead(batch);
+        }
+        let base = self.pairs.len();
+        let known: Known = self.known.iter()
+            .filter(|(_, v)| self.pairs.get(v.0).is_some_and(|p| p.is_some()))
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        let bindings: BTreeMap<usize, ([Vec<BindingManifestEntry>; 2], bool)> = known.values()
+            .filter_map(|v| self.pairs[v.0].as_ref().map(|g| (v.0, (g.bindings.clone(), g.lit))))
+            .collect();
+        let new_known: Vec<((String, String), (usize, ParticlePass, bool, bool))> = {
+            let (unique, _) = late_unique(&effects, base, &known)?;
+            unique
+                .into_iter()
+                .enumerate()
+                .map(|(i, rec)| {
+                    (
+                        pair_key(rec),
+                        (base + i, particle_pass(rec), rec.billboard(), rec.files.contains_key("vertex-colors.d12")),
+                    )
+                })
+                .collect()
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let (pairs, of_record) = late_pairs_until(&effects, repo, base, &known, &cancel)?;
+        let jobs: Vec<((String, usize), usize)> = of_record.into_iter().collect();
+        let to_build: BTreeMap<usize, ShaderPair> = pairs.into_iter().enumerate().map(|(i, p)| (base + i, p)).collect();
+        let (built, records, _images, _ms, shared) = build_registration(
+            device,
+            queue,
+            effects,
+            jobs,
+            to_build,
+            bindings,
+            compare,
+            self.shared.clone(),
+            AheadImages::new(),
+            Some(&owner),
+        )
+        .map_err(bad)?;
+        if built.iter().any(|(_, g)| g.lit) && self.lit.is_none() {
+            return Err(bad("lazy effect requires lit inputs unavailable on this scene"));
+        }
+        if built.iter().any(|(_, g)| g.soft) && self.soft.is_none() {
+            return Err(bad("lazy effect requires soft depth unavailable on this scene"));
+        }
+        need(!d2r_assets::stop::requested() && !owner.closed(), d2r_assets::stop::STOPPED)?;
+        self.absorb(shared);
+        for (i, g) in built {
+            if self.pairs.len() <= i {
+                self.pairs.resize_with(i + 1, || None);
+            }
+            self.pairs[i] = Some(g);
+        }
+        for (k, v) in new_known {
+            self.known.entry(k).or_insert(v);
+        }
+        self.records.extend(records);
+        Ok(())
     }
     /// castbg: `None` while the late build runs; then its result once (`Ok` = the console line).
     pub fn late_done(&mut self) -> Option<std::result::Result<String, String>> {
@@ -3099,14 +3425,16 @@ impl MapParticlesGpu {
             });
         }
         let (svb, sib) = &streamer.catalogue.effects[&inst.key].geometry[d.record];
-        if let Some(kind) = super::batch::classify(pass, billboard_pair, lit, super::batch::on(), &bank[..], &stream[..], custom_vb.as_deref(), svb, sib) {
-            let cross_instance = kind == super::batch::Kind::Quad && super::batch::cross_instance_on() && !crate::classfx::war_cry_trace::enabled();
+        if super::batch::can_batch_draw(pass, billboard_pair, super::batch::on(), custom_vb.is_some(), &bank[..], &stream[..], svb, sib) {
+            let cross_instance = super::batch::cross_instance_on() && !crate::classfx::war_cry_trace::enabled();
             let bank_hash = super::batch::bank_hash(&bank[..]);
-            let member = PendingMember { bank, stream, record_id, atlas_tile, bend_corners, own: custom_vb.take() };
-            self.join(d.instance, record_id, group_id, pass, behind_caster, lit, kind, cross_instance, bank_hash, camera.model_view, member);
+            self.join(d.instance, record_id, group_id, pass, behind_caster, lit, cross_instance, bank_hash, camera.model_view, PendingMember { bank, stream, record_id, atlas_tile, bend_corners });
             return Ok(());
         }
         let shared = &streamer.catalogue.effects[&inst.key].geometry[d.record].0;
+        if self.queue_ribbon(d.instance, record_id, group_id, pass, behind_caster, lit, &bank, &stream, &mut custom_vb) {
+            return Ok(());
+        }
         let mat_vb = if custom_vb.is_none() && (atlas_tile.is_some() || bend_corners.is_some()) {
             Some(super::batch::materialize_quad(shared, atlas_tile.as_ref(), bend_corners.as_ref())?)
         } else {
@@ -3122,21 +3450,21 @@ impl MapParticlesGpu {
         Ok(())
     }
     #[allow(clippy::too_many_arguments)]
-    fn join(&mut self, instance: u64, record_id: usize, group_id: usize, pass: ParticlePass, behind_caster: bool, lit: bool, kind: super::batch::Kind, cross_instance: bool, bank_hash: u64, mv: M4, member: PendingMember) {
+    fn join(&mut self, instance: u64, record_id: usize, group_id: usize, pass: ParticlePass, behind_caster: bool, lit: bool, cross_instance: bool, bank_hash: u64, mv: M4, member: PendingMember) {
         let rkey = self.records.key_by_id(record_id);
         let level = self.transp.as_ref().map_or(0, |t| t.level(&rkey.0, rkey.1, behind_caster, pass));
         let pass_lvl = super::batch::pass_key(pass, level, behind_caster);
         let scope = if cross_instance { 0 } else { instance };
-        let key = (scope, group_id, pass_lvl, bank_hash, kind);
+        let key = (scope, group_id, pass_lvl, bank_hash);
         if let Some(&i) = self.open.get(&key) {
             let b = &mut self.batches[i];
-            if b.members.len() < crate::prepared::packaging::DRAW_LIMIT && same_geometry(&self.records, kind, record_id, b.record_id) && super::batch::same_bank(kind, &b.members[0].bank[..], &member.bank[..]) {
+            if b.members.len() < crate::prepared::packaging::DRAW_LIMIT && super::batch::same_draw(&b.members[0].bank[..], &member.bank[..]) {
                 b.members.push(member);
                 return;
             }
         }
         self.open.insert(key, self.batches.len());
-        self.batches.push(Pending { item: self.frame_items.len(), record_id, mv, kind, lit, cross_instance, members: vec![member] });
+        self.batches.push(Pending { item: self.frame_items.len(), record_id, mv, lit, cross_instance, members: vec![member] });
         self.frame_items.push(Item { instance, pass, behind_caster, record_id, group_id, ring: usize::MAX, vb: None, batch: None });
     }
     /// Places one built batch: its bank page and vertices in the frame ring, its SoA stream and indices in the batch rings.
@@ -3160,13 +3488,14 @@ impl MapParticlesGpu {
         self.bstream.clear();
         self.bib.clear();
         self.placed.clear();
+        self.ribbons.place_singles(&mut self.cpu, &mut self.frame_items, st);
         let batches = std::mem::take(&mut self.batches);
         let mut multi = Vec::new();
         for b in batches {
             if b.members.len() == 1 {
                 let m = &b.members[0];
                 let rkey = self.records.key_by_id(m.record_id);
-                let mat_vb = (m.own.is_none() && (m.atlas_tile.is_some() || m.bend_corners.is_some())).then(|| {
+                let mat_vb = (m.atlas_tile.is_some() || m.bend_corners.is_some()).then(|| {
                     streamer
                         .catalogue
                         .effects
@@ -3183,7 +3512,7 @@ impl MapParticlesGpu {
                         continue;
                     }
                 };
-                let (ring, vb) = self.cpu.push(&m.bank[..], &m.stream[..], m.own.as_deref().or(mat_vb.as_ref().map(|a| &a[..])));
+                let (ring, vb) = self.cpu.push(&m.bank[..], &m.stream[..], mat_vb.as_ref().map(|a| &a[..]));
                 let it = &mut self.frame_items[b.item];
                 it.ring = ring;
                 it.vb = vb;
@@ -3196,34 +3525,24 @@ impl MapParticlesGpu {
         let mut scratch = self.pcpu.scratch.take();
         for b in multi {
             let rkey = self.records.key_by_id(b.record_id);
-            let built = match b.kind {
-                super::batch::Kind::Quad => {
-                    let members: Result<Vec<super::batch::BatchMember<'_>>> = b
-                        .members
-                        .iter()
-                        .map(|m| {
-                            let mk = self.records.key_by_id(m.record_id);
-                            let (svb, sib) = streamer.catalogue.effects.get(&mk.0).and_then(|e| e.geometry.get(mk.1)).ok_or_else(|| bad("shared quad of the batch"))?;
-                            Ok(super::batch::BatchMember {
-                                bank: &m.bank[..],
-                                stream: &m.stream[..],
-                                shared_vb: svb,
-                                shared_ib: sib,
-                                atlas_tile: m.atlas_tile,
-                                bend_corners: m.bend_corners,
-                            })
-                        })
-                        .collect();
-                    let mv = (!b.cross_instance).then_some(&b.mv);
-                    members.and_then(|m| super::batch::build_members(&m, mv, b.lit, &mut scratch))
-                }
-                super::batch::Kind::Ribbon => {
-                    let members: Vec<(&[u8], &[u8])> = b.members.iter().map(|m| (&m.bank[..], &m.stream[..])).collect();
-                    let own: Vec<&[u8]> = b.members.iter().filter_map(|m| m.own.as_deref()).collect();
-                    super::ribbon_batch::build(&members, &own, &mut scratch)
-                }
-            };
-            match built {
+            let members: Result<Vec<super::batch::BatchMember<'_>>> = b
+                .members
+                .iter()
+                .map(|m| {
+                    let mk = self.records.key_by_id(m.record_id);
+                    let (svb, sib) = streamer.catalogue.effects.get(&mk.0).and_then(|e| e.geometry.get(mk.1)).ok_or_else(|| bad("shared quad of the batch"))?;
+                    Ok(super::batch::BatchMember {
+                        bank: &m.bank[..],
+                        stream: &m.stream[..],
+                        shared_vb: svb,
+                        shared_ib: sib,
+                        atlas_tile: m.atlas_tile,
+                        bend_corners: m.bend_corners,
+                    })
+                })
+                .collect();
+            let mv = (!b.cross_instance).then_some(&b.mv);
+            match members.and_then(|m| super::batch::build_members(&m, mv, b.lit, &mut scratch)) {
                 Ok(()) => self.place_batch(b.item, b.members.len(), &scratch, st),
                 Err(e) => {
                     st.refused_draws += b.members.len();
@@ -3232,6 +3551,7 @@ impl MapParticlesGpu {
             }
         }
         self.pcpu.scratch.give(scratch);
+        self.finish_ribbons(st);
         st.batch_items = self.frame_items.len();
     }
     /// Grow (if needed) and upload the batch SoA stream and index rings.
@@ -3480,6 +3800,7 @@ impl MapParticlesGpu {
         self.frame_items.clear();
         self.open.clear(); // batch: nothing left from a failed frame
         self.batches.clear();
+        self.ribbons.clear();
         self.cpu.begin();
         self.poll_deferred(None); // prep (c)
         if let Some(soft) = self.soft.as_mut() {
@@ -4042,6 +4363,7 @@ fn additive_target(device: &wgpu::Device, extent: [u32; 2]) -> (wgpu::Texture, w
         dimension: wgpu::TextureDimension::D2,
         format: crate::formats::hdr_format(),
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     });
     let view = tex.create_view(&Default::default());
@@ -4097,6 +4419,9 @@ pub use pair_keep::{
     particle_pairs_keep_on, release_pair_pipeline_cache,
 };
 
+#[cfg(all(test, windows))]
+mod soft_rogue;
+
 #[cfg(test)]
 mod tests {
     /// Crash regression (replaces the leak slot test). Exercise N cast lifecycles through the
@@ -4106,6 +4431,26 @@ mod tests {
     /// (pair, textures, samplers), so a second instance of the same record shares its groups.
     /// The shared bind-group key separates the sorccold orb's sRGB and UNORM
     /// views and their stored level counts.
+    #[test]
+    fn native_material_wgpu_format_matches_direct_for_uber_normal_formats() {
+        use d2r_assets::texture::SourceViewFormat;
+        for (view, tag, srgb, expected) in [
+            (SourceViewFormat::Rgba8Unorm, 31, false, wgpu::TextureFormat::Rgba8Unorm),
+            (SourceViewFormat::Bc3RgbaUnorm, 61, false, wgpu::TextureFormat::Bc3RgbaUnorm),
+            (SourceViewFormat::Bc3RgbaUnormSrgb, 62, true, wgpu::TextureFormat::Bc3RgbaUnormSrgb),
+        ] {
+            let packed = native_material_wgpu_format(view.dxgi_format()).expect("packed format");
+            let direct = direct_bcn_wgpu_format(tag, srgb).expect("direct format");
+            assert_eq!(packed, expected);
+            assert_eq!(packed, direct);
+        }
+        assert_eq!(
+            native_material_wgpu_format(SourceViewFormat::Bc4RUnorm.dxgi_format()),
+            Some(wgpu::TextureFormat::Bc4RUnorm),
+        );
+        assert_eq!(native_material_wgpu_format(0), None);
+    }
+
     #[test]
     fn group_key_carries_view_format_and_levels() {
         let (srgb, unorm) = (wgpu::TextureFormat::Rgba8UnormSrgb, wgpu::TextureFormat::Rgba8Unorm);
@@ -4914,86 +5259,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pass_state_tracker_deduplicates_and_invalidates_on_pipeline_or_offset_change() {
-        let mut st = PassStateTracker::default();
-        assert!(st.need_pipeline(0));
-        assert!(!st.need_pipeline(0));
-        assert!(st.need_bind_group(0, BgKey::Shared(1), &[0, 512, 0]));
-        assert!(!st.need_bind_group(0, BgKey::Shared(1), &[0, 512, 0]));
-        assert!(st.need_bind_group(0, BgKey::Shared(1), &[3072, 3584, 512]), "dynamic offset change must rebind");
-        assert!(st.need_bind_group(1, BgKey::Shared(1), &[]));
-        assert!(!st.need_bind_group(1, BgKey::Shared(1), &[]), "static group 1 skips rebind");
-        assert!(st.need_vb(VbKey::Shared(0x1000)));
-        assert!(!st.need_vb(VbKey::Shared(0x1000)));
-        assert!(st.need_ib(IbKey::BatchRing));
-        assert!(!st.need_ib(IbKey::BatchRing));
-
-        assert!(st.need_pipeline(2), "pipeline change invalidates both bind groups");
-        assert!(st.need_bind_group(0, BgKey::Shared(1), &[3072, 3584, 512]));
-        assert!(st.need_bind_group(1, BgKey::Shared(1), &[]));
-        assert!(!st.need_vb(VbKey::Shared(0x1000)), "pipeline change keeps vertex buffer bound");
-        assert!(!st.need_ib(IbKey::BatchRing), "pipeline change keeps index buffer bound");
-
-        assert!(st.need_bind_group(0, BgKey::Batch(1, 1024), &[0, 512, 256]));
-        assert!(!st.need_bind_group(0, BgKey::Batch(1, 1024), &[0, 512, 256]));
-        assert!(st.need_bind_group(0, BgKey::Batch(1, 2048), &[0, 512, 256]), "distinct bucket rebinds");
-        assert!(st.need_vb(VbKey::Ring(0, 304)));
-        assert!(st.need_vb(VbKey::Ring(304, 304)));
-        assert!(st.need_ib(IbKey::Shared(0x2000)));
-    }
-
-    #[test]
-    fn ring_cpu_push_batch_omits_dummy_stream_slots() {
-        let mut cpu = RingCpu::default();
-        let bank = [3u8; BANK];
-        let stream = [7u8; STREAM];
-        let verts = [9u8; 4 * 76 * 3];
-        cpu.begin();
-        let (r0, vb0) = cpu.push(&bank, &stream, None);
-        let (r1, vb1) = cpu.push_batch(&bank, &verts);
-        let (r2, vb2) = cpu.push_batch(&bank, &verts);
-        assert_eq!((r0, r1, r2), (0, 1, 2));
-        assert!(vb0.is_none());
-        assert_eq!(vb1, Some((0, verts.len() as u64)));
-        assert_eq!(vb2, Some((verts.len() as u64, verts.len() as u64)));
-        assert_eq!(cpu.bank_bytes().len(), 3 * BANK);
-        assert_eq!(cpu.stream_bytes().len(), STREAM, "batched slots must not inflate stream uploads");
-    }
-
-    #[test]
-    fn order_independent_draw_sort_preserves_opaque_and_groups_transparent_by_pipeline() {
-        let mk = |pass, record_id, group_id, batch| Item {
-            instance: 1,
-            pass,
-            behind_caster: false,
-            record_id,
-            group_id,
-            ring: 0,
-            vb: None,
-            batch,
-        };
-        let opaque = [
-            mk(ParticlePass::Opaque, 2, 1, None),
-            mk(ParticlePass::Opaque, 0, 0, None),
-            mk(ParticlePass::Opaque, 1, 0, None),
-        ];
-        let opaque_refs: Vec<&Item> = opaque.iter().collect();
-        assert!(sort_order_independent_items(&opaque_refs, |rid| rid).is_none(), "opaque pass order must never change");
-
-        let weighted = [
-            mk(ParticlePass::Weighted, 2, 1, None),
-            mk(ParticlePass::Weighted, 0, 0, Some(0)),
-            mk(ParticlePass::Weighted, 1, 0, None),
-            mk(ParticlePass::Weighted, 3, 1, Some(1)),
-        ];
-        let w_refs: Vec<&Item> = weighted.iter().collect();
-        let pairs = [1usize, 0, 1, 0];
-        let sorted = sort_order_independent_items(&w_refs, |rid| pairs[rid]).unwrap();
-        let got: Vec<usize> = sorted.iter().map(|it| it.record_id).collect();
-        assert_eq!(got, vec![1, 3, 2, 0], "weighted items group by (pair, is_batch, group_id, record_id)");
-    }
-
     fn blood_boil_inputs() -> (crate::prepared::packaging::EffectSpec, crate::prepared::packaging::PackOptions) {
         use crate::classfx::warlock_fire::{BLOOD_BOIL, skill};
         use crate::prepared::packaging::PackOptions;
@@ -5007,26 +5272,6 @@ mod tests {
             ..Default::default()
         });
         (spec, opt)
-    }
-
-    #[test]
-    fn native_material_wgpu_format_matches_direct_for_uber_normal_formats() {
-        use d2r_assets::texture::SourceViewFormat;
-        for (view, tag, srgb, expected) in [
-            (SourceViewFormat::Rgba8Unorm, 31, false, wgpu::TextureFormat::Rgba8Unorm),
-            (SourceViewFormat::Bc3RgbaUnorm, 61, false, wgpu::TextureFormat::Bc3RgbaUnorm),
-            (SourceViewFormat::Bc3RgbaUnormSrgb, 62, true, wgpu::TextureFormat::Bc3RgbaUnormSrgb),
-        ] {
-            let packed = native_material_wgpu_format(view.dxgi_format()).expect("packed format");
-            let direct = direct_bcn_wgpu_format(tag, srgb).expect("direct format");
-            assert_eq!(packed, expected);
-            assert_eq!(packed, direct);
-        }
-        assert_eq!(
-            native_material_wgpu_format(SourceViewFormat::Bc4RUnorm.dxgi_format()),
-            Some(wgpu::TextureFormat::Bc4RUnorm),
-        );
-        assert_eq!(native_material_wgpu_format(0), None);
     }
 
     #[test]
@@ -5069,6 +5314,96 @@ mod tests {
         }
         assert_eq!(seen.len(), 1, "both splash layers share a single original texture");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "DX12 hardware, installed shader packages, translator and exclusive HDR pair"]
+    fn installed_prewarmed_resolve_pair_handoff_dx12() {
+        use crate::{hdr_pair, resolve_translate as t};
+        let game = d2r_assets::gamefiles::require();
+        let dxbc = t::dxbc_from_containers(&game.read(t::VS_BIN).unwrap(), &game.read(t::PS_BIN).unwrap()).unwrap();
+        let [(_, vs), (_, ps)] = t::translate(&dxbc).unwrap().files;
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::DX12;
+        desc.backend_options.dx12 = crate::precise_stage::dx12::compiler_options();
+        let instance = wgpu::Instance::new(desc);
+        let adapter = crate::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        })).unwrap();
+        let info = adapter.get_info();
+        assert!(matches!(info.device_type, wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu));
+        let (device, queue) = crate::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::RG11B10UFLOAT_RENDERABLE,
+            required_limits: adapter.limits(), ..Default::default()
+        })).unwrap();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                hdr_pair::unregister();
+                hdr_pair::begin_frame();
+            }
+        }
+        assert!(hdr_pair::views_gen().is_none(), "run this test alone");
+        let _guard = Reset;
+        let texture = |format, width| device.create_texture(&wgpu::TextureDescriptor {
+            label: None, size: wgpu::Extent3d { width, height: 8, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
+            view_formats: &[],
+        });
+        let [sum, reveal] = std::array::from_fn(|_| {
+            texture(wgpu::TextureFormat::Rgba16Float, 16).create_view(&Default::default())
+        });
+        let (_add, add) = additive_target(&device, [16, 8]);
+        let fmt = crate::formats::hdr_format();
+        let [fixed, other, foreign] = std::array::from_fn(|_| texture(fmt, 16));
+        let mut resolve = WeightedResolve::prepare_with_additive(
+            &device, &queue, (&vs, &ps), "prewarm before HDR registration",
+            &sum, &reveal, Some(&add), [16, 8], true,
+        ).unwrap();
+        let attach = |r: &mut WeightedResolve, hdr| r.attach_scene_pair(&device, hdr, &sum, &reveal, &add);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut draw = |r: &WeightedResolve, t: &wgpu::Texture, weighted, additive, flips| {
+            let view = t.create_view(&Default::default());
+            let before = hdr_pair::flips();
+            r.encode_with_options(&mut encoder, t, &view, weighted, additive, None).unwrap();
+            assert_eq!(hdr_pair::flips() - before, flips);
+        };
+        hdr_pair::begin_frame();
+        attach(&mut resolve, &fixed);
+        assert!(resolve.hdr_views.is_none());
+        hdr_pair::register(&fixed, &other);
+        attach(&mut resolve, &foreign);
+        assert!(resolve.hdr_views.is_none());
+        draw(&resolve, &fixed, true, true, 0);
+        attach(&mut resolve, &fixed);
+        let generation = hdr_pair::generation();
+        assert_eq!(resolve.hdr_views.as_ref().unwrap().1, generation);
+        draw(&resolve, &foreign, true, true, 0);
+        draw(&resolve, &fixed, false, false, 0);
+        draw(&resolve, &fixed, true, true, 1);
+        draw(&resolve, &other, false, true, 1);
+        draw(&resolve, &fixed, true, false, 1);
+        assert_eq!(hdr_pair::cur(), 1);
+        // Re-registering the very same textures must still invalidate the old bindings.
+        hdr_pair::register(&fixed, &other);
+        draw(&resolve, &fixed, true, true, 0);
+        attach(&mut resolve, &fixed);
+        assert_ne!(resolve.hdr_views.as_ref().unwrap().1, generation);
+        draw(&resolve, &fixed, true, true, 1);
+        hdr_pair::register(&fixed, &texture(fmt, 32));
+        attach(&mut resolve, &fixed);
+        draw(&resolve, &fixed, true, true, 0);
+        hdr_pair::unregister();
+        draw(&resolve, &fixed, true, true, 0);
+        queue.submit([encoder.finish()]);
+        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
     }
 
     #[cfg(windows)]
@@ -5165,6 +5500,86 @@ mod tests {
         }
         assert_eq!(mapped, [16, 18]);
         eprintln!("Blood Boil layers {mapped:?} bound on DX12, {} records checked", effect.records.len());
+    }
+
+    #[test]
+    fn pass_state_tracker_deduplicates_and_invalidates_on_pipeline_or_offset_change() {
+        let mut st = PassStateTracker::default();
+        assert!(st.need_pipeline(0));
+        assert!(!st.need_pipeline(0));
+        assert!(st.need_bind_group(0, BgKey::Shared(1), &[0, 512, 0]));
+        assert!(!st.need_bind_group(0, BgKey::Shared(1), &[0, 512, 0]));
+        assert!(st.need_bind_group(0, BgKey::Shared(1), &[3072, 3584, 512]), "dynamic offset change must rebind");
+        assert!(st.need_bind_group(1, BgKey::Shared(1), &[]));
+        assert!(!st.need_bind_group(1, BgKey::Shared(1), &[]), "static group 1 skips rebind");
+        assert!(st.need_vb(VbKey::Shared(0x1000)));
+        assert!(!st.need_vb(VbKey::Shared(0x1000)));
+        assert!(st.need_ib(IbKey::BatchRing));
+        assert!(!st.need_ib(IbKey::BatchRing));
+
+        assert!(st.need_pipeline(2), "pipeline change invalidates both bind groups");
+        assert!(st.need_bind_group(0, BgKey::Shared(1), &[3072, 3584, 512]));
+        assert!(st.need_bind_group(1, BgKey::Shared(1), &[]));
+        assert!(!st.need_vb(VbKey::Shared(0x1000)), "pipeline change keeps vertex buffer bound");
+        assert!(!st.need_ib(IbKey::BatchRing), "pipeline change keeps index buffer bound");
+
+        assert!(st.need_bind_group(0, BgKey::Batch(1, 1024), &[0, 512, 256]));
+        assert!(!st.need_bind_group(0, BgKey::Batch(1, 1024), &[0, 512, 256]));
+        assert!(st.need_bind_group(0, BgKey::Batch(1, 2048), &[0, 512, 256]), "distinct bucket rebinds");
+        assert!(st.need_vb(VbKey::Ring(0, 304)));
+        assert!(st.need_vb(VbKey::Ring(304, 304)));
+        assert!(st.need_ib(IbKey::Shared(0x2000)));
+    }
+
+    #[test]
+    fn ring_cpu_push_batch_omits_dummy_stream_slots() {
+        let mut cpu = RingCpu::default();
+        let bank = [3u8; BANK];
+        let stream = [7u8; STREAM];
+        let verts = [9u8; 4 * 76 * 3];
+        cpu.begin();
+        let (r0, vb0) = cpu.push(&bank, &stream, None);
+        let (r1, vb1) = cpu.push_batch(&bank, &verts);
+        let (r2, vb2) = cpu.push_batch(&bank, &verts);
+        assert_eq!((r0, r1, r2), (0, 1, 2));
+        assert!(vb0.is_none());
+        assert_eq!(vb1, Some((0, verts.len() as u64)));
+        assert_eq!(vb2, Some((verts.len() as u64, verts.len() as u64)));
+        assert_eq!(cpu.bank_bytes().len(), 3 * BANK);
+        assert_eq!(cpu.stream_bytes().len(), STREAM, "batched slots must not inflate stream uploads");
+    }
+
+    #[test]
+    fn order_independent_draw_sort_preserves_opaque_and_groups_transparent_by_pipeline() {
+        let mk = |pass, record_id, group_id, batch| Item {
+            instance: 1,
+            pass,
+            behind_caster: false,
+            record_id,
+            group_id,
+            ring: 0,
+            vb: None,
+            batch,
+        };
+        let opaque = [
+            mk(ParticlePass::Opaque, 2, 1, None),
+            mk(ParticlePass::Opaque, 0, 0, None),
+            mk(ParticlePass::Opaque, 1, 0, None),
+        ];
+        let opaque_refs: Vec<&Item> = opaque.iter().collect();
+        assert!(sort_order_independent_items(&opaque_refs, |rid| rid).is_none(), "opaque pass order must never change");
+
+        let weighted = [
+            mk(ParticlePass::Weighted, 2, 1, None),
+            mk(ParticlePass::Weighted, 0, 0, Some(0)),
+            mk(ParticlePass::Weighted, 1, 0, None),
+            mk(ParticlePass::Weighted, 3, 1, Some(1)),
+        ];
+        let w_refs: Vec<&Item> = weighted.iter().collect();
+        let pairs = [1usize, 0, 1, 0];
+        let sorted = sort_order_independent_items(&w_refs, |rid| pairs[rid]).unwrap();
+        let got: Vec<usize> = sorted.iter().map(|it| it.record_id).collect();
+        assert_eq!(got, vec![1, 3, 2, 0], "weighted items group by (pair, is_batch, group_id, record_id)");
     }
 
     /// Every vs_popcorn_mesh_v VERTEX_DISPLACEMENT variant the Default Mesh adapter selects (COLORS and

@@ -13,8 +13,8 @@
 //! * map_particles `export_frame_at`: [`WORDS`] when the record has [`SIDECAR`];
 //! * particle_gpu: mode-4 records ([`opaque`]) draw in an opaque pass (native `opaqueSource`).
 //!
-//! Not ported (labelled): model lighting (Lit; the tool keeps POPCORN_LIGHTING 0), soft particles (the tool binds
-//! no SOFT_PARTICLES), atlas records. Meshes that declare `DiffuseColor0` bind with `VERTEX_ALPHA` 1 and their
+//! Packaging selects the supported lit surfaces and weighted soft-depth variants after binding.
+//! Atlas records remain unsupported. Meshes that declare `DiffuseColor0` bind with `VERTEX_ALPHA` 1 and their
 //! vertex colour stream ([`bind_painted`]; `D2R_DMESH_VERTEX_ALPHA=0` keeps them outside, as before).
 use crate::prepared::shaders::{Features, Selected};
 
@@ -242,7 +242,7 @@ pub fn bind_painted(mode: u32, num: &dyn Fn(&str) -> u32, path: &dyn Fn(&str) ->
         notes.push("Default Mesh model lighting not ported (POPCORN_LIGHTING 0, as standard_mesh_material.py)".into());
     }
     if num("SoftParticles") != 0 {
-        notes.push("Default Mesh soft particles not ported (SOFT_PARTICLES 0, as standard_mesh_material.py)".into());
+        notes.push("Default Mesh soft particles outside the supported depth profile".into());
     }
     Ok(Bound { mode, additive, vs, ps, words, physical, textures, notes })
 }

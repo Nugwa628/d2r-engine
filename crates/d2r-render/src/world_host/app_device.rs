@@ -360,7 +360,7 @@ impl Drop for Borrowed {
     }
 }
 
-const APP_BACKEND: &str = if cfg!(windows) { "dx12" } else { "vulkan" };
+const APP_BACKEND: &str = if cfg!(windows) { "dx12" } else if cfg!(target_vendor = "apple") { "metal" } else { "vulkan" };
 
 fn advance_generation(counter: &AtomicU64) -> Result<u64, String> {
     counter

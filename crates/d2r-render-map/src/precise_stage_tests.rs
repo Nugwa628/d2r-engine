@@ -261,24 +261,27 @@ fn dx12_registers_follow_wgpu_hal_layout_order() {
 fn route_selection_is_explicit_per_backend() {
     use PreciseMode::{NagaIr, Passthrough};
     assert_eq!(select_route(wgpu::Backend::Vulkan, Passthrough), Ok(PreciseRoute::VulkanSpirv));
+    match select_route(wgpu::Backend::Metal, Passthrough) {
+        Err(PreciseError::Unresolved(m)) => assert_eq!(m, METAL_PASSTHROUGH_UNRESOLVED),
+        other => panic!("Metal passthrough must stay unresolved: {other:?}"),
+    }
     for mode in [NagaIr, Passthrough] {
-        match select_route(wgpu::Backend::Metal, mode) {
-            Err(PreciseError::Unresolved(m)) => assert_eq!(m, METAL_UNRESOLVED),
-            other => panic!("Metal must be unresolved: {other:?}"),
-        }
         assert!(matches!(select_route(wgpu::Backend::Gl, mode), Err(PreciseError::Refused(_))));
         assert!(matches!(select_route(wgpu::Backend::BrowserWebGpu, mode), Err(PreciseError::Refused(_))));
         assert!(matches!(select_route(wgpu::Backend::Noop, mode), Err(PreciseError::Refused(_))));
     }
     if cfg!(feature = "iridia-adapter") {
         assert_eq!(select_route(wgpu::Backend::Dx12, Passthrough), Ok(PreciseRoute::Dx12Dxil));
-        // 919: the runtime route is naga IR on both backends; it never selects passthrough.
+        // 919: the runtime route is naga IR; it never selects passthrough. Metal uses the same
+        // naga-IR route and lowers arithmetic controls when the MSL module is created.
         assert_eq!(select_route(wgpu::Backend::Vulkan, NagaIr), Ok(PreciseRoute::NagaIr));
         assert_eq!(select_route(wgpu::Backend::Dx12, NagaIr), Ok(PreciseRoute::NagaIr));
+        assert_eq!(select_route(wgpu::Backend::Metal, NagaIr), Ok(PreciseRoute::NagaIr));
     } else {
         assert!(matches!(select_route(wgpu::Backend::Dx12, Passthrough), Err(PreciseError::Unresolved(_))));
         assert!(matches!(select_route(wgpu::Backend::Vulkan, NagaIr), Err(PreciseError::Unresolved(_))));
         assert!(matches!(select_route(wgpu::Backend::Dx12, NagaIr), Err(PreciseError::Unresolved(_))));
+        assert!(matches!(select_route(wgpu::Backend::Metal, NagaIr), Err(PreciseError::Unresolved(_))));
     }
     assert_eq!(PreciseMode::parse("naga-ir"), Ok(NagaIr));
     assert_eq!(PreciseMode::parse("passthrough"), Ok(Passthrough));
@@ -303,6 +306,7 @@ fn vulkan_descriptor_numbers_follow_wgpu_hal_dense_numbering() {
     let layout = PreciseLayout::from_receipts(&[(PreciseStageKind::Vertex, &with_extra)]).unwrap();
     assert_eq!(layout.vulkan_bindings().get(&(0, 3)), Some(&0));
     assert_eq!(layout.vulkan_bindings().get(&(0, 10)), Some(&1), "dense per set in binding order");
+    assert!(layout.vulkan_binding_map().values().all(|info| !info.external_texture));
     let plan = plan_vulkan(&p, &layout).unwrap();
     let PreciseModuleSource::Spirv { words: sent, sha256 } = &plan.source else { panic!() };
     assert_ne!(sha256, p.sha256(), "submitted words differ from the payload");
@@ -354,7 +358,7 @@ fn isolation_hlsl(source: &str, controls: &[(Option<&str>, naga::BinaryOperator,
         experimental_arithmetic_control_out_results: true,
         ..Default::default()
     };
-    let pipeline = naga::back::hlsl::PipelineOptions { entry_point: Some((naga::ShaderStage::Vertex, "main".into())) };
+    let pipeline = naga::back::hlsl::PipelineOptions { entry_point: Some((naga::ShaderStage::Vertex, "main".into())), multisampled: false };
     let mut text = String::new();
     let refusals = {
         let mut writer = naga::back::hlsl::Writer::new(&mut text, &options, &pipeline);
@@ -496,5 +500,31 @@ fn callee() { let ctl_r = input.a.x * input.a.y; p_out = ctl_r; }
         let (text, rules) = isolation_named_hlsl(&format!("{head}{body}
 "));
         assert_eq!((helpers(&text), noinline(&text), rules.len()), (1, 1, 1), "{case}: {text}");
+    }
+}
+
+#[cfg(feature = "iridia-adapter")]
+#[test]
+fn metal_compatibility_is_not_reported_as_precise_and_does_not_change_other_backends() {
+    let code = "@vertex fn main(@location(0) p: vec4f) -> @builtin(position) vec4f { return p * 2.0 + 1.0; }";
+    let mut ir = naga::front::wgsl::parse_str(code).unwrap();
+    let f = &mut ir.entry_points[0].function;
+    let add = f.expressions.iter().find(|(_, e)| matches!(e, naga::Expression::Binary { op: naga::BinaryOperator::Add, .. })).unwrap().0;
+    f.expression_controls.insert(add, naga::ArithmeticControl::NoContraction);
+    let ir = std::sync::Arc::new(ir);
+    let plan = PreciseModulePlan {
+        stage: PreciseStageKind::Vertex, route: PreciseRoute::NagaIr, entry: "main".into(), payload_sha256: "ab".repeat(32),
+        precise: true, source: PreciseModuleSource::Naga { controls: module_controls(&ir), module: ir.clone() },
+    };
+    for backend in [wgpu::Backend::Metal, wgpu::Backend::Vulkan, wgpu::Backend::Dx12] {
+        let actual = plan_for_backend(backend, plan.clone()).unwrap();
+        let PreciseModuleSource::Naga { controls, module } = actual.source else { panic!("changed module type") };
+        let metal = backend == wgpu::Backend::Metal;
+        assert_eq!(actual.precise, !metal);
+        assert_eq!(actual.payload_sha256, plan.payload_sha256);
+        assert_eq!(controls, usize::from(!metal));
+        assert_eq!(module_controls(&module), controls);
+        assert_eq!(std::sync::Arc::ptr_eq(&module, &ir), !metal);
+        assert_eq!(module_controls(&ir), 1);
     }
 }

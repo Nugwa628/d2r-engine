@@ -13,13 +13,23 @@ fn repo() -> PathBuf {
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_vendor = "apple")))]
 #[test]
 fn vulkan_terrain_uses_a_separate_target_and_no_dxc() {
     let compiler = Compiler::VulkanNagaIr;
     assert_eq!(Compiler::parse(compiler.variant()).unwrap(), compiler);
     assert_eq!(compiler.instance_descriptor().unwrap().backends, wgpu::Backends::VULKAN);
     assert_eq!(target(&cache_limits()).backend, "vulkan");
+    assert!(Compiler::SdkDxcOdPassthrough.instance_descriptor().is_err());
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn metal_terrain_uses_a_separate_target_and_no_dxc() {
+    let compiler = Compiler::MetalNagaIr;
+    assert_eq!(Compiler::parse(compiler.variant()).unwrap(), compiler);
+    assert_eq!(compiler.instance_descriptor().unwrap().backends, wgpu::Backends::METAL);
+    assert_eq!(target(&cache_limits()).backend, "metal");
     assert!(Compiler::SdkDxcOdPassthrough.instance_descriptor().is_err());
 }
 
@@ -323,7 +333,7 @@ fn read_resident(device: &wgpu::Device, queue: &wgpu::Queue, ring: &ResidentRing
         );
         bufs.push(b);
     }
-    queue.submit([enc.finish()]);
+    queue.submit([enc.finish()]).expect("GPU test submission failed");
     for b in &bufs {
         b.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
     }

@@ -14,8 +14,8 @@ serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
 sha2 = "=0.10.9"
 half = "=2.7.1"
 png = "=0.18.1"
-naga = { version = "=30.0.1", features = ["wgsl-in"] }
-wgpu = { version = "=30.0.1", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
+naga = { version = "=31.0.0", features = ["wgsl-in"] }
+wgpu = { version = "=31.0.0", default-features = false, features = ["std", "dx12", "wgsl"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common", "Win32_System_Threading", "Win32_Security", "Win32_System_LibraryLoader"] }
@@ -28,9 +28,9 @@ debug = 0
 # without these lines its Cargo.lock names the crates.io packages. Bump the revs together with the engine's
 # block (Cargo.toml, BEGIN patched-crates).
 [patch.crates-io]
-naga = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
-naga-types = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
-wgpu = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
-wgpu-core = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
-wgpu-hal = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
-wgpu-types = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
+naga = { git = "https://github.com/5andr0/wgpu", rev = "553ac1dcd05339119c3c476cb191b6827ab9d1e4" }
+naga-types = { git = "https://github.com/5andr0/wgpu", rev = "553ac1dcd05339119c3c476cb191b6827ab9d1e4" }
+wgpu = { git = "https://github.com/5andr0/wgpu", rev = "553ac1dcd05339119c3c476cb191b6827ab9d1e4" }
+wgpu-core = { git = "https://github.com/5andr0/wgpu", rev = "553ac1dcd05339119c3c476cb191b6827ab9d1e4" }
+wgpu-hal = { git = "https://github.com/5andr0/wgpu", rev = "553ac1dcd05339119c3c476cb191b6827ab9d1e4" }
+wgpu-types = { git = "https://github.com/5andr0/wgpu", rev = "553ac1dcd05339119c3c476cb191b6827ab9d1e4" }

@@ -420,6 +420,7 @@ impl FoliageOit {
                 dimension: wgpu::TextureDimension::D2,
                 format: class.format(), // The resolve base (HdrCopy) in the scene colour format, OIT Rgba16Float
                 usage,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             }, class)
         };

@@ -24,7 +24,7 @@ fn halves(seed: u64, lo: u16, hi: u16) -> Vec<u8> {
 
 fn run(device: &wgpu::Device, queue: &wgpu::Queue, texts: (&str, &str), hdr0: &[u8], sum0: &[u8], reveal0: &[u8]) -> Vec<u8> {
     crate::formats::keep_before("resolve GPU test uploads RGBA16F HDR texels");
-    let tex = |label, usage| device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float, usage, view_formats: &[] });
+    let tex = |label, usage| device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float, usage, texture_binding_view_dimension: None, view_formats: &[] });
     let hdr = tex("hdr", wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST);
     let sum = tex("sum", wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
     let reveal = tex("reveal", wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
@@ -38,7 +38,7 @@ fn run(device: &wgpu::Device, queue: &wgpu::Queue, texts: (&str, &str), hdr0: &[
     let mut e = device.create_command_encoder(&Default::default());
     resolve.encode(&mut e, &hdr, &hv).unwrap();
     e.copy_texture_to_buffer(hdr.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &read, layout }, hdr.size());
-    let sub = queue.submit([e.finish()]);
+    let sub = queue.submit([e.finish()]).expect("GPU test submission failed");
     read.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
     device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: Some(std::time::Duration::from_secs(60)) }).unwrap();
     let v = read.slice(..).get_mapped_range().unwrap().to_vec();

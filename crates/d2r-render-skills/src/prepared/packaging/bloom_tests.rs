@@ -180,8 +180,9 @@ fn installed_depetrify_glow_packs_the_soft_pair() {
     }
     let cache = Cache::open(&dir, Mode::On).expect("open a fresh bloom test cache");
     for (i, source) in PROGRAMS.iter().enumerate() {
-        let e = cache.ensure(&Pack(i), &InstalledGame).unwrap();
-        let bundle = format!("bundles/fx-bloom-p{i}");
+        let pack = Pack(i);
+        let e = cache.ensure(&pack, &InstalledGame).unwrap();
+        let bundle = format!("bundles/fx-{}", pack.key());
         let json: Value = serde_json::from_slice(&e.read(&format!("{bundle}/effect.json")).unwrap()).unwrap();
         for n in json["notes"].as_array().into_iter().flatten() {
             println!("depsoft {source} note {n}");
@@ -223,6 +224,11 @@ fn installed_depetrify_glow_packs_the_soft_pair() {
 }
 
 struct Pack(usize);
+impl Pack {
+    fn key(&self) -> String {
+        format!("bloom_p{}", self.0)
+    }
+}
 impl d2r_assets::prepared::Preparer for Pack {
     fn kind(&self) -> String {
         format!("bloom-test-{}", self.0)
@@ -242,7 +248,7 @@ impl d2r_assets::prepared::Preparer for Pack {
         let s = Session::new(input, "bloom")?;
         let source = PROGRAMS[self.0];
         let spec = EffectSpec {
-            key: format!("bloom_p{}", self.0),
+            key: self.key(),
             source: source.into(),
             frames: 120,
             sim: InstanceConfig { seed: SeedPolicy::Native { root_word: 0 }, slot_rule: SlotRule::ReferenceAddsSlot, ..Default::default() },

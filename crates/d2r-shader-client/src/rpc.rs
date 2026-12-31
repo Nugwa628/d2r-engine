@@ -1538,7 +1538,7 @@ fn warm_priority(cmd: &mut std::process::Command) {
 pub const SERVE_ENV: &str = "D2R_TRANSLATOR_SERVE";
 /// Optional cap on persistent translator workers (`1..=32`; default `min(cpus, 8)`).
 pub const SERVE_WORKERS_ENV: &str = "D2R_TRANSLATOR_WORKERS";
-/// Optional idle timeout in seconds (`0` = persistent for process lifetime).
+/// Idle timeout in seconds, default 10 (`0` = persistent for process lifetime).
 pub const SERVE_IDLE_SECS_ENV: &str = "D2R_TRANSLATOR_IDLE_SECS";
 /// The translator's worker mode: `serve <cache root>`.
 pub const SERVE_ARG: &str = "serve";
@@ -1574,7 +1574,7 @@ mod serve {
     pub(super) fn parse_idle_secs(raw: Option<&OsStr>) -> u64 {
         raw.and_then(|v| v.to_str())
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0)
+            .unwrap_or(10)
     }
 
     #[inline]
@@ -1785,15 +1785,12 @@ mod serve {
             state.handle
         }
 
-        pub(super) fn assign(child: &std::process::Child) {
+        pub(super) fn assign(child: &std::process::Child) -> bool {
             let mut guard = JOB.lock().unwrap_or_else(|p| p.into_inner());
             let job = ensure_job_locked(&mut guard);
-            if !job.is_null() {
-                // Ignore failure on restricted nested-job hosts; hold JOB so close_for_atexit cannot race.
-                unsafe {
-                    let _ = AssignProcessToJobObject(job, child.as_raw_handle().cast());
-                }
-            }
+            // SAFETY: the live child owns its process handle. The lock keeps
+            // close_for_atexit from closing the job while assigning this worker.
+            !job.is_null() && unsafe { AssignProcessToJobObject(job, child.as_raw_handle().cast()) != 0 }
         }
 
         pub(super) fn close_for_atexit() {
@@ -1846,7 +1843,16 @@ mod serve {
         let _guard = SPAWN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let child = cmd.spawn()?;
         #[cfg(windows)]
-        win_job::assign(&child);
+        if !win_job::assign(&child) {
+            // A restricted nested job may disallow assignment. Fall back to the
+            // existing one-shot request path instead of retaining an unmanaged worker.
+            let mut child = child;
+            drop(child.stdin.take());
+            if child.kill().is_ok() {
+                let _ = child.wait();
+            }
+            return Err(std::io::Error::other("cannot attach translator to worker job"));
+        }
         Ok(child)
     }
 
@@ -1898,7 +1904,7 @@ mod serve {
         let deadline = Instant::now() + timeout;
         let mut step_ms = 1u64;
         loop {
-            children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+            children.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
             if children.is_empty() {
                 return;
             }
@@ -1910,11 +1916,13 @@ mod serve {
             std::thread::sleep(wait);
             step_ms = (step_ms * 2).min(10);
         }
-        for c in &mut children {
-            let _ = c.kill();
-        }
         for mut c in children {
-            let _ = c.wait();
+            if c.kill().is_ok() {
+                let _ = c.wait();
+            } else {
+                // Reap a concurrent exit without blocking indefinitely on a failed kill.
+                let _ = c.try_wait();
+            }
         }
     }
 
@@ -1960,27 +1968,20 @@ mod serve {
         }
     }
 
-    fn ensure_global_reaper(pool: &'static Pool) {
+    fn ensure_global_reaper(pool: &'static Pool) -> bool {
         if pool.idle_secs == 0 {
-            return;
+            return true;
         }
-        let should_spawn = match pool.state.lock() {
-            Ok(mut state) => {
-                if state.reaper_started {
-                    false
-                } else {
-                    state.reaper_started = true;
-                    true
-                }
-            }
-            Err(_) => false,
-        };
-        if should_spawn {
-            let idle_secs = pool.idle_secs;
-            let _ = std::thread::Builder::new()
+        let Ok(mut state) = pool.state.lock() else { return false };
+        if !state.reaper_started {
+            // Keep the reservation serialized. If spawning fails, avoid retaining
+            // workers without an idle limit and allow the next request to retry.
+            state.reaper_started = std::thread::Builder::new()
                 .name("translator-idle".into())
-                .spawn(move || close_idle(pool, idle_secs));
+                .spawn(move || close_idle(pool, pool.idle_secs))
+                .is_ok();
         }
+        state.reaper_started
     }
 
     fn take(pool: &Pool, exe: &Path, root: &Path, background: bool, require_fresh: bool) -> Option<Worker> {
@@ -2206,7 +2207,9 @@ mod serve {
     /// Runs the request file `req` on a persistent worker; `Failed` falls back to one-shot `run`.
     pub(super) fn run(exe: &Path, root: &Path, req: &Path) -> Outcome {
         let pool = global_pool();
-        ensure_global_reaper(pool);
+        if !ensure_global_reaper(pool) {
+            return Outcome::Failed;
+        }
         run_on(pool, exe, root, req, super::background_requests())
     }
 
@@ -3190,12 +3193,12 @@ mod serve_pool_tests {
         assert_eq!(parse_worker_cap(Some(OsStr::new(" 64 ")), 16), 32);
         assert_eq!(parse_worker_cap(Some(OsStr::new("invalid")), 4), 4);
 
-        assert_eq!(parse_idle_secs(None), 0);
-        assert_eq!(parse_idle_secs(Some(OsStr::new(""))), 0);
+        assert_eq!(parse_idle_secs(None), 10);
+        assert_eq!(parse_idle_secs(Some(OsStr::new(""))), 10);
         assert_eq!(parse_idle_secs(Some(OsStr::new("0"))), 0);
         assert_eq!(parse_idle_secs(Some(OsStr::new("15"))), 15);
         assert_eq!(parse_idle_secs(Some(OsStr::new(" 30 "))), 30);
-        assert_eq!(parse_idle_secs(Some(OsStr::new("bad"))), 0);
+        assert_eq!(parse_idle_secs(Some(OsStr::new("bad"))), 10);
 
         let pool = Pool::new(4, 0);
         assert_eq!(pool.bg_cap(), 2);

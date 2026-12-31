@@ -2,6 +2,11 @@
 //! the seed 3101 Rogue Encampment + Blood Moor plan (installed game files).
 use super::*;
 
+#[path = "automap/visitation.rs"]
+mod visitation;
+#[path = "automap/wagon.rs"]
+mod wagon;
+
 fn t(s: &str) -> ExcelTable {
     ExcelTable::parse(s.replace("|", "\t").as_bytes()).unwrap()
 }
@@ -149,6 +154,139 @@ fn cross_level_warp_links() {
     assert!(near[1].iter().all(|&j| rooms[j as usize].level == 1));
     // Real warp: the first flagged room of level 3's list (reverse creation: room 7), no gap.
     assert_eq!(near[5].iter().filter(|&&j| rooms[j as usize].level == 3).copied().collect::<Vec<_>>(), vec![7]);
+}
+
+#[test]
+fn repeated_warp_destinations_distinguish_seams_from_ordinal_exits() {
+    let dest = |x, y, warp| Room { level: 2, warp, ..room(x, y, false, 0..0) };
+    let mut rooms = [
+        Room { warp: 0x20, ..room(-10, -10, false, 0..0) },
+        dest(-2, -10, 0x10),
+        dest(-2, -2, 0x10),
+        dest(3, -18, 0x20), // gap 5, diagonally opposite the source
+        dest(4, -18, 0x10), // gap 6
+    ];
+    let near = |rooms: &[Room], warp, second_return| {
+        let links = Links::from([
+            (1, ([2, 2, 0, 0, 0, 0, 0, 0], [1, warp, -1, -1, -1, -1, -1, -1])),
+            (2, ([1, second_return, 0, 0, 0, 0, 0, 0], [-1; 8])),
+        ]);
+        near_lists(rooms, &lists(rooms), &links).remove(0)
+    };
+    // Both destinations are named twice, but only the second source bit is set.
+    // The seam re-sorts after each addition to the first successful group.
+    assert_eq!(near(&rooms, -1, 1), [0, 1, 2]);
+    assert_eq!(near(&rooms, 0, 1), [3, 0]);
+    // With no matching ordinal, a real exit takes the first flagged room in
+    // reverse creation order, even beyond the six-tile cut-off.
+    assert_eq!(near(&rooms, 0, 0), [4, 0]);
+    rooms[3].warp = 0;
+    assert_eq!(near(&rooms, 0, 1), [4, 0]);
+    rooms[3].warp = 0x20;
+    rooms[1].warp = 0;
+    rooms[2].warp = 0;
+    assert_eq!(near(&rooms, -1, 1), [3, 0], "no near room in the first slot");
+    rooms[3].rect[0] += 1;
+    assert_eq!(near(&rooms, -1, 1), [0], "gap six is excluded");
+}
+
+#[test]
+fn level_133_keeps_local_rooms_and_skips_outgoing_warp_links() {
+    let rooms = [
+        Room { level: 133, warp: 0x10, ..room(0, 0, false, 0..0) },
+        Room { level: 133, ..room(8, 0, false, 0..0) },
+        Room { level: 17, warp: 0x10, ..room(0, 8, false, 0..0) },
+    ];
+    // Supply a reciprocal link deliberately. The installed level 17 lacks one,
+    // so using its actual row alone would miss the source-level exception.
+    for warp in [-1, 8] {
+        let links = Links::from([
+            (133, ([17, 0, 0, 0, 0, 0, 0, 0], [warp, -1, -1, -1, -1, -1, -1, -1])),
+            (17, ([133, 0, 0, 0, 0, 0, 0, 0], [-1; 8])),
+        ]);
+        let near = near_lists(&rooms, &lists(&rooms), &links);
+        assert_eq!(near[0], [0, 1]);
+        assert_eq!(near[2], [0, 2]);
+    }
+}
+
+/// Check the actual installed slot arrays separately from the synthetic room
+/// flags. A reciprocal table entry alone does not put both levels in a plan.
+#[test]
+#[ignore = "requires installed game files"]
+fn installed_warp_ordinals_and_generated_seams() {
+    use crate::generation::{acts::act_create, outdoor_official::Tables};
+    let files = d2r_assets::gamefiles::require();
+    let mut src = d2r_assets::source::ExtractedFolder::new(files.mirror()).unwrap();
+    let tables = Tables::load(&mut src).unwrap();
+    let mut authored_seams = 0;
+    let mut real_ordinals = 0;
+    for (&level, row) in &tables.levels {
+        if level <= 0 {
+            continue;
+        }
+        for (slot, &dest) in row.vis.iter().enumerate() {
+            if dest <= 0 {
+                continue;
+            }
+            let back = &tables.levels[&dest];
+            let ordinal = row.vis[..slot].iter().filter(|&&id| id == dest).count();
+            if row.warp[slot] == -1 {
+                authored_seams += 1;
+                assert_eq!(ordinal, 0, "repeated seam {level} -> {dest}");
+                continue;
+            }
+            if ordinal == 0 {
+                continue;
+            }
+            let returns: Vec<_> = (0..8).filter(|&i| back.vis[i] == level).collect();
+            let Some(&matching) = returns.get(ordinal) else { continue };
+            real_ordinals += 1;
+            // Both reciprocal rooms are available. Only the matching one
+            // should be selected, even though list order puts the other first.
+            let rooms = [
+                Room { level, warp: 0x10 << slot, ..room(0, 0, false, 0..0) },
+                Room { level: dest, warp: 0x10 << matching, ..room(80, 0, false, 0..0) },
+                Room { level: dest, warp: 0x10 << returns[0], ..room(40, 0, false, 0..0) },
+            ];
+            let links = Links::from([(level, (row.vis, row.warp)), (dest, (back.vis, back.warp))]);
+            assert_eq!(near_lists(&rooms, &lists(&rooms), &links)[0], [0, 1], "{level} slot {slot} -> {dest}");
+        }
+    }
+    assert_eq!((authored_seams, real_ordinals), (8, 18));
+    let special = &tables.levels[&133];
+    assert_eq!((special.vis[0], special.warp[0]), (17, 8));
+    assert_ne!(special.act, tables.levels[&17].act);
+    assert!(!tables.levels[&17].vis.contains(&133));
+
+    // The generator can override the authored slots. Check the same arrays
+    // act_links uses, including added walkable links in all difficulties.
+    let mut seams = 0;
+    for seed in [1, 777, 3101, 3103, 12345] {
+        for diff in 0..3 {
+            for index in 0..5 {
+                let act = act_create(&tables, seed, diff, index).unwrap();
+                for (&level, row) in &tables.levels {
+                    if level <= 0 || row.act != i32::from(index) {
+                        continue;
+                    }
+                    let vis = act.vis(level);
+                    let warp = act.warp(level);
+                    for (slot, &dest) in vis.iter().enumerate() {
+                        if dest > 0 && warp[slot] == -1 {
+                            seams += 1;
+                            assert!(!vis[..slot].contains(&dest), "seed {seed} diff {diff}: repeated seam {level} -> {dest}");
+                        }
+                    }
+                    if level == 133 {
+                        assert_eq!((vis, warp), (row.vis, row.warp));
+                    }
+                }
+            }
+        }
+    }
+    assert!(seams > 5 * 3 * authored_seams);
+    eprintln!("{authored_seams} authored seams, {real_ordinals} real exits with a matching higher ordinal, {seams} seam slots over 75 act layouts");
 }
 
 /// A different walk order changes which cell takes which roll (rolled at reveal, HYPOTHESIS).
@@ -395,7 +533,7 @@ fn screen_moves_under_step_do_not_update() {
     assert!(!r.update(&map, [-500., -500.]), "outside every room");
 }
 
-/// Walls, then floors, then objects (STATIC room routine order) and only the player's level.
+/// Floors, then walls, then objects, and only the player's level.
 #[test]
 fn screen_kind_order_and_same_level() {
     let cells = vec![
@@ -412,10 +550,53 @@ fn screen_kind_order_and_same_level() {
     let map = AutomapGrid { cells, rooms, near, level_rooms: vec![(1, vec![0]), (2, vec![1])], ..Default::default() };
     let mut r = Reveal::with_rule(&map, RevealRule::Screen);
     assert!(r.update(&map, [40., 40.]));
-    assert_eq!(r.cell_order(), &[2, 0, 1], "wall, floor, object");
+    assert_eq!(r.cell_order(), &[0, 2, 1], "floor, wall, object");
     assert!(r.is_drawn(3), "the other level's room is drawn");
     assert_eq!(r.chosen(3), UNCHOSEN, "but not added (same-level rooms only)");
     assert_eq!(r.order(), &[0]);
+}
+
+#[test]
+fn screen_tile_rolls_match_at_init_and_on_first_visit() {
+    // The first two low words, 666 and 3365183618, both pick the first of two
+    // choices but pick different entries with three choices. Store the wall first.
+    let cells = vec![
+        Cell { tile: [2., 3.], cands: [60, 70, 0, 0], n: 2, kind: KIND_WALL, lower: false },
+        Cell { tile: [3., 2.], cands: [6, 7, 8, 0], n: 3, kind: KIND_FLOOR, lower: false },
+        Cell { tile: [3., 3.], cands: [310, 0, 0, 0], n: 1, kind: KIND_OBJECT, lower: false },
+    ];
+    for at_init in [false, true] {
+        let map = AutomapGrid {
+            cells: cells.clone(),
+            rooms: vec![room(0, 0, at_init, 0..3)],
+            near: vec![vec![0]],
+            level_rooms: vec![(1, vec![0])],
+            ..Default::default()
+        };
+        let mut r = Reveal::with_rule(&map, RevealRule::Screen);
+        assert_eq!(r.cell_order().is_empty(), !at_init);
+        assert_eq!(r.update(&map, [30., 30.]), !at_init);
+        assert_eq!(r.cell_order(), &[1, 0, 2]);
+        assert_eq!((r.chosen(1), r.chosen(0), r.chosen(2)), (6, 60, 310));
+        let mut expected = Seed::init_low(0);
+        expected.roll();
+        expected.roll();
+        assert_eq!(r.rng, expected, "the fixed object icon consumes no tile roll");
+        assert!(!r.update(&map, [50., 30.]));
+        assert_eq!(r.rng, expected, "revisiting drawn cells must not reroll");
+    }
+}
+
+#[test]
+fn single_choice_tile_advances_the_next_roll() {
+    let mut map = row_map();
+    map.cells[0].n = 1;
+    map.cells[1].cands = [6, 7, 8, 0];
+    map.cells[1].n = 3;
+    let mut r = Reveal::with_rule(&map, RevealRule::Screen);
+    assert_eq!(r.chosen(0), 100);
+    assert!(r.update(&map, [90., 10.]));
+    assert_eq!(r.chosen(1), 8);
 }
 
 /// OFF switch: the room rule is the zip -22 rule (`Reveal::new`), whole rooms.
@@ -448,6 +629,35 @@ fn seed3101_screen_walk_strips() {
     let m = AutomapGrid::build(&tb, &j.plan, &levels, &mut read).unwrap();
     let mut r = Reveal::with_rule(&m, RevealRule::Screen);
     let at_init = r.cell_order().len();
+    // Replay the actual camp rooms independently of the storage order of DS1 layers.
+    let mut rng = Seed::init_low(0);
+    let mut expected = Vec::new();
+    let mut single = 0;
+    let mut mixed = 0;
+    for &room in &m.level_rooms.iter().find(|(level, _)| *level == 1).unwrap().1 {
+        let mut ids: Vec<_> = m.rooms[room as usize].cells.clone().collect();
+        ids.sort_by_key(|&id| m.cells[id as usize].kind);
+        let mut floor = false;
+        let mut wall = false;
+        for id in ids {
+            let cell = &m.cells[id as usize];
+            floor |= cell.kind == KIND_FLOOR;
+            wall |= cell.kind == KIND_WALL;
+            let index = if cell.kind == KIND_OBJECT || m.fixed_wall_cells.contains(&id) {
+                0
+            } else {
+                single += usize::from(cell.n == 1);
+                (rng.roll() as u32 % u32::from(cell.n)) as usize
+            };
+            assert_eq!(r.chosen(id), cell.cands[index], "camp room {room} cell {id}");
+            expected.push(id);
+        }
+        mixed += usize::from(floor && wall);
+    }
+    assert!(single > 0 && mixed > 0, "camp fixture needs single-choice tiles and mixed rooms");
+    assert_eq!(r.cell_order(), expected);
+    assert_eq!(r.rng, rng);
+    eprintln!("camp init: {mixed} mixed rooms, {single} single-choice tiles, {at_init} cells");
     let c = j.level_centre_tiles(2).unwrap();
     let mut counts = vec![];
     for i in 0..=200 {
@@ -954,8 +1164,34 @@ fn object_cells_follow_the_classic_class_rules() {
     }
     assert!(object_cell_allowed(402, 1, 74));
     assert!(!object_cell_allowed(402, 1, 50));
-    assert!(object_cell_allowed(366, 0, 1), "366 is kept: the static plan has no object mode (UNRESOLVED)");
+    assert!(!object_cell_allowed(366, 2, 92), "the static plan cannot establish open sewer stairs");
+    assert!(object_cell_allowed(74, 1, 40), "the ordinary trapdoor uses the same art without a mode gate");
     assert!(object_cell_allowed(100, 0, 1));
+}
+
+#[test]
+fn installed_sewer_stairs_leave_the_shared_cel_to_the_live_mode() {
+    use crate::generation::seed_pairing::UserSeed;
+    use crate::generation::seed_world::{PlanOptions, SeedGenerator};
+
+    let files = d2r_assets::gamefiles::require();
+    let mut read = |path: &str| files.read(path).map_err(|e| e.to_string());
+    let tables = AutomapTables::load(&mut read).unwrap();
+    assert_eq!(tables.object_cel(366), Some(223));
+    assert_eq!(tables.object_cel(74), Some(223));
+    let mut generator = SeedGenerator::open(files.mirror()).unwrap();
+    let mut plan = generator.level_plan(UserSeed::CommandLine(3), 0, 92, &PlanOptions::default()).unwrap().plan;
+    let stairs = plan.preset_units.iter().position(|u| u.unit_type == 2 && u.objects_record == Some(366))
+        .expect("Kurast sewer drain stairs");
+    let tile = plan.preset_units[stairs].subtile.map(|n| n as f32 / 5.);
+    let mut count = |plan: &MapPlan| {
+        let map = AutomapGrid::build(&tables, plan, &[], &mut read).unwrap();
+        map.cells.iter().filter(|c| c.kind == KIND_OBJECT && c.tile == tile && c.cands[0] == 223).count()
+    };
+    assert_eq!(count(&plan), 0, "a static stair icon would also survive a reset or full reveal");
+    // Same location and original art, changing only the object class.
+    plan.preset_units[stairs].objects_record = Some(74);
+    assert_eq!(count(&plan), 1);
 }
 
 /// The

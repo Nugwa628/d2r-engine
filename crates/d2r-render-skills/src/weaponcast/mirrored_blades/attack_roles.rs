@@ -202,3 +202,112 @@ fn installed_mirrored_blades_attack_roles_follow_the_equipped_pose() {
         }
     }
 }
+
+/// A stationary peer can retain the same cast pose across a confirmed change
+/// of worn items. A replacement family may not consume that old serial again.
+#[test]
+#[ignore = "installed Warlock actors, both equipped families, serial CPU batch"]
+fn installed_peer_swap_does_not_repeat_a_consumed_cast() {
+    d2r_assets::gamefiles::require();
+    let mut actors = Others::new(std::env::var_os("D2R_ROOT").expect("D2R_ROOT").into());
+    let floor = |_: f32, _: f32| Some(3.);
+    let mut peers = [player(9, "fla"), player(10, "sbw")];
+    for p in &peers {
+        actors.prewarm(p.class, &p.worn);
+    }
+    let started = Instant::now();
+    while !actors.actions_settled() {
+        assert!(
+            started.elapsed() < Duration::from_secs(300),
+            "looks did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let cast = |serial| OtherPlayerPose::Cast {
+        skill: SKILL,
+        serial,
+        target_hd: Some([28., 24.]),
+        stand: stand(),
+        rates: None,
+    };
+    let expected = |a: &Others, p: &OtherPlayer, serial: u32| {
+        let bow = p.worn[0].0 == "sbw";
+        let anchor = a.cast_anchor(p.id).unwrap().cast.unwrap();
+        assert_eq!((anchor.skill, anchor.serial), (SKILL, serial));
+        assert_eq!(a.look(p.id).unwrap().1, if bow { "bow" } else { "1hs" });
+        assert_eq!(
+            anchor.clip,
+            if bow {
+                "bow_skill3_A1"
+            } else {
+                "1hs_MirroredBlades_A1"
+            }
+        );
+        assert_eq!(a.actor(p.id).unwrap().state_now(), Some(56));
+    };
+    let swap = |[a, b]: &mut [OtherPlayer; 2]| std::mem::swap(&mut a.worn, &mut b.worn);
+    actors.sample(&peers, &floor, 0.);
+    // Change family both during playback and after the animation has ended.
+    for (serial, n) in [(41u32, 8), (42, 90)] {
+        for p in &mut peers {
+            p.pose = cast(serial);
+        }
+        actors.sample(&peers, &floor, 0.);
+        for p in &peers {
+            expected(&actors, p, serial);
+        }
+        for _ in 0..n {
+            actors.sample(&peers, &floor, 1. / 60.);
+        }
+        for p in &peers {
+            let at = actors.cast_anchor(p.id).unwrap().cast;
+            assert_eq!(at.is_some(), n == 8);
+            if let Some(at) = at {
+                assert!(at.t > 0.1);
+            }
+        }
+        // Swap back without changing serial. The second replacement has no
+        // live cast anchor to consult and may miss its first floor sample.
+        for delay in [false, true] {
+            swap(&mut peers);
+            if delay {
+                actors.sample(&peers, &|_, _| None, 0.);
+            }
+            actors.sample(&peers, &floor, 0.);
+            for p in &peers {
+                let (_, family, units) = actors.look(p.id).unwrap();
+                assert_eq!(family, if p.worn[0].0 == "sbw" { "bow" } else { "1hs" });
+                assert_eq!(units.len(), 1);
+                assert!(
+                    actors.cast_anchor(p.id).unwrap().cast.is_none(),
+                    "peer {} replayed cast {serial} on {family}",
+                    p.id
+                );
+                assert!(actors.actor(p.id).unwrap().action().is_none());
+            }
+        }
+    }
+    // A fresh serial on the same sample as a swap uses the new family.
+    swap(&mut peers);
+    for p in &mut peers {
+        p.pose = cast(43);
+    }
+    actors.sample(&peers, &floor, 0.);
+    for p in &peers {
+        expected(&actors, p, 43);
+    }
+    actors.sample(&peers, &floor, 1. / 60.);
+    // A replacement peer can reuse a serial.
+    for p in &mut peers {
+        p.generation += 1;
+    }
+    actors.sample(&peers, &floor, 0.);
+    for p in &peers {
+        expected(&actors, p, 43);
+        assert!(actors.cast_anchor(p.id).unwrap().cast.unwrap().t < 1. / 60.);
+    }
+    actors.sample(&[], &floor, 0.);
+    for p in &peers {
+        assert!(actors.cast_anchor(p.id).is_none() && actors.look(p.id).is_none());
+    }
+}

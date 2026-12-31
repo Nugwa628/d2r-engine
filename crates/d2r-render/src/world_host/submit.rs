@@ -280,9 +280,9 @@ impl Submitter {
         run: Vec<Option<wgpu::CommandBuffer>>,
         fallback_frame: u64,
         observer: &mut Option<mpsc::Sender<Run>>,
-    ) {
+    ) -> bool {
         if run.is_empty() {
-            return;
+            return true;
         }
         let last = self.order.next() - 1;
         let bufs: Vec<wgpu::CommandBuffer> = run.into_iter().flatten().collect();
@@ -290,7 +290,7 @@ impl Submitter {
             let (frame, last_tag) = self.tags.range(..=last).next_back().map_or((fallback_frame, -1), |(_, &(f, t))| (f, t as i64));
             let trace_start = Instant::now();
             tl::ev_at(frame, "submit_begin", bufs.len() as i64);
-            let index = self.queue.submit(bufs);
+            let Some(index) = self.queue.submit(bufs) else { return false };
             self.index = Some(index.clone());
             tl::ev_at(frame, "submit_end", last_tag);
             if OBSERVE
@@ -302,6 +302,7 @@ impl Submitter {
             crate::frame_trace::add_since(crate::frame_trace::Slot::SubmitEarlyNs, trace_start);
         }
         self.tags.retain(|s, _| *s > last);
+        true
     }
 
     // One receive loop per mode. The ordinary specialization has no observer
@@ -317,7 +318,7 @@ impl Submitter {
                 Msg::Empty(seq) => {
                     let first = if OBSERVE { self.order.next() } else { 0 };
                     let run = self.order.add(seq, None);
-                    self.submit_run::<OBSERVE>(first, run, 0, &mut observer);
+                    if !self.submit_run::<OBSERVE>(first, run, 0, &mut observer) { return SubmitMode::Stopped; }
                 }
                 Msg::Done(seq, commands, t, (frame, idx)) => {
                     self.tags.insert(seq, (frame, idx));
@@ -326,7 +327,7 @@ impl Submitter {
                     self.timing.cycles = self.timing.cycles.max(t.cycles);
                     let first = if OBSERVE { self.order.next() } else { 0 };
                     let run = self.order.add(seq, Some(commands));
-                    self.submit_run::<OBSERVE>(first, run, frame, &mut observer);
+                    if !self.submit_run::<OBSERVE>(first, run, frame, &mut observer) { return SubmitMode::Stopped; }
                 }
                 Msg::Flush(target, reply) => self.waiting.push((target, reply)),
                 Msg::End(target, after, ticket) => self.ending = Some((target, after, ticket)),

@@ -172,7 +172,9 @@ impl PickTables {
         let mut warp_lit = HashMap::new();
         for r in &excel(src, "lvlwarp.txt")?.rows {
             if let Some(id) = num(field(r, "Id")) {
-                let lit = num(field(r, "LitVersion")).unwrap_or(0) != 0;
+                // Keep an unknown row distinct from a confirmed unlit warp.
+                let Some(version) = num(field(r, "LitVersion")) else { continue };
+                let lit = version != 0;
                 *warp_lit.entry(id).or_insert(false) |= lit;
             }
         }
@@ -202,6 +204,13 @@ impl PickTables {
         }
         let w = self.level_warps.get(&level_id)?;
         Some(w.map(|id| id < 0 || !self.warp_lit.get(&id).copied().unwrap_or(false)))
+    }
+
+    /// A known warp with no lit tiles. An absent slot or a missing row
+    /// cannot establish that the marker has no collision contribution.
+    pub(super) fn unlit_warp(&self, level: i64, slot: usize) -> Option<i64> {
+        let id = *self.level_warps.get(&level)?.get(slot)?;
+        (id >= 0 && self.warp_lit.get(&id) == Some(&false)).then_some(id)
     }
 
     /// audit_action: LvlPrest `Scan` of a Def (false for an unknown Def).
@@ -456,10 +465,10 @@ pub(crate) fn pick_tile<'a>(list: &'a [(String, Arc<Vec<Dt1Tile>>)], o: i32, cel
     'files: for (file, tiles) in list {
         for t in tiles.iter().rev() {
             if (t.kind, t.style, t.sequence) == key {
+                buf.push(Candidate { file, tile: t });
                 if buf.len() == 40 {
                     break 'files;
                 }
-                buf.push(Candidate { file, tile: t });
             }
         }
     }
@@ -548,6 +557,81 @@ pub struct PickReport {
 /// The `rule` of a written pick.
 pub const PICK_RULE: &str = "PickTile on the room seed: the D2R preset tile build matches 1.14d (original behaviour); DT1 list = mask files then Blank, InvisWal, Warp in slot order (original behaviour); bit-2 border path by BorderPolicy (room activation order UNRESOLVED)";
 
+// The Barricade farm's second floor references TempTile in its DS1, but
+// the room mask omits it. The legacy room stamps the first (10,0,0) tile
+// on a miss, without a rarity draw. Only the walkable Building edge has
+// been verified. Do not apply this to walls, border links or other levels.
+pub(super) const FARM_FALLBACK: &str = "farm-floor-fallback";
+
+pub(super) fn farm_source(level: i64, def: i64, path: &str) -> bool {
+    level == 112
+        && def == 939
+        && matches!(
+            path,
+            "data/global/tiles/expansion/siege/farm1.ds1" | "data/global/tiles/expansion/siege/farm1a.ds1"
+        )
+}
+
+pub(super) fn farm_overlay(raw: u32) -> bool {
+    // Hidden style 48 floor. The corner, side and end of the edge.
+    matches!(raw, 0x8300_27c2 | 0x8300_26c2 | 0x8300_31c2)
+}
+
+fn farm_floor_fallback<'a>(list: &'a [(String, Arc<Vec<Dt1Tile>>)], index: &Dt1Index, base: u32, raw: u32) -> Option<Candidate<'a>> {
+    if !farm_overlay(raw) || base & !0xff00 != 0x1070_00c2 {
+        return None;
+    }
+    let head = |key| {
+        let &(fi, ti) = index.by_key.get(&key)?.0.first()?;
+        Some(Candidate { file: &list[fi].0, tile: &list[fi].1[ti] })
+    };
+    if head((0, 48, ((raw >> 8) & 255) as i32)).is_some() {
+        return None;
+    }
+    let floor = head((0, 7, ((base >> 8) & 255) as i32))?;
+    let fallback = head((10, 0, 0))?;
+    (floor.file == "data/global/tiles/expansion/siege/building.dt1"
+        && floor.tile.flags == [0; 25]
+        && fallback.file == "data/global/tiles/act1/barracks/warp.dt1"
+        && fallback.tile.flags == [0; 25])
+        .then_some(fallback)
+}
+
+// The Colossal Summit retains the hidden wall word of the Arreat Summit
+// exit with orientation zero. Only its collision lookup can use the room
+// fallback. It does not create a warp, a render tile or a random draw.
+pub(super) const SUMMIT_FALLBACK: &str = "summit-wall-fallback";
+pub(super) const SUMMIT_MARKER: u32 = 0x8010_1681;
+
+pub(super) fn summit_source(level: i64, def: i64, path: &str) -> bool {
+    level == 137 && def == 1091 && path == "data/global/tiles/garden/colossalsummit/colossalsummit.ds1"
+}
+
+fn summit_wall_fallback<'a>(
+    d: &Ds1,
+    list: &'a [(String, Arc<Vec<Dt1Tile>>)],
+    index: &Dt1Index,
+) -> Option<([i64; 2], Candidate<'a>)> {
+    if (d.width, d.height) != (21, 29) || index.by_key.contains_key(&(0, 1, 22)) {
+        return None;
+    }
+    let mut markers = d.layer(LayerKind::Wall, 2)?.values.iter().enumerate().filter(|(_, v)| **v == SUMMIT_MARKER);
+    let (i, _) = markers.next()?;
+    if markers.next().is_some()
+        || *d.layer(LayerKind::Wall, 3)?.values.get(i)? != 0
+        || *d.layer(LayerKind::Wall, 0)?.values.get(i)? != 0x0190_0181
+        || *d.layer(LayerKind::Wall, 1)?.values.get(i)? != 3
+        || *d.layer(LayerKind::Floor, 0)?.values.get(i)? != 0x0160_07c2 {
+        return None;
+    }
+    let &(fi, ti) = index.by_key.get(&(10, 0, 0))?.0.first()?;
+    let (file, tiles) = &list[fi];
+    let tile = &tiles[ti];
+    let w = d.width as usize;
+    (file == "data/global/tiles/act1/barracks/warp.dt1" && tile.flags == [0; 25])
+        .then_some(([(i % w) as i64, (i / w) as i64], Candidate { file, tile }))
+}
+
 struct TilePickOut {
     apply: bool,
     picks: Vec<Value>,
@@ -596,7 +680,7 @@ fn annotate_preset_tile(
             }
         }
     }
-    let (_, tile_level_type) = tables.resolve_preset_level(t, def, level_id, level_type);
+    let (tile_level, tile_level_type) = tables.resolve_preset_level(t, def, level_id, level_type);
     let list: Vec<(String, Arc<Vec<Dt1Tile>>)> = match tables.room_dt1_list(tile_level_type, def) {
         Ok(l) => l.into_iter().map(|p| reader.dt1(src, &p).map(|v| (p, v))).collect::<Result<_>>()?,
         Err(e) => {
@@ -607,6 +691,9 @@ fn annotate_preset_tile(
     let dt1_idx = pick_tile_index_on().then(|| reader.dt1_index(&list));
     let fast_stone = stone_fast_on() && dt1_idx.is_some();
     let has_special = hd["specialTiles"].as_object().is_some_and(|o| !o.is_empty());
+    let farm_index = (tile_level_type == 31 && farm_source(tile_level, def, &ds1_path)
+        && ps == [8, 8] && !has_special && variant_picks_on())
+        .then(|| dt1_idx.clone().unwrap_or_else(|| reader.dt1_index(&list)));
     let pick_fn = |o: i32, cell: u32, rng: &mut Rng, need_cands: bool| -> (Option<Candidate<'_>>, Vec<Candidate<'_>>) {
         match &dt1_idx {
             Some(idx) => pick_tile_indexed(&list, idx, o, cell, rng, need_cands),
@@ -614,12 +701,27 @@ fn annotate_preset_tile(
         }
     };
     let floors: Vec<&Vec<u32>> = d.layers.iter().filter(|l| l.kind == LayerKind::Floor).map(|l| &l.values).collect();
+    let summit = if tile_level_type == 31 && summit_source(tile_level, def, &ds1_path) && variant_picks_on() {
+        let idx = dt1_idx.clone().unwrap_or_else(|| reader.dt1_index(&list));
+        summit_wall_fallback(&d, &list, &idx)
+    } else {
+        None
+    };
     for [rx, ry, w, h] in rooms {
         let Some(&seed) = seeds.get(&[po[0] + rx, po[1] + ry]) else {
             out.skipped.push(json!({"def": def, "source": ds1_path, "room": [rx, ry], "reason": "no preset room init seed"}));
             continue;
         };
         let mut rng = Rng::init(seed);
+        if let Some(([x, z], chosen)) = &summit {
+            if rx < *x && *x < rx + w && ry < *z && *z < ry + h {
+                out.collision_picks.push(json!({
+                    "tile": [x, z], "layer": 2, "dt1": chosen.file, "index": chosen.tile.index,
+                    "room": [rx, ry], "drawsBefore": rng.draws, "via": SUMMIT_FALLBACK,
+                    "candidates": 0, "collisionOnly": true,
+                }));
+            }
+        }
         let kx = row.kill_edge && rx + w == ps[0];
         let ky = row.kill_edge && ry + h == ps[1];
         for (f, values) in floors.iter().enumerate() {
@@ -630,6 +732,16 @@ fn annotate_preset_tile(
                     let Some(&raw) = values.get((z * gw + x) as usize) else { continue };
                     let border = i == 0 || i == w || j == 0 || j == h;
                     let inside = i < w && j < h;
+                    if let Some(idx) = farm_index.as_deref().filter(|_| f == 1 && inside && !border) {
+                        let base = floors[0].get((z * gw + x) as usize).copied().unwrap_or_default();
+                        if let Some(chosen) = farm_floor_fallback(&list, idx, base, raw) {
+                            out.collision_picks.push(json!({
+                                "tile": [x, z], "layer": f, "dt1": chosen.file, "index": chosen.tile.index,
+                                "room": [rx, ry], "drawsBefore": rng.draws, "via": FARM_FALLBACK,
+                                "candidates": 0, "collisionOnly": true,
+                            }));
+                        }
+                    }
                     let mut cell = if border { raw | 0x84 } else { raw };
                     let (m, s) = (cell >> 20 & 0x3F, cell >> 8 & 0xFF);
                     let hidden = m == 30 && s <= 1;
@@ -1265,6 +1377,9 @@ pub fn annotate_layout_from(layout: &mut Value, presets: &PresetFiles, src: &mut
 }
 
 #[cfg(test)]
+mod fallback_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1304,6 +1419,226 @@ mod tests {
 
     fn keyed(index: u32, kind: i32, style: i32, rarity: i32) -> Dt1Tile {
         Dt1Tile { index, kind, style, sequence: 0, rarity, material_flags: 0, flags: [index as u8; 25] }
+    }
+
+    #[test]
+    fn dt1_candidate_budget_is_shared_across_files_before_the_rarity_draw() {
+        let cell = 0xFD8F_F0FF; // style 24, sequence 240, with unrelated cell flags set
+        let floor = |index, rarity| Dt1Tile { sequence: 240, ..tile(index, rarity) };
+        for weight in [0, 1] {
+            let first = (0..39).map(|i| floor(i, 0)).collect::<Vec<_>>();
+            // Reverse insertion makes index 1 the last admitted tile. Index 0 must
+            // affect neither the zero-total case nor the positive total.
+            let second = vec![floor(0, i32::MAX), floor(1, weight), keyed(2, 10, 0, 9)];
+            let list = vec![("a".to_owned(), Arc::new(first)), ("b".to_owned(), Arc::new(second))];
+            let idx = Dt1Index::build(&list);
+            for indexed in [true, false] {
+                let mut rng = Rng::init(3101);
+                let mut expected = rng.clone();
+                let pick = |cell, rng: &mut Rng| {
+                    if indexed { pick_tile_indexed(&list, &idx, 0, cell, rng, true) } else { pick_tile(&list, 0, cell, rng) }
+                };
+                let (chosen, candidates) = pick(cell, &mut rng);
+                assert_eq!(candidates.len(), 40);
+                assert_eq!((candidates[0].file, candidates[0].tile.index), ("a", 38));
+                assert_eq!((candidates[38].file, candidates[38].tile.index), ("a", 0));
+                assert_eq!((candidates[39].file, candidates[39].tile.index), ("b", 1));
+                let chosen = chosen.unwrap();
+                let want = if weight == 0 {
+                    ("a", 38)
+                } else {
+                    expected.step();
+                    ("b", 1)
+                };
+                assert_eq!((chosen.file, chosen.tile.index), want);
+                assert_eq!(rng, expected);
+                // A missing floor uses a sentinel even when a weighted (10,0,0)
+                // fallback exists. It must leave the following pick's seed intact.
+                let (missing, candidates) = pick(cell ^ 0x100, &mut rng);
+                assert!(missing.is_none() && candidates.is_empty());
+                assert_eq!(rng, expected);
+            }
+        }
+    }
+
+    // Classic tile animation is separate from the HD river model. Keep the
+    // ordinal and phase probes here until the update time unit is established.
+    fn frame_indices(candidates: &[Candidate<'_>]) -> Vec<u32> {
+        (0..candidates.len()).map(|i| {
+            let frame = candidates.iter().find(|c| c.tile.rarity == i as i32).unwrap_or(&candidates[0]);
+            frame.tile.index
+        }).collect()
+    }
+
+    fn advance_visible_frame(phase: u32, speed: u32, delta: f32, visible: bool, flags: &mut [u32]) -> u32 {
+        if !visible || flags.is_empty() {
+            return phase;
+        }
+        let step = if speed == 0 { 80 } else { speed };
+        let next = (phase + (delta * step as f32).trunc() as u32) % (flags.len() as u32 * 256);
+        flags[(phase >> 8) as usize] |= 8;
+        flags[(next >> 8) as usize] &= !8;
+        next
+    }
+
+    #[test]
+    fn animated_floor_ordinals_preserve_the_weighted_seed_and_visibility_phase() {
+        for (ordinals, expected) in [
+            ([2, 0, 1], [1u32, 2, 0]),
+            ([2, 1, 1], [0, 1, 0]), // missing 0, repeated 1
+            ([1, 0, 0], [1, 0, 0]), // first matching 0, missing 2
+        ] {
+            let tiles = ordinals.iter().enumerate().rev().map(|(i, &rarity)| {
+                Dt1Tile { material_flags: 0x100, ..tile(i as u32, rarity) }
+            }).collect::<Vec<_>>();
+            let list = vec![("floor".into(), Arc::new(tiles))];
+            let idx = Dt1Index::build(&list);
+            let mut rng = Rng::init(3101);
+            let mut control = rng.clone();
+            let (_, candidates) = pick_tile_indexed(&list, &idx, 0, 0x0180_0002, &mut rng, true);
+            control.step();
+            assert_eq!(frame_indices(&candidates), expected);
+            assert_eq!(rng, control);
+            assert_eq!(rng.step(), control.step());
+        }
+        let mut flags = [0x4001, 0x4009, 0x4009];
+        let mut phase = advance_visible_frame(0, 0, 3.0, true, &mut flags);
+        assert_eq!(phase, 240);
+        assert_eq!(flags, [0x4001, 0x4009, 0x4009]);
+        phase = advance_visible_frame(phase, 0, 8.0, false, &mut flags);
+        assert_eq!(phase, 240);
+        assert_eq!(flags, [0x4001, 0x4009, 0x4009]);
+        phase = advance_visible_frame(phase, 11, 1.5, true, &mut flags);
+        assert_eq!(phase, 256);
+        assert_eq!(flags, [0x4009, 0x4001, 0x4009]);
+        phase = advance_visible_frame(phase, 256, 5.0, true, &mut flags);
+        assert_eq!(phase, 0);
+        assert_eq!(flags, [0x4001, 0x4009, 0x4009]);
+    }
+
+    /// Inspect authored lava keys before any room border, substitution or animation
+    /// processing. The sorted key walk is a reproducible probe, not the room draw order.
+    #[test]
+    #[ignore = "requires installed game files"]
+    fn installed_animated_preset_tile_candidates_and_seed() {
+        use std::collections::BTreeSet;
+        let files = d2r_assets::gamefiles::require();
+        let mut src = d2r_assets::source::ExtractedFolder::new(files.mirror()).unwrap();
+        let tables = PickTables::load(&mut src).unwrap();
+        let lvlprest = src.read("data/global/excel/lvlprest.txt").unwrap();
+        let rows = ExcelTable::parse(lvlprest.bytes()).unwrap();
+        let presets = PresetFiles::from_lvlprest_txt(&String::from_utf8_lossy(lvlprest.bytes())).unwrap();
+        let map = crate::generation::automap::AutomapTables::load(&mut |path| {
+            src.read(path).map(|a| a.bytes().to_vec()).map_err(|e| e.to_string())
+        }).unwrap();
+        let mut hd_presets = 0;
+        let mut biomes = BTreeSet::new();
+        let mut reader = PickReader::default();
+        let mut seen = BTreeSet::new();
+        let mut traced = BTreeSet::new();
+        for row in &rows.rows {
+            if field(row, "Animate").trim() != "1" {
+                continue;
+            }
+            let def = field(row, "Def").trim().parse::<i64>().unwrap();
+            let level = match def {
+                836..=855 => 107,
+                856..=862 => 108,
+                1053..=1058 => 125,
+                _ => continue, // no established level type for other animated presets
+            };
+            let lt = tables.level_types[&level];
+            let list = tables.room_dt1_list(lt, def).unwrap().into_iter().map(|p| {
+                let tiles = reader.dt1(&mut src, &p).unwrap();
+                (p, tiles)
+            }).collect::<Vec<_>>();
+            let idx = reader.dt1_index(&list);
+            let mut keys = BTreeSet::new();
+            for (file, path) in tables.presets[&def].files.iter().enumerate() {
+                if path.is_empty() || path == "0" {
+                    continue;
+                }
+                let hd_path = presets.hd_preset(def, file as i64).unwrap();
+                let hd: Value = serde_json::from_slice(src.read(&hd_path).unwrap().bytes()).unwrap();
+                biomes.insert(hd["biomeFilename"].as_str().unwrap().to_owned());
+                assert!(hd["specialTiles"].as_object().unwrap().is_empty(), "{hd_path}");
+                assert!(hd["entities"].as_array().unwrap().iter().any(|e| {
+                    e["components"].as_array().is_some_and(|components| components.iter().any(|c| {
+                        c["type"] == "ModelDefinitionComponent"
+                            && c["filename"].as_str().is_some_and(|f| f.to_ascii_lowercase().contains("act4_lava_river_flow"))
+                    }))
+                }), "{hd_path} lacks the HD river model");
+                hd_presets += 1;
+                let d = reader.ds1(&mut src, &tiles_path(path)).unwrap();
+                for (i, layer) in d.layers.iter().enumerate() {
+                    if layer.kind == LayerKind::Tag || (layer.kind == LayerKind::Wall && layer.index % 2 == 1) {
+                        continue;
+                    }
+                    for (n, &cell) in layer.values.iter().enumerate() {
+                        let key = cell & 0x03F0_FF00;
+                        if cell & 2 != 0 {
+                            keys.insert((0, key));
+                        }
+                        if layer.kind == LayerKind::Wall && cell & 1 != 0 {
+                            keys.insert((d.layers[i + 1].values[n] as i32, key));
+                        }
+                        if cell & 0x0800_0000 != 0 {
+                            keys.insert((13, key));
+                        }
+                    }
+                }
+            }
+            assert!(!keys.is_empty(), "Def {def} has no authored tile keys");
+            let mut rng = Rng::init(3101);
+            let mut expected = rng.clone();
+            let mut animated = 0;
+            let mut misses = 0;
+            for &(o, key) in &keys {
+                let (chosen, refs) = pick_tile_indexed_raw(&list, &idx, o, key, &mut rng);
+                let (linear, candidates) = pick_tile(&list, o, key, &mut expected);
+                assert_eq!(chosen.map(|c| (c.file, c.tile.index)), linear.map(|c| (c.file, c.tile.index)));
+                assert_eq!(rng, expected, "Def {def}, orientation {o}, cell {key:#x}");
+                assert_eq!(refs.len(), candidates.len());
+                misses += usize::from(refs.is_empty());
+                if candidates.iter().any(|c| c.tile.material_flags & 0x100 != 0) {
+                    animated += 1;
+                    let sequence = ((key >> 8) & 255) as i32;
+                    assert_eq!((o, key >> 20), (0, 20));
+                    assert!(sequence < 8);
+                    assert!(map.candidates(lt as usize, 0, 20, sequence).is_none());
+                    assert_eq!(candidates.len(), 10);
+                    let indices = frame_indices(&candidates);
+                    for (ordinal, c) in candidates.iter().enumerate() {
+                        assert_eq!(c.file, "data/global/tiles/act4/lava/floor.dt1");
+                        assert_eq!(c.tile.material_flags, 0x100);
+                        assert_eq!(c.tile.rarity, ordinal as i32);
+                        assert_eq!(indices[ordinal], c.tile.index);
+                        assert_eq!(c.tile.flags, [0; 25]);
+                    }
+                    let frames = candidates.iter().map(|c| (c.file.to_owned(), c.tile.index, c.tile.rarity)).collect::<Vec<_>>();
+                    if traced.insert((o, key, frames.clone())) {
+                        eprintln!("Def {def}, orientation {o}, cell {key:#x}, candidate file/index/rarity {frames:?}");
+                    }
+                }
+            }
+            eprintln!("Def {def} type {lt}: {} keys, {misses} misses, {animated} material 0x100, {} draws, seed {}", keys.len(), rng.draws, rng.fmt());
+            assert_eq!((misses, animated), (0, 8), "Def {def}");
+            seen.insert(def);
+        }
+        assert_eq!(seen, (836..=862).chain(1053..=1058).collect::<BTreeSet<_>>());
+        assert_eq!(hd_presets, 62);
+        // All animation entries append after the regular floor picks. They
+        // share a library and cannot overwrite a mask without a matching rule.
+        for path in biomes {
+            let biome: Value = serde_json::from_slice(src.read(&path).unwrap().bytes()).unwrap();
+            let Some(name) = biome["tileMaskFilename"].as_str().filter(|s| !s.is_empty()) else { continue };
+            let masks: Value = serde_json::from_slice(src.read(name).unwrap().bytes()).unwrap();
+            for (file, rules) in masks["path_masks"].as_object().unwrap() {
+                if file.replace('\\', "/").eq_ignore_ascii_case("data/global/tiles/act4/lava/floor.dt1") {
+                    assert!(rules.as_array().unwrap().is_empty(), "{path} defines lava floor masks");
+                }
+            }
+        }
     }
 
     /// The draws of RoomCellBuild in the generated-room build (STATIC, D2R).

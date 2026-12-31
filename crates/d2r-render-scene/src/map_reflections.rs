@@ -508,7 +508,7 @@ impl MapReflections {
         let cb13 = ub(rp::CB13_BYTES, "893 PPR CB13 original collector");
         let hash = device.create_buffer(&wgpu::BufferDescriptor { label: Some("893 PPR projection hash u0/u3"), size: hash_bytes(programs.extent), usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
         let tex = |format, usage, label, class| {
-            crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some(label), size: wgpu::Extent3d { width: programs.extent[0], height: programs.extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] }, class)
+            crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some(label), size: wgpu::Extent3d { width: programs.extent[0], height: programs.extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, texture_binding_view_dimension: None, view_formats: &[] }, class)
         };
         let linear = tex(wgpu::TextureFormat::R32Float, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC, "893 t38 original linear depth", crate::rt_pool::Class::LinearDepth);
         let scene = tex(crate::formats::hdr_format(), wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING, "893 t43 pre-PPR HDR copy", crate::rt_pool::Class::HdrCopy);

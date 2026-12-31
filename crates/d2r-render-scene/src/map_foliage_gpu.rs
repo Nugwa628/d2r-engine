@@ -106,6 +106,7 @@ impl ZeroResources {
                     dimension: if dim == ZeroDim::D3 { wgpu::TextureDimension::D3 } else { wgpu::TextureDimension::D2 },
                     format,
                     usage,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 });
                 if !depth {

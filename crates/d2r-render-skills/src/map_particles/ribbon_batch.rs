@@ -16,7 +16,7 @@
 //!   point and corner it addressed in its own draw.
 //!
 //! `D2R_RIBBON_BATCH=0`: one draw per segment (the former path).
-use super::batch::{set_word, word_at, BatchScratch, VFX76};
+use super::batch::{set_word, word_at, VFX76};
 use super::enchant::{pack_soa, SOA, SOA_WORDS};
 use super::STREAM;
 use crate::{need, Result};
@@ -75,13 +75,12 @@ pub fn batchable(bank: &[u8], stream: &[u8], own: Option<&[u8]>) -> bool {
 }
 
 /// One ribbon batch of N segment draws (`members` = (bank, stream) of each, `own` = their four vertices) under the first
-/// member's bank (the members of a batch draw alike: equal banks), written to `out` (every buffer cleared first): bank,
-/// structure-of-arrays stream of the strip points, vertices of the strip quads, indices of the N segments in member order.
-pub fn build<O: AsRef<[u8]>>(members: &[(&[u8], &[u8])], own: &[O], out: &mut BatchScratch) -> Result<()> {
-    out.clear();
+/// member's bank (the members of a batch draw alike: equal banks): (bank, structure-of-arrays stream of the strip points,
+/// vertices of the strip quads, indices of the N segments in member order).
+pub fn build(members: &[(&[u8], &[u8])], own: &[Vec<u8>]) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> {
     let n = members.len();
     need(n >= 1 && n == own.len() && n <= crate::prepared::packaging::DRAW_LIMIT, "ribbon batch size 1..=DRAW_LIMIT")?;
-    need(own.iter().all(|v| v.as_ref().len() == QUAD) && members.iter().all(|m| m.1.len() == STREAM), "ribbon batch member layout")?;
+    need(own.iter().all(|v| v.len() == QUAD) && members.iter().all(|m| m.1.len() == STREAM), "ribbon batch member layout")?;
     let ends: Vec<[Point; 2]> = members.iter().map(|m| points(m.1)).collect();
     // Open runs by the older point at their back and the newer point at their front (a duplicate point keeps the latest run).
     let mut runs: Vec<Option<VecDeque<usize>>> = Vec::new();
@@ -115,8 +114,7 @@ pub fn build<O: AsRef<[u8]>>(members: &[(&[u8], &[u8])], own: &[O], out: &mut Ba
         }
     }
     let (mut slot, mut quads, mut strip): (Vec<usize>, usize, Vec<&Point>) = (vec![0; n], 0, Vec::new());
-    let BatchScratch { bank, soa, vertices, indices } = out;
-    vertices.reserve(QUAD * (n + runs.len()));
+    let mut vertices = Vec::with_capacity(QUAD * (n + runs.len()));
     for (r, run) in runs.iter().flatten().enumerate() {
         if r > 0 {
             vertices.extend_from_slice(&[0u8; QUAD]);
@@ -125,24 +123,24 @@ pub fn build<O: AsRef<[u8]>>(members: &[(&[u8], &[u8])], own: &[O], out: &mut Ba
         strip.push(&ends[run[0]][0]);
         for &i in run {
             slot[i] = quads;
-            vertices.extend_from_slice(own[i].as_ref());
+            vertices.extend_from_slice(&own[i]);
             strip.push(&ends[i][1]);
             quads += 1;
         }
     }
     let count = strip.len();
-    soa.extend_from_slice(&pack_soa(&strip.iter().map(|p| &p[..]).collect::<Vec<_>>()));
-    bank.extend_from_slice(members[0].0);
-    set_word(bank, 31, count as u32);
-    set_word(bank, 32, count as u32);
+    let soa = pack_soa(&strip.iter().map(|p| &p[..]).collect::<Vec<_>>());
+    let mut bank = members[0].0.to_vec();
+    set_word(&mut bank, 31, count as u32);
+    set_word(&mut bank, 32, count as u32);
     for (index, place) in SOA_WORDS {
-        set_word(bank, index, place * count as u32);
+        set_word(&mut bank, index, place * count as u32);
     }
-    indices.reserve(TRIANGLES.len() * 4 * n);
+    let mut indices = Vec::with_capacity(TRIANGLES.len() * 4 * n);
     for &s in &slot {
         indices.extend(TRIANGLES.iter().flat_map(|t| (4 * s as u32 + t).to_le_bytes()));
     }
-    Ok(())
+    Ok((bank, soa, vertices, indices))
 }
 
 #[cfg(test)]
@@ -181,17 +179,11 @@ mod tests {
         let fr = ParticleFrame { sample: [0; 308], side: [(NODES, n.into())].into_iter().collect() };
         (bank, stream, node_vb(&fr).unwrap())
     }
-    /// `build` into a fresh scratch as (bank, stream, vertices, indices).
-    fn build_tuple(members: &[(&[u8], &[u8])], own: &[Vec<u8>]) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> {
-        let mut out = BatchScratch::default();
-        build(members, own, &mut out)?;
-        Ok((out.bank, out.soa, out.vertices, out.indices))
-    }
     fn batch(segs: &[(u8, u8)]) -> (Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>, (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)) {
         let draws: Vec<_> = segs.iter().map(|&(a, b)| draw(a, b)).collect();
         let members: Vec<(&[u8], &[u8])> = draws.iter().map(|d| (&d.0[..], &d.1[..])).collect();
         let own: Vec<Vec<u8>> = draws.iter().map(|d| d.2.clone()).collect();
-        let built = build_tuple(&members, &own).unwrap();
+        let built = build(&members, &own).unwrap();
         (draws, built)
     }
     fn u32s(b: &[u8]) -> Vec<u32> {
@@ -297,7 +289,7 @@ mod tests {
         export_nodes(&n, &mut a.0, &mut stream).unwrap();
         a.1 = stream;
         let members: Vec<(&[u8], &[u8])> = vec![(&a.0[..], &a.1[..]), (&b.0[..], &b.1[..])];
-        let built = build_tuple(&members, &[a.2.clone(), b.2.clone()]).unwrap();
+        let built = build(&members, &[a.2.clone(), b.2.clone()]).unwrap();
         assert_eq!(built.2.len(), 3 * QUAD, "two segments and a gap quad");
         assert_parity(&[a, b], &built);
     }
@@ -311,8 +303,8 @@ mod tests {
         assert_parity(&draws, &built);
         let many: Vec<(&[u8], &[u8])> = vec![(&draws[0].0[..], &draws[0].1[..]); crate::prepared::packaging::DRAW_LIMIT + 1];
         let own = vec![draws[0].2.clone(); crate::prepared::packaging::DRAW_LIMIT + 1];
-        assert!(build_tuple(&many, &own).is_err());
-        assert!(build_tuple(&[], &[]).is_err());
+        assert!(build(&many, &own).is_err());
+        assert!(build(&[], &[]).is_err());
     }
 
     #[test]
@@ -340,16 +332,11 @@ mod tests {
 
     #[test]
     fn draws_of_another_state_or_kind_are_not_merged() {
-        use super::super::batch::{classify, same_bank, Kind};
-        use super::super::weighted::ParticlePass::{Additive, Opaque};
+        use super::super::batch::{build_kind, classify, same_bank, Kind};
         let (vb, ib) = (vec![0u8; QUAD], vec![0u8; 24]);
         let (bank, stream, own) = draw(5, 4);
-        let kind = |pass, lit, on, own: Option<&[u8]>| classify(pass, false, lit, on, &bank, &stream, own, &vb, &ib);
-        assert_eq!(kind(Additive, false, true, Some(&own)), Some(Kind::Ribbon));
-        assert_eq!(kind(Additive, false, true, None), None, "a ribbon bank without its own vertices draws alone");
-        assert_eq!(kind(Opaque, false, true, Some(&own)), None, "opaque pass");
-        assert_eq!(kind(Additive, true, true, Some(&own)), None, "lit");
-        assert_eq!(kind(Additive, false, false, Some(&own)), None, "batching off");
+        assert_eq!(classify(&bank, &stream, Some(&own), &vb, &ib), Some(Kind::Ribbon));
+        assert_eq!(classify(&bank, &stream, None, &vb, &ib), None, "a ribbon bank without its own vertices draws alone");
         assert!(same_bank(Kind::Ribbon, &bank, &draw(9, 8).0));
         let mut material = bank.clone();
         material[1300] ^= 1;
@@ -361,7 +348,8 @@ mod tests {
         set_word(&mut word, 16, 1);
         assert!(!same_bank(Kind::Ribbon, &bank, &word), "another material word");
         let one: [(&[u8], &[u8]); 1] = [(&bank[..], &stream[..])];
-        assert!(build_tuple(&one, &[own.clone()]).is_ok(), "a ribbon batch reads no shared quad");
+        assert!(build_kind(Kind::Ribbon, &one, &[own.clone()], None, &[0.; 16]).is_ok(), "a ribbon batch reads no shared quad");
+        assert!(build_kind(Kind::Quad, &one, &[], None, &[0.; 16]).is_err(), "a quad batch needs its shared quad");
         assert!(Kind::Quad < Kind::Ribbon, "kinds key separate batches");
     }
 

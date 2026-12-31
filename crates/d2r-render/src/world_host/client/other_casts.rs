@@ -525,7 +525,7 @@ impl OtherCasts {
                 None => local_on() && ds::local() == Some(id),
             };
             if current {
-                crate::map_particles::cast::bind_druid(id, skill);
+                crate::map_particles::cast::bind_druid_in_scene(streamer, id, skill);
             } else {
                 let _ = crate::map_particles::cast::end_druid(streamer, id, skill);
             }

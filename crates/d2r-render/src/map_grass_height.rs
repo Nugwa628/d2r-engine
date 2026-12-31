@@ -218,6 +218,7 @@ impl HeightPass {
             dimension: wgpu::TextureDimension::D2,
             format: FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let target = texture.create_view(&wgpu::TextureViewDescriptor { label: Some("grass height depth target"), ..Default::default() });
@@ -760,7 +761,7 @@ pub(crate) mod ab_tests {
         hp.record(&mut e, &square, &draws);
         let extent = wgpu::Extent3d { width: EXTENT, height: EXTENT, depth_or_array_layers: 1 };
         e.copy_texture_to_buffer(wgpu::TexelCopyTextureInfo { texture: hp.texture(), mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::DepthOnly }, wgpu::TexelCopyBufferInfo { buffer: &rb, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(EXTENT) } }, extent);
-        let sub = queue.submit([e.finish()]);
+        let sub = queue.submit([e.finish()]).expect("GPU test submission failed");
         rb.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
         device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: Some(std::time::Duration::from_secs(600)) }).unwrap();
         let gpu: Vec<u16> = bytemuck::cast_slice(&rb.slice(..).get_mapped_range().unwrap()).to_vec();
@@ -817,7 +818,7 @@ pub(crate) mod ab_tests {
             w.record(pipe, &mut e);
             e.copy_buffer_to_buffer(&w.counter, 0, &rc, 0, 32);
             e.copy_buffer_to_buffer(&w.records, 0, &rr, 0, plan.record_bytes);
-            let sub = queue.submit([e.finish()]);
+            let sub = queue.submit([e.finish()]).expect("GPU test submission failed");
             let (tx, rx) = std::sync::mpsc::channel();
             for buf in [&rc, &rr] {
                 let tx = tx.clone();
@@ -839,7 +840,7 @@ pub(crate) mod ab_tests {
         for t in hinputs.textures.iter_mut().filter(|t| t.slot == 41) {
             t.texels = Arc::from(Vec::<u8>::new());
         }
-        let cpu_tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("b1 cpu raster D16"), size: extent, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: FORMAT, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+        let cpu_tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("b1 cpu raster D16"), size: extent, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: FORMAT, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] });
         queue.write_texture(wgpu::TexelCopyTextureInfo { texture: &cpu_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::DepthOnly }, bytemuck::cast_slice(&cpu16), wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(EXTENT) }, extent);
         let cpu_view = cpu_tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() });
         let rb_ = read(&pl::PlacementPipeline::with_height(&device, &shader, &s3, cpu_view).unwrap(), &hinputs, None);
@@ -847,7 +848,7 @@ pub(crate) mod ab_tests {
         // D: the packet's own t41 (R32Float, its size) with the point s3: A vs D = the sampler alone,
         // D vs B = the height source alone (reference raster at its size vs D16 2048^2).
         let pk_extent = wgpu::Extent3d { width: t41.width, height: t41.height, depth_or_array_layers: 1 };
-        let pk_tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("b1 packet t41 R32F"), size: pk_extent, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::R32Float, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+        let pk_tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("b1 packet t41 R32F"), size: pk_extent, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::R32Float, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] });
         // The packet form is RGBA32F or R32F; the CS reads t41.r only.
         let r32: Vec<u8> = t41.texels.chunks_exact(stride).flat_map(|t| t[..4].to_vec()).collect();
         queue.write_texture(wgpu::TexelCopyTextureInfo { texture: &pk_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All }, &r32, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(t41.width * 4), rows_per_image: Some(t41.height) }, pk_extent);
@@ -876,12 +877,12 @@ pub(crate) mod ab_tests {
             hp.record(&mut e, &square, &draws);
             wc.record(&pc, &mut e);
             probe.record(&hp, &mut e);
-            queue.submit([e.finish()]);
+            queue.submit([e.finish()]).expect("GPU test submission failed");
             let mut last = None;
             for _ in 0..8 {
                 let mut e = device.create_command_encoder(&Default::default());
                 probe.record(&hp, &mut e);
-                queue.submit([e.finish()]);
+                queue.submit([e.finish()]).expect("GPU test submission failed");
                 device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(600)) }).unwrap();
                 if let Some(l) = probe.last() {
                     last = Some(l);

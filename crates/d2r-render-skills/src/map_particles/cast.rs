@@ -1432,6 +1432,8 @@ pub fn cast_workers(items: usize) -> usize {
 /// another). A worker starts job `i` only while `i` < the next job to write + the worker count, so at
 /// most about two packs per worker wait in memory.
 type Job = (crate::prepared::packaging::EffectSpec, crate::prepared::packaging::PackOptions);
+mod bundle_names;
+
 /// Each job packs inside a `JobScope` on its thread; `done` also gets that
 /// record (what the job read and named) and the outputs, after the job's pack is written.
 fn pack_jobs(packed: bool, s: &crate::prepared::packaging::Session<'_, '_>, jobs: &[Job], out: &mut d2r_assets::prepared::Outputs, mut done: impl FnMut(usize, d2r_assets::Result<usize>, &d2r_assets::prepared::JobReads, &mut d2r_assets::prepared::Outputs)) -> d2r_assets::Result<()> {
@@ -1587,7 +1589,9 @@ impl d2r_assets::prepared::Preparer for CastSorc {
             .then(super::castapi::revealed_missiles::fire_params);
         #[cfg(not(feature = "map-viewer"))]
         let revealed = None;
-        let shape = shape + &cast_plan_params(&self.0, crate::classfx::on(), revealed);
+        // Whole-catalogue hits would retain refused programs that shared a filename.
+        // Leave the per-effect environment unchanged for reuse of unaffected packs.
+        let shape = shape + " unique-bundle-names-v1" + &cast_plan_params(&self.0, crate::classfx::on(), revealed);
         let shape = if d2r_assets::gamefiles::active().is_some_and(|game| game.has_overlays()) {
             format!("{shape} entity-programs-v1{OVERLAY_ATLAS_SA_PARAMS}")
         } else {
@@ -1754,6 +1758,7 @@ impl d2r_assets::prepared::Preparer for CastSorc {
             rows.push(json!({"skill": p.skill, "caster": c.overlay, "key": spec.key, "source": spec.source}));
             jobs.push((spec, opt));
         }
+        bundle_names::assign(&mut jobs, &mut rows);
         // The bundles an unfinished conversion of this entry wrote are taken, the
         // rest checked against prior published entries (`Reuse`, D2R_CAST_REUSE=0 off), then packed;
         // the report rows stay in job order.
@@ -2211,13 +2216,14 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
                 }
                 for (_, p) in top.bindings() {
                     if !p.program.is_empty() && !refused(&p.program) && seen.insert(p.program.clone()) {
-                        let key = prepared_program_key(report, &p.program).map(str::to_string)
-                            .or_else(|| keys.get(&p.program).cloned()).unwrap_or_else(|| p.bundle_key());
+                        let Some(key) = bundle_names::resolve(report, &p.program, || {
+                            keys.get(&p.program).cloned().unwrap_or_else(|| p.bundle_key())
+                        }) else { continue };
                         jobs.push((p.program.clone(), entry.dir.join("bundles").join(format!("fx-{key}")), entry.dir.clone()));
                     }
                 }
                 if let Some(c) = top.caster.as_ref().filter(|c| !refused(&c.program) && seen.insert(c.program.clone())) {
-                    let key = report.iter().find(|r| r["source"] == c.program.as_str()).and_then(|r| r["key"].as_str()).map(str::to_string).unwrap_or_else(|| c.bundle_key());
+                    let Some(key) = bundle_names::resolve(report, &c.program, || c.bundle_key()) else { continue };
                     jobs.push((c.program.clone(), entry.dir.join("bundles").join(format!("fx-{key}")), entry.dir.clone()));
                 }
             }
@@ -2262,7 +2268,12 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
             let potion = top.skill == crate::classfx::throw::ID && top.subs.iter().any(|sp| std::ptr::eq(&sp.plan, source));
             let what = if potion { "potion program" } else { "wall-hit explosion" };
             let wall = potion || top.subs.iter().any(|sp| sp.role == SubRole::WallHit && std::ptr::eq(&sp.plan, source));
-            if let Some(why) = report.iter().find(|r| r["source"] == p.program.as_str()).and_then(|r| r["refused"].as_str()) {
+            let key = bundle_names::resolve(report, &p.program, || {
+                keys.get(&p.program).cloned().unwrap_or_else(|| p.bundle_key())
+            });
+            let Some(key) = key else {
+                let why = report.iter().find(|r| r["source"] == p.program.as_str())
+                    .and_then(|r| r["refused"].as_str()).unwrap_or("no matching prepared bundle");
                 if wall {
                     println!("906 cast {} {what} WITHHELD ({})", top.skill_name, format!("{}: {why}", p.missile));
                     dropped.push(p.missile.clone());
@@ -2270,9 +2281,7 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
                 }
                 *plan = Err(format!("{}: {why}", p.missile));
                 break;
-            }
-            let key = prepared_program_key(report, &p.program).map(str::to_string)
-                .or_else(|| keys.get(&p.program).cloned()).unwrap_or_else(|| p.bundle_key());
+            };
             let bundle = entry.dir.join("bundles").join(format!("fx-{key}"));
             let (e, bound) = match super::take_ahead(ahead, &p.program, &bundle, &entry.dir) {
                 Ok(e) => e,
@@ -2331,7 +2340,8 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
             if let Some(why) = report.iter().find(|r| r["source"] == c.program.as_str()).and_then(|r| r["refused"].as_str()) {
                 return Err(why.to_string());
             }
-            let key = report.iter().find(|r| r["source"] == c.program.as_str()).and_then(|r| r["key"].as_str()).map(str::to_string).unwrap_or_else(|| c.bundle_key());
+            let key = bundle_names::resolve(report, &c.program, || c.bundle_key())
+                .ok_or_else(|| format!("no prepared bundle for {}", c.program))?;
             let bundle = entry.dir.join("bundles").join(format!("fx-{key}"));
             let (e, bound) = super::take_ahead(ahead, &c.program, &bundle, &entry.dir).map_err(|e| format!("bundle load: {e}"))?;
             // sorccold HOOK; start: a bind made ahead holds only while the withhold left the effect as loaded.
@@ -3019,6 +3029,13 @@ impl CastFx {
     /// missile plan only, from the caster root of that tick; the ticker started at the press).
     // `caster` = the local avatar (`Caster::avatar`) or another player's unit.
     pub fn start_part(repo: &Path, catalogue: &Catalogue, caster: &Caster, c: &PendingCast, part: &mut crate::runcast::Part) -> Result<Vec<Self>> {
+        Self::start_part_inner(repo, catalogue, caster, c, part, &mut false)
+    }
+
+    fn start_part_inner(
+        repo: &Path, catalogue: &Catalogue, caster: &Caster, c: &PendingCast,
+        part: &mut crate::runcast::Part, armageddon_pending: &mut bool,
+    ) -> Result<Vec<Self>> {
         // The press of a Chain Lightning cast remembers the connected targets
         // published now; the cast's ticker keeps those the server kills during the cast as drawn candidates.
         if retail(c.skill) && c.skill == super::castapi::chainlightning::SKILL_CHAIN && !part.release() {
@@ -3034,7 +3051,7 @@ impl CastFx {
         let start = crate::runcast::ticker_now(part, crate::runcast::units_at_release(c.skill)
             || crate::classfx::action_projectile_ticker(c.skill));
         if start || !part.release() {
-            start_ticker(caster, c, part, start);
+            start_ticker(caster, c, part, start, armageddon_pending);
         }
         Ok(out)
     }
@@ -3075,7 +3092,7 @@ impl CastFx {
                     release_s: release_schedule(c, cast.release.time),
                 };
                 // The unit count is known at the release only; 1 keeps the overlay out of the missile-0 finish line.
-                return caster_fx(state, &plan, c, caster.other, caster.clip_duration(&cast.clip)?, &cast.clip, 1);
+                return caster_fx(state, &plan, c, caster.other, cast.clip_s, &cast.clip, 1);
             }
             cast.release.time = crate::runcast::delay(release_schedule(c, cast.release.time), part); // Release - time since the press (All: the same bits)
             // Another player's cast charges nothing locally.
@@ -4112,7 +4129,7 @@ impl CastFx {
             out.extend(Self::skill_layers(state, c, plan, cast, u, i, count, caster.other, None)?);
         }
         if overlay {
-            out.extend(caster_fx(state, plan, c, caster.other, caster.clip_duration(&cast.clip)?, &cast.clip, count)?);
+            out.extend(caster_fx(state, plan, c, caster.other, cast.clip_s, &cast.clip, count)?);
         }
         Ok(out)
     }
@@ -4257,6 +4274,8 @@ impl CastFx {
     pub(crate) fn tick_cull_eligible(&self) -> bool {
         if !self.is_persistent()
             || self.late.is_some()
+            || self.held_since.is_some() && self.report.live_ticks == 0
+            || self.catch_up
             || self.report.finished
             || self.report.ended_by_cast
             || self.unit_flight.is_some()
@@ -4729,7 +4748,9 @@ impl CastFx {
     /// is shown: (program key, bound effect, instance, draw world = translate(anchor)). None
     /// before the first step and once finished or hidden (the light goes with the missile).
     pub fn light_input(&self) -> Option<(&str, &NativeEffect, &EffectInstance, M4)> {
-        (self.light && !self.report.finished && self.report.live_ticks > 0 && !self.turn_hidden() && !late_bind::undrawable(&self.key))
+        (self.light && !self.report.finished && self.report.live_ticks > 0 && !self.turn_hidden()
+            && (!self.frames.is_empty() || self.effect.has_light_renderers())
+            && !late_bind::undrawable(&self.key))
             .then(|| (self.key.as_str(), &*self.effect, &self.inst, translate(self.light_anchor())))
     }
 
@@ -5549,7 +5570,11 @@ fn attach_stamped_part(
     mut part: crate::runcast::Part, now: f64, action_stamp: Option<u64>,
 ) {
     let name = caster.name.clone();
-    match CastFx::start_part(repo, &s.catalogue, caster, c, &mut part) {
+    #[cfg(feature = "map-viewer")]
+    let pending = &mut s.armageddon_pending;
+    #[cfg(not(feature = "map-viewer"))]
+    let pending = &mut false;
+    match CastFx::start_part_inner(repo, &s.catalogue, caster, c, &mut part, pending) {
         Ok(mut all) => {
             for f in all.iter_mut() {
                 f.other = caster.other;
@@ -5805,6 +5830,17 @@ fn druid_state_refresh(skill: u32) -> bool {
 /// Bind an already active state at the drawn root. There is no action clip
 /// or future release marker to replay, including on entry halfway through.
 pub fn bind_druid(player: u32, skill: u32) {
+    bind_druid_state(player, skill, &mut false);
+}
+
+/// Scene owners can request CPU preparation for a newly confirmed state.
+/// The state alone never authorizes emitting a rock.
+#[cfg(feature = "map-viewer")]
+pub fn bind_druid_in_scene(streamer: &mut ParticleStreamer, player: u32, skill: u32) {
+    bind_druid_state(player, skill, &mut streamer.armageddon_pending);
+}
+
+fn bind_druid_state(player: u32, skill: u32, _pending: &mut bool) {
     use super::castapi::druid_state as ds;
     if !ds::state_skill(skill) || !ds::held(player, skill) {
         return;
@@ -5821,6 +5857,11 @@ pub fn bind_druid(player: u32, skill: u32) {
     let pending = PendingCast { avatar, skill, origin, target: origin, release_delay_s: 0.0 };
     let cast = druid_context(origin);
     let Some(ticker) = k.ticker(&plan, &cast) else { return };
+    #[cfg(feature = "map-viewer")]
+    if skill == super::castapi::druid::ARMAGEDDON && ds::no_pending_rock(player) {
+        let bound = guard.as_ref().and_then(|state| state.effects.get(&plan.program));
+        *_pending |= super::standard_body::rock_ahead::bound(&plan.program, bound.map(Arc::as_ref));
+    }
     ds::trace_active(player, skill, "start", format_args!("root={origin:?}"));
     list.push(Ticking {
         skill, pending, name: plan.skill_name.clone(), avatar, other: Some(player),
@@ -5845,7 +5886,7 @@ pub fn reset_druid() {
     ds::reset();
 }
 
-fn start_ticker(caster: &Caster, c: &PendingCast, part: &crate::runcast::Part, start: bool) {
+fn start_ticker(caster: &Caster, c: &PendingCast, part: &crate::runcast::Part, start: bool, _pending: &mut bool) {
     use super::castapi::druid_state as ds;
     // Keep cast poses and overlays. A press or a replay (including a refused
     // recast) must neither start nor reset the confirmed emitter.
@@ -5853,6 +5894,8 @@ fn start_ticker(caster: &Caster, c: &PendingCast, part: &crate::runcast::Part, s
         return;
     }
     let Some(k) = super::castapi::lookup_skill(c.skill) else { return };
+    #[cfg(feature = "map-viewer")]
+    let mut preload = false;
     let made = (|| -> std::result::Result<Option<Ticking>, String> {
         if !start {
             return Ok(None);
@@ -5862,6 +5905,14 @@ fn start_ticker(caster: &Caster, c: &PendingCast, part: &crate::runcast::Part, s
         let Some(Ok(plan)) = state.plans.get(&c.skill).cloned() else { return Ok(None) };
         let mut cast = cast_context(state, caster, c, &plan).map_err(|e| e.to_string())?;
         cast.release.time = ticker_release(c, cast.release.time, part);
+        #[cfg(feature = "map-viewer")]
+        if c.skill == super::castapi::druid::ARMAGEDDON && !k.turned_off() && k.withheld().is_none()
+            && super::standard_body::rock_ahead::local_lead(caster.other, ds::local(), cast.release.time)
+        {
+            preload = super::standard_body::rock_ahead::bound(
+                &plan.program, state.effects.get(&plan.program).map(Arc::as_ref),
+            );
+        }
         Ok(k.ticker(&plan, &cast).map(|ticker| Ticking { skill: c.skill, pending: c.clone(), name: plan.skill_name.clone(), avatar: c.avatar, other: caster.other, caster_pos: cast.origin, plan, cast, ticker, start: None, done: 0, units: 0, caster_active: false, held_since: None, clipped: false }))
     })();
     let Ok(mut list) = TICKERS.lock() else { return };
@@ -5903,6 +5954,9 @@ fn start_ticker(caster: &Caster, c: &PendingCast, part: &crate::runcast::Part, s
         Ok(Some(t)) => {
             println!("906 cast {} ticker started (castapi CastTicker, 25 Hz game frames on the cast clock){}", t.name, if part.release() { format!(" at the run + cast release tick from the caster root {:?}, release time {:.4} s", t.cast.origin, t.cast.release.time) } else { String::new() });
             list.push(t);
+            // Publish only after this ticker was actually admitted.
+            #[cfg(feature = "map-viewer")]
+            { *_pending |= preload; }
         }
         Ok(None) => {}
         Err(e) => println!("906 cast skill {} ticker WITHHELD ({e})", c.skill),
@@ -7196,7 +7250,7 @@ mod tests {
     }
 
     #[test]
-    fn light_only_direct_cast_emits_light_input_without_mesh_records() {
+    fn empty_direct_cast_does_not_invent_a_light_without_a_renderer() {
         use d2r_particles::pvm::{EffectProgram, asset::{Model, Object}, bind::LayerProgram};
 
         let mut program = EffectProgram::from_layers_and_model(
@@ -7254,7 +7308,7 @@ mod tests {
         fx.step_at(&id, 10.0).unwrap();
         assert!(fx.frames.is_empty());
         assert!(fx.report.live_ticks > 0 && !fx.report.finished);
-        assert!(fx.light_input().is_some(), "light-only cast must expose light_input once ticked");
+        assert!(fx.light_input().is_none(), "requesting lights cannot add a missing light renderer");
         let parts = fx.draw(&cat).expect("zero-record catalogue entry draws cleanly");
         assert_eq!(parts.len(), 1);
         assert!(parts[0].1.is_empty());
@@ -7320,10 +7374,10 @@ mod tests {
                 renderers: vec![Renderer {
                     class: 0,
                     inputs: vec![
-                        RendererInput { semantic: 0, storage: 0, name: String::new(), additional_field_type: None },
-                        RendererInput { semantic: 100, storage: 1, name: "Light.Color".into(), additional_field_type: None },
-                        RendererInput { semantic: 101, storage: 2, name: "Light.Power".into(), additional_field_type: None },
-                        RendererInput { semantic: 102, storage: 3, name: "LightAttenuation.Range".into(), additional_field_type: None },
+                        RendererInput { semantic: 0, storage: 0, additional_field_type: None, name: String::new() },
+                        RendererInput { semantic: 100, storage: 1, additional_field_type: None, name: "Light.Color".into() },
+                        RendererInput { semantic: 101, storage: 2, additional_field_type: None, name: "Light.Power".into() },
+                        RendererInput { semantic: 102, storage: 3, additional_field_type: None, name: "LightAttenuation.Range".into() },
                     ],
                     model: None,
                 }],
@@ -7435,7 +7489,10 @@ mod tests {
         };
 
         let mut fx = make_fx(true);
+        assert!(fx.light_input().is_none(), "no light before the first simulation tick");
         fx.step_at(&id, 10.0).unwrap();
+        assert!(fx.frames.is_empty());
+        assert!(fx.light_input().is_some(), "a light renderer works without mesh records");
         fx.inst.pools[0].particles[0].life_ratio = 0.0;
         fx.inst.pools[0].ext[0] = Rv::scalar(1.0 / 0.5);
         step_to(&mut fx, 10.0, 0.25);
@@ -7641,6 +7698,28 @@ mod tests {
         assert_eq!(t.done, 0);
     }
 
+    #[cfg(feature = "map-viewer")]
+    #[test]
+    #[ignore = "installed Armageddon direct binding and actor assets"]
+    fn installed_armageddon_prebound_standard_body_controls_ahead() {
+        use super::super::castapi::{CastSkill, druid::{ARMAGEDDON, ARMAGEDDON_SKILL}};
+        use super::super::standard_body::{routed, rock_ahead};
+        let game = d2r_assets::gamefiles::require();
+        let read = |path: &str| game.read(path).map_err(|error| error.to_string());
+        let plan = ARMAGEDDON_SKILL.plan(&read).unwrap();
+        let program = plan.program.clone();
+        let mut catalogue = Catalogue { effects: BTreeMap::new() };
+        let state = build_phased_direct(
+            &mut catalogue, game.mirror(), game.mirror(), BTreeMap::from([(ARMAGEDDON, Ok(plan))]),
+            None, None, &read, false, None, false, std::time::Instant::now(), Vec::new(),
+        ).unwrap();
+        let bound = state.effects.get(&program).map(Arc::as_ref);
+        assert!(bound.is_some());
+        assert_eq!(rock_ahead::bound(&program, bound), routed(&program));
+        assert!(!rock_ahead::bound(&program, None));
+        assert!(!rock_ahead::bound("unrelated", bound));
+    }
+
     #[test]
     fn confirmed_hurricane_ticker_wakes_empty_streamer_and_ends_cleanly() {
         use super::super::castapi::chargedbolt::{cell_centre_world, world_cell};
@@ -7718,7 +7797,12 @@ mod tests {
         }]);
         set_other_roots([(player, origin, identity)]);
         assert!(!druid_ticker_pending());
+        #[cfg(feature = "map-viewer")]
+        bind_druid_in_scene(&mut streamer, player, HURRICANE);
+        #[cfg(not(feature = "map-viewer"))]
         bind_druid(player, HURRICANE);
+        #[cfg(feature = "map-viewer")]
+        assert!(!streamer.armageddon_pending);
         assert!(druid_ticker_pending());
         assert!(streamer.casts.is_empty(), "Hurricane starts with no caster overlay");
 

@@ -292,8 +292,9 @@ pub fn prewarm_command_memory(device: &wgpu::Device, queue: &wgpu::Queue, encode
     });
     let buffers: Vec<wgpu::CommandBuffer> = list.into_iter().map(|e| e.finish()).collect();
     let recorded_ms = t0.elapsed().as_secs_f64() * 1e3;
-    let index = queue.submit(buffers);
-    let waited = device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(std::time::Duration::from_secs(20)) }).is_ok();
+    let waited = queue.submit(buffers).is_some_and(|index| {
+        device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(std::time::Duration::from_secs(20)) }).is_ok()
+    });
     serde_json::json!({"encoders": encoders, "copies_per_encoder": copies, "recorded_ms": recorded_ms, "total_ms": t0.elapsed().as_secs_f64() * 1e3, "completed": waited})
 }
 

@@ -12,10 +12,10 @@
 //!   player lights (Act I: player_key_light power 30 + player_fill_light power 4), built by
 //!   the already ported `light_sets` and `cb1_set_rows`.
 //!
-//! WITHHELD (UNRESOLVED, not tuned): the source shadow enable CB2[20].y = 1. With set 1 the
-//! player key has shadow-select 1, and the original programs then multiply that light by the
-//! screen-space attenuation t44, a pass the viewer does not produce. CB2[20].y stays 0
-//! (as before), with one console line.
+//! The directional shadow selector and screen-space attenuation use separate inputs.
+//! The selector is a raw word in the power row. In the inspected player shaders
+//! the following row's w multiplies CB2[20].y for the directional attenuation test.
+//! The generated donor starts with y = 0. Preserve it. No t44 pass is produced.
 //!
 //! `D2R_PLAYER_LIGHT_BANK=0` keeps the previous bank (set-0 key, unit light on, adjustment
 //! off): a labelled before/after diagnostic.
@@ -62,7 +62,7 @@ pub fn adjustment_rows(brightness: f32, points: [f32; 4], row19_z: f32) -> Resul
 }
 
 /// Writes the player rows into a whole bank: PS CB1 = `cb1_rows`, PS CB2[18..19] =
-/// `adjustment`, CB2[20].x = mask 5 (CB2[20].y untouched: withheld, see the module docs).
+/// `adjustment`, CB2[20].x = mask 5 (CB2[20].y preserved).
 pub fn patch_player(bank: &mut [u8], cb1_rows: &[u8; 160], adjustment: [f32; 8]) -> Result<()> {
     need(bank.len() == crate::map_terrain::BANK_BYTES, "whole28 bank")?;
     bank[CB1_AT..CB1_AT + 160].copy_from_slice(cb1_rows);
@@ -78,6 +78,8 @@ pub fn patch_player(bank: &mut [u8], cb1_rows: &[u8; 160], adjustment: [f32; 8])
 /// [`patch_player`] with the current set-1 rows and character adjustment of `env`.
 pub fn player_bank(env: &MapEnvironment, source: &[u8], frame: &AuthoredFrame) -> Result<Vec<u8>> {
     if !enabled() {
+        static DISABLED: std::sync::Once = std::sync::Once::new();
+        DISABLED.call_once(|| println!("906 player light (face): D2R_PLAYER_LIGHT_BANK=0 diagnostic: using the Standard unit bank"));
         return env.bank_unit(source, frame, crate::map_standard::STANDARD_UNIT_LIGHT);
     }
     let mut b = env.bank_unit(source, frame, false)?;
@@ -109,24 +111,35 @@ pub fn player_guards(bank: &[u8]) -> Result<()> {
     need(word(CB2_AT + 19 * 16 + 12) == 1, "player character adjustment enabled")
 }
 
-/// One console line the first time the player bank is used (what is applied, what is withheld).
+/// Only a staged player bank consumes the actor's first report. The same stage
+/// path accepts Standard unit banks, including the default front-end heroes.
 pub fn report_once(done: &mut bool, bank: &[u8]) {
-    if *done {
-        return;
+    if !*done && let Some(line) = player_report(bank) {
+        println!("{line}");
+        *done = true;
     }
-    *done = true;
+}
+
+fn player_report(bank: &[u8]) -> Option<String> {
     if !is_player_bank(bank) {
-        println!("906 player light (face): D2R_PLAYER_LIGHT_BANK=0 diagnostic: set-0 key, unit light on, character adjustment off");
-        return;
+        return None;
     }
-    let f = |at: usize| f32::from_le_bytes(bank[at..at + 4].try_into().unwrap());
-    let curve: Vec<f32> = (0..4).map(|i| f(CB2_AT + 18 * 16 + i * 4)).collect();
-    let count = u32::from_le_bytes(bank[CB1_AT..CB1_AT + 4].try_into().unwrap());
-    let powers: Vec<f32> = (0..count as usize).map(|i| f(CB1_AT + 16 + i * 48 + 16 + 8)).collect();
-    println!(
-        "906 player light (face): mask 5 (no unit light on the player), CB1 set 1 ({count} lights, powers {powers:?}), character curve {curve:?}, brightness {}; shadow enable CB2[20].y WITHHELD (set-1 shadow-select needs the t44 attenuation pass, not produced)",
-        f(CB2_AT + 19 * 16 + 4)
-    );
+    let word = |at: usize| u32::from_le_bytes(bank[at..at + 4].try_into().unwrap());
+    let f = |at| f32::from_bits(word(at));
+    let count = word(CB1_AT) as usize;
+    if count > d2r_map::environment::LIGHTS_PER_SET {
+        return None;
+    }
+    let curve: Vec<_> = (0..4).map(|i| f(CB2_AT + 18 * 16 + i * 4)).collect();
+    let power_row = |light: usize| CB1_AT + (2 + 3 * light) * 16;
+    let powers: Vec<_> = (0..count).map(|i| f(power_row(i) + 8)).collect();
+    let selectors: Vec<_> = (0..count).map(|i| word(power_row(i) + 12)).collect();
+    let weights: Vec<_> = (0..count).map(|i| f(power_row(i) + 16 + 12)).collect();
+    Some(format!(
+        "906 player light (face): mask 5 (no unit light on the player), CB1 set 1 ({count} lights, powers {powers:?}), character curve {curve:?}, brightness {}, shadow selector words {selectors:08x?}, directional weights {weights:?}, CB2[20].y {} (t44 unavailable)",
+        f(CB2_AT + 19 * 16 + 4),
+        f(CB2_AT + 20 * 16 + 4),
+    ))
 }
 
 #[cfg(test)]
@@ -161,12 +174,91 @@ mod tests {
         patch_player(&mut bank, &cb1, r).unwrap();
         assert!(is_player_bank(&bank));
         assert_eq!(bank[CB1_AT], 2);
-        assert_eq!(&bank[CB2_AT + 20 * 16 + 4..CB2_AT + 20 * 16 + 8], &[0u8; 4], "CB2[20].y withheld");
+        assert_eq!(&bank[CB2_AT + 20 * 16 + 4..CB2_AT + 20 * 16 + 8], &[0u8; 4], "zero attenuation input retained");
         assert!(player_guards(&bank).is_err(), "CB10 guards still apply");
+    }
+
+    #[test]
+    fn player_report_ignores_unit_banks_and_reads_the_staged_directional_rows() {
+        use d2r_map::bank_template as bank;
+        let mut feed = bank::Feed::viewer([0.; 4]);
+        feed.light_grid = bank::viewer_light_grid();
+        let mut b = bank::template(&feed);
+        b[CB1_AT] = 1;
+        b[CB2_AT + 20 * 16] = 2;
+        crate::map_standard::standard_guards(&b).unwrap();
+        let mut done = false;
+        report_once(&mut done, &b);
+        assert!(!done, "unit staging must not suppress a later player report");
+        assert!(player_report(&[]).is_none());
+
+        // The middle selector is float 1.0, distinct from integer 1.
+        let y = CB2_AT + 20 * 16 + 4;
+        b[y..y + 4].copy_from_slice(&0.75f32.to_le_bytes());
+        let mut cb1 = [0u8; 160];
+        cb1[0] = 3;
+        let inputs = [(1u32, 0.0f32), (1.0f32.to_bits(), 0.5), ((-1.0f32).to_bits(), 1.0)];
+        for ((selector, weight), base) in inputs.into_iter().zip([44, 92, 140]) {
+            cb1[base..base + 4].copy_from_slice(&selector.to_le_bytes());
+            cb1[base + 16..base + 20].copy_from_slice(&weight.to_le_bytes());
+        }
+        let adjustment = adjustment_rows(0.4, [0.25, 0.25, 0.75, 0.75], 0.).unwrap();
+        patch_player(&mut b, &cb1, adjustment).unwrap();
+        player_guards(&b).unwrap();
+        assert_eq!(&b[y..y + 4], &0.75f32.to_le_bytes());
+        let line = player_report(&b).unwrap();
+        assert!(line.contains("shadow selector words [00000001, 3f800000, bf800000]"), "{line}");
+        assert!(line.contains("directional weights [0.0, 0.5, 1.0], CB2[20].y 0.75"), "{line}");
+        report_once(&mut done, &b);
+        assert!(done);
+        b[CB1_AT] = 4;
+        assert!(player_report(&b).is_none());
     }
 
     #[test]
     fn mask_5_selects_set_1() {
         assert_eq!(d2r_map::environment::light_set_for_mask(PLAYER_LIGHT_MASK), 1);
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "installed Act I lighting data"]
+fn installed_player_bank_report() {
+    use crate::map_environment::ClockStart;
+    use d2r_map::bank_template as bank;
+    use d2r_map::environment::{AreaIndex, EnvironmentData, TimeOfDay};
+
+    let files = d2r_assets::gamefiles::require();
+    let index = AreaIndex::from_assembly(br#"{"biomes":[],"entities":[]}"#, 0, 2).unwrap();
+    let data = EnvironmentData::load(&[&index.level_biome], &mut |path| Ok(files.read(path).unwrap())).unwrap();
+    let mut env = MapEnvironment::from_parts(data, index, ClockStart::At(TimeOfDay::Day, 0.5));
+    env.update([0.; 2], 0, 0.).unwrap();
+    let frame = AuthoredFrame {
+        width: 1920, height: 1080, seconds: 0.,
+        view: d2r_animation::identity(), projection: d2r_animation::identity(),
+    };
+    let mut feed = bank::Feed::viewer([0.; 4]);
+    feed.light_grid = bank::viewer_light_grid();
+    let donor = crate::map_actor::actor_source_bank(&bank::template(&feed), &d2r_animation::identity()).unwrap();
+    let unit = env.bank_unit(&donor, &frame, crate::map_standard::STANDARD_UNIT_LIGHT).unwrap();
+    crate::map_standard::standard_guards(&unit).unwrap();
+    let mut done = false;
+    report_once(&mut done, &unit);
+    assert!(!done);
+
+    let body = player_bank(&env, &donor, &frame).unwrap();
+    if enabled() {
+        player_guards(&body).unwrap();
+        let line = player_report(&body).unwrap();
+        assert!(line.contains("powers [4.0, 30.0]"), "{line}");
+        assert!(line.contains("shadow selector words [bf800000, 3f800000]"), "{line}");
+        assert!(line.contains("directional weights [0.0, 0.0], CB2[20].y 0 "), "{line}");
+    } else {
+        assert_eq!(unit, body);
+        assert!(player_report(&body).is_none());
+    }
+    report_once(&mut done, &body);
+    assert_eq!(done, enabled());
+    report_once(&mut done, &body);
 }

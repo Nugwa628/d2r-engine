@@ -520,6 +520,7 @@ mod piercing_tests {
 
     #[test]
     fn piercing_contact_emits_once_per_monster_keeps_flying_and_preserves_range_end() {
+        let _outcomes = crate::map_particles::outcomes::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         const SKILL_ID: u32 = 98_765;
         let skills = format!("skill\t*Id\tsrvmissile\npiercer\t{SKILL_ID}\tpiercebolt\n");
         let missiles = "Missile\t*ID\tVel\tRange\tCollideType\tCollideKill\tLastCollide\tAlwaysExplode\tExplosionMissile\tHitSound\tpCltDoFunc\n\

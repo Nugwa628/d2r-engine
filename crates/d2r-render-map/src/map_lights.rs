@@ -2744,10 +2744,10 @@ mod tests {
         sources.unit = Some(unit);
         let mut scratch = TileScratch::default();
 
-        // Build 18 near flickering lights + 2 duplicate-label lights + far static lights (> MAX_POINTS by 16).
-        let static_count = MAX_POINTS - 20 + 16;
+        // Keep sixteen evictions at the current grid capacity, including the two shared-label lights.
+        const CANDIDATES: usize = MAX_POINTS + 16;
         let make_frame = |frame: usize| -> Vec<WorldPointLight> {
-            let mut cands = Vec::with_capacity(MAX_POINTS + 16);
+            let mut cands = Vec::with_capacity(CANDIDATES);
             for i in 0..18 {
                 let ang = i as f32 * 0.35;
                 let dist = 4.0 + (i % 5) as f32 * 2.5;
@@ -2760,7 +2760,7 @@ mod tests {
             let p_b = if frame % 2 == 0 { 400.0 } else { 1200.0 };
             cands.push(make_real_light(LightOwner::Object, "shared_brazier", [focus[0] - 5.0, focus[1] + 2.0, focus[2]], p_a, 14.0));
             cands.push(make_real_light(LightOwner::Object, "shared_brazier", [focus[0] + 5.0, focus[1] + 2.0, focus[2]], p_b, 14.0));
-            for i in 0..static_count {
+            for i in 0..(CANDIDATES - cands.len()) {
                 let ang = i as f32 * 0.11;
                 let dist = 25.0 + i as f32 * 2.0;
                 let pos = [focus[0] + dist * ang.cos(), focus[1] + 2.0, focus[2] + dist * ang.sin()];

@@ -574,7 +574,7 @@ struct Out { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> }
             }
         }
         let bundle = enc.finish(&wgpu::RenderBundleDescriptor { label: Some("native test bundle") });
-        let target = device.create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: fmt, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[] });
+        let target = device.create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: fmt, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, texture_binding_view_dimension: None, view_formats: &[] });
         let view = target.create_view(&Default::default());
         let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 64 * 256, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
         let draw = |allowed: bool| -> Vec<u8> {
@@ -595,7 +595,7 @@ struct Out { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> }
                 pass.draw_indexed(0..6, 0, 0..2);
             }
             e.copy_texture_to_buffer(target.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &read, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: None } }, wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 });
-            queue.submit([e.finish()]);
+            queue.submit([e.finish()]).expect("GPU test submission failed");
             read.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
             device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(60)) }).unwrap();
             let px = read.slice(..).get_mapped_range().expect("mapped readback").to_vec();
@@ -670,7 +670,7 @@ struct Out { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> }
             be.draw(0..3, 0..1);
         }
         let bundle = be.finish(&wgpu::RenderBundleDescriptor { label: Some("tail test bundle") });
-        let tex = || device.create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: fmt, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+        let tex = || device.create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: fmt, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] });
         let (a, b) = (tex(), tex());
         let (va, vb2) = (a.create_view(&Default::default()), b.create_view(&Default::default()));
         let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 2 * 64 * 256, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
@@ -705,7 +705,7 @@ struct Out { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> }
             }
             to_read(&mut e, &a, 0);
             to_read(&mut e, &b, 64 * 256);
-            queue.submit([e.finish()]);
+            queue.submit([e.finish()]).expect("GPU test submission failed");
             read.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
             device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(60)) }).unwrap();
             let px = read.slice(..).get_mapped_range().expect("mapped readback").to_vec();
@@ -772,7 +772,7 @@ struct Out { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> }
             enc.draw(0..3, 0..1);
         }
         let bundle = enc.finish(&wgpu::RenderBundleDescriptor { label: Some("dyn bundle") });
-        let target = device.create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: fmt, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[] });
+        let target = device.create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: fmt, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, texture_binding_view_dimension: None, view_formats: &[] });
         let view = target.create_view(&Default::default());
         let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 64 * 256, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
         let draw = |allowed: bool| -> Vec<u8> {
@@ -783,7 +783,7 @@ struct Out { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> }
                 pass.execute_bundles([&bundle]);
             }
             e.copy_texture_to_buffer(target.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &read, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: None } }, wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 });
-            queue.submit([e.finish()]);
+            queue.submit([e.finish()]).expect("GPU test submission failed");
             read.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
             device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(60)) }).unwrap();
             let px = read.slice(..).get_mapped_range().expect("mapped readback").to_vec();
@@ -843,7 +843,7 @@ struct Out { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> }
             let ub = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&tint(1.0)), usage: wgpu::BufferUsages::UNIFORM });
             let group = |b: &wgpu::Buffer| device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: b.as_entire_binding() }] });
             let (ga, gb) = (group(&ua), group(&ub));
-            let target = device.create_texture(&wgpu::TextureDescriptor { label: None, size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: fmt, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[] });
+            let target = device.create_texture(&wgpu::TextureDescriptor { label: None, size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: fmt, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, texture_binding_view_dimension: None, view_formats: &[] });
             let view = target.create_view(&Default::default());
             let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 64 * 256, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
             queue.write_buffer(&ua, 0, bytemuck::cast_slice(&tint(0.0)));
@@ -862,11 +862,11 @@ struct Out { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> }
             if first {
                 let l = last.finish();
                 let s = seg.finish();
-                queue.submit([s]);
-                queue.submit([l]);
+                queue.submit([s]).expect("GPU test submission failed");
+                queue.submit([l]).expect("GPU test submission failed");
             } else {
-                queue.submit([seg.finish()]);
-                queue.submit([last.finish()]);
+                queue.submit([seg.finish()]).expect("GPU test submission failed");
+                queue.submit([last.finish()]).expect("GPU test submission failed");
             }
             read.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
             device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(60)) }).unwrap();
@@ -921,7 +921,7 @@ struct Out { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> }
             enc.draw(0..3, 0..1);
         }
         let bundle = enc.finish(&wgpu::RenderBundleDescriptor { label: Some("epoch bundle") });
-        let target = device.create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: fmt, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[] });
+        let target = device.create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: fmt, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, texture_binding_view_dimension: None, view_formats: &[] });
         let view = target.create_view(&Default::default());
         let run = || -> Option<wgpu::Error> {
             let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -930,8 +930,11 @@ struct Out { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> }
                 let mut pass = e.begin_render_pass(&wgpu::RenderPassDescriptor { label: None, color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })], depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None });
                 pass.execute_bundles([&bundle]);
             }
-            queue.submit([e.finish()]);
-            device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(60)) }).unwrap();
+            let Some(sub) = queue.submit([e.finish()]) else {
+                // The destroyed-buffer case may fail validation before the submission starts.
+                return Some(block(scope.pop()).expect("submission failed without a validation error"));
+            };
+            device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: Some(std::time::Duration::from_secs(60)) }).unwrap();
             block(scope.pop())
         };
         wgpu_hal::dx12::set_native_allowed1253(true);

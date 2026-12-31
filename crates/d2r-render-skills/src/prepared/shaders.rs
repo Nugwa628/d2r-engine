@@ -46,6 +46,12 @@ impl Resource {
             Self::Packed(r) => r.key(request),
         }
     }
+    fn with_shader_code<T>(&self, key: u32, read: impl FnOnce(d2r_assets::shader_container::pmDxShaderCode<'_>) -> Result<T>) -> Result<T> {
+        match self {
+            Self::Raw(r) => read(r.shader_code(key)?),
+            Self::Packed(r) => r.with_shader_code(key, read),
+        }
+    }
     fn dxbc(&self, key: u32) -> Result<Vec<u8>> {
         match self {
             Self::Raw(r) => r.dxbc(key).map(<[u8]>::to_vec),
@@ -54,9 +60,9 @@ impl Resource {
     }
     /// Whether the permutation's binding metadata marks shader resource `srv` and sampler `sampler` as used.
     fn uses_srv_and_sampler(&self, key: u32, srv: u32, sampler: u32) -> Result<bool> {
-        let uses = |s: d2r_assets::shader_container::pmDxShaderCode<'_>| s.uses_srv(srv) && s.uses_sampler(sampler);
+        let uses = |s: d2r_assets::shader_container::pmDxShaderCode<'_>| -> Result<bool> { Ok(s.uses_srv(srv) && s.uses_sampler(sampler)) };
         match self {
-            Self::Raw(r) => r.shader_code(key).map(uses),
+            Self::Raw(r) => uses(r.shader_code(key)?),
             Self::Packed(r) => r.with_shader_code(key, uses),
         }
     }
@@ -130,10 +136,16 @@ impl Uber {
             let r = self.resource(family)?;
             let req: Vec<(&str, &str)> = r.symbols().iter().map(|s| (s.name.as_str(), stage_value(features, &s.name, family == fam[0]))).collect();
             let key = r.key(&req)?;
-            if family == fam[1] && features.get("POPCORN_LIGHTING").is_some_and(|v| v == "2") && !r.uses_srv_and_sampler(key, 20, 0)? {
-                return Err(Error(format!("{family} key {key} lacks the normal map binding")));
-            }
-            let b = r.dxbc(key)?;
+            let b = if family == fam[1] && features.get("POPCORN_LIGHTING").is_some_and(|v| v == "2") {
+                r.with_shader_code(key, |shader| {
+                    if !shader.uses_srv(20) || !shader.uses_sampler(0) {
+                        return Err(Error(format!("{family} key {key} lacks the normal map binding")));
+                    }
+                    Ok(shader.code.to_vec())
+                })?
+            } else {
+                r.dxbc(key)?
+            };
             let sha = d2r_assets::prepared::sha256_hex(&b);
             Ok((b, Selected { family: family.into(), index: key, sha256: sha }))
         };
@@ -193,6 +205,7 @@ mod tests {
             let plain = uber.select(&f, billboard).unwrap();
             f.insert("POPCORN_LIGHTING".into(), "2".into());
             let normal = uber.select(&f, billboard).unwrap();
+            assert_eq!(packed.select(&f, billboard).unwrap(), normal);
             assert_eq!(plain[0].0, normal[0].0);
             assert_ne!(plain[1].1.sha256, normal[1].1.sha256);
             let decoded = uber.decode(&[normal[0].1.clone(), normal[1].1.clone()]).unwrap();
@@ -201,7 +214,6 @@ mod tests {
             assert_eq!(decoded["POPCORN_LIGHTING"], "2");
             assert_eq!(decoded["SOFT_PARTICLES"], "1");
             assert_eq!(uber.select(&decoded, billboard).unwrap(), normal);
-            assert_eq!(packed.select(&decoded, billboard).unwrap(), normal, "packed resources select the same normal-mapped pair");
         }
     }
 }

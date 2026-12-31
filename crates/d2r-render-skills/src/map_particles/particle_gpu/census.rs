@@ -54,7 +54,7 @@ fn png_extent(bytes: &[u8]) -> Result<(u32, u32)> {
 fn image_of(rec: &ParticleRecord, path: &Path, slot: usize) -> Result<CensusImage> {
     use super::super::default_mesh as dm;
     if path.extension().is_some_and(|ext| ext == "texture") {
-        let source = d2r_assets::texture::read_texture(&std::fs::read(path)?)?;
+        let source = d2r_assets::texture::read_texture(&crate::map_particles::pack::read_image(path)?)?;
         let bytes = source.mips.iter().map(|m| m.bytes.len() as u64).sum();
         return Ok(CensusImage { key: format!("native-material:{}", path.display()), bytes, site: SITE_NATIVE });
     }
@@ -65,7 +65,7 @@ fn image_of(rec: &ParticleRecord, path: &Path, slot: usize) -> Result<CensusImag
             return Ok(CensusImage { key: format!("levels:{tag}:{}", hash(&levels[0].rgba)), bytes, site: SITE_LEVELS });
         }
     }
-    let file = std::fs::read(path)?;
+    let file = crate::map_particles::pack::read_image(path)?;
     let (w, h) = png_extent(&file)?;
     Ok(CensusImage { key: hash(&file), bytes: u64::from(w) * u64::from(h) * 4, site: SITE_PNG })
 }

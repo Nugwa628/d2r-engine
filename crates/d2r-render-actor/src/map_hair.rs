@@ -1025,6 +1025,7 @@ impl HairShared {
                 dimension: tdim,
                 format,
                 usage,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             });
             if !key.1 {
@@ -1804,6 +1805,7 @@ pub fn reflectance_volume(device: &wgpu::Device, queue: &wgpu::Queue, programs: 
         dimension: wgpu::TextureDimension::D3,
         format: wgpu::TextureFormat::Rgba16Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     });
     queue.write_texture(

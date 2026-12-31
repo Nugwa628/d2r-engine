@@ -134,6 +134,9 @@ impl World {
             self.frame();
             most = most.max(self.effects(Some(skill)).1);
         }
+        // The simulation advances at a fixed rate. An uncapped device can finish 240 frames
+        // before the compiler completes its first use, so also bound that wait in wall time.
+        self.until(&format!("skill {skill} first use"), |_| cast::first_use_waiting() == 0);
         assert!(most > 0, "skill {skill}: no effect was drawn");
         assert_eq!(cast::first_use_waiting(), 0, "skill {skill}: still waiting");
     }

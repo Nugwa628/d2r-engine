@@ -25,7 +25,19 @@ pub(super) fn controls() -> ContextResult<u32> {
         )?;
         Ok(value & 0xffc0)
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut fpcr = 0u64;
+        unsafe {
+            std::arch::asm!("mrs {v}, fpcr", v = out(reg) fpcr, options(nomem, nostack, preserves_flags));
+        }
+        need(
+            fpcr & 0x00c0_0000 == 0,
+            "NeedInput: source requires actual round-nearest/masked-exception FP policy",
+        )?;
+        Ok(0)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         Err(ContextError(
             "source RCPSS primitive unavailable on this target".into(),
@@ -51,7 +63,12 @@ pub(super) fn inverse_point(q: [f32; 4]) -> ContextResult<[f32; 4]> {
         use std::arch::x86_64::*;
         _mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(n)))
     };
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    let r = unsafe {
+        use std::arch::aarch64::*;
+        vget_lane_f32(vrecpe_f32(vdup_n_f32(n)), 0)
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let r = {
         return Err(ContextError("source RCPSS unavailable".into()));
         0.
@@ -99,8 +116,7 @@ pub(super) fn rotate_point(q: [f32; 4], v: [f32; 3]) -> ContextResult<[f32; 3]> 
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (q, v);
-        Err(ContextError("source SIMD unavailable".into()))
+        finite(rotate_scalar(q, v), "point rotate")
     }
 }
 /// Scalar rotation doubles `w` before multiplying by the cross product, unlike the SIMD path.

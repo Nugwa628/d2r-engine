@@ -55,7 +55,16 @@ fn main(){
    for p in packages{
     let id=text(p,"id");assert!(id>last.as_str(),"package closure sorted/unique");last=id.into();assert!(!id.contains('\\')&&!id.contains("file://")&&!id.contains("path+"),"machine path in package identity");ids.insert(id.to_string());
     let name=text(p,"name");let version=text(p,"version");let source=&p["source"];let checksum=&p["checksum"];if !source.is_null(){assert!(p.get("authored_sources").is_none()&&p.get("generated_sources").is_none(),"registry source cannot impersonate authored package");let s=source.as_str().expect("registry source");assert!((s.starts_with("registry+")||s.starts_with("git+"))&&!s.contains("file://"),"package source");if s.starts_with("registry+"){assert!(digest(checksum.as_str().expect("registry checksum")),"package checksum");}}else{assert!(checksum.is_null(),"authored package has registry checksum");let directory=directories.get(id).expect("path package absent from source map");let files=verify_path_package(p,directory);if name==std::env::var("CARGO_PKG_NAME").unwrap(){assert_eq!(version,std::env::var("CARGO_PKG_VERSION").unwrap());assert_eq!(directory.canonicalize().unwrap(),own_root,"own source map directory differs from actual Cargo package");assert!(own_files.replace(files).is_none(),"duplicate own package");}}
-    if matches!(name,"iridia"|"iridia-dxbc"|"iridia-ir"|"iridia-build"|"iridia-emit"|"primase-naga"|"naga"){if name=="primase-naga"||name=="naga"{assert_eq!(version,"30.0.1")}else{assert_eq!(version,"0.5.0")}pinned.insert(name.to_string());}
+    let required = match name {
+        "primase-naga" => Some("30.0.1"),
+        "naga" => Some("31.0.0"),
+        "iridia" | "iridia-dxbc" | "iridia-ir" | "iridia-build" | "iridia-emit" => Some("0.5.0"),
+        _ => None,
+    };
+    if let Some(required) = required {
+        assert_eq!(version, required, "unexpected version for {name}");
+        pinned.insert(name.to_string());
+    }
     for k in ["features","dependencies"] {let a=p[k].as_array().unwrap_or_else(||panic!("package {k}"));let mut previous="";for s in a{let s=s.as_str().expect("closure string");assert!(s>previous,"package list sorted/unique");previous=s;}}
    }
    for n in ["iridia","iridia-dxbc","primase-naga","naga"]{assert!(pinned.contains(n),"pinned consumed package absent: {n}");}

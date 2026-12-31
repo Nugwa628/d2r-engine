@@ -195,7 +195,9 @@ fn inner(f: &Fixture, probe: &[u8], output: &Path, started: Instant, full: bool)
         state: wgpu::BufferUses::UNIFORM,
     }));
     transitions.transition_resources(buffer_states, std::iter::empty());
-    let submission = queue.submit([transitions.finish()]);
+    let submission = queue
+        .submit([transitions.finish()])
+        .ok_or("source audit submission failed")?;
     let (audit_tx, audit_rx) = std::sync::mpsc::channel();
     source_audit
         .slice(..)
@@ -410,7 +412,9 @@ fn inner(f: &Fixture, probe: &[u8], output: &Path, started: Instant, full: bool)
         pass.dispatch_workgroups(5547, 1, 1);
     }
     encoder.copy_buffer_to_buffer(&numeric_output, 0, &readback, 0, output_bytes);
-    let submission = queue.submit([encoder.finish()]);
+    let submission = queue
+        .submit([encoder.finish()])
+        .ok_or("terrain prefix submission failed")?;
     let (tx, rx) = std::sync::mpsc::channel();
     readback
         .slice(..)

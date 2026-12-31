@@ -372,6 +372,10 @@ mod gpu {
         use crate::map_actor::PlayerActor;
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::VULKAN };
+        #[cfg(windows)]
+        {
+            desc.backend_options.dx12 = crate::precise_stage::dx12::compiler_options();
+        }
         let adapter = crate::block_on(wgpu::Instance::new(desc).request_adapter(&Default::default())).unwrap();
         let (device, queue) = crate::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_features: adapter.features() - wgpu::Features::all_experimental_mask(),

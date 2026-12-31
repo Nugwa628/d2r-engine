@@ -592,11 +592,15 @@ fn encode_bundle(entries: &HashMap<String, Vec<u8>>, validated: &HashSet<String>
     }
 }
 
-fn rebuild_pooled_shader(shell: &[u8], words_shuffled: &[u8]) -> Option<Vec<u8>> {
+/// The immutable archive already owns both sides of the word array, including
+/// the large evidence block. Only the decimal expansion needs separate storage.
+struct ExpandedWords {
+    pos: usize,
+    json: Box<str>,
+}
+
+fn expand_words(shell: &[u8], words_shuffled: &[u8]) -> Option<ExpandedWords> {
     use std::fmt::Write as _;
-    if words_shuffled.is_empty() {
-        return Some(shell.to_vec());
-    }
     let pos = find_subslice(shell, SENTINEL_W_QUOTED)?;
     let n_words = words_shuffled.len() / 4;
     let mut digits = String::with_capacity(n_words * 11 + 2);
@@ -614,15 +618,11 @@ fn rebuild_pooled_shader(shell: &[u8], words_shuffled: &[u8]) -> Option<Vec<u8>>
         let _ = write!(digits, "{w}");
     }
     digits.push(']');
-    let mut out = Vec::with_capacity(shell.len() - SENTINEL_W_QUOTED.len() + digits.len());
-    out.extend_from_slice(&shell[..pos]);
-    out.extend_from_slice(digits.as_bytes());
-    out.extend_from_slice(&shell[pos + SENTINEL_W_QUOTED.len()..]);
-    Some(out)
+    Some(ExpandedWords { pos, json: digits.into_boxed_str() })
 }
 
 /// Keep the decompressed v2 archive and an index of its entries; rebuild only
-/// the entries a preparation asks for (the pool shaders they use are rebuilt once and kept).
+/// the entries a preparation asks for. Expand each pool slot's words at most once.
 /// Before, the first `load()` waited for every entry of the never-pruned bundle (1486 entries,
 /// 641 MB plain, 982 MB rebuilt, ~3.5 s idle and 15-25 s during a join) while it needs ~113.
 /// Off: `D2R_PAIRS_LAZY=0` (rebuild every entry at load time, as before).
@@ -717,7 +717,7 @@ struct LazyBundle {
     plain: Vec<u8>,
     /// Pool shader i: (shell offset, shell length, shuffled words offset, word bytes).
     pool: Vec<(usize, usize, usize, usize)>,
-    pool_built: Vec<std::sync::OnceLock<Option<Vec<u8>>>>,
+    pool_words: Vec<std::sync::OnceLock<Option<ExpandedWords>>>,
     index: HashMap<String, LazyRec>,
     /// Keys the archive's marks section flags as validated when stored.
     validated: HashSet<String>,
@@ -810,8 +810,8 @@ impl LazyBundle {
             index.insert(key, rec);
         }
         let validated = read_marks(b, at, &order);
-        let pool_built = (0..pool.len()).map(|_| std::sync::OnceLock::new()).collect();
-        Some(Self { plain, pool, pool_built, index, validated, idents, meta })
+        let pool_words = (0..pool.len()).map(|_| std::sync::OnceLock::new()).collect();
+        Some(Self { plain, pool, pool_words, index, validated, idents, meta })
     }
 
     /// `key`'s identity (None = unknown) and age as read.
@@ -833,11 +833,20 @@ impl LazyBundle {
         self.validated.len() < self.index.len() || self.index.keys().any(|k| !self.is_current(k, current))
     }
 
-    fn pool_shader(&self, i: usize) -> Option<&[u8]> {
+    fn retained_word_bytes(&self) -> usize {
+        self.pool_words.iter().filter_map(|slot| slot.get()?.as_ref()).map(|words| words.json.len()).sum()
+    }
+
+    /// Borrow three slices for the final pair copy. Shared slots and concurrent
+    /// readers also reuse the marker lookup, word expansion and any failed lookup.
+    fn pool_shader(&self, i: usize) -> Option<[&[u8]; 3]> {
         let (sa, sl, wa, wl) = *self.pool.get(i)?;
-        self.pool_built[i]
-            .get_or_init(|| rebuild_pooled_shader(&self.plain[sa..sa + sl], &self.plain[wa..wa + wl]))
-            .as_deref()
+        let shell = &self.plain[sa..sa + sl];
+        if wl == 0 {
+            return Some([shell, &[], &[]]);
+        }
+        let words = self.pool_words[i].get_or_init(|| expand_words(shell, &self.plain[wa..wa + wl])).as_ref()?;
+        Some([&shell[..words.pos], words.json.as_bytes(), &shell[words.pos + SENTINEL_W_QUOTED.len()..]])
     }
 
     /// The stored entry bytes (64 hex digest + body) for `key`, rebuilt now (flush and tests only).
@@ -869,23 +878,14 @@ impl LazyBundle {
                 let (v_bytes, f_bytes) = (self.pool_shader(v)?, self.pool_shader(f)?);
                 let vp = find_subslice(shell, SENTINEL_V_QUOTED)?;
                 let fp = find_subslice(shell, SENTINEL_F_QUOTED)?;
-                let body_len = shell.len() - SENTINEL_V_QUOTED.len() - SENTINEL_F_QUOTED.len()
-                    + v_bytes.len()
-                    + f_bytes.len();
-                let mut body = Vec::with_capacity(body_len);
-                if vp < fp {
-                    body.extend_from_slice(&shell[..vp]);
-                    body.extend_from_slice(v_bytes);
-                    body.extend_from_slice(&shell[vp + SENTINEL_V_QUOTED.len()..fp]);
-                    body.extend_from_slice(f_bytes);
-                    body.extend_from_slice(&shell[fp + SENTINEL_F_QUOTED.len()..]);
+                let (start, first, middle, second, end) = if vp < fp {
+                    (vp, v_bytes, shell.get(vp + SENTINEL_V_QUOTED.len()..fp)?, f_bytes, fp + SENTINEL_F_QUOTED.len())
                 } else {
-                    body.extend_from_slice(&shell[..fp]);
-                    body.extend_from_slice(f_bytes);
-                    body.extend_from_slice(&shell[fp + SENTINEL_F_QUOTED.len()..vp]);
-                    body.extend_from_slice(v_bytes);
-                    body.extend_from_slice(&shell[vp + SENTINEL_V_QUOTED.len()..]);
-                }
+                    (fp, f_bytes, shell.get(fp + SENTINEL_F_QUOTED.len()..vp)?, v_bytes, vp + SENTINEL_V_QUOTED.len())
+                };
+                let [a, b, c] = first;
+                let [d, e, f] = second;
+                let body = [&shell[..start], a, b, c, middle, d, e, f, &shell[end..]].concat();
                 if !digest {
                     return Some((body, 0));
                 }
@@ -1158,12 +1158,7 @@ pub fn release_memory() -> usize {
     let Some(state) = g.take() else { return 0 };
     let mut freed = state.entries.values().map(Vec::len).sum::<usize>();
     if let Some(lz) = &state.lazy {
-        freed += lz.plain.len();
-        for slot in &lz.pool_built {
-            if let Some(Some(buf)) = slot.get() {
-                freed += buf.len();
-            }
-        }
+        freed += lz.plain.len() + lz.retained_word_bytes();
     }
     drop(state);
     freed
@@ -1359,6 +1354,12 @@ pub fn entry(dir: Option<&Path>, profile: &str, vs: &SourceShader, ps: &SourceSh
 }
 
 impl PairEntry {
+    /// The complete, versioned preparation identity including the converter, profile,
+    /// authenticated source identities, caller contracts, draw contract and target.
+    pub fn preparation_key(&self) -> &str {
+        &self.key
+    }
+
     fn zst_path(&self) -> PathBuf {
         let mut p = self.path.as_os_str().to_os_string();
         p.push(".zst");
@@ -1562,6 +1563,118 @@ impl PairEntry {
         } else {
             let _ = std::fs::remove_file(&tmp);
         }
+    }
+}
+
+#[cfg(test)]
+mod lazy_pool_tests {
+    use super::*;
+
+    fn archive() -> (LazyBundle, HashMap<String, Vec<u8>>) {
+        let entries = (0..2)
+            .map(|i| {
+                let pair = serde_json::json!({
+                    "profile": format!("example-{i}"),
+                    "vertex": {"payload": {"words": [0, 1, 119734787, u32::MAX], "evidence": "v".repeat(8192)}},
+                    "fragment": {"payload": {"words": [], "text": format!("unique-{i}")}},
+                });
+                let mut raw = STORE_MARK.to_vec();
+                raw.extend(serde_json::to_vec(&pair).unwrap());
+                (format!("key-{i}"), raw)
+            })
+            .collect::<HashMap<_, _>>();
+        let marked = entries.keys().cloned().collect();
+        let encoded = encode_bundle_v3(None, &entries, &marked, &HashSet::new(), "converter").unwrap();
+        let lazy = LazyBundle::parse(decompress_bundle(&encoded).unwrap()).unwrap();
+        (lazy, entries)
+    }
+
+    #[test]
+    fn shared_words_expand_once_and_unique_shells_stay_borrowed() {
+        let (lazy, entries) = archive();
+        assert_eq!(lazy.pool.len(), 3);
+        assert_eq!(lazy.retained_word_bytes(), 0);
+        let LazyRec::Pooled { v, f, .. } = lazy.index["key-0"] else { panic!("expected pooled entry") };
+        let LazyRec::Pooled { v: other_v, f: other_f, .. } = lazy.index["key-1"] else { panic!("expected pooled entry") };
+        assert_eq!(v, other_v);
+        assert_ne!(f, other_f);
+        std::thread::scope(|scope| {
+            for (key, original) in &entries {
+                let bundle = &lazy;
+                scope.spawn(move || {
+                    for _ in 0..3 {
+                        let (body, at) = bundle.entry(key, false).unwrap();
+                        assert_eq!(at, 0);
+                        assert_eq!(body, original[64..]);
+                    }
+                });
+            }
+        });
+        let parts = lazy.pool_shader(v).unwrap();
+        assert_eq!(parts[1], b"[0,1,119734787,4294967295]");
+        assert_eq!(lazy.retained_word_bytes(), parts[1].len());
+        assert_eq!(parts[0].as_ptr(), lazy.plain[lazy.pool[v].0..].as_ptr());
+        assert_eq!(lazy.pool_shader(f).unwrap()[0].as_ptr(), lazy.plain[lazy.pool[f].0..].as_ptr());
+        for (key, original) in &entries {
+            assert_eq!(lazy.get(key).unwrap()[64..], original[64..]);
+            assert_eq!(lazy.pool_shader(v).unwrap()[1].as_ptr(), parts[1].as_ptr());
+        }
+        assert_eq!(lazy.retained_word_bytes(), parts[1].len());
+    }
+
+    #[test]
+    fn damaged_word_marker_is_a_miss_for_all_references() {
+        let (mut lazy, _) = archive();
+        let LazyRec::Pooled { v, .. } = lazy.index["key-0"] else { panic!("expected pooled entry") };
+        let (sa, sl, ..) = lazy.pool[v];
+        let pos = find_subslice(&lazy.plain[sa..sa + sl], SENTINEL_W_QUOTED).unwrap();
+        lazy.plain[sa + pos] = b'?';
+        for key in ["key-0", "key-1", "key-0"] {
+            assert!(lazy.entry(key, false).is_none());
+            assert!(matches!(lazy.pool_words[v].get(), Some(None)));
+        }
+        assert_eq!(lazy.retained_word_bytes(), 0);
+    }
+
+    /// Read an existing archive without enabling the global cache or writing any entries.
+    /// Compare the retained payload lengths for a full traversal of the same pool.
+    #[test]
+    #[ignore = "set D2R_TEST_PAIR_BUNDLE to a local pooled particle archive"]
+    fn installed_pool_retained_bytes() {
+        let path = std::env::var_os("D2R_TEST_PAIR_BUNDLE").expect("D2R_TEST_PAIR_BUNDLE");
+        let encoded = std::fs::read(path).unwrap();
+        let lazy = LazyBundle::parse(decompress_bundle(&encoded).unwrap()).unwrap();
+        assert_eq!(lazy.retained_word_bytes(), 0);
+        let mut whole_shader_bytes = 0;
+        let mut borrowed_bytes = 0;
+        for (i, &(sa, sl, wa, wl)) in lazy.pool.iter().enumerate() {
+            let [before, words, after] = lazy.pool_shader(i).unwrap();
+            let shell = &lazy.plain[sa..sa + sl];
+            if wl == 0 {
+                assert_eq!(before, shell);
+                assert!(words.is_empty() && after.is_empty());
+            } else {
+                let pos = find_subslice(shell, SENTINEL_W_QUOTED).unwrap();
+                assert_eq!(before, &shell[..pos]);
+                assert_eq!(after, &shell[pos + SENTINEL_W_QUOTED.len()..]);
+                let decoded: Vec<u32> = serde_json::from_slice(words).unwrap();
+                assert_eq!(decoded.len(), wl / 4);
+                for (j, w) in decoded.iter().enumerate() {
+                    for (lane, byte) in w.to_le_bytes().iter().enumerate() {
+                        assert_eq!(*byte, lazy.plain[wa + lane * decoded.len() + j]);
+                    }
+                }
+            }
+            whole_shader_bytes += before.len() + words.len() + after.len();
+            borrowed_bytes += before.len() + after.len();
+        }
+        let retained = lazy.retained_word_bytes();
+        assert!(borrowed_bytes > 0);
+        assert_eq!(retained + borrowed_bytes, whole_shader_bytes);
+        eprintln!(
+            "pair pool: {} stages, archive {} B, whole shaders {} B, retained words {} B, saved {} B",
+            lazy.pool.len(), lazy.plain.len(), whole_shader_bytes, retained, borrowed_bytes
+        );
     }
 }
 

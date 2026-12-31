@@ -248,6 +248,8 @@ impl NativeEffect {
             static_light_range: 0.0,
         }
     }
+    /// True when any packed record is a view-aligned (BillboardingMode 0) ribbon whose vertex
+    /// side vectors depend on the live camera eye position.
     pub fn has_view_aligned_ribbon(&self) -> bool {
         self.ribbons.iter().any(|mode| *mode == Some(0))
     }
@@ -380,7 +382,10 @@ impl NativeEffect {
                 super::model_ahead::want(crate::classfx::blessed_hammer::BODY_LOD0);
             }
             for body in standard_bodies.iter().flat_map(|b| &b.bodies) {
-                super::model_ahead::want(body.set);
+                // The local ticker owns this set and starts it only after confirmation.
+                if body.set != super::standard_body::rock_ahead::MODEL {
+                    super::model_ahead::want(body.set);
+                }
             }
         }
         let selfid = selfid_rows(&effect.key);

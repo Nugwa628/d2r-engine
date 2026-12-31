@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "naga"
-version = "30.0.1"
+version = "31.0.0"
 
 [[package]]
 name = "serde"
@@ -77,21 +77,21 @@ fn workspace(tag: &str) -> PathBuf {
     put(
         &r,
         "Cargo.toml",
-        "[workspace]\nmembers = [\"crates/dxbc-shader-translator\", \"crates/helper\", \"crates/viewer\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace.dependencies]\nserde = { version = \"=1.0.229\", features = [\"derive\"] }\nglam = \"=0.33.12\"\n\n[profile.release]\ncodegen-units = 16\n\n[patch.crates-io]\nnaga = { path = \".patched/naga-30.0.1-abc\" }\n",
+        "[workspace]\nmembers = [\"crates/dxbc-shader-translator\", \"crates/helper\", \"crates/viewer\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace.dependencies]\nserde = { version = \"=1.0.229\", features = [\"derive\"] }\nglam = \"=0.33.12\"\n\n[profile.release]\ncodegen-units = 16\n\n[patch.crates-io]\nnaga = { path = \".patched/naga-31.0.0-abc\" }\n",
     );
     put(&r, "Cargo.lock", LOCK);
     put(
         &r,
         "crates/dxbc-shader-translator/Cargo.toml",
-        "[package]\nname = \"dxbc-shader-translator\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\nhelper = { path = \"../helper\" }\nnaga = \"=30.0.1\"\nserde.workspace = true\n",
+        "[package]\nname = \"dxbc-shader-translator\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\nhelper = { path = \"../helper\" }\nnaga = \"=31.0.0\"\nserde.workspace = true\n",
     );
     put(&r, "crates/dxbc-shader-translator/src/main.rs", "fn main() {}\n");
     put(&r, "crates/helper/Cargo.toml", "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde.workspace = true\n");
     put(&r, "crates/helper/src/lib.rs", "pub fn f() -> u32 { 1 }\n");
     put(&r, "crates/viewer/Cargo.toml", "[package]\nname = \"viewer\"\nversion = \"0.1.0\"\n\n[dependencies]\nhelper = { path = \"../helper\" }\nglam.workspace = true\n");
     put(&r, "crates/viewer/src/main.rs", "fn main() {}\n");
-    put(&r, ".patched/naga-30.0.1-abc/Cargo.toml", "[package]\nname = \"naga\"\nversion = \"30.0.1\"\n");
-    put(&r, ".patched/naga-30.0.1-abc/src/lib.rs", "pub fn translate() {}\n");
+    put(&r, ".patched/naga-31.0.0-abc/Cargo.toml", "[package]\nname = \"naga\"\nversion = \"31.0.0\"\n");
+    put(&r, ".patched/naga-31.0.0-abc/src/lib.rs", "pub fn translate() {}\n");
     r
 }
 fn id(root: &Path, tc: &Toolchain) -> String {
@@ -128,7 +128,7 @@ fn unchanged_translator_keeps_its_id_in_another_folder_and_with_other_remaps() {
     put(&b, "crates/helper/examples/e.rs", "fn main() {}\n");
     put(&b, "crates/helper/target/release/junk", "x");
     put(&b, "crates/helper/.git", "gitdir: elsewhere");
-    put(&b, ".patched/naga-30.0.1-abc/.cargo-ok", "ok");
+    put(&b, ".patched/naga-31.0.0-abc/.cargo-ok", "ok");
     assert_eq!(base, id(&b, &tc()), "changes outside the translator's inputs must keep the id");
     let _ = std::fs::remove_dir_all(a);
     let _ = std::fs::remove_dir_all(b);
@@ -143,7 +143,7 @@ fn every_translation_input_change_gives_a_new_id() {
         ("translator source", |r| edit(r, "crates/dxbc-shader-translator/src/main.rs", "fn main() {}", "fn main() { let _ = 1; }")),
         ("path dependency source", |r| edit(r, "crates/helper/src/lib.rs", "1", "2")),
         ("new file in a path dependency", |r| put(r, "crates/helper/src/extra.rs", "")),
-        ("patched crate source", |r| edit(r, ".patched/naga-30.0.1-abc/src/lib.rs", "{}", "{ }")),
+        ("patched crate source", |r| edit(r, ".patched/naga-31.0.0-abc/src/lib.rs", "{}", "{ }")),
         ("registry checksum", |r| edit(r, "Cargo.lock", "2222222222222222222222222222222222222222222222222222222222222222", "4444444444444444444444444444444444444444444444444444444444444444")),
         ("registry version", |r| edit(r, "Cargo.lock", "version = \"1.0.229\"", "version = \"1.0.230\"")),
         ("workspace dependency features", |r| edit(r, "Cargo.toml", "features = [\"derive\"]", "features = [\"derive\", \"rc\"]")),
@@ -177,7 +177,7 @@ fn line_endings_count_only_where_rustc_does_not_normalise_them() {
     // .rs: CRLF and LF compile the same (rustc normalises), so the id stays
     let b = workspace("eol-b");
     put(&b, "crates/helper/src/lib.rs", "pub fn f() -> u32 { 1 }\r\n");
-    put(&b, ".patched/naga-30.0.1-abc/src/lib.rs", "pub fn translate() {}\r\n");
+    put(&b, ".patched/naga-31.0.0-abc/src/lib.rs", "pub fn translate() {}\r\n");
     put(&b, "crates/helper/Cargo.toml", "[package]\r\nname = \"helper\"\r\nversion = \"0.1.0\"\r\n\r\n[dependencies]\r\nserde.workspace = true\r\n");
     assert_eq!(base, id(&b, &tc()), "CRLF in .rs sources and Cargo.toml");
     // other files can enter the output raw (include_bytes!): CRLF there is a new id

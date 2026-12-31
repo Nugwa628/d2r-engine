@@ -44,7 +44,12 @@ pub(crate) struct BladeProbe {
     pub samples: Option<(wgpu::Buffer, u32, u32, usize)>,
 }
 
+#[cfg(test)]
+pub(crate) mod lantern;
+
 pub struct GlassHost {
+    #[cfg(test)]
+    pub(crate) lantern_probe: Option<lantern::Probe>,
     #[cfg(test)]
     pub(crate) blade_probe: Option<BladeProbe>,
     pub pass: Option<GlassPass>,
@@ -60,6 +65,8 @@ impl GlassHost {
     /// Starts the load (`samplers`: the original sampler table; `root`: the viewer root).
     pub(super) fn start(device: &wgpu::Device, queue: &wgpu::Queue, samplers: &[OriginalSampler], root: PathBuf, failures: crate::map_binder::WorkerFailures) -> Self {
         let mut host = Self {
+            #[cfg(test)]
+            lantern_probe: None,
             #[cfg(test)]
             blade_probe: None,
             pass: None, job: None, env: None, env_deferred: None, env_job: None, failures };
@@ -201,6 +208,11 @@ impl GlassHost {
     pub fn encode(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, hdr: &wgpu::Texture, hdr_v: &wgpu::TextureView, depth_v: &wgpu::TextureView) {
         let env = self.env.as_mut().map(|e| e.take_draws()).unwrap_or_default();
         let Some(p) = self.pass.as_mut() else { return };
+        #[cfg(test)]
+        if let Some(probe) = self.lantern_probe.as_mut() {
+            probe.capture(device, encoder, hdr, depth_v.texture(), p, env);
+            return;
+        }
         // A single diagnostic frame after the unmodified still. Use the actual
         // queued blade and original pass against this frame's colour and depth.
         #[cfg(test)]

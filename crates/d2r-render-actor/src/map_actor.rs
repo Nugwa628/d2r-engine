@@ -925,6 +925,8 @@ pub struct ActorSet {
     pub hair: Vec<crate::map_hair::HairMesh>,
     /// Slice-0 caster meshes of the drawn Standard (VariantMaterial) groups: unchanged raw28.
     pub casters: Vec<crate::map_actor_shadow::CasterMesh>,
+    /// Body caster ordinal to the corresponding mesh in the colour draw list.
+    caster_draw_meshes: std::sync::Arc<[usize]>,
     /// Drawn meshes without a caster (labelled).
     pub caster_withheld: Vec<Value>,
     /// SkinShading groups for the original skin program (default; empty with D2R_SKIN=0).
@@ -1217,6 +1219,7 @@ impl ActorSet {
         let mut hair = vec![];
         let preview_hair_sets = preview && crate::map_hair::preview_sets::supported(entity_path);
         let mut casters = vec![];
+        let mut caster_draw_meshes = Vec::new();
         let mut caster_withheld = vec![];
         // SkinShading groups for the original skin program.
         let mut skin = vec![];
@@ -1609,6 +1612,10 @@ impl ActorSet {
                 if !caster_groups.is_empty() {
                     match crate::map_hair::check_raw28(raw, m) {
                         Ok(_) => {
+                            // The colour mesh is appended below. A cutout-only mesh or one
+                            // without usable raw28 vertices has no entry in this caster list.
+                            debug_assert!(!groups.is_empty());
+                            caster_draw_meshes.push(meshes.len());
                             casters.push(crate::map_actor_shadow::CasterMesh { name: m.name.clone(), render_layer: m.render_layer, raw28: raw.bytes().to_vec(), indices: m.indices.clone(), palette: palette.clone(), groups: caster_groups });
                             sources.casters.push((component.part.clone(), component.variant.clone()));
                         }
@@ -1721,6 +1728,7 @@ impl ActorSet {
             withheld,
             hair,
             casters,
+            caster_draw_meshes: caster_draw_meshes.into(),
             caster_withheld,
             skin,
             zombie_cutouts,
@@ -1848,6 +1856,11 @@ impl ActorSet {
 
     pub fn preview_mesh_visible(&self, index: usize, mask: u32) -> bool {
         self.meshes.get(index).is_some_and(|mesh| mesh.render_layer & mask != 0)
+    }
+
+    /// Colour mesh indices in body caster order. Hair has its own mask and index space.
+    pub fn caster_draw_meshes(&self) -> &[usize] {
+        &self.caster_draw_meshes
     }
 
     /// Draw identities (mesh, first index) of the drawn meshes flagged in `hidden`.
@@ -2265,6 +2278,7 @@ pub(super) fn actor_texture_descriptor(t: &Texture) -> Result<wgpu::TextureDescr
         dimension: wgpu::TextureDimension::D2,
         format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     })
 }
@@ -6027,9 +6041,9 @@ impl PlayerActor {
         } else {
             crate::map_standard::standard_guards(&b)?;
         }
-        crate::map_player::report_once(&mut self.light_reported, &b);
         g.write_root16_via(up, &b)?;
         self.staged = Some(ring.stage(&b)?);
+        crate::map_player::report_once(&mut self.light_reported, &b);
         if self.donor.as_deref().is_some_and(|d| d.starts_with(TERRAIN_DONOR)) {
             self.terrain_donor_frames += 1;
         }
@@ -6499,7 +6513,7 @@ impl PlayerActor {
             "spawn_facing": "path heading 0 (zeroed allocator default; player heading field not individually observed) -> angle pi/4 (original behaviour) -> world (0.7071, 0, 0.7071)",
             "rotation": "unit heading branch (doNotInheritRotation=false: stored override not applied)", "donor_window": self.donor, "withheld_groups": self.set.withheld,
             "frames": self.frames, "rebinds": self.rebinds, "no_donor_frames": self.no_donor_frames, "terrain_donor_frames": self.terrain_donor_frames, "skin_ms": self.skin_ms, "skin_worker": {"on": skin_worker_enabled(), "hits": self.skin_worker_hits, "frame_thread": self.skin_sync_frames}, "hair_ms": self.hair_ms, "hair": self.hair_receipt(), "caster_ms": self.caster_ms, "shadow": self.shadow_receipt(),
-            "lighting": if crate::map_player::enabled() { "face map_player::player_bank over the owner window's donor source bank: setter without unit flag, mask 5, CB1 set 1 (player lights), character adjustment CB2[18]/[19]; CB2[20].y WITHHELD (t44 attenuation pass not produced); donor images 34/35/37" } else { "D2R_PLAYER_LIGHT_BANK=0 diagnostic: MapEnvironment::bank_unit over the owner window's donor source bank (unit-light flag on); donor images 34/35/37" },
+            "lighting": if self.light_reported { "Staged a player bank (mask 5, CB1 set 1, character adjustment CB2[18]/[19], donor CB2[20].y preserved, t44 unavailable)" } else { "No player bank staged for this actor yet" },
             "authored": ["clip looped at rate 1.0 = original rate function (path velocity/256/charstats Run) at base Run9 path velocity 2304 = the host run speed 28.125 HD/s (speed-rate-proof); the clip has no root motion; speed modifiers not modelled", "idle<->run switch without the installed Run_Start/Run_Stop/Run_Turn_180 states or blending (unresolved; actorblend blends only action transitions)", "instant facing to the move direction (turn rates unresolved); heading continuous, not quantized to the 64-direction table (host movement is continuous)"],
             "substitutions": SUBSTITUTIONS.iter().filter(|x| !(x.starts_with("no shadow caster") && self.shadow_bound())).collect::<Vec<_>>()})
     }
@@ -7741,6 +7755,18 @@ mod tests {
             set.casters.iter().any(|c| c.name == "materialset_body_mesh_dead_burnedShape"),
             "opaque body mesh keeps its shadow caster"
         );
+        // Nine layer-16 cutout debris meshes precede the layer-8 claws and body.
+        // A caster ordinal used directly as a colour index would hide both in neutral.
+        assert_eq!(set.caster_draw_meshes(), &[9, 10]);
+        assert_eq!(body.base_layers, 9);
+        let neutral = set.preview_hidden_layers(body.base_layers);
+        let debris = set.preview_hidden_layers((body.base_layers | 16) & !8);
+        for (caster, &draw) in set.caster_draw_meshes().iter().enumerate() {
+            assert_eq!(set.casters[caster].name, set.meshes[draw].name);
+            assert!(neutral.iter().any(|&(mesh, _)| mesh == caster));
+            assert!(!neutral.iter().any(|&(mesh, _)| mesh == draw));
+            assert!(debris.iter().any(|&(mesh, _)| mesh == draw));
+        }
     }
 
     #[test]

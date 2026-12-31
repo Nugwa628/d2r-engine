@@ -13,5 +13,5 @@ pub fn create_shader_module(device:&wgpu::Device,payload:&ShaderPayload,stage:na
         let size=m.entry_points[0].workgroup_size;let l=device.limits();
         need(size[0]<=l.max_compute_workgroup_size_x&&size[1]<=l.max_compute_workgroup_size_y&&size[2]<=l.max_compute_workgroup_size_z&&size.iter().map(|n|u64::from(*n)).product::<u64>()<=u64::from(l.max_compute_invocations_per_workgroup),"actual device workgroup limits")?;
     }
-    Ok(device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("iridia104 final reflected module"),source:wgpu::ShaderSource::Naga(Cow::Owned(m))}))
+    Ok(crate::shader_checks::module(device,wgpu::ShaderModuleDescriptor{label:Some("iridia104 final reflected module"),source:wgpu::ShaderSource::Naga(Cow::Owned(m))}))
 }

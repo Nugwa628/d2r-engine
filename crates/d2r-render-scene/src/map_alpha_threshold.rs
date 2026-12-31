@@ -614,6 +614,7 @@ fn null_view(device: &wgpu::Device, dim: ps::TexDim, depth: bool) -> Result<(wgp
         dimension,
         format: if depth { wgpu::TextureFormat::Depth32Float } else { wgpu::TextureFormat::Rgba8Unorm },
         usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     });
     let v = t.create_view(&wgpu::TextureViewDescriptor { label: Some("1127 typed NULL view"), dimension: Some(dim.view_dimension()), ..Default::default() });

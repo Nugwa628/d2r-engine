@@ -113,7 +113,7 @@ pub fn soft_sidecars(repo: &Path, effect: &mut Arc<ParticleEffect>) -> Result<Ve
 pub fn soft_sidecars_at(source_root: &Path, effect: &mut Arc<ParticleEffect>) -> Result<Vec<(u32, f32, bool)>> {
     let bytes = d2r_assets::gamefiles::read_under(source_root, &effect.key).map_err(|e| bad(format!("{}: {e}", effect.key)))?;
     let program = d2r_particles::pvm::EffectProgram::bind(&bytes).map_err(bad)?;
-    let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(effect.bundle.join("effect.json"))?).map_err(bad)?;
+    let meta: serde_json::Value = serde_json::from_slice(&super::pack::read_file(&effect.bundle.join("effect.json"))?).map_err(bad)?;
     let metas = meta["records"].as_array().ok_or_else(|| bad("records"))?;
     let e = Arc::get_mut(effect).ok_or_else(|| bad("orb effect shared before soft sidecars"))?;
     need(metas.len() == e.records.len(), "effect.json records == effect.d12 records")?;

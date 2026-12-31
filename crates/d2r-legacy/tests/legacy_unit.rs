@@ -986,3 +986,67 @@ fn legacy_viewport_ground_item_projection_pillarbox_and_widescreen() {
     let (wing_sx, wing_sy) = vp_wide.world_to_screen(wing_wx, wing_wy);
     assert!((wing_sx - 120.0).abs() < 1e-2 && (wing_sy - 540.0).abs() < 1e-2);
 }
+
+#[test]
+fn draw_under_actor_sorts_behind_same_depth_normal_actor() {
+    // Two sprites at identical subtile (0, 0): the normal actor is added first, the draw_under actor second.
+    // Because DrawUnderActor has tie-breaker 0 < Actor tie-breaker 3, the normal actor must paint on top.
+    let mut raw_a = build_synthetic_dc6(false);
+    let mut raw_b = build_synthetic_dc6(false);
+    // Replace pixel value 40 in bottom row of raw_a with 120, and raw_b with 200.
+    for b in &mut raw_a {
+        if *b == 40 {
+            *b = 120;
+        }
+    }
+    for b in &mut raw_b {
+        if *b == 40 {
+            *b = 200;
+        }
+    }
+    let dc6_normal = Arc::new(Dc6::parse(&raw_a).expect("parse normal dc6"));
+    let dc6_under = Arc::new(Dc6::parse(&raw_b).expect("parse draw_under dc6"));
+
+    let pl2 = Pl2::synthetic_from_palette(Palette::grayscale());
+    let mut renderer = LegacyRenderer::new(LegacyRenderConfig {
+        resolution: LegacyResolution::Res640x480,
+        lighting_quality: LegacyLightingQuality::Low,
+        gamma: 100,
+        contrast: 100,
+        ..LegacyRenderConfig::default()
+    });
+    let mut scene = LegacyScene::default();
+    scene.ambient_light = 31;
+    let mut normal = LegacyActor::new(
+        0.0,
+        0.0,
+        LegacyActorSprite::Dc6 {
+            sprite: dc6_normal,
+            direction: 0,
+            frame: 0,
+            palshift: None,
+            blend: LegacyBlendMode::Opaque,
+        },
+    );
+    normal.cast_shadow = false;
+    scene.actors.push(normal);
+
+    let mut under = LegacyActor::new(
+        0.0,
+        0.0,
+        LegacyActorSprite::Dc6 {
+            sprite: dc6_under,
+            direction: 0,
+            frame: 0,
+            palshift: None,
+            blend: LegacyBlendMode::Opaque,
+        },
+    );
+    under.cast_shadow = false;
+    under.draw_under = true;
+    scene.actors.push(under);
+
+    let frame = renderer.render(&scene, &pl2, 0.0, 0.0);
+    // Bottom row at y=244, x=318: normal actor (120) must overwrite draw_under actor (200).
+    assert_eq!(frame.indexed[244 * 640 + 318], 120);
+}

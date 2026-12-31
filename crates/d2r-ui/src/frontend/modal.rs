@@ -52,6 +52,17 @@ impl Modal {
 
     /// Draws the modal; Some(true) on Confirm (or Enter), Some(false) on Dismiss (or Escape).
     pub fn draw(&mut self, ui: &mut Ui<'_>, tree: &Tree, enter: bool, escape: bool) -> Option<bool> {
+        self.draw_with_centered_ok(ui, tree, enter, escape, false)
+    }
+
+    fn centered_x(&self, origin: f32, width: f32, button: f32) -> Option<f32> {
+        (self.dismiss.is_none() && self.hold_s.is_none()
+            && origin.is_finite() && width.is_finite() && button > 0. && width >= button)
+            .then(|| (origin + (width - button) * 0.5).round())
+    }
+
+    /// Opt in for notices. Preserve the layout for paired buttons and hold actions.
+    pub fn draw_with_centered_ok(&mut self, ui: &mut Ui<'_>, tree: &Tree, enter: bool, escape: bool, center: bool) -> Option<bool> {
         // the modal takes the whole screen's clicks (HYPOTHESIS: the original dims nothing; ClickCatcher covers the
         // frame only, the panels below are blocked by the host while the modal is open)
         let mut out = None;
@@ -66,7 +77,13 @@ impl Modal {
                 }
                 "Confirm" => {
                     let sheet = n.str("filename").unwrap_or("");
-                    let at = tree::origin(ui, n, [0., 0.]);
+                    let mut at = tree::origin(ui, n, [0., 0.]);
+                    // Drawing and hit testing use this same origin.
+                    if center && let Some(r) = Self::frame_rect(ui, tree)
+                        && let Some(x) = self.centered_x(r.x, r.w, ui.sheet_px(sheet)[0])
+                    {
+                        at[0] = x;
+                    }
                     let style = crate::style::button_text(&n.fields).align(crate::text::HAlign::Center, crate::text::VAlign::Center);
                     match self.hold_s {
                         Some(need) => {
@@ -181,6 +198,19 @@ fn draw_wrapped_prompt(ui: &mut Ui<'_>, text: &str, style: &crate::text::Style, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_ok_uses_frame_center_and_keeps_other_layouts() {
+        let mut m = Modal::message("Notice");
+        assert_eq!(m.centered_x(15., 201., 60.), Some(86.));
+        assert_eq!(m.centered_x(15., 201., 0.), None);
+        assert_eq!(m.centered_x(15., 50., 60.), None);
+        m.hold_s = Some(5.);
+        assert_eq!(m.centered_x(15., 201., 60.), None);
+        m.hold_s = None;
+        m.dismiss = Some("Back".into());
+        assert_eq!(m.centered_x(15., 201., 60.), None);
+    }
 
     #[test]
     fn delete_hold_countdown_runs_five_to_one() {

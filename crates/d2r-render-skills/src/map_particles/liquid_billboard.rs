@@ -27,8 +27,10 @@ pub const MATERIAL_BYTES: usize = 296;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LiquidBillboardParticle {
     pub position: [f32; 3],
-    /// The VM scalar Size is the half width. Axis0 supplies the full height.
+    /// Scalar half width, also the half height for screen-aligned quads.
     pub size: f32,
+    /// Orientation column. Screen distortion quads bind scalar Rotation in
+    /// lane 0 instead of Axis0. The remaining lanes are unused in that mode.
     pub axis0: [f32; 3],
     pub roughness: f32,
     pub normal_intensity: f32,
@@ -116,9 +118,16 @@ impl LiquidPacket {
     pub fn screen_color(rows: &[ScreenColorRow], world: &M4, view: &M4, projection: &M4,
         material: &LiquidMaterial) -> Result<Option<Self>>
     {
-        use d2r_particles::normal_bend::{CORNERS, billboard};
         need(material.mode() == 0 && !material.2, "expected screen color liquid material")?;
-        if rows.is_empty() { return Ok(None); }
+        Self::screen(rows.iter().map(|r| (&r.fields, r.rotation, Some(r.color_uv))), world, view, projection, material)
+    }
+
+    fn screen<'a>(
+        rows: impl ExactSizeIterator<Item = (&'a LiquidBillboardParticle, f32, Option<[f32; 4]>)>,
+        world: &M4, view: &M4, projection: &M4, material: &LiquidMaterial,
+    ) -> Result<Option<Self>> {
+        use d2r_particles::normal_bend::{CORNERS, billboard};
+        if rows.len() == 0 { return Ok(None); }
         need(rows.len() <= MAX_QUADS, "screen liquid quad limit")?;
         let (vertex_camera, _) = vertex_camera(world, view, projection)?;
         let inv = inverse(&mat(world, view))?;
@@ -135,15 +144,14 @@ impl LiquidPacket {
         packet.material[30] = 0;
         packet.material[31] = rows.len() as u32;
         packet.material[32] = rows.len() as u32;
-        for (i, row) in rows.iter().enumerate() {
+        for (i, (p, rotation, color_uv)) in rows.enumerate() {
             // Same inverse-view rows, scalar half-extent and rotation as
             // export_frame. This request has NormalBend disabled.
-            let p = &row.fields;
-            let (sin, cos) = (row.rotation as f64).sin_cos();
+            let (sin, cos) = (rotation as f64).sin_cos();
             let (s, t) = (sin as f32, cos as f32);
             let right: [f32; 3] = std::array::from_fn(|j| (a[j] as f64 * t as f64 + b[j] as f64 * s as f64) as f32);
             let up: [f32; 3] = std::array::from_fn(|j| (b[j] as f64 * t as f64 - a[j] as f64 * s as f64) as f32);
-            for ((x, y), corner) in CORNERS.into_iter().zip(billboard(a, b, c, 0., row.rotation, 1.)) {
+            for ((x, y), corner) in CORNERS.into_iter().zip(billboard(a, b, c, 0., rotation, 1.)) {
                 packet.vertices.push(LiquidVertex {
                     position: std::array::from_fn(|j| p.position[j] + p.size * (x * right[j] + y * up[j])),
                     normal: corner.normal,
@@ -151,8 +159,14 @@ impl LiquidPacket {
                     uv: [(x + 1.) * 0.5, (1. - y) * 0.5],
                 });
             }
-            // The same VS word 51 and float4 addressing as a color-map ribbon.
-            let extra = ribbon::NodeFields { color_map: true, color_map_uv: row.color_uv, ..Default::default() };
+            // Screen quads reuse the ribbon writer's VS offsets. Distortion
+            // uses words 41/57, while a color map uses word 51.
+            let extra = ribbon::NodeFields {
+                uv: material.2,
+                color_map: color_uv.is_some(),
+                color_map_uv: color_uv.unwrap_or_default(),
+                ..Default::default()
+            };
             put_entry(&mut packet.material, &mut packet.stream[..], i, p, Some(&extra));
         }
         Ok(Some(packet))
@@ -170,6 +184,9 @@ impl LiquidPacket {
         projection: &M4,
         material: &LiquidMaterial,
     ) -> Result<Option<Self>> {
+        if material.mode() == 0 && material.2 {
+            return Self::screen(rows.iter().map(|p| (p, p.axis0[0], None)), world, view, projection, material);
+        }
         Self::pack_mode(rows, world, view, projection, material.0, material.1, material.2)
     }
 

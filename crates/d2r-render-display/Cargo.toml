@@ -14,7 +14,7 @@ autobenches = false
 d2r-render-map = { path = "../d2r-render-map" }
 wgpu = { workspace = true, optional = true }
 # bundles D1: the patched wgpu-hal's per-thread hal call timing (timeline, timing only).
-wgpu-hal = { version = "=30.0.1", default-features = false, optional = true }
+wgpu-hal = { version = "=31.0.0", default-features = false, optional = true }
 naga.workspace = true
 # profiling Part O: sink for wgpu-hal / wgpu-core log lines (names a failing D3D12 allocation).
 log = "0.4"
@@ -105,5 +105,8 @@ windows = { version = "0.62", default-features = false, features = ["Win32_Graph
 windows-core = { version = "0.62", default-features = false, optional = true }
 libloading = { version = "0.8", optional = true }
 
-[target.'cfg(not(windows))'.dependencies]
+[target.'cfg(target_vendor = "apple")'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["metal"] }
+
+[target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]
 wgpu = { workspace = true, optional = true, features = ["vulkan"] }

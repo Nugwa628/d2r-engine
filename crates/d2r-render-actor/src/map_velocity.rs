@@ -414,9 +414,16 @@ impl ActorVelocity {
 
     /// Records the instance's velocity draws into the open velocity pass. Returns the draw count.
     pub fn record(&self, inst: &VelocityInstance, pass: &mut wgpu::RenderPass<'_>) -> usize {
+        self.record_filtered(inst, pass, |_| false)
+    }
+
+    fn record_filtered(&self, inst: &VelocityInstance, pass: &mut wgpu::RenderPass<'_>, hidden: impl Fn(usize) -> bool) -> usize {
         let mut n = 0;
         let mut bound = usize::MAX;
-        for (m, vs) in self.meshes.iter().zip(&inst.vs) {
+        for (mi, (m, vs)) in self.meshes.iter().zip(&inst.vs).enumerate() {
+            if hidden(mi) {
+                continue;
+            }
             pass.set_vertex_buffer(0, m.vb.slice(..));
             pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
             pass.set_bind_group(0, vs, &[]);
@@ -531,13 +538,18 @@ impl InstanceVelocity {
     }
     /// The staged frame's draws (none when the instance was not staged this frame).
     pub fn record(&mut self, shared: Option<&ActorVelocity>, pass: &mut wgpu::RenderPass<'_>) -> usize {
+        self.record_filtered(shared, pass, |_| false)
+    }
+
+    /// Body meshes use the caster order, followed by hair in its own order.
+    pub fn record_filtered(&mut self, shared: Option<&ActorVelocity>, pass: &mut wgpu::RenderPass<'_>, hidden: impl Fn(usize) -> bool) -> usize {
         if !std::mem::take(&mut self.staged) {
             return 0;
         }
         match (shared, &self.inst) {
             (Some(s), Some(i)) => {
                 self.last_gameplay_frame = GAMEPLAY_NR_FRAME.get().map(|frame| frame.ordinal);
-                s.record(i, pass)
+                s.record_filtered(i, pass, hidden)
             }
             _ => 0,
         }

@@ -284,6 +284,69 @@ mod legacy {
     }
 }
 
+#[test]
+fn nested_prefab_assembly_matches_legacy_cold_and_warm() {
+    use d2r_assets::source::{AssetBytes, AssetSource};
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    // Both assemblers get one read per file. A fresh reader on the warm
+    // expansion cache must reproduce the manifest without any source reads.
+    #[derive(Clone)]
+    struct Once(HashMap<&'static str, AssetBytes>);
+    impl AssetSource for Once {
+        fn read(&mut self, name: &str) -> d2r_assets::Result<AssetBytes> {
+            self.0.remove(name).ok_or_else(|| d2r_assets::Error(format!("unexpected read of {name}")))
+        }
+    }
+
+    let parent = "data/hd/env/preset/test/court.json";
+    let child = "data/hd/env/test/pillar.json";
+    let model = "data/test/stone.model";
+    // Only the parent IDs distinguish the two paths to the same model.
+    let place = |id: u32| json!({"name": "pillar", "id": id, "components": [
+        {"type": "PrefabPlacementDefinitionComponent", "prefab": child}
+    ]});
+    let stone = json!({"type": "ModelDefinitionComponent", "filename": model});
+    let preset = json!({
+        "entities": [place(1), {"name": "missing"}, {"name": "not an array", "components": stone}, place(2)],
+        "terrain": {"name": "ground", "id": 3, "components": [stone, {"type": "TerrainStampDefinitionComponent"}]},
+        "biomeFilename": "court", "perTileBiomeOverrides": [{"tile": [1, 2]}],
+        "specialTiles": {"stone.dt1": [{"name": "stone_1", "presetFilename": child}]}
+    });
+    let prefab = json!({"entities": [{"name": "stone", "id": 4, "components": [
+        {"type": "TransformDefinitionComponent", "inheritOnlyPosition": true}, stone
+    ]}]});
+    let mut source = Once(HashMap::from([
+        (parent, AssetBytes::new(parent, serde_json::to_vec(&preset).unwrap())),
+        (child, AssetBytes::new(child, serde_json::to_vec(&prefab).unwrap())),
+    ]));
+    let catalog = InstalledCatalog::from_paths([parent, child, model].map(String::from));
+    let presets = PresetFiles::from_lvlprest_txt(
+        "Def\tFile1\tFile2\tFile3\tFile4\tFile5\tFile6\n1\ttest/court.ds1\t\t\t\t\t\n",
+    ).unwrap();
+    let inputs = AssemblyInputs { catalog: &catalog, presets: &presets };
+    let layout = json!({"seed": 7, "gridWidth": 2, "gridHeight": 1, "tiles": [
+        {"def": 1, "fileIndex": 0, "x": 0, "y": 0}, {"def": 1, "fileIndex": 0, "x": 1, "y": 0}
+    ]});
+    let origin = [1024, 1024];
+    let mut reference = source.clone();
+    let mut legacy_reader = legacy::Reader { source: &mut reference, cache: Default::default() };
+    let expected = legacy::assemble(&layout, origin, &inputs, &mut legacy_reader);
+    assert_eq!(expected["placements"].as_array().unwrap().len(), 6);
+    assert_eq!(expected["entities"].as_array().unwrap().len(), 14);
+    assert_eq!(expected["issues"].as_array().unwrap().len(), 2);
+    let bytes = serde_json::to_vec(&expected).unwrap();
+    let cache = ExpansionCache::default();
+    for pass in ["cold", "warm"] {
+        let actual = assemble_typed(&layout, origin, &inputs, &mut DefinitionReader::with_cache(&mut source, cache.clone()))
+            .unwrap().to_json();
+        assert!(source.0.is_empty(), "{pass} source files");
+        assert_eq!(actual, expected, "{pass} manifest");
+        assert!(serde_json::to_vec(&actual).unwrap() == bytes, "{pass} JSON order");
+    }
+}
+
 /// 928b: the typed assembler's JSON emitter is byte-equal to the former Value
 /// assembler on region-5 pieces 0..4 and on endless pieces outside region-5 (negative
 /// and far indices), cold and with a warm shared expansion cache; the typed consumers

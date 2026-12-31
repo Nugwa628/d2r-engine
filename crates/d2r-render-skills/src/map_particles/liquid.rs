@@ -3,7 +3,7 @@
 //! omits every liquid renderer and this module draws them from the live cast instance instead: the original
 //! `vs_popcorn_liquid_v` / `ps_popcorn_liquid_billboard_p` pair, the renderer's own textures and material words
 //! (`liquid_billboard`, generalized from the Duriel adapter), quads expanded on the CPU by the native billboarder
-//! (modes 2, 3 and 5), drawn in the scene's weighted accumulation pass before the original resolve with the scene's
+//! (modes 0, 2, 3 and 5), drawn in the scene's weighted accumulation pass before the original resolve with the scene's
 //! shared lit particle inputs. A renderer outside the ported request (features, other modes, transparency types)
 //! is refused (UNRESOLVED, counted, one console line per program), never replaced.
 //! `D2R_LIQUID=0` off: the former pack (clip and Corpse Explosion liquid omitted, the rest packed as Uber).
@@ -96,7 +96,7 @@ pub fn live(key: &str, inst: &EffectInstance) -> bool {
 }
 
 /// The 15 renderer inputs (17 with the UV_DISTORTION request) the receiver reads per live particle: (semantic, field name, native type). Semantic 2
-/// enables a particle; 0, 1, 4 position, size, Axis0; the rest the eleven liquid streams.
+/// enables a particle; 0, 1, 4 position, size, Axis0 (screen quads use Rotation 6 instead); the rest the eleven liquid streams.
 const COLUMNS: [(u32, &str, u32); 17] = [
     (2, "", 1), (0, "", 33), (1, "", 31), (4, "", 33),
     (105, "Liquid.Roughness", 31), (102, "Liquid.NormalIntensity", 31),
@@ -111,7 +111,7 @@ const COLUMNS: [(u32, &str, u32); 17] = [
 const UV_COLUMNS: usize = 2;
 /// Mode 5 (plane aligned): Axis1, Rotation and Size2D (semantics 5, 6, 7).
 const PLANE5_AXIS1: (u32, &str, u32) = (5, "", 33);
-const PLANE5_ROTATION: (u32, &str, u32) = (6, "", 31);
+const ROTATION: (u32, &str, u32) = (6, "", 31);
 const PLANE5_SIZE2D: (u32, &str, u32) = (7, "", 32);
 
 /// The ribbon inputs in place of the billboard ones (enabled 2, position 0, half width 1, axis 8),
@@ -168,13 +168,18 @@ pub fn liquid_renderers(program: &EffectProgram) -> Vec<(usize, usize)> {
 impl Renderer {
     pub(super) fn bind_source(plans: &[capture::LayerPlan], s: &LiquidSources) -> Result<Self> {
         let (layer, renderer) = s.at;
-        let mut bound = Self::bind_with_ribbon(
+        let screen = s.mode == 0 && s.ribbon.is_none();
+        if screen {
+            need(s.uv && s.registers == [10, 11, 12, 13, 16], "expected screen distortion liquid material")?;
+        }
+        let mut bound = Self::bind_columns(
             plans,
             layer,
             renderer,
             s.uv,
             (s.mode == 5).then_some(s.size2d),
             s.ribbon.as_ref(),
+            screen,
         )?;
         if s.dissolve_plane() {
             need(s.mode == 5 && s.uv, "liquid dissolve requires a UV plane")?;
@@ -209,6 +214,10 @@ impl Renderer {
     /// Axis0; a CustomTextureU field is matched by name (its semantic follows the renderer's input ordinals).
     /// `plane5` = Some(EnableSize2D) for a mode 5 billboard (never a ribbon: ribbon modes are 0, 1 and 2).
     pub fn bind_with_ribbon(plans: &[capture::LayerPlan], layer: usize, renderer: usize, uv: bool, plane5: Option<bool>, ribbon: Option<&super::liquid_billboard::ribbon::RibbonRequest>) -> Result<Self> {
+        Self::bind_columns(plans, layer, renderer, uv, plane5, ribbon, false)
+    }
+
+    fn bind_columns(plans: &[capture::LayerPlan], layer: usize, renderer: usize, uv: bool, plane5: Option<bool>, ribbon: Option<&super::liquid_billboard::ribbon::RibbonRequest>, screen: bool) -> Result<Self> {
         let plan = plans.get(layer).ok_or_else(|| bad(format!("liquid layer {layer} plan")))?;
         let find = |semantic: u32, name: &str, ty: u32, by_name: bool| {
             plan.inputs
@@ -217,7 +226,11 @@ impl Renderer {
                 .and_then(|p| p.slot.map(|s| Input::Slot(usize::from(s))).or(p.constant.map(Input::Constant)))
         };
         let mut inputs = [Input::Constant([0; 4]); COLUMNS.len()];
-        for (i, (binding, (semantic, name, ty))) in inputs.iter_mut().zip(COLUMNS).take(COLUMNS.len() - if uv { 0 } else { UV_COLUMNS }).enumerate() {
+        let mut columns = COLUMNS;
+        if screen {
+            columns[3] = ROTATION;
+        }
+        for (i, (binding, (semantic, name, ty))) in inputs.iter_mut().zip(columns).take(COLUMNS.len() - if uv { 0 } else { UV_COLUMNS }).enumerate() {
             // The ribbon has no Axis0 (column 3): its axis is the ribbon column of semantic 8.
             if ribbon.is_some() && i == 3 {
                 continue;
@@ -231,7 +244,7 @@ impl Renderer {
         let plane5 = match plane5 {
             Some(size2d) => Some(([
                 required(PLANE5_AXIS1)?,
-                find(PLANE5_ROTATION.0, PLANE5_ROTATION.1, PLANE5_ROTATION.2, false).unwrap_or(Input::Constant([0; 4])),
+                find(ROTATION.0, ROTATION.1, ROTATION.2, false).unwrap_or(Input::Constant([0; 4])),
                 if size2d { required(PLANE5_SIZE2D)? } else { Input::Constant([0; 4]) },
             ], size2d)),
             None => None,
@@ -406,7 +419,7 @@ impl ScreenColorRenderer {
         }
         Ok(Self {
             base: Renderer { layer, renderer, inputs, plane5: None, dissolve_slots: None, ribbon: None },
-            rotation: bind((6, "", 31))?,
+            rotation: bind(ROTATION)?,
             color_uv: bind((111, "LiquidColorMap.ColorMapUVScaleAndOffset", 34))?,
         })
     }
@@ -899,19 +912,31 @@ mod tests {
             const { std::cell::RefCell::new(None) };
     }
 
-    /// One isolated weighted pass. Zero light inputs exercise binding and submission only.
+    /// Count enabled VM particles independently of the receiver's row extraction.
+    #[cfg(feature = "map-viewer")]
+    fn enabled_quads(inst: &EffectInstance, plans: &[capture::LayerPlan], layer: usize) -> u32 {
+        use crate::map_particles::live_skull::input_words;
+        let input = plans[layer].inputs.iter()
+            .find(|i| i.renderer == 0 && i.semantic == 2 && i.name.is_empty()).unwrap();
+        assert_eq!(input.native_type, 1);
+        let pool = &inst.pools[layer];
+        let mut quads = 0u32;
+        for (i, p) in pool.particles.iter().enumerate().filter(|(_, p)| !p.is_dead()) {
+            let ext = &pool.ext[i * pool.ext_count..(i + 1) * pool.ext_count];
+            quads += u32::from(input_words(input, ext, p.source_identity).unwrap()[0] != 0);
+        }
+        quads
+    }
+
     #[cfg(feature = "map-viewer")]
     #[test]
     #[ignore = "requires gpu_run, installed vine program, and the product shader translator"]
     fn installed_vine_liquid_submission() {
-        use crate::map_particles::{diablo::CLASSIC_HZ, particle_gpu, ident, translate};
-        use crate::world_device::{open_world_device, plain_vulkan_owner};
+        use crate::map_particles::{diablo::CLASSIC_HZ, liquid_billboard::{VS_PATH, PS_PATH}};
         use d2r_particles::pvm::{InstanceConfig, SeedPolicy, SlotRule};
-        use wgpu::{BufferUsages, TextureDimension, TextureFormat, TextureUsages, TextureViewDimension};
 
         const KEY: &str = "data/hd/vfx/particles/missiles/expansion_pod_death_1/vfx_vine_beast_death.particles";
         let game = d2r_assets::gamefiles::require();
-        use crate::map_particles::{liquid_billboard::{VS_PATH, PS_PATH}, live_skull::input_words};
         assert!(on(), "liquid receiver disabled");
         assert!(!d2r_assets::gamefiles::mirror_enabled(), "requires direct installed CASC");
         let bytes = game.read(KEY).unwrap();
@@ -938,21 +963,128 @@ mod tests {
             inst.tick_frame(1. / 60.).unwrap();
         }
         assert_eq!(inst.alive(13), 0);
-        // Independently count the VM enable words, before the receiver extracts its rows.
         let expected = [8usize, 9].map(|layer| {
-            let input = plans[layer].inputs.iter()
-                .find(|i| i.renderer == 0 && i.semantic == 2 && i.name.is_empty()).unwrap();
-            assert_eq!(input.native_type, 1);
-            let pool = &inst.pools[layer];
-            let mut quads = 0u32;
-            for (i, p) in pool.particles.iter().enumerate().filter(|(_, p)| !p.is_dead()) {
-                let ext = &pool.ext[i * pool.ext_count..(i + 1) * pool.ext_count];
-                quads += u32::from(input_words(input, ext, p.source_identity).unwrap()[0] != 0);
-            }
+            let quads = enabled_quads(&inst, &plans, layer);
             assert!((1..=MAX_QUADS).contains(&(quads as usize)), "L{layer} enabled={quads}");
             ((layer, 0usize), quads, 6 * quads)
         });
-        let world = open_world_device("dx12", false, "vine liquid", &plain_vulkan_owner).unwrap();
+        submit_liquid(KEY, &inst, &expected, "PODSUBMIT", &digest, 16, |receiver| {
+            for ((loaded, _, _, _), mask) in receiver.frame.iter().zip([
+                "mask/T_FX_FlatBottomGradient.texture", "fluid/T_FX_BloodDroplet_03_Mono.texture",
+            ]) {
+                let s = &loaded.sources;
+                assert_eq!(s.mode, 5);
+                assert!(s.uv && !s.size2d && s.dissolve_plane());
+                assert_eq!(s.registers, [10, 11, 12, 13, 16, 18]);
+                assert_eq!(s.textures[1].0, format!("data/hd/vfx/textures/{mask}"));
+                let material = s.full_resolution_material_at(transparency_quality(), 3).unwrap();
+                assert_eq!((material.words()[24], material.words()[26]), (1, 0));
+                assert_eq!(s.shaders.each_ref().map(|id| id.path.as_str()), [VS_PATH, PS_PATH]);
+                assert_eq!(s.shaders.each_ref().map(|id| id.dxbc_sha256.as_str()), [
+                    "2800ccefd5ddf98cb24a2becdfc2931f11b23437905334f4699b0fed992f412f",
+                    "554917329a0cb9b2be24196f3a9916291977cf1c7f4bd0585ce6d7009ef6aa06",
+                ]);
+            }
+        });
+    }
+
+    const MAGGOT_SPIT: &str =
+        "data/hd/vfx/particles/missiles/sand_maggot_goo_spit/sand_maggot_goo_spit.particles";
+
+    /// Follow the actual missile row and HD entity until the VM emits the first
+    /// enabled droplet. Neither the VM pool nor the event queue is injected.
+    #[cfg(feature = "map-viewer")]
+    fn sand_maggot_frame() -> (EffectInstance, String, u32, u32) {
+        use crate::map_particles::{cast, diablo::heading_quat};
+        assert!(on(), "liquid receiver disabled");
+        assert!(!d2r_assets::gamefiles::mirror_enabled(), "requires direct installed CASC");
+        let game = d2r_assets::gamefiles::require();
+        let read = |path: &str| game.read(path).map_err(|e| e.to_string());
+        let missiles = cast::tsv_rows(&read(cast::MISSILES_TXT).unwrap());
+        let row = missiles.iter().find(|r| r["Missile"] == "goospit5").unwrap();
+        let map = cast::json_of(&read, cast::MISSILES_JSON).unwrap();
+        let plan = cast::missile_unit_plan(&read, &map, row, 0, "goospit5", cast::Creation::Single, 0).unwrap();
+        assert!(plan.program.eq_ignore_ascii_case(MAGGOT_SPIT));
+        assert_eq!((plan.vel, plan.accel, plan.range_frames), (10, 0, 24.));
+        let bytes = game.read(MAGGOT_SPIT).unwrap();
+        assert!(game.holds_bytes(MAGGOT_SPIT, &bytes));
+        let digest = d2r_assets::prepared::sha256_hex(&bytes);
+        let program = Arc::new(EffectProgram::bind(&bytes).unwrap());
+        let plans = capture::plan(&program).unwrap();
+        assert!(liquid_renderers(&program).contains(&(9, 0)));
+        let cfg = cast::missile_instance_config(3, 0, plan.range_frames);
+        let mut inst = cast::new_instance(program, cfg).unwrap();
+        let speed = plan.speed_world_per_s;
+        let range = plan.range_s();
+        let hard_kill = cast::missile_hard_kill_end(MAGGOT_SPIT);
+        let heading = heading_quat([0., 0., 1.]);
+        let mut peak = 0;
+        for tick in 1..=240 {
+            let t = (tick - 1) as f32 / 60.;
+            if t >= range && hard_kill {
+                break;
+            }
+            inst.set_owner_velocity([0., 0., if t < range { speed } else { 0. }]);
+            inst.set_owner_pose([0., 0., speed * t.min(range)], heading);
+            inst.tick_frame(1. / 60.).unwrap();
+            peak = peak.max(inst.alive(9));
+            let n = enabled_quads(&inst, &plans, 9);
+            if n > 0 {
+                assert!(n as usize <= MAX_QUADS);
+                println!("MAGGOTFRAME program={digest} seed=3 tick={tick} speed={speed} range={range} enabled={n}");
+                return (inst, digest, tick, n);
+            }
+        }
+        panic!("no enabled Sand Maggot spit L9/R0 droplet, peak live={peak}, hard_kill={hard_kill}");
+    }
+
+    #[cfg(feature = "map-viewer")]
+    #[test]
+    #[ignore = "reads the installed Sand Maggot missile row, entity and particle program"]
+    fn installed_sand_maggot_spit_frame() {
+        let _ = sand_maggot_frame();
+    }
+
+    #[cfg(feature = "map-viewer")]
+    #[test]
+    #[ignore = "requires gpu_run, D2R_LIQUID_RIBBON=0, installed game and product shader translator"]
+    fn installed_sand_maggot_spit_submission() {
+        use crate::map_particles::liquid_billboard::{VS_PATH, PS_PATH};
+        assert!(!ribbon_on(), "set D2R_LIQUID_RIBBON=0 to isolate the L9 billboard");
+        assert_eq!(transparency_quality(), 5);
+        let (inst, digest, tick, n) = sand_maggot_frame();
+        assert_eq!(liquid_renderers(&inst.program), [(9, 0)]);
+        submit_liquid(MAGGOT_SPIT, &inst, &[((9, 0), n, n * 6)], "MAGGOTSUBMIT", &digest, tick, |receiver| {
+            let s = &receiver.frame[0].0.sources;
+            assert_eq!(s.mode, 0);
+            assert!(s.uv && !s.size2d && s.ribbon.is_none());
+            assert_eq!(s.registers, [10, 11, 12, 13, 16]);
+            assert!(s.textures[1].0.ends_with("T_FX_BloodDroplet_Mono.texture"));
+            assert!(s.textures[4].0.ends_with("T_FX_goopy_distortion_02.texture"));
+            let material = s.full_resolution_material_at(transparency_quality(), 3).unwrap();
+            assert_eq!((material.words()[24], material.words()[26]), (0, 1));
+            assert_eq!(s.shaders.each_ref().map(|id| id.path.as_str()), [VS_PATH, PS_PATH]);
+            println!("MAGGOTPAIR quality={} VS={} PS={}", transparency_quality(),
+                s.shaders[0].dxbc_sha256, s.shaders[1].dxbc_sha256);
+        });
+    }
+
+    /// One isolated weighted pass. Zero light inputs exercise binding and submission only.
+    #[cfg(feature = "map-viewer")]
+    fn submit_liquid(
+        key: &str,
+        inst: &EffectInstance,
+        expected: &[((usize, usize), u32, u32)],
+        marker: &str,
+        digest: &str,
+        tick: u32,
+        check: impl FnOnce(&Receiver),
+    ) {
+        use crate::map_particles::{particle_gpu, ident, translate};
+        use crate::world_device::{open_world_device, plain_vulkan_owner};
+        use wgpu::{BufferUsages, TextureDimension, TextureFormat, TextureUsages, TextureViewDimension};
+        let game = d2r_assets::gamefiles::require();
+        let world = open_world_device("dx12", false, "liquid submission", &plain_vulkan_owner).unwrap();
         assert_eq!(world.info.backend, wgpu::Backend::Dx12);
         let (device, queue) = (&world.device, &world.queue);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -984,6 +1116,7 @@ mod tests {
                 dimension,
                 format,
                 usage,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             })
         };
@@ -1011,7 +1144,7 @@ mod tests {
                 .update(
                     device,
                     queue,
-                    std::iter::once((KEY, &inst, ident())),
+                    std::iter::once((key, inst, ident())),
                     &translate([0., -1., -12.]),
                     &ident(),
                     Some(&lit),
@@ -1031,25 +1164,10 @@ mod tests {
             .iter()
             .map(|(r, _, draws, _)| (r.sources.at, draws.len()))
             .collect();
-        assert_eq!(prepared, [((8, 0), 1), ((9, 0), 1)]);
-        assert_eq!((receiver.stats.programs, receiver.stats.renderers, receiver.stats.draws), (1, 2, 2));
+        assert_eq!(prepared, expected.iter().map(|x| (x.0, 1)).collect::<Vec<_>>());
+        assert_eq!((receiver.stats.programs, receiver.stats.renderers, receiver.stats.draws), (1, expected.len(), expected.len()));
         assert_eq!(receiver.stats.quads, expected.iter().map(|x| x.1 as usize).sum::<usize>());
-        for ((loaded, _, _, _), mask) in receiver.frame.iter().zip([
-            "mask/T_FX_FlatBottomGradient.texture", "fluid/T_FX_BloodDroplet_03_Mono.texture",
-        ]) {
-            let s = &loaded.sources;
-            assert_eq!(s.mode, 5);
-            assert!(s.uv && !s.size2d && s.dissolve_plane());
-            assert_eq!(s.registers, [10, 11, 12, 13, 16, 18]);
-            assert_eq!(s.textures[1].0, format!("data/hd/vfx/textures/{mask}"));
-            let material = s.full_resolution_material_at(transparency_quality(), 3).unwrap();
-            assert_eq!((material.words()[24], material.words()[26]), (1, 0));
-            assert_eq!(s.shaders.each_ref().map(|id| id.path.as_str()), [VS_PATH, PS_PATH]);
-            assert_eq!(s.shaders.each_ref().map(|id| id.dxbc_sha256.as_str()), [
-                "2800ccefd5ddf98cb24a2becdfc2931f11b23437905334f4699b0fed992f412f",
-                "554917329a0cb9b2be24196f3a9916291977cf1c7f4bd0585ce6d7009ef6aa06",
-            ]);
-        }
+        check(&receiver);
 
         let target = |format| {
             texture(format, TextureUsages::RENDER_ATTACHMENT, TextureDimension::D2, 1).create_view(&Default::default())
@@ -1073,7 +1191,7 @@ mod tests {
         let mut encoder = device.create_command_encoder(&Default::default());
         let encoded = {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("vine liquid submission"),
+                label: Some("liquid submission"),
                 color_attachments: &colors,
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
@@ -1086,9 +1204,9 @@ mod tests {
             receiver.encode(&mut pass)
         };
         let observed = ENCODED_DRAWS.with(|p| p.take().unwrap());
-        assert_eq!(encoded, 2);
+        assert_eq!(encoded, expected.len());
         assert_eq!(observed, expected, "layer, quads and indices must match live VM inputs");
-        let submission = queue.submit([encoder.finish()]);
+        let submission = queue.submit([encoder.finish()]).expect("GPU test submission failed");
         let receipt = format!("{submission:?}");
         device
             .poll(wgpu::PollType::Wait {
@@ -1097,10 +1215,10 @@ mod tests {
             })
             .unwrap();
         if let Some(error) = crate::block_on(scope.pop()) {
-            panic!("vine liquid submission {receipt}: {error}");
+            panic!("{key} liquid submission {receipt}: {error}");
         }
         println!(
-            "PODSUBMIT completed={receipt} program={digest} seed=3 tick=16 prepared={prepared:?} indexed={observed:?} draws={encoded} quads={}",
+            "{marker} completed={receipt} program={digest} seed=3 tick={tick} prepared={prepared:?} indexed={observed:?} draws={encoded} quads={}",
             receiver.stats.quads
         );
     }
@@ -1204,7 +1322,7 @@ mod tests {
         ("data/hd/vfx/particles/character/enemy/nihlathakboss/vfx_nihlathakboss_death_blood.particles", &[8]),
         ("data/hd/vfx/particles/env/act3/travincal/fx_act3travincal_bloodslide.particles", &[4, 5]),
         ("data/hd/vfx/particles/missiles/poison_left/poison_ball_left.particles", &[2]),
-        ("data/hd/vfx/particles/missiles/sand_maggot_goo_spit/sand_maggot_goo_spit.particles", &[5]),
+        (MAGGOT_SPIT, &[5]),
     ];
 
     /// The installed liquid ribbons the receiver refuses (they stay omitted with the pack's ribbon

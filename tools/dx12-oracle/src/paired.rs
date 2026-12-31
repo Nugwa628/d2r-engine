@@ -488,6 +488,7 @@ fn execute_inner(f: &Fixture, output: &Path, started: Instant) -> Result<()> {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         queue.write_texture(
@@ -649,6 +650,7 @@ fn execute_inner(f: &Fixture, output: &Path, started: Instant) -> Result<()> {
             dimension: wgpu::TextureDimension::D2,
             format,
             usage,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         })
     };
@@ -760,7 +762,9 @@ fn execute_inner(f: &Fixture, output: &Path, started: Instant) -> Result<()> {
         },
         depth.size(),
     );
-    let submission = queue.submit([encoder.finish()]);
+    let submission = queue
+        .submit([encoder.finish()])
+        .ok_or("paired draw submission failed")?;
     let mut receivers = vec![];
     for readback in &readbacks {
         let (tx, rx) = std::sync::mpsc::channel();

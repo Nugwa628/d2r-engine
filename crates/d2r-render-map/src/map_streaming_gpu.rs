@@ -972,9 +972,53 @@ fn advance_upload_turn(foreground: bool, mut step: impl FnMut() -> (bool, bool))
     (true, progressed)
 }
 
+fn revoked(error: &src::Error) -> bool {
+    use d2r_map::{authority::Error::Revoked, cache::Error::Graph, encoded::Error::Authority};
+    matches!(error, src::Error::Owner(Graph(Authority(Revoked))) | src::Error::Authority(Revoked))
+}
+
+// An admitted upload may still be planning a window when shutdown revokes its
+// demand. Treat this like revocation at the start of the step, but only when
+// both the read and this window's token confirm cancellation during retirement.
+fn cancelled_during_close(
+    error: &rt::Error,
+    closing: bool,
+    check: impl FnOnce() -> src::Result<()>,
+) -> bool {
+    closing
+        && matches!(error, rt::Error::Renderer(cause) if revoked(cause))
+        && check().is_err_and(|cause| revoked(&cause))
+}
+
 #[cfg(test)]
 mod upload_turn_tests {
     use super::{advance_upload_turn, SceneUploadPriority, UploadPriority, FOREGROUND_STEP_LIMIT};
+
+    #[test]
+    fn closing_upload_requires_revocation_of_the_same_window() {
+        use super::{cancelled_during_close, rt, src};
+        use d2r_map::{authority, cache, encoded};
+        let graph = |reason| src::Error::Owner(cache::Error::Graph(encoded::Error::Authority(reason)));
+        let demand = || graph(authority::Error::Revoked);
+        let pin = || src::Error::Authority(authority::Error::Revoked);
+        for cause in [demand(), pin()] {
+            let error = rt::Error::Renderer(cause);
+            assert!(cancelled_during_close(&error, true, || Err(demand())));
+            assert!(cancelled_during_close(&error, true, || Err(pin())));
+            assert!(!cancelled_during_close(&error, false, || Err(demand())));
+            assert!(!cancelled_during_close(&error, true, || Ok(())));
+            assert!(!cancelled_during_close(&error, true, || Err(graph(authority::Error::Stale))));
+        }
+        for error in [
+            rt::Error::Worker("copy failed".into()),
+            rt::Error::Poisoned,
+            rt::Error::Renderer(src::Error::Invalid("layout")),
+            rt::Error::Renderer(graph(authority::Error::ForeignEpoch)),
+            rt::Error::Renderer(graph(authority::Error::Stale)),
+        ] {
+            assert!(!cancelled_during_close(&error, true, || Err(demand())));
+        }
+    }
 
     #[test]
     fn selecting_an_admitted_scene_promotes_only_its_window() {
@@ -1290,7 +1334,7 @@ impl Store{
                     else{
                         wgpu::TextureDimension::D2
                     }
-                    ,format:f,usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_DST|wgpu::TextureUsages::COPY_SRC,view_formats:&[]
+                    ,format:f,usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_DST|wgpu::TextureUsages::COPY_SRC,texture_binding_view_dimension: None, view_formats:&[]
                 }
                 ))}
             }
@@ -1861,7 +1905,9 @@ impl Store{
             }
             )();
             if let Err(e)=result{
-                record_upload_error(&job.owner_epoch,&job.clients,i.token.check().is_ok(),||format!("upload window {}: {e}",job.id));
+                if !cancelled_during_close(&e, job.owner_epoch.closed(), || i.token.check()) {
+                    job.owner_epoch.fail(format!("upload window {}: {e}", job.id));
+                }
                 i.error=Some(e.to_string());
             }
         }
@@ -2279,7 +2325,7 @@ impl UploadQueue{
             for _ in 0..need{
                 if max_bytes.is_some_and(|m|bytes+each>m)||s.resource_pool.lock().map(|p|p.len()>=RESOURCE_POOL_CAP).unwrap_or(true){skipped+=need-made;break;}
                 let size=wgpu::Extent3d{width:k.0,height:k.1,depth_or_array_layers:k.2};
-                let t=s.device.create_texture(&wgpu::TextureDescriptor{label:Some("original-map900c-prewarm"),size,mip_level_count:k.3,sample_count:1,dimension:k.5,format:k.4,usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_DST|wgpu::TextureUsages::COPY_SRC,view_formats:&[]});
+                let t=s.device.create_texture(&wgpu::TextureDescriptor{label:Some("original-map900c-prewarm"),size,mip_level_count:k.3,sample_count:1,dimension:k.5,format:k.4,usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_DST|wgpu::TextureUsages::COPY_SRC,texture_binding_view_dimension: None, view_formats:&[]});
                 // 908: the prewarmed set raises the pool's byte bound by its own bytes.
                 s.pool_cap_bytes.fetch_add(raw_bytes(&Raw::Texture(t.clone())),Ordering::Relaxed);
                 s.resource_pool.lock().map_err(|_|bad("resource pool poisoned"))?.push((PoolKey::Texture(size,k.3,k.4,k.5),Raw::Texture(t)));
@@ -2300,14 +2346,14 @@ impl UploadQueue{
         let s=&self.store;
         let requested=copies;
         let copies=arena_prewarm_copies(copies);
-        let mut per:BTreeMap<u32,(wgpu::BufferUsages,u64,u64)>=BTreeMap::new();
+        let mut per:BTreeMap<[u32; 2],(wgpu::BufferUsages,u64,u64)>=BTreeMap::new();
         for src in sources{
             let plan=UploadPlan::build_scoped((*src).clone(),s.limits,s.scope)?;
-            let mut win:BTreeMap<u32,(wgpu::BufferUsages,u64,u64)>=BTreeMap::new();
+            let mut win:BTreeMap<[u32; 2],(wgpu::BufferUsages,u64,u64)>=BTreeMap::new();
             for r in &plan.resources{
                 let Data::Buffer{role,..}=&r.data else{continue};
                 let u=role_usage(*role);
-                let e=win.entry(u.bits()).or_insert((u,0,0));
+                let e=win.entry(u.bits().0).or_insert((u,0,0));
                 e.1+=align(r.bytes,ARENA_ALIGN)?;e.2=e.2.max(r.bytes);
             }
             for (k,(u,b,m)) in win{let e=per.entry(k).or_insert((u,0,0));e.1=e.1.max(b);e.2=e.2.max(m);}

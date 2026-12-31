@@ -85,6 +85,7 @@ pub fn remake(device: &wgpu::Device, t0: &wgpu::Texture) {
         dimension: t0.dimension(),
         format: t0.format(),
         usage: t0.usage(),
+        texture_binding_view_dimension: None,
         view_formats: &[],
     });
     register(t0, &t1);

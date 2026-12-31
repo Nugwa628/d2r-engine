@@ -564,7 +564,7 @@ impl ParticleRecord {
         self.files.contains_key("billboard-source.d12") || self.files.contains_key("atlas.d12") || enchant::node_record(self)
     }
     pub fn soft_distance(&self) -> Option<f32> {
-        self.files.get("source-soft11.d12").map(|s| f32::from_le_bytes(s[8..12].try_into().unwrap()))
+        soft_depth_values(self.files.get("source-soft11.d12")?).map(|(distance, _)| distance)
     }
 }
 
@@ -630,16 +630,28 @@ fn export_camera(rec: &ParticleRecord, fr: &ParticleFrame, camera: &mut ExportCa
     Ok((cb, stream))
 }
 
+/// Both the source distance and its shader constant must be positive and representable.
+pub(crate) fn soft_depth_reciprocal(distance: f32) -> Option<f32> {
+    if !distance.is_finite() || distance <= 0.0 {
+        return None;
+    }
+    let inverse = (1.0f64 / distance as f64) as f32;
+    (inverse.is_finite() && inverse > 0.0).then_some(inverse)
+}
+
+fn soft_depth_values(sidecar: &[u8]) -> Option<(f32, f32)> {
+    let distance = f32::from_le_bytes(sidecar.strip_prefix(b"D2SOFT11")?.try_into().ok()?);
+    Some((distance, soft_depth_reciprocal(distance)?))
+}
+
 /// Writes soft-particle depth-fade constants from `source-soft11.d12`:
 /// PS CB4[5].y (`1 / SoftnessDistance`), PS CB3[0].zw (viewport reciprocals) and PS CB10[53].
 fn write_soft_depth(f: &BTreeMap<String, Arc<[u8]>>, extent: [u32; 2], cb: &mut [u8]) -> Result<()> {
     if let Some(s) = f.get("source-soft11.d12") {
-        let soft = floats::<1>(s, 8)?[0];
-        put(cb, 1280 + 84, &[(1.0f64 / soft as f64) as f32]);
-        if soft != 0. {
-            put(cb, 2560, &[0., 0., (1.0f64 / extent[0] as f64) as f32, (1.0f64 / extent[1] as f64) as f32]);
-            set_absolute_soft_depth(&mut cb[1536..]);
-        }
+        let (_, inverse) = soft_depth_values(s).ok_or_else(|| bad("invalid soft-particle distance sidecar"))?;
+        put(cb, 1280 + 84, &[inverse]);
+        put(cb, 2560, &[0., 0., (1.0f64 / extent[0] as f64) as f32, (1.0f64 / extent[1] as f64) as f32]);
+        set_absolute_soft_depth(&mut cb[1536..]);
     }
     Ok(())
 }
@@ -1583,6 +1595,9 @@ pub struct ParticleStreamer {
     pub skulls: Vec<skull::SkullDraw>,
     /// Played Sorceress casts (`cast::attach`).
     pub casts: Vec<cast::CastFx>,
+    #[cfg(feature = "map-viewer")]
+    armageddon_pending: bool,
+    /// Live skull flights (`attach_skulls_live`); None = recorded 168 frames.
     pub skulls_live: Option<live_skull::LiveSkulls>,
     vis_map_scratch: Vec<(u64, usize)>,
     tick_targets_scratch: Vec<(u64, usize)>,
@@ -1594,7 +1609,7 @@ impl ParticleStreamer {
         for p in placements.values().flatten() {
             need(catalogue.effects.contains_key(&p.effect_key()), "placement without loaded original effect")?;
         }
-        Ok(Self { catalogue, placements, instances: BTreeMap::new(), by_window: BTreeMap::new(), bench: bench_placements::Trace::requested(), serial: 0, #[cfg(test)] live: None, owners: BTreeMap::new(), native: None, orbs: None, orbs_run: true, diablo: None, skulls: Vec::new(), casts: Vec::new(), skulls_live: None, #[cfg(feature = "map-viewer")] footprints: Default::default(), vis_map_scratch: Vec::new(), tick_targets_scratch: Vec::new(), last_draw_count: 0, light_watches: Default::default() })
+        Ok(Self { catalogue, placements, instances: BTreeMap::new(), by_window: BTreeMap::new(), bench: bench_placements::Trace::requested(), serial: 0, #[cfg(test)] live: None, owners: BTreeMap::new(), native: None, orbs: None, orbs_run: true, diablo: None, skulls: Vec::new(), casts: Vec::new(), #[cfg(feature = "map-viewer")] armageddon_pending: false, skulls_live: None, #[cfg(feature = "map-viewer")] footprints: Default::default(), vis_map_scratch: Vec::new(), tick_targets_scratch: Vec::new(), last_draw_count: 0, light_watches: Default::default() })
     }
     /// Add object-attached effects (objects-domain hook, `object_effects`).
     pub fn add_objects(&mut self, objects: Vec<ObjectEffect>) -> Result<()> {
@@ -2483,6 +2498,20 @@ mod normal_bend_tests {
         assert!(piece_obj_direct_for(Some("1")));
         assert!(!piece_obj_direct_for(Some("0")));
         assert!(!piece_obj_direct_for(Some(" 0 ")));
+    }
+
+    #[test]
+    fn invalid_soft_depth_sidecars_leave_constants_untouched() {
+        let mut files = BTreeMap::new();
+        let mut cb = [0u8; BANK];
+        let malformed = [b"D2SOFT11".to_vec(), b"D2SOFT11\x00\x00\x40\x40\x00".to_vec(), b"BADMAGIC\x00\x00\x40\x40".to_vec()];
+        let invalid = [0.0, -0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::from_bits(1)];
+        for bytes in malformed.into_iter().chain(invalid.map(|d| [&b"D2SOFT11"[..], &d.to_le_bytes()].concat())) {
+            assert!(soft_depth_values(&bytes).is_none());
+            files.insert("source-soft11.d12".to_owned(), Arc::from(bytes));
+            assert!(write_soft_depth(&files, [1920, 1080], &mut cb).is_err());
+            assert_eq!(cb, [0; BANK]);
+        }
     }
 
     #[test]

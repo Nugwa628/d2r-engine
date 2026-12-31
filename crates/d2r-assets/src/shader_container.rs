@@ -256,8 +256,6 @@ pub struct PackedShaderResource {
     shaders: Vec<(u32, u32, u32)>,
     /// The container of each permutation; [`Self::INVALID`] = the original lookup refuses it.
     permutations: Vec<u32>,
-    /// The original binding prefix of each distinct container.
-    prefixes: Vec<[u8; PREFIX]>,
 }
 
 impl PackedShaderResource {
@@ -275,7 +273,7 @@ impl PackedShaderResource {
         }
         let (mut blocks, mut raw) = (Vec::new(), Vec::with_capacity(Self::BLOCK));
         let (mut shaders, mut permutations) = (Vec::new(), Vec::with_capacity(r.prm_header.count));
-        let (mut seen, mut prefixes) = (std::collections::HashMap::<(&[u8], &[u8]), u32>::new(), Vec::new());
+        let mut seen = std::collections::HashMap::<(&[u8], &[u8]), u32>::new();
         for key in 0..r.prm_header.count as u32 {
             if crate::stop::requested() {
                 return Err(bad(crate::stop::STOPPED));
@@ -288,20 +286,20 @@ impl PackedShaderResource {
                 permutations.push(i);
                 continue;
             }
-            if !raw.is_empty() && raw.len() + code.len() > Self::BLOCK {
+            if !raw.is_empty() && raw.len() + PREFIX + code.len() > Self::BLOCK {
                 close(&mut raw, &mut blocks)?;
             }
             let i = shaders.len() as u32;
             shaders.push((blocks.len() as u32, raw.len() as u32, code.len() as u32));
+            raw.extend_from_slice(prefix);
             raw.extend_from_slice(code);
-            prefixes.push(prefix.try_into().map_err(|_| bad("pack: binding prefix size"))?);
             seen.insert((prefix, code), i);
             permutations.push(i);
         }
         if !raw.is_empty() {
             close(&mut raw, &mut blocks)?;
         }
-        Ok(Self { symbols: r.symbols.clone(), blocks, shaders, permutations, prefixes })
+        Ok(Self { symbols: r.symbols.clone(), blocks, shaders, permutations })
     }
 
     pub fn key(&self, request: &[(&str, &str)]) -> Result<u32> {
@@ -309,24 +307,26 @@ impl PackedShaderResource {
     }
 
     pub fn dxbc(&self, key: u32) -> Result<Vec<u8>> {
-        self.container(key).map(|(_, code)| code)
+        self.read(key, |_, code| Ok(code.to_vec()))
     }
 
-    /// The versioned binding metadata and DXBC of permutation `key`, as [`OwnedShaderResource::shader_code`] reads them.
-    pub fn with_shader_code<T>(&self, key: u32, read: impl FnOnce(pmDxShaderCode<'_>) -> T) -> Result<T> {
-        let (shader, code) = self.container(key)?;
-        Ok(read(pmDxShaderCode::decode(&self.prefixes[shader], &code)?))
+    /// Keep the binding metadata paired with its own code, including when
+    /// two permutations have identical DXBC but different resource masks.
+    pub fn with_shader_code<T>(&self, key: u32, read: impl FnOnce(pmDxShaderCode<'_>) -> Result<T>) -> Result<T> {
+        self.read(key, |prefix, code| read(pmDxShaderCode::decode(prefix, code)?))
     }
 
-    fn container(&self, key: u32) -> Result<(usize, Vec<u8>)> {
+    fn read<T>(&self, key: u32, read: impl FnOnce(&[u8], &[u8]) -> Result<T>) -> Result<T> {
         use std::io::Read;
         let shader = self.permutations.get(key as usize).ok_or_else(|| bad(&format!("permutation {key} outside 0..{}", self.permutations.len())))?;
         let &(block, at, len) = self.shaders.get(*shader as usize).ok_or_else(|| bad(&format!("permutation {key} is not a DXBC record")))?;
         let (packed, size) = &self.blocks[block as usize];
         let mut raw = Vec::with_capacity(*size);
         flate2::read::ZlibDecoder::new(&packed[..]).read_to_end(&mut raw).map_err(|e| bad(&format!("unpack: {e}")))?;
-        let code = raw.get(at as usize..(at + len) as usize).map(<[u8]>::to_vec).ok_or_else(|| bad("packed DXBC span"))?;
-        Ok((*shader as usize, code))
+        let start = at as usize;
+        let code = start + PREFIX;
+        let span = raw.get(start..code + len as usize).ok_or_else(|| bad("packed DXBC span"))?;
+        read(&span[..PREFIX], &span[PREFIX..])
     }
 
     /// Heap bytes held.
@@ -378,15 +378,36 @@ mod packed_tests {
             records.extend(if c.is_some() { b"BTCD" } else { b"XXXX" });
             records.extend(words(&[0, 0, 0, 0, 28, 28 + (PREFIX + code.len()) as u32]));
             let mut prefix = [0u8; PREFIX];
-            prefix[0..4].copy_from_slice(&3u32.to_le_bytes());
-            prefix[16..24].copy_from_slice(&u64::from(code[8]).to_le_bytes());
             prefix[48..52].copy_from_slice(&(code.len() as u32).to_le_bytes());
-            prefix[52..56].copy_from_slice(&4u32.to_le_bytes());
             records.extend(prefix);
             records.extend(code);
         }
         let prm = chunk(b"PRM[", 0, codes.len() as u32, &words(&at), &records);
         chunk(b"SHAD", 0, 3, &[], &[txt, syms, chunk(b"SHMD", 0, 1, &[], &prm)].concat())
+    }
+
+    #[test]
+    fn packed_binding_masks_are_per_permutation() {
+        let c = Some(dxbc(1, 100));
+        let mut bytes = resource(&[c.clone(), c]);
+        let at: Vec<_> = bytes.windows(4).enumerate().filter_map(|(i, x)| (x == b"BTCD").then_some(i + 28)).collect();
+        assert_eq!(at.len(), 2);
+        for &i in &at {
+            bytes[i] = 3;
+            bytes[i + 52] = 4;
+        }
+        bytes[at[1] + 18] = 1 << 4;
+        bytes[at[1] + 32] = 1;
+        let raw = OwnedShaderResource::parse(bytes.into()).unwrap();
+        let packed = PackedShaderResource::pack(&raw).unwrap();
+        for key in 0..2 {
+            let code = raw.shader_code(key).unwrap();
+            packed.with_shader_code(key, |actual| {
+                assert_eq!(code.code, actual.code);
+                assert_eq!(actual.uses_srv(20) && actual.uses_sampler(0), key == 1);
+                Ok(())
+            }).unwrap();
+        }
     }
 
     #[test]
@@ -399,9 +420,6 @@ mod packed_tests {
         assert_eq!(packed.key(&[("S", "4")]).unwrap(), raw.key(&[("S", "4")]).unwrap());
         for key in 0..=codes.len() as u32 {
             assert_eq!(packed.dxbc(key).ok(), raw.dxbc(key).ok().map(<[u8]>::to_vec), "permutation {key}");
-            let packed_masks = packed.with_shader_code(key, |s| (s.resourceUseMask, s.code.to_vec())).ok();
-            let raw_masks = raw.shader_code(key).ok().map(|s| (s.resourceUseMask, s.code.to_vec()));
-            assert_eq!(packed_masks, raw_masks, "permutation {key} binding metadata");
         }
         assert!(packed.dxbc(3).is_err() && packed.dxbc(6).is_err());
     }

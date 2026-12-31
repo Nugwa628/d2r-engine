@@ -200,7 +200,7 @@ mod tests {
         // ASSAO and the reflections bind o1 as a filterable float texture; o1 is a plain colour target.
         for f in [NORMAL_ORIGINAL, NORMAL_BEFORE] {
             assert!(matches!(f.sample_type(None, None), Some(wgpu::TextureSampleType::Float { filterable: true })), "{f:?}");
-            assert!(f.has_color_aspect() && !f.is_srgb(), "{f:?}");
+            assert!(f.has_color_aspect() && !f.has_srgb_suffix(), "{f:?}");
         }
         // 8 -> 4 bytes per pixel.
         assert_eq!(NORMAL_ORIGINAL.block_copy_size(None), Some(4));

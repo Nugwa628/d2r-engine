@@ -18,11 +18,32 @@
 //! PARTIAL (labelled): the AlphaThreshold draws, the height-map terrain, foliage and grass keep the shared grid.
 use super::*;
 
+/// Replace every bundle the draw path can select. Keep spatial membership,
+/// bounds and hidden/floor flags. The caller rebuilds split depths with the
+/// new pipeline after installing the new draws and group zero.
+fn receiver_bundles<B>(
+    count: usize,
+    chunks: &mut [StandardChunk<B>],
+    mut build: impl FnMut(&[usize]) -> (B, Option<B>),
+) -> (Option<B>, Option<B>) {
+    if chunks.is_empty() {
+        let (colour, depth) = build(&(0..count).collect::<Vec<_>>());
+        return (Some(colour), depth);
+    }
+    for chunk in chunks {
+        (chunk.bundle, chunk.depth_bundle) = build(&chunk.members);
+        chunk.non_floor_depth_bundle = None;
+        chunk.floor_depth_bundle = None;
+    }
+    (None, None)
+}
+
 impl StandardWindow {
     /// Rebinds the window's Standard draws through `pipeline` (a shadow receiver program) with `shadows`. Own-bank
     /// windows only. Returns the rebound draw count.
     pub fn rebind_receiver(&mut self, device: &wgpu::Device, pipeline: &StandardPipeline, shadows: StandardShadows<'_>) -> Result<usize> {
         need(pipeline.fragment_bindings.iter().any(|r| r.binding == 71), "receiver program with the shadow arrays")?;
+        need(pipeline.decal_arrays.is_none(), "spot receiver has no decal arrays")?;
         need(shadows.quality <= 4, "Standard shadow filter mode")?;
         let own = self.own.as_ref().ok_or_else(|| bad("the receiver rebind needs an own-bank Standard window"))?;
         let roots_buffer = &own.buffer;
@@ -72,50 +93,100 @@ impl StandardWindow {
             e0.push(wgpu::BindGroupEntry { binding: r.binding, resource });
         }
         let group0 = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("realm Standard receiver window"), layout: &pipeline.layouts[0], entries: &e0 });
-        fn record<'a>(e: &mut wgpu::RenderBundleEncoder<'a>, draws: &'a [DrawGpu], group0: &'a wgpu::BindGroup, pick: [&'a wgpu::RenderPipeline; 2], bind_group1: bool) {
-            e.set_pipeline(pick[0]);
+        // Spatial membership and hidden/floor sets refer to the original draw order.
+        need(draws.len() == self.draws.len() && draws.iter().zip(&self.draws).all(|(a, b)| {
+            a.model == b.model && a.mesh == b.mesh
+        }), "receiver kept the bound draw order")?;
+        let (bundle, depth_bundle) = receiver_bundles(draws.len(), &mut self.chunks, |indices| {
+            let mut e = standard_bundle_encoder(device, "realm Standard receiver draws (bundle)");
             let mut mirrored = false;
-            for d in draws {
+            e.set_pipeline(colour(pipeline, mirrored));
+            for &i in indices {
+                let d = &draws[i];
                 if d.mirrored != mirrored {
                     mirrored = d.mirrored;
-                    e.set_pipeline(pick[mirrored as usize]);
+                    e.set_pipeline(colour(pipeline, mirrored));
                 }
                 let o = (d.group * BANK_BYTES) as u32;
-                e.set_bind_group(0, group0, &[d.root0_offset, o]);
-                if bind_group1 {
-                    e.set_bind_group(1, d.group1.as_ref(), &[o; 4]);
-                }
+                e.set_bind_group(0, &group0, &[d.root0_offset, o]);
+                e.set_bind_group(1, d.group1.as_ref(), &[o; 4]);
                 e.set_vertex_buffer(0, d.vertices.slice(..));
                 e.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
                 e.draw_indexed(0..d.count, 0, 0..1);
             }
-        }
-        let mut e = standard_bundle_encoder(device, "realm Standard receiver draws (bundle)");
-        record(&mut e, &draws, &group0, [colour(pipeline, false), colour(pipeline, true)], true);
-        let bundle = e.finish(&wgpu::RenderBundleDescriptor { label: Some("realm Standard receiver draws (bundle)") });
-        let depth_bundle = pipeline.prez.as_ref().map(|p| {
-            let mut e = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
-                label: Some("realm Standard receiver depth prepass (bundle)"),
-                color_formats: &[],
-                depth_stencil: Some(wgpu::RenderBundleDepthStencil { format: crate::map_terrain::scene_depth_format(), depth_read_only: false, stencil_read_only: true }),
-                sample_count: 1,
-                multiview: None,
-            });
-            record(&mut e, &draws, &group0, [&p.depth[0], &p.depth[1]], !std_prez_group0_on());
-            e.finish(&wgpu::RenderBundleDescriptor { label: Some("realm Standard receiver depth prepass (bundle)") })
+            let colour = e.finish(&wgpu::RenderBundleDescriptor { label: Some("realm Standard receiver draws (bundle)") });
+            let depth = pipeline.prez.as_ref().map(|p| build_depth_bundle(device, &p.depth, &group0, &draws, indices));
+            (colour, depth)
         });
         let n = draws.len();
         self.draws = draws;
         self.group0 = group0;
-        self.bundle = Some(bundle);
+        self.bundle = bundle;
         self.depth_bundle = depth_bundle;
         self.pipeline = colour(pipeline, false).clone();
         self.pipeline_mirrored = colour(pipeline, true).clone();
         self.depth = pipeline.prez.as_ref().map(|p| p.depth.clone());
+        self.rebuild_floor_depth();
+        self.transparent_pipeline = pipeline.transparent.clone();
+        self.highlight_pipeline = pipeline.highlight.clone();
+        self.gpu.2 = pipeline.layouts[1].clone();
+        self.composer = None;
         self.shadow_quality = Some(shadows.quality);
+        self.receives_decals = false;
+        if self.decal_bit {
+            let queue = self.gpu.1.clone();
+            self.set_decal_bit(&queue, false);
+        }
         // The receiver draws own no group 1 recipes: this window keeps the stand-in fade.
         self.ghost_rows = None;
         self.ghost = None;
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receiver_refreshes_every_chunk_and_invalidates_old_floor_bundles() {
+        let chunk = |members: Vec<usize>| StandardChunk {
+            bounds: [[0.; 3]; 2],
+            draws: members.len(),
+            members,
+            has_hidden: true,
+            has_floor: true,
+            bundle: 0,
+            depth_bundle: Some(0),
+            non_floor_depth_bundle: Some(0),
+            floor_depth_bundle: Some(0),
+            non_floor_draws: 1,
+            floor_draws: 1,
+        };
+        let mut chunks = [chunk(vec![3, 0]), chunk(vec![1, 2])];
+        let whole = receiver_bundles(4, &mut chunks, |members| match members {
+            [3, 0] => (1, Some(11)),
+            [1, 2] => (2, Some(12)),
+            _ => panic!("changed spatial partition"),
+        });
+        assert_eq!(whole, (None, None));
+        for (i, c) in chunks.iter().enumerate() {
+            assert_eq!(c.bundle, i + 1);
+            assert_eq!(c.depth_bundle, Some(i + 11));
+            assert!(c.non_floor_depth_bundle.is_none() && c.floor_depth_bundle.is_none());
+            assert!(c.has_hidden && c.has_floor);
+            assert_eq!((c.non_floor_draws, c.floor_draws), (1, 1));
+        }
+    }
+
+    #[test]
+    fn receiver_without_chunks_replaces_the_whole_bundle_with_or_without_depth() {
+        for depth in [None, Some(2)] {
+            let whole = receiver_bundles(3, &mut [], |members| {
+                assert_eq!(members, [0, 1, 2]);
+                (1, depth)
+            });
+            assert_eq!(whole, (Some(1), depth));
+        }
     }
 }

@@ -1,5 +1,5 @@
 use super::{ParticlePass, ParticleRecord, ShaderPair, ShaderPairGpu, opaque_depth_write};
-use d2r_shader_iridia::{PreparedGraphics, SourceShader, resource_contract::CallerContract};
+use d2r_shader_iridia::PreparedGraphics;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
@@ -157,6 +157,7 @@ impl<D, K, V> DeviceScopedLru<D, K, V> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct CpuPairKey {
+    preparation: String,
     cache_dir: Option<PathBuf>,
     ribbon_deform: bool,
     vs_bytes: usize,
@@ -172,8 +173,21 @@ pub(super) struct CpuPairLookup {
 }
 
 impl CpuPairLookup {
-    pub(super) fn from_record(rec: &ParticleRecord, cache: Option<&Path>) -> Option<Self> {
+    // A caller which has already authenticated both slices must supply the same
+    // preparation identity used by the on-disk cache. A file stamp by itself cannot
+    // identify a program or even establish the bounds of its recorded stages.
+    pub(super) fn from_authenticated(rec: &ParticleRecord, cache: Option<&Path>, preparation: &str) -> Option<Self> {
+        Self::lookup(rec, cache, preparation, true)
+    }
+
+    #[cfg(test)]
+    fn from_record(rec: &ParticleRecord, cache: Option<&Path>) -> Option<Self> {
+        Self::lookup(rec, cache, "same-test-contract", false)
+    }
+
+    fn lookup(rec: &ParticleRecord, cache: Option<&Path>, preparation: &str, authenticated: bool) -> Option<Self> {
         let file_stamp = match &rec.container_bytes {
+            Some(_) if authenticated => None,
             Some(bytes) => {
                 let vs_slice = rec.vs.0.checked_add(rec.vs.1).and_then(|end| bytes.get(rec.vs.0..end))?;
                 let ps_slice = rec.ps.0.checked_add(rec.ps.1).and_then(|end| bytes.get(rec.ps.0..end))?;
@@ -187,6 +201,7 @@ impl CpuPairLookup {
         let ribbon_deform = rec.container.file_name().is_some_and(|n| n == super::super::enchant::RIBBON_DEFORM);
         Some(Self {
             key: CpuPairKey {
+                preparation: preparation.to_owned(),
                 cache_dir: cache.map(Path::to_path_buf),
                 ribbon_deform,
                 vs_bytes: rec.vs.1,
@@ -199,13 +214,7 @@ impl CpuPairLookup {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct CachedCpuPair {
-    pub(super) vs: SourceShader,
-    pub(super) ps: SourceShader,
-    pub(super) callers: (CallerContract, CallerContract),
-    pub(super) prepared: Arc<PreparedGraphics>,
-}
+pub(super) type CachedCpuPair = Arc<PreparedGraphics>;
 
 pub(super) struct CpuPairCache<V> {
     entries: BoundedLru<CpuPairKey, V>,
@@ -401,6 +410,7 @@ mod tests {
 
     fn sample_cpu_key(index: usize) -> CpuPairKey {
         CpuPairKey {
+            preparation: "same-test-contract".into(),
             cache_dir: Some(PathBuf::from("cache/pairs")),
             ribbon_deform: false,
             vs_bytes: 256,
@@ -554,6 +564,7 @@ mod tests {
     fn cpu_pair_key_discriminates_every_field() {
         let base = sample_cpu_key(0);
         let variants = [
+            CpuPairKey { preparation: "different-preparation".into(), ..base.clone() },
             CpuPairKey { cache_dir: None, ..base.clone() },
             CpuPairKey { cache_dir: Some(PathBuf::from("cache/pairs_alt")), ..base.clone() },
             CpuPairKey { ribbon_deform: true, ..base.clone() },
@@ -562,18 +573,31 @@ mod tests {
             CpuPairKey { ps_bytes: 768, ..base.clone() },
             CpuPairKey { ps_sha256: "2".repeat(64), ..base.clone() },
         ];
-        assert_eq!(variants.len(), 7);
+        assert_eq!(variants.len(), 8);
         let mut set = HashSet::new();
         set.insert(base.clone());
         for variant in variants {
             assert_ne!(variant, base);
             assert!(set.insert(variant));
         }
-        assert_eq!(set.len(), 8);
+        assert_eq!(set.len(), 9);
     }
 
     #[test]
-    fn cpu_pair_cache_hits_across_index_and_representative_container_shifts() {
+    fn cpu_pair_cache_misses_on_changed_preparation_with_identical_shader_bytes() {
+        let rec = sample_in_memory_record(PathBuf::from("zone/0/mesh-preview.d12"), b"vertex", b"fragment", 4, 1);
+        let key = |id| CpuPairLookup::from_authenticated(&rec, None, id).unwrap();
+        let mut cache = CpuPairCache::new(4);
+        cache.put(key("map-particles/pair0"), 1);
+        assert!(cache.get(&key("map-particles/pair1")).0.is_none());
+        assert!(cache.get(&key("map-particles/use-original")).0.is_none());
+        cache.put(key("map-particles/use-original"), 2);
+        assert_eq!(cache.get(&key("map-particles/pair0")).0, Some(1));
+        assert_eq!(cache.get(&key("map-particles/use-original")).0, Some(2));
+    }
+
+    #[test]
+    fn cpu_pair_cache_hits_across_lookups_only_with_the_same_contract() {
         let cache_dir = PathBuf::from("cache/pairs");
         let mut cache: CpuPairCache<Arc<[u8]>> = CpuPairCache::new(DEFAULT_CPU_PAIR_CAP);
         let make_pair = |id: usize, bundle: &str, pad: usize, tail: u8| {

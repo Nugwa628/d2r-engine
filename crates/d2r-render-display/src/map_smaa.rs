@@ -1015,7 +1015,7 @@ impl Gpu {
         )?;
         let extent = wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 };
         let make = |label: &str, format: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
-            device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size: extent, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] })
+            device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size: extent, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, texture_binding_view_dimension: None, view_formats: &[] })
         };
         use wgpu::TextureUsages as U;
         let rt = U::RENDER_ATTACHMENT | U::TEXTURE_BINDING;
@@ -1034,7 +1034,7 @@ impl Gpu {
         let luma: Vec<_> = (0..4).map(|i| make(&format!("925 SMAA Luma History {i}"), wgpu::TextureFormat::R8Unorm, rt)).collect();
         let area_tex = device.create_texture_with_data(
             queue,
-            &wgpu::TextureDescriptor { label: Some("925 original SMAA_Texture"), size: wgpu::Extent3d { width: SMAA_TEXTURE_SIZE.0, height: SMAA_TEXTURE_SIZE.1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: U::TEXTURE_BINDING, view_formats: &[] },
+            &wgpu::TextureDescriptor { label: Some("925 original SMAA_Texture"), size: wgpu::Extent3d { width: SMAA_TEXTURE_SIZE.0, height: SMAA_TEXTURE_SIZE.1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: U::TEXTURE_BINDING, texture_binding_view_dimension: None, view_formats: &[] },
             wgpu::util::TextureDataOrder::LayerMajor,
             area,
         );
@@ -1310,7 +1310,7 @@ mod tests {
         let (device, queue) = crate::map_display::block(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
         let (w, h) = (256u32, 128u32);
         let ext = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-        let mk = |f: wgpu::TextureFormat, u: wgpu::TextureUsages| device.create_texture(&wgpu::TextureDescriptor { label: None, size: ext, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: f, usage: u, view_formats: &[] });
+        let mk = |f: wgpu::TextureFormat, u: wgpu::TextureUsages| device.create_texture(&wgpu::TextureDescriptor { label: None, size: ext, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: f, usage: u, texture_binding_view_dimension: None, view_formats: &[] });
         use wgpu::TextureUsages as U;
         let out = mk(wgpu::TextureFormat::Rgba8Unorm, U::RENDER_ATTACHMENT | U::COPY_SRC | U::COPY_DST);
         let depth = mk(wgpu::TextureFormat::Depth32Float, U::TEXTURE_BINDING | U::RENDER_ATTACHMENT);
@@ -1388,7 +1388,7 @@ mod tests {
         let (device, queue) = crate::map_display::block(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
         let (w, h) = (128u32, 64u32);
         let ext = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-        let mk = |f: wgpu::TextureFormat, u: wgpu::TextureUsages| device.create_texture(&wgpu::TextureDescriptor { label: None, size: ext, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: f, usage: u, view_formats: &[] });
+        let mk = |f: wgpu::TextureFormat, u: wgpu::TextureUsages| device.create_texture(&wgpu::TextureDescriptor { label: None, size: ext, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: f, usage: u, texture_binding_view_dimension: None, view_formats: &[] });
         use wgpu::TextureUsages as U;
         let out = mk(wgpu::TextureFormat::Rgba8Unorm, U::RENDER_ATTACHMENT | U::COPY_SRC | U::COPY_DST);
         let depth = mk(wgpu::TextureFormat::Depth32Float, U::TEXTURE_BINDING | U::RENDER_ATTACHMENT);

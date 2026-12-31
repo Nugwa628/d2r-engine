@@ -30,5 +30,8 @@ sha2.workspace = true
 name = "ngx-sr-probe"
 path = "src/bin/ngx-sr-probe.rs"
 
-[target.'cfg(not(windows))'.dependencies]
+[target.'cfg(target_vendor = "apple")'.dependencies]
+wgpu = { workspace = true, features = ["metal"] }
+
+[target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]
 wgpu = { workspace = true, features = ["vulkan"] }

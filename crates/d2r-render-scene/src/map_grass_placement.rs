@@ -1113,7 +1113,7 @@ impl GrassPool {
             let mut freed = 0u64;
             while freed < set {
                 if let Some(t) = ex.0.pop() {
-                    freed += texture_bytes(&wgpu::TextureDescriptor { label: None, size: t.size(), mip_level_count: t.mip_level_count(), sample_count: 1, dimension: t.dimension(), format: t.format(), usage: t.usage(), view_formats: &[] });
+                    freed += texture_bytes(&wgpu::TextureDescriptor { label: None, size: t.size(), mip_level_count: t.mip_level_count(), sample_count: 1, dimension: t.dimension(), format: t.format(), usage: t.usage(), texture_binding_view_dimension: None, view_formats: &[] });
                     out.1.push(t);
                 } else if let Some(b) = ex.1.pop() {
                     freed += b.size();
@@ -1147,7 +1147,7 @@ impl GrassPool {
         let mut tv = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         while freed < set {
             let Some((k, t)) = tv.pop() else { break };
-            let bytes = texture_bytes(&wgpu::TextureDescriptor { label: None, size: k.0, mip_level_count: k.1, sample_count: 1, dimension: k.4, format: k.2, usage: k.3, view_formats: &[] });
+            let bytes = texture_bytes(&wgpu::TextureDescriptor { label: None, size: k.0, mip_level_count: k.1, sample_count: 1, dimension: k.4, format: k.2, usage: k.3, texture_binding_view_dimension: None, view_formats: &[] });
             freed += bytes;
             self.held(bytes, false);
             out.1.push(t);
@@ -1220,7 +1220,7 @@ impl GrassPool {
     }
     pub fn give_texture(&self, t: wgpu::Texture) {
         let k = (t.size(), t.mip_level_count(), t.format(), t.usage(), t.dimension());
-        let bytes = texture_bytes(&wgpu::TextureDescriptor { label: None, size: k.0, mip_level_count: k.1, sample_count: 1, dimension: k.4, format: k.2, usage: k.3, view_formats: &[] });
+        let bytes = texture_bytes(&wgpu::TextureDescriptor { label: None, size: k.0, mip_level_count: k.1, sample_count: 1, dimension: k.4, format: k.2, usage: k.3, texture_binding_view_dimension: None, view_formats: &[] });
         let cap = self.texture_cap(&k);
         let mut v = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         if v.iter().filter(|(kk, _)| *kk == k).count() >= cap {
@@ -1420,7 +1420,7 @@ fn input_upload_texels(t: &InputTexture) -> std::borrow::Cow<'_, [u8]> {
 fn input_texture_desc(t: &InputTexture) -> wgpu::TextureDescriptor<'static> {
     use wgpu::*;
     let format = input_format(t);
-    TextureDescriptor { label: Some("grass original input"), size: Extent3d { width: t.width, height: t.height, depth_or_array_layers: t.layers }, mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2, format, usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST, view_formats: &[] }
+    TextureDescriptor { label: Some("grass original input"), size: Extent3d { width: t.width, height: t.height, depth_or_array_layers: t.layers }, mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2, format, usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] }
 }
 /// 933: pooled windows share one records buffer unless `D2R_GRASS_SHARED_RECORDS=0`.
 pub fn shared_records_enabled() -> bool {

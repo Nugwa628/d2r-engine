@@ -1619,6 +1619,39 @@ other_base\t301\t\t2\t3\tvitality\t4\t19\tStr\tStr\tPerLvl\t\t\t\t\t
     }
 
     #[test]
+    fn physical_damage_only_groups_matching_complete_ranges() {
+        let mut t = text();
+        t.socket_damage.insert("strModMinDamageRange", "Adds %d-%d damage".into());
+        let lines = |max, complete| {
+            let source = StatSource::Lists { stats: vec![s(21, 0, 2), s(22, 0, 3), s(23, 0, 2), s(24, 0, max)], complete };
+            property_lines_with_level(Some(&t), &names(), &source, None)
+        };
+        assert_eq!(lines(3, true), [StatLine::Text { ids: vec![21, 22, 23, 24], text: "Adds 2-3 damage".into() }]);
+        let distinct = snapshot(Some(&t), &lines(5, true));
+        assert_eq!(distinct.len(), 2);
+        assert!(distinct.iter().any(|s| s == "Adds 2-3 damage"));
+        assert!(distinct.iter().any(|s| s == "Adds 2-5 damage"));
+        assert!(!lines(3, false).iter().any(|l| matches!(l, StatLine::Text { .. })));
+    }
+
+    #[test]
+    fn installed_runeword_property_lines() {
+        use crate::assets::{Files, GameReader};
+        let reader = GameReader::new().expect("installed files");
+        let text = StatText::load(|p| reader.read(p)).unwrap();
+        let names = SkillNames::load(|p| reader.read(p)).unwrap();
+        let lines = |stats| {
+            let source = StatSource::Lists { stats, complete: true };
+            property_lines_with_level(Some(&text), &names, &source, Some(65))
+        };
+        let show = |stats| snapshot(Some(&text), &lines(stats));
+        assert_eq!(show(vec![s(201, 22450, 1)]), ["1% Chance to cast level 50 Delirium when struck"]);
+        assert_eq!(show(vec![s(155, 1, 10)]), ["10% Reanimate as: Returned"]);
+        assert!(matches!(lines(vec![s(155, u32::MAX, 10)]).as_slice(), [StatLine::Unknown { why: Why::NoName, .. }]));
+        assert_eq!(show(vec![s(21, 0, 3), s(22, 0, 4), s(23, 0, 3), s(24, 0, 4)]), ["Adds 3-4 damage"]);
+    }
+
+    #[test]
     fn installed_special_descfunc_templates() {
         use crate::assets::{Files, GameReader};
         let reader = GameReader::new().expect("the installed game files");

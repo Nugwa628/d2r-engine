@@ -12,8 +12,9 @@
 //!   built neighbour holds (Bit2New). A border merge appends nothing. After the build the array is resized to the
 //!   appended count, and the writer makes one draw per entry. Entry position = cell - room origin, so the border
 //!   row and column (local x = w or y = h) are in the list.
-//! - LvlPrest Animate rooms run a post pass over the entry arrays that is not traced (UNRESOLVED; no Act I
-//!   town preset has Animate).
+//! - LvlPrest Animate is a separate frame-ordinal pass after the ordinary weighted picks. The installed
+//!   lava frames share one DT1 path per key and have no matching path-mask rules. The writer keeps the
+//!   original floor entry. Custom animated libraries with per-frame mask differences remain unresolved.
 //!
 //! HYPOTHESES / AUTHORED (labelled in the output):
 //! - The bit-2 border path follows [`BorderPolicy`] as the variant tile picks do (default: no neighbour built);
@@ -356,7 +357,10 @@ fn build_cell(
     let (m, sub) = (cell >> 20 & 0x3F, cell >> 8 & 0xFF);
     if (o == 10 || o == 11) && m < 8 && cell & 0x8000_0000 != 0 && !quiet && pick.warps.is_some() {
         match pick.room {
-            Some(r) if level_id == 133 || r.slots & (0x10 << m) == 0 => quiet = true,
+            // This level never links warp rooms, even if the table names a lit warp.
+            // Generated rooms can lack slot metadata, which cannot change that result.
+            _ if level_id == 133 => quiet = true,
+            Some(r) if r.slots & (0x10 << m) == 0 => quiet = true,
             Some(r) => {
                 quiet = true;
                 lit_hidden = Some(r);
@@ -986,6 +990,72 @@ fn entry(tile: [i64; 2], p: Option<&super::special_tiles::Candidate>, via: &'sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_lit_warp_uses_only_linkable_slots_and_advances_for_weighted_floors() {
+        use crate::generation::collision::Dt1Tile;
+
+        let floor = |sequence, rarity| Dt1Tile {
+            index: sequence as u32, kind: 0, style: 4, sequence, rarity, material_flags: 0, flags: [0; 25],
+        };
+        // The third floor key is missing. Even a positive-rarity fallback takes no tile draw.
+        let fallback = Dt1Tile { kind: 10, style: 0, ..floor(0, 7) };
+        let list = vec![("warp.dt1".to_string(), Arc::new(vec![floor(4, 1), floor(5, 0), floor(7, 2), fallback]))];
+        let room = WarpRoom { slots: 0x10, wh: [8, 8] };
+        let seed = Rng::init(3101);
+        for orientation in [10, 11] {
+            let run = |level, warps, room| {
+                let pick = Pick { list: &list, idx: None, warps, room };
+                let mut rng = seed.clone();
+                let mut entries = vec![];
+                let mut others = vec![];
+                let result = build_cell(
+                    pick, level, [3, 5], orientation, 0x8000_0401, true, false, &mut rng,
+                    &mut |_, _, _| panic!("interior cell has no border"), &mut entries, &mut others,
+                );
+                assert!(others.is_empty());
+                (result, entries, rng)
+            };
+            let mut quiet = [true; 8];
+            quiet[0] = false; // Levels 18 and 133 both name lit warp 8 in slot 0.
+            let lit = Some(quiet);
+            for (level, warps, flags) in [
+                (133, lit, None),
+                (133, lit, Some(room)),
+                (18, lit, Some(WarpRoom { slots: 0x20, ..room })),
+                (2, Some([true; 8]), None),
+            ] {
+                let (result, entries, rng) = run(level, warps, flags);
+                result.unwrap();
+                assert!(entries.is_empty());
+                assert_eq!(rng, seed);
+            }
+            // A missing scan elsewhere or an unknown level must still be reported.
+            for (level, warps) in [(18, lit), (0, None)] {
+                let (result, entries, rng) = run(level, warps, None);
+                assert!(result.is_err());
+                assert!(entries.is_empty());
+                assert_eq!(rng, seed);
+            }
+            let (result, entries, rng) = run(18, lit, Some(room));
+            result.unwrap();
+            let mut expected = seed.clone();
+            expected.step();
+            expected.step();
+            assert_eq!(rng, expected);
+            assert_eq!(entries.len(), 4);
+            for (i, (e, tile)) in entries.iter().zip([[2, 4], [3, 4], [2, 5], [3, 5]]).enumerate() {
+                assert_eq!(e.tile, tile);
+                assert_eq!(e.via, "warp-lit");
+                assert!(e.inside && e.flags & 8 != 0);
+                if i == 2 {
+                    assert_eq!((e.dt1.as_deref(), e.style, e.sequence), (None, 0, 0));
+                } else {
+                    assert_eq!((e.dt1.as_deref(), e.style, e.sequence), (Some("warp.dt1"), 4, 4 + i as i64));
+                }
+            }
+        }
+    }
 
     #[test]
     fn off_switch_parses() {

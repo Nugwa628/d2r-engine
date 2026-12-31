@@ -176,10 +176,31 @@ impl Roots {
     }
 }
 
+/// Keep immutable component arrays shared across placements of the same
+/// prefab. Metadata is the residual document used for biome and special tiles.
+struct ParsedDefinition {
+    metadata: Value,
+    entities: Vec<(Value, Arc<[Value]>)>,
+}
+
+impl ParsedDefinition {
+    fn new(mut metadata: Value) -> Self {
+        let objects = metadata.get_mut("entities").and_then(Value::as_array_mut)
+            .map(std::mem::take).unwrap_or_default();
+        let terrain = metadata.get_mut("terrain").filter(|v| truthy(v)).map(Value::take);
+        let entities = objects.into_iter().chain(terrain).map(|mut entity| {
+            let components = entity.get_mut("components").and_then(Value::as_array_mut)
+                .map(std::mem::take).unwrap_or_default();
+            (entity, Arc::<[Value]>::from(components))
+        }).collect();
+        Self { metadata, entities }
+    }
+}
+
 /// Reads HD JSON definitions; records `sources` like the Python `read()`.
 pub struct DefinitionReader<'a> {
     pub source: &'a mut dyn AssetSource,
-    cache: HashMap<String, (Arc<Value>, Arc<str>)>,
+    cache: HashMap<String, (Arc<ParsedDefinition>, Arc<str>)>,
     /// Cross-call expansion cache (definitions are immutable original data);
     /// replays the issues/sources the first expansion produced, in order.
     expanded: ExpansionCache,
@@ -509,7 +530,7 @@ impl<'a> DefinitionReader<'a> {
     pub fn set_variation_draw_source(&mut self, source: Box<dyn VariationDrawSource + 'a>) {
         self.variation = Some(source);
     }
-    fn read(&mut self, name: &str) -> Result<(Arc<Value>, Arc<str>)> {
+    fn read(&mut self, name: &str) -> Result<(Arc<ParsedDefinition>, Arc<str>)> {
         if let Some(v) = self.cache.get(name) {
             return Ok(v.clone());
         }
@@ -521,7 +542,7 @@ impl<'a> DefinitionReader<'a> {
         // deps 1209 lh-srcid (user decision 2026-12-09: no hashing on load): the source identity, the
         // game-storage CKey (`ckey:<hex>`), instead of a SHA-256 of every definition per join; loose files keep
         // the SHA-256 hex. It feeds `AssembledPiece::sources` (and so the stage cache key through `to_json`).
-        let r = (Arc::new(v), Arc::from(a.identity_hex()));
+        let r = (Arc::new(ParsedDefinition::new(v)), Arc::from(a.identity_hex()));
         self.cache.insert(name.to_string(), r.clone());
         Ok(r)
     }
@@ -550,7 +571,7 @@ fn component<'v>(c: &'v [Value], ty: &str) -> Option<&'v Value> {
 }
 
 impl Ctx<'_, '_> {
-    fn read(&mut self, name: &str) -> Result<Arc<Value>> {
+    fn read(&mut self, name: &str) -> Result<Arc<ParsedDefinition>> {
         let name = name.to_ascii_lowercase();
         let (v, sha) = self.reader.read(&name)?;
         self.touched.push((name.into(), sha));
@@ -558,16 +579,14 @@ impl Ctx<'_, '_> {
     }
     /// Python `expand(name, chain, stack)`: appends the model rows and entity rows in
     /// the original order; returns the definition.
-    fn expand(&mut self, name: &str, chain: &[Link], stack: &[String]) -> Result<Arc<Value>> {
+    fn expand(&mut self, name: &str, chain: &[Link], stack: &[String]) -> Result<Arc<ParsedDefinition>> {
         if stack.iter().any(|s| s == name) {
             return err("Prefab cycle");
         }
         let d = self.read(name)?;
         let source: Arc<str> = name.into();
-        let terrain = truthy(&d["terrain"]).then_some(&d["terrain"]);
-        for e in d["entities"].as_array().into_iter().flatten().chain(terrain) {
-            let c: Arc<[Value]> = e["components"].as_array().map(|c| c.as_slice().into()).unwrap_or_else(|| Arc::from([]));
-            let tr = component(&c, "TransformDefinitionComponent").cloned().unwrap_or(Value::Null);
+        for (e, c) in &d.entities {
+            let tr = component(c, "TransformDefinitionComponent").cloned().unwrap_or(Value::Null);
             let inherit = truthy(&tr) && truthy(&tr["inheritOnlyPosition"]);
             let link: Link = Arc::new(json!({"source": name, "entity": e["name"], "id": e["id"], "transform": tr}));
             let ch: Chain = chain.iter().cloned().chain([link]).collect();
@@ -577,9 +596,9 @@ impl Ctx<'_, '_> {
                 self.issues.push(json!({"reason": "inheritOnlyPosition semantics unresolved", "chain": cj}));
             }
             // No TransformDefinitionComponent: a TransformVariation places the entity.
-            let tv_site = match component(&c, "TransformVariationDefinitionComponent") {
+            let tv_site = match component(c, "TransformVariationDefinitionComponent") {
                 Some(tv) if !truthy(&tr) => {
-                    let has_mv = component(&c, "ModelVariationDefinitionComponent").is_some();
+                    let has_mv = component(c, "ModelVariationDefinitionComponent").is_some();
                     let mut resolved = vec!["position"];
                     if tv["minScale"] == tv["maxScale"] {
                         resolved.push("scale");
@@ -629,7 +648,7 @@ impl Ctx<'_, '_> {
                         self.expand(&child, &ch, &st)?;
                     }
                     Some("ModelVariationDefinitionComponent") => {
-                        let mut site = VariationSite::new(self.catalog, name, e, &ch, &c, m);
+                        let mut site = VariationSite::new(self.catalog, name, e, &ch, c, m);
                         site.transform_site = tv_site;
                         self.variations.push(site);
                         self.issues.push(json!({"reason": VARIATION_UNRESOLVED,
@@ -656,7 +675,8 @@ fn expand_definition(reader: &mut DefinitionReader, catalog: &InstalledCatalog, 
         variations: Vec::new(),
         transform_sites: Vec::new(),
     };
-    let d = cx.expand(name, &[], &[])?;
+    let definition = cx.expand(name, &[], &[])?;
+    let d = &definition.metadata;
     let biome = json!({"source": name, "biomeFilename": d["biomeFilename"],
         "perTileBiomeOverrides": if d.get("perTileBiomeOverrides").is_some() { d["perTileBiomeOverrides"].clone() } else { json!([]) },
         "specialTiles": if d.get("specialTiles").is_some() { d["specialTiles"].clone() } else { json!({}) }});
@@ -829,7 +849,7 @@ fn assemble_cells(
     let fast = assemble_fast_on();
     let mut seen: HashSet<(u32, u32, u32)> = HashSet::new();
     let mut seen_pair: HashSet<(u32, u32)> = HashSet::new();
-    let mut add = |piece: &mut AssembledPiece, reader: &mut DefinitionReader, name: &str, offset: [i64; 3], prov: Value| -> Result<()> {
+    let mut add = |piece: &mut AssembledPiece, reader: &mut DefinitionReader, name: &str, offset: [i64; 3], prov: Value| -> Result<usize> {
         let name = name.to_ascii_lowercase();
         if !definitions.contains_key(&name) {
             let x = match reader.expanded.get(&name) {
@@ -856,8 +876,9 @@ fn assemble_cells(
             for (k, v) in &x.sources {
                 piece.sources.insert(k.clone(), v.clone());
             }
+            // Definition indices also address the per-definition biome metadata.
+            let id = piece.biomes.len() as u32;
             piece.biomes.push(x.biome.clone());
-            let id = definitions.len() as u32;
             definitions.insert(name.clone(), (id, x));
         }
         let (def, x) = &definitions[&name];
@@ -993,7 +1014,7 @@ fn assemble_cells(
                 }
             }
         }
-        Ok(())
+        Ok(*def as usize)
     };
     let int = |v: &Value| v.as_i64().ok_or_else(|| AssemblyError("layout integer".into()));
     for t in layout["tiles"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
@@ -1018,17 +1039,16 @@ fn assemble_cells(
         if let Some(s) = t.get("sizeTiles") {
             prov["sizeTiles"] = s.clone();
         }
-        add(&mut piece, reader, &name, [10 * o[0], 0, 10 * o[1]], prov)?;
+        let parent = add(&mut piece, reader, &name, [10 * o[0], 0, 10 * o[1]], prov)?;
         // DT1 special tiles. A preset floor cell
         // whose picked DT1 tile is listed in the HD preset's `specialTiles` draws that entry's
         // `presetFilename` (SOURCE: the installed HD preset JSON). The pick is the generator's
         // (`specialTilePicks` of the preset entry, preset-local tile); without one nothing is placed
         // and the tile stays as before. HYPOTHESIS: the special preset's origin is the tile origin.
         for pk in t.get("specialTilePicks").and_then(Value::as_array).map(|a| a.as_slice()).unwrap_or(&[]) {
-            let (def_json, _) = reader.read(&name.to_ascii_lowercase())?;
             let lt = [int(&pk["tile"][0])?, int(&pk["tile"][1])?];
             let (dt1, index) = (pk["dt1"].as_str().unwrap_or(""), int(&pk["index"])?);
-            match special_tile_preset(&def_json, dt1, index) {
+            match special_tile_preset(&piece.biomes[parent], dt1, index) {
                 Some(sp) if inputs.catalog.contains(&sp) => {
                     let sprov = json!({"kind": "specialTile", "cell": [x, y], "def": def, "fileIndex": fi, "tile": lt, "dt1": dt1, "index": index});
                     add(&mut piece, reader, &sp, [10 * (o[0] + lt[0]), 0, 10 * (o[1] + lt[1])], sprov)?;
@@ -1183,6 +1203,63 @@ mod variation_tests {
             reader.set_variation_draw_source(Box::new(Words(w)));
         }
         assemble_typed(&layout, [1024, 1024], &AssemblyInputs { catalog: &catalog, presets: &presets }, &mut reader).unwrap()
+    }
+
+    #[test]
+    fn nested_prefab_shares_components_but_keeps_path_order_and_terrain_last() {
+        let (mut mem, catalog, _, _) = fixture();
+        let child = "data/hd/env/test/child.json";
+        let parent = "data/hd/env/test/parent.json";
+        let make = |name: &str| json!({"name": name, "components": [
+            {"type": "PrefabPlacementDefinitionComponent", "prefab": child}]});
+        let components = json!([{"type": "ModelDefinitionComponent", "filename": "data/test/post.model"}]);
+        let def = json!({"entities": [make("left"), make("right")],
+            "terrain": {"name": "ground", "components": []},
+            "specialTiles": {"custom": 9}, "biomeFilename": "marsh"});
+        mem.0.insert(parent.into(), serde_json::to_vec(&def).unwrap());
+        mem.0.insert(child.into(), serde_json::to_vec(&json!({"entities": [
+            {"name": "model", "components": components}]})).unwrap());
+        let mut reader = DefinitionReader::new(&mut mem);
+        let x = expand_definition(&mut reader, &catalog, parent).unwrap();
+        assert_eq!(x.ents.iter().map(|r| r.entity.as_str().unwrap()).collect::<Vec<_>>(),
+            ["left", "model", "right", "model", "ground"]);
+        assert_eq!(x.rows.len(), 2);
+        assert!(Arc::ptr_eq(&x.rows[0].components, &x.rows[1].components));
+        assert_eq!(x.rows[0].components.as_ref(), components.as_array().unwrap().as_slice());
+        assert_eq!(x.rows[0].chain[0]["entity"], "left");
+        assert_eq!(x.rows[1].chain[0]["entity"], "right");
+        assert_eq!(x.row_class, [0, 1]);
+        assert_eq!(x.biome["biomeFilename"], "marsh");
+        assert_eq!(x.biome["specialTiles"], def["specialTiles"]);
+        assert_eq!(x.sources.iter().map(|(name, _)| &**name).collect::<Vec<_>>(), [parent, child, child]);
+    }
+
+    #[test]
+    fn warm_special_tiles_use_their_parent_metadata_even_after_another_definition() {
+        let (mut mem, _, presets, mut layout) = fixture();
+        let tile = "data/hd/env/test/special.json";
+        let catalog = InstalledCatalog::from_paths([PRESET, tile, "data/test/post.model"].map(String::from));
+        let inputs = AssemblyInputs { catalog: &catalog, presets: &presets };
+        let parent = json!({"specialTiles": {"data/test/special.dt1": [
+            {"name": "tile_7", "presetFilename": tile}]}});
+        let child = json!({"entities": [{"name": "post", "components": [
+            {"type": "ModelDefinitionComponent", "filename": "data/test/post.model"}]}]});
+        mem.0.insert(PRESET.into(), serde_json::to_vec(&parent).unwrap());
+        mem.0.insert(tile.into(), serde_json::to_vec(&child).unwrap());
+        for t in layout["tiles"].as_array_mut().unwrap() {
+            t["specialTilePicks"] = json!([
+                {"tile": [0,1], "dt1": "data/test/special.dt1", "index": 7},
+                {"tile": [2,3], "dt1": "DATA/TEST/SPECIAL.DT1", "index": 7},
+                {"tile": [2,4], "dt1": "data/test/special.dt1", "index": 8}
+            ]);
+        }
+        let cache = ExpansionCache::default();
+        let cold = assemble_typed(&layout, [1024, 1024], &inputs, &mut DefinitionReader::with_cache(&mut mem, cache.clone())).unwrap();
+        assert_eq!(cold.placements.len(), 4);
+        assert_eq!(cold.issues().filter(|v| v["reason"] == "special tile preset absent").count(), 2);
+        mem.0.clear();
+        let warm = assemble_typed(&layout, [1024, 1024], &inputs, &mut DefinitionReader::with_cache(&mut mem, cache)).unwrap();
+        assert_eq!(cold.to_json(), warm.to_json());
     }
 
     fn reasons(a: &AssembledPiece) -> Vec<String> {
@@ -1493,7 +1570,8 @@ mod source_identity_tests {
         let held = AssetBytes::new(NAME, br#"{"entities": []}"#.to_vec()).with_content_key(key);
         let mut src = One(held.clone());
         let (v, id) = DefinitionReader::new(&mut src).read(NAME).unwrap();
-        assert_eq!(*v, json!({"entities": []}));
+        assert_eq!(v.metadata, json!({"entities": []}));
+        assert!(v.entities.is_empty());
         assert_eq!(&*id, format!("{IDENTITY_CKEY_PREFIX}{}", "0f".repeat(16)));
         assert_eq!(held.sha256_if_computed(), None, "assembly read did not hash the definition");
 

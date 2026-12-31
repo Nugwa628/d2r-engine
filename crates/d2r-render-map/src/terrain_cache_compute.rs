@@ -184,7 +184,7 @@ pub fn contract_for(f: RingFormat) -> CallerContract {
 pub fn target(l: &wgpu::Limits) -> TargetContract {
     TargetContract {
         revision: "d2r-iridia50-target-v1".into(),
-        backend: if cfg!(windows) { "dx12" } else { "vulkan" }.into(),
+        backend: if cfg!(windows) { "dx12" } else if cfg!(target_vendor = "apple") { "metal" } else { "vulkan" }.into(),
         max_bind_groups: l.max_bind_groups,
         max_bindings_per_bind_group: l.max_bindings_per_bind_group,
         max_uniform_buffer_binding_size: l.max_uniform_buffer_binding_size as u64,
@@ -265,8 +265,10 @@ fn shader_source(p: &PreparedShader) -> Result<wgpu::ShaderSource<'_>> {
 /// original program; the others are kept for the diagnostic runner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Compiler {
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(target_vendor = "apple")))]
     VulkanNagaIr,
+    #[cfg(target_vendor = "apple")]
+    MetalNagaIr,
     /// wgpu `Dx12Compiler::Auto` (resolved to FXC on the qualification machine).
     Auto,
     /// SDK DXC with optimisation (fast-math reassociation; not equal).
@@ -281,8 +283,10 @@ pub enum Compiler {
 impl Compiler {
     pub fn parse(variant: &str) -> Result<Self> {
         match variant {
-            #[cfg(not(windows))]
+            #[cfg(all(not(windows), not(target_vendor = "apple")))]
             "vulkan-naga-ir" => Ok(Self::VulkanNagaIr),
+            #[cfg(target_vendor = "apple")]
+            "metal-naga-ir" => Ok(Self::MetalNagaIr),
             "default" => Ok(Self::Auto),
             "sdk-dxc" => Ok(Self::SdkDxc),
             "sdk-dxc-od" => Ok(Self::SdkDxcUnoptimized),
@@ -292,8 +296,10 @@ impl Compiler {
     }
     pub fn variant(self) -> &'static str {
         match self {
-            #[cfg(not(windows))]
+            #[cfg(all(not(windows), not(target_vendor = "apple")))]
             Self::VulkanNagaIr => "vulkan-naga-ir",
+            #[cfg(target_vendor = "apple")]
+            Self::MetalNagaIr => "metal-naga-ir",
             Self::Auto => "default",
             Self::SdkDxc => "sdk-dxc",
             Self::SdkDxcUnoptimized => "sdk-dxc-od",
@@ -302,11 +308,15 @@ impl Compiler {
     }
     #[cfg(not(windows))]
     pub fn instance_descriptor(self) -> Result<wgpu::InstanceDescriptor> {
-        if self != Self::VulkanNagaIr {
-            return Err("DX12 terrain compute requires Windows".into());
+        #[cfg(target_vendor = "apple")]
+        let (expected, backends, wrong) = (Self::MetalNagaIr, wgpu::Backends::METAL, "DX12 terrain compute requires Windows");
+        #[cfg(not(target_vendor = "apple"))]
+        let (expected, backends, wrong) = (Self::VulkanNagaIr, wgpu::Backends::VULKAN, "DX12 terrain compute requires Windows");
+        if self != expected {
+            return Err(wrong.into());
         }
         Ok(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
+            backends,
             flags: self.instance_flags(),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         })
@@ -570,9 +580,9 @@ impl UploadRing {
         }
     }
     /// Unmaps `b`, submits `enc` (its copies) and maps `b` again; the map callback returns it.
-    fn submit(&self, q: &wgpu::Queue, b: wgpu::Buffer, enc: wgpu::CommandEncoder) {
+    fn submit(&self, q: &wgpu::Queue, b: wgpu::Buffer, enc: wgpu::CommandEncoder) -> Result<()> {
         b.unmap();
-        q.submit([enc.finish()]);
+        let submission = q.submit([enc.finish()]);
         let (free, back) = (self.free.clone(), b.clone());
         b.slice(..).map_async(wgpu::MapMode::Write, move |r| {
             if r.is_ok() {
@@ -581,6 +591,8 @@ impl UploadRing {
                 }
             }
         });
+        submission.ok_or("terrain upload ring submission failed")?;
+        Ok(())
     }
 }
 
@@ -700,7 +712,7 @@ impl TerrainCacheGpu {
         let adapter = crate::block(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
-        })).map_err(|e| format!("Vulkan terrain adapter: {e}"))?;
+        })).map_err(|e| format!("{} terrain adapter: {e}", if cfg!(target_vendor = "apple") { "Metal" } else { "Vulkan" }))?;
         #[cfg(windows)]
         let adapter = crate::block(instance.enumerate_adapters(wgpu::Backends::DX12))
             .into_iter()
@@ -805,6 +817,7 @@ impl TerrainCacheGpu {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         queue.write_texture(
@@ -975,6 +988,7 @@ impl TerrainCacheGpu {
                     dimension: wgpu::TextureDimension::D2,
                     format,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 });
                 let view = tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
@@ -1010,7 +1024,7 @@ impl TerrainCacheGpu {
                     while y < rows_all {
                         if chunk.as_ref().is_some_and(|c| c.2 + pitch > UPLOAD_CHUNK_BYTES) {
                             let (b, e, _) = chunk.take().ok_or("upload chunk")?;
-                            self.ring.submit(q, b, e);
+                            self.ring.submit(q, b, e)?;
                         }
                         if chunk.is_none() {
                             chunk = Some((self.ring.take(d)?, d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc upload chunk") }), 0));
@@ -1046,7 +1060,7 @@ impl TerrainCacheGpu {
             }
         }
         if let Some((b, e, _)) = chunk.take() {
-            self.ring.submit(q, b, e);
+            self.ring.submit(q, b, e)?;
         }
         let extra: Vec<u32> = views.keys().copied().filter(|s| !SRV_SLOTS.contains(s)).collect();
         if !extra.is_empty() {
@@ -1094,6 +1108,7 @@ impl TerrainCacheGpu {
                     format: uav_format(self.format),
                     // mixed: COPY_DST takes another biome's tile regions (`copy_ring_tiles`).
                     usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 })
             })
@@ -1112,6 +1127,7 @@ impl TerrainCacheGpu {
                     dimension: wgpu::TextureDimension::D2,
                     format: uav_format(self.format),
                     usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 })
             })
@@ -1187,6 +1203,7 @@ impl TerrainCacheGpu {
         if let Some(scope) = scope {
             self.errors.lock().unwrap().extend(scope.pop());
         }
+        let submission = submission.ok_or_else(|| format!("terrain compute submission failed; device errors {:?}", &self.errors.lock().unwrap()[errors_before..]))?;
         let mapped = Arc::new(Mutex::new(Vec::<std::result::Result<(), String>>::new()));
         for (b, mode) in readbacks.iter().map(|b| (b, wgpu::MapMode::Read)).chain(staging.iter().map(|b| (b, wgpu::MapMode::Write))) {
             let m = mapped.clone();
@@ -1298,7 +1315,7 @@ impl TerrainCacheGpu {
             while y < rows_all {
                 if chunk.as_ref().is_some_and(|c| c.2 + pitch > UPLOAD_CHUNK_BYTES) {
                     let (b, e, _) = chunk.take().ok_or("upload chunk")?;
-                    self.ring.submit(q, b, e);
+                    self.ring.submit(q, b, e)?;
                 }
                 if chunk.is_none() {
                     *chunk = Some((self.ring.take(d)?, d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc upload chunk") }), 0));
@@ -1371,6 +1388,7 @@ impl TerrainCacheGpu {
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu_fmt,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 });
                 let arr = base.array_bytes(a);
@@ -1388,7 +1406,7 @@ impl TerrainCacheGpu {
                 out.push((a.slot, Arc::new((tex, view))));
             }
             if let Some((b, e, _)) = chunk.take() {
-                self.ring.submit(q, b, e);
+                self.ring.submit(q, b, e)?;
             }
             Ok(out)
         });
@@ -1473,6 +1491,7 @@ impl TerrainCacheGpu {
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             });
             let view = tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
@@ -1493,7 +1512,7 @@ impl TerrainCacheGpu {
             &mut chunk,
         )?;
         if let Some((b, e, _)) = chunk.take() {
-            self.ring.submit(q, b, e);
+            self.ring.submit(q, b, e)?;
         }
         if views.insert(d2r_map::generation::terrain_cache::MASK_SLOT, r.textures[0].2.clone()).is_some() {
             return Err("packet slot 32 twice".into());
@@ -1535,6 +1554,7 @@ impl TerrainCacheGpu {
                     dimension: wgpu::TextureDimension::D2,
                     format: uav_format(self.format),
                     usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 })
             })
@@ -1550,6 +1570,7 @@ impl TerrainCacheGpu {
                     dimension: wgpu::TextureDimension::D2,
                     format: uav_format(self.format),
                     usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 })
             })
@@ -1624,6 +1645,7 @@ impl TerrainCacheGpu {
         if let Some(scope) = scope {
             self.errors.lock().unwrap().extend(scope.pop());
         }
+        let submission = submission.ok_or_else(|| format!("terrain compute submission failed; device errors {:?}", &self.errors.lock().unwrap()[errors_before..]))?;
         let mapped = Arc::new(Mutex::new(Vec::<std::result::Result<(), String>>::new()));
         for b in &readbacks {
             let m = mapped.clone();
@@ -1890,7 +1912,7 @@ fn shader_module(d: &wgpu::Device, p: Option<&PreparedShader>, pass: Option<Pass
         let source = wgpu::ShaderSource::Naga(Cow::Owned(p.payload().module().map_err(|e| format!("terrain Naga IR: {e:?}"))?));
         #[cfg(windows)]
         let source = shader_source(p)?;
-        return Ok((d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source }), entry.to_owned(), Value::Null));
+        return Ok((crate::shader_checks::module(d, wgpu::ShaderModuleDescriptor { label: Some(label), source }), entry.to_owned(), Value::Null));
     }
     let c = pass.ok_or("passthrough route without its DXIL")?;
     if let Some(module) = owner {
@@ -2002,7 +2024,13 @@ impl GpuTerrainCompute {
     /// Submit the lifted terrain module to Vulkan for the requested ring format.
     #[cfg(not(windows))]
     pub fn with_format(repo: &Path, devices: usize, format: RingFormat) -> Result<Self> {
-        Self::with_compiler(repo, devices, format, Compiler::VulkanNagaIr)
+        {
+            #[cfg(target_vendor = "apple")]
+            let compiler = Compiler::MetalNagaIr;
+            #[cfg(not(target_vendor = "apple"))]
+            let compiler = Compiler::VulkanNagaIr;
+            Self::with_compiler(repo, devices, format, compiler)
+        }
     }
 
     /// Producer whose ring outputs have format `format` ([`RING_FORMAT`] for the viewer;
@@ -2342,7 +2370,7 @@ fn copy_ring_tiles(device: &wgpu::Device, queue: &wgpu::Queue, src: &ResidentRin
             }
         }
     }
-    queue.submit([enc.finish()]);
+    queue.submit([enc.finish()]).ok_or("mixed1204 ring tile submission failed")?;
     Ok(())
 }
 

@@ -101,6 +101,7 @@ fn no_light_shines_before_its_effect() {
     ticket.set(bound());
     fx.step_at(&VIEW, 10.0).unwrap();
     fx.step_at(&VIEW, 10.05).unwrap();
+    fx.frames.push((0, crate::map_particles::ParticleFrame { sample: [0; crate::map_particles::SAMPLE], side: BTreeMap::new() }));
     assert!(fx.report.live_ticks > 0 && fx.light_input().is_none(), "its records are not on the GPU");
     gpu_failed("late/light");
     assert!(fx.light_input().is_none(), "nor will they be");

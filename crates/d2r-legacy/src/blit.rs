@@ -685,6 +685,7 @@ impl LegacyBlitPass {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
 
@@ -714,7 +715,7 @@ impl LegacyBlitPass {
             full_bright_buf,
             full_bright_words,
             bind_group,
-            target_is_srgb: target_format.is_srgb(),
+            target_is_srgb: target_format.has_srgb_suffix(),
             tex_width,
             tex_height,
             cached_lut_key: None,
@@ -741,6 +742,7 @@ impl LegacyBlitPass {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::R8Uint,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         })
     }

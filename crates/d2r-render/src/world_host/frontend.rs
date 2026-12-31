@@ -330,6 +330,22 @@ fn fe_share_inputs_on() -> bool {
     fe_switch_on(std::env::var("D2R_FE_SHARE_INPUTS").ok().as_deref())
 }
 
+/// One result per open. The first seed window loads the shared inputs while the host
+/// builds the scene from the window keys. Stopping before production does no input I/O.
+/// A failed load is terminal for every window, never a retry on another worker.
+fn stage_inputs<T>(
+    shared: bool, defer: bool, load: impl FnOnce() -> Result<T, String>,
+) -> Result<impl Fn() -> Result<Option<Arc<T>>, String>, String> {
+    let inputs = shared.then(|| std::sync::LazyLock::new(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
+            .unwrap_or_else(|_| Err("realm inputs thread panicked".into()))
+            .map(Arc::new)
+    }));
+    let get = move || inputs.as_ref().map(|value| (**value).clone()).transpose();
+    if !defer { let _ = get()?; }
+    Ok(get)
+}
+
 fn fe_prepared_overlap_on() -> bool {
     fe_switch_on(std::env::var("D2R_FE_PREPARED_AHEAD").ok().as_deref())
 }
@@ -1782,7 +1798,7 @@ impl FrontendScene {
                     a.scene_device()
                 } else {
                     let d = match crate::world_device::open_world_device(backend, false, "realm front-end Vulkan owner", &crate::world_device::plain_vulkan_owner) {
-                        Ok(d) if d.info.device_type == wgpu::DeviceType::DiscreteGpu => d,
+                        Ok(d) if crate::world_device::world_gpu_accepted(d.info.device_type) => d,
                         Ok(d) => return Err(format!("realm: discrete GPU required, got {:?}", d.info.name)),
                         Err(e) => return Err(e),
                     };
@@ -1810,38 +1826,32 @@ impl FrontendScene {
         }
         // Start prepared-dependent producers strictly after `prepared::start_host` is ready so
         // `WindowInputs::endless` sees `prep-runtime-grass` / `bank-base` and terrain compute
-        // hits `prep-lift-terrain-cs` without duplicating the lift. Both workers are scoped so
-        // no handle detaches on early return.
+        // hits `prep-lift-terrain-cs` without duplicating the lift. The stage source owns the
+        // inputs and joins its seed workers on success or error.
         let t_compute = Instant::now();
         let compute_ahead = fe_compute_ahead_on().then(|| super::generated::shared_lazy_compute(&root));
-        let shared_inputs_job = fe_share_inputs_on()
-            .then(|| {
-                let root = root.clone();
-                std::thread::Builder::new()
-                    .name("realm inputs".into())
-                    .spawn_scoped(workers, move || -> Result<(Arc<WindowInputs>, Arc<SourceCatalog>), String> {
-                        let inputs = Arc::new(WindowInputs::endless(&root).map_err(|e| e.to_string())?);
-                        let catalog = Arc::new(SourceCatalog::import_only(&root, [0.; 3], ModelRoots::endless(&root)));
-                        Ok((inputs, catalog))
-                    })
-                    .ok()
-            })
-            .flatten();
         let compute: Arc<dyn TerrainCompute> = match compute_ahead {
             Some(c) => c,
             None => Arc::new(crate::terrain_cache_compute::GpuTerrainCompute::new(&root).map_err(|e| e.to_string())?),
         };
         let compute_ms = t_compute.elapsed().as_secs_f64() * 1e3;
-        let shared_inputs: Option<Arc<(Arc<WindowInputs>, Arc<SourceCatalog>)>> = match shared_inputs_job {
-            Some(job) => Some(Arc::new(job.join().unwrap_or_else(|_| Err("realm inputs thread panicked".into()))?)),
-            None => None,
-        };
+        let defer_inputs = fe_switch_on(std::env::var("D2R_FE_DEFER_INPUTS").ok().as_deref());
+        let shared_inputs = stage_inputs(fe_share_inputs_on(), defer_inputs, {
+            let root = root.clone();
+            move || {
+                let started = Instant::now();
+                let inputs = WindowInputs::endless(&root).map_err(|e| e.to_string())?;
+                let catalog = Arc::new(SourceCatalog::import_only(&root, [0.; 3], ModelRoots::endless(&root)));
+                println!("realm stage shared inputs in {:.0} ms (deferred: {defer_inputs})", started.elapsed().as_secs_f64() * 1e3);
+                Ok((inputs, catalog))
+            }
+        })?;
         let shared: Arc<Vec<(WindowKey, i64, Arc<AssembledPiece>)>> = Arc::new(stages.iter().map(|s| (s.key, s.piece, s.assembly.clone())).collect());
         let producer: Producer = {
             let (root, compute, shared_inputs) = (root.clone(), compute.clone(), shared_inputs);
             let stages: Arc<Vec<StageState>> = Arc::new(stages.iter().map(StageState::copy).collect());
             Arc::new(move |key: WindowKey| match stages.iter().find(|s| s.key == key) {
-                Some(s) => s.produce(&root, &*compute, shared_inputs.as_deref().map(|(i, c)| (i.as_ref(), c))).map(Some),
+                Some(s) => s.produce(&root, &*compute, shared_inputs()?.as_deref().map(|(i, c)| (i, c))).map(Some),
                 None => Ok(None),
             })
         };
@@ -1863,14 +1873,17 @@ impl FrontendScene {
         // the paced per-frame budget (`D2R_FE_PRIME=0`: paced from the first frame).
         let mut start_keys: Vec<String> = seed.iter().map(|k| k.to_string()).collect();
         start_keys.sort(); // the source's tiles are in key order
+        let catalogue_cap = seed.len().max(8);
         let overlap = !std::env::var("D2R_FE_SEED_OVERLAP").is_ok_and(|v| v.trim() == "0");
         let source: Result<Source, std::thread::ScopedJoinHandle<'scope, Result<Source, String>>> = if overlap {
-            let pending = Source::begin_generated(&descriptor, "frontend", producer, &seed, WORKERS, PRODUCERS, seed.len().max(8), CACHE_MIB << 20, PIN_MIB << 20)
-                .map_err(|e| e.to_string())?;
+            // Start the producers only after their joining worker exists. A refused spawn
+            // must not drop a pending source with live seed and producer threads.
             let spawned = std::thread::Builder::new().name("realm stage windows".into()).spawn_scoped(workers, move || -> Result<Source, String> {
+                let pending = Source::begin_generated(&descriptor, "frontend", producer, &seed, WORKERS, PRODUCERS, catalogue_cap, CACHE_MIB << 20, PIN_MIB << 20)
+                    .map_err(|e| e.to_string())?;
                 let mut s = pending.finish().map_err(|e| e.to_string())?;
                 s.first_frame = prime_on();
-                println!("realm stage source online {:.1} s (beside the scene build): {} windows", t0.elapsed().as_secs_f32(), s.tiles.len());
+                println!("realm stage source online {:.1} s (beside the scene build): {} windows, {:.0} ms since open", t0.elapsed().as_secs_f32(), s.tiles.len(), t_open.elapsed().as_secs_f64() * 1e3);
                 if let Err(e) = s.demand_start() {
                     return Err(super::scene_workers::failed(e, s.shutdown().map_err(|e| e.to_string())));
                 }
@@ -1878,10 +1891,10 @@ impl FrontendScene {
             });
             Err(spawned.map_err(|e| format!("realm stage windows thread: {e}"))?)
         } else {
-            let mut src = Source::start_generated(&descriptor, "frontend", producer, &seed, WORKERS, PRODUCERS, seed.len().max(8), CACHE_MIB << 20, PIN_MIB << 20)
+            let mut src = Source::start_generated(&descriptor, "frontend", producer, &seed, WORKERS, PRODUCERS, catalogue_cap, CACHE_MIB << 20, PIN_MIB << 20)
                 .map_err(|e| e.to_string())?;
             src.first_frame = prime_on();
-            println!("realm stage source online {:.1} s: {} windows", t0.elapsed().as_secs_f32(), src.tiles.len());
+            println!("realm stage source online {:.1} s: {} windows, {:.0} ms since open", t0.elapsed().as_secs_f32(), src.tiles.len(), t_open.elapsed().as_secs_f64() * 1e3);
             start_keys = src.tiles.iter().map(|t| t.key.clone()).collect();
             Ok(src)
         };
@@ -1952,7 +1965,7 @@ impl FrontendScene {
         // instead of starting on warm frame 1 (`D2R_FE_POLL_SOURCE_EARLY=0` off).
         if fe_poll_source_early_on() {
             let mut sender = scene.on_prepared_sender();
-            let poll = src.poll(0, seed.len().max(8), &mut sender);
+            let poll = src.poll(0, catalogue_cap, &mut sender);
             drop(sender); // Release the cloned senders before joining workers on failure.
             if let Err(e) = poll {
                 scene.stop_worker_ingress();
@@ -2024,6 +2037,7 @@ impl FrontendScene {
         if let Err(error) = warm {
             return Err(super::scene_workers::failed(error, s.shutdown_inner()));
         }
+        println!("realm stage open complete in {:.0} ms (including warm)", t_open.elapsed().as_secs_f64() * 1e3);
         Ok(s)
     }
 
@@ -2943,6 +2957,53 @@ mod stage_policy_installed {
             ]
         });
         assert!(has_player_item_animation(&serde_json::to_vec(&bow_json).unwrap()));
+    }
+
+    #[test]
+    fn stage_inputs_load_once_on_seed_workers_and_retire_with_each_open() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let loads = AtomicUsize::new(0);
+        let host = std::thread::current().id();
+        let open = || stage_inputs(true, true, || {
+            assert_ne!(std::thread::current().id(), host);
+            Ok(loads.fetch_add(1, Ordering::SeqCst))
+        }).unwrap();
+        drop(open()); // Cancelled before the first seed.
+        for generation in 0..2 {
+            let inputs = open();
+            assert_eq!(loads.load(Ordering::SeqCst), generation);
+            let barrier = std::sync::Barrier::new(3);
+            std::thread::scope(|scope| {
+                for _ in 0..3 {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        assert_eq!(*inputs().unwrap().unwrap(), generation);
+                    });
+                }
+            });
+            let held = Arc::downgrade(&inputs().unwrap().unwrap());
+            assert_eq!(loads.load(Ordering::SeqCst), generation + 1);
+            drop(inputs);
+            assert!(held.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn stage_inputs_propagate_failure_and_preserve_unshared_and_eager_paths() {
+        let loads = std::cell::Cell::new(0);
+        let fail = || -> Result<(), String> {
+            loads.set(loads.get() + 1);
+            Err("missing material".into())
+        };
+        let unshared = stage_inputs(false, false, fail).unwrap();
+        assert_eq!(unshared(), Ok(None));
+        assert_eq!(loads.get(), 0);
+        let shared = stage_inputs(true, true, fail).unwrap();
+        assert_eq!(shared().unwrap_err(), "missing material");
+        assert_eq!(shared().unwrap_err(), "missing material");
+        assert_eq!(loads.get(), 1);
+        assert_eq!(stage_inputs(true, false, fail).err().as_deref(), Some("missing material"));
+        assert_eq!(loads.get(), 2);
     }
 
     #[test]

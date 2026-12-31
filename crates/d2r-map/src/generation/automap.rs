@@ -22,8 +22,8 @@
 //!   `D2Client/UI/Automap.cpp` `AUTOMAP_RevealUnitsInRoom`, public legacy code reconstruction of the 1.14d client;
 //!   D2R parity HYPOTHESIS): the Bank (objects record 267, 0x10b) adds its cell only in Act III and Act IV (in
 //!   the other towns the DS1 tile `Stash_Box` draws the chest); record 402 (0x192) only in the Arcane Sanctuary.
-//!   Record 366 (0x16e) needs the live object mode Walk, which the static plan does not have: its cell is kept
-//!   (UNRESOLVED). [`object_cell_allowed`]; off switch `D2R_AUTOMAP_OBJECT_ACTS=0`.
+//!   Record 366 (0x16e) needs live object mode 2. Leave its cel to the live overlay, since
+//!   the plan has no object modes. [`object_cell_allowed`]; off switch `D2R_AUTOMAP_OBJECT_ACTS=0`.
 //! - SOURCE (D2MOO `D2C_PackedTileInformation::bHidden` = BIT(31), DrlgRoomTile: `bHidden` ->
 //!   tile flag `MAPTILE_HIDDEN`, commented "used by warps & others // aka skip automap").
 //!   HYPOTHESIS: such a tile draws no automap cell (the skip itself is client code, not in the
@@ -43,11 +43,11 @@
 //! - SOURCE (D2MOO `DRLGROOM_InitNearRooms`): a room's "rooms near" are the rooms of its level,
 //!   in list order, whose tile rect gap is below 6 tiles on both axes (itself included), sorted
 //!   by `DRLGROOM_SortRoomListByPosition` (bubble sort ported; no total order, so the list order
-//!   matters). Then, per warp bit `0x10 << k` of the room, `DRLGROOM_LinkNearRoomsByWarp` adds
-//!   the rooms of level `vis[k]` that carry the warp bit of the matching back slot (the same
-//!   occurrence of this level in the other level's vis array, else any): for an outdoor join
-//!   (`warp[k] == -1`) every such room within the same gap test, the list re-sorted after each
-//!   addition; for a real warp the first such room. Warp bits: preset rooms get the instance
+//!   matters). Except from level 133, each warp bit `0x10 << k` can link rooms of level
+//!   `vis[k]`. An outdoor join (`warp[k] == -1`) takes all nearby rooms flagged for the first
+//!   successful return slot, re-sorting after each addition. A real warp prefers the matching
+//!   occurrence in the return slots, then tries them in order, taking just the first flagged
+//!   room regardless of distance. Warp bits: preset rooms get the instance
 //!   flags (`room_flags`) plus every vis slot whose warp is -1 (`DRLGPRESET_BuildPresetArea`);
 //!   out rooms their grid0 seam bits (`wild.room_flags`). vis / warp arrays: the act link
 //!   builder (`act_create`, the generator's port of `DRLG_ActCreate` .. `ActLinkInit`) for the
@@ -56,12 +56,12 @@
 //! - Walk reveal, default ([`RevealRule::Screen`], [`Screen`]): STATIC (D2R 3.3): a tile is revealed once
 //!   the classic 800 x 600 view around the player has drawn it, added on the automap after
 //!   every 80 client pixels of movement, for the rooms near the player's room in the player's
-//!   level; walls, then floors, then objects. The capture shows gradual reveal
+//!   level; floors, then walls, then objects. The capture shows gradual reveal
 //!   of the visible area.
 //! - Room rule, `D2R_AUTOMAP_SCREEN_REVEAL=0` ([`RevealRule::Room`], HYPOTHESIS,
 //!   inconsistent with the observation): entering a room reveals it and all nearby rooms in full.
-//! - The automap candidate is rolled when the cell is added (STATIC: the client's per-tile
-//!   cell routine looks the cell up as it adds it); cells within a kind in the build order
+//! - Tile candidates are rolled when added. Objects use a fixed cel without advancing the
+//!   tile seed. Cells within a kind follow the build order
 //!   below (out room: per tile floor then wall; preset: DS1 layer order; units last): the
 //!   native tile array order is UNRESOLVED.
 //!   The exact native visiting order stays UNRESOLVED (wiki: "native reveal policy and exact
@@ -260,8 +260,7 @@ pub struct Cell {
     pub tile: [f32; 2],
     pub cands: [u16; 4],
     pub n: u8,
-    /// [`KIND_FLOOR`], [`KIND_WALL`] or [`KIND_OBJECT`] (the screen reveal visits a room's walls,
-    /// then floors, then objects).
+    /// [`KIND_FLOOR`], [`KIND_WALL`] or [`KIND_OBJECT`] in screen reveal order.
     pub kind: u8,
     /// A wall tile of type 0x10 or above (lower walls); its classic pixel key sits 0x18 lower
     /// ([`Cell::pixel`]).
@@ -290,6 +289,15 @@ pub fn classic_order_on() -> bool {
 }
 
 impl Cell {
+    /// Only tile rules use the shared random sequence, even when a rule has just one choice.
+    /// An object's AutoMap field already supplies the final cel.
+    fn choose_cel(&self, rng: &mut Seed) -> u16 {
+        if self.kind == KIND_OBJECT {
+            return self.cands[0];
+        }
+        self.cands[rng.limited(self.n as i32) as usize]
+    }
+
     /// The classic automap pixel key `[xPixel, yPixel]` (redivivus `AUTOMAP_RevealTile`: the tile through
     /// `CoordsMiniMapToScreen` ((x - y) * 80, (x + y) * 80 >> 1) / 10, +0x18 for tile type >= 0x10;
     /// `AUTOMAP_AddCellForUnit`: the object's subtile through `CoordsMapToScreen` ((x - y) * 16, (x + y) * 8) / 10,
@@ -319,6 +327,7 @@ pub fn object_cell_allowed(record: i32, act: i32, level: i32) -> bool {
     }
     match record {
         0x10b => act == 2 || act == 3, // Bank: ACT_III / ACT_IV only
+        0x16e => false,                // Sewer stairs: the live mode gates cel 223. Trapdoor 74 shares that art.
         0x192 => level == 74,          // LEVEL_ArcaneSanctuary only
         _ => true,
     }
@@ -344,6 +353,9 @@ pub type Links = BTreeMap<i32, ([i32; 8], [i32; 8])>;
 #[derive(Clone, Debug, Default)]
 pub struct AutomapGrid {
     pub cells: Vec<Cell>,
+    /// Sorted cell IDs of fixed wall partners added for already revealed presets.
+    /// These extra pictures have no independent tile roll.
+    pub fixed_wall_cells: Vec<u32>,
     pub rooms: Vec<Room>,
     /// D2MOO rooms near (sorted by position), per room.
     pub near: Vec<Vec<u32>>,
@@ -387,7 +399,37 @@ pub fn act_links(plan: &MapPlan, levels: &[i32], read: &mut dyn FnMut(&str) -> R
 /// `[name, [x, y, w, h]]` plan-tile rect of each level of a joined plan (viewer `plan_levels`).
 pub type PlanLevels<'a> = &'a [(String, [i64; 4])];
 
+/// A type-3 wall can also build a type-4 face (floor_writer_room::add_others).
+/// Only supplement rooms revealed in full at init. Elsewhere the second face's
+/// visibility is unknown. A hidden or merged wall cannot establish ownership.
+fn fixed_partner(tables: &AutomapTables, level_type: usize, at_init: bool, d: &Ds1, i: usize, value: u32) -> Option<(u16, i32, i32)> {
+    if !at_init || value & (0x8000_0000 | 4 | 1) != 1 {
+        return None;
+    }
+    let style = ((value >> 20) & 63) as i32;
+    let seq = ((value >> 8) & 255) as i32;
+    if tables.candidates(level_type, 3, style, seq).is_some() {
+        return None;
+    }
+    let &[cel] = tables.candidates(level_type, 4, style, seq)? else { return None };
+    for wall in d.layers.iter().filter(|l| l.kind == LayerKind::Wall && l.index % 2 == 0) {
+        if wall.values[i] != 0 && d.layer(LayerKind::Wall, wall.index + 1)?.values[i] == 4 {
+            return None;
+        }
+    }
+    Some((cel, style, seq))
+}
+
 impl AutomapGrid {
+    fn choose_cell(&self, id: u32, rng: &mut Seed) -> u16 {
+        let cell = &self.cells[id as usize];
+        if self.fixed_wall_cells.binary_search(&id).is_ok() {
+            cell.cands[0]
+        } else {
+            cell.choose_cel(rng)
+        }
+    }
+
     /// Build every room and cell of `plan`. `levels` names the joined plan's level rects (empty
     /// for a single-level plan: `plan.level` / `plan.level_type` then hold for every room).
     pub fn build(tables: &AutomapTables, plan: &MapPlan, levels: PlanLevels<'_>, read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>) -> AutomapResult<Self> {
@@ -436,6 +478,9 @@ impl AutomapGrid {
         };
         // Preset pieces: their DRLG rooms (8x8 rooms over the instance, or one room).
         let mut ds1s: BTreeMap<String, Ds1> = BTreeMap::new();
+        let mut partners: BTreeMap<usize, Vec<Cell>> = BTreeMap::new();
+        let pick_tables = std::cell::OnceCell::new();
+        let mut picker = super::special_tiles::PickReader::default();
         for piece in &plan.pieces {
             let def = piece.def as i32;
             let Some((files, size, automap)) = tables.presets.get(&def) else {
@@ -495,7 +540,24 @@ impl AutomapGrid {
                         let rx = ox + x.min(size[0].saturating_sub(1));
                         let ry = oy + z.min(size[1].saturating_sub(1));
                         let Some(ri) = room_of(&rooms, rx, ry) else { continue };
-                        push(&mut rooms[ri], tx as f32, ty as f32, types.map_or(0, |l| l.values[i]), layer.values[i], &mut hidden);
+                        let kind = types.map_or(0, |l| l.values[i]);
+                        push(&mut rooms[ri], tx as f32, ty as f32, kind, layer.values[i], &mut hidden);
+                        if kind != 3 || tx != rx || ty != ry {
+                            continue;
+                        }
+                        let Some((cel, style, seq)) = fixed_partner(tables, level_type, at_init, d, i, layer.values[i]) else { continue };
+                        // Validate against the room's masked libraries, not the DS1 file list.
+                        // Missing data only withholds this optional picture.
+                        let mut src = ReadSrc(read);
+                        let Some(picks) = pick_tables.get_or_init(|| super::special_tiles::PickTables::load(&mut src).ok()) else { continue };
+                        let Ok(paths) = picks.room_dt1_list(level_type as i64, def as i64) else { continue };
+                        if paths.iter().any(|path| picker.dt1(&mut src, path).is_ok_and(|tiles| {
+                            tiles.iter().any(|t| (t.kind, t.style, t.sequence) == (4, style, seq))
+                        })) {
+                            partners.entry(ri).or_default().push(Cell {
+                                tile: [tx as f32, ty as f32], cands: [cel, 0, 0, 0], n: 1, kind: KIND_WALL, lower: false,
+                            });
+                        }
                     }
                 }
             }
@@ -565,9 +627,17 @@ impl AutomapGrid {
         } else {
             out.cross_level = "one level".into();
         }
-        for p in rooms {
+        for (ri, p) in rooms.into_iter().enumerate() {
             let start = out.cells.len() as u32;
             out.cells.extend(p.cells);
+            if let Some(extra) = partners.remove(&ri) {
+                for cell in extra {
+                    if !out.cells[start as usize..].iter().any(|c| c.kind == KIND_WALL && c.tile == cell.tile) {
+                        out.fixed_wall_cells.push(out.cells.len() as u32);
+                        out.cells.push(cell);
+                    }
+                }
+            }
             let mut warp = p.flags & WARP_MASK;
             if p.preset {
                 if let Some((vis, w)) = out.links.get(&p.level) {
@@ -775,7 +845,7 @@ pub fn near_lists(rooms: &[Room], level_rooms: &[(i32, Vec<u32>)], links: &Links
             let a = &rooms[ai];
             let mut v: Vec<u32> = list(a.level).unwrap_or(&[]).iter().copied().filter(|&j| near(a.rect, rooms[j as usize].rect)).collect();
             sort_by_position(&mut v, rooms);
-            if a.warp & WARP_MASK != 0 {
+            if a.level != 133 && a.warp & WARP_MASK != 0 {
                 if let Some((vis, warp)) = links.get(&a.level) {
                     for k in 0..8 {
                         if a.warp & (0x10 << k) == 0 || vis[k] == 0 {
@@ -804,23 +874,16 @@ pub fn near_lists(rooms: &[Room], level_rooms: &[(i32, Vec<u32>)], links: &Links
                             }
                             res
                         };
-                        let src_count = (0..k).filter(|&i| vis[i] == target).count();
-                        let mut dst_count = 0;
-                        let mut linked = false;
-                        for i in 0..8 {
-                            if dvis[i] == a.level {
-                                if src_count == dst_count {
-                                    linked = link(&mut v, i);
-                                    break;
-                                }
-                                dst_count += 1;
+                        let returns = || (0..8).filter(|&i| dvis[i] == a.level);
+                        if dir != -1 {
+                            let ordinal = vis[..k].iter().filter(|&&id| id == target).count();
+                            if returns().nth(ordinal).is_some_and(|slot| link(&mut v, slot)) {
+                                continue;
                             }
                         }
-                        if !linked {
-                            for i in 0..8 {
-                                if dvis[i] == a.level && link(&mut v, i) {
-                                    break;
-                                }
+                        for slot in returns() {
+                            if link(&mut v, slot) {
+                                break;
                             }
                         }
                     }
@@ -878,7 +941,7 @@ impl RevealRule {
 /// - the automap update runs when the player has moved `(2 max + min) / 2 >= 80` client pixels
 ///   (`|dx|`, `|dy|`) since the last update; it then visits the rooms near the player's room
 ///   that lie in the player's level and adds a cell for every tile of those rooms whose drawn
-///   bit is set (walls, then floors, then the room's objects); a tile with the hidden bit
+///   bit is set (floors, then walls, then the room's objects); a tile with the hidden bit
 ///   (`MAPTILE_HIDDEN`) adds none;
 /// - objects: the classic unit draw sets a "drawn" flag on the unit; the update adds the
 ///   object's cell once.
@@ -954,7 +1017,7 @@ impl Reveal {
 
     /// New session: the automap seed (D2MOO InitSeed + InitLowSeed(0)) and the rooms revealed
     /// at level init (SOURCE, preset level with AutoMap), in the level's list order. With the
-    /// screen rule each such room adds its walls, floors, objects (STATIC: the client's room
+    /// screen rule each such room adds its floors, walls, objects (STATIC: the client's room
     /// routine, called with its reveal-all argument set).
     pub fn with_rule(map: &AutomapGrid, rule: RevealRule) -> Self {
         let mut s = Self {
@@ -986,30 +1049,33 @@ impl Reveal {
         if self.chosen[c as usize] != UNCHOSEN {
             return false;
         }
-        let cell = &map.cells[c as usize];
-        let k = self.rng.limited(cell.n as i32) as usize;
-        self.chosen[c as usize] = cell.cands[k.min(cell.n as usize - 1)];
+        self.chosen[c as usize] = map.choose_cell(c, &mut self.rng);
         self.cell_order.push(c);
         true
     }
 
-    /// The room's cells in the screen rule's visiting order: walls, floors, objects (STATIC);
-    /// within a kind in build order (the native tile array order is UNRESOLVED).
+    /// Visit floors before walls within each room. This determines who consumes each tile
+    /// roll, independently of the layer and pixel order used later for drawing.
     fn room_cells(map: &AutomapGrid, room: u32) -> impl Iterator<Item = u32> + '_ {
         let r = map.rooms[room as usize].cells.clone();
-        [KIND_WALL, KIND_FLOOR, KIND_OBJECT].into_iter().flat_map(move |k| r.clone().filter(move |&c| map.cells[c as usize].kind == k))
+        [KIND_FLOOR, KIND_WALL, KIND_OBJECT].into_iter().flat_map(move |k| r.clone().filter(move |&c| map.cells[c as usize].kind == k))
     }
 
     fn reveal_room(&mut self, map: &AutomapGrid, room: u32) -> bool {
         if std::mem::replace(&mut self.revealed[room as usize], true) {
             return false;
         }
-        let cells: Vec<u32> = match self.rule {
-            RevealRule::Room => map.rooms[room as usize].cells.clone().collect(),
-            RevealRule::Screen => Self::room_cells(map, room).collect(),
-        };
-        for c in cells {
-            self.add_cell(map, c);
+        match self.rule {
+            RevealRule::Room => {
+                for c in map.rooms[room as usize].cells.clone() {
+                    self.add_cell(map, c);
+                }
+            }
+            RevealRule::Screen => {
+                for c in Self::room_cells(map, room) {
+                    self.add_cell(map, c);
+                }
+            }
         }
         self.order.push(room);
         self.generation += 1;
@@ -1079,10 +1145,11 @@ impl Reveal {
             if map.rooms[n as usize].level != level {
                 continue;
             }
-            let cells: Vec<u32> = Self::room_cells(map, n).filter(|&c| self.drawn[c as usize]).collect();
             let mut added = false;
-            for c in cells {
-                added |= self.add_cell(map, c);
+            for c in Self::room_cells(map, n) {
+                if self.drawn[c as usize] {
+                    added |= self.add_cell(map, c);
+                }
             }
             if added && !self.revealed[n as usize] {
                 self.revealed[n as usize] = true;
@@ -1189,9 +1256,7 @@ impl Reveal {
                 if cell.n == 0 {
                     continue;
                 }
-                let k = preview_rng.limited(cell.n as i32) as usize;
-                let cel = cell.cands[k.min(cell.n as usize - 1)];
-                extra.push((c, cel));
+                extra.push((c, map.choose_cell(c, &mut preview_rng)));
             }
         }
         if extra.is_empty() {

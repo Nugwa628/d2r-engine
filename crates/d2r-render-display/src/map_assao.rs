@@ -1082,10 +1082,10 @@ impl Gpu {
         let half = ((size.0 >> 1).max(1), (size.1 >> 1).max(1));
         let mips = plan.depth_mips;
         let tex = |label: &str, (w, h): (u32, u32), layers: u32, mips: u32, format: wgpu::TextureFormat, usage: U| {
-            device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: layers }, mip_level_count: mips, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] })
+            device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: layers }, mip_level_count: mips, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, texture_binding_view_dimension: None, view_formats: &[] })
         };
         let rt = U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC; // COPY_SRC: diagnostics
-        let linear = crate::rt_pool::texture_unless(device, &wgpu::TextureDescriptor { label: Some("F990 normalized linear depth (R32Float host)"), size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::R32Float, usage: rt, view_formats: &[] }, crate::rt_pool::Class::LinearDepth, "D2R_AMBIENT_OCCLUSION_PROBE");
+        let linear = crate::rt_pool::texture_unless(device, &wgpu::TextureDescriptor { label: Some("F990 normalized linear depth (R32Float host)"), size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::R32Float, usage: rt, texture_binding_view_dimension: None, view_formats: &[] }, crate::rt_pool::Class::LinearDepth, "D2R_AMBIENT_OCCLUSION_PROBE");
         let depths: Vec<_> = plan
             .slices()
             .iter()
@@ -1635,7 +1635,7 @@ mod tests {
         let (w, h) = (256u32, 128u32);
         let ext = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
         use wgpu::TextureUsages as U;
-        let mk = |f: wgpu::TextureFormat, u: U| device.create_texture(&wgpu::TextureDescriptor { label: None, size: ext, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: f, usage: u, view_formats: &[] });
+        let mk = |f: wgpu::TextureFormat, u: U| device.create_texture(&wgpu::TextureDescriptor { label: None, size: ext, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: f, usage: u, texture_binding_view_dimension: None, view_formats: &[] });
         let hdr = mk(crate::formats::hdr_format(), U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC | U::COPY_DST);
         let normal = mk(crate::formats::scene_normal_format(), U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_DST);
         let depth = mk(wgpu::TextureFormat::Depth32Float, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
