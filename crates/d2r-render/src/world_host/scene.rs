@@ -143,8 +143,12 @@ impl Health {
             dev.device.set_device_lost_callback(move |r, m| {
                 let _ = DEVICE_LOST.set(format!("{r:?}: {m}"));
                 h.mark(format!("device lost {r:?}: {m}"));
-                #[cfg(windows)]
-                if !matches!(r, wgpu::DeviceLostReason::Destroyed) { crate::loss::block(&format!("{r:?}: {m}")) }
+                if !matches!(r, wgpu::DeviceLostReason::Destroyed) {
+                    let why = format!("{r:?}: {m}");
+                    crate::card_lost::note(why.clone());
+                    #[cfg(windows)]
+                    crate::loss::block(&why);
+                }
             });
         }
         health
@@ -1698,6 +1702,7 @@ pub struct Scene {
     pub roof: super::roof_fade::RoofFade,
     /// The fade rows' weighted targets, layer depth and resolve.
     pub roof_ghost: super::roof_ghost::RoofGhost,
+    pub weighted: crate::weighted_frame::WeightedFrame,
     /// The world spot shadow pass (None: off, front end, or no prop receiver).
     pub world_spot: Option<super::world_spot_shadow::WorldSpotShadows>,
     /// parts 2b: AlphaThreshold draws per window (only windows whose packet has them).
@@ -2233,7 +2238,7 @@ impl Scene {
         pipeline.use_samplers(t::original_samplers(device, &sampler_descs));
         // One bank slot per bound+pending window cap, so
         // every bound window can draw (was 8, from the 878 traversal host; the fly clipping).
-        let ring = t::BankRing::new(device, 3, terrain_ring_windows(args.gpu_windows))?;
+        let ring = t::BankRing::new_terrain(device, 3, terrain_ring_windows(args.gpu_windows))?;
         println!("906 terrainring (AUTHORED host limit): terrain bank ring {} windows per frame (GPU window cap {}, floor {TERRAIN_RING_MIN}, ceiling {TERRAIN_RING_MAX}); drawn nearest-first from the eye", ring.capacity(), args.gpu_windows);
         let mut standard_pipeline = standard_pipeline_result?; // 919: naga-IR route on both backends
         standard_pipeline.use_samplers(t::original_samplers(device, &sampler_descs));
@@ -2416,7 +2421,7 @@ impl Scene {
         // Scene targets at the render extent; with SR the display chain, atmosphere and
         // NR read the SR output and an output-size depth (OFF unless D2R_DLSS_SR).
         let normal = target(crate::formats::scene_normal_format(), "906 normal o1");
-        let depth = target(t::scene_depth_format(), "906 depth"); // depth24
+        let depth = target(crate::scene_marks::scene_depth_format(device), "906 depth");
         let (hdr_v, normal_v, depth_v) = (hdr.create_view(&Default::default()), normal.create_view(&Default::default()), depth.create_view(&Default::default()));
         let sr = super::sr::ViewerSr::new(device, queue, &depth_v)?;
         let out_ext = super::extent::ext();
@@ -2721,10 +2726,8 @@ impl Scene {
                                     let mut jobs: Vec<Box<dyn FnOnce() + Send + '_>> = vec![Box::new(|| {
                                         pair = Some(fo::prepare_pair_of(&ff, &route, kind).map_err(|e| e.to_string()).and_then(|p| p.ok_or_else(|| "foliage20: no draw of this kind".to_string())));
                                     })];
+                                    jobs.push(Box::new(|| opaque = Some(crate::map_foliage_opaque::prepare_kind(&ff, &route, kind))));
                                     if !kind {
-                                        // The raw24 foliage key-4 prepass + key-1 opaque pairs, before the raw24 pair is sent.
-                                        jobs.push(Box::new(|| opaque = Some(crate::map_foliage_opaque::prepare(&ff, &route))));
-                                        // The raw24 foliage shadow caster pair (D2R_FOLIAGE_SHADOW=0 off).
                                         jobs.push(Box::new(|| shadow = Some(crate::map_foliage_shadow::prepare(&route))));
                                     }
                                     crate::pretrans::at_once(jobs);
@@ -3014,6 +3017,7 @@ impl Scene {
             bound_models: BTreeMap::new(),
             roof: Default::default(),
             roof_ghost: Default::default(),
+            weighted: Default::default(),
             world_spot,
             bound_grass: BTreeMap::new(),
             grass_released: BTreeSet::new(),
@@ -4656,6 +4660,14 @@ impl Scene {
         for l in self.roof.frame(&src.rows, &self.env.inside_target_ids(), self.unit_at.unwrap_or(focus), eye, self.world_dt as f32, &mut self.bound_models, &mut self.bound_casters, &mut self.bound_alpha) {
             println!("{l}");
         }
+        #[cfg(feature = "map-scene")]
+        for (k, hidden) in self.roof.hidden_foliage() {
+            if let Some(w) = self.bound_foliage.get_mut(k) {
+                w.gpu.set_hidden(&hidden);
+                let ready = self.bound_models.get(k).is_some_and(|m| m.ghost_ready());
+                w.gpu.set_ghost(&queue, if ready { self.roof.foliage_ghost(k) } else { Default::default() });
+            }
+        }
         // The Terror Zone look (Desecrated fading in or held) stands for "this level is terrorized" (music).
         #[cfg(feature = "map-audio")]
         d2r_audio::music::set_terror_zone(self.env.vis_event.state.active_event() == Some(d2r_map::vis_event::VisEvent::Desecrated));
@@ -4901,8 +4913,8 @@ impl Scene {
         if let (Some(d), Some(g)) = (&mut self.decals, &self.generated)
             && !crate::grass_probe::on("nodecals")
         {
-            let presets: Vec<_> = g.scene.piece_decals().collect();
-            d.collect_presets(&presets, f, &unjittered_projection);
+            let presets: Vec<_> = g.scene.decal_lists().collect();
+            d.collect_preset_lists(&presets, f, &unjittered_projection);
         }
         envlap!("light pack, decals");
         let mut decal_grid = None;
@@ -5315,6 +5327,9 @@ impl Scene {
                 }
                 // The decal gate the PS reads (per-draw root 16 copy, PS CB2[20].x bit 16).
                 m.set_roots16(&queue, crate::model_decals::bit(decal_window, model_decals_active), masks);
+                if let Some(a) = self.bound_alpha.get_mut(k) {
+                    a.write_ghost(&queue, |i| m.root16_row(i));
+                }
                 if decal_window && model_decals_active && crate::model_decals::trace() && self.model_decals_traced.insert(k.clone()) {
                     println!("1209 model decal window {k} frame {frame}: {}", m.decal_census(&["tent", "canvas", "rock", "cliff", "clf", "roof", "barracks"]));
                 }
@@ -5758,7 +5773,7 @@ impl Scene {
             // Pass generously padded (96 world units) drawn-window XZ envelope to skip distant act water.
             let env = &self.env;
             let bank = |b: &[u8]| env.bank_unit(b, f, sm::STANDARD_UNIT_LIGHT);
-            if let Err(e) = wp.stage_culled(&device, &queue, &self.standard_pipeline, &bank, &self.bound_models, &self.bound, frame, water_lava_xz) {
+            if let Err(e) = wp.stage_culled_clip(&device, &queue, &self.standard_pipeline, &bank, &self.bound_models, &self.bound, frame, water_lava_xz, Some(&view_clip)) {
                 println!("906 water WITHHELD (stage: {e})");
                 self.water_materials = None;
             }
@@ -5773,7 +5788,7 @@ impl Scene {
         if self.glass.env.is_some() {
             let env = &self.env;
             let bank = |b: &[u8]| env.bank_unit(b, f, sm::STANDARD_UNIT_LIGHT);
-            self.glass.stage_env(&device, &queue, &self.standard_pipeline, &bank, &self.bound_models, &self.bound, frame, water_lava_xz);
+            self.glass.stage_env_clip(&device, &queue, &self.standard_pipeline, &bank, &self.bound_models, &self.bound, frame, water_lava_xz, Some(&view_clip));
         }
         if let Some(items) = &mut self.ground_items {
             let bank = |b: &[u8]| self.env.bank_unit(b, f, sm::STANDARD_UNIT_LIGHT);
@@ -6049,7 +6064,7 @@ impl Scene {
                         let caster_start = Instant::now();
                         for k in &foliage_caster_keys {
                             if let Some(fw) = self.bound_foliage.get(k) {
-                                n += fw.gpu.record_casters(&mut $pass, &fs.pipeline, slot).map_err(|e| format!("light1124 foliage casters {k}: {e}"))?;
+                                n += fw.gpu.record_casters_clipped(&mut $pass, &fs.pipeline, slot, Some(&l.slice0.clip)).map_err(|e| format!("light1124 foliage casters {k}: {e}"))?;
                             }
                         }
                         crate::frame_trace::add_since(crate::frame_trace::Slot::EncFoliageCastersNs, caster_start);
@@ -6253,7 +6268,7 @@ impl Scene {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("906 AlphaThreshold prepass (atorder, before the terrain)"),
                 color_attachments: &attachments,
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(t::HOST_DEPTH.clear()), store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(t::HOST_DEPTH.clear()), store: wgpu::StoreOp::Store }), stencil_ops: crate::scene_marks::stencil_clear(&self.depth_v) }),
                 ..Default::default()
             });
             let at_cull = at::at_cull_on();
@@ -6281,7 +6296,11 @@ impl Scene {
         let floor_sep = terrain_last
             && crate::map_grunge_mask::floor_depth::on()
             && drawn_models.iter().any(|(k, _)| self.bound_models[k].has_floor_models());
-        let mut floor_d0_saved = false;
+        let floor_rule = crate::scene_marks::FloorRule::of(floor_sep, self.depth_v.texture().format(), self.frontend_detail.is_some());
+        floor_rule.say_once();
+        let units_first = floor_rule == crate::scene_marks::FloorRule::Marks;
+        let extra_depth;
+        let mut unit_depth: Option<wgpu::TextureView> = None;
         // Original PopcornStencil mask pass before the terrain depth prepass (no-op when no stencil mesh is live).
         let stencil_active = self.stencil_mesh.encode_mask(
             &device,
@@ -6309,24 +6328,29 @@ impl Scene {
                         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                             view: &self.depth_v,
                             depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(t::HOST_DEPTH.clear()), store: wgpu::StoreOp::Store }),
-                            stencil_ops: None,
+                            stencil_ops: crate::scene_marks::stencil_clear(&self.depth_v),
                         }),
                         ..Default::default()
                     });
                 }
                 self.stencil_mesh.capture_pre_terrain_depth(&mut encoder);
             }
+            let clears_depth = !at_first && !(stencil_active && !terrain_last);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(if terrain_last { "906 streamed original terrain depth (terrainlast prepass)" } else { "906 streamed original terrain" }),
                 color_attachments: attachments,
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: if stencil_active && !terrain_last { wgpu::LoadOp::Load } else { depth_load }, store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_v,
+                    depth_ops: Some(wgpu::Operations { load: if stencil_active && !terrain_last { wgpu::LoadOp::Load } else { depth_load }, store: wgpu::StoreOp::Store }),
+                    stencil_ops: if clears_depth { crate::scene_marks::stencil_clear(&self.depth_v) } else { crate::scene_marks::stencil_keep(&self.depth_v) },
+                }),
                 timestamp_writes: match (&self.ts, ts_slot) {
                     (Some(ts), Some(s)) => Some(wgpu::RenderPassTimestampWrites { query_set: &ts.set, beginning_of_pass_write_index: Some(2 * s as u32), end_of_pass_write_index: None }),
                     _ => None,
                 },
                 ..Default::default()
             }).forget_lifetime(); // the depth-only pass may be cut into several encoders below (seg1a0_parts)
-            if terrain_last {
+            extra_depth = if terrain_last {
                 // Cut the depth-only prepass into encoders of about equal Standard draw counts; each cut ends the pass and
                 // resumes it in a new encoder with depth Load / Store (every window sets its own pipeline and groups).
                 let submission_parts = if super::submit::ab_off("seg1a0parts", frame) { 1 } else { super::submit::seg1a0_parts() };
@@ -6348,7 +6372,7 @@ impl Scene {
                         pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("906 streamed original terrain depth (terrainlast prepass, continued)"),
                             color_attachments: &[],
-                            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: crate::scene_marks::stencil_keep(&self.depth_v) }),
                             ..Default::default()
                         }).forget_lifetime();
                     }
@@ -6359,26 +6383,31 @@ impl Scene {
                         let _ = self.bound_models[k].record_depth_culled(&mut pass, offs, &view_clip);
                     }
                 }
+                let ed = self.world_extra.record_depth(&mut pass, &view_clip);
                 if stencil_active {
                     drop(pass);
                     self.stencil_mesh.capture_pre_terrain_depth(&mut encoder);
                     pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("906 streamed original terrain depth (after PopcornStencil capture)"),
                         color_attachments: &[],
-                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: crate::scene_marks::stencil_keep(&self.depth_v) }),
                         ..Default::default()
                     }).forget_lifetime();
                 }
                 pass.set_pipeline(&self.pipeline.depth_only);
-            } else if let Some(dp) = self.decals.as_ref().and_then(|d| d.pipeline()) {
-                pass.set_pipeline(&dp.pipeline);
-                pass.set_bind_group(3, &dp.decal_group, &[]);
-            } else if light.is_some() {
-                pass.set_pipeline(&self.terrain_shadow.pipeline);
-                pass.set_bind_group(3, &self.terrain_shadow.shadow_group, &[]);
+                ed
             } else {
-                pass.set_pipeline(&self.pipeline.pipeline);
-            }
+                if let Some(dp) = self.decals.as_ref().and_then(|d| d.pipeline()) {
+                    pass.set_pipeline(&dp.pipeline);
+                    pass.set_bind_group(3, &dp.decal_group, &[]);
+                } else if light.is_some() {
+                    pass.set_pipeline(&self.terrain_shadow.pipeline);
+                    pass.set_bind_group(3, &self.terrain_shadow.shadow_group, &[]);
+                } else {
+                    pass.set_pipeline(&self.pipeline.pipeline);
+                }
+                false
+            };
             for (i, (k, off)) in drawn.iter().enumerate() {
                 let w = &self.bound[k];
                 w.record(&mut pass, *off);
@@ -6392,30 +6421,27 @@ impl Scene {
         if stencil_active {
             self.stencil_mesh.apply_terrain_hole(&mut encoder, &self.depth_v);
         }
-        // List-0 depth that was written only inside the
-        // Standard colour pass, i.e. after the Batch 16A D0 capture, so the units (tested against D0) drew over it:
-        // - AlphaThreshold key 4 (without the original AT order, i.e. on Depth32Float): the Pandemonium gargoyle;
-        //   List-0 depth can be reused because later draws only raise reversed Z. D2R_AT_D0=0 disables the early pass.
-        // - the world StandardBlend (Lut Gholein adobe house walls) and DetailNormal (cliffs, mountain walls)
-        //   passes: drawn here instead of in the Standard pass (opaque, depth test + write; the Standard colour is
-        //   depth EQUAL, so the final colour per pixel is unchanged). D2R_EXTRA_D0=0 = former.
         let at_early = floor_sep && !at_first && at_d0();
         let extra_early = floor_sep && extra_d0();
-        if at_early || extra_early {
+        #[cfg(feature = "map-scene")]
+        let foliage_list: Vec<&fo::FoliageWindow> = foliage_keys.iter().map(|k| &self.bound_foliage[k]).collect();
+        #[cfg(feature = "map-scene")]
+        let mut foliage_depth: crate::Result<usize> = Ok(0);
+        if at_early || extra_early || !foliage_keys.is_empty() {
             let keep = |v| Some(wgpu::RenderPassColorAttachment { view: v, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } });
             let attachments = [keep(&self.hdr_v), keep(&self.normal_v)];
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("1204 List-0 depth into D0 (world StandardBlend / DetailNormal, AlphaThreshold key 4)"),
+                label: Some("1204 List-0 depth into D0 (world StandardBlend / DetailNormal, AlphaThreshold and foliage key 4)"),
                 color_attachments: &attachments,
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.depth_v,
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
+                    stencil_ops: crate::scene_marks::stencil_keep(&self.depth_v),
                 }),
                 ..Default::default()
             });
-            if extra_early {
-                self.world_extra.record(&mut pass);
+            if extra_early && !extra_depth {
+                self.world_extra.record_with_depth(&mut pass, &view_clip, false);
             }
             let mut n = 0usize;
             let at_cull = at::at_cull_on();
@@ -6433,27 +6459,36 @@ impl Scene {
             if n > 0 && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 eprintln!("906 frame {frame}: regress List-0 AlphaThreshold key 4 into D0: {n} draws (D2R_AT_D0=0 off)");
             }
-        }
-        if floor_sep {
-            floor_d0_saved = crate::map_grunge_mask::floor_depth::capture_d0(&device, &mut encoder, &self.depth_v);
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("1204 List-2 floor-model depth prepass"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_v,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            let floor_cull = floor_depth_cull_on();
-            for (k, offs) in &drawn_models {
-                if floor_cull {
-                    let _ = self.bound_models[k].record_depth_floor_culled(&mut pass, offs, &view_clip);
-                } else {
-                    self.bound_models[k].record_depth_floor(&mut pass, offs);
-                }
+            #[cfg(feature = "map-scene")]
+            if let Some(fs) = &self.foliage_shared {
+                foliage_depth = crate::map_foliage_opaque::record_pass(&mut pass, fs, &foliage_list, 0);
             }
+        }
+        macro_rules! floor_models_depth {
+            () => {{
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("1204 List-2 floor-model depth prepass"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth_v,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                        stencil_ops: crate::scene_marks::stencil_keep(&self.depth_v),
+                    }),
+                    ..Default::default()
+                });
+                let floor_cull = floor_depth_cull_on();
+                for (k, offs) in &drawn_models {
+                    if floor_cull {
+                        let _ = self.bound_models[k].record_depth_floor_culled(&mut pass, offs, &view_clip);
+                    } else {
+                        self.bound_models[k].record_depth_floor(&mut pass, offs);
+                    }
+                }
+            }};
+        }
+        if floor_rule == crate::scene_marks::FloorRule::Copy {
+            unit_depth = crate::map_grunge_mask::floor_depth::split_units(&device, &mut encoder, &self.depth_v);
+            floor_models_depth!();
         }
         gpu_trace::end(&mut encoder, gpu_trace::Pass::Terrain);
         bench_targets!(encoder, "terrain_depth" => self.depth_v.texture());
@@ -6466,177 +6501,162 @@ impl Scene {
         }
         self.glass.begin_frame(); // This frame's props pass queues the glass draws
         gpu_trace::begin(&mut encoder, gpu_trace::Pass::Standard);
-        let mut grunge_mask = false; // This frame captures the scene depth before the stencil-marking units
-        let mut floor_swapped = false; // Scene_depth restored to D0 before List-1 units
-        {
-            let keep = |v| Some(wgpu::RenderPassColorAttachment { view: v, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } });
-            let attachments = [keep(&self.hdr_v), keep(&self.normal_v)];
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("906 streamed original Standard props"),
-                color_attachments: &attachments,
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: None }),
-                ..Default::default()
-            }).forget_lifetime(); // The pass may end early below (split)
-            // Split segment 1 at two Standard-pass boundaries (same draws, same
-            // order, Load / Store attachments) so the three encoders finish on three finisher threads.
-            let timing = gpu_trace::standard_begin(&mut pass, gpu_trace::Pass::StandardProps);
-            let split = super::submit::split_seg();
-            let draw_start = Instant::now();
-            pass.set_pipeline(&self.standard_pipeline.pipeline);
-            // End the pass once at the middle of the model draws.
-            let half = (super::submit::split_standard() && !super::submit::ab_off("standard", frame)).then(|| drawn_models.iter().map(|(k, _)| self.bound_models[k].draw_count()).sum::<usize>() / 2);
-            let (mut draws_so_far, mut split_done) = (0, false);
-            for (i, (k, offs)) in drawn_models.iter().enumerate() {
-                let m = &self.bound_models[k];
-                if !split_done && half.is_some_and(|h| h > 0 && draws_so_far >= h) {
-                    split_done = true;
-                    drop(pass);
-                    let outgoing = std::mem::replace(&mut encoder, device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("906 frame segment") }));
-                    WorkerColour::push(worker.as_mut(), &mut self.finisher, outgoing, Some(super::submit::TAG_SEG1A1));
-                    pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("906 streamed original Standard props (clientload second half)"),
-                        color_attachments: &attachments,
-                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: None }),
-                        ..Default::default()
-                    }).forget_lifetime();
-                    pass.set_pipeline(&self.standard_pipeline.pipeline);
+        let mut grunge_mask = false;
+        let units_v = unit_depth.as_ref().unwrap_or(&self.depth_v);
+        let keep = |v| Some(wgpu::RenderPassColorAttachment { view: v, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } });
+        let attachments = [keep(&self.hdr_v), keep(&self.normal_v)];
+        for props_pass in [!units_first, units_first] {
+            if props_pass {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("906 streamed original Standard props"),
+                    color_attachments: &attachments,
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: crate::scene_marks::stencil_keep(&self.depth_v) }),
+                    ..Default::default()
+                }).forget_lifetime();
+                let timing = gpu_trace::standard_begin(&mut pass, gpu_trace::Pass::StandardProps);
+                let split = super::submit::split_seg();
+                let draw_start = Instant::now();
+                if extra_early && extra_depth {
+                    self.world_extra.record_with_depth(&mut pass, &view_clip, true);
                 }
-                draws_so_far += m.draw_count();
-                let recorded = m.record_culled(&mut pass, offs, &view_clip);
-                if let Some(trace) = &mut bench { trace.standard(k, m, recorded); }
-                if let Some(s) = &mut support {
-                    s.standard(m);
-                    if let Some(w) = &mut worker { w.record(ColourRecord::Standard(i)); }
+                crate::scene_marks::expect_no_marks(&mut pass, &self.standard_pipeline.pipeline);
+                let half = (super::submit::split_standard() && !super::submit::ab_off("standard", frame)).then(|| drawn_models.iter().map(|(k, _)| self.bound_models[k].draw_count()).sum::<usize>() / 2);
+                let (mut draws_so_far, mut split_done) = (0, false);
+                for (i, (k, offs)) in drawn_models.iter().enumerate() {
+                    let m = &self.bound_models[k];
+                    if !split_done && half.is_some_and(|h| h > 0 && draws_so_far >= h) {
+                        split_done = true;
+                        drop(pass);
+                        let outgoing = std::mem::replace(&mut encoder, device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("906 frame segment") }));
+                        WorkerColour::push(worker.as_mut(), &mut self.finisher, outgoing, Some(super::submit::TAG_SEG1A1));
+                        pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("906 streamed original Standard props (clientload second half)"),
+                            color_attachments: &attachments,
+                            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: crate::scene_marks::stencil_keep(&self.depth_v) }),
+                            ..Default::default()
+                        }).forget_lifetime();
+                        crate::scene_marks::expect_no_marks(&mut pass, &self.standard_pipeline.pipeline);
+                    }
+                    draws_so_far += m.draw_count();
+                    let recorded = m.record_culled(&mut pass, offs, &view_clip);
+                    if let Some(trace) = &mut bench { trace.standard(k, m, recorded); }
+                    if let Some(s) = &mut support {
+                        s.standard(m);
+                        if let Some(w) = &mut worker { w.record(ColourRecord::Standard(i)); }
+                    }
+                    let alpha = self.bound_alpha.get(k).map_or(0, |a| a.draw_count());
+                    model_coverage.recorded(m.window(), m.draw_count() + alpha, m.facts().models.len());
                 }
-                // parts 2b: admitted = every admitted packet draw; the AlphaThreshold ones are
-                // recorded below in this pass (a window whose AT draws are not bound stays uncovered).
-                let alpha = self.bound_alpha.get(k).map_or(0, |a| a.draw_count());
-                model_coverage.recorded(m.window(), m.draw_count() + alpha, m.facts().models.len());
-            }
-            if let Some(detail) = &self.frontend_detail
-                && drawn_models.iter().any(|(key, _)| key == &detail.key)
-                && let Some(bound) = &detail.bound
-            {
-                bound.record(&mut pass);
-            }
-            if !extra_early {
-                self.world_extra.record(&mut pass); // Else drawn before the D0 capture (above)
-            }
-            gpu_trace::standard_end(&mut pass, timing);
-            // parts 2b: AlphaThreshold original key 4 (depth, colour untouched) of every window,
-            // then key 1 (depth EQUAL, no write) of every window. atorder: key 4 ran before the
-            // terrain unless D2R_AT_ORDER=0.
-            let timing = gpu_trace::standard_begin(&mut pass, gpu_trace::Pass::StandardAlpha);
-            let at_cull = at::at_cull_on();
-            if !at_first {
-                let floor_only = should_record_at_floor_only_in_standard(at_early, at_prepass_dedup_on());
+                if let Some(detail) = &self.frontend_detail
+                    && drawn_models.iter().any(|(key, _)| key == &detail.key)
+                    && let Some(bound) = &detail.bound
+                {
+                    bound.record(&mut pass);
+                }
+                if !extra_early {
+                    self.world_extra.record_with_depth(&mut pass, &view_clip, extra_depth);
+                }
+                gpu_trace::standard_end(&mut pass, timing);
+                let timing = gpu_trace::standard_begin(&mut pass, gpu_trace::Pass::StandardAlpha);
+                let at_cull = at::at_cull_on();
+                if !at_first {
+                    let floor_only = should_record_at_floor_only_in_standard(at_early, at_prepass_dedup_on());
+                    for (k, _) in &drawn_models {
+                        if let Some(a) = self.bound_alpha.get(k) {
+                            if floor_only {
+                                a.record_prepass_floor_culled(&mut pass, self.bound_models[k].floor_all(), at_cull.then_some(&view_clip));
+                            } else if at_cull {
+                                a.record_prepass_culled(&mut pass, &view_clip);
+                            } else {
+                                a.record_prepass(&mut pass);
+                            }
+                        }
+                    }
+                }
                 for (k, _) in &drawn_models {
                     if let Some(a) = self.bound_alpha.get(k) {
-                        if floor_only {
-                            a.record_prepass_floor_culled(&mut pass, self.bound_models[k].floor_all(), at_cull.then_some(&view_clip));
-                        } else if at_cull {
-                            a.record_prepass_culled(&mut pass, &view_clip);
+                        let recorded = if at_cull {
+                            a.record_colour_culled(&mut pass, &view_clip)
                         } else {
-                            a.record_prepass(&mut pass);
-                        }
+                            a.record_colour(&mut pass)
+                        };
+                        if let Some(trace) = &mut bench { trace.alpha_colour.push((k.clone(), recorded)); }
                     }
                 }
-            }
-            for (k, _) in &drawn_models {
-                if let Some(a) = self.bound_alpha.get(k) {
-                    let recorded = if at_cull {
-                        a.record_colour_culled(&mut pass, &view_clip)
-                    } else {
-                        a.record_colour(&mut pass)
-                    };
-                    if let Some(trace) = &mut bench { trace.alpha_colour.push((k.clone(), recorded)); }
+                gpu_trace::standard_end(&mut pass, timing);
+                crate::frame_trace::add_since(crate::frame_trace::Slot::EncModelsNs, draw_start);
+                if split {
+                    drop(pass);
+                    bench_targets!(encoder, "pre_foliage_hdr" => &self.hdr, "pre_foliage_depth" => self.depth_v.texture());
+                    let outgoing = std::mem::replace(&mut encoder, device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("906 frame segment") }));
+                    WorkerColour::push(worker.as_mut(), &mut self.finisher, outgoing, Some(super::submit::TAG_SEG1A));
+                    pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("906 streamed original Standard props (draws part 1b: foliage key 1)"),
+                        color_attachments: &attachments,
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: crate::scene_marks::stencil_keep(&self.depth_v) }),
+                        ..Default::default()
+                    }).forget_lifetime();
+                    crate::scene_marks::expect_no_marks(&mut pass, &self.standard_pipeline.pipeline);
                 }
-            }
-            gpu_trace::standard_end(&mut pass, timing);
-            crate::frame_trace::add_since(crate::frame_trace::Slot::EncModelsNs, draw_start);
-            if split {
-                // Part 1a (terrain + Standard models + AlphaThreshold) goes to a finisher now.
-                drop(pass);
-                bench_targets!(encoder, "pre_foliage_hdr" => &self.hdr, "pre_foliage_depth" => self.depth_v.texture());
-                let outgoing = std::mem::replace(&mut encoder, device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("906 frame segment") }));
-                WorkerColour::push(worker.as_mut(), &mut self.finisher, outgoing, Some(super::submit::TAG_SEG1A));
-                pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("906 streamed original Standard props (draws part 1b: foliage key 4 / key 1)"),
-                    color_attachments: &attachments,
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: None }),
-                    ..Default::default()
-                }).forget_lifetime();
-            }
-            let draw_start = Instant::now();
-            let timing = gpu_trace::standard_begin(&mut pass, gpu_trace::Pass::StandardFoliage);
-            // Original foliage key 4 (depth) of every drawn foliage window, then key 1
-            // (opaque colour, depth EQUAL), before grass and ASSAO (D2R_FOLIAGE_OPAQUE=0 off).
-            #[cfg(feature = "map-scene")]
-            if let Some(fs) = &self.foliage_shared {
-                let list: Vec<&fo::FoliageWindow> = foliage_keys.iter().map(|k| &self.bound_foliage[k]).collect();
-                // With the split on, key 4 and key 1 finish on two threads
-                // (part 1b = key 4, part 1b2 = key 1; same draws, same order, Load / Store attachments).
-                let recorded = if split && super::submit::split_foliage() {
-                    let (p, r) = crate::map_foliage_opaque::record_between(pass, fs, &list, &mut |old| {
-                        drop(old);
-                        let outgoing = std::mem::replace(&mut encoder, device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("906 frame segment") }));
-                        WorkerColour::push(worker.as_mut(), &mut self.finisher, outgoing, Some(super::submit::TAG_SEG1B));
-                        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("906 streamed original Standard props (draws part 1b2: foliage key 1)"),
-                            color_attachments: &attachments,
-                            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: None }),
-                            ..Default::default()
-                        }).forget_lifetime()
+                let draw_start = Instant::now();
+                let timing = gpu_trace::standard_begin(&mut pass, gpu_trace::Pass::StandardFoliage);
+                #[cfg(feature = "map-scene")]
+                if let Some(fs) = &self.foliage_shared {
+                    let recorded = std::mem::replace(&mut foliage_depth, Ok(0)).and_then(|p| {
+                        let o = crate::map_foliage_opaque::record_pass(&mut pass, fs, &foliage_list, 1)?;
+                        Ok((p, o))
                     });
-                    pass = p;
-                    r
-                } else {
-                    crate::map_foliage_opaque::record(&mut pass, fs, &list)
-                };
-                match recorded {
-                    Ok((p, o)) => {
-                        if let Some(trace) = &mut bench { trace.foliage_depth_colour = Some([p, o]); }
-                        static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                        if p + o > 0 && !FIRST.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                            eprintln!("906 frame {frame}: FOLIAGE_OPAQUE first frame: prepass {p} draws, opaque {o} draws");
+                    match recorded {
+                        Ok((p, o)) => {
+                            if let Some(trace) = &mut bench { trace.foliage_depth_colour = Some([p, o]); }
+                            static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if p + o > 0 && !FIRST.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                eprintln!("906 frame {frame}: FOLIAGE_OPAQUE first frame: prepass {p} draws, opaque {o} draws");
+                            }
+                        }
+                        Err(e) => {
+                            self.refusals.refuse("foliage_opaque", "frame", frame, &e.to_string());
                         }
                     }
-                    Err(e) => {
-                        self.refusals.refuse("foliage_opaque", "frame", frame, &e.to_string());
+                }
+                gpu_trace::standard_end(&mut pass, timing);
+                crate::frame_trace::add_since(crate::frame_trace::Slot::EncFoliageOpaqueNs, draw_start);
+                drop(pass);
+                if split {
+                    bench_targets!(encoder, "post_foliage_hdr" => &self.hdr, "post_foliage_depth" => self.depth_v.texture());
+                    if !units_first {
+                        let tag = if super::submit::split_foliage() { super::submit::TAG_SEG1B2 } else { super::submit::TAG_SEG1B };
+                        let outgoing = std::mem::replace(&mut encoder, device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("906 frame segment") }));
+                        WorkerColour::push(worker.as_mut(), &mut self.finisher, outgoing, Some(tag));
+                    }
+                } else if let Some(trace) = &mut pass_trace {
+                    for name in ["pre_foliage_hdr", "pre_foliage_depth", "post_foliage_hdr", "post_foliage_depth"] {
+                        trace.unavailable(name, "inside unsplit Standard pass");
                     }
                 }
-            }
-            gpu_trace::standard_end(&mut pass, timing);
-            crate::frame_trace::add_since(crate::frame_trace::Slot::EncFoliageOpaqueNs, draw_start);
-            if split {
-                // Part 1b (foliage key 4 / key 1) goes to a finisher now; units and the terrain colour
-                // stay in segment 1.
-                drop(pass);
-                bench_targets!(encoder, "post_foliage_hdr" => &self.hdr, "post_foliage_depth" => self.depth_v.texture());
-                let tag = if super::submit::split_foliage() { super::submit::TAG_SEG1B2 } else { super::submit::TAG_SEG1B };
-                let outgoing = std::mem::replace(&mut encoder, device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("906 frame segment") }));
-                WorkerColour::push(worker.as_mut(), &mut self.finisher, outgoing, Some(tag));
-                pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("906 streamed original Standard props (draws part 1c: units)"),
-                    color_attachments: &attachments,
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: None }),
-                    ..Default::default()
-                }).forget_lifetime();
-            } else if let Some(trace) = &mut pass_trace {
-                for name in ["pre_foliage_hdr", "pre_foliage_depth", "post_foliage_hdr", "post_foliage_depth"] {
-                    trace.unavailable(name, "inside unsplit Standard pass");
-                }
+                continue;
             }
             let draw_start = Instant::now();
-            // The unit models whose root type marks no stencil in the original
-            // (missiles 8, objects 16); the former order has them after the player and the weapons.
+            let units_pass = |encoder: &mut wgpu::CommandEncoder, label| {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(label),
+                    color_attachments: &attachments,
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: units_v, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: crate::scene_marks::stencil_keep(units_v) }),
+                    ..Default::default()
+                }).forget_lifetime();
+                if units_first {
+                    crate::scene_marks::mark_units(&mut pass);
+                }
+                pass
+            };
+            let mut pass = units_pass(&mut encoder, "906 streamed original Standard props (draws part 1c: units)");
             macro_rules! unmarked {
                 () => {
                     if let Some((cores, _, _)) = &self.skull_cores {
-                        cores.record(&mut pass); // Skull cores
+                        cores.record(&mut pass);
                     }
                     if let Some(m) = &self.model_missiles.models {
-                        m.record(&mut pass); // Model missiles
+                        m.record(&mut pass);
                     }
                     if let Some(Ok(m)) = &self.hammer_body112 {
                         m.record(&mut pass);
@@ -6647,59 +6667,30 @@ impl Scene {
                         }
                     }
                     if let Some(cm) = &self.camp_models {
-                        cm.models.record(&mut pass); // Camp object models
-                        // Additive depth-EQUAL hover highlight right here while `self.depth_v`
-                        // still holds the exact object depth (before `floor_depth::swap_to_d0_before_units`).
+                        cm.models.record(&mut pass);
                         cm.models.record_highlight(&mut pass);
                     }
                     if let Some(o) = &self.objects {
-                        crate::world_frame::actors::WorldActors::record_props(o, &mut pass); // Unbound server objects (objects mark no stencil)
+                        crate::world_frame::actors::WorldActors::record_props(o, &mut pass);
                         o.record_highlight(&mut pass);
                     }
                 };
             }
-            // Floor decals (GrungeMaterial, root modelType 2) never draw on a
-            // monster / player / item pixel (original stencil test; `map_grunge_mask`, host mask
-            // form). With such decals in the drawn windows: the unmarked units first, the scene depth
-            // captured, then the stencil-marking units (players 512, items 64, monsters 256) in a
-            // continued pass; the mask is built right after it. D2R_GRUNGE_UNITMASK=0 = former host.
             let want = crate::map_grunge_mask::on() && drawn_models.iter().filter_map(|(k, _)| self.bound_alpha.get(k)).any(|a| a.grunge_floor_count() > 0);
-            let continue_units = |encoder: &mut wgpu::CommandEncoder| encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("906 equipped character depth boundary"), color_attachments: &attachments,
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: None }),
-                ..Default::default()
-            }).forget_lifetime();
-            let split_units = want || floor_d0_saved;
+            let split_units = want || unit_depth.is_some() || units_first;
             if split_units || self.caster_depth.is_some() {
-                // Objects (server objects, camp object models) are
-                // List-1 units like the player; only List-2 floor models stay out of unit depth. With the
-                // floor separation active the objects therefore draw AFTER the D0 restore, so their depth
-                // stays in the unit depth and occludes the player behind them (former order: objects drawn
-                // into D02, then wiped by the D0 restore -> the player's feet drew over the A4 gargoyle
-                // brazier). Their Batch 26 depth-EQUAL highlight still meets their own fresh depth.
-                if floor_d0_saved && objects_after_d0() {
-                    drop(pass);
-                    floor_swapped = crate::map_grunge_mask::floor_depth::swap_to_d0_before_units(&mut encoder, &self.depth_v);
-                    pass = continue_units(&mut encoder);
-                    unmarked!();
-                    drop(pass);
-                } else {
-                    if split_units { unmarked!(); }
-                    drop(pass);
-                    if floor_d0_saved {
-                        floor_swapped = crate::map_grunge_mask::floor_depth::swap_to_d0_before_units(&mut encoder, &self.depth_v);
-                    }
-                }
-                if want { grunge_mask = crate::map_grunge_mask::capture_before(&device, &mut encoder, &self.depth_v); }
-                if let Some(depth) = &self.caster_depth { depth.before_player(&mut encoder); }
-                pass = continue_units(&mut encoder);
+                if split_units { unmarked!(); }
+                drop(pass);
+                if want { grunge_mask = crate::map_grunge_mask::capture_before(&device, &mut encoder, units_v); }
+                if let Some(depth) = &self.caster_depth { depth.before_player(&mut encoder, units_v.texture()); }
+                pass = units_pass(&mut encoder, "906 equipped character depth boundary");
             }
             let timing = gpu_trace::standard_begin(&mut pass, gpu_trace::Pass::StandardActors);
             if !self.hide_avatar_dead && let Some(a) = &self.player_actor {
                 let capture = bench_scene_trace::capture(&mut bench, "avatar");
                 match &self.others {
-                    Some(o) => o.record_avatar(a.active_actor(), &mut pass), // Armor part colours
-                    None => a.active_actor().record(&mut pass), // diablo player actor (bounded block)
+                    Some(o) => o.record_avatar(a.active_actor(), &mut pass),
+                    None => a.active_actor().record(&mut pass),
                 }
                 if let Some(c) = capture { c.finish([]); }
             }
@@ -6725,7 +6716,7 @@ impl Scene {
                 }
             }
             if let Some(h) = &self.frontend {
-                h.record(&mut pass); // Front-end stage heroes
+                h.record(&mut pass);
             }
             if let Some(o) = &self.others {
                 let segment = body.as_ref()
@@ -6738,37 +6729,42 @@ impl Scene {
                 fitted_record = segment.zip(recorded);
             }
             if !self.hide_avatar_dead && let Some(w) = &self.weapons {
-                w.record(&mut pass); // Held weapon / shield
+                w.record(&mut pass);
             }
-            // Keep ALL actors (mercs, summons/companions, monsters,
-            // hydra heads, bone prisons) inside the `before_player`..`after_player` CasterDepth bracket so every actor's
-            // silhouette masks `EnableAuraStencil` ground auras underneath their feet, while ground items & static
-            // unmarked geometry draw after `after_player`.
-            self.hydra_heads.record(&mut pass); // Hydra heads
-            self.diab_prisons.record(&mut pass); // DiabPrison bone prisons
+            self.hydra_heads.record(&mut pass);
+            self.diab_prisons.record(&mut pass);
             if let Some(c) = &self.cows {
-                c.record(&mut pass); // Hell Bovines, mercs, summons & monsters
+                c.record(&mut pass);
             }
             gpu_trace::standard_end(&mut pass, timing);
             if let Some(depth) = &self.caster_depth {
                 drop(pass);
-                depth.after_player(&mut encoder);
-                pass = continue_units(&mut encoder);
+                depth.after_player(&mut encoder, units_v.texture());
+                pass = units_pass(&mut encoder, "906 equipped character depth boundary");
             }
             if let Some(items) = &self.ground_items {items.record(&mut pass);}
             if let Some(g) = &self.ground_item_actors {
-                crate::world_frame::actors::WorldActors::record_props(g, &mut pass); // Server ground items (item group)
+                crate::world_frame::actors::WorldActors::record_props(g, &mut pass);
             }
             if !split_units {
                 unmarked!();
             }
             crate::frame_trace::add_since(crate::frame_trace::Slot::EncUnitsNs, draw_start);
-        }
-        if grunge_mask {
-            crate::map_grunge_mask::build_mask(&mut encoder); // 1 where a marking unit passed the depth test
-        }
-        if floor_swapped {
-            crate::map_grunge_mask::floor_depth::merge_d02_after_units(&mut encoder, &self.depth_v);
+            drop(pass);
+            if grunge_mask {
+                crate::map_grunge_mask::build_mask(&mut encoder);
+            }
+            if unit_depth.is_some() {
+                crate::map_grunge_mask::floor_depth::merge_units(&mut encoder, &self.depth_v);
+            }
+            if units_first {
+                if fitted_record.is_some() && let Some(w) = &mut worker {
+                    w.record(ColourRecord::FittedBody);
+                }
+                let outgoing = std::mem::replace(&mut encoder, device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("906 frame segment") }));
+                WorkerColour::push(worker.as_mut(), &mut self.finisher, outgoing, None);
+                floor_models_depth!();
+            }
         }
         gpu_trace::end(&mut encoder, gpu_trace::Pass::Standard);
         bench_targets!(encoder, "units_hdr" => &self.hdr);
@@ -6782,7 +6778,7 @@ impl Scene {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("906 streamed original terrain colour (terrainlast, EQUAL after the models)"),
                 color_attachments: &attachments,
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: crate::scene_marks::stencil_keep(&self.depth_v) }),
                 ..Default::default()
             });
             if let Some(dp) = self.decals.as_ref().and_then(|d| d.pipeline()) {
@@ -6817,11 +6813,8 @@ impl Scene {
             trace.copy(&mut encoder, "opaque_depth", self.depth_v.texture());
             trace.copy(&mut encoder, "opaque_normal", self.normal_v.texture());
         }
-        // 908-int5: finer segments (same commands, same order, one submission): terrain +
-        // Standard finish on a finisher while grass/reflections are recorded.
         let outgoing = std::mem::replace(&mut encoder, device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("906 frame segment") }));
-        // No encoder boundary lies between the fitted record and this outgoing encoder.
-        if fitted_record.is_some() && let Some(w) = &mut worker {
+        if !units_first && fitted_record.is_some() && let Some(w) = &mut worker {
             w.record(ColourRecord::FittedBody);
         }
         WorkerColour::push(worker.as_mut(), &mut self.finisher, outgoing, None); // segment 1 = terrain, Standard
@@ -6952,11 +6945,24 @@ impl Scene {
         }
         gpu_trace::begin(&mut encoder, gpu_trace::Pass::Assao);
         let mut assao_linear: Option<wgpu::TextureView> = None;
-        let has_roof_ghost = self.bound_models.values().any(|w| w.has_ghost());
+        let fading_window = |k: &str| {
+            Some(super::roof_ghost::Fading {
+                standard: self.bound_models.get(k)?,
+                alpha: self.bound_alpha.get(k),
+                #[cfg(feature = "map-scene")]
+                foliage: self.bound_foliage.get(k).zip(self.foliage_shared.as_deref()),
+            })
+        };
+        let has_roof_ghost = self.bound_models.keys().any(|k| fading_window(k).is_some_and(|w| w.fades()));
         self.assao.encode_with_linear_depth(&queue, &mut encoder, &f.projection, |encoder, linear| {
             assao_linear = Some(linear.view.clone());
-            // Fade row 0x20000000 of the fading roofs (before the cows' borrow of `linear`).
-            super::roof_ghost::RoofGhost::dither(encoder, self.bound_models.values().filter(|w| w.has_ghost()), &linear, &self.depth_v);
+            super::roof_ghost::RoofGhost::dither(
+                &queue,
+                encoder,
+                self.bound_models.keys().filter_map(|k| fading_window(k).filter(|w| w.fades())),
+                &linear,
+                &self.depth_v,
+            );
             if let Some(cows) = &self.cows {
                 cows.ghost_dither(&queue, encoder, linear, &self.depth_v);
             }
@@ -7063,6 +7069,7 @@ impl Scene {
             let list = drawn_models.iter().filter_map(|(k, _)| self.bound_alpha.get(k));
             let _h = d2r_assets::hitch::span("enc grunge");
             let (hdr, hdr_v) = hdr_now(&self.hdr, &self.hdr_v);
+            self.weighted.begin(&device, &queue, &hdr);
             if let Err(e) = crate::map_grunge::encode(&device, &queue, &mut encoder, &hdr, &hdr_v, &self.depth_v, list) {
                 self.refusals.refuse("grunge", "frame", frame, &e.to_string());
             }
@@ -7143,27 +7150,38 @@ impl Scene {
             if let Err(e) = c.encode_fur_weighted(&device, &queue, &mut encoder, &hdr, &hdr_v, &self.depth_v, self.assao.ao_view()) {
                 self.refusals.refuse("cow_fur", "monster", frame, &e);
             }
+            if c.ghosts_seen() {
+                self.weighted.flush(&mut encoder)?;
+            }
             c.ghost_colour(&mut encoder, self.depth_v.texture(), eye, || hdr_now(&self.hdr, &self.hdr_v))?;
         }
         if let Some(o) = self.others.as_mut() {
-            // Worn ethereal weapons and shields, layer depth + weighted fade rows + one resolve (HOST POLICY order).
+            if o.ethereal_seen(self.weapons.as_ref()) {
+                self.weighted.flush(&mut encoder)?;
+            }
             let (hdr, hdr_v) = hdr_now(&self.hdr, &self.hdr_v);
             if let Err(e) = o.encode_ethereal(&device, &queue, &mut encoder, &hdr, &hdr_v, &self.depth_v, self.weapons.as_ref()) {
                 self.refusals.refuse("ethereal", "equip", frame, &e);
             }
         }
-        // The original fade rows of the fading roofs (layer depth + weighted colour, own resolve).
-        if drawn_models.iter().any(|(k, _)| self.bound_models[k].has_ghost()) {
+        let fading_window = |k: &str| {
+            Some(super::roof_ghost::Fading {
+                standard: self.bound_models.get(k)?,
+                alpha: self.bound_alpha.get(k),
+                #[cfg(feature = "map-scene")]
+                foliage: self.bound_foliage.get(k).zip(self.foliage_shared.as_deref()),
+            })
+        };
+        if drawn_models.iter().any(|(k, _)| fading_window(k).is_some_and(|w| w.fades())) {
+            self.weighted.flush(&mut encoder)?;
             let (hdr, hdr_v) = hdr_now(&self.hdr, &self.hdr_v);
-            let windows: Vec<(&sm::StandardWindow, &[u32])> = drawn_models.iter().map(|(k, offs)| (&self.bound_models[k], offs.as_slice())).collect();
+            let windows: Vec<_> = drawn_models.iter().filter_map(|(k, offs)| Some((fading_window(k)?, offs.as_slice()))).collect();
             if let Err(e) = self.roof_ghost.encode(&device, &queue, &mut encoder, &windows, self.depth_v.texture(), &hdr, &hdr_v) {
                 self.refusals.refuse("roof_ghost", "roof", frame, &e);
             }
         }
-        // hut-walls-bleed-pathing + Batch 25 warp doorway highlight HOOK: render faded
-        // WallTransparencyComponent hut walls semi-transparent and hovered `LitVersion == 1` warp doorways
-        // additively brightened with read-only depth.
         if drawn_models.iter().any(|(k, _)| self.bound_models[k].has_transparent() || self.bound_models[k].has_highlight()) {
+            self.weighted.flush(&mut encoder)?;
             let (_hdr, hdr_v) = hdr_now(&self.hdr, &self.hdr_v);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("1204 semi-transparent hut walls & warp highlight"),
@@ -7224,6 +7242,7 @@ impl Scene {
         let war_cry_frame;
         let particles_late;
         if late_ptc {
+            self.weighted.end(&mut encoder)?;
             let enc_tx = pending_enc_tx.take().expect("late particle encode channel");
             self.finisher.push_tag(
                 std::mem::replace(&mut encoder, device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("906 frame segment") })),
@@ -7299,7 +7318,10 @@ impl Scene {
                     gst.war_cry_frame = crate::classfx::war_cry_trace::Frame::collect(live, draws.iter().map(|d| d.instance));
                 }
                 bench_targets!(encoder, "pre_particles_hdr" => &hdr, "pre_particles_depth" => self.depth_v.texture());
-                self.p_gpu.encode_with_caster_depth(&mut encoder, &hdr, &hdr_v, &self.depth_v, self.caster_depth.as_ref(), None, &mut gst)?;
+                if let Err(e) = self.p_gpu.encode_with_caster_depth(&mut encoder, &hdr, &hdr_v, &self.depth_v, self.caster_depth.as_ref(), None, &mut gst) {
+                    self.refusals.refuse("particle_pass", "particles", frame, &e);
+                }
+                self.weighted.end(&mut encoder)?;
                 bench_targets!(encoder, "post_particles_hdr" => &hdr_now(&self.hdr, &self.hdr_v).0);
                 crate::frame_trace::add_since(crate::frame_trace::Slot::ParticleEncodeNs, trace_start);
                 war_cry_frame = gst.war_cry_frame.take();
@@ -7308,11 +7330,12 @@ impl Scene {
                 self.dropper.drop_after_frame(frame, draws);
             }
             {
-                let flips = crate::hdr_pair::finish_frame(&mut encoder); // HDR_PAIR FINISH
+                let takes_pair = self.sr.is_none() && self.render_scaler.is_none() && self.display.takes_pair();
+                let flips = if takes_pair { crate::hdr_pair::flips() } else { crate::hdr_pair::finish_frame(&mut encoder) };
                 OTHER_FLIPS.store(flips - HAIR_DID_FLIP.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
                 static LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
                 if crate::hdr_pair::views().is_some() && LAST.swap(flips, std::sync::atomic::Ordering::Relaxed) != flips {
-                    println!("906 frame {frame}: HDR_PINGPONG {flips} flips ({})", if flips % 2 == 1 { "one copy back into o0" } else { "no copy" });
+                    println!("906 frame {frame}: HDR_PINGPONG {flips} flips ({})", if flips % 2 == 1 && !takes_pair { "one copy back into o0" } else { "no copy" });
                 }
             }
             gpu_trace::end(&mut encoder, gpu_trace::Pass::Particles);
@@ -7342,12 +7365,13 @@ impl Scene {
                             }
                         }
                         if let Some(outline) = self.warlock_outline.as_mut() {
+                            let (cur_hdr, cur_hdr_v) = hdr_now(&self.hdr, &self.hdr_v);
                             if let Err(e) = outline.encode(
                                 &device,
                                 &queue,
                                 &mut encoder,
-                                &self.hdr,
-                                &self.hdr_v,
+                                &cur_hdr,
+                                &cur_hdr_v,
                                 &self.depth_v,
                                 f.seconds,
                                 0.0,
@@ -7430,16 +7454,18 @@ impl Scene {
             scaler.encode(&mut encoder);
         }
         if let Some(trace) = &mut pass_trace {
+            let cur_hdr = hdr_now(&self.hdr, &self.hdr_v).0;
             let (hdr, depth) = match (&self.sr, &self.render_scaler) {
                 (Some(sr), _) => (sr.output(), sr.depth_out()),
                 (None, Some(sc)) => (sc.output(), sc.depth_out()),
-                (None, None) => (&self.hdr, self.depth_v.texture()),
+                (None, None) => (&cur_hdr, self.depth_v.texture()),
             };
             trace.copy(&mut encoder, "display_hdr", hdr);
             trace.copy(&mut encoder, "display_depth", depth);
         }
         self.display.encode_with_atmosphere(&mut encoder, &self.atmosphere)?;
-        bench_targets!(encoder, "bloom_scene" => &self.display.bloom_scene,
+        let bloomed = self.display.bloomed();
+        bench_targets!(encoder, "bloom_scene" => &bloomed,
             "linear_depth" => &self.atmosphere.linear_depth, "pre_smaa" => self.display.aa_target());
         gpu_trace::end(&mut encoder, gpu_trace::Pass::Display);
         if display_split >= 2 {
@@ -7457,22 +7483,29 @@ impl Scene {
             }
         }
         if let Some(trace) = &mut bench { trace.smaa = smaa_frame; }
-        self.display.encode_final(&mut encoder); // Original upsample + vignette mask after SMAA (D2R_FINAL_STAGE=0 off)
+        let direct = pass_trace.is_none() && crate::final_direct::offer(|| self.display.final_pass());
+        if !direct {
+            self.display.encode_final(&mut encoder);
+        }
         bench_targets!(encoder, "final_output" => &self.display.output);
         gpu_trace::end(&mut encoder, gpu_trace::Pass::Smaa);
         crate::frame_trace::add_since(crate::frame_trace::Slot::DisplaySmaaNs, trace_start);
-        // SMAA and final (level 2), or the whole display chain (level 1), as a segment.
         if display_split >= 1 {
             let tag = if display_split >= 2 { super::submit::TAG_SMAA } else { super::submit::TAG_DISPLAY };
             self.finisher.push_tag(std::mem::replace(&mut encoder, device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("906 frame segment") })), tag);
         }
-        if let (Some(ts), Some(s)) = (&self.ts, ts_slot) {
-            drop(encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("906 frame end timestamp"),
-                timestamp_writes: Some(wgpu::ComputePassTimestampWrites { query_set: &ts.set, beginning_of_pass_write_index: None, end_of_pass_write_index: Some(2 * s as u32 + 1) }),
-            }));
-            encoder.resolve_query_set(&ts.set, 2 * s as u32..2 * s as u32 + 2, &ts.resolve, wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT * s as u64);
-            encoder.copy_buffer_to_buffer(&ts.resolve, wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT * s as u64, &ts.readback[s], 0, 16);
+        let frame_end_ts = |this: &Self, encoder: &mut wgpu::CommandEncoder| {
+            if let (Some(ts), Some(s)) = (&this.ts, ts_slot) {
+                drop(encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("906 frame end timestamp"),
+                    timestamp_writes: Some(wgpu::ComputePassTimestampWrites { query_set: &ts.set, beginning_of_pass_write_index: None, end_of_pass_write_index: Some(2 * s as u32 + 1) }),
+                }));
+                encoder.resolve_query_set(&ts.set, 2 * s as u32..2 * s as u32 + 2, &ts.resolve, wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT * s as u64);
+                encoder.copy_buffer_to_buffer(&ts.resolve, wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT * s as u64, &ts.readback[s], 0, 16);
+            }
+        };
+        if !direct {
+            frame_end_ts(self, &mut encoder);
         }
         // A present hook that submits by itself (DLSS NR on:
         // `submit_frame` sends the display segment, then the NGX evaluation) came before the
@@ -7521,8 +7554,12 @@ impl Scene {
         present(&device, &queue, &mut encoder, &self.display.output, super::gameplay_nr::SceneInputs {
             camera: f, ordinal: frame, depth: &self.depth_v, reset: false, draw_actors: None,
         });
+        if direct {
+            crate::final_direct::settle(&mut encoder);
+            frame_end_ts(self, &mut encoder);
+        }
         let shadow_readback = shadow_trace::record(&device, &mut encoder, &self.shadow_targets,
-            light.as_ref(), &self.hdr_v, &self.depth_v, &f.view, &f.projection,
+            light.as_ref(), &hdr_now(&self.hdr, &self.hdr_v).1, &self.depth_v, &f.view, &f.projection,
             self.unit_at.unwrap_or(focus), |x, z| src.floor.sample(x, z), frame, clock,
             || json!({"fresh_secondary":secondary_shadow_frame.as_ref().map(|f|f.receipt()),
                 "environment_now":self.env.receipt(),
@@ -8157,7 +8194,7 @@ impl Scene {
             let _span = d2r_assets::hitch::span(if kind { "foliage20 pair arrival" } else { "foliage raw24 pair arrival" });
             // The raw24 foliage prepass + opaque pipelines are created before the raw24
             // weighted pipeline, which tests EQUAL only when they exist (map_foliage_opaque::arm).
-            let extra = if kind { None } else { opaque.map(|r| r.and_then(|p| self.pipes.opaque(|| crate::map_foliage_opaque::create(&self.dev.owner, &p)).map_err(|e| e.to_string()).map(|x| (x, p.receipt)))) }; // Opaque
+            let extra = opaque.map(|r| r.and_then(|p| self.pipes.opaque_for(kind, || crate::map_foliage_opaque::create(&self.dev.owner, &p)).map_err(|e| e.to_string()).map(|x| (x, p.receipt))));
             if !kind {
                 crate::map_foliage_opaque::arm(matches!(extra, Some(Ok(_))));
             }
@@ -8196,29 +8233,28 @@ impl Scene {
                 println!("906 frame {frame}: FOLIAGE_SHADOW receiver {}", if shadow { "bound (t39 = shadow array)" } else { "off" });
                 self.events.push(json!({"frame":frame,"domain":"foliage","bush_shadow_receiver":shadow}));
             }
-            if !kind {
+            {
                 let outcome = match (extra, &self.foliage_shared, &res) {
-                    (None, _, _) => Err(if crate::map_foliage_opaque::opaque_on() { "no raw24 pair prepared".to_string() } else { "off".to_string() }),
+                    (None, _, _) => Err(if crate::map_foliage_opaque::opaque_on() { "no pair prepared".to_string() } else { "off".to_string() }),
                     (Some(Err(e)), _, _) => Err(e),
                     (Some(Ok((x, receipt))), Some(fs), Ok(())) => {
                         let n = x.len();
-                        crate::map_foliage_opaque::attach(fs, x)
+                        crate::map_foliage_opaque::attach_kind(fs, x, kind)
                             .map(|()| {
-                                self.events.push(json!({"frame":frame,"domain":"foliage","bush_opaque":receipt}));
+                                self.events.push(json!({"frame":frame,"domain":"foliage","foliage20":kind,"bush_opaque":receipt}));
                                 n
                             })
                             .map_err(|e| e.to_string())
                     }
-                    (Some(Ok(_)), _, _) => Err("raw24 weighted pipeline refused".to_string()),
+                    (Some(Ok(_)), _, _) => Err("weighted pipeline refused".to_string()),
                 };
-                // A weighted pipeline created EQUAL whose passes did not attach would draw nothing:
-                // refuse raw24 foliage loudly instead.
-                if let (Err(e), true) = (&outcome, res.is_ok() && crate::map_foliage_opaque::oit_compare(false).is_some()) {
+                if let (Err(e), true) = (&outcome, !kind && res.is_ok() && crate::map_foliage_opaque::oit_compare(false).is_some()) {
                     eprintln!("906 FOLIAGE KIND REFUSED foliage20 false at frame {frame}: bush extra passes not attached under an EQUAL weighted pipeline: {e}");
                     self.foliage_kind_refused[0] = Some(format!("bush: extra passes not attached under an EQUAL weighted pipeline: {e}"));
                 }
                 eprintln!("{}", crate::map_foliage_opaque::start_line(&outcome));
-                // The raw24 foliage caster pass attaches before any raw24 window binds.
+            }
+            if !kind {
                 if let Some(pair) = shadow {
                     let outcome = match (pair, &self.foliage_shared, &res) {
                         (Err(e), _, _) => Err(e),
@@ -9296,7 +9332,7 @@ impl Scene {
             gpu_evictions, cached_reuploads, refusals, submit_before_present, upload_keeps, bind_refused, evicted_ever, prewarmed,
             vram, vram_bar, vram_key, vram_at, vram_holds, vram_evictions, vram_cap, vram_base, view_cap, window_est, idle_wish, vram_cap_holds,
             vram_peak, anchor_bound_peak, idle_keep, prime_no_draw, hole_last, visible_missing_last, upload_probe_print, upload_progress_at, shadow_unfitted_frames,
-            terrain_ring_overflow_logged, ring_m_full_since, shadow_unfitted_since, near_set_done: _, copy_probe_tex, receipt, workers, roof: _, glass: _, roof_ghost: _, world_spot: _,
+            terrain_ring_overflow_logged, ring_m_full_since, shadow_unfitted_since, near_set_done: _, copy_probe_tex, receipt, workers, roof: _, glass: _, roof_ghost: _, weighted: _, world_spot: _,
             model_decals: _, model_decals_logged: _, model_decals_traced: _, model_decals_boxed: _, // receives_decals / lightmask
         } = self;
         macro_rules! timed {

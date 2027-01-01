@@ -913,6 +913,9 @@ pub fn host64_to_vfx76(bytes: &[u8]) -> Result<Vec<u8>> {
 /// native effect-space vectors times `inverse(tr3)`: the VS then reproduces the
 /// native effect-space normal/tangent exactly as it reproduces the corner position.
 pub fn record_normal_bend(rec: &ParticleRecord, fr: &ParticleFrame, world: &M4, view: &M4) -> Result<Option<[d2r_particles::normal_bend::Corner; 4]>> {
+    record_normal_bend_with_inverse(rec, fr, || inverse(&mat(world, view)))
+}
+pub(super) fn record_normal_bend_with_inverse(rec: &ParticleRecord, fr: &ParticleFrame, inverse_model_view: impl FnOnce() -> Result<M4>) -> Result<Option<[d2r_particles::normal_bend::Corner; 4]>> {
     let (Some(lit), Some(sa)) = (rec.files.get("source-lit.d12"), fr.side.get("screen-aligned.d12")) else { return Ok(None) };
     if fr.side.contains_key("source-plane5.d12") || rec.files.contains_key(fastlit_billboard::VIEWPOS_NORMALS) {
         return Ok(None);
@@ -920,11 +923,14 @@ pub fn record_normal_bend(rec: &ParticleRecord, fr: &ParticleFrame, world: &M4, 
     // camp: mode-1 quads share the angle stream but not the camera-row basis; package refuses them lit.
     need(record_mode(&rec.files)? != Some(1), "lit billboarding mode 1 quad: bent normals not ported (UNRESOLVED)")?;
     let sc: [f32; 4] = floats(&fr.sample[..], 16)?;
-    normal_bend_corners(lit, floats::<1>(sa, 0)?[0], [sc[0], sc[1], sc[2]], world, view)
+    normal_bend_corners_with_inverse(lit, floats::<1>(sa, 0)?[0], [sc[0], sc[1], sc[2]], inverse_model_view)
 }
 /// [`record_normal_bend`] from its inputs: the source-lit.d12 words, the screen-aligned
 /// angle, the sample scale and the effect world / host view.
 pub fn normal_bend_corners(lit: &[u8], angle: f32, sc: [f32; 3], world: &M4, view: &M4) -> Result<Option<[d2r_particles::normal_bend::Corner; 4]>> {
+    normal_bend_corners_with_inverse(lit, angle, sc, || inverse(&mat(world, view)))
+}
+fn normal_bend_corners_with_inverse(lit: &[u8], angle: f32, sc: [f32; 3], inverse_model_view: impl FnOnce() -> Result<M4>) -> Result<Option<[d2r_particles::normal_bend::Corner; 4]>> {
     need(lit.len() == 24 && &lit[..8] == b"D2LIT001", "source-lit sidecar")?;
     let enabled = u32_at(lit, 16)? != 0;
     let factor = if enabled { floats::<1>(lit, 20)?[0] } else { 0. };
@@ -932,7 +938,7 @@ pub fn normal_bend_corners(lit: &[u8], angle: f32, sc: [f32; 3], world: &M4, vie
         return Ok(None);
     }
     // export_frame screen-aligned branch, same f32/f64 rounding.
-    let inv = inverse(&mat(world, view))?;
+    let inv = inverse_model_view()?;
     let a = norm([inv[0], inv[1], inv[2]])?;
     let b = norm([inv[4], inv[5], inv[6]])?;
     let c = (angle as f64).cos() as f32;
@@ -2435,6 +2441,13 @@ mod normal_bend_tests {
         let world = mat(&rotation([0.1, 0.7, -0.2, 0.68]), &translate([2400., 3., 400.]));
         for (enabled, f, angle, sc) in [(1, 0.5, 0.3, [21., 21., 1.]), (1, 1.0, -2.0, [3., 7., 2.]), (0, 0.5, 1.1, [5., 5., 1.]), (1, 0.0, 0.0, [1., 1., 1.])] {
             let got = normal_bend_corners(&lit(enabled, f), angle, sc, &world, &view).unwrap().unwrap();
+            let mut camera = ExportCamera::new(&world, &view, &view);
+            for _ in 0..2 {
+                let kept = normal_bend_corners_with_inverse(&lit(enabled, f), angle, sc, || camera.inverse()).unwrap().unwrap();
+                for (x, y) in kept.iter().zip(&got) {
+                    assert_eq!((x.normal.map(f32::to_bits), x.tangent.map(f32::to_bits)), (y.normal.map(f32::to_bits), y.tangent.map(f32::to_bits)));
+                }
+            }
             let inv = inverse(&mat(&world, &view)).unwrap();
             let a = norm([inv[0], inv[1], inv[2]]).unwrap();
             let b = norm([inv[4], inv[5], inv[6]]).unwrap();

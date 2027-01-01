@@ -331,13 +331,14 @@ pub fn depth_vertex_wgsl(device: &wgpu::Device, label: &str, text: &str) -> Resu
     }
     let mut ir = naga::front::wgsl::parse_str(&resolved).map_err(|e| e.emit_to_string(&resolved))?;
     invariant_vertex_position(&mut ir).map_err(|e| format!("{label}: {e}"))?;
-    let module = module_new(
+    let module = module_new_mode(
         device,
         wgpu::ShaderModuleDescriptor {
             label: Some(label),
             source: wgpu::ShaderSource::Naga(Cow::Owned(ir)),
         },
         allow_unchecked,
+        !modded && !allow_unchecked,
     );
     if let Some(k) = key {
         memo_put(device, kind, k, &module);

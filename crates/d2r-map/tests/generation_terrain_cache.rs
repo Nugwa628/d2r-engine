@@ -140,7 +140,7 @@ fn mask_decode_matches_importer_cache() {
             assert_eq!(got.len(), want.len(), "{path} level count");
             for (i, (g, w)) in got.iter().zip(&want).enumerate() {
                 assert_eq!((g.width, g.height), (w.width, w.height), "{path} level {i} size");
-                assert!(g.rgba == w.rgba, "{path} level {i} RGBA differs from Importer decode");
+                assert!(g.rgba() == w.rgba(), "{path} level {i} RGBA differs from Importer decode");
             }
             chains += 1;
             levels += got.len();

@@ -198,8 +198,8 @@ impl Programs {
         let empty_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("transp empty"), entries: &[] });
         let empty = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("transp empty"), layout: &empty_layout, entries: &[] });
         let build = |t: &PairText, fullscreen: bool, depth_source: bool, targets: &[Option<wgpu::ColorTargetState>], depth: Option<wgpu::DepthStencilState>| -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
-            let vs = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(t.name), source: wgpu::ShaderSource::Wgsl(t.vs.as_str().into()) });
-            let ps = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(t.name), source: wgpu::ShaderSource::Wgsl(t.ps.as_str().into()) });
+            let vs = crate::shader_checks::game_module(device, wgpu::ShaderModuleDescriptor { label: Some(t.name), source: wgpu::ShaderSource::Wgsl(t.vs.as_str().into()) });
+            let ps = crate::shader_checks::game_module(device, wgpu::ShaderModuleDescriptor { label: Some(t.name), source: wgpu::ShaderSource::Wgsl(t.ps.as_str().into()) });
             let g0 = layout(device, &t.vs, 0, wgpu::ShaderStages::VERTEX, false);
             let g1 = layout(device, &t.ps, 1, wgpu::ShaderStages::FRAGMENT, depth_source);
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(t.name), bind_group_layouts: &[Some(&g0), Some(&g1)], immediate_size: 0 });
@@ -217,7 +217,7 @@ impl Programs {
             });
             (pipeline, g0)
         };
-        let depth = wgpu::DepthStencilState { format: crate::map_terrain::scene_depth_format(), depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() };
+        let depth = wgpu::DepthStencilState { format: crate::scene_marks::scene_depth_format(device), depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() };
         let (mips, mips_g0) = build(&texts[0], true, true, &[], Some(depth));
         let (tone, _) = build(&texts[1], false, false, &[Some(wgpu::ColorTargetState { format: hdr, blend: None, write_mask: wgpu::ColorWrites::ALL })], None);
         let up_targets = [
@@ -259,6 +259,10 @@ pub(super) struct Level {
     up_ps: wgpu::BindGroup,
 }
 
+pub(super) fn extent(full: [u32; 2], level: u8) -> [u32; 2] {
+    tq::level_extent(full, level)
+}
+
 /// Extent-bound state: the reduced-resolution level targets.
 pub(super) struct Targets {
     pub(super) levels: Vec<Level>,
@@ -266,9 +270,7 @@ pub(super) struct Targets {
 
 pub(super) struct Transp {
     pub(super) tier: Tier,
-    /// Effect key -> level of each record.
-    levels: BTreeMap<String, Arc<[u8]>>,
-    pub(super) unmapped: usize,
+    levels: super::levels::Levels,
     pub(super) programs: Programs,
     pub(super) targets: Option<Targets>,
     /// Frames that took the reduced path, half draws, quarter draws (the runtime count lines).
@@ -302,43 +304,19 @@ impl Transp {
                 return None;
             }
         };
-        let mut me = Self { tier, levels: BTreeMap::new(), unmapped: 0, programs, targets: None, counts: Default::default() };
-        me.prime(catalogue, catalogue.effects.keys());
-        let n = |l: u8| me.levels.values().flat_map(|v| v.iter()).filter(|x| **x == l).count();
-        println!("906 transp: Transparency Quality {tier:?}: records full {} half {} quarter {} (unmapped {}), {:.0} ms", n(0), n(1), n(2), me.unmapped, t0.elapsed().as_secs_f64() * 1e3);
+        let mut me = Self { tier, levels: super::levels::Levels::new(), programs, targets: None, counts: Default::default() };
+        me.levels.add(&catalogue.effects, &|e| effect_levels(e, tier));
+        let l = &me.levels;
+        println!("906 transp: Transparency Quality {tier:?}: records full {} half {} quarter {} (unmapped {}), {:.0} ms", l.count(0), l.count(1), l.count(2), l.unmapped, t0.elapsed().as_secs_f64() * 1e3);
         Some(me)
     }
 
-    /// Levels of effects not seen yet (parallel; a failed effect stays full, one line).
-    pub(super) fn prime<'a>(&mut self, catalogue: &Catalogue, keys: impl Iterator<Item = &'a String>) {
-        let mut todo: Vec<&Arc<ParticleEffect>> = keys.filter(|k| !self.levels.contains_key(*k)).filter_map(|k| catalogue.effects.get(k)).collect();
-        todo.sort_by(|a, b| a.key.cmp(&b.key));
-        todo.dedup_by(|a, b| a.key == b.key);
-        if todo.is_empty() {
-            return;
-        }
-        let tier = self.tier;
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let results: Vec<std::sync::OnceLock<std::result::Result<(Vec<u8>, usize), String>>> = (0..todo.len()).map(|_| Default::default()).collect();
-        std::thread::scope(|s| {
-            for _ in 0..todo.len().min(8) {
-                s.spawn(|| loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(e) = todo.get(i) else { break };
-                    let _ = results[i].set(effect_levels(e, tier));
-                });
-            }
-        });
-        for (e, r) in todo.iter().zip(results) {
-            let (levels, unmapped) = match r.into_inner().expect("every job ran") {
-                Ok(x) => x,
-                Err(err) => {
-                    println!("906 transp {}: draw resolution unavailable, records stay full ({err})", e.key);
-                    (vec![0; e.records.len()], e.records.len())
-                }
-            };
-            self.unmapped += unmapped;
-            self.levels.insert(e.key.clone(), levels.into());
+    pub(super) fn follow(&mut self, catalogue: &Arc<Catalogue>) {
+        let (tier, t0) = (self.tier, std::time::Instant::now());
+        let n = self.levels.follow(catalogue, &|e| effect_levels(e, tier));
+        if n > 0 {
+            let l = &self.levels;
+            println!("906 transp: draw levels of {n} new effects worked out in {:.1} ms ({} so far): records full {} half {} quarter {} (unmapped {})", t0.elapsed().as_secs_f64() * 1e3, l.worked, l.count(0), l.count(1), l.count(2), l.unmapped);
         }
     }
 
@@ -346,12 +324,7 @@ impl Transp {
         if behind_caster || pass == ParticlePass::Opaque {
             return 0;
         }
-        self.levels.get(key).and_then(|v| v.get(record)).copied().unwrap_or(0)
-    }
-
-    /// Extent the draw is exported for (its level's target).
-    pub(super) fn extent(&self, key: &str, record: usize, behind_caster: bool, pass: ParticlePass, full: [u32; 2]) -> [u32; 2] {
-        tq::level_extent(full, self.level(key, record, behind_caster, pass))
+        self.levels.level(key, record)
     }
 
     /// Builds the extent-bound targets over the scene `depth` (the view the soft depth reads).
@@ -369,13 +342,13 @@ impl Transp {
         for l in 1..=self.tier.top() {
             let e = tq::level_extent(extent, l);
             let dest = tq::level_extent(extent, l - 1);
-            let (dt, dv) = tex("transp level depth", e, crate::map_terrain::scene_depth_format());
+            let (dt, dv) = tex("transp level depth", e, crate::scene_marks::scene_depth_format(device));
             let (st, sv) = tex("transp level OIT sum", e, wgpu::TextureFormat::Rgba16Float);
             let (rt, rv) = tex("transp level OIT revealage", e, wgpu::TextureFormat::Rgba16Float);
             let (at, av) = tex("transp level additive", e, hdr);
             let (tt, tv) = tex("transp level additive tonemap", e, hdr);
-            let source = levels.last().map_or(depth, |x| &x.depth);
-            let mips_ps = group(&p.mips, "transp depth mips t10 s3", &[wgpu::BindGroupEntry { binding: 42, resource: wgpu::BindingResource::TextureView(source) }, wgpu::BindGroupEntry { binding: 67, resource: wgpu::BindingResource::Sampler(&p.point) }]);
+            let source = crate::scene_marks::depth_read_view(levels.last().map_or(depth, |x| &x.depth));
+            let mips_ps = group(&p.mips, "transp depth mips t10 s3", &[wgpu::BindGroupEntry { binding: 42, resource: wgpu::BindingResource::TextureView(&source) }, wgpu::BindGroupEntry { binding: 67, resource: wgpu::BindingResource::Sampler(&p.point) }]);
             let tone_cb = uniform("transp tonemap CB3", &[(0, [0., 0., 1. / e[0] as f32, 1. / e[1] as f32])]);
             let tone_ps = group(&p.tone, "transp tonemap", &[wgpu::BindGroupEntry { binding: 3, resource: tone_cb.as_entire_binding() }, wgpu::BindGroupEntry { binding: 42, resource: wgpu::BindingResource::TextureView(&av) }, wgpu::BindGroupEntry { binding: 67, resource: wgpu::BindingResource::Sampler(&p.point) }]);
             let up_cb = uniform("transp upsample CB3", &[(0, [0., 0., 1. / (2 * e[0]) as f32, 1. / (2 * e[1]) as f32]), (1, [dest[0] as f32, dest[1] as f32, 0., 0.])]);
@@ -389,8 +362,8 @@ impl Transp {
             levels.push(Level { extent: e, _depth: dt, depth: dv, _sum: st, sum: sv, _reveal: rt, reveal: rv, _add: at, add: av, _tone: tt, tone: tv, mips_ps, tone_ps, up_ps });
         }
         // The runtime extents and the bytes of the level targets (one line per creation or resize).
-        let bytes = |f: wgpu::TextureFormat, e: [u32; 2]| f.block_copy_size(None).unwrap_or(4) as u64 * e[0] as u64 * e[1] as u64;
-        let depth_f = crate::map_terrain::scene_depth_format();
+        let bytes = |f: wgpu::TextureFormat, e: [u32; 2]| f.block_copy_size(None).unwrap_or(5) as u64 * e[0] as u64 * e[1] as u64;
+        let depth_f = crate::scene_marks::scene_depth_format(device);
         let mut total = 0u64;
         let mut list = Vec::new();
         for l in &levels {
@@ -402,13 +375,8 @@ impl Transp {
     }
 
     /// The targets when this frame routes any draw below level 0.
-    pub(super) fn frame(&self, items: &[Item], records: &RecordTable) -> Option<&Targets> {
-        self.targets.as_ref().filter(|_| {
-            items.iter().any(|it| {
-                let r = records.key_by_id(it.record_id);
-                self.level(&r.0, r.1, it.behind_caster, it.pass) > 0
-            })
-        })
+    pub(super) fn frame(&self, items: &[Item]) -> Option<&Targets> {
+        self.targets.as_ref().filter(|_| items.iter().any(|it| it.level > 0))
     }
 }
 
@@ -436,16 +404,8 @@ pub(super) fn patch_lit_rows(rows: &mut [u8], full: [u32; 2], level: [u32; 2]) {
 }
 
 impl MapParticlesGpu {
-    /// The export extent of a draw (`self.extent` unless the reduced path routes it to a smaller level).
-    pub(super) fn extent(&self, key: &str, record: usize, behind_caster: bool, pass: ParticlePass) -> [u32; 2] {
-        self.transp.as_ref().map_or(self.extent, |t| t.extent(key, record, behind_caster, pass, self.extent))
-    }
-    /// Level of a frame item (0 without the reduced path).
     pub(super) fn level(&self, it: &Item) -> u8 {
-        self.transp.as_ref().map_or(0, |t| {
-            let r = self.records.key_by_id(it.record_id);
-            t.level(&r.0, r.1, it.behind_caster, it.pass)
-        })
+        it.level
     }
 
     /// Steps 1 and 2: depth mips, then every reduced level's weighted and additive draws (quarter first).
@@ -458,7 +418,7 @@ impl MapParticlesGpu {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ORIGINAL generate depth mips (transp)"),
                 color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &l.depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.), store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &l.depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.), store: wgpu::StoreOp::Store }), stencil_ops: crate::scene_marks::stencil_clear(&l.depth) }),
                 timestamp_writes: ts.take(),
                 ..Default::default()
             });

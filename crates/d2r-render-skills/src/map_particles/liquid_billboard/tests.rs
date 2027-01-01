@@ -125,7 +125,7 @@ fn installed_liquid_dissolve_gpu() {
             &world.queue,
             game.mirror(),
             &s,
-            crate::map_terrain::scene_depth_format(),
+            crate::scene_marks::scene_depth_format(&world.device),
             wgpu::CompareFunction::LessEqual,
             &mut cache,
         )

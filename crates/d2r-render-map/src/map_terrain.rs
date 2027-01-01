@@ -154,7 +154,7 @@ impl TerrainPrograms {
         if last {
             crate::shader_checks::depth_vertex_wgsl(device, label, &self.vertex_wgsl).map_err(bad)
         } else {
-            Ok(crate::shader_checks::module(device, wgpu::ShaderModuleDescriptor {
+            Ok(crate::shader_checks::game_module(device, wgpu::ShaderModuleDescriptor {
                 label: Some(label), source: wgpu::ShaderSource::Wgsl(self.vertex_wgsl.as_str().into()),
             }))
         }
@@ -678,7 +678,7 @@ impl TerrainPipeline {
         need(1536 % device.limits().min_uniform_buffer_offset_alignment == 0, "1536B root offset alignment")?;
         need(device.limits().max_dynamic_uniform_buffers_per_pipeline_layout >= 8, "8 dynamic bank roots")?;
         let opaque_formats = crate::formats::opaque_formats();
-        let depth_format = scene_depth_format();
+        let depth_format = crate::scene_marks::scene_depth_format(device);
         let cache_key = TerrainPipelineKey::from_sources(
             &programs.vertex_wgsl,
             &programs.pixel_wgsl,
@@ -692,7 +692,7 @@ impl TerrainPipeline {
             hit
         } else {
             let vertex = programs.vertex_shader(device, last)?;
-            let fragment = crate::shader_checks::module(&device, wgpu::ShaderModuleDescriptor {
+            let fragment = crate::shader_checks::game_module(&device, wgpu::ShaderModuleDescriptor {
                 label: Some("878 original Terrain PS projection"),
                 source: wgpu::ShaderSource::Wgsl(programs.pixel_wgsl.as_str().into()),
             });
@@ -758,7 +758,7 @@ impl TerrainPipeline {
                 },
                 // With the original main-opaque order the colour pass
                 // tests EQUAL without a write; otherwise the terrain prepass state
-                depth_stencil: Some(terrain_colour_depth_state_for(last)),
+                depth_stencil: Some(terrain_colour_depth_state_for_format(depth_format, last)),
                 multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &fragment,
@@ -776,7 +776,7 @@ impl TerrainPipeline {
                 layout: Some(&layout),
                 vertex: wgpu::VertexState { module: &vertex, entry_point: Some("main"), compilation_options: Default::default(), buffers: &[] },
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Cw, cull_mode: None, ..Default::default() },
-                depth_stencil: Some(terrain_prepass_depth_state()),
+                depth_stencil: Some(terrain_prepass_depth_state_for_format(depth_format)),
                 multisample: Default::default(),
                 fragment: None,
                 multiview_mask: None,
@@ -871,32 +871,37 @@ pub fn domain_basis(generated: u32) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Preallocated current-bank ring: `frames` x `windows` whole 28-root banks.
-/// Each frame's banks are staged contiguously on the CPU (reused allocation)
-/// and uploaded with ONE coalesced queue write; draws select their bank with
-/// dynamic offsets. No per-frame buffer creation or map/unmap.
-pub struct BankRing {
-    pub buffer: wgpu::Buffer,
+/// Roots of a bank that terrain binds (VS CB0, CB3; PS CB0..3, CB6, CB10), packed in this order.
+pub const TERRAIN_ROOTS: [usize; 8] = [0, 3, 14, 15, 16, 17, 20, 24];
+
+fn terrain_root_at(r: usize) -> u64 {
+    TERRAIN_ROOTS.iter().position(|x| *x == r).expect("a root the terrain ring holds") as u64 * 1536
+}
+
+/// CPU-side staging state for [`BankRing`], holding either full 28-root banks or packed terrain roots.
+pub struct BankPlaces {
     frames: u32,
     windows: u32,
     frame_slot: u32,
     staged: Vec<u8>,
-    /// The open slot of packed root-0 blocks (byte start in `staged`, roots used) and
-    /// whether a root offset meets the device's uniform offset alignment.
     root_slot: Option<(usize, usize)>,
     root_align: bool,
+    terrain: bool,
 }
-impl BankRing {
-    pub fn new(device: &wgpu::Device, frames: u32, windows: u32) -> Result<Self> {
-        need(frames >= 2 && windows >= 1 && BANK_BYTES as u64 % device.limits().min_uniform_buffer_offset_alignment as u64 == 0, "bank ring shape/alignment")?;
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("878 current SourceBank45 bank ring"),
-            size: frames as u64 * windows as u64 * BANK_BYTES as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let root_align = 1536 % device.limits().min_uniform_buffer_offset_alignment as usize == 0;
-        Ok(Self { buffer, frames, windows, frame_slot: 0, staged: Vec::with_capacity(windows as usize * BANK_BYTES), root_slot: None, root_align })
+impl BankPlaces {
+    pub fn new(frames: u32, windows: u32, alignment: usize) -> Self {
+        let root_align = 1536 % alignment == 0;
+        Self { frames, windows, frame_slot: 0, staged: Vec::with_capacity(windows as usize * BANK_BYTES), root_slot: None, root_align, terrain: false }
+    }
+    pub fn terrain(frames: u32, windows: u32, alignment: usize) -> Self {
+        Self {
+            staged: Vec::with_capacity(windows as usize * TERRAIN_ROOTS.len() * 1536),
+            terrain: true,
+            ..Self::new(frames, windows, alignment)
+        }
+    }
+    fn place(&self) -> usize {
+        if self.terrain { TERRAIN_ROOTS.len() * 1536 } else { BANK_BYTES }
     }
     pub fn capacity(&self) -> u32 {
         self.windows
@@ -906,19 +911,22 @@ impl BankRing {
         self.staged.clear();
         self.root_slot = None;
     }
-    /// Returns the dynamic byte offset of the staged bank.
     pub fn stage(&mut self, bank: &[u8]) -> Result<u32> {
         need(bank.len() == BANK_BYTES, "whole28 bank")?;
-        let n = (self.staged.len() / BANK_BYTES) as u32;
+        let place = self.place();
+        let n = (self.staged.len() / place) as u32;
         need(n < self.windows, "bank ring windows per frame")?;
-        self.staged.extend_from_slice(bank);
-        Ok(((self.frame_slot * self.windows + n) as u64 * BANK_BYTES as u64) as u32)
+        if self.terrain {
+            for r in TERRAIN_ROOTS {
+                self.staged.extend_from_slice(&bank[r * 1536..(r + 1) * 1536]);
+            }
+        } else {
+            self.staged.extend_from_slice(bank);
+        }
+        Ok(((self.frame_slot * self.windows + n) as u64 * place as u64) as u32)
     }
-    /// Stage one root (1536 bytes, a unit's root 0) packed 28 per
-    /// bank slot; returns its dynamic byte offset (for a binding whose base offset is root 0). The slot is part of the
-    /// same coalesced write; its unused tail is zero and never bound.
     pub fn stage_root(&mut self, root: &[u8]) -> Result<u32> {
-        need(root.len() == 1536 && self.root_align, "one root at an aligned offset")?;
+        need(root.len() == 1536 && self.root_align && !self.terrain, "one root at an aligned offset")?;
         let (start, used) = match self.root_slot {
             Some((s, u)) if u < BANK_BYTES / 1536 => (s, u),
             _ => {
@@ -934,12 +942,69 @@ impl BankRing {
         self.root_slot = Some((start, used + 1));
         Ok((self.frame_slot as u64 * self.windows as u64 * BANK_BYTES as u64 + at as u64) as u32)
     }
-    /// One coalesced write of every staged bank for this frame.
+    /// Staged bytes for this frame and destination offset, trimming any unused tail of a trailing root slot.
+    pub fn staged(&self) -> (u64, &[u8]) {
+        let end = match self.root_slot {
+            Some((start, used)) if start + BANK_BYTES == self.staged.len() => start + used * 1536,
+            _ => self.staged.len(),
+        };
+        (self.frame_slot as u64 * self.windows as u64 * self.place() as u64, &self.staged[..end])
+    }
+}
+
+/// Preallocated current-bank ring: `frames` x `windows` banks staged contiguously on CPU
+/// and uploaded with one coalesced queue write.
+pub struct BankRing {
+    pub buffer: wgpu::Buffer,
+    places: BankPlaces,
+}
+impl BankRing {
+    pub fn new(device: &wgpu::Device, frames: u32, windows: u32) -> Result<Self> {
+        Self::with_places(
+            device,
+            "current SourceBank45 bank ring",
+            BankPlaces::new(frames, windows, device.limits().min_uniform_buffer_offset_alignment as usize),
+        )
+    }
+    pub fn new_terrain(device: &wgpu::Device, frames: u32, windows: u32) -> Result<Self> {
+        Self::with_places(
+            device,
+            "current SourceBank45 terrain ring",
+            BankPlaces::terrain(frames, windows, device.limits().min_uniform_buffer_offset_alignment as usize),
+        )
+    }
+    fn with_places(device: &wgpu::Device, label: &'static str, places: BankPlaces) -> Result<Self> {
+        let (frames, windows, place) = (places.frames, places.windows, places.place() as u64);
+        need(frames >= 2 && windows >= 1 && place % device.limits().min_uniform_buffer_offset_alignment as u64 == 0, "bank ring shape/alignment")?;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: frames as u64 * windows as u64 * place,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Ok(Self { buffer, places })
+    }
+    pub fn capacity(&self) -> u32 {
+        self.places.capacity()
+    }
+    pub fn begin_frame(&mut self, ordinal: u64) {
+        self.places.begin_frame(ordinal);
+    }
+    pub fn stage(&mut self, bank: &[u8]) -> Result<u32> {
+        self.places.stage(bank)
+    }
+    pub fn stage_root(&mut self, root: &[u8]) -> Result<u32> {
+        self.places.stage_root(root)
+    }
+    pub fn places(&mut self) -> &mut BankPlaces {
+        &mut self.places
+    }
     pub fn flush(&self, queue: &wgpu::Queue) -> usize {
-        if !self.staged.is_empty() {
-            crate::frame_upload::write(queue, &self.buffer, self.frame_slot as u64 * self.windows as u64 * BANK_BYTES as u64, &self.staged);
+        let (at, staged) = self.places.staged();
+        if !staged.is_empty() {
+            crate::frame_upload::write(queue, &self.buffer, at, staged);
         }
-        self.staged.len()
+        self.places.staged.len()
     }
 }
 
@@ -1051,25 +1116,34 @@ pub fn terrain_last() -> bool {
         on
     })
 }
-/// The terrain prepass depth state (atorder compare, write).
-pub fn terrain_prepass_depth_state() -> wgpu::DepthStencilState {
+pub fn terrain_prepass_depth_state_for_format(format: wgpu::TextureFormat) -> wgpu::DepthStencilState {
     wgpu::DepthStencilState {
-        format: scene_depth_format(), // depth24
+        format,
         depth_write_enabled: Some(true),
-        // Original terrain key 4 GREATER (D2R_AT_ORDER=0: GreaterEqual)
         depth_compare: Some(crate::map_atorder::terrain_compare()),
         stencil: Default::default(),
         bias: Default::default(),
     }
 }
+pub fn terrain_colour_depth_state_for_format(format: wgpu::TextureFormat, last: bool) -> wgpu::DepthStencilState {
+    if last {
+        wgpu::DepthStencilState {
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Equal),
+            ..terrain_prepass_depth_state_for_format(format)
+        }
+    } else {
+        terrain_prepass_depth_state_for_format(format)
+    }
+}
+/// The terrain prepass depth state (atorder compare, write).
+pub fn terrain_prepass_depth_state() -> wgpu::DepthStencilState {
+    terrain_prepass_depth_state_for_format(scene_depth_format())
+}
 /// The terrain colour pipelines' depth state: original key 1 EQUAL without a write when the colour
 /// is drawn after the models (`last`), else the prepass state (one pass draws both).
 pub fn terrain_colour_depth_state_for(last: bool) -> wgpu::DepthStencilState {
-    if last {
-        wgpu::DepthStencilState { depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Equal), ..terrain_prepass_depth_state() }
-    } else {
-        terrain_prepass_depth_state()
-    }
+    terrain_colour_depth_state_for_format(scene_depth_format(), last)
 }
 /// depth24: the original D24 scene depth only with `D2R_DEPTH24=1` (read once; default OFF).
 pub fn depth24() -> bool {
@@ -1309,6 +1383,7 @@ impl TerrainWindow {
         source: &RendererPrepared,
         ring: &BankRing,
     ) -> Result<Self> {
+        need(ring.places.terrain, "the terrain's own bank ring")?;
         Self::bind_ring(device, pipeline, uploaded, window, source, &ring.buffer)
     }
     /// [`Self::bind`] with only the bank ring's buffer (the [`BankRing`] itself stays with its
@@ -1376,7 +1451,7 @@ impl TerrainWindow {
             contents: &params.uniform_bytes(),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let root = |r: u32| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: ring_buffer, offset: r as u64 * 1536, size: wgpu::BufferSize::new(1536) });
+        let root = |r: u32| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: ring_buffer, offset: terrain_root_at(r as usize), size: wgpu::BufferSize::new(1536) });
         let g0 = vec![wgpu::BindGroupEntry { binding: 0, resource: root(0) }, wgpu::BindGroupEntry { binding: 3, resource: root(3) }];
         let mut g1 = vec![];
         for b in [0u32, 1, 2, 3, 6, 10] {
@@ -1785,6 +1860,47 @@ mod terrain_tests {
         let (f, d, end) = path_focus(&p, 15.);
         assert_eq!((f, d, end), ([10., 0., 5.], [0., 1.], false));
         assert!(path_focus(&p, 25.).2);
+    }
+    #[test]
+    fn unused_rest_of_last_slot_of_roots_stays_out() {
+        let mut places = BankPlaces::new(3, 4, 256);
+        places.begin_frame(1);
+        places.stage(&[1; BANK_BYTES]).unwrap();
+        assert_eq!(places.staged(), (4 * BANK_BYTES as u64, &[1; BANK_BYTES][..]));
+        places.stage_root(&[2; 1536]).unwrap();
+        assert_eq!(places.stage_root(&[3; 1536]).unwrap() as usize, 5 * BANK_BYTES + 1536);
+        let (_, staged) = places.staged();
+        assert_eq!((staged.len(), staged[staged.len() - 1]), (BANK_BYTES + 2 * 1536, 3));
+        places.stage(&[4; BANK_BYTES]).unwrap();
+        assert_eq!(places.staged().1.len(), 3 * BANK_BYTES);
+        places.begin_frame(2);
+        for _ in 0..28 {
+            places.stage_root(&[5; 1536]).unwrap();
+        }
+        assert_eq!(places.staged().1, [5; BANK_BYTES]);
+    }
+    #[test]
+    fn terrain_ring_holds_every_root_terrain_binds_at_its_place() {
+        let bound: Vec<usize> = [0, 3].into_iter().chain(PIXEL_BINDINGS.into_iter().filter(|b| *b < 14).map(|b| 14 + b as usize)).collect();
+        assert_eq!(bound, TERRAIN_ROOTS);
+        let banks: Vec<Vec<u8>> = (0..3u32).map(|w| (0..BANK_BYTES as u32 / 4).flat_map(|i| (w << 24 | i).to_le_bytes()).collect()).collect();
+        let mut places = BankPlaces::terrain(3, 3, 256);
+        let mut buffer = vec![0u8; 3 * 3 * places.place()];
+        for frame in 0..4 {
+            places.begin_frame(frame);
+            let offsets: Vec<u32> = banks.iter().map(|b| places.stage(b).unwrap()).collect();
+            assert!(places.stage(&banks[0]).is_err());
+            let (at, staged) = places.staged();
+            assert_eq!(staged.len(), 3 * 8 * 1536);
+            buffer[at as usize..at as usize + staged.len()].copy_from_slice(staged);
+            for (bank, offset) in banks.iter().zip(offsets) {
+                assert_eq!(offset % 256, 0);
+                for r in TERRAIN_ROOTS {
+                    let from = offset as usize + terrain_root_at(r) as usize;
+                    assert_eq!(buffer[from..from + 1536], bank[r * 1536..(r + 1) * 1536], "frame {frame}, root {r}");
+                }
+            }
+        }
     }
     #[test]
     fn explicit_domain_basis_has_three_distinct_unit_corners() {

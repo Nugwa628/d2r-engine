@@ -254,7 +254,7 @@ fn dx12_registers_follow_wgpu_hal_layout_order() {
     assert_eq!(o.sampler_buffer_binding_map[&naga::back::hlsl::SamplerIndexBufferKey { group: 2 }].register, 3);
     assert_eq!(o.special_constants_binding.as_ref().map(|t| (t.space, t.register)), Some((0, 2)), "special constants after all CBVs");
     assert_eq!((o.sampler_heap_target.standard_samplers.register, o.sampler_heap_target.comparison_samplers.register), (0, 2048));
-    assert!(!o.fake_missing_bindings && o.restrict_indexing && o.force_loop_bounding && o.zero_initialize_workgroup_memory);
+    assert!(!o.fake_missing_bindings && o.restrict_indexing && !o.force_loop_bounding && o.zero_initialize_workgroup_memory);
 }
 
 #[test]

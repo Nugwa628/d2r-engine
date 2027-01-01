@@ -266,8 +266,9 @@ impl Binder {
                         #[cfg(feature = "map-scene")]
                         BindJob::Foliage { key, window, root, row, uploaded, facts, shared, frames, lights } => {
                             let faces = region_faces(&key, &kit.casters.gate, &root, row.as_deref(), facts.candidate.draws());
+                            let fades = region_fades(row.as_deref(), facts.candidate.draws().len());
                             let result = crate::map_foliage_stream::FoliageWindow::bind_with_faces(
-                                &kit.device, &kit.queue, &shared, &facts, &uploaded, [&frames[0], &frames[1]], lights.as_ref(), None, &faces,
+                                &kit.device, &kit.queue, &shared, &facts, &uploaded, [&frames[0], &frames[1]], lights.as_ref(), None, &faces, fades.as_deref(),
                             ).map_err(|e| e.to_string());
                             BindDone::Foliage { key, window, result, ms: t0.elapsed().as_secs_f64() * 1e3 }
                         }
@@ -396,6 +397,9 @@ fn wait_for_gate(
         if ready() {
             return Ok(true);
         }
+        if crate::card_lost::is_lost() {
+            return Err("graphics device lost".to_owned());
+        }
         if waited >= DROPPER_IDLE_POLL_AFTER {
             if let Some(poll) = idle_poll.as_mut() {
                 run_idle_poll(*poll, health)?;
@@ -452,7 +456,7 @@ fn run_dropper_loop(
             health_ref,
         );
         if let Err(e) = waited {
-            if poll_failed || health_ref.is_some_and(|check| check().is_err()) || e.contains("device poll panicked:") {
+            if poll_failed || crate::card_lost::is_lost() || health_ref.is_some_and(|check| check().is_err()) || e.contains("device poll panicked:") {
                 device_failed = true;
             }
             timeout.record(format!("900 dropper completion gate failed: {e}"));
@@ -493,9 +497,20 @@ impl Dropper {
                             .map_err(|e| format!("device poll failed: {e}"))
                     })
                 });
-                let health_check = health.map(|h| -> Box<dyn Fn() -> Result<(), String> + Send> {
-                    Box::new(move || h.check().map_err(|e| e.to_string()))
-                });
+                let health_check: Option<Box<dyn Fn() -> Result<(), String> + Send>> = match health {
+                    Some(h) => Some(Box::new(move || {
+                        if crate::card_lost::is_lost() {
+                            return Err("graphics device lost".to_owned());
+                        }
+                        h.check().map_err(|e| e.to_string())
+                    })),
+                    None => Some(Box::new(|| {
+                        if crate::card_lost::is_lost() {
+                            return Err("graphics device lost".to_owned());
+                        }
+                        Ok(())
+                    })),
+                };
                 run_dropper_loop(rx, fd, timeout, RETIRE_LIMIT, poll_device, health_check);
             })?;
         Ok(Self { failures, tx: Some(tx), queue, frames_done, thread: Some(thread) })
@@ -519,6 +534,17 @@ impl Dropper {
     pub fn drop_after_frame<T: Send + 'static>(&self, frame: u64, v: T) {
         let gate = if self.queue.is_some() { Gate::Frame(frame) } else { Gate::None };
         self.send(gate, v);
+    }
+    pub fn passed(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        struct Mark(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Mark {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.send(Gate::None, Mark(flag.clone()));
+        flag
     }
     /// 900d: the host stores (fetch_max) the number of each frame whose
     /// submission completed, from that frame's `on_submitted_work_done` callback.
@@ -729,6 +755,16 @@ fn region_faces(
         eprintln!("Region foliage {key}: keeping {unresolved} unresolved draws unculled");
     }
     faces
+}
+
+#[cfg(feature = "map-scene")]
+fn region_fades(row: Option<&serde_json::Value>, count: usize) -> Option<Vec<bool>> {
+    let rows = row.and_then(|r| r["provenance"]["foliageDraws"].as_array()).filter(|r| r.len() == count)?;
+    Some(
+        rows.iter()
+            .map(|d| d["fadeTarget"].as_str().is_some_and(|t| !t.is_empty()) || d["wallTransparency"].as_bool().unwrap_or(false))
+            .collect(),
+    )
 }
 
 #[cfg(feature = "map-scene")]

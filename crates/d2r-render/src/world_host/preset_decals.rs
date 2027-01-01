@@ -14,6 +14,7 @@
 //!   (t4 count bits 0..5); further candidates are withheld and counted;
 //! - quality setting [`QUALITY_SETTING_HOST`] (top tier).
 //! Off switch: `D2R_PRESET_DECALS=0` (no preset decal entities are collected or drawn).
+use super::preset_table::Row;
 use crate::map_lights as ml;
 use d2r_map::generation::piece_decals::PieceDecal;
 use d2r_particles::decal::Mat4;
@@ -39,21 +40,23 @@ pub fn ndc(p: [f32; 3], view: &[f32; 16], projection: &[f32; 16]) -> [f32; 2] {
     [c[0] / c[3], c[1] / c[3]]
 }
 
-fn world_f32(w: &[[f64; 4]; 4]) -> Mat4 {
+pub fn world_f32(w: &[[f64; 4]; 4]) -> Mat4 {
     std::array::from_fn(|r| std::array::from_fn(|c| w[r][c] as f32))
 }
 
-/// HOST POLICY candidate test: the decal's world box against the camera frustum side planes (clip x / y) and the
-/// camera plane (clip w > 0). Row-vector `p * view * projection`.
-pub fn in_view(world: &Mat4, view: &[f32; 16], projection: &[f32; 16]) -> bool {
+pub type Corners = [[f32; 4]; 8];
+
+pub fn corners(world: &Mat4) -> Corners {
+    std::array::from_fn(|k| {
+        let l = [if k & 1 == 0 { -0.5 } else { 0.5 }, if k & 2 == 0 { -0.5 } else { 0.5 }, if k & 4 == 0 { -0.5 } else { 0.5 }];
+        std::array::from_fn(|c| l[0] * world[0][c] + l[1] * world[1][c] + l[2] * world[2][c] + world[3][c])
+    })
+}
+
+/// Frustum candidate test against clip side planes and near plane (row-vector `p * view * projection`).
+pub fn in_view(corners: &Corners, view: &[f32; 16], projection: &[f32; 16]) -> bool {
     let mul = |v: [f32; 4], m: &[f32; 16]| -> [f32; 4] { std::array::from_fn(|c| (0..4).map(|k| v[k] * m[k * 4 + c]).sum()) };
-    let clip: Vec<[f32; 4]> = (0..8)
-        .map(|k| {
-            let l = [if k & 1 == 0 { -0.5 } else { 0.5 }, if k & 2 == 0 { -0.5 } else { 0.5 }, if k & 4 == 0 { -0.5 } else { 0.5 }];
-            let p: [f32; 4] = std::array::from_fn(|c| l[0] * world[0][c] + l[1] * world[1][c] + l[2] * world[2][c] + world[3][c]);
-            mul(mul(p, view), projection)
-        })
-        .collect();
+    let clip: Corners = std::array::from_fn(|k| mul(mul(corners[k], view), projection));
     let outside = |f: &dyn Fn(&[f32; 4]) -> bool| clip.iter().all(f);
     !(outside(&|c| c[3] <= 0.0)
         || outside(&|c| c[0] < -c[3])
@@ -80,36 +83,47 @@ pub struct PresetFrame {
     /// receiver surface test [`surface`]).
     #[serde(skip)]
     pub worlds: Vec<Mat4>,
+    pub reused: bool,
 }
 
-/// Packs the admitted, in-view decals of `decals` and hands each record to `push` (None: the frame is full).
-/// `construct(decal)` returns its runtime Decal ([`EcsDecal::construct`] with the definition's texture ids;
-/// one shared request per material).
+impl PresetFrame {
+    pub fn counts(&self) -> Self {
+        Self {
+            resident: self.resident,
+            rejected_quality: self.rejected_quality,
+            culled: self.culled,
+            appended: self.appended,
+            withheld: self.withheld,
+            ..Default::default()
+        }
+    }
+}
+
 pub fn pack_frame<'a>(
-    decals: impl Iterator<Item = &'a PieceDecal>,
+    decals: impl Iterator<Item = (&'a PieceDecal, &'a Row)>,
     view: &[f32; 16],
     projection: &[f32; 16],
-    mut construct: impl FnMut(&PieceDecal) -> EcsDecal,
+    mut construct: impl FnMut(&PieceDecal, usize) -> EcsDecal,
     mut push: impl FnMut([u8; 112]) -> Option<usize>,
     trace: bool,
 ) -> PresetFrame {
     let threshold = quality_threshold(QUALITY_SETTING_HOST);
     let attachment = ml::decal_attachment(view);
     let mut out = PresetFrame::default();
-    // Diagnostics: `D2R_PRESET_DECALS_DUMP=1` prints every resident decal's world translation once per process.
     static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let dump = trace && std::env::var("D2R_PRESET_DECALS_DUMP").is_ok_and(|v| v.trim() == "1") && !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed);
-    for d in decals {
+    for (d, row) in decals {
         out.resident += 1;
-        let world = world_f32(&d.world);
         if dump {
+            let world = world_f32(&d.world);
             println!("PRESET resident {} {} {} [{:.1}, {:.2}, {:.1}]", d.source, d.entity, d.id, world[3][0], world[3][1], world[3][2]);
         }
-        if !in_view(&world, view, projection) {
+        if !in_view(&row.corners, view, projection) {
             out.culled += 1;
             continue;
         }
-        let decal = construct(d);
+        let world = world_f32(&d.world);
+        let decal = construct(d, row.def as usize);
         if !decal.admitted(threshold) {
             out.rejected_quality += 1;
             continue;
@@ -346,14 +360,15 @@ mod tests {
 
     #[test]
     fn frustum_candidates_and_cap() {
-        // Identity view / projection: clip = world, visible |x|, |y| <= w = 1.
-        assert!(in_view(&world_f32(&decal(0.).world), &ident(), &ident()));
-        assert!(in_view(&world_f32(&decal(1.05).world), &ident(), &ident()), "box overlaps the edge");
-        assert!(!in_view(&world_f32(&decal(2.).world), &ident(), &ident()));
+        let box_corners = |x: f64| corners(&world_f32(&decal(x).world));
+        assert!(in_view(&box_corners(0.), &ident(), &ident()));
+        assert!(in_view(&box_corners(1.05), &ident(), &ident()), "box overlaps the edge");
+        assert!(!in_view(&box_corners(2.), &ident(), &ident()));
         let list: Vec<_> = [0., 0.5, 3., -0.5].into_iter().map(decal).collect();
+        let table: Vec<_> = list.iter().map(|d| Row { corners: corners(&world_f32(&d.world)), def: 0 }).collect();
         let mut rows = Vec::new();
         let mut requests = 0;
-        let f = pack_frame(list.iter(), &ident(), &ident(), |d| {
+        let f = pack_frame(list.iter().zip(&table), &ident(), &ident(), |d, _| {
                 requests += 1;
                 EcsDecal::construct(&DecalDefinition::from_json(&d.definition), [0, 1, 2, 3, 4, 5, 6, 0xffff], d.visibility_tier)
             },

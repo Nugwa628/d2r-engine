@@ -179,7 +179,7 @@ pub fn record(
             wgpu::BindGroupEntry { binding: 2, resource: source.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 3, resource: output.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(hdr) },
-            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(depth) },
+            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&crate::scene_marks::depth_read_view(depth)) },
         ],
     });
     {

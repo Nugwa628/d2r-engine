@@ -316,8 +316,8 @@ fn object_anim_rows_fast_matches_legacy() {
     models.insert(
         "test.model".to_string(),
         vec![
-            MeshAnim { index: 0, name: "rigid_leaf".into(), bind: Bind::Rigid(0), raw: raw.clone(), weights: rigid_weights, vertex_scale: vscale, prepared: Some((scale, prep.clone())) },
-            MeshAnim { index: 1, name: "skinned_body".into(), bind: Bind::Skinned(vec![0, 1]), raw, weights: skin_weights, vertex_scale: vscale, prepared: Some((scale, prep)) },
+            MeshAnim { index: 0, name: "rigid_leaf".into(), bind: Bind::Rigid(0), raw: raw.clone(), weights: vec![], vertex_scale: vscale, prepared: Some((scale, Arc::new(SkinSource::new(prep.clone(), rigid_weights, 1)))) },
+            MeshAnim { index: 1, name: "skinned_body".into(), bind: Bind::Skinned(vec![0, 1]), raw, weights: vec![], vertex_scale: vscale, prepared: Some((scale, Arc::new(SkinSource::new(prep, skin_weights, 2)))) },
         ],
     );
     let anim = ObjectAnim {

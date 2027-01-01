@@ -135,7 +135,7 @@ mod tests {
             assert_eq!(item.row.component, component);
             let groups: Vec<_> = (0..item.paths.len())
                 .flat_map(|index| item.models.drawable_meshes(index))
-                .flat_map(|mesh| &mesh.groups)
+                .flat_map(|mesh| mesh.groups.iter())
                 .collect();
             assert!(!groups.is_empty(), "{code}: no drawable material groups");
             for group in &groups {

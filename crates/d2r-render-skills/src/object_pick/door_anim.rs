@@ -295,9 +295,69 @@ pub struct Doors {
     insts: BTreeMap<u64, Inst>,
     /// Base model index -> (the pose key each variant slot holds, the variant's model index).
     variants: BTreeMap<usize, (Vec<Option<PoseKey>>, Vec<usize>)>,
+    held: BTreeMap<usize, Vec<(String, Vec<[u32; 16]>)>>,
+    scratch: d2r_map::generation::object_pose::SkinScratch,
     said: BTreeSet<String>,
     /// Base model indices whose `write_variant` permanently failed (static mesh mismatch).
     failed_models: BTreeSet<usize>,
+}
+
+fn palettes(meshes: &[d2r_map::generation::object_pose::SkinMesh<'_>]) -> Vec<(String, Vec<[u32; 16]>)> {
+    meshes
+        .iter()
+        .map(|m| (m.name.to_owned(), m.skins.iter().map(|s| s.map(f32::to_bits)).collect()))
+        .collect()
+}
+
+fn same_palettes(held: &[(String, Vec<[u32; 16]>)], meshes: &[d2r_map::generation::object_pose::SkinMesh<'_>]) -> bool {
+    held.len() == meshes.len()
+        && held.iter().zip(meshes).all(|((n, h), m)| {
+            n == m.name && h.len() == m.skins.len() && h.iter().zip(&m.skins).all(|(a, b)| *a == b.map(f32::to_bits))
+        })
+}
+
+fn write_rows(
+    queue: &wgpu::Queue,
+    models: &mut ModelInstances,
+    index: usize,
+    anim: &ObjectAnim,
+    model: &str,
+    pose: &Pose,
+    held: &mut BTreeMap<usize, Vec<(String, Vec<[u32; 16]>)>>,
+    scratch: &mut d2r_map::generation::object_pose::SkinScratch,
+) -> Result<Vec<String>, String> {
+    let Some(meshes) = anim.skin_meshes(model, pose)? else {
+        held.remove(&index);
+        let r = anim.rows(model, pose)?;
+        let rows: Vec<(&str, &[u8])> = r.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        return models.write_variant_drawn(queue, index, &rows, true).map_err(|x| x.to_string());
+    };
+    let mut drawn = Vec::with_capacity(meshes.len());
+    let mut absent = Vec::new();
+    for m in meshes {
+        let has_standard = models.drawable_meshes(index).iter().any(|x| x.name == m.name);
+        if has_standard {
+            drawn.push(m);
+        } else {
+            absent.push(m.name.to_owned());
+        }
+    }
+    if held.get(&index).is_some_and(|h| same_palettes(h, &drawn)) {
+        return Ok(absent);
+    }
+    if models.pose_on_gpu(index, &drawn) {
+        held.insert(index, palettes(&drawn));
+        return Ok(absent);
+    }
+    held.remove(&index);
+    let posed = crate::map_actor::gpu_pose::pose_rows(&drawn, scratch).map_err(|e| format!("{model} {e}"))?;
+    let rows: Vec<(&str, &[u8])> = drawn.iter().zip(&posed).map(|(m, b)| (m.name, b.as_slice())).collect();
+    let written = models.write_variant_drawn(queue, index, &rows, true).map_err(|x| x.to_string());
+    scratch.recycle(posed);
+    let skipped = written?;
+    held.insert(index, palettes(&drawn));
+    absent.extend(skipped);
+    Ok(absent)
 }
 
 fn say(said: &mut BTreeSet<String>, line: String) -> Option<String> {
@@ -331,7 +391,7 @@ impl Doors {
         retain_insts: bool,
     ) -> (Vec<bool>, Vec<String>) {
         let fast = door_anim_fast_on();
-        let Self { insts, variants, said, failed_models } = self;
+        let Self { insts, variants, held, scratch, said, failed_models } = self;
         let mut lines = vec![];
         let mut flags = vec![false; worlds.len()];
         let highlight = highlight_on() && SCALAR.get().is_some_and(|r| r.is_ok());
@@ -434,11 +494,16 @@ impl Doors {
                     let (j, instance) = keys[&key];
                     let (Some(e), Some(inst)) = (entries[j].as_ref(), insts.get(&instance)) else { continue };
                     let Some(pose) = inst.pose.as_ref() else { continue };
-                    let rows_res = if fast { e.anim.rows_fast(e.model, pose) } else { e.anim.rows(e.model, pose) };
-                    let written = rows_res.and_then(|r| {
-                        let rows: Vec<(&str, &[u8])> = r.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
-                        models.write_variant_drawn(queue, index, &rows, skip_withheld_meshes_on()).map_err(|x| x.to_string())
-                    });
+                    let written = if fast && skip_withheld_meshes_on() {
+                        write_rows(queue, models, index, e.anim, e.model, pose, held, scratch)
+                    } else {
+                        held.remove(&index);
+                        let rows_res = if fast { e.anim.rows_fast(e.model, pose) } else { e.anim.rows(e.model, pose) };
+                        rows_res.and_then(|r| {
+                            let rows: Vec<(&str, &[u8])> = r.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+                            models.write_variant_drawn(queue, index, &rows, skip_withheld_meshes_on()).map_err(|x| x.to_string())
+                        })
+                    };
                     if let Ok(skipped) = &written
                         && !skipped.is_empty()
                     {
@@ -471,6 +536,21 @@ impl Doors {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn variant_keeps_rows_only_for_identical_palettes() {
+        let mesh = |name: &'static str, x: f32| d2r_map::generation::object_pose::SkinMesh {
+            name,
+            verts: &[],
+            weights: &[],
+            skins: vec![[1.; 16], [x; 16]],
+            source: None,
+        };
+        let kept = palettes(&[mesh("a", 0.), mesh("b", 2.)]);
+        assert!(same_palettes(&kept, &[mesh("a", 0.), mesh("b", 2.)]));
+        assert!(!same_palettes(&kept, &[mesh("a", -0.), mesh("b", 2.)]));
+        assert!(!same_palettes(&kept, &[mesh("a", 0.)]));
+    }
 
     /// CPU (installed game): the Neutral pose of the round 1319h host shrines on the installed part models.
     #[test]

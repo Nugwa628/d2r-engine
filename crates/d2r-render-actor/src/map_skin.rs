@@ -224,7 +224,7 @@ pub(crate) fn render_lookup(device: &wgpu::Device, queue: &wgpu::Queue, s: &d2r_
         ShaderPayload::Wgsl { .. } => wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(s.wgsl().map_err(bad)?)),
         _ => return Err(bad("skin lookup compute payload")),
     };
-    let module = crate::shader_checks::module(&device, wgpu::ShaderModuleDescriptor { label: Some("1138 original cs_skin_preintegrate_c-0"), source });
+    let module = crate::shader_checks::game_module(&device, wgpu::ShaderModuleDescriptor { label: Some("1138 original cs_skin_preintegrate_c-0"), source });
     let empty = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("1138 skin lookup unused group"), entries: &[] });
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("1138 skin lookup u4"),
@@ -449,6 +449,7 @@ struct SurfaceState {
     equal: bool,
     depth_write: bool,
     compare: wgpu::CompareFunction,
+    marks_unit: bool,
 }
 
 fn surface_state(pass: SurfacePass) -> SurfaceState {
@@ -466,6 +467,7 @@ fn surface_state(pass: SurfacePass) -> SurfaceState {
         cull_back: match pass { SurfacePass::Ghost(_, material) => !material.double_sided, _ => pass == SurfacePass::MonsterSkin },
         equal,
         depth_write: !equal && !matches!(pass, SurfacePass::Ghost(Ghost::Dither, _)),
+        marks_unit: matches!(pass, SurfacePass::PlayerSkin | SurfacePass::MonsterSkin | SurfacePass::CutoutDepth(_)),
         compare: if equal { wgpu::CompareFunction::Equal } else if matches!(pass, SurfacePass::Ghost(..)) { wgpu::CompareFunction::Greater } else { crate::map_terrain::HOST_DEPTH.compare() },
     }
 }
@@ -533,10 +535,10 @@ fn compile_surface_pipeline(owner: &crate::precise_stage::PreciseOwner, program:
         },
         primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: state.cull_back.then_some(wgpu::Face::Back), ..Default::default() },
         depth_stencil: Some(wgpu::DepthStencilState {
-            format: crate::map_terrain::scene_depth_format(), // depth24
+            format: crate::scene_marks::scene_depth_format(device),
             depth_write_enabled: Some(state.depth_write),
             depth_compare: Some(state.compare),
-            stencil: Default::default(),
+            stencil: if state.marks_unit { crate::scene_marks::marks_units(crate::scene_marks::scene_depth_format(device)) } else { Default::default() },
             bias: Default::default(),
         }),
         multisample: Default::default(),
@@ -980,7 +982,7 @@ impl SkinGpu {
             return Ok(());
         }
         for m in &self.meshes {
-            queue.write(&m.palette, 0, &palette_bytes(skin, &m.bones, &previous)?);
+            crate::map_hair::write_palette(queue, &m.palette, m.bones.len(), &palette_bytes(skin, &m.bones, &previous)?);
         }
         self.previous = Some(skin.to_vec());
         Ok(())

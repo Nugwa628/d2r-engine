@@ -86,16 +86,23 @@ pub fn raw20_world_aabb(vertices: &[u8], world: &[f32; 16]) -> Result<[[f32; 3];
     if vertices.is_empty() || vertices.len() % RAW20_STRIDE != 0 {
         return Err("raw20 caster vertices".into());
     }
-    let mut lo = [f32::INFINITY; 3];
-    let mut hi = [f32::NEG_INFINITY; 3];
+    let row = |r: usize| -> [f32; 4] { std::array::from_fn(|c| world[r * 4 + c]) };
+    let (x, y, z, at) = (row(0), row(1), row(2), row(3));
+    let (mut lo, mut hi) = ([f32::INFINITY; 4], [f32::NEG_INFINITY; 4]);
+    let (mut exponent, mut k) = ([0u8; 2], 1f32);
     for v in vertices.chunks_exact(RAW20_STRIDE) {
-        let p = raw20_position(v);
-        for c in 0..3 {
-            let w = p[0] * world[c] + p[1] * world[4 + c] + p[2] * world[8 + c] + world[12 + c];
-            lo[c] = lo[c].min(w);
-            hi[c] = hi[c].max(w);
+        let v: &[u8; 8] = v[..8].try_into().expect("a raw20 vertex");
+        if [v[6], v[7]] != exponent {
+            exponent = [v[6], v[7]];
+            k = (13. * (i16::from_le_bytes(exponent) as f32 / 32767.).max(-1.)).exp2();
         }
+        let p: [f32; 4] = std::array::from_fn(|i| i32::from(i16::from_le_bytes([v[i * 2], v[i * 2 + 1]])) as f32);
+        let p = p.map(|s| s / 32767.).map(|s| if s < -1. { -1. } else { s }).map(|s| s * k);
+        let w: [f32; 4] = std::array::from_fn(|c| p[0] * x[c] + p[1] * y[c] + p[2] * z[c] + at[c]);
+        lo = std::array::from_fn(|c| if w[c] < lo[c] { w[c] } else { lo[c] });
+        hi = std::array::from_fn(|c| if w[c] > hi[c] { w[c] } else { hi[c] });
     }
+    let (lo, hi): ([f32; 3], [f32; 3]) = ([lo[0], lo[1], lo[2]], [hi[0], hi[1], hi[2]]);
     if !lo.iter().chain(&hi).all(|x| x.is_finite()) {
         return Err("finite caster bounds".into());
     }
@@ -105,6 +112,52 @@ pub fn raw20_world_aabb(vertices: &[u8], world: &[f32; 16]) -> Result<[[f32; 3];
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn one_by_one(vertices: &[u8], world: &[f32; 16]) -> Option<[[f32; 3]; 2]> {
+        let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for v in vertices.chunks_exact(RAW20_STRIDE) {
+            let p = raw20_position(v);
+            for c in 0..3 {
+                let w = p[0] * world[c] + p[1] * world[4 + c] + p[2] * world[8 + c] + world[12 + c];
+                lo[c] = lo[c].min(w);
+                hi[c] = hi[c].max(w);
+            }
+        }
+        lo.iter().chain(&hi).all(|x| x.is_finite()).then_some([lo, hi])
+    }
+
+    #[test]
+    fn four_lane_bounds_match_scalar_bit_for_bit() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..600usize {
+            let count = 1 + round % 41;
+            let mut v = vec![0u8; count * RAW20_STRIDE];
+            v.iter_mut().for_each(|b| *b = next() as u8);
+            let shared = (next() as i16).to_le_bytes();
+            for (i, row) in v.chunks_exact_mut(RAW20_STRIDE).enumerate() {
+                match round % 3 {
+                    0 => row[6..8].copy_from_slice(&shared),
+                    1 => row[6..8].copy_from_slice(&[shared[0].wrapping_add((i / 11) as u8), shared[1]]),
+                    _ => {}
+                }
+                if i % 7 == 0 {
+                    row[0..2].copy_from_slice(&i16::MIN.to_le_bytes());
+                }
+            }
+            let mut world: [f32; 16] = std::array::from_fn(|_| (next() % 20001) as f32 / 1000. - 10.);
+            if round % 50 == 49 {
+                world[13] = f32::NAN;
+            }
+            let bits = |b: Option<[[f32; 3]; 2]>| b.map(|b| b.map(|p| p.map(|x| (x + 0.).to_bits())));
+            assert_eq!(bits(raw20_world_aabb(&v, &world).ok()), bits(one_by_one(&v, &world)), "round {round}, {count} vertices");
+        }
+    }
 
     #[test]
     fn identity_world_bounds_the_decoded_positions() {

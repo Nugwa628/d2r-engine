@@ -144,8 +144,43 @@ fn layout_entry(r: &Reflected, vis: wgpu::ShaderStages) -> wgpu::BindGroupLayout
     wgpu::BindGroupLayoutEntry { binding: r.binding, visibility: vis, ty, count: None }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtraStep {
+    Depth,
+    Equal,
+    Both,
+}
+
+pub fn depth_first(fragment: &naga::Module) -> bool {
+    use naga::{Binding, BuiltIn, Statement as S};
+    fn plain(block: &naga::Block) -> bool {
+        block.iter().all(|s| match s {
+            S::Kill | S::ImageStore { .. } | S::ImageAtomic { .. } | S::Atomic { .. } => false,
+            S::Block(b) => plain(b),
+            S::If { accept, reject, .. } => plain(accept) && plain(reject),
+            S::Switch { cases, .. } => cases.iter().all(|c| plain(&c.body)),
+            S::Loop { body, continuing, .. } => plain(body) && plain(continuing),
+            _ => true,
+        })
+    }
+    let own = |b: &Option<Binding>| matches!(b, Some(Binding::BuiltIn(BuiltIn::FragDepth | BuiltIn::SampleMask)));
+    let [entry] = fragment.entry_points.as_slice() else { return false };
+    let Some(result) = entry.function.result.as_ref().filter(|_| entry.stage == naga::ShaderStage::Fragment) else {
+        return false;
+    };
+    let members = match &fragment.types[result.ty].inner {
+        naga::TypeInner::Struct { members, .. } => members.as_slice(),
+        _ => &[],
+    };
+    !own(&result.binding)
+        && !members.iter().any(|m| own(&m.binding))
+        && plain(&entry.function.body)
+        && fragment.functions.iter().all(|(_, f)| plain(&f.body))
+}
+
 struct BlendPipeline {
     pipeline: wgpu::RenderPipeline,
+    depth_first: Option<[wgpu::RenderPipeline; 2]>,
     layouts: [wgpu::BindGroupLayout; 2],
     vertex_bindings: Vec<Reflected>,
     fragment_bindings: Vec<Reflected>,
@@ -181,14 +216,14 @@ impl BlendPipeline {
         if crate::map_standard::prez_on() {
             crate::shader_checks::invariant_vertex_position(&mut vertex_ir).map_err(bad)?;
         }
-        let vs = crate::shader_checks::module(
+        let vs = crate::shader_checks::game_module(
             device,
             wgpu::ShaderModuleDescriptor {
                 label: Some("1204 StandardBlend VS (vs_models_blend_v)"),
                 source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(vertex_ir)),
             },
         );
-        let ps = crate::shader_checks::module(
+        let ps = crate::shader_checks::game_module(
             device,
             wgpu::ShaderModuleDescriptor {
                 label: Some("1204 StandardBlend PS (ps_models_blend_p)"),
@@ -204,44 +239,63 @@ impl BlendPipeline {
         ];
         let targets = crate::formats::opaque_formats()
             .map(|format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL }));
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("1204 Original StandardBlend world props"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &vs,
-                entry_point: Some(&program.vertex.entry),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: 24,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &attrs,
-                })],
-            },
-            primitive: standard_primitive(false),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: crate::map_terrain::scene_depth_format(),
-                depth_write_enabled: Some(true),
-                depth_compare: Some(crate::map_terrain::HOST_DEPTH.compare()),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &ps,
-                entry_point: Some(&program.fragment.entry),
-                compilation_options: Default::default(),
-                targets: &targets,
-            }),
-            multiview_mask: None,
-            cache: None,
+        let depth_fmt = crate::scene_marks::scene_depth_format(device);
+        let make = |label: &str, step: Option<ExtraStep>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &vs,
+                    entry_point: Some(&program.vertex.entry),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: 24,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &attrs,
+                    })],
+                },
+                primitive: standard_primitive(false),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_fmt,
+                    depth_write_enabled: Some(step != Some(ExtraStep::Equal)),
+                    depth_compare: Some(if step == Some(ExtraStep::Equal) {
+                        wgpu::CompareFunction::Equal
+                    } else {
+                        crate::map_terrain::HOST_DEPTH.compare()
+                    }),
+                    stencil: if step == Some(ExtraStep::Equal) {
+                        crate::scene_marks::keeps_off_units(depth_fmt)
+                    } else {
+                        Default::default()
+                    },
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: (step != Some(ExtraStep::Depth)).then(|| wgpu::FragmentState {
+                    module: &ps,
+                    entry_point: Some(&program.fragment.entry),
+                    compilation_options: Default::default(),
+                    targets: &targets,
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = make("Original StandardBlend world props", None);
+        let depth_first_pipes = depth_first(&program.fragment.module).then(|| {
+            [
+                make("StandardBlend world props, depth", Some(ExtraStep::Depth)),
+                make("StandardBlend world props, colour (depth EQUAL)", Some(ExtraStep::Equal)),
+            ]
         });
         let draw_word = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("1204 StandardBlend draw word"),
+            label: Some("StandardBlend draw word"),
             contents: &[0u8; 16],
             usage: wgpu::BufferUsages::UNIFORM,
         });
         Ok(Self {
             pipeline,
+            depth_first: depth_first_pipes,
             layouts,
             vertex_bindings: program.vertex.bindings.clone(),
             fragment_bindings: program.fragment.bindings.clone(),
@@ -418,6 +472,7 @@ pub struct PreparedStandardBlend {
 
 pub struct WorldStandardBlendPass {
     pipeline: wgpu::RenderPipeline,
+    depth_first: Option<[wgpu::RenderPipeline; 2]>,
     models: Vec<BlendModelGpu>,
     donor_source: Vec<u8>,
     instances: Vec<BlendInstance>,
@@ -660,14 +715,16 @@ impl PreparedStandardBlend {
             });
         }
         println!(
-            "906 world original {TECHNIQUE}: {} instances, {} models, {sections} source sections, {} textures",
+            "906 world original {TECHNIQUE}: {} instances, {} models, {sections} source sections, {} textures, depth first {}",
             instances.len(),
             models.len(),
-            views.len()
+            views.len(),
+            pipeline.depth_first.is_some()
         );
         let root16_done = vec![false; models.len()];
         Ok(WorldStandardBlendPass {
             pipeline: pipeline.pipeline,
+            depth_first: pipeline.depth_first,
             models,
             donor_source,
             instances,
@@ -746,9 +803,59 @@ impl WorldStandardBlendPass {
         Ok(())
     }
 
+    pub fn depth_first(&self) -> bool {
+        self.depth_first.is_some()
+    }
+
     pub fn record(&self, pass: &mut wgpu::RenderPass<'_>) {
+        self.record_step(pass, ExtraStep::Both);
+    }
+
+    pub fn record_step(&self, pass: &mut wgpu::RenderPass<'_>, step: ExtraStep) {
+        let pipeline = match (step, &self.depth_first) {
+            (ExtraStep::Depth, Some([depth, _])) => depth,
+            (ExtraStep::Equal, Some([_, equal])) => equal,
+            _ => &self.pipeline,
+        };
         for &(model, root0_offset, bank_offset) in &self.active {
-            self.models[model].record_split(pass, &self.pipeline, root0_offset, bank_offset);
+            self.models[model].record_split(pass, pipeline, root0_offset, bank_offset);
+        }
+    }
+}
+
+#[cfg(test)]
+mod depth_first_tests {
+    use super::*;
+
+    fn fits(text: &str) -> bool {
+        depth_first(&naga::front::wgsl::parse_str(text).unwrap())
+    }
+
+    #[test]
+    fn only_plain_pixel_program_draws_depth_first() {
+        assert!(fits("struct O { @location(0) a: vec4f, @location(1) b: vec4f }
+            @fragment fn main(@location(0) c: vec4f) -> O { var s = c; for (var i = 0; i < 4; i++) { if (s.x > 1.0) { break; } s += c; } return O(s, c); }"));
+        assert!(!fits("@fragment fn main(@location(0) c: vec4f) -> @location(0) vec4f { for (var i = 0; i < 4; i++) { if (c.x > 1.0) { discard; } } return c; }"));
+        assert!(!fits("fn cut(a: f32) { if (a < 0.5) { discard; } } @fragment fn main(@location(0) c: vec4f) -> @location(0) vec4f { cut(c.a); return c; }"));
+        assert!(!fits("struct O { @location(0) a: vec4f, @builtin(frag_depth) z: f32 } @fragment fn main(@location(0) c: vec4f) -> O { return O(c, c.x); }"));
+        assert!(!fits("@vertex fn main(@location(0) c: vec4f) -> @builtin(position) vec4f { return c; }"));
+    }
+
+    #[test]
+    fn depth_first_ends_with_same_pixel() {
+        for scene in 0..3u32 {
+            for order in 0..3u32.pow(4) {
+                let draws: Vec<u32> = (0..4).map(|i| order / 3u32.pow(i) % 3).collect();
+                let (mut z, mut colour) = (scene, None);
+                for (i, &d) in draws.iter().enumerate() {
+                    if d >= z {
+                        (z, colour) = (d, Some(i));
+                    }
+                }
+                let first = draws.iter().fold(scene, |z, &d| z.max(d));
+                let equal = draws.iter().enumerate().filter(|(_, d)| **d == first).map(|(i, _)| i).next_back();
+                assert_eq!((z, colour), (first, equal));
+            }
         }
     }
 }

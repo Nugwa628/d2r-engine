@@ -625,6 +625,7 @@ impl PlacementInputs {
 pub struct PlacementPlan { pub dispatch: [u32; 3], pub capacity: u32, pub record_bytes: u64 }
 
 impl PlacementPlan {
+    fn last_thread(&self) -> [u32; 2] { [0, 1].map(|i| (self.dispatch[i] * 8).saturating_sub(1)) }
     pub fn new(i: &PlacementInputs) -> Result<Self> {
         let [w, h] = i.extent;
         if w == 0 || h == 0 || w % 8 != 0 || h % 8 != 0 { return Err("original 8x8 thread-group domain".into()); }
@@ -708,7 +709,7 @@ pub fn required_limits(plan: &PlacementPlan, base: wgpu::Limits) -> wgpu::Limits
 
 /// Shared immutable pipeline (one per device; all windows reuse it).
 /// grass B1: a height-mode pipeline binds t41 = the resident D16 height target (`height`).
-pub struct PlacementPipeline { pipeline: wgpu::ComputePipeline, layouts: [wgpu::BindGroupLayout; 3], samplers: Vec<(u32, wgpu::Sampler)>, args_reset: wgpu::Buffer, height: Option<wgpu::TextureView>, canonical_order: Option<CanonicalOrderPipeline> }
+pub struct PlacementPipeline { pipeline: wgpu::ComputePipeline, layouts: [wgpu::BindGroupLayout; 3], samplers: Vec<(u32, wgpu::Sampler)>, args_reset: wgpu::Buffer, height: Option<wgpu::TextureView>, canonical_order: Option<CanonicalOrderPipeline>, shifts: bool }
 
 /// grass B1: the s3 register's sampler binding (67 = 64 + 3).
 const S3_BINDING: u32 = 67;
@@ -739,13 +740,17 @@ impl PlacementPipeline {
     }
     fn build(device: &wgpu::Device, shader: &PlacementShader, height: Option<(&wgpu::SamplerDescriptor<'_>, wgpu::TextureView)>) -> Self {
         use wgpu::*;
-        let module = crate::shader_checks::module(&device, ShaderModuleDescriptor { label: Some("grass original CS 84ec08d1"), source: ShaderSource::Wgsl(shader.wgsl.as_ref().into()) });
+        let label = "grass original CS 84ec08d1";
+        let shifting = crate::record_shift::placement_wgsl(device, label, &shader.wgsl, &crate::record_shift::GRASS, true);
+        let shifts = shifting.is_some();
+        let module = shifting.unwrap_or_else(|| crate::shader_checks::game_module(&device, ShaderModuleDescriptor { label: Some(label), source: ShaderSource::Wgsl(shader.wgsl.as_ref().into()) }));
         let vis = ShaderStages::COMPUTE;
         let cb = CB_REGISTERS.iter().zip(CB_BYTES).map(|(r, n)| BindGroupLayoutEntry { binding: *r, visibility: vis, ty: BindingType::Buffer { ty: BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: std::num::NonZeroU64::new(n.into()) }, count: None }).collect::<Vec<_>>();
         let hm = height.is_some();
         let mut g1: Vec<_> = SAMPLER_BINDINGS.iter().map(|(b, _)| BindGroupLayoutEntry { binding: *b, visibility: vis, ty: BindingType::Sampler(if hm && *b == S3_BINDING { SamplerBindingType::NonFiltering } else { SamplerBindingType::Filtering }), count: None }).collect();
         g1.extend(INPUT_SLOTS.iter().map(|s| BindGroupLayoutEntry { binding: *s, visibility: vis, ty: BindingType::Texture { sample_type: TextureSampleType::Float { filterable: !(hm && *s == 41) }, view_dimension: if *s == 10 { TextureViewDimension::D2Array } else { TextureViewDimension::D2 }, multisampled: false }, count: None }));
-        let g2: Vec<_> = (0..2).map(|b| BindGroupLayoutEntry { binding: b, visibility: vis, ty: BindingType::Buffer { ty: BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None }).collect();
+        let mut g2: Vec<_> = (0..2).map(|b| BindGroupLayoutEntry { binding: b, visibility: vis, ty: BindingType::Buffer { ty: BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None }).collect();
+        if shifts { g2.push(shift_layout()); }
         let layouts = [&cb, &g1, &g2].map(|e| device.create_bind_group_layout(&BindGroupLayoutDescriptor { label: Some("grass placement"), entries: e }));
         let pl = device.create_pipeline_layout(&PipelineLayoutDescriptor { label: Some("grass placement"), bind_group_layouts: &[Some(&layouts[0]), Some(&layouts[1]), Some(&layouts[2])], immediate_size: 0 });
         let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor { label: Some("grass original CS"), layout: Some(&pl), module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
@@ -757,8 +762,30 @@ impl PlacementPipeline {
         args_reset.slice(..).get_mapped_range_mut().expect("buffer mapped at creation").copy_from_slice(bytemuck::cast_slice(&ARGS_RESET));
         args_reset.unmap();
         let canonical_order = deterministic_order().then(|| CanonicalOrderPipeline::new(device));
-        Self { pipeline, layouts, samplers, args_reset, height: height.map(|(_, v)| v), canonical_order }
+        Self { pipeline, layouts, samplers, args_reset, height: height.map(|(_, v)| v), canonical_order, shifts }
     }
+}
+
+pub(crate) fn shift_layout() -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding: crate::record_shift::PARAMS_BINDING,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: std::num::NonZeroU64::new(crate::record_shift::PARAMS_BYTES),
+        },
+        count: None,
+    }
+}
+
+pub(crate) fn shift_buffer(device: &wgpu::Device, last: [u32; 2]) -> wgpu::Buffer {
+    use wgpu::util::DeviceExt;
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("placement record shift"),
+        contents: &crate::record_shift::params([0.; 2], last),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    })
 }
 
 /// 900: a texture upload staged in a buffer mapped at creation (no queue
@@ -1436,7 +1463,7 @@ fn records_desc(plan: &PlacementPlan) -> wgpu::BufferDescriptor<'static> {
 /// Per-window placement resources: uploaded inputs, records, counter and indirect args.
 /// The input bind group (t10/t35/t36/t41 + samplers) is made at creation, or at
 /// [`WindowPlacement::bind_ring`] when t35/t36 are the window's resident ring textures.
-pub struct WindowPlacement { pub plan: PlacementPlan, pub records: wgpu::Buffer, pub counter: wgpu::Buffer, pub args: wgpu::Buffer, cbs: Vec<wgpu::Buffer>, groups: [wgpu::BindGroup; 2], inputs_group: std::sync::OnceLock<wgpu::BindGroup>, uploaded: Vec<(u32, wgpu::TextureView)>, ring_views: std::sync::OnceLock<Vec<(u32, wgpu::TextureView)>>, ring: Vec<(u32, u32, u32)>, _textures: Vec<wgpu::Texture>, pending: std::sync::Mutex<Vec<PendingTextureCopy>>, pool: Option<Arc<GrassPool>>, records_shared: bool, /** The bytes each CB holds (its creation contents, then the last write). */ last: std::sync::Mutex<Vec<Vec<u8>>>, canonical_order: Option<WindowCanonicalOrder> }
+pub struct WindowPlacement { pub plan: PlacementPlan, pub records: wgpu::Buffer, pub counter: wgpu::Buffer, pub args: wgpu::Buffer, cbs: Vec<wgpu::Buffer>, groups: [wgpu::BindGroup; 2], inputs_group: std::sync::OnceLock<wgpu::BindGroup>, uploaded: Vec<(u32, wgpu::TextureView)>, ring_views: std::sync::OnceLock<Vec<(u32, wgpu::TextureView)>>, ring: Vec<(u32, u32, u32)>, _textures: Vec<wgpu::Texture>, pending: std::sync::Mutex<Vec<PendingTextureCopy>>, pool: Option<Arc<GrassPool>>, records_shared: bool, /** The bytes each CB holds (its creation contents, then the last write). */ last: std::sync::Mutex<Vec<Vec<u8>>>, canonical_order: Option<WindowCanonicalOrder>, shift: Option<wgpu::Buffer> }
 impl Drop for WindowPlacement {
     /// 900: inputs and records go back to the pool.
     fn drop(&mut self) {
@@ -1509,10 +1536,12 @@ impl WindowPlacement {
         let counter = device.create_buffer(&BufferDescriptor { label: Some("grass counter u1"), size: COUNTER_WORDS * 4, usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST, mapped_at_creation: false });
         let args = device.create_buffer(&BufferDescriptor { label: Some("grass indirect args"), size: 16, usage: BufferUsages::INDIRECT | BufferUsages::COPY_DST | BufferUsages::COPY_SRC, mapped_at_creation: false });
         let g0: Vec<_> = CB_REGISTERS.iter().zip(&cbs).map(|(r, b)| BindGroupEntry { binding: *r, resource: b.as_entire_binding() }).collect();
-        let g2 = [BindGroupEntry { binding: 0, resource: records.as_entire_binding() }, BindGroupEntry { binding: 1, resource: counter.as_entire_binding() }];
+        let shift = pipe.shifts.then(|| shift_buffer(device, plan.last_thread()));
+        let mut g2 = vec![BindGroupEntry { binding: 0, resource: records.as_entire_binding() }, BindGroupEntry { binding: 1, resource: counter.as_entire_binding() }];
+        g2.extend(shift.iter().map(|b| BindGroupEntry { binding: crate::record_shift::PARAMS_BINDING, resource: b.as_entire_binding() }));
         let groups = [device.create_bind_group(&BindGroupDescriptor { label: Some("grass CBs"), layout: &pipe.layouts[0], entries: &g0 }), device.create_bind_group(&BindGroupDescriptor { label: Some("grass UAVs"), layout: &pipe.layouts[2], entries: &g2 })];
         let canonical_order = pipe.canonical_order.as_ref().map(|co| WindowCanonicalOrder::new(device, co, &plan, &records, &counter));
-        let w = Self { plan, records, counter, args, cbs, groups, inputs_group: std::sync::OnceLock::new(), uploaded: views, ring_views: std::sync::OnceLock::new(), ring, _textures: textures, pending: std::sync::Mutex::new(pending), pool: pool.cloned(), records_shared, last: std::sync::Mutex::new(constants.to_vec()), canonical_order };
+        let w = Self { plan, records, counter, args, cbs, groups, inputs_group: std::sync::OnceLock::new(), uploaded: views, ring_views: std::sync::OnceLock::new(), ring, _textures: textures, pending: std::sync::Mutex::new(pending), pool: pool.cloned(), records_shared, last: std::sync::Mutex::new(constants.to_vec()), canonical_order, shift };
         if w.ring.is_empty() {
             let g = w.make_inputs_group(device, pipe, &[]);
             let _ = w.inputs_group.set(g);
@@ -1559,6 +1588,11 @@ impl WindowPlacement {
     pub fn input_view(&self, pipe: &PlacementPipeline, slot: u32) -> Option<wgpu::TextureView> {
         if slot == 41 { if let Some(v) = &pipe.height { return Some(v.clone()); } }
         self.uploaded.iter().chain(self.ring_views.get().into_iter().flatten()).find(|(s, _)| *s == slot).map(|(_, v)| v.clone())
+    }
+    pub fn shift_positions(&self, queue: &wgpu::Queue, d: [f32; 2]) -> bool {
+        let Some(b) = &self.shift else { return false };
+        crate::frame_upload::write(queue, b, 0, &crate::record_shift::params(d, self.plan.last_thread()));
+        true
     }
     /// Updates the four CBs (e.g. after reference setters). Same extents only.
     pub fn write_constants(&self, queue: &wgpu::Queue, constants: &[Vec<u8>; 4]) -> Result<()> {

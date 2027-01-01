@@ -283,7 +283,7 @@ fn staged_body(
     let mut pose = k.set.pose(clip, seconds).ok()?;
 
     for (i, mesh) in pose.meshes.iter_mut().enumerate() {
-        mesh.groups.retain(|g| !skip.contains(&(i, g.first_index)));
+        std::sync::Arc::make_mut(&mut mesh.groups).retain(|g| !skip.contains(&(i, g.first_index)));
     }
     let standard = surface(&pose.meshes, &world, vp, extent, ndc)?;
     let mut attachments = Vec::with_capacity(cow.pick_items.len());
@@ -398,7 +398,7 @@ fn surface(
     let mut pixels = Bounds::<2>::new();
     let mut triangles = 0usize;
     for mesh in meshes {
-        for group in &mesh.groups {
+        for group in mesh.groups.iter() {
             let first = group.first_index as usize;
             let count = group.index_count as usize;
             if count % 3 != 0 || mesh.raw20.len() % 20 != 0 {

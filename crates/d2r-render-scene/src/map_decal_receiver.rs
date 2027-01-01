@@ -228,7 +228,7 @@ impl TerrainDecalPipeline {
     ) -> Result<Self> {
         let vertex = &terrain.vertex;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let fragment = crate::shader_checks::module(device, wgpu::ShaderModuleDescriptor { label: Some("1160 original Terrain PS, t39 + t30..t32 physical"), source: wgpu::ShaderSource::Wgsl(probe(&program.pixel_wgsl).into()) });
+        let fragment = crate::shader_checks::game_module(device, wgpu::ShaderModuleDescriptor { label: Some("1160 original Terrain PS, t39 + t30..t32 physical"), source: wgpu::ShaderSource::Wgsl(probe(&program.pixel_wgsl).into()) });
         let mut entries = crate::map_shadows::terrain_layout_entries();
         entries.push(group3_entries().into_iter().filter(|e| shadow.is_some() || e.binding >= 3).collect());
         let layouts: Vec<wgpu::BindGroupLayout> = entries.iter().map(|e| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("878 Terrain exact group"), entries: e })).collect();

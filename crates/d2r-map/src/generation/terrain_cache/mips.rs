@@ -12,14 +12,71 @@
 //! UNRESOLVED: BC1/BC3 mask textures (none observed) would need BCnEncoder rounding
 //! parity; they are rejected instead of decoded with a possibly different decoder.
 use super::{Result, tcerr};
+use std::borrow::Cow;
 use std::sync::Arc;
 
-/// One decoded RGBA8 level.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Level {
     pub width: u32,
     pub height: u32,
-    pub rgba: Arc<[u8]>,
+    texels: Texels,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Texels {
+    Rgba(Arc<[u8]>),
+    Red(Arc<[u8]>),
+}
+
+impl Level {
+    pub fn of_rgba(width: u32, height: u32, rgba: Arc<[u8]>) -> Self {
+        Self { width, height, texels: Texels::Rgba(rgba) }
+    }
+    pub fn of_red(width: u32, height: u32, red: Arc<[u8]>) -> Self {
+        Self { width, height, texels: Texels::Red(red) }
+    }
+    pub fn rgba(&self) -> Cow<'_, [u8]> {
+        match &self.texels {
+            Texels::Rgba(rgba) => Cow::Borrowed(rgba),
+            Texels::Red(red) => Cow::Owned(rgba_of_red(red)),
+        }
+    }
+    pub fn rgba_len(&self) -> usize {
+        match &self.texels {
+            Texels::Rgba(rgba) => rgba.len(),
+            Texels::Red(red) => red.len() * 4,
+        }
+    }
+    pub fn red(&self) -> Option<Cow<'_, [u8]>> {
+        match &self.texels {
+            Texels::Rgba(rgba) => red_only(rgba).map(Cow::Owned),
+            Texels::Red(red) => Some(Cow::Borrowed(red)),
+        }
+    }
+    pub fn held_bytes(&self) -> usize {
+        match &self.texels {
+            Texels::Rgba(t) | Texels::Red(t) => t.len(),
+        }
+    }
+}
+
+fn rgba_of_red(red: &[u8]) -> Vec<u8> {
+    red.iter().flat_map(|&r| [r, 0, 0, 255]).collect()
+}
+
+/// Extract red channel when every RGBA8 texel is `(r, 0, 0, 255)` so R8Unorm samples identically.
+pub fn red_only(rgba: &[u8]) -> Option<Vec<u8>> {
+    if rgba.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(rgba.len() / 4);
+    for px in rgba.chunks_exact(4) {
+        if px[1] != 0 || px[2] != 0 || px[3] != 255 {
+            return None;
+        }
+        out.push(px[0]);
+    }
+    Some(out)
 }
 
 /// Decoded levels, largest first (D2MIPS01 order).
@@ -43,27 +100,28 @@ pub fn decode_texture(bytes: &[u8]) -> Result<Chain> {
         if mip.width > 4096 || mip.height > 4096 {
             return Err(tcerr("mask mip exceeds 4096"));
         }
-        let rgba: Vec<u8> = match t.format {
-            d2r_assets::texture::Format::Rgba8 => mip.bytes.to_vec(),
-            d2r_assets::texture::Format::Bc4 => bc4_rgba(&mip.bytes, mip.width, mip.height)?,
+        out.push(match t.format {
+            d2r_assets::texture::Format::Rgba8 => Level::of_rgba(mip.width, mip.height, Arc::from(&mip.bytes[..])),
+            d2r_assets::texture::Format::Bc4 => Level::of_red(mip.width, mip.height, bc4_red(&mip.bytes, mip.width, mip.height)?.into()),
             f => return Err(tcerr(format!("UNRESOLVED: mask format {f:?} decode parity with Importer unverified"))),
-        };
-        out.push(Level { width: mip.width, height: mip.height, rgba: rgba.into() });
+        });
     }
     Ok(out)
 }
 
 /// BC4 UNORM -> RGBA8 `(r, 0, 0, 255)`, BCnEncoder.NET 2.3.0 palette rounding.
 pub fn bc4_rgba(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    bc4_red(data, width, height).map(|red| rgba_of_red(&red))
+}
+
+/// BC4 UNORM -> red channel (1 byte per texel).
+pub fn bc4_red(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     let (bw, bh) = (width.div_ceil(4) as usize, height.div_ceil(4) as usize);
     if data.len() != bw * bh * 8 {
         return Err(tcerr("BC4 payload length"));
     }
     let (w, h) = (width as usize, height as usize);
-    let mut out = vec![0u8; w * h * 4];
-    for px in out.chunks_exact_mut(4) {
-        px[3] = 255;
-    }
+    let mut out = vec![0u8; w * h];
     for by in 0..bh {
         for bx in 0..bw {
             let at = (by * bw + bx) * 8;
@@ -85,7 +143,7 @@ pub fn bc4_rgba(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
             for k in 0..16 {
                 let (x, y) = (bx * 4 + k % 4, by * 4 + k / 4);
                 if x < w && y < h {
-                    out[(y * w + x) * 4] = p[(idx & 7) as usize] as u8;
+                    out[y * w + x] = p[(idx & 7) as usize] as u8;
                 }
                 idx >>= 3;
             }
@@ -111,7 +169,7 @@ pub fn read_d2mips(bytes: &[u8]) -> Result<Chain> {
         if n as u64 != w as u64 * h as u64 * 4 || at + n > bytes.len() {
             return Err(tcerr("D2MIPS01 level size"));
         }
-        out.push(Level { width: w, height: h, rgba: Arc::from(&bytes[at..at + n]) });
+        out.push(Level::of_rgba(w, h, Arc::from(&bytes[at..at + n])));
         at += n;
     }
     if at != bytes.len() {

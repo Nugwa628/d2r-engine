@@ -339,12 +339,15 @@ fn region_pipeline<'a, T>(base: &'a T, variants: Option<&'a [T; 2]>, face: Optio
     }
 }
 
+pub const DEPTH_PASS: usize = 0;
+
 pub struct FoliagePipeline {
     pub pipeline: wgpu::RenderPipeline,
     /// The same pipeline with cull BACK, built only for Clutter
     /// draws whose ClutterMaterial has `IsDoubleSided` 0 ([`Self::new_kind_cull`]).
     pub pipeline_back: Option<wgpu::RenderPipeline>,
     region: Option<[wgpu::RenderPipeline; 2]>,
+    pub(crate) weighted_ghost: Option<crate::foliage_ghost::FacesPipes>,
     layouts: Vec<wgpu::BindGroupLayout>,
     vertex: CallerContract,
     pixel: CallerContract,
@@ -357,6 +360,7 @@ pub struct FoliagePipeline {
     /// The extra original passes of this mesh kind (depth prepass, opaque colour;
     /// `map_foliage_opaque`), attached once before the first window binds.
     extra: std::sync::OnceLock<Vec<ExtraPass>>,
+    dither: std::sync::OnceLock<ExtraPass>,
     /// light1124 (foliage shadow casters): the original caster pass of this mesh kind
     /// (`map_foliage_shadow`), attached once before the first window binds.
     casters: std::sync::OnceLock<FoliageCasters>,
@@ -389,6 +393,7 @@ pub fn bundles_on() -> bool {
 /// resources as the OIT groups (same uploaded buffers, textures, roots; nothing is uploaded twice).
 pub struct ExtraPass {
     pub(crate) region: Option<[wgpu::RenderPipeline; 2]>,
+    pub(crate) layer: Option<crate::foliage_ghost::FacesPipes>,
     pub pipeline: wgpu::RenderPipeline,
     pub layouts: Vec<wgpu::BindGroupLayout>,
     pub vertex: CallerContract,
@@ -448,7 +453,8 @@ impl FoliagePipeline {
         back: Option<wgpu::Face>,
     ) -> Result<Self> {
         // 878d: the streamed-map hosts (traversal, foliage-scene) draw reversed-Z as the original.
-        let mut state = if foliage20 { f::pipeline_state20() } else { f::pipeline_state() }.reversed_depth();
+        let depth = crate::scene_marks::scene_depth_format(device);
+        let mut state = if foliage20 { f::pipeline_state20_with(depth) } else { f::pipeline_state_with(depth) }.reversed_depth();
         // The original 0x1000000 registration tests EQUAL against the key-4 prepass
         // depth when the prepass of this mesh kind is drawn (D2R_FOLIAGE_OPAQUE=0: host GreaterEqual).
         if let Some(c) = crate::map_foliage_opaque::oit_compare(foliage20).filter(|_| equal) {
@@ -517,16 +523,62 @@ impl FoliagePipeline {
         });
         let pipeline = make(state.primitive);
         let pipeline_back = back.map(|face| make(wgpu::PrimitiveState { cull_mode: Some(face), ..state.primitive }));
-        let region = if region { region_variants(state.primitive, make) } else { None };
-        Ok(Self { pipeline, pipeline_back, region, layouts: layout.bind_group_layouts, vertex: vertex.clone(), pixel: pixel.clone(), draw: modules.draw, stride, other: Default::default(), extra: Default::default(), casters: Default::default() })
+        let region_pipes = if region { region_variants(state.primitive, make) } else { None };
+        let weighted_ghost = region.then(|| {
+            let mut ghost_depth = state.depth.clone();
+            ghost_depth.format = wgpu::TextureFormat::Depth32Float;
+            ghost_depth.depth_compare = Some(wgpu::CompareFunction::Equal);
+            ghost_depth.depth_write_enabled = Some(false);
+            [Some(wgpu::Face::Back), None, Some(wgpu::Face::Front)].map(|cull_mode| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("foliage ghost weighted"),
+                    layout: Some(&layout.pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &modules.vertex,
+                        entry_point: Some(&modules.vertex_entry),
+                        compilation_options: Default::default(),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: stride,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &attributes,
+                        })],
+                    },
+                    primitive: wgpu::PrimitiveState { cull_mode, ..state.primitive },
+                    depth_stencil: Some(ghost_depth.clone()),
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &modules.fragment,
+                        entry_point: Some(&modules.fragment_entry),
+                        compilation_options: Default::default(),
+                        targets: &targets,
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            })
+        });
+        Ok(Self { pipeline, pipeline_back, region: region_pipes, weighted_ghost, layouts: layout.bind_group_layouts, vertex: vertex.clone(), pixel: pixel.clone(), draw: modules.draw, stride, other: Default::default(), extra: Default::default(), dither: Default::default(), casters: Default::default() })
     }
     /// Attaches the extra passes of this mesh kind, once, before any window binds.
     pub fn attach_extra(&self, passes: Vec<ExtraPass>) -> Result<()> {
-        self.extra.set(passes).map_err(|_| "bush: extra foliage passes already attached".into())
+        self.attach_extra_with_dither(passes, None)
+    }
+    pub fn attach_extra_with_dither(&self, passes: Vec<ExtraPass>, dither: Option<ExtraPass>) -> Result<()> {
+        self.extra.set(passes).map_err(|_| "bush: extra foliage passes already attached".to_string())?;
+        if let Some(d) = dither {
+            let _ = self.dither.set(d);
+        }
+        Ok(())
     }
     /// The attached extra passes of this mesh kind (empty when none).
     pub fn extra(&self) -> &[ExtraPass] {
         self.extra.get().map(Vec::as_slice).unwrap_or(&[])
+    }
+    pub fn dither(&self) -> Option<&ExtraPass> {
+        self.dither.get()
+    }
+    pub fn draws_solid(&self) -> bool {
+        self.extra().len() >= 2
     }
     /// light1124: attaches this kind's foliage caster pass, once, before any window binds.
     pub fn attach_casters(&self, casters: FoliageCasters) -> Result<()> {
@@ -581,21 +633,22 @@ impl FoliagePipeline {
     }
 }
 
-struct DrawGpu {
-    face: Option<wgpu::Face>,
+pub(crate) struct DrawGpu {
+    pub(crate) face: Option<wgpu::Face>,
     /// foliage20 1124: drawn with the raw20 pipeline.
-    foliage20: bool,
-    vertices: crate::map_streaming_gpu::BufferRange,
-    indices: crate::map_streaming_gpu::BufferRange,
-    index_count: u32,
-    groups: Vec<GroupOff>,
+    pub(crate) foliage20: bool,
+    pub(crate) vertices: crate::map_streaming_gpu::BufferRange,
+    pub(crate) indices: crate::map_streaming_gpu::BufferRange,
+    pub(crate) index_count: u32,
+    pub(crate) groups: Vec<GroupOff>,
     /// Groups of each extra pass of the draw's kind (empty when it shares the OIT groups).
-    extra: Vec<Vec<GroupOff>>,
+    pub(crate) extra: Vec<Vec<GroupOff>>,
+    pub(crate) dither: Option<Vec<GroupOff>>,
     /// light1124: caster groups per view ring slot (None: the kind has no caster pass).
     casters: Option<Vec<Vec<GroupOff>>>,
 }
 /// perfb dynoff: a draw's group and its dynamic offsets (binding order; empty for a static layout).
-type GroupOff = (wgpu::BindGroup, Vec<u32>);
+pub(crate) type GroupOff = (wgpu::BindGroup, Vec<u32>);
 /// One streamed window's Foliage23 draws, bound to actual uploaded resources.
 /// Placement of the 7 setter roots of every draw in the window's frame-roots
 /// buffer. `PerDraw` is the 880 `FrameBanks` layout (draw-major, `SETTER_ROOTS`
@@ -617,7 +670,7 @@ impl RootLayout {
         }
     }
     /// Byte offset of setter root `i` (index into `SETTER_ROOTS`) of draw `n`.
-    fn offset(&self, draws: usize, n: usize, i: usize) -> u64 {
+    pub(crate) fn offset(&self, draws: usize, n: usize, i: usize) -> u64 {
         match self {
             Self::PerDraw => ((n * SETTER_ROOTS.len() + i) as u64) * ROOT_BYTES,
             Self::Grouped { .. } if SETTER_ROOTS[i] == 0 => n as u64 * ROOT_BYTES,
@@ -629,6 +682,7 @@ impl RootLayout {
 /// Neighbouring draws of a window, pre-recorded per camera pass (`map_foliage_cells`).
 struct Cell {
     bounds: cells::SwayBox,
+    members: Vec<usize>,
     draws: usize,
     oit: wgpu::RenderBundle,
     /// Extra pass `i` (bush key 4 / key 1): (bundle, draws); None: no draw of the cell has it. Empty with
@@ -640,9 +694,9 @@ pub struct FoliageWindowGpu {
     /// bank_template P3: the payload-free check of the window (the candidate, its draw byte
     /// views and textures are dropped after bind; the bytes live only on the GPU).
     token: PreparedToken,
-    draws: Vec<DrawGpu>,
-    frame_roots: wgpu::Buffer,
-    layout: RootLayout,
+    pub(crate) draws: Vec<DrawGpu>,
+    pub(crate) frame_roots: wgpu::Buffer,
+    pub(crate) layout: RootLayout,
     _grid: [wgpu::Buffer; 3],
     _draw_words: [Option<wgpu::Buffer>; 2],
     /// Draw words of the extra passes.
@@ -662,10 +716,15 @@ pub struct FoliageWindowGpu {
     cell_draws: Vec<(cells::SwayBox, Vec<usize>)>,
     /// 900: the window's draws pre-recorded once (see [`Self::build_bundles`]).
     cells: Vec<Cell>,
+    near_cells: Vec<usize>,
+    draw_centers: Vec<[f32; 3]>,
+    draw_boxes: Vec<Option<[[f32; 3]; 2]>>,
     /// The view and wind of the last [`Self::write_grouped_frame`] (None: every cell is drawn).
     view: Option<cells::FrameView>,
-    /// The admitted caster draws pre-recorded once per view ring slot, after the gate.
-    caster_bundles: Option<([wgpu::RenderBundle; CASTER_SLOTS], usize)>,
+    /// Per-cell admitted caster draws pre-recorded once per view ring slot, after the gate.
+    caster_bundles: Option<Vec<(Option<[[f32; 3]; 2]>, usize, [wgpu::RenderBundle; CASTER_SLOTS])>>,
+    hidden: std::collections::BTreeSet<usize>,
+    pub(crate) ghost: Option<crate::foliage_ghost::GhostWindow>,
     /// 900c: the upload lease of the bound buffer ranges and textures (arena ranges
     /// are reused once the window's uploads are released), as the other domains hold it.
     /// parts B1.0: the bind input's lease only (bank_template P3: the candidate and its CPU
@@ -776,6 +835,16 @@ impl FoliageWindowGpu {
         input: Arc<FoliageBindInput>, grid: &HostGridBytes, layout: RootLayout,
         lights: Option<&[wgpu::Buffer; 3]>, unit_light: bool, caster_view: Option<&wgpu::Buffer>,
     ) -> Result<Self> {
+        Self::bind_input_with_fades(device, pipeline, zero, samplers, input, grid, layout, lights, unit_light, caster_view, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bind_input_with_fades(
+        device: &wgpu::Device, pipeline: &FoliagePipeline, zero: &ZeroResources, samplers: &HostSamplers,
+        input: Arc<FoliageBindInput>, grid: &HostGridBytes, layout: RootLayout,
+        lights: Option<&[wgpu::Buffer; 3]>, unit_light: bool, caster_view: Option<&wgpu::Buffer>,
+        fades: Option<&[bool]>,
+    ) -> Result<Self> {
         use wgpu::util::DeviceExt;
         let caster_slots = match caster_view {
             Some(view) if view.size() >= ROOT_BYTES && view.size() % ROOT_BYTES == 0 => (view.size() / ROOT_BYTES) as usize,
@@ -811,16 +880,21 @@ impl FoliageWindowGpu {
         // PS CB2 (root 16) is a constant root bound from the original bank; the unit-light
         // flag (CB2[20].x bit 1, original lightMask 19) needs a patched copy per draw.
         const FLAG_ROOT: u64 = 16;
-        let unit_roots = if unit_light {
+        let has_fades = fades.is_some_and(|f| f.len() == candidate.draws().len() && f.iter().any(|&v| v));
+        let (unit_roots, unit_bytes) = if unit_light || has_fades {
             let mut bytes = vec![0u8; candidate.draws().len() * ROOT_BYTES as usize];
             for (d, dst) in candidate.draws().iter().zip(bytes.chunks_mut(ROOT_BYTES as usize)) {
                 d.bank.read_exact_at(FLAG_ROOT * ROOT_BYTES, dst).map_err(err)?;
-                let flags = u32::from_le_bytes(dst[320..324].try_into().unwrap()) | 2;
-                dst[320..324].copy_from_slice(&flags.to_le_bytes());
+                if unit_light {
+                    let flags = u32::from_le_bytes(dst[320..324].try_into().unwrap()) | 2;
+                    dst[320..324].copy_from_slice(&flags.to_le_bytes());
+                }
             }
-            Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("foliage_c unit-light CB2 roots"), contents: &bytes, usage: wgpu::BufferUsages::UNIFORM }))
+            let usage = wgpu::BufferUsages::UNIFORM | if has_fades { wgpu::BufferUsages::COPY_DST } else { wgpu::BufferUsages::empty() };
+            let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("foliage_c unit-light CB2 roots"), contents: &bytes, usage });
+            (Some(buf), if has_fades { bytes } else { vec![] })
         } else {
-            None
+            (None, vec![])
         };
         // foliage20 1124: every draw's pipeline exists before anything is created.
         for d in candidate.draws() {
@@ -867,19 +941,35 @@ impl FoliageWindowGpu {
             }),
             _ => None,
         });
+        let dither_words: [Option<wgpu::Buffer>; 2] = [false, true].map(|k| match pipeline.for_draw(k) {
+            Ok(p) if kinds[usize::from(k)] => p.dither().and_then(|x| {
+                x.draw.map(|(_, _, bytes, first_instance)| {
+                    let mut words = vec![0u8; bytes as usize];
+                    words[first_instance as usize..first_instance as usize + 4].copy_from_slice(&0u32.to_le_bytes());
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("foliage dither draw words"), contents: &words, usage: wgpu::BufferUsages::UNIFORM })
+                })
+            }),
+            _ => None,
+        });
         let never = device.create_sampler(&f::never_comparison_sampler_descriptor());
         let mut unread_desc = f::never_comparison_sampler_descriptor();
         unread_desc.compare = None;
         unread_desc.label = Some("foliage unread declaration sampler (never sampled)");
         let unread_sampler = device.create_sampler(&unread_desc);
         let draws_n = candidate.draws().len();
+        let any_dither = has_fades && [false, true].into_iter().any(|k| kinds[usize::from(k)] && pipeline.for_draw(k).is_ok_and(|p| p.dither().is_some()));
         let frame_roots = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("foliage window frame setter roots"),
             size: layout.buffer_bytes(draws_n),
-            // g8: COPY_SRC so Clutter can copy draw 0's PS CB10 into its own terrain-blend CB10.
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST | if clutter_tblend() { wgpu::BufferUsages::COPY_SRC } else { wgpu::BufferUsages::empty() },
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST | if clutter_tblend() || any_dither { wgpu::BufferUsages::COPY_SRC } else { wgpu::BufferUsages::empty() },
             mapped_at_creation: false,
         });
+        let ghost = if has_fades {
+            let dither = any_dither.then(|| crate::foliage_ghost::DitherRoots::new(device, layout.buffer_bytes(draws_n)));
+            Some(crate::foliage_ghost::GhostWindow::new(unit_roots.clone().unwrap(), &unit_bytes, fades.unwrap(), dither))
+        } else {
+            None
+        };
         let physical = |r: &d2r_shader_iridia::resource_contract::ResourceContract| !matches!(r.resource, K::UnreadDeclaration { .. });
         let mut zero_bound = std::collections::BTreeSet::new();
         let mut never_samplers = std::collections::BTreeSet::new();
@@ -908,6 +998,10 @@ impl FoliageWindowGpu {
                 Which::Extra(i) => {
                     let x = &kind_pipeline.extra()[i];
                     (&x.vertex, &x.pixel, x.draw, &x.layouts, &extra_words[usize::from(d.foliage20)][i])
+                }
+                Which::Dither => {
+                    let x = kind_pipeline.dither().ok_or("foliage ghost dither without a dither pass")?;
+                    (&x.vertex, &x.pixel, x.draw, &x.layouts, &dither_words[usize::from(d.foliage20)])
                 }
                 Which::Caster(_) => {
                     let c = kind_pipeline.casters().ok_or("light1124: caster groups without a caster pass")?;
@@ -1033,7 +1127,11 @@ impl FoliageWindowGpu {
                     let resource = match res {
                         Res::Original(offset) => wgpu::BindingResource::Buffer(original.binding(*offset, wgpu::BufferSize::new(ROOT_BYTES))),
                         Res::Frame(offset) => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &frame_roots,
+                            buffer: if which == Which::Dither {
+                                &ghost.as_ref().and_then(|g| g.dither.as_ref()).expect("dither frame roots").roots
+                            } else {
+                                &frame_roots
+                            },
                             offset: *offset,
                             size: wgpu::BufferSize::new(ROOT_BYTES),
                         }),
@@ -1139,7 +1237,7 @@ impl FoliageWindowGpu {
                 };
                 DEDUP_GROUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // Timing diagnostic: a set wgpu skips = the same group as the previous draw's at this slot and pass.
-                let tag = (match which { Which::Oit => 0, Which::Extra(i) => 1 + i, Which::Caster(s) => 100 + s }, g);
+                let tag = (match which { Which::Oit => 0, Which::Extra(i) => 1 + i, Which::Dither => 99, Which::Caster(s) => 100 + s }, g);
                 if last.get(&tag) == Some(&group) {
                     DEDUP_REPEATS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -1155,6 +1253,16 @@ impl FoliageWindowGpu {
             for (i, x) in kind_pipeline.extra().iter().enumerate() {
                 extra.push(if x.shares_groups { vec![] } else { build(Which::Extra(i), None)? });
             }
+            let dithers = fades.is_some_and(|f| f.get(n).copied().unwrap_or(false))
+                && kind_pipeline.dither().is_some()
+                && ghost.as_ref().is_some_and(|g| g.dither.is_some());
+            let dither = dithers
+                .then(|| build(Which::Dither, None))
+                .transpose()
+                .unwrap_or_else(|e| {
+                    println!("foliage ghost dither WITHHELD for draw {n} ({e})");
+                    None
+                });
             // light1124: caster groups per view ring slot; only the group holding VS b3 differs.
             let casters = match kind_pipeline.casters() {
                 Some(c) => {
@@ -1176,11 +1284,12 @@ impl FoliageWindowGpu {
                 }
                 None => None,
             };
-            draws.push(DrawGpu { face: None, foliage20: d.foliage20, vertices, indices, index_count: d.index_count, groups, extra, casters });
+            draws.push(DrawGpu { face: None, foliage20: d.foliage20, vertices, indices, index_count: d.index_count, groups, extra, dither, casters });
         }
         INST_DRAWS.fetch_add(draws.len() as u64, std::sync::atomic::Ordering::Relaxed);
         INST_CLASSES.fetch_add(classes.len() as u64, std::sync::atomic::Ordering::Relaxed);
         candidate.check()?;
+        let (draw_centers, draw_boxes) = draw_world_bounds(candidate.draws());
         Ok(Self {
             token: candidate.source().token(),
             draws,
@@ -1188,7 +1297,7 @@ impl FoliageWindowGpu {
             layout,
             _grid: grid_buffers,
             _draw_words: draw_words,
-            _extra_words: extra_words.into_iter().flatten().collect(),
+            _extra_words: extra_words.into_iter().flatten().chain(dither_words).collect(),
             _caster_words: caster_words,
             caster_gate: vec![],
             _never: never,
@@ -1197,8 +1306,13 @@ impl FoliageWindowGpu {
             receives_shadow,
             cell_draws: cells::cells(candidate.draws())?,
             cells: vec![],
+            near_cells: vec![],
+            draw_centers,
+            draw_boxes,
             view: None,
             caster_bundles: None,
+            hidden: Default::default(),
+            ghost,
             _lease: input.source.clone(),
             draw0_resources: {
                 let mut draw0_resources = draw0_resources;
@@ -1253,28 +1367,50 @@ impl FoliageWindowGpu {
     /// cell (every binding of a Foliage draw is static; per-frame data reaches the GPU through the window's
     /// frame-roots buffer). Executing them replaces per-frame re-validation of every draw in
     /// `CommandEncoder::finish`.
+    pub fn set_hidden(&mut self, hidden: &std::collections::BTreeSet<usize>) {
+        self.hidden.clone_from(hidden);
+    }
+
     pub fn build_bundles(&mut self, device: &wgpu::Device, pipeline: &FoliagePipeline) -> Result<()> {
-        // The extra passes are attached before any window binds.
         let passes = if bundles_on() {
             [false, true].iter().filter_map(|k| pipeline.for_draw(*k).ok()).map(|p| p.extra().len()).max().unwrap_or(0)
         } else {
             0
         };
+        let forward = crate::camera::pose([0.; 3], 1.).forward();
+        let nearness = |p: [f32; 3]| -(p[0] * forward[0] + p[1] * forward[1] + p[2] * forward[2]);
+        let mut cell_near = Vec::new();
         self.cells = std::mem::take(&mut self.cell_draws)
             .into_iter()
             .map(|(bounds, members)| {
                 let oit = self.build_oit(device, pipeline, &members)?;
-                let extra = (0..passes).map(|i| self.build_extra(device, pipeline, i, &members)).collect::<Result<_>>()?;
-                Ok(Cell { bounds, draws: members.len(), oit, extra })
+                let mut near = members.clone();
+                near.sort_by(|&a, &b| nearness(self.draw_centers[b]).total_cmp(&nearness(self.draw_centers[a])));
+                let center = if members.is_empty() {
+                    [0.; 3]
+                } else {
+                    let sum = members.iter().fold([0f32; 3], |a, &i| [a[0] + self.draw_centers[i][0], a[1] + self.draw_centers[i][1], a[2] + self.draw_centers[i][2]]);
+                    let inv = 1.0 / members.len() as f32;
+                    [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+                };
+                cell_near.push(nearness(center));
+                let extra = (0..passes)
+                    .map(|i| self.build_extra(device, pipeline, i, if i == DEPTH_PASS { &near } else { &members }))
+                    .collect::<Result<_>>()?;
+                let draws = members.len();
+                Ok(Cell { bounds, members, draws, oit, extra })
             })
             .collect::<Result<_>>()?;
+        let mut order: Vec<usize> = (0..self.cells.len()).collect();
+        order.sort_by(|&a, &b| cell_near[b].total_cmp(&cell_near[a]));
+        self.near_cells = order;
         Ok(())
     }
     /// The weighted draws `members` for the [`begin_oit_pass`] attachments: two Rgba16Float targets, read-only D32.
     ///
     /// foliage20 1124: the raw20 pipeline is set at the first stride-20 draw.
     fn build_oit(&self, device: &wgpu::Device, pipeline: &FoliagePipeline, members: &[usize]) -> Result<wgpu::RenderBundle> {
-        let state = f::pipeline_state();
+        let state = f::pipeline_state_with(crate::scene_marks::scene_depth_format(device));
         let formats = state.targets.clone().map(|t| Some(t.format));
         let mut e = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
             label: Some("900 foliage OIT draws (bundle)"),
@@ -1307,7 +1443,7 @@ impl FoliageWindowGpu {
         let mut e = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
             label: Some("draws foliage extra pass (bundle)"),
             color_formats: &crate::formats::opaque_formats().map(Some),
-            depth_stencil: Some(wgpu::RenderBundleDepthStencil { format: f::pipeline_state().depth.format, depth_read_only: false, stencil_read_only: true }),
+            depth_stencil: Some(wgpu::RenderBundleDepthStencil { format: crate::scene_marks::scene_depth_format(device), depth_read_only: false, stencil_read_only: true }),
             sample_count: 1,
             multiview: None,
         });
@@ -1346,7 +1482,15 @@ impl FoliageWindowGpu {
         if !bundles_on() || self.caster_count() == 0 {
             return;
         }
-        let build = |slot: usize| -> Result<(wgpu::RenderBundle, usize)> {
+        let casters = self
+            .draws
+            .iter()
+            .zip(&self.caster_gate)
+            .enumerate()
+            .filter(|(_, (d, g))| d.casters.is_some() && g.is_some())
+            .map(|(i, _)| (i, self.draw_boxes.get(i).copied().flatten()));
+        let groups = group_caster_cells(casters, 64.0);
+        let build_cell = |members: &[usize], slot: usize| -> Result<wgpu::RenderBundle> {
             let mut e = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
                 label: Some("draws foliage casters (bundle)"),
                 color_formats: &[],
@@ -1355,13 +1499,13 @@ impl FoliageWindowGpu {
                 multiview: None,
             });
             let mut bound: Option<(bool, u8)> = None;
-            let mut n = 0;
-            for (d, gate) in self.draws.iter().zip(&self.caster_gate) {
-                let (Some(variant), Some(groups)) = (gate, &d.casters) else { continue };
+            for &i in members {
+                let d = &self.draws[i];
+                let (Some(variant), Some(groups)) = (self.caster_gate[i], &d.casters) else { continue };
                 let c = pipeline.for_draw(d.foliage20)?.casters().ok_or("light1124: caster groups without a caster pass")?;
-                if bound != Some((d.foliage20, *variant)) {
-                    e.set_pipeline(&c.pipelines[*variant as usize]);
-                    bound = Some((d.foliage20, *variant));
+                if bound != Some((d.foliage20, variant)) {
+                    e.set_pipeline(&c.pipelines[variant as usize]);
+                    bound = Some((d.foliage20, variant));
                 }
                 for (g, (group, offs)) in groups[slot % CASTER_SLOTS].iter().enumerate() {
                     e.set_bind_group(g as u32, group, offs);
@@ -1369,22 +1513,24 @@ impl FoliageWindowGpu {
                 e.set_vertex_buffer(0, d.vertices.slice(..));
                 e.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
                 e.draw_indexed(0..d.index_count, 0, 0..1);
-                n += 1;
             }
-            Ok((e.finish(&wgpu::RenderBundleDescriptor { label: Some("draws foliage casters (bundle)") }), n))
+            Ok(e.finish(&wgpu::RenderBundleDescriptor { label: Some("draws foliage casters (bundle)") }))
         };
-        let built: Result<Vec<(wgpu::RenderBundle, usize)>> = (0..CASTER_SLOTS).map(build).collect();
-        if let Ok(v) = built {
-            let n = v[0].1;
-            if let Ok(b) = <[wgpu::RenderBundle; CASTER_SLOTS]>::try_from(v.into_iter().map(|x| x.0).collect::<Vec<_>>()) {
-                self.caster_bundles = Some((b, n));
-            }
+        let mut out = Vec::with_capacity(groups.len());
+        for (bounds, members) in groups {
+            let built: Result<Vec<wgpu::RenderBundle>> = (0..CASTER_SLOTS).map(|s| build_cell(&members, s)).collect();
+            let Ok(v) = built else { return };
+            let Ok(arr) = <[wgpu::RenderBundle; CASTER_SLOTS]>::try_from(v) else { return };
+            out.push((bounds, members.len(), arr));
         }
+        self.caster_bundles = Some(out);
     }
     /// The cells this frame's view can see.
-    fn visible_cells(&self) -> impl Iterator<Item = &Cell> {
+    fn visible_cells(&self, near_first: bool) -> impl Iterator<Item = &Cell> {
         let view = self.view.filter(|_| cells::cull_on());
-        self.cells.iter().filter(move |c| view.is_none_or(|v| c.bounds.visible(&v)))
+        (0..self.cells.len())
+            .map(move |i| &self.cells[if near_first && self.near_cells.len() == self.cells.len() { self.near_cells[i] } else { i }])
+            .filter(move |c| view.is_none_or(|v| c.bounds.visible(&v)))
     }
     pub fn write_frame(&self, queue: &wgpu::Queue, frame: &FrameBanks) -> Result<()> {
         if !matches!(self.layout, RootLayout::PerDraw) {
@@ -1414,17 +1560,58 @@ impl FoliageWindowGpu {
     /// Records every Foliage23 draw into an OIT pass begun with
     /// [`begin_oit_pass`], without the cells out of view. Returns the number of recorded draws.
     pub fn record(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &FoliagePipeline) -> Result<usize> {
+        self.record_solid(pass, pipeline, false)
+    }
+    pub fn record_solid(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &FoliagePipeline, solid_drawn: bool) -> Result<usize> {
         self.token.check().map_err(err)?;
+        let solid = [
+            solid_drawn && pipeline.for_draw(false).is_ok_and(FoliagePipeline::draws_solid),
+            solid_drawn && pipeline.for_draw(true).is_ok_and(FoliagePipeline::draws_solid),
+        ];
         if !self.cells.is_empty() {
             let mut n = 0;
-            pass.execute_bundles(self.visible_cells().inspect(|c| n += c.draws).map(|c| &c.oit));
+            for c in self.visible_cells(false) {
+                let hides = (!self.hidden.is_empty() && c.members.iter().any(|i| self.hidden.contains(i)))
+                    || c.members.iter().any(|&i| solid[usize::from(self.draws[i].foliage20)]);
+                if !hides {
+                    pass.execute_bundles(std::iter::once(&c.oit));
+                    n += c.draws;
+                    continue;
+                }
+                let mut kind = None;
+                for &i in &c.members {
+                    if self.hidden.contains(&i) {
+                        continue;
+                    }
+                    let d = &self.draws[i];
+                    if solid[usize::from(d.foliage20)] {
+                        continue;
+                    }
+                    if kind != Some((d.foliage20, d.face)) {
+                        let p = pipeline.for_draw(d.foliage20)?;
+                        pass.set_pipeline(region_pipeline(&p.pipeline, p.region.as_ref(), d.face)?);
+                        kind = Some((d.foliage20, d.face));
+                    }
+                    for (g, (group, offs)) in d.groups.iter().enumerate() {
+                        pass.set_bind_group(g as u32, group, offs);
+                    }
+                    pass.set_vertex_buffer(0, d.vertices.slice(..));
+                    pass.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..d.index_count, 0, 0..1);
+                    n += 1;
+                }
+            }
             return Ok(n);
         }
         for d in &self.draws {
             pipeline.for_draw(d.foliage20)?;
         }
         let mut kind = None;
-        for d in &self.draws {
+        let mut n = 0;
+        for (i, d) in self.draws.iter().enumerate() {
+            if self.hidden.contains(&i) || solid[usize::from(d.foliage20)] {
+                continue;
+            }
             if kind != Some((d.foliage20, d.face)) {
                 let p = pipeline.for_draw(d.foliage20)?;
                 pass.set_pipeline(region_pipeline(&p.pipeline, p.region.as_ref(), d.face)?);
@@ -1436,8 +1623,9 @@ impl FoliageWindowGpu {
             pass.set_vertex_buffer(0, d.vertices.slice(..));
             pass.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..d.index_count, 0, 0..1);
+            n += 1;
         }
-        Ok(self.draws.len())
+        Ok(n)
     }
     pub fn draw_count(&self) -> usize {
         self.draws.len()
@@ -1448,12 +1636,48 @@ impl FoliageWindowGpu {
         self.token.check().map_err(err)?;
         if self.cells.first().is_some_and(|c| index < c.extra.len()) {
             let mut n = 0;
-            pass.execute_bundles(self.visible_cells().filter_map(|c| c.extra[index].as_ref()).inspect(|(_, k)| n += k).map(|(b, _)| b));
+            for c in self.visible_cells(index == DEPTH_PASS) {
+                let hides = !self.hidden.is_empty() && c.members.iter().any(|i| self.hidden.contains(i));
+                if !hides {
+                    if let Some((b, k)) = c.extra[index].as_ref() {
+                        pass.execute_bundles(std::iter::once(b));
+                        n += *k;
+                    }
+                    continue;
+                }
+                let mut bound = None;
+                for &i in &c.members {
+                    if self.hidden.contains(&i) {
+                        continue;
+                    }
+                    let d = &self.draws[i];
+                    let kp = pipeline.for_draw(d.foliage20)?;
+                    let Some(x) = kp.extra().get(index) else { continue };
+                    let groups = if x.shares_groups { &d.groups } else { d.extra.get(index).ok_or("bush: extra pass groups missing (window bound before the attach)")? };
+                    if groups.len() != x.layouts.len() {
+                        return Err("bush: extra pass groups missing (window bound before the attach)".into());
+                    }
+                    if bound != Some((d.foliage20, d.face)) {
+                        pass.set_pipeline(region_pipeline(&x.pipeline, x.region.as_ref(), d.face)?);
+                        bound = Some((d.foliage20, d.face));
+                    }
+                    for (g, (group, offs)) in groups.iter().enumerate() {
+                        pass.set_bind_group(g as u32, group, offs);
+                    }
+                    pass.set_vertex_buffer(0, d.vertices.slice(..));
+                    pass.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..d.index_count, 0, 0..1);
+                    n += 1;
+                }
+            }
             return Ok(n);
         }
         let mut bound = None;
         let mut n = 0;
-        for d in &self.draws {
+        for (i, d) in self.draws.iter().enumerate() {
+            if self.hidden.contains(&i) {
+                continue;
+            }
             let kp = pipeline.for_draw(d.foliage20)?;
             let Some(x) = kp.extra().get(index) else { continue };
             let groups = if x.shares_groups { &d.groups } else { d.extra.get(index).ok_or("bush: extra pass groups missing (window bound before the attach)")? };
@@ -1501,14 +1725,25 @@ impl FoliageWindowGpu {
     /// left on the last variant: the caller binds its own pipeline again. Never culled: the light's view is not the
     /// camera's, and a plant out of view can cast into it.
     pub fn record_casters(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &FoliagePipeline, slot: u32) -> Result<usize> {
-        if let Some((b, n)) = &self.caster_bundles {
+        self.record_casters_clipped(pass, pipeline, slot, None)
+    }
+
+    pub fn record_casters_clipped(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &FoliagePipeline, slot: u32, clip: Option<&crate::map_shadows::M4>) -> Result<usize> {
+        if let Some(cells) = &self.caster_bundles {
             self.token.check().map_err(err)?;
-            pass.execute_bundles(std::iter::once(&b[slot as usize % CASTER_SLOTS]));
-            return Ok(*n);
+            let s = slot as usize % CASTER_SLOTS;
+            let mut n = 0;
+            let lit: Vec<&wgpu::RenderBundle> = cells
+                .iter()
+                .filter(|(b, _, _)| clip.is_none_or(|c| b.is_none_or(|b| crate::map_shadows::box_in_clip(&b, c))))
+                .inspect(|(_, k, _)| n += *k)
+                .map(|(_, _, b)| &b[s])
+                .collect();
+            if !lit.is_empty() {
+                pass.execute_bundles(lit);
+            }
+            return Ok(n);
         }
-        // An unset gate is "no caster draws" (field contract above): the window bound
-        // without caster groups (stride-20 only, or casters off) or its gate was withheld
-        // (`gate_window` error, logged at the bind). It records nothing instead of refusing the frame.
         if self.caster_gate.is_empty() {
             return Ok(0);
         }
@@ -1605,7 +1840,7 @@ impl ResolveGpu {
     pub fn new(device: &wgpu::Device, prepared: &d2r_shader_iridia::PreparedGraphics) -> Result<Self> {
         use wgpu::util::DeviceExt;
         let module = |text: &str, label| {
-            crate::shader_checks::module(&device, wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(text.into()) })
+            crate::shader_checks::game_module(&device, wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(text.into()) })
         };
         let vs = module(prepared.vertex.wgsl().map_err(err)?, "foliage original resolve VS");
         let ps = module(prepared.fragment.wgsl().map_err(err)?, "foliage original resolve PS");
@@ -1807,6 +2042,7 @@ enum Key {
 enum Which {
     Oit,
     Extra(usize),
+    Dither,
     /// light1124: the caster pass, view ring slot.
     Caster(usize),
 }
@@ -1828,6 +2064,67 @@ enum Res {
     Shadow,
     ShadowSampler(u32),
 }
+fn draw_world_bounds(draws: &[f::Draw]) -> (Vec<[f32; 3]>, Vec<Option<[[f32; 3]; 2]>>) {
+    use d2r_map::caster_bounds as cb;
+    let mut centers = Vec::with_capacity(draws.len());
+    let mut boxes = Vec::with_capacity(draws.len());
+    let mut meshes: std::collections::HashMap<([u8; 32], bool), [[f32; 3]; 2]> = std::collections::HashMap::new();
+    for d in draws {
+        let Ok(world) = cb::root0_world(&d.world) else {
+            centers.push([0.; 3]);
+            boxes.push(None);
+            continue;
+        };
+        centers.push([world[12], world[13], world[14]]);
+        let key = (d.geometry_sha256, d.foliage20);
+        let mesh_box = *meshes.entry(key).or_insert_with(|| {
+            let stride = if d.foliage20 { 20 } else { 24 };
+            let mut v = vec![0u8; d.vertices.len() as usize];
+            if d.vertices.read_exact_at(0, &mut v).is_err() || v.len() % stride != 0 {
+                return [[-2.; 3], [2.; 3]];
+            }
+            let mut b = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
+            for row in v.chunks_exact(stride) {
+                let p = cb::raw20_position(row);
+                for c in 0..3 {
+                    b[0][c] = b[0][c].min(p[c]);
+                    b[1][c] = b[1][c].max(p[c]);
+                }
+            }
+            if !b[0][0].is_finite() { [[-2.; 3], [2.; 3]] } else { b }
+        });
+        let margin = if d.foliage20 { 0.5 } else { 5.0 };
+        let (l, _, t) = cb::split_world_linear(&world);
+        let center = std::array::from_fn(|i| (mesh_box[0][i] + mesh_box[1][i]) * 0.5);
+        let half = std::array::from_fn(|i| (mesh_box[1][i] - mesh_box[0][i]) * 0.5);
+        let col = |c: usize| [l[c], l[3 + c], l[6 + c]];
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let at: [f32; 3] = std::array::from_fn(|c| dot(center, col(c)) + t[c]);
+        let ext: [f32; 3] = std::array::from_fn(|c| dot(half, col(c).map(f32::abs)) + margin);
+        boxes.push(Some([std::array::from_fn(|c| at[c] - ext[c]), std::array::from_fn(|c| at[c] + ext[c])]));
+    }
+    (centers, boxes)
+}
+
+fn group_caster_cells(
+    items: impl Iterator<Item = (usize, Option<[[f32; 3]; 2]>)>,
+    edge: f32,
+) -> Vec<(Option<[[f32; 3]; 2]>, Vec<usize>)> {
+    let mut cells: BTreeMap<Option<[i64; 2]>, (Option<[[f32; 3]; 2]>, Vec<usize>)> = BTreeMap::new();
+    for (i, b) in items {
+        let key = b.map(|b| [0, 2].map(|k| ((b[0][k] + b[1][k]) * 0.5 / edge).floor() as i64));
+        let cell = cells.entry(key).or_insert((b, vec![]));
+        if let (Some(all), Some(b)) = (&mut cell.0, b) {
+            for k in 0..3 {
+                all[0][k] = all[0][k].min(b[0][k]);
+                all[1][k] = all[1][k].max(b[1][k]);
+            }
+        }
+        cell.1.push(i);
+    }
+    cells.into_values().collect()
+}
+
 /// The source host OIT pass: accumulation cleared to 0, revealage to 1, the
 /// opaque depth attached read-only (foliage follows terrain/opaque depth).
 pub fn begin_oit_pass<'e>(
@@ -1837,6 +2134,24 @@ pub fn begin_oit_pass<'e>(
     depth: &wgpu::TextureView,
     timestamps: Option<wgpu::RenderPassTimestampWrites<'e>>,
 ) -> wgpu::RenderPass<'e> {
+    begin_oit_pass_with_loads(
+        encoder,
+        accumulation,
+        revealage,
+        depth,
+        timestamps,
+        [wgpu::LoadOp::Clear(ACCUMULATION_CLEAR), wgpu::LoadOp::Clear(REVEALAGE_CLEAR)],
+    )
+}
+
+pub fn begin_oit_pass_with_loads<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    accumulation: &wgpu::TextureView,
+    revealage: &wgpu::TextureView,
+    depth: &wgpu::TextureView,
+    timestamps: Option<wgpu::RenderPassTimestampWrites<'e>>,
+    [accumulation_load, revealage_load]: [wgpu::LoadOp<wgpu::Color>; 2],
+) -> wgpu::RenderPass<'e> {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("foliage original OIT pass"),
         color_attachments: &[
@@ -1844,13 +2159,13 @@ pub fn begin_oit_pass<'e>(
                 view: accumulation,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(ACCUMULATION_CLEAR), store: wgpu::StoreOp::Store },
+                ops: wgpu::Operations { load: accumulation_load, store: wgpu::StoreOp::Store },
             }),
             Some(wgpu::RenderPassColorAttachment {
                 view: revealage,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(REVEALAGE_CLEAR), store: wgpu::StoreOp::Store },
+                ops: wgpu::Operations { load: revealage_load, store: wgpu::StoreOp::Store },
             }),
         ],
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: depth, depth_ops: None, stencil_ops: None }),

@@ -991,22 +991,47 @@ fn world_bits(w: &[f32; 16]) -> [u32; 16] {
     std::array::from_fn(|i| w[i].to_bits())
 }
 
-fn cached_part_aabb(models: &ModelInstances, mi: usize, world: &[f32; 16]) -> Option<[[f32; 3]; 2]> {
+fn cached_part_aabb(models: &ModelInstances, mi: usize, world: &[f32; 16], exact: bool) -> Option<[[f32; 3]; 2]> {
+    if !exact && let Some((joints, others)) = models.gpu_box(mi, world) {
+        let Some(others) = others else {
+            return joints.iter().flatten().all(|v| v.is_finite()).then_some(joints);
+        };
+        let rest = cached_rows_aabb(models, mi, others, world, || raw20_streams_aabb(models.unposed_rows(mi), world));
+        return Some(rest.map_or(joints, |r| {
+            std::array::from_fn(|i| std::array::from_fn(|c| if i == 0 { joints[0][c].min(r[0][c]) } else { joints[1][c].max(r[1][c]) }))
+        }));
+    }
     if !object_bounds_cache_on() {
-        let rows = models.drawable_meshes(mi).iter().filter(|m| !m.groups.is_empty()).map(|m| m.raw20.as_slice());
+        let posed = models.posed_meshes(mi);
+        let meshes = posed.as_deref().unwrap_or_else(|| models.drawable_meshes(mi));
+        let rows = meshes.iter().filter(|m| !m.groups.is_empty()).map(|m| m.raw20.as_slice());
         return raw20_streams_aabb(rows, world);
     }
+    let (_, _, gen_id) = models.aabb_cache_key(mi);
+    cached_rows_aabb(models, mi, gen_id, world, || {
+        let posed = models.posed_meshes(mi);
+        let meshes = posed.as_deref().unwrap_or_else(|| models.drawable_meshes(mi));
+        raw20_streams_aabb(meshes.iter().filter(|m| !m.groups.is_empty()).map(|m| m.raw20.as_slice()), world)
+    })
+}
+
+fn cached_rows_aabb(
+    models: &ModelInstances,
+    mi: usize,
+    gen_id: u64,
+    world: &[f32; 16],
+    compute: impl FnOnce() -> Option<[[f32; 3]; 2]>,
+) -> Option<[[f32; 3]; 2]> {
     type Key = (u64, usize, u64, [u32; 16]);
     static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, Option<[[f32; 3]; 2]>>>> =
         std::sync::OnceLock::new();
-    let (inst_id, idx, gen_id) = models.aabb_cache_key(mi);
+    let (inst_id, idx, _) = models.aabb_cache_key(mi);
     let key: Key = (inst_id, idx, gen_id, world_bits(world));
     let map = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::with_capacity(256)));
     if let Some(&hit) = map.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
         return hit;
     }
-    let rows = models.drawable_meshes(mi).iter().filter(|m| !m.groups.is_empty()).map(|m| m.raw20.as_slice());
-    let computed = raw20_streams_aabb(rows, world);
+    let computed = compute();
     let mut g = map.lock().unwrap_or_else(|p| p.into_inner());
     if g.len() >= 2048 {
         g.clear();
@@ -1015,9 +1040,17 @@ fn cached_part_aabb(models: &ModelInstances, mi: usize, world: &[f32; 16]) -> Op
     computed
 }
 
-/// [`drawn_objects`] for the owners `keep` accepts only (clientload: the vertex walk of the other owners is
-/// skipped; the staged-prefix rule is per owner, so each kept owner's result is the same).
 pub fn drawn_objects_where<K: Copy + Eq + std::hash::Hash>(models: &ModelInstances, worlds: &[(usize, [f32; 16])], owners: &[K], vp: &M4, size: [f32; 2], keep: impl Fn(K) -> bool) -> Vec<DrawnObject<K>> {
+    drawn_objects_inner(models, worlds, owners, vp, size, keep, false)
+}
+
+// Exact screen rectangle for a GPU-posed object; None if already exact, Some(None) if off-screen.
+pub fn exact_object<K: Copy + Eq + std::hash::Hash>(models: &ModelInstances, worlds: &[(usize, [f32; 16])], owners: &[K], key: K, vp: &M4, size: [f32; 2]) -> Option<Option<[f32; 4]>> {
+    let larger = owners.iter().zip(worlds).any(|(k, (mi, _))| *k == key && models.posed_by_gpu(*mi));
+    larger.then(|| drawn_objects_inner(models, worlds, owners, vp, size, |k| k == key, true).first().map(|d| d.screen))
+}
+
+fn drawn_objects_inner<K: Copy + Eq + std::hash::Hash>(models: &ModelInstances, worlds: &[(usize, [f32; 16])], owners: &[K], vp: &M4, size: [f32; 2], keep: impl Fn(K) -> bool, exact: bool) -> Vec<DrawnObject<K>> {
     if owners.len() != worlds.len() {
         return Vec::new();
     }
@@ -1027,7 +1060,7 @@ pub fn drawn_objects_where<K: Copy + Eq + std::hash::Hash>(models: &ModelInstanc
         let mut ok = true;
         for i in parts {
             let (mi, world) = &worlds[i];
-            match cached_part_aabb(models, *mi, world) {
+            match cached_part_aabb(models, *mi, world, exact) {
                 Some(b) => {
                     for c in 0..3 {
                         aabb[0][c] = aabb[0][c].min(b[0][c]);
@@ -1059,7 +1092,8 @@ pub fn object_hit<K: Copy + Eq + std::hash::Hash>(models: &ModelInstances, world
         .into_iter()
         .filter_map(|i| {
             let (mi, world) = &worlds[i];
-            crate::ground_item::pick::nearest(models.drawable_meshes(*mi), &mul(world, vp), ndc)
+            let posed = models.posed_meshes(*mi);
+            crate::ground_item::pick::nearest(posed.as_deref().unwrap_or_else(|| models.drawable_meshes(*mi)), &mul(world, vp), ndc)
         })
         .min_by(f32::total_cmp)
 }

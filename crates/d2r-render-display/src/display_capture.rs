@@ -139,7 +139,7 @@ fn params_bytes(paper_white: i32) -> [u8; 16] {
     out
 }
 
-fn overwrite_load_op() -> wgpu::LoadOp<wgpu::Color> {
+pub(crate) fn overwrite_load_op() -> wgpu::LoadOp<wgpu::Color> {
     // SAFETY: full-screen triangle draws cover every target pixel with blending disabled.
     wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() })
 }
@@ -273,6 +273,10 @@ impl FramePresenter {
     /// converts the formats. The draw routes clear and fully cover the swap image, so the UI loads over it as after
     /// the copy. `swap` needs COPY_DST for the copy and RENDER_ATTACHMENT for a draw (`display_hdr::host_present`).
     pub fn present(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, frame: &wgpu::Texture, swap: &wgpu::Texture) -> Option<PresentRoute> {
+        #[cfg(feature = "map-display")]
+        if crate::final_direct::take(enc, swap) {
+            return Some(PresentRoute::Copy);
+        }
         if !present_extent_ok(frame.size(), swap.size()) {
             return None;
         }

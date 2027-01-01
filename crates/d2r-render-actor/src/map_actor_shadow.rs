@@ -484,7 +484,7 @@ impl PlayerCaster {
                 if need_receipts {
                     palette_receipts.push(json!({"mesh":index,"bones":m.bones,"uploaded_bytes":buf.len(),"sha256":d2r_shader_iridia::sha256(&buf)}));
                 }
-                queue.write(&m.palette, 0, &buf);
+                crate::map_hair::write_palette(queue, &m.palette, m.bones.len(), &buf);
             }
         } else {
             for (index, m) in self.meshes.iter().enumerate() {
@@ -492,7 +492,7 @@ impl PlayerCaster {
                 if need_receipts {
                     palette_receipts.push(json!({"mesh":index,"bones":m.bones,"uploaded_bytes":bytes.len(),"sha256":d2r_shader_iridia::sha256(&bytes)}));
                 }
-                queue.write(&m.palette, 0, &bytes);
+                crate::map_hair::write_palette(queue, &m.palette, m.bones.len(), &bytes);
             }
         }
         self.previous = Some(skin.to_vec());

@@ -213,7 +213,7 @@ fn module(device: &wgpu::Device, p: &shader::PreparedShader, label: &str) -> Res
         Ok(text) => wgpu::ShaderSource::Wgsl(text.to_owned().into()),
         Err(_) => wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(p.payload().module().map_err(bad)?)),
     };
-    Ok(crate::shader_checks::module(&device, wgpu::ShaderModuleDescriptor { label: Some(label), source }))
+    Ok(crate::shader_checks::game_module(&device, wgpu::ShaderModuleDescriptor { label: Some(label), source }))
 }
 
 // ------------------------------------------------------------ CPU frame rows
@@ -529,7 +529,8 @@ impl MapReflections {
         let cs = wgpu::ShaderStages::COMPUTE;
         // linearize: t10 = the host reversed-Z D32 (unfilterable float view), s0 -> point wrap (see docs).
         let (l0, g0) = layout_and_group(device, lvd, vs, &base(vec![], vec![]), "893 linearize VS")?;
-        let (l1, g1) = layout_and_group(device, lpd, fs, &base(vec![(10, depth, false)], vec![(0, &s0_depth, false)]), "893 linearize PS")?;
+        let depth_read = crate::scene_marks::depth_read_view(depth);
+        let (l1, g1) = layout_and_group(device, lpd, fs, &base(vec![(10, &depth_read, false)], vec![(0, &s0_depth, false)]), "893 linearize PS")?;
         drop(s0);
         let (li, gi) = layout_and_group(device, icd, cs, &base(vec![], vec![]), "893 init CS")?;
         let (lp, gp) = layout_and_group(device, pcd, cs, &base(vec![(38, &linear_v, true)], vec![(3, &s3, true)]), "893 projection CS")?;

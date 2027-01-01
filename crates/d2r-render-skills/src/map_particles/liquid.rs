@@ -566,7 +566,7 @@ fn load_renderers(device: &wgpu::Device, queue: &wgpu::Queue, extracted: &Path, 
             sources.full_resolution_material_at(transparency_quality(), 3).map_err(|e| format!("{e}: UNRESOLVED (receiver draws full resolution)"))?;
             let compare = if sources.ribbon.is_some() && ribbon_diag("nodepth") { wgpu::CompareFunction::Always } else { compare };
             let mut textures = textures.lock().unwrap_or_else(|e| e.into_inner());
-            let pipeline = LiquidPipeline::new_shared(device, queue, repo, &sources, crate::map_terrain::scene_depth_format(), compare, &mut textures)
+            let pipeline = LiquidPipeline::new_shared(device, queue, repo, &sources, crate::scene_marks::scene_depth_format(device), compare, &mut textures)
                 .map_err(|e| e.to_string())?;
             Ok(Arc::new(Loaded { cpu, sources, pipeline }))
         })();
@@ -1175,7 +1175,7 @@ mod tests {
         let (sum, reveal, depth) = (
             target(rgba),
             target(rgba),
-            target(crate::map_terrain::scene_depth_format()),
+            target(crate::scene_marks::scene_depth_format(&device)),
         );
         let colors = [(&sum, wgpu::Color::TRANSPARENT), (&reveal, wgpu::Color::WHITE)].map(|(view, clear)| {
             Some(wgpu::RenderPassColorAttachment {

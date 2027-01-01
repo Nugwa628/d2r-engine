@@ -42,7 +42,7 @@ pub const SOURCE_NAME: &str = "tc original CS";
 
 /// Version of this writer (HLSL options, register map, DXC arguments): a key field of the
 /// prepared terrain DXIL (prep `dxil`). Bump it on any change of those.
-pub const WRITER_VERSION: u32 = 1;
+pub const WRITER_VERSION: u32 = 2;
 
 pub use crate::terrain_cache_compute::{DllIdentity, dll_identity, sdk_dxc_facts, sdk_dxc_identity};
 
@@ -149,7 +149,7 @@ pub fn hal_hlsl_options(groups: &[Vec<wgpu::BindGroupLayoutEntry>], shader_model
         sampler_heap_target: hlsl::SamplerHeapBindTargets { standard_samplers: heap(0), comparison_samplers: heap(2048) },
         sampler_buffer_binding_map,
         external_texture_binding_map: Default::default(),
-        force_loop_bounding: true,
+        force_loop_bounding: false,
         task_dispatch_limits: Some(naga::back::TaskDispatchLimits {
             max_mesh_workgroups_per_dim: limits.max_mesh_workgroups_per_dimension,
             max_mesh_workgroups_total: limits.max_mesh_workgroup_total_count,

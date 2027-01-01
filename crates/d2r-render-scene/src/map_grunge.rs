@@ -85,9 +85,9 @@ pub fn program_receipt(p: &at::ColourPair) -> serde_json::Value {
 }
 
 /// Original depth record 0x40001 of pass key 2: GREATER, no depth write (hair weighted row).
-pub fn depth_state() -> wgpu::DepthStencilState {
+pub fn depth_state(format: wgpu::TextureFormat) -> wgpu::DepthStencilState {
     wgpu::DepthStencilState {
-        format: crate::map_terrain::scene_depth_format(), // depth24
+        format,
         depth_write_enabled: Some(false),
         depth_compare: Some(wgpu::CompareFunction::Greater),
         stencil: Default::default(),
@@ -127,13 +127,15 @@ pub fn encode<'a>(
     }
     let t = guard.as_ref().unwrap();
     let mut draws = 0;
+    let joined = crate::weighted_frame::join(encoder, &t.sum_view, &t.reveal_view, hdr);
     {
+        let [sum_load, reveal_load] = joined.unwrap_or([wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), wgpu::LoadOp::Clear(wgpu::Color::WHITE)]);
         let colors = [
-            Some(wgpu::RenderPassColorAttachment { view: &t.sum_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } }),
-            Some(wgpu::RenderPassColorAttachment { view: &t.reveal_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store } }),
+            Some(wgpu::RenderPassColorAttachment { view: &t.sum_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: sum_load, store: wgpu::StoreOp::Store } }),
+            Some(wgpu::RenderPassColorAttachment { view: &t.reveal_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: reveal_load, store: wgpu::StoreOp::Store } }),
         ];
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("1127 grunge weighted key 2"),
+            label: Some("grunge weighted key 2"),
             color_attachments: &colors,
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: depth, depth_ops: None, stencil_ops: None }),
             ..Default::default()
@@ -152,7 +154,11 @@ pub fn encode<'a>(
             draws += w.record_grunge_part(&mut pass, false);
         }
     }
-    t.resolve.encode(encoder, hdr, hdr_view)?;
+    if joined.is_some() {
+        crate::weighted_frame::drawn(draws);
+    } else {
+        t.resolve.encode(encoder, hdr, hdr_view)?;
+    }
     if !frame.reported.swap(true, std::sync::atomic::Ordering::Relaxed) {
         println!("906 grunge: {draws} draws in {} windows, pass key 2 + original transparent resolve ({}); cull for IsDoubleSided 0 HYPOTHESIS BACK; terrain blend UNRESOLVED (inactive); shadow receiver1212 {} of {} windows (off: D2R_GRUNGE_RECEIVER=0)", list.len(), t.source, list.iter().filter(|w| w.shadows()).count(), list.len());
     }
@@ -166,7 +172,7 @@ mod tests {
     /// The grunge pass state is the hair weighted row (pass-state byte compare).
     #[test]
     fn grunge_state_is_the_weighted_row() {
-        let d = depth_state();
+        let d = depth_state(wgpu::TextureFormat::Depth32FloatStencil8);
         assert_eq!(d.depth_compare, Some(wgpu::CompareFunction::Greater));
         assert_eq!(d.depth_write_enabled, Some(false));
         let t = crate::map_hair_weighted::weighted_targets();

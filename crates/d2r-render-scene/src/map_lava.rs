@@ -343,7 +343,7 @@ impl LavaPass {
             },
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: crate::map_terrain::scene_depth_format(),
+                format: crate::scene_marks::scene_depth_format(device),
                 depth_write_enabled: Some(depth_writes),
                 depth_compare: Some(if depth_writes { wgpu::CompareFunction::Greater } else { HOST_DEPTH.compare() }),
                 stencil: Default::default(),

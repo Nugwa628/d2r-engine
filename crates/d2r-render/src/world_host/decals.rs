@@ -195,7 +195,22 @@ impl Decals {
         }
     }
 
-    /// Preset decals of the resident pieces, after the particle decals of `collect`.
+    /// Preset decals of the resident pieces using cached piece tables.
+    pub fn collect_preset_lists(&mut self, lists: &[&super::preset_table::DecalList], camera: &AuthoredFrame, projection: &[f32; 16]) {
+        if self.failed || lists.is_empty() { return; }
+        let boxes = crate::model_decals::trace();
+        let frame = self.receiver.add_preset_lists(lists, &camera.view, projection, self.trace.is_some() || boxes);
+        self.receiver.frame.diag_preset_slots();
+        if boxes {
+            self.preset_boxes = frame.accepted.iter().zip(&frame.boxes).map(|(a, b)| (a.0.clone(), a.1, *b)).collect();
+            self.preset_worlds = frame.worlds.clone();
+        }
+        if let Some(trace) = &mut self.trace {
+            trace.push(serde_json::json!({"preset_decals": frame}));
+        }
+    }
+
+    /// Wave 1 compatibility wrapper until scene.rs switches to [`Self::collect_preset_lists`].
     pub fn collect_presets(&mut self, decals: &[&d2r_map::generation::piece_decals::PieceDecal], camera: &AuthoredFrame, projection: &[f32; 16]) {
         if self.failed || decals.is_empty() { return; }
         let boxes = crate::model_decals::trace(); // lightmask (trace)

@@ -273,7 +273,7 @@ impl Captures {
             layout: &self.build_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&fv) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&crate::scene_marks::depth_read_view(depth)) },
                 wgpu::BindGroupEntry { binding: 2, resource: v.build_uniform.as_entire_binding() },
             ],
         });

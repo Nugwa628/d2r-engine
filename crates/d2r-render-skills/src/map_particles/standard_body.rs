@@ -408,7 +408,7 @@ mod tests {
                 assert!(!lines.iter().any(|l| l.contains("WITHHELD")), "{lines:?}");
                 let i = models.index(b.model).unwrap();
                 for mesh in models.drawable_meshes(i) {
-                    for g in &mesh.groups {
+                    for g in mesh.groups.iter() {
                         for usage in ["AlbedoTexture", "NormalTexture", "ORMTexture"] {
                             let t = &g.maps[usage];
                             println!("  {} {usage} {t}", mesh.name);
@@ -509,7 +509,7 @@ mod tests {
                 assert!(!lines.iter().any(|l| l.contains("WITHHELD")), "{program_path}: {lines:?}");
                 let i = models.index(b.model).unwrap();
                 for mesh in models.drawable_meshes(i) {
-                    for g in &mesh.groups {
+                    for g in mesh.groups.iter() {
                         for usage in ["AlbedoTexture", "NormalTexture", "ORMTexture"] {
                             let t = &g.maps[usage];
                             assert!(game.read(t).is_ok(), "{program_path} {usage} missing: {t}");
@@ -612,7 +612,7 @@ mod tests {
                 assert!(!lines.iter().any(|l| l.contains("WITHHELD")), "{program_path}: {lines:?}");
                 let i = models.index(b.model).unwrap();
                 for mesh in models.drawable_meshes(i) {
-                    for g in &mesh.groups {
+                    for g in mesh.groups.iter() {
                         for usage in ["AlbedoTexture", "NormalTexture", "ORMTexture"] {
                             let t = &g.maps[usage];
                             assert!(game.read(t).is_ok(), "{program_path} {usage} missing: {t}");
@@ -709,7 +709,7 @@ mod tests {
             let mut meshes_checked = 0usize;
             for mesh in models.drawable_meshes(i) {
                 meshes_checked += 1;
-                for g in &mesh.groups {
+                for g in mesh.groups.iter() {
                     for usage in ["AlbedoTexture", "NormalTexture", "ORMTexture"] {
                         let t = &g.maps[usage];
                         assert!(game.read(t).is_ok(), "{program_path} {usage} missing: {t}");

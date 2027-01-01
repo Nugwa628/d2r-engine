@@ -266,7 +266,7 @@ impl FoliageShared {
     }
     pub(crate) fn pipeline_of(owner: &PreciseOwner, device: &wgpu::Device, pair: &FoliagePair, foliage20: bool) -> Result<g::FoliagePipeline> { // Pub(crate) for foliage_pipes
         let label = if foliage20 { "foliage20 1124" } else { "foliage" };
-        let vs = pair.vs_stage.for_depth_pair(owner, crate::map_foliage_opaque::oit_compare(foliage20).is_some()).map_err(bad)?;
+        let vs = pair.vs_stage.for_depth_pair(owner, true).map_err(bad)?;
         let mods = crate::dynoff::create_pair(owner, &vs, &pair.fs_stage, (&pair.vs_contract, &pair.effective_ps), label).map_err(bad)?;
         let objects = mods.layout.create(device, label);
         crate::dynoff::register(mods.layout.dynamic(), &objects.bind_group_layouts);
@@ -294,7 +294,7 @@ impl FoliageShared {
     pub fn new_with_rows(owner: &PreciseOwner, device: &wgpu::Device, queue: &wgpu::Queue, root: &Path, pair: &FoliagePair, route: &str, extent: [u32; 2], rows: Arc<SetterRows>) -> Result<Self> {
         let t0 = std::time::Instant::now();
         let label = if pair.foliage20 { "foliage20 1124" } else { "foliage" };
-        let vs = pair.vs_stage.for_depth_pair(owner, crate::map_foliage_opaque::oit_compare(pair.foliage20).is_some()).map_err(bad)?;
+        let vs = pair.vs_stage.for_depth_pair(owner, true).map_err(bad)?;
         let mods = crate::dynoff::create_pair(owner, &vs, &pair.fs_stage, (&pair.vs_contract, &pair.effective_ps), label).map_err(bad)?;
         let objects = mods.layout.create(device, "foliage");
         crate::dynoff::register(mods.layout.dynamic(), &objects.bind_group_layouts);
@@ -345,21 +345,31 @@ impl FoliageShared {
     #[allow(clippy::too_many_arguments)]
     pub fn encode_with(&self, encoder: &mut wgpu::CommandEncoder, windows: &[&FoliageWindow], hdr: &wgpu::Texture, hdr_v: &wgpu::TextureView, depth_v: &wgpu::TextureView, ts: Option<(&wgpu::QuerySet, u32)>, extra: &mut dyn FnMut(&mut wgpu::RenderPass<'_>) -> Result<usize>) -> Result<usize> {
         let oit = self.oit.lock().unwrap_or_else(|e| e.into_inner());
-        self.encode_to(&oit, encoder, windows, hdr, hdr_v, depth_v, ts, extra)
+        self.encode_to(&oit, encoder, windows, hdr, hdr_v, depth_v, ts, extra, true)
     }
     /// Draw into an independent preview extent using the same original passes and bindings.
     pub fn encode_preview(&self, targets: &PreparedFoliageResize, encoder: &mut wgpu::CommandEncoder, windows: &[&FoliageWindow], hdr: &wgpu::Texture, hdr_v: &wgpu::TextureView, depth_v: &wgpu::TextureView) -> Result<usize> {
-        self.encode_to(&targets.0, encoder, windows, hdr, hdr_v, depth_v, None, &mut |_| Ok(0))
+        self.encode_to(&targets.0, encoder, windows, hdr, hdr_v, depth_v, None, &mut |_| Ok(0), false)
     }
-    fn encode_to(&self, oit: &FoliageOit, encoder: &mut wgpu::CommandEncoder, windows: &[&FoliageWindow], hdr: &wgpu::Texture, hdr_v: &wgpu::TextureView, depth_v: &wgpu::TextureView, ts: Option<(&wgpu::QuerySet, u32)>, extra: &mut dyn FnMut(&mut wgpu::RenderPass<'_>) -> Result<usize>) -> Result<usize> {
+    #[allow(clippy::too_many_arguments)]
+    fn encode_to(&self, oit: &FoliageOit, encoder: &mut wgpu::CommandEncoder, windows: &[&FoliageWindow], hdr: &wgpu::Texture, hdr_v: &wgpu::TextureView, depth_v: &wgpu::TextureView, ts: Option<(&wgpu::QuerySet, u32)>, extra: &mut dyn FnMut(&mut wgpu::RenderPass<'_>) -> Result<usize>, scene: bool) -> Result<usize> {
         let mut recorded = 0;
+        let joined = if scene { crate::weighted_frame::join(encoder, &oit.acc_v, &oit.rev_v, hdr) } else { None };
         {
             let tsw = ts.map(|(q, b)| wgpu::RenderPassTimestampWrites { query_set: q, beginning_of_pass_write_index: Some(b), end_of_pass_write_index: Some(b + 1) });
-            let mut pass = g::begin_oit_pass(encoder, &oit.acc_v, &oit.rev_v, depth_v, tsw);
+            let loads = joined.unwrap_or([wgpu::LoadOp::Clear(g::ACCUMULATION_CLEAR), wgpu::LoadOp::Clear(g::REVEALAGE_CLEAR)]);
+            let mut pass = g::begin_oit_pass_with_loads(encoder, &oit.acc_v, &oit.rev_v, depth_v, tsw, loads);
             for w in windows {
-                recorded += w.gpu.record(&mut pass, &self.pipeline).map_err(bad)?;
+                recorded += w.gpu.record_solid(&mut pass, &self.pipeline, scene).map_err(bad)?;
             }
             recorded += extra(&mut pass)?;
+        }
+        if joined.is_some() {
+            crate::weighted_frame::drawn(recorded);
+            return Ok(recorded);
+        }
+        if recorded == 0 {
+            return Ok(0);
         }
         let tsw = ts.map(|(q, b)| wgpu::RenderPassTimestampWrites { query_set: q, beginning_of_pass_write_index: Some(b + 2), end_of_pass_write_index: Some(b + 3) });
         // `hdr` is an HDR pair target: the resolve reads it (t42) and writes the other
@@ -700,21 +710,21 @@ impl FoliageWindow {
     pub fn bind_with_caster_view(device: &wgpu::Device, queue: &wgpu::Queue, shared: &FoliageShared, facts: &FoliageFacts,
         uploaded: &crate::map_streaming_gpu::UploadedWindow, frames: [&AuthoredFrame; 2], lights: Option<&[wgpu::Buffer; 3]>,
         caster_view: Option<&wgpu::Buffer>) -> Result<Self> {
-        Self::bind_with_faces(device, queue, shared, facts, uploaded, frames, lights, caster_view, &[])
+        Self::bind_with_faces(device, queue, shared, facts, uploaded, frames, lights, caster_view, &[], None)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn bind_with_faces(device: &wgpu::Device, queue: &wgpu::Queue, shared: &FoliageShared, facts: &FoliageFacts,
         uploaded: &crate::map_streaming_gpu::UploadedWindow, frames: [&AuthoredFrame; 2], lights: Option<&[wgpu::Buffer; 3]>,
-        caster_view: Option<&wgpu::Buffer>, faces: &[Option<wgpu::Face>]) -> Result<Self> {
+        caster_view: Option<&wgpu::Buffer>, faces: &[Option<wgpu::Face>], fades: Option<&[bool]>) -> Result<Self> {
         let pre = facts.admitted.lock().map_err(|_| bad("admitted poisoned"))?.take();
         let roots = match pre {
             Some(r) => r,
             None => GroupedRoots::admit(&facts.candidate, &shared.rows, frames)?,
         };
         let input = Arc::new(crate::map_bind_input_foliage::FoliageBindInput::from_packet(uploaded, facts.candidate.clone()).map_err(bad)?);
-        let mut gpu = g::FoliageWindowGpu::bind_input_with_caster_view(device, &shared.pipeline, &shared.zero, &shared.samplers,
-            input, &facts.grid, roots.layout(), lights.filter(|_| FOLIAGE_UNIT_LIGHT), FOLIAGE_UNIT_LIGHT, caster_view).map_err(bad)?;
+        let mut gpu = g::FoliageWindowGpu::bind_input_with_fades(device, &shared.pipeline, &shared.zero, &shared.samplers,
+            input, &facts.grid, roots.layout(), lights.filter(|_| FOLIAGE_UNIT_LIGHT), FOLIAGE_UNIT_LIGHT, caster_view, fades).map_err(bad)?;
         // 900: every draw binding is static (frame roots, unit-light roots and the
         // shared light buffers are rewritten in place), so the window's draws are recorded once.
         gpu.set_region_faces(faces).map_err(bad)?;

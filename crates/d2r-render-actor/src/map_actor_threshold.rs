@@ -318,7 +318,7 @@ impl ThresholdGpu {
         let mut draws = Vec::new();
         let mut any_bound = false;
         for m in meshes {
-            for g in &m.groups {
+            for g in m.groups.iter() {
                 let Some(spec) = g.threshold.as_ref().filter(|t| t.alpha_threshold >= 2) else {
                     draws.push(None);
                     continue;

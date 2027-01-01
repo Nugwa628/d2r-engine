@@ -27,12 +27,14 @@
 //!   model.
 //!
 //! `UnitRootComponent.hideAllMeshWhenInOpenedMode` is applied by the render hosts (no mesh in the open modes).
-use super::object_pose::{bundle_path, gr2_skin_scale, mode_clip, prepare_skin_vertices, raw_block, skin_prepared_into, skin_rows, PreparedSkinVertex};
+use super::object_pose::{bundle_path, gr2_skin_scale, mode_clip, prepare_skin_vertices, raw_block, skin_prepared_into, skin_rows, SkinMesh};
+use super::skin_source::SkinSource;
 use crate::generation::model_import::RawBlock;
 use d2r_animation::{Animation, Matrix, Pose};
 use d2r_assets::{gr2::Reader, model::read_model, skeleton::read_skeleton, skeleton::Skeleton};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub const LABEL: &str = "HD object mode clip on the clip clock from the mode start (HYPOTHESIS: loopCount 0 loops, n plays n times and holds), rigid meshes follow their one BoneBindings bone (SOURCE)";
 
@@ -133,9 +135,13 @@ pub struct MeshAnim {
     raw: RawBlock,
     weights: Vec<([u32; 4], [f32; 4])>,
     vertex_scale: f32,
-    /// Pre-decoded bind-pose vertices for fast zero-decode skinning (`D2R_DOOR_ANIM_FAST`),
-    /// paired with the `gr2_skin_scale` scale they were prepared at so `rows_fast` stays byte-identical to `rows`.
-    prepared: Option<(f32, Vec<PreparedSkinVertex>)>,
+    prepared: Option<(f32, Arc<SkinSource>)>,
+}
+
+impl MeshAnim {
+    fn weights(&self) -> &[([u32; 4], [f32; 4])] {
+        self.prepared.as_ref().map_or(&self.weights, |(_, source)| &source.weights)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -259,11 +265,16 @@ impl ObjectAnim {
                     _ => m.vertices.iter().map(|v| (v.joints, v.weights)).collect(),
                 };
                 let raw = raw_block(&m.raw_vertices)?;
-                let prepared = if matches!(bind, Bind::Static) {
-                    None
-                } else {
-                    let scale = gr2_skin_scale(m.vertex_scale);
-                    prepare_skin_vertices(&raw, scale).ok().map(|verts| (scale, verts))
+                let joints = match &bind {
+                    Bind::Static => None,
+                    Bind::Rigid(_) => Some(1),
+                    Bind::Skinned(palette) => Some(palette.len()),
+                };
+                let scale = gr2_skin_scale(m.vertex_scale);
+                let prepared_mesh = joints.and_then(|joints| Some((joints, prepare_skin_vertices(&raw, scale).ok()?)));
+                let (weights, prepared) = match prepared_mesh {
+                    Some((joints, verts)) => (Vec::new(), Some((scale, Arc::new(SkinSource::new(verts, weights, joints))))),
+                    None => (weights, None),
                 };
                 meshes.push(MeshAnim { index, name: m.name.clone(), bind, raw, weights, vertex_scale: m.vertex_scale, prepared });
             }
@@ -404,12 +415,12 @@ impl ObjectAnim {
                 Bind::Static => continue,
                 Bind::Rigid(b) => {
                     let skin = *pose.skin.get(*b).ok_or("rigid bone outside the pose")?;
-                    let one = vec![([0u32; 4], [1., 0., 0., 0.]); m.weights.len()];
+                    let one = vec![([0u32; 4], [1., 0., 0., 0.]); m.weights().len()];
                     skin_rows(&m.raw, &one, &[skin], scale)
                 }
                 Bind::Skinned(palette) => {
                     let skins: Vec<Matrix> = palette.iter().map(|&j| pose.skin[j as usize]).collect();
-                    skin_rows(&m.raw, &m.weights, &skins, scale)
+                    skin_rows(&m.raw, m.weights(), &skins, scale)
                 }
             }
             .map_err(|e| format!("{model} {}: {e}", m.name))?;
@@ -435,22 +446,38 @@ impl ObjectAnim {
             if (*prep_scale - scale).abs() > 1e-6 {
                 return self.rows(model, pose);
             }
-            let mut bytes = Vec::with_capacity(prepared.len() * 20);
+            let mut bytes = Vec::with_capacity(prepared.verts.len() * 20);
             match &m.bind {
                 Bind::Static => continue,
                 Bind::Rigid(b) => {
                     let skin = *pose.skin.get(*b).ok_or("rigid bone outside the pose")?;
-                    skin_prepared_into(prepared, &m.weights, &[skin], scale, &mut posed_scratch, &mut bytes)
+                    skin_prepared_into(&prepared.verts, &prepared.weights, &[skin], scale, &mut posed_scratch, &mut bytes)
                 }
                 Bind::Skinned(palette) => {
                     let skins: Vec<Matrix> = palette.iter().map(|&j| pose.skin[j as usize]).collect();
-                    skin_prepared_into(prepared, &m.weights, &skins, scale, &mut posed_scratch, &mut bytes)
+                    skin_prepared_into(&prepared.verts, &prepared.weights, &skins, scale, &mut posed_scratch, &mut bytes)
                 }
             }
             .map_err(|e| format!("{model} {}: {e}", m.name))?;
             out.push((m.name.clone(), bytes));
         }
         Ok(out)
+    }
+
+    pub fn skin_meshes(&self, model: &str, pose: &Pose) -> Result<Option<Vec<SkinMesh<'_>>>, String> {
+        let Some(meshes) = self.models.get(model) else { return Ok(Some(vec![])) };
+        let mut out = Vec::with_capacity(meshes.len());
+        for m in meshes {
+            let skins = match &m.bind {
+                Bind::Static => continue,
+                Bind::Rigid(b) => vec![*pose.skin.get(*b).ok_or("rigid bone outside the pose")?],
+                Bind::Skinned(palette) => palette.iter().map(|&j| pose.skin[j as usize]).collect(),
+            };
+            let scale = gr2_skin_scale(m.vertex_scale);
+            let Some((_, source)) = m.prepared.as_ref().filter(|(s, _)| (s - scale).abs() <= 1e-6) else { return Ok(None) };
+            out.push(SkinMesh { name: &m.name, verts: &source.verts, weights: &source.weights, skins, source: Some(source) });
+        }
+        Ok(Some(out))
     }
 
     /// The draw of `model` for `pose` ([`Draw`]).

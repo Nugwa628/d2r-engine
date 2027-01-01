@@ -120,8 +120,8 @@ impl WeightedResolve {
         extent: [u32; 2],
         use_registered_pair: bool,
     ) -> Result<Self> {
-        let vs = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("original vs_transparent_resolve-0"), source: wgpu::ShaderSource::Wgsl(vs_text.into()) });
-        let ps = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("original ps_transparent_resolve-0"), source: wgpu::ShaderSource::Wgsl(ps_text.into()) });
+        let vs = crate::shader_checks::game_module(device, wgpu::ShaderModuleDescriptor { label: Some("original vs_transparent_resolve-0"), source: wgpu::ShaderSource::Wgsl(vs_text.into()) });
+        let ps = crate::shader_checks::game_module(device, wgpu::ShaderModuleDescriptor { label: Some("original ps_transparent_resolve-0"), source: wgpu::ShaderSource::Wgsl(ps_text.into()) });
         let g0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("original resolve VS b3 native256B"), entries: &[wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: NonZeroU64::new(256) }, count: None }] });
         let mut px = (42..=45).map(|binding| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None }).collect::<Vec<_>>();
         px.push(wgpu::BindGroupLayoutEntry { binding: 64, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None });

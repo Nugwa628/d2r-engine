@@ -133,15 +133,15 @@ pub struct ActorGroup {
 pub struct ActorMesh {
     pub name: String,
     pub raw20: Vec<u8>,
-    pub indices: Vec<u32>,
-    pub groups: Vec<ActorGroup>,
+    pub indices: std::sync::Arc<Vec<u32>>,
+    pub groups: std::sync::Arc<Vec<ActorGroup>>,
 }
 pub struct ActorPose {
     pub meshes: Vec<ActorMesh>,
     pub textures: std::sync::Arc<ActorTexturePayload>,
     /// Entity root rotation override (x, y, z, w), applied in the world matrix.
     pub root_rotation: [f32; 4],
-    pub receipt: Value,
+    pub receipt: std::sync::Arc<Value>,
 }
 
 fn snorm16(b: &[u8], i: usize) -> f32 {
@@ -797,7 +797,7 @@ struct SourceMesh {
     name: String,
     render_layer: u32,
     vertices: Vec<SourceVertex>,
-    indices: Vec<u32>,
+    indices: std::sync::Arc<Vec<u32>>,
     groups: Vec<ActorGroup>,
     /// The mesh's unchanged raw28 rows (None: not the raw28
     /// declaration) and its original mesh palette, for the original key-4 GPU skin.
@@ -1640,7 +1640,7 @@ impl ActorSet {
                     if connected_ghost_materials && raw28.is_none() {
                         for group in &groups { ghost_materials.remove(&(meshes.len(), group.first_index)); }
                     }
-                    meshes.push(SourceMesh { name: m.name.clone(), render_layer: m.render_layer, vertices, indices: m.indices.clone(), groups, raw28, palette: palette.clone(), base_layers: component.visible_layers });
+                    meshes.push(SourceMesh { name: m.name.clone(), render_layer: m.render_layer, vertices, indices: m.indices.clone().into(), groups, raw28, palette: palette.clone(), base_layers: component.visible_layers });
                     sources.meshes.push((component.part.clone(), component.variant.clone()));
                 }
             }
@@ -1834,7 +1834,7 @@ impl ActorSet {
         let mut batches: std::collections::BTreeMap<_, Vec<_>> = std::collections::BTreeMap::new();
         for (i, mesh) in self.meshes.iter().enumerate() {
             let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
-            for group in &mesh.groups {
+            for group in mesh.groups.iter() {
                 let Some(&material) = self.ghost_materials.get(&(i, group.first_index)) else { continue };
                 // Optional maps bound by this Ghostly shader key (MaskTexture, ThicknessTexture,
                 // threshold maps) default to black4x4 when absent or empty; existing entries stay.
@@ -1853,7 +1853,7 @@ impl ActorSet {
                 let raw = mesh.raw28.as_ref().ok_or_else(|| bad(format!("Ghostly {} lacks an original skinned vertex stream", mesh.name)))?;
                 batches.entry(material).or_default().push(SkinMesh {
                     name: mesh.name.clone(), body_mesh: i, raw28: raw.clone(), palette: mesh.palette.clone(),
-                    indices: mesh.indices.clone(), raw_facts: Value::Null, groups, is_rarm: false,
+                    indices: mesh.indices.to_vec(), raw_facts: Value::Null, groups, is_rarm: false,
                 });
             }
         }
@@ -2056,10 +2056,10 @@ impl ActorSet {
                 name: m.name.clone(),
                 raw20,
                 indices: m.indices.clone(),
-                groups: m.groups.iter().map(|g| ActorGroup { first_index: g.first_index, index_count: g.index_count, material_name: g.material_name.clone(), maps: g.maps.clone(), block: g.block, threshold: g.threshold.clone() }).collect(),
+                groups: m.groups.iter().map(|g| ActorGroup { first_index: g.first_index, index_count: g.index_count, material_name: g.material_name.clone(), maps: g.maps.clone(), block: g.block, threshold: g.threshold.clone() }).collect::<Vec<_>>().into(),
             })
             .collect();
-        Ok(ActorPose { meshes, textures: self.textures.clone(), root_rotation: self.root_rotation, receipt: self.receipt(clip, duration, seconds, receipts) })
+        Ok(ActorPose { meshes, textures: self.textures.clone(), root_rotation: self.root_rotation, receipt: self.receipt(clip, duration, seconds, receipts).into() })
     }
     fn receipt(&self, clip: &str, duration: f32, seconds: f32, meshes: Vec<Value>) -> Value {
         let tex: Vec<Value> = self
@@ -2370,6 +2370,7 @@ pub mod equip_actor;
 pub mod bench_draw;
 pub mod corpse_pick;
 pub mod owner_pose;
+pub mod gpu_pose;
 pub mod leap_arc; // The Leap lift (legacy 3D vertical arc)
 #[cfg(test)]
 mod clip_bindings_tests;
@@ -2715,6 +2716,26 @@ impl ActorGpu {
             trace.indexed(part, d.mesh, d.first, d.count);
         }
     }
+    pub fn record_colour(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline, root0: u32, offset: u32) {
+        self.record_with(pass, pipeline, root0, offset, true);
+    }
+    pub fn record_depth(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline, root0: u32, offset: u32) {
+        self.record_with(pass, pipeline, root0, offset, false);
+    }
+    fn record_with(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline, root0: u32, offset: u32, colour: bool) {
+        pass.set_pipeline(pipeline);
+        for d in &self.draws {
+            let (vb, ib) = &self.vbs[d.mesh];
+            let g0 = d.group0.as_ref().unwrap_or_else(|| self.palettes.get(d.mesh).map_or(&self.group0, |p| &p.1));
+            pass.set_bind_group(0, g0, &[root0, offset]);
+            if colour {
+                pass.set_bind_group(1, &d.group1, &[offset; 4]);
+            }
+            pass.set_vertex_buffer(0, vb.slice(..));
+            pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(d.first..d.first + d.count, 0, 0..1);
+        }
+    }
     /// As [`Self::record_split_except`] filtered to meshes whose `render_layer`
     /// overlaps `layer_mask` (per-mode `SetSingleMeshLayerVisibility` timelines and `hideAllMeshWhenInOpenedMode`).
     pub(crate) fn record_split_masked(&self, pass: &mut wgpu::RenderPass<'_>, root0: u32, offset: u32, mesh_layers: &[u32], layer_mask: u32) {
@@ -3015,6 +3036,7 @@ pub struct ModelInstances {
     pub worn_masks_ready: bool,
     device: Option<wgpu::Device>,
     models: Vec<InstancedModel>,
+    gpu_sources: gpu_pose::Sources,
     tails: crate::shared_bank::Tails,
     pub instance_id: u64,
     pub(crate) bind_epoch: u64,
@@ -3052,6 +3074,9 @@ pub struct InstancedModel {
     shared: Option<Vec<(wgpu::Buffer, wgpu::Buffer)>>,
     /// loadperf Report 89: generation bumped whenever `pose.meshes[*].raw20` is mutated in place.
     raw20_gen: u64,
+    gpu_pose: Option<gpu_pose::GpuPose>,
+    gpu_rows: bool,
+    gpu_refused: bool,
     /// The model's GlassMaterial meshes (refused from the Standard draws) and their glass binding.
     pub glass: glass::ModelGlass,
 }
@@ -3122,6 +3147,9 @@ impl ModelInstances {
             staged_cb4: Vec::new(),
             shared: None,
             raw20_gen: 0,
+            gpu_pose: None,
+            gpu_rows: false,
+            gpu_refused: false,
             glass: original.glass.clone(),
         });
         Ok(())
@@ -3178,6 +3206,9 @@ impl ModelInstances {
             staged_cb4: Vec::new(),
             shared: None,
             raw20_gen: 0,
+            gpu_pose: None,
+            gpu_rows: false,
+            gpu_refused: false,
             glass,
         };
         self.models.push(model);
@@ -3307,16 +3338,16 @@ impl ModelInstances {
                     };
                     groups.push(ActorGroup { first_index: g.first_index, index_count: g.index_count, material_name: g.material_name.clone(), maps: g.texture_maps.clone(), block, threshold: threshold_spec });
                 }
-                meshes.push(ActorMesh { name: m.name.clone(), raw20, indices: m.indices.clone(), groups });
+                meshes.push(ActorMesh { name: m.name.clone(), raw20, indices: m.indices.clone().into(), groups: groups.into() });
                 mesh_layers.push(m.render_layer);
             }
             need(!meshes.is_empty() || !glass.meshes.is_empty(), &format!("{path}: drawable meshes"))?; // Or glass
             let receipt = json!({"model": path, "meshes": meshes.iter().map(|m| json!({"mesh": m.name, "vertices": m.raw20.len() / 20, "indices": m.indices.len(), "groups": m.groups.len()})).collect::<Vec<_>>(),
                 "withheld_groups": refused, "glass": glass.receipt()}); // clientportal HOOK; glass HOOK
-            let pose = ActorPose { meshes, textures: std::sync::Arc::new(ActorTexturePayload::from_source(textures, source)), root_rotation: [0., 0., 0., 1.], receipt };
-            models.push(InstancedModel { path: path.to_string(), pose, mesh_layers, views: None, gpu: None, donor: None, tail_id: None, staged: vec![], staged_cb4: vec![], shared: None, raw20_gen: 0, glass }); // Shared; glass HOOK
+            let pose = ActorPose { meshes, textures: std::sync::Arc::new(ActorTexturePayload::from_source(textures, source)), root_rotation: [0., 0., 0., 1.], receipt: receipt.into() };
+            models.push(InstancedModel { path: path.to_string(), pose, mesh_layers, views: None, gpu: None, donor: None, tail_id: None, staged: vec![], staged_cb4: vec![], shared: None, raw20_gen: 0, gpu_pose: None, gpu_rows: false, gpu_refused: false, glass }); // Shared; glass HOOK
         }
-        Ok(Self { device: None, models, tails: Default::default(), instance_id: next_model_instance_id(), bind_epoch: 0, worn_masks_ready: any_mask_loaded && all_declared_masks_ready, skipped_ring_full: 0, skipped_no_donor: 0, terrain_donor_binds: 0, drawn_last_frame: 0, entry_states: Vec::new() })
+        Ok(Self { device: None, models, gpu_sources: Default::default(), tails: Default::default(), instance_id: next_model_instance_id(), bind_epoch: 0, worn_masks_ready: any_mask_loaded && all_declared_masks_ready, skipped_ring_full: 0, skipped_no_donor: 0, terrain_donor_binds: 0, drawn_last_frame: 0, entry_states: Vec::new() })
     }
     /// Load a single object model and optionally apply its original PS b4 material
     /// blocks from the same already-read `.model` bytes (zero 2nd/3rd CASC reads; thread-safe for
@@ -3368,14 +3399,14 @@ impl ModelInstances {
                 }
                 groups.push(ActorGroup { first_index: g.first_index, index_count: g.index_count, material_name: g.material_name.clone(), maps: g.texture_maps.clone(), block: [0; 4], threshold: None });
             }
-            meshes.push(ActorMesh { name: m.name.clone(), raw20, indices: m.indices.clone(), groups });
+            meshes.push(ActorMesh { name: m.name.clone(), raw20, indices: m.indices.clone().into(), groups: groups.into() });
             mesh_layers.push(m.render_layer);
         }
         need(!meshes.is_empty() || !glass.meshes.is_empty(), &format!("{path}: drawable meshes"))?; // Or glass
         let receipt = json!({"model": path, "meshes": meshes.iter().map(|m| json!({"mesh": m.name, "vertices": m.raw20.len() / 20, "indices": m.indices.len(), "groups": m.groups.len()})).collect::<Vec<_>>(),
             "withheld_groups": refused, "glass": glass.receipt()});
-        let pose = ActorPose { meshes, textures: std::sync::Arc::new(ActorTexturePayload::from_source(textures, source)), root_rotation: [0., 0., 0., 1.], receipt };
-        let mut inst = InstancedModel { path: path.to_string(), pose, mesh_layers, views: None, gpu: None, donor: None, tail_id: None, staged: vec![], staged_cb4: vec![], shared: None, raw20_gen: 0, glass };
+        let pose = ActorPose { meshes, textures: std::sync::Arc::new(ActorTexturePayload::from_source(textures, source)), root_rotation: [0., 0., 0., 1.], receipt: receipt.into() };
+        let mut inst = InstancedModel { path: path.to_string(), pose, mesh_layers, views: None, gpu: None, donor: None, tail_id: None, staged: vec![], staged_cb4: vec![], shared: None, raw20_gen: 0, gpu_pose: None, gpu_rows: false, gpu_refused: false, glass };
         let mut lines = vec![];
         if apply_emissive {
             match d2r_map::generation::model_import::import_model(path, asset.bytes()) {
@@ -3383,7 +3414,7 @@ impl ModelInstances {
                     let mut found: Vec<Vec<[u32; 4]>> = vec![];
                     for mesh in &inst.pose.meshes {
                         let mut per_group = vec![];
-                        for g in &mesh.groups {
+                        for g in mesh.groups.iter() {
                             let rows: Vec<[u32; 4]> = imported
                                 .parts
                                 .iter()
@@ -3398,7 +3429,7 @@ impl ModelInstances {
                         lines.push(format!("{path}: material blocks WITHHELD (a group has no single matching material row)"));
                     } else {
                         for (mesh, blocks) in inst.pose.meshes.iter_mut().zip(found) {
-                            for (gi, (g, b)) in mesh.groups.iter_mut().zip(blocks).enumerate() {
+                            for (gi, (g, b)) in std::sync::Arc::make_mut(&mut mesh.groups).iter_mut().zip(blocks).enumerate() {
                                 g.block = b;
                                 if b != [0; 4] {
                                     lines.push(format!("{path} {} group {gi}: PS b4 {:08x?} (EmissiveIntensity {})", mesh.name, b, f32::from_bits(b[3])));
@@ -3416,7 +3447,7 @@ impl ModelInstances {
     }
 
     pub fn from_loaded_models(models: Vec<InstancedModel>) -> Self {
-        Self { device: None, models, tails: Default::default(), instance_id: next_model_instance_id(), bind_epoch: 0, worn_masks_ready: false, skipped_ring_full: 0, skipped_no_donor: 0, terrain_donor_binds: 0, drawn_last_frame: 0, entry_states: Vec::new() }
+        Self { device: None, models, gpu_sources: Default::default(), tails: Default::default(), instance_id: next_model_instance_id(), bind_epoch: 0, worn_masks_ready: false, skipped_ring_full: 0, skipped_no_donor: 0, terrain_donor_binds: 0, drawn_last_frame: 0, entry_states: Vec::new() }
     }
 
     /// camp ember: give every loaded group its material's original scalar block (PS b4).
@@ -3441,7 +3472,7 @@ impl ModelInstances {
             let mut found: Vec<Vec<[u32; 4]>> = vec![];
             for mesh in &m.pose.meshes {
                 let mut per_group = vec![];
-                for g in &mesh.groups {
+                for g in mesh.groups.iter() {
                     let rows: Vec<[u32; 4]> = imported
                         .parts
                         .iter()
@@ -3458,7 +3489,7 @@ impl ModelInstances {
                 continue;
             }
             for (mesh, blocks) in m.pose.meshes.iter_mut().zip(found) {
-                for (gi, (g, b)) in mesh.groups.iter_mut().zip(blocks).enumerate() {
+                for (gi, (g, b)) in std::sync::Arc::make_mut(&mut mesh.groups).iter_mut().zip(blocks).enumerate() {
                     g.block = b;
                     if b != [0; 4] {
                         lines.push(format!("{} {} group {gi}: PS b4 {:08x?} (EmissiveIntensity {})", m.path, mesh.name, b, f32::from_bits(b[3])));
@@ -3570,9 +3601,11 @@ impl ModelInstances {
                 model.views = None;
                 model.donor = None;
                 model.tail_id = None;
+                model.release_gpu_pose();
                 model.shared = None; // Another device's buffers
             }
             self.tails = Default::default();
+            self.gpu_sources = Default::default();
         }
         for m in &mut self.models {
             m.staged.clear();
@@ -3618,6 +3651,7 @@ impl ModelInstances {
                     }
                     return Ok(());
                 };
+                gpu_pose::settle(m, &mut self.gpu_sources, device, queue);
                 if m.gpu.is_none() || m.donor.as_deref() != Some(key.as_str()) {
                     let (donor, images) = donor_inputs(&key, windows, terrain)?;
                     if key.starts_with(TERRAIN_DONOR) {
@@ -3920,6 +3954,9 @@ impl ModelInstances {
             staged_cb4: Vec::new(),
             shared: None,
             raw20_gen: 0,
+            gpu_pose: None,
+            gpu_rows: false,
+            gpu_refused: false,
             glass: b.glass.clone(),
         };
         self.models.push(variant);
@@ -3937,6 +3974,7 @@ impl ModelInstances {
     /// Returns the names passed over.
     pub fn write_variant_drawn(&mut self, queue: &wgpu::Queue, index: usize, rows: &[(&str, &[u8])], skip_absent: bool) -> Result<Vec<String>> {
         let m = self.models.get_mut(index).ok_or_else(|| bad("pose variant index"))?;
+        m.leave_gpu_pose();
         let mut skipped = Vec::new();
         for (name, bytes) in rows {
             // A glass mesh takes the pose too; a mesh with Standard and glass groups writes both.
@@ -3961,7 +3999,7 @@ impl ModelInstances {
         Ok(skipped)
     }
     pub fn receipt(&self) -> Value {
-        json!({"models": self.models.iter().map(|m| json!({"path": m.path, "bound": m.gpu.is_some(), "donor": m.donor, "instances_last_frame": m.staged.len(), "load": m.pose.receipt})).collect::<Vec<_>>(),
+        json!({"models": self.models.iter().map(|m| json!({"path": m.path, "bound": m.gpu.is_some(), "donor": m.donor, "instances_last_frame": m.staged.len(), "load": *m.pose.receipt})).collect::<Vec<_>>(),
             "drawn_last_frame": self.drawn_last_frame, "skipped_ring_full": self.skipped_ring_full, "skipped_no_donor": self.skipped_no_donor, "terrain_donor_binds": self.terrain_donor_binds,
             "policies": ["donor = owner window of the model's first instance of the frame (as the player path)", SUBSTITUTIONS[0], "instances beyond the bank ring are skipped (counted)"]})
     }
@@ -6703,7 +6741,7 @@ mod tests {
         let mut masked = BTreeSet::new();
         let mut example = None;
         for (mesh, part) in control.meshes.iter().zip(control.mesh_parts().unwrap()) {
-            for group in &mesh.groups {
+            for group in mesh.groups.iter() {
                 match group.maps.get("MaskTexture") {
                     Some(mask) if parts.contains(&part) => {
                         println!("{part} {} @{} {mask}", mesh.name, group.first_index);
@@ -7580,7 +7618,7 @@ mod tests {
             name: "test".into(),
             render_layer: 1,
             vertices,
-            indices: vec![],
+            indices: vec![].into(),
             groups: vec![],
             raw28: None,
             palette: vec![],
@@ -7621,7 +7659,7 @@ mod tests {
         let mut expected = Vec::new();
         let mut terrain = Vec::new();
         for mesh in &model.meshes {
-            for group in &mesh.groups {
+            for group in mesh.groups.iter() {
                 let key = (mesh.name.as_str(), group.first_index, group.index_count);
                 match group.technique.as_deref() {
                     Some("StandardMaterial") => expected.push(key),
@@ -7637,7 +7675,7 @@ mod tests {
         let set = ModelInstances::load(&mut src, &[path]).unwrap();
         let mut drawn = Vec::new();
         for mesh in set.drawable_meshes(0) {
-            for group in &mesh.groups {
+            for group in mesh.groups.iter() {
                 drawn.push((mesh.name.as_str(), group.first_index, group.index_count));
             }
         }

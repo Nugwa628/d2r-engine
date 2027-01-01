@@ -148,7 +148,7 @@ fn installed_corrupt_rogue_soft_depth_dx12() {
     let hdr_view = hdr.create_view(&Default::default());
     let depth = || {
         texture(
-            crate::map_terrain::scene_depth_format(),
+            crate::scene_marks::scene_depth_format(&device),
             wgpu::TextureUsages::TEXTURE_BINDING,
         )
         .create_view(&Default::default())
@@ -250,7 +250,7 @@ fn installed_corrupt_rogue_soft_depth_dx12() {
                 ps.iter().any(|b| b.class == RegisterClass::Sampler && b.register == 3),
                 distance.is_some()
             );
-            let offset = item.ring * BANK + 1280 + 84;
+            let offset = at(&gpu.cpu.places[item.ring], 1280) as usize + 84;
             let inv = f32::from_le_bytes(gpu.cpu.bank_bytes()[offset..offset + 4].try_into().unwrap());
             assert_eq!(inv, distance.map(f32::recip).unwrap_or(0.));
         }

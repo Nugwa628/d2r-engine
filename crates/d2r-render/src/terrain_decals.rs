@@ -6,7 +6,7 @@ use crate::{decal_arrays::DecalArrays, map_decal_receiver as dr, map_lights as m
 use d2r_particles::{decal::DecalSlots, decal_slots::{DecalNamespace, DecalTextures}};
 use d2r_particles::decal_ecs::{DecalDefinition, EcsDecal};
 use d2r_map::generation::piece_decals::PieceDecal;
-use crate::world_host::preset_decals as pdx;
+use crate::world_host::{preset_decals as pdx, preset_table::{DecalList, Def, PresetTable, Row}};
 use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, sync::{Arc, OnceLock}};
 
 /// decal-receiver 1211 DIAGNOSTIC (not a render path, off by default): `D2R_DECAL_DIAG` is a comma list of
@@ -74,9 +74,7 @@ pub struct FrameDecals {
     materials: DecalTextures,
     records: Vec<[u8; 112]>,
     pub withheld: usize,
-    /// receives_decals: parsed definitions of resident preset decals (keyed by the shared component
-    /// pointer, which the entry keeps alive) and the texture ids of each material in use.
-    preset_defs: std::collections::HashMap<usize, (std::sync::Arc<serde_json::Value>, DecalDefinition, pdx::MaterialKey)>,
+    presets: PresetTable,
     preset_ids: BTreeMap<pdx::MaterialKey, [u32; 8]>,
     /// decal-receiver 1211 diagnostics: particle records of this frame (before the presets) and the last view.
     particles: usize,
@@ -143,21 +141,79 @@ impl FrameDecals {
         samples.len() - held
     }
 
-    /// receives_decals: appends the in-view preset decals of the resident pieces after this frame's particle
-    /// decals (at most 63 records in all). Materials no resident decal uses any more are released; the returned
-    /// (namespace, slot) pairs were freed (their uploads are stale).
+    /// Appends in-view preset decals using cached piece tables and camera-reused records.
+    pub fn add_preset_lists(&mut self, lists: &[&DecalList], view: &[f32; 16], projection: &[f32; 16], trace: bool)
+        -> (pdx::PresetFrame, Vec<(DecalNamespace, u32)>)
+    {
+        let freed = if self.presets.follow(lists) { self.release_presets() } else { Vec::new() };
+        let (table, ids, materials, records) = (&mut self.presets, &mut self.preset_ids, &mut self.materials, &mut self.records);
+        let start = records.len();
+        let room = ml::MAX_DECALS.saturating_sub(start);
+        if !trace && let Some(frame) = table.reuse(view, projection, room, records) {
+            self.withheld += frame.withheld;
+            return (frame, freed);
+        }
+        let (rows, defs) = (&table.rows, &mut table.defs);
+        let frame = pdx::pack_frame(
+            lists.iter().flat_map(|l| l.iter()).zip(rows),
+            view,
+            projection,
+            |d, def| {
+                let Def { def, key, ids: slots, .. } = &mut defs[def];
+                let ids = *slots.get_or_insert_with(|| {
+                    *ids.entry(key.clone()).or_insert_with(|| {
+                        let (paths, flags) = def.request();
+                        materials.request(&paths, flags)
+                    })
+                });
+                EcsDecal::construct(def, ids, d.visibility_tier)
+            },
+            |r| (records.len() < ml::MAX_DECALS).then(|| { records.push(r); records.len() - 1 }),
+            trace,
+        );
+        if !trace {
+            table.keep(view, projection, room, &records[start..], &frame);
+        }
+        self.withheld += frame.withheld;
+        (frame, freed)
+    }
+
+    fn release_presets(&mut self) -> Vec<(DecalNamespace, u32)> {
+        let live: BTreeSet<&pdx::MaterialKey> = self.presets.defs.iter().map(|d| &d.key).collect();
+        let before = self.materials.requested.clone();
+        let stale: Vec<pdx::MaterialKey> = self.preset_ids.keys().filter(|k| !live.contains(k)).cloned().collect();
+        for k in stale {
+            if let Some(ids) = self.preset_ids.remove(&k) {
+                if let Err(e) = self.materials.release(&ids) {
+                    eprintln!("906 preset decal material release: {}", e.0);
+                }
+            }
+        }
+        before
+            .iter()
+            .filter(|(n, s, _)| !self.materials.requested.iter().any(|(n2, s2, _)| n2 == n && s2 == s))
+            .map(|(n, s, _)| (*n, *s))
+            .collect()
+    }
+
+    /// Wave 1 compatibility wrapper until scene.rs switches to [`Self::add_preset_lists`].
     pub fn add_presets(&mut self, decals: &[&PieceDecal], view: &[f32; 16], projection: &[f32; 16], trace: bool)
-        -> (pdx::PresetFrame, Vec<(DecalNamespace, u32)>) {
-        let resident: std::collections::HashSet<usize> = decals.iter().map(|d| std::sync::Arc::as_ptr(&d.definition) as usize).collect();
-        self.preset_defs.retain(|k, _| resident.contains(k));
+        -> (pdx::PresetFrame, Vec<(DecalNamespace, u32)>)
+    {
+        let mut defs: Vec<(DecalDefinition, pdx::MaterialKey)> = Vec::new();
+        let mut index = std::collections::HashMap::new();
+        let mut rows = Vec::with_capacity(decals.len());
         for d in decals {
-            self.preset_defs.entry(std::sync::Arc::as_ptr(&d.definition) as usize).or_insert_with(|| {
+            let at = std::sync::Arc::as_ptr(&d.definition) as usize;
+            let def = *index.entry(at).or_insert_with(|| {
                 let def = DecalDefinition::from_json(&d.definition);
                 let key = pdx::material_key(&def);
-                (d.definition.clone(), def, key)
+                defs.push((def, key));
+                defs.len() as u32 - 1
             });
+            rows.push(Row { corners: pdx::corners(&pdx::world_f32(&d.world)), def });
         }
-        let live: BTreeSet<&pdx::MaterialKey> = self.preset_defs.values().map(|(_, _, k)| k).collect();
+        let live: BTreeSet<&pdx::MaterialKey> = defs.iter().map(|(_, k)| k).collect();
         let before = self.materials.requested.clone();
         let stale: Vec<pdx::MaterialKey> = self.preset_ids.keys().filter(|k| !live.contains(k)).cloned().collect();
         for k in stale {
@@ -167,9 +223,9 @@ impl FrameDecals {
         }
         let freed = before.iter().filter(|(n, s, _)| !self.materials.requested.iter().any(|(n2, s2, _)| n2 == n && s2 == s))
             .map(|(n, s, _)| (*n, *s)).collect();
-        let (defs, ids, materials, records) = (&self.preset_defs, &mut self.preset_ids, &mut self.materials, &mut self.records);
-        let frame = pdx::pack_frame(decals.iter().copied(), view, projection, |d| {
-            let (_, def, key) = &defs[&(std::sync::Arc::as_ptr(&d.definition) as usize)];
+        let (ids, materials, records) = (&mut self.preset_ids, &mut self.materials, &mut self.records);
+        let frame = pdx::pack_frame(decals.iter().copied().zip(&rows), view, projection, |d, def| {
+            let (def, key) = &defs[def];
             let ids = *ids.entry(key.clone()).or_insert_with(|| { let (paths, flags) = def.request(); materials.request(&paths, flags) });
             EcsDecal::construct(def, ids, d.visibility_tier)
         }, |r| (records.len() < ml::MAX_DECALS).then(|| { records.push(r); records.len() - 1 }), trace);
@@ -332,7 +388,14 @@ impl TerrainReceiver {
         })
     }
 
-    /// receives_decals: [`FrameDecals::add_presets`]; freed slots are uploaded again on their next use.
+    pub fn add_preset_lists(&mut self, lists: &[&DecalList], view: &[f32; 16], projection: &[f32; 16], trace: bool) -> pdx::PresetFrame {
+        let (frame, freed) = self.frame.add_preset_lists(lists, view, projection, trace);
+        for (ns, slot) in freed {
+            self.uploaded.remove(&(ns as u8, slot));
+        }
+        frame
+    }
+
     pub fn add_presets(&mut self, decals: &[&PieceDecal], view: &[f32; 16], projection: &[f32; 16], trace: bool) -> pdx::PresetFrame {
         let (frame, freed) = self.frame.add_presets(decals, view, projection, trace);
         for (ns, slot) in freed {
@@ -384,5 +447,47 @@ mod tests {
         assert_eq!(packed.data[224..], base.data);
         assert!(prepend(&base, &[[0;112];64]).is_err());
         assert!(prepend(&packed, &rows).is_err());
+    }
+
+    #[test]
+    fn preset_table_reuses_two_cameras_and_drops_released_pieces() {
+        let ident: [f32; 16] = std::array::from_fn(|i| if i % 5 == 0 { 1.0 } else { 0.0 });
+        let mut alt = ident;
+        alt[12] = 0.001;
+        let def = Arc::new(serde_json::json!({
+            "diffuseMap": "a/m0_ALB.texture", "ormMap": "a/m0_ORM.texture", "normalMap": "a/m0_NRM.texture",
+            "applyToAlbedo": true, "applyToNormal": true, "applyToOcclusion": true,
+            "applyToRoughness": true, "applyToMetalness": true, "heightFade": 0.1
+        }));
+        let make_piece = |x: f64| -> DecalList {
+            Arc::new(vec![PieceDecal {
+                preset: true, window: (0, 0), entity: "d0".into(), id: 0, source: "test".into(),
+                definition: def.clone(), visibility_tier: None,
+                world: [[0.2, 0., 0., 0.], [0., 0.2, 0., 0.], [0., 0., 0.2, 0.], [x, 0., 0.5, 1.]],
+            }])
+        };
+        let a = make_piece(0.0);
+        let gone = Arc::downgrade(&a);
+        let mut frame = FrameDecals::default();
+        frame.begin();
+        let (f0, _) = frame.add_preset_lists(&[&a], &ident, &ident, false);
+        assert!(!f0.reused && f0.appended == 1);
+        let expected = frame.records().to_vec();
+        frame.begin();
+        let (f1, _) = frame.add_preset_lists(&[&a], &ident, &alt, false);
+        assert!(!f1.reused);
+        frame.begin();
+        let (f2, _) = frame.add_preset_lists(&[&a], &ident, &ident, false);
+        assert!(f2.reused && frame.records() == expected.as_slice());
+        frame.begin();
+        let (f3, _) = frame.add_preset_lists(&[&a], &ident, &alt, false);
+        assert!(f3.reused);
+        drop(a);
+        assert!(gone.upgrade().is_none());
+        let b = make_piece(0.1);
+        frame.begin();
+        let (f4, _) = frame.add_preset_lists(&[&b], &ident, &ident, false);
+        assert!(!f4.reused);
+        assert_eq!(std::mem::size_of::<Row>(), 132);
     }
 }

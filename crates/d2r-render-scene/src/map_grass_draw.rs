@@ -249,7 +249,7 @@ impl GrassDraw {
         let mk = |e: &[BindGroupLayoutEntry]| device.create_bind_group_layout(&BindGroupLayoutDescriptor { label: Some("grass draw"), entries: e });
         let vis_layouts = [mk(&g0), mk(&g1), mk(&vis_g2), mk(&vis_g3)];
         let lit_layouts = [mk(&g0), mk(&g1), mk(&lit_g2), mk(&lit_g3)];
-        let module = |label, text: &str| crate::shader_checks::module(&device, ShaderModuleDescriptor { label: Some(label), source: ShaderSource::Wgsl(text.into()) });
+        let module = |label, text: &str| crate::shader_checks::game_module(&device, ShaderModuleDescriptor { label: Some(label), source: ShaderSource::Wgsl(text.into()) });
         let pipeline = |label, layouts: &[BindGroupLayout; 4], vs: &ShaderModule, fs: &ShaderModule, targets: &[Option<ColorTargetState>], depth: DepthStencilState| {
             let pl = device.create_pipeline_layout(&PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[Some(&layouts[0]), Some(&layouts[1]), Some(&layouts[2]), Some(&layouts[3])], immediate_size: 0 });
             device.create_render_pipeline(&RenderPipelineDescriptor { label: Some(label), layout: Some(&pl), vertex: VertexState { module: vs, entry_point: Some("main"), compilation_options: Default::default(), buffers: &[] }, primitive: strip.primitive, depth_stencil: Some(depth), multisample: MultisampleState::default(), fragment: Some(FragmentState { module: fs, entry_point: Some("main"), compilation_options: Default::default(), targets }), multiview_mask: None, cache: None })
@@ -259,9 +259,9 @@ impl GrassDraw {
             // 878d + drharro: reversed-Z visibility pass uses strict Greater (clear 0) so
             // non-deterministic `imm_atomic_iadd` blade append order never flickers equal-depth overlapping blades;
             // the lighting pass keeps Equal against the winning visibility depth.
-            DepthStencilState { format: crate::map_terrain::scene_depth_format() /* depth24 */, depth_write_enabled: Some(true), depth_compare: Some(CompareFunction::Greater), stencil: Default::default(), bias: Default::default() });
+            DepthStencilState { format: crate::scene_marks::scene_depth_format(device), depth_write_enabled: Some(true), depth_compare: Some(CompareFunction::Greater), stencil: Default::default(), bias: Default::default() });
         let lit = pipeline("grass original lighting", &lit_layouts, &crate::shader_checks::depth_vertex_wgsl(device, "grass VS b39b1faa (lighting link)", &p.lit_vs)?, &module("grass PS 332a05da", &p.lit_fs), &[target(crate::formats::hdr_format()), crate::formats::grass_normal_target().then(|| target(TextureFormat::Rgba16Float).unwrap())],
-            DepthStencilState { format: crate::map_terrain::scene_depth_format() /* depth24 */, depth_write_enabled: Some(false), depth_compare: Some(CompareFunction::Equal), stencil: Default::default(), bias: Default::default() });
+            DepthStencilState { format: crate::scene_marks::scene_depth_format(device), depth_write_enabled: Some(false), depth_compare: Some(CompareFunction::Equal), stencil: Default::default(), bias: Default::default() });
         // perf sprint: the full-screen lighting forms (made only for the chosen mode).
         let mode = lit_mode();
         let full = (mode != LitMode::Replay).then(|| {

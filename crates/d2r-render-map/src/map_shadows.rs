@@ -2629,7 +2629,7 @@ impl TerrainShadowPipeline {
     pub fn new_order(device: &wgpu::Device, terrain: &TerrainPrograms, shadow: &TerrainShadowProgram, targets: &ShadowTargets, last: bool) -> Result<Self> {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let vertex = terrain.vertex_shader(device, last)?;
-        let fragment = crate::shader_checks::module(&device, wgpu::ShaderModuleDescriptor { label: Some("895 original Terrain PS, t39 physical"), source: wgpu::ShaderSource::Wgsl(shadow.pixel_wgsl.as_str().into()) });
+        let fragment = crate::shader_checks::game_module(&device, wgpu::ShaderModuleDescriptor { label: Some("895 original Terrain PS, t39 physical"), source: wgpu::ShaderSource::Wgsl(shadow.pixel_wgsl.as_str().into()) });
         let mut entries = terrain_layout_entries();
         let fs = wgpu::ShaderStages::FRAGMENT;
         entries.push(vec![

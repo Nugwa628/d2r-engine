@@ -89,7 +89,7 @@ impl StandardPipeline {
         let (vs, vs_entry) = self.ghost_vertex_shader.clone().ok_or_else(|| bad("roof ghost rows need the naga Standard VS (not the Vulkan passthrough route)"))?;
         need(weighted.vertex.bindings == self.vertex_bindings, "weighted vs_models_v binds the Standard VS bindings")?;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = |ir: &naga::Module, label| crate::shader_checks::module(device, wgpu::ShaderModuleDescriptor {
+        let module = |ir: &naga::Module, label| crate::shader_checks::game_module(device, wgpu::ShaderModuleDescriptor {
             label: Some(label), source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(ir.clone())),
         });
         let ps = module(&weighted.fragment.module, "roof-ghost ps_models_p weighted (fade row 0x1000000)");
@@ -119,7 +119,7 @@ impl StandardPipeline {
             },
             primitive: standard_primitive(mirrored),
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: crate::map_terrain::scene_depth_format(),
+                format: crate::depth_copy::PRIVATE_DEPTH,
                 depth_write_enabled: Some(layer),
                 depth_compare: Some(if layer { crate::map_terrain::HOST_DEPTH.compare() } else { wgpu::CompareFunction::Equal }),
                 stencil: Default::default(),
@@ -172,7 +172,7 @@ impl StandardPipeline {
                     },
                     primitive: standard_primitive(mirrored),
                     depth_stencil: Some(wgpu::DepthStencilState {
-                        format: crate::map_terrain::scene_depth_format(),
+                        format: crate::scene_marks::scene_depth_format(device),
                         depth_write_enabled: Some(false),
                         depth_compare: Some(crate::map_terrain::HOST_DEPTH.compare()),
                         stencil: Default::default(),
@@ -436,6 +436,10 @@ impl StandardWindow {
             crate::frame_upload::write(&self.gpu.1, &g.buffer, (run.start * 1536) as u64, &staged);
         }
     }
+    pub fn root16_row(&self, i: usize) -> Vec<u8> {
+        let mask = self.light_masks.as_deref().filter(|_| self.masks_bound).and_then(|p| p[i]);
+        compose_roots16(std::iter::once((self.facts.models[i].root16.as_slice(), mask)), self.decal_bit)
+    }
     /// Draws in the layered fade pass (`fade < 1`).
     pub fn has_ghost(&self) -> bool {
         self.ghost.as_ref().is_some_and(|g| g.values.values().any(|v| v.0 < 1.0))
@@ -464,16 +468,23 @@ impl StandardWindow {
     }
     /// Fade rows 0x800000 and 0x1000000 in one pass (colour = the weighted targets, depth = the layer depth): per sort
     /// group the layer depth of every item, then the weighted colour of every item.
-    pub fn record_ghost(&self, pass: &mut wgpu::RenderPass<'_>, offsets: &[u32]) -> usize {
-        let Some(g) = &self.ghost else { return 0 };
+    pub fn record_ghost(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        offsets: &[u32],
+        other_groups: &std::collections::BTreeSet<u32>,
+        other: &dyn Fn(&mut wgpu::RenderPass<'_>, u32, bool) -> usize,
+    ) -> usize {
         let items = self.ghost_draws();
-        let mut start = 0;
-        while start < items.len() {
-            let group = items[start].0;
+        let groups: std::collections::BTreeSet<u32> = items.iter().map(|x| x.0).chain(other_groups.iter().copied()).collect();
+        let (mut start, mut others) = (0, 0);
+        for group in groups {
             let end = start + items[start..].iter().take_while(|x| x.0 == group).count();
-            for rows in [&g.rows.depth, &g.rows.weighted] {
+            for layer in [true, false] {
                 let mut mirrored = None;
                 for &(_, k, di) in &items[start..end] {
+                    let Some(g) = &self.ghost else { break };
+                    let rows = if layer { &g.rows.depth } else { &g.rows.weighted };
                     let d = &self.draws[di];
                     if mirrored != Some(d.mirrored) {
                         mirrored = Some(d.mirrored);
@@ -486,20 +497,24 @@ impl StandardWindow {
                     pass.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..d.count, 0, 0..1);
                 }
+                let n = other(pass, group, layer);
+                others += if layer { 0 } else { n };
             }
             start = end;
         }
-        items.len()
+        items.len() + others
     }
-    /// Stages the dither's private frame roots: this frame's own banks with CB3[37] (root 17 row 37) = the
-    /// linear-depth camera row and CB10[53] (root 24 row 53) = the linear-depth range.
     pub fn stage_ghost_dither(&self, camera_row: &[u8], range_row: [f32; 4]) -> bool {
-        let (Some(g), Some(own)) = (&self.ghost, &self.own) else { return false };
-        let Some(d) = &g.dither else { return false };
-        if !self.has_ghost() || own.last_roots.is_empty() || own.last_roots.iter().any(Option::is_none) {
+        let Some(d) = self.ghost.as_ref().and_then(|g| g.dither.as_ref()) else { return false };
+        self.has_ghost() && self.write_dither_rows(&d.bank, &mut d.staged.lock().unwrap(), camera_row, range_row)
+    }
+    pub fn write_dither_banks(&self, bank: &wgpu::Buffer, camera_row: &[u8], range_row: [f32; 4]) -> bool {
+        self.write_dither_rows(bank, &mut vec![], camera_row, range_row)
+    }
+    fn write_dither_rows(&self, bank: &wgpu::Buffer, staged: &mut Vec<u8>, camera_row: &[u8], range_row: [f32; 4]) -> bool {
+        let Some(own) = self.own.as_ref().filter(|o| !o.last_roots.is_empty() && o.last_roots.iter().all(Option::is_some)) else {
             return false;
-        }
-        let mut staged = d.staged.lock().unwrap();
+        };
         let total = own.last_roots.len() * BANK_BYTES;
         if staged.len() != total {
             staged.resize(total, 0);
@@ -519,7 +534,7 @@ impl StandardWindow {
                 staged[range + j * 4..range + j * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }
         }
-        crate::frame_upload::write(&self.gpu.1, &d.bank, 0, &staged);
+        crate::frame_upload::write(&self.gpu.1, bank, 0, staged);
         true
     }
     /// Fade row 0x20000000 (colour = the R32Float linear depth, MIN; depth = the scene depth, read only).

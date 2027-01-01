@@ -39,6 +39,7 @@ pub mod stamp_order; // grassref hook: stamp selector visit order (newest first,
 pub mod game_ring; // grassref GR1: game terrain ring; its session anchor (last reset origin) sets the window ring phase (D2R_RING_ANCHOR=0 off)
 pub mod model_import;
 pub mod object_pose;
+pub mod skin_source;
 pub mod object_anim; // Per-mode object (door) poses on the clip clock
 pub mod automap; // In-game overlay map cells and room reveal
 mod d2moo_tables;

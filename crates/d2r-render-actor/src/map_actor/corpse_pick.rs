@@ -379,7 +379,7 @@ fn fast_cursor_pick_matches_legacy_depth_and_hits() {
             v([1.0, -1.0, 0.0], [0, 1, 0, 0], [0.5, 0.5, 0.0, 0.0]),
             v([0.0, 1.5, 0.2], [1, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]),
         ],
-        indices: vec![0, 1, 2],
+        indices: vec![0, 1, 2].into(),
         groups: vec![ActorGroup {
             first_index: 0,
             index_count: 3,
@@ -400,7 +400,7 @@ fn fast_cursor_pick_matches_legacy_depth_and_hits() {
             v([3.2, -0.5, -0.3], [1, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]),
             v([2.6, 0.9, -0.1], [1, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]),
         ],
-        indices: vec![0, 1, 2],
+        indices: vec![0, 1, 2].into(),
         groups: vec![ActorGroup {
             first_index: 0,
             index_count: 3,

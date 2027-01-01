@@ -140,6 +140,7 @@ impl StandardWindow {
         // The receiver draws own no group 1 recipes: this window keeps the stand-in fade.
         self.ghost_rows = None;
         self.ghost = None;
+        self.inst = None;
         Ok(n)
     }
 }

@@ -719,14 +719,15 @@ struct Gpu {
     hdr_view: wgpu::TextureView,
     ao_view: wgpu::TextureView,
     depth_rt: Vec<Vec<wgpu::TextureView>>, // [mip][depth_slot]
-    ping_view: wgpu::TextureView,
-    pong_view: wgpu::TextureView,
+    ping: Vec<(wgpu::Texture, wgpu::TextureView)>,
+    pong: Vec<(wgpu::Texture, wgpu::TextureView)>,
+    stages: Vec<Vec<AoStep>>,
     slice_views: Vec<wgpu::TextureView>,
     linearize_group: wgpu::BindGroup,
     prepare_group: wgpu::BindGroup,
     mip_groups: Vec<wgpu::BindGroup>,
     generate_groups: Vec<wgpu::BindGroup>,
-    blur_groups: Vec<[wgpu::BindGroup; 2]>, // [active_slot][source ping, pong]
+    blur_groups: Vec<[wgpu::BindGroup; 2]>, // [active_slot][source ping, pong] of the slot's lane
     apply_group: wgpu::BindGroup,
     cleared: bool,
     timing: Option<crate::map_smaa::Timing>,
@@ -935,8 +936,12 @@ impl MapAssao {
         if !g.cleared {
             // First-creation clears: ping 1, pong 0, AO array slices 1.
             let white = wgpu::LoadOp::Clear(wgpu::Color::WHITE);
-            encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("ASSAO creation clear ping"), color_attachments: &[rt(&g.ping_view, white)], ..Default::default() });
-            encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("ASSAO creation clear pong"), color_attachments: &[rt(&g.pong_view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT))], ..Default::default() });
+            for (_, v) in &g.ping {
+                encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("ASSAO creation clear ping"), color_attachments: &[rt(v, white)], ..Default::default() });
+            }
+            for (_, v) in &g.pong {
+                encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("ASSAO creation clear pong"), color_attachments: &[rt(v, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT))], ..Default::default() });
+            }
             for v in &g.slice_views {
                 encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("ASSAO creation clear AO slice"), color_attachments: &[rt(v, white)], ..Default::default() });
             }
@@ -972,26 +977,39 @@ impl MapAssao {
                 draw(encoder, "ORIGINAL assao_prepare_depth_mip", &rts, Pass::DepthMip, &g.mip_groups[m - 1], vp, None);
             }
         }
-        let blurs = g.plan.blur_passes;
-        for (slot, &p) in g.plan.slices().iter().enumerate() {
-            // Generate and blur shaders have no discard instructions and write full-screen quads.
-            draw(encoder, "ORIGINAL assao_generate", &[rt(&g.ping_view, clear0)], Pass::Generate, &g.generate_groups[slot], g.half, None);
-            // Intel schedule: wide blurs first (max(0, blurs - 2)), final blur into slice p.
-            let mut wide = g.plan.wide_blur_passes();
-            let mut src_ping = true;
-            for i in 0..blurs {
-                let pass = if g.plan.non_smart_blur {
-                    Pass::BlurNonSmart
-                } else if wide > 0 {
-                    wide -= 1;
-                    Pass::BlurWide
-                } else {
-                    Pass::BlurSmart
+        let step_load = if g.ping.len() > 1 { clear0 } else { wgpu::LoadOp::Load };
+        for stage in &g.stages {
+            // Batch resource transitions across independent lanes so quarter-res passes overlap.
+            let to = |texture, state| wgpu::TextureTransition { texture, selector: None, state };
+            let mut changes = Vec::with_capacity(8);
+            for step in stage {
+                changes.push(match step.source {
+                    AoSource::Depths => to(&g.textures[5 + step.slot], wgpu::TextureUses::RESOURCE),
+                    AoSource::Ping(l) => to(&g.ping[l].0, wgpu::TextureUses::RESOURCE),
+                    AoSource::Pong(l) => to(&g.pong[l].0, wgpu::TextureUses::RESOURCE),
+                });
+                match step.target {
+                    AoTarget::Ping(l) => changes.push(to(&g.ping[l].0, wgpu::TextureUses::COLOR_TARGET)),
+                    AoTarget::Pong(l) => changes.push(to(&g.pong[l].0, wgpu::TextureUses::COLOR_TARGET)),
+                    AoTarget::Slice(_) if step.slot == stage[0].slot => {
+                        changes.push(to(&g.textures[3], wgpu::TextureUses::COLOR_TARGET));
+                    }
+                    AoTarget::Slice(_) => {}
+                }
+            }
+            encoder.transition_resources(std::iter::empty(), changes.into_iter());
+            for step in stage {
+                let (label, group) = match step.source {
+                    AoSource::Depths => ("ORIGINAL assao_generate", &g.generate_groups[step.slot]),
+                    AoSource::Ping(_) => ("ORIGINAL assao_blur", &g.blur_groups[step.slot][0]),
+                    AoSource::Pong(_) => ("ORIGINAL assao_blur", &g.blur_groups[step.slot][1]),
                 };
-                let target = if i + 1 == blurs { &g.slice_views[p] } else if src_ping { &g.pong_view } else { &g.ping_view };
-                let group = &g.blur_groups[slot][if src_ping { 0 } else { 1 }];
-                draw(encoder, "ORIGINAL assao_blur", &[rt(target, clear0)], pass, group, g.half, None);
-                src_ping = !src_ping;
+                let target = match step.target {
+                    AoTarget::Ping(l) => &g.ping[l].1,
+                    AoTarget::Pong(l) => &g.pong[l].1,
+                    AoTarget::Slice(p) => &g.slice_views[p],
+                };
+                draw(encoder, label, &[rt(target, step_load)], step.program, group, g.half, None);
             }
         }
         draw(encoder, "ORIGINAL assao_apply (F360 *= f, FA40 = f)", &[rt(&g.hdr_view, wgpu::LoadOp::Load), rt(&g.ao_view, wgpu::LoadOp::Clear(wgpu::Color::WHITE))], Pass::Apply, &g.apply_group, g.size, ts_last);
@@ -1064,6 +1082,87 @@ impl MapAssao {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AoSource {
+    Depths,
+    Ping(usize),
+    Pong(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AoTarget {
+    Ping(usize),
+    Pong(usize),
+    Slice(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AoStep {
+    slot: usize,
+    program: Pass,
+    source: AoSource,
+    target: AoTarget,
+}
+
+fn build_ao_stages(plan: AoPassPlan, together: bool) -> Vec<Vec<AoStep>> {
+    let blurs = plan.blur_passes;
+    let wide = plan.wide_blur_passes();
+    let steps = |(slot, &slice): (usize, &usize)| -> Vec<AoStep> {
+        let lane = if together { slot } else { 0 };
+        let mut out = vec![AoStep {
+            slot,
+            program: Pass::Generate,
+            source: AoSource::Depths,
+            target: AoTarget::Ping(lane),
+        }];
+        for i in 0..blurs {
+            let (source, next) = if i % 2 == 0 {
+                (AoSource::Ping(lane), AoTarget::Pong(lane))
+            } else {
+                (AoSource::Pong(lane), AoTarget::Ping(lane))
+            };
+            let program = if plan.non_smart_blur {
+                Pass::BlurNonSmart
+            } else if i < wide {
+                Pass::BlurWide
+            } else {
+                Pass::BlurSmart
+            };
+            out.push(AoStep {
+                slot,
+                program,
+                source,
+                target: if i + 1 == blurs {
+                    AoTarget::Slice(slice)
+                } else {
+                    next
+                },
+            });
+        }
+        out
+    };
+    let passes: Vec<_> = plan.slices().iter().enumerate().map(steps).collect();
+    if together && !passes.is_empty() {
+        (0..passes[0].len())
+            .map(|i| passes.iter().map(|p| p[i]).collect())
+            .collect()
+    } else {
+        passes.concat().into_iter().map(|s| vec![s]).collect()
+    }
+}
+
+fn leaves_pixels_out(words: &[u32]) -> bool {
+    let mut at = 5;
+    while at < words.len() {
+        let (length, op) = ((words[at] >> 16) as usize, words[at] & 0xffff);
+        if length == 0 || matches!(op, 252 | 4416 | 5380) {
+            return true;
+        }
+        at += length;
+    }
+    at != words.len()
+}
+
 impl Gpu {
     fn pipeline(&self, p: Pass) -> &wgpu::RenderPipeline {
         &self.pipelines.iter().find(|(q, _)| *q == p).expect("pipeline").1
@@ -1091,18 +1190,39 @@ impl Gpu {
             .iter()
             .map(|&slice| tex(&format!("ASSAO Half Depths[{slice}] R16_FLOAT"), half, 1, mips, wgpu::TextureFormat::R16Float, rt))
             .collect();
-        let ping = tex("ASSAO ping R8G8", half, 1, 1, wgpu::TextureFormat::Rg8Unorm, rt);
-        let pong = tex("ASSAO pong R8G8", half, 1, 1, wgpu::TextureFormat::Rg8Unorm, rt);
+        let mut together = true;
+        for prog in &programs.programs {
+            if matches!(
+                prog.pass,
+                Pass::Generate | Pass::BlurNonSmart | Pass::BlurSmart | Pass::BlurWide
+            ) && leaves_pixels_out(spirv(&prog.pair.fragment)?)
+            {
+                together = false;
+                break;
+            }
+        }
+        let stages = build_ao_stages(plan, together);
+        let lanes = if together { plan.slices().len().max(1) } else { 1 };
         let final_ao = tex("ASSAO final AO array[4] R8G8", half, 4, 1, wgpu::TextureFormat::Rg8Unorm, rt);
         // textures[4] = FA40 (take_fa40); a live switch hands the previous one over.
         let ao = fa40.unwrap_or_else(|| tex("FA40 AO factor (R16Float host)", size, 1, 1, wgpu::TextureFormat::R16Float, rt | U::COPY_SRC));
         let v = |t: &wgpu::Texture| t.create_view(&Default::default());
+        let lane = |label: &str| -> Vec<_> {
+            (0..lanes)
+                .map(|_| tex(label, half, 1, 1, wgpu::TextureFormat::Rg8Unorm, rt))
+                .map(|t| {
+                    let view = v(&t);
+                    (t, view)
+                })
+                .collect()
+        };
+        let (ping, pong) = (lane("ASSAO ping R8G8"), lane("ASSAO pong R8G8"));
         let mip_view = |t: &wgpu::Texture, m: u32| t.create_view(&wgpu::TextureViewDescriptor { base_mip_level: m, mip_level_count: Some(1), ..Default::default() });
         let depth_rt: Vec<Vec<_>> = (0..mips).map(|m| depths.iter().map(|t| mip_view(t, m)).collect()).collect();
         let depth_all: Vec<_> = depths.iter().map(v).collect();
         let slice_views: Vec<_> = (0..4).map(|i| final_ao.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: i, array_layer_count: Some(1), ..Default::default() })).collect();
         let array_view = final_ao.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
-        let (linear_v, ping_v, pong_v, ao_v) = (v(&linear), v(&ping), v(&pong), v(&ao));
+        let (linear_v, ao_v) = (v(&linear), v(&ao));
         let hdr_view = v(hdr);
         // Samplers: s0 point clamp, s1 linear clamp, s2 point mirror, s3 point clamp.
         let clamp = wgpu::AddressMode::ClampToEdge;
@@ -1206,7 +1326,7 @@ impl Gpu {
         // Layout-defining resources (first instance of each pass).
         let lin_res = |d: &Decl| -> Result<R> {
             match (d.class, d.register) {
-                (RegisterClass::ShaderResource, 10) => Ok(R::Tex(depth.clone(), false)),
+                (RegisterClass::ShaderResource, 10) => Ok(R::Tex(crate::scene_marks::depth_read_view(depth), false)),
                 (RegisterClass::Sampler, 0) => Ok(R::Smp(s0.clone(), false)),
                 _ => common(d, &cb4b[0]).ok_or_else(|| missing(d, Pass::Linearize)),
             }
@@ -1240,8 +1360,8 @@ impl Gpu {
                 }
             }
         };
-        let blur_res = |cb4_slice: usize, from_ping: bool| {
-            let (ping_v, pong_v) = (&ping_v, &pong_v);
+        let blur_res = |slot: usize, cb4_slice: usize, from_ping: bool| {
+            let (ping_v, pong_v) = (&ping[slot % lanes].1, &pong[slot % lanes].1);
             let common = &common;
             let cb4b = &cb4b;
             move |d: &Decl| -> Result<R> {
@@ -1265,7 +1385,7 @@ impl Gpu {
                 Pass::PrepareDepths => &prep_res,
                 Pass::DepthMip => &mip_res(1),
                 Pass::Generate => &gen_res(0, 0),
-                Pass::BlurNonSmart | Pass::BlurSmart | Pass::BlurWide => &blur_res(0, true),
+                Pass::BlurNonSmart | Pass::BlurSmart | Pass::BlurWide => &blur_res(0, 0, true),
                 Pass::Apply => &apply_res,
             };
             // Blur v1/v2 declare the same set: the wide pipeline shares the smart layout (and groups).
@@ -1275,7 +1395,7 @@ impl Gpu {
                 _ => layout_of(&prog.ps, fs, first)?,
             };
             let module = |s: &PreparedShader| -> Result<(wgpu::ShaderModule, String)> {
-                Ok((crate::shader_checks::module(&device, wgpu::ShaderModuleDescriptor { label: Some("original ASSAO program"), source: wgpu::ShaderSource::SpirV(Cow::Borrowed(spirv(s)?)) }), s.entry_point().map_err(bad)?.to_owned()))
+                Ok((crate::shader_checks::game_module(&device, wgpu::ShaderModuleDescriptor { label: Some("original ASSAO program"), source: wgpu::ShaderSource::SpirV(Cow::Borrowed(spirv(s)?)) }), s.entry_point().map_err(bad)?.to_owned()))
             };
             let (vm, ve) = module(&prog.pair.vertex)?;
             let (fm, fe) = module(&prog.pair.fragment)?;
@@ -1318,7 +1438,8 @@ impl Gpu {
         let blur_groups = plan
             .slices()
             .iter()
-            .map(|&p| Ok([group_of(pl(blur_base), ps(blur_base), &blur_res(p, true))?, group_of(pl(blur_base), ps(blur_base), &blur_res(p, false))?]))
+            .enumerate()
+            .map(|(slot, &p)| Ok([group_of(pl(blur_base), ps(blur_base), &blur_res(slot, p, true))?, group_of(pl(blur_base), ps(blur_base), &blur_res(slot, p, false))?]))
             .collect::<Result<Vec<_>>>()?;
         let apply_group = group_of(pl(Pass::Apply), ps(Pass::Apply), &apply_res)?;
         let timing = crate::map_smaa::Timing::new(device, queue, 1, "D2R_AMBIENT_OCCLUSION_GPU", "ASSAO");
@@ -1343,8 +1464,6 @@ impl Gpu {
             hdr_view,
             ao_view: ao_v,
             depth_rt,
-            ping_view: ping_v,
-            pong_view: pong_v,
             slice_views,
             linearize_group,
             prepare_group,
@@ -1354,7 +1473,10 @@ impl Gpu {
             apply_group,
             cleared: false,
             timing,
-            textures: [vec![linear, ping, pong, final_ao, ao], depths].concat(),
+            textures: [vec![linear, ping[0].0.clone(), pong[0].0.clone(), final_ao, ao], depths].concat(),
+            ping,
+            pong,
+            stages,
         })
     }
 }
@@ -1368,6 +1490,58 @@ mod tests {
     fn i(b: &[u8], row: usize, col: usize) -> i32 {
         i32::from_le_bytes(b[row * 16 + col * 4..row * 16 + col * 4 + 4].try_into().unwrap())
     }
+    #[test]
+    fn parallel_ao_stages_match_serial_slices() {
+        use std::collections::HashMap;
+        let slices = |stages: &[Vec<AoStep>]| {
+            let mut held: HashMap<(u8, usize), String> = HashMap::new();
+            let mut out = HashMap::new();
+            for s in stages.iter().flatten() {
+                let read = match s.source {
+                    AoSource::Depths => "depths".to_string(),
+                    AoSource::Ping(l) => held[&(0, l)].clone(),
+                    AoSource::Pong(l) => held[&(1, l)].clone(),
+                };
+                let made = format!("{:?}{}({read})", s.program, s.slot);
+                match s.target {
+                    AoTarget::Ping(l) => drop(held.insert((0, l), made)),
+                    AoTarget::Pong(l) => drop(held.insert((1, l), made)),
+                    AoTarget::Slice(p) => assert!(out.insert(p, made).is_none()),
+                }
+            }
+            out
+        };
+        for quality in [AoQuality::Low, AoQuality::Medium, AoQuality::High, AoQuality::VeryHigh] {
+            let plan = pass_plan(quality, false).unwrap();
+            let (side, serial) = (build_ao_stages(plan, true), build_ao_stages(plan, false));
+            assert_eq!(slices(&side), slices(&serial), "{quality:?}");
+            let count = plan.slices().len();
+            assert_eq!((side.len(), serial.len()), (plan.blur_passes as usize + 1, count * (plan.blur_passes as usize + 1)));
+            for stage in &side {
+                let targets: Vec<_> = stage.iter().map(|s| s.target).collect();
+                for (i, s) in stage.iter().enumerate() {
+                    assert!(!targets[..i].contains(&s.target), "{stage:?}");
+                    let read = match s.source {
+                        AoSource::Depths => continue,
+                        AoSource::Ping(l) => AoTarget::Ping(l),
+                        AoSource::Pong(l) => AoTarget::Pong(l),
+                    };
+                    assert!(!targets.contains(&read), "{stage:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spirv_discard_scanner_detects_kill_ops() {
+        let head = [0x0723_0203, 0x1_0300, 0, 9, 0];
+        let words = |tail: &[u32]| [&head[..], tail].concat();
+        assert!(!leaves_pixels_out(&words(&[2 << 16 | 17, 252, 1 << 16 | 253])));
+        assert!(leaves_pixels_out(&words(&[2 << 16 | 17, 1, 1 << 16 | 252])));
+        assert!(leaves_pixels_out(&words(&[1 << 16 | 5380])));
+        assert!(leaves_pixels_out(&words(&[0])) && leaves_pixels_out(&words(&[3 << 16 | 17, 1])));
+    }
+
     #[test]
     fn cb4_matches_the_reference_formulas() {
         // Values of raw/cb4_q3_q4_1920x1080_m00m11eq1.json (P00 = P11 = 1, zoom 1).

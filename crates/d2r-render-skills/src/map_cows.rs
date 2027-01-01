@@ -4854,10 +4854,12 @@ impl Cows {
         }
         let t = self.fur_weighted.as_ref().ok_or_else(|| crate::Error::Invalid("fur weighted targets".into()))?;
         let mut draws = 0;
+        let joined = crate::weighted_frame::join(encoder, &t.sum_view, &t.reveal_view, hdr);
         {
+            let [sum_load, reveal_load] = joined.unwrap_or([wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), wgpu::LoadOp::Clear(wgpu::Color::WHITE)]);
             let colors = [
-                Some(wgpu::RenderPassColorAttachment { view: &t.sum_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } }),
-                Some(wgpu::RenderPassColorAttachment { view: &t.reveal_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store } }),
+                Some(wgpu::RenderPassColorAttachment { view: &t.sum_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: sum_load, store: wgpu::StoreOp::Store } }),
+                Some(wgpu::RenderPassColorAttachment { view: &t.reveal_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: reveal_load, store: wgpu::StoreOp::Store } }),
             ];
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("1160 monster fur weighted 0x2 (one shared pair, HOST POLICY)"),
@@ -4871,7 +4873,11 @@ impl Cows {
                 }
             }
         }
-        t.resolve.encode(encoder, hdr, hdr_view)?;
+        if joined.is_some() {
+            crate::weighted_frame::drawn(draws);
+        } else {
+            t.resolve.encode(encoder, hdr, hdr_view)?;
+        }
         self.fur_weighted_cows_last_frame = ids.len();
         self.fur_weighted_draws_last_frame = draws;
         if !self.fur_weighted_reported {
@@ -5548,12 +5554,12 @@ mod tests {
         let mut checked = 0;
         let mut mismatches = Vec::new();
         for mesh in &pose.meshes {
-            for group in &mesh.groups {
+            for group in mesh.groups.iter() {
                 let mut matches = Vec::new();
                 for (path, model, imported) in &rows {
                     for part in &imported.parts {
                         let raw = &model.meshes[part.raw_mesh];
-                        if raw.name != mesh.name || raw.indices != mesh.indices
+                        if raw.name != mesh.name || raw.indices.as_slice() != mesh.indices.as_slice()
                             || part.group.1 * 3 != i64::from(group.first_index)
                             || part.group.2 * 3 != i64::from(group.index_count)
                         {

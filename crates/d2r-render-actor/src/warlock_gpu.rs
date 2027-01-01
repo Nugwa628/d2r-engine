@@ -548,14 +548,14 @@ impl WarlockOutlinePass {
             bind_group_layouts: &[Some(&outline_g0_layout), Some(&outline_g1_layout)],
             immediate_size: 0,
         });
-        let outline_vs_mod = crate::shader_checks::module(
+        let outline_vs_mod = crate::shader_checks::game_module(
             device,
             wgpu::ShaderModuleDescriptor {
                 label: Some("warlock outline vs_models_v#0"),
                 source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(programs.outline_vs.module.clone())),
             },
         );
-        let outline_ps_mod = crate::shader_checks::module(
+        let outline_ps_mod = crate::shader_checks::game_module(
             device,
             wgpu::ShaderModuleDescriptor {
                 label: Some("warlock outline ps_models_outline_p#0"),
@@ -583,7 +583,7 @@ impl WarlockOutlinePass {
             },
             primitive: sm::standard_primitive(false),
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: crate::map_terrain::scene_depth_format(),
+                format: crate::scene_marks::scene_depth_format(device),
                 depth_write_enabled: Some(false),
                 depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
@@ -619,7 +619,7 @@ impl WarlockOutlinePass {
             wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
             wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 12, shader_location: 3 },
         ];
-        let fs_vs_mod = crate::shader_checks::module(
+        let fs_vs_mod = crate::shader_checks::game_module(
             device,
             wgpu::ShaderModuleDescriptor {
                 label: Some("warlock outline vs_fullscreen_v#0"),
@@ -643,7 +643,7 @@ impl WarlockOutlinePass {
             bind_group_layouts: &[Some(&fs_g0_layout), Some(&blur_ps_layout)],
             immediate_size: 0,
         });
-        let blur_ps_mod = crate::shader_checks::module(
+        let blur_ps_mod = crate::shader_checks::game_module(
             device,
             wgpu::ShaderModuleDescriptor {
                 label: Some("warlock outline ps_outline_blur_p#0"),
@@ -701,14 +701,14 @@ impl WarlockOutlinePass {
             bind_group_layouts: &[Some(&fs_g0_layout), Some(&combine_ps_layout)],
             immediate_size: 0,
         });
-        let combine_vs_mod = crate::shader_checks::module(
+        let combine_vs_mod = crate::shader_checks::game_module(
             device,
             wgpu::ShaderModuleDescriptor {
                 label: Some("warlock combine vs_fullscreen_v#0"),
                 source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(programs.combine_vs.module.clone())),
             },
         );
-        let combine_ps_mod = crate::shader_checks::module(
+        let combine_ps_mod = crate::shader_checks::game_module(
             device,
             wgpu::ShaderModuleDescriptor {
                 label: Some("warlock combine ps_combine_p#0"),

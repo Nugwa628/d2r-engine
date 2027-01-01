@@ -563,7 +563,7 @@ mod tests {
         let mvp = mul(&world, &vp);
         let mut points = Vec::new();
         for mesh in weapon.models.drawable_meshes(0) {
-            for g in &mesh.groups {
+            for g in mesh.groups.iter() {
                 let first = g.first_index as usize;
                 for tri in mesh.indices[first..first + g.index_count as usize].chunks_exact(3) {
                     let mut centroid = [0.; 2];

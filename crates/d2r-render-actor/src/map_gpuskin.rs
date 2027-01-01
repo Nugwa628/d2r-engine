@@ -156,10 +156,10 @@ impl SkinPipeline {
             },
             primitive: crate::map_standard::standard_primitive(false),
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: crate::map_terrain::scene_depth_format(),
+                format: crate::scene_marks::scene_depth_format(device),
                 depth_write_enabled: Some(true),
                 depth_compare: Some(crate::map_terrain::HOST_DEPTH.compare()),
-                stencil: Default::default(),
+                stencil: crate::scene_marks::marks_units(crate::scene_marks::scene_depth_format(device)),
                 bias: Default::default(),
             }),
             multisample: Default::default(),
@@ -184,7 +184,7 @@ impl SkinPipeline {
         vs4: &StandardStage,
         label: &str,
     ) -> Result<wgpu::RenderPipeline> {
-        let vs = crate::shader_checks::module(
+        let vs = crate::shader_checks::game_module(
             device,
             wgpu::ShaderModuleDescriptor {
                 label: Some("original vs_models_v key 4 (ActorVertex4)"),
@@ -212,7 +212,7 @@ impl SkinPipeline {
         need(vs4.bindings.iter().any(|r| r.binding == 2), "gpuskin: key-4 VS reads the CB2 palette")?;
         let e0: Vec<_> = vs4.bindings.iter().map(|r| crate::map_standard::layout_entry(r, wgpu::ShaderStages::VERTEX)).collect();
         let layout0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("key-4 actor group 0 (roots 0/3, palette, draw word)"), entries: &e0 });
-        let vs_module = crate::shader_checks::module(
+        let vs_module = crate::shader_checks::game_module(
             device,
             wgpu::ShaderModuleDescriptor {
                 label: Some("original vs_models_v key 4 (ActorVertex4)"),

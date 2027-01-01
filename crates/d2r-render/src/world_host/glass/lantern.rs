@@ -372,7 +372,7 @@ impl Probe {
         }
         assert_eq!(hdr.size(), depth.size());
         assert_eq!((hdr.width(), hdr.height()), (WIDTH as u32, HEIGHT as u32));
-        assert_eq!(depth.format(), TextureFormat::Depth32Float);
+        assert!(matches!(depth.format(), TextureFormat::Depth32Float | TextureFormat::Depth32FloatStencil8));
         let rgb_bytes = match hdr.format() {
             TextureFormat::Rg11b10Ufloat => 4,
             TextureFormat::Rgba16Float => 8,
@@ -438,7 +438,7 @@ impl Probe {
             }
             for (src, bpp, offset) in [(&color, rgb_bytes, 0), (&z, 4, PIXELS * rgb_bytes)] {
                 let mut copy = src.as_image_copy();
-                if src.format() == TextureFormat::Depth32Float {
+                if matches!(src.format(), TextureFormat::Depth32Float | TextureFormat::Depth32FloatStencil8) {
                     copy.aspect = wgpu::TextureAspect::DepthOnly;
                 }
                 encoder.copy_texture_to_buffer(

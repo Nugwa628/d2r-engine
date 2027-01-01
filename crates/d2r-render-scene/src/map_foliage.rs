@@ -1338,14 +1338,20 @@ impl PipelineState {
     }
 }
 pub fn pipeline_state() -> PipelineState {
-    state_with(&raw24_attributes(), 24)
+    pipeline_state_with(crate::map_terrain::scene_depth_format())
+}
+pub fn pipeline_state_with(depth: wgpu::TextureFormat) -> PipelineState {
+    state_with(depth, &raw24_attributes(), 24)
 }
 /// light1124 foliage20: the same original state (targets, blend, depth, primitive) for the
 /// stride-20 Foliage draws: only the vertex stream differs (raw20, stride 20).
 pub fn pipeline_state20() -> PipelineState {
-    state_with(&raw20_attributes(), 20)
+    pipeline_state20_with(crate::map_terrain::scene_depth_format())
 }
-fn state_with(attributes: &[src::Attribute], stride: u64) -> PipelineState {
+pub fn pipeline_state20_with(depth: wgpu::TextureFormat) -> PipelineState {
+    state_with(depth, &raw20_attributes(), 20)
+}
+fn state_with(depth: wgpu::TextureFormat, attributes: &[src::Attribute], stride: u64) -> PipelineState {
     let target = |b: Blend| wgpu::ColorTargetState {
         format: wgpu::TextureFormat::Rgba16Float,
         blend: Some(wgpu::BlendState {
@@ -1375,7 +1381,7 @@ fn state_with(attributes: &[src::Attribute], stride: u64) -> PipelineState {
     PipelineState {
         targets: [target(OIT[0]), target(OIT[1])],
         depth: wgpu::DepthStencilState {
-            format: crate::map_terrain::scene_depth_format(), // depth24
+            format: depth,
             depth_write_enabled: Some(false),
             depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: wgpu::StencilState::default(),

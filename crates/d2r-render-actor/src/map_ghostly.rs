@@ -124,8 +124,7 @@ mod gpu {
     }
     pub struct Targets {
         weighted: WeightedTargets,
-        depth: wgpu::Texture,
-        depth_view: wgpu::TextureView,
+        depth: crate::depth_copy::PrivateDepth,
     }
 
     /// The CPU inputs of one unit's Ghostly passes, taken on the frame thread
@@ -181,6 +180,7 @@ mod gpu {
     pub fn prepare(owner: &PreciseOwner, plan: &Plan) -> Result<Prepared> {
         let start = std::time::Instant::now();
         let (device, queue) = (owner.device(), owner.queue());
+        crate::depth_copy::PrivateDepth::warm(device);
         let limits = device.limits();
         let mut programs = BTreeMap::new();
         for material in plan.materials.keys() {
@@ -230,9 +230,8 @@ mod gpu {
             let (device, queue) = (owner.device(), owner.queue());
             let (vs,fs,source)=resolve_wgsl().map_err(Error::Invalid)?;
             let targets=WeightedTargets::with_retained_reveal(device,queue,extent,(&vs,&fs,&source))?;
-            let depth=device.create_texture(&wgpu::TextureDescriptor { label:Some("Ghostly layer depth"),size:wgpu::Extent3d {width:extent[0],height:extent[1],depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:crate::map_terrain::scene_depth_format(),usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::COPY_DST,texture_binding_view_dimension: None, view_formats:&[] });
-            let depth_view=depth.create_view(&Default::default());
-            Ok(Self { weighted: targets, depth, depth_view })
+            let size=wgpu::Extent3d {width:extent[0],height:extent[1],depth_or_array_layers:1};
+            Ok(Self { weighted: targets, depth: crate::depth_copy::PrivateDepth::new(device,size,"Ghostly layer depth") })
         }
     }
 
@@ -288,17 +287,16 @@ mod gpu {
             if let Some(hair) = hair { hair.record_ghost(&mut pass, Pass::Dither); }
         }
         pub fn encode(&self, hair: Option<&crate::map_hair::HairGpu>, encoder:&mut wgpu::CommandEncoder, opaque_depth:&wgpu::Texture, hdr:&wgpu::Texture, view:&wgpu::TextureView, excluded:&[(usize,u32)])->Result<()> {
-            encoder.copy_texture_to_texture(opaque_depth.as_image_copy(),self.targets.depth.as_image_copy(),self.targets.depth.size());
-            let ds=||wgpu::RenderPassDepthStencilAttachment{view:&self.targets.depth_view,depth_ops:Some(wgpu::Operations{load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}),stencil_ops:None};
             {
-                let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some(Pass::Depth.label()),color_attachments:&[],depth_stencil_attachment:Some(ds()),..Default::default()});
+                let mut pass=self.targets.depth.begin(encoder,opaque_depth,Pass::Depth.label());
                 for batch in &self.batches {batch[0].record_except(&mut pass,excluded);}
                 if let Some(hair) = hair { hair.record_ghost(&mut pass, Pass::Depth); }
             }
             {
                 let colour=|view,clear|Some(wgpu::RenderPassColorAttachment{view,depth_slice:None,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Clear(clear),store:wgpu::StoreOp::Store}});
                 let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some(Pass::Weighted.label()),
-                    color_attachments:&[colour(&self.targets.weighted.sum_view,wgpu::Color::TRANSPARENT),colour(&self.targets.weighted.reveal_view,wgpu::Color::WHITE)],depth_stencil_attachment:Some(ds()),..Default::default()});
+                    color_attachments:&[colour(&self.targets.weighted.sum_view,wgpu::Color::TRANSPARENT),colour(&self.targets.weighted.reveal_view,wgpu::Color::WHITE)],depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment{view:&self.targets.depth.view,
+                        depth_ops:Some(wgpu::Operations{load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}),stencil_ops:None}),..Default::default()});
                 for batch in &self.batches {batch[1].record_except(&mut pass,excluded);}
                 if let Some(hair) = hair { hair.record_ghost(&mut pass, Pass::Weighted); }
             }

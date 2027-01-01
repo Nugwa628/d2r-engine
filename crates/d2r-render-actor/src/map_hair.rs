@@ -273,6 +273,20 @@ pub fn palette_rows(pose: &[[f32; 16]], palette: &[u32], out: &mut Vec<u8>) -> R
     Ok(())
 }
 
+// Writes only the used current and previous pose slices of a bone palette, leaving zero-initialized tail entries untouched.
+pub fn write_palette(queue: &mut dyn crate::upload::Write, buf: &wgpu::Buffer, bones: usize, full: &[u8]) {
+    for r in palette_ranges(bones) {
+        queue.write(buf, r.start as u64, &full[r]);
+    }
+}
+
+fn palette_ranges(bones: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let at = [0, PREVIOUS_ENTRY * 48];
+    let whole = bones == PREVIOUS_ENTRY;
+    let ranges = if whole { [0..PALETTE_BYTES, 0..0] } else { at.map(|a| a..a + bones * 48) };
+    ranges.into_iter().filter(|r| !r.is_empty())
+}
+
 /// CB8 of mip dispatch `m` (1..=5): material bytes 0..0x5c, source mip at 0x5c,
 /// destination extent at 0x60, source extent at 0x70 (fallen-monster
 /// mip-constant proof of the original callback).
@@ -814,11 +828,11 @@ struct SharedHairMesh {
 /// immutable mesh vertex/index/material/draw-base buffers and the null-SRV zero images). Immutable once
 /// created, so every unit of a kind shares one copy (`Arc`) and it can be created off the frame thread.
 #[cfg(feature = "map-shadow")]
-pub struct HairShared {
-    dvs: crate::precise_stage::StagePayload,
-    dfs: crate::precise_stage::StagePayload,
-    ovs: crate::precise_stage::StagePayload,
-    ofs: crate::precise_stage::StagePayload,
+struct HairStages {
+    dvs: Vec<crate::precise_stage::ReceiptBinding>,
+    dfs: Vec<crate::precise_stage::ReceiptBinding>,
+    ovs: Vec<crate::precise_stage::ReceiptBinding>,
+    ofs: Vec<crate::precise_stage::ReceiptBinding>,
     wvs_bindings: Vec<crate::precise_stage::ReceiptBinding>,
     wfs_bindings: Vec<crate::precise_stage::ReceiptBinding>,
     dobj: crate::precise_stage::PreciseLayoutObjects,
@@ -827,10 +841,60 @@ pub struct HairShared {
     depth: wgpu::RenderPipeline,
     opaque: wgpu::RenderPipeline,
     weighted_pipeline: Option<wgpu::RenderPipeline>,
-    /// Why the weighted pass is withheld (when `weighted_pipeline` is None).
     weighted_err: String,
     pipelines_receipt: Value,
     weighted_fragment: Option<Value>,
+    compare_sites: usize,
+}
+
+#[cfg(any(test, feature = "map-shadow"))]
+struct OncePerKey<T>(std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::Mutex<Option<Arc<T>>>>>>);
+#[cfg(any(test, feature = "map-shadow"))]
+impl<T> Default for OncePerKey<T> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+#[cfg(any(test, feature = "map-shadow"))]
+impl<T> OncePerKey<T> {
+    fn get(&self, key: String, make: impl FnOnce() -> Result<(T, bool)>) -> Result<Arc<T>> {
+        let slot = self.0.lock().unwrap_or_else(|p| p.into_inner()).entry(key).or_default().clone();
+        let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(have) = &*slot {
+            return Ok(have.clone());
+        }
+        let (made, keep) = make()?;
+        let made = Arc::new(made);
+        if keep {
+            *slot = Some(made.clone());
+        }
+        Ok(made)
+    }
+}
+
+#[cfg(feature = "map-shadow")]
+fn stages_of(owner: &crate::precise_stage::PreciseOwner, programs: &ActorHairPrograms) -> Result<Arc<HairStages>> {
+    if std::env::var_os("D2R_PS7_WGSL").is_some() {
+        return HairStages::new(owner, programs).map(Arc::new);
+    }
+    let pair = |p: &d2r_shader_iridia::PreparedGraphics| [p.vertex.payload().digest(), p.fragment.payload().digest()];
+    let key = format!(
+        "{:?} {:?} {:?} {:?}",
+        pair(&programs.depth),
+        pair(&programs.opaque),
+        programs.weighted.as_ref().map(pair),
+        crate::formats::opaque_formats(),
+    );
+    owner.caches().get::<OncePerKey<HairStages>>().get(key, || {
+        let made = HairStages::new(owner, programs)?;
+        let keep = made.weighted_pipeline.is_some() || programs.weighted.is_err();
+        Ok((made, keep))
+    })
+}
+
+#[cfg(feature = "map-shadow")]
+pub struct HairShared {
+    stages: Arc<HairStages>,
     samplers: Vec<wgpu::Sampler>,
     sampler_facts: Vec<Value>,
     sampler_of: std::collections::BTreeMap<usize, usize>,
@@ -841,27 +905,14 @@ pub struct HairShared {
     zero: Vec<((crate::precise_stage::TexDim, bool), wgpu::Texture, wgpu::TextureView)>,
     draw_word: wgpu::Buffer,
     shared_meshes: Vec<SharedHairMesh>,
-    /// Wall milliseconds of [`Self::new`] (diagnostic).
     pub create_ms: f64,
 }
 #[cfg(feature = "map-shadow")]
-impl HairShared {
-    /// The bytes of the reflectance volumes.
-    pub fn volume_bytes(&self) -> u64 {
-        self._volumes.iter().map(|(_, t)| crate::gpumem::texture_bytes(t)).sum()
-    }
-
-    /// `reflectance`: (path, original DDS bytes) per distinct reflectance basename; `meshes` give the
-    /// first material of each reflectance path (its packed96 feeds the mip compute).
-    pub fn new(owner: &crate::precise_stage::PreciseOwner, root: &Path, programs: &ActorHairPrograms, meshes: &[HairMesh], reflectance: &[(String, Arc<[u8]>, &'static str)]) -> Result<Self> {
+impl HairStages {
+    fn new(owner: &crate::precise_stage::PreciseOwner, programs: &ActorHairPrograms) -> Result<Self> {
         use crate::precise_stage as ps;
-        let t0 = std::time::Instant::now();
         let device = owner.device();
-        let queue = owner.queue();
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let hitch_span = d2r_assets::hitch::span("fur bind: original sampler table");
-        let table = crate::map_environment::original_sampler_table(root)?;
-        drop(hitch_span);
         let pair = |p: &d2r_shader_iridia::PreparedGraphics| -> Result<(ps::StagePayload, ps::StagePayload)> {
             Ok((ps::StagePayload::from_shader_payload(p.vertex.payload())?, ps::StagePayload::from_shader_payload(p.fragment.payload())?))
         };
@@ -873,12 +924,9 @@ impl HairShared {
         let ovs_depth = ovs.for_depth_pair(owner, true)?;
         let omods = ps::create_pair(owner, &ovs_depth, &ofs)?;
         drop(hitch_span);
-        let dobj = dmods.layout.create(device, "1121 hair depth prepass");
-        let oobj = omods.layout.create(device, "1121 hair opaque");
-        // Pass 0x2 (PS7 weighted); a stage-creation failure withholds only this pass.
+        let dobj = dmods.layout.create(device, "hair depth prepass");
+        let oobj = omods.layout.create(device, "hair opaque");
         let wstages = programs.weighted.as_ref().map_err(|e| e.clone()).and_then(|w| pair(w).map_err(|e| e.to_string()));
-        // nan DIAGNOSTIC (default off, never for a package): D2R_PS7_WGSL=<file> replaces the PS7
-        // module by an instrumented WGSL of the same program (same bindings, naga WGSL of the translated SPIR-V).
         let wstages = match (wstages, std::env::var("D2R_PS7_WGSL")) {
             (Ok((v, f)), Ok(path)) => (|| -> Result<(ps::StagePayload, ps::StagePayload)> {
                 let text = std::fs::read_to_string(&path).map_err(|e| bad(format!("{path}: {e}")))?;
@@ -887,7 +935,7 @@ impl HairShared {
                 let ps::StagePayload::Ordinary { words, .. } = &f else {
                     return Err(bad("PS7 is a precise stage; the WGSL override is refused"));
                 };
-                println!("906 player hair weighted DIAGNOSTIC: PS7 from {path} (nan, D2R_PS7_WGSL; not the original program)");
+                println!("player hair weighted DIAGNOSTIC: PS7 from {path} (D2R_PS7_WGSL; not the original program)");
                 Ok((v, ps::StagePayload::Ordinary { stage: ps::PreciseStageKind::Fragment, words: words.clone(), module: Arc::new(module), bindings }))
             })()
             .map_err(|e| e.to_string()),
@@ -896,13 +944,14 @@ impl HairShared {
         let hitch_span = d2r_assets::hitch::span("fur bind: weighted shader modules");
         let wmods = wstages.as_ref().map_err(|e| e.clone()).and_then(|(v, f)| ps::create_pair(owner, v, f).map_err(|e| e.to_string()));
         drop(hitch_span);
-        let wobj = wmods.as_ref().ok().map(|m| m.layout.create(device, "1138 hair weighted 0x2"));
+        let wobj = wmods.as_ref().ok().map(|m| m.layout.create(device, "hair weighted 0x2"));
         let formats = [wgpu::VertexFormat::Snorm16x4, wgpu::VertexFormat::Unorm8x4, wgpu::VertexFormat::Uint8x4, wgpu::VertexFormat::Snorm8x4, wgpu::VertexFormat::Snorm8x4, wgpu::VertexFormat::Float16x2];
         let attrs: Vec<wgpu::VertexAttribute> =
             RAW28.iter().zip(formats).enumerate().map(|(i, ((off, ..), format))| wgpu::VertexAttribute { format, offset: *off as u64, shader_location: i as u32 }).collect();
         let primitive = wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() };
         let silent = crate::formats::opaque_formats().map(|format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::empty() }));
         let written = crate::formats::opaque_formats().map(|format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL }));
+        let depth_format = crate::scene_marks::scene_depth_format(device);
         let create = |label: &str, mods: &ps::PrecisePipelineModules, layout: &wgpu::PipelineLayout, targets: &[Option<wgpu::ColorTargetState>], write: bool, compare: wgpu::CompareFunction| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -915,10 +964,10 @@ impl HairShared {
                 },
                 primitive,
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: crate::map_terrain::scene_depth_format(), // depth24
+                    format: depth_format,
                     depth_write_enabled: Some(write),
                     depth_compare: Some(compare),
-                    stencil: Default::default(),
+                    stencil: if write { crate::scene_marks::marks_units(depth_format) } else { Default::default() },
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
@@ -927,27 +976,74 @@ impl HairShared {
                 cache: None,
             })
         };
-        // hair pass-state proof: 0x4 DepthFunc 5 (GREATER) write 1; 0x1 EQUAL write 0;
-        // both cull none, FrontCounterClockwise. The host depth is reversed like the original.
         need(crate::map_terrain::HOST_DEPTH == crate::map_terrain::DepthConvention::Reversed, "reversed host depth (original convention)")?;
         let hitch_span = d2r_assets::hitch::span("fur bind: render pipelines");
-        let depth = create("1121 hair prepass 0x4 (vs_models_shadows_v-4 + ps_hair_velocity_p-0, GREATER, velocity discarded)", &dmods, &dobj.pipeline_layout, &silent, true, wgpu::CompareFunction::Greater);
-        let opaque = create("1121 hair opaque 0x1 (vs_models_v-4 + ps_hair_p-6, EQUAL)", &omods, &oobj.pipeline_layout, &written, false, wgpu::CompareFunction::Equal);
-        // face pass 0x2: GREATER, write off, cull none; RT0 accumulation / RT1 reveal blends.
+        let depth = create("hair prepass 0x4 (vs_models_shadows_v-4 + ps_hair_velocity_p-0, GREATER, velocity discarded)", &dmods, &dobj.pipeline_layout, &silent, true, wgpu::CompareFunction::Greater);
+        let opaque = create("hair opaque 0x1 (vs_models_v-4 + ps_hair_p-6, EQUAL)", &omods, &oobj.pipeline_layout, &written, false, wgpu::CompareFunction::Equal);
         let wtargets = crate::map_hair_weighted::weighted_targets();
         let weighted_pipeline = match (&wmods, &wobj) {
-            (Ok(m), Some(o)) => Some(create("1138 hair weighted 0x2 (vs_models_v-4 + ps_hair_p-7, GREATER, write off)", m, &o.pipeline_layout, &wtargets, false, wgpu::CompareFunction::Greater)),
+            (Ok(m), Some(o)) => Some(create("hair weighted 0x2 (vs_models_v-4 + ps_hair_p-7, GREATER, write off)", m, &o.pipeline_layout, &wtargets, false, wgpu::CompareFunction::Greater)),
             _ => None,
         };
         drop(hitch_span);
         let wfs_bindings: Vec<ps::ReceiptBinding> = wstages.as_ref().map(|(_, f)| f.bindings().to_vec()).unwrap_or_default();
         let wvs_bindings: Vec<ps::ReceiptBinding> = wstages.as_ref().map(|(v, _)| v.bindings().to_vec()).unwrap_or_default();
+        let hitch_span = d2r_assets::hitch::span("fur bind: validation scope");
+        let popped = crate::map_terrain::pollster_block(scope.pop());
+        drop(hitch_span);
+        if let Some(e) = popped {
+            return Err(bad(format!("hair pipeline/bind validation: {e}")));
+        }
+        let pipelines_receipt = json!({"depth": {"vertex": dmods.vertex.summary(), "fragment": dmods.fragment.summary(), "state": "0x4: GREATER, write on, cull none, FrontCCW; colour write mask 0 on HDR/normal (velocity discarded: no velocity target in viewer)"},
+            "opaque": {"vertex": omods.vertex.summary(), "fragment": omods.fragment.summary(), "state": "0x1: EQUAL, write off, cull none, FrontCCW; o0 -> HDR, o1 -> normal target"}});
+        let weighted_fragment = wmods.as_ref().map(|m| m.fragment.summary()).ok();
+        let weighted_err = if weighted_pipeline.is_some() { String::new() } else { wmods.err().unwrap_or_else(|| "pipeline not created".into()) };
+        let sites = |s: &ps::StagePayload| compare_sites(s.module()).as_object().map_or(0, |m| m.len());
+        Ok(Self {
+            compare_sites: sites(&dfs) + sites(&ofs) + wstages.as_ref().map_or(0, |(_, f)| sites(f)),
+            dvs: dvs.bindings().to_vec(),
+            dfs: dfs.bindings().to_vec(),
+            ovs: ovs.bindings().to_vec(),
+            ofs: ofs.bindings().to_vec(),
+            wvs_bindings,
+            wfs_bindings,
+            dobj,
+            oobj,
+            wobj,
+            depth,
+            opaque,
+            weighted_pipeline,
+            weighted_err,
+            pipelines_receipt,
+            weighted_fragment,
+        })
+    }
 
-        // Samplers of the original table, by register.
+    fn fragment_bindings(&self) -> impl Iterator<Item = &crate::precise_stage::ReceiptBinding> {
+        self.dfs.iter().chain(&self.ofs).chain(&self.wfs_bindings)
+    }
+}
+#[cfg(feature = "map-shadow")]
+impl HairShared {
+    pub fn volume_bytes(&self) -> u64 {
+        self._volumes.iter().map(|(_, t)| crate::gpumem::texture_bytes(t)).sum()
+    }
+
+    pub fn new(owner: &crate::precise_stage::PreciseOwner, root: &Path, programs: &ActorHairPrograms, meshes: &[HairMesh], reflectance: &[(String, Arc<[u8]>, &'static str)]) -> Result<Self> {
+        use crate::precise_stage as ps;
+        let t0 = std::time::Instant::now();
+        let device = owner.device();
+        let queue = owner.queue();
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let hitch_span = d2r_assets::hitch::span("fur bind: original sampler table");
+        let table = crate::map_environment::original_sampler_table(root)?;
+        drop(hitch_span);
+        let stages = stages_of(owner, programs)?;
+
         let mut samplers = vec![];
         let mut sampler_facts = vec![];
         let mut sampler_of = std::collections::BTreeMap::new();
-        for b in dfs.bindings().iter().chain(ofs.bindings()).chain(&wfs_bindings) {
+        for b in stages.fragment_bindings() {
             if let ps::BindingKind::Sampler { comparison } = b.kind {
                 let reg = (b.binding - 128) as usize;
                 if sampler_of.contains_key(&reg) {
@@ -955,12 +1051,8 @@ impl HairShared {
                 }
                 let s = table.get(reg).ok_or_else(|| bad(format!("sampler s{reg} outside the original table")))?;
                 let original_compare = s.filter & 0x80 != 0;
-                // The sealed actor177 null projection removes the t33/t39/t40 compare reads;
-                // a comparison entry may then stay a plain declaration with no compare site.
                 if original_compare && !comparison {
-                    let wsites = wstages.as_ref().map_or(0, |(_, f)| compare_sites(f.module()).as_object().map_or(0, |m| m.len()));
-                    let sites = compare_sites(ofs.module()).as_object().map_or(0, |m| m.len()) + compare_sites(dfs.module()).as_object().map_or(0, |m| m.len()) + wsites;
-                    need(sites == 0, &format!("s{reg}: original comparison sampler declared plain while a depth-compare site exists"))?;
+                    need(stages.compare_sites == 0, &format!("s{reg}: original comparison sampler declared plain while a depth-compare site exists"))?;
                 }
                 need(!comparison || original_compare, &format!("s{reg}: the stage compares but the original entry is not a comparison sampler"))?;
                 let (sampler, mut fact) = table_sampler(device, s, comparison)?;
@@ -997,7 +1089,7 @@ impl HairShared {
             .map(|f| f["binding"].as_u64().map(|b| b as u32).ok_or_else(|| bad("null fixture binding")))
             .collect::<Result<_>>()?;
         let mut zero: Vec<((ps::TexDim, bool), wgpu::Texture, wgpu::TextureView)> = vec![];
-        for r in dfs.bindings().iter().chain(ofs.bindings()).chain(&wfs_bindings) {
+        for r in stages.fragment_bindings() {
             let ps::BindingKind::Texture { dim, sample, multisampled } = r.kind else { continue };
             if !fixture_bindings.contains(&r.binding) {
                 continue;
@@ -1080,26 +1172,8 @@ impl HairShared {
         if let Some(e) = popped {
             return Err(bad(format!("hair pipeline/bind validation: {e}")));
         }
-        let pipelines_receipt = json!({"depth": {"vertex": dmods.vertex.summary(), "fragment": dmods.fragment.summary(), "state": "0x4: GREATER, write on, cull none, FrontCCW; colour write mask 0 on HDR/normal (velocity discarded: no velocity target in viewer)"},
-            "opaque": {"vertex": omods.vertex.summary(), "fragment": omods.fragment.summary(), "state": "0x1: EQUAL, write off, cull none, FrontCCW; o0 -> HDR, o1 -> normal target"}});
-        let weighted_fragment = wmods.as_ref().map(|m| m.fragment.summary()).ok();
-        let weighted_err = if weighted_pipeline.is_some() { String::new() } else { wmods.err().unwrap_or_else(|| "pipeline not created".into()) };
         Ok(Self {
-            dvs,
-            dfs,
-            ovs,
-            ofs,
-            wvs_bindings,
-            wfs_bindings,
-            dobj,
-            oobj,
-            wobj,
-            depth,
-            opaque,
-            weighted_pipeline,
-            weighted_err,
-            pipelines_receipt,
-            weighted_fragment,
+            stages,
             samplers,
             sampler_facts,
             sampler_of,
@@ -1240,10 +1314,11 @@ impl HairGpu {
         need(first_bank.len() == crate::map_terrain::BANK_BYTES, "whole28 bank")?;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let sh = &**shared;
-        let (dvs, dfs, ovs, ofs) = (&sh.dvs, &sh.dfs, &sh.ovs, &sh.ofs);
-        let (dobj, oobj, wobj) = (&sh.dobj, &sh.oobj, &sh.wobj);
-        let (wvs_bindings, wfs_bindings) = (&sh.wvs_bindings, &sh.wfs_bindings);
-        let weighted_pipeline = &sh.weighted_pipeline;
+        let st = &*sh.stages;
+        let (dvs, dfs, ovs, ofs) = (&st.dvs[..], &st.dfs[..], &st.ovs[..], &st.ofs[..]);
+        let (dobj, oobj, wobj) = (&st.dobj, &st.oobj, &st.wobj);
+        let (wvs_bindings, wfs_bindings) = (&st.wvs_bindings, &st.wfs_bindings);
+        let weighted_pipeline = &st.weighted_pipeline;
         let (samplers, sampler_of, fixture_bindings, volume_views) = (&sh.samplers, &sh.sampler_of, &sh.fixture_bindings, &sh.volume_views);
 
         // Static CBs.
@@ -1293,8 +1368,8 @@ impl HairGpu {
                 }
                 Ok(device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("hair VS"), layout, entries: &e }))
             };
-            let vs_depth = vs_group(&dobj.bind_group_layouts[0], dvs.bindings())?;
-            let vs_opaque = vs_group(&oobj.bind_group_layouts[0], ovs.bindings())?;
+            let vs_depth = vs_group(&dobj.bind_group_layouts[0], dvs)?;
+            let vs_opaque = vs_group(&oobj.bind_group_layouts[0], ovs)?;
             let vs_weighted = match (wobj, weighted_pipeline.is_some()) {
                 (Some(o), true) => Some(vs_group(&o.bind_group_layouts[0], wvs_bindings)?),
                 _ => None,
@@ -1347,8 +1422,8 @@ impl HairGpu {
                     Ok(e)
                 };
                 let ps_group = |layout: &wgpu::BindGroupLayout, bindings: &[ps::ReceiptBinding]| -> Result<wgpu::BindGroup> { res_group(device, layout, &ps_entries(bindings)?, None, "hair PS") };
-                let ps_depth = ps_group(&dobj.bind_group_layouts[1], dfs.bindings())?;
-                let ps_opaque = ps_group(&oobj.bind_group_layouts[1], ofs.bindings())?;
+                let ps_depth = ps_group(&dobj.bind_group_layouts[1], dfs)?;
+                let ps_opaque = ps_group(&oobj.bind_group_layouts[1], ofs)?;
                 let ps_weighted = if weighted_pipeline.is_some() { Some(ps_entries(wfs_bindings)?) } else { None };
                 bound.push(json!({"mesh": m.name, "first": g.first_index, "count": g.index_count, "maps": g.maps, "reflectance": g.material.reflectance, "values": g.material.values}));
                 draws.push(HairDraw { active: true, first: g.first_index, count: g.index_count, ps_depth, ps_opaque, ps_weighted });
@@ -1365,7 +1440,7 @@ impl HairGpu {
             return Err(bad(format!("hair pipeline/bind validation: {e}")));
         }
         let list = |b: &[ps::ReceiptBinding]| -> Vec<Value> { b.iter().map(|r| json!({"group": r.group, "binding": r.binding, "kind": format!("{:?}", r.kind)})).collect() };
-        let bound_regs: Vec<u32> = ofs.bindings().iter().filter(|r| matches!(r.kind, ps::BindingKind::Texture { .. })).map(|r| r.binding - 32).collect();
+        let bound_regs: Vec<u32> = ofs.iter().filter(|r| matches!(r.kind, ps::BindingKind::Texture { .. })).map(|r| r.binding - 32).collect();
         let nulls: Vec<Value> = NULL_GLOBALS
             .iter()
             .map(|(t, why)| {
@@ -1377,8 +1452,8 @@ impl HairGpu {
         static_buffers.extend(materials);
         let receipt = json!({
             "programs": programs.receipt,
-            "pipelines": sh.pipelines_receipt,
-            "bindings": {"depth_vs": list(dvs.bindings()), "depth_ps": list(dfs.bindings()), "opaque_vs": list(ovs.bindings()), "opaque_ps": list(ofs.bindings())},
+            "pipelines": st.pipelines_receipt,
+            "bindings": {"depth_vs": list(dvs), "depth_ps": list(dfs), "opaque_vs": list(ovs), "opaque_ps": list(ofs)},
             "samplers": sh.sampler_facts,
             "reflectance": sh.volume_facts,
             "reflectance_cache": "one volume per reflectance path, first material in mesh order (original cache order unresolved); compute SRV = one source mip per dispatch (compute native verification)",
@@ -1388,22 +1463,22 @@ impl HairGpu {
             "draws": bound,
             "weighted": match (weighted_pipeline, wobj) {
                 (Some(_), Some(_)) => json!({"pass": "0x2: vs_models_v-4 + ps_hair_p-7, GREATER, write off, cull none; RT0 ONE+ONE, RT1 colour ZERO+SRC_COLOR alpha ZERO+INV_SRC_ALPHA (hair pass-state proof)",
-                    "fragment": sh.weighted_fragment, "bindings": list(wfs_bindings),
+                    "fragment": st.weighted_fragment, "bindings": list(wfs_bindings),
                     "t42": "host ASSAO factor target (map_assao925 ao_view), s1", "resolve": "original vs/ps_transparent_resolve-0 translated from the installed game, own accumulation/reveal targets",
                     "host_policy": "own OIT targets and resolve right after the weighted hair draws, after ASSAO and before particles (original OIT target sharing and frame position UNRESOLVED)"}),
-                _ => json!({"withheld": sh.weighted_err}),
+                _ => json!({"withheld": st.weighted_err}),
             },
             "withheld": if weighted_pipeline.is_some() { json!([]) } else { json!(["PS7 weighted hair (pass 0x2) and the transparent resolve"]) },
         });
         let weighted = match (weighted_pipeline, wobj) {
             (Some(p), Some(o)) => Ok((p.clone(), o.bind_group_layouts[1].clone())),
-            _ => Err(sh.weighted_err.clone()),
+            _ => Err(st.weighted_err.clone()),
         };
         Ok(Self {
             #[cfg(feature = "map-particles")]
             ghost: None,
-            depth: sh.depth.clone(),
-            opaque: sh.opaque.clone(),
+            depth: st.depth.clone(),
+            opaque: st.opaque.clone(),
             weighted,
             weighted_groups: vec![],
             #[cfg(feature = "map-particles")]
@@ -1581,10 +1656,12 @@ impl HairGpu {
         }
         let t = self.weighted_targets.as_ref().unwrap();
         let draws;
+        let joined = crate::weighted_frame::join(encoder, &t.sum_view, &t.reveal_view, hdr);
         {
+            let [sum_load, reveal_load] = joined.unwrap_or([wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), wgpu::LoadOp::Clear(wgpu::Color::WHITE)]);
             let colors = [
-                Some(wgpu::RenderPassColorAttachment { view: &t.sum_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } }),
-                Some(wgpu::RenderPassColorAttachment { view: &t.reveal_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store } }),
+                Some(wgpu::RenderPassColorAttachment { view: &t.sum_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: sum_load, store: wgpu::StoreOp::Store } }),
+                Some(wgpu::RenderPassColorAttachment { view: &t.reveal_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: reveal_load, store: wgpu::StoreOp::Store } }),
             ];
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("1138 hair weighted 0x2"),
@@ -1594,7 +1671,12 @@ impl HairGpu {
             });
             draws = self.record_weighted(&mut pass);
         }
-        t.resolve.encode_rect(encoder, hdr, hdr_view, crate::rect::take_hair())?; // Resolve inside the scene's hair rectangle (None: full target)
+        let rect = crate::rect::take_hair();
+        if joined.is_some() {
+            crate::weighted_frame::drawn(draws);
+        } else {
+            t.resolve.encode_rect(encoder, hdr, hdr_view, rect)?;
+        }
         report(&mut self.weighted_reported, format!("906 player hair weighted (face): {draws} draws, pass 0x2 + original transparent resolve ({})", t.source));
         self.weighted_draws = draws;
         Ok(draws)
@@ -1755,7 +1837,7 @@ pub fn reflectance_volume(device: &wgpu::Device, queue: &wgpu::Queue, programs: 
     // the payload digest once per call (memoised in the payload as well).
     let key = s.payload().bytes_sha256();
     let make = || -> Result<Mips> {
-        let module = crate::shader_checks::module(&device, wgpu::ShaderModuleDescriptor { label: Some("1121 original cs_generate_hair_mips_c-0"), source });
+        let module = crate::shader_checks::game_module(&device, wgpu::ShaderModuleDescriptor { label: Some("1121 original cs_generate_hair_mips_c-0"), source });
         let cs = wgpu::ShaderStages::COMPUTE;
         let empty = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("1121 hair mips unused group"), entries: &[] });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2280,6 +2362,42 @@ mod tests {
         let mut stack_buf = [0u8; PALETTE_BYTES];
         palette_bytes_into(&skin, &palette, &previous, &mut stack_buf).unwrap();
         assert_eq!(stack_buf.as_slice(), full.as_slice(), "palette_bytes_into matches palette_bytes bit-for-bit");
+    }
+    #[test]
+    fn once_per_key_builds_once_for_concurrent_callers() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let (store, made) = (OncePerKey::<usize>::default(), AtomicUsize::new(0));
+        let make = |keep| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            Ok((made.fetch_add(1, SeqCst), keep))
+        };
+        assert!(store.get("a".into(), || Err(bad("refused"))).is_err());
+        assert_eq!(*store.get("a".into(), || make(false)).unwrap(), 0);
+        let all: Vec<Arc<usize>> = std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..8).map(|_| s.spawn(|| store.get("a".into(), || make(true)).unwrap())).collect();
+            jobs.into_iter().map(|j| j.join().unwrap()).collect()
+        });
+        assert_eq!((*all[0], made.load(SeqCst)), (1, 2));
+        assert!(all.iter().all(|v| Arc::ptr_eq(v, &all[0])));
+        assert_eq!(*store.get("b".into(), || make(true)).unwrap(), 2);
+        assert!(Arc::ptr_eq(&store.get("a".into(), || make(true)).unwrap(), &all[0]));
+    }
+    #[test]
+    fn palette_ranges_cover_used_entries() {
+        let pose = |k: usize| -> Vec<[f32; 16]> { (0..PREVIOUS_ENTRY).map(|b| std::array::from_fn(|i| (k * 7919 + b * 16 + i) as f32 + 0.5)).collect() };
+        for bones in [0usize, 1, 37, 255, 256] {
+            let palette: Vec<u32> = (0..bones as u32).rev().collect();
+            let mut buf = vec![0u8; PALETTE_BYTES];
+            for k in 0..4 {
+                let full = palette_bytes(&pose(k + 1), &palette, &pose(k)).unwrap();
+                let mut bytes = 0;
+                for r in palette_ranges(bones) {
+                    bytes += r.len();
+                    buf[r.clone()].copy_from_slice(&full[r]);
+                }
+                assert_eq!((bytes, &buf), (bones * 96, &full), "{bones} bones, pose {k}");
+            }
+        }
     }
     #[test]
     fn null_words_report_is_null_reads() {

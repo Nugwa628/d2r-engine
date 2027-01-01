@@ -666,6 +666,15 @@ pub struct MapDisplay {
     smaa_bridge: Mutex<Option<Weak<crate::map_smaa::TonemapBridge>>>,
     /// The frame format this chain produces (SDR RGBA8 unless ui requested linear scRGB and AA is Off).
     frame_presentation: crate::display_hdr::Presentation,
+    device: wgpu::Device,
+    other_hdr: Mutex<Option<Arc<OtherInput>>>,
+}
+
+struct OtherInput {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    cutoff: wgpu::BindGroup,
+    tone: wgpu::BindGroup,
 }
 
 struct Sharpen {
@@ -811,17 +820,17 @@ impl MapDisplay {
         if present != crate::display_hdr::Presentation::Sdr || crate::display_hdr::requested().is_some() {
             println!("perf OP4 display presentation: {present:?} ({why})");
         }
-        Self::new_with_aa(device, queue, programs, inputs, input, aa, wgpu::TextureUsages::empty(), present)
+        Self::new_with_aa(device, queue, programs, inputs, input, aa, wgpu::TextureUsages::empty(), present, true)
     }
 
     /// Run the original display chain on an independent preview target.
     pub fn new_preview(device: &wgpu::Device, queue: &wgpu::Queue, programs: &DisplayPrograms, inputs: &DisplayInputs, input: &wgpu::Texture) -> Result<Self> {
-        Self::new_with_aa(device, queue, programs, inputs, input, crate::map_smaa::AaMode::Off, wgpu::TextureUsages::TEXTURE_BINDING, crate::display_hdr::Presentation::Sdr) // Previews stay SDR
+        Self::new_with_aa(device, queue, programs, inputs, input, crate::map_smaa::AaMode::Off, wgpu::TextureUsages::TEXTURE_BINDING, crate::display_hdr::Presentation::Sdr, false) // Previews stay SDR
     }
 
     fn new_with_aa(device: &wgpu::Device, queue: &wgpu::Queue, programs: &DisplayPrograms, inputs: &DisplayInputs,
         input: &wgpu::Texture, aa: crate::map_smaa::AaMode, output_usage: wgpu::TextureUsages,
-        frame_presentation: crate::display_hdr::Presentation) -> Result<Self> {
+        frame_presentation: crate::display_hdr::Presentation, in_place: bool) -> Result<Self> {
         // Linear scRGB only on a supported path (AA Off, or SMAA once the SMAA host runs on a float colour).
         let frame_presentation = if crate::display_hdr::linear_aa_ok(aa.setting()) { frame_presentation } else { crate::display_hdr::Presentation::Sdr };
         let output_format = frame_presentation.format(); // Rgba8Unorm (SDR) or Rgba16Float (linear scRGB)
@@ -852,7 +861,7 @@ impl MapDisplay {
             let source = shader_source(s)?;
             let digest = s.identity().payload_bytes_sha256.clone(); // the stored payload digest, not a hash per module
             modules.entry(digest.clone()).or_insert_with(|| {
-                crate::shader_checks::module(&device, wgpu::ShaderModuleDescriptor { label: Some("885 original display program"), source })
+                crate::shader_checks::game_module(&device, wgpu::ShaderModuleDescriptor { label: Some("885 original display program"), source })
             });
             Ok((digest, s.entry_point().map_err(bad)?.to_owned()))
         };
@@ -1020,7 +1029,12 @@ impl MapDisplay {
             wgpu::TextureFormat::Rgba16Float,
             wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
         );
-        let bloom_scene = crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some("885 bloom scene (additive destination)"), size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: d2, format: input.format() /* A copy of the input */, usage: rt | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] }, crate::rt_pool::Class::HdrCopy);
+        let in_place = in_place && input.usage().contains(rt);
+        let bloom_scene = if in_place {
+            input.clone()
+        } else {
+            crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some("885 bloom scene (additive destination)"), size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: d2, format: input.format() /* A copy of the input */, usage: rt | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] }, crate::rt_pool::Class::HdrCopy)
+        };
         // Pyramid sizes come from the validated original schedule: bloom[i] is draw i's destination.
         let bloom: Vec<wgpu::Texture> = inputs.plan.bloom.iter().take(7).map(|d| make("885 original R11G11B10 bloom level", (d.viewport.0, d.viewport.1, 1), d2, r11, rt)).collect();
         let output = make(if frame_presentation.chain_ready() { "885 original display RGBA16F linear scRGB (perf OP4)" } else { "885 original display RGBA8" }, (w, h, 1), d2, output_format,
@@ -1168,15 +1182,16 @@ impl MapDisplay {
         vignette_submission.ok_or_else(|| bad("vignette submission failed"))?;
         laps.push(("validation scope pop (waits for the device)", lt.elapsed().as_secs_f64() * 1e3));
 
+        let copy_step = if in_place { "none: bloom into the input HDR" } else { "copy input HDR -> bloom scene" };
         let receipt = serde_json::json!({
             "schema": "map-display885-host-v1",
             "programs": programs.receipt,
             "order": if final_after_aa {
-                serde_json::json!(["copy input HDR -> bloom scene", "LUT_COMBINE1 9x9x9", "13 original bloom draws", "original tonemap -> RGBA8 AA colour", "host SMAA in place (map_smaa925)", "original upsample (AA colour, R8 vignette mask) -> RGBA8 (encode_final)"])
+                serde_json::json!([copy_step, "LUT_COMBINE1 9x9x9", "13 original bloom draws", "original tonemap -> RGBA8 AA colour", "host SMAA in place (map_smaa)", "original upsample (AA colour, R8 vignette mask) -> RGBA8 (encode_final)"])
             } else if final_stage {
-                serde_json::json!(["copy input HDR -> bloom scene", "LUT_COMBINE1 9x9x9", "13 original bloom draws", "original tonemap -> F360 R11G11B10", "original upsample (F360, R8 vignette mask) -> RGBA8"])
+                serde_json::json!([copy_step, "LUT_COMBINE1 9x9x9", "13 original bloom draws", "original tonemap -> F360 R11G11B10", "original upsample (F360, R8 vignette mask) -> RGBA8"])
             } else {
-                serde_json::json!(["copy input HDR -> bloom scene", "LUT_COMBINE1 9x9x9", "13 original bloom draws", "original tonemap -> RGBA8 (final stage off: D2R_FINAL_STAGE=0)"])
+                serde_json::json!([copy_step, "LUT_COMBINE1 9x9x9", "13 original bloom draws", "original tonemap -> RGBA8 (final stage off: D2R_FINAL_STAGE=0)"])
             },
             "final_stage": if final_after_aa {
                 format!("ON with AA {aa:?} (final): original order tonemap -> SMAA -> upsample (vignette mask) -> RGBA8; host difference: AA colour RGBA8Unorm, not F360; off: D2R_FINAL_STAGE=0")
@@ -1231,6 +1246,8 @@ impl MapDisplay {
             lut_cache,
             smaa_bridge: Mutex::new(None),
             frame_presentation,
+            device: device.clone(),
+            other_hdr: Mutex::new(None),
             _grading: grading,
             grading_path: inputs.grading_path.clone(),
             grading_cache,
@@ -1271,6 +1288,77 @@ impl MapDisplay {
     /// Bloomed scene view (the tonemap input, the original apply target).
     pub fn bloomed_view(&self) -> &wgpu::TextureView {
         &self.bloom_scene_view
+    }
+    pub fn takes_pair(&self) -> bool {
+        self.bloom_scene == self.input
+    }
+    pub fn bloomed(&self) -> wgpu::Texture {
+        self.other_input()
+            .map_or_else(|| self.bloom_scene.clone(), |o| o.texture.clone())
+    }
+    fn other_input(&self) -> Option<Arc<OtherInput>> {
+        let (texture, view) = crate::hdr_pair::current_for(&self.input)
+            .filter(|(t, _)| self.takes_pair() && *t != self.input)?;
+        let mut held = self.other_hdr.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(o) = held.as_ref().filter(|o| o.texture == texture) {
+            return Some(o.clone());
+        }
+        let group = |label, pipeline: &wgpu::RenderPipeline, entries: &[wgpu::BindGroupEntry]| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &pipeline.get_bind_group_layout(1),
+                entries,
+            })
+        };
+        let lut_view = self.lut.create_view(&Default::default());
+        let cutoff = group(
+            "original bloom cutoff over HDR pair 1",
+            &self.cutoff,
+            &[
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self._constants[2].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 42,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 65,
+                    resource: wgpu::BindingResource::Sampler(&self.bloom_sampler),
+                },
+            ],
+        );
+        let tone = group(
+            "original tonemap over HDR pair 1",
+            &self.tonemap,
+            &[
+                wgpu::BindGroupEntry {
+                    binding: 42,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 43,
+                    resource: wgpu::BindingResource::TextureView(&lut_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 64,
+                    resource: wgpu::BindingResource::Sampler(&self.bloom_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 65,
+                    resource: wgpu::BindingResource::Sampler(&self.bloom_sampler),
+                },
+            ],
+        );
+        let made = Arc::new(OtherInput {
+            texture,
+            view,
+            cutoff,
+            tone,
+        });
+        *held = Some(made.clone());
+        Some(made)
     }
     /// The colour the host's SMAA must work on (create `MapSmaa` with this
     /// texture). With AA on and the final stage on it is the tonemap target, and the host calls
@@ -1314,23 +1402,22 @@ impl MapDisplay {
         Some(bridge)
     }
 
+    pub fn final_pass(&self) -> Option<crate::final_direct::FinalPass> {
+        self.final_after_aa.then(|| self.final_state())
+    }
+    fn final_state(&self) -> crate::final_direct::FinalPass {
+        crate::final_direct::FinalPass {
+            pipeline: self.upsample.clone(),
+            groups: [self.vertex_group.clone(), self.upsample_group.clone()],
+            quad: self.quad.clone(),
+            extent: self.plan.extent,
+            format: self.output.format(),
+            output: self.output_view.clone(),
+        }
+    }
     fn upsample_pass(&self, encoder: &mut wgpu::CommandEncoder, end_ts: Option<(&wgpu::QuerySet, u32)>) {
-        let (w, h) = self.plan.extent;
-        let colors = [Some(wgpu::RenderPassColorAttachment {
-            view: &self.output_view,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations { load: overwrite_load_op(), store: wgpu::StoreOp::Store },
-        })];
         let timestamp_writes = end_ts.map(|(q, i)| wgpu::RenderPassTimestampWrites { query_set: q, beginning_of_pass_write_index: None, end_of_pass_write_index: Some(i) });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("1124 ORIGINAL final upsample"), color_attachments: &colors, timestamp_writes, ..Default::default() });
-        pass.set_pipeline(&self.upsample);
-        pass.set_bind_group(0, &self.vertex_group, &[]);
-        pass.set_bind_group(1, &self.upsample_group, &[]);
-        pass.set_vertex_buffer(0, self.quad.slice(..));
-        pass.set_viewport(0., 0., w as f32, h as f32, 0., 1.);
-        pass.set_scissor_rect(0, 0, w, h);
-        pass.draw(0..6, 0..1);
+        self.final_state().encode(encoder, &self.output_view, timestamp_writes);
     }
     fn encode_chain(&self, encoder: &mut wgpu::CommandEncoder, before_tonemap: &mut dyn FnMut(&mut wgpu::CommandEncoder, &wgpu::TextureView) -> Result<()>) -> Result<()> {
         self.encode_chain_ts(encoder, before_tonemap, None)
@@ -1370,12 +1457,12 @@ impl MapDisplay {
 
     pub fn encode_preview_bloom(&self, encoder: &mut wgpu::CommandEncoder, preview: &PreviewBloom, target: &wgpu::TextureView) {
         if !diagnostic_stages().0 {
-            self.draw_bloom(encoder, &preview.plan, target, &preview.levels, &preview.groups);
+            self.draw_bloom(encoder, &preview.plan, target, &preview.levels, &preview.groups[0], &preview.groups);
         }
     }
 
     fn draw_bloom(&self, encoder: &mut wgpu::CommandEncoder, plan: &display::SourceDisplayPlan, destination: &wgpu::TextureView,
-        levels: &[wgpu::TextureView], groups: &[wgpu::BindGroup]) {
+        levels: &[wgpu::TextureView], cutoff_group: &wgpu::BindGroup, groups: &[wgpu::BindGroup]) {
         for (index, draw) in plan.bloom.iter().enumerate() {
             let target = if draw.destination == 0 { destination } else { &levels[draw.destination - 1] };
             // Cutoff (0) and downsamples (1..7) overwrite every pixel with blending disabled;
@@ -1398,7 +1485,7 @@ impl MapDisplay {
                 &self.apply_r11
             });
             pass.set_bind_group(0, &self.vertex_group, &[]);
-            pass.set_bind_group(1, &groups[index], &[]);
+            pass.set_bind_group(1, if index == 0 { cutoff_group } else { &groups[index] }, &[]);
             pass.set_vertex_buffer(0, self.quad.slice(..));
             let w = f32::from_bits(draw.weight_bits) as f64;
             pass.set_blend_constant(wgpu::Color { r: w, g: w, b: w, a: w });
@@ -1410,7 +1497,14 @@ impl MapDisplay {
 
     fn encode_chain_ts(&self, encoder: &mut wgpu::CommandEncoder, before_tonemap: &mut dyn FnMut(&mut wgpu::CommandEncoder, &wgpu::TextureView) -> Result<()>, end_ts: Option<(&wgpu::QuerySet, u32)>) -> Result<()> {
         let (w, h) = self.plan.extent;
-        encoder.copy_texture_to_texture(self.input.as_image_copy(), self.bloom_scene.as_image_copy(), wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
+        let other = self.other_input();
+        let (scene, cutoff_group, tone_group) = match other.as_deref() {
+            Some(o) => (&o.view, &o.cutoff, &o.tone),
+            None => (&self.bloom_scene_view, &self.bloom_groups[0], &self.tone_group),
+        };
+        if self.bloom_scene != self.input {
+            encoder.copy_texture_to_texture(self.input.as_image_copy(), self.bloom_scene.as_image_copy(), wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
+        }
         if self.lut_cache.take_dirty() {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("885 ORIGINAL LUT_COMBINE1 65cube"), timestamp_writes: None });
             pass.set_pipeline(&self.compute);
@@ -1426,10 +1520,10 @@ impl MapDisplay {
         let o = STAGES.load(std::sync::atomic::Ordering::Relaxed); // Runtime form (frontend::isolate)
         let stages = (stages.0 || o & 1 != 0, stages.1 || o & 2 != 0);
         if !stages.0 {
-            self.draw_bloom(encoder, &self.plan, &self.bloom_scene_view, &self.bloom_views, &self.bloom_groups);
+            self.draw_bloom(encoder, &self.plan, scene, &self.bloom_views, cutoff_group, &self.bloom_groups);
         }
         if !stages.1 {
-            before_tonemap(encoder, &self.bloom_scene_view)?;
+            before_tonemap(encoder, scene)?;
         }
         let bridge_arc = self.resolve_smaa_bridge();
         if !self.final_stage {
@@ -1445,7 +1539,7 @@ impl MapDisplay {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("885 ORIGINAL source tonemap"), color_attachments: &colors, timestamp_writes, ..Default::default() });
             pass.set_pipeline(&self.tonemap);
             pass.set_bind_group(0, &self.vertex_group, &[]);
-            pass.set_bind_group(1, &self.tone_group, &[]);
+            pass.set_bind_group(1, tone_group, &[]);
             pass.set_vertex_buffer(0, self.quad.slice(..));
             pass.set_viewport(0., 0., w as f32, h as f32, 0., 1.);
             pass.set_scissor_rect(0, 0, w, h);
@@ -1465,7 +1559,7 @@ impl MapDisplay {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("885 ORIGINAL source tonemap"), color_attachments: &colors, timestamp_writes, ..Default::default() });
             pass.set_pipeline(&self.tonemap);
             pass.set_bind_group(0, &self.vertex_group, &[]);
-            pass.set_bind_group(1, &self.tone_group, &[]);
+            pass.set_bind_group(1, tone_group, &[]);
             pass.set_vertex_buffer(0, self.quad.slice(..));
             pass.set_viewport(0., 0., w as f32, h as f32, 0., 1.);
             pass.set_scissor_rect(0, 0, w, h);
@@ -1509,8 +1603,13 @@ impl Plane {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
+        let aspect = if texture.format().is_combined_depth_stencil_format() {
+            wgpu::TextureAspect::DepthOnly
+        } else {
+            wgpu::TextureAspect::All
+        };
         encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
+            wgpu::TexelCopyTextureInfo { aspect, ..texture.as_image_copy() },
             wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded_row), rows_per_image: Some(height) } },
             texture.size(),
         );
@@ -1602,6 +1701,27 @@ pub fn compare(name: &str, ours: &[u8], reference: &[u8], bytes_per_texel: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bloom_reads_scene_first_and_writes_last() {
+        let base: Vec<u8> = [1f32, 1., 0., 1., 1. / 1920., 1. / 1080., f32::from_bits(0x3acccccd), 0.]
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        for extent in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+            let mut plan = display::SourceDisplayPlan::original_at(&base, extent).unwrap();
+            let at = |end: fn(&display::BloomDraw) -> usize| -> Vec<usize> {
+                plan.bloom
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, d)| end(d) == 0)
+                    .map(|(i, _)| i)
+                    .collect()
+            };
+            assert_eq!((at(|d| d.source), at(|d| d.destination)), (vec![0], vec![12]));
+            plan.bloom[5].source = 0;
+            assert!(plan.validate().is_err());
+        }
+    }
     #[test]
     fn original_constant_cohort_and_contracts_without_a_device() {
         // Retained bloom-render12 base CB (sha 4dcdf181...): full-size reciprocals.

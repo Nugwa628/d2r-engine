@@ -512,7 +512,7 @@ impl<S: AssetSource + Send> MaskChains for SourceMasks<S> {
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         let freed: usize = cache
             .values()
-            .map(|chain| chain.iter().map(|lvl| lvl.rgba.len()).sum::<usize>())
+            .map(|chain| chain.iter().map(mips::Level::held_bytes).sum::<usize>())
             .sum();
         cache.clear();
         cache.shrink_to_fit();
@@ -548,7 +548,10 @@ impl MaskArray {
         self.levels()
     }
     fn byte_len(&self) -> u64 {
-        24 + self.levels().map(|l| 4 + l.rgba.len() as u64).sum::<u64>()
+        24 + self.levels().map(|l| 4 + l.rgba_len() as u64).sum::<u64>()
+    }
+    pub fn red_levels(&self) -> Option<Vec<std::borrow::Cow<'_, [u8]>>> {
+        self.levels().map(mips::Level::red).collect()
     }
 }
 
@@ -583,8 +586,8 @@ impl RingPacket {
             w.write_all(&v.to_le_bytes())?;
         }
         for l in m.levels() {
-            w.write_all(&(l.rgba.len() as u32).to_le_bytes())?;
-            w.write_all(&l.rgba)?;
+            w.write_all(&(l.rgba_len() as u32).to_le_bytes())?;
+            w.write_all(&l.rgba())?;
         }
         w.write_all(&(self.tiles.len() as u32).to_le_bytes())?;
         for t in &self.tiles {
@@ -651,8 +654,8 @@ impl RingPacket {
             h.update(v.to_le_bytes());
         }
         for l in m.levels() {
-            h.update((l.rgba.len() as u32).to_le_bytes());
-            h.update(&l.rgba);
+            h.update((l.rgba_len() as u32).to_le_bytes());
+            h.update(l.rgba());
         }
         h.update((self.tiles.len() as u32).to_le_bytes());
         for t in &self.tiles {
@@ -743,7 +746,7 @@ pub fn mixed_name<'a>(primary: &str, parts: impl IntoIterator<Item = (&'a str, &
 /// rof: the mask array of a window with no used stamp (see [`build_ring_packet`]).
 pub const ZERO_STAMP_PLACEHOLDER: &str = "<rof zero-stamp placeholder, never sampled>";
 fn zero_stamp_placeholder() -> MaskArray {
-    let level = mips::Level { width: 1, height: 1, rgba: Arc::from(vec![0u8; 4]) };
+    let level = mips::Level::of_rgba(1, 1, Arc::from(vec![0u8; 4]));
     MaskArray {
         width: 1,
         height: 1,
@@ -889,7 +892,7 @@ mod identity_name_tests {
     struct Named(HashMap<String, Option<&'static str>>);
     impl MaskChains for Named {
         fn chain(&self, path: &str) -> Result<Arc<mips::Chain>> {
-            let level = |w: u32| mips::Level { width: w, height: w, rgba: Arc::from(vec![path.len() as u8; (w * w * 4) as usize]) };
+            let level = |w: u32| mips::Level::of_rgba(w, w, Arc::from(vec![path.len() as u8; (w * w * 4) as usize]));
             Ok(Arc::new(vec![level(4), level(2), level(1)]))
         }
         fn chain_identity(&self, path: &str) -> Option<Arc<str>> {
@@ -1117,6 +1120,44 @@ mod identity_name_tests {
 
         let pkt_after = packet(&base, mask_array(mask_paths, &masks).unwrap(), [32, 48], 3);
         assert_eq!(pkt_after.identity_name(), name_before);
+    }
+
+    #[test]
+    fn masks_held_as_red_bytes_are_the_same_masks() {
+        struct One(bool);
+        impl MaskChains for One {
+            fn chain(&self, path: &str) -> Result<Arc<mips::Chain>> {
+                let blocks: Vec<u8> = (0..4u8)
+                    .flat_map(|k| [200 - k, 17 * k, 0x88, 0xa6, 0x13 ^ k, 0x5f, 0xc4, path.len() as u8])
+                    .collect();
+                Ok(Arc::new(
+                    [(8u32, 32usize), (4, 8), (2, 8), (1, 8)]
+                        .map(|(w, n)| match self.0 {
+                            true => mips::Level::of_red(w, w, mips::bc4_red(&blocks[..n], w, w).unwrap().into()),
+                            false => mips::Level::of_rgba(w, w, mips::bc4_rgba(&blocks[..n], w, w).unwrap().into()),
+                        })
+                        .to_vec(),
+                ))
+            }
+        }
+        let of = |red| mask_array(vec!["a".into(), "bc".into()], &One(red)).unwrap();
+        let (red, four) = (of(true), of(false));
+        assert_eq!(red.byte_len(), four.byte_len());
+        assert!(
+            red.mip_levels()
+                .zip(four.mip_levels())
+                .all(|(a, b)| a.rgba() == b.rgba() && a.rgba().len() == a.rgba_len() && a.held_bytes() * 4 == b.held_bytes())
+        );
+        assert_eq!(red.red_levels().expect("red only"), four.red_levels().expect("red only"));
+        assert!(zero_stamp_placeholder().red_levels().is_none());
+        let base = Arc::new(BasePacket::parse(base_bytes(1)).unwrap());
+        let bytes = |m: MaskArray| {
+            let p = packet(&base, m, [0, 0], 3);
+            let mut out = Vec::new();
+            p.write_to(&mut out).unwrap();
+            (out, p.sha256_hex_fast())
+        };
+        assert!(bytes(red) == bytes(four));
     }
 }
 

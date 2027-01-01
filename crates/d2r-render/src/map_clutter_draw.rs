@@ -1175,7 +1175,7 @@ fn build_main_pipeline(device: &wgpu::Device, kind: usize, key: u32, translated:
             return Ok((None, status));
         }
     };
-    let module = |label: &str, text: &str| crate::shader_checks::module(device, wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(text.into()) });
+    let module = |label: &str, text: &str| crate::shader_checks::game_module(device, wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(text.into()) });
     let draw = pair.prepared.vertex.draw_transport().map_err(bad)?.map(|d| (d.group, d.binding, d.uniform_bytes, d.first_instance_offset));
     let modules = g::StageModules {
         vertex: module("clutter vs_clutter_v", pair.prepared.vertex.wgsl().map_err(bad)?),
@@ -1195,7 +1195,8 @@ fn build_main_pipeline(device: &wgpu::Device, kind: usize, key: u32, translated:
     let layouts = layout.bind_group_layouts.clone();
     // D2R_CLUTTER_STRICT_DEPTH=0 restores the previous GreaterEqual test.
     let setting = std::env::var("D2R_CLUTTER_STRICT_DEPTH").ok();
-    let state = clutter_weighted_state(kind == 0, setting.as_deref());
+    let mut state = clutter_weighted_state(kind == 0, setting.as_deref());
+    state.depth.format = crate::scene_marks::scene_depth_format(device);
     let pipeline = g::FoliagePipeline::new_weighted_with_state(
         device, &modules, layout, &pair.vertex, &pair.pixel, state, clutter_part_cull_face(),
     ).map_err(bad)?;
@@ -1322,7 +1323,7 @@ fn standard_pipes(device: &wgpu::Device, read: &ReadAsset<'_>, records: u64, kin
 
 fn make_extra_pipeline(device: &wgpu::Device, kind: usize, depth_write: bool, vertex_only: bool, pair: &tr::DrawPair, label: &str) -> Result<Extra> {
     use wgpu::util::DeviceExt;
-    let module = |text: &str| crate::shader_checks::module(device, wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(text.into()) });
+    let module = |text: &str| crate::shader_checks::game_module(device, wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(text.into()) });
     let draw = pair.prepared.vertex.draw_transport().map_err(bad)?.map(|d| (d.group, d.binding, d.uniform_bytes, d.first_instance_offset));
     let vs = crate::shader_checks::depth_vertex_wgsl(device, label, pair.prepared.vertex.wgsl().map_err(bad)?).map_err(bad)?;
     let (ps, pixel) = if vertex_only {
@@ -1334,7 +1335,13 @@ fn make_extra_pipeline(device: &wgpu::Device, kind: usize, depth_write: bool, ve
     let tblend = tblend_layout(&mut entries, &pixel);
     let layout = g::LayoutParts::build(device, &entries);
     let locations = g::vertex_locations(pair.prepared.vertex.manifest()).map_err(bad)?;
-    let state = if kind == 0 { crate::map_foliage::pipeline_state20() } else { crate::map_foliage::pipeline_state() }.reversed_depth();
+    let depth_format = crate::scene_marks::scene_depth_format(device);
+    let state = if kind == 0 {
+        crate::map_foliage::pipeline_state20_with(depth_format)
+    } else {
+        crate::map_foliage::pipeline_state_with(depth_format)
+    }
+    .reversed_depth();
     let attributes: Vec<wgpu::VertexAttribute> = state.vertex.iter()
         .filter(|(semantic, _, _)| locations.iter().any(|(index, _)| semantic == index))
         .map(|(semantic, format, offset)| wgpu::VertexAttribute { format: *format, offset: *offset, shader_location: *semantic })

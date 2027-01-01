@@ -1285,23 +1285,39 @@ impl TerrainCacheGpu {
     }
 
     /// loadperf Report 88: upload one subresource sequence into `tex` via `self.ring`.
-    fn upload_subresources_ring<'a>(
+    fn upload_subresources_ring(
         &self,
         tex: &wgpu::Texture,
         format: d2r_map::inputs::Format,
         width: u32,
         height: u32,
         mips: u32,
-        subresources: impl Iterator<Item = &'a [u8]>,
+        subresources: impl Iterator<Item = impl AsRef<[u8]>>,
+        chunk: &mut Option<(wgpu::Buffer, wgpu::CommandEncoder, u64)>,
+    ) -> Result<()> {
+        let bc = !matches!(format, d2r_map::inputs::Format::Rgba8Unorm | d2r_map::inputs::Format::Rgba8Srgb);
+        self.upload_rows(tex, bc, &|w, h| texel_rows(format, w, h), width, height, mips, subresources, chunk)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_rows(
+        &self,
+        tex: &wgpu::Texture,
+        bc: bool,
+        rows: &dyn Fn(u32, u32) -> Result<(u64, u32)>,
+        width: u32,
+        height: u32,
+        mips: u32,
+        subresources: impl Iterator<Item = impl AsRef<[u8]>>,
         chunk: &mut Option<(wgpu::Buffer, wgpu::CommandEncoder, u64)>,
     ) -> Result<()> {
         let (d, q) = (&self.device, &self.queue);
-        let bc = !matches!(format, d2r_map::inputs::Format::Rgba8Unorm | d2r_map::inputs::Format::Rgba8Srgb);
         let bh = if bc { 4u32 } else { 1u32 };
         for (k, bytes) in subresources.enumerate() {
+            let bytes = bytes.as_ref();
             let (layer, mip) = (k as u32 / mips, k as u32 % mips);
             let (mw, mh) = ((width >> mip).max(1), (height >> mip).max(1));
-            let (row_u64, rows_all) = texel_rows(format, mw, mh)?;
+            let (row_u64, rows_all) = rows(mw, mh)?;
             if bytes.len() as u64 != row_u64 * u64::from(rows_all) {
                 return Err("packet subresource size".into());
             }
@@ -1480,7 +1496,9 @@ impl TerrainCacheGpu {
         // Upload ONLY the per-window mask array (`t32`) into `r.textures[0]`.
         let m = &packet.masks;
         let m_layers = m.paths.len() as u32;
-        let m_shape = (wgpu::TextureFormat::Rgba8Unorm, m.width, m.height, m_layers, m.mips);
+        let red = m.red_levels();
+        let m_format = if red.is_some() { wgpu::TextureFormat::R8Unorm } else { wgpu::TextureFormat::Rgba8Unorm };
+        let m_shape = (m_format, m.width, m.height, m_layers, m.mips);
         r.textures.truncate(1);
         if r.textures.first().is_none_or(|e| e.0 != m_shape) {
             let tex = d.create_texture(&wgpu::TextureDescriptor {
@@ -1489,7 +1507,7 @@ impl TerrainCacheGpu {
                 mip_level_count: m.mips,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format: m_format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 texture_binding_view_dimension: None,
                 view_formats: &[],
@@ -1502,15 +1520,31 @@ impl TerrainCacheGpu {
             }
         }
         let mut chunk: Option<(wgpu::Buffer, wgpu::CommandEncoder, u64)> = None;
-        self.upload_subresources_ring(
-            &r.textures[0].1,
-            d2r_map::inputs::Format::Rgba8Unorm,
-            m.width,
-            m.height,
-            m.mips,
-            m.mip_levels().map(|l| &l.rgba[..]),
-            &mut chunk,
-        )?;
+        match &red {
+            Some(levels) => {
+                self.upload_rows(
+                    &r.textures[0].1,
+                    false,
+                    &|w, h| Ok((u64::from(w), h)),
+                    m.width,
+                    m.height,
+                    m.mips,
+                    levels.iter(),
+                    &mut chunk,
+                )?;
+            }
+            None => {
+                self.upload_subresources_ring(
+                    &r.textures[0].1,
+                    d2r_map::inputs::Format::Rgba8Unorm,
+                    m.width,
+                    m.height,
+                    m.mips,
+                    m.mip_levels().map(|l| l.rgba()),
+                    &mut chunk,
+                )?;
+            }
+        }
         if let Some((b, e, _)) = chunk.take() {
             self.ring.submit(q, b, e)?;
         }
@@ -1912,7 +1946,7 @@ fn shader_module(d: &wgpu::Device, p: Option<&PreparedShader>, pass: Option<Pass
         let source = wgpu::ShaderSource::Naga(Cow::Owned(p.payload().module().map_err(|e| format!("terrain Naga IR: {e:?}"))?));
         #[cfg(windows)]
         let source = shader_source(p)?;
-        return Ok((crate::shader_checks::module(d, wgpu::ShaderModuleDescriptor { label: Some(label), source }), entry.to_owned(), Value::Null));
+        return Ok((crate::shader_checks::game_module(d, wgpu::ShaderModuleDescriptor { label: Some(label), source }), entry.to_owned(), Value::Null));
     }
     let c = pass.ok_or("passthrough route without its DXIL")?;
     if let Some(module) = owner {

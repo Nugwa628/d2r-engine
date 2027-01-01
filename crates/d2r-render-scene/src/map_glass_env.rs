@@ -18,8 +18,9 @@
 //!
 //! Memory: one vertex / index buffer per mesh and one b4 buffer per group (shared by every placement of the model),
 //! one view per map path; per bound placement one source bank and one root-16 buffer. Off: `D2R_GLASS_ENV=0`.
+use crate::forward_view as fv;
 use crate::map_actor::glass::{GlassDraw, GlassMaterialGpu, GlassSource};
-use crate::map_actor::{TERRAIN_DONOR, TerrainWindows, actor_source_bank, donor_inputs, donor, upload_textures_at};
+use crate::map_actor::{TERRAIN_DONOR, TerrainWindows, actor_source_bank, donor_inputs, upload_textures_at};
 use crate::map_lava::{box_culled, lava_cull_extent_on, water_lava_fast_on, xz_culled};
 use crate::map_standard::{StandardPipeline, StandardWindow, mirror_selector, steady_state_root16};
 use crate::map_terrain::{BANK_BYTES, BankRing};
@@ -67,6 +68,7 @@ struct Group {
     count: u32,
     layer: u32,
     material: Arc<GlassMaterialGpu>,
+    section_box: Option<fv::Box3>,
 }
 struct Model {
     meshes: Vec<Mesh>,
@@ -86,6 +88,7 @@ struct Placement {
     entity: String,
     mirrored: bool,
     xz: Option<[f32; 4]>,
+    boxes: Vec<Option<fv::Box3>>,
     bound: Option<Bound>,
 }
 
@@ -134,8 +137,10 @@ impl GlassEnv {
             let mut groups = vec![];
             let mut aabb: Option<([f32; 3], [f32; 3])> = None;
             for mesh in &m.meshes {
+                let mut points = Vec::with_capacity(mesh.raw.len() / 20);
                 for row in mesh.raw.chunks_exact(20) {
                     let q = crate::map_shadows::decode_position(row);
+                    points.push(q);
                     let (lo, hi) = aabb.get_or_insert((q, q));
                     for k in 0..3 {
                         lo[k] = lo[k].min(q[k]);
@@ -169,7 +174,8 @@ impl GlassEnv {
                     let cb4 = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("1211 env glass b4"), contents: &cb4_bytes(&rows), usage: wgpu::BufferUsages::UNIFORM });
                     model_rows.push(json!({"model": path, "mesh": mesh.name, "group": g.group, "first": g.first_index, "count": g.index_count, "vs_key": g.vs_key(), "ps_key": g.ps_key(), "maps": maps, "b4": rows}));
                     let material = Arc::new(GlassMaterialGpu { vs_key: g.vs_key(), ps_key: g.ps_key(), cb4, images, label: format!("{path} {} @{}", mesh.name, g.first_index) });
-                    groups.push(Group { mesh: mi, first: g.first_index, count: g.index_count, layer: mesh.render_layer, material });
+                    let section_box = mesh.indices.get(g.first_index as usize..(g.first_index + g.index_count) as usize).and_then(|i| fv::section_box(&points, i));
+                    groups.push(Group { mesh: mi, first: g.first_index, count: g.index_count, layer: mesh.render_layer, material, section_box });
                 }
             }
             if !groups.is_empty() {
@@ -185,7 +191,8 @@ impl GlassEnv {
             }
             let world = f32_world(&p.world);
             let xz = m.aabb.map(|b| crate::map_water::world_xz_box(&world, b));
-            list.push(Placement { model: p.model.clone(), world, visible: p.visible, entity: p.entity.clone(), mirrored: mirror_selector(&world), xz, bound: None });
+            let boxes = m.groups.iter().map(|g| g.section_box.as_ref().map(|b| fv::placed_box(&world, b, 0.))).collect();
+            list.push(Placement { model: p.model.clone(), world, visible: p.visible, entity: p.entity.clone(), mirrored: mirror_selector(&world), xz, boxes, bound: None });
         }
         let ring = BankRing::new(device, 3, list.len().max(1) as u32)?;
         for w in &withheld {
@@ -228,6 +235,22 @@ impl GlassEnv {
         frame_ordinal: u64,
         cull_xz: Option<[f32; 4]>,
     ) -> Result<()> {
+        self.stage_culled_clip(device, queue, standard, bank, windows, terrain, frame_ordinal, cull_xz, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_culled_clip(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        standard: &StandardPipeline,
+        bank: &dyn Fn(&[u8]) -> Result<Vec<u8>>,
+        windows: &BTreeMap<String, StandardWindow>,
+        terrain: &TerrainWindows,
+        frame_ordinal: u64,
+        cull_xz: Option<[f32; 4]>,
+        clip: Option<&crate::map_viewer::M4>,
+    ) -> Result<()> {
         let fast = water_lava_fast_on();
         let cull = cull_xz.filter(|_| fast);
         let extent = lava_cull_extent_on();
@@ -236,6 +259,7 @@ impl GlassEnv {
         self.shared_frame.clear_keep_cap();
         let mut r0_buf = [0u8; 1536];
         let mut staged_places = 0usize;
+        let mut donors = fv::Donors::default();
         for i in 0..self.places.len() {
             let world = self.places[i].world;
             let origin_out = xz_culled(&world, cull);
@@ -251,8 +275,9 @@ impl GlassEnv {
                 continue;
             }
             let cur_donor = self.places[i].bound.as_ref().map(|b| b.donor.as_str());
-            let Some(key) = donor([world[12], 0., world[14]], cur_donor, windows, terrain) else { continue };
-            if cur_donor != Some(key.as_str()) {
+            let Some(key) = donors.of([world[12], 0., world[14]], cur_donor, windows, terrain) else { continue };
+            if cur_donor != Some(key) {
+                let key = key.to_owned();
                 let (donor, images) = donor_inputs(&key, windows, terrain)?;
                 if key.starts_with(TERRAIN_DONOR) && !self.logged {
                     println!("1211 env glass donor HOST POLICY: {key} for {} (no bound Standard window with a draw)", self.places[i].model);
@@ -262,6 +287,9 @@ impl GlassEnv {
                 let first = bank(&sb)?;
                 let b = self.bind(device, standard, key, sb, &first, &images)?;
                 self.places[i].bound = Some(b);
+            }
+            if !self.places[i].boxes.iter().any(|b| fv::seen(b, clip)) {
+                continue;
             }
             let b = self.places[i].bound.as_ref().ok_or_else(|| bad("bound placement"))?;
             let (r0, frame) = match fast.then(|| self.shared_frame.get(&b.donor, &b.source_bank, || Err(bad("first"))).ok().flatten()).flatten() {
@@ -281,7 +309,7 @@ impl GlassEnv {
             staged_places += 1;
             let p = &self.places[i];
             let Some(m) = self.models.get(&p.model) else { continue };
-            for g in m.groups.iter().filter(|g| p.visible & g.layer != 0) {
+            for (g, _) in m.groups.iter().zip(&p.boxes).filter(|(g, b)| p.visible & g.layer != 0 && fv::seen(b, clip)) {
                 let mesh = &m.meshes[g.mesh];
                 self.staged.push(GlassDraw {
                     vb: mesh.vb.clone(),

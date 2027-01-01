@@ -971,7 +971,7 @@ impl PreciseLayout {
         o.external_texture_binding_map = Default::default();
         o.zero_initialize_workgroup_memory = true;
         o.restrict_indexing = true;
-        o.force_loop_bounding = true;
+        o.force_loop_bounding = false;
         o.task_dispatch_limits = Some(naga::back::TaskDispatchLimits {
             max_mesh_workgroups_per_dim: limits.max_mesh_workgroups_per_dimension,
             max_mesh_workgroups_total: limits.max_mesh_workgroup_total_count,
@@ -1520,7 +1520,7 @@ impl PreciseOwner {
             let route = if self.backend() == wgpu::Backend::Metal { "Metal compatibility" } else { "precise" };
             let label = format!("{route} naga-IR {:?} {}", plan.stage, &plan.payload_sha256[..16]);
             let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let module = crate::shader_checks::module(&device, wgpu::ShaderModuleDescriptor { label: Some(&label), source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned((**module).clone())) });
+            let module = crate::shader_checks::game_module(&device, wgpu::ShaderModuleDescriptor { label: Some(&label), source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned((**module).clone())) });
             if let Some(e) = crate::block_on(scope.pop()) {
                 return Err(PreciseError::Device(format!("naga-IR module refused: {e}")));
             }

@@ -107,7 +107,7 @@ pub struct PieceScene {
     pub objects: Vec<ObjectEffect>,
     /// receives_decals: the piece's `DecalDefinitionComponent` entities (empty with
     /// `D2R_PRESET_DECALS=0`).
-    pub decals: Vec<d2r_map::generation::piece_decals::PieceDecal>,
+    pub decals: crate::world_host::preset_table::DecalList,
     pub build_ms: f64,
 }
 
@@ -266,7 +266,7 @@ impl PieceScene {
         } else {
             Vec::new()
         };
-        Ok(Self { index, environment, vfx, planes, withheld_planes, objects, decals, build_ms })
+        Ok(Self { index, environment, vfx, planes, withheld_planes, objects, decals: Arc::new(decals), build_ms })
     }
 }
 
@@ -602,6 +602,9 @@ impl GeneratedScene {
     /// receives_decals: decal entities of the resident pieces (piece order, then entity order).
     pub fn piece_decals(&self) -> impl Iterator<Item = &d2r_map::generation::piece_decals::PieceDecal> + '_ {
         self.pieces.values().flat_map(|p| p.decals.iter())
+    }
+    pub fn decal_lists(&self) -> impl Iterator<Item = &crate::world_host::preset_table::DecalList> + '_ {
+        self.pieces.values().map(|p| &p.decals).filter(|l| !l.is_empty())
     }
     pub fn resident_pieces(&self) -> Vec<i64> {
         self.pieces.keys().copied().collect()

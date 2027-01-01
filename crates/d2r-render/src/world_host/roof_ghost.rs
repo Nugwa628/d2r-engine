@@ -9,12 +9,47 @@
 //! HOST POLICY (labelled, as the hair / ghostly / ethereal weighted families): own accumulation targets and an own
 //! resolve right after the actors' weighted passes, before the stand-in pass; whether the original shares one OIT
 //! target set with the other weighted families and where the resolve sits in its frame is UNRESOLVED.
+use crate::map_alpha_threshold::AlphaThresholdWindow;
 use crate::map_standard::StandardWindow;
+
+#[derive(Clone, Copy)]
+pub struct Fading<'a> {
+    pub standard: &'a StandardWindow,
+    pub alpha: Option<&'a AlphaThresholdWindow>,
+    #[cfg(feature = "map-scene")]
+    pub foliage: Option<(&'a crate::map_foliage_stream::FoliageWindow, &'a crate::map_foliage_stream::FoliageShared)>,
+}
+
+impl Fading<'_> {
+    fn foliage_fades(&self) -> bool {
+        #[cfg(feature = "map-scene")]
+        return self.foliage.is_some_and(|(w, _)| w.gpu.has_ghost());
+        #[cfg(not(feature = "map-scene"))]
+        false
+    }
+
+    pub fn fades(&self) -> bool {
+        self.standard.has_ghost() || self.alpha.is_some_and(|a| a.has_ghost()) || self.foliage_fades()
+    }
+
+    fn groups(&self) -> std::collections::BTreeSet<u32> {
+        let mut groups = self.alpha.map(|a| a.ghost_groups()).unwrap_or_default();
+        #[cfg(feature = "map-scene")]
+        groups.extend(self.foliage.iter().flat_map(|(w, _)| w.gpu.ghost_groups()));
+        groups
+    }
+
+    fn record(&self, pass: &mut wgpu::RenderPass<'_>, group: u32, layer: bool) -> usize {
+        let n = self.alpha.map_or(0, |a| a.record_ghost(pass, group, layer));
+        #[cfg(feature = "map-scene")]
+        let n = n + self.foliage.map_or(0, |(w, s)| w.gpu.record_ghost(pass, &s.pipeline, group, layer));
+        n
+    }
+}
 
 struct Targets {
     weighted: crate::map_hair_weighted::WeightedTargets,
-    depth: wgpu::Texture,
-    depth_view: wgpu::TextureView,
+    depth: crate::depth_copy::PrivateDepth,
 }
 
 #[derive(Default)]
@@ -28,38 +63,26 @@ impl RoofGhost {
         if self.targets.as_ref().is_none_or(|t| t.weighted.extent != extent) {
             let (vs, fs, source) = crate::map_hair_weighted::resolve_wgsl()?;
             let weighted = crate::map_hair_weighted::WeightedTargets::new(device, queue, extent, (&vs, &fs, &source)).map_err(|e| format!("{e:?}"))?;
-            let depth = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("roof-ghost layer depth (private copy of the scene depth)"),
-                size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: crate::map_terrain::scene_depth_format(),
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
-                texture_binding_view_dimension: None,
-                view_formats: &[],
-            });
-            let depth_view = depth.create_view(&Default::default());
+            let size = wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 };
+            let depth = crate::depth_copy::PrivateDepth::new(device, size, "roof-ghost layer depth (private copy of the scene depth)");
             if !self.said {
                 self.said = true;
-                println!("1211 roof ghost targets {}x{}: weighted RT0/RT1 + layer depth, resolve {source}", extent[0], extent[1]);
+                println!("roof ghost targets {}x{}: weighted RT0/RT1 + layer depth, resolve {source}", extent[0], extent[1]);
             }
-            self.targets = Some(Targets { weighted, depth, depth_view });
+            self.targets = Some(Targets { weighted, depth });
         }
         Ok(self.targets.as_ref().unwrap())
     }
 
-    /// Fade rows 0x800000 + 0x1000000 of every window with fading draws, then the resolve into `hdr`. Returns the
-    /// recorded draws (0: nothing to do, no pass).
     #[allow(clippy::too_many_arguments)]
-    pub fn encode(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, windows: &[(&StandardWindow, &[u32])],
+    pub fn encode(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, windows: &[(Fading<'_>, &[u32])],
         scene_depth: &wgpu::Texture, hdr: &wgpu::Texture, hdr_view: &wgpu::TextureView) -> Result<usize, String> {
-        if !windows.iter().any(|(w, _)| w.has_ghost()) {
+        if !windows.iter().any(|(w, _)| w.fades()) {
             return Ok(0);
         }
         let size = scene_depth.size();
         let t = self.targets(device, queue, [size.width, size.height])?;
-        encoder.copy_texture_to_texture(scene_depth.as_image_copy(), t.depth.as_image_copy(), t.depth.size());
+        t.depth.fill(encoder, scene_depth, "roof-ghost layer depth: scene depth");
         let mut n = 0;
         {
             let colour = |view, clear| Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store } });
@@ -67,7 +90,7 @@ impl RoofGhost {
                 label: Some("roof-ghost layer depth + weighted colour (fade rows 0x800000, 0x1000000)"),
                 color_attachments: &[colour(&t.weighted.sum_view, wgpu::Color::TRANSPARENT), colour(&t.weighted.reveal_view, wgpu::Color::WHITE)],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &t.depth_view,
+                    view: &t.depth.view,
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard }),
                     stencil_ops: None,
                 }),
@@ -76,17 +99,27 @@ impl RoofGhost {
                 multiview_mask: None,
             });
             for (w, offs) in windows {
-                n += w.record_ghost(&mut pass, offs);
+                n += w.standard.record_ghost(&mut pass, offs, &w.groups(), &|pass, group, layer| w.record(pass, group, layer));
             }
         }
         t.weighted.resolve.encode(encoder, hdr, hdr_view).map_err(|e| format!("{e:?}"))?;
         Ok(n)
     }
 
-    /// Fade row 0x20000000 of every own-bank window with fading draws into the ASSAO linear depth.
-    pub fn dither<'a>(encoder: &mut wgpu::CommandEncoder, windows: impl Iterator<Item = &'a StandardWindow>, linear: &crate::map_assao::LinearDepthTarget<'_>,
+    pub fn dither<'a>(queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, windows: impl Iterator<Item = Fading<'a>>, linear: &crate::map_assao::LinearDepthTarget<'_>,
         scene_depth: &wgpu::TextureView) -> usize {
-        let live: Vec<&StandardWindow> = windows.filter(|w| w.stage_ghost_dither(linear.camera_row, linear.range_row)).collect();
+        let live: Vec<_> = windows
+            .filter_map(|w| {
+                let (camera, range) = (linear.camera_row, linear.range_row);
+                let standard = w.standard.stage_ghost_dither(camera, range);
+                let alpha = w.alpha.is_some_and(|a| a.stage_ghost_dither(|bank, c, r| w.standard.write_dither_banks(bank, c, r), camera, range));
+                #[cfg(feature = "map-scene")]
+                let foliage = w.foliage.is_some_and(|(f, _)| f.gpu.stage_ghost_dither(queue, encoder, camera, range));
+                #[cfg(not(feature = "map-scene"))]
+                let foliage = false;
+                (standard || alpha || foliage).then_some((w, standard, alpha, foliage))
+            })
+            .collect();
         if live.is_empty() {
             return 0;
         }
@@ -98,6 +131,21 @@ impl RoofGhost {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        live.iter().map(|w| w.record_ghost_dither(&mut pass)).sum()
+        let mut n = 0;
+        for (w, standard, alpha, foliage) in live {
+            if standard {
+                n += w.standard.record_ghost_dither(&mut pass);
+            }
+            if let Some(a) = w.alpha.filter(|_| alpha) {
+                n += a.record_ghost_dither(&mut pass);
+            }
+            #[cfg(feature = "map-scene")]
+            if let Some((f, s)) = w.foliage.filter(|_| foliage) {
+                n += f.gpu.record_ghost_dither(&mut pass, &s.pipeline);
+            }
+            #[cfg(not(feature = "map-scene"))]
+            let _ = foliage;
+        }
+        n
     }
 }

@@ -2,6 +2,7 @@
 use crate::actor_mips::ActorTexturePayload;
 use crate::map_actor::{ActorGpu, ActorGroup, ActorMesh, ActorPose, actor_source_bank, upload_textures};
 use crate::map_standard::{StandardPipeline, StandardProgram, mirror_selector, reflect_stage, standard_directional_set_guards};
+use crate::map_standard_blend::ExtraStep;
 use crate::map_terrain::BankRing;
 use crate::{Error, Result, need};
 use d2r_assets::{gamefiles, gr2::{Node, Reader}, model, texture};
@@ -111,12 +112,49 @@ fn meshes(bytes: &[u8], visible: u32) -> Result<(Vec<ActorMesh>, Option<crate::f
             .all(|(field, (name, kind, lanes, offset, size))| field.name == name && field.original_kind == kind
                 && field.array_len == lanes && field.offset == offset && field.byte_size == size), "original DetailNormal raw20 vertices")?;
         for v in &mesh.vertices { crate::forward_bounds::extend(&mut local, v.position); }
-        result.push(ActorMesh { name: mesh.name, raw20: raw.bytes().to_vec(), indices: mesh.indices, groups });
+        result.push(ActorMesh { name: mesh.name, raw20: raw.bytes().to_vec(), indices: Arc::new(mesh.indices), groups: Arc::new(groups) });
     }
     Ok((result, local))
 }
 
 type ModelKey = (String, u32);
+type Box3 = [[f32; 3]; 2];
+
+fn model_box(meshes: &[ActorMesh]) -> Option<Box3> {
+    let mut all = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
+    let mut any = false;
+    for mesh in meshes {
+        if mesh.raw20.len() < 20 || mesh.raw20.len() % 20 != 0 {
+            return None;
+        }
+        for row in mesh.raw20.chunks_exact(20) {
+            let p = d2r_map::caster_bounds::raw20_position(row);
+            for k in 0..3 {
+                all[0][k] = all[0][k].min(p[k]);
+                all[1][k] = all[1][k].max(p[k]);
+            }
+            any = true;
+        }
+    }
+    any.then_some(all)
+}
+
+fn world_box(local: &Box3, world: &[f32; 16]) -> Option<Box3> {
+    let mut r = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
+    for c in 0..8 {
+        let p: [f32; 3] = std::array::from_fn(|k| local[(c >> k) & 1][k]);
+        for k in 0..3 {
+            let v = p[0] * world[k] + p[1] * world[4 + k] + p[2] * world[8 + k] + world[12 + k];
+            if !v.is_finite() {
+                return None;
+            }
+            r[0][k] = r[0][k].min(v);
+            r[1][k] = r[1][k].max(v);
+        }
+    }
+    Some(r)
+}
+
 struct Instance {
     model: usize,
     root0: [u8; crate::shared_bank::ROOT],
@@ -138,6 +176,7 @@ struct WorldInstance {
     model: usize,
     root0: [u8; crate::shared_bank::ROOT],
     transpose: [f32; 16],
+    bounds: Option<Box3>,
 }
 
 /// Gameplay world DetailNormalMaterial pass (Act I cliffs, Act III stairs/riverbanks, Act V mountains).
@@ -147,7 +186,8 @@ pub struct WorldDetailNormalPass {
     models: Vec<ActorGpu>,
     donor_source: Vec<u8>,
     instances: Vec<WorldInstance>,
-    active: Vec<(usize, u32, u32)>,
+    active: Vec<(usize, u32, u32, Option<Box3>)>,
+    depth_first: Option<[wgpu::RenderPipeline; 2]>,
     root16_done: Vec<bool>,
     ring: BankRing,
     first_logged: bool,
@@ -162,6 +202,7 @@ pub struct PreparedDetailNormal {
     placements: Vec<ForwardPlace>,
     ring: BankRing,
     local_bounds: BTreeMap<ModelKey, crate::forward_bounds::LocalBox>,
+    depth_first: bool,
 }
 
 impl PreparedDetailNormal {
@@ -188,7 +229,7 @@ impl PreparedDetailNormal {
                     continue;
                 }
             };
-            for group in meshes.iter().flat_map(|mesh| &mesh.groups) { paths.extend(group.maps.values().cloned()); }
+            for group in meshes.iter().flat_map(|mesh| mesh.groups.iter()) { paths.extend(group.maps.values().cloned()); }
             if !meshes.is_empty() { source_meshes.insert(key, meshes); }
         }
         if source_meshes.is_empty() { return Ok(None); }
@@ -197,7 +238,8 @@ impl PreparedDetailNormal {
             Ok((path, texture))
         }).collect::<Result<Vec<_>>>()?;
         let views = upload_textures(device, queue, &textures)?;
-        Ok(Some(Self { pipeline, meshes: source_meshes, views, placements, ring, local_bounds }))
+        let depth_first = crate::map_standard_blend::depth_first(&program.fragment.module);
+        Ok(Some(Self { pipeline, meshes: source_meshes, views, placements, ring, local_bounds, depth_first }))
     }
 
     pub fn bind(self, device: &wgpu::Device, standard: &StandardPipeline,
@@ -215,7 +257,7 @@ impl PreparedDetailNormal {
         for (key, meshes) in source_meshes {
             let count: usize = meshes.iter().map(|mesh| mesh.groups.len()).sum();
             sections += count;
-            let pose = ActorPose { meshes, textures: empty.clone(), root_rotation: [0., 0., 0., 1.], receipt: serde_json::Value::Null };
+            let pose = ActorPose { meshes, textures: empty.clone(), root_rotation: [0., 0., 0., 1.], receipt: Arc::new(serde_json::Value::Null) };
             let gpu = ActorGpu::bind_detail_views(device, &pipeline, &ring, &pose, donor_source.clone(), &source, &environment, &views)?;
             model_index.insert(key, models.len());
             models.push(gpu);
@@ -241,18 +283,21 @@ impl PreparedDetailNormal {
 
     pub fn bind_world(self, device: &wgpu::Device, standard: &StandardPipeline,
         donor: &crate::map_standard::StandardWindow) -> Result<WorldDetailNormalPass> {
-        let Self { mut pipeline, meshes: source_meshes, views, placements, ring, local_bounds } = self;
+        let Self { mut pipeline, meshes: source_meshes, views, placements, ring, local_bounds, depth_first } = self;
         pipeline.lights = standard.lights.clone();
         pipeline.use_samplers([standard.sampler(0).clone(), standard.sampler(1).clone()]);
+        let depth_first_pipes = pipeline.prez.as_ref().filter(|_| depth_first).map(|p| [p.depth[0].clone(), p.equal[0].clone()]);
         let (source, environment) = donor.actor_donor()?;
         let empty = Arc::new(ActorTexturePayload::resident(vec![]));
         let mut models = Vec::with_capacity(source_meshes.len());
+        let mut model_boxes = Vec::with_capacity(source_meshes.len());
         let mut model_index = BTreeMap::new();
         let mut sections = 0;
         let donor_source = actor_source_bank(&source, &d2r_animation::identity())?;
         for (key, meshes) in source_meshes {
             sections += meshes.iter().map(|mesh| mesh.groups.len()).sum::<usize>();
-            let pose = ActorPose { meshes, textures: empty.clone(), root_rotation: [0., 0., 0., 1.], receipt: serde_json::Value::Null };
+            model_boxes.push(model_box(&meshes));
+            let pose = ActorPose { meshes, textures: empty.clone(), root_rotation: [0., 0., 0., 1.], receipt: Arc::new(serde_json::Value::Null) };
             let gpu = ActorGpu::bind_detail_views(device, &pipeline, &ring, &pose, donor_source.clone(), &source, &environment, &views)?;
             model_index.insert(key, models.len());
             models.push(gpu);
@@ -267,16 +312,17 @@ impl PreparedDetailNormal {
             if let Some(b) = local_bounds.get(&key).and_then(|local| crate::forward_bounds::placed_xz(local, &place.world)) {
                 placed.push((owner_key.clone(), b));
             }
+            let bounds = model_boxes[model].as_ref().and_then(|b| world_box(b, &world));
             let sb = actor_source_bank(&source, &world)?;
             let transpose = crate::standard_rock_component::source_bank_normal_transpose(&sb)?;
             let root0: [u8; crate::shared_bank::ROOT] = sb[..crate::shared_bank::ROOT].try_into().unwrap();
-            instances.push(WorldInstance { owner_key, model, root0, transpose });
+            instances.push(WorldInstance { owner_key, model, root0, transpose, bounds });
         }
         let owner_bounds = crate::forward_bounds::per_owner(placed);
         println!("906 world original {TECHNIQUE}: {} instances, {} models, {sections} source sections, {} textures",
             instances.len(), models.len(), views.len());
         let root16_done = vec![false; models.len()];
-        Ok(WorldDetailNormalPass { models, donor_source, instances, active: Vec::new(), root16_done, ring, first_logged: false, owner_bounds })
+        Ok(WorldDetailNormalPass { models, donor_source, instances, active: Vec::new(), depth_first: depth_first_pipes, root16_done, ring, first_logged: false, owner_bounds })
     }
 }
 
@@ -379,7 +425,7 @@ impl WorldDetailNormalPass {
                     (off, off)
                 }
             };
-            self.active.push((inst.model, root0_offset, bank_offset));
+            self.active.push((inst.model, root0_offset, bank_offset, inst.bounds));
         }
         if shared.is_some() {
             self.ring.flush(queue);
@@ -395,9 +441,68 @@ impl WorldDetailNormalPass {
         Ok(())
     }
 
+    pub fn depth_first(&self) -> bool {
+        self.depth_first.is_some()
+    }
+
     pub fn record(&self, pass: &mut wgpu::RenderPass<'_>) {
-        for &(model, root0_offset, bank_offset) in &self.active {
+        for &(model, root0_offset, bank_offset, _) in &self.active {
             self.models[model].record_split(pass, root0_offset, bank_offset);
         }
+    }
+
+    pub fn record_step(&self, pass: &mut wgpu::RenderPass<'_>, clip: &[f32; 16], step: ExtraStep) {
+        for &(model, root0_offset, bank_offset, bounds) in &self.active {
+            if bounds.is_some_and(|b| !crate::map_shadows::box_in_clip(&b, clip)) {
+                continue;
+            }
+            let gpu = &self.models[model];
+            match (step, &self.depth_first) {
+                (ExtraStep::Depth, Some([depth, _])) => gpu.record_depth(pass, depth, root0_offset, bank_offset),
+                (ExtraStep::Equal, Some([_, equal])) => gpu.record_colour(pass, equal, root0_offset, bank_offset),
+                _ => gpu.record_split(pass, root0_offset, bank_offset),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn piece_box_holds_every_vertex() {
+        let mesh = |points: &[[i16; 3]]| ActorMesh {
+            name: String::new(),
+            raw20: points
+                .iter()
+                .flat_map(|p| {
+                    let mut row = [0u8; 20];
+                    for (k, v) in p.iter().chain([&0]).enumerate() {
+                        row[k * 2..k * 2 + 2].copy_from_slice(&v.to_le_bytes());
+                    }
+                    row
+                })
+                .collect(),
+            indices: Default::default(),
+            groups: Default::default(),
+        };
+        let meshes = [mesh(&[[-9000, 0, 40], [300, 32000, -700]]), mesh(&[[25000, -31000, 8000]])];
+        let local = model_box(&meshes).unwrap();
+        for world in [
+            [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 500., -3., 800., 1.],
+            [0., 0., -7., 0., 0., 7., 0., 0., 7., 0., 0., 0., -40., 2., 60., 1.],
+            [-2., 0., 0., 0., 0., 1.4, 1.4, 0., 0., -1.4, 1.4, 0., 0., 0., 0., 1.],
+        ] {
+            let b = world_box(&local, &world).unwrap();
+            for row in meshes.iter().flat_map(|m| m.raw20.chunks_exact(20)) {
+                let p = d2r_map::caster_bounds::raw20_position(row);
+                for k in 0..3 {
+                    let v = p[0] * world[k] + p[1] * world[4 + k] + p[2] * world[8 + k] + world[12 + k];
+                    assert!(b[0][k] - 1e-3 <= v && v <= b[1][k] + 1e-3, "{b:?} {v}");
+                }
+            }
+        }
+        assert!(model_box(&[]).is_none() && model_box(&[mesh(&[])]).is_none());
     }
 }

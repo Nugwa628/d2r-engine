@@ -16,8 +16,25 @@
 //! before any command of the frame's submission reads it, as with
 //! `queue.write_buffer`. Other threads, unaligned writes and hosts that never
 //! call [`install`] use `queue.write_buffer` unchanged.
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread::ThreadId;
+
+static ERA: AtomicU64 = AtomicU64::new(0);
+
+pub fn era() -> u64 {
+    ERA.load(Ordering::Acquire)
+}
+
+pub fn bump_era() {
+    ERA.fetch_add(1, Ordering::AcqRel);
+}
+
+pub struct Dispatch {
+    pub pipeline: wgpu::ComputePipeline,
+    pub group: wgpu::BindGroup,
+    pub workgroups: u32,
+}
 
 struct FrameUploads {
     device: wgpu::Device,
@@ -30,6 +47,24 @@ struct FrameUploads {
     /// cast-stability 1212: the belt's chunk size and the largest write staged (worker belt statistics).
     chunk: u64,
     max_write: u64,
+    dispatches: Vec<Dispatch>,
+}
+
+impl FrameUploads {
+    fn dispatch(&mut self, e: &mut wgpu::CommandEncoder) {
+        if self.dispatches.is_empty() {
+            return;
+        }
+        let mut pass = e.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("frame upload post-copy compute"),
+            timestamp_writes: None,
+        });
+        for d in self.dispatches.drain(..) {
+            pass.set_pipeline(&d.pipeline);
+            pass.set_bind_group(0, &d.group, &[]);
+            pass.dispatch_workgroups(d.workgroups, 1, 1);
+        }
+    }
 }
 static ACTIVE: Mutex<Option<FrameUploads>> = Mutex::new(None);
 /// cast-stability 1212: the particle worker's belt ([`begin_worker`]); a second slot, so the frame thread's
@@ -52,6 +87,7 @@ pub fn install(device: &wgpu::Device, chunk: u64) {
         paused: false,
         chunk,
         max_write: 0,
+        dispatches: Vec::new(),
     });
 }
 /// Removes both the frame-thread and worker staging belts (later writes use `queue.write_buffer`).
@@ -62,9 +98,29 @@ pub fn uninstall() {
 /// Drops both the frame-thread and particle-worker staging belts, any unsubmitted copy encoders,
 /// and their held device handles on session teardown. Safe to call repeatedly.
 pub fn release() {
+    crate::gpu_pose::release();
+    bump_era();
     ON_WORKER.with(|w| w.set(false));
     drop(ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).take());
     drop(WORKER.lock().unwrap_or_else(|e| e.into_inner()).take());
+}
+
+// Stages `data` at offset 0 of `target` and schedules `dispatch` in the same frame-upload encoder.
+pub fn write_then_dispatch(device: &wgpu::Device, target: &wgpu::Buffer, data: &[u8], dispatch: Dispatch) -> bool {
+    if data.is_empty() || data.len() as u64 % wgpu::COPY_BUFFER_ALIGNMENT != 0 || ON_WORKER.with(|w| w.get()) {
+        return false;
+    }
+    let Ok(mut g) = ACTIVE.lock() else { return false };
+    let Some(u) = g.as_mut().filter(|u| !u.paused && u.thread == std::thread::current().id() && u.device == *device) else {
+        return false;
+    };
+    let FrameUploads { device, belt, encoder, .. } = u;
+    let e = encoder.get_or_insert_with(|| device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("900 frame uploads") }));
+    belt.write_buffer(e, target, 0, wgpu::BufferSize::new(data.len() as u64).unwrap()).copy_from_slice(data);
+    u.writes += 1;
+    u.bytes += data.len() as u64;
+    u.dispatches.push(dispatch);
+    true
 }
 
 /// Writes `data` to `target` at `offset` (see the module docs).
@@ -105,7 +161,8 @@ pub fn write(queue: &wgpu::Queue, target: &wgpu::Buffer, offset: u64, data: &[u8
 pub fn take_commands() -> Option<wgpu::CommandBuffer> {
     let mut g = ACTIVE.lock().ok()?;
     let u = g.as_mut()?;
-    let e = u.encoder.take()?;
+    let mut e = u.encoder.take()?;
+    u.dispatch(&mut e);
     u.belt.finish();
     Some(e.finish())
 }
@@ -140,7 +197,8 @@ pub fn begin_frame(device: &wgpu::Device, chunk: u64) {
 pub fn take_encoder() -> Option<wgpu::CommandEncoder> {
     let mut g = ACTIVE.lock().ok()?;
     let u = g.as_mut().filter(|u| u.thread == std::thread::current().id())?;
-    let e = u.encoder.take()?;
+    let mut e = u.encoder.take()?;
+    u.dispatch(&mut e);
     u.belt.finish_and_recall_on_submit(&e);
     Some(e)
 }
@@ -171,6 +229,7 @@ pub fn begin_worker(device: &wgpu::Device, chunk: u64) {
             paused: false,
             chunk,
             max_write: 0,
+            dispatches: Vec::new(),
         });
     }
     drop(g);

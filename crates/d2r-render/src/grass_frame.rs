@@ -20,6 +20,7 @@
 //!   `r0.xyz` root, `r9.xyz` and `r7.xyz`, both root-based), Clutter records (32 B) at bytes 0/8
 //!   (stored `r0.yxzw`, x and z of the jittered point). Every draw, light, shadow and volume input
 //!   downstream stays in our frame, unchanged.
+//!   When supported, the placement CSs apply this shift inline (`record_shift`); this pass is the fallback.
 //!   Known difference: anything the draw shaders derive from the record position itself (not the
 //!   layout) sees our frame; the placement-time hashes, noise and wind see the game frame.
 //!

@@ -80,6 +80,7 @@ mod passes {
     pub const FOLIAGE_PS_BIN: &str = "data/hd/shaders/ps_foliage_p.bin";
     /// (container, key, 3.3.93847 DXBC sha256 prefix) of the three new programs.
     pub const PREPASS_VS: (&str, u32, &str) = (at::SHADOWS_VS_BIN, 1, "d4d1cfb7");
+    pub const PREPASS_VS20: (&str, u32, &str) = (at::SHADOWS_VS_BIN, 0, "bb14a605");
     pub const PREPASS_PS: (&str, u32, &str) = (at::VELOCITY_PS_BIN, 1, "bc3bc5bc");
     pub const OPAQUE_PS: (&str, u32, &str) = (FOLIAGE_PS_BIN, 0, shader::caller_projection::foliage_policy::PS0);
 
@@ -166,62 +167,82 @@ mod passes {
         a == b && k1.len() == k0.len() + 1
     }
 
-    /// The two prepared pairs (CPU; prepared off the frame thread with the raw24 weighted pair).
+    /// The two prepared pairs of one mesh kind (CPU; prepared off the frame thread with its weighted pair).
     pub struct OpaquePairs {
+        foliage20: bool,
         prepass: PassParts,
         opaque: PassParts,
+        #[cfg(feature = "map-shadow")]
+        dither: Option<PassParts>,
         pub receipt: serde_json::Value,
     }
 
-    /// Prepares the key-4 prepass pair and the key-1 opaque pair from the window's first raw24 draw.
-    /// None: switched off or the window has no raw24 draw.
     pub fn prepare(facts: &FoliageFacts, route: &str) -> Result<Option<OpaquePairs>> {
+        prepare_kind(facts, route, false)
+    }
+
+    pub fn prepare_kind(facts: &FoliageFacts, route: &str, foliage20: bool) -> Result<Option<OpaquePairs>> {
         use shader::caller_projection::foliage_policy::PS0;
         if !opaque_on() {
             return Ok(None);
         }
-        let Some(first) = facts.candidate.draws().iter().position(|d| !d.foliage20) else { return Ok(None) };
+        let Some(first) = facts.candidate.draws().iter().position(|d| d.foliage20 == foliage20) else { return Ok(None) };
         let t0 = std::time::Instant::now();
-        // The key-4 prepass and the key-1 opaque pair are prepared at the same
-        // time (cold first start: 3.1 s prepass translation + 5.2 s until the key-1 requests, then 7.2 s, one after
-        // another). Same requests and results; an error reports the prepass first as before.
-        // D2R_PRETRANS_PREFETCH=0: one after another.
         let (mut prepass_out, mut opaque_out) = (None, None);
         crate::pretrans::at_once(vec![
-            Box::new(|| prepass_out = Some(prepare_prepass(route))),
+            Box::new(|| prepass_out = Some(prepare_prepass(route, foliage20))),
             Box::new(|| opaque_out = Some(prepare_opaque(facts, route, first))),
         ]);
-        let (prepass, mut warnings) = prepass_out.expect("prefetch1177: the prepass job ran")?;
-        let (opaque, opaque_warnings) = opaque_out.expect("prefetch1177: the opaque job ran")?;
+        let (prepass, mut warnings) = prepass_out.expect("prepass job ran")?;
+        let (opaque, opaque_warnings) = opaque_out.expect("opaque job ran")?;
         warnings.extend(opaque_warnings);
+        #[cfg(feature = "map-shadow")]
+        let dither = prepare_dither(route, foliage20)
+            .map_err(|e| println!("foliage ghost dither WITHHELD (foliage20 {foliage20}: {e})"))
+            .ok();
+        let prepass_vs = if foliage20 { PREPASS_VS20 } else { PREPASS_VS };
         let receipt = serde_json::json!({
-            "lane": "bush", "first_draw": first, "prepare_s": t0.elapsed().as_secs_f64(), "warnings": warnings,
-            "prepass": {"key": 4, "vertex": PREPASS_VS.2, "pixel": PREPASS_PS.2, "profile": at::PREPASS_PROFILE, "vertex_payload": prepass.vertex_payload, "fragment_payload": prepass.fragment_payload},
-            "opaque": {"key": 1, "vertex": f::VS_SHA, "pixel": PS0, "profile": f::FOLIAGE_PROFILE, "vertex_payload": opaque.vertex_payload, "fragment_payload": opaque.fragment_payload,
+            "lane": "bush", "foliage20": foliage20, "first_draw": first, "prepare_s": t0.elapsed().as_secs_f64(), "warnings": warnings,
+            "prepass": {"key": 4, "vertex": prepass_vs.2, "pixel": PREPASS_PS.2, "profile": at::PREPASS_PROFILE, "vertex_payload": prepass.vertex_payload, "fragment_payload": prepass.fragment_payload},
+            "opaque": {"key": 1, "vertex": if foliage20 { f::VS20_SHA } else { f::VS_SHA }, "pixel": PS0, "profile": f::FOLIAGE_PROFILE, "vertex_payload": opaque.vertex_payload, "fragment_payload": opaque.fragment_payload,
                 "ps_resources": opaque.effective_ps.resources.len()},
-            "labels": {"registrations": "STATIC", "raster_state": "HYPOTHESIS (Foliage OIT primitive state)", "stencil_0x02": "UNRESOLVED (not drawn)", "stride20_prepass": "UNRESOLVED (not drawn)"},
+            "labels": {"registrations": "STATIC", "stencil_0x02": "UNRESOLVED (not drawn)"},
         });
-        Ok(Some(OpaquePairs { prepass, opaque, receipt }))
+        Ok(Some(OpaquePairs {
+            foliage20,
+            prepass,
+            opaque,
+            #[cfg(feature = "map-shadow")]
+            dither,
+            receipt,
+        }))
     }
 
-    /// The key-4 prepass translations when the scene starts.
-    /// The prepass takes no window input. Nothing is kept: the later [`prepare`] finds the results in the translation
-    /// cache. Off when the pass is off.
     pub fn warm_prepass(route: &str) {
         if opaque_on() {
-            let _ = prepare_prepass(route);
+            let _ = prepare_prepass(route, false);
         }
     }
 
-    /// key 4: the AlphaThreshold prepass compiler route (every resource physical).
-    fn prepare_prepass(route: &str) -> Result<(PassParts, Vec<String>)> {
+    fn prepare_prepass(route: &str, foliage20: bool) -> Result<(PassParts, Vec<String>)> {
         let mut warnings = vec![];
-        let vs4 = installed(PREPASS_VS.0, PREPASS_VS.1, PREPASS_VS.2, shader::Stage::Vertex, &mut warnings)?;
+        let vs_id = if foliage20 { PREPASS_VS20 } else { PREPASS_VS };
+        let vs4 = installed(vs_id.0, vs_id.1, vs_id.2, shader::Stage::Vertex, &mut warnings)?;
         let ps4 = installed(PREPASS_PS.0, PREPASS_PS.1, PREPASS_PS.2, shader::Stage::Fragment, &mut warnings)?;
         let target4 = shader::TargetContract { backend: route.into(), ..at::default_target() };
         let prepass_pair = at::prepare_prepass(&vs4, &ps4, &target4).map_err(bad)?;
         prepass_pair.validate_artifact().map_err(bad)?;
         Ok((parts(&prepass_pair, &at::contract(&ps4, 1).map_err(bad)?)?, warnings))
+    }
+
+    #[cfg(feature = "map-shadow")]
+    fn prepare_dither(route: &str, foliage20: bool) -> Result<PassParts> {
+        let mut warnings = vec![];
+        let vs_id = if foliage20 { PREPASS_VS20 } else { PREPASS_VS };
+        let vs = installed(vs_id.0, vs_id.1, vs_id.2, shader::Stage::Vertex, &mut warnings)?;
+        let target = shader::TargetContract { backend: route.into(), ..at::default_target() };
+        let (pair, contract) = crate::alpha_ghost::prepare_dither(&vs, &target).map_err(bad)?;
+        parts(&pair, &contract)
     }
 
     /// key 1: the Foliage23 route with ps_foliage_p key 0 (the key-1 caller without t42).
@@ -269,46 +290,71 @@ mod passes {
     enum Kind {
         Prepass,
         Opaque,
+        #[cfg(feature = "map-shadow")]
+        Dither,
     }
-    fn pipeline(owner: &PreciseOwner, p: &PassParts, kind: Kind) -> Result<g::ExtraPass> {
+    fn pipeline(owner: &PreciseOwner, p: &PassParts, kind: Kind, foliage20: bool) -> Result<g::ExtraPass> {
         let device = owner.device();
         let label = match kind {
             Kind::Prepass => "bush foliage key-4 prepass",
             Kind::Opaque => "bush foliage key-1 opaque",
+            #[cfg(feature = "map-shadow")]
+            Kind::Dither => "foliage ghost depth dither",
         };
         let vs = p.vs_stage.for_depth_pair(owner, true).map_err(bad)?;
         let mods = crate::dynoff::create_pair(owner, &vs, &p.fs_stage, (&p.vs_contract, &p.effective_ps), label).map_err(bad)?;
         let objects = mods.layout.create(device, label);
         crate::dynoff::register(mods.layout.dynamic(), &objects.bind_group_layouts);
-        let state = f::pipeline_state();
-        // Vertex inputs at their register (= raw24 semantic index), as the weighted pair.
+        let depth_fmt = crate::scene_marks::scene_depth_format(device);
+        let state = if foliage20 { f::pipeline_state20_with(depth_fmt) } else { f::pipeline_state_with(depth_fmt) };
         let attributes: Vec<wgpu::VertexAttribute> =
             state.vertex.iter().filter(|(s, _, _)| p.vs_inputs.contains(s)).map(|(s, format, offset)| wgpu::VertexAttribute { format: *format, offset: *offset, shader_location: *s }).collect();
         if attributes.len() != p.vs_inputs.len() {
-            return Err(bad(format!("{label}: VS inputs {:?} outside the raw24 stream", p.vs_inputs)));
+            return Err(bad(format!("{label}: VS inputs {:?} outside the stream", p.vs_inputs)));
         }
         let [o0, o1] = crate::formats::opaque_formats();
         let target = |format, write_mask| Some(wgpu::ColorTargetState { format, blend: None, write_mask });
-        let (targets, depth) = match kind {
-            // Original key 4: GREATER (reversed Z), write; the velocity target is not kept (silent).
-            Kind::Prepass => ([target(o0, wgpu::ColorWrites::empty()), target(o1, wgpu::ColorWrites::empty())], wgpu::DepthStencilState {
-                format: state.depth.format, // the foliage depth format (depth24: scene_depth_format())
-                depth_write_enabled: Some(prepass_diag() != Some("nowrite")),
-                depth_compare: Some(wgpu::CompareFunction::Greater),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            // Original key 1: EQUAL, no write; HDR o0 + normal o1, no blend.
-            Kind::Opaque => ([target(o0, wgpu::ColorWrites::ALL), target(o1, wgpu::ColorWrites::ALL)], wgpu::DepthStencilState {
-                format: state.depth.format, // the foliage depth format (depth24: scene_depth_format())
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Equal),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
+        let plain = |format, write: bool| wgpu::DepthStencilState {
+            format,
+            depth_write_enabled: Some(write),
+            depth_compare: Some(wgpu::CompareFunction::Greater),
+            stencil: Default::default(),
+            bias: Default::default(),
+        };
+        let (targets, depth): (Vec<Option<wgpu::ColorTargetState>>, wgpu::DepthStencilState) = match kind {
+            Kind::Prepass => (
+                vec![target(o0, wgpu::ColorWrites::empty()), target(o1, wgpu::ColorWrites::empty())],
+                plain(state.depth.format, prepass_diag() != Some("nowrite")),
+            ),
+            Kind::Opaque => (
+                vec![target(o0, wgpu::ColorWrites::ALL), target(o1, wgpu::ColorWrites::ALL)],
+                wgpu::DepthStencilState {
+                    format: state.depth.format,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Equal),
+                    stencil: crate::scene_marks::keeps_off_units(state.depth.format),
+                    bias: Default::default(),
+                },
+            ),
+            #[cfg(feature = "map-shadow")]
+            Kind::Dither => {
+                let min_blend = wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Min,
+                };
+                (
+                    vec![Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R32Float,
+                        blend: Some(wgpu::BlendState { color: min_blend, alpha: min_blend }),
+                        write_mask: wgpu::ColorWrites::RED,
+                    })],
+                    plain(state.depth.format, false),
+                )
+            }
         };
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let make = |primitive| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let make_as = |primitive, targets: &[Option<wgpu::ColorTargetState>], depth: &wgpu::DepthStencilState| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(&objects.pipeline_layout),
             vertex: wgpu::VertexState {
@@ -320,35 +366,50 @@ mod passes {
             primitive,
             depth_stencil: Some(depth.clone()),
             multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState { module: &mods.fragment.module, entry_point: Some(&mods.fragment.entry), compilation_options: Default::default(), targets: &targets }),
+            fragment: Some(wgpu::FragmentState { module: &mods.fragment.module, entry_point: Some(&mods.fragment.entry), compilation_options: Default::default(), targets }),
             multiview_mask: None,
             cache: None,
         });
+        let make = |primitive| make_as(primitive, &targets, &depth);
         let pipeline = make(state.primitive);
         let region = g::region_variants(state.primitive, make);
+        #[cfg(feature = "map-shadow")]
+        let layer = (kind == Kind::Prepass).then(|| {
+            let silent = crate::map_hair_weighted::weighted_targets().map(|t| {
+                t.map(|t| wgpu::ColorTargetState { blend: None, write_mask: wgpu::ColorWrites::empty(), ..t })
+            });
+            let priv_depth = plain(wgpu::TextureFormat::Depth32Float, true);
+            [Some(wgpu::Face::Back), None, Some(wgpu::Face::Front)].map(|cull_mode| {
+                make_as(wgpu::PrimitiveState { cull_mode, ..state.primitive }, &silent, &priv_depth)
+            })
+        });
+        #[cfg(not(feature = "map-shadow"))]
+        let layer = None;
         if let Some(e) = crate::map_terrain::pollster_block(scope.pop()) {
             return Err(bad(format!("{label}: pipeline validation: {e}")));
         }
-        Ok(g::ExtraPass { pipeline, region, layouts: objects.bind_group_layouts, vertex: p.vs_contract.clone(), pixel: p.effective_ps.clone(), draw: p.draw, shares_groups: false })
+        Ok(g::ExtraPass { pipeline, region, layer, layouts: objects.bind_group_layouts, vertex: p.vs_contract.clone(), pixel: p.effective_ps.clone(), draw: p.draw, shares_groups: false })
     }
 
-    /// The pairs prepared on the facts worker, handed to the frame thread with the raw24 pair.
-    static SLOT: std::sync::Mutex<Option<std::result::Result<OpaquePairs, String>>> = std::sync::Mutex::new(None);
-    /// Worker side: keeps the outcome of [`prepare`] for the frame thread (call before the raw24
-    /// weighted pair is sent).
+    static SLOT: std::sync::Mutex<[Option<std::result::Result<OpaquePairs, String>>; 2]> = std::sync::Mutex::new([None, None]);
     pub fn stash(prepared: Result<Option<OpaquePairs>>) {
+        stash_kind(false, prepared);
+    }
+    pub fn stash_kind(foliage20: bool, prepared: Result<Option<OpaquePairs>>) {
         let v = match prepared {
             Ok(Some(p)) => Some(Ok(p)),
             Ok(None) => None,
             Err(e) => Some(Err(e.to_string())),
         };
         if let Ok(mut g) = SLOT.lock() {
-            *g = v;
+            g[usize::from(foliage20)] = v;
         }
     }
-    /// Frame side: the stashed outcome (None: off or nothing prepared).
     pub fn take() -> Option<std::result::Result<OpaquePairs, String>> {
-        SLOT.lock().ok().and_then(|mut g| g.take())
+        take_kind(false)
+    }
+    pub fn take_kind(foliage20: bool) -> Option<std::result::Result<OpaquePairs, String>> {
+        SLOT.lock().ok().and_then(|mut g| g[usize::from(foliage20)].take())
     }
     /// The start line the viewer prints once (switch states and labels).
     pub fn start_line(outcome: &std::result::Result<usize, String>) -> String {
@@ -362,18 +423,24 @@ mod passes {
             if ao_on() { "on" } else { "off" }
         )
     }
-    /// Creates both pipelines (index 0 prepass, 1 opaque). Call [`arm`] with the outcome before the
-    /// raw24 weighted pipeline is created, and [`attach`] after it.
     pub fn create(owner: &PreciseOwner, pairs: &OpaquePairs) -> Result<Vec<g::ExtraPass>> {
-        // Diagnostic (timing only, root 20:02): D2R_FOLIAGE_PREPASS_DIAG=opaquepair draws the prepass with the
-        // key-1 program pair (vs_models_v + ps_foliage_p k0) under the prepass state; =nowrite keeps the
-        // original pair but turns the depth write off.
         let pre = if prepass_diag() == Some("opaquepair") { &pairs.opaque } else { &pairs.prepass };
-        Ok(vec![pipeline(owner, pre, Kind::Prepass)?, pipeline(owner, &pairs.opaque, Kind::Opaque)?])
+        let mut passes = vec![
+            pipeline(owner, pre, Kind::Prepass, pairs.foliage20)?,
+            pipeline(owner, &pairs.opaque, Kind::Opaque, pairs.foliage20)?,
+        ];
+        #[cfg(feature = "map-shadow")]
+        if let Some(d) = pairs.dither.as_ref().filter(|_| owner.device().features().contains(wgpu::Features::FLOAT32_BLENDABLE)) {
+            passes.extend(pipeline(owner, d, Kind::Dither, pairs.foliage20).map_err(|e| println!("foliage ghost dither WITHHELD (pipeline: {e})")).ok());
+        }
+        Ok(passes)
     }
-    /// Attaches the created passes to the shared state's raw24 pipeline (before any raw24 window binds).
     pub fn attach(shared: &FoliageShared, passes: Vec<g::ExtraPass>) -> Result<()> {
-        shared.pipeline.for_draw(false).map_err(bad)?.attach_extra(passes).map_err(bad)
+        attach_kind(shared, passes, false)
+    }
+    pub fn attach_kind(shared: &FoliageShared, mut passes: Vec<g::ExtraPass>, foliage20: bool) -> Result<()> {
+        let dither = passes.drain(2.min(passes.len())..).next();
+        shared.pipeline.for_draw(foliage20).map_err(bad)?.attach_extra_with_dither(passes, dither).map_err(bad)
     }
     /// Sets the weighted pass's t42 to the ASSAO factor (original FA40), unless `D2R_FOLIAGE_AO=0`.
     /// Must run before the first window binds. Returns true when bound.
@@ -384,11 +451,17 @@ mod passes {
         }
     }
 
+    pub fn record_pass(pass: &mut wgpu::RenderPass<'_>, shared: &FoliageShared, windows: &[&FoliageWindow], which: usize) -> Result<usize> {
+        let mut n = 0;
+        for w in windows {
+            n += w.gpu.record_extra(pass, &shared.pipeline, which).map_err(bad)?;
+        }
+        Ok(n)
+    }
     /// Records the prepass of every window, then the opaque pass of every window, into a pass with
     /// the HDR + normal targets and the scene depth. Returns (prepass draws, opaque draws).
     pub fn record(pass: &mut wgpu::RenderPass<'_>, shared: &FoliageShared, windows: &[&FoliageWindow]) -> Result<(usize, usize)> {
-        let Ok(p24) = shared.pipeline.for_draw(false) else { return Ok((0, 0)) };
-        if p24.extra().len() < 2 {
+        if ![false, true].into_iter().any(|k| shared.pipeline.for_draw(k).is_ok_and(|p| p.extra().len() >= 2)) {
             return Ok((0, 0));
         }
         // Diagnostic (timing only): D2R_FOLIAGE_PASSES=prepass | opaque records one of the two passes.
@@ -479,7 +552,7 @@ mod passes {
             pair.validate_artifact().unwrap();
             let parts = parts(&pair, &at::contract(&ps, 1).unwrap()).unwrap();
             assert_eq!(parts.vs_inputs, vec![0, 1, 3, 4]);
-            let state = f::pipeline_state();
+            let state = f::pipeline_state_with(wgpu::TextureFormat::Depth32FloatStencil8);
             assert!(parts.vs_inputs.iter().all(|l| state.vertex.iter().any(|(s, _, _)| s == l)));
             // PS b4 (root 18) is bound from the original bank: the packet's foliage b4.x.
             assert!(parts.effective_ps.resources.iter().any(|r| r.class == RegisterClass::ConstantBuffer && r.register == 4));

@@ -33,6 +33,15 @@ pub fn dedicated_adapter(vendor: u32, device: u32) -> Option<(u32, u32, u64)> {
     // SAFETY: same COM lifetime and matching adapter as query().
     unsafe { imp::query_details(vendor,device,0).map(|(_, id)|id) }
 }
+#[cfg(windows)]
+pub fn largest_dedicated() -> Option<u64> {
+    // SAFETY: COM enumeration of hardware DXGI adapters, released after use.
+    unsafe { imp::largest_dedicated() }
+}
+#[cfg(not(windows))]
+pub fn largest_dedicated() -> Option<u64> {
+    None
+}
 /// The device whose physical device the Linux budget query reads, with its PCI ids.
 #[cfg(not(windows))]
 struct KeptDevice {
@@ -374,6 +383,29 @@ mod imp {
         }
         unsafe { release(factory) };
         out
+    }
+    pub unsafe fn largest_dedicated() -> Option<u64> {
+        const SOFTWARE: u32 = 2;
+        let mut factory = null_mut();
+        if unsafe { CreateDXGIFactory1(&IID_FACTORY1, &mut factory) } < 0 || factory.is_null() {
+            return None;
+        }
+        let enum1: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 = unsafe { slot(factory, 12) };
+        let mut largest = None;
+        for i in 0..16u32 {
+            let mut adapter = null_mut();
+            if unsafe { enum1(factory, i, &mut adapter) } < 0 || adapter.is_null() {
+                break;
+            }
+            let desc1: unsafe extern "system" fn(*mut c_void, *mut Desc1) -> i32 = unsafe { slot(adapter, 10) };
+            let mut d: Desc1 = unsafe { std::mem::zeroed() };
+            if unsafe { desc1(adapter, &mut d) } >= 0 && d.flags & SOFTWARE == 0 {
+                largest = largest.max(Some(d.dedicated_video as u64));
+            }
+            unsafe { release(adapter) };
+        }
+        unsafe { release(factory) };
+        largest
     }
     pub unsafe fn query_details(vendor: u32, device: u32, group: u32) -> Option<(VideoMemory,(u32,u32,u64))> {
         let mut factory = null_mut();

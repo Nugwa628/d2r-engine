@@ -764,7 +764,7 @@ impl RenderScaleUpscaler {
             label: Some("render-scale depth"),
             layout: &dlayout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(depth) },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&crate::scene_marks::depth_read_view(depth)) },
                 wgpu::BindGroupEntry { binding: 1, resource: up_params.as_entire_binding() },
             ],
         });
@@ -1585,7 +1585,7 @@ fn render_bound(device: &wgpu::Device, queue: &wgpu::Queue, depth: &wgpu::Textur
     let transport_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("1162 transport"),
         layout: tlayout,
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(depth) }, wgpu::BindGroupEntry { binding: 1, resource: transport_params.as_entire_binding() }],
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&crate::scene_marks::depth_read_view(depth)) }, wgpu::BindGroupEntry { binding: 1, resource: transport_params.as_entire_binding() }],
     });
     let up_params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("1162 upsample params"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
     let up: Vec<u8> = [render[0] as f32 / out[0] as f32, render[1] as f32 / out[1] as f32, render[0] as f32, render[1] as f32].iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -1593,7 +1593,7 @@ fn render_bound(device: &wgpu::Device, queue: &wgpu::Queue, depth: &wgpu::Textur
     let upsample_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("1162 upsample"),
         layout: ulayout,
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(depth) }, wgpu::BindGroupEntry { binding: 1, resource: up_params.as_entire_binding() }],
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&crate::scene_marks::depth_read_view(depth)) }, wgpu::BindGroupEntry { binding: 1, resource: up_params.as_entire_binding() }],
     });
     RenderBound { depth_r32, depth_r32_v, mvec, mvec_v, transport_group, upsample_group }
 }

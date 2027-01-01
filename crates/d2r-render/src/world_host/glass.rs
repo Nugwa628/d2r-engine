@@ -193,11 +193,27 @@ impl GlassHost {
         frame: u64,
         cull_xz: Option<[f32; 4]>,
     ) {
+        self.stage_env_clip(device, queue, standard, bank, windows, terrain, frame, cull_xz, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_env_clip(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        standard: &StandardPipeline,
+        bank: &dyn Fn(&[u8]) -> crate::Result<Vec<u8>>,
+        windows: &BTreeMap<String, StandardWindow>,
+        terrain: &TerrainWindows,
+        frame: u64,
+        cull_xz: Option<[f32; 4]>,
+        clip: Option<&crate::map_viewer::M4>,
+    ) {
         if self.pass.is_none() {
             return;
         }
         if let Some(e) = self.env.as_mut() {
-            if let Err(err) = e.stage_culled(device, queue, standard, bank, windows, terrain, frame, cull_xz) {
+            if let Err(err) = e.stage_culled_clip(device, queue, standard, bank, windows, terrain, frame, cull_xz, clip) {
                 println!("906 glass env WITHHELD (stage: {err})");
                 self.env = None;
             }

@@ -906,7 +906,7 @@ mod map_actor_emissive {
             let set = ActorSet::load_preview(&mut source, &path, &bytes, "lit", &definition, 0,
                 PreviewAnimation::Archive(&archive, clips)).unwrap();
             let pose = set.pose("neutral", 0.).unwrap();
-            let maximum = pose.meshes.iter().flat_map(|mesh| &mesh.groups)
+            let maximum = pose.meshes.iter().flat_map(|mesh| mesh.groups.iter())
                 .map(|group| f32::from_bits(group.block[3])).fold(0., f32::max);
             assert_eq!(maximum, intensity, "{id}");
             assert_eq!(set.has_preview_emissive(), intensity > 0., "{id}");
@@ -933,7 +933,7 @@ mod map_actor_emissive {
         let zombie = ActorSet::load(&mut source, "data/hd/character/enemy/zombie1.json", "lit", &["neutral"], 0).unwrap();
         assert!(!zombie.has_preview_emissive());
         let pose = zombie.pose("neutral", 0.).unwrap();
-        assert!(pose.meshes.iter().flat_map(|mesh| &mesh.groups).all(|group| group.block == [0; 4]));
+        assert!(pose.meshes.iter().flat_map(|mesh| mesh.groups.iter()).all(|group| group.block == [0; 4]));
     }
 }
 

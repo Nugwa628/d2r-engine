@@ -23,6 +23,9 @@ pub mod loss {
     pub fn note(_: &str) {}
     pub fn removed_name(_: u32) -> &'static str { "unknown" }
     pub fn process_commit() -> Option<(f64, f64)> { None }
+    pub fn take_lines() -> Vec<String> { Vec::new() }
+    pub fn removed_reason() -> Option<u32> { None }
+    pub fn record() -> Vec<String> { Vec::new() }
     pub fn block(_: &str) {}
 }
 #[cfg(feature = "map-display")]

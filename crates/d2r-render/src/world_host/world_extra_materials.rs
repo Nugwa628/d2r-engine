@@ -8,7 +8,7 @@
 //! Off switches: `D2R_WORLD_DETAIL_NORMAL=0`, `D2R_WORLD_STANDARD_BLEND=0`.
 use crate::map_detail_normal::{PreparedDetailNormal, WorldDetailNormalPass};
 use crate::map_standard::{StandardPipeline, StandardWindow};
-use crate::map_standard_blend::{PreparedStandardBlend, WorldStandardBlendPass};
+use crate::map_standard_blend::{ExtraStep, PreparedStandardBlend, WorldStandardBlendPass};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -231,6 +231,28 @@ impl WorldExtraMaterialsHost {
         }
         if let Some(blend) = &self.blend {
             blend.record(pass);
+        }
+    }
+
+    pub fn record_depth(&self, pass: &mut wgpu::RenderPass<'_>, clip: &[f32; 16]) -> bool {
+        let first = self.detail.as_ref().is_none_or(|d| d.depth_first())
+            && self.blend.as_ref().is_none_or(|b| b.depth_first());
+        if first {
+            self.record_step(pass, clip, ExtraStep::Depth);
+        }
+        first
+    }
+
+    pub fn record_with_depth(&self, pass: &mut wgpu::RenderPass<'_>, clip: &[f32; 16], depth_drawn: bool) {
+        self.record_step(pass, clip, if depth_drawn { ExtraStep::Equal } else { ExtraStep::Both });
+    }
+
+    fn record_step(&self, pass: &mut wgpu::RenderPass<'_>, clip: &[f32; 16], step: ExtraStep) {
+        if let Some(detail) = &self.detail {
+            detail.record_step(pass, clip, step);
+        }
+        if let Some(blend) = &self.blend {
+            blend.record_step(pass, step);
         }
     }
 }

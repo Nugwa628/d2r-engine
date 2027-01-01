@@ -75,7 +75,7 @@ pub mod door_anim;
 #[path = "hidden_doors.rs"]
 pub mod hidden_doors;
 
-use crate::object_pick::{bind_presets, drawn_objects, object_hit, part_worlds, preset_bounds, root_world, ObjectDefinition, PresetBinding, PresetObject, ServerObject};
+use crate::object_pick::{bind_presets, drawn_objects, exact_object, object_hit, part_worlds, preset_bounds, root_world, ObjectDefinition, PresetBinding, PresetObject, ServerObject};
 use crate::map_actor::ModelInstances;
 use crate::map_terrain::BankRing;
 use crate::map_viewer::{mul, M4};
@@ -100,6 +100,8 @@ pub trait ServerObjectHost {
     /// Screen boxes (output pixels, y down) of the server objects drawn in the last frame: an object on a placed
     /// preset from the regular instance, any other from this set ([`ServerObjects::bounds_with_regular`]).
     fn object_bounds(&self) -> Vec<(u64, [f32; 4])>;
+    // Exact screen box for a GPU-posed object; None if object_bounds is already exact, Some(None) if off-screen.
+    fn exact_object_box(&self, _key: u64) -> Option<Option<[f32; 4]>> { None }
     /// Interaction only, keyed by supplier, record and the mode that actually hid the model.
     fn hidden_door_bounds(&self) -> Vec<hidden_doors::Row> { Vec::new() }
     /// Object roots in the same frame and output coordinates as their raw boxes.
@@ -439,6 +441,23 @@ impl ServerObjects {
             out.extend(preset_bounds(models, worlds, owners, &self.binding.bound, vp, size).into_iter().filter(|(_, r)| on_screen(*r, size)));
         }
         out
+    }
+
+    pub fn exact_box_at(
+        &self,
+        key: u64,
+        regular: Option<(&ModelInstances, &[(usize, [f32; 16])], &[usize])>,
+        vp: &M4,
+        size: [f32; 2],
+    ) -> Option<Option<[f32; 4]>> {
+        let exact = if let Some(&(_, preset)) = self.binding.bound.iter().find(|(k, _)| *k == key) {
+            let (models, worlds, owners) = regular?;
+            exact_object(models, worlds, owners, preset, vp, size)
+        } else {
+            let k = self.kinds.get(&self.placed.get(&key)?.kind).filter(|k| k.staged_ok)?;
+            exact_object(&k.models, &k.worlds, &k.owners, key, vp, size)
+        };
+        exact.map(|r| r.filter(|r| on_screen(*r, size)))
     }
 
     /// The Bank's drawn root. Ambiguous preset ownership withholds the label anchor.

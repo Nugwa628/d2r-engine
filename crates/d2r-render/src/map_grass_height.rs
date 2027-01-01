@@ -192,7 +192,7 @@ impl HeightPass {
     /// `vertex_wgsl`: the 878 composed terrain VS prefix ([`crate::map_terrain::TerrainPrograms`]).
     pub fn new(device: &wgpu::Device, vertex_wgsl: &str) -> Result<Self> {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = crate::shader_checks::module(&device, wgpu::ShaderModuleDescriptor { label: Some("grass height terrain VS+HS+DS prefix"), source: wgpu::ShaderSource::Wgsl(vertex_wgsl.into()) });
+        let module = crate::shader_checks::game_module(&device, wgpu::ShaderModuleDescriptor { label: Some("grass height terrain VS+HS+DS prefix"), source: wgpu::ShaderSource::Wgsl(vertex_wgsl.into()) });
         // Groups as the 878 terrain pipeline: 0 = bank roots 0 and 3, 2 = vb, ib, domain, draw words.
         let layouts = [
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("grass height roots"), entries: &[uniform(0, ROOT as u64), uniform(3, ROOT as u64)] }),

@@ -25,10 +25,12 @@
 //! Memory: CPU geometry/texture bytes are dropped after upload; textures and programs are
 //! shared by every placement; per placement only bind groups and one staged bank per frame.
 //! Glass can join as another technique of the same pass (see [`Technique`]).
-use crate::map_actor::{TERRAIN_DONOR, TerrainWindows, actor_source_bank, donor_inputs, donor, upload_textures};
+use crate::forward_view as fv;
+use crate::map_actor::{TERRAIN_DONOR, TerrainWindows, actor_source_bank, donor_inputs, upload_textures};
 use crate::map_environment::{OriginalSampler, wgpu_sampler};
 use crate::map_standard::{RAW20, StandardPipeline, StandardWindow, standard_guards, steady_state_root16};
 use crate::map_terrain::{BANK_BYTES, BankRing, HOST_DEPTH};
+use crate::map_viewer::M4;
 use crate::{Error, Result, need};
 use d2r_map::generation::window_packets::water_materials as w;
 use d2r_shader_iridia::{self as shader, caller_projection::*, resource_contract as rc, stage_link::*};
@@ -36,6 +38,8 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
+
+const DISPLACEMENT_WORD: usize = 12;
 
 fn bad(e: impl ToString) -> Error {
     Error::Invalid(format!("water: {}", e.to_string()))
@@ -699,6 +703,8 @@ struct GpuSection {
     /// CB4 (VS b4 and PS b4): the 27 original words, then zeros (UNRESOLVED rows), 1536 B.
     material: wgpu::Buffer,
     maps: [String; 4],
+    section_box: Option<fv::Box3>,
+    waves: f32,
 }
 struct GpuModel {
     meshes: Vec<GpuMesh>,
@@ -715,6 +721,7 @@ struct Placement {
     bound: Option<Bound>,
     /// pf a3-water-bridge-end: world XZ box [x0, z0, x1, z1] of the placed model (None: no rows).
     xz: Option<[f32; 4]>,
+    boxes: Vec<Option<fv::Box3>>,
 }
 struct Bound {
     donor: String,
@@ -743,6 +750,7 @@ pub struct WaterPass {
     models: BTreeMap<String, GpuModel>,
     places: Vec<Placement>,
     ring: BankRing,
+    clip: Option<M4>,
     staged: Vec<(usize, u32, u32)>, // bundles HOOK cut 11: (placement, root 0 offset, frame bank offset)
     shared_frame: crate::shared_bank::Frame,
     scene: Option<SceneCopy>,
@@ -882,7 +890,7 @@ impl WaterPass {
             },
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: crate::map_terrain::scene_depth_format(), // depth24
+                format: crate::scene_marks::scene_depth_format(device),
                 // The original row state (see `depth_writes`).
                 depth_write_enabled: Some(depth_writes()),
                 depth_compare: Some(if depth_writes() { wgpu::CompareFunction::Greater } else { HOST_DEPTH.compare() }),
@@ -944,8 +952,10 @@ impl WaterPass {
             let mut aabb: Option<([f32; 3], [f32; 3])> = None;
             for (mi, mesh) in m.meshes.iter().enumerate() {
                 need(mesh.stride == 20 && mesh.raw.len() == mesh.vertex_count as usize * 20, "raw20 rows")?;
+                let mut points = Vec::with_capacity(mesh.vertex_count as usize);
                 for row in mesh.raw.chunks_exact(20) {
                     let q = crate::map_shadows::decode_position(row);
+                    points.push(q);
                     let (lo, hi) = aabb.get_or_insert((q, q));
                     for k in 0..3 {
                         lo[k] = lo[k].min(q[k]);
@@ -962,7 +972,9 @@ impl WaterPass {
                     texture_paths.extend(maps.iter().cloned());
                     model_rows.push(json!({"model": path, "mesh": mesh.name, "first": s.first_index, "count": s.index_count, "maps": maps, "use_flow": s.use_flow,
                         "words": s.words.iter().map(|w| f32::from_bits(*w)).collect::<Vec<_>>(), "vertex_scale": mesh.vertex_scale}));
-                    sections.push((GpuSection { mesh: mi, first: s.first_index, count: s.index_count, material, maps }, mesh.render_layer));
+                    let section_box = mesh.indices.get(s.first_index as usize..(s.first_index + s.index_count) as usize).and_then(|i| fv::section_box(&points, i));
+                    let waves = f32::from_bits(s.words[DISPLACEMENT_WORD]);
+                    sections.push((GpuSection { mesh: mi, first: s.first_index, count: s.index_count, material, maps, section_box, waves }, mesh.render_layer));
                 }
             }
             // The parsed CPU model (raw rows, indices) is dropped here.
@@ -980,6 +992,7 @@ impl WaterPass {
         }
         // Placements whose model has a drawable section.
         let mut list = vec![];
+        let peak = fv::field_peak(&field_stats);
         for p in places {
             let Some(m) = models.get(&p.model) else { continue };
             if !m.sections.iter().any(|(s, layer)| p.visible & layer != 0 && s.maps.iter().all(|t| textures.contains_key(t))) {
@@ -988,7 +1001,8 @@ impl WaterPass {
             }
             let world = f32_world(&p.world);
             let xz = m.aabb.map(|b| world_xz_box(&world, b));
-            list.push(Placement { model: p.model.clone(), world, visible: p.visible, entity: p.entity.clone(), bound: None, xz });
+            let boxes = m.sections.iter().map(|(s, _)| Some(fv::placed_box(&world, s.section_box.as_ref()?, fv::wave_reach(s.waves, peak, &world)?))).collect();
+            list.push(Placement { model: p.model.clone(), world, visible: p.visible, entity: p.entity.clone(), bound: None, xz, boxes });
         }
         let ring = BankRing::new(device, 3, list.len().max(1) as u32)?;
         for wl in &withheld {
@@ -1035,6 +1049,7 @@ impl WaterPass {
             models,
             places: list,
             ring,
+            clip: None,
             staged: vec![],
             shared_frame: crate::shared_bank::Frame::default(),
             scene: None,
@@ -1128,7 +1143,7 @@ impl WaterPass {
         terrain: &TerrainWindows,
         frame_ordinal: u64,
     ) -> Result<()> {
-        self.stage_at_depth_range_culled(device, queue, standard, bank, windows, terrain, frame_ordinal, crate::zoom_depth::range(), None)
+        self.stage_at_depth_range_culled(device, queue, standard, bank, windows, terrain, frame_ordinal, crate::zoom_depth::range(), None, None)
     }
 
     /// [`Self::stage`] with optional padded drawn-window XZ envelope culling (`D2R_WATER_CULL_DRAWN=0` off).
@@ -1144,7 +1159,23 @@ impl WaterPass {
         frame_ordinal: u64,
         cull_xz: Option<[f32; 4]>,
     ) -> Result<()> {
-        self.stage_at_depth_range_culled(device, queue, standard, bank, windows, terrain, frame_ordinal, crate::zoom_depth::range(), cull_xz)
+        self.stage_at_depth_range_culled(device, queue, standard, bank, windows, terrain, frame_ordinal, crate::zoom_depth::range(), cull_xz, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_culled_clip(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        standard: &StandardPipeline,
+        bank: &dyn Fn(&[u8]) -> Result<Vec<u8>>,
+        windows: &BTreeMap<String, StandardWindow>,
+        terrain: &TerrainWindows,
+        frame_ordinal: u64,
+        cull_xz: Option<[f32; 4]>,
+        clip: Option<&M4>,
+    ) -> Result<()> {
+        self.stage_at_depth_range_culled(device, queue, standard, bank, windows, terrain, frame_ordinal, crate::zoom_depth::range(), cull_xz, clip)
     }
 
     /// Stage against the linear-depth range used by the caller's t38.
@@ -1160,7 +1191,7 @@ impl WaterPass {
         frame_ordinal: u64,
         depth_range: (f32, f32),
     ) -> Result<()> {
-        self.stage_at_depth_range_culled(device, queue, standard, bank, windows, terrain, frame_ordinal, depth_range, None)
+        self.stage_at_depth_range_culled(device, queue, standard, bank, windows, terrain, frame_ordinal, depth_range, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1175,9 +1206,11 @@ impl WaterPass {
         frame_ordinal: u64,
         depth_range: (f32, f32),
         cull_xz: Option<[f32; 4]>,
+        clip: Option<&M4>,
     ) -> Result<()> {
         static WATER_CULL_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let cull = cull_xz.filter(|_| *WATER_CULL_ON.get_or_init(|| std::env::var("D2R_WATER_CULL_DRAWN").map_or(true, |v| v.trim() != "0")));
+        self.clip = clip.copied();
         let fast = crate::map_lava::water_lava_fast_on();
         self.ring.begin_frame(frame_ordinal);
         self.staged.clear();
@@ -1198,6 +1231,8 @@ impl WaterPass {
         let mut r0_buf = [0u8; 1536];
         let extent = water_cull_extent_on();
         let mut culled = 0u32;
+        let mut donors = fv::Donors::default();
+        let mut out_of_view = 0usize;
         // Staged here but outside the envelope by origin (what the loadperf origin test culled).
         let mut rescued: Vec<usize> = Vec::new();
         for i in 0..self.places.len() {
@@ -1217,8 +1252,9 @@ impl WaterPass {
                 }
             }
             let cur_donor = self.places[i].bound.as_ref().map(|b| b.donor.as_str());
-            let Some(key) = donor([world[12], 0., world[14]], cur_donor, windows, terrain) else { continue };
-            if cur_donor != Some(key.as_str()) {
+            let Some(key) = donors.of([world[12], 0., world[14]], cur_donor, windows, terrain) else { continue };
+            if cur_donor != Some(key) {
+                let key = key.to_owned();
                 let (donor, images) = donor_inputs(&key, windows, terrain)?;
                 if key.starts_with(TERRAIN_DONOR) {
                     println!("1134 water donor HOST POLICY: {key} for {} (no bound Standard window with a draw)", self.places[i].model);
@@ -1230,6 +1266,10 @@ impl WaterPass {
                 println!("1134 water bind {} at plan HD [{:.1}, {:.1}, {:.1}] donor {key} (owner window {owner}, was {cur_donor:?}, frame {frame_ordinal})", self.places[i].model, world[12], world[13], world[14]);
                 let b = self.bind(device, standard, &self.places[i], key, sb, &first, &images)?;
                 self.places[i].bound = Some(b);
+            }
+            if !self.places[i].boxes.iter().any(|b| fv::seen(b, clip)) {
+                out_of_view += 1;
+                continue;
             }
             let b = self.places[i].bound.as_ref().ok_or_else(|| bad("bound placement"))?;
             // bundles HOOK cut 11: a later placement of a donor (same source bank outside root 0) stages its
@@ -1281,15 +1321,16 @@ impl WaterPass {
         }
         if cull.is_some() {
             // pf diagnostic: staged/culled counts, logged when they change.
+            let staged = self.staged.len() + out_of_view;
             static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
-            let key = (self.staged.len() as u64) << 40 | (rescued.len() as u64) << 20 | culled as u64;
+            let key = (staged as u64) << 40 | (rescued.len() as u64) << 20 | culled as u64;
             if LAST.swap(key, std::sync::atomic::Ordering::Relaxed) != key {
                 let names: Vec<String> = rescued.iter().map(|&i| {
                     let p = &self.places[i];
                     format!("{} origin [{:.0}, {:.0}] box {:?}", p.model.rsplit('/').next().unwrap_or(&p.model), p.world[12], p.world[14], p.xz.map(|b| b.map(|v| v.round())))
                 }).collect();
                 println!("1208 water cull: {} staged, {culled} culled of {} (extent {}, box {cull:?}, frame {frame_ordinal}); {} staged only by the extent (origin outside: the old test culled them): {names:?}",
-                    self.staged.len(), self.places.len(), if extent { "on" } else { "off (D2R_WATER_CULL_EXTENT=0)" }, rescued.len());
+                    staged, self.places.len(), if extent { "on" } else { "off (D2R_WATER_CULL_EXTENT=0)" }, rescued.len());
             }
         }
         if !fast || !self.staged.is_empty() {
@@ -1385,6 +1426,9 @@ impl WaterPass {
             let p = &self.places[i];
             let (Some(b), Some(m)) = (&p.bound, self.models.get(&p.model)) else { continue };
             for (g0, g1, si) in &b.draws {
+                if !fv::seen(&p.boxes[*si], self.clip.as_ref()) {
+                    continue;
+                }
                 let s = &m.sections[*si].0;
                 let mesh = &m.meshes[s.mesh];
                 pass.set_bind_group(0, g0, &o0);

@@ -85,23 +85,21 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub use crate::map_atorder::{original_greater, original_order, prepass_compare, terrain_compare};
-/// The AT prepass depth-stencil state (key 4): depth written, stencil not ported.
-pub fn prepass_depth_state(original: bool) -> wgpu::DepthStencilState {
+pub fn prepass_depth_state(format: wgpu::TextureFormat, original: bool) -> wgpu::DepthStencilState {
     wgpu::DepthStencilState {
-        format: crate::map_terrain::scene_depth_format(), // depth24
+        format,
         depth_write_enabled: Some(true),
         depth_compare: Some(prepass_compare(original)),
         stencil: Default::default(),
         bias: Default::default(),
     }
 }
-/// The AT colour depth-stencil state (key 1): original record 0x20001 = EQUAL, no write.
-pub fn colour_depth_state() -> wgpu::DepthStencilState {
+pub fn colour_depth_state(format: wgpu::TextureFormat) -> wgpu::DepthStencilState {
     wgpu::DepthStencilState {
-        format: crate::map_terrain::scene_depth_format(), // depth24
+        format,
         depth_write_enabled: Some(false),
         depth_compare: Some(wgpu::CompareFunction::Equal),
-        stencil: Default::default(),
+        stencil: crate::scene_marks::keeps_off_units(format),
         bias: Default::default(),
     }
 }
@@ -265,6 +263,7 @@ pub struct AlphaThresholdPrograms {
     /// parts 2f: the GrungeMaterial weighted pair (`vs_models_v` 0 + `ps_grunge_p` 0), when
     /// the producer appends grunge draws (`packet::grunge_in_bank`).
     pub grunge: Option<at::ColourPair>,
+    pub ghost: Option<crate::alpha_ghost::GhostPrograms>,
     pub receipt: serde_json::Value,
 }
 pub(crate) fn installed(rel: &str, key: u32, pinned: &str, stage: Stage, warnings: &mut Vec<String>) -> Result<d2r_shader_iridia::SourceShader> {
@@ -310,10 +309,10 @@ impl AlphaThresholdPrograms {
         };
         let (shadows_vs, velocity, models_vs, colour_ps, casters_ps) = (next()?, next()?, next()?, next()?, next()?);
         let grunge_on = d2r_map::generation::window_packets::packet::grunge_in_bank();
-        let (mut prepass, mut colour, mut casters, mut grunge) = (None, None, None, None);
+        let (mut prepass, mut colour, mut casters, mut grunge, mut ghost) = (None, None, None, None, None);
         {
             let (shadows_vs, velocity, models_vs, colour_ps, casters_ps, target) = (&shadows_vs, &velocity, &models_vs, &colour_ps, &casters_ps, &target);
-            let (prepass, colour, casters, grunge) = (&mut prepass, &mut colour, &mut casters, &mut grunge);
+            let (prepass, colour, casters, grunge, ghost) = (&mut prepass, &mut colour, &mut casters, &mut grunge, &mut ghost);
             let mut jobs: Vec<Box<dyn FnOnce() + Send + '_>> = vec![
                 Box::new(move || {
                     let p = at::prepare_prepass(shadows_vs, velocity, target);
@@ -329,6 +328,9 @@ impl AlphaThresholdPrograms {
                     let p = at::prepare_casters(shadows_vs, casters_ps, target);
                     let v = p.as_ref().ok().map(|p| p.validate_artifact());
                     *casters = Some((p, v));
+                }),
+                Box::new(move || {
+                    *ghost = Some(crate::alpha_ghost::GhostPrograms::prepare(shadows_vs, models_vs, target));
                 }),
             ];
             if grunge_on {
@@ -360,6 +362,13 @@ impl AlphaThresholdPrograms {
                 }
             }
         });
+        let ghost = ghost.and_then(|r| match r {
+            Ok(p) => Some(p),
+            Err(e) => {
+                warnings.push(format!("AlphaThreshold ghost WITHHELD (program: {e})"));
+                None
+            }
+        });
         let id = |p: &PreparedGraphics| serde_json::json!({"vertex": p.vertex.identity().payload_sha256, "fragment": p.fragment.identity().payload_sha256});
         let receipt = serde_json::json!({
             "profiles": {"prepass": at::PREPASS_PROFILE, "colour": colour.receipt["profile"], "casters": at::CASTERS_PROFILE},
@@ -373,7 +382,7 @@ impl AlphaThresholdPrograms {
             "backend": backend,
             "prepare_ms": t0.elapsed().as_secs_f64() * 1e3,
         });
-        Ok(Self { prepass, colour, casters, grunge, receipt })
+        Ok(Self { prepass, colour, casters, grunge, ghost, receipt })
     }
 }
 
@@ -446,27 +455,24 @@ fn at_dyn_g0_offsets(dyn_g0: &[Source], root0_off: u32, view3_off: u32) -> ([u32
 
 /// One prepared pair on the device: three raster variants ([`sh::caster_pipeline_index`]:
 /// cull BACK, cull NONE, mirrored FRONT), its bind group layouts and the declared bindings.
-struct PassGpu {
-    pipelines: [wgpu::RenderPipeline; 3],
-    layouts: Vec<wgpu::BindGroupLayout>,
-    /// (group, binding, kind) of every declared binding.
-    bindings: Vec<(u32, u32, ps::BindingKind)>,
-    null_images: Vec<u32>,
-    /// Group-0 dynamic uniform sources in ascending binding order.
-    dyn_g0: Vec<Source>,
-    /// The pass binds the decal arrays (the colour decal receiver): in decal receiver windows its t4 / t5 / t8 are the
-    /// receiver's grid.
-    decals: bool,
-    /// The pass is a shadow receiver pair (t39 / t40 / s3 / s6 / b6 from the window's receiver).
-    shadows: bool,
+pub(crate) struct PassGpu {
+    pub(crate) pipelines: [wgpu::RenderPipeline; 3],
+    pub(crate) layouts: Vec<wgpu::BindGroupLayout>,
+    pub(crate) bindings: Vec<(u32, u32, ps::BindingKind)>,
+    pub(crate) null_images: Vec<u32>,
+    pub(crate) dyn_g0: Vec<Source>,
+    pub(crate) decals: bool,
+    pub(crate) shadows: bool,
 }
 #[derive(Clone, Copy)]
-enum PassKind {
+pub(crate) enum PassKind {
     Prepass,
     Colour,
     Casters(DepthPolicy),
-    /// parts 2f: the GrungeMaterial weighted pass (key 2).
     Grunge,
+    GhostDepth,
+    GhostWeighted,
+    GhostDither,
 }
 /// Original raw20 vertex stream at the registers the VS reads (as the Standard and caster pairs).
 fn raw20_attributes(vs: &ps::StagePayload) -> Result<Vec<wgpu::VertexAttribute>> {
@@ -480,7 +486,7 @@ fn raw20_attributes(vs: &ps::StagePayload) -> Result<Vec<wgpu::VertexAttribute>>
     need(inputs.iter().all(|l| *l < 4), "AlphaThreshold VS inputs are raw20 registers")?;
     Ok(inputs.iter().map(|l| wgpu::VertexAttribute { format: formats[*l as usize], offset: offsets[*l as usize], shader_location: *l }).collect())
 }
-fn pass_gpu(owner: &ps::PreciseOwner, p: &PreparedGraphics, null_images: &[u32], kind: PassKind, label: &str) -> Result<PassGpu> {
+pub(crate) fn pass_gpu(owner: &ps::PreciseOwner, p: &PreparedGraphics, null_images: &[u32], kind: PassKind, label: &str) -> Result<PassGpu> {
     let device = owner.device();
     let vs = ps::StagePayload::from_shader_payload(p.vertex.payload()).map_err(bad)?;
     let fs = ps::StagePayload::from_shader_payload(p.fragment.payload()).map_err(bad)?;
@@ -492,7 +498,7 @@ fn pass_gpu(owner: &ps::PreciseOwner, p: &PreparedGraphics, null_images: &[u32],
             bindings.push((b.group, b.binding, b.kind));
         }
     }
-    let vs = vs.for_depth_pair(owner, matches!(kind, PassKind::Prepass | PassKind::Colour)).map_err(bad)?;
+    let vs = vs.for_depth_pair(owner, matches!(kind, PassKind::Prepass | PassKind::Colour | PassKind::GhostDepth | PassKind::GhostWeighted)).map_err(bad)?;
     let mut dyn_g0 = Vec::new();
     let mods = if at_dyn_bg_on() {
         let mut dyn_set = std::collections::BTreeSet::new();
@@ -517,20 +523,23 @@ fn pass_gpu(owner: &ps::PreciseOwner, p: &PreparedGraphics, null_images: &[u32],
         ps::create_pair(owner, &vs, &fs).map_err(bad)?
     };
     let objects = mods.layout.create(device, label);
+    let scene_depth = crate::scene_marks::scene_depth_format(device);
     let [o0, o1] = crate::formats::opaque_formats();
     let target = |format, write_mask| Some(wgpu::ColorTargetState { format, blend: None, write_mask });
     let silent = [target(o0, wgpu::ColorWrites::empty()), target(o1, wgpu::ColorWrites::empty())];
     let written = [target(o0, wgpu::ColorWrites::ALL), target(o1, wgpu::ColorWrites::ALL)];
     let weighted = crate::map_hair_weighted::weighted_targets();
+    let weighted_silent = weighted.clone().map(|t| t.map(|t| wgpu::ColorTargetState { blend: None, write_mask: wgpu::ColorWrites::empty(), ..t }));
+    let min_blend = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Min };
+    let dither_target = [Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R32Float, blend: Some(wgpu::BlendState { color: min_blend, alpha: min_blend }), write_mask: wgpu::ColorWrites::RED })];
     let (targets, depth): (&[Option<wgpu::ColorTargetState>], wgpu::DepthStencilState) = match kind {
-        // Original key 4 GREATER + write (D2R_AT_ORDER=0: former GreaterEqual)
-        PassKind::Prepass => (&silent, prepass_depth_state(original_order())),
-        // original key 1: depth 0x20001 = EQUAL, no write
-        PassKind::Colour => (&written, colour_depth_state()),
+        PassKind::Prepass => (&silent, prepass_depth_state(scene_depth, original_order())),
+        PassKind::Colour => (&written, colour_depth_state(scene_depth)),
         PassKind::Casters(d) => (&[], wgpu::DepthStencilState { format: sh::SHADOW_FORMAT, depth_write_enabled: Some(true), depth_compare: Some(d.compare), stencil: Default::default(), bias: d.bias }),
-        // parts 2f: grunge key 2: the state bytes of the hair weighted pass row (depth 0x40001 =
-        // GREATER, no write; RT0 ONE+ONE; RT1 ZERO+SRC_COLOR / ZERO+INV_SRC_ALPHA), STATIC.
-        PassKind::Grunge => (&weighted, crate::map_grunge::depth_state()),
+        PassKind::Grunge => (&weighted, crate::map_grunge::depth_state(scene_depth)),
+        PassKind::GhostDepth => (&weighted_silent, prepass_depth_state(wgpu::TextureFormat::Depth32Float, true)),
+        PassKind::GhostWeighted => (&weighted, wgpu::DepthStencilState { format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Equal), stencil: Default::default(), bias: Default::default() }),
+        PassKind::GhostDither => (&dither_target, wgpu::DepthStencilState { format: scene_depth, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Greater), stencil: Default::default(), bias: Default::default() }),
     };
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let create = |cull: CasterCull, mirrored: bool| {
@@ -567,6 +576,7 @@ pub struct AlphaThresholdPipelines {
     casters: PassGpu,
     /// parts 2f: the grunge pass and its frame state (weighted targets + original resolve).
     grunge: Option<(PassGpu, Arc<crate::map_grunge::GrungeFrame>)>,
+    ghost: Option<crate::alpha_ghost::GhostPipes>,
     draw_word: wgpu::Buffer,
     /// Original table samplers s2..s15 the pairs declare (s0/s1 come from the Standard pipeline).
     table: BTreeMap<usize, wgpu::Sampler>,
@@ -639,6 +649,11 @@ impl AlphaThresholdPipelines {
             },
             None => None,
         };
+        let ghost = programs.ghost.as_ref().and_then(|g| {
+            crate::alpha_ghost::GhostPipes::new(owner, &programs.prepass, g)
+                .map_err(|e| println!("AlphaThreshold ghost WITHHELD (pipeline: {e})"))
+                .ok()
+        });
         let draw_word = owner.device().create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("1127 AlphaThreshold draw base 0"),
             contents: &d2r_shader::draw::uniform_bytes(0),
@@ -649,7 +664,11 @@ impl AlphaThresholdPipelines {
         let mut table = BTreeMap::new();
         let mut nulls = BTreeMap::new();
         let mut sampler_facts = vec![];
-        for p in [&prepass, &colour, &casters].into_iter().chain(grunge.as_ref()) {
+        for p in [&prepass, &colour, &casters]
+            .into_iter()
+            .chain(grunge.as_ref())
+            .chain(ghost.iter().flat_map(|g| g.passes()))
+        {
             for (g, b, kind) in &p.bindings {
                 match binding_source(*g, *b, kind, &p.null_images)? {
                     Source::Sampler(s) if s >= 2 && !table.contains_key(&s) => {
@@ -679,11 +698,14 @@ impl AlphaThresholdPipelines {
             "tableSamplers": sampler_facts,
             "typedNulls": nulls.keys().map(|(d, z)| format!("{d:?}{}", if *z { " depth" } else { "" })).collect::<Vec<_>>(),
         });
-        let shadow_fallback = (colour.shadows || grunge.as_ref().is_some_and(|g| g.shadows)).then(|| shadow_fallback_samplers(device));
+        let shadow_fallback = (colour.shadows
+            || grunge.as_ref().is_some_and(|g| g.shadows)
+            || ghost.as_ref().is_some_and(|g| g.weighted.shadows))
+            .then(|| shadow_fallback_samplers(device));
         let mut receipt = receipt;
         receipt["shadowReceiver"] = serde_json::json!({"colour": colour.shadows, "grunge": grunge.as_ref().map(|g| g.shadows)});
         let grunge = grunge.map(|g| (g, Arc::new(crate::map_grunge::GrungeFrame::default())));
-        Ok(Self { prepass, colour, casters, grunge, draw_word, table, nulls, shadow_fallback, receipt })
+        Ok(Self { prepass, colour, casters, grunge, ghost, draw_word, table, nulls, shadow_fallback, receipt })
     }
 }
 
@@ -753,13 +775,13 @@ fn root16_key<'a>(m: &'a ModelFacts, rules: &[crate::map_shadows::CasterRule]) -
     (m.root16.as_slice(), rules.get(m.mesh - 1).and_then(|r| r.light_mask))
 }
 
-struct DrawGpu {
-    prepass: Vec<Arc<wgpu::BindGroup>>,
-    colour: Vec<Arc<wgpu::BindGroup>>,
+pub(crate) struct DrawGpu {
+    pub(crate) prepass: Vec<Arc<wgpu::BindGroup>>,
+    pub(crate) colour: Vec<Arc<wgpu::BindGroup>>,
     /// Caster groups per shadow view ring slot (3), when the draw casts into slice 0.
     casters: Option<[Vec<Arc<wgpu::BindGroup>>; 3]>,
-    prepass_g1_id: u32,
-    colour_g1_id: u32,
+    pub(crate) prepass_g1_id: u32,
+    pub(crate) colour_g1_id: u32,
     casters_g1_id: u32,
     root0_off: u32,
     banks_off: u32,
@@ -768,7 +790,7 @@ struct DrawGpu {
     count: u32,
     variant: usize,
     bounds: Option<[[f32; 3]; 2]>,
-    mesh: usize,
+    pub(crate) mesh: usize,
 }
 /// The AlphaThreshold draws of one own-bank Standard window.
 pub struct AlphaThresholdWindow {
@@ -797,6 +819,7 @@ pub struct AlphaThresholdWindow {
     /// casters (no keep-shadow). Non-empty: the bundles are bypassed.
     hidden: std::collections::BTreeSet<usize>,
     shadowless: std::collections::BTreeSet<usize>,
+    pub(crate) ghost: Option<crate::alpha_ghost::GhostWindow>,
     /// Precomputed union AABB of all AT draws (Some iff every draw has known bounds)
     /// for whole-window clip culling in `record_prepass_culled` / `record_colour_culled`.
     window_bounds: Option<[[f32; 3]; 2]>,
@@ -804,8 +827,8 @@ pub struct AlphaThresholdWindow {
     /// for O(1) whole-window clip culling in `record_casters`.
     caster_count: usize,
     caster_bounds: Option<[[f32; 3]; 2]>,
-    /// Pre-recorded slice-0 shadow caster bundles per view ring slot (`D2R_AT_CASTER_BUNDLE=0` off).
-    caster_bundles: [Option<wgpu::RenderBundle>; 3],
+    /// Pre-recorded slice-0 shadow caster bundles per ground cell and view ring slot.
+    caster_bundles: Vec<(Option<[[f32; 3]; 2]>, usize, [wgpu::RenderBundle; 3])>,
     /// Pre-recorded grunge weighted bundles (`[0]` = floor `[..grunge_floor]`, `[1]` = other `[grunge_floor..]`; `D2R_GRUNGE_BUNDLE=0` off).
     grunge_bundles: [Option<wgpu::RenderBundle>; 2],
     /// The colour pass binds the model decal receiver's grid and arrays (decal receiver window, decal colour pair).
@@ -1287,10 +1310,11 @@ impl AlphaThresholdWindow {
             bundles: [None, None],
             hidden: Default::default(),
             shadowless: Default::default(),
+            ghost: None,
             window_bounds,
             caster_count,
             caster_bounds,
-            caster_bundles: [None, None, None],
+            caster_bundles: vec![],
             grunge_bundles: [None, None],
             decals: decals.is_some() && pipes.colour.decals,
             shadows: shadows.is_some() && (pipes.colour.shadows || pipes.grunge.as_ref().is_some_and(|(g, _)| g.shadows)),
@@ -1302,9 +1326,12 @@ impl AlphaThresholdWindow {
                 Some(w.bundle(device, "clientload AlphaThreshold key 1 colour (bundle)", &w.colour, &w.colour_dyn_g0, |d| (&d.colour, d.colour_g1_id))),
             ];
         }
-        // Pre-record the window's slice-0 AlphaThreshold shadow casters (3 view slots).
         if at_caster_bundle_on() && w.caster_count > 0 {
-            w.caster_bundles = std::array::from_fn(|slot| Some(w.caster_bundle(device, slot)));
+            let casters = w.draws.iter().enumerate().filter(|(_, d)| d.casters.is_some()).map(|(i, d)| (i, d.bounds));
+            w.caster_bundles = group_caster_cells(casters, 64.0)
+                .into_iter()
+                .map(|(bounds, cell)| (bounds, cell.len(), std::array::from_fn(|slot| w.caster_bundle(device, slot, &cell))))
+                .collect();
         }
         // Pre-record floor and non-floor GrungeMaterial weighted draws as render bundles.
         if grunge_bundle_on() && w.grunge_pass.is_some() && !w.grunge.is_empty() {
@@ -1325,7 +1352,7 @@ impl AlphaThresholdWindow {
             label: Some(label),
             color_formats: &color_formats,
             depth_stencil: Some(wgpu::RenderBundleDepthStencil {
-                format: crate::map_terrain::scene_depth_format(),
+                format: crate::scene_marks::scene_depth_format(device),
                 depth_read_only: true,
                 stencil_read_only: true,
             }),
@@ -1374,8 +1401,7 @@ impl AlphaThresholdWindow {
         }
         e.finish(&wgpu::RenderBundleDescriptor { label: Some(label) })
     }
-    /// Pre-record every slice-0 shadow caster draw of this window for view ring `slot`.
-    fn caster_bundle(&self, device: &wgpu::Device, slot: usize) -> wgpu::RenderBundle {
+    fn caster_bundle(&self, device: &wgpu::Device, slot: usize, cell: &[usize]) -> wgpu::RenderBundle {
         let label = "loadperf AlphaThreshold shadow casters (bundle)";
         let mut e = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
             label: Some(label),
@@ -1385,7 +1411,7 @@ impl AlphaThresholdWindow {
             multiview: None,
         });
         let dyn_on = at_dyn_bg_on();
-        let mut order: Vec<usize> = self.draws.iter().enumerate().filter_map(|(i, d)| d.casters.is_some().then_some(i)).collect();
+        let mut order: Vec<usize> = cell.to_vec();
         if dyn_on {
             order.sort_by_key(|&i| {
                 let d = &self.draws[i];
@@ -1579,13 +1605,13 @@ impl AlphaThresholdWindow {
     pub fn gated_count(&self) -> usize {
         self.gated
     }
-    fn record_with(
-        &self,
+    pub(crate) fn record_with<'a>(
+        &'a self,
         pass: &mut wgpu::RenderPass<'_>,
         pipelines: &[wgpu::RenderPipeline; 3],
         dyn_g0: &[Source],
         view3_override: Option<u32>,
-        groups: impl Fn(&DrawGpu) -> Option<(&[Arc<wgpu::BindGroup>], u32)>,
+        groups: impl Fn(&'a DrawGpu) -> Option<(&'a [Arc<wgpu::BindGroup>], u32)>,
         keep: impl Fn(&DrawGpu) -> bool,
     ) -> usize {
         let dyn_on = at_dyn_bg_on();
@@ -1758,16 +1784,22 @@ impl AlphaThresholdWindow {
         };
         true
     }
-    /// Original key 1 (after every window's prepass): depth EQUAL, both colour targets written.
     pub fn record_colour(&self, pass: &mut wgpu::RenderPass<'_>) -> usize {
         if crate::grass_probe::on("noatcolour") {
             return 0;
         }
-        if let Some(b) = self.bundles[1].as_ref().filter(|_| at_bundle() && self.hidden.is_empty()) {
+        if let Some(b) = self.bundles[1].as_ref().filter(|_| at_bundle() && self.hidden.is_empty() && !self.settling()) {
             pass.execute_bundles(std::iter::once(b));
             return self.draws.len();
         }
-        self.record_with(pass, &self.colour, &self.colour_dyn_g0, None, |d| Some((&d.colour, d.colour_g1_id)), |d| !self.hidden.contains(&d.mesh))
+        self.record_with(
+            pass,
+            &self.colour,
+            &self.colour_dyn_g0,
+            None,
+            |d| Some((self.settling_groups(d.mesh).unwrap_or(&d.colour), d.colour_g1_id)),
+            |d| !self.hidden.contains(&d.mesh),
+        )
     }
     /// [`Self::record_colour`] with whole-window (and per-draw fallback) view-frustum culling against `clip`.
     pub fn record_colour_culled(&self, pass: &mut wgpu::RenderPass<'_>, clip: &sh::M4) -> usize {
@@ -1779,7 +1811,7 @@ impl AlphaThresholdWindow {
         {
             return 0;
         }
-        if let Some(b) = self.bundles[1].as_ref().filter(|_| at_bundle() && self.hidden.is_empty()) {
+        if let Some(b) = self.bundles[1].as_ref().filter(|_| at_bundle() && self.hidden.is_empty() && !self.settling()) {
             pass.execute_bundles(std::iter::once(b));
             return self.draws.len();
         }
@@ -1788,7 +1820,7 @@ impl AlphaThresholdWindow {
             &self.colour,
             &self.colour_dyn_g0,
             None,
-            |d| Some((&d.colour, d.colour_g1_id)),
+            |d| Some((self.settling_groups(d.mesh).unwrap_or(&d.colour), d.colour_g1_id)),
             |d| !self.hidden.contains(&d.mesh) && d.bounds.is_none_or(|b| sh::box_in_clip(&b, clip)),
         )
     }
@@ -1806,12 +1838,13 @@ impl AlphaThresholdWindow {
             }
         }
         let s = slot as usize % 3;
-        if at_caster_bundle_on()
-            && self.shadowless.is_empty()
-            && let Some(b) = self.caster_bundles[s].as_ref()
-        {
-            pass.execute_bundles(std::iter::once(b));
-            return (self.caster_count, 0);
+        if at_caster_bundle_on() && self.shadowless.is_empty() && !self.caster_bundles.is_empty() {
+            let lit: Vec<_> = self.caster_bundles.iter().filter(|c| c.0.is_none_or(|b| sh::box_in_clip(&b, clip))).collect();
+            let n: usize = lit.iter().map(|c| c.1).sum();
+            if n > 0 {
+                pass.execute_bundles(lit.iter().map(|c| &c.2[s]));
+            }
+            return (n, self.caster_count.saturating_sub(n));
         }
         let inside = |d: &DrawGpu| d.bounds.is_none_or(|b| sh::box_in_clip(&b, clip)) && !self.shadowless.contains(&d.mesh);
         let total = if sh::caster_bounds_cull_on() {
@@ -1824,6 +1857,25 @@ impl AlphaThresholdWindow {
     }
 }
 
+fn group_caster_cells(
+    items: impl Iterator<Item = (usize, Option<[[f32; 3]; 2]>)>,
+    edge: f32,
+) -> Vec<(Option<[[f32; 3]; 2]>, Vec<usize>)> {
+    let mut cells: BTreeMap<Option<[i64; 2]>, (Option<[[f32; 3]; 2]>, Vec<usize>)> = BTreeMap::new();
+    for (i, b) in items {
+        let key = b.map(|b| [0, 2].map(|k| ((b[0][k] + b[1][k]) * 0.5 / edge).floor() as i64));
+        let cell = cells.entry(key).or_insert((b, vec![]));
+        if let (Some(all), Some(b)) = (&mut cell.0, b) {
+            for k in 0..3 {
+                all[0][k] = all[0][k].min(b[0][k]);
+                all[1][k] = all[1][k].max(b[1][k]);
+            }
+        }
+        cell.1.push(i);
+    }
+    cells.into_values().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1833,20 +1885,21 @@ mod tests {
     /// key 1 EQUAL no write; the off state keeps the former host GreaterEqual).
     #[test]
     fn atorder_depth_states() {
-        let on = prepass_depth_state(true);
+        let format = wgpu::TextureFormat::Depth32FloatStencil8;
+        let on = prepass_depth_state(format, true);
         assert_eq!(on.depth_compare, Some(wgpu::CompareFunction::Greater));
         assert_eq!(on.depth_write_enabled, Some(true));
-        assert_eq!(on.format, crate::map_terrain::scene_depth_format()); // depth24
+        assert_eq!(on.format, format);
         assert!(!on.stencil.is_enabled());
         assert_eq!(on.bias, wgpu::DepthBiasState::default());
-        let off = prepass_depth_state(false);
+        let off = prepass_depth_state(format, false);
         assert_eq!(off.depth_compare, Some(crate::map_terrain::HOST_DEPTH.compare()));
         assert_eq!(off.depth_compare, Some(wgpu::CompareFunction::GreaterEqual));
         assert_eq!(off.depth_write_enabled, Some(true));
-        let colour = colour_depth_state();
+        let colour = colour_depth_state(format);
         assert_eq!(colour.depth_compare, Some(wgpu::CompareFunction::Equal));
         assert_eq!(colour.depth_write_enabled, Some(false));
-        // strict form of the original GREATER in the host convention (reversed Z)
+        assert_eq!(colour.stencil, crate::scene_marks::keeps_off_units(format));
         assert_eq!(original_greater(), wgpu::CompareFunction::Greater);
     }
 

@@ -41,6 +41,7 @@ const CBS: [u32; 3] = [10, 3, 11];
 pub struct ClutterPlacement {
     pipeline: wgpu::ComputePipeline,
     layouts: [wgpu::BindGroupLayout; 3],
+    shifts: bool,
 }
 
 impl ClutterPlacement {
@@ -48,16 +49,22 @@ impl ClutterPlacement {
     /// target (non-filterable, s3 non-filtering), as the grass layout does.
     pub fn new(device: &wgpu::Device, wgsl: &str, height: bool) -> Result<Self> {
         use wgpu::*;
-        let module = crate::shader_checks::module(&device, ShaderModuleDescriptor { label: Some("clutter original CS c490bf93"), source: ShaderSource::Wgsl(wgsl.into()) });
+        let label = "clutter original CS c490bf93";
+        let shifting = crate::record_shift::placement_wgsl(device, label, wgsl, &crate::record_shift::CLUTTER, false);
+        let shifts = shifting.is_some();
+        let module = shifting.unwrap_or_else(|| crate::shader_checks::game_module(&device, ShaderModuleDescriptor { label: Some(label), source: ShaderSource::Wgsl(wgsl.into()) }));
         let vis = ShaderStages::COMPUTE;
         let g0: Vec<_> = CBS.iter().zip([928u64, 400, 56336]).map(|(r, n)| BindGroupLayoutEntry { binding: *r, visibility: vis, ty: BindingType::Buffer { ty: BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: std::num::NonZeroU64::new(n) }, count: None }).collect();
         let mut g1 = vec![BindGroupLayoutEntry { binding: S3, visibility: vis, ty: BindingType::Sampler(if height { SamplerBindingType::NonFiltering } else { SamplerBindingType::Filtering }), count: None }];
         g1.extend([36u32, 41].map(|s| BindGroupLayoutEntry { binding: s, visibility: vis, ty: BindingType::Texture { sample_type: TextureSampleType::Float { filterable: !(height && s == 41) }, view_dimension: TextureViewDimension::D2, multisampled: false }, count: None }));
-        let g2: Vec<_> = (0..2).map(|b| BindGroupLayoutEntry { binding: b, visibility: vis, ty: BindingType::Buffer { ty: BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None }).collect();
+        let mut g2: Vec<_> = (0..2).map(|b| BindGroupLayoutEntry { binding: b, visibility: vis, ty: BindingType::Buffer { ty: BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None }).collect();
+        if shifts {
+            g2.push(pl::shift_layout());
+        }
         let layouts = [&g0, &g1, &g2].map(|e| device.create_bind_group_layout(&BindGroupLayoutDescriptor { label: Some("clutter placement"), entries: e }));
         let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor { label: Some("clutter placement"), bind_group_layouts: &[Some(&layouts[0]), Some(&layouts[1]), Some(&layouts[2])], immediate_size: 0 });
         let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor { label: Some("clutter original CS"), layout: Some(&layout), module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
-        Ok(Self { pipeline, layouts })
+        Ok(Self { pipeline, layouts, shifts })
     }
 
     /// The window's bind groups (its grass CB buffers, the grass s3 and its t36 / t41 views) and
@@ -80,7 +87,10 @@ impl ClutterPlacement {
             words = vec![0; ARGS_BYTES as usize];
         }
         let args = device.create_buffer_init(&util::BufferInitDescriptor { label: Some("clutter window indirect args"), contents: &words, usage: BufferUsages::INDIRECT | BufferUsages::COPY_DST | BufferUsages::COPY_SRC });
-        let uavs = device.create_bind_group(&BindGroupDescriptor { label: Some("clutter UAVs"), layout: &self.layouts[2], entries: &[BindGroupEntry { binding: 0, resource: records.as_entire_binding() }, BindGroupEntry { binding: 1, resource: counter.as_entire_binding() }] });
+        let shift = self.shifts.then(|| pl::shift_buffer(device, [0; 2]));
+        let mut g2 = vec![BindGroupEntry { binding: 0, resource: records.as_entire_binding() }, BindGroupEntry { binding: 1, resource: counter.as_entire_binding() }];
+        g2.extend(shift.iter().map(|b| BindGroupEntry { binding: crate::record_shift::PARAMS_BINDING, resource: b.as_entire_binding() }));
+        let uavs = device.create_bind_group(&BindGroupDescriptor { label: Some("clutter UAVs"), layout: &self.layouts[2], entries: &g2 });
         Ok(Some(ClutterWindow {
             groups: [device.create_bind_group(&BindGroupDescriptor { label: Some("clutter CBs"), layout: &self.layouts[0], entries: &g0 }), device.create_bind_group(&BindGroupDescriptor { label: Some("clutter inputs"), layout: &self.layouts[1], entries: &g1 })],
             uavs,
@@ -88,6 +98,7 @@ impl ClutterPlacement {
             counter,
             args,
             types: rows.iter().map(|(t, _)| *t).collect(),
+            shift,
         }))
     }
 
@@ -117,8 +128,14 @@ pub struct ClutterWindow {
     /// One [`ARGS_BYTES`] set per draw row, in the order given to [`ClutterPlacement::bind`].
     pub args: wgpu::Buffer,
     types: Vec<u32>,
+    shift: Option<wgpu::Buffer>,
 }
 impl ClutterWindow {
+    pub fn shift_positions(&self, queue: &wgpu::Queue, d: [f32; 2]) -> bool {
+        let Some(b) = &self.shift else { return false };
+        crate::frame_upload::write(queue, b, 0, &crate::record_shift::params(d, [0; 2]));
+        true
+    }
     /// Device bytes of the window's own buffers.
     pub fn bytes(&self) -> u64 {
         self.records.size() + self.counter.size() + self.args.size()

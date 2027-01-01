@@ -395,7 +395,7 @@ impl GlassPass {
             },
             primitive: glass_primitive(mirrored),
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: crate::map_terrain::scene_depth_format(),
+                format: crate::scene_marks::scene_depth_format(device),
                 depth_write_enabled: Some(true),
                 depth_compare: Some(wgpu::CompareFunction::Greater),
                 stencil: Default::default(),

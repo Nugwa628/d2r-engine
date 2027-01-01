@@ -1159,6 +1159,8 @@ impl WorldScene {
         let shut = self.src.take().map_or(Ok(()), |s| s.shutdown().map_err(|e| e.to_string()));
         let workers = self.scene.finish_workers_with(|| lap("producers stopped", &mut laps));
         lap("drain", &mut laps);
+        self.drain_over_budget();
+        lap("over-budget drain", &mut laps);
         // The map scene (the first field, so the drop order is unchanged) is dropped
         // field by field and timed; the other fields follow at the end of the block, as before.
         let scene_drop = {
@@ -3703,6 +3705,11 @@ impl crate::object_pick::actors::ServerObjectHost for WorldScene {
 
     fn object_bounds(&self) -> Vec<(u64, [f32; 4])> {
         self.object_bounds.clone()
+    }
+
+    fn exact_object_box(&self, key: u64) -> Option<Option<[f32; 4]>> {
+        let regular = self.scene.camp_models.as_ref().map(|c| c.bounds_input());
+        self.scene.objects.as_ref()?.exact_box_at(key, regular, &self.view_projection, super::extent::ext().map(|n| n as f32))
     }
 
     fn hidden_door_bounds(&self) -> Vec<crate::object_pick::actors::hidden_doors::Row> {

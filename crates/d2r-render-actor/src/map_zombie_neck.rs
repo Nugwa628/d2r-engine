@@ -502,8 +502,8 @@ mod tests {
                 let corrected = b.raw28.as_ref().unwrap();
                 let caster = fixed.casters.iter().find(|m| m.name == b.name).unwrap();
                 let skin = fixed.skin.iter().find(|m| m.body_mesh == i).unwrap();
-                assert_eq!(b.indices, skin.indices);
-                assert_eq!(b.indices, caster.indices);
+                assert_eq!(*b.indices, skin.indices);
+                assert_eq!(*b.indices, caster.indices);
                 assert_eq!(*corrected, skin.raw28);
                 assert_eq!(*corrected, caster.raw28);
                 assert_eq!(b.palette, skin.palette);

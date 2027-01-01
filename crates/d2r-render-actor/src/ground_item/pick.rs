@@ -14,7 +14,7 @@ pub fn nearest(meshes: &[ActorMesh], mvp: &M4, ndc: [f32; 2]) -> Option<f32> {
                 [x - ndc[0] * w, y - ndc[1] * w, z, w]
             })
             .collect();
-        for group in &mesh.groups {
+        for group in mesh.groups.iter() {
             let start = group.first_index as usize;
             for tri in mesh.indices[start..start + group.index_count as usize].chunks_exact(3) {
                 let [a, b, c] = [0, 1, 2].map(|i| points[tri[i] as usize]);

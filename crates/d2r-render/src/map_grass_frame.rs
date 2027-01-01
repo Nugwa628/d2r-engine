@@ -822,6 +822,7 @@ impl FrameGrass {
             super::grass_frame::shift_constants(&mut cbs, d);
         }
         self.placement.write_constants(queue, &cbs).map_err(bad)?;
+        let shifted = self.placement.shift_positions(queue, fd.unwrap_or_default());
         let sq = super::grass_frame::our_square(row47(&cbs[0]), fd);
         if trace() {
             let fl = |at: usize| f32::from_le_bytes(cbs[0][at..at + 4].try_into().unwrap());
@@ -844,7 +845,7 @@ impl FrameGrass {
             hp.record(encoder, square.as_ref().unwrap(), &hp.overlapping(sq));
         }
         self.placement.record_timed(&d.placement, encoder, ts.map(|(q, b)| wgpu::ComputePassTimestampWrites { query_set: q, beginning_of_pass_write_index: Some(b), end_of_pass_write_index: Some(b + 1) }));
-        if let Some(d) = fd {
+        if let Some(d) = fd.filter(|_| !shifted) {
             super::grass_frame::shared(device).record_grass(device, queue, encoder, &self.placement.records, &self.placement.counter, self.placement.plan.capacity, d);
         }
         // The Clutter placement over the same square, constants and t41 (grass_clutter order).
@@ -854,8 +855,9 @@ impl FrameGrass {
             combined.record_place(device, queue, encoder, fd);
         } else if let Some((c, Some(w))) = clutter.as_ref() {
             c.set_frame_rows(queue, w, &cbs[0], fd); // g8 (D2R_CLUTTER_TBLEND, off by default)
+            let shifted = w.place.shift_positions(queue, fd.unwrap_or_default());
             c.record_place(encoder, w);
-            if let Some(d) = fd {
+            if let Some(d) = fd.filter(|_| !shifted) {
                 super::grass_frame::shared(device).record_clutter(device, queue, encoder, &w.place.records, &w.place.counter, d);
             }
         }

@@ -551,6 +551,7 @@ pub struct ModelFacts {
     pub(crate) vertices: Key,
     pub(crate) indices: Key,
     pub(crate) bank: Key,
+    pub(crate) material_pages: Arc<[u8]>,
     pub group: usize,
     /// slot -> uploaded texture identity, for every PS image the pair reads.
     pub images: Vec<(u32, String)>,
@@ -559,6 +560,12 @@ pub struct ModelFacts {
     pub root16: Vec<u8>,
     /// 910: mirror selector of the placement ([`mirror_selector`] of the root 0 world).
     pub mirrored: bool,
+}
+fn material_pages_of(bank: &[u8]) -> [&[u8]; 2] {
+    [root(bank, 18), root(bank, 20)]
+}
+fn material_first<'a>(first: &mut std::collections::HashMap<&'a [u8], usize>, pages: &'a [u8], i: usize) -> usize {
+    *first.entry(pages).or_insert(i)
 }
 /// Admitted Standard domain of one window: per-draw facts, the per-group
 /// representative source banks and the bind-time frame proof.
@@ -625,6 +632,7 @@ pub fn check_standard_source(source: &RendererPrepared, frames: [&AuthoredFrame;
     let mut groups: BTreeMap<[u8; 32], usize> = BTreeMap::new();
     let mut group_sources: Vec<Arc<[u8]>> = vec![];
     let mut group_frame_roots: Vec<Vec<u8>> = vec![];
+    let mut materials: std::collections::HashSet<Arc<[u8]>> = std::collections::HashSet::new();
     let mut geometry = BTreeSet::new();
     let mut textures = BTreeSet::new();
     let mut base_flags = BTreeMap::new();
@@ -683,12 +691,19 @@ pub fn check_standard_source(source: &RendererPrepared, frames: [&AuthoredFrame;
             });
             let frame_roots: Vec<u8> = FRAME_ROOTS.iter().flat_map(|r| root(&a, *r).to_vec()).collect();
             need(frame_roots == group_frame_roots[group], "frame roots equal to the group representative's setter result")?;
+            let pages = material_pages_of(&source).concat();
+            let material_pages = materials.get(pages.as_slice()).cloned().unwrap_or_else(|| {
+                let pages: Arc<[u8]> = pages.into();
+                materials.insert(pages.clone());
+                pages
+            });
             Ok(ModelFacts {
                 mesh,
                 index_count: m.index_count(),
                 vertices: key(m.vertices(), BufferRole::Vertex)?,
                 indices: key(m.indices(), BufferRole::Index)?,
                 bank: key(m.constants(), BufferRole::ConstantBank)?,
+                material_pages,
                 group,
                 images: bound,
                 root0: root(&a, 0).to_vec(),
@@ -756,6 +771,20 @@ pub struct StandardPipeline {
     /// The original roof fade rows (layer depth, weighted colour, ghost depth dither); None = the
     /// constant-alpha stand-in.
     ghost: Option<Arc<GhostRows>>,
+    instanced: Arc<std::sync::OnceLock<Option<InstancedPipelines>>>,
+    instanced_recipe: Option<Arc<(naga::Module, Vec<wgpu::BindGroupLayoutEntry>, String)>>,
+}
+
+#[derive(Clone)]
+struct InstancedPipelines {
+    layout0: wgpu::BindGroupLayout,
+    depth: [wgpu::RenderPipeline; 2],
+    equal: [wgpu::RenderPipeline; 2],
+    transparent: [wgpu::RenderPipeline; 2],
+    highlight: [wgpu::RenderPipeline; 2],
+    block: u32,
+    slot: u32,
+    max: u32,
 }
 
 /// Typed bindings of a Standard window with the original shadow reads enabled.
@@ -924,14 +953,14 @@ impl StandardThresholdPipeline {
         }
         let cb4_dynamic_slot = cb4_dynamic_slot.ok_or_else(|| bad("threshold PS missing dynamic CB4 binding"))?;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let vs = crate::shader_checks::module(
+        let vs = crate::shader_checks::game_module(
             device,
             wgpu::ShaderModuleDescriptor {
                 label: Some("Standard threshold VS (vs_models_v)"),
                 source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(program.vertex.module.clone())),
             },
         );
-        let ps = crate::shader_checks::module(
+        let ps = crate::shader_checks::game_module(
             device,
             wgpu::ShaderModuleDescriptor {
                 label: Some("Standard threshold PS (ps_models_p)"),
@@ -975,7 +1004,7 @@ impl StandardThresholdPipeline {
             },
             primitive: standard_primitive(false),
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: crate::map_terrain::scene_depth_format(),
+                format: crate::scene_marks::scene_depth_format(device),
                 depth_write_enabled: Some(true),
                 depth_compare: Some(crate::map_terrain::HOST_DEPTH.compare()),
                 stencil: Default::default(),
@@ -1190,7 +1219,193 @@ pub fn warm_threshold_pipelines(device: &wgpu::Device, pipeline: &StandardPipeli
     }
     Ok(())
 }
+#[allow(clippy::too_many_arguments)]
+fn standard_pass_pipeline(
+    device: &wgpu::Device,
+    vs: &wgpu::ShaderModule,
+    vs_entry: &str,
+    ps: &wgpu::ShaderModule,
+    ps_entry: &str,
+    layout: &wgpu::PipelineLayout,
+    depth_layout: &wgpu::PipelineLayout,
+    mirrored: bool,
+    kind: u8,
+) -> wgpu::RenderPipeline {
+    let attrs: Vec<wgpu::VertexAttribute> = RAW20
+        .iter()
+        .enumerate()
+        .map(|(i, (f, o))| wgpu::VertexAttribute {
+            format: match f {
+                src::VertexFormat::Snorm16x4 => wgpu::VertexFormat::Snorm16x4,
+                src::VertexFormat::Snorm8x4 => wgpu::VertexFormat::Snorm8x4,
+                _ => wgpu::VertexFormat::Float16x2,
+            },
+            offset: *o as u64,
+            shader_location: i as u32,
+        })
+        .collect();
+    let opaque_fmts = crate::formats::opaque_formats();
+    let depth_fmt = crate::scene_marks::scene_depth_format(device);
+    let targets = opaque_fmts
+        .map(|format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL }));
+    let transparent_blend = wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Constant,
+            dst_factor: wgpu::BlendFactor::OneMinusConstant,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: wgpu::BlendComponent::OVER,
+    };
+    let transparent_targets = [
+        Some(wgpu::ColorTargetState { format: opaque_fmts[0], blend: Some(transparent_blend), write_mask: wgpu::ColorWrites::ALL }),
+        Some(wgpu::ColorTargetState { format: opaque_fmts[1], blend: None, write_mask: wgpu::ColorWrites::empty() }),
+    ];
+    let highlight_blend = wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Constant,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        },
+    };
+    let highlight_targets = [
+        Some(wgpu::ColorTargetState { format: opaque_fmts[0], blend: Some(highlight_blend), write_mask: wgpu::ColorWrites::ALL }),
+        Some(wgpu::ColorTargetState { format: opaque_fmts[1], blend: None, write_mask: wgpu::ColorWrites::empty() }),
+    ];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(match (kind, mirrored) {
+            (1, false) => "Standard depth prepass",
+            (1, true) => "Standard depth prepass (mirrored)",
+            (2, false) => "Original Standard props (depth EQUAL)",
+            (2, true) => "Original Standard props (depth EQUAL, mirrored)",
+            (3, false) => "Original Standard props (semi-transparent fade)",
+            (3, true) => "Original Standard props (semi-transparent fade, mirrored)",
+            (4, false) => "Original Standard props (warp doorway highlight)",
+            (4, true) => "Original Standard props (warp doorway highlight, mirrored)",
+            (_, true) => "Original Standard props (mirrored, cull front)",
+            _ => "Original Standard props",
+        }),
+        layout: Some(if kind == 1 { depth_layout } else { layout }),
+        vertex: wgpu::VertexState {
+            module: vs,
+            entry_point: Some(vs_entry),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 20, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs })],
+        },
+        primitive: standard_primitive(mirrored),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth_fmt,
+            depth_write_enabled: Some(kind != 2 && kind != 3 && kind != 4),
+            depth_compare: Some(if kind == 2 || kind == 4 { wgpu::CompareFunction::Equal } else { crate::map_terrain::HOST_DEPTH.compare() }),
+            stencil: match kind {
+                0 => crate::scene_marks::marks_units(depth_fmt),
+                2 => crate::scene_marks::keeps_off_units(depth_fmt),
+                _ => Default::default(),
+            },
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: if kind == 1 {
+            None
+        } else {
+            Some(wgpu::FragmentState {
+                module: ps,
+                entry_point: Some(ps_entry),
+                compilation_options: Default::default(),
+                targets: if kind == 3 {
+                    &transparent_targets
+                } else if kind == 4 {
+                    &highlight_targets
+                } else {
+                    &targets
+                },
+            })
+        },
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 impl StandardPipeline {
+    fn instanced(&self, device: &wgpu::Device) -> Option<&InstancedPipelines> {
+        let recipe = self.instanced_recipe.as_ref()?;
+        self.instanced.get_or_init(|| {
+            let (ir, e0_base, vs_entry) = (&recipe.0, &recipe.1, &recipe.2);
+            let v = match crate::standard_instanced::instanced_vertex(ir) {
+                Ok(v) => v,
+                Err(why) => {
+                    println!("Standard instancing: not used by this pipeline ({why}); one call per draw");
+                    return None;
+                }
+            };
+            if u64::from(v.max * v.slot) > u64::from(device.limits().max_uniform_buffer_binding_size)
+                || v.slot % device.limits().min_uniform_buffer_offset_alignment != 0
+            {
+                println!("Standard instancing: not used by this pipeline (uniform binding limits); one call per draw");
+                return None;
+            }
+            let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+            let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let vs_i = crate::shader_checks::game_module(device, wgpu::ShaderModuleDescriptor {
+                label: Some("Standard instanced VS (CB0 per instance)"),
+                source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(v.module)),
+            });
+            let mut e0 = e0_base.clone();
+            for e in e0.iter_mut().filter(|e| e.binding == 0) {
+                e.ty = wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(u64::from(v.max * v.slot)),
+                };
+            }
+            let layout0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Standard instanced group 0"),
+                entries: &e0,
+            });
+            let layout_i = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Standard instanced pipeline layout"),
+                bind_group_layouts: &[Some(&layout0), Some(&self.layouts[1])],
+                immediate_size: 0,
+            });
+            let depth_layout_i = std_prez_group0_on().then(|| {
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("Standard instanced depth prepass layout"),
+                    bind_group_layouts: &[Some(&layout0)],
+                    immediate_size: 0,
+                })
+            });
+            let depth_or_colour = depth_layout_i.as_ref().unwrap_or(&layout_i);
+            let kind = |k: u8| {
+                [false, true].map(|mirrored| {
+                    standard_pass_pipeline(device, &vs_i, vs_entry, &self.ps.0, &self.ps.1, &layout_i, depth_or_colour, mirrored, k)
+                })
+            };
+            let made = InstancedPipelines {
+                depth: kind(1),
+                equal: kind(2),
+                transparent: kind(3),
+                highlight: kind(4),
+                layout0,
+                block: v.block,
+                slot: v.slot,
+                max: v.max,
+            };
+            let errors = [crate::map_terrain::pollster_block(validation.pop()), crate::map_terrain::pollster_block(internal.pop())];
+            if let Some(e) = errors.into_iter().flatten().next() {
+                println!("Standard instancing: device refused variant ({e}); one call per draw");
+                return None;
+            }
+            println!(
+                "Standard instancing: enabled (CB0 {} bytes, slot {}, up to {} instances/call)",
+                made.block, made.slot, made.max
+            );
+            Some(made)
+        }).as_ref()
+    }
     /// Layouts and reflected bindings for an actor draw in this pipeline.
     pub fn actor_layouts(&self) -> (&[wgpu::BindGroupLayout; 2], &[Reflected], &[Reflected]) {
         (&self.layouts, &self.vertex_bindings, &self.fragment_bindings)
@@ -1240,9 +1455,17 @@ impl StandardPipeline {
             need(device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS), "Vulkan precise owner device (PASSTHROUGH_SHADERS)")?;
         }
         let opaque_fmts = crate::formats::opaque_formats();
-        let depth_fmt = crate::map_terrain::scene_depth_format();
+        let depth_fmt = crate::scene_marks::scene_depth_format(device);
         let use_prez = prez_on();
         let use_prez_group0 = std_prez_group0_on();
+        let e0_recipe = e0.clone();
+        let vertex_ir = if !vulkan_passthrough && use_prez && crate::standard_instanced::instancing_on() {
+            let mut vertex = program.vertex.module.clone();
+            crate::shader_checks::invariant_vertex_position(&mut vertex).map_err(bad)?;
+            Some(vertex)
+        } else {
+            None
+        };
         let cache_key = StandardPipelineKey {
             vertex_sha256: program.vertex.payload_sha256.clone(),
             fragment_sha256: program.fragment.payload_sha256.clone(),
@@ -1283,7 +1506,7 @@ impl StandardPipeline {
                 };
                 (module(&program.vertex, "878c qualified Standard668 VS (Vulkan passthrough)")?, module(&program.fragment, "878c qualified Standard668 PS (Vulkan passthrough)")?)
             } else {
-                let module = |ir, label| crate::shader_checks::module(device, wgpu::ShaderModuleDescriptor {
+                let module = |ir, label| crate::shader_checks::game_module(device, wgpu::ShaderModuleDescriptor {
                     label: Some(label), source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(ir)),
                 });
                 let mut vertex = program.vertex.module.clone();
@@ -1306,101 +1529,20 @@ impl StandardPipeline {
                     immediate_size: 0,
                 })
             });
-            let attrs: Vec<wgpu::VertexAttribute> = RAW20
-                .iter()
-                .enumerate()
-                .map(|(i, (f, o))| wgpu::VertexAttribute {
-                    format: match f {
-                        src::VertexFormat::Snorm16x4 => wgpu::VertexFormat::Snorm16x4,
-                        src::VertexFormat::Snorm8x4 => wgpu::VertexFormat::Snorm8x4,
-                        _ => wgpu::VertexFormat::Float16x2,
-                    },
-                    offset: *o as u64,
-                    shader_location: i as u32,
-                })
-                .collect();
-            let targets = opaque_fmts
-                .map(|format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL }));
-            let transparent_blend = wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::Constant,
-                    dst_factor: wgpu::BlendFactor::OneMinusConstant,
-                    operation: wgpu::BlendOperation::Add,
-                },
-                alpha: wgpu::BlendComponent::OVER,
+            let depth_or_colour = depth_layout.as_ref().unwrap_or(&layout);
+            let create_kind = |mirrored: bool, kind: u8| {
+                standard_pass_pipeline(
+                    device,
+                    &vs,
+                    &program.vertex.entry,
+                    &ps,
+                    &program.fragment.entry,
+                    &layout,
+                    depth_or_colour,
+                    mirrored,
+                    kind,
+                )
             };
-            let transparent_targets = [
-                Some(wgpu::ColorTargetState { format: opaque_fmts[0], blend: Some(transparent_blend), write_mask: wgpu::ColorWrites::ALL }),
-                Some(wgpu::ColorTargetState { format: opaque_fmts[1], blend: None, write_mask: wgpu::ColorWrites::empty() }),
-            ];
-            let highlight_blend = wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::Constant,
-                    dst_factor: wgpu::BlendFactor::One,
-                    operation: wgpu::BlendOperation::Add,
-                },
-                alpha: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::Zero,
-                    dst_factor: wgpu::BlendFactor::One,
-                    operation: wgpu::BlendOperation::Add,
-                },
-            };
-            let highlight_targets = [
-                Some(wgpu::ColorTargetState { format: opaque_fmts[0], blend: Some(highlight_blend), write_mask: wgpu::ColorWrites::ALL }),
-                Some(wgpu::ColorTargetState { format: opaque_fmts[1], blend: None, write_mask: wgpu::ColorWrites::empty() }),
-            ];
-            // `kind` 0 = the host single pass (depth write, HOST_DEPTH), 1 = depth-only
-            // prepass (same VS, no PS, depth write), 2 = colour with depth EQUAL and no write (after the prepass),
-            // 3 = semi-transparent hut walls / fading roofs (constant-alpha blend, no depth write, HOST_DEPTH),
-            // 4 = warp doorway hover highlight (additive Constant*src + dst, depth EQUAL, no depth write).
-            let create_kind = |mirrored: bool, kind: u8| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(match (kind, mirrored) {
-                    (1, false) => "878b Standard depth prepass (perf item 2)",
-                    (1, true) => "878b Standard depth prepass (perf item 2, mirrored)",
-                    (2, false) => "878b Original Standard props (depth EQUAL after the prepass, perf item 2)",
-                    (2, true) => "878b Original Standard props (depth EQUAL, mirrored, perf item 2)",
-                    (3, false) => "878b Original Standard props (semi-transparent wall fade)",
-                    (3, true) => "878b Original Standard props (semi-transparent wall fade, mirrored)",
-                    (4, false) => "878b Original Standard props (warp doorway highlight)",
-                    (4, true) => "878b Original Standard props (warp doorway highlight, mirrored)",
-                    (_, true) => "878b Original Standard props (910 mirrored, cull front)",
-                    _ => "878b Original Standard props",
-                }),
-                layout: Some(if kind == 1 { depth_layout.as_ref().unwrap_or(&layout) } else { &layout }),
-                vertex: wgpu::VertexState {
-                    module: &vs,
-                    entry_point: Some(&program.vertex.entry),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 20, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs })],
-                },
-                primitive: standard_primitive(mirrored),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: depth_fmt,
-                    depth_write_enabled: Some(kind != 2 && kind != 3 && kind != 4),
-                    depth_compare: Some(if kind == 2 || kind == 4 { wgpu::CompareFunction::Equal } else { crate::map_terrain::HOST_DEPTH.compare() }),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                fragment: if kind == 1 {
-                    None
-                } else {
-                    Some(wgpu::FragmentState {
-                        module: &ps,
-                        entry_point: Some(&program.fragment.entry),
-                        compilation_options: Default::default(),
-                        targets: if kind == 3 {
-                            &transparent_targets
-                        } else if kind == 4 {
-                            &highlight_targets
-                        } else {
-                            &targets
-                        },
-                    })
-                },
-                multiview_mask: None,
-                cache: None,
-            });
             let create = |mirrored: bool| create_kind(mirrored, 0);
             let pipeline = create(false);
             let pipeline_mirrored = create(true);
@@ -1453,6 +1595,7 @@ impl StandardPipeline {
         if let Some(e) = crate::map_terrain::pollster_block(scope.pop()) {
             return Err(bad(format!("Standard sampler/light validation: {e}")));
         }
+        let instanced_recipe = vertex_ir.filter(|_| cached.prez.is_some()).map(|ir| Arc::new((ir, e0_recipe, program.vertex.entry.clone())));
         Ok(Self {
             pipeline: cached.pipeline,
             pipeline_mirrored: cached.pipeline_mirrored,
@@ -1469,6 +1612,8 @@ impl StandardPipeline {
             ps: cached.ps,
             ghost_vertex_shader: cached.ghost_vertex_shader,
             ghost: None,
+            instanced: Default::default(),
+            instanced_recipe,
         })
     }
 }
@@ -1794,31 +1939,48 @@ pub(crate) fn plan_colour_chunks(
     plan
 }
 
-fn build_depth_bundle(
-    device: &wgpu::Device,
-    depth: &[wgpu::RenderPipeline; 2],
-    group0: &wgpu::BindGroup,
-    draws: &[DrawGpu],
-    indices: &[usize],
-) -> wgpu::RenderBundle {
-    let prez_group0 = std_prez_group0_on();
-    let mut e = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
-        label: Some("Standard depth prepass (bundle)"),
-        color_formats: &[],
-        depth_stencil: Some(wgpu::RenderBundleDepthStencil {
-            format: crate::map_terrain::scene_depth_format(),
-            depth_read_only: false,
-            stencil_read_only: true,
-        }),
-        sample_count: 1,
-        multiview: None,
-    });
-    let order: Vec<usize> = if prez_group0 {
-        let mut m = indices.to_vec();
+struct InstWindow {
+    buffer: wgpu::Buffer,
+    group0: wgpu::BindGroup,
+    block: u32,
+    slot: u32,
+    max: usize,
+    models: Vec<usize>,
+    slots: Vec<u32>,
+}
+
+static INSTANCED_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static INSTANCED_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn take_instancing_counts() -> (u64, u64) {
+    (INSTANCED_DRAWS.swap(0, Ordering::Relaxed), INSTANCED_CALLS.swap(0, Ordering::Relaxed))
+}
+
+fn count_instanced(draws: usize, calls: usize) {
+    INSTANCED_DRAWS.fetch_add(draws as u64, Ordering::Relaxed);
+    INSTANCED_CALLS.fetch_add(calls as u64, Ordering::Relaxed);
+}
+
+fn draw_key_of(d: &DrawGpu, material: u32) -> crate::standard_instanced::DrawKey {
+    crate::standard_instanced::DrawKey {
+        mirrored: d.mirrored,
+        material,
+        group: d.group,
+        vertices: (std_buf_key(d.vertices.buffer()), d.vertices.offset(), d.vertices.size()),
+        indices: (std_buf_key(d.indices.buffer()), d.indices.offset(), d.indices.size()),
+        index_count: d.count,
+    }
+}
+
+fn colour_sort_order(draws: &[DrawGpu], indices: &[usize], sort: bool) -> Vec<usize> {
+    let mut m = indices.to_vec();
+    if sort {
         m.sort_by_key(|&idx| {
             let d = &draws[idx];
             (
                 d.mirrored,
+                d.group1_id,
+                d.group,
                 std_buf_key(d.vertices.buffer()),
                 d.vertices.offset(),
                 d.vertices.size(),
@@ -1828,22 +1990,102 @@ fn build_depth_bundle(
                 idx,
             )
         });
-        m
-    } else {
-        indices.to_vec()
+    }
+    m
+}
+
+fn build_depth_bundle(
+    device: &wgpu::Device,
+    depth: &[wgpu::RenderPipeline; 2],
+    group0: &wgpu::BindGroup,
+    draws: &[DrawGpu],
+    indices: &[usize],
+) -> wgpu::RenderBundle {
+    build_depth_bundle_instanced(device, depth, group0, draws, indices, None)
+}
+
+fn build_depth_bundle_instanced(
+    device: &wgpu::Device,
+    depth: &[wgpu::RenderPipeline; 2],
+    group0: &wgpu::BindGroup,
+    draws: &[DrawGpu],
+    indices: &[usize],
+    inst: Option<&InstWindow>,
+) -> wgpu::RenderBundle {
+    let prez_group0 = std_prez_group0_on();
+    let mut e = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+        label: Some("Standard depth prepass (bundle)"),
+        color_formats: &[],
+        depth_stencil: Some(wgpu::RenderBundleDepthStencil {
+            format: crate::scene_marks::scene_depth_format(device),
+            depth_read_only: false,
+            stencil_read_only: true,
+        }),
+        sample_count: 1,
+        multiview: None,
+    });
+    let (order, calls): (Vec<usize>, Vec<std::ops::Range<usize>>) = match inst {
+        Some(iw) => {
+            let order = colour_sort_order(draws, indices, true);
+            let max = iw.max.max(1);
+            let mut calls: Vec<std::ops::Range<usize>> = Vec::new();
+            let mut prev_key: Option<crate::standard_instanced::DrawKey> = None;
+            let mut prev_slot: Option<u32> = None;
+            for (i, &di) in order.iter().enumerate() {
+                let k = draw_key_of(&draws[di], 0);
+                let s = iw.slots[di];
+                match calls.last_mut() {
+                    Some(last) if prev_key == Some(k) && prev_slot.is_some_and(|p| p + 1 == s) && last.len() < max => {
+                        last.end = i + 1;
+                    }
+                    _ => calls.push(i..i + 1),
+                }
+                prev_key = Some(k);
+                prev_slot = Some(s);
+            }
+            (order, calls)
+        }
+        None => {
+            let order: Vec<usize> = if prez_group0 {
+                let mut m = indices.to_vec();
+                m.sort_by_key(|&idx| {
+                    let d = &draws[idx];
+                    (
+                        d.mirrored,
+                        std_buf_key(d.vertices.buffer()),
+                        d.vertices.offset(),
+                        d.vertices.size(),
+                        std_buf_key(d.indices.buffer()),
+                        d.indices.offset(),
+                        d.indices.size(),
+                        idx,
+                    )
+                });
+                m
+            } else {
+                indices.to_vec()
+            };
+            let calls = (0..order.len()).map(|i| i..i + 1).collect();
+            (order, calls)
+        }
     };
     e.set_pipeline(&depth[0]);
     let mut mirrored = false;
     let mut last_vb: Option<(&wgpu::Buffer, u64, u64)> = None;
     let mut last_ib: Option<(&wgpu::Buffer, u64, u64)> = None;
-    for &idx in &order {
-        let d = &draws[idx];
+    for call in &calls {
+        let di = order[call.start];
+        let d = &draws[di];
         if d.mirrored != mirrored {
             mirrored = d.mirrored;
             e.set_pipeline(&depth[mirrored as usize]);
         }
         let o = (d.group * BANK_BYTES) as u32;
-        e.set_bind_group(0, group0, &[d.root0_offset, o]);
+        let (g0, o0) = match inst {
+            Some(iw) => (&iw.group0, iw.slots[di] * iw.slot),
+            None => (group0, d.root0_offset),
+        };
+        e.set_bind_group(0, g0, &[o0, o]);
         if prez_group0 {
             let vb = (d.vertices.buffer(), d.vertices.offset(), d.vertices.size());
             if last_vb != Some(vb) {
@@ -1860,7 +2102,7 @@ fn build_depth_bundle(
             e.set_vertex_buffer(0, d.vertices.slice(..));
             e.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
         }
-        e.draw_indexed(0..d.count, 0, 0..1);
+        e.draw_indexed(0..d.count, 0, 0..call.len() as u32);
     }
     e.finish(&wgpu::RenderBundleDescriptor { label: Some("Standard depth prepass (bundle)") })
 }
@@ -1996,6 +2238,9 @@ pub struct StandardWindow {
     /// The pipeline's fade rows and this window's fading / settling draws.
     ghost_rows: Option<Arc<GhostRows>>,
     ghost: Option<standard_ghost::GhostState>,
+    inst: Option<InstWindow>,
+    chunk_calls: Vec<usize>,
+    bundle_calls: usize,
 }
 /// 900: one whole 28-root current bank per frame-root group of this window,
 /// at a fixed offset (`group * BANK_BYTES`), rewritten with one queue write per
@@ -2124,7 +2369,11 @@ pub fn standard_bundle_encoder<'a>(device: &'a wgpu::Device, label: &'a str) -> 
     device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
         label: Some(label),
         color_formats: &crate::formats::opaque_formats().map(Some),
-        depth_stencil: Some(wgpu::RenderBundleDepthStencil { format: crate::map_terrain::scene_depth_format() /* depth24 */, depth_read_only: false, stencil_read_only: true }),
+        depth_stencil: Some(wgpu::RenderBundleDepthStencil {
+            format: crate::scene_marks::scene_depth_format(device),
+            depth_read_only: false,
+            stencil_read_only: true,
+        }),
         sample_count: 1,
         multiview: None,
     })
@@ -2292,42 +2541,109 @@ impl StandardWindow {
     fn own_bundles(mut w: Self, device: &wgpu::Device, pipeline: &StandardPipeline, bounds: Option<&[[[f32; 3]; 2]]>) -> Result<Self> {
         let prez_group0 = std_prez_group0_on();
         let dedup_g1 = std_group1_dedup_on();
-        let record_colour = |indices: &[usize]| -> wgpu::RenderBundle {
-            let mut e = standard_bundle_encoder(device, "900 Standard window draws (bundle)");
-            let order: Vec<usize> = if dedup_g1 && pipeline.prez.is_some() {
-                let mut m = indices.to_vec();
-                m.sort_by_key(|&idx| {
-                    let d = &w.draws[idx];
-                    (
-                        d.mirrored,
-                        d.group1_id,
-                        d.group,
-                        std_buf_key(d.vertices.buffer()),
-                        d.vertices.offset(),
-                        d.vertices.size(),
-                        std_buf_key(d.indices.buffer()),
-                        d.indices.offset(),
-                        d.indices.size(),
-                        idx,
-                    )
-                });
-                m
-            } else {
-                indices.to_vec()
+        let prez = pipeline.prez.is_some();
+        let chunked: Option<(Vec<[[f32; 3]; 2]>, Vec<([[f32; 3]; 2], Vec<usize>)>)> = if std_chunk_cull_on()
+            && !w.draws.is_empty()
+            && let Some(model_bounds) = bounds.filter(|b| b.len() == w.facts.models.len())
+        {
+            let draw_bounds: Vec<[[f32; 3]; 2]> = w
+                .draws
+                .iter()
+                .map(|d| model_bounds[d.root0_offset as usize / 1536])
+                .collect();
+            let tight = tight_chunks_on();
+            let parts = partition_standard_chunks_mode(
+                &draw_bounds,
+                if tight { STANDARD_TIGHT_CHUNK } else { STANDARD_CHUNK },
+                tight,
+            );
+            Some((draw_bounds, parts))
+        } else {
+            None
+        };
+        let all: Vec<usize> = (0..w.draws.len()).collect();
+        if dedup_g1
+            && prez_group0
+            && prez
+            && !w.draws.is_empty()
+            && w.own.is_some()
+            && let Some(inst) = pipeline.instanced(device)
+            && let Some(own_buffer) = w.own.as_ref().map(|o| o.buffer.clone())
+        {
+            let mut models = Vec::with_capacity(w.draws.len());
+            let mut slots = vec![0u32; w.draws.len()];
+            let sets: Vec<&[usize]> = match &chunked {
+                Some((_, parts)) => parts.iter().map(|(_, members)| members.as_slice()).collect(),
+                None => vec![all.as_slice()],
             };
-            e.set_pipeline(colour(pipeline, false));
+            for members in sets {
+                for idx in colour_sort_order(&w.draws, members, true) {
+                    slots[idx] = models.len() as u32;
+                    models.push(w.draws[idx].model);
+                }
+            }
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Standard instance slots (CB0 per draw)"),
+                size: (models.len() as u64 + u64::from(inst.max)) * u64::from(inst.slot),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut e0 = vec![];
+            for r in &pipeline.vertex_bindings {
+                let resource = match r.binding {
+                    0 => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &buffer,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(u64::from(inst.max * inst.slot)),
+                    }),
+                    3 => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &own_buffer,
+                        offset: 3 * 1536,
+                        size: wgpu::BufferSize::new(1536),
+                    }),
+                    127 => pipeline.draw_word.as_entire_binding(),
+                    _ => return Err(bad("unbound qualified VS binding")),
+                };
+                e0.push(wgpu::BindGroupEntry { binding: r.binding, resource });
+            }
+            let group0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Standard instanced window"),
+                layout: &inst.layout0,
+                entries: &e0,
+            });
+            w.pipeline = inst.equal[0].clone();
+            w.pipeline_mirrored = inst.equal[1].clone();
+            w.depth = Some(inst.depth.clone());
+            w.transparent_pipeline = inst.transparent.clone();
+            w.highlight_pipeline = inst.highlight.clone();
+            w.inst = Some(InstWindow { buffer, group0, block: inst.block, slot: inst.slot, max: inst.max as usize, models, slots });
+            w.write_instances(&w.gpu.1);
+        }
+        let record_colour = |indices: &[usize]| -> (wgpu::RenderBundle, usize) {
+            let mut e = standard_bundle_encoder(device, "900 Standard window draws (bundle)");
+            let order = colour_sort_order(&w.draws, indices, dedup_g1 && prez);
+            let calls: Vec<std::ops::Range<usize>> = match &w.inst {
+                Some(iw) => crate::standard_instanced::batches(
+                    &order.iter().map(|&idx| draw_key_of(&w.draws[idx], w.draws[idx].group1_id)).collect::<Vec<_>>(),
+                    iw.max,
+                ),
+                None => (0..order.len()).map(|i| i..i + 1).collect(),
+            };
+            e.set_pipeline(&w.pipeline);
             let mut mirrored = false;
             let mut last_g1: Option<(u32, u32)> = None;
             let mut last_vb: Option<(&wgpu::Buffer, u64, u64)> = None;
             let mut last_ib: Option<(&wgpu::Buffer, u64, u64)> = None;
-            for &idx in &order {
-                let d = &w.draws[idx];
+            for call in &calls {
+                let di = order[call.start];
+                let d = &w.draws[di];
                 if d.mirrored != mirrored {
                     mirrored = d.mirrored;
-                    e.set_pipeline(colour(pipeline, mirrored));
+                    e.set_pipeline(if mirrored { &w.pipeline_mirrored } else { &w.pipeline });
                 }
                 let o = (d.group * BANK_BYTES) as u32;
-                e.set_bind_group(0, &w.group0, &[d.root0_offset, o]);
+                let (g0, o0) = w.g0_binding(di, d);
+                e.set_bind_group(0, g0, &[o0, o]);
                 if !dedup_g1 || last_g1 != Some((d.group1_id, o)) {
                     e.set_bind_group(1, d.group1.as_ref(), &[o; 4]);
                     last_g1 = Some((d.group1_id, o));
@@ -2347,38 +2663,25 @@ impl StandardWindow {
                     e.set_vertex_buffer(0, d.vertices.slice(..));
                     e.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
                 }
-                e.draw_indexed(0..d.count, 0, 0..1);
+                e.draw_indexed(0..d.count, 0, 0..call.len() as u32);
             }
-            e.finish(&wgpu::RenderBundleDescriptor { label: Some("900 Standard window draws (bundle)") })
+            (e.finish(&wgpu::RenderBundleDescriptor { label: Some("900 Standard window draws (bundle)") }), calls.len())
         };
         let record_depth = |indices: &[usize]| -> Option<wgpu::RenderBundle> {
-            let p = pipeline.prez.as_ref()?;
-            Some(build_depth_bundle(device, &p.depth, &w.group0, &w.draws, indices))
+            let p = w.depth.as_ref()?;
+            Some(build_depth_bundle_instanced(device, p, &w.group0, &w.draws, indices, w.inst.as_ref()))
         };
-        if std_chunk_cull_on()
-            && !w.draws.is_empty()
-            && let Some(model_bounds) = bounds.filter(|b| b.len() == w.facts.models.len())
-        {
-            let draw_bounds: Vec<[[f32; 3]; 2]> = w
-                .draws
-                .iter()
-                .map(|d| model_bounds[d.root0_offset as usize / 1536])
-                .collect();
-            let tight = tight_chunks_on();
-            let parts = partition_standard_chunks_mode(
-                &draw_bounds,
-                if tight { STANDARD_TIGHT_CHUNK } else { STANDARD_CHUNK },
-                tight,
-            );
+        if let Some((draw_bounds, parts)) = chunked {
             let mut lo = [f32::INFINITY; 3];
             let mut hi = [f32::NEG_INFINITY; 3];
             let mut chunks = Vec::with_capacity(parts.len());
+            let mut chunk_calls = Vec::with_capacity(parts.len());
             for (cb, members) in parts {
                 for k in 0..3 {
                     lo[k] = lo[k].min(cb[0][k]);
                     hi[k] = hi[k].max(cb[1][k]);
                 }
-                let bundle = record_colour(&members);
+                let (bundle, calls) = record_colour(&members);
                 let depth_bundle = record_depth(&members);
                 let count = members.len();
                 chunks.push(StandardChunk {
@@ -2394,16 +2697,38 @@ impl StandardWindow {
                     non_floor_draws: count,
                     floor_draws: 0,
                 });
+                chunk_calls.push(calls);
             }
             w.window_bounds = Some([lo, hi]);
             w.draw_bounds = draw_bounds;
             w.chunks = chunks;
+            w.chunk_calls = chunk_calls;
             return Ok(w);
         }
-        let all: Vec<usize> = (0..w.draws.len()).collect();
-        w.bundle = Some(record_colour(&all));
-        w.depth_bundle = record_depth(&all);
+        let (bundle, calls) = record_colour(&all);
+        let depth = record_depth(&all);
+        w.bundle = Some(bundle);
+        w.bundle_calls = calls;
+        w.depth_bundle = depth;
         Ok(w)
+    }
+    fn g0_binding(&self, di: usize, d: &DrawGpu) -> (&wgpu::BindGroup, u32) {
+        match &self.inst {
+            Some(i) => (&i.group0, i.slots[di] * i.slot),
+            None => (&self.group0, d.root0_offset),
+        }
+    }
+    fn write_instances(&self, queue: &wgpu::Queue) {
+        if let Some(i) = &self.inst {
+            queue.write_buffer(
+                &i.buffer,
+                0,
+                &crate::standard_instanced::instance_bytes(&self.root0_now, &i.models, i.block as usize, i.slot as usize),
+            );
+        }
+    }
+    pub fn instanced(&self) -> bool {
+        self.inst.is_some()
     }
     #[allow(clippy::too_many_arguments)]
     fn bind_roots(device: &wgpu::Device, queue: &wgpu::Queue, pipeline: &StandardPipeline, input: Arc<StandardBindInput>, roots: Roots<'_>,
@@ -2465,6 +2790,7 @@ impl StandardWindow {
             .filter_map(|r| matches!(r.kind, BindingKind::Texture { .. }).then_some(r.binding))
             .collect();
         let mut root16_first = std::collections::HashMap::new();
+        let mut material_banks = std::collections::HashMap::new();
         type Group1Key = (Option<usize>, Option<(u64, u64, u64)>, Vec<usize>);
         let mut group1_cache: std::collections::HashMap<Group1Key, (u32, Arc<wgpu::BindGroup>, Option<Arc<Vec<(u32, G1Res)>>>)> =
             std::collections::HashMap::new();
@@ -2484,7 +2810,10 @@ impl StandardWindow {
                 continue; // parts 2b: AlphaThreshold draw (roots staged above; own programs)
             };
             need(standard_program_draw(m.mesh, facts.alpha_threshold_first), "bind input draw is a Standard program draw")?;
-            let (vb, ib, bank) = (d.vertices.clone(), d.indices.clone(), &d.bank);
+            let (vb, ib) = (d.vertices.clone(), d.indices.clone());
+            let pages = if shadows.is_some() { m.material_pages.get(..1536).unwrap_or(&m.material_pages) } else { &m.material_pages[..] };
+            let alike = material_first(&mut material_banks, pages, i);
+            let bank = &input.draws[alike].as_ref().ok_or_else(|| bad("the draw a material is taken from has a bank"))?.bank;
             let (group1_id, group1, recipe) = if dedup_g1 {
                 let mut imgs = Vec::with_capacity(tex_slots.len());
                 for &b in &tex_slots {
@@ -2594,7 +2923,7 @@ impl StandardWindow {
         }
         let group0 = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("878b Standard window"), layout: &pipeline.layouts[0], entries: &e0 });
         let root0_now = facts.models.iter().flat_map(|m| m.root0.iter().copied()).collect();
-        Ok(Self { window: input.window.clone(), input, facts, roots0, group0, draws, audit_cursor: 0, root0_now, root0_rotation: None, root0_sources: vec![], _roots16: roots16, own, bundle: None, pipeline: colour(pipeline, false).clone(), pipeline_mirrored: colour(pipeline, true).clone(), depth: pipeline.prez.as_ref().map(|p| p.depth.clone()), depth_bundle: None, non_floor_depth_bundle: None, floor_depth_bundle: None, chunks: Vec::new(), draw_bounds: Vec::new(), window_bounds: None, shadow_quality, receives_decals: pipeline.decal_arrays.is_some(), decal_bit: false, decal_receivers, light_masks: None, masks_bound: false, hidden: Default::default(), transparent_pipeline: pipeline.transparent.clone(), transparent: Default::default(), highlight_pipeline: pipeline.highlight.clone(), highlight: Default::default(), composer: None, gpu: (device.clone(), queue.clone(), pipeline.layouts[1].clone()), floor_models: Default::default(), floor_all: Default::default(), model_bounds: None, ghost_rows: pipeline.ghost.clone(), ghost: None })
+        Ok(Self { window: input.window.clone(), input, facts, roots0, group0, draws, audit_cursor: 0, root0_now, root0_rotation: None, root0_sources: vec![], _roots16: roots16, own, bundle: None, pipeline: colour(pipeline, false).clone(), pipeline_mirrored: colour(pipeline, true).clone(), depth: pipeline.prez.as_ref().map(|p| p.depth.clone()), depth_bundle: None, non_floor_depth_bundle: None, floor_depth_bundle: None, chunks: Vec::new(), draw_bounds: Vec::new(), window_bounds: None, shadow_quality, receives_decals: pipeline.decal_arrays.is_some(), decal_bit: false, decal_receivers, light_masks: None, masks_bound: false, hidden: Default::default(), transparent_pipeline: pipeline.transparent.clone(), transparent: Default::default(), highlight_pipeline: pipeline.highlight.clone(), highlight: Default::default(), composer: None, gpu: (device.clone(), queue.clone(), pipeline.layouts[1].clone()), floor_models: Default::default(), floor_all: Default::default(), model_bounds: None, ghost_rows: pipeline.ghost.clone(), ghost: None, inst: None, chunk_calls: Vec::new(), bundle_calls: 0 })
     }
     pub fn window(&self) -> &Window {
         &self.window
@@ -2817,6 +3146,7 @@ impl StandardWindow {
         }
         self.root0_now = rows;
         crate::frame_upload::write(queue, &self.roots0, 0, &self.root0_now);
+        self.write_instances(queue);
         self.root0_rotation = Some(key);
         Ok(true)
     }
@@ -2860,7 +3190,8 @@ impl StandardWindow {
                     .and_then(|comp| comp.groups.get(&di))
                     .or_else(|| self.ghost_g1(di))
                     .unwrap_or(&d.group1);
-                pass.set_bind_group(0, &self.group0, &[d.root0_offset, o]);
+                let (g0, o0) = self.g0_binding(di, d);
+                pass.set_bind_group(0, g0, &[o0, o]);
                 pass.set_bind_group(1, g1.as_ref(), &[o; 4]);
                 pass.set_vertex_buffer(0, d.vertices.slice(..));
                 pass.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -2871,6 +3202,7 @@ impl StandardWindow {
         if mirrored {
             pass.set_pipeline(&self.pipeline);
         }
+        count_instanced(drawn, drawn);
         drawn
     }
 
@@ -2882,12 +3214,13 @@ impl StandardWindow {
             let any_override = !self.hidden.is_empty() || self.composer.is_some() || self.settling();
             if !any_override {
                 pass.execute_bundles(self.chunks.iter().map(|c| &c.bundle));
+                count_instanced(self.draws.len(), self.chunk_calls.iter().copied().sum());
                 return;
             }
             if self.chunks.len() <= 64 {
                 let mut bundles: [Option<&wgpu::RenderBundle>; 64] = [None; 64];
                 let mut direct = [0usize; 64];
-                let (mut nb, mut nd) = (0usize, 0usize);
+                let (mut nb, mut nd, mut b_draws, mut b_calls) = (0usize, 0usize, 0usize, 0usize);
                 for (ci, c) in self.chunks.iter().enumerate() {
                     if self.chunk_has_colour_override(c) {
                         direct[nd] = ci;
@@ -2895,10 +3228,13 @@ impl StandardWindow {
                     } else {
                         bundles[nb] = Some(&c.bundle);
                         nb += 1;
+                        b_draws += c.draws;
+                        b_calls += self.chunk_calls.get(ci).copied().unwrap_or(c.draws);
                     }
                 }
                 if nb > 0 {
                     pass.execute_bundles(bundles[..nb].iter().flatten().copied());
+                    count_instanced(b_draws, b_calls);
                 }
                 if nd > 0 {
                     let _ = self.record_colour_chunks_direct(pass, offsets, &direct[..nd], None);
@@ -2906,15 +3242,19 @@ impl StandardWindow {
             } else {
                 let mut bundles: Vec<&wgpu::RenderBundle> = Vec::with_capacity(self.chunks.len());
                 let mut direct: Vec<usize> = Vec::new();
+                let (mut b_draws, mut b_calls) = (0usize, 0usize);
                 for (ci, c) in self.chunks.iter().enumerate() {
                     if self.chunk_has_colour_override(c) {
                         direct.push(ci);
                     } else {
                         bundles.push(&c.bundle);
+                        b_draws += c.draws;
+                        b_calls += self.chunk_calls.get(ci).copied().unwrap_or(c.draws);
                     }
                 }
                 if !bundles.is_empty() {
                     pass.execute_bundles(bundles);
+                    count_instanced(b_draws, b_calls);
                 }
                 if !direct.is_empty() {
                     let _ = self.record_colour_chunks_direct(pass, offsets, &direct, None);
@@ -2925,8 +3265,10 @@ impl StandardWindow {
         let direct = !self.hidden.is_empty() || self.composer.is_some() || self.settling();
         if let Some(b) = self.bundle.as_ref().filter(|_| !direct) {
             pass.execute_bundles(std::iter::once(b));
+            count_instanced(self.draws.len(), self.bundle_calls);
             return;
         }
+        let mut drawn_direct = 0usize;
         pass.set_pipeline(&self.pipeline);
         let mut mirrored = false;
         for (di, d) in self.draws.iter().enumerate().filter(|(_, d)| !self.hidden.contains(&d.mesh)) {
@@ -2936,12 +3278,15 @@ impl StandardWindow {
             }
             let o = self.group_offset(d, offsets);
             let g1 = self.composer.as_ref().and_then(|c| c.groups.get(&di)).or_else(|| self.ghost_g1(di)).unwrap_or(&d.group1);
-            pass.set_bind_group(0, &self.group0, &[d.root0_offset, o]);
+            let (g0, o0) = self.g0_binding(di, d);
+            pass.set_bind_group(0, g0, &[o0, o]);
             pass.set_bind_group(1, g1.as_ref(), &[o; 4]);
             pass.set_vertex_buffer(0, d.vertices.slice(..));
             pass.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..d.count, 0, 0..1);
+            drawn_direct += 1;
         }
+        count_instanced(drawn_direct, drawn_direct);
         if mirrored {
             pass.set_pipeline(&self.pipeline);
         }
@@ -2959,6 +3304,7 @@ impl StandardWindow {
             }
             let any_override = !self.hidden.is_empty() || self.composer.is_some() || self.settling();
             let mut drawn = 0usize;
+            let mut calls = 0usize;
             if self.chunks.len() <= 64 {
                 let mut stack: [Option<&wgpu::RenderBundle>; 64] = [None; 64];
                 let mut direct = [0usize; 64];
@@ -2971,6 +3317,7 @@ impl StandardWindow {
                             stack[n] = Some(&c.bundle);
                             n += 1;
                             drawn += count;
+                            calls += self.chunk_calls.get(ci).copied().unwrap_or(count);
                         }
                         ChunkColourAction::Direct => {
                             direct[nd] = ci;
@@ -2980,6 +3327,7 @@ impl StandardWindow {
                 }
                 if n > 0 {
                     pass.execute_bundles(stack[..n].iter().flatten().copied());
+                    count_instanced(drawn, calls);
                 }
                 if nd > 0 {
                     drawn += self.record_colour_chunks_direct(pass, offsets, &direct[..nd], Some(clip));
@@ -2994,6 +3342,7 @@ impl StandardWindow {
                         ChunkColourAction::Bundle(count) => {
                             list.push(&c.bundle);
                             drawn += count;
+                            calls += self.chunk_calls.get(ci).copied().unwrap_or(count);
                         }
                         ChunkColourAction::Direct => {
                             direct.push(ci);
@@ -3002,6 +3351,7 @@ impl StandardWindow {
                 }
                 if !list.is_empty() {
                     pass.execute_bundles(list);
+                    count_instanced(drawn, calls);
                 }
                 if !direct.is_empty() {
                     drawn += self.record_colour_chunks_direct(pass, offsets, &direct, Some(clip));
@@ -3073,7 +3423,8 @@ impl StandardWindow {
                     pass.set_pipeline(&p[mirrored as usize]);
                 }
                 let o = self.group_offset(d, offsets);
-                pass.set_bind_group(0, &self.group0, &[d.root0_offset, o]);
+                let (g0, o0) = self.g0_binding(di, d);
+                pass.set_bind_group(0, g0, &[o0, o]);
                 if !prez_group0 {
                     pass.set_bind_group(1, d.group1.as_ref(), &[o; 4]);
                 }
@@ -3296,13 +3647,14 @@ impl StandardWindow {
         let mut drawn = 0usize;
         pass.set_pipeline(&p[0]);
         let mut mirrored = false;
-        for d in self.draws.iter().filter(|d| !self.hidden.contains(&d.mesh) && keep(d.mesh)) {
+        for (di, d) in self.draws.iter().enumerate().filter(|(_, d)| !self.hidden.contains(&d.mesh) && keep(d.mesh)) {
             if d.mirrored != mirrored {
                 mirrored = d.mirrored;
                 pass.set_pipeline(&p[mirrored as usize]);
             }
             let o = self.group_offset(d, offsets);
-            pass.set_bind_group(0, &self.group0, &[d.root0_offset, o]);
+            let (g0, o0) = self.g0_binding(di, d);
+            pass.set_bind_group(0, g0, &[o0, o]);
             if !prez_group0 {
                 pass.set_bind_group(1, d.group1.as_ref(), &[o; 4]);
             }
@@ -3360,9 +3712,9 @@ impl StandardWindow {
                 if can_bundle {
                     let depth = self.depth.as_ref().unwrap();
                     c.non_floor_depth_bundle = (!non_floor.is_empty())
-                        .then(|| build_depth_bundle(&self.gpu.0, depth, &self.group0, &self.draws, &non_floor));
+                        .then(|| build_depth_bundle_instanced(&self.gpu.0, depth, &self.group0, &self.draws, &non_floor, self.inst.as_ref()));
                     c.floor_depth_bundle = (!floor.is_empty())
-                        .then(|| build_depth_bundle(&self.gpu.0, depth, &self.group0, &self.draws, &floor));
+                        .then(|| build_depth_bundle_instanced(&self.gpu.0, depth, &self.group0, &self.draws, &floor, self.inst.as_ref()));
                 } else {
                     c.non_floor_depth_bundle = None;
                     c.floor_depth_bundle = None;
@@ -3382,9 +3734,9 @@ impl StandardWindow {
                 }
             }
             self.non_floor_depth_bundle = (!non_floor.is_empty())
-                .then(|| build_depth_bundle(&self.gpu.0, depth, &self.group0, &self.draws, &non_floor));
+                .then(|| build_depth_bundle_instanced(&self.gpu.0, depth, &self.group0, &self.draws, &non_floor, self.inst.as_ref()));
             self.floor_depth_bundle = (!floor.is_empty())
-                .then(|| build_depth_bundle(&self.gpu.0, depth, &self.group0, &self.draws, &floor));
+                .then(|| build_depth_bundle_instanced(&self.gpu.0, depth, &self.group0, &self.draws, &floor, self.inst.as_ref()));
         } else {
             self.non_floor_depth_bundle = None;
             self.floor_depth_bundle = None;
@@ -3464,7 +3816,7 @@ impl StandardWindow {
         }
         let mut mirrored = None;
         let mut last_alpha = -1.0f32;
-        for d in &self.draws {
+        for (di, d) in self.draws.iter().enumerate() {
             let Some(&alpha) = self.transparent.get(&d.mesh) else { continue };
             if mirrored != Some(d.mirrored) {
                 mirrored = Some(d.mirrored);
@@ -3476,7 +3828,8 @@ impl StandardWindow {
                 pass.set_blend_constant(wgpu::Color { r: a, g: a, b: a, a });
             }
             let o = self.group_offset(d, offsets);
-            pass.set_bind_group(0, &self.group0, &[d.root0_offset, o]);
+            let (g0, o0) = self.g0_binding(di, d);
+            pass.set_bind_group(0, g0, &[o0, o]);
             // loadperf dynfix (ZIP 47 Act IV): the kind-3 colour pipeline uses the full two-group layout, so group 1
             // is always bound here. The Report 85 group-0-only guard (`D2R_STD_PREZ_GROUP0`) belongs to the depth
             // prepass (kind 1); the int-z23 cherry-pick (e329dd447) matched these lines and placed it here by mistake.
@@ -3581,7 +3934,7 @@ impl StandardWindow {
         let s = f64::from(self.highlight.1);
         pass.set_blend_constant(wgpu::Color { r: s, g: s, b: s, a: 0.0 });
         let mut mirrored = None;
-        for d in &self.draws {
+        for (di, d) in self.draws.iter().enumerate() {
             if !self.highlight.0.contains(&d.mesh) {
                 continue;
             }
@@ -3590,7 +3943,8 @@ impl StandardWindow {
                 pass.set_pipeline(&self.highlight_pipeline[d.mirrored as usize]);
             }
             let o = self.group_offset(d, offsets);
-            pass.set_bind_group(0, &self.group0, &[d.root0_offset, o]);
+            let (g0, o0) = self.g0_binding(di, d);
+            pass.set_bind_group(0, g0, &[o0, o]);
             pass.set_bind_group(1, d.group1.as_ref(), &[o; 4]);
             pass.set_vertex_buffer(0, d.vertices.slice(..));
             pass.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -3920,11 +4274,23 @@ mod standard_tests {
 #[cfg(test)]
 mod alpha_threshold_split {
     use super::*;
+    #[test]
+    fn copies_of_a_mesh_bind_one_material_bank() {
+        let bank = |at: usize, value: u8| {
+            let mut b = vec![7u8; BANK_BYTES];
+            b[at] = value;
+            material_pages_of(&b).concat()
+        };
+        let pages = [bank(0, 1), bank(12, 2), bank(18 * 1536, 3), bank(20 * 1536 + 1535, 4), bank(18 * 1536, 3), bank(19 * 1536, 5)];
+        let mut first = std::collections::HashMap::new();
+        let taken: Vec<usize> = pages.iter().enumerate().map(|(i, p)| material_first(&mut first, p, i)).collect();
+        assert_eq!(taken, [0, 0, 2, 3, 2, 0]);
+    }
     fn facts(meshes: &[usize]) -> StandardSourceFacts {
         let k = || Key::Texture("t".into());
         let models = meshes
             .iter()
-            .map(|&mesh| ModelFacts { mesh, index_count: 3, vertices: k(), indices: k(), bank: k(), group: 0, images: vec![], root0: vec![], root16: vec![], mirrored: false })
+            .map(|&mesh| ModelFacts { mesh, index_count: 3, vertices: k(), indices: k(), bank: k(), material_pages: Vec::new().into(), group: 0, images: vec![], root0: vec![], root16: vec![], mirrored: false })
             .collect();
         StandardSourceFacts { models, group_sources: vec![], refused: vec![], distinct_geometry: 0, distinct_textures: 0, logical_bytes: 0, base_flags: BTreeMap::new(), source_ao_weights: BTreeMap::new(), check_ms: 0.0, alpha_threshold_first: None, grunge_first: None }
     }

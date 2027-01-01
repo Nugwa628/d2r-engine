@@ -156,6 +156,11 @@ impl super::Others {
         Some((&self.tint.ethereal, self.avatar?))
     }
 
+    pub fn ethereal_seen(&self, held: Option<&crate::weaponcast::Held>) -> bool {
+        self.staged_items.iter().any(|unit| crate::equip::ethereal::split_ethereal(unit).1.is_some())
+            || held.is_some_and(|h| h.ethereal_draws().next().is_some())
+    }
+
     /// the fade rows of the staged ethereal weapon and shield copies (`#e<alpha>`) and the original resolve into
     /// `hdr` (after the player's hair weighted pass; the scene's equip HOOK). Returns the draws.
     #[cfg(feature = "map-particles")]

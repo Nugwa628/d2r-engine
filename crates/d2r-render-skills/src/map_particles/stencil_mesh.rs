@@ -1356,7 +1356,7 @@ impl HoleTargets {
             layout: &cap_bgl,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
-                resource: wgpu::BindingResource::TextureView(depth_view),
+                resource: wgpu::BindingResource::TextureView(&crate::scene_marks::depth_read_view(depth_view)),
             }],
         });
         let restore_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1810,7 +1810,7 @@ impl StencilMeshGpu {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
                 }),
-                stencil_ops: None,
+                stencil_ops: crate::scene_marks::stencil_keep(depth_view),
             }),
             ..Default::default()
         });

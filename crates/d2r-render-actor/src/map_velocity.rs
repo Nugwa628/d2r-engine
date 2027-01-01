@@ -237,7 +237,7 @@ impl ActorVelocity {
                 },
                 primitive: sh::caster_primitive(cull),
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: crate::map_terrain::scene_depth_format(), // the scene depth it tests against (depth24)
+                    format: crate::scene_marks::scene_depth_format(device),
                     depth_write_enabled: Some(false),
                     depth_compare: Some(compare),
                     stencil: Default::default(),

@@ -974,7 +974,7 @@ impl SoftDepth {
             multiview_mask: None,
             cache: None,
         });
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("887 current D32 -> absoluteR32"), layout: &layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(depth) }, wgpu::BindGroupEntry { binding: 1, resource: pbuf.as_entire_binding() }] });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("887 current D32 -> absoluteR32"), layout: &layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&crate::scene_marks::depth_read_view(depth)) }, wgpu::BindGroupEntry { binding: 1, resource: pbuf.as_entire_binding() }] });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("887 original soft-depth s3 POINT/CLAMP (native sourceSoft)"), ..Default::default() });
         Ok(Self { _texture: texture, view, pipeline, group, _projection: pbuf, sampler, p33_p43: [a.to_bits(), b.to_bits()], far })
     }
@@ -1095,18 +1095,35 @@ fn dyn_of(r: &BindingManifestEntry, stage: usize, lit: bool) -> Result<Option<Dy
         K::ConstantBuffer { bound_bytes } => {
             let o = cb_offset(stage, r.register)?;
             need(o + *bound_bytes as u64 <= BANK as u64, "CB page inside the bank")?;
+            note_page(o, *bound_bytes as u64);
             Some(Dyn::Bank(o))
         }
         K::RawBuffer { .. } => Some(Dyn::Stream),
         _ => None,
     })
 }
-/// The dynamic offsets of draw `i` of the ring, in binding order.
-/// Writes into one reused Vec (no allocation per draw in `encode`).
-fn offsets<'v>(dynamic: &[Dyn], i: usize, out: &'v mut Vec<u32>) -> &'v [u32] {
+const PAGES: [usize; 6] = [0, 512, 1024, 1280, 1536, 2560];
+fn page(k: usize) -> std::ops::Range<usize> {
+    PAGES[k]..PAGES.get(k + 1).copied().unwrap_or(BANK)
+}
+type Places = [u32; PAGES.len()];
+fn at(places: &Places, o: u64) -> u32 {
+    places[PAGES.iter().position(|p| *p as u64 == o).expect("a page of cb_offset")]
+}
+// Falls back to whole-bank storage if any shader binds across page boundaries.
+static WHOLE_BANKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn inside_page(o: u64, bound: u64) -> bool {
+    (0..PAGES.len()).any(|k| page(k).start as u64 == o && o + bound <= page(k).end as u64)
+}
+fn note_page(o: u64, bound: u64) {
+    if !inside_page(o, bound) {
+        WHOLE_BANKS.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+fn offsets<'v>(dynamic: &[Dyn], places: &[Places], i: usize, out: &'v mut Vec<u32>) -> &'v [u32] {
     out.clear();
     out.extend(dynamic.iter().map(|d| match d {
-        Dyn::Bank(o) => (i * BANK) as u32 + *o as u32,
+        Dyn::Bank(o) => at(&places[i], *o),
         Dyn::Stream => (i * STREAM) as u32,
     }));
     out
@@ -1190,6 +1207,8 @@ struct Ring {
 #[derive(Default)]
 struct RingCpu {
     bank: Vec<u8>,
+    places: Vec<Places>,
+    recent: [[Option<u32>; 8]; PAGES.len()],
     stream: Vec<u8>,
     vb: Vec<u8>,
     draws: usize,
@@ -1197,31 +1216,51 @@ struct RingCpu {
 }
 impl RingCpu {
     fn begin(&mut self) {
+        self.bank.clear();
+        self.places.clear();
+        self.recent = Default::default();
         self.vb.clear();
         self.draws = 0;
         self.stream_draws = 0;
     }
     #[inline]
     fn bank_bytes(&self) -> &[u8] {
-        &self.bank[..self.draws * BANK]
+        &self.bank
     }
     #[inline]
     fn stream_bytes(&self) -> &[u8] {
         &self.stream[..self.stream_draws * STREAM]
     }
+    fn push_bank(&mut self, bank: &[u8], whole: bool) {
+        let at = self.bank.len() as u32;
+        if whole {
+            self.bank.extend_from_slice(bank);
+            self.places.push(PAGES.map(|p| at + p as u32));
+            return;
+        }
+        let places = std::array::from_fn(|k| {
+            let slice = &bank[page(k)];
+            let recent = &mut self.recent[k];
+            if let Some(same) = recent.iter().flatten().find(|o| self.bank[**o as usize..][..slice.len()] == *slice) {
+                return *same;
+            }
+            let at = self.bank.len() as u32;
+            self.bank.extend_from_slice(slice);
+            recent.rotate_right(1);
+            recent[0] = Some(at);
+            at
+        });
+        self.places.push(places);
+    }
     fn push(&mut self, bank: &[u8], stream: &[u8], vertex: Option<&[u8]>) -> (usize, Option<(u64, u64)>) {
         debug_assert!(bank.len() == BANK && stream.len() == STREAM);
         debug_assert_eq!(self.draws, self.stream_draws);
         let idx = self.draws;
-        let b_end = (idx + 1) * BANK;
+        self.push_bank(bank, WHOLE_BANKS.load(std::sync::atomic::Ordering::Acquire));
         let s_end = (idx + 1) * STREAM;
-        if self.bank.len() < b_end {
-            self.bank.resize(b_end, 0);
-        }
         if self.stream.len() < s_end {
             self.stream.resize(s_end, 0);
         }
-        self.bank[idx * BANK..b_end].copy_from_slice(bank);
         self.stream[idx * STREAM..s_end].copy_from_slice(stream);
         let vb = vertex.map(|v| {
             let at = self.vb.len() as u64;
@@ -1236,38 +1275,11 @@ impl RingCpu {
     fn push_batch(&mut self, bank: &[u8], vertex: &[u8]) -> (usize, Option<(u64, u64)>) {
         debug_assert!(bank.len() == BANK);
         let idx = self.draws;
-        let b_end = (idx + 1) * BANK;
-        if self.bank.len() < b_end {
-            self.bank.resize(b_end, 0);
-        }
-        self.bank[idx * BANK..b_end].copy_from_slice(bank);
+        self.push_bank(bank, WHOLE_BANKS.load(std::sync::atomic::Ordering::Acquire));
         let at = self.vb.len() as u64;
         self.vb.extend_from_slice(vertex);
         self.draws = idx + 1;
         (idx, Some((at, vertex.len() as u64)))
-    }
-    #[inline]
-    fn reserve_slot(&mut self, vertex: Option<&[u8]>) -> (usize, Option<(u64, u64)>) {
-        debug_assert_eq!(self.draws, self.stream_draws);
-        let idx = self.draws;
-        let vb = vertex.map(|v| {
-            let at = self.vb.len() as u64;
-            self.vb.extend_from_slice(v);
-            (at, v.len() as u64)
-        });
-        self.draws = idx + 1;
-        self.stream_draws = idx + 1;
-        (idx, vb)
-    }
-    fn ensure_draw_len(&mut self) {
-        let b_need = self.draws * BANK;
-        if self.bank.len() < b_need {
-            self.bank.resize(b_need, 0);
-        }
-        let s_need = self.stream_draws * STREAM;
-        if self.stream.len() < s_need {
-            self.stream.resize(s_need, 0);
-        }
     }
 }
 /// One draw of this frame.
@@ -1281,6 +1293,7 @@ struct Item {
     vb: Option<(u64, u64)>,
     /// batch: index into `placed` (a batch of N quads of one renderer).
     batch: Option<usize>,
+    level: u8,
 }
 /// Ribbon segments are never folded into billboard batches. The model page,
 /// instance, pipeline, resource group and transparency level must all agree.
@@ -1406,6 +1419,7 @@ impl MapParticlesGpu {
                 ring: usize::MAX,
                 vb: None,
                 batch: None,
+                level,
             });
         }
         true
@@ -1500,6 +1514,7 @@ mod ribbon_queue_tests {
             behind_caster: false,
             record_id: 0,
             group_id: 0,
+            level: 0,
             ring: usize::MAX,
             vb: None,
             batch: None,
@@ -1698,7 +1713,7 @@ fn pair_gpu(device: &wgpu::Device, p: &ShaderPair, compare: wgpu::CompareFunctio
     let vs_entry = pair.vertex.entry_point().map_err(bad)?;
     let ps_entry = pair.fragment.entry_point().map_err(bad)?;
     let keep_key = pair_keep::particle_pairs_keep_on()
-        .then(|| pair_keep::ParticlePairPipelineKey::from_pair(p, vs_entry, ps_entry, compare));
+        .then(|| pair_keep::ParticlePairPipelineKey::from_pair(device, p, vs_entry, ps_entry, compare));
     if let Some(key) = &keep_key
         && let Some(cached) = pair_keep::gpu_pair_get(device, key)
     {
@@ -1749,7 +1764,7 @@ fn pair_gpu(device: &wgpu::Device, p: &ShaderPair, compare: wgpu::CompareFunctio
             layout: Some(&layout),
             vertex: wgpu::VertexState { module: &vs, entry_point: Some(vs_entry), compilation_options: Default::default(), buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 76, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs })] },
             primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState { format: crate::map_terrain::scene_depth_format(), depth_write_enabled: Some(opaque_depth_write(p.pass)), depth_compare: Some(compare), stencil: Default::default(), bias: Default::default() }),
+            depth_stencil: Some(wgpu::DepthStencilState { format: crate::scene_marks::scene_depth_format(device), depth_write_enabled: Some(opaque_depth_write(p.pass)), depth_compare: Some(compare), stencil: Default::default(), bias: Default::default() }),
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState { module: &ps, entry_point: Some(ps_entry), compilation_options: Default::default(), targets: &particle_color_targets(p.pass) }),
             multiview_mask: None,
@@ -3328,7 +3343,8 @@ impl MapParticlesGpu {
         // Decided before the export (was after it; a pure predicate), so the export knows the level.
         let behind_caster = behind_caster(crate::classfx::paladin_aura::caster_depth_aura(), streamer, &inst.key, d.instance, d.record);
         let pass = self.pairs[self.records.get_by_id(record_id).pair].as_ref().expect("a drawn record's pair is built with it").pass;
-        let extent = self.extent(&inst.key, d.record, behind_caster, pass);
+        let level = self.transp.as_ref().map_or(0, |t| t.level(&inst.key, d.record, behind_caster, pass));
+        let extent = transp::extent(self.extent, level);
         let t0 = std::time::Instant::now();
         let camera = match camera {
             Some((id, current)) if *id == d.instance => current,
@@ -3388,7 +3404,7 @@ impl MapParticlesGpu {
                 }
             }
             if lit {
-                let corners = if let Some(corners) = record_normal_bend(rec, fr, &inst.world, view)? {
+                let corners = if let Some(corners) = record_normal_bend_with_inverse(rec, fr, || camera.inverse())? {
                     Some(corners)
                 } else if let Some(corners) = super::plane_lit::corners(rec, fr)? {
                     super::plane_lit::diag(&inst.key, d.record, "bend", || format!("plane5 corners {:?}", corners[0]));
@@ -3446,7 +3462,7 @@ impl MapParticlesGpu {
         st.atlas_vb_writes += vb.is_some() as usize;
         st.write_ms += t0.elapsed().as_secs_f64() * 1e3;
         st.bank_bytes_written += BANK + STREAM;
-        self.frame_items.push(Item { instance: d.instance, pass, behind_caster, record_id, group_id, ring, vb, batch: None });
+        self.frame_items.push(Item { instance: d.instance, pass, behind_caster, record_id, group_id, ring, vb, batch: None, level });
         Ok(())
     }
     #[allow(clippy::too_many_arguments)]
@@ -3465,7 +3481,7 @@ impl MapParticlesGpu {
         }
         self.open.insert(key, self.batches.len());
         self.batches.push(Pending { item: self.frame_items.len(), record_id, mv, lit, cross_instance, members: vec![member] });
-        self.frame_items.push(Item { instance, pass, behind_caster, record_id, group_id, ring: usize::MAX, vb: None, batch: None });
+        self.frame_items.push(Item { instance, pass, behind_caster, record_id, group_id, ring: usize::MAX, vb: None, batch: None, level });
     }
     /// Places one built batch: its bank page and vertices in the frame ring, its SoA stream and indices in the batch rings.
     pub(super) fn place_batch(&mut self, item: usize, members: usize, built: &super::batch::BatchScratch, st: &mut ParticleGpuStats) {
@@ -3595,9 +3611,9 @@ impl MapParticlesGpu {
             let i = it.batch.unwrap();
             let p = &self.placed[i];
             let bucket = super::batch::stream_bind_bytes(p.stream.1);
-            groups.push((i, (it.group_id, bucket), self.make_groups(device, it.record_id, Some((buffer, bucket)))?));
+            groups.push((i, (it.group_id, bucket), self.make_group(device, it.record_id, 0, Some((buffer, bucket)))?));
         }
-        for (i, key, [g0, _]) in groups {
+        for (i, key, g0) in groups {
             self.placed[i].group = Some(g0);
             self.placed[i].group_key = Some(key);
         }
@@ -3615,62 +3631,55 @@ impl MapParticlesGpu {
             self.groups.bind_record(record_id, gid);
             return Ok(gid);
         }
-        let groups = self.make_groups(device, record_id, None)?;
+        let groups = [self.make_group(device, record_id, 0, None)?, self.make_group(device, record_id, 1, None)?];
         let gid = self.groups.insert(key, groups);
         self.groups.bind_record(record_id, gid);
         self.groups_created += 1;
         Ok(gid)
     }
-    /// The two bind groups of a record over the frame ring; batch: `stream` = (buffer, bytes) binds a batch's
-    /// structure-of-arrays stream (its exact length) instead of the 512-byte ring stream.
-    fn make_groups(&self, device: &wgpu::Device, record_id: usize, stream: Option<(&wgpu::Buffer, u64)>) -> Result<[wgpu::BindGroup; 2]> {
+    fn make_group(&self, device: &wgpu::Device, record_id: usize, stage: usize, stream: Option<(&wgpu::Buffer, u64)>) -> Result<wgpu::BindGroup> {
         let rg = self.records.get_by_id(record_id);
         let gpu = &self.pairs[rg.pair].as_ref().expect("a drawn record's pair is built with it");
         let ring = self.ring.as_ref().ok_or_else(|| bad("frame ring before the first update"))?;
-        let mut groups = Vec::new();
-        for (stage, rows) in gpu.bindings.iter().enumerate() {
-            let mut entries = Vec::new();
-            for r in rows {
-                let lit = self.lit.as_ref().filter(|_| gpu.lit && stage == 1);
-                let resource = match &r.resource {
-                    K::ConstantBuffer { bound_bytes } if lit.is_some() && lit_env_offset(r.register).is_some() => {
-                        wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &lit.unwrap().env, offset: lit_env_offset(r.register).unwrap(), size: NonZeroU64::new(*bound_bytes as u64) })
-                    }
-                    K::StructuredBuffer { .. } | K::TypedBuffer { .. } if lit.is_some() => lit.unwrap().lights[match r.register {
-                        4 => 0,
-                        5 => 1,
-                        8 => 2,
-                        _ => return Err(bad("lit light-grid register")),
-                    }]
-                    .as_entire_binding(),
-                    K::Texture { .. } if lit.is_some() && (r.register == 34 || r.register == 37) => {
-                        let images = lit.unwrap().images.as_ref().ok_or_else(|| bad("lit t34/t37 images not supplied (set_lit_images)"))?;
-                        wgpu::BindingResource::TextureView(&images[(r.register == 37) as usize].1)
-                    }
-                    // Light volumes: read only when CB10[85].w / CB10[86].w are set; the native streamed bank holds 0 in both.
-                    K::Texture { .. } if lit.is_some() && (45..=48).contains(&r.register) => wgpu::BindingResource::TextureView(&lit.unwrap().zero3d),
-                    K::Sampler { .. } if lit.is_some() && r.register == 4 => wgpu::BindingResource::Sampler(&lit.unwrap().volume_sampler),
-                    // The draw's bank page = ring place + cb_offset, both in the dynamic offset.
-                    K::ConstantBuffer { bound_bytes } => wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &ring.bank, offset: 0, size: NonZeroU64::new(*bound_bytes as u64) }),
-                    K::RawBuffer { view } => {
-                        need(view.source_first_element == 0 && view.source_num_elements == 128 && view.source_stride_bytes == 4 && view.source_resource_bytes == 512, "unchanged accurate raw uint word view")?;
-                        let (buffer, bytes) = stream.unwrap_or((&ring.stream, STREAM as u64));
-                        wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer, offset: 0, size: NonZeroU64::new(bytes) })
-                    }
-                    K::Texture { .. } if stage == 1 && r.register == 38 => wgpu::BindingResource::TextureView(&self.soft.as_ref().ok_or_else(|| bad("soft depth t38 absent"))?.view),
-                    K::Texture { .. } => wgpu::BindingResource::TextureView(&rg.textures.get(&r.binding).ok_or_else(|| bad("missing original texture binding"))?.view),
-                    K::Sampler { .. } if r.register == 3 && stage == 1 => wgpu::BindingResource::Sampler(&self.soft.as_ref().ok_or_else(|| bad("soft sampler absent"))?.sampler),
-                    K::Sampler { .. } => wgpu::BindingResource::Sampler(rg.samplers.get(&r.binding).ok_or_else(|| bad("missing original sampler binding"))?),
-                    _ => return Err(bad("unsupported original particle binding")),
-                };
-                entries.push(wgpu::BindGroupEntry { binding: r.binding, resource });
-            }
-            if stage == 0 && gpu.transport {
-                entries.push(wgpu::BindGroupEntry { binding: 127, resource: self.zero.as_entire_binding() });
-            }
-            groups.push(device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("887 shared draw group (perf)"), layout: &gpu.layouts[stage], entries: &entries }));
+        let rows = &gpu.bindings[stage];
+        let mut entries = Vec::with_capacity(rows.len() + 1);
+        for r in rows {
+            let lit = self.lit.as_ref().filter(|_| gpu.lit && stage == 1);
+            let resource = match &r.resource {
+                K::ConstantBuffer { bound_bytes } if lit.is_some() && lit_env_offset(r.register).is_some() => {
+                    wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &lit.unwrap().env, offset: lit_env_offset(r.register).unwrap(), size: NonZeroU64::new(*bound_bytes as u64) })
+                }
+                K::StructuredBuffer { .. } | K::TypedBuffer { .. } if lit.is_some() => lit.unwrap().lights[match r.register {
+                    4 => 0,
+                    5 => 1,
+                    8 => 2,
+                    _ => return Err(bad("lit light-grid register")),
+                }]
+                .as_entire_binding(),
+                K::Texture { .. } if lit.is_some() && (r.register == 34 || r.register == 37) => {
+                    let images = lit.unwrap().images.as_ref().ok_or_else(|| bad("lit t34/t37 images not supplied (set_lit_images)"))?;
+                    wgpu::BindingResource::TextureView(&images[(r.register == 37) as usize].1)
+                }
+                K::Texture { .. } if lit.is_some() && (45..=48).contains(&r.register) => wgpu::BindingResource::TextureView(&lit.unwrap().zero3d),
+                K::Sampler { .. } if lit.is_some() && r.register == 4 => wgpu::BindingResource::Sampler(&lit.unwrap().volume_sampler),
+                K::ConstantBuffer { bound_bytes } => wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &ring.bank, offset: 0, size: NonZeroU64::new(*bound_bytes as u64) }),
+                K::RawBuffer { view } => {
+                    need(view.source_first_element == 0 && view.source_num_elements == 128 && view.source_stride_bytes == 4 && view.source_resource_bytes == 512, "unchanged accurate raw uint word view")?;
+                    let (buffer, bytes) = stream.unwrap_or((&ring.stream, STREAM as u64));
+                    wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer, offset: 0, size: NonZeroU64::new(bytes) })
+                }
+                K::Texture { .. } if stage == 1 && r.register == 38 => wgpu::BindingResource::TextureView(&self.soft.as_ref().ok_or_else(|| bad("soft depth t38 absent"))?.view),
+                K::Texture { .. } => wgpu::BindingResource::TextureView(&rg.textures.get(&r.binding).ok_or_else(|| bad("missing original texture binding"))?.view),
+                K::Sampler { .. } if r.register == 3 && stage == 1 => wgpu::BindingResource::Sampler(&self.soft.as_ref().ok_or_else(|| bad("soft sampler absent"))?.sampler),
+                K::Sampler { .. } => wgpu::BindingResource::Sampler(rg.samplers.get(&r.binding).ok_or_else(|| bad("missing original sampler binding"))?),
+                _ => return Err(bad("unsupported original particle binding")),
+            };
+            entries.push(wgpu::BindGroupEntry { binding: r.binding, resource });
         }
-        groups.try_into().map_err(|_| bad("two draw groups"))
+        if stage == 0 && gpu.transport {
+            entries.push(wgpu::BindGroupEntry { binding: 127, resource: self.zero.as_entire_binding() });
+        }
+        Ok(device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("particle shared draw group"), layout: &gpu.layouts[stage], entries: &entries }))
     }
     /// A ring for `need` draws; a growth retires the old buffers (dropped by the host after
     /// the frame) and the groups that bound them.
@@ -3754,7 +3763,7 @@ impl MapParticlesGpu {
         self.poll_first_use();
         self.class_frame(streamer, draws);
         if let Some(t) = self.transp.as_mut() {
-            t.prime(&streamer.catalogue, draws.iter().filter_map(|d| streamer.instances.get(&d.instance)).map(|i| &i.key));
+            t.follow(&streamer.catalogue);
         }
         // Parallel prepare + in-order commit, same bytes (D2R_PARTICLE_CPU=0 = the former loop).
         let st = if self.split() {
@@ -3922,7 +3931,7 @@ impl MapParticlesGpu {
         if guest.extent != self.extent {
             return Err(bad(format!("joint: preview extents differ ({:?} and {:?})", self.extent, guest.extent)));
         }
-        if [self, guest].iter().any(|g| g.transp.as_ref().and_then(|t| t.frame(&g.frame_items, &g.records)).is_some()) {
+        if [self, guest].iter().any(|g| g.transp.as_ref().and_then(|t| t.frame(&g.frame_items)).is_some()) {
             return Err(bad("joint: a preview instance has reduced Transparency Quality levels this frame"));
         }
         let t0 = std::time::Instant::now();
@@ -3995,14 +4004,15 @@ impl MapParticlesGpu {
         stages: Stages, // prep joint: the parts this call encodes (ALL = the former sequence)
     ) -> Result<()> {
         let t0 = std::time::Instant::now();
-        if self.frame_items.is_empty() && extra_weighted.is_none() && self.liquid.is_empty() {
+        let mut waiting = crate::weighted_frame::waits(encoder, &self.sum_view, &self.reveal_view, hdr);
+        if self.frame_items.is_empty() && extra_weighted.is_none() && self.liquid.is_empty() && !waiting {
             return Ok(());
         }
         let begin = |first: bool| timestamps.filter(|_| first).map(|(q, base)| wgpu::RenderPassTimestampWrites { query_set: q, beginning_of_pass_write_index: Some(base), end_of_pass_write_index: None });
         let mut first = true;
         // Below Ultra, the reduced levels first (depth mips, quarter and half draws); the passes below
         // then draw level 0 only. None: every item is level 0 (the former path).
-        let low = self.transp.as_ref().and_then(|t| t.frame(&self.frame_items, &self.records));
+        let low = self.transp.as_ref().and_then(|t| t.frame(&self.frame_items));
         // With the opaque pass writing depth, the soft depth follows it (see [`soft_after_opaque_on`]);
         // the reduced Transparency Quality levels draw before the opaque pass, so they keep the former order.
         let mut soft_pending = should_encode_soft_depth(stages.soft, self.soft.is_some(), self.has_active_soft_particles());
@@ -4026,8 +4036,6 @@ impl MapParticlesGpu {
             _ => None,
         };
         if separate_add {
-            // Native D2R pass order: Opaque -> Weighted (sum/reveal) -> Additive (0-cleared target)
-            // -> optional reduced-level upsample -> single transparent resolve (`HDR * reveal + sum + t13`).
             let filter_items = |kind: ParticlePass| -> Vec<&Item> {
                 self.frame_items.iter().filter(|x| x.pass == kind && (low.is_none() || self.level(x) == 0)).collect()
             };
@@ -4037,14 +4045,21 @@ impl MapParticlesGpu {
             let has_opaque = !opaque_items.is_empty();
             let has_weighted = !weighted_items.is_empty() || extra_weighted.is_some() || low.is_some() || !self.liquid.is_empty();
             let has_additive = !additive_items.is_empty();
-            let will_resolve = has_weighted || has_additive;
             if has_opaque {
+                if waiting {
+                    let (t, v) = crate::hdr_pair::current().ok_or_else(|| bad("the scene colour pair of the waiting weighted passes"))?;
+                    self.resolve.encode(encoder, &t, &v)?;
+                    crate::weighted_frame::resolved(encoder, &self.sum_view, &self.reveal_view, hdr);
+                    waiting = false;
+                }
                 let out = crate::hdr_pair::follow(hdr_view);
                 let mut colors = vec![Some(wgpu::RenderPassColorAttachment { view: &out, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })];
+                let will_resolve = has_weighted || has_additive;
                 let ts = ts_pair(first, !soft_pending && !will_resolve);
                 first = false;
                 self.encode_pass_items(encoder, &mut colors, depth_view, caster, &mut caster_depth, &opaque_items, ParticlePass::Opaque, None, ts, st)?;
             }
+            let will_resolve = has_weighted || has_additive || waiting;
             if soft_pending {
                 let ts = ts_pair(first, !will_resolve);
                 self.encode_soft_depth(encoder, ts);
@@ -4052,9 +4067,14 @@ impl MapParticlesGpu {
                 soft_pending = false;
             }
             if has_weighted {
+                let [sum_load, reveal_load] = if waiting {
+                    [wgpu::LoadOp::Load; 2]
+                } else {
+                    [wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), wgpu::LoadOp::Clear(wgpu::Color::WHITE)]
+                };
                 let mut colors = vec![
-                    Some(wgpu::RenderPassColorAttachment { view: &self.sum_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } }),
-                    Some(wgpu::RenderPassColorAttachment { view: &self.reveal_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store } }),
+                    Some(wgpu::RenderPassColorAttachment { view: &self.sum_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: sum_load, store: wgpu::StoreOp::Store } }),
+                    Some(wgpu::RenderPassColorAttachment { view: &self.reveal_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: reveal_load, store: wgpu::StoreOp::Store } }),
                 ];
                 let ts = ts_pair(first, false);
                 first = false;
@@ -4073,7 +4093,10 @@ impl MapParticlesGpu {
                 let out = crate::hdr_pair::follow(hdr_view);
                 let hdr_now = crate::hdr_pair::current().filter(|_| crate::hdr_pair::index_of(hdr).is_some()).map(|(t, _)| t).unwrap_or_else(|| hdr.clone());
                 let ts = ts_pair(first, true);
-                self.resolve.encode_with_options(encoder, &hdr_now, &out, has_weighted, has_additive || low.is_some(), ts)?;
+                self.resolve.encode_with_options(encoder, &hdr_now, &out, has_weighted || waiting, has_additive || low.is_some(), ts)?;
+                if has_weighted || waiting {
+                    crate::weighted_frame::resolved(encoder, &self.sum_view, &self.reveal_view, hdr);
+                }
             }
         } else {
             for &kind in stages.kinds {
@@ -4083,15 +4106,26 @@ impl MapParticlesGpu {
                     soft_pending = false;
                 }
                 let items: Vec<_> = self.frame_items.iter().filter(|x| x.pass == kind && (low.is_none() || self.level(x) == 0)).collect();
-                if items.is_empty() && (kind == ParticlePass::Opaque || (kind == ParticlePass::Weighted && extra_weighted.is_none() && low.is_none() && self.liquid.is_empty())) {
+                if items.is_empty() && (kind == ParticlePass::Opaque || (kind == ParticlePass::Weighted && extra_weighted.is_none() && low.is_none() && self.liquid.is_empty() && !waiting)) {
                     continue;
                 }
-                let out = crate::hdr_pair::follow(hdr_view); // The HDR pair target current after the weighted resolve
+                if waiting && kind != ParticlePass::Weighted {
+                    let (t, v) = crate::hdr_pair::current().ok_or_else(|| bad("the scene colour pair of the waiting weighted passes"))?;
+                    self.resolve.encode(encoder, &t, &v)?;
+                    crate::weighted_frame::resolved(encoder, &self.sum_view, &self.reveal_view, hdr);
+                    waiting = false;
+                }
+                let out = crate::hdr_pair::follow(hdr_view);
                 let hdr_now = crate::hdr_pair::current().filter(|_| crate::hdr_pair::index_of(hdr).is_some()).map(|(t, _)| t).unwrap_or_else(|| hdr.clone());
                 let mut colors = if kind == ParticlePass::Weighted {
+                    let [sum, reveal] = if waiting {
+                        [wgpu::LoadOp::Load; 2]
+                    } else {
+                        [wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), wgpu::LoadOp::Clear(wgpu::Color::WHITE)]
+                    };
                     vec![
-                        Some(wgpu::RenderPassColorAttachment { view: &self.sum_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } }),
-                        Some(wgpu::RenderPassColorAttachment { view: &self.reveal_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store } }),
+                        Some(wgpu::RenderPassColorAttachment { view: &self.sum_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: sum, store: wgpu::StoreOp::Store } }),
+                        Some(wgpu::RenderPassColorAttachment { view: &self.reveal_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: reveal, store: wgpu::StoreOp::Store } }),
                     ]
                 } else {
                     vec![Some(wgpu::RenderPassColorAttachment { view: &out, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })]
@@ -4105,6 +4139,8 @@ impl MapParticlesGpu {
                         self.encode_upsample(t, encoder, false);
                     }
                     self.resolve.encode_with_options(encoder, &hdr_now, &out, true, low.is_some(), None)?;
+                    crate::weighted_frame::resolved(encoder, &self.sum_view, &self.reveal_view, hdr);
+                    waiting = false;
                 }
             }
         }
@@ -4210,7 +4246,7 @@ impl MapParticlesGpu {
                 let (o, n) = it.vb.ok_or_else(|| bad("batch vertices"))?;
                 offs.clear();
                 offs.extend(gpu.dynamic[0].iter().map(|d| match d {
-                    Dyn::Bank(c) => (it.ring * BANK) as u32 + *c as u32,
+                    Dyn::Bank(c) => at(&self.cpu.places[it.ring], *c),
                     Dyn::Stream => p.stream.0 as u32,
                 }));
                 let bg0_key = match p.group_key {
@@ -4220,7 +4256,7 @@ impl MapParticlesGpu {
                 if state.need_bind_group(0, bg0_key, &offs) {
                     pass.set_bind_group(0, g0, &offs);
                 }
-                let offs1 = offsets(&gpu.dynamic[1], it.ring, &mut offs);
+                let offs1 = offsets(&gpu.dynamic[1], &self.cpu.places, it.ring, &mut offs);
                 if state.need_bind_group(1, BgKey::Shared(it.group_id), offs1) {
                     pass.set_bind_group(1, &groups[1], offs1);
                 }
@@ -4238,11 +4274,11 @@ impl MapParticlesGpu {
                 }
                 continue;
             }
-            let offs0 = offsets(&gpu.dynamic[0], it.ring, &mut offs);
+            let offs0 = offsets(&gpu.dynamic[0], &self.cpu.places, it.ring, &mut offs);
             if state.need_bind_group(0, BgKey::Shared(it.group_id), offs0) {
                 pass.set_bind_group(0, &groups[0], offs0);
             }
-            let offs1 = offsets(&gpu.dynamic[1], it.ring, &mut offs);
+            let offs1 = offsets(&gpu.dynamic[1], &self.cpu.places, it.ring, &mut offs);
             if state.need_bind_group(1, BgKey::Shared(it.group_id), offs1) {
                 pass.set_bind_group(1, &groups[1], offs1);
             }
@@ -4398,6 +4434,7 @@ fn behind_caster(aura: u32, streamer: &ParticleStreamer, program: &str, instance
 /// The split particle update (PF5 particle CPU).
 mod pcpu;
 /// transp (OP3): Transparency Quality reduced-resolution transparent passes.
+mod levels;
 mod transp;
 /// The shared images per record.
 pub mod census;
@@ -4489,16 +4526,17 @@ mod tests {
                     }
                 }
             }
-            assert_eq!((cpu.draws, cpu.bank_bytes().len(), cpu.stream_bytes().len()), (draws, draws * BANK, draws * STREAM));
-            assert_eq!((cpu.bank.len(), cpu.stream.len()), (most * BANK, most * STREAM), "scratch storage stops growing at peak demand");
+            assert_eq!((cpu.draws, cpu.bank_bytes().len(), cpu.stream_bytes().len()), (draws, BANK, draws * STREAM), "equal banks are stored once");
         }
         assert_eq!(cpu.draws, 15, "after the last cast only the map draws are placed");
         assert_eq!(cap, most.next_power_of_two().max(64), "capacity = the busiest frame, not the casts made (75 x 26 instance records)");
         assert!(cap * (BANK + STREAM) < 2 << 20, "ring bytes {} for {most} draws at most", cap * (BANK + STREAM));
         assert_eq!(ring_cap(cap, 3), cap, "never shrinks below the high-water mark");
         let mut offs = Vec::new();
-        assert_eq!(offsets(&[Dyn::Bank(0), Dyn::Bank(1024), Dyn::Stream], 3, &mut offs), [3 * 3072, 3 * 3072 + 1024, 3 * 512]);
-        assert!(offsets(&[Dyn::Bank(2560), Dyn::Stream], 5, &mut offs).iter().all(|o| o % 256 == 0), "dynamic offsets keep the 256 alignment");
+        cpu.begin();
+        (0..6u8).for_each(|b| cpu.push_bank(&[b; BANK], b < 4));
+        assert_eq!(offsets(&[Dyn::Bank(0), Dyn::Bank(1024), Dyn::Stream], &cpu.places, 3, &mut offs), [3 * 3072, 3 * 3072 + 1024, 3 * 512]);
+        assert!(offsets(&[Dyn::Bank(2560), Dyn::Stream], &cpu.places, 5, &mut offs).iter().all(|o| o % 256 == 0), "dynamic offsets keep the 256 alignment");
         assert_eq!(offs.len(), 2, "the reused Vec holds only the last draw's offsets");
     }
     use super::*;
@@ -5580,8 +5618,40 @@ mod tests {
         assert!(vb0.is_none());
         assert_eq!(vb1, Some((0, verts.len() as u64)));
         assert_eq!(vb2, Some((verts.len() as u64, verts.len() as u64)));
-        assert_eq!(cpu.bank_bytes().len(), 3 * BANK);
+        assert_eq!(cpu.bank_bytes().len(), BANK, "equal banks deduplicate to one copy");
         assert_eq!(cpu.stream_bytes().len(), STREAM, "batched slots must not inflate stream uploads");
+    }
+
+    #[test]
+    fn draws_share_equal_pages_and_read_their_own_bytes() {
+        for (stage, r) in [(0, 3), (0, 4), (0, 10), (1, 3), (1, 4), (1, 10)] {
+            assert!(PAGES.contains(&(cb_offset(stage, r).unwrap() as usize)));
+        }
+        assert!((0..PAGES.len()).all(|k| page(k).len() % 256 == 0));
+        assert!(inside_page(1024, 256) && !inside_page(1024, 272) && inside_page(2560, 512));
+        let mut x = 5u64;
+        let mut cpu = RingCpu::default();
+        for frame in 0..50 {
+            cpu.begin();
+            let mut banks = Vec::new();
+            for _ in 0..frame * 4 {
+                let mut bank = [0u8; BANK];
+                for k in 0..PAGES.len() {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    bank[page(k).end - 1] = ((x >> 40) % [1, 2, 5, 12, 200, 3][k]) as u8;
+                }
+                cpu.push_bank(&bank, false);
+                banks.push(bank);
+            }
+            assert!(cpu.places.len() == banks.len() && cpu.bank.len() <= banks.len() * BANK);
+            for (bank, places) in banks.iter().zip(&cpu.places) {
+                for k in 0..PAGES.len() {
+                    let pos = at(places, PAGES[k] as u64) as usize;
+                    assert!(pos % 256 == 0 && cpu.bank[pos..pos + page(k).len()] == bank[page(k)], "frame {frame}, page {k}");
+                }
+            }
+            assert!(frame < 10 || cpu.bank.len() < banks.len() * BANK * 2 / 3);
+        }
     }
 
     #[test]
@@ -5595,6 +5665,7 @@ mod tests {
             ring: 0,
             vb: None,
             batch,
+            level: 0,
         };
         let opaque = [
             mk(ParticlePass::Opaque, 2, 1, None),

@@ -40,7 +40,7 @@ pub struct GlassGroupCpu {
 pub struct GlassMesh {
     pub name: String,
     pub raw20: Vec<u8>,
-    pub indices: Vec<u32>,
+    pub indices: Arc<Vec<u32>>,
     pub groups: Vec<GlassGroupCpu>,
     /// Source `meshRenderLayer` (per-instance layer masks, as the Standard meshes).
     pub layer: u32,
@@ -208,7 +208,7 @@ impl<'a> GlassReader<'a> {
         if groups.is_empty() {
             return Ok(None);
         }
-        Ok(Some(GlassMesh { name: m.name.clone(), raw20: raw20()?, indices: m.indices.clone(), groups, layer: m.render_layer }))
+        Ok(Some(GlassMesh { name: m.name.clone(), raw20: raw20()?, indices: m.indices.clone().into(), groups, layer: m.render_layer }))
     }
 }
 

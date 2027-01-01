@@ -476,6 +476,7 @@ impl SegmentQueue {
     /// submitted as soon as every earlier segment is.
     pub fn push(&mut self, encoder: wgpu::CommandEncoder) {
         self.flush_belt();
+        crate::weighted_frame::pushed(&encoder);
         match &mut self.inner {
             Inner::Former(f) => f.push(encoder),
             Inner::Early(e) => {
@@ -528,6 +529,7 @@ impl SegmentQueue {
         }
     }
     fn push_tag_raw(&mut self, encoder: wgpu::CommandEncoder, tag: usize) {
+        crate::weighted_frame::pushed(&encoder);
         match &mut self.inner {
             Inner::Former(f) => f.push(encoder),
             Inner::Early(e) => {

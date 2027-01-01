@@ -1702,7 +1702,7 @@ mod tests {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: crate::map_terrain::scene_depth_format(),
+            format: crate::scene_marks::scene_depth_format(&device),
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             texture_binding_view_dimension: None,
             view_formats: &[],

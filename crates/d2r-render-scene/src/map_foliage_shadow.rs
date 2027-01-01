@@ -155,7 +155,7 @@ mod passes {
         let mods = crate::dynoff::create_pair(owner, &pair.vs_stage, &pair.fs_stage, (&pair.vertex, &pair.pixel), label).map_err(bad)?;
         let objects = mods.layout.create(device, label);
         crate::dynoff::register(mods.layout.dynamic(), &objects.bind_group_layouts);
-        let state = f::pipeline_state();
+        let state = f::pipeline_state_with(crate::scene_marks::scene_depth_format(device));
         let attributes: Vec<wgpu::VertexAttribute> =
             state.vertex.iter().filter(|(s, _, _)| pair.vs_inputs.contains(s)).map(|(s, format, offset)| wgpu::VertexAttribute { format: *format, offset: *offset, shader_location: *s }).collect();
         if attributes.len() != pair.vs_inputs.len() {
@@ -223,6 +223,26 @@ mod passes {
         Ok(gpu.caster_count())
     }
 
+    pub fn faces(caster_gate: &sh::CasterGate, root: &std::path::Path, window: &str, draws: &serde_json::Value) -> std::result::Result<Vec<(u8, bool)>, String> {
+        let key = gate_key(window);
+        if !caster_gate.has(&key) {
+            caster_gate.add_generated(root, &key, draws).map_err(|e| e.to_string())?;
+        }
+        let rules = caster_gate.rules(&key).map_err(|e| e.to_string())?;
+        let fades_arr = draws.as_array();
+        Ok(rules
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let face = sh::caster_pipeline_index(r.cull, crate::map_standard::mirror_selector(&r.world)) as u8;
+                let fades = fades_arr
+                    .and_then(|a| a.get(i))
+                    .is_some_and(|d| d["fadeTarget"].as_str().is_some_and(|t| !t.is_empty()) || d["wallTransparency"].as_bool().unwrap_or(false));
+                (face, fades)
+            })
+            .collect())
+    }
+
     /// The pair prepared on the facts worker, handed to the frame thread.
     static SLOT: std::sync::Mutex<Option<std::result::Result<CasterPair, String>>> = std::sync::Mutex::new(None);
     /// Worker side: keeps the outcome of [`prepare`] (call before the raw24 pair is sent).
@@ -282,7 +302,7 @@ mod passes {
             let _ = d2r_assets::gamefiles::init_from_env();
             let p = prepare("vulkan").unwrap().expect("switch on in tests");
             assert_eq!(p.vs_inputs, vec![0, 1, 3, 4]);
-            let state = f::pipeline_state();
+            let state = f::pipeline_state_with(wgpu::TextureFormat::Depth32FloatStencil8);
             assert!(p.vs_inputs.iter().all(|l| state.vertex.iter().any(|(s, _, _)| s == l)));
             use shader::resource_contract::RegisterClass;
             assert!(p.pixel.resources.iter().any(|r| r.class == RegisterClass::ConstantBuffer && r.register == 4));

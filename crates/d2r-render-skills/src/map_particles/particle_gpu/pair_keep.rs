@@ -327,7 +327,7 @@ pub(super) struct ParticlePairPipelineKey {
 }
 
 impl ParticlePairPipelineKey {
-    pub(super) fn from_pair(p: &ShaderPair, vs_entry: &str, ps_entry: &str, compare: wgpu::CompareFunction) -> Self {
+    pub(super) fn from_pair(device: &wgpu::Device, p: &ShaderPair, vs_entry: &str, ps_entry: &str, compare: wgpu::CompareFunction) -> Self {
         let vs_id = p.prepared.vertex.identity();
         let ps_id = p.prepared.fragment.identity();
         Self {
@@ -346,7 +346,7 @@ impl ParticlePairPipelineKey {
             ribbon_deform: p.vs.identity().path.ends_with(super::super::enchant::RIBBON_DEFORM),
             sample_count: 1,
             hdr_format: crate::formats::hdr_format(),
-            depth_format: crate::map_terrain::scene_depth_format(),
+            depth_format: crate::scene_marks::scene_depth_format(device),
             depth_compare: compare,
             depth_write: opaque_depth_write(p.pass),
         }

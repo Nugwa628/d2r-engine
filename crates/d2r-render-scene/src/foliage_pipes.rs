@@ -46,7 +46,7 @@ struct State {
     founder_sent: bool,
     shared: Option<Shared>,
     other: Option<(bool, Result<g::FoliagePipeline, String>, f64)>,
-    opaque: Option<(Result<Vec<g::ExtraPass>, String>, f64)>,
+    opaque: [Option<(Result<Vec<g::ExtraPass>, String>, f64)>; 2],
     casters: Option<(Result<g::FoliageCasters, String>, f64)>,
 }
 
@@ -98,17 +98,17 @@ impl Pipes {
             return;
         }
         let device = self.owner.device();
+        let t = Instant::now();
+        let created = match opaque {
+            Some(Ok(Some(p))) => Some(crate::map_foliage_opaque::create(&self.owner, p).map_err(|e| e.to_string())),
+            _ => None,
+        };
+        let armed = matches!(&created, Some(Ok(_)));
+        if let Some(c) = created {
+            self.lock().opaque[usize::from(kind)] = Some((c, ms(t)));
+        }
         if !kind {
-            // The frame thread's order: the raw24 passes, then arm, then the weighted raw24 pipeline.
-            let t = Instant::now();
-            let created = match opaque {
-                Some(Ok(Some(p))) => Some(crate::map_foliage_opaque::create(&self.owner, p).map_err(|e| e.to_string())),
-                _ => None,
-            };
-            crate::map_foliage_opaque::arm(matches!(&created, Some(Ok(_))));
-            if let Some(c) = created {
-                self.lock().opaque = Some((c, ms(t)));
-            }
+            crate::map_foliage_opaque::arm(armed);
             let t = Instant::now();
             if let Some(Ok(Some(p))) = casters {
                 let c = crate::map_foliage_shadow::create(&self.owner, p, self.depth, &self.view_cb).map_err(|e| e.to_string());
@@ -154,11 +154,14 @@ impl Pipes {
         }
     }
 
-    /// Frame thread: the raw24 prepass/opaque passes, prebuilt or created by `inline`.
     pub fn opaque(&self, inline: impl FnOnce() -> crate::Result<Vec<g::ExtraPass>>) -> crate::Result<Vec<g::ExtraPass>> {
-        match self.lock().opaque.take() {
+        self.opaque_for(false, inline)
+    }
+
+    pub fn opaque_for(&self, kind: bool, inline: impl FnOnce() -> crate::Result<Vec<g::ExtraPass>>) -> crate::Result<Vec<g::ExtraPass>> {
+        match self.lock().opaque[usize::from(kind)].take() {
             Some((r, ms)) => {
-                println!("realm foliage raw24 passes: created on the pair thread in {ms:.0} ms");
+                println!("realm foliage passes: created on the pair thread in {ms:.0} ms (foliage20 {kind})");
                 r.map_err(invalid)
             }
             None => inline(),

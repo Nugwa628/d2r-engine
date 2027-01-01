@@ -117,7 +117,7 @@ pub fn record(
     let depth = view.texture();
     if !dr::bank_bit()
         || terrain::HOST_DEPTH != terrain::DepthConvention::Reversed
-        || depth.format() != wgpu::TextureFormat::Depth32Float
+        || !matches!(depth.format(), wgpu::TextureFormat::Depth32Float | wgpu::TextureFormat::Depth32FloatStencil8)
         || depth.sample_count() != 1
         || depth.depth_or_array_layers() != 1
         || !depth.usage().contains(wgpu::TextureUsages::COPY_SRC)

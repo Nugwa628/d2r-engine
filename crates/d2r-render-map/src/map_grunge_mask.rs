@@ -327,8 +327,9 @@ fn build(device: &wgpu::Device, depth_view: &wgpu::TextureView) -> Result<Gpu, S
             resource: wgpu::BindingResource::TextureView(texture),
         }
     }
-    let capture_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("1263 capture"), layout: &capture_bgl, entries: &[view(depth_view, 0)] });
-    let mask_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("1263 mask"), layout: &mask_bgl, entries: &[view(depth_view, 0), view(&before_v, 1)] });
+    let read = crate::scene_marks::depth_read_view(depth_view);
+    let capture_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("grunge mask capture"), layout: &capture_bgl, entries: &[view(&read, 0)] });
+    let mask_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("grunge mask"), layout: &mask_bgl, entries: &[view(&read, 0), view(&before_v, 1)] });
     let erase_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("1263 erase"), layout: &erase_bgl, entries: &[view(&mask_v, 0)] });
     let erase_layout = layout("1263 erase", &erase_bgl);
     if let Some(e) = crate::map_terrain::pollster_block(scope.pop()) {
@@ -456,32 +457,20 @@ pub fn record_erase(device: &wgpu::Device, pass: &mut wgpu::RenderPass<'_>, targ
 ///
 /// Off: `D2R_FLOOR_MODEL_DEPTH=0`.
 pub mod floor_depth {
-    use super::{BEFORE_FORMAT, VERTEX_WGSL, fullscreen, fullscreen_pass, texture_entry};
+    use super::{VERTEX_WGSL, fullscreen, texture_entry};
     use std::sync::{Mutex, OnceLock};
 
-    const WRITE_DEPTH_WGSL: &str = r#"
-@group(0) @binding(0) var saved_depth: texture_2d<f32>;
+    const MERGE_WGSL: &str = r#"
+@group(0) @binding(0) var units_depth: texture_depth_2d;
 
 @fragment
-fn write_depth(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
-    return textureLoad(saved_depth, vec2<i32>(p.xy), 0).x;
+fn merge(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
+    return textureLoad(units_depth, vec2<i32>(p.xy), 0);
 }
 "#;
 
-    const CAPTURE_WGSL: &str = r#"
-@group(0) @binding(0) var scene_depth: texture_depth_2d;
-
-@fragment
-fn capture(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-    return vec4<f32>(textureLoad(scene_depth, vec2<i32>(p.xy), 0), 0.0, 0.0, 0.0);
-}
-"#;
-
-    pub(super) fn write_depth_wgsl() -> String {
-        [VERTEX_WGSL, WRITE_DEPTH_WGSL].concat()
-    }
-    pub(super) fn capture_wgsl() -> String {
-        [VERTEX_WGSL, CAPTURE_WGSL].concat()
+    pub(super) fn merge_wgsl() -> String {
+        [VERTEX_WGSL, MERGE_WGSL].concat()
     }
 
     pub fn on() -> bool {
@@ -497,18 +486,12 @@ fn capture(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     }
 
     struct FloorGpu {
-        extent: [u32; 2],
         depth_view: wgpu::TextureView,
-        d0_v: wgpu::TextureView,
-        d02_v: wgpu::TextureView,
-        capture: wgpu::RenderPipeline,
-        capture_bg: wgpu::BindGroup,
-        restore_d0: wgpu::RenderPipeline,
-        restore_d0_bg: wgpu::BindGroup,
-        merge_d02: wgpu::RenderPipeline,
-        merge_d02_bg: wgpu::BindGroup,
-        _d0: wgpu::Texture,
-        _d02: wgpu::Texture,
+        units: wgpu::Texture,
+        units_v: wgpu::TextureView,
+        draw: Option<crate::depth_copy::DepthDraw>,
+        merge: wgpu::RenderPipeline,
+        merge_bg: wgpu::BindGroup,
     }
 
     #[derive(Default)]
@@ -529,138 +512,90 @@ fn capture(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     }
 
     fn build(device: &wgpu::Device, depth_view: &wgpu::TextureView) -> Result<FloorGpu, String> {
+        use wgpu::TextureUsages as U;
         let depth = depth_view.texture();
-        let extent = [depth.width(), depth.height()];
-        let depth_fmt = depth.format();
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mk_tex = |label: &str| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: BEFORE_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                texture_binding_view_dimension: None,
-                view_formats: &[],
-            })
-        };
-        let d0 = mk_tex("1204 floor_depth D0 (Terrain + List 0)");
-        let d02 = mk_tex("1204 floor_depth D02 (Terrain + List 0 + List 2)");
-        let (d0_v, d02_v) = (d0.create_view(&Default::default()), d02.create_view(&Default::default()));
-        let unfilterable = wgpu::TextureSampleType::Float { filterable: false };
-        let cap_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("1204 floor_depth capture bgl"),
+        let units = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("floor_depth units (Terrain + List 0 + List 1)"),
+            size: depth.size(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: depth.format(),
+            usage: U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_DST | U::COPY_SRC,
+            texture_binding_view_dimension: None,
+            view_formats: &[],
+        });
+        let units_v = units.create_view(&Default::default());
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("floor_depth merge bgl"),
             entries: &[texture_entry(0, wgpu::TextureSampleType::Depth)],
         });
-        let write_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("1204 floor_depth write bgl"),
-            entries: &[texture_entry(0, unfilterable)],
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("floor_depth merge"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
         });
-        let layout = |label: &str, bgl: &wgpu::BindGroupLayout| {
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[Some(bgl)], immediate_size: 0 })
-        };
-        let cap_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("1204 floor_depth capture"),
-            source: wgpu::ShaderSource::Wgsl(capture_wgsl().into()),
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("floor_depth merge"),
+            source: wgpu::ShaderSource::Wgsl(merge_wgsl().into()),
         });
-        let write_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("1204 floor_depth write"),
-            source: wgpu::ShaderSource::Wgsl(write_depth_wgsl().into()),
+        let nearer = wgpu::DepthStencilState {
+            format: depth.format(),
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Greater),
+            stencil: Default::default(),
+            bias: Default::default(),
+        };
+        let merge = fullscreen(device, "floor_depth merge units", &layout, &module, "merge", &[], Some(nearer));
+        let merge_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("floor_depth merge_bg"),
+            layout: &bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&crate::scene_marks::depth_read_view(&units_v)),
+            }],
         });
-        let colour = [Some(wgpu::ColorTargetState { format: BEFORE_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })];
-        let capture = fullscreen(device, "1204 floor_depth capture", &layout("1204 capture", &cap_bgl), &cap_mod, "capture", &colour, None);
-        let depth_state = |compare| {
-            Some(wgpu::DepthStencilState {
-                format: depth_fmt,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(compare),
-                stencil: Default::default(),
-                bias: Default::default(),
-            })
-        };
-        let w_layout = layout("1204 write_depth", &write_bgl);
-        let restore_d0 = fullscreen(device, "1204 floor_depth restore D0", &w_layout, &write_mod, "write_depth", &[], depth_state(wgpu::CompareFunction::Always));
-        let merge_d02 = fullscreen(device, "1204 floor_depth merge D02", &w_layout, &write_mod, "write_depth", &[], depth_state(wgpu::CompareFunction::Greater));
-        let bg = |label, layout: &wgpu::BindGroupLayout, v: &wgpu::TextureView| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(v) }],
-            })
-        };
-        let capture_bg = bg("1204 capture_bg", &cap_bgl, depth_view);
-        let restore_d0_bg = bg("1204 restore_d0_bg", &write_bgl, &d0_v);
-        let merge_d02_bg = bg("1204 merge_d02_bg", &write_bgl, &d02_v);
+        let draw = depth.format().has_stencil_aspect().then(|| crate::depth_copy::DepthDraw::new(device, depth.format()));
         if let Some(e) = crate::map_terrain::pollster_block(scope.pop()) {
             return Err(format!("validation: {e}"));
         }
-        Ok(FloorGpu { extent, depth_view: depth_view.clone(), d0_v, d02_v, capture, capture_bg, restore_d0, restore_d0_bg, merge_d02, merge_d02_bg, _d0: d0, _d02: d02 })
+        Ok(FloorGpu { depth_view: depth_view.clone(), units, units_v, draw, merge, merge_bg })
     }
 
-    pub fn capture_d0(device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, depth_view: &wgpu::TextureView) -> bool {
-        if !on() {
-            return false;
-        }
-        let Ok(mut s) = state().lock() else { return false };
+    pub fn split_units(device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, depth_view: &wgpu::TextureView) -> Option<wgpu::TextureView> {
+        let mut s = state().lock().ok()?;
         if s.failed {
-            return false;
+            return None;
         }
-        let ext = [depth_view.texture().width(), depth_view.texture().height()];
-        let stale = !s.gpu.as_ref().is_some_and(|g| g.extent == ext && g.depth_view == *depth_view);
-        if stale {
+        if s.gpu.as_ref().is_none_or(|g| g.depth_view != *depth_view) {
             match build(device, depth_view) {
                 Ok(g) => s.gpu = Some(g),
                 Err(e) => {
                     s.failed = true;
-                    eprintln!("906 floor_depth WITHHELD ({e})");
-                    return false;
+                    eprintln!("floor_depth WITHHELD ({e})");
+                    return None;
                 }
             }
         }
-        let g = s.gpu.as_ref().unwrap();
-        fullscreen_pass(encoder, "1204 capture D0 (Terrain + List 0)", &g.d0_v, &g.capture, &g.capture_bg);
-        true
-    }
-
-    pub fn swap_to_d0_before_units(encoder: &mut wgpu::CommandEncoder, depth_view: &wgpu::TextureView) -> bool {
-        let Ok(mut s) = state().lock() else { return false };
-        let Some(g) = &s.gpu else { return false };
-        if g.depth_view != *depth_view {
-            return false;
+        let g = s.gpu.as_ref()?;
+        match &g.draw {
+            Some(draw) => drop(draw.begin(encoder, depth_view.texture(), &g.units_v, "floor_depth: units own depth")),
+            None => encoder.copy_texture_to_texture(depth_view.texture().as_image_copy(), g.units.as_image_copy(), g.units.size()),
         }
-        fullscreen_pass(encoder, "1204 capture D02 (Terrain + List 0 + List 2)", &g.d02_v, &g.capture, &g.capture_bg);
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("1204 restore scene_depth = D0 before List-1 units"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth_view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            pass.set_pipeline(&g.restore_d0);
-            pass.set_bind_group(0, &g.restore_d0_bg, &[]);
-            pass.draw(0..3, 0..1);
-        }
+        let units_v = g.units_v.clone();
         if !s.first_logged {
             s.first_logged = true;
-            println!("906 floor_depth: first frame active (List-2 curbs/stairs separated from List-1 unit depth)");
+            println!("floor_depth: first frame active (List-2 curbs/stairs separated from List-1 unit depth by a copy)");
         }
-        true
+        Some(units_v)
     }
 
-    pub fn merge_d02_after_units(encoder: &mut wgpu::CommandEncoder, depth_view: &wgpu::TextureView) {
+    pub fn merge_units(encoder: &mut wgpu::CommandEncoder, depth_view: &wgpu::TextureView) {
         let Ok(s) = state().lock() else { return };
-        let Some(g) = &s.gpu else { return };
-        if g.depth_view != *depth_view {
-            return;
-        }
+        let Some(g) = s.gpu.as_ref().filter(|g| g.depth_view == *depth_view) else { return };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("1204 merge D02 into scene_depth after List-1 units"),
+            label: Some("floor_depth merge units into scene_depth"),
             color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth_view,
@@ -669,8 +604,8 @@ fn capture(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
             }),
             ..Default::default()
         });
-        pass.set_pipeline(&g.merge_d02);
-        pass.set_bind_group(0, &g.merge_d02_bg, &[]);
+        pass.set_pipeline(&g.merge);
+        pass.set_bind_group(0, &g.merge_bg, &[]);
         pass.draw(0..3, 0..1);
     }
 }
@@ -709,8 +644,7 @@ mod tests {
         for (text, entries) in [
             (depth_wgsl(), &["vs", "capture", "mask"][..]),
             (erase_wgsl(), &["vs", "erase"][..]),
-            (floor_depth::capture_wgsl(), &["vs", "capture"][..]),
-            (floor_depth::write_depth_wgsl(), &["vs", "write_depth"][..]),
+            (floor_depth::merge_wgsl(), &["vs", "merge"][..]),
         ] {
             let module = naga::front::wgsl::parse_str(&text).unwrap_or_else(|e| panic!("WGSL: {}", e.emit_to_string(&text)));
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("valid");

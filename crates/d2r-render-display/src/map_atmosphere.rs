@@ -1100,7 +1100,7 @@ impl MapAtmosphere {
                     "FloatControls2 payload needs the 882 precise owner (create_pair)",
                 )?;
                 Ok((
-                    crate::shader_checks::module(&device, wgpu::ShaderModuleDescriptor {
+                    crate::shader_checks::game_module(&device, wgpu::ShaderModuleDescriptor {
                         label: Some("896 original atmosphere program"),
                         source: wgpu::ShaderSource::SpirV(Cow::Borrowed(words)),
                     }),
@@ -1209,7 +1209,7 @@ impl MapAtmosphere {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(depth),
+                    resource: wgpu::BindingResource::TextureView(&crate::scene_marks::depth_read_view(depth)),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,

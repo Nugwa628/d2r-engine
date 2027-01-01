@@ -131,6 +131,10 @@ impl Cows {
         }
     }
 
+    pub fn ghosts_seen(&self) -> bool {
+        self.kinds.iter().any(|k| k.cows.values().any(|u| u.staged.is_some() && u.ghost.active))
+    }
+
     pub fn ghost_colour(&self, encoder: &mut wgpu::CommandEncoder, depth: &wgpu::Texture,
         eye: [f32; 3], mut hdr: impl FnMut() -> (wgpu::Texture, wgpu::TextureView)) -> Result<()> {
         let mut draws: Vec<(f32, UnitId, usize)> = Vec::new();

@@ -266,8 +266,8 @@ mod gpu {
         if crate::map_standard::prez_on() {
             crate::shader_checks::invariant_vertex_position(&mut vertex).map_err(|e| e.to_string())?;
         }
-        let vs = crate::shader_checks::module(device, wgpu::ShaderModuleDescriptor { label: Some("equip ethereal VS (original vs_models_v#0)"), source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(vertex)) });
-        let ps = crate::shader_checks::module(device, wgpu::ShaderModuleDescriptor {
+        let vs = crate::shader_checks::game_module(device, wgpu::ShaderModuleDescriptor { label: Some("equip ethereal VS (original vs_models_v#0)"), source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(vertex)) });
+        let ps = crate::shader_checks::game_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("equip ethereal weighted PS (original ps_models_p ALPHA_BLEND=1)"),
             source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(program.fragment.module.clone())),
         });
@@ -292,7 +292,7 @@ mod gpu {
             },
             primitive: crate::map_standard::standard_primitive(false),
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: crate::map_terrain::scene_depth_format(),
+                format: crate::scene_marks::scene_depth_format(device),
                 depth_write_enabled: Some(!weighted),
                 depth_compare: Some(if always { wgpu::CompareFunction::Always } else if weighted { wgpu::CompareFunction::Equal } else { crate::map_terrain::HOST_DEPTH.compare() }),
                 stencil: Default::default(),

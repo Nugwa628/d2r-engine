@@ -91,6 +91,32 @@ pub fn process_commit() -> Option<(f64, f64)> {
     Some((g(c.private), g(c.peak_pagefile)))
 }
 
+static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+macro_rules! say {
+    ($($t:tt)*) => {{
+        let line = format!($($t)*);
+        println!("{line}");
+        LINES.lock().unwrap_or_else(|p| p.into_inner()).push(line);
+    }};
+}
+
+pub fn take_lines() -> Vec<String> {
+    std::mem::take(&mut *LINES.lock().unwrap_or_else(|p| p.into_inner()))
+}
+
+pub fn removed_reason() -> Option<u32> {
+    let (raw, ..) = RAW.get()?.as_ref()?;
+    // SAFETY: plain query on the kept device reference.
+    Some(unsafe { raw.0.GetDeviceRemovedReason() }.err().map_or(0, |e| e.code().0 as u32))
+}
+
+pub fn record() -> Vec<String> {
+    match RAW.get().and_then(|r| r.as_ref()) {
+        Some((raw, ..)) if crate::dred::on() => crate::dred::read(&raw.0),
+        _ => Vec::new(),
+    }
+}
+
 /// Prints the loss block once (`why`: the device-lost reason and message from wgpu).
 pub fn block(why: &str) {
     if !crate::wgpu_log::on() {
@@ -98,7 +124,7 @@ pub fn block(why: &str) {
     }
     DONE.call_once(|| {
         let g = |b: u64| b as f64 / (1u64 << 30) as f64;
-        println!("906 LOSS device lost: {why}");
+        say!("906 LOSS device lost: {why}");
         match RAW.get().and_then(|r| r.as_ref()) {
             Some((raw, vendor, dev)) => {
                 // SAFETY: plain query on the kept device reference.
@@ -106,26 +132,26 @@ pub fn block(why: &str) {
                     Ok(()) => 0u32,
                     Err(e) => e.code().0 as u32,
                 };
-                println!("906 LOSS D3D12 device removed reason 0x{hr:08X} ({})", removed_name(hr));
+                say!("906 LOSS D3D12 device removed reason 0x{hr:08X} ({})", removed_name(hr));
                 match crate::vram_tracking::query_segments(*vendor, *dev) {
-                    Some((l, n)) => println!("906 LOSS video memory: local {:.2} / budget {:.2} GiB, non-local {:.2} / budget {:.2} GiB (QueryVideoMemoryInfo)", g(l.usage), g(l.budget), g(n.usage), g(n.budget)),
-                    None => println!("906 LOSS video memory: query unavailable"),
+                    Some((l, n)) => say!("906 LOSS video memory: local {:.2} / budget {:.2} GiB, non-local {:.2} / budget {:.2} GiB (QueryVideoMemoryInfo)", g(l.usage), g(l.budget), g(n.usage), g(n.budget)),
+                    None => say!("906 LOSS video memory: query unavailable"),
                 }
             }
-            None => println!("906 LOSS D3D12 device removed reason: no DX12 device kept"),
+            None => say!("906 LOSS D3D12 device removed reason: no DX12 device kept"),
         }
         let (w, e) = crate::wgpu_log::counts();
-        println!(
+        say!(
             "906 LOSS last uncaptured wgpu error ({} so far): {}",
             UNCAPTURED.load(std::sync::atomic::Ordering::Relaxed),
             LAST.lock().ok().and_then(|l| l.clone()).unwrap_or_else(|| "none".into())
         );
-        println!("906 LOSS wgpu log: {e} errors, {w} warnings; last error line: {}", crate::wgpu_log::last_error().unwrap_or_else(|| "none".into()));
+        say!("906 LOSS wgpu log: {e} errors, {w} warnings; last error line: {}", crate::wgpu_log::last_error().unwrap_or_else(|| "none".into()));
         match process_commit() {
-            Some((c, p)) => println!("906 LOSS process commit {c:.2} GiB (peak {p:.2})"),
-            None => println!("906 LOSS process commit unavailable"),
+            Some((c, p)) => say!("906 LOSS process commit {c:.2} GiB (peak {p:.2})"),
+            None => say!("906 LOSS process commit unavailable"),
         }
-        println!("906 LOSS system: {}", crate::wgpu_log::sysmem_line());
+        say!("906 LOSS system: {}", crate::wgpu_log::sysmem_line());
     });
 }
 

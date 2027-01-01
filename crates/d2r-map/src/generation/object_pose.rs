@@ -162,8 +162,13 @@ pub(crate) fn snorm16(b: &[u8], i: usize) -> f32 {
 pub(crate) fn snorm8(b: u8) -> f32 {
     (b as i8 as f32 / 127.).max(-1.)
 }
+// Half-away-from-zero rounding before integer truncation, avoiding libm round() calls.
+#[inline(always)]
+pub fn round_for_cast(x: f32) -> f32 {
+    x + 0.499_999_97_f32.copysign(x)
+}
 pub(crate) fn enc8(x: f32) -> u8 {
-    ((x.clamp(-1., 1.) * 127.).round() as i8) as u8
+    (round_for_cast(x.clamp(-1., 1.) * 127.) as i8) as u8
 }
 pub(crate) fn norm3(v: [f32; 3]) -> [f32; 3] {
     let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
@@ -403,6 +408,179 @@ pub fn skin_prepared_into(
         out_bytes.extend_from_slice(&v.uv);
     }
     Ok(())
+}
+
+type PosedVertex = ([f32; 3], [f32; 3], [f32; 3]);
+
+#[inline]
+fn pose_vertex(v: &PreparedSkinVertex, joints: &[u32; 4], w: &[f32; 4], skins: &[[f32; 16]], vertex_scale: f32) -> Result<PosedVertex, String> {
+    let (pp, nn, tt) = if w[0] != 0. && w[1] == 0. && w[2] == 0. && w[3] == 0. {
+        let s = skins.get(joints[0] as usize).ok_or("joint outside the mesh palette")?;
+        let w0 = w[0];
+        if w0 == 1.0 {
+            (
+                point(s, v.pos).map(|x| x / vertex_scale),
+                norm3(dir(s, v.normal)),
+                norm3(dir(s, v.tangent)),
+            )
+        } else {
+            let mut blend = [0f32; 16];
+            for &idx in &[0usize, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14] {
+                blend[idx] = s[idx] * w0;
+            }
+            (
+                point(&blend, v.pos).map(|x| x / vertex_scale),
+                norm3(dir(&blend, v.normal)),
+                norm3(dir(&blend, v.tangent)),
+            )
+        }
+    } else {
+        let mut blend = [0f32; 16];
+        for c in 0..4 {
+            let wc = w[c];
+            if wc == 0. {
+                continue;
+            }
+            let s = skins.get(joints[c] as usize).ok_or("joint outside the mesh palette")?;
+            blend[0] += s[0] * wc;
+            blend[1] += s[1] * wc;
+            blend[2] += s[2] * wc;
+            blend[4] += s[4] * wc;
+            blend[5] += s[5] * wc;
+            blend[6] += s[6] * wc;
+            blend[8] += s[8] * wc;
+            blend[9] += s[9] * wc;
+            blend[10] += s[10] * wc;
+            blend[12] += s[12] * wc;
+            blend[13] += s[13] * wc;
+            blend[14] += s[14] * wc;
+        }
+        (
+            point(&blend, v.pos).map(|x| x / vertex_scale),
+            norm3(dir(&blend, v.normal)),
+            norm3(dir(&blend, v.tangent)),
+        )
+    };
+    if !pp.iter().chain(&nn).chain(&tt).all(|x| x.is_finite()) {
+        return Err("non-finite baked vertex".into());
+    }
+    Ok((pp, nn, tt))
+}
+
+#[inline]
+fn encode_vertex((pp, nn, tt): &PosedVertex, v: &PreparedSkinVertex, k: f32, w: i16) -> [u8; 20] {
+    let mut row = [0u8; 20];
+    for (c, x) in pp.iter().enumerate() {
+        row[c * 2..c * 2 + 2].copy_from_slice(&(round_for_cast((x / k) * 32767.).clamp(-32767., 32767.) as i16).to_le_bytes());
+    }
+    row[6..8].copy_from_slice(&w.to_le_bytes());
+    row[8..12].copy_from_slice(&[enc8(nn[0]), enc8(nn[1]), enc8(nn[2]), v.nw]);
+    row[12..16].copy_from_slice(&[enc8(tt[0]), enc8(tt[1]), enc8(tt[2]), v.tw]);
+    row[16..20].copy_from_slice(&v.uv);
+    row
+}
+
+pub const SKIN_CHUNK: usize = 1024;
+
+pub struct SkinMesh<'a> {
+    pub name: &'a str,
+    pub verts: &'a [PreparedSkinVertex],
+    pub weights: &'a [([u32; 4], [f32; 4])],
+    pub skins: Vec<[f32; 16]>,
+    pub source: Option<&'a std::sync::Arc<super::skin_source::SkinSource>>,
+}
+
+#[derive(Default)]
+pub struct SkinScratch {
+    posed: Vec<Vec<PosedVertex>>,
+    rows: Vec<Vec<u8>>,
+}
+
+impl SkinScratch {
+    pub fn recycle(&mut self, mut rows: Vec<Vec<u8>>) {
+        rows.reverse();
+        self.rows = rows;
+    }
+}
+
+pub fn skin_meshes(meshes: &[SkinMesh<'_>], vertex_scale: f32, scratch: &mut SkinScratch, run: &dyn Fn(usize, &(dyn Fn() + Sync))) -> Result<Vec<Vec<u8>>, String> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if let Some(m) = meshes.iter().find(|m| m.weights.len() != m.verts.len() || !(vertex_scale.is_finite() && vertex_scale > 0.)) {
+        return Err(format!("{}: raw block / weights / scale", m.name));
+    }
+    let chunks: Vec<(usize, std::ops::Range<usize>)> = meshes
+        .iter()
+        .enumerate()
+        .flat_map(|(i, m)| (0..m.verts.len()).step_by(SKIN_CHUNK).map(move |a| (i, a..(a + SKIN_CHUNK).min(m.verts.len()))))
+        .collect();
+    if scratch.posed.len() < chunks.len() {
+        scratch.posed.resize_with(chunks.len(), Vec::new);
+    }
+    let each = |work: &(dyn Fn(usize) + Sync)| {
+        let next = AtomicUsize::new(0);
+        run(chunks.len(), &|| {
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= chunks.len() {
+                    break;
+                }
+                work(i);
+            }
+        });
+    };
+    let posed: Vec<Mutex<(&mut Vec<PosedVertex>, Result<f32, String>)>> = scratch.posed.iter_mut().take(chunks.len()).map(|p| Mutex::new((p, Ok(0.)))).collect();
+    each(&|i| {
+        let (m, range) = (&meshes[chunks[i].0], chunks[i].1.clone());
+        let mut slot = posed[i].lock().unwrap_or_else(|p| p.into_inner());
+        let mut out = std::mem::take(&mut *slot.0);
+        out.clear();
+        out.reserve(range.len());
+        let max = m.verts[range.clone()].iter().zip(&m.weights[range]).try_fold(0f32, |max, (v, (joints, w))| {
+            let p = pose_vertex(v, joints, w, &m.skins, vertex_scale)?;
+            out.push(p);
+            Ok(p.0.iter().fold(max, |a, x| a.max(x.abs())))
+        });
+        *slot.0 = out;
+        slot.1 = max;
+    });
+    let mut max_abs = vec![0f32; meshes.len()];
+    for ((i, _), p) in chunks.iter().zip(&posed) {
+        match &p.lock().unwrap_or_else(|p| p.into_inner()).1 {
+            Ok(max) => max_abs[*i] = max_abs[*i].max(*max),
+            Err(e) => return Err(format!("{}: {e}", meshes[*i].name)),
+        }
+    }
+    let mut exponents = Vec::with_capacity(meshes.len());
+    for (m, max) in meshes.iter().zip(&max_abs) {
+        let w = position_exponent(*max);
+        let k = exponent_scale(w);
+        if k < *max {
+            return Err(format!("{}: position exponent does not cover the baked mesh", m.name));
+        }
+        exponents.push((w, k));
+    }
+    let mut rows: Vec<Vec<u8>> = meshes
+        .iter()
+        .map(|m| {
+            let mut b = scratch.rows.pop().unwrap_or_default();
+            b.resize(m.verts.len() * 20, 0);
+            b
+        })
+        .collect();
+    {
+        let outs: Vec<Mutex<&mut [u8]>> = rows.iter_mut().flat_map(|b| b.chunks_mut(SKIN_CHUNK * 20)).map(Mutex::new).collect();
+        each(&|i| {
+            let (mesh, range) = (chunks[i].0, chunks[i].1.clone());
+            let (w, k) = exponents[mesh];
+            let slot = posed[i].lock().unwrap_or_else(|p| p.into_inner());
+            let mut out = outs[i].lock().unwrap_or_else(|p| p.into_inner());
+            for ((row, p), v) in out.chunks_exact_mut(20).zip(slot.0.iter()).zip(&meshes[mesh].verts[range]) {
+                row.copy_from_slice(&encode_vertex(p, v, k, w));
+            }
+        });
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]

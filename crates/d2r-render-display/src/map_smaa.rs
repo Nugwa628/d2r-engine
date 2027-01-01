@@ -1142,7 +1142,7 @@ impl Gpu {
         let pipeline = |p: Pass, pl: &wgpu::BindGroupLayout, targets: &[Option<wgpu::ColorTargetState>], ds: Option<wgpu::DepthStencilState>| -> Result<wgpu::RenderPipeline> {
             let pair = programs.pair(p);
             let module = |s: &PreparedShader| -> Result<(wgpu::ShaderModule, String)> {
-                Ok((crate::shader_checks::module(&device, wgpu::ShaderModuleDescriptor { label: Some("925 original SMAA program"), source: wgpu::ShaderSource::SpirV(Cow::Borrowed(spirv(s)?)) }), s.entry_point().map_err(bad)?.to_owned()))
+                Ok((crate::shader_checks::game_module(&device, wgpu::ShaderModuleDescriptor { label: Some("925 original SMAA program"), source: wgpu::ShaderSource::SpirV(Cow::Borrowed(spirv(s)?)) }), s.entry_point().map_err(bad)?.to_owned()))
             };
             let (vm, ve) = module(&pair.vertex)?;
             let (fm, fe) = module(&pair.fragment)?;
@@ -1171,7 +1171,7 @@ impl Gpu {
         let tshader = crate::shader_checks::module(&device, wgpu::ShaderModuleDescriptor { label: Some("925 HOST velocity transport"), source: wgpu::ShaderSource::Wgsl(VELOCITY_TRANSPORT_WGSL.into()) });
         let tlayout = layout("925 velocity transport", &[entry(0, fs, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }), entry(1, fs, ubo(160))]);
         let transport_params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("925 velocity transport params"), size: 160, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let transport_group = bg(&tlayout, "925 velocity transport", &[be(0, wgpu::BindingResource::TextureView(depth)), be(1, transport_params.as_entire_binding())]);
+        let transport_group = bg(&tlayout, "925 velocity transport", &[be(0, wgpu::BindingResource::TextureView(&crate::scene_marks::depth_read_view(depth))), be(1, transport_params.as_entire_binding())]);
         let tpl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("925 velocity transport"), bind_group_layouts: &[Some(&tlayout)], immediate_size: 0 });
         let transport = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("925 HOST velocity transport"),

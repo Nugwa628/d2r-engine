@@ -849,6 +849,7 @@ impl Drop for WindowState{
     }
 }
 enum Cleanup{
+    Passed(Arc<AtomicBool>),
     DrawHandles(Vec<(Key,Raw)>),
     FrameViews(Vec<wgpu::TextureView>,Arc<Store>),
     TrimIdle, Asset(Option<Raw>,Option<Charge>,u64),Window(Option<RendererPrepared>,Option<Work>,Vec<Arc<Asset>>)
@@ -1557,6 +1558,7 @@ impl Store{
             }
             match drop_item.unwrap(){
                 Cleanup::DrawHandles(handles)=>drop(handles),
+                Cleanup::Passed(flag)=>flag.store(true,Ordering::Release),
                 Cleanup::FrameViews(views,keep)=>{drop(views);drop(keep);},
                 Cleanup::TrimIdle => {
                     let queue = UploadQueue { owner_epoch: UploadOwner::default(), store: self.clone(), priority: UploadPriority::Fixed(false) };
@@ -2239,6 +2241,11 @@ impl UploadQueue{
         let next_window = self.store.next.load(Ordering::Acquire);
         self.store.discard_before.fetch_max(next_window, Ordering::AcqRel);
         self.store.cleanup.lock().unwrap().push_back(Cleanup::TrimIdle);
+    }
+    pub fn cleaned(&self) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        self.store.cleanup.lock().unwrap().push_back(Cleanup::Passed(flag.clone()));
+        flag
     }
     /// idle: empties the retired-resource pool (`pool`) and releases wholly free arena chunks
     /// (`arena`, keep count reset to 0). Freed resources drop after the locks are released.

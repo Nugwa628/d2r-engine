@@ -122,9 +122,9 @@ impl ModelInstances {
             } else {
                 shared
             };
-            models.push(InstancedModel { path: m.path.clone(), pose: clone_pose(&m.pose), mesh_layers: m.mesh_layers.clone(), views: None, gpu: None, donor: None, tail_id: None, staged: vec![], staged_cb4: vec![], shared: Some(geometry), raw20_gen: 0, glass: m.glass.clone() });
+            models.push(InstancedModel { path: m.path.clone(), pose: clone_pose(&m.pose), mesh_layers: m.mesh_layers.clone(), views: None, gpu: None, donor: None, tail_id: None, staged: vec![], staged_cb4: vec![], shared: Some(geometry), raw20_gen: 0, gpu_pose: None, gpu_rows: false, gpu_refused: false, glass: m.glass.clone() });
         }
-        Self { device: Some(device.clone()), models, tails: Default::default(), instance_id: next_model_instance_id(), bind_epoch: 0, worn_masks_ready: self.worn_masks_ready, skipped_ring_full: 0, skipped_no_donor: 0, terrain_donor_binds: 0, drawn_last_frame: 0, entry_states: Vec::new() }
+        Self { device: Some(device.clone()), models, gpu_sources: Default::default(), tails: Default::default(), instance_id: next_model_instance_id(), bind_epoch: 0, worn_masks_ready: self.worn_masks_ready, skipped_ring_full: 0, skipped_no_donor: 0, terrain_donor_binds: 0, drawn_last_frame: 0, entry_states: Vec::new() }
     }
 
     /// draws the staged instances (as [`Self::record`]) with `pipeline` in place of the bound one (None: the

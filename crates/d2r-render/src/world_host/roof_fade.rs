@@ -538,6 +538,13 @@ pub fn entities(bank_draws: &[Value]) -> BTreeMap<(String, String), Entity> {
     out
 }
 
+/// FadeTarget entities with foliage draws (`foliageDraws` provenance).
+pub fn foliage_entities(foliage_draws: &[Value]) -> BTreeMap<(String, String), Entity> {
+    let mut e = entities(foliage_draws);
+    e.retain(|_, e| !e.target.is_empty());
+    e
+}
+
 /// Extracts List-2 floor-model draw indices (`ModelFacts::mesh` = `i + 1`) from `bankDraws`
 /// (`floorModel == true` OR root `ExtendedData.modelType == 2`).
 pub fn floor_models(bank_draws: &[Value]) -> BTreeSet<usize> {
@@ -636,20 +643,30 @@ pub fn standalone_wall_occludes(wall_pos: [f32; 3], focus: [f32; 3], eye: [f32; 
     along >= -8.0 && along <= 32.0 && lateral <= 22.0
 }
 
-/// One fading entity of a bound window with its fade state.
 struct Placed {
     entity: Entity,
-    /// Its record in [`RoofFade::set`].
     slot: usize,
-    /// fade: the wall fade (stepped for `WallTransparencyComponent` entities only).
     wall: WallFade,
+}
+
+struct FoliagePlaced {
+    entity: Entity,
+    slot: usize,
+    group: u32,
+    wall_index: Option<usize>,
+}
+
+#[derive(Default)]
+struct WindowState {
+    placed: Vec<Placed>,
+    quiet: bool,
 }
 
 #[derive(Default)]
 pub struct RoofFade {
     set: FadeSet,
-    /// Per window: its fading entities (read once from the provenance when the window is bound), in key order.
-    windows: BTreeMap<String, Vec<Placed>>,
+    windows: BTreeMap<String, WindowState>,
+    foliage: BTreeMap<String, Vec<FoliagePlaced>>,
     /// Per window: its `ChangeVisibilityOnDataEventComponent` entities (`popGroup > 0`).
     events: BTreeMap<String, BTreeMap<(String, String), DataEventEntity>>,
     /// Per window: draw candidates for hovered `LitVersion == 1` warp doorway highlighting.
@@ -671,6 +688,73 @@ pub struct RoofFade {
 }
 
 impl RoofFade {
+    pub fn hidden_foliage(&self) -> impl Iterator<Item = (&str, BTreeSet<usize>)> {
+        self.foliage.iter().map(|(k, entities)| {
+            let fading = entities.iter().filter(|p| self.foliage_fade(k, p).is_some_and(|(fade, _)| fade < 1.));
+            (k.as_str(), fading.flat_map(|p| p.entity.meshes.iter().map(|m| m - 1)).collect())
+        })
+    }
+
+    fn foliage_fade(&self, window: &str, p: &FoliagePlaced) -> Option<(f32, f32)> {
+        let r = self.set.get(p.slot)?;
+        let wall_fade = p
+            .wall_index
+            .and_then(|idx| self.windows.get(window)?.placed.get(idx))
+            .map_or(1., |w| w.wall.value);
+        Some((r.instance_fade().min(wall_fade), r.ao_weight()))
+    }
+
+    pub fn foliage_ghost(&self, window: &str) -> BTreeMap<usize, (f32, f32, u32)> {
+        let mut out = BTreeMap::new();
+        for p in self.foliage.get(window).into_iter().flatten() {
+            let Some((fade, settle)) = self.foliage_fade(window, p) else { continue };
+            if (fade < 1. || settle < 1.) && fade >= CASTER_OPACITY_MIN {
+                out.extend(p.entity.meshes.iter().map(|m| (m - 1, (fade, settle, p.group))));
+            }
+        }
+        out
+    }
+
+    fn bind_window(
+        &mut self,
+        k: &str,
+        entities: BTreeMap<(String, String), Entity>,
+        foliage: BTreeMap<(String, String), Entity>,
+        inside: &[&str],
+        teleport: bool,
+    ) {
+        let keys: Vec<(String, String)> = entities.keys().cloned().collect();
+        let mut placed = Vec::with_capacity(entities.len());
+        for ((entity, world), e) in entities {
+            let target = if e.target.is_empty() {
+                standalone_target(k, &entity, &world)
+            } else {
+                e.target.clone()
+            };
+            let already_inside = !e.target.is_empty() && inside.contains(&e.target.as_str()) && (teleport || self.prev_inside.contains(&e.target));
+            let slot = if already_inside { self.set.place_with_fade(&target, 0.) } else { self.set.place(&target) };
+            placed.push(Placed { entity: e, slot, wall: WallFade::OPAQUE });
+        }
+        if !foliage.is_empty() {
+            let count = placed.len();
+            let mut fplaced = Vec::with_capacity(foliage.len());
+            let mut next_group = count as u32;
+            for ((entity, world), e) in foliage {
+                if let Some(pos) = keys.iter().position(|ek| ek.0 == entity && ek.1 == world) {
+                    fplaced.push(FoliagePlaced { entity: e, slot: placed[pos].slot, group: pos as u32, wall_index: Some(pos) });
+                } else {
+                    let already_inside = !e.target.is_empty() && inside.contains(&e.target.as_str()) && (teleport || self.prev_inside.contains(&e.target));
+                    let slot = if already_inside { self.set.place_with_fade(&e.target, 0.) } else { self.set.place(&e.target) };
+                    let group = next_group;
+                    next_group += 1;
+                    fplaced.push(FoliagePlaced { entity: e, slot, group, wall_index: None });
+                }
+            }
+            self.foliage.insert(k.to_owned(), fplaced);
+        }
+        self.windows.insert(k.to_owned(), WindowState { placed, quiet: false });
+    }
+
     /// Provide the active camera view and projection matrices so ray-based wall cutaway checks honor
     /// Orthographic, Perspective, and Zoom modes accurately.
     pub fn set_camera(&mut self, view: crate::map_viewer::M4, projection: crate::map_viewer::M4) {
@@ -762,8 +846,8 @@ impl RoofFade {
             }
         }
         let mut fading = 0usize;
-        for entities in self.windows.values_mut() {
-            for p in entities.iter_mut().filter(|p| p.entity.wall_transparency) {
+        for window in self.windows.values_mut() {
+            for p in window.placed.iter_mut().filter(|p| p.entity.wall_transparency) {
                 let tile = p.entity.wall_cell();
                 let st = &mut p.wall;
                 let cell = regions.and_then(|r| {
@@ -828,7 +912,10 @@ impl RoofFade {
         // Windows bound since the last frame: their fading entities; unbound ones drop their records.
         let gone: Vec<String> = self.windows.keys().filter(|k| !models.contains_key(*k)).cloned().collect();
         for k in gone {
-            for p in self.windows.remove(&k).into_iter().flatten() {
+            for p in self.windows.remove(&k).map(|w| w.placed).into_iter().flatten() {
+                self.set.remove(p.slot);
+            }
+            for p in self.foliage.remove(&k).into_iter().flatten().filter(|p| p.wall_index.is_none()) {
                 self.set.remove(p.slot);
             }
             self.events.remove(&k);
@@ -853,25 +940,17 @@ impl RoofFade {
                     }
                 }
             }
+            let foliage = rows
+                .get(&k)
+                .and_then(|r| r["provenance"]["foliageDraws"].as_array())
+                .map(|d| foliage_entities(d))
+                .unwrap_or_default();
             if !entities.is_empty() && self.said.insert(format!("window {k}")) {
                 let n: usize = entities.values().map(|e| e.meshes.len()).sum();
                 lines.push(format!("roof window {k}: {} fading entities, {n} draws (targets {:?})", entities.len(),
                     entities.values().map(|e| e.target.as_str()).collect::<BTreeSet<_>>()));
             }
-            let mut placed = Vec::with_capacity(entities.len());
-            for ((entity, world), e) in entities {
-                let target = if e.target.is_empty() {
-                    standalone_target(&k, &entity, &world)
-                } else {
-                    e.target.clone()
-                };
-                // A window streaming in while the hero is already standing inside its VisualDataBox (e.g. after
-                // teleporting across the map) starts already faded instead of popping an opaque roof over the hero.
-                let already_inside = !e.target.is_empty() && inside.contains(&e.target.as_str()) && (teleport || self.prev_inside.contains(&e.target));
-                let slot = if already_inside { self.set.place_with_fade(&target, 0.) } else { self.set.place(&target) };
-                placed.push(Placed { entity: e, slot, wall: WallFade::OPAQUE });
-            }
-            self.windows.insert(k.clone(), placed);
+            self.bind_window(&k, entities, foliage, inside, teleport);
             self.events.insert(k.clone(), evs);
             self.warp_draws.insert(k, wdraws);
         }
@@ -886,7 +965,7 @@ impl RoofFade {
         // Standalone `WallTransparencyComponent` entities (without a `VisualDataBox`, e.g. burning hut `cott7.json`)
         // activate whenever the wall lies in front of the hero (or an auxiliary subject) along the camera sightline.
         let mut active_standalone: Vec<String> = Vec::new();
-        for Placed { entity: e, slot, .. } in self.windows.values().filter(|_| !wall2).flatten() {
+        for Placed { entity: e, slot, .. } in self.windows.values().filter(|_| !wall2).flat_map(|w| w.placed.iter()) {
             if e.target.is_empty() && e.wall_transparency && self.standalone_occludes_any(e.pos, focus, eye) {
                 active_standalone.extend(self.set.target_id(*slot).map(str::to_owned));
             }
@@ -961,27 +1040,24 @@ impl RoofFade {
         let keep_shadow = keep_shadow_on();
         let hovered_warp = active_warp_hover(focus, crate::object_pick::actors::door_anim::now());
         let warp_scalar = crate::object_pick::actors::door_anim::highlight_scalar_loaded().unwrap_or(0.35);
-        for (k, entities) in &self.windows {
+        let mut windows = std::mem::take(&mut self.windows);
+        for (k, window) in &mut windows {
             let mut hidden = BTreeSet::new();
             let mut transparent = BTreeMap::new();
             let mut shadowless = BTreeSet::new();
             // `mesh -> (CB2[19].z fade, CB2[21].z settle, sort group = the entity)`.
             let ghost = ghost_on() && transparent_pass && models.get(k).is_some_and(|m| m.ghost_ready());
             let mut ghost_values: BTreeMap<usize, (f32, f32, u32)> = BTreeMap::new();
-            for (gid, Placed { entity: e, slot, wall }) in entities.iter().enumerate() {
+            for (gid, Placed { entity: e, slot, wall }) in window.placed.iter().enumerate() {
                 let record = self.set.get(*slot).filter(|_| !(wall2 && e.target.is_empty()));
                 let settle = record.map_or(1., |r| r.ao_weight());
                 let box_fade = record.map_or(1., |r| r.instance_fade());
-                // fade: a wall entity's alpha is its Wall2 value; with a FadeTarget too, the lower of the two
-                // writers of the shared fade channel (HYPOTHESIS: the original's write order is UNRESOLVED).
                 let wall_fade = if wall2 && e.wall_transparency { wall.value } else { 1. };
                 let fade = box_fade.min(wall_fade);
                 if let Some(alpha) = fading_colour(e, fade, wall2, transparent_pass) {
                     hidden.extend(e.meshes.iter().copied());
                     if ghost {
                         let g = fading_alpha(e, fade, wall2);
-                        // Below 2^-23 the item assembler emits no colour/dither draw (fully hidden while
-                        // FadeTarget parts still keep their slice-0 key shadow caster via `fading_shadowless`).
                         if g >= CASTER_OPACITY_MIN {
                             for &m in &e.meshes {
                                 ghost_values.insert(m, (g, settle, gid as u32));
@@ -1012,6 +1088,16 @@ impl RoofFade {
                     }
                 }
             }
+            let hl = hovered_warp
+                .and_then(|pos| self.warp_draws.get(k).map(|d| select_warp_highlight_meshes(d, pos)))
+                .unwrap_or_default();
+            let quiet = hidden.is_empty() && transparent.is_empty() && shadowless.is_empty() && ghost_values.is_empty() && hl.is_empty();
+            let clean = models.get(k).is_none_or(|m| m.hidden().is_empty())
+                && casters.get(k).is_none_or(|c| c.hidden_hash() == 0)
+                && alpha.get(k).is_none_or(|a| a.hidden_count() == 0);
+            if std::mem::replace(&mut window.quiet, quiet) && quiet && clean {
+                continue;
+            }
             let mut changed = models.get_mut(k).is_some_and(|m| m.set_hidden(&hidden));
             if let Some(m) = models.get_mut(k) {
                 changed |= m.set_transparent(&transparent);
@@ -1023,9 +1109,6 @@ impl RoofFade {
                         lines.push(line);
                     }
                 }
-                let hl = hovered_warp
-                    .and_then(|pos| self.warp_draws.get(k).map(|d| select_warp_highlight_meshes(d, pos)))
-                    .unwrap_or_default();
                 if m.set_highlight(&hl, warp_scalar) && !hl.is_empty() {
                     let line = format!(
                         "warp_highlight window {k}: {} doorway draws highlighted, {} by the composer fields (scalar {warp_scalar:.2}; D2R_WARP_HIGHLIGHT=0 off, D2R_WARP_COMPOSER=1 composer)",
@@ -1037,9 +1120,9 @@ impl RoofFade {
                     }
                 }
             }
-            // The alpha-tested parts (thatch: AlphaThreshold draws of the same packet) leave their passes too.
             if let Some(a) = alpha.get_mut(k) {
                 changed |= a.set_hidden(&hidden, &shadowless);
+                a.set_ghost(&ghost_values);
             }
             if let Some(c) = casters.get_mut(k) {
                 c.set_hidden(&shadowless);
@@ -1056,6 +1139,7 @@ impl RoofFade {
                 }
             }
         }
+        self.windows = windows;
         lines
     }
 }
@@ -1065,11 +1149,14 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn placed(entities: BTreeMap<(String, String), Entity>) -> Vec<Placed> {
-        entities.into_values().map(|entity| Placed { entity, slot: usize::MAX, wall: WallFade::OPAQUE }).collect()
+    fn placed(entities: BTreeMap<(String, String), Entity>) -> WindowState {
+        WindowState {
+            placed: entities.into_values().map(|entity| Placed { entity, slot: usize::MAX, wall: WallFade::OPAQUE }).collect(),
+            quiet: false,
+        }
     }
     fn walls(rf: &RoofFade) -> Vec<WallFade> {
-        rf.windows.values().flatten().filter(|p| p.entity.wall_transparency).map(|p| p.wall).collect()
+        rf.windows.values().flat_map(|w| w.placed.iter()).filter(|p| p.entity.wall_transparency).map(|p| p.wall).collect()
     }
 
     /// The draws of one placed fading entity group together; other draws are not records.
@@ -1389,7 +1476,7 @@ mod tests {
         rf.windows.insert("w0".to_owned(), placed(entities(&draws)));
         let alpha_of = |rf: &RoofFade, name: &str| {
             let at = entities(&draws).keys().position(|k| k.0 == name).unwrap();
-            rf.windows["w0"][at].wall.value
+            rf.windows["w0"].placed[at].wall.value
         };
         // Hero outside south of chamber: both south and east walls stay opaque.
         rf.step_walls(Some(&regions), [1045., 0., 2085.], 1.0);
@@ -1515,5 +1602,33 @@ mod tests {
         assert!(!fading_shadowless(&roof, 0.0, 1.0, true, true));
         // Mid-fade at 0.5: emitted to ghost OIT passes.
         assert!(fading_alpha(&roof, 0.5, true) >= CASTER_OPACITY_MIN);
+    }
+
+    #[test]
+    fn foliage_of_a_roof_hides_with_it() {
+        let w = json!([[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [240., 0., 80., 1.]]);
+        let draws = [
+            json!({"entity": "tree", "world": w}),
+            json!({"entity": "level02_01", "world": w, "fadeTarget": "891859145", "ghostShadows": false}),
+            json!({"entity": "ivy", "world": w, "wallTransparency": true, "ghostShadows": false}),
+            json!({"entity": "level02_01", "world": w, "fadeTarget": "891859145", "ghostShadows": false}),
+        ];
+        assert!(foliage_entities(&draws[..1]).is_empty());
+        let mut rf = RoofFade::default();
+        let foliage = foliage_entities(&draws);
+        for e in foliage.values() {
+            assert!(!fading_shadowless(e, 0., 1., true, true));
+        }
+        rf.bind_window("w0", BTreeMap::new(), foliage, &[], false);
+        let hidden = |rf: &RoofFade| rf.hidden_foliage().map(|(k, h)| (k.to_owned(), h)).collect::<Vec<_>>();
+        assert_eq!(hidden(&rf), [("w0".to_owned(), BTreeSet::new())]);
+        assert!(rf.foliage_ghost("w0").is_empty());
+        rf.set.frame(&["891859145"], 0.1);
+        assert_eq!(hidden(&rf), [("w0".to_owned(), BTreeSet::from([1, 3]))]);
+        let ghost = rf.foliage_ghost("w0");
+        assert_eq!(ghost.keys().copied().collect::<Vec<_>>(), [1, 3]);
+        assert!(ghost.values().all(|v| v.0 > 0. && v.0 < 1. && v.2 == 0));
+        rf.set.frame(&[], 1.);
+        assert_eq!(hidden(&rf), [("w0".to_owned(), BTreeSet::new())]);
     }
 }

@@ -7,9 +7,8 @@
 //! target and writes the other one, then [`flip`]s. Its program, bindings and blend state are unchanged.
 //!
 //! Exactness: these resolves write every pixel (full-screen quad, no discard, blend None), so nothing stale
-//! survives a flip. The frame always ends in the fixed target 0: the scene calls [`finish_frame`], which copies
-//! the other target back once when the number of flips is odd. Display, SMAA, DLSS SR / NR, frame dumps and
-//! recording therefore keep reading the target they were built with.
+//! survives a flip. A display chain that reads either target (`MapDisplay::takes_pair`) needs no copy back;
+//! otherwise the scene calls [`finish_frame`] to copy target 1 into target 0 when the flip count is odd.
 //!
 //! Protocol (map-viewer only; other hosts never register a pair and keep the copies):
 //! - the scene [`register`]s target 0 (its `hdr`) and target 1 after creating them;
