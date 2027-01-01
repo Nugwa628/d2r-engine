@@ -2657,7 +2657,7 @@ impl TerrainShadowPipeline {
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Cw, cull_mode: None, ..Default::default() },
             // EQUAL without a write when the terrain colour is drawn
             // after the model colour (depth from the 878 depth-only prepass); else atorder state
-            depth_stencil: Some(crate::map_terrain::terrain_colour_depth_state_for(last)),
+            depth_stencil: Some(crate::map_terrain::terrain_colour_depth_state_for_format(crate::scene_marks::scene_depth_format(device), last)),
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState { module: &fragment, entry_point: Some("main"), compilation_options: Default::default(), targets: &[target(o0), target(o1)] }),
             multiview_mask: None,

@@ -243,7 +243,7 @@ impl TerrainDecalPipeline {
             layout: Some(&layout),
             vertex: wgpu::VertexState { module: vertex, entry_point: Some("main"), compilation_options: Default::default(), buffers: &[] },
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Cw, cull_mode: None, ..Default::default() },
-            depth_stencil: Some(crate::map_terrain::terrain_colour_depth_state_for(terrain.colour_last)),
+            depth_stencil: Some(crate::map_terrain::terrain_colour_depth_state_for_format(crate::scene_marks::scene_depth_format(device), terrain.colour_last)),
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState { module: &fragment, entry_point: Some("main"), compilation_options: Default::default(), targets: &targets }),
             multiview_mask: None,
