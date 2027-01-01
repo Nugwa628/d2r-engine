@@ -346,9 +346,11 @@ impl Loader {
                 eprintln!("world other player look {key}: {n}");
             }
             for item in &mut hero.items {
-                // A skinned held item (bow, crossbow) loads per look with its item rig.
+                // Only items declaring PlayerAttachedItemAnimationComponent load per-look item rigs; bind-pose items (helms, grimoires) share one static unit.
+                let unit_bytes = self.source.read(&item.unit).ok().map(|b| b.bytes().to_vec());
+                let has_item_anim = unit_bytes.as_deref().is_none_or(crate::equip::has_player_item_animation);
                 let skin = crate::equip::skin_key(&item.unit, &key);
-                if item.slot != 0 && !self.units.contains(&item.unit) && !self.units.contains(&skin) {
+                if item.slot != 0 && has_item_anim && !self.units.contains(&item.unit) && !self.units.contains(&skin) {
                     let rig = world_trophy::rig_slot(&mut self.source, &entity, item, trophy).and_then(|slot| {
                         crate::equip::skinned_item(&mut self.source, &item.unit, &item.models, &a.family, slot, u32::from(class))
                     });
@@ -370,9 +372,11 @@ impl Loader {
                 }
                 if self.units.insert(item.unit.clone()) {
                     let paths: Vec<&str> = item.models.iter().map(String::as_str).collect();
-                    let bind: &[&str] = if item.slot == 0 { &paths } else { &[] }; // The helm at its bind pose
+                    let layer_owned = unit_bytes.as_deref().map(crate::equip::item_unit_layers).unwrap_or_default();
+                    let layers: Vec<(&str, u32)> = layer_owned.iter().map(|(p, m)| (p.as_str(), *m)).collect();
+                    let bind: &[&str] = if item.slot == 0 || !has_item_anim { &paths } else { &[] };
                     self.held_shadow_inputs.push((item.unit.clone(), crate::held_casters::read_inputs(&mut self.source, &item.unit, &item.models)));
-                    models.push((item.unit.clone(), ModelInstances::load_layers_with_worn_masks(&mut self.source, &paths, bind, &crate::map_actor::Posed::new(), &[], true).map_err(|e| e.to_string()), paths.len()));
+                    models.push((item.unit.clone(), ModelInstances::load_layers_with_worn_masks(&mut self.source, &paths, bind, &crate::map_actor::Posed::new(), &layers, true).map_err(|e| e.to_string()), paths.len()));
                 }
             }
             let mut list: Vec<&str> = clips.loco.iter().map(|r| r.2.as_str()).chain(clips.death.iter().chain(&clips.dead).map(|c| c.1.as_str())).collect();
@@ -1978,6 +1982,75 @@ mod tests {
         assert_eq!(bare.variants, ["lit"; 6].map(String::from));
         assert!(bare.held.is_empty());
         assert_eq!(bare.family, "hth");
+    }
+
+    #[test]
+    fn decode_worn_resilient_mounts_warlock_grim_and_qgrm_beside_1h_and_2h_melee() {
+        let types = "ItemType\tCode\tEquiv1\tEquiv2\n\
+            Weapon\tweap\t\t\nMelee\tmele\tweap\t\nKnife\tknif\tmele\t\n\
+            Sword\tswor\tmele\t\nSpear\tspea\tmele\t\nStaff\tstaf\tmele\t\n\
+            Armor\tarmo\t\t\nShield\tshld\tarmo\t\nGrimoire\tgrim\tshld\twarl\n\
+            SacredGrimoire\tqgrm\tgrim\tct1a\n";
+        let weapons = "name\ttype\tcode\talternategfx\t1or2handed\t2handed\twclass\t2handedwclass\tcomponent\n\
+            Dagger\tknif\tdgr\tdgr\t0\t0\t1ht\t1ht\t5\n\
+            TwoHandSword\tswor\t2hs\tclm\t1\t1\t1hs\t2hs\t5\n\
+            Spear\tspea\tspr\tspr\t0\t1\t2ht\t2ht\t5\n\
+            ShortStaff\tstaf\tsst\tbst\t0\t1\tstf\tstf\t5\n";
+        let armor = "name\tcode\talternategfx\ttype\tcomponent\n\
+            OccultTome\tv11\twa1\tgrim\t10\n\
+            AbyssalSacred\t@v5\twa5\tqgrm\t10\n";
+        let misc = "name\tcode\talternategfx\ttype\n";
+        let charstats = "class\tbaseWClass\nWarlock\thth\n";
+        let json = br#"[
+            {"dgr":{"asset":"knife/dagger"}},
+            {"2hs":{"asset":"sword/two_handed_sword"}},
+            {"spr":{"asset":"spear/spear"}},
+            {"sst":{"asset":"staff/short_staff"}},
+            {"v11":{"asset":"grimoires/oldbook"}},
+            {"@v5":{"asset":"grimoires/grimoire"}}
+        ]"#;
+        let items = Items::from_texts(types, [weapons, armor, misc], charstats, json).unwrap();
+
+        for (main, off, main_loc, off_loc, fam, main_unit, off_unit) in [
+            ("dgr", "v11", "rarm", "larm", "1ht", "data/hd/items/weapon/knife/dagger.json", "data/hd/items/armor/grimoires/oldbook.json"),
+            ("dgr", "@v5", "rarm", "larm", "1ht", "data/hd/items/weapon/knife/dagger.json", "data/hd/items/armor/grimoires/grimoire.json"),
+            ("2hs", "v11", "rarm", "larm", "2hs", "data/hd/items/weapon/sword/two_handed_sword.json", "data/hd/items/armor/grimoires/oldbook.json"),
+            ("2hs", "@v5", "rarm", "larm", "2hs", "data/hd/items/weapon/sword/two_handed_sword.json", "data/hd/items/armor/grimoires/grimoire.json"),
+            ("2hs", "@v5", "larm", "rarm", "2hs", "data/hd/items/weapon/sword/two_handed_sword.json", "data/hd/items/armor/grimoires/grimoire.json"),
+            ("spr", "@v5", "rarm", "larm", "2ht", "data/hd/items/weapon/spear/spear.json", "data/hd/items/armor/grimoires/grimoire.json"),
+            ("sst", "@v5", "rarm", "larm", "stf", "data/hd/items/weapon/staff/short_staff.json", "data/hd/items/armor/grimoires/grimoire.json"),
+        ] {
+            let worn = vec![(main.into(), main_loc.into()), (off.into(), off_loc.into())];
+            let a = decode_worn_resilient(&items, "Warlock", &worn).unwrap();
+            assert_eq!(a.family, fam, "{main}@{main_loc} + {off}@{off_loc}");
+            assert_eq!(a.held, vec![(5, main_unit.into()), (7, off_unit.into())]);
+        }
+
+        let unequipped = decode_worn_resilient(&items, "Warlock", &[("2hs".into(), "rarm".into())]).unwrap();
+        assert_eq!(unequipped.family, "2hs");
+        assert_eq!(unequipped.held, vec![(5, "data/hd/items/weapon/sword/two_handed_sword.json".into())]);
+    }
+
+    #[test]
+    fn world_grimoire_uses_bind_pose_and_authored_visible_layers() {
+        let grimoire_json = serde_json::json!({
+            "entities": [
+                {"components": [{"type": "SkeletonDefinitionComponent", "filename": "data/hd/items/dropped_items/skeleton/dropped_items_grimoire.skeleton"}]},
+                {"components": [{"type": "ModelDefinitionComponent", "filename": "data/hd/items/armor/grimoires/grimoire/grimoire.model", "visibleLayers": 8}]}
+            ]
+        });
+        let bytes = serde_json::to_vec(&grimoire_json).unwrap();
+        assert!(!crate::equip::has_player_item_animation(&bytes));
+        assert_eq!(
+            crate::equip::item_unit_layers(&bytes),
+            vec![("data/hd/items/armor/grimoires/grimoire/grimoire_lod0.model".into(), 8)]
+        );
+        let bow_json = serde_json::json!({
+            "entities": [
+                {"components": [{"type": "PlayerAttachedItemAnimationComponent", "stateMachineTable": []}]}
+            ]
+        });
+        assert!(crate::equip::has_player_item_animation(&serde_json::to_vec(&bow_json).unwrap()));
     }
 }
 

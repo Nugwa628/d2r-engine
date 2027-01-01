@@ -785,44 +785,7 @@ pub(super) fn is_warlock_weapon_unit(unit: &str) -> bool {
     unit.starts_with("data/hd/items/weapon/")
 }
 
-/// Extracts authored `(lod0_model_path, visible_layers)` pairs from an item unit JSON so
-/// multi-layer items (such as grimoires `visibleLayers: 8` vs `fe_grimoire` `16`, or helms
-/// `cap_hat` `129`) draw only their authored render layers.
-fn item_unit_layers(unit_bytes: &[u8]) -> Vec<(String, u32)> {
-    let Ok(root) = serde_json::from_slice::<serde_json::Value>(unit_bytes) else {
-        return Vec::new();
-    };
-    root["entities"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|e| e["components"].as_array().into_iter().flatten())
-        .filter(|c| c["type"] == "ModelDefinitionComponent")
-        .filter_map(|c| {
-            let filename = c["filename"].as_str().filter(|s| !s.is_empty())?;
-            let mask = c["visibleLayers"].as_f64()?;
-            if !(0.0..=u32::MAX as f64).contains(&mask) || mask != mask.floor() {
-                return None;
-            }
-            let lod0 = d2r_assets::actor::diagnostic_lod_path(filename, 0).ok()?;
-            Some((lod0, mask as u32))
-        })
-        .collect()
-}
-
-/// Returns true when an item unit JSON declares a `PlayerAttachedItemAnimationComponent`
-/// (animated bows, crossbows, flails, voodoo heads) rather than a static or ground-drop rig.
-fn has_player_item_animation(unit_bytes: &[u8]) -> bool {
-    let Ok(root) = serde_json::from_slice::<serde_json::Value>(unit_bytes) else {
-        return false;
-    };
-    root["entities"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|e| e["components"].as_array().into_iter().flatten())
-        .any(|c| c["type"] == "PlayerAttachedItemAnimationComponent")
-}
+use crate::equip::{has_player_item_animation, item_unit_layers};
 
 /// One held item unit's key, models, model count, and optional CPU rigs (for articulated/skinned held items); None
 /// when WITHHELD.

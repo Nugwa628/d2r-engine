@@ -704,6 +704,42 @@ pub fn write_skin(models: &crate::map_actor::ModelInstances, queue: &wgpu::Queue
     Ok(())
 }
 
+/// Extracts authored `(lod0_model_path, visible_layers)` pairs from an item unit JSON.
+pub fn item_unit_layers(unit_bytes: &[u8]) -> Vec<(String, u32)> {
+    let Ok(root) = serde_json::from_slice::<Value>(unit_bytes) else {
+        return Vec::new();
+    };
+    root["entities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|e| e["components"].as_array().into_iter().flatten())
+        .filter(|c| c["type"] == "ModelDefinitionComponent")
+        .filter_map(|c| {
+            let filename = c["filename"].as_str().filter(|s| !s.is_empty())?;
+            let mask = c["visibleLayers"].as_f64()?;
+            if !(0.0..=u32::MAX as f64).contains(&mask) || mask != mask.floor() {
+                return None;
+            }
+            let lod0 = d2r_assets::actor::diagnostic_lod_path(filename, 0).ok()?;
+            Some((lod0, mask as u32))
+        })
+        .collect()
+}
+
+/// Returns true when an item unit JSON declares a `PlayerAttachedItemAnimationComponent`.
+pub fn has_player_item_animation(unit_bytes: &[u8]) -> bool {
+    let Ok(root) = serde_json::from_slice::<Value>(unit_bytes) else {
+        return false;
+    };
+    root["entities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|e| e["components"].as_array().into_iter().flatten())
+        .any(|c| c["type"] == "PlayerAttachedItemAnimationComponent")
+}
+
 /// A skinned held item of a hero rig: its models and one CPU rig per skinned model.
 pub type SkinnedItem = (crate::map_actor::ModelInstances, Vec<crate::weaponcast::ItemRig>);
 
