@@ -346,9 +346,11 @@ impl Loader {
                 eprintln!("world other player look {key}: {n}");
             }
             for item in &mut hero.items {
-                // A skinned held item (bow, crossbow) loads per look with its item rig.
+                // Only items declaring PlayerAttachedItemAnimationComponent load per-look item rigs; bind-pose items (helms, grimoires) share one static unit.
+                let unit_bytes = self.source.read(&item.unit).ok().map(|b| b.bytes().to_vec());
+                let has_item_anim = unit_bytes.as_deref().is_none_or(crate::equip::has_player_item_animation);
                 let skin = crate::equip::skin_key(&item.unit, &key);
-                if item.slot != 0 && !self.units.contains(&item.unit) && !self.units.contains(&skin) {
+                if item.slot != 0 && has_item_anim && !self.units.contains(&item.unit) && !self.units.contains(&skin) {
                     let rig = world_trophy::rig_slot(&mut self.source, &entity, item, trophy).and_then(|slot| {
                         crate::equip::skinned_item(&mut self.source, &item.unit, &item.models, &a.family, slot, u32::from(class))
                     });
@@ -370,9 +372,11 @@ impl Loader {
                 }
                 if self.units.insert(item.unit.clone()) {
                     let paths: Vec<&str> = item.models.iter().map(String::as_str).collect();
-                    let bind: &[&str] = if item.slot == 0 { &paths } else { &[] }; // The helm at its bind pose
+                    let layer_owned = unit_bytes.as_deref().map(crate::equip::item_unit_layers).unwrap_or_default();
+                    let layers: Vec<(&str, u32)> = layer_owned.iter().map(|(p, m)| (p.as_str(), *m)).collect();
+                    let bind: &[&str] = if item.slot == 0 || !has_item_anim { &paths } else { &[] };
                     self.held_shadow_inputs.push((item.unit.clone(), crate::held_casters::read_inputs(&mut self.source, &item.unit, &item.models)));
-                    models.push((item.unit.clone(), ModelInstances::load_layers_with_worn_masks(&mut self.source, &paths, bind, &crate::map_actor::Posed::new(), &[], true).map_err(|e| e.to_string()), paths.len()));
+                    models.push((item.unit.clone(), ModelInstances::load_layers_with_worn_masks(&mut self.source, &paths, bind, &crate::map_actor::Posed::new(), &layers, true).map_err(|e| e.to_string()), paths.len()));
                 }
             }
             let mut list: Vec<&str> = clips.loco.iter().map(|r| r.2.as_str()).chain(clips.death.iter().chain(&clips.dead).map(|c| c.1.as_str())).collect();
@@ -2025,6 +2029,28 @@ mod tests {
         let unequipped = decode_worn_resilient(&items, "Warlock", &[("2hs".into(), "rarm".into())]).unwrap();
         assert_eq!(unequipped.family, "2hs");
         assert_eq!(unequipped.held, vec![(5, "data/hd/items/weapon/sword/two_handed_sword.json".into())]);
+    }
+
+    #[test]
+    fn world_grimoire_uses_bind_pose_and_authored_visible_layers() {
+        let grimoire_json = serde_json::json!({
+            "entities": [
+                {"components": [{"type": "SkeletonDefinitionComponent", "filename": "data/hd/items/dropped_items/skeleton/dropped_items_grimoire.skeleton"}]},
+                {"components": [{"type": "ModelDefinitionComponent", "filename": "data/hd/items/armor/grimoires/grimoire/grimoire.model", "visibleLayers": 8}]}
+            ]
+        });
+        let bytes = serde_json::to_vec(&grimoire_json).unwrap();
+        assert!(!crate::equip::has_player_item_animation(&bytes));
+        assert_eq!(
+            crate::equip::item_unit_layers(&bytes),
+            vec![("data/hd/items/armor/grimoires/grimoire/grimoire_lod0.model".into(), 8)]
+        );
+        let bow_json = serde_json::json!({
+            "entities": [
+                {"components": [{"type": "PlayerAttachedItemAnimationComponent", "stateMachineTable": []}]}
+            ]
+        });
+        assert!(crate::equip::has_player_item_animation(&serde_json::to_vec(&bow_json).unwrap()));
     }
 }
 
