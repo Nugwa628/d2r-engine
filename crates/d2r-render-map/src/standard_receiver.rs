@@ -126,6 +126,9 @@ impl StandardWindow {
         self.pipeline = colour(pipeline, false).clone();
         self.pipeline_mirrored = colour(pipeline, true).clone();
         self.depth = pipeline.prez.as_ref().map(|p| p.depth.clone());
+        self.inst = None;
+        self.bundle_calls = n;
+        self.chunk_calls = self.chunks.iter().map(|c| c.draws).collect();
         self.rebuild_floor_depth();
         self.transparent_pipeline = pipeline.transparent.clone();
         self.highlight_pipeline = pipeline.highlight.clone();
@@ -140,7 +143,6 @@ impl StandardWindow {
         // The receiver draws own no group 1 recipes: this window keeps the stand-in fade.
         self.ghost_rows = None;
         self.ghost = None;
-        self.inst = None;
         Ok(n)
     }
 }
