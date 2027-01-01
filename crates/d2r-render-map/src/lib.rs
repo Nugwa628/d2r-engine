@@ -27,6 +27,12 @@ mod dxc;
 pub mod precise_stage;
 #[cfg(feature = "map-traversal")]
 pub mod map_terrain;
+#[cfg(feature = "gpu")]
+pub mod scene_marks;
+#[cfg(feature = "map-traversal")]
+pub mod standard_instanced;
+#[cfg(feature = "map-traversal")]
+pub mod depth_copy;
 #[cfg(feature = "map-traversal")]
 pub mod map_atorder; // parts atorder (AT prepass order switch, terrain depth test)
 #[cfg(feature = "map-shadow")]

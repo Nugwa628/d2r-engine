@@ -11,6 +11,9 @@ pub use d2r_render_map::*;
 pub mod display;
 /// Faster lossless PNG settings for frame dumps (same decoded pixels).
 pub mod dump_png;
+pub mod card_lost;
+#[cfg(feature = "map-display")]
+pub mod final_direct;
 #[cfg(all(feature = "map-display", windows))]
 pub mod loss; // Part O device loss block (removed reason, VRAM segments, commit)
 /// DXGI device-loss diagnostics are unavailable on other platforms.

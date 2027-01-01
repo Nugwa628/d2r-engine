@@ -99,6 +99,7 @@ pub use warlock::strikes::StrikePose;
 mod preset; // receives_decals: preset decal points (diagnostics)
 mod missile_view;
 mod loot_pillars;
+pub(crate) mod memory_budget;
 /// When a side panel shifts `focus` laterally off the hero, sample the
 /// terrain elevation at the hero's own unshifted `ground_hd` rather than the shifted `focus`.
 /// `D2R_PANEL_CAMERA_HEIGHT_FIX=0` restores sampling at `*focus`.

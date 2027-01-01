@@ -46,6 +46,8 @@ pub mod caster_shared; // The player casters' shared part once per device, off t
 // The player hair weighted pass 0x2 + transparent resolve (uses the particle resolve type).
 #[cfg(feature = "map-shadow")]
 pub mod map_hair_weighted;
+#[cfg(feature = "gpu")]
+pub mod weighted_frame;
 // The original skin program (ActorSkin152) and its lookup compute; off by default.
 #[cfg(feature = "map-shadow")]
 pub mod map_skin;

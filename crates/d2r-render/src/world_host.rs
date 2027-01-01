@@ -96,6 +96,7 @@ pub mod decals;
 /// receives_decals: preset `DecalDefinitionComponent` decals on resident world terrain.
 #[cfg(feature = "map-viewer")]
 pub mod preset_decals;
+pub mod preset_table;
 /// load (step 5d-1): the avatar and monster loads beside the scene setup (pretrans).
 #[cfg(feature = "map-viewer")]
 pub mod load;

@@ -24,7 +24,7 @@ pub fn unchecked() -> bool {
 const DEFAULT_SHADER_MEMO_CAP: usize = 512;
 
 struct BoundedMemoBuckets<V> {
-    buckets: [std::collections::HashMap<[u8; 32], (V, u64)>; 4],
+    buckets: [std::collections::HashMap<[u8; 32], (V, u64)>; 5],
     cap: usize,
     next_tick: u64,
 }
@@ -170,7 +170,26 @@ pub fn memo_counts() -> (u64, u64) {
 ///
 /// Named WGSL shader slots pass through `shader.resolve_wgsl` when mod hooks are active; modded
 /// WGSL modules always use full wgpu runtime checks even when `D2R_SHADER_UNCHECKED=1`.
-pub fn module(device: &wgpu::Device, mut desc: wgpu::ShaderModuleDescriptor) -> wgpu::ShaderModule {
+pub fn game_checks() -> wgpu::ShaderRuntimeChecks {
+    wgpu::ShaderRuntimeChecks {
+        force_loop_bounding: false,
+        ..wgpu::ShaderRuntimeChecks::checked()
+    }
+}
+
+pub fn module(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor) -> wgpu::ShaderModule {
+    module_inner(device, desc, false)
+}
+
+pub fn game_module(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor) -> wgpu::ShaderModule {
+    module_inner(device, desc, true)
+}
+
+fn module_inner(
+    device: &wgpu::Device,
+    mut desc: wgpu::ShaderModuleDescriptor,
+    game_shader: bool,
+) -> wgpu::ShaderModule {
     if let wgpu::ShaderSource::Wgsl(text) = &desc.source {
         let slot = desc.label.unwrap_or("");
         let resolved = resolve_wgsl(slot, text);
@@ -182,14 +201,21 @@ pub fn module(device: &wgpu::Device, mut desc: wgpu::ShaderModuleDescriptor) -> 
             unreachable!()
         };
         let allow_unchecked = !modded && unchecked();
-        let kind = allow_unchecked as usize;
+        let use_game = !modded && !allow_unchecked && game_shader;
+        let kind = if allow_unchecked {
+            1
+        } else if use_game {
+            4
+        } else {
+            0
+        };
         let key = memo_on().then(|| wgsl_key(final_text));
         if let Some(k) = key.as_ref() {
             if let Some(module) = memo_get(device, kind, k) {
                 return module;
             }
         }
-        let module = module_new(device, desc, allow_unchecked);
+        let module = module_new_mode(device, desc, allow_unchecked, use_game);
         if let Some(k) = key {
             memo_put(device, kind, k, &module);
         }
@@ -204,7 +230,8 @@ pub fn module(device: &wgpu::Device, mut desc: wgpu::ShaderModuleDescriptor) -> 
             }
         }
     }
-    module_new(device, desc, unchecked())
+    let allow_unchecked = unchecked();
+    module_new_mode(device, desc, allow_unchecked, !allow_unchecked && game_shader)
 }
 
 /// naga's MSL writer refuses a module that still carries arithmetic controls, and Metal has no
@@ -227,18 +254,29 @@ pub fn lower_metal_arithmetic_controls(module: &mut naga::Module) -> Result<(), 
     Ok(())
 }
 
+fn module_new_mode(
+    device: &wgpu::Device,
+    desc: wgpu::ShaderModuleDescriptor,
+    allow_unchecked: bool,
+    use_game_checks: bool,
+) -> wgpu::ShaderModule {
+    if allow_unchecked {
+        // SAFETY: explicit experiment switch for pinned scene shader modules.
+        unsafe { device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) }
+    } else if use_game_checks {
+        // SAFETY: keeps all bounds checks; only disables forced loop-bounding counters on translated game shaders.
+        unsafe { device.create_shader_module_trusted(desc, game_checks()) }
+    } else {
+        device.create_shader_module(desc)
+    }
+}
+
 fn module_new(
     device: &wgpu::Device,
     desc: wgpu::ShaderModuleDescriptor,
     allow_unchecked: bool,
 ) -> wgpu::ShaderModule {
-    if allow_unchecked {
-        // SAFETY: the scene modules are the pinned original programs (or their fixed host companions);
-        // the switch is an explicit experiment.
-        unsafe { device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) }
-    } else {
-        device.create_shader_module(desc)
-    }
+    module_new_mode(device, desc, allow_unchecked, false)
 }
 
 /// Depth prepass and EQUAL color shaders can be linked separately. Keep their final
@@ -564,5 +602,52 @@ mod tests {
     fn clear_memo_is_idempotent() {
         let _ = clear_memo();
         assert_eq!(clear_memo(), 0);
+    }
+
+    #[test]
+    fn game_checks_disables_only_force_loop_bounding() {
+        const PROGRAM: &str = "@group(0) @binding(0) var<uniform> c: vec4<u32>;
+fn table(i: u32) -> u32 { var t = array<u32, 4>(3u, 1u, 4u, 1u); t[c.x] = 5u; return t[i]; }
+fn turns(n: u32) -> u32 { var i = 0u; loop { if (i >= n) { break; } i = i + 3u; } return i; }
+@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(f32(table(c.y) + turns(c.z))); }";
+
+        let compile = |checks: wgpu::ShaderRuntimeChecks| {
+            let module = naga::front::wgsl::parse_str(PROGRAM)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(PROGRAM)));
+            let info = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap();
+            let options = hlsl::Options {
+                shader_model: hlsl::ShaderModel::V6_0,
+                restrict_indexing: checks.bounds_checks,
+                force_loop_bounding: checks.force_loop_bounding,
+                ..Default::default()
+            };
+            let mut out = String::new();
+            hlsl::Writer::new(&mut out, &options, &hlsl::PipelineOptions::default())
+                .write(&module, &info, None)
+                .unwrap();
+            out
+        };
+
+        fn body<'a>(text: &'a str, name: &str) -> &'a str {
+            let from = text.find(&format!(" {name}(")).unwrap_or_else(|| panic!("{name}\n{text}"));
+            &text[from..from + text[from..].find("\n}").unwrap()]
+        }
+
+        let (game, own) = (game_checks(), wgpu::ShaderRuntimeChecks::checked());
+        assert!(!game.force_loop_bounding && own.force_loop_bounding);
+        assert_eq!(
+            format!("{:?}", wgpu::ShaderRuntimeChecks { force_loop_bounding: true, ..game }),
+            format!("{own:?}")
+        );
+
+        let (game_hlsl, own_hlsl) = (compile(game), compile(own));
+        assert!(body(&game_hlsl, "turns").contains("while(true)") && !game_hlsl.contains("loop_bound"), "{game_hlsl}");
+        assert!(body(&own_hlsl, "turns").contains("loop_bound"), "{own_hlsl}");
+        assert!(game_hlsl.contains("[min(uint("), "{game_hlsl}");
     }
 }

@@ -39,6 +39,11 @@ pub mod rect;
 pub mod hdr_pair;
 #[cfg(feature = "gpu")]
 pub mod shader_checks;
+#[cfg(feature = "gpu")]
+pub mod gpu_pose;
+#[cfg(feature = "gpu")]
+pub mod record_shift;
+pub mod dred;
 pub mod wgsl_hooks;
 /// Transient render-target pool (alias classes of non-overlapping extent targets).
 #[cfg(feature = "gpu")]
