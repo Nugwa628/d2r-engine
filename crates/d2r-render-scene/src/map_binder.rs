@@ -27,7 +27,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::host_jobs::upload_epoch::{RETIRE_LIMIT, poll_until};
+use crate::host_jobs::upload_epoch::{RETIRE_LIMIT, poll_until_with_waited};
 
 /// Kept by the constructor as well as each worker owner so partial construction reports its joins.
 #[derive(Clone, Default)]
@@ -352,6 +352,32 @@ enum Gate {
     Flag(Arc<std::sync::atomic::AtomicBool>),
     Frame(u64),
 }
+const DROPPER_IDLE_POLL_AFTER: std::time::Duration = std::time::Duration::from_millis(200);
+
+fn wait_for_gate(
+    limit: std::time::Duration,
+    mut ready: impl FnMut() -> bool,
+    mut idle_poll: Option<&mut dyn FnMut() -> Result<(), String>>,
+) -> Result<(), String> {
+    poll_until_with_waited("the GPU work of a released object", limit, |step, waited| {
+        if ready() {
+            return Ok(true);
+        }
+        if waited >= DROPPER_IDLE_POLL_AFTER {
+            if let Some(poll) = idle_poll.as_mut() {
+                poll()?;
+                if ready() {
+                    return Ok(true);
+                }
+            }
+            std::thread::sleep(step);
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok(ready())
+    })
+}
+
 impl Dropper {
     /// `queue`: release only after the GPU completed the work submitted before each drop.
     pub fn start(queue: Option<wgpu::Queue>) -> Self {
@@ -359,6 +385,15 @@ impl Dropper {
     }
 
     pub fn try_start(queue: Option<wgpu::Queue>, failures: WorkerFailures) -> std::io::Result<Self> {
+        Self::try_start_with_device(queue, None, failures)
+    }
+
+    /// Like [`Self::try_start`], with an optional device polled only after idle waits (`>= 200 ms`).
+    pub fn try_start_with_device(
+        queue: Option<wgpu::Queue>,
+        device: Option<wgpu::Device>,
+        failures: WorkerFailures,
+    ) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel::<(Gate, Box<dyn Send>)>();
         let frames_done = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let fd = frames_done.clone();
@@ -366,19 +401,22 @@ impl Dropper {
         let thread = std::thread::Builder::new()
             .name("900 dropper".into())
             .spawn(move || {
+                let mut poll_device = device.map(|d| {
+                    move || d.poll(wgpu::PollType::Poll).map(|_| ()).map_err(|e| format!("device poll failed: {e}"))
+                });
                 while let Ok((gate, v)) = rx.recv() {
-                    // Completion callbacks run on any thread's device poll (the
-                    // upload thread polls every 1 ms); bounded wait.
+                    // Completion callbacks normally run on another thread's poll; poll here only after idle waits.
                     let ready = || match &gate {
                         Gate::None => true,
                         Gate::Flag(done) => done.load(std::sync::atomic::Ordering::Acquire),
                         Gate::Frame(f) => fd.load(std::sync::atomic::Ordering::Acquire) >= *f,
                     };
-                    let waited = poll_until("the GPU work of a released object", RETIRE_LIMIT, |_| {
-                        if !ready() { std::thread::sleep(std::time::Duration::from_millis(1)); }
-                        Ok(ready())
-                    });
-                    if let Err(e) = waited { timeout.record(format!("900 dropper completion gate timed out: {e}")); }
+                    let waited = wait_for_gate(
+                        RETIRE_LIMIT,
+                        ready,
+                        poll_device.as_mut().map(|f| f as &mut dyn FnMut() -> Result<(), String>),
+                    );
+                    if let Err(e) = waited { timeout.record(format!("900 dropper completion gate failed: {e}")); }
                     drop(v);
                 }
             })?;
@@ -632,6 +670,55 @@ fn region_face(
         row["mesh"].as_u64()?.try_into().ok()?, row["material"].as_u64()?.try_into().ok()?,
     )?;
     Some(crate::map_shadows::caster_variant(cull, crate::map_standard::mirror_selector(&matrix)).cull_mode)
+}
+
+#[cfg(test)]
+mod dropper_idle_poll_tests {
+    use super::wait_for_gate;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[test]
+    fn fast_path_completes_without_idle_polling() {
+        let polls = AtomicUsize::new(0);
+        let checks = AtomicUsize::new(0);
+        let mut poll = || {
+            polls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        };
+        let res = wait_for_gate(
+            Duration::from_secs(2),
+            || checks.fetch_add(1, Ordering::Relaxed) >= 3,
+            Some(&mut poll),
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(polls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn idle_wait_polls_device_and_completes_gate() {
+        let done = AtomicBool::new(false);
+        let polls = AtomicUsize::new(0);
+        let mut poll = || {
+            polls.fetch_add(1, Ordering::Relaxed);
+            done.store(true, Ordering::Release);
+            Ok(())
+        };
+        let res = wait_for_gate(
+            Duration::from_secs(2),
+            || done.load(Ordering::Acquire),
+            Some(&mut poll),
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(polls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn idle_poll_error_is_surfaced_cleanly() {
+        let mut poll = || Err("device poll failed: device lost".to_owned());
+        let err = wait_for_gate(Duration::from_secs(2), || false, Some(&mut poll)).unwrap_err();
+        assert!(err.contains("device lost"), "{err}");
+    }
 }
 
 #[cfg(all(test, feature = "map-scene"))]

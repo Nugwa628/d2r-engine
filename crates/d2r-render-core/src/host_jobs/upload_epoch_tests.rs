@@ -169,3 +169,39 @@ fn a_failed_health_check_is_still_reported_after_settled_receipts() {
     device.poll();
     assert_eq!(epoch.after_poll(Duration::from_secs(5), || Ok(())), Err("store poll failed".into()));
 }
+
+#[test]
+fn poll_until_survives_single_standby_pause_exceeding_limit() {
+    let mut calls = 0usize;
+    let mut seen_waited = Vec::new();
+    let res = poll_until_with(
+        "standby object",
+        RETIRE_LIMIT,
+        |_, waited| {
+            calls += 1;
+            seen_waited.push(waited);
+            Ok(calls >= 2)
+        },
+        || Duration::from_millis(182_567),
+    );
+    assert_eq!(res, Ok(()));
+    assert_eq!(calls, 2);
+    assert_eq!(seen_waited, vec![Duration::ZERO, MAX_STEP_CREDIT]);
+}
+
+#[test]
+fn poll_until_still_times_out_on_continuous_active_hang() {
+    let mut calls = 0usize;
+    let err = poll_until_with(
+        "hung object",
+        RETIRE_LIMIT,
+        |_, _| {
+            calls += 1;
+            Ok(false)
+        },
+        || Duration::from_millis(500),
+    )
+    .unwrap_err();
+    assert_eq!(calls, 120);
+    assert!(err.contains("hung object not finished after 60000 ms"), "{err}");
+}

@@ -2314,7 +2314,7 @@ impl Scene {
         // The world spot shadow pass of the shadowCaster spots (prop receivers' t72 / CB6).
         let world_spot = if frontend_scene { None } else { super::world_spot_shadow::open(&dev, &args.root, caster_pipe.gate.clone(), receiver.as_ref()) };
         let binder = b9::Binder::try_start_with_alpha(b9::BinderKit { device: device.clone(), queue: queue.clone(), standard: standard_pipeline.clone(), casters: caster_pipe.clone(), receiver }, alpha_pipe.clone(), render_workers.clone())?;
-        let dropper = b9::Dropper::try_start(Some(queue.clone()), render_workers.clone())?;
+        let dropper = b9::Dropper::try_start_with_device(Some(queue.clone()), Some(device.clone()), render_workers.clone())?;
         let frames_done = dropper.frames_done();
         mark("shadow casters and AlphaThreshold", &mut split);
         super::stop::check("Scene::new after shadow casters and AlphaThreshold")?; // start

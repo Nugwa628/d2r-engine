@@ -9,24 +9,52 @@ const NOTE_AFTER: Duration = Duration::from_secs(2);
 const NOTE_EVERY: Duration = Duration::from_secs(5);
 /// One wait between two device polls.
 const STEP: Duration = Duration::from_millis(20);
+/// Cap one iteration's active credit so OS standby pauses do not exhaust the wait budget.
+const MAX_STEP_CREDIT: Duration = Duration::from_secs(2);
 
 /// Calls `step` (which waits at most the given time and polls the device) until it returns `Ok(true)`. A line after
 /// 2 s and then every 5 s; `Err` on the step's own error (a lost device) or after `limit`.
 pub fn poll_until(what: &str, limit: Duration, mut step: impl FnMut(Duration) -> Result<bool, String>) -> Result<(), String> {
-    let start = Instant::now();
+    poll_until_with_waited(what, limit, |s, _| step(s))
+}
+
+/// Like [`poll_until`], also passing the accumulated active (suspend-capped) wait duration to `step`.
+pub fn poll_until_with_waited(what: &str, limit: Duration, step: impl FnMut(Duration, Duration) -> Result<bool, String>) -> Result<(), String> {
+    let mut last = Instant::now();
+    poll_until_with(what, limit, step, || {
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(last);
+        last = now;
+        dt
+    })
+}
+
+fn poll_until_with(
+    what: &str,
+    limit: Duration,
+    mut step: impl FnMut(Duration, Duration) -> Result<bool, String>,
+    mut elapsed_step: impl FnMut() -> Duration,
+) -> Result<(), String> {
+    let mut waited = Duration::ZERO;
     let mut note = NOTE_AFTER;
     loop {
-        if step(STEP)? {
-            if start.elapsed() >= NOTE_AFTER {
-                eprintln!("renderer retirement: {what} finished after {:.1} s", start.elapsed().as_secs_f64());
+        if step(STEP, waited)? {
+            if waited >= NOTE_AFTER {
+                eprintln!("renderer retirement: {what} finished after {:.1} s", waited.as_secs_f64());
             }
             return Ok(());
         }
-        let waited = start.elapsed();
+        let dt = elapsed_step();
+        let paused = dt > MAX_STEP_CREDIT;
+        waited = waited.saturating_add(dt.min(MAX_STEP_CREDIT));
+        if paused {
+            eprintln!("renderer retirement: {what} resumed after a {:.1} s pause; continuing wait", dt.as_secs_f64());
+            note = waited + NOTE_EVERY;
+        }
         if waited >= limit {
             return Err(format!("{what} not finished after {} ms; the device reported no error", waited.as_millis()));
         }
-        if waited >= note {
+        if !paused && waited >= note {
             eprintln!("renderer retirement: still waiting for {what} after {:.0} s; the device reported no error", waited.as_secs_f64());
             note = waited + NOTE_EVERY;
         }
