@@ -2076,6 +2076,8 @@ pub mod dx12 {
                 }
                 PreciseMode::NagaIr => features,
             };
+            // Drop the optional stencil feature when the adapter lacks it; scene depth falls back to Depth32Float.
+            let features = features.difference(wgpu::Features::DEPTH32FLOAT_STENCIL8.difference(adapter.features()));
             if !adapter.features().contains(features) {
                 return Err(PreciseError::Device("adapter lacks requested features".into()));
             }

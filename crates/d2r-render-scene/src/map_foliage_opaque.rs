@@ -255,13 +255,16 @@ mod passes {
         if ps0.identity().dxbc_sha256 != PS0 {
             return Err(bad("ps_foliage_p key 0 differs from the admitted identity (WITHHELD)"));
         }
+        let foliage20 = candidate.draws()[first].foliage20;
+        let vertex = stages.vertex_of(foliage20).map_err(bad)?;
+        let vertex_inventory = if foliage20 { stages.vertex20_inventory() } else { stages.vertex_inventory() }.map_err(bad)?;
         let k1_inv = stages.pixel_inventory().map_err(bad)?;
         let k0_inv = shader::inspect_source(&ps0).map_err(bad)?;
         let (d0, d1) = (f::declarations(&k0_inv).map_err(bad)?, f::declarations(k1_inv).map_err(bad)?);
         if !key0_is_key1_without_t42(&d0, &d1) {
             return Err(bad("ps_foliage_p key 0 declarations are not key 1's without t42"));
         }
-        let vc = candidate.caller_contract(0, first, &stages.vertex_inventory().map_err(bad)?, &facts.grid).map_err(bad)?;
+        let vc = candidate.caller_contract(0, first, &vertex_inventory, &facts.grid).map_err(bad)?;
         let mut pc = candidate.caller_contract(1, first, k1_inv, &facts.grid).map_err(bad)?;
         pc.contract.resources.retain(|r| !(r.class == RegisterClass::ShaderResource && r.register == 42));
         for n in &mut pc.null_images {
@@ -269,12 +272,12 @@ mod passes {
         }
         let grid = &facts.grid;
         let cap = if u32::from_le_bytes(grid.count) >> 24 != 0 {
-            FoliageCapability::seal_unit_lights(stages.vertex(), &ps0, pc.null_images.clone(), &grid.count, &grid.indices, &grid.records)
+            FoliageCapability::seal_unit_lights(vertex, &ps0, pc.null_images.clone(), &grid.count, &grid.indices, &grid.records)
         } else {
-            FoliageCapability::seal(stages.vertex(), &ps0, pc.null_images.clone(), &grid.count)
+            FoliageCapability::seal(vertex, &ps0, pc.null_images.clone(), &grid.count)
         }
         .map_err(|e| bad(format!("Foliage23 seal (key 0): {e}")))?;
-        let opaque_pair = shader::prepare_foliage_graphics(stages.vertex(), &ps0, &vc.contract, &pc.contract, &f::draw_contract(), &f::target_contract(route), &cap).map_err(|e| bad(format!("Foliage23 key-0 pair: {e}")))?;
+        let opaque_pair = shader::prepare_foliage_graphics(vertex, &ps0, &vc.contract, &pc.contract, &f::draw_contract(), &f::target_contract(route), &cap).map_err(|e| bad(format!("Foliage23 key-0 pair: {e}")))?;
         Ok((parts(&opaque_pair, &pc.contract)?, warnings))
     }
 

@@ -117,7 +117,7 @@ mod open {
                 desc.backends = wgpu::Backends::METAL;
                 let instance = wgpu::Instance::new(desc);
                 let adapter = t::pollster_block(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None, apply_limit_buckets: false })).map_err(|e| e.to_string())?;
-                let o = ps::MetalPreciseOwner::open(&adapter, wgpu::DeviceDescriptor { label: Some("world Metal owner"), required_features: features | (adapter.features() & GHOSTLY_BLEND), required_limits: limits, memory_hints: memory_hints(), ..Default::default() }, ps::PreciseMode::NagaIr).map_err(|e| e.to_string())?;
+                let o = ps::MetalPreciseOwner::open(&adapter, wgpu::DeviceDescriptor { label: Some("world Metal owner"), required_features: features | (adapter.features() & (GHOSTLY_BLEND | crate::scene_marks::SCENE_STENCIL)), required_limits: limits, memory_hints: memory_hints(), ..Default::default() }, ps::PreciseMode::NagaIr).map_err(|e| e.to_string())?;
                 (instance, adapter, ps::PreciseOwner::Metal(o))
             }
         } else if backend == "vulkan" {
@@ -126,7 +126,7 @@ mod open {
             desc.backends = wgpu::Backends::VULKAN;
             let instance = wgpu::Instance::new(desc);
             let adapter = t::pollster_block(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None, apply_limit_buckets: false })).map_err(|e| e.to_string())?;
-            let o = vulkan_owner(&adapter, wgpu::DeviceDescriptor { label: Some(vulkan_label), required_features: features | (adapter.features() & GHOSTLY_BLEND), required_limits: limits, memory_hints: memory_hints(), ..Default::default() })?;
+            let o = vulkan_owner(&adapter, wgpu::DeviceDescriptor { label: Some(vulkan_label), required_features: features | (adapter.features() & (GHOSTLY_BLEND | crate::scene_marks::SCENE_STENCIL)), required_limits: limits, memory_hints: memory_hints(), ..Default::default() })?;
             #[cfg(not(target_vendor = "apple"))]
             {
                 (instance, adapter, ps::PreciseOwner::Vulkan(o))
@@ -150,7 +150,7 @@ mod open {
                     && std::env::var_os("D2R_FRAME_TRACE").is_some() {
                     features | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
                 } else { features };
-                let o = ps::dx12::Dx12PreciseOwner::open_with_memory(features | GHOSTLY_BLEND, limits, crate::timeline::instance_flags(), warp, /* bundles HOOK cut 5 */ ps::PreciseMode::NagaIr, memory_hints()).map_err(|e| e.to_string())?;
+                let o = ps::dx12::Dx12PreciseOwner::open_with_memory(features | GHOSTLY_BLEND | crate::scene_marks::SCENE_STENCIL, limits, crate::timeline::instance_flags(), warp, /* bundles HOOK cut 5 */ ps::PreciseMode::NagaIr, memory_hints()).map_err(|e| e.to_string())?;
                 (o.instance.clone(), o.adapter.clone(), ps::PreciseOwner::Dx12(o))
             }
         };
