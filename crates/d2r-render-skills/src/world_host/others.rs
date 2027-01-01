@@ -134,6 +134,13 @@ pub fn request_key(class: u8, worn: &[(String, String)]) -> String {
     format!("{class} {}", w.join(","))
 }
 
+// Compare only the sorted hand slots from request_key. A pending armor
+// or helm change does not prevent the resident weapon from playing its clip.
+fn requested_hands(key: &str) -> impl Iterator<Item = &str> {
+    let worn = key.split_once(' ').map_or("", |(_, worn)| worn);
+    worn.split(',').filter(|item| item.ends_with("@rarm") || item.ends_with("@larm"))
+}
+
 /// What the loader thread returns for one request.
 struct Loaded {
     request: String,
@@ -850,11 +857,21 @@ impl Others {
             }
             let Some((look, actor)) = unit.actor.as_mut() else { continue };
             actor.set_heading64(crate::heading64::on()); // The 64-step facing
-            let gait = pose_actor(look, actor, p.pose, unit.pose);
+            // Keep drawing the resident actor while its replacement loads. Apply only
+            // the stand for a new peer cast so the old family cannot consume its serial.
+            let pose = match p.pose {
+                OtherPlayerPose::Cast { skill, stand, .. }
+                    if p.class == 7 && p.generation != 0 && p.corpse_of.is_none()
+                        && unit.request != request && crate::classfx::warlock_peer_needs_hands(skill)
+                        && cast::starts(p.pose, unit.pose)
+                        && requested_hands(&unit.request).ne(requested_hands(&request)) => OtherPlayerPose::Loco(stand),
+                pose => pose,
+            };
+            let gait = pose_actor(look, actor, pose, unit.pose);
             let moving = gait.is_some_and(Locomotion::moving);
             // A new cast serial starts the skill's clip once (one log line).
-            if cast::starts(p.pose, unit.pose) {
-                if let OtherPlayerPose::Cast { skill, serial, target_hd, rates, .. } = p.pose {
+            if cast::starts(pose, unit.pose) {
+                if let OtherPlayerPose::Cast { skill, serial, target_hd, rates, .. } = pose {
                     match cast::start(look, actor, skill, target_hd, p.class, rates) {
                         Ok((clip, d, line)) => {
                             println!("world other player {} cast serial {serial}: {line}", p.id);
@@ -868,7 +885,7 @@ impl Others {
                     unit.cast_consumed = unit.cast.is_some();
                 }
             }
-            unit.pose = Some(p.pose);
+            unit.pose = Some(pose);
             if p.corpse_of.is_some() || !matches!(p.pose, OtherPlayerPose::Loco(_)) {
                 unit.local_war_cry = None;
             }
@@ -1495,6 +1512,247 @@ fn decode_worn_resilient(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "installed Warlock locomotion and action clips, serial CPU batch"]
+    fn installed_pending_mirrored_cast_follows_the_current_pose_on_return() {
+        let root = PathBuf::from(std::env::var_os("D2R_ROOT").expect("D2R_ROOT"));
+        d2r_assets::gamefiles::init_from_env().expect("installed game data");
+        let mut loader = Loader::open(&root).unwrap();
+        let flail = vec![("fla".into(), "rarm".into())];
+        let bow = vec![("sbw".into(), "rarm".into())];
+        let full = loader.load(7, &flail).0.unwrap();
+        assert!(full.actions_ready);
+        let mut actors = Others::new(root);
+        actors.looks.insert(request_key(7, &flail), LookState::Ready(full));
+        actors.looks.insert(request_key(7, &bow), LookState::Loading);
+        let stand = crate::locomotion::HeroMotion { mode: Locomotion::Neutral, rate: 1. };
+        let cast = |serial| OtherPlayerPose::Cast {
+            skill: 392, serial, level: Some(15), target_hd: Some([28., 24.]), rates: None, stand,
+        };
+        let mut peer = OtherPlayer {
+            id: 9, generation: 1, class: 7, ground_hd: [20., 24.], worn: flail.clone(),
+            corpse_of: None, pose: OtherPlayerPose::Loco(stand),
+        };
+        let sample = |actors: &mut Others, p: &OtherPlayer| {
+            actors.sample(std::slice::from_ref(p), &|_, _| Some(3.), 0.);
+            let played = actors.cast_anchor(p.id).unwrap().cast.map(|c| (c.serial, c.clip));
+            (played, actors.actor(p.id).unwrap().action_stamp())
+        };
+        assert_eq!(sample(&mut actors, &peer), (None, None));
+        // A cancelled cast cannot be recovered by returning to the resident weapon.
+        peer.worn = bow.clone();
+        peer.pose = cast(1);
+        assert_eq!(sample(&mut actors, &peer), (None, None));
+        peer.pose = OtherPlayerPose::Loco(stand);
+        assert_eq!(sample(&mut actors, &peer), (None, None));
+        peer.worn = flail.clone();
+        assert_eq!(sample(&mut actors, &peer), (None, None));
+        // The current serial alone can start when the resident look matches again.
+        peer.worn = bow.clone();
+        for serial in [2, 3, 3] {
+            peer.pose = cast(serial);
+            assert_eq!(sample(&mut actors, &peer), (None, None));
+        }
+        peer.worn = flail.clone();
+        let playing = sample(&mut actors, &peer);
+        assert_eq!(playing.0, Some((3, "1hs_MirroredBlades_A1".to_string())));
+        assert!(playing.1.is_some());
+        // A consumed serial must not restart. A pending successor leaves it playing.
+        peer.worn = bow.clone();
+        assert_eq!(sample(&mut actors, &peer), playing);
+        peer.worn = flail;
+        assert_eq!(sample(&mut actors, &peer), playing);
+        peer.worn = bow;
+        peer.pose = cast(4);
+        assert_eq!(sample(&mut actors, &peer), playing);
+        // Only a helmet is pending now. The resident flail is the correct weapon.
+        peer.worn = vec![("cap".into(), "head".into()), ("fla".into(), "rarm".into())];
+        actors.looks.insert(request_key(7, &peer.worn), LookState::Loading);
+        let same_hands = sample(&mut actors, &peer);
+        assert_eq!(same_hands.0, Some((4, "1hs_MirroredBlades_A1".to_string())));
+        assert_eq!(sample(&mut actors, &peer), same_hands);
+    }
+
+    #[test]
+    #[ignore = "installed Warlock locomotion and action clips, serial CPU batch"]
+    fn installed_local_echo_waits_for_both_hands_and_action_clips() {
+        let root = PathBuf::from(std::env::var_os("D2R_ROOT").expect("D2R_ROOT"));
+        d2r_assets::gamefiles::init_from_env().expect("installed game data");
+        let mut loader = Loader::open(&root).unwrap();
+        let dagger = vec![("7dg".into(), "rarm".into()), ("waf".into(), "larm".into())];
+        let flail = vec![("fla".into(), "rarm".into()), ("uit".into(), "larm".into())];
+        let first = loader.load(7, &dagger).0.unwrap();
+        let early = loader.load_loco(7, &flail).0.unwrap();
+        let full = loader.actions(&early).unwrap();
+        assert!(first.actions_ready && !early.actions_ready && full.actions_ready);
+        let mut actors = Others::new(root);
+        let key = request_key(7, &flail);
+        actors.looks.insert(request_key(7, &dagger), LookState::Ready(first));
+        actors.looks.insert(key.clone(), LookState::Loading);
+        let stand = crate::locomotion::HeroMotion { mode: Locomotion::Neutral, rate: 1. };
+        let mut hero = OtherPlayer {
+            id: 1, generation: 0, class: 7, ground_hd: [20., 24.], worn: dagger.clone(),
+            corpse_of: None, pose: OtherPlayerPose::Loco(stand),
+        };
+        let sample = |actors: &mut Others, p: &OtherPlayer| {
+            actors.sample(std::slice::from_ref(p), &|_, _| Some(3.), 0.);
+        };
+        let dispatch = |actors: &mut Others, p: &OtherPlayer| {
+            if !actors.local_action_hands_ready(p.id, p.class, &p.worn) {
+                return None;
+            }
+            actors.action_timed(p.id, 388, Some([28., 3., 24.]), None).unwrap();
+            actors.actor(p.id).unwrap().action().map(str::to_owned)
+        };
+        sample(&mut actors, &hero);
+        assert!(actors.local_action_hands_ready(hero.id, hero.class, &dagger));
+        let mut cosmetic = dagger.clone();
+        cosmetic.push(("cap".into(), "head".into()));
+        assert!(actors.local_action_hands_ready(hero.id, hero.class, &cosmetic));
+        hero.worn = flail;
+        sample(&mut actors, &hero);
+        assert_eq!(actors.look(hero.id).unwrap().1, "1ht");
+        assert_eq!(dispatch(&mut actors, &hero), None, "old hands must not consume the local cast");
+        assert!(actors.actor(hero.id).unwrap().action().is_none());
+        actors.looks.insert(key.clone(), LookState::Ready(early));
+        sample(&mut actors, &hero);
+        assert_eq!(actors.look(hero.id).unwrap().1, "1hs");
+        assert_eq!(dispatch(&mut actors, &hero), None, "locomotion alone is insufficient");
+        actors.looks.insert(key, LookState::Ready(full));
+        sample(&mut actors, &hero);
+        assert_eq!(dispatch(&mut actors, &hero).as_deref(), Some("1hs_cast"));
+        let stamp = actors.actor(hero.id).unwrap().action_stamp();
+        sample(&mut actors, &hero);
+        assert_eq!(actors.actor(hero.id).unwrap().action_stamp(), stamp);
+        hero.worn = dagger;
+        assert!(!actors.local_action_hands_ready(hero.id, hero.class, &hero.worn));
+        sample(&mut actors, &hero);
+        assert_eq!(dispatch(&mut actors, &hero).as_deref(), Some("1ht_cast"));
+    }
+
+    #[test]
+    #[ignore = "installed Warlock locomotion and action clips, serial CPU batch"]
+    fn installed_adjacent_peer_casts_follow_the_requested_weapon() {
+        let root = PathBuf::from(std::env::var_os("D2R_ROOT").expect("D2R_ROOT"));
+        d2r_assets::gamefiles::init_from_env().expect("installed game data");
+        let mut loader = Loader::open(&root).unwrap();
+        let flail = vec![("fla".into(), "rarm".into())];
+        let dagger = vec![("dgr".into(), "rarm".into())];
+        let old = loader.load(7, &flail).0.unwrap();
+        let new = loader.load(7, &dagger).0.unwrap();
+        assert!(old.actions_ready && new.actions_ready);
+
+        let mut failures = Vec::new();
+        for skill in [388, 390, 391, 399, 402] {
+            let (from, to) = if skill == 391 {
+                ("1hs_skill4_A1", "1ht_skill4_A1")
+            } else {
+                ("1hs_cast", "1ht_cast")
+            };
+            assert_eq!(old.actions.for_skill(skill).unwrap().1, from);
+            assert_eq!(new.actions.for_skill(skill).unwrap().1, to);
+            let mut actors = Others::new(root.clone());
+            let key = request_key(7, &dagger);
+            actors
+                .looks
+                .insert(request_key(7, &flail), LookState::Ready(old.clone()));
+            actors.looks.insert(key.clone(), LookState::Loading);
+            let stand = crate::locomotion::HeroMotion {
+                mode: Locomotion::Neutral,
+                rate: 1.,
+            };
+            let mut peer = OtherPlayer {
+                id: 9,
+                generation: 1,
+                class: 7,
+                ground_hd: [20., 24.],
+                worn: flail.clone(),
+                corpse_of: None,
+                pose: OtherPlayerPose::Loco(stand),
+            };
+            let sample = |actors: &mut Others, p: &OtherPlayer| {
+                actors.sample(std::slice::from_ref(p), &|_, _| Some(3.), 0.);
+                actors.cast_anchor(p.id).unwrap().cast
+            };
+            assert!(sample(&mut actors, &peer).is_none());
+            assert_eq!(actors.look(peer.id).unwrap().1, "1hs");
+            // The old actor can still draw, but the new cast belongs to the dagger.
+            peer.worn = dagger.clone();
+            peer.pose = OtherPlayerPose::Cast {
+                skill,
+                serial: 1,
+                level: Some(15),
+                target_hd: Some([28., 24.]),
+                rates: None,
+                stand,
+            };
+            let pending = sample(&mut actors, &peer);
+            actors.looks.insert(key, LookState::Ready(new.clone()));
+            let ready = sample(&mut actors, &peer);
+
+            assert_eq!(actors.look(peer.id).unwrap().1, "1ht");
+            let stamp = actors.actor(peer.id).unwrap().action_stamp();
+            let repeated = sample(&mut actors, &peer);
+            if pending.is_some()
+                || !ready
+                    .as_ref()
+                    .is_some_and(|p| p.serial == 1 && p.skill == skill && p.clip == to)
+                || ready != repeated
+                || actors.actor(peer.id).unwrap().action_stamp() != stamp
+            {
+                failures.push((skill, pending, ready, repeated));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "pending, ready and replay casts by skill: {failures:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "installed Warlock locomotion and action clips, serial CPU batch"]
+    fn installed_new_mirrored_cast_waits_for_the_requested_weapon() {
+        let root = PathBuf::from(std::env::var_os("D2R_ROOT").expect("D2R_ROOT"));
+        d2r_assets::gamefiles::init_from_env().expect("installed game data");
+        let mut loader = Loader::open(&root).unwrap();
+        let flail = vec![("fla".into(), "rarm".into())];
+        let bow = vec![("sbw".into(), "rarm".into())];
+        let old = loader.load(7, &flail).0.unwrap();
+        let new = loader.load(7, &bow).0.unwrap();
+        assert!(old.actions_ready && new.actions_ready);
+        assert_eq!(old.actions.for_skill(392).unwrap().1, "1hs_MirroredBlades_A1");
+        assert_eq!(new.actions.for_skill(392).unwrap().1, "bow_skill3_A1");
+        let mut actors = Others::new(root);
+        let key = request_key(7, &bow);
+        actors.looks.insert(request_key(7, &flail), LookState::Ready(old));
+        actors.looks.insert(key.clone(), LookState::Loading);
+        let stand = crate::locomotion::HeroMotion { mode: Locomotion::Neutral, rate: 1. };
+        let mut peer = OtherPlayer {
+            id: 9, generation: 1, class: 7, ground_hd: [20., 24.], worn: flail,
+            corpse_of: None, pose: OtherPlayerPose::Loco(stand),
+        };
+        let sample = |actors: &mut Others, p: &OtherPlayer| {
+            actors.sample(std::slice::from_ref(p), &|_, _| Some(3.), 0.);
+            actors.cast_anchor(p.id).unwrap().cast
+        };
+        assert!(sample(&mut actors, &peer).is_none());
+        assert_eq!(actors.look(peer.id).unwrap().1, "1hs");
+        // The old actor can still draw, but the new cast belongs to the bow.
+        peer.worn = bow;
+        peer.pose = OtherPlayerPose::Cast {
+            skill: 392, serial: 1, level: Some(15), target_hd: Some([28., 24.]), rates: None, stand,
+        };
+        let pending = sample(&mut actors, &peer);
+        actors.looks.insert(key, LookState::Ready(new));
+        let ready = sample(&mut actors, &peer);
+        assert_eq!(pending, None, "new cast consumed by the previous weapon, ready={ready:?}");
+        let played = ready.expect("cast must survive the pending weapon change");
+        assert_eq!((played.serial, played.clip.as_str()), (1, "bow_skill3_A1"));
+        let stamp = actors.actor(peer.id).unwrap().action_stamp();
+        assert_eq!(sample(&mut actors, &peer), Some(played));
+        assert_eq!(actors.actor(peer.id).unwrap().action_stamp(), stamp);
+    }
 
     #[test]
     #[ignore = "installed Warlock locomotion and action clips, serial CPU batch"]

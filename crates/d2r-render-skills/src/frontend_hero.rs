@@ -73,12 +73,26 @@ pub struct HeldItem {
     pub slot: u32,
     pub unit: String,
     pub socket: &'static str,
-    /// LOD-0 models of the item unit.
+    /// Resolved physical models of the held item unit.
     pub models: Vec<String>,
     /// Row-vector attachment local (scale, then translation; the class override may rotate).
     pub local: [f32; 16],
     /// "class override", "slot default" or "socket".
     pub placement: &'static str,
+}
+
+impl HeldItem {
+    /// Physical view of a model component in declaration order. An explicit
+    /// view must match exactly, even when another view has the same stem.
+    pub fn component_view(&self, index: usize, declared: &str) -> Option<&str> {
+        use crate::map_cows::item_view_stem;
+        let view = self.models.get(index)?.as_str();
+        let stem = item_view_stem(view)?;
+        if item_view_stem(declared).is_some() {
+            return (view == declared).then_some(view);
+        }
+        (stem == declared.strip_suffix(".model")?).then_some(view)
+    }
 }
 
 /// A resolved front-end hero.

@@ -368,11 +368,174 @@ pub enum Step {
     Start,
 }
 
+// A cached action can still have an anchor while its floor is unavailable.
+// Do not consume a late strike target against the last drawn assignment.
+fn human_cast_anchor(
+    others: &crate::world_host::others::Others, player: &OtherPlayer, skill: u32, serial: Option<u32>,
+) -> Option<crate::world_host::others::OtherCastAnchor> {
+    let serial = serial?;
+    if (player.class == 7 || skill == crate::classfx::warlock_blades::MIRRORED_BLADES)
+        && crate::classfx::warlock_peer_needs_aim(skill)
+        && (player.generation == 0 || player.corpse_of.is_some()
+            || others.unit_overlay_pose(player.id, player.generation).is_none())
+    {
+        return None;
+    }
+    others.cast_anchor(player.id).filter(|a| {
+        a.cast.as_ref().is_some_and(|c| c.serial == serial && c.skill == skill)
+    })
+}
+
+#[test]
+#[ignore = "installed GameFiles and full Warlock action clips, CPU only"]
+fn installed_adjacent_peer_aim_requires_a_drawn_assignment() {
+    use crate::locomotion::{HeroMotion, Locomotion};
+    use crate::world_host::others::Others;
+    use std::time::{Duration, Instant};
+
+    let _game = d2r_assets::gamefiles::require();
+    let mut actors = Others::new(std::path::PathBuf::new());
+    let mut player = OtherPlayer {
+        id: 9,
+        generation: 3,
+        class: 7,
+        ground_hd: [20., 24.],
+        corpse_of: None,
+        pose: OtherPlayerPose::Loco(HeroMotion {
+            mode: Locomotion::Neutral,
+            rate: 1.,
+        }),
+        worn: vec![("dgr".into(), "rarm".into())],
+    };
+    actors.prewarm(player.class, &player.worn);
+    let start = Instant::now();
+    while !actors.actions_settled() {
+        assert!(start.elapsed() < Duration::from_secs(600), "look not ready");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let mut failures = Vec::new();
+    for skill in [390, 399, 402] {
+        player.id = skill;
+        player.pose = OtherPlayerPose::Loco(HeroMotion {
+            mode: Locomotion::Neutral,
+            rate: 1.,
+        });
+        actors.sample(std::slice::from_ref(&player), &|_, _| Some(3.), 0.);
+        let mut host = OtherCasts::default();
+        let mut sample = |actors: &mut Others,
+                          p: &mut OtherPlayer,
+                          serial,
+                          floor: Option<f32>,
+                          target_hd,
+                          dt| {
+            p.pose = OtherPlayerPose::Cast {
+                skill,
+                serial,
+                level: Some(15),
+                target_hd,
+                rates: None,
+                stand: HeroMotion {
+                    mode: Locomotion::Neutral,
+                    rate: 1.,
+                },
+            };
+            actors.sample(std::slice::from_ref(p), &|_, _| floor, dt);
+            let drawn = human_cast_anchor(actors, p, skill, Some(serial)).is_some();
+            let ready = peer_cast_ready(skill, target_hd, drawn);
+            host.peer_step(p.id, Some(serial), ready, drawn, dt)
+        };
+        let point = Some([28., 24.]);
+        let floor = Some(3.);
+        assert_eq!(
+            sample(&mut actors, &mut player, 1, floor, None, 0.01),
+            (Step::Wait, false)
+        );
+
+        let before = actors.cast_anchor(player.id).unwrap().cast.unwrap();
+        assert_eq!((before.skill, before.clip.as_str()), (skill, "1ht_cast"));
+        let gap = sample(&mut actors, &mut player, 1, None, point, 0.01);
+        assert!(
+            actors
+                .unit_overlay_pose(player.id, player.generation)
+                .is_none()
+        );
+        assert_eq!(actors.cast_anchor(player.id).unwrap().cast, Some(before));
+        let returned = sample(&mut actors, &mut player, 1, floor, point, 0.01);
+        let repeated = sample(&mut actors, &mut player, 1, floor, point, 0.01);
+        if gap != (Step::Wait, false)
+            || returned != (Step::Start, true)
+            || repeated != (Step::Idle, false)
+        {
+            failures.push((skill, gap, returned, repeated));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "gap, returned and replay effects by skill: {failures:?}"
+    );
+}
+
+#[test]
+#[ignore = "installed GameFiles and full Warlock action clips, CPU only"]
+fn installed_mirrored_peer_aim_requires_a_drawn_assignment() {
+    use crate::classfx::warlock_blades::MIRRORED_BLADES;
+    use crate::locomotion::{HeroMotion, Locomotion};
+    use crate::world_host::others::Others;
+    use std::time::{Duration, Instant};
+
+    let _game = d2r_assets::gamefiles::require();
+    let mut actors = Others::new(std::path::PathBuf::new());
+    let mut player = OtherPlayer {
+        id: 9, generation: 3, class: 7, ground_hd: [20., 24.], corpse_of: None,
+        pose: OtherPlayerPose::Loco(HeroMotion { mode: Locomotion::Neutral, rate: 1. }),
+        worn: vec![("sbw".into(), "rarm".into())],
+    };
+    actors.prewarm(player.class, &player.worn);
+    let start = Instant::now();
+    while !actors.actions_settled() {
+        assert!(start.elapsed() < Duration::from_secs(600), "look not ready");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut host = OtherCasts::default();
+    let mut sample = |actors: &mut Others, p: &mut OtherPlayer, serial, floor: Option<f32>, target_hd, dt| {
+        p.pose = OtherPlayerPose::Cast {
+            skill: MIRRORED_BLADES, serial, level: Some(15), target_hd, rates: None,
+            stand: HeroMotion { mode: Locomotion::Neutral, rate: 1. },
+        };
+        actors.sample(std::slice::from_ref(p), &|_, _| floor, dt);
+        let drawn = human_cast_anchor(actors, p, MIRRORED_BLADES, Some(serial)).is_some();
+        let ready = peer_cast_ready(MIRRORED_BLADES, target_hd, drawn);
+        host.peer_step(p.id, Some(serial), ready, drawn, dt)
+    };
+    let point = Some([28., 24.]);
+    let floor = Some(3.);
+    assert_eq!(sample(&mut actors, &mut player, 1, floor, None, 0.01), (Step::Wait, false));
+    let before = actors.cast_anchor(player.id).unwrap().cast.unwrap();
+    assert_eq!((before.serial, before.clip.as_str()), (1, "bow_skill3_A1"));
+    assert!(human_cast_anchor(&actors, &player, MIRRORED_BLADES, Some(2)).is_none());
+    assert_eq!(sample(&mut actors, &mut player, 1, None, point, 0.01), (Step::Wait, false));
+    assert_eq!(actors.cast_anchor(player.id).unwrap().cast, Some(before));
+    assert_eq!(sample(&mut actors, &mut player, 1, floor, point, 0.01), (Step::Start, true));
+    assert_eq!(sample(&mut actors, &mut player, 1, floor, point, 0.01), (Step::Idle, false));
+    player.generation += 1;
+    assert!(human_cast_anchor(&actors, &player, MIRRORED_BLADES, Some(1)).is_none());
+
+    // A valid floor and assignment cannot revive an expired action.
+    assert_eq!(sample(&mut actors, &mut player, 2, floor, None, 0.01), (Step::Wait, false));
+    let duration = actors.cast_anchor(player.id).unwrap().cast.unwrap().duration;
+    assert!(duration > 0. && duration < WAIT_S - 0.02);
+    assert_eq!(sample(&mut actors, &mut player, 2, floor, point, duration), (Step::Wait, false));
+    assert!(actors.unit_overlay_pose(player.id, player.generation).is_some());
+    assert!(actors.cast_anchor(player.id).unwrap().cast.is_none());
+    assert_eq!(sample(&mut actors, &mut player, 2, floor, point, WAIT_S), (Step::Withhold, false));
+    assert_eq!(sample(&mut actors, &mut player, 3, floor, point, 0.01), (Step::Start, false));
+}
+
 // An unresolved unit target can acquire its point while the clip is playing.
 // Ground effects must not inherit the caster's position while that point is missing.
 fn peer_cast_ready(skill: u32, target_hd: Option<[f32; 2]>, playing: bool) -> bool {
-    use crate::classfx::{warlock_blades::BLADE_WARP, warlock_eldritch::{ABYSS, MIASMA_CHAINS}};
-    playing && (target_hd.is_some() || !matches!(skill, BLADE_WARP | ABYSS | MIASMA_CHAINS))
+    playing && (target_hd.is_some() || !crate::classfx::warlock_peer_needs_aim(skill))
 }
 
 impl OtherCasts {
@@ -580,8 +743,8 @@ impl OtherCasts {
                     && !crate::classfx::barbarian_warcries::other_state_cast(skill) // State 174 draws it
                     && !is_retail_cyclone_armor(skill)
             });
-            let anchor = serial.and_then(|_| others.cast_anchor(p.id));
-            let play = anchor.as_ref().and_then(|a| a.cast.clone()).filter(|k| Some(k.serial) == serial && k.skill == skill);
+            let anchor = human_cast_anchor(others, p, skill, serial);
+            let play = anchor.as_ref().and_then(|a| a.cast.clone());
             let shaped = if play.is_none() && serial.is_some() && crate::shapeshift::is_shaped(p.id) {
                 crate::shapeshift::other_shaped_cast_anchor(p.id, skill, target_hd, &cows_clip_s, floor)
             } else {
@@ -1097,6 +1260,25 @@ fn installed_chains_root_requires_the_current_ready_assignment() {
     assert_eq!(generation(&actors, 4), Some(4));
     let stale = generation(&actors, 3);
     assert_eq!((absent, stale), (None, None));
+}
+
+#[test]
+fn mirrored_peer_strikes_wait_for_the_cast_target() {
+    use crate::classfx::warlock_blades::MIRRORED_BLADES;
+    let mut host = OtherCasts::default();
+    let mut sample = |serial, target, playing, dt| {
+        let ready = peer_cast_ready(MIRRORED_BLADES, target, playing);
+        host.peer_step(9, serial, ready, playing, dt)
+    };
+    let aim = Some([28., 24.]);
+    assert_eq!(sample(Some(1), None, true, 0.01), (Step::Wait, false));
+    assert_eq!(sample(Some(1), aim, true, 0.01), (Step::Start, true));
+    assert_eq!(sample(Some(1), aim, true, 0.01), (Step::Idle, false));
+    assert_eq!(sample(Some(2), None, true, 0.01), (Step::Wait, false));
+    assert_eq!(sample(None, None, false, 0.01), (Step::Idle, false));
+    assert_eq!(sample(Some(3), aim, true, 0.01), (Step::Start, false));
+    assert_eq!(sample(Some(4), None, true, WAIT_S + 0.01), (Step::Withhold, false));
+    assert_eq!(sample(Some(4), aim, true, 0.01), (Step::Idle, false));
 }
 
 #[test]

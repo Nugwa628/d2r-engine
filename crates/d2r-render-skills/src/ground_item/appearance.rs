@@ -173,7 +173,7 @@ impl Appearance {
         let asset = src.read(unit)?;
         let def = read_actor_definition(asset.bytes(), "")?;
         let json: Value = serde_json::from_slice(asset.bytes())?;
-        let paths = crate::map_cows::item_models(asset.bytes())?;
+        let paths = crate::map_cows::item_models_lod0(asset.bytes())?;
         let key = (def.skeleton.clone(), def.state_machine.clone());
         let use_cap_skin = use_authored_filename && unit == cap_ground::ENTITY;
         let use_gold_skin = use_authored_filename && gold_ground::ENTITIES.contains(&unit);

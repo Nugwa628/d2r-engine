@@ -1538,6 +1538,14 @@ impl WorldFrameHost for WorldScene {
         self.motion = motion;
     }
 
+    fn local_action_hands_ready(&self, player: u32, class: u8, worn: &[(String, String)]) -> bool {
+        if !crate::equip::on() || !super::others::on() {
+            return true;
+        }
+        self.local_hero.is_some_and(|h| h.player == player && h.class == class)
+            && self.scene.others.as_ref().is_some_and(|o| o.local_action_hands_ready(player, class, worn))
+    }
+
     fn set_local_worn(&mut self, worn: Option<Vec<(String, String)>>) {
         if self.equip.set_worn(worn) {
             self.set_whirlwind_owner(None);

@@ -157,6 +157,13 @@ struct BundleState {
     /// (`LazyBundle::validated`); a flush writes them as marks.
     validated: HashSet<String>,
     dirty: bool,
+    // Snapshot encoding and file replacement run outside the slot lock. An
+    // overlapping trim must leave that snapshot available to subsequent stores.
+    publishing: bool,
+    release_requested: bool,
+    // A cold slot loaded solely to restore a hit already reflects the trim's
+    // aging pass. Every snapshot of this base, including retries, must keep it.
+    preserve_ages: bool,
     legacy_to_prune: Vec<PathBuf>,
     /// Archive keys of a record not of the running identity that loaded this run (it is
     /// the running identity's: kept with age 0).
@@ -191,6 +198,9 @@ impl BundleState {
             lazy,
             validated,
             dirty: false,
+            publishing: false,
+            release_requested: false,
+            preserve_ages: false,
             legacy_to_prune: Vec::new(),
             touched: HashSet::new(),
             rewritten: false,
@@ -485,10 +495,7 @@ fn next_meta<'a>(ident: Option<&'a str>, age: u8, marked: bool, touched: bool, c
     (age < LEGACY_RUNS).then_some((ident, age + 1))
 }
 
-/// The v3 archive written under the converter identity `current`: `new` (this run's stored
-/// and migrated entries, marked per `validated`, age 0) plus the read archive's records that
-/// [`next_meta`] keeps, copied as they are (pool shaders remapped; nothing rebuilt or parsed).
-/// Prints one line when a record was aged or dropped.
+#[cfg(test)]
 fn encode_bundle_v3(
     lz: Option<&LazyBundle>,
     new: &HashMap<String, Vec<u8>>,
@@ -496,12 +503,31 @@ fn encode_bundle_v3(
     touched: &HashSet<String>,
     current: &str,
 ) -> Option<Vec<u8>> {
+    encode_bundle_v3_with_aging(lz, new, validated, touched, current, false)
+}
+
+/// The v3 archive written under the converter identity `current`: `new` (this run's stored
+/// and migrated entries, marked per `validated`, age 0) plus the read archive's records that
+/// [`next_meta`] keeps, copied as they are (pool shaders remapped; nothing rebuilt or parsed).
+/// Prints one line when a record was aged or dropped.
+fn encode_bundle_v3_with_aging(
+    lz: Option<&LazyBundle>,
+    new: &HashMap<String, Vec<u8>>,
+    validated: &HashSet<String>,
+    touched: &HashSet<String>,
+    current: &str,
+    preserve_ages: bool,
+) -> Option<Vec<u8>> {
     // (key, Some((identity, age)) for an archive record, None for a new entry)
     let mut keys: Vec<(&str, Option<(Option<&str>, u8)>)> = new.keys().map(|k| (k.as_str(), None)).collect();
     let (mut kept, mut aging, mut unmarked, mut expired) = (0usize, 0usize, 0usize, 0usize);
     if let Some(l) = lz {
         for k in l.index.keys().filter(|k| !new.contains_key(*k)) {
             let (ident, age) = l.meta(k);
+            if preserve_ages && l.validated.contains(k) && !touched.contains(k) && ident != Some(current) {
+                keys.push((k.as_str(), Some((ident, age))));
+                continue;
+            }
             match next_meta(ident, age, l.validated.contains(k), touched.contains(k), current) {
                 Some(m) => {
                     if m.1 == 0 {
@@ -871,6 +897,10 @@ impl LazyBundle {
     /// rebuilt without its digest field unless `digest`: a load never hashes; the digest is computed
     /// only to write the entry out again (a flush, cache build time).
     fn entry(&self, key: &str, digest: bool) -> Option<(Vec<u8>, usize)> {
+        self.entry_with_prefix(key, digest, false)
+    }
+
+    fn entry_with_prefix(&self, key: &str, digest: bool, recoverable: bool) -> Option<(Vec<u8>, usize)> {
         match *self.index.get(key)? {
             LazyRec::Raw { at, len } => Some((self.plain[at..at + len].to_vec(), 64)),
             LazyRec::Pooled { v, f, at, len } => {
@@ -885,6 +915,12 @@ impl LazyBundle {
                 };
                 let [a, b, c] = first;
                 let [d, e, f] = second;
+                // Reserve the digest field in the same allocation only when
+                // this row can expire before validation finishes.
+                if recoverable {
+                    let raw = [REBUILT_FIELD.as_slice(), &shell[..start], a, b, c, middle, d, e, f, &shell[end..]].concat();
+                    return Some((raw, 64));
+                }
                 let body = [&shell[..start], a, b, c, middle, d, e, f, &shell[end..]].concat();
                 if !digest {
                     return Some((body, 0));
@@ -1019,9 +1055,10 @@ fn load_bundle_once<T>(
     drop(previous);
 }
 
+static BUNDLE_LOADING: Mutex<()> = Mutex::new(());
+
 fn load_bundle_for_dir(dir: &Path) {
-    static LOADING: Mutex<()> = Mutex::new(());
-    load_bundle_once(&BUNDLE, &LOADING, |s| s.dir == dir, || BundleState::new(dir.to_path_buf()));
+    load_bundle_once(&BUNDLE, &BUNDLE_LOADING, |s| s.dir == dir, || BundleState::new(dir.to_path_buf()));
 }
 
 fn ensure_bundle_loaded(dir: &Path) {
@@ -1073,49 +1110,68 @@ pub fn flush_bundle() {
         if !state.dirty && !state.rewrite_due() {
             return;
         }
+        state.publishing = true;
         state.dirty = false;
         // The identity a v3 write records (None: v2 of every entry, as before).
         let ident = state.prune_ident();
         let rewritten = state.rewritten || ident.is_some();
         let was_rewritten = std::mem::replace(&mut state.rewritten, rewritten);
         let was_unsaved = std::mem::take(&mut state.touch_unsaved);
-        let snapshot = (state.entries.clone(), state.lazy.clone(), state.validated.clone(), state.touched.clone(), ident);
+        let snapshot = (state.entries.clone(), state.lazy.clone(), state.validated.clone(), state.touched.clone(), ident, state.preserve_ages);
         (state.dir.clone(), snapshot, std::mem::take(&mut state.legacy_to_prune), (was_rewritten, was_unsaved))
     };
-    let (entries, lazy, validated, touched, ident) = snapshot;
+    #[cfg(test)]
+    hash_free_load_tests::AFTER_SNAPSHOT.with(|hook| {
+        if let Some(callback) = hook.take() {
+            callback();
+        }
+    });
+    let (entries, lazy, validated, touched, ident, preserve_ages) = snapshot;
     let encoded = match ident {
         Some(current) => {
             let mut entries = entries;
             fix_digests(&mut entries);
-            encode_bundle_v3(lazy.as_deref(), &entries, &validated, &touched, current)
+            encode_bundle_v3_with_aging(lazy.as_deref(), &entries, &validated, &touched, current, preserve_ages)
         }
         None => flush_set(entries, lazy.as_deref(), validated).and_then(|(e, v)| encode_bundle(&e, &v)),
     };
-    let Some(encoded) = encoded else {
-        let mut g = BUNDLE.write().unwrap_or_else(|p| p.into_inner());
-        if let Some(state) = g.as_mut().filter(|s| s.dir == dir) {
-            state.dirty = true;
-            state.rewritten = was_rewritten;
-            state.touch_unsaved |= was_unsaved;
+    let published = encoded.is_some_and(|encoded| {
+        let _ = std::fs::create_dir_all(&dir);
+        static BN: AtomicUsize = AtomicUsize::new(0);
+        let target = dir.join(BUNDLE_FILE);
+        let tmp = dir.join(format!("bundle1204.{}-{}.tmp", std::process::id(), BN.fetch_add(1, Relaxed)));
+        if std::fs::write(&tmp, &encoded).is_ok() && std::fs::rename(&tmp, &target).is_ok() {
+            true
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+            false
         }
-        return;
+    });
+    let released = {
+        let mut g = BUNDLE.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(state) = g.as_mut().filter(|s| s.dir == dir && s.publishing) {
+            state.publishing = false;
+            if !published {
+                state.dirty = true;
+                state.rewritten = was_rewritten;
+                state.touch_unsaved |= was_unsaved;
+                state.legacy_to_prune.extend(prune);
+                return;
+            }
+            // A newer store needs another successful write before it can be trimmed.
+            if state.release_requested && !state.dirty && !state.rewrite_due() {
+                g.take()
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     };
-    let _ = std::fs::create_dir_all(&dir);
-    static BN: AtomicUsize = AtomicUsize::new(0);
-    let target = dir.join(BUNDLE_FILE);
-    let tmp = dir.join(format!("bundle1204.{}-{}.tmp", std::process::id(), BN.fetch_add(1, Relaxed)));
-    if std::fs::write(&tmp, &encoded).is_ok() && std::fs::rename(&tmp, &target).is_ok() {
+    drop(released);
+    if published {
         for p in prune {
             let _ = std::fs::remove_file(p);
-        }
-    } else {
-        let _ = std::fs::remove_file(&tmp);
-        let mut g = BUNDLE.write().unwrap_or_else(|p| p.into_inner());
-        if let Some(state) = g.as_mut().filter(|s| s.dir == dir) {
-            state.dirty = true;
-            state.rewritten = was_rewritten;
-            state.touch_unsaved |= was_unsaved;
-            state.legacy_to_prune.extend(prune);
         }
     }
 }
@@ -1138,6 +1194,7 @@ pub fn flush_after_catalogue() {
 }
 
 /// Release the decompressed in-memory pair bundle (~220+ MiB) once pending writes are flushed.
+/// If a writer already owns a snapshot, it completes the trim after publication.
 /// Later lookups transparently reload the compressed archive from disk on demand.
 pub fn release_memory() -> usize {
     if !bundle_on() {
@@ -1146,16 +1203,27 @@ pub fn release_memory() -> usize {
     if let Some(d) = dir() {
         join_prewarm(&d);
     }
-    let needs_flush = BUNDLE.read().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|s| s.dirty || s.rewrite_due());
-    if needs_flush {
-        flush_bundle();
-    }
     let mut g = BUNDLE.write().unwrap_or_else(|p| p.into_inner());
-    let can_drop = g.as_ref().is_some_and(|s| !s.dirty && !s.rewrite_due());
-    if !can_drop {
+    let Some(state) = g.as_mut() else { return 0 };
+    if !state.publishing && (state.dirty || state.rewrite_due()) {
+        drop(g);
+        flush_bundle();
+        g = BUNDLE.write().unwrap_or_else(|p| p.into_inner());
+    }
+    let Some(state) = g.as_mut() else { return 0 };
+    if state.publishing {
+        // Count only memory freed on this call. The writer owns this trim.
+        state.release_requested = true;
+        return 0;
+    }
+    if state.dirty || state.rewrite_due() {
+        // Our synchronous flush failed or a newer store arrived during it.
+        // Leave the trim pending for the next successful publication.
+        state.release_requested = true;
         return 0;
     }
     let Some(state) = g.take() else { return 0 };
+    drop(g);
     let mut freed = state.entries.values().map(Vec::len).sum::<usize>();
     if let Some(lz) = &state.lazy {
         freed += lz.plain.len() + lz.retained_word_bytes();
@@ -1374,6 +1442,7 @@ impl PairEntry {
     /// and both source identities (also part of the key) compare equal; an unmarked one is a miss.
     pub fn load(&self, profile: &str, vs: &SourceShader, ps: &SourceShader) -> Option<PreparedGraphics> {
         let mut migrated_from: Option<PathBuf> = None;
+        let mut historical = None;
         // (stored bytes, body offset, validated when stored per the bundle's marks).
         let (bytes, body_at, bundle_marked) = if bundle_on() {
             let dir = self.path.parent()?;
@@ -1391,7 +1460,13 @@ impl PairEntry {
             // Rebuild the archive entry outside the lock (without its digest field).
             let from_bundle = match found {
                 Some(Ok((raw, marked))) => Some((raw, 64, marked)),
-                Some(Err((lz, marked))) => lz.entry(&self.key, false).map(|(raw, at)| (raw, at, marked || lz.validated.contains(&self.key))),
+                Some(Err((lz, marked))) => {
+                    let marked = marked || lz.validated.contains(&self.key);
+                    if marked {
+                        historical = ident().filter(|id| !lz.is_current(&self.key, id) && prune_on());
+                    }
+                    lz.entry_with_prefix(&self.key, false, historical.is_some()).map(|(raw, at)| (raw, at, marked))
+                }
                 None => None,
             };
             match from_bundle {
@@ -1429,20 +1504,13 @@ impl PairEntry {
         match &r {
             Some(_) => {
                 HITS.fetch_add(1, Relaxed);
-                if migrated_from.is_none() {
-                    self.touch();
-                }
-                // A marked per-file entry moves into the bundle with its mark.
                 if let (Some(legacy), Some(dir)) = (migrated_from, self.path.parent()) {
-                    let mut g = BUNDLE.write().unwrap_or_else(|p| p.into_inner());
-                    if let Some(state) = g.as_mut().filter(|s| s.dir == dir) {
-                        state.validated.insert(self.key.clone());
-                        state.entries.insert(self.key.clone(), bytes);
-                        state.legacy_to_prune.push(legacy);
-                        state.dirty = true;
-                        drop(g);
+                    // A marked per-file entry moves into the bundle with its mark.
+                    if self.insert_bundle(dir, bytes, Some(legacy)) {
                         schedule_bundle_flush();
                     }
+                } else if let Some(current) = historical {
+                    self.touch(current, bytes);
                 }
             }
             None => {
@@ -1452,29 +1520,45 @@ impl PairEntry {
         r
     }
 
-    /// A loaded archive record that is not marked as the running identity's (a v2 record,
-    /// unknown identity) is the running identity's: keep it with age 0, saved once on the flush thread.
-    /// Records of the running identity take no write lock.
-    fn touch(&self) {
-        let (Some(current), Some(dir)) = (ident(), self.path.parent()) else { return };
-        if !bundle_on() || !prune_on() {
-            return;
-        }
-        let lazy = {
-            let g = BUNDLE.read().unwrap_or_else(|p| p.into_inner());
-            g.as_ref().filter(|s| s.dir == dir && !s.untagged && !s.entries.contains_key(&self.key)).and_then(|s| s.lazy.clone())
-        };
-        if lazy.is_none_or(|l| !l.index.contains_key(&self.key) || l.is_current(&self.key, current)) {
-            return;
-        }
-        let mut g = BUNDLE.write().unwrap_or_else(|p| p.into_inner());
-        let save = g.as_mut().filter(|s| s.dir == dir).is_some_and(|s| {
-            let new = s.touched.insert(self.key.clone());
-            s.touch_unsaved |= new;
+    // Promote only a successful read of a historical, marked archive record.
+    // A concurrent trim can expire it during decoding. Its validated bytes are
+    // still available to the reader, without keeping the whole archive alive.
+    fn touch(&self, current: &str, raw: Vec<u8>) {
+        let Some(dir) = self.path.parent() else { return };
+        let (mut slot, reloaded) = Self::write_slot(dir);
+        let Some(state) = slot.as_mut().filter(|s| s.dir == dir) else { return };
+        // An unreadable archive is indistinguishable from a missing file.
+        // Never reconstruct the whole archive from one row in that case.
+        let save = if state.entries.contains_key(&self.key) || state.untagged || state.lazy.is_none() {
+            false
+        } else if let Some(lazy) = state.lazy.as_ref().filter(|l| l.index.contains_key(&self.key)) {
+            // A newer store may already have reached disk and been reloaded.
+            let new = !lazy.is_current(&self.key, current) && lazy.validated.contains(&self.key)
+                && state.touched.insert(self.key.clone());
+            state.touch_unsaved |= new;
             new
-        });
-        drop(g);
-        if save {
+        } else {
+            state.entries.insert(self.key.clone(), raw);
+            state.validated.insert(self.key.clone());
+            state.dirty = true;
+            true
+        };
+        // A private recovery reload must not restart residency. Keep pending
+        // changes through a failed publication, just like a normal cold trim.
+        if reloaded {
+            if !save {
+                let unused = slot.take();
+                drop(slot);
+                drop(unused);
+                return;
+            }
+            state.release_requested = true;
+            state.preserve_ages = true;
+        }
+        drop(slot);
+        if reloaded {
+            flush_bundle();
+        } else if save {
             schedule_bundle_flush();
         }
     }
@@ -1501,6 +1585,42 @@ impl PairEntry {
         }
     }
 
+    // Cold release can remove a clean slot after ensure_bundle_loaded, including
+    // while a legacy entry is read and checked. Rejoin the ordinary loader only
+    // on that miss. Install the reloaded state and its first write together.
+    fn write_slot(dir: &Path) -> (std::sync::RwLockWriteGuard<'static, Option<BundleState>>, bool) {
+        let mut reloaded = false;
+        let mut slot = BUNDLE.write().unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            drop(slot);
+            let _loading = BUNDLE_LOADING.lock().unwrap_or_else(|p| p.into_inner());
+            slot = BUNDLE.write().unwrap_or_else(|p| p.into_inner());
+            if slot.is_none() {
+                drop(slot);
+                let loaded = BundleState::new(dir.to_path_buf());
+                slot = BUNDLE.write().unwrap_or_else(|p| p.into_inner());
+                // Only loaders can populate an empty slot, all under BUNDLE_LOADING.
+                *slot = Some(loaded);
+                reloaded = true;
+            }
+        }
+        (slot, reloaded)
+    }
+
+    fn insert_bundle(&self, dir: &Path, raw: Vec<u8>, legacy: Option<PathBuf>) -> bool {
+        let (mut slot, _) = Self::write_slot(dir);
+        let Some(state) = slot.as_mut().filter(|s| s.dir == dir) else { return false };
+        let replaced = state.entries.insert(self.key.clone(), raw);
+        state.validated.insert(self.key.clone());
+        if let Some(path) = legacy {
+            state.legacy_to_prune.push(path);
+        }
+        state.dirty = true;
+        drop(slot);
+        drop(replaced);
+        true
+    }
+
     /// Store a fresh preparation (best effort: a failed write leaves no entry).
     /// When `D2R_PAIRS_BUNDLE` is on (default), stores into the solid Zstd-5
     /// `bundle.zstb` archive; with `=0`, writes individual `<key>.json.zst` (or `<key>.json`).
@@ -1518,16 +1638,10 @@ impl PairEntry {
             let mut raw = d2r_shader_iridia::sha256(&body).into_bytes();
             raw.extend_from_slice(&body);
             ensure_bundle_loaded(dir);
-            {
-                let mut g = BUNDLE.write().unwrap_or_else(|p| p.into_inner());
-                if let Some(state) = g.as_mut().filter(|s| s.dir == dir) {
-                    state.entries.insert(self.key.clone(), raw);
-                    state.validated.insert(self.key.clone());
-                    state.dirty = true;
-                }
+            if self.insert_bundle(dir, raw, None) {
+                STORED.fetch_add(1, Relaxed);
+                schedule_bundle_flush();
             }
-            STORED.fetch_add(1, Relaxed);
-            schedule_bundle_flush();
             return;
         }
         // A per-file entry carries the store-time mark in place of the digest field.
@@ -2033,6 +2147,209 @@ mod hash_free_load_tests {
         entries
     }
 
+    // The test process owns the global bundle. Only its writer thread receives this hook.
+    thread_local! {
+        pub(super) static AFTER_SNAPSHOT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    fn publication_order(fail_rename: bool, trim_initiated: bool) {
+        use std::{fs, sync::mpsc};
+        assert!(bundle_on() && lazy_on() && dedup_on());
+        assert!(BUNDLE.read().unwrap().is_none() && dir().is_none());
+        let root = std::env::temp_dir().join(format!(
+            "pair-publication-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let target = root.join(BUNDLE_FILE);
+        let legacy = root.join("migrated.json");
+        fs::write(&legacy, b"retained until published").unwrap();
+        if fail_rename {
+            // A directory cannot be replaced by the temporary regular file.
+            fs::create_dir(&target).unwrap();
+        }
+        let samples = sample_entries();
+        let first = format!("{:064x}", 0);
+        let second = format!("{:064x}", 1);
+        // Use the ordinary state mutation without scheduling unrelated delayed writers.
+        let store = |key: &String| {
+            ensure_bundle_loaded(&root);
+            let mut slot = BUNDLE.write().unwrap();
+            let state = slot.as_mut().unwrap();
+            assert_eq!(state.dir, root);
+            state.entries.insert(key.clone(), samples[key].clone());
+            state.validated.insert(key.clone());
+            state.dirty = true;
+            if key == &first {
+                state.legacy_to_prune.push(legacy.clone());
+            }
+        };
+        store(&first);
+        let (ready, paused) = mpsc::sync_channel(0);
+        let (resume, next) = mpsc::sync_channel(0);
+        let released = std::thread::scope(|scope| {
+            let signal = resume;
+            let writer = scope.spawn(move || {
+                AFTER_SNAPSHOT.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        ready.send(()).unwrap();
+                        next.recv().unwrap();
+                    }));
+                });
+                if trim_initiated {
+                    release_memory()
+                } else {
+                    flush_bundle();
+                    0
+                }
+            });
+            paused.recv().unwrap();
+            let released = if trim_initiated { 0 } else { release_memory() };
+            store(&second);
+            if !trim_initiated {
+                assert_eq!(release_memory(), 0, "a second trim must not wait on the writer");
+            }
+            signal.send(()).unwrap();
+            released + writer.join().unwrap()
+        });
+        let first_publish = if fail_rename {
+            let slot = BUNDLE.read().unwrap();
+            let s = slot.as_ref().unwrap();
+            assert!(s.dirty && s.legacy_to_prune.contains(&legacy) && legacy.is_file());
+            assert!(target.is_dir());
+            fs::remove_dir(&target).unwrap();
+            false
+        } else {
+            let read = decode_plain(decompress_bundle(&fs::read(&target).unwrap()).unwrap()).unwrap();
+            assert_eq!(read.validated, HashSet::from([first.clone()]));
+            assert_eq!(read.entries.len(), 1);
+            assert!(!legacy.exists());
+            true
+        };
+        flush_bundle();
+        assert!(!legacy.exists());
+        assert!(BUNDLE.read().unwrap().is_none(), "writer must honor the deferred release");
+        ensure_bundle_loaded(&root);
+        let archive = read_bundle(&target).lazy.unwrap();
+        let decoded = archive.materialize(&HashMap::new(), true, true).unwrap();
+        let keys = [first.clone(), second.clone()];
+        let marked = keys.each_ref().map(|k| archive.validated.contains(k));
+        let payload = |raw: &[u8]| serde_json::from_slice::<serde_json::Value>(&raw[64..]).unwrap();
+        let retained = keys.each_ref().map(|k| {
+            decoded.get(k).is_some_and(|raw| payload(raw) == payload(&samples[k]))
+        });
+        let loaded = {
+            let slot = BUNDLE.read().unwrap();
+            let state = slot.as_ref().unwrap();
+            keys.each_ref().map(|k| state.lazy.as_ref().is_some_and(|l| l.validated.contains(k)))
+        };
+        assert!(release_memory() > 0);
+        fs::remove_file(&target).unwrap();
+        fs::remove_dir(&root).unwrap();
+        eprintln!(
+            "pair publication first_publish={first_publish} released={released} retained={retained:?} marked={marked:?} loaded={loaded:?}"
+        );
+        assert_eq!(retained, [true; 2], "a concurrent store replaced an unpublished entry");
+        assert_eq!(marked, [true; 2]);
+        assert_eq!(loaded, [true; 2]);
+        assert_eq!(released, 0, "an unpublished snapshot is still live");
+    }
+
+    #[cfg(feature = "map-display")]
+    #[test]
+    #[ignore = "owns the process-wide pair cache, run in a fresh test process"]
+    fn recovering_a_trimmed_hit_ages_other_entries_only_once() {
+        use std::fs;
+        assert!(bundle_on() && lazy_on() && prune_on() && dedup_on());
+        assert!(BUNDLE.read().unwrap().is_none() && dir().is_none());
+        let current = ident().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "pair-recovery-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let target = root.join(BUNDLE_FILE);
+        let hit = format!("{:064x}", 0);
+        let other = format!("{:064x}", 1);
+        let pair = PairEntry { path: root.join(format!("{hit}.json")), key: hit.clone() };
+        let mut entries = sample_entries();
+        entries.retain(|k, _| k == &hit || k == &other);
+        let frame = encode_bundle_v2(&entries, &entries.keys().cloned().collect()).unwrap();
+
+        for fail_rename in [false, true] {
+            // The reader has the marked bytes before trim, but promotes the hit only afterwards.
+            let mut lazy = LazyBundle::parse(decompress_bundle(&frame).unwrap()).unwrap();
+            lazy.meta.insert(hit.clone(), (UNKNOWN_IDENT, LEGACY_RUNS));
+            lazy.meta.insert(other.clone(), (UNKNOWN_IDENT, LEGACY_RUNS - 1));
+            let (raw, at) = lazy.entry_with_prefix(&hit, false, true).unwrap();
+            assert!(lazy.validated.contains(&hit));
+            assert_eq!(&raw[at..], &entries[&hit][64..]);
+            let state = BundleState::with(root.clone(), HashMap::new(), Some(lazy.into()), HashSet::new());
+            *BUNDLE.write().unwrap() = Some(state);
+            assert!(release_memory() > 0 && BUNDLE.read().unwrap().is_none());
+            let trimmed = read_bundle(&target).lazy.unwrap();
+            assert!(!trimmed.index.contains_key(&hit));
+            assert_eq!(trimmed.meta(&other), (None, LEGACY_RUNS));
+
+            if fail_rename {
+                let path = target.clone();
+                AFTER_SNAPSHOT.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        fs::remove_file(&path).unwrap();
+                        fs::create_dir(&path).unwrap();
+                    }));
+                });
+            }
+            pair.touch(current, raw);
+            if fail_rename {
+                let slot = BUNDLE.read().unwrap();
+                let state = slot.as_ref().unwrap();
+                assert!(state.dirty && state.release_requested && !state.publishing);
+                drop(slot);
+                fs::remove_dir(&target).unwrap();
+                flush_bundle();
+            }
+            assert!(BUNDLE.read().unwrap().is_none());
+            let recovered = read_bundle(&target).lazy.unwrap();
+            assert_eq!(recovered.meta(&hit), (Some(current), 0));
+            assert_eq!(recovered.meta(&other), (None, LEGACY_RUNS));
+            for key in [&hit, &other] {
+                assert!(recovered.validated.contains(key));
+                assert_eq!(recovered.get(key).unwrap(), entries[key]);
+            }
+
+            // A normal reload must age the unrelated record again.
+            ensure_bundle_loaded(&root);
+            assert!(release_memory() > 0 && BUNDLE.read().unwrap().is_none());
+            let next = read_bundle(&target).lazy.unwrap();
+            assert!(next.is_current(&hit, current) && !next.index.contains_key(&other));
+            fs::remove_file(&target).unwrap();
+        }
+        fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "owns the process-wide pair cache, run in a fresh test process"]
+    fn eviction_during_publication_retains_both_entries() {
+        publication_order(false, false);
+    }
+
+    #[test]
+    #[ignore = "owns the process-wide pair cache, run in a fresh test process"]
+    fn eviction_during_failed_publication_retains_both_entries() {
+        publication_order(true, false);
+    }
+
+    #[test]
+    #[ignore = "owns the process-wide pair cache, run in a fresh test process"]
+    fn trim_initiated_flush_keeps_release_pending_across_a_second_store() {
+        publication_order(false, true);
+        publication_order(true, true);
+    }
+
     #[test]
     fn a_wrong_digest_or_checksum_still_loads() {
         let raw = entry_bytes(&br#"{"vertex":"v","fragment":"f"}"#.repeat(50));
@@ -2205,6 +2522,26 @@ mod prune_tests {
 
     fn json(raw: &[u8]) -> serde_json::Value {
         serde_json::from_slice(&raw[64..]).unwrap()
+    }
+
+    #[cfg(feature = "map-display")]
+    #[test]
+    fn recovery_preserves_ages_only_for_untouched_marked_records() {
+        let current = ident().unwrap();
+        let entries = pooled_entries(3);
+        let [untouched, hit, unmarked] = [0, 1, 2].map(|i| format!("{i:064x}"));
+        let marks = HashSet::from([untouched.clone(), hit.clone()]);
+        let mut lazy = index(&encode_bundle_v2(&entries, &marks).unwrap());
+        for key in entries.keys() {
+            lazy.meta.insert(key.clone(), (UNKNOWN_IDENT, LEGACY_RUNS));
+        }
+        let touched = HashSet::from([hit.clone()]);
+        let encoded = encode_bundle_v3_with_aging(Some(&lazy), &HashMap::new(), &HashSet::new(), &touched, current, true);
+        let result = index(&encoded.unwrap());
+        assert_eq!(result.meta(&untouched), (None, LEGACY_RUNS));
+        assert_eq!(result.meta(&hit), (Some(current), 0));
+        assert_eq!(result.validated, marks);
+        assert!(!result.index.contains_key(&unmarked));
     }
 
     #[test]

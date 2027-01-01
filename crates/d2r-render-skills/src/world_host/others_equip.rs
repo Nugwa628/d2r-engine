@@ -2,6 +2,18 @@
 //! player path, `client::equip`), and the unit's state for the host's busy / ready answers.
 
 impl super::Others {
+    /// A retained actor can draw while its replacement loads. Only the matching
+    /// hands and full action set can start a new local weapon action.
+    pub fn local_action_hands_ready(&self, id: u32, class: u8, worn: &[(String, String)]) -> bool {
+        let Some(unit) = self.units.get(&id) else { return false };
+        if !unit.ready || unit.generation != 0 || unit.corpse_of.is_some() {
+            return false;
+        }
+        let request = super::request_key(class, worn);
+        unit.actor.as_ref().is_some_and(|(look, _)| look.actions_ready)
+            && super::requested_hands(&unit.request).eq(super::requested_hands(&request))
+    }
+
     /// Plays skill `skill` (skills.txt row) on the drawn unit `id`, facing `target` (plan HD; None keeps the
     /// facing): the look's clip of the skill in its weapon family (`equip::Actions::for_skill`). One line.
     pub fn action(&mut self, id: u32, skill: u32, target: Option<[f32; 3]>) -> Result<String, String> {

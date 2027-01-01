@@ -77,7 +77,7 @@ pub fn fe_skinned_items_on() -> bool {
 /// Apply the 11 statstring item color transform bytes (`colors: [u8; 11]`) to Character Select / Lobby
 /// helms, held items and body armor via `equip::tint` (`D2R_FE_ITEM_TINT=0` disables tinting).
 pub fn fe_item_tint_on() -> bool {
-    std::env::var("D2R_FE_ITEM_TINT").map_or(true, |v| v.trim() != "0")
+    crate::map_actor::frontend_item_tint_enabled()
 }
 
 use std::collections::{BTreeMap, BTreeSet};

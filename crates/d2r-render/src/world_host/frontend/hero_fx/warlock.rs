@@ -19,6 +19,7 @@ struct Binding {
 
 fn bindings(def: &Value, item: Option<&HeldItem>) -> Vec<Binding> {
     let mut out = Vec::new();
+    let mut next_model = 0;
     for entity in def["entities"].as_array().into_iter().flatten() {
         let Some(parts) = entity["components"].as_array() else {
             continue;
@@ -29,6 +30,9 @@ fn bindings(def: &Value, item: Option<&HeldItem>) -> Vec<Binding> {
             rows.next().is_none().then_some(row)
         };
         let (fx, bone, local, model) = if let Some(item) = item {
+            // Even entities without an effect occupy slots in the held model list.
+            let index = next_model;
+            next_model += parts.iter().filter(|p| p["type"] == "ModelDefinitionComponent").count();
             let Some(fx) = single("ObjectEffectDefinitionComponent") else {
                 continue;
             };
@@ -40,13 +44,10 @@ fn bindings(def: &Value, item: Option<&HeldItem>) -> Vec<Binding> {
             else {
                 continue;
             };
-            let Ok(model) = d2r_assets::actor::diagnostic_lod_path(path, 0) else {
+            let Some(model) = item.component_view(index, path) else {
                 continue;
             };
-            if !item.models.contains(&model) {
-                continue;
-            }
-            (fx, item.socket, item.local, Some(model))
+            (fx, item.socket, item.local, Some(model.to_owned()))
         } else {
             let Some(fx) = single("VfxDefinitionComponent") else {
                 continue;
@@ -435,6 +436,38 @@ mod tests {
     }
 
     #[test]
+    fn warlock_levitation_uses_the_resident_view_of_its_own_component() {
+        let model = |path: &str| json!({"type":"ModelDefinitionComponent","filename":path});
+        let fx = json!({"type":"ObjectEffectDefinitionComponent","isWarlockWeaponVfx":true,"filename":"blade.particles"});
+        let def = |path: &str| json!({"entities":[{"components":[model(path),fx]}]});
+        let mut item = sword();
+        for view in ["a_lod0.model", "a_lod3.model"] {
+            item.models = vec![view.into()];
+            let found = bindings(&def("a.model"), Some(&item));
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].model.as_deref(), Some(view));
+            assert!(bindings(&def("b.model"), Some(&item)).is_empty());
+            assert!(bindings(&def("a_lod2.model"), Some(&item)).is_empty());
+        }
+        let explicit = "a_lod2.model";
+        item.models = vec![explicit.into()];
+        let found = bindings(&def(explicit), Some(&item));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].model.as_deref(), Some(explicit));
+
+        let parts = json!({"entities":[
+            {"components":[model("b.model")]},
+            {"components":[model(explicit),fx]}
+        ]});
+        item.models.insert(0, "b_lod0.model".into());
+        let found = bindings(&parts, Some(&item));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].model.as_deref(), Some(explicit));
+        item.models.swap(0, 1);
+        assert!(bindings(&parts, Some(&item)).is_empty());
+    }
+
+    #[test]
     fn installed_warlock_dual_slot_selection_precedes_model_matching() {
         use crate::map_actor::ModelInstances;
 
@@ -514,13 +547,16 @@ mod tests {
     fn installed_warlock_selection_programs_bind() {
         let root = d2r_assets::gamefiles::require().mirror();
         let hand = read(root, "data/hd/character/player/warlock.json", None).unwrap();
-        let item = sword();
+        let mut item = sword();
+        let bytes = d2r_assets::gamefiles::read_under(root, &item.unit).unwrap();
+        item.models = crate::map_cows::item_models(&bytes).unwrap();
         let blade = read(root, &item.unit, Some(&item)).unwrap();
         assert_eq!(hand.len(), 1);
         assert_eq!(hand[0].bone, "R_Wrist_END");
         assert!(hand[0].program.ends_with("/vfx_warlock_hand.particles"));
         assert_eq!(blade.len(), 1);
         assert_eq!(blade[0].bone, item.socket);
+        assert_eq!(blade[0].model.as_ref(), item.models.first());
         assert!(
             blade[0]
                 .program

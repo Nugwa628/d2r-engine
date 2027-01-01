@@ -1192,7 +1192,7 @@ fn weapon(
         })
         .ok_or(format!("socket bone {socket_name} not in the skeleton"))?;
     let item_bytes = read(&item)?;
-    let model_paths = item_models(&item_bytes)?;
+    let model_paths = item_models_lod0(&item_bytes)?;
     let refs: Vec<&str> = model_paths.iter().map(|p| p.as_str()).collect();
     let models = crate::map_actor::ModelInstances::load(&mut ReadSource(read), &refs).map_err(|e| format!("{item}: {e:?}"))?;
     let pick_bounds = (0..refs.len()).map(|i| corpse_pick::rigid_bounds(models.drawable_meshes(i))).collect();
@@ -1216,22 +1216,52 @@ fn weapon(
         #[cfg(feature = "map-shadow")] held_tinted_roots: Vec::new() })
 }
 
-/// LOD-0 model paths of an item unit definition's `ModelDefinitionComponent`s.
+/// Return the base stem of a physical model view. A declared view is already
+/// resolved, even when the process requests a different character detail.
+pub(crate) fn item_view_stem(path: &str) -> Option<&str> {
+    let (stem, digit) = path.strip_suffix(".model")?.rsplit_once("_lod")?;
+    (digit.len() == 1 && digit.as_bytes()[0].is_ascii_hexdigit()).then_some(stem)
+}
+
+/// Hero hand models. Animated and multipart items keep the views used by
+/// their attachment rigs until their other views are verified together.
 pub fn item_models(item: &[u8]) -> std::result::Result<Vec<String>, String> {
+    item_model_paths(item, true)
+}
+
+/// Ground layers and monster attachments use the original fixed view.
+pub(crate) fn item_models_lod0(item: &[u8]) -> std::result::Result<Vec<String>, String> {
+    item_model_paths(item, false)
+}
+
+fn item_model_paths(item: &[u8], held: bool) -> std::result::Result<Vec<String>, String> {
     let def: Value = serde_json::from_slice(item).map_err(|e| e.to_string())?;
-    let mut out = vec![];
-    for e in def["entities"].as_array().into_iter().flatten() {
-        for c in e["components"].as_array().into_iter().flatten() {
-            if c["type"] == "ModelDefinitionComponent" {
-                let f = c["filename"].as_str().ok_or("model filename")?;
-                out.push(d2r_assets::actor::diagnostic_lod_path(f, 0).map_err(|e| e.to_string())?);
-            }
+    let components = def["entities"].as_array().into_iter().flatten()
+        .flat_map(|e| e["components"].as_array().into_iter().flatten());
+    let mut ordinary = held;
+    let mut models = Vec::new();
+    for c in components {
+        if c["type"] == "ModelDefinitionComponent" {
+            models.push(c["filename"].as_str().ok_or("model filename")?);
+        } else if c["type"] == "PlayerAttachedItemAnimationComponent" || c.get("stateMachineTable").is_some() {
+            ordinary = false;
         }
     }
-    if out.is_empty() {
+    if models.is_empty() {
         return Err("item unit has no model".into());
     }
-    Ok(out)
+    ordinary &= models.len() == 1;
+    models.into_iter().map(|logical| {
+        if held && item_view_stem(logical).is_some() {
+            return Ok(logical.to_owned());
+        }
+        if ordinary && logical.starts_with("data/hd/items/weapon/")
+            && let Some(view) = d2r_map::model_detail::selected(logical)
+        {
+            return Ok(view);
+        }
+        d2r_assets::actor::diagnostic_lod_path(logical, 0).map_err(|e| e.to_string())
+    }).collect()
 }
 
 struct KindPalette {

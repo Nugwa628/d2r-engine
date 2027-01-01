@@ -82,6 +82,18 @@ pub const SUBSTITUTIONS: [&str; 4] = [
     "tint (ktint) maps not bound",
 ];
 
+/// Keep the frontend body loader and the held-item and armor passes on the same setting.
+pub fn frontend_item_tint_enabled() -> bool {
+    std::env::var("D2R_FE_ITEM_TINT").map_or(true, |v| v.trim() != "0")
+}
+
+// Frontend looks share geometry across color changes. Only the six UnitParts
+// consumed by body_groups can use the armor tint pass.
+fn loads_worn_mask(variant: &str, part: &str, frontend_tint: bool) -> bool {
+    matches!(variant, "others" | "equip")
+        || (frontend_tint && variant == "frontend" && matches!(part, "torso" | "legs" | "rarm" | "larm" | "special1" | "special2"))
+}
+
 /// Add the material's declared colour mask to the same immutable texture payload as its other maps.
 fn load_worn_mask(source: &mut dyn AssetSource, maps: &TextureMaps, textures: &mut Vec<LoadedTexture>, unavailable: &mut std::collections::BTreeSet<String>) -> bool {
     let Some(path) = maps.get("MaskTexture") else { return false };
@@ -1261,6 +1273,7 @@ impl ActorSet {
         };
         let mut material_groups = Vec::new();
         let mut embedded_bones: Vec<d2r_animation::Bone> = Vec::new();
+        let frontend_tint = variant == "frontend" && frontend_item_tint_enabled();
         for component in &definition.models {
             let original = diagnostic_lod_path(&component.logical_filename, lod)?;
             let preferred = (lod == 0).then(|| d2r_map::model_detail::selected(&component.logical_filename)).flatten();
@@ -1535,7 +1548,7 @@ impl ActorSet {
                             textures.push(LoadedTexture::decode(path.clone(), &bytes)?);
                         }
                     }
-                    if matches!(variant, "others" | "equip") {
+                    if loads_worn_mask(variant, &component.part, frontend_tint) {
                         load_worn_mask(source, &g.texture_maps, &mut textures, &mut unavailable_masks);
                     }
                     if zombie && let Some((cutoff,material)) = crate::map_zombie_surface::cutout(&mut reader, mesh_index, g.material)? {
@@ -6669,6 +6682,116 @@ fn object_raw20(path: &str, m: &d2r_assets::model::Mesh) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Heavy Paladin, as in the installed frontend hero fixtures. Hold geometry and clip
+    // fixed so a mask already required by another material cannot satisfy this regression.
+    fn frontend_armor_fixture() -> (ActorSet, std::collections::BTreeSet<String>) {
+        use std::collections::BTreeSet;
+        let game = d2r_assets::gamefiles::require();
+        let mut source = d2r_assets::source::ExtractedFolder::new(game.mirror()).unwrap();
+        let path = "data/hd/character/player/paladin.json";
+        let entity = source.read(path).unwrap();
+        let parts = ["torso", "legs", "rarm", "larm", "special1", "special2"];
+        let variants = parts.map(|part| (part.to_owned(), "hvy".to_owned())).into();
+        let def = d2r_assets::actor::read_actor_definition_parts(entity.bytes(), &variants).unwrap();
+        let mut load = |variant: &str| {
+            ActorSet::load_selected(&mut source, path, entity.bytes(), variant, &def, &["hth_townneutral"], 0).unwrap()
+        };
+        let control = load("hvy");
+        let mut expected: BTreeSet<String> = control.textures.metadata().iter().map(|t| t.path.clone()).collect();
+        let original = expected.len();
+        let mut masked = BTreeSet::new();
+        let mut example = None;
+        for (mesh, part) in control.meshes.iter().zip(control.mesh_parts().unwrap()) {
+            for group in &mesh.groups {
+                match group.maps.get("MaskTexture") {
+                    Some(mask) if parts.contains(&part) => {
+                        println!("{part} {} @{} {mask}", mesh.name, group.first_index);
+                        masked.insert(part);
+                        expected.insert(mask.clone());
+                        example = Some(group.maps.clone());
+                    }
+                    None => {},
+                    _ => {}
+                }
+            }
+        }
+        for part in ["torso", "rarm", "larm"] {
+            assert!(masked.contains(part), "missing installed masked {part} group");
+        }
+        // The heavy outfit can share one mask across every group. Check a
+        // plain material and a broken optional reference on separate copies.
+        let frontend = load("frontend");
+        let mut maps = example.unwrap();
+        let path = maps.remove("MaskTexture").unwrap();
+        let mut unavailable = BTreeSet::new();
+        let mut textures = Vec::new();
+        assert!(!load_worn_mask(&mut source, &maps, &mut textures, &mut unavailable));
+        assert!(textures.is_empty() && unavailable.is_empty());
+        let absent = format!("{path}.missing");
+        maps.insert("MaskTexture".into(), absent.clone());
+        assert!(!load_worn_mask(&mut source, &maps, &mut textures, &mut unavailable));
+        assert!(textures.is_empty() && unavailable.contains(&absent));
+        maps.insert("MaskTexture".into(), path.clone());
+        for _ in 0..2 {
+            assert!(load_worn_mask(&mut source, &maps, &mut textures, &mut unavailable));
+        }
+        assert_eq!(textures.len(), 1);
+        assert_eq!(textures[0].path(), path.as_str());
+        assert!(expected.len() > original, "no independent armor mask in fixture");
+        if !frontend_item_tint_enabled() {
+            expected = control.textures.metadata().iter().map(|t| t.path.clone()).collect();
+        }
+        (frontend, expected)
+    }
+
+    #[test]
+    #[ignore = "requires installed D2R assets (D2R_GAME_FILES)"]
+    fn frontend_armor_masks_in_payload() {
+        let (set, expected) = frontend_armor_fixture();
+        let textures = set.textures.snapshot().unwrap();
+        let mut actual = std::collections::BTreeSet::new();
+        for (path, texture) in textures.iter() {
+            assert!(actual.insert(path.clone()), "duplicate texture {path}");
+            assert!(texture.mips.iter().any(|m| !m.bytes.is_empty()), "empty texture {path}");
+        }
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    #[ignore = "requires installed D2R assets and an arbitrated DX12 GPU"]
+    fn frontend_armor_masks_in_uploaded_views() {
+        use crate::map_terrain::pollster_block;
+        let (set, expected) = frontend_armor_fixture();
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::DX12;
+        let instance = wgpu::Instance::new(desc);
+        let adapter = pollster_block(instance.request_adapter(&Default::default())).unwrap();
+        println!("frontend armor adapter {}", adapter.get_info().name);
+        let (device, queue) = pollster_block(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::TEXTURE_COMPRESSION_BC,
+            ..Default::default()
+        })).unwrap();
+        let views = payload_views(&device, &queue, "frontend armor", &set.textures).unwrap();
+        queue.submit([]);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert_eq!(views.iter().map(|(p, _)| p.clone()).collect::<std::collections::BTreeSet<_>>(), expected);
+        assert_eq!(views.len(), expected.len());
+    }
+
+    #[test]
+    fn frontend_armor_masks_exclude_unrelated_parts() {
+        for part in ["torso", "legs", "rarm", "larm", "special1", "special2"] {
+            assert!(loads_worn_mask("frontend", part, true));
+            assert!(!loads_worn_mask("frontend", part, false));
+            assert!(!loads_worn_mask("hvy", part, true));
+        }
+        for part in ["", "head", "rhand", "lhand"] {
+            assert!(!loads_worn_mask("frontend", part, true));
+            assert!(loads_worn_mask("others", part, false));
+            assert!(loads_worn_mask("equip", part, false));
+        }
+    }
 
     /// `actor_source_bank_in_place` mutates root 0 identically to `actor_source_bank`.
     #[test]

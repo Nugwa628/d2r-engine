@@ -157,6 +157,9 @@ fn resolve(
         WarlockAction::ConsumeApplied => WarlockEvent::ConsumeApplied,
         WarlockAction::HexApplied { state } => WarlockEvent::HexApplied(Hex::from_state(state)?),
         WarlockAction::BlastRemoved => WarlockEvent::EldritchBlastRemoved,
+        // A detonation must still have its own live demon. Only Bind can use
+        // a last position captured before the target left the scene.
+        WarlockAction::BloodBoil { target } => WarlockEvent::BloodBoil { target: current(target)? },
         WarlockAction::BindOpened { target } => {
             let at = current(target).or_else(|| prior.iter().find(|(key, _)| *key == target).map(|p| p.1))?;
             WarlockEvent::BindDemonOpened { target: at }
@@ -289,7 +292,7 @@ impl Draw {
                     }
                     WarlockEvent::EldritchBlastRemoved
                 }
-                WarlockAction::BlastRemoved | WarlockAction::BindOpened { .. } => return false,
+                WarlockAction::BlastRemoved | WarlockAction::BindOpened { .. } | WarlockAction::BloodBoil { .. } => return false,
             };
             emit(old.owner, removal);
             false
@@ -386,6 +389,49 @@ mod tests {
         ] {
             players[1] = invalid;
             assert_eq!(check(&frame, &players, PEER, true, true), None);
+        }
+    }
+
+    #[test]
+    fn native_warlock_blood_boil_uses_only_the_live_confirmed_spawn_once() {
+        let now = Instant::now();
+        let key = server_key(4, 17).unwrap();
+        let next = server_key(5, 17).unwrap();
+        let second = server_key(1, 21).unwrap();
+        let at = [11., 2., 14.];
+        let other = [3., 1., 9.];
+        let action = WarlockAction::BloodBoil { target: key };
+        assert_eq!(action.applied_state(), None);
+        assert_eq!(resolve(action, |k| (k == next).then_some(other), &[(key, at)]), None);
+        for owner in [ME, PEER] {
+            let commands = [
+                WarlockCommand::new(owner, action, now),
+                WarlockCommand::new(owner, WarlockAction::BloodBoil { target: second }, now),
+            ];
+            let mut draw = Draw::default();
+            let mut seen = Vec::new();
+            for batch in [commands.clone(), commands] {
+                draw.dispatch(
+                    &batch,
+                    now,
+                    |r| (r == owner).then_some(3),
+                    |id, g| (id, g) == (owner.unit().1, 3),
+                    |a| resolve(a, |k| match k {
+                        k if k == key => Some(at),
+                        k if k == second => Some(other),
+                        _ => None,
+                    }, &[]),
+                    |r, event| {
+                        seen.push((r, event));
+                        true
+                    },
+                );
+            }
+            assert!(draw.active.is_empty());
+            assert_eq!(seen, [
+                (owner, WarlockEvent::BloodBoil { target: at }),
+                (owner, WarlockEvent::BloodBoil { target: other }),
+            ]);
         }
     }
 

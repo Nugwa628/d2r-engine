@@ -801,6 +801,26 @@ mod unit_light_grid_tests {
         let i = crate::map_lights::pack(&[], Some(&indoor), &view).unwrap();
         assert!(check_light_layout(&light, &i.count, &i.grid, &i.data).is_err());
     }
+    #[test]
+    fn foliage_light_counts_and_indices_must_cover_the_same_cells() {
+        use crate::map_lights as ml;
+        let grid = unit_light_grid().unwrap();
+        let count = grid.count.len() as u64;
+        let indices = grid.indices.len() as u64;
+        let records = grid.records.len() as u64;
+        let sealed = [count, indices, records];
+        for size in [records, ml::T8_ALLOC_BYTES] {
+            assert!(g::shared_light_extents_ok([count, indices, size], sealed));
+            assert!(g::shared_light_extents_ok([ml::TILED_T4_BYTES, ml::TILED_T5_BYTES, size], sealed));
+            assert!(!g::shared_light_extents_ok([count, ml::TILED_T5_BYTES, size], sealed));
+            assert!(!g::shared_light_extents_ok([ml::TILED_T4_BYTES, indices, size], sealed));
+        }
+        for size in [records - 1, ml::T8_ALLOC_BYTES + 1] {
+            assert!(!g::shared_light_extents_ok([count, indices, size], sealed));
+            assert!(!g::shared_light_extents_ok([ml::TILED_T4_BYTES, ml::TILED_T5_BYTES, size], sealed));
+        }
+    }
+
     /// Every consumer of the shared light buffers agrees on the t8 size, so a size change
     /// that one consumer does not accept fails here instead of on the GPU (c1fd6055 regression:
     /// terrain allocated T8_BYTES while the foliage bind still required the sealed 160 B).

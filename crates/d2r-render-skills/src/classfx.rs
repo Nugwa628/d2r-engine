@@ -315,6 +315,19 @@ pub(crate) fn physical_stun_unit_hit(registry: &mut crate::map_units::UnitRegist
     Some(accepted)
 }
 
+/// Peer effects that wait for a target and join a playing action at its current clip time.
+pub fn warlock_peer_needs_aim(skill: u32) -> bool {
+    use warlock_blades::{BLADE_WARP, MIRRORED_BLADES};
+    use warlock_eldritch::{ABYSS, MIASMA_CHAINS};
+    matches!(skill, BLADE_WARP | MIRRORED_BLADES | MIASMA_CHAINS | ABYSS)
+}
+
+/// The Warlock's generic cast and Cleave both bind different clips per weapon family.
+pub(crate) fn warlock_peer_needs_hands(skill: u32) -> bool {
+    use warlock_blades::{CLEAVE, ECHOING_STRIKE};
+    warlock_peer_needs_aim(skill) || matches!(skill, ECHOING_STRIKE | CLEAVE)
+}
+
 /// The timelines of the class that owns `skill`; None for the Sorceress and Diablo
 /// (cast's own timelines apply).
 pub fn timelines(skill: u32) -> Option<Arc<Value>> {

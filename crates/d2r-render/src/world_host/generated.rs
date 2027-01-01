@@ -406,26 +406,63 @@ pub fn plan_preset_units() -> Vec<d2r_map::placement::PresetUnit> {
 fn live_summit_object(connected: bool, level: u16, record: Option<i32>) -> bool {
     connected && level == 137 && matches!(record, Some(583..=586))
 }
+// The engine lock also protects the serial. Closing clears only the engine.
+// A completed region cache can outlive every reference to its original engine.
+struct PlanSlot<'a, T> {
+    serial: std::sync::atomic::AtomicUsize,
+    engine: &'a std::sync::RwLock<Option<Arc<T>>>,
+}
+
+impl<'a, T> PlanSlot<'a, T> {
+    const fn new(engine: &'a std::sync::RwLock<Option<Arc<T>>>) -> Self {
+        Self { engine, serial: std::sync::atomic::AtomicUsize::new(0) }
+    }
+
+    fn install(&self, engine: &Arc<T>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.engine.write().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(|| {
+            let next = self.serial.load(Relaxed).checked_add(1).expect("plan identity exhausted");
+            self.serial.store(next, Relaxed);
+            engine.clone()
+        });
+    }
+
+    fn snapshot(&self) -> Option<(usize, Arc<T>)> {
+        let slot = self.engine.read().unwrap_or_else(|p| p.into_inner());
+        slot.as_ref().map(|e| (self.serial.load(std::sync::atomic::Ordering::Relaxed), e.clone()))
+    }
+
+    fn publish<R>(&self, state: &mut Option<(usize, Option<R>)>, id: usize, regions: R) {
+        let slot = self.engine.read().unwrap_or_else(|p| p.into_inner());
+        if slot.is_some() && self.serial.load(std::sync::atomic::Ordering::Relaxed) == id
+            && state.as_ref().is_some_and(|(pid, _)| *pid == id)
+        {
+            *state = Some((id, Some(regions)));
+        }
+    }
+}
+
+static OPEN_PLAN: PlanSlot<'static, WindowEngine> = PlanSlot::new(&ENGINE);
+
 /// Identity of the open plan (0: none). A host that opens several levels in one run
 /// (the connected client) keys its per-plan caches with it.
 pub fn plan_id() -> usize {
-    plan_engine().map_or(0, |e| Arc::as_ptr(&e) as usize)
+    OPEN_PLAN.snapshot().map_or(0, |(id, _)| id)
 }
 /// The open plan's classic Wall2 wall tiles and logical regions (piece 0 layout, plan-local tiles).
 /// Built once per plan on a worker thread; `None` until it is ready, without a plan, or when it failed (logged once).
 pub fn wall2_regions() -> Option<Arc<d2r_map::generation::wall2_regions::Wall2Regions>> {
     type Regions = Arc<d2r_map::generation::wall2_regions::Wall2Regions>;
     static STATE: Mutex<Option<(usize, Option<Regions>)>> = Mutex::new(None);
-    let id = plan_id();
-    if id == 0 || hybrid_runtime().is_some() {
+    let mut g = STATE.lock().ok()?;
+    let (id, engine) = OPEN_PLAN.snapshot()?;
+    if runtime_of(&engine).is_some() || hybrid_runtime().is_some() {
         return None;
     }
-    let mut g = STATE.lock().ok()?;
     if let Some((pid, r)) = g.as_ref() && *pid == id {
         return r.clone();
     }
     *g = Some((id, None));
-    let engine = plan_engine()?;
     std::thread::Builder::new().name("wall2 regions 1208".into()).spawn(move || {
         let t = Instant::now();
         match engine.wall2_regions(0) {
@@ -434,8 +471,8 @@ pub fn wall2_regions() -> Option<Arc<d2r_map::generation::wall2_regions::Wall2Re
                     "fade wall2 regions: {} presets ({} logical), {} logical rooms, {} wall tiles in {:.0} ms (D2R_WALL2_FADE=0 off)",
                     r.presets, r.logical_presets, r.rooms(), r.wall_tiles(), t.elapsed().as_secs_f64() * 1e3
                 );
-                if let Ok(mut g) = STATE.lock() && g.as_ref().is_some_and(|(pid, _)| *pid == id) {
-                    *g = Some((id, Some(Arc::new(r))));
+                if let Ok(mut g) = STATE.lock() {
+                    OPEN_PLAN.publish(&mut *g, id, Arc::new(r));
                 }
             }
             Err(e) => eprintln!("fade wall2 regions UNAVAILABLE: {e}; walls stay opaque"),
@@ -2029,7 +2066,7 @@ pub fn runtime_producer(root: &Path, max_pieces: usize, plan: Option<&PlanArg>, 
     let facts = json!({"terrainCompute":"908 terrain cache CS (GPU); device facts in generated.compute_setup","computeSetup":if lazy { "thread from the producer start, joined at the first dispatch (W1c)" } else { "before the inputs (D2R_LAZY_COMPUTE=0)" },
         "inputsMs":t.elapsed().as_secs_f64() * 1e3,"worldSeed":WorldConfig::default().world_seed,"maxPieces":max_pieces.max(3),"plan":plan_json,"seed":seed_facts,
         "variationSource":d2r_map::generation::window_producer::variation_label()});
-    ENGINE.write().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(|| engine.clone());
+    OPEN_PLAN.install(&engine);
     if runtime_of(&engine).is_some() {
         let _ = HYBRID_ENGINES.set(Mutex::new(HybridEngines { active: engine.clone(), overlay: None }));
     }
@@ -2542,5 +2579,149 @@ mod arrival_tests {
         assert_eq!(super::seed_threads_for(2, Some("5")), 5);
         assert_eq!(super::seed_threads_for(2, Some("0")), 2);
         assert_eq!(super::seed_threads_for(10, None), 10);
+    }
+}
+
+#[cfg(test)]
+mod plan_identity_tests {
+    use super::*;
+    use std::sync::RwLock;
+
+    #[test]
+    fn reopened_plan_invalidates_completed_and_failed_regions() {
+        let engine = RwLock::new(None);
+        let slot = PlanSlot::new(&engine);
+        assert!(slot.snapshot().is_none());
+        let mut allocation = Arc::new("north");
+        slot.install(&allocation);
+        let (first, held) = slot.snapshot().unwrap();
+        assert_ne!(first, 0);
+        slot.install(&Arc::new("ignored"));
+        assert_eq!(slot.snapshot().unwrap(), (first, held.clone()));
+        let cached = [(first, Some(*held)), (first, None)];
+        drop(held);
+        *engine.write().unwrap() = None;
+        assert!(slot.snapshot().is_none());
+        // Change the payload in place, with no remaining owner in either cache entry.
+        *Arc::get_mut(&mut allocation).unwrap() = "south";
+        slot.install(&allocation);
+        let (next, current) = slot.snapshot().unwrap();
+        assert_eq!(*current, "south");
+        assert_ne!(next, 0);
+        assert!(cached.iter().all(|(id, _)| *id != next));
+    }
+
+    #[test]
+    fn concurrent_install_keeps_one_pair_and_reopen_retires_held_work() {
+        let engine = RwLock::new(None);
+        let slot = PlanSlot::new(&engine);
+        let barrier = std::sync::Barrier::new(2);
+        let (first, held) = std::thread::scope(|scope| {
+            let (slot, barrier) = (&slot, &barrier);
+            let open = move |value| {
+                barrier.wait();
+                slot.install(&Arc::new(value));
+                slot.snapshot().unwrap()
+            };
+            let other = scope.spawn(move || open(1));
+            let winner = open(2);
+            assert_eq!(other.join().unwrap(), winner);
+            winner
+        });
+        let (release, wait) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let plan = &slot;
+            let late = scope.spawn(move || {
+                wait.recv().unwrap();
+                let mut waiting = Some((first, None));
+                plan.publish(&mut waiting, first, *held);
+                assert_eq!(waiting, Some((first, None)), "B has not requested regions yet");
+                let next = plan.snapshot().unwrap().0;
+                let mut ready = Some((next, None));
+                plan.publish(&mut ready, next, 3);
+                plan.publish(&mut ready, first, *held);
+                assert_eq!(ready, Some((next, Some(3))));
+            });
+            *engine.write().unwrap() = None;
+            slot.install(&Arc::new(3));
+            release.send(()).unwrap();
+            late.join().unwrap();
+            assert_eq!(*slot.snapshot().unwrap().1, 3);
+        });
+    }
+
+    #[test]
+    fn unpublished_regions_require_both_an_open_plan_and_a_matching_request() {
+        let engine = RwLock::new(None);
+        let slot = PlanSlot::new(&engine);
+        slot.install(&Arc::new(1));
+        let first = slot.snapshot().unwrap().0;
+        let mut state = Some((first, None));
+        *engine.write().unwrap() = None;
+        slot.publish(&mut state, first, 10);
+        assert_eq!(state, Some((first, None)));
+        slot.install(&Arc::new(2));
+        let next = slot.snapshot().unwrap().0;
+        slot.publish(&mut state, next, 20);
+        assert_eq!(state, Some((first, None)));
+        state = Some((next, None));
+        slot.publish(&mut state, next, 20);
+        assert_eq!(state, Some((next, Some(20))));
+    }
+
+    #[test]
+    fn exhausted_identity_does_not_wrap_or_install_an_engine() {
+        let engine = RwLock::new(None);
+        let slot = PlanSlot::new(&engine);
+        slot.serial.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+        assert!(std::panic::catch_unwind(|| slot.install(&Arc::new(1))).is_err());
+        assert!(slot.snapshot().is_none());
+    }
+
+    #[test]
+    #[ignore = "run alone with installed data and no active host"]
+    fn installed_wall_regions_have_a_distinct_owner_after_reopen() {
+        use d2r_map::generation::window_producer::{ProducerError, Result as ProducerResult, TerrainCompute};
+        struct GeometryOnly;
+        impl TerrainCompute for GeometryOnly {
+            fn compute(&self, _: &[u8]) -> ProducerResult<d2r_map::generation::window_packets::RingOutputs> {
+                Err(ProducerError::Unresolved("geometry only".into()))
+            }
+            fn label(&self) -> String { "offline world".into() }
+        }
+        let _game = d2r_assets::gamefiles::require();
+        let root = std::path::PathBuf::from(std::env::var_os("D2R_ROOT").expect("set D2R_ROOT to the workspace root"));
+        let build = || Arc::new(chaos_engine_with_compute(&root, Arc::new(GeometryOnly)).unwrap());
+        let wait_for_regions = || {
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(regions) = wall2_regions() { break regions; }
+                assert!(start.elapsed().as_secs() < 25, "missing wall regions");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        assert_eq!(plan_id(), 0);
+        let a = build();
+        OPEN_PLAN.install(&a);
+        let first = plan_id();
+        let regions = wait_for_regions();
+        let preview = build();
+        assert_eq!(plan_id(), first);
+        assert!(Arc::ptr_eq(&a, &plan_engine().unwrap()));
+        assert!(Arc::ptr_eq(&regions, &wait_for_regions()));
+        close_plan().unwrap();
+        assert_eq!(plan_id(), 0);
+        assert!(wall2_regions().is_none());
+        // Reinstall the very same allocation. Close must revoke the earlier generation.
+        OPEN_PLAN.install(&a);
+        assert_ne!(plan_id(), first);
+        assert!(wall2_regions().is_none());
+        let next = wait_for_regions();
+        assert!(!Arc::ptr_eq(&regions, &next));
+        assert_eq!((next.wall_tiles(), next.rooms()), (regions.wall_tiles(), regions.rooms()));
+        assert!(Arc::ptr_eq(&a, &plan_engine().unwrap()));
+        drop(preview);
+        close_plan().unwrap();
+        assert_eq!(plan_id(), 0);
     }
 }

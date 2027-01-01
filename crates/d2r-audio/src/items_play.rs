@@ -12,7 +12,7 @@ use super::{CueAt, ItemCue, ItemCueGate, ItemSoundEvent, ItemSounds, ItemTables,
 use crate::mix::{Clip, CompressorParams, Shared, Source, Stream, VoiceSpec};
 use crate::tables::{Bank, Selector, SoundRow};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The HD sound settings (voice caps).
 pub const SOUNDSETTINGS_HD: &str = "data/hd/global/excel/soundsettings.json";
@@ -45,6 +45,8 @@ pub struct ItemPlayer {
     pub bank: Bank,
     pub gate: ItemCueGate,
     read: Reader,
+    /// Settings and failures belong to this reader. Playback retains a handle across mutable borrows.
+    falloffs: OnceLock<Result<Arc<crate::tables::Falloffs>, String>>,
     mixer: Option<Shared>,
     sel: Selector,
     /// Decoded clips by file path: shared between voices (one copy per sample).
@@ -70,6 +72,7 @@ impl ItemPlayer {
             bank,
             gate: ItemCueGate::new(),
             read,
+            falloffs: OnceLock::new(),
             mixer,
             sel: Selector::new(SELECTOR_SEED.0, SELECTOR_SEED.1),
             clips: HashMap::new(),
@@ -264,12 +267,11 @@ impl ItemPlayer {
     // A row on a world unit, 3D relative to the listener, with the map viewer's
     // spatial voice matrix (`tables::voice_matrix_hd`: the row's `Falloff` class and `Spread`, the installed
     // soundsettings.json falloffs). HD units (x, up, z); a subtile is 2 HD units on each ground axis.
-    fn falloffs(&self) -> &'static Result<crate::tables::Falloffs, String> {
-        static FALLOFFS: std::sync::OnceLock<Result<crate::tables::Falloffs, String>> = std::sync::OnceLock::new();
-        FALLOFFS.get_or_init(|| {
+    fn falloffs(&self) -> &Result<Arc<crate::tables::Falloffs>, String> {
+        self.falloffs.get_or_init(|| {
             let bytes = (self.read)(crate::tables::SOUNDSETTINGS_HD)?;
             let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            crate::tables::Falloffs::from_settings(&v)
+            crate::tables::Falloffs::from_settings(&v).map(Arc::new)
         })
     }
 
@@ -343,9 +345,8 @@ impl ItemPlayer {
 
     fn play_at_immediate(&mut self, sound: &str, emitter_hd: [f32; 3], listener_hd: [f32; 3]) -> Played {
         let silent = |why: String| Played::Silent { sound: sound.to_owned(), why };
-        let falloffs = self.falloffs();
-        let falloffs = match falloffs {
-            Ok(f) => f.clone(),
+        let falloffs = match self.falloffs() {
+            Ok(f) => Arc::clone(f),
             Err(e) => return silent(format!("3D falloffs unavailable: {e}")),
         };
         let c = match self.sel.select(&self.bank, sound) {

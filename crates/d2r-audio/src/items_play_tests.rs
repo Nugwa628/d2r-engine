@@ -31,6 +31,18 @@ fn wave(frames: usize) -> Vec<u8> {
 }
 
 fn player(mixer: Option<Shared>, reads: Arc<AtomicUsize>) -> ItemPlayer {
+    let read: Reader = Box::new(move |p: &str| {
+        reads.fetch_add(1, Ordering::SeqCst);
+        if p.starts_with("data/hd/global/sfx/item/") && !p.ends_with("missing.wav") {
+            Ok(wave(2000))
+        } else {
+            Err(format!("{p} not installed"))
+        }
+    });
+    player_with_reader(mixer, read)
+}
+
+fn player_with_reader(mixer: Option<Shared>, read: Reader) -> ItemPlayer {
     let m = tsv("name|code|dropsound|dropsfxframe|usesound|useable\nHealing Potion|hp1|item_potion|14|item_potion_drink|1\nOdd|odd|item_nofile|0||0");
     let empty = tsv("name|code|dropsound|dropsfxframe|usesound|useable");
     let u = tsv("index|*ID|code|dropsound|dropsfxframe|usesound");
@@ -49,15 +61,74 @@ fn player(mixer: Option<Shared>, reads: Arc<AtomicUsize>) -> ItemPlayer {
         {"id": "sfx/ui", "volume": 0.5, "parentid": "sfx", "nodes": [{"type": "compressor", "parameters": {"threshold": -10.0}}]}
     ]});
     let bank = Bank::from_tables(&t, &channels).unwrap();
-    let read: Reader = Box::new(move |p: &str| {
-        reads.fetch_add(1, Ordering::SeqCst);
-        if p.starts_with("data/hd/global/sfx/item/") && !p.ends_with("missing.wav") {
-            Ok(wave(2000))
-        } else {
-            Err(format!("{p} not installed"))
-        }
-    });
     ItemPlayer::from_parts(tables, bank, read, mixer)
+}
+
+fn settings_player(settings: Vec<u8>) -> (ItemPlayer, Arc<AtomicUsize>) {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let player = player_with_reader(None, Box::new(move |path| {
+        assert_eq!(path, SOUNDSETTINGS_HD);
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(settings.clone())
+    }));
+    assert!(player.in_range("item_pickup", [0.0; 3], [0.0; 3]));
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    (player, reads)
+}
+
+fn settings(minimum: u32) -> Vec<u8> {
+    serde_json::json!({
+        "falloffdimensions": [{"mindistance": minimum}],
+        "factors": {"audiorolloff": 1.0},
+        "listener": {"position": {"x": 0, "y": 0, "z": 0}}
+    }).to_string().into_bytes()
+}
+
+fn check_falloffs_order(invalid_first: bool) {
+    let (mut invalid, bad_reads) = settings_player(wave(1));
+    let (valid, good_reads) = settings_player(settings(100));
+    let error = serde_json::from_slice::<serde_json::Value>(&wave(1)).unwrap_err().to_string();
+    let mut check_invalid = || {
+        assert_eq!(invalid.play_at("item_flippy", [0.0; 3], [0.0; 3]), Played::Silent {
+            sound: "item_flippy".to_owned(),
+            why: format!("3D falloffs unavailable: {error}"),
+        });
+    };
+    let check_valid = || assert_eq!(valid.falloffs().as_ref().unwrap().min_for(0), Some(100.0));
+    for _ in 0..2 {
+        if invalid_first {
+            check_invalid();
+            check_valid();
+        } else {
+            check_valid();
+            check_invalid();
+        }
+    }
+    assert_eq!(bad_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(good_reads.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn falloffs_invalid_then_valid() {
+    check_falloffs_order(true);
+}
+
+#[test]
+fn falloffs_valid_then_invalid() {
+    check_falloffs_order(false);
+}
+
+#[test]
+fn falloffs_distinct_valid_readers() {
+    let (a, a_reads) = settings_player(settings(100));
+    let (b, b_reads) = settings_player(settings(200));
+    for _ in 0..2 {
+        assert_eq!(a.falloffs().as_ref().unwrap().min_for(0), Some(100.0));
+        assert_eq!(b.falloffs().as_ref().unwrap().min_for(0), Some(200.0));
+    }
+    assert_eq!(a_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(b_reads.load(Ordering::SeqCst), 1);
 }
 
 fn names(v: &[Played]) -> Vec<String> {

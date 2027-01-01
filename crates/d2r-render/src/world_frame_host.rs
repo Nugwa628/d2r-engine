@@ -66,6 +66,9 @@ pub trait WorldFrameHost {
     /// The local player's worn items (items.txt code, body location `head` / `tors` / `rarm` / `larm`):
     /// the hero wears them and casts in their weapon family. None: unknown (the hero draws as before).
     fn set_local_worn(&mut self, _worn: Option<Vec<(String, String)>>) {}
+    /// Whether a local action can use the current hand slots on the sampled actor.
+    /// Hosts without asynchronous actor replacement keep their immediate dispatch.
+    fn local_action_hands_ready(&self, _player: u32, _class: u8, _worn: &[(String, String)]) -> bool { true }
     /// The local player's life when it is not alive (d2r-client `MovementView::life`): Death plays the
     /// death clip once (dying), Dead holds the dead clip (dead, resurrecting). None: alive. Drawn by the other player
     /// path (the dressed hero); the avatar path ignores it.

@@ -73,6 +73,8 @@ pub enum WarlockAction {
     ConsumeApplied,
     HexApplied { state: u16 },
     BindOpened { target: u64 },
+    /// One confirmed detonation on this particular summon and spawn.
+    BloodBoil { target: u64 },
 }
 
 impl WarlockAction {
@@ -84,7 +86,7 @@ impl WarlockAction {
             Self::WardApplied => Some(206),
             Self::ConsumeApplied => Some(208),
             Self::HexApplied { state } => Some(state),
-            Self::BlastRemoved | Self::BindOpened { .. } => None,
+            Self::BlastRemoved | Self::BindOpened { .. } | Self::BloodBoil { .. } => None,
         }
     }
 }

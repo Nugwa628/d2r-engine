@@ -32,7 +32,7 @@ pub fn held_slice0_on() -> bool {
     *ON.get_or_init(|| std::env::var("D2R_HELD_SLICE0").map_or(true, |v| v != "0"))
 }
 
-/// The caster inputs of one held item unit: `shadowMask` per LOD-0 model path and `IsDoubleSided` per
+/// The caster inputs of one held item unit: `shadowMask` per resolved model path and `IsDoubleSided` per
 /// (path, mesh, first index), read from the installed unit and models (as `weaponcast`).
 #[derive(Clone, Debug, Default)]
 pub struct HeldInputs {
@@ -43,7 +43,7 @@ pub struct HeldInputs {
 /// Reads the caster inputs of the item unit `unit` with the model paths `paths` (loader thread).
 pub fn read_inputs(src: &mut dyn AssetSource, unit: &str, paths: &[String]) -> Result<HeldInputs, String> {
     let bytes = src.read(unit).map_err(|e| format!("{unit}: {e}"))?;
-    let masks = crate::weaponcast::item_shadow_masks(bytes.bytes())?;
+    let masks = crate::weaponcast::item_shadow_masks_for(bytes.bytes(), paths)?;
     let mut double_sided = BTreeMap::new();
     for p in paths {
         let asset = src.read(p).map_err(|e| format!("{p}: {e}"))?;
