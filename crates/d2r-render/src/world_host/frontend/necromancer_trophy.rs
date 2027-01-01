@@ -43,7 +43,7 @@ fn grimoire_unit(items: &Items, gfx: &[u8; 11], worn: &[(String, String)]) -> Op
         let Ok(base) = items.row(code) else {
             continue;
         };
-        if base.type_code == "grim"
+        if items.types.is(&base.type_code, "grim")
             && base.component == Some(10)
             && items.component_index(code).ok() == Some(gfx[10])
         {
@@ -57,7 +57,7 @@ fn grimoire_unit(items: &Items, gfx: &[u8; 11], worn: &[(String, String)]) -> Op
     }
     let code = items.component_code(gfx[10]).ok()??;
     let base = items.component_row(code).ok()?;
-    if base.type_code != "grim" || base.component != Some(10) {
+    if !items.types.is(&base.type_code, "grim") || base.component != Some(10) {
         return None;
     }
     items.unit_path(&base.code).ok()
@@ -303,6 +303,45 @@ mod tests {
             grimoire_unit(&items, &gfx, &[]),
             Some("data/hd/items/armor/grimoires/tome_book.json".into())
         );
+    }
+
+    #[test]
+    fn warlock_sacred_qgrm_resolves_in_select_and_remote_lobby() {
+        let items = Items::from_texts(
+            "Code\tEquiv1\tEquiv2\nqgrm\tgrim\tct1a\ngrim\tshld\twarl\nshld\tarmo\t\nswor\tmele\t\nmele\tweap\t\n",
+            [
+                "code\ttype\tcomponent\talternategfx\twclass\t2handed\t2handedwclass\n2hs\tswor\t5\tclm\t1hs\t1\t2hs\n",
+                "code\ttype\tcomponent\talternategfx\nv11\tgrim\t10\twa1\n@v5\tqgrm\t10\twa5\n",
+                "code\ttype\n",
+            ],
+            "class\tbaseWClass\nWarlock\thth\n",
+            br#"[{"2hs":{"asset":"sword/two_handed_sword"}},{"v11":{"asset":"grimoires/oldbook"}},{"@v5":{"asset":"grimoires/grimoire"}}]"#,
+        )
+        .unwrap();
+        let mut gfx = [0xff; 11];
+        gfx[5] = items.component_index("2hs").unwrap();
+        gfx[10] = items.component_index("@v5").unwrap();
+        assert_eq!(
+            grimoire_unit(&items, &gfx, &[("2hs".into(), "rarm".into()), ("@v5".into(), "larm".into())]),
+            Some("data/hd/items/armor/grimoires/grimoire.json".into())
+        );
+        assert_eq!(
+            grimoire_unit(&items, &gfx, &[("@v5".into(), "rarm".into()), ("2hs".into(), "larm".into())]),
+            Some("data/hd/items/armor/grimoires/grimoire.json".into())
+        );
+        assert_eq!(
+            grimoire_unit(&items, &gfx, &[]),
+            Some("data/hd/items/armor/grimoires/grimoire.json".into())
+        );
+        let mut tiered = gfx;
+        tiered[10] = items.component_index("v11").unwrap();
+        assert_eq!(
+            grimoire_unit(&items, &tiered, &[("2hs".into(), "rarm".into()), ("v11".into(), "larm".into())]),
+            Some("data/hd/items/armor/grimoires/oldbook.json".into())
+        );
+        let mut unequipped = gfx;
+        unequipped[10] = 0xff;
+        assert!(grimoire_unit(&items, &unequipped, &[("2hs".into(), "rarm".into())]).is_none());
     }
 
     #[test]

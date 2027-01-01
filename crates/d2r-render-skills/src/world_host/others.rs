@@ -1979,6 +1979,53 @@ mod tests {
         assert!(bare.held.is_empty());
         assert_eq!(bare.family, "hth");
     }
+
+    #[test]
+    fn decode_worn_resilient_mounts_warlock_grim_and_qgrm_beside_1h_and_2h_melee() {
+        let types = "ItemType\tCode\tEquiv1\tEquiv2\n\
+            Weapon\tweap\t\t\nMelee\tmele\tweap\t\nKnife\tknif\tmele\t\n\
+            Sword\tswor\tmele\t\nSpear\tspea\tmele\t\nStaff\tstaf\tmele\t\n\
+            Armor\tarmo\t\t\nShield\tshld\tarmo\t\nGrimoire\tgrim\tshld\twarl\n\
+            SacredGrimoire\tqgrm\tgrim\tct1a\n";
+        let weapons = "name\ttype\tcode\talternategfx\t1or2handed\t2handed\twclass\t2handedwclass\tcomponent\n\
+            Dagger\tknif\tdgr\tdgr\t0\t0\t1ht\t1ht\t5\n\
+            TwoHandSword\tswor\t2hs\tclm\t1\t1\t1hs\t2hs\t5\n\
+            Spear\tspea\tspr\tspr\t0\t1\t2ht\t2ht\t5\n\
+            ShortStaff\tstaf\tsst\tbst\t0\t1\tstf\tstf\t5\n";
+        let armor = "name\tcode\talternategfx\ttype\tcomponent\n\
+            OccultTome\tv11\twa1\tgrim\t10\n\
+            AbyssalSacred\t@v5\twa5\tqgrm\t10\n";
+        let misc = "name\tcode\talternategfx\ttype\n";
+        let charstats = "class\tbaseWClass\nWarlock\thth\n";
+        let json = br#"[
+            {"dgr":{"asset":"knife/dagger"}},
+            {"2hs":{"asset":"sword/two_handed_sword"}},
+            {"spr":{"asset":"spear/spear"}},
+            {"sst":{"asset":"staff/short_staff"}},
+            {"v11":{"asset":"grimoires/oldbook"}},
+            {"@v5":{"asset":"grimoires/grimoire"}}
+        ]"#;
+        let items = Items::from_texts(types, [weapons, armor, misc], charstats, json).unwrap();
+
+        for (main, off, main_loc, off_loc, fam, main_unit, off_unit) in [
+            ("dgr", "v11", "rarm", "larm", "1ht", "data/hd/items/weapon/knife/dagger.json", "data/hd/items/armor/grimoires/oldbook.json"),
+            ("dgr", "@v5", "rarm", "larm", "1ht", "data/hd/items/weapon/knife/dagger.json", "data/hd/items/armor/grimoires/grimoire.json"),
+            ("2hs", "v11", "rarm", "larm", "2hs", "data/hd/items/weapon/sword/two_handed_sword.json", "data/hd/items/armor/grimoires/oldbook.json"),
+            ("2hs", "@v5", "rarm", "larm", "2hs", "data/hd/items/weapon/sword/two_handed_sword.json", "data/hd/items/armor/grimoires/grimoire.json"),
+            ("2hs", "@v5", "larm", "rarm", "2hs", "data/hd/items/weapon/sword/two_handed_sword.json", "data/hd/items/armor/grimoires/grimoire.json"),
+            ("spr", "@v5", "rarm", "larm", "2ht", "data/hd/items/weapon/spear/spear.json", "data/hd/items/armor/grimoires/grimoire.json"),
+            ("sst", "@v5", "rarm", "larm", "stf", "data/hd/items/weapon/staff/short_staff.json", "data/hd/items/armor/grimoires/grimoire.json"),
+        ] {
+            let worn = vec![(main.into(), main_loc.into()), (off.into(), off_loc.into())];
+            let a = decode_worn_resilient(&items, "Warlock", &worn).unwrap();
+            assert_eq!(a.family, fam, "{main}@{main_loc} + {off}@{off_loc}");
+            assert_eq!(a.held, vec![(5, main_unit.into()), (7, off_unit.into())]);
+        }
+
+        let unequipped = decode_worn_resilient(&items, "Warlock", &[("2hs".into(), "rarm".into())]).unwrap();
+        assert_eq!(unequipped.family, "2hs");
+        assert_eq!(unequipped.held, vec![(5, "data/hd/items/weapon/sword/two_handed_sword.json".into())]);
+    }
 }
 
 /// Predicate for skipping peer overhead/tint polling in `stage_with_fitted_body`

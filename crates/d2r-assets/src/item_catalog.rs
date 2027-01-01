@@ -3425,7 +3425,8 @@ mod tests {
             ARMOR,
             "name\ttype\ttype2\tcode\tnamestr\tnormcode\tubercode\tultracode\tinvwidth\tinvheight\tinvfile\tuniqueinvfile\tsetinvfile\n\
              Old Book\tgrim\t\twa1\twa1\twa1\twa6\twab\t2\t2\tinvbbb\t\t\n\
-             Blasphemous Grimoire\tgrim\t\twaf\twaf\twa5\twaa\twaf\t2\t2\tinvbbb\t\t\n"
+             Blasphemous Grimoire\tgrim\t\twaf\twaf\twa5\twaa\twaf\t2\t2\tinvbbb\t\t\n\
+             Abyssal Grimoire\tqgrm\t\t@v5\t@v5\t@v5\t@v5\t@v5\t2\t2\tinvwa5\t\t\n"
                 .to_string(),
         );
         f.files.insert(
@@ -3440,6 +3441,7 @@ mod tests {
             "Code\tEquiv1\tEquiv2\tVarInvGfx\tInvGfx1\tInvGfx2\tInvGfx3\n\
              knif\tweap\t\t0\t\t\t\n\
              grim\tarmo\t\t0\t\t\t\n\
+             qgrm\tgrim\tct1a\t0\t\t\t\n\
              lcha\tchar\t\t3\tinvch7\tinvch8\tinvch9\n"
                 .to_string(),
         );
@@ -3447,6 +3449,7 @@ mod tests {
             UNIQUEITEMS,
             "index\t*ID\tcode\tinvfile\n\
              Ars Al'Diablolos\t408\twaf\tinvbbb\n\
+             Ars Al'Diablolos Sacred\t409\t@v5\tinvarsaldiablolos\n\
              PreCrafted Cold Rupture\t426\tcm3\t\n\
              Crafted Cold Rupture\t427\tcs2\t\n"
                 .to_string(),
@@ -3457,6 +3460,7 @@ mod tests {
                 {"dgr": {"asset": "knife/dagger"}},
                 {"wa1": {"asset": "grimoires/oldbook"}},
                 {"waf": {"asset": "grimoires/grimoire"}},
+                {"@v5": {"asset": "grimoires/grimoire"}},
                 {"cm3": {"asset": "charm/charm_large"}},
                 {"cs2": {"asset": "charm/charm_large"}}
             ]"#
@@ -3464,7 +3468,7 @@ mod tests {
         );
         f.files.insert(
             UNIQUES_JSON,
-            r#"[{"ars_aldiablolos": {"normal": "grimoires/ars_aldiablolos", "uber": "grimoires/ars_aldiablolos", "ultra": "grimoires/ars_aldiablolos"}}]"#
+            r#"[{"ars_aldiablolos": {"normal": "grimoires/ars_aldiablolos", "uber": "grimoires/ars_aldiablolos", "ultra": "grimoires/ars_aldiablolos"}},{"ars_aldiablolos_sacred": {"normal": "grimoires/ars_aldiablolos", "uber": "grimoires/ars_aldiablolos", "ultra": "grimoires/ars_aldiablolos"}}]"#
                 .to_string(),
         );
         for p in [
@@ -3499,6 +3503,19 @@ mod tests {
         );
         assert_eq!(
             unique_grim.icon.hd.path(),
+            Some("data/hd/global/ui/items/armor/grimoires/ars_aldiablolos.sprite")
+        );
+        let qgrm = cat.resolve(&code("@v5")).unwrap();
+        assert_eq!(
+            qgrm.base_icon.hd.path(),
+            Some("data/hd/global/ui/items/armor/grimoires/grimoire.sprite")
+        );
+        let sacred_unique = cat.packet_icon(
+            qgrm,
+            &ItemWire { id: None, code: Some(code("@v5")), quality: Some(7), gfx_index: None, row: WireRow::Row(409) },
+        );
+        assert_eq!(
+            sacred_unique.icon.hd.path(),
             Some("data/hd/global/ui/items/armor/grimoires/ars_aldiablolos.sprite")
         );
         let cm3 = cat.resolve(&code("cm3")).unwrap();
