@@ -185,6 +185,41 @@ pub fn game_module(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor) ->
     module_inner(device, desc, true)
 }
 
+/// Compile WGSL text after `resolve_wgsl` has already been dispatched once by the caller.
+/// Modded shaders (`modded = true`) always use full wgpu runtime checks and bucket 0 memoization.
+pub fn wgsl_module_resolved(
+    device: &wgpu::Device,
+    label: &str,
+    text: Cow<'_, str>,
+    modded: bool,
+    game_shader: bool,
+) -> wgpu::ShaderModule {
+    let allow_unchecked = !modded && unchecked();
+    let use_game = !modded && !allow_unchecked && game_shader;
+    let kind = if allow_unchecked {
+        1
+    } else if use_game {
+        4
+    } else {
+        0
+    };
+    let key = memo_on().then(|| wgsl_key(&text));
+    if let Some(k) = key.as_ref() {
+        if let Some(module) = memo_get(device, kind, k) {
+            return module;
+        }
+    }
+    let desc = wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(text),
+    };
+    let module = module_new_mode(device, desc, allow_unchecked, use_game);
+    if let Some(k) = key {
+        memo_put(device, kind, k, &module);
+    }
+    module
+}
+
 fn module_inner(
     device: &wgpu::Device,
     mut desc: wgpu::ShaderModuleDescriptor,

@@ -220,16 +220,23 @@ pub fn placement_wgsl(
     text: &str,
     positions: &Positions,
     reverse: bool,
-) -> Option<wgpu::ShaderModule> {
-    if matches!(crate::shader_checks::resolve_wgsl(label, text), std::borrow::Cow::Owned(_)) {
-        return None;
+) -> (wgpu::ShaderModule, bool) {
+    if let std::borrow::Cow::Owned(overridden) = crate::shader_checks::resolve_wgsl(label, text) {
+        let module = crate::shader_checks::wgsl_module_resolved(
+            device,
+            label,
+            std::borrow::Cow::Owned(overridden),
+            true,
+            false,
+        );
+        return (module, false);
     }
     let key = (wgsl_digest(text), reverse);
     {
         let guard = PLACEMENT_MEMO.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(m) = guard.as_ref().filter(|m| m.device == *device) {
             if let Some(module) = m.modules.get(&key) {
-                return Some(module.clone());
+                return (module.clone(), true);
             }
         }
     }
@@ -237,7 +244,14 @@ pub fn placement_wgsl(
         Ok(ir) => ir,
         Err(e) => {
             eprintln!("{label}: positions are moved in a pass of their own ({e})");
-            return None;
+            let module = crate::shader_checks::wgsl_module_resolved(
+                device,
+                label,
+                std::borrow::Cow::Borrowed(text),
+                false,
+                true,
+            );
+            return (module, false);
         }
     };
     let reversed = if reverse {
@@ -270,7 +284,7 @@ pub fn placement_wgsl(
     if let Some(m) = guard.as_mut() {
         m.modules.insert(key, module.clone());
     }
-    Some(module)
+    (module, true)
 }
 
 fn rewrite(

@@ -50,9 +50,7 @@ impl ClutterPlacement {
     pub fn new(device: &wgpu::Device, wgsl: &str, height: bool) -> Result<Self> {
         use wgpu::*;
         let label = "clutter original CS c490bf93";
-        let shifting = crate::record_shift::placement_wgsl(device, label, wgsl, &crate::record_shift::CLUTTER, false);
-        let shifts = shifting.is_some();
-        let module = shifting.unwrap_or_else(|| crate::shader_checks::game_module(&device, ShaderModuleDescriptor { label: Some(label), source: ShaderSource::Wgsl(wgsl.into()) }));
+        let (module, shifts) = crate::record_shift::placement_wgsl(device, label, wgsl, &crate::record_shift::CLUTTER, false);
         let vis = ShaderStages::COMPUTE;
         let g0: Vec<_> = CBS.iter().zip([928u64, 400, 56336]).map(|(r, n)| BindGroupLayoutEntry { binding: *r, visibility: vis, ty: BindingType::Buffer { ty: BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: std::num::NonZeroU64::new(n) }, count: None }).collect();
         let mut g1 = vec![BindGroupLayoutEntry { binding: S3, visibility: vis, ty: BindingType::Sampler(if height { SamplerBindingType::NonFiltering } else { SamplerBindingType::Filtering }), count: None }];

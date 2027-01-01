@@ -741,9 +741,7 @@ impl PlacementPipeline {
     fn build(device: &wgpu::Device, shader: &PlacementShader, height: Option<(&wgpu::SamplerDescriptor<'_>, wgpu::TextureView)>) -> Self {
         use wgpu::*;
         let label = "grass original CS 84ec08d1";
-        let shifting = crate::record_shift::placement_wgsl(device, label, &shader.wgsl, &crate::record_shift::GRASS, true);
-        let shifts = shifting.is_some();
-        let module = shifting.unwrap_or_else(|| crate::shader_checks::game_module(&device, ShaderModuleDescriptor { label: Some(label), source: ShaderSource::Wgsl(shader.wgsl.as_ref().into()) }));
+        let (module, shifts) = crate::record_shift::placement_wgsl(device, label, &shader.wgsl, &crate::record_shift::GRASS, true);
         let vis = ShaderStages::COMPUTE;
         let cb = CB_REGISTERS.iter().zip(CB_BYTES).map(|(r, n)| BindGroupLayoutEntry { binding: *r, visibility: vis, ty: BindingType::Buffer { ty: BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: std::num::NonZeroU64::new(n.into()) }, count: None }).collect::<Vec<_>>();
         let hm = height.is_some();
