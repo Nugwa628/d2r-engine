@@ -827,8 +827,8 @@ pub struct AlphaThresholdWindow {
     /// for O(1) whole-window clip culling in `record_casters`.
     caster_count: usize,
     caster_bounds: Option<[[f32; 3]; 2]>,
-    /// Pre-recorded slice-0 shadow caster bundles per ground cell and view ring slot.
-    caster_bundles: Vec<(Option<[[f32; 3]; 2]>, usize, [wgpu::RenderBundle; 3])>,
+    /// Pre-recorded whole-window slice-0 shadow caster bundles per view ring slot.
+    caster_bundles: Option<[wgpu::RenderBundle; 3]>,
     /// Pre-recorded grunge weighted bundles (`[0]` = floor `[..grunge_floor]`, `[1]` = other `[grunge_floor..]`; `D2R_GRUNGE_BUNDLE=0` off).
     grunge_bundles: [Option<wgpu::RenderBundle>; 2],
     /// The colour pass binds the model decal receiver's grid and arrays (decal receiver window, decal colour pair).
@@ -1314,7 +1314,7 @@ impl AlphaThresholdWindow {
             window_bounds,
             caster_count,
             caster_bounds,
-            caster_bundles: vec![],
+            caster_bundles: None,
             grunge_bundles: [None, None],
             decals: decals.is_some() && pipes.colour.decals,
             shadows: shadows.is_some() && (pipes.colour.shadows || pipes.grunge.as_ref().is_some_and(|(g, _)| g.shadows)),
@@ -1326,12 +1326,9 @@ impl AlphaThresholdWindow {
                 Some(w.bundle(device, "clientload AlphaThreshold key 1 colour (bundle)", &w.colour, &w.colour_dyn_g0, |d| (&d.colour, d.colour_g1_id))),
             ];
         }
+        // Keep one whole-window caster bundle per slot so Vulkan native_vk caches it as a secondary command buffer.
         if at_caster_bundle_on() && w.caster_count > 0 {
-            let casters = w.draws.iter().enumerate().filter(|(_, d)| d.casters.is_some()).map(|(i, d)| (i, d.bounds));
-            w.caster_bundles = group_caster_cells(casters, 64.0)
-                .into_iter()
-                .map(|(bounds, cell)| (bounds, cell.len(), std::array::from_fn(|slot| w.caster_bundle(device, slot, &cell))))
-                .collect();
+            w.caster_bundles = Some(std::array::from_fn(|slot| w.caster_bundle(device, slot)));
         }
         // Pre-record floor and non-floor GrungeMaterial weighted draws as render bundles.
         if grunge_bundle_on() && w.grunge_pass.is_some() && !w.grunge.is_empty() {
@@ -1401,7 +1398,7 @@ impl AlphaThresholdWindow {
         }
         e.finish(&wgpu::RenderBundleDescriptor { label: Some(label) })
     }
-    fn caster_bundle(&self, device: &wgpu::Device, slot: usize, cell: &[usize]) -> wgpu::RenderBundle {
+    fn caster_bundle(&self, device: &wgpu::Device, slot: usize) -> wgpu::RenderBundle {
         let label = "loadperf AlphaThreshold shadow casters (bundle)";
         let mut e = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
             label: Some(label),
@@ -1411,7 +1408,7 @@ impl AlphaThresholdWindow {
             multiview: None,
         });
         let dyn_on = at_dyn_bg_on();
-        let mut order: Vec<usize> = cell.to_vec();
+        let mut order: Vec<usize> = (0..self.draws.len()).filter(|&i| self.draws[i].casters.is_some()).collect();
         if dyn_on {
             order.sort_by_key(|&i| {
                 let d = &self.draws[i];
@@ -1838,13 +1835,11 @@ impl AlphaThresholdWindow {
             }
         }
         let s = slot as usize % 3;
-        if at_caster_bundle_on() && self.shadowless.is_empty() && !self.caster_bundles.is_empty() {
-            let lit: Vec<_> = self.caster_bundles.iter().filter(|c| c.0.is_none_or(|b| sh::box_in_clip(&b, clip))).collect();
-            let n: usize = lit.iter().map(|c| c.1).sum();
-            if n > 0 {
-                pass.execute_bundles(lit.iter().map(|c| &c.2[s]));
+        if at_caster_bundle_on() && self.shadowless.is_empty() {
+            if let Some(bundles) = &self.caster_bundles {
+                pass.execute_bundles(std::iter::once(&bundles[s]));
+                return (self.caster_count, 0);
             }
-            return (n, self.caster_count.saturating_sub(n));
         }
         let inside = |d: &DrawGpu| d.bounds.is_none_or(|b| sh::box_in_clip(&b, clip)) && !self.shadowless.contains(&d.mesh);
         let total = if sh::caster_bounds_cull_on() {
@@ -1855,25 +1850,6 @@ impl AlphaThresholdWindow {
         let n = self.record_with(pass, &self.casters, &self.casters_dyn_g0, Some((s * 1536) as u32), |d| d.casters.as_ref().map(|c| (c[s].as_slice(), d.casters_g1_id)), inside);
         (n, total - n)
     }
-}
-
-fn group_caster_cells(
-    items: impl Iterator<Item = (usize, Option<[[f32; 3]; 2]>)>,
-    edge: f32,
-) -> Vec<(Option<[[f32; 3]; 2]>, Vec<usize>)> {
-    let mut cells: BTreeMap<Option<[i64; 2]>, (Option<[[f32; 3]; 2]>, Vec<usize>)> = BTreeMap::new();
-    for (i, b) in items {
-        let key = b.map(|b| [0, 2].map(|k| ((b[0][k] + b[1][k]) * 0.5 / edge).floor() as i64));
-        let cell = cells.entry(key).or_insert((b, vec![]));
-        if let (Some(all), Some(b)) = (&mut cell.0, b) {
-            for k in 0..3 {
-                all[0][k] = all[0][k].min(b[0][k]);
-                all[1][k] = all[1][k].max(b[1][k]);
-            }
-        }
-        cell.1.push(i);
-    }
-    cells.into_values().collect()
 }
 
 #[cfg(test)]

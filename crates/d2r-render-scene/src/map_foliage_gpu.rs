@@ -721,8 +721,8 @@ pub struct FoliageWindowGpu {
     draw_boxes: Vec<Option<[[f32; 3]; 2]>>,
     /// The view and wind of the last [`Self::write_grouped_frame`] (None: every cell is drawn).
     view: Option<cells::FrameView>,
-    /// Per-cell admitted caster draws pre-recorded once per view ring slot, after the gate.
-    caster_bundles: Option<Vec<(Option<[[f32; 3]; 2]>, usize, [wgpu::RenderBundle; CASTER_SLOTS])>>,
+    /// Whole-window admitted caster draws and union AABB per view ring slot, after the gate.
+    caster_bundles: Option<(Option<[[f32; 3]; 2]>, usize, [wgpu::RenderBundle; CASTER_SLOTS])>,
     hidden: std::collections::BTreeSet<usize>,
     pub(crate) ghost: Option<crate::foliage_ghost::GhostWindow>,
     /// 900c: the upload lease of the bound buffer ranges and textures (arena ranges
@@ -1482,15 +1482,17 @@ impl FoliageWindowGpu {
         if !bundles_on() || self.caster_count() == 0 {
             return;
         }
-        let casters = self
+        // Keep one whole-window caster bundle per slot so Vulkan native_vk caches it as a secondary command buffer.
+        let members: Vec<usize> = self
             .draws
             .iter()
             .zip(&self.caster_gate)
             .enumerate()
             .filter(|(_, (d, g))| d.casters.is_some() && g.is_some())
-            .map(|(i, _)| (i, self.draw_boxes.get(i).copied().flatten()));
-        let groups = group_caster_cells(casters, 64.0);
-        let build_cell = |members: &[usize], slot: usize| -> Result<wgpu::RenderBundle> {
+            .map(|(i, _)| i)
+            .collect();
+        let bounds = union_caster_bounds(members.iter().map(|&i| self.draw_boxes.get(i).copied().flatten()));
+        let build_slot = |slot: usize| -> Result<wgpu::RenderBundle> {
             let mut e = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
                 label: Some("draws foliage casters (bundle)"),
                 color_formats: &[],
@@ -1499,7 +1501,7 @@ impl FoliageWindowGpu {
                 multiview: None,
             });
             let mut bound: Option<(bool, u8)> = None;
-            for &i in members {
+            for &i in &members {
                 let d = &self.draws[i];
                 let (Some(variant), Some(groups)) = (self.caster_gate[i], &d.casters) else { continue };
                 let c = pipeline.for_draw(d.foliage20)?.casters().ok_or("light1124: caster groups without a caster pass")?;
@@ -1516,14 +1518,10 @@ impl FoliageWindowGpu {
             }
             Ok(e.finish(&wgpu::RenderBundleDescriptor { label: Some("draws foliage casters (bundle)") }))
         };
-        let mut out = Vec::with_capacity(groups.len());
-        for (bounds, members) in groups {
-            let built: Result<Vec<wgpu::RenderBundle>> = (0..CASTER_SLOTS).map(|s| build_cell(&members, s)).collect();
-            let Ok(v) = built else { return };
-            let Ok(arr) = <[wgpu::RenderBundle; CASTER_SLOTS]>::try_from(v) else { return };
-            out.push((bounds, members.len(), arr));
-        }
-        self.caster_bundles = Some(out);
+        let built: Result<Vec<wgpu::RenderBundle>> = (0..CASTER_SLOTS).map(build_slot).collect();
+        let Ok(v) = built else { return };
+        let Ok(arr) = <[wgpu::RenderBundle; CASTER_SLOTS]>::try_from(v) else { return };
+        self.caster_bundles = Some((bounds, members.len(), arr));
     }
     /// The cells this frame's view can see.
     fn visible_cells(&self, near_first: bool) -> impl Iterator<Item = &Cell> {
@@ -1729,20 +1727,15 @@ impl FoliageWindowGpu {
     }
 
     pub fn record_casters_clipped(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &FoliagePipeline, slot: u32, clip: Option<&crate::map_shadows::M4>) -> Result<usize> {
-        if let Some(cells) = &self.caster_bundles {
+        if let Some((bounds, count, bundles)) = &self.caster_bundles {
             self.token.check().map_err(err)?;
-            let s = slot as usize % CASTER_SLOTS;
-            let mut n = 0;
-            let lit: Vec<&wgpu::RenderBundle> = cells
-                .iter()
-                .filter(|(b, _, _)| clip.is_none_or(|c| b.is_none_or(|b| crate::map_shadows::box_in_clip(&b, c))))
-                .inspect(|(_, k, _)| n += *k)
-                .map(|(_, _, b)| &b[s])
-                .collect();
-            if !lit.is_empty() {
-                pass.execute_bundles(lit);
+            if let (Some(b), Some(c)) = (bounds, clip) {
+                if !crate::map_shadows::box_in_clip(b, c) {
+                    return Ok(0);
+                }
             }
-            return Ok(n);
+            pass.execute_bundles(std::iter::once(&bundles[slot as usize % CASTER_SLOTS]));
+            return Ok(*count);
         }
         if self.caster_gate.is_empty() {
             return Ok(0);
@@ -2106,23 +2099,22 @@ fn draw_world_bounds(draws: &[f::Draw]) -> (Vec<[f32; 3]>, Vec<Option<[[f32; 3];
     (centers, boxes)
 }
 
-fn group_caster_cells(
-    items: impl Iterator<Item = (usize, Option<[[f32; 3]; 2]>)>,
-    edge: f32,
-) -> Vec<(Option<[[f32; 3]; 2]>, Vec<usize>)> {
-    let mut cells: BTreeMap<Option<[i64; 2]>, (Option<[[f32; 3]; 2]>, Vec<usize>)> = BTreeMap::new();
-    for (i, b) in items {
-        let key = b.map(|b| [0, 2].map(|k| ((b[0][k] + b[1][k]) * 0.5 / edge).floor() as i64));
-        let cell = cells.entry(key).or_insert((b, vec![]));
-        if let (Some(all), Some(b)) = (&mut cell.0, b) {
-            for k in 0..3 {
-                all[0][k] = all[0][k].min(b[0][k]);
-                all[1][k] = all[1][k].max(b[1][k]);
+fn union_caster_bounds(boxes: impl IntoIterator<Item = Option<[[f32; 3]; 2]>>) -> Option<[[f32; 3]; 2]> {
+    let mut out: Option<[[f32; 3]; 2]> = None;
+    for b in boxes {
+        let b = b?;
+        out = Some(match out {
+            None => b,
+            Some(mut a) => {
+                for k in 0..3 {
+                    a[0][k] = a[0][k].min(b[0][k]);
+                    a[1][k] = a[1][k].max(b[1][k]);
+                }
+                a
             }
-        }
-        cell.1.push(i);
+        });
     }
-    cells.into_values().collect()
+    out
 }
 
 /// The source host OIT pass: accumulation cleared to 0, revealage to 1, the
@@ -2206,4 +2198,14 @@ fn region_foliage_pipeline_selection() {
     assert_eq!([None, Some(wgpu::Face::Back), Some(wgpu::Face::Front), None].map(select), [0, 1, 2, 0]);
     assert!(region_pipeline(&0, None, Some(wgpu::Face::Back)).is_err());
     assert_eq!(region_pipeline(&0, None, None), Ok(&0));
+}
+
+#[test]
+fn foliage_union_caster_bounds_is_conservative() {
+    assert_eq!(union_caster_bounds(std::iter::empty()), None);
+    let a = [[-1.0, 2.0, -3.0], [4.0, 5.0, 6.0]];
+    let b = [[-5.0, 1.0, 0.0], [2.0, 8.0, 9.0]];
+    assert_eq!(union_caster_bounds([Some(a)]), Some(a));
+    assert_eq!(union_caster_bounds([Some(a), Some(b)]), Some([[-5.0, 1.0, -3.0], [4.0, 8.0, 9.0]]));
+    assert_eq!(union_caster_bounds([Some(a), None, Some(b)]), None);
 }
