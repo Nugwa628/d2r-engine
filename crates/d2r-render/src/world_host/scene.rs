@@ -7463,8 +7463,8 @@ impl Scene {
             trace.copy(&mut encoder, "display_hdr", hdr);
             trace.copy(&mut encoder, "display_depth", depth);
         }
-        self.display.encode_with_atmosphere(&mut encoder, &self.atmosphere)?;
-        let bloomed = self.display.bloomed();
+        self.display.encode_with_atmosphere_at(&mut encoder, &self.atmosphere, !particles_late)?;
+        let bloomed = self.display.bloomed_at(!particles_late);
         bench_targets!(encoder, "bloom_scene" => &bloomed,
             "linear_depth" => &self.atmosphere.linear_depth, "pre_smaa" => self.display.aa_target());
         gpu_trace::end(&mut encoder, gpu_trace::Pass::Display);

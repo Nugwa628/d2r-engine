@@ -24,6 +24,9 @@ fn wait_until(end: Instant, mut done: impl FnMut() -> bool) -> bool {
 impl WorldScene {
     // Drains outgoing GPU allocations up to 1s when adapter usage exceeds OS budget so old and new areas do not overlap.
     pub fn drain_over_budget(&mut self) {
+        if crate::card_lost::is_lost() {
+            return;
+        }
         let s = &self.scene;
         let (vendor, device) = (s.dev.info.vendor, s.dev.info.device);
         let card = || crate::vram_tracking::query(vendor, device).map(|v| (v.usage, v.budget));
@@ -52,6 +55,34 @@ impl WorldScene {
             "area change on a card over its budget: waited {:.0} ms for outgoing memory ({}); {:.2} GiB used before, {:.2} after, of a {:.2} GiB budget; blocks {:.2} GiB before, {:.2} after",
             started.elapsed().as_secs_f64() * 1e3,
             if done { "all freed" } else if idle { "time limit, the rest is freed later" } else { "time limit, the card was still busy" },
+            gib(was.0), gib(now.0), gib(now.1), gib(blocks_before), gib(blocks()),
+        );
+    }
+
+    // Reclaims allocator blocks after `finish_workers_with` has already run checked GPU drain and joined the dropper.
+    pub(crate) fn reclaim_over_budget_after_drain(&mut self, drained_ok: bool) {
+        if !drained_ok || crate::card_lost::is_lost() {
+            return;
+        }
+        let s = &self.scene;
+        let (vendor, device) = (s.dev.info.vendor, s.dev.info.device);
+        let card = || crate::vram_tracking::query(vendor, device).map(|v| (v.usage, v.budget));
+        let before = card();
+        if !over_budget(before) {
+            return;
+        }
+        let (started, end) = (Instant::now(), Instant::now() + ROOM_WAIT);
+        let blocks = || s.uploads.queue().actual_allocator_report().map_or(0, |r| r.total_reserved_bytes);
+        let blocks_before = blocks();
+        s.uploads.queue().reclaim_under_pressure();
+        let cleaned = s.uploads.queue().cleaned();
+        let done = wait_until(end, || cleaned.load(Acquire));
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        let (was, now) = (before.unwrap_or_default(), card().unwrap_or_default());
+        println!(
+            "area change on a card over its budget: waited {:.0} ms for outgoing memory ({}); {:.2} GiB used before, {:.2} after, of a {:.2} GiB budget; blocks {:.2} GiB before, {:.2} after",
+            started.elapsed().as_secs_f64() * 1e3,
+            if done { "all freed" } else { "time limit, the rest is freed later" },
             gib(was.0), gib(now.0), gib(now.1), gib(blocks_before), gib(blocks()),
         );
     }

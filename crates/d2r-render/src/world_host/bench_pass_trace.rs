@@ -196,7 +196,12 @@ impl Frame {
         {
             return self.unavailable(name, "requires a single uncompressed 2D target");
         }
-        let Some(bpp) = format.block_copy_size(None) else {
+        let aspect = if format.has_depth_aspect() && format.has_stencil_aspect() {
+            Some(wgpu::TextureAspect::DepthOnly)
+        } else {
+            None
+        };
+        let Some(bpp) = format.block_copy_size(aspect) else {
             return self.unavailable(name, "format has no direct byte copy");
         };
         let (width, height) = (texture.width(), texture.height());

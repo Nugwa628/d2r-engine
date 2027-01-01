@@ -1273,7 +1273,13 @@ impl MapDisplay {
     /// atmosphere apply into the bloomed scene, then the tonemap.
     #[cfg(feature = "map-atmosphere")]
     pub fn encode_with_atmosphere(&self, encoder: &mut wgpu::CommandEncoder, atmosphere: &crate::map_atmosphere::MapAtmosphere) -> Result<()> {
-        self.encode_chain(encoder, &mut |e, target| atmosphere.encode(e, target))
+        self.encode_with_atmosphere_at(encoder, atmosphere, true)
+    }
+    /// Variant of [`Self::encode_with_atmosphere`] where `use_pair = false` forces the primary
+    /// HDR target (target 0), matching workers that copy back into target 0 after encoding.
+    #[cfg(feature = "map-atmosphere")]
+    pub fn encode_with_atmosphere_at(&self, encoder: &mut wgpu::CommandEncoder, atmosphere: &crate::map_atmosphere::MapAtmosphere, use_pair: bool) -> Result<()> {
+        self.encode_chain_ts_at(encoder, &mut |e, target| atmosphere.encode(e, target), None, use_pair)
     }
     /// 923: [`Self::encode_with_atmosphere`] with a timestamp pair (`ts` = query
     /// set, first index): an empty compute pass writes the start before the
@@ -1293,7 +1299,12 @@ impl MapDisplay {
         self.bloom_scene == self.input
     }
     pub fn bloomed(&self) -> wgpu::Texture {
-        self.other_input()
+        self.bloomed_at(true)
+    }
+    pub fn bloomed_at(&self, use_pair: bool) -> wgpu::Texture {
+        use_pair
+            .then(|| self.other_input())
+            .flatten()
             .map_or_else(|| self.bloom_scene.clone(), |o| o.texture.clone())
     }
     fn other_input(&self) -> Option<Arc<OtherInput>> {
@@ -1496,8 +1507,12 @@ impl MapDisplay {
     }
 
     fn encode_chain_ts(&self, encoder: &mut wgpu::CommandEncoder, before_tonemap: &mut dyn FnMut(&mut wgpu::CommandEncoder, &wgpu::TextureView) -> Result<()>, end_ts: Option<(&wgpu::QuerySet, u32)>) -> Result<()> {
+        self.encode_chain_ts_at(encoder, before_tonemap, end_ts, true)
+    }
+
+    fn encode_chain_ts_at(&self, encoder: &mut wgpu::CommandEncoder, before_tonemap: &mut dyn FnMut(&mut wgpu::CommandEncoder, &wgpu::TextureView) -> Result<()>, end_ts: Option<(&wgpu::QuerySet, u32)>, use_pair: bool) -> Result<()> {
         let (w, h) = self.plan.extent;
-        let other = self.other_input();
+        let other = use_pair.then(|| self.other_input()).flatten();
         let (scene, cutoff_group, tone_group) = match other.as_deref() {
             Some(o) => (&o.view, &o.cutoff, &o.tone),
             None => (&self.bloom_scene_view, &self.bloom_groups[0], &self.tone_group),

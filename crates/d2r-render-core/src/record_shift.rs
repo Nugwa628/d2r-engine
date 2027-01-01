@@ -221,6 +221,9 @@ pub fn placement_wgsl(
     positions: &Positions,
     reverse: bool,
 ) -> Option<wgpu::ShaderModule> {
+    if matches!(crate::shader_checks::resolve_wgsl(label, text), std::borrow::Cow::Owned(_)) {
+        return None;
+    }
     let key = (wgsl_digest(text), reverse);
     {
         let guard = PLACEMENT_MEMO.lock().unwrap_or_else(|e| e.into_inner());

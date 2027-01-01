@@ -1159,7 +1159,7 @@ impl WorldScene {
         let shut = self.src.take().map_or(Ok(()), |s| s.shutdown().map_err(|e| e.to_string()));
         let workers = self.scene.finish_workers_with(|| lap("producers stopped", &mut laps));
         lap("drain", &mut laps);
-        self.drain_over_budget();
+        self.reclaim_over_budget_after_drain(workers.is_ok());
         lap("over-budget drain", &mut laps);
         // The map scene (the first field, so the drop order is unchanged) is dropped
         // field by field and timed; the other fields follow at the end of the block, as before.
