@@ -20,7 +20,7 @@ use crate::map_alpha_threshold::{AlphaThresholdPipelines, AlphaThresholdWindow};
 use crate::map_bind_input::{AlphaThresholdBindInput, CasterBindInput, StandardBindInput};
 use crate::map_shadows::{CasterPipeline, CasterWindow};
 use crate::map_standard::{StandardPipeline, StandardSourceFacts, StandardWindow};
-use crate::map_streaming_gpu::UploadedWindow;
+use crate::map_streaming_gpu::{DeviceHealth, UploadedWindow};
 use d2r_map::renderer_prep::RendererPrepared;
 use d2r_map::streaming::Window;
 use std::sync::mpsc;
@@ -354,10 +354,43 @@ enum Gate {
 }
 const DROPPER_IDLE_POLL_AFTER: std::time::Duration = std::time::Duration::from_millis(200);
 
+fn panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+fn run_idle_poll(
+    poll: &mut dyn FnMut() -> Result<(), String>,
+    health: Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<(), String> {
+    if let Some(check) = health {
+        check()?;
+    }
+    let poll_result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(poll)) {
+        Ok(res) => res,
+        Err(payload) => {
+            if let Some(check) = health {
+                check()?;
+            }
+            return Err(format!("device poll panicked: {}", panic_payload(payload)));
+        }
+    };
+    if let Some(check) = health {
+        check()?;
+    }
+    poll_result
+}
+
 fn wait_for_gate(
     limit: std::time::Duration,
     mut ready: impl FnMut() -> bool,
     mut idle_poll: Option<&mut dyn FnMut() -> Result<(), String>>,
+    health: Option<&dyn Fn() -> Result<(), String>>,
 ) -> Result<(), String> {
     poll_until_with_waited("the GPU work of a released object", limit, |step, waited| {
         if ready() {
@@ -365,10 +398,12 @@ fn wait_for_gate(
         }
         if waited >= DROPPER_IDLE_POLL_AFTER {
             if let Some(poll) = idle_poll.as_mut() {
-                poll()?;
+                run_idle_poll(*poll, health)?;
                 if ready() {
                     return Ok(true);
                 }
+            } else if let Some(check) = health {
+                check()?;
             }
             std::thread::sleep(step);
         } else {
@@ -378,6 +413,54 @@ fn wait_for_gate(
     })
 }
 
+fn run_dropper_loop(
+    rx: mpsc::Receiver<(Gate, Box<dyn Send>)>,
+    frames_done: Arc<std::sync::atomic::AtomicU64>,
+    timeout: WorkerFailures,
+    limit: std::time::Duration,
+    mut idle_poll: Option<Box<dyn FnMut() -> Result<(), String> + Send>>,
+    health: Option<Box<dyn Fn() -> Result<(), String> + Send>>,
+) {
+    let mut device_failed = false;
+    while let Ok((gate, v)) = rx.recv() {
+        if device_failed {
+            drop(v);
+            continue;
+        }
+        // Completion callbacks normally run on another thread's poll; poll here only after idle waits.
+        let ready = || match &gate {
+            Gate::None => true,
+            Gate::Flag(done) => done.load(std::sync::atomic::Ordering::Acquire),
+            Gate::Frame(f) => frames_done.load(std::sync::atomic::Ordering::Acquire) >= *f,
+        };
+        let mut poll_failed = false;
+        let mut checked_poll = idle_poll.as_mut().map(|poll| {
+            let poll = poll.as_mut();
+            move || {
+                let res = poll();
+                if res.is_err() {
+                    poll_failed = true;
+                }
+                res
+            }
+        });
+        let health_ref = health.as_deref().map(|f| f as &dyn Fn() -> Result<(), String>);
+        let waited = wait_for_gate(
+            limit,
+            ready,
+            checked_poll.as_mut().map(|f| f as &mut dyn FnMut() -> Result<(), String>),
+            health_ref,
+        );
+        if let Err(e) = waited {
+            if poll_failed || health_ref.is_some_and(|check| check().is_err()) || e.contains("device poll panicked:") {
+                device_failed = true;
+            }
+            timeout.record(format!("900 dropper completion gate failed: {e}"));
+        }
+        drop(v);
+    }
+}
+
 impl Dropper {
     /// `queue`: release only after the GPU completed the work submitted before each drop.
     pub fn start(queue: Option<wgpu::Queue>) -> Self {
@@ -385,13 +468,15 @@ impl Dropper {
     }
 
     pub fn try_start(queue: Option<wgpu::Queue>, failures: WorkerFailures) -> std::io::Result<Self> {
-        Self::try_start_with_device(queue, None, failures)
+        Self::try_start_with_device(queue, None, None, failures)
     }
 
-    /// Like [`Self::try_start`], with an optional device polled only after idle waits (`>= 200 ms`).
+    /// Like [`Self::try_start`], with an optional device polled only after idle waits (`>= 200 ms`)
+    /// and an optional device health check queried around idle polls.
     pub fn try_start_with_device(
         queue: Option<wgpu::Queue>,
         device: Option<wgpu::Device>,
+        health: Option<Arc<dyn DeviceHealth>>,
         failures: WorkerFailures,
     ) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel::<(Gate, Box<dyn Send>)>();
@@ -401,24 +486,17 @@ impl Dropper {
         let thread = std::thread::Builder::new()
             .name("900 dropper".into())
             .spawn(move || {
-                let mut poll_device = device.map(|d| {
-                    move || d.poll(wgpu::PollType::Poll).map(|_| ()).map_err(|e| format!("device poll failed: {e}"))
+                let poll_device = device.map(|d| -> Box<dyn FnMut() -> Result<(), String> + Send> {
+                    Box::new(move || {
+                        d.poll(wgpu::PollType::Poll)
+                            .map(|_| ())
+                            .map_err(|e| format!("device poll failed: {e}"))
+                    })
                 });
-                while let Ok((gate, v)) = rx.recv() {
-                    // Completion callbacks normally run on another thread's poll; poll here only after idle waits.
-                    let ready = || match &gate {
-                        Gate::None => true,
-                        Gate::Flag(done) => done.load(std::sync::atomic::Ordering::Acquire),
-                        Gate::Frame(f) => fd.load(std::sync::atomic::Ordering::Acquire) >= *f,
-                    };
-                    let waited = wait_for_gate(
-                        RETIRE_LIMIT,
-                        ready,
-                        poll_device.as_mut().map(|f| f as &mut dyn FnMut() -> Result<(), String>),
-                    );
-                    if let Err(e) = waited { timeout.record(format!("900 dropper completion gate failed: {e}")); }
-                    drop(v);
-                }
+                let health_check = health.map(|h| -> Box<dyn Fn() -> Result<(), String> + Send> {
+                    Box::new(move || h.check().map_err(|e| e.to_string()))
+                });
+                run_dropper_loop(rx, fd, timeout, RETIRE_LIMIT, poll_device, health_check);
             })?;
         Ok(Self { failures, tx: Some(tx), queue, frames_done, thread: Some(thread) })
     }
@@ -690,6 +768,7 @@ mod dropper_idle_poll_tests {
             Duration::from_secs(2),
             || checks.fetch_add(1, Ordering::Relaxed) >= 3,
             Some(&mut poll),
+            None,
         );
         assert_eq!(res, Ok(()));
         assert_eq!(polls.load(Ordering::Relaxed), 0);
@@ -708,6 +787,7 @@ mod dropper_idle_poll_tests {
             Duration::from_secs(2),
             || done.load(Ordering::Acquire),
             Some(&mut poll),
+            None,
         );
         assert_eq!(res, Ok(()));
         assert_eq!(polls.load(Ordering::Relaxed), 1);
@@ -716,8 +796,109 @@ mod dropper_idle_poll_tests {
     #[test]
     fn idle_poll_error_is_surfaced_cleanly() {
         let mut poll = || Err("device poll failed: device lost".to_owned());
-        let err = wait_for_gate(Duration::from_secs(2), || false, Some(&mut poll)).unwrap_err();
+        let err = wait_for_gate(Duration::from_secs(2), || false, Some(&mut poll), None).unwrap_err();
         assert!(err.contains("device lost"), "{err}");
+    }
+
+    #[test]
+    fn idle_poll_callback_reported_device_loss_is_surfaced() {
+        let lost = AtomicBool::new(false);
+        let mut poll = || {
+            // Simulate wgpu dispatching set_device_lost_callback during Device::poll while returning Ok.
+            lost.store(true, Ordering::Release);
+            Ok(())
+        };
+        let health = || {
+            if lost.load(Ordering::Acquire) {
+                Err("sticky device health: device lost Unknown: DXGI_ERROR_DEVICE_REMOVED".to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        let err = wait_for_gate(Duration::from_secs(2), || false, Some(&mut poll), Some(&health)).unwrap_err();
+        assert!(err.contains("DXGI_ERROR_DEVICE_REMOVED"), "{err}");
+    }
+
+    #[test]
+    fn idle_poll_panic_is_caught_at_worker_boundary() {
+        let mut panicking_poll = || -> Result<(), String> {
+            panic!("wgpu backend fatal poll failure");
+        };
+        let err = wait_for_gate(Duration::from_secs(2), || false, Some(&mut panicking_poll), None).unwrap_err();
+        assert!(err.contains("device poll panicked"), "{err}");
+        assert!(err.contains("wgpu backend fatal poll failure"), "{err}");
+
+        // When the health callback recorded device loss before/during the panic, prefer that sticky reason.
+        let lost = AtomicBool::new(false);
+        let mut panicking_with_callback = || -> Result<(), String> {
+            lost.store(true, Ordering::Release);
+            panic!("wgpu backend fatal poll failure");
+        };
+        let health = || {
+            if lost.load(Ordering::Acquire) {
+                Err("sticky device health: device lost Unknown: driver reset".to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        let err = wait_for_gate(
+            Duration::from_secs(2),
+            || false,
+            Some(&mut panicking_with_callback),
+            Some(&health),
+        )
+        .unwrap_err();
+        assert!(err.contains("driver reset"), "{err}");
+    }
+
+    #[test]
+    fn dropper_worker_survives_poll_panic_and_drains_remaining_gates() {
+        use super::{Gate, WorkerFailures, run_dropper_loop};
+        use std::sync::{Arc, atomic::AtomicU64, mpsc};
+
+        struct CountDrop(Arc<AtomicUsize>);
+        impl Drop for CountDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let failures = WorkerFailures::default();
+        let frames_done = Arc::new(AtomicU64::new(0));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+
+        let polls_bg = polls.clone();
+        let failures_bg = failures.clone();
+        let fd_bg = frames_done.clone();
+        let handle = std::thread::Builder::new()
+            .name("900 dropper test".into())
+            .spawn(move || {
+                run_dropper_loop(
+                    rx,
+                    fd_bg,
+                    failures_bg,
+                    Duration::from_secs(2),
+                    Some(Box::new(move || {
+                        polls_bg.fetch_add(1, Ordering::AcqRel);
+                        panic!("simulated wgpu poll panic");
+                    })),
+                    None,
+                );
+            })
+            .unwrap();
+
+        tx.send((Gate::Frame(1), Box::new(CountDrop(dropped.clone())) as Box<dyn Send>)).unwrap();
+        tx.send((Gate::Frame(2), Box::new(CountDrop(dropped.clone())) as Box<dyn Send>)).unwrap();
+        drop(tx);
+        failures.join(handle);
+
+        assert_eq!(dropped.load(Ordering::Acquire), 2, "both queued objects must drop cleanly");
+        assert_eq!(polls.load(Ordering::Acquire), 1, "must not re-poll after fatal poll panic");
+        let err = failures.result().unwrap_err();
+        assert!(err.contains("device poll panicked: simulated wgpu poll panic"), "{err}");
+        assert!(!err.contains("900 dropper test panicked"), "worker thread must not unwind: {err}");
     }
 }
 
