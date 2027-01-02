@@ -754,6 +754,8 @@ pub struct StandardPipeline {
     /// The qualified Standard PS module and entry, unchanged, for the
     /// key-4 (GPU-skinned) actor pipeline that pairs it with the original skinned VS.
     pub ps: (wgpu::ShaderModule, String),
+    /// Fragment IR backing [`Self::ps`] for derived cut-out pipelines.
+    pub ps_ir: Arc<naga::Module>,
     /// Standard depth prepass + EQUAL colour (off: `D2R_STANDARD_PREZ=0`).
     pub prez: Option<Prez>,
     /// [plain, mirrored] semi-transparent Standard pipelines
@@ -1079,6 +1081,7 @@ struct CachedStandardPipelines {
     highlight: [wgpu::RenderPipeline; 2],
     layouts: [wgpu::BindGroupLayout; 2],
     ps: (wgpu::ShaderModule, String),
+    ps_ir: Arc<naga::Module>,
     ghost_vertex_shader: Option<(wgpu::ShaderModule, String)>,
 }
 
@@ -1560,6 +1563,7 @@ impl StandardPipeline {
                 highlight,
                 layouts,
                 ps: (ps, program.fragment.entry.clone()),
+                ps_ir: Arc::new(program.fragment.module.clone()),
                 ghost_vertex_shader,
             };
             standard_pipeline_cache_put(device, cache_key, built.clone());
@@ -1610,6 +1614,7 @@ impl StandardPipeline {
             lights,
             draw_word,
             ps: cached.ps,
+            ps_ir: cached.ps_ir,
             ghost_vertex_shader: cached.ghost_vertex_shader,
             ghost: None,
             instanced: Default::default(),

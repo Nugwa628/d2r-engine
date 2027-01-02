@@ -401,10 +401,35 @@ impl Kind {
             (vb, ib)
         };
         let mut meshes = vec![];
+        let cut = |mesh: &str, path: &str| -> Result<wgpu::BindGroup> {
+            let view = views.iter().find(|(p, _)| p == path).map(|(_, v)| v).ok_or_else(|| bad(format!("{mesh}: uploaded {path}")))?;
+            let mut entries = vec![];
+            for b in shared.hps.bindings() {
+                need(b.group == 1, "unit caster hair PS group 1")?;
+                let resource = match b.binding {
+                    2 => shared._item_bank.as_entire_binding(),
+                    42 => wgpu::BindingResource::TextureView(view),
+                    128 => wgpu::BindingResource::Sampler(&shared.sampler),
+                    n => return Err(bad(format!("unbound unit caster hair PS binding {n}"))),
+                };
+                entries.push(wgpu::BindGroupEntry { binding: b.binding, resource });
+            }
+            Ok(device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("1208 unit caster hair PS"), layout: &shared.ho.bind_group_layouts[1], entries: &entries }))
+        };
         for m in casters {
             let (vb, ib) = geometry(&m.raw28, &m.indices);
-            let draws = m.groups.iter().map(|(first, count, double)| Draw { first: *first, count: *count, pipeline: if *double { 1 } else { 0 }, ps: None }).collect();
-            meshes.push(Mesh { vb, ib, bone_count: m.palette.len(), hair: false, draws });
+            let cutouts: Option<Vec<_>> = m.cutout_albedos().and_then(|a| a.into_iter().map(|path| cut(&m.name, path).ok()).collect());
+            let hair = cutouts.is_some();
+            let mut cutouts = cutouts.into_iter().flatten();
+            let draws = m
+                .groups
+                .iter()
+                .map(|(first, count, double)| match cutouts.next() {
+                    Some(ps) => Draw { first: *first, count: *count, pipeline: 2, ps: Some(ps) },
+                    None => Draw { first: *first, count: *count, pipeline: if *double { 1 } else { 0 }, ps: None },
+                })
+                .collect();
+            meshes.push(Mesh { vb, ib, bone_count: m.palette.len(), hair, draws });
         }
         let albedo = HAIR_MAPS.iter().find(|(s, _)| *s == 10).map(|(_, n)| *n).ok_or_else(|| bad("hair t10 map name"))?;
         for m in hair {
@@ -412,20 +437,7 @@ impl Kind {
             let mut draws = vec![];
             for g in &m.groups {
                 let path = g.maps.get(albedo).ok_or_else(|| bad(format!("{}: hair {albedo}", m.name)))?;
-                let view = views.iter().find(|(p, _)| p == path).map(|(_, v)| v).ok_or_else(|| bad(format!("uploaded {path}")))?;
-                let mut entries = vec![];
-                for b in shared.hps.bindings() {
-                    need(b.group == 1, "unit caster hair PS group 1")?;
-                    let resource = match b.binding {
-                        2 => shared._item_bank.as_entire_binding(),
-                        42 => wgpu::BindingResource::TextureView(view),
-                        128 => wgpu::BindingResource::Sampler(&shared.sampler),
-                        n => return Err(bad(format!("unbound unit caster hair PS binding {n}"))),
-                    };
-                    entries.push(wgpu::BindGroupEntry { binding: b.binding, resource });
-                }
-                let ps = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("1208 unit caster hair PS"), layout: &shared.ho.bind_group_layouts[1], entries: &entries });
-                draws.push(Draw { first: g.first_index, count: g.index_count, pipeline: 2, ps: Some(ps) });
+                draws.push(Draw { first: g.first_index, count: g.index_count, pipeline: 2, ps: Some(cut(&m.name, path)?) });
             }
             meshes.push(Mesh { vb, ib, bone_count: m.palette.len(), hair: true, draws });
         }

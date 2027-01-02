@@ -101,6 +101,7 @@ pub fn key4_stage(shaders: &crate::map_hair::HairShaders, limits: &wgpu::Limits)
 /// The key-4 Standard pipeline (one per session): ActorVertex4 + the unchanged Standard PS module.
 pub struct SkinPipeline {
     pipeline: wgpu::RenderPipeline,
+    cutout: Option<wgpu::RenderPipeline>,
     layout0: wgpu::BindGroupLayout,
     vertex_bindings: Vec<Reflected>,
     vs_module: wgpu::ShaderModule,
@@ -196,7 +197,7 @@ impl SkinPipeline {
 
     /// `layout1` and `ps` are the Standard pipeline's group-1 layout and PS module + entry
     /// ([`StandardPipeline::actor_layouts`], `ps`), cloned so the pipeline can be made on a worker.
-    pub fn new(device: &wgpu::Device, layout1: &wgpu::BindGroupLayout, ps: &(wgpu::ShaderModule, String), vs4: &StandardStage) -> Result<Self> {
+    pub fn new(device: &wgpu::Device, layout1: &wgpu::BindGroupLayout, ps: &(wgpu::ShaderModule, String), ps_ir: &naga::Module, vs4: &StandardStage) -> Result<Self> {
         let t0 = std::time::Instant::now();
         // The hair caller contract of ActorVertex4: CB0 / CB3 1536-byte roots, CB2 the 24576-byte palette, the draw word.
         for r in &vs4.bindings {
@@ -227,6 +228,35 @@ impl SkinPipeline {
             (&vs_module, &vs4.entry),
             "actor key 4 (original vs_models_v-4 + qualified Standard ps_models_p)",
         )?;
+        let cutout = match crate::standard_cutout::cutout_fragment(ps_ir) {
+            Ok(cut_ir) => {
+                let cut_ps = crate::shader_checks::game_module(
+                    device,
+                    wgpu::ShaderModuleDescriptor {
+                        label: Some("actor key 4 cutout ps_models_p"),
+                        source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(cut_ir)),
+                    },
+                );
+                match Self::new_pipeline_with_layout0_module(
+                    device,
+                    &layout0,
+                    layout1,
+                    &(cut_ps, ps.1.clone()),
+                    (&vs_module, &vs4.entry),
+                    "actor key 4 cutout (vs_models_v-4 + cutout ps_models_p)",
+                ) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        eprintln!("gpuskin cutout pipeline withheld: {e}");
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("gpuskin cutout shader withheld: {e}");
+                None
+            }
+        };
         let receipt = json!({
             "vs": "original vs_models_v key 4 (ActorVertex4, the player hair's prepared stage)", "vs_payload_sha256": vs4.payload_sha256,
             "ps": "qualified Standard ps_models_p of the raw20 actor path (module unchanged)",
@@ -234,7 +264,7 @@ impl SkinPipeline {
             "policies": ["previous pose = current pose (no velocity output read)", "palette rows outside the mesh palette stay zero (UNRESOLVED)"],
             "create_ms": t0.elapsed().as_secs_f64() * 1e3,
         });
-        Ok(Self { pipeline, layout0, vertex_bindings: vs4.bindings.clone(), vs_module, vs_entry: vs4.entry.clone(), receipt })
+        Ok(Self { pipeline, cutout, layout0, vertex_bindings: vs4.bindings.clone(), vs_module, vs_entry: vs4.entry.clone(), receipt })
     }
 }
 
@@ -388,7 +418,7 @@ pub fn start_alpha_ahead(device: &wgpu::Device, standard: &StandardPipeline) {
 
 /// Makes the session pipeline from the inputs (one console line: on, or WITHHELD for the session).
 #[cfg(feature = "map-shadow")]
-fn make(device: &wgpu::Device, layout1: &wgpu::BindGroupLayout, ps: &(wgpu::ShaderModule, String), set: &ActorSet, origin: &str) -> std::result::Result<Arc<SkinPipeline>, String> {
+fn make(device: &wgpu::Device, layout1: &wgpu::BindGroupLayout, ps: &(wgpu::ShaderModule, String), ps_ir: &naga::Module, set: &ActorSet, origin: &str) -> std::result::Result<Arc<SkinPipeline>, String> {
     let life = LIFE.load(std::sync::atomic::Ordering::SeqCst);
     // One maker at a time (the OnceLock's wait before): the worker and the frame thread never both make it.
     let mut slot = PIPELINE.lock().unwrap_or_else(|p| p.into_inner());
@@ -400,7 +430,7 @@ fn make(device: &wgpu::Device, layout1: &wgpu::BindGroupLayout, ps: &(wgpu::Shad
             let r = (|| -> Result<SkinPipeline> {
                 let shaders = set.shaders.as_ref().ok_or_else(|| bad("gpuskin: installed shader containers absent"))?;
                 let vs4 = key4_stage(shaders, &device.limits())?;
-                SkinPipeline::new(device, layout1, ps, &vs4)
+                SkinPipeline::new(device, layout1, ps, ps_ir, &vs4)
             })();
             match r {
                 Ok(mut p) => {
@@ -434,9 +464,9 @@ pub fn start_ahead(device: &wgpu::Device, standard: &StandardPipeline, sets: imp
     let sets = sets();
     let Some(first) = sets.first().cloned() else { return };
     let started = *AHEAD.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(std::time::Instant::now);
-    let (device, layout1, ps) = (device.clone(), standard.actor_layouts().0[1].clone(), standard.ps.clone());
+    let (device, layout1, ps, ps_ir) = (device.clone(), standard.actor_layouts().0[1].clone(), standard.ps.clone(), standard.ps_ir.clone());
     let spawned = std::thread::Builder::new().name("gpuskin ahead".into()).spawn(move || {
-        if make(&device, &layout1, &ps, &first, "worker ahead of the first monster").is_ok() {
+        if make(&device, &layout1, &ps, &ps_ir, &first, "worker ahead of the first monster").is_ok() {
             for set in &sets {
                 let _ = set_skin(&device, set);
             }
@@ -530,7 +560,7 @@ pub fn skin_pipeline(device: &wgpu::Device, standard: &StandardPipeline, set: &A
         NOTE.call_once(|| println!("906 GPUSKIN pending: the pipeline is still made on the worker; units bound now use the CPU skin and are bound again through key 4 once it is ready"));
         return Err(PENDING.into());
     }
-    make(device, &standard.actor_layouts().0[1], &standard.ps, set, "frame thread at the first key-4 bind")
+    make(device, &standard.actor_layouts().0[1], &standard.ps, &standard.ps_ir, set, "frame thread at the first key-4 bind")
 }
 const PENDING: &str = "gpuskin pending (made on the worker)";
 
@@ -884,6 +914,7 @@ pub fn bind_unit_with_pipeline(
         vbs: kind.meshes.iter().map(|(vb, ib, _)| (vb.clone(), ib.clone())).collect(),
         draws,
         pipeline: pipe.pipeline.clone(),
+        cutout: pipe.cutout.clone(),
         highlight_pipeline: None,
         receipt: json!({"draws": bound, "skinning": "GPU, original vs_models_v key 4 (perf item 3c)", "root0_from": "canonical setter over the donor bank with actor world rows"}),
         palettes,
@@ -950,6 +981,7 @@ pub fn bind_variant_shared(
                 vbs: primary.vbs.clone(),
                 draws,
                 pipeline: rp,
+                cutout: None,
                 highlight_pipeline: None,
                 receipt: json!({
                     "draws": bound,
@@ -996,6 +1028,7 @@ pub fn bind_variant_shared(
         vbs: primary.vbs.clone(),
         draws,
         pipeline: variant.pipeline.clone(),
+        cutout: None,
         highlight_pipeline: None,
         receipt: json!({
             "draws": bound,

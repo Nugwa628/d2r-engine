@@ -93,6 +93,27 @@ pub struct CasterMesh {
     pub palette: Vec<u32>,
     /// (first index, index count, double sided)
     pub groups: Vec<(u32, u32, bool)>,
+    /// Cut-out groups: (first index, albedo texture path).
+    pub cutouts: Vec<(u32, String)>,
+}
+
+/// Whether `threshold_bits` (f32 bits from material block word 0) requests an alpha-tested shadow.
+pub fn cuts_shadow(threshold_bits: u32) -> bool {
+    let t = f32::from_bits(threshold_bits);
+    t.is_finite() && t >= 0.25
+}
+
+impl CasterMesh {
+    /// Albedo paths for every group when all groups of this mesh are cut-outs.
+    pub fn cutout_albedos(&self) -> Option<Vec<&str>> {
+        if self.cutouts.is_empty() || self.cutouts.len() != self.groups.len() {
+            return None;
+        }
+        self.groups
+            .iter()
+            .map(|(first, _, _)| self.cutouts.iter().find(|(f, _)| *f == *first).map(|(_, p)| p.as_str()))
+            .collect()
+    }
 }
 
 /// `IsDoubleSided` of material binding `material` of mesh `mesh` (absent = 0).

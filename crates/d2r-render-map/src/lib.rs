@@ -30,6 +30,7 @@ pub mod map_terrain;
 #[cfg(feature = "gpu")]
 pub mod scene_marks;
 #[cfg(feature = "map-traversal")]
+pub mod standard_cutout;
 pub mod standard_instanced;
 #[cfg(feature = "map-traversal")]
 pub mod depth_copy;

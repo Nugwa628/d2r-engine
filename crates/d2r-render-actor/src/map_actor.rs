@@ -1437,6 +1437,7 @@ impl ActorSet {
                 let mut groups = vec![];
                 let mut hair_groups = vec![];
                 let mut caster_groups = vec![];
+                let mut caster_cutouts = vec![];
                 let mut skin_groups = vec![];
                 let mut cutouts = Vec::new();
                 for (source_group, g) in m.groups.iter().enumerate() {
@@ -1572,6 +1573,9 @@ impl ActorSet {
                     }
                     let block = material_blocks.get(&(mesh_index, g.material, g.first_index, g.index_count))
                         .copied().unwrap_or_default();
+                    if connected_ghost_materials && crate::map_actor_shadow::cuts_shadow(block[0]) && let Some(albedo) = g.texture_maps.get("AlbedoTexture") {
+                        caster_cutouts.push((g.first_index, albedo.clone()));
+                    }
                     if preview && let Some(material) = crate::map_ghostly::material(&mut reader, mesh_index, g.material, block)? {
                         ghost_materials.insert((meshes.len(), g.first_index), material);
                     }
@@ -1584,7 +1588,7 @@ impl ActorSet {
                             Err(error) => eprintln!("Ghostly {} group {}: {error}", m.name, g.first_index),
                         }
                     }
-                    let mut block = if preview { block } else { [0; 4] };
+                    let mut block = if preview { block } else { [block[0], 0, 0, 0] };
                     let threshold_spec = if let Some((cutoff, spec)) = primary_at {
                         block[0] = cutoff.to_bits();
                         Some(spec)
@@ -1629,7 +1633,7 @@ impl ActorSet {
                             // without usable raw28 vertices has no entry in this caster list.
                             debug_assert!(!groups.is_empty());
                             caster_draw_meshes.push(meshes.len());
-                            casters.push(crate::map_actor_shadow::CasterMesh { name: m.name.clone(), render_layer: m.render_layer, raw28: raw.bytes().to_vec(), indices: m.indices.clone(), palette: palette.clone(), groups: caster_groups });
+                            casters.push(crate::map_actor_shadow::CasterMesh { name: m.name.clone(), render_layer: m.render_layer, raw28: raw.bytes().to_vec(), indices: m.indices.clone(), palette: palette.clone(), groups: caster_groups, cutouts: caster_cutouts });
                             sources.casters.push((component.part.clone(), component.variant.clone()));
                         }
                         Err(e) => caster_withheld.push(json!({"mesh": m.name, "status": format!("unresolved: no raw28/palette caster input ({e})")})),
@@ -2320,6 +2324,7 @@ struct ActorDraw {
     count: u32,
     mesh: usize,
     emissive: Option<EmissiveDraw>,
+    cutout: bool,
 }
 
 struct EmissiveDraw {
@@ -2336,6 +2341,7 @@ pub struct ActorGpu {
     vbs: Vec<(wgpu::Buffer, wgpu::Buffer)>,
     draws: Vec<ActorDraw>,
     pipeline: wgpu::RenderPipeline,
+    cutout: Option<wgpu::RenderPipeline>,
     /// Additive depth-EQUAL highlight pipeline (`StandardPipeline::highlight[0]`),
     /// matching Batch 25's warp doorway highlight (`base * (1 + highlightBrightnessAdjustment)`).
     highlight_pipeline: Option<wgpu::RenderPipeline>,
@@ -2646,6 +2652,7 @@ impl ActorGpu {
             vbs,
             draws,
             pipeline: pipeline.pipeline.clone(),
+            cutout: None,
             highlight_pipeline: Some(pipeline.highlight[0].clone()),
             palettes: vec![],
             palette_buffers: None,
@@ -2689,22 +2696,16 @@ impl ActorGpu {
     }
 
     fn record_body(&self, pass: &mut wgpu::RenderPass<'_>, root0: u32, offset: u32, skip: &[(usize, u32)], part: &'static str, trace: &mut impl bench_draw::Draws) {
-        let mut custom_pipe = false;
+        let mut active: *const wgpu::RenderPipeline = &self.pipeline;
         pass.set_pipeline(&self.pipeline);
         for d in &self.draws {
             if skip.contains(&(d.mesh, d.first)) {
                 continue;
             }
-            match &d.pipeline {
-                Some(p) => {
-                    pass.set_pipeline(p);
-                    custom_pipe = true;
-                }
-                None if custom_pipe => {
-                    pass.set_pipeline(&self.pipeline);
-                    custom_pipe = false;
-                }
-                None => {}
+            let want = d.pipeline.as_ref().or_else(|| d.cutout.then_some(self.cutout.as_ref()).flatten()).unwrap_or(&self.pipeline);
+            if !std::ptr::eq(active, want) {
+                pass.set_pipeline(want);
+                active = want;
             }
             let (vb, ib) = &self.vbs[d.mesh];
             let g0 = d.group0.as_ref().unwrap_or_else(|| self.palettes.get(d.mesh).map_or(&self.group0, |p| &p.1));
@@ -2996,7 +2997,7 @@ fn bind_material_draws(
                 bound.push(json!({"mesh":mesh_name,"first":g.first_index,"count":g.index_count,"maps":g.maps,"block":g.block}));
                 let emissive = block.filter(|_| animated)
                     .map(|buffer| EmissiveDraw { buffer, initial: g.block[3], current: g.block[3] });
-                draws.push(ActorDraw { group1, pipeline: draw_pipeline, group0: draw_group0, first: g.first_index, count: g.index_count, mesh: mi, emissive });
+                draws.push(ActorDraw { group1, pipeline: draw_pipeline, group0: draw_group0, first: g.first_index, count: g.index_count, mesh: mi, emissive, cutout: g.block[0] != 0 });
             }
         }
     Ok(BoundDraws { source_buffer, root16, draws, bound })

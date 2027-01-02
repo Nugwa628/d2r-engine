@@ -429,7 +429,7 @@ mod gpu {
         use crate::map_actor::gpuskin::{key4_stage, SkinPipeline};
         let shaders = set.shaders.as_ref().ok_or("missing actor shaders")?;
         let stage = key4_stage(shaders, &device.limits()).map_err(|e| format!("variant vertex stage: {e:?}"))?;
-        SkinPipeline::new(device, &body.actor_layouts().0[1], &body.ps, &stage).map_err(|e| format!("variant skin pipeline: {e:?}"))
+        SkinPipeline::new(device, &body.actor_layouts().0[1], &body.ps, &body.ps_ir, &stage).map_err(|e| format!("variant skin pipeline: {e:?}"))
     }
 
     /// The cows' cold colour shift: the key-8 program (translated on a thread at load), its pipeline
