@@ -89,7 +89,7 @@ impl StandardPipeline {
         let (vs, vs_entry) = self.ghost_vertex_shader.clone().ok_or_else(|| bad("roof ghost rows need the naga Standard VS (not the Vulkan passthrough route)"))?;
         need(weighted.vertex.bindings == self.vertex_bindings, "weighted vs_models_v binds the Standard VS bindings")?;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = |ir: &naga::Module, label| crate::shader_checks::module(device, wgpu::ShaderModuleDescriptor {
+        let module = |ir: &naga::Module, label| crate::shader_checks::game_module(device, wgpu::ShaderModuleDescriptor {
             label: Some(label), source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(ir.clone())),
         });
         let ps = module(&weighted.fragment.module, "roof-ghost ps_models_p weighted (fade row 0x1000000)");
@@ -119,7 +119,7 @@ impl StandardPipeline {
             },
             primitive: standard_primitive(mirrored),
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: crate::map_terrain::scene_depth_format(),
+                format: crate::depth_copy::PRIVATE_DEPTH,
                 depth_write_enabled: Some(layer),
                 depth_compare: Some(if layer { crate::map_terrain::HOST_DEPTH.compare() } else { wgpu::CompareFunction::Equal }),
                 stencil: Default::default(),
@@ -172,7 +172,7 @@ impl StandardPipeline {
                     },
                     primitive: standard_primitive(mirrored),
                     depth_stencil: Some(wgpu::DepthStencilState {
-                        format: crate::map_terrain::scene_depth_format(),
+                        format: crate::scene_marks::scene_depth_format(device),
                         depth_write_enabled: Some(false),
                         depth_compare: Some(crate::map_terrain::HOST_DEPTH.compare()),
                         stencil: Default::default(),
