@@ -21,7 +21,7 @@ use crate::map_reflections as refl;
 use crate::map_smaa::{AaMode, MapSmaa, SmaaPrograms};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Any = Box<dyn std::error::Error>;
 
@@ -80,6 +80,7 @@ pub struct ResizeReady {
     particles: crate::map_particles::particle_gpu::PreparedParticleResize,
     grass: Option<Arc<GrassTargets>>,
     grass_bindings: Option<Vec<(String, PreparedGrassBinding)>>,
+    retry_at: Option<Instant>,
     #[cfg(feature = "map-scene")]
     foliage: Option<(Arc<crate::map_foliage_stream::FoliageShared>, crate::map_foliage_stream::PreparedFoliageResize)>,
 }
@@ -149,6 +150,16 @@ impl ResizeState {
 impl Drop for ResizeState {
     fn drop(&mut self) {
         self.finish();
+    }
+}
+
+const RETRY_WAIT: Duration = Duration::from_millis(50);
+const RETRY_EVERY: Duration = Duration::from_millis(250);
+
+fn queue_wait(retry_at: Option<Instant>, now: Instant) -> Option<Duration> {
+    match retry_at {
+        None => Some(Duration::from_secs(2)),
+        Some(at) => (now >= at).then_some(RETRY_WAIT),
     }
 }
 
@@ -339,6 +350,7 @@ impl Scene {
                 particles,
                 grass,
                 grass_bindings: None,
+                retry_at: None,
                 #[cfg(feature = "map-scene")]
                 foliage,
             })
@@ -369,6 +381,9 @@ impl Scene {
         if !self.ready_resize(state, ready) {
             return Err("live resize candidate no longer matches the scene".into());
         }
+        let Some(timeout) = queue_wait(ready.retry_at, Instant::now()) else {
+            return Ok(None);
+        };
         if self.water_job.as_ref().is_some_and(|(_, job)| !job.is_finished()) {
             return Ok(None);
         }
@@ -377,11 +392,13 @@ impl Scene {
         };
         let _hold = crate::world_host::scene::WatchdogHold::new("live resize surface reconfiguration");
         let device = &self.dev.device;
-        match device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(Duration::from_secs(2)) }) {
+        match device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(timeout) }) {
             Ok(_) => {}
-            // A busy card: the resize stays wanted and the next frame asks again.
             Err(wgpu::PollError::Timeout) => {
-                eprintln!("live resize: the graphics card is still busy after 2 s; trying again with the next frame");
+                if ready.retry_at.is_none() {
+                    eprintln!("live resize: the graphics card is still busy after 2 s; retrying with 50 ms waits");
+                }
+                ready.retry_at = Some(Instant::now() + RETRY_EVERY);
                 return Ok(None);
             }
             Err(e) => return Err(e.into()),
@@ -477,6 +494,15 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_queue_retries_with_short_waits() {
+        let now = Instant::now();
+        assert_eq!(queue_wait(None, now), Some(Duration::from_secs(2)));
+        let at = now + RETRY_EVERY;
+        assert_eq!(queue_wait(Some(at), now), None);
+        assert_eq!(queue_wait(Some(at), at), Some(RETRY_WAIT));
+    }
 
     #[cfg(feature = "map-scene")]
     #[test]
