@@ -71,7 +71,7 @@
 //! host GreaterEqual), stencil records, terrain HS/DS tessellation. Bit-exact depth between the
 //! terrain and a coplanar model is UNRESOLVED: rounding can still split such a tie.
 #[path = "alpha_ghost.rs"]
-mod alpha_ghost;
+pub(crate) mod alpha_ghost;
 
 use crate::alpha_threshold as at;
 use crate::map_shadows::{self as sh, CasterCull, CasterPipeline, DepthPolicy};
@@ -267,7 +267,6 @@ pub struct AlphaThresholdPrograms {
     /// parts 2f: the GrungeMaterial weighted pair (`vs_models_v` 0 + `ps_grunge_p` 0), when
     /// the producer appends grunge draws (`packet::grunge_in_bank`).
     pub grunge: Option<at::ColourPair>,
-    pub ghost: Option<crate::alpha_ghost::GhostPrograms>,
     pub receipt: serde_json::Value,
 }
 pub(crate) fn installed(rel: &str, key: u32, pinned: &str, stage: Stage, warnings: &mut Vec<String>) -> Result<d2r_shader_iridia::SourceShader> {
@@ -577,7 +576,6 @@ pub struct AlphaThresholdPipelines {
     casters: PassGpu,
     /// parts 2f: the grunge pass and its frame state (weighted targets + original resolve).
     grunge: Option<(PassGpu, Arc<crate::map_grunge::GrungeFrame>)>,
-    ghost: Option<crate::alpha_ghost::GhostPipes>,
     draw_word: wgpu::Buffer,
     /// Original table samplers s2..s15 the pairs declare (s0/s1 come from the Standard pipeline).
     table: BTreeMap<usize, wgpu::Sampler>,
@@ -650,11 +648,6 @@ impl AlphaThresholdPipelines {
             },
             None => None,
         };
-        let ghost = programs.ghost.as_ref().and_then(|g| {
-            crate::alpha_ghost::GhostPipes::new(owner, &programs.prepass, g)
-                .map_err(|e| println!("AlphaThreshold ghost WITHHELD (pipeline: {e})"))
-                .ok()
-        });
         let draw_word = owner.device().create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("1127 AlphaThreshold draw base 0"),
             contents: &d2r_shader::draw::uniform_bytes(0),
@@ -668,7 +661,6 @@ impl AlphaThresholdPipelines {
         for p in [&prepass, &colour, &casters]
             .into_iter()
             .chain(grunge.as_ref())
-            .chain(ghost.iter().flat_map(|g| g.passes()))
         {
             for (g, b, kind) in &p.bindings {
                 match binding_source(*g, *b, kind, &p.null_images)? {
@@ -851,7 +843,6 @@ pub struct AlphaThresholdWindow {
     /// Weighted decals have no casters and use separate bundles.
     hidden_grunge: std::collections::BTreeSet<usize>,
     shadowless: std::collections::BTreeSet<usize>,
-    pub(crate) ghost: Option<crate::alpha_ghost::GhostWindow>,
     /// Precomputed union AABB of all AT draws (Some iff every draw has known bounds)
     /// for whole-window clip culling in `record_prepass_culled` / `record_colour_culled`.
     window_bounds: Option<[[f32; 3]; 2]>,
@@ -1415,7 +1406,6 @@ impl AlphaThresholdWindow {
             hidden: Default::default(),
             hidden_grunge: Default::default(),
             shadowless: Default::default(),
-            ghost: None,
             window_bounds,
             caster_count,
             caster_bounds,

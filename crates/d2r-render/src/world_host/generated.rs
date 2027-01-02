@@ -1737,10 +1737,6 @@ impl LazyCompute {
     fn usable(&self, root: &Path) -> bool {
         self.root == root && self.cell.get().is_none_or(|c| c.as_ref().is_ok_and(|c| c.healthy()))
     }
-    /// Still being set up, or set up and working.
-    fn usable(&self, root: &Path) -> bool {
-        self.root == root && self.cell.get().is_none_or(|c| c.as_ref().is_ok_and(|c| c.healthy()))
-    }
     fn get(&self, who: &'static str) -> Result<&Arc<GpuTerrainCompute>, String> {
         self.cell
             .get_or_init(|| {

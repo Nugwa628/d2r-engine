@@ -43,6 +43,27 @@ fn pixel(path: &str, defines: &[(&str, &str)]) -> Result<d2r_shader_iridia::Sour
     at::source(path, &raw, key, Stage::Fragment).map_err(bad)
 }
 
+pub(crate) fn prepare_dither(
+    shadows: &d2r_shader_iridia::SourceShader,
+    target: &TargetContract,
+) -> std::result::Result<(PreparedGraphics, d2r_shader_iridia::resource_contract::CallerContract), String> {
+    let ps = pixel("data/hd/shaders/ps_ghost_depth_dither_p.bin", &[("ALPHA_THRESHOLD", "1")]).map_err(|e| e.to_string())?;
+    let contract = at::contract(&ps, 1)?;
+    let pair = d2r_shader_iridia::prepare_controlled_graphics(
+        "map-alpha-threshold-ghost-dither-v1",
+        shadows,
+        &ps,
+        &at::contract(shadows, 0)?,
+        &contract,
+        &at::triangle_list(),
+        target,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    pair.validate_artifact().map_err(|e| e.to_string())?;
+    Ok((pair, contract))
+}
+
 impl Programs {
     pub fn prepare(
         shadows: &d2r_shader_iridia::SourceShader,

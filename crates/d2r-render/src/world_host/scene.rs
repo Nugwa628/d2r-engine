@@ -5334,7 +5334,7 @@ impl Scene {
                 // The decal gate the PS reads (per-draw root 16 copy, PS CB2[20].x bit 16).
                 m.set_roots16(&queue, crate::model_decals::bit(decal_window, model_decals_active), masks);
                 if let Some(a) = self.bound_alpha.get_mut(k) {
-                    a.write_ghost(&queue, |i| m.root16_row(i));
+                    a.write_ghost(&queue, m);
                 }
                 if decal_window && model_decals_active && crate::model_decals::trace() && self.model_decals_traced.insert(k.clone()) {
                     println!("1209 model decal window {k} frame {frame}: {}", m.decal_census(&["tent", "canvas", "rock", "cliff", "clf", "roof", "barracks"]));

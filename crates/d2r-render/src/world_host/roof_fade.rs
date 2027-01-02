@@ -1227,9 +1227,9 @@ mod tests {
         let values = GhostRequests::from([
             (1, (CASTER_OPACITY_MIN, 1., 0)), (2, (0.5, 1., 1)), (3, (0.5, 1., 2)),
         ]);
-        assert_eq!(alpha_roof_requests(&rows, &values), GhostRequests::from([(1, values[&1])]));
+        assert_eq!(alpha_roof_requests(&rows.placed, &values), GhostRequests::from([(1, values[&1])]));
         for invalid in [(0., 1., 0), (1., 1., 0), (f32::NAN, 1., 0), (0.5, f32::NAN, 0), (0.5, 1., 3)] {
-            assert!(alpha_roof_requests(&rows, &GhostRequests::from([(1, invalid)])).is_empty());
+            assert!(alpha_roof_requests(&rows.placed, &GhostRequests::from([(1, invalid)])).is_empty());
         }
     }
 

@@ -241,7 +241,7 @@ mod passes {
         let vs_id = if foliage20 { PREPASS_VS20 } else { PREPASS_VS };
         let vs = installed(vs_id.0, vs_id.1, vs_id.2, shader::Stage::Vertex, &mut warnings)?;
         let target = shader::TargetContract { backend: route.into(), ..at::default_target() };
-        let (pair, contract) = crate::alpha_ghost::prepare_dither(&vs, &target).map_err(bad)?;
+        let (pair, contract) = crate::map_alpha_threshold::alpha_ghost::prepare_dither(&vs, &target).map_err(bad)?;
         parts(&pair, &contract)
     }
 

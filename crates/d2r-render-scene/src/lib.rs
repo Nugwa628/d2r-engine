@@ -85,6 +85,5 @@ pub mod forward_bounds; // L18map: forward-pass placement extents per owner wind
 #[cfg(feature = "map-viewer")]
 pub mod forward_view;
 #[cfg(all(feature = "map-traversal", feature = "map-shadow"))]
-pub mod alpha_ghost;
 #[cfg(feature = "map-foliage")]
 pub mod foliage_ghost;

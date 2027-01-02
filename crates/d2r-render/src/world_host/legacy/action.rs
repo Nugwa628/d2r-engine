@@ -440,7 +440,7 @@ mod tests {
     fn jab_keeps_the_last_pose_until_the_shared_sequence_ends() {
         let mut t = tables();
         t.anim.insert(10, "SQ".into());
-        t.seq.insert(10, ("A1".into(), 1));
+        t.seq.insert(10, ("A1".into(), Some(1)));
         for (family, poses, ticks) in [("1ht", 18, 21u32), ("2ht", 21, 21), ("hth", 13, 13)] {
             let rates = CastRates { fcr: 0, attack: AttackRates::default() };
             let action = LegacyAction::resolve(&t, "am", family, 10, rates, &|_, _| true).unwrap();
