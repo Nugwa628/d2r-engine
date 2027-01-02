@@ -2346,9 +2346,9 @@ pub struct ActorGpu {
     /// matching Batch 25's warp doorway highlight (`base * (1 + highlightBrightnessAdjustment)`).
     highlight_pipeline: Option<wgpu::RenderPipeline>,
     pub receipt: Value,
-    /// The unit's per-mesh bone palette (CB2 of the key-4 VS) and the mesh's group 0;
-    /// empty on the raw20 path.
-    palettes: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
+    /// The unit's per-mesh bone palette (CB2 of the key-4 VS), the mesh's group 0, and its
+    /// byte offset inside the palette buffer; empty on the raw20 path.
+    palettes: Vec<(wgpu::Buffer, wgpu::BindGroup, u64)>,
     /// The distinct buffers of `palettes` and the rows each holds (None for a CPU-skinned actor).
     palette_buffers: Option<(std::sync::Arc<Vec<crate::palette_pack::BufferPlan>>, Vec<wgpu::Buffer>)>,
     /// The bytes last written to `root16` (empty = unknown).

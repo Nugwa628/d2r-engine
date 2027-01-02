@@ -692,17 +692,10 @@ impl ActorGpu {
     /// Per-mesh palette `(buffer, byte_offset, bones)` for `set` when GPU-skinned.
     pub(crate) fn pose_windows<'a>(&'a self, set: &'a ActorSet) -> Option<Vec<(&'a wgpu::Buffer, u64, &'a [u32])>> {
         let kind = set.skin4.get()?.as_ref().ok()?;
-        let buffers: Vec<&wgpu::Buffer> = self.palettes.iter().map(|p| &p.0).collect();
-        let first = *buffers.first()?;
-        if buffers.len() != kind.meshes.len() {
+        if self.palettes.is_empty() || self.palettes.len() != kind.meshes.len() {
             return None;
         }
-        let at = |mesh: usize| match (&kind.pack, &kind.multipack) {
-            (Some(p), _) if buffers.iter().all(|b| *b == first) => p.bases[mesh],
-            (_, Some(p)) if p.mesh_slot.len() == buffers.len() => p.mesh_slot[mesh].1,
-            _ => 0,
-        };
-        Some(buffers.iter().zip(&kind.meshes).enumerate().map(|(i, (b, m))| (*b, at(i) as u64, &m.2[..])).collect())
+        Some(self.palettes.iter().zip(&kind.meshes).map(|((buf, _, offset), m)| (buf, *offset, &m.2[..])).collect())
     }
     /// Rewrites the used palette rows of every mesh for a new pose (current and previous = current).
     pub fn write_palettes(&self, w: &mut dyn crate::upload::Write, skin: &[[f32; 16]]) -> Result<()> {
@@ -729,6 +722,41 @@ impl ActorGpu {
     pub fn plan_palettes(&self, plan: &mut Plan) {
         if let Some((plans, _)) = &self.palette_buffers {
             plan.add(Set::Body, plans, None);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaletteMode<'a> {
+    Packed(&'a crate::palette_pack::Pack),
+    Multipacked(&'a crate::palette_pack::MultiPack),
+    PerMesh,
+}
+
+impl<'a> PaletteMode<'a> {
+    fn select(
+        pack: Option<&'a crate::palette_pack::Pack>,
+        multipack: Option<&'a crate::palette_pack::MultiPack>,
+        pack_on: bool,
+        multipack_on: bool,
+        align_ok: bool,
+    ) -> Self {
+        if pack_on && align_ok {
+            if let Some(p) = pack {
+                return Self::Packed(p);
+            }
+            if multipack_on && let Some(mp) = multipack {
+                return Self::Multipacked(mp);
+            }
+        }
+        Self::PerMesh
+    }
+
+    fn mesh_offset(self, mesh: usize) -> u64 {
+        match self {
+            Self::Packed(p) => p.bases[mesh] as u64,
+            Self::Multipacked(mp) => mp.mesh_slot[mesh].1 as u64,
+            Self::PerMesh => 0,
         }
     }
 }
@@ -814,9 +842,15 @@ pub fn bind_unit_with_pipeline(
     let mut palettes = vec![];
     let mut rows = Vec::new();
     // One palette buffer for the unit, each mesh's window at its base (palette_pack).
-    let pack = kind.pack.as_ref().filter(|_| crate::palette_pack::on() && crate::palette_pack::ALIGN % device.limits().min_uniform_buffer_offset_alignment as usize == 0);
-    let packed = match pack {
-        Some(pack) => {
+    let mode = PaletteMode::select(
+        kind.pack.as_ref(),
+        kind.multipack.as_ref(),
+        crate::palette_pack::on(),
+        crate::palette_pack::multipack_on(),
+        crate::palette_pack::ALIGN % device.limits().min_uniform_buffer_offset_alignment as usize == 0,
+    );
+    let packed = match mode {
+        PaletteMode::Packed(pack) => {
             let mut all = Vec::with_capacity(kind.meshes.len());
             for (.., palette) in &kind.meshes {
                 palette_rows(skin, palette, &mut rows)?;
@@ -824,38 +858,35 @@ pub fn bind_unit_with_pipeline(
             }
             Some((pack, device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("1142 unit palettes (CB2, packed hitch)"), contents: &pack.initial(all.iter().map(|r| &r[..])), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST })))
         }
-        None => None,
+        _ => None,
     };
-    let multipacked = if packed.is_none()
-        && crate::palette_pack::on()
-        && crate::palette_pack::multipack_on()
-        && crate::palette_pack::ALIGN % device.limits().min_uniform_buffer_offset_alignment as usize == 0
-        && let Some(mp) = kind.multipack.as_ref()
-    {
-        let mut bucket_bufs = Vec::with_capacity(mp.buckets.len());
-        for bucket in &mp.buckets {
-            let mut full = vec![0u8; bucket.size];
-            for &(mi, base) in &bucket.meshes {
-                let palette = &kind.meshes[mi].2;
-                let n = palette.len() * 48;
-                palette_rows_into(skin, palette, &mut full[base..base + n])?;
+    let multipacked = match mode {
+        PaletteMode::Multipacked(mp) => {
+            let mut bucket_bufs = Vec::with_capacity(mp.buckets.len());
+            for bucket in &mp.buckets {
+                let mut full = vec![0u8; bucket.size];
+                for &(mi, base) in &bucket.meshes {
+                    let palette = &kind.meshes[mi].2;
+                    let n = palette.len() * 48;
+                    palette_rows_into(skin, palette, &mut full[base..base + n])?;
+                }
+                let prev = crate::palette_pack::PREV;
+                full.copy_within(0..bucket.extent, prev);
+                bucket_bufs.push(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("1142 unit palettes (CB2, multipack)"),
+                    contents: &full,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                }));
             }
-            let prev = crate::palette_pack::PREV;
-            full.copy_within(0..bucket.extent, prev);
-            bucket_bufs.push(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("1142 unit palettes (CB2, multipack)"),
-                contents: &full,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            }));
+            Some((mp, bucket_bufs))
         }
-        Some((mp, bucket_bufs))
-    } else {
-        None
+        _ => None,
     };
     for (mesh, (.., palette)) in kind.meshes.iter().enumerate() {
-        if let Some((pack, buf)) = &packed {
+        let offset = mode.mesh_offset(mesh);
+        if let Some((_, buf)) = &packed {
             // Binding 2 = the mesh's window of the unit's packed buffer.
-            let window = wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: buf, offset: pack.bases[mesh] as u64, size: wgpu::BufferSize::new(crate::palette_pack::WINDOW as u64) });
+            let window = wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: buf, offset, size: wgpu::BufferSize::new(crate::palette_pack::WINDOW as u64) });
             let mut e0 = vec![];
             for r in &pipe.vertex_bindings {
                 let resource = match r.binding {
@@ -868,15 +899,15 @@ pub fn bind_unit_with_pipeline(
                 e0.push(wgpu::BindGroupEntry { binding: r.binding, resource });
             }
             let group0 = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("1142 key-4 actor mesh (packed palette)"), layout: &pipe.layout0, entries: &e0 });
-            palettes.push((buf.clone(), group0));
+            palettes.push((buf.clone(), group0, offset));
             continue;
         }
         if let Some((mp, bucket_bufs)) = &multipacked {
-            let (bi, base) = mp.mesh_slot[mesh];
+            let (bi, _) = mp.mesh_slot[mesh];
             let buf = &bucket_bufs[bi];
             let window = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                 buffer: buf,
-                offset: base as u64,
+                offset,
                 size: wgpu::BufferSize::new(crate::palette_pack::WINDOW as u64),
             });
             let mut e0 = vec![];
@@ -891,7 +922,7 @@ pub fn bind_unit_with_pipeline(
                 e0.push(wgpu::BindGroupEntry { binding: r.binding, resource });
             }
             let group0 = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("1142 key-4 actor mesh (multipack)"), layout: &pipe.layout0, entries: &e0 });
-            palettes.push((buf.clone(), group0));
+            palettes.push((buf.clone(), group0, offset));
             continue;
         }
         let mut bytes = vec![0u8; crate::map_hair::PALETTE_BYTES];
@@ -912,7 +943,7 @@ pub fn bind_unit_with_pipeline(
             e0.push(wgpu::BindGroupEntry { binding: r.binding, resource });
         }
         let group0 = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("1142 key-4 actor mesh"), layout: &pipe.layout0, entries: &e0 });
-        palettes.push((buf, group0));
+        palettes.push((buf, group0, offset));
     }
     let palette_buffers = match (&packed, &multipacked) {
         (Some((_, buf)), _) => (kind.plans[0].clone(), vec![buf.clone()]),
@@ -1102,6 +1133,47 @@ mod tests {
         assert!(after > before, "release must advance device life");
         #[cfg(feature = "map-shadow")]
         assert!(VARIANT_PIPELINES.lock().unwrap_or_else(|p| p.into_inner()).is_empty());
+    }
+
+    #[test]
+    fn multipack_eligible_meshes_use_zero_offsets_when_packing_disabled() {
+        // Three meshes exceeding one PREV bucket (12288 B) but packable into two multipack buckets
+        // where mesh 1 shares bucket 0 at a nonzero aligned offset.
+        let lens = [100usize, 100, 200];
+        assert!(crate::palette_pack::layout(&lens).is_none());
+        let mp = crate::palette_pack::layout_multi(&lens).expect("multipack-eligible layout");
+        assert!(mp.mesh_slot.iter().any(|&(_, base)| base > 0), "multipack layout must include a nonzero offset");
+
+        // Packing disabled (D2R_PALETTE_PACK=0): fallback per-mesh buffers must use offset 0.
+        let disabled = PaletteMode::select(None, Some(&mp), false, true, true);
+        assert_eq!(disabled, PaletteMode::PerMesh);
+        for i in 0..lens.len() {
+            assert_eq!(disabled.mesh_offset(i), 0, "mesh {i} must use offset 0 when packing is disabled");
+        }
+
+        // Multipack disabled (D2R_PALETTE_MULTIPACK=0) or alignment mismatch: offset 0.
+        let mp_off = PaletteMode::select(None, Some(&mp), true, false, true);
+        assert_eq!(mp_off, PaletteMode::PerMesh);
+        assert!((0..lens.len()).all(|i| mp_off.mesh_offset(i) == 0));
+
+        let bad_align = PaletteMode::select(None, Some(&mp), true, true, false);
+        assert_eq!(bad_align, PaletteMode::PerMesh);
+        assert!((0..lens.len()).all(|i| bad_align.mesh_offset(i) == 0));
+
+        // Packing + multipack enabled: preserves bucket offsets.
+        let enabled = PaletteMode::select(None, Some(&mp), true, true, true);
+        assert_eq!(enabled, PaletteMode::Multipacked(&mp));
+        for (i, &(_, base)) in mp.mesh_slot.iter().enumerate() {
+            assert_eq!(enabled.mesh_offset(i), base as u64);
+        }
+
+        // Single-buffer pack disabled also falls back to offset 0.
+        let small = [20usize, 20];
+        let pack = crate::palette_pack::layout(&small).expect("single-buffer pack layout");
+        assert!(pack.bases[1] > 0);
+        assert_eq!(PaletteMode::select(Some(&pack), None, false, true, true), PaletteMode::PerMesh);
+        assert_eq!(PaletteMode::select(Some(&pack), None, false, true, true).mesh_offset(1), 0);
+        assert_eq!(PaletteMode::select(Some(&pack), None, true, true, true).mesh_offset(1), pack.bases[1] as u64);
     }
 
     #[test]
