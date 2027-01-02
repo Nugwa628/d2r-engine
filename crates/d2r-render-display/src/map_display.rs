@@ -1863,4 +1863,52 @@ mod tests {
         assert!(cache.take_dirty());
         assert!(!cache.take_dirty());
     }
+
+    #[test]
+    #[ignore = "needs a graphics card"]
+    fn a_new_overwritten_target_does_not_start_with_old_memory() {
+        let instance = wgpu::Instance::default();
+        let adapter = crate::block(instance.request_adapter(&Default::default())).expect("an adapter");
+        let (device, queue) = crate::block(adapter.request_device(&Default::default())).expect("a device");
+        let size = wgpu::Extent3d { width: 1024, height: 526, depth_or_array_layers: 1 };
+        let target = || device.create_texture(&wgpu::TextureDescriptor {
+            label: None, size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[], texture_binding_view_dimension: None,
+        });
+        let pass = |encoder: &mut wgpu::CommandEncoder, t: &wgpu::Texture, load| {
+            let view = t.create_view(&Default::default());
+            let ops = wgpu::Operations { load, store: wgpu::StoreOp::Store };
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops })],
+                ..Default::default()
+            });
+        };
+        let wait = || device.poll(wgpu::PollType::wait_indefinitely()).map(|_| ()).expect("the card finishes");
+        for round in 0..8 {
+            let old: Vec<_> = (0..8).map(|_| target()).collect();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            old.iter().for_each(|t| pass(&mut encoder, t, wgpu::LoadOp::Clear(wgpu::Color::WHITE)));
+            queue.submit([encoder.finish()]);
+            wait();
+            drop(old);
+            wait();
+            let new = target();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            pass(&mut encoder, &new, overwrite_load_op());
+            let read = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None, size: 4096 * 526, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                new.as_image_copy(),
+                wgpu::TexelCopyBufferInfo { buffer: &read, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4096), rows_per_image: None } },
+                size,
+            );
+            queue.submit([encoder.finish()]);
+            read.map_async(wgpu::MapMode::Read, .., |r| r.expect("mapped"));
+            wait();
+            let left = read.get_mapped_range(..).expect("mapped")[..].iter().filter(|b: &&u8| **b != 0).count();
+            assert_eq!(left, 0, "round {round}: bytes of the old picture");
+        }
+    }
 }
