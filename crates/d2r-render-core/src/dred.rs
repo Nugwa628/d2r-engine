@@ -109,17 +109,31 @@ impl List {
 
     fn line(&self) -> String {
         let head = format!("list \"{}\" on \"{}\": {} of {} steps done", self.name, self.queue, self.done, self.count);
+        let first = self.count.saturating_sub(RING);
         if self.done == 0 {
-            return format!("{head}, not started; first {}", self.text(0));
+            let step = if first == 0 { self.text(0) } else { "overwritten".to_owned() };
+            return format!("{head}, not started; first {step}");
         }
         let open = self.open_passes();
-        let first = self.count.saturating_sub(RING);
-        let part = |r: std::ops::Range<u32>| r.map(|i| self.text(i)).collect::<Vec<_>>().join(", ");
+        let mut passes = open.iter().map(|name| format!("\"{name}\"")).collect::<Vec<_>>();
+        if first > 0 {
+            passes.insert(0, "unknown".to_owned());
+        } else if passes.is_empty() {
+            passes.push("no pass".to_owned());
+        }
+        let part = |r: std::ops::Range<u32>| {
+            let mut steps = Vec::new();
+            if r.start < first {
+                steps.push("overwritten".to_owned());
+            }
+            steps.extend((r.start.max(first)..r.end).map(|i| self.text(i)));
+            steps.join(", ")
+        };
         format!(
             "{head}, inside {}; last done: {}; not done: {}",
-            if open.is_empty() { "no pass".to_owned() } else { format!("\"{}\"", open.join("\" > \"")) },
-            part(self.done.saturating_sub(AROUND).max(first)..self.done),
-            part(self.done..(self.done + AROUND).min(self.count)),
+            passes.join(" > "),
+            part(self.done.saturating_sub(AROUND)..self.done),
+            part(self.done..self.done.saturating_add(AROUND).min(self.count)),
         )
     }
 }
@@ -283,6 +297,34 @@ mod tests {
         let text = lists_text(&[list(7, &ops, &names), list(4, &ops, &names), list(0, &ops, &names)]);
         assert_eq!(text.len(), 3);
         assert_eq!(text[0], "3 command lists in the record: the card was inside 1, 1 had not started");
+    }
+
+    #[test]
+    fn wrapped_windows_only_show_retained_steps() {
+        let mut l = List { count: RING, ops: vec![3; RING as usize], ..List::default() };
+        l.ops[0] = BEGIN;
+        assert!(l.line().ends_with("not started; first begin"));
+
+        l.count += 10;
+        l.ops[10] = 4;
+        l.names = vec![(RING, "late".into())];
+        assert!(l.line().ends_with("not started; first overwritten"));
+        l.done = 4;
+        assert!(l.line().ends_with("inside unknown; last done: overwritten; not done: overwritten"));
+        l.done = 9;
+        assert!(l.line().ends_with("last done: overwritten; not done: overwritten, draw indexed, draw, draw, draw, draw"));
+        l.done = 10;
+        assert!(l.line().ends_with("last done: overwritten; not done: draw indexed, draw, draw, draw, draw, draw"));
+        l.done = 11;
+        assert!(l.line().contains("last done: overwritten, draw indexed;"));
+        l.done = RING + 4;
+        assert!(l.line().contains("inside unknown > \"late\"; last done: draw, draw, begin \"late\", draw, draw, draw;"));
+    }
+
+    #[test]
+    fn wrapped_window_stops_at_max_count() {
+        let l = List { count: u32::MAX, done: u32::MAX - 1, ops: vec![3; RING as usize], ..List::default() };
+        assert!(l.line().ends_with("not done: draw"));
     }
 
     #[test]
